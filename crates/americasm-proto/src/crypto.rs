@@ -23,9 +23,13 @@ use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSec
 use crate::identity::{PlayerIdentity, PlayerIdentityId, verify_ed25519_strict};
 use crate::types::{MAX_PACKET_SIZE, PROTOCOL_VERSION, ServerProfile};
 
+/// Current AmericasM release version enforced alongside [`PROTOCOL_VERSION`] and
+/// [`DEFAULT_GAME_BUILD_HASH`].
+pub const RELEASE_VERSION: &str = "1.1.0";
+
 /// Default 32-byte game executable build hash bound into the LMP2 handshake/AEAD transcript
 /// when no explicit executable digest override is configured.
-pub const DEFAULT_GAME_BUILD_HASH: [u8; 32] = *b"AMERICASM-PROTOCOL-BUILD-DEFAULT";
+pub const DEFAULT_GAME_BUILD_HASH: [u8; 32] = *b"AMERICASM-RELEASE-V1.1.0-PROTO02";
 
 /// 4-byte outer wire magic for LMP2 authenticated/encrypted datagrams.
 pub const LMP2_MAGIC: [u8; 4] = *b"LMP2";

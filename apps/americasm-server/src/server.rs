@@ -20,10 +20,10 @@ use americasm_proto::{
     MAX_PEERS_IN_WELCOME, MAX_RESOURCES_IN_WELCOME, MAX_STATE_BAGS_PER_BATCH, MAX_WIRE_PACKET_SIZE,
     NetEntityId, OwnershipTransfer, PACKET_HEADER_SIZE, PROTOCOL_VERSION, Packet, PacketHeader,
     PacketPayload, PeerInfo, PlayerDied, PlayerId, PlayerIdentity, PlayerIdentityId, PlayerState,
-    ReliableChannel, ReliableLane, ReliableMsg, ResourceManifestFile, ResourceManifestPacket,
-    ServerHandshakeContext, ServerInfo, ServerProfile, SessionCipher, SignedHeartbeat,
-    SpDisableSwitches, StateBagDelta, StateBagStore, UnreliableMsg, VehicleState, VoiceFrame,
-    WorldEnvState, append_compact_player_state_wire, append_compact_vehicle_state_wire,
+    RELEASE_VERSION, ReliableChannel, ReliableLane, ReliableMsg, ResourceManifestFile,
+    ResourceManifestPacket, ServerHandshakeContext, ServerInfo, ServerProfile, SessionCipher,
+    SignedHeartbeat, SpDisableSwitches, StateBagDelta, StateBagStore, UnreliableMsg, VehicleState,
+    VoiceFrame, WorldEnvState, append_compact_player_state_wire, append_compact_vehicle_state_wire,
     begin_compact_state_snapshot, begin_compact_vehicle_snapshot, decode_admin_bot_add,
     decode_ed25519_pubkey_hex, decode_packet, encode_ack_only_into, encode_discover_response,
     encode_handshake_reject, encode_packet_into, encode_reliable_msg_into, encode_voice_frame_into,
@@ -4391,7 +4391,7 @@ impl Server {
             let disc = ch.queue_reliable(
                 ReliableMsg::Disconnect {
                     reason: format!(
-                        "protocol version mismatch (client={protocol_version}, server={PROTOCOL_VERSION})"
+                        "Client outdated (protocol v{protocol_version}, server requires v{PROTOCOL_VERSION} / AmericasM v{RELEASE_VERSION}) — run Play-AmericasM.cmd to update."
                     ),
                 },
                 now,

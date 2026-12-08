@@ -1208,7 +1208,7 @@ impl ClientTransport {
             ConnectionStatus::Connecting => {
                 if now.saturating_duration_since(self.connect_started) >= self.connect_timeout {
                     let reason =
-                        "Connection timed out — server did not respond. Verify the IP/port and that the server is online."
+                        "Handshake failed or timed out (client may be outdated) — run Play-AmericasM.cmd (or AmericasM-Setup.exe) to update to the latest AmericasM release."
                             .to_owned();
                     self.reset_disconnected(Some(reason.clone()));
                     events.push(ClientEvent::Disconnected { reason });
@@ -1553,7 +1553,7 @@ impl ClientTransport {
                     Err(err) => {
                         tracing::warn!(%err, "LMP2 ServerHello verification failed");
                         let reason = format!(
-                            "Server handshake verification failed ({err}). Ensure your client matches the server's build/protocol."
+                            "Handshake failed or client outdated ({err}) — run Play-AmericasM.cmd (or AmericasM-Setup.exe) to update to the latest AmericasM release."
                         );
                         self.reset_disconnected(Some(reason.clone()));
                         events.push(ClientEvent::Disconnected { reason });

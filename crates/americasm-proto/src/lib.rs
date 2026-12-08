@@ -49,13 +49,13 @@ pub use config::{DEFAULT_PUBLIC_MASTERLIST_URL, MpConfig, parse_u64_hex_or_dec};
 pub use crypto::{
     COOKIE_EPOCH_SECS, CryptoError, DEFAULT_GAME_BUILD_HASH, KnownServersStore,
     LMP2_DATA_HEADER_SIZE, LMP2_MAGIC, LMP2_TAG_SIZE, LMP2_VERSION, Lmp2Frame,
-    MAX_WIRE_PACKET_SIZE, MIN_DISCOVER_FRAME_BYTES, ReplayWindow, ServerHandshakeContext,
-    ServerHandshakeResult, SessionCipher, TofuError, TofuOutcome, client_finish_handshake,
-    decode_ed25519_pubkey_hex, encode_client_auth, encode_client_hello, encode_discover_request,
-    encode_discover_response, encode_ed25519_pubkey_hex, encode_handshake_reject,
-    encode_server_challenge, encode_server_hello, generate_random_8, generate_x25519_keypair,
-    handshake_transcript_hash, handshake_transcript_hash_with_context, parse_lmp2_frame,
-    server_hello_digest,
+    MAX_WIRE_PACKET_SIZE, MIN_DISCOVER_FRAME_BYTES, RELEASE_VERSION, ReplayWindow,
+    ServerHandshakeContext, ServerHandshakeResult, SessionCipher, TofuError, TofuOutcome,
+    client_finish_handshake, decode_ed25519_pubkey_hex, encode_client_auth, encode_client_hello,
+    encode_discover_request, encode_discover_response, encode_ed25519_pubkey_hex,
+    encode_handshake_reject, encode_server_challenge, encode_server_hello, generate_random_8,
+    generate_x25519_keypair, handshake_transcript_hash, handshake_transcript_hash_with_context,
+    parse_lmp2_frame, server_hello_digest,
 };
 pub use identity::{
     IDENTITY_PREFIX, IdentityError, PlayerIdentity, PlayerIdentityId, verify_ed25519_strict,
