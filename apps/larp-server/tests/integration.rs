@@ -566,6 +566,15 @@ fn sustained_128_bot_stress_test_zero_timeouts_and_varied_npc_models() {
     let payload = encode_admin_bot_add(BotMode::Crowd, 128);
     client.send_net_event(EVENT_ADMIN_BOT_ADD, &payload).unwrap();
 
+    // Publish a valid non-zero world anchor before expecting Crowd bot snapshots (no z=0.0 spawns).
+    let mut local_state = PlayerState {
+        pos: [50.0, -50.0, 10.0],
+        heading: 0.5,
+        ped_model: 0xabcd,
+        ..PlayerState::default()
+    };
+    client.send_local_state(&local_state).expect("send anchor state");
+
     assert!(
         pump_until(
             &mut server,
@@ -597,12 +606,6 @@ fn sustained_128_bot_stress_test_zero_timeouts_and_varied_npc_models() {
     // Sustain 128-bot traffic for 2.5 seconds (multiple 1s Keepalive cycles + ~75 snapshot ticks)
     // and assert ZERO timeouts/disconnects and live rx_packets_per_sec > 0.
     let sustain_end = Instant::now() + Duration::from_millis(2500);
-    let mut local_state = PlayerState {
-        pos: [50.0, -50.0, 10.0],
-        heading: 0.5,
-        ped_model: 0xabcd,
-        ..PlayerState::default()
-    };
     let mut last_state_send = Instant::now();
     let mut peak_rx_pps = 0u32;
 
@@ -1672,6 +1675,28 @@ fn fas_c_rp_locked_character_persistence_and_shop_zone_gating() {
         })
         .expect("bind srv1");
         let addr = server.local_addr().to_string();
+        assert!(
+            server.character_store().shop_zones().is_empty(),
+            "core server must start with zero hardcoded shop zones"
+        );
+        server
+            .character_store_mut()
+            .register_shop_zone(larp_mp_proto::ShopZone {
+                id: "midtown_clothing_1".to_owned(),
+                name: "Midtown Boutique".to_owned(),
+                kind: larp_mp_proto::ShopKind::Clothing,
+                pos: [125.0, -220.0, 54.0],
+                radius: 15.0,
+            });
+        server
+            .character_store_mut()
+            .register_shop_zone(larp_mp_proto::ShopZone {
+                id: "midtown_barber_1".to_owned(),
+                name: "Midtown Barber".to_owned(),
+                kind: larp_mp_proto::ShopKind::Barber,
+                pos: [-815.0, -184.0, 37.5],
+                radius: 12.0,
+            });
 
         let mut alice = ClientTransport::new();
         alice.set_identity(alice_identity.clone());

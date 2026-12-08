@@ -1101,6 +1101,13 @@ const CROWD_WALK_SPEED_MAX_MPS: f32 = 2.1;
 const CROWD_IDLE_PAUSE_MIN_S: f32 = 2.5;
 const CROWD_IDLE_PAUSE_MAX_S: f32 = 6.5;
 
+/// Returns `true` when `pos` is a finite, non-zero-elevation world anchor suitable for
+/// anchoring `BotMode::Crowd` bots (blocks uninitialized `[0, 0, 0]` / `z == 0.0` coords).
+#[inline]
+fn is_valid_crowd_anchor(pos: [f32; 3]) -> bool {
+    pos.iter().all(|v| v.is_finite()) && pos[2].abs() > 0.05
+}
+
 /// World-anchored free-roam waypoint state for `BotMode::Crowd` (never tethered to moving players).
 #[derive(Clone, Debug)]
 struct CrowdRoamState {
@@ -1132,16 +1139,15 @@ impl CrowdRoamState {
             last_step: now,
             rng: seed,
         };
-        if let Some(origin) = initial_origin {
+        if let Some(origin) = initial_origin.filter(|&p| is_valid_crowd_anchor(p)) {
             st.lock_anchor(origin);
-        } else {
-            // Temporary pre-player world spread (locked permanently once first player reports state).
-            let (pos, hdg) = st.sample_spawn_around([0.0, 0.0, 0.0]);
-            st.pos = pos;
-            st.heading = hdg;
-            st.target_xy = [pos[0], pos[1]];
         }
         st
+    }
+
+    #[inline]
+    fn is_anchored(&self) -> bool {
+        self.anchor.is_some()
     }
 
     #[inline]
@@ -1183,7 +1189,7 @@ impl CrowdRoamState {
 
     /// Permanently locks this bot's world anchor ONCE around `origin` (`12–65 m` spread).
     fn lock_anchor(&mut self, origin: [f32; 3]) {
-        if self.anchor.is_some() {
+        if self.anchor.is_some() || !is_valid_crowd_anchor(origin) {
             return;
         }
         let (anchor, heading) = self.sample_spawn_around(origin);
@@ -1211,11 +1217,11 @@ impl CrowdRoamState {
 
     /// Advances smooth independent waypoint wandering around the fixed world anchor.
     fn step(&mut self, now: Instant, first_player_pos: Option<[f32; 3]>) {
-        if self.anchor.is_none()
-            && let Some(origin) = first_player_pos
-        {
-            self.lock_anchor(origin);
-            self.last_step = now;
+        if self.anchor.is_none() {
+            if let Some(origin) = first_player_pos.filter(|&p| is_valid_crowd_anchor(p)) {
+                self.lock_anchor(origin);
+                self.last_step = now;
+            }
             return;
         }
 
@@ -1270,6 +1276,18 @@ struct BotSlot {
     last_changed_tick: u32,
     roam: CrowdRoamState,
     routing_bucket: u32,
+}
+
+impl BotSlot {
+    /// Returns `true` when this bot has a valid world position ready to broadcast in snapshots.
+    /// `BotMode::Crowd` bots stay silent until anchored to a valid non-zero elevation (`z != 0`).
+    #[inline]
+    fn is_ready_for_snapshot(&self) -> bool {
+        match self.mode {
+            BotMode::Crowd => self.roam.is_anchored() && is_valid_crowd_anchor(self.latest_state.pos),
+            BotMode::Mirror | BotMode::Orbit => true,
+        }
+    }
 }
 
 struct VehicleRecord {
@@ -2881,7 +2899,7 @@ impl Server {
         let initial_origin = self
             .clients
             .values()
-            .find(|c| c.has_state)
+            .find(|c| c.has_state && is_valid_crowd_anchor(c.latest_state.pos))
             .map(|c| c.latest_state.pos);
         let roam = CrowdRoamState::new(num, initial_origin, now);
         let state = PlayerState {
@@ -6414,7 +6432,7 @@ impl Server {
         let first_real_player_pos = self
             .clients
             .values()
-            .find(|c| c.has_state)
+            .find(|c| c.has_state && is_valid_crowd_anchor(c.latest_state.pos))
             .map(|c| c.latest_state.pos);
 
         let anchor_state = self
@@ -6526,17 +6544,21 @@ impl Server {
                 }
                 BotMode::Crowd => {
                     bot.roam.step(now, first_real_player_pos);
-                    bot.latest_state.pos = bot.roam.pos;
-                    bot.latest_state.vel = bot.roam.vel;
-                    bot.latest_state.heading = bot.roam.heading;
+                    if bot.roam.is_anchored() {
+                        bot.latest_state.pos = bot.roam.pos;
+                        bot.latest_state.vel = bot.roam.vel;
+                        bot.latest_state.heading = bot.roam.heading;
+                    }
                 }
             }
         }
         // Record bot positions in lag-compensation history so shots at bots validate accurately (`P0-13`).
         let bot_now_ms = self.elapsed_ms_u32(now);
         for bot in self.bots.values() {
-            self.lag_comp
-                .record_sample(bot.player_id, bot_now_ms, bot.latest_state.pos);
+            if bot.is_ready_for_snapshot() {
+                self.lag_comp
+                    .record_sample(bot.player_id, bot_now_ms, bot.latest_state.pos);
+            }
         }
     }
 
@@ -6700,6 +6722,9 @@ impl Server {
             );
         }
         for bot in self.bots.values_mut() {
+            if !bot.is_ready_for_snapshot() {
+                continue;
+            }
             let dirty = bot
                 .last_broadcast_state
                 .as_ref()
@@ -8052,6 +8077,113 @@ mod tests {
             !server.clients.contains_key(&pid),
             "stalled peer exceeding MAX_IN_FLIGHT_BYTES must be disconnected immediately"
         );
+
+        server.shutdown();
+    }
+
+    #[test]
+    fn crowd_bots_never_broadcast_pre_anchor_z_zero_snapshots() {
+        use larp_mp_proto::{ClientTransport, ConnectionStatus};
+
+        let mut cfg = ServerConfig {
+            bind: "127.0.0.1:0".to_owned(),
+            tick_rate_hz: 50,
+            enable_anticheat: false,
+            ..ServerConfig::default()
+        };
+        cfg.sanitize();
+        let mut server = Server::bind(cfg).expect("bind server");
+        let addr = server.local_addr().to_string();
+
+        // Spawn 8 Crowd bots BEFORE any player connects or sends world coordinates.
+        assert_eq!(server.add_bots(BotMode::Crowd, 8, 0), 8);
+        assert!(
+            server.bots.values().all(|b| !b.roam.is_anchored() && !b.is_ready_for_snapshot()),
+            "crowd bots must remain unanchored and silent before a valid non-zero player anchor"
+        );
+
+        let mut client = ClientTransport::new();
+        client.connect(&addr, "AnchorTester", 0x11).expect("connect");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && client.status() != ConnectionStatus::Connected {
+            server.step(Instant::now());
+            let _ = client.poll();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(client.status(), ConnectionStatus::Connected);
+
+        // 1. Pump ticks BEFORE LocalState arrives: ZERO crowd bot snapshots may be broadcast!
+        for _ in 0..20 {
+            server.step(Instant::now());
+            let _ = client.poll();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(client.remote_players().len(), 8);
+        assert!(
+            client
+                .remote_players()
+                .values()
+                .all(|rp| rp.latest_state().is_none()),
+            "crowd bots must NEVER broadcast pre-anchor snapshots before LocalState"
+        );
+
+        // 2. Send bogus pre-world-load z=0.0 coordinates: STILL ZERO crowd bot snapshots!
+        let pid = client.local_player_id().unwrap();
+        for bad_pos in [[0.0f32, 0.0, 0.0], [-50.9, 27.3, 0.0]] {
+            client
+                .send_local_state(&PlayerState {
+                    player_id: pid,
+                    pos: bad_pos,
+                    ped_model: 0x11,
+                    ..PlayerState::default()
+                })
+                .expect("send z=0 state");
+            for _ in 0..10 {
+                server.step(Instant::now());
+                let _ = client.poll();
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert!(
+            client
+                .remote_players()
+                .values()
+                .all(|rp| rp.latest_state().is_none()),
+            "z=0.0 coordinates must NEVER anchor or broadcast crowd bot snapshots"
+        );
+
+        // 3. Send real Downtown elevation (z = 66.68): all 8 bots anchor and broadcast cleanly!
+        let anchor = [-5361.0f32, 3481.0, 66.68];
+        client
+            .send_local_state(&PlayerState {
+                player_id: pid,
+                pos: anchor,
+                ped_model: 0x11,
+                ..PlayerState::default()
+            })
+            .expect("send valid anchor state");
+        let sync_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < sync_deadline {
+            server.step(Instant::now());
+            let _ = client.poll();
+            if client
+                .remote_players()
+                .values()
+                .all(|rp| rp.latest_state().is_some())
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        for rp in client.remote_players().values() {
+            let st = rp.latest_state().expect("anchored crowd bot snapshot");
+            assert!(
+                (st.pos[2] - anchor[2]).abs() < 0.2,
+                "anchored crowd bot must broadcast near z={:.2}, got {:?}",
+                anchor[2],
+                st.pos
+            );
+        }
 
         server.shutdown();
     }

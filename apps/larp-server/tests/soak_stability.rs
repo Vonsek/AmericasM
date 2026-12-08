@@ -357,17 +357,11 @@ fn soak_24_clients_chaos_and_stability() {
         p4_snap.pos
     );
 
-    // Verify 3e: Legitimate in-zone shop visit succeeds and persists to characters.json!
-    let shop_zone = server
-        .character_store()
-        .shop_zones()
-        .iter()
-        .find(|z| z.id == "downtown_clothing_1")
-        .expect("default downtown_clothing_1")
-        .clone();
-    // Move client 1 to shop via server-side smooth state (grant teleport grace or move to shop).
-    // Wait: let's place client 1 at shop via legitimate admin/server teleport isn't needed if we
-    // check distance or register a nearby soak shop zone right next to Client 5!
+    // Verify 3e: Core ships zero hardcoded shop zones; explicitly registered zone accepts edit!
+    assert!(
+        server.character_store().shop_zones().is_empty(),
+        "core server must not pre-populate hardcoded shop zones"
+    );
     let c5_pos = initial_pos(5);
     server.character_store_mut().register_shop_zone(larp_mp_proto::ShopZone {
         id: "soak_boutique".to_owned(),
@@ -376,7 +370,6 @@ fn soak_24_clients_chaos_and_stability() {
         pos: c5_pos,
         radius: 10.0,
     });
-    let _ = shop_zone;
     clients[5]
         .send_shop_appearance(&ShopAppearanceRequest {
             shop_id: "soak_boutique".to_owned(),

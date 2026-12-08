@@ -34,53 +34,11 @@ pub struct CharacterRecord {
     pub appearance: CharacterAppearance,
 }
 
-/// Default Downtown, Midtown, and Westside clothing and barber shop zones.
+/// Default core shop zones — intentionally empty so core AmericasM never places hardcoded
+/// clothing/barber zones in arbitrary world locations. Servers register shop zones explicitly
+/// via Lua resources (`RegisterShopZone` / `cta-shops`) or server admin configuration.
 pub fn default_shop_zones() -> Vec<ShopZone> {
-    vec![
-        // Downtown spawn area (spawn ~[-5361, 3481, 66.8]; both zones 28-30 m away, non-overlapping).
-        ShopZone {
-            id: "downtown_clothing_1".to_owned(),
-            name: "Downtown Boutique".to_owned(),
-            kind: ShopKind::Clothing,
-            pos: [-5333.0, 3481.0, 66.8],
-            radius: 12.0,
-        },
-        ShopZone {
-            id: "harbor_barber_1".to_owned(),
-            name: "Harbor Barber".to_owned(),
-            kind: ShopKind::Barber,
-            pos: [-5361.0, 3451.0, 66.5],
-            radius: 12.0,
-        },
-        ShopZone {
-            id: "midtown_clothing_1".to_owned(),
-            name: "Midtown Boutique".to_owned(),
-            kind: ShopKind::Clothing,
-            pos: [125.0, -220.0, 54.0],
-            radius: 15.0,
-        },
-        ShopZone {
-            id: "westside_clothing_1".to_owned(),
-            name: "Westside Outfitters".to_owned(),
-            kind: ShopKind::Clothing,
-            pos: [-1190.0, -770.0, 17.0],
-            radius: 15.0,
-        },
-        ShopZone {
-            id: "midtown_barber_1".to_owned(),
-            name: "Midtown Barber".to_owned(),
-            kind: ShopKind::Barber,
-            pos: [-815.0, -184.0, 37.5],
-            radius: 12.0,
-        },
-        ShopZone {
-            id: "westside_barber_1".to_owned(),
-            name: "Westside Hair & Beard".to_owned(),
-            kind: ShopKind::Barber,
-            pos: [136.0, -1708.0, 29.3],
-            radius: 12.0,
-        },
-    ]
+    Vec::new()
 }
 
 /// Server-authoritative RP character store with JSON persistence and ShopZone gating.
@@ -648,6 +606,24 @@ mod tests {
     #[test]
     fn permanent_lock_and_shop_zone_gating() {
         let mut store = CharacterStore::new();
+        assert!(
+            store.shop_zones().is_empty(),
+            "core default_shop_zones must be empty until scripts/config register zones"
+        );
+        store.register_shop_zone(ShopZone {
+            id: "midtown_clothing_1".to_owned(),
+            name: "Midtown Boutique".to_owned(),
+            kind: ShopKind::Clothing,
+            pos: [125.0, -220.0, 54.0],
+            radius: 15.0,
+        });
+        store.register_shop_zone(ShopZone {
+            id: "midtown_barber_1".to_owned(),
+            name: "Midtown Barber".to_owned(),
+            kind: ShopKind::Barber,
+            pos: [-815.0, -184.0, 37.5],
+            radius: 12.0,
+        });
         let cta = "cta:0123456789abcdef0123456789abcdef";
         let create = CharacterCreateRequest {
             appearance: CharacterAppearance {
@@ -711,27 +687,34 @@ mod tests {
     }
 
     #[test]
-    fn downtown_spawn_shop_zones_are_nearby_and_gated() {
+    fn registered_shop_zones_are_explicit_and_gated() {
         let spawn = [-5361.0_f32, 3481.0, 66.8];
         let mut store = CharacterStore::new();
+        assert!(
+            default_shop_zones().is_empty() && store.shop_zones().is_empty(),
+            "core must ship zero hardcoded shop zones"
+        );
 
-        let clothing = store
-            .shop_zones()
-            .iter()
-            .find(|z| z.id == "downtown_clothing_1")
-            .expect("downtown_clothing_1 default zone missing")
-            .clone();
-        let barber = store
-            .shop_zones()
-            .iter()
-            .find(|z| z.id == "harbor_barber_1")
-            .expect("harbor_barber_1 default zone missing")
-            .clone();
+        let clothing = ShopZone {
+            id: "script_clothing_1".to_owned(),
+            name: "Script Clothing Boutique".to_owned(),
+            kind: ShopKind::Clothing,
+            pos: [-5333.0, 3481.0, 66.8],
+            radius: 12.0,
+        };
+        let barber = ShopZone {
+            id: "script_barber_1".to_owned(),
+            name: "Script Barber Shop".to_owned(),
+            kind: ShopKind::Barber,
+            pos: [-5361.0, 3451.0, 66.5],
+            radius: 12.0,
+        };
+        store.register_shop_zone(clothing.clone());
+        store.register_shop_zone(barber.clone());
 
+        assert_eq!(store.shop_zones().len(), 2);
         assert_eq!(clothing.kind, ShopKind::Clothing);
-        assert_eq!(clothing.name, "Downtown Boutique");
         assert_eq!(barber.kind, ShopKind::Barber);
-        assert_eq!(barber.name, "Harbor Barber");
 
         let d_cloth = dist_3d(spawn, clothing.pos);
         let d_barber = dist_3d(spawn, barber.pos);

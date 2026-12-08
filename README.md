@@ -2,7 +2,7 @@
 
 AmericasM is a clean-room multiplayer framework written in Rust for running dedicated N-player servers, sandboxed Lua 5.4 resources, positional voice, WebView2 NUI overlays, and a host-agnostic `.asi` client (`cta_mp.asi`).
 
-The repository holds only the multiplayer crates, server binaries, example resources, and modding SDK. It contains no emulator code, game files, memory offsets, byte signatures, or proprietary binaries.
+The repository holds only the multiplayer crates, server binaries, example resources, generic masked AOB signature profile (`cta-signatures.toml`), and modding SDK. It contains no emulator code, game files, hardcoded memory offsets, or proprietary binaries.
 
 ## How it fits together
 
@@ -125,15 +125,19 @@ Streamed custom assets (`cta-vfs`) are verified by BLAKE3 hash and stored under 
 
 ## Documentation
 
+- [Host Integration Guide](docs/HOST_INTEGRATION.md)
+- [Runtime AOB Signature Profile](cta-signatures.toml)
 - [Server Admin Guide](docs/SERVER_ADMIN_GUIDE.md)
 - [Modding and Scripting SDK](docs/MODDING_SDK.md)
 - [Lua 5.4 API Reference](docs/CTA_LUA_API.md)
 - [LuaLS Stubs](sdk/cta_natives.lua)
+- [Design System](DESIGN.md)
+- [Product Specification](PRODUCT.md)
 - [Legal Notice & Disclaimer](DISCLAIMER.md)
 
 ## Legal Notice & Disclaimer
 
-AmericasM is an independent, clean-room, open-source networking and Lua 5.4 scripting framework. It is unaffiliated with and not endorsed by any game publisher, developer, or platform holder. This repository contains zero proprietary game files, assets, code, memory offsets, byte signatures, keys, emulator code, or DRM/online-service bypasses. Users must supply their own legally obtained software and comply with all applicable laws and terms of service. Any third-party trademarks belong to their respective owners. See [DISCLAIMER.md](DISCLAIMER.md) for the full notice.
+AmericasM is an independent, clean-room, open-source networking and Lua 5.4 scripting framework. It is unaffiliated with and not endorsed by any game publisher, developer, or platform holder. This repository contains zero proprietary game files, assets, code, hardcoded memory offsets, keys, emulator code, or DRM/online-service bypasses. Users must supply their own legally obtained software and comply with all applicable laws and terms of service. Any third-party trademarks belong to their respective owners. See [DISCLAIMER.md](DISCLAIMER.md) for the full notice.
 
 ## License
 

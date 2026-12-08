@@ -174,3 +174,28 @@ fn parallel_tiled_scan_resolves_large_synthetic_section() {
         ]
     );
 }
+
+#[test]
+fn workspace_cta_signatures_toml_parses_cleanly() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let toml_path = manifest_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root")
+        .join("cta-signatures.toml");
+    let profile = SignatureProfile::from_toml_file(&toml_path)
+        .expect("root cta-signatures.toml must parse cleanly");
+    assert_eq!(profile.signatures.len(), 56);
+    let mut names = std::collections::BTreeSet::new();
+    for sig in &profile.signatures {
+        assert!(
+            names.insert(sig.name.clone()),
+            "duplicate signature name: {}",
+            sig.name
+        );
+        let pat = Pattern::parse_tls_safe(&sig.pattern).expect("pattern must parse");
+        assert!(!pat.is_empty());
+    }
+    assert!(names.contains("script_tick_call_site"));
+    assert!(names.contains("create_thread"));
+}
