@@ -841,8 +841,13 @@ fn standalone_world_sync_math_guards_veh_crash_log_and_host_abi() {
         parsed.data_mp_dir.as_deref(),
         Some(std::path::Path::new(mp_dir_str))
     );
+    let _abi_guard = SHARED_HOST_ABI_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     assert!(unsafe { americasm::cta_mp_init_host_abi(&valid_abi) });
 }
+
+static SHARED_HOST_ABI_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[test]
 fn p0_18_p1_14_p2_05_p2_06_untag_model_info_writecopy_stack_veh_and_page_cache() {
@@ -959,6 +964,9 @@ fn p0_18_p1_14_p2_05_p2_06_untag_model_info_writecopy_stack_veh_and_page_cache()
         data_mp_dir_utf8: std::ptr::null(),
         data_mp_dir_len: 0,
     };
+    let _abi_guard = SHARED_HOST_ABI_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     assert!(unsafe { americasm::cta_mp_init_host_abi(&abi_with_alloc) });
     let _ = americasm_hook::TrampolineMem::allocate_and_seal(sample_addr, &[0xC3]);
     assert!(
@@ -1994,7 +2002,7 @@ fn v1_1_1_diagnostic_log_dual_paths_redaction_timestamp_and_256k_cap() {
         resolve_log_paths, sanitize_log_text,
     };
 
-    assert_eq!(CLIENT_VERSION, "1.1.1");
+    assert_eq!(CLIENT_VERSION, env!("CARGO_PKG_VERSION"));
     assert_eq!(DIAGNOSTIC_LOG_FILENAME, "americasm.log");
     assert_eq!(MAX_LOG_BYTES, 256 * 1024);
 
@@ -2025,7 +2033,7 @@ fn v1_1_1_diagnostic_log_dual_paths_redaction_timestamp_and_256k_cap() {
         "masterlist",
         "url=https://americasm.tech status=ok servers=3",
     );
-    assert!(line.contains("[v1.1.1 proto=2]"));
+    assert!(line.contains(&format!("[v{CLIENT_VERSION} proto=2]")));
     assert!(line.contains("[masterlist]"));
     assert!(line.contains("servers=3"));
 
