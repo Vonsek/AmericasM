@@ -42,7 +42,18 @@ pub const LUA_DB_TIMEOUT: Duration = Duration::from_millis(25);
 const FLUSH_DB_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Latest schema migration version applied by [`ServerDb`].
-pub const CURRENT_SCHEMA_VERSION: i64 = 3;
+pub const CURRENT_SCHEMA_VERSION: i64 = 4;
+
+/// Persisted world vehicle record stored in SQLite WAL (`world_vehicles`) so synced & parked
+/// vehicles survive player relogs and server restarts.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PersistedWorldVehicle {
+    pub net_id: u32,
+    pub model: u64,
+    pub pos: [f32; 3],
+    pub rot_quat: [f32; 4],
+    pub routing_bucket: u32,
+}
 
 /// Initial snapshot loaded from SQLite WAL (and optional legacy `.json` auto-import) on boot.
 #[derive(Debug, Default)]
@@ -51,6 +62,7 @@ pub struct LoadedDbSnapshot {
     pub economy_accounts: Vec<PlayerAccount>,
     pub bans: Vec<BanEntry>,
     pub whitelist_ids: Vec<String>,
+    pub world_vehicles: Vec<PersistedWorldVehicle>,
     pub imported_legacy_characters: usize,
     pub imported_legacy_economy: usize,
     pub imported_legacy_bans: usize,
@@ -62,6 +74,7 @@ enum DbCommand {
     UpsertEconomy(PlayerAccount),
     ReplaceBans(Vec<BanEntry>),
     ReplaceWhitelist(Vec<String>),
+    ReplaceWorldVehicles(Vec<PersistedWorldVehicle>),
     Flush(mpsc::SyncSender<Result<(), String>>),
     Shutdown(mpsc::SyncSender<Result<(), String>>),
 }
@@ -118,6 +131,11 @@ impl ServerDbHandle {
     /// Non-blocking off-tick enqueue replacing the persisted whitelist table snapshot.
     pub fn enqueue_replace_whitelist(&self, ids: Vec<String>) {
         self.try_enqueue(DbCommand::ReplaceWhitelist(ids), "whitelist");
+    }
+
+    /// Non-blocking off-tick enqueue replacing the persisted world vehicles table snapshot.
+    pub fn enqueue_replace_world_vehicles(&self, vehicles: Vec<PersistedWorldVehicle>) {
+        self.try_enqueue(DbCommand::ReplaceWorldVehicles(vehicles), "world_vehicles");
     }
 
     fn try_enqueue(&self, cmd: DbCommand, kind: &'static str) {
@@ -329,6 +347,7 @@ impl ServerDb {
             }
         }
         snapshot.whitelist_ids = load_whitelist(&conn)?;
+        snapshot.world_vehicles = load_world_vehicles(&conn)?;
 
         // Open a dedicated WAL-mode SQLite connection exclusively for sandboxed Lua queries so
         // `lua_interrupt.interrupt()` on a slow Lua query can NEVER abort authoritative persistence!
@@ -387,6 +406,10 @@ impl ServerDb {
 
     pub fn enqueue_replace_whitelist(&self, ids: Vec<String>) {
         self.handle.enqueue_replace_whitelist(ids);
+    }
+
+    pub fn enqueue_replace_world_vehicles(&self, vehicles: Vec<PersistedWorldVehicle>) {
+        self.handle.enqueue_replace_world_vehicles(vehicles);
     }
 
     pub fn flush(&self) -> Result<(), String> {
@@ -561,6 +584,35 @@ fn run_migrations(conn: &mut Connection) -> Result<i64, String> {
             .map_err(|e| format!("migration v3 commit failed: {e}"))?;
     }
 
+    if current < 4 {
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| format!("migration v4 begin failed: {e}"))?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS world_vehicles (
+                 net_id INTEGER PRIMARY KEY,
+                 model INTEGER NOT NULL,
+                 pos_x REAL NOT NULL,
+                 pos_y REAL NOT NULL,
+                 pos_z REAL NOT NULL,
+                 qx REAL NOT NULL,
+                 qy REAL NOT NULL,
+                 qz REAL NOT NULL,
+                 qw REAL NOT NULL,
+                 routing_bucket INTEGER NOT NULL DEFAULT 0,
+                 updated_unix_secs INTEGER NOT NULL
+             );",
+        )
+        .map_err(|e| format!("migration v4 DDL failed: {e}"))?;
+        tx.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, name, applied_unix_secs) VALUES (?1, ?2, ?3)",
+            params![4i64, "004_world_vehicles_table", now_unix_i64()],
+        )
+        .map_err(|e| format!("migration v4 record failed: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("migration v4 commit failed: {e}"))?;
+    }
+
     Ok(CURRENT_SCHEMA_VERSION)
 }
 
@@ -579,7 +631,8 @@ fn worker_loop(mut conn: Connection, rx: mpsc::Receiver<DbCommand>, inner: Arc<D
             DbCommand::UpsertCharacter(_)
             | DbCommand::UpsertEconomy(_)
             | DbCommand::ReplaceBans(_)
-            | DbCommand::ReplaceWhitelist(_) => {
+            | DbCommand::ReplaceWhitelist(_)
+            | DbCommand::ReplaceWorldVehicles(_) => {
                 let mut batch = Vec::with_capacity(8);
                 batch.push(cmd);
                 while batch.len() < MAX_WRITE_BATCH {
@@ -588,7 +641,8 @@ fn worker_loop(mut conn: Connection, rx: mpsc::Receiver<DbCommand>, inner: Arc<D
                             next @ (DbCommand::UpsertCharacter(_)
                             | DbCommand::UpsertEconomy(_)
                             | DbCommand::ReplaceBans(_)
-                            | DbCommand::ReplaceWhitelist(_)),
+                            | DbCommand::ReplaceWhitelist(_)
+                            | DbCommand::ReplaceWorldVehicles(_)),
                         ) => batch.push(next),
                         Ok(other) => {
                             deferred = Some(other);
@@ -669,6 +723,7 @@ fn apply_write_batch(conn: &mut Connection, batch: Vec<DbCommand>) -> Result<(),
             DbCommand::UpsertEconomy(acc) => upsert_economy_in_tx(&tx, &acc, now)?,
             DbCommand::ReplaceBans(entries) => replace_bans_in_tx(&tx, &entries)?,
             DbCommand::ReplaceWhitelist(ids) => replace_whitelist_in_tx(&tx, &ids, now)?,
+            DbCommand::ReplaceWorldVehicles(vehs) => replace_world_vehicles_in_tx(&tx, &vehs, now)?,
             _ => {}
         }
     }
@@ -932,6 +987,77 @@ fn load_whitelist(conn: &Connection) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     for row in rows {
         out.push(row.map_err(|e| format!("decode whitelist row failed: {e}"))?);
+    }
+    Ok(out)
+}
+
+fn replace_world_vehicles_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    vehicles: &[PersistedWorldVehicle],
+    now: i64,
+) -> Result<(), String> {
+    tx.execute("DELETE FROM world_vehicles", [])
+        .map_err(|e| format!("clear world_vehicles failed: {e}"))?;
+    for v in vehicles {
+        tx.execute(
+            "INSERT OR REPLACE INTO world_vehicles (
+                 net_id, model, pos_x, pos_y, pos_z, qx, qy, qz, qw, routing_bucket, updated_unix_secs
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                i64::from(v.net_id),
+                v.model as i64,
+                f64::from(v.pos[0]),
+                f64::from(v.pos[1]),
+                f64::from(v.pos[2]),
+                f64::from(v.rot_quat[0]),
+                f64::from(v.rot_quat[1]),
+                f64::from(v.rot_quat[2]),
+                f64::from(v.rot_quat[3]),
+                i64::from(v.routing_bucket),
+                now,
+            ],
+        )
+        .map_err(|e| format!("insert world_vehicle {} failed: {e}", v.net_id))?;
+    }
+    Ok(())
+}
+
+fn load_world_vehicles(conn: &Connection) -> Result<Vec<PersistedWorldVehicle>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT net_id, model, pos_x, pos_y, pos_z, qx, qy, qz, qw, routing_bucket
+             FROM world_vehicles ORDER BY net_id ASC",
+        )
+        .map_err(|e| format!("prepare load_world_vehicles failed: {e}"))?;
+    let rows = stmt
+        .query_map([], |row| {
+            let net_id_i64: i64 = row.get(0)?;
+            let model_i64: i64 = row.get(1)?;
+            let bucket_i64: i64 = row.get(9)?;
+            Ok(PersistedWorldVehicle {
+                net_id: net_id_i64.clamp(0, i64::from(u32::MAX)) as u32,
+                model: model_i64 as u64,
+                pos: [
+                    row.get::<_, f64>(2)? as f32,
+                    row.get::<_, f64>(3)? as f32,
+                    row.get::<_, f64>(4)? as f32,
+                ],
+                rot_quat: [
+                    row.get::<_, f64>(5)? as f32,
+                    row.get::<_, f64>(6)? as f32,
+                    row.get::<_, f64>(7)? as f32,
+                    row.get::<_, f64>(8)? as f32,
+                ],
+                routing_bucket: bucket_i64.clamp(0, i64::from(u32::MAX)) as u32,
+            })
+        })
+        .map_err(|e| format!("query load_world_vehicles failed: {e}"))?;
+    let mut out = Vec::new();
+    for row in rows {
+        let v = row.map_err(|e| format!("decode world_vehicle row failed: {e}"))?;
+        if v.net_id != 0 && v.model != 0 && v.pos.iter().all(|c| c.is_finite()) {
+            out.push(v);
+        }
     }
     Ok(out)
 }

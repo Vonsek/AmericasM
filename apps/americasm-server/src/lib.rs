@@ -37,8 +37,8 @@ pub use config::{
     MAX_ALLOWED_CLIENT_BUILDS, ServerConfig, resolve_client_build_hash,
 };
 pub use db::{
-    CURRENT_SCHEMA_VERSION, DB_QUEUE_CAPACITY, LUA_DB_TIMEOUT, LoadedDbSnapshot, ServerDb,
-    ServerDbHandle,
+    CURRENT_SCHEMA_VERSION, DB_QUEUE_CAPACITY, LUA_DB_TIMEOUT, LoadedDbSnapshot,
+    PersistedWorldVehicle, ServerDb, ServerDbHandle,
 };
 pub use economy::{
     DEFAULT_MAX_INVENTORY_WEIGHT, DEFAULT_STARTING_BANK, DEFAULT_STARTING_CASH, ECONOMY_BAG_KEY,

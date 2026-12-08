@@ -24,6 +24,20 @@ pub const MIGRATION_HYSTERESIS_M: f32 = 15.0;
 /// Maximum concurrent authoritative networked vehicles tracked by the server (anti-DoS cap).
 pub const MAX_AUTHORITATIVE_VEHICLES: usize = 256;
 
+/// Wire flag bit in `VehicleState.flags` indicating a OneSync zone population-owner ambient street
+/// vehicle promotion (registered as unowned `PlayerId::NONE` so any player can adopt and drive it).
+pub const VEHICLE_FLAG_AMBIENT_PROMOTE: u16 = 0x8000;
+
+/// Maximum synced ambient street vehicles promoted within [`ONESYNC_ZONE_RADIUS_M`] of a zone.
+pub const MAX_AMBIENT_VEHICLES_PER_ZONE: usize = 12;
+
+/// Spatial zone radius (meters) used for OneSync ambient vehicle density & deduplication.
+pub const ONESYNC_ZONE_RADIUS_M: f32 = 160.0;
+
+/// Minimum spacing (meters) between a newly promoted ambient street vehicle and any existing
+/// authoritative vehicle in the same routing bucket (eliminates duplicate overlap spawns).
+const AMBIENT_PROMOTE_DEDUP_DIST_M: f32 = 5.5;
+
 /// Maximum authoritative vehicles a single player may simultaneously create/own.
 pub const MAX_VEHICLES_PER_PLAYER: usize = 4;
 
@@ -94,6 +108,96 @@ impl EntityAuthority {
     #[inline]
     pub fn set_current_tick(&mut self, tick: u64) {
         self.current_tick = tick;
+    }
+
+    /// Loads a SQLite-persisted parked vehicle on server boot as an unowned world entity
+    /// (`PlayerId::NONE`) so any player can walk up, enter, and drive it after a relog or restart.
+    pub fn load_persisted_vehicle(
+        &mut self,
+        net_id: NetEntityId,
+        model: u64,
+        pos: [f32; 3],
+        rot_quat: [f32; 4],
+        bucket: u32,
+    ) {
+        if !net_id.is_valid()
+            || model == 0
+            || self.vehicles.len() >= MAX_AUTHORITATIVE_VEHICLES
+            || self.find_idx(net_id).is_ok()
+        {
+            return;
+        }
+        let state = VehicleState {
+            net_id,
+            owner: PlayerId::NONE,
+            model,
+            pos,
+            rot_quat,
+            vel: [0.0; 3],
+            ang_vel: [0.0; 3],
+            steer_angle: 0.0,
+            flags: 0,
+            seat_occupants: Vec::new(),
+        };
+        let insert_at = self.find_idx(net_id).unwrap_or_else(|i| i);
+        self.vehicles.insert(insert_at, state);
+        self.last_active_tick.insert(net_id, self.current_tick);
+        if bucket != DEFAULT_ROUTING_BUCKET {
+            self.buckets.insert(net_id, bucket);
+        }
+    }
+
+    /// Counts authoritative vehicles in `bucket` within `radius_m` meters of `pos`.
+    pub fn count_nearby_in_bucket(&self, pos: [f32; 3], bucket: u32, radius_m: f32) -> usize {
+        let r_sq = radius_m * radius_m;
+        self.vehicles
+            .iter()
+            .filter(|v| self.bucket_of(v.net_id) == bucket && dist_3d_sq(v.pos, pos) <= r_sq)
+            .count()
+    }
+
+    /// Promotes an ambient street vehicle reported by the zone's OneSync population owner into a
+    /// server-authoritative unowned (`PlayerId::NONE`) vehicle, deduplicating overlaps and capping
+    /// per-zone density.
+    pub fn promote_ambient_vehicle(
+        &mut self,
+        bucket: u32,
+        mut state: VehicleState,
+        next_vehicle_id: &mut u32,
+    ) -> Option<NetEntityId> {
+        if state.model == 0 || self.vehicles.len() >= MAX_AUTHORITATIVE_VEHICLES {
+            return None;
+        }
+        let dedup_sq = AMBIENT_PROMOTE_DEDUP_DIST_M * AMBIENT_PROMOTE_DEDUP_DIST_M;
+        let zone_sq = ONESYNC_ZONE_RADIUS_M * ONESYNC_ZONE_RADIUS_M;
+        let mut zone_count = 0usize;
+        for existing in &self.vehicles {
+            if self.bucket_of(existing.net_id) != bucket {
+                continue;
+            }
+            let d2 = dist_3d_sq(existing.pos, state.pos);
+            if d2 <= dedup_sq {
+                return None;
+            }
+            if d2 <= zone_sq {
+                zone_count += 1;
+            }
+        }
+        if zone_count >= MAX_AMBIENT_VEHICLES_PER_ZONE {
+            return None;
+        }
+        let net_id = alloc_id(next_vehicle_id, &self.vehicles);
+        state.net_id = net_id;
+        state.owner = PlayerId::NONE;
+        state.flags &= !VEHICLE_FLAG_AMBIENT_PROMOTE;
+        state.seat_occupants.clear();
+        let insert_at = self.find_idx(net_id).unwrap_or_else(|i| i);
+        self.vehicles.insert(insert_at, state);
+        self.last_active_tick.insert(net_id, self.current_tick);
+        if bucket != DEFAULT_ROUTING_BUCKET {
+            self.buckets.insert(net_id, bucket);
+        }
+        Some(net_id)
     }
 
     /// Evicts unoccupied vehicles whose last activity is older than `idle_ttl_ticks` ticks,

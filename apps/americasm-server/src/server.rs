@@ -45,9 +45,11 @@ use crate::asset_http::AssetHttpServer;
 use crate::bans::{BanEntry, BanList, canonicalize_ip};
 use crate::character_store::{CHARACTER_BAG_KEY, CharacterStore};
 use crate::config::{ServerConfig, resolve_client_build_hash};
-use crate::db::{ServerDb, ServerDbHandle};
+use crate::db::{PersistedWorldVehicle, ServerDb, ServerDbHandle};
 use crate::economy::{ECONOMY_BAG_KEY, EconomyStore, PlayerAccount};
-use crate::entity_authority::{EntityAuthority, VehicleAuthError};
+use crate::entity_authority::{
+    EntityAuthority, ONESYNC_ZONE_RADIUS_M, VEHICLE_FLAG_AMBIENT_PROMOTE, VehicleAuthError,
+};
 use crate::interest::{CREATOR_ROUTING_BUCKET_BASE, DEFAULT_ROUTING_BUCKET};
 use crate::lag_comp::LagCompensator;
 use crate::rcon::RconServer;
@@ -1352,6 +1354,8 @@ pub struct Server {
     last_broadcast: Instant,
     last_telemetry_log: Instant,
     last_housekeeping: Instant,
+    last_pop_owner_sync: Instant,
+    world_vehicles_dirty: bool,
     tick_interval: Duration,
     client_timeout: Duration,
     server_tick: u32,
@@ -1438,7 +1442,7 @@ impl Server {
         }
         handshake_ctx.set_game_build_hash(allowed_build_hashes[0]);
 
-        let (db, bans, character_store, economy, mut whitelist) =
+        let (db, bans, character_store, economy, mut whitelist, persisted_vehicles) =
             if let Some(db_path) = &config.db_path {
                 let (server_db, snap) = ServerDb::open(
                     db_path,
@@ -1471,6 +1475,7 @@ impl Server {
                     CharacterStore::from_records(snap.characters),
                     EconomyStore::from_accounts(snap.economy_accounts),
                     db_whitelist,
+                    snap.world_vehicles,
                 )
             } else {
                 let bans = match &config.bans_path {
@@ -1485,7 +1490,14 @@ impl Server {
                     Some(path) => EconomyStore::load_or_empty(path),
                     None => EconomyStore::new(),
                 };
-                (None, bans, character_store, economy, BTreeSet::new())
+                (
+                    None,
+                    bans,
+                    character_store,
+                    economy,
+                    BTreeSet::new(),
+                    Vec::new(),
+                )
             };
         let mut whitelist_seeded_from_config = false;
         for raw_id in &config.whitelist_ids {
@@ -1576,6 +1588,25 @@ impl Server {
             ..SpDisableSwitches::default()
         };
 
+        let mut entity_authority = EntityAuthority::new();
+        let mut max_persisted_vid = 0u32;
+        for pv in persisted_vehicles {
+            max_persisted_vid = max_persisted_vid.max(pv.net_id);
+            entity_authority.load_persisted_vehicle(
+                NetEntityId(pv.net_id),
+                pv.model,
+                pv.pos,
+                pv.rot_quat,
+                pv.routing_bucket,
+            );
+        }
+        if !entity_authority.is_empty() {
+            tracing::info!(
+                count = entity_authority.len(),
+                "loaded persisted world vehicles from SQLite WAL"
+            );
+        }
+
         let mut server = Self {
             config,
             socket,
@@ -1591,7 +1622,7 @@ impl Server {
             discover_global_bucket: TokenBucket::new(100.0, 100.0, now),
             discover_ip_buckets: HashMap::new(),
             state_bags,
-            entity_authority: EntityAuthority::new(),
+            entity_authority,
             lag_comp: LagCompensator::new(),
             world_state: WorldStateManager::new(),
             sp_switches,
@@ -1616,12 +1647,14 @@ impl Server {
             last_broadcast: now,
             last_telemetry_log: now,
             last_housekeeping: now,
+            last_pop_owner_sync: now,
+            world_vehicles_dirty: false,
             tick_interval,
             client_timeout,
             server_tick: 0,
             next_player_id: 1,
             next_bot_num: 1,
-            next_vehicle_id: 1,
+            next_vehicle_id: max_persisted_vid.saturating_add(1).max(1),
             next_connecting_token: 1,
             manifest_revision: 1,
             pending_sessions: HashMap::new(),
@@ -3646,13 +3679,17 @@ impl Server {
             if self.bans.prune_expired(now_unix) > 0 {
                 self.persist_bans();
             }
-            // GC unoccupied vehicles idle > 5 minutes so cumulative spawns never hit permanent 256 cap (`P0-09`).
+            // GC unoccupied vehicles idle > 60 minutes so parked cars persist cleanly across relogs
+            // without permanently exhausting the 256-vehicle server cap.
             let idle_ttl_ticks = u64::from(self.config.tick_rate_hz)
-                .saturating_mul(300)
-                .max(300);
+                .saturating_mul(3600)
+                .max(3600);
             let evicted = self
                 .entity_authority
                 .gc_idle_unoccupied(u64::from(self.server_tick), idle_ttl_ticks);
+            if !evicted.is_empty() {
+                self.world_vehicles_dirty = true;
+            }
             for net_id in evicted {
                 self.vehicles.remove(&net_id);
                 self.state_bags.remove_entity(net_id);
@@ -3661,6 +3698,14 @@ impl Server {
                     c.seen_vehicles.remove(raw_vid);
                 }
             }
+            if self.world_vehicles_dirty {
+                self.world_vehicles_dirty = false;
+                self.persist_world_vehicles();
+            }
+        }
+        if now.saturating_duration_since(self.last_pop_owner_sync) >= Duration::from_secs(1) {
+            self.last_pop_owner_sync = now;
+            self.sync_onesync_zone_population_owners();
         }
 
         // 3. Broadcast tick (fixed-phase deadline prevents sawtooth jitter; clamp only on >2 tick overrun).
@@ -3793,6 +3838,10 @@ impl Server {
         self.addr_to_id.clear();
         self.session_to_id.clear();
         self.bots.clear();
+        if self.world_vehicles_dirty {
+            self.world_vehicles_dirty = false;
+            self.persist_world_vehicles();
+        }
         self.vehicles.clear();
         self.owner_vehicle.clear();
         self.entity_authority.clear();
@@ -5333,6 +5382,31 @@ impl Server {
         {
             return;
         }
+        // Handle OneSync zone population-owner ambient street vehicle promotion (unowned `PlayerId::NONE`
+        // so any player can walk up, enter, and drive it without consuming per-player vehicle quota!).
+        if !state.net_id.is_valid() && (state.flags & VEHICLE_FLAG_AMBIENT_PROMOTE) != 0 {
+            let is_pop_owner = matches!(
+                self.state_bags
+                    .get(BagTarget::Player(client_id), "world:pop_owner"),
+                Some(BagValue::Bool(true))
+            );
+            if !is_pop_owner {
+                return;
+            }
+            let sender_bucket = match self.clients.get(&client_id) {
+                Some(c) => c.routing_bucket,
+                None => return,
+            };
+            if self
+                .entity_authority
+                .promote_ambient_vehicle(sender_bucket, state, &mut self.next_vehicle_id)
+                .is_some()
+            {
+                self.world_vehicles_dirty = true;
+            }
+            return;
+        }
+
         // Rate-limit NEW vehicle entity registrations to prevent entity-table DoS floods.
         let is_new_spawn =
             !state.net_id.is_valid() || self.entity_authority.vehicle(state.net_id).is_none();
@@ -5413,6 +5487,7 @@ impl Server {
         };
         match res {
             Ok((net_id, created)) => {
+                self.world_vehicles_dirty = true;
                 if pkt_seq != 0 {
                     let authority = &self.entity_authority;
                     if let Some(c) = self.clients.get_mut(&client_id) {
@@ -7361,6 +7436,82 @@ impl Server {
             && let Err(err) = self.bans.save(path)
         {
             tracing::error!(path = %path.display(), %err, "failed to persist bans.json");
+        }
+    }
+
+    fn persist_world_vehicles(&self) {
+        let Some(db) = &self.db else {
+            return;
+        };
+        let list: Vec<PersistedWorldVehicle> = self
+            .entity_authority
+            .vehicles_slice()
+            .iter()
+            .filter(|v| v.net_id.is_valid() && v.model != 0 && v.pos.iter().all(|c| c.is_finite()))
+            .map(|v| PersistedWorldVehicle {
+                net_id: v.net_id.raw(),
+                model: v.model,
+                pos: v.pos,
+                rot_quat: v.rot_quat,
+                routing_bucket: self.entity_authority.bucket_of(v.net_id),
+            })
+            .collect();
+        db.enqueue_replace_world_vehicles(list);
+    }
+
+    /// Assigns OneSync zone population ownership (`"world:pop_owner"` replicated player State Bag).
+    ///
+    /// Within each 250 m spatial zone (scoped by routing bucket), at most ONE player (lowest
+    /// `PlayerId`) receives `world:pop_owner = true` — and ONLY while fewer than 6 synced server
+    /// vehicles exist within `ONESYNC_ZONE_RADIUS_M`. Once a zone is populated (or when another
+    /// player joins / relogs), `world:pop_owner = false` instructs clients to suppress local random
+    /// vehicle spawns and render the exact server-synced vehicles instead.
+    fn sync_onesync_zone_population_owners(&mut self) {
+        const ZONE_CELL_M: f32 = 250.0;
+        const ZONE_TARGET_MIN_VEHICLES: usize = 6;
+        let mut zone_lowest: HashMap<(u32, i32, i32), PlayerId> = HashMap::new();
+        let mut client_zones: Vec<(PlayerId, [f32; 3], u32, (u32, i32, i32))> =
+            Vec::with_capacity(self.clients.len());
+        for c in self.clients.values() {
+            if !c.has_state {
+                continue;
+            }
+            let key = (
+                c.routing_bucket,
+                (c.latest_state.pos[0] / ZONE_CELL_M).floor() as i32,
+                (c.latest_state.pos[1] / ZONE_CELL_M).floor() as i32,
+            );
+            zone_lowest
+                .entry(key)
+                .and_modify(|cur| {
+                    if c.player_id.raw() < cur.raw() {
+                        *cur = c.player_id;
+                    }
+                })
+                .or_insert(c.player_id);
+            client_zones.push((c.player_id, c.latest_state.pos, c.routing_bucket, key));
+        }
+        for (pid, pos, bucket, key) in client_zones {
+            let is_lowest = zone_lowest.get(&key) == Some(&pid);
+            let nearby =
+                self.entity_authority
+                    .count_nearby_in_bucket(pos, bucket, ONESYNC_ZONE_RADIUS_M);
+            let want_owner = is_lowest && nearby < ZONE_TARGET_MIN_VEHICLES;
+            let target = BagTarget::Player(pid);
+            let already = matches!(
+                self.state_bags.get(target, "world:pop_owner"),
+                Some(BagValue::Bool(cur)) if *cur == want_owner
+            );
+            if !already {
+                let delta = self.state_bags.apply_authoritative(
+                    target,
+                    "world:pop_owner".to_owned(),
+                    BagValue::Bool(want_owner),
+                    true,
+                );
+                self.pending_state_bag_deltas
+                    .insert((target, "world:pop_owner".to_owned()), delta);
+            }
         }
     }
 

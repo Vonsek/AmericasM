@@ -6,8 +6,43 @@
 //! - Server-authoritative clock & weather sync (`CClock::SetTime`, `g_ClockScriptPaused`,
 //!   `CWeather::FindIndex` / `ForceNow` / `SetOverTime`, clean release on disconnect)
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+/// Wire flag bit requesting server-side OneSync ambient street vehicle promotion (`owner = NONE`).
+pub const VEHICLE_FLAG_AMBIENT_PROMOTE: u16 = 0x8000;
+
+static BLOCK_AMBIENT_VEHICLES: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    static IN_MP_VEHICLE_SPAWN: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Enables or disables blocking of local random engine vehicle spawns (`CVehicleFactory::CreateVehicle + 8`).
+pub fn set_block_ambient_vehicles(block: bool) {
+    BLOCK_AMBIENT_VEHICLES.store(block, Ordering::Release);
+}
+
+/// Returns `true` when the ambient vehicle gate hook should suppress a non-MP vehicle spawn.
+#[inline]
+pub fn should_block_ambient_vehicle_spawn() -> bool {
+    BLOCK_AMBIENT_VEHICLES.load(Ordering::Acquire) && !IN_MP_VEHICLE_SPAWN.with(Cell::get)
+}
+
+struct MpVehSpawnGuard;
+impl MpVehSpawnGuard {
+    fn enter() -> Self {
+        IN_MP_VEHICLE_SPAWN.with(|c| c.set(true));
+        Self
+    }
+}
+impl Drop for MpVehSpawnGuard {
+    fn drop(&mut self) {
+        IN_MP_VEHICLE_SPAWN.with(|c| c.set(false));
+    }
+}
 
 use americasm_proto::{NetEntityId, PlayerId, PlayerState, VehicleState, WorldEnvState};
 
@@ -259,6 +294,7 @@ pub struct StandaloneWorldSync {
     vehicles: HashMap<NetEntityId, RemoteVehicle>,
     pending_ped_models: HashMap<u64, PendingPedModel>,
     pending_veh_models: HashMap<u64, Instant>,
+    promoted_local_vehs: HashMap<usize, Instant>,
     pending_local_swap: Option<PendingLocalModelSwap>,
     env: EnvSyncState,
     last_friendly_attack_local_ped: usize,
@@ -286,6 +322,18 @@ impl StandaloneWorldSync {
 
     pub fn active_vehicle_count(&self) -> usize {
         self.vehicles.len()
+    }
+
+    /// Returns the server `NetEntityId` if `veh_ptr` is a tracked server-synced vehicle (allowing
+    /// the local player to enter and drive any synced parked car seamlessly under its canonical ID).
+    pub fn net_id_for_veh_ptr(&self, veh_ptr: usize) -> Option<NetEntityId> {
+        if veh_ptr < MIN_USER_ADDR {
+            return None;
+        }
+        self.vehicles
+            .iter()
+            .find(|(_, rv)| rv.veh_ptr == veh_ptr)
+            .map(|(&vid, _)| vid)
     }
 
     pub fn queue_env_state(&mut self, env: WorldEnvState) {
@@ -477,6 +525,7 @@ impl StandaloneWorldSync {
         title: DiscoveredTitle,
         local_ped: usize,
         local_pos: [f32; 3],
+        local_veh_ptr: Option<usize>,
         remote_players: &[(PlayerId, PlayerState)],
         remote_vehicles: &[(NetEntityId, VehicleState)],
         control_env: bool,
@@ -522,9 +571,105 @@ impl StandaloneWorldSync {
             );
         }
 
-        // 3. Reconcile remote vehicles (CreateVehicle + PostCreateFinalize + QueueAdd + 6-DOF SetMatrix).
+        // 3. Reconcile remote vehicles (adopt existing local match or CreateVehicle + 6-DOF SetMatrix).
         unsafe {
-            self.sync_remote_vehicles(title.base, &title.resolved, &ws, remote_vehicles, now);
+            self.sync_remote_vehicles(
+                title.base,
+                &title.resolved,
+                &ws,
+                local_veh_ptr,
+                remote_vehicles,
+                now,
+            );
+        }
+    }
+
+    /// OneSync ambient vehicle sync (1 Hz on main script thread):
+    /// - When `is_pop_owner == true` (empty fresh zone): promotes up to 6 nearby local ambient
+    ///   street vehicles within `120 m` to the server so all players see the exact same cars.
+    /// - When `is_pop_owner == false` (populated zone / relog): cleanly despawns leftover local
+    ///   untracked ambient vehicles (max 4/sweep) so only server-synced vehicles exist.
+    ///
+    /// # Safety
+    /// Must run exclusively on the game's main script tick thread while `title` is valid.
+    pub unsafe fn step_onesync_ambient_vehicles(
+        &mut self,
+        title: DiscoveredTitle,
+        local_pos: [f32; 3],
+        local_veh_ptr: Option<usize>,
+        is_pop_owner: bool,
+        now: Instant,
+        out_promotions: &mut Vec<VehicleState>,
+    ) {
+        let Some(ws) = title.world_sync else {
+            return;
+        };
+        self.promoted_local_vehs
+            .retain(|_, ts| now.saturating_duration_since(*ts) < Duration::from_secs(15));
+
+        let veh_pool_global = title.base + title.resolved.veh_pool;
+        let pool_entries = scan_veh_pool_live(veh_pool_global);
+        if pool_entries.is_empty() {
+            return;
+        }
+
+        if is_pop_owner {
+            let mut candidates: Vec<(f32, usize, u64, [f32; 3], f32)> = Vec::new();
+            for (veh_ptr, model, pos, heading) in pool_entries {
+                if local_veh_ptr == Some(veh_ptr)
+                    || self.vehicles.values().any(|rv| rv.veh_ptr == veh_ptr)
+                    || self.promoted_local_vehs.contains_key(&veh_ptr)
+                {
+                    continue;
+                }
+                let d2 = dist_sq_3d(local_pos, pos);
+                if d2 > 120.0 * 120.0 {
+                    continue;
+                }
+                // Skip if already within 5.5 m of a server-tracked vehicle.
+                if self
+                    .vehicles
+                    .values()
+                    .any(|rv| dist_sq_3d(rv.last_pos, pos) <= 5.5 * 5.5)
+                {
+                    continue;
+                }
+                candidates.push((d2, veh_ptr, model, pos, heading));
+            }
+            candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+            for (_, veh_ptr, model, pos, heading) in candidates.into_iter().take(6) {
+                self.promoted_local_vehs.insert(veh_ptr, now);
+                let half = sanitize_f32(heading) * 0.5;
+                out_promotions.push(VehicleState {
+                    net_id: NetEntityId::NONE,
+                    owner: PlayerId::NONE,
+                    model,
+                    pos,
+                    rot_quat: [0.0, 0.0, half.sin(), half.cos()],
+                    vel: [0.0; 3],
+                    ang_vel: [0.0; 3],
+                    steer_angle: 0.0,
+                    flags: VEHICLE_FLAG_AMBIENT_PROMOTE,
+                    seat_occupants: Vec::new(),
+                });
+            }
+        } else {
+            let mut destroyed = 0usize;
+            for (veh_ptr, _model, pos, _heading) in pool_entries {
+                if destroyed >= 4 {
+                    break;
+                }
+                if local_veh_ptr == Some(veh_ptr)
+                    || self.vehicles.values().any(|rv| rv.veh_ptr == veh_ptr)
+                {
+                    continue;
+                }
+                if dist_sq_3d(local_pos, pos) > 220.0 * 220.0 {
+                    continue;
+                }
+                unsafe { engine_destroy_vehicle(title.base, &ws, veh_ptr) };
+                destroyed += 1;
+            }
         }
     }
 
@@ -567,6 +712,7 @@ impl StandaloneWorldSync {
         self.vehicles.clear();
         self.pending_ped_models.clear();
         self.pending_veh_models.clear();
+        self.promoted_local_vehs.clear();
         self.pending_local_swap = None;
         self.last_friendly_attack_local_ped = 0;
         self.env = EnvSyncState::default();
@@ -804,6 +950,7 @@ impl StandaloneWorldSync {
         base: usize,
         core: &ResolvedHostCore,
         ws: &ResolvedWorldSync,
+        local_veh_ptr: Option<usize>,
         remote_vehicles: &[(NetEntityId, VehicleState)],
         now: Instant,
     ) {
@@ -849,6 +996,25 @@ impl StandaloneWorldSync {
                 if st.model == 0 || self.vehicles.len() >= MAX_REMOTE_VEHICLES {
                     continue;
                 }
+                // Zero-flicker OneSync bind: if an untracked local vehicle with matching model sits
+                // within 4.5 m (e.g. just promoted by this client!), adopt it directly instead of
+                // spawning a duplicate on top of it!
+                if let Some((veh_ptr, handle, vtable)) =
+                    self.try_adopt_matching_local_vehicle(base + core.veh_pool, st.model, st.pos)
+                {
+                    self.vehicles.insert(
+                        vid,
+                        RemoteVehicle {
+                            veh_ptr,
+                            handle,
+                            vtable,
+                            model_hash: st.model,
+                            last_pos: st.pos,
+                            last_rot_quat: st.rot_quat,
+                        },
+                    );
+                    continue;
+                }
                 let Some((_, fw_model_id, model_type)) =
                     (unsafe { engine_get_model_info_from_hash(base, ws, st.model) })
                 else {
@@ -891,6 +1057,12 @@ impl StandaloneWorldSync {
             let Some(rv) = self.vehicles.get_mut(&vid) else {
                 continue;
             };
+            // Never overwrite transform while the local player is driving this exact synced vehicle!
+            if local_veh_ptr == Some(rv.veh_ptr) {
+                rv.last_pos = st.pos;
+                rv.last_rot_quat = st.rot_quat;
+                continue;
+            }
             let pos_delta_sq = dist_sq_3d(rv.last_pos, st.pos);
             let quat_dot = (rv.last_rot_quat[0] * st.rot_quat[0]
                 + rv.last_rot_quat[1] * st.rot_quat[1]
@@ -913,10 +1085,100 @@ impl StandaloneWorldSync {
             rv.last_rot_quat = st.rot_quat;
         }
     }
+
+    fn try_adopt_matching_local_vehicle(
+        &self,
+        veh_pool_global: usize,
+        model_hash: u64,
+        pos: [f32; 3],
+    ) -> Option<(usize, u32, usize)> {
+        let mut best: Option<(f32, usize)> = None;
+        for (veh_ptr, m, vpos, _) in scan_veh_pool_live(veh_pool_global) {
+            if m != model_hash || self.vehicles.values().any(|rv| rv.veh_ptr == veh_ptr) {
+                continue;
+            }
+            let d2 = dist_sq_3d(vpos, pos);
+            if d2 <= 4.5 * 4.5 && best.is_none_or(|(bd, _)| d2 < bd) {
+                best = Some((d2, veh_ptr));
+            }
+        }
+        let (_, veh_ptr) = best?;
+        let handle = read_u32_safe(veh_ptr + ENTITY_HANDLE_OFF)?;
+        let vtable = read_usize_safe(veh_ptr).filter(|&v| v >= MIN_USER_ADDR)?;
+        Some((veh_ptr, handle, vtable))
+    }
 }
 
-// ---------------------------------------------------------------------------
-// Pure, unit-testable math & lifecycle helpers (zero unsafe)
+/// Scans `VEH_POOL` (`fwPool<CVehicle>`) safely, returning `(veh_ptr, model_hash, pos, heading)`
+/// for every live committed vehicle entry.
+fn scan_veh_pool_live(veh_pool_global: usize) -> Vec<(usize, u64, [f32; 3], f32)> {
+    let mut out = Vec::new();
+    let Some(pool_ptr) = read_usize_safe(veh_pool_global)
+        .map(|p| untag_ptr(p as u64))
+        .filter(|&p| p >= MIN_USER_ADDR)
+    else {
+        return out;
+    };
+    if !is_readable_range(pool_ptr, 0x38) {
+        return out;
+    }
+    let storage = read_usize_safe(pool_ptr)
+        .map(|p| untag_ptr(p as u64))
+        .unwrap_or(0);
+    let stride = read_u32_safe(pool_ptr + 0x08).unwrap_or(0) as usize;
+    let cap = read_u32_safe(pool_ptr + 0x0c).unwrap_or(0) as usize;
+    let flags_ptr = read_usize_safe(pool_ptr + 0x28)
+        .map(|p| untag_ptr(p as u64))
+        .unwrap_or(0);
+    let alloc_mask = read_u32_safe(pool_ptr + 0x30).unwrap_or(0);
+    if storage < MIN_USER_ADDR
+        || flags_ptr < MIN_USER_ADDR
+        || !(0xA0..=0x4000).contains(&stride)
+        || cap == 0
+        || cap > 4096
+        || alloc_mask == 0
+    {
+        return out;
+    }
+    let scan_cap = cap.min(512);
+    if !is_readable_range(flags_ptr, scan_cap * 4) {
+        return out;
+    }
+    for idx in 0..scan_cap {
+        let slot_flags = unsafe { std::ptr::read_unaligned((flags_ptr + idx * 4) as *const u32) };
+        if ((!slot_flags) & alloc_mask) != 0 {
+            continue;
+        }
+        let veh = storage + idx * stride;
+        if !is_readable_range(veh, 0xA0)
+            || read_u8_safe(veh + ENTITY_TYPE_OFF) != Some(ENTITY_TYPE_VEHICLE)
+        {
+            continue;
+        }
+        let Some(pos) = read_entity_pos(veh) else {
+            continue;
+        };
+        if !is_valid_world_pos(pos) {
+            continue;
+        }
+        let model_info = read_usize_safe(veh + 0x20)
+            .map(|p| untag_ptr(p as u64))
+            .unwrap_or(0);
+        let model_hash = if model_info >= MIN_USER_ADDR && is_readable_range(model_info + 0x60, 8) {
+            unsafe { std::ptr::read_unaligned((model_info + 0x60) as *const u64) }
+        } else {
+            0
+        };
+        if model_hash == 0 {
+            continue;
+        }
+        let m44 = read_f32_safe(veh + 0x44).unwrap_or(0.0);
+        let m54 = read_f32_safe(veh + 0x54).unwrap_or(1.0);
+        let heading = sanitize_f32(m44.atan2(m54));
+        out.push((veh, model_hash, pos, heading));
+    }
+    out
+}
 // ---------------------------------------------------------------------------
 
 /// Validates that a world coordinate triplet is finite and within `±MAX_WORLD_COORD_ABS`.
@@ -1707,6 +1969,7 @@ unsafe fn engine_spawn_vehicle(
     params.write_u8(0x6e0, 0x0a);
     params.write_u16(0x730, 0x10);
 
+    let _mp_spawn_guard = MpVehSpawnGuard::enter();
     let veh = untag_ptr(unsafe { create(params.0.as_mut_ptr()) });
     if veh < MIN_USER_ADDR || read_u8_safe(veh + ENTITY_TYPE_OFF) != Some(ENTITY_TYPE_VEHICLE) {
         return None;

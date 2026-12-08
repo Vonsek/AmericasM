@@ -5464,3 +5464,268 @@ fn sec_w2_anticheat_combat_unicast_deferral_and_case_admin_e2e() {
     charlie.disconnect("done");
     server.shutdown();
 }
+
+#[test]
+fn onesync_ambient_vehicle_promotion_adoption_and_sqlite_relog_persistence() {
+    let dir = std::env::temp_dir().join(format!(
+        "americasm_onesync_veh_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+    let db_path = dir.join("world.db");
+
+    let moved_id: NetEntityId;
+    let moved_pos = [-5310.0f32, 3495.0, 66.8];
+    {
+        let cfg = ServerConfig {
+            bind: "127.0.0.1:0".to_owned(),
+            max_players: 8,
+            name: "OneSync Test".to_owned(),
+            tick_rate_hz: 50,
+            db_path: Some(db_path.clone()),
+            enable_anticheat: false,
+            ..ServerConfig::default()
+        };
+        let mut server = Server::bind(cfg).expect("bind server 1");
+        let addr = server.local_addr().to_string();
+
+        let mut alice = ClientTransport::new();
+        alice.connect(&addr, "Alice", 0x1111).unwrap();
+        let mut logs = vec![Vec::new(); 2];
+        assert!(pump_until(
+            &mut server,
+            &mut [&mut alice],
+            &mut logs,
+            Duration::from_secs(3),
+            |_, cls, _| cls[0].status() == ConnectionStatus::Connected,
+        ));
+        let alice_id = alice.local_player_id().unwrap();
+        alice
+            .send_local_state(&PlayerState {
+                pos: [-5361.0, 3481.0, 66.8],
+                heading: 0.0,
+                ped_model: 0x1111,
+                seat_idx: -1,
+                ..PlayerState::default()
+            })
+            .unwrap();
+
+        assert!(
+            pump_until(
+                &mut server,
+                &mut [&mut alice],
+                &mut logs,
+                Duration::from_secs(3),
+                |_, cls, _| matches!(
+                    cls[0].get_state_bag(BagTarget::Player(alice_id), "world:pop_owner"),
+                    Some(BagValue::Bool(true))
+                ),
+            ),
+            "Alice must receive world:pop_owner=true in an empty zone"
+        );
+
+        for i in 0..6 {
+            let v = VehicleState {
+                net_id: NetEntityId::NONE,
+                owner: PlayerId::NONE,
+                model: 0xAAAA_0001 + i as u64,
+                pos: [-5361.0 + (i as f32) * 10.0, 3481.0, 66.8],
+                rot_quat: [0.0, 0.0, 0.0, 1.0],
+                flags: 0x8000,
+                ..VehicleState::default()
+            };
+            alice.send_vehicle_state(&v).unwrap();
+        }
+        alice
+            .send_vehicle_state(&VehicleState {
+                net_id: NetEntityId::NONE,
+                owner: PlayerId::NONE,
+                model: 0xAAAA_0001,
+                pos: [-5360.5, 3481.2, 66.8],
+                rot_quat: [0.0, 0.0, 0.0, 1.0],
+                flags: 0x8000,
+                ..VehicleState::default()
+            })
+            .unwrap();
+
+        assert!(
+            pump_until(
+                &mut server,
+                &mut [&mut alice],
+                &mut logs,
+                Duration::from_secs(3),
+                |srv, cls, _| srv.stats().active_vehicles == 6 && cls[0].vehicles().len() == 6,
+            ),
+            "Server must register exactly 6 deduplicated ambient street vehicles"
+        );
+
+        assert!(
+            pump_until(
+                &mut server,
+                &mut [&mut alice],
+                &mut logs,
+                Duration::from_secs(3),
+                |_, cls, _| matches!(
+                    cls[0].get_state_bag(BagTarget::Player(alice_id), "world:pop_owner"),
+                    Some(BagValue::Bool(false))
+                ),
+            ),
+            "world:pop_owner must flip to false once zone is populated"
+        );
+
+        let mut bob = ClientTransport::new();
+        bob.connect(&addr, "Bob", 0x2222).unwrap();
+        assert!(pump_until(
+            &mut server,
+            &mut [&mut alice, &mut bob],
+            &mut logs,
+            Duration::from_secs(3),
+            |_, cls, _| cls[1].status() == ConnectionStatus::Connected,
+        ));
+        let bob_id = bob.local_player_id().unwrap();
+        bob.send_local_state(&PlayerState {
+            pos: [-5355.0, 3481.0, 66.8],
+            heading: 0.0,
+            ped_model: 0x2222,
+            seat_idx: -1,
+            ..PlayerState::default()
+        })
+        .unwrap();
+        assert!(
+            pump_until(
+                &mut server,
+                &mut [&mut alice, &mut bob],
+                &mut logs,
+                Duration::from_secs(3),
+                |_, cls, _| cls[1].vehicles().len() == 6
+                    && matches!(
+                        cls[1].get_state_bag(BagTarget::Player(bob_id), "world:pop_owner"),
+                        Some(BagValue::Bool(false))
+                    ),
+            ),
+            "Bob must receive all 6 synced street cars and world:pop_owner=false"
+        );
+
+        let (vid, car_model, car_pos) = bob
+            .vehicles()
+            .iter()
+            .find(|(_, v)| v.model == 0xAAAA_0003)
+            .map(|(&id, v)| (id, v.model, v.pos))
+            .expect("find synced street car #3");
+        moved_id = vid;
+        // Bob enters driver seat 0 (claiming driver seat just like a live game client) and drives 50 m.
+        bob.send_local_state(&PlayerState {
+            pos: car_pos,
+            heading: 0.0,
+            ped_model: 0x2222,
+            flags: americasm_proto::player_flags::IN_VEHICLE,
+            veh_net_id: vid,
+            veh_model: car_model,
+            veh_pos: car_pos,
+            seat_idx: 0,
+            ..PlayerState::default()
+        })
+        .unwrap();
+        let _ = pump_until(
+            &mut server,
+            &mut [&mut alice, &mut bob],
+            &mut logs,
+            Duration::from_millis(200),
+            |_, cls, _| {
+                cls[1]
+                    .vehicles()
+                    .get(&vid)
+                    .is_some_and(|v| v.owner == bob_id)
+            },
+        );
+        bob.send_vehicle_state(&VehicleState {
+            net_id: vid,
+            owner: bob_id,
+            model: car_model,
+            pos: moved_pos,
+            rot_quat: [
+                0.0,
+                0.0,
+                std::f32::consts::FRAC_1_SQRT_2,
+                std::f32::consts::FRAC_1_SQRT_2,
+            ],
+            seat_occupants: vec![(0, bob_id)],
+            ..VehicleState::default()
+        })
+        .unwrap();
+        assert!(pump_until(
+            &mut server,
+            &mut [&mut alice, &mut bob],
+            &mut logs,
+            Duration::from_secs(3),
+            |_, cls, _| cls[0]
+                .vehicles()
+                .get(&vid)
+                .is_some_and(|v| (v.pos[0] - moved_pos[0]).abs() < 0.5),
+        ));
+        alice.disconnect("relog");
+        bob.disconnect("relog");
+        server.shutdown();
+    }
+
+    {
+        let cfg = ServerConfig {
+            bind: "127.0.0.1:0".to_owned(),
+            max_players: 8,
+            name: "OneSync Reboot".to_owned(),
+            tick_rate_hz: 50,
+            db_path: Some(db_path.clone()),
+            enable_anticheat: false,
+            ..ServerConfig::default()
+        };
+        let mut server = Server::bind(cfg).expect("bind server 2");
+        assert_eq!(
+            server.stats().active_vehicles,
+            6,
+            "All 6 persisted world vehicles must reload from SQLite WAL on restart"
+        );
+        let addr = server.local_addr().to_string();
+        let mut alice = ClientTransport::new();
+        alice.connect(&addr, "Alice", 0x1111).unwrap();
+        let mut logs = vec![Vec::new(); 2];
+        assert!(pump_until(
+            &mut server,
+            &mut [&mut alice],
+            &mut logs,
+            Duration::from_secs(3),
+            |_, cls, _| cls[0].status() == ConnectionStatus::Connected,
+        ));
+        alice
+            .send_local_state(&PlayerState {
+                pos: [-5361.0, 3481.0, 66.8],
+                heading: 0.0,
+                ped_model: 0x1111,
+                seat_idx: -1,
+                ..PlayerState::default()
+            })
+            .unwrap();
+        assert!(
+            pump_until(
+                &mut server,
+                &mut [&mut alice],
+                &mut logs,
+                Duration::from_secs(3),
+                |_, cls, _| cls[0].vehicles().len() == 6
+                    && cls[0]
+                        .vehicles()
+                        .get(&moved_id)
+                        .is_some_and(|v| (v.pos[0] - moved_pos[0]).abs() < 0.5
+                            && (v.pos[1] - moved_pos[1]).abs() < 0.5),
+            ),
+            "After relog + server restart, car #3 must still be parked at its exact new coordinates"
+        );
+        alice.disconnect("done");
+        server.shutdown();
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

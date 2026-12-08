@@ -314,14 +314,16 @@ pub struct AsiRuntime {
     pending_force_teleport: Option<ForceTeleport>,
     pending_open_creator: bool,
     creator_auto_swapped: bool,
-    local_driven_veh: Option<(u64, NetEntityId, Instant)>,
+    local_driven_veh: Option<(u64, NetEntityId, Instant, usize)>,
     tick_hook: Option<CallSiteHook>,
     script_hook: Option<EntryDetour>,
+    veh_spawn_gate_hook: Option<CallSiteHook>,
     pause_ui_hooks: Option<PauseUiHooks>,
     story_purge_hooks: Option<StoryPurgeHooks>,
     last_state_send: Instant,
     last_voice_mix: Instant,
     last_blip_sweep: Instant,
+    last_veh_pop_sync: Instant,
     last_script_tick: Option<Instant>,
     connected_at: Option<Instant>,
     entered_world_notified: bool,
@@ -368,11 +370,13 @@ impl AsiRuntime {
             local_driven_veh: None,
             tick_hook: None,
             script_hook: None,
+            veh_spawn_gate_hook: None,
             pause_ui_hooks: None,
             story_purge_hooks: None,
             last_state_send: now,
             last_voice_mix: now,
             last_blip_sweep: now,
+            last_veh_pop_sync: now,
             last_script_tick: None,
             connected_at: None,
             entered_world_notified: false,
@@ -754,10 +758,32 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
             &format!("installed={}", story_purge_hooks.installed_count()),
         );
 
+        // Install OneSync ambient vehicle gate hook at `CVehicleFactory::CreateVehicle + 8`
+        // (`call ValidateVehicleParams`; setting `rax = 0` triggers engine's own `test al, al; jz return_null`).
+        let veh_gate_site = title.base + title.resolved.create_vehicle + 8;
+        let veh_spawn_gate_hook = if read_u8_safe(veh_gate_site) == Some(0xE8) {
+            match unsafe {
+                CallSiteHook::install_after(veh_gate_site, on_vehicle_validate_after, 0)
+            } {
+                Ok(h) => {
+                    crate::diag_log::log("veh_spawn_gate_hook", "installed");
+                    Some(h)
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "optional ambient vehicle gate hook failed; continuing");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         BLOCK_STORY_SCRIPTS.store(false, Ordering::Relaxed);
+        crate::world_sync::set_block_ambient_vehicles(false);
         rt.title = Some(title);
         rt.tick_hook = tick_hook;
         rt.script_hook = script_hook;
+        rt.veh_spawn_gate_hook = veh_spawn_gate_hook;
         rt.pause_ui_hooks = pause_ui_hooks;
         rt.story_purge_hooks = Some(story_purge_hooks);
         rt.pending_despawn_all = false;
@@ -934,6 +960,7 @@ pub fn disconnect(reason: &str) -> bool {
     rt.creator_auto_swapped = false;
     rt.local_driven_veh = None;
     rt.world_sync.queue_env_release();
+    crate::world_sync::set_block_ambient_vehicles(false);
     rt.character_locked = false;
     crate::overlay_d3d12::notify_character_ready();
     true
@@ -944,6 +971,7 @@ pub fn disconnect(reason: &str) -> bool {
 pub fn mark_detaching() {
     DETACHING.store(true, Ordering::SeqCst);
     BLOCK_STORY_SCRIPTS.store(false, Ordering::SeqCst);
+    crate::world_sync::set_block_ambient_vehicles(false);
     crate::pause_ui::deactivate();
     crate::story_purge::deactivate();
 }
@@ -961,6 +989,7 @@ pub fn detach() {
         rt.world_sync.clear_tracking();
         rt.story_purge_hooks = None;
         rt.pause_ui_hooks = None;
+        rt.veh_spawn_gate_hook = None;
         rt.tick_hook = None;
         rt.script_hook = None;
         rt.title = None;
@@ -1214,6 +1243,7 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
                 rt.creator_auto_swapped = false;
                 rt.local_driven_veh = None;
                 rt.world_sync.queue_env_release();
+                crate::world_sync::set_block_ambient_vehicles(false);
                 crate::overlay_d3d12::notify_character_ready();
                 crate::overlay_d3d12::notify_disconnected(Some(reason));
             }
@@ -1374,10 +1404,10 @@ fn run_script_tick_inner(paused: bool) {
         crate::story_purge::sync_switches(true, &rt.config.switches);
     }
 
-    let mut local_state = if in_play {
+    let (mut local_state, mut local_veh_ptr) = if in_play {
         read_local_player_state_with_vehicle(title.base, &title.extended_sync, local_ped)
     } else {
-        None
+        (None, None)
     };
 
     // Execute queued authoritative server spawn / teleport directives immediately once in-world!
@@ -1393,7 +1423,7 @@ fn run_script_tick_inner(paused: bool) {
                     tp.pos[0], tp.pos[1], tp.pos[2]
                 ),
             );
-            local_state =
+            (local_state, local_veh_ptr) =
                 read_local_player_state_with_vehicle(title.base, &title.extended_sync, local_ped);
         } else if let Some(respawn) = rt.pending_respawn.take() {
             let ok = unsafe {
@@ -1411,7 +1441,7 @@ fn run_script_tick_inner(paused: bool) {
                     respawn.pos[0], respawn.pos[1], respawn.pos[2]
                 ),
             );
-            local_state =
+            (local_state, local_veh_ptr) =
                 read_local_player_state_with_vehicle(title.base, &title.extended_sync, local_ped);
         }
 
@@ -1461,15 +1491,19 @@ fn run_script_tick_inner(paused: bool) {
         // Stream authoritative local driven vehicle state when driving (`seat_idx == 0`).
         let in_veh = (state.flags & player_flags::IN_VEHICLE) != 0;
         if in_veh && state.seat_idx == 0 && state.veh_model != 0 && local_pid.is_valid() {
-            let existing_owned = rt
-                .transport
-                .vehicles()
-                .values()
-                .find(|v| v.owner == local_pid && v.model == state.veh_model)
-                .map(|v| v.net_id);
+            // Check if player just entered an already-synced server parked vehicle first!
+            let synced_ptr_nid = local_veh_ptr.and_then(|p| rt.world_sync.net_id_for_veh_ptr(p));
+            let existing_owned = synced_ptr_nid.or_else(|| {
+                rt.transport
+                    .vehicles()
+                    .values()
+                    .find(|v| v.owner == local_pid && v.model == state.veh_model)
+                    .map(|v| v.net_id)
+            });
+            let cur_ptr = local_veh_ptr.unwrap_or(0);
             let veh_net_id: NetEntityId;
             let should_send = match &mut rt.local_driven_veh {
-                Some((m, nid, last_create)) if *m == state.veh_model => {
+                Some((m, nid, last_create, ptr)) if *m == state.veh_model && *ptr == cur_ptr => {
                     if !nid.is_valid()
                         && let Some(found) = existing_owned
                     {
@@ -1490,7 +1524,7 @@ fn run_script_tick_inner(paused: bool) {
                 _ => {
                     let nid = existing_owned.unwrap_or(NetEntityId::NONE);
                     veh_net_id = nid;
-                    rt.local_driven_veh = Some((state.veh_model, nid, now));
+                    rt.local_driven_veh = Some((state.veh_model, nid, now, cur_ptr));
                     true
                 }
             };
@@ -1512,7 +1546,28 @@ fn run_script_tick_inner(paused: bool) {
                 let _ = rt.transport.send_vehicle_state(&veh_state);
             }
         } else {
-            rt.local_driven_veh = None;
+            // Player just exited a synced vehicle: publish one final stationary parked snapshot
+            // so the server persists its exact resting coordinates in SQLite.
+            if let Some((model, nid, _, prev_ptr)) = rt.local_driven_veh.take()
+                && nid.is_valid()
+                && prev_ptr != 0
+                && let Some(vst) = read_local_player_state(prev_ptr)
+            {
+                let half = vst.heading * 0.5;
+                let parked = VehicleState {
+                    net_id: nid,
+                    owner: local_pid,
+                    model,
+                    pos: vst.pos,
+                    rot_quat: [0.0, 0.0, half.sin(), half.cos()],
+                    vel: [0.0; 3],
+                    ang_vel: [0.0; 3],
+                    steer_angle: 0.0,
+                    flags: 0,
+                    seat_occupants: Vec::new(),
+                };
+                let _ = rt.transport.send_vehicle_state(&parked);
+            }
         }
         let _ = rt.transport.send_local_state(state);
     }
@@ -1602,11 +1657,41 @@ fn run_script_tick_inner(paused: bool) {
                     title,
                     local_ped,
                     lp.pos,
+                    local_veh_ptr,
                     &rt_ref.scratch_remote_peds,
                     &rt_ref.scratch_remote_vehs,
                     control_env,
                     now,
                 );
+            }
+
+            // OneSync ambient vehicle sync (1 Hz): gate local random spawns when zone is already
+            // populated (`world:pop_owner == false`) or promote nearby street cars when owner.
+            if let Some(lid) = rt_ref.transport.local_player_id()
+                && let Some(BagValue::Bool(is_pop_owner)) = rt_ref
+                    .transport
+                    .get_state_bag(BagTarget::Player(lid), "world:pop_owner")
+            {
+                let pop_owner = *is_pop_owner;
+                crate::world_sync::set_block_ambient_vehicles(!pop_owner);
+                if now.saturating_duration_since(rt_ref.last_veh_pop_sync) >= Duration::from_secs(1)
+                {
+                    rt_ref.last_veh_pop_sync = now;
+                    let mut promotions = Vec::new();
+                    unsafe {
+                        rt_ref.world_sync.step_onesync_ambient_vehicles(
+                            title,
+                            lp.pos,
+                            local_veh_ptr,
+                            pop_owner,
+                            now,
+                            &mut promotions,
+                        );
+                    }
+                    for v in promotions {
+                        let _ = rt_ref.transport.send_vehicle_state(&v);
+                    }
+                }
             }
 
             // 48 kHz Opus voice TX/RX proximity spatial pump (strictly MP-connected, graceful headless).
@@ -1663,6 +1748,16 @@ fn run_script_tick_inner(paused: bool) {
             BLIPS_SWEPT.fetch_add(swept as u64, Ordering::Relaxed);
         }
     }
+}
+
+/// `CVehicleFactory::CreateVehicle + 8` (`ValidateVehicleParams`) after-hook: suppresses local
+/// random ambient vehicle spawns whenever OneSync marks another player / server as zone owner.
+extern "C" fn on_vehicle_validate_after(regs: *mut HookRegs, _user: usize) {
+    ffi_guard("asi::on_vehicle_validate_after", (), || {
+        if !regs.is_null() && crate::world_sync::should_block_ambient_vehicle_spawn() {
+            unsafe { (*regs).rax = 0 };
+        }
+    });
 }
 
 /// `scrThread::CreateThread` entry detour filtering blocked SP story/prologue script hashes.
@@ -1722,12 +1817,17 @@ pub fn read_local_player_state(ped: usize) -> Option<PlayerState> {
 }
 
 /// Reads local player pose + driven vehicle (via AOB-resolved `PED_COMP_VEHICLE = 0x47`).
+/// Reads local player pose + driven vehicle (via AOB-resolved `PED_COMP_VEHICLE = 0x47`),
+/// returning `(PlayerState, Option<veh_ptr>)`.
 fn read_local_player_state_with_vehicle(
     base: usize,
     ext: &ResolvedExtendedSync,
     ped: usize,
-) -> Option<PlayerState> {
-    let mut state = read_local_player_state(ped)?;
+) -> (Option<PlayerState>, Option<usize>) {
+    let Some(mut state) = read_local_player_state(ped) else {
+        return (None, None);
+    };
+    let mut driven_ptr: Option<usize> = None;
     if let (Some(stride_rva), Some(map_rva), Some(pools_rva)) =
         (ext.ped_comp_stride, ext.ped_comp_map, ext.ped_comp_pools)
         && let Some(ped_handle) = read_u32_safe(ped + ENTITY_HANDLE_OFF)
@@ -1759,12 +1859,13 @@ fn read_local_player_state_with_vehicle(
                         state.veh_pos = veh_st.pos;
                         state.veh_heading = veh_st.heading;
                         state.seat_idx = 0;
+                        driven_ptr = Some(veh_ptr);
                     }
                 }
             }
         }
     }
-    Some(state)
+    (Some(state), driven_ptr)
 }
 
 fn read_u16_safe(addr: usize) -> Option<u16> {
