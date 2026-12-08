@@ -1643,6 +1643,15 @@ impl ClientTransport {
                     && server_tick != 0
                     && (server_tick.wrapping_sub(self.last_rx_vehicle_tick) as i32) < 0
                 {
+                    // Reordered packet: drop its stale pose, but keep a model we have not learned yet.
+                    for v in &vehicles {
+                        if v.model != 0
+                            && let Some(known) = self.vehicles.get_mut(&v.net_id)
+                            && known.model == 0
+                        {
+                            known.model = v.model;
+                        }
+                    }
                     return;
                 }
                 if server_tick != 0
