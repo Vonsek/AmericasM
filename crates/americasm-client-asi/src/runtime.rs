@@ -585,6 +585,16 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
             is_host_ui_active(),
             &rt.masterlist_url,
         );
+        // When running inside a host fork that already provides built-in MP engine hooks + UI
+        // (`CTA_MP_HOST_UI_ACTIVE=1`), stay 100% dormant so we NEVER collide with the host's
+        // script-tick / pause-UI hook sites (`#602`).
+        if is_host_ui_active() {
+            crate::diag_log::log(
+                "attach_yield",
+                "host_ui_active=true: yielding all engine and overlay hooks to built-in host MP",
+            );
+            return false;
+        }
         crate::diag_log::log(
             "attach_begin",
             &format!(
@@ -1657,5 +1667,78 @@ mod tests {
 
         rt.transport.disconnect("test cleanup");
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn attach_discovered_yields_all_hooks_when_host_ui_is_active() {
+        use crate::discovery::{ResolvedExtendedSync, ResolvedHostCore};
+
+        struct HostUiResetGuard;
+        impl Drop for HostUiResetGuard {
+            fn drop(&mut self) {
+                crate::host_abi::set_host_ui_active(false);
+                if let Ok(mut rt) = runtime_lock().lock() {
+                    rt.enabled = false;
+                    rt.title = None;
+                }
+            }
+        }
+        let _guard = HostUiResetGuard;
+
+        if let Ok(mut rt) = runtime_lock().lock() {
+            rt.enabled = true;
+            rt.title = None;
+        }
+        crate::host_abi::set_host_ui_active(true);
+
+        let synthetic_title = DiscoveredTitle {
+            base: 0x0000_7FF7_0000_0000,
+            size: 0x0800_0000,
+            source: DiscoverySource::HostExport,
+            resolved: ResolvedHostCore {
+                script_tick_call_site: 0x1000,
+                scr_create_thread: 0x2000,
+                create_ped: 0x3000,
+                ped_creation_params_ctor: 0x3100,
+                create_player: 0x3200,
+                create_vehicle: 0x3300,
+                veh_creation_params_ctor: 0x3400,
+                ped_teleport: 0x3500,
+                g_blip_pool: 0x3600,
+                local_player: 0x3700,
+                ped_pool: 0x3800,
+                veh_pool: 0x3900,
+                sm_threads: 0x3A00,
+            },
+            pause_ui: None,
+            world_sync: None,
+            extended_sync: ResolvedExtendedSync::default(),
+        };
+
+        assert!(
+            !attach_discovered(synthetic_title),
+            "attach_discovered must return false and yield all hooks when host_ui_active=true"
+        );
+        let rt = runtime_lock().lock().unwrap();
+        assert!(
+            !rt.is_attached(),
+            "runtime must NOT attach title when yielding"
+        );
+        assert!(
+            rt.tick_hook.is_none(),
+            "tick_hook must NOT install when yielding"
+        );
+        assert!(
+            rt.script_hook.is_none(),
+            "script_hook must NOT install when yielding"
+        );
+        assert!(
+            !crate::overlay_d3d12::is_overlay_active(),
+            "D3D12 overlay must NOT install when yielding"
+        );
+        assert!(
+            !crate::overlay_input::is_wndproc_hooked(),
+            "WndProc hook must NOT install when yielding"
+        );
     }
 }

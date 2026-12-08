@@ -20,7 +20,7 @@ pub use direct::{DirectConnectTarget, ServerPingResult, ping_server_udp, validat
 pub use lan::{CTA_LAN_PING_PORT, LanDiscoveryEntry, LanScanner, MAX_LAN_SERVERS};
 pub use masterlist::{
     MAX_MASTERLIST_RESPONSE_BYTES, MasterlistEndpoint, fetch_masterlist_servers,
-    parse_masterlist_base_url,
+    format_winhttp_error, parse_masterlist_base_url,
 };
 pub use store::{SavedServer, ServerBrowserStore};
 

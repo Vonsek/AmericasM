@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 
 use americasm_browser::{
     BrowserError, LanScanner, ServerBrowserStore, ServerFilter, fetch_masterlist_servers,
-    filter_listings, parse_masterlist_base_url, ping_server_udp, validate_direct_connect,
+    filter_listings, format_winhttp_error, parse_masterlist_base_url, ping_server_udp,
+    validate_direct_connect,
 };
 use americasm_proto::{
     Lmp2Frame, ServerListing, ServerProfile, encode_discover_response, encode_server_listings_json,
@@ -289,4 +290,11 @@ fn masterlist_url_parser_accepts_https_and_http_and_rejects_invalid_schemes() {
             "expected InvalidMasterlistUrl for {bad:?}"
         );
     }
+
+    assert_eq!(format_winhttp_error(12007), "DNS not resolved yet");
+    assert_eq!(format_winhttp_error(12029), "server unreachable");
+    assert_eq!(format_winhttp_error(12002), "request timed out");
+    assert_eq!(format_winhttp_error(12030), "connection closed by server");
+    assert_eq!(format_winhttp_error(12175), "TLS security error");
+    assert_eq!(format_winhttp_error(12345), "WinHTTP error 12345");
 }

@@ -109,7 +109,7 @@ disabled_resources = []
 
 [admin]
 # Enable server-authoritative movement & combat anticheat checks.
-enable_anticheat = true
+enable_anticheat = false
 
 # Grant automatic admin privileges to local loopback UDP clients (keep false in production).
 allow_loopback_admin = false

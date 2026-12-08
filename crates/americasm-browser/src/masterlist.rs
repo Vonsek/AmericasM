@@ -224,6 +224,20 @@ fn fetch_http_body(
         .map_err(|_| BrowserError::MalformedResponse("non-UTF8 JSON body".to_owned()))
 }
 
+/// Maps Windows WinHTTP error codes (`12000..=12199`) to concise human-readable messages
+/// instead of raw `FormatMessageW() returned error 317 (os error 12007)` strings.
+pub fn format_winhttp_error(code: u32) -> String {
+    match code {
+        12002 => "request timed out".to_owned(),
+        12007 => "DNS not resolved yet".to_owned(),
+        12029 => "server unreachable".to_owned(),
+        12030 => "connection closed by server".to_owned(),
+        12175 => "TLS security error".to_owned(),
+        0 => "unknown WinHTTP error".to_owned(),
+        other => format!("WinHTTP error {other}"),
+    }
+}
+
 /// Fetches a UTF-8 response body over strict TLS HTTPS using native Windows WinHTTP
 /// (`WINHTTP_FLAG_SECURE`, zero certificate-ignore flags, HTTPS->HTTP redirect downgrade blocked).
 #[cfg(windows)]
@@ -241,6 +255,11 @@ fn fetch_https_body(
     const WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP: u32 = 1;
     const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
     const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetLastError() -> u32;
+    }
 
     #[link(name = "winhttp")]
     unsafe extern "system" {
@@ -336,17 +355,19 @@ fn fetch_https_body(
             0,
         );
         if session.is_null() {
-            return Err(BrowserError::Io(std::io::Error::other(
-                "WinHttpOpen failed",
-            )));
+            let err = format_winhttp_error(GetLastError());
+            return Err(BrowserError::Io(std::io::Error::other(format!(
+                "WinHttpOpen failed: {err}"
+            ))));
         }
         let session = WinHttpGuard(session);
         let _ = WinHttpSetTimeouts(session.0, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
 
         let connect = WinHttpConnect(session.0, host_w.as_ptr(), endpoint.port, 0);
         if connect.is_null() {
+            let err = format_winhttp_error(GetLastError());
             return Err(BrowserError::Io(std::io::Error::other(format!(
-                "WinHttpConnect failed for {}:{}",
+                "failed to connect to {}:{}: {err}",
                 endpoint.host, endpoint.port
             ))));
         }
@@ -362,9 +383,10 @@ fn fetch_https_body(
             WINHTTP_FLAG_SECURE,
         );
         if request.is_null() {
-            return Err(BrowserError::Io(std::io::Error::other(
-                "WinHttpOpenRequest failed",
-            )));
+            let err = format_winhttp_error(GetLastError());
+            return Err(BrowserError::Io(std::io::Error::other(format!(
+                "WinHttpOpenRequest failed: {err}"
+            ))));
         }
         let request = WinHttpGuard(request);
 
@@ -386,14 +408,16 @@ fn fetch_https_body(
             0,
         ) == 0
         {
+            let err = format_winhttp_error(GetLastError());
             return Err(BrowserError::Io(std::io::Error::other(format!(
-                "HTTPS request failed for {}",
+                "HTTPS request failed for {}: {err}",
                 endpoint.host
             ))));
         }
         if WinHttpReceiveResponse(request.0, std::ptr::null_mut()) == 0 {
+            let err = format_winhttp_error(GetLastError());
             return Err(BrowserError::Io(std::io::Error::other(format!(
-                "HTTPS response failed for {}",
+                "HTTPS response failed for {}: {err}",
                 endpoint.host
             ))));
         }
@@ -430,9 +454,11 @@ fn fetch_https_body(
                 &raw mut bytes_read,
             ) == 0
             {
-                return Err(BrowserError::Io(std::io::Error::other(
-                    "WinHttpReadData failed",
-                )));
+                let err = format_winhttp_error(GetLastError());
+                return Err(BrowserError::Io(std::io::Error::other(format!(
+                    "HTTPS read failed for {}: {err}",
+                    endpoint.host
+                ))));
             }
             if bytes_read == 0 {
                 break;

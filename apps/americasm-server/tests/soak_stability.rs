@@ -180,6 +180,7 @@ fn soak_24_clients_chaos_and_stability() {
         admin_audit_path: Some(audit_path.clone()),
         admin_api_token: Some(admin_token.to_owned()),
         admin_api_bind: "127.0.0.1:0".to_owned(),
+        enable_anticheat: true,
         rate_limit: loopback_soak_rate_policy(),
         ..ServerConfig::default()
     })

@@ -226,7 +226,7 @@ disabled_resources = []
 
 [admin]
 # Enable server-authoritative movement & combat anticheat checks.
-enable_anticheat = true
+enable_anticheat = false
 
 # Grant automatic admin privileges to local loopback UDP clients (keep false in production).
 allow_loopback_admin = false
@@ -453,7 +453,7 @@ impl Default for ServerConfig {
                 "client:custom:*".to_owned(),
             ],
             server_key_path: None,
-            enable_anticheat: true,
+            enable_anticheat: false,
             enable_wan_discovery: false,
             rate_limit: RateLimitPolicy::default(),
             rcon_password: None,
