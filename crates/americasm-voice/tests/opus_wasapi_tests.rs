@@ -3,12 +3,12 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Instant;
 
+use americasm_proto::{MAX_VOICE_PAYLOAD_BYTES, PlayerId, VoiceFrame, VoiceRange};
 use americasm_voice::{
     AudioBackendMode, CODEC_IMA_ADPCM, CODEC_OPUS, ImaAdpcmCodec, ListenerPose, LiveAudioConfig,
     LiveAudioEngine, OPUS_FRAME_SAMPLES, OPUS_SAMPLE_RATE_HZ, OpusVoiceCodec, SpscPcmRing,
     VOICE_FRAME_SAMPLES, VOICE_SAMPLE_RATE_HZ, VoiceCodec, VoiceError, create_codec_for_id,
 };
-use americasm_proto::{MAX_VOICE_PAYLOAD_BYTES, PlayerId, VoiceFrame, VoiceRange};
 
 fn synth_sine_48k(frame_idx: usize, freq_hz: f32, amp: f32) -> Vec<i16> {
     let base = frame_idx * OPUS_FRAME_SAMPLES;
@@ -62,7 +62,10 @@ fn opus_48khz_roundtrip_frame_integrity_and_waveform_correlation() {
             got: 320,
         })
     );
-    assert!(matches!(codec.decode(&[]), Err(VoiceError::InvalidPacket(_))));
+    assert!(matches!(
+        codec.decode(&[]),
+        Err(VoiceError::InvalidPacket(_))
+    ));
     assert!(create_codec_for_id(CODEC_OPUS).is_ok());
     assert!(matches!(
         create_codec_for_id(99),
@@ -90,7 +93,9 @@ fn opus_48khz_roundtrip_frame_integrity_and_waveform_correlation() {
             pkt_buf.len()
         );
 
-        codec.decode_into(&pkt_buf, &mut dec_buf).expect("opus decode");
+        codec
+            .decode_into(&pkt_buf, &mut dec_buf)
+            .expect("opus decode");
         assert_eq!(dec_buf.len(), OPUS_FRAME_SAMPLES);
         all_in.extend_from_slice(&pcm);
         all_out.extend_from_slice(&dec_buf);
@@ -126,7 +131,10 @@ fn opus_plc_and_inband_fec_recover_dropped_packets() {
     let fec_out = dec.decode_fec(&packets[5]).expect("opus fec decode");
     assert_eq!(fec_out.len(), OPUS_FRAME_SAMPLES);
     let fec_peak = fec_out.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
-    assert!(fec_peak > 500, "FEC recovered frame should contain audible waveform (peak={fec_peak})");
+    assert!(
+        fec_peak > 500,
+        "FEC recovered frame should contain audible waveform (peak={fec_peak})"
+    );
 
     // Decode packet 5 normally after FEC recovery.
     let pkt5_out = dec.decode(&packets[5]).expect("decode pkt 5");
@@ -136,7 +144,10 @@ fn opus_plc_and_inband_fec_recover_dropped_packets() {
     let plc1 = dec.decode_plc();
     assert_eq!(plc1.len(), OPUS_FRAME_SAMPLES);
     let plc1_peak = plc1.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
-    assert!(plc1_peak > 200, "first Opus PLC frame should smoothly conceal tone (peak={plc1_peak})");
+    assert!(
+        plc1_peak > 200,
+        "first Opus PLC frame should smoothly conceal tone (peak={plc1_peak})"
+    );
 
     // Sustained packet loss (20 consecutive PLC frames) must remain finite/bounded and decay.
     let mut last_plc = plc1;
@@ -287,7 +298,10 @@ fn live_audio_engine_headless_ptt_vad_3d_spatial_fec_and_legacy_peer() {
     }
 
     let st = rx.status();
-    assert_eq!(st.fec_recovered_frames, 1, "missing Opus frame must trigger in-band FEC");
+    assert_eq!(
+        st.fec_recovered_frames, 1,
+        "missing Opus frame must trigger in-band FEC"
+    );
     assert!(
         right_energy > left_energy * 2.0,
         "speaker at +X must pan strongly right (L={left_energy}, R={right_energy})"
@@ -321,7 +335,10 @@ fn live_audio_engine_headless_ptt_vad_3d_spatial_fec_and_legacy_peer() {
     let mut pos9 = HashMap::new();
     pos9.insert(PlayerId(9), [-2.5, 0.0, 0.0]);
     assert!(rx_legacy.step_rx_mix(listener, &pos9, now));
-    assert_eq!(rx_legacy.pop_playback_pcm(&mut stereo_buf), OPUS_FRAME_SAMPLES * 2);
+    assert_eq!(
+        rx_legacy.pop_playback_pcm(&mut stereo_buf),
+        OPUS_FRAME_SAMPLES * 2
+    );
     assert!(stereo_buf.iter().any(|&s| s != 0));
 }
 
@@ -390,7 +407,10 @@ fn p1_10_and_p2_04_jitter_resync_spsc_concurrent_reset_and_idle_zero_underruns()
             break;
         }
     }
-    assert!(recovered, "JitterBuffer must fast-forward to buffered frame after > 5 PLC");
+    assert!(
+        recovered,
+        "JitterBuffer must fast-forward to buffered frame after > 5 PLC"
+    );
 
     // 2. P1-10: Concurrent producer `push_slice` + `request_clear` + consumer `pop_or_silence`
     //    must NEVER observe `available() > capacity()`.

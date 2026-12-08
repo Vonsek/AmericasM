@@ -41,10 +41,7 @@ pub struct VirtualHostMapper;
 impl VirtualHostMapper {
     /// Resolves `url` against `catalog`, enforcing strict virtual-host origin, `FileKind::NuiFile`
     /// allowlisting, BLAKE3 integrity verification on read, and live CSP/XSS auditing before serving.
-    pub fn resolve(
-        catalog: &ResourceCatalog,
-        url: &str,
-    ) -> Result<VirtualAssetResponse, NuiError> {
+    pub fn resolve(catalog: &ResourceCatalog, url: &str) -> Result<VirtualAssetResponse, NuiError> {
         let (resource, rel_path) = validate_nui_url(url)?;
         let bundle = catalog
             .running()
@@ -56,8 +53,8 @@ impl VirtualHostMapper {
             .filter(|f| f.kind == FileKind::NuiFile)
             .ok_or_else(|| NuiError::AssetNotFound(url.to_owned()))?;
 
-        let body = fs::read(&entry.disk_path)
-            .map_err(|_| NuiError::AssetNotFound(url.to_owned()))?;
+        let body =
+            fs::read(&entry.disk_path).map_err(|_| NuiError::AssetNotFound(url.to_owned()))?;
         let actual = blake3::hash(&body).to_hex().to_string();
         if actual != entry.blake3_hex {
             return Err(NuiError::IntegrityMismatch {

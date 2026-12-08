@@ -70,7 +70,10 @@ impl PlayerIdentityId {
         if hex.len() != 32 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
-        Some(Self(format!("{IDENTITY_PREFIX}{}", hex.to_ascii_lowercase())))
+        Some(Self(format!(
+            "{IDENTITY_PREFIX}{}",
+            hex.to_ascii_lowercase()
+        )))
     }
 
     #[inline]

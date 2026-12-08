@@ -9,10 +9,8 @@ use americasm_vfs::{MountTable, ResourceCacheStore, fnv1a_path, read_bulk};
 #[test]
 #[ignore = "run in --release: cargo test --release -p americasm-vfs --test perf_bench -- --ignored --nocapture"]
 fn perf_bench_vfs_mount_and_read_bulk_release() {
-    let root: PathBuf = std::env::temp_dir().join(format!(
-        "americasm_vfs_perf_bench_{}",
-        std::process::id()
-    ));
+    let root: PathBuf =
+        std::env::temp_dir().join(format!("americasm_vfs_perf_bench_{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     let mut cache = ResourceCacheStore::open(&root, 64 * 1024 * 1024).expect("open cache");
 
@@ -29,7 +27,13 @@ fn perf_bench_vfs_mount_and_read_bulk_release() {
     for i in 0..1000usize {
         let p = format!("stream/vehicles/custom_car_{i:04}.yft");
         table
-            .mount_file("bench-pack", &p, &hex, payload.len() as u64, disk_path.clone())
+            .mount_file(
+                "bench-pack",
+                &p,
+                &hex,
+                payload.len() as u64,
+                disk_path.clone(),
+            )
             .expect("mount");
         hashes.push(fnv1a_path(&p));
         paths.push(p);

@@ -47,8 +47,14 @@ assets = ["stream/custom_car.yft"]
     let manifest = parse_resource_toml(toml).expect("parse valid resource.toml");
     assert_eq!(manifest.resource.name, "cta-freeroam");
     assert_eq!(manifest.resource.version, "0.2.0");
-    assert_eq!(manifest.resource.dependencies, vec!["cta-core", "cta-spawn"]);
-    assert_eq!(manifest.scripts.server, vec!["server/main.lua", "server/commands.lua"]);
+    assert_eq!(
+        manifest.resource.dependencies,
+        vec!["cta-core", "cta-spawn"]
+    );
+    assert_eq!(
+        manifest.scripts.server,
+        vec!["server/main.lua", "server/commands.lua"]
+    );
     assert_eq!(manifest.nui.page.as_deref(), Some("ui/index.html"));
     assert_eq!(manifest.stream.assets, vec!["stream/custom_car.yft"]);
 
@@ -68,7 +74,10 @@ assets = ["stream/custom_car.yft"]
     ];
     for evil in evil_paths {
         assert!(
-            matches!(validate_relative_path(evil), Err(ResourceError::UnsafePath(_))),
+            matches!(
+                validate_relative_path(evil),
+                Err(ResourceError::UnsafePath(_))
+            ),
             "expected UnsafePath for '{evil}'"
         );
     }
@@ -110,10 +119,9 @@ fn topological_dependency_order_and_cycle_detection() {
     assert_eq!(order, vec!["core", "spawn", "economy", "rp"]);
 
     // Missing dependency fails cleanly.
-    let broken = parse_resource_toml(
-        "[resource]\nname = \"mod_x\"\ndependencies = [\"does_not_exist\"]\n",
-    )
-    .unwrap();
+    let broken =
+        parse_resource_toml("[resource]\nname = \"mod_x\"\ndependencies = [\"does_not_exist\"]\n")
+            .unwrap();
     map.insert("mod_x".to_owned(), broken);
     assert!(matches!(
         resolve_start_order(&map, &["mod_x".to_owned()]),
@@ -159,7 +167,11 @@ client = ["client/hud.lua"]
     )
     .unwrap();
     fs::write(res_dir.join("shared/cfg.lua"), "CFG = { rate = 1 }\n").unwrap();
-    fs::write(res_dir.join("server/secret.lua"), "SECRET = 'server-only'\n").unwrap();
+    fs::write(
+        res_dir.join("server/secret.lua"),
+        "SECRET = 'server-only'\n",
+    )
+    .unwrap();
     fs::write(res_dir.join("client/hud.lua"), "print('hud v1')\n").unwrap();
 
     let mut catalog = ResourceCatalog::new(&root);
@@ -175,7 +187,10 @@ client = ["client/hud.lua"]
     let client_hash = &bundle_v1.files["client/hud.lua"].blake3_hex;
     let shared_hash = &bundle_v1.files["shared/cfg.lua"].blake3_hex;
 
-    assert_eq!(bundle_v1.files["server/secret.lua"].kind, FileKind::ServerScript);
+    assert_eq!(
+        bundle_v1.files["server/secret.lua"].kind,
+        FileKind::ServerScript
+    );
     // CRITICAL SECURITY: server-only scripts MUST NOT be lookup-able by clients!
     assert!(catalog.lookup_client_asset_by_hash(server_hash).is_none());
     assert!(catalog.lookup_client_asset_by_hash(client_hash).is_some());

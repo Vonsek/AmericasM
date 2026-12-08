@@ -320,12 +320,7 @@ mod tests {
         let wrong_pk = encode_ed25519_pubkey_hex(&other.verifying_key_bytes());
         assert!(
             run_cli(&sv(&[
-                "verify",
-                asi_str,
-                "--sig",
-                sig_str,
-                "--pubkey",
-                &wrong_pk,
+                "verify", asi_str, "--sig", sig_str, "--pubkey", &wrong_pk,
             ]))
             .is_err()
         );

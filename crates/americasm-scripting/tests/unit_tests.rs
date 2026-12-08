@@ -1,12 +1,12 @@
 use std::collections::BTreeMap;
 
+use americasm_proto::{BagTarget, BagValue};
 use americasm_scripting::{
     BUILTIN_API_DOCS, ConvarStore, InMemoryHostApi, MAX_CONVAR_KEY_LEN, MAX_CONVAR_VAL_LEN,
     MAX_CONVARS, MAX_EVENT_PAYLOAD_BYTES, MAX_VALUE_DEPTH, ScriptError, ScriptHostApi, ScriptValue,
     decode_script_args, decode_script_value, encode_script_args, encode_script_value,
     resource_db_table_prefix, validate_resource_sql,
 };
-use americasm_proto::{BagTarget, BagValue};
 
 #[test]
 fn script_value_codec_roundtrip_and_bounds() {
@@ -81,22 +81,36 @@ fn state_bag_writes_coalesce_and_deduplicate_per_tick() {
 
     // Server-private (`replicated == false`) bags survive `sync_state_bags_from`!
     let mut store = americasm_proto::StateBagStore::new();
-    store.apply_authoritative(BagTarget::Global, "srv_only", BagValue::Str("priv".to_owned()), false);
+    store.apply_authoritative(
+        BagTarget::Global,
+        "srv_only",
+        BagValue::Str("priv".to_owned()),
+        false,
+    );
     store.apply_authoritative(BagTarget::Global, "pub_key", BagValue::Int(1), true);
     host.sync_state_bags_from(&store);
     assert_eq!(
         host.get_state_bag(BagTarget::Global, "srv_only"),
         Some(BagValue::Str("priv".to_owned()))
     );
-    assert_eq!(host.get_state_bag(BagTarget::Global, "pub_key"), Some(BagValue::Int(1)));
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "pub_key"),
+        Some(BagValue::Int(1))
+    );
 
     // Deleting a key with `BagValue::Null` clears `get_state_bag` immediately; deleting an absent key is a no-op!
     host.set_state_bag("res", BagTarget::Global, "pub_key", BagValue::Null, true)
         .unwrap();
     assert_eq!(host.get_state_bag(BagTarget::Global, "pub_key"), None);
     assert_eq!(host.drain_dirty_state_bags().len(), 1);
-    host.set_state_bag("res", BagTarget::Global, "never_existed", BagValue::Null, true)
-        .unwrap();
+    host.set_state_bag(
+        "res",
+        BagTarget::Global,
+        "never_existed",
+        BagValue::Null,
+        true,
+    )
+    .unwrap();
     assert!(host.drain_dirty_state_bags().is_empty());
 
     // Structured ScriptValue round-trips losslessly through BagValue via BAG_STRUCTURED_MAGIC.
@@ -140,13 +154,7 @@ fn resource_sql_validator_enforces_namespace_and_parameterization() {
     );
     // Single-quoted literals containing `;`, `--`, `/*` MUST succeed!
     assert!(
-        validate_resource_sql(
-            "a",
-            "INSERT INTO res_a__t1 VALUES ('a;b--c')",
-            0,
-            false
-        )
-        .is_ok()
+        validate_resource_sql("a", "INSERT INTO res_a__t1 VALUES ('a;b--c')", 0, false).is_ok()
     );
     assert!(
         validate_resource_sql(
@@ -158,12 +166,8 @@ fn resource_sql_validator_enforces_namespace_and_parameterization() {
         .is_ok()
     );
     // Prefix-collision hijack: resource `"cta"` MUST NOT touch `"cta-shop"` tables (canonical or legacy)!
-    assert!(
-        validate_resource_sql("cta", "DROP TABLE res_cta_shop__items", 0, false).is_err()
-    );
-    assert!(
-        validate_resource_sql("cta", "DROP TABLE res_cta_shop_items", 0, false).is_err()
-    );
+    assert!(validate_resource_sql("cta", "DROP TABLE res_cta_shop__items", 0, false).is_err());
+    assert!(validate_resource_sql("cta", "DROP TABLE res_cta_shop_items", 0, false).is_err());
     assert!(
         validate_resource_sql("cta", "SELECT * FROM res_cta_inventory_items", 0, true).is_err()
     );
@@ -395,7 +399,10 @@ fn convar_store_bounds_validation_and_replicated_snapshot() {
     host.set_convar("core", "sv_hostname", "AmericasM RP", true)
         .unwrap();
     host.set_convar("core", "sv_internal", "1", false).unwrap();
-    assert_eq!(host.get_convar("SV_HOSTNAME"), Some("AmericasM RP".to_owned()));
+    assert_eq!(
+        host.get_convar("SV_HOSTNAME"),
+        Some("AmericasM RP".to_owned())
+    );
     assert_eq!(
         host.replicated_convars(),
         vec![("sv_hostname".to_owned(), "AmericasM RP".to_owned())]
@@ -425,5 +432,9 @@ fn convar_store_bounds_validation_and_replicated_snapshot() {
     }
     let drained = log_host.drain_logs();
     assert_eq!(drained.len(), americasm_scripting::host::MAX_LOGS_PER_TICK);
-    assert!(drained.iter().all(|(_, msg)| msg.len() <= americasm_scripting::host::MAX_LOG_LINE_BYTES));
+    assert!(
+        drained
+            .iter()
+            .all(|(_, msg)| msg.len() <= americasm_scripting::host::MAX_LOG_LINE_BYTES)
+    );
 }

@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 
+use americasm_proto::{BagTarget, BagValue, EventTarget, PlayerId};
 use americasm_resources::ResourceBundle;
 use americasm_script_lua::sandbox::LuaSandboxConfig;
 use americasm_script_lua::{LuaScriptRuntime, MAX_THREADS_PER_VM};
@@ -8,7 +9,6 @@ use americasm_scripting::{
     InMemoryHostApi, OutboundEvent, ScriptError, ScriptEvent, ScriptHostApi, ScriptRuntime,
     ScriptSide, ScriptValue,
 };
-use americasm_proto::{BagTarget, BagValue, EventTarget, PlayerId};
 
 fn make_resource(label: &str, name: &str, server_lua: &str) -> (PathBuf, ResourceBundle) {
     let dir = std::env::temp_dir().join(format!(
@@ -58,7 +58,10 @@ print("sandbox verified")
     rt.load_resource(&bundle, &host)
         .expect("sandbox assertions should pass");
     let logs = host.drain_logs();
-    assert_eq!(logs, vec![("sec-test".to_owned(), "sandbox verified".to_owned())]);
+    assert_eq!(
+        logs,
+        vec![("sec-test".to_owned(), "sandbox verified".to_owned())]
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -98,8 +101,12 @@ end)
     rt.load_resource(&bundle_ok, &host).unwrap();
 
     // Ticking aborts `rogue-loop` cleanly via WatchdogTimeout WHILE `healthy-res` still runs!
-    let err = rt.tick(40, &host).expect_err("rogue loop must trip watchdog");
-    assert!(matches!(err, ScriptError::WatchdogTimeout { ref resource, .. } if resource == "rogue-loop"));
+    let err = rt
+        .tick(40, &host)
+        .expect_err("rogue loop must trip watchdog");
+    assert!(
+        matches!(err, ScriptError::WatchdogTimeout { ref resource, .. } if resource == "rogue-loop")
+    );
     assert_eq!(
         host.get_state_bag(BagTarget::Global, "healthy_ticks"),
         Some(BagValue::Int(1))
@@ -316,8 +323,8 @@ end)
 
 #[test]
 fn client_engine_natives_blips_hud_and_shop_zone() {
-    use americasm_scripting::{LocalPlayerSnapshot, MAX_BLIPS_PER_RESOURCE};
     use americasm_proto::{ShopKind, ShopZone};
+    use americasm_scripting::{LocalPlayerSnapshot, MAX_BLIPS_PER_RESOURCE};
 
     let dir = std::env::temp_dir().join(format!(
         "cta_lua_client_natives_{}_{}",
@@ -409,17 +416,38 @@ end)
     )
     .unwrap();
 
-    assert_eq!(host.get_state_bag(BagTarget::Global, "nat_x"), Some(BagValue::Float(125.5)));
-    assert_eq!(host.get_state_bag(BagTarget::Global, "nat_hdg"), Some(BagValue::Float(1.5)));
-    assert_eq!(host.get_state_bag(BagTarget::Global, "nat_hp"), Some(BagValue::Float(175.0)));
-    assert_eq!(host.get_state_bag(BagTarget::Global, "nat_veh"), Some(BagValue::Bool(true)));
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "nat_x"),
+        Some(BagValue::Float(125.5))
+    );
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "nat_hdg"),
+        Some(BagValue::Float(1.5))
+    );
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "nat_hp"),
+        Some(BagValue::Float(175.0))
+    );
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "nat_veh"),
+        Some(BagValue::Bool(true))
+    );
     assert_eq!(
         host.get_state_bag(BagTarget::Global, "nat_zone"),
         Some(BagValue::Str("downtown_clothing_1".to_owned()))
     );
-    assert_eq!(host.get_state_bag(BagTarget::Global, "bad_blip"), Some(BagValue::Int(0)));
-    assert_eq!(host.get_state_bag(BagTarget::Global, "removed_b1"), Some(BagValue::Bool(true)));
-    assert_eq!(host.get_state_bag(BagTarget::Global, "over_cap"), Some(BagValue::Int(0)));
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "bad_blip"),
+        Some(BagValue::Int(0))
+    );
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "removed_b1"),
+        Some(BagValue::Bool(true))
+    );
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "over_cap"),
+        Some(BagValue::Int(0))
+    );
     assert_eq!(host.blips().len(), MAX_BLIPS_PER_RESOURCE);
 
     let notices = host.drain_hud_notices();
@@ -434,8 +462,8 @@ end)
 
 #[test]
 fn server_routing_bucket_natives_work() {
-    use americasm_scripting::RoutingBucketOp;
     use americasm_proto::NetEntityId;
+    use americasm_scripting::RoutingBucketOp;
     use std::collections::{BTreeMap, HashMap};
 
     let (dir, bundle) = make_resource(
@@ -479,9 +507,18 @@ end)
     )
     .unwrap();
 
-    assert_eq!(host.get_state_bag(BagTarget::Global, "initial_b1"), Some(BagValue::Int(0)));
-    assert_eq!(host.get_state_bag(BagTarget::Global, "initial_b2"), Some(BagValue::Int(7)));
-    assert_eq!(host.get_state_bag(BagTarget::Global, "after_b1"), Some(BagValue::Int(42)));
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "initial_b1"),
+        Some(BagValue::Int(0))
+    );
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "initial_b2"),
+        Some(BagValue::Int(7))
+    );
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "after_b1"),
+        Some(BagValue::Int(42))
+    );
 
     let ops = host.drain_routing_bucket_ops();
     assert_eq!(
@@ -567,11 +604,17 @@ end)
     let err = rt
         .dispatch_event(&ev, &host)
         .expect_err("coroutine infinite loop inside pcall must trip watchdog");
-    assert!(matches!(err, ScriptError::WatchdogTimeout { .. }), "err={err:?}");
+    assert!(
+        matches!(err, ScriptError::WatchdogTimeout { .. }),
+        "err={err:?}"
+    );
 
     // Neither `pcall` nor `xpcall` could catch/swallow the watchdog abort!
     assert_eq!(host.get_state_bag(BagTarget::Global, "escaped_pcall"), None);
-    assert_eq!(host.get_state_bag(BagTarget::Global, "escaped_xpcall"), None);
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "escaped_xpcall"),
+        None
+    );
 
     // BOTH offending resources are stopped & quarantined!
     assert!(rt.is_quarantined("aaa-coro-pcall"));
@@ -585,7 +628,8 @@ end)
     );
 
     // Subsequent dispatch succeeds cleanly with ZERO CPU wasted on quarantined rogue VMs!
-    rt.dispatch_event(&ev, &host).expect("quarantined VMs no longer run");
+    rt.dispatch_event(&ev, &host)
+        .expect("quarantined VMs no longer run");
     assert_eq!(
         host.get_state_bag(BagTarget::Global, "healthy_event_count"),
         Some(BagValue::Int(2))
@@ -642,29 +686,47 @@ end)
     )
     .unwrap();
 
-    assert_eq!(host.get_state_bag(BagTarget::Global, "bt_blocked"), Some(BagValue::Bool(true)));
-    assert_eq!(host.get_state_bag(BagTarget::Global, "len_blocked"), Some(BagValue::Bool(true)));
-    assert_eq!(host.get_state_bag(BagTarget::Global, "rep_blocked"), Some(BagValue::Bool(true)));
-    assert_eq!(host.get_state_bag(BagTarget::Global, "normal_ok"), Some(BagValue::Bool(true)));
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "bt_blocked"),
+        Some(BagValue::Bool(true))
+    );
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "len_blocked"),
+        Some(BagValue::Bool(true))
+    );
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "rep_blocked"),
+        Some(BagValue::Bool(true))
+    );
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "normal_ok"),
+        Some(BagValue::Bool(true))
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn server_lua_db_query_and_execute_parameterized_and_client_gated() {
-    use std::sync::{Arc, Mutex};
     use americasm_scripting::{DbBridge, DbRow, DbValue};
+    use std::sync::{Arc, Mutex};
 
     struct MockDb {
         executed: Mutex<Vec<(String, String, Vec<DbValue>)>>,
     }
 
     impl DbBridge for MockDb {
-        fn query(&self, resource: &str, sql: &str, params: &[DbValue]) -> Result<Vec<DbRow>, String> {
-            self.executed
-                .lock()
-                .unwrap()
-                .push((resource.to_owned(), sql.to_owned(), params.to_vec()));
+        fn query(
+            &self,
+            resource: &str,
+            sql: &str,
+            params: &[DbValue],
+        ) -> Result<Vec<DbRow>, String> {
+            self.executed.lock().unwrap().push((
+                resource.to_owned(),
+                sql.to_owned(),
+                params.to_vec(),
+            ));
             Ok(vec![vec![
                 ("id".to_owned(), DbValue::Int(7)),
                 ("name".to_owned(), DbValue::Text("Medkit".to_owned())),
@@ -672,10 +734,11 @@ fn server_lua_db_query_and_execute_parameterized_and_client_gated() {
         }
 
         fn execute(&self, resource: &str, sql: &str, params: &[DbValue]) -> Result<u64, String> {
-            self.executed
-                .lock()
-                .unwrap()
-                .push((resource.to_owned(), sql.to_owned(), params.to_vec()));
+            self.executed.lock().unwrap().push((
+                resource.to_owned(),
+                sql.to_owned(),
+                params.to_vec(),
+            ));
             Ok(1)
         }
     }
@@ -717,8 +780,14 @@ end)
     )
     .unwrap();
 
-    assert_eq!(host.get_state_bag(BagTarget::Global, "db_ok"), Some(BagValue::Bool(true)));
-    assert_eq!(host.get_state_bag(BagTarget::Global, "db_isolated"), Some(BagValue::Bool(true)));
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "db_ok"),
+        Some(BagValue::Bool(true))
+    );
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "db_isolated"),
+        Some(BagValue::Bool(true))
+    );
     // Exactly 3 valid calls reached the bridge; all 3 invalid calls were blocked beforehand!
     assert_eq!(mock_db.executed.lock().unwrap().len(), 3);
 
@@ -764,8 +833,8 @@ end)
 
 #[test]
 fn cancel_event_and_http_bridge_server_only_gating() {
-    use std::sync::{Arc, Mutex};
     use americasm_scripting::HttpBridge;
+    use std::sync::{Arc, Mutex};
 
     struct MockHttp {
         calls: Mutex<Vec<(String, String, String, String)>>,
@@ -843,7 +912,10 @@ end)
         )
         .unwrap();
     assert!(!canceled_ok);
-    assert_eq!(host.get_state_bag(BagTarget::Global, "was_after"), Some(BagValue::Bool(false)));
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "was_after"),
+        Some(BagValue::Bool(false))
+    );
 
     // Blacklisted model 999 IS canceled!
     let canceled_bad = rt
@@ -864,8 +936,14 @@ end)
         )
         .unwrap();
     assert!(canceled_bad);
-    assert_eq!(host.get_state_bag(BagTarget::Global, "was_before"), Some(BagValue::Bool(false)));
-    assert_eq!(host.get_state_bag(BagTarget::Global, "was_after"), Some(BagValue::Bool(true)));
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "was_before"),
+        Some(BagValue::Bool(false))
+    );
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "was_after"),
+        Some(BagValue::Bool(true))
+    );
 
     // Server webhook call passes allowlisted URL & rejects SSRF URL.
     rt.dispatch_event(
@@ -877,7 +955,10 @@ end)
         &host,
     )
     .unwrap();
-    assert_eq!(host.get_state_bag(BagTarget::Global, "wh_ok"), Some(BagValue::Bool(true)));
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "wh_ok"),
+        Some(BagValue::Bool(true))
+    );
     assert_eq!(
         host.get_state_bag(BagTarget::Global, "wh_ssrf_blocked"),
         Some(BagValue::Bool(true))
@@ -889,9 +970,9 @@ end)
 
 #[test]
 fn server_lua_economy_natives_bounds_and_client_gating() {
+    use americasm_scripting::EconomyBridge;
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
-    use americasm_scripting::EconomyBridge;
 
     struct MockEcon {
         balances: Mutex<HashMap<(PlayerId, String), i64>>,
@@ -907,7 +988,12 @@ fn server_lua_economy_natives_bounds_and_client_gating() {
                 .unwrap_or(&0))
         }
 
-        fn set_money(&self, player_id: PlayerId, account: &str, amount: i64) -> Result<i64, String> {
+        fn set_money(
+            &self,
+            player_id: PlayerId,
+            account: &str,
+            amount: i64,
+        ) -> Result<i64, String> {
             self.balances
                 .lock()
                 .unwrap()
@@ -922,7 +1008,12 @@ fn server_lua_economy_natives_bounds_and_client_gating() {
             Ok(*e)
         }
 
-        fn remove_money(&self, player_id: PlayerId, account: &str, delta: i64) -> Result<i64, String> {
+        fn remove_money(
+            &self,
+            player_id: PlayerId,
+            account: &str,
+            delta: i64,
+        ) -> Result<i64, String> {
             let mut g = self.balances.lock().unwrap();
             let e = g.entry((player_id, account.to_owned())).or_insert(0);
             if *e < delta {
@@ -1009,8 +1100,14 @@ end)
         &host,
     )
     .unwrap();
-    assert_eq!(host.get_state_bag(BagTarget::Global, "econ_happy"), Some(BagValue::Bool(true)));
-    assert_eq!(host.get_state_bag(BagTarget::Global, "econ_rejected"), Some(BagValue::Bool(true)));
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "econ_happy"),
+        Some(BagValue::Bool(true))
+    );
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "econ_rejected"),
+        Some(BagValue::Bool(true))
+    );
 
     // Client-side Lua VM MUST NOT expose any of the 5 server economy natives!
     let (cdir, _) = make_resource("lua_econ_client", "econ-client", "");
@@ -1261,7 +1358,9 @@ end)
     rt.load_resource(&bundle_good, &host).unwrap();
     rt.load_resource(&bundle_bad, &host).unwrap();
 
-    let err = rt.tick(16, &host).expect_err("rogue thread must trip watchdog");
+    let err = rt
+        .tick(16, &host)
+        .expect_err("rogue thread must trip watchdog");
     assert!(
         matches!(err, ScriptError::WatchdogTimeout { ref resource, .. } if resource == "zzz-rogue-thread"),
         "unexpected error: {err:?}"
@@ -1727,7 +1826,9 @@ end)
         args: vec![],
     };
     assert!(ert.dispatch_event_cancellable(&ev, &ehost).unwrap());
-    let (canceled, errs) = ert.dispatch_event_cancellable_detailed(&ev, &ehost).unwrap();
+    let (canceled, errs) = ert
+        .dispatch_event_cancellable_detailed(&ev, &ehost)
+        .unwrap();
     assert!(canceled);
     assert_eq!(errs.len(), 1);
     assert!(matches!(errs[0], ScriptError::Runtime { ref resource, .. } if resource == "aaa-err"));
@@ -1970,7 +2071,10 @@ end)
     );
 
     let host = InMemoryHostApi::new();
-    host.set_player_identifier(PlayerId(1), "cta:0123456789abcdef0123456789abcdef".to_owned());
+    host.set_player_identifier(
+        PlayerId(1),
+        "cta:0123456789abcdef0123456789abcdef".to_owned(),
+    );
     let mut rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
     rt.load_resource(&bundle, &host).unwrap();
 
@@ -1986,7 +2090,9 @@ end)
     .unwrap();
     assert_eq!(
         host.get_state_bag(BagTarget::Global, "id1"),
-        Some(BagValue::Str("cta:0123456789abcdef0123456789abcdef".to_owned()))
+        Some(BagValue::Str(
+            "cta:0123456789abcdef0123456789abcdef".to_owned()
+        ))
     );
     assert_eq!(
         host.get_state_bag(BagTarget::Global, "id999_nil"),
@@ -1995,7 +2101,14 @@ end)
 
     // SEC-07: Non-admin rejected with PermissionDenied; SERVER and is_admin=true succeed!
     let denied = rt
-        .dispatch_command_checked(PlayerId(2), false, "secret_admin", &[], "/secret_admin", &host)
+        .dispatch_command_checked(
+            PlayerId(2),
+            false,
+            "secret_admin",
+            &[],
+            "/secret_admin",
+            &host,
+        )
         .expect_err("non-admin must be denied restricted command");
     assert!(matches!(denied, ScriptError::PermissionDenied(_)));
     assert_eq!(host.get_state_bag(BagTarget::Global, "admin_runs"), None);
@@ -2007,12 +2120,25 @@ end)
     assert!(matches!(denied2, ScriptError::PermissionDenied(_)));
 
     assert!(
-        rt.dispatch_command_checked(PlayerId(2), true, "secret_admin", &[], "/secret_admin", &host)
-            .unwrap()
+        rt.dispatch_command_checked(
+            PlayerId(2),
+            true,
+            "secret_admin",
+            &[],
+            "/secret_admin",
+            &host
+        )
+        .unwrap()
     );
     assert!(
-        rt.dispatch_command(PlayerId::SERVER, "secret_admin", &[], "/secret_admin", &host)
-            .unwrap()
+        rt.dispatch_command(
+            PlayerId::SERVER,
+            "secret_admin",
+            &[],
+            "/secret_admin",
+            &host
+        )
+        .unwrap()
     );
     assert_eq!(
         host.get_state_bag(BagTarget::Global, "admin_runs"),

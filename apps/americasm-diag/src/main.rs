@@ -60,7 +60,10 @@ fn main() -> ExitCode {
                     ExitCode::SUCCESS
                 }
                 Err(err) => {
-                    eprintln!("americasm-diag collect failed writing '{}': {err}", out.display());
+                    eprintln!(
+                        "americasm-diag collect failed writing '{}': {err}",
+                        out.display()
+                    );
                     ExitCode::from(1)
                 }
             },

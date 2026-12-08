@@ -547,7 +547,9 @@ impl ClientTransport {
 
     /// Returns WAN impairment counters when the client socket is running under impairment.
     pub fn impairment_stats(&self) -> Option<ImpairmentStats> {
-        self.socket.as_ref().and_then(ClientSocket::impairment_stats)
+        self.socket
+            .as_ref()
+            .and_then(ClientSocket::impairment_stats)
     }
 
     /// Returns the last `StateSnapshot` server tick received and acknowledged by this client.
@@ -656,9 +658,8 @@ impl ClientTransport {
                 Some(a) => a,
                 None => {
                     let err = TransportError::NoAddresses(normalized.clone());
-                    self.last_error = Some(format!(
-                        "Could not resolve server address '{normalized}'."
-                    ));
+                    self.last_error =
+                        Some(format!("Could not resolve server address '{normalized}'."));
                     return Err(err);
                 }
             },
@@ -787,7 +788,9 @@ impl ClientTransport {
     pub fn last_disconnect_is_tofu_mismatch(&self) -> bool {
         self.last_error.as_deref().is_some_and(|msg| {
             let lc = msg.to_ascii_lowercase();
-            lc.contains("tofu") || lc.contains("known_servers") || lc.contains("public key mismatch")
+            lc.contains("tofu")
+                || lc.contains("known_servers")
+                || lc.contains("public key mismatch")
         })
     }
 
@@ -1294,9 +1297,9 @@ impl ClientTransport {
         if self.status == ConnectionStatus::Connected && !self.vehicles.is_empty() {
             let last_seen = &mut self.vehicle_last_seen;
             self.vehicles.retain(|net_id, _| {
-                let keep = last_seen
-                    .get(net_id)
-                    .is_some_and(|&ts| now.saturating_duration_since(ts) < CLIENT_VEHICLE_STALE_TTL);
+                let keep = last_seen.get(net_id).is_some_and(|&ts| {
+                    now.saturating_duration_since(ts) < CLIENT_VEHICLE_STALE_TTL
+                });
                 if !keep {
                     last_seen.remove(net_id);
                 }
@@ -1999,7 +2002,9 @@ impl ClientTransport {
                     return;
                 }
                 if self.authenticated_manifests.len() >= MAX_MANIFEST_RESOURCES
-                    && !self.authenticated_manifests.contains_key(&manifest.resource)
+                    && !self
+                        .authenticated_manifests
+                        .contains_key(&manifest.resource)
                 {
                     return;
                 }
@@ -2743,10 +2748,7 @@ mod tests {
             normalize_server_endpoint("[::1]"),
             format!("[::1]:{DEFAULT_PORT}")
         );
-        assert_eq!(
-            normalize_server_endpoint("[::1]:30125"),
-            "[::1]:30125"
-        );
+        assert_eq!(normalize_server_endpoint("[::1]:30125"), "[::1]:30125");
         assert_eq!(
             normalize_server_endpoint("::1"),
             format!("[::1]:{DEFAULT_PORT}")
@@ -2761,7 +2763,10 @@ mod tests {
         c2.server_endpoint_label = "AMERICASM://PLAY.AMERICASM.TECH/".to_owned();
         let mut c3 = ClientTransport::new();
         c3.server_endpoint_label = format!("play.americasm.tech:{DEFAULT_PORT}");
-        assert_eq!(c1.tofu_endpoint_key(), format!("play.americasm.tech:{DEFAULT_PORT}"));
+        assert_eq!(
+            c1.tofu_endpoint_key(),
+            format!("play.americasm.tech:{DEFAULT_PORT}")
+        );
         assert_eq!(c1.tofu_endpoint_key(), c2.tofu_endpoint_key());
         assert_eq!(c1.tofu_endpoint_key(), c3.tofu_endpoint_key());
 
@@ -2773,7 +2778,10 @@ mod tests {
             live.server_addr,
             Some(SocketAddr::from(([127, 0, 0, 1], DEFAULT_PORT)))
         );
-        assert_eq!(live.tofu_endpoint_key(), format!("127.0.0.1:{DEFAULT_PORT}"));
+        assert_eq!(
+            live.tofu_endpoint_key(),
+            format!("127.0.0.1:{DEFAULT_PORT}")
+        );
         live.disconnect("test cleanup");
     }
 }

@@ -6,11 +6,11 @@ use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
-use clap::Parser;
 use americasm_webpanel::{
     DEFAULT_API_URL, DEFAULT_WEBPANEL_BIND, WebPanelConfig, WebPanelServer, read_token_file,
 };
+use anyhow::{Context, Result, bail};
+use clap::Parser;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -86,9 +86,7 @@ fn main() -> Result<()> {
     };
 
     if api_token.is_empty() {
-        bail!(
-            "missing admin API token: pass --api-token-file <PATH> or set CTA_ADMIN_API_TOKEN"
-        );
+        bail!("missing admin API token: pass --api-token-file <PATH> or set CTA_ADMIN_API_TOKEN");
     }
 
     let panel_token = if let Some(path) = cli.panel_token_file.as_deref() {

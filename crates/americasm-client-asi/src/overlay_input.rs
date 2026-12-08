@@ -429,12 +429,8 @@ unsafe extern "system" fn overlay_wndproc(
     }
     if orig != 0 {
         // SAFETY: forwarding unhandled message to the original window procedure.
-        let proc_fn: unsafe extern "system" fn(
-            *mut core::ffi::c_void,
-            u32,
-            usize,
-            isize,
-        ) -> isize = unsafe { std::mem::transmute(orig as usize) };
+        let proc_fn: unsafe extern "system" fn(*mut core::ffi::c_void, u32, usize, isize) -> isize =
+            unsafe { std::mem::transmute(orig as usize) };
         unsafe { CallWindowProcW(Some(proc_fn), hwnd, msg, wparam, lparam) }
     } else {
         0

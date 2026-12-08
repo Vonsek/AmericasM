@@ -20,9 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use americasm_proto::{
-    AsiReleaseSignature, decode_ed25519_pubkey_hex, verify_asi_bytes,
-};
+use americasm_proto::{AsiReleaseSignature, decode_ed25519_pubkey_hex, verify_asi_bytes};
 
 use crate::winhttp::{
     GITHUB_API_ALLOWED_HOSTS, GITHUB_ASSET_ALLOWED_HOSTS, https_get_bytes,
@@ -133,7 +131,11 @@ pub fn read_installed_version(target_dir: &Path) -> String {
         && let Some(ver) = st.version
         && !ver.trim().is_empty()
     {
-        return ver.trim().strip_prefix('v').unwrap_or(ver.trim()).to_owned();
+        return ver
+            .trim()
+            .strip_prefix('v')
+            .unwrap_or(ver.trim())
+            .to_owned();
     }
     env!("CARGO_PKG_VERSION").to_owned()
 }
@@ -189,12 +191,17 @@ pub fn check_github_latest_release(
         MAX_GITHUB_RELEASE_JSON_BYTES,
         Duration::from_secs(10),
     )?;
-    let raw = String::from_utf8(raw_bytes)
-        .map_err(|_| InstallerError::Manifest("GitHub release JSON is not valid UTF-8".to_owned()))?;
+    let raw = String::from_utf8(raw_bytes).map_err(|_| {
+        InstallerError::Manifest("GitHub release JSON is not valid UTF-8".to_owned())
+    })?;
     let release = parse_github_release_json(&raw)?;
     let update_available = compare_semver(&release.version, current_version) == Ordering::Greater;
     Ok(GitHubUpdateCheck {
-        current_version: current_version.trim().strip_prefix('v').unwrap_or(current_version.trim()).to_owned(),
+        current_version: current_version
+            .trim()
+            .strip_prefix('v')
+            .unwrap_or(current_version.trim())
+            .to_owned(),
         latest_version: release.version.clone(),
         tag_name: release.tag_name.clone(),
         update_available,
@@ -240,7 +247,8 @@ pub fn perform_signed_github_update(
         })?;
 
     // Validate ALL candidate URLs against the strict HTTPS host allowlist BEFORE downloading.
-    let _ = validate_allowed_https_url(&asi_asset.browser_download_url, GITHUB_ASSET_ALLOWED_HOSTS)?;
+    let _ =
+        validate_allowed_https_url(&asi_asset.browser_download_url, GITHUB_ASSET_ALLOWED_HOSTS)?;
     let _ = validate_allowed_https_url(
         &asi_sig_asset.browser_download_url,
         GITHUB_ASSET_ALLOWED_HOSTS,
@@ -260,10 +268,8 @@ pub fn perform_signed_github_update(
             &toml_asset.browser_download_url,
             GITHUB_ASSET_ALLOWED_HOSTS,
         )?;
-        let _ = validate_allowed_https_url(
-            &toml_sig.browser_download_url,
-            GITHUB_ASSET_ALLOWED_HOSTS,
-        )?;
+        let _ =
+            validate_allowed_https_url(&toml_sig.browser_download_url, GITHUB_ASSET_ALLOWED_HOSTS)?;
         Some((toml_asset, toml_sig))
     } else {
         None
@@ -308,8 +314,9 @@ pub fn perform_signed_github_update(
         MAX_SIG_FILE_BYTES,
         Duration::from_secs(15),
     )?;
-    let asi_sig_json = String::from_utf8(asi_sig_raw)
-        .map_err(|_| InstallerError::Manifest("ASI signature file is not valid UTF-8".to_owned()))?;
+    let asi_sig_json = String::from_utf8(asi_sig_raw).map_err(|_| {
+        InstallerError::Manifest("ASI signature file is not valid UTF-8".to_owned())
+    })?;
     fs::write(stage.path().join(&asi_asset.name), &asi_bytes)?;
     fs::write(stage.path().join(&asi_sig_asset.name), &asi_sig_json)?;
 
@@ -507,7 +514,11 @@ pub fn apply_verified_staged_update(
     );
     plan.push((marker_path, marker_content.into_bytes(), false));
     plan.push((receipt_path, receipt_json.into_bytes(), false));
-    plan.push((version_path, format!("{}\n", asi_sig.version).into_bytes(), false));
+    plan.push((
+        version_path,
+        format!("{}\n", asi_sig.version).into_bytes(),
+        false,
+    ));
 
     apply_transactional_swaps(&plan)?;
     let _ = crate::locator::write_launcher_script(target_dir)?;
@@ -641,7 +652,10 @@ fn swap_single_file(dest: &Path, bytes: &[u8], allow_old_swap: bool) -> io::Resu
 }
 
 /// Writes `<target>/americasm_version.txt` atomically (called by `install_verified` too).
-pub(crate) fn write_installed_version(target_dir: &Path, version: &str) -> Result<(), InstallerError> {
+pub(crate) fn write_installed_version(
+    target_dir: &Path,
+    version: &str,
+) -> Result<(), InstallerError> {
     let ver_path = target_dir.join(VERSION_FILENAME);
     ensure_outside_sp_data(target_dir, &ver_path)?;
     let clean = version.trim().strip_prefix('v').unwrap_or(version.trim());
@@ -649,7 +663,10 @@ pub(crate) fn write_installed_version(target_dir: &Path, version: &str) -> Resul
     Ok(())
 }
 
-fn find_asset<'a>(assets: &'a [GitHubReleaseAsset], names: &[&str]) -> Option<&'a GitHubReleaseAsset> {
+fn find_asset<'a>(
+    assets: &'a [GitHubReleaseAsset],
+    names: &[&str],
+) -> Option<&'a GitHubReleaseAsset> {
     for want in names {
         if let Some(a) = assets.iter().find(|a| a.name.eq_ignore_ascii_case(want)) {
             return Some(a);
@@ -760,9 +777,9 @@ pub fn parse_github_release_json(raw: &str) -> Result<GitHubRelease, InstallerEr
         ));
     }
 
-    let tag_name = tag_name
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| InstallerError::Manifest("GitHub release JSON missing tag_name".to_owned()))?;
+    let tag_name = tag_name.filter(|s| !s.trim().is_empty()).ok_or_else(|| {
+        InstallerError::Manifest("GitHub release JSON missing tag_name".to_owned())
+    })?;
     let version = tag_name
         .trim()
         .strip_prefix('v')
@@ -947,7 +964,9 @@ impl<'a> JsonCursor<'a> {
                 }
             }
         }
-        Err(InstallerError::Manifest("unterminated JSON string".to_owned()))
+        Err(InstallerError::Manifest(
+            "unterminated JSON string".to_owned(),
+        ))
     }
 
     fn skip_value(&mut self, depth: usize) -> Result<(), InstallerError> {

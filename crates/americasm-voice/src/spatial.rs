@@ -86,12 +86,20 @@ pub fn compute_spatial_mix(
     let dz = speaker_pos[2] - listener.pos[2];
     let dist_sq = dx * dx + dy * dy + dz * dz;
     let max_dist = range.max_distance_m();
-    if !dist_sq.is_finite() || !max_dist.is_finite() || max_dist <= 0.0 || dist_sq >= max_dist * max_dist {
+    if !dist_sq.is_finite()
+        || !max_dist.is_finite()
+        || max_dist <= 0.0
+        || dist_sq >= max_dist * max_dist
+    {
         return SpatialMix {
             gain: 0.0,
             left_gain: 0.0,
             right_gain: 0.0,
-            distance_m: if dist_sq.is_finite() { dist_sq.sqrt() } else { f32::INFINITY },
+            distance_m: if dist_sq.is_finite() {
+                dist_sq.sqrt()
+            } else {
+                f32::INFINITY
+            },
             is_radio: false,
         };
     }

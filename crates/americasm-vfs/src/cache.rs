@@ -128,16 +128,17 @@ impl ResourceCacheStore {
             });
         }
 
-        let existing_pin_count = if let Some(existing) = self.entries.get(expected_blake3).cloned() {
+        let existing_pin_count = if let Some(existing) = self.entries.get(expected_blake3).cloned()
+        {
             // Verify the cached file on disk is a regular non-symlink file and still matches
             // `expected_blake3` so tampered or corrupted cache entries are cleanly replaced!
             let not_link = fs::symlink_metadata(&existing.disk_path)
                 .ok()
                 .is_some_and(|m| m.is_file() && !is_symlink_or_reparse_point(&m));
             let disk_intact = not_link
-                && fs::read(&existing.disk_path)
-                    .ok()
-                    .is_some_and(|on_disk| blake3::hash(&on_disk).to_hex().as_str() == expected_blake3);
+                && fs::read(&existing.disk_path).ok().is_some_and(|on_disk| {
+                    blake3::hash(&on_disk).to_hex().as_str() == expected_blake3
+                });
             if disk_intact {
                 self.touch_lru(expected_blake3);
                 return Ok(existing.disk_path);
@@ -157,9 +158,10 @@ impl ResourceCacheStore {
 
         let target = self.cache_root.join(expected_blake3);
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = self
-            .cache_root
-            .join(format!("{expected_blake3}.tmp.{}.{seq}", std::process::id()));
+        let tmp = self.cache_root.join(format!(
+            "{expected_blake3}.tmp.{}.{seq}",
+            std::process::id()
+        ));
         let write_res = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -288,11 +290,7 @@ impl ResourceCacheStore {
     /// Marks an entry pinned/unpinned (mounted active resources can pin their files while active).
     pub fn set_pinned(&mut self, blake3_hex: &str, pinned: bool) {
         if let Some(entry) = self.entries.get_mut(blake3_hex) {
-            entry.pin_count = if pinned {
-                entry.pin_count.max(1)
-            } else {
-                0
-            };
+            entry.pin_count = if pinned { entry.pin_count.max(1) } else { 0 };
         }
     }
 
@@ -355,7 +353,11 @@ impl ResourceCacheStore {
             let Some(candidate) = self.lru_order.pop_front() else {
                 break;
             };
-            if self.entries.get(&candidate).is_some_and(CacheEntry::is_pinned) {
+            if self
+                .entries
+                .get(&candidate)
+                .is_some_and(CacheEntry::is_pinned)
+            {
                 self.lru_order.push_back(candidate);
                 checked += 1;
                 continue;

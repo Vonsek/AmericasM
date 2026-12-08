@@ -128,11 +128,7 @@ pub fn parse_content_length(headers: &[u8]) -> Option<usize> {
 /// rejects ASCII control characters / whitespace, and supports bracketed IPv6 literals (`[::1]:port`).
 pub fn parse_http_url(url: &str, default_port: u16) -> io::Result<(String, String)> {
     let trimmed = url.trim();
-    if trimmed.is_empty()
-        || trimmed
-            .bytes()
-            .any(|b| b <= 0x20 || b == 0x7f)
-    {
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "invalid characters in upstream URL",
@@ -159,7 +155,10 @@ pub fn parse_http_url(url: &str, default_port: u16) -> io::Result<(String, Strin
         None => (stripped, String::new()),
     };
     if raw_host_port.is_empty() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty URL host"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "empty URL host",
+        ));
     }
     let host_port = if raw_host_port.starts_with('[') {
         let Some(close) = raw_host_port.find(']') else {
@@ -239,7 +238,8 @@ pub fn upstream_http_request_with_timeout(
     let _ = stream.set_write_timeout(Some(timeout));
 
     let body_bytes = body.unwrap_or("").as_bytes();
-    let mut req = format!("{method} {full_path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n");
+    let mut req =
+        format!("{method} {full_path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n");
     if let Some(tok) = bearer_token
         && !tok.is_empty()
     {
@@ -279,7 +279,12 @@ pub fn upstream_http_request_with_timeout(
     let split = resp
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed upstream HTTP response"))?;
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "malformed upstream HTTP response",
+            )
+        })?;
     let hdr = std::str::from_utf8(&resp[..split])
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let status = hdr
@@ -287,7 +292,9 @@ pub fn upstream_http_request_with_timeout(
         .next()
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|c| c.parse::<u16>().ok())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing upstream HTTP status"))?;
+        .ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "missing upstream HTTP status")
+        })?;
     let resp_body = String::from_utf8_lossy(&resp[split + 4..]).into_owned();
     Ok((status, resp_body))
 }
@@ -506,18 +513,27 @@ mod tests {
     fn json_parser_ignores_matching_values_and_embedded_strings() {
         let collision = r#"{"actor":"detail","action":"kick","detail":"real"}"#;
         assert_eq!(parse_json_str(collision, "detail").as_deref(), Some("real"));
-        assert_eq!(parse_json_str(collision, "actor").as_deref(), Some("detail"));
+        assert_eq!(
+            parse_json_str(collision, "actor").as_deref(),
+            Some("detail")
+        );
 
         let spoofed = r#"{"reason":"\"player_id\":999, \"detail\":\"fake\"","player_id":2,"detail":"real_detail"}"#;
         assert_eq!(parse_json_u64(spoofed, "player_id"), Some(2));
-        assert_eq!(parse_json_str(spoofed, "detail").as_deref(), Some("real_detail"));
+        assert_eq!(
+            parse_json_str(spoofed, "detail").as_deref(),
+            Some("real_detail")
+        );
 
         let nested = r#"{"nested":{"detail":"inner"},"detail":"outer"}"#;
         assert_eq!(parse_json_str(nested, "detail").as_deref(), Some("outer"));
 
         let switches = r#"{"note":"disable_wanted:true","disable_wanted":false,"server_controls_respawn":true}"#;
         assert_eq!(parse_json_bool(switches, "disable_wanted"), Some(false));
-        assert_eq!(parse_json_bool(switches, "server_controls_respawn"), Some(true));
+        assert_eq!(
+            parse_json_bool(switches, "server_controls_respawn"),
+            Some(true)
+        );
         assert_eq!(parse_json_bool(switches, "disable_sp_economy"), None);
     }
 }

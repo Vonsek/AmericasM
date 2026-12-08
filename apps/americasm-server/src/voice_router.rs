@@ -169,10 +169,8 @@ impl VoiceRouter {
         now: Instant,
         out: &mut Vec<PlayerId>,
     ) -> Result<(), VoiceDropReason> {
-        let with_buckets: Vec<(PlayerId, Option<[f32; 3]>, u32)> = listeners
-            .iter()
-            .map(|&(id, pos)| (id, pos, 0))
-            .collect();
+        let with_buckets: Vec<(PlayerId, Option<[f32; 3]>, u32)> =
+            listeners.iter().map(|&(id, pos)| (id, pos, 0)).collect();
         self.route_recipients_in_bucket_into(
             speaker_id,
             speaker_pos,
@@ -211,7 +209,7 @@ mod tests {
         let now = Instant::now();
         let listeners = [
             (PlayerId(1), Some([0.0, 0.0, 0.0])),
-            (PlayerId(2), Some([2.5, 0.0, 0.0])),  // within Whisper (3m)
+            (PlayerId(2), Some([2.5, 0.0, 0.0])), // within Whisper (3m)
             (PlayerId(3), Some([10.0, 0.0, 0.0])), // within Normal (12m), outside Whisper
             (PlayerId(4), Some([50.0, 0.0, 0.0])), // outside Shout (30m)
         ];

@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use americasm_proto::{BagTarget, BagValue, PlayerId, ShopKind, ShopZone};
 use americasm_resources::ResourceCatalog;
 use americasm_script_lua::LuaScriptRuntime;
 use americasm_script_lua::sandbox::LuaSandboxConfig;
@@ -9,7 +10,6 @@ use americasm_scripting::{
     DbBridge, DbRow, DbValue, EconomyBridge, InMemoryHostApi, OutboundEvent, ScriptEvent,
     ScriptRuntime, ScriptSide, ScriptValue,
 };
-use americasm_proto::{BagTarget, BagValue, PlayerId, ShopKind, ShopZone};
 
 const ALL_CORE_RESOURCES: &[&str] = &[
     "americasm-freeroam-template",
@@ -89,10 +89,7 @@ fn all_core_resources_parse_index_blake3_and_boot_cleanly() {
         let bundles = catalog
             .start_with_deps(res_name)
             .unwrap_or_else(|e| panic!("failed to start '{res_name}': {e}"));
-        assert!(
-            !bundles.is_empty(),
-            "expected bundle for '{res_name}'"
-        );
+        assert!(!bundles.is_empty(), "expected bundle for '{res_name}'");
 
         for bundle in bundles {
             // Verify every declared file was indexed with a real non-zero BLAKE3 digest.
@@ -115,7 +112,12 @@ fn all_core_resources_parse_index_blake3_and_boot_cleanly() {
                     "non-hex BLAKE3 digest in '{}'",
                     f.rel_path
                 );
-                assert!(f.size_bytes > 0, "empty file '{}' in '{}'", f.rel_path, bundle.name());
+                assert!(
+                    f.size_bytes > 0,
+                    "empty file '{}' in '{}'",
+                    f.rel_path,
+                    bundle.name()
+                );
             }
 
             server_rt
@@ -132,10 +134,14 @@ fn all_core_resources_parse_index_blake3_and_boot_cleanly() {
             };
             server_rt
                 .dispatch_event(&start_ev, &host_server)
-                .unwrap_or_else(|e| panic!("server onResourceStart failed for '{}': {e}", bundle.name()));
+                .unwrap_or_else(|e| {
+                    panic!("server onResourceStart failed for '{}': {e}", bundle.name())
+                });
             client_rt
                 .dispatch_event(&start_ev, &host_client)
-                .unwrap_or_else(|e| panic!("client onResourceStart failed for '{}': {e}", bundle.name()));
+                .unwrap_or_else(|e| {
+                    panic!("client onResourceStart failed for '{}': {e}", bundle.name())
+                });
         }
     }
 
@@ -169,14 +175,25 @@ fn all_core_resources_parse_index_blake3_and_boot_cleanly() {
         .expect("client appearanceRejected event");
     assert_eq!(
         client_rt
-            .call_export("americasm-chat", "getChatHistoryCount", vec![], &host_client)
+            .call_export(
+                "americasm-chat",
+                "getChatHistoryCount",
+                vec![],
+                &host_client
+            )
             .expect("chat history count"),
         ScriptValue::Int(1)
     );
 
     for &res_name in ALL_CORE_RESOURCES {
-        assert!(server_rt.metrics(res_name).is_some(), "server metrics missing for {res_name}");
-        assert!(client_rt.metrics(res_name).is_some(), "client metrics missing for {res_name}");
+        assert!(
+            server_rt.metrics(res_name).is_some(),
+            "server metrics missing for {res_name}"
+        );
+        assert!(
+            client_rt.metrics(res_name).is_some(),
+            "client metrics missing for {res_name}"
+        );
     }
 }
 
@@ -245,14 +262,19 @@ fn core_resource_pack_gameplay_and_security_invariants() {
         &ScriptEvent {
             name: "ServerRespawn".to_owned(),
             source: None,
-            args: vec![ScriptValue::Int(1), ScriptValue::Str("harbor_plaza".to_owned())],
+            args: vec![
+                ScriptValue::Int(1),
+                ScriptValue::Str("harbor_plaza".to_owned()),
+            ],
         },
         &host,
     )
     .expect("ServerRespawn");
     let evs = host.drain_outbound_events();
     assert!(
-        evs.iter().any(|e| matches!(e, OutboundEvent::Client { name, .. } if name == "cta:spawn:ServerRespawn")),
+        evs.iter().any(
+            |e| matches!(e, OutboundEvent::Client { name, .. } if name == "cta:spawn:ServerRespawn")
+        ),
         "expected ServerRespawn client directive"
     );
 
@@ -268,7 +290,9 @@ fn core_resource_pack_gameplay_and_security_invariants() {
     .expect("requestRespawn while alive");
     let evs = host.drain_outbound_events();
     assert!(
-        !evs.iter().any(|e| matches!(e, OutboundEvent::Client { name, .. } if name == "cta:spawn:ServerRespawn")),
+        !evs.iter().any(
+            |e| matches!(e, OutboundEvent::Client { name, .. } if name == "cta:spawn:ServerRespawn")
+        ),
         "requestRespawn while alive must be rejected"
     );
 
@@ -302,13 +326,18 @@ fn core_resource_pack_gameplay_and_security_invariants() {
     .expect("requestRespawn after death");
     let evs = host.drain_outbound_events();
     assert!(
-        evs.iter().any(|e| matches!(e, OutboundEvent::Client { name, .. } if name == "cta:spawn:ServerRespawn")),
+        evs.iter().any(
+            |e| matches!(e, OutboundEvent::Client { name, .. } if name == "cta:spawn:ServerRespawn")
+        ),
         "expected ServerRespawn client directive from requestRespawn after death"
     );
 
     // 2. americasm-chat: /me, /do, /ooc, /players, /id, /pos & explicit /appearance RP-lock rejection
     let _ = host.drain_outbound_events();
-    assert!(rt.dispatch_command(p1, "appearance", &[], "/appearance", &host).expect("/appearance"));
+    assert!(
+        rt.dispatch_command(p1, "appearance", &[], "/appearance", &host)
+            .expect("/appearance")
+    );
     let evs = host.drain_outbound_events();
     assert!(
         evs.iter().any(|e| matches!(e, OutboundEvent::Client { name, .. } if name == "cta:chat:appearanceRejected")),
@@ -348,7 +377,10 @@ fn core_resource_pack_gameplay_and_security_invariants() {
             .iter()
             .find(|c| c.resource == "americasm-admin" && c.name == expected)
             .unwrap_or_else(|| panic!("missing restricted admin command '/{expected}'"));
-        assert!(found.restricted, "admin command '/{expected}' must be restricted");
+        assert!(
+            found.restricted,
+            "admin command '/{expected}' must be restricted"
+        );
     }
     // Non-admin player MUST be denied restricted admin commands (`SEC-07`)!
     assert!(matches!(
@@ -356,20 +388,48 @@ fn core_resource_pack_gameplay_and_security_invariants() {
         Err(americasm_scripting::ScriptError::PermissionDenied(_))
     ));
     assert!(
-        rt.dispatch_command_checked(p1, true, "weather", &["RAIN".to_owned()], "/weather RAIN", &host)
-            .expect("/weather")
+        rt.dispatch_command_checked(
+            p1,
+            true,
+            "weather",
+            &["RAIN".to_owned()],
+            "/weather RAIN",
+            &host
+        )
+        .expect("/weather")
     );
     assert!(
-        rt.dispatch_command_checked(p1, true, "time", &["18".to_owned(), "30".to_owned()], "/time 18 30", &host)
-            .expect("/time")
+        rt.dispatch_command_checked(
+            p1,
+            true,
+            "time",
+            &["18".to_owned(), "30".to_owned()],
+            "/time 18 30",
+            &host
+        )
+        .expect("/time")
     );
     assert!(
-        rt.dispatch_command_checked(p1, true, "freeze", &["2".to_owned(), "on".to_owned()], "/freeze 2 on", &host)
-            .expect("/freeze")
+        rt.dispatch_command_checked(
+            p1,
+            true,
+            "freeze",
+            &["2".to_owned(), "on".to_owned()],
+            "/freeze 2 on",
+            &host
+        )
+        .expect("/freeze")
     );
     assert!(
-        rt.dispatch_command_checked(p1, true, "announce", &["Event".to_owned(), "now!".to_owned()], "/announce Event now!", &host)
-            .expect("/announce")
+        rt.dispatch_command_checked(
+            p1,
+            true,
+            "announce",
+            &["Event".to_owned(), "now!".to_owned()],
+            "/announce Event now!",
+            &host
+        )
+        .expect("/announce")
     );
 
     // 4. americasm-shops: enforce GetShopZones() proximity + RP lock + economy balance
@@ -378,7 +438,10 @@ fn core_resource_pack_gameplay_and_security_invariants() {
         .call_export(
             "americasm-shops",
             "purchaseItem",
-            vec![ScriptValue::Int(1), ScriptValue::Str("outfit_street".to_owned())],
+            vec![
+                ScriptValue::Int(1),
+                ScriptValue::Str("outfit_street".to_owned()),
+            ],
             &host,
         )
         .expect("purchase outside");
@@ -389,7 +452,10 @@ fn core_resource_pack_gameplay_and_security_invariants() {
         .call_export(
             "americasm-shops",
             "purchaseItem",
-            vec![ScriptValue::Int(2), ScriptValue::Str("outfit_street".to_owned())],
+            vec![
+                ScriptValue::Int(2),
+                ScriptValue::Str("outfit_street".to_owned()),
+            ],
             &host,
         )
         .expect("purchase unlocked");
@@ -421,7 +487,10 @@ fn core_resource_pack_gameplay_and_security_invariants() {
         .call_export(
             "americasm-shops",
             "purchaseItem",
-            vec![ScriptValue::Int(2), ScriptValue::Str("outfit_street".to_owned())],
+            vec![
+                ScriptValue::Int(2),
+                ScriptValue::Str("outfit_street".to_owned()),
+            ],
             &host,
         )
         .expect("purchase insufficient funds");
@@ -445,7 +514,10 @@ fn core_resource_pack_gameplay_and_security_invariants() {
         .call_export(
             "americasm-shops",
             "purchaseItem",
-            vec![ScriptValue::Int(2), ScriptValue::Str("outfit_street".to_owned())],
+            vec![
+                ScriptValue::Int(2),
+                ScriptValue::Str("outfit_street".to_owned()),
+            ],
             &host,
         )
         .expect("purchase valid");
@@ -472,7 +544,12 @@ fn core_resource_pack_gameplay_and_security_invariants() {
         ScriptValue::Int(1)
     );
     let veh_info = rt
-        .call_export("americasm-vehicles", "getPlayerVehicle", vec![ScriptValue::Int(1)], &host)
+        .call_export(
+            "americasm-vehicles",
+            "getPlayerVehicle",
+            vec![ScriptValue::Int(1)],
+            &host,
+        )
         .expect("getPlayerVehicle");
     let net_id = match veh_info {
         ScriptValue::Map(m) => match m.get("id") {
@@ -483,17 +560,29 @@ fn core_resource_pack_gameplay_and_security_invariants() {
     };
 
     // Lock vehicle -> non-owner cannot enter seat 1
-    assert!(rt.dispatch_command(p1, "vlock", &[], "/vlock", &host).expect("/vlock"));
+    assert!(
+        rt.dispatch_command(p1, "vlock", &[], "/vlock", &host)
+            .expect("/vlock")
+    );
     assert_eq!(
-        rt.call_export("americasm-vehicles", "isVehicleLocked", vec![ScriptValue::Int(net_id)], &host)
-            .expect("isLocked"),
+        rt.call_export(
+            "americasm-vehicles",
+            "isVehicleLocked",
+            vec![ScriptValue::Int(net_id)],
+            &host
+        )
+        .expect("isLocked"),
         ScriptValue::Bool(true)
     );
     let locked_seat = rt
         .call_export(
             "americasm-vehicles",
             "enterSeat",
-            vec![ScriptValue::Int(2), ScriptValue::Int(net_id), ScriptValue::Int(1)],
+            vec![
+                ScriptValue::Int(2),
+                ScriptValue::Int(net_id),
+                ScriptValue::Int(1),
+            ],
             &host,
         )
         .expect("enter locked seat");
@@ -501,12 +590,19 @@ fn core_resource_pack_gameplay_and_security_invariants() {
 
     // Unlock vehicle -> distant non-owner (28m away) is rejected by 15m proximity check (SEC-33),
     // then moving within 15m allows entering seat 1 cleanly.
-    assert!(rt.dispatch_command(p1, "vlock", &[], "/vlock", &host).expect("/vlock unlock"));
+    assert!(
+        rt.dispatch_command(p1, "vlock", &[], "/vlock", &host)
+            .expect("/vlock unlock")
+    );
     let far_seat = rt
         .call_export(
             "americasm-vehicles",
             "enterSeat",
-            vec![ScriptValue::Int(2), ScriptValue::Int(net_id), ScriptValue::Int(1)],
+            vec![
+                ScriptValue::Int(2),
+                ScriptValue::Int(net_id),
+                ScriptValue::Int(1),
+            ],
             &host,
         )
         .expect("enter unlocked seat too far");
@@ -521,7 +617,11 @@ fn core_resource_pack_gameplay_and_security_invariants() {
         .call_export(
             "americasm-vehicles",
             "enterSeat",
-            vec![ScriptValue::Int(2), ScriptValue::Int(net_id), ScriptValue::Int(1)],
+            vec![
+                ScriptValue::Int(2),
+                ScriptValue::Int(net_id),
+                ScriptValue::Int(1),
+            ],
             &host,
         )
         .expect("enter unlocked seat");
@@ -574,15 +674,23 @@ fn modular_addon_resources_e2e_callbacks_economy_perms_creator_voice() {
     for res_name in addons {
         let bundles = catalog.start_with_deps(res_name).expect("start addon");
         for bundle in bundles {
-            server_rt.load_resource(&bundle, &server_host).expect("server load");
-            client_rt.load_resource(&bundle, &client_host).expect("client load");
+            server_rt
+                .load_resource(&bundle, &server_host)
+                .expect("server load");
+            client_rt
+                .load_resource(&bundle, &client_host)
+                .expect("client load");
             let start_ev = ScriptEvent {
                 name: "onResourceStart".to_owned(),
                 source: None,
                 args: vec![ScriptValue::Str(bundle.name().to_owned())],
             };
-            server_rt.dispatch_event(&start_ev, &server_host).expect("server start");
-            client_rt.dispatch_event(&start_ev, &client_host).expect("client start");
+            server_rt
+                .dispatch_event(&start_ev, &server_host)
+                .expect("server start");
+            client_rt
+                .dispatch_event(&start_ev, &client_host)
+                .expect("client start");
         }
     }
 
@@ -657,7 +765,12 @@ fn modular_addon_resources_e2e_callbacks_economy_perms_creator_voice() {
         .expect("client handle callbackResponse");
 
     let cb_res = client_rt
-        .call_export("americasm-lib", "GetCallbackResult", vec![ScriptValue::Int(req_id)], &client_host)
+        .call_export(
+            "americasm-lib",
+            "GetCallbackResult",
+            vec![ScriptValue::Int(req_id)],
+            &client_host,
+        )
         .expect("GetCallbackResult");
     assert_purchase_ok(&cb_res, true);
 
@@ -684,16 +797,26 @@ fn modular_addon_resources_e2e_callbacks_economy_perms_creator_voice() {
         .call_export(
             "americasm-lib",
             "FindNearestZone",
-            vec![ScriptValue::Float(11.0), ScriptValue::Float(20.0), ScriptValue::Float(5.0)],
+            vec![
+                ScriptValue::Float(11.0),
+                ScriptValue::Float(20.0),
+                ScriptValue::Float(5.0),
+            ],
             &client_host,
         )
         .expect("FindNearestZone near");
-    assert!(matches!(near, ScriptValue::Map(m) if m.get("id") == Some(&ScriptValue::Str("harbor_atm".to_owned()))));
+    assert!(
+        matches!(near, ScriptValue::Map(m) if m.get("id") == Some(&ScriptValue::Str("harbor_atm".to_owned())))
+    );
     let far = client_rt
         .call_export(
             "americasm-lib",
             "FindNearestZone",
-            vec![ScriptValue::Float(500.0), ScriptValue::Float(500.0), ScriptValue::Float(5.0)],
+            vec![
+                ScriptValue::Float(500.0),
+                ScriptValue::Float(500.0),
+                ScriptValue::Float(5.0),
+            ],
             &client_host,
         )
         .expect("FindNearestZone far");
@@ -917,7 +1040,10 @@ fn modular_addon_resources_e2e_callbacks_economy_perms_creator_voice() {
             .call_export(
                 "americasm-permissions",
                 "IsAllowed",
-                vec![ScriptValue::Int(1), ScriptValue::Str("chat.basic".to_owned())],
+                vec![
+                    ScriptValue::Int(1),
+                    ScriptValue::Str("chat.basic".to_owned())
+                ],
                 &server_host,
             )
             .unwrap(),
@@ -928,7 +1054,10 @@ fn modular_addon_resources_e2e_callbacks_economy_perms_creator_voice() {
             .call_export(
                 "americasm-permissions",
                 "IsAllowed",
-                vec![ScriptValue::Int(1), ScriptValue::Str("admin.kick".to_owned())],
+                vec![
+                    ScriptValue::Int(1),
+                    ScriptValue::Str("admin.kick".to_owned())
+                ],
                 &server_host,
             )
             .unwrap(),
@@ -950,7 +1079,10 @@ fn modular_addon_resources_e2e_callbacks_economy_perms_creator_voice() {
             .call_export(
                 "americasm-permissions",
                 "IsAllowed",
-                vec![ScriptValue::Int(1), ScriptValue::Str("admin.kick".to_owned())],
+                vec![
+                    ScriptValue::Int(1),
+                    ScriptValue::Str("admin.kick".to_owned())
+                ],
                 &server_host,
             )
             .unwrap(),
@@ -961,7 +1093,10 @@ fn modular_addon_resources_e2e_callbacks_economy_perms_creator_voice() {
             .call_export(
                 "americasm-permissions",
                 "IsAllowed",
-                vec![ScriptValue::Int(1), ScriptValue::Str("admin.ban".to_owned())],
+                vec![
+                    ScriptValue::Int(1),
+                    ScriptValue::Str("admin.ban".to_owned())
+                ],
                 &server_host,
             )
             .unwrap(),
@@ -994,7 +1129,10 @@ fn modular_addon_resources_e2e_callbacks_economy_perms_creator_voice() {
             .call_export(
                 "americasm-permissions",
                 "IsAllowed",
-                vec![ScriptValue::Int(1), ScriptValue::Str("job.police".to_owned())],
+                vec![
+                    ScriptValue::Int(1),
+                    ScriptValue::Str("job.police".to_owned())
+                ],
                 &server_host,
             )
             .unwrap(),
@@ -1005,7 +1143,10 @@ fn modular_addon_resources_e2e_callbacks_economy_perms_creator_voice() {
             .call_export(
                 "americasm-permissions",
                 "IsAllowed",
-                vec![ScriptValue::Int(1), ScriptValue::Str("admin.ban".to_owned())],
+                vec![
+                    ScriptValue::Int(1),
+                    ScriptValue::Str("admin.ban".to_owned())
+                ],
                 &server_host,
             )
             .unwrap(),
@@ -1030,7 +1171,10 @@ fn modular_addon_resources_e2e_callbacks_economy_perms_creator_voice() {
             .call_export(
                 "americasm-permissions",
                 "IsAllowed",
-                vec![ScriptValue::Int(1), ScriptValue::Str("admin.ban".to_owned())],
+                vec![
+                    ScriptValue::Int(1),
+                    ScriptValue::Str("admin.ban".to_owned())
+                ],
                 &server_host,
             )
             .unwrap(),
@@ -1052,7 +1196,10 @@ fn modular_addon_resources_e2e_callbacks_economy_perms_creator_voice() {
             .call_export(
                 "americasm-permissions",
                 "IsAllowed",
-                vec![ScriptValue::Int(2), ScriptValue::Str("custom.anything".to_owned())],
+                vec![
+                    ScriptValue::Int(2),
+                    ScriptValue::Str("custom.anything".to_owned())
+                ],
                 &server_host,
             )
             .unwrap(),
@@ -1061,7 +1208,12 @@ fn modular_addon_resources_e2e_callbacks_economy_perms_creator_voice() {
 
     // 4. americasm-character-creator: RP lock, JSON-injection rejection, admin enable/disable toggle, starter grant
     let begin_ok = server_rt
-        .call_export("americasm-character-creator", "BeginCreator", vec![ScriptValue::Int(1)], &server_host)
+        .call_export(
+            "americasm-character-creator",
+            "BeginCreator",
+            vec![ScriptValue::Int(1)],
+            &server_host,
+        )
         .expect("BeginCreator");
     assert_purchase_ok(&begin_ok, true);
 
@@ -1123,7 +1275,12 @@ fn modular_addon_resources_e2e_callbacks_economy_perms_creator_voice() {
     );
     // Second creator attempt MUST be rejected (permanent RP lock)!
     let second_try = server_rt
-        .call_export("americasm-character-creator", "BeginCreator", vec![ScriptValue::Int(1)], &server_host)
+        .call_export(
+            "americasm-character-creator",
+            "BeginCreator",
+            vec![ScriptValue::Int(1)],
+            &server_host,
+        )
         .expect("BeginCreator locked");
     assert_purchase_ok(&second_try, false);
 
@@ -1140,7 +1297,12 @@ fn modular_addon_resources_e2e_callbacks_economy_perms_creator_voice() {
         ScriptValue::Bool(false)
     );
     let disabled_try = server_rt
-        .call_export("americasm-character-creator", "BeginCreator", vec![ScriptValue::Int(2)], &server_host)
+        .call_export(
+            "americasm-character-creator",
+            "BeginCreator",
+            vec![ScriptValue::Int(2)],
+            &server_host,
+        )
         .unwrap();
     assert_purchase_ok(&disabled_try, false);
 
@@ -1152,17 +1314,31 @@ fn modular_addon_resources_e2e_callbacks_economy_perms_creator_voice() {
     );
     assert!(
         server_rt
-            .dispatch_command(p1, "voicerange", &["shout".to_owned()], "/voicerange shout", &server_host)
+            .dispatch_command(
+                p1,
+                "voicerange",
+                &["shout".to_owned()],
+                "/voicerange shout",
+                &server_host
+            )
             .expect("/voicerange shout")
     );
     let vst = server_rt
-        .call_export("americasm-voice-ui", "GetPlayerVoiceState", vec![ScriptValue::Int(1)], &server_host)
+        .call_export(
+            "americasm-voice-ui",
+            "GetPlayerVoiceState",
+            vec![ScriptValue::Int(1)],
+            &server_host,
+        )
         .expect("GetPlayerVoiceState");
     let ScriptValue::Map(vmap) = vst else {
         panic!("expected voice state map");
     };
     assert_eq!(vmap.get("radioFreq"), Some(&ScriptValue::Int(911)));
-    assert_eq!(vmap.get("rangeId"), Some(&ScriptValue::Str("shout".to_owned())));
+    assert_eq!(
+        vmap.get("rangeId"),
+        Some(&ScriptValue::Str("shout".to_owned()))
+    );
     assert_eq!(vmap.get("meters"), Some(&ScriptValue::Int(30)));
 
     assert!(
@@ -1171,7 +1347,12 @@ fn modular_addon_resources_e2e_callbacks_economy_perms_creator_voice() {
             .expect("/radio off")
     );
     let vst_off = server_rt
-        .call_export("americasm-voice-ui", "GetPlayerVoiceState", vec![ScriptValue::Int(1)], &server_host)
+        .call_export(
+            "americasm-voice-ui",
+            "GetPlayerVoiceState",
+            vec![ScriptValue::Int(1)],
+            &server_host,
+        )
         .unwrap();
     let ScriptValue::Map(vmap_off) = vst_off else {
         panic!("expected voice state map");
@@ -1181,28 +1362,56 @@ fn modular_addon_resources_e2e_callbacks_economy_perms_creator_voice() {
     // Client F11 range cycle: Normal -> Shout -> Whisper
     assert!(
         client_rt
-            .dispatch_command(p1, "+americasm_voice_range", &[], "+americasm_voice_range", &client_host)
+            .dispatch_command(
+                p1,
+                "+americasm_voice_range",
+                &[],
+                "+americasm_voice_range",
+                &client_host
+            )
             .expect("+americasm_voice_range 1")
     );
     let hud1 = client_rt
-        .call_export("americasm-voice-ui", "GetVoiceHudState", vec![], &client_host)
+        .call_export(
+            "americasm-voice-ui",
+            "GetVoiceHudState",
+            vec![],
+            &client_host,
+        )
         .unwrap();
     let ScriptValue::Map(hmap1) = hud1 else {
         panic!("expected hud map");
     };
-    assert_eq!(hmap1.get("range_id"), Some(&ScriptValue::Str("shout".to_owned())));
+    assert_eq!(
+        hmap1.get("range_id"),
+        Some(&ScriptValue::Str("shout".to_owned()))
+    );
     assert!(
         client_rt
-            .dispatch_command(p1, "+americasm_voice_range", &[], "+americasm_voice_range", &client_host)
+            .dispatch_command(
+                p1,
+                "+americasm_voice_range",
+                &[],
+                "+americasm_voice_range",
+                &client_host
+            )
             .expect("+americasm_voice_range 2")
     );
     let hud2 = client_rt
-        .call_export("americasm-voice-ui", "GetVoiceHudState", vec![], &client_host)
+        .call_export(
+            "americasm-voice-ui",
+            "GetVoiceHudState",
+            vec![],
+            &client_host,
+        )
         .unwrap();
     let ScriptValue::Map(hmap2) = hud2 else {
         panic!("expected hud map");
     };
-    assert_eq!(hmap2.get("range_id"), Some(&ScriptValue::Str("whisper".to_owned())));
+    assert_eq!(
+        hmap2.get("range_id"),
+        Some(&ScriptValue::Str("whisper".to_owned()))
+    );
 }
 
 #[derive(Default)]
@@ -1490,7 +1699,11 @@ fn boot_persistence_runtime(
     rt.set_economy_bridge(Some(econ));
     rt.set_db_bridge(Some(db));
 
-    for res_name in ["americasm-economy", "americasm-inventory", "americasm-garage"] {
+    for res_name in [
+        "americasm-economy",
+        "americasm-inventory",
+        "americasm-garage",
+    ] {
         let bundles = catalog.start_with_deps(res_name).expect("start addon");
         for bundle in bundles {
             rt.load_resource(&bundle, &host).expect("load resource");
@@ -1519,8 +1732,14 @@ fn economy_inventory_garage_native_and_db_bridge_persistence() {
     // Phase 1: mutate economy, inventory, and garage through Lua exports with bridges attached.
     {
         let (mut rt, host) = boot_persistence_runtime(Arc::clone(&econ), Arc::clone(&db));
-        host.set_player_identifier(PlayerId(1), "cta:11111111111111111111111111111111".to_owned());
-        host.set_player_identifier(PlayerId(2), "cta:22222222222222222222222222222222".to_owned());
+        host.set_player_identifier(
+            PlayerId(1),
+            "cta:11111111111111111111111111111111".to_owned(),
+        );
+        host.set_player_identifier(
+            PlayerId(2),
+            "cta:22222222222222222222222222222222".to_owned(),
+        );
         let mut garage_coords = BTreeMap::new();
         garage_coords.insert(PlayerId(1), [-5365.0_f32, 3468.0, 66.8]); // At harbor_central garage
         garage_coords.insert(PlayerId(2), [-5365.0_f32, 3468.0, 66.8]);
@@ -1629,7 +1848,10 @@ fn economy_inventory_garage_native_and_db_bridge_persistence() {
             .call_export(
                 "americasm-garage",
                 "ToggleLock",
-                vec![ScriptValue::Int(1), ScriptValue::Str("HARBOR-01".to_owned())],
+                vec![
+                    ScriptValue::Int(1),
+                    ScriptValue::Str("HARBOR-01".to_owned()),
+                ],
                 &host,
             )
             .unwrap();
@@ -1650,8 +1872,14 @@ fn economy_inventory_garage_native_and_db_bridge_persistence() {
     // Phase 2: Fresh LuaScriptRuntime restart backed by the SAME bridges -> full state reloads!
     {
         let (mut rt2, host2) = boot_persistence_runtime(Arc::clone(&econ), Arc::clone(&db));
-        host2.set_player_identifier(PlayerId(1), "cta:11111111111111111111111111111111".to_owned());
-        host2.set_player_identifier(PlayerId(2), "cta:22222222222222222222222222222222".to_owned());
+        host2.set_player_identifier(
+            PlayerId(1),
+            "cta:11111111111111111111111111111111".to_owned(),
+        );
+        host2.set_player_identifier(
+            PlayerId(2),
+            "cta:22222222222222222222222222222222".to_owned(),
+        );
         let mut garage_coords2 = BTreeMap::new();
         garage_coords2.insert(PlayerId(1), [-5365.0_f32, 3468.0, 66.8]);
         garage_coords2.insert(PlayerId(2), [-5365.0_f32, 3468.0, 66.8]);
@@ -1700,7 +1928,10 @@ fn economy_inventory_garage_native_and_db_bridge_persistence() {
             rt2.call_export(
                 "americasm-garage",
                 "IsOwner",
-                vec![ScriptValue::Int(1), ScriptValue::Str("HARBOR-01".to_owned())],
+                vec![
+                    ScriptValue::Int(1),
+                    ScriptValue::Str("HARBOR-01".to_owned())
+                ],
                 &host2,
             )
             .unwrap(),
@@ -1710,7 +1941,10 @@ fn economy_inventory_garage_native_and_db_bridge_persistence() {
             .call_export(
                 "americasm-garage",
                 "ToggleLock",
-                vec![ScriptValue::Int(2), ScriptValue::Str("HARBOR-01".to_owned())],
+                vec![
+                    ScriptValue::Int(2),
+                    ScriptValue::Str("HARBOR-01".to_owned()),
+                ],
                 &host2,
             )
             .unwrap();
@@ -2006,7 +2240,10 @@ fn w4_sec06_shops_authoritative_debit_qty_bounds_rollback_and_ring_buffer() {
         .call_export(
             "americasm-shops",
             "purchaseItem",
-            vec![ScriptValue::Int(1), ScriptValue::Str("item_water".to_owned())],
+            vec![
+                ScriptValue::Int(1),
+                ScriptValue::Str("item_water".to_owned()),
+            ],
             &host,
         )
         .unwrap();
@@ -2063,7 +2300,10 @@ fn w4_sec06_shops_authoritative_debit_qty_bounds_rollback_and_ring_buffer() {
         .call_export(
             "americasm-shops",
             "purchaseItem",
-            vec![ScriptValue::Int(2), ScriptValue::Str("item_water".to_owned())],
+            vec![
+                ScriptValue::Int(2),
+                ScriptValue::Str("item_water".to_owned()),
+            ],
             &host,
         )
         .unwrap();
@@ -2085,7 +2325,10 @@ fn w4_sec06_shops_authoritative_debit_qty_bounds_rollback_and_ring_buffer() {
             .call_export(
                 "americasm-shops",
                 "purchaseItem",
-                vec![ScriptValue::Int(1), ScriptValue::Str("item_burger".to_owned())],
+                vec![
+                    ScriptValue::Int(1),
+                    ScriptValue::Str("item_burger".to_owned()),
+                ],
                 &host,
             )
             .unwrap();
@@ -2120,8 +2363,13 @@ fn w4_sec07_defense_in_depth_lua_permission_checks_block_non_admins() {
     )
     .unwrap();
     assert_eq!(
-        rt.call_export("americasm-permissions", "GetGroup", vec![ScriptValue::Int(2)], &host)
-            .unwrap(),
+        rt.call_export(
+            "americasm-permissions",
+            "GetGroup",
+            vec![ScriptValue::Int(2)],
+            &host
+        )
+        .unwrap(),
         ScriptValue::Str("user".to_owned())
     );
 
@@ -2209,7 +2457,12 @@ fn w4_sec12_jobs_creator_spawnmanager_economy_exploit_guards() {
     )
     .unwrap();
     let far_cp = rt
-        .call_export("americasm-jobs-starter", "AdvanceCheckpoint", vec![ScriptValue::Int(1)], &host)
+        .call_export(
+            "americasm-jobs-starter",
+            "AdvanceCheckpoint",
+            vec![ScriptValue::Int(1)],
+            &host,
+        )
         .unwrap();
     assert_purchase_ok(&far_cp, false);
 
@@ -2219,7 +2472,12 @@ fn w4_sec12_jobs_creator_spawnmanager_economy_exploit_guards() {
     host.set_player_snapshot(at_cp.clone());
     rt.sync_host_cache(at_cp.into_iter().collect(), std::iter::empty());
     let near_cp = rt
-        .call_export("americasm-jobs-starter", "AdvanceCheckpoint", vec![ScriptValue::Int(1)], &host)
+        .call_export(
+            "americasm-jobs-starter",
+            "AdvanceCheckpoint",
+            vec![ScriptValue::Int(1)],
+            &host,
+        )
         .unwrap();
     assert_purchase_ok(&near_cp, true);
 
@@ -2229,7 +2487,12 @@ fn w4_sec12_jobs_creator_spawnmanager_economy_exploit_guards() {
     host.set_player_snapshot(at_cp2.clone());
     rt.sync_host_cache(at_cp2.into_iter().collect(), std::iter::empty());
     let instant_cp2 = rt
-        .call_export("americasm-jobs-starter", "AdvanceCheckpoint", vec![ScriptValue::Int(1)], &host)
+        .call_export(
+            "americasm-jobs-starter",
+            "AdvanceCheckpoint",
+            vec![ScriptValue::Int(1)],
+            &host,
+        )
         .unwrap();
     assert_purchase_ok(&instant_cp2, false);
 
@@ -2317,7 +2580,12 @@ fn w4_sec12_jobs_creator_spawnmanager_economy_exploit_guards() {
         ScriptValue::Bool(true)
     );
     let replay_begin = rt
-        .call_export("americasm-character-creator", "BeginCreator", vec![ScriptValue::Int(2)], &host)
+        .call_export(
+            "americasm-character-creator",
+            "BeginCreator",
+            vec![ScriptValue::Int(2)],
+            &host,
+        )
         .unwrap();
     assert_purchase_ok(&replay_begin, false);
 }
@@ -2375,7 +2643,12 @@ fn w4_sec17_sec25_sec33_nui_origin_nan_queue_lib_resmon_and_zero_command_collisi
         "/dv nan/inf must not despawn or crash"
     );
     let vst = rt
-        .call_export("americasm-voice-ui", "GetPlayerVoiceState", vec![ScriptValue::Int(1)], &host)
+        .call_export(
+            "americasm-voice-ui",
+            "GetPlayerVoiceState",
+            vec![ScriptValue::Int(1)],
+            &host,
+        )
         .unwrap();
     let ScriptValue::Map(vmap) = vst else {
         panic!("expected voice map");
@@ -2431,7 +2704,9 @@ fn w4_sec17_sec25_sec33_nui_origin_nan_queue_lib_resmon_and_zero_command_collisi
     };
     assert_eq!(
         first.get("id"),
-        Some(&ScriptValue::Str("cta:regular000000000000000000000001".to_owned()))
+        Some(&ScriptValue::Str(
+            "cta:regular000000000000000000000001".to_owned()
+        ))
     );
     assert_eq!(
         first.get("tier"),
@@ -2451,9 +2726,9 @@ fn w4_sec17_sec25_sec33_nui_origin_nan_queue_lib_resmon_and_zero_command_collisi
     )
     .unwrap();
     assert!(
-        host.drain_outbound_events()
-            .iter()
-            .all(|e| !matches!(e, OutboundEvent::Client { name, .. } if name == "cta:resmon:snapshot")),
+        host.drain_outbound_events().iter().all(
+            |e| !matches!(e, OutboundEvent::Client { name, .. } if name == "cta:resmon:snapshot")
+        ),
         "non-admin must not receive resmon snapshot"
     );
 
@@ -2475,9 +2750,9 @@ fn w4_sec17_sec25_sec33_nui_origin_nan_queue_lib_resmon_and_zero_command_collisi
     .unwrap();
     let first_ev = host.drain_outbound_events();
     assert!(
-        first_ev
-            .iter()
-            .any(|e| matches!(e, OutboundEvent::Client { name, .. } if name == "cta:resmon:snapshot")),
+        first_ev.iter().any(
+            |e| matches!(e, OutboundEvent::Client { name, .. } if name == "cta:resmon:snapshot")
+        ),
         "admin first resmon snapshot request should succeed"
     );
     // Immediate 2nd request within 2s MUST be rate-limited!
@@ -2491,9 +2766,9 @@ fn w4_sec17_sec25_sec33_nui_origin_nan_queue_lib_resmon_and_zero_command_collisi
     )
     .unwrap();
     assert!(
-        host.drain_outbound_events()
-            .iter()
-            .all(|e| !matches!(e, OutboundEvent::Client { name, .. } if name == "cta:resmon:snapshot")),
+        host.drain_outbound_events().iter().all(
+            |e| !matches!(e, OutboundEvent::Client { name, .. } if name == "cta:resmon:snapshot")
+        ),
         "rapid second resmon snapshot request within 2s must be rate-limited"
     );
 

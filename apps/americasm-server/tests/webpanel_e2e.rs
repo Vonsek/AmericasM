@@ -154,7 +154,10 @@ fn webpanel_to_server_e2e_bans_console_and_story_purge_switches() {
             Some(r#"{"command":"stop"}"#),
         )
         .expect("POST /v1/console stop");
-        assert_eq!(st_con_stop, 403, "bare `stop` (Quit) must be blocked over HTTP");
+        assert_eq!(
+            st_con_stop, 403,
+            "bare `stop` (Quit) must be blocked over HTTP"
+        );
 
         // 4. GET /v1/switches defaults: new story-purge flags MUST default to `true`!
         let (st_sw_get, sw_get) =
@@ -202,7 +205,11 @@ fn webpanel_to_server_e2e_bans_console_and_story_purge_switches() {
             ("POST", "/v1/unban", Some(r#"{"target":"cta:00"}"#)),
             ("POST", "/v1/console", Some(r#"{"command":"status"}"#)),
             ("GET", "/v1/switches", None),
-            ("POST", "/v1/switches", Some(r#"{"disable_sp_story_hud":false}"#)),
+            (
+                "POST",
+                "/v1/switches",
+                Some(r#"{"disable_sp_story_hud":false}"#),
+            ),
         ] {
             let (st, _) = admin_http_request(api_addr, method, path, Some("bad-token"), body)
                 .expect("unauth request");
@@ -348,8 +355,7 @@ fn webpanel_world_policy_roundtrip_1_to_1_alignment() {
         assert!(post_json.contains(r#""ok":true"#));
 
         let (st_get, get_json) =
-            admin_http_request(api_addr, "GET", "/v1/world-policy", Some(api_token), None)
-                .unwrap();
+            admin_http_request(api_addr, "GET", "/v1/world-policy", Some(api_token), None).unwrap();
         assert_eq!(st_get, 200, "get_json={get_json}");
         for expected in [
             r#""traffic_density":35"#,

@@ -14,7 +14,12 @@ fn emitted_x64_trampolines_decode_with_zero_invalid_instructions() {
         build_before_stub(0x1400_1000, dummy_cb, 0x1234),
         build_after_stub(0x1400_1000, None, dummy_cb, 0x1234),
         build_after_stub(0x1400_1000, Some(dummy_cb), dummy_cb, 0x1234),
-        build_detour_stub(&[0x56, 0x57, 0x48, 0x83, 0xEC, 0x20], 0x1400_1006, dummy_cb, 0x1234),
+        build_detour_stub(
+            &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x20],
+            0x1400_1006,
+            dummy_cb,
+            0x1234,
+        ),
     ];
     for (idx, stub) in stubs.iter().enumerate() {
         let mut decoder = Decoder::with_ip(64, stub, 0x1400_0000, DecoderOptions::NONE);
@@ -22,7 +27,9 @@ fn emitted_x64_trampolines_decode_with_zero_invalid_instructions() {
         while decoder.can_decode() {
             let instr = decoder.decode();
             // Stop decoding once we hit the trailing 8-byte data pointer after `jmp [rip+0]` or `ret`.
-            if instr.mnemonic() == iced_x86::Mnemonic::Jmp || instr.mnemonic() == iced_x86::Mnemonic::Ret {
+            if instr.mnemonic() == iced_x86::Mnemonic::Jmp
+                || instr.mnemonic() == iced_x86::Mnemonic::Ret
+            {
                 count += 1;
                 break;
             }
@@ -33,7 +40,10 @@ fn emitted_x64_trampolines_decode_with_zero_invalid_instructions() {
             );
             count += 1;
         }
-        assert!(count > 10, "stub #{idx} decoded unexpectedly few instructions ({count})");
+        assert!(
+            count > 10,
+            "stub #{idx} decoded unexpectedly few instructions ({count})"
+        );
     }
 }
 
@@ -101,11 +111,18 @@ fn live_e8_call_site_before_after_hooks_preserve_regs_xmm_and_stack_align() {
 
     {
         let _hook = unsafe {
-            CallSiteHook::install_before(call_site, on_before, (&state as *const BeforeState) as usize)
-                .expect("install_before")
+            CallSiteHook::install_before(
+                call_site,
+                on_before,
+                (&state as *const BeforeState) as usize,
+            )
+            .expect("install_before")
         };
         let res = call_wrapper(10, 1.5, 20, 0.25);
-        assert!((res - 174.0).abs() < 1e-9, "expected 174.0 after rcx+=100, got {res}");
+        assert!(
+            (res - 174.0).abs() < 1e-9,
+            "expected 174.0 after rcx+=100, got {res}"
+        );
         assert_eq!(state.hits.load(Ordering::SeqCst), 1);
         assert_eq!(state.aligned_ok.load(Ordering::SeqCst), 1);
         assert!((f64::from_bits(state.seen_xmm1_bits.load(Ordering::SeqCst)) - 1.5).abs() < 1e-9);
@@ -182,8 +199,9 @@ fn live_entry_detour_hooks_and_restores_cleanly() {
         0x48, 0x83, 0xC4, 0x28, // add rsp, 0x28
         0xC3, // ret
     ];
-    let fn_mem = TrampolineMem::allocate_and_seal(real_target_mixed as *const () as usize, &fn_code)
-        .unwrap();
+    let fn_mem =
+        TrampolineMem::allocate_and_seal(real_target_mixed as *const () as usize, &fn_code)
+            .unwrap();
     let target_fn: extern "C" fn(u64, u64, u64, u64) -> u64 =
         unsafe { std::mem::transmute(fn_mem.addr()) };
 
@@ -201,8 +219,12 @@ fn live_entry_detour_hooks_and_restores_cleanly() {
 
     {
         let detour = unsafe {
-            EntryDetour::install(fn_mem.addr(), detour_cb, (&hits as *const AtomicUsize) as usize)
-                .expect("install EntryDetour")
+            EntryDetour::install(
+                fn_mem.addr(),
+                detour_cb,
+                (&hits as *const AtomicUsize) as usize,
+            )
+            .expect("install EntryDetour")
         };
         assert_eq!(detour.prologue_len(), 7);
         assert_eq!(target_fn(1, 2, 3, 4), 1010);
@@ -221,7 +243,10 @@ fn entry_detour_rejects_tiny_returning_function_under_5_bytes() {
     let mem = TrampolineMem::allocate_and_seal(real_target_mixed as *const () as usize, &tiny_fn)
         .unwrap();
     let res = unsafe { EntryDetour::install(mem.addr(), dummy_cb, 0) };
-    assert!(matches!(res, Err(americasm_hook::HookError::InvalidPrologue { .. })));
+    assert!(matches!(
+        res,
+        Err(americasm_hook::HookError::InvalidPrologue { .. })
+    ));
 }
 
 #[test]
@@ -266,7 +291,10 @@ fn live_safe_call_site_and_entry_detour_catch_panics_without_unwinding() {
                 .expect("install_before_safe")
         };
         let res = call_wrapper(10, 1.5, 20, 0.25);
-        assert!((res - 74.0).abs() < 1e-9, "target must still return 74.0, got {res}");
+        assert!(
+            (res - 74.0).abs() < 1e-9,
+            "target must still return 74.0, got {res}"
+        );
     }
     assert!(americasm_hook::caught_panics_count() > c1);
 
@@ -384,7 +412,8 @@ fn p0_18_concurrent_hook_unhook_stress_and_p2_06_near_allocator_callback() {
 
     for _ in 0..8 {
         let detour = unsafe { EntryDetour::install(fn_addr, noop_cb, cb_ptr).unwrap() };
-        let call_hook = unsafe { CallSiteHook::install_before(call_site, noop_cb, cb_ptr).unwrap() };
+        let call_hook =
+            unsafe { CallSiteHook::install_before(call_site, noop_cb, cb_ptr).unwrap() };
         thread::yield_now();
         drop(call_hook);
         drop(detour);
@@ -401,14 +430,29 @@ fn p0_18_concurrent_hook_unhook_stress_and_p2_06_near_allocator_callback() {
 fn sec28_entry_detour_and_patch_code_reject_null_or_unreadable_addresses() {
     assert!(!americasm_hook::is_code_readable(0, 32));
     assert!(!americasm_hook::is_code_readable(0x1000, 32));
-    assert!(americasm_hook::is_code_readable(real_target_mixed as *const () as usize, 16));
+    assert!(americasm_hook::is_code_readable(
+        real_target_mixed as *const () as usize,
+        16
+    ));
 
     let res = unsafe { EntryDetour::install(0, dummy_cb, 0) };
-    assert!(matches!(res, Err(americasm_hook::HookError::UnreadableCode { addr: 0, len: 32 })));
+    assert!(matches!(
+        res,
+        Err(americasm_hook::HookError::UnreadableCode { addr: 0, len: 32 })
+    ));
 
     let res2 = unsafe { CallSiteHook::install_before(0x1000, dummy_cb, 0) };
-    assert!(matches!(res2, Err(americasm_hook::HookError::UnreadableCode { addr: 0x1000, len: 5 })));
+    assert!(matches!(
+        res2,
+        Err(americasm_hook::HookError::UnreadableCode {
+            addr: 0x1000,
+            len: 5
+        })
+    ));
 
     let res3 = unsafe { americasm_hook::patch_code(0, &[0x90, 0x90]) };
-    assert!(matches!(res3, Err(americasm_hook::HookError::UnreadableCode { addr: 0, len: 2 })));
+    assert!(matches!(
+        res3,
+        Err(americasm_hook::HookError::UnreadableCode { addr: 0, len: 2 })
+    ));
 }

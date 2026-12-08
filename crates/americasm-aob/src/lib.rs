@@ -282,11 +282,7 @@ pub struct Signature {
 }
 
 impl Signature {
-    pub fn new(
-        name: impl Into<String>,
-        pattern: impl Into<String>,
-        resolve: ResolveKind,
-    ) -> Self {
+    pub fn new(name: impl Into<String>, pattern: impl Into<String>, resolve: ResolveKind) -> Self {
         Self {
             name: name.into(),
             pattern: pattern.into(),
@@ -566,7 +562,9 @@ fn parse_isize(val: &str, line: usize) -> Result<isize, AobError> {
         isize::try_from(mag)
             .ok()
             .and_then(isize::checked_neg)
-            .ok_or_else(|| AobError::InvalidProfile(format!("line {line}: integer overflow '{val}'")))
+            .ok_or_else(|| {
+                AobError::InvalidProfile(format!("line {line}: integer overflow '{val}'"))
+            })
     } else {
         let mag = parse_usize(&clean, line)?;
         isize::try_from(mag)
@@ -650,10 +648,15 @@ fn resolve_matched_offset(
         ResolveKind::RipRel32 {
             disp_offset,
             instr_end_offset,
-        } => extract_rip_rel32(&section[match_off..], match_rva, disp_offset, instr_end_offset)
-            .ok_or_else(|| AobError::OutOfBounds {
-                name: sig.name.clone(),
-            }),
+        } => extract_rip_rel32(
+            &section[match_off..],
+            match_rva,
+            disp_offset,
+            instr_end_offset,
+        )
+        .ok_or_else(|| AobError::OutOfBounds {
+            name: sig.name.clone(),
+        }),
         ResolveKind::CallRel32 { call_offset } => {
             let pos = match_off
                 .checked_add(call_offset)
@@ -736,8 +739,10 @@ pub fn resolve_all(
             let stripe_end = (stripe_start + stripe_len).min(section.len());
             let pats = &patterns;
             handles.push(scope.spawn(move || {
-                let finders: Vec<memmem::Finder<'_>> =
-                    pats.iter().map(|p| memmem::Finder::new(p.anchor())).collect();
+                let finders: Vec<memmem::Finder<'_>> = pats
+                    .iter()
+                    .map(|p| memmem::Finder::new(p.anchor()))
+                    .collect();
                 // (count, first_match_offset) per signature
                 let mut local = vec![(0usize, 0usize); pats.len()];
                 let mut tile_start = stripe_start;
@@ -818,9 +823,12 @@ pub fn find_pe_text_section(pe: &[u8]) -> Result<(&[u8], usize), AobError> {
         let o = sec_table + i * 40;
         let name = &pe[o..o + 8];
         if name.starts_with(b".text\0") || name == b".text\0\0\0" {
-            let vaddr = u32::from_le_bytes([pe[o + 12], pe[o + 13], pe[o + 14], pe[o + 15]]) as usize;
-            let raw_size = u32::from_le_bytes([pe[o + 16], pe[o + 17], pe[o + 18], pe[o + 19]]) as usize;
-            let raw_ptr = u32::from_le_bytes([pe[o + 20], pe[o + 21], pe[o + 22], pe[o + 23]]) as usize;
+            let vaddr =
+                u32::from_le_bytes([pe[o + 12], pe[o + 13], pe[o + 14], pe[o + 15]]) as usize;
+            let raw_size =
+                u32::from_le_bytes([pe[o + 16], pe[o + 17], pe[o + 18], pe[o + 19]]) as usize;
+            let raw_ptr =
+                u32::from_le_bytes([pe[o + 20], pe[o + 21], pe[o + 22], pe[o + 23]]) as usize;
             if raw_ptr + raw_size > pe.len() {
                 return Err(AobError::InvalidPe(".text out of file bounds"));
             }

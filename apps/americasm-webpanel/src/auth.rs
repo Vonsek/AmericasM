@@ -28,8 +28,9 @@ pub fn read_token_file(path: &Path) -> io::Result<String> {
             "token file exceeds maximum 4096-byte size",
         ));
     }
-    let text = String::from_utf8(raw)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "token file must be valid UTF-8"))?;
+    let text = String::from_utf8(raw).map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidData, "token file must be valid UTF-8")
+    })?;
     let trimmed = text.trim().to_owned();
     if trimmed.is_empty() {
         return Err(io::Error::new(

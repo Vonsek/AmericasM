@@ -12,20 +12,18 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use americasm_hook::{CallSiteHook, EntryDetour, HookRegs, ffi_guard};
-use americasm_voice::{AudioBackendMode, ListenerPose, LiveAudioConfig, LiveAudioEngine};
 use americasm_proto::{
     BagTarget, BagValue, ClientEvent, ClientTransport, ConnectionStatus, KnownServersStore,
     MpConfig, NetEntityId, PlayerId, PlayerState, VehicleState, VoiceRange, WorldSyncEvent,
     normalize_server_endpoint,
 };
+use americasm_voice::{AudioBackendMode, ListenerPose, LiveAudioConfig, LiveAudioEngine};
 
 use crate::discovery::{
     DiscoveredTitle, DiscoverySource, default_masterlist_url, is_readable_range, is_writable_range,
 };
 use crate::host_abi::{ValidatedHostAbi, is_host_ui_active};
-use crate::isolation::{
-    is_mp_enabled, resolve_config_path, resolve_identity_key_path_for,
-};
+use crate::isolation::{is_mp_enabled, resolve_config_path, resolve_identity_key_path_for};
 use crate::overlay_ui::{InWorldHudSnapshot, LoadingStage, OverlayCommand};
 use crate::pause_ui::{PauseUiHooks, pause_ui_hooks_enabled};
 use crate::world_sync::StandaloneWorldSync;
@@ -259,22 +257,15 @@ impl AsiRuntime {
 
     pub fn status_json(&self) -> String {
         let sum = self.transport.summary();
-        let identity = self
-            .transport
-            .identity_id()
-            .map_or("", |id| id.as_str());
-        let source = self
-            .title
-            .map_or("none", |t| t.source.as_str());
+        let identity = self.transport.identity_id().map_or("", |id| id.as_str());
+        let source = self.title.map_or("none", |t| t.source.as_str());
         let base = self.title.map_or(0, |t| t.base);
         let local_id = sum.local_player_id.map_or(0, |p| p.raw());
         let pause_ui_hook_count = self
             .pause_ui_hooks
             .as_ref()
             .map_or(0, PauseUiHooks::installed_count);
-        let world_sync_ready = self
-            .title
-            .is_some_and(|t| t.world_sync.is_some());
+        let world_sync_ready = self.title.is_some_and(|t| t.world_sync.is_some());
         let (voice_live, voice_headless) = self.voice.as_ref().map_or((false, false), |v| {
             let st = v.status();
             (st.capture_live || st.playback_live, st.headless)
@@ -493,7 +484,8 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
 
         // Install `scrThread::CreateThread` entry detour via `americasm_hook`.
         // SAFETY: `create_thread` was uniquely AOB-verified as a valid x64 function entry in `.text`.
-        let script_hook = match unsafe { EntryDetour::install(create_thread, on_create_thread, 0) } {
+        let script_hook = match unsafe { EntryDetour::install(create_thread, on_create_thread, 0) }
+        {
             Ok(h) => Some(h),
             Err(err) => {
                 tracing::warn!(%err, "optional scrThread::CreateThread detour failed; continuing");
@@ -883,10 +875,11 @@ fn run_script_tick_inner(paused: bool) {
                 let local_target = sum.local_player_id.map(BagTarget::Player);
                 let bag_i64 = |keys: &[&str]| -> Option<i64> {
                     let tgt = local_target?;
-                    keys.iter().find_map(|&k| match rt_ref.transport.get_state_bag(tgt, k) {
-                        Some(BagValue::Int(v)) => Some(*v),
-                        _ => None,
-                    })
+                    keys.iter()
+                        .find_map(|&k| match rt_ref.transport.get_state_bag(tgt, k) {
+                            Some(BagValue::Int(v)) => Some(*v),
+                            _ => None,
+                        })
                 };
                 let peers = rt_ref
                     .transport
@@ -959,11 +952,7 @@ fn run_script_tick_inner(paused: bool) {
                             forward: [-sin_h, cos_h, 0.0],
                             right: [cos_h, sin_h, 0.0],
                         };
-                        let _ = voice.step_rx_mix(
-                            listener,
-                            &rt_ref.scratch_speaker_positions,
-                            now,
-                        );
+                        let _ = voice.step_rx_mix(listener, &rt_ref.scratch_speaker_positions, now);
                     }
                 }
             }
@@ -1057,7 +1046,10 @@ pub fn sweep_story_blips_at(
     ped_pool_global: usize,
     local_ped: usize,
 ) -> usize {
-    let Some(pool_ptr) = read_u64_safe(blip_pool_global).map(untag_ptr).filter(|&p| p != 0) else {
+    let Some(pool_ptr) = read_u64_safe(blip_pool_global)
+        .map(untag_ptr)
+        .filter(|&p| p != 0)
+    else {
         return 0;
     };
     if !is_readable_range(pool_ptr, 0x38) {
@@ -1152,7 +1144,10 @@ pub fn sweep_story_blips_at(
 /// Scans host engine `fwPool<CPed>` occupation flags at `[pool+0x28]` against `alloc_mask` (`[pool+0x30]`),
 /// matching `mp.rs` (`((!slot_flags) & alloc_mask) == 0` for occupied slots).
 pub fn ped_pool_occupied_count(ped_pool_global: usize) -> u32 {
-    let Some(pool_ptr) = read_u64_safe(ped_pool_global).map(untag_ptr).filter(|&p| p != 0) else {
+    let Some(pool_ptr) = read_u64_safe(ped_pool_global)
+        .map(untag_ptr)
+        .filter(|&p| p != 0)
+    else {
         return 0;
     };
     if !is_readable_range(pool_ptr, 0x38) {
@@ -1186,7 +1181,9 @@ fn compute_local_ped_slot(ped_pool_global: usize, local_ped: usize) -> Option<u3
     if local_ped == 0 {
         return None;
     }
-    let pool_ptr = read_u64_safe(ped_pool_global).map(untag_ptr).filter(|&p| p != 0)?;
+    let pool_ptr = read_u64_safe(ped_pool_global)
+        .map(untag_ptr)
+        .filter(|&p| p != 0)?;
     if !is_readable_range(pool_ptr, 0x18) {
         return None;
     }

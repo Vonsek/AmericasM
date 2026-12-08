@@ -156,17 +156,41 @@ fn unauthorized_api_requests_return_401() {
         ("GET", "/api/switches", None),
         ("GET", "/api/world", None),
         ("GET", "/api/masterlist", None),
-        ("POST", "/api/kick", Some(r#"{"player_id":1,"reason":"test"}"#)),
-        ("POST", "/api/ban", Some(r#"{"player_id":1,"reason":"test"}"#)),
-        ("POST", "/api/unban", Some(r#"{"target":"cta:0123456789abcdef0123456789abcdef"}"#)),
+        (
+            "POST",
+            "/api/kick",
+            Some(r#"{"player_id":1,"reason":"test"}"#),
+        ),
+        (
+            "POST",
+            "/api/ban",
+            Some(r#"{"player_id":1,"reason":"test"}"#),
+        ),
+        (
+            "POST",
+            "/api/unban",
+            Some(r#"{"target":"cta:0123456789abcdef0123456789abcdef"}"#),
+        ),
         ("POST", "/api/console", Some(r#"{"command":"status"}"#)),
         ("POST", "/api/switches", Some(r#"{"disable_wanted":true}"#)),
         ("POST", "/api/whitelist", Some(r#"{"whitelist_only":true}"#)),
         ("POST", "/api/world", Some(r#"{"traffic_density":0}"#)),
         ("POST", "/api/preset", Some(r#"{"preset":"blank_sandbox"}"#)),
-        ("POST", "/api/resource/restart", Some(r#"{"resource":"americasm-chat"}"#)),
-        ("POST", "/api/resource/start", Some(r#"{"resource":"americasm-chat"}"#)),
-        ("POST", "/api/resource/stop", Some(r#"{"resource":"americasm-chat"}"#)),
+        (
+            "POST",
+            "/api/resource/restart",
+            Some(r#"{"resource":"americasm-chat"}"#),
+        ),
+        (
+            "POST",
+            "/api/resource/start",
+            Some(r#"{"resource":"americasm-chat"}"#),
+        ),
+        (
+            "POST",
+            "/api/resource/stop",
+            Some(r#"{"resource":"americasm-chat"}"#),
+        ),
         ("POST", "/api/announce", Some(r#"{"message":"hi"}"#)),
     ] {
         // Missing auth -> 401
@@ -209,14 +233,9 @@ fn dns_rebinding_host_and_cross_origin_requests_rejected_403() {
         "127.0.0.1:9999".to_owned(),
         "localhost:1".to_owned(),
     ] {
-        let (st, _, _) = raw_http_request(
-            panel.addr,
-            "GET",
-            "/health",
-            &[("Host", &bad_host)],
-            None,
-        )
-        .expect("bad host request");
+        let (st, _, _) =
+            raw_http_request(panel.addr, "GET", "/health", &[("Host", &bad_host)], None)
+                .expect("bad host request");
         assert_eq!(st, 403, "Host '{bad_host}' must be rejected with 403");
     }
 
@@ -237,10 +256,7 @@ fn dns_rebinding_host_and_cross_origin_requests_rejected_403() {
         panel.addr,
         "GET",
         "/health",
-        &[
-            ("Host", &format!("127.0.0.1:{port}")),
-            ("Host", "evil.com"),
-        ],
+        &[("Host", &format!("127.0.0.1:{port}")), ("Host", "evil.com")],
         None,
     )
     .expect("dup host");
@@ -334,7 +350,10 @@ fn bearer_brute_force_on_api_endpoints_is_throttled_with_429() {
         None,
     )
     .expect("6th guess");
-    assert_eq!(st_6th, 429, "6th Bearer brute-force attempt must be throttled with 429");
+    assert_eq!(
+        st_6th, 429,
+        "6th Bearer brute-force attempt must be throttled with 429"
+    );
 
     // Shared failure bucket also blocks /api/login from the same IP with 429!
     let (st_login, _, _) = raw_http_request(
@@ -361,20 +380,29 @@ fn csp_security_headers_and_zero_xss_sinks() {
         let (status, headers, body) =
             raw_http_request(panel.addr, "GET", path, &[], None).expect("static asset");
         assert_eq!(status, 200, "GET {path} should return 200");
-        assert!(headers.contains(expected_ct), "missing Content-Type for {path}");
+        assert!(
+            headers.contains(expected_ct),
+            "missing Content-Type for {path}"
+        );
         assert!(
             headers.contains(&format!("Content-Security-Policy: {STRICT_CSP_HEADER}")),
             "missing strict CSP header on {path}: {headers}"
         );
         assert!(headers.contains("default-src 'self'"));
-        assert!(!headers.contains("unsafe-inline"), "CSP must not allow unsafe-inline");
+        assert!(
+            !headers.contains("unsafe-inline"),
+            "CSP must not allow unsafe-inline"
+        );
         assert!(headers.contains("X-Content-Type-Options: nosniff"));
         assert!(headers.contains("X-Frame-Options: DENY"));
         assert!(!body.is_empty());
     }
 
     // Verify self-hosted Outfit WOFF2 font subsets return 200 + font/woff2 + wOF2 magic + strict CSP.
-    for font_path in ["/assets/outfit-latin.woff2", "/assets/outfit-latin-ext.woff2"] {
+    for font_path in [
+        "/assets/outfit-latin.woff2",
+        "/assets/outfit-latin-ext.woff2",
+    ] {
         use std::io::{Read, Write};
         use std::net::TcpStream;
         let mut s = TcpStream::connect(panel.addr).expect("connect font asset");
@@ -395,7 +423,10 @@ fn csp_security_headers_and_zero_xss_sinks() {
         let h = std::str::from_utf8(&raw[..sep]).expect("utf8 headers");
         let bytes = &raw[sep + 4..];
         assert!(h.starts_with("HTTP/1.1 200 OK"), "{font_path} headers: {h}");
-        assert!(h.contains("Content-Type: font/woff2"), "{font_path} ct: {h}");
+        assert!(
+            h.contains("Content-Type: font/woff2"),
+            "{font_path} ct: {h}"
+        );
         assert!(h.contains(&format!("Content-Security-Policy: {STRICT_CSP_HEADER}")));
         assert!(h.contains("X-Content-Type-Options: nosniff"));
         assert!(h.contains("Cache-Control: public, max-age=31536000, immutable"));
@@ -524,7 +555,11 @@ fn slowloris_connection_does_not_block_legitimate_clients() {
         server.poll(start);
         thread::sleep(Duration::from_millis(2));
     }
-    assert_eq!(server.pending_count(), 1, "slowloris socket tracked non-blocking");
+    assert_eq!(
+        server.pending_count(),
+        1,
+        "slowloris socket tracked non-blocking"
+    );
 
     // Legitimate client arrives on a background thread while slowloris is still open.
     let client_handle = thread::spawn(move || raw_http_request(addr, "GET", "/health", &[], None));
@@ -541,7 +576,11 @@ fn slowloris_connection_does_not_block_legitimate_clients() {
 
     // Advance past deadline -> slowloris socket is evicted cleanly.
     server.poll(start + Duration::from_millis(200));
-    assert_eq!(server.pending_count(), 0, "slowloris socket must be evicted after deadline");
+    assert_eq!(
+        server.pending_count(),
+        0,
+        "slowloris socket must be evicted after deadline"
+    );
     drop(slow);
 }
 
@@ -549,9 +588,9 @@ fn slowloris_connection_does_not_block_legitimate_clients() {
 fn live_mock_admin_rest_and_masterlist_proxy_end_to_end() {
     let expected_api_token = "upstream-bearer-secret";
     let mock_admin = MockUpstream::start(move |method, path, headers, body| {
-        let auth_ok = headers
-            .lines()
-            .any(|l| l.eq_ignore_ascii_case(&format!("Authorization: Bearer {expected_api_token}")));
+        let auth_ok = headers.lines().any(|l| {
+            l.eq_ignore_ascii_case(&format!("Authorization: Bearer {expected_api_token}"))
+        });
         if !auth_ok {
             return (401, r#"{"error":"unauthorized"}"#.to_owned());
         }
@@ -759,15 +798,19 @@ fn live_mock_admin_rest_and_masterlist_proxy_end_to_end() {
     assert!(audit_body.contains("restart_resource"));
 
     // 7. Bans Manager, Live Console & World Policy (SpDisableSwitches) proxy
-    let (st, _, bans_body) =
-        raw_http_request(panel.addr, "GET", "/api/bans", &auth, None).unwrap();
+    let (st, _, bans_body) = raw_http_request(panel.addr, "GET", "/api/bans", &auth, None).unwrap();
     assert_eq!(st, 200);
     assert!(bans_body.contains("cta:deadbeefdeadbeefdeadbeefdeadbeef"));
     assert!(bans_body.contains("Griefing"));
 
-    let (st_bad_unban, _, _) =
-        raw_http_request(panel.addr, "POST", "/api/unban", &auth, Some(r#"{"target":""}"#))
-            .unwrap();
+    let (st_bad_unban, _, _) = raw_http_request(
+        panel.addr,
+        "POST",
+        "/api/unban",
+        &auth,
+        Some(r#"{"target":""}"#),
+    )
+    .unwrap();
     assert_eq!(st_bad_unban, 400);
 
     let (st, _, unban_body) = raw_http_request(
@@ -930,9 +973,9 @@ fn world_controls_and_blank_sandbox_preset_verification() {
     let console_c = console_log.clone();
 
     let mock_admin = MockUpstream::start(move |method, path, headers, body| {
-        let auth_ok = headers
-            .lines()
-            .any(|l| l.eq_ignore_ascii_case(&format!("Authorization: Bearer {expected_api_token}")));
+        let auth_ok = headers.lines().any(|l| {
+            l.eq_ignore_ascii_case(&format!("Authorization: Bearer {expected_api_token}"))
+        });
         if !auth_ok {
             return (401, r#"{"error":"unauthorized"}"#.to_owned());
         }
@@ -981,7 +1024,10 @@ fn world_controls_and_blank_sandbox_preset_verification() {
 
     let stopped = stopped_log.lock().unwrap();
     assert_eq!(americasm_webpanel::OPTIONAL_ADDON_RESOURCES.len(), 16);
-    assert_eq!(stopped.len(), americasm_webpanel::OPTIONAL_ADDON_RESOURCES.len());
+    assert_eq!(
+        stopped.len(),
+        americasm_webpanel::OPTIONAL_ADDON_RESOURCES.len()
+    );
     for &res in americasm_webpanel::OPTIONAL_ADDON_RESOURCES {
         assert!(
             stopped.iter().any(|b| b.contains(res)),
@@ -1157,7 +1203,8 @@ fn sec26_sec32_https_rejection_fail_closed_throttle_framing_guards_and_token_fil
     );
 
     // 4. SEC-32: `read_token_file` reads and trims trailing newlines cleanly.
-    let tmp = std::env::temp_dir().join(format!("americasm_webpanel_tok_{}.txt", std::process::id()));
+    let tmp =
+        std::env::temp_dir().join(format!("americasm_webpanel_tok_{}.txt", std::process::id()));
     std::fs::write(&tmp, "  my-super-secret-token\r\n").unwrap();
     assert_eq!(
         americasm_webpanel::read_token_file(&tmp).unwrap(),

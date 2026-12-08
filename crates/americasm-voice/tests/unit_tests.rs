@@ -1,10 +1,10 @@
+use americasm_proto::{PlayerId, VoiceFrame, VoiceRange};
 use americasm_voice::{
     DEFAULT_JITTER_TARGET_FRAMES, ImaAdpcmCodec, JitterBuffer, JitterPlayout, ListenerPose,
     MAX_JITTER_FRAMES, Pcm16Codec, RADIO_GAIN, VOICE_FRAME_SAMPLES, VadGate, VoiceCodec,
     accumulate_stereo_mix_f32, apply_stereo_mix, compute_spatial_mix, finalize_stereo_mix_i16,
     inverse_distance_gain,
 };
-use americasm_proto::{PlayerId, VoiceFrame, VoiceRange};
 
 #[test]
 fn spatial_attenuation_stereo_pan_and_radio_channels() {
@@ -29,15 +29,25 @@ fn spatial_attenuation_stereo_pan_and_radio_channels() {
     assert_eq!(mix_far_whisper.gain, 0.0);
 
     // Radio channel matches across 5000 m with crisp centered gain!
-    let mix_radio =
-        compute_spatial_mix(listener, [5000.0, 0.0, 0.0], VoiceRange::Normal, 145_500, 145_500);
+    let mix_radio = compute_spatial_mix(
+        listener,
+        [5000.0, 0.0, 0.0],
+        VoiceRange::Normal,
+        145_500,
+        145_500,
+    );
     assert!(mix_radio.is_radio);
     assert_eq!(mix_radio.gain, RADIO_GAIN);
     assert!((mix_radio.left_gain - mix_radio.right_gain).abs() < 1e-4);
 
     // Different radio channel does not bleed!
-    let mix_other_radio =
-        compute_spatial_mix(listener, [1.0, 0.0, 0.0], VoiceRange::Shout, 145_500, 146_000);
+    let mix_other_radio = compute_spatial_mix(
+        listener,
+        [1.0, 0.0, 0.0],
+        VoiceRange::Shout,
+        145_500,
+        146_000,
+    );
     assert_eq!(mix_other_radio.gain, 0.0);
 
     let mut stereo = Vec::new();

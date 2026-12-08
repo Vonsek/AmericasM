@@ -15,8 +15,6 @@
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
 use americasm_installer::{
     InstallRequest, auto_detect_install_dirs, check_github_latest_release, check_update_from_url,
     cleanup_stale_old_files, default_saved_path_file, inspect_install, install_verified,
@@ -24,6 +22,8 @@ use americasm_installer::{
     read_installed_version, resolve_release_pubkey, save_install_path, uninstall,
     write_launcher_script,
 };
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -270,7 +270,10 @@ fn run_github_check_update(target: Option<&Path>, current_override: Option<&str>
     };
     let check = check_github_latest_release(&cur, None).context("GitHub release check failed")?;
     println!("Current version:  {}", check.current_version);
-    println!("Latest release:   {} ({})", check.latest_version, check.tag_name);
+    println!(
+        "Latest release:   {} ({})",
+        check.latest_version, check.tag_name
+    );
     println!("Update available: {}", check.update_available);
     println!("Release assets:   {}", check.release.assets.len());
     for asset in &check.release.assets {
@@ -315,9 +318,7 @@ fn run_zero_cli_setup(pubkey_override: Option<&str>, force: bool) -> Result<()> 
         resolve_release_pubkey(pubkey_override).context("invalid Ed25519 release public key")?;
     let state_file = default_saved_path_file();
 
-    let saved_dir = state_file
-        .as_deref()
-        .and_then(load_saved_install_path);
+    let saved_dir = state_file.as_deref().and_then(load_saved_install_path);
 
     let target_dir = if let Some(remembered) = saved_dir {
         println!(
@@ -358,10 +359,16 @@ fn run_interactive_wizard() -> Result<()> {
     let mut reader = stdin.lock();
     let mut stdout = io::stdout();
 
-    writeln!(stdout, "====================================================")?;
+    writeln!(
+        stdout,
+        "===================================================="
+    )?;
     writeln!(stdout, "  AmericasM Client Setup & Auto-Updater (v0.1.0)")?;
     writeln!(stdout, "  Ed25519 + BLAKE3 Verified · Isolated data-mp/")?;
-    writeln!(stdout, "====================================================")?;
+    writeln!(
+        stdout,
+        "===================================================="
+    )?;
     writeln!(stdout, "  [1] Install AmericasM (verified signature)")?;
     writeln!(stdout, "  [2] Check Installation Status")?;
     writeln!(stdout, "  [3] Uninstall AmericasM")?;
@@ -369,7 +376,11 @@ fn run_interactive_wizard() -> Result<()> {
     writeln!(stdout, "  [0] Exit")?;
 
     let choice = prompt_line(&mut reader, &mut stdout, "Select option [1]: ")?;
-    let choice = if choice.is_empty() { "1" } else { choice.as_str() };
+    let choice = if choice.is_empty() {
+        "1"
+    } else {
+        choice.as_str()
+    };
 
     match choice {
         "1" => {
@@ -420,7 +431,11 @@ fn run_interactive_wizard() -> Result<()> {
             .context("installation aborted — target directory was not modified")?;
 
             writeln!(stdout, "\nSUCCESS: Installed AmericasM {}", receipt.version)?;
-            writeln!(stdout, "  Module:  {}", receipt.installed_asi_path.display())?;
+            writeln!(
+                stdout,
+                "  Module:  {}",
+                receipt.installed_asi_path.display()
+            )?;
             writeln!(stdout, "  Marker:  {}", receipt.marker_path.display())?;
             writeln!(stdout, "  Data-MP: {}", receipt.data_mp_dir.display())?;
             writeln!(stdout, "  Singleplayer data/ was NOT modified.")?;
@@ -469,7 +484,11 @@ fn run_interactive_wizard() -> Result<()> {
                 "Update manifest URL (http:// or file://): ",
             )?;
             let cur = prompt_line(&mut reader, &mut stdout, "Current version [0.1.0]: ")?;
-            let cur = if cur.is_empty() { "0.1.0" } else { cur.as_str() };
+            let cur = if cur.is_empty() {
+                "0.1.0"
+            } else {
+                cur.as_str()
+            };
             let pk = prompt_line(&mut reader, &mut stdout, "Optional pinned pubkey hex: ")?;
             let res = check_update_from_url(&url, cur, (!pk.is_empty()).then_some(pk.as_str()))?;
             writeln!(
@@ -491,7 +510,11 @@ fn default_sidecar_for(asi: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-fn prompt_line<R: BufRead, W: Write>(reader: &mut R, writer: &mut W, prompt: &str) -> io::Result<String> {
+fn prompt_line<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    prompt: &str,
+) -> io::Result<String> {
     write!(writer, "{prompt}")?;
     writer.flush()?;
     let mut line = String::new();

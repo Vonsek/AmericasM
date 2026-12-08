@@ -5,15 +5,15 @@ use std::time::{Duration, Instant};
 use americasm_proto::{
     AnimSync, BagTarget, BagValue, BotMode, CharacterAppearance, CharacterCreateRequest,
     CharacterResult, CodecError, CryptoError, DEFAULT_IDLE_TIMEOUT, DamageAck, DoorState,
-    EventTarget, Lmp2Frame, MAX_PACKET_SIZE, MAX_STATES_PER_SNAPSHOT_PACKET,
-    MAX_VEHICLES_PER_SNAPSHOT_PACKET, MAX_VEHICLE_SEATS, MAX_VOICE_PAYLOAD_BYTES,
-    MAX_WIRE_PACKET_SIZE, MpConfig, NPC_MODELS, NetEntityId,
+    EventTarget, HIGH_DEFAULT_MAX_PLAYERS, Lmp2Frame, MAX_PACKET_SIZE,
+    MAX_STATES_PER_SNAPSHOT_PACKET, MAX_VEHICLE_SEATS, MAX_VEHICLES_PER_SNAPSHOT_PACKET,
+    MAX_VOICE_PAYLOAD_BYTES, MAX_WIRE_PACKET_SIZE, MpConfig, NPC_MODELS, NetEntityId,
     OwnershipTransfer, PROTOCOL_MAGIC, PROTOCOL_VERSION, Packet, PacketHeader, PacketPayload,
     PeerInfo, PlayerDied, PlayerId, PlayerIdentity, PlayerIdentityId, PlayerState, ReliableChannel,
-    ReliableMsg, RemotePlayer, STANDARD_DEFAULT_MAX_PLAYERS, HIGH_DEFAULT_MAX_PLAYERS,
-    ServerHandshakeContext, ServerInfo, ServerProfile, ServerRespawn, ShopAppearanceRequest,
-    SignedHeartbeat, SpDisableSwitches, StateBagDelta, StateBagStore, UnreliableMsg, VehicleState,
-    VoiceFrame, VoiceRange, WeaponFireEvent, WorldEnvState, client_finish_handshake, decode_admin_bot_add, decode_packet,
+    ReliableMsg, RemotePlayer, STANDARD_DEFAULT_MAX_PLAYERS, ServerHandshakeContext, ServerInfo,
+    ServerProfile, ServerRespawn, ShopAppearanceRequest, SignedHeartbeat, SpDisableSwitches,
+    StateBagDelta, StateBagStore, UnreliableMsg, VehicleState, VoiceFrame, VoiceRange,
+    WeaponFireEvent, WorldEnvState, client_finish_handshake, decode_admin_bot_add, decode_packet,
     encode_admin_bot_add, encode_client_auth, encode_client_hello, encode_discover_request,
     encode_discover_response, encode_packet, encode_server_listings_json, generate_random_8,
     generate_x25519_keypair, handshake_transcript_hash, header_flags, lerp_angle,
@@ -160,7 +160,10 @@ fn codec_roundtrips_all_packet_variants() {
         ))),
     };
     let bytes = encode_packet(&local_pkt).expect("encode local state");
-    assert_eq!(decode_packet(&bytes).expect("decode local state"), local_pkt);
+    assert_eq!(
+        decode_packet(&bytes).expect("decode local state"),
+        local_pkt
+    );
 
     let acked_pkt = Packet {
         header: local_pkt.header,
@@ -171,7 +174,10 @@ fn codec_roundtrips_all_packet_variants() {
         }),
     };
     let bytes = encode_packet(&acked_pkt).expect("encode acked state");
-    assert_eq!(decode_packet(&bytes).expect("decode acked state"), acked_pkt);
+    assert_eq!(
+        decode_packet(&bytes).expect("decode acked state"),
+        acked_pkt
+    );
 
     let full_chunk: Vec<PlayerState> = (0..MAX_STATES_PER_SNAPSHOT_PACKET)
         .map(|i| sample_state(i as u16 + 1, 500 + i as u32, [i as f32 * 3.5, 0.0, 12.0]))
@@ -197,7 +203,10 @@ fn codec_roundtrips_all_packet_variants() {
         snap_bytes.len(),
         MAX_PACKET_SIZE
     );
-    assert_eq!(decode_packet(&snap_bytes).expect("decode snapshot"), snap_pkt);
+    assert_eq!(
+        decode_packet(&snap_bytes).expect("decode snapshot"),
+        snap_pkt
+    );
 
     let ack_pkt = Packet {
         header: PacketHeader {
@@ -240,7 +249,10 @@ fn codec_roundtrips_all_packet_variants() {
 
 #[test]
 fn codec_rejects_malformed_and_adversarial_packets_without_panicking() {
-    assert!(matches!(decode_packet(&[]), Err(CodecError::Truncated { .. })));
+    assert!(matches!(
+        decode_packet(&[]),
+        Err(CodecError::Truncated { .. })
+    ));
 
     let mut bad_magic = vec![0u8; 20];
     bad_magic[..4].copy_from_slice(b"NOPE");
@@ -249,13 +261,19 @@ fn codec_rejects_malformed_and_adversarial_packets_without_panicking() {
     let mut bad_ver = vec![0u8; 18];
     bad_ver[..4].copy_from_slice(&PROTOCOL_MAGIC);
     bad_ver[4] = 99;
-    assert_eq!(decode_packet(&bad_ver), Err(CodecError::UnsupportedVersion(99)));
+    assert_eq!(
+        decode_packet(&bad_ver),
+        Err(CodecError::UnsupportedVersion(99))
+    );
 
     let mut bad_flags = vec![0u8; 18];
     bad_flags[..4].copy_from_slice(&PROTOCOL_MAGIC);
     bad_flags[4] = PROTOCOL_VERSION;
     bad_flags[5] = 0x7f;
-    assert_eq!(decode_packet(&bad_flags), Err(CodecError::InvalidFlags(0x7f)));
+    assert_eq!(
+        decode_packet(&bad_flags),
+        Err(CodecError::InvalidFlags(0x7f))
+    );
 
     // Trailing bytes rejected.
     let mut ack_with_garbage = encode_packet(&Packet {
@@ -270,7 +288,10 @@ fn codec_rejects_malformed_and_adversarial_packets_without_panicking() {
     })
     .unwrap();
     ack_with_garbage.push(0xaa);
-    assert_eq!(decode_packet(&ack_with_garbage), Err(CodecError::TrailingBytes(1)));
+    assert_eq!(
+        decode_packet(&ack_with_garbage),
+        Err(CodecError::TrailingBytes(1))
+    );
 
     // Non-finite floats rejected on both encode and decode.
     let mut nan_state = sample_state(1, 1, [f32::NAN, 0.0, 0.0]);
@@ -306,7 +327,10 @@ fn codec_rejects_malformed_and_adversarial_packets_without_panicking() {
 
     // Oversized packet rejected immediately.
     let huge = vec![0u8; MAX_PACKET_SIZE + 1];
-    assert!(matches!(decode_packet(&huge), Err(CodecError::PacketTooLarge { .. })));
+    assert!(matches!(
+        decode_packet(&huge),
+        Err(CodecError::PacketTooLarge { .. })
+    ));
 }
 
 #[test]
@@ -327,9 +351,30 @@ fn reliable_channel_reorders_deduplicates_and_acks_large_bursts() {
     let mut receiver = ReliableChannel::new();
 
     // Send 3 packets; deliver 3, then 2, then duplicate 3, then 1.
-    let p1 = sender.queue_reliable(ReliableMsg::Chat { sender_id: PlayerId(1), sender_name: "A".into(), message: "1".into() }, now);
-    let p2 = sender.queue_reliable(ReliableMsg::Chat { sender_id: PlayerId(1), sender_name: "A".into(), message: "2".into() }, now);
-    let p3 = sender.queue_reliable(ReliableMsg::Chat { sender_id: PlayerId(1), sender_name: "A".into(), message: "3".into() }, now);
+    let p1 = sender.queue_reliable(
+        ReliableMsg::Chat {
+            sender_id: PlayerId(1),
+            sender_name: "A".into(),
+            message: "1".into(),
+        },
+        now,
+    );
+    let p2 = sender.queue_reliable(
+        ReliableMsg::Chat {
+            sender_id: PlayerId(1),
+            sender_name: "A".into(),
+            message: "2".into(),
+        },
+        now,
+    );
+    let p3 = sender.queue_reliable(
+        ReliableMsg::Chat {
+            sender_id: PlayerId(1),
+            sender_name: "A".into(),
+            message: "3".into(),
+        },
+        now,
+    );
     assert_eq!(sender.in_flight_count(), 3);
 
     if let PacketPayload::Reliable(m) = p3.payload.clone() {
@@ -348,10 +393,15 @@ fn reliable_channel_reorders_deduplicates_and_acks_large_bursts() {
     // Selective ACK should acknowledge 2 and 3, leaving ONLY 1 in flight!
     let sack = receiver.build_ack_only();
     assert_eq!(sack.header.ack, 0);
-    sender.process_ack(sack.header.ack, sack.header.ack_bits, now + Duration::from_millis(12));
+    sender.process_ack(
+        sack.header.ack,
+        sack.header.ack_bits,
+        now + Duration::from_millis(12),
+    );
     assert_eq!(sender.in_flight_count(), 1);
 
-    let resends = sender.collect_resends(now + Duration::from_millis(200), Duration::from_millis(150));
+    let resends =
+        sender.collect_resends(now + Duration::from_millis(200), Duration::from_millis(150));
     assert_eq!(resends.len(), 1);
     assert_eq!(resends[0].header.seq, 1);
 
@@ -363,7 +413,11 @@ fn reliable_channel_reorders_deduplicates_and_acks_large_bursts() {
     assert_eq!(delivered.len(), 3);
     let ack_all = receiver.build_ack_only();
     assert_eq!(ack_all.header.ack, 3);
-    sender.process_ack(ack_all.header.ack, ack_all.header.ack_bits, now + Duration::from_millis(210));
+    sender.process_ack(
+        ack_all.header.ack,
+        ack_all.header.ack_bits,
+        now + Duration::from_millis(210),
+    );
     assert_eq!(sender.in_flight_count(), 0);
 
     // Now burst 256 reliable messages (like a stress bot spawn) and verify ONE cumulative ACK clears all 256!
@@ -385,7 +439,11 @@ fn reliable_channel_reorders_deduplicates_and_acks_large_bursts() {
     assert_eq!(receiver.drain_ordered().len(), 256);
     let burst_ack = receiver.build_ack_only();
     assert_eq!(burst_ack.header.ack, 259);
-    sender.process_ack(burst_ack.header.ack, burst_ack.header.ack_bits, now + Duration::from_millis(5));
+    sender.process_ack(
+        burst_ack.header.ack,
+        burst_ack.header.ack_bits,
+        now + Duration::from_millis(5),
+    );
     assert_eq!(sender.in_flight_count(), 0);
 }
 
@@ -410,7 +468,11 @@ fn interpolation_handles_midpoint_angle_wrap_and_bounded_extrapolation() {
     assert!((mid.pos[0] - 5.0).abs() < 1e-4);
     assert!((mid.pos[1] - 10.0).abs() < 1e-4);
     // Shortest arc between PI-0.1 and -PI+0.1 passes through +-PI, NOT 0!
-    assert!(mid.heading.abs() > 3.0, "expected wrap near +-PI, got {}", mid.heading);
+    assert!(
+        mid.heading.abs() > 3.0,
+        "expected wrap near +-PI, got {}",
+        mid.heading
+    );
 
     // Extrapolation 500ms past newest snapshot must be capped to MAX_EXTRAPOLATION_MS (150ms -> +1.5m).
     let extrap = rp.sample(1650).expect("extrapolated sample");
@@ -516,15 +578,33 @@ fn sp_disable_switches_defaults_and_full_matrix_roundtrip() {
 
 #[test]
 fn server_profile_defaults_and_parsing() {
-    assert_eq!(ServerProfile::Standard.default_max_players(), STANDARD_DEFAULT_MAX_PLAYERS);
+    assert_eq!(
+        ServerProfile::Standard.default_max_players(),
+        STANDARD_DEFAULT_MAX_PLAYERS
+    );
     assert_eq!(ServerProfile::Standard.default_max_players(), 32);
-    assert_eq!(ServerProfile::High.default_max_players(), HIGH_DEFAULT_MAX_PLAYERS);
+    assert_eq!(
+        ServerProfile::High.default_max_players(),
+        HIGH_DEFAULT_MAX_PLAYERS
+    );
     assert_eq!(ServerProfile::High.default_max_players(), 64);
     assert_eq!(ServerProfile::default(), ServerProfile::High);
-    assert_eq!("standard".parse::<ServerProfile>().unwrap(), ServerProfile::Standard);
-    assert_eq!("high".parse::<ServerProfile>().unwrap(), ServerProfile::High);
-    assert_eq!(ServerProfile::from_u8(ServerProfile::Standard.as_u8()), Some(ServerProfile::Standard));
-    assert_eq!(ServerProfile::from_u8(ServerProfile::High.as_u8()), Some(ServerProfile::High));
+    assert_eq!(
+        "standard".parse::<ServerProfile>().unwrap(),
+        ServerProfile::Standard
+    );
+    assert_eq!(
+        "high".parse::<ServerProfile>().unwrap(),
+        ServerProfile::High
+    );
+    assert_eq!(
+        ServerProfile::from_u8(ServerProfile::Standard.as_u8()),
+        Some(ServerProfile::Standard)
+    );
+    assert_eq!(
+        ServerProfile::from_u8(ServerProfile::High.as_u8()),
+        Some(ServerProfile::High)
+    );
     assert_eq!(ServerProfile::from_u8(99), None);
 }
 
@@ -536,7 +616,10 @@ fn ed25519_identity_generate_persist_sign_and_verify() {
     let id1 = PlayerIdentity::load_or_generate(&temp_key).expect("generate identity");
     assert!(id1.id().as_str().starts_with("cta:"));
     assert_eq!(id1.id().as_str().len(), 4 + 32);
-    assert_eq!(PlayerIdentityId::parse(id1.id().as_str()), Some(id1.id().clone()));
+    assert_eq!(
+        PlayerIdentityId::parse(id1.id().as_str()),
+        Some(id1.id().clone())
+    );
     assert_eq!(PlayerIdentityId::parse("cta:not-valid"), None);
 
     // Reloading from the same file yields identical pubkey and cta: ID.
@@ -551,10 +634,18 @@ fn ed25519_identity_generate_persist_sign_and_verify() {
 
     let mut tampered = *msg;
     tampered[0] ^= 0x01;
-    assert!(!verify_ed25519_strict(&id1.verifying_key_bytes(), &tampered, &sig));
+    assert!(!verify_ed25519_strict(
+        &id1.verifying_key_bytes(),
+        &tampered,
+        &sig
+    ));
 
     let other = PlayerIdentity::generate().unwrap();
-    assert!(!verify_ed25519_strict(&other.verifying_key_bytes(), msg, &sig));
+    assert!(!verify_ed25519_strict(
+        &other.verifying_key_bytes(),
+        msg,
+        &sig
+    ));
 }
 
 #[test]
@@ -606,7 +697,10 @@ fn lmp2_handshake_aead_tamper_and_64_packet_replay_window() {
         client_ed_pub,
         client_sig,
     );
-    assert!(matches!(parse_lmp2_frame(&auth_bytes), Ok(Lmp2Frame::ClientAuth { .. })));
+    assert!(matches!(
+        parse_lmp2_frame(&auth_bytes),
+        Ok(Lmp2Frame::ClientAuth { .. })
+    ));
 
     // Wrong source IP must fail cookie check.
     let wrong_src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 8)), 41234);
@@ -697,7 +791,9 @@ fn lmp2_handshake_aead_tamper_and_64_packet_replay_window() {
     // 4. Bidirectional AEAD encrypt/decrypt + tamper rejection + anti-replay!
     let mut wire = Vec::new();
     let mut plain = Vec::new();
-    client_cipher.encrypt_into(b"hello encrypted world", &mut wire).unwrap();
+    client_cipher
+        .encrypt_into(b"hello encrypted world", &mut wire)
+        .unwrap();
     assert!(wire.len() <= MAX_WIRE_PACKET_SIZE);
 
     // Flip 1 bit in ciphertext -> rejected AND does NOT advance replay window!
@@ -854,7 +950,10 @@ fn state_bag_codec_and_store_monotonic_revisions() {
     let mut client_store = StateBagStore::new();
     assert!(client_store.apply_remote(&d2));
     assert!(!client_store.apply_remote(&d1));
-    assert_eq!(client_store.get(BagTarget::Global, "k"), Some(&BagValue::Int(20)));
+    assert_eq!(
+        client_store.get(BagTarget::Global, "k"),
+        Some(&BagValue::Int(20))
+    );
 }
 
 #[test]
@@ -910,7 +1009,10 @@ fn signed_heartbeat_anti_spoof_json_and_discover_frames() {
     // LAN discovery frame codec roundtrip.
     let nonce = [1, 2, 3, 4, 5, 6, 7, 8];
     let req = encode_discover_request(nonce);
-    assert_eq!(parse_lmp2_frame(&req).unwrap(), Lmp2Frame::Discover { nonce });
+    assert_eq!(
+        parse_lmp2_frame(&req).unwrap(),
+        Lmp2Frame::Discover { nonce }
+    );
     let resp = encode_discover_response(nonce, ServerProfile::Standard, 4, 32, "LAN Box");
     assert_eq!(
         parse_lmp2_frame(&resp).unwrap(),
@@ -1073,7 +1175,10 @@ fn fas_c_sync_and_rp_character_codec_roundtrip_and_validation() {
         payload: PacketPayload::Unreliable(UnreliableMsg::LocalVehicleState(veh.clone())),
     };
     let bytes = encode_packet(&single_veh).expect("encode local vehicle");
-    assert_eq!(decode_packet(&bytes).expect("decode local vehicle"), single_veh);
+    assert_eq!(
+        decode_packet(&bytes).expect("decode local vehicle"),
+        single_veh
+    );
 
     // Worst-case VehicleSnapshot: MAX_VEHICLES_PER_SNAPSHOT_PACKET (9) vehicles EACH with all
     // MAX_VEHICLE_SEATS (16) seats filled MUST stay strictly under MAX_PACKET_SIZE (1200 B)!
@@ -1106,7 +1211,10 @@ fn fas_c_sync_and_rp_character_codec_roundtrip_and_validation() {
         snap_bytes.len(),
         MAX_PACKET_SIZE
     );
-    assert_eq!(decode_packet(&snap_bytes).expect("decode max vehicle snapshot"), snap_veh);
+    assert_eq!(
+        decode_packet(&snap_bytes).expect("decode max vehicle snapshot"),
+        snap_veh
+    );
 
     // Non-finite float rejected on VehicleState.
     let mut bad_veh = veh;
@@ -1145,7 +1253,10 @@ fn fas_c_sync_and_rp_character_codec_roundtrip_and_validation() {
     };
     let vf_bytes = encode_packet(&vf_pkt).expect("encode voice frame");
     assert!(vf_bytes.len() <= MAX_PACKET_SIZE);
-    assert_eq!(decode_packet(&vf_bytes).expect("decode voice frame"), vf_pkt);
+    assert_eq!(
+        decode_packet(&vf_bytes).expect("decode voice frame"),
+        vf_pkt
+    );
 
     let oversize_vf = Packet {
         header: vf_pkt.header,
@@ -1364,7 +1475,10 @@ fn compact_quantized_player_and_vehicle_snapshots_preserve_submm_precision_and_q
         .abs()
         .min(1.0);
     let ang_err_deg = (2.0 * dot.acos()).to_degrees();
-    assert!(ang_err_deg < 0.04, "quat angular error {ang_err_deg} deg >= 0.04 deg");
+    assert!(
+        ang_err_deg < 0.04,
+        "quat angular error {ang_err_deg} deg >= 0.04 deg"
+    );
 
     // 3. Compact PlayerState snapshot round-trip (Near sub-mm + Mid/Far compact) decodes cleanly
     //    into standard `UnreliableMsg::StateSnapshot`.
@@ -1408,8 +1522,14 @@ fn compact_quantized_player_and_vehicle_snapshots_preserve_submm_precision_and_q
     let far_bytes = buf.len() - before_far;
     finish_compact_snapshot_packet(&mut buf, cnt_off, 2);
 
-    assert!(near_bytes <= 30, "near compact should be <= 30 B (got {near_bytes})");
-    assert!(far_bytes <= 14, "idle far compact should be <= 14 B (got {far_bytes})");
+    assert!(
+        near_bytes <= 30,
+        "near compact should be <= 30 B (got {near_bytes})"
+    );
+    assert!(
+        far_bytes <= 14,
+        "idle far compact should be <= 14 B (got {far_bytes})"
+    );
 
     let decoded = decode_packet(&buf).expect("decode compact state snapshot");
     let PacketPayload::Unreliable(UnreliableMsg::StateSnapshot {
@@ -1449,7 +1569,10 @@ fn compact_quantized_player_and_vehicle_snapshots_preserve_submm_precision_and_q
     append_compact_vehicle_state_wire(&veh, true, false, &mut buf).expect("compact veh");
     let v_bytes = buf.len() - v_start;
     finish_compact_snapshot_packet(&mut buf, vcnt_off, 1);
-    assert!(v_bytes <= 44, "compact vehicle steady-state should be <= 44 B (got {v_bytes})");
+    assert!(
+        v_bytes <= 44,
+        "compact vehicle steady-state should be <= 44 B (got {v_bytes})"
+    );
 
     let v_dec = decode_packet(&buf).expect("decode compact vehicle snapshot");
     let PacketPayload::Unreliable(UnreliableMsg::VehicleSnapshot {
@@ -1475,10 +1598,7 @@ fn tofu_known_servers_store_persists_and_rejects_key_change() {
         encode_ed25519_pubkey_hex,
     };
 
-    let tmp = std::env::temp_dir().join(format!(
-        "cta_tofu_test_{}.json",
-        std::process::id()
-    ));
+    let tmp = std::env::temp_dir().join(format!("cta_tofu_test_{}.json", std::process::id()));
     let _ = std::fs::remove_file(&tmp);
 
     let key_a = [0x11u8; 32];
@@ -1562,7 +1682,10 @@ fn codec_roundtrips_resource_manifest_force_teleport_and_transcript_binding() {
         })),
     };
     let tp_wire = encode_packet(&tp_pkt).expect("encode ForceTeleport");
-    assert_eq!(decode_packet(&tp_wire).expect("decode ForceTeleport"), tp_pkt);
+    assert_eq!(
+        decode_packet(&tp_wire).expect("decode ForceTeleport"),
+        tp_pkt
+    );
 
     let nan_tp = Packet {
         header: hdr,
@@ -1645,8 +1768,14 @@ fn multi_lane_reliable_eliminates_cross_lane_hol_blocking() {
         }),
         now,
     );
-    assert_eq!(ReliableLane::from_flag_bits(res1.header.flags), ReliableLane::Resources);
-    assert_eq!(ReliableLane::from_flag_bits(res2.header.flags), ReliableLane::Resources);
+    assert_eq!(
+        ReliableLane::from_flag_bits(res1.header.flags),
+        ReliableLane::Resources
+    );
+    assert_eq!(
+        ReliableLane::from_flag_bits(res2.header.flags),
+        ReliableLane::Resources
+    );
 
     // Send Chat on Lane::Events, StateBagDelta on Lane::StateBags, and radio event on Lane::VoiceControl!
     let chat = tx.queue_reliable(
@@ -1676,8 +1805,14 @@ fn multi_lane_reliable_eliminates_cross_lane_hol_blocking() {
         },
         now,
     );
-    assert_eq!(ReliableLane::from_flag_bits(chat.header.flags), ReliableLane::Events);
-    assert_eq!(ReliableLane::from_flag_bits(bag.header.flags), ReliableLane::StateBags);
+    assert_eq!(
+        ReliableLane::from_flag_bits(chat.header.flags),
+        ReliableLane::Events
+    );
+    assert_eq!(
+        ReliableLane::from_flag_bits(bag.header.flags),
+        ReliableLane::StateBags
+    );
     assert_eq!(
         ReliableLane::from_flag_bits(voice_ctrl.header.flags),
         ReliableLane::VoiceControl
@@ -1695,10 +1830,26 @@ fn multi_lane_reliable_eliminates_cross_lane_hol_blocking() {
 
     // Events, StateBags, and VoiceControl ALL deliver IMMEDIATELY even though Resources seq 1 is missing!
     let delivered = rx.drain_ordered();
-    assert_eq!(delivered.len(), 3, "Events/StateBags/VoiceControl must not be blocked by Resources");
-    assert!(delivered.iter().any(|m| matches!(m, ReliableMsg::Chat { .. })));
-    assert!(delivered.iter().any(|m| matches!(m, ReliableMsg::StateBagDelta(_))));
-    assert!(delivered.iter().any(|m| matches!(m, ReliableMsg::NetEvent { name, .. } if name == "radio:tune")));
+    assert_eq!(
+        delivered.len(),
+        3,
+        "Events/StateBags/VoiceControl must not be blocked by Resources"
+    );
+    assert!(
+        delivered
+            .iter()
+            .any(|m| matches!(m, ReliableMsg::Chat { .. }))
+    );
+    assert!(
+        delivered
+            .iter()
+            .any(|m| matches!(m, ReliableMsg::StateBagDelta(_)))
+    );
+    assert!(
+        delivered
+            .iter()
+            .any(|m| matches!(m, ReliableMsg::NetEvent { name, .. } if name == "radio:tune"))
+    );
 
     // Flush ACKs for all dirty lanes back to tx -> Events/StateBags/VoiceControl clear from in_flight,
     // while Resources seq 1 remains in_flight for retransmission!
@@ -1727,8 +1878,10 @@ fn wan_impairment_config_parsing_mtu_and_socket_simulation() {
 
     assert_eq!(NetImpairmentConfig::parse_spec(""), None);
     assert_eq!(NetImpairmentConfig::parse_spec("off"), None);
-    let cfg = NetImpairmentConfig::parse_spec("loss=3,rtt=100,jitter=20,reorder=5,dup=1,mtu=1280,seed=99")
-        .expect("parse impairment spec");
+    let cfg = NetImpairmentConfig::parse_spec(
+        "loss=3,rtt=100,jitter=20,reorder=5,dup=1,mtu=1280,seed=99",
+    )
+    .expect("parse impairment spec");
     assert_eq!(cfg.loss_pct, 3.0);
     assert_eq!(cfg.rtt_ms, 100);
     assert_eq!(cfg.jitter_ms, 20);
@@ -1771,7 +1924,10 @@ fn wan_impairment_config_parsing_mtu_and_socket_simulation() {
     tx.pump(future);
     let st = tx.stats();
     assert!(st.tx_dropped > 0, "expected simulated drops: {st:?}");
-    assert!(st.tx_duplicated > 0, "expected simulated duplicates: {st:?}");
+    assert!(
+        st.tx_duplicated > 0,
+        "expected simulated duplicates: {st:?}"
+    );
     assert!(st.tx_reordered > 0, "expected simulated reorders: {st:?}");
     assert!(st.tx_delivered > 0, "expected delivered packets: {st:?}");
 }
@@ -1856,8 +2012,14 @@ fn default_synced_daytime_clock_clear_weather_and_human_readable_client_errors()
     assert_eq!(env.hour, 12);
     assert_eq!(env.minute, 0);
     assert_eq!(env.second, 0);
-    assert_eq!(env.weather_hash, 0x36a8_3d84, "default weather must be CLEAR");
-    assert!(!env.freeze_clock, "natural day/night cycle must remain unfrozen by default");
+    assert_eq!(
+        env.weather_hash, 0x36a8_3d84,
+        "default weather must be CLEAR"
+    );
+    assert!(
+        !env.freeze_clock,
+        "natural day/night cycle must remain unfrozen by default"
+    );
 
     // ClientTransport preserves clear human-readable errors even on immediate address errors.
     let mut client = ClientTransport::new();
@@ -1881,8 +2043,8 @@ fn p0_01_fast_path_unreliable_encoders_preserve_lane_mask_and_prevent_cross_lane
         ReliableLane, append_compact_player_state_wire, append_compact_vehicle_state_wire,
         append_player_state_wire, begin_compact_state_snapshot, begin_compact_vehicle_snapshot,
         encode_state_snapshot_into, encode_state_snapshot_preencoded_into,
-        encode_vehicle_snapshot_indexed_into, encode_vehicle_snapshot_into, encode_voice_frame_into,
-        finish_compact_snapshot_packet,
+        encode_vehicle_snapshot_indexed_into, encode_vehicle_snapshot_into,
+        encode_voice_frame_into, finish_compact_snapshot_packet,
     };
 
     let lane = ReliableLane::StateBags;
@@ -1934,14 +2096,8 @@ fn p0_01_fast_path_unreliable_encoders_preserve_lane_mask_and_prevent_cross_lane
     );
 
     // 3. encode_vehicle_snapshot_indexed_into
-    encode_vehicle_snapshot_indexed_into(
-        header,
-        100,
-        std::slice::from_ref(&veh),
-        &[0],
-        &mut buf,
-    )
-    .unwrap();
+    encode_vehicle_snapshot_indexed_into(header, 100, std::slice::from_ref(&veh), &[0], &mut buf)
+        .unwrap();
     assert_eq!(
         ReliableLane::from_flag_bits(decode_packet(&buf).unwrap().header.flags),
         lane
@@ -2032,10 +2188,7 @@ fn p0_01_fast_path_unreliable_encoders_preserve_lane_mask_and_prevent_cross_lane
     assert_eq!(tx.in_flight_count_lane(ReliableLane::Events), 1);
 
     // After resend interval, the dropped Events packet retransmits and delivers cleanly.
-    let resends = tx.collect_resends(
-        now + Duration::from_millis(200),
-        Duration::from_millis(150),
-    );
+    let resends = tx.collect_resends(now + Duration::from_millis(200), Duration::from_millis(150));
     assert_eq!(resends.len(), 1);
     let PacketPayload::Reliable(msg) = resends[0].payload.clone() else {
         unreachable!();
@@ -2202,8 +2355,13 @@ fn p1_02_state_bag_cap_tombstones_and_all_entries_snapshot() {
     let mut full = StateBagStore::new();
     for i in 0..MAX_STATE_BAG_ENTRIES {
         assert!(
-            full.try_apply_authoritative(BagTarget::Global, format!("k{i}"), BagValue::Int(i as i64), true)
-                .is_some()
+            full.try_apply_authoritative(
+                BagTarget::Global,
+                format!("k{i}"),
+                BagValue::Int(i as i64),
+                true
+            )
+            .is_some()
         );
     }
     assert_eq!(full.len(), MAX_STATE_BAG_ENTRIES);

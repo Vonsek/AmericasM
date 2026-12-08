@@ -46,10 +46,8 @@ fn pattern_parsing_errors_and_wildcard_matching() {
 
 #[test]
 fn parse_tls_safe_wildcards_gs58_rewritten_by_runtimes() {
-    let pat = Pattern::parse_tls_safe(
-        "56 48 83 EC 20 65 48 8B 04 25 58 00 00 00 48 8B 08 C3",
-    )
-    .unwrap();
+    let pat =
+        Pattern::parse_tls_safe("56 48 83 EC 20 65 48 8B 04 25 58 00 00 00 48 8B 08 C3").unwrap();
     assert!(!pat.mask()[5..14].iter().any(|&m| m));
 
     let patched_in_memory = [
@@ -128,7 +126,9 @@ instr_end_offset = 7
     assert_eq!(profile.min_image_size, Some(67_108_864));
     assert_eq!(profile.deny_hashes, vec![0x1111_2222, 0x3333_4444]);
 
-    let resolved = profile.resolve_in_pe(&pe).expect("resolve all synthetic signatures");
+    let resolved = profile
+        .resolve_in_pe(&pe)
+        .expect("resolve all synthetic signatures");
     assert_eq!(resolved.get("script_tick_call_site"), Some(&0x1044));
     assert_eq!(resolved.get("tick_callee"), Some(&0x1149));
     assert_eq!(resolved.get("global_state"), Some(&0x4207));

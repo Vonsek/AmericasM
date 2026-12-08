@@ -123,7 +123,12 @@ impl BanList {
     }
 
     /// Checks whether `identity_id` or `ip` is currently banned.
-    pub fn is_banned(&self, identity_id: Option<&str>, ip: IpAddr, now_unix: u64) -> Option<&BanEntry> {
+    pub fn is_banned(
+        &self,
+        identity_id: Option<&str>,
+        ip: IpAddr,
+        now_unix: u64,
+    ) -> Option<&BanEntry> {
         self.entries
             .iter()
             .find(|e| !e.is_expired(now_unix) && e.matches(identity_id, ip))
@@ -517,10 +522,8 @@ mod tests {
         assert!(list.is_banned(None, v4, 200).is_none());
 
         // Corrupt bans.json MUST fail closed via BanList::load().
-        let path = std::env::temp_dir().join(format!(
-            "cta_corrupt_bans_{}.json",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("cta_corrupt_bans_{}.json", std::process::id()));
         fs::write(&path, "{corrupt json").unwrap();
         assert!(BanList::load(&path).is_err());
         let _ = fs::remove_file(&path);

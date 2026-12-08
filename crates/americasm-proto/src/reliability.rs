@@ -497,7 +497,12 @@ impl ReliableChannel {
     ///
     /// Caps emissions to [`MAX_RETRANSMITS_PER_TICK`] (`16`) per tick with exponential backoff
     /// (`interval * 2^min(retries, 4)`) to prevent outbound amplification against stalled peers.
-    pub fn collect_resends_into(&mut self, now: Instant, interval: Duration, out: &mut Vec<Packet>) {
+    pub fn collect_resends_into(
+        &mut self,
+        now: Instant,
+        interval: Duration,
+        out: &mut Vec<Packet>,
+    ) {
         out.clear();
         let start = self.resend_rr_cursor % ReliableLane::COUNT;
         self.resend_rr_cursor = (start + 1) % ReliableLane::COUNT;
@@ -614,8 +619,7 @@ fn estimate_reliable_msg_bytes(msg: &ReliableMsg) -> usize {
                 .sum::<usize>()
         }
         ReliableMsg::ResourceManifest(m) => {
-            64 + m.resource.len()
-                + m.files.iter().map(|f| 48 + f.path.len()).sum::<usize>()
+            64 + m.resource.len() + m.files.iter().map(|f| 48 + f.path.len()).sum::<usize>()
         }
         ReliableMsg::ForceTeleport(tp) => 32 + tp.reason.len(),
         ReliableMsg::CharacterResult(res) => 64 + res.reason.len(),
@@ -724,11 +728,13 @@ mod tests {
         assert!(ch_bytes.in_flight_bytes() <= MAX_IN_FLIGHT_BYTES);
 
         // 3. Retransmits capped at MAX_RETRANSMITS_PER_TICK (16) with exponential backoff.
-        let resends1 = ch.collect_resends(now + Duration::from_millis(160), DEFAULT_RESEND_INTERVAL);
+        let resends1 =
+            ch.collect_resends(now + Duration::from_millis(160), DEFAULT_RESEND_INTERVAL);
         assert_eq!(resends1.len(), MAX_RETRANSMITS_PER_TICK);
         // Immediate follow-up at +160 ms after first resend (320 ms total): the first 16 packets
         // now require 2x backoff (300 ms since last_sent), so seq=1 must NOT resend yet.
-        let resends2 = ch.collect_resends(now + Duration::from_millis(320), DEFAULT_RESEND_INTERVAL);
+        let resends2 =
+            ch.collect_resends(now + Duration::from_millis(320), DEFAULT_RESEND_INTERVAL);
         assert_eq!(resends2.len(), MAX_RETRANSMITS_PER_TICK);
         assert!(
             resends2.iter().all(|p| p.header.seq != 1),

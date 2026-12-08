@@ -161,7 +161,19 @@ pub fn redact_home_paths(input: &str) -> String {
             while user_end < bytes.len()
                 && !matches!(
                     bytes[user_end],
-                    b'\\' | b'/' | b' ' | b'\t' | b'"' | b'\'' | b',' | b';' | b')' | b']' | b'}' | b'\r' | b'\n'
+                    b'\\'
+                        | b'/'
+                        | b' '
+                        | b'\t'
+                        | b'"'
+                        | b'\''
+                        | b','
+                        | b';'
+                        | b')'
+                        | b']'
+                        | b'}'
+                        | b'\r'
+                        | b'\n'
                 )
             {
                 user_end += 1;
@@ -629,7 +641,10 @@ fn redact_query_params(line: &str) -> String {
             }
             let key = &line[key_start..i];
             out.push_str(key);
-            if i < bytes.len() && bytes[i] == b'=' && (key.eq_ignore_ascii_case("token") || is_secret_key_name(key)) {
+            if i < bytes.len()
+                && bytes[i] == b'='
+                && (key.eq_ignore_ascii_case("token") || is_secret_key_name(key))
+            {
                 out.push('=');
                 i += 1;
                 while i < bytes.len() && !matches!(bytes[i], b'&' | b' ' | b'"' | b'\'' | b'#') {

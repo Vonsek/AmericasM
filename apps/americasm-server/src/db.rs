@@ -12,10 +12,10 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use americasm_proto::CharacterAppearance;
 use americasm_scripting::{
     DbBridge, DbRow, DbValue, MAX_DB_CELL_BYTES, MAX_DB_QUERY_ROWS, validate_resource_sql,
 };
-use americasm_proto::CharacterAppearance;
 use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{Connection, InterruptHandle, TransactionBehavior, params, params_from_iter};
 
@@ -142,7 +142,10 @@ impl ServerDbHandle {
             }
             Err(_) => {
                 self.inner.dropped_writes.fetch_add(1, Ordering::Relaxed);
-                tracing::error!(kind, "SQLite WAL worker disconnected; write could not be persisted");
+                tracing::error!(
+                    kind,
+                    "SQLite WAL worker disconnected; write could not be persisted"
+                );
             }
         }
     }
@@ -561,11 +564,7 @@ fn run_migrations(conn: &mut Connection) -> Result<i64, String> {
     Ok(CURRENT_SCHEMA_VERSION)
 }
 
-fn worker_loop(
-    mut conn: Connection,
-    rx: mpsc::Receiver<DbCommand>,
-    inner: Arc<DbHandleInner>,
-) {
+fn worker_loop(mut conn: Connection, rx: mpsc::Receiver<DbCommand>, inner: Arc<DbHandleInner>) {
     let mut deferred: Option<DbCommand> = None;
     loop {
         let cmd = match deferred.take() {
@@ -647,7 +646,8 @@ fn lua_worker_loop(conn: Connection, rx: mpsc::Receiver<LuaDbCommand>) {
                 deadline,
             } => {
                 if Instant::now() >= deadline {
-                    let _ = reply.send(Err("DbExecute expired in queue and was skipped".to_owned()));
+                    let _ =
+                        reply.send(Err("DbExecute expired in queue and was skipped".to_owned()));
                     continue;
                 }
                 let res = exec_lua_execute(&conn, &resource, &sql, &params);
@@ -847,10 +847,7 @@ fn load_economy(conn: &Connection) -> Result<Vec<PlayerAccount>, String> {
     Ok(out)
 }
 
-fn replace_bans_in_tx(
-    tx: &rusqlite::Transaction<'_>,
-    entries: &[BanEntry],
-) -> Result<(), String> {
+fn replace_bans_in_tx(tx: &rusqlite::Transaction<'_>, entries: &[BanEntry]) -> Result<(), String> {
     tx.execute("DELETE FROM bans", [])
         .map_err(|e| format!("clear bans table failed: {e}"))?;
     for entry in entries {
@@ -1091,10 +1088,7 @@ mod tests {
 
     #[test]
     fn critical_writes_never_drop_under_burst_and_runaway_lua_sql_aborts_within_budget() {
-        let tmp = std::env::temp_dir().join(format!(
-            "larp_db_p1_08_{}.db",
-            std::process::id()
-        ));
+        let tmp = std::env::temp_dir().join(format!("larp_db_p1_08_{}.db", std::process::id()));
         let _ = fs::remove_file(&tmp);
         let (mut db, _) = ServerDb::open(&tmp, None, None, None).expect("open db");
         let handle = db.handle();
@@ -1106,7 +1100,11 @@ mod tests {
             acc.cash = (i as i64) + 100;
             handle.enqueue_upsert_economy(acc);
         }
-        assert_eq!(handle.dropped_writes(), 0, "critical persistence writes must never drop");
+        assert_eq!(
+            handle.dropped_writes(),
+            0,
+            "critical persistence writes must never drop"
+        );
         db.flush().expect("flush burst");
 
         // 2. Runaway SQLite query via DbBridge aborts cleanly within budget without 5 s tick stall!
@@ -1135,10 +1133,7 @@ mod tests {
 
     #[test]
     fn lua_blocks_zeroblob_oom_protected_tables_and_timeout_never_interrupts_persistence() {
-        let tmp = std::env::temp_dir().join(format!(
-            "larp_db_sec03_{}.db",
-            std::process::id()
-        ));
+        let tmp = std::env::temp_dir().join(format!("larp_db_sec03_{}.db", std::process::id()));
         let _ = fs::remove_file(&tmp);
         let (mut db, _) = ServerDb::open(&tmp, None, None, None).expect("open db");
         let handle = db.handle();
@@ -1194,7 +1189,10 @@ mod tests {
 
         let (mut db2, snap) = ServerDb::open(&tmp, None, None, None).expect("reopen db");
         assert_eq!(snap.economy_accounts.len(), 64);
-        assert_eq!(snap.whitelist_ids, vec!["cta:00000000000000000000000000000001".to_owned()]);
+        assert_eq!(
+            snap.whitelist_ids,
+            vec!["cta:00000000000000000000000000000001".to_owned()]
+        );
         let _ = db2.shutdown();
         let _ = fs::remove_file(&tmp);
     }

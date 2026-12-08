@@ -429,8 +429,9 @@ impl AdminHttpServer {
     fn allow_ip(&mut self, ip: IpAddr, now: Instant) -> bool {
         let ip = crate::bans::canonicalize_ip(ip);
         if self.ip_buckets.len() >= MAX_TRACKED_ADMIN_IPS && !self.ip_buckets.contains_key(&ip) {
-            self.ip_buckets
-                .retain(|_, b| now.saturating_duration_since(b.last_seen) < Duration::from_secs(60));
+            self.ip_buckets.retain(|_, b| {
+                now.saturating_duration_since(b.last_seen) < Duration::from_secs(60)
+            });
             if self.ip_buckets.len() >= MAX_TRACKED_ADMIN_IPS {
                 // Fail closed: never clear active/throttled buckets on IP rotation flood!
                 return false;
@@ -469,7 +470,8 @@ impl AdminHttpServer {
 
     fn record_auth_failure(&mut self, ip: IpAddr, now: Instant) -> bool {
         let ip = crate::bans::canonicalize_ip(ip);
-        if self.auth_failures.len() >= MAX_TRACKED_ADMIN_IPS && !self.auth_failures.contains_key(&ip)
+        if self.auth_failures.len() >= MAX_TRACKED_ADMIN_IPS
+            && !self.auth_failures.contains_key(&ip)
         {
             self.auth_failures.retain(|_, w| {
                 w.locked_until.is_some_and(|until| now < until)
@@ -500,7 +502,13 @@ impl AdminHttpServer {
         false
     }
 
-    fn process_request<F>(&mut self, raw: &[u8], ip: IpAddr, now: Instant, handler: &mut F) -> Vec<u8>
+    fn process_request<F>(
+        &mut self,
+        raw: &[u8],
+        ip: IpAddr,
+        now: Instant,
+        handler: &mut F,
+    ) -> Vec<u8>
     where
         F: FnMut(AdminApiRequest) -> (u16, String),
     {
@@ -657,7 +665,10 @@ impl AdminHttpServer {
                     return build_json_response(400, r#"{"error":"missing announcement message"}"#);
                 };
                 if message.len() > MAX_STRING_LEN {
-                    return build_json_response(400, r#"{"error":"announcement message too long"}"#);
+                    return build_json_response(
+                        400,
+                        r#"{"error":"announcement message too long"}"#,
+                    );
                 }
                 AdminApiRequest::Announce { message }
             }
@@ -895,10 +906,9 @@ fn find_json_field_value<'a>(json: &'a str, key: &str) -> Option<&'a str> {
         let rel = haystack.find(&needle)?;
         let abs = offset.checked_add(rel)?;
         // Reject escaped quotes immediately before the key (count consecutive backslashes).
-        let backslashes = json
-            .as_bytes()
-            .get(..abs)
-            .map_or(0, |prefix| prefix.iter().rev().take_while(|&&b| b == b'\\').count());
+        let backslashes = json.as_bytes().get(..abs).map_or(0, |prefix| {
+            prefix.iter().rev().take_while(|&&b| b == b'\\').count()
+        });
         let after_key = abs.checked_add(needle.len())?;
         if backslashes % 2 == 0
             && let Some(rest) = json.get(after_key..)
@@ -1089,7 +1099,9 @@ mod tests {
     fn extract_bearer_token_handles_multibyte_utf8_without_panic() {
         // Multi-byte UTF-8 straddling byte index 7 must never panic.
         assert_eq!(
-            extract_bearer_token("GET /v1/status HTTP/1.1\r\nAuthorization: \u{00e5}\u{00e4}\u{00f6}\u{00e5}\u{00e4}\u{00f6}\r\n"),
+            extract_bearer_token(
+                "GET /v1/status HTTP/1.1\r\nAuthorization: \u{00e5}\u{00e4}\u{00f6}\u{00e5}\u{00e4}\u{00f6}\r\n"
+            ),
             None
         );
         assert_eq!(
@@ -1207,7 +1219,11 @@ mod tests {
         assert_eq!(call(&mut srv, "real-admin-token-123", t0), 429);
         // After 61 s window expires, valid token succeeds (200)
         assert_eq!(
-            call(&mut srv, "real-admin-token-123", t0 + Duration::from_secs(61)),
+            call(
+                &mut srv,
+                "real-admin-token-123",
+                t0 + Duration::from_secs(61)
+            ),
             200
         );
     }

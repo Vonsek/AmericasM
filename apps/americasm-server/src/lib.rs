@@ -31,9 +31,7 @@ pub use asset_http::{
     AssetHttpServer, DEFAULT_ASSET_HTTP_BIND, download_and_verify_asset, fetch_manifest, http_get,
 };
 pub use bans::{BanEntry, BanList};
-pub use character_store::{
-    CHARACTER_BAG_KEY, CharacterRecord, CharacterStore, default_shop_zones,
-};
+pub use character_store::{CHARACTER_BAG_KEY, CharacterRecord, CharacterStore, default_shop_zones};
 pub use config::{
     DEFAULT_CLIENT_TIMEOUT_MS, DEFAULT_MAX_EGRESS_BYTES_PER_SEC, DEFAULT_TICK_RATE_HZ,
     MAX_ALLOWED_CLIENT_BUILDS, ServerConfig, resolve_client_build_hash,

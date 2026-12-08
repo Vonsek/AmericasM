@@ -381,4 +381,3 @@ fn parse_bool(s: &str) -> Option<bool> {
         _ => None,
     }
 }
-

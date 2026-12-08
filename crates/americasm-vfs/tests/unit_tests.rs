@@ -2,11 +2,11 @@ use std::fs;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use americasm_vfs::{
-    AssetCategory, AsyncBulkQueue, MountTable, ResourceCacheStore, STANDARD_VFS_BUDGET_BYTES,
-    HIGH_VFS_BUDGET_BYTES, VfsError, default_vfs_budget_for_profile, read_bulk,
-};
 use americasm_proto::ServerProfile;
+use americasm_vfs::{
+    AssetCategory, AsyncBulkQueue, HIGH_VFS_BUDGET_BYTES, MountTable, ResourceCacheStore,
+    STANDARD_VFS_BUDGET_BYTES, VfsError, default_vfs_budget_for_profile, read_bulk,
+};
 
 fn temp_cache_dir(label: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -153,21 +153,35 @@ fn snapshot_zero_alloc_lookup_normalization_and_positional_read_bulk() {
 
     let mount = MountTable::new();
     mount
-        .mount_file("rp-pack", "stream/Vehicles/Banshee.YFT", &hex, 4096, disk_path)
+        .mount_file(
+            "rp-pack",
+            "stream/Vehicles/Banshee.YFT",
+            &hex,
+            4096,
+            disk_path,
+        )
         .unwrap();
 
     // Case-insensitive + backslash normalization on zero-alloc snapshot, while `.` and `..` segments are rejected!
     let snap = mount.snapshot();
     let e1 = snap.get("stream/vehicles/banshee.yft").expect("lower hit");
-    let e2 = snap.get(r"STREAM\Vehicles\BANSHEE.yft").expect("mixed slash hit");
+    let e2 = snap
+        .get(r"STREAM\Vehicles\BANSHEE.yft")
+        .expect("mixed slash hit");
     assert_eq!(e1.path_hash, e2.path_hash);
-    assert_eq!(snap.get_by_hash(e1.path_hash).map(|e| e.size_bytes), Some(4096));
+    assert_eq!(
+        snap.get_by_hash(e1.path_hash).map(|e| e.size_bytes),
+        Some(4096)
+    );
     assert!(snap.get("stream/vehicles/missing.yft").is_none());
     assert!(snap.get(r".\stream\vehicles\banshee.yft").is_none());
     assert!(snap.get("../escape.yft").is_none());
     assert!(mount.contains("STREAM\\vehicles\\banshee.yft"));
     assert!(mount.contains_hash(e1.path_hash));
-    assert_eq!(mount.with_entry("stream/vehicles/banshee.yft", |e| e.size_bytes), Some(4096));
+    assert_eq!(
+        mount.with_entry("stream/vehicles/banshee.yft", |e| e.size_bytes),
+        Some(4096)
+    );
 
     // Verify cached positional read_bulk returns exact bytes at arbitrary offsets without mutating cursor.
     let handle = mount.open_bulk("stream/vehicles/banshee.yft").unwrap();
@@ -230,13 +244,22 @@ fn p0_19_corrupted_cache_overwrite_and_p1_15_mounted_pin_eviction_and_shared_bul
     let _ = cache.put_verified(&hash_b, payload_b).unwrap();
     // Inserting `payload_c` forces eviction: pinned `hash_a` MUST survive, unpinned `hash_b` is evicted!
     let _ = cache.put_verified(&hash_c, payload_c).unwrap();
-    assert!(cache.contains(&hash_a), "pinned mounted hash must not be evicted");
-    assert!(!cache.contains(&hash_b), "unpinned hash should be evicted first");
+    assert!(
+        cache.contains(&hash_a),
+        "pinned mounted hash must not be evicted"
+    );
+    assert!(
+        !cache.contains(&hash_b),
+        "unpinned hash should be evicted first"
+    );
     assert!(cache.contains(&hash_c));
 
     // Unmounting with cache unpins `hash_a`, allowing it to be evicted cleanly.
     drop(bulk);
-    assert_eq!(mount.unmount_resource_with_cache("res-alpha", &mut cache), 1);
+    assert_eq!(
+        mount.unmount_resource_with_cache("res-alpha", &mut cache),
+        1
+    );
     assert!(!cache.is_pinned(&hash_a));
 
     let _ = fs::remove_dir_all(&dir);
@@ -261,11 +284,25 @@ fn sec27_cache_verifies_integrity_on_read_quarantines_tamper_and_mount_enforces_
     fs::write(&outside_file, payload).unwrap();
     let mount = MountTable::new();
     assert!(matches!(
-        mount.mount_file_in_root("mod", "stream/evil.yft", &hex, payload.len() as u64, outside_file.clone(), &dir),
+        mount.mount_file_in_root(
+            "mod",
+            "stream/evil.yft",
+            &hex,
+            payload.len() as u64,
+            outside_file.clone(),
+            &dir
+        ),
         Err(VfsError::UnsafePath(_))
     ));
     assert!(matches!(
-        mount.mount_file_pinned("mod", "stream/evil.yft", &hex, payload.len() as u64, outside_file, &mut cache),
+        mount.mount_file_pinned(
+            "mod",
+            "stream/evil.yft",
+            &hex,
+            payload.len() as u64,
+            outside_file,
+            &mut cache
+        ),
         Err(VfsError::UnsafePath(_))
     ));
 
@@ -275,8 +312,14 @@ fn sec27_cache_verifies_integrity_on_read_quarantines_tamper_and_mount_enforces_
         cache.get_path(&hex),
         Err(VfsError::IntegrityMismatch { .. })
     ));
-    assert!(!cache.contains(&hex), "tampered entry must be evicted from cache index");
-    assert!(!disk_path.exists(), "tampered file must be removed/quarantined");
+    assert!(
+        !cache.contains(&hex),
+        "tampered entry must be evicted from cache index"
+    );
+    assert!(
+        !disk_path.exists(),
+        "tampered file must be removed/quarantined"
+    );
 
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&outside_dir);
@@ -292,7 +335,14 @@ fn sec27_async_bulk_queue_enforces_bounded_backpressure() {
 
     let mount = MountTable::new();
     mount
-        .mount_file_in_root("mod", "stream/big.yft", &hex, payload.len() as u64, disk_path, &dir)
+        .mount_file_in_root(
+            "mod",
+            "stream/big.yft",
+            &hex,
+            payload.len() as u64,
+            disk_path,
+            &dir,
+        )
         .unwrap();
     let handle = mount.open_bulk("stream/big.yft").unwrap();
 
@@ -311,7 +361,10 @@ fn sec27_async_bulk_queue_enforces_bounded_backpressure() {
         }
         tokens.push(tok);
     }
-    assert!(saw_queue_full, "expected bounded AsyncBulkQueue to return VfsError::QueueFull");
+    assert!(
+        saw_queue_full,
+        "expected bounded AsyncBulkQueue to return VfsError::QueueFull"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

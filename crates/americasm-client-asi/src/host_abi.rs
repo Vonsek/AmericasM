@@ -44,8 +44,7 @@ pub fn is_host_ui_active_with_env(env_val: Option<&str>, flag: bool) -> bool {
 }
 
 /// Optional host-supplied tick registration callback (`cb(user)` invoked once per game tick).
-pub type HostRegisterTickFn =
-    unsafe extern "C" fn(cb: extern "C" fn(usize), user: usize) -> bool;
+pub type HostRegisterTickFn = unsafe extern "C" fn(cb: extern "C" fn(usize), user: usize) -> bool;
 
 /// Optional host-supplied ±2 GiB near trampoline memory allocator.
 pub type HostNearAllocFn = unsafe extern "C" fn(near_target: usize, size: usize) -> *mut u8;
@@ -130,7 +129,8 @@ pub unsafe fn validate_host_abi(raw: *const HostAbi) -> Result<ValidatedHostAbi,
             return Err("HostAbi data_mp_dir_utf8 is not readable");
         }
         // SAFETY: validated non-null, readable, and bounded `<= 1024` bytes.
-        let slice = unsafe { std::slice::from_raw_parts(abi.data_mp_dir_utf8, abi.data_mp_dir_len) };
+        let slice =
+            unsafe { std::slice::from_raw_parts(abi.data_mp_dir_utf8, abi.data_mp_dir_len) };
         let s = std::str::from_utf8(slice).map_err(|_| "HostAbi data_mp_dir is not valid UTF-8")?;
         let trimmed = s.trim();
         if trimmed.is_empty() {

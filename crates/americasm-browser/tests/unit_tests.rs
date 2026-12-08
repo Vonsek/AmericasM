@@ -40,13 +40,8 @@ fn direct_connect_validation_and_live_udp_ping_plus_lan_scanner() {
             if let Ok((n, src)) = srv_sock.recv_from(&mut buf)
                 && let Ok(Lmp2Frame::Discover { nonce }) = parse_lmp2_frame(&buf[..n])
             {
-                let resp = encode_discover_response(
-                    nonce,
-                    ServerProfile::High,
-                    18,
-                    64,
-                    "Midtown RP",
-                );
+                let resp =
+                    encode_discover_response(nonce, ServerProfile::High, 18, 64, "Midtown RP");
                 let _ = srv_sock.send_to(&resp, src);
             }
         }
@@ -115,9 +110,8 @@ fn masterlist_http_fetch_filtering_and_servers_toml_persistence() {
         let _ = stream.flush();
     });
 
-    let fetched =
-        fetch_masterlist_servers(&format!("http://{http_addr}"), Duration::from_secs(2))
-            .expect("fetch masterlist");
+    let fetched = fetch_masterlist_servers(&format!("http://{http_addr}"), Duration::from_secs(2))
+        .expect("fetch masterlist");
     srv.join().unwrap();
     assert_eq!(fetched.len(), 2);
 
@@ -166,7 +160,8 @@ fn masterlist_http_fetch_filtering_and_servers_toml_persistence() {
 }
 
 #[test]
-fn sec29_masterlist_rejects_crlf_injection_lan_caps_at_128_and_toml_escapes_newlines_windows_safe() {
+fn sec29_masterlist_rejects_crlf_injection_lan_caps_at_128_and_toml_escapes_newlines_windows_safe()
+{
     // 1. CRLF / header injection in masterlist base URL MUST be rejected!
     for evil_url in [
         "http://127.0.0.1:30125\r\nX-Injected: 1",
@@ -219,15 +214,26 @@ fn sec29_masterlist_rejects_crlf_injection_lan_caps_at_128_and_toml_escapes_newl
             .as_nanos()
     ));
     let mut store = ServerBrowserStore::load_or_empty(&path);
-    let injected_name = "Harbor RP\"\n[[server]]\nendpoint = \"evil.tld:30120\"\nfavorite = true\r\n#";
-    store.record_connect("198.51.100.55:30120", injected_name, ServerProfile::High, 100);
+    let injected_name =
+        "Harbor RP\"\n[[server]]\nendpoint = \"evil.tld:30120\"\nfavorite = true\r\n#";
+    store.record_connect(
+        "198.51.100.55:30120",
+        injected_name,
+        ServerProfile::High,
+        100,
+    );
     // Repeated save MUST succeed on Windows over the existing target file!
     store.toggle_favorite("198.51.100.55:30120", injected_name, ServerProfile::High);
-    store.save().expect("repeated save over existing file on Windows must succeed");
+    store
+        .save()
+        .expect("repeated save over existing file on Windows must succeed");
 
     let raw_toml = std::fs::read_to_string(&path).unwrap();
     assert_eq!(
-        raw_toml.lines().filter(|l| l.trim() == "[[server]]").count(),
+        raw_toml
+            .lines()
+            .filter(|l| l.trim() == "[[server]]")
+            .count(),
         1,
         "newline injection must NOT forge extra [[server]] tables:\n{raw_toml}"
     );

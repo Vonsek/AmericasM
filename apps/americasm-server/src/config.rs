@@ -876,8 +876,7 @@ impl ServerConfig {
                     }
                 }
                 "set" if tokens.len() >= 3 => {
-                    cfg.convars
-                        .insert(tokens[1].clone(), tokens[2..].join(" "));
+                    cfg.convars.insert(tokens[1].clone(), tokens[2..].join(" "));
                 }
                 "setr" if tokens.len() >= 3 => {
                     cfg.replicated_convars
@@ -1190,7 +1189,10 @@ fn tokenize_cfg_line(line: &str) -> Vec<String> {
 fn unquote(s: &str) -> &str {
     s.strip_prefix('"')
         .and_then(|inner| inner.strip_suffix('"'))
-        .or_else(|| s.strip_prefix('\'').and_then(|inner| inner.strip_suffix('\'')))
+        .or_else(|| {
+            s.strip_prefix('\'')
+                .and_then(|inner| inner.strip_suffix('\''))
+        })
         .unwrap_or(s)
 }
 
@@ -1337,9 +1339,14 @@ disabled_resources = ["americasm-economy"]
         assert!(cfg.enable_economy);
         assert!(cfg.disable_sp_economy);
         assert!(!cfg.enable_voice);
-        assert_eq!(cfg.ensured_resources, vec!["americasm-lib", "americasm-chat"]);
         assert_eq!(
-            cfg.replicated_convars.get("world_weather").map(String::as_str),
+            cfg.ensured_resources,
+            vec!["americasm-lib", "americasm-chat"]
+        );
+        assert_eq!(
+            cfg.replicated_convars
+                .get("world_weather")
+                .map(String::as_str),
             Some("RAIN")
         );
         assert_eq!(
@@ -1352,10 +1359,8 @@ disabled_resources = ["americasm-economy"]
 
     #[test]
     fn write_default_server_toml_auto_generates_once_and_never_clobbers() {
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "cta_default_toml_test_{}",
-            std::process::id()
-        ));
+        let tmp_dir =
+            std::env::temp_dir().join(format!("cta_default_toml_test_{}", std::process::id()));
         let _ = fs::create_dir_all(&tmp_dir);
         let cfg_path = tmp_dir.join("server.toml");
         let _ = fs::remove_file(&cfg_path);

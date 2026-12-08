@@ -5,13 +5,11 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::Instant;
 
+use americasm_proto::{BagTarget, BagValue, PlayerId, ShopKind, ShopZone};
 use americasm_resources::ResourceBundle;
 use americasm_script_lua::LuaScriptRuntime;
 use americasm_script_lua::sandbox::LuaSandboxConfig;
-use americasm_scripting::{
-    InMemoryHostApi, ScriptEvent, ScriptRuntime, ScriptSide, ScriptValue,
-};
-use americasm_proto::{BagTarget, BagValue, PlayerId, ShopKind, ShopZone};
+use americasm_scripting::{InMemoryHostApi, ScriptEvent, ScriptRuntime, ScriptSide, ScriptValue};
 
 fn make_bench_resource(root: &std::path::Path, idx: usize) -> ResourceBundle {
     let dir = root.join(format!("res_{idx:02}"));
@@ -71,10 +69,8 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
 #[test]
 #[ignore = "run in --release: cargo test --release -p americasm-script-lua --test perf_bench -- --ignored --nocapture"]
 fn perf_bench_lua_10_resources_release() {
-    let root: PathBuf = std::env::temp_dir().join(format!(
-        "cta_lua_perf_bench_{}",
-        std::process::id()
-    ));
+    let root: PathBuf =
+        std::env::temp_dir().join(format!("cta_lua_perf_bench_{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).expect("mkdir root");
 
@@ -122,7 +118,10 @@ fn perf_bench_lua_10_resources_release() {
                 &ScriptEvent {
                     name: "bench:ping".to_owned(),
                     source: Some(PlayerId(1)),
-                    args: vec![ScriptValue::Int(t as i64), ScriptValue::Str("ok".to_owned())],
+                    args: vec![
+                        ScriptValue::Int(t as i64),
+                        ScriptValue::Str("ok".to_owned()),
+                    ],
                 },
                 &host,
             )
@@ -148,7 +147,10 @@ fn perf_bench_lua_10_resources_release() {
         let ev = ScriptEvent {
             name: "bench:ping".to_owned(),
             source: Some(PlayerId(1)),
-            args: vec![ScriptValue::Int(t as i64), ScriptValue::Str("ok".to_owned())],
+            args: vec![
+                ScriptValue::Int(t as i64),
+                ScriptValue::Str("ok".to_owned()),
+            ],
         };
         let e0 = Instant::now();
         rt.dispatch_event(&ev, &host).expect("dispatch");

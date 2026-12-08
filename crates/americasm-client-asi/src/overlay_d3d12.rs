@@ -185,16 +185,17 @@ mod d3d12_backend {
         D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob,
     };
     use windows::Win32::Graphics::Direct3D12::{
-        D3D12_BLEND_DESC, D3D12_BLEND_INV_SRC_ALPHA, D3D12_BLEND_OP_ADD, D3D12_BLEND_ONE,
-        D3D12_BLEND_SRC_ALPHA, D3D12_COLOR_WRITE_ENABLE_ALL, D3D12_COMMAND_LIST_TYPE_DIRECT,
-        D3D12_COMMAND_QUEUE_DESC, D3D12_COMPARISON_FUNC_NEVER, D3D12_CPU_DESCRIPTOR_HANDLE,
-        D3D12_CULL_MODE_NONE, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, D3D12_DESCRIPTOR_HEAP_DESC,
+        D3D_ROOT_SIGNATURE_VERSION_1, D3D12_BLEND_DESC, D3D12_BLEND_INV_SRC_ALPHA, D3D12_BLEND_ONE,
+        D3D12_BLEND_OP_ADD, D3D12_BLEND_SRC_ALPHA, D3D12_COLOR_WRITE_ENABLE_ALL,
+        D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC, D3D12_COMPARISON_FUNC_NEVER,
+        D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CULL_MODE_NONE,
+        D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, D3D12_DESCRIPTOR_HEAP_DESC,
         D3D12_DESCRIPTOR_HEAP_FLAG_NONE, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
         D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
         D3D12_DESCRIPTOR_RANGE, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, D3D12_FENCE_FLAG_NONE,
-        D3D12_FILL_MODE_SOLID, D3D12_FILTER_MIN_MAG_MIP_POINT,
-        D3D12_GRAPHICS_PIPELINE_STATE_DESC, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
-        D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_UPLOAD, D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+        D3D12_FILL_MODE_SOLID, D3D12_FILTER_MIN_MAG_MIP_POINT, D3D12_GRAPHICS_PIPELINE_STATE_DESC,
+        D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT,
+        D3D12_HEAP_TYPE_UPLOAD, D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
         D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, D3D12_RASTERIZER_DESC,
         D3D12_RENDER_TARGET_BLEND_DESC, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0,
         D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -202,9 +203,9 @@ mod d3d12_backend {
         D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
         D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST,
         D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-        D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET,
-        D3D12_RESOURCE_STATES, D3D12_RESOURCE_TRANSITION_BARRIER, D3D12_ROOT_DESCRIPTOR_TABLE,
-        D3D12_ROOT_PARAMETER, D3D12_ROOT_PARAMETER_0, D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+        D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATES,
+        D3D12_RESOURCE_TRANSITION_BARRIER, D3D12_ROOT_DESCRIPTOR_TABLE, D3D12_ROOT_PARAMETER,
+        D3D12_ROOT_PARAMETER_0, D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
         D3D12_ROOT_SIGNATURE_DESC, D3D12_ROOT_SIGNATURE_FLAG_NONE, D3D12_SHADER_BYTECODE,
         D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_SHADER_RESOURCE_VIEW_DESC_0,
         D3D12_SHADER_VISIBILITY_PIXEL, D3D12_SRV_DIMENSION_TEXTURE2D,
@@ -213,10 +214,9 @@ mod d3d12_backend {
         D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
         D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
         D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_VIEWPORT,
-        D3D12CreateDevice, D3D12SerializeRootSignature, D3D_ROOT_SIGNATURE_VERSION_1,
-        ID3D12CommandAllocator, ID3D12CommandList, ID3D12CommandQueue, ID3D12DescriptorHeap,
-        ID3D12Device, ID3D12Fence, ID3D12GraphicsCommandList, ID3D12PipelineState, ID3D12Resource,
-        ID3D12RootSignature,
+        D3D12CreateDevice, D3D12SerializeRootSignature, ID3D12CommandAllocator, ID3D12CommandList,
+        ID3D12CommandQueue, ID3D12DescriptorHeap, ID3D12Device, ID3D12Fence,
+        ID3D12GraphicsCommandList, ID3D12PipelineState, ID3D12Resource, ID3D12RootSignature,
     };
     use windows::Win32::Graphics::Dxgi::Common::{
         DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -544,7 +544,11 @@ mod d3d12_backend {
             if comp.cmd_alloc.Reset().is_err() {
                 return;
             }
-            if comp.cmd_list.Reset(&comp.cmd_alloc, Some(&comp.pso)).is_err() {
+            if comp
+                .cmd_list
+                .Reset(&comp.cmd_alloc, Some(&comp.pso))
+                .is_err()
+            {
                 return;
             }
 
@@ -773,7 +777,10 @@ mod d3d12_backend {
         }
         let sig_blob = sig_blob?;
         let sig_slice = unsafe {
-            std::slice::from_raw_parts(sig_blob.GetBufferPointer() as *const u8, sig_blob.GetBufferSize())
+            std::slice::from_raw_parts(
+                sig_blob.GetBufferPointer() as *const u8,
+                sig_blob.GetBufferSize(),
+            )
         };
         let root_sig: ID3D12RootSignature =
             unsafe { device.CreateRootSignature(0, sig_slice).ok()? };
@@ -1051,7 +1058,11 @@ fn on_execute_cmd_lists_detour(regs: &mut HookRegs, _user: usize) {
 /// ONLY when MP is enabled, NOT detaching, and the host fork has NOT marked its own built-in UI
 /// active (`CTA_MP_HOST_UI_ACTIVE` / `cta_mp_set_host_ui_active`).
 pub fn try_install_overlay_hooks(mp_enabled: bool) -> bool {
-    if !should_activate_overlay(mp_enabled, is_host_ui_active(), crate::runtime::is_detaching()) {
+    if !should_activate_overlay(
+        mp_enabled,
+        is_host_ui_active(),
+        crate::runtime::is_detaching(),
+    ) {
         return false;
     }
     let cell = HOOKS.get_or_init(|| Mutex::new(None));
@@ -1105,7 +1116,12 @@ pub fn try_install_overlay_hooks(mp_enabled: bool) -> bool {
     }
     #[cfg(not(all(windows, target_arch = "x86_64")))]
     {
-        let _ = (&mut *guard, on_present_detour, on_resize_buffers_detour, on_execute_cmd_lists_detour);
+        let _ = (
+            &mut *guard,
+            on_present_detour,
+            on_resize_buffers_detour,
+            on_execute_cmd_lists_detour,
+        );
         false
     }
 }

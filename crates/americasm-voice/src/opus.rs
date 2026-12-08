@@ -7,7 +7,9 @@
 use opus_pure::{Application, OpusDecoder, OpusEncoder};
 
 use crate::VoiceError;
-use crate::codec::{CODEC_IMA_ADPCM, CODEC_OPUS, CODEC_PCM16, ImaAdpcmCodec, Pcm16Codec, VoiceCodec};
+use crate::codec::{
+    CODEC_IMA_ADPCM, CODEC_OPUS, CODEC_PCM16, ImaAdpcmCodec, Pcm16Codec, VoiceCodec,
+};
 
 /// Canonical Opus voice sample rate (48 kHz fullband VoIP standard).
 pub const OPUS_SAMPLE_RATE_HZ: u16 = 48_000;

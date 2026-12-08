@@ -15,10 +15,10 @@ use americasm_proto::{
     vehicle_flags,
 };
 use americasm_server::{
-    AnticheatViolation, CHARACTER_BAG_KEY, ClientGuard, DEFAULT_CLIENT_TIMEOUT_MS,
-    ECONOMY_BAG_KEY, EVENT_RESOURCE_HOT_RELOAD, GridCell, InterestGrid, InterestTier,
-    RateLimitPolicy, RconClient, Server, ServerCommand, ServerConfig, admin_http_request,
-    download_and_verify_asset, fetch_manifest, http_get, is_authorized_admin,
+    AnticheatViolation, CHARACTER_BAG_KEY, ClientGuard, DEFAULT_CLIENT_TIMEOUT_MS, ECONOMY_BAG_KEY,
+    EVENT_RESOURCE_HOT_RELOAD, GridCell, InterestGrid, InterestTier, RateLimitPolicy, RconClient,
+    Server, ServerCommand, ServerConfig, admin_http_request, download_and_verify_asset,
+    fetch_manifest, http_get, is_authorized_admin,
 };
 
 /// Helper: pumps the server and a slice of clients in lockstep until `predicate` holds or timeout.
@@ -82,8 +82,14 @@ fn server_config_and_console_command_parsing() {
     assert_eq!(override_cfg.profile, ServerProfile::Standard);
     assert_eq!(override_cfg.max_players, 512);
 
-    assert_eq!(ServerCommand::parse("status").unwrap(), Some(ServerCommand::Status));
-    assert_eq!(ServerCommand::parse("players").unwrap(), Some(ServerCommand::Players));
+    assert_eq!(
+        ServerCommand::parse("status").unwrap(),
+        Some(ServerCommand::Status)
+    );
+    assert_eq!(
+        ServerCommand::parse("players").unwrap(),
+        Some(ServerCommand::Players)
+    );
     assert_eq!(
         ServerCommand::parse("say hello everyone").unwrap(),
         Some(ServerCommand::Say("hello everyone".to_owned()))
@@ -110,7 +116,10 @@ fn server_config_and_console_command_parsing() {
         ServerCommand::parse("bot clear").unwrap(),
         Some(ServerCommand::BotClear)
     );
-    assert_eq!(ServerCommand::parse("quit").unwrap(), Some(ServerCommand::Quit));
+    assert_eq!(
+        ServerCommand::parse("quit").unwrap(),
+        Some(ServerCommand::Quit)
+    );
     assert!(ServerCommand::parse("kick 0").is_err());
     assert!(ServerCommand::parse("say").is_err());
 }
@@ -133,7 +142,9 @@ fn three_clients_connect_sync_state_model_chat_events_and_disconnect_timeout() {
     let mut bob = ClientTransport::new();
     let mut charlie = ClientTransport::new();
 
-    alice.connect(&addr, "Alice", 0x1111).expect("alice connect");
+    alice
+        .connect(&addr, "Alice", 0x1111)
+        .expect("alice connect");
     bob.connect(&addr, "Bob", 0x2222).expect("bob connect");
     charlie
         .connect(&addr, "Charlie", 0x3333)
@@ -217,7 +228,10 @@ fn three_clients_connect_sync_state_model_chat_events_and_disconnect_timeout() {
                     .is_some_and(|st| (st.pos[0] - 400.0).abs() < 1e-3)
         },
     );
-    assert!(synced, "all 3 clients should receive each other's live PlayerStates & vehicle NetEntityId");
+    assert!(
+        synced,
+        "all 3 clients should receive each other's live PlayerStates & vehicle NetEntityId"
+    );
     assert_eq!(alice.sample_remote_players().len(), 2);
 
     // 3. SetModel, Chat, and NetEvent (Broadcast + Targeted).
@@ -270,9 +284,16 @@ fn three_clients_connect_sync_state_model_chat_events_and_disconnect_timeout() {
             model_seen && chat_all && bcast_seen && targeted_charlie
         },
     );
-    assert!(events_ok, "SetModel, Chat, Broadcast NetEvent, and Targeted NetEvent must all deliver");
+    assert!(
+        events_ok,
+        "SetModel, Chat, Broadcast NetEvent, and Targeted NetEvent must all deliver"
+    );
     // Targeted NetEvent must NOT leak to Bob.
-    assert!(!logs[1].iter().any(|e| matches!(e, ClientEvent::NetEvent { name, .. } if name == "dm:only")));
+    assert!(
+        !logs[1]
+            .iter()
+            .any(|e| matches!(e, ClientEvent::NetEvent { name, .. } if name == "dm:only"))
+    );
 
     // 4. Graceful Disconnect from Charlie -> Alice & Bob receive PlayerLeave.
     charlie.disconnect("done playing");
@@ -289,7 +310,10 @@ fn three_clients_connect_sync_state_model_chat_events_and_disconnect_timeout() {
                 })
         },
     );
-    assert!(charlie_left, "Charlie graceful disconnect must propagate PlayerLeave");
+    assert!(
+        charlie_left,
+        "Charlie graceful disconnect must propagate PlayerLeave"
+    );
 
     // 5. Timeout eviction of Bob (stop pumping Bob while Alice stays alive).
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -311,7 +335,10 @@ fn three_clients_connect_sync_state_model_chat_events_and_disconnect_timeout() {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(bob_timed_out, "inactive Bob must be evicted with timeout reason");
+    assert!(
+        bob_timed_out,
+        "inactive Bob must be evicted with timeout reason"
+    );
     assert_eq!(server.client_count(), 1);
 }
 
@@ -331,7 +358,9 @@ fn solo_ghost_bot_mirror_and_stress_crowd_admin_events() {
     let addr = server.local_addr().to_string();
 
     let mut client = ClientTransport::new();
-    client.connect(&addr, "SoloTester", 0xabcd).expect("connect");
+    client
+        .connect(&addr, "SoloTester", 0xabcd)
+        .expect("connect");
     let mut logs = vec![Vec::new()];
 
     // 1. Client connects and sees the initial Mirror bot.
@@ -375,7 +404,10 @@ fn solo_ghost_bot_mirror_and_stress_crowd_admin_events() {
             })
         },
     );
-    assert!(mirrored, "Mirror bot must broadcast live PlayerState offset by (+3, 0, 0)");
+    assert!(
+        mirrored,
+        "Mirror bot must broadcast live PlayerState offset by (+3, 0, 0)"
+    );
 
     // 2. Spawn 60 Crowd bots via `admin:bot_add` NetEvent -> tests MTU-chunked snapshots (61 bots > 14/pkt)!
     let add_payload = encode_admin_bot_add(BotMode::Crowd, 60);
@@ -420,7 +452,10 @@ fn solo_ghost_bot_mirror_and_stress_crowd_admin_events() {
             }
         }
     }
-    assert!(distinct_pairs > 1500, "crowd bots should be distributed in rings, not stacked");
+    assert!(
+        distinct_pairs > 1500,
+        "crowd bots should be distributed in rings, not stacked"
+    );
 
     // 3. Clear all bots via `admin:bot_clear` NetEvent -> all bots leave cleanly.
     client.send_net_event(EVENT_ADMIN_BOT_CLEAR, &[]).unwrap();
@@ -431,7 +466,10 @@ fn solo_ghost_bot_mirror_and_stress_crowd_admin_events() {
         Duration::from_secs(3),
         |srv, cls, _| srv.bot_count() == 0 && cls[0].summary().remote_player_count == 0,
     );
-    assert!(cleared, "admin:bot_clear must remove all bots and broadcast PlayerLeave");
+    assert!(
+        cleared,
+        "admin:bot_clear must remove all bots and broadcast PlayerLeave"
+    );
 }
 
 #[test]
@@ -505,7 +543,10 @@ fn mirror_bot_mirrors_player_vehicle_with_lateral_offset_and_live_npc_model() {
                 })
         },
     );
-    assert!(veh_mirrored, "Mirror bot must mirror player's vehicle at +5m lateral offset");
+    assert!(
+        veh_mirrored,
+        "Mirror bot must mirror player's vehicle at +5m lateral offset"
+    );
 
     // Player exits vehicle -> Mirror bot must exit vehicle and return to (+3.0, 0.0, 0.0) on foot.
     let foot_state = PlayerState {
@@ -534,7 +575,10 @@ fn mirror_bot_mirrors_player_vehicle_with_lateral_offset_and_live_npc_model() {
                 })
         },
     );
-    assert!(exited, "Mirror bot must exit vehicle and return on foot when player exits");
+    assert!(
+        exited,
+        "Mirror bot must exit vehicle and return on foot when player exits"
+    );
 }
 
 #[test]
@@ -595,7 +639,10 @@ fn reordered_local_state_does_not_roll_back_vehicle_seat() {
         Duration::from_millis(500),
         |srv, _, _| srv.vehicle_count() == 0,
     );
-    assert!(!rolled_back, "reordered LocalState must not evict the driver");
+    assert!(
+        !rolled_back,
+        "reordered LocalState must not evict the driver"
+    );
 }
 
 #[test]
@@ -612,7 +659,9 @@ fn sustained_128_bot_stress_test_zero_timeouts_and_varied_npc_models() {
     let addr = server.local_addr().to_string();
 
     let mut client = ClientTransport::new();
-    client.connect(&addr, "StressTester", 0xabcd).expect("connect");
+    client
+        .connect(&addr, "StressTester", 0xabcd)
+        .expect("connect");
     let mut logs = vec![Vec::new()];
 
     assert!(pump_until(
@@ -625,7 +674,9 @@ fn sustained_128_bot_stress_test_zero_timeouts_and_varied_npc_models() {
 
     // Spawn 128 crowd bots via the admin:bot_add NetEvent (full 129/129 lobby!).
     let payload = encode_admin_bot_add(BotMode::Crowd, 128);
-    client.send_net_event(EVENT_ADMIN_BOT_ADD, &payload).unwrap();
+    client
+        .send_net_event(EVENT_ADMIN_BOT_ADD, &payload)
+        .unwrap();
 
     // Publish a valid non-zero world anchor before expecting Crowd bot snapshots (no z=0.0 spawns).
     let mut local_state = PlayerState {
@@ -634,7 +685,9 @@ fn sustained_128_bot_stress_test_zero_timeouts_and_varied_npc_models() {
         ped_model: 0xabcd,
         ..PlayerState::default()
     };
-    client.send_local_state(&local_state).expect("send anchor state");
+    client
+        .send_local_state(&local_state)
+        .expect("send anchor state");
 
     assert!(
         pump_until(
@@ -644,7 +697,10 @@ fn sustained_128_bot_stress_test_zero_timeouts_and_varied_npc_models() {
             Duration::from_secs(4),
             |srv, cls, _| srv.bot_count() == 128
                 && cls[0].summary().remote_player_count == 128
-                && cls[0].remote_players().values().all(|rp| rp.latest_state().is_some())
+                && cls[0]
+                    .remote_players()
+                    .values()
+                    .all(|rp| rp.latest_state().is_some())
         ),
         "all 128 bots should join and sync live states (server bots={}, client remote={})",
         server.bot_count(),
@@ -662,7 +718,10 @@ fn sustained_128_bot_stress_test_zero_timeouts_and_varied_npc_models() {
         NPC_MODELS.len(),
         "128 bots should cycle across all 11 NPC_MODELS"
     );
-    assert!(!bot_models.contains(&0), "no bot should default to ped_model 0x0");
+    assert!(
+        !bot_models.contains(&0),
+        "no bot should default to ped_model 0x0"
+    );
 
     // Sustain 128-bot traffic for 2.5 seconds (multiple 1s Keepalive cycles + ~75 snapshot ticks)
     // and assert ZERO timeouts/disconnects and live rx_packets_per_sec > 0.
@@ -676,7 +735,9 @@ fn sustained_128_bot_stress_test_zero_timeouts_and_varied_npc_models() {
             last_state_send = now;
             local_state.seq = 0;
             local_state.pos[0] += 0.1;
-            client.send_local_state(&local_state).expect("send local state");
+            client
+                .send_local_state(&local_state)
+                .expect("send local state");
         }
         server.step(now);
         let out = client.poll();
@@ -695,7 +756,10 @@ fn sustained_128_bot_stress_test_zero_timeouts_and_varied_npc_models() {
     assert_eq!(server.client_count(), 1);
     assert_eq!(client.status(), ConnectionStatus::Connected);
     assert_eq!(client.summary().remote_player_count, 128);
-    assert!(peak_rx_pps > 50, "expected high live packet rate under 128 bots, got {peak_rx_pps}");
+    assert!(
+        peak_rx_pps > 50,
+        "expected high live packet rate under 128 bots, got {peak_rx_pps}"
+    );
 
     // Cleanly clear all 128 bots and confirm client stays connected.
     client.send_net_event(EVENT_ADMIN_BOT_CLEAR, &[]).unwrap();
@@ -736,7 +800,10 @@ fn welcome_advertises_server_profile_to_client() {
     assert_eq!(client.server_profile(), ServerProfile::Standard);
     assert_eq!(client.summary().server_profile, ServerProfile::Standard);
     assert_eq!(client.summary().max_players, 32);
-    assert!(client.is_encrypted(), "connected client must use LMP2 AEAD encryption");
+    assert!(
+        client.is_encrypted(),
+        "connected client must use LMP2 AEAD encryption"
+    );
     assert_eq!(server.stats().server_profile, ServerProfile::Standard);
 }
 
@@ -770,7 +837,11 @@ fn lmp2_rejects_plaintext_udp_packets() {
     std::thread::sleep(Duration::from_millis(20));
     server.step(Instant::now());
 
-    assert_eq!(server.client_count(), 0, "plaintext LMP1 packet must never create a session");
+    assert_eq!(
+        server.client_count(),
+        0,
+        "plaintext LMP1 packet must never create a session"
+    );
 }
 
 #[test]
@@ -782,10 +853,30 @@ fn admin_auth_rejects_unauthorized_and_accepts_ed25519_admin() {
     let remote_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10));
     let loopback_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
     let admins = vec![admin_identity.id().as_str().to_owned()];
-    assert!(!is_authorized_admin(normal_identity.id(), remote_ip, &admins, true));
-    assert!(is_authorized_admin(admin_identity.id(), remote_ip, &admins, true));
-    assert!(is_authorized_admin(normal_identity.id(), loopback_ip, &admins, true));
-    assert!(!is_authorized_admin(normal_identity.id(), loopback_ip, &admins, false));
+    assert!(!is_authorized_admin(
+        normal_identity.id(),
+        remote_ip,
+        &admins,
+        true
+    ));
+    assert!(is_authorized_admin(
+        admin_identity.id(),
+        remote_ip,
+        &admins,
+        true
+    ));
+    assert!(is_authorized_admin(
+        normal_identity.id(),
+        loopback_ip,
+        &admins,
+        true
+    ));
+    assert!(!is_authorized_admin(
+        normal_identity.id(),
+        loopback_ip,
+        &admins,
+        false
+    ));
 
     // Integration test with `allow_loopback_admin = false` so even localhost requires Ed25519 key!
     let cfg = ServerConfig {
@@ -812,7 +903,9 @@ fn admin_auth_rejects_unauthorized_and_accepts_ed25519_admin() {
         &mut logs,
         Duration::from_secs(2),
         |srv, cls, _| srv.client_count() == 2
-            && cls.iter().all(|c| c.status() == ConnectionStatus::Connected && c.is_encrypted())
+            && cls
+                .iter()
+                .all(|c| c.status() == ConnectionStatus::Connected && c.is_encrypted())
     ));
 
     // Unauthorized guest tries `admin:bot_add` -> MUST be rejected (0 bots spawned).
@@ -826,7 +919,11 @@ fn admin_auth_rejects_unauthorized_and_accepts_ed25519_admin() {
         let _ = normal_client.poll();
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert_eq!(server.bot_count(), 0, "unauthorized client must NOT spawn bots");
+    assert_eq!(
+        server.bot_count(),
+        0,
+        "unauthorized client must NOT spawn bots"
+    );
 
     // Authorized Ed25519 admin sends `admin:bot_add` -> MUST succeed (3 bots spawned).
     admin_client
@@ -881,7 +978,10 @@ fn rate_limiter_kicks_chat_flooder() {
         Duration::from_secs(2),
         |srv, cls, _| srv.client_count() == 0 && cls[0].status() == ConnectionStatus::Disconnected,
     );
-    assert!(kicked, "chat flooder must be automatically kicked by rate limiter");
+    assert!(
+        kicked,
+        "chat flooder must be automatically kicked by rate limiter"
+    );
 }
 
 #[test]
@@ -956,8 +1056,9 @@ fn persistent_bans_json_blocks_reconnect_and_supports_unban() {
             &mut [&mut client],
             &mut logs,
             Duration::from_secs(2),
-            |srv, cls, _| srv.client_count() == 0
-                && cls[0].status() == ConnectionStatus::Disconnected,
+            |srv, cls, _| {
+                srv.client_count() == 0 && cls[0].status() == ConnectionStatus::Disconnected
+            },
         );
         assert!(rejected, "banned player must not be allowed to reconnect");
 
@@ -976,8 +1077,7 @@ fn persistent_bans_json_blocks_reconnect_and_supports_unban() {
             &mut [&mut client],
             &mut logs,
             Duration::from_secs(2),
-            |srv, cls, _| srv.client_count() == 1
-                && cls[0].status() == ConnectionStatus::Connected,
+            |srv, cls, _| srv.client_count() == 1 && cls[0].status() == ConnectionStatus::Connected,
         );
         assert!(reconnected, "unbanned player must be able to reconnect");
     }
@@ -1185,7 +1285,10 @@ fn interest_grid_scales_rates_by_distance_without_culling() {
     assert_eq!(grid.cell_count(), 3); // obs+near in (0,0), mid in (1,0), far in (35,0)
     assert_eq!(grid.actors_in_cell(GridCell::from_pos(p_obs)).len(), 2);
 
-    assert_eq!(InterestGrid::tier_between(p_obs, p_near), InterestTier::Near);
+    assert_eq!(
+        InterestGrid::tier_between(p_obs, p_near),
+        InterestTier::Near
+    );
     assert_eq!(InterestGrid::tier_between(p_obs, p_mid), InterestTier::Mid);
     assert_eq!(InterestGrid::tier_between(p_obs, p_far), InterestTier::Far);
 
@@ -1231,7 +1334,10 @@ fn server_cfg_and_authenticated_rcon_plus_lan_discovery() {
     assert_eq!(cfg.max_players, 32);
     assert_eq!(cfg.rcon_password.as_deref(), Some("super-secret-pass"));
     assert_eq!(cfg.ensured_resources, vec!["freeroam".to_owned()]);
-    assert_eq!(cfg.replicated_convars.get("map").map(String::as_str), Some("Harbor"));
+    assert_eq!(
+        cfg.replicated_convars.get("map").map(String::as_str),
+        Some("Harbor")
+    );
     assert_eq!(cfg.tags, vec!["freeroam".to_owned(), "standard".to_owned()]);
 
     // Verify RCON is disabled when rcon_password is None.
@@ -1304,7 +1410,9 @@ fn fas_c_vehicle_ownership_migration_distance_and_disconnect() {
         &mut [&mut alice, &mut bob, &mut charlie],
         &mut logs,
         Duration::from_secs(2),
-        |_, cls, _| cls.iter().all(|c| c.status() == ConnectionStatus::Connected),
+        |_, cls, _| cls
+            .iter()
+            .all(|c| c.status() == ConnectionStatus::Connected),
     ));
     let alice_id = alice.local_player_id().unwrap();
     let bob_id = bob.local_player_id().unwrap();
@@ -1407,7 +1515,10 @@ fn fas_c_vehicle_ownership_migration_distance_and_disconnect() {
         }
         thread::sleep(Duration::from_millis(5));
     }
-    assert!(bob_saw_distance_xfer, "expected >200m distance migration to Bob");
+    assert!(
+        bob_saw_distance_xfer,
+        "expected >200m distance migration to Bob"
+    );
     assert_eq!(server.entity_authority().owner_of(veh_net_id), Some(bob_id));
 
     // Bob disconnects -> ownership migrates to Charlie (nearest remaining peer)!
@@ -1431,7 +1542,10 @@ fn fas_c_vehicle_ownership_migration_distance_and_disconnect() {
         }
         thread::sleep(Duration::from_millis(5));
     }
-    assert!(charlie_saw_disc_xfer, "expected disconnect migration to Charlie");
+    assert!(
+        charlie_saw_disc_xfer,
+        "expected disconnect migration to Charlie"
+    );
     assert_eq!(
         server.entity_authority().owner_of(veh_net_id),
         Some(charlie_id)
@@ -1481,7 +1595,9 @@ fn fas_c_lag_comp_combat_validation_and_server_respawn() {
         &mut [&mut alice, &mut bob],
         &mut logs,
         Duration::from_secs(2),
-        |_, cls, _| cls.iter().all(|c| c.status() == ConnectionStatus::Connected),
+        |_, cls, _| cls
+            .iter()
+            .all(|c| c.status() == ConnectionStatus::Connected),
     ));
     let alice_id = alice.local_player_id().unwrap();
     let bob_id = bob.local_player_id().unwrap();
@@ -1596,7 +1712,10 @@ fn fas_c_lag_comp_combat_validation_and_server_respawn() {
         for ev in alice.drain_world_events() {
             match ev {
                 WorldSyncEvent::DamageAck(ack) if ack.shot_seq == 10 => {
-                    assert!(!ack.accepted, "magic-bullet spoofed origin must be rejected");
+                    assert!(
+                        !ack.accepted,
+                        "magic-bullet spoofed origin must be rejected"
+                    );
                     saw_origin_spoof_reject = true;
                 }
                 WorldSyncEvent::DamageAck(ack) if ack.shot_seq == 1 => {
@@ -1631,7 +1750,9 @@ fn fas_c_lag_comp_combat_validation_and_server_respawn() {
         }
         thread::sleep(Duration::from_millis(5));
     }
-    assert!(saw_origin_spoof_reject && saw_miss && saw_hit && saw_lethal && saw_died && saw_respawn);
+    assert!(
+        saw_origin_spoof_reject && saw_miss && saw_hit && saw_lethal && saw_died && saw_respawn
+    );
     assert_eq!(server.lag_comp().health(bob_id), 100.0);
     assert!(!server.lag_comp().is_dead(bob_id));
 }
@@ -1658,7 +1779,9 @@ fn fas_c_world_env_door_and_anim_sync() {
         &mut [&mut alice, &mut bob],
         &mut logs,
         Duration::from_secs(2),
-        |_, cls, _| cls.iter().all(|c| c.status() == ConnectionStatus::Connected),
+        |_, cls, _| cls
+            .iter()
+            .all(|c| c.status() == ConnectionStatus::Connected),
     ));
 
     // Ambient NPCs/traffic/police stay ON locally by default!
@@ -1773,7 +1896,9 @@ fn fas_c_rp_locked_character_persistence_and_shop_zone_gating() {
             &mut [&mut alice, &mut bob],
             &mut logs,
             Duration::from_secs(2),
-            |_, cls, _| cls.iter().all(|c| c.status() == ConnectionStatus::Connected),
+            |_, cls, _| cls
+                .iter()
+                .all(|c| c.status() == ConnectionStatus::Connected),
         ));
         let alice_id = alice.local_player_id().unwrap();
 
@@ -1930,7 +2055,9 @@ fn fas_c_rp_locked_character_persistence_and_shop_zone_gating() {
             alice.poll();
             bob.poll();
             for ev in alice.drain_world_events() {
-                if let WorldSyncEvent::CharacterResult(res) = ev && !res.accepted {
+                if let WorldSyncEvent::CharacterResult(res) = ev
+                    && !res.accepted
+                {
                     saw_outside_reject = true;
                 }
             }
@@ -1959,9 +2086,7 @@ fn fas_c_rp_locked_character_persistence_and_shop_zone_gating() {
             &mut [&mut alice, &mut bob],
             &mut logs,
             Duration::from_secs(2),
-            |_, cls, _| cls[0]
-                .character()
-                .is_some_and(|c| c.top_drawable == 77)
+            |_, cls, _| cls[0].character().is_some_and(|c| c.top_drawable == 77)
                 && matches!(
                     cls[1].get_state_bag(BagTarget::Player(alice_id), CHARACTER_BAG_KEY),
                     Some(BagValue::Str(s)) if s.contains("\"top\":[77,0]")
@@ -2136,8 +2261,10 @@ end)
 
     // Alice triggers server Lua NetEvent `freeroam:ping` -> receives Lua `freeroam:pong`!
     let ping_args =
-        americasm_scripting::encode_script_args(&[americasm_scripting::ScriptValue::Str("Alice".to_owned())])
-            .unwrap();
+        americasm_scripting::encode_script_args(&[americasm_scripting::ScriptValue::Str(
+            "Alice".to_owned(),
+        )])
+        .unwrap();
     alice.send_net_event("freeroam:ping", &ping_args).unwrap();
     assert!(pump_until(
         &mut server,
@@ -2206,8 +2333,11 @@ end)
 
     // Hot-reload `client/main.lua` via `restart` command without disconnecting Alice!
     std::fs::write(mod_dir.join("client/main.lua"), "print('client v2')\n").unwrap();
-    let (restart_out, quit) =
-        server.execute_command(ServerCommand::parse("restart americasm-freeroam-template").unwrap().unwrap());
+    let (restart_out, quit) = server.execute_command(
+        ServerCommand::parse("restart americasm-freeroam-template")
+            .unwrap()
+            .unwrap(),
+    );
     assert!(!quit);
     assert!(restart_out.contains("modified=1"));
 
@@ -2255,8 +2385,11 @@ end)
     http_client2.join().expect("http v2 checks");
 
     // Verify stop / resources / refresh / start commands!
-    let (stop_out, quit) =
-        server.execute_command(ServerCommand::parse("stop americasm-freeroam-template").unwrap().unwrap());
+    let (stop_out, quit) = server.execute_command(
+        ServerCommand::parse("stop americasm-freeroam-template")
+            .unwrap()
+            .unwrap(),
+    );
     assert!(!quit && stop_out.contains("Stopped"));
     assert!(
         !server
@@ -2268,8 +2401,11 @@ end)
     assert!(res_out.contains("Running resources (0"));
     let (ref_out, _) = server.execute_command(ServerCommand::parse("refresh").unwrap().unwrap());
     assert!(ref_out.contains("1 valid manifest"));
-    let (start_out, _) =
-        server.execute_command(ServerCommand::parse("start americasm-freeroam-template").unwrap().unwrap());
+    let (start_out, _) = server.execute_command(
+        ServerCommand::parse("start americasm-freeroam-template")
+            .unwrap()
+            .unwrap(),
+    );
     assert!(start_out.contains("Started"));
 
     alice.disconnect("done");
@@ -2301,7 +2437,9 @@ fn fas_f_encrypted_proximity_radio_voice_relay_and_mute_enforcement() {
         &mut [&mut alice, &mut bob, &mut charlie],
         &mut logs,
         Duration::from_secs(2),
-        |_, cls, _| cls.iter().all(|c| c.status() == ConnectionStatus::Connected),
+        |_, cls, _| cls
+            .iter()
+            .all(|c| c.status() == ConnectionStatus::Connected),
     ));
     let alice_id = alice.local_player_id().unwrap();
     let charlie_id = charlie.local_player_id().unwrap();
@@ -2392,8 +2530,11 @@ fn fas_f_encrypted_proximity_radio_voice_relay_and_mute_enforcement() {
     assert!(bob_got.is_empty(), "Bob not on radio 911 must NOT hear it");
 
     // 3. Server mute blocks Alice immediately!
-    let (mute_out, _) =
-        server.execute_command(ServerCommand::parse(&format!("mute {}", alice_id.raw())).unwrap().unwrap());
+    let (mute_out, _) = server.execute_command(
+        ServerCommand::parse(&format!("mute {}", alice_id.raw()))
+            .unwrap()
+            .unwrap(),
+    );
     assert!(mute_out.contains("Muted"));
     alice
         .send_voice_frame(&VoiceFrame {
@@ -2456,7 +2597,9 @@ fn fas_g_economy_loadout_enforcement_admin_suite_audit_and_rest_api() {
         &mut [&mut alice, &mut bob],
         &mut logs,
         Duration::from_secs(2),
-        |_, cls, _| cls.iter().all(|c| c.status() == ConnectionStatus::Connected),
+        |_, cls, _| cls
+            .iter()
+            .all(|c| c.status() == ConnectionStatus::Connected),
     ));
     let alice_id = alice.local_player_id().unwrap();
     let bob_id = bob.local_player_id().unwrap();
@@ -2538,7 +2681,11 @@ fn fas_g_economy_loadout_enforcement_admin_suite_audit_and_rest_api() {
             .unwrap()
             .unwrap(),
     );
-    let _ = server.execute_command(ServerCommand::parse("announce Server test!").unwrap().unwrap());
+    let _ = server.execute_command(
+        ServerCommand::parse("announce Server test!")
+            .unwrap()
+            .unwrap(),
+    );
     let _ = server.execute_command(
         ServerCommand::parse(&format!("tp {} 0 0 0", alice_id.raw()))
             .unwrap()
@@ -2792,7 +2939,8 @@ fn crowd_bots_are_world_anchored_and_never_tether_when_player_moves_50m() {
             .and_then(|rp| rp.latest_state())
             .expect("crowd bot still visible")
             .pos;
-        let drift_xy = ((now_pos[0] - init_pos[0]).powi(2) + (now_pos[1] - init_pos[1]).powi(2)).sqrt();
+        let drift_xy =
+            ((now_pos[0] - init_pos[0]).powi(2) + (now_pos[1] - init_pos[1]).powi(2)).sqrt();
         assert!(
             drift_xy < 10.0,
             "Crowd bot {id} tethered/drifted {drift_xy:.2} m when player moved 60 m away!"
@@ -3043,7 +3191,9 @@ fn security_audit_authority_snapback_quotas_doors_events_and_nat_immunity() {
         &mut [&mut alice, &mut bob],
         &mut logs,
         Duration::from_secs(2),
-        |_, cls, _| cls.iter().all(|c| c.status() == ConnectionStatus::Connected)
+        |_, cls, _| cls
+            .iter()
+            .all(|c| c.status() == ConnectionStatus::Connected)
     ));
     let alice_id = alice.local_player_id().unwrap();
     let bob_id = bob.local_player_id().unwrap();
@@ -3165,7 +3315,9 @@ fn security_audit_authority_snapback_quotas_doors_events_and_nat_immunity() {
     );
 
     // 4. DoorState 12 m distance check: Alice (0m away) succeeds; Bob (>100m away) is REJECTED!
-    server.world_state_mut().register_door_position(0xD001, anchor_pos);
+    server
+        .world_state_mut()
+        .register_door_position(0xD001, anchor_pos);
     alice
         .send_door_state(&DoorState {
             door_hash: 0xD001,
@@ -3242,12 +3394,24 @@ fn security_audit_authority_snapback_quotas_doors_events_and_nat_immunity() {
         let _ = bob.poll();
         thread::sleep(Duration::from_millis(5));
     }
-    assert_eq!(alice.status(), ConnectionStatus::Connected, "NAT peer Alice must NOT be kicked!");
-    assert_eq!(bob.status(), ConnectionStatus::Connected, "NAT peer Bob must NOT be kicked!");
+    assert_eq!(
+        alice.status(),
+        ConnectionStatus::Connected,
+        "NAT peer Alice must NOT be kicked!"
+    );
+    assert_eq!(
+        bob.status(),
+        ConnectionStatus::Connected,
+        "NAT peer Bob must NOT be kicked!"
+    );
     assert!(
         server
             .ban_list()
-            .is_banned(None, server_udp.ip(), americasm_server::BanList::now_unix_secs())
+            .is_banned(
+                None,
+                server_udp.ip(),
+                americasm_server::BanList::now_unix_secs()
+            )
             .is_none(),
         "unauthenticated bad UDP packets MUST NEVER IP-ban a shared NAT!"
     );
@@ -3264,10 +3428,7 @@ fn sqlite_wal_persistence_legacy_import_off_tick_latency_and_lua_isolation() {
         ServerCommand,
     };
 
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "larp_sqlite_wal_test_{}",
-        std::process::id()
-    ));
+    let tmp_dir = std::env::temp_dir().join(format!("larp_sqlite_wal_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp_dir);
     std::fs::create_dir_all(&tmp_dir).unwrap();
 
@@ -3506,7 +3667,12 @@ end)
 
     // Legacy Pioneer + Alice + all 200 off-tick characters survived restart cleanly!
     assert_eq!(
-        server2.character_store().get(legacy_id).unwrap().appearance.first_name,
+        server2
+            .character_store()
+            .get(legacy_id)
+            .unwrap()
+            .appearance
+            .first_name,
         "Legacy"
     );
     let alice_reloaded = server2
@@ -3569,9 +3735,7 @@ fn cross_fork_allowed_client_builds_allowlist_and_default_mode() {
     .unwrap();
     let mut std_client = ClientTransport::new();
     let def_addr = default_server.local_addr().to_string();
-    std_client
-        .connect(&def_addr, "DefaultFork", 0x10)
-        .unwrap();
+    std_client.connect(&def_addr, "DefaultFork", 0x10).unwrap();
     let mut logs = vec![Vec::new()];
     assert!(pump_until(
         &mut default_server,
@@ -3608,7 +3772,9 @@ fn cross_fork_allowed_client_builds_allowlist_and_default_mode() {
 
     let mut custom_fork = ClientTransport::new();
     custom_fork.set_game_build_hash(resolve_client_build_hash(hex_custom_build));
-    custom_fork.connect(&srv_addr, "HexForkPlayer", 0x33).unwrap();
+    custom_fork
+        .connect(&srv_addr, "HexForkPlayer", 0x33)
+        .unwrap();
 
     let mut rogue_build = ClientTransport::new();
     rogue_build.set_game_build_hash(resolve_client_build_hash("unlisted-rogue-build-9.9"));
@@ -3655,10 +3821,7 @@ fn cross_fork_allowed_client_builds_allowlist_and_default_mode() {
 
 #[test]
 fn anticheat_cancellable_lua_hooks_entity_weapon_and_suspicious_action() {
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "larp_ac_hooks_test_{}",
-        std::process::id()
-    ));
+    let tmp_dir = std::env::temp_dir().join(format!("larp_ac_hooks_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp_dir);
     let res_dir = tmp_dir.join("resources");
     let ac_dir = res_dir.join("ac_hooks");
@@ -3720,7 +3883,9 @@ end)
         &mut [&mut alice, &mut bob],
         &mut logs,
         Duration::from_secs(2),
-        |_, cls, _| cls.iter().all(|c| c.status() == ConnectionStatus::Connected),
+        |_, cls, _| cls
+            .iter()
+            .all(|c| c.status() == ConnectionStatus::Connected),
     ));
     let alice_id = alice.local_player_id().unwrap();
     let bob_id = bob.local_player_id().unwrap();
@@ -3758,7 +3923,8 @@ end)
         &mut [&mut alice, &mut bob],
         &mut logs,
         Duration::from_secs(2),
-        |srv, _, _| srv.state_bags().get(BagTarget::Global, "blocked_entity") == Some(&BagValue::Bool(true)),
+        |srv, _, _| srv.state_bags().get(BagTarget::Global, "blocked_entity")
+            == Some(&BagValue::Bool(true)),
     ));
     assert_eq!(
         server.entity_authority().len(),
@@ -3816,7 +3982,10 @@ end)
         }
         thread::sleep(Duration::from_millis(5));
     }
-    assert!(saw_canceled_ack, "canceled OnWeaponDamage must emit rejected DamageAck");
+    assert!(
+        saw_canceled_ack,
+        "canceled OnWeaponDamage must emit rejected DamageAck"
+    );
     assert_eq!(
         server.state_bags().get(BagTarget::Global, "blocked_damage"),
         Some(&BagValue::Bool(true))
@@ -3851,7 +4020,12 @@ end)
 
     // 3. OnSuspiciousAction: spoofed Global State Bag write fires hook with category + strikes!
     alice
-        .set_state_bag(BagTarget::Global, "admin:hijack", BagValue::Bool(true), true)
+        .set_state_bag(
+            BagTarget::Global,
+            "admin:hijack",
+            BagValue::Bool(true),
+            true,
+        )
         .unwrap();
     assert!(pump_until(
         &mut server,
@@ -3876,10 +4050,7 @@ end)
 
 #[test]
 fn player_connecting_deferrals_queue_allow_reject_and_timeout() {
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "larp_deferrals_test_{}",
-        std::process::id()
-    ));
+    let tmp_dir = std::env::temp_dir().join(format!("larp_deferrals_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp_dir);
     let res_dir = tmp_dir.join("resources");
     let q_dir = res_dir.join("queue_mod");
@@ -3991,11 +4162,11 @@ end)
 
 #[test]
 fn ssrf_safe_webhook_api_blocks_private_ips_and_enforces_allowlist_and_rate_limit() {
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
     use americasm_server::{
         MAX_WEBHOOK_BODY_BYTES, is_forbidden_webhook_ip, parse_and_validate_webhook_url,
         resolve_and_validate_ssrf_with, validate_webhook_request_parts,
     };
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
     // 1. Post-DNS SSRF IP range checks cover EVERY required private/loopback/link-local/metadata/ULA range!
     let forbidden_ips: Vec<IpAddr> = vec![
@@ -4027,15 +4198,29 @@ fn ssrf_safe_webhook_api_blocks_private_ips_and_enforces_allowlist_and_rate_limi
 
     // 2. Allowlist & URL validation (default empty = disabled; bare `*` rejected; mixed DNS rejected!).
     assert!(parse_and_validate_webhook_url("https://hooks.example.com/a", &[]).is_err());
-    assert!(parse_and_validate_webhook_url("https://hooks.example.com/a", &["*".to_owned()]).is_err());
-    let allow = vec!["hooks.example.com".to_owned(), "*.alerts.example.org".to_owned()];
+    assert!(
+        parse_and_validate_webhook_url("https://hooks.example.com/a", &["*".to_owned()]).is_err()
+    );
+    let allow = vec![
+        "hooks.example.com".to_owned(),
+        "*.alerts.example.org".to_owned(),
+    ];
     assert!(parse_and_validate_webhook_url("http://127.0.0.1/admin", &allow).is_err());
-    assert!(parse_and_validate_webhook_url("http://169.254.169.254/latest/meta-data", &["169.254.169.254".to_owned()]).is_err());
+    assert!(
+        parse_and_validate_webhook_url(
+            "http://169.254.169.254/latest/meta-data",
+            &["169.254.169.254".to_owned()]
+        )
+        .is_err()
+    );
     assert!(parse_and_validate_webhook_url("file:///etc/passwd", &allow).is_err());
-    assert!(parse_and_validate_webhook_url("https://user:pass@hooks.example.com/a", &allow).is_err());
+    assert!(
+        parse_and_validate_webhook_url("https://user:pass@hooks.example.com/a", &allow).is_err()
+    );
     assert!(parse_and_validate_webhook_url("https://evil.com/a", &allow).is_err());
 
-    let parsed = parse_and_validate_webhook_url("https://sub.alerts.example.org/hook", &allow).unwrap();
+    let parsed =
+        parse_and_validate_webhook_url("https://sub.alerts.example.org/hook", &allow).unwrap();
     // DNS rebind / split-horizon answer containing ANY private IP MUST be rejected!
     assert!(
         resolve_and_validate_ssrf_with(&parsed, |_, port| Ok(vec![
@@ -4045,14 +4230,17 @@ fn ssrf_safe_webhook_api_blocks_private_ips_and_enforces_allowlist_and_rate_limi
         .is_err()
     );
     assert!(
-        resolve_and_validate_ssrf_with(&parsed, |_, port| Ok(vec![
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)), port),
-        ]))
+        resolve_and_validate_ssrf_with(&parsed, |_, port| Ok(vec![SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+            port
+        ),]))
         .is_err()
     );
     assert!(
-        resolve_and_validate_ssrf_with(&parsed, |_, port| Ok(vec![SocketAddr::new(public_v4, port)]))
-            .is_ok()
+        resolve_and_validate_ssrf_with(&parsed, |_, port| Ok(vec![SocketAddr::new(
+            public_v4, port
+        )]))
+        .is_ok()
     );
 
     // 3. Body size cap (16 KiB) & CRLF/Host header injection rejected.
@@ -4076,10 +4264,8 @@ fn ssrf_safe_webhook_api_blocks_private_ips_and_enforces_allowlist_and_rate_limi
     );
 
     // 4. End-to-end Lua `PerformHttpRequest` on live Server (allowlist + SSRF block + rate limit).
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "larp_webhook_lua_test_{}",
-        std::process::id()
-    ));
+    let tmp_dir =
+        std::env::temp_dir().join(format!("larp_webhook_lua_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp_dir);
     let res_dir = tmp_dir.join("resources");
     let wh_dir = res_dir.join("wh_mod");
@@ -4128,11 +4314,28 @@ end)
     let mut server = Server::bind(cfg).unwrap();
     server.step(Instant::now());
 
-    assert_eq!(server.state_bags().get(BagTarget::Global, "wh_ssrf_ok"), Some(&BagValue::Bool(false)));
-    assert_eq!(server.state_bags().get(BagTarget::Global, "wh_unlisted_ok"), Some(&BagValue::Bool(false)));
-    assert_eq!(server.state_bags().get(BagTarget::Global, "wh_big_ok"), Some(&BagValue::Bool(false)));
-    assert_eq!(server.state_bags().get(BagTarget::Global, "wh_accepted"), Some(&BagValue::Int(5)));
-    assert_eq!(server.state_bags().get(BagTarget::Global, "wh_rate_limited"), Some(&BagValue::Bool(true)));
+    assert_eq!(
+        server.state_bags().get(BagTarget::Global, "wh_ssrf_ok"),
+        Some(&BagValue::Bool(false))
+    );
+    assert_eq!(
+        server.state_bags().get(BagTarget::Global, "wh_unlisted_ok"),
+        Some(&BagValue::Bool(false))
+    );
+    assert_eq!(
+        server.state_bags().get(BagTarget::Global, "wh_big_ok"),
+        Some(&BagValue::Bool(false))
+    );
+    assert_eq!(
+        server.state_bags().get(BagTarget::Global, "wh_accepted"),
+        Some(&BagValue::Int(5))
+    );
+    assert_eq!(
+        server
+            .state_bags()
+            .get(BagTarget::Global, "wh_rate_limited"),
+        Some(&BagValue::Bool(true))
+    );
 
     server.shutdown();
     let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -4140,10 +4343,8 @@ end)
 
 #[test]
 fn lua_native_economy_api_persists_cash_bank_and_custom_accounts_in_sqlite_wal() {
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "larp_lua_econ_wal_test_{}",
-        std::process::id()
-    ));
+    let tmp_dir =
+        std::env::temp_dir().join(format!("larp_lua_econ_wal_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp_dir);
     let db_path = tmp_dir.join("economy_wal.db");
     let res_dir = tmp_dir.join("resources");
@@ -4205,14 +4406,17 @@ end)
         &mut [&mut alice, &mut bob],
         &mut logs,
         Duration::from_secs(2),
-        |_, cls, _| cls.iter().all(|c| c.status() == ConnectionStatus::Connected),
+        |_, cls, _| cls
+            .iter()
+            .all(|c| c.status() == ConnectionStatus::Connected),
     ));
     let bob_id = bob.local_player_id().unwrap();
 
-    let payload = americasm_scripting::encode_script_args(&[americasm_scripting::ScriptValue::Int(i64::from(
-        bob_id.raw(),
-    ))])
-    .unwrap();
+    let payload =
+        americasm_scripting::encode_script_args(&[americasm_scripting::ScriptValue::Int(
+            i64::from(bob_id.raw()),
+        )])
+        .unwrap();
     alice
         .send_net_event_to(EventTarget::Server, "econ:test_ops", &payload)
         .unwrap();
@@ -4221,7 +4425,8 @@ end)
         &mut [&mut alice, &mut bob],
         &mut logs,
         Duration::from_secs(2),
-        |srv, _, _| srv.state_bags().get(BagTarget::Global, "lua_econ_ok") == Some(&BagValue::Bool(true)),
+        |srv, _, _| srv.state_bags().get(BagTarget::Global, "lua_econ_ok")
+            == Some(&BagValue::Bool(true)),
     ));
 
     server.flush_db().expect("SQLite WAL flush");
@@ -4257,10 +4462,8 @@ fn whitelist_end_to_end_enforcement_console_admin_api_sqlite_wal_and_tofu_reason
     use americasm_proto::KnownServersStore;
     use americasm_server::ServerCommand;
 
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "larp_whitelist_e2e_test_{}",
-        std::process::id()
-    ));
+    let tmp_dir =
+        std::env::temp_dir().join(format!("larp_whitelist_e2e_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp_dir);
     std::fs::create_dir_all(&tmp_dir).unwrap();
     let db_path = tmp_dir.join("whitelist_v3.db");
@@ -4306,10 +4509,12 @@ fn whitelist_end_to_end_enforcement_console_admin_api_sqlite_wal_and_tofu_reason
         Duration::from_secs(2),
         |_, cls, lg| {
             cls[0].status() == ConnectionStatus::Disconnected
-                && lg[0].iter().any(|e| matches!(
-                    e,
-                    ClientEvent::Disconnected { reason } if reason == expected_msg
-                ))
+                && lg[0].iter().any(|e| {
+                    matches!(
+                        e,
+                        ClientEvent::Disconnected { reason } if reason == expected_msg
+                    )
+                })
         },
     ));
     assert_eq!(alice.last_disconnect_reason(), Some(expected_msg));
@@ -4340,14 +4545,9 @@ fn whitelist_end_to_end_enforcement_console_admin_api_sqlite_wal_and_tofu_reason
     let bob_cta = "cta:0123456789abcdef0123456789abcdef";
     let alice_cta_clone = alice_cta.clone();
     let api_handle = thread::spawn(move || {
-        let (st_get, body_get) = admin_http_request(
-            admin_addr,
-            "GET",
-            "/v1/whitelist",
-            Some(admin_token),
-            None,
-        )
-        .unwrap();
+        let (st_get, body_get) =
+            admin_http_request(admin_addr, "GET", "/v1/whitelist", Some(admin_token), None)
+                .unwrap();
         assert_eq!(st_get, 200, "body={body_get}");
         assert!(body_get.contains(r#""whitelist_only":true"#));
         assert!(body_get.contains(&alice_cta_clone));
@@ -4371,7 +4571,9 @@ fn whitelist_end_to_end_enforcement_console_admin_api_sqlite_wal_and_tofu_reason
         let _ = alice.poll();
         thread::sleep(Duration::from_millis(5));
     }
-    api_handle.join().expect("admin HTTP whitelist thread panicked");
+    api_handle
+        .join()
+        .expect("admin HTTP whitelist thread panicked");
     assert!(!server.build_signed_heartbeat().whitelisted);
 
     // Re-enable whitelist via console `whitelist on`.
@@ -4450,7 +4652,9 @@ fn server_combat_fire_rate_dual_seat_collision_passenger_ac_and_driver_handoff()
         &mut [&mut alice, &mut bob, &mut charlie],
         &mut logs,
         Duration::from_secs(2),
-        |_, cls, _| cls.iter().all(|c| c.status() == ConnectionStatus::Connected),
+        |_, cls, _| cls
+            .iter()
+            .all(|c| c.status() == ConnectionStatus::Connected),
     ));
     let alice_id = alice.local_player_id().unwrap();
     let bob_id = bob.local_player_id().unwrap();
@@ -4523,7 +4727,10 @@ fn server_combat_fire_rate_dual_seat_collision_passenger_ac_and_driver_handoff()
             if let WorldSyncEvent::DamageAck(ack) = ev
                 && ack.shot_seq == 2
             {
-                assert!(!ack.accepted, "rapid-fire shot within 150 ms must be rejected");
+                assert!(
+                    !ack.accepted,
+                    "rapid-fire shot within 150 ms must be rejected"
+                );
                 assert_eq!(ack.damage, 0.0);
                 saw_shot2_rejected = true;
             }
@@ -4533,7 +4740,10 @@ fn server_combat_fire_rate_dual_seat_collision_passenger_ac_and_driver_handoff()
                 && ack.shot_seq == 1
             {
                 assert!(ack.accepted);
-                assert_eq!(ack.damage, 25.0, "foot shot must be downgraded to body damage");
+                assert_eq!(
+                    ack.damage, 25.0,
+                    "foot shot must be downgraded to body damage"
+                );
                 assert_eq!(ack.remaining_health, 75.0);
                 saw_shot1 = true;
             }
@@ -4700,7 +4910,10 @@ fn server_combat_fire_rate_dual_seat_collision_passenger_ac_and_driver_handoff()
         &mut [&mut alice, &mut bob, &mut charlie],
         &mut logs,
         Duration::from_secs(2),
-        |srv, _, _| srv.entity_authority().seat_occupant(veh_net_id, 0).is_none(),
+        |srv, _, _| srv
+            .entity_authority()
+            .seat_occupant(veh_net_id, 0)
+            .is_none(),
     ));
 
     let _ = alice.drain_world_events();
@@ -4731,9 +4944,15 @@ fn server_combat_fire_rate_dual_seat_collision_passenger_ac_and_driver_handoff()
         }
         thread::sleep(Duration::from_millis(5));
     }
-    assert!(saw_handoff, "driver seat change must emit OwnershipTransfer(driver_seat_handoff)");
+    assert!(
+        saw_handoff,
+        "driver seat change must emit OwnershipTransfer(driver_seat_handoff)"
+    );
     assert_eq!(server.entity_authority().owner_of(veh_net_id), Some(bob_id));
-    assert_eq!(server.entity_authority().seat_occupant(veh_net_id, 0), Some(bob_id));
+    assert_eq!(
+        server.entity_authority().seat_occupant(veh_net_id, 0),
+        Some(bob_id)
+    );
     assert_eq!(server.entity_authority().seat_occupant(veh_net_id, 1), None);
 
     alice.disconnect("done");
@@ -4744,10 +4963,7 @@ fn server_combat_fire_rate_dual_seat_collision_passenger_ac_and_driver_handoff()
 
 #[test]
 fn wave_b_desync_kick_snapback_buckets_duplicate_reconnect_and_convars_e2e() {
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "larp_wave_b_e2e_{}",
-        std::process::id()
-    ));
+    let tmp_dir = std::env::temp_dir().join(format!("larp_wave_b_e2e_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp_dir);
     let res_dir = tmp_dir.join("resources");
     let mod_dir = res_dir.join("wave_b_mod");
@@ -4789,8 +5005,14 @@ end)
     let addr = server.local_addr().to_string();
     server.step(Instant::now());
 
-    assert_eq!(server.get_convar("sv_secret_mode").as_deref(), Some("stealth"));
-    assert_eq!(server.get_convar("lua_private_cv").as_deref(), Some("server_only_val"));
+    assert_eq!(
+        server.get_convar("sv_secret_mode").as_deref(),
+        Some("stealth")
+    );
+    assert_eq!(
+        server.get_convar("lua_private_cv").as_deref(),
+        Some("server_only_val")
+    );
     assert_eq!(
         server.state_bags().get(BagTarget::Global, "cfg_secret"),
         Some(&BagValue::Str("stealth".to_owned()))
@@ -4800,11 +5022,15 @@ end)
         Some(&BagValue::Int(3))
     );
     assert_eq!(
-        server.state_bags().get(BagTarget::Global, "convar:sv_xp_mult"),
+        server
+            .state_bags()
+            .get(BagTarget::Global, "convar:sv_xp_mult"),
         Some(&BagValue::Str("3".to_owned()))
     );
     assert_eq!(
-        server.state_bags().get(BagTarget::Global, "convar:lua_pub_cv"),
+        server
+            .state_bags()
+            .get(BagTarget::Global, "convar:lua_pub_cv"),
         Some(&BagValue::Str("replicated_from_lua".to_owned()))
     );
     assert!(
@@ -4830,7 +5056,9 @@ end)
         &mut [&mut alice, &mut bob, &mut charlie],
         &mut logs,
         Duration::from_secs(2),
-        |_, cls, _| cls.iter().all(|c| c.status() == ConnectionStatus::Connected),
+        |_, cls, _| cls
+            .iter()
+            .all(|c| c.status() == ConnectionStatus::Connected),
     ));
     let alice_id = alice.local_player_id().unwrap();
     let bob_id = bob.local_player_id().unwrap();
@@ -4854,10 +5082,9 @@ end)
         |srv, _, _| srv.entity_authority().len() == 1,
     ));
     assert_eq!(
-        server.entity_authority().seat_occupant(
-            server.entity_authority().vehicles_slice()[0].net_id,
-            0
-        ),
+        server
+            .entity_authority()
+            .seat_occupant(server.entity_authority().vehicles_slice()[0].net_id, 0),
         Some(alice_id)
     );
 
@@ -4919,7 +5146,10 @@ end)
         thread::sleep(Duration::from_millis(5));
     }
     assert!(saw_bucket_reject, "cross-bucket shot MUST be rejected");
-    assert_eq!(server.lag_comp().health(bob_id), americasm_server::DEFAULT_MAX_HEALTH);
+    assert_eq!(
+        server.lag_comp().health(bob_id),
+        americasm_server::DEFAULT_MAX_HEALTH
+    );
 
     // Return Bob to bucket 0 -> Alice sees PlayerJoin again!
     logs[0].clear();
@@ -4929,7 +5159,9 @@ end)
         &mut [&mut alice, &mut bob, &mut charlie],
         &mut logs,
         Duration::from_secs(2),
-        |_, _, lg| lg[0].iter().any(|e| matches!(e, ClientEvent::PlayerJoined(p) if p.player_id == bob_id)),
+        |_, _, lg| lg[0]
+            .iter()
+            .any(|e| matches!(e, ClientEvent::PlayerJoined(p) if p.player_id == bob_id)),
     ));
 
     // 3. P0-14 ImpossibleSpeed snap-back grace: 3 in-flight packets over 1 RTT must NOT false-kick!
@@ -5011,7 +5243,9 @@ end)
         "kick() must migrate Charlie's vehicle ownership"
     );
     assert_eq!(
-        server.state_bags().get(BagTarget::Global, "last_dropped_reason"),
+        server
+            .state_bags()
+            .get(BagTarget::Global, "last_dropped_reason"),
         Some(&BagValue::Str("kicked_wave_b".to_owned())),
         "kick()/remove_client() must fire Lua playerDropped"
     );
@@ -5068,7 +5302,9 @@ fn sec_w2_anticheat_combat_unicast_deferral_and_case_admin_e2e() {
         &mut [&mut alice, &mut bob, &mut charlie],
         &mut logs,
         Duration::from_secs(2),
-        |_, cls, _| cls.iter().all(|c| c.status() == ConnectionStatus::Connected),
+        |_, cls, _| cls
+            .iter()
+            .all(|c| c.status() == ConnectionStatus::Connected),
     ));
     let alice_id = alice.local_player_id().unwrap();
     let charlie_id = charlie.local_player_id().unwrap();
@@ -5193,8 +5429,14 @@ fn sec_w2_anticheat_combat_unicast_deferral_and_case_admin_e2e() {
         }
         thread::sleep(Duration::from_millis(5));
     }
-    assert!(alice_got_reject, "shooter must receive unicast rejected DamageAck");
-    assert!(!charlie_leaked, "cross-bucket player must NEVER receive rejected DamageAck");
+    assert!(
+        alice_got_reject,
+        "shooter must receive unicast rejected DamageAck"
+    );
+    assert!(
+        !charlie_leaked,
+        "cross-bucket player must NEVER receive rejected DamageAck"
+    );
 
     // 4. SEC-10: Client StateBag quota enforcement on server (32 keys max; 33rd dropped, server bags unaffected).
     for i in 0..40 {

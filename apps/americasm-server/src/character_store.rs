@@ -773,10 +773,8 @@ mod tests {
 
     #[test]
     fn windows_consecutive_character_saves_succeed() {
-        let tmp = std::env::temp_dir().join(format!(
-            "larp_chars_save_twice_{}.json",
-            std::process::id()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("larp_chars_save_twice_{}.json", std::process::id()));
         let _ = fs::remove_file(&tmp);
         let mut store = CharacterStore::load_or_empty(&tmp);
         let cta = "cta:22223333444455556666777788889999";
@@ -790,7 +788,9 @@ mod tests {
         };
         assert!(store.create_character(cta, &req).accepted);
         store.save().expect("first save");
-        store.save().expect("second consecutive save over existing file must succeed on Windows");
+        store
+            .save()
+            .expect("second consecutive save over existing file must succeed on Windows");
 
         let reloaded = CharacterStore::load_or_empty(&tmp);
         assert!(reloaded.get(cta).is_some());

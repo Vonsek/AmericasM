@@ -46,7 +46,9 @@ impl TokenBucket {
     }
 
     pub fn allow(&mut self, cost: f64, now: Instant) -> bool {
-        let elapsed = now.saturating_duration_since(self.last_refill).as_secs_f64();
+        let elapsed = now
+            .saturating_duration_since(self.last_refill)
+            .as_secs_f64();
         if elapsed > 0.0 {
             self.tokens = (self.tokens + elapsed * self.refill_per_sec).min(self.capacity);
             self.last_refill = now;
@@ -209,12 +211,17 @@ fn decay_ip_strikes(entry: &mut IpEntry, now: Instant) {
 #[derive(Clone, Debug, PartialEq)]
 pub enum AnticheatViolation {
     NonFiniteFloat,
-    OutOfWorldBounds { pos: [f32; 3] },
+    OutOfWorldBounds {
+        pos: [f32; 3],
+    },
     SpoofedPlayerId {
         expected: PlayerId,
         reported: PlayerId,
     },
-    ImpossibleVelocity { speed_mps: f32, max_mps: f32 },
+    ImpossibleVelocity {
+        speed_mps: f32,
+        max_mps: f32,
+    },
     ImpossibleSpeed {
         speed_mps: f32,
         max_mps: f32,
@@ -616,7 +623,11 @@ mod tests {
             pos: pos_a,
             ..PlayerState::default()
         };
-        assert!(guard.validate_state_authoritative(PlayerId(1), &st_a, false, None, t0).is_ok());
+        assert!(
+            guard
+                .validate_state_authoritative(PlayerId(1), &st_a, false, None, t0)
+                .is_ok()
+        );
 
         // Trigger bounded snap-back to A (valid for 3 s).
         guard.set_snap_back_target(pos_a, t0 + Duration::from_secs(3));
@@ -667,7 +678,11 @@ mod tests {
             pos: [0.0, 0.0, 10.0],
             ..PlayerState::default()
         };
-        assert!(guard.validate_state_authoritative(PlayerId(1), &st0, false, None, t0).is_ok());
+        assert!(
+            guard
+                .validate_state_authoritative(PlayerId(1), &st0, false, None, t0)
+                .is_ok()
+        );
 
         // Client spoofs veh_model != 0 and seat_idx = 0 while server_in_veh = false, moving at 350 m/s
         // (above MAX_FOOT_SPEED_MPS=250 + 50, below MAX_VEHICLE_SPEED_MPS=450)!

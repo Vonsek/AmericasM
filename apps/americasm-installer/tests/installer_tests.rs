@@ -8,12 +8,12 @@ use std::thread;
 
 use americasm_installer::{
     ASI_FILENAME, ASI_SIDECAR_FILENAME, DATA_MP_SUBDIR, ENABLED_MARKER_FILENAME,
-    GITHUB_API_ALLOWED_HOSTS, GITHUB_ASSET_ALLOWED_HOSTS, INSTALL_RECEIPT_FILENAME,
-    InstallRequest, InstallerError, MODS_SUBDIR, SETUP_EXE_FILENAME, SIGNATURES_TOML_FILENAME,
-    SP_DATA_SUBDIR, StagedUpdatePayload, VERSION_FILENAME, apply_verified_staged_update,
-    check_update_from_url, cleanup_stale_old_files, compare_semver, hash_directory_tree_blake3,
-    inspect_install, install_verified, parse_github_release_json, read_installed_version,
-    uninstall, validate_allowed_https_url,
+    GITHUB_API_ALLOWED_HOSTS, GITHUB_ASSET_ALLOWED_HOSTS, INSTALL_RECEIPT_FILENAME, InstallRequest,
+    InstallerError, MODS_SUBDIR, SETUP_EXE_FILENAME, SIGNATURES_TOML_FILENAME, SP_DATA_SUBDIR,
+    StagedUpdatePayload, VERSION_FILENAME, apply_verified_staged_update, check_update_from_url,
+    cleanup_stale_old_files, compare_semver, hash_directory_tree_blake3, inspect_install,
+    install_verified, parse_github_release_json, read_installed_version, uninstall,
+    validate_allowed_https_url,
 };
 use americasm_proto::{
     PlayerIdentity, encode_ed25519_pubkey_hex, sign_asi_bytes, verify_asi_file_with_sidecar,
@@ -36,8 +36,16 @@ fn fresh_temp_dir(label: &str) -> PathBuf {
 fn seed_sp_data_dir(target: &Path) -> String {
     let sp_data = target.join(SP_DATA_SUBDIR);
     fs::create_dir_all(sp_data.join("saves")).unwrap();
-    fs::write(sp_data.join("campaign.bin"), b"SINGLEPLAYER-CAMPAIGN-DATA-0123456789").unwrap();
-    fs::write(sp_data.join("saves").join("slot1.sav"), b"SP-SAVE-SLOT-1-DO-NOT-TOUCH").unwrap();
+    fs::write(
+        sp_data.join("campaign.bin"),
+        b"SINGLEPLAYER-CAMPAIGN-DATA-0123456789",
+    )
+    .unwrap();
+    fs::write(
+        sp_data.join("saves").join("slot1.sav"),
+        b"SP-SAVE-SLOT-1-DO-NOT-TOUCH",
+    )
+    .unwrap();
     hash_directory_tree_blake3(&sp_data).expect("hash sp data")
 }
 
@@ -54,7 +62,11 @@ fn valid_verified_install_preserves_sp_data_blake3_and_clean_uninstall() {
 
     // Also add an unrelated user mod in mods/ to prove uninstall preserves other mods.
     fs::create_dir_all(target.join(MODS_SUBDIR)).unwrap();
-    fs::write(target.join(MODS_SUBDIR).join("user_camera.asi"), b"USER-MOD").unwrap();
+    fs::write(
+        target.join(MODS_SUBDIR).join("user_camera.asi"),
+        b"USER-MOD",
+    )
+    .unwrap();
 
     // Sign a mock release binary with Ed25519 + BLAKE3.
     let signer = PlayerIdentity::generate().unwrap();
@@ -116,7 +128,10 @@ fn valid_verified_install_preserves_sp_data_blake3_and_clean_uninstall() {
     assert!(report.removed_sig);
     assert!(report.removed_marker);
     assert!(report.removed_data_mp);
-    assert!(!report.removed_empty_mods_dir, "mods/ still holds user_camera.asi");
+    assert!(
+        !report.removed_empty_mods_dir,
+        "mods/ still holds user_camera.asi"
+    );
     assert!(!target.join(MODS_SUBDIR).join(ASI_FILENAME).exists());
     assert!(!target.join(ENABLED_MARKER_FILENAME).exists());
     assert!(!target.join(DATA_MP_SUBDIR).exists());
@@ -250,9 +265,15 @@ fn check_update_from_http_manifest_enforces_pubkey_and_semver() {
     srv.join().unwrap();
 
     // Semver ordering sanity checks
-    assert_eq!(compare_semver("1.0.0", "0.9.9"), std::cmp::Ordering::Greater);
+    assert_eq!(
+        compare_semver("1.0.0", "0.9.9"),
+        std::cmp::Ordering::Greater
+    );
     assert_eq!(compare_semver("v0.2.0", "0.2.0"), std::cmp::Ordering::Equal);
-    assert_eq!(compare_semver("0.2.0-rc1", "0.2.0"), std::cmp::Ordering::Less);
+    assert_eq!(
+        compare_semver("0.2.0-rc1", "0.2.0"),
+        std::cmp::Ordering::Less
+    );
 }
 
 #[test]
@@ -297,7 +318,9 @@ fn cli_binary_install_status_and_uninstall_end_to_end() {
         "install failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(String::from_utf8_lossy(&out.stdout).contains("AmericasM 0.4.0 installed and verified!"));
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("AmericasM 0.4.0 installed and verified!")
+    );
 
     // Status via CLI
     let st = Command::new(exe)
@@ -360,8 +383,12 @@ fn sec18_update_manifest_forged_signature_crlf_and_file_url_rejected() {
         );
         let _ = stream.write_all(resp.as_bytes());
     });
-    let err = check_update_from_url(&format!("http://{addr}/latest.json"), "0.2.0", Some(&pubkey_hex))
-        .unwrap_err();
+    let err = check_update_from_url(
+        &format!("http://{addr}/latest.json"),
+        "0.2.0",
+        Some(&pubkey_hex),
+    )
+    .unwrap_err();
     srv.join().unwrap();
     assert!(
         matches!(err, InstallerError::SignatureVerification(_)),
@@ -370,7 +397,11 @@ fn sec18_update_manifest_forged_signature_crlf_and_file_url_rejected() {
 
     // 2. Host CRLF injection and file:// scheme MUST be rejected!
     assert!(matches!(
-        check_update_from_url("http://127.0.0.1:80\r\nX-Inject: 1/latest.json", "0.2.0", None),
+        check_update_from_url(
+            "http://127.0.0.1:80\r\nX-Inject: 1/latest.json",
+            "0.2.0",
+            None
+        ),
         Err(InstallerError::Manifest(_))
     ));
     assert!(matches!(
@@ -386,8 +417,12 @@ fn sec18_update_manifest_forged_signature_crlf_and_file_url_rejected() {
         sig.version, sig.filename, sig.blake3_hex, sig.signer_pubkey_hex, sig.signature_hex
     );
     fs::write(&local_manifest, &valid_json).unwrap();
-    let res = americasm_installer::check_update_from_local_file(&local_manifest, "0.2.0", Some(&pubkey_hex))
-        .expect("signed local manifest verifies");
+    let res = americasm_installer::check_update_from_local_file(
+        &local_manifest,
+        "0.2.0",
+        Some(&pubkey_hex),
+    )
+    .expect("signed local manifest verifies");
     assert!(res.update_available);
     assert_eq!(res.latest_version, "0.3.1");
 
@@ -399,7 +434,10 @@ fn auto_updater_semver_https_allowlist_and_github_release_json_parser() {
     // 1. SemVer ordering (`1.0.0 < 1.0.1 < 1.1.0`, leading `v`, prereleases).
     assert_eq!(compare_semver("1.0.0", "1.0.1"), std::cmp::Ordering::Less);
     assert_eq!(compare_semver("1.0.1", "1.1.0"), std::cmp::Ordering::Less);
-    assert_eq!(compare_semver("v1.1.0", "1.0.1"), std::cmp::Ordering::Greater);
+    assert_eq!(
+        compare_semver("v1.1.0", "1.0.1"),
+        std::cmp::Ordering::Greater
+    );
     assert_eq!(compare_semver("v1.1.0", "1.1.0"), std::cmp::Ordering::Equal);
 
     // 2. Strict HTTPS download host allowlist accepts GitHub HTTPS hosts ONLY.
@@ -553,7 +591,10 @@ fn auto_updater_ed25519_tamper_rejection_atomic_upgrade_and_sp_isolation() {
     .unwrap_err();
     assert!(matches!(err, InstallerError::SignatureVerification(_)));
     assert_eq!(read_installed_version(&target), "1.0.0");
-    assert_eq!(fs::read(target.join(MODS_SUBDIR).join(ASI_FILENAME)).unwrap(), v1_bytes);
+    assert_eq!(
+        fs::read(target.join(MODS_SUBDIR).join(ASI_FILENAME)).unwrap(),
+        v1_bytes
+    );
 
     // 2b. Tampered signatures.toml signed by rogue key -> rejected BEFORE touching ASI!
     let rogue_toml_sig = sign_asi_bytes(v2_toml, SIGNATURES_TOML_FILENAME, "1.1.0", &rogue)
@@ -574,7 +615,10 @@ fn auto_updater_ed25519_tamper_rejection_atomic_upgrade_and_sp_isolation() {
     .unwrap_err();
     assert!(matches!(err, InstallerError::SignatureVerification(_)));
     assert_eq!(read_installed_version(&target), "1.0.0");
-    assert_eq!(fs::read(target.join(MODS_SUBDIR).join(ASI_FILENAME)).unwrap(), v1_bytes);
+    assert_eq!(
+        fs::read(target.join(MODS_SUBDIR).join(ASI_FILENAME)).unwrap(),
+        v1_bytes
+    );
     assert!(!target.join(SIGNATURES_TOML_FILENAME).exists());
 
     // 3. Valid signed v1.1.0 upgrade swaps all 3 artifacts cleanly and updates americasm_version.txt!
@@ -597,10 +641,21 @@ fn auto_updater_ed25519_tamper_rejection_atomic_upgrade_and_sp_isolation() {
     assert!(report.updated_signatures_toml);
     assert!(report.updated_setup_exe);
     assert_eq!(read_installed_version(&target), "1.1.0");
-    assert_eq!(fs::read(target.join(MODS_SUBDIR).join(ASI_FILENAME)).unwrap(), v2_asi);
-    assert_eq!(fs::read(target.join(SIGNATURES_TOML_FILENAME)).unwrap(), v2_toml);
+    assert_eq!(
+        fs::read(target.join(MODS_SUBDIR).join(ASI_FILENAME)).unwrap(),
+        v2_asi
+    );
+    assert_eq!(
+        fs::read(target.join(SIGNATURES_TOML_FILENAME)).unwrap(),
+        v2_toml
+    );
     assert_eq!(fs::read(target.join(SETUP_EXE_FILENAME)).unwrap(), v2_exe);
-    assert_eq!(fs::read_to_string(target.join(VERSION_FILENAME)).unwrap().trim(), "1.1.0");
+    assert_eq!(
+        fs::read_to_string(target.join(VERSION_FILENAME))
+            .unwrap()
+            .trim(),
+        "1.1.0"
+    );
 
     // Singleplayer `data/` remains 100% untouched!
     let sp_hash_after = hash_directory_tree_blake3(&target.join(SP_DATA_SUBDIR)).unwrap();

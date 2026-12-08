@@ -8,8 +8,8 @@ use std::fs;
 use std::io;
 use std::path::PathBuf;
 
-use clap::Parser;
 use americasm_scripting::{ApiDocEntry, BUILTIN_API_DOCS};
+use clap::Parser;
 
 #[derive(Debug, Parser)]
 #[command(

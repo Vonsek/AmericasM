@@ -903,17 +903,17 @@ mod tests {
 
     #[test]
     fn windows_consecutive_saves_and_custom_accounts_json_roundtrip() {
-        let tmp = std::env::temp_dir().join(format!(
-            "larp_econ_save_twice_{}.json",
-            std::process::id()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("larp_econ_save_twice_{}.json", std::process::id()));
         let _ = fs::remove_file(&tmp);
         let mut store = EconomyStore::load_or_empty(&tmp);
         let cta = "cta:11112222333344445555666677778888";
         assert_eq!(store.set_money(cta, "crypto", 777), Ok(777));
         store.save().expect("first economy.json save must succeed");
         assert_eq!(store.add_money(cta, "crypto", 223), Ok(1_000));
-        store.save().expect("second consecutive save over existing file must succeed on Windows");
+        store
+            .save()
+            .expect("second consecutive save over existing file must succeed on Windows");
 
         let reloaded = EconomyStore::load_or_empty(&tmp);
         assert_eq!(reloaded.get_money(cta, "crypto"), Ok(1_000));

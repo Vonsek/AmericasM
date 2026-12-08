@@ -456,7 +456,10 @@ mod tests {
                 radio_freq: 0,
                 data: vec![0xFC, 0x00, 0x01],
             };
-            engine.ingest_rx_frames(std::iter::once(frame), base + Duration::from_millis(u64::from(i)));
+            engine.ingest_rx_frames(
+                std::iter::once(frame),
+                base + Duration::from_millis(u64::from(i)),
+            );
         }
         assert_eq!(engine.status().active_speakers, MAX_CONCURRENT_SPEAKERS);
     }

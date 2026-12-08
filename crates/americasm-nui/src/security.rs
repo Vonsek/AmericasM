@@ -20,8 +20,7 @@ pub const MAX_NUI_MESSAGE_BYTES: usize = 64 * 1024;
 pub const STRICT_NUI_CSP: &str = "default-src 'none'; script-src https://americasm-nui.local; style-src https://americasm-nui.local; img-src https://americasm-nui.local data:; font-src https://americasm-nui.local; connect-src https://americasm-nui.local; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; object-src 'none';";
 
 /// Hardened sandbox Content-Security-Policy injected on `.svg` NUI responses (forbids all scripts/styles).
-pub const STRICT_SVG_NUI_CSP: &str =
-    "default-src 'none'; sandbox; script-src 'none'; style-src 'none'; object-src 'none'; frame-ancestors 'none';";
+pub const STRICT_SVG_NUI_CSP: &str = "default-src 'none'; sandbox; script-src 'none'; style-src 'none'; object-src 'none'; frame-ancestors 'none';";
 
 /// `X-Content-Type-Options` header value injected on every virtual-host NUI response.
 pub const NUI_X_CONTENT_TYPE_OPTIONS: &str = "nosniff";
@@ -35,9 +34,7 @@ pub const NUI_REFERRER_POLICY: &str = "no-referrer";
 /// Returns `(resource_name, normalized_rel_path)`.
 pub fn validate_nui_url(url: &str) -> Result<(String, String), NuiError> {
     let trimmed = url.trim();
-    if trimmed.contains('\0')
-        || trimmed.contains('@')
-        || trimmed.chars().any(|c| (c as u32) < 0x20)
+    if trimmed.contains('\0') || trimmed.contains('@') || trimmed.chars().any(|c| (c as u32) < 0x20)
     {
         return Err(NuiError::ForbiddenUrl(url.to_owned()));
     }
@@ -46,7 +43,10 @@ pub fn validate_nui_url(url: &str) -> Result<(String, String), NuiError> {
     };
     let path_only = rest.split(['?', '#']).next().unwrap_or("");
     let lower = path_only.to_ascii_lowercase();
-    if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") || lower.contains("%00")
+    if lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+        || lower.contains("%00")
     {
         return Err(NuiError::ForbiddenUrl(url.to_owned()));
     }
@@ -100,7 +100,9 @@ pub fn validate_nui_json_payload(payload: &str) -> Result<(), NuiError> {
         });
     }
     if payload.contains('\0') {
-        return Err(NuiError::InvalidPayload("NUL byte in NUI message".to_owned()));
+        return Err(NuiError::InvalidPayload(
+            "NUL byte in NUI message".to_owned(),
+        ));
     }
     let trimmed = payload.trim();
     if !((trimmed.starts_with('{') && trimmed.ends_with('}'))

@@ -139,7 +139,11 @@ const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 pub fn fnv1a_path(normalized_path: &str) -> u64 {
     let mut hash: u64 = FNV_OFFSET_BASIS;
     for b in normalized_path.bytes() {
-        let lc = if b == b'\\' { b'/' } else { b.to_ascii_lowercase() };
+        let lc = if b == b'\\' {
+            b'/'
+        } else {
+            b.to_ascii_lowercase()
+        };
         hash ^= u64::from(lc);
         hash = hash.wrapping_mul(FNV_PRIME);
     }
@@ -207,7 +211,11 @@ fn paths_match_normalized(raw: &str, canonical_lower: &str) -> bool {
         return true;
     }
     for (&r, &c) in rb.iter().zip(cb.iter()) {
-        let rn = if r == b'\\' { b'/' } else { r.to_ascii_lowercase() };
+        let rn = if r == b'\\' {
+            b'/'
+        } else {
+            r.to_ascii_lowercase()
+        };
         if rn != c {
             return false;
         }

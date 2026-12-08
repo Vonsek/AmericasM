@@ -14,8 +14,8 @@ pub mod value;
 
 use std::sync::Arc;
 
-use americasm_resources::ResourceBundle;
 use americasm_proto::{BagTarget, BagValue, EventTarget, NetEntityId, PlayerId, ShopZone};
+use americasm_resources::ResourceBundle;
 use thiserror::Error;
 
 pub use convar::{
@@ -129,7 +129,9 @@ pub enum ScriptError {
     SandboxViolation(String),
     #[error("permission denied: {0}")]
     PermissionDenied(String),
-    #[error("script watchdog aborted runaway execution in '{resource}' ({elapsed_us} us > {budget_us} us)")]
+    #[error(
+        "script watchdog aborted runaway execution in '{resource}' ({elapsed_us} us > {budget_us} us)"
+    )]
     WatchdogTimeout {
         resource: String,
         elapsed_us: u64,
