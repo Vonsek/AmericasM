@@ -7093,6 +7093,7 @@ impl Server {
             return;
         }
 
+        let msg = Arc::new(msg);
         let socket = &self.socket;
         let client_count = self.clients.len();
         if client_count >= PARALLEL_FANOUT_THRESHOLD && self.worker_scratches.len() >= 2 {
@@ -7121,7 +7122,7 @@ impl Server {
                             if exclude == Some(client.player_id) {
                                 continue;
                             }
-                            let hdr = client.reliable.queue_reliable_header(msg_ref.clone(), now);
+                            let hdr = client.reliable.queue_reliable_header(Arc::clone(msg_ref), now);
                             patch_packet_header_in_place(&mut scratch.tx_buf, hdr);
                             send_tx_buf_encrypted(
                                 socket,
@@ -7155,7 +7156,9 @@ impl Server {
                 if exclude == Some(client.player_id) {
                     continue;
                 }
-                let hdr = client.reliable.queue_reliable_header(msg.clone(), now);
+                let hdr = client
+                    .reliable
+                    .queue_reliable_header(Arc::clone(&msg), now);
                 patch_packet_header_in_place(tx_buf, hdr);
                 send_tx_buf_encrypted(
                     socket,

@@ -9,6 +9,7 @@
 //! a 32-bit forward selective-ack bitmask (`ack_bits`).
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
@@ -50,7 +51,7 @@ pub const DEFAULT_RESEND_INTERVAL: Duration = Duration::from_millis(150);
 pub const MAX_RETRANSMITS_PER_TICK: usize = 16;
 
 struct PendingReliable {
-    msg: ReliableMsg,
+    msg: Arc<ReliableMsg>,
     approx_bytes: usize,
     first_sent: Instant,
     last_sent: Instant,
@@ -189,9 +190,10 @@ impl ReliableChannel {
     pub fn try_queue_reliable_header_on_lane(
         &mut self,
         lane: ReliableLane,
-        msg: ReliableMsg,
+        msg: impl Into<Arc<ReliableMsg>>,
         now: Instant,
     ) -> Result<PacketHeader, ReliableError> {
+        let msg: Arc<ReliableMsg> = msg.into();
         let total_bytes = self.in_flight_bytes();
         let approx_bytes = estimate_reliable_msg_bytes(&msg);
         let state = &mut self.lanes[lane.as_index()];
@@ -274,7 +276,7 @@ impl ReliableChannel {
     pub fn queue_reliable_header_on_lane(
         &mut self,
         lane: ReliableLane,
-        msg: ReliableMsg,
+        msg: impl Into<Arc<ReliableMsg>>,
         now: Instant,
     ) -> PacketHeader {
         match self.try_queue_reliable_header_on_lane(lane, msg, now) {
@@ -297,7 +299,12 @@ impl ReliableChannel {
     }
 
     /// Queues an outgoing reliable message on its canonical [`ReliableLane`] and returns only its [`PacketHeader`].
-    pub fn queue_reliable_header(&mut self, msg: ReliableMsg, now: Instant) -> PacketHeader {
+    pub fn queue_reliable_header(
+        &mut self,
+        msg: impl Into<Arc<ReliableMsg>>,
+        now: Instant,
+    ) -> PacketHeader {
+        let msg: Arc<ReliableMsg> = msg.into();
         let lane = ReliableLane::for_message(&msg);
         self.queue_reliable_header_on_lane(lane, msg, now)
     }
@@ -520,7 +527,7 @@ impl ReliableChannel {
                             ack,
                             ack_bits,
                         },
-                        payload: PacketPayload::Reliable(entry.msg.clone()),
+                        payload: PacketPayload::Reliable(ReliableMsg::clone(&entry.msg)),
                     });
                 }
             }
@@ -629,6 +636,22 @@ fn estimate_reliable_msg_bytes(msg: &ReliableMsg) -> usize {
 mod tests {
     use super::*;
     use crate::types::EventTarget;
+
+    #[test]
+    fn shared_arc_msg_queued_on_two_channels_resends_equal_payload() {
+        let now = Instant::now();
+        let msg = ReliableMsg::StateBagBatch(Vec::new());
+        let shared = Arc::new(msg.clone());
+        let mut a = ReliableChannel::new();
+        let mut b = ReliableChannel::new();
+        a.queue_reliable_header(Arc::clone(&shared), now);
+        b.queue_reliable_header(Arc::clone(&shared), now);
+        assert_eq!(Arc::strong_count(&shared), 3);
+        let later = now + Duration::from_secs(60);
+        let resent = a.collect_resends(later, Duration::from_millis(50));
+        assert_eq!(resent.len(), 1);
+        assert!(matches!(&resent[0].payload, PacketPayload::Reliable(m) if *m == msg));
+    }
 
     #[test]
     fn try_queue_rejects_beyond_max_in_flight_and_byte_cap() {
