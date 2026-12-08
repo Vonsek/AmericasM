@@ -16,7 +16,7 @@ use americasm_hook::{EntryDetour, HookRegs};
 
 use crate::host_abi::is_host_ui_active;
 use crate::overlay_input::{
-    InputTracker, ensure_wndproc_hooked, process_window_message, read_clipboard_text,
+    InputTracker, ensure_wndproc_hooked, process_window_message_scaled, read_clipboard_text,
     sync_cursor_visibility, uninstall_wndproc_hook,
 };
 use crate::overlay_ui::{
@@ -133,25 +133,33 @@ pub fn drain_pending_commands() -> Vec<OverlayCommand> {
 }
 
 /// Invoked from [`crate::overlay_input`]'s Win32 `WndProc` hook. Returns `true` if consumed.
-pub fn handle_live_wndproc_message(msg: u32, wparam: usize, lparam: isize) -> bool {
+pub fn handle_live_wndproc_message(
+    msg: u32,
+    wparam: usize,
+    lparam: isize,
+    client_size: Option<(i32, i32)>,
+) -> bool {
     if !is_overlay_active() || is_host_ui_active() || crate::runtime::is_detaching() {
         return false;
     }
     let Ok(mut st) = overlay_state_lock().try_lock() else {
         return false;
     };
+    let canvas_size = (st.canvas.width, st.canvas.height);
     let SharedOverlayState {
         ui,
         input,
         pending_commands,
         ..
     } = &mut *st;
-    let res = process_window_message(
+    let res = process_window_message_scaled(
         ui,
         input,
         msg,
         wparam,
         lparam,
+        client_size,
+        canvas_size,
         Instant::now(),
         read_clipboard_text,
     );

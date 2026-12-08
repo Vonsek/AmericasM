@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use americasm_browser::{
     BrowserError, LanScanner, ServerBrowserStore, ServerFilter, fetch_masterlist_servers,
-    filter_listings, ping_server_udp, validate_direct_connect,
+    filter_listings, parse_masterlist_base_url, ping_server_udp, validate_direct_connect,
 };
 use americasm_proto::{
     Lmp2Frame, ServerListing, ServerProfile, encode_discover_response, encode_server_listings_json,
@@ -243,4 +243,50 @@ fn sec29_masterlist_rejects_crlf_injection_lan_caps_at_128_and_toml_escapes_newl
     assert_eq!(reloaded.favorites()[0].endpoint, "198.51.100.55:30120");
 
     let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn masterlist_url_parser_accepts_https_and_http_and_rejects_invalid_schemes() {
+    let https_default = parse_masterlist_base_url("https://americasm.tech").unwrap();
+    assert!(https_default.https);
+    assert_eq!(https_default.host, "americasm.tech");
+    assert_eq!(https_default.port, 443);
+    assert_eq!(https_default.base_path, "");
+    assert_eq!(https_default.servers_path(), "/v1/servers");
+
+    let https_api = parse_masterlist_base_url("HTTPS://americasm.tech:8443/api/").unwrap();
+    assert!(https_api.https);
+    assert_eq!(https_api.host, "americasm.tech");
+    assert_eq!(https_api.port, 8443);
+    assert_eq!(https_api.servers_path(), "/api/v1/servers");
+
+    let http_local = parse_masterlist_base_url("http://127.0.0.1:30130").unwrap();
+    assert!(!http_local.https);
+    assert_eq!(http_local.host, "127.0.0.1");
+    assert_eq!(http_local.port, 30130);
+    assert_eq!(http_local.servers_path(), "/v1/servers");
+
+    let http_ipv6 = parse_masterlist_base_url("http://[::1]:30130").unwrap();
+    assert!(!http_ipv6.https);
+    assert_eq!(http_ipv6.host, "::1");
+    assert_eq!(http_ipv6.port, 30130);
+    assert_eq!(http_ipv6.host_port(), "[::1]:30130");
+
+    for bad in [
+        "",
+        "ftp://americasm.tech",
+        "https://user@americasm.tech",
+        "https://americasm.tech:0",
+        "https://americasm.tech?q=1",
+        "https://americasm.tech#frag",
+        "https://americasm.tech\r\nX-Inject: 1",
+    ] {
+        assert!(
+            matches!(
+                parse_masterlist_base_url(bad),
+                Err(BrowserError::InvalidMasterlistUrl(_))
+            ),
+            "expected InvalidMasterlistUrl for {bad:?}"
+        );
+    }
 }

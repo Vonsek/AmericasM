@@ -1,10 +1,10 @@
-//! Pure-Rust Server Browser client (`#![forbid(unsafe_code)]`):
-//! - Masterlist HTTP/JSON (`GET /v1/servers`)
+//! Server Browser client (`#![deny(unsafe_code)]`; WinHTTP TLS FFI isolated to `masterlist`):
+//! - Masterlist HTTPS (WinHTTP TLS on Windows) & HTTP/1.1 JSON (`GET /v1/servers`)
 //! - Non-blocking LAN UDP broadcast discovery (`CTA_LAN_PING` / LMP2 Discover)
 //! - Direct Connect `ip:port` validation & live UDP RTT ping
 //! - Persistent favorites & connection history (`data-mp\servers.toml`)
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 pub mod direct;
 pub mod lan;
@@ -18,7 +18,10 @@ use thiserror::Error;
 
 pub use direct::{DirectConnectTarget, ServerPingResult, ping_server_udp, validate_direct_connect};
 pub use lan::{CTA_LAN_PING_PORT, LanDiscoveryEntry, LanScanner, MAX_LAN_SERVERS};
-pub use masterlist::{MAX_MASTERLIST_RESPONSE_BYTES, fetch_masterlist_servers};
+pub use masterlist::{
+    MAX_MASTERLIST_RESPONSE_BYTES, MasterlistEndpoint, fetch_masterlist_servers,
+    parse_masterlist_base_url,
+};
 pub use store::{SavedServer, ServerBrowserStore};
 
 /// Errors produced by Server Browser operations.

@@ -1,6 +1,8 @@
 //! Standalone Design #2 Flat Steam Industrial Catalog RGBA8 software UI renderer (`overlay_ui`).
 //!
-//! Zero gradients, zero external font files, 100% flat Design #2 color tokens:
+//! Zero gradients, anti-aliased Win32 GDI DIB TTF typography (embedded `Outfit` on Startup Browser
+//! & Loading Screen, `Segoe UI` on In-World HUD, `Consolas` on `F8` console; 5x7 fallback only on
+//! non-Windows/headless), 100% flat Design #2 color tokens:
 //! - `#171A21` app canvas (100% opaque `alpha = 255` on Startup Browser & Loading Screen)
 //! - `#161C24` sidebar
 //! - `#1B222C` surface cards / headers
@@ -16,6 +18,28 @@ use std::time::{Duration, Instant};
 
 use americasm_browser::{LanScanner, ServerFilter, fetch_masterlist_servers, filter_listings};
 use americasm_proto::{ServerListing, VoiceRange, normalize_server_endpoint};
+
+/// Logical font family used by the standalone Design #2 overlay renderer.
+#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
+pub enum OverlayFont {
+    /// Embedded `Outfit` TrueType font (Startup Server Browser & Loading Screen).
+    Outfit,
+    /// Native Windows `Segoe UI` (In-World HUD).
+    SegoeUi,
+    /// Native Windows `Consolas` monospace (`F8` drop-down client console).
+    Consolas,
+}
+
+impl OverlayFont {
+    /// Returns the GDI family name selected via `CreateFontW`.
+    pub const fn family_name(self) -> &'static str {
+        match self {
+            Self::Outfit => "Outfit",
+            Self::SegoeUi => "Segoe UI",
+            Self::Consolas => "Consolas",
+        }
+    }
+}
 
 // ---- Design #2 Flat Steam Industrial Catalog Color Tokens (RGBA8, zero gradients) ----
 
@@ -70,10 +94,10 @@ pub enum BrowserTab {
 impl BrowserTab {
     pub const fn label(self) -> &'static str {
         match self {
-            Self::All => "ALL",
-            Self::Public => "PUBLIC",
-            Self::Whitelisted => "WHITELISTED",
-            Self::Favorites => "FAVORITES",
+            Self::All => "All",
+            Self::Public => "Public",
+            Self::Whitelisted => "Whitelisted",
+            Self::Favorites => "Favorites",
         }
     }
 }
@@ -242,10 +266,152 @@ impl OverlayCanvas {
     }
 
     pub fn draw_text(&mut self, x: i32, y: i32, text: &str, scale: i32, color: [u8; 4]) {
-        let s = scale.max(1);
+        let px_size = (scale.max(1) * 8).clamp(10, 64) as u16;
+        self.draw_text_styled(x, y, text, OverlayFont::Outfit, px_size, 500, color);
+    }
+
+    /// Draws anti-aliased mixed-case text using the requested [`OverlayFont`], pixel size, and weight.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_styled(
+        &mut self,
+        x: i32,
+        y: i32,
+        text: &str,
+        font: OverlayFont,
+        px_size: u16,
+        weight: u16,
+        color: [u8; 4],
+    ) {
+        let max_w = (self.width as i32).saturating_sub(x).max(0);
+        self.draw_text_clipped(x, y, max_w, text, font, px_size, weight, color);
+    }
+
+    /// Draws anti-aliased mixed-case text clipped horizontally to `max_w` pixels.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_clipped(
+        &mut self,
+        x: i32,
+        y: i32,
+        max_w: i32,
+        text: &str,
+        font: OverlayFont,
+        px_size: u16,
+        weight: u16,
+        color: [u8; 4],
+    ) {
+        if text.is_empty() || max_w <= 0 || color[3] == 0 {
+            return;
+        }
+        #[cfg(windows)]
+        {
+            if let Some(raster) = gdi_text::rasterize(font, px_size, weight, text) {
+                self.blit_alpha_mask(x, y, max_w, &raster, color);
+                return;
+            }
+        }
+        let _ = (font, weight);
+        self.draw_text_bitmap_fallback(x, y, max_w, text, px_size, color);
+    }
+
+    /// Measures `(width, height)` in pixels of `text` rendered with `(font, px_size, weight)`.
+    pub fn measure_text(text: &str, font: OverlayFont, px_size: u16, weight: u16) -> (i32, i32) {
+        if text.is_empty() {
+            return (0, i32::from(px_size.max(8)));
+        }
+        #[cfg(windows)]
+        {
+            if let Some(raster) = gdi_text::rasterize(font, px_size, weight, text) {
+                return (raster.width as i32, raster.height as i32);
+            }
+        }
+        let _ = (font, weight);
+        let s = (i32::from(px_size) / 8).max(1);
+        ((text.chars().count() as i32) * 6 * s, 7 * s)
+    }
+
+    #[cfg(windows)]
+    fn blit_alpha_mask(
+        &mut self,
+        x: i32,
+        y: i32,
+        max_w: i32,
+        raster: &gdi_text::RasterizedText,
+        color: [u8; 4],
+    ) {
+        let rw = raster.width as i32;
+        let rh = raster.height as i32;
+        let clip_right = (x.saturating_add(max_w)).min(self.width as i32);
+        let clip_bottom = self.height as i32;
+        let stride = self.width as usize * 4;
+        let ca = u32::from(color[3]);
+
+        for gy in 0..rh {
+            let dy = y.saturating_add(gy);
+            if dy < 0 || dy >= clip_bottom {
+                continue;
+            }
+            let row_off = (dy as usize) * stride;
+            let src_row = (gy as usize) * (raster.width as usize);
+            for gx in 0..rw {
+                let dx = x.saturating_add(gx);
+                if dx < 0 {
+                    continue;
+                }
+                if dx >= clip_right {
+                    break;
+                }
+                let cov = raster.alpha[src_row + (gx as usize)];
+                if cov == 0 {
+                    continue;
+                }
+                let src_a = (u32::from(cov) * ca + 127) / 255;
+                if src_a == 0 {
+                    continue;
+                }
+                let off = row_off + (dx as usize) * 4;
+                let dst = &mut self.pixels[off..off + 4];
+                if dst[3] == 255 {
+                    let inv = 255 - src_a;
+                    dst[0] =
+                        ((u32::from(color[0]) * src_a + u32::from(dst[0]) * inv + 127) / 255) as u8;
+                    dst[1] =
+                        ((u32::from(color[1]) * src_a + u32::from(dst[1]) * inv + 127) / 255) as u8;
+                    dst[2] =
+                        ((u32::from(color[2]) * src_a + u32::from(dst[2]) * inv + 127) / 255) as u8;
+                    dst[3] = 255;
+                } else {
+                    let inv = 255 - src_a;
+                    let dst_w = (u32::from(dst[3]) * inv + 127) / 255;
+                    let out_a = (src_a + dst_w).clamp(1, 255);
+                    dst[0] = ((u32::from(color[0]) * src_a + u32::from(dst[0]) * dst_w + out_a / 2)
+                        / out_a) as u8;
+                    dst[1] = ((u32::from(color[1]) * src_a + u32::from(dst[1]) * dst_w + out_a / 2)
+                        / out_a) as u8;
+                    dst[2] = ((u32::from(color[2]) * src_a + u32::from(dst[2]) * dst_w + out_a / 2)
+                        / out_a) as u8;
+                    dst[3] = out_a as u8;
+                }
+            }
+        }
+    }
+
+    fn draw_text_bitmap_fallback(
+        &mut self,
+        x: i32,
+        y: i32,
+        max_w: i32,
+        text: &str,
+        px_size: u16,
+        color: [u8; 4],
+    ) {
+        let s = (i32::from(px_size) / 8).max(1);
         let adv = 6 * s;
+        let limit = (x.saturating_add(max_w)).min(self.width as i32);
         let mut cx = x;
         for ch in text.chars() {
+            if cx >= limit {
+                break;
+            }
             let glyph = bitmap_glyph_5x7(ch);
             for (row, &bits) in glyph.iter().enumerate() {
                 for col in 0..5 {
@@ -255,9 +421,6 @@ impl OverlayCanvas {
                 }
             }
             cx = cx.saturating_add(adv);
-            if cx >= self.width as i32 {
-                break;
-            }
         }
     }
 }
@@ -985,11 +1148,14 @@ impl StandaloneOverlayUi {
         canvas.fill_rect(0, 0, w, panel_h, COL_CONSOLE_BG);
         canvas.fill_rect(0, 0, w, header_h, COL_CONSOLE_PROMPT_BG);
         canvas.fill_rect(0, header_h - 1, w, 1, COL_CONSOLE_BORDER);
-        canvas.draw_text(
+        canvas.draw_text_clipped(
             14,
-            7,
-            "AMERICASM CONSOLE [F8]  -  UP/DOWN HISTORY  |  WHEEL SCROLL  |  CTRL+V PASTE",
-            2,
+            6,
+            (w - 28).max(0),
+            "AmericasM Console [F8]  -  Up/Down History  |  Wheel Scroll  |  Ctrl+V Paste",
+            OverlayFont::Consolas,
+            14,
+            700,
             COL_ACCENT_BLUE,
         );
 
@@ -1009,7 +1175,16 @@ impl StandaloneOverlayUi {
             } else {
                 COL_TEXT_PRIMARY
             };
-            canvas.draw_text(14, log_area_y + (i as i32) * line_h, line, 2, color);
+            canvas.draw_text_clipped(
+                14,
+                log_area_y + (i as i32) * line_h,
+                (w - 28).max(0),
+                line,
+                OverlayFont::Consolas,
+                14,
+                400,
+                color,
+            );
         }
 
         // Bottom prompt bar (`#171A21`) + `#2E3A4B` 2px bottom border.
@@ -1018,7 +1193,16 @@ impl StandaloneOverlayUi {
         canvas.fill_rect(0, prompt_y, w, 1, COL_CONSOLE_BORDER);
         canvas.fill_rect(0, panel_h - 2, w, 2, COL_CONSOLE_BORDER);
         let prompt = format!("> {}_", self.console_input);
-        canvas.draw_text(14, prompt_y + 10, &prompt, 2, COL_TEXT_PRIMARY);
+        canvas.draw_text_clipped(
+            14,
+            prompt_y + 9,
+            (w - 28).max(0),
+            &prompt,
+            OverlayFont::Consolas,
+            14,
+            400,
+            COL_TEXT_PRIMARY,
+        );
     }
 
     fn render_startup_browser(&mut self, canvas: &mut OverlayCanvas) {
@@ -1033,10 +1217,19 @@ impl StandaloneOverlayUi {
         // Top bar (#1B222C) + 1px bottom border.
         canvas.fill_rect(0, 0, w, top_h, COL_BG_SURFACE);
         canvas.fill_rect(0, top_h - 1, w, 1, COL_BORDER);
-        canvas.draw_text(20, 18, "AMERICASM", 3, COL_TEXT_PRIMARY);
+        let (_, brand_h) = OverlayCanvas::measure_text("AmericasM", OverlayFont::Outfit, 24, 700);
+        canvas.draw_text_styled(
+            20,
+            (top_h - brand_h) / 2,
+            "AmericasM",
+            OverlayFont::Outfit,
+            24,
+            700,
+            COL_TEXT_PRIMARY,
+        );
 
-        // Top clickable tabs (`ALL` / `PUBLIC` / `WHITELISTED` / `FAVORITES`).
-        let mut tab_x = 220;
+        // Top clickable tabs (`All` / `Public` / `Whitelisted` / `Favorites`).
+        let mut tab_x = 188;
         for tab in [
             BrowserTab::All,
             BrowserTab::Public,
@@ -1044,7 +1237,8 @@ impl StandaloneOverlayUi {
             BrowserTab::Favorites,
         ] {
             let label = tab.label();
-            let tab_w = (label.len() as i32) * 12 + 28;
+            let (tw, th) = OverlayCanvas::measure_text(label, OverlayFont::Outfit, 16, 600);
+            let tab_w = (tw + 32).max(68);
             let rect = HitRect::new(tab_x, 10, tab_w, 36);
             let hovered = rect.contains(self.cursor_x, self.cursor_y);
             let bg = if self.tab == tab {
@@ -1058,7 +1252,15 @@ impl StandaloneOverlayUi {
             if self.tab == tab {
                 canvas.fill_rect(rect.x, rect.y + rect.h - 3, rect.w, 3, COL_ACCENT_BLUE);
             }
-            canvas.draw_text(rect.x + 14, rect.y + 11, label, 2, COL_TEXT_PRIMARY);
+            canvas.draw_text_styled(
+                rect.x + (rect.w - tw) / 2,
+                rect.y + (rect.h - th) / 2,
+                label,
+                OverlayFont::Outfit,
+                16,
+                600,
+                COL_TEXT_PRIMARY,
+            );
             self.hit_rects.push((rect, HitAction::SelectTab(tab)));
             tab_x += tab_w + 8;
         }
@@ -1085,11 +1287,14 @@ impl StandaloneOverlayUi {
             1,
             COL_BORDER,
         );
-        canvas.draw_text(
-            refresh_rect.x + 16,
-            refresh_rect.y + 11,
-            "REFRESH",
-            2,
+        let (ref_w, ref_h) = OverlayCanvas::measure_text("Refresh", OverlayFont::Outfit, 15, 600);
+        canvas.draw_text_styled(
+            refresh_rect.x + (refresh_rect.w - ref_w) / 2,
+            refresh_rect.y + (refresh_rect.h - ref_h) / 2,
+            "Refresh",
+            OverlayFont::Outfit,
+            15,
+            600,
             COL_TEXT_PRIMARY,
         );
         self.hit_rects.push((refresh_rect, HitAction::ClickRefresh));
@@ -1101,7 +1306,15 @@ impl StandaloneOverlayUi {
         // Sidebar: Direct Connect input + green Connect button.
         let pad = 16;
         let inner_w = sidebar_w - pad * 2;
-        canvas.draw_text(pad, top_h + 20, "DIRECT CONNECT", 2, COL_TEXT_MUTED);
+        canvas.draw_text_styled(
+            pad,
+            top_h + 18,
+            "Direct Connect",
+            OverlayFont::Outfit,
+            14,
+            600,
+            COL_TEXT_MUTED,
+        );
 
         let dc_rect = HitRect::new(pad, top_h + 44, inner_w, 38);
         let dc_bg = if dc_rect.contains(self.cursor_x, self.cursor_y) {
@@ -1132,7 +1345,17 @@ impl StandaloneOverlayUi {
         } else {
             COL_TEXT_PRIMARY
         };
-        canvas.draw_text(dc_rect.x + 10, dc_rect.y + 12, dc_text, 2, dc_col);
+        let (_, dc_h) = OverlayCanvas::measure_text(dc_text, OverlayFont::Outfit, 15, 500);
+        canvas.draw_text_clipped(
+            dc_rect.x + 10,
+            dc_rect.y + (dc_rect.h - dc_h) / 2,
+            (dc_rect.w - 20).max(0),
+            dc_text,
+            OverlayFont::Outfit,
+            15,
+            500,
+            dc_col,
+        );
         self.hit_rects
             .push((dc_rect, HitAction::FocusDirectConnect));
 
@@ -1149,18 +1372,30 @@ impl StandaloneOverlayUi {
             connect_rect.h,
             connect_bg,
         );
-        canvas.draw_text(
-            connect_rect.x + 14,
-            connect_rect.y + 13,
-            "CONNECT TO SERVER",
-            2,
+        let (conn_w, conn_h) =
+            OverlayCanvas::measure_text("Connect to Server", OverlayFont::Outfit, 15, 600);
+        canvas.draw_text_styled(
+            connect_rect.x + (connect_rect.w - conn_w) / 2,
+            connect_rect.y + (connect_rect.h - conn_h) / 2,
+            "Connect to Server",
+            OverlayFont::Outfit,
+            15,
+            600,
             COL_TEXT_PRIMARY,
         );
         self.hit_rects
             .push((connect_rect, HitAction::ClickConnectButton));
 
         // Sidebar: Filter toggles.
-        canvas.draw_text(pad, top_h + 156, "FILTERS", 2, COL_TEXT_MUTED);
+        canvas.draw_text_styled(
+            pad,
+            top_h + 154,
+            "Filters",
+            OverlayFont::Outfit,
+            14,
+            600,
+            COL_TEXT_MUTED,
+        );
         let hf_rect = HitRect::new(pad, top_h + 182, inner_w, 32);
         let hf_bg = if hf_rect.contains(self.cursor_x, self.cursor_y) {
             COL_BG_HOVER
@@ -1168,15 +1403,19 @@ impl StandaloneOverlayUi {
             COL_BG_SURFACE
         };
         canvas.fill_rect(hf_rect.x, hf_rect.y, hf_rect.w, hf_rect.h, hf_bg);
-        canvas.draw_text(
+        let hf_label = if self.hide_full {
+            "[x] Hide full"
+        } else {
+            "[ ] Hide full"
+        };
+        let (_, hf_h) = OverlayCanvas::measure_text(hf_label, OverlayFont::Outfit, 15, 500);
+        canvas.draw_text_styled(
             hf_rect.x + 10,
-            hf_rect.y + 9,
-            if self.hide_full {
-                "[X] HIDE FULL"
-            } else {
-                "[ ] HIDE FULL"
-            },
-            2,
+            hf_rect.y + (hf_rect.h - hf_h) / 2,
+            hf_label,
+            OverlayFont::Outfit,
+            15,
+            500,
             COL_TEXT_PRIMARY,
         );
         self.hit_rects.push((hf_rect, HitAction::ToggleHideFull));
@@ -1188,15 +1427,19 @@ impl StandaloneOverlayUi {
             COL_BG_SURFACE
         };
         canvas.fill_rect(he_rect.x, he_rect.y, he_rect.w, he_rect.h, he_bg);
-        canvas.draw_text(
+        let he_label = if self.hide_empty {
+            "[x] Hide empty"
+        } else {
+            "[ ] Hide empty"
+        };
+        let (_, he_h) = OverlayCanvas::measure_text(he_label, OverlayFont::Outfit, 15, 500);
+        canvas.draw_text_styled(
             he_rect.x + 10,
-            he_rect.y + 9,
-            if self.hide_empty {
-                "[X] HIDE EMPTY"
-            } else {
-                "[ ] HIDE EMPTY"
-            },
-            2,
+            he_rect.y + (he_rect.h - he_h) / 2,
+            he_label,
+            OverlayFont::Outfit,
+            15,
+            500,
             COL_TEXT_PRIMARY,
         );
         self.hit_rects.push((he_rect, HitAction::ToggleHideEmpty));
@@ -1209,19 +1452,33 @@ impl StandaloneOverlayUi {
 
         canvas.fill_rect(list_x, list_y, list_w, hdr_h, COL_BG_SURFACE);
         canvas.stroke_rect(list_x, list_y, list_w, hdr_h, 1, COL_BORDER);
-        canvas.draw_text(list_x + 14, list_y + 10, "SERVER", 2, COL_TEXT_MUTED);
-        canvas.draw_text(
-            list_x + list_w - 220,
-            list_y + 10,
-            "PLAYERS",
-            2,
+        let (_, hdr_th) = OverlayCanvas::measure_text("Server", OverlayFont::Outfit, 14, 600);
+        let hdr_ty = list_y + (hdr_h - hdr_th) / 2;
+        canvas.draw_text_styled(
+            list_x + 14,
+            hdr_ty,
+            "Server",
+            OverlayFont::Outfit,
+            14,
+            600,
             COL_TEXT_MUTED,
         );
-        canvas.draw_text(
+        canvas.draw_text_styled(
+            list_x + list_w - 220,
+            hdr_ty,
+            "Players",
+            OverlayFont::Outfit,
+            14,
+            600,
+            COL_TEXT_MUTED,
+        );
+        canvas.draw_text_styled(
             list_x + list_w - 100,
-            list_y + 10,
-            "ACCESS",
-            2,
+            hdr_ty,
+            "Access",
+            OverlayFont::Outfit,
+            14,
+            600,
             COL_TEXT_MUTED,
         );
 
@@ -1233,9 +1490,19 @@ impl StandaloneOverlayUi {
             let msg = self
                 .status_banner
                 .as_deref()
-                .unwrap_or("NO LIVE SERVERS ONLINE YET - USE DIRECT CONNECT OR CLICK REFRESH");
-            canvas.draw_text(list_x + 14, list_y + hdr_h + 24, msg, 2, COL_TEXT_MUTED);
+                .unwrap_or("No live servers online yet - use Direct Connect or click Refresh");
+            canvas.draw_text_clipped(
+                list_x + 14,
+                list_y + hdr_h + 22,
+                (list_w - 28).max(0),
+                msg,
+                OverlayFont::Outfit,
+                15,
+                500,
+                COL_TEXT_MUTED,
+            );
         } else {
+            let (_, row_th) = OverlayCanvas::measure_text("Ag", OverlayFont::Outfit, 16, 500);
             for (slot, srv) in visible
                 .iter()
                 .enumerate()
@@ -1262,41 +1529,49 @@ impl StandaloneOverlayUi {
                 canvas.fill_rect(row_rect.x + 12, row_rect.y + 16, 8, 8, COL_STATUS_ONLINE);
 
                 let display_name = if srv.name.trim().is_empty() {
-                    "UNNAMED SERVER"
+                    "Unnamed Server"
                 } else {
                     &srv.name
                 };
-                canvas.draw_text(
+                let row_ty = row_rect.y + (row_rect.h - row_th) / 2;
+                canvas.draw_text_clipped(
                     row_rect.x + 28,
-                    row_rect.y + 13,
+                    row_ty,
+                    (list_w - 260).max(40),
                     display_name,
-                    2,
+                    OverlayFont::Outfit,
+                    16,
+                    500,
                     COL_TEXT_PRIMARY,
                 );
 
                 let players_str = format!("{}/{}", srv.players, srv.max_players);
-                canvas.draw_text(
+                canvas.draw_text_styled(
                     row_rect.x + list_w - 220,
-                    row_rect.y + 13,
+                    row_ty,
                     &players_str,
-                    2,
+                    OverlayFont::Outfit,
+                    15,
+                    500,
                     COL_TEXT_PRIMARY,
                 );
                 let access = if srv.is_whitelisted() {
-                    "WHITELIST"
+                    "Whitelist"
                 } else {
-                    "PUBLIC"
+                    "Public"
                 };
                 let access_col = if srv.is_whitelisted() {
                     COL_STATUS_WARN
                 } else {
                     COL_STATUS_ONLINE
                 };
-                canvas.draw_text(
+                canvas.draw_text_styled(
                     row_rect.x + list_w - 100,
-                    row_rect.y + 13,
+                    row_ty,
                     access,
-                    2,
+                    OverlayFont::Outfit,
+                    14,
+                    600,
                     access_col,
                 );
 
@@ -1309,10 +1584,20 @@ impl StandaloneOverlayUi {
         let foot_y = h - 30;
         canvas.fill_rect(sidebar_w, foot_y, w - sidebar_w, 30, COL_BG_SURFACE);
         let footer = format!(
-            "DIRECTORY: {}   |   LMP2 AEAD ENCRYPTED",
+            "Directory: {}   |   LMP2 AEAD Encrypted",
             self.masterlist_url
         );
-        canvas.draw_text(sidebar_w + 16, foot_y + 9, &footer, 2, COL_TEXT_MUTED);
+        let (_, foot_h) = OverlayCanvas::measure_text(&footer, OverlayFont::Outfit, 14, 500);
+        canvas.draw_text_clipped(
+            sidebar_w + 16,
+            foot_y + (30 - foot_h) / 2,
+            (w - sidebar_w - 32).max(0),
+            &footer,
+            OverlayFont::Outfit,
+            14,
+            500,
+            COL_TEXT_MUTED,
+        );
     }
 
     fn render_loading_screen(&mut self, canvas: &mut OverlayCanvas) {
@@ -1329,19 +1614,33 @@ impl StandaloneOverlayUi {
         canvas.fill_rect(cx, cy, card_w, card_h, COL_BG_SURFACE);
         canvas.stroke_rect(cx, cy, card_w, card_h, 1, COL_BORDER);
 
-        canvas.draw_text(cx + 24, cy + 24, "CONNECTING TO SERVER", 2, COL_TEXT_MUTED);
-        canvas.draw_text(
+        canvas.draw_text_styled(
             cx + 24,
-            cy + 52,
+            cy + 24,
+            "Connecting to Server",
+            OverlayFont::Outfit,
+            14,
+            600,
+            COL_TEXT_MUTED,
+        );
+        canvas.draw_text_clipped(
+            cx + 24,
+            cy + 50,
+            (card_w - 48).max(0),
             &self.loading_server_name,
-            3,
+            OverlayFont::Outfit,
+            24,
+            700,
             COL_TEXT_PRIMARY,
         );
-        canvas.draw_text(
+        canvas.draw_text_clipped(
             cx + 24,
-            cy + 96,
+            cy + 94,
+            (card_w - 48).max(0),
             self.loading_stage.label(),
-            2,
+            OverlayFont::Outfit,
+            16,
+            500,
             COL_ACCENT_BLUE,
         );
 
@@ -1376,11 +1675,14 @@ impl StandaloneOverlayUi {
             1,
             COL_BORDER,
         );
-        canvas.draw_text(
-            cancel_rect.x + 22,
-            cancel_rect.y + 11,
-            "CANCEL",
-            2,
+        let (can_w, can_h) = OverlayCanvas::measure_text("Cancel", OverlayFont::Outfit, 15, 600);
+        canvas.draw_text_styled(
+            cancel_rect.x + (cancel_rect.w - can_w) / 2,
+            cancel_rect.y + (cancel_rect.h - can_h) / 2,
+            "Cancel",
+            OverlayFont::Outfit,
+            15,
+            600,
             COL_TEXT_PRIMARY,
         );
         self.hit_rects
@@ -1402,10 +1704,26 @@ impl StandaloneOverlayUi {
             let by = 20;
             canvas.fill_rect(bx, by, box_w, box_h, COL_BG_SURFACE);
             canvas.stroke_rect(bx, by, box_w, box_h, 1, COL_BORDER);
-            let cash_str = format!("CASH  ${}", hud.cash.unwrap_or(0));
-            let bank_str = format!("BANK  ${}", hud.bank.unwrap_or(0));
-            canvas.draw_text(bx + 12, by + 11, &cash_str, 2, COL_STATUS_ONLINE);
-            canvas.draw_text(bx + 12, by + 35, &bank_str, 2, COL_ACCENT_BLUE);
+            let cash_str = format!("Cash  ${}", hud.cash.unwrap_or(0));
+            let bank_str = format!("Bank  ${}", hud.bank.unwrap_or(0));
+            canvas.draw_text_styled(
+                bx + 12,
+                by + 10,
+                &cash_str,
+                OverlayFont::SegoeUi,
+                16,
+                600,
+                COL_STATUS_ONLINE,
+            );
+            canvas.draw_text_styled(
+                bx + 12,
+                by + 34,
+                &bank_str,
+                OverlayFont::SegoeUi,
+                16,
+                600,
+                COL_ACCENT_BLUE,
+            );
         }
 
         // 2. Bottom-Left 3D Proximity Voice Indicator (`N` PTT).
@@ -1423,16 +1741,25 @@ impl StandaloneOverlayUi {
             };
             canvas.fill_rect(vx + 10, vy + 10, 8, 8, dot_col);
             let range_str = match hud.voice_range {
-                VoiceRange::Whisper => "WHISPER",
-                VoiceRange::Normal => "NORMAL",
-                VoiceRange::Shout => "SHOUT",
+                VoiceRange::Whisper => "Whisper",
+                VoiceRange::Normal => "Normal",
+                VoiceRange::Shout => "Shout",
             };
             let label = if hud.voice_ptt {
-                format!("VOICE: TALK ({range_str})")
+                format!("Voice: Talk ({range_str})")
             } else {
-                format!("VOICE [N]: {range_str}")
+                format!("Voice [N]: {range_str}")
             };
-            canvas.draw_text(vx + 26, vy + 7, &label, 2, COL_TEXT_PRIMARY);
+            let (_, vth) = OverlayCanvas::measure_text(&label, OverlayFont::SegoeUi, 14, 600);
+            canvas.draw_text_styled(
+                vx + 26,
+                vy + (vh - vth) / 2,
+                &label,
+                OverlayFont::SegoeUi,
+                14,
+                600,
+                COL_TEXT_PRIMARY,
+            );
         }
 
         // 3. Top-Left Chat (`T`) history + input box.
@@ -1446,14 +1773,33 @@ impl StandaloneOverlayUi {
             canvas.stroke_rect(cx, cy, cw, ch, 1, COL_BORDER);
             let start = self.chat_history.len().saturating_sub(6);
             for (i, line) in self.chat_history[start..].iter().enumerate() {
-                canvas.draw_text(cx + 10, cy + 8 + (i as i32) * 20, line, 2, COL_TEXT_PRIMARY);
+                canvas.draw_text_clipped(
+                    cx + 10,
+                    cy + 6 + (i as i32) * 20,
+                    cw - 20,
+                    line,
+                    OverlayFont::SegoeUi,
+                    15,
+                    400,
+                    COL_TEXT_PRIMARY,
+                );
             }
             if self.chat_open {
                 let iy = cy + lines_h + 8;
                 canvas.fill_rect(cx + 8, iy, cw - 16, 28, COL_BG_ROW_ALT);
                 canvas.stroke_rect(cx + 8, iy, cw - 16, 28, 1, COL_ACCENT_BLUE);
                 let prompt = format!("> {}_", self.chat_input);
-                canvas.draw_text(cx + 14, iy + 7, &prompt, 2, COL_TEXT_PRIMARY);
+                let (_, pth) = OverlayCanvas::measure_text(&prompt, OverlayFont::SegoeUi, 15, 400);
+                canvas.draw_text_clipped(
+                    cx + 14,
+                    iy + (28 - pth) / 2,
+                    cw - 28,
+                    &prompt,
+                    OverlayFont::SegoeUi,
+                    15,
+                    400,
+                    COL_TEXT_PRIMARY,
+                );
             }
         }
 
@@ -1467,16 +1813,28 @@ impl StandaloneOverlayUi {
             canvas.fill_rect(sx, sy, sw, sh, COL_BG_SURFACE);
             canvas.stroke_rect(sx, sy, sw, sh, 1, COL_BORDER);
             let header = format!(
-                "{}   ({}/{})   {} MS",
+                "{}   ({}/{})   {} ms",
                 hud.server_name, hud.player_count, hud.max_players, hud.rtt_ms
             );
-            canvas.draw_text(sx + 16, sy + 16, &header, 2, COL_TEXT_PRIMARY);
-            canvas.fill_rect(sx, sy + 44, sw, 1, COL_BORDER);
-            canvas.draw_text(
+            canvas.draw_text_clipped(
                 sx + 16,
-                sy + 54,
-                &format!("LOCAL: {}", hud.local_nickname),
-                2,
+                sy + 14,
+                sw - 32,
+                &header,
+                OverlayFont::SegoeUi,
+                16,
+                600,
+                COL_TEXT_PRIMARY,
+            );
+            canvas.fill_rect(sx, sy + 44, sw, 1, COL_BORDER);
+            canvas.draw_text_clipped(
+                sx + 16,
+                sy + 52,
+                sw - 32,
+                &format!("Local: {}", hud.local_nickname),
+                OverlayFont::SegoeUi,
+                15,
+                600,
                 COL_ACCENT_BLUE,
             );
             for (i, (pid, nick)) in hud.peers.iter().take(16).enumerate() {
@@ -1484,11 +1842,14 @@ impl StandaloneOverlayUi {
                 if i % 2 == 1 {
                     canvas.fill_rect(sx + 8, ry - 2, sw - 16, 24, COL_BG_ROW_ALT);
                 }
-                canvas.draw_text(
+                canvas.draw_text_clipped(
                     sx + 16,
-                    ry + 3,
+                    ry + 2,
+                    sw - 32,
                     &format!("#{pid}  {nick}"),
-                    2,
+                    OverlayFont::SegoeUi,
+                    15,
+                    400,
                     COL_TEXT_PRIMARY,
                 );
             }
@@ -1496,7 +1857,372 @@ impl StandaloneOverlayUi {
     }
 }
 
-/// Compact 5x7 uppercase/ASCII bitmap font for crisp zero-dependency UI rendering.
+/// Win32 GDI DIB anti-aliased TrueType glyph rasterizer with embedded `Outfit.ttf`
+/// (`AddFontMemResourceEx`) and bounded string cache for zero-cost steady-state overlay frames.
+#[cfg(windows)]
+mod gdi_text {
+    use std::collections::HashMap;
+    use std::ffi::c_void;
+    use std::ptr;
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    use windows_sys::Win32::Foundation::{RECT, SIZE};
+    use windows_sys::Win32::Graphics::Gdi::{
+        ANTIALIASED_QUALITY, AddFontMemResourceEx, BI_RGB, BITMAPINFO, BITMAPINFOHEADER,
+        CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET,
+        DEFAULT_PITCH, DIB_RGB_COLORS, DeleteDC, DeleteObject, ETO_CLIPPED, ExtTextOutW,
+        FF_DONTCARE, GdiFlush, GetTextExtentPoint32W, GetTextFaceW, HBITMAP, HDC, HFONT,
+        OUT_TT_PRECIS, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    };
+
+    use super::OverlayFont;
+
+    /// Embedded Outfit TrueType variable font (SIL OFL) registered once via `AddFontMemResourceEx`.
+    static OUTFIT_TTF_BYTES: &[u8] = include_bytes!("../assets/fonts/Outfit.ttf");
+
+    const MAX_DIB_W: i32 = 2048;
+    const MAX_DIB_H: i32 = 96;
+    const MAX_CACHE_ENTRIES: usize = 512;
+
+    /// Cached anti-aliased alpha-coverage bitmap for a rasterized string.
+    pub struct RasterizedText {
+        pub width: u32,
+        pub height: u32,
+        pub alpha: Vec<u8>,
+    }
+
+    static OUTFIT_REGISTERED: OnceLock<bool> = OnceLock::new();
+
+    fn ensure_outfit_registered() -> bool {
+        *OUTFIT_REGISTERED.get_or_init(|| {
+            let mut installed_count: u32 = 0;
+            // SAFETY: `OUTFIT_TTF_BYTES` is a `'static` valid TTF byte slice.
+            let handle = unsafe {
+                AddFontMemResourceEx(
+                    OUTFIT_TTF_BYTES.as_ptr().cast::<c_void>(),
+                    OUTFIT_TTF_BYTES.len() as u32,
+                    ptr::null(),
+                    &raw mut installed_count,
+                )
+            };
+            !handle.is_null() && installed_count > 0
+        })
+    }
+
+    struct GdiRasterizer {
+        hdc: HDC,
+        dib: HBITMAP,
+        dib_bits: *mut u32,
+        dib_w: i32,
+        dib_h: i32,
+        fonts: HashMap<(OverlayFont, u16, u16), HFONT>,
+        cache: HashMap<(OverlayFont, u16, u16, String), Arc<RasterizedText>>,
+    }
+
+    // SAFETY: `GdiRasterizer` is accessed exclusively behind the `RASTERIZER` mutex.
+    unsafe impl Send for GdiRasterizer {}
+
+    impl Drop for GdiRasterizer {
+        fn drop(&mut self) {
+            // SAFETY: releasing GDI objects exclusively owned by this rasterizer.
+            unsafe {
+                for (_, hfont) in self.fonts.drain() {
+                    if !hfont.is_null() {
+                        let _ = DeleteObject(hfont);
+                    }
+                }
+                if !self.dib.is_null() {
+                    let _ = DeleteObject(self.dib);
+                    self.dib = ptr::null_mut();
+                }
+                if !self.hdc.is_null() {
+                    let _ = DeleteDC(self.hdc);
+                    self.hdc = ptr::null_mut();
+                }
+            }
+        }
+    }
+
+    impl GdiRasterizer {
+        fn new() -> Option<Self> {
+            let _ = ensure_outfit_registered();
+            // SAFETY: creating a memory device context compatible with the primary display.
+            let hdc = unsafe { CreateCompatibleDC(ptr::null_mut()) };
+            if hdc.is_null() {
+                return None;
+            }
+            let mut this = Self {
+                hdc,
+                dib: ptr::null_mut(),
+                dib_bits: ptr::null_mut(),
+                dib_w: 0,
+                dib_h: 0,
+                fonts: HashMap::new(),
+                cache: HashMap::with_capacity(64),
+            };
+            if !this.ensure_dib(512, 48) {
+                return None;
+            }
+            Some(this)
+        }
+
+        fn ensure_dib(&mut self, min_w: i32, min_h: i32) -> bool {
+            let need_w = min_w.clamp(64, MAX_DIB_W);
+            let need_h = min_h.clamp(32, MAX_DIB_H);
+            if !self.dib.is_null() && self.dib_w >= need_w && self.dib_h >= need_h {
+                return true;
+            }
+            let new_w = ((need_w.max(self.dib_w) as u32).next_power_of_two() as i32).min(MAX_DIB_W);
+            let new_h = ((need_h.max(self.dib_h) as u32).next_power_of_two() as i32).min(MAX_DIB_H);
+
+            let mut bmi: BITMAPINFO = unsafe { std::mem::zeroed() };
+            bmi.bmiHeader = BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: new_w,
+                biHeight: -new_h, // Top-down 32-bit BGRA DIB.
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                biSizeImage: 0,
+                biXPelsPerMeter: 0,
+                biYPelsPerMeter: 0,
+                biClrUsed: 0,
+                biClrImportant: 0,
+            };
+            let mut bits: *mut c_void = ptr::null_mut();
+            // SAFETY: creating a top-down 32-bit DIB section owned by `self`.
+            let dib = unsafe {
+                CreateDIBSection(
+                    self.hdc,
+                    &raw const bmi,
+                    DIB_RGB_COLORS,
+                    &raw mut bits,
+                    ptr::null_mut(),
+                    0,
+                )
+            };
+            if dib.is_null() || bits.is_null() {
+                return false;
+            }
+            // SAFETY: selecting the new DIB into our memory DC and deleting any previous DIB.
+            unsafe {
+                let _ = SelectObject(self.hdc, dib);
+                if !self.dib.is_null() {
+                    let _ = DeleteObject(self.dib);
+                }
+            }
+            self.dib = dib;
+            self.dib_bits = bits.cast::<u32>();
+            self.dib_w = new_w;
+            self.dib_h = new_h;
+            true
+        }
+
+        fn get_or_create_font(&mut self, font: OverlayFont, px_size: u16, weight: u16) -> HFONT {
+            let key = (font, px_size, weight);
+            if let Some(&hfont) = self.fonts.get(&key) {
+                return hfont;
+            }
+            let face_w: Vec<u16> = font
+                .family_name()
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            // SAFETY: creating a GDI anti-aliased TrueType logical font; destroyed in `Drop`.
+            let hfont = unsafe {
+                CreateFontW(
+                    -(i32::from(px_size)),
+                    0,
+                    0,
+                    0,
+                    i32::from(weight),
+                    0,
+                    0,
+                    0,
+                    u32::from(DEFAULT_CHARSET),
+                    u32::from(OUT_TT_PRECIS),
+                    u32::from(CLIP_DEFAULT_PRECIS),
+                    u32::from(ANTIALIASED_QUALITY),
+                    u32::from(DEFAULT_PITCH | FF_DONTCARE),
+                    face_w.as_ptr(),
+                )
+            };
+            if !hfont.is_null() {
+                self.fonts.insert(key, hfont);
+            }
+            hfont
+        }
+
+        fn rasterize(
+            &mut self,
+            font: OverlayFont,
+            px_size: u16,
+            weight: u16,
+            text: &str,
+        ) -> Option<Arc<RasterizedText>> {
+            let key = (font, px_size, weight, text.to_owned());
+            if let Some(cached) = self.cache.get(&key) {
+                return Some(Arc::clone(cached));
+            }
+
+            let hfont = self.get_or_create_font(font, px_size, weight);
+            if hfont.is_null() {
+                return None;
+            }
+            let wide: Vec<u16> = text.encode_utf16().collect();
+            if wide.is_empty() {
+                return None;
+            }
+
+            // SAFETY: `self.hdc` and `hfont` are valid; `wide` length fits in `i32`.
+            let (w, h) = unsafe {
+                let _ = SelectObject(self.hdc, hfont);
+                let mut sz = SIZE { cx: 0, cy: 0 };
+                if GetTextExtentPoint32W(self.hdc, wide.as_ptr(), wide.len() as i32, &raw mut sz)
+                    == 0
+                {
+                    return None;
+                }
+                let w = (sz.cx + 2).clamp(1, MAX_DIB_W);
+                let h = sz.cy.clamp(1, MAX_DIB_H);
+                (w, h)
+            };
+
+            if !self.ensure_dib(w, h) {
+                return None;
+            }
+
+            // SAFETY: `dib_bits` has at least `dib_w * dib_h` u32 pixels with `w <= dib_w`, `h <= dib_h`.
+            unsafe {
+                let _ = SelectObject(self.hdc, hfont);
+                for row in 0..(h as usize) {
+                    let row_ptr = self.dib_bits.add(row * (self.dib_w as usize));
+                    ptr::write_bytes(row_ptr, 0, w as usize);
+                }
+                let _ = SetBkMode(self.hdc, TRANSPARENT as i32);
+                let _ = SetTextColor(self.hdc, 0x00FF_FFFF);
+                let clip = RECT {
+                    left: 0,
+                    top: 0,
+                    right: w,
+                    bottom: h,
+                };
+                let ok = ExtTextOutW(
+                    self.hdc,
+                    0,
+                    0,
+                    ETO_CLIPPED,
+                    &raw const clip,
+                    wide.as_ptr(),
+                    wide.len() as u32,
+                    ptr::null(),
+                );
+                let _ = GdiFlush();
+                if ok == 0 {
+                    return None;
+                }
+
+                let mut alpha = vec![0u8; (w as usize) * (h as usize)];
+                for row in 0..(h as usize) {
+                    let src_row = self.dib_bits.add(row * (self.dib_w as usize));
+                    let dst_off = row * (w as usize);
+                    for col in 0..(w as usize) {
+                        let px = *src_row.add(col);
+                        let b = (px & 0xFF) as u8;
+                        let g = ((px >> 8) & 0xFF) as u8;
+                        let r = ((px >> 16) & 0xFF) as u8;
+                        alpha[dst_off + col] = r.max(g).max(b);
+                    }
+                }
+
+                if self.cache.len() >= MAX_CACHE_ENTRIES {
+                    self.cache.clear();
+                }
+                let arc = Arc::new(RasterizedText {
+                    width: w as u32,
+                    height: h as u32,
+                    alpha,
+                });
+                self.cache.insert(key, Arc::clone(&arc));
+                Some(arc)
+            }
+        }
+
+        fn active_face_name(
+            &mut self,
+            font: OverlayFont,
+            px_size: u16,
+            weight: u16,
+        ) -> Option<String> {
+            let hfont = self.get_or_create_font(font, px_size, weight);
+            if hfont.is_null() {
+                return None;
+            }
+            let mut buf = [0u16; 64];
+            // SAFETY: `self.hdc` and `hfont` are valid; `buf` holds up to 64 UTF-16 code units.
+            let len = unsafe {
+                let _ = SelectObject(self.hdc, hfont);
+                GetTextFaceW(self.hdc, buf.len() as i32, buf.as_mut_ptr())
+            };
+            if len <= 0 {
+                return None;
+            }
+            let n = (len as usize).min(buf.len());
+            let end = buf[..n].iter().position(|&c| c == 0).unwrap_or(n);
+            Some(String::from_utf16_lossy(&buf[..end]))
+        }
+    }
+
+    static RASTERIZER: OnceLock<Mutex<Option<GdiRasterizer>>> = OnceLock::new();
+
+    pub fn rasterize(
+        font: OverlayFont,
+        px_size: u16,
+        weight: u16,
+        text: &str,
+    ) -> Option<Arc<RasterizedText>> {
+        let lock = RASTERIZER.get_or_init(|| Mutex::new(GdiRasterizer::new()));
+        let mut guard = lock.lock().ok()?;
+        guard.as_mut()?.rasterize(font, px_size, weight, text)
+    }
+
+    pub fn active_face_name(font: OverlayFont, px_size: u16, weight: u16) -> Option<String> {
+        let lock = RASTERIZER.get_or_init(|| Mutex::new(GdiRasterizer::new()));
+        let mut guard = lock.lock().ok()?;
+        guard.as_mut()?.active_face_name(font, px_size, weight)
+    }
+
+    pub fn is_outfit_loaded() -> bool {
+        ensure_outfit_registered()
+    }
+}
+
+/// Returns the active Win32 GDI face name resolved for `(font, px_size, weight)` (for testing & diagnostics).
+pub fn active_font_face_name(font: OverlayFont, px_size: u16, weight: u16) -> Option<String> {
+    #[cfg(windows)]
+    {
+        gdi_text::active_face_name(font, px_size, weight)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (font, px_size, weight);
+        None
+    }
+}
+
+/// Returns `true` when the embedded `Outfit.ttf` memory font is registered with Windows GDI.
+pub fn is_embedded_outfit_loaded() -> bool {
+    #[cfg(windows)]
+    {
+        gdi_text::is_outfit_loaded()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Compact 5x7 uppercase/ASCII bitmap font fallback used ONLY on non-Windows/headless builds.
 fn bitmap_glyph_5x7(ch: char) -> [u8; 7] {
     match ch.to_ascii_uppercase() {
         'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],

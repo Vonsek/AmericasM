@@ -1853,3 +1853,135 @@ fn f8_dropdown_console_toggle_commands_history_scroll_and_clipboard() {
     );
     assert!(!ui.console_open);
 }
+
+#[test]
+fn v1_1_1_dpi_hitbox_scaling_and_antialiased_ttf_fonts_preserve_mixed_case() {
+    use americasm::overlay_input::{
+        InputTracker, WM_LBUTTONDOWN, process_window_message_scaled, scale_client_to_canvas,
+    };
+    use americasm::overlay_ui::{
+        COL_BG_APP, COL_TEXT_PRIMARY, HitAction, InWorldHudSnapshot, OverlayCanvas, OverlayCommand,
+        OverlayFont, StandaloneOverlayUi, active_font_face_name, is_embedded_outfit_loaded,
+    };
+    use std::time::Instant;
+
+    // 1. Pure `scale_client_to_canvas` math: 1:1, 150% DPI downscale/upscale, zero guards.
+    assert_eq!(
+        scale_client_to_canvas(400, 300, 1280, 720, 1280, 720),
+        (400.0, 300.0)
+    );
+    let (sx, sy) = scale_client_to_canvas(640, 360, 1280, 720, 1920, 1080);
+    assert!((sx - 960.0).abs() < 1e-3 && (sy - 540.0).abs() < 1e-3);
+    let (dx, dy) = scale_client_to_canvas(960, 540, 1920, 1080, 1280, 720);
+    assert!((dx - 640.0).abs() < 1e-3 && (dy - 360.0).abs() < 1e-3);
+    assert_eq!(
+        scale_client_to_canvas(50, 75, 0, 720, 1280, 720),
+        (50.0, 75.0)
+    );
+    assert_eq!(
+        scale_client_to_canvas(50, 75, 1280, 720, 0, 720),
+        (50.0, 75.0)
+    );
+
+    // 2. End-to-end scaled click: canvas is 1920x1080, OS client rect is 1280x720 (150% DPI).
+    //    Clicking Refresh button in client-space hits the exact canvas-space Refresh HitRect!
+    let mut ui = StandaloneOverlayUi::new("https://americasm.tech");
+    let mut canvas = OverlayCanvas::new(1920, 1080);
+    ui.render(&mut canvas, &InWorldHudSnapshot::default());
+    let refresh_rect = ui
+        .hit_rects
+        .iter()
+        .find_map(|&(r, a)| (a == HitAction::ClickRefresh).then_some(r))
+        .expect("Refresh button HitRect");
+    let center_canvas_x = refresh_rect.x + refresh_rect.w / 2;
+    let center_canvas_y = refresh_rect.y + refresh_rect.h / 2;
+    let client_x = ((center_canvas_x as f32) * 1280.0 / 1920.0).round() as i32;
+    let client_y = ((center_canvas_y as f32) * 720.0 / 1080.0).round() as i32;
+    let lparam = ((client_x as u16 as usize) | ((client_y as u16 as usize) << 16)) as isize;
+
+    let mut tracker = InputTracker::default();
+    let res = process_window_message_scaled(
+        &mut ui,
+        &mut tracker,
+        WM_LBUTTONDOWN,
+        0,
+        lparam,
+        Some((1280, 720)),
+        (1920, 1080),
+        Instant::now(),
+        || None,
+    );
+    assert!(res.consumed);
+    assert_eq!(res.command, Some(OverlayCommand::RefreshDirectory));
+
+    // 3. Embedded Outfit.ttf + Segoe UI + Consolas anti-aliased mixed-case rendering on Windows.
+    #[cfg(windows)]
+    {
+        assert!(
+            is_embedded_outfit_loaded(),
+            "embedded Outfit.ttf must register via AddFontMemResourceEx"
+        );
+        let outfit_face =
+            active_font_face_name(OverlayFont::Outfit, 16, 600).expect("Outfit GDI face");
+        assert!(
+            outfit_face.to_ascii_lowercase().contains("outfit"),
+            "expected Outfit GDI face, got {outfit_face:?}"
+        );
+        let segoe_face =
+            active_font_face_name(OverlayFont::SegoeUi, 15, 500).expect("Segoe UI GDI face");
+        assert!(
+            segoe_face.to_ascii_lowercase().contains("segoe"),
+            "expected Segoe UI GDI face, got {segoe_face:?}"
+        );
+        let consolas_face =
+            active_font_face_name(OverlayFont::Consolas, 14, 400).expect("Consolas GDI face");
+        assert!(
+            consolas_face.to_ascii_lowercase().contains("consolas"),
+            "expected Consolas GDI face, got {consolas_face:?}"
+        );
+
+        let mut c_mixed = OverlayCanvas::new(320, 64);
+        c_mixed.clear(COL_BG_APP);
+        c_mixed.draw_text_styled(
+            10,
+            10,
+            "AmericasM",
+            OverlayFont::Outfit,
+            24,
+            600,
+            COL_TEXT_PRIMARY,
+        );
+
+        let mut c_upper = OverlayCanvas::new(320, 64);
+        c_upper.clear(COL_BG_APP);
+        c_upper.draw_text_styled(
+            10,
+            10,
+            "AMERICASM",
+            OverlayFont::Outfit,
+            24,
+            600,
+            COL_TEXT_PRIMARY,
+        );
+
+        assert_ne!(
+            c_mixed.pixels, c_upper.pixels,
+            "TTF renderer must preserve mixed-case glyphs (NOT uppercase all text)"
+        );
+        assert!(
+            c_mixed.pixels.chunks_exact(4).all(|px| px[3] == 255),
+            "anti-aliased text on opaque canvas must preserve alpha == 255"
+        );
+        // Anti-aliased TTF text must contain intermediate blended luminance values strictly between
+        // background COL_BG_APP[0] (0x17) and foreground COL_TEXT_PRIMARY[0] (0xE6).
+        let intermediate_pixels = c_mixed
+            .pixels
+            .chunks_exact(4)
+            .filter(|px| px[0] > COL_BG_APP[0] + 5 && px[0] < COL_TEXT_PRIMARY[0] - 5)
+            .count();
+        assert!(
+            intermediate_pixels > 20,
+            "expected smooth anti-aliased edge pixels, found only {intermediate_pixels}"
+        );
+    }
+}

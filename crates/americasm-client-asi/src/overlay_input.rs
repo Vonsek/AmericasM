@@ -73,6 +73,29 @@ pub const fn unpack_mouse_lparam(lparam: isize) -> (i32, i32) {
     (x, y)
 }
 
+/// Scales Win32 client-area mouse coordinates `(x, y)` from `(client_w, client_h)` into
+/// swapchain/overlay canvas pixel coordinates `(canvas_w, canvas_h)`.
+///
+/// Prevents DPI-scaling and windowed-mode hitbox offsets where the OS client rect dimensions
+/// differ from the D3D12 swapchain backbuffer dimensions. Falls back to identity if any
+/// dimension is non-positive.
+#[inline]
+pub fn scale_client_to_canvas(
+    x: i32,
+    y: i32,
+    client_w: i32,
+    client_h: i32,
+    canvas_w: u32,
+    canvas_h: u32,
+) -> (f32, f32) {
+    if client_w <= 0 || client_h <= 0 || canvas_w == 0 || canvas_h == 0 {
+        return (x as f32, y as f32);
+    }
+    let sx = (x as f32) * (canvas_w as f32) / (client_w as f32);
+    let sy = (y as f32) * (canvas_h as f32) / (client_h as f32);
+    (sx, sy)
+}
+
 /// Extracts signed wheel delta from a Win32 `WM_MOUSEWHEEL` `WPARAM`.
 #[inline]
 pub const fn unpack_wheel_delta(wparam: usize) -> i32 {
@@ -80,7 +103,7 @@ pub const fn unpack_wheel_delta(wparam: usize) -> i32 {
 }
 
 /// Dispatches a Win32 window message against [`StandaloneOverlayUi`] using `clipboard_reader`
-/// for `Ctrl+V` paste (allowing deterministic unit testing without touching the OS clipboard).
+/// for `Ctrl+V` paste (1:1 coordinates; see [`process_window_message_scaled`] for DPI/client scaling).
 pub fn process_window_message<F>(
     ui: &mut StandaloneOverlayUi,
     tracker: &mut InputTracker,
@@ -93,10 +116,51 @@ pub fn process_window_message<F>(
 where
     F: FnOnce() -> Option<String>,
 {
+    process_window_message_scaled(
+        ui,
+        tracker,
+        msg,
+        wparam,
+        lparam,
+        None,
+        (0, 0),
+        now,
+        clipboard_reader,
+    )
+}
+
+/// Dispatches a Win32 window message against [`StandaloneOverlayUi`], scaling mouse `(x, y)`
+/// coordinates from `client_size` (`GetClientRect`) to `canvas_size` (swapchain backbuffer)
+/// via [`scale_client_to_canvas`] before hit-testing.
+#[allow(clippy::too_many_arguments)]
+pub fn process_window_message_scaled<F>(
+    ui: &mut StandaloneOverlayUi,
+    tracker: &mut InputTracker,
+    msg: u32,
+    wparam: usize,
+    lparam: isize,
+    client_size: Option<(i32, i32)>,
+    canvas_size: (u32, u32),
+    now: Instant,
+    clipboard_reader: F,
+) -> InputDispatchResult
+where
+    F: FnOnce() -> Option<String>,
+{
+    let map_mouse = |lp: isize| -> (i32, i32) {
+        let (raw_x, raw_y) = unpack_mouse_lparam(lp);
+        if let Some((cw, ch)) = client_size {
+            let (sx, sy) =
+                scale_client_to_canvas(raw_x, raw_y, cw, ch, canvas_size.0, canvas_size.1);
+            (sx.round() as i32, sy.round() as i32)
+        } else {
+            (raw_x, raw_y)
+        }
+    };
     let capturing = ui.captures_input();
     match msg {
         WM_MOUSEMOVE => {
-            let (x, y) = unpack_mouse_lparam(lparam);
+            let (x, y) = map_mouse(lparam);
             ui.on_mouse_move(x, y);
             InputDispatchResult {
                 consumed: capturing,
@@ -107,7 +171,7 @@ where
             if !capturing {
                 return InputDispatchResult::default();
             }
-            let (x, y) = unpack_mouse_lparam(lparam);
+            let (x, y) = map_mouse(lparam);
             let command = ui.on_left_click(x, y, now);
             InputDispatchResult {
                 consumed: true,
@@ -418,11 +482,26 @@ unsafe extern "system" fn overlay_wndproc(
     wparam: usize,
     lparam: isize,
 ) -> isize {
-    use windows_sys::Win32::UI::WindowsAndMessaging::CallWindowProcW;
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{CallWindowProcW, GetClientRect};
 
     let orig = ORIGINAL_WNDPROC.load(Ordering::Acquire);
     let consumed = americasm_hook::ffi_guard("asi::overlay_wndproc", false, || {
-        crate::overlay_d3d12::handle_live_wndproc_message(msg, wparam, lparam)
+        let mut rc = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        // SAFETY: `hwnd` is the live subclassed window handle passed by Windows.
+        let client_size = if !hwnd.is_null() && unsafe { GetClientRect(hwnd, &mut rc) } != 0 {
+            let cw = rc.right - rc.left;
+            let ch = rc.bottom - rc.top;
+            (cw > 0 && ch > 0).then_some((cw, ch))
+        } else {
+            None
+        };
+        crate::overlay_d3d12::handle_live_wndproc_message(msg, wparam, lparam, client_size)
     });
     if consumed {
         return 0;
