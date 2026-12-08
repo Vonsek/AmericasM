@@ -6392,3 +6392,250 @@ end, false)
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn v2_3_world_prop_caps_routing_bucket_and_persistence() {
+    use americasm_server::{
+        EntityAuthority, MAX_WORLD_PROPS, MAX_WORLD_PROPS_PER_ZONE, WORLD_PROP_META_BAG_KEY,
+    };
+
+    // 1. Unit verify `EntityAuthority` caps: max 64 per 160 m zone and max 512 globally.
+    {
+        let mut auth = EntityAuthority::new();
+        let mut next_id = 1u32;
+        for i in 0..MAX_WORLD_PROPS_PER_ZONE {
+            assert!(
+                auth.spawn_world_prop(
+                    NetEntityId::NONE,
+                    0x1111_0000 + i as u64,
+                    [10.0, 20.0, 5.0],
+                    0.0,
+                    0,
+                    true,
+                    "test".to_owned(),
+                    String::new(),
+                    false,
+                    &mut next_id,
+                )
+                .is_some(),
+                "zone prop {i} under 64 cap must succeed"
+            );
+        }
+        assert!(
+            auth.spawn_world_prop(
+                NetEntityId::NONE,
+                0x9999,
+                [15.0, 20.0, 5.0],
+                0.0,
+                0,
+                true,
+                "test".to_owned(),
+                String::new(),
+                false,
+                &mut next_id,
+            )
+            .is_none(),
+            "65th prop in same 160 m zone & bucket must be rejected"
+        );
+        // Same position in DIFFERENT routing bucket (bucket 2) IS permitted!
+        assert!(
+            auth.spawn_world_prop(
+                NetEntityId::NONE,
+                0x9999,
+                [15.0, 20.0, 5.0],
+                0.0,
+                2,
+                true,
+                "test".to_owned(),
+                String::new(),
+                false,
+                &mut next_id,
+            )
+            .is_some(),
+            "prop in separate routing bucket must not collide with bucket 0 zone cap"
+        );
+        // Fill remaining global slots across spaced-out zones up to MAX_WORLD_PROPS (512).
+        let mut zone_x = 1000.0f32;
+        while auth.world_prop_count() < MAX_WORLD_PROPS {
+            let spawned = auth.spawn_world_prop(
+                NetEntityId::NONE,
+                0x2222,
+                [zone_x, 0.0, 5.0],
+                0.0,
+                0,
+                true,
+                "test".to_owned(),
+                String::new(),
+                false,
+                &mut next_id,
+            );
+            assert!(spawned.is_some());
+            zone_x += 400.0;
+        }
+        assert_eq!(auth.world_prop_count(), MAX_WORLD_PROPS);
+        assert!(
+            auth.spawn_world_prop(
+                NetEntityId::NONE,
+                0x3333,
+                [999_999.0, 0.0, 5.0],
+                0.0,
+                0,
+                true,
+                "test".to_owned(),
+                String::new(),
+                false,
+                &mut next_id,
+            )
+            .is_none(),
+            "513th prop must hit global MAX_WORLD_PROPS = 512 cap"
+        );
+    }
+
+    // 2. End-to-end server test: SpawnWorldProp (bucket 0 persistent + bucket 5 ephemeral),
+    //    verify routing-bucket isolation on client, resource stop disposal, and SQLite v7 restart!
+    let dir = std::env::temp_dir().join(format!(
+        "americasm_v23_props_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let res_root = dir.join("resources");
+    let prop_res = res_root.join("v23-props");
+    std::fs::create_dir_all(prop_res.join("server")).unwrap();
+    std::fs::write(
+        prop_res.join("resource.toml"),
+        r#"
+[resource]
+api_version = 2
+name = "v23-props"
+version = "1.0.0"
+
+[capabilities]
+entity_spawn = true
+
+[scripts]
+server = ["server/main.lua"]
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        prop_res.join("server/main.lua"),
+        r#"
+GlobalState.pers_prop_id = SpawnWorldProp(0x0000cafe, 50.0, 60.0, 7.0, 1.25, {
+    frozen = true,
+    persist = true,
+    routing_bucket = 0,
+    meta_json = "campfire"
+})
+GlobalState.b5_prop_id = SpawnWorldProp(0x0000beef, 52.0, 60.0, 7.0, 0.0, {
+    frozen = true,
+    persist = false,
+    routing_bucket = 5,
+    meta_json = "secret_b5"
+})
+"#,
+    )
+    .unwrap();
+    let db_path = dir.join("v23_props.db");
+    let pers_prop_id: NetEntityId;
+
+    {
+        let cfg = ServerConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            name: "V2.3 WorldProps 1".to_owned(),
+            tick_rate_hz: 50,
+            resources_dir: res_root.clone(),
+            ensured_resources: vec!["v23-props".to_owned()],
+            db_path: Some(db_path.clone()),
+            enable_anticheat: false,
+            ..ServerConfig::default()
+        };
+        let mut server = Server::bind(cfg).expect("bind v23 server 1");
+        let addr = server.local_addr();
+
+        for _ in 0..4 {
+            server.step(Instant::now());
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        pers_prop_id = match server
+            .state_bags()
+            .get(BagTarget::Global, "pers_prop_id")
+        {
+            Some(BagValue::Int(i)) => NetEntityId(*i as u32),
+            other => panic!("expected pers_prop_id, got {other:?}"),
+        };
+        let b5_prop_id = match server.state_bags().get(BagTarget::Global, "b5_prop_id") {
+            Some(BagValue::Int(i)) => NetEntityId(*i as u32),
+            other => panic!("expected b5_prop_id, got {other:?}"),
+        };
+        assert_eq!(server.world_prop_count(), 2);
+
+        let mut alice = ClientTransport::new();
+        alice.connect(&addr.to_string(), "Alice", 0x101).unwrap();
+        let mut logs = vec![Vec::new()];
+        assert!(pump_until(
+            &mut server,
+            &mut [&mut alice],
+            &mut logs,
+            Duration::from_secs(2),
+            |_, clients, _| clients[0].status() == ConnectionStatus::Connected
+                && clients[0]
+                    .get_state_bag(BagTarget::Entity(pers_prop_id), WORLD_PROP_META_BAG_KEY)
+                    .is_some(),
+        ));
+        assert!(
+            alice
+                .get_state_bag(BagTarget::Entity(b5_prop_id), WORLD_PROP_META_BAG_KEY)
+                .is_none(),
+            "bucket-0 client must NOT receive bucket-5 WorldProp state bag"
+        );
+
+        let _ = server.execute_command(americasm_server::ServerCommand::Stop(
+            "v23-props".to_owned(),
+        ));
+        for _ in 0..4 {
+            server.step(Instant::now());
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(server.world_prop(b5_prop_id).is_none());
+        assert!(server.world_prop(pers_prop_id).is_some());
+        assert_eq!(server.world_prop_count(), 1);
+
+        alice.disconnect("done");
+        server.shutdown();
+    }
+
+    // 3. Restart server against the same SQLite v7 DB -> `pers_prop_id` restores automatically!
+    {
+        let cfg = ServerConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            name: "V2.3 WorldProps 2".to_owned(),
+            tick_rate_hz: 50,
+            resources_dir: res_root.clone(),
+            ensured_resources: Vec::new(),
+            db_path: Some(db_path.clone()),
+            enable_anticheat: false,
+            ..ServerConfig::default()
+        };
+        let mut server = Server::bind(cfg).expect("bind v23 server 2");
+        let restored = server
+            .world_prop(pers_prop_id)
+            .expect("persisted WorldProp must restore on server boot from SQLite v7");
+        assert_eq!(restored.model, 0x0000_cafe);
+        assert!((restored.pos[0] - 50.0).abs() < 1e-2);
+        assert_eq!(restored.meta_json, "campfire");
+        assert!(
+            server
+                .state_bags()
+                .get(BagTarget::Entity(pers_prop_id), WORLD_PROP_META_BAG_KEY)
+                .is_some(),
+            "restored WorldProp must hydrate prop:meta state bag on boot"
+        );
+        server.shutdown();
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

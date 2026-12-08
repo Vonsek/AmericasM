@@ -5,7 +5,7 @@
 //! hooks, streams local player state over LMP2 encrypted UDP, sweeps story blips on
 //! `g_BlipPool`, and unhooks cleanly on `DLL_PROCESS_DETACH`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -15,12 +15,12 @@ use std::time::{Duration, Instant};
 
 use americasm_hook::{CallSiteHook, EntryDetour, HookRegs, ffi_guard};
 use americasm_proto::{
-    BagTarget, BagValue, CharacterAppearance, CharacterCreateRequest, ClientEvent, ClientTransport,
-    ConnectionStatus, ForceTeleport, KnownServersStore, MpConfig, NetEntityId, PlayerId,
-    PlayerState, ServerRespawn, VehicleState, VoiceRange, WeaponFireEvent, WorldSyncEvent,
-    normalize_server_endpoint, player_flags, vehicle_flags,
+    AnimSync, BagTarget, BagValue, CharacterAppearance, CharacterCreateRequest, ClientEvent,
+    ClientTransport, ConnectionStatus, ForceTeleport, KnownServersStore, MpConfig, NetEntityId,
+    PlayerId, PlayerState, ServerRespawn, VehicleState, VoiceRange, WeaponFireEvent,
+    WorldSyncEvent, normalize_server_endpoint, player_flags, vehicle_flags,
 };
-use americasm_scripting::{ScriptValue, decode_script_args};
+use americasm_scripting::{ClientWorldOp, ScriptValue, decode_script_args};
 use americasm_voice::{AudioBackendMode, ListenerPose, LiveAudioConfig, LiveAudioEngine};
 
 use crate::client_resources::{ClientResourceManager, ClientScriptFlush, LocalPlayerNativeState};
@@ -30,17 +30,20 @@ use crate::discovery::{
 };
 use crate::host_abi::{ValidatedHostAbi, is_host_ui_active};
 use crate::isolation::{is_mp_enabled, resolve_config_path, resolve_identity_key_path_for};
-use crate::overlay_ui::{DEFAULT_RP_PED_MODEL, InWorldHudSnapshot, LoadingStage, OverlayCommand};
+use crate::overlay_ui::{
+    COL_ACCENT_BLUE, DEFAULT_RP_PED_MODEL, InWorldHudSnapshot, LoadingStage, NametagRender,
+    OverlayCommand, RadarBlipRender, WorldMarkerRender, WorldTextRender,
+};
 use crate::pause_ui::{PauseUiHooks, pause_ui_hooks_enabled};
 use crate::story_purge::StoryPurgeHooks;
 use crate::world_sync::{
     ENTITY_HANDLE_OFF, ENTITY_TYPE_OFF, ENTITY_TYPE_VEHICLE, PED_COMP_PHYSICS_SLOT,
     PED_COMP_VEHICLE_SLOT, PED_IN_VEHICLE_BIT, PED_PHYSICS_VEL_OFF, PED_VEHICLE_FLAGS_OFF,
     PED_VEHICLE_PTR_OFF, StandaloneWorldSync, build_vehicle_seat_occupants,
-    compute_local_player_flags, engine_detect_local_vehicle_seat, engine_equip_ped_weapon,
-    engine_is_ped_dead_or_fatal, engine_read_ped_health, engine_read_ped_weapon_hash,
-    engine_set_ped_downed, engine_set_ped_health, find_shot_target_hit, is_valid_world_pos,
-    normalize_weapon_hash,
+    compute_local_player_flags, engine_create_coord_blip, engine_detect_local_vehicle_seat,
+    engine_equip_ped_weapon, engine_is_ped_dead_or_fatal, engine_read_ped_health,
+    engine_read_ped_weapon_hash, engine_remove_native_blip, engine_set_ped_downed,
+    engine_set_ped_health, find_shot_target_hit, is_valid_world_pos, normalize_weapon_hash,
 };
 
 /// host engine world sector scale (`32.0f` per sector).
@@ -177,6 +180,92 @@ pub fn apply_env_connect_overrides(
 static BLIPS_SWEPT: AtomicU64 = AtomicU64::new(0);
 
 static RUNTIME: OnceLock<Mutex<AsiRuntime>> = OnceLock::new();
+/// Explicit allowlist of native MP script blip handles (`[CBlip + 0x140]`) that the 1 Hz
+/// story-blip sweeper (`sweep_story_blips_at`) must NEVER hide.
+static MP_BLIP_ALLOWLIST: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
+
+fn mp_blip_allowlist_lock() -> &'static Mutex<HashSet<u32>> {
+    MP_BLIP_ALLOWLIST.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Adds a native MP blip handle to [`MP_BLIP_ALLOWLIST`] so story-blip sweep preserves it.
+pub fn mp_blip_allowlist_insert(handle: u32) {
+    if handle == 0 {
+        return;
+    }
+    if let Ok(mut set) = mp_blip_allowlist_lock().lock() {
+        set.insert(handle);
+    }
+}
+
+/// Removes a native MP blip handle from [`MP_BLIP_ALLOWLIST`].
+pub fn mp_blip_allowlist_remove(handle: u32) {
+    if let Ok(mut set) = mp_blip_allowlist_lock().lock() {
+        set.remove(&handle);
+    }
+}
+
+/// Clears all handles from [`MP_BLIP_ALLOWLIST`] (called on disconnect / detach).
+pub fn mp_blip_allowlist_clear() {
+    if let Ok(mut set) = mp_blip_allowlist_lock().lock() {
+        set.clear();
+    }
+}
+
+/// Returns `true` if `handle` is protected inside [`MP_BLIP_ALLOWLIST`].
+pub fn mp_blip_allowlist_contains(handle: u32) -> bool {
+    mp_blip_allowlist_lock()
+        .lock()
+        .is_ok_and(|set| set.contains(&handle))
+}
+
+/// Canonical gameplay controls tracked by client Lua `IsControlJustPressed(controlName)`.
+pub const TRACKED_GAMEPLAY_CONTROLS: &[(&str, i32)] = &[
+    ("E", 0x45),
+    ("G", 0x47),
+    ("L", 0x4C),
+    ("TAB", 0x09),
+    ("I", 0x49),
+    ("M", 0x4D),
+    ("ALT", 0x12),
+];
+
+/// Pure edge-detector for [`TRACKED_GAMEPLAY_CONTROLS`]: returns newly pressed controls when
+/// `suppressed == false` and ALWAYS returns an empty set when `suppressed == true` (chat / F8 / NUI).
+pub fn compute_control_edges_from_mask(
+    prev_mask: &mut u16,
+    cur_mask: u16,
+    suppressed: bool,
+) -> BTreeSet<String> {
+    let rising = cur_mask & !*prev_mask;
+    *prev_mask = cur_mask;
+    let mut out = BTreeSet::new();
+    if suppressed {
+        return out;
+    }
+    for (idx, &(name, _)) in TRACKED_GAMEPLAY_CONTROLS.iter().enumerate() {
+        if (rising & (1u16 << idx)) != 0 {
+            out.insert(name.to_owned());
+        }
+    }
+    out
+}
+
+fn poll_gameplay_control_edges(prev_mask: &mut u16, suppressed: bool) -> BTreeSet<String> {
+    let mut cur_mask = 0u16;
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+        for (idx, &(_, vk)) in TRACKED_GAMEPLAY_CONTROLS.iter().enumerate() {
+            // SAFETY: Win32 `GetAsyncKeyState` is safe to poll from any thread.
+            let down = unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 };
+            if down {
+                cur_mask |= 1u16 << idx;
+            }
+        }
+    }
+    compute_control_edges_from_mask(prev_mask, cur_mask, suppressed)
+}
 
 /// Lock-free `HINSTANCE` recorder called strictly inside `DllMain(DLL_PROCESS_ATTACH)`.
 #[inline]
@@ -382,6 +471,9 @@ pub struct AsiRuntime {
     scratch_remote_peds: Vec<(PlayerId, PlayerState)>,
     scratch_remote_vehs: Vec<(NetEntityId, VehicleState)>,
     scratch_speaker_positions: HashMap<PlayerId, [f32; 3]>,
+    active_speakers: HashMap<PlayerId, Instant>,
+    script_to_native_blips: HashMap<u32, u32>,
+    prev_control_keys_down: u16,
 }
 
 // SAFETY: `AsiRuntime` is strictly synchronized behind the global `RUNTIME` `Mutex`.
@@ -444,6 +536,9 @@ impl AsiRuntime {
             scratch_remote_peds: Vec::new(),
             scratch_remote_vehs: Vec::new(),
             scratch_speaker_positions: HashMap::new(),
+            active_speakers: HashMap::new(),
+            script_to_native_blips: HashMap::new(),
+            prev_control_keys_down: 0,
         }
     }
 
@@ -753,6 +848,7 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
         if let Some(mp_dir) = ini_path.parent() {
             let _ = crate::crash::install_veh_crash_handler(mp_dir);
         }
+        crate::overlay_d3d12::set_live_camera_source(Some((title.base, title.world_3d_sync)));
         crate::crash::set_title_span(title.base, title.size);
         rt.config_path = Some(ini_path);
         rt.ensure_identity_loaded();
@@ -1079,13 +1175,18 @@ pub fn mark_detaching() {
 /// `FreeLibrary` `DLL_PROCESS_DETACH` where `reserved == null`).
 pub fn detach() {
     mark_detaching();
+    crate::overlay_d3d12::set_live_camera_source(None);
     crate::overlay_d3d12::uninstall_overlay_hooks();
     crate::crash::uninstall_veh_crash_handler();
+    mp_blip_allowlist_clear();
     if let Ok(mut rt) = runtime_lock().lock() {
         rt.transport.disconnect("dll detach");
         rt.voice = None;
         rt.resources.unload_all();
         rt.world_sync.clear_tracking();
+        rt.script_to_native_blips.clear();
+        rt.active_speakers.clear();
+        rt.prev_control_keys_down = 0;
         rt.story_purge_hooks = None;
         rt.pause_ui_hooks = None;
         rt.weapon_fire_hook = None;
@@ -1287,6 +1388,47 @@ fn apply_client_script_flush(rt: &mut AsiRuntime, flush: ClientScriptFlush) {
             focus.keep_input,
         );
     }
+    let local_pid = rt.transport.local_player_id().unwrap_or(PlayerId::NONE);
+    for op in flush.client_world_ops {
+        match op {
+            ClientWorldOp::PlayEmote {
+                dict_hash,
+                clip_hash,
+                flags,
+                ..
+            } => {
+                let anim = AnimSync {
+                    player_id: local_pid,
+                    dict_hash,
+                    clip_hash,
+                    phase: 0.0,
+                    speed: 1.0,
+                    flags,
+                };
+                let _ = rt.transport.send_anim_sync(&anim);
+                if local_pid.is_valid() {
+                    rt.world_sync.queue_anim_sync(anim);
+                }
+            }
+            ClientWorldOp::StopEmote => {
+                let anim = AnimSync {
+                    player_id: local_pid,
+                    dict_hash: 0,
+                    clip_hash: 0,
+                    phase: 0.0,
+                    speed: 0.0,
+                    flags: 0,
+                };
+                let _ = rt.transport.send_anim_sync(&anim);
+                if local_pid.is_valid() {
+                    rt.world_sync.queue_anim_sync(anim);
+                }
+            }
+            ClientWorldOp::SubmitShopAppearance(req) => {
+                let _ = rt.transport.send_shop_appearance(&req);
+            }
+        }
+    }
 }
 
 /// Polls `rt.transport` and processes connection/chat/world events. Safe to invoke from either
@@ -1379,6 +1521,24 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
                 crate::diag_log::log("disconnected", &format!("reason={reason}"));
                 rt.voice = None;
                 rt.resources.unload_all();
+                if let Some(title) = rt.title {
+                    for (_, native_handle) in rt.script_to_native_blips.drain() {
+                        mp_blip_allowlist_remove(native_handle);
+                        // SAFETY: title base is valid while attached.
+                        let _ = unsafe {
+                            engine_remove_native_blip(
+                                title.base,
+                                &title.world_3d_sync,
+                                native_handle,
+                            )
+                        };
+                    }
+                } else {
+                    rt.script_to_native_blips.clear();
+                }
+                mp_blip_allowlist_clear();
+                rt.active_speakers.clear();
+                rt.prev_control_keys_down = 0;
                 rt.connected_at = None;
                 rt.entered_world_notified = false;
                 rt.pending_despawn_all = true;
@@ -1477,6 +1637,9 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
             WorldSyncEvent::DoorState(door) => {
                 rt.world_sync.queue_door_state(door);
             }
+            WorldSyncEvent::AnimSync(anim) => {
+                rt.world_sync.queue_anim_sync(anim);
+            }
             WorldSyncEvent::ServerRespawn(respawn) => {
                 if is_valid_world_pos(respawn.pos) {
                     crate::diag_log::log(
@@ -1543,6 +1706,7 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
                 voice_ptt: rt.voice_ptt,
                 voice_range: rt.voice_range,
                 peers,
+                ..InWorldHudSnapshot::default()
             });
         }
         crate::diag_log::log(
@@ -1966,6 +2130,59 @@ fn run_script_tick_inner(paused: bool) {
                 rt_ref.scratch_remote_vehs.push((vid, vst.clone()));
             }
             let control_env = rt_ref.config.switches.server_controls_time_weather;
+
+            // Reconcile client Lua script blips with real native minimap/pause map blips
+            // protected by `MP_BLIP_ALLOWLIST` (gracefully falling back to 2D radar blips if
+            // native blip AOBs are absent on an alternate host build).
+            let script_blips = rt_ref.resources.active_blips();
+            let active_script_ids: HashSet<u32> = script_blips.iter().map(|b| b.id).collect();
+            let mut removed_script_ids: Vec<u32> = Vec::new();
+            for (&sid, &native_h) in &rt_ref.script_to_native_blips {
+                if !active_script_ids.contains(&sid) {
+                    removed_script_ids.push(sid);
+                    mp_blip_allowlist_remove(native_h);
+                    // SAFETY: running on main script tick thread with valid `title`.
+                    let _ = unsafe {
+                        engine_remove_native_blip(title.base, &title.world_3d_sync, native_h)
+                    };
+                }
+            }
+            for sid in removed_script_ids {
+                rt_ref.script_to_native_blips.remove(&sid);
+            }
+            let mut fallback_radar_blips: Vec<RadarBlipRender> = Vec::new();
+            for sb in &script_blips {
+                if let std::collections::hash_map::Entry::Vacant(e) =
+                    rt_ref.script_to_native_blips.entry(sb.id)
+                {
+                    // SAFETY: running on main script tick thread with valid `title`.
+                    if let Some(native_h) = unsafe {
+                        engine_create_coord_blip(
+                            title.base,
+                            &title.world_3d_sync,
+                            sb.pos,
+                            sb.sprite,
+                            sb.color,
+                        )
+                    } {
+                        mp_blip_allowlist_insert(native_h);
+                        e.insert(native_h);
+                    } else {
+                        fallback_radar_blips.push(RadarBlipRender {
+                            id: sb.id,
+                            pos: sb.pos,
+                            label: sb.label.clone(),
+                            color: COL_ACCENT_BLUE,
+                        });
+                    }
+                }
+            }
+
+            // Expire inactive remote voice speakers (> 450 ms since last voice frame).
+            rt_ref
+                .active_speakers
+                .retain(|_, ts| now.saturating_duration_since(*ts) <= Duration::from_millis(450));
+
             if crate::overlay_d3d12::is_overlay_active() {
                 crate::overlay_d3d12::notify_entered_world();
                 let sum = rt_ref.transport.summary();
@@ -1979,6 +2196,69 @@ fn run_script_tick_inner(paused: bool) {
                     .iter()
                     .map(|(&pid, rp)| (pid.raw(), rp.nickname.clone()))
                     .collect();
+                let world_markers = rt_ref
+                    .resources
+                    .active_world_markers()
+                    .into_iter()
+                    .map(|m| WorldMarkerRender {
+                        handle: m.id,
+                        kind: m.kind,
+                        pos: m.pos,
+                        scale: m.scale,
+                        color: m.color,
+                        draw_dist: m.draw_dist,
+                    })
+                    .collect();
+                let world_texts = rt_ref
+                    .resources
+                    .active_world_texts()
+                    .into_iter()
+                    .map(|t| WorldTextRender {
+                        handle: t.id,
+                        pos: t.pos,
+                        text: t.text,
+                        max_dist: t.max_dist,
+                    })
+                    .collect();
+                let mut nametags = Vec::with_capacity(rt_ref.scratch_remote_peds.len());
+                let remote_meta = rt_ref.transport.remote_players();
+                let bags = rt_ref.transport.state_bags();
+                for &(pid, ref st) in &rt_ref.scratch_remote_peds {
+                    let name = remote_meta
+                        .get(&pid)
+                        .map(|rp| rp.nickname.clone())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| format!("Player {}", pid.raw()));
+                    let downed = matches!(
+                        bags.get(BagTarget::Player(pid), "player:downed"),
+                        Some(BagValue::Bool(true))
+                    ) || (st.flags & player_flags::DEAD) != 0;
+                    let speaking = rt_ref.active_speakers.contains_key(&pid);
+                    let hp_ratio = if downed {
+                        0.0
+                    } else {
+                        match bags.get(BagTarget::Player(pid), "player:health") {
+                            Some(BagValue::Float(f)) if f.is_finite() => {
+                                ((*f as f32) / 100.0).clamp(0.0, 1.0)
+                            }
+                            Some(BagValue::Int(i)) => ((*i as f32) / 100.0).clamp(0.0, 1.0),
+                            _ => 1.0,
+                        }
+                    };
+                    nametags.push(NametagRender {
+                        player_id: pid.raw(),
+                        name,
+                        world_pos: [st.pos[0], st.pos[1], st.pos[2] + 1.15],
+                        health_ratio: hp_ratio,
+                        downed,
+                        speaking,
+                    });
+                }
+                let camera = crate::overlay_d3d12::read_live_camera_snapshot(
+                    title.base,
+                    &title.world_3d_sync,
+                    false,
+                );
                 crate::overlay_d3d12::update_hud_snapshot(InWorldHudSnapshot {
                     connection_status: sum.status.as_str().to_owned(),
                     server_name: sum.server_name,
@@ -1998,8 +2278,24 @@ fn run_script_tick_inner(paused: bool) {
                     voice_ptt: rt_ref.voice_ptt,
                     voice_range: rt_ref.voice_range,
                     peers,
+                    camera,
+                    world_markers,
+                    world_texts,
+                    nametags,
+                    radar_blips: fallback_radar_blips,
                 });
             }
+
+            // Poll edge-triggered gameplay controls (`E`, `G`, `L`, `Tab`, `I`, `M`, `Alt`) for
+            // client Lua `IsControlJustPressed`, suppressed whenever chat / F8 / focused NUI is open.
+            let input_suppressed = crate::overlay_d3d12::is_gameplay_input_suppressed();
+            let pressed_edges = poll_gameplay_control_edges(
+                &mut rt_ref.prev_control_keys_down,
+                input_suppressed,
+            );
+            rt_ref
+                .resources
+                .set_control_input_state(pressed_edges, input_suppressed);
 
             // Attach live WebView2 NUI compositor to the captured game HWND with isolated
             // `<data-mp>\nui-cache\` profile (automatic HeadlessFallback if runtime is absent).
@@ -2035,10 +2331,12 @@ fn run_script_tick_inner(paused: bool) {
                 Some(&native_snap),
             );
             apply_client_script_flush(rt_ref, lua_flush);
+            let local_pid = rt_ref.transport.local_player_id();
             // SAFETY: running on main script tick thread with valid `title`.
             unsafe {
                 rt_ref.world_sync.step_main_thread(
                     title,
+                    local_pid,
                     local_ped,
                     lp.pos,
                     local_veh_ptr,
@@ -2086,6 +2384,11 @@ fn run_script_tick_inner(paused: bool) {
                 rt_ref.ensure_voice_initialized();
                 let local_id = rt_ref.transport.local_player_id();
                 let incoming_voice = rt_ref.transport.drain_voice_frames();
+                for vf in &incoming_voice {
+                    if vf.speaker_id.is_valid() {
+                        rt_ref.active_speakers.insert(vf.speaker_id, now);
+                    }
+                }
                 if let Some(ref mut voice) = rt_ref.voice {
                     if let Some(lid) = local_id {
                         for _ in 0..4 {
@@ -2490,6 +2793,21 @@ pub fn sweep_story_blips_at(
     ped_pool_global: usize,
     local_ped: usize,
 ) -> usize {
+    let allowlist = mp_blip_allowlist_lock()
+        .lock()
+        .map(|s| s.clone())
+        .unwrap_or_default();
+    sweep_story_blips_with_allowlist(blip_pool_global, ped_pool_global, local_ped, &allowlist)
+}
+
+/// Pure testable variant of [`sweep_story_blips_at`] taking an explicit `allowlist` of native MP
+/// blip handles (`[CBlip + 0x140]`) that must NEVER be hidden by the story-blip sweeper.
+pub fn sweep_story_blips_with_allowlist(
+    blip_pool_global: usize,
+    ped_pool_global: usize,
+    local_ped: usize,
+    mp_blip_allowlist: &HashSet<u32>,
+) -> usize {
     let Some(pool_ptr) = read_u64_safe(blip_pool_global)
         .map(untag_ptr)
         .filter(|&p| p != 0)
@@ -2543,6 +2861,11 @@ pub fn sweep_story_blips_at(
 
         let name_hash = unsafe { std::ptr::read_unaligned((blip + 0x88) as *const u32) };
         if name_hash == BLIP_COMPASS_HASH {
+            continue;
+        }
+        // Preserve MP script blips explicitly registered in `MP_BLIP_ALLOWLIST` (`[CBlip + 0x140]`).
+        let blip_handle = unsafe { std::ptr::read_unaligned((blip + 0x140) as *const u32) };
+        if blip_handle != 0 && mp_blip_allowlist.contains(&blip_handle) {
             continue;
         }
 
@@ -2904,6 +3227,7 @@ mod tests {
             world_sync: None,
             extended_sync: ResolvedExtendedSync::default(),
             combat_veh_sync: ResolvedCombatVehicleSync::default(),
+            world_3d_sync: crate::discovery::ResolvedWorld3dSync::default(),
         };
 
         assert!(

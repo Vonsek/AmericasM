@@ -53,8 +53,11 @@ pub const COL_ACCENT_GREEN: [u8; 4] = [0x5B, 0x8E, 0x1C, 0xFF];
 pub const COL_ACCENT_GREEN_HOVER: [u8; 4] = [0x6E, 0xAA, 0x24, 0xFF];
 pub const COL_ACCENT_BLUE: [u8; 4] = [0x4C, 0xA3, 0xE8, 0xFF];
 pub const COL_STATUS_ONLINE: [u8; 4] = [0x38, 0xB2, 0x61, 0xFF];
+pub const COL_HEALTH_MID: [u8; 4] = [0xE0, 0xA3, 0x26, 0xFF];
 pub const COL_STATUS_WARN: [u8; 4] = [0xD9, 0x77, 0x06, 0xFF];
 pub const COL_DANGER: [u8; 4] = [0xD9, 0x44, 0x44, 0xFF];
+/// Maximum distance in meters at which overhead player nametags are rendered.
+pub const NAMETAG_MAX_DIST: f32 = 25.0;
 pub const COL_TEXT_PRIMARY: [u8; 4] = [0xE6, 0xEC, 0xF5, 0xFF];
 pub const COL_TEXT_MUTED: [u8; 4] = [0x8B, 0x99, 0xAD, 0xFF];
 pub const COL_CONSOLE_BG: [u8; 4] = [0x11, 0x16, 0x1E, 0xFF];
@@ -216,6 +219,56 @@ pub enum OverlayCommand {
     },
 }
 
+/// Live camera projection state sampled from `grcViewport` for native-framerate 3D overlays.
+#[derive(Copy, Clone, Debug)]
+pub struct CameraProjectionSnapshot {
+    pub view_proj: [[f32; 4]; 4],
+    pub cam_pos: [f32; 3],
+    pub cam_fwd: [f32; 3],
+}
+
+/// Declarative 3D ground/world marker registered via client Lua `RegisterWorldMarker`.
+#[derive(Clone, Debug)]
+pub struct WorldMarkerRender {
+    pub handle: u32,
+    /// `0` = ground ring/cylinder, `1` = vertical chevron/diamond, `2` = tall zone ring.
+    pub kind: u8,
+    pub pos: [f32; 3],
+    pub scale: [f32; 3],
+    pub color: [u8; 4],
+    pub draw_dist: f32,
+}
+
+/// Declarative floating 3D world prompt / `DrawText3D` entry registered via `RegisterWorldText`.
+#[derive(Clone, Debug)]
+pub struct WorldTextRender {
+    pub handle: u32,
+    pub pos: [f32; 3],
+    pub text: String,
+    pub max_dist: f32,
+}
+
+/// Overhead player nametag snapshot rendered within [`NAMETAG_MAX_DIST`] (25 m).
+#[derive(Clone, Debug)]
+pub struct NametagRender {
+    pub player_id: u16,
+    pub name: String,
+    pub world_pos: [f32; 3],
+    /// Normalized health ratio in `[0.0, 1.0]`.
+    pub health_ratio: f32,
+    pub downed: bool,
+    pub speaking: bool,
+}
+
+/// Fallback 2D compass/radar blip entry used only if native minimap blip AOBs are absent.
+#[derive(Clone, Debug)]
+pub struct RadarBlipRender {
+    pub id: u32,
+    pub pos: [f32; 3],
+    pub label: String,
+    pub color: [u8; 4],
+}
+
 /// Live in-world HUD & console status snapshot supplied by [`crate::runtime`] on each frame.
 #[derive(Clone, Debug, Default)]
 pub struct InWorldHudSnapshot {
@@ -234,6 +287,11 @@ pub struct InWorldHudSnapshot {
     pub voice_ptt: bool,
     pub voice_range: VoiceRange,
     pub peers: Vec<(u16, String)>,
+    pub camera: Option<CameraProjectionSnapshot>,
+    pub world_markers: Vec<WorldMarkerRender>,
+    pub world_texts: Vec<WorldTextRender>,
+    pub nametags: Vec<NametagRender>,
+    pub radar_blips: Vec<RadarBlipRender>,
 }
 
 /// CPU-side RGBA8 overlay framebuffer rendered cleanly with zero gradients.
@@ -298,6 +356,40 @@ impl OverlayCanvas {
         self.fill_rect(x, y + h - t, w, t, color);
         self.fill_rect(x, y, t, h, color);
         self.fill_rect(x + w - t, y, t, h, color);
+    }
+
+    /// Draws a crisp flat pixel line segment (Bresenham) with optional square brush thickness.
+    pub fn draw_line(
+        &mut self,
+        mut x0: i32,
+        mut y0: i32,
+        x1: i32,
+        y1: i32,
+        thickness: i32,
+        color: [u8; 4],
+    ) {
+        let t = thickness.max(1);
+        let dx = (x1 - x0).abs();
+        let dy = -(y1 - y0).abs();
+        let sx = if x0 < x1 { 1 } else { -1 };
+        let sy = if y0 < y1 { 1 } else { -1 };
+        let mut err = dx + dy;
+        let max_steps = (dx + (-dy) + 1).min(4096);
+        for _ in 0..max_steps {
+            self.fill_rect(x0, y0, t, t, color);
+            if x0 == x1 && y0 == y1 {
+                break;
+            }
+            let e2 = 2 * err;
+            if e2 >= dy {
+                err += dy;
+                x0 += sx;
+            }
+            if e2 <= dx {
+                err += dx;
+                y0 += sy;
+            }
+        }
     }
 
     pub fn draw_text(&mut self, x: i32, y: i32, text: &str, scale: i32, color: [u8; 4]) {
@@ -1843,6 +1935,9 @@ impl StandaloneOverlayUi {
         let w = canvas.width as i32;
         let h = canvas.height as i32;
 
+        // 0. Native-framerate 3D World Overlays (ground markers, floating prompts, overhead nametags).
+        render_world_3d_overlay(canvas, hud);
+
         // 1. Top-Right Cash / Bank Money HUD (state-bag driven; hidden if economy off).
         if hud.cash.is_some() || hud.bank.is_some() {
             let box_w = 230;
@@ -2633,6 +2728,321 @@ pub fn is_embedded_outfit_loaded() -> bool {
     #[cfg(not(windows))]
     {
         false
+    }
+}
+
+/// Selects the flat Design #2 health bar color for a normalized ratio in `[0.0, 1.0]`.
+#[inline]
+pub fn health_bar_color(ratio: f32) -> [u8; 4] {
+    if ratio >= 0.60 {
+        COL_STATUS_ONLINE
+    } else if ratio >= 0.30 {
+        COL_HEALTH_MID
+    } else {
+        COL_DANGER
+    }
+}
+
+#[inline]
+fn dist_3d(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let dx = a[0] - b[0];
+    let dy = a[1] - b[1];
+    let dz = a[2] - b[2];
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+/// Renders native-framerate 3D ground markers, floating world prompts (`DrawText3D`),
+/// overhead player nametags (within 25 m), and fallback radar blips in crisp Flat Industrial
+/// Design #2 style (zero gradients).
+pub fn render_world_3d_overlay(canvas: &mut OverlayCanvas, hud: &InWorldHudSnapshot) {
+    let vp_w = canvas.width as f32;
+    let vp_h = canvas.height as f32;
+
+    if let Some(cam) = hud.camera {
+        // 1. 3D Ground Markers (projected world-space rings / chevrons / pillars).
+        for m in &hud.world_markers {
+            let max_d = m.draw_dist.clamp(1.0, 500.0);
+            let dist = dist_3d(cam.cam_pos, m.pos);
+            if !dist.is_finite() || dist > max_d {
+                continue;
+            }
+            let rx = m.scale[0].clamp(0.15, 25.0);
+            let ry = m.scale[1].clamp(0.15, 25.0);
+            let rz = m.scale[2].clamp(0.15, 25.0);
+            let col = if m.color[3] == 0 {
+                COL_ACCENT_BLUE
+            } else {
+                [m.color[0], m.color[1], m.color[2], 0xFF]
+            };
+
+            match m.kind {
+                // Chevron / floating diamond marker above world point.
+                1 => {
+                    let top = [m.pos[0], m.pos[1], m.pos[2] + rz * 1.4];
+                    let bot = [m.pos[0], m.pos[1], m.pos[2] + rz * 0.4];
+                    let left = [m.pos[0] - rx * 0.5, m.pos[1], m.pos[2] + rz * 0.9];
+                    let right = [m.pos[0] + rx * 0.5, m.pos[1], m.pos[2] + rz * 0.9];
+                    let pts = [top, right, bot, left];
+                    let mut proj = [None; 4];
+                    for (i, p) in pts.iter().enumerate() {
+                        proj[i] = crate::overlay_d3d12::world_to_screen(
+                            *p,
+                            &cam.view_proj,
+                            vp_w,
+                            vp_h,
+                        );
+                    }
+                    for i in 0..4 {
+                        if let (Some((x0, y0, _)), Some((x1, y1, _))) = (proj[i], proj[(i + 1) % 4])
+                        {
+                            canvas.draw_line(
+                                x0.round() as i32,
+                                y0.round() as i32,
+                                x1.round() as i32,
+                                y1.round() as i32,
+                                2,
+                                col,
+                            );
+                        }
+                    }
+                }
+                // Ground ring / cylinder (0 = ground ring, 2 = double-ring pillar).
+                _ => {
+                    const SEGMENTS: usize = 16;
+                    let mut base_ring: [Option<(f32, f32, f32)>; SEGMENTS] = [None; SEGMENTS];
+                    let mut top_ring: [Option<(f32, f32, f32)>; SEGMENTS] = [None; SEGMENTS];
+                    let draw_top = m.kind == 2;
+                    for i in 0..SEGMENTS {
+                        let angle = (i as f32) * std::f32::consts::TAU / (SEGMENTS as f32);
+                        let wx = m.pos[0] + rx * angle.cos();
+                        let wy = m.pos[1] + ry * angle.sin();
+                        base_ring[i] = crate::overlay_d3d12::world_to_screen(
+                            [wx, wy, m.pos[2] + 0.05],
+                            &cam.view_proj,
+                            vp_w,
+                            vp_h,
+                        );
+                        if draw_top {
+                            top_ring[i] = crate::overlay_d3d12::world_to_screen(
+                                [wx, wy, m.pos[2] + rz],
+                                &cam.view_proj,
+                                vp_w,
+                                vp_h,
+                            );
+                        }
+                    }
+                    for i in 0..SEGMENTS {
+                        let next = (i + 1) % SEGMENTS;
+                        if let (Some((x0, y0, _)), Some((x1, y1, _))) =
+                            (base_ring[i], base_ring[next])
+                        {
+                            canvas.draw_line(
+                                x0.round() as i32,
+                                y0.round() as i32,
+                                x1.round() as i32,
+                                y1.round() as i32,
+                                2,
+                                col,
+                            );
+                        }
+                        if draw_top {
+                            if let (Some((x0, y0, _)), Some((x1, y1, _))) =
+                                (top_ring[i], top_ring[next])
+                            {
+                                canvas.draw_line(
+                                    x0.round() as i32,
+                                    y0.round() as i32,
+                                    x1.round() as i32,
+                                    y1.round() as i32,
+                                    1,
+                                    col,
+                                );
+                            }
+                            if i % 4 == 0
+                                && let (Some((x0, y0, _)), Some((x1, y1, _))) =
+                                    (base_ring[i], top_ring[i])
+                            {
+                                canvas.draw_line(
+                                    x0.round() as i32,
+                                    y0.round() as i32,
+                                    x1.round() as i32,
+                                    y1.round() as i32,
+                                    1,
+                                    col,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Floating 3D World Prompts & `DrawText3D` (`#171A21` + `1px #2E3A4B`).
+        let mut projected_texts: Vec<(f32, i32, i32, &str)> = Vec::new();
+        for wt in &hud.world_texts {
+            if wt.text.is_empty() {
+                continue;
+            }
+            let max_d = wt.max_dist.clamp(1.0, 250.0);
+            let dist = dist_3d(cam.cam_pos, wt.pos);
+            if !dist.is_finite() || dist > max_d {
+                continue;
+            }
+            if let Some((sx, sy, _)) =
+                crate::overlay_d3d12::world_to_screen(wt.pos, &cam.view_proj, vp_w, vp_h)
+            {
+                if sx < -200.0 || sx > vp_w + 200.0 || sy < -64.0 || sy > vp_h + 64.0 {
+                    continue;
+                }
+                projected_texts.push((dist, sx.round() as i32, sy.round() as i32, wt.text.as_str()));
+            }
+        }
+        // Back-to-front ordering so nearer prompts draw over farther ones cleanly.
+        projected_texts.sort_by(|a, b| b.0.total_cmp(&a.0));
+        for (_, sx, sy, text) in projected_texts {
+            let (tw, th) = OverlayCanvas::measure_text(text, OverlayFont::SegoeUi, 14, 600);
+            let pad_x = 10;
+            let pad_y = 5;
+            let bw = (tw + pad_x * 2).clamp(48, 380);
+            let bh = (th + pad_y * 2).max(24);
+            let bx = sx - bw / 2;
+            let by = sy - bh / 2;
+            canvas.fill_rect(bx, by, bw, bh, COL_BG_APP);
+            canvas.stroke_rect(bx, by, bw, bh, 1, COL_CONSOLE_BORDER);
+            canvas.draw_text_clipped(
+                bx + pad_x,
+                by + (bh - th) / 2,
+                bw - pad_x * 2,
+                text,
+                OverlayFont::SegoeUi,
+                14,
+                600,
+                COL_TEXT_PRIMARY,
+            );
+        }
+
+        // 3. Overhead Player Nametags (within 25 m: `Name (#ID)`, flat health bar, downed, voice).
+        let mut projected_tags: Vec<(f32, i32, i32, &NametagRender)> = Vec::new();
+        for tag in &hud.nametags {
+            let dist = dist_3d(cam.cam_pos, tag.world_pos);
+            if !dist.is_finite() || dist > NAMETAG_MAX_DIST {
+                continue;
+            }
+            if let Some((sx, sy, _)) =
+                crate::overlay_d3d12::world_to_screen(tag.world_pos, &cam.view_proj, vp_w, vp_h)
+            {
+                if sx < -180.0 || sx > vp_w + 180.0 || sy < -80.0 || sy > vp_h + 80.0 {
+                    continue;
+                }
+                projected_tags.push((dist, sx.round() as i32, sy.round() as i32, tag));
+            }
+        }
+        projected_tags.sort_by(|a, b| b.0.total_cmp(&a.0));
+        for (_, sx, sy, tag) in projected_tags {
+            let label = format!("{} (#{})", tag.name, tag.player_id);
+            let (tw, th) = OverlayCanvas::measure_text(&label, OverlayFont::SegoeUi, 14, 600);
+            let voice_extra = if tag.speaking { 18 } else { 0 };
+            let downed_extra = if tag.downed { 64 } else { 0 };
+            let pad_x = 8;
+            let bw = (tw + pad_x * 2 + voice_extra + downed_extra).clamp(96, 300);
+            let bar_h = 4;
+            let bh = th + 14 + bar_h;
+            let bx = sx - bw / 2;
+            let by = sy - bh;
+
+            // Flat Industrial #171A21 badge + 1px #2E3A4B border.
+            canvas.fill_rect(bx, by, bw, bh, COL_BG_APP);
+            canvas.stroke_rect(bx, by, bw, bh, 1, COL_CONSOLE_BORDER);
+
+            let mut text_x = bx + pad_x;
+            if tag.speaking {
+                // Crisp 3-bar flat speaker activity icon (#38B261).
+                let iy = by + 6;
+                canvas.fill_rect(text_x, iy + 5, 3, 5, COL_STATUS_ONLINE);
+                canvas.fill_rect(text_x + 4, iy + 2, 3, 8, COL_STATUS_ONLINE);
+                canvas.fill_rect(text_x + 8, iy, 3, 10, COL_STATUS_ONLINE);
+                text_x += voice_extra;
+            }
+
+            canvas.draw_text_clipped(
+                text_x,
+                by + 4,
+                (bw - (text_x - bx) - pad_x - downed_extra).max(20),
+                &label,
+                OverlayFont::SegoeUi,
+                14,
+                600,
+                COL_TEXT_PRIMARY,
+            );
+
+            if tag.downed {
+                let dx = bx + bw - downed_extra;
+                let dy = by + 4;
+                canvas.fill_rect(dx, dy, 56, 16, COL_DANGER);
+                canvas.draw_text_clipped(
+                    dx + 4,
+                    dy + 1,
+                    48,
+                    "DOWNED",
+                    OverlayFont::SegoeUi,
+                    11,
+                    700,
+                    COL_TEXT_PRIMARY,
+                );
+            }
+
+            // Flat health bar track + fill (`#38B261` / `#E0A326` / `#D94444`).
+            let track_x = bx + 6;
+            let track_y = by + bh - bar_h - 4;
+            let track_w = (bw - 12).max(16);
+            let ratio = tag.health_ratio.clamp(0.0, 1.0);
+            let fill_w = ((track_w as f32) * ratio).round() as i32;
+            canvas.fill_rect(track_x, track_y, track_w, bar_h, COL_BG_ROW_ALT);
+            if fill_w > 0 {
+                canvas.fill_rect(
+                    track_x,
+                    track_y,
+                    fill_w.min(track_w),
+                    bar_h,
+                    health_bar_color(ratio),
+                );
+            }
+        }
+    }
+
+    // 4. Fallback 2D Compass / Radar Blip strip (active only when native minimap blips unavailable).
+    if !hud.radar_blips.is_empty()
+        && let Some(cam) = hud.camera
+    {
+        let compass_w = 340;
+        let compass_h = 22;
+        let cx0 = (canvas.width as i32 - compass_w) / 2;
+        let cy0 = 58;
+        canvas.fill_rect(cx0, cy0, compass_w, compass_h, COL_BG_APP);
+        canvas.stroke_rect(cx0, cy0, compass_w, compass_h, 1, COL_CONSOLE_BORDER);
+
+        let cam_yaw = cam.cam_fwd[1].atan2(cam.cam_fwd[0]);
+        for blip in hud.radar_blips.iter().take(16) {
+            let dx = blip.pos[0] - cam.cam_pos[0];
+            let dy = blip.pos[1] - cam.cam_pos[1];
+            let target_yaw = dy.atan2(dx);
+            let mut rel = target_yaw - cam_yaw;
+            while rel > std::f32::consts::PI {
+                rel -= std::f32::consts::TAU;
+            }
+            while rel < -std::f32::consts::PI {
+                rel += std::f32::consts::TAU;
+            }
+            // Map [-PI/2, +PI/2] across compass bar.
+            let norm = (rel / (std::f32::consts::FRAC_PI_2)).clamp(-1.0, 1.0);
+            let px = cx0 + compass_w / 2 - (norm * ((compass_w / 2 - 10) as f32)).round() as i32;
+            let col = if blip.color[3] == 0 {
+                COL_ACCENT_BLUE
+            } else {
+                [blip.color[0], blip.color[1], blip.color[2], 0xFF]
+            };
+            canvas.fill_rect(px - 3, cy0 + 7, 6, 8, col);
+        }
     }
 }
 

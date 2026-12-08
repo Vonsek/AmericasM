@@ -17,7 +17,9 @@ pub mod value;
 
 use std::sync::{Arc, Mutex};
 
-use americasm_proto::{BagTarget, BagValue, EventTarget, NetEntityId, PlayerId, ShopZone};
+use americasm_proto::{
+    BagTarget, BagValue, EventTarget, NetEntityId, PlayerId, ShopAppearanceRequest, ShopZone,
+};
 use americasm_resources::ResourceBundle;
 use thiserror::Error;
 
@@ -36,11 +38,13 @@ pub use db::{
 };
 pub use docs::{ApiDocEntry, ApiParamDoc, BUILTIN_API_DOCS};
 pub use host::{
-    CapabilityPolicy, CoalescedBagQueue, DeferralAction, DeferralKind, InMemoryHostApi,
-    LocalPlayerSnapshot, MAX_BLIPS_PER_RESOURCE, MAX_HUD_TEXT_BYTES, MAX_NUI_CALLBACKS_PER_TICK,
-    MAX_NUI_JSON_BYTES, NuiFocusKeepInputUpdate, NuiFocusUpdate, NuiOutboundMessage, OutboundEvent,
-    RoutingBucketOp, ScriptBlip, ScriptCommand, ScriptHudNotice, ScriptKeyMapping, ServerWorldOp,
-    SpawnVehicleOpts,
+    CapabilityPolicy, ClientWorldOp, CoalescedBagQueue, DeferralAction, DeferralKind,
+    InMemoryHostApi, LocalPlayerSnapshot, MAX_BLIPS_PER_RESOURCE, MAX_HUD_TEXT_BYTES,
+    MAX_MARKERS_PER_RESOURCE, MAX_NUI_CALLBACKS_PER_TICK, MAX_NUI_JSON_BYTES,
+    MAX_WORLD_TEXTS_PER_RESOURCE, NuiFocusKeepInputUpdate, NuiFocusUpdate, NuiOutboundMessage,
+    OutboundEvent, RoutingBucketOp, ScriptBlip, ScriptCommand, ScriptHudNotice, ScriptKeyMapping,
+    ScriptWorldMarker, ScriptWorldText, ServerWorldOp, SpawnVehicleOpts, SpawnWorldPropOpts,
+    normalize_control_name,
 };
 pub use ownership::{DisposalReport, OwnedHandle, OwnedKind, ResourceOwnershipRegistry};
 pub use value::{
@@ -285,6 +289,99 @@ pub trait ScriptHostApi: Send + Sync {
         self.add_blip_for_coord(resource, pos, label)
     }
 
+    /// Creates a styled resource-owned coordinate blip (`sprite`, `color`) with an explicit handle ID.
+    fn add_blip_for_coord_styled_with_id(
+        &self,
+        resource: &str,
+        blip_id: u32,
+        pos: [f32; 3],
+        label: &str,
+        _sprite: u32,
+        _color: u32,
+    ) -> Result<u32, ScriptError> {
+        self.add_blip_for_coord_with_id(resource, blip_id, pos, label)
+    }
+
+    /// Registers a client-side declarative 3D ground marker (capped at [`MAX_MARKERS_PER_RESOURCE`]).
+    #[allow(clippy::too_many_arguments)]
+    fn register_world_marker_with_id(
+        &self,
+        _resource: &str,
+        _marker_id: u32,
+        _kind: u8,
+        _pos: [f32; 3],
+        _scale: [f32; 3],
+        _color: [u8; 4],
+        _draw_dist: f32,
+    ) -> Result<u32, ScriptError> {
+        Ok(0)
+    }
+
+    /// Monotonic lower-bound hint for the next unused 3D world marker handle.
+    fn next_world_marker_id_hint(&self) -> u32 {
+        1
+    }
+
+    /// Removes a resource-owned 3D ground marker by handle.
+    fn remove_world_marker(&self, _resource: &str, _marker_id: u32) -> bool {
+        false
+    }
+
+    /// Registers a client-side declarative 3D floating world prompt (`DrawText3D`, capped at
+    /// [`MAX_WORLD_TEXTS_PER_RESOURCE`]).
+    fn register_world_text_with_id(
+        &self,
+        _resource: &str,
+        _text_id: u32,
+        _pos: [f32; 3],
+        _text: &str,
+        _max_dist: f32,
+    ) -> Result<u32, ScriptError> {
+        Ok(0)
+    }
+
+    /// Monotonic lower-bound hint for the next unused 3D world text handle.
+    fn next_world_text_id_hint(&self) -> u32 {
+        1
+    }
+
+    /// Removes a resource-owned floating 3D world text prompt by handle.
+    fn remove_world_text(&self, _resource: &str, _text_id: u32) -> bool {
+        false
+    }
+
+    /// Plays a synced emote/animation (`ReliableMsg::AnimSync`) on the local player.
+    fn play_emote(
+        &self,
+        _resource: &str,
+        _dict_hash: u32,
+        _clip_hash: u32,
+        _flags: u32,
+        _prop_model: u64,
+    ) -> Result<bool, ScriptError> {
+        Ok(false)
+    }
+
+    /// Stops any active synced emote on the local player.
+    fn stop_emote(&self, _resource: &str) -> Result<bool, ScriptError> {
+        Ok(false)
+    }
+
+    /// Submits a shop-gated clothing/barber appearance update (`ReliableMsg::ShopAppearance`).
+    fn submit_shop_appearance(
+        &self,
+        _resource: &str,
+        _req: ShopAppearanceRequest,
+    ) -> Result<bool, ScriptError> {
+        Ok(false)
+    }
+
+    /// Returns `true` if `control` (e.g. `"E"`, `"G"`, `"Alt"`) was edge-pressed this tick AND
+    /// gameplay input is not suppressed by chat, `F8` console, or focused NUI.
+    fn is_control_just_pressed(&self, _control: &str) -> bool {
+        false
+    }
+
     /// Returns a monotonic lower-bound hint for the next unused blip ID on this host.
     fn next_blip_id_hint(&self) -> u32 {
         1
@@ -419,6 +516,41 @@ pub trait ScriptHostApi: Send + Sync {
         _door_hash: u32,
         _locked: bool,
         _open_ratio: f32,
+    ) -> Result<bool, ScriptError> {
+        Ok(false)
+    }
+
+    /// Spawns a server-authoritative `WorldProp`, tracked in `ResourceOwnershipRegistry` unless
+    /// `opts.persist == true`. Gated by `ResourceCapability::EntitySpawn` for `api_version >= 2`.
+    fn spawn_world_prop(
+        &self,
+        _resource: &str,
+        _model_hash: u64,
+        _pos: [f32; 3],
+        _heading: f32,
+        _opts: SpawnWorldPropOpts,
+    ) -> Result<NetEntityId, ScriptError> {
+        Ok(NetEntityId::NONE)
+    }
+
+    /// Spawns a server-authoritative `WorldProp` with a pre-assigned `NetEntityId`.
+    fn spawn_world_prop_with_id(
+        &self,
+        resource: &str,
+        _net_id: NetEntityId,
+        model_hash: u64,
+        pos: [f32; 3],
+        heading: f32,
+        opts: SpawnWorldPropOpts,
+    ) -> Result<NetEntityId, ScriptError> {
+        self.spawn_world_prop(resource, model_hash, pos, heading, opts)
+    }
+
+    /// Deletes a server-authoritative `WorldProp` by `net_id`.
+    fn delete_world_prop(
+        &self,
+        _resource: &str,
+        _net_id: NetEntityId,
     ) -> Result<bool, ScriptError> {
         Ok(false)
     }

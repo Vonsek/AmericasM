@@ -6,7 +6,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 use americasm_proto::{
-    BagTarget, BagValue, EventTarget, NetEntityId, PlayerId, ShopZone, StateBagStore,
+    BagTarget, BagValue, EventTarget, NetEntityId, PlayerId, ShopAppearanceRequest, ShopZone,
+    StateBagStore,
 };
 use americasm_resources::{CapabilitiesManifest, ResourceCapability};
 
@@ -112,6 +113,12 @@ pub struct ScriptCommand {
 /// Maximum active coordinate blips a single script resource may register simultaneously.
 pub const MAX_BLIPS_PER_RESOURCE: usize = 64;
 
+/// Maximum active 3D ground markers a single client resource may register simultaneously.
+pub const MAX_MARKERS_PER_RESOURCE: usize = 128;
+
+/// Maximum active floating 3D world text entries a single client resource may register simultaneously.
+pub const MAX_WORLD_TEXTS_PER_RESOURCE: usize = 128;
+
 /// Maximum UTF-8 byte length accepted for `ShowNotification` / `ShowHelpText`.
 pub const MAX_HUD_TEXT_BYTES: usize = 256;
 
@@ -161,6 +168,72 @@ pub struct ScriptBlip {
     pub resource: String,
     pub pos: [f32; 3],
     pub label: String,
+    pub sprite: u32,
+    pub color: u32,
+}
+
+/// Resource-owned declarative 3D ground/world marker registered via `RegisterWorldMarker`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScriptWorldMarker {
+    pub id: u32,
+    pub resource: String,
+    pub kind: u8,
+    pub pos: [f32; 3],
+    pub scale: [f32; 3],
+    pub color: [u8; 4],
+    pub draw_dist: f32,
+}
+
+/// Resource-owned declarative floating 3D world prompt registered via `RegisterWorldText`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScriptWorldText {
+    pub id: u32,
+    pub resource: String,
+    pub pos: [f32; 3],
+    pub text: String,
+    pub max_dist: f32,
+}
+
+/// Queued client-side 3D world interaction / emote / shop appearance mutation emitted by client Lua.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ClientWorldOp {
+    PlayEmote {
+        dict_hash: u32,
+        clip_hash: u32,
+        flags: u32,
+        prop_model: u64,
+    },
+    StopEmote,
+    SubmitShopAppearance(ShopAppearanceRequest),
+}
+
+/// Optional metadata supplied to server Lua `SpawnWorldProp(modelHash, x, y, z, heading, opts)`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpawnWorldPropOpts {
+    pub frozen: bool,
+    pub routing_bucket: u32,
+    pub persist: bool,
+    pub meta_json: String,
+}
+
+impl Default for SpawnWorldPropOpts {
+    fn default() -> Self {
+        Self {
+            frozen: true,
+            routing_bucket: 0,
+            persist: false,
+            meta_json: String::new(),
+        }
+    }
+}
+
+/// Normalizes a control name (e.g. `"[E]"`, `"e"`, `"Tab"`, `"Alt"`) to a canonical uppercase key.
+pub fn normalize_control_name(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim()
+        .to_ascii_uppercase()
 }
 
 /// Queued HUD toast notification or help prompt emitted by `ShowNotification` / `ShowHelpText`.
@@ -243,6 +316,17 @@ pub enum ServerWorldOp {
         door_hash: u32,
         locked: bool,
         open_ratio: f32,
+    },
+    SpawnWorldProp {
+        resource: String,
+        net_id: NetEntityId,
+        model_hash: u64,
+        pos: [f32; 3],
+        heading: f32,
+        opts: SpawnWorldPropOpts,
+    },
+    DeleteWorldProp {
+        net_id: NetEntityId,
     },
 }
 
@@ -455,6 +539,13 @@ struct HostState {
     local_player: Option<LocalPlayerSnapshot>,
     blips: BTreeMap<u32, ScriptBlip>,
     next_blip_id: u32,
+    world_markers: BTreeMap<u32, ScriptWorldMarker>,
+    next_marker_id: u32,
+    world_texts: BTreeMap<u32, ScriptWorldText>,
+    next_world_text_id: u32,
+    client_world_ops: Vec<ClientWorldOp>,
+    pressed_controls: BTreeSet<String>,
+    control_input_suppressed: bool,
     hud_notices: Vec<ScriptHudNotice>,
     shop_zones: Vec<ShopZone>,
     shop_zones_version: u64,
@@ -511,6 +602,13 @@ impl InMemoryHostApi {
                 local_player: None,
                 blips: BTreeMap::new(),
                 next_blip_id: 1,
+                world_markers: BTreeMap::new(),
+                next_marker_id: 1,
+                world_texts: BTreeMap::new(),
+                next_world_text_id: 1,
+                client_world_ops: Vec::new(),
+                pressed_controls: BTreeSet::new(),
+                control_input_suppressed: false,
                 hud_notices: Vec::new(),
                 shop_zones: Vec::new(),
                 shop_zones_version: 1,
@@ -798,6 +896,44 @@ impl InMemoryHostApi {
             .collect()
     }
 
+    /// Returns all active resource-owned 3D ground markers registered via `RegisterWorldMarker`.
+    pub fn world_markers(&self) -> Vec<ScriptWorldMarker> {
+        self.inner
+            .lock()
+            .expect("host lock")
+            .world_markers
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    /// Returns all active resource-owned floating 3D world prompts registered via `RegisterWorldText`.
+    pub fn world_texts(&self) -> Vec<ScriptWorldText> {
+        self.inner
+            .lock()
+            .expect("host lock")
+            .world_texts
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    /// Drains queued client-side world operations (`PlayEmote`, `StopEmote`, `SubmitShopAppearance`).
+    pub fn drain_client_world_ops(&self) -> Vec<ClientWorldOp> {
+        std::mem::take(&mut self.inner.lock().expect("host lock").client_world_ops)
+    }
+
+    /// Updates the current tick's edge-triggered pressed gameplay controls and focus suppression flag.
+    pub fn set_control_input_state(&self, pressed: BTreeSet<String>, suppressed: bool) {
+        let mut st = self.inner.lock().expect("host lock");
+        st.pressed_controls = pressed
+            .into_iter()
+            .map(|k| normalize_control_name(&k))
+            .filter(|k| !k.is_empty())
+            .collect();
+        st.control_input_suppressed = suppressed;
+    }
+
     pub fn drain_hud_notices(&self) -> Vec<ScriptHudNotice> {
         std::mem::take(&mut self.inner.lock().expect("host lock").hud_notices)
     }
@@ -1078,6 +1214,8 @@ impl ScriptHostApi for InMemoryHostApi {
                 resource: resource.to_owned(),
                 pos,
                 label: clean_label,
+                sprite: 0,
+                color: 0,
             },
         );
         st.ownership.register(resource, OwnedKind::Blip(id));
@@ -1091,9 +1229,18 @@ impl ScriptHostApi for InMemoryHostApi {
         pos: [f32; 3],
         label: &str,
     ) -> Result<u32, ScriptError> {
-        if blip_id == 0 {
-            return self.add_blip_for_coord(resource, pos, label);
-        }
+        self.add_blip_for_coord_styled_with_id(resource, blip_id, pos, label, 0, 0)
+    }
+
+    fn add_blip_for_coord_styled_with_id(
+        &self,
+        resource: &str,
+        blip_id: u32,
+        pos: [f32; 3],
+        label: &str,
+        sprite: u32,
+        color: u32,
+    ) -> Result<u32, ScriptError> {
         if !pos.iter().all(|v| v.is_finite()) {
             return Err(ScriptError::InvalidPayload(
                 "AddBlipForCoord coordinates must be finite".to_owned(),
@@ -1101,25 +1248,261 @@ impl ScriptHostApi for InMemoryHostApi {
         }
         let mut st = self.inner.lock().expect("host lock");
         let existing_for_res = st.blips.values().filter(|b| b.resource == resource).count();
-        if !st.blips.contains_key(&blip_id) && existing_for_res >= MAX_BLIPS_PER_RESOURCE {
-            return Ok(0);
-        }
+        let assigned = if blip_id == 0 {
+            if existing_for_res >= MAX_BLIPS_PER_RESOURCE {
+                return Ok(0);
+            }
+            st.next_blip_id.max(1)
+        } else {
+            if !st.blips.contains_key(&blip_id) && existing_for_res >= MAX_BLIPS_PER_RESOURCE {
+                return Ok(0);
+            }
+            blip_id
+        };
         let clean_label = truncate_utf8(label.trim(), 64).to_owned();
         st.blips.insert(
-            blip_id,
+            assigned,
             ScriptBlip {
-                id: blip_id,
+                id: assigned,
                 resource: resource.to_owned(),
                 pos,
                 label: clean_label,
+                sprite,
+                color,
             },
         );
         let _ = st
             .ownership
-            .remove_matching(resource, |k| matches!(k, OwnedKind::Blip(id) if *id == blip_id));
-        st.ownership.register(resource, OwnedKind::Blip(blip_id));
-        st.next_blip_id = st.next_blip_id.max(blip_id.wrapping_add(1).max(1));
-        Ok(blip_id)
+            .remove_matching(resource, |k| matches!(k, OwnedKind::Blip(id) if *id == assigned));
+        st.ownership.register(resource, OwnedKind::Blip(assigned));
+        st.next_blip_id = st.next_blip_id.max(assigned.wrapping_add(1).max(1));
+        Ok(assigned)
+    }
+
+    fn register_world_marker_with_id(
+        &self,
+        resource: &str,
+        marker_id: u32,
+        kind: u8,
+        pos: [f32; 3],
+        scale: [f32; 3],
+        color: [u8; 4],
+        draw_dist: f32,
+    ) -> Result<u32, ScriptError> {
+        if !pos.iter().all(|v| v.is_finite())
+            || !scale.iter().all(|v| v.is_finite())
+            || !draw_dist.is_finite()
+        {
+            return Err(ScriptError::InvalidPayload(
+                "RegisterWorldMarker requires finite coordinates, scale, and drawDist".to_owned(),
+            ));
+        }
+        let mut st = self.inner.lock().expect("host lock");
+        let existing_for_res = st
+            .world_markers
+            .values()
+            .filter(|m| m.resource == resource)
+            .count();
+        let assigned = if marker_id == 0 {
+            if existing_for_res >= MAX_MARKERS_PER_RESOURCE {
+                return Ok(0);
+            }
+            st.next_marker_id.max(1)
+        } else {
+            if !st.world_markers.contains_key(&marker_id)
+                && existing_for_res >= MAX_MARKERS_PER_RESOURCE
+            {
+                return Ok(0);
+            }
+            marker_id
+        };
+        st.world_markers.insert(
+            assigned,
+            ScriptWorldMarker {
+                id: assigned,
+                resource: resource.to_owned(),
+                kind,
+                pos,
+                scale: [
+                    scale[0].clamp(0.15, 25.0),
+                    scale[1].clamp(0.15, 25.0),
+                    scale[2].clamp(0.15, 25.0),
+                ],
+                color,
+                draw_dist: draw_dist.clamp(1.0, 500.0),
+            },
+        );
+        let _ = st.ownership.remove_matching(resource, |k| {
+            matches!(k, OwnedKind::WorldMarker(id) if *id == assigned)
+        });
+        st.ownership
+            .register(resource, OwnedKind::WorldMarker(assigned));
+        st.next_marker_id = st.next_marker_id.max(assigned.wrapping_add(1).max(1));
+        Ok(assigned)
+    }
+
+    fn next_world_marker_id_hint(&self) -> u32 {
+        self.inner.lock().expect("host lock").next_marker_id.max(1)
+    }
+
+    fn remove_world_marker(&self, resource: &str, marker_id: u32) -> bool {
+        let mut st = self.inner.lock().expect("host lock");
+        if st
+            .world_markers
+            .get(&marker_id)
+            .is_some_and(|m| m.resource == resource)
+        {
+            let removed = st.world_markers.remove(&marker_id).is_some();
+            if removed {
+                let _ = st.ownership.remove_matching(resource, |k| {
+                    matches!(k, OwnedKind::WorldMarker(id) if *id == marker_id)
+                });
+            }
+            removed
+        } else {
+            false
+        }
+    }
+
+    fn register_world_text_with_id(
+        &self,
+        resource: &str,
+        text_id: u32,
+        pos: [f32; 3],
+        text: &str,
+        max_dist: f32,
+    ) -> Result<u32, ScriptError> {
+        if !pos.iter().all(|v| v.is_finite()) || !max_dist.is_finite() {
+            return Err(ScriptError::InvalidPayload(
+                "RegisterWorldText requires finite coordinates and maxDist".to_owned(),
+            ));
+        }
+        let clean_text = truncate_utf8(text.trim(), 160).to_owned();
+        if clean_text.is_empty() {
+            return Ok(0);
+        }
+        let mut st = self.inner.lock().expect("host lock");
+        let existing_for_res = st
+            .world_texts
+            .values()
+            .filter(|t| t.resource == resource)
+            .count();
+        let assigned = if text_id == 0 {
+            if existing_for_res >= MAX_WORLD_TEXTS_PER_RESOURCE {
+                return Ok(0);
+            }
+            st.next_world_text_id.max(1)
+        } else {
+            if !st.world_texts.contains_key(&text_id)
+                && existing_for_res >= MAX_WORLD_TEXTS_PER_RESOURCE
+            {
+                return Ok(0);
+            }
+            text_id
+        };
+        st.world_texts.insert(
+            assigned,
+            ScriptWorldText {
+                id: assigned,
+                resource: resource.to_owned(),
+                pos,
+                text: clean_text,
+                max_dist: max_dist.clamp(1.0, 250.0),
+            },
+        );
+        let _ = st.ownership.remove_matching(resource, |k| {
+            matches!(k, OwnedKind::WorldText(id) if *id == assigned)
+        });
+        st.ownership
+            .register(resource, OwnedKind::WorldText(assigned));
+        st.next_world_text_id = st.next_world_text_id.max(assigned.wrapping_add(1).max(1));
+        Ok(assigned)
+    }
+
+    fn next_world_text_id_hint(&self) -> u32 {
+        self.inner
+            .lock()
+            .expect("host lock")
+            .next_world_text_id
+            .max(1)
+    }
+
+    fn remove_world_text(&self, resource: &str, text_id: u32) -> bool {
+        let mut st = self.inner.lock().expect("host lock");
+        if st
+            .world_texts
+            .get(&text_id)
+            .is_some_and(|t| t.resource == resource)
+        {
+            let removed = st.world_texts.remove(&text_id).is_some();
+            if removed {
+                let _ = st.ownership.remove_matching(resource, |k| {
+                    matches!(k, OwnedKind::WorldText(id) if *id == text_id)
+                });
+            }
+            removed
+        } else {
+            false
+        }
+    }
+
+    fn play_emote(
+        &self,
+        _resource: &str,
+        dict_hash: u32,
+        clip_hash: u32,
+        flags: u32,
+        prop_model: u64,
+    ) -> Result<bool, ScriptError> {
+        if dict_hash == 0 || clip_hash == 0 {
+            return Ok(false);
+        }
+        let mut st = self.inner.lock().expect("host lock");
+        if st.client_world_ops.len() < 128 {
+            st.client_world_ops.push(ClientWorldOp::PlayEmote {
+                dict_hash,
+                clip_hash,
+                flags,
+                prop_model,
+            });
+        }
+        Ok(true)
+    }
+
+    fn stop_emote(&self, _resource: &str) -> Result<bool, ScriptError> {
+        let mut st = self.inner.lock().expect("host lock");
+        if st.client_world_ops.len() < 128 {
+            st.client_world_ops.push(ClientWorldOp::StopEmote);
+        }
+        Ok(true)
+    }
+
+    fn submit_shop_appearance(
+        &self,
+        _resource: &str,
+        req: ShopAppearanceRequest,
+    ) -> Result<bool, ScriptError> {
+        if req.shop_id.trim().is_empty() || req.shop_id.len() > 64 {
+            return Ok(false);
+        }
+        let mut st = self.inner.lock().expect("host lock");
+        if st.client_world_ops.len() < 128 {
+            st.client_world_ops
+                .push(ClientWorldOp::SubmitShopAppearance(req));
+        }
+        Ok(true)
+    }
+
+    fn is_control_just_pressed(&self, control: &str) -> bool {
+        let key = normalize_control_name(control);
+        if key.is_empty() {
+            return false;
+        }
+        let st = self.inner.lock().expect("host lock");
+        if st.control_input_suppressed {
+            return false;
+        }
+        st.pressed_controls.contains(&key)
     }
 
     fn next_blip_id_hint(&self) -> u32 {
@@ -1418,6 +1801,80 @@ impl ScriptHostApi for InMemoryHostApi {
                 locked,
                 open_ratio: clamped_ratio,
             });
+        }
+        Ok(true)
+    }
+
+    fn spawn_world_prop(
+        &self,
+        resource: &str,
+        model_hash: u64,
+        pos: [f32; 3],
+        heading: f32,
+        opts: SpawnWorldPropOpts,
+    ) -> Result<NetEntityId, ScriptError> {
+        let next = self.next_entity_id_hint();
+        self.spawn_world_prop_with_id(resource, NetEntityId(next), model_hash, pos, heading, opts)
+    }
+
+    fn spawn_world_prop_with_id(
+        &self,
+        resource: &str,
+        net_id: NetEntityId,
+        model_hash: u64,
+        pos: [f32; 3],
+        heading: f32,
+        mut opts: SpawnWorldPropOpts,
+    ) -> Result<NetEntityId, ScriptError> {
+        self.check_capability(resource, ResourceCapability::EntitySpawn)?;
+        if model_hash == 0 || !pos.iter().all(|v| v.is_finite()) || !heading.is_finite() {
+            return Err(ScriptError::InvalidPayload(
+                "SpawnWorldProp requires non-zero modelHash and finite coordinates".to_owned(),
+            ));
+        }
+        opts.meta_json = truncate_utf8(opts.meta_json.trim(), 1024).to_owned();
+        let mut st = self.inner.lock().expect("host lock");
+        let assigned = if net_id.is_valid() {
+            net_id
+        } else {
+            NetEntityId(st.next_entity_id.max(1))
+        };
+        st.next_entity_id = st.next_entity_id.max(assigned.raw().wrapping_add(1).max(1));
+        if !opts.persist {
+            let _ = st
+                .ownership
+                .remove_matching(resource, |k| matches!(k, OwnedKind::WorldProp(id) if *id == assigned));
+            st.ownership
+                .register(resource, OwnedKind::WorldProp(assigned));
+        }
+        if st.world_ops.len() < 512 {
+            st.world_ops.push(ServerWorldOp::SpawnWorldProp {
+                resource: resource.to_owned(),
+                net_id: assigned,
+                model_hash,
+                pos,
+                heading,
+                opts,
+            });
+        }
+        Ok(assigned)
+    }
+
+    fn delete_world_prop(
+        &self,
+        resource: &str,
+        net_id: NetEntityId,
+    ) -> Result<bool, ScriptError> {
+        self.check_capability(resource, ResourceCapability::EntitySpawn)?;
+        if !net_id.is_valid() {
+            return Ok(false);
+        }
+        let mut st = self.inner.lock().expect("host lock");
+        let _ = st
+            .ownership
+            .remove_matching(resource, |k| matches!(k, OwnedKind::WorldProp(id) if *id == net_id));
+        if st.world_ops.len() < 512 {
+            st.world_ops.push(ServerWorldOp::DeleteWorldProp { net_id });
         }
         Ok(true)
     }
@@ -1827,17 +2284,24 @@ impl ScriptHostApi for InMemoryHostApi {
         st.commands.retain(|_, c| c.resource != resource);
         st.key_mappings.retain(|k| k.resource != resource);
         st.blips.retain(|_, b| b.resource != resource);
+        st.world_markers.retain(|_, m| m.resource != resource);
+        st.world_texts.retain(|_, t| t.resource != resource);
         st.server_callbacks.retain(|_, owner| owner != resource);
         st.nui_callbacks.retain(|_, owner| owner != resource);
         st.state_bag_watchers.retain(|_, owner| owner != resource);
         st.resource_capabilities.remove(resource);
         let _ = st.ace.lock().expect("ace lock").revoke_resource(resource);
         for (_, kind) in &report.disposed {
-            if let OwnedKind::EphemeralVehicle(net_id) = kind
-                && st.world_ops.len() < 512
-            {
-                st.world_ops
-                    .push(ServerWorldOp::DeleteServerVehicle { net_id: *net_id });
+            match kind {
+                OwnedKind::EphemeralVehicle(net_id) if st.world_ops.len() < 512 => {
+                    st.world_ops
+                        .push(ServerWorldOp::DeleteServerVehicle { net_id: *net_id });
+                }
+                OwnedKind::WorldProp(net_id) if st.world_ops.len() < 512 => {
+                    st.world_ops
+                        .push(ServerWorldOp::DeleteWorldProp { net_id: *net_id });
+                }
+                _ => {}
             }
         }
         if report.released_nui_focus {

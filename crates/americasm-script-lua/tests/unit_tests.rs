@@ -2964,3 +2964,365 @@ GlobalState.temp_id = tempId
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn v2_3_client_world_natives_ownership_caps_and_control_focus_gating() {
+    use std::collections::BTreeSet;
+    use americasm_proto::ShopKind;
+    use americasm_scripting::{ClientWorldOp, LocalPlayerSnapshot, MAX_MARKERS_PER_RESOURCE};
+
+    let root = std::env::temp_dir().join(format!(
+        "americasm_lua_v23_client_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let res_dir = root.join("v23-client");
+    fs::create_dir_all(res_dir.join("client")).unwrap();
+    fs::write(
+        res_dir.join("resource.toml"),
+        r#"
+[resource]
+api_version = 2
+name = "v23-client"
+version = "1.0.0"
+
+[scripts]
+client = ["client/main.lua"]
+"#,
+    )
+    .unwrap();
+    fs::write(
+        res_dir.join("client/main.lua"),
+        r#"
+local b = AddBlipForCoord(100.0, 200.0, 30.0, "Garage", 0x11223344, 2)
+GlobalState.blip_id = b
+
+local m1 = RegisterWorldMarker({ x = 10.0, y = 20.0, z = 5.0, kind = 0, radius = 2.0, drawDist = 35.0 })
+local m2 = RegisterWorldMarker({ x = 15.0, y = 25.0, z = 5.0, kind = 1, drawDist = 25.0 })
+GlobalState.m1 = m1
+GlobalState.m2 = m2
+GlobalState.m2_removed = RemoveWorldMarker(m2)
+
+-- Fill up to MAX_MARKERS_PER_RESOURCE (128) and verify 129th returns 0.
+local last_ok = 0
+for i = 2, 128 do
+    last_ok = RegisterWorldMarker({ x = i * 1.0, y = 0.0, z = 1.0 })
+end
+GlobalState.marker_128 = last_ok
+GlobalState.marker_over_cap = RegisterWorldMarker({ x = 999.0, y = 0.0, z = 1.0 })
+
+local t1 = RegisterWorldText(10.0, 20.0, 6.2, "[E] Open Garage", 12.0)
+local t2 = RegisterWorldText(12.0, 20.0, 6.2, "Temp", 10.0)
+GlobalState.t1 = t1
+GlobalState.t2_removed = RemoveWorldText(t2)
+
+GlobalState.emote_ok = PlayEmote("amb@world_human_cheering", "base", 1)
+GlobalState.stop_ok = StopEmote()
+GlobalState.shop_ok = SubmitShopAppearance("midtown_clothing_1", "clothing", {
+    top_drawable = 7,
+    top_texture = 2,
+    shoes_drawable = 3,
+})
+
+local e_hits = 0
+OnTick(function()
+    if IsControlJustPressed("E") then
+        e_hits = e_hits + 1
+        GlobalState.e_hits = e_hits
+    end
+end)
+"#,
+    )
+    .unwrap();
+
+    let bundle = ResourceBundle::load_from_dir(&res_dir).unwrap();
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Client, LuaSandboxConfig::default());
+    rt.sync_local_player_snapshot(LocalPlayerSnapshot {
+        player_id: PlayerId(1),
+        pos: [10.0, 20.0, 5.0],
+        ..LocalPlayerSnapshot::default()
+    });
+    rt.load_resource(&bundle, &host).unwrap();
+
+    assert_eq!(host.blips().len(), 1);
+    assert_eq!(host.blips()[0].sprite, 0x1122_3344);
+    assert_eq!(host.blips()[0].color, 2);
+    assert_eq!(host.world_markers().len(), MAX_MARKERS_PER_RESOURCE);
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "marker_over_cap"),
+        Some(BagValue::Int(0))
+    );
+    assert_eq!(host.world_texts().len(), 1);
+    assert_eq!(host.world_texts()[0].text, "[E] Open Garage");
+
+    let ops = host.drain_client_world_ops();
+    assert_eq!(ops.len(), 3);
+    assert!(matches!(ops[0], ClientWorldOp::PlayEmote { flags: 1, .. }));
+    assert!(matches!(ops[1], ClientWorldOp::StopEmote));
+    assert!(matches!(
+        &ops[2],
+        ClientWorldOp::SubmitShopAppearance(req)
+            if req.shop_id == "midtown_clothing_1"
+                && req.kind == ShopKind::Clothing
+                && req.top_drawable == Some(7)
+                && req.top_texture == Some(2)
+                && req.shoes_drawable == Some(3)
+    ));
+
+    // Focus gating for `IsControlJustPressed`:
+    // 1. Pressed + NOT suppressed -> increments e_hits to 1.
+    let mut pressed = BTreeSet::new();
+    pressed.insert("E".to_owned());
+    rt.sync_control_input_state(pressed.clone(), false);
+    rt.tick(50, &host).unwrap();
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "e_hits"),
+        Some(BagValue::Int(1))
+    );
+    // 2. Pressed + SUPPRESSED (chat / F8 / focused NUI open) -> must NOT fire!
+    rt.sync_control_input_state(pressed, true);
+    rt.tick(50, &host).unwrap();
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "e_hits"),
+        Some(BagValue::Int(1))
+    );
+
+    // Deterministic ownership cleanup on unload disposes ALL blips, markers, and world texts!
+    rt.unload_resource_with_host("v23-client", &host).unwrap();
+    assert!(host.blips().is_empty());
+    assert!(host.world_markers().is_empty());
+    assert!(host.world_texts().is_empty());
+    assert_eq!(host.owned_handle_count("v23-client"), 0);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn v2_3_server_world_prop_natives_capability_and_ephemeral_disposal() {
+    use americasm_proto::NetEntityId;
+    use americasm_scripting::ServerWorldOp;
+
+    let root = std::env::temp_dir().join(format!(
+        "americasm_lua_v23_props_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+
+    // 1. api_version = 2 resource WITHOUT `entity_spawn` capability is REJECTED.
+    let denied_dir = root.join("v23-prop-denied");
+    fs::create_dir_all(denied_dir.join("server")).unwrap();
+    fs::write(
+        denied_dir.join("resource.toml"),
+        r#"
+[resource]
+api_version = 2
+name = "v23-prop-denied"
+version = "1.0.0"
+
+[scripts]
+server = ["server/main.lua"]
+"#,
+    )
+    .unwrap();
+    fs::write(
+        denied_dir.join("server/main.lua"),
+        r#"SpawnWorldProp("prop_roadcone02a", 1.0, 2.0, 3.0, 0.0)"#,
+    )
+    .unwrap();
+    let denied_bundle = ResourceBundle::load_from_dir(&denied_dir).unwrap();
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+    host.register_resource_capabilities(
+        "v23-prop-denied",
+        2,
+        denied_bundle.manifest.capabilities,
+    );
+    assert!(
+        rt.load_resource(&denied_bundle, &host).is_err(),
+        "SpawnWorldProp must require entity_spawn capability for api_version >= 2"
+    );
+
+    // 2. Authorized resource spawns ephemeral & persistent props; unload auto-disposes ONLY ephemeral!
+    let ok_dir = root.join("v23-prop-ok");
+    fs::create_dir_all(ok_dir.join("server")).unwrap();
+    fs::write(
+        ok_dir.join("resource.toml"),
+        r#"
+[resource]
+api_version = 2
+name = "v23-prop-ok"
+version = "1.0.0"
+
+[capabilities]
+entity_spawn = true
+
+[scripts]
+server = ["server/main.lua"]
+"#,
+    )
+    .unwrap();
+    fs::write(
+        ok_dir.join("server/main.lua"),
+        r#"
+GlobalState.eph_prop = SpawnWorldProp("prop_roadcone02a", 10.0, 20.0, 5.0, 0.5, { frozen = true, meta_json = "cone" })
+GlobalState.pers_prop = SpawnWorldProp(0x55667788, 30.0, 40.0, 5.0, 1.0, { persist = true, routing_bucket = 2 })
+GlobalState.temp_prop = SpawnWorldProp(0x11223344, 50.0, 60.0, 5.0, 0.0)
+GlobalState.del_ok = DeleteWorldProp(GlobalState.temp_prop)
+"#,
+    )
+    .unwrap();
+    let ok_bundle = ResourceBundle::load_from_dir(&ok_dir).unwrap();
+    host.register_resource_capabilities("v23-prop-ok", 2, ok_bundle.manifest.capabilities);
+    rt.load_resource(&ok_bundle, &host).unwrap();
+
+    let eph_id = match host.get_state_bag(BagTarget::Global, "eph_prop") {
+        Some(BagValue::Int(i)) => NetEntityId(i as u32),
+        other => panic!("expected eph_prop int, got {other:?}"),
+    };
+    let pers_id = match host.get_state_bag(BagTarget::Global, "pers_prop") {
+        Some(BagValue::Int(i)) => NetEntityId(i as u32),
+        other => panic!("expected pers_prop int, got {other:?}"),
+    };
+    let ops = host.drain_world_ops();
+    assert!(ops.iter().any(|op| matches!(
+        op,
+        ServerWorldOp::SpawnWorldProp { net_id, opts, .. } if *net_id == pers_id && opts.persist && opts.routing_bucket == 2
+    )));
+    assert_eq!(host.owned_handle_count("v23-prop-ok"), 1);
+
+    rt.unload_resource_with_host("v23-prop-ok", &host).unwrap();
+    let dispose_ops = host.drain_world_ops();
+    assert_eq!(
+        dispose_ops,
+        vec![ServerWorldOp::DeleteWorldProp { net_id: eph_id }]
+    );
+    assert_eq!(host.owned_handle_count("v23-prop-ok"), 0);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn v2_3_americasm_lib_target_zones_markers_wired_to_natives() {
+    use std::collections::BTreeSet;
+    use std::path::Path;
+    use americasm_scripting::LocalPlayerSnapshot;
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let lib_bundle =
+        ResourceBundle::load_from_dir(&repo_root.join("resources").join("americasm-lib"))
+            .expect("load real americasm-lib");
+
+    let root = std::env::temp_dir().join(format!(
+        "americasm_lua_v23_lib_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let app_dir = root.join("v23-lib-user");
+    fs::create_dir_all(app_dir.join("client")).unwrap();
+    fs::write(
+        app_dir.join("resource.toml"),
+        r#"
+[resource]
+api_version = 2
+name = "v23-lib-user"
+version = "1.0.0"
+dependencies = ["americasm-lib"]
+
+[imports]
+shared = ["@americasm-lib/init.lua"]
+
+[scripts]
+client = ["client/main.lua"]
+"#,
+    )
+    .unwrap();
+    fs::write(
+        app_dir.join("client/main.lua"),
+        r#"
+local m = lib.markers.add({ x = 10.0, y = 20.0, z = 5.0, kind = "chevron", radius = 1.2, text = "[E] Garage" })
+GlobalState.m_native = m.nativeHandle
+GlobalState.m_text = m.textHandle
+
+local zoneHits = 0
+local z = lib.zones.sphere({
+    coords = { x = 10.0, y = 20.0, z = 5.0 },
+    radius = 3.0,
+    onInteract = function()
+        zoneHits = zoneHits + 1
+        GlobalState.zone_hits = zoneHits
+    end,
+})
+
+local targetHits = 0
+local tid = lib.target.addSphereZone({
+    coords = { x = 10.0, y = 20.0, z = 5.0 },
+    radius = 2.5,
+    distance = 3.5,
+    label = "Garage Terminal",
+    options = {
+        {
+            name = "open_garage",
+            label = "Open Garage",
+            onSelect = function()
+                targetHits = targetHits + 1
+                GlobalState.target_hits = targetHits
+            end,
+        },
+    },
+})
+GlobalState.target_id = tid
+"#,
+    )
+    .unwrap();
+
+    let mut bundles = std::collections::BTreeMap::new();
+    bundles.insert("americasm-lib".to_owned(), lib_bundle);
+    let mut app_bundle = ResourceBundle::load_from_dir(&app_dir).unwrap();
+    app_bundle.resolve_imports_from(&bundles).unwrap();
+
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Client, LuaSandboxConfig::default());
+    let lp = LocalPlayerSnapshot {
+        player_id: PlayerId(1),
+        pos: [10.0, 20.0, 5.0],
+        ..LocalPlayerSnapshot::default()
+    };
+    host.set_local_player_snapshot(lp.clone());
+    rt.sync_local_player_snapshot(lp);
+    rt.load_resource(&app_bundle, &host).unwrap();
+
+    assert_eq!(host.world_markers().len(), 1);
+    assert_eq!(host.world_markers()[0].kind, 1); // "chevron" -> 1
+    assert_eq!(host.world_texts().len(), 1);
+    assert_eq!(host.world_texts()[0].text, "[E] Garage");
+
+    // Press E inside zone & target -> fires BOTH `zone.onInteract` and `lib.target` quick-select!
+    let mut e_set = BTreeSet::new();
+    e_set.insert("E".to_owned());
+    rt.sync_control_input_state(e_set, false);
+    rt.tick(50, &host).unwrap();
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "zone_hits"),
+        Some(BagValue::Int(1))
+    );
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "target_hits"),
+        Some(BagValue::Int(1))
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

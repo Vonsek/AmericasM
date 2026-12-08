@@ -48,10 +48,11 @@ use crate::asset_http::AssetHttpServer;
 use crate::bans::{BanEntry, BanList, canonicalize_ip};
 use crate::character_store::{CHARACTER_BAG_KEY, CharacterStore};
 use crate::config::{ServerConfig, resolve_client_build_hash};
-use crate::db::{PersistedWorldVehicle, ServerDb, ServerDbHandle};
+use crate::db::{PersistedWorldProp, PersistedWorldVehicle, ServerDb, ServerDbHandle};
 use crate::economy::{ECONOMY_BAG_KEY, EconomyStore, PlayerAccount};
 use crate::entity_authority::{
     EntityAuthority, ONESYNC_ZONE_RADIUS_M, VEHICLE_FLAG_AMBIENT_PROMOTE, VehicleAuthError,
+    WORLD_PROP_META_BAG_KEY, WorldProp,
 };
 use crate::interest::{CREATOR_ROUTING_BUCKET_BASE, DEFAULT_ROUTING_BUCKET};
 use crate::lag_comp::LagCompensator;
@@ -1421,6 +1422,7 @@ pub struct Server {
     last_housekeeping: Instant,
     last_pop_owner_sync: Instant,
     world_vehicles_dirty: bool,
+    world_props_dirty: bool,
     tick_interval: Duration,
     client_timeout: Duration,
     server_tick: u32,
@@ -1515,6 +1517,7 @@ impl Server {
             economy,
             mut whitelist,
             persisted_vehicles,
+            persisted_props,
             persisted_ace_principals,
             persisted_ace_rules,
         ) = if let Some(db_path) = &config.db_path {
@@ -1550,6 +1553,7 @@ impl Server {
                     EconomyStore::from_accounts(snap.economy_accounts),
                     db_whitelist,
                     snap.world_vehicles,
+                    snap.world_props,
                     snap.ace_principals,
                     snap.ace_rules,
                 )
@@ -1572,6 +1576,7 @@ impl Server {
                     character_store,
                     economy,
                     BTreeSet::new(),
+                    Vec::new(),
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),
@@ -1749,12 +1754,35 @@ impl Server {
                 );
             }
         }
+        for pp in persisted_props {
+            max_persisted_vid = max_persisted_vid.max(pp.net_id);
+            let nid = NetEntityId(pp.net_id);
+            if let Some(loaded) = entity_authority.load_persisted_prop(
+                nid,
+                pp.model,
+                pp.pos,
+                pp.rot_quat,
+                pp.routing_bucket,
+                pp.frozen,
+                pp.owner_resource,
+                pp.meta_json,
+            ) {
+                let meta_json = loaded.to_state_bag_json();
+                let _ = state_bags.apply_authoritative(
+                    BagTarget::Entity(nid),
+                    WORLD_PROP_META_BAG_KEY,
+                    BagValue::Str(meta_json),
+                    true,
+                );
+            }
+        }
         let next_vehicle_id = max_persisted_vid.saturating_add(1).max(1);
         resource_mgr.sync_next_entity_id(next_vehicle_id);
-        if !entity_authority.is_empty() {
+        if !entity_authority.is_empty() || entity_authority.world_prop_count() > 0 {
             tracing::info!(
-                count = entity_authority.len(),
-                "loaded persisted world vehicles from SQLite WAL"
+                vehicles = entity_authority.len(),
+                world_props = entity_authority.world_prop_count(),
+                "loaded persisted world entities from SQLite WAL"
             );
         }
 
@@ -1800,6 +1828,7 @@ impl Server {
             last_housekeeping: now,
             last_pop_owner_sync: now,
             world_vehicles_dirty: false,
+            world_props_dirty: false,
             tick_interval,
             client_timeout,
             server_tick: 0,
@@ -3169,6 +3198,58 @@ impl Server {
                     });
                     self.broadcast_reliable(ReliableMsg::DoorState(canonical), None, now);
                 }
+                ServerWorldOp::SpawnWorldProp {
+                    resource,
+                    net_id,
+                    model_hash,
+                    pos,
+                    heading,
+                    opts,
+                } => {
+                    if let Some(prop) = self.entity_authority.spawn_world_prop(
+                        net_id,
+                        model_hash,
+                        pos,
+                        heading,
+                        opts.routing_bucket,
+                        opts.frozen,
+                        resource,
+                        opts.meta_json,
+                        opts.persist,
+                        &mut self.next_vehicle_id,
+                    ) {
+                        let meta = prop.to_state_bag_json();
+                        if let Some(delta) = self.state_bags.apply_authoritative_if_changed(
+                            BagTarget::Entity(prop.net_id),
+                            WORLD_PROP_META_BAG_KEY,
+                            BagValue::Str(meta),
+                            true,
+                        ) {
+                            self.pending_state_bag_deltas
+                                .insert((delta.target, delta.key.clone()), delta);
+                        }
+                        if prop.persist {
+                            self.world_props_dirty = true;
+                        }
+                        self.resource_mgr.sync_next_entity_id(self.next_vehicle_id);
+                    }
+                }
+                ServerWorldOp::DeleteWorldProp { net_id } => {
+                    if let Some(removed) = self.entity_authority.delete_world_prop(net_id) {
+                        if let Some(delta) = self.state_bags.apply_authoritative_if_changed(
+                            BagTarget::Entity(net_id),
+                            WORLD_PROP_META_BAG_KEY,
+                            BagValue::Null,
+                            true,
+                        ) {
+                            self.pending_state_bag_deltas
+                                .insert((delta.target, delta.key.clone()), delta);
+                        }
+                        if removed.persist {
+                            self.world_props_dirty = true;
+                        }
+                    }
+                }
             }
         }
     }
@@ -4265,6 +4346,10 @@ impl Server {
                 self.world_vehicles_dirty = false;
                 self.persist_world_vehicles();
             }
+            if self.world_props_dirty {
+                self.world_props_dirty = false;
+                self.persist_world_props();
+            }
         }
         if now.saturating_duration_since(self.last_pop_owner_sync) >= Duration::from_secs(1) {
             self.last_pop_owner_sync = now;
@@ -4404,6 +4489,10 @@ impl Server {
         if self.world_vehicles_dirty {
             self.world_vehicles_dirty = false;
             self.persist_world_vehicles();
+        }
+        if self.world_props_dirty {
+            self.world_props_dirty = false;
+            self.persist_world_props();
         }
         self.vehicles.clear();
         self.owner_vehicle.clear();
@@ -5430,6 +5519,15 @@ impl Server {
             let mut batch: Vec<StateBagDelta> = Vec::new();
             let mut batch_bytes = 0usize;
             for delta in self.state_bags.replicated_snapshot() {
+                if let BagTarget::Entity(nid) = delta.target
+                    && delta.key == WORLD_PROP_META_BAG_KEY
+                    && self
+                        .entity_authority
+                        .world_prop(nid)
+                        .is_some_and(|p| p.routing_bucket != initial_bucket)
+                {
+                    continue;
+                }
                 let item_bytes = estimate_state_bag_delta_wire_len(&delta);
                 if !batch.is_empty()
                     && (batch.len() >= MAX_STATE_BAGS_PER_BATCH
@@ -7336,21 +7434,66 @@ impl Server {
             return;
         }
         let pending = std::mem::take(&mut self.pending_state_bag_deltas);
-        if pending.len() == 1 {
-            if let Some((_, delta)) = pending.into_iter().next() {
-                self.broadcast_reliable(ReliableMsg::StateBagDelta(delta), None, now);
+        let mut global_pending: Vec<StateBagDelta> = Vec::with_capacity(pending.len());
+        let mut bucket_pending: BTreeMap<u32, Vec<StateBagDelta>> = BTreeMap::new();
+        for (_, delta) in pending {
+            if let BagTarget::Entity(nid) = delta.target
+                && delta.key == WORLD_PROP_META_BAG_KEY
+                && !matches!(delta.value, BagValue::Null)
+                && let Some(prop) = self.entity_authority.world_prop(nid)
+            {
+                bucket_pending
+                    .entry(prop.routing_bucket)
+                    .or_default()
+                    .push(delta);
+            } else {
+                global_pending.push(delta);
             }
-            return;
         }
 
-        // Pack dirty State Bag deltas into MTU-safe `StateBagBatch` datagrams (`<= MAX_PACKET_SIZE`),
-        // collapsing N per-tick mutations into 1 encrypted UDP packet per client!
         let max_body = MAX_PACKET_SIZE.saturating_sub(PACKET_HEADER_SIZE + 2);
+        // 1. Broadcast routing-bucket-scoped `WorldProp` state bags strictly to peers in that bucket.
+        for (bucket, deltas) in bucket_pending {
+            let mut batch: Vec<StateBagDelta> =
+                Vec::with_capacity(deltas.len().min(MAX_STATE_BAGS_PER_BATCH));
+            let mut batch_bytes = 0usize;
+            for delta in deltas {
+                let item_bytes = estimate_state_bag_delta_wire_len(&delta);
+                if !batch.is_empty()
+                    && (batch.len() >= MAX_STATE_BAGS_PER_BATCH
+                        || batch_bytes + item_bytes > max_body)
+                {
+                    let to_send = std::mem::take(&mut batch);
+                    batch_bytes = 0;
+                    let msg = if to_send.len() == 1 {
+                        ReliableMsg::StateBagDelta(to_send.into_iter().next().unwrap())
+                    } else {
+                        ReliableMsg::StateBagBatch(to_send)
+                    };
+                    self.broadcast_reliable_in_bucket(bucket, msg, None, now);
+                }
+                batch_bytes += item_bytes;
+                batch.push(delta);
+            }
+            if !batch.is_empty() {
+                let msg = if batch.len() == 1 {
+                    ReliableMsg::StateBagDelta(batch.into_iter().next().unwrap())
+                } else {
+                    ReliableMsg::StateBagBatch(batch)
+                };
+                self.broadcast_reliable_in_bucket(bucket, msg, None, now);
+            }
+        }
+
+        // 2. Broadcast global/player/vehicle state bags in MTU-safe `StateBagBatch` datagrams.
+        if global_pending.is_empty() {
+            return;
+        }
         let mut batch: Vec<StateBagDelta> =
-            Vec::with_capacity(pending.len().min(MAX_STATE_BAGS_PER_BATCH));
+            Vec::with_capacity(global_pending.len().min(MAX_STATE_BAGS_PER_BATCH));
         let mut batch_bytes = 0usize;
 
-        for (_, delta) in pending {
+        for delta in global_pending {
             let item_bytes = estimate_state_bag_delta_wire_len(&delta);
             if !batch.is_empty()
                 && (batch.len() >= MAX_STATE_BAGS_PER_BATCH || batch_bytes + item_bytes > max_body)
@@ -8284,6 +8427,43 @@ impl Server {
             })
             .collect();
         db.enqueue_replace_world_vehicles(list);
+    }
+
+    fn persist_world_props(&self) {
+        let Some(db) = &self.db else {
+            return;
+        };
+        let list: Vec<PersistedWorldProp> = self
+            .entity_authority
+            .world_props()
+            .filter(|p| {
+                p.persist
+                    && p.net_id.is_valid()
+                    && p.model != 0
+                    && p.pos.iter().all(|c| c.is_finite())
+            })
+            .map(|p| PersistedWorldProp {
+                net_id: p.net_id.raw(),
+                model: p.model,
+                pos: p.pos,
+                rot_quat: p.rot_quat,
+                routing_bucket: p.routing_bucket,
+                frozen: p.frozen,
+                owner_resource: p.owner_resource.clone(),
+                meta_json: p.meta_json.clone(),
+            })
+            .collect();
+        db.enqueue_replace_world_props(list);
+    }
+
+    /// Returns the count of active server-authoritative `WorldProp`s.
+    pub fn world_prop_count(&self) -> usize {
+        self.entity_authority.world_prop_count()
+    }
+
+    /// Returns a read-only view of a tracked `WorldProp` by `NetEntityId`.
+    pub fn world_prop(&self, net_id: NetEntityId) -> Option<&WorldProp> {
+        self.entity_authority.world_prop(net_id)
     }
 
     /// Assigns OneSync zone population ownership (`"world:pop_owner"` replicated player State Bag).

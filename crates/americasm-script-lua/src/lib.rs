@@ -15,20 +15,25 @@
 pub mod convert;
 pub mod sandbox;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use americasm_proto::{BagTarget, BagValue, EventTarget, NetEntityId, PlayerId, ShopZone};
+use americasm_proto::{
+    BagTarget, BagValue, EventTarget, NetEntityId, PlayerId, ShopAppearanceRequest, ShopKind,
+    ShopZone,
+};
 use americasm_resources::ResourceBundle;
 use americasm_scripting::{
-    AceEngine, CapabilitiesManifest, CapabilityPolicy, ConvarStore, DEFAULT_RPC_TIMEOUT_MS,
-    DbBridge, DbRow, DbValue, DeferralAction, DeferralKind, DisposalReport, EVENT_RPC_REQUEST,
-    EVENT_RPC_RESPONSE, EconomyBridge, HttpBridge, LocalPlayerSnapshot, MAX_BLIPS_PER_RESOURCE,
-    MAX_DB_CELL_BYTES, MAX_DB_PARAMS, MAX_RPC_TIMEOUT_MS, OutboundEvent,
-    RESERVED_SYSTEM_EVENT_PREFIX, ResourceCapability, ResourceMetrics, RoutingBucketOp,
-    ScriptError, ScriptEvent, ScriptHostApi, ScriptRuntime, ScriptSide, ScriptValue, ServerWorldOp,
-    SpawnVehicleOpts, validate_convar_key, validate_economy_account_name, validate_resource_sql,
+    AceEngine, CapabilitiesManifest, CapabilityPolicy, ClientWorldOp, ConvarStore,
+    DEFAULT_RPC_TIMEOUT_MS, DbBridge, DbRow, DbValue, DeferralAction, DeferralKind, DisposalReport,
+    EVENT_RPC_REQUEST, EVENT_RPC_RESPONSE, EconomyBridge, HttpBridge, LocalPlayerSnapshot,
+    MAX_BLIPS_PER_RESOURCE, MAX_DB_CELL_BYTES, MAX_DB_PARAMS, MAX_MARKERS_PER_RESOURCE,
+    MAX_RPC_TIMEOUT_MS, MAX_WORLD_TEXTS_PER_RESOURCE, OutboundEvent, RESERVED_SYSTEM_EVENT_PREFIX,
+    ResourceCapability, ResourceMetrics, RoutingBucketOp, ScriptError, ScriptEvent, ScriptHostApi,
+    ScriptRuntime, ScriptSide, ScriptValue, ServerWorldOp, SpawnVehicleOpts, SpawnWorldPropOpts,
+    normalize_control_name, validate_convar_key, validate_economy_account_name,
+    validate_resource_sql,
 };
 use mlua::{Function, Lua, MultiValue, RegistryKey, Table, Thread, ThreadStatus, Value};
 
@@ -144,6 +149,38 @@ enum BlipOp {
         resource: Arc<str>,
         pos: [f32; 3],
         label: String,
+        sprite: u32,
+        color: u32,
+    },
+    Remove {
+        resource: Arc<str>,
+        id: u32,
+    },
+}
+
+enum MarkerOp {
+    Add {
+        id: u32,
+        resource: Arc<str>,
+        kind: u8,
+        pos: [f32; 3],
+        scale: [f32; 3],
+        color: [u8; 4],
+        draw_dist: f32,
+    },
+    Remove {
+        resource: Arc<str>,
+        id: u32,
+    },
+}
+
+enum WorldTextOp {
+    Add {
+        id: u32,
+        resource: Arc<str>,
+        pos: [f32; 3],
+        text: String,
+        max_dist: f32,
     },
     Remove {
         resource: Arc<str>,
@@ -222,6 +259,12 @@ struct BridgeState {
     convars: ConvarStore,
     blips: BTreeMap<u32, Arc<str>>,
     next_blip_id: u32,
+    world_markers: BTreeMap<u32, Arc<str>>,
+    next_marker_id: u32,
+    world_texts: BTreeMap<u32, Arc<str>>,
+    next_world_text_id: u32,
+    pressed_controls: BTreeSet<String>,
+    control_input_suppressed: bool,
     next_entity_id: u32,
     db_bridge: Option<Arc<dyn DbBridge>>,
     http_bridge: Option<Arc<dyn HttpBridge>>,
@@ -241,6 +284,9 @@ struct BridgeState {
     commands: Vec<(Arc<str>, String, bool)>,
     key_mappings: Vec<(Arc<str>, String, String, String, String)>,
     blip_ops: Vec<BlipOp>,
+    marker_ops: Vec<MarkerOp>,
+    world_text_ops: Vec<WorldTextOp>,
+    client_world_ops: Vec<(Arc<str>, ClientWorldOp)>,
     hud_notices: Vec<(Arc<str>, String, bool)>,
     routing_bucket_ops: Vec<(Arc<str>, RoutingBucketOp)>,
     world_ops: Vec<(Arc<str>, ServerWorldOp)>,
@@ -272,6 +318,12 @@ impl Default for BridgeState {
             convars: ConvarStore::new(),
             blips: BTreeMap::new(),
             next_blip_id: 1,
+            world_markers: BTreeMap::new(),
+            next_marker_id: 1,
+            world_texts: BTreeMap::new(),
+            next_world_text_id: 1,
+            pressed_controls: BTreeSet::new(),
+            control_input_suppressed: false,
             next_entity_id: 1,
             db_bridge: None,
             http_bridge: None,
@@ -289,6 +341,9 @@ impl Default for BridgeState {
             commands: Vec::new(),
             key_mappings: Vec::new(),
             blip_ops: Vec::new(),
+            marker_ops: Vec::new(),
+            world_text_ops: Vec::new(),
+            client_world_ops: Vec::new(),
             hud_notices: Vec::new(),
             routing_bucket_ops: Vec::new(),
             world_ops: Vec::new(),
@@ -384,6 +439,12 @@ impl BridgeState {
             self.economy_bridge = Some(econ);
         }
         self.next_blip_id = self.next_blip_id.max(host.next_blip_id_hint().max(1));
+        self.next_marker_id = self
+            .next_marker_id
+            .max(host.next_world_marker_id_hint().max(1));
+        self.next_world_text_id = self
+            .next_world_text_id
+            .max(host.next_world_text_id_hint().max(1));
         self.next_entity_id = self.next_entity_id.max(host.next_entity_id_hint().max(1));
         if let Some(snapshot) = host.synced_state_bags_snapshot() {
             let mut next_cache: BTreeMap<BagTarget, HashMap<String, (BagValue, bool)>> =
@@ -564,6 +625,9 @@ impl BridgeState {
             && self.bag_writes.is_empty()
             && self.convar_writes.is_empty()
             && self.blip_ops.is_empty()
+            && self.marker_ops.is_empty()
+            && self.world_text_ops.is_empty()
+            && self.client_world_ops.is_empty()
             && self.hud_notices.is_empty()
             && self.routing_bucket_ops.is_empty()
             && self.world_ops.is_empty()
@@ -601,11 +665,71 @@ impl BridgeState {
                     resource,
                     pos,
                     label,
+                    sprite,
+                    color,
                 } => {
-                    let _ = host.add_blip_for_coord_with_id(&resource, id, pos, &label)?;
+                    let _ = host.add_blip_for_coord_styled_with_id(
+                        &resource, id, pos, &label, sprite, color,
+                    )?;
                 }
                 BlipOp::Remove { resource, id } => {
                     let _ = host.remove_blip(&resource, id);
+                }
+            }
+        }
+        for op in self.marker_ops.drain(..) {
+            match op {
+                MarkerOp::Add {
+                    id,
+                    resource,
+                    kind,
+                    pos,
+                    scale,
+                    color,
+                    draw_dist,
+                } => {
+                    let _ = host.register_world_marker_with_id(
+                        &resource, id, kind, pos, scale, color, draw_dist,
+                    )?;
+                }
+                MarkerOp::Remove { resource, id } => {
+                    let _ = host.remove_world_marker(&resource, id);
+                }
+            }
+        }
+        for op in self.world_text_ops.drain(..) {
+            match op {
+                WorldTextOp::Add {
+                    id,
+                    resource,
+                    pos,
+                    text,
+                    max_dist,
+                } => {
+                    let _ = host.register_world_text_with_id(
+                        &resource, id, pos, &text, max_dist,
+                    )?;
+                }
+                WorldTextOp::Remove { resource, id } => {
+                    let _ = host.remove_world_text(&resource, id);
+                }
+            }
+        }
+        for (res, op) in self.client_world_ops.drain(..) {
+            match op {
+                ClientWorldOp::PlayEmote {
+                    dict_hash,
+                    clip_hash,
+                    flags,
+                    prop_model,
+                } => {
+                    let _ = host.play_emote(&res, dict_hash, clip_hash, flags, prop_model)?;
+                }
+                ClientWorldOp::StopEmote => {
+                    let _ = host.stop_emote(&res)?;
+                }
+                ClientWorldOp::SubmitShopAppearance(req) => {
+                    let _ = host.submit_shop_appearance(&res, req)?;
                 }
             }
         }
@@ -668,6 +792,20 @@ impl BridgeState {
                     open_ratio,
                 } => {
                     let _ = host.set_door_state(&res, door_hash, locked, open_ratio)?;
+                }
+                ServerWorldOp::SpawnWorldProp {
+                    net_id,
+                    model_hash,
+                    pos,
+                    heading,
+                    opts,
+                    ..
+                } => {
+                    let _ = host
+                        .spawn_world_prop_with_id(&res, net_id, model_hash, pos, heading, opts)?;
+                }
+                ServerWorldOp::DeleteWorldProp { net_id } => {
+                    let _ = host.delete_world_prop(&res, net_id)?;
                 }
             }
         }
@@ -925,6 +1063,8 @@ impl LuaScriptRuntime {
         {
             let mut br = self.bridge.lock().expect("bridge lock");
             br.blips.retain(|_, owner| owner.as_ref() != name);
+            br.world_markers.retain(|_, owner| owner.as_ref() != name);
+            br.world_texts.retain(|_, owner| owner.as_ref() != name);
             br.resource_caps.remove(name);
             br.commands.retain(|(res, _, _)| res.as_ref() != name);
             br.key_mappings
@@ -934,6 +1074,17 @@ impl LuaScriptRuntime {
                     resource.as_ref() != name
                 }
             });
+            br.marker_ops.retain(|op| match op {
+                MarkerOp::Add { resource, .. } | MarkerOp::Remove { resource, .. } => {
+                    resource.as_ref() != name
+                }
+            });
+            br.world_text_ops.retain(|op| match op {
+                WorldTextOp::Add { resource, .. } | WorldTextOp::Remove { resource, .. } => {
+                    resource.as_ref() != name
+                }
+            });
+            br.client_world_ops.retain(|(res, _)| res.as_ref() != name);
             br.ace_ops.retain(|op| match op {
                 AceOp::AddAce { resource, .. }
                 | AceOp::RemoveAce { resource, .. }
@@ -973,6 +1124,8 @@ impl LuaScriptRuntime {
         {
             let mut br = self.bridge.lock().expect("bridge lock");
             br.blips.retain(|_, owner| owner.as_ref() != name);
+            br.world_markers.retain(|_, owner| owner.as_ref() != name);
+            br.world_texts.retain(|_, owner| owner.as_ref() != name);
             br.resource_caps.remove(name);
             let _ = br.ace_engine.lock().expect("ace lock").revoke_resource(name);
         }
@@ -1133,6 +1286,18 @@ impl LuaScriptRuntime {
             }
         }
         br.local_player = Some(snapshot);
+    }
+
+    /// Updates the current tick's edge-triggered gameplay control state and focus suppression flag
+    /// consulted synchronously by client Lua `IsControlJustPressed(controlName)`.
+    pub fn sync_control_input_state(&self, pressed: BTreeSet<String>, suppressed: bool) {
+        let mut br = self.bridge.lock().expect("bridge lock");
+        br.pressed_controls = pressed
+            .into_iter()
+            .map(|k| normalize_control_name(&k))
+            .filter(|k| !k.is_empty())
+            .collect();
+        br.control_input_suppressed = suppressed;
     }
 
     /// Returns names of all currently loaded Lua resources.
@@ -1965,11 +2130,21 @@ impl LuaScriptRuntime {
             globals.set(
                 "AddBlipForCoord",
                 lua.create_function(
-                    move |_, (x, y, z, label): (f64, f64, f64, Option<String>)| {
+                    move |_,
+                          (x, y, z, label, sprite, color): (
+                        f64,
+                        f64,
+                        f64,
+                        Option<String>,
+                        Option<Value>,
+                        Option<Value>,
+                    )| {
                         let pos = [x as f32, y as f32, z as f32];
                         if !pos.iter().all(|v| v.is_finite()) {
                             return Ok(0i64);
                         }
+                        let sprite_u32 = sprite.and_then(parse_lua_hash_u32).unwrap_or(0);
+                        let color_u32 = color.and_then(parse_lua_hash_u32).unwrap_or(0);
                         let mut br = bridge.lock().expect("bridge lock");
                         let count = br.blips.values().filter(|owner| **owner == res).count();
                         if count >= MAX_BLIPS_PER_RESOURCE {
@@ -1984,6 +2159,8 @@ impl LuaScriptRuntime {
                                 resource: Arc::clone(&res),
                                 pos,
                                 label: label.unwrap_or_default(),
+                                sprite: sprite_u32,
+                                color: color_u32,
                             });
                         }
                         Ok(i64::from(id))
@@ -2938,7 +3115,370 @@ impl LuaScriptRuntime {
                     )?,
                 )?;
             }
+            {
+                let res = Arc::clone(&res_arc);
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "SpawnWorldProp",
+                    lua.create_function(
+                        move |_,
+                              (raw_model, x, y, z, heading, raw_opts): (
+                            Value,
+                            f64,
+                            f64,
+                            f64,
+                            Option<f64>,
+                            Option<Table>,
+                        )| {
+                            let Some(model_hash) = parse_lua_hash_u64(raw_model) else {
+                                return Err(mlua::Error::RuntimeError(
+                                    "SpawnWorldProp requires a valid modelHash".to_owned(),
+                                ));
+                            };
+                            let hdg = heading.unwrap_or(0.0);
+                            if model_hash == 0
+                                || !x.is_finite()
+                                || !y.is_finite()
+                                || !z.is_finite()
+                                || !hdg.is_finite()
+                            {
+                                return Err(mlua::Error::RuntimeError(
+                                    "SpawnWorldProp requires non-zero modelHash and finite coordinates"
+                                        .to_owned(),
+                                ));
+                            }
+                            let opts = parse_lua_spawn_world_prop_opts(raw_opts)?;
+                            let mut br = bridge.lock().expect("bridge lock");
+                            br.check_capability(&res, ResourceCapability::EntitySpawn)?;
+                            let raw_id = br.next_entity_id.max(1);
+                            br.next_entity_id = raw_id.wrapping_add(1).max(1);
+                            let net_id = NetEntityId(raw_id);
+                            if br.world_ops.len() < MAX_PENDING_OPS {
+                                br.world_ops.push((
+                                    Arc::clone(&res),
+                                    ServerWorldOp::SpawnWorldProp {
+                                        resource: res.to_string(),
+                                        net_id,
+                                        model_hash,
+                                        pos: [x as f32, y as f32, z as f32],
+                                        heading: hdg as f32,
+                                        opts,
+                                    },
+                                ));
+                            }
+                            Ok(i64::from(raw_id))
+                        },
+                    )?,
+                )?;
+            }
+            {
+                let res = Arc::clone(&res_arc);
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "DeleteWorldProp",
+                    lua.create_function(move |_, raw_net_id: Value| {
+                        let Ok(id_i64) = parse_lua_non_neg_int(raw_net_id) else {
+                            return Ok(false);
+                        };
+                        let Ok(id_u32) = u32::try_from(id_i64) else {
+                            return Ok(false);
+                        };
+                        if id_u32 == 0 {
+                            return Ok(false);
+                        }
+                        let mut br = bridge.lock().expect("bridge lock");
+                        br.check_capability(&res, ResourceCapability::EntitySpawn)?;
+                        if br.world_ops.len() < MAX_PENDING_OPS {
+                            br.world_ops.push((
+                                Arc::clone(&res),
+                                ServerWorldOp::DeleteWorldProp {
+                                    net_id: NetEntityId(id_u32),
+                                },
+                            ));
+                        }
+                        Ok(true)
+                    })?,
+                )?;
+            }
         } else {
+            // Client-only V2.3 3D World Interaction, Emotes, Shop Appearance & Control Natives.
+            {
+                let res = Arc::clone(&res_arc);
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "RegisterWorldMarker",
+                    lua.create_function(move |_, opts: Table| {
+                        let x: f64 = opts.get("x").unwrap_or(f64::NAN);
+                        let y: f64 = opts.get("y").unwrap_or(f64::NAN);
+                        let z: f64 = opts.get("z").unwrap_or(f64::NAN);
+                        if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                            return Ok(0i64);
+                        }
+                        let kind = opts
+                            .get::<Option<i64>>("kind")
+                            .ok()
+                            .flatten()
+                            .or_else(|| opts.get::<Option<i64>>("type").ok().flatten())
+                            .unwrap_or(0)
+                            .clamp(0, 255) as u8;
+                        let draw_dist = opts
+                            .get::<Option<f64>>("drawDist")
+                            .ok()
+                            .flatten()
+                            .or_else(|| opts.get::<Option<f64>>("draw_dist").ok().flatten())
+                            .unwrap_or(40.0);
+                        if !draw_dist.is_finite() {
+                            return Ok(0i64);
+                        }
+                        let scale = parse_lua_marker_scale(&opts);
+                        let color = parse_lua_marker_color(&opts);
+                        let mut br = bridge.lock().expect("bridge lock");
+                        let count = br
+                            .world_markers
+                            .values()
+                            .filter(|owner| **owner == res)
+                            .count();
+                        if count >= MAX_MARKERS_PER_RESOURCE {
+                            return Ok(0i64);
+                        }
+                        let id = br.next_marker_id.max(1);
+                        br.next_marker_id = id.wrapping_add(1).max(1);
+                        br.world_markers.insert(id, Arc::clone(&res));
+                        if br.marker_ops.len() < MAX_PENDING_OPS {
+                            br.marker_ops.push(MarkerOp::Add {
+                                id,
+                                resource: Arc::clone(&res),
+                                kind,
+                                pos: [x as f32, y as f32, z as f32],
+                                scale,
+                                color,
+                                draw_dist: (draw_dist as f32).clamp(1.0, 500.0),
+                            });
+                        }
+                        Ok(i64::from(id))
+                    })?,
+                )?;
+            }
+            {
+                let res = Arc::clone(&res_arc);
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "RemoveWorldMarker",
+                    lua.create_function(move |_, raw_id: i64| {
+                        let Ok(id) = u32::try_from(raw_id) else {
+                            return Ok(false);
+                        };
+                        let mut br = bridge.lock().expect("bridge lock");
+                        let owned = br
+                            .world_markers
+                            .get(&id)
+                            .is_some_and(|owner| *owner == res);
+                        if !owned {
+                            return Ok(false);
+                        }
+                        br.world_markers.remove(&id);
+                        if br.marker_ops.len() < MAX_PENDING_OPS {
+                            br.marker_ops.push(MarkerOp::Remove {
+                                resource: Arc::clone(&res),
+                                id,
+                            });
+                        }
+                        Ok(true)
+                    })?,
+                )?;
+            }
+            {
+                let res = Arc::clone(&res_arc);
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "RegisterWorldText",
+                    lua.create_function(
+                        move |_,
+                              (x, y, z, text, max_dist): (
+                            f64,
+                            f64,
+                            f64,
+                            String,
+                            Option<f64>,
+                        )| {
+                            let md = max_dist.unwrap_or(15.0);
+                            if !x.is_finite()
+                                || !y.is_finite()
+                                || !z.is_finite()
+                                || !md.is_finite()
+                                || text.trim().is_empty()
+                            {
+                                return Ok(0i64);
+                            }
+                            let mut br = bridge.lock().expect("bridge lock");
+                            let count = br
+                                .world_texts
+                                .values()
+                                .filter(|owner| **owner == res)
+                                .count();
+                            if count >= MAX_WORLD_TEXTS_PER_RESOURCE {
+                                return Ok(0i64);
+                            }
+                            let id = br.next_world_text_id.max(1);
+                            br.next_world_text_id = id.wrapping_add(1).max(1);
+                            br.world_texts.insert(id, Arc::clone(&res));
+                            if br.world_text_ops.len() < MAX_PENDING_OPS {
+                                br.world_text_ops.push(WorldTextOp::Add {
+                                    id,
+                                    resource: Arc::clone(&res),
+                                    pos: [x as f32, y as f32, z as f32],
+                                    text,
+                                    max_dist: (md as f32).clamp(1.0, 250.0),
+                                });
+                            }
+                            Ok(i64::from(id))
+                        },
+                    )?,
+                )?;
+            }
+            {
+                let res = Arc::clone(&res_arc);
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "RemoveWorldText",
+                    lua.create_function(move |_, raw_id: i64| {
+                        let Ok(id) = u32::try_from(raw_id) else {
+                            return Ok(false);
+                        };
+                        let mut br = bridge.lock().expect("bridge lock");
+                        let owned = br.world_texts.get(&id).is_some_and(|owner| *owner == res);
+                        if !owned {
+                            return Ok(false);
+                        }
+                        br.world_texts.remove(&id);
+                        if br.world_text_ops.len() < MAX_PENDING_OPS {
+                            br.world_text_ops.push(WorldTextOp::Remove {
+                                resource: Arc::clone(&res),
+                                id,
+                            });
+                        }
+                        Ok(true)
+                    })?,
+                )?;
+            }
+            {
+                let res = Arc::clone(&res_arc);
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "PlayEmote",
+                    lua.create_function(
+                        move |_,
+                              (raw_dict, raw_clip, flags, prop_spec): (
+                            Value,
+                            Value,
+                            Option<i64>,
+                            Option<Value>,
+                        )| {
+                            let Some(dict_hash) = parse_lua_hash_u32(raw_dict) else {
+                                return Ok(false);
+                            };
+                            let Some(clip_hash) = parse_lua_hash_u32(raw_clip) else {
+                                return Ok(false);
+                            };
+                            if dict_hash == 0 || clip_hash == 0 {
+                                return Ok(false);
+                            }
+                            let flags_u32 = flags.unwrap_or(1).max(0) as u32;
+                            let prop_model = match prop_spec {
+                                Some(Value::Table(t)) => t
+                                    .get::<Value>("model")
+                                    .ok()
+                                    .and_then(parse_lua_hash_u64)
+                                    .unwrap_or(0),
+                                Some(other) => parse_lua_hash_u64(other).unwrap_or(0),
+                                None => 0,
+                            };
+                            let mut br = bridge.lock().expect("bridge lock");
+                            if br.client_world_ops.len() < MAX_PENDING_OPS {
+                                br.client_world_ops.push((
+                                    Arc::clone(&res),
+                                    ClientWorldOp::PlayEmote {
+                                        dict_hash,
+                                        clip_hash,
+                                        flags: flags_u32,
+                                        prop_model,
+                                    },
+                                ));
+                            }
+                            Ok(true)
+                        },
+                    )?,
+                )?;
+            }
+            {
+                let res = Arc::clone(&res_arc);
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "StopEmote",
+                    lua.create_function(move |_, ()| {
+                        let mut br = bridge.lock().expect("bridge lock");
+                        if br.client_world_ops.len() < MAX_PENDING_OPS {
+                            br.client_world_ops
+                                .push((Arc::clone(&res), ClientWorldOp::StopEmote));
+                        }
+                        Ok(true)
+                    })?,
+                )?;
+            }
+            {
+                let res = Arc::clone(&res_arc);
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "SubmitShopAppearance",
+                    lua.create_function(
+                        move |_, (shop_id, raw_kind, patch): (String, Value, Table)| {
+                            let sid = shop_id.trim();
+                            if sid.is_empty() || sid.len() > 64 {
+                                return Ok(false);
+                            }
+                            let kind = match raw_kind {
+                                Value::Integer(0) => ShopKind::Clothing,
+                                Value::Integer(1) => ShopKind::Barber,
+                                Value::String(s) => {
+                                    let txt = s.to_string_lossy().to_ascii_lowercase();
+                                    match txt.as_str() {
+                                        "clothing" => ShopKind::Clothing,
+                                        "barber" => ShopKind::Barber,
+                                        _ => return Ok(false),
+                                    }
+                                }
+                                _ => return Ok(false),
+                            };
+                            let req = parse_lua_shop_appearance_patch(sid, kind, &patch);
+                            let mut br = bridge.lock().expect("bridge lock");
+                            if br.client_world_ops.len() < MAX_PENDING_OPS {
+                                br.client_world_ops.push((
+                                    Arc::clone(&res),
+                                    ClientWorldOp::SubmitShopAppearance(req),
+                                ));
+                            }
+                            Ok(true)
+                        },
+                    )?,
+                )?;
+            }
+            {
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "IsControlJustPressed",
+                    lua.create_function(move |_, control_name: String| {
+                        let key = normalize_control_name(&control_name);
+                        if key.is_empty() {
+                            return Ok(false);
+                        }
+                        let br = bridge.lock().expect("bridge lock");
+                        if br.control_input_suppressed {
+                            return Ok(false);
+                        }
+                        Ok(br.pressed_controls.contains(&key))
+                    })?,
+                )?;
+            }
             // Client-only V2.0 Native Async RPC (`TriggerServerCallback`, `AwaitServerCallback`).
             {
                 let res = resource_name.to_owned();
@@ -4144,6 +4684,10 @@ impl ScriptRuntime for LuaScriptRuntime {
                     let mut br = self.bridge.lock().expect("bridge lock");
                     br.resource_caps.remove(&name);
                     br.blips.retain(|_, owner| owner.as_ref() != name.as_str());
+                    br.world_markers
+                        .retain(|_, owner| owner.as_ref() != name.as_str());
+                    br.world_texts
+                        .retain(|_, owner| owner.as_ref() != name.as_str());
                     let _ = br.ace_engine.lock().expect("ace lock").revoke_resource(&name);
                 }
                 let _ = host.dispose_resource(&name);
@@ -4192,6 +4736,8 @@ impl ScriptRuntime for LuaScriptRuntime {
         vm_arc.lock().expect("vm lock").lua.gc_stop();
         let mut br = self.bridge.lock().expect("bridge lock");
         br.blips.retain(|_, owner| owner.as_ref() != name);
+        br.world_markers.retain(|_, owner| owner.as_ref() != name);
+        br.world_texts.retain(|_, owner| owner.as_ref() != name);
         br.resource_caps.remove(name);
         let _ = br.ace_engine.lock().expect("ace lock").revoke_resource(name);
         Ok(())
@@ -5184,4 +5730,136 @@ fn parse_lua_spawn_vehicle_opts(opts: Option<Table>) -> mlua::Result<SpawnVehicl
         out.persist = b;
     }
     Ok(out)
+}
+
+fn parse_lua_spawn_world_prop_opts(opts: Option<Table>) -> mlua::Result<SpawnWorldPropOpts> {
+    let mut out = SpawnWorldPropOpts::default();
+    let Some(tbl) = opts else {
+        return Ok(out);
+    };
+    if let Ok(Value::Boolean(b)) = tbl.get::<Value>("frozen") {
+        out.frozen = b;
+    }
+    if let Ok(v) = tbl.get::<Value>("routing_bucket")
+        && !matches!(v, Value::Nil)
+    {
+        out.routing_bucket = parse_lua_default_int(Some(v)).max(0).min(i64::from(u32::MAX)) as u32;
+    }
+    if let Ok(Value::Boolean(b)) = tbl.get::<Value>("persist") {
+        out.persist = b;
+    }
+    if let Ok(Value::String(s)) = tbl.get::<Value>("meta_json") {
+        out.meta_json = s.to_string_lossy().trim().chars().take(1024).collect();
+    } else if let Ok(Value::String(s)) = tbl.get::<Value>("meta") {
+        out.meta_json = s.to_string_lossy().trim().chars().take(1024).collect();
+    }
+    Ok(out)
+}
+
+fn parse_lua_marker_scale(opts: &Table) -> [f32; 3] {
+    if let Ok(Value::Table(t)) = opts.get::<Value>("scale") {
+        let sx = t
+            .get::<Option<f64>>("x")
+            .ok()
+            .flatten()
+            .or_else(|| t.get::<Option<f64>>(1).ok().flatten())
+            .unwrap_or(1.0);
+        let sy = t
+            .get::<Option<f64>>("y")
+            .ok()
+            .flatten()
+            .or_else(|| t.get::<Option<f64>>(2).ok().flatten())
+            .unwrap_or(sx);
+        let sz = t
+            .get::<Option<f64>>("z")
+            .ok()
+            .flatten()
+            .or_else(|| t.get::<Option<f64>>(3).ok().flatten())
+            .unwrap_or(1.0);
+        if sx.is_finite() && sy.is_finite() && sz.is_finite() {
+            return [
+                (sx as f32).clamp(0.15, 25.0),
+                (sy as f32).clamp(0.15, 25.0),
+                (sz as f32).clamp(0.15, 25.0),
+            ];
+        }
+    } else if let Ok(Value::Number(r)) = opts.get::<Value>("radius")
+        && r.is_finite()
+    {
+        let rad = (r as f32).clamp(0.15, 25.0);
+        return [rad, rad, 1.0];
+    }
+    [1.0, 1.0, 1.0]
+}
+
+fn parse_lua_marker_color(opts: &Table) -> [u8; 4] {
+    if let Ok(Value::Table(t)) = opts.get::<Value>("color") {
+        let r = t
+            .get::<Option<i64>>("r")
+            .ok()
+            .flatten()
+            .or_else(|| t.get::<Option<i64>>(1).ok().flatten())
+            .unwrap_or(0x4C)
+            .clamp(0, 255) as u8;
+        let g = t
+            .get::<Option<i64>>("g")
+            .ok()
+            .flatten()
+            .or_else(|| t.get::<Option<i64>>(2).ok().flatten())
+            .unwrap_or(0xA3)
+            .clamp(0, 255) as u8;
+        let b = t
+            .get::<Option<i64>>("b")
+            .ok()
+            .flatten()
+            .or_else(|| t.get::<Option<i64>>(3).ok().flatten())
+            .unwrap_or(0xE8)
+            .clamp(0, 255) as u8;
+        let a = t
+            .get::<Option<i64>>("a")
+            .ok()
+            .flatten()
+            .or_else(|| t.get::<Option<i64>>(4).ok().flatten())
+            .unwrap_or(0xFF)
+            .clamp(0, 255) as u8;
+        return [r, g, b, a];
+    }
+    [0x4C, 0xA3, 0xE8, 0xFF]
+}
+
+fn parse_lua_shop_appearance_patch(
+    shop_id: &str,
+    kind: ShopKind,
+    patch: &Table,
+) -> ShopAppearanceRequest {
+    let mut req = match kind {
+        ShopKind::Clothing => ShopAppearanceRequest::clothing(shop_id),
+        ShopKind::Barber => ShopAppearanceRequest::barber(shop_id),
+    };
+    let get_u16 = |k: &str| -> Option<u16> {
+        patch
+            .get::<Option<i64>>(k)
+            .ok()
+            .flatten()
+            .and_then(|v| u16::try_from(v).ok())
+    };
+    let get_u8 = |k: &str| -> Option<u8> {
+        patch
+            .get::<Option<i64>>(k)
+            .ok()
+            .flatten()
+            .and_then(|v| u8::try_from(v).ok())
+    };
+    req.hair_style = get_u16("hair_style");
+    req.hair_color = get_u8("hair_color");
+    req.beard_style = get_u16("beard_style");
+    req.top_drawable = get_u16("top_drawable");
+    req.top_texture = get_u8("top_texture");
+    req.pants_drawable = get_u16("pants_drawable");
+    req.pants_texture = get_u8("pants_texture");
+    req.shoes_drawable = get_u16("shoes_drawable");
+    req.shoes_texture = get_u8("shoes_texture");
+    req.accessories_drawable = get_u16("accessories_drawable");
+    req.accessories_texture = get_u8("accessories_texture");
+    req
 }

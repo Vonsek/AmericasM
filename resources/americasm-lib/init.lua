@@ -702,6 +702,14 @@ if isClientSide and type(AddEventHandler) == "function" then
                     pcall(prev.cb, nil)
                 end
             end
+        elseif kind == "targetSelect" then
+            if type(lib.target) == "table" and type(lib.target._handleNuiSelect) == "function" then
+                lib.target._handleNuiSelect(payload)
+            end
+        elseif kind == "targetClose" then
+            if type(lib.target) == "table" and type(lib.target._handleNuiClose) == "function" then
+                lib.target._handleNuiClose(payload)
+            end
         end
     end)
 end
@@ -718,7 +726,7 @@ function lib.blips.add(opts)
     local label = tostring(opts.label or opts.name or "Point")
     local id = 0
     if type(AddBlipForCoord) == "function" then
-        id = AddBlipForCoord(x, y, z, label) or 0
+        id = AddBlipForCoord(x, y, z, label, opts.sprite, opts.color) or 0
     end
     local handle = {
         id = id,
@@ -726,6 +734,8 @@ function lib.blips.add(opts)
         y = y,
         z = z,
         label = label,
+        sprite = opts.sprite,
+        color = opts.color,
     }
     function handle:remove()
         return lib.blips.remove(self.id)
@@ -759,31 +769,63 @@ function lib.blips.clear()
 end
 
 -- ============================================================================
--- lib.markers (Managed Client 3D Markers)
+-- lib.markers (Managed Client 3D Markers + Optional Floating World Text)
 -- ============================================================================
 local managedMarkers = {}
 local nextMarkerId = 1
 lib.markers = {}
+
+local function resolveMarkerKindInt(rawKind)
+    if type(rawKind) == "number" then
+        return floor(rawKind)
+    end
+    local k = tostring(rawKind or "ring"):lower()
+    if k == "chevron" or k == "diamond" then
+        return 1
+    elseif k == "pillar" or k == "cylinder" then
+        return 2
+    end
+    return 0
+end
 
 function lib.markers.add(opts)
     opts = type(opts) == "table" and opts or {}
     local x, y, z = extractXYZ(opts.coords or opts)
     local id = nextMarkerId
     nextMarkerId = nextMarkerId + 1
+    local radius = tonumber(opts.radius) or 1.5
+    local drawDist = tonumber(opts.drawDist or opts.draw_dist) or 40.0
+    local kindInt = resolveMarkerKindInt(opts.kind or opts.type)
     local nativeHandle = nil
     if type(RegisterWorldMarker) == "function" then
-        nativeHandle = RegisterWorldMarker(opts)
+        nativeHandle = RegisterWorldMarker({
+            x = x,
+            y = y,
+            z = z,
+            kind = kindInt,
+            radius = radius,
+            scale = opts.scale,
+            color = opts.color,
+            drawDist = drawDist,
+        })
+    end
+    local textHandle = nil
+    local promptText = opts.text or opts.worldText or opts.prompt
+    if type(promptText) == "string" and promptText ~= "" and type(RegisterWorldText) == "function" then
+        local tz = tonumber(opts.textZ) or (z + 1.0)
+        textHandle = RegisterWorldText(x, y, tz, promptText, tonumber(opts.textDist) or min(drawDist, 20.0))
     end
     local entry = {
         id = id,
         nativeHandle = nativeHandle,
+        textHandle = textHandle,
         x = x,
         y = y,
         z = z,
-        radius = tonumber(opts.radius) or 1.5,
+        radius = radius,
         kind = tostring(opts.kind or "ring"),
         color = opts.color,
-        drawDist = tonumber(opts.drawDist) or 40.0,
+        drawDist = drawDist,
     }
     function entry:remove()
         return lib.markers.remove(self.id)
@@ -798,8 +840,11 @@ function lib.markers.remove(id)
         return false
     end
     managedMarkers[id] = nil
-    if entry.nativeHandle and type(RemoveWorldMarker) == "function" then
+    if entry.nativeHandle and entry.nativeHandle > 0 and type(RemoveWorldMarker) == "function" then
         RemoveWorldMarker(entry.nativeHandle)
+    end
+    if entry.textHandle and entry.textHandle > 0 and type(RemoveWorldText) == "function" then
+        RemoveWorldText(entry.textHandle)
     end
     return true
 end
@@ -897,6 +942,27 @@ local function pointInPoly2D(px, py, pts)
     return inside
 end
 
+local function attachZoneVisuals(zone, opts)
+    if not isClientSide then
+        return
+    end
+    if opts.marker then
+        local mOpts = type(opts.marker) == "table" and lib.table.deepClone(opts.marker) or {}
+        mOpts.x = mOpts.x or zone.x or ((zone.minX + zone.maxX) * 0.5)
+        mOpts.y = mOpts.y or zone.y or ((zone.minY + zone.maxY) * 0.5)
+        mOpts.z = mOpts.z or zone.z or zone.minZ or 0.0
+        mOpts.radius = mOpts.radius or zone.radius or zone.halfX or 1.5
+        zone._marker = lib.markers.add(mOpts)
+    end
+    local wt = opts.worldText or opts.prompt
+    if type(wt) == "string" and wt ~= "" and type(RegisterWorldText) == "function" then
+        local tx = zone.x or ((zone.minX + zone.maxX) * 0.5)
+        local ty = zone.y or ((zone.minY + zone.maxY) * 0.5)
+        local tz = (zone.z or zone.minZ or 0.0) + 1.0
+        zone._worldTextHandle = RegisterWorldText(tx, ty, tz, wt, tonumber(opts.promptDist) or 15.0)
+    end
+end
+
 local function attachZoneMethods(zone)
     function zone:remove()
         if not zonesById[self.id] then
@@ -904,6 +970,14 @@ local function attachZoneMethods(zone)
         end
         zonesById[self.id] = nil
         removeZoneFromCells(self)
+        if self._marker then
+            self._marker:remove()
+            self._marker = nil
+        end
+        if self._worldTextHandle and self._worldTextHandle > 0 and type(RemoveWorldText) == "function" then
+            RemoveWorldText(self._worldTextHandle)
+            self._worldTextHandle = nil
+        end
         if insideZones[self.id] then
             insideZones[self.id] = nil
             if type(self.onExit) == "function" then
@@ -955,6 +1029,8 @@ function lib.zones.sphere(opts)
         onEnter = opts.onEnter,
         onExit = opts.onExit,
         inside = opts.inside,
+        onInteract = opts.onInteract,
+        interactKey = tostring(opts.interactKey or "E"),
         data = opts.data,
     }
     function zone:contains(px, py, pz)
@@ -964,6 +1040,7 @@ function lib.zones.sphere(opts)
         return (dx * dx + dy * dy + dz * dz) <= rSq
     end
     attachZoneMethods(zone)
+    attachZoneVisuals(zone, opts)
     zonesById[id] = zone
     activeZoneCount = activeZoneCount + 1
     insertZoneIntoCells(zone)
@@ -1000,6 +1077,8 @@ function lib.zones.box(opts)
         onEnter = opts.onEnter,
         onExit = opts.onExit,
         inside = opts.inside,
+        onInteract = opts.onInteract,
+        interactKey = tostring(opts.interactKey or "E"),
         data = opts.data,
     }
     function zone:contains(px, py, pz)
@@ -1013,6 +1092,7 @@ function lib.zones.box(opts)
         return abs(lx) <= self.halfX and abs(ly) <= self.halfY
     end
     attachZoneMethods(zone)
+    attachZoneVisuals(zone, opts)
     zonesById[id] = zone
     activeZoneCount = activeZoneCount + 1
     insertZoneIntoCells(zone)
@@ -1057,6 +1137,8 @@ function lib.zones.poly(opts)
         onEnter = opts.onEnter,
         onExit = opts.onExit,
         inside = opts.inside,
+        onInteract = opts.onInteract,
+        interactKey = tostring(opts.interactKey or "E"),
         data = opts.data,
     }
     function zone:contains(px, py, pz)
@@ -1069,6 +1151,7 @@ function lib.zones.poly(opts)
         return pointInPoly2D(px, py, self.points)
     end
     attachZoneMethods(zone)
+    attachZoneVisuals(zone, opts)
     zonesById[id] = zone
     activeZoneCount = activeZoneCount + 1
     insertZoneIntoCells(zone)
@@ -1118,6 +1201,11 @@ function lib.zones.step(px, py, pz)
         if type(z.inside) == "function" then
             pcall(z.inside, z)
         end
+        if type(z.onInteract) == "function" and type(IsControlJustPressed) == "function" then
+            if IsControlJustPressed(z.interactKey or "E") then
+                pcall(z.onInteract, z)
+            end
+        end
     end
     for id, z in pairs(insideZones) do
         if not nowInside[id] then
@@ -1144,12 +1232,265 @@ end
 
 function lib.zones.clear()
     for _, z in pairs(zonesById) do
+        if z._marker then
+            z._marker:remove()
+            z._marker = nil
+        end
+        if z._worldTextHandle and z._worldTextHandle > 0 and type(RemoveWorldText) == "function" then
+            RemoveWorldText(z._worldTextHandle)
+            z._worldTextHandle = nil
+        end
         removeZoneFromCells(z)
     end
     zonesById = {}
     zoneCells = {}
     insideZones = {}
     activeZoneCount = 0
+end
+
+-- ============================================================================
+-- lib.target (V2.3 3D Proximity / Target-Eye Interaction System)
+-- ============================================================================
+local targetZones = {}
+local nextTargetId = 1
+local targetEyeOpen = false
+local targetActiveZone = nil
+local targetTickInstalled = false
+
+lib.target = {}
+
+local function filterTargetOptions(zone, dist)
+    local out = {}
+    local raw = type(zone.options) == "table" and zone.options or {}
+    for i = 1, #raw do
+        local opt = raw[i]
+        if type(opt) == "table" then
+            local maxD = tonumber(opt.distance) or zone.distance or 3.0
+            local allowed = dist <= maxD
+            if allowed and type(opt.canInteract) == "function" then
+                local ok, res = pcall(opt.canInteract, zone, dist)
+                allowed = ok and (res == true)
+            end
+            if allowed then
+                out[#out + 1] = {
+                    index = i,
+                    name = tostring(opt.name or ("opt_" .. tostring(i))),
+                    label = tostring(opt.label or opt.name or "Interact"),
+                    opt = opt,
+                }
+            end
+        end
+    end
+    return out
+end
+
+local function invokeTargetOption(zone, opt)
+    if type(opt) ~= "table" then
+        return false
+    end
+    if type(opt.onSelect) == "function" then
+        pcall(opt.onSelect, { zone = zone, args = opt.args })
+        return true
+    elseif type(opt.event) == "string" and opt.event ~= "" and type(TriggerEvent) == "function" then
+        TriggerEvent(opt.event, opt.args or zone.data)
+        return true
+    elseif type(opt.serverEvent) == "string" and opt.serverEvent ~= "" and type(TriggerServerEvent) == "function" then
+        TriggerServerEvent(opt.serverEvent, opt.args or zone.data)
+        return true
+    end
+    return false
+end
+
+local function closeTargetUi()
+    if targetEyeOpen then
+        targetEyeOpen = false
+        targetActiveZone = nil
+        setLibNuiFocus(false, false, false)
+        sendLibNui("targetHide", {})
+    end
+end
+
+function lib.target._handleNuiSelect(payload)
+    local zid = tonumber(payload.zoneId) or 0
+    local optIdx = tonumber(payload.index) or 0
+    local zone = targetZones[zid]
+    closeTargetUi()
+    if zone and type(zone.options) == "table" and zone.options[optIdx] then
+        invokeTargetOption(zone, zone.options[optIdx])
+    end
+end
+
+function lib.target._handleNuiClose()
+    closeTargetUi()
+end
+
+local function findNearestTarget(px, py, pz)
+    local bestZone = nil
+    local bestDist = 1e9
+    local bestOpts = nil
+    for _, zone in pairs(targetZones) do
+        local dist = lib.math.dist3d(px, py, pz, zone.x, zone.y, zone.z)
+        if dist <= zone.distance and dist < bestDist then
+            local opts = filterTargetOptions(zone, dist)
+            if #opts > 0 then
+                bestZone = zone
+                bestDist = dist
+                bestOpts = opts
+            end
+        end
+    end
+    return bestZone, bestDist, bestOpts
+end
+
+function lib.target.step(px, py, pz)
+    if type(px) == "table" then
+        px, py, pz = extractXYZ(px)
+    elseif px == nil and type(GetPlayerCoords) == "function" then
+        px, py, pz = GetPlayerCoords()
+    end
+    if type(px) ~= "number" or type(py) ~= "number" or type(pz) ~= "number" then
+        return nil
+    end
+    local zone, dist, opts = findNearestTarget(px, py, pz)
+    local altPressed = type(IsControlJustPressed) == "function" and IsControlJustPressed("Alt")
+    local ePressed = type(IsControlJustPressed) == "function" and IsControlJustPressed("E")
+
+    if altPressed then
+        if targetEyeOpen then
+            closeTargetUi()
+        elseif zone and opts and #opts > 0 then
+            targetEyeOpen = true
+            targetActiveZone = zone
+            local uiOpts = {}
+            for i = 1, #opts do
+                uiOpts[i] = {
+                    index = opts[i].index,
+                    name = opts[i].name,
+                    label = opts[i].label,
+                }
+            end
+            setLibNuiFocus(true, true, false)
+            sendLibNui("targetShow", {
+                caller = lib.resource,
+                zoneId = zone.id,
+                title = zone.label,
+                options = uiOpts,
+            })
+        end
+    elseif ePressed and not targetEyeOpen and zone and opts and opts[1] then
+        invokeTargetOption(zone, opts[1].opt)
+    elseif targetEyeOpen and (not zone or (targetActiveZone and targetActiveZone.id ~= zone.id)) then
+        closeTargetUi()
+    end
+
+    return zone, dist, opts
+end
+
+local function ensureTargetTick()
+    if targetTickInstalled or not isClientSide or type(OnTick) ~= "function" then
+        return
+    end
+    targetTickInstalled = true
+    OnTick(function()
+        if next(targetZones) == nil then
+            if targetEyeOpen then
+                closeTargetUi()
+            end
+            return
+        end
+        lib.target.step()
+    end)
+end
+
+local function registerTargetZone(kind, opts)
+    opts = type(opts) == "table" and opts or {}
+    local x, y, z = extractXYZ(opts.coords or opts)
+    local id = nextTargetId
+    nextTargetId = nextTargetId + 1
+    local radius = max(0.3, tonumber(opts.radius) or 2.0)
+    local distance = max(radius, tonumber(opts.distance) or 3.0)
+    local label = tostring(opts.label or opts.name or "Target")
+    local markerHandle = nil
+    if opts.drawMarker and isClientSide then
+        markerHandle = lib.markers.add({
+            x = x,
+            y = y,
+            z = z,
+            radius = min(radius, 1.5),
+            kind = opts.markerKind or "ring",
+            drawDist = max(distance * 3.0, 20.0),
+        })
+    end
+    local textHandle = nil
+    local prompt = opts.prompt or opts.worldText
+    if type(prompt) == "string" and prompt ~= "" and type(RegisterWorldText) == "function" then
+        textHandle = RegisterWorldText(x, y, z + 0.95, prompt, max(distance * 2.0, 10.0))
+    end
+    local zone = {
+        id = id,
+        kind = kind,
+        label = label,
+        x = x,
+        y = y,
+        z = z,
+        radius = radius,
+        distance = distance,
+        options = type(opts.options) == "table" and opts.options or {},
+        data = opts.data,
+        _marker = markerHandle,
+        _textHandle = textHandle,
+    }
+    function zone:remove()
+        return lib.target.removeZone(self.id)
+    end
+    targetZones[id] = zone
+    ensureTargetTick()
+    return id, zone
+end
+
+function lib.target.addSphereZone(opts)
+    local id = registerTargetZone("sphere", opts)
+    return id
+end
+
+function lib.target.addBoxZone(opts)
+    local id = registerTargetZone("box", opts)
+    return id
+end
+
+function lib.target.addLocalPoint(opts)
+    local id = registerTargetZone("point", opts)
+    return id
+end
+
+function lib.target.removeZone(id)
+    local zid = tonumber(id) or 0
+    local zone = targetZones[zid]
+    if not zone then
+        return false
+    end
+    targetZones[zid] = nil
+    if zone._marker then
+        zone._marker:remove()
+    end
+    if zone._textHandle and zone._textHandle > 0 and type(RemoveWorldText) == "function" then
+        RemoveWorldText(zone._textHandle)
+    end
+    if targetActiveZone and targetActiveZone.id == zid then
+        closeTargetUi()
+    end
+    return true
+end
+
+function lib.target.getZones()
+    return targetZones
+end
+
+function lib.target.clear()
+    for id in pairs(targetZones) do
+        lib.target.removeZone(id)
+    end
+    closeTargetUi()
 end
 
 -- ============================================================================

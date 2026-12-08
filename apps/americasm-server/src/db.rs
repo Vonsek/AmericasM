@@ -42,7 +42,7 @@ pub const LUA_DB_TIMEOUT: Duration = Duration::from_millis(25);
 const FLUSH_DB_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Latest schema migration version applied by [`ServerDb`].
-pub const CURRENT_SCHEMA_VERSION: i64 = 6;
+pub const CURRENT_SCHEMA_VERSION: i64 = 7;
 
 /// Persisted world vehicle record stored in SQLite WAL (`world_vehicles`) so synced & parked
 /// vehicles and their metadata survive player relogs and server restarts.
@@ -62,6 +62,19 @@ pub struct PersistedWorldVehicle {
     pub owner_identity: String,
 }
 
+/// Persisted server-authoritative `WorldProp` record stored in SQLite WAL (`world_props`, v7).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PersistedWorldProp {
+    pub net_id: u32,
+    pub model: u64,
+    pub pos: [f32; 3],
+    pub rot_quat: [f32; 4],
+    pub routing_bucket: u32,
+    pub frozen: bool,
+    pub owner_resource: String,
+    pub meta_json: String,
+}
+
 /// Initial snapshot loaded from SQLite WAL (and optional legacy `.json` auto-import) on boot.
 #[derive(Debug, Default)]
 pub struct LoadedDbSnapshot {
@@ -70,6 +83,7 @@ pub struct LoadedDbSnapshot {
     pub bans: Vec<BanEntry>,
     pub whitelist_ids: Vec<String>,
     pub world_vehicles: Vec<PersistedWorldVehicle>,
+    pub world_props: Vec<PersistedWorldProp>,
     pub ace_principals: Vec<(String, String)>,
     pub ace_rules: Vec<(String, String, bool)>,
     pub imported_legacy_characters: usize,
@@ -84,6 +98,7 @@ enum DbCommand {
     ReplaceBans(Vec<BanEntry>),
     ReplaceWhitelist(Vec<String>),
     ReplaceWorldVehicles(Vec<PersistedWorldVehicle>),
+    ReplaceWorldProps(Vec<PersistedWorldProp>),
     ReplaceAce {
         principals: Vec<(String, String)>,
         rules: Vec<(String, String, bool)>,
@@ -149,6 +164,11 @@ impl ServerDbHandle {
     /// Non-blocking off-tick enqueue replacing the persisted world vehicles table snapshot.
     pub fn enqueue_replace_world_vehicles(&self, vehicles: Vec<PersistedWorldVehicle>) {
         self.try_enqueue(DbCommand::ReplaceWorldVehicles(vehicles), "world_vehicles");
+    }
+
+    /// Non-blocking off-tick enqueue replacing the persisted world props table snapshot.
+    pub fn enqueue_replace_world_props(&self, props: Vec<PersistedWorldProp>) {
+        self.try_enqueue(DbCommand::ReplaceWorldProps(props), "world_props");
     }
 
     /// Non-blocking off-tick enqueue replacing the persisted ACE principals & rules snapshot.
@@ -370,6 +390,7 @@ impl ServerDb {
         }
         snapshot.whitelist_ids = load_whitelist(&conn)?;
         snapshot.world_vehicles = load_world_vehicles(&conn)?;
+        snapshot.world_props = load_world_props(&conn)?;
         snapshot.ace_principals = load_ace_principals(&conn)?;
         snapshot.ace_rules = load_ace_rules(&conn)?;
 
@@ -434,6 +455,10 @@ impl ServerDb {
 
     pub fn enqueue_replace_world_vehicles(&self, vehicles: Vec<PersistedWorldVehicle>) {
         self.handle.enqueue_replace_world_vehicles(vehicles);
+    }
+
+    pub fn enqueue_replace_world_props(&self, props: Vec<PersistedWorldProp>) {
+        self.handle.enqueue_replace_world_props(props);
     }
 
     pub fn enqueue_replace_ace(
@@ -697,6 +722,38 @@ fn run_migrations(conn: &mut Connection) -> Result<i64, String> {
             .map_err(|e| format!("migration v6 commit failed: {e}"))?;
     }
 
+    if current < 7 {
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| format!("migration v7 begin failed: {e}"))?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS world_props (
+                 net_id INTEGER PRIMARY KEY,
+                 model INTEGER NOT NULL,
+                 pos_x REAL NOT NULL,
+                 pos_y REAL NOT NULL,
+                 pos_z REAL NOT NULL,
+                 qx REAL NOT NULL,
+                 qy REAL NOT NULL,
+                 qz REAL NOT NULL,
+                 qw REAL NOT NULL,
+                 routing_bucket INTEGER NOT NULL DEFAULT 0,
+                 frozen INTEGER NOT NULL DEFAULT 1,
+                 owner_resource TEXT NOT NULL DEFAULT '',
+                 meta_json TEXT NOT NULL DEFAULT '',
+                 updated_unix_secs INTEGER NOT NULL
+             );",
+        )
+        .map_err(|e| format!("migration v7 DDL failed: {e}"))?;
+        tx.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, name, applied_unix_secs) VALUES (?1, ?2, ?3)",
+            params![7i64, "007_world_props", now_unix_i64()],
+        )
+        .map_err(|e| format!("migration v7 record failed: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("migration v7 commit failed: {e}"))?;
+    }
+
     Ok(CURRENT_SCHEMA_VERSION)
 }
 
@@ -717,6 +774,7 @@ fn worker_loop(mut conn: Connection, rx: mpsc::Receiver<DbCommand>, inner: Arc<D
             | DbCommand::ReplaceBans(_)
             | DbCommand::ReplaceWhitelist(_)
             | DbCommand::ReplaceWorldVehicles(_)
+            | DbCommand::ReplaceWorldProps(_)
             | DbCommand::ReplaceAce { .. } => {
                 let mut batch = Vec::with_capacity(8);
                 batch.push(cmd);
@@ -728,6 +786,7 @@ fn worker_loop(mut conn: Connection, rx: mpsc::Receiver<DbCommand>, inner: Arc<D
                             | DbCommand::ReplaceBans(_)
                             | DbCommand::ReplaceWhitelist(_)
                             | DbCommand::ReplaceWorldVehicles(_)
+                            | DbCommand::ReplaceWorldProps(_)
                             | DbCommand::ReplaceAce { .. }),
                         ) => batch.push(next),
                         Ok(other) => {
@@ -810,6 +869,7 @@ fn apply_write_batch(conn: &mut Connection, batch: Vec<DbCommand>) -> Result<(),
             DbCommand::ReplaceBans(entries) => replace_bans_in_tx(&tx, &entries)?,
             DbCommand::ReplaceWhitelist(ids) => replace_whitelist_in_tx(&tx, &ids, now)?,
             DbCommand::ReplaceWorldVehicles(vehs) => replace_world_vehicles_in_tx(&tx, &vehs, now)?,
+            DbCommand::ReplaceWorldProps(props) => replace_world_props_in_tx(&tx, &props, now)?,
             DbCommand::ReplaceAce { principals, rules } => {
                 replace_ace_in_tx(&tx, &principals, &rules, now)?;
             }
@@ -1188,6 +1248,88 @@ fn load_world_vehicles(conn: &Connection) -> Result<Vec<PersistedWorldVehicle>, 
     Ok(out)
 }
 
+fn replace_world_props_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    props: &[PersistedWorldProp],
+    now: i64,
+) -> Result<(), String> {
+    tx.execute("DELETE FROM world_props", [])
+        .map_err(|e| format!("clear world_props failed: {e}"))?;
+    for p in props {
+        if p.net_id == 0 || p.model == 0 || !p.pos.iter().all(|c| c.is_finite()) {
+            continue;
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO world_props (
+                 net_id, model, pos_x, pos_y, pos_z, qx, qy, qz, qw,
+                 routing_bucket, frozen, owner_resource, meta_json, updated_unix_secs
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![
+                i64::from(p.net_id),
+                p.model as i64,
+                f64::from(p.pos[0]),
+                f64::from(p.pos[1]),
+                f64::from(p.pos[2]),
+                f64::from(p.rot_quat[0]),
+                f64::from(p.rot_quat[1]),
+                f64::from(p.rot_quat[2]),
+                f64::from(p.rot_quat[3]),
+                i64::from(p.routing_bucket),
+                i64::from(p.frozen),
+                p.owner_resource,
+                p.meta_json,
+                now,
+            ],
+        )
+        .map_err(|e| format!("insert world_prop {} failed: {e}", p.net_id))?;
+    }
+    Ok(())
+}
+
+fn load_world_props(conn: &Connection) -> Result<Vec<PersistedWorldProp>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT net_id, model, pos_x, pos_y, pos_z, qx, qy, qz, qw,
+                    routing_bucket, frozen, owner_resource, meta_json
+             FROM world_props ORDER BY net_id ASC",
+        )
+        .map_err(|e| format!("prepare load_world_props failed: {e}"))?;
+    let rows = stmt
+        .query_map([], |row| {
+            let net_id_i64: i64 = row.get(0)?;
+            let model_i64: i64 = row.get(1)?;
+            let bucket_i64: i64 = row.get(9)?;
+            Ok(PersistedWorldProp {
+                net_id: net_id_i64.clamp(0, i64::from(u32::MAX)) as u32,
+                model: model_i64 as u64,
+                pos: [
+                    row.get::<_, f64>(2)? as f32,
+                    row.get::<_, f64>(3)? as f32,
+                    row.get::<_, f64>(4)? as f32,
+                ],
+                rot_quat: [
+                    row.get::<_, f64>(5)? as f32,
+                    row.get::<_, f64>(6)? as f32,
+                    row.get::<_, f64>(7)? as f32,
+                    row.get::<_, f64>(8)? as f32,
+                ],
+                routing_bucket: bucket_i64.clamp(0, i64::from(u32::MAX)) as u32,
+                frozen: row.get::<_, i64>(10)? != 0,
+                owner_resource: row.get(11)?,
+                meta_json: row.get(12)?,
+            })
+        })
+        .map_err(|e| format!("query load_world_props failed: {e}"))?;
+    let mut out = Vec::new();
+    for row in rows {
+        let p = row.map_err(|e| format!("decode world_prop row failed: {e}"))?;
+        if p.net_id != 0 && p.model != 0 && p.pos.iter().all(|c| c.is_finite()) {
+            out.push(p);
+        }
+    }
+    Ok(out)
+}
+
 fn replace_ace_in_tx(
     tx: &rusqlite::Transaction<'_>,
     principals: &[(String, String)],
@@ -1522,7 +1664,7 @@ mod tests {
         let _ = fs::remove_file(&tmp);
         let (mut db, snap) = ServerDb::open(&tmp, None, None, None).expect("open v5 db");
         assert_eq!(snap.schema_version, CURRENT_SCHEMA_VERSION);
-        assert_eq!(CURRENT_SCHEMA_VERSION, 6);
+        assert_eq!(CURRENT_SCHEMA_VERSION, 7);
 
         let handle = db.handle();
         assert!(
@@ -1595,13 +1737,13 @@ mod tests {
                  INSERT INTO world_vehicles VALUES (7, 4660, 10.0, 20.0, 30.0, 0.0, 0.0, 0.0, 1.0, 0, 100);",
             )
             .expect("seed v5 schema");
-            let ver = run_migrations(&mut conn).expect("upgrade v5 -> v6");
-            assert_eq!(ver, 6);
+            let ver = run_migrations(&mut conn).expect("upgrade v5 -> v7");
+            assert_eq!(ver, CURRENT_SCHEMA_VERSION);
         }
 
         // 2. Open with ServerDb: legacy row survives with v6 defaults.
-        let (mut db, snap) = ServerDb::open(&tmp, None, None, None).expect("open upgraded v6 db");
-        assert_eq!(snap.schema_version, 6);
+        let (mut db, snap) = ServerDb::open(&tmp, None, None, None).expect("open upgraded v7 db");
+        assert_eq!(snap.schema_version, CURRENT_SCHEMA_VERSION);
         assert_eq!(snap.world_vehicles.len(), 1);
         assert_eq!(snap.world_vehicles[0].net_id, 7);
         assert_eq!(snap.world_vehicles[0].plate, "");
@@ -1639,6 +1781,72 @@ mod tests {
         assert!(v.locked);
         assert_eq!(v.owner_identity, "cta:00112233445566778899aabbccddeeff");
         assert_eq!(v.routing_bucket, 2);
+
+        let _ = db2.shutdown();
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn migration_v7_world_props_roundtrip_and_v6_upgrade() {
+        let tmp = std::env::temp_dir().join(format!(
+            "larp_db_v7_world_props_{}.db",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&tmp);
+
+        // 1. Seed a genuine v6 database (no world_props table) and verify additive upgrade to v7.
+        {
+            let mut conn = Connection::open(&tmp).expect("create legacy v6 db");
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_unix_secs INTEGER NOT NULL);
+                 INSERT INTO schema_migrations VALUES (1, '001_initial_core_tables', 1),
+                                                      (2, '002_economy_custom_accounts', 1),
+                                                      (3, '003_whitelist_table', 1),
+                                                      (4, '004_world_vehicles_table', 1),
+                                                      (5, '005_ace_tables', 1),
+                                                      (6, '006_world_vehicles_metadata', 1);
+                 CREATE TABLE characters (cta_id TEXT PRIMARY KEY, locked INTEGER NOT NULL, first_name TEXT NOT NULL, last_name TEXT NOT NULL, ped_model INTEGER NOT NULL, hair_style INTEGER NOT NULL, hair_color INTEGER NOT NULL, beard_style INTEGER NOT NULL, top_drawable INTEGER NOT NULL, top_texture INTEGER NOT NULL, pants_drawable INTEGER NOT NULL, pants_texture INTEGER NOT NULL, shoes_drawable INTEGER NOT NULL, shoes_texture INTEGER NOT NULL, accessories_drawable INTEGER NOT NULL, accessories_texture INTEGER NOT NULL, updated_unix_secs INTEGER NOT NULL);
+                 CREATE TABLE economy_accounts (cta_id TEXT PRIMARY KEY, cash INTEGER NOT NULL, bank INTEGER NOT NULL, max_weight REAL NOT NULL, weapons_csv TEXT NOT NULL, items_csv TEXT NOT NULL, custom_accounts_csv TEXT NOT NULL DEFAULT '', updated_unix_secs INTEGER NOT NULL);
+                 CREATE TABLE bans (id INTEGER PRIMARY KEY AUTOINCREMENT, identity_id TEXT, ip TEXT, reason TEXT NOT NULL, created_unix_secs INTEGER NOT NULL, expires_unix_secs INTEGER);
+                 CREATE TABLE whitelist (cta_id TEXT PRIMARY KEY, added_unix_secs INTEGER NOT NULL);
+                 CREATE TABLE world_vehicles (net_id INTEGER PRIMARY KEY, model INTEGER NOT NULL, pos_x REAL NOT NULL, pos_y REAL NOT NULL, pos_z REAL NOT NULL, qx REAL NOT NULL, qy REAL NOT NULL, qz REAL NOT NULL, qw REAL NOT NULL, routing_bucket INTEGER NOT NULL DEFAULT 0, plate TEXT NOT NULL DEFAULT '', color_primary INTEGER NOT NULL DEFAULT 0, color_secondary INTEGER NOT NULL DEFAULT 0, body_health REAL NOT NULL DEFAULT 1000.0, engine_health REAL NOT NULL DEFAULT 1000.0, locked INTEGER NOT NULL DEFAULT 0, owner_identity TEXT NOT NULL DEFAULT '', updated_unix_secs INTEGER NOT NULL);
+                 CREATE TABLE ace_principals (child_principal TEXT NOT NULL, parent_principal TEXT NOT NULL, created_unix_secs INTEGER NOT NULL, PRIMARY KEY (child_principal, parent_principal));
+                 CREATE TABLE ace_rules (principal TEXT NOT NULL, object TEXT NOT NULL, allow INTEGER NOT NULL, created_unix_secs INTEGER NOT NULL, PRIMARY KEY (principal, object));",
+            )
+            .expect("seed v6 schema");
+            let ver = run_migrations(&mut conn).expect("upgrade v6 -> v7");
+            assert_eq!(ver, 7);
+        }
+
+        // 2. Open with ServerDb and persist world_props off-tick, then reopen and assert exact roundtrip.
+        let (mut db, snap) = ServerDb::open(&tmp, None, None, None).expect("open upgraded v7 db");
+        assert_eq!(snap.schema_version, 7);
+        assert!(snap.world_props.is_empty());
+
+        db.enqueue_replace_world_props(vec![PersistedWorldProp {
+            net_id: 901,
+            model: 0x00ab_cdef,
+            pos: [12.5, -45.25, 30.0],
+            rot_quat: [0.0, 0.0, 0.382_683_43, 0.923_879_5],
+            routing_bucket: 3,
+            frozen: true,
+            owner_resource: "americasm-police".to_owned(),
+            meta_json: r#"{"kind":"barrier"}"#.to_owned(),
+        }]);
+        db.flush().expect("flush v7 props");
+        db.shutdown().expect("shutdown");
+
+        let (mut db2, snap2) = ServerDb::open(&tmp, None, None, None).expect("reopen v7 db");
+        assert_eq!(snap2.schema_version, 7);
+        assert_eq!(snap2.world_props.len(), 1);
+        let p = &snap2.world_props[0];
+        assert_eq!(p.net_id, 901);
+        assert_eq!(p.model, 0x00ab_cdef);
+        assert!((p.pos[0] - 12.5).abs() < 1e-3);
+        assert_eq!(p.routing_bucket, 3);
+        assert!(p.frozen);
+        assert_eq!(p.owner_resource, "americasm-police");
+        assert_eq!(p.meta_json, r#"{"kind":"barrier"}"#);
 
         let _ = db2.shutdown();
         let _ = fs::remove_file(&tmp);

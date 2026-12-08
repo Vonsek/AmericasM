@@ -7,7 +7,7 @@
 //!   `CWeather::FindIndex` / `ForceNow` / `SetOverTime`, clean release on disconnect)
 
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -45,13 +45,13 @@ impl Drop for MpVehSpawnGuard {
 }
 
 use americasm_proto::{
-    BagTarget, BagValue, DoorState, NetEntityId, PlayerId, PlayerState, StateBagStore,
+    AnimSync, BagTarget, BagValue, DoorState, NetEntityId, PlayerId, PlayerState, StateBagStore,
     VehicleState, WorldEnvState, player_flags, vehicle_flags,
 };
 
 use crate::discovery::{
     DiscoveredTitle, ResolvedCombatVehicleSync, ResolvedExtendedSync, ResolvedHostCore,
-    ResolvedWorldSync, is_readable_range, is_writable_range,
+    ResolvedWorld3dSync, ResolvedWorldSync, is_readable_range, is_writable_range,
 };
 use crate::runtime::untag_ptr;
 
@@ -98,6 +98,532 @@ const PED_HANDLE_TYPE_PED: u32 = 0x0006_0000;
 /// Verified clear-sky weather catalog hash for fallback normalization of `CLEAR`/`EXTRASUNNY`.
 pub const WEATHER_CLEAR_FALLBACK_HASH: u32 = 0x000b_4d9c;
 const WEATHER_CLEAR_LEGACY_HASH: u32 = 0x36a8_3d84;
+
+/// Maximum MetaPed equipped variation categories considered valid before bailing out on
+/// non-MetaPed / malformed NPC models.
+pub const MAX_METAPED_EQUIPPED_CATS: u32 = 64;
+
+/// State bag key used for synced character clothing & appearance JSON (`BagTarget::Player(pid)`).
+pub const CHARACTER_APPEARANCE_BAG_KEY: &str = "character:appearance";
+
+/// State bag key used for replicated server-authoritative `WorldProp` metadata (`BagTarget::Entity(id)`).
+pub const WORLD_PROP_META_BAG_KEY: &str = "prop:meta";
+
+/// Parsed clothing & appearance descriptor decoded from `character:appearance` state bag JSON.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ParsedAppearance {
+    pub ped_model: u64,
+    pub hair_style: u16,
+    pub hair_color: u8,
+    pub beard_style: u16,
+    pub top_drawable: u16,
+    pub top_texture: u8,
+    pub pants_drawable: u16,
+    pub pants_texture: u8,
+    pub shoes_drawable: u16,
+    pub shoes_texture: u8,
+    pub accessories_drawable: u16,
+    pub accessories_texture: u8,
+}
+
+/// Client-side tracked replicated `WorldProp` decoded from `BagTarget::Entity(id)` `"prop:meta"`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReplicatedWorldProp {
+    pub net_id: NetEntityId,
+    pub model_hash: u64,
+    pub pos: [f32; 3],
+    pub heading: f32,
+    pub frozen: bool,
+    pub routing_bucket: u32,
+    pub owner_resource: String,
+    pub meta_json: String,
+}
+
+/// Parses the compact JSON emitted by `CharacterAppearance::to_state_bag_json()`.
+pub fn parse_appearance_state_bag_json(json: &str) -> Option<ParsedAppearance> {
+    let trimmed = json.trim();
+    if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+        return None;
+    }
+    let mut out = ParsedAppearance::default();
+    let mut found_any = false;
+
+    if let Some(model_str) = extract_json_string(trimmed, "model") {
+        let m = model_str
+            .strip_prefix("0x")
+            .or_else(|| model_str.strip_prefix("0X"))
+            .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+            .or_else(|| model_str.parse::<u64>().ok());
+        if let Some(val) = m {
+            out.ped_model = val;
+            found_any = true;
+        }
+    }
+    if let Some((a, b)) = extract_json_u64_pair(trimmed, "hair") {
+        out.hair_style = a.min(u64::from(u16::MAX)) as u16;
+        out.hair_color = b.min(u64::from(u8::MAX)) as u8;
+        found_any = true;
+    }
+    if let Some(v) = extract_json_u64(trimmed, "beard") {
+        out.beard_style = v.min(u64::from(u16::MAX)) as u16;
+        found_any = true;
+    }
+    if let Some((a, b)) = extract_json_u64_pair(trimmed, "top") {
+        out.top_drawable = a.min(u64::from(u16::MAX)) as u16;
+        out.top_texture = b.min(u64::from(u8::MAX)) as u8;
+        found_any = true;
+    }
+    if let Some((a, b)) = extract_json_u64_pair(trimmed, "pants") {
+        out.pants_drawable = a.min(u64::from(u16::MAX)) as u16;
+        out.pants_texture = b.min(u64::from(u8::MAX)) as u8;
+        found_any = true;
+    }
+    if let Some((a, b)) = extract_json_u64_pair(trimmed, "shoes") {
+        out.shoes_drawable = a.min(u64::from(u16::MAX)) as u16;
+        out.shoes_texture = b.min(u64::from(u8::MAX)) as u8;
+        found_any = true;
+    }
+    if let Some((a, b)) = extract_json_u64_pair(trimmed, "acc") {
+        out.accessories_drawable = a.min(u64::from(u16::MAX)) as u16;
+        out.accessories_texture = b.min(u64::from(u8::MAX)) as u8;
+        found_any = true;
+    }
+
+    found_any.then_some(out)
+}
+
+/// Parses replicated `WorldProp` `"prop:meta"` JSON produced by server `EntityAuthority`.
+pub fn parse_world_prop_meta_json(net_id: NetEntityId, json: &str) -> Option<ReplicatedWorldProp> {
+    let trimmed = json.trim();
+    if !net_id.is_valid() || !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+        return None;
+    }
+    let model_hash = extract_json_string(trimmed, "model")
+        .and_then(|s| {
+            s.strip_prefix("0x")
+                .or_else(|| s.strip_prefix("0X"))
+                .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+                .or_else(|| s.parse::<u64>().ok())
+        })
+        .or_else(|| extract_json_u64(trimmed, "model"))?;
+    if model_hash == 0 {
+        return None;
+    }
+    let pos = extract_json_f32_triple(trimmed, "pos")?;
+    if !pos.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let heading = extract_json_f32(trimmed, "heading")
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0);
+    let frozen = extract_json_bool(trimmed, "frozen").unwrap_or(true);
+    let routing_bucket = extract_json_u64(trimmed, "bucket")
+        .map(|v| v.min(u64::from(u32::MAX)) as u32)
+        .unwrap_or(0);
+    let owner_resource = extract_json_string(trimmed, "res").unwrap_or_default();
+    let meta_json = extract_json_string(trimmed, "meta").unwrap_or_default();
+
+    Some(ReplicatedWorldProp {
+        net_id,
+        model_hash,
+        pos,
+        heading,
+        frozen,
+        routing_bucket,
+        owner_resource,
+        meta_json,
+    })
+}
+
+fn find_json_field_value<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("\"{key}\":");
+    let pos = json.find(&needle)?;
+    Some(json[pos + needle.len()..].trim_start())
+}
+
+fn extract_json_string(json: &str, key: &str) -> Option<String> {
+    let rest = find_json_field_value(json, key)?;
+    let rest = rest.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => return Some(out),
+            '\\' => {
+                if let Some(esc) = chars.next() {
+                    out.push(esc);
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    None
+}
+
+fn extract_json_u64(json: &str, key: &str) -> Option<u64> {
+    let rest = find_json_field_value(json, key)?;
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    if end == 0 {
+        return None;
+    }
+    rest[..end].parse::<u64>().ok()
+}
+
+fn extract_json_f32(json: &str, key: &str) -> Option<f32> {
+    let rest = find_json_field_value(json, key)?;
+    let end = rest
+        .find(|c: char| !(c.is_ascii_digit() || matches!(c, '-' | '+' | '.' | 'e' | 'E')))
+        .unwrap_or(rest.len());
+    if end == 0 {
+        return None;
+    }
+    rest[..end].parse::<f32>().ok()
+}
+
+fn extract_json_bool(json: &str, key: &str) -> Option<bool> {
+    let rest = find_json_field_value(json, key)?;
+    if rest.starts_with("true") {
+        Some(true)
+    } else if rest.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn extract_json_u64_pair(json: &str, key: &str) -> Option<(u64, u64)> {
+    let rest = find_json_field_value(json, key)?;
+    let inner = rest.strip_prefix('[')?;
+    let close = inner.find(']')?;
+    let (a, b) = inner[..close].split_once(',')?;
+    Some((a.trim().parse::<u64>().ok()?, b.trim().parse::<u64>().ok()?))
+}
+
+fn extract_json_f32_triple(json: &str, key: &str) -> Option<[f32; 3]> {
+    let rest = find_json_field_value(json, key)?;
+    let inner = rest.strip_prefix('[')?;
+    let close = inner.find(']')?;
+    let mut parts = inner[..close].split(',');
+    let x = parts.next()?.trim().parse::<f32>().ok()?;
+    let y = parts.next()?.trim().parse::<f32>().ok()?;
+    let z = parts.next()?.trim().parse::<f32>().ok()?;
+    Some([x, y, z])
+}
+
+/// Validates a `PED_COMP 0x07` (`ped_comp_variation_get`) pointer before touching MetaPed slots
+/// so non-MetaPed NPC models skip clothing application cleanly without crashing.
+pub fn is_metaped_variation_comp_valid(comp07_ptr: usize) -> bool {
+    if !is_plausible_user_ptr(comp07_ptr) || !is_readable_range(comp07_ptr, 0x2d0) {
+        return false;
+    }
+    // SAFETY: verified committed readable `[comp07_ptr, comp07_ptr + 0x2d0)`.
+    let cat_count = unsafe { std::ptr::read_unaligned((comp07_ptr + 0x2c4) as *const u32) };
+    let cat_array = unsafe { std::ptr::read_unaligned((comp07_ptr + 0x2c8) as *const u64) };
+    if cat_count > MAX_METAPED_EQUIPPED_CATS {
+        return false;
+    }
+    if cat_count > 0 && !is_plausible_user_ptr(untag_ptr(cat_array)) {
+        return false;
+    }
+    true
+}
+
+/// Applies synced `character:appearance` clothing & hair indices to a live ped using AOB-resolved
+/// MetaPed / component variation symbols with strict bounds checks.
+///
+/// # Safety
+/// Must run on the game's main script tick thread with a valid `ped_ptr`.
+pub unsafe fn engine_apply_ped_appearance(
+    base: usize,
+    w3d: &ResolvedWorld3dSync,
+    ped_ptr: usize,
+    ped_handle: u32,
+    app: &ParsedAppearance,
+) -> bool {
+    if !is_plausible_user_ptr(base) || !is_plausible_user_ptr(ped_ptr) || ped_handle == 0 {
+        return false;
+    }
+    if let Some(var_get_rva) = w3d.ped_comp_variation_get {
+        type CompVarGetFn = unsafe extern "C" fn(u32) -> *mut u8;
+        let get_var: CompVarGetFn = unsafe { std::mem::transmute(base + var_get_rva) };
+        let comp07 = untag_ptr(unsafe { get_var(ped_handle) } as u64);
+        if !is_metaped_variation_comp_valid(comp07) {
+            return false;
+        }
+    } else if w3d.ped_set_component_variation.is_none() {
+        return false;
+    }
+
+    if let Some(set_comp_rva) = w3d.ped_set_component_variation {
+        type SetCompVarFn = unsafe extern "C" fn(*mut u8, u32, u32, u32, u32);
+        let set_comp: SetCompVarFn = unsafe { std::mem::transmute(base + set_comp_rva) };
+        let slots: [(u32, u16, u8); 6] = [
+            (2, app.hair_style, app.hair_color),
+            (1, app.beard_style, app.hair_color),
+            (11, app.top_drawable, app.top_texture),
+            (4, app.pants_drawable, app.pants_texture),
+            (6, app.shoes_drawable, app.shoes_texture),
+            (7, app.accessories_drawable, app.accessories_texture),
+        ];
+        for (comp_id, drawable, texture) in slots {
+            if drawable > 0 || texture > 0 {
+                unsafe {
+                    set_comp(
+                        ped_ptr as *mut u8,
+                        comp_id,
+                        u32::from(drawable),
+                        u32::from(texture),
+                        0,
+                    );
+                }
+            }
+        }
+        return true;
+    }
+
+    let (Some(build_rva), Some(apply_rva)) = (
+        w3d.metaped_build_var12_item,
+        w3d.ped_stream_and_apply_var12,
+    ) else {
+        return false;
+    };
+    type BuildVar12Fn = unsafe extern "C" fn(*mut u8, u32, u8, u32);
+    type StreamApplyVar12Fn =
+        unsafe extern "C" fn(*mut u8, *mut u8, u8, *const u8, u8, *const [f32; 4]);
+    let build_var12: BuildVar12Fn = unsafe { std::mem::transmute(base + build_rva) };
+    let apply_var12: StreamApplyVar12Fn = unsafe { std::mem::transmute(base + apply_rva) };
+
+    let zero_vec = Vec4Aligned([0.0; 4]);
+    let mut applied_any = false;
+    let pairs: [(u32, u32); 6] = [
+        (u32::from(app.hair_style), u32::from(app.hair_color)),
+        (u32::from(app.beard_style), u32::from(app.hair_color)),
+        (u32::from(app.top_drawable), u32::from(app.top_texture)),
+        (u32::from(app.pants_drawable), u32::from(app.pants_texture)),
+        (u32::from(app.shoes_drawable), u32::from(app.shoes_texture)),
+        (
+            u32::from(app.accessories_drawable),
+            u32::from(app.accessories_texture),
+        ),
+    ];
+    for (item_id, variant_id) in pairs {
+        if item_id == 0 {
+            continue;
+        }
+        if let Some(find_rva) = w3d.metaped_find_item {
+            type FindItemFn = unsafe extern "C" fn(u8, u32) -> *const u8;
+            let find_item: FindItemFn = unsafe { std::mem::transmute(base + find_rva) };
+            let entry = untag_ptr(unsafe { find_item(0, item_id) } as u64);
+            if !is_plausible_user_ptr(entry) {
+                continue;
+            }
+        } else {
+            continue;
+        }
+        let mut var12 = [0u8; 16];
+        let mut out_handle = [0u8; 16];
+        unsafe {
+            build_var12(var12.as_mut_ptr(), item_id, 0, variant_id);
+            var12[0x0a] = 0x0f;
+            apply_var12(
+                out_handle.as_mut_ptr(),
+                ped_ptr as *mut u8,
+                1,
+                var12.as_ptr(),
+                0,
+                &zero_vec.0,
+            );
+        }
+        applied_any = true;
+    }
+    applied_any
+}
+
+/// Applies or stops a synced emote (`WorldSyncEvent::AnimSync`) on a live ped via AOB-resolved
+/// animation/task symbols (zero hardcoded RVAs; graceful no-op if unavailable).
+///
+/// # Safety
+/// Must run on the game's main script tick thread with a valid `ped_ptr`.
+pub unsafe fn engine_apply_ped_anim(
+    base: usize,
+    w3d: &ResolvedWorld3dSync,
+    ext: &ResolvedExtendedSync,
+    ped_ptr: usize,
+    ped_handle: u32,
+    anim: &AnimSync,
+) -> bool {
+    if !is_plausible_user_ptr(base) || !is_plausible_user_ptr(ped_ptr) || ped_handle == 0 {
+        return false;
+    }
+    let is_stop = anim.dict_hash == 0 || anim.clip_hash == 0;
+    if is_stop {
+        if let Some(stop_rva) = w3d.ped_stop_anim {
+            type StopAnimFn = unsafe extern "C" fn(*mut u8);
+            let stop_fn: StopAnimFn = unsafe { std::mem::transmute(base + stop_rva) };
+            unsafe { stop_fn(ped_ptr as *mut u8) };
+            return true;
+        }
+        let intel_rva = w3d.ped_comp_intelligence_get.or(ext.ped_comp_intelligence);
+        let clear_rva = w3d.task_tree_clear_priority.or(ext.clear_task_at_priority);
+        if let (Some(intel_rva), Some(clear_rva), Some(vt_rva)) =
+            (intel_rva, clear_rva, ext.vtable_task_tree_ped)
+        {
+            type GetIntelFn = unsafe extern "C" fn(u32) -> *mut u8;
+            type ClearPrioFn = unsafe extern "C" fn(*mut u8, u32);
+            let get_intel: GetIntelFn = unsafe { std::mem::transmute(base + intel_rva) };
+            let clear_prio: ClearPrioFn = unsafe { std::mem::transmute(base + clear_rva) };
+            let intel = untag_ptr(unsafe { get_intel(ped_handle) } as u64);
+            let expected_vt = (base + vt_rva) as u64;
+            if is_plausible_user_ptr(intel)
+                && let Some(tree_ptr) = read_u64_safe(intel + INTEL_TASK_TREE_PED_OFF).map(untag_ptr)
+                && is_plausible_user_ptr(tree_ptr)
+                && read_u64_safe(tree_ptr) == Some(expected_vt)
+            {
+                unsafe { clear_prio(tree_ptr as *mut u8, 3) };
+                return true;
+            }
+        }
+        return false;
+    }
+
+    if let Some(play_rva) = w3d.ped_play_anim_clip {
+        type PlayAnimFn = unsafe extern "C" fn(*mut u8, u32, u32, f32, f32, u32);
+        let play_fn: PlayAnimFn = unsafe { std::mem::transmute(base + play_rva) };
+        let speed = if anim.speed.is_finite() {
+            anim.speed.clamp(0.1, 4.0)
+        } else {
+            1.0
+        };
+        let phase = if anim.phase.is_finite() {
+            anim.phase.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        unsafe {
+            play_fn(
+                ped_ptr as *mut u8,
+                anim.dict_hash,
+                anim.clip_hash,
+                phase,
+                speed,
+                anim.flags,
+            );
+        }
+        return true;
+    }
+
+    false
+}
+
+/// Creates a real native minimap + pause map coordinate blip using AOB-resolved `CBlipManager`
+/// primitives (`v2_aobs_report.md` §4.2). Returns the native blip handle (`[blip + 0x140]`) on success.
+///
+/// # Safety
+/// Must run on the game's main script tick thread while `base` is valid.
+pub unsafe fn engine_create_coord_blip(
+    base: usize,
+    w3d: &ResolvedWorld3dSync,
+    pos: [f32; 3],
+    sprite: u32,
+    _color: u32,
+) -> Option<u32> {
+    if !is_plausible_user_ptr(base) || !is_valid_world_pos(pos) {
+        return None;
+    }
+    let alloc_rva = w3d.rage_alloc?;
+    let vt_coord_rva = w3d.vtable_blip_target_coord?;
+    let mgr_rva = w3d.blip_manager?;
+    let create_rva = w3d.blip_mgr_alloc_and_create?;
+    let default_style_rva = w3d.default_ped_blip_style_hash?;
+
+    let mgr = read_u64_safe(base + mgr_rva).map(untag_ptr)?;
+    if !is_plausible_user_ptr(mgr) {
+        return None;
+    }
+    let style_hash = read_u32_safe(base + default_style_rva).filter(|&h| h != 0)?;
+
+    type RageAllocFn = unsafe extern "C" fn(usize) -> *mut u8;
+    type BlipCreateFn = unsafe extern "C" fn(*mut u8, u32, *mut *mut u8) -> *mut u8;
+    let rage_alloc: RageAllocFn = unsafe { std::mem::transmute(base + alloc_rva) };
+    let blip_create: BlipCreateFn = unsafe { std::mem::transmute(base + create_rva) };
+
+    let target = unsafe { rage_alloc(0x20) };
+    let target_addr = untag_ptr(target as u64);
+    if !is_plausible_user_ptr(target_addr) || !is_writable_range(target_addr, 0x20) {
+        return None;
+    }
+    unsafe {
+        std::ptr::write_bytes(target_addr as *mut u8, 0, 0x20);
+        std::ptr::write_unaligned(target_addr as *mut u64, (base + vt_coord_rva) as u64);
+        std::ptr::write_unaligned((target_addr + 0x08) as *mut u16, 0x168u16);
+        std::ptr::write_unaligned(
+            (target_addr + 0x10) as *mut [f32; 4],
+            [pos[0], pos[1], pos[2], 0.0],
+        );
+    }
+
+    let mut target_slot: *mut u8 = target_addr as *mut u8;
+    let blip_ptr = untag_ptr(
+        unsafe { blip_create(mgr as *mut u8, style_hash, &mut target_slot) } as u64,
+    );
+    let leftover = untag_ptr(target_slot as u64);
+    if is_plausible_user_ptr(leftover)
+        && let Some(vt) = read_u64_safe(leftover).map(untag_ptr)
+        && is_plausible_user_ptr(vt)
+        && let Some(dtor_addr) = read_u64_safe(vt + 0x20).map(untag_ptr)
+        && is_plausible_user_ptr(dtor_addr)
+    {
+        type TargetDtorFn = unsafe extern "C" fn(*mut u8, u32);
+        let dtor: TargetDtorFn = unsafe { std::mem::transmute(dtor_addr) };
+        unsafe { dtor(leftover as *mut u8, 1) };
+    }
+
+    if !is_plausible_user_ptr(blip_ptr) || !is_writable_range(blip_ptr, 0x150) {
+        return None;
+    }
+    unsafe {
+        *((blip_ptr + 0xa9) as *mut u8) = 0x03;
+        if sprite != 0 {
+            std::ptr::write_unaligned((blip_ptr + 0x100) as *mut u32, sprite);
+        }
+        std::ptr::write_unaligned((blip_ptr + 0x10c) as *mut f32, 1.0e12f32);
+        let cur_flags = std::ptr::read_unaligned((blip_ptr + 0x114) as *const u16);
+        let next_flags = (cur_flags & !(0x0020 | 0x0080)) | 0x0001 | 0x0200;
+        std::ptr::write_unaligned((blip_ptr + 0x114) as *mut u16, next_flags);
+        *((blip_ptr + 0x11b) as *mut u8) = 0x80;
+        let handle = std::ptr::read_unaligned((blip_ptr + 0x140) as *const u32);
+        (handle != 0).then_some(handle)
+    }
+}
+
+/// Removes a native blip previously created via [`engine_create_coord_blip`] by handle.
+///
+/// # Safety
+/// Must run on the game's main script tick thread while `base` is valid.
+pub unsafe fn engine_remove_native_blip(
+    base: usize,
+    w3d: &ResolvedWorld3dSync,
+    handle: u32,
+) -> bool {
+    if !is_plausible_user_ptr(base) || handle == 0 {
+        return false;
+    }
+    let (Some(mgr_rva), Some(rem_rva)) = (w3d.blip_manager, w3d.blip_mgr_remove_by_handle) else {
+        return false;
+    };
+    let Some(mgr) = read_u64_safe(base + mgr_rva).map(untag_ptr) else {
+        return false;
+    };
+    if !is_plausible_user_ptr(mgr) {
+        return false;
+    }
+    type BlipRemoveFn = unsafe extern "C" fn(*mut u8, i32);
+    let rem_fn: BlipRemoveFn = unsafe { std::mem::transmute(base + rem_rva) };
+    unsafe { rem_fn(mgr as *mut u8, handle as i32) };
+    true
+}
 const WEATHER_EXTRASUNNY_LEGACY_HASH: u32 = 0x97aa_0a79;
 
 const CLOCK_HOUR_OFF: usize = 0x10;
@@ -324,6 +850,11 @@ pub struct StandaloneWorldSync {
     env: EnvSyncState,
     pending_doors: Vec<DoorState>,
     applied_doors: HashMap<u32, DoorState>,
+    pending_anims: Vec<AnimSync>,
+    active_anims: HashMap<PlayerId, AnimSync>,
+    applied_appearances: HashMap<PlayerId, String>,
+    local_appearance_ped_ptr: usize,
+    replicated_props: BTreeMap<NetEntityId, ReplicatedWorldProp>,
     last_friendly_attack_local_ped: usize,
     tick_counter: u64,
     // Reusable scratch buffers (zero per-tick heap allocations in steady state).
@@ -384,6 +915,40 @@ impl StandaloneWorldSync {
     /// Returns the most recently applied [`DoorState`] for `door_hash`, if any.
     pub fn applied_door(&self, door_hash: u32) -> Option<&DoorState> {
         self.applied_doors.get(&door_hash)
+    }
+
+    /// Queues an inbound or local [`AnimSync`] emote update to apply on the main script tick thread.
+    pub fn queue_anim_sync(&mut self, anim: AnimSync) {
+        if self.pending_anims.len() >= 256 {
+            self.pending_anims.remove(0);
+        }
+        self.pending_anims.push(anim);
+    }
+
+    /// Returns the currently tracked active emote for `player_id`, if any.
+    pub fn active_anim(&self, player_id: PlayerId) -> Option<&AnimSync> {
+        self.active_anims.get(&player_id)
+    }
+
+    /// Reconciles client-tracked replicated `WorldProp`s directly from `BagTarget::Entity(id)`
+    /// `"prop:meta"` state bags (removing deleted props cleanly).
+    pub fn sync_replicated_props(&mut self, state_bags: &StateBagStore) {
+        let mut next: BTreeMap<NetEntityId, ReplicatedWorldProp> = BTreeMap::new();
+        for delta in state_bags.replicated_snapshot() {
+            if let BagTarget::Entity(net_id) = delta.target
+                && delta.key == WORLD_PROP_META_BAG_KEY
+                && let BagValue::Str(ref json) = delta.value
+                && let Some(prop) = parse_world_prop_meta_json(net_id, json)
+            {
+                next.insert(net_id, prop);
+            }
+        }
+        self.replicated_props = next;
+    }
+
+    /// Returns all currently replicated server-authoritative `WorldProp`s tracked on the client.
+    pub fn replicated_props(&self) -> &BTreeMap<NetEntityId, ReplicatedWorldProp> {
+        &self.replicated_props
     }
 
     /// Returns the live tracked vehicle pointer for a server `NetEntityId`, if spawned.
@@ -568,6 +1133,7 @@ impl StandaloneWorldSync {
     pub unsafe fn step_main_thread(
         &mut self,
         title: DiscoveredTitle,
+        local_player_id: Option<PlayerId>,
         local_ped: usize,
         local_pos: [f32; 3],
         local_veh_ptr: Option<usize>,
@@ -584,6 +1150,7 @@ impl StandaloneWorldSync {
         };
         let ext = title.extended_sync;
         let cv = title.combat_veh_sync;
+        let w3d = title.world_3d_sync;
         self.tick_counter = self.tick_counter.wrapping_add(1);
 
         // 0. Enable `CanAttackFriendly` (flag 121) once per local ped so melee lock-on works
@@ -649,6 +1216,85 @@ impl StandaloneWorldSync {
                 now,
             );
         }
+
+        // 5. Reconcile synced clothing & appearance (`character:appearance` JSON) on local & remote peds.
+        if let Some(lpid) = local_player_id
+            && local_ped >= MIN_USER_ADDR
+            && let Some(BagValue::Str(json)) =
+                state_bags.get(BagTarget::Player(lpid), CHARACTER_APPEARANCE_BAG_KEY)
+        {
+            let ped_changed = local_ped != self.local_appearance_ped_ptr;
+            let json_changed = self
+                .applied_appearances
+                .get(&lpid)
+                .is_none_or(|prev| prev != json);
+            if (ped_changed || json_changed)
+                && let Some(parsed) = parse_appearance_state_bag_json(json)
+                && let Some(handle) = read_u32_safe(local_ped + ENTITY_HANDLE_OFF)
+            {
+                let _ = unsafe {
+                    engine_apply_ped_appearance(title.base, &w3d, local_ped, handle, &parsed)
+                };
+                self.applied_appearances.insert(lpid, json.clone());
+                self.local_appearance_ped_ptr = local_ped;
+            }
+        }
+        for (&pid, av) in &self.avatars {
+            if !is_valid_ped_entity(av.ped_ptr, av.handle, av.vtable) {
+                continue;
+            }
+            if let Some(BagValue::Str(json)) =
+                state_bags.get(BagTarget::Player(pid), CHARACTER_APPEARANCE_BAG_KEY)
+            {
+                let json_changed = self
+                    .applied_appearances
+                    .get(&pid)
+                    .is_none_or(|prev| prev != json);
+                if json_changed
+                    && let Some(parsed) = parse_appearance_state_bag_json(json)
+                {
+                    let _ = unsafe {
+                        engine_apply_ped_appearance(title.base, &w3d, av.ped_ptr, av.handle, &parsed)
+                    };
+                    self.applied_appearances.insert(pid, json.clone());
+                }
+            }
+        }
+        self.applied_appearances
+            .retain(|pid, _| Some(*pid) == local_player_id || self.avatars.contains_key(pid));
+
+        // 6. Apply queued synced emotes (`WorldSyncEvent::AnimSync`) on local & remote peds.
+        if !self.pending_anims.is_empty() {
+            let anims = std::mem::take(&mut self.pending_anims);
+            for anim in anims {
+                let is_stop = anim.dict_hash == 0 || anim.clip_hash == 0;
+                if is_stop {
+                    self.active_anims.remove(&anim.player_id);
+                } else {
+                    self.active_anims.insert(anim.player_id, anim.clone());
+                }
+                if Some(anim.player_id) == local_player_id {
+                    if local_ped >= MIN_USER_ADDR
+                        && let Some(handle) = read_u32_safe(local_ped + ENTITY_HANDLE_OFF)
+                    {
+                        let _ = unsafe {
+                            engine_apply_ped_anim(title.base, &w3d, &ext, local_ped, handle, &anim)
+                        };
+                    }
+                } else if let Some(av) = self.avatars.get(&anim.player_id)
+                    && is_valid_ped_entity(av.ped_ptr, av.handle, av.vtable)
+                {
+                    let _ = unsafe {
+                        engine_apply_ped_anim(title.base, &w3d, &ext, av.ped_ptr, av.handle, &anim)
+                    };
+                }
+            }
+        }
+        self.active_anims
+            .retain(|pid, _| Some(*pid) == local_player_id || self.avatars.contains_key(pid));
+
+        // 7. Reconcile replicated `WorldProp` entries from `BagTarget::Entity(id)` `"prop:meta"`.
+        self.sync_replicated_props(state_bags);
     }
 
     /// OneSync ambient vehicle sync (1 Hz on main script thread):
@@ -783,6 +1429,11 @@ impl StandaloneWorldSync {
         self.pending_local_swap = None;
         self.pending_doors.clear();
         self.applied_doors.clear();
+        self.pending_anims.clear();
+        self.active_anims.clear();
+        self.applied_appearances.clear();
+        self.local_appearance_ped_ptr = 0;
+        self.replicated_props.clear();
         self.last_friendly_attack_local_ped = 0;
         self.env = EnvSyncState::default();
     }
@@ -1667,6 +2318,13 @@ fn read_i32_safe(addr: usize) -> Option<i32> {
 
 fn read_f32_safe(addr: usize) -> Option<f32> {
     read_u32_safe(addr).map(f32::from_bits)
+}
+
+fn read_u64_safe(addr: usize) -> Option<u64> {
+    if addr < MIN_USER_ADDR || !is_readable_range(addr, 8) {
+        return None;
+    }
+    Some(unsafe { (addr as *const u64).read_unaligned() })
 }
 
 fn read_usize_safe(addr: usize) -> Option<usize> {

@@ -38,7 +38,7 @@ pub use config::{
 };
 pub use db::{
     CURRENT_SCHEMA_VERSION, DB_QUEUE_CAPACITY, LUA_DB_TIMEOUT, LoadedDbSnapshot,
-    PersistedWorldVehicle, ServerDb, ServerDbHandle,
+    PersistedWorldProp, PersistedWorldVehicle, ServerDb, ServerDbHandle,
 };
 pub use economy::{
     DEFAULT_MAX_INVENTORY_WEIGHT, DEFAULT_STARTING_BANK, DEFAULT_STARTING_CASH, ECONOMY_BAG_KEY,
@@ -46,8 +46,8 @@ pub use economy::{
 };
 pub use entity_authority::{
     DRIVER_SEAT_IDX, EntityAuthority, MAX_AUTHORITATIVE_VEHICLES, MAX_VEHICLE_SEAT_IDX,
-    MAX_VEHICLES_PER_PLAYER, MIGRATION_HYSTERESIS_M, OWNERSHIP_MIGRATION_DISTANCE_M,
-    VehicleAuthError,
+    MAX_VEHICLES_PER_PLAYER, MAX_WORLD_PROPS, MAX_WORLD_PROPS_PER_ZONE, MIGRATION_HYSTERESIS_M,
+    OWNERSHIP_MIGRATION_DISTANCE_M, VehicleAuthError, WORLD_PROP_META_BAG_KEY, WorldProp,
 };
 pub use interest::{
     CREATOR_ROUTING_BUCKET_BASE, DEFAULT_ROUTING_BUCKET, GridCell, INTEREST_CELL_SIZE_M,

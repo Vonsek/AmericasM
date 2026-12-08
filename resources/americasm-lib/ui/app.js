@@ -14,6 +14,7 @@
     skill: null,
     skillRaf: 0,
     dialog: null,
+    target: null,
   };
 
   function byId(id) {
@@ -427,6 +428,59 @@
     }
   }
 
+  // --------------------------------------------------------------------------
+  // 7. Target Eye Reticle & Options (lib.target)
+  // --------------------------------------------------------------------------
+  function hideTarget(notifyLua) {
+    const prev = state.target;
+    state.target = null;
+    const dock = byId("lib-target");
+    if (dock) {
+      dock.classList.add("hidden");
+    }
+    if (notifyLua && prev) {
+      postNui("lib:targetClose", {
+        caller: prev.caller || "",
+        zoneId: prev.zoneId || 0,
+      });
+    }
+  }
+
+  function showTarget(data) {
+    const dock = byId("lib-target");
+    const titleEl = byId("lib-target-title");
+    const listEl = byId("lib-target-list");
+    if (!dock || !titleEl || !listEl) {
+      return;
+    }
+    state.target = {
+      caller: String(data.caller || ""),
+      zoneId: Number(data.zoneId || 0),
+    };
+    titleEl.textContent = String(data.title || "Interact");
+    listEl.replaceChildren();
+    const options = Array.isArray(data.options) ? data.options : [];
+    options.forEach(function (opt) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "target-option";
+      btn.textContent = String(opt.label || opt.name || "Interact");
+      btn.addEventListener("click", function () {
+        const cur = state.target;
+        hideTarget(false);
+        if (cur) {
+          postNui("lib:targetSelect", {
+            caller: cur.caller,
+            zoneId: cur.zoneId,
+            index: Number(opt.index || 1),
+          });
+        }
+      });
+      listEl.appendChild(btn);
+    });
+    dock.classList.remove("hidden");
+  }
+
   function wireControls() {
     byId("lib-context-close").addEventListener("click", function () {
       closeContext(true);
@@ -507,6 +561,11 @@
         return;
       }
 
+      if (state.target && e.key === "Escape") {
+        e.preventDefault();
+        hideTarget(true);
+        return;
+      }
       if (state.context) {
         const options = Array.isArray(state.context.options) ? state.context.options : [];
         if (e.key === "Escape") {
@@ -572,6 +631,12 @@
         break;
       case "closeInputDialog":
         closeInputDialog(false);
+        break;
+      case "targetShow":
+        showTarget(msg.data || {});
+        break;
+      case "targetHide":
+        hideTarget(false);
         break;
       default:
         break;

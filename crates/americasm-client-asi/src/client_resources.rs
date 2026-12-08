@@ -10,7 +10,7 @@
 //!   (zero fake Lua prelude shims, real Rust `ScriptBlip` handles, native `__am:rpc:*` RPC,
 //!   static `@dep/path` imports, and deterministic `ResourceOwnershipRegistry` teardown).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
@@ -31,9 +31,10 @@ use americasm_resources::{
 use americasm_script_lua::LuaScriptRuntime;
 use americasm_script_lua::sandbox::{DEFAULT_MEMORY_LIMIT_BYTES, LuaSandboxConfig};
 use americasm_scripting::{
-    EVENT_RPC_RESPONSE, InMemoryHostApi, LocalPlayerSnapshot, MAX_NUI_CALLBACKS_PER_TICK,
-    OutboundEvent, OwnedKind, ScriptBlip, ScriptEvent, ScriptHostApi, ScriptRuntime, ScriptSide,
-    ScriptValue, decode_script_args, encode_script_args,
+    ClientWorldOp, EVENT_RPC_RESPONSE, InMemoryHostApi, LocalPlayerSnapshot,
+    MAX_NUI_CALLBACKS_PER_TICK, OutboundEvent, OwnedKind, ScriptBlip, ScriptEvent, ScriptHostApi,
+    ScriptRuntime, ScriptSide, ScriptValue, ScriptWorldMarker, ScriptWorldText, decode_script_args,
+    encode_script_args,
 };
 use americasm_vfs::{MountTable, ResourceCacheStore, vfs_budget_bytes};
 
@@ -156,6 +157,7 @@ pub struct ClientScriptFlush {
     pub help_text: Option<String>,
     pub nui_focus: Option<NuiFocusState>,
     pub nui_callbacks_processed: usize,
+    pub client_world_ops: Vec<ClientWorldOp>,
 }
 
 pub struct ClientResourceManager {
@@ -230,6 +232,23 @@ impl ClientResourceManager {
     /// Returns all active resource-owned coordinate blips registered via native `AddBlipForCoord`.
     pub fn active_blips(&self) -> Vec<ScriptBlip> {
         self.host.blips()
+    }
+
+    /// Returns all active resource-owned 3D ground markers registered via `RegisterWorldMarker`.
+    pub fn active_world_markers(&self) -> Vec<ScriptWorldMarker> {
+        self.host.world_markers()
+    }
+
+    /// Returns all active resource-owned floating 3D world prompts registered via `RegisterWorldText`.
+    pub fn active_world_texts(&self) -> Vec<ScriptWorldText> {
+        self.host.world_texts()
+    }
+
+    /// Updates the current tick's edge-triggered gameplay control state and focus suppression flag
+    /// consulted by client Lua `IsControlJustPressed(controlName)`.
+    pub fn set_control_input_state(&self, pressed: BTreeSet<String>, suppressed: bool) {
+        self.host.set_control_input_state(pressed.clone(), suppressed);
+        self.runtime.sync_control_input_state(pressed, suppressed);
     }
 
     /// Returns active owned handle count for `resource` in the client `ResourceOwnershipRegistry`.
@@ -862,6 +881,7 @@ impl ClientResourceManager {
             }
         }
         flush.state_bag_writes = self.host.drain_dirty_state_bags();
+        flush.client_world_ops = self.host.drain_client_world_ops();
         flush.logs.extend(self.host.drain_logs());
 
         // Forward Lua NUI outbound messages, focus lease updates, and keep-input flags to NuiManager.

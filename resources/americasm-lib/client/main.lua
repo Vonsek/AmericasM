@@ -180,6 +180,18 @@ if type(RegisterNUICallback) == "function" then
         TriggerEvent("americasm:lib:nui:reply", "inputCancel", data or {})
         if type(cb) == "function" then cb({ ok = true }) end
     end)
+
+    RegisterNUICallback("lib:targetSelect", function(data, cb)
+        releaseLibFocus()
+        TriggerEvent("americasm:lib:nui:reply", "targetSelect", data or {})
+        if type(cb) == "function" then cb({ ok = true }) end
+    end)
+
+    RegisterNUICallback("lib:targetClose", function(data, cb)
+        releaseLibFocus()
+        TriggerEvent("americasm:lib:nui:reply", "targetClose", data or {})
+        if type(cb) == "function" then cb({ ok = true }) end
+    end)
 end
 
 exports("TriggerCallback", function(name, ...)

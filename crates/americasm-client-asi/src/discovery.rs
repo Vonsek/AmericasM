@@ -438,6 +438,177 @@ impl ResolvedCombatVehicleSync {
     }
 }
 
+/// Optional V2.3 3D camera projection, MetaPed clothing/variation, native blip, and emote/anim
+/// RVAs resolved dynamically from `americasm-signatures.toml`.
+///
+/// Every field is `Option<usize>` (zero hardcoded RVAs) so standalone `americasm.asi` degrades
+/// gracefully on any alternate build where an optional subsystem is unavailable.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct ResolvedWorld3dSync {
+    // Group 1: Camera 3D Projection (`grcViewport` View/Proj/CameraMtx & `camFrame`).
+    pub primary_game_viewport: Option<usize>,
+    pub render_thread_viewports: Option<usize>,
+    pub render_thread_buf_idx: Option<usize>,
+    pub rendered_cam_frame: Option<usize>,
+    pub active_rendered_camera: Option<usize>,
+    pub cam_commit_site: Option<usize>,
+    pub cam_commit_rendered_frame: Option<usize>,
+    pub viewport_get_grc: Option<usize>,
+    pub viewport_regenerate_matrices: Option<usize>,
+    // Group 4.1: MetaPed Clothing & Variations.
+    pub metaped_build_var12_item: Option<usize>,
+    pub metaped_build_var12_outfit: Option<usize>,
+    pub ped_stream_and_apply_var12: Option<usize>,
+    pub metaped_get_variants: Option<usize>,
+    pub metaped_find_item: Option<usize>,
+    pub metaped_find_outfit: Option<usize>,
+    pub metaped_get_item_category: Option<usize>,
+    pub metaped_remove_category: Option<usize>,
+    pub ped_strip_headgear: Option<usize>,
+    pub metaped_catalog_b: Option<usize>,
+    pub ped_comp_variation_get: Option<usize>,
+    pub ped_meta_set_anim_expr_float: Option<usize>,
+    // Group 4.2: Native Blips.
+    pub rage_alloc: Option<usize>,
+    pub blip_target_entity_ctor: Option<usize>,
+    pub blip_mgr_alloc_and_create: Option<usize>,
+    pub blip_mgr_remove_by_handle: Option<usize>,
+    pub blip_manager: Option<usize>,
+    pub default_ped_blip_style_hash: Option<usize>,
+    pub vtable_blip_target_coord: Option<usize>,
+    pub blip_style_table_ptr: Option<usize>,
+    pub blip_style_lookup: Option<usize>,
+    // Group 4.3: Emotes / Anim & Task Dispatch Primitives.
+    pub anim_manager: Option<usize>,
+    pub anim_dict_lookup: Option<usize>,
+    pub ped_script_task_give: Option<usize>,
+    pub task_operator_new: Option<usize>,
+    pub event_operator_new: Option<usize>,
+    pub event_give_ped_task_ctor: Option<usize>,
+    pub ped_intel_add_event: Option<usize>,
+    pub task_tree_clear_priority: Option<usize>,
+    pub ped_comp_intelligence_get: Option<usize>,
+    // Optional high-level overrides (gracefully `None` when absent from TOML).
+    pub ped_set_component_variation: Option<usize>,
+    pub ped_play_anim_clip: Option<usize>,
+    pub ped_stop_anim: Option<usize>,
+}
+
+impl ResolvedWorld3dSync {
+    /// Populates optional V2.3 3D camera, clothing, blip, and emote RVAs from a resolved
+    /// `americasm-signatures.toml` symbol map.
+    pub fn from_symbol_map(map: &HashMap<String, usize>) -> Self {
+        let get = |names: &[&str]| names.iter().find_map(|&n| map.get(n).copied());
+        Self {
+            primary_game_viewport: get(&["primary_game_viewport", "camera_view_proj"]),
+            render_thread_viewports: get(&["render_thread_viewports"]),
+            render_thread_buf_idx: get(&["render_thread_buf_idx"]),
+            rendered_cam_frame: get(&["rendered_cam_frame"]),
+            active_rendered_camera: get(&["active_rendered_camera"]),
+            cam_commit_site: get(&["cam_commit_site"]),
+            cam_commit_rendered_frame: get(&["cam_commit_rendered_frame"]),
+            viewport_get_grc: get(&["viewport_get_grc"]),
+            viewport_regenerate_matrices: get(&["viewport_regenerate_matrices"]),
+            metaped_build_var12_item: get(&["metaped_build_var12_item"]),
+            metaped_build_var12_outfit: get(&["metaped_build_var12_outfit"]),
+            ped_stream_and_apply_var12: get(&["ped_stream_and_apply_var12"]),
+            metaped_get_variants: get(&["metaped_get_variants"]),
+            metaped_find_item: get(&["metaped_find_item"]),
+            metaped_find_outfit: get(&["metaped_find_outfit"]),
+            metaped_get_item_category: get(&["metaped_get_item_category"]),
+            metaped_remove_category: get(&["metaped_remove_category"]),
+            ped_strip_headgear: get(&["ped_strip_headgear"]),
+            metaped_catalog_b: get(&["metaped_catalog_b"]),
+            ped_comp_variation_get: get(&["ped_comp_variation_get"]),
+            ped_meta_set_anim_expr_float: get(&["ped_meta_set_anim_expr_float"]),
+            rage_alloc: get(&["rage_alloc"]),
+            blip_target_entity_ctor: get(&["blip_target_entity_ctor"]),
+            blip_mgr_alloc_and_create: get(&["blip_mgr_alloc_and_create", "blip_create_for_coord"]),
+            blip_mgr_remove_by_handle: get(&["blip_mgr_remove_by_handle", "blip_remove"]),
+            blip_manager: get(&["blip_manager"]),
+            default_ped_blip_style_hash: get(&["default_ped_blip_style_hash"]),
+            vtable_blip_target_coord: get(&["vtable_blip_target_coord"]),
+            blip_style_table_ptr: get(&["blip_style_table_ptr"]),
+            blip_style_lookup: get(&["blip_style_lookup"]),
+            anim_manager: get(&["anim_manager"]),
+            anim_dict_lookup: get(&["anim_dict_lookup"]),
+            ped_script_task_give: get(&["ped_script_task_give"]),
+            task_operator_new: get(&["task_operator_new"]),
+            event_operator_new: get(&["event_operator_new"]),
+            event_give_ped_task_ctor: get(&["event_give_ped_task_ctor"]),
+            ped_intel_add_event: get(&["ped_intel_add_event"]),
+            task_tree_clear_priority: get(&["task_tree_clear_priority"]),
+            ped_comp_intelligence_get: get(&["ped_comp_intelligence_get"]),
+            ped_set_component_variation: get(&["ped_set_component_variation"]),
+            ped_play_anim_clip: get(&["ped_play_anim_clip"]),
+            ped_stop_anim: get(&["ped_stop_anim"]),
+        }
+    }
+
+    /// Resolves optional V2.3 symbols from a `americasm-signatures.toml` document against `text`.
+    pub fn resolve_from_toml(toml_text: &str, text: &[u8], text_rva: usize) -> Self {
+        let map = resolve_symbol_map_from_toml(toml_text, text, text_rva);
+        Self::from_symbol_map(&map)
+    }
+
+    /// Counts how many Group 1 & Group 4 symbols resolved cleanly.
+    pub const fn resolved_count(&self) -> usize {
+        let opts: [Option<usize>; 42] = [
+            self.primary_game_viewport,
+            self.render_thread_viewports,
+            self.render_thread_buf_idx,
+            self.rendered_cam_frame,
+            self.active_rendered_camera,
+            self.cam_commit_site,
+            self.cam_commit_rendered_frame,
+            self.viewport_get_grc,
+            self.viewport_regenerate_matrices,
+            self.metaped_build_var12_item,
+            self.metaped_build_var12_outfit,
+            self.ped_stream_and_apply_var12,
+            self.metaped_get_variants,
+            self.metaped_find_item,
+            self.metaped_find_outfit,
+            self.metaped_get_item_category,
+            self.metaped_remove_category,
+            self.ped_strip_headgear,
+            self.metaped_catalog_b,
+            self.ped_comp_variation_get,
+            self.ped_meta_set_anim_expr_float,
+            self.rage_alloc,
+            self.blip_target_entity_ctor,
+            self.blip_mgr_alloc_and_create,
+            self.blip_mgr_remove_by_handle,
+            self.blip_manager,
+            self.default_ped_blip_style_hash,
+            self.vtable_blip_target_coord,
+            self.blip_style_table_ptr,
+            self.blip_style_lookup,
+            self.anim_manager,
+            self.anim_dict_lookup,
+            self.ped_script_task_give,
+            self.task_operator_new,
+            self.event_operator_new,
+            self.event_give_ped_task_ctor,
+            self.ped_intel_add_event,
+            self.task_tree_clear_priority,
+            self.ped_comp_intelligence_get,
+            self.ped_set_component_variation,
+            self.ped_play_anim_clip,
+            self.ped_stop_anim,
+        ];
+        let mut n = 0usize;
+        let mut i = 0usize;
+        while i < opts.len() {
+            if opts[i].is_some() {
+                n += 1;
+            }
+            i += 1;
+        }
+        n
+    }
+}
+
 /// Confirmed host title module located in the current process.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct DiscoveredTitle {
@@ -449,6 +620,7 @@ pub struct DiscoveredTitle {
     pub world_sync: Option<ResolvedWorldSync>,
     pub extended_sync: ResolvedExtendedSync,
     pub combat_veh_sync: ResolvedCombatVehicleSync,
+    pub world_3d_sync: ResolvedWorld3dSync,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -799,6 +971,7 @@ pub unsafe fn validate_mapped_candidate(
     let world_sync = ResolvedWorldSync::from_symbol_map(&toml_map);
     let extended_sync = ResolvedExtendedSync::from_symbol_map(&toml_map);
     let combat_veh_sync = ResolvedCombatVehicleSync::from_symbol_map(&toml_map);
+    let world_3d_sync = ResolvedWorld3dSync::from_symbol_map(&toml_map);
     Some(DiscoveredTitle {
         base,
         size: image_size,
@@ -808,6 +981,7 @@ pub unsafe fn validate_mapped_candidate(
         world_sync,
         extended_sync,
         combat_veh_sync,
+        world_3d_sync,
     })
 }
 

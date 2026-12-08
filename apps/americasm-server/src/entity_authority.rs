@@ -6,7 +6,7 @@
 //! - the current owner moves farther than [`OWNERSHIP_MIGRATION_DISTANCE_M`] (200 m) from the
 //!   entity while another player is closer (with hysteresis to prevent ping-ponging).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use americasm_proto::{NetEntityId, OwnershipTransfer, PlayerId, VehicleState, vehicle_flags};
 
@@ -23,6 +23,62 @@ pub const MIGRATION_HYSTERESIS_M: f32 = 15.0;
 
 /// Maximum concurrent authoritative networked vehicles tracked by the server (anti-DoS cap).
 pub const MAX_AUTHORITATIVE_VEHICLES: usize = 256;
+
+/// Maximum concurrent server-authoritative replicated `WorldProp`s tracked globally.
+pub const MAX_WORLD_PROPS: usize = 512;
+
+/// Maximum server-authoritative `WorldProp`s permitted inside a single 160 m spatial zone
+/// (within the same routing bucket).
+pub const MAX_WORLD_PROPS_PER_ZONE: usize = 64;
+
+/// State bag key replicating `WorldProp` descriptors over `BagTarget::Entity(net_id)`.
+pub const WORLD_PROP_META_BAG_KEY: &str = "prop:meta";
+
+/// Server-authoritative static or interactive world prop replicated via `BagTarget::Entity(net_id)`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorldProp {
+    pub net_id: NetEntityId,
+    pub model: u64,
+    pub pos: [f32; 3],
+    pub rot_quat: [f32; 4],
+    pub heading: f32,
+    pub routing_bucket: u32,
+    pub frozen: bool,
+    pub owner_resource: String,
+    pub meta_json: String,
+    pub persist: bool,
+}
+
+impl WorldProp {
+    /// Serializes this `WorldProp` into compact JSON for `BagTarget::Entity(net_id)` `"prop:meta"`.
+    pub fn to_state_bag_json(&self) -> String {
+        format!(
+            r#"{{"model":"0x{:016x}","pos":[{:.3},{:.3},{:.3}],"heading":{:.4},"frozen":{},"bucket":{},"res":"{}","meta":"{}"}}"#,
+            self.model,
+            self.pos[0],
+            self.pos[1],
+            self.pos[2],
+            self.heading,
+            self.frozen,
+            self.routing_bucket,
+            escape_json_str(&self.owner_resource),
+            escape_json_str(&self.meta_json),
+        )
+    }
+}
+
+fn escape_json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
 
 /// Wire flag bit in `VehicleState.flags` indicating a OneSync zone population-owner ambient street
 /// vehicle promotion (registered as unowned `PlayerId::NONE` so any player can adopt and drive it).
@@ -67,6 +123,9 @@ pub enum VehicleAuthError {
 #[derive(Default)]
 pub struct EntityAuthority {
     vehicles: Vec<VehicleState>,
+    /// Server-authoritative replicated `WorldProp`s capped at [`MAX_WORLD_PROPS`] (512) and
+    /// [`MAX_WORLD_PROPS_PER_ZONE`] (64) per 160 m spatial zone.
+    props: BTreeMap<NetEntityId, WorldProp>,
     /// Per-entity routing bucket (absent entries default to `DEFAULT_ROUTING_BUCKET = 0`).
     buckets: HashMap<NetEntityId, u32>,
     /// Exclusive authoritative seat occupancy map: `(vehicle_net_id, seat_idx) -> occupant`.
@@ -97,11 +156,147 @@ impl EntityAuthority {
 
     pub fn clear(&mut self) {
         self.vehicles.clear();
+        self.props.clear();
         self.buckets.clear();
         self.seat_occupants.clear();
         self.player_seat.clear();
         self.last_active_tick.clear();
         self.current_tick = 0;
+    }
+
+    /// Returns the number of active server-authoritative `WorldProp`s.
+    #[inline]
+    pub fn world_prop_count(&self) -> usize {
+        self.props.len()
+    }
+
+    /// Returns a read-only reference to a tracked `WorldProp` by `net_id`.
+    pub fn world_prop(&self, net_id: NetEntityId) -> Option<&WorldProp> {
+        self.props.get(&net_id)
+    }
+
+    /// Iterates over all tracked `WorldProp`s in deterministic `NetEntityId` order.
+    pub fn world_props(&self) -> impl Iterator<Item = &WorldProp> {
+        self.props.values()
+    }
+
+    /// Counts `WorldProp`s in `bucket` within [`ONESYNC_ZONE_RADIUS_M`] (160 m) of `pos`.
+    pub fn count_world_props_in_zone(&self, pos: [f32; 3], bucket: u32) -> usize {
+        let r_sq = ONESYNC_ZONE_RADIUS_M * ONESYNC_ZONE_RADIUS_M;
+        self.props
+            .values()
+            .filter(|p| p.routing_bucket == bucket && dist_3d_sq(p.pos, pos) <= r_sq)
+            .count()
+    }
+
+    /// Loads a SQLite-persisted `WorldProp` on server boot (marked `persist = true`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_persisted_prop(
+        &mut self,
+        net_id: NetEntityId,
+        model: u64,
+        pos: [f32; 3],
+        rot_quat: [f32; 4],
+        routing_bucket: u32,
+        frozen: bool,
+        owner_resource: String,
+        meta_json: String,
+    ) -> Option<&WorldProp> {
+        if !net_id.is_valid()
+            || model == 0
+            || !pos.iter().all(|c| c.is_finite())
+            || self.props.len() >= MAX_WORLD_PROPS
+            || self.props.contains_key(&net_id)
+            || self.find_idx(net_id).is_ok()
+        {
+            return None;
+        }
+        let heading = 2.0 * rot_quat[2].atan2(rot_quat[3]);
+        let prop = WorldProp {
+            net_id,
+            model,
+            pos,
+            rot_quat,
+            heading: if heading.is_finite() { heading } else { 0.0 },
+            routing_bucket,
+            frozen,
+            owner_resource,
+            meta_json,
+            persist: true,
+        };
+        if routing_bucket != DEFAULT_ROUTING_BUCKET {
+            self.buckets.insert(net_id, routing_bucket);
+        }
+        self.props.insert(net_id, prop);
+        self.props.get(&net_id)
+    }
+
+    /// Spawns a server-authoritative `WorldProp`, enforcing global [`MAX_WORLD_PROPS`] (512) and
+    /// per-160 m-zone [`MAX_WORLD_PROPS_PER_ZONE`] (64) caps scoped by routing bucket.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_world_prop(
+        &mut self,
+        requested_id: NetEntityId,
+        model: u64,
+        pos: [f32; 3],
+        heading: f32,
+        routing_bucket: u32,
+        frozen: bool,
+        owner_resource: String,
+        meta_json: String,
+        persist: bool,
+        next_entity_id: &mut u32,
+    ) -> Option<WorldProp> {
+        if model == 0
+            || !pos.iter().all(|c| c.is_finite())
+            || !heading.is_finite()
+            || self.props.len() >= MAX_WORLD_PROPS
+        {
+            return None;
+        }
+        if self.count_world_props_in_zone(pos, routing_bucket) >= MAX_WORLD_PROPS_PER_ZONE {
+            return None;
+        }
+        let net_id = if requested_id.is_valid()
+            && !self.props.contains_key(&requested_id)
+            && self.find_idx(requested_id).is_err()
+        {
+            *next_entity_id = (*next_entity_id).max(requested_id.raw().wrapping_add(1).max(1));
+            requested_id
+        } else {
+            loop {
+                let id = NetEntityId((*next_entity_id).max(1));
+                *next_entity_id = id.raw().wrapping_add(1).max(1);
+                if !self.props.contains_key(&id) && self.find_idx(id).is_err() {
+                    break id;
+                }
+            }
+        };
+        let (sin_h, cos_h) = (heading * 0.5).sin_cos();
+        let prop = WorldProp {
+            net_id,
+            model,
+            pos,
+            rot_quat: [0.0, 0.0, sin_h, cos_h],
+            heading,
+            routing_bucket,
+            frozen,
+            owner_resource,
+            meta_json,
+            persist,
+        };
+        if routing_bucket != DEFAULT_ROUTING_BUCKET {
+            self.buckets.insert(net_id, routing_bucket);
+        }
+        self.props.insert(net_id, prop.clone());
+        Some(prop)
+    }
+
+    /// Removes a server-authoritative `WorldProp` by `net_id`. Returns the removed prop if found.
+    pub fn delete_world_prop(&mut self, net_id: NetEntityId) -> Option<WorldProp> {
+        let removed = self.props.remove(&net_id)?;
+        self.buckets.remove(&net_id);
+        Some(removed)
     }
 
     /// Updates the current monotonic tick used to timestamp vehicle activity for idle GC.
@@ -497,9 +692,16 @@ impl EntityAuthority {
             .unwrap_or(DEFAULT_ROUTING_BUCKET)
     }
 
-    /// Assigns `net_id` to `bucket`. Returns `true` if `net_id` is a tracked vehicle entity.
+    /// Assigns `net_id` to `bucket`. Returns `true` if `net_id` is a tracked vehicle or world prop.
     pub fn set_entity_bucket(&mut self, net_id: NetEntityId, bucket: u32) -> bool {
-        if self.find_idx(net_id).is_err() {
+        let is_veh = self.find_idx(net_id).is_ok();
+        let is_prop = if let Some(prop) = self.props.get_mut(&net_id) {
+            prop.routing_bucket = bucket;
+            true
+        } else {
+            false
+        };
+        if !is_veh && !is_prop {
             return false;
         }
         if bucket == DEFAULT_ROUTING_BUCKET {

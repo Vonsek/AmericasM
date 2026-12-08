@@ -14,13 +14,15 @@ use std::time::Instant;
 
 use americasm_hook::{EntryDetour, HookRegs};
 
+use crate::discovery::{ResolvedWorld3dSync, is_readable_range};
 use crate::host_abi::is_host_ui_active;
 use crate::overlay_input::{
     InputTracker, NuiInputGate, ensure_wndproc_hooked, process_window_message_with_nui,
     read_clipboard_text, sync_cursor_visibility, uninstall_wndproc_hook,
 };
 use crate::overlay_ui::{
-    InWorldHudSnapshot, LoadingStage, OverlayCanvas, OverlayCommand, StandaloneOverlayUi,
+    CameraProjectionSnapshot, InWorldHudSnapshot, LoadingStage, OverlayCanvas, OverlayCommand,
+    StandaloneOverlayUi,
 };
 
 /// Embedded HLSL shader compositing the RGBA8 Design #2 overlay texture over the D3D12 backbuffer.
@@ -52,6 +54,214 @@ static NUI_HAS_FOCUS: AtomicBool = AtomicBool::new(false);
 static NUI_HAS_CURSOR: AtomicBool = AtomicBool::new(false);
 static NUI_KEEP_INPUT: AtomicBool = AtomicBool::new(false);
 static CAPTURED_GAME_HWND: AtomicIsize = AtomicIsize::new(0);
+static LIVE_CAMERA_SOURCE: OnceLock<Mutex<Option<(usize, ResolvedWorld3dSync)>>> = OnceLock::new();
+
+/// Size in bytes of a single `grcViewport` entry in the render-thread double-buffered array.
+pub const GRC_VIEWPORT_STRIDE: usize = 0x730;
+/// Offset of `grcViewport` inside `CViewportGame` (verified via `viewport_get_grc`: `lea rax, [rcx+0x10]`).
+pub const CVIEWPORT_GRC_OFF: usize = 0x10;
+/// Offset of column-major 4x4 `m_View` matrix inside `grcViewport`.
+pub const GRC_VP_VIEW_OFF: usize = 0x040;
+/// Offset of column-major 4x4 `m_Projection` matrix inside `grcViewport`.
+pub const GRC_VP_PROJ_OFF: usize = 0x080;
+/// Offset of column-major 4x4 `m_CameraMtx` inside `grcViewport` (`+0x0f0` = world camera pos).
+pub const GRC_VP_CAMERA_MTX_OFF: usize = 0x0C0;
+/// Offset of world camera position `[x, y, z, 1.0]` inside `grcViewport`.
+pub const GRC_VP_CAMERA_POS_OFF: usize = 0x0F0;
+
+/// Multiplies two column-major 4x4 matrices `p * v` (matching `grcViewport::RegenerateMatrices`).
+#[inline]
+pub fn mul_mat4_col_major(p: &[[f32; 4]; 4], v: &[[f32; 4]; 4]) -> [[f32; 4]; 4] {
+    let mut out = [[0.0f32; 4]; 4];
+    for col in 0..4 {
+        for row in 0..4 {
+            out[col][row] = p[0][row] * v[col][0]
+                + p[1][row] * v[col][1]
+                + p[2][row] * v[col][2]
+                + p[3][row] * v[col][3];
+        }
+    }
+    out
+}
+
+/// Pure 3D-to-2D screen projection for column-major `ViewProj = P * V`.
+///
+/// - Rejects points on or behind the near plane (`w <= 0.01`) or with non-finite coordinates.
+/// - Maps clip coordinates through perspective divide to NDC `[-1, 1]` and scales to viewport
+///   pixels `(sx, sy)` (`+Y` downward) plus NDC depth `ndc_z`.
+#[inline]
+pub fn world_to_screen(
+    world_pos: [f32; 3],
+    view_proj: &[[f32; 4]; 4],
+    vp_w: f32,
+    vp_h: f32,
+) -> Option<(f32, f32, f32)> {
+    if !vp_w.is_finite()
+        || !vp_h.is_finite()
+        || vp_w <= 0.0
+        || vp_h <= 0.0
+        || !world_pos[0].is_finite()
+        || !world_pos[1].is_finite()
+        || !world_pos[2].is_finite()
+    {
+        return None;
+    }
+    let wx = world_pos[0];
+    let wy = world_pos[1];
+    let wz = world_pos[2];
+
+    let cx = view_proj[0][0] * wx
+        + view_proj[1][0] * wy
+        + view_proj[2][0] * wz
+        + view_proj[3][0];
+    let cy = view_proj[0][1] * wx
+        + view_proj[1][1] * wy
+        + view_proj[2][1] * wz
+        + view_proj[3][1];
+    let cz = view_proj[0][2] * wx
+        + view_proj[1][2] * wy
+        + view_proj[2][2] * wz
+        + view_proj[3][2];
+    let cw = view_proj[0][3] * wx
+        + view_proj[1][3] * wy
+        + view_proj[2][3] * wz
+        + view_proj[3][3];
+
+    if !cw.is_finite() || cw <= 0.01 {
+        return None;
+    }
+
+    let inv_w = 1.0 / cw;
+    let ndc_x = cx * inv_w;
+    let ndc_y = cy * inv_w;
+    let ndc_z = cz * inv_w;
+    if !ndc_x.is_finite() || !ndc_y.is_finite() || !ndc_z.is_finite() {
+        return None;
+    }
+
+    let sx = (ndc_x * 0.5 + 0.5) * vp_w;
+    let sy = (0.5 - ndc_y * 0.5) * vp_h;
+    if !sx.is_finite() || !sy.is_finite() {
+        return None;
+    }
+    Some((sx, sy, ndc_z))
+}
+
+/// Registers the live PE base and AOB-resolved V2.3 camera symbols so DX12 `Present` can sample
+/// `grcViewport` directly at native framerate. Pass `None` on detach.
+pub fn set_live_camera_source(source: Option<(usize, ResolvedWorld3dSync)>) {
+    let cell = LIVE_CAMERA_SOURCE.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = cell.lock() {
+        *guard = source;
+    }
+}
+
+/// Reads a live `grcViewport` snapshot (`ViewProj = P * V`, `cam_pos`, `cam_fwd`) using only
+/// AOB-resolved RVAs from [`ResolvedWorld3dSync`]. Returns `None` gracefully if unavailable.
+pub fn read_live_camera_snapshot(
+    base: usize,
+    w3d: &ResolvedWorld3dSync,
+    prefer_render_thread: bool,
+) -> Option<CameraProjectionSnapshot> {
+    if base == 0 {
+        return None;
+    }
+    let vp_ptr = if prefer_render_thread {
+        resolve_render_thread_viewport_ptr(base, w3d)
+            .or_else(|| resolve_primary_game_viewport_ptr(base, w3d))
+    } else {
+        resolve_primary_game_viewport_ptr(base, w3d)
+            .or_else(|| resolve_render_thread_viewport_ptr(base, w3d))
+    }?;
+    read_grc_viewport_at(vp_ptr)
+}
+
+fn resolve_render_thread_viewport_ptr(base: usize, w3d: &ResolvedWorld3dSync) -> Option<usize> {
+    let arr_rva = w3d.render_thread_viewports?;
+    let idx_rva = w3d.render_thread_buf_idx?;
+    let idx_addr = base.checked_add(idx_rva)?;
+    if !is_readable_range(idx_addr, 4) {
+        return None;
+    }
+    // SAFETY: verified committed readable 4-byte `i32` buffer index via `is_readable_range`.
+    let idx = unsafe { std::ptr::read_unaligned(idx_addr as *const i32) };
+    if !(0..4).contains(&idx) {
+        return None;
+    }
+    let vp_addr = base
+        .checked_add(arr_rva)?
+        .checked_add((idx as usize).checked_mul(GRC_VIEWPORT_STRIDE)?)?;
+    Some(vp_addr)
+}
+
+fn resolve_primary_game_viewport_ptr(base: usize, w3d: &ResolvedWorld3dSync) -> Option<usize> {
+    let ptr_rva = w3d.primary_game_viewport?;
+    let slot_addr = base.checked_add(ptr_rva)?;
+    if !is_readable_range(slot_addr, 8) {
+        return None;
+    }
+    // SAFETY: verified committed readable pointer slot via `is_readable_range`.
+    let cvp = unsafe { std::ptr::read_unaligned(slot_addr as *const usize) };
+    if cvp < 0x10000 {
+        return None;
+    }
+    cvp.checked_add(CVIEWPORT_GRC_OFF)
+}
+
+fn read_grc_viewport_at(vp_addr: usize) -> Option<CameraProjectionSnapshot> {
+    if !is_readable_range(vp_addr, GRC_VP_CAMERA_POS_OFF + 16) {
+        return None;
+    }
+    // SAFETY: verified committed readable `[vp_addr, vp_addr + 0x100)` via `is_readable_range`.
+    unsafe {
+        let view = std::ptr::read_unaligned((vp_addr + GRC_VP_VIEW_OFF) as *const [[f32; 4]; 4]);
+        let proj = std::ptr::read_unaligned((vp_addr + GRC_VP_PROJ_OFF) as *const [[f32; 4]; 4]);
+        let cam_mtx =
+            std::ptr::read_unaligned((vp_addr + GRC_VP_CAMERA_MTX_OFF) as *const [[f32; 4]; 4]);
+        let cam_pos = [cam_mtx[3][0], cam_mtx[3][1], cam_mtx[3][2]];
+        if !cam_pos.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        // RAGE camera looks along -Z in camera local space -> forward is `-cam_mtx[2]`.
+        let mut cam_fwd = [-cam_mtx[2][0], -cam_mtx[2][1], -cam_mtx[2][2]];
+        let len = (cam_fwd[0] * cam_fwd[0] + cam_fwd[1] * cam_fwd[1] + cam_fwd[2] * cam_fwd[2])
+            .sqrt();
+        if len > 1e-4 && len.is_finite() {
+            cam_fwd[0] /= len;
+            cam_fwd[1] /= len;
+            cam_fwd[2] /= len;
+        } else {
+            cam_fwd = [0.0, 1.0, 0.0];
+        }
+        let view_proj = mul_mat4_col_major(&proj, &view);
+        if !view_proj
+            .iter()
+            .flat_map(|c| c.iter())
+            .all(|v| v.is_finite())
+        {
+            return None;
+        }
+        Some(CameraProjectionSnapshot {
+            view_proj,
+            cam_pos,
+            cam_fwd,
+        })
+    }
+}
+
+/// Returns `true` when gameplay controls (such as Lua `IsControlJustPressed`) must be suppressed
+/// because chat, `F8` console, character creator, startup browser, or focused NUI is active.
+pub fn is_gameplay_input_suppressed() -> bool {
+    if NUI_HAS_FOCUS.load(Ordering::Acquire) {
+        return true;
+    }
+    if let Ok(st) = overlay_state_lock().try_lock()
+        && st.ui.captures_input()
+    {
+        return true;
+    }
+    false
+}
 
 /// Synchronizes live WebView2 NUI focus/cursor/keep-input flags consulted by `WndProc` and cursor visibility.
 pub fn set_nui_focus_state(has_focus: bool, has_cursor: bool, keep_input: bool) {
@@ -552,12 +762,19 @@ mod d3d12_backend {
             }
 
             // Render Design #2 software canvas & update cursor visibility.
+            let live_cam = super::LIVE_CAMERA_SOURCE
+                .get()
+                .and_then(|m| m.try_lock().ok().and_then(|g| *g))
+                .and_then(|(base, w3d)| super::read_live_camera_snapshot(base, &w3d, true));
             let (width, height, pixels_ptr, pixels_len, want_cursor) = {
                 let Ok(mut st) = overlay_state_lock().try_lock() else {
                     return;
                 };
                 st.ui.poll_directory_results();
-                let hud = st.hud.clone();
+                let mut hud = st.hud.clone();
+                if let Some(cam) = live_cam {
+                    hud.camera = Some(cam);
+                }
                 let SharedOverlayState { ui, canvas, .. } = &mut *st;
                 canvas.resize(desc.Width, desc.Height);
                 ui.render(canvas, &hud);

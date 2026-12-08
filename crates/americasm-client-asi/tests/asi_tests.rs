@@ -1672,6 +1672,7 @@ fn f8_dropdown_console_toggle_commands_history_scroll_and_clipboard() {
         voice_ptt: false,
         voice_range: VoiceRange::Normal,
         peers: Vec::new(),
+        ..InWorldHudSnapshot::default()
     };
 
     // 1. InWorld does NOT capture input until F8 opens the console.
@@ -2957,4 +2958,351 @@ fn v2_2_rage9_entity_0x30_guard_and_combat_vehicle_helpers() {
     assert_eq!(hit_body.0, PlayerId(8));
     assert!(!hit_body.2, "z=0.0 pelvis ray must not classify as headshot");
     assert!(find_shot_target_hit([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], 100.0, &targets).is_none());
+}
+
+#[test]
+fn v2_3_resolved_world_3d_sync_group1_and_group4_aobs_present_and_graceful() {
+    use americasm::discovery::ResolvedWorld3dSync;
+
+    let toml_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("americasm-signatures.toml");
+    let toml_text = std::fs::read_to_string(&toml_path).expect("read americasm-signatures.toml");
+
+    // All 39 PE-verified Group 1 (9 camera) + Group 4 (30 clothing/blips/emotes) AOBs must be present.
+    let required_v2_3 = [
+        // Group 1 (9)
+        "primary_game_viewport",
+        "render_thread_viewports",
+        "render_thread_buf_idx",
+        "rendered_cam_frame",
+        "active_rendered_camera",
+        "cam_commit_site",
+        "cam_commit_rendered_frame",
+        "viewport_get_grc",
+        "viewport_regenerate_matrices",
+        // Group 4.1 MetaPed Clothing (12)
+        "metaped_build_var12_item",
+        "metaped_build_var12_outfit",
+        "ped_stream_and_apply_var12",
+        "metaped_get_variants",
+        "metaped_find_item",
+        "metaped_find_outfit",
+        "metaped_get_item_category",
+        "metaped_remove_category",
+        "ped_strip_headgear",
+        "metaped_catalog_b",
+        "ped_comp_variation_get",
+        "ped_meta_set_anim_expr_float",
+        // Group 4.2 Native Blips (9)
+        "rage_alloc",
+        "blip_target_entity_ctor",
+        "blip_mgr_alloc_and_create",
+        "blip_mgr_remove_by_handle",
+        "blip_manager",
+        "default_ped_blip_style_hash",
+        "vtable_blip_target_coord",
+        "blip_style_table_ptr",
+        "blip_style_lookup",
+        // Group 4.3 Emotes / Anim & Task Dispatch (9)
+        "anim_manager",
+        "anim_dict_lookup",
+        "ped_script_task_give",
+        "task_operator_new",
+        "event_operator_new",
+        "event_give_ped_task_ctor",
+        "ped_intel_add_event",
+        "task_tree_clear_priority",
+        "ped_comp_intelligence_get",
+    ];
+    let mut synthetic_map = std::collections::HashMap::new();
+    for (idx, name) in required_v2_3.iter().enumerate() {
+        let needle = format!("name = \"{name}\"");
+        let count = toml_text.matches(&needle).count();
+        assert_eq!(
+            count, 1,
+            "americasm-signatures.toml must contain exactly one V2.3 AOB entry for '{name}'"
+        );
+        synthetic_map.insert((*name).to_owned(), 0x10000 + idx * 0x20);
+    }
+
+    let resolved = ResolvedWorld3dSync::from_symbol_map(&synthetic_map);
+    assert_eq!(resolved.resolved_count(), 39);
+    assert!(resolved.primary_game_viewport.is_some());
+    assert!(resolved.blip_mgr_alloc_and_create.is_some());
+    assert!(resolved.ped_stream_and_apply_var12.is_some());
+    assert!(resolved.anim_manager.is_some());
+
+    // Graceful degradation when TOML/text has zero matches (every field `None`).
+    let empty = ResolvedWorld3dSync::resolve_from_toml(&toml_text, &[0x90u8; 256], 0x1000);
+    assert_eq!(empty.resolved_count(), 0);
+}
+
+#[test]
+fn v2_3_world_to_screen_projection_clip_ndc_and_overlay_render() {
+    use americasm::overlay_d3d12::{mul_mat4_col_major, world_to_screen};
+    use americasm::overlay_ui::{
+        COL_BG_APP, COL_DANGER, COL_HEALTH_MID, COL_STATUS_ONLINE, CameraProjectionSnapshot,
+        InWorldHudSnapshot, NametagRender, OverlayCanvas, WorldMarkerRender, WorldTextRender,
+        health_bar_color, render_world_3d_overlay,
+    };
+
+    // Standard right-handed perspective looking along -Z (`P[2][3] = -1.0`), camera at origin.
+    let view = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let proj = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, -1.0, -1.0],
+        [0.0, 0.0, -0.1, 0.0],
+    ];
+    let vp = mul_mat4_col_major(&proj, &view);
+
+    // Center point straight ahead at z = -10.0 -> exact center of 1920x1080 viewport.
+    let (sx, sy, _ndc_z) = world_to_screen([0.0, 0.0, -10.0], &vp, 1920.0, 1080.0)
+        .expect("in-front point must project");
+    assert!((sx - 960.0).abs() < 1e-3);
+    assert!((sy - 540.0).abs() < 1e-3);
+
+    // Top-right quadrant (+x, +y at z = -10.0 -> ndc_x = +0.5, ndc_y = +0.5 -> sx = 1440, sy = 270).
+    let (sx2, sy2, _) = world_to_screen([5.0, 5.0, -10.0], &vp, 1920.0, 1080.0)
+        .expect("off-center point must project");
+    assert!((sx2 - 1440.0).abs() < 1e-3);
+    assert!((sy2 - 270.0).abs() < 1e-3);
+
+    // Near-plane clip (`w <= 0.01`) & behind camera (`z > 0`) MUST return None.
+    assert!(world_to_screen([0.0, 0.0, -0.005], &vp, 1920.0, 1080.0).is_none());
+    assert!(world_to_screen([0.0, 0.0, 5.0], &vp, 1920.0, 1080.0).is_none());
+    assert!(world_to_screen([f32::NAN, 0.0, -5.0], &vp, 1920.0, 1080.0).is_none());
+    assert!(world_to_screen([0.0, 0.0, -5.0], &vp, 0.0, 1080.0).is_none());
+
+    // Flat health bar color buckets (`#38B261` / `#E0A326` / `#D94444`).
+    assert_eq!(health_bar_color(0.95), COL_STATUS_ONLINE);
+    assert_eq!(health_bar_color(0.45), COL_HEALTH_MID);
+    assert_eq!(health_bar_color(0.15), COL_DANGER);
+
+    // Render 3D ground marker + floating 3D prompt + overhead nametags (1 within 25 m, 1 culled at 40 m).
+    let mut canvas = OverlayCanvas::new(640, 360);
+    let hud = InWorldHudSnapshot {
+        camera: Some(CameraProjectionSnapshot {
+            view_proj: vp,
+            cam_pos: [0.0, 0.0, 0.0],
+            cam_fwd: [0.0, 0.0, -1.0],
+        }),
+        world_markers: vec![WorldMarkerRender {
+            handle: 1,
+            kind: 0,
+            pos: [0.0, -1.0, -8.0],
+            scale: [1.5, 1.5, 1.0],
+            color: [0x4C, 0xA3, 0xE8, 0xFF],
+            draw_dist: 40.0,
+        }],
+        world_texts: vec![WorldTextRender {
+            handle: 1,
+            pos: [-2.0, 0.0, -10.0],
+            text: "[E] Open Garage".to_owned(),
+            max_dist: 20.0,
+        }],
+        nametags: vec![
+            NametagRender {
+                player_id: 7,
+                name: "Elena".to_owned(),
+                world_pos: [2.0, 1.0, -10.0],
+                health_ratio: 0.80,
+                downed: false,
+                speaking: true,
+            },
+            NametagRender {
+                player_id: 9,
+                name: "TooFar".to_owned(),
+                world_pos: [0.0, 0.0, -40.0],
+                health_ratio: 1.0,
+                downed: true,
+                speaking: false,
+            },
+        ],
+        ..InWorldHudSnapshot::default()
+    };
+    render_world_3d_overlay(&mut canvas, &hud);
+    let has_badge_bg = canvas
+        .pixels
+        .chunks_exact(4)
+        .any(|px| px == COL_BG_APP);
+    let has_green_bar = canvas
+        .pixels
+        .chunks_exact(4)
+        .any(|px| px == COL_STATUS_ONLINE);
+    let has_danger_from_culled = canvas
+        .pixels
+        .chunks_exact(4)
+        .any(|px| px == COL_DANGER);
+    assert!(has_badge_bg, "3D world text / nametag must paint flat #171A21 badges");
+    assert!(has_green_bar, "nametag health bar & speaking indicator must paint #38B261");
+    assert!(
+        !has_danger_from_culled,
+        "player at 40 m (> 25 m NAMETAG_MAX_DIST) must be distance-culled"
+    );
+}
+
+#[test]
+fn v2_3_mp_blip_allowlist_protects_mp_blips_during_story_sweep() {
+    use std::collections::HashSet;
+    use americasm::runtime::{
+        mp_blip_allowlist_clear, mp_blip_allowlist_contains, mp_blip_allowlist_insert,
+        mp_blip_allowlist_remove, sweep_story_blips_with_allowlist,
+    };
+
+    // Synthetic fwPool<CBlip> with 2 occupied slots:
+    // Slot 0: SP story blip (handle = 0x1001, NOT in allowlist) -> MUST be hidden.
+    // Slot 1: MP script blip (handle = 0x2002, IN MP_BLIP_ALLOWLIST) -> MUST remain visible!
+    const BLIP_STRIDE: usize = 0x150;
+    let mut storage = vec![0u8; 2 * BLIP_STRIDE];
+    let flags: [u32; 2] = [0xFFFF_FFFF, 0xFFFF_FFFF];
+
+    // Slot 0 (story blip)
+    storage[0x88..0x8c].copy_from_slice(&0x1122_3344u32.to_le_bytes());
+    storage[0xa9] = 0x03;
+    storage[0x114..0x116].copy_from_slice(&0x0001u16.to_le_bytes());
+    storage[0x140..0x144].copy_from_slice(&0x1001u32.to_le_bytes());
+
+    // Slot 1 (allowlisted MP script blip)
+    let s1 = BLIP_STRIDE;
+    storage[s1 + 0x88..s1 + 0x8c].copy_from_slice(&0x5566_7788u32.to_le_bytes());
+    storage[s1 + 0xa9] = 0x03;
+    storage[s1 + 0x114..s1 + 0x116].copy_from_slice(&0x0001u16.to_le_bytes());
+    storage[s1 + 0x140..s1 + 0x144].copy_from_slice(&0x2002u32.to_le_bytes());
+
+    let mut pool = [0u8; 0x40];
+    pool[0x00..0x08].copy_from_slice(&(storage.as_mut_ptr() as u64).to_le_bytes());
+    pool[0x08..0x0c].copy_from_slice(&(BLIP_STRIDE as u32).to_le_bytes());
+    pool[0x0c..0x10].copy_from_slice(&2u32.to_le_bytes());
+    pool[0x28..0x30].copy_from_slice(&(flags.as_ptr() as u64).to_le_bytes());
+    pool[0x30..0x34].copy_from_slice(&1u32.to_le_bytes());
+
+    let pool_global = pool.as_mut_ptr() as u64;
+    let pool_global_addr = (&pool_global as *const u64) as usize;
+
+    let mut allowlist = HashSet::new();
+    allowlist.insert(0x2002u32);
+
+    let swept = sweep_story_blips_with_allowlist(pool_global_addr, 0, 0, &allowlist);
+    assert_eq!(swept, 1, "only the non-allowlisted story blip should be hidden");
+    assert_eq!(storage[0xa9], 0, "story blip display mask must be cleared");
+    assert_ne!(
+        u16::from_le_bytes([storage[0x114], storage[0x115]]) & 0x20,
+        0,
+        "story blip HIDDEN flag must be set"
+    );
+    assert_eq!(
+        storage[s1 + 0xa9],
+        0x03,
+        "MP allowlisted blip display mask must remain 0x03 (Minimap+PauseMap)"
+    );
+    assert_eq!(
+        u16::from_le_bytes([storage[s1 + 0x114], storage[s1 + 0x115]]) & 0x20,
+        0,
+        "MP allowlisted blip must NEVER get HIDDEN flag"
+    );
+
+    // Also exercise global allowlist helpers cleanly.
+    mp_blip_allowlist_clear();
+    mp_blip_allowlist_insert(0x9999);
+    assert!(mp_blip_allowlist_contains(0x9999));
+    mp_blip_allowlist_remove(0x9999);
+    assert!(!mp_blip_allowlist_contains(0x9999));
+}
+
+#[test]
+fn v2_3_appearance_json_metaped_guard_prop_meta_and_control_edge_suppression() {
+    use americasm::runtime::compute_control_edges_from_mask;
+    use americasm::world_sync::{
+        StandaloneWorldSync, WORLD_PROP_META_BAG_KEY, is_metaped_variation_comp_valid,
+        parse_appearance_state_bag_json, parse_world_prop_meta_json,
+    };
+    use americasm_proto::{BagTarget, BagValue, CharacterAppearance, NetEntityId, StateBagStore};
+
+    // 1. `character:appearance` JSON roundtrip from `CharacterAppearance::to_state_bag_json()`.
+    let app = CharacterAppearance {
+        first_name: "Maya".to_owned(),
+        last_name: "Vega".to_owned(),
+        ped_model: 0x4e15_8a88_df16_bff4,
+        hair_style: 12,
+        hair_color: 4,
+        beard_style: 0,
+        top_drawable: 25,
+        top_texture: 2,
+        pants_drawable: 9,
+        pants_texture: 1,
+        shoes_drawable: 6,
+        shoes_texture: 3,
+        accessories_drawable: 5,
+        accessories_texture: 1,
+    };
+    let parsed = parse_appearance_state_bag_json(&app.to_state_bag_json())
+        .expect("appearance JSON must parse cleanly");
+    assert_eq!(parsed.ped_model, app.ped_model);
+    assert_eq!(parsed.hair_style, 12);
+    assert_eq!(parsed.hair_color, 4);
+    assert_eq!(parsed.top_drawable, 25);
+    assert_eq!(parsed.top_texture, 2);
+    assert_eq!(parsed.pants_drawable, 9);
+    assert_eq!(parsed.shoes_drawable, 6);
+    assert_eq!(parsed.accessories_drawable, 5);
+    assert!(parse_appearance_state_bag_json("not json").is_none());
+
+    // 2. MetaPed bounds check rejects malformed / non-MetaPed variation structs cleanly.
+    let mut fake_comp = vec![0u8; 0x2e0];
+    // Out-of-bounds category count (999 > 64) -> rejected!
+    fake_comp[0x2c4..0x2c8].copy_from_slice(&999u32.to_le_bytes());
+    assert!(!is_metaped_variation_comp_valid(fake_comp.as_ptr() as usize));
+    // Valid count = 0 -> accepted!
+    fake_comp[0x2c4..0x2c8].copy_from_slice(&0u32.to_le_bytes());
+    assert!(is_metaped_variation_comp_valid(fake_comp.as_ptr() as usize));
+
+    // 3. Replicated WorldProp tracking from `BagTarget::Entity(id)` `"prop:meta"`.
+    let prop_json = r#"{"model":"0x0000000012345678","pos":[10.5,-20.25,5.0],"heading":1.57,"frozen":true,"bucket":2,"res":"police","meta":"cone"}"#;
+    let prop = parse_world_prop_meta_json(NetEntityId(55), prop_json).expect("prop meta parses");
+    assert_eq!(prop.model_hash, 0x1234_5678);
+    assert!((prop.pos[0] - 10.5).abs() < 1e-3);
+    assert_eq!(prop.routing_bucket, 2);
+    assert_eq!(prop.owner_resource, "police");
+
+    let mut bags = StateBagStore::new();
+    let _ = bags.apply_authoritative(
+        BagTarget::Entity(NetEntityId(55)),
+        WORLD_PROP_META_BAG_KEY,
+        BagValue::Str(prop_json.to_owned()),
+        true,
+    );
+    let mut ws = StandaloneWorldSync::new();
+    ws.sync_replicated_props(&bags);
+    assert_eq!(ws.replicated_props().len(), 1);
+    assert_eq!(ws.replicated_props()[&NetEntityId(55)].meta_json, "cone");
+    let _ = bags.apply_authoritative(
+        BagTarget::Entity(NetEntityId(55)),
+        WORLD_PROP_META_BAG_KEY,
+        BagValue::Null,
+        true,
+    );
+    ws.sync_replicated_props(&bags);
+    assert!(ws.replicated_props().is_empty());
+
+    // 4. `IsControlJustPressed` edge detector + focus suppression (`chat / F8 / focused NUI`).
+    let mut prev = 0u16;
+    let e1 = compute_control_edges_from_mask(&mut prev, 0b0000_0001, false);
+    assert!(e1.contains("E"));
+    // Holding E next tick does NOT re-trigger edge.
+    let e2 = compute_control_edges_from_mask(&mut prev, 0b0000_0001, false);
+    assert!(e2.is_empty());
+    // Release, then press E while suppressed (chat/F8/NUI active) -> MUST return empty!
+    let _ = compute_control_edges_from_mask(&mut prev, 0, false);
+    let e3 = compute_control_edges_from_mask(&mut prev, 0b0000_0001, true);
+    assert!(e3.is_empty(), "suppressed UI/NUI focus must block IsControlJustPressed");
 }
