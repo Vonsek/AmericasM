@@ -299,6 +299,8 @@ pub struct AsiRuntime {
     last_voice_mix: Instant,
     last_blip_sweep: Instant,
     last_script_tick: Option<Instant>,
+    connected_at: Option<Instant>,
+    entered_world_notified: bool,
     world_ready: bool,
     character_locked: bool,
     last_error: Option<String>,
@@ -341,6 +343,8 @@ impl AsiRuntime {
             last_voice_mix: now,
             last_blip_sweep: now,
             last_script_tick: None,
+            connected_at: None,
+            entered_world_notified: false,
             world_ready: false,
             character_locked: false,
             last_error: None,
@@ -659,16 +663,19 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
         // LMP2 transport & standalone overlay 100% functional on any fork!
         let tick_hook = if rt.host_tick_registered {
             append_diag_log(&diag_log, "tick_hook", "host_abi_callback");
+            crate::diag_log::log("tick_hook", "host_abi_callback");
             None
         } else {
             match unsafe { CallSiteHook::install_after(tick_site, on_script_tick, 0) } {
                 Ok(h) => {
                     append_diag_log(&diag_log, "tick_hook", "installed");
+                    crate::diag_log::log("tick_hook", "installed");
                     Some(h)
                 }
                 Err(err) => {
                     tracing::warn!(%err, "tick CallSiteHook failed; continuing with 50 Hz background transport poll");
                     append_diag_log(&diag_log, "tick_hook", &format!("fallback_bg_poll ({err})"));
+                    crate::diag_log::log("tick_hook", &format!("fallback_bg_poll ({err})"));
                     None
                 }
             }
@@ -997,6 +1004,8 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
                 server_info,
             } => {
                 rt.pending_despawn_all = false;
+                rt.connected_at = Some(Instant::now());
+                rt.entered_world_notified = false;
                 rt.ensure_voice_initialized();
                 crate::overlay_d3d12::notify_loading_stage(LoadingStage::SyncingWorld);
                 let log_path = rt.diag_log_path();
@@ -1025,6 +1034,8 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
                 append_diag_log(&log_path, "disconnected", &reason);
                 crate::diag_log::log("disconnected", &format!("reason={reason}"));
                 rt.voice = None;
+                rt.connected_at = None;
+                rt.entered_world_notified = false;
                 rt.pending_despawn_all = true;
                 rt.world_sync.queue_env_release();
                 crate::overlay_d3d12::notify_disconnected(Some(reason));
@@ -1044,6 +1055,55 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
             }
             _ => {}
         }
+    }
+
+    // Never trap upstream-fork players indefinitely on opaque `3/4 Synchronizing World State`:
+    // on upstream forks without built-in boot auto-skip, the game underneath may be waiting on
+    // its Account Picker / Press A / Title screen for keyboard or pad input! Once connected,
+    // release the opaque loading cover after 800 ms (or immediately once `world_ready`) so the
+    // player sees and controls the game while live world sync finishes in the background.
+    if rt.transport.status() == ConnectionStatus::Connected
+        && !rt.entered_world_notified
+        && (rt.world_ready
+            || rt
+                .connected_at
+                .is_some_and(|t| t.elapsed() >= Duration::from_millis(800)))
+    {
+        rt.entered_world_notified = true;
+        if crate::overlay_d3d12::is_overlay_active() {
+            crate::overlay_d3d12::notify_entered_world();
+            let sum = rt.transport.summary();
+            let peers = rt
+                .transport
+                .remote_players()
+                .iter()
+                .map(|(&pid, rp)| (pid.raw(), rp.nickname.clone()))
+                .collect();
+            crate::overlay_d3d12::update_hud_snapshot(InWorldHudSnapshot {
+                connection_status: sum.status.as_str().to_owned(),
+                server_name: sum.server_name,
+                local_player_id: sum.local_player_id.map_or(0, |p| p.raw()),
+                identity_id: rt
+                    .transport
+                    .identity_id()
+                    .map_or_else(String::new, |id| id.as_str().to_owned()),
+                encrypted: rt.transport.is_encrypted(),
+                player_count: sum.player_count,
+                max_players: sum.max_players,
+                rtt_ms: sum.rtt_ms,
+                local_nickname: rt.config.nickname.clone(),
+                cash: None,
+                bank: None,
+                voice_enabled: rt.enable_voice,
+                voice_ptt: rt.voice_ptt,
+                voice_range: rt.voice_range,
+                peers,
+            });
+        }
+        crate::diag_log::log(
+            "overlay_entered_world",
+            &format!("world_ready={}", rt.world_ready),
+        );
     }
 }
 
@@ -1084,6 +1144,7 @@ fn run_script_tick_inner(paused: bool) {
         && ped_pool_occupied_count(ped_pool_global) >= WORLD_READY_MIN_PEDS
     {
         rt.world_ready = true;
+        crate::diag_log::log("world_ready", "local_ped_active=true");
         BLOCK_STORY_SCRIPTS.store(rt.config.switches.disable_story_missions, Ordering::Relaxed);
         crate::pause_ui::sync_switches(true, &rt.config.switches);
     }
