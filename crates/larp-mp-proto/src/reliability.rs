@@ -282,7 +282,8 @@ impl ReliableChannel {
             Err(_) => {
                 self.overflowed = true;
                 let state = &mut self.lanes[lane.as_index()];
-                let seq = state.next_reliable_seq;
+                // not retained: seq 0 is ignored so it can't shadow the next real seq
+                let seq = 0;
                 state.ack_dirty = false;
                 let (ack, ack_bits) = state.ack_pair();
                 PacketHeader {
@@ -424,17 +425,26 @@ impl ReliableChannel {
         }
         let mut rtt_sample = None;
         let mut freed_bytes = 0usize;
-        state.in_flight.retain(|&seq, entry| {
-            if is_seq_acked(seq, ack, ack_bits) {
-                if entry.retries == 0 {
-                    rtt_sample = Some(now.saturating_duration_since(entry.first_sent));
-                }
-                freed_bytes = freed_bytes.saturating_add(entry.approx_bytes);
-                false
-            } else {
-                true
+        let mut free = |entry: PendingReliable| {
+            if entry.retries == 0 {
+                rtt_sample = Some(now.saturating_duration_since(entry.first_sent));
             }
-        });
+            freed_bytes = freed_bytes.saturating_add(entry.approx_bytes);
+        };
+        while let Some(e) = state.in_flight.first_entry() {
+            if *e.key() > ack {
+                break;
+            }
+            free(e.remove());
+        }
+        for i in 0..32u32 {
+            if ack_bits & (1 << i) != 0
+                && let Some(seq) = ack.checked_add(i + 1)
+                && let Some(entry) = state.in_flight.remove(&seq)
+            {
+                free(entry);
+            }
+        }
         state.in_flight_bytes = state.in_flight_bytes.saturating_sub(freed_bytes);
         rtt_sample
     }
@@ -541,23 +551,6 @@ impl ReliableChannel {
     }
 }
 
-/// Returns true if `seq` is acknowledged by cumulative `ack` or selective bitmask `ack_bits`.
-#[inline]
-fn is_seq_acked(seq: u32, ack: u32, ack_bits: u32) -> bool {
-    if seq == 0 {
-        return false;
-    }
-    if seq <= ack {
-        return true;
-    }
-    let diff = seq - ack;
-    if (1..=32).contains(&diff) {
-        (ack_bits & (1u32 << (diff - 1))) != 0
-    } else {
-        false
-    }
-}
-
 fn estimate_bag_value_bytes(v: &crate::state_bag::BagValue) -> usize {
     use crate::state_bag::BagValue;
     match v {
@@ -629,6 +622,52 @@ fn estimate_reliable_msg_bytes(msg: &ReliableMsg) -> usize {
 mod tests {
     use super::*;
     use crate::types::EventTarget;
+
+    fn ping(n: u32) -> ReliableMsg {
+        ReliableMsg::Ping {
+            nonce: n,
+            client_time_ms: n,
+        }
+    }
+
+    #[test]
+    fn overflow_header_uses_seq_zero_and_does_not_burn_seq() {
+        let now = Instant::now();
+        let lane = ReliableLane::Events;
+        let mut ch = ReliableChannel::new();
+        for i in 0..MAX_IN_FLIGHT {
+            ch.try_queue_reliable_on_lane(lane, ping(i as u32), now).unwrap();
+        }
+        let next = MAX_IN_FLIGHT as u32 + 1;
+        let h = ch.queue_reliable_header_on_lane(lane, ping(9), now);
+        assert_eq!(h.seq, 0);
+        assert!(ch.is_overflowed());
+
+        let mut rx = ReliableChannel::new();
+        rx.on_receive_reliable_on_lane(lane, h.seq, ping(9));
+        assert!(rx.drain_ordered().is_empty());
+
+        ch.process_ack_on_lane(lane, 1, 0, now);
+        let h2 = ch.try_queue_reliable_header_on_lane(lane, ping(10), now).unwrap();
+        assert_eq!(h2.seq, next);
+    }
+
+    #[test]
+    fn ack_removes_cumulative_and_selective_with_byte_accounting() {
+        let now = Instant::now();
+        let lane = ReliableLane::Events;
+        let mut ch = ReliableChannel::new();
+        for i in 1..=40u32 {
+            ch.try_queue_reliable_on_lane(lane, ping(i), now).unwrap();
+        }
+        let per = ch.in_flight_bytes() / 40;
+        ch.process_ack_on_lane(lane, 5, 0b101, now);
+        let left: Vec<u32> = ch.lanes[lane.as_index()].in_flight.keys().copied().collect();
+        let mut want = vec![7];
+        want.extend(9..=40);
+        assert_eq!(left, want);
+        assert_eq!(ch.in_flight_bytes(), per * 33);
+    }
 
     #[test]
     fn try_queue_rejects_beyond_max_in_flight_and_byte_cap() {

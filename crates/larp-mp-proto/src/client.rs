@@ -1203,6 +1203,15 @@ impl ClientTransport {
         for pkt in resends {
             let _ = self.send_packet(&pkt);
         }
+        if self.reliable.is_overflowed() {
+            let reason = "Reliable send queue overflow.".to_owned();
+            self.reset_disconnected(Some(reason.clone()));
+            events.push(ClientEvent::Disconnected { reason });
+            return PollOutput {
+                events,
+                summary: self.summary(),
+            };
+        }
 
         // 6. Periodic unblocked keepalive & RTT probe while connected (piggybacks ACKs
         //    and cannot be head-of-line blocked by large reliable join/leave bursts).
