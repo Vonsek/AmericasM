@@ -388,6 +388,8 @@ pub struct ClientTransport {
     next_ping_nonce: u32,
     local_state_seq: u32,
     last_rx_snapshot_tick: u32,
+    /// Bit `n` set: snapshot tick `last_rx_snapshot_tick - n` was received.
+    rx_tick_bits: u64,
     last_rx_vehicle_tick: u32,
     last_rx_unreliable_seq: u32,
     pending_snapshot_tick: Option<u32>,
@@ -463,6 +465,7 @@ impl ClientTransport {
             next_ping_nonce: 1,
             local_state_seq: 1,
             last_rx_snapshot_tick: 0,
+            rx_tick_bits: 0,
             last_rx_vehicle_tick: 0,
             last_rx_unreliable_seq: 0,
             pending_snapshot_tick: None,
@@ -731,6 +734,7 @@ impl ClientTransport {
         self.last_ping_sent = now;
         self.local_state_seq = 1;
         self.last_rx_snapshot_tick = 0;
+        self.rx_tick_bits = 0;
         self.last_rx_vehicle_tick = 0;
         self.last_rx_unreliable_seq = 0;
         self.pending_snapshot_tick = None;
@@ -958,6 +962,7 @@ impl ClientTransport {
             .build_unreliable(UnreliableMsg::LocalStateAcked {
                 state: stamped,
                 acked_snapshot_tick: self.last_rx_snapshot_tick,
+                ack_bits: self.rx_tick_bits,
             });
         self.send_packet(&pkt)
     }
@@ -2101,11 +2106,20 @@ impl ClientTransport {
     }
 
     fn promote_acked_snapshot_tick(&mut self, tick: u32) {
-        if tick != 0
-            && (self.last_rx_snapshot_tick == 0
-                || (tick.wrapping_sub(self.last_rx_snapshot_tick) as i32) > 0)
-        {
+        if tick == 0 {
+            return;
+        }
+        if self.last_rx_snapshot_tick == 0 {
             self.last_rx_snapshot_tick = tick;
+            self.rx_tick_bits = 1;
+            return;
+        }
+        let d = tick.wrapping_sub(self.last_rx_snapshot_tick) as i32;
+        if d > 0 {
+            self.rx_tick_bits = if d >= 64 { 0 } else { self.rx_tick_bits << d } | 1;
+            self.last_rx_snapshot_tick = tick;
+        } else if d > -64 {
+            self.rx_tick_bits |= 1u64 << d.unsigned_abs();
         }
     }
 
@@ -2187,6 +2201,7 @@ impl ClientTransport {
         self.manifest_meta.clear();
         self.pending_force_teleports.clear();
         self.last_rx_snapshot_tick = 0;
+        self.rx_tick_bits = 0;
         self.last_rx_vehicle_tick = 0;
         self.last_rx_unreliable_seq = 0;
         self.pending_snapshot_tick = None;
@@ -2223,6 +2238,21 @@ impl ClientTransport {
 mod tests {
     use super::*;
     use crate::types::{PacketHeader, header_flags};
+
+    #[test]
+    fn rx_tick_bits_shift_and_set_on_promote() {
+        let mut c = ClientTransport::new();
+        c.promote_acked_snapshot_tick(100);
+        assert_eq!((c.last_rx_snapshot_tick, c.rx_tick_bits), (100, 1));
+        c.promote_acked_snapshot_tick(103);
+        assert_eq!(c.rx_tick_bits, 0b1001);
+        c.promote_acked_snapshot_tick(101);
+        assert_eq!(c.rx_tick_bits, 0b1101);
+        c.promote_acked_snapshot_tick(103 - 64);
+        assert_eq!(c.rx_tick_bits, 0b1101, "tick outside 64 window is ignored");
+        c.promote_acked_snapshot_tick(103 + 64);
+        assert_eq!((c.last_rx_snapshot_tick, c.rx_tick_bits), (167, 1));
+    }
 
     fn connected_client_with_peers(peers: &[u16]) -> ClientTransport {
         let mut client = ClientTransport::new();

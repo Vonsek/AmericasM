@@ -1059,6 +1059,11 @@ impl SeenIdBitset {
     }
 }
 
+/// True when the client's ack state (`acked` tick + 64-bit receipt mask) covers snapshot tick `t`.
+fn snapshot_received(acked: u32, bits: u64, t: u32) -> bool {
+    t == acked || (acked.wrapping_sub(t) < 64 && bits & (1u64 << acked.wrapping_sub(t)) != 0)
+}
+
 /// True when `seq` is not newer than `last` (wrapping compare).
 fn seq_is_stale(last: u32, seq: u32) -> bool {
     (seq.wrapping_sub(last) as i32) <= 0
@@ -1081,6 +1086,8 @@ struct ClientSlot {
     last_broadcast_state: Option<PlayerState>,
     last_changed_tick: u32,
     acked_snapshot_tick: u32,
+    /// Receipt bitmask relative to `acked_snapshot_tick` (bit `n` = tick - n received).
+    acked_bits: u64,
     has_acked_snapshot: bool,
     egress_budget_bytes: f64,
     egress_bytes_sent: u64,
@@ -4871,6 +4878,7 @@ impl Server {
                 last_broadcast_state: None,
                 last_changed_tick: self.server_tick.max(1),
                 acked_snapshot_tick: 0,
+                acked_bits: 0,
                 has_acked_snapshot: false,
                 egress_budget_bytes: initial_budget,
                 egress_bytes_sent: 0,
@@ -4983,10 +4991,14 @@ impl Server {
                 PacketPayload::Unreliable(UnreliableMsg::LocalStateAcked {
                     state,
                     acked_snapshot_tick,
+                    ack_bits,
                 }) => {
                     client.has_acked_snapshot = true;
                     if acked_snapshot_tick > client.acked_snapshot_tick {
                         client.acked_snapshot_tick = acked_snapshot_tick;
+                        client.acked_bits = ack_bits;
+                    } else if acked_snapshot_tick == client.acked_snapshot_tick {
+                        client.acked_bits |= ack_bits;
                     }
                     self.handle_local_state(client_id, state, now);
                     return;
@@ -7467,7 +7479,9 @@ fn send_compact_snapshots_for_client(
         let acked_dirty = first_sync
             || is_dirty
             || actor_changed_tick > entry.1
-            || (client.has_acked_snapshot && actor_changed_tick > client.acked_snapshot_tick);
+            || (client.has_acked_snapshot
+                && !(entry.1 >= actor_changed_tick
+                    && snapshot_received(client.acked_snapshot_tick, client.acked_bits, entry.1)));
 
         // Starvation-proof priority accumulator: deferred peers keep accumulating priority until sent.
         let delta_prio: f32 = if first_sync {
@@ -7879,6 +7893,16 @@ fn is_local_or_lan_ip(ip: IpAddr) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn snapshot_received_uses_bitmask() {
+        use super::snapshot_received;
+        assert!(snapshot_received(100, 0, 100));
+        assert!(snapshot_received(100, 0b101, 98));
+        assert!(!snapshot_received(100, 0b101, 99));
+        assert!(!snapshot_received(100, u64::MAX, 30));
+        assert!(!snapshot_received(100, u64::MAX, 101));
+    }
+
     #[test]
     fn seq_is_stale_handles_equal_older_newer_and_wrap() {
         use super::seq_is_stale;

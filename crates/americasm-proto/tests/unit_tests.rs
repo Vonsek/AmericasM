@@ -162,6 +162,17 @@ fn codec_roundtrips_all_packet_variants() {
     let bytes = encode_packet(&local_pkt).expect("encode local state");
     assert_eq!(decode_packet(&bytes).expect("decode local state"), local_pkt);
 
+    let acked_pkt = Packet {
+        header: local_pkt.header,
+        payload: PacketPayload::Unreliable(UnreliableMsg::LocalStateAcked {
+            state: sample_state(1, 101, [1.0, 2.0, 3.0]),
+            acked_snapshot_tick: 77,
+            ack_bits: 0xA5A5_0000_0000_5A5B,
+        }),
+    };
+    let bytes = encode_packet(&acked_pkt).expect("encode acked state");
+    assert_eq!(decode_packet(&bytes).expect("decode acked state"), acked_pkt);
+
     let full_chunk: Vec<PlayerState> = (0..MAX_STATES_PER_SNAPSHOT_PACKET)
         .map(|i| sample_state(i as u16 + 1, 500 + i as u32, [i as f32 * 3.5, 0.0, 12.0]))
         .collect();

@@ -1371,9 +1371,11 @@ fn encode_unreliable(w: &mut Writer<'_>, msg: &UnreliableMsg) -> Result<(), Code
         UnreliableMsg::LocalStateAcked {
             state,
             acked_snapshot_tick,
+            ack_bits,
         } => {
             w.u8(TAG_LOCAL_STATE_ACKED);
             w.u32(*acked_snapshot_tick);
+            w.u64(*ack_bits);
             encode_player_state(w, state)?;
         }
         UnreliableMsg::StateSnapshot {
@@ -1461,10 +1463,12 @@ fn decode_unreliable(r: &mut Reader<'_>) -> Result<UnreliableMsg, CodecError> {
         TAG_LOCAL_STATE => Ok(UnreliableMsg::LocalState(decode_player_state(r)?)),
         TAG_LOCAL_STATE_ACKED => {
             let acked_snapshot_tick = r.u32()?;
+            let ack_bits = r.u64()?;
             let state = decode_player_state(r)?;
             Ok(UnreliableMsg::LocalStateAcked {
                 state,
                 acked_snapshot_tick,
+                ack_bits,
             })
         }
         TAG_STATE_SNAPSHOT => {

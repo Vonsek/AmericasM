@@ -14,7 +14,7 @@ use crate::sync::{
 pub const PROTOCOL_MAGIC: [u8; 4] = *b"LMP1";
 
 /// Current wire protocol version.
-pub const PROTOCOL_VERSION: u8 = 1;
+pub const PROTOCOL_VERSION: u8 = 2;
 
 /// Default UDP server port.
 pub const DEFAULT_PORT: u16 = 30120;
@@ -588,6 +588,8 @@ pub enum UnreliableMsg {
     LocalStateAcked {
         state: PlayerState,
         acked_snapshot_tick: u32,
+        /// Receipt bitmask: bit `n` set means snapshot tick `acked_snapshot_tick - n` was received.
+        ack_bits: u64,
     },
     StateSnapshot {
         server_tick: u32,
