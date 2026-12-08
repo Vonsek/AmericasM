@@ -15,7 +15,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use larp_mp_proto::{
-    BagTarget, BagValue, CharacterAppearance, CharacterCreateRequest, ClientEvent, ClientTransport,
+    AnimSync, BagTarget, BagValue, CharacterAppearance, CharacterCreateRequest, ClientEvent, ClientTransport,
     ConnectionStatus, NetEntityId, PlayerId, PlayerIdentity, PlayerState, ServerProfile,
     ShopAppearanceRequest, ShopKind, VehicleState, VoiceFrame, VoiceRange, WeaponFireEvent,
     WorldSyncEvent,
@@ -1463,6 +1463,24 @@ end)
         Some(&BagValue::Int(7)),
         "Player(charlie).routing_bucket State Bag must replicate bucket 7"
     );
+
+    // AnimSync must stay inside the sender's routing bucket (Alice/Bob in 0, Charlie in 7).
+    for w in world_evs.iter_mut() {
+        w.clear();
+    }
+    let anim = AnimSync {
+        player_id: alice_id,
+        dict_hash: 1,
+        clip_hash: 2,
+        phase: 0.0,
+        speed: 1.0,
+        flags: 0,
+    };
+    clients[0].send_anim_sync(&anim).expect("alice anim sync");
+    step_all(&mut server, &mut clients, 8, 5, &mut evs, &mut world_evs, &mut voice_evs);
+    let got_anim = |w: &Vec<WorldSyncEvent>| w.iter().any(|e| matches!(e, WorldSyncEvent::AnimSync(_)));
+    assert!(got_anim(&world_evs[1]), "bob (same bucket) must receive alice AnimSync");
+    assert!(!got_anim(&world_evs[2]), "charlie (bucket 7) must NOT receive alice AnimSync");
 
     // Smoothly walk Alice to [110, 200, 30], Bob to [135, 200, 30] in bucket 0,
     // and Charlie to [155, 255, 30] in bucket 7 (realistic speeds respecting anticheat!).

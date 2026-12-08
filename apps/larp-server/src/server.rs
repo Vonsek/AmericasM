@@ -2929,7 +2929,12 @@ impl Server {
             },
         );
 
-        self.broadcast_reliable(ReliableMsg::PlayerJoin { player: peer }, None, now);
+        self.broadcast_reliable_in_bucket(
+            DEFAULT_ROUTING_BUCKET,
+            ReliableMsg::PlayerJoin { player: peer },
+            None,
+            now,
+        );
         tracing::info!(
             %id,
             %nickname,
@@ -2945,12 +2950,18 @@ impl Server {
         if self.bots.is_empty() {
             return 0;
         }
-        let ids: Vec<PlayerId> = self.bots.keys().copied().collect();
+        let ids: Vec<(PlayerId, u32)> = self
+            .bots
+            .values()
+            .map(|b| (b.player_id, b.routing_bucket))
+            .collect();
         self.bots.clear();
         let now = Instant::now();
-        for id in &ids {
+        for (id, bucket) in &ids {
             self.release_owner_vehicle(*id);
-            self.broadcast_reliable(
+            self.forget_peer(u32::from(id.raw()));
+            self.broadcast_reliable_in_bucket(
+                *bucket,
                 ReliableMsg::PlayerLeave {
                     player_id: *id,
                     reason: "bot cleared".to_owned(),
@@ -2967,10 +2978,12 @@ impl Server {
     /// Real clients always delegate full teardown through [`Self::remove_client`] so zero subsystems leak.
     pub fn kick(&mut self, id: PlayerId, reason: &str) -> bool {
         let now = Instant::now();
-        if self.bots.remove(&id).is_some() {
+        if let Some(bot) = self.bots.remove(&id) {
             self.release_owner_vehicle(id);
             self.lag_comp.remove_player(id);
-            self.broadcast_reliable(
+            self.forget_peer(u32::from(id.raw()));
+            self.broadcast_reliable_in_bucket(
+                bot.routing_bucket,
                 ReliableMsg::PlayerLeave {
                     player_id: id,
                     reason: reason.to_owned(),
@@ -5523,7 +5536,12 @@ impl Server {
                     client.ped_model = ped_model;
                     client.latest_state.ped_model = ped_model;
                 }
-                self.broadcast_reliable(
+                let bucket = self
+                    .clients
+                    .get(&client_id)
+                    .map_or(DEFAULT_ROUTING_BUCKET, |c| c.routing_bucket);
+                self.broadcast_reliable_in_bucket(
+                    bucket,
                     ReliableMsg::SetModel {
                         player_id: client_id,
                         ped_model,
@@ -5910,7 +5928,16 @@ impl Server {
                     return;
                 }
                 anim.player_id = client_id;
-                self.broadcast_reliable(ReliableMsg::AnimSync(anim), Some(client_id), now);
+                let bucket = self
+                    .clients
+                    .get(&client_id)
+                    .map_or(DEFAULT_ROUTING_BUCKET, |c| c.routing_bucket);
+                self.broadcast_reliable_in_bucket(
+                    bucket,
+                    ReliableMsg::AnimSync(anim),
+                    Some(client_id),
+                    now,
+                );
             }
             ReliableMsg::DoorState(door) => {
                 let policy = self.config.rate_limit;
@@ -6636,7 +6663,11 @@ impl Server {
         }
         let now_ms = self.elapsed_ms_u32(now);
         self.lag_comp.record_sample(player_id, now_ms, respawn.pos);
-        self.broadcast_reliable(ReliableMsg::ServerRespawn(respawn), None, now);
+        let bucket = self
+            .clients
+            .get(&player_id)
+            .map_or(DEFAULT_ROUTING_BUCKET, |c| c.routing_bucket);
+        self.broadcast_reliable_in_bucket(bucket, ReliableMsg::ServerRespawn(respawn), None, now);
     }
 
     fn step_world_sync(&mut self, now: Instant) {
@@ -6930,6 +6961,13 @@ impl Server {
         }
     }
 
+    fn forget_peer(&mut self, raw: u32) {
+        for other in self.clients.values_mut() {
+            other.seen_peers.remove(raw);
+            other.peer_priority.remove(&raw);
+        }
+    }
+
     fn broadcast_reliable_in_bucket(
         &mut self,
         bucket: u32,
@@ -6969,10 +7007,7 @@ impl Server {
         self.pending_state_bag_deltas
             .retain(|(target, _), _| *target != BagTarget::Player(client_id));
         let raw_cid = u32::from(client_id.raw());
-        for other in self.clients.values_mut() {
-            other.seen_peers.remove(raw_cid);
-            other.peer_priority.remove(&raw_cid);
-        }
+        self.forget_peer(raw_cid);
         let remaining_players: Vec<(PlayerId, [f32; 3], u32)> = self
             .clients
             .values()
