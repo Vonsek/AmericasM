@@ -19,7 +19,9 @@ pub struct HookRegs {
     pub rax: u64,
     pub r10: u64,
     pub r11: u64,
-    _pad: u64,
+    /// When set to non-zero inside a [`crate::CallSiteHook::install_before_skippable`] callback,
+    /// the trampoline skips calling the original target and returns directly to `call_site + 5`.
+    pub skip_call: u64,
     pub xmm0: [u8; 16],
     pub xmm1: [u8; 16],
     pub xmm2: [u8; 16],
@@ -99,6 +101,74 @@ pub fn build_before_stub(
     let mut out = Vec::with_capacity(256);
     emit_callback_block(&mut out, before_cb, user_data);
     emit_abs_jmp(&mut out, original_target);
+    out
+}
+
+/// Builds a skippable `before` trampoline for an `E8` call-site redirect: runs `before_cb`,
+/// and if `regs.skip_call != 0`, returns directly to `call_site + 5` (with all restored GPR/XMM
+/// registers including any `rax` set by the callback) instead of tail-jumping to `original_target`.
+pub fn build_skippable_before_stub(
+    original_target: usize,
+    before_cb: HookCallback,
+    user_data: usize,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(288);
+    // sub rsp, 0xC8 (32B Win64 shadow + 160B HookRegs + 8B alignment -> RSP is 16-byte aligned!)
+    out.extend_from_slice(&[0x48, 0x81, 0xEC, 0xC8, 0x00, 0x00, 0x00]);
+
+    // Save volatile integer registers into HookRegs at [rsp + 0x20..0x58].
+    out.extend_from_slice(&[0x48, 0x89, 0x4C, 0x24, 0x20]); // mov [rsp+0x20], rcx
+    out.extend_from_slice(&[0x48, 0x89, 0x54, 0x24, 0x28]); // mov [rsp+0x28], rdx
+    out.extend_from_slice(&[0x4C, 0x89, 0x44, 0x24, 0x30]); // mov [rsp+0x30], r8
+    out.extend_from_slice(&[0x4C, 0x89, 0x4C, 0x24, 0x38]); // mov [rsp+0x38], r9
+    out.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x40]); // mov [rsp+0x40], rax
+    out.extend_from_slice(&[0x4C, 0x89, 0x54, 0x24, 0x48]); // mov [rsp+0x48], r10
+    out.extend_from_slice(&[0x4C, 0x89, 0x5C, 0x24, 0x50]); // mov [rsp+0x50], r11
+    out.extend_from_slice(&[0x48, 0xC7, 0x44, 0x24, 0x58, 0x00, 0x00, 0x00, 0x00]); // skip_call = 0
+
+    // Save volatile XMM0..XMM5 into HookRegs at [rsp + 0x60..0xC0] (16-byte aligned!).
+    for n in 0u8..6 {
+        let disp = 0x60u32 + u32::from(n) * 0x10;
+        let modrm = 0x84 | (n << 3);
+        out.extend_from_slice(&[0x0F, 0x29, modrm, 0x24]); // movaps [rsp+disp32], xmmN
+        out.extend_from_slice(&disp.to_le_bytes());
+    }
+
+    // Invoke `before_cb(&mut HookRegs, user_data)` with Win64 ABI.
+    out.extend_from_slice(&[0x48, 0x8D, 0x4C, 0x24, 0x20]); // lea rcx, [rsp+0x20]
+    out.extend_from_slice(&[0x48, 0xBA]); // mov rdx, imm64(user_data)
+    out.extend_from_slice(&(user_data as u64).to_le_bytes());
+    out.extend_from_slice(&[0x48, 0xB8]); // mov rax, imm64(before_cb)
+    out.extend_from_slice(&(before_cb as usize as u64).to_le_bytes());
+    out.extend_from_slice(&[0xFF, 0xD0]); // call rax
+
+    // Restore volatile XMM0..XMM5.
+    for n in 0u8..6 {
+        let disp = 0x60u32 + u32::from(n) * 0x10;
+        let modrm = 0x84 | (n << 3);
+        out.extend_from_slice(&[0x0F, 0x28, modrm, 0x24]); // movaps xmmN, [rsp+disp32]
+        out.extend_from_slice(&disp.to_le_bytes());
+    }
+
+    // Restore volatile integer registers (including any mutations made by callback!).
+    out.extend_from_slice(&[0x4C, 0x8B, 0x5C, 0x24, 0x50]); // mov r11, [rsp+0x50]
+    out.extend_from_slice(&[0x4C, 0x8B, 0x54, 0x24, 0x48]); // mov r10, [rsp+0x48]
+    out.extend_from_slice(&[0x48, 0x8B, 0x44, 0x24, 0x40]); // mov rax, [rsp+0x40]
+    out.extend_from_slice(&[0x4C, 0x8B, 0x4C, 0x24, 0x38]); // mov r9,  [rsp+0x38]
+    out.extend_from_slice(&[0x4C, 0x8B, 0x44, 0x24, 0x30]); // mov r8,  [rsp+0x30]
+    out.extend_from_slice(&[0x48, 0x8B, 0x54, 0x24, 0x28]); // mov rdx, [rsp+0x28]
+    out.extend_from_slice(&[0x48, 0x8B, 0x4C, 0x24, 0x20]); // mov rcx, [rsp+0x20]
+
+    // Check `regs.skip_call != 0` at [rsp + 0x58] BEFORE tearing down the stack frame.
+    out.extend_from_slice(&[0x48, 0x83, 0x7C, 0x24, 0x58, 0x00]); // cmp qword ptr [rsp+0x58], 0
+    // jne +21 (skip 7B `add rsp, 0xC8` + 14B `emit_abs_jmp` -> jump to skip path).
+    out.extend_from_slice(&[0x75, 21]);
+    // Normal path: restore RSP = 16n + 8 and tail-jump to original_target.
+    out.extend_from_slice(&[0x48, 0x81, 0xC4, 0xC8, 0x00, 0x00, 0x00]); // add rsp, 0xC8
+    emit_abs_jmp(&mut out, original_target);
+    // Skip path: restore RSP = 16n + 8 and return directly to `call_site + 5`.
+    out.extend_from_slice(&[0x48, 0x81, 0xC4, 0xC8, 0x00, 0x00, 0x00]); // add rsp, 0xC8
+    out.push(0xC3); // ret
     out
 }
 

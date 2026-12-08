@@ -4,18 +4,20 @@
 //! Stays 100% dormant in singleplayer unless `AMERICASM_MP=1`, `CTA_MP=1`, `LARP_MP=1`,
 //! or an `americasm-mp.enabled` / `cta-mp.enabled` marker file is present beside the DLL.
 
+pub mod boot_spawn;
 pub mod client_resources;
 pub mod crash;
 pub mod diag_log;
 pub mod discovery;
-pub mod freeroam_seed;
 pub mod host_abi;
 pub mod isolation;
+pub mod locomotion;
 pub mod overlay_d3d12;
 pub mod overlay_input;
 pub mod overlay_ui;
 pub mod pause_ui;
 pub mod runtime;
+pub mod stability_hooks;
 pub mod story_purge;
 pub mod world_sync;
 

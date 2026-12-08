@@ -846,7 +846,7 @@ offset = 0
 
 [[signatures]]
 name = "metaped_find_item"
-pattern = "0F B6 C1 48 8D 0C 40 C1 E1 04 48 03 0D ?? ?? ?? ?? E9 ?? ?? ?? ?? CC CC CC CC CC CC CC CC CC CC 41 56 56 57 55 53 48 83 EC 20 65 48 8B 04 25 58 00 00 00"
+pattern = "0F B6 C1 48 8D 0C 40 C1 E1 04 48 03 0D ?? ?? ?? ?? E9 ?? ?? ?? ?? CC CC CC CC CC CC CC CC CC CC 41 56 56 57 55 53 48 83 EC 20 65 48 8B 04 25 58 00 00 00 48 8B 71 10 48 89 CF 4C 8B 30 49 8B 86 78 14 00 00"
 resolve = "direct"
 offset = 0
 
@@ -1005,3 +1005,378 @@ name = "ped_comp_intelligence_get"
 pattern = "89 C8 25 00 00 3E 00 3D 00 00 06 00 75 3A 81 E1 FF FF 01 00 0F AF 0D ?? ?? ?? ?? 48 8B 05 ?? ?? ?? ?? 83 C1 46"
 resolve = "direct"
 offset = 0
+
+# ---------------------------------------------------------------------------
+# Remote ped AI suppression & native locomotion tasks (PE-verified 1/1)
+# (Note: `task_operator_new`, `event_operator_new`, `event_give_ped_task_ctor`,
+#  `ped_intel_add_event`, `task_tree_clear_priority`, `ped_comp_intelligence_get`
+#  already appear above and are reused without duplication.)
+# ---------------------------------------------------------------------------
+
+[[signatures]]
+name = "ped_comp_event_group"
+pattern = "89 C8 25 00 00 3E 00 3D 00 00 06 00 75 3A 81 E1 FF FF 01 00 0F AF 0D ?? ?? ?? ?? 48 8B 05 ?? ?? ?? ?? 83 C1 1A 0F B7 04 48 48 3D FF FF 00 00 74"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "ped_comp_motion_data"
+pattern = "89 C8 25 00 00 3E 00 3D 00 00 06 00 75 3A 81 E1 FF FF 01 00 0F AF 0D ?? ?? ?? ?? 48 8B 05 ?? ?? ?? ?? 83 C1 2C 0F B7 04 48 48 3D FF FF 00 00 74"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "ped_set_blocking_non_temp_events"
+pattern = "8B 41 10 0F B6 D2 C1 E2 04 83 E0 EF 09 D0 89 41 10 C3 CC CC CC CC CC CC CC CC CC CC CC CC CC CC 8B 81 88 00 00 00 85 C0 75 1A 8B 41 70 85 C0 75 13"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "ped_flush_all_events"
+pattern = "41 56 56 57 53 48 83 EC 28 31 D2 48 89 CE E8 ?? ?? ?? ?? 48 8D BE 00 03 00 00 48 89 F9 E8 ?? ?? ?? ?? 8B 86 FC 02 00 00 85 C0 7F 53 C5 FC 28 05 ?? ?? ?? ?? 48 89 F9 C7 86 FC 02 00 00 00 00 00 00"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "vtable_task_tree_ped"
+pattern = "48 8D 05 ?? ?? ?? ?? 48 89 03 89 B3 88 01 00 00 89 BB 8C 01 00 00 80 8B C9 00 00 00 04 48 89 D8 48 83 C4 20 5B 5F 5E C3"
+resolve = "rip_rel32"
+disp_offset = 3
+instr_end_offset = 7
+
+[[signatures]]
+name = "task_goto_point_ctor"
+pattern = "56 57 53 48 83 EC 70 C5 78 29 4C 24 60 C5 78 29 44 24 50 C5 F8 29 7C 24 40 C5 F8 29 74 24 30 C5 7A 10 84 24 B8 00 00 00 C5 7A 10 8C 24 B0 00 00 00 8A 9C 24 C0 00 00 00 4C 89 CF C5 F8 28 F2"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "task_control_movement_ctor"
+pattern = "41 57 41 56 41 55 41 54 56 57 55 53 48 81 EC 98 00 00 00 C5 F8 29 B4 24 80 00 00 00 48 8B 9C 24 08 01 00 00 4C 89 C7 49 89 D6 48 89 CE 66 44 89 4C 24 26 E8 ?? ?? ?? ?? 48 8D 05 ?? ?? ?? ?? 48 8D 8E 18 01 00 00"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "task_achieve_heading_ctor"
+pattern = "56 57 53 48 83 EC 40 C5 F8 29 7C 24 30 C5 F8 29 74 24 20 C5 F8 28 F1 48 89 CE 48 BF 00 00 00 00 00 20 00 00 E8 ?? ?? ?? ?? 48 8D 05 ?? ?? ?? ?? 48 8D 8E 18 01 00 00"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "build_heading_packet"
+pattern = "48 81 EC 98 00 00 00 C5 78 29 9C 24 80 00 00 00 C5 78 29 54 24 70 C5 78 29 4C 24 60 C5 78 29 44 24 50 C5 F8 29 7C 24 40 C5 F8 29 74 24 30 C5 F9 7E C8 25 FF FF FF 7F 3D FF FF 7F 7F"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "motion_set_desired_heading"
+pattern = "56 57 48 83 EC 68 C5 F8 29 7C 24 50 C5 F8 29 74 24 40 48 89 D7 48 89 CE 48 8D 81 90 12 00 00 48 39 D0 74 1E C5 F8 28 07 C5 F8 29 00 C5 FB 10 47 10 C5 FB 11 86 A0 12 00 00 8A 47 18"
+resolve = "direct"
+offset = 0
+
+# ---------------------------------------------------------------------------
+# Save-Free Native RAGE9 Boot (43/43 PE-verified 1/1)
+# ---------------------------------------------------------------------------
+
+[[signatures]]
+name = "scr_thread_run_call_site"
+pattern = "65 48 8B 04 25 58 00 00 00 4C 8B 30 4D 8B A6 78 14 00 00 49 89 B6 78 14 00 00 E8 ?? ?? ?? ?? 4D 89 A6 78 14 00 00"
+resolve = "direct"
+offset = 26
+
+[[signatures]]
+name = "scr_thread_run"
+pattern = "41 57 41 56 41 55 41 54 56 57 55 53 48 81 EC D8 04 00 00 C5 F9 7F B4 24 C0 04 00 00"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "scr_vm_context_run_vt17"
+pattern = "41 57 41 56 41 54 56 57 55 53 48 83 EC 30 48 8B 41 08 48 89 CE 65 48 8B 0C 25 58 00 00 00 4C 89 CB 44 89 C5 49 89 D6 44 8B B8 48 03 00 00"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "gta_thread_tick"
+pattern = "41 57 41 56 41 55 41 54 56 57 53 48 81 EC 50 04 00 00"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "start_startup_script_call_site"
+pattern = "56 48 83 EC 30 48 8D 74 24 28 BA 02 00 00 00 48 89 F1 E8 ?? ?? ?? ?? E8 ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 8D 0D ?? ?? ?? ?? 48 8D 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 89 F1"
+resolve = "direct"
+offset = 28
+
+[[signatures]]
+name = "start_startup_script"
+pattern = "56 57 55 53 48 83 EC 58 48 8D 74 24 30 48 8D 54 24 34"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "script_alloc_thread"
+pattern = "56 57 48 81 EC D8 00 00 00 48 89 D7 8B 91 78 03 00 00"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "script_manager_update_all_threads"
+pattern = "41 57 41 56 56 57 53 48 81 EC F0 00 00 00 C5 F8 57 C0"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "g_startup_script_hash"
+pattern = "56 57 48 83 EC 28 48 89 CE 48 8B 0D ?? ?? ?? ?? 48 89 D7 E8 ?? ?? ?? ?? 8B 0D ?? ?? ?? ?? 31 D2"
+resolve = "rip_rel32"
+disp_offset = 26
+instr_end_offset = 30
+
+[[signatures]]
+name = "loading_screen_shutdown_native"
+pattern = "48 83 EC 28 8A 05 ?? ?? ?? ?? A8 01 74 05 48 83 C4 28"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "loading_screen_shutdown"
+pattern = "56 57 48 83 EC 48 89 CE 83 F9 01 75 1A C6 05 ?? ?? ?? ?? 00"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "loading_screen_update_shutdown"
+pattern = "48 83 EC 28 8A 05 ?? ?? ?? ?? A8 01 74 28 8A 05 ?? ?? ?? ?? A8 01"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "loading_screen_is_shutdown_elapsed"
+pattern = "48 83 EC 28 8A 05 ?? ?? ?? ?? A8 01 74 16 E8 ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 89 C1"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "g_loading_screens"
+pattern = "48 89 3D ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 8D 8E C0 51 08 00"
+resolve = "rip_rel32"
+disp_offset = 3
+instr_end_offset = 7
+
+[[signatures]]
+name = "g_loading_screen_context"
+pattern = "83 3D ?? ?? ?? ?? 00 75 07 48 83 C4 48 5F 5E C3 B9 04 00 00 00"
+resolve = "rip_rel32"
+disp_offset = 2
+instr_end_offset = 7
+
+[[signatures]]
+name = "g_loading_screen_shutdown_req"
+pattern = "48 83 EC 28 8A 05 ?? ?? ?? ?? A8 01 74 05 48 83 C4 28"
+resolve = "rip_rel32"
+disp_offset = 6
+instr_end_offset = 10
+
+[[signatures]]
+name = "cam_fade_in"
+pattern = "48 83 EC 28 48 8D 54 24 24 45 31 C0 45 31 C9 C7 02 00 00 00 FF"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "cam_fade_in_ex"
+pattern = "56 57 55 53 48 83 EC 38 44 89 CD 44 89 C3 48 89 D6 89 CF"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "cam_fade_out"
+pattern = "48 83 EC 38 4C 8D 44 24 34 45 31 C9 C7 44 24 20 00 00 00 00"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "cam_fade_out_ex"
+pattern = "56 57 55 53 48 83 EC 38 44 89 CD 4C 89 C6 89 D3 89 CF"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "cam_set_fade"
+pattern = "41 57 41 56 41 55 41 54 56 57 55 53 48 83 EC 48 C5 F8 29 74 24 30 44 8B BC 24 B0 00 00 00"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "cam_is_faded_out"
+pattern = "48 83 EC 28 E8 ?? ?? ?? ?? 84 C0 74 12 E8 ?? ?? ?? ?? 84 C0 75 09"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "cam_is_faded_in"
+pattern = "48 83 EC 28 E8 ?? ?? ?? ?? 84 C0 74 15 E8 ?? ?? ?? ?? 84 C0"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "cam_is_fading_out"
+pattern = "48 83 EC 28 E8 ?? ?? ?? ?? 84 C0 74 09 E8 ?? ?? ?? ?? 84 C0 75 07 31 C0 48 83 C4 28 C3 E8 ?? ?? ?? ?? 34 01"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "cam_is_fading_in"
+pattern = "56 53 48 83 EC 28 8B 05 ?? ?? ?? ?? 65 48 8B 0C 25 58 00 00 00 48 8B 04 C1 80 B8 08 00 00 00 00 74 46"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "g_cam_fade_flags"
+pattern = "8A 1D ?? ?? ?? ?? E8 ?? ?? ?? ?? 80 E3 04 C0 EB 02 89 D8"
+resolve = "rip_rel32"
+disp_offset = 2
+instr_end_offset = 6
+
+[[signatures]]
+name = "streaming_load_all_requested"
+pattern = "80 3D ?? ?? ?? ?? 00 74 27 83 3D ?? ?? ?? ?? 00 74 10 E8 ?? ?? ?? ?? 31 F6"
+resolve = "call_rel32"
+call_offset = 18
+
+[[signatures]]
+name = "streaming_load_all_requested_flags"
+pattern = "56 57 53 48 83 EC 20 89 CF 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 89 C6"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "streaming_load_all_requested_priority"
+pattern = "56 48 83 EC 20 66 83 F9 FF 74 19 89 CE E8 ?? ?? ?? ?? 89 F1"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "focus_entity_mgr_set_pos_and_vel"
+pattern = "C7 05 ?? ?? ?? ?? 02 00 00 00 C5 F8 28 01 C5 F8 29 05 ?? ?? ?? ?? C5 F8 28 02 C5 F8 29 05 ?? ?? ?? ?? C3"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "focus_entity_mgr_set_entity"
+pattern = "C7 05 ?? ?? ?? ?? 01 00 00 00 48 89 C8 48 8D 15 ?? ?? ?? ?? 0F B6 49 30"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "focus_entity_mgr_clear_focus"
+pattern = "56 48 83 EC 40 89 D6 66 83 E6 01 75 10 80 3D ?? ?? ?? ?? 01 75 42 E8 ?? ?? ?? ?? EB 3B"
+resolve = "call_rel32"
+call_offset = 22
+
+[[signatures]]
+name = "focus_entity_mgr_get_pos"
+pattern = "56 48 83 EC 30 48 89 CE E8 ?? ?? ?? ?? 48 85 C0 74 1F"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "streaming_request_collision_at_coord"
+pattern = "41 57 41 56 41 55 41 54 56 57 53 B8 40 20 00 00 E8 ?? ?? ?? ?? 48 29 C4"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "streaming_has_collision_loaded_around"
+pattern = "41 57 41 56 56 57 53 B8 40 40 00 00 E8 ?? ?? ?? ?? 48 29 C4"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "world_find_ground_z"
+pattern = "41 56 56 57 53 48 81 EC 08 0E 00 00 C5 78 29 84 24 F0 0D 00 00"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "physical_freeze_physics"
+pattern = "56 48 83 EC 20 48 8B 01 48 89 CE FF 90 80 03 00 00 48 85 C0 74 15 83 78 10 00 74 0F 80 8E EE 00 00 00 08"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "physical_unfreeze_physics"
+pattern = "56 48 83 EC 20 48 8B 01 48 89 CE FF 90 80 03 00 00 48 85 C0 74 15 83 78 10 00 74 0F 80 A6 EE 00 00 00 F7"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "g_focus_state"
+pattern = "C7 05 ?? ?? ?? ?? 02 00 00 00 C5 F8 28 01 C5 F8 29 05 ?? ?? ?? ?? C5 F8 28 02 C5 F8 29 05 ?? ?? ?? ?? C3"
+resolve = "rip_rel32"
+disp_offset = 2
+instr_end_offset = 10
+
+[[signatures]]
+name = "game_init_session"
+pattern = "56 57 53 48 83 EC 30 89 D3 89 CE B9 01 00 00 00 31 D2"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "g_default_spawn_pos"
+pattern = "C5 F8 28 05 ?? ?? ?? ?? 34 01 48 8D 4C 24 20 0F B6 C0"
+resolve = "rip_rel32"
+disp_offset = 4
+instr_end_offset = 8
+
+[[signatures]]
+name = "g_session_started"
+pattern = "48 83 EC 28 E8 ?? ?? ?? ?? 48 83 3D ?? ?? ?? ?? 00 74 05 E8 ?? ?? ?? ?? B9 08 00 00 00 E8 ?? ?? ?? ?? C6 05 ?? ?? ?? ?? 01"
+resolve = "rip_rel32"
+disp_offset = 36
+instr_end_offset = 41
+
+[[signatures]]
+name = "g_game_mode_manager"
+pattern = "48 8B 15 ?? ?? ?? ?? 48 8D 7C 24 2C 89 C3 8B 4A 40 48 89 FA"
+resolve = "rip_rel32"
+disp_offset = 3
+instr_end_offset = 7
+
+# ---------------------------------------------------------------------------
+# V2 Stability Hooks (PED_POOL / ENT2_POOL slot compaction + fwTimer 1.0 lock)
+# ---------------------------------------------------------------------------
+
+[[signatures]]
+name = "prune_ped_slots_site"
+pattern = "48 83 EC 28 B9 08 08 00 00 48 03 0D ?? ?? ?? ?? E8 0B 00 00 00 B0 01 48 83 C4 28 C3 CC CC CC CC 41 57 41 56 56 57 53 48 83 EC 20 0F B7 79 08 48 85 FF 74 3F 48 8B 1D ?? ?? ?? ?? 48 89 CE 45 31 F6 45 31 FF 48 8B 06 42 0F B7 0C 78"
+resolve = "direct"
+offset = 16
+
+[[signatures]]
+name = "prune_ent2_slots_site"
+pattern = "48 83 EC 28 B9 38 08 00 00 48 03 0D ?? ?? ?? ?? E8 0B 00 00 00 B0 01 48 83 C4 28 C3 CC CC CC CC 41 57 41 56 56 57 53 48 83 EC 20 0F B7 79 08 48 85 FF 74 3F 48 8B 1D ?? ?? ?? ?? 48 89 CE 45 31 F6 45 31 FF 48 8B 06 42 0F B7 0C 78"
+resolve = "direct"
+offset = 16
+
+[[signatures]]
+name = "fwtimer_update_lock_site"
+pattern = "7C 24 40 C5 F8 29 74 24 30 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 8B 35 ?? ?? ?? ?? 48 8B 05 ?? ?? ?? ?? 48 C7 05 ?? ?? ?? ?? 00 00 00 00 48 85 C0 74 6E"
+resolve = "direct"
+offset = 16
+
+[[signatures]]
+name = "g_fwtimer_scales"
+pattern = "48 8B 06 42 80 7C 30 1F 01 0F 85 81 00 00 00 C5 FA 10 25 ?? ?? ?? ?? C5 FA 10 3D ?? ?? ?? ?? C5 FA 10 2D ?? ?? ?? ?? C5 FA 10 1D ?? ?? ?? ?? C5 FA 10 15"
+resolve = "rip_rel32"
+disp_offset = 19
+instr_end_offset = 23
+
+[[signatures]]
+name = "g_effective_timescale"
+pattern = "C5 FA 10 0D ?? ?? ?? ?? C5 F2 C2 0D ?? ?? ?? ?? 01 C5 FA 59 C3 C5 FA 5D C2 C5 EA 5C C0 C5 F0 55 C0 C5 F0 57 C9 C5 F8 2E C1 77 14"
+resolve = "rip_rel32"
+disp_offset = 4
+instr_end_offset = 8

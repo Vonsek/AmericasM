@@ -1,0 +1,884 @@
+//! Save-Free Native RAGE9 Boot & Early `JustNoScript` Stock Script Suppression.
+//!
+//! Boots standalone `americasm.asi` straight into live Leonida freeroam from a completely empty
+//! `data-mp\` directory (zero embedded save blobs, zero Prologue, zero loading-screen hang):
+//!
+//! 1. **Early `JustNoScript` Suppression (`JustNoScriptHooks`, MP-only / SP dormant):**
+//!    - Hooks `scr_thread_run_call_site` (5-byte `E8` skippable call-site redirect).
+//!      CRITICAL RAGE9 ABI: `RCX = scrVMContext*` (NOT `scrThread*`!).
+//!      `thread = *(scrVMContext* + 0x08)`, `prog_hash = *(thread + 0x2b8)` (fallback `*(m_pProgram + 0x10)`).
+//!      For non-allowlisted stock SP scripts, writes `*(u8*)(rcx + 0x10) = 3` (`m_VmState`, avoiding
+//!      both `1` = runnable and `2` = return-copy) and `*(u8*)(thread + 0x344) = 5` (`m_State = killed`)
+//!      and sets `regs.skip_call = 1` so `scrVMContext::vt[17]` cleanly restores TLS without running VM bytecode.
+//!    - Hooks `start_startup_script_call_site` (5-byte `E8` skippable call-site redirect) to skip
+//!      `CTheScripts::StartStartupScript()` completely in MP mode.
+//! 2. **Bounded Non-Blocking Boot State Machine (`SaveFreeBootMachine`):**
+//!    `WaitSession -> StreamWorld -> EnsureLocalPlayer -> DismissLoadingScreen -> FadeIn -> Ready`
+//!    - Writes 16-byte aligned `g_DefaultSpawnPos` early when available.
+//!    - Waits for `g_session_started == 1` or `LOCAL_PLAYER != null`.
+//!    - Drives `CFocusEntityMgr::SetPosAndVel` + `CStreaming::RequestCollisionAtCoord([x,y,z,100.0], 2, true)`
+//!      + bounded `LoadAllRequestedObjects` / `HasCollisionLoadedAround(..., 50.0)` with a 5 s timeout.
+//!    - Ensures `LOCAL_PLAYER` exists (`CGame::CreatePlayer` or `CWorld::FindGroundZForCoord` +
+//!      `CPed::Teleport`), calls `CPhysical::UnfreezePhysics` + `CFocusEntityMgr::ClearFocus`.
+//!    - Dismisses native `CLoadingScreens` via `ShutdownLoadingScreen()`, falling back to forced
+//!      `Shutdown(1)` if `g_loading_screen_context != 0` persists after 2 ticks.
+//!    - Fades in **BOTH** camera fader layers: `camInterface::FadeIn(500)` (layer 0) AND
+//!      `camInterface::FadeInEx(500, &0xff000000, 2, 0)` (layer 2), and clears stuck pause flags.
+//!
+//! Zero hardcoded RVAs: every symbol is AOB-resolved via [`ResolvedSaveFreeBoot`].
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use americasm_hook::{CallSiteHook, HookRegs, ffi_guard};
+
+use crate::discovery::{
+    DiscoveredTitle, ResolvedSaveFreeBoot, is_readable_range, is_writable_range,
+};
+use crate::overlay_ui::DEFAULT_RP_PED_MODEL;
+use crate::runtime::untag_ptr;
+
+const MIN_USER_ADDR: usize = 0x1_0000;
+const MAX_USER_ADDR: usize = 0x0000_7fff_ffff_ffff;
+
+/// Default Leonida freeroam spawn coordinates (matches `americasm-spawnmanager` Harbor Plaza).
+pub const DEFAULT_SAVEFREE_SPAWN_POS: [f32; 3] = [-5361.0, 3481.0, 66.8];
+
+/// Maximum bounded time spent waiting for world collision streaming before proceeding.
+pub const STREAM_WORLD_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Minimum interval between bounded synchronous `LoadAllRequestedObjects()` pumps during `StreamWorld`.
+pub const STREAM_PUMP_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Number of `DismissLoadingScreen` ticks before escalating from graceful `ShutdownLoadingScreen()`
+/// to forced `CLoadingScreens::Shutdown(1)`.
+pub const LOADING_DISMISS_FORCE_TICKS: u32 = 2;
+
+/// Maximum ticks spent in `DismissLoadingScreen` before advancing to `FadeIn` unconditionally.
+pub const LOADING_DISMISS_MAX_TICKS: u32 = 10;
+
+/// Duration (ms) passed to both `camInterface::FadeIn` (layer 0) and `FadeInEx` (layer 2).
+pub const CAM_FADE_IN_DURATION_MS: u32 = 500;
+
+/// Opaque black ARGB color (`0xFF000000`) passed by pointer to `camInterface::FadeInEx`.
+pub const CAM_FADE_BLACK_ARGB: u32 = 0xFF00_0000;
+
+/// Loading screen transition fader layer index in `camInterface::ms_FadeLayers`.
+pub const CAM_FADE_LAYER_LOADING: u32 = 2;
+
+/// Streaming collision request radius (`100.0 m`).
+pub const STREAM_COLLISION_REQ_RADIUS: f32 = 100.0;
+
+/// Streaming collision readiness check radius (`50.0 m`).
+pub const STREAM_COLLISION_CHECK_RADIUS: f32 = 50.0;
+
+/// `CStreaming::RequestCollisionAtCoord` request type (`2 = switch/scene`).
+pub const STREAM_COLLISION_TYPE_SCENE: u32 = 2;
+
+// ---- Verified RAGE9 `scrVMContext` & `scrThread` (`GtaThread`) Struct Offsets ----
+
+/// `scrVMContext::m_pOwnerThread` (`scrThread*`, offset `+0x08`).
+pub const SCR_VM_CTX_OWNER_THREAD_OFF: usize = 0x08;
+
+/// `scrVMContext::m_VmState` (`u8`, offset `+0x10`).
+pub const SCR_VM_CTX_STATE_OFF: usize = 0x10;
+
+/// Value written to `scrVMContext::m_VmState` (`3`: skips `scrThread::Run` AND skips `m_VmState == 2` return-copy).
+pub const SCR_VM_STATE_SUPPRESSED: u8 = 3;
+
+/// `scrThread::m_pProgram` (`scrProgram*`, offset `+0x270`).
+pub const SCR_THREAD_PROGRAM_OFF: usize = 0x270;
+
+/// `scrProgram::m_ProgHash` (`u32`, offset `+0x10`).
+pub const SCR_PROGRAM_HASH_OFF: usize = 0x10;
+
+/// `scrThread::m_ProgHash` (cached `u32`, offset `+0x2b8`).
+pub const SCR_THREAD_PROG_HASH_OFF: usize = 0x2b8;
+
+/// `scrThread::m_State` (`u8`, offset `+0x344`).
+pub const SCR_THREAD_STATE_OFF: usize = 0x344;
+
+/// Value written to `scrThread::m_State` (`5`: terminated/killable; `GtaThread::Tick` skips and `CreateThread` recycles).
+pub const SCR_THREAD_STATE_KILLED: u8 = 5;
+
+/// Optional allowlist of script program hashes permitted to run under `JustNoScript`.
+/// Empty by default so zero stock SP/Prologue scripts ever execute in MP mode.
+pub const MP_SCRIPT_ALLOWLIST: &[u32] = &[];
+
+/// 16-byte aligned `Vec4` required by RAGE9 `vmovaps` calls (`SetPosAndVel`, `RequestCollisionAtCoord`,
+/// `HasCollisionLoadedAround`, `CGame::CreatePlayer`, `CPed::Teleport`, `g_DefaultSpawnPos`).
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AlignedVec4(pub [f32; 4]);
+
+const _: () = assert!(std::mem::align_of::<AlignedVec4>() == 16);
+const _: () = assert!(std::mem::size_of::<AlignedVec4>() == 16);
+
+static JUST_NO_SCRIPT_ACTIVE: AtomicBool = AtomicBool::new(false);
+static JUST_NO_SCRIPT_SUPPRESSED_COUNT: AtomicU64 = AtomicU64::new(0);
+static STARTUP_SCRIPT_SKIPPED_COUNT: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn is_plausible_user_ptr(addr: usize) -> bool {
+    (MIN_USER_ADDR..=MAX_USER_ADDR).contains(&addr)
+}
+
+#[inline]
+fn sanitize_f32(v: f32) -> f32 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
+/// Returns `true` if `prog_hash` is explicitly allowlisted to execute under MP `JustNoScript`.
+#[inline]
+pub fn is_allowlisted_script(prog_hash: u32) -> bool {
+    MP_SCRIPT_ALLOWLIST.contains(&prog_hash)
+}
+
+/// Total stock SP script executions suppressed by `JustNoScript` in this session.
+pub fn suppressed_script_count() -> u64 {
+    JUST_NO_SCRIPT_SUPPRESSED_COUNT.load(Ordering::Relaxed)
+}
+
+/// Total `CTheScripts::StartStartupScript` calls skipped by `JustNoScript` in this session.
+pub fn skipped_startup_script_count() -> u64 {
+    STARTUP_SCRIPT_SKIPPED_COUNT.load(Ordering::Relaxed)
+}
+
+/// Pure, memory-guarded core of the `scr_thread_run_call_site` `JustNoScript` handler.
+///
+/// Takes `vm_ctx` (`RCX = scrVMContext*`, NOT `scrThread*`!). Reads `thread = *(vm_ctx + 0x08)`
+/// and `prog_hash = *(thread + 0x2b8)` (falling back to `*(m_pProgram + 0x10)` if zero).
+/// If `enabled` is true and `prog_hash` is not allowlisted:
+/// - Writes `*(u8*)(vm_ctx + 0x10) = 3` (`SCR_VM_STATE_SUPPRESSED`)
+/// - Writes `*(u8*)(thread + 0x344) = 5` (`SCR_THREAD_STATE_KILLED`)
+/// - Returns `Some(prog_hash)` so the caller skips `scrThread::Run` cleanly.
+///
+/// Returns `None` when `enabled == false` (SP dormant), allowlisted, or pointers fail bounds checks.
+pub fn suppress_vm_context_if_blocked(vm_ctx: usize, enabled: bool) -> Option<u32> {
+    if !enabled || !is_plausible_user_ptr(vm_ctx) || !is_readable_range(vm_ctx, 0x18) {
+        return None;
+    }
+    // SAFETY: verified `[vm_ctx, vm_ctx + 0x18)` is committed & readable.
+    let thread = unsafe { ((vm_ctx + SCR_VM_CTX_OWNER_THREAD_OFF) as *const usize).read_unaligned() };
+    if !is_plausible_user_ptr(thread) || !is_readable_range(thread, SCR_THREAD_STATE_OFF + 4) {
+        return None;
+    }
+    // SAFETY: verified `[thread, thread + 0x348)` is committed & readable.
+    let mut prog_hash =
+        unsafe { ((thread + SCR_THREAD_PROG_HASH_OFF) as *const u32).read_unaligned() };
+    if prog_hash == 0 {
+        let prog_ptr =
+            unsafe { ((thread + SCR_THREAD_PROGRAM_OFF) as *const usize).read_unaligned() };
+        if is_plausible_user_ptr(prog_ptr) && is_readable_range(prog_ptr + SCR_PROGRAM_HASH_OFF, 4)
+        {
+            prog_hash =
+                unsafe { ((prog_ptr + SCR_PROGRAM_HASH_OFF) as *const u32).read_unaligned() };
+        }
+    }
+    if is_allowlisted_script(prog_hash) {
+        return None;
+    }
+
+    let vm_state_addr = vm_ctx + SCR_VM_CTX_STATE_OFF;
+    let thread_state_addr = thread + SCR_THREAD_STATE_OFF;
+    if is_writable_range(vm_state_addr, 1) {
+        // SAFETY: verified writable byte at `scrVMContext::m_VmState (+0x10)`.
+        unsafe { (vm_state_addr as *mut u8).write_unaligned(SCR_VM_STATE_SUPPRESSED) };
+    }
+    if is_writable_range(thread_state_addr, 1) {
+        // SAFETY: verified writable byte at `scrThread::m_State (+0x344)`.
+        unsafe { (thread_state_addr as *mut u8).write_unaligned(SCR_THREAD_STATE_KILLED) };
+    }
+    Some(prog_hash)
+}
+
+/// Active AOB-resolved `JustNoScript` hooks (MP-only; automatically unhooked & deactivated on `Drop`).
+pub struct JustNoScriptHooks {
+    _scr_thread_run_hook: Option<CallSiteHook>,
+    _start_startup_script_hook: Option<CallSiteHook>,
+    installed_count: usize,
+}
+
+impl JustNoScriptHooks {
+    /// Installs `scr_thread_run_call_site` and `start_startup_script_call_site` skippable call-site
+    /// hooks when `mp_enabled == true` (100% no-op in Singleplayer).
+    ///
+    /// # Safety
+    /// `title_base` and `sfb` must come from a verified mapped title module.
+    pub unsafe fn install(
+        title_base: usize,
+        sfb: &ResolvedSaveFreeBoot,
+        mp_enabled: bool,
+    ) -> Self {
+        if !mp_enabled {
+            JUST_NO_SCRIPT_ACTIVE.store(false, Ordering::Release);
+            return Self {
+                _scr_thread_run_hook: None,
+                _start_startup_script_hook: None,
+                installed_count: 0,
+            };
+        }
+        JUST_NO_SCRIPT_SUPPRESSED_COUNT.store(0, Ordering::Relaxed);
+        STARTUP_SCRIPT_SKIPPED_COUNT.store(0, Ordering::Relaxed);
+        JUST_NO_SCRIPT_ACTIVE.store(true, Ordering::Release);
+
+        let mut installed = 0usize;
+        let scr_thread_run_hook = sfb.scr_thread_run_call_site.and_then(|rva| {
+            let site = title_base.wrapping_add(rva);
+            match unsafe {
+                CallSiteHook::install_before_skippable(site, on_scr_thread_run_before, 0)
+            } {
+                Ok(h) => {
+                    installed += 1;
+                    Some(h)
+                }
+                Err(err) => {
+                    crate::diag_log::log(
+                        "just_no_script",
+                        &format!("[just_no_script] scr_thread_run_call_site hook failed: {err}"),
+                    );
+                    None
+                }
+            }
+        });
+
+        let start_startup_script_hook = sfb.start_startup_script_call_site.and_then(|rva| {
+            let site = title_base.wrapping_add(rva);
+            match unsafe {
+                CallSiteHook::install_before_skippable(site, on_start_startup_script_before, 0)
+            } {
+                Ok(h) => {
+                    installed += 1;
+                    Some(h)
+                }
+                Err(err) => {
+                    crate::diag_log::log(
+                        "just_no_script",
+                        &format!(
+                            "[just_no_script] start_startup_script_call_site hook failed: {err}"
+                        ),
+                    );
+                    None
+                }
+            }
+        });
+
+        crate::diag_log::log(
+            "just_no_script",
+            &format!(
+                "[just_no_script] hooks_installed={installed} scr_run={} startup_gate={}",
+                scr_thread_run_hook.is_some(),
+                start_startup_script_hook.is_some()
+            ),
+        );
+
+        Self {
+            _scr_thread_run_hook: scr_thread_run_hook,
+            _start_startup_script_hook: start_startup_script_hook,
+            installed_count: installed,
+        }
+    }
+
+    pub fn installed_count(&self) -> usize {
+        self.installed_count
+    }
+}
+
+impl Drop for JustNoScriptHooks {
+    fn drop(&mut self) {
+        deactivate_just_no_script();
+    }
+}
+
+/// Lock-free deactivation signal for `JustNoScript` hooks (called on detach / drop).
+pub fn deactivate_just_no_script() {
+    JUST_NO_SCRIPT_ACTIVE.store(false, Ordering::SeqCst);
+}
+
+extern "C" fn on_scr_thread_run_before(regs: *mut HookRegs, _user: usize) {
+    ffi_guard("asi::just_no_script_run", (), || {
+        if regs.is_null() || !JUST_NO_SCRIPT_ACTIVE.load(Ordering::Relaxed) {
+            return;
+        }
+        // SAFETY: `regs` is our valid 16-byte aligned `HookRegs` frame; `rcx = scrVMContext*`.
+        let r = unsafe { &mut *regs };
+        if let Some(prog_hash) = suppress_vm_context_if_blocked(r.rcx as usize, true) {
+            r.skip_call = 1;
+            let count = JUST_NO_SCRIPT_SUPPRESSED_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+            if count <= 8 || count.is_multiple_of(128) {
+                crate::diag_log::log(
+                    "just_no_script",
+                    &format!(
+                        "[just_no_script] suppressed prog_hash=0x{prog_hash:08x} total={count}"
+                    ),
+                );
+            }
+        }
+    });
+}
+
+extern "C" fn on_start_startup_script_before(regs: *mut HookRegs, _user: usize) {
+    ffi_guard("asi::just_no_script_startup", (), || {
+        if regs.is_null() || !JUST_NO_SCRIPT_ACTIVE.load(Ordering::Relaxed) {
+            return;
+        }
+        // SAFETY: `regs` is our valid 16-byte aligned `HookRegs` frame.
+        let r = unsafe { &mut *regs };
+        r.skip_call = 1;
+        let count = STARTUP_SCRIPT_SKIPPED_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+        crate::diag_log::log(
+            "just_no_script",
+            &format!("[just_no_script] skipped CTheScripts::StartStartupScript count={count}"),
+        );
+    });
+}
+
+// ---- Bounded Non-Blocking Save-Free Boot State Machine ----
+
+/// Sequential phases of the save-free native RAGE9 boot pipeline.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum BootPhase {
+    WaitSession,
+    StreamWorld,
+    EnsureLocalPlayer,
+    DismissLoadingScreen,
+    FadeIn,
+    Ready,
+}
+
+impl BootPhase {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::WaitSession => "WaitSession",
+            Self::StreamWorld => "StreamWorld",
+            Self::EnsureLocalPlayer => "EnsureLocalPlayer",
+            Self::DismissLoadingScreen => "DismissLoadingScreen",
+            Self::FadeIn => "FadeIn",
+            Self::Ready => "Ready",
+        }
+    }
+}
+
+/// Engine operations abstraction for [`SaveFreeBootMachine`], enabling deterministic unit tests
+/// of every state transition, timeout, loading-screen fallback, and dual-layer fade-in.
+pub trait BootEngineOps {
+    fn write_default_spawn_pos(&mut self, pos: [f32; 3]) -> bool;
+    fn is_session_started(&self) -> bool;
+    fn read_local_player(&self) -> usize;
+    fn set_focus_pos_and_vel(&mut self, pos: [f32; 3], vel: [f32; 3]) -> bool;
+    fn request_collision_at_coord(&mut self, pos: [f32; 3], radius: f32, req_type: u32, immediate: bool) -> bool;
+    fn load_all_requested_objects(&mut self) -> bool;
+    fn has_collision_loaded_around(&self, pos: [f32; 3], radius: f32) -> Option<bool>;
+    fn create_local_player(&mut self, pos: [f32; 3], model_hash: u64) -> usize;
+    fn find_ground_z(&self, x: f32, y: f32) -> Option<f32>;
+    fn teleport_ped(&mut self, ped: usize, pos: [f32; 3]) -> bool;
+    fn unfreeze_physics(&mut self, ped: usize) -> bool;
+    fn clear_focus(&mut self) -> bool;
+    fn loading_screen_context(&self) -> u32;
+    fn loading_screen_shutdown_native(&mut self) -> bool;
+    fn loading_screen_shutdown_force(&mut self, mode: u32) -> bool;
+    fn cam_fade_in_layer0(&mut self, duration_ms: u32) -> bool;
+    fn cam_fade_in_layer2(&mut self, duration_ms: u32, argb_color: u32) -> bool;
+    fn clear_stuck_pause_flags(&mut self) -> u32;
+}
+
+/// Bounded, non-blocking save-free native boot state machine.
+pub struct SaveFreeBootMachine {
+    phase: BootPhase,
+    spawn_pos: [f32; 3],
+    ped_model: u64,
+    started_at: Instant,
+    phase_entered_at: Instant,
+    default_spawn_written: bool,
+    stream_focus_requested: bool,
+    last_stream_pump_at: Option<Instant>,
+    dismiss_ticks: u32,
+    dismiss_forced: bool,
+}
+
+impl SaveFreeBootMachine {
+    pub fn new(spawn_pos: [f32; 3], ped_model: u64, now: Instant) -> Self {
+        let model = if ped_model == 0 {
+            DEFAULT_RP_PED_MODEL
+        } else {
+            ped_model
+        };
+        Self {
+            phase: BootPhase::WaitSession,
+            spawn_pos: [
+                sanitize_f32(spawn_pos[0]),
+                sanitize_f32(spawn_pos[1]),
+                sanitize_f32(spawn_pos[2]),
+            ],
+            ped_model: model,
+            started_at: now,
+            phase_entered_at: now,
+            default_spawn_written: false,
+            stream_focus_requested: false,
+            last_stream_pump_at: None,
+            dismiss_ticks: 0,
+            dismiss_forced: false,
+        }
+    }
+
+    pub fn phase(&self) -> BootPhase {
+        self.phase
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.phase == BootPhase::Ready
+    }
+
+    pub fn spawn_pos(&self) -> [f32; 3] {
+        self.spawn_pos
+    }
+
+    /// Updates target spawn coordinates if the machine has not yet spawned/teleported the player.
+    pub fn set_spawn_pos(&mut self, pos: [f32; 3]) {
+        if matches!(self.phase, BootPhase::WaitSession | BootPhase::StreamWorld) {
+            self.spawn_pos = [
+                sanitize_f32(pos[0]),
+                sanitize_f32(pos[1]),
+                sanitize_f32(pos[2]),
+            ];
+            self.default_spawn_written = false;
+        }
+    }
+
+    fn transition(&mut self, next: BootPhase, now: Instant, detail: &str) {
+        let prev = self.phase;
+        self.phase = next;
+        self.phase_entered_at = now;
+        crate::diag_log::log(
+            "savefree_boot",
+            &format!(
+                "[savefree_boot] {} -> {} ({detail})",
+                prev.as_str(),
+                next.as_str()
+            ),
+        );
+    }
+
+    /// Advances the save-free boot state machine by at most one non-blocking step on the main
+    /// script tick thread. Returns the current [`BootPhase`] after stepping.
+    pub fn step<O: BootEngineOps>(&mut self, ops: &mut O, now: Instant) -> BootPhase {
+        match self.phase {
+            BootPhase::WaitSession => {
+                if !self.default_spawn_written {
+                    self.default_spawn_written = ops.write_default_spawn_pos(self.spawn_pos);
+                    if self.default_spawn_written {
+                        crate::diag_log::log(
+                            "savefree_boot",
+                            &format!(
+                                "[savefree_boot] wrote g_DefaultSpawnPos=[{:.1},{:.1},{:.1}]",
+                                self.spawn_pos[0], self.spawn_pos[1], self.spawn_pos[2]
+                            ),
+                        );
+                    }
+                }
+                let session_started = ops.is_session_started();
+                let local_ped = ops.read_local_player();
+                if session_started || local_ped != 0 {
+                    self.stream_focus_requested = false;
+                    self.last_stream_pump_at = None;
+                    self.transition(
+                        BootPhase::StreamWorld,
+                        now,
+                        &format!("session_started={session_started} local_ped=0x{local_ped:x}"),
+                    );
+                }
+            }
+            BootPhase::StreamWorld => {
+                if !self.stream_focus_requested {
+                    self.stream_focus_requested = true;
+                    let _ = ops.set_focus_pos_and_vel(self.spawn_pos, [0.0; 3]);
+                    let _ = ops.request_collision_at_coord(
+                        self.spawn_pos,
+                        STREAM_COLLISION_REQ_RADIUS,
+                        STREAM_COLLISION_TYPE_SCENE,
+                        true,
+                    );
+                }
+                let pump_due = self
+                    .last_stream_pump_at
+                    .is_none_or(|t| now.saturating_duration_since(t) >= STREAM_PUMP_INTERVAL);
+                if pump_due {
+                    self.last_stream_pump_at = Some(now);
+                    let _ = ops.load_all_requested_objects();
+                }
+
+                let elapsed = now.saturating_duration_since(self.phase_entered_at);
+                let col_status =
+                    ops.has_collision_loaded_around(self.spawn_pos, STREAM_COLLISION_CHECK_RADIUS);
+                let timed_out = elapsed >= STREAM_WORLD_TIMEOUT;
+                let done = match col_status {
+                    Some(true) => true,
+                    Some(false) => timed_out,
+                    // If collision query AOB is absent, advance cleanly after a single pump.
+                    None => true,
+                };
+                if done {
+                    self.transition(
+                        BootPhase::EnsureLocalPlayer,
+                        now,
+                        &format!(
+                            "collision_loaded={col_status:?} timed_out={timed_out} elapsed_ms={}",
+                            elapsed.as_millis()
+                        ),
+                    );
+                }
+            }
+            BootPhase::EnsureLocalPlayer => {
+                let mut local_ped = ops.read_local_player();
+                let created = if local_ped == 0 {
+                    local_ped = ops.create_local_player(self.spawn_pos, self.ped_model);
+                    true
+                } else {
+                    let resolved_z = ops
+                        .find_ground_z(self.spawn_pos[0], self.spawn_pos[1])
+                        .filter(|z| z.is_finite() && *z > -200.0 && *z < 2000.0)
+                        .map_or(self.spawn_pos[2], |gz| gz + 0.25);
+                    let _ = ops.teleport_ped(
+                        local_ped,
+                        [self.spawn_pos[0], self.spawn_pos[1], resolved_z],
+                    );
+                    false
+                };
+                let unfrozen = if local_ped != 0 {
+                    ops.unfreeze_physics(local_ped)
+                } else {
+                    false
+                };
+                let cleared_focus = ops.clear_focus();
+                self.dismiss_ticks = 0;
+                self.dismiss_forced = false;
+                self.transition(
+                    BootPhase::DismissLoadingScreen,
+                    now,
+                    &format!(
+                        "local_ped=0x{local_ped:x} created={created} unfrozen={unfrozen} cleared_focus={cleared_focus}"
+                    ),
+                );
+            }
+            BootPhase::DismissLoadingScreen => {
+                let ctx = ops.loading_screen_context();
+                if ctx == 0 {
+                    crate::diag_log::log(
+                        "loading_screen_dismissed",
+                        &format!(
+                            "[loading_screen_dismissed] ctx=0 ticks={} forced={}",
+                            self.dismiss_ticks, self.dismiss_forced
+                        ),
+                    );
+                    self.transition(BootPhase::FadeIn, now, "loading_screen_inactive");
+                } else {
+                    if self.dismiss_ticks == 0 {
+                        let _ = ops.loading_screen_shutdown_native();
+                    } else if self.dismiss_ticks >= LOADING_DISMISS_FORCE_TICKS
+                        && !self.dismiss_forced
+                    {
+                        self.dismiss_forced = true;
+                        let _ = ops.loading_screen_shutdown_force(1);
+                        crate::diag_log::log(
+                            "loading_screen_dismissed",
+                            &format!(
+                                "[loading_screen_dismissed] ctx={ctx} forced=true ticks={}",
+                                self.dismiss_ticks
+                            ),
+                        );
+                    }
+                    self.dismiss_ticks = self.dismiss_ticks.saturating_add(1);
+                    let post_ctx = ops.loading_screen_context();
+                    if post_ctx == 0 || self.dismiss_ticks >= LOADING_DISMISS_MAX_TICKS {
+                        crate::diag_log::log(
+                            "loading_screen_dismissed",
+                            &format!(
+                                "[loading_screen_dismissed] post_ctx={post_ctx} ticks={} forced={}",
+                                self.dismiss_ticks, self.dismiss_forced
+                            ),
+                        );
+                        self.transition(
+                            BootPhase::FadeIn,
+                            now,
+                            &format!(
+                                "post_ctx={post_ctx} ticks={} forced={}",
+                                self.dismiss_ticks, self.dismiss_forced
+                            ),
+                        );
+                    }
+                }
+            }
+            BootPhase::FadeIn => {
+                let l0 = ops.cam_fade_in_layer0(CAM_FADE_IN_DURATION_MS);
+                let l2 = ops.cam_fade_in_layer2(CAM_FADE_IN_DURATION_MS, CAM_FADE_BLACK_ARGB);
+                let cleared_pause = ops.clear_stuck_pause_flags();
+                crate::diag_log::log(
+                    "cam_fade_in",
+                    &format!(
+                        "[cam_fade_in] layer0_ok={l0} layer2_ok={l2} duration_ms={CAM_FADE_IN_DURATION_MS} cleared_pause_flags={cleared_pause}"
+                    ),
+                );
+                let total_ms = now.saturating_duration_since(self.started_at).as_millis();
+                self.transition(
+                    BootPhase::Ready,
+                    now,
+                    &format!("total_ms={total_ms} cleared_pause={cleared_pause}"),
+                );
+            }
+            BootPhase::Ready => {}
+        }
+        self.phase
+    }
+}
+
+/// Live AOB-resolved RAGE9 engine implementation of [`BootEngineOps`].
+pub struct EngineBootOps<'a> {
+    title: &'a DiscoveredTitle,
+}
+
+impl<'a> EngineBootOps<'a> {
+    pub fn new(title: &'a DiscoveredTitle) -> Self {
+        Self { title }
+    }
+}
+
+impl BootEngineOps for EngineBootOps<'_> {
+    fn write_default_spawn_pos(&mut self, pos: [f32; 3]) -> bool {
+        let Some(rva) = self.title.save_free_boot.g_default_spawn_pos else {
+            return false;
+        };
+        let addr = self.title.base.wrapping_add(rva);
+        if !is_plausible_user_ptr(addr) || !is_writable_range(addr, 16) {
+            return false;
+        }
+        let v = AlignedVec4([
+            sanitize_f32(pos[0]),
+            sanitize_f32(pos[1]),
+            sanitize_f32(pos[2]),
+            0.0,
+        ]);
+        // SAFETY: verified writable 16-byte `Vec4` global at AOB-resolved `g_DefaultSpawnPos`.
+        unsafe { std::ptr::write_unaligned(addr as *mut [f32; 4], v.0) };
+        true
+    }
+
+    fn is_session_started(&self) -> bool {
+        let Some(rva) = self.title.save_free_boot.g_session_started else {
+            return false;
+        };
+        let addr = self.title.base.wrapping_add(rva);
+        if !is_plausible_user_ptr(addr) || !is_readable_range(addr, 1) {
+            return false;
+        }
+        // SAFETY: verified readable `u8` global at AOB-resolved `g_bSessionStarted`.
+        unsafe { (addr as *const u8).read_unaligned() == 1 }
+    }
+
+    fn read_local_player(&self) -> usize {
+        let addr = self.title.base.wrapping_add(self.title.resolved.local_player);
+        if !is_plausible_user_ptr(addr) || !is_readable_range(addr, 8) {
+            return 0;
+        }
+        // SAFETY: verified readable `u64` global at AOB-resolved `LOCAL_PLAYER`.
+        let raw = unsafe { (addr as *const u64).read_unaligned() };
+        let ped = untag_ptr(raw);
+        if is_plausible_user_ptr(ped) { ped } else { 0 }
+    }
+
+    fn set_focus_pos_and_vel(&mut self, pos: [f32; 3], vel: [f32; 3]) -> bool {
+        let Some(rva) = self.title.save_free_boot.focus_entity_mgr_set_pos_and_vel else {
+            return false;
+        };
+        type SetPosVelFn = unsafe extern "C" fn(*const AlignedVec4, *const AlignedVec4);
+        let f: SetPosVelFn = unsafe { std::mem::transmute(self.title.base.wrapping_add(rva)) };
+        let p = AlignedVec4([pos[0], pos[1], pos[2], 0.0]);
+        let v = AlignedVec4([vel[0], vel[1], vel[2], 0.0]);
+        // SAFETY: 16-byte aligned `AlignedVec4` pointers satisfy RAGE9 `vmovaps` requirement.
+        unsafe { f(&p, &v) };
+        true
+    }
+
+    fn request_collision_at_coord(
+        &mut self,
+        pos: [f32; 3],
+        radius: f32,
+        req_type: u32,
+        immediate: bool,
+    ) -> bool {
+        let Some(rva) = self
+            .title
+            .save_free_boot
+            .streaming_request_collision_at_coord
+        else {
+            return false;
+        };
+        type ReqColFn = unsafe extern "C" fn(*const AlignedVec4, u32, u8);
+        let f: ReqColFn = unsafe { std::mem::transmute(self.title.base.wrapping_add(rva)) };
+        let v = AlignedVec4([pos[0], pos[1], pos[2], sanitize_f32(radius)]);
+        // SAFETY: 16-byte aligned `AlignedVec4` satisfies `vmovaps` requirement on main thread.
+        unsafe { f(&v, req_type, u8::from(immediate)) };
+        true
+    }
+
+    fn load_all_requested_objects(&mut self) -> bool {
+        let Some(rva) = self.title.save_free_boot.streaming_load_all_requested else {
+            return false;
+        };
+        type LoadAllFn = unsafe extern "C" fn();
+        let f: LoadAllFn = unsafe { std::mem::transmute(self.title.base.wrapping_add(rva)) };
+        // SAFETY: called on main script tick thread at bounded intervals.
+        unsafe { f() };
+        true
+    }
+
+    fn has_collision_loaded_around(&self, pos: [f32; 3], radius: f32) -> Option<bool> {
+        let rva = self
+            .title
+            .save_free_boot
+            .streaming_has_collision_loaded_around?;
+        type HasColFn = unsafe extern "C" fn(*const AlignedVec4, *const f32) -> u8;
+        let f: HasColFn = unsafe { std::mem::transmute(self.title.base.wrapping_add(rva)) };
+        let v = AlignedVec4([pos[0], pos[1], pos[2], 0.0]);
+        let r = sanitize_f32(radius);
+        // SAFETY: 16-byte aligned `AlignedVec4` + valid `f32` pointer on main thread.
+        Some(unsafe { f(&v, &r) != 0 })
+    }
+
+    fn create_local_player(&mut self, pos: [f32; 3], model_hash: u64) -> usize {
+        type CreatePlayerFn = unsafe extern "C" fn(*const AlignedVec4, u64) -> u64;
+        let f: CreatePlayerFn = unsafe {
+            std::mem::transmute(self.title.base.wrapping_add(self.title.resolved.create_player))
+        };
+        let v = AlignedVec4([pos[0], pos[1], pos[2], 0.0]);
+        // SAFETY: main script tick thread with 16-byte aligned `AlignedVec4`.
+        let _ = unsafe { f(&v, model_hash) };
+        self.read_local_player()
+    }
+
+    fn find_ground_z(&self, x: f32, y: f32) -> Option<f32> {
+        let rva = self.title.save_free_boot.world_find_ground_z?;
+        type FindGroundZFn = unsafe extern "C" fn(f32, f32) -> f32;
+        let f: FindGroundZFn = unsafe { std::mem::transmute(self.title.base.wrapping_add(rva)) };
+        // SAFETY: main script tick thread with sanitized float coordinates.
+        let z = unsafe { f(sanitize_f32(x), sanitize_f32(y)) };
+        z.is_finite().then_some(z)
+    }
+
+    fn teleport_ped(&mut self, ped: usize, pos: [f32; 3]) -> bool {
+        if !is_plausible_user_ptr(ped) {
+            return false;
+        }
+        type TeleportFn = unsafe extern "C" fn(*mut u8, *const AlignedVec4);
+        let f: TeleportFn = unsafe {
+            std::mem::transmute(self.title.base.wrapping_add(self.title.resolved.ped_teleport))
+        };
+        let v = AlignedVec4([pos[0], pos[1], pos[2], 0.0]);
+        // SAFETY: verified live `LOCAL_PLAYER` pointer and 16-byte aligned `AlignedVec4`.
+        unsafe { f(ped as *mut u8, &v) };
+        true
+    }
+
+    fn unfreeze_physics(&mut self, ped: usize) -> bool {
+        let Some(rva) = self.title.save_free_boot.physical_unfreeze_physics else {
+            return false;
+        };
+        if !is_plausible_user_ptr(ped) {
+            return false;
+        }
+        type UnfreezeFn = unsafe extern "C" fn(*mut u8) -> u8;
+        let f: UnfreezeFn = unsafe { std::mem::transmute(self.title.base.wrapping_add(rva)) };
+        // SAFETY: verified live `CPhysical*` (`LOCAL_PLAYER`) on main thread.
+        unsafe { f(ped as *mut u8) != 0 }
+    }
+
+    fn clear_focus(&mut self) -> bool {
+        let Some(rva) = self.title.save_free_boot.focus_entity_mgr_clear_focus else {
+            return false;
+        };
+        type ClearFocusFn = unsafe extern "C" fn();
+        let f: ClearFocusFn = unsafe { std::mem::transmute(self.title.base.wrapping_add(rva)) };
+        // SAFETY: main script tick thread.
+        unsafe { f() };
+        true
+    }
+
+    fn loading_screen_context(&self) -> u32 {
+        let Some(rva) = self.title.save_free_boot.g_loading_screen_context else {
+            return 0;
+        };
+        let addr = self.title.base.wrapping_add(rva);
+        if !is_plausible_user_ptr(addr) || !is_readable_range(addr, 4) {
+            return 0;
+        }
+        // SAFETY: verified readable `u32` global at AOB-resolved `g_LoadingScreenContext`.
+        unsafe { (addr as *const u32).read_unaligned() }
+    }
+
+    fn loading_screen_shutdown_native(&mut self) -> bool {
+        let Some(rva) = self.title.save_free_boot.loading_screen_shutdown_native else {
+            return false;
+        };
+        type ShutdownNativeFn = unsafe extern "C" fn();
+        let f: ShutdownNativeFn = unsafe { std::mem::transmute(self.title.base.wrapping_add(rva)) };
+        // SAFETY: main script tick thread.
+        unsafe { f() };
+        true
+    }
+
+    fn loading_screen_shutdown_force(&mut self, mode: u32) -> bool {
+        let Some(rva) = self.title.save_free_boot.loading_screen_shutdown else {
+            return false;
+        };
+        type ShutdownFn = unsafe extern "C" fn(u32);
+        let f: ShutdownFn = unsafe { std::mem::transmute(self.title.base.wrapping_add(rva)) };
+        // SAFETY: main script tick thread; safe no-op if `g_LoadingScreenContext == 0`.
+        unsafe { f(mode) };
+        true
+    }
+
+    fn cam_fade_in_layer0(&mut self, duration_ms: u32) -> bool {
+        let Some(rva) = self.title.save_free_boot.cam_fade_in else {
+            return false;
+        };
+        type FadeInFn = unsafe extern "C" fn(u32);
+        let f: FadeInFn = unsafe { std::mem::transmute(self.title.base.wrapping_add(rva)) };
+        // SAFETY: main script tick thread (`camInterface::FadeIn`, layer 0).
+        unsafe { f(duration_ms) };
+        true
+    }
+
+    fn cam_fade_in_layer2(&mut self, duration_ms: u32, argb_color: u32) -> bool {
+        let Some(rva) = self.title.save_free_boot.cam_fade_in_ex else {
+            return false;
+        };
+        type FadeInExFn = unsafe extern "C" fn(u32, *const u32, u32, u32);
+        let f: FadeInExFn = unsafe { std::mem::transmute(self.title.base.wrapping_add(rva)) };
+        // SAFETY: main script tick thread (`camInterface::FadeInEx`, layer 2 loading transition).
+        unsafe { f(duration_ms, &argb_color, CAM_FADE_LAYER_LOADING, 0) };
+        true
+    }
+
+    fn clear_stuck_pause_flags(&mut self) -> u32 {
+        let ext = &self.title.extended_sync;
+        let mut cleared = 0u32;
+        for opt_rva in [ext.user_pause, ext.menu_pause, ext.sys_pause] {
+            let Some(rva) = opt_rva else {
+                continue;
+            };
+            let addr = self.title.base.wrapping_add(rva);
+            if is_plausible_user_ptr(addr)
+                && is_readable_range(addr, 1)
+                && is_writable_range(addr, 1)
+            {
+                // SAFETY: verified readable & writable byte at AOB-resolved pause flag global.
+                unsafe {
+                    if (addr as *const u8).read_unaligned() != 0 {
+                        (addr as *mut u8).write_unaligned(0);
+                        cleared += 1;
+                    }
+                }
+            }
+        }
+        cleared
+    }
+}

@@ -456,3 +456,56 @@ fn sec28_entry_detour_and_patch_code_reject_null_or_unreadable_addresses() {
         Err(americasm_hook::HookError::UnreadableCode { addr: 0, len: 2 })
     ));
 }
+
+#[test]
+fn skippable_call_site_hook_runs_or_skips_callee_cleanly() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    static CALLEE_RUNS: AtomicUsize = AtomicUsize::new(0);
+    static SHOULD_SKIP: AtomicBool = AtomicBool::new(false);
+
+    extern "C" fn target_callee(a: u64, b: u64) -> u64 {
+        CALLEE_RUNS.fetch_add(1, Ordering::Relaxed);
+        a.wrapping_add(b)
+    }
+
+    extern "C" fn skippable_cb(regs: *mut HookRegs, _user: usize) {
+        let r = unsafe { &mut *regs };
+        if SHOULD_SKIP.load(Ordering::Relaxed) {
+            r.rax = 0xBEEF;
+            r.skip_call = 1;
+        }
+    }
+
+    let callee_addr = target_callee as *const () as usize;
+    let mut wrapper_code = vec![0x48, 0x83, 0xEC, 0x28]; // sub rsp, 0x28
+    wrapper_code.extend_from_slice(&[0xE8, 0, 0, 0, 0]); // call rel32
+    wrapper_code.extend_from_slice(&[0x48, 0x83, 0xC4, 0x28, 0xC3]); // add rsp, 0x28; ret
+    let wrapper_mem = TrampolineMem::allocate_and_seal(callee_addr, &wrapper_code).unwrap();
+    let call_site = wrapper_mem.addr() + 4;
+    let disp = rel32(call_site + 5, callee_addr).unwrap();
+    let mut e8 = [0u8; 5];
+    e8[0] = 0xE8;
+    e8[1..5].copy_from_slice(&disp.to_le_bytes());
+    unsafe { americasm_hook::patch_code(call_site, &e8).unwrap() };
+
+    let call_fn: extern "C" fn(u64, u64) -> u64 =
+        unsafe { std::mem::transmute(wrapper_mem.addr()) };
+
+    let hook = unsafe { CallSiteHook::install_before_skippable(call_site, skippable_cb, 0).unwrap() };
+
+    // 1. `skip_call == 0` -> original callee runs with intact args.
+    SHOULD_SKIP.store(false, Ordering::Relaxed);
+    CALLEE_RUNS.store(0, Ordering::Relaxed);
+    assert_eq!(call_fn(17, 25), 42);
+    assert_eq!(CALLEE_RUNS.load(Ordering::Relaxed), 1);
+
+    // 2. `skip_call == 1` -> original callee is skipped and callback's `rax` is returned cleanly.
+    SHOULD_SKIP.store(true, Ordering::Relaxed);
+    assert_eq!(call_fn(17, 25), 0xBEEF);
+    assert_eq!(CALLEE_RUNS.load(Ordering::Relaxed), 1);
+
+    drop(hook);
+    assert_eq!(call_fn(10, 20), 30);
+    assert_eq!(CALLEE_RUNS.load(Ordering::Relaxed), 2);
+}

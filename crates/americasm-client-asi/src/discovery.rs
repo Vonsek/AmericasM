@@ -225,6 +225,17 @@ pub struct ResolvedExtendedSync {
     pub g_user_mgr: Option<usize>,
     pub fn_get_default_pad_index: Option<usize>,
     pub g_skip_to_iis: Option<usize>,
+    // Native RAGE9 ped locomotion tasks & motion-data heading control (all AOB-resolved).
+    pub ped_comp_motion_data: Option<usize>,
+    pub task_operator_new: Option<usize>,
+    pub event_operator_new: Option<usize>,
+    pub event_give_ped_task_ctor: Option<usize>,
+    pub ped_intel_add_event: Option<usize>,
+    pub task_goto_point_ctor: Option<usize>,
+    pub task_control_movement_ctor: Option<usize>,
+    pub task_achieve_heading_ctor: Option<usize>,
+    pub build_heading_packet: Option<usize>,
+    pub motion_set_desired_heading: Option<usize>,
 }
 
 impl ResolvedExtendedSync {
@@ -234,13 +245,21 @@ impl ResolvedExtendedSync {
         Self {
             ped_comp_config_flags: get(&["ped_comp_config_flags", "GetPedConfigFlags"]),
             ped_comp_event_group: get(&["ped_comp_event_group", "GetPedEventGroup"]),
-            ped_comp_intelligence: get(&["ped_comp_intelligence", "GetPedIntelligence"]),
+            ped_comp_intelligence: get(&[
+                "ped_comp_intelligence",
+                "ped_comp_intelligence_get",
+                "GetPedIntelligence",
+            ]),
             set_blocking_non_temp_events: get(&[
                 "ped_set_blocking_non_temp_events",
                 "SetBlockingOfNonTemporaryEvents",
             ]),
             flush_all_events: get(&["ped_flush_all_events", "FlushAllEvents"]),
-            clear_task_at_priority: get(&["task_tree_clear_at_priority", "ClearTaskAtPriority"]),
+            clear_task_at_priority: get(&[
+                "task_tree_clear_at_priority",
+                "task_tree_clear_priority",
+                "ClearTaskAtPriority",
+            ]),
             vtable_task_tree_ped: get(&["vtable_task_tree_ped", "vtable_CTaskTreePed"]),
             map_fow_hide: get(&["map_fow_hide", "g_MapFogOfWar_Hide"]),
             map_fow_hide_render: get(&["map_fow_hide_render", "g_MapFogOfWar_HideRender"]),
@@ -268,6 +287,16 @@ impl ResolvedExtendedSync {
             g_user_mgr: get(&["g_user_mgr"]),
             fn_get_default_pad_index: get(&["fn_get_default_pad_index"]),
             g_skip_to_iis: get(&["g_skip_to_iis"]),
+            ped_comp_motion_data: get(&["ped_comp_motion_data", "GetPedMotionData"]),
+            task_operator_new: get(&["task_operator_new"]),
+            event_operator_new: get(&["event_operator_new"]),
+            event_give_ped_task_ctor: get(&["event_give_ped_task_ctor"]),
+            ped_intel_add_event: get(&["ped_intel_add_event"]),
+            task_goto_point_ctor: get(&["task_goto_point_ctor"]),
+            task_control_movement_ctor: get(&["task_control_movement_ctor"]),
+            task_achieve_heading_ctor: get(&["task_achieve_heading_ctor"]),
+            build_heading_packet: get(&["build_heading_packet"]),
+            motion_set_desired_heading: get(&["motion_set_desired_heading"]),
         }
     }
 
@@ -609,6 +638,233 @@ impl ResolvedWorld3dSync {
     }
 }
 
+/// Optional V2 Save-Free Native RAGE9 Boot RVAs resolved dynamically from
+/// `americasm-signatures.toml` (`JustNoScript`, `CLoadingScreens`, multi-layer `camInterface`,
+/// `CFocusEntityMgr` / `CStreaming` / `CPhysical`, and session init globals).
+///
+/// Every field is `Option<usize>` (zero hardcoded RVAs) so standalone `americasm.asi` degrades
+/// gracefully on any alternate build where a signature is absent.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct ResolvedSaveFreeBoot {
+    // Target 1: Stock Script Suppression (`JustNoScript`).
+    pub scr_thread_run_call_site: Option<usize>,
+    pub scr_thread_run: Option<usize>,
+    pub scr_vm_context_run_vt17: Option<usize>,
+    pub gta_thread_tick: Option<usize>,
+    pub start_startup_script_call_site: Option<usize>,
+    pub start_startup_script: Option<usize>,
+    pub script_alloc_thread: Option<usize>,
+    pub script_manager_update_all_threads: Option<usize>,
+    pub g_startup_script_hash: Option<usize>,
+    // Target 2: Loading Screen Shutdown (`CLoadingScreens`).
+    pub loading_screen_shutdown_native: Option<usize>,
+    pub loading_screen_shutdown: Option<usize>,
+    pub loading_screen_update_shutdown: Option<usize>,
+    pub loading_screen_is_shutdown_elapsed: Option<usize>,
+    pub g_loading_screens: Option<usize>,
+    pub g_loading_screen_context: Option<usize>,
+    pub g_loading_screen_shutdown_req: Option<usize>,
+    // Target 3: Multi-Layer Camera Screen Fade (`camInterface`).
+    pub cam_fade_in: Option<usize>,
+    pub cam_fade_in_ex: Option<usize>,
+    pub cam_fade_out: Option<usize>,
+    pub cam_fade_out_ex: Option<usize>,
+    pub cam_set_fade: Option<usize>,
+    pub cam_is_faded_out: Option<usize>,
+    pub cam_is_faded_in: Option<usize>,
+    pub cam_is_fading_out: Option<usize>,
+    pub cam_is_fading_in: Option<usize>,
+    pub g_cam_fade_flags: Option<usize>,
+    // Target 4: World Scene Streaming, Focus Override, Collision & Entity Freeze.
+    pub streaming_load_all_requested: Option<usize>,
+    pub streaming_load_all_requested_flags: Option<usize>,
+    pub streaming_load_all_requested_priority: Option<usize>,
+    pub focus_entity_mgr_set_pos_and_vel: Option<usize>,
+    pub focus_entity_mgr_set_entity: Option<usize>,
+    pub focus_entity_mgr_clear_focus: Option<usize>,
+    pub focus_entity_mgr_get_pos: Option<usize>,
+    pub streaming_request_collision_at_coord: Option<usize>,
+    pub streaming_has_collision_loaded_around: Option<usize>,
+    pub world_find_ground_z: Option<usize>,
+    pub physical_freeze_physics: Option<usize>,
+    pub physical_unfreeze_physics: Option<usize>,
+    pub g_focus_state: Option<usize>,
+    // Target 5: Session Init & Boot Observability.
+    pub game_init_session: Option<usize>,
+    pub g_default_spawn_pos: Option<usize>,
+    pub g_session_started: Option<usize>,
+    pub g_game_mode_manager: Option<usize>,
+}
+
+impl ResolvedSaveFreeBoot {
+    /// Populates Save-Free Boot RVAs from a resolved `americasm-signatures.toml` symbol map.
+    pub fn from_symbol_map(map: &HashMap<String, usize>) -> Self {
+        let get = |name: &str| map.get(name).copied();
+        Self {
+            scr_thread_run_call_site: get("scr_thread_run_call_site"),
+            scr_thread_run: get("scr_thread_run"),
+            scr_vm_context_run_vt17: get("scr_vm_context_run_vt17"),
+            gta_thread_tick: get("gta_thread_tick"),
+            start_startup_script_call_site: get("start_startup_script_call_site"),
+            start_startup_script: get("start_startup_script"),
+            script_alloc_thread: get("script_alloc_thread"),
+            script_manager_update_all_threads: get("script_manager_update_all_threads"),
+            g_startup_script_hash: get("g_startup_script_hash"),
+            loading_screen_shutdown_native: get("loading_screen_shutdown_native"),
+            loading_screen_shutdown: get("loading_screen_shutdown"),
+            loading_screen_update_shutdown: get("loading_screen_update_shutdown"),
+            loading_screen_is_shutdown_elapsed: get("loading_screen_is_shutdown_elapsed"),
+            g_loading_screens: get("g_loading_screens"),
+            g_loading_screen_context: get("g_loading_screen_context"),
+            g_loading_screen_shutdown_req: get("g_loading_screen_shutdown_req"),
+            cam_fade_in: get("cam_fade_in"),
+            cam_fade_in_ex: get("cam_fade_in_ex"),
+            cam_fade_out: get("cam_fade_out"),
+            cam_fade_out_ex: get("cam_fade_out_ex"),
+            cam_set_fade: get("cam_set_fade"),
+            cam_is_faded_out: get("cam_is_faded_out"),
+            cam_is_faded_in: get("cam_is_faded_in"),
+            cam_is_fading_out: get("cam_is_fading_out"),
+            cam_is_fading_in: get("cam_is_fading_in"),
+            g_cam_fade_flags: get("g_cam_fade_flags"),
+            streaming_load_all_requested: get("streaming_load_all_requested"),
+            streaming_load_all_requested_flags: get("streaming_load_all_requested_flags"),
+            streaming_load_all_requested_priority: get("streaming_load_all_requested_priority"),
+            focus_entity_mgr_set_pos_and_vel: get("focus_entity_mgr_set_pos_and_vel"),
+            focus_entity_mgr_set_entity: get("focus_entity_mgr_set_entity"),
+            focus_entity_mgr_clear_focus: get("focus_entity_mgr_clear_focus"),
+            focus_entity_mgr_get_pos: get("focus_entity_mgr_get_pos"),
+            streaming_request_collision_at_coord: get("streaming_request_collision_at_coord"),
+            streaming_has_collision_loaded_around: get("streaming_has_collision_loaded_around"),
+            world_find_ground_z: get("world_find_ground_z"),
+            physical_freeze_physics: get("physical_freeze_physics"),
+            physical_unfreeze_physics: get("physical_unfreeze_physics"),
+            g_focus_state: get("g_focus_state"),
+            game_init_session: get("game_init_session"),
+            g_default_spawn_pos: get("g_default_spawn_pos"),
+            g_session_started: get("g_session_started"),
+            g_game_mode_manager: get("g_game_mode_manager"),
+        }
+    }
+
+    /// Resolves Save-Free Boot symbols from a `americasm-signatures.toml` document against `text`.
+    pub fn resolve_from_toml(toml_text: &str, text: &[u8], text_rva: usize) -> Self {
+        let map = resolve_symbol_map_from_toml(toml_text, text, text_rva);
+        Self::from_symbol_map(&map)
+    }
+
+    /// Counts how many of the 43 Save-Free Boot symbols resolved cleanly.
+    pub const fn resolved_count(&self) -> usize {
+        let opts: [Option<usize>; 43] = [
+            self.scr_thread_run_call_site,
+            self.scr_thread_run,
+            self.scr_vm_context_run_vt17,
+            self.gta_thread_tick,
+            self.start_startup_script_call_site,
+            self.start_startup_script,
+            self.script_alloc_thread,
+            self.script_manager_update_all_threads,
+            self.g_startup_script_hash,
+            self.loading_screen_shutdown_native,
+            self.loading_screen_shutdown,
+            self.loading_screen_update_shutdown,
+            self.loading_screen_is_shutdown_elapsed,
+            self.g_loading_screens,
+            self.g_loading_screen_context,
+            self.g_loading_screen_shutdown_req,
+            self.cam_fade_in,
+            self.cam_fade_in_ex,
+            self.cam_fade_out,
+            self.cam_fade_out_ex,
+            self.cam_set_fade,
+            self.cam_is_faded_out,
+            self.cam_is_faded_in,
+            self.cam_is_fading_out,
+            self.cam_is_fading_in,
+            self.g_cam_fade_flags,
+            self.streaming_load_all_requested,
+            self.streaming_load_all_requested_flags,
+            self.streaming_load_all_requested_priority,
+            self.focus_entity_mgr_set_pos_and_vel,
+            self.focus_entity_mgr_set_entity,
+            self.focus_entity_mgr_clear_focus,
+            self.focus_entity_mgr_get_pos,
+            self.streaming_request_collision_at_coord,
+            self.streaming_has_collision_loaded_around,
+            self.world_find_ground_z,
+            self.physical_freeze_physics,
+            self.physical_unfreeze_physics,
+            self.g_focus_state,
+            self.game_init_session,
+            self.g_default_spawn_pos,
+            self.g_session_started,
+            self.g_game_mode_manager,
+        ];
+        let mut n = 0usize;
+        let mut i = 0usize;
+        while i < opts.len() {
+            if opts[i].is_some() {
+                n += 1;
+            }
+            i += 1;
+        }
+        n
+    }
+}
+
+/// Optional V2 stability hook RVAs resolved dynamically from `americasm-signatures.toml`
+/// (`PED_POOL` & `ENT2_POOL` stale-slot compaction + `fwTimer` 1.0 timescale lock).
+///
+/// Every field is `Option<usize>` (zero hardcoded RVAs).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct ResolvedStabilityHooks {
+    pub prune_ped_slots_site: Option<usize>,
+    pub prune_ent2_slots_site: Option<usize>,
+    pub fwtimer_update_lock_site: Option<usize>,
+    pub g_fwtimer_scales: Option<usize>,
+    pub g_effective_timescale: Option<usize>,
+}
+
+impl ResolvedStabilityHooks {
+    /// Populates V2 stability hook RVAs from a resolved `americasm-signatures.toml` symbol map.
+    pub fn from_symbol_map(map: &HashMap<String, usize>) -> Self {
+        let get = |name: &str| map.get(name).copied();
+        Self {
+            prune_ped_slots_site: get("prune_ped_slots_site"),
+            prune_ent2_slots_site: get("prune_ent2_slots_site"),
+            fwtimer_update_lock_site: get("fwtimer_update_lock_site"),
+            g_fwtimer_scales: get("g_fwtimer_scales"),
+            g_effective_timescale: get("g_effective_timescale"),
+        }
+    }
+
+    /// Resolves V2 stability hook symbols from a `americasm-signatures.toml` document against `text`.
+    pub fn resolve_from_toml(toml_text: &str, text: &[u8], text_rva: usize) -> Self {
+        let map = resolve_symbol_map_from_toml(toml_text, text, text_rva);
+        Self::from_symbol_map(&map)
+    }
+
+    /// Counts how many of the 5 stability hook symbols resolved cleanly.
+    pub const fn resolved_count(&self) -> usize {
+        let opts: [Option<usize>; 5] = [
+            self.prune_ped_slots_site,
+            self.prune_ent2_slots_site,
+            self.fwtimer_update_lock_site,
+            self.g_fwtimer_scales,
+            self.g_effective_timescale,
+        ];
+        let mut n = 0usize;
+        let mut i = 0usize;
+        while i < opts.len() {
+            if opts[i].is_some() {
+                n += 1;
+            }
+            i += 1;
+        }
+        n
+    }
+}
+
 /// Confirmed host title module located in the current process.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct DiscoveredTitle {
@@ -621,6 +877,8 @@ pub struct DiscoveredTitle {
     pub extended_sync: ResolvedExtendedSync,
     pub combat_veh_sync: ResolvedCombatVehicleSync,
     pub world_3d_sync: ResolvedWorld3dSync,
+    pub save_free_boot: ResolvedSaveFreeBoot,
+    pub stability_hooks: ResolvedStabilityHooks,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -972,6 +1230,8 @@ pub unsafe fn validate_mapped_candidate(
     let extended_sync = ResolvedExtendedSync::from_symbol_map(&toml_map);
     let combat_veh_sync = ResolvedCombatVehicleSync::from_symbol_map(&toml_map);
     let world_3d_sync = ResolvedWorld3dSync::from_symbol_map(&toml_map);
+    let save_free_boot = ResolvedSaveFreeBoot::from_symbol_map(&toml_map);
+    let stability_hooks = ResolvedStabilityHooks::from_symbol_map(&toml_map);
     Some(DiscoveredTitle {
         base,
         size: image_size,
@@ -982,6 +1242,8 @@ pub unsafe fn validate_mapped_candidate(
         extended_sync,
         combat_veh_sync,
         world_3d_sync,
+        save_free_boot,
+        stability_hooks,
     })
 }
 
@@ -1150,20 +1412,52 @@ pub const fn is_writable_protect(prot: u32) -> bool {
         != 0
 }
 
+/// Capacity of the hot-path per-thread `PageCache` (512 entries eliminates per-read
+/// `VirtualQuery` syscalls across active RAGE9 pools + 64 remote peds/vehicles).
+pub const PAGE_CACHE_CAPACITY: usize = 512;
+
+/// TTL for small dynamic heap regions (`< 1 MiB`) in `PageCache`.
+pub const PAGE_CACHE_SMALL_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// TTL for large permanent RAGE9 pool/image regions (`>= 1 MiB`) in `PageCache`.
+pub const PAGE_CACHE_LARGE_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Threshold separating dynamic heap regions from permanent RAGE9 pool arenas (`1 MiB`).
+pub const PAGE_CACHE_LARGE_REGION_BYTES: usize = 1024 * 1024;
+
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod page_cache {
     use std::cell::RefCell;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
 
-    const CACHE_SLOTS: usize = 64;
+    use super::{
+        PAGE_CACHE_CAPACITY, PAGE_CACHE_LARGE_REGION_BYTES, PAGE_CACHE_LARGE_TTL,
+        PAGE_CACHE_SMALL_TTL,
+    };
+
+    const CACHE_SLOTS: usize = PAGE_CACHE_CAPACITY;
     const PAGE_SHIFT: usize = 12;
 
-    #[derive(Copy, Clone, Default)]
+    #[derive(Copy, Clone)]
     struct CachedRegion {
         epoch: u64,
         page_key: usize,
+        region_base: usize,
         region_end: usize,
         protect: u32,
+        expires_at: Option<Instant>,
+    }
+
+    impl CachedRegion {
+        const EMPTY: Self = Self {
+            epoch: 0,
+            page_key: 0,
+            region_base: 0,
+            region_end: 0,
+            protect: 0,
+            expires_at: None,
+        };
     }
 
     static CACHE_EPOCH: AtomicU64 = AtomicU64::new(1);
@@ -1172,7 +1466,14 @@ mod page_cache {
 
     thread_local! {
         static CACHE: RefCell<[CachedRegion; CACHE_SLOTS]> =
-            const { RefCell::new([CachedRegion { epoch: 0, page_key: 0, region_end: 0, protect: 0 }; CACHE_SLOTS]) };
+            const { RefCell::new([CachedRegion::EMPTY; CACHE_SLOTS]) };
+        static LAST_HIT_SLOT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[inline]
+    fn slot_index(page_key: usize) -> usize {
+        // Mix high bits so contiguous 4 KiB pages and spaced pool bases distribute cleanly across 512 slots.
+        (page_key ^ (page_key >> 9)) & (CACHE_SLOTS - 1)
     }
 
     pub fn bump_epoch() {
@@ -1188,19 +1489,39 @@ mod page_cache {
     }
 
     /// Queries the committed region `(region_end, protect)` covering `cursor`, consulting the
-    /// per-thread 64-slot 4 KiB page cache first to eliminate redundant `VirtualQuery` syscalls.
+    /// per-thread 512-entry `PageCache` (MRU fast-path + 512-slot hash table with 5 s / 600 s TTL)
+    /// to eliminate redundant `VirtualQuery` syscalls on hot entity-sync paths.
     pub fn query_committed_region(cursor: usize) -> Option<(usize, u32)> {
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery,
         };
 
         let page_key = cursor >> PAGE_SHIFT;
-        let slot = page_key & (CACHE_SLOTS - 1);
+        let slot = slot_index(page_key);
         let epoch = CACHE_EPOCH.load(Ordering::Relaxed);
+        let now = Instant::now();
 
         let cached = CACHE.with(|c| {
-            let entry = c.borrow()[slot];
-            if entry.epoch == epoch && entry.page_key == page_key && cursor < entry.region_end {
+            let table = c.borrow();
+            // O(1) MRU region fast path (covers consecutive reads within the same RAGE9 pool arena).
+            let mru = LAST_HIT_SLOT.with(std::cell::Cell::get);
+            let mru_entry = table[mru];
+            if mru_entry.epoch == epoch
+                && cursor >= mru_entry.region_base
+                && cursor < mru_entry.region_end
+                && mru_entry.expires_at.is_some_and(|exp| now < exp)
+            {
+                return Some((mru_entry.region_end, mru_entry.protect));
+            }
+            // Direct 512-slot page lookup.
+            let entry = table[slot];
+            if entry.epoch == epoch
+                && (entry.page_key == page_key
+                    || (cursor >= entry.region_base && cursor < entry.region_end))
+                && cursor < entry.region_end
+                && entry.expires_at.is_some_and(|exp| now < exp)
+            {
+                LAST_HIT_SLOT.with(|cell| cell.set(slot));
                 Some((entry.region_end, entry.protect))
             } else {
                 None
@@ -1224,19 +1545,29 @@ mod page_cache {
         if ret == 0 || mbi.State != MEM_COMMIT {
             return None;
         }
-        let region_end = (mbi.BaseAddress as usize).checked_add(mbi.RegionSize)?;
+        let region_base = mbi.BaseAddress as usize;
+        let region_end = region_base.checked_add(mbi.RegionSize)?;
         if region_end <= cursor {
             return None;
         }
         let protect = mbi.Protect;
+        let is_large = mbi.RegionSize >= PAGE_CACHE_LARGE_REGION_BYTES;
+        let ttl: Duration = if is_large {
+            PAGE_CACHE_LARGE_TTL
+        } else {
+            PAGE_CACHE_SMALL_TTL
+        };
         CACHE.with(|c| {
             c.borrow_mut()[slot] = CachedRegion {
                 epoch,
                 page_key,
+                region_base,
                 region_end,
                 protect,
+                expires_at: Some(now + ttl),
             };
         });
+        LAST_HIT_SLOT.with(|cell| cell.set(slot));
         Some((region_end, protect))
     }
 }

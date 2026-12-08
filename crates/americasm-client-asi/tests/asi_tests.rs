@@ -3306,3 +3306,495 @@ fn v2_3_appearance_json_metaped_guard_prop_meta_and_control_edge_suppression() {
     let e3 = compute_control_edges_from_mask(&mut prev, 0b0000_0001, true);
     assert!(e3.is_empty(), "suppressed UI/NUI focus must block IsControlJustPressed");
 }
+
+#[test]
+fn v2_savefree_boot_state_machine_timeouts_loading_fallback_and_dual_layer_fade() {
+    use americasm::boot_spawn::{
+        BootEngineOps, BootPhase, CAM_FADE_BLACK_ARGB, CAM_FADE_IN_DURATION_MS,
+        DEFAULT_SAVEFREE_SPAWN_POS, STREAM_COLLISION_CHECK_RADIUS, STREAM_COLLISION_REQ_RADIUS,
+        STREAM_COLLISION_TYPE_SCENE, STREAM_WORLD_TIMEOUT, SaveFreeBootMachine,
+    };
+    use std::time::{Duration, Instant};
+
+    #[derive(Default)]
+    struct MockBootOps {
+        default_spawn_written: Option<[f32; 3]>,
+        session_started: bool,
+        local_player: usize,
+        focus_set: Vec<([f32; 3], [f32; 3])>,
+        collision_reqs: Vec<([f32; 3], f32, u32, bool)>,
+        load_all_calls: u32,
+        collision_loaded: Option<bool>,
+        created_players: Vec<([f32; 3], u64)>,
+        ground_z: Option<f32>,
+        teleports: Vec<(usize, [f32; 3])>,
+        unfrozen_peds: Vec<usize>,
+        focus_cleared: u32,
+        loading_ctx: u32,
+        shutdown_native_calls: u32,
+        shutdown_force_calls: Vec<u32>,
+        fade_layer0_ms: Vec<u32>,
+        fade_layer2: Vec<(u32, u32)>,
+        pause_cleared_calls: u32,
+    }
+
+    impl BootEngineOps for MockBootOps {
+        fn write_default_spawn_pos(&mut self, pos: [f32; 3]) -> bool {
+            self.default_spawn_written = Some(pos);
+            true
+        }
+        fn is_session_started(&self) -> bool {
+            self.session_started
+        }
+        fn read_local_player(&self) -> usize {
+            self.local_player
+        }
+        fn set_focus_pos_and_vel(&mut self, pos: [f32; 3], vel: [f32; 3]) -> bool {
+            self.focus_set.push((pos, vel));
+            true
+        }
+        fn request_collision_at_coord(
+            &mut self,
+            pos: [f32; 3],
+            radius: f32,
+            req_type: u32,
+            immediate: bool,
+        ) -> bool {
+            self.collision_reqs.push((pos, radius, req_type, immediate));
+            true
+        }
+        fn load_all_requested_objects(&mut self) -> bool {
+            self.load_all_calls += 1;
+            true
+        }
+        fn has_collision_loaded_around(&self, _pos: [f32; 3], radius: f32) -> Option<bool> {
+            assert!((radius - STREAM_COLLISION_CHECK_RADIUS).abs() < 1e-4);
+            self.collision_loaded
+        }
+        fn create_local_player(&mut self, pos: [f32; 3], model_hash: u64) -> usize {
+            self.created_players.push((pos, model_hash));
+            self.local_player = 0x2000_1000;
+            self.local_player
+        }
+        fn find_ground_z(&self, _x: f32, _y: f32) -> Option<f32> {
+            self.ground_z
+        }
+        fn teleport_ped(&mut self, ped: usize, pos: [f32; 3]) -> bool {
+            self.teleports.push((ped, pos));
+            true
+        }
+        fn unfreeze_physics(&mut self, ped: usize) -> bool {
+            self.unfrozen_peds.push(ped);
+            true
+        }
+        fn clear_focus(&mut self) -> bool {
+            self.focus_cleared += 1;
+            true
+        }
+        fn loading_screen_context(&self) -> u32 {
+            self.loading_ctx
+        }
+        fn loading_screen_shutdown_native(&mut self) -> bool {
+            self.shutdown_native_calls += 1;
+            true
+        }
+        fn loading_screen_shutdown_force(&mut self, mode: u32) -> bool {
+            self.shutdown_force_calls.push(mode);
+            self.loading_ctx = 0;
+            true
+        }
+        fn cam_fade_in_layer0(&mut self, duration_ms: u32) -> bool {
+            self.fade_layer0_ms.push(duration_ms);
+            true
+        }
+        fn cam_fade_in_layer2(&mut self, duration_ms: u32, argb_color: u32) -> bool {
+            self.fade_layer2.push((duration_ms, argb_color));
+            true
+        }
+        fn clear_stuck_pause_flags(&mut self) -> u32 {
+            self.pause_cleared_calls += 1;
+            2
+        }
+    }
+
+    // Scenario A: Full save-free boot from empty data-mp (LOCAL_PLAYER == null, stuck loading screen -> forced Shutdown(1)).
+    let t0 = Instant::now();
+    let mut bm = SaveFreeBootMachine::new(DEFAULT_SAVEFREE_SPAWN_POS, 0x1234_5678, t0);
+    let mut ops = MockBootOps {
+        collision_loaded: Some(false),
+        loading_ctx: 2,
+        ..MockBootOps::default()
+    };
+
+    // WaitSession writes g_DefaultSpawnPos and waits while session_started == false & local_player == 0.
+    assert_eq!(bm.step(&mut ops, t0), BootPhase::WaitSession);
+    assert_eq!(ops.default_spawn_written, Some(DEFAULT_SAVEFREE_SPAWN_POS));
+
+    // Session starts -> transitions to StreamWorld.
+    ops.session_started = true;
+    assert_eq!(
+        bm.step(&mut ops, t0 + Duration::from_millis(50)),
+        BootPhase::StreamWorld
+    );
+
+    // StreamWorld drives FocusEntityMgr::SetPosAndVel + RequestCollisionAtCoord + bounded LoadAllRequestedObjects.
+    assert_eq!(
+        bm.step(&mut ops, t0 + Duration::from_millis(100)),
+        BootPhase::StreamWorld
+    );
+    assert_eq!(ops.focus_set.len(), 1);
+    assert_eq!(
+        ops.collision_reqs,
+        vec![(
+            DEFAULT_SAVEFREE_SPAWN_POS,
+            STREAM_COLLISION_REQ_RADIUS,
+            STREAM_COLLISION_TYPE_SCENE,
+            true
+        )]
+    );
+    assert_eq!(ops.load_all_calls, 1);
+
+    // Bounded 5 s timeout advances cleanly to EnsureLocalPlayer even if collision query stays false!
+    assert_eq!(
+        bm.step(
+            &mut ops,
+            t0 + Duration::from_millis(100) + STREAM_WORLD_TIMEOUT
+        ),
+        BootPhase::EnsureLocalPlayer
+    );
+
+    // EnsureLocalPlayer creates LOCAL_PLAYER, calls UnfreezePhysics + ClearFocus.
+    assert_eq!(
+        bm.step(
+            &mut ops,
+            t0 + Duration::from_millis(150) + STREAM_WORLD_TIMEOUT
+        ),
+        BootPhase::DismissLoadingScreen
+    );
+    assert_eq!(ops.created_players.len(), 1);
+    assert_eq!(ops.unfrozen_peds, vec![0x2000_1000]);
+    assert_eq!(ops.focus_cleared, 1);
+
+    // DismissLoadingScreen: tick 0 calls native ShutdownLoadingScreen; tick 1 waits; tick 2 escalates to Shutdown(1)!
+    let t_dismiss = t0 + Duration::from_millis(200) + STREAM_WORLD_TIMEOUT;
+    assert_eq!(bm.step(&mut ops, t_dismiss), BootPhase::DismissLoadingScreen);
+    assert_eq!(ops.shutdown_native_calls, 1);
+    assert!(ops.shutdown_force_calls.is_empty());
+
+    assert_eq!(
+        bm.step(&mut ops, t_dismiss + Duration::from_millis(16)),
+        BootPhase::DismissLoadingScreen
+    );
+    assert!(ops.shutdown_force_calls.is_empty());
+
+    assert_eq!(
+        bm.step(&mut ops, t_dismiss + Duration::from_millis(32)),
+        BootPhase::FadeIn
+    );
+    assert_eq!(ops.shutdown_force_calls, vec![1]);
+
+    // FadeIn fades BOTH layer 0 and layer 2 (0xFF000000) and clears stuck pause flags -> Ready!
+    assert_eq!(
+        bm.step(&mut ops, t_dismiss + Duration::from_millis(48)),
+        BootPhase::Ready
+    );
+    assert!(bm.is_ready());
+    assert_eq!(ops.fade_layer0_ms, vec![CAM_FADE_IN_DURATION_MS]);
+    assert_eq!(
+        ops.fade_layer2,
+        vec![(CAM_FADE_IN_DURATION_MS, CAM_FADE_BLACK_ARGB)]
+    );
+    assert_eq!(ops.pause_cleared_calls, 1);
+
+    // Scenario B: Existing LOCAL_PLAYER resolves ground Z via FindGroundZForCoord + Teleport!
+    let mut bm2 = SaveFreeBootMachine::new([10.0, 20.0, 50.0], 0, t0);
+    let mut ops2 = MockBootOps {
+        local_player: 0x2000_2000,
+        collision_loaded: Some(true),
+        ground_z: Some(33.5),
+        loading_ctx: 0,
+        ..MockBootOps::default()
+    };
+    assert_eq!(bm2.step(&mut ops2, t0), BootPhase::StreamWorld);
+    assert_eq!(bm2.step(&mut ops2, t0), BootPhase::EnsureLocalPlayer);
+    assert_eq!(bm2.step(&mut ops2, t0), BootPhase::DismissLoadingScreen);
+    assert!(ops2.created_players.is_empty());
+    assert_eq!(ops2.teleports, vec![(0x2000_2000, [10.0, 20.0, 33.75])]);
+    assert_eq!(ops2.unfrozen_peds, vec![0x2000_2000]);
+    assert_eq!(bm2.step(&mut ops2, t0), BootPhase::FadeIn);
+    assert_eq!(bm2.step(&mut ops2, t0), BootPhase::Ready);
+}
+
+#[test]
+fn v2_just_no_script_vm_context_and_thread_offset_guards() {
+    use americasm::boot_spawn::{
+        SCR_PROGRAM_HASH_OFF, SCR_THREAD_PROG_HASH_OFF, SCR_THREAD_PROGRAM_OFF,
+        SCR_THREAD_STATE_KILLED, SCR_THREAD_STATE_OFF, SCR_VM_CTX_OWNER_THREAD_OFF,
+        SCR_VM_CTX_STATE_OFF, SCR_VM_STATE_SUPPRESSED, suppress_vm_context_if_blocked,
+    };
+
+    // Build synthetic `scrProgram`, `scrThread`, and `scrVMContext` matching verified RAGE9 layouts.
+    let mut fake_prog = [0u8; 0x40];
+    fake_prog[SCR_PROGRAM_HASH_OFF..SCR_PROGRAM_HASH_OFF + 4]
+        .copy_from_slice(&0x5B5E_EFFE_u32.to_le_bytes()); // Story000 fallback hash
+
+    let mut fake_thread = [0u8; 0x3A0];
+    fake_thread[SCR_THREAD_PROGRAM_OFF..SCR_THREAD_PROGRAM_OFF + 8]
+        .copy_from_slice(&(fake_prog.as_ptr() as usize).to_le_bytes());
+    fake_thread[SCR_THREAD_PROG_HASH_OFF..SCR_THREAD_PROG_HASH_OFF + 4]
+        .copy_from_slice(&0xCAFE_BABE_u32.to_le_bytes());
+    fake_thread[SCR_THREAD_STATE_OFF] = 1; // running
+
+    let mut fake_vm_ctx = [0u8; 0x40];
+    fake_vm_ctx[SCR_VM_CTX_OWNER_THREAD_OFF..SCR_VM_CTX_OWNER_THREAD_OFF + 8]
+        .copy_from_slice(&(fake_thread.as_ptr() as usize).to_le_bytes());
+    fake_vm_ctx[SCR_VM_CTX_STATE_OFF] = 1; // runnable
+
+    let vm_ctx_addr = fake_vm_ctx.as_ptr() as usize;
+
+    // 1. SP dormant (`enabled == false`) MUST NOT mutate `scrVMContext` or `scrThread`!
+    assert_eq!(suppress_vm_context_if_blocked(vm_ctx_addr, false), None);
+    assert_eq!(fake_vm_ctx[SCR_VM_CTX_STATE_OFF], 1);
+    assert_eq!(fake_thread[SCR_THREAD_STATE_OFF], 1);
+
+    // 2. Null / unmapped addresses rejected cleanly without faulting.
+    assert_eq!(suppress_vm_context_if_blocked(0, true), None);
+    assert_eq!(suppress_vm_context_if_blocked(0x1000, true), None);
+
+    // 3. MP active: reads cached `prog_hash` (`+0x2b8`), writes `m_VmState = 3` (`+0x10`),
+    //    and `m_State = 5` (`+0x344`).
+    assert_eq!(
+        suppress_vm_context_if_blocked(vm_ctx_addr, true),
+        Some(0xCAFE_BABE)
+    );
+    assert_eq!(fake_vm_ctx[SCR_VM_CTX_STATE_OFF], SCR_VM_STATE_SUPPRESSED);
+    assert_eq!(fake_thread[SCR_THREAD_STATE_OFF], SCR_THREAD_STATE_KILLED);
+
+    // 4. Fallback to `*(m_pProgram + 0x10)` when cached `scrThread + 0x2b8 == 0`.
+    fake_thread[SCR_THREAD_PROG_HASH_OFF..SCR_THREAD_PROG_HASH_OFF + 4].copy_from_slice(&[0; 4]);
+    fake_vm_ctx[SCR_VM_CTX_STATE_OFF] = 1;
+    fake_thread[SCR_THREAD_STATE_OFF] = 1;
+    assert_eq!(
+        suppress_vm_context_if_blocked(vm_ctx_addr, true),
+        Some(0x5B5E_EFFE)
+    );
+    assert_eq!(fake_vm_ctx[SCR_VM_CTX_STATE_OFF], 3);
+    assert_eq!(fake_thread[SCR_THREAD_STATE_OFF], 5);
+}
+
+#[test]
+fn v2_vehicle_interp_buffer_slerp_deadreckon_deadzone_and_netblender_vel() {
+    use americasm::locomotion::{
+        NET_BLENDER_Z_DIVERGENCE_THRESHOLD_M, blend_ped_network_velocity,
+    };
+    use americasm::world_sync::{
+        VEH_DEAD_RECKON_MAX_MS, VEH_INTERP_DELAY_MS, VEH_ORIENT_DEADZONE_RAD,
+        VehicleInterpBuffer, apply_orient_deadzone, quat_angle_between_rad, quat_slerp_shortest,
+    };
+    use std::time::{Duration, Instant};
+
+    let yaw_quat = |rad: f32| -> [f32; 4] { [0.0, 0.0, (rad * 0.5).sin(), (rad * 0.5).cos()] };
+
+    // 1. Shortest-arc quaternion SLERP handles antipodal `-q` cleanly (midpoint of 0 and 90 deg = 45 deg).
+    let q0 = yaw_quat(0.0);
+    let q90 = yaw_quat(std::f32::consts::FRAC_PI_2);
+    let q90_neg = [-q90[0], -q90[1], -q90[2], -q90[3]];
+    let q_mid = quat_slerp_shortest(q0, q90_neg, 0.5);
+    assert!(
+        quat_angle_between_rad(q_mid, yaw_quat(std::f32::consts::FRAC_PI_4)) < 1e-3,
+        "shortest-arc SLERP must take 45 deg path even for antipodal -q"
+    );
+
+    // 2. FiveM `netBlender.cpp` `0.08 rad` (~4.58 deg) orientation deadzone.
+    let q_small = yaw_quat(0.05); // < 0.08 rad -> retained!
+    let q_big = yaw_quat(0.15); // > 0.08 rad -> accepted!
+    assert_eq!(
+        apply_orient_deadzone(q0, q_small, VEH_ORIENT_DEADZONE_RAD),
+        q0
+    );
+    assert!(
+        quat_angle_between_rad(
+            apply_orient_deadzone(q0, q_big, VEH_ORIENT_DEADZONE_RAD),
+            q_big
+        ) < 1e-4
+    );
+
+    // 3. `VehicleInterpBuffer`: 100 ms ring buffer linear pos + SLERP + steer + bounded <= 250 ms dead-reckoning.
+    let t0 = Instant::now();
+    let mut buf = VehicleInterpBuffer::new(q0);
+    buf.push(t0, [0.0, 0.0, 10.0], q0, [10.0, 0.0, 0.0], [0.0; 3], 0.0);
+    buf.push(
+        t0 + Duration::from_millis(100),
+        [10.0, 0.0, 10.0],
+        yaw_quat(0.4),
+        [10.0, 0.0, 0.0],
+        [0.0; 3],
+        0.5,
+    );
+    // At `now = t0 + 150 ms`, `render_at = t0 + 50 ms` -> exact midpoint `t = 0.5`!
+    let mid = buf
+        .sample(t0 + Duration::from_millis(50 + VEH_INTERP_DELAY_MS))
+        .expect("interpolated sample");
+    assert!(!mid.dead_reckoned);
+    assert!((mid.pos[0] - 5.0).abs() < 1e-3);
+    assert!((mid.steer_angle - 0.25).abs() < 1e-3);
+    assert!(quat_angle_between_rad(mid.rot_quat, yaw_quat(0.2)) < 1e-2);
+
+    // Dead-reckoning MUST clamp at `VEH_DEAD_RECKON_MAX_MS` (`250 ms`), never flying off to infinity!
+    let dr = buf
+        .sample(t0 + Duration::from_secs(10))
+        .expect("dead-reckoned sample");
+    assert!(dr.dead_reckoned);
+    let expected_x = 10.0 + 10.0 * (VEH_DEAD_RECKON_MAX_MS as f32 / 1000.0);
+    assert!((dr.pos[0] - expected_x).abs() < 1e-2);
+
+    // 4. FiveM `NetBlenderPedNetworkVelocity`: exact XY formula + Z preservation <= 1.5 m.
+    let (vel_preserve, write_z_low) = blend_ped_network_velocity(
+        [0.0, 0.0, 10.0],
+        [0.0, 0.0, -3.75], // live engine gravity / stair Z velocity
+        [0.36, -0.18, 10.8], // |dz| = 0.8 <= 1.5 m
+        [2.0, 1.0, 0.0],
+        0.18,
+        14.0,
+    );
+    assert!(!write_z_low);
+    assert!((vel_preserve[0] - 4.0).abs() < 1e-3); // 2.0 + 0.36 / 0.18
+    assert!((vel_preserve[1] - 0.0).abs() < 1e-3); // 1.0 + (-0.18) / 0.18
+    assert!(
+        (vel_preserve[2] - (-3.75)).abs() < 1e-5,
+        "live engine curVel.z MUST be preserved when |dz| <= 1.5 m"
+    );
+
+    // Vertical divergence > 1.5 m -> blends Z cleanly and flags `write_z = true`.
+    let (vel_div, write_z_high) = blend_ped_network_velocity(
+        [0.0, 0.0, 10.0],
+        [0.0, 0.0, -3.75],
+        [0.0, 0.0, 10.0 + NET_BLENDER_Z_DIVERGENCE_THRESHOLD_M + 0.5],
+        [0.0, 0.0, 1.0],
+        0.2,
+        8.0,
+    );
+    assert!(write_z_high);
+    assert!((vel_div[2] - 9.0).abs() < 1e-3); // 1.0 + clamp(2.0 / 0.2, -8, 8) = 9.0
+}
+
+#[test]
+fn v2_stability_hooks_slot_compaction_timescale_page_cache_and_zero_freeroam_seed() {
+    use americasm::discovery::{
+        PAGE_CACHE_CAPACITY, PAGE_CACHE_LARGE_TTL, PAGE_CACHE_SMALL_TTL, ResolvedSaveFreeBoot,
+        ResolvedStabilityHooks, bump_page_cache_epoch, is_readable_range, page_cache_hits,
+    };
+    use americasm::stability_hooks::{
+        FWTIMER_SCALE_SLOT_COUNT, PRUNE_CALLEE_POOL_LOAD_OFF, compact_entity_slot_list,
+        enforce_mp_timescale_one, extract_callee_pool_global,
+    };
+    use std::collections::HashMap;
+    use std::time::Duration;
+
+    // 1. Stability hook stale-slot compaction (`compact_entity_slot_list`): removes dead & OOB slots.
+    let mut storage = [0u8; 64];
+    let mut flags: [u32; 4] = [0x01, 0x00, 0x01, 0x00]; // slots 0 and 2 alive (`(!flags) & 1 == 0`)
+    let mut fake_pool = [0u8; 0x40];
+    fake_pool[0x00..0x08].copy_from_slice(&(storage.as_mut_ptr() as usize).to_le_bytes());
+    fake_pool[0x0c..0x10].copy_from_slice(&4u32.to_le_bytes()); // capacity = 4
+    fake_pool[0x28..0x30].copy_from_slice(&(flags.as_mut_ptr() as usize).to_le_bytes());
+    fake_pool[0x30..0x34].copy_from_slice(&1u32.to_le_bytes()); // alloc_mask = 1
+    let pool_ptr: usize = fake_pool.as_mut_ptr() as usize;
+    let pool_global_addr: usize = (&pool_ptr as *const usize) as usize;
+
+    let mut slot_data: [u16; 5] = [0, 1, 2, 3, 99]; // 1, 3 are dead; 99 is OOB
+    let mut at_array = [0u8; 0x10];
+    at_array[0x00..0x08].copy_from_slice(&(slot_data.as_mut_ptr() as usize).to_le_bytes());
+    at_array[0x08..0x0a].copy_from_slice(&5u16.to_le_bytes());
+
+    let removed = compact_entity_slot_list(at_array.as_mut_ptr() as usize, pool_global_addr);
+    assert_eq!(removed, 3);
+    let new_count = u16::from_le_bytes([at_array[0x08], at_array[0x09]]);
+    assert_eq!(new_count, 2);
+    assert_eq!(&slot_data[..2], &[0, 2]);
+
+    // 2. Dynamic `ENT2_POOL` extraction from `48 8B 1D disp32` at `site + 0x24` (zero hardcoded RVAs).
+    let mut fake_code = [0x90u8; PRUNE_CALLEE_POOL_LOAD_OFF + 16];
+    let disp: i32 = 0x100;
+    fake_code[PRUNE_CALLEE_POOL_LOAD_OFF] = 0x48;
+    fake_code[PRUNE_CALLEE_POOL_LOAD_OFF + 1] = 0x8B;
+    fake_code[PRUNE_CALLEE_POOL_LOAD_OFF + 2] = 0x1D;
+    fake_code[PRUNE_CALLEE_POOL_LOAD_OFF + 3..PRUNE_CALLEE_POOL_LOAD_OFF + 7]
+        .copy_from_slice(&disp.to_le_bytes());
+    let site_addr = fake_code.as_ptr() as usize;
+    let decoded = extract_callee_pool_global(site_addr).expect("must decode rip_rel32");
+    assert_eq!(decoded, site_addr + PRUNE_CALLEE_POOL_LOAD_OFF + 7 + 0x100);
+
+    // 3. `fwTimer` 1.0 timescale lock (active = locks all 7 + effective; inactive = SP dormant).
+    let mut scales = [0.25f32; FWTIMER_SCALE_SLOT_COUNT];
+    let mut eff = 0.25f32;
+    assert!(!enforce_mp_timescale_one(
+        scales.as_mut_ptr() as usize,
+        (&mut eff as *mut f32) as usize,
+        false
+    ));
+    assert!((eff - 0.25).abs() < 1e-6);
+    assert!(enforce_mp_timescale_one(
+        scales.as_mut_ptr() as usize,
+        (&mut eff as *mut f32) as usize,
+        true
+    ));
+    assert!(scales.iter().all(|&s| (s - 1.0).abs() < 1e-6));
+    assert!((eff - 1.0).abs() < 1e-6);
+
+    // 4. 512-entry `PageCache` capacity, TTLs, and hit elimination across pages.
+    assert_eq!(PAGE_CACHE_CAPACITY, 512);
+    assert_eq!(PAGE_CACHE_SMALL_TTL, Duration::from_secs(5));
+    assert_eq!(PAGE_CACHE_LARGE_TTL, Duration::from_secs(600));
+    bump_page_cache_epoch();
+    let buf = vec![0u8; 64 * 1024];
+    assert!(is_readable_range(buf.as_ptr() as usize, 64));
+    let before = page_cache_hits();
+    for i in 0..64 {
+        assert!(is_readable_range(buf.as_ptr() as usize + i * 64, 64));
+    }
+    assert!(page_cache_hits() >= before + 64);
+
+    // 5. Discovery structs default cleanly and resolve 43/43 + 5/5 from symbol maps.
+    assert_eq!(ResolvedSaveFreeBoot::default().resolved_count(), 0);
+    assert_eq!(ResolvedStabilityHooks::default().resolved_count(), 0);
+    let mut stab_map = HashMap::new();
+    for (idx, name) in [
+        "prune_ped_slots_site",
+        "prune_ent2_slots_site",
+        "fwtimer_update_lock_site",
+        "g_fwtimer_scales",
+        "g_effective_timescale",
+    ]
+    .iter()
+    .enumerate()
+    {
+        stab_map.insert((*name).to_owned(), 0x1000 + idx * 0x10);
+    }
+    assert_eq!(
+        ResolvedStabilityHooks::from_symbol_map(&stab_map).resolved_count(),
+        5
+    );
+
+    // 6. Zero embedded save blobs / zero `freeroam_seed` invariant across `americasm-client-asi`.
+    let crate_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    assert!(
+        !crate_root.join("src/freeroam_seed.rs").exists(),
+        "freeroam_seed.rs MUST be deleted"
+    );
+    assert!(
+        !crate_root.join("assets/freeroam_save.bin").exists(),
+        "freeroam_save.bin MUST be deleted"
+    );
+    for entry in std::fs::read_dir(crate_root.join("src")).expect("read src") {
+        let p = entry.expect("entry").path();
+        if p.extension().and_then(|e| e.to_str()) == Some("rs") {
+            let text = std::fs::read_to_string(&p).expect("read rs");
+            assert!(
+                !text.contains("freeroam_seed") && !text.contains("freeroam_save"),
+                "{} must contain ZERO references to freeroam_seed / freeroam_save",
+                p.display()
+            );
+        }
+    }
+}

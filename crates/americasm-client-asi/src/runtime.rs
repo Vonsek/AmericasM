@@ -23,6 +23,9 @@ use americasm_proto::{
 use americasm_scripting::{ClientWorldOp, ScriptValue, decode_script_args};
 use americasm_voice::{AudioBackendMode, ListenerPose, LiveAudioConfig, LiveAudioEngine};
 
+use crate::boot_spawn::{
+    DEFAULT_SAVEFREE_SPAWN_POS, EngineBootOps, JustNoScriptHooks, SaveFreeBootMachine,
+};
 use crate::client_resources::{ClientResourceManager, ClientScriptFlush, LocalPlayerNativeState};
 use crate::discovery::{
     DiscoveredTitle, DiscoverySource, ResolvedCombatVehicleSync, ResolvedExtendedSync,
@@ -35,6 +38,7 @@ use crate::overlay_ui::{
     OverlayCommand, RadarBlipRender, WorldMarkerRender, WorldTextRender,
 };
 use crate::pause_ui::{PauseUiHooks, pause_ui_hooks_enabled};
+use crate::stability_hooks::StabilityHooks;
 use crate::story_purge::StoryPurgeHooks;
 use crate::world_sync::{
     ENTITY_HANDLE_OFF, ENTITY_TYPE_OFF, ENTITY_TYPE_VEHICLE, PED_COMP_PHYSICS_SLOT,
@@ -95,6 +99,9 @@ static ACTIVE_SCRIPT_TICK: AtomicBool = AtomicBool::new(true);
 
 const PROTAGONIST_JASON_HASH: u64 = 0xfbf1_dae4_1545_b75d;
 const PROTAGONIST_LUCIA_HASH: u64 = 0x6b13_b6b4_3f95_9856;
+const PED_COMP_VEH_ALT_SLOT: usize = 0x46;
+const PED_VEH_ALT_PTR_OFF: usize = 0xda0;
+const PED_VEH_ALT_FLAG_OFF: usize = 0xdb2;
 
 /// Lock-free counter bumped by the optional AOB-resolved `weapon_fire_event_site` hook.
 static PENDING_LOCAL_SHOTS: AtomicU32 = AtomicU32::new(0);
@@ -291,42 +298,19 @@ pub fn ensure_initialized_from_hinst() {
 /// Starts the background PEB/VAD title discovery thread safely outside `DllMain` (no-op in SP).
 pub fn start_discovery_thread() -> bool {
     ensure_initialized_from_hinst();
-    let (enabled, dll_dir, masterlist_url, data_mp_dir) = {
+    let (enabled, dll_dir, masterlist_url) = {
         let Ok(mut rt) = runtime_lock().lock() else {
             return false;
         };
         if !rt.enabled {
             rt.enabled = is_mp_enabled(rt.dll_dir.as_deref());
         }
-        let cfg_dir = rt
-            .effective_config_path()
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| crate::isolation::resolve_data_dir(rt.dll_dir.as_deref()));
-        (
-            rt.enabled,
-            rt.dll_dir.clone(),
-            rt.masterlist_url.clone(),
-            cfg_dir,
-        )
+        (rt.enabled, rt.dll_dir.clone(), rt.masterlist_url.clone())
     };
     if !enabled {
         return false;
     }
     crate::diag_log::init_session(dll_dir.as_deref(), is_host_ui_active(), &masterlist_url);
-    // Seed the isolated `data-mp` freeroam bootstrap save BEFORE the title reads `7952987A/saves`
-    // (100% SP safe: strictly refuses `data/` and is idempotent via `.americasm-freeroam-seed-v1`).
-    match crate::freeroam_seed::ensure_mp_freeroam_save_seeded(&data_mp_dir) {
-        Ok(true) => crate::diag_log::log(
-            "freeroam_seed",
-            &format!("seeded=true dir={}", data_mp_dir.display()),
-        ),
-        Ok(false) => {}
-        Err(err) => crate::diag_log::log(
-            "freeroam_seed",
-            &format!("seeded=false err={err} dir={}", data_mp_dir.display()),
-        ),
-    }
     if DISCOVERY_STARTED.swap(true, Ordering::AcqRel) {
         return true;
     }
@@ -457,6 +441,9 @@ pub struct AsiRuntime {
     weapon_fire_hook: Option<CallSiteHook>,
     pause_ui_hooks: Option<PauseUiHooks>,
     story_purge_hooks: Option<StoryPurgeHooks>,
+    just_no_script_hooks: Option<JustNoScriptHooks>,
+    stability_hooks: Option<StabilityHooks>,
+    boot_machine: Option<SaveFreeBootMachine>,
     last_state_send: Instant,
     last_voice_mix: Instant,
     last_blip_sweep: Instant,
@@ -522,6 +509,9 @@ impl AsiRuntime {
             weapon_fire_hook: None,
             pause_ui_hooks: None,
             story_purge_hooks: None,
+            just_no_script_hooks: None,
+            stability_hooks: None,
+            boot_machine: None,
             last_state_send: now,
             last_voice_mix: now,
             last_blip_sweep: now,
@@ -800,15 +790,6 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
         );
 
         let ini_path = rt.effective_config_path();
-        if let Some(mp_dir) = ini_path.parent()
-            && !mp_dir.as_os_str().is_empty()
-            && let Ok(true) = crate::freeroam_seed::ensure_mp_freeroam_save_seeded(mp_dir)
-        {
-            crate::diag_log::log(
-                "freeroam_seed",
-                &format!("seeded=true source=attach dir={}", mp_dir.display()),
-            );
-        }
         rt.config = MpConfig::load_or_default(&ini_path);
         let env_server = std::env::var("AMERICASM_SERVER")
             .ok()
@@ -921,6 +902,36 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
             &format!("installed={}", story_purge_hooks.installed_count()),
         );
 
+        // Install early Save-Free Native RAGE9 Boot `JustNoScript` hooks (MP-only, SP dormant).
+        let just_no_script_hooks = unsafe {
+            JustNoScriptHooks::install(title.base, &title.save_free_boot, rt.enabled)
+        };
+
+        // Install V2 playtest stability hooks (`PED_POOL` & `ENT2_POOL` compaction + `fwTimer` 1.0 lock).
+        let stability_hooks = unsafe {
+            StabilityHooks::install(
+                title.base,
+                &title.resolved,
+                &title.stability_hooks,
+                rt.enabled,
+            )
+        };
+
+        // Initialize the bounded non-blocking Save-Free Boot state machine when save-free AOBs resolved.
+        let boot_machine = if title.save_free_boot.resolved_count() > 0 {
+            let mut bm = SaveFreeBootMachine::new(
+                DEFAULT_SAVEFREE_SPAWN_POS,
+                rt.config.ped_model,
+                Instant::now(),
+            );
+            // Set `g_DefaultSpawnPos` as early as possible before `CGame::InitSession` spawns LOCAL_PLAYER.
+            let mut ops = EngineBootOps::new(&title);
+            let _ = bm.step(&mut ops, Instant::now());
+            Some(bm)
+        } else {
+            None
+        };
+
         // Install OneSync ambient vehicle gate hook at `CVehicleFactory::CreateVehicle + 8`
         // (`call ValidateVehicleParams`; setting `rax = 0` triggers engine's own `test al, al; jz return_null`).
         let veh_gate_site = title.base + title.resolved.create_vehicle + 8;
@@ -961,6 +972,7 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
             None
         };
 
+        crate::discovery::bump_page_cache_epoch();
         BLOCK_STORY_SCRIPTS.store(false, Ordering::Relaxed);
         PENDING_LOCAL_SHOTS.store(0, Ordering::Relaxed);
         crate::world_sync::set_block_ambient_vehicles(false);
@@ -971,6 +983,9 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
         rt.weapon_fire_hook = weapon_fire_hook;
         rt.pause_ui_hooks = pause_ui_hooks;
         rt.story_purge_hooks = Some(story_purge_hooks);
+        rt.just_no_script_hooks = Some(just_no_script_hooks);
+        rt.stability_hooks = Some(stability_hooks);
+        rt.boot_machine = boot_machine;
         rt.pending_despawn_all = false;
         rt.pending_local_health = None;
         rt.pending_local_weapon = None;
@@ -1169,12 +1184,15 @@ pub fn mark_detaching() {
     crate::world_sync::set_block_ambient_vehicles(false);
     crate::pause_ui::deactivate();
     crate::story_purge::deactivate();
+    crate::boot_spawn::deactivate_just_no_script();
+    crate::stability_hooks::deactivate();
 }
 
 /// Cleanly disconnects and unhooks all `americasm_hook` trampolines (called ONLY on explicit
 /// `FreeLibrary` `DLL_PROCESS_DETACH` where `reserved == null`).
 pub fn detach() {
     mark_detaching();
+    crate::discovery::bump_page_cache_epoch();
     crate::overlay_d3d12::set_live_camera_source(None);
     crate::overlay_d3d12::uninstall_overlay_hooks();
     crate::crash::uninstall_veh_crash_handler();
@@ -1187,6 +1205,9 @@ pub fn detach() {
         rt.script_to_native_blips.clear();
         rt.active_speakers.clear();
         rt.prev_control_keys_down = 0;
+        rt.boot_machine = None;
+        rt.stability_hooks = None;
+        rt.just_no_script_hooks = None;
         rt.story_purge_hooks = None;
         rt.pause_ui_hooks = None;
         rt.weapon_fire_hook = None;
@@ -1731,20 +1752,32 @@ fn run_script_tick_inner(paused: bool) {
         return;
     };
 
-    // Refresh per-tick VirtualQuery PageCache epoch so reprotected pages are never stale across ticks.
-    crate::discovery::bump_page_cache_epoch();
-
     poll_transport_and_events(&mut rt);
+
+    let now = Instant::now();
+
+    // Advance the Save-Free Native RAGE9 Boot state machine on the main script tick thread
+    // BEFORE `if paused { return; }` so it can stream collision, spawn/unfreeze `LOCAL_PLAYER`,
+    // dismiss `CLoadingScreens`, fade in layers 0 & 2, and clear stuck pause flags on an empty `data-mp\`.
+    let pending_spawn_pos = rt.pending_respawn.as_ref().map(|r| r.pos);
+    if let Some(ref mut bm) = rt.boot_machine
+        && !bm.is_ready()
+    {
+        if let Some(pos) = pending_spawn_pos {
+            bm.set_spawn_pos(pos);
+        }
+        let mut ops = EngineBootOps::new(&title);
+        let _ = bm.step(&mut ops, now);
+    }
 
     // Never read/mutate live host engine entities while paused or on loading screens (`cl != 0`).
     if paused {
         return;
     }
 
-    let now = Instant::now();
     // Safely read LOCAL_PLAYER (untagged) and verify `in_play` (not on loading/frontend/pause UI
-    // + present in `PED_POOL`), then wait `WORLD_READY_SETTLE` (5 s) before activating story purge
-    // or `world_create_player` swaps so the game's native loading screen always finishes fading out!
+    // + present in `PED_POOL`). When Save-Free Boot has reached `Ready`, enter `world_ready`
+    // immediately; otherwise wait `WORLD_READY_SETTLE` (5 s) as safe fallback.
     let frontend_or_paused = is_frontend_or_paused(title.base, &title.extended_sync);
     let local_ped = read_u64_safe(title.base + title.resolved.local_player)
         .map(untag_ptr)
@@ -1753,30 +1786,36 @@ fn run_script_tick_inner(paused: bool) {
     let in_play = !frontend_or_paused
         && local_ped != 0
         && compute_local_ped_slot(ped_pool_global, local_ped).is_some();
+    let savefree_ready = rt.boot_machine.as_ref().is_some_and(SaveFreeBootMachine::is_ready);
     if !rt.world_ready {
         let occ = if in_play {
             ped_pool_occupied_count(ped_pool_global)
         } else {
             0
         };
-        if in_play && occ >= WORLD_READY_MIN_PEDS {
+        let ready_now = if savefree_ready {
+            in_play
+        } else if in_play && occ >= WORLD_READY_MIN_PEDS {
             let since = *rt.world_ready_since.get_or_insert(now);
-            if now.saturating_duration_since(since) >= WORLD_READY_SETTLE {
-                rt.world_ready = true;
-                crate::diag_log::log(
-                    "world_ready",
-                    &format!(
-                        "local_ped_active=true occupied_peds={occ} ui_flags={}",
-                        title.extended_sync.ui_frontend_active.is_some()
-                    ),
-                );
-                BLOCK_STORY_SCRIPTS
-                    .store(rt.config.switches.disable_story_missions, Ordering::Relaxed);
-                crate::pause_ui::sync_switches(true, &rt.config.switches);
-                crate::story_purge::sync_switches(true, &rt.config.switches);
-            }
+            now.saturating_duration_since(since) >= WORLD_READY_SETTLE
         } else {
             rt.world_ready_since = None;
+            false
+        };
+        if ready_now {
+            rt.world_ready = true;
+            let _ = rt.world_ready_since.get_or_insert(now);
+            crate::diag_log::log(
+                "world_ready",
+                &format!(
+                    "local_ped_active=true occupied_peds={occ} savefree_ready={savefree_ready} ui_flags={}",
+                    title.extended_sync.ui_frontend_active.is_some()
+                ),
+            );
+            BLOCK_STORY_SCRIPTS
+                .store(rt.config.switches.disable_story_missions, Ordering::Relaxed);
+            crate::pause_ui::sync_switches(true, &rt.config.switches);
+            crate::story_purge::sync_switches(true, &rt.config.switches);
         }
     } else if rt
         .world_ready_since
@@ -2113,6 +2152,15 @@ fn run_script_tick_inner(paused: bool) {
     if rt.world_ready && in_play {
         if rt.pending_despawn_all {
             rt.pending_despawn_all = false;
+            for (_, native_handle) in rt.script_to_native_blips.drain() {
+                mp_blip_allowlist_remove(native_handle);
+                // SAFETY: running on main script tick thread with valid `title`.
+                let _ = unsafe {
+                    engine_remove_native_blip(title.base, &title.world_3d_sync, native_handle)
+                };
+            }
+            mp_blip_allowlist_clear();
+            crate::discovery::bump_page_cache_epoch();
             // SAFETY: running on main script tick thread with valid `title`.
             unsafe { rt.world_sync.despawn_all(title) };
         } else if rt.transport.status() == ConnectionStatus::Connected
@@ -2120,10 +2168,25 @@ fn run_script_tick_inner(paused: bool) {
         {
             let rt_ref = &mut *rt;
             rt_ref.scratch_remote_peds.clear();
-            for (&pid, rp) in rt_ref.transport.remote_players() {
-                if let Some(st) = rp.latest_state() {
-                    rt_ref.scratch_remote_peds.push((pid, st.clone()));
-                }
+            for (pid, ist) in rt_ref.transport.sample_remote_players() {
+                rt_ref.scratch_remote_peds.push((
+                    pid,
+                    PlayerState {
+                        player_id: ist.player_id,
+                        pos: ist.pos,
+                        heading: ist.heading,
+                        vel: ist.vel,
+                        ped_model: ist.ped_model,
+                        weapon_hash: ist.weapon_hash,
+                        flags: ist.flags,
+                        veh_net_id: ist.veh_net_id,
+                        veh_model: ist.veh_model,
+                        veh_pos: ist.veh_pos,
+                        veh_heading: ist.veh_heading,
+                        seat_idx: ist.seat_idx,
+                        ..PlayerState::default()
+                    },
+                ));
             }
             rt_ref.scratch_remote_vehs.clear();
             for (&vid, vst) in rt_ref.transport.vehicles() {
@@ -2657,7 +2720,9 @@ fn read_local_player_state_with_vehicle(
         // 2. Live equipped weapon hash via AOB-resolved `ped_get_equipped_weapon_in_slot` / `ped_comp_weapon_get`.
         state.weapon_hash = unsafe { engine_read_ped_weapon_hash(base, cv, handle) };
 
-        // 3. Multi-seat vehicle occupancy (`PED_IN_VEHICLE_BIT = 0x20` at `[comp47 + 0x10]`, `veh_ptr` at `+0x898`).
+        // 3. Multi-seat vehicle occupancy (`PED_IN_VEHICLE_BIT = 0x20` at `[comp47 + 0x10]`, `veh_ptr` at `+0x898`)
+        //    with fallback to `PED_COMP_VEH_ALT_SLOT = 0x46` (`+0xdb2` flag, `+0xda0` ptr).
+        let mut seated_veh: Option<usize> = None;
         if let Some(comp47) =
             read_ped_component_ptr(base, ext, handle, PED_COMP_VEHICLE_SLOT, PED_VEHICLE_PTR_OFF + 8)
             && read_u8_safe(comp47 + PED_VEHICLE_FLAGS_OFF)
@@ -2665,6 +2730,20 @@ fn read_local_player_state_with_vehicle(
             && let Some(veh_ptr) = read_u64_safe(comp47 + PED_VEHICLE_PTR_OFF).map(untag_ptr)
             && veh_ptr != 0
             && read_u8_safe(veh_ptr + ENTITY_TYPE_OFF) == Some(ENTITY_TYPE_VEHICLE)
+        {
+            seated_veh = Some(veh_ptr);
+        }
+        if seated_veh.is_none()
+            && let Some(comp46) =
+                read_ped_component_ptr(base, ext, handle, PED_COMP_VEH_ALT_SLOT, PED_VEH_ALT_FLAG_OFF + 1)
+            && read_u8_safe(comp46 + PED_VEH_ALT_FLAG_OFF).is_some_and(|flag| (flag & 1) != 0)
+            && let Some(veh_ptr) = read_u64_safe(comp46 + PED_VEH_ALT_PTR_OFF).map(untag_ptr)
+            && veh_ptr != 0
+            && read_u8_safe(veh_ptr + ENTITY_TYPE_OFF) == Some(ENTITY_TYPE_VEHICLE)
+        {
+            seated_veh = Some(veh_ptr);
+        }
+        if let Some(veh_ptr) = seated_veh
             && let Some(veh_st) = read_local_player_state(veh_ptr)
             && veh_st.ped_model != 0
         {
@@ -3228,6 +3307,8 @@ mod tests {
             extended_sync: ResolvedExtendedSync::default(),
             combat_veh_sync: ResolvedCombatVehicleSync::default(),
             world_3d_sync: crate::discovery::ResolvedWorld3dSync::default(),
+            save_free_boot: crate::discovery::ResolvedSaveFreeBoot::default(),
+            stability_hooks: crate::discovery::ResolvedStabilityHooks::default(),
         };
 
         assert!(

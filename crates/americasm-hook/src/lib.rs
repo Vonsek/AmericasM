@@ -124,6 +124,23 @@ impl CallSiteHook {
         unsafe { Self::patch_with_stub(call_site, original_target, &stub, [None, None]) }
     }
 
+    /// Redirects the 5-byte `E8 rel32` instruction at `call_site` so `before_cb` runs
+    /// before the original callee and may set `regs.skip_call = 1` to skip calling the
+    /// original callee and return directly to `call_site + 5`.
+    ///
+    /// # Safety
+    /// `call_site` must point to a valid 5-byte `E8 rel32` instruction in executable memory,
+    /// and `user_data` must remain valid for the lifetime of this hook.
+    pub unsafe fn install_before_skippable(
+        call_site: usize,
+        before_cb: HookCallback,
+        user_data: usize,
+    ) -> Result<Self, HookError> {
+        let original_target = unsafe { decode_call_site(call_site)? };
+        let stub = asm::build_skippable_before_stub(original_target, before_cb, user_data);
+        unsafe { Self::patch_with_stub(call_site, original_target, &stub, [None, None]) }
+    }
+
     /// Panic-safe variant of [`Self::install_before`] that runs a Rust [`SafeHookCallback`]
     /// inside `std::panic::catch_unwind` at the FFI boundary.
     ///

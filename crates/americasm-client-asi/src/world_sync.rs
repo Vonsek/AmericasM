@@ -80,6 +80,20 @@ const MODEL_TYPE_MASK: u8 = 0x07;
 const MODEL_TYPE_VEHICLE: u8 = 5;
 const MODEL_TYPE_PED: u8 = 6;
 const MODEL_REQ_TIMEOUT: Duration = Duration::from_secs(10);
+const SPAWN_FAIL_COOLDOWN: Duration = Duration::from_secs(1);
+
+/// Vehicle interpolation buffer render delay (`100 ms` ring buffer for smooth 25–30 Hz playback).
+pub const VEH_INTERP_DELAY_MS: u64 = 100;
+
+/// Maximum bounded dead-reckoning horizon for vehicles when network snapshots stall (`250 ms`).
+pub const VEH_DEAD_RECKON_MAX_MS: u64 = 250;
+
+/// FiveM `netBlender.cpp` orientation correction deadzone (`0.08 rad` ~ 4.58 deg) eliminating
+/// micro-rotation jitter on synced vehicles.
+pub const VEH_ORIENT_DEADZONE_RAD: f32 = 0.08;
+
+/// Fixed ring-buffer capacity for [`VehicleInterpBuffer`] (zero per-tick heap allocations).
+pub const VEH_INTERP_RING_CAP: usize = 16;
 
 /// Explicit neutral relationship group assigned on remote ped spawn (`REL_NO_RELATIONSHIP`).
 const REL_GROUP_NO_RELATIONSHIP_HASH: u32 = 0x252f_f97d;
@@ -795,13 +809,212 @@ struct RemoteAvatar {
     last_pos: [f32; 3],
     last_heading: f32,
     last_portal_pos: [f32; 3],
-    track_vel_xy: [f32; 2],
-    smoothed_heading: f32,
+    loco: crate::locomotion::RemotePedLocoState,
     last_update: Instant,
     ai_configured: bool,
     equipped_weapon: u32,
     seated_veh: Option<(NetEntityId, i8)>,
     downed: bool,
+}
+
+/// One timestamped 6-DOF vehicle snapshot stored in [`VehicleInterpBuffer`].
+#[derive(Clone, Copy, Debug)]
+pub struct VehicleInterpSample {
+    pub recv_at: Instant,
+    pub pos: [f32; 3],
+    pub rot_quat: [f32; 4],
+    pub vel: [f32; 3],
+    pub ang_vel: [f32; 3],
+    pub steer_angle: f32,
+}
+
+/// Interpolated (or bounded dead-reckoned) 6-DOF vehicle pose output by [`VehicleInterpBuffer`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VehicleSampledPose {
+    pub pos: [f32; 3],
+    pub rot_quat: [f32; 4],
+    pub steer_angle: f32,
+    pub dead_reckoned: bool,
+}
+
+/// Fixed-size 100 ms ring buffer providing linear position interpolation, shortest-arc quaternion
+/// SLERP, bounded dead-reckoning (`<= 250 ms`), FiveM `0.08 rad` orientation deadzone, and smooth
+/// steering interpolation with zero heap allocations.
+#[derive(Clone, Debug)]
+pub struct VehicleInterpBuffer {
+    ring: [Option<VehicleInterpSample>; VEH_INTERP_RING_CAP],
+    head: usize,
+    len: usize,
+    last_applied_quat: [f32; 4],
+    last_pushed_pos: [f32; 3],
+    last_pushed_quat: [f32; 4],
+    last_pushed_vel: [f32; 3],
+    last_pushed_steer: f32,
+    has_pushed: bool,
+}
+
+impl Default for VehicleInterpBuffer {
+    fn default() -> Self {
+        Self::new([0.0, 0.0, 0.0, 1.0])
+    }
+}
+
+impl VehicleInterpBuffer {
+    pub fn new(initial_quat: [f32; 4]) -> Self {
+        let q = quat_normalize(initial_quat);
+        Self {
+            ring: [None; VEH_INTERP_RING_CAP],
+            head: 0,
+            len: 0,
+            last_applied_quat: q,
+            last_pushed_pos: [0.0; 3],
+            last_pushed_quat: q,
+            last_pushed_vel: [0.0; 3],
+            last_pushed_steer: 0.0,
+            has_pushed: false,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Pushes a new network snapshot into the 16-entry ring buffer. Deduplicates unchanged
+    /// snapshots arriving on the same frame so interpolation does not stall on stale timestamps.
+    pub fn push(
+        &mut self,
+        recv_at: Instant,
+        pos: [f32; 3],
+        rot_quat: [f32; 4],
+        vel: [f32; 3],
+        ang_vel: [f32; 3],
+        steer_angle: f32,
+    ) {
+        let clean_pos = [sanitize_f32(pos[0]), sanitize_f32(pos[1]), sanitize_f32(pos[2])];
+        let clean_quat = quat_normalize(rot_quat);
+        let clean_vel = [sanitize_f32(vel[0]), sanitize_f32(vel[1]), sanitize_f32(vel[2])];
+        let clean_ang = [
+            sanitize_f32(ang_vel[0]),
+            sanitize_f32(ang_vel[1]),
+            sanitize_f32(ang_vel[2]),
+        ];
+        let clean_steer = sanitize_f32(steer_angle).clamp(-1.2, 1.2);
+
+        if self.has_pushed {
+            let same_pos = dist_sq_3d(self.last_pushed_pos, clean_pos) < 1e-6;
+            let same_quat = quat_angle_between_rad(self.last_pushed_quat, clean_quat) < 1e-4;
+            let same_vel = dist_sq_3d(self.last_pushed_vel, clean_vel) < 1e-4;
+            let same_steer = (self.last_pushed_steer - clean_steer).abs() < 1e-4;
+            if same_pos && same_quat && same_vel && same_steer {
+                return;
+            }
+        }
+        self.last_pushed_pos = clean_pos;
+        self.last_pushed_quat = clean_quat;
+        self.last_pushed_vel = clean_vel;
+        self.last_pushed_steer = clean_steer;
+        self.has_pushed = true;
+
+        let sample = VehicleInterpSample {
+            recv_at,
+            pos: clean_pos,
+            rot_quat: clean_quat,
+            vel: clean_vel,
+            ang_vel: clean_ang,
+            steer_angle: clean_steer,
+        };
+        if self.len < VEH_INTERP_RING_CAP {
+            let idx = (self.head + self.len) % VEH_INTERP_RING_CAP;
+            self.ring[idx] = Some(sample);
+            self.len += 1;
+        } else {
+            self.ring[self.head] = Some(sample);
+            self.head = (self.head + 1) % VEH_INTERP_RING_CAP;
+        }
+    }
+
+    /// Samples the vehicle pose at `now - 100 ms` (linear position + shortest-arc quaternion SLERP
+    /// and smooth steering, or bounded `<= 250 ms` dead-reckoning past the latest snapshot) and
+    /// applies the FiveM `0.08 rad` orientation correction deadzone.
+    pub fn sample(&mut self, now: Instant) -> Option<VehicleSampledPose> {
+        if self.len == 0 {
+            return None;
+        }
+        let get = |i: usize| self.ring[(self.head + i) % VEH_INTERP_RING_CAP];
+        let oldest = get(0)?;
+        let latest = get(self.len - 1)?;
+
+        let render_at = now
+            .checked_sub(Duration::from_millis(VEH_INTERP_DELAY_MS))
+            .unwrap_or(oldest.recv_at);
+
+        let (pos, raw_quat, steer_angle, dead_reckoned) = if self.len == 1 || render_at >= latest.recv_at {
+            // Bounded dead-reckoning (`<= 250 ms`) forward from the latest snapshot.
+            let dt = render_at
+                .saturating_duration_since(latest.recv_at)
+                .min(Duration::from_millis(VEH_DEAD_RECKON_MAX_MS))
+                .as_secs_f32();
+            let pos = [
+                latest.pos[0] + latest.vel[0] * dt,
+                latest.pos[1] + latest.vel[1] * dt,
+                latest.pos[2] + latest.vel[2] * dt,
+            ];
+            let rot = integrate_quat_ang_vel(latest.rot_quat, latest.ang_vel, dt);
+            (pos, rot, latest.steer_angle, dt > 0.0)
+        } else if render_at <= oldest.recv_at {
+            (oldest.pos, oldest.rot_quat, oldest.steer_angle, false)
+        } else {
+            // Find bracketing pair `(a, b)` where `a.recv_at <= render_at <= b.recv_at`.
+            let mut pair = (oldest, latest);
+            for i in 0..(self.len - 1) {
+                if let (Some(a), Some(b)) = (get(i), get(i + 1))
+                    && render_at >= a.recv_at
+                    && render_at <= b.recv_at
+                {
+                    pair = (a, b);
+                    break;
+                }
+            }
+            let (a, b) = pair;
+            let span_s = b
+                .recv_at
+                .saturating_duration_since(a.recv_at)
+                .as_secs_f32();
+            let t = if span_s > 1e-6 {
+                (render_at
+                    .saturating_duration_since(a.recv_at)
+                    .as_secs_f32()
+                    / span_s)
+                    .clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let pos = [
+                a.pos[0] + (b.pos[0] - a.pos[0]) * t,
+                a.pos[1] + (b.pos[1] - a.pos[1]) * t,
+                a.pos[2] + (b.pos[2] - a.pos[2]) * t,
+            ];
+            let rot = quat_slerp_shortest(a.rot_quat, b.rot_quat, t);
+            let steer = a.steer_angle + (b.steer_angle - a.steer_angle) * t;
+            (pos, rot, steer, false)
+        };
+
+        // FiveM `netBlender.cpp` `0.08 rad` orientation correction deadzone.
+        let filtered_quat =
+            apply_orient_deadzone(self.last_applied_quat, raw_quat, VEH_ORIENT_DEADZONE_RAD);
+        self.last_applied_quat = filtered_quat;
+
+        Some(VehicleSampledPose {
+            pos,
+            rot_quat: filtered_quat,
+            steer_angle,
+            dead_reckoned,
+        })
+    }
 }
 
 struct RemoteVehicle {
@@ -811,6 +1024,7 @@ struct RemoteVehicle {
     model_hash: u64,
     last_pos: [f32; 3],
     last_rot_quat: [f32; 4],
+    interp: VehicleInterpBuffer,
     last_flags: u16,
     last_steer_angle: f32,
     last_plate: String,
@@ -844,7 +1058,9 @@ pub struct StandaloneWorldSync {
     avatars: HashMap<PlayerId, RemoteAvatar>,
     vehicles: HashMap<NetEntityId, RemoteVehicle>,
     pending_ped_models: HashMap<u64, PendingPedModel>,
+    ped_spawn_cooldown: HashMap<PlayerId, Instant>,
     pending_veh_models: HashMap<u64, Instant>,
+    veh_spawn_cooldown: HashMap<NetEntityId, Instant>,
     promoted_local_vehs: HashMap<usize, Instant>,
     pending_local_swap: Option<PendingLocalModelSwap>,
     env: EnvSyncState,
@@ -880,6 +1096,10 @@ impl StandaloneWorldSync {
 
     pub fn active_vehicle_count(&self) -> usize {
         self.vehicles.len()
+    }
+
+    pub fn active_prop_count(&self) -> usize {
+        self.replicated_props.len()
     }
 
     /// Returns the server `NetEntityId` if `veh_ptr` is a tracked server-synced vehicle (allowing
@@ -1415,6 +1635,16 @@ impl StandaloneWorldSync {
             unsafe { engine_ped_model_release(title.base, &ws, &mut swap.req) };
         }
         self.pending_veh_models.clear();
+        self.ped_spawn_cooldown.clear();
+        self.veh_spawn_cooldown.clear();
+        self.promoted_local_vehs.clear();
+        self.pending_doors.clear();
+        self.applied_doors.clear();
+        self.pending_anims.clear();
+        self.active_anims.clear();
+        self.applied_appearances.clear();
+        self.local_appearance_ped_ptr = 0;
+        self.replicated_props.clear();
         self.last_friendly_attack_local_ped = 0;
         release_world_env(title.base, &ws, &title.extended_sync, &mut self.env);
     }
@@ -1424,7 +1654,9 @@ impl StandaloneWorldSync {
         self.avatars.clear();
         self.vehicles.clear();
         self.pending_ped_models.clear();
+        self.ped_spawn_cooldown.clear();
         self.pending_veh_models.clear();
+        self.veh_spawn_cooldown.clear();
         self.promoted_local_vehs.clear();
         self.pending_local_swap = None;
         self.pending_doors.clear();
@@ -1464,10 +1696,20 @@ impl StandaloneWorldSync {
         }
         for i in 0..self.scratch_stale_peds.len() {
             let pid = self.scratch_stale_peds[i];
-            if let Some(av) = self.avatars.remove(&pid)
-                && is_valid_ped_entity(av.ped_ptr, av.handle, av.vtable)
-            {
-                unsafe { engine_destroy_ped(base, ws, av.ped_ptr) };
+            self.ped_spawn_cooldown.remove(&pid);
+            if let Some(av) = self.avatars.remove(&pid) {
+                if is_valid_ped_entity(av.ped_ptr, av.handle, av.vtable) {
+                    unsafe { engine_destroy_ped(base, ws, av.ped_ptr) };
+                }
+                crate::diag_log::log(
+                    "remote_ped_despawn",
+                    &format!(
+                        "pid={} handle=0x{:08x} active={}",
+                        pid.raw(),
+                        av.handle,
+                        self.avatars.len()
+                    ),
+                );
             }
         }
 
@@ -1506,11 +1748,20 @@ impl StandaloneWorldSync {
                 if st.ped_model == 0 || self.avatars.len() >= MAX_REMOTE_PEDS {
                     continue;
                 }
-                if let Some((ped_ptr, handle, vtable)) =
-                    unsafe { self.try_spawn_remote_ped(base, core, ws, st, now) }
+                if self
+                    .ped_spawn_cooldown
+                    .get(&pid)
+                    .is_some_and(|&until| now < until)
                 {
+                    continue;
+                }
+                if let Some((ped_ptr, handle, vtable)) =
+                    unsafe { self.try_spawn_remote_ped(base, core, ws, pid, st, now) }
+                {
+                    self.ped_spawn_cooldown.remove(&pid);
                     let ai_configured =
                         unsafe { configure_remote_ped_combat_ai(base, ext, handle) };
+                    let loco_ready = crate::locomotion::is_locomotion_ready(ext);
                     self.avatars.insert(
                         pid,
                         RemoteAvatar {
@@ -1521,14 +1772,27 @@ impl StandaloneWorldSync {
                             last_pos: st.pos,
                             last_heading: st.heading,
                             last_portal_pos: st.pos,
-                            track_vel_xy: [0.0; 2],
-                            smoothed_heading: sanitize_f32(st.heading),
+                            loco: crate::locomotion::RemotePedLocoState::with_initial_heading(
+                                st.heading,
+                            ),
                             last_update: now,
                             ai_configured,
                             equipped_weapon: 0,
                             seated_veh: None,
                             downed: false,
                         },
+                    );
+                    crate::diag_log::log(
+                        "remote_ped_spawn",
+                        &format!(
+                            "pid={} handle=0x{:08x} model=0x{:016x} ai={} loco={} active={}",
+                            pid.raw(),
+                            handle,
+                            st.ped_model,
+                            ai_configured,
+                            loco_ready,
+                            self.avatars.len()
+                        ),
                     );
                 }
                 continue;
@@ -1616,56 +1880,204 @@ impl StandaloneWorldSync {
             let has_reaction = unsafe { has_active_hit_reaction_or_ragdoll(base, ext, av.handle) };
             if should_yield_for_hit_reaction(has_reaction, drift_sq, force_snap) {
                 av.last_pos = engine_pos;
+                av.loco.track_vel_xy = [0.0; 2];
                 continue;
             }
 
-            if force_snap {
-                av.track_vel_xy = [0.0; 2];
-                av.smoothed_heading = sanitize_f32(st.heading);
-                unsafe {
-                    engine_set_ped_pos(base, ws, av.ped_ptr, target_pos, true, true);
-                    engine_set_ped_heading(base, ws, av.ped_ptr, av.smoothed_heading);
-                }
-                av.last_pos = target_pos;
-                av.last_heading = av.smoothed_heading;
-                av.last_portal_pos = target_pos;
-                continue;
-            }
-
-            // Smooth critically-damped position tracking (`0.18 s` smooth time, `14 m/s` max catch-up).
-            let (damped_pos, _) = compute_critically_damped_tracking(
+            // Compute FiveM `NetBlenderPedNetworkVelocity` preserving live engine `curVel.z`
+            // (gravity / stairs / curbs) unless vertical divergence exceeds `1.5 m`.
+            let cur_vel = read_ped_velocity(base, ext, av.handle).unwrap_or([0.0; 3]);
+            let (blended_net_vel, write_vel_z) = crate::locomotion::blend_ped_network_velocity(
                 engine_pos,
-                target_pos,
+                cur_vel,
+                st.pos,
                 st.vel,
-                &mut av.track_vel_xy,
-                dt_s,
+                LOCO_SMOOTH_TIME_SECS,
+                crate::locomotion::NET_BLENDER_MAX_VEL_DIFF_MPS,
             );
-            let next_heading = slerp_heading(av.smoothed_heading, st.heading, dt_s);
-            av.smoothed_heading = next_heading;
 
-            let move_target = damped_pos.unwrap_or(av.last_pos);
-            if damped_pos.is_none()
-                && is_remote_ped_stationary(av.last_pos, av.last_heading, move_target, next_heading)
-            {
-                continue;
-            }
-
-            if let Some(pos) = damped_pos {
-                let (update_portal, warp) =
-                    should_update_ped_portal(av.last_pos, av.last_portal_pos, pos, false);
-                unsafe {
-                    engine_set_ped_pos(base, ws, av.ped_ptr, pos, update_portal, warp);
-                }
-                av.last_pos = pos;
-                if update_portal {
+            // Drive remote ped via native RAGE9 locomotion tasks (`CTaskMoveGoToPointAndStandStill`
+            // + `CTaskComplexControlMovement` + `CTaskMoveAchieveHeading` + `SetDesiredHeading`)
+            // with FiveM `NetBlenderPedNetworkVelocity` blending for smooth walk/run/sprint.
+            let cmd = crate::locomotion::plan_remote_ped_locomotion(
+                &mut av.loco,
+                engine_pos,
+                av.last_heading,
+                target_pos,
+                st.heading,
+                st.vel,
+                dt_s,
+                force_snap,
+                now,
+            );
+            match cmd {
+                crate::locomotion::LocomotionCommand::HardSnap { pos, heading } => {
+                    unsafe {
+                        engine_set_ped_pos(base, ws, av.ped_ptr, pos, true, true);
+                        engine_set_ped_heading(base, ws, av.ped_ptr, heading);
+                    }
+                    write_ped_velocity(base, ext, av.handle, [0.0, 0.0, 0.0], true);
+                    av.last_pos = pos;
+                    av.last_heading = heading;
                     av.last_portal_pos = pos;
                 }
-            }
-            if angle_delta_rad(next_heading, av.last_heading).abs() >= 0.005 {
-                unsafe {
-                    engine_set_ped_heading(base, ws, av.ped_ptr, next_heading);
+                crate::locomotion::LocomotionCommand::GoToPoint {
+                    target,
+                    blend_ratio,
+                    desired_heading,
+                    damped_pos,
+                    tracking_vel_xy,
+                } => {
+                    let ok = unsafe {
+                        crate::locomotion::issue_go_to_point_task(
+                            base,
+                            ext,
+                            av.handle,
+                            target,
+                            blend_ratio,
+                        )
+                    };
+                    if ok {
+                        if !unsafe {
+                            crate::locomotion::set_ped_desired_heading(
+                                base,
+                                ext,
+                                av.handle,
+                                desired_heading,
+                            )
+                        } {
+                            unsafe { engine_set_ped_heading(base, ws, av.ped_ptr, desired_heading) };
+                        }
+                        if let Some(pos) = damped_pos {
+                            let (update_portal, warp) = should_update_ped_portal(
+                                av.last_pos,
+                                av.last_portal_pos,
+                                pos,
+                                false,
+                            );
+                            unsafe {
+                                engine_set_ped_pos(base, ws, av.ped_ptr, pos, update_portal, warp);
+                            }
+                            av.last_pos = pos;
+                            if update_portal {
+                                av.last_portal_pos = pos;
+                            }
+                        } else {
+                            av.last_pos = engine_pos;
+                        }
+                        if tracking_vel_xy.is_some() || write_vel_z {
+                            write_ped_velocity(
+                                base,
+                                ext,
+                                av.handle,
+                                blended_net_vel,
+                                write_vel_z,
+                            );
+                        }
+                        av.last_heading = desired_heading;
+                    } else {
+                        // Graceful fallback if locomotion AOBs or CTask pool are unavailable.
+                        av.loco.rollback_failed_move_task();
+                        let fallback_pos = damped_pos.unwrap_or(target_pos);
+                        let (update_portal, warp) = should_update_ped_portal(
+                            av.last_pos,
+                            av.last_portal_pos,
+                            fallback_pos,
+                            false,
+                        );
+                        unsafe {
+                            engine_set_ped_pos(
+                                base,
+                                ws,
+                                av.ped_ptr,
+                                fallback_pos,
+                                update_portal,
+                                warp,
+                            );
+                            engine_set_ped_heading(base, ws, av.ped_ptr, desired_heading);
+                        }
+                        if tracking_vel_xy.is_some() || write_vel_z {
+                            write_ped_velocity(
+                                base,
+                                ext,
+                                av.handle,
+                                blended_net_vel,
+                                write_vel_z,
+                            );
+                        }
+                        av.last_pos = fallback_pos;
+                        if update_portal {
+                            av.last_portal_pos = fallback_pos;
+                        }
+                        av.last_heading = desired_heading;
+                    }
                 }
-                av.last_heading = next_heading;
+                crate::locomotion::LocomotionCommand::StopAt { heading } => {
+                    let _ = unsafe {
+                        crate::locomotion::clear_primary_move_task(base, ext, av.handle)
+                    };
+                    if !unsafe {
+                        crate::locomotion::set_ped_desired_heading(base, ext, av.handle, heading)
+                    } {
+                        unsafe { engine_set_ped_heading(base, ws, av.ped_ptr, heading) };
+                    }
+                    // Preserve live engine Z velocity when stopping on stairs/slopes.
+                    write_ped_velocity(base, ext, av.handle, [0.0, 0.0, cur_vel[2]], false);
+                    av.last_pos = engine_pos;
+                    av.last_heading = heading;
+                }
+                crate::locomotion::LocomotionCommand::AchieveHeading { heading } => {
+                    let ok = unsafe {
+                        crate::locomotion::issue_achieve_heading_task(base, ext, av.handle, heading)
+                    };
+                    if ok {
+                        let _ = unsafe {
+                            crate::locomotion::set_ped_desired_heading(
+                                base, ext, av.handle, heading,
+                            )
+                        };
+                    } else {
+                        unsafe { engine_set_ped_heading(base, ws, av.ped_ptr, heading) };
+                    }
+                    av.last_pos = engine_pos;
+                    av.last_heading = heading;
+                }
+                crate::locomotion::LocomotionCommand::HoldNativeTask {
+                    desired_heading,
+                    update_heading,
+                    damped_pos,
+                    tracking_vel_xy,
+                } => {
+                    if let Some(pos) = damped_pos {
+                        let (update_portal, warp) =
+                            should_update_ped_portal(av.last_pos, av.last_portal_pos, pos, false);
+                        unsafe {
+                            engine_set_ped_pos(base, ws, av.ped_ptr, pos, update_portal, warp);
+                        }
+                        av.last_pos = pos;
+                        if update_portal {
+                            av.last_portal_pos = pos;
+                        }
+                    } else {
+                        av.last_pos = engine_pos;
+                    }
+                    if tracking_vel_xy.is_some() || write_vel_z {
+                        write_ped_velocity(base, ext, av.handle, blended_net_vel, write_vel_z);
+                    }
+                    if update_heading {
+                        if !unsafe {
+                            crate::locomotion::set_ped_desired_heading(
+                                base,
+                                ext,
+                                av.handle,
+                                desired_heading,
+                            )
+                        } {
+                            unsafe { engine_set_ped_heading(base, ws, av.ped_ptr, desired_heading) };
+                        }
+                        av.last_heading = desired_heading;
+                    }
+                }
             }
         }
     }
@@ -1675,6 +2087,7 @@ impl StandaloneWorldSync {
         base: usize,
         core: &ResolvedHostCore,
         ws: &ResolvedWorldSync,
+        pid: PlayerId,
         st: &PlayerState,
         now: Instant,
     ) -> Option<(usize, u32, usize)> {
@@ -1691,10 +2104,14 @@ impl StandaloneWorldSync {
             let spawned = unsafe {
                 engine_spawn_ped(base, core, ws, fw_model_id, &var12, st.pos, st.heading)
             };
-            if spawned.is_some()
-                && let Some(mut req) = self.pending_ped_models.remove(&model_hash)
-            {
-                unsafe { engine_ped_model_release(base, ws, &mut req.req) };
+            if spawned.is_some() {
+                if let Some(mut req) = self.pending_ped_models.remove(&model_hash) {
+                    unsafe { engine_ped_model_release(base, ws, &mut req.req) };
+                }
+            } else {
+                // Cooldown prevents 60 Hz spawn loops if pool allocation or validation ever fails.
+                self.ped_spawn_cooldown
+                    .insert(pid, now + SPAWN_FAIL_COOLDOWN);
             }
             return spawned;
         }
@@ -1746,6 +2163,7 @@ impl StandaloneWorldSync {
         }
         for i in 0..self.scratch_stale_vehs.len() {
             let vid = self.scratch_stale_vehs[i];
+            self.veh_spawn_cooldown.remove(&vid);
             if let Some(rv) = self.vehicles.remove(&vid)
                 && is_valid_vehicle_entity(rv.veh_ptr, rv.handle, rv.vtable)
             {
@@ -1776,12 +2194,22 @@ impl StandaloneWorldSync {
                 if st.model == 0 || self.vehicles.len() >= MAX_REMOTE_VEHICLES {
                     continue;
                 }
+                if self
+                    .veh_spawn_cooldown
+                    .get(&vid)
+                    .is_some_and(|&until| now < until)
+                {
+                    continue;
+                }
                 // Zero-flicker OneSync bind: if an untracked local vehicle with matching model sits
                 // within 4.5 m (e.g. just promoted by this client!), adopt it directly instead of
                 // spawning a duplicate on top of it!
                 if let Some((veh_ptr, handle, vtable)) =
                     self.try_adopt_matching_local_vehicle(base + core.veh_pool, st.model, st.pos)
                 {
+                    self.veh_spawn_cooldown.remove(&vid);
+                    let mut interp = VehicleInterpBuffer::new(st.rot_quat);
+                    interp.push(now, st.pos, st.rot_quat, st.vel, st.ang_vel, st.steer_angle);
                     self.vehicles.insert(
                         vid,
                         RemoteVehicle {
@@ -1790,7 +2218,8 @@ impl StandaloneWorldSync {
                             vtable,
                             model_hash: st.model,
                             last_pos: st.pos,
-                            last_rot_quat: st.rot_quat,
+                            last_rot_quat: quat_normalize(st.rot_quat),
+                            interp,
                             last_flags: 0,
                             last_steer_angle: 0.0,
                             last_plate: String::new(),
@@ -1829,6 +2258,9 @@ impl StandaloneWorldSync {
                 if let Some((veh_ptr, handle, vtable)) =
                     unsafe { engine_spawn_vehicle(base, core, ws, fw_model_id, st.pos, heading) }
                 {
+                    self.veh_spawn_cooldown.remove(&vid);
+                    let mut interp = VehicleInterpBuffer::new(st.rot_quat);
+                    interp.push(now, st.pos, st.rot_quat, st.vel, st.ang_vel, st.steer_angle);
                     self.vehicles.insert(
                         vid,
                         RemoteVehicle {
@@ -1837,7 +2269,8 @@ impl StandaloneWorldSync {
                             vtable,
                             model_hash: st.model,
                             last_pos: st.pos,
-                            last_rot_quat: st.rot_quat,
+                            last_rot_quat: quat_normalize(st.rot_quat),
+                            interp,
                             last_flags: 0,
                             last_steer_angle: 0.0,
                             last_plate: String::new(),
@@ -1850,6 +2283,9 @@ impl StandaloneWorldSync {
                     if let Some(rv) = self.vehicles.get_mut(&vid) {
                         unsafe { engine_apply_vehicle_visuals(base, cv, rv, st, state_bags) };
                     }
+                } else {
+                    self.veh_spawn_cooldown
+                        .insert(vid, now + SPAWN_FAIL_COOLDOWN);
                 }
                 continue;
             }
@@ -1857,35 +2293,55 @@ impl StandaloneWorldSync {
             let Some(rv) = self.vehicles.get_mut(&vid) else {
                 continue;
             };
-            // Always apply vehicle flags, steer angle, and entity state bag metadata (plate/colors/health).
-            unsafe { engine_apply_vehicle_visuals(base, cv, rv, st, state_bags) };
+            rv.interp
+                .push(now, st.pos, st.rot_quat, st.vel, st.ang_vel, st.steer_angle);
+
             // Never overwrite transform while the local player is the DRIVER (`seat_idx == 0`) of
             // this exact synced vehicle! Passengers (`seat_idx > 0`) MUST receive driver updates.
             if local_is_driver && local_veh_ptr == Some(rv.veh_ptr) {
+                unsafe { engine_apply_vehicle_visuals(base, cv, rv, st, state_bags) };
                 rv.last_pos = st.pos;
-                rv.last_rot_quat = st.rot_quat;
+                rv.last_rot_quat = quat_normalize(st.rot_quat);
                 continue;
             }
-            let pos_delta_sq = dist_sq_3d(rv.last_pos, st.pos);
-            let quat_dot = (rv.last_rot_quat[0] * st.rot_quat[0]
-                + rv.last_rot_quat[1] * st.rot_quat[1]
-                + rv.last_rot_quat[2] * st.rot_quat[2]
-                + rv.last_rot_quat[3] * st.rot_quat[3])
-                .abs();
-            if pos_delta_sq < 0.0001 && quat_dot > 0.9999 {
+
+            // Sample smooth 100 ms ring-buffered position + shortest-arc quaternion SLERP +
+            // bounded `<= 250 ms` dead-reckoning + FiveM `0.08 rad` orientation deadzone.
+            let sampled = rv.interp.sample(now).unwrap_or(VehicleSampledPose {
+                pos: st.pos,
+                rot_quat: quat_normalize(st.rot_quat),
+                steer_angle: st.steer_angle,
+                dead_reckoned: false,
+            });
+            let mut smoothed_st = st.clone();
+            smoothed_st.steer_angle = sampled.steer_angle;
+            unsafe { engine_apply_vehicle_visuals(base, cv, rv, &smoothed_st, state_bags) };
+
+            let pos_delta_sq = dist_sq_3d(rv.last_pos, sampled.pos);
+            let orient_delta = quat_angle_between_rad(rv.last_rot_quat, sampled.rot_quat);
+            if pos_delta_sq < 0.0001 && orient_delta < 0.001 {
                 continue;
             }
             let warp = pos_delta_sq > PED_PORTAL_WARP_DIST_SQ;
             let old_w = read_entity_mat_w_lanes(rv.veh_ptr);
-            if st.rot_quat.iter().all(|v| v.is_finite()) && quat_norm_sq(st.rot_quat) > 0.25 {
+            if sampled.rot_quat.iter().all(|v| v.is_finite()) && quat_norm_sq(sampled.rot_quat) > 0.25
+            {
                 unsafe {
-                    engine_set_veh_matrix(base, ws, rv.veh_ptr, st.pos, st.rot_quat, old_w, warp);
+                    engine_set_veh_matrix(
+                        base,
+                        ws,
+                        rv.veh_ptr,
+                        sampled.pos,
+                        sampled.rot_quat,
+                        old_w,
+                        warp,
+                    );
                 }
             } else {
-                unsafe { engine_set_veh_pos(base, ws, rv.veh_ptr, st.pos, warp) };
+                unsafe { engine_set_veh_pos(base, ws, rv.veh_ptr, sampled.pos, warp) };
             }
-            rv.last_pos = st.pos;
-            rv.last_rot_quat = st.rot_quat;
+            rv.last_pos = sampled.pos;
+            rv.last_rot_quat = sampled.rot_quat;
         }
     }
 
@@ -2080,6 +2536,107 @@ pub fn ped_sync_stride_for_dist_sq(dist_sq: f32) -> u64 {
 pub fn normalize_streamed_var12(mut var12: [u8; 12]) -> [u8; 12] {
     var12[0x0a] = 1;
     var12
+}
+
+/// Normalizes a quaternion `[x, y, z, w]` cleanly, falling back to identity `[0, 0, 0, 1]`.
+#[inline]
+pub fn quat_normalize(q: [f32; 4]) -> [f32; 4] {
+    let x = sanitize_f32(q[0]);
+    let y = sanitize_f32(q[1]);
+    let z = sanitize_f32(q[2]);
+    let w = sanitize_f32(q[3]);
+    let n = (x * x + y * y + z * z + w * w).sqrt();
+    if n.is_finite() && n > 1e-6 {
+        [x / n, y / n, z / n, w / n]
+    } else {
+        [0.0, 0.0, 0.0, 1.0]
+    }
+}
+
+/// Shortest-arc spherical linear interpolation (`SLERP`) between two quaternions `[x, y, z, w]`.
+#[inline]
+pub fn quat_slerp_shortest(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    let qa = quat_normalize(a);
+    let mut qb = quat_normalize(b);
+    let t = sanitize_f32(t).clamp(0.0, 1.0);
+    let mut dot = qa[0] * qb[0] + qa[1] * qb[1] + qa[2] * qb[2] + qa[3] * qb[3];
+    if dot < 0.0 {
+        dot = -dot;
+        qb = [-qb[0], -qb[1], -qb[2], -qb[3]];
+    }
+    if dot > 0.9995 {
+        return quat_normalize([
+            qa[0] + (qb[0] - qa[0]) * t,
+            qa[1] + (qb[1] - qa[1]) * t,
+            qa[2] + (qb[2] - qa[2]) * t,
+            qa[3] + (qb[3] - qa[3]) * t,
+        ]);
+    }
+    let theta_0 = dot.clamp(-1.0, 1.0).acos();
+    let sin_theta_0 = theta_0.sin();
+    if sin_theta_0.abs() < 1e-6 {
+        return qa;
+    }
+    let theta = theta_0 * t;
+    let s0 = (theta_0 - theta).sin() / sin_theta_0;
+    let s1 = theta.sin() / sin_theta_0;
+    quat_normalize([
+        qa[0] * s0 + qb[0] * s1,
+        qa[1] * s0 + qb[1] * s1,
+        qa[2] * s0 + qb[2] * s1,
+        qa[3] * s0 + qb[3] * s1,
+    ])
+}
+
+/// Shortest angular difference (radians, `0..=pi`) between two quaternions.
+#[inline]
+pub fn quat_angle_between_rad(a: [f32; 4], b: [f32; 4]) -> f32 {
+    let qa = quat_normalize(a);
+    let qb = quat_normalize(b);
+    let dot = (qa[0] * qb[0] + qa[1] * qb[1] + qa[2] * qb[2] + qa[3] * qb[3])
+        .abs()
+        .clamp(0.0, 1.0);
+    2.0 * dot.acos()
+}
+
+/// Applies FiveM `netBlender.cpp`'s orientation correction deadzone (`0.08 rad` ~ 4.58 deg):
+/// retains `current` whenever the shortest angular difference to `target` is `< deadzone_rad`.
+#[inline]
+pub fn apply_orient_deadzone(current: [f32; 4], target: [f32; 4], deadzone_rad: f32) -> [f32; 4] {
+    let cur = quat_normalize(current);
+    let tgt = quat_normalize(target);
+    if quat_angle_between_rad(cur, tgt) < sanitize_f32(deadzone_rad).max(0.0) {
+        cur
+    } else {
+        tgt
+    }
+}
+
+/// Integrates angular velocity `ang_vel` (`rad/s`) onto unit quaternion `q` over `dt_s`.
+#[inline]
+fn integrate_quat_ang_vel(q: [f32; 4], ang_vel: [f32; 3], dt_s: f32) -> [f32; 4] {
+    let q = quat_normalize(q);
+    let dt = sanitize_f32(dt_s).max(0.0);
+    if dt <= 1e-6 {
+        return q;
+    }
+    let wx = sanitize_f32(ang_vel[0]);
+    let wy = sanitize_f32(ang_vel[1]);
+    let wz = sanitize_f32(ang_vel[2]);
+    let mag = (wx * wx + wy * wy + wz * wz).sqrt();
+    if mag <= 1e-5 {
+        return q;
+    }
+    let half_angle = 0.5 * mag * dt;
+    let s = half_angle.sin() / mag;
+    let dq = [wx * s, wy * s, wz * s, half_angle.cos()];
+    // Hamilton product `dq * q` (world-frame angular velocity step).
+    quat_normalize([
+        dq[3] * q[0] + dq[0] * q[3] + dq[1] * q[2] - dq[2] * q[1],
+        dq[3] * q[1] - dq[0] * q[2] + dq[1] * q[3] + dq[2] * q[0],
+        dq[3] * q[2] + dq[0] * q[1] - dq[1] * q[0] + dq[2] * q[3],
+        dq[3] * q[3] - dq[0] * q[0] - dq[1] * q[1] - dq[2] * q[2],
+    ])
 }
 
 /// Builds a 16-byte aligned host engine sector-encoded `SectorMat34V` from position, quaternion, and
@@ -2552,13 +3109,104 @@ unsafe fn engine_spawn_ped(
     params.write_u32(0xa0, REL_GROUP_NO_RELATIONSHIP_HASH);
 
     let ped = untag_ptr(unsafe { create(params.0.as_mut_ptr()) });
-    if ped < MIN_USER_ADDR || read_u8_safe(ped + ENTITY_TYPE_OFF) != Some(ENTITY_TYPE_PED) {
+    if ped < MIN_USER_ADDR {
+        return None;
+    }
+    let ent_type = read_u8_safe(ped + ENTITY_TYPE_OFF);
+    if ent_type != Some(ENTITY_TYPE_PED) {
+        crate::diag_log::log(
+            "remote_ped_spawn_reject",
+            &format!("ped=0x{ped:x} ent_type={ent_type:?} expected={ENTITY_TYPE_PED}"),
+        );
+        unsafe { engine_destroy_ped(base, ws, ped) };
         return None;
     }
     unsafe { post_create(ped as *mut u8, 0, 1) };
-    let handle = read_u32_safe(ped + ENTITY_HANDLE_OFF)?;
-    let vtable = read_usize_safe(ped).filter(|&v| v >= MIN_USER_ADDR)?;
+    let Some(handle) = read_u32_safe(ped + ENTITY_HANDLE_OFF).filter(|&h| h != 0) else {
+        unsafe { engine_destroy_ped(base, ws, ped) };
+        return None;
+    };
+    let Some(vtable) = read_usize_safe(ped).filter(|&v| v >= MIN_USER_ADDR) else {
+        unsafe { engine_destroy_ped(base, ws, ped) };
+        return None;
+    };
     Some((ped, handle, vtable))
+}
+
+fn read_u16_safe(addr: usize) -> Option<u16> {
+    if addr < MIN_USER_ADDR || !is_readable_range(addr, 2) {
+        return None;
+    }
+    Some(unsafe { (addr as *const u16).read_unaligned() })
+}
+
+fn resolve_ped_physics_comp(
+    base: usize,
+    ext: &ResolvedExtendedSync,
+    ped_handle: u32,
+) -> Option<usize> {
+    let (Some(stride_rva), Some(map_rva), Some(pools_rva)) =
+        (ext.ped_comp_stride, ext.ped_comp_map, ext.ped_comp_pools)
+    else {
+        return None;
+    };
+    if !is_plausible_user_ptr(base) || !is_valid_ped_handle(ped_handle) {
+        return None;
+    }
+    let ped_idx = (ped_handle & 0x1_ffff) as usize;
+    let stride = read_u32_safe(base + stride_rva).unwrap_or(0) as usize;
+    let map_ptr = read_usize_safe(base + map_rva)
+        .map(|p| untag_ptr(p as u64))
+        .unwrap_or(0);
+    let pools_ptr = read_usize_safe(base + pools_rva)
+        .map(|p| untag_ptr(p as u64))
+        .unwrap_or(0);
+    if stride <= PED_COMP_PHYSICS_SLOT || map_ptr < MIN_USER_ADDR || pools_ptr < MIN_USER_ADDR {
+        return None;
+    }
+    let slot_addr = map_ptr.saturating_add((ped_idx * stride + PED_COMP_PHYSICS_SLOT) * 2);
+    let comp_idx = read_u16_safe(slot_addr).filter(|&idx| idx != 0xffff)?;
+    let pool_base = read_usize_safe(pools_ptr + PED_COMP_PHYSICS_SLOT * 16)
+        .map(|p| untag_ptr(p as u64))
+        .unwrap_or(0);
+    let elem_size = read_usize_safe(pools_ptr + PED_COMP_PHYSICS_SLOT * 16 + 8).unwrap_or(0);
+    if pool_base < MIN_USER_ADDR || elem_size < PED_PHYSICS_VEL_OFF + 16 {
+        return None;
+    }
+    Some(pool_base.saturating_add(usize::from(comp_idx) * elem_size))
+}
+
+/// Reads live `[vx, vy, vz]` velocity from `PED_COMP_PHYSICS` (`0x32`, `+0x620`) so FiveM
+/// `NetBlenderPedNetworkVelocity` can preserve live engine `curVel.z` (gravity/stairs/curbs).
+fn read_ped_velocity(
+    base: usize,
+    ext: &ResolvedExtendedSync,
+    ped_handle: u32,
+) -> Option<[f32; 3]> {
+    let comp = resolve_ped_physics_comp(base, ext, ped_handle)?;
+    let vx = read_f32_safe(comp + PED_PHYSICS_VEL_OFF)?;
+    let vy = read_f32_safe(comp + PED_PHYSICS_VEL_OFF + 4)?;
+    let vz = read_f32_safe(comp + PED_PHYSICS_VEL_OFF + 8)?;
+    (vx.is_finite() && vy.is_finite() && vz.is_finite()).then_some([vx, vy, vz])
+}
+
+/// Writes blended velocity into `PED_COMP_PHYSICS` (`0x32`, `+0x620`), strictly leaving engine `Z`
+/// untouched unless `write_z == true` (`|dz| > 1.5 m`).
+fn write_ped_velocity(
+    base: usize,
+    ext: &ResolvedExtendedSync,
+    ped_handle: u32,
+    vel: [f32; 3],
+    write_z: bool,
+) {
+    let Some(comp) = resolve_ped_physics_comp(base, ext, ped_handle) else {
+        return;
+    };
+    let _ = write_f32_safe(comp + PED_PHYSICS_VEL_OFF, sanitize_f32(vel[0]));
+    let _ = write_f32_safe(comp + PED_PHYSICS_VEL_OFF + 4, sanitize_f32(vel[1]));
+    if write_z {
+        let _ = write_f32_safe(comp + PED_PHYSICS_VEL_OFF + 8, sanitize_f32(vel[2]));
+    }
 }
 
 unsafe fn engine_destroy_ped(base: usize, ws: &ResolvedWorldSync, ped: usize) {
@@ -2781,15 +3429,30 @@ unsafe fn engine_spawn_vehicle(
 
     let _mp_spawn_guard = MpVehSpawnGuard::enter();
     let veh = untag_ptr(unsafe { create(params.0.as_mut_ptr()) });
-    if veh < MIN_USER_ADDR || read_u8_safe(veh + ENTITY_TYPE_OFF) != Some(ENTITY_TYPE_VEHICLE) {
+    if veh < MIN_USER_ADDR {
+        return None;
+    }
+    let ent_type = read_u8_safe(veh + ENTITY_TYPE_OFF);
+    if ent_type != Some(ENTITY_TYPE_VEHICLE) {
+        crate::diag_log::log(
+            "remote_veh_spawn_reject",
+            &format!("veh=0x{veh:x} ent_type={ent_type:?} expected={ENTITY_TYPE_VEHICLE}"),
+        );
+        unsafe { engine_destroy_vehicle(base, ws, veh) };
         return None;
     }
     unsafe {
         finalize(veh as *mut u8, params.0.as_mut_ptr());
         queue_add(veh as *mut u8, 0);
     }
-    let handle = read_u32_safe(veh + ENTITY_HANDLE_OFF)?;
-    let vtable = read_usize_safe(veh).filter(|&v| v >= MIN_USER_ADDR)?;
+    let Some(handle) = read_u32_safe(veh + ENTITY_HANDLE_OFF).filter(|&h| h != 0) else {
+        unsafe { engine_destroy_vehicle(base, ws, veh) };
+        return None;
+    };
+    let Some(vtable) = read_usize_safe(veh).filter(|&v| v >= MIN_USER_ADDR) else {
+        unsafe { engine_destroy_vehicle(base, ws, veh) };
+        return None;
+    };
     Some((veh, handle, vtable))
 }
 
