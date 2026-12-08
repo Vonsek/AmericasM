@@ -1970,11 +1970,11 @@ fn soak_wan_5pct_loss_jitter_and_reordering() {
     }
     assert_eq!(server.stats().real_players, WAN_CLIENTS);
 
-    // Phase 2: Sustained 2.8s WAN chaos soak (~140 server ticks @ 50 Hz -> exceeds both
+    // Phase 2: Sustained 7s WAN chaos soak (~140 server ticks @ 50 Hz -> exceeds both
     // PLAYER_MODEL_REFRESH_DIVISOR=90 and VEHICLE_MODEL_REFRESH_DIVISOR=60 so any dropped
     // initial `first_sync` model packet MUST recover via periodic refresh!).
     let soak_start = Instant::now();
-    let soak_duration = Duration::from_millis(2_800);
+    let soak_duration = Duration::from_millis(7_000);
     let mut last_send = Instant::now() - Duration::from_millis(25);
     let mut tick_idx: u32 = 0;
     let mut bags_pushed: usize = 0;
@@ -2007,7 +2007,8 @@ fn soak_wan_5pct_loss_jitter_and_reordering() {
                         .iter()
                         .find(|v| v.owner == pid && v.model == expected_model)
                         .map(|v| v.net_id);
-                    if assigned_vid.is_some() || tick_idx <= 2 || tick_idx.is_multiple_of(8) {
+                    // Create once after player state has landed (>160 ms); retry only after 400 ms so no duplicate NONE creates race.
+                    if assigned_vid.is_some() || tick_idx % 16 == 8 {
                         c.send_vehicle_state(&VehicleState {
                             net_id: assigned_vid.unwrap_or(NetEntityId::NONE),
                             owner: pid,
