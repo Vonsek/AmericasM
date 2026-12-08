@@ -50,16 +50,22 @@ const WORLD_READY_MIN_PEDS: u32 = 4;
 /// and `world_create_player` model swaps (prevents deadlocking native loading-screen fade-out).
 const WORLD_READY_SETTLE: Duration = Duration::from_secs(5);
 
-/// Default story/mission/prologue script program hashes blocked once
-/// `world_ready` is true and `switches.disable_story_missions` is enabled.
+/// Default story/mission script program hashes blocked once `world_ready` is true and
+/// `switches.disable_story_missions` is enabled.
+///
+/// NOTE: `0xb5dd_d565` is intentionally excluded because suppressing it on fresh/Prologue saves
+/// deadlocks the native loading screen before the 3D world finishes fading in.
 pub const STORY_DENY_HASHES: &[u32] = &[
     0xf024_c932,
-    0xb5dd_d565,
     0x71bd_9cf7,
     0x2163_727e,
     0xf7ca_b3c1,
     0x72e7_3a29,
     0x41b6_3fe9,
+    0x010a_7b89,
+    0x074c_5c69,
+    0x4f92_9213,
+    0xc665_60e7,
 ];
 
 /// Strips low 4-bit host engine pointer tags (`ptr & !0x0f`).
@@ -190,19 +196,42 @@ pub fn ensure_initialized_from_hinst() {
 /// Starts the background PEB/VAD title discovery thread safely outside `DllMain` (no-op in SP).
 pub fn start_discovery_thread() -> bool {
     ensure_initialized_from_hinst();
-    let (enabled, dll_dir, masterlist_url) = {
+    let (enabled, dll_dir, masterlist_url, data_mp_dir) = {
         let Ok(mut rt) = runtime_lock().lock() else {
             return false;
         };
         if !rt.enabled {
             rt.enabled = is_mp_enabled(rt.dll_dir.as_deref());
         }
-        (rt.enabled, rt.dll_dir.clone(), rt.masterlist_url.clone())
+        let cfg_dir = rt
+            .effective_config_path()
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| crate::isolation::resolve_data_dir(rt.dll_dir.as_deref()));
+        (
+            rt.enabled,
+            rt.dll_dir.clone(),
+            rt.masterlist_url.clone(),
+            cfg_dir,
+        )
     };
     if !enabled {
         return false;
     }
     crate::diag_log::init_session(dll_dir.as_deref(), is_host_ui_active(), &masterlist_url);
+    // Seed the isolated `data-mp` freeroam bootstrap save BEFORE the title reads `7952987A/saves`
+    // (100% SP safe: strictly refuses `data/` and is idempotent via `.americasm-freeroam-seed-v1`).
+    match crate::freeroam_seed::ensure_mp_freeroam_save_seeded(&data_mp_dir) {
+        Ok(true) => crate::diag_log::log(
+            "freeroam_seed",
+            &format!("seeded=true dir={}", data_mp_dir.display()),
+        ),
+        Ok(false) => {}
+        Err(err) => crate::diag_log::log(
+            "freeroam_seed",
+            &format!("seeded=false err={err} dir={}", data_mp_dir.display()),
+        ),
+    }
     if DISCOVERY_STARTED.swap(true, Ordering::AcqRel) {
         return true;
     }
@@ -654,6 +683,15 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
         );
 
         let ini_path = rt.effective_config_path();
+        if let Some(mp_dir) = ini_path.parent()
+            && !mp_dir.as_os_str().is_empty()
+            && let Ok(true) = crate::freeroam_seed::ensure_mp_freeroam_save_seeded(mp_dir)
+        {
+            crate::diag_log::log(
+                "freeroam_seed",
+                &format!("seeded=true source=attach dir={}", mp_dir.display()),
+            );
+        }
         rt.config = MpConfig::load_or_default(&ini_path);
         let env_server = std::env::var("AMERICASM_SERVER")
             .ok()
@@ -1301,7 +1339,7 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
                         if !full_name.is_empty() {
                             rt.config.nickname = full_name;
                         }
-                        if app.ped_model != 0 {
+                        if rt.world_ready && app.ped_model != 0 {
                             rt.world_sync.queue_local_model_swap(app.ped_model);
                         }
                     }
@@ -1443,6 +1481,11 @@ fn run_script_tick_inner(paused: bool) {
         } else {
             rt.world_ready_since = None;
         }
+    } else if rt
+        .world_ready_since
+        .is_some_and(|since| now.saturating_duration_since(since) >= Duration::from_secs(20))
+    {
+        crate::story_purge::enable_anim_scene_purge();
     }
 
     let (mut local_state, mut local_veh_ptr) = if in_play {

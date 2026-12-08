@@ -521,6 +521,7 @@ pub fn apply_verified_staged_update(
     ));
 
     apply_transactional_swaps(&plan)?;
+    let _ = crate::locator::seed_mp_freeroam_save(target_dir)?;
     let _ = crate::locator::write_launcher_script(target_dir)?;
 
     Ok(UpdateApplyReport {

@@ -8,6 +8,7 @@ pub mod client_resources;
 pub mod crash;
 pub mod diag_log;
 pub mod discovery;
+pub mod freeroam_seed;
 pub mod host_abi;
 pub mod isolation;
 pub mod overlay_d3d12;

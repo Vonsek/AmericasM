@@ -219,6 +219,12 @@ pub struct ResolvedExtendedSync {
     pub user_pause: Option<usize>,
     pub menu_pause: Option<usize>,
     pub sys_pause: Option<usize>,
+    // Boot Account Picker auto-confirm + intro skip (MP-only, AOB-resolved).
+    pub account_picker_refresh_site: Option<usize>,
+    pub fn_get_active_signed_in_user: Option<usize>,
+    pub g_user_mgr: Option<usize>,
+    pub fn_get_default_pad_index: Option<usize>,
+    pub g_skip_to_iis: Option<usize>,
 }
 
 impl ResolvedExtendedSync {
@@ -257,6 +263,11 @@ impl ResolvedExtendedSync {
             user_pause: get(&["user_pause"]),
             menu_pause: get(&["menu_pause"]),
             sys_pause: get(&["sys_pause"]),
+            account_picker_refresh_site: get(&["account_picker_refresh_site"]),
+            fn_get_active_signed_in_user: get(&["fn_get_active_signed_in_user"]),
+            g_user_mgr: get(&["g_user_mgr"]),
+            fn_get_default_pad_index: get(&["fn_get_default_pad_index"]),
+            g_skip_to_iis: get(&["g_skip_to_iis"]),
         }
     }
 

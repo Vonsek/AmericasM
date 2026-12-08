@@ -521,3 +521,35 @@ pattern = "80 3D ?? ?? ?? ?? 00 0F 95 C0 C3 CC CC CC CC CC 41 57 41 56 41 55 41 
 resolve = "rip_rel32"
 disp_offset = 2
 instr_end_offset = 7
+
+[[signatures]]
+name = "account_picker_refresh_site"
+pattern = "77 6F 0A 00 84 C0 74 05 E8 ?? ?? ?? ?? 48 89 F1 E8 ?? ?? ?? ?? 80 BE 81 00 00 00 01 0F 85 9C 00 00 00 80 BE 82 00 00 00 01 0F 85 8F 00 00 00"
+resolve = "direct"
+offset = 16
+
+[[signatures]]
+name = "fn_get_active_signed_in_user"
+pattern = "00 3D AB 88 A2 BB 0F 85 A7 00 00 00 E8 ?? ?? ?? ?? 48 89 44 24 20 48 85 C0 75 55 48 8B 56 78"
+resolve = "call_rel32"
+call_offset = 12
+
+[[signatures]]
+name = "g_user_mgr"
+pattern = "48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 85 C0 74 57 4C 8D 74 24 40 48 8D 7C 24 30"
+resolve = "rip_rel32"
+disp_offset = 3
+instr_end_offset = 7
+
+[[signatures]]
+name = "fn_get_default_pad_index"
+pattern = "E9 0B 00 00 00 CC CC CC CC CC CC CC CC CC CC CC 8B 05 ?? ?? ?? ?? C3 CC CC CC CC CC CC CC CC CC 48 83 EC 28 48 89 CA 48 8B 89 90 00 00 00 E8 ?? ?? ?? ?? B0 01 48 83 C4 28 C3"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "g_skip_to_iis"
+pattern = "FF 15 ?? ?? ?? ?? 85 C0 75 07 C6 05 ?? ?? ?? ?? 01 48 83 C4 28 C3 CC CC CC CC CC CC CC CC 56 57 48 83 EC 28 48 8B 3D ?? ?? ?? ?? 48 85 FF"
+resolve = "rip_rel32"
+disp_offset = 12
+instr_end_offset = 17

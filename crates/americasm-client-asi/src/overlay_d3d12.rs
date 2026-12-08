@@ -91,21 +91,21 @@ pub fn update_hud_snapshot(snapshot: InWorldHudSnapshot) {
 
 /// Transitions the standalone overlay into Loading state with a specific stage.
 pub fn notify_loading_stage(stage: LoadingStage) {
-    if let Ok(mut st) = overlay_state_lock().try_lock() {
+    if let Ok(mut st) = overlay_state_lock().lock() {
         st.ui.set_loading_stage(stage);
     }
 }
 
 /// Transitions the standalone overlay into InWorld HUD mode.
 pub fn notify_entered_world() {
-    if let Ok(mut st) = overlay_state_lock().try_lock() {
+    if let Ok(mut st) = overlay_state_lock().lock() {
         st.ui.enter_world();
     }
 }
 
 /// Transitions the standalone overlay back to the Startup Server Browser.
 pub fn notify_disconnected(reason: Option<String>) {
-    if let Ok(mut st) = overlay_state_lock().try_lock() {
+    if let Ok(mut st) = overlay_state_lock().lock() {
         st.ui.return_to_browser(reason);
     }
 }
@@ -119,21 +119,21 @@ pub fn push_incoming_chat(line: String) {
 
 /// Opens the standalone Design #2 RP Character Creator modal on first login.
 pub fn notify_character_required(default_name: &str) {
-    if let Ok(mut st) = overlay_state_lock().try_lock() {
+    if let Ok(mut st) = overlay_state_lock().lock() {
         st.ui.open_character_creator(default_name);
     }
 }
 
 /// Closes the standalone RP Character Creator modal once character creation succeeds or loads.
 pub fn notify_character_ready() {
-    if let Ok(mut st) = overlay_state_lock().try_lock() {
+    if let Ok(mut st) = overlay_state_lock().lock() {
         st.ui.close_character_creator();
     }
 }
 
 /// Shows an error banner inside the RP Character Creator modal.
 pub fn notify_character_error(msg: String) {
-    if let Ok(mut st) = overlay_state_lock().try_lock() {
+    if let Ok(mut st) = overlay_state_lock().lock() {
         st.ui.set_creator_error(msg);
     }
 }
