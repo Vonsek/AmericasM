@@ -1,0 +1,317 @@
+use std::fs;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use americasm_vfs::{
+    AssetCategory, AsyncBulkQueue, MountTable, ResourceCacheStore, STANDARD_VFS_BUDGET_BYTES,
+    HIGH_VFS_BUDGET_BYTES, VfsError, default_vfs_budget_for_profile, read_bulk,
+};
+use americasm_proto::ServerProfile;
+
+fn temp_cache_dir(label: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "americasm_vfs_test_{label}_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn pso_safe_asset_classification_and_traversal_rejection() {
+    assert_eq!(
+        AssetCategory::classify_path("stream/custom_car.yft").unwrap(),
+        AssetCategory::Vehicle
+    );
+    assert_eq!(
+        AssetCategory::classify_path("stream/hoodie.ydd").unwrap(),
+        AssetCategory::Clothing
+    );
+    assert_eq!(
+        AssetCategory::classify_path("stream/vice_plaza.ymap").unwrap(),
+        AssetCategory::Map
+    );
+    assert_eq!(
+        AssetCategory::classify_path("stream/car_livery.ytd").unwrap(),
+        AssetCategory::Texture
+    );
+    assert_eq!(
+        AssetCategory::classify_path("stream/siren.awc").unwrap(),
+        AssetCategory::Audio
+    );
+
+    // Custom shaders & executables MUST be rejected to keep LARP's PSO cache 100% untouched!
+    for evil in [
+        "stream/override.fxc",
+        "stream/pixel.cso",
+        "stream/custom.dxil",
+        "stream/custom.pso",
+        "stream/shader.hlsl",
+        "stream/payload.dll",
+    ] {
+        assert!(
+            matches!(
+                AssetCategory::classify_path(evil),
+                Err(VfsError::ForbiddenShaderAsset(_))
+            ),
+            "expected ForbiddenShaderAsset for '{evil}'"
+        );
+    }
+
+    assert_eq!(
+        default_vfs_budget_for_profile(ServerProfile::High),
+        HIGH_VFS_BUDGET_BYTES
+    );
+    assert_eq!(
+        default_vfs_budget_for_profile(ServerProfile::Standard),
+        STANDARD_VFS_BUDGET_BYTES
+    );
+}
+
+#[test]
+fn lru_cache_integrity_mount_table_and_non_blocking_async_read_bulk() {
+    let dir = temp_cache_dir("lru_bulk");
+    let mut cache = ResourceCacheStore::open(&dir, 1024).unwrap();
+
+    let payload_a = vec![0xAAu8; 600];
+    let hash_a = blake3::hash(&payload_a).to_hex().to_string();
+    let payload_b = vec![0xBBu8; 600];
+    let hash_b = blake3::hash(&payload_b).to_hex().to_string();
+
+    // Tampered hash rejected!
+    assert!(matches!(
+        cache.put_verified(&hash_a, &payload_b),
+        Err(VfsError::IntegrityMismatch { .. })
+    ));
+
+    let path_a = cache.put_verified(&hash_a, &payload_a).unwrap();
+    assert_eq!(cache.total_bytes(), 600);
+
+    // Inserting 600 B into a 1024 B budget evicts LRU unpinned A!
+    let path_b = cache.put_verified(&hash_b, &payload_b).unwrap();
+    assert!(!cache.contains(&hash_a));
+    assert!(cache.contains(&hash_b));
+    assert_eq!(cache.total_bytes(), 600);
+    assert!(!path_a.exists());
+
+    // Mount B in MountTable and verify path traversal / non-stream rejection!
+    let mount = MountTable::new();
+    assert!(matches!(
+        mount.mount_file("mod", "../escape.yft", &hash_b, 600, path_b.clone()),
+        Err(VfsError::UnsafePath(_))
+    ));
+    assert!(matches!(
+        mount.mount_file("mod", "not_stream/car.yft", &hash_b, 600, path_b.clone()),
+        Err(VfsError::UnsafePath(_))
+    ));
+
+    let entry = mount
+        .mount_file("mod", "stream/banshee.yft", &hash_b, 600, path_b)
+        .unwrap();
+    assert_eq!(entry.category, AssetCategory::Vehicle);
+    assert_eq!(mount.streaming_manifest().entries.len(), 1);
+
+    // Stateless synchronous ReadBulk + non-blocking AsyncBulkQueue!
+    let handle = mount.open_bulk("stream/banshee.yft").unwrap();
+    let mut slice = [0u8; 64];
+    let n = read_bulk(&handle, 100, &mut slice).unwrap();
+    assert_eq!(n, 64);
+    assert!(slice.iter().all(|&b| b == 0xBB));
+
+    let queue = AsyncBulkQueue::new();
+    let token = queue.submit_read(handle, 200, 128);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut got = None;
+    while Instant::now() < deadline {
+        if let Some(res) = token.try_take() {
+            got = Some(res.unwrap());
+            break;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    let async_bytes = got.expect("async bulk read completed");
+    assert_eq!(async_bytes.len(), 128);
+    assert!(async_bytes.iter().all(|&b| b == 0xBB));
+
+    assert_eq!(mount.unmount_resource("mod"), 1);
+    assert!(mount.is_empty());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn snapshot_zero_alloc_lookup_normalization_and_positional_read_bulk() {
+    let dir = temp_cache_dir("snap_pos");
+    let mut cache = ResourceCacheStore::open(&dir, 1024 * 1024).unwrap();
+    let payload: Vec<u8> = (0u32..4096).map(|i| (i & 0xFF) as u8).collect();
+    let hex = blake3::hash(&payload).to_hex().to_string();
+    let disk_path = cache.put_verified(&hex, &payload).unwrap();
+
+    let mount = MountTable::new();
+    mount
+        .mount_file("rp-pack", "stream/Vehicles/Banshee.YFT", &hex, 4096, disk_path)
+        .unwrap();
+
+    // Case-insensitive + backslash normalization on zero-alloc snapshot, while `.` and `..` segments are rejected!
+    let snap = mount.snapshot();
+    let e1 = snap.get("stream/vehicles/banshee.yft").expect("lower hit");
+    let e2 = snap.get(r"STREAM\Vehicles\BANSHEE.yft").expect("mixed slash hit");
+    assert_eq!(e1.path_hash, e2.path_hash);
+    assert_eq!(snap.get_by_hash(e1.path_hash).map(|e| e.size_bytes), Some(4096));
+    assert!(snap.get("stream/vehicles/missing.yft").is_none());
+    assert!(snap.get(r".\stream\vehicles\banshee.yft").is_none());
+    assert!(snap.get("../escape.yft").is_none());
+    assert!(mount.contains("STREAM\\vehicles\\banshee.yft"));
+    assert!(mount.contains_hash(e1.path_hash));
+    assert_eq!(mount.with_entry("stream/vehicles/banshee.yft", |e| e.size_bytes), Some(4096));
+
+    // Verify cached positional read_bulk returns exact bytes at arbitrary offsets without mutating cursor.
+    let handle = mount.open_bulk("stream/vehicles/banshee.yft").unwrap();
+    let mut b1 = [0u8; 32];
+    let mut b2 = [0u8; 32];
+    assert_eq!(read_bulk(&handle, 512, &mut b1).unwrap(), 32);
+    assert_eq!(read_bulk(&handle, 64, &mut b2).unwrap(), 32);
+    assert_eq!(&b1[..], &payload[512..544]);
+    assert_eq!(&b2[..], &payload[64..96]);
+    // Past EOF returns 0 cleanly.
+    assert_eq!(read_bulk(&handle, 4096, &mut b1).unwrap(), 0);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn p0_19_corrupted_cache_overwrite_and_p1_15_mounted_pin_eviction_and_shared_bulk_handle() {
+    let dir = temp_cache_dir("p0_19_p1_15");
+    let payload_a = b"valid-vehicle-asset-payload-alpha-0123456789";
+    let hash_a = blake3::hash(payload_a).to_hex().to_string();
+    let payload_b = b"second-asset-payload-bravo-abcdefghijklmnopqrstuvwxyz";
+    let hash_b = blake3::hash(payload_b).to_hex().to_string();
+    let payload_c = b"third-asset-payload-charlie-9876543210";
+    let hash_c = blake3::hash(payload_c).to_hex().to_string();
+
+    // Budget fits at most 2 assets, forcing LRU eviction when inserting the 3rd.
+    let budget = (payload_a.len() + payload_b.len()) as u64;
+    let mut cache = ResourceCacheStore::open(&dir, budget).unwrap();
+
+    // 1. P0-19: Corrupt existing cached file on disk, then reopen & re-put verified bytes on Windows.
+    let path_a = cache.put_verified(&hash_a, payload_a).unwrap();
+    fs::write(&path_a, b"CORRUPTED_BYTES_ON_DISK").unwrap();
+    drop(cache);
+
+    let mut cache = ResourceCacheStore::open(&dir, budget).unwrap();
+    // Re-putting verified bytes MUST detect disk corruption and cleanly overwrite existing target on Windows!
+    let repaired_path = cache.put_verified(&hash_a, payload_a).unwrap();
+    assert_eq!(fs::read(&repaired_path).unwrap(), payload_a);
+
+    // 2. P1-15: Pin mounted asset via `mount_file_pinned` -> LRU eviction skips pinned `hash_a`
+    //    and evicts unpinned `hash_b` instead; also open `BulkHandle` does not block replacement.
+    let mount = MountTable::new();
+    mount
+        .mount_file_pinned(
+            "res-alpha",
+            "stream/alpha.yft",
+            &hash_a,
+            payload_a.len() as u64,
+            repaired_path,
+            &mut cache,
+        )
+        .unwrap();
+    assert!(cache.is_pinned(&hash_a));
+
+    let bulk = mount.open_bulk("stream/alpha.yft").unwrap();
+    let mut buf = vec![0u8; payload_a.len()];
+    assert_eq!(read_bulk(&bulk, 0, &mut buf).unwrap(), payload_a.len());
+    assert_eq!(&buf, payload_a);
+
+    let _ = cache.put_verified(&hash_b, payload_b).unwrap();
+    // Inserting `payload_c` forces eviction: pinned `hash_a` MUST survive, unpinned `hash_b` is evicted!
+    let _ = cache.put_verified(&hash_c, payload_c).unwrap();
+    assert!(cache.contains(&hash_a), "pinned mounted hash must not be evicted");
+    assert!(!cache.contains(&hash_b), "unpinned hash should be evicted first");
+    assert!(cache.contains(&hash_c));
+
+    // Unmounting with cache unpins `hash_a`, allowing it to be evicted cleanly.
+    drop(bulk);
+    assert_eq!(mount.unmount_resource_with_cache("res-alpha", &mut cache), 1);
+    assert!(!cache.is_pinned(&hash_a));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sec27_cache_verifies_integrity_on_read_quarantines_tamper_and_mount_enforces_root_confinement() {
+    let dir = temp_cache_dir("sec27_tamper");
+    let outside_dir = temp_cache_dir("sec27_outside");
+    let mut cache = ResourceCacheStore::open(&dir, 1024 * 1024).unwrap();
+
+    let payload = b"legit-stream-asset-bytes-for-sec27";
+    let hex = blake3::hash(payload).to_hex().to_string();
+    let disk_path = cache.put_verified(&hex, payload).unwrap();
+
+    // Clean get_verified & get_path succeed.
+    assert_eq!(cache.get_verified(&hex).unwrap(), payload);
+    assert_eq!(cache.get_path(&hex).unwrap(), disk_path);
+
+    // Mount confinement MUST reject files residing outside cache_root!
+    let outside_file = outside_dir.join("evil.yft");
+    fs::write(&outside_file, payload).unwrap();
+    let mount = MountTable::new();
+    assert!(matches!(
+        mount.mount_file_in_root("mod", "stream/evil.yft", &hex, payload.len() as u64, outside_file.clone(), &dir),
+        Err(VfsError::UnsafePath(_))
+    ));
+    assert!(matches!(
+        mount.mount_file_pinned("mod", "stream/evil.yft", &hex, payload.len() as u64, outside_file, &mut cache),
+        Err(VfsError::UnsafePath(_))
+    ));
+
+    // Tamper cached file on disk -> get_path / get_verified MUST detect mismatch and quarantine!
+    fs::write(&disk_path, b"TAMPERED_AFTER_WRITE").unwrap();
+    assert!(matches!(
+        cache.get_path(&hex),
+        Err(VfsError::IntegrityMismatch { .. })
+    ));
+    assert!(!cache.contains(&hex), "tampered entry must be evicted from cache index");
+    assert!(!disk_path.exists(), "tampered file must be removed/quarantined");
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&outside_dir);
+}
+
+#[test]
+fn sec27_async_bulk_queue_enforces_bounded_backpressure() {
+    let dir = temp_cache_dir("sec27_queue");
+    let mut cache = ResourceCacheStore::open(&dir, 4 * 1024 * 1024).unwrap();
+    let payload = vec![0x5Au8; 2 * 1024 * 1024];
+    let hex = blake3::hash(&payload).to_hex().to_string();
+    let disk_path = cache.put_verified(&hex, &payload).unwrap();
+
+    let mount = MountTable::new();
+    mount
+        .mount_file_in_root("mod", "stream/big.yft", &hex, payload.len() as u64, disk_path, &dir)
+        .unwrap();
+    let handle = mount.open_bulk("stream/big.yft").unwrap();
+
+    // Tiny bounded queue (capacity 1): bursting many large reads must trigger QueueFull cleanly
+    // rather than blocking or growing unbounded.
+    let queue = AsyncBulkQueue::with_capacity(1);
+    let mut saw_queue_full = false;
+    let mut tokens = Vec::new();
+    for _ in 0..64 {
+        let tok = queue.submit_read(handle.clone(), 0, 1024 * 1024);
+        if tok.is_ready()
+            && let Some(Err(VfsError::QueueFull { .. })) = tok.try_take()
+        {
+            saw_queue_full = true;
+            break;
+        }
+        tokens.push(tok);
+    }
+    assert!(saw_queue_full, "expected bounded AsyncBulkQueue to return VfsError::QueueFull");
+
+    let _ = fs::remove_dir_all(&dir);
+}

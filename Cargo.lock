@@ -35,6 +35,180 @@ dependencies = [
 ]
 
 [[package]]
+name = "americasm-aob"
+version = "0.1.0"
+dependencies = [
+ "memchr",
+ "thiserror",
+]
+
+[[package]]
+name = "americasm-api-docgen"
+version = "0.1.0"
+dependencies = [
+ "americasm-scripting",
+ "clap",
+]
+
+[[package]]
+name = "americasm-browser"
+version = "0.1.0"
+dependencies = [
+ "americasm-proto",
+ "thiserror",
+]
+
+[[package]]
+name = "americasm-client-asi"
+version = "0.1.0"
+dependencies = [
+ "americasm-aob",
+ "americasm-browser",
+ "americasm-hook",
+ "americasm-proto",
+ "americasm-voice",
+ "tracing",
+ "windows",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "americasm-diag"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "clap",
+ "thiserror",
+]
+
+[[package]]
+name = "americasm-hook"
+version = "0.1.0"
+dependencies = [
+ "iced-x86",
+ "thiserror",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "americasm-installer"
+version = "0.1.0"
+dependencies = [
+ "americasm-proto",
+ "anyhow",
+ "blake3",
+ "clap",
+ "thiserror",
+]
+
+[[package]]
+name = "americasm-nui"
+version = "0.1.0"
+dependencies = [
+ "americasm-proto",
+ "americasm-resources",
+ "blake3",
+ "thiserror",
+ "tracing",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "americasm-proto"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "chacha20poly1305",
+ "ed25519-dalek",
+ "getrandom 0.3.4",
+ "thiserror",
+ "tracing",
+ "x25519-dalek",
+]
+
+[[package]]
+name = "americasm-resources"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "thiserror",
+]
+
+[[package]]
+name = "americasm-script-lua"
+version = "0.1.0"
+dependencies = [
+ "americasm-proto",
+ "americasm-resources",
+ "americasm-scripting",
+ "mlua",
+ "tracing",
+]
+
+[[package]]
+name = "americasm-scripting"
+version = "0.1.0"
+dependencies = [
+ "americasm-proto",
+ "americasm-resources",
+ "thiserror",
+]
+
+[[package]]
+name = "americasm-server"
+version = "0.1.0"
+dependencies = [
+ "americasm-proto",
+ "americasm-resources",
+ "americasm-script-lua",
+ "americasm-scripting",
+ "anyhow",
+ "blake3",
+ "clap",
+ "rusqlite",
+ "tracing",
+ "tracing-subscriber",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "americasm-vfs"
+version = "0.1.0"
+dependencies = [
+ "americasm-proto",
+ "americasm-resources",
+ "blake3",
+ "thiserror",
+]
+
+[[package]]
+name = "americasm-voice"
+version = "0.1.0"
+dependencies = [
+ "americasm-proto",
+ "opus-pure",
+ "thiserror",
+ "tracing",
+ "windows",
+]
+
+[[package]]
+name = "americasm-webpanel"
+version = "0.1.0"
+dependencies = [
+ "americasm-proto",
+ "americasm-resources",
+ "americasm-script-lua",
+ "americasm-scripting",
+ "anyhow",
+ "blake3",
+ "clap",
+ "getrandom 0.3.4",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "anstream"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -294,147 +468,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cta-aob"
-version = "0.1.0"
-dependencies = [
- "memchr",
- "thiserror",
-]
-
-[[package]]
-name = "cta-api-docgen"
-version = "0.1.0"
-dependencies = [
- "clap",
- "cta-scripting",
-]
-
-[[package]]
-name = "cta-browser"
-version = "0.1.0"
-dependencies = [
- "larp-mp-proto",
- "thiserror",
-]
-
-[[package]]
-name = "cta-client-asi"
-version = "0.1.0"
-dependencies = [
- "cta-aob",
- "cta-hook",
- "larp-mp-proto",
- "tracing",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "cta-diag"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "clap",
- "thiserror",
-]
-
-[[package]]
-name = "cta-hook"
-version = "0.1.0"
-dependencies = [
- "iced-x86",
- "thiserror",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "cta-installer"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "clap",
- "larp-mp-proto",
- "thiserror",
-]
-
-[[package]]
-name = "cta-nui"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "cta-resources",
- "larp-mp-proto",
- "thiserror",
- "tracing",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "cta-resources"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "thiserror",
-]
-
-[[package]]
-name = "cta-script-lua"
-version = "0.1.0"
-dependencies = [
- "cta-resources",
- "cta-scripting",
- "larp-mp-proto",
- "mlua",
- "tracing",
-]
-
-[[package]]
-name = "cta-scripting"
-version = "0.1.0"
-dependencies = [
- "cta-resources",
- "larp-mp-proto",
- "thiserror",
-]
-
-[[package]]
-name = "cta-vfs"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "cta-resources",
- "larp-mp-proto",
- "thiserror",
-]
-
-[[package]]
-name = "cta-voice"
-version = "0.1.0"
-dependencies = [
- "larp-mp-proto",
- "opus-pure",
- "thiserror",
- "tracing",
- "windows",
-]
-
-[[package]]
-name = "cta-webpanel"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "clap",
- "cta-resources",
- "cta-script-lua",
- "cta-scripting",
- "getrandom 0.3.4",
- "larp-mp-proto",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
 name = "curve25519-dalek"
 version = "4.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -664,36 +697,6 @@ checksum = "8dc09d2154098bbf4ef54eab6b117a3c24cbbffe94046b16ee6d6d4510584d3a"
 dependencies = [
  "cfg-if",
  "wasm-bindgen",
-]
-
-[[package]]
-name = "larp-mp-proto"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "chacha20poly1305",
- "ed25519-dalek",
- "getrandom 0.3.4",
- "thiserror",
- "tracing",
- "x25519-dalek",
-]
-
-[[package]]
-name = "larp-server"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "clap",
- "cta-resources",
- "cta-script-lua",
- "cta-scripting",
- "larp-mp-proto",
- "rusqlite",
- "tracing",
- "tracing-subscriber",
- "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -1,0 +1,1617 @@
+use std::collections::HashMap;
+use std::path::Path;
+
+use americasm::discovery::{
+    MIN_TITLE_IMAGE_SIZE, MappedPeInfo, ResolvedHostCore, ResolvedPauseUi, parse_mapped_pe_info,
+};
+use americasm::isolation::{
+    DEFAULT_TITLE_ID_DIR, IDENTITY_KEY_FILENAME, MARKER_FILENAME, is_mp_enabled_with_env,
+    resolve_config_path_with_env, resolve_data_dir_with_env, resolve_identity_key_path_with_env,
+};
+use americasm::pause_ui::{
+    BLOCKED_PAUSE_APPS, FwuiNodeSnapshot, PauseUiVtables, TOP_BAR_LB_HASH, TOP_BAR_RB_HASH,
+    UI_APP_MAP, UI_APP_PAUSE_MENU, UI_APP_SETTINGS_MENU, criminal_profile_purge_active,
+    criminal_profile_purge_enabled, deactivate, is_blocked_pause_app,
+    is_protected_map_or_header_label, is_sp_pause_tab_label, map_filter_rail_enabled,
+    pause_sp_tabs_enabled, pause_ui_hooks_enabled, plan_pause_scene_hides, story_hud_purge_active,
+    story_hud_purge_enabled, sync_switches,
+};
+use americasm::runtime::{STORY_DENY_HASHES, sweep_story_blips_at, untag_ptr};
+use americasm::{cta_mp_attach, cta_mp_connect, cta_mp_disconnect, cta_mp_status_json};
+use americasm_proto::{ClientTransport, SpDisableSwitches};
+
+fn build_synthetic_pe64_header(size_of_image: u32, opt_magic: u16, text_va: u32, text_vs: u32) -> Vec<u8> {
+    let mut hdr = vec![0u8; 0x1000];
+    hdr[0..2].copy_from_slice(b"MZ");
+    let lfanew: usize = 0x80;
+    hdr[0x3c..0x40].copy_from_slice(&(lfanew as u32).to_le_bytes());
+    hdr[lfanew..lfanew + 4].copy_from_slice(b"PE\0\0");
+    // NumberOfSections = 1
+    hdr[lfanew + 6..lfanew + 8].copy_from_slice(&1u16.to_le_bytes());
+    // SizeOfOptionalHeader = 0xF0
+    let opt_size: usize = 0xF0;
+    hdr[lfanew + 20..lfanew + 22].copy_from_slice(&(opt_size as u16).to_le_bytes());
+    let opt_off = lfanew + 24;
+    hdr[opt_off..opt_off + 2].copy_from_slice(&opt_magic.to_le_bytes());
+    hdr[opt_off + 56..opt_off + 60].copy_from_slice(&size_of_image.to_le_bytes());
+
+    let sec_off = opt_off + opt_size;
+    hdr[sec_off..sec_off + 8].copy_from_slice(b".text\0\0\0");
+    hdr[sec_off + 8..sec_off + 12].copy_from_slice(&text_vs.to_le_bytes());
+    hdr[sec_off + 12..sec_off + 16].copy_from_slice(&text_va.to_le_bytes());
+    hdr
+}
+
+#[test]
+fn sp_isolation_gate_blocks_by_default_and_honors_env_and_marker() {
+    assert!(!is_mp_enabled_with_env(None, None, None));
+    assert!(is_mp_enabled_with_env(Some("1"), None, None));
+    assert!(is_mp_enabled_with_env(None, Some("1"), None));
+    assert!(is_mp_enabled_with_env(Some("true"), None, None));
+    assert!(!is_mp_enabled_with_env(Some("0"), None, None));
+
+    let temp_dir = std::env::temp_dir().join("americasm-client-asi-test-marker");
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&temp_dir).unwrap();
+
+    // Without marker file -> disabled.
+    assert!(!is_mp_enabled_with_env(None, None, Some(&temp_dir)));
+
+    // With `cta-mp.enabled` marker file -> enabled (unless env explicitly disables via `0`).
+    std::fs::write(temp_dir.join(MARKER_FILENAME), "enabled\n").unwrap();
+    assert!(is_mp_enabled_with_env(None, None, Some(&temp_dir)));
+    assert!(!is_mp_enabled_with_env(Some("0"), None, Some(&temp_dir)));
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn parse_mapped_pe_info_validates_64bit_large_images_and_rejects_small_dlls() {
+    let valid = build_synthetic_pe64_header(128 * 1024 * 1024, 0x020B, 0x1000, 0x0500_0000);
+    assert_eq!(
+        parse_mapped_pe_info(&valid),
+        Some(MappedPeInfo {
+            size_of_image: 128 * 1024 * 1024,
+            text_rva: 0x1000,
+            text_virtual_size: 0x0500_0000,
+        })
+    );
+
+    // Reject < 64 MiB regular system/mod DLLs.
+    let small = build_synthetic_pe64_header((MIN_TITLE_IMAGE_SIZE as u32) - 0x1000, 0x020B, 0x1000, 0x10_0000);
+    assert_eq!(parse_mapped_pe_info(&small), None);
+
+    // Reject 32-bit PE32 optional header.
+    let pe32 = build_synthetic_pe64_header(128 * 1024 * 1024, 0x010B, 0x1000, 0x10_0000);
+    assert_eq!(parse_mapped_pe_info(&pe32), None);
+
+    // Reject non-MZ buffer.
+    let mut bad = valid;
+    bad[0] = b'X';
+    assert_eq!(parse_mapped_pe_info(&bad), None);
+}
+
+#[test]
+fn c_abi_status_json_and_dormant_singleplayer_safety() {
+    // Query length first, then read full NUL-terminated JSON via C-ABI export.
+    let needed = unsafe { cta_mp_status_json(std::ptr::null_mut(), 0) };
+    assert!(needed > 20);
+
+    let mut buf = vec![0u8; needed + 1];
+    let written = unsafe { cta_mp_status_json(buf.as_mut_ptr(), buf.len()) };
+    assert_eq!(written, needed);
+    assert_eq!(buf[needed], 0);
+
+    let json = std::str::from_utf8(&buf[..needed]).expect("valid UTF-8 JSON");
+    assert!(json.contains("\"enabled\":false"));
+    assert!(json.contains("\"attached\":false"));
+    assert!(json.contains("\"status\":\"Disconnected\""));
+
+    // Dormant SP mode rejects attach/connect cleanly without panicking.
+    assert!(!cta_mp_attach(0, 0));
+    let addr = b"127.0.0.1:30120";
+    let nick = b"Player";
+    assert!(!unsafe { cta_mp_connect(addr.as_ptr(), addr.len(), nick.as_ptr(), nick.len(), 0) });
+    assert!(cta_mp_disconnect());
+}
+
+#[test]
+fn resolved_host_core_all_13_from_symbol_map() {
+    let mut map = HashMap::new();
+    for (idx, name) in [
+        "script_tick_call_site",
+        "create_thread",
+        "ped_factory_create",
+        "ped_creation_params_ctor",
+        "world_create_player",
+        "vehicle_factory_create",
+        "vehicle_creation_params_ctor",
+        "ped_teleport",
+        "blip_pool",
+        "local_player",
+        "ped_pool",
+        "vehicle_pool",
+        "script_threads",
+    ]
+    .iter()
+    .enumerate()
+    {
+        map.insert((*name).to_owned(), 0x10_0000 + idx * 0x100);
+    }
+    let resolved = ResolvedHostCore::from_symbol_map(&map).expect("all 13 RVAs resolved");
+    assert_eq!(resolved.script_tick_call_site, 0x10_0000);
+    assert_eq!(resolved.scr_create_thread, 0x10_0100);
+    assert_eq!(resolved.sm_threads, 0x10_0c00);
+}
+
+#[test]
+fn mock_blip_pool_sweeper_uses_u32_alloc_mask_untag_and_preserves_local_player() {
+    assert_eq!(STORY_DENY_HASHES.len(), 7);
+    assert_eq!(untag_ptr(0x0000_1234_5678_9ab5), 0x0000_1234_5678_9ab0);
+
+    #[repr(C, align(16))]
+    struct Aligned<const N: usize>([u8; N]);
+
+    // Mock PED_POOL (8 slots, stride 0x100) with LOCAL_PLAYER at slot 3.
+    let ped_stride = 0x100usize;
+    let ped_storage = vec![0u8; 8 * ped_stride];
+    let local_ped_addr = ped_storage.as_ptr() as usize + 3 * ped_stride;
+    let mut ped_pool_hdr = Aligned([0u8; 0x38]);
+    ped_pool_hdr.0[0x00..0x08].copy_from_slice(&(ped_storage.as_ptr() as u64).to_le_bytes());
+    ped_pool_hdr.0[0x08..0x0c].copy_from_slice(&(ped_stride as u32).to_le_bytes());
+    ped_pool_hdr.0[0x0c..0x10].copy_from_slice(&8u32.to_le_bytes());
+    ped_pool_hdr.0[0x10..0x14].copy_from_slice(&5u32.to_le_bytes());
+    let ped_pool_global: u64 = ped_pool_hdr.0.as_ptr() as u64;
+
+    // Mock g_BlipPool (cap=8, stride=0x150, u32 flags, alloc_mask=0x8000_0000).
+    let cap = 8usize;
+    let stride = 0x150usize;
+    let alloc_mask: u32 = 0x8000_0000;
+    let mut blip_storage = vec![0u8; cap * stride];
+    // Mark slots (host engine fwPool polarity: alloc_mask bit SET => occupied, CLEAR => free):
+    //  0: FREE (alloc_mask bit CLEAR -> (!flags & mask) != 0)
+    //  1: OCCUPIED SP mission blip -> MUST BE HIDDEN
+    //  2: OCCUPIED PENDING_DELETE (+0x14a = 1) -> MUST BE SKIPPED
+    //  3: OCCUPIED Compass N/S/E/W (+0x88 = 0xd981_9535) -> MUST BE PRESERVED
+    //  4: OCCUPIED Local Player via CRegdEntityBlipTarget (+0xb0 -> +0x20 == local_ped | 0x3 tag) -> MUST BE PRESERVED
+    //  5: OCCUPIED Local Player via CEntityBlipTarget (+0x4a == 2, +0x0c == (0x40000 | 3)) -> MUST BE PRESERVED
+    //  6: OCCUPIED SP mission blip (index >= cap/4 = 2, proving full u32 indexing!) -> MUST BE HIDDEN
+    //  7: FREE -> MUST NOT BE TOUCHED
+    let mut flags = vec![0u32; cap];
+    for &occ in &[1usize, 2, 3, 4, 5, 6] {
+        flags[occ] = alloc_mask | 0x0000_0001; // alloc_mask bit SET => occupied
+    }
+
+    // Initialize every slot with display_mask = 0xFF and flags_114 = 0x0001 so any unintended write is caught!
+    for i in 0..cap {
+        let base = i * stride;
+        blip_storage[base + 0xa9] = 0xFF;
+        blip_storage[base + 0x114..base + 0x116].copy_from_slice(&0x0001u16.to_le_bytes());
+    }
+
+    // Slot 2: PENDING_DELETE
+    blip_storage[2 * stride + 0x14a] = 1;
+    // Slot 3: Compass
+    blip_storage[3 * stride + 0x88..3 * stride + 0x8c].copy_from_slice(&0xd981_9535u32.to_le_bytes());
+
+    // Slot 4 target: CRegdEntityBlipTarget with tagged local_ped ptr at +0x20.
+    let mut target_regd = Aligned([0u8; 0x60]);
+    target_regd.0[0x20..0x28].copy_from_slice(&((local_ped_addr as u64) | 0x5).to_le_bytes());
+    blip_storage[4 * stride + 0xb0..4 * stride + 0xb8]
+        .copy_from_slice(&((target_regd.0.as_ptr() as u64) | 0x2).to_le_bytes());
+
+    // Slot 5 target: CEntityBlipTarget with +0x4a == 2 and slot 3 in low 17 bits of +0x0c.
+    let mut target_ent = Aligned([0u8; 0x60]);
+    target_ent.0[0x4a] = 2;
+    target_ent.0[0x0c..0x10].copy_from_slice(&(0x0004_0003u32).to_le_bytes());
+    blip_storage[5 * stride + 0xb0..5 * stride + 0xb8]
+        .copy_from_slice(&((target_ent.0.as_ptr() as u64) | 0x1).to_le_bytes());
+
+    let mut blip_pool_hdr = Aligned([0u8; 0x38]);
+    blip_pool_hdr.0[0x00..0x08].copy_from_slice(&(blip_storage.as_ptr() as u64).to_le_bytes());
+    blip_pool_hdr.0[0x08..0x0c].copy_from_slice(&(stride as u32).to_le_bytes());
+    blip_pool_hdr.0[0x0c..0x10].copy_from_slice(&(cap as u32).to_le_bytes());
+    blip_pool_hdr.0[0x28..0x30].copy_from_slice(&(flags.as_ptr() as u64).to_le_bytes());
+    blip_pool_hdr.0[0x30..0x34].copy_from_slice(&alloc_mask.to_le_bytes());
+    let blip_pool_global: u64 = blip_pool_hdr.0.as_ptr() as u64;
+
+    let swept = sweep_story_blips_at(
+        (&blip_pool_global as *const u64) as usize,
+        (&ped_pool_global as *const u64) as usize,
+        local_ped_addr | 0x3, // tagged local_ped
+    );
+    assert_eq!(swept, 2, "only slots 1 and 6 should be hidden");
+
+    // Verify slots 1 and 6 are hidden (+0xa9 == 0, +0x114 has 0x20 set).
+    for &hidden_idx in &[1usize, 6] {
+        assert_eq!(blip_storage[hidden_idx * stride + 0xa9], 0);
+        let f114 = u16::from_le_bytes([
+            blip_storage[hidden_idx * stride + 0x114],
+            blip_storage[hidden_idx * stride + 0x115],
+        ]);
+        assert_eq!(f114, 0x0021);
+    }
+
+    // Verify free slots (0, 7), PENDING_DELETE (2), Compass (3), and both Local Player targets (4, 5) are untouched!
+    for &kept_idx in &[0usize, 2, 3, 4, 5, 7] {
+        assert_eq!(
+            blip_storage[kept_idx * stride + 0xa9],
+            0xFF,
+            "slot {kept_idx} display_mask must NOT be modified"
+        );
+        let f114 = u16::from_le_bytes([
+            blip_storage[kept_idx * stride + 0x114],
+            blip_storage[kept_idx * stride + 0x115],
+        ]);
+        assert_eq!(f114, 0x0001, "slot {kept_idx} flags_114 must NOT be modified");
+    }
+
+    // Second sweep is idempotent (0 newly hidden).
+    let swept2 = sweep_story_blips_at(
+        (&blip_pool_global as *const u64) as usize,
+        (&ped_pool_global as *const u64) as usize,
+        local_ped_addr,
+    );
+    assert_eq!(swept2, 0);
+}
+
+#[test]
+fn persistent_identity_key_resolves_beside_ini_and_reuses_same_cta_id_across_restarts() {
+    let temp_root = std::env::temp_dir().join("americasm-client-asi-test-identity");
+    let _ = std::fs::remove_dir_all(&temp_root);
+    let data_mp = temp_root.join("data-mp");
+    let title_dir = data_mp.join(DEFAULT_TITLE_ID_DIR);
+    std::fs::create_dir_all(&title_dir).unwrap();
+
+    // LARP_DATA_DIR with title subdir matches `data-mp/<title_dir>` layout.
+    let resolved_dir = resolve_data_dir_with_env(None, data_mp.to_str(), None);
+    assert_eq!(resolved_dir, title_dir);
+
+    let ini_path = resolve_config_path_with_env(None, None, None, data_mp.to_str(), None);
+    assert_eq!(ini_path, title_dir.join("multiplayer.ini"));
+
+    let key_path = resolve_identity_key_path_with_env(None, None, &ini_path);
+    assert_eq!(key_path, title_dir.join(IDENTITY_KEY_FILENAME));
+
+    // Explicit `CTA_MP_IDENTITY_KEY` / `LARP_MP_IDENTITY_KEY` overrides take precedence.
+    let override_key = temp_root.join("custom.key");
+    assert_eq!(
+        resolve_identity_key_path_with_env(override_key.to_str(), None, &ini_path),
+        override_key
+    );
+    assert_eq!(
+        resolve_identity_key_path_with_env(None, override_key.to_str(), &ini_path),
+        override_key
+    );
+
+    // Fallback to `<dll_dir>/data-mp/<title_dir>` when env vars are absent.
+    let dll_data_dir = resolve_data_dir_with_env(None, None, Some(&temp_root));
+    assert_eq!(dll_data_dir, title_dir);
+
+    // Persisted Ed25519 identity survives restarts with the exact same `cta:` ID.
+    let mut t1 = ClientTransport::new();
+    t1.load_or_create_identity(&key_path).expect("create identity.key");
+    let id1 = t1.identity_id().expect("id1 present").clone();
+    assert!(key_path.is_file(), "identity.key must be written beside multiplayer.ini");
+
+    let mut t2 = ClientTransport::new();
+    t2.load_or_create_identity(&key_path).expect("reload identity.key");
+    let id2 = t2.identity_id().expect("id2 present").clone();
+    assert_eq!(id1, id2, "reloaded Ed25519 cta: ID must match across restarts");
+
+    let _ = std::fs::remove_dir_all(&temp_root);
+}
+
+#[test]
+fn resolved_pause_ui_all_17_from_symbol_map() {
+    let mut map = HashMap::new();
+    for (idx, name) in [
+        "ui_dispatch_transition",
+        "pause_menu_update_flags_site",
+        "tab_input_hash_site",
+        "filter_focus_on_message",
+        "ui_object_set_visible",
+        "ui_object_set_enabled",
+        "ui_object_cast_container",
+        "tab_get_button_at",
+        "ui_scene_manager",
+        "ui_hud_manager",
+        "map_manager",
+        "vtable_ui_text",
+        "vtable_map_ui_object",
+        "vtable_pause_map_ui_object",
+        "vtable_current_tab",
+        "vtable_filter_focus",
+        "vtable_ui_list",
+    ]
+    .iter()
+    .enumerate()
+    {
+        map.insert((*name).to_owned(), 0x20_0000 + idx * 0x100);
+    }
+    let ui = ResolvedPauseUi::from_symbol_map(&map).expect("all 17 Pause UI RVAs resolved");
+    assert_eq!(ui.dispatch_app_transition, 0x20_0000);
+    assert_eq!(ui.vtable_fwui_list, 0x20_1000);
+}
+
+#[test]
+fn r20_pause_ui_switches_opt_in_and_blocked_apps() {
+    // Default MP switches opt into both Pause SP tab hiding and Map Filter rail hiding.
+    let def = SpDisableSwitches::default();
+    assert!(pause_sp_tabs_enabled(&def));
+    assert!(map_filter_rail_enabled(&def));
+    assert!(pause_ui_hooks_enabled(&def));
+    assert!(criminal_profile_purge_enabled(&def));
+    assert!(story_hud_purge_enabled(&def));
+
+    sync_switches(true, &def);
+    assert!(criminal_profile_purge_active());
+    assert!(story_hud_purge_active());
+    deactivate();
+    assert!(!criminal_profile_purge_active());
+    assert!(!story_hud_purge_active());
+
+    // When story/char-switch/blip suppression are all opted out, ZERO Pause UI hooks install!
+    let mut off = def;
+    off.disable_story_missions = false;
+    off.disable_character_switch = false;
+    off.disable_mission_markers_blips = false;
+    off.disable_sp_criminal_profile = false;
+    off.disable_sp_story_hud = false;
+    assert!(!pause_sp_tabs_enabled(&off));
+    assert!(!map_filter_rail_enabled(&off));
+    assert!(!pause_ui_hooks_enabled(&off));
+    assert!(!criminal_profile_purge_enabled(&off));
+    assert!(!story_hud_purge_enabled(&off));
+
+    // Scoped opt-in: blips-only enables rail hiding without SP tab hooks.
+    let mut rail_only = off;
+    rail_only.disable_mission_markers_blips = true;
+    assert!(!pause_sp_tabs_enabled(&rail_only));
+    assert!(map_filter_rail_enabled(&rail_only));
+    assert!(pause_ui_hooks_enabled(&rail_only));
+
+    // All 7 SP-only Pause Menu apps are blocked; Map / Pause / Settings remain allowed.
+    assert_eq!(BLOCKED_PAUSE_APPS.len(), 7);
+    for &h in BLOCKED_PAUSE_APPS {
+        assert!(is_blocked_pause_app(h));
+    }
+    assert!(!is_blocked_pause_app(UI_APP_PAUSE_MENU));
+    assert!(!is_blocked_pause_app(UI_APP_MAP));
+    assert!(!is_blocked_pause_app(UI_APP_SETTINGS_MENU));
+
+    assert!(is_protected_map_or_header_label("MAP"));
+    assert!(is_protected_map_or_header_label("SETTINGS"));
+    assert!(is_sp_pause_tab_label("STORY"));
+    assert!(is_sp_pause_tab_label("BRIEF"));
+    assert!(!is_sp_pause_tab_label("MAP"));
+}
+
+#[test]
+fn r20_top_bar_lca_hides_sp_tabs_bumpers_and_left_filter_rail_while_preserving_map() {
+    let vt = PauseUiVtables {
+        fwui_text: 0x0619_d8f0,
+        map_ui_obj: 0x0619_e340,
+        pause_map_ui_obj: 0x0619_e740,
+        current_tab: 0x061b_a3e0,
+        filter_focus: 0x061b_afe0,
+        fwui_list: 0x061b_9f10,
+    };
+
+    let root = 0x1000;
+    let header_lca = 0x2000;
+    let lb_branch = 0x2100;
+    let lb_glyph = 0x2110;
+    let rb_branch = 0x2200;
+    let rb_glyph = 0x2210;
+    let tab_strip = 0x2300;
+    let tab_chars = 0x2310;
+    let tab_map = 0x2320;
+    let tab_map_label = 0x2321;
+    let tab_brief = 0x2330;
+    let tab_progress = 0x2340;
+    let map_canvas = 0x3000;
+    let left_rail = 0x4000;
+    let left_rail_item = 0x4100;
+    let bottom_prompts = 0x5000;
+    let recenter_txt = 0x5100;
+
+    let nodes = vec![
+        FwuiNodeSnapshot {
+            ptr: root,
+            parent: 0,
+            vt_rva: 0x100,
+            name_hash: 1,
+            text: None,
+            behaviors: vec![],
+            horiz_tab_buttons: vec![],
+        },
+        FwuiNodeSnapshot {
+            ptr: header_lca,
+            parent: root,
+            vt_rva: 0x100,
+            name_hash: 2,
+            text: None,
+            behaviors: vec![],
+            horiz_tab_buttons: vec![],
+        },
+        FwuiNodeSnapshot {
+            ptr: lb_branch,
+            parent: header_lca,
+            vt_rva: 0x100,
+            name_hash: 3,
+            text: None,
+            behaviors: vec![],
+            horiz_tab_buttons: vec![],
+        },
+        FwuiNodeSnapshot {
+            ptr: lb_glyph,
+            parent: lb_branch,
+            vt_rva: vt.fwui_text,
+            name_hash: TOP_BAR_LB_HASH,
+            text: Some("~INPUT_FRONTEND_LB~".to_owned()),
+            behaviors: vec![],
+            horiz_tab_buttons: vec![],
+        },
+        FwuiNodeSnapshot {
+            ptr: rb_branch,
+            parent: header_lca,
+            vt_rva: 0x100,
+            name_hash: 4,
+            text: None,
+            behaviors: vec![],
+            horiz_tab_buttons: vec![],
+        },
+        FwuiNodeSnapshot {
+            ptr: rb_glyph,
+            parent: rb_branch,
+            vt_rva: vt.fwui_text,
+            name_hash: TOP_BAR_RB_HASH,
+            text: Some("~INPUT_FRONTEND_RB~".to_owned()),
+            behaviors: vec![],
+            horiz_tab_buttons: vec![],
+        },
+        FwuiNodeSnapshot {
+            ptr: tab_strip,
+            parent: header_lca,
+            vt_rva: 0x100,
+            name_hash: 5,
+            text: None,
+            behaviors: vec![(vt.fwui_list, None)],
+            horiz_tab_buttons: vec![],
+        },
+        FwuiNodeSnapshot {
+            ptr: tab_chars,
+            parent: tab_strip,
+            vt_rva: 0x100,
+            name_hash: 0xaaaa_0001,
+            text: None,
+            behaviors: vec![],
+            horiz_tab_buttons: vec![],
+        },
+        FwuiNodeSnapshot {
+            ptr: tab_map,
+            parent: tab_strip,
+            vt_rva: 0x100,
+            name_hash: UI_APP_MAP,
+            text: None,
+            behaviors: vec![],
+            horiz_tab_buttons: vec![],
+        },
+        FwuiNodeSnapshot {
+            ptr: tab_map_label,
+            parent: tab_map,
+            vt_rva: vt.fwui_text,
+            name_hash: 0xaaaa_0002,
+            text: None, // localized GXT2 hash (like live game!)
+            behaviors: vec![],
+            horiz_tab_buttons: vec![],
+        },
+        FwuiNodeSnapshot {
+            ptr: tab_brief,
+            parent: tab_strip,
+            vt_rva: 0x100,
+            name_hash: 0xaaaa_0003,
+            text: None,
+            behaviors: vec![],
+            horiz_tab_buttons: vec![],
+        },
+        FwuiNodeSnapshot {
+            ptr: tab_progress,
+            parent: tab_strip,
+            vt_rva: 0x100,
+            name_hash: 0xaaaa_0004,
+            text: None,
+            behaviors: vec![],
+            horiz_tab_buttons: vec![],
+        },
+        FwuiNodeSnapshot {
+            ptr: map_canvas,
+            parent: root,
+            vt_rva: vt.pause_map_ui_obj,
+            name_hash: 6,
+            text: None,
+            behaviors: vec![],
+            horiz_tab_buttons: vec![],
+        },
+        FwuiNodeSnapshot {
+            ptr: left_rail,
+            parent: root,
+            vt_rva: 0x100,
+            name_hash: 7,
+            text: None,
+            behaviors: vec![],
+            horiz_tab_buttons: vec![],
+        },
+        FwuiNodeSnapshot {
+            ptr: left_rail_item,
+            parent: left_rail,
+            vt_rva: 0x100,
+            name_hash: 8,
+            text: None,
+            behaviors: vec![(vt.filter_focus, None)],
+            horiz_tab_buttons: vec![],
+        },
+        FwuiNodeSnapshot {
+            ptr: bottom_prompts,
+            parent: root,
+            vt_rva: 0x100,
+            name_hash: 9,
+            text: None,
+            behaviors: vec![],
+            horiz_tab_buttons: vec![],
+        },
+        FwuiNodeSnapshot {
+            ptr: recenter_txt,
+            parent: bottom_prompts,
+            vt_rva: vt.fwui_text,
+            name_hash: 10,
+            text: Some("RECENTER".to_owned()),
+            behaviors: vec![],
+            horiz_tab_buttons: vec![],
+        },
+    ];
+
+    let plan = plan_pause_scene_hides(root, &nodes, vt, true, true);
+    // Exact live metrics: 5 hidden tabs (LB, RB, STORY, BRIEF, PROGRESS) + 1 hidden rail!
+    assert_eq!(plan.tab_targets.len(), 5);
+    for expected in [lb_branch, rb_branch, tab_chars, tab_brief, tab_progress] {
+        assert!(
+            plan.tab_targets.contains(&expected),
+            "expected tab target {expected:#x} in {:?}",
+            plan.tab_targets
+        );
+    }
+    assert_eq!(plan.rail_targets, vec![left_rail]);
+
+    // Protected nodes (`root`, `header_lca`, `tab_strip`, `tab_map`, `map_canvas`, `bottom_prompts`)
+    // MUST NEVER be hidden!
+    for keep in [
+        root,
+        header_lca,
+        tab_strip,
+        tab_map,
+        tab_map_label,
+        map_canvas,
+        bottom_prompts,
+        recenter_txt,
+    ] {
+        assert!(!plan.tab_targets.contains(&keep));
+        assert!(!plan.rail_targets.contains(&keep));
+    }
+
+    // Opt-out checks.
+    let disabled = plan_pause_scene_hides(root, &nodes, vt, false, false);
+    assert!(disabled.tab_targets.is_empty());
+    assert!(disabled.rail_targets.is_empty());
+
+    let tabs_only = plan_pause_scene_hides(root, &nodes, vt, true, false);
+    assert_eq!(tabs_only.tab_targets.len(), 5);
+    assert!(tabs_only.rail_targets.is_empty());
+}
+
+#[test]
+fn ffi_exports_and_unlocked_connect_are_panic_safe_and_contention_free() {
+    // 1. Exported C-ABI entrypoints handle null/invalid args safely without panicking or UB.
+    assert!(!americasm::cta_mp_attach(0, 0));
+    assert!(!unsafe { americasm::cta_mp_connect(std::ptr::null(), 0, std::ptr::null(), 0, 0) });
+    assert!(unsafe { americasm::cta_mp_status_json(std::ptr::null_mut(), 0) } > 0);
+
+    // 2. FFI panic guard catches panics cleanly without unwinding across C ABI.
+    let before = americasm_hook::caught_panics_count();
+    let fallback = americasm_hook::ffi_guard("asi_test_export", false, || {
+        panic!("synthetic ASI FFI panic");
+    });
+    assert!(!fallback);
+    assert!(americasm_hook::caught_panics_count() > before);
+
+    // 3. `connect_transport_unlocked` executes DNS + UDP bind completely outside `runtime_lock()`
+    //    (proving `runtime_lock()` can be held concurrently on another thread while connecting!).
+    let dir = std::env::temp_dir().join(format!(
+        "cta_asi_unlocked_conn_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let key_path = dir.join("identity.key");
+
+    // Hold `runtime_lock()` while calling `connect_transport_unlocked` — would deadlock if it touched the lock!
+    let _held_lock = americasm::runtime::runtime_lock()
+        .lock()
+        .expect("acquire runtime_lock");
+    let transport = americasm::runtime::connect_transport_unlocked(
+        &key_path,
+        "127.0.0.1:39991",
+        "UnlockedTester",
+        0x0947_ceab_51dc_e8e2,
+    )
+    .expect("connect_transport_unlocked must succeed even while runtime_lock is held");
+    let first_id = transport
+        .identity_id()
+        .expect("persistent identity created")
+        .as_str()
+        .to_owned();
+    assert!(key_path.is_file());
+
+    // Reconnecting reuses the exact same persistent Ed25519 identity.
+    let transport2 = americasm::runtime::connect_transport_unlocked(
+        &key_path,
+        "127.0.0.1:39991",
+        "UnlockedTester",
+        0x0947_ceab_51dc_e8e2,
+    )
+    .expect("second unlocked connect");
+    assert_eq!(
+        transport2.identity_id().unwrap().as_str(),
+        first_id.as_str()
+    );
+    drop(_held_lock);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn standalone_world_sync_math_guards_veh_crash_log_and_host_abi() {
+    use americasm::crash::{
+        CRASH_LOG_FILENAME, format_crash_report, is_fatal_exception_code, write_crash_log_to,
+    };
+    use americasm::host_abi::{CTA_HOST_ABI_VERSION, HostAbi, validate_host_abi};
+    use americasm::world_sync::{
+        build_sector_mat34v_from_quat, clock_needs_sync, is_remote_ped_stationary,
+        is_valid_ped_entity, is_valid_vehicle_entity, normalize_streamed_var12,
+        ped_sync_stride_for_dist_sq, resolve_on_foot_ground_z, should_update_ped_portal,
+    };
+
+    // 1. Ground-Z preservation, fast r9b=0 portal gating, idle-skip, and distance cadence.
+    assert_eq!(resolve_on_foot_ground_z(66.8, 67.9), (66.8, false));
+    assert_eq!(resolve_on_foot_ground_z(66.8, 72.0), (72.0, true));
+    assert_eq!(
+        should_update_ped_portal([0.0, 0.0, 10.0], [0.0, 0.0, 10.0], [0.3, 0.0, 10.0], false),
+        (false, false)
+    );
+    assert_eq!(
+        should_update_ped_portal([0.0, 0.0, 10.0], [0.0, 0.0, 10.0], [2.0, 0.0, 10.0], false),
+        (true, false)
+    );
+    assert_eq!(
+        should_update_ped_portal([0.0, 0.0, 10.0], [0.0, 0.0, 10.0], [5.0, 0.0, 10.0], false),
+        (true, true)
+    );
+    assert!(is_remote_ped_stationary(
+        [10.0, 20.0, 30.0],
+        1.0,
+        [10.002, 20.002, 30.0],
+        1.001
+    ));
+    assert!(!is_remote_ped_stationary(
+        [10.0, 20.0, 30.0],
+        1.0,
+        [10.2, 20.0, 30.0],
+        1.0
+    ));
+    assert_eq!(ped_sync_stride_for_dist_sq(20.0 * 20.0), 1);
+    assert_eq!(ped_sync_stride_for_dist_sq(50.0 * 50.0), 2);
+    assert_eq!(ped_sync_stride_for_dist_sq(120.0 * 120.0), 4);
+    let norm_var = normalize_streamed_var12([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 3, 12]);
+    assert_eq!(norm_var[0x0a], 1);
+
+    // 2. Entity handle/vtable guard validates live ped & vehicle memory safely.
+    let fake_vtable = 0x1400_1234usize;
+    let mut fake_ped = [0u8; 0x100];
+    fake_ped[0..8].copy_from_slice(&fake_vtable.to_le_bytes());
+    fake_ped[0x0a] = 4; // ENTITY_TYPE_PED
+    fake_ped[0x9c..0xa0].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+    let ped_addr = fake_ped.as_ptr() as usize;
+    assert!(is_valid_ped_entity(ped_addr, 0x1234_5678, fake_vtable));
+    assert!(!is_valid_ped_entity(ped_addr, 0x9999_9999, fake_vtable));
+    assert!(!is_valid_vehicle_entity(ped_addr, 0x1234_5678, fake_vtable));
+
+    let mut fake_veh = fake_ped;
+    fake_veh[0x0a] = 3; // ENTITY_TYPE_VEHICLE
+    assert!(is_valid_vehicle_entity(
+        fake_veh.as_ptr() as usize,
+        0x1234_5678,
+        fake_vtable
+    ));
+
+    // 3. 6-DOF vehicle SectorMat34V preserves `.w` lanes and encodes sectors accurately.
+    let mat = build_sector_mat34v_from_quat(
+        [-5361.0, 3481.0, 66.8],
+        [0.0, 0.0, 0.0, 1.0],
+        [1.25, 2.5, 3.75],
+    );
+    assert_eq!(mat.col0[3], 1.25);
+    assert_eq!(mat.col1[3], 2.5);
+    assert_eq!(mat.col2[3], 3.75);
+    let recon_x = mat.col3_local[0] + f32::from(mat.sector_xy[0]) * 32.0;
+    let recon_y = mat.col3_local[1] + f32::from(mat.sector_xy[1]) * 32.0;
+    assert!((recon_x - (-5361.0)).abs() < 1e-3);
+    assert!((recon_y - 3481.0).abs() < 1e-3);
+    assert!((mat.col3_local[2] - 66.8).abs() < 1e-3);
+
+    // 4. Server clock sync threshold (60 s with midnight wrap-around).
+    assert!(!clock_needs_sync((12, 0, 0), (12, 0, 30)));
+    assert!(clock_needs_sync((12, 0, 0), (12, 1, 5)));
+    assert!(!clock_needs_sync((23, 59, 40), (0, 0, 10)));
+
+    // 5. Windows VEH crash-log filter, formatter, and isolated `data-mp/asi-crash.log` writer.
+    assert!(is_fatal_exception_code(0xC000_0005)); // ACCESS_VIOLATION
+    assert!(is_fatal_exception_code(0xC000_00FD)); // STACK_OVERFLOW
+    assert!(!is_fatal_exception_code(0xE06D_7363)); // benign MSVC C++ exception
+    assert!(!is_fatal_exception_code(0x406D_1388)); // debugger SetThreadName
+    let report = format_crash_report(
+        0xC000_0005,
+        0x1400_1234,
+        0x0000_7ffe_0000,
+        Some(0x0000_0000_0000_0010),
+        0x1400_0000,
+        0x0b00_0000,
+    );
+    assert!(report.contains("0xc0000005"));
+    assert!(report.contains("title+0x00001234"));
+    let crash_dir = std::env::temp_dir().join(format!(
+        "cta_asi_crash_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let crash_path = crash_dir.join(CRASH_LOG_FILENAME);
+    write_crash_log_to(&crash_path, &report).expect("write asi-crash.log");
+    let written = std::fs::read_to_string(&crash_path).expect("read asi-crash.log");
+    assert!(written.contains("title+0x00001234"));
+    let _ = std::fs::remove_dir_all(&crash_dir);
+
+    // 6. Versioned C-ABI `HostAbi` validation & PEB/VAD fallback (module_base == 0).
+    assert!(unsafe { validate_host_abi(std::ptr::null()) }.is_err());
+    let bad_ver = HostAbi {
+        abi_version: 99,
+        struct_size: std::mem::size_of::<HostAbi>() as u32,
+        module_base: 0,
+        module_size: 0,
+        register_tick_cb: None,
+        near_alloc: None,
+        data_mp_dir_utf8: std::ptr::null(),
+        data_mp_dir_len: 0,
+    };
+    assert!(unsafe { validate_host_abi(&bad_ver) }.is_err());
+
+    let mp_dir_str = r"C:\Temp\data-mp";
+    extern "C" fn dummy_reg(_cb: extern "C" fn(usize), _user: usize) -> bool {
+        true
+    }
+    let valid_abi = HostAbi {
+        abi_version: CTA_HOST_ABI_VERSION,
+        struct_size: std::mem::size_of::<HostAbi>() as u32,
+        module_base: 0,
+        module_size: 0,
+        register_tick_cb: Some(dummy_reg),
+        near_alloc: None,
+        data_mp_dir_utf8: mp_dir_str.as_ptr(),
+        data_mp_dir_len: mp_dir_str.len(),
+    };
+    let parsed = unsafe { validate_host_abi(&valid_abi) }.expect("valid HostAbi");
+    assert_eq!(parsed.module_base, None);
+    assert_eq!(
+        parsed.data_mp_dir.as_deref(),
+        Some(std::path::Path::new(mp_dir_str))
+    );
+    assert!(unsafe { americasm::cta_mp_init_host_abi(&valid_abi) });
+}
+
+#[test]
+fn p0_18_p1_14_p2_05_p2_06_untag_model_info_writecopy_stack_veh_and_page_cache() {
+    use americasm::crash::{format_crash_report, format_crash_report_buf};
+    use americasm::discovery::{
+        bump_page_cache_epoch, is_readable_protect, is_readable_range, page_cache_hits,
+    };
+    use americasm::host_abi::{CTA_HOST_ABI_VERSION, HostAbi};
+    use americasm::runtime::{ped_pool_occupied_count, read_local_player_state};
+
+    // 1. P1-14: PAGE_WRITECOPY (0x08) and PAGE_EXECUTE_WRITECOPY (0x80) evaluate as readable;
+    //    PAGE_GUARD (0x100) and PAGE_NOACCESS (0x01) are rejected.
+    assert!(is_readable_protect(0x08)); // PAGE_WRITECOPY
+    assert!(is_readable_protect(0x80)); // PAGE_EXECUTE_WRITECOPY
+    assert!(!is_readable_protect(0x01)); // PAGE_NOACCESS
+    assert!(!is_readable_protect(0x100 | 0x04)); // PAGE_GUARD | PAGE_READWRITE
+
+    // 2. P0-18: `read_local_player_state` strips low 4-bit host engine pointer tags on `model_info`.
+    #[repr(C, align(16))]
+    struct FakeModelInfo([u8; 0x80]);
+    #[repr(C, align(16))]
+    struct FakePed([u8; 0xA0]);
+
+    let mut mi = FakeModelInfo([0u8; 0x80]);
+    let expected_hash: u64 = 0x0000_0000_0000_1002;
+    mi.0[0x60..0x68].copy_from_slice(&expected_hash.to_le_bytes());
+
+    let mut ped = FakePed([0u8; 0xA0]);
+    let tagged_mi = ((&mi as *const FakeModelInfo) as u64) | 0x05; // low-4-bit tag!
+    ped.0[0x20..0x28].copy_from_slice(&tagged_mi.to_le_bytes());
+    ped.0[0x44..0x48].copy_from_slice(&0.0f32.to_le_bytes());
+    ped.0[0x54..0x58].copy_from_slice(&1.0f32.to_le_bytes());
+    ped.0[0x70..0x74].copy_from_slice(&12.5f32.to_le_bytes());
+    ped.0[0x74..0x78].copy_from_slice(&(-4.0f32).to_le_bytes());
+    ped.0[0x78..0x7C].copy_from_slice(&20.0f32.to_le_bytes());
+    ped.0[0x7C..0x7E].copy_from_slice(&2i16.to_le_bytes());
+    ped.0[0x7E..0x80].copy_from_slice(&(-1i16).to_le_bytes());
+
+    let state = read_local_player_state((&ped as *const FakePed) as usize)
+        .expect("read_local_player_state must succeed on readable fake ped");
+    assert_eq!(state.ped_model, expected_hash);
+    assert!((state.pos[0] - (12.5 + 64.0)).abs() < 1e-4);
+    assert!((state.pos[1] - (-4.0 - 32.0)).abs() < 1e-4);
+
+    // 3. P0-18: `ped_pool_occupied_count` scans `fwPool` u32 flags at `[pool+0x28]` with `alloc_mask`.
+    #[repr(C, align(16))]
+    struct FakePoolFlags([u32; 6]);
+    #[repr(C, align(16))]
+    struct FakePoolHdr([u8; 0x38]);
+
+    let flags = FakePoolFlags([0x80, 0x00, 0x80, 0x80, 0x00, 0x80]); // 4 occupied slots
+    let mut pool_hdr = FakePoolHdr([0u8; 0x38]);
+    pool_hdr.0[0x0c..0x10].copy_from_slice(&6u32.to_le_bytes()); // cap = 6
+    pool_hdr.0[0x10..0x14].copy_from_slice(&999u32.to_le_bytes()); // junk at +0x10 (must NOT be used!)
+    pool_hdr.0[0x28..0x30].copy_from_slice(&(flags.0.as_ptr() as u64).to_le_bytes());
+    pool_hdr.0[0x30..0x34].copy_from_slice(&0x80u32.to_le_bytes());
+    let pool_global: u64 = (pool_hdr.0.as_ptr() as u64) | 0x03; // tagged 16-byte aligned pool pointer!
+    assert_eq!(
+        ped_pool_occupied_count((&pool_global as *const u64) as usize),
+        4
+    );
+
+    // 4. P2-05: Zero-allocation stack-buffer VEH formatter matches `format_crash_report` exactly.
+    let mut stack_buf = [0u8; 256];
+    let n = format_crash_report_buf(
+        &mut stack_buf,
+        0xC000_0005,
+        0x1_4000_1234,
+        0x0000_007f_0000_8000,
+        Some(0xDEAD_BEEF),
+        0x1_4000_0000,
+        0x0100_0000,
+    );
+    let stack_str = std::str::from_utf8(&stack_buf[..n]).expect("valid ASCII");
+    let string_ver = format_crash_report(
+        0xC000_0005,
+        0x1_4000_1234,
+        0x0000_007f_0000_8000,
+        Some(0xDEAD_BEEF),
+        0x1_4000_0000,
+        0x0100_0000,
+    );
+    assert_eq!(stack_str, string_ver);
+    assert!(stack_str.contains("title+0x00001234"));
+    assert!(stack_str.contains("0x00000000deadbeef"));
+
+    // 5. P2-06: PageCache hits eliminate repeated VirtualQuery syscalls on the same 4 KiB page.
+    bump_page_cache_epoch();
+    let sample_addr = (&ped as *const FakePed) as usize;
+    assert!(is_readable_range(sample_addr, 16));
+    let hits_before = page_cache_hits();
+    for _ in 0..32 {
+        assert!(is_readable_range(sample_addr, 16));
+    }
+    assert!(
+        page_cache_hits() >= hits_before + 32,
+        "repeated reads on same 4 KiB page must hit PageCache"
+    );
+
+    // 6. P2-06: `HostAbi::near_alloc` is forwarded to `americasm-hook` when provided.
+    static ASI_NEAR_ALLOC_CALLS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+    unsafe extern "C" fn test_near_alloc(_near: usize, _size: usize) -> *mut u8 {
+        ASI_NEAR_ALLOC_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::ptr::null_mut()
+    }
+    let abi_with_alloc = HostAbi {
+        abi_version: CTA_HOST_ABI_VERSION,
+        struct_size: std::mem::size_of::<HostAbi>() as u32,
+        module_base: 0,
+        module_size: 0,
+        register_tick_cb: None,
+        near_alloc: Some(test_near_alloc),
+        data_mp_dir_utf8: std::ptr::null(),
+        data_mp_dir_len: 0,
+    };
+    assert!(unsafe { americasm::cta_mp_init_host_abi(&abi_with_alloc) });
+    let _ = americasm_hook::TrampolineMem::allocate_and_seal(sample_addr, &[0xC3]);
+    assert!(
+        ASI_NEAR_ALLOC_CALLS.load(std::sync::atomic::Ordering::Relaxed) >= 1,
+        "HostAbi::near_alloc callback must be invoked by americasm-hook"
+    );
+    americasm_hook::register_near_allocator(None);
+}
+
+#[test]
+fn sec28_host_abi_rejects_truncated_struct_size_connect_aborts_on_identity_err_and_world_caps() {
+    // 1. Truncated 8-byte buffer (struct_size < size_of::<HostAbi>()) MUST be rejected via
+    //    header-only read without touching bytes beyond offset 8!
+    #[repr(C)]
+    struct TinyHeader {
+        abi_version: u32,
+        struct_size: u32,
+    }
+    let tiny = TinyHeader {
+        abi_version: americasm::host_abi::CTA_HOST_ABI_VERSION,
+        struct_size: 8,
+    };
+    let err = unsafe { americasm::host_abi::validate_host_abi((&tiny as *const TinyHeader).cast()) }
+        .unwrap_err();
+    assert_eq!(err, "HostAbi struct_size too small");
+
+    // Unreadable / low pointer rejected before dereference!
+    let err_low = unsafe {
+        americasm::host_abi::validate_host_abi(0x1000 as *const americasm::host_abi::HostAbi)
+    }
+    .unwrap_err();
+    assert_eq!(err_low, "HostAbi header is not readable");
+
+    // 2. connect_transport_unlocked MUST abort (return Err) if identity.key cannot be loaded/created!
+    let dir_as_key = std::env::temp_dir().join(format!(
+        "cta_asi_sec28_keydir_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&dir_as_key);
+    let connect_res =
+        americasm::runtime::connect_transport_unlocked(&dir_as_key, "127.0.0.1:30120", "Tester", 0);
+    assert!(
+        connect_res.is_err(),
+        "connect_transport_unlocked MUST abort when identity.key path fails to load"
+    );
+    let _ = std::fs::remove_dir_all(&dir_as_key);
+
+    // 3. Hard entity & pending model caps + world coordinate validation!
+    assert_eq!(americasm::world_sync::MAX_REMOTE_PEDS, 64);
+    assert_eq!(americasm::world_sync::MAX_REMOTE_VEHICLES, 64);
+    assert_eq!(americasm::world_sync::MAX_PENDING_MODEL_REQUESTS, 16);
+    assert!(americasm::world_sync::is_valid_world_pos([100.0, -250.0, 42.0]));
+    assert!(!americasm::world_sync::is_valid_world_pos([f32::NAN, 0.0, 0.0]));
+    assert!(!americasm::world_sync::is_valid_world_pos([f32::INFINITY, 0.0, 0.0]));
+    assert!(!americasm::world_sync::is_valid_world_pos([25_000.0, 0.0, 0.0]));
+}
+
+#[test]
+fn milestone_b_toml_aob_resolution_and_extended_sync_graceful_fallback() {
+    use americasm::discovery::{ResolvedExtendedSync, resolve_symbol_map_from_toml};
+
+    // Synthetic `.text` starting at RVA 0x1000 containing Direct, RipRel32, and CallRel32 patterns.
+    let text_rva: usize = 0x1000;
+    let mut text = vec![0x90u8; 0x400];
+
+    // 1. Direct match at offset 0x20 -> RVA 0x1020 ("ped_comp_config_flags").
+    text[0x20..0x28].copy_from_slice(&[0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83]);
+
+    // 2. RipRel32 match at offset 0x80 (`mov al, [rip + 0x2000]` -> next_rip 0x1087 + 0x2000 = 0x3087).
+    text[0x80..0x83].copy_from_slice(&[0x48, 0x8B, 0x05]);
+    text[0x83..0x87].copy_from_slice(&0x2000i32.to_le_bytes());
+    text[0x87..0x8A].copy_from_slice(&[0x84, 0xC0, 0x74]);
+
+    // 3. CallRel32 match at offset 0x120 (`E8 rel32` at +3 -> next_rip 0x1128 + 0x400 = 0x1528).
+    text[0x120..0x123].copy_from_slice(&[0x48, 0x89, 0xF1]);
+    text[0x123] = 0xE8;
+    text[0x124..0x128].copy_from_slice(&0x0400i32.to_le_bytes());
+    text[0x128..0x12B].copy_from_slice(&[0x48, 0x85, 0xC0]);
+
+    let toml = r#"
+[profile]
+name = "synthetic-test"
+
+[[signatures]]
+name = "ped_comp_config_flags"
+pattern = "48 89 5C 24 08 57 48 83"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "map_fow_hide"
+pattern = "48 8B 05 ?? ?? ?? ?? 84 C0 74"
+resolve = "rip_rel32"
+disp_offset = 3
+instr_end_offset = 7
+
+[[signatures]]
+name = "ped_flush_all_events"
+pattern = "48 89 F1 E8 ?? ?? ?? ?? 48 85 C0"
+resolve = "call_rel32"
+call_offset = 3
+"#;
+
+    let map = resolve_symbol_map_from_toml(toml, &text, text_rva);
+    assert_eq!(map.get("ped_comp_config_flags"), Some(&0x1020));
+    assert_eq!(map.get("map_fow_hide"), Some(&0x3087));
+    assert_eq!(map.get("ped_flush_all_events"), Some(&0x1528));
+
+    let ext = ResolvedExtendedSync::from_symbol_map(&map);
+    assert_eq!(ext.ped_comp_config_flags, Some(0x1020));
+    assert_eq!(ext.map_fow_hide, Some(0x3087));
+    assert_eq!(ext.flush_all_events, Some(0x1528));
+    // Unlisted optional symbols degrade cleanly to None.
+    assert_eq!(ext.map_fow_hide_render, None);
+    assert_eq!(ext.vtable_task_tree_ped, None);
+}
+
+#[test]
+fn milestone_b_smooth_damp_convergence_hit_reaction_yield_and_weather_clear_map() {
+    use americasm::world_sync::{
+        LOCO_DAMP_DEADBAND_M, LOCO_DAMP_MAX_SPEED_MPS, LOCO_HARD_SNAP_DIST_M,
+        WEATHER_CLEAR_FALLBACK_HASH, compute_critically_damped_tracking,
+        normalize_engine_weather_hash, should_yield_for_hit_reaction, slerp_heading,
+    };
+
+    // 1. Critically-damped SmoothDamp closes a 6.0 m gap smoothly without overshoot or snapping.
+    let target = [16.0f32, 20.0, 66.5];
+    let mut cur = [10.0f32, 20.0, 66.5];
+    let mut vel = [0.0f32; 2];
+    let dt = 0.016f32;
+    let mut max_step_seen = 0.0f32;
+    for _ in 0..120 {
+        let (next, _) = compute_critically_damped_tracking(cur, target, [0.0; 3], &mut vel, dt);
+        if let Some(p) = next {
+            let step = ((p[0] - cur[0]).hypot(p[1] - cur[1])) / dt;
+            max_step_seen = max_step_seen.max(step);
+            assert!(
+                p[0] <= target[0] + 1e-4,
+                "SmoothDamp must never overshoot target ({} > {})",
+                p[0],
+                target[0]
+            );
+            cur = p;
+        } else {
+            break;
+        }
+    }
+    let residual = (target[0] - cur[0]).hypot(target[1] - cur[1]);
+    assert!(
+        residual <= LOCO_DAMP_DEADBAND_M + 1e-3,
+        "SmoothDamp must converge inside deadband ({residual:.4} m)"
+    );
+    assert!(
+        max_step_seen <= LOCO_DAMP_MAX_SPEED_MPS + 0.05,
+        "SmoothDamp speed {max_step_seen:.2} m/s exceeded cap {LOCO_DAMP_MAX_SPEED_MPS} m/s"
+    );
+    assert!((LOCO_HARD_SNAP_DIST_M - 15.0).abs() < 1e-5);
+
+    // 2. Smooth heading slerp wraps cleanly across +/- PI.
+    let h_next = slerp_heading(3.05, -3.05, 0.05);
+    assert!(h_next > 3.05, "heading slerp must take shortest arc across +PI/-PI");
+
+    // 3. Priority 0/1 hit-reaction yield gates (< 3.0 m non-warp yields; >= 3.0 m or snap overrides).
+    assert!(should_yield_for_hit_reaction(true, 1.5 * 1.5, false));
+    assert!(!should_yield_for_hit_reaction(true, 3.5 * 3.5, false));
+    assert!(!should_yield_for_hit_reaction(true, 0.5 * 0.5, true));
+    assert!(!should_yield_for_hit_reaction(false, 0.5 * 0.5, false));
+
+    // 4. Weather CLEAR & legacy EXTRASUNNY normalize to verified 0x000b_4d9c.
+    assert_eq!(normalize_engine_weather_hash(0x36a8_3d84), WEATHER_CLEAR_FALLBACK_HASH);
+    assert_eq!(normalize_engine_weather_hash(0x97aa_0a79), WEATHER_CLEAR_FALLBACK_HASH);
+    assert_eq!(normalize_engine_weather_hash(0x54a6_9840), 0x54a6_9840);
+}
+
+#[test]
+fn milestone_b_zero_hardcoded_rva_invariant_portless_connect_masterlist_and_voice_fallback() {
+    use americasm::discovery::{default_masterlist_url_with_env};
+    use americasm::runtime::{
+        connect_transport_unlocked, init_voice_engine, voice_enabled_from_env,
+    };
+    use americasm_voice::{AudioBackendMode, ListenerPose, OPUS_FRAME_SAMPLES};
+    use americasm_proto::{DEFAULT_PUBLIC_MASTERLIST_URL, PlayerId, normalize_server_endpoint};
+    use std::collections::HashMap;
+    use std::time::Instant;
+
+    // 1. Zero-hardcoded-RVA invariant across `crates/americasm-client-asi/src/**`.
+    let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    for entry in std::fs::read_dir(&src_dir).expect("read src dir") {
+        let path = entry.expect("dir entry").path();
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        let body = std::fs::read_to_string(&path).expect("read rs source");
+        for forbidden in ["const RVA_", "const FN_"] {
+            assert!(
+                !body.contains(forbidden),
+                "{} must contain ZERO hardcoded title RVAs (found '{forbidden}')",
+                path.display()
+            );
+        }
+    }
+
+    // 2. Default public masterlist URL & env override.
+    assert_eq!(
+        default_masterlist_url_with_env(None),
+        DEFAULT_PUBLIC_MASTERLIST_URL
+    );
+    assert_eq!(default_masterlist_url_with_env(None), "https://americasm.tech");
+    assert_eq!(
+        default_masterlist_url_with_env(Some("  http://127.0.0.1:30130/  ")),
+        "http://127.0.0.1:30130"
+    );
+
+    // 3. Portless connect in `connect_transport_unlocked` normalizes bare IPv4 to `:30120`.
+    let tmp = std::env::temp_dir().join(format!(
+        "cta_asi_portless_connect_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let key_path = tmp.join("identity.key");
+    let mut tr = connect_transport_unlocked(&key_path, "127.0.0.1", "Portless", 0)
+        .expect("bare 127.0.0.1 must resolve via DEFAULT_PORT");
+    assert_eq!(normalize_server_endpoint("127.0.0.1"), "127.0.0.1:30120");
+    tr.disconnect("cleanup");
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    // 4. SP dormancy: status JSON exposes masterlist_url & voice_live=false while dormant.
+    let needed = unsafe { cta_mp_status_json(std::ptr::null_mut(), 0) };
+    let mut buf = vec![0u8; needed + 1];
+    let _ = unsafe { cta_mp_status_json(buf.as_mut_ptr(), buf.len()) };
+    let json = std::str::from_utf8(&buf[..needed]).unwrap();
+    assert!(json.contains("\"masterlist_url\":\"https://americasm.tech\""));
+    assert!(json.contains("\"voice_live\":false"));
+
+    // 5. 48 kHz Opus voice config gate & graceful headless fallback (no audio device needed).
+    assert!(voice_enabled_from_env(None));
+    assert!(!voice_enabled_from_env(Some("0")));
+    assert!(!voice_enabled_from_env(Some("false")));
+    assert!(init_voice_engine(false, AudioBackendMode::Headless).is_none());
+
+    let mut voice = init_voice_engine(true, AudioBackendMode::Headless)
+        .expect("headless voice engine initializes cleanly");
+    assert!(voice.status().headless);
+    voice.set_push_to_talk(true);
+    let tone: Vec<i16> = (0..OPUS_FRAME_SAMPLES)
+        .map(|i| (((i as f32) * 0.15).sin() * 8000.0) as i16)
+        .collect();
+    assert_eq!(voice.push_capture_pcm(&tone), OPUS_FRAME_SAMPLES);
+    let tx_frame = voice
+        .poll_tx_frame(PlayerId(1))
+        .expect("48 kHz Opus TX frame encoded under PTT");
+    assert!(!tx_frame.data.is_empty());
+
+    // Ingest remote Opus frame & mix 3D stereo playback without error.
+    let mut rx_frame = tx_frame;
+    rx_frame.speaker_id = PlayerId(2);
+    let now = Instant::now();
+    voice.ingest_rx_frames([rx_frame], now);
+    let mut speakers = HashMap::new();
+    speakers.insert(PlayerId(2), [2.0, 0.0, 0.0]);
+    let listener = ListenerPose {
+        pos: [0.0, 0.0, 0.0],
+        forward: [0.0, 1.0, 0.0],
+        right: [1.0, 0.0, 0.0],
+    };
+    let _ = voice.step_rx_mix(listener, &speakers, now);
+    assert_eq!(voice.status().tx_frames, 1);
+    assert_eq!(voice.status().rx_frames, 1);
+}
+
+#[test]
+fn milestone_b_phase2_design2_opacity_hit_testing_clipboard_and_sp_host_dormancy() {
+    use americasm::host_abi::is_host_ui_active_with_env;
+    use americasm::overlay_d3d12::{
+        is_overlay_active, should_activate_overlay, try_install_overlay_hooks,
+    };
+    use americasm::overlay_input::{
+        InputTracker, VK_A, VK_CONTROL, VK_ESCAPE, VK_N, VK_RETURN, VK_T, VK_V, VK_Z, WM_KEYDOWN,
+        WM_KEYUP, WM_LBUTTONDOWN, WM_MOUSEMOVE, is_wndproc_hooked, process_window_message,
+        sanitize_clipboard_text,
+    };
+    use americasm::overlay_ui::{
+        BrowserTab, HitAction, InWorldHudSnapshot, OverlayCanvas, OverlayCommand, OverlayScreen,
+        StandaloneOverlayUi,
+    };
+    use americasm_proto::{ServerListing, ServerProfile, VoiceRange};
+    use std::time::{Duration, Instant};
+
+    let pack_xy = |x: i32, y: i32| -> isize {
+        ((x as u16 as usize) | ((y as u16 as usize) << 16)) as isize
+    };
+
+    // 1. SP dormancy & Host-Coexistence Guard (0 hooks when disabled or host UI active).
+    assert!(!should_activate_overlay(false, false, false));
+    assert!(!should_activate_overlay(true, true, false));
+    assert!(!should_activate_overlay(true, false, true));
+    assert!(should_activate_overlay(true, false, false));
+    assert!(is_host_ui_active_with_env(Some("1"), false));
+    assert!(is_host_ui_active_with_env(Some("true"), false));
+    assert!(is_host_ui_active_with_env(None, true));
+    assert!(!is_host_ui_active_with_env(None, false));
+    assert!(!try_install_overlay_hooks(false));
+    assert!(!is_overlay_active());
+    assert!(!is_wndproc_hooked());
+
+    // 2. Startup Browser starts with ZERO hardcoded placeholder IPs and 100% opaque alpha=255!
+    let mut ui = StandaloneOverlayUi::new("https://americasm.tech");
+    assert!(ui.servers.is_empty(), "initial server list must be empty (0 hardcoded IPs)");
+    assert_eq!(ui.screen, OverlayScreen::StartupBrowser);
+    let mut canvas = OverlayCanvas::new(1280, 720);
+    let hud = InWorldHudSnapshot::default();
+    ui.render(&mut canvas, &hud);
+    assert!(
+        canvas.pixels.chunks_exact(4).all(|px| px[3] == 255),
+        "StartupBrowser canvas MUST be 100% opaque (alpha == 255 on every pixel)"
+    );
+
+    // 3. Hit-test tab switching (ALL -> WHITELISTED -> ALL).
+    let mut tracker = InputTracker::default();
+    let t0 = Instant::now();
+    let wl_rect = ui
+        .hit_rects
+        .iter()
+        .find_map(|&(r, a)| (a == HitAction::SelectTab(BrowserTab::Whitelisted)).then_some(r))
+        .expect("WHITELISTED tab rect");
+    let res = process_window_message(
+        &mut ui,
+        &mut tracker,
+        WM_LBUTTONDOWN,
+        0,
+        pack_xy(wl_rect.x + 5, wl_rect.y + 5),
+        t0,
+        || None,
+    );
+    assert!(res.consumed);
+    assert_eq!(ui.tab, BrowserTab::Whitelisted);
+
+    let all_rect = ui
+        .hit_rects
+        .iter()
+        .find_map(|&(r, a)| (a == HitAction::SelectTab(BrowserTab::All)).then_some(r))
+        .expect("ALL tab rect");
+    let _ = process_window_message(
+        &mut ui,
+        &mut tracker,
+        WM_LBUTTONDOWN,
+        0,
+        pack_xy(all_rect.x + 5, all_rect.y + 5),
+        t0,
+        || None,
+    );
+    assert_eq!(ui.tab, BrowserTab::All);
+
+    // 4. Direct Connect focus + Ctrl+V clipboard paste + portless normalize + Connect button!
+    assert_eq!(
+        sanitize_clipboard_text("  americasm://play.americasm.tech/\r\n", 128),
+        "americasm://play.americasm.tech/"
+    );
+    let dc_rect = ui
+        .hit_rects
+        .iter()
+        .find_map(|&(r, a)| (a == HitAction::FocusDirectConnect).then_some(r))
+        .expect("Direct Connect rect");
+    let _ = process_window_message(
+        &mut ui,
+        &mut tracker,
+        WM_LBUTTONDOWN,
+        0,
+        pack_xy(dc_rect.x + 10, dc_rect.y + 10),
+        t0,
+        || None,
+    );
+    assert!(ui.direct_connect_focused);
+
+    let _ = process_window_message(&mut ui, &mut tracker, WM_KEYDOWN, VK_CONTROL as usize, 0, t0, || None);
+    let _ = process_window_message(
+        &mut ui,
+        &mut tracker,
+        WM_KEYDOWN,
+        VK_V as usize,
+        0,
+        t0,
+        || Some("  americasm://play.americasm.tech/\r\n".to_owned()),
+    );
+    let _ = process_window_message(&mut ui, &mut tracker, WM_KEYUP, VK_CONTROL as usize, 0, t0, || None);
+    assert_eq!(ui.direct_connect, "americasm://play.americasm.tech/");
+
+    let conn_rect = ui
+        .hit_rects
+        .iter()
+        .find_map(|&(r, a)| (a == HitAction::ClickConnectButton).then_some(r))
+        .expect("Connect button rect");
+    let conn_res = process_window_message(
+        &mut ui,
+        &mut tracker,
+        WM_LBUTTONDOWN,
+        0,
+        pack_xy(conn_rect.x + 10, conn_rect.y + 10),
+        t0,
+        || None,
+    );
+    assert!(conn_res.consumed);
+    assert_eq!(
+        conn_res.command,
+        Some(OverlayCommand::Connect {
+            endpoint: "play.americasm.tech:30120".to_owned(),
+            server_name: "play.americasm.tech:30120".to_owned(),
+        })
+    );
+    assert_eq!(ui.screen, OverlayScreen::Loading);
+
+    // 5. Loading Screen MUST be 100% opaque (alpha == 255) and clickable Cancel returns to Browser!
+    ui.render(&mut canvas, &hud);
+    assert!(
+        canvas.pixels.chunks_exact(4).all(|px| px[3] == 255),
+        "Loading screen canvas MUST be 100% opaque (alpha == 255 on every pixel)"
+    );
+    let cancel_rect = ui
+        .hit_rects
+        .iter()
+        .find_map(|&(r, a)| (a == HitAction::ClickCancelLoading).then_some(r))
+        .expect("Cancel button rect");
+    let cancel_res = process_window_message(
+        &mut ui,
+        &mut tracker,
+        WM_LBUTTONDOWN,
+        0,
+        pack_xy(cancel_rect.x + 10, cancel_rect.y + 10),
+        t0,
+        || None,
+    );
+    assert_eq!(cancel_res.command, Some(OverlayCommand::CancelConnect));
+    assert_eq!(ui.screen, OverlayScreen::StartupBrowser);
+
+    // 6. Double-click server row connects using internal endpoint without leaking raw IP into Direct Connect!
+    ui.direct_connect.clear();
+    ui.servers.push(ServerListing {
+        server_id: "srv-harbor".to_owned(),
+        name: "Harbor City RP".to_owned(),
+        endpoint: "136.148.214.244:30120".to_owned(),
+        profile: ServerProfile::High,
+        players: 18,
+        max_players: 64,
+        tags: vec!["rp".to_owned()],
+        last_seen_unix: 100,
+    });
+    ui.render(&mut canvas, &hud);
+    let row0_rect = ui
+        .hit_rects
+        .iter()
+        .find_map(|&(r, a)| (a == HitAction::SelectServerRow(0)).then_some(r))
+        .expect("row 0 rect");
+    let click1 = process_window_message(
+        &mut ui,
+        &mut tracker,
+        WM_LBUTTONDOWN,
+        0,
+        pack_xy(row0_rect.x + 20, row0_rect.y + 10),
+        t0,
+        || None,
+    );
+    assert_eq!(click1.command, None);
+    assert!(
+        ui.direct_connect.is_empty(),
+        "clicking a public server row must NOT expose raw IP in Direct Connect box"
+    );
+    let click2 = process_window_message(
+        &mut ui,
+        &mut tracker,
+        WM_LBUTTONDOWN,
+        0,
+        pack_xy(row0_rect.x + 20, row0_rect.y + 10),
+        t0 + Duration::from_millis(120),
+        || None,
+    );
+    assert_eq!(
+        click2.command,
+        Some(OverlayCommand::Connect {
+            endpoint: "136.148.214.244:30120".to_owned(),
+            server_name: "Harbor City RP".to_owned(),
+        })
+    );
+
+    // 7. In-World HUD: transparent backdrop, Cash/Bank + Voice badge, T chat + Ctrl+V + Ctrl+A, Z scoreboard, N PTT.
+    ui.enter_world();
+    let in_world_hud = InWorldHudSnapshot {
+        server_name: "Harbor City RP".to_owned(),
+        player_count: 19,
+        max_players: 64,
+        rtt_ms: 28,
+        local_nickname: "Lucas".to_owned(),
+        cash: Some(2500),
+        bank: Some(15000),
+        voice_enabled: true,
+        voice_ptt: true,
+        voice_range: VoiceRange::Normal,
+        peers: vec![(2, "Alice".to_owned())],
+        ..InWorldHudSnapshot::default()
+    };
+    ui.render(&mut canvas, &in_world_hud);
+    // Center pixel must stay transparent (alpha == 0), while Cash/Bank HUD corner is opaque!
+    let center_off = ((360 * 1280) + 640) * 4;
+    assert_eq!(canvas.pixels[center_off + 3], 0);
+    let hud_off = ((25 * 1280) + (1280 - 40)) * 4;
+    assert_eq!(canvas.pixels[hud_off + 3], 255);
+
+    // N keydown/keyup toggles PTT; Z keydown/keyup toggles Scoreboard; T opens Chat.
+    let ptt_on = process_window_message(&mut ui, &mut tracker, WM_KEYDOWN, VK_N as usize, 0, t0, || None);
+    assert_eq!(ptt_on.command, Some(OverlayCommand::SetPtt(true)));
+    let ptt_off = process_window_message(&mut ui, &mut tracker, WM_KEYUP, VK_N as usize, 0, t0, || None);
+    assert_eq!(ptt_off.command, Some(OverlayCommand::SetPtt(false)));
+    let _ = process_window_message(&mut ui, &mut tracker, WM_KEYDOWN, VK_Z as usize, 0, t0, || None);
+    assert!(ui.scoreboard_open);
+    let _ = process_window_message(&mut ui, &mut tracker, WM_KEYUP, VK_Z as usize, 0, t0, || None);
+    assert!(!ui.scoreboard_open);
+    let _ = process_window_message(&mut ui, &mut tracker, WM_KEYDOWN, VK_T as usize, 0, t0, || None);
+    assert!(ui.chat_open);
+    let _ = process_window_message(&mut ui, &mut tracker, WM_KEYDOWN, VK_CONTROL as usize, 0, t0, || None);
+    let _ = process_window_message(&mut ui, &mut tracker, WM_KEYDOWN, VK_V as usize, 0, t0, || Some("hello world".to_owned()));
+    let _ = process_window_message(&mut ui, &mut tracker, WM_KEYDOWN, VK_A as usize, 0, t0, || None);
+    let _ = process_window_message(&mut ui, &mut tracker, WM_KEYUP, VK_CONTROL as usize, 0, t0, || None);
+    let _ = process_window_message(&mut ui, &mut tracker, WM_MOUSEMOVE, 0, pack_xy(50, 50), t0, || None);
+    let sent = process_window_message(&mut ui, &mut tracker, WM_KEYDOWN, VK_RETURN as usize, 0, t0, || None);
+    assert_eq!(sent.command, Some(OverlayCommand::SendChat("hello world".to_owned())));
+    assert!(!ui.chat_open);
+    let _ = process_window_message(&mut ui, &mut tracker, WM_KEYDOWN, VK_ESCAPE as usize, 0, t0, || None);
+}
+
+#[test]
+fn f8_dropdown_console_toggle_commands_history_scroll_and_clipboard() {
+    use americasm::overlay_input::{
+        InputTracker, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F8, VK_RETURN, VK_UP, VK_V, WM_CHAR,
+        WM_KEYDOWN, WM_KEYUP, WM_MOUSEWHEEL, process_window_message,
+    };
+    use americasm::overlay_ui::{
+        COL_CONSOLE_BG, InWorldHudSnapshot, OverlayCanvas, OverlayCommand, OverlayScreen,
+        StandaloneOverlayUi,
+    };
+    use americasm_proto::VoiceRange;
+    use std::time::Instant;
+
+    let mut ui = StandaloneOverlayUi::new("https://americasm.tech");
+    ui.enter_world();
+    let mut tracker = InputTracker::default();
+    let t0 = Instant::now();
+    let mut canvas = OverlayCanvas::new(1280, 720);
+    let hud = InWorldHudSnapshot {
+        connection_status: "Connected".to_owned(),
+        server_name: "Harbor City RP".to_owned(),
+        local_player_id: 7,
+        identity_id: "cta:0123456789abcdef".to_owned(),
+        encrypted: true,
+        player_count: 12,
+        max_players: 64,
+        rtt_ms: 24,
+        local_nickname: "Lucas".to_owned(),
+        cash: None,
+        bank: None,
+        voice_enabled: true,
+        voice_ptt: false,
+        voice_range: VoiceRange::Normal,
+        peers: Vec::new(),
+    };
+
+    // 1. InWorld does NOT capture input until F8 opens the console.
+    assert!(!ui.console_open);
+    assert!(!ui.captures_input());
+    let open = process_window_message(&mut ui, &mut tracker, WM_KEYDOWN, VK_F8 as usize, 0, t0, || None);
+    assert!(open.consumed);
+    assert!(ui.console_open);
+    assert!(ui.captures_input());
+
+    // Render top-half flat `#11161E` console over InWorld and verify top pixel color.
+    ui.render(&mut canvas, &hud);
+    let log_pixel = ((40 * 1280) + 600) * 4;
+    assert_eq!(&canvas.pixels[log_pixel..log_pixel + 4], &COL_CONSOLE_BG);
+
+    // 2. Built-in `help`, `status`, `say`, `clear` commands + Up/Down history recall.
+    let type_and_enter = |ui: &mut StandaloneOverlayUi,
+                          tracker: &mut InputTracker,
+                          cmd: &str|
+     -> Option<OverlayCommand> {
+        for ch in cmd.chars() {
+            let _ = process_window_message(ui, tracker, WM_CHAR, ch as usize, 0, t0, || None);
+        }
+        process_window_message(ui, tracker, WM_KEYDOWN, VK_RETURN as usize, 0, t0, || None).command
+    };
+
+    assert_eq!(type_and_enter(&mut ui, &mut tracker, "help"), None);
+    assert!(ui.console_logs.iter().any(|l| l.contains("CONNECT <HOST>")));
+
+    assert_eq!(type_and_enter(&mut ui, &mut tracker, "status"), None);
+    assert!(
+        ui.console_logs
+            .iter()
+            .any(|l| l.contains("Harbor City RP") && l.contains("24 MS") && l.contains("PID: 7"))
+    );
+
+    assert_eq!(
+        type_and_enter(&mut ui, &mut tracker, "say hello console"),
+        Some(OverlayCommand::SendChat("hello console".to_owned()))
+    );
+
+    // Up/Down history recalls previous commands cleanly.
+    let _ = process_window_message(&mut ui, &mut tracker, WM_KEYDOWN, VK_UP as usize, 0, t0, || None);
+    assert_eq!(ui.console_input, "say hello console");
+    let _ = process_window_message(&mut ui, &mut tracker, WM_KEYDOWN, VK_UP as usize, 0, t0, || None);
+    assert_eq!(ui.console_input, "status");
+    let _ = process_window_message(&mut ui, &mut tracker, WM_KEYDOWN, VK_DOWN as usize, 0, t0, || None);
+    assert_eq!(ui.console_input, "say hello console");
+    let _ = process_window_message(&mut ui, &mut tracker, WM_KEYDOWN, VK_DOWN as usize, 0, t0, || None);
+    assert!(ui.console_input.is_empty());
+
+    // Mouse-wheel scroll up/down adjusts console_scroll cleanly.
+    let _ = process_window_message(
+        &mut ui,
+        &mut tracker,
+        WM_MOUSEWHEEL,
+        (120i16 as u16 as usize) << 16,
+        0,
+        t0,
+        || None,
+    );
+    assert!(ui.console_scroll > 0);
+    let _ = process_window_message(
+        &mut ui,
+        &mut tracker,
+        WM_MOUSEWHEEL,
+        ((-120i16) as u16 as usize) << 16,
+        0,
+        t0,
+        || None,
+    );
+    assert_eq!(ui.console_scroll, 0);
+
+    // `clear` empties console logs cleanly.
+    assert_eq!(type_and_enter(&mut ui, &mut tracker, "clear"), None);
+    assert!(ui.console_logs.is_empty());
+
+    // 3. Ctrl+V paste + portless `connect play.americasm.tech` normalizes to `:30120`!
+    let _ = process_window_message(&mut ui, &mut tracker, WM_KEYDOWN, VK_CONTROL as usize, 0, t0, || None);
+    let _ = process_window_message(
+        &mut ui,
+        &mut tracker,
+        WM_KEYDOWN,
+        VK_V as usize,
+        0,
+        t0,
+        || Some("connect play.americasm.tech\r\n".to_owned()),
+    );
+    let _ = process_window_message(&mut ui, &mut tracker, WM_KEYUP, VK_CONTROL as usize, 0, t0, || None);
+    let conn_cmd =
+        process_window_message(&mut ui, &mut tracker, WM_KEYDOWN, VK_RETURN as usize, 0, t0, || None);
+    assert_eq!(
+        conn_cmd.command,
+        Some(OverlayCommand::Connect {
+            endpoint: "play.americasm.tech:30120".to_owned(),
+            server_name: "play.americasm.tech:30120".to_owned(),
+        })
+    );
+    assert!(!ui.console_open);
+    assert_eq!(ui.screen, OverlayScreen::Loading);
+
+    // 4. Re-open with F8 -> `disconnect` returns cleanly to StartupBrowser; `quit` emits Quit; Esc closes.
+    let _ = process_window_message(&mut ui, &mut tracker, WM_KEYDOWN, VK_F8 as usize, 0, t0, || None);
+    assert_eq!(
+        type_and_enter(&mut ui, &mut tracker, "disconnect"),
+        Some(OverlayCommand::Disconnect)
+    );
+    assert_eq!(ui.screen, OverlayScreen::StartupBrowser);
+    assert_eq!(
+        type_and_enter(&mut ui, &mut tracker, "quit"),
+        Some(OverlayCommand::Quit)
+    );
+    let _ = process_window_message(&mut ui, &mut tracker, WM_KEYDOWN, VK_ESCAPE as usize, 0, t0, || None);
+    assert!(!ui.console_open);
+}

@@ -1,0 +1,25 @@
+[package]
+name = "americasm-hook"
+description = "Self-contained Windows x64 hook crate: ±2 GiB VirtualAlloc trampolines, ABI-safe E8 call-site before/after hooks, and entry detours."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+iced-x86.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Kernel",
+    "Win32_System_Memory",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
+
+[lints]
+workspace = true

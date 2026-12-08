@@ -1,0 +1,15 @@
+[package]
+name = "americasm-browser"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Pure-Rust Server Browser client: americasm-masterlist HTTP/JSON fetch, non-blocking LAN UDP discovery, Direct Connect validation + RTT ping, and servers.toml favorites/history."
+
+[lints]
+workspace = true
+
+[dependencies]
+americasm-proto.workspace = true
+thiserror.workspace = true

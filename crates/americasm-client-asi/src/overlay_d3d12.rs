@@ -1,0 +1,1125 @@
+//! Standalone cross-fork D3D12 `IDXGISwapChain::Present` & `ResizeBuffers` overlay hook.
+//!
+//! - Completely dormant in Singleplayer (`!enabled`) and whenever the host emulator fork sets
+//!   `CTA_MP_HOST_UI_ACTIVE=1` / `cta_mp_set_host_ui_active(true)` (zero double-draw!).
+//! - Resolves `IDXGISwapChain::Present`, `IDXGISwapChain::ResizeBuffers`, and
+//!   `ID3D12CommandQueue::ExecuteCommandLists` dynamically via a temporary dummy D3D12 swapchain
+//!   (0 hardcoded RVAs) and installs panic-safe [`americasm_hook::EntryDetour::install_safe`] detours.
+//! - Composites the flat Design #2 RGBA8 [`OverlayCanvas`] onto the live swapchain backbuffer
+//!   right before `Present` with resize-safe RTV teardown and zero-leak cleanup on detach.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
+
+use americasm_hook::{EntryDetour, HookRegs};
+
+use crate::host_abi::is_host_ui_active;
+use crate::overlay_input::{
+    InputTracker, ensure_wndproc_hooked, process_window_message, read_clipboard_text,
+    sync_cursor_visibility, uninstall_wndproc_hook,
+};
+use crate::overlay_ui::{
+    InWorldHudSnapshot, LoadingStage, OverlayCanvas, OverlayCommand, StandaloneOverlayUi,
+};
+
+/// Embedded HLSL shader compositing the RGBA8 Design #2 overlay texture over the D3D12 backbuffer.
+#[cfg(all(windows, target_arch = "x86_64"))]
+const OVERLAY_HLSL: &str = r#"
+Texture2D<float4> g_overlay : register(t0);
+SamplerState g_samp : register(s0);
+
+struct VsOut {
+    float4 pos : SV_Position;
+    float2 uv  : TEXCOORD0;
+};
+
+VsOut VSMain(uint id : SV_VertexID) {
+    VsOut o;
+    float2 uv = float2((id << 1) & 2, id & 2);
+    o.uv = uv;
+    o.pos = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
+    return o;
+}
+
+float4 PSMain(VsOut i) : SV_Target {
+    return g_overlay.Sample(g_samp, i.uv);
+}
+"#;
+
+static OVERLAY_HOOKS_INSTALLED: AtomicBool = AtomicBool::new(false);
+
+/// Returns `true` when the standalone D3D12 overlay hooks are installed and active.
+pub fn is_overlay_active() -> bool {
+    OVERLAY_HOOKS_INSTALLED.load(Ordering::Acquire)
+}
+
+/// Evaluates whether the standalone overlay is permitted to activate (requires MP enabled AND
+/// host built-in UI NOT active AND not detaching).
+pub fn should_activate_overlay(mp_enabled: bool, host_ui_active: bool, detaching: bool) -> bool {
+    mp_enabled && !host_ui_active && !detaching
+}
+
+struct SharedOverlayState {
+    ui: StandaloneOverlayUi,
+    input: InputTracker,
+    canvas: OverlayCanvas,
+    hud: InWorldHudSnapshot,
+    pending_commands: Vec<OverlayCommand>,
+}
+
+static OVERLAY_STATE: OnceLock<Mutex<SharedOverlayState>> = OnceLock::new();
+
+fn overlay_state_lock() -> &'static Mutex<SharedOverlayState> {
+    OVERLAY_STATE.get_or_init(|| {
+        Mutex::new(SharedOverlayState {
+            ui: StandaloneOverlayUi::new(crate::discovery::default_masterlist_url()),
+            input: InputTracker::default(),
+            canvas: OverlayCanvas::new(1280, 720),
+            hud: InWorldHudSnapshot::default(),
+            pending_commands: Vec::new(),
+        })
+    })
+}
+
+/// Updates the in-world HUD snapshot pushed from the script tick thread.
+pub fn update_hud_snapshot(snapshot: InWorldHudSnapshot) {
+    if let Ok(mut st) = overlay_state_lock().try_lock() {
+        st.hud = snapshot;
+    }
+}
+
+/// Transitions the standalone overlay into Loading state with a specific stage.
+pub fn notify_loading_stage(stage: LoadingStage) {
+    if let Ok(mut st) = overlay_state_lock().try_lock() {
+        st.ui.set_loading_stage(stage);
+    }
+}
+
+/// Transitions the standalone overlay into InWorld HUD mode.
+pub fn notify_entered_world() {
+    if let Ok(mut st) = overlay_state_lock().try_lock() {
+        st.ui.enter_world();
+    }
+}
+
+/// Transitions the standalone overlay back to the Startup Server Browser.
+pub fn notify_disconnected(reason: Option<String>) {
+    if let Ok(mut st) = overlay_state_lock().try_lock() {
+        st.ui.return_to_browser(reason);
+    }
+}
+
+/// Appends a chat line received from the server into the standalone overlay chat box.
+pub fn push_incoming_chat(line: String) {
+    if let Ok(mut st) = overlay_state_lock().try_lock() {
+        st.ui.push_chat_line(line);
+    }
+}
+
+/// Triggers a non-blocking refresh of the masterlist + LAN server directory.
+pub fn trigger_directory_refresh() {
+    if let Ok(mut st) = overlay_state_lock().try_lock() {
+        st.ui.trigger_directory_refresh();
+    }
+}
+
+/// Drains queued [`OverlayCommand`]s produced by mouse/keyboard input for execution in `runtime`.
+pub fn drain_pending_commands() -> Vec<OverlayCommand> {
+    let Ok(mut st) = overlay_state_lock().try_lock() else {
+        return Vec::new();
+    };
+    std::mem::take(&mut st.pending_commands)
+}
+
+/// Invoked from [`crate::overlay_input`]'s Win32 `WndProc` hook. Returns `true` if consumed.
+pub fn handle_live_wndproc_message(msg: u32, wparam: usize, lparam: isize) -> bool {
+    if !is_overlay_active() || is_host_ui_active() || crate::runtime::is_detaching() {
+        return false;
+    }
+    let Ok(mut st) = overlay_state_lock().try_lock() else {
+        return false;
+    };
+    let SharedOverlayState {
+        ui,
+        input,
+        pending_commands,
+        ..
+    } = &mut *st;
+    let res = process_window_message(
+        ui,
+        input,
+        msg,
+        wparam,
+        lparam,
+        Instant::now(),
+        read_clipboard_text,
+    );
+    if let Some(cmd) = res.command {
+        pending_commands.push(cmd);
+    }
+    res.consumed
+}
+
+// ---------------------------------------------------------------------------
+// D3D12 hook manager + GPU compositing pipeline (Windows x86_64)
+// ---------------------------------------------------------------------------
+
+struct OverlayHooks {
+    _present: EntryDetour,
+    _resize_buffers: EntryDetour,
+    _execute_cmd_lists: EntryDetour,
+}
+
+static HOOKS: OnceLock<Mutex<Option<OverlayHooks>>> = OnceLock::new();
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod d3d12_backend {
+    use std::ffi::c_void;
+    use std::ptr;
+    use std::sync::{Mutex, OnceLock};
+
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, RECT};
+    use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+    use windows::Win32::Graphics::Direct3D::{
+        D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob,
+    };
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_BLEND_DESC, D3D12_BLEND_INV_SRC_ALPHA, D3D12_BLEND_OP_ADD, D3D12_BLEND_ONE,
+        D3D12_BLEND_SRC_ALPHA, D3D12_COLOR_WRITE_ENABLE_ALL, D3D12_COMMAND_LIST_TYPE_DIRECT,
+        D3D12_COMMAND_QUEUE_DESC, D3D12_COMPARISON_FUNC_NEVER, D3D12_CPU_DESCRIPTOR_HANDLE,
+        D3D12_CULL_MODE_NONE, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, D3D12_DESCRIPTOR_HEAP_DESC,
+        D3D12_DESCRIPTOR_HEAP_FLAG_NONE, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+        D3D12_DESCRIPTOR_RANGE, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, D3D12_FENCE_FLAG_NONE,
+        D3D12_FILL_MODE_SOLID, D3D12_FILTER_MIN_MAG_MIP_POINT,
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
+        D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_UPLOAD, D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+        D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, D3D12_RASTERIZER_DESC,
+        D3D12_RENDER_TARGET_BLEND_DESC, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0,
+        D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_DESC,
+        D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST,
+        D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+        D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET,
+        D3D12_RESOURCE_STATES, D3D12_RESOURCE_TRANSITION_BARRIER, D3D12_ROOT_DESCRIPTOR_TABLE,
+        D3D12_ROOT_PARAMETER, D3D12_ROOT_PARAMETER_0, D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+        D3D12_ROOT_SIGNATURE_DESC, D3D12_ROOT_SIGNATURE_FLAG_NONE, D3D12_SHADER_BYTECODE,
+        D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_SHADER_RESOURCE_VIEW_DESC_0,
+        D3D12_SHADER_VISIBILITY_PIXEL, D3D12_SRV_DIMENSION_TEXTURE2D,
+        D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK, D3D12_STATIC_SAMPLER_DESC,
+        D3D12_SUBRESOURCE_FOOTPRINT, D3D12_TEX2D_SRV, D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
+        D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_VIEWPORT,
+        D3D12CreateDevice, D3D12SerializeRootSignature, D3D_ROOT_SIGNATURE_VERSION_1,
+        ID3D12CommandAllocator, ID3D12CommandList, ID3D12CommandQueue, ID3D12DescriptorHeap,
+        ID3D12Device, ID3D12Fence, ID3D12GraphicsCommandList, ID3D12PipelineState, ID3D12Resource,
+        ID3D12RootSignature,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+    };
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+        DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIFactory4,
+        IDXGISwapChain, IDXGISwapChain3,
+    };
+    use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WS_OVERLAPPEDWINDOW,
+    };
+    use windows::core::{Interface, PCSTR, PCWSTR};
+
+    use super::{
+        OVERLAY_HLSL, SharedOverlayState, ensure_wndproc_hooked, is_host_ui_active,
+        overlay_state_lock, sync_cursor_visibility,
+    };
+
+    const VTABLE_SWAPCHAIN_PRESENT: usize = 8;
+    const VTABLE_SWAPCHAIN_RESIZE_BUFFERS: usize = 13;
+    const VTABLE_CMDQUEUE_EXECUTE: usize = 10;
+
+    /// Resolved D3D12 / DXGI vtable method addresses obtained via temporary dummy swapchain.
+    #[derive(Copy, Clone, Debug)]
+    pub struct ResolvedD3d12Vtable {
+        pub present: usize,
+        pub resize_buffers: usize,
+        pub execute_command_lists: usize,
+    }
+
+    /// Creates a temporary dummy D3D12 device, queue, hidden window, and swapchain solely to
+    /// inspect the live OS `IDXGISwapChain` & `ID3D12CommandQueue` vtables, then destroys them.
+    pub fn resolve_vtable_targets() -> Option<ResolvedD3d12Vtable> {
+        // SAFETY: creating temporary isolated D3D12/DXGI objects and releasing them immediately.
+        unsafe {
+            let class_name: Vec<u16> = "STATIC\0".encode_utf16().collect();
+            let title: Vec<u16> = "cta_asi_dummy\0".encode_utf16().collect();
+            let hwnd = CreateWindowExW(
+                Default::default(),
+                PCWSTR(class_name.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                64,
+                64,
+                None,
+                None,
+                None,
+                None,
+            )
+            .ok()?;
+
+            let res = (|| -> Option<ResolvedD3d12Vtable> {
+                let factory: IDXGIFactory4 = CreateDXGIFactory1().ok()?;
+                let mut device: Option<ID3D12Device> = None;
+                D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut device).ok()?;
+                let device = device?;
+                let qdesc = D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                };
+                let queue: ID3D12CommandQueue = device.CreateCommandQueue(&qdesc).ok()?;
+                let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
+                    Width: 64,
+                    Height: 64,
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                    BufferCount: 2,
+                    Scaling: DXGI_SCALING_STRETCH,
+                    SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                    ..Default::default()
+                };
+                let sc1 = factory
+                    .CreateSwapChainForHwnd(&queue, hwnd, &sc_desc, None, None)
+                    .ok()?;
+                let sc: IDXGISwapChain = sc1.cast().ok()?;
+
+                let sc_vtable = *(sc.as_raw() as *const *const usize);
+                let q_vtable = *(queue.as_raw() as *const *const usize);
+                if sc_vtable.is_null() || q_vtable.is_null() {
+                    return None;
+                }
+                let present = *sc_vtable.add(VTABLE_SWAPCHAIN_PRESENT);
+                let resize_buffers = *sc_vtable.add(VTABLE_SWAPCHAIN_RESIZE_BUFFERS);
+                let execute_command_lists = *q_vtable.add(VTABLE_CMDQUEUE_EXECUTE);
+                if present == 0 || resize_buffers == 0 || execute_command_lists == 0 {
+                    return None;
+                }
+                Some(ResolvedD3d12Vtable {
+                    present,
+                    resize_buffers,
+                    execute_command_lists,
+                })
+            })();
+
+            let _ = DestroyWindow(hwnd);
+            res
+        }
+    }
+
+    struct GpuCompositor {
+        device_raw: usize,
+        device: ID3D12Device,
+        cmd_alloc: ID3D12CommandAllocator,
+        cmd_list: ID3D12GraphicsCommandList,
+        fence: ID3D12Fence,
+        fence_value: u64,
+        fence_event: HANDLE,
+        root_sig: ID3D12RootSignature,
+        pso: ID3D12PipelineState,
+        rtv_format: DXGI_FORMAT,
+        rtv_heap: ID3D12DescriptorHeap,
+        rtv_stride: usize,
+        backbuffers: Vec<ID3D12Resource>,
+        srv_heap: ID3D12DescriptorHeap,
+        overlay_tex: Option<ID3D12Resource>,
+        upload_buf: Option<ID3D12Resource>,
+        upload_mapped: *mut u8,
+        tex_width: u32,
+        tex_height: u32,
+        upload_row_pitch: u32,
+        tex_in_srv_state: bool,
+    }
+
+    // SAFETY: `GpuCompositor` is synchronized strictly behind `RENDERER` mutex.
+    unsafe impl Send for GpuCompositor {}
+
+    impl Drop for GpuCompositor {
+        fn drop(&mut self) {
+            if let Some(ref up) = self.upload_buf
+                && !self.upload_mapped.is_null()
+            {
+                // SAFETY: matching Unmap for mapped upload buffer before release.
+                unsafe { up.Unmap(0, None) };
+                self.upload_mapped = ptr::null_mut();
+            }
+            self.backbuffers.clear();
+            self.overlay_tex = None;
+            self.upload_buf = None;
+            if !self.fence_event.is_invalid() {
+                // SAFETY: closing Win32 event handle created by CreateEventW.
+                unsafe {
+                    let _ = CloseHandle(self.fence_event);
+                }
+                self.fence_event = HANDLE::default();
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct RendererSlot {
+        captured_queue: Option<(usize, ID3D12CommandQueue)>,
+        compositor: Option<GpuCompositor>,
+    }
+
+    // SAFETY: `RendererSlot` is synchronized strictly behind `RENDERER` mutex.
+    unsafe impl Send for RendererSlot {}
+
+    static RENDERER: OnceLock<Mutex<RendererSlot>> = OnceLock::new();
+
+    fn renderer_lock() -> &'static Mutex<RendererSlot> {
+        RENDERER.get_or_init(|| Mutex::new(RendererSlot::default()))
+    }
+
+    pub fn shutdown_gpu_resources() {
+        if let Ok(mut slot) = renderer_lock().lock() {
+            slot.compositor = None;
+            slot.captured_queue = None;
+        }
+    }
+
+    pub fn on_execute_command_lists(queue_raw: usize) {
+        if queue_raw == 0 || is_host_ui_active() || crate::runtime::is_detaching() {
+            return;
+        }
+        let Ok(mut slot) = renderer_lock().try_lock() else {
+            return;
+        };
+        if slot.captured_queue.is_some() {
+            return;
+        }
+        // SAFETY: `queue_raw` is the live `this` pointer (`ID3D12CommandQueue*`) from `ExecuteCommandLists`.
+        unsafe {
+            let raw_ptr = queue_raw as *mut c_void;
+            let Some(q_ref) = ID3D12CommandQueue::from_raw_borrowed(&raw_ptr) else {
+                return;
+            };
+            if q_ref.GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT {
+                return;
+            }
+            let mut dev: Option<ID3D12Device> = None;
+            if q_ref.GetDevice(&mut dev).is_err() {
+                return;
+            }
+            let Some(dev) = dev else {
+                return;
+            };
+            slot.captured_queue = Some((dev.as_raw() as usize, q_ref.clone()));
+        }
+    }
+
+    pub fn on_resize_buffers() {
+        if let Ok(mut slot) = renderer_lock().lock()
+            && let Some(ref mut comp) = slot.compositor
+        {
+            comp.backbuffers.clear();
+        }
+    }
+
+    pub fn on_present(swapchain_raw: usize) {
+        if swapchain_raw == 0 || is_host_ui_active() || crate::runtime::is_detaching() {
+            return;
+        }
+        let Ok(mut slot) = renderer_lock().try_lock() else {
+            return;
+        };
+        // SAFETY: `swapchain_raw` is the live `this` pointer (`IDXGISwapChain*`) from `Present`.
+        unsafe {
+            let raw_ptr = swapchain_raw as *mut c_void;
+            let Some(sc_base) = IDXGISwapChain::from_raw_borrowed(&raw_ptr) else {
+                return;
+            };
+            let Ok(sc3): Result<IDXGISwapChain3, _> = sc_base.cast() else {
+                return;
+            };
+            let Ok(desc) = sc3.GetDesc1() else {
+                return;
+            };
+            if desc.Width == 0 || desc.Height == 0 {
+                return;
+            }
+            let Ok(full_desc) = sc3.GetDesc() else {
+                return;
+            };
+            let hwnd_val = full_desc.OutputWindow.0 as isize;
+            if hwnd_val != 0 {
+                let _ = ensure_wndproc_hooked(hwnd_val);
+            }
+
+            let Ok(device): Result<ID3D12Device, _> = sc3.GetDevice() else {
+                return;
+            };
+            let dev_raw = device.as_raw() as usize;
+            let Some((q_dev_raw, queue)) = slot.captured_queue.clone() else {
+                return;
+            };
+            if q_dev_raw != dev_raw {
+                return;
+            }
+
+            // Render Design #2 software canvas & update cursor visibility.
+            let (width, height, pixels_ptr, pixels_len, want_cursor) = {
+                let Ok(mut st) = overlay_state_lock().try_lock() else {
+                    return;
+                };
+                st.ui.poll_directory_results();
+                let hud = st.hud.clone();
+                let SharedOverlayState { ui, canvas, .. } = &mut *st;
+                canvas.resize(desc.Width, desc.Height);
+                ui.render(canvas, &hud);
+                (
+                    canvas.width,
+                    canvas.height,
+                    canvas.pixels.as_ptr(),
+                    canvas.pixels.len(),
+                    ui.captures_input(),
+                )
+            };
+            sync_cursor_visibility(want_cursor);
+
+            let need_init = slot
+                .compositor
+                .as_ref()
+                .is_none_or(|c| c.device_raw != dev_raw || c.rtv_format != desc.Format);
+            if need_init {
+                slot.compositor =
+                    create_compositor(&device, dev_raw, desc.Format, desc.BufferCount);
+            }
+            let Some(ref mut comp) = slot.compositor else {
+                return;
+            };
+            if comp.backbuffers.len() != desc.BufferCount as usize
+                && !rebuild_backbuffer_rtvs(comp, &sc3, desc.BufferCount)
+            {
+                return;
+            }
+            if (comp.tex_width != width || comp.tex_height != height || comp.overlay_tex.is_none())
+                && !rebuild_overlay_texture(comp, width, height)
+            {
+                return;
+            }
+
+            // Copy RGBA8 canvas rows into mapped D3D12 upload buffer (256B-aligned row pitch).
+            if comp.upload_mapped.is_null() || pixels_len < (width as usize * height as usize * 4) {
+                return;
+            }
+            let src_stride = (width as usize) * 4;
+            let dst_stride = comp.upload_row_pitch as usize;
+            for row in 0..(height as usize) {
+                ptr::copy_nonoverlapping(
+                    pixels_ptr.add(row * src_stride),
+                    comp.upload_mapped.add(row * dst_stride),
+                    src_stride,
+                );
+            }
+
+            let bb_idx = sc3.GetCurrentBackBufferIndex() as usize;
+            let Some(bb) = comp.backbuffers.get(bb_idx) else {
+                return;
+            };
+            let Some(ref tex) = comp.overlay_tex else {
+                return;
+            };
+            let Some(ref upload) = comp.upload_buf else {
+                return;
+            };
+
+            if comp.cmd_alloc.Reset().is_err() {
+                return;
+            }
+            if comp.cmd_list.Reset(&comp.cmd_alloc, Some(&comp.pso)).is_err() {
+                return;
+            }
+
+            let tex_before = if comp.tex_in_srv_state {
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+            } else {
+                D3D12_RESOURCE_STATE_COMMON
+            };
+            let b_tex_copy = transition_barrier(tex, tex_before, D3D12_RESOURCE_STATE_COPY_DEST);
+            comp.cmd_list.ResourceBarrier(&[b_tex_copy]);
+
+            let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(tex.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    SubresourceIndex: 0,
+                },
+            };
+            let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(upload.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                            Width: width,
+                            Height: height,
+                            Depth: 1,
+                            RowPitch: comp.upload_row_pitch,
+                        },
+                    },
+                },
+            };
+            comp.cmd_list
+                .CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None);
+            // Release ManuallyDrop clones after CopyTextureRegion.
+            let _ = std::mem::ManuallyDrop::into_inner(dst_loc.pResource);
+            let _ = std::mem::ManuallyDrop::into_inner(src_loc.pResource);
+
+            let b_tex_srv = transition_barrier(
+                tex,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            );
+            let b_bb_rtv = transition_barrier(
+                bb,
+                D3D12_RESOURCE_STATE_PRESENT,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+            );
+            comp.cmd_list.ResourceBarrier(&[b_tex_srv, b_bb_rtv]);
+            comp.tex_in_srv_state = true;
+
+            let rtv_start = comp.rtv_heap.GetCPUDescriptorHandleForHeapStart();
+            let rtv = D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: rtv_start.ptr + bb_idx * comp.rtv_stride,
+            };
+            comp.cmd_list.OMSetRenderTargets(1, Some(&rtv), false, None);
+
+            let vp = D3D12_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: width as f32,
+                Height: height as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            };
+            let sc_rect = RECT {
+                left: 0,
+                top: 0,
+                right: width as i32,
+                bottom: height as i32,
+            };
+            comp.cmd_list.RSSetViewports(&[vp]);
+            comp.cmd_list.RSSetScissorRects(&[sc_rect]);
+            comp.cmd_list.SetGraphicsRootSignature(&comp.root_sig);
+            comp.cmd_list
+                .SetDescriptorHeaps(&[Some(comp.srv_heap.clone())]);
+            comp.cmd_list.SetGraphicsRootDescriptorTable(
+                0,
+                comp.srv_heap.GetGPUDescriptorHandleForHeapStart(),
+            );
+            comp.cmd_list
+                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            comp.cmd_list.DrawInstanced(3, 1, 0, 0);
+
+            let b_bb_pres = transition_barrier(
+                bb,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_PRESENT,
+            );
+            comp.cmd_list.ResourceBarrier(&[b_bb_pres]);
+            if comp.cmd_list.Close().is_err() {
+                return;
+            }
+
+            let list_base: ID3D12CommandList = comp.cmd_list.clone().into();
+            queue.ExecuteCommandLists(&[Some(list_base)]);
+
+            comp.fence_value = comp.fence_value.wrapping_add(1);
+            if queue.Signal(&comp.fence, comp.fence_value).is_ok()
+                && comp.fence.GetCompletedValue() < comp.fence_value
+                && comp
+                    .fence
+                    .SetEventOnCompletion(comp.fence_value, comp.fence_event)
+                    .is_ok()
+            {
+                let _ = WaitForSingleObject(comp.fence_event, INFINITE);
+            }
+        }
+    }
+
+    unsafe fn transition_barrier(
+        res: &ID3D12Resource,
+        before: D3D12_RESOURCE_STATES,
+        after: D3D12_RESOURCE_STATES,
+    ) -> D3D12_RESOURCE_BARRIER {
+        D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    pResource: std::mem::ManuallyDrop::new(Some(res.clone())),
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: before,
+                    StateAfter: after,
+                }),
+            },
+        }
+    }
+
+    unsafe fn compile_shader(entry: &str, target: &str) -> Option<ID3DBlob> {
+        let entry_c = format!("{entry}\0");
+        let target_c = format!("{target}\0");
+        let mut blob: Option<ID3DBlob> = None;
+        let mut err: Option<ID3DBlob> = None;
+        let hr = unsafe {
+            D3DCompile(
+                OVERLAY_HLSL.as_ptr() as *const c_void,
+                OVERLAY_HLSL.len(),
+                PCSTR::null(),
+                None,
+                None,
+                PCSTR(entry_c.as_ptr()),
+                PCSTR(target_c.as_ptr()),
+                0,
+                0,
+                &mut blob,
+                Some(&mut err),
+            )
+        };
+        if hr.is_ok() { blob } else { None }
+    }
+
+    unsafe fn create_compositor(
+        device: &ID3D12Device,
+        device_raw: usize,
+        rtv_format: DXGI_FORMAT,
+        buffer_count: u32,
+    ) -> Option<GpuCompositor> {
+        let cmd_alloc: ID3D12CommandAllocator = unsafe {
+            device
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                .ok()?
+        };
+        let cmd_list: ID3D12GraphicsCommandList = unsafe {
+            device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &cmd_alloc, None)
+                .ok()?
+        };
+        unsafe {
+            let _ = cmd_list.Close();
+        }
+
+        let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()? };
+        let fence_event = unsafe { CreateEventW(None, false, false, PCWSTR::null()).ok()? };
+
+        let range = D3D12_DESCRIPTOR_RANGE {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+            NumDescriptors: 1,
+            BaseShaderRegister: 0,
+            RegisterSpace: 0,
+            OffsetInDescriptorsFromTableStart: 0,
+        };
+        let param = D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                    NumDescriptorRanges: 1,
+                    pDescriptorRanges: &range,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+        };
+        let sampler = D3D12_STATIC_SAMPLER_DESC {
+            Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
+            BorderColor: D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK,
+            MaxLOD: f32::MAX,
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+            ..Default::default()
+        };
+        let rs_desc = D3D12_ROOT_SIGNATURE_DESC {
+            NumParameters: 1,
+            pParameters: &param,
+            NumStaticSamplers: 1,
+            pStaticSamplers: &sampler,
+            Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+        };
+        let mut sig_blob: Option<ID3DBlob> = None;
+        let mut sig_err: Option<ID3DBlob> = None;
+        if unsafe {
+            D3D12SerializeRootSignature(
+                &rs_desc,
+                D3D_ROOT_SIGNATURE_VERSION_1,
+                &mut sig_blob,
+                Some(&mut sig_err),
+            )
+        }
+        .is_err()
+        {
+            return None;
+        }
+        let sig_blob = sig_blob?;
+        let sig_slice = unsafe {
+            std::slice::from_raw_parts(sig_blob.GetBufferPointer() as *const u8, sig_blob.GetBufferSize())
+        };
+        let root_sig: ID3D12RootSignature =
+            unsafe { device.CreateRootSignature(0, sig_slice).ok()? };
+
+        let vs = unsafe { compile_shader("VSMain", "vs_5_0")? };
+        let ps = unsafe { compile_shader("PSMain", "ps_5_0")? };
+
+        let mut rt_blends = [D3D12_RENDER_TARGET_BLEND_DESC::default(); 8];
+        rt_blends[0] = D3D12_RENDER_TARGET_BLEND_DESC {
+            BlendEnable: true.into(),
+            LogicOpEnable: false.into(),
+            SrcBlend: D3D12_BLEND_SRC_ALPHA,
+            DestBlend: D3D12_BLEND_INV_SRC_ALPHA,
+            BlendOp: D3D12_BLEND_OP_ADD,
+            SrcBlendAlpha: D3D12_BLEND_ONE,
+            DestBlendAlpha: D3D12_BLEND_INV_SRC_ALPHA,
+            BlendOpAlpha: D3D12_BLEND_OP_ADD,
+            RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
+            ..Default::default()
+        };
+        let mut rtv_formats = [DXGI_FORMAT::default(); 8];
+        rtv_formats[0] = rtv_format;
+
+        let pso_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::ManuallyDrop::new(Some(root_sig.clone())),
+            VS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: unsafe { vs.GetBufferPointer() },
+                BytecodeLength: unsafe { vs.GetBufferSize() },
+            },
+            PS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: unsafe { ps.GetBufferPointer() },
+                BytecodeLength: unsafe { ps.GetBufferSize() },
+            },
+            BlendState: D3D12_BLEND_DESC {
+                AlphaToCoverageEnable: false.into(),
+                IndependentBlendEnable: false.into(),
+                RenderTarget: rt_blends,
+            },
+            SampleMask: u32::MAX,
+            RasterizerState: D3D12_RASTERIZER_DESC {
+                FillMode: D3D12_FILL_MODE_SOLID,
+                CullMode: D3D12_CULL_MODE_NONE,
+                ..Default::default()
+            },
+            PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            NumRenderTargets: 1,
+            RTVFormats: rtv_formats,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            ..Default::default()
+        };
+        let pso_res = unsafe { device.CreateGraphicsPipelineState(&pso_desc) };
+        let _ = std::mem::ManuallyDrop::into_inner(pso_desc.pRootSignature);
+        let pso: ID3D12PipelineState = pso_res.ok()?;
+
+        let rtv_heap: ID3D12DescriptorHeap = unsafe {
+            device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                    NumDescriptors: buffer_count.max(2),
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                    NodeMask: 0,
+                })
+                .ok()?
+        };
+        let rtv_stride =
+            unsafe { device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) }
+                as usize;
+
+        let srv_heap: ID3D12DescriptorHeap = unsafe {
+            device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 1,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .ok()?
+        };
+
+        Some(GpuCompositor {
+            device_raw,
+            device: device.clone(),
+            cmd_alloc,
+            cmd_list,
+            fence,
+            fence_value: 0,
+            fence_event,
+            root_sig,
+            pso,
+            rtv_format,
+            rtv_heap,
+            rtv_stride,
+            backbuffers: Vec::new(),
+            srv_heap,
+            overlay_tex: None,
+            upload_buf: None,
+            upload_mapped: ptr::null_mut(),
+            tex_width: 0,
+            tex_height: 0,
+            upload_row_pitch: 0,
+            tex_in_srv_state: false,
+        })
+    }
+
+    unsafe fn rebuild_backbuffer_rtvs(
+        comp: &mut GpuCompositor,
+        sc3: &IDXGISwapChain3,
+        buffer_count: u32,
+    ) -> bool {
+        comp.backbuffers.clear();
+        let start = unsafe { comp.rtv_heap.GetCPUDescriptorHandleForHeapStart() };
+        for i in 0..buffer_count {
+            let Ok(bb): Result<ID3D12Resource, _> = (unsafe { sc3.GetBuffer(i) }) else {
+                comp.backbuffers.clear();
+                return false;
+            };
+            let handle = D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: start.ptr + (i as usize) * comp.rtv_stride,
+            };
+            unsafe { comp.device.CreateRenderTargetView(&bb, None, handle) };
+            comp.backbuffers.push(bb);
+        }
+        true
+    }
+
+    unsafe fn rebuild_overlay_texture(comp: &mut GpuCompositor, width: u32, height: u32) -> bool {
+        if let Some(ref up) = comp.upload_buf
+            && !comp.upload_mapped.is_null()
+        {
+            unsafe { up.Unmap(0, None) };
+            comp.upload_mapped = ptr::null_mut();
+        }
+        comp.overlay_tex = None;
+        comp.upload_buf = None;
+        comp.tex_in_srv_state = false;
+
+        let default_heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let tex_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(width),
+            Height: height,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+            ..Default::default()
+        };
+        let mut tex: Option<ID3D12Resource> = None;
+        if unsafe {
+            comp.device.CreateCommittedResource(
+                &default_heap,
+                D3D12_HEAP_FLAG_NONE,
+                &tex_desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut tex,
+            )
+        }
+        .is_err()
+        {
+            return false;
+        }
+        let Some(tex) = tex else {
+            return false;
+        };
+
+        let raw_pitch = width.saturating_mul(4);
+        let row_pitch = (raw_pitch.saturating_add(255)) & !255;
+        let upload_bytes = u64::from(row_pitch).saturating_mul(u64::from(height));
+
+        let upload_heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_UPLOAD,
+            ..Default::default()
+        };
+        let buf_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: upload_bytes,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+            ..Default::default()
+        };
+        let mut upload: Option<ID3D12Resource> = None;
+        if unsafe {
+            comp.device.CreateCommittedResource(
+                &upload_heap,
+                D3D12_HEAP_FLAG_NONE,
+                &buf_desc,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                None,
+                &mut upload,
+            )
+        }
+        .is_err()
+        {
+            return false;
+        }
+        let Some(upload) = upload else {
+            return false;
+        };
+
+        let mut mapped: *mut c_void = ptr::null_mut();
+        if unsafe { upload.Map(0, None, Some(&mut mapped)) }.is_err() || mapped.is_null() {
+            return false;
+        }
+
+        let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: 1,
+                    PlaneSlice: 0,
+                    ResourceMinLODClamp: 0.0,
+                },
+            },
+        };
+        unsafe {
+            comp.device.CreateShaderResourceView(
+                &tex,
+                Some(&srv_desc),
+                comp.srv_heap.GetCPUDescriptorHandleForHeapStart(),
+            );
+        }
+
+        comp.overlay_tex = Some(tex);
+        comp.upload_buf = Some(upload);
+        comp.upload_mapped = mapped as *mut u8;
+        comp.tex_width = width;
+        comp.tex_height = height;
+        comp.upload_row_pitch = row_pitch;
+        true
+    }
+}
+
+fn on_present_detour(regs: &mut HookRegs, _user: usize) {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    d3d12_backend::on_present(regs.rcx as usize);
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    let _ = regs;
+}
+
+fn on_resize_buffers_detour(_regs: &mut HookRegs, _user: usize) {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    d3d12_backend::on_resize_buffers();
+}
+
+fn on_execute_cmd_lists_detour(regs: &mut HookRegs, _user: usize) {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    d3d12_backend::on_execute_command_lists(regs.rcx as usize);
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    let _ = regs;
+}
+
+/// Installs the standalone D3D12 `Present` / `ResizeBuffers` / `ExecuteCommandLists` hooks
+/// ONLY when MP is enabled, NOT detaching, and the host fork has NOT marked its own built-in UI
+/// active (`CTA_MP_HOST_UI_ACTIVE` / `cta_mp_set_host_ui_active`).
+pub fn try_install_overlay_hooks(mp_enabled: bool) -> bool {
+    if !should_activate_overlay(mp_enabled, is_host_ui_active(), crate::runtime::is_detaching()) {
+        return false;
+    }
+    let cell = HOOKS.get_or_init(|| Mutex::new(None));
+    let Ok(mut guard) = cell.lock() else {
+        return false;
+    };
+    if guard.is_some() {
+        return true;
+    }
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        let Some(vt) = d3d12_backend::resolve_vtable_targets() else {
+            return false;
+        };
+        // SAFETY: `vt` addresses were resolved from live OS `IDXGISwapChain`/`ID3D12CommandQueue` vtables.
+        let Ok(present) = (unsafe {
+            EntryDetour::install_safe(vt.present, "asi::dxgi_present", on_present_detour, 0)
+        }) else {
+            return false;
+        };
+        let Ok(resize_buffers) = (unsafe {
+            EntryDetour::install_safe(
+                vt.resize_buffers,
+                "asi::dxgi_resize_buffers",
+                on_resize_buffers_detour,
+                0,
+            )
+        }) else {
+            return false;
+        };
+        let Ok(execute_cmd_lists) = (unsafe {
+            EntryDetour::install_safe(
+                vt.execute_command_lists,
+                "asi::d3d12_execute_command_lists",
+                on_execute_cmd_lists_detour,
+                0,
+            )
+        }) else {
+            return false;
+        };
+        *guard = Some(OverlayHooks {
+            _present: present,
+            _resize_buffers: resize_buffers,
+            _execute_cmd_lists: execute_cmd_lists,
+        });
+        OVERLAY_HOOKS_INSTALLED.store(true, Ordering::Release);
+        if let Ok(mut st) = overlay_state_lock().lock() {
+            st.ui.trigger_directory_refresh();
+        }
+        true
+    }
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    {
+        let _ = (&mut *guard, on_present_detour, on_resize_buffers_detour, on_execute_cmd_lists_detour);
+        false
+    }
+}
+
+/// Unhooks D3D12 Present/ResizeBuffers/ExecuteCommandLists, releases GPU COM resources, and
+/// restores the original Win32 `WndProc` cleanly on detach/shutdown.
+pub fn uninstall_overlay_hooks() {
+    OVERLAY_HOOKS_INSTALLED.store(false, Ordering::Release);
+    uninstall_wndproc_hook();
+    if let Some(cell) = HOOKS.get()
+        && let Ok(mut guard) = cell.lock()
+    {
+        *guard = None;
+    }
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    d3d12_backend::shutdown_gpu_resources();
+}

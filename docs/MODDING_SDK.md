@@ -4,7 +4,7 @@ Build resource-based multiplayer scripts in sandboxed **Lua 5.4** with hot-reloa
 
 - **Auto-generated Lua 5.4 API Reference:** [CTA_LUA_API.md](./CTA_LUA_API.md)
 - **LuaLS IDE Autocomplete Stubs:** [`sdk/cta_natives.lua`](../sdk/cta_natives.lua) (add `sdk/` to `Lua.workspace.library` in VS Code / Neovim)
-- **Starter Template:** [`resources/cta-freeroam-template/`](../resources/cta-freeroam-template/)
+- **Starter Template:** [`resources/americasm-freeroam-template/`](../resources/americasm-freeroam-template/)
 
 ---
 
@@ -17,7 +17,7 @@ Place each resource in `resources/<name>/resource.toml`. All paths MUST be relat
 name = "my-gamemode"
 version = "0.1.0"
 author = "You"
-dependencies = ["cta-freeroam-template"]
+dependencies = ["americasm-freeroam-template"]
 
 [scripts]
 shared = ["shared/config.lua"]
@@ -41,7 +41,7 @@ restart my-gamemode   # computes BLAKE3 ManifestDiff & notifies clients
 
 ---
 
-## 2. Sandboxed Lua 5.4 Runtime (`crates/cta-script-lua`)
+## 2. Sandboxed Lua 5.4 Runtime (`crates/americasm-script-lua`)
 
 Each resource runs in its **own isolated Lua 5.4 VM**:
 - **Security Sandbox:** `io`, `package`, `debug`, `dofile`, `loadfile`, `load`, `require`, `collectgarbage`, and `os.execute`/`os.remove`/`os.getenv`/`os.exit` are stripped. Chunks load strictly in text mode (`ChunkMode::Text`, zero binary bytecode). Safe `os.time()` & `os.clock()` remain available.
@@ -50,18 +50,18 @@ Each resource runs in its **own isolated Lua 5.4 VM**:
 
 ---
 
-## 3. WebView2 NUI (`crates/cta-nui` & `resources/cta-core-ui/`)
+## 3. WebView2 NUI (`crates/americasm-nui` & `resources/americasm-core-ui/`)
 
-- **Virtual Host & Strict CSP:** NUI pages are served ONLY from `https://cta-nui.local/<resource>/<rel_path>` (`FileKind::NuiFile` ONLY, BLAKE3-verified) with:
+- **Virtual Host & Strict CSP:** NUI pages are served ONLY from `https://americasm-nui.local/<resource>/<rel_path>` (`FileKind::NuiFile` ONLY, BLAKE3-verified) with:
   ```text
-  default-src 'none'; script-src https://cta-nui.local; style-src https://cta-nui.local; ...
+  default-src 'none'; script-src https://americasm-nui.local; style-src https://americasm-nui.local; ...
   ```
   Inline `<script>` blocks, `onclick=` handlers, `eval()`, and external `http(s)://` URLs are rejected. Always render untrusted strings via `textContent` (never `innerHTML`).
 - **Zero Render Overhead:** WebView2 DirectComposition renders on its own GPU compositor surface (`0 ms` render-thread cost) and suspends when hidden; falls back cleanly to headless/F10 if WebView2 is absent.
 
 ---
 
-## 4. PSO-Safe Custom Content Streaming (`crates/cta-vfs`)
+## 4. PSO-Safe Custom Content Streaming (`crates/americasm-vfs`)
 
 - Streamed assets download over the BLAKE3 HTTP endpoint into `data-mp\resource-cache\<blake3>` (LRU-capped at **512 MiB** `high` / **192 MiB** `standard`). Original host application files are never modified.
 - Allowed asset extensions: Vehicles (`.yft`, `.yvr`), Clothing (`.ydd`, `.ymt`, `.yld`), Maps (`.ymap`, `.ytyp`, `.ybn`, `.ynv`, `.ydr`), Textures (`.ytd`), Audio (`.awc`, `.rel`, `.oac`).

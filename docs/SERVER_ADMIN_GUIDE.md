@@ -1,6 +1,6 @@
-# CTA Dedicated Server Admin Guide (`larp-server`)
+# CTA Dedicated Server Admin Guide (`americasm-server`)
 
-Clean-room 100% Rust N-player dedicated multiplayer server (`apps/larp-server`, `#![forbid(unsafe_code)]`) supporting `high` (64 slots default) and `standard` (32 slots default) profiles with zero invisible players.
+Clean-room 100% Rust N-player dedicated multiplayer server (`apps/americasm-server`, `#![forbid(unsafe_code)]`) supporting `high` (64 slots default) and `standard` (32 slots default) profiles with zero invisible players.
 
 ## 1. Quick Start and Capacity Profiles
 
@@ -13,7 +13,7 @@ Hard server cap is configurable up to **1,024** via `--max-players` / `sv_maxcli
 
 ```powershell
 # Start high-profile server (64 slots) with RCON, Admin REST API, and BLAKE3 asset HTTP:
-larp-server.exe `
+americasm-server.exe `
   --profile high `
   --bind 0.0.0.0:30120 `
   --name "Harbor City Freeroam" `
@@ -38,7 +38,7 @@ admin_api_token "CHANGE_ME_LONG_TOKEN"
 admin_api_bind 127.0.0.1:30123
 add_admin cta:0123456789abcdef0123456789abcdef
 sv_allow_loopback_admin false
-ensure cta-freeroam-template
+ensure americasm-freeroam-template
 setr map "Harbor City"
 ```
 

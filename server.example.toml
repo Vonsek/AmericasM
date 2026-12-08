@@ -1,0 +1,122 @@
+# ==============================================================================
+# AmericasM Dedicated Server Configuration (server.toml)
+# ==============================================================================
+# Edit this file to customize your server visibility, world simulation / AI
+# rules, and which modular Lua 5.4 scripts run on your server.
+# Restart americasm-server after editing to apply changes.
+
+[server]
+# Display name shown in the server browser and welcome banner.
+name = "AmericasM Dedicated Server"
+
+# UDP socket address to bind on (0.0.0.0:30120 listens on all interfaces).
+bind = "0.0.0.0:30120"
+
+# Hardware tier profile: "high" (64 default slots) or "standard" (32 default slots).
+profile = "high"
+
+# Maximum concurrent players allowed (1..=1024).
+max_players = 64
+
+# Authoritative snapshot broadcast tick rate in Hz (5..=120; 25-30 recommended).
+tick_rate_hz = 25
+
+# Discovery tags shown in the server browser.
+tags = ["freeroam", "rp", "cross-play"]
+
+[visibility]
+# Server directory visibility:
+#   "private"            -> Unlisted (Direct Connect / LAN only)
+#   "public"             -> Listed on https://americasm.tech (open join)
+#   "public-whitelisted" -> Listed on https://americasm.tech (whitelist required)
+visibility = "private"
+
+# Optional custom masterlist URL override (uncomment to override visibility default):
+# masterlist_url = "https://americasm.tech"
+
+# Optional explicit public ip:port advertised to the masterlist:
+# public_endpoint = "203.0.113.10:30120"
+
+# Restrict joins to Ed25519 cta: identities listed in whitelist_ids / SQLite whitelist.
+whitelist_enabled = false
+whitelist_ids = []
+
+[world]
+# Gameplay preset: "rp-starter", "freeroam", "blank-sandbox", or "custom".
+preset = "freeroam"
+
+# Enable or suppress AI police response and wanted levels.
+enable_police = true
+
+# Enable or suppress ambient story/world NPC encounters.
+enable_npc_encounters = true
+
+# Ambient vehicle traffic density (0.0 = empty streets, 1.0 = full traffic).
+traffic_density = 1.0
+
+# Ambient pedestrian population density (0.0 = empty sidewalks, 1.0 = full crowd).
+ped_density = 1.0
+
+# Allow player-vs-player damage / friendly fire.
+enable_pvp = true
+
+# Hide single-player story HUD prompts so multiplayer HUD elements stay clean.
+purge_story_hud = true
+
+# Authoritative world weather:
+# EXTRASUNNY, CLEAR, CLOUDS, SMOG, FOGGY, OVERCAST, RAIN, THUNDER, CLEARING, SNOWLIGHT
+weather = "CLEAR"
+
+# Authoritative world clock (hour: 0..=23, minute: 0..=59) and freeze toggle.
+time_hour = 12
+time_minute = 0
+freeze_clock = false
+
+# Enable server-authoritative economy ledger and 48 kHz proximity/radio voice.
+enable_economy = true
+enable_voice = true
+
+[resources]
+# Directory containing modular Lua 5.4 resource packages.
+resources_dir = "resources"
+
+# Toggle any of the 19 bundled Lua 5.4 scripts by adding/removing names below
+# (or list scripts to skip inside disabled_resources).
+enabled_resources = [
+    "americasm-lib",
+    "americasm-permissions",
+    "americasm-core-ui",
+    "americasm-freeroam-template",
+    "americasm-spawnmanager",
+    "americasm-chat",
+    "americasm-admin",
+    "americasm-admin-menu",
+    "americasm-shops",
+    "americasm-vehicles",
+    "americasm-economy",
+    "americasm-character-creator",
+    "americasm-voice-ui",
+    "americasm-inventory",
+    "americasm-jobs-starter",
+    "americasm-garage",
+    "americasm-death-respawn",
+    "americasm-resmon",
+    "americasm-queue",
+]
+
+# Resources listed here are skipped even if present in resources_dir or enabled_resources.
+disabled_resources = []
+
+[admin]
+# Enable server-authoritative movement & combat anticheat checks.
+enable_anticheat = true
+
+# Grant automatic admin privileges to local loopback UDP clients (keep false in production).
+allow_loopback_admin = false
+
+# Permanent Ed25519 cta: identities granted admin privileges from any IP.
+admin_identities = []
+
+# Admin REST API & RCON bind addresses (listeners stay disabled until tokens/passwords are set).
+admin_api_bind = "127.0.0.1:30123"
+rcon_bind = "127.0.0.1:30121"

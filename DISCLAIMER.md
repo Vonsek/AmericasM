@@ -16,7 +16,7 @@ This repository contains only original Rust source code, generic Lua 5.4 example
 - Emulator source code or console firmware
 - DRM bypasses, anti-tamper circumvention, or online-service bypasses
 
-Where the optional `cta-aob` and `cta-client-asi` crates support pattern scanning, all signature definitions are supplied externally at runtime by the user through a local TOML profile (`CTA_SIGNATURES_PATH` or `cta-signatures.toml`).
+Where the optional `americasm-aob` and `americasm-client-asi` crates support pattern scanning, all signature definitions are supplied externally at runtime by the user through a local TOML profile (`CTA_SIGNATURES_PATH` or `americasm-signatures.toml`).
 
 ## User responsibility
 

@@ -1,0 +1,254 @@
+-- Restricted server-side admin command suite (/tp, /bring, /freeze, /kick, /ban, /givecash, /time, /weather, /announce).
+
+local actionCount = 0
+
+local function isFiniteInRange(n, lo, hi)
+    return type(n) == "number" and n == n and n >= lo and n <= hi
+end
+
+local function parsePlayerId(raw)
+    local n = tonumber(raw)
+    if not isFiniteInRange(n, 1, 65535) or math.floor(n) ~= n then
+        return nil
+    end
+    return math.floor(n)
+end
+
+local function replyAdmin(src, msg)
+    if src and src > 0 then
+        TriggerClientEvent("cta:ui:chatMessage", src, "Admin", tostring(msg))
+    end
+end
+
+local function requireAdminPermission(src, cmdName)
+    if src == 0 then
+        return true
+    end
+    local pid = parsePlayerId(src)
+    if pid == nil then
+        return false
+    end
+    if exports["americasm-permissions"] == nil then
+        replyAdmin(pid, "[DENIED] Permissions service unavailable.")
+        return false
+    end
+    local ok, allowed = pcall(function()
+        return exports["americasm-permissions"]:IsAllowed(pid, "command." .. cmdName)
+    end)
+    if not (ok and allowed == true) then
+        replyAdmin(pid, "[DENIED] Missing permission: command." .. cmdName)
+        return false
+    end
+    return true
+end
+
+local function recordAdminAction(adminSrc, action, target, detail)
+    actionCount = actionCount + 1
+    GlobalState.admin_last_action = tostring(action) .. ":" .. tostring(target) .. ":" .. tostring(detail)
+    print("[ADMIN #" .. tostring(adminSrc) .. "] " .. tostring(action) .. " target=" .. tostring(target) .. " detail=" .. tostring(detail))
+end
+
+local function joinTail(args, startIndex)
+    if type(args) ~= "table" then
+        return ""
+    end
+    local parts = {}
+    for i = startIndex, #args do
+        parts[#parts + 1] = tostring(args[i])
+    end
+    return table.concat(parts, " ")
+end
+
+-- /tp <player_id> <x> <y> <z>
+RegisterCommand("tp", function(src, args)
+    if not requireAdminPermission(src, "tp") then
+        return
+    end
+    local tid = parsePlayerId(args and args[1])
+    local x = tonumber(args and args[2])
+    local y = tonumber(args and args[3])
+    local z = tonumber(args and args[4])
+    if tid == nil or not isFiniteInRange(x, -50000.0, 50000.0) or not isFiniteInRange(y, -50000.0, 50000.0) or not isFiniteInRange(z, -2000.0, 10000.0) then
+        replyAdmin(src, "Usage: /tp <player_id> <x> <y> <z> (finite world coordinates)")
+        return
+    end
+    TriggerClientEvent("admin:tp", tid, { x = x, y = y, z = z })
+    recordAdminAction(src, "tp", "#" .. tostring(tid), string.format("%.1f,%.1f,%.1f", x, y, z))
+    replyAdmin(src, string.format("Teleported #%d to (%.1f, %.1f, %.1f).", tid, x, y, z))
+end, true)
+
+-- /bring <player_id> [dest_player_id]
+RegisterCommand("bring", function(src, args)
+    if not requireAdminPermission(src, "bring") then
+        return
+    end
+    local tid = parsePlayerId(args and args[1])
+    if tid == nil then
+        replyAdmin(src, "Usage: /bring <player_id> [dest_player_id]")
+        return
+    end
+    local destId = (args and args[2] ~= nil) and parsePlayerId(args[2]) or parsePlayerId(src)
+    if destId == nil then
+        replyAdmin(src, "Invalid destination player id.")
+        return
+    end
+    local x, y, z = GetPlayerCoords(destId)
+    if x == nil then
+        replyAdmin(src, "Destination player #" .. tostring(destId) .. " coordinates unavailable.")
+        return
+    end
+    TriggerClientEvent("admin:tp", tid, { x = x, y = y, z = z })
+    recordAdminAction(src, "bring", "#" .. tostring(tid), "to #" .. tostring(destId))
+    replyAdmin(src, "Brought #" .. tostring(tid) .. " to #" .. tostring(destId) .. ".")
+end, true)
+
+-- /freeze <player_id> [on|off]
+RegisterCommand("freeze", function(src, args)
+    if not requireAdminPermission(src, "freeze") then
+        return
+    end
+    local tid = parsePlayerId(args and args[1])
+    if tid == nil then
+        replyAdmin(src, "Usage: /freeze <player_id> [on|off]")
+        return
+    end
+    local bag = "player:" .. tostring(tid)
+    local flagArg = args and args[2] and string.lower(tostring(args[2])) or nil
+    local frozen
+    if flagArg == "on" or flagArg == "true" or flagArg == "1" then
+        frozen = true
+    elseif flagArg == "off" or flagArg == "false" or flagArg == "0" then
+        frozen = false
+    else
+        frozen = not (GetStateBag(bag, "admin:frozen") == true)
+    end
+    SetStateBag(bag, "admin:frozen", frozen, true)
+    TriggerClientEvent("admin:freeze", tid, frozen)
+    recordAdminAction(src, "freeze", "#" .. tostring(tid), frozen and "on" or "off")
+    replyAdmin(src, "Player #" .. tostring(tid) .. " freeze=" .. (frozen and "ON" or "OFF"))
+end, true)
+
+-- /kick <player_id> [reason...]
+RegisterCommand("kick", function(src, args)
+    if not requireAdminPermission(src, "kick") then
+        return
+    end
+    local tid = parsePlayerId(args and args[1])
+    if tid == nil then
+        replyAdmin(src, "Usage: /kick <player_id> [reason]")
+        return
+    end
+    local reason = joinTail(args, 2)
+    if reason == "" then
+        reason = "Kicked by administrator"
+    end
+    TriggerEvent("cta:admin:kickRequest", tid, reason, src)
+    TriggerClientEvent("cta:ui:chatMessage", -1, "Admin", "Player #" .. tostring(tid) .. " kicked: " .. reason)
+    recordAdminAction(src, "kick", "#" .. tostring(tid), reason)
+end, true)
+
+-- /ban <player_id> [reason...]
+RegisterCommand("ban", function(src, args)
+    if not requireAdminPermission(src, "ban") then
+        return
+    end
+    local tid = parsePlayerId(args and args[1])
+    if tid == nil then
+        replyAdmin(src, "Usage: /ban <player_id> [reason]")
+        return
+    end
+    local reason = joinTail(args, 2)
+    if reason == "" then
+        reason = "Banned by administrator"
+    end
+    TriggerEvent("cta:admin:banRequest", tid, reason, src)
+    TriggerClientEvent("cta:ui:chatMessage", -1, "Admin", "Player #" .. tostring(tid) .. " banned: " .. reason)
+    recordAdminAction(src, "ban", "#" .. tostring(tid), reason)
+end, true)
+
+-- /givecash <player_id> <amount>
+RegisterCommand("givecash", function(src, args)
+    if not requireAdminPermission(src, "givecash") then
+        return
+    end
+    local tid = parsePlayerId(args and args[1])
+    local amount = tonumber(args and args[2])
+    if tid == nil or not isFiniteInRange(amount, AdminConfig.minGiveCash, AdminConfig.maxGiveCash) or math.floor(amount) ~= amount then
+        replyAdmin(src, "Usage: /givecash <player_id> <integer amount in " .. tostring(AdminConfig.minGiveCash) .. ".." .. tostring(AdminConfig.maxGiveCash) .. ">")
+        return
+    end
+    local amt = math.floor(amount)
+    if amt == 0 then
+        replyAdmin(src, "Amount must be non-zero.")
+        return
+    end
+    TriggerEvent("cta:admin:giveCashRequest", tid, amt, src)
+    TriggerClientEvent("cta:ui:chatMessage", tid, "Economy", "Admin adjusted your cash by $" .. tostring(amt) .. ".")
+    recordAdminAction(src, "givecash", "#" .. tostring(tid), tostring(amt))
+    replyAdmin(src, "Adjusted cash for #" .. tostring(tid) .. " by $" .. tostring(amt) .. ".")
+end, true)
+
+-- /time <hour> [minute]
+RegisterCommand("time", function(src, args)
+    if not requireAdminPermission(src, "time") then
+        return
+    end
+    local hour = tonumber(args and args[1])
+    local minute = (args and args[2] ~= nil) and tonumber(args[2]) or 0
+    if not isFiniteInRange(hour, 0, 23) or math.floor(hour) ~= hour or not isFiniteInRange(minute, 0, 59) or math.floor(minute) ~= minute then
+        replyAdmin(src, "Usage: /time <0-23> [0-59]")
+        return
+    end
+    local h = math.floor(hour)
+    local m = math.floor(minute)
+    GlobalState.world_hour = h
+    GlobalState.world_minute = m
+    TriggerClientEvent("admin:setTime", -1, h, m)
+    recordAdminAction(src, "time", "world", string.format("%02d:%02d", h, m))
+    replyAdmin(src, string.format("World clock set to %02d:%02d.", h, m))
+end, true)
+
+-- /weather <type>
+RegisterCommand("weather", function(src, args)
+    if not requireAdminPermission(src, "weather") then
+        return
+    end
+    local weather = args and args[1] and string.upper(tostring(args[1])) or ""
+    if not IsValidWeather(weather) then
+        replyAdmin(src, "Invalid weather. Valid: EXTRASUNNY, CLEAR, CLOUDS, FOGGY, OVERCAST, RAIN, THUNDER.")
+        return
+    end
+    GlobalState.world_weather = weather
+    TriggerClientEvent("admin:setWeather", -1, weather)
+    recordAdminAction(src, "weather", "world", weather)
+    replyAdmin(src, "World weather set to " .. weather .. ".")
+end, true)
+
+-- /announce <message...>
+RegisterCommand("announce", function(src, args)
+    if not requireAdminPermission(src, "announce") then
+        return
+    end
+    local msg = joinTail(args, 1)
+    if msg == "" then
+        replyAdmin(src, "Usage: /announce <message>")
+        return
+    end
+    if #msg > 256 then
+        msg = string.sub(msg, 1, 256)
+    end
+    GlobalState.last_announcement = msg
+    TriggerClientEvent("admin:announce", -1, msg)
+    TriggerClientEvent("cta:ui:chatMessage", -1, "ANNOUNCEMENT", msg)
+    recordAdminAction(src, "announce", "all", msg)
+end, true)
+
+exports("getAdminActionCount", function()
+    return actionCount
+end)
+
+AddEventHandler("onResourceStart", function(resName)
+    if resName == "americasm-admin" then
+        print("americasm-admin ready (9 restricted commands: /tp /bring /freeze /kick /ban /givecash /time /weather /announce)")
+    end
+end)

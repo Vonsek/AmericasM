@@ -1,0 +1,15 @@
+[package]
+name = "americasm-aob"
+description = "Pure-Rust AOB pattern scanner, RIP-rel32/E8 resolver, TLS-safe pattern sanitizer, and TOML signature profile loader."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+memchr.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

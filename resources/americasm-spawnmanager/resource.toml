@@ -1,0 +1,10 @@
+[resource]
+name = "americasm-spawnmanager"
+version = "1.0.0"
+author = "CTA Core"
+dependencies = []
+
+[scripts]
+shared = ["shared/spawns.lua"]
+server = ["server/main.lua"]
+client = ["client/main.lua"]

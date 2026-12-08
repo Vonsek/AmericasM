@@ -1,0 +1,948 @@
+//! 3-layer host-agnostic PE title discovery:
+//! - Layer 1: Explicit host export `cta_mp_attach(base, size)`
+//! - Layer 2: PEB / `EnumProcessModules` + `GetModuleInformation` scan (`SizeOfImage > 64 MiB`)
+//! - Layer 3: VAD `VirtualQuery` scan for manually-mapped `MZ`/`PE` images (`> 64 MiB`)
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use americasm_aob::{Pattern, extract_call_rel32, extract_rip_rel32};
+use americasm_proto::DEFAULT_PUBLIC_MASTERLIST_URL;
+
+/// Default filename for runtime AOB signature profiles placed beside `americasm.asi`.
+pub const SIGNATURES_TOML_FILENAME: &str = "americasm-signatures.toml";
+
+/// Legacy filename fallback supported so existing deployments keep working.
+pub const LEGACY_SIGNATURES_TOML_FILENAME: &str = "cta-signatures.toml";
+
+/// Maximum accepted byte size for an external signature profile file (prevents OOM).
+pub const MAX_SIGNATURES_TOML_BYTES: usize = 256 * 1024;
+
+/// Returns the default masterlist URL for standalone `americasm.asi`, honoring an optional
+/// `AMERICASM_MASTERLIST_URL` (or legacy `CTA_MASTERLIST_URL`) override and defaulting to
+/// [`DEFAULT_PUBLIC_MASTERLIST_URL`].
+pub fn default_masterlist_url() -> String {
+    let env_override = std::env::var("AMERICASM_MASTERLIST_URL")
+        .ok()
+        .or_else(|| std::env::var("CTA_MASTERLIST_URL").ok());
+    default_masterlist_url_with_env(env_override.as_deref())
+}
+
+/// Pure testable helper for [`default_masterlist_url`].
+pub fn default_masterlist_url_with_env(env_override: Option<&str>) -> String {
+    if let Some(raw) = env_override {
+        let trimmed = raw.trim().trim_end_matches('/');
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    DEFAULT_PUBLIC_MASTERLIST_URL.to_owned()
+}
+
+/// Minimum virtual image size to classify a mapped PE module as a host title image.
+pub const MIN_TITLE_IMAGE_SIZE: usize = 64 * 1024 * 1024;
+
+/// Which discovery layer located the title image.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum DiscoverySource {
+    HostExport,
+    PebModuleScan,
+    VadManualMap,
+}
+
+impl DiscoverySource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HostExport => "host_export",
+            Self::PebModuleScan => "peb_module_scan",
+            Self::VadManualMap => "vad_manual_map",
+        }
+    }
+}
+
+/// Parsed in-memory PE64 header metadata for a mapped module.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct MappedPeInfo {
+    pub size_of_image: usize,
+    pub text_rva: usize,
+    pub text_virtual_size: usize,
+}
+
+/// All 13 core host RVAs resolved dynamically from `americasm-signatures.toml`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct ResolvedHostCore {
+    pub script_tick_call_site: usize,
+    pub scr_create_thread: usize,
+    pub create_ped: usize,
+    pub ped_creation_params_ctor: usize,
+    pub create_player: usize,
+    pub create_vehicle: usize,
+    pub veh_creation_params_ctor: usize,
+    pub ped_teleport: usize,
+    pub g_blip_pool: usize,
+    pub local_player: usize,
+    pub ped_pool: usize,
+    pub veh_pool: usize,
+    pub sm_threads: usize,
+}
+
+/// All 17 Pause Menu & Map Filter Rail RVAs resolved dynamically from `americasm-signatures.toml`.
+/// Optional/non-fatal so core MP keeps working even if a future host build alters UI internals.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct ResolvedPauseUi {
+    pub dispatch_app_transition: usize,
+    pub pause_update_flags_site: usize,
+    pub current_tab_hash_site: usize,
+    pub filter_focus_on_msg: usize,
+    pub fwui_set_visible: usize,
+    pub fwui_set_enabled: usize,
+    pub fwui_cast_to_container: usize,
+    pub current_tab_get_button: usize,
+    pub g_fwui_scene_manager: usize,
+    pub g_ui_hud_mgr: usize,
+    pub g_map_mgr: usize,
+    pub vtable_fwui_text: usize,
+    pub vtable_map_ui_obj: usize,
+    pub vtable_pause_map_ui_obj: usize,
+    pub vtable_current_tab: usize,
+    pub vtable_filter_focus: usize,
+    pub vtable_fwui_list: usize,
+}
+
+impl ResolvedPauseUi {
+    /// Resolves Pause UI symbols from a resolved `americasm-signatures.toml` symbol map.
+    pub fn from_symbol_map(map: &HashMap<String, usize>) -> Option<Self> {
+        let get = |names: &[&str]| names.iter().find_map(|&n| map.get(n).copied());
+        Some(Self {
+            dispatch_app_transition: get(&[
+                "ui_dispatch_transition",
+                "CUIAppManager::DispatchAppTransition",
+            ])?,
+            pause_update_flags_site: get(&[
+                "pause_menu_update_flags_site",
+                "CPauseMenuApp::UpdateFlagsCallSite",
+            ])?,
+            current_tab_hash_site: get(&[
+                "tab_input_hash_site",
+                "CurrentTab::OnInputHashCallSite",
+            ])?,
+            filter_focus_on_msg: get(&["filter_focus_on_message", "FilterFocus::OnMessage"])?,
+            fwui_set_visible: get(&["ui_object_set_visible", "fwuiObject::SetVisible"])?,
+            fwui_set_enabled: get(&["ui_object_set_enabled", "fwuiObject::SetEnabled"])?,
+            fwui_cast_to_container: get(&[
+                "ui_object_cast_container",
+                "fwuiObject::CastToContainer",
+            ])?,
+            current_tab_get_button: get(&["tab_get_button_at", "CurrentTab::GetTabButtonAt"])?,
+            g_fwui_scene_manager: get(&["ui_scene_manager", "g_FwuiSceneManager"])?,
+            g_ui_hud_mgr: get(&["ui_hud_manager", "g_UIHudMgr"])?,
+            g_map_mgr: get(&["map_manager", "g_MapMgr"])?,
+            vtable_fwui_text: get(&["vtable_ui_text", "vtable_fwuiText"])?,
+            vtable_map_ui_obj: get(&["vtable_map_ui_object", "vtable_CMapUIObject"])?,
+            vtable_pause_map_ui_obj: get(&[
+                "vtable_pause_map_ui_object",
+                "vtable_CPauseMapUIObject",
+            ])?,
+            vtable_current_tab: get(&["vtable_current_tab", "vtable_CurrentTab"])?,
+            vtable_filter_focus: get(&["vtable_filter_focus", "vtable_FilterFocus"])?,
+            vtable_fwui_list: get(&["vtable_ui_list", "vtable_fwuiList"])?,
+        })
+    }
+}
+
+/// All 26 standalone remote-ped, remote-vehicle 6-DOF, and clock/weather sync RVAs
+/// resolved dynamically from `americasm-signatures.toml`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct ResolvedWorldSync {
+    pub get_base_model_info_from_hash: usize,
+    pub gen_default_ped_variation: usize,
+    pub stream_push_prio: usize,
+    pub stream_pop_prio: usize,
+    pub ped_model_req_async: usize,
+    pub ped_model_req_is_loaded: usize,
+    pub ped_model_req_resolve_var12: usize,
+    pub ped_model_req_release: usize,
+    pub ped_post_create: usize,
+    pub ped_destroy_wrapper: usize,
+    pub entity_set_position: usize,
+    pub ped_set_heading: usize,
+    pub request_vehicle_model: usize,
+    pub have_assets_loaded: usize,
+    pub veh_post_create_finalize: usize,
+    pub game_world_queue_add: usize,
+    pub veh_destroy: usize,
+    pub veh_set_position: usize,
+    pub veh_set_matrix: usize,
+    pub clock_set_time: usize,
+    pub weather_find_index: usize,
+    pub weather_force_now: usize,
+    pub weather_set_over_time: usize,
+    pub g_clock_datetime: usize,
+    pub g_clock_script_paused: usize,
+    pub g_weather: usize,
+}
+
+/// Optional extended AOB-resolved symbols loaded dynamically from `americasm-signatures.toml`
+/// (punchable remote ped config flags, event-group AI suppression, Priority 0/1 hit-reaction
+/// yield, and 100% Map FOW reveal). Zero hardcoded RVAs: every field is `Option<usize>` and
+/// activates cleanly when resolved via AOB or degrades gracefully when absent.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct ResolvedExtendedSync {
+    pub ped_comp_config_flags: Option<usize>,
+    pub ped_comp_event_group: Option<usize>,
+    pub ped_comp_intelligence: Option<usize>,
+    pub set_blocking_non_temp_events: Option<usize>,
+    pub flush_all_events: Option<usize>,
+    pub clear_task_at_priority: Option<usize>,
+    pub vtable_task_tree_ped: Option<usize>,
+    pub map_fow_hide: Option<usize>,
+    pub map_fow_hide_render: Option<usize>,
+}
+
+impl ResolvedExtendedSync {
+    /// Populates optional extended sync RVAs from a resolved `americasm-signatures.toml` symbol map.
+    pub fn from_symbol_map(map: &HashMap<String, usize>) -> Self {
+        let get = |names: &[&str]| names.iter().find_map(|&n| map.get(n).copied());
+        Self {
+            ped_comp_config_flags: get(&["ped_comp_config_flags", "GetPedConfigFlags"]),
+            ped_comp_event_group: get(&["ped_comp_event_group", "GetPedEventGroup"]),
+            ped_comp_intelligence: get(&["ped_comp_intelligence", "GetPedIntelligence"]),
+            set_blocking_non_temp_events: get(&[
+                "ped_set_blocking_non_temp_events",
+                "SetBlockingOfNonTemporaryEvents",
+            ]),
+            flush_all_events: get(&["ped_flush_all_events", "FlushAllEvents"]),
+            clear_task_at_priority: get(&[
+                "task_tree_clear_at_priority",
+                "ClearTaskAtPriority",
+            ]),
+            vtable_task_tree_ped: get(&["vtable_task_tree_ped", "vtable_CTaskTreePed"]),
+            map_fow_hide: get(&["map_fow_hide", "g_MapFogOfWar_Hide"]),
+            map_fow_hide_render: get(&["map_fow_hide_render", "g_MapFogOfWar_HideRender"]),
+        }
+    }
+
+    /// Resolves optional extended symbols from a `americasm-signatures.toml` document against `text`.
+    pub fn resolve_from_toml(toml_text: &str, text: &[u8], text_rva: usize) -> Self {
+        let map = resolve_symbol_map_from_toml(toml_text, text, text_rva);
+        Self::from_symbol_map(&map)
+    }
+}
+
+/// Confirmed host title module located in the current process.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct DiscoveredTitle {
+    pub base: usize,
+    pub size: usize,
+    pub source: DiscoverySource,
+    pub resolved: ResolvedHostCore,
+    pub pause_ui: Option<ResolvedPauseUi>,
+    pub world_sync: Option<ResolvedWorldSync>,
+    pub extended_sync: ResolvedExtendedSync,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ParsedTomlSig {
+    name: String,
+    pattern: String,
+    resolve: String,
+    offset: isize,
+    disp_offset: usize,
+    instr_end_offset: usize,
+    call_offset: usize,
+}
+
+fn parse_toml_signatures(toml_text: &str) -> Vec<ParsedTomlSig> {
+    let mut out = Vec::new();
+    let mut current: Option<ParsedTomlSig> = None;
+
+    for raw_line in toml_text.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line == "[[signatures]]" {
+            if let Some(prev) = current.take()
+                && !prev.name.is_empty()
+                && !prev.pattern.is_empty()
+            {
+                out.push(prev);
+            }
+            current = Some(ParsedTomlSig::default());
+            continue;
+        }
+        if line.starts_with('[') {
+            if let Some(prev) = current.take()
+                && !prev.name.is_empty()
+                && !prev.pattern.is_empty()
+            {
+                out.push(prev);
+            }
+            continue;
+        }
+        let Some(entry) = current.as_mut() else {
+            continue;
+        };
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let val = val.trim();
+        let unquoted = val
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or(val);
+        match key {
+            "name" => entry.name = unquoted.to_owned(),
+            "pattern" => entry.pattern = unquoted.to_owned(),
+            "resolve" => entry.resolve = unquoted.to_ascii_lowercase(),
+            "offset" => {
+                if let Ok(v) = unquoted.parse::<isize>() {
+                    entry.offset = v;
+                }
+            }
+            "disp_offset" => {
+                if let Ok(v) = unquoted.parse::<usize>() {
+                    entry.disp_offset = v;
+                }
+            }
+            "instr_end_offset" => {
+                if let Ok(v) = unquoted.parse::<usize>() {
+                    entry.instr_end_offset = v;
+                }
+            }
+            "call_offset" => {
+                if let Ok(v) = unquoted.parse::<usize>() {
+                    entry.call_offset = v;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(prev) = current
+        && !prev.name.is_empty()
+        && !prev.pattern.is_empty()
+    {
+        out.push(prev);
+    }
+    out
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_quotes = false;
+    for (idx, ch) in line.char_indices() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            '#' if !in_quotes => return &line[..idx],
+            _ => {}
+        }
+    }
+    line
+}
+
+/// Parses a `americasm-signatures.toml` profile and resolves every unique AOB match against `text`
+/// (starting at virtual RVA `text_rva`). Ambiguous or unmatched entries are skipped cleanly.
+pub fn resolve_symbol_map_from_toml(
+    toml_text: &str,
+    text: &[u8],
+    text_rva: usize,
+) -> HashMap<String, usize> {
+    let mut resolved = HashMap::new();
+    for sig in parse_toml_signatures(toml_text) {
+        let Ok(pat) = Pattern::parse_tls_safe(&sig.pattern) else {
+            continue;
+        };
+        let matches = pat.find_all(text);
+        if matches.len() != 1 {
+            continue;
+        }
+        let match_off = matches[0];
+        let Some(match_rva) = text_rva.checked_add(match_off) else {
+            continue;
+        };
+        let rva = match sig.resolve.as_str() {
+            "" | "direct" => match_rva.checked_add_signed(sig.offset),
+            "rip_rel32" => extract_rip_rel32(
+                &text[match_off..],
+                match_rva,
+                sig.disp_offset,
+                sig.instr_end_offset,
+            ),
+            "call_rel32" => extract_call_rel32(&text[match_off..], match_rva, sig.call_offset),
+            _ => None,
+        };
+        if let Some(addr) = rva {
+            resolved.insert(sig.name, addr);
+        }
+    }
+    resolved
+}
+
+impl ResolvedHostCore {
+    /// Resolves core symbols from a `americasm-signatures.toml` symbol map (supports both generic
+    /// TOML names and `americasm-aob` canonical names).
+    pub fn from_symbol_map(map: &HashMap<String, usize>) -> Option<Self> {
+        let get = |names: &[&str]| names.iter().find_map(|&n| map.get(n).copied());
+        Some(Self {
+            script_tick_call_site: get(&[
+                "script_tick_call_site",
+                "CTheScripts::Process->UpdateAll",
+            ])?,
+            scr_create_thread: get(&["create_thread", "scrThread::CreateThread"])?,
+            create_ped: get(&["ped_factory_create", "CPedFactory::CreatePed"])?,
+            ped_creation_params_ctor: get(&[
+                "ped_creation_params_ctor",
+                "CPedCreationParams::Ctor",
+            ])?,
+            create_player: get(&["world_create_player", "CGame::CreatePlayer"])?,
+            create_vehicle: get(&["vehicle_factory_create", "CVehicleFactory::CreateVehicle"])?,
+            veh_creation_params_ctor: get(&[
+                "vehicle_creation_params_ctor",
+                "CVehicleCreationParams::Ctor",
+            ])?,
+            ped_teleport: get(&["ped_teleport", "CPed::Teleport"])?,
+            g_blip_pool: get(&["blip_pool", "g_BlipPool"])?,
+            local_player: get(&["local_player", "LOCAL_PLAYER"])?,
+            ped_pool: get(&["ped_pool", "PED_POOL"])?,
+            veh_pool: get(&["vehicle_pool", "VEHICLE_POOL"])?,
+            sm_threads: get(&["script_threads", "sm_Threads"])?,
+        })
+    }
+}
+
+impl ResolvedWorldSync {
+    /// Resolves world-sync symbols from a `americasm-signatures.toml` symbol map.
+    pub fn from_symbol_map(map: &HashMap<String, usize>) -> Option<Self> {
+        let get = |names: &[&str]| names.iter().find_map(|&n| map.get(n).copied());
+        Some(Self {
+            get_base_model_info_from_hash: get(&[
+                "model_info_from_hash",
+                "GetBaseModelInfoFromHash",
+            ])?,
+            gen_default_ped_variation: get(&[
+                "ped_gen_default_variation",
+                "GenDefaultPedVariation",
+            ])?,
+            stream_push_prio: get(&["stream_push_priority", "StreamPushPrio"])?,
+            stream_pop_prio: get(&["stream_pop_priority", "StreamPopPrio"])?,
+            ped_model_req_async: get(&["ped_model_request_async", "PedModelReq::RequestAsync"])?,
+            ped_model_req_is_loaded: get(&["ped_model_is_loaded", "PedModelReq::IsLoaded"])?,
+            ped_model_req_resolve_var12: get(&[
+                "ped_model_resolve_variation",
+                "PedModelReq::ResolveVar12",
+            ])?,
+            ped_model_req_release: get(&["ped_model_release", "PedModelReq::Release"])?,
+            ped_post_create: get(&["ped_post_create", "CPed::PostCreate"])?,
+            ped_destroy_wrapper: get(&["ped_destroy", "CPed::DestroyWrapper"])?,
+            entity_set_position: get(&["entity_set_position", "CEntity::SetPosition"])?,
+            ped_set_heading: get(&["ped_set_heading", "CPed::SetHeading"])?,
+            request_vehicle_model: get(&["vehicle_model_request", "RequestVehicleModel"])?,
+            have_assets_loaded: get(&["assets_loaded", "HaveAssetsLoaded"])?,
+            veh_post_create_finalize: get(&[
+                "vehicle_post_create_finalize",
+                "CVehicleFactory::PostCreateFinalize",
+            ])?,
+            game_world_queue_add: get(&["world_queue_add", "CGameWorld::QueueAdd"])?,
+            veh_destroy: get(&["vehicle_destroy", "CVehicleFactory::DestroyVehicle"])?,
+            veh_set_position: get(&["vehicle_set_position", "CVehicle::SetPosition"])?,
+            veh_set_matrix: get(&["vehicle_set_matrix", "CVehicle::SetMatrix"])?,
+            clock_set_time: get(&["clock_set_time", "CClock::SetTime"])?,
+            weather_find_index: get(&["weather_find_index", "CWeather::FindIndex"])?,
+            weather_force_now: get(&["weather_force_now", "CWeather::ForceNow"])?,
+            weather_set_over_time: get(&["weather_set_over_time", "CWeather::SetOverTime"])?,
+            g_clock_datetime: get(&["clock_date_time", "g_ClockDateTime"])?,
+            g_clock_script_paused: get(&["clock_script_paused", "g_ClockScriptPaused"])?,
+            g_weather: get(&["weather_state", "g_Weather"])?,
+        })
+    }
+}
+
+/// Attempts to load an external `americasm-signatures.toml` (or legacy `cta-signatures.toml`,
+/// bounded to [`MAX_SIGNATURES_TOML_BYTES`]) from `AMERICASM_SIGNATURES_PATH`,
+/// `CTA_SIGNATURES_PATH`, `<dll_dir>/americasm-signatures.toml`, `<dll_dir>/cta-signatures.toml`,
+/// `./americasm-signatures.toml`, or `./cta-signatures.toml`.
+pub fn load_external_signatures_toml(dll_dir: Option<&Path>) -> Option<String> {
+    let mut candidates: Vec<PathBuf> = Vec::with_capacity(6);
+    for env_key in ["AMERICASM_SIGNATURES_PATH", "CTA_SIGNATURES_PATH"] {
+        if let Ok(env_path) = std::env::var(env_key) {
+            let trimmed = env_path.trim();
+            if !trimmed.is_empty() {
+                candidates.push(PathBuf::from(trimmed));
+            }
+        }
+    }
+    if let Some(dir) = dll_dir {
+        candidates.push(dir.join(SIGNATURES_TOML_FILENAME));
+        candidates.push(dir.join(LEGACY_SIGNATURES_TOML_FILENAME));
+    }
+    candidates.push(PathBuf::from(SIGNATURES_TOML_FILENAME));
+    candidates.push(PathBuf::from(LEGACY_SIGNATURES_TOML_FILENAME));
+
+    for path in candidates {
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() as usize > MAX_SIGNATURES_TOML_BYTES {
+            continue;
+        }
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            return Some(text);
+        }
+    }
+    None
+}
+
+/// Parses an in-memory PE64 header slice (e.g. first 4096 bytes of a mapped module)
+/// and locates its virtual `.text` section (`VirtualAddress`, `VirtualSize`, `SizeOfImage`).
+pub fn parse_mapped_pe_info(header: &[u8]) -> Option<MappedPeInfo> {
+    if header.len() < 0x100 || &header[0..2] != b"MZ" {
+        return None;
+    }
+    let lfanew = u32::from_le_bytes([header[0x3c], header[0x3d], header[0x3e], header[0x3f]]) as usize;
+    if lfanew.checked_add(0x108)? > header.len() || &header[lfanew..lfanew + 4] != b"PE\0\0" {
+        return None;
+    }
+    let num_sections = u16::from_le_bytes([header[lfanew + 6], header[lfanew + 7]]) as usize;
+    let opt_size = u16::from_le_bytes([header[lfanew + 20], header[lfanew + 21]]) as usize;
+    let opt_off = lfanew.checked_add(24)?;
+    if opt_size < 0x40 || opt_off.checked_add(opt_size)? > header.len() {
+        return None;
+    }
+    // Require PE32+ (64-bit) optional header magic 0x020B.
+    let magic = u16::from_le_bytes([header[opt_off], header[opt_off + 1]]);
+    if magic != 0x020B {
+        return None;
+    }
+    let size_of_image = u32::from_le_bytes([
+        header[opt_off + 56],
+        header[opt_off + 57],
+        header[opt_off + 58],
+        header[opt_off + 59],
+    ]) as usize;
+    if size_of_image < MIN_TITLE_IMAGE_SIZE {
+        return None;
+    }
+
+    let sec_table = opt_off + opt_size;
+    if sec_table.checked_add(num_sections.checked_mul(40)?)? > header.len() {
+        return None;
+    }
+    for i in 0..num_sections {
+        let o = sec_table + i * 40;
+        let name = &header[o..o + 8];
+        if name.starts_with(b".text\0") || name == b".text\0\0\0" {
+            let vsize = u32::from_le_bytes([
+                header[o + 8],
+                header[o + 9],
+                header[o + 10],
+                header[o + 11],
+            ]) as usize;
+            let vaddr = u32::from_le_bytes([
+                header[o + 12],
+                header[o + 13],
+                header[o + 14],
+                header[o + 15],
+            ]) as usize;
+            if vaddr > 0 && vsize > 0 && vaddr.saturating_add(vsize) <= size_of_image {
+                return Some(MappedPeInfo {
+                    size_of_image,
+                    text_rva: vaddr,
+                    text_virtual_size: vsize,
+                });
+            }
+        }
+    }
+    None
+}
+
+/// Validates a mapped candidate PE image at `[base, base + size)` via PE header inspection
+/// and runtime `americasm-signatures.toml` AOB pattern resolution.
+///
+/// # Safety
+/// Caller must ensure `base` is a candidate process address checked via `VirtualQuery` or
+/// `GetModuleInformation`.
+pub unsafe fn validate_mapped_candidate(
+    base: usize,
+    reported_size: usize,
+    source: DiscoverySource,
+) -> Option<DiscoveredTitle> {
+    if base == 0 || reported_size < MIN_TITLE_IMAGE_SIZE {
+        return None;
+    }
+    if !is_readable_range(base, 0x1000) {
+        return None;
+    }
+    // SAFETY: verified first 4 KiB page is committed & readable.
+    let header = unsafe { std::slice::from_raw_parts(base as *const u8, 0x1000) };
+    let pe = parse_mapped_pe_info(header)?;
+    let image_size = pe.size_of_image.min(reported_size.max(pe.size_of_image));
+    let text_addr = base.checked_add(pe.text_rva)?;
+    if !is_readable_range(text_addr, pe.text_virtual_size) {
+        return None;
+    }
+    // SAFETY: `.text` virtual span verified committed & readable.
+    let text_slice = unsafe { std::slice::from_raw_parts(text_addr as *const u8, pe.text_virtual_size) };
+    let toml_text = load_external_signatures_toml(None)?;
+    let toml_map = resolve_symbol_map_from_toml(&toml_text, text_slice, pe.text_rva);
+    let resolved = ResolvedHostCore::from_symbol_map(&toml_map)?;
+    let pause_ui = ResolvedPauseUi::from_symbol_map(&toml_map);
+    let world_sync = ResolvedWorldSync::from_symbol_map(&toml_map);
+    let extended_sync = ResolvedExtendedSync::from_symbol_map(&toml_map);
+    Some(DiscoveredTitle {
+        base,
+        size: image_size,
+        source,
+        resolved,
+        pause_ui,
+        world_sync,
+        extended_sync,
+    })
+}
+
+/// Layer 2 + Layer 3 discovery: first scans loaded PEB modules (`EnumProcessModules`,
+/// works regardless of hashed `.dll` filename), then falls back to `VirtualQuery` VAD scan
+/// for manually-mapped images in forks that bypass the Windows Loader.
+pub fn discover_title_in_process() -> Option<DiscoveredTitle> {
+    scan_peb_modules().or_else(scan_vad_manual_maps)
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn scan_peb_modules() -> Option<DiscoveredTitle> {
+    use windows_sys::Win32::Foundation::HMODULE;
+    use windows_sys::Win32::System::ProcessStatus::{
+        EnumProcessModules, GetModuleInformation, MODULEINFO,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    // SAFETY: querying current process module handles via Win32 PSAPI.
+    unsafe {
+        let proc_handle = GetCurrentProcess();
+        let mut modules: Vec<HMODULE> = vec![std::ptr::null_mut(); 1024];
+        let mut needed = 0u32;
+        let ok = EnumProcessModules(
+            proc_handle,
+            modules.as_mut_ptr(),
+            (modules.len() * std::mem::size_of::<HMODULE>()) as u32,
+            &mut needed,
+        );
+        if ok == 0 {
+            return None;
+        }
+        let count = (needed as usize / std::mem::size_of::<HMODULE>()).min(modules.len());
+        for &hmod in &modules[..count] {
+            if hmod.is_null() {
+                continue;
+            }
+            let mut info: MODULEINFO = std::mem::zeroed();
+            if GetModuleInformation(
+                proc_handle,
+                hmod,
+                &mut info,
+                std::mem::size_of::<MODULEINFO>() as u32,
+            ) == 0
+            {
+                continue;
+            }
+            let base = info.lpBaseOfDll as usize;
+            let size = info.SizeOfImage as usize;
+            if size < MIN_TITLE_IMAGE_SIZE {
+                continue;
+            }
+            if let Some(found) = validate_mapped_candidate(base, size, DiscoverySource::PebModuleScan)
+            {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(all(windows, target_arch = "x86_64")))]
+fn scan_peb_modules() -> Option<DiscoveredTitle> {
+    None
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn scan_vad_manual_maps() -> Option<DiscoveredTitle> {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+        PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, VirtualQuery,
+    };
+
+    let mut addr: usize = 0x0000_0000_0001_0000;
+    let max_user: usize = 0x0000_7FFF_FFFF_0000;
+    let mut steps = 0usize;
+
+    while addr < max_user && steps < 250_000 {
+        steps += 1;
+        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `VirtualQuery` safely inspects virtual address ranges.
+        let ret = unsafe {
+            VirtualQuery(
+                addr as *const _,
+                &mut mbi,
+                std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        if ret == 0 || mbi.RegionSize == 0 {
+            break;
+        }
+        let base = mbi.BaseAddress as usize;
+        let alloc_base = mbi.AllocationBase as usize;
+        let readable = (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0
+            && (mbi.Protect
+                & (PAGE_READONLY
+                    | PAGE_READWRITE
+                    | PAGE_EXECUTE_READ
+                    | PAGE_EXECUTE_READWRITE))
+                != 0;
+
+        if mbi.State == MEM_COMMIT && base == alloc_base && readable && mbi.RegionSize >= 0x1000 {
+            // Quick 2-byte `MZ` check before validating full PE header.
+            // SAFETY: verified committed readable region of >= 4 KiB.
+            let hdr = unsafe { std::slice::from_raw_parts(base as *const u8, 0x1000) };
+            if &hdr[0..2] == b"MZ"
+                && let Some(pe) = parse_mapped_pe_info(hdr)
+                && let Some(found) = unsafe {
+                    validate_mapped_candidate(base, pe.size_of_image, DiscoverySource::VadManualMap)
+                }
+            {
+                return Some(found);
+            }
+        }
+
+        match base.checked_add(mbi.RegionSize) {
+            Some(next) if next > addr => addr = next,
+            _ => break,
+        }
+    }
+    None
+}
+
+#[cfg(not(all(windows, target_arch = "x86_64")))]
+fn scan_vad_manual_maps() -> Option<DiscoveredTitle> {
+    None
+}
+
+/// Returns `true` if a Win32 `MEMORY_BASIC_INFORMATION.Protect` mask permits reading
+/// (including copy-on-write relocated `.text`/`.data` pages: `PAGE_WRITECOPY` and
+/// `PAGE_EXECUTE_WRITECOPY`).
+pub const fn is_readable_protect(prot: u32) -> bool {
+    const PAGE_NOACCESS: u32 = 0x01;
+    const PAGE_READONLY: u32 = 0x02;
+    const PAGE_READWRITE: u32 = 0x04;
+    const PAGE_WRITECOPY: u32 = 0x08;
+    const PAGE_EXECUTE_READ: u32 = 0x20;
+    const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+    const PAGE_EXECUTE_WRITECOPY: u32 = 0x80;
+    const PAGE_GUARD: u32 = 0x100;
+
+    if (prot & (PAGE_GUARD | PAGE_NOACCESS)) != 0 {
+        return false;
+    }
+    (prot
+        & (PAGE_READONLY
+            | PAGE_READWRITE
+            | PAGE_WRITECOPY
+            | PAGE_EXECUTE_READ
+            | PAGE_EXECUTE_READWRITE
+            | PAGE_EXECUTE_WRITECOPY))
+        != 0
+}
+
+/// Returns `true` if a Win32 `MEMORY_BASIC_INFORMATION.Protect` mask permits writing.
+pub const fn is_writable_protect(prot: u32) -> bool {
+    const PAGE_NOACCESS: u32 = 0x01;
+    const PAGE_READWRITE: u32 = 0x04;
+    const PAGE_WRITECOPY: u32 = 0x08;
+    const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+    const PAGE_EXECUTE_WRITECOPY: u32 = 0x80;
+    const PAGE_GUARD: u32 = 0x100;
+
+    if (prot & (PAGE_GUARD | PAGE_NOACCESS)) != 0 {
+        return false;
+    }
+    (prot & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY))
+        != 0
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod page_cache {
+    use std::cell::RefCell;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const CACHE_SLOTS: usize = 64;
+    const PAGE_SHIFT: usize = 12;
+
+    #[derive(Copy, Clone, Default)]
+    struct CachedRegion {
+        epoch: u64,
+        page_key: usize,
+        region_end: usize,
+        protect: u32,
+    }
+
+    static CACHE_EPOCH: AtomicU64 = AtomicU64::new(1);
+    static CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+    static CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
+
+    thread_local! {
+        static CACHE: RefCell<[CachedRegion; CACHE_SLOTS]> =
+            const { RefCell::new([CachedRegion { epoch: 0, page_key: 0, region_end: 0, protect: 0 }; CACHE_SLOTS]) };
+    }
+
+    pub fn bump_epoch() {
+        CACHE_EPOCH.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn hits() -> u64 {
+        CACHE_HITS.load(Ordering::Relaxed)
+    }
+
+    pub fn misses() -> u64 {
+        CACHE_MISSES.load(Ordering::Relaxed)
+    }
+
+    /// Queries the committed region `(region_end, protect)` covering `cursor`, consulting the
+    /// per-thread 64-slot 4 KiB page cache first to eliminate redundant `VirtualQuery` syscalls.
+    pub fn query_committed_region(cursor: usize) -> Option<(usize, u32)> {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery,
+        };
+
+        let page_key = cursor >> PAGE_SHIFT;
+        let slot = page_key & (CACHE_SLOTS - 1);
+        let epoch = CACHE_EPOCH.load(Ordering::Relaxed);
+
+        let cached = CACHE.with(|c| {
+            let entry = c.borrow()[slot];
+            if entry.epoch == epoch && entry.page_key == page_key && cursor < entry.region_end {
+                Some((entry.region_end, entry.protect))
+            } else {
+                None
+            }
+        });
+        if let Some(hit) = cached {
+            CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+            return Some(hit);
+        }
+
+        CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `VirtualQuery` never faults on arbitrary user addresses.
+        let ret = unsafe {
+            VirtualQuery(
+                cursor as *const _,
+                &mut mbi,
+                std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        if ret == 0 || mbi.State != MEM_COMMIT {
+            return None;
+        }
+        let region_end = (mbi.BaseAddress as usize).checked_add(mbi.RegionSize)?;
+        if region_end <= cursor {
+            return None;
+        }
+        let protect = mbi.Protect;
+        CACHE.with(|c| {
+            c.borrow_mut()[slot] = CachedRegion {
+                epoch,
+                page_key,
+                region_end,
+                protect,
+            };
+        });
+        Some((region_end, protect))
+    }
+}
+
+/// Invalidates cached `VirtualQuery` page entries across threads (called once per game tick).
+pub fn bump_page_cache_epoch() {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    page_cache::bump_epoch();
+}
+
+/// Returns cumulative `PageCache` hits (eliminated `VirtualQuery` syscalls).
+pub fn page_cache_hits() -> u64 {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        page_cache::hits()
+    }
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    {
+        0
+    }
+}
+
+/// Returns cumulative `PageCache` misses (`VirtualQuery` syscalls performed).
+pub fn page_cache_misses() -> u64 {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        page_cache::misses()
+    }
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    {
+        0
+    }
+}
+
+/// Checks via cached `VirtualQuery` that `[addr, addr + len)` is entirely committed & readable
+/// (including `PAGE_WRITECOPY` and `PAGE_EXECUTE_WRITECOPY`).
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub fn is_readable_range(addr: usize, len: usize) -> bool {
+    if addr == 0 || len == 0 {
+        return false;
+    }
+    let Some(end) = addr.checked_add(len) else {
+        return false;
+    };
+    let mut cursor = addr;
+    let mut hops = 0usize;
+    while cursor < end && hops < 1024 {
+        hops += 1;
+        let Some((region_end, prot)) = page_cache::query_committed_region(cursor) else {
+            return false;
+        };
+        if !is_readable_protect(prot) {
+            return false;
+        }
+        cursor = region_end;
+    }
+    cursor >= end
+}
+
+#[cfg(not(all(windows, target_arch = "x86_64")))]
+pub fn is_readable_range(_addr: usize, _len: usize) -> bool {
+    false
+}
+
+/// Checks via cached `VirtualQuery` that `[addr, addr + len)` is entirely committed & writable.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub fn is_writable_range(addr: usize, len: usize) -> bool {
+    if addr == 0 || len == 0 {
+        return false;
+    }
+    let Some(end) = addr.checked_add(len) else {
+        return false;
+    };
+    let mut cursor = addr;
+    let mut hops = 0usize;
+    while cursor < end && hops < 1024 {
+        hops += 1;
+        let Some((region_end, prot)) = page_cache::query_committed_region(cursor) else {
+            return false;
+        };
+        if !is_writable_protect(prot) {
+            return false;
+        }
+        cursor = region_end;
+    }
+    cursor >= end
+}
+
+#[cfg(not(all(windows, target_arch = "x86_64")))]
+pub fn is_writable_range(_addr: usize, _len: usize) -> bool {
+    false
+}

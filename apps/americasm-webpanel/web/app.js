@@ -1,0 +1,1622 @@
+"use strict";
+
+// AmericasM Admin Control SPA controller.
+// Strict CSP (default-src 'self'): zero inline scripts, zero dynamic code execution, safe DOM only.
+// All dynamic DOM mutations use document.createElement, textContent, and replaceChildren.
+(function () {
+  const state = {
+    authenticated: false,
+    activeView: "dashboard",
+    players: [],
+    resources: [],
+    bans: [],
+    whitelistOnly: false,
+    whitelistIds: [],
+    switches: null,
+    world: {
+      active_preset: "custom",
+      traffic_density: 100,
+      ped_density: 100,
+      pvp_friendly_fire: true,
+      clock_frozen: false,
+      hour: 12,
+      minute: 0,
+      weather: "CLEAR",
+    },
+    presetVerified: null,
+    audit: [],
+    consoleHistory: [],
+    consoleHistoryIdx: -1,
+    pollTimer: null,
+    pendingModal: null,
+  };
+
+  const PRESET_LABELS = {
+    rp_starter: "RP Starter",
+    freeroam: "Freeroam",
+    blank_sandbox: "Blank Sandbox",
+    custom: "Custom",
+  };
+
+  const OPTIONAL_ADDONS = [
+    {
+      name: "americasm-character-creator",
+      title: "Character Creator",
+      desc: "First-join identity, appearance lock, and outfit selection flow.",
+    },
+    {
+      name: "americasm-economy",
+      title: "Server Economy",
+      desc: "Authoritative cash/bank ledger, transfers, and anti-duplication guards.",
+    },
+    {
+      name: "americasm-permissions",
+      title: "Permissions & Roles",
+      desc: "Group hierarchy, staff capabilities, and access control rules.",
+    },
+    {
+      name: "americasm-shops",
+      title: "Shops & Vendors",
+      desc: "Clothing, barber, convenience, and equipment zones with balance checks.",
+    },
+    {
+      name: "americasm-vehicles",
+      title: "Vehicles & Locks",
+      desc: "Player vehicle spawning, lock/unlock ownership, and cleanup commands.",
+    },
+    {
+      name: "americasm-voice-ui",
+      title: "Proximity Voice UI",
+      desc: "HUD range indicator, push-to-talk badge, and radio channel status.",
+    },
+    {
+      name: "americasm-chat",
+      title: "Chat & Commands",
+      desc: "In-world chat channels, proximity roleplay emotes, and command router.",
+    },
+    {
+      name: "americasm-lib",
+      title: "Shared Script Library",
+      desc: "Reusable Lua 5.4 helpers, callbacks, and structured formatting utilities.",
+    },
+    {
+      name: "americasm-spawnmanager",
+      title: "Spawn Manager",
+      desc: "Multi-location Harbor City spawn registry and server-authoritative respawn.",
+    },
+    {
+      name: "americasm-inventory",
+      title: "Inventory & Weight",
+      desc: "Server-authoritative slot & weight inventory, item transfers, and drop rules.",
+    },
+    {
+      name: "americasm-jobs-starter",
+      title: "Jobs & Duty Starter",
+      desc: "Example RP jobs (delivery, police, EMS) with duty toggle, routes, and paychecks.",
+    },
+    {
+      name: "americasm-garage",
+      title: "Personal Garages",
+      desc: "Owned vehicle storage, spawning, plate validation, and owner-only locks.",
+    },
+    {
+      name: "americasm-death-respawn",
+      title: "Death & EMS Respawn",
+      desc: "Toggleable RP downed state, bleedout timer, and EMS/admin revive workflow.",
+    },
+    {
+      name: "americasm-admin-menu",
+      title: "Staff Admin Menu",
+      desc: "Permission-gated staff tools (/noclip, /spectate, /tpwp, /heal, /dv, /car).",
+    },
+    {
+      name: "americasm-resmon",
+      title: "Resource Monitor",
+      desc: "Live developer resource tick & network telemetry overlay (/resmon).",
+    },
+    {
+      name: "americasm-queue",
+      title: "Connection Queue",
+      desc: "Priority connection queue (owner/admin/vip/default) with deferral support.",
+    },
+  ];
+
+  const SWITCH_DEFS = [
+    {
+      key: "disable_wanted",
+      title: "Disable Police / Wanted",
+      desc: "Suppresses wanted stars and police dispatch when enabled (OFF = ambient police active).",
+    },
+    {
+      key: "server_controls_time_weather",
+      title: "Server Clock & Weather",
+      desc: "Authoritatively synchronizes world time and weather across all connected clients.",
+    },
+    {
+      key: "server_controls_population",
+      title: "Server Population Control",
+      desc: "Overrides local ambient traffic & pedestrian density (OFF = normal ambient city life).",
+    },
+    {
+      key: "disable_sp_economy",
+      title: "Authoritative Server Economy",
+      desc: "Disables singleplayer wallet/loadouts and enforces server-side item ownership & cash balances.",
+    },
+    {
+      key: "server_controls_respawn",
+      title: "Server-Authoritative Respawn",
+      desc: "Routes player deaths through americasm-spawnmanager ServerRespawn points instead of singleplayer hospital.",
+    },
+    {
+      key: "disable_sp_criminal_profile",
+      title: "Disable Singleplayer Profile",
+      desc: "Purges singleplayer character profile state and story unlocks in multiplayer.",
+    },
+    {
+      key: "disable_sp_story_hud",
+      title: "Disable Story HUD",
+      desc: "Suppresses singleplayer story subtitles, mission prompts, and narrative HUD banners.",
+    },
+  ];
+
+  function byId(id) {
+    return document.getElementById(id);
+  }
+
+  function showToast(message, isError) {
+    const el = byId("toast");
+    el.textContent = String(message);
+    el.className = "toast " + (isError ? "err" : "ok");
+    window.clearTimeout(el._hideTimer);
+    el._hideTimer = window.setTimeout(function () {
+      el.classList.add("hidden");
+    }, 3500);
+  }
+
+  function formatUptime(secs) {
+    const total = Math.max(0, Math.floor(Number(secs) || 0));
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    const s = total % 60;
+    if (h > 0) {
+      return h + "h " + m + "m " + s + "s";
+    }
+    return m + "m " + s + "s";
+  }
+
+  function formatTimestamp(unixSecs) {
+    const n = Number(unixSecs) || 0;
+    if (n <= 0) {
+      return "—";
+    }
+    try {
+      return new Date(n * 1000).toISOString().replace("T", " ").slice(0, 19);
+    } catch (_) {
+      return String(n);
+    }
+  }
+
+  function formatBytes(bytes) {
+    const n = Number(bytes);
+    if (!Number.isFinite(n) || n <= 0) {
+      return null;
+    }
+    if (n >= 1048576) {
+      return (n / 1048576).toFixed(2) + " MiB";
+    }
+    return Math.round(n / 1024) + " KiB";
+  }
+
+  function makeBadge(text, variant) {
+    const span = document.createElement("span");
+    span.className = "badge " + variant;
+    span.textContent = String(text);
+    return span;
+  }
+
+  function makeSwitchButton(checked, label, onToggle) {
+    const toggle = document.createElement("button");
+    toggle.type = "button";
+    toggle.className = "toggle-btn";
+    toggle.setAttribute("role", "switch");
+    toggle.setAttribute("aria-checked", checked ? "true" : "false");
+    toggle.setAttribute("aria-label", label);
+    const knob = document.createElement("span");
+    knob.className = "toggle-knob";
+    toggle.appendChild(knob);
+    toggle.addEventListener("click", function () {
+      onToggle(toggle);
+    });
+    return toggle;
+  }
+
+  async function apiFetch(path, options) {
+    const opts = Object.assign({ credentials: "same-origin", cache: "no-store" }, options || {});
+    const resp = await fetch(path, opts);
+    let data = null;
+    try {
+      data = await resp.json();
+    } catch (_) {
+      data = null;
+    }
+    if (resp.status === 401 && path !== "/api/login") {
+      enterLoginScreen("Session expired. Please re-authenticate.");
+      throw new Error("unauthorized");
+    }
+    return { status: resp.status, ok: resp.ok, data: data };
+  }
+
+  function enterLoginScreen(errMsg) {
+    state.authenticated = false;
+    if (state.pollTimer) {
+      window.clearInterval(state.pollTimer);
+      state.pollTimer = null;
+    }
+    byId("app-shell").classList.add("hidden");
+    byId("login-screen").classList.remove("hidden");
+    const errEl = byId("login-error");
+    if (errMsg) {
+      errEl.textContent = String(errMsg);
+      errEl.classList.remove("hidden");
+    } else {
+      errEl.textContent = "";
+      errEl.classList.add("hidden");
+    }
+  }
+
+  function enterAppShell(sessionInfo) {
+    state.authenticated = true;
+    byId("login-screen").classList.add("hidden");
+    byId("app-shell").classList.remove("hidden");
+    if (sessionInfo && sessionInfo.api_url) {
+      byId("info-api-url").textContent = String(sessionInfo.api_url);
+    }
+    refreshAll();
+    if (!state.pollTimer) {
+      state.pollTimer = window.setInterval(refreshLive, 2500);
+    }
+  }
+
+  function switchView(viewName) {
+    state.activeView = viewName;
+    const views = ["dashboard", "presets", "players", "resources", "bans", "whitelist", "console", "switches", "audit"];
+    for (const v of views) {
+      const el = byId("view-" + v);
+      if (el) {
+        if (v === viewName) {
+          el.classList.remove("hidden");
+        } else {
+          el.classList.add("hidden");
+        }
+      }
+    }
+    document.querySelectorAll(".nav-btn").forEach(function (btn) {
+      if (btn.dataset.view === viewName) {
+        btn.classList.add("active");
+      } else {
+        btn.classList.remove("active");
+      }
+    });
+    if (viewName === "presets") {
+      loadWorld();
+      loadSwitches();
+      renderAddonsMatrix();
+    } else if (viewName === "bans") {
+      loadBans();
+    } else if (viewName === "whitelist") {
+      loadWhitelist();
+    } else if (viewName === "switches") {
+      loadSwitches();
+    } else if (viewName === "audit") {
+      loadAudit();
+      loadMasterlist();
+    } else if (viewName === "console") {
+      byId("console-input").focus();
+    }
+  }
+
+  function renderStatus(status) {
+    if (!status) {
+      return;
+    }
+    byId("server-name").textContent = String(status.name || "AmericasM Dedicated Server");
+    const rawProfile = String(status.profile || "").toLowerCase();
+    const isStandardTier = rawProfile === "standard" || rawProfile.endsWith("-s") || Number(status.max_players) === 32;
+    const profileLabel = isStandardTier ? "Standard · 32p" : "High · 64p";
+    const profileClass = "badge " + (isStandardTier ? "badge-s" : "badge-x");
+    const profileBadge = byId("profile-badge");
+    profileBadge.textContent = profileLabel;
+    profileBadge.className = profileClass;
+    const swBadge = byId("switches-profile-badge");
+    if (swBadge) {
+      swBadge.textContent = profileLabel;
+      swBadge.className = profileClass;
+    }
+
+    const players = Number(status.players) || 0;
+    const maxPlayers = Math.max(1, Number(status.max_players) || (isStandardTier ? 32 : 64));
+    const bots = Number(status.bots) || 0;
+    const bans = Number(status.active_bans) || 0;
+
+    byId("kpi-players").textContent = players + " / " + maxPlayers;
+    byId("kpi-players-bar").style.width = Math.min(100, Math.round((players / maxPlayers) * 100)) + "%";
+    byId("kpi-bots").textContent = bots + " AI bots · " + bans + " active bans";
+    byId("nav-players-count").textContent = String(players);
+    byId("nav-bans-count").textContent = String(bans);
+
+    const hz = Number(status.tick_rate_hz) || 30;
+    byId("kpi-tick-hz").textContent = hz + " Hz";
+    byId("kpi-tick-count").textContent = "Server tick #" + String(Number(status.server_tick) || 0);
+
+    const resCount = Number(status.running_resources) || 0;
+    byId("kpi-resources").textContent = String(resCount);
+    byId("nav-resources-count").textContent = String(resCount);
+
+    byId("kpi-uptime").textContent = formatUptime(status.uptime_secs);
+  }
+
+  function renderWorldControls() {
+    const w = state.world;
+    const presetKey = String(w.active_preset || "custom");
+    const presetLabel = PRESET_LABELS[presetKey] || "Custom";
+
+    byId("nav-preset-pill").textContent = presetLabel;
+    byId("active-preset-badge").textContent = "Preset: " + presetLabel;
+
+    document.querySelectorAll(".preset-card").forEach(function (card) {
+      if (card.dataset.presetCard === presetKey) {
+        card.classList.add("active");
+      } else {
+        card.classList.remove("active");
+      }
+    });
+
+    const verifyBadge = byId("preset-verify-badge");
+    if (state.presetVerified === true) {
+      verifyBadge.textContent = "Verified · " + presetLabel;
+      verifyBadge.className = "badge badge-ok";
+    } else if (state.presetVerified === false) {
+      verifyBadge.textContent = "Partial · " + presetLabel;
+      verifyBadge.className = "badge badge-warn";
+    } else {
+      verifyBadge.textContent = "Active: " + presetLabel;
+      verifyBadge.className = "badge badge-info";
+    }
+
+    byId("slider-traffic").value = String(Number(w.traffic_density) || 0);
+    byId("val-traffic").textContent = String(Number(w.traffic_density) || 0) + "%";
+    byId("slider-peds").value = String(Number(w.ped_density) || 0);
+    byId("val-peds").textContent = String(Number(w.ped_density) || 0) + "%";
+    byId("chk-clock-freeze").checked = Boolean(w.clock_frozen);
+    byId("world-hour").value = String(Number(w.hour) || 0);
+    byId("world-minute").value = String(Number(w.minute) || 0);
+    byId("world-weather").value = String(w.weather || "CLEAR");
+    byId("toggle-pvp").setAttribute("aria-checked", w.pvp_friendly_fire ? "true" : "false");
+
+    if (state.switches) {
+      const policeOn = !Boolean(state.switches.disable_wanted);
+      const storyPurgeOn = Boolean(state.switches.disable_sp_criminal_profile) || Boolean(state.switches.disable_sp_story_hud);
+      const econOn = Boolean(state.switches.disable_sp_economy);
+      byId("toggle-police").setAttribute("aria-checked", policeOn ? "true" : "false");
+      byId("toggle-story-purge").setAttribute("aria-checked", storyPurgeOn ? "true" : "false");
+      byId("toggle-econ-override").setAttribute("aria-checked", econOn ? "true" : "false");
+    }
+  }
+
+  function renderAddonsMatrix() {
+    const grid = byId("addons-grid");
+    const statusMap = new Map();
+    for (const r of state.resources) {
+      statusMap.set(r.name, r.state === "running");
+    }
+
+    let activeCount = 0;
+    const cards = [];
+    for (const addon of OPTIONAL_ADDONS) {
+      const running = statusMap.get(addon.name) === true;
+      if (running) {
+        activeCount += 1;
+      }
+
+      const card = document.createElement("div");
+      card.className = "switch-card";
+
+      const meta = document.createElement("div");
+      meta.className = "switch-meta";
+      const title = document.createElement("div");
+      title.className = "switch-title";
+      title.textContent = addon.title;
+      const keySpan = document.createElement("div");
+      keySpan.className = "switch-key";
+      keySpan.textContent = addon.name + " · " + (running ? "ON" : "OFF");
+      const desc = document.createElement("div");
+      desc.className = "switch-desc";
+      desc.textContent = addon.desc;
+      meta.appendChild(title);
+      meta.appendChild(keySpan);
+      meta.appendChild(desc);
+
+      const toggle = makeSwitchButton(running, addon.title, function (btn) {
+        resourceAction(addon.name, running ? "stop" : "start", btn);
+      });
+
+      card.appendChild(meta);
+      card.appendChild(toggle);
+      cards.push(card);
+    }
+
+    byId("addons-summary").textContent = activeCount + " / " + OPTIONAL_ADDONS.length + " Active";
+    byId("addons-summary").className = "badge " + (activeCount === 0 ? "badge-muted" : "badge-ok");
+    grid.replaceChildren.apply(grid, cards);
+  }
+
+  async function loadWorld() {
+    try {
+      const res = await apiFetch("/api/world");
+      if (res.ok && res.data && typeof res.data === "object") {
+        state.world = Object.assign({}, state.world, res.data);
+        renderWorldControls();
+      }
+    } catch (_) {}
+  }
+
+  async function applyWorldControls() {
+    const payload = {
+      traffic_density: Number(byId("slider-traffic").value) || 0,
+      ped_density: Number(byId("slider-peds").value) || 0,
+      pvp_friendly_fire: byId("toggle-pvp").getAttribute("aria-checked") === "true",
+      clock_frozen: Boolean(byId("chk-clock-freeze").checked),
+      hour: Math.max(0, Math.min(23, Number(byId("world-hour").value) || 0)),
+      minute: Math.max(0, Math.min(59, Number(byId("world-minute").value) || 0)),
+      weather: String(byId("world-weather").value || "CLEAR"),
+    };
+    try {
+      const res = await apiFetch("/api/world", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (res.ok && res.data) {
+        state.world = Object.assign({}, state.world, res.data);
+        state.presetVerified = null;
+        renderWorldControls();
+        showToast("World controls applied.", false);
+        loadSwitches();
+        loadAudit();
+      } else {
+        showToast("World update failed: " + String((res.data && res.data.error) || res.status), true);
+      }
+    } catch (e) {
+      if (e.message !== "unauthorized") {
+        showToast("World update error: " + e.message, true);
+      }
+    }
+  }
+
+  async function applyPreset(presetName, btn) {
+    const origText = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "Applying...";
+    try {
+      const res = await apiFetch("/api/preset", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ preset: presetName }),
+      });
+      if (res.ok && res.data) {
+        if (res.data.world) {
+          state.world = Object.assign({}, state.world, res.data.world);
+        }
+        state.presetVerified = Boolean(res.data.verified);
+        renderWorldControls();
+        const startedCount = Array.isArray(res.data.resources_started) ? res.data.resources_started.length : 0;
+        const stoppedCount = Array.isArray(res.data.resources_stopped) ? res.data.resources_stopped.length : 0;
+        showToast(
+          "Preset " + (PRESET_LABELS[presetName] || presetName) + " applied (" + startedCount + " started, " + stoppedCount + " stopped).",
+          false
+        );
+        await refreshAll();
+      } else {
+        showToast("Preset failed: " + String((res.data && res.data.error) || res.status), true);
+      }
+    } catch (e) {
+      if (e.message !== "unauthorized") {
+        showToast("Preset error: " + e.message, true);
+      }
+    } finally {
+      btn.disabled = false;
+      btn.textContent = origText;
+    }
+  }
+
+  function renderPlayers() {
+    const tbody = byId("players-tbody");
+    const q = (byId("player-search").value || "").trim().toLowerCase();
+    const filtered = state.players.filter(function (p) {
+      if (!q) {
+        return true;
+      }
+      const hay = [
+        String(p.id || ""),
+        String(p.nickname || ""),
+        String(p.identity_id || ""),
+      ]
+        .join(" ")
+        .toLowerCase();
+      return hay.includes(q);
+    });
+
+    if (filtered.length === 0) {
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = 6;
+      td.className = "empty";
+      td.textContent = state.players.length === 0
+        ? "No connected players online."
+        : "No players match the current filter.";
+      tr.appendChild(td);
+      tbody.replaceChildren(tr);
+      return;
+    }
+
+    const rows = [];
+    for (const p of filtered) {
+      const tr = document.createElement("tr");
+
+      const tdId = document.createElement("td");
+      tdId.className = "mono";
+      tdId.textContent = "#" + String(p.id);
+      tr.appendChild(tdId);
+
+      const tdName = document.createElement("td");
+      tdName.textContent = String(p.nickname || "Player");
+      tr.appendChild(tdName);
+
+      const tdCta = document.createElement("td");
+      const ctaId = String(p.identity_id || "unverified");
+      const idBadge = makeBadge(
+        ctaId.length > 22 ? ctaId.slice(0, 20) + "…" : ctaId,
+        ctaId.startsWith("cta:") ? "badge-ok" : "badge-muted"
+      );
+      idBadge.title = ctaId;
+      tdCta.appendChild(idBadge);
+      tr.appendChild(tdCta);
+
+      const tdPing = document.createElement("td");
+      const pingMs = Number(p.rtt_ms != null ? p.rtt_ms : p.ping) || 0;
+      const pingVariant = pingMs <= 60 ? "badge-ok" : pingMs <= 140 ? "badge-warn" : "badge-danger";
+      tdPing.appendChild(makeBadge(pingMs + " ms", pingVariant));
+      tr.appendChild(tdPing);
+
+      const tdRp = document.createElement("td");
+      const hasExplicit = typeof p.rp_locked === "boolean";
+      const isLocked = hasExplicit
+        ? p.rp_locked
+        : Boolean(p.ped_model && p.ped_model !== "0x0000000000000000" && ctaId.startsWith("cta:"));
+      tdRp.appendChild(makeBadge(isLocked ? "RP Locked" : "Unlocked", isLocked ? "badge-info" : "badge-warn"));
+      tr.appendChild(tdRp);
+
+      const tdAct = document.createElement("td");
+      const grp = document.createElement("div");
+      grp.className = "action-group";
+
+      const moneyBtn = document.createElement("button");
+      moneyBtn.type = "button";
+      moneyBtn.className = "btn btn-primary btn-sm";
+      moneyBtn.textContent = "Give Money";
+      moneyBtn.addEventListener("click", function () {
+        openActionModal("givecash", p);
+      });
+
+      const freezeBtn = document.createElement("button");
+      freezeBtn.type = "button";
+      freezeBtn.className = "btn btn-sm";
+      freezeBtn.textContent = "Freeze";
+      freezeBtn.addEventListener("click", async function () {
+        await runConsoleCommand("freeze " + String(Number(p.id)));
+        showToast("Toggled freeze for #" + String(p.id), false);
+      });
+
+      const bucketBtn = document.createElement("button");
+      bucketBtn.type = "button";
+      bucketBtn.className = "btn btn-sm";
+      bucketBtn.textContent = "Bucket";
+      bucketBtn.addEventListener("click", function () {
+        openActionModal("bucket", p);
+      });
+
+      const kickBtn = document.createElement("button");
+      kickBtn.type = "button";
+      kickBtn.className = "btn btn-warn btn-sm";
+      kickBtn.textContent = "Kick";
+      kickBtn.addEventListener("click", function () {
+        openActionModal("kick", p);
+      });
+
+      const banBtn = document.createElement("button");
+      banBtn.type = "button";
+      banBtn.className = "btn btn-danger btn-sm";
+      banBtn.textContent = "Ban";
+      banBtn.addEventListener("click", function () {
+        openActionModal("ban", p);
+      });
+
+      grp.appendChild(moneyBtn);
+      grp.appendChild(freezeBtn);
+      grp.appendChild(bucketBtn);
+      grp.appendChild(kickBtn);
+      grp.appendChild(banBtn);
+      tdAct.appendChild(grp);
+      tr.appendChild(tdAct);
+
+      rows.push(tr);
+    }
+    tbody.replaceChildren.apply(tbody, rows);
+  }
+
+  function normalizeResources(payload) {
+    if (!payload) {
+      return [];
+    }
+    if (Array.isArray(payload.resources)) {
+      return payload.resources.map(function (r) {
+        return {
+          name: String(r.name || ""),
+          state: String(r.state || "running"),
+          tick_us: r.tick_us != null ? Number(r.tick_us) : null,
+          memory_bytes: r.memory_bytes != null ? Number(r.memory_bytes) : null,
+        };
+      });
+    }
+    const runningSet = new Set(Array.isArray(payload.running) ? payload.running : []);
+    const allNames = new Set(runningSet);
+    if (Array.isArray(payload.discovered)) {
+      for (const name of payload.discovered) {
+        allNames.add(String(name));
+      }
+    }
+    const list = [];
+    allNames.forEach(function (name) {
+      list.push({
+        name: name,
+        state: runningSet.has(name) ? "running" : "stopped",
+        tick_us: null,
+        memory_bytes: null,
+      });
+    });
+    list.sort(function (a, b) {
+      return a.name.localeCompare(b.name);
+    });
+    return list;
+  }
+
+  function renderResources() {
+    const tbody = byId("resources-tbody");
+    const q = (byId("resource-search").value || "").trim().toLowerCase();
+    const filtered = state.resources.filter(function (r) {
+      return !q || r.name.toLowerCase().includes(q);
+    });
+
+    if (filtered.length === 0) {
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = 4;
+      td.className = "empty";
+      td.textContent = state.resources.length === 0
+        ? "No Lua 5.4 resources discovered."
+        : "No resources match the current filter.";
+      tr.appendChild(td);
+      tbody.replaceChildren(tr);
+      return;
+    }
+
+    const rows = [];
+    for (const r of filtered) {
+      const tr = document.createElement("tr");
+
+      const tdName = document.createElement("td");
+      tdName.className = "mono";
+      tdName.textContent = r.name;
+      tr.appendChild(tdName);
+
+      const tdState = document.createElement("td");
+      const running = r.state === "running";
+      tdState.appendChild(makeBadge(running ? "running" : "stopped", running ? "badge-ok" : "badge-muted"));
+      tr.appendChild(tdState);
+
+      const tdMetrics = document.createElement("td");
+      tdMetrics.className = "mono";
+      const tickStr = r.tick_us != null ? r.tick_us + " µs" : "Lua 5.4 sandbox";
+      const memStr = formatBytes(r.memory_bytes);
+      tdMetrics.textContent = memStr ? tickStr + " · " + memStr : tickStr;
+      tr.appendChild(tdMetrics);
+
+      const tdAct = document.createElement("td");
+      const grp = document.createElement("div");
+      grp.className = "action-group";
+
+      const toggle = makeSwitchButton(running, "Toggle " + r.name, function (btn) {
+        resourceAction(r.name, running ? "stop" : "start", btn);
+      });
+
+      const restartBtn = document.createElement("button");
+      restartBtn.type = "button";
+      restartBtn.className = "btn btn-primary btn-sm";
+      restartBtn.textContent = "Restart";
+      restartBtn.addEventListener("click", function () {
+        resourceAction(r.name, "restart", restartBtn);
+      });
+
+      grp.appendChild(toggle);
+      grp.appendChild(restartBtn);
+      tdAct.appendChild(grp);
+      tr.appendChild(tdAct);
+
+      rows.push(tr);
+    }
+    tbody.replaceChildren.apply(tbody, rows);
+  }
+
+  function renderAudit() {
+    const tbody = byId("audit-tbody");
+    if (!Array.isArray(state.audit) || state.audit.length === 0) {
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = 5;
+      td.className = "empty";
+      td.textContent = "No audit receipts recorded yet.";
+      tr.appendChild(td);
+      tbody.replaceChildren(tr);
+      return;
+    }
+
+    const rows = [];
+    for (const entry of state.audit) {
+      const tr = document.createElement("tr");
+
+      const tdTime = document.createElement("td");
+      tdTime.className = "mono";
+      tdTime.textContent = formatTimestamp(entry.unix_secs);
+      tr.appendChild(tdTime);
+
+      const tdActor = document.createElement("td");
+      tdActor.textContent = String(entry.actor || "system");
+      tr.appendChild(tdActor);
+
+      const tdAction = document.createElement("td");
+      const act = String(entry.action || "event");
+      const variant = act === "ban" ? "badge-danger" : act === "kick" ? "badge-warn" : "badge-info";
+      tdAction.appendChild(makeBadge(act, variant));
+      tr.appendChild(tdAction);
+
+      const tdTarget = document.createElement("td");
+      tdTarget.className = "mono";
+      tdTarget.textContent = String(entry.target || "—");
+      tr.appendChild(tdTarget);
+
+      const tdDetail = document.createElement("td");
+      tdDetail.textContent = String(entry.detail || "");
+      tr.appendChild(tdDetail);
+
+      rows.push(tr);
+    }
+    tbody.replaceChildren.apply(tbody, rows);
+  }
+
+  function renderMasterlist(info) {
+    const summary = byId("masterlist-summary");
+    const badge = byId("masterlist-badge");
+    const link = byId("masterlist-link");
+
+    if (!info || !info.configured) {
+      summary.textContent = "Start americasm-webpanel with --masterlist-url to display live Server Directory status.";
+      badge.textContent = "Not Configured";
+      badge.className = "badge badge-muted";
+      link.classList.add("hidden");
+      return;
+    }
+
+    if (info.online) {
+      summary.textContent = "Connected to " + String(info.url) + " · " + String(info.servers || 0) + " live server(s) listed.";
+      badge.textContent = "Online · " + String(info.servers || 0) + " servers";
+      badge.className = "badge badge-ok";
+    } else {
+      summary.textContent = "Directory unreachable at " + String(info.url) + ".";
+      badge.textContent = "Offline";
+      badge.className = "badge badge-danger";
+    }
+
+    const safeUrl = String(info.url || "");
+    if (safeUrl.startsWith("http://") || safeUrl.startsWith("https://")) {
+      link.href = safeUrl;
+      link.classList.remove("hidden");
+    } else {
+      link.classList.add("hidden");
+    }
+  }
+
+  function openActionModal(kind, player) {
+    state.pendingModal = { kind: kind, player: player };
+    const titleEl = byId("modal-title");
+    const labelEl = byId("modal-field-label");
+    const input = byId("modal-reason");
+    const confirmBtn = byId("modal-confirm");
+
+    byId("modal-desc").textContent =
+      "Target: " + String(player.nickname || "Player") + " (#" + String(player.id) + " · " + String(player.identity_id || "unknown") + ")";
+
+    if (kind === "ban") {
+      titleEl.textContent = "Ban Player #" + String(player.id);
+      labelEl.textContent = "Ban Reason";
+      input.type = "text";
+      input.value = "Rule violation";
+      confirmBtn.textContent = "Confirm Ban";
+      confirmBtn.className = "btn btn-danger";
+    } else if (kind === "kick") {
+      titleEl.textContent = "Kick Player #" + String(player.id);
+      labelEl.textContent = "Kick Reason";
+      input.type = "text";
+      input.value = "Kicked by administrator";
+      confirmBtn.textContent = "Confirm Kick";
+      confirmBtn.className = "btn btn-warn";
+    } else if (kind === "givecash") {
+      titleEl.textContent = "Give Money to #" + String(player.id);
+      labelEl.textContent = "Cash Amount (USD)";
+      input.type = "number";
+      input.value = "500";
+      confirmBtn.textContent = "Grant Cash";
+      confirmBtn.className = "btn btn-primary";
+    } else if (kind === "bucket") {
+      titleEl.textContent = "Set Routing Bucket for #" + String(player.id);
+      labelEl.textContent = "Routing Bucket ID (0 = default world)";
+      input.type = "number";
+      input.value = "0";
+      confirmBtn.textContent = "Move to Bucket";
+      confirmBtn.className = "btn btn-primary";
+    }
+
+    byId("action-modal").classList.remove("hidden");
+    input.focus();
+  }
+
+  function closeActionModal() {
+    state.pendingModal = null;
+    byId("action-modal").classList.add("hidden");
+  }
+
+  async function resourceAction(resourceName, action, btn) {
+    const isSwitch = btn.getAttribute("role") === "switch";
+    const origLabel = btn.textContent;
+    btn.disabled = true;
+    if (!isSwitch) {
+      btn.textContent = "Working...";
+    }
+    try {
+      const res = await apiFetch("/api/resource/" + action, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ resource: resourceName }),
+      });
+      if (res.ok) {
+        const extra =
+          action === "restart" && res.data && res.data.modified != null
+            ? " (modified=" + res.data.modified + ")"
+            : "";
+        showToast("Resource " + action + ": " + resourceName + extra, false);
+        refreshLive();
+      } else {
+        showToast("Resource " + action + " failed: " + String((res.data && res.data.error) || res.status), true);
+      }
+    } catch (e) {
+      if (e.message !== "unauthorized") {
+        showToast("Resource error: " + e.message, true);
+      }
+    } finally {
+      btn.disabled = false;
+      if (!isSwitch) {
+        btn.textContent = origLabel;
+      }
+    }
+  }
+
+  async function loadAudit() {
+    try {
+      const res = await apiFetch("/api/audit");
+      if (res.ok && Array.isArray(res.data)) {
+        state.audit = res.data;
+        renderAudit();
+      }
+    } catch (_) {}
+  }
+
+  async function loadMasterlist() {
+    try {
+      const res = await apiFetch("/api/masterlist");
+      if (res.ok && res.data) {
+        renderMasterlist(res.data);
+      }
+    } catch (_) {}
+  }
+
+  function renderBans() {
+    const tbody = byId("bans-tbody");
+    const q = (byId("bans-search").value || "").trim().toLowerCase();
+    const filtered = state.bans.filter(function (b) {
+      if (!q) {
+        return true;
+      }
+      const hay = [
+        String(b.identity_id || ""),
+        String(b.ip || ""),
+        String(b.reason || ""),
+      ]
+        .join(" ")
+        .toLowerCase();
+      return hay.includes(q);
+    });
+
+    byId("nav-bans-count").textContent = String(state.bans.length);
+
+    if (filtered.length === 0) {
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = 5;
+      td.className = "empty";
+      td.textContent = state.bans.length === 0
+        ? "No active bans recorded."
+        : "No bans match the current filter.";
+      tr.appendChild(td);
+      tbody.replaceChildren(tr);
+      return;
+    }
+
+    const rows = [];
+    for (const b of filtered) {
+      const tr = document.createElement("tr");
+
+      const tdId = document.createElement("td");
+      const ctaId = b.identity_id ? String(b.identity_id) : "";
+      if (ctaId) {
+        const badge = makeBadge(
+          ctaId.length > 22 ? ctaId.slice(0, 20) + "…" : ctaId,
+          "badge-danger"
+        );
+        badge.title = ctaId;
+        tdId.appendChild(badge);
+      } else {
+        tdId.className = "muted";
+        tdId.textContent = "—";
+      }
+      tr.appendChild(tdId);
+
+      const tdIp = document.createElement("td");
+      tdIp.className = "mono";
+      tdIp.textContent = b.ip ? String(b.ip) : "—";
+      tr.appendChild(tdIp);
+
+      const tdReason = document.createElement("td");
+      tdReason.textContent = String(b.reason || "Banned");
+      tr.appendChild(tdReason);
+
+      const tdExp = document.createElement("td");
+      const exp = b.expires_unix_secs != null ? Number(b.expires_unix_secs) : (b.expires != null ? Number(b.expires) : 0);
+      if (exp > 0) {
+        tdExp.className = "mono";
+        tdExp.textContent = formatTimestamp(exp);
+      } else {
+        tdExp.appendChild(makeBadge("Permanent", "badge-warn"));
+      }
+      tr.appendChild(tdExp);
+
+      const tdAct = document.createElement("td");
+      const target = ctaId || (b.ip ? String(b.ip) : "");
+      const unbanBtn = document.createElement("button");
+      unbanBtn.type = "button";
+      unbanBtn.className = "btn btn-primary btn-sm";
+      unbanBtn.textContent = "Unban";
+      unbanBtn.disabled = !target;
+      unbanBtn.addEventListener("click", function () {
+        unbanTarget(target, unbanBtn);
+      });
+      tdAct.appendChild(unbanBtn);
+      tr.appendChild(tdAct);
+
+      rows.push(tr);
+    }
+    tbody.replaceChildren.apply(tbody, rows);
+  }
+
+  function renderWhitelist() {
+    const wl = Boolean(state.whitelistOnly);
+    const ids = Array.isArray(state.whitelistIds) ? state.whitelistIds : [];
+
+    const navPill = byId("nav-whitelist-pill");
+    if (navPill) {
+      navPill.textContent = wl ? "WL · " + ids.length : "Public";
+    }
+    const topBadge = byId("access-mode-badge");
+    if (topBadge) {
+      topBadge.textContent = wl ? "Whitelisted" : "Public";
+      topBadge.className = "badge " + (wl ? "badge-warn" : "badge-ok");
+    }
+    const stBadge = byId("whitelist-status-badge");
+    if (stBadge) {
+      stBadge.textContent = wl ? "Whitelisted Only (" + ids.length + ")" : "Public Server";
+      stBadge.className = "badge " + (wl ? "badge-warn" : "badge-ok");
+    }
+    const toggle = byId("toggle-whitelist-only");
+    if (toggle) {
+      toggle.setAttribute("aria-checked", wl ? "true" : "false");
+    }
+
+    const tbody = byId("whitelist-tbody");
+    if (!tbody) {
+      return;
+    }
+    if (ids.length === 0) {
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = 2;
+      td.className = "empty";
+      td.textContent = "No whitelisted identities configured.";
+      tr.appendChild(td);
+      tbody.replaceChildren(tr);
+      return;
+    }
+
+    const rows = [];
+    for (const id of ids) {
+      const tr = document.createElement("tr");
+      const tdId = document.createElement("td");
+      tdId.className = "mono";
+      tdId.textContent = String(id);
+      tr.appendChild(tdId);
+
+      const tdAct = document.createElement("td");
+      const remBtn = document.createElement("button");
+      remBtn.type = "button";
+      remBtn.className = "btn btn-danger btn-sm";
+      remBtn.textContent = "Remove";
+      remBtn.addEventListener("click", function () {
+        mutateWhitelist({ action: "remove", identity_id: String(id) }, remBtn, "Removed " + id);
+      });
+      tdAct.appendChild(remBtn);
+      tr.appendChild(tdAct);
+      rows.push(tr);
+    }
+    tbody.replaceChildren.apply(tbody, rows);
+  }
+
+  async function loadWhitelist() {
+    try {
+      const res = await apiFetch("/api/whitelist");
+      if (res.ok && res.data && typeof res.data === "object") {
+        state.whitelistOnly = Boolean(res.data.whitelist_only);
+        const list = res.data.whitelist_ids || res.data.allowed_ids || res.data.ids || [];
+        state.whitelistIds = Array.isArray(list) ? list.map(String) : [];
+        renderWhitelist();
+      }
+    } catch (_) {}
+  }
+
+  async function mutateWhitelist(payload, btn, okMsg) {
+    if (btn) {
+      btn.disabled = true;
+    }
+    try {
+      const res = await apiFetch("/api/whitelist", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (res.ok) {
+        if (res.data && typeof res.data === "object") {
+          if (typeof res.data.whitelist_only === "boolean") {
+            state.whitelistOnly = res.data.whitelist_only;
+          }
+          const list = res.data.whitelist_ids || res.data.allowed_ids || res.data.ids;
+          if (Array.isArray(list)) {
+            state.whitelistIds = list.map(String);
+          }
+        }
+        showToast(okMsg, false);
+        await loadWhitelist();
+        loadAudit();
+      } else {
+        showToast("Whitelist update failed: " + String((res.data && res.data.error) || res.status), true);
+      }
+    } catch (e) {
+      if (e.message !== "unauthorized") {
+        showToast("Whitelist error: " + e.message, true);
+      }
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+      }
+    }
+  }
+
+  async function loadBans() {
+    try {
+      const res = await apiFetch("/api/bans");
+      if (res.ok && res.data) {
+        state.bans = Array.isArray(res.data)
+          ? res.data
+          : Array.isArray(res.data.bans)
+            ? res.data.bans
+            : [];
+        renderBans();
+      }
+    } catch (_) {}
+  }
+
+  async function unbanTarget(target, btn) {
+    btn.disabled = true;
+    btn.textContent = "Unbanning...";
+    try {
+      const res = await apiFetch("/api/unban", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ target: target }),
+      });
+      if (res.ok) {
+        showToast("Unbanned " + target, false);
+        loadBans();
+        refreshLive();
+      } else {
+        showToast("Unban failed: " + String((res.data && res.data.error) || res.status), true);
+      }
+    } catch (e) {
+      if (e.message !== "unauthorized") {
+        showToast("Unban error: " + e.message, true);
+      }
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Unban";
+    }
+  }
+
+  function appendConsoleLine(text, kind) {
+    const out = byId("console-output");
+    const line = document.createElement("div");
+    line.className = "console-line" + (kind ? " " + kind : "");
+    line.textContent = String(text);
+    out.appendChild(line);
+    while (out.childNodes.length > 300) {
+      out.removeChild(out.firstChild);
+    }
+    out.scrollTop = out.scrollHeight;
+  }
+
+  async function runConsoleCommand(cmd) {
+    const trimmed = String(cmd || "").trim();
+    if (!trimmed) {
+      return;
+    }
+    state.consoleHistory.push(trimmed);
+    if (state.consoleHistory.length > 50) {
+      state.consoleHistory.shift();
+    }
+    state.consoleHistoryIdx = state.consoleHistory.length;
+    appendConsoleLine("> " + trimmed, "cmd");
+    try {
+      const res = await apiFetch("/api/console", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ command: trimmed }),
+      });
+      if (res.ok && res.data) {
+        if (Array.isArray(res.data.lines)) {
+          for (const ln of res.data.lines) {
+            appendConsoleLine(ln, "");
+          }
+        } else if (res.data.output != null) {
+          for (const ln of String(res.data.output).split("\n")) {
+            appendConsoleLine(ln, "");
+          }
+        } else if (res.data.result != null) {
+          appendConsoleLine(res.data.result, "");
+        } else {
+          appendConsoleLine("OK", "sys");
+        }
+        refreshLive();
+      } else {
+        appendConsoleLine(
+          "ERROR: " + String((res.data && res.data.error) || "HTTP " + res.status),
+          "err"
+        );
+      }
+    } catch (e) {
+      if (e.message !== "unauthorized") {
+        appendConsoleLine("ERROR: " + e.message, "err");
+      }
+    }
+  }
+
+  function renderSwitches() {
+    const grid = byId("switches-grid");
+    if (!state.switches) {
+      const empty = document.createElement("div");
+      empty.className = "empty";
+      empty.textContent = "World policy unavailable (ensure server supports /v1/switches).";
+      grid.replaceChildren(empty);
+      return;
+    }
+
+    const cards = [];
+    for (const def of SWITCH_DEFS) {
+      const enabled = Boolean(state.switches[def.key]);
+      const card = document.createElement("div");
+      card.className = "switch-card";
+
+      const meta = document.createElement("div");
+      meta.className = "switch-meta";
+      const title = document.createElement("div");
+      title.className = "switch-title";
+      title.textContent = def.title;
+      const keySpan = document.createElement("div");
+      keySpan.className = "switch-key";
+      keySpan.textContent = def.key + " = " + String(enabled);
+      const desc = document.createElement("div");
+      desc.className = "switch-desc";
+      desc.textContent = def.desc;
+      meta.appendChild(title);
+      meta.appendChild(keySpan);
+      meta.appendChild(desc);
+
+      const toggle = makeSwitchButton(enabled, def.title, function (btn) {
+        toggleWorldSwitch(def.key, !enabled, btn);
+      });
+
+      card.appendChild(meta);
+      card.appendChild(toggle);
+      cards.push(card);
+    }
+    grid.replaceChildren.apply(grid, cards);
+    renderWorldControls();
+  }
+
+  async function loadSwitches() {
+    try {
+      const res = await apiFetch("/api/switches");
+      if (res.ok && res.data && typeof res.data === "object") {
+        state.switches = res.data;
+        renderSwitches();
+      } else {
+        state.switches = null;
+        renderSwitches();
+      }
+    } catch (_) {}
+  }
+
+  async function updateSwitchesPatch(patch, btn, label) {
+    if (btn) {
+      btn.disabled = true;
+    }
+    try {
+      const res = await apiFetch("/api/switches", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(patch),
+      });
+      if (res.ok) {
+        state.switches = Object.assign({}, state.switches || {}, res.data && typeof res.data === "object" ? res.data : patch);
+        renderSwitches();
+        showToast("Updated " + label, false);
+      } else {
+        showToast("Policy update failed: " + String((res.data && res.data.error) || res.status), true);
+      }
+    } catch (e) {
+      if (e.message !== "unauthorized") {
+        showToast("Policy error: " + e.message, true);
+      }
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+      }
+    }
+  }
+
+  async function toggleWorldSwitch(key, nextVal, btn) {
+    const patch = {};
+    patch[key] = Boolean(nextVal);
+    await updateSwitchesPatch(patch, btn, key + " -> " + String(nextVal));
+  }
+
+  async function refreshLive() {
+    if (!state.authenticated) {
+      return;
+    }
+    try {
+      const [statusRes, playersRes, resourcesRes] = await Promise.all([
+        apiFetch("/api/status"),
+        apiFetch("/api/players"),
+        apiFetch("/api/resources"),
+      ]);
+
+      const dot = byId("status-dot");
+      const statusText = byId("status-text");
+
+      if (statusRes.ok && statusRes.data) {
+        dot.classList.remove("err");
+        statusText.textContent = "Live · updated " + new Date().toLocaleTimeString();
+        renderStatus(statusRes.data);
+      } else {
+        dot.classList.add("err");
+        statusText.textContent = "Admin API unreachable (" + statusRes.status + ")";
+      }
+
+      if (playersRes.ok && Array.isArray(playersRes.data)) {
+        state.players = playersRes.data;
+        renderPlayers();
+      }
+
+      if (resourcesRes.ok && resourcesRes.data) {
+        state.resources = normalizeResources(resourcesRes.data);
+        renderResources();
+        renderAddonsMatrix();
+      }
+    } catch (_) {}
+  }
+
+  async function refreshAll() {
+    await refreshLive();
+    await Promise.all([loadWorld(), loadAudit(), loadMasterlist(), loadBans(), loadWhitelist(), loadSwitches()]);
+  }
+
+  // Wire up DOM events (strict CSP: zero inline handlers).
+  byId("login-form").addEventListener("submit", async function (ev) {
+    ev.preventDefault();
+    const tokenInput = byId("login-token");
+    const errEl = byId("login-error");
+    errEl.classList.add("hidden");
+    try {
+      const res = await apiFetch("/api/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token: tokenInput.value }),
+      });
+      if (res.ok) {
+        tokenInput.value = "";
+        const sess = await apiFetch("/api/session");
+        enterAppShell(sess.data);
+      } else {
+        errEl.textContent = String((res.data && res.data.error) || "Authentication failed");
+        errEl.classList.remove("hidden");
+      }
+    } catch (e) {
+      errEl.textContent = "Network error: " + e.message;
+      errEl.classList.remove("hidden");
+    }
+  });
+
+  byId("logout-btn").addEventListener("click", async function () {
+    try {
+      await apiFetch("/api/logout", { method: "POST" });
+    } catch (_) {}
+    enterLoginScreen("");
+  });
+
+  document.querySelectorAll(".nav-btn").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      switchView(btn.dataset.view || "dashboard");
+    });
+  });
+
+  byId("refresh-all-btn").addEventListener("click", refreshAll);
+  byId("refresh-audit-btn").addEventListener("click", loadAudit);
+  byId("refresh-bans-btn").addEventListener("click", loadBans);
+  byId("refresh-whitelist-btn").addEventListener("click", loadWhitelist);
+  byId("refresh-switches-btn").addEventListener("click", loadSwitches);
+
+  byId("toggle-whitelist-only").addEventListener("click", function (ev) {
+    const btn = ev.currentTarget;
+    const nextVal = btn.getAttribute("aria-checked") !== "true";
+    mutateWhitelist(
+      { whitelist_only: nextVal },
+      btn,
+      nextVal ? "Server set to Whitelisted mode" : "Server set to Public mode"
+    );
+  });
+
+  byId("whitelist-add-form").addEventListener("submit", async function (ev) {
+    ev.preventDefault();
+    const input = byId("whitelist-id-input");
+    const id = input.value.trim();
+    if (!id) {
+      return;
+    }
+    await mutateWhitelist({ action: "add", identity_id: id }, null, "Added " + id + " to whitelist");
+    input.value = "";
+  });
+  byId("player-search").addEventListener("input", renderPlayers);
+  byId("resource-search").addEventListener("input", renderResources);
+  byId("bans-search").addEventListener("input", renderBans);
+
+  byId("slider-traffic").addEventListener("input", function (ev) {
+    byId("val-traffic").textContent = String(ev.target.value) + "%";
+  });
+  byId("slider-peds").addEventListener("input", function (ev) {
+    byId("val-peds").textContent = String(ev.target.value) + "%";
+  });
+  byId("world-apply-btn").addEventListener("click", applyWorldControls);
+
+  byId("toggle-police").addEventListener("click", function (ev) {
+    const btn = ev.currentTarget;
+    const currentlyOn = btn.getAttribute("aria-checked") === "true";
+    updateSwitchesPatch({ disable_wanted: currentlyOn }, btn, "Police & Wanted -> " + (!currentlyOn ? "ON" : "OFF"));
+  });
+
+  byId("toggle-story-purge").addEventListener("click", function (ev) {
+    const btn = ev.currentTarget;
+    const nextOn = btn.getAttribute("aria-checked") !== "true";
+    updateSwitchesPatch(
+      { disable_sp_criminal_profile: nextOn, disable_sp_story_hud: nextOn },
+      btn,
+      "Story Purge -> " + (nextOn ? "ON" : "OFF")
+    );
+  });
+
+  byId("toggle-econ-override").addEventListener("click", function (ev) {
+    const btn = ev.currentTarget;
+    const nextOn = btn.getAttribute("aria-checked") !== "true";
+    updateSwitchesPatch({ disable_sp_economy: nextOn }, btn, "Economy Override -> " + (nextOn ? "ON" : "OFF"));
+  });
+
+  byId("toggle-pvp").addEventListener("click", function (ev) {
+    const btn = ev.currentTarget;
+    const nextOn = btn.getAttribute("aria-checked") !== "true";
+    btn.setAttribute("aria-checked", nextOn ? "true" : "false");
+    applyWorldControls();
+  });
+
+  document.querySelectorAll(".preset-apply-btn").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      const preset = btn.dataset.preset || "";
+      if (preset) {
+        applyPreset(preset, btn);
+      }
+    });
+  });
+
+  document.querySelectorAll(".quick-cmd").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      runConsoleCommand(btn.dataset.cmd || "");
+    });
+  });
+
+  document.querySelectorAll(".bot-cmd-btn").forEach(function (btn) {
+    btn.addEventListener("click", async function () {
+      const cmd = btn.dataset.botCmd || "";
+      if (!cmd) {
+        return;
+      }
+      const origText = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = "Running...";
+      try {
+        await runConsoleCommand(cmd);
+        showToast("Executed: " + cmd, false);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = origText;
+      }
+    });
+  });
+
+  byId("console-clear-btn").addEventListener("click", function () {
+    byId("console-output").replaceChildren();
+    appendConsoleLine("Console cleared.", "sys");
+  });
+
+  byId("console-form").addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    const input = byId("console-input");
+    const cmd = input.value;
+    input.value = "";
+    runConsoleCommand(cmd);
+  });
+
+  byId("console-input").addEventListener("keydown", function (ev) {
+    if (ev.key === "ArrowUp" && state.consoleHistory.length > 0) {
+      ev.preventDefault();
+      state.consoleHistoryIdx = Math.max(0, state.consoleHistoryIdx - 1);
+      ev.target.value = state.consoleHistory[state.consoleHistoryIdx] || "";
+    } else if (ev.key === "ArrowDown") {
+      ev.preventDefault();
+      state.consoleHistoryIdx = Math.min(state.consoleHistory.length, state.consoleHistoryIdx + 1);
+      ev.target.value = state.consoleHistory[state.consoleHistoryIdx] || "";
+    }
+  });
+
+  appendConsoleLine("AmericasM Live Server Console ready. Type 'help' or click a quick command.", "sys");
+
+  byId("announce-form").addEventListener("submit", async function (ev) {
+    ev.preventDefault();
+    const input = byId("announce-input");
+    const msg = input.value.trim();
+    if (!msg) {
+      return;
+    }
+    try {
+      const res = await apiFetch("/api/announce", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ message: msg }),
+      });
+      if (res.ok) {
+        input.value = "";
+        showToast("Announcement recorded: " + msg, false);
+        loadAudit();
+      } else {
+        showToast("Announcement failed: " + String((res.data && res.data.error) || res.status), true);
+      }
+    } catch (e) {
+      if (e.message !== "unauthorized") {
+        showToast("Announcement error: " + e.message, true);
+      }
+    }
+  });
+
+  byId("modal-cancel").addEventListener("click", closeActionModal);
+  byId("modal-form").addEventListener("submit", async function (ev) {
+    ev.preventDefault();
+    const pending = state.pendingModal;
+    if (!pending) {
+      return;
+    }
+    const rawVal = byId("modal-reason").value.trim();
+    const pid = Number(pending.player.id);
+
+    if (pending.kind === "givecash") {
+      const amt = Math.max(1, Math.floor(Number(rawVal) || 0));
+      await runConsoleCommand("givecash " + pid + " " + amt);
+      showToast("Granted $" + amt + " to #" + pid, false);
+      closeActionModal();
+      return;
+    }
+    if (pending.kind === "bucket") {
+      const bucketId = Math.max(0, Math.floor(Number(rawVal) || 0));
+      await runConsoleCommand("setbucket " + pid + " " + bucketId);
+      showToast("Moved #" + pid + " to routing bucket " + bucketId, false);
+      closeActionModal();
+      return;
+    }
+
+    const endpoint = pending.kind === "ban" ? "/api/ban" : "/api/kick";
+    try {
+      const res = await apiFetch(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ player_id: pid, reason: rawVal }),
+      });
+      if (res.ok) {
+        showToast(
+          (pending.kind === "ban" ? "Banned #" : "Kicked #") + pid + " (" + rawVal + ")",
+          false
+        );
+        closeActionModal();
+        refreshAll();
+      } else {
+        showToast("Action failed: " + String((res.data && res.data.error) || res.status), true);
+      }
+    } catch (e) {
+      if (e.message !== "unauthorized") {
+        showToast("Action error: " + e.message, true);
+      }
+    }
+  });
+
+  // Check existing HttpOnly session on boot.
+  (async function init() {
+    try {
+      const res = await fetch("/api/session", { credentials: "same-origin", cache: "no-store" });
+      if (res.ok) {
+        const info = await res.json();
+        enterAppShell(info);
+        return;
+      }
+    } catch (_) {}
+    enterLoginScreen("");
+  })();
+})();

@@ -1,0 +1,18 @@
+[resource]
+name = "americasm-core-ui"
+version = "0.1.0"
+author = "CTA Core"
+dependencies = []
+
+[scripts]
+client = ["client/nui_bridge.lua"]
+
+[nui]
+page = "ui/index.html"
+files = [
+    "ui/index.html",
+    "ui/style.css",
+    "ui/app.js",
+    "ui/assets/outfit-latin.woff2",
+    "ui/assets/outfit-latin-ext.woff2",
+]

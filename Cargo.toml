@@ -1,22 +1,22 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/larp-mp-proto",
-    "crates/cta-aob",
-    "crates/cta-hook",
-    "crates/cta-client-asi",
-    "crates/cta-resources",
-    "crates/cta-scripting",
-    "crates/cta-script-lua",
-    "crates/cta-vfs",
-    "crates/cta-voice",
-    "crates/cta-nui",
-    "crates/cta-browser",
-    "apps/larp-server",
-    "apps/cta-webpanel",
-    "apps/cta-installer",
-    "apps/cta-diag",
-    "tools/cta-api-docgen",
+    "crates/americasm-proto",
+    "crates/americasm-aob",
+    "crates/americasm-hook",
+    "crates/americasm-client-asi",
+    "crates/americasm-resources",
+    "crates/americasm-scripting",
+    "crates/americasm-script-lua",
+    "crates/americasm-vfs",
+    "crates/americasm-voice",
+    "crates/americasm-nui",
+    "crates/americasm-browser",
+    "apps/americasm-server",
+    "apps/americasm-webpanel",
+    "apps/americasm-installer",
+    "apps/americasm-diag",
+    "tools/americasm-api-docgen",
 ]
 
 [workspace.package]
@@ -28,12 +28,14 @@ publish = false
 
 [workspace.dependencies]
 # Internal crates
-larp-mp-proto = { path = "crates/larp-mp-proto" }
-cta-aob = { path = "crates/cta-aob" }
-cta-hook = { path = "crates/cta-hook" }
-cta-resources = { path = "crates/cta-resources" }
-cta-scripting = { path = "crates/cta-scripting" }
-cta-script-lua = { path = "crates/cta-script-lua" }
+americasm-proto = { path = "crates/americasm-proto" }
+americasm-aob = { path = "crates/americasm-aob" }
+americasm-browser = { path = "crates/americasm-browser" }
+americasm-hook = { path = "crates/americasm-hook" }
+americasm-resources = { path = "crates/americasm-resources" }
+americasm-scripting = { path = "crates/americasm-scripting" }
+americasm-script-lua = { path = "crates/americasm-script-lua" }
+americasm-voice = { path = "crates/americasm-voice" }
 
 # External crates
 anyhow = "1.0.104"

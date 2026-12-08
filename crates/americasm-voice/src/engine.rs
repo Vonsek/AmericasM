@@ -1,0 +1,463 @@
+//! Live 48 kHz Opus + WASAPI 3D positional voice engine (`LiveAudioEngine`).
+//!
+//! Bridges lock-free capture/playback [`SpscPcmRing`] buffers, Push-to-Talk & VAD gating,
+//! real `48 kHz` mono 20 ms [`OpusVoiceCodec`] (with in-band FEC + PLC), per-speaker 60 ms
+//! [`JitterBuffer`]s, and 3D stereo spatial mixing (`Whisper`/`Normal`/`Shout` + radio).
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use americasm_proto::{MAX_VOICE_PAYLOAD_BYTES, PlayerId, VoiceFrame, VoiceRange};
+
+use crate::codec::{
+    CODEC_IMA_ADPCM, CODEC_OPUS, CODEC_PCM16, ImaAdpcmCodec, Pcm16Codec, VOICE_SAMPLE_RATE_HZ,
+    VadGate, VoiceCodec,
+};
+use crate::jitter::{DEFAULT_JITTER_TARGET_FRAMES, JitterBuffer, JitterPlayout};
+use crate::opus::{
+    OPUS_DEFAULT_BITRATE_BPS, OPUS_DEFAULT_COMPLEXITY, OPUS_DEFAULT_EXPECTED_LOSS_PERC,
+    OPUS_FRAME_SAMPLES, OPUS_SAMPLE_RATE_HZ, OpusVoiceCodec,
+};
+use crate::ring::SpscPcmRing;
+use crate::spatial::{
+    ListenerPose, accumulate_stereo_mix_f32, compute_spatial_mix, finalize_stereo_mix_i16,
+};
+use crate::wasapi::{AudioBackendMode, WasapiBackend, resample_mono_i16};
+
+/// Default capture ring buffer size (`8192` mono samples ~ 170 ms at 48 kHz).
+pub const DEFAULT_CAPTURE_RING_SAMPLES: usize = 8192;
+
+/// Default playback ring buffer size (`16384` stereo interleaved samples ~ 170 ms at 48 kHz).
+pub const DEFAULT_PLAYBACK_RING_SAMPLES: usize = 16_384;
+
+/// Idle remote speaker eviction timeout (10 s).
+const SPEAKER_EVICT_AFTER: Duration = Duration::from_secs(10);
+
+/// Maximum simultaneous remote speaker Opus decoders kept in memory (DoS cap).
+pub const MAX_CONCURRENT_SPEAKERS: usize = 32;
+
+/// Configuration for [`LiveAudioEngine`].
+#[derive(Clone, Debug)]
+pub struct LiveAudioConfig {
+    pub backend_mode: AudioBackendMode,
+    pub bitrate_bps: i32,
+    pub use_inband_fec: bool,
+    pub expected_loss_perc: i32,
+    pub vad_threshold_db: f32,
+    pub vad_hangover_frames: u32,
+    pub jitter_target_frames: usize,
+    pub capture_ring_samples: usize,
+    pub playback_ring_samples: usize,
+}
+
+impl Default for LiveAudioConfig {
+    fn default() -> Self {
+        Self {
+            backend_mode: AudioBackendMode::AutoWasapi,
+            bitrate_bps: OPUS_DEFAULT_BITRATE_BPS,
+            use_inband_fec: true,
+            expected_loss_perc: OPUS_DEFAULT_EXPECTED_LOSS_PERC,
+            vad_threshold_db: -42.0,
+            vad_hangover_frames: 8,
+            jitter_target_frames: DEFAULT_JITTER_TARGET_FRAMES,
+            capture_ring_samples: DEFAULT_CAPTURE_RING_SAMPLES,
+            playback_ring_samples: DEFAULT_PLAYBACK_RING_SAMPLES,
+        }
+    }
+}
+
+/// Live audio health & telemetry snapshot.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LiveAudioStatus {
+    pub capture_live: bool,
+    pub playback_live: bool,
+    pub headless: bool,
+    pub ptt_active: bool,
+    pub range: VoiceRange,
+    pub radio_freq: u32,
+    pub active_speakers: usize,
+    pub capture_overruns: u64,
+    pub playback_underruns: u64,
+    pub tx_frames: u64,
+    pub rx_frames: u64,
+    pub fec_recovered_frames: u64,
+    pub plc_concealed_frames: u64,
+}
+
+struct RemoteSpeakerDecoder {
+    jitter: JitterBuffer,
+    opus: OpusVoiceCodec,
+    adpcm: ImaAdpcmCodec,
+    pcm16: Pcm16Codec,
+    last_codec_id: u8,
+    last_heard: Instant,
+    last_range: VoiceRange,
+    last_radio_freq: u32,
+}
+
+impl RemoteSpeakerDecoder {
+    fn new(now: Instant, jitter_target: usize) -> Self {
+        Self {
+            jitter: JitterBuffer::new(jitter_target),
+            opus: OpusVoiceCodec::new_voip(),
+            adpcm: ImaAdpcmCodec::default(),
+            pcm16: Pcm16Codec::default(),
+            last_codec_id: CODEC_OPUS,
+            last_heard: now,
+            last_range: VoiceRange::Normal,
+            last_radio_freq: 0,
+        }
+    }
+}
+
+/// End-to-end live voice engine: WASAPI capture/playback + 48 kHz Opus (FEC/PLC) + 3D spatial mix.
+pub struct LiveAudioEngine {
+    capture_ring: Arc<SpscPcmRing>,
+    playback_ring: Arc<SpscPcmRing>,
+    backend: WasapiBackend,
+    tx_codec: OpusVoiceCodec,
+    vad: VadGate,
+    ptt_active: bool,
+    range: VoiceRange,
+    radio_freq: u32,
+    tx_seq: u32,
+    jitter_target_frames: usize,
+    tx_pcm_scratch: [i16; OPUS_FRAME_SAMPLES],
+    tx_encoded_scratch: Vec<u8>,
+    speakers: HashMap<PlayerId, RemoteSpeakerDecoder>,
+    rx_decode_scratch: Vec<i16>,
+    rx_resampled_scratch: Vec<i16>,
+    mix_accum_f32: Vec<f32>,
+    mix_out_i16: Vec<i16>,
+    tx_frames: u64,
+    rx_frames: u64,
+    fec_recovered_frames: u64,
+    plc_concealed_frames: u64,
+}
+
+impl LiveAudioEngine {
+    /// Creates a new [`LiveAudioEngine`], starting WASAPI capture/playback when configured
+    /// (`AudioBackendMode::AutoWasapi`) and falling back gracefully to headless when no
+    /// audio device is available.
+    pub fn new(config: LiveAudioConfig) -> Self {
+        let capture_ring = Arc::new(SpscPcmRing::new(config.capture_ring_samples));
+        let playback_ring = Arc::new(SpscPcmRing::new(config.playback_ring_samples));
+        let backend = WasapiBackend::start(
+            config.backend_mode,
+            Arc::clone(&capture_ring),
+            Arc::clone(&playback_ring),
+        );
+        let tx_codec = OpusVoiceCodec::with_config(
+            config.bitrate_bps,
+            config.use_inband_fec,
+            config.expected_loss_perc,
+            OPUS_DEFAULT_COMPLEXITY,
+        );
+        let vad = VadGate::new(config.vad_threshold_db, config.vad_hangover_frames);
+
+        Self {
+            capture_ring,
+            playback_ring,
+            backend,
+            tx_codec,
+            vad,
+            ptt_active: false,
+            range: VoiceRange::Normal,
+            radio_freq: 0,
+            tx_seq: 1,
+            jitter_target_frames: config.jitter_target_frames,
+            tx_pcm_scratch: [0i16; OPUS_FRAME_SAMPLES],
+            tx_encoded_scratch: Vec::with_capacity(MAX_VOICE_PAYLOAD_BYTES),
+            speakers: HashMap::new(),
+            rx_decode_scratch: Vec::with_capacity(OPUS_FRAME_SAMPLES),
+            rx_resampled_scratch: Vec::with_capacity(OPUS_FRAME_SAMPLES),
+            mix_accum_f32: vec![0.0f32; OPUS_FRAME_SAMPLES * 2],
+            mix_out_i16: Vec::with_capacity(OPUS_FRAME_SAMPLES * 2),
+            tx_frames: 0,
+            rx_frames: 0,
+            fec_recovered_frames: 0,
+            plc_concealed_frames: 0,
+        }
+    }
+
+    /// Creates a deterministic headless engine (never touches OS audio hardware).
+    pub fn headless() -> Self {
+        Self::new(LiveAudioConfig {
+            backend_mode: AudioBackendMode::Headless,
+            ..LiveAudioConfig::default()
+        })
+    }
+
+    pub fn set_push_to_talk(&mut self, active: bool) {
+        self.ptt_active = active;
+        self.vad.set_push_to_talk(active);
+    }
+
+    pub fn set_range(&mut self, range: VoiceRange) {
+        self.range = range;
+    }
+
+    pub fn set_radio_freq(&mut self, radio_freq: u32) {
+        self.radio_freq = radio_freq;
+    }
+
+    /// Returns a shared handle to the lock-free 48 kHz mono capture ring buffer.
+    pub fn capture_ring(&self) -> &Arc<SpscPcmRing> {
+        &self.capture_ring
+    }
+
+    /// Returns a shared handle to the lock-free 48 kHz stereo interleaved playback ring buffer.
+    pub fn playback_ring(&self) -> &Arc<SpscPcmRing> {
+        &self.playback_ring
+    }
+
+    /// Injects 48 kHz mono PCM16 directly into the capture ring (for tests or external mic feeds).
+    pub fn push_capture_pcm(&self, mono_48k: &[i16]) -> usize {
+        self.capture_ring.push_slice(mono_48k)
+    }
+
+    /// Pops mixed 48 kHz interleaved stereo PCM16 from the playback ring (zero-pads on underrun).
+    pub fn pop_playback_pcm(&self, dst_stereo_48k: &mut [i16]) -> usize {
+        self.playback_ring.pop_or_silence(dst_stereo_48k)
+    }
+
+    /// Consumes one 20 ms (`960`-sample) mono 48 kHz frame from the capture ring, applies PTT/VAD
+    /// gating, and encodes it with Opus (`CODEC_OPUS`, 48 kHz mono) into a [`VoiceFrame`].
+    pub fn poll_tx_frame(&mut self, local_id: PlayerId) -> Option<VoiceFrame> {
+        if !self.capture_ring.pop_exact(&mut self.tx_pcm_scratch) {
+            return None;
+        }
+        if !self.vad.should_transmit(&self.tx_pcm_scratch) {
+            return None;
+        }
+        self.tx_codec
+            .encode_into(&self.tx_pcm_scratch, &mut self.tx_encoded_scratch)
+            .ok()?;
+        if self.tx_encoded_scratch.is_empty()
+            || self.tx_encoded_scratch.len() > MAX_VOICE_PAYLOAD_BYTES
+        {
+            return None;
+        }
+        let seq = self.tx_seq;
+        self.tx_seq = self.tx_seq.wrapping_add(1).max(1);
+        self.tx_frames = self.tx_frames.saturating_add(1);
+        Some(VoiceFrame {
+            speaker_id: local_id,
+            seq,
+            codec_id: CODEC_OPUS,
+            sample_rate: OPUS_SAMPLE_RATE_HZ,
+            channels: 1,
+            range: self.range,
+            radio_freq: self.radio_freq,
+            data: self.tx_encoded_scratch.clone(),
+        })
+    }
+
+    /// Pushes decrypted incoming [`VoiceFrame`]s into per-speaker 60 ms jitter buffers.
+    ///
+    /// Bounds active speaker decoders to [`MAX_CONCURRENT_SPEAKERS`] (`32`), evicting idle or
+    /// least-recently-active speakers first to prevent Opus decoder memory exhaustion.
+    pub fn ingest_rx_frames(&mut self, frames: impl IntoIterator<Item = VoiceFrame>, now: Instant) {
+        for frame in frames {
+            if frame.data.is_empty() || frame.data.len() > MAX_VOICE_PAYLOAD_BYTES {
+                continue;
+            }
+            self.rx_frames = self.rx_frames.saturating_add(1);
+            if !self.speakers.contains_key(&frame.speaker_id)
+                && self.speakers.len() >= MAX_CONCURRENT_SPEAKERS
+            {
+                self.speakers
+                    .retain(|_, st| now.duration_since(st.last_heard) < SPEAKER_EVICT_AFTER);
+                if self.speakers.len() >= MAX_CONCURRENT_SPEAKERS
+                    && let Some((&oldest_pid, _)) =
+                        self.speakers.iter().min_by_key(|(_, st)| st.last_heard)
+                {
+                    self.speakers.remove(&oldest_pid);
+                }
+            }
+            let target = self.jitter_target_frames;
+            let entry = self
+                .speakers
+                .entry(frame.speaker_id)
+                .or_insert_with(|| RemoteSpeakerDecoder::new(now, target));
+            entry.last_heard = now;
+            entry.last_codec_id = frame.codec_id;
+            entry.last_range = frame.range;
+            entry.last_radio_freq = frame.radio_freq;
+            entry.jitter.push(frame);
+        }
+    }
+
+    /// Decodes one 20 ms playout frame across all active speakers (using Opus in-band FEC when
+    /// the subsequent frame is buffered, or Opus PLC on loss), mixes 3D stereo audio, and
+    /// pushes the resulting `960` stereo frames (`1920` samples) into the lock-free playback ring.
+    ///
+    /// Returns `true` if at least one speaker contributed audio to the playback ring.
+    pub fn step_rx_mix(
+        &mut self,
+        listener: ListenerPose,
+        speaker_positions: &HashMap<PlayerId, [f32; 3]>,
+        now: Instant,
+    ) -> bool {
+        self.speakers
+            .retain(|_, st| now.duration_since(st.last_heard) < SPEAKER_EVICT_AFTER);
+        if self.speakers.is_empty() {
+            return false;
+        }
+
+        self.mix_accum_f32.fill(0.0);
+        let mut mixed_any = false;
+        let listener_radio = self.radio_freq;
+
+        for (&pid, st) in &mut self.speakers {
+            let playout = st.jitter.pop_next_frame();
+            let (range, radio_freq, mono_48k): (VoiceRange, u32, &[i16]) = match playout {
+                JitterPlayout::Buffering => continue,
+                JitterPlayout::Frame(ref frame) => {
+                    let decoded_ok = match frame.codec_id {
+                        CODEC_OPUS => st
+                            .opus
+                            .decode_into(&frame.data, &mut self.rx_decode_scratch)
+                            .is_ok(),
+                        CODEC_IMA_ADPCM => st
+                            .adpcm
+                            .decode_into(&frame.data, &mut self.rx_decode_scratch)
+                            .is_ok(),
+                        CODEC_PCM16 => st
+                            .pcm16
+                            .decode_into(&frame.data, &mut self.rx_decode_scratch)
+                            .is_ok(),
+                        _ => false,
+                    };
+                    if !decoded_ok {
+                        continue;
+                    }
+                    let slice = if frame.codec_id == CODEC_OPUS
+                        || self.rx_decode_scratch.len() == OPUS_FRAME_SAMPLES
+                    {
+                        self.rx_decode_scratch.as_slice()
+                    } else {
+                        resample_mono_i16(
+                            &self.rx_decode_scratch,
+                            u32::from(frame.sample_rate.max(VOICE_SAMPLE_RATE_HZ)),
+                            u32::from(OPUS_SAMPLE_RATE_HZ),
+                            &mut self.rx_resampled_scratch,
+                        );
+                        self.rx_resampled_scratch.resize(OPUS_FRAME_SAMPLES, 0);
+                        self.rx_resampled_scratch.as_slice()
+                    };
+                    (frame.range, frame.radio_freq, slice)
+                }
+                JitterPlayout::PacketLossConcealment { missing_seq } => {
+                    if st.last_codec_id == CODEC_OPUS {
+                        let used_fec = if let Some(next_frame) = st.jitter.peek_front()
+                            && next_frame.codec_id == CODEC_OPUS
+                            && next_frame.seq == missing_seq.saturating_add(1)
+                        {
+                            st.opus
+                                .decode_fec_into(&next_frame.data, &mut self.rx_decode_scratch)
+                                .is_ok()
+                        } else {
+                            false
+                        };
+                        if used_fec {
+                            self.fec_recovered_frames = self.fec_recovered_frames.saturating_add(1);
+                        } else {
+                            st.opus.decode_plc_into(&mut self.rx_decode_scratch);
+                            self.plc_concealed_frames = self.plc_concealed_frames.saturating_add(1);
+                        }
+                        (
+                            st.last_range,
+                            st.last_radio_freq,
+                            self.rx_decode_scratch.as_slice(),
+                        )
+                    } else {
+                        st.adpcm.decode_plc_into(&mut self.rx_decode_scratch);
+                        self.plc_concealed_frames = self.plc_concealed_frames.saturating_add(1);
+                        resample_mono_i16(
+                            &self.rx_decode_scratch,
+                            u32::from(VOICE_SAMPLE_RATE_HZ),
+                            u32::from(OPUS_SAMPLE_RATE_HZ),
+                            &mut self.rx_resampled_scratch,
+                        );
+                        self.rx_resampled_scratch.resize(OPUS_FRAME_SAMPLES, 0);
+                        (
+                            st.last_range,
+                            st.last_radio_freq,
+                            self.rx_resampled_scratch.as_slice(),
+                        )
+                    }
+                }
+            };
+
+            let spk_pos = speaker_positions.get(&pid).copied().unwrap_or(listener.pos);
+            let mix = compute_spatial_mix(listener, spk_pos, range, radio_freq, listener_radio);
+            if mix.gain > 0.0 {
+                accumulate_stereo_mix_f32(mono_48k, mix, &mut self.mix_accum_f32);
+                mixed_any = true;
+            }
+        }
+
+        if !mixed_any {
+            return false;
+        }
+        finalize_stereo_mix_i16(&self.mix_accum_f32, &mut self.mix_out_i16);
+        self.playback_ring.push_slice(&self.mix_out_i16);
+        true
+    }
+
+    /// Returns live engine status and ring/codec telemetry counters.
+    pub fn status(&self) -> LiveAudioStatus {
+        LiveAudioStatus {
+            capture_live: self.backend.is_capture_live(),
+            playback_live: self.backend.is_playback_live(),
+            headless: self.backend.is_headless(),
+            ptt_active: self.ptt_active,
+            range: self.range,
+            radio_freq: self.radio_freq,
+            active_speakers: self.speakers.len(),
+            capture_overruns: self.capture_ring.overruns(),
+            playback_underruns: self.playback_ring.underruns(),
+            tx_frames: self.tx_frames,
+            rx_frames: self.rx_frames,
+            fec_recovered_frames: self.fec_recovered_frames,
+            plc_concealed_frames: self.plc_concealed_frames,
+        }
+    }
+
+    /// Resets transient speaker buffers and clears rings cleanly on disconnect.
+    pub fn reset(&mut self) {
+        self.speakers.clear();
+        // Main thread is the consumer of `capture_ring` and producer of `playback_ring`:
+        // signal `playback_ring.request_clear()` so the WASAPI render consumer drains safely.
+        self.capture_ring.clear();
+        self.playback_ring.request_clear();
+        self.tx_codec.reset();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn speaker_map_bounded_to_max_concurrent_speakers() {
+        let mut engine = LiveAudioEngine::headless();
+        let base = Instant::now();
+        for i in 1u16..=120u16 {
+            let frame = VoiceFrame {
+                speaker_id: PlayerId(i),
+                seq: 1,
+                codec_id: CODEC_OPUS,
+                sample_rate: OPUS_SAMPLE_RATE_HZ,
+                channels: 1,
+                range: VoiceRange::Normal,
+                radio_freq: 0,
+                data: vec![0xFC, 0x00, 0x01],
+            };
+            engine.ingest_rx_frames(std::iter::once(frame), base + Duration::from_millis(u64::from(i)));
+        }
+        assert_eq!(engine.status().active_speakers, MAX_CONCURRENT_SPEAKERS);
+    }
+}

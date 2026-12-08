@@ -1,0 +1,10 @@
+[resource]
+name = "americasm-inventory"
+version = "1.0.0"
+author = "CTA Core"
+dependencies = ["americasm-lib"]
+
+[scripts]
+shared = ["shared/config.lua"]
+server = ["server/main.lua"]
+client = ["client/main.lua"]

@@ -1,14 +1,14 @@
 # AmericasM
 
-AmericasM is a clean-room multiplayer framework written in Rust for running dedicated N-player servers, sandboxed Lua 5.4 resources, positional voice, WebView2 NUI overlays, and a host-agnostic `.asi` client (`cta_mp.asi`).
+AmericasM is a clean-room multiplayer framework written in Rust for running dedicated N-player servers, sandboxed Lua 5.4 resources, positional voice, WebView2 NUI overlays, and a host-agnostic `.asi` client (`americasm.asi`).
 
-The repository holds only the multiplayer crates, server binaries, example resources, generic masked AOB signature profile (`cta-signatures.toml`), and modding SDK. It contains no emulator code, game files, hardcoded memory offsets, or proprietary binaries.
+The repository holds only the multiplayer crates, server binaries, example resources, generic masked AOB signature profile (`americasm-signatures.toml`), and modding SDK. It contains no emulator code, game files, hardcoded memory offsets, or proprietary binaries.
 
 ## How it fits together
 
-The client side builds as a standard Windows x64 DLL (`cta_mp.dll`, renamed to `cta_mp.asi`). At attach time it reads a user-supplied TOML signature profile (`CTA_SIGNATURES_PATH` or `cta-signatures.toml` beside the DLL), resolves symbols via `cta-aob`, and installs x64 detours via `cta-hook`. If no signature profile is present, the client logs cleanly and stays unattached without crashing. In singleplayer it stays dormant unless `CTA_MP=1`, `LARP_MP=1`, or a `cta-mp.enabled` marker file is present beside the DLL.
+The client side builds as a standard Windows x64 DLL (`americasm.dll`, renamed to `americasm.asi`). At attach time it reads a user-supplied TOML signature profile (`AMERICASM_SIGNATURES_PATH` / legacy `CTA_SIGNATURES_PATH`, or `americasm-signatures.toml` / legacy `cta-signatures.toml` beside the DLL), resolves symbols via `americasm-aob`, and installs x64 detours via `americasm-hook`. If no signature profile is present, the client logs cleanly and stays unattached without crashing. In singleplayer it stays dormant unless `AMERICASM_MP=1` (or legacy `CTA_MP=1` / `LARP_MP=1`) or an `americasm-mp.enabled` / `cta-mp.enabled` marker file is present beside the DLL.
 
-The server (`larp-server`) runs headless on UDP with `#![forbid(unsafe_code)]`. Capacity profiles set default slot limits and VFS cache budgets while allowing mixed-tier clients on the same server:
+The server (`americasm-server`) runs headless on UDP with `#![forbid(unsafe_code)]`. Capacity profiles set default slot limits and VFS cache budgets while allowing mixed-tier clients on the same server:
 
 | Profile | Default `max_players` | VFS cache budget | Ambient NPCs and police |
 |---|---|---|---|
@@ -21,31 +21,31 @@ The server (`larp-server`) runs headless on UDP with `#![forbid(unsafe_code)]`. 
 
 | Path | Role |
 |---|---|
-| `crates/larp-mp-proto` | LMP2 encrypted UDP wire protocol, 4-lane reliability, WAN impairment simulator, NAT roaming, `cta-sign` CLI |
-| `crates/cta-aob` | Pure-Rust AOB pattern scanner, RIP-relative / `E8` resolver, runtime TOML signature profile loader |
-| `crates/cta-hook` | Windows x64 trampoline allocator (within +/-2 GiB), FFI panic guards, call-site hooks, entry detours |
-| `crates/cta-client-asi` | Standalone `cta_mp.dll` / `cta_mp.asi` client built on `cta-aob`, `cta-hook`, and `larp-mp-proto` |
-| `crates/cta-resources` | `resource.toml` manifest parser, dependency DAG, BLAKE3 file index, hot-reload diffs |
-| `crates/cta-scripting` | Language-agnostic `ScriptRuntime` / `ScriptHostApi` traits, State Bags, ConVars, SQLite Lua DB traits, 42-binding API metadata |
-| `crates/cta-script-lua` | Sandboxed Lua 5.4 runtime (vendored `mlua`) with memory caps, `LUA_MASKCOUNT` watchdog, `CreateThread`/`Wait`/`SetTimeout` scheduler, and parameterized DB API |
-| `crates/cta-vfs` | Overlay mount table, BLAKE3 LRU asset cache, shader/binary extension blocklist |
-| `crates/cta-voice` | Positional 3D voice engine, 48 kHz Opus (FEC/PLC), Windows WASAPI capture/playback, lock-free rings, VAD |
-| `crates/cta-nui` | WebView2 transparent overlay manager with `https://cta-nui.local/` virtual host and strict CSP |
-| `crates/cta-browser` | Server browser client (masterlist HTTP/JSON, LAN UDP discovery, direct connect, favorites) |
-| `apps/larp-server` | Dedicated multiplayer server, SQLite WAL v3 store (whitelist, economy, inventory, vehicles), RTT lag-comp, AC Lua hooks, SSRF-safe webhooks, RCON, Admin REST API |
-| `apps/cta-webpanel` | Browser web admin panel with World & Presets (RP Starter, Freeroam, Blank Sandbox), Public/Whitelisted access control, and 16 add-on toggles |
-| `apps/cta-installer` | Signed client installer and auto-updater (`AmericasM-Setup.exe`) verifying Ed25519 + BLAKE3 sidecars |
-| `apps/cta-diag` | Diagnostics CLI (`cta-diag.exe`) with bounded JSONL flight recorder, secret-redacting support-bundle collector, and health analyzer |
-| `tools/cta-api-docgen` | Generates `docs/CTA_LUA_API.md` and `sdk/cta_natives.lua` from Rust binding metadata |
+| `crates/americasm-proto` | LMP2 encrypted UDP wire protocol, 4-lane reliability, WAN impairment simulator, NAT roaming, `americasm-sign` CLI |
+| `crates/americasm-aob` | Pure-Rust AOB pattern scanner, RIP-relative / `E8` resolver, runtime TOML signature profile loader |
+| `crates/americasm-hook` | Windows x64 trampoline allocator (within +/-2 GiB), FFI panic guards, call-site hooks, entry detours |
+| `crates/americasm-client-asi` | Standalone `americasm.dll` / `americasm.asi` client built on `americasm-aob`, `americasm-hook`, and `americasm-proto` |
+| `crates/americasm-resources` | `resource.toml` manifest parser, dependency DAG, BLAKE3 file index, hot-reload diffs |
+| `crates/americasm-scripting` | Language-agnostic `ScriptRuntime` / `ScriptHostApi` traits, State Bags, ConVars, SQLite Lua DB traits, 42-binding API metadata |
+| `crates/americasm-script-lua` | Sandboxed Lua 5.4 runtime (vendored `mlua`) with memory caps, `LUA_MASKCOUNT` watchdog, `CreateThread`/`Wait`/`SetTimeout` scheduler, and parameterized DB API |
+| `crates/americasm-vfs` | Overlay mount table, BLAKE3 LRU asset cache, shader/binary extension blocklist |
+| `crates/americasm-voice` | Positional 3D voice engine, 48 kHz Opus (FEC/PLC), Windows WASAPI capture/playback, lock-free rings, VAD |
+| `crates/americasm-nui` | WebView2 transparent overlay manager with `https://americasm-nui.local/` virtual host and strict CSP |
+| `crates/americasm-browser` | Server browser client (masterlist HTTP/JSON, LAN UDP discovery, direct connect, favorites) |
+| `apps/americasm-server` | Dedicated multiplayer server, SQLite WAL v3 store (whitelist, economy, inventory, vehicles), RTT lag-comp, AC Lua hooks, SSRF-safe webhooks, RCON, Admin REST API |
+| `apps/americasm-webpanel` | Browser web admin panel with World & Presets (RP Starter, Freeroam, Blank Sandbox), Public/Whitelisted access control, and 16 add-on toggles |
+| `apps/americasm-installer` | Signed client installer and auto-updater (`AmericasM-Setup.exe`) verifying Ed25519 + BLAKE3 sidecars |
+| `apps/americasm-diag` | Diagnostics CLI (`americasm-diag.exe`) with bounded JSONL flight recorder, secret-redacting support-bundle collector, and health analyzer |
+| `tools/americasm-api-docgen` | Generates `docs/CTA_LUA_API.md` and `sdk/cta_natives.lua` from Rust binding metadata |
 
-Modular Lua resources live in `resources/` (19 total: `cta-admin`, `cta-admin-menu`, `cta-character-creator`, `cta-chat`, `cta-core-ui`, `cta-death-respawn`, `cta-economy`, `cta-freeroam-template`, `cta-garage`, `cta-inventory`, `cta-jobs-starter`, `cta-lib`, `cta-permissions`, `cta-queue`, `cta-resmon`, `cta-shops`, `cta-spawnmanager`, `cta-vehicles`, `cta-voice-ui`). Linux container definitions live in `docker/`. LuaLS editor stubs live in `sdk/cta_natives.lua`.
+Modular Lua resources live in `resources/` (19 total: `americasm-admin`, `americasm-admin-menu`, `americasm-character-creator`, `americasm-chat`, `americasm-core-ui`, `americasm-death-respawn`, `americasm-economy`, `americasm-freeroam-template`, `americasm-garage`, `americasm-inventory`, `americasm-jobs-starter`, `americasm-lib`, `americasm-permissions`, `americasm-queue`, `americasm-resmon`, `americasm-shops`, `americasm-spawnmanager`, `americasm-vehicles`, `americasm-voice-ui`). Linux container definitions live in `docker/`. LuaLS editor stubs live in `sdk/cta_natives.lua`.
 
 ## Quickstart
 
-Requires Rust 1.88 or newer (Rust 2024 edition). Building `cta_mp.dll` and the Windows hook layer targets `x86_64-pc-windows-msvc`.
+Requires Rust 1.88 or newer (Rust 2024 edition). Building `americasm.dll` and the Windows hook layer targets `x86_64-pc-windows-msvc`.
 
 ```powershell
-# Build all binaries and cta_mp.dll
+# Build all binaries and americasm.dll
 cargo build --release --workspace
 
 # Run tests across all 16 workspace members
@@ -55,7 +55,7 @@ cargo test --workspace
 Start a dedicated server with RCON, the Admin REST API, and BLAKE3 resource HTTP enabled:
 
 ```powershell
-.\target\release\larp-server.exe `
+.\target\release\americasm-server.exe `
   --profile high `
   --bind 0.0.0.0:30120 `
   --name "Harbor City Freeroam" `
@@ -68,12 +68,12 @@ Optional web admin panel:
 
 ```powershell
 # Web admin panel (default UI on http://127.0.0.1:30125/)
-.\target\release\cta-webpanel.exe `
+.\target\release\americasm-webpanel.exe `
   --api-url http://127.0.0.1:30123 `
   --api-token "CHANGE_ME_LONG_TOKEN"
 ```
 
-To load the client into a compatible host runtime, copy `target\release\cta_mp.dll` to `<host>\mods\cta_mp.asi`, supply your own `cta-signatures.toml` beside it (or point `CTA_SIGNATURES_PATH` at it), and place an empty `cta-mp.enabled` file beside the DLL (or set `CTA_MP=1`).
+To load the client into a compatible host runtime, copy `target\release\americasm.dll` to `<host>\mods\americasm.asi`, place `americasm-signatures.toml` beside it (or point `AMERICASM_SIGNATURES_PATH` at it; legacy `cta-signatures.toml` and `CTA_SIGNATURES_PATH` are also accepted), and place an empty `americasm-mp.enabled` (or `cta-mp.enabled`) file beside the DLL or set `AMERICASM_MP=1`.
 
 ## Writing a Lua 5.4 resource
 
@@ -81,7 +81,7 @@ Each resource sits in `resources/<name>/` with a `resource.toml` manifest:
 
 ```toml
 [resource]
-name = "cta-freeroam-template"
+name = "americasm-freeroam-template"
 version = "0.1.0"
 author = "CTA Community"
 dependencies = []
@@ -117,16 +117,16 @@ All UDP traffic uses LMP2 with no plaintext fallback. A 118-byte `ClientHello` g
 
 Character records persist in `characters.json` keyed by `cta:` ID. First name, last name, and base `ped_model` lock permanently after creation. Client State Bag writes are restricted to an explicit allowlist (`player:anim`, `player:voice_mode`, `player:custom:*`), so `character:*`, `admin:*`, and `economy:*` keys are server-only. Later clothing or hair/beard changes require a server-verified player position inside a registered `ShopZone`.
 
-When `disable_sp_economy` is enabled, balances and owned weapons persist in `economy.json` (or SQLite WAL when `db_path` is configured), and `WeaponFire` rejects unowned weapons. Bans persist in `bans.json`, and every admin command writes a JSONL line to `admin_audit.jsonl`. RCON uses BLAKE3 challenge-response auth, the Admin REST API verifies bearer tokens in constant time over non-blocking sockets, and `cta-webpanel` enforces `Host`/`Origin` DNS-rebinding guards, strict `default-src 'self'` CSP, and brute-force throttling.
+When `disable_sp_economy` is enabled, balances and owned weapons persist in `economy.json` (or SQLite WAL when `db_path` is configured), and `WeaponFire` rejects unowned weapons. Bans persist in `bans.json`, and every admin command writes a JSONL line to `admin_audit.jsonl`. RCON uses BLAKE3 challenge-response auth, the Admin REST API verifies bearer tokens in constant time over non-blocking sockets, and `americasm-webpanel` enforces `Host`/`Origin` DNS-rebinding guards, strict `default-src 'self'` CSP, and brute-force throttling.
 
 UDP sessions bind a 64-bit `session_id` into ChaCha20-Poly1305 AAD so authenticated clients can survive NAT IP/port rebinding without disconnecting. Reliable messaging runs across four independent ordered lanes (`Events`, `StateBags`, `VoiceControl`, `Resources`) to prevent head-of-line blocking, and per-client acked-baseline snapshots enforce a configurable egress bandwidth cap.
 
-Streamed custom assets (`cta-vfs`) are verified by BLAKE3 hash and stored under `data-mp/resource-cache/`. Shader and binary extensions (`.fxc`, `.cso`, `.dxil`, `.hlsl`, `.pso`, `.spv`, `.dll`, `.exe`) are rejected so host PSO caches stay unmodified.
+Streamed custom assets (`americasm-vfs`) are verified by BLAKE3 hash and stored under `data-mp/resource-cache/`. Shader and binary extensions (`.fxc`, `.cso`, `.dxil`, `.hlsl`, `.pso`, `.spv`, `.dll`, `.exe`) are rejected so host PSO caches stay unmodified.
 
 ## Documentation
 
 - [Host Integration Guide](docs/HOST_INTEGRATION.md)
-- [Runtime AOB Signature Profile](cta-signatures.toml)
+- [Runtime AOB Signature Profile](americasm-signatures.toml)
 - [Server Admin Guide](docs/SERVER_ADMIN_GUIDE.md)
 - [Modding and Scripting SDK](docs/MODDING_SDK.md)
 - [Lua 5.4 API Reference](docs/CTA_LUA_API.md)

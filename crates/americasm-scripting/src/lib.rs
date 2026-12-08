@@ -1,0 +1,453 @@
+//! Language-agnostic scripting runtime traits (`ScriptRuntime`, `ScriptHostApi`),
+//! bounded `ScriptValue` wire codec, coalesced State Bag queue, and canonical API
+//! metadata consumed by `tools/americasm-api-docgen`.
+//!
+//! Contains **zero** unsafe code.
+
+#![forbid(unsafe_code)]
+
+pub mod convar;
+pub mod db;
+pub mod docs;
+pub mod host;
+pub mod value;
+
+use std::sync::Arc;
+
+use americasm_resources::ResourceBundle;
+use americasm_proto::{BagTarget, BagValue, EventTarget, NetEntityId, PlayerId, ShopZone};
+use thiserror::Error;
+
+pub use convar::{
+    ConvarEntry, ConvarStore, MAX_CONVAR_KEY_LEN, MAX_CONVAR_VAL_LEN, MAX_CONVARS,
+    validate_convar_key, validate_convar_value,
+};
+
+pub use db::{
+    DbBridge, DbRow, DbValue, MAX_DB_CELL_BYTES, MAX_DB_PARAMS, MAX_DB_QUERY_ROWS, MAX_DB_SQL_LEN,
+    resource_db_table_prefix, validate_resource_sql,
+};
+pub use docs::{ApiDocEntry, ApiParamDoc, BUILTIN_API_DOCS};
+pub use host::{
+    CoalescedBagQueue, DeferralAction, DeferralKind, InMemoryHostApi, LocalPlayerSnapshot,
+    MAX_BLIPS_PER_RESOURCE, MAX_HUD_TEXT_BYTES, OutboundEvent, RoutingBucketOp, ScriptBlip,
+    ScriptCommand, ScriptHudNotice, ScriptKeyMapping,
+};
+pub use value::{
+    BAG_STRUCTURED_MAGIC, MAX_EVENT_ARGS, MAX_EVENT_PAYLOAD_BYTES, MAX_VALUE_DEPTH, ScriptValue,
+    decode_script_args, decode_script_value, encode_script_args, encode_script_value,
+    validate_script_args,
+};
+
+/// Execution side of a script runtime (Server vs Client).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum ScriptSide {
+    Server,
+    Client,
+}
+
+/// Event dispatched across local resources or between client and server.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScriptEvent {
+    pub name: String,
+    pub source: Option<PlayerId>,
+    pub args: Vec<ScriptValue>,
+}
+
+/// Rolling per-resource execution & sandbox telemetry (per `performance design guidelines` §3.3).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ResourceMetrics {
+    pub last_tick_us: u64,
+    pub tick_ema_us: f64,
+    pub tick_p99_us: u64,
+    pub warnings: u64,
+    pub throttled_ticks: u64,
+    pub memory_bytes: usize,
+}
+
+/// Host-supplied SSRF-safe outbound HTTP bridge invoked by server-side `PerformHttpRequest`.
+pub trait HttpBridge: Send + Sync {
+    fn perform_request(
+        &self,
+        resource: &str,
+        url: &str,
+        method: &str,
+        body: &str,
+        headers: &[(String, String)],
+    ) -> Result<String, String>;
+}
+
+/// Host-supplied server-authoritative economy bridge invoked by Lua `GetPlayerMoney` /
+/// `SetPlayerMoney` / `AddPlayerMoney` / `RemovePlayerMoney` / `TransferPlayerMoney`.
+pub trait EconomyBridge: Send + Sync {
+    fn get_money(&self, player_id: PlayerId, account: &str) -> Result<i64, String>;
+    fn set_money(&self, player_id: PlayerId, account: &str, amount: i64) -> Result<i64, String>;
+    fn add_money(&self, player_id: PlayerId, account: &str, delta: i64) -> Result<i64, String>;
+    fn remove_money(&self, player_id: PlayerId, account: &str, delta: i64) -> Result<i64, String>;
+    fn transfer_money(
+        &self,
+        from: PlayerId,
+        to: PlayerId,
+        account: &str,
+        amount: i64,
+    ) -> Result<(i64, i64), String>;
+}
+
+/// Validates a canonical economy account name (`^[a-z0-9_]{1,24}$`, e.g. `"cash"`, `"bank"`, `"crypto"`).
+pub fn validate_economy_account_name(account: &str) -> Result<String, String> {
+    let trimmed = account.trim();
+    if trimmed.is_empty() || trimmed.len() > 24 {
+        return Err("economy account name must be 1..=24 characters".to_owned());
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    {
+        return Err(format!(
+            "invalid economy account '{trimmed}': must match ^[a-z0-9_]{{1,24}}$"
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Errors produced by script loading, execution, sandbox limits, or payload bounds.
+#[derive(Debug, Error)]
+pub enum ScriptError {
+    #[error("resource error: {0}")]
+    Resource(#[from] americasm_resources::ResourceError),
+    #[error("resource '{0}' is not loaded")]
+    ResourceNotLoaded(String),
+    #[error("export '{resource}:{export}' not found")]
+    ExportNotFound { resource: String, export: String },
+    #[error("payload exceeds maximum size of {max} bytes (got {got})")]
+    PayloadTooLarge { got: usize, max: usize },
+    #[error("script value nesting depth exceeds {0}")]
+    MaxDepthExceeded(usize),
+    #[error("invalid encoded script payload: {0}")]
+    InvalidPayload(String),
+    #[error("sandbox violation: {0}")]
+    SandboxViolation(String),
+    #[error("permission denied: {0}")]
+    PermissionDenied(String),
+    #[error("script watchdog aborted runaway execution in '{resource}' ({elapsed_us} us > {budget_us} us)")]
+    WatchdogTimeout {
+        resource: String,
+        elapsed_us: u64,
+        budget_us: u64,
+    },
+    #[error("script runtime error in '{resource}': {message}")]
+    Runtime { resource: String, message: String },
+}
+
+/// Host capability surface exposed to every language runtime (`lua`, future `js`/`wasm`).
+pub trait ScriptHostApi: Send + Sync {
+    /// Queues a server-bound net event (used by client scripts or loopback tests).
+    fn trigger_server_event(
+        &self,
+        resource: &str,
+        name: &str,
+        args: Vec<ScriptValue>,
+    ) -> Result<(), ScriptError>;
+
+    /// Queues a client-bound net event (`Broadcast` or targeted `Player(id)`).
+    fn trigger_client_event(
+        &self,
+        resource: &str,
+        name: &str,
+        target: EventTarget,
+        args: Vec<ScriptValue>,
+    ) -> Result<(), ScriptError>;
+
+    /// Queues a local event dispatched to handlers across loaded resources.
+    fn trigger_local_event(
+        &self,
+        resource: &str,
+        name: &str,
+        args: Vec<ScriptValue>,
+    ) -> Result<(), ScriptError>;
+
+    /// Registers a chat/console command owned by `resource`.
+    fn register_command(
+        &self,
+        resource: &str,
+        name: &str,
+        restricted: bool,
+    ) -> Result<(), ScriptError>;
+
+    /// Registers a resource-based key mapping (`RegisterKeyMapping`).
+    fn register_key_mapping(
+        &self,
+        resource: &str,
+        command: &str,
+        description: &str,
+        mapper: &str,
+        key: &str,
+    ) -> Result<(), ScriptError>;
+
+    /// Reads a State Bag value (`Global`, `Player(id)`, or `Entity(net_id)`).
+    fn get_state_bag(&self, target: BagTarget, key: &str) -> Option<BagValue>;
+
+    /// Writes a State Bag value (coalesced per tick with byte-equality deduplication!).
+    fn set_state_bag(
+        &self,
+        resource: &str,
+        target: BagTarget,
+        key: &str,
+        value: BagValue,
+        replicated: bool,
+    ) -> Result<(), ScriptError>;
+
+    /// Returns the number of currently active players.
+    fn player_count(&self) -> usize;
+
+    /// Returns a player's latest authoritative `[x, y, z]` world coordinates, if known.
+    fn player_pos(&self, player_id: PlayerId) -> Option<[f32; 3]>;
+
+    /// Returns the local client player's latest telemetry snapshot (client-side runtime).
+    fn local_player_snapshot(&self) -> Option<LocalPlayerSnapshot> {
+        None
+    }
+
+    /// Returns a player's heading in radians, if known.
+    fn player_heading(&self, _player_id: PlayerId) -> Option<f32> {
+        None
+    }
+
+    /// Returns a player's current health (`0.0..=200.0`), if known.
+    fn player_health(&self, _player_id: PlayerId) -> Option<f32> {
+        None
+    }
+
+    /// Returns whether a player is currently seated in a vehicle.
+    fn is_player_in_vehicle(&self, _player_id: PlayerId) -> bool {
+        false
+    }
+
+    /// Returns the RP shop zone the local player is currently standing inside, if any.
+    fn current_shop_zone(&self) -> Option<ShopZone> {
+        self.local_player_snapshot()
+            .and_then(|s| s.current_shop_zone)
+    }
+
+    /// Creates a resource-owned coordinate blip (capped at [`MAX_BLIPS_PER_RESOURCE`]) and
+    /// returns its numeric blip handle (`> 0`), or `0` if unavailable / cap reached.
+    fn add_blip_for_coord(
+        &self,
+        _resource: &str,
+        _pos: [f32; 3],
+        _label: &str,
+    ) -> Result<u32, ScriptError> {
+        Ok(0)
+    }
+
+    /// Creates a resource-owned coordinate blip using an explicit pre-assigned handle ID so
+    /// runtime-issued blip IDs stay 1:1 synchronized with host storage.
+    fn add_blip_for_coord_with_id(
+        &self,
+        resource: &str,
+        _blip_id: u32,
+        pos: [f32; 3],
+        label: &str,
+    ) -> Result<u32, ScriptError> {
+        self.add_blip_for_coord(resource, pos, label)
+    }
+
+    /// Returns a monotonic lower-bound hint for the next unused blip ID on this host.
+    fn next_blip_id_hint(&self) -> u32 {
+        1
+    }
+
+    /// Removes a resource-owned blip by ID. Returns `true` if removed.
+    fn remove_blip(&self, _resource: &str, _blip_id: u32) -> bool {
+        false
+    }
+
+    /// Queues a bounded client HUD toast notification (`<= MAX_HUD_TEXT_BYTES`).
+    fn show_notification(&self, _resource: &str, _text: &str) -> Result<(), ScriptError> {
+        Ok(())
+    }
+
+    /// Queues a bounded client HUD help prompt (`<= MAX_HUD_TEXT_BYTES`).
+    fn show_help_text(&self, _resource: &str, _text: &str) -> Result<(), ScriptError> {
+        Ok(())
+    }
+
+    /// Returns a player's current resource-based routing bucket (dimension ID, default `0`).
+    fn get_player_routing_bucket(&self, _player_id: PlayerId) -> u32 {
+        0
+    }
+
+    /// Moves a player into routing bucket `bucket` (server-side instanced dimension).
+    fn set_player_routing_bucket(
+        &self,
+        _resource: &str,
+        _player_id: PlayerId,
+        _bucket: u32,
+    ) -> Result<(), ScriptError> {
+        Ok(())
+    }
+
+    /// Moves a networked entity (`NetEntityId`) into routing bucket `bucket`.
+    fn set_entity_routing_bucket(
+        &self,
+        _resource: &str,
+        _net_id: NetEntityId,
+        _bucket: u32,
+    ) -> Result<(), ScriptError> {
+        Ok(())
+    }
+
+    /// Returns all server-registered RP shop zones (`Clothing` / `Barber`).
+    fn shop_zones(&self) -> Vec<ShopZone>;
+
+    /// Optional monotonic generation counter bumped whenever [`Self::shop_zones`] changes.
+    /// Returning `Some(ver)` allows runtimes to skip cloning shop zones on unchanged ticks.
+    fn shop_zones_version(&self) -> Option<u64> {
+        None
+    }
+
+    /// Optional host-supplied SQLite bridge exposed to server-side Lua `DbQuery` / `DbExecute`.
+    fn db_bridge(&self) -> Option<Arc<dyn DbBridge>> {
+        None
+    }
+
+    /// Optional host-supplied SSRF-safe HTTP bridge exposed to server-side `PerformHttpRequest`.
+    fn http_bridge(&self) -> Option<Arc<dyn HttpBridge>> {
+        None
+    }
+
+    /// Optional host-supplied server-authoritative economy bridge exposed to Lua economy natives.
+    fn economy_bridge(&self) -> Option<Arc<dyn EconomyBridge>> {
+        None
+    }
+
+    /// Enqueues a `playerConnecting` deferral lifecycle action (`defer`/`update`/`done`).
+    fn push_deferral_action(&self, _action: DeferralAction) {}
+
+    /// Returns a complete `(target, key, value, replicated)` snapshot when the host has been
+    /// synchronized from a canonical [`americasm_proto::StateBagStore`], allowing runtimes to prune
+    /// deleted keys while preserving server-private (`replicated == false`) entries.
+    fn synced_state_bags_snapshot(&self) -> Option<Vec<(BagTarget, String, BagValue, bool)>> {
+        None
+    }
+
+    /// Returns a player's verified cryptographic Ed25519 identity (`cta:<32-hex>`), if connected.
+    fn player_identifier(&self, _player_id: PlayerId) -> Option<String> {
+        None
+    }
+
+    /// Returns a snapshot of connected `(PlayerId, cta_id)` mappings for synchronous server Lua reads.
+    fn player_identifiers_snapshot(&self) -> Vec<(PlayerId, String)> {
+        Vec::new()
+    }
+
+    /// Reads a ConVar value by name (`GetConvar` / `GetConvarInt`).
+    fn get_convar(&self, _name: &str) -> Option<String> {
+        None
+    }
+
+    /// Sets a server-side ConVar (`SetConvar` / `SetConvarReplicated`).
+    fn set_convar(
+        &self,
+        _resource: &str,
+        _name: &str,
+        _value: &str,
+        _replicated: bool,
+    ) -> Result<(), ScriptError> {
+        Ok(())
+    }
+
+    /// Returns a snapshot of `(name, value, replicated)` ConVars visible to this runtime.
+    fn convars_snapshot(&self) -> Vec<(String, String, bool)> {
+        Vec::new()
+    }
+
+    /// Executes a parameterized read-only SQLite query (`SELECT`) inside `resource`'s table namespace.
+    fn db_query(
+        &self,
+        resource: &str,
+        sql: &str,
+        params: &[DbValue],
+    ) -> Result<Vec<DbRow>, ScriptError> {
+        let Some(bridge) = self.db_bridge() else {
+            return Err(ScriptError::SandboxViolation(
+                "database bridge is not available on this host".to_owned(),
+            ));
+        };
+        validate_resource_sql(resource, sql, params.len(), true)
+            .map_err(ScriptError::SandboxViolation)?;
+        bridge
+            .query(resource, sql, params)
+            .map_err(|message| ScriptError::Runtime {
+                resource: resource.to_owned(),
+                message,
+            })
+    }
+
+    /// Executes a parameterized SQLite statement (`CREATE TABLE`/`INSERT`/`UPDATE`/`DELETE`/`DROP TABLE`)
+    /// inside `resource`'s table namespace, returning affected row count.
+    fn db_execute(
+        &self,
+        resource: &str,
+        sql: &str,
+        params: &[DbValue],
+    ) -> Result<u64, ScriptError> {
+        let Some(bridge) = self.db_bridge() else {
+            return Err(ScriptError::SandboxViolation(
+                "database bridge is not available on this host".to_owned(),
+            ));
+        };
+        validate_resource_sql(resource, sql, params.len(), false)
+            .map_err(ScriptError::SandboxViolation)?;
+        bridge
+            .execute(resource, sql, params)
+            .map_err(|message| ScriptError::Runtime {
+                resource: resource.to_owned(),
+                message,
+            })
+    }
+
+    /// Emits a structured log message attributed to `resource`.
+    fn log(&self, resource: &str, message: &str);
+}
+
+/// Language-agnostic script engine interface (implemented by `americasm-script-lua`,
+/// ready for future JS / C# / WASM runtimes).
+pub trait ScriptRuntime: Send {
+    fn language(&self) -> &'static str;
+
+    fn load_resource(
+        &mut self,
+        res: &ResourceBundle,
+        host: &dyn ScriptHostApi,
+    ) -> Result<(), ScriptError>;
+
+    fn unload_resource(&mut self, name: &str) -> Result<(), ScriptError>;
+
+    fn dispatch_event(
+        &mut self,
+        ev: &ScriptEvent,
+        host: &dyn ScriptHostApi,
+    ) -> Result<(), ScriptError>;
+
+    /// Dispatches `ev` and returns `true` if any handler invoked `CancelEvent()`.
+    fn dispatch_event_cancellable(
+        &mut self,
+        ev: &ScriptEvent,
+        host: &dyn ScriptHostApi,
+    ) -> Result<bool, ScriptError> {
+        self.dispatch_event(ev, host).map(|()| false)
+    }
+
+    fn call_export(
+        &mut self,
+        resource: &str,
+        export: &str,
+        args: Vec<ScriptValue>,
+        host: &dyn ScriptHostApi,
+    ) -> Result<ScriptValue, ScriptError>;
+
+    fn tick(&mut self, dt_ms: u32, host: &dyn ScriptHostApi) -> Result<(), ScriptError>;
+
+    fn metrics(&self, resource: &str) -> Option<ResourceMetrics>;
+}

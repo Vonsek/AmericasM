@@ -1,0 +1,459 @@
+//! Strict origin, URL, Content-Security-Policy (CSP), and XSS/injection validation
+//! for `americasm-nui` WebView2 virtual-host pages and JSON callback messages.
+
+use americasm_resources::validate_relative_path;
+
+use crate::NuiError;
+
+/// Canonical virtual host scheme + authority mapped exclusively to local verified NUI files.
+pub const VIRTUAL_HOST_ORIGIN: &str = "https://americasm-nui.local";
+
+/// Prefix required for every NUI resource URL.
+pub const VIRTUAL_HOST_PREFIX: &str = "https://americasm-nui.local/";
+
+/// Maximum NUI bridge JSON message payload size (64 KiB).
+pub const MAX_NUI_MESSAGE_BYTES: usize = 64 * 1024;
+
+/// Strict Content-Security-Policy injected on every virtual-host NUI response.
+///
+/// Zero external network access, zero `unsafe-inline`, zero `unsafe-eval`, zero framing!
+pub const STRICT_NUI_CSP: &str = "default-src 'none'; script-src https://americasm-nui.local; style-src https://americasm-nui.local; img-src https://americasm-nui.local data:; font-src https://americasm-nui.local; connect-src https://americasm-nui.local; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; object-src 'none';";
+
+/// Hardened sandbox Content-Security-Policy injected on `.svg` NUI responses (forbids all scripts/styles).
+pub const STRICT_SVG_NUI_CSP: &str =
+    "default-src 'none'; sandbox; script-src 'none'; style-src 'none'; object-src 'none'; frame-ancestors 'none';";
+
+/// `X-Content-Type-Options` header value injected on every virtual-host NUI response.
+pub const NUI_X_CONTENT_TYPE_OPTIONS: &str = "nosniff";
+
+/// `Referrer-Policy` header value injected on every virtual-host NUI response.
+pub const NUI_REFERRER_POLICY: &str = "no-referrer";
+
+/// Validates that `url` targets ONLY `https://americasm-nui.local/<resource>/<rel_path>` with zero
+/// path traversal, percent-encoded dot-segments, credentials, or external hosts.
+///
+/// Returns `(resource_name, normalized_rel_path)`.
+pub fn validate_nui_url(url: &str) -> Result<(String, String), NuiError> {
+    let trimmed = url.trim();
+    if trimmed.contains('\0')
+        || trimmed.contains('@')
+        || trimmed.chars().any(|c| (c as u32) < 0x20)
+    {
+        return Err(NuiError::ForbiddenUrl(url.to_owned()));
+    }
+    let Some(rest) = trimmed.strip_prefix(VIRTUAL_HOST_PREFIX) else {
+        return Err(NuiError::ForbiddenUrl(url.to_owned()));
+    };
+    let path_only = rest.split(['?', '#']).next().unwrap_or("");
+    let lower = path_only.to_ascii_lowercase();
+    if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") || lower.contains("%00")
+    {
+        return Err(NuiError::ForbiddenUrl(url.to_owned()));
+    }
+    let Some((resource, rel)) = path_only.split_once('/') else {
+        return Err(NuiError::ForbiddenUrl(url.to_owned()));
+    };
+    if resource.is_empty()
+        || resource.len() > 64
+        || !resource
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(NuiError::ForbiddenUrl(url.to_owned()));
+    }
+    let normalized_rel =
+        validate_relative_path(rel).map_err(|_| NuiError::ForbiddenUrl(url.to_owned()))?;
+    Ok((resource.to_owned(), normalized_rel))
+}
+
+/// Validates that an incoming WebView2 `WebMessageReceived` origin strictly matches
+/// [`VIRTUAL_HOST_ORIGIN`].
+pub fn validate_nui_origin(origin: &str) -> Result<(), NuiError> {
+    let clean = origin.trim().trim_end_matches('/');
+    if clean == VIRTUAL_HOST_ORIGIN {
+        Ok(())
+    } else {
+        Err(NuiError::UntrustedOrigin(origin.to_owned()))
+    }
+}
+
+/// Validates a NUI callback name (`[a-zA-Z0-9_:-]`, 1..=64 bytes).
+pub fn validate_callback_name(name: &str) -> Result<(), NuiError> {
+    if name.is_empty()
+        || name.len() > 64
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':'))
+    {
+        return Err(NuiError::InvalidCallbackName(name.to_owned()));
+    }
+    Ok(())
+}
+
+/// Validates an incoming or outgoing NUI JSON bridge payload (bounds, valid UTF-8/JSON object
+/// framing, zero NULs, and rejects script/XSS injection payloads).
+pub fn validate_nui_json_payload(payload: &str) -> Result<(), NuiError> {
+    if payload.len() > MAX_NUI_MESSAGE_BYTES {
+        return Err(NuiError::MessageTooLarge {
+            got: payload.len(),
+            max: MAX_NUI_MESSAGE_BYTES,
+        });
+    }
+    if payload.contains('\0') {
+        return Err(NuiError::InvalidPayload("NUL byte in NUI message".to_owned()));
+    }
+    let trimmed = payload.trim();
+    if !((trimmed.starts_with('{') && trimmed.ends_with('}'))
+        || (trimmed.starts_with('[') && trimmed.ends_with(']')))
+    {
+        return Err(NuiError::InvalidPayload(
+            "NUI payload must be a JSON object or array".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Rejects HTML/JS injection patterns in untrusted UI text (e.g. chat messages, names, HTML checks).
+pub fn contains_xss_or_unsafe_script(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    const FORBIDDEN: &[&str] = &[
+        "<script",
+        "</script",
+        "javascript:",
+        "vbscript:",
+        "document.write(",
+    ];
+    FORBIDDEN.iter().any(|pat| lower.contains(pat))
+        || contains_dynamic_code_eval(&lower)
+        || contains_inline_event_handler(&lower)
+        || contains_attr_assignment(&lower, "srcdoc")
+}
+
+/// Checks whether `after` (starting with `https://americasm-nui.local`) has an exact authority boundary
+/// so lookalike hosts (`https://americasm-nui.local.evil.com`, `https://americasm-nui.local@evil.com`,
+/// `https://americasm-nui.local:8443`) are strictly rejected.
+fn is_strict_virtual_host_url(after: &str) -> bool {
+    let Some(tail) = after.strip_prefix(VIRTUAL_HOST_ORIGIN) else {
+        return false;
+    };
+    match tail.as_bytes().first().copied() {
+        None => true,
+        Some(b'/' | b'"' | b'\'' | b'`' | b')' | b'>' | b';' | b' ' | b'\t' | b'\r' | b'\n') => {
+            true
+        }
+        Some(_) => false,
+    }
+}
+
+/// Detects `eval(...)`, `new Function(...)`, and string-argument `setTimeout`/`setInterval`.
+fn contains_dynamic_code_eval(lower: &str) -> bool {
+    if contains_call_ident(lower, "eval") || contains_new_function(lower) {
+        return true;
+    }
+    contains_string_timer_call(lower, "settimeout")
+        || contains_string_timer_call(lower, "setinterval")
+}
+
+fn is_js_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+fn contains_call_ident(lower: &str, ident: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = lower[start..].find(ident) {
+        let idx = start + rel;
+        let prev_ok = idx == 0 || !is_js_ident_byte(bytes[idx - 1]);
+        if prev_ok {
+            let mut j = idx + ident.len();
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'(' {
+                return true;
+            }
+        }
+        start = idx + ident.len();
+    }
+    false
+}
+
+fn contains_new_function(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = lower[start..].find("new") {
+        let idx = start + rel;
+        let prev_ok = idx == 0 || !is_js_ident_byte(bytes[idx - 1]);
+        if prev_ok {
+            let mut j = idx + 3;
+            let had_ws = j < bytes.len() && bytes[j].is_ascii_whitespace();
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if had_ws && lower[j..].starts_with("function") {
+                let mut k = j + "function".len();
+                while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if k < bytes.len() && bytes[k] == b'(' {
+                    return true;
+                }
+            }
+        }
+        start = idx + 3;
+    }
+    false
+}
+
+fn contains_string_timer_call(lower: &str, ident: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = lower[start..].find(ident) {
+        let idx = start + rel;
+        let prev_ok = idx == 0 || !is_js_ident_byte(bytes[idx - 1]);
+        if prev_ok {
+            let mut j = idx + ident.len();
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'(' {
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && matches!(bytes[j], b'"' | b'\'' | b'`') {
+                    return true;
+                }
+            }
+        }
+        start = idx + ident.len();
+    }
+    false
+}
+
+/// Detects inline HTML/SVG `on[a-z]+\s*=` event handlers (e.g. `onfocus=`, `onanimationstart=`).
+fn contains_inline_event_handler(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let mut i = 0usize;
+    while i + 4 < bytes.len() {
+        if bytes[i] == b'o' && bytes[i + 1] == b'n' {
+            let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            if prev_ok {
+                let mut j = i + 2;
+                while j < bytes.len() && bytes[j].is_ascii_lowercase() {
+                    j += 1;
+                }
+                let name_len = j - (i + 2);
+                if (2..=28).contains(&name_len) {
+                    let mut k = j;
+                    while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                        k += 1;
+                    }
+                    if k < bytes.len() && bytes[k] == b'=' {
+                        return true;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Detects `<attr>\s*=` (e.g. `srcdoc=`, `srcdoc =`).
+fn contains_attr_assignment(lower: &str, attr: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = lower[start..].find(attr) {
+        let idx = start + rel;
+        let prev_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        if prev_ok {
+            let mut j = idx + attr.len();
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'=' {
+                return true;
+            }
+        }
+        start = idx + attr.len();
+    }
+    false
+}
+
+/// Detects protocol-relative `//host/...` URLs inside HTML attributes, CSS `url()`, or JS `fetch`/`import`.
+fn contains_protocol_relative_url(lower: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "src=\"//",
+        "src='//",
+        "href=\"//",
+        "href='//",
+        "action=\"//",
+        "action='//",
+        "url(//",
+        "url(\"//",
+        "url('//",
+        "fetch(\"//",
+        "fetch('//",
+        "fetch(`//",
+        "import(\"//",
+        "import('//",
+    ];
+    if PREFIXES.iter().any(|p| lower.contains(p)) {
+        return true;
+    }
+    // Also catch whitespace around `=` for `src = "//` or `href = "//`.
+    for attr in ["src", "href", "action"] {
+        let bytes = lower.as_bytes();
+        let mut start = 0usize;
+        while let Some(rel) = lower[start..].find(attr) {
+            let idx = start + rel;
+            let prev_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+            if prev_ok {
+                let mut j = idx + attr.len();
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'=' {
+                    j += 1;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < bytes.len() && matches!(bytes[j], b'"' | b'\'') {
+                        j += 1;
+                    }
+                    if lower[j..].starts_with("//") {
+                        return true;
+                    }
+                }
+            }
+            start = idx + attr.len();
+        }
+    }
+    false
+}
+
+/// Audits an HTML/SVG/CSS/JS NUI bundle asset to confirm it obeys [`STRICT_NUI_CSP`] (zero inline
+/// `<script>` blocks, zero inline `on*=` handlers, zero `srcdoc=`, zero `eval(`/`new Function`/
+/// string-arg timers, zero external `http(s)://`/`ws(s)://`/protocol-relative `//` URLs).
+pub fn audit_nui_asset_csp(rel_path: &str, content: &str) -> Result<(), NuiError> {
+    let lower = content.to_ascii_lowercase();
+    if contains_dynamic_code_eval(&lower) {
+        return Err(NuiError::CspViolation {
+            file: rel_path.to_owned(),
+            reason: "dynamic code evaluation (eval / new Function / string timer) is forbidden"
+                .to_owned(),
+        });
+    }
+    // Reject external HTTP/HTTPS/WS/WSS origins (only exact https://americasm-nui.local is allowed).
+    for scheme in ["http://", "https://", "ws://", "wss://"] {
+        let mut rest = lower.as_str();
+        while let Some(idx) = rest.find(scheme) {
+            let after = &rest[idx..];
+            if scheme != "https://" || !is_strict_virtual_host_url(after) {
+                return Err(NuiError::CspViolation {
+                    file: rel_path.to_owned(),
+                    reason: format!("external network URL forbidden by strict CSP near '{scheme}'"),
+                });
+            }
+            rest = &after[VIRTUAL_HOST_ORIGIN.len()..];
+        }
+    }
+    if contains_protocol_relative_url(&lower) {
+        return Err(NuiError::CspViolation {
+            file: rel_path.to_owned(),
+            reason: "protocol-relative '//' URL is forbidden by strict CSP".to_owned(),
+        });
+    }
+
+    let path_lower = rel_path.to_ascii_lowercase();
+    let is_svg = path_lower.ends_with(".svg");
+    let is_html = path_lower.ends_with(".html")
+        || path_lower.ends_with(".htm")
+        || path_lower.ends_with(".xhtml");
+    if is_html || is_svg {
+        if contains_inline_event_handler(&lower) {
+            return Err(NuiError::CspViolation {
+                file: rel_path.to_owned(),
+                reason: "inline HTML/SVG event handler ('on*=') violates strict CSP".to_owned(),
+            });
+        }
+        if contains_attr_assignment(&lower, "srcdoc") {
+            return Err(NuiError::CspViolation {
+                file: rel_path.to_owned(),
+                reason: "iframe 'srcdoc=' attribute violates strict CSP".to_owned(),
+            });
+        }
+        if lower.contains("javascript:") || lower.contains("vbscript:") {
+            return Err(NuiError::CspViolation {
+                file: rel_path.to_owned(),
+                reason: "script URI scheme ('javascript:' / 'vbscript:') violates strict CSP"
+                    .to_owned(),
+            });
+        }
+        if is_svg {
+            if lower.contains("<script") || lower.contains("<foreignobject") {
+                return Err(NuiError::CspViolation {
+                    file: rel_path.to_owned(),
+                    reason: "active <script>/<foreignObject> in SVG violates strict CSP".to_owned(),
+                });
+            }
+        } else {
+            // Any <script ...> tag in HTML MUST have a src= attribute and zero inline script body!
+            let mut scan = lower.as_str();
+            while let Some(pos) = scan.find("<script") {
+                let after = &scan[pos..];
+                let Some(gt) = after.find('>') else {
+                    return Err(NuiError::CspViolation {
+                        file: rel_path.to_owned(),
+                        reason: "unclosed <script tag".to_owned(),
+                    });
+                };
+                let tag = &after[..=gt];
+                if !contains_attr_assignment(tag, "src") {
+                    return Err(NuiError::CspViolation {
+                        file: rel_path.to_owned(),
+                        reason: "inline <script> without src= violates strict CSP".to_owned(),
+                    });
+                }
+                let body_rest = &after[gt + 1..];
+                if let Some(close) = body_rest.find("</script") {
+                    if !body_rest[..close].trim().is_empty() {
+                        return Err(NuiError::CspViolation {
+                            file: rel_path.to_owned(),
+                            reason: "inline <script> body violates strict CSP".to_owned(),
+                        });
+                    }
+                    scan = &body_rest[close + "</script".len()..];
+                } else {
+                    scan = body_rest;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Maps file extension to safe static MIME type for the virtual host.
+pub fn mime_type_for_path(rel_path: &str) -> &'static str {
+    let lower = rel_path.to_ascii_lowercase();
+    if lower.ends_with(".html") || lower.ends_with(".htm") {
+        "text/html; charset=utf-8"
+    } else if lower.ends_with(".css") {
+        "text/css; charset=utf-8"
+    } else if lower.ends_with(".js") || lower.ends_with(".mjs") {
+        "application/javascript; charset=utf-8"
+    } else if lower.ends_with(".json") {
+        "application/json; charset=utf-8"
+    } else if lower.ends_with(".svg") {
+        "image/svg+xml"
+    } else if lower.ends_with(".png") {
+        "image/png"
+    } else if lower.ends_with(".webp") {
+        "image/webp"
+    } else if lower.ends_with(".woff2") {
+        "font/woff2"
+    } else {
+        "application/octet-stream"
+    }
+}

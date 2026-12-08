@@ -1,0 +1,1383 @@
+//! `server.toml` configuration and resource directory discovery for `americasm-server`.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+use americasm_proto::{
+    BotMode, DEFAULT_GAME_BUILD_HASH, DEFAULT_PORT, MAX_ALLOWED_PLAYERS, MAX_RESOURCES_IN_WELCOME,
+    ServerProfile,
+};
+
+use crate::admin_http::{DEFAULT_ADMIN_API_BIND, VALID_WORLD_WEATHERS};
+use crate::rcon::DEFAULT_RCON_BIND;
+use crate::security::RateLimitPolicy;
+
+/// Default public masterlist URL used when `visibility` is `"public"` or `"public-whitelisted"`.
+pub const DEFAULT_PUBLIC_MASTERLIST_URL: &str = "https://americasm.tech";
+
+/// All 19 bundled modular Lua 5.4 server/client resources.
+pub const ALL_BUNDLED_RESOURCES: &[&str] = &[
+    "americasm-lib",
+    "americasm-permissions",
+    "americasm-core-ui",
+    "americasm-freeroam-template",
+    "americasm-spawnmanager",
+    "americasm-chat",
+    "americasm-admin",
+    "americasm-admin-menu",
+    "americasm-shops",
+    "americasm-vehicles",
+    "americasm-economy",
+    "americasm-character-creator",
+    "americasm-voice-ui",
+    "americasm-inventory",
+    "americasm-jobs-starter",
+    "americasm-garage",
+    "americasm-death-respawn",
+    "americasm-resmon",
+    "americasm-queue",
+];
+
+/// Declarative directory visibility preset for `server.toml`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ServerVisibility {
+    /// Unlisted private server (`masterlist_url = None`).
+    #[default]
+    Private,
+    /// Publicly listed on `https://americasm.tech` with open join (`whitelist_only = false`).
+    Public,
+    /// Publicly listed on `https://americasm.tech` with whitelist enforced (`whitelist_only = true`).
+    PublicWhitelisted,
+}
+
+impl fmt::Display for ServerVisibility {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Private => f.write_str("private"),
+            Self::Public => f.write_str("public"),
+            Self::PublicWhitelisted => f.write_str("public-whitelisted"),
+        }
+    }
+}
+
+impl FromStr for ServerVisibility {
+    type Err = &'static str;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "private" | "unlisted" => Ok(Self::Private),
+            "public" => Ok(Self::Public),
+            "public-whitelisted" | "public_whitelisted" | "whitelisted" => {
+                Ok(Self::PublicWhitelisted)
+            }
+            _ => Err("expected 'private', 'public', or 'public-whitelisted'"),
+        }
+    }
+}
+
+/// High-level gameplay preset declared in `server.toml`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WorldPreset {
+    RpStarter,
+    #[default]
+    Freeroam,
+    BlankSandbox,
+    Custom,
+}
+
+impl fmt::Display for WorldPreset {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::RpStarter => f.write_str("rp-starter"),
+            Self::Freeroam => f.write_str("freeroam"),
+            Self::BlankSandbox => f.write_str("blank-sandbox"),
+            Self::Custom => f.write_str("custom"),
+        }
+    }
+}
+
+impl FromStr for WorldPreset {
+    type Err = &'static str;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "rp-starter" | "rp_starter" | "rp" => Ok(Self::RpStarter),
+            "freeroam" => Ok(Self::Freeroam),
+            "blank-sandbox" | "blank_sandbox" | "sandbox" | "blank" => Ok(Self::BlankSandbox),
+            "custom" => Ok(Self::Custom),
+            _ => Err("expected 'rp-starter', 'freeroam', 'blank-sandbox', or 'custom'"),
+        }
+    }
+}
+
+/// Cleanly commented default `server.toml` generated on first launch (identical to `server.example.toml`).
+pub const DEFAULT_SERVER_TOML: &str = r#"# ==============================================================================
+# AmericasM Dedicated Server Configuration (server.toml)
+# ==============================================================================
+# Edit this file to customize your server visibility, world simulation / AI
+# rules, and which modular Lua 5.4 scripts run on your server.
+# Restart americasm-server after editing to apply changes.
+
+[server]
+# Display name shown in the server browser and welcome banner.
+name = "AmericasM Dedicated Server"
+
+# UDP socket address to bind on (0.0.0.0:30120 listens on all interfaces).
+bind = "0.0.0.0:30120"
+
+# Hardware tier profile: "high" (64 default slots) or "standard" (32 default slots).
+profile = "high"
+
+# Maximum concurrent players allowed (1..=1024).
+max_players = 64
+
+# Authoritative snapshot broadcast tick rate in Hz (5..=120; 25-30 recommended).
+tick_rate_hz = 25
+
+# Discovery tags shown in the server browser.
+tags = ["freeroam", "rp", "cross-play"]
+
+[visibility]
+# Server directory visibility:
+#   "private"            -> Unlisted (Direct Connect / LAN only)
+#   "public"             -> Listed on https://americasm.tech (open join)
+#   "public-whitelisted" -> Listed on https://americasm.tech (whitelist required)
+visibility = "private"
+
+# Optional custom masterlist URL override (uncomment to override visibility default):
+# masterlist_url = "https://americasm.tech"
+
+# Optional explicit public ip:port advertised to the masterlist:
+# public_endpoint = "203.0.113.10:30120"
+
+# Restrict joins to Ed25519 cta: identities listed in whitelist_ids / SQLite whitelist.
+whitelist_enabled = false
+whitelist_ids = []
+
+[world]
+# Gameplay preset: "rp-starter", "freeroam", "blank-sandbox", or "custom".
+preset = "freeroam"
+
+# Enable or suppress AI police response and wanted levels.
+enable_police = true
+
+# Enable or suppress ambient story/world NPC encounters.
+enable_npc_encounters = true
+
+# Ambient vehicle traffic density (0.0 = empty streets, 1.0 = full traffic).
+traffic_density = 1.0
+
+# Ambient pedestrian population density (0.0 = empty sidewalks, 1.0 = full crowd).
+ped_density = 1.0
+
+# Allow player-vs-player damage / friendly fire.
+enable_pvp = true
+
+# Hide single-player story HUD prompts so multiplayer HUD elements stay clean.
+purge_story_hud = true
+
+# Authoritative world weather:
+# EXTRASUNNY, CLEAR, CLOUDS, SMOG, FOGGY, OVERCAST, RAIN, THUNDER, CLEARING, SNOWLIGHT
+weather = "CLEAR"
+
+# Authoritative world clock (hour: 0..=23, minute: 0..=59) and freeze toggle.
+time_hour = 12
+time_minute = 0
+freeze_clock = false
+
+# Enable server-authoritative economy ledger and 48 kHz proximity/radio voice.
+enable_economy = true
+enable_voice = true
+
+[resources]
+# Directory containing modular Lua 5.4 resource packages.
+resources_dir = "resources"
+
+# Toggle any of the 19 bundled Lua 5.4 scripts by adding/removing names below
+# (or list scripts to skip inside disabled_resources).
+enabled_resources = [
+    "americasm-lib",
+    "americasm-permissions",
+    "americasm-core-ui",
+    "americasm-freeroam-template",
+    "americasm-spawnmanager",
+    "americasm-chat",
+    "americasm-admin",
+    "americasm-admin-menu",
+    "americasm-shops",
+    "americasm-vehicles",
+    "americasm-economy",
+    "americasm-character-creator",
+    "americasm-voice-ui",
+    "americasm-inventory",
+    "americasm-jobs-starter",
+    "americasm-garage",
+    "americasm-death-respawn",
+    "americasm-resmon",
+    "americasm-queue",
+]
+
+# Resources listed here are skipped even if present in resources_dir or enabled_resources.
+disabled_resources = []
+
+[admin]
+# Enable server-authoritative movement & combat anticheat checks.
+enable_anticheat = true
+
+# Grant automatic admin privileges to local loopback UDP clients (keep false in production).
+allow_loopback_admin = false
+
+# Permanent Ed25519 cta: identities granted admin privileges from any IP.
+admin_identities = []
+
+# Admin REST API & RCON bind addresses (listeners stay disabled until tokens/passwords are set).
+admin_api_bind = "127.0.0.1:30123"
+rcon_bind = "127.0.0.1:30121"
+"#;
+
+/// Atomically creates a default `server.toml` at `path` if it does not already exist.
+/// Returns `Ok(true)` if a new file was written, or `Ok(false)` if it already existed.
+pub fn write_default_server_toml(path: &Path) -> io::Result<bool> {
+    match OpenOptions::new().write(true).create_new(true).open(path) {
+        Ok(mut file) => {
+            file.write_all(DEFAULT_SERVER_TOML.as_bytes())?;
+            file.flush()?;
+            Ok(true)
+        }
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+/// Default broadcast snapshot tick rate in Hz.
+pub const DEFAULT_TICK_RATE_HZ: u16 = 25;
+
+/// Default client inactivity timeout in milliseconds (15 s tolerates pauses/load screens/100+ bot bursts).
+pub const DEFAULT_CLIENT_TIMEOUT_MS: u64 = 15_000;
+
+/// Maximum entries accepted in `ServerConfig::allowed_client_builds` (DoS cap on `ClientAuth`).
+pub const MAX_ALLOWED_CLIENT_BUILDS: usize = 32;
+
+/// Deterministically resolves a build identifier string from `allowed_client_builds` into a
+/// 32-byte `game_build_hash` bound into the LMP2 handshake transcript:
+/// - `"default"` -> [`DEFAULT_GAME_BUILD_HASH`] (`[0u8; 32]`)
+/// - 64-char hex string -> decoded 32-byte digest
+/// - any other non-empty build/fork tag (e.g. `"high-v1"`) -> `BLAKE3(tag)`
+pub fn resolve_client_build_hash(spec: &str) -> [u8; 32] {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+        return DEFAULT_GAME_BUILD_HASH;
+    }
+    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let mut out = [0u8; 32];
+        let bytes = trimmed.as_bytes();
+        let mut ok = true;
+        for (i, slot) in out.iter_mut().enumerate() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i * 2..i * 2 + 2])
+                && let Ok(val) = u8::from_str_radix(hex, 16)
+            {
+                *slot = val;
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            return out;
+        }
+    }
+    *blake3::hash(trimmed.as_bytes()).as_bytes()
+}
+
+/// Default per-client outbound snapshot bandwidth cap in bytes/sec (`128 KiB/s` = ~1 Mbps).
+/// Prevents 200-player crowds from saturating client links while the priority accumulator
+/// guarantees zero entity starvation. Set to `0` for unlimited egress.
+pub const DEFAULT_MAX_EGRESS_BYTES_PER_SEC: u32 = 131_072;
+
+/// Runtime configuration for [`crate::Server`].
+#[derive(Clone, Debug)]
+pub struct ServerConfig {
+    pub bind: String,
+    pub profile: ServerProfile,
+    pub max_players: u16,
+    pub name: String,
+    pub tick_rate_hz: u16,
+    pub client_timeout_ms: u64,
+    pub resources_dir: PathBuf,
+    pub initial_bot_mode: Option<BotMode>,
+    /// Verified Ed25519 `cta:...` identities allowed to invoke `admin:*` events from any IP.
+    pub admin_identities: Vec<String>,
+    /// Allow loopback clients (`127.0.0.1` / `::1`) to invoke `admin:*` events without listing
+    /// their key in `admin_identities` (default `true` for solo local testing; non-loopback
+    /// clients ALWAYS require `admin_identities`).
+    pub allow_loopback_admin: bool,
+    /// Optional path to crash-safe off-tick SQLite WAL database (default `Some("cta_server.db")`
+    /// in CLI binary; auto-imports legacy `characters.json`/`economy.json`/`bans.json` on first boot).
+    pub db_path: Option<PathBuf>,
+    /// Optional path to persistent `bans.json` (default `Some("bans.json")` in CLI binary).
+    pub bans_path: Option<PathBuf>,
+    /// Optional path to persistent RP `characters.json` (default `Some("characters.json")` in CLI binary).
+    pub characters_path: Option<PathBuf>,
+    /// Optional path to persistent server-authoritative `economy.json`.
+    pub economy_path: Option<PathBuf>,
+    /// Optional path to append-only `admin_audit.jsonl`.
+    pub admin_audit_path: Option<PathBuf>,
+    /// When `true`, server owns economy & weapon loadouts (rejects firing unowned weapons!).
+    pub disable_sp_economy: bool,
+    /// When `true`, players without a persisted character start in a private Creator routing bucket
+    /// (`10_000 + player_id`) and automatically return to bucket `0` once `CharacterCreate` succeeds.
+    pub isolate_character_creator_bucket: bool,
+    /// Optional 32-byte game executable build hash bound into the LMP2 handshake/AEAD transcript.
+    pub expected_game_build_hash: Option<[u8; 32]>,
+    /// Optional allowlist of accepted client build tags or 64-char hex BLAKE3 hashes for `ClientAuth`.
+    /// Default empty = accept any compatible emulator fork/build matching `PROTOCOL_VERSION`.
+    /// Non-empty = enforce allowlist so High/S and approved cross-fork clients join seamlessly.
+    pub allowed_client_builds: Vec<String>,
+    /// Allowlist of hostnames permitted for server-side `PerformHttpRequest` webhooks.
+    /// Default empty = outbound webhooks strictly DISABLED.
+    pub webhook_allowed_hosts: Vec<String>,
+    /// Maximum pending clients held simultaneously in `playerConnecting` deferrals (default `128`).
+    pub max_connecting_queue: usize,
+    /// Maximum milliseconds a `playerConnecting` deferral may stay pending before timeout (default `30_000`).
+    pub connecting_timeout_ms: u64,
+    /// When `true`, only Ed25519 `cta:` identities listed in the server whitelist may connect.
+    pub whitelist_only: bool,
+    /// Initial seed list of whitelisted Ed25519 `cta:` identities (merged with SQLite WAL `whitelist` table).
+    pub whitelist_ids: Vec<String>,
+    /// Per-client outbound snapshot bandwidth budget in bytes/sec (`0` = unlimited).
+    pub max_egress_bytes_per_sec: u32,
+    /// Explicit allowlist of non-admin client-relayed `NetEvent` names (`EventTarget::Broadcast` /
+    /// `EventTarget::Player`). Entries ending with `*` act as prefix wildcards.
+    pub client_relay_event_allowlist: Vec<String>,
+    /// Optional path to persistent server Ed25519 identity key.
+    pub server_key_path: Option<PathBuf>,
+    /// Enable server-authoritative anticheat sanity checks on `PlayerState` (default `true`).
+    pub enable_anticheat: bool,
+    /// Allow unauthenticated LMP2 `Discover` responses to WAN (non-loopback, non-private LAN) IPs.
+    /// Loopback and private RFC 1918 LAN discovery are always allowed (rate-limited).
+    pub enable_wan_discovery: bool,
+    /// Per-IP and per-client rate limiting & strike escalation policy.
+    pub rate_limit: RateLimitPolicy,
+    /// Optional RCON password. RCON TCP listener is DISABLED unless set!
+    pub rcon_password: Option<String>,
+    /// TCP bind address for RCON when `rcon_password` is configured.
+    pub rcon_bind: String,
+    /// Optional TCP bind address for HTTP/1.1 BLAKE3 client asset server (disabled unless set).
+    pub asset_http_bind: Option<String>,
+    /// Optional bearer token enabling the loopback-default Admin REST API (disabled unless set).
+    pub admin_api_token: Option<String>,
+    /// TCP bind address for the Admin REST API when `admin_api_token` is configured.
+    pub admin_api_bind: String,
+    /// Optional HTTP masterlist base URL (e.g. `"http://127.0.0.1:30130"`).
+    pub masterlist_url: Option<String>,
+    /// Public `host:port` endpoint advertised to masterlist (defaults to `bind`).
+    pub public_endpoint: Option<String>,
+    /// Server discovery tags (e.g. `["freeroam", "high"]`).
+    pub tags: Vec<String>,
+    /// Explicit resources listed via `ensure <name>` in `server.cfg`.
+    pub ensured_resources: Vec<String>,
+    /// Server-only (non-replicated) ConVars loaded from `server.cfg` `set <key> <val>`.
+    pub convars: BTreeMap<String, String>,
+    /// Replicated global convars seeded via `setr <key> <val>` into `BagTarget::Global` State Bags.
+    pub replicated_convars: BTreeMap<String, String>,
+    /// Server directory visibility mode (`private` | `public` | `public-whitelisted`).
+    pub visibility: ServerVisibility,
+    /// World gameplay preset (`rp-starter` | `freeroam` | `blank-sandbox` | `custom`).
+    pub preset: WorldPreset,
+    /// Enable AI police response and wanted levels (`true` by default).
+    pub enable_police: bool,
+    /// Enable ambient story/world NPC encounters (`true` by default).
+    pub enable_npc_encounters: bool,
+    /// Ambient vehicle traffic density (`0.0..=1.0`, default `1.0`).
+    pub traffic_density: f32,
+    /// Ambient pedestrian population density (`0.0..=1.0`, default `1.0`).
+    pub ped_density: f32,
+    /// Allow player-vs-player damage (`true` by default).
+    pub enable_pvp: bool,
+    /// Hide single-player story HUD prompts (`true` by default).
+    pub purge_story_hud: bool,
+    /// Authoritative world weather name (e.g. `"CLEAR"`, `"EXTRASUNNY"`, `"RAIN"`).
+    pub weather: String,
+    /// Authoritative world clock hour (`0..=23`, default `12`).
+    pub time_hour: u8,
+    /// Authoritative world clock minute (`0..=59`, default `0`).
+    pub time_minute: u8,
+    /// Freeze authoritative world clock (`false` by default).
+    pub freeze_clock: bool,
+    /// Enable server-authoritative economy (`true` by default).
+    pub enable_economy: bool,
+    /// Enable 48 kHz proximity/radio voice routing (`true` by default).
+    pub enable_voice: bool,
+    /// Explicit list of enabled Lua 5.4 resources from `server.toml` (empty = auto-discover all).
+    pub enabled_resources: Vec<String>,
+    /// List of Lua 5.4 resources explicitly disabled in `server.toml`.
+    pub disabled_resources: Vec<String>,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        let profile = ServerProfile::default();
+        Self {
+            bind: format!("0.0.0.0:{DEFAULT_PORT}"),
+            profile,
+            max_players: profile.default_max_players(),
+            name: "LARP Server".to_owned(),
+            tick_rate_hz: DEFAULT_TICK_RATE_HZ,
+            client_timeout_ms: DEFAULT_CLIENT_TIMEOUT_MS,
+            resources_dir: PathBuf::from("resources"),
+            initial_bot_mode: None,
+            admin_identities: Vec::new(),
+            allow_loopback_admin: false,
+            db_path: None,
+            bans_path: None,
+            characters_path: None,
+            economy_path: None,
+            admin_audit_path: None,
+            disable_sp_economy: false,
+            isolate_character_creator_bucket: false,
+            expected_game_build_hash: None,
+            allowed_client_builds: Vec::new(),
+            webhook_allowed_hosts: Vec::new(),
+            max_connecting_queue: 128,
+            connecting_timeout_ms: 30_000,
+            whitelist_only: false,
+            whitelist_ids: Vec::new(),
+            max_egress_bytes_per_sec: DEFAULT_MAX_EGRESS_BYTES_PER_SEC,
+            client_relay_event_allowlist: vec![
+                "player:emote".to_owned(),
+                "player:ping".to_owned(),
+                "client:custom:*".to_owned(),
+            ],
+            server_key_path: None,
+            enable_anticheat: true,
+            enable_wan_discovery: false,
+            rate_limit: RateLimitPolicy::default(),
+            rcon_password: None,
+            rcon_bind: DEFAULT_RCON_BIND.to_owned(),
+            asset_http_bind: None,
+            admin_api_token: None,
+            admin_api_bind: DEFAULT_ADMIN_API_BIND.to_owned(),
+            masterlist_url: None,
+            public_endpoint: None,
+            tags: Vec::new(),
+            ensured_resources: Vec::new(),
+            convars: BTreeMap::new(),
+            replicated_convars: BTreeMap::new(),
+            visibility: ServerVisibility::Private,
+            preset: WorldPreset::Freeroam,
+            enable_police: true,
+            enable_npc_encounters: true,
+            traffic_density: 1.0,
+            ped_density: 1.0,
+            enable_pvp: true,
+            purge_story_hud: true,
+            weather: "CLEAR".to_owned(),
+            time_hour: 12,
+            time_minute: 0,
+            freeze_clock: false,
+            enable_economy: true,
+            enable_voice: true,
+            enabled_resources: Vec::new(),
+            disabled_resources: Vec::new(),
+        }
+    }
+}
+
+impl ServerConfig {
+    /// Parses a `server.toml` file (supports `[section]` headers, `#` comments,
+    /// single- and multi-line `[...]` arrays, quoted strings, booleans, floats, and integers).
+    pub fn parse_toml(text: &str) -> Self {
+        let mut cfg = Self::default();
+        let mut saw_profile = false;
+        let mut saw_max_players = false;
+        let mut saw_visibility = false;
+        let mut saw_masterlist_url = false;
+        let mut saw_whitelist = false;
+        let mut saw_disable_sp_economy = false;
+        let mut saw_enable_economy = false;
+
+        let logical_lines = collect_toml_kv_lines(text);
+        for (raw_key, raw_val) in logical_lines {
+            let key = raw_key.trim().to_ascii_lowercase();
+            let val = raw_val.trim();
+            let unquoted = unquote(val);
+
+            match key.as_str() {
+                "bind" if !unquoted.is_empty() => cfg.bind = unquoted.to_owned(),
+                "name" if !unquoted.is_empty() => cfg.name = unquoted.to_owned(),
+                "profile" | "server_profile" if !unquoted.is_empty() => {
+                    if let Ok(p) = unquoted.parse::<ServerProfile>() {
+                        cfg.profile = p;
+                        saw_profile = true;
+                    }
+                }
+                "max_players" => {
+                    if let Ok(v) = unquoted.parse::<u16>() {
+                        cfg.max_players = v.clamp(1, MAX_ALLOWED_PLAYERS);
+                        saw_max_players = true;
+                    }
+                }
+                "tick_rate" | "tick_rate_hz" => {
+                    if let Ok(v) = unquoted.parse::<u16>() {
+                        cfg.tick_rate_hz = v.clamp(5, 120);
+                    }
+                }
+                "client_timeout_ms" => {
+                    if let Ok(v) = unquoted.parse::<u64>() {
+                        cfg.client_timeout_ms = v.clamp(500, 300_000);
+                    }
+                }
+                "resources_dir" if !unquoted.is_empty() => {
+                    cfg.resources_dir = PathBuf::from(unquoted);
+                }
+                "bot" | "bot_mode" if !unquoted.is_empty() => {
+                    if let Ok(mode) = unquoted.parse::<BotMode>() {
+                        cfg.initial_bot_mode = Some(mode);
+                    }
+                }
+                "admin_identities" => {
+                    cfg.admin_identities = parse_string_list(val);
+                }
+                "allow_loopback_admin" => {
+                    if let Some(b) = parse_bool(unquoted) {
+                        cfg.allow_loopback_admin = b;
+                    }
+                }
+                "enable_wan_discovery" => {
+                    if let Some(b) = parse_bool(unquoted) {
+                        cfg.enable_wan_discovery = b;
+                    }
+                }
+                "db_file" | "db_path" if !unquoted.is_empty() => {
+                    cfg.db_path = Some(PathBuf::from(unquoted));
+                }
+                "bans_file" | "bans_path" if !unquoted.is_empty() => {
+                    cfg.bans_path = Some(PathBuf::from(unquoted));
+                }
+                "characters_file" | "characters_path" if !unquoted.is_empty() => {
+                    cfg.characters_path = Some(PathBuf::from(unquoted));
+                }
+                "economy_file" | "economy_path" if !unquoted.is_empty() => {
+                    cfg.economy_path = Some(PathBuf::from(unquoted));
+                }
+                "admin_audit_file" | "admin_audit_path" if !unquoted.is_empty() => {
+                    cfg.admin_audit_path = Some(PathBuf::from(unquoted));
+                }
+                "disable_sp_economy" => {
+                    if let Some(b) = parse_bool(unquoted) {
+                        cfg.disable_sp_economy = b;
+                        saw_disable_sp_economy = true;
+                    }
+                }
+                "isolate_character_creator_bucket" => {
+                    if let Some(b) = parse_bool(unquoted) {
+                        cfg.isolate_character_creator_bucket = b;
+                    }
+                }
+                "max_egress_bytes_per_sec" => {
+                    if let Ok(v) = unquoted.parse::<u32>() {
+                        cfg.max_egress_bytes_per_sec = v;
+                    }
+                }
+                "allowed_client_builds" => {
+                    cfg.allowed_client_builds = parse_string_list(val)
+                        .into_iter()
+                        .take(MAX_ALLOWED_CLIENT_BUILDS)
+                        .collect();
+                }
+                "webhook_allowed_hosts" => {
+                    cfg.webhook_allowed_hosts =
+                        parse_string_list(val).into_iter().take(64).collect();
+                }
+                "max_connecting_queue" => {
+                    if let Ok(v) = unquoted.parse::<usize>() {
+                        cfg.max_connecting_queue = v.clamp(1, 1024);
+                    }
+                }
+                "connecting_timeout_ms" => {
+                    if let Ok(v) = unquoted.parse::<u64>() {
+                        cfg.connecting_timeout_ms = v.clamp(1_000, 300_000);
+                    }
+                }
+                "visibility" if !unquoted.is_empty() => {
+                    if let Ok(vis) = unquoted.parse::<ServerVisibility>() {
+                        cfg.visibility = vis;
+                        saw_visibility = true;
+                    }
+                }
+                "whitelist_only" | "whitelisted" | "whitelist_enabled" => {
+                    if let Some(b) = parse_bool(unquoted) {
+                        cfg.whitelist_only = b;
+                        saw_whitelist = true;
+                    }
+                }
+                "whitelist_ids" | "whitelist" => {
+                    cfg.whitelist_ids = parse_string_list(val)
+                        .into_iter()
+                        .map(|s| s.to_ascii_lowercase())
+                        .collect();
+                }
+                "admin_api_token" if !unquoted.is_empty() => {
+                    cfg.admin_api_token = Some(unquoted.to_owned());
+                }
+                "admin_api_bind" if !unquoted.is_empty() => {
+                    cfg.admin_api_bind = unquoted.to_owned();
+                }
+                "server_key_file" | "server_key_path" if !unquoted.is_empty() => {
+                    cfg.server_key_path = Some(PathBuf::from(unquoted));
+                }
+                "enable_anticheat" | "anticheat" => {
+                    if let Some(b) = parse_bool(unquoted) {
+                        cfg.enable_anticheat = b;
+                    }
+                }
+                "rcon_password" if !unquoted.is_empty() => {
+                    cfg.rcon_password = Some(unquoted.to_owned());
+                }
+                "rcon_bind" if !unquoted.is_empty() => {
+                    cfg.rcon_bind = unquoted.to_owned();
+                }
+                "asset_http_bind" | "sv_asset_http_bind" if !unquoted.is_empty() => {
+                    cfg.asset_http_bind = Some(unquoted.to_owned());
+                }
+                "masterlist_url" | "sv_masterlist" => {
+                    saw_masterlist_url = true;
+                    if unquoted.is_empty() {
+                        cfg.masterlist_url = None;
+                    } else {
+                        cfg.masterlist_url = Some(unquoted.to_owned());
+                    }
+                }
+                "public_endpoint" | "sv_endpoint" if !unquoted.is_empty() => {
+                    cfg.public_endpoint = Some(unquoted.to_owned());
+                }
+                "tags" | "sv_tags" => {
+                    cfg.tags = parse_string_list(val);
+                }
+                // World & AI toggles
+                "preset" | "world_preset" if !unquoted.is_empty() => {
+                    if let Ok(preset) = unquoted.parse::<WorldPreset>() {
+                        cfg.preset = preset;
+                        cfg.replicated_convars
+                            .insert("world_preset".to_owned(), preset.to_string());
+                    }
+                }
+                "enable_police" => {
+                    if let Some(b) = parse_bool(unquoted) {
+                        cfg.enable_police = b;
+                        cfg.replicated_convars
+                            .insert("world_enable_police".to_owned(), b.to_string());
+                    }
+                }
+                "enable_npc_encounters" => {
+                    if let Some(b) = parse_bool(unquoted) {
+                        cfg.enable_npc_encounters = b;
+                        cfg.replicated_convars
+                            .insert("world_enable_npc_encounters".to_owned(), b.to_string());
+                    }
+                }
+                "traffic_density" => {
+                    if let Ok(v) = unquoted.parse::<f32>()
+                        && v.is_finite()
+                    {
+                        let clamped = v.clamp(0.0, 1.0);
+                        cfg.traffic_density = clamped;
+                        cfg.replicated_convars
+                            .insert("world_traffic_density".to_owned(), format!("{clamped:.2}"));
+                    }
+                }
+                "ped_density" => {
+                    if let Ok(v) = unquoted.parse::<f32>()
+                        && v.is_finite()
+                    {
+                        let clamped = v.clamp(0.0, 1.0);
+                        cfg.ped_density = clamped;
+                        cfg.replicated_convars
+                            .insert("world_ped_density".to_owned(), format!("{clamped:.2}"));
+                    }
+                }
+                "enable_pvp" => {
+                    if let Some(b) = parse_bool(unquoted) {
+                        cfg.enable_pvp = b;
+                        cfg.replicated_convars
+                            .insert("world_enable_pvp".to_owned(), b.to_string());
+                    }
+                }
+                "purge_story_hud" => {
+                    if let Some(b) = parse_bool(unquoted) {
+                        cfg.purge_story_hud = b;
+                        cfg.replicated_convars
+                            .insert("world_purge_story_hud".to_owned(), b.to_string());
+                    }
+                }
+                "weather" if !unquoted.is_empty() => {
+                    let upper = unquoted.trim().to_ascii_uppercase();
+                    if VALID_WORLD_WEATHERS.contains(&upper.as_str()) {
+                        cfg.weather = upper.clone();
+                        cfg.replicated_convars
+                            .insert("world_weather".to_owned(), upper);
+                    }
+                }
+                "time_hour" => {
+                    if let Ok(v) = unquoted.parse::<u8>() {
+                        let clamped = v.min(23);
+                        cfg.time_hour = clamped;
+                        cfg.replicated_convars
+                            .insert("world_time_hour".to_owned(), clamped.to_string());
+                    }
+                }
+                "time_minute" => {
+                    if let Ok(v) = unquoted.parse::<u8>() {
+                        let clamped = v.min(59);
+                        cfg.time_minute = clamped;
+                        cfg.replicated_convars
+                            .insert("world_time_minute".to_owned(), clamped.to_string());
+                    }
+                }
+                "freeze_clock" => {
+                    if let Some(b) = parse_bool(unquoted) {
+                        cfg.freeze_clock = b;
+                        cfg.replicated_convars
+                            .insert("world_freeze_clock".to_owned(), b.to_string());
+                    }
+                }
+                "enable_economy" => {
+                    if let Some(b) = parse_bool(unquoted) {
+                        cfg.enable_economy = b;
+                        saw_enable_economy = true;
+                        cfg.replicated_convars
+                            .insert("world_enable_economy".to_owned(), b.to_string());
+                    }
+                }
+                "enable_voice" => {
+                    if let Some(b) = parse_bool(unquoted) {
+                        cfg.enable_voice = b;
+                        cfg.replicated_convars
+                            .insert("world_enable_voice".to_owned(), b.to_string());
+                    }
+                }
+                // Modular Lua 5.4 script toggles
+                "enabled_resources" => {
+                    cfg.enabled_resources = parse_string_list(val);
+                }
+                "disabled_resources" => {
+                    cfg.disabled_resources = parse_string_list(val);
+                }
+                _ => {}
+            }
+        }
+
+        if saw_profile && !saw_max_players {
+            cfg.max_players = cfg.profile.default_max_players();
+        }
+        if saw_visibility {
+            match cfg.visibility {
+                ServerVisibility::Private => {
+                    if !saw_masterlist_url {
+                        cfg.masterlist_url = None;
+                    }
+                }
+                ServerVisibility::Public => {
+                    if !saw_masterlist_url {
+                        cfg.masterlist_url = Some(DEFAULT_PUBLIC_MASTERLIST_URL.to_owned());
+                    }
+                    if !saw_whitelist {
+                        cfg.whitelist_only = false;
+                    }
+                }
+                ServerVisibility::PublicWhitelisted => {
+                    if !saw_masterlist_url {
+                        cfg.masterlist_url = Some(DEFAULT_PUBLIC_MASTERLIST_URL.to_owned());
+                    }
+                    if !saw_whitelist {
+                        cfg.whitelist_only = true;
+                    }
+                }
+            }
+        }
+        if saw_enable_economy && !saw_disable_sp_economy {
+            cfg.disable_sp_economy = cfg.enable_economy;
+        }
+        if !cfg.enabled_resources.is_empty() {
+            for res in &cfg.enabled_resources {
+                if !cfg.disabled_resources.contains(res) && !cfg.ensured_resources.contains(res) {
+                    cfg.ensured_resources.push(res.clone());
+                }
+            }
+        }
+        cfg
+    }
+
+    /// Parses resource-based `server.cfg` directives (`sv_hostname`, `sv_maxclients`,
+    /// `sv_profile`, `rcon_password`, `rcon_bind`, `sv_masterlist`, `ensure`, `setr`, etc.).
+    pub fn parse_cfg(text: &str) -> Self {
+        let mut cfg = Self::default();
+        let mut saw_profile = false;
+        let mut saw_max_players = false;
+        for raw in text.trim_start_matches('\u{FEFF}').lines() {
+            let line = strip_cfg_comment(raw).trim();
+            if line.is_empty() {
+                continue;
+            }
+            let tokens = tokenize_cfg_line(line);
+            if tokens.is_empty() {
+                continue;
+            }
+            match tokens[0].to_ascii_lowercase().as_str() {
+                "sv_hostname" if tokens.len() >= 2 => {
+                    cfg.name = tokens[1..].join(" ");
+                }
+                "sv_maxclients" if tokens.len() >= 2 => {
+                    if let Ok(v) = tokens[1].parse::<u16>() {
+                        cfg.max_players = v.clamp(1, MAX_ALLOWED_PLAYERS);
+                        saw_max_players = true;
+                    }
+                }
+                "sv_profile" if tokens.len() >= 2 => {
+                    if let Ok(p) = tokens[1].parse::<ServerProfile>() {
+                        cfg.profile = p;
+                        saw_profile = true;
+                    }
+                }
+                "sv_bind" | "endpoint_add_udp" if tokens.len() >= 2 => {
+                    cfg.bind = tokens[1].clone();
+                }
+                "rcon_password" if tokens.len() >= 2 && !tokens[1].is_empty() => {
+                    cfg.rcon_password = Some(tokens[1].clone());
+                }
+                "rcon_bind" if tokens.len() >= 2 => {
+                    cfg.rcon_bind = tokens[1].clone();
+                }
+                "sv_asset_http_bind" if tokens.len() >= 2 && !tokens[1].is_empty() => {
+                    cfg.asset_http_bind = Some(tokens[1].clone());
+                }
+                "sv_masterlist" if tokens.len() >= 2 && !tokens[1].is_empty() => {
+                    cfg.masterlist_url = Some(tokens[1].clone());
+                }
+                "sv_endpoint" if tokens.len() >= 2 && !tokens[1].is_empty() => {
+                    cfg.public_endpoint = Some(tokens[1].clone());
+                }
+                "sv_tags" if tokens.len() >= 2 => {
+                    cfg.tags = tokens[1..]
+                        .join(",")
+                        .split(',')
+                        .map(|t| t.trim().to_owned())
+                        .filter(|t| !t.is_empty())
+                        .collect();
+                }
+                "ensure" | "start" if tokens.len() >= 2 => {
+                    let res = tokens[1].clone();
+                    if !cfg.ensured_resources.contains(&res) {
+                        cfg.ensured_resources.push(res);
+                    }
+                }
+                "set" if tokens.len() >= 3 => {
+                    cfg.convars
+                        .insert(tokens[1].clone(), tokens[2..].join(" "));
+                }
+                "setr" if tokens.len() >= 3 => {
+                    cfg.replicated_convars
+                        .insert(tokens[1].clone(), tokens[2..].join(" "));
+                }
+                "add_admin" if tokens.len() >= 2 => {
+                    cfg.admin_identities.push(tokens[1].clone());
+                }
+                "sv_allow_loopback_admin" if tokens.len() >= 2 => {
+                    if let Some(b) = parse_bool(&tokens[1]) {
+                        cfg.allow_loopback_admin = b;
+                    }
+                }
+                "sv_enable_wan_discovery" if tokens.len() >= 2 => {
+                    if let Some(b) = parse_bool(&tokens[1]) {
+                        cfg.enable_wan_discovery = b;
+                    }
+                }
+                "sv_db_file" if tokens.len() >= 2 && !tokens[1].is_empty() => {
+                    cfg.db_path = Some(PathBuf::from(&tokens[1]));
+                }
+                "sv_allowed_client_builds" if tokens.len() >= 2 => {
+                    cfg.allowed_client_builds = tokens[1..]
+                        .join(",")
+                        .split(',')
+                        .map(|t| t.trim().to_owned())
+                        .filter(|t| !t.is_empty())
+                        .take(MAX_ALLOWED_CLIENT_BUILDS)
+                        .collect();
+                }
+                "sv_webhook_allowed_hosts" if tokens.len() >= 2 => {
+                    cfg.webhook_allowed_hosts = tokens[1..]
+                        .join(",")
+                        .split(',')
+                        .map(|t| t.trim().to_owned())
+                        .filter(|t| !t.is_empty())
+                        .take(64)
+                        .collect();
+                }
+                "sv_max_connecting_queue" if tokens.len() >= 2 => {
+                    if let Ok(v) = tokens[1].parse::<usize>() {
+                        cfg.max_connecting_queue = v.clamp(1, 1024);
+                    }
+                }
+                "sv_connecting_timeout_ms" if tokens.len() >= 2 => {
+                    if let Ok(v) = tokens[1].parse::<u64>() {
+                        cfg.connecting_timeout_ms = v.clamp(1_000, 300_000);
+                    }
+                }
+                "sv_whitelist_only" if tokens.len() >= 2 => {
+                    if let Some(b) = parse_bool(&tokens[1]) {
+                        cfg.whitelist_only = b;
+                    }
+                }
+                "add_whitelist" if tokens.len() >= 2 => {
+                    let id = tokens[1].trim().to_ascii_lowercase();
+                    if !id.is_empty() && !cfg.whitelist_ids.contains(&id) {
+                        cfg.whitelist_ids.push(id);
+                    }
+                }
+                "sv_characters_file" if tokens.len() >= 2 && !tokens[1].is_empty() => {
+                    cfg.characters_path = Some(PathBuf::from(&tokens[1]));
+                }
+                "sv_economy_file" if tokens.len() >= 2 && !tokens[1].is_empty() => {
+                    cfg.economy_path = Some(PathBuf::from(&tokens[1]));
+                }
+                "sv_disable_sp_economy" if tokens.len() >= 2 => {
+                    if let Some(b) = parse_bool(&tokens[1]) {
+                        cfg.disable_sp_economy = b;
+                    }
+                }
+                "sv_isolate_character_creator_bucket" if tokens.len() >= 2 => {
+                    if let Some(b) = parse_bool(&tokens[1]) {
+                        cfg.isolate_character_creator_bucket = b;
+                    }
+                }
+                "sv_max_egress_bytes_per_sec" if tokens.len() >= 2 => {
+                    if let Ok(v) = tokens[1].parse::<u32>() {
+                        cfg.max_egress_bytes_per_sec = v;
+                    }
+                }
+                "admin_api_token" if tokens.len() >= 2 && !tokens[1].is_empty() => {
+                    cfg.admin_api_token = Some(tokens[1].clone());
+                }
+                "admin_api_bind" if tokens.len() >= 2 && !tokens[1].is_empty() => {
+                    cfg.admin_api_bind = tokens[1].clone();
+                }
+                _ => {}
+            }
+        }
+        if saw_profile && !saw_max_players {
+            cfg.max_players = cfg.profile.default_max_players();
+        }
+        cfg
+    }
+
+    /// Loads `server.toml` from `path`.
+    pub fn load_toml(path: &Path) -> io::Result<Self> {
+        let text = fs::read_to_string(path)?;
+        Ok(Self::parse_toml(&text))
+    }
+
+    /// Loads either `.cfg` (AmericasM directives) or `.toml` automatically based on extension.
+    pub fn load(path: &Path) -> io::Result<Self> {
+        let text = fs::read_to_string(path)?;
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("cfg"))
+        {
+            Ok(Self::parse_cfg(&text))
+        } else {
+            Ok(Self::parse_toml(&text))
+        }
+    }
+
+    /// Clamps configurable numeric fields to safe bounds.
+    pub fn sanitize(&mut self) {
+        self.max_players = self.max_players.clamp(1, MAX_ALLOWED_PLAYERS);
+        self.tick_rate_hz = self.tick_rate_hz.clamp(5, 120);
+        self.client_timeout_ms = self.client_timeout_ms.clamp(500, 300_000);
+        if self.name.is_empty() {
+            self.name = "LARP Server".to_owned();
+        }
+        if self.bind.is_empty() {
+            self.bind = format!("0.0.0.0:{DEFAULT_PORT}");
+        }
+        if self.allowed_client_builds.len() > MAX_ALLOWED_CLIENT_BUILDS {
+            self.allowed_client_builds
+                .truncate(MAX_ALLOWED_CLIENT_BUILDS);
+        }
+        if self.webhook_allowed_hosts.len() > 64 {
+            self.webhook_allowed_hosts.truncate(64);
+        }
+        self.max_connecting_queue = self.max_connecting_queue.clamp(1, 1024);
+        self.connecting_timeout_ms = self.connecting_timeout_ms.clamp(1_000, 300_000);
+        self.traffic_density = if self.traffic_density.is_finite() {
+            self.traffic_density.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        self.ped_density = if self.ped_density.is_finite() {
+            self.ped_density.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        self.time_hour = self.time_hour.min(23);
+        self.time_minute = self.time_minute.min(59);
+        let upper_weather = self.weather.trim().to_ascii_uppercase();
+        if VALID_WORLD_WEATHERS.contains(&upper_weather.as_str()) {
+            self.weather = upper_weather;
+        } else {
+            self.weather = "CLEAR".to_owned();
+        }
+        if !self.disabled_resources.is_empty() {
+            let disabled = &self.disabled_resources;
+            self.ensured_resources.retain(|r| !disabled.contains(r));
+        }
+    }
+
+    /// Discovers modular resource package directories under `resources_dir`,
+    /// honoring `enabled_resources` and `disabled_resources` when configured.
+    pub fn discover_resources(&self) -> Vec<String> {
+        let Ok(entries) = fs::read_dir(&self.resources_dir) else {
+            return Vec::new();
+        };
+        let mut names = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            if let Some(name) = entry.file_name().to_str()
+                && !name.starts_with('.')
+            {
+                let owned = name.to_owned();
+                if self.disabled_resources.contains(&owned) {
+                    continue;
+                }
+                if !self.enabled_resources.is_empty() && !self.enabled_resources.contains(&owned) {
+                    continue;
+                }
+                names.push(owned);
+            }
+        }
+        names.sort();
+        names.truncate(MAX_RESOURCES_IN_WELCOME);
+        names
+    }
+}
+
+fn collect_toml_kv_lines(text: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut pending: Option<(String, String)> = None;
+
+    for raw in text.trim_start_matches('\u{FEFF}').lines() {
+        let cleaned = strip_comment(raw).trim();
+        if let Some((key, mut acc)) = pending.take() {
+            if !cleaned.is_empty() {
+                if !acc.ends_with('[') && !cleaned.starts_with(']') {
+                    acc.push(' ');
+                }
+                acc.push_str(cleaned);
+            }
+            if has_unquoted_close_bracket(&acc) {
+                out.push((key, acc));
+            } else {
+                pending = Some((key, acc));
+            }
+            continue;
+        }
+
+        if cleaned.is_empty() || cleaned.starts_with([';', '[']) {
+            continue;
+        }
+        let Some((key, val)) = cleaned.split_once('=') else {
+            continue;
+        };
+        let val = val.trim();
+        if val.starts_with('[') && !has_unquoted_close_bracket(val) {
+            pending = Some((key.trim().to_owned(), val.to_owned()));
+        } else {
+            out.push((key.trim().to_owned(), val.to_owned()));
+        }
+    }
+    if let Some((key, acc)) = pending {
+        out.push((key, acc));
+    }
+    out
+}
+
+fn has_unquoted_close_bracket(s: &str) -> bool {
+    let mut in_double = false;
+    let mut in_single = false;
+    for ch in s.chars() {
+        match ch {
+            '"' if !in_single => in_double = !in_double,
+            '\'' if !in_double => in_single = !in_single,
+            ']' if !in_double && !in_single => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn parse_string_list(val: &str) -> Vec<String> {
+    let trimmed = val.trim();
+    let inner = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    inner
+        .split(',')
+        .map(|item| unquote(item.trim()).trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn strip_comment(s: &str) -> &str {
+    let mut in_quotes = false;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            '#' if !in_quotes => return &s[..idx],
+            _ => {}
+        }
+    }
+    s
+}
+
+fn strip_cfg_comment(s: &str) -> &str {
+    let mut in_quotes = false;
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => in_quotes = !in_quotes,
+            b'#' if !in_quotes => return &s[..i],
+            b'/' if !in_quotes && i + 1 < bytes.len() && bytes[i + 1] == b'/' => return &s[..i],
+            _ => {}
+        }
+        i += 1;
+    }
+    s
+}
+
+fn tokenize_cfg_line(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    for ch in line.chars() {
+        match ch {
+            '"' => {
+                in_quotes = !in_quotes;
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn unquote(s: &str) -> &str {
+    s.strip_prefix('"')
+        .and_then(|inner| inner.strip_suffix('"'))
+        .or_else(|| s.strip_prefix('\'').and_then(|inner| inner.strip_suffix('\'')))
+        .unwrap_or(s)
+}
+
+fn parse_bool(s: &str) -> Option<bool> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Some(true),
+        "false" | "0" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_server_toml_parses_cleanly_and_matches_example_file() {
+        let example_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("server.example.toml");
+        let example_text = fs::read_to_string(&example_path)
+            .expect("server.example.toml must exist at repository root");
+        assert_eq!(
+            example_text.replace("\r\n", "\n"),
+            DEFAULT_SERVER_TOML.replace("\r\n", "\n"),
+            "server.example.toml must stay byte-identical (modulo CRLF) to DEFAULT_SERVER_TOML"
+        );
+
+        let cfg = ServerConfig::parse_toml(DEFAULT_SERVER_TOML);
+        assert_eq!(cfg.name, "AmericasM Dedicated Server");
+        assert_eq!(cfg.bind, "0.0.0.0:30120");
+        assert_eq!(cfg.profile, ServerProfile::High);
+        assert_eq!(cfg.max_players, 64);
+        assert_eq!(cfg.tick_rate_hz, 25);
+        assert_eq!(cfg.visibility, ServerVisibility::Private);
+        assert_eq!(cfg.masterlist_url, None);
+        assert!(!cfg.whitelist_only);
+        assert_eq!(cfg.preset, WorldPreset::Freeroam);
+        assert!(cfg.enable_police);
+        assert!(cfg.enable_npc_encounters);
+        assert!((cfg.traffic_density - 1.0).abs() < 1e-6);
+        assert!((cfg.ped_density - 1.0).abs() < 1e-6);
+        assert!(cfg.enable_pvp);
+        assert!(cfg.purge_story_hud);
+        assert_eq!(cfg.weather, "CLEAR");
+        assert_eq!(cfg.time_hour, 12);
+        assert_eq!(cfg.time_minute, 0);
+        assert!(!cfg.freeze_clock);
+        assert!(cfg.enable_economy);
+        assert!(cfg.enable_voice);
+        assert_eq!(cfg.enabled_resources.len(), ALL_BUNDLED_RESOURCES.len());
+        assert_eq!(cfg.ensured_resources.len(), ALL_BUNDLED_RESOURCES.len());
+        for &res in ALL_BUNDLED_RESOURCES {
+            assert!(
+                cfg.enabled_resources.iter().any(|r| r == res),
+                "DEFAULT_SERVER_TOML missing bundled resource '{res}'"
+            );
+        }
+    }
+
+    #[test]
+    fn visibility_modes_map_masterlist_and_whitelist_with_explicit_overrides() {
+        let priv_cfg = ServerConfig::parse_toml("visibility = \"private\"\n");
+        assert_eq!(priv_cfg.visibility, ServerVisibility::Private);
+        assert_eq!(priv_cfg.masterlist_url, None);
+        assert!(!priv_cfg.whitelist_only);
+
+        let pub_cfg = ServerConfig::parse_toml("visibility = \"public\"\n");
+        assert_eq!(pub_cfg.visibility, ServerVisibility::Public);
+        assert_eq!(
+            pub_cfg.masterlist_url.as_deref(),
+            Some(DEFAULT_PUBLIC_MASTERLIST_URL)
+        );
+        assert!(!pub_cfg.whitelist_only);
+
+        let wl_cfg = ServerConfig::parse_toml("visibility = \"public-whitelisted\"\n");
+        assert_eq!(wl_cfg.visibility, ServerVisibility::PublicWhitelisted);
+        assert_eq!(
+            wl_cfg.masterlist_url.as_deref(),
+            Some(DEFAULT_PUBLIC_MASTERLIST_URL)
+        );
+        assert!(wl_cfg.whitelist_only);
+
+        // Explicit masterlist_url & whitelist_enabled override visibility defaults cleanly.
+        let custom_cfg = ServerConfig::parse_toml(
+            "visibility = \"public-whitelisted\"\n\
+             masterlist_url = \"http://127.0.0.1:30130\"\n\
+             whitelist_enabled = false\n",
+        );
+        assert_eq!(custom_cfg.visibility, ServerVisibility::PublicWhitelisted);
+        assert_eq!(
+            custom_cfg.masterlist_url.as_deref(),
+            Some("http://127.0.0.1:30130")
+        );
+        assert!(!custom_cfg.whitelist_only);
+    }
+
+    #[test]
+    fn parses_world_ai_toggles_and_resource_exclusions_round_trip() {
+        let toml = r#"
+[server]
+name = "Sunbelt RP"
+visibility = "public"
+
+[world]
+preset = "rp-starter"
+enable_police = false
+enable_npc_encounters = false
+traffic_density = 0.35
+ped_density = 0.25
+enable_pvp = false
+purge_story_hud = true
+weather = "rain"
+time_hour = 21
+time_minute = 45
+freeze_clock = true
+enable_economy = true
+enable_voice = false
+
+[resources]
+enabled_resources = [
+    "americasm-lib",
+    "americasm-chat",
+    "americasm-economy",
+]
+disabled_resources = ["americasm-economy"]
+"#;
+        let mut cfg = ServerConfig::parse_toml(toml);
+        cfg.sanitize();
+
+        assert_eq!(cfg.name, "Sunbelt RP");
+        assert_eq!(cfg.preset, WorldPreset::RpStarter);
+        assert!(!cfg.enable_police);
+        assert!(!cfg.enable_npc_encounters);
+        assert!((cfg.traffic_density - 0.35).abs() < 1e-5);
+        assert!((cfg.ped_density - 0.25).abs() < 1e-5);
+        assert!(!cfg.enable_pvp);
+        assert!(cfg.purge_story_hud);
+        assert_eq!(cfg.weather, "RAIN");
+        assert_eq!(cfg.time_hour, 21);
+        assert_eq!(cfg.time_minute, 45);
+        assert!(cfg.freeze_clock);
+        assert!(cfg.enable_economy);
+        assert!(cfg.disable_sp_economy);
+        assert!(!cfg.enable_voice);
+        assert_eq!(cfg.ensured_resources, vec!["americasm-lib", "americasm-chat"]);
+        assert_eq!(
+            cfg.replicated_convars.get("world_weather").map(String::as_str),
+            Some("RAIN")
+        );
+        assert_eq!(
+            cfg.replicated_convars
+                .get("world_enable_police")
+                .map(String::as_str),
+            Some("false")
+        );
+    }
+
+    #[test]
+    fn write_default_server_toml_auto_generates_once_and_never_clobbers() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "cta_default_toml_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&tmp_dir);
+        let cfg_path = tmp_dir.join("server.toml");
+        let _ = fs::remove_file(&cfg_path);
+
+        assert!(
+            write_default_server_toml(&cfg_path).expect("write first time"),
+            "first call should create server.toml"
+        );
+        let loaded = ServerConfig::load(&cfg_path).expect("load generated server.toml");
+        assert_eq!(loaded.name, "AmericasM Dedicated Server");
+        assert_eq!(loaded.enabled_resources.len(), ALL_BUNDLED_RESOURCES.len());
+
+        // Overwrite with custom content and confirm a second call refuses to clobber it!
+        fs::write(&cfg_path, "name = \"Custom Host\"\n").unwrap();
+        assert!(
+            !write_default_server_toml(&cfg_path).expect("second call must not fail"),
+            "existing server.toml must never be overwritten"
+        );
+        let reloaded = ServerConfig::load(&cfg_path).expect("reload custom");
+        assert_eq!(reloaded.name, "Custom Host");
+
+        let _ = fs::remove_file(&cfg_path);
+        let _ = fs::remove_dir(&tmp_dir);
+    }
+}

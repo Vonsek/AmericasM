@@ -1,15 +1,15 @@
 # AmericasM Linux Stack (non-root UID 10001)
 # Required environment variables (pass via `.env` or shell, NEVER commit real tokens):
-#   CTA_ADMIN_API_TOKEN - Shared Bearer secret between larp-server & cta-webpanel
+#   CTA_ADMIN_API_TOKEN - Shared Bearer secret between americasm-server & americasm-webpanel
 
 services:
-  larp-server:
+  americasm-server:
     build:
       context: ..
       dockerfile: docker/Dockerfile
     image: americasm-stack:latest
     user: "10001:10001"
-    entrypoint: ["/usr/local/bin/larp-server"]
+    entrypoint: ["/usr/local/bin/americasm-server"]
     command:
       - "--bind"
       - "0.0.0.0:30120"
@@ -39,18 +39,18 @@ services:
       - ALL
     restart: unless-stopped
 
-  cta-webpanel:
+  americasm-webpanel:
     build:
       context: ..
       dockerfile: docker/Dockerfile
     image: americasm-stack:latest
     user: "10001:10001"
-    entrypoint: ["/usr/local/bin/cta-webpanel"]
+    entrypoint: ["/usr/local/bin/americasm-webpanel"]
     command:
       - "--bind"
       - "0.0.0.0:30140"
       - "--api-url"
-      - "http://larp-server:30123"
+      - "http://americasm-server:30123"
       - "--audit-log"
       - "/var/lib/americasm/data/admin_audit.jsonl"
     environment:
@@ -61,7 +61,7 @@ services:
     volumes:
       - server_data:/var/lib/americasm/data:ro
     depends_on:
-      - larp-server
+      - americasm-server
     read_only: true
     security_opt:
       - no-new-privileges:true

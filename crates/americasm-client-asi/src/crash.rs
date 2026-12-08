@@ -1,0 +1,365 @@
+//! Windows Vectored Exception Handler (VEH) crash-log recorder for `americasm.asi`.
+//!
+//! - Installed ONLY when multiplayer is enabled (100% dormant in singleplayer — NEVER touches SP `data\`).
+//! - Writes fatal exception diagnostics exclusively to `<data_mp_dir>/asi-crash.log`.
+//! - Ignores benign C++ / debugger exceptions (`0xE06D7363`, `0x406D1388`, breakpoints).
+//! - Always returns `EXCEPTION_CONTINUE_SEARCH` so OS/emulator/debugger crash handling stays intact.
+
+use std::fs::OpenOptions;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+/// Filename inside `<data_mp_dir>` where fatal VEH diagnostics are appended.
+pub const CRASH_LOG_FILENAME: &str = "asi-crash.log";
+
+/// Maximum UTF-16 code units stored for the pre-encoded lock-free VEH crash log path.
+const MAX_CRASH_PATH_U16: usize = 520;
+
+static CRASH_LOG_PATH: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+static CRASH_LOG_UTF16: [AtomicU16; MAX_CRASH_PATH_U16] =
+    [const { AtomicU16::new(0) }; MAX_CRASH_PATH_U16];
+static CRASH_LOG_UTF16_READY: AtomicBool = AtomicBool::new(false);
+static TITLE_BASE_FOR_CRASH: AtomicUsize = AtomicUsize::new(0);
+static TITLE_SIZE_FOR_CRASH: AtomicUsize = AtomicUsize::new(0);
+static VEH_HANDLE: AtomicUsize = AtomicUsize::new(0);
+static CRASH_ALREADY_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// Returns `true` ONLY for genuinely fatal hardware/memory exceptions that should be recorded
+/// in `data-mp/asi-crash.log` (filters out C++ EH `0xE06D7363`, thread-naming `0x406D1388`, etc.).
+pub const fn is_fatal_exception_code(code: u32) -> bool {
+    matches!(
+        code,
+        0xC000_0005 // STATUS_ACCESS_VIOLATION
+            | 0xC000_00FD // STATUS_STACK_OVERFLOW
+            | 0xC000_001D // STATUS_ILLEGAL_INSTRUCTION
+            | 0xC000_0096 // STATUS_PRIVILEGED_INSTRUCTION
+            | 0xC000_0006 // STATUS_IN_PAGE_ERROR
+            | 0xC000_0094 // STATUS_INTEGER_DIVIDE_BY_ZERO
+            | 0xC000_008C // STATUS_ARRAY_BOUNDS_EXCEEDED
+            | 0xC000_0409 // STATUS_STACK_BUFFER_OVERRUN
+    )
+}
+
+/// Zero-allocation stack-buffer writer used inside the VEH handler so fatal crashes
+/// (including `STATUS_STACK_OVERFLOW` and heap-lock faults) never allocate or lock `stderr`.
+struct StackBufWriter<'a> {
+    buf: &'a mut [u8],
+    pos: usize,
+}
+
+impl<'a> StackBufWriter<'a> {
+    fn new(buf: &'a mut [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    fn push_bytes(&mut self, src: &[u8]) {
+        let avail = self.buf.len().saturating_sub(self.pos);
+        let n = src.len().min(avail);
+        if n > 0 {
+            self.buf[self.pos..self.pos + n].copy_from_slice(&src[..n]);
+            self.pos += n;
+        }
+    }
+
+    fn push_hex(&mut self, val: u64, digits: usize) {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut tmp = [b'0'; 16];
+        let d = digits.min(16);
+        for i in 0..d {
+            let shift = (d - 1 - i) * 4;
+            tmp[i] = HEX[((val >> shift) & 0x0f) as usize];
+        }
+        self.push_bytes(&tmp[..d]);
+    }
+}
+
+/// Formats a concise, single-block English crash diagnostic report directly into a
+/// caller-owned stack buffer with **zero** heap allocations and **zero** locks.
+/// Returns the number of ASCII bytes written into `buf`.
+pub fn format_crash_report_buf(
+    buf: &mut [u8],
+    exception_code: u32,
+    rip: u64,
+    rsp: u64,
+    fault_addr: Option<u64>,
+    title_base: usize,
+    title_size: usize,
+) -> usize {
+    let mut w = StackBufWriter::new(buf);
+    w.push_bytes(b"[cta-mp-veh] FATAL exception=0x");
+    w.push_hex(u64::from(exception_code), 8);
+    w.push_bytes(b" rip=0x");
+    w.push_hex(rip, 16);
+    w.push_bytes(b" (");
+    if title_base != 0
+        && (rip as usize) >= title_base
+        && (rip as usize) < title_base.saturating_add(title_size)
+    {
+        w.push_bytes(b"title+0x");
+        w.push_hex(((rip as usize) - title_base) as u64, 8);
+    } else {
+        w.push_bytes(b"outside-title");
+    }
+    w.push_bytes(b") rsp=0x");
+    w.push_hex(rsp, 16);
+    w.push_bytes(b" fault_addr=");
+    match fault_addr {
+        Some(a) => {
+            w.push_bytes(b"0x");
+            w.push_hex(a, 16);
+        }
+        None => w.push_bytes(b"n/a"),
+    }
+    w.push_bytes(b" title_base=0x");
+    w.push_hex(title_base as u64, 16);
+    w.push_bytes(b"\n");
+    w.pos
+}
+
+/// Formats a concise, single-block English crash diagnostic report suitable for `asi-crash.log`.
+pub fn format_crash_report(
+    exception_code: u32,
+    rip: u64,
+    rsp: u64,
+    fault_addr: Option<u64>,
+    title_base: usize,
+    title_size: usize,
+) -> String {
+    let mut buf = [0u8; 256];
+    let n = format_crash_report_buf(
+        &mut buf,
+        exception_code,
+        rip,
+        rsp,
+        fault_addr,
+        title_base,
+        title_size,
+    );
+    String::from_utf8_lossy(&buf[..n]).into_owned()
+}
+
+/// Appends a formatted crash report cleanly into `path` (creating parent MP directory if needed).
+pub fn write_crash_log_to(path: &Path, report: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    file.write_all(report.as_bytes())?;
+    file.flush()
+}
+
+/// Updates the active title image span so VEH crash reports include exact module-relative RVAs.
+pub fn set_title_span(base: usize, size: usize) {
+    TITLE_BASE_FOR_CRASH.store(base, Ordering::Release);
+    TITLE_SIZE_FOR_CRASH.store(size, Ordering::Release);
+}
+
+#[cfg(windows)]
+fn store_utf16_crash_path(log_path: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+    CRASH_LOG_UTF16_READY.store(false, Ordering::Release);
+    let mut idx = 0usize;
+    for unit in log_path.as_os_str().encode_wide() {
+        if idx + 1 >= MAX_CRASH_PATH_U16 {
+            return;
+        }
+        CRASH_LOG_UTF16[idx].store(unit, Ordering::Relaxed);
+        idx += 1;
+    }
+    CRASH_LOG_UTF16[idx].store(0, Ordering::Relaxed);
+    CRASH_LOG_UTF16_READY.store(idx > 0, Ordering::Release);
+}
+
+/// Installs the Windows VEH crash-log handler targeting `<data_mp_dir>/asi-crash.log`.
+/// Safe to call multiple times (updates target path without registering duplicate VEH handlers).
+pub fn install_veh_crash_handler(data_mp_dir: &Path) -> PathBuf {
+    let _ = std::fs::create_dir_all(data_mp_dir);
+    let log_path = data_mp_dir.join(CRASH_LOG_FILENAME);
+    let cell = CRASH_LOG_PATH.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = cell.lock() {
+        *guard = Some(log_path.clone());
+    }
+    #[cfg(windows)]
+    store_utf16_crash_path(&log_path);
+    CRASH_ALREADY_LOGGED.store(false, Ordering::Release);
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        if VEH_HANDLE.load(Ordering::Acquire) == 0 {
+            // SAFETY: `veh_handler` has exact `PVECTORED_EXCEPTION_HANDLER` ABI, performs zero
+            // heap allocations / zero Rust locks, and always returns `EXCEPTION_CONTINUE_SEARCH`.
+            let handle = unsafe {
+                windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler(
+                    0,
+                    Some(veh_handler),
+                )
+            };
+            if !handle.is_null() {
+                let prev = VEH_HANDLE.swap(handle as usize, Ordering::AcqRel);
+                if prev != 0 {
+                    unsafe {
+                        windows_sys::Win32::System::Diagnostics::Debug::RemoveVectoredExceptionHandler(
+                            prev as *mut core::ffi::c_void,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    log_path
+}
+
+/// Removes the installed Windows VEH crash-log handler (called on explicit `FreeLibrary` detach).
+pub fn uninstall_veh_crash_handler() {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        let handle = VEH_HANDLE.swap(0, Ordering::AcqRel);
+        if handle != 0 {
+            // SAFETY: `handle` was returned by `AddVectoredExceptionHandler` and swapped atomically.
+            unsafe {
+                windows_sys::Win32::System::Diagnostics::Debug::RemoveVectoredExceptionHandler(
+                    handle as *mut core::ffi::c_void,
+                );
+            }
+        }
+    }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+unsafe fn write_crash_report_raw_win32(bytes: &[u8]) {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+
+    const FILE_APPEND_DATA: u32 = 0x0004;
+    const FILE_SHARE_READ: u32 = 0x0001;
+    const FILE_SHARE_WRITE: u32 = 0x0002;
+    const OPEN_ALWAYS: u32 = 4;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x0080;
+    const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *const core::ffi::c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: *mut core::ffi::c_void,
+        ) -> *mut core::ffi::c_void;
+        fn WriteFile(
+            h_file: *mut core::ffi::c_void,
+            lp_buffer: *const u8,
+            n_number_of_bytes_to_write: u32,
+            lp_number_of_bytes_written: *mut u32,
+            lp_overlapped: *mut core::ffi::c_void,
+        ) -> i32;
+        fn GetStdHandle(n_std_handle: u32) -> *mut core::ffi::c_void;
+    }
+
+    if CRASH_LOG_UTF16_READY.load(Ordering::Acquire) {
+        let mut path_buf = [0u16; MAX_CRASH_PATH_U16];
+        for (dst, src) in path_buf.iter_mut().zip(CRASH_LOG_UTF16.iter()) {
+            let v = src.load(Ordering::Relaxed);
+            *dst = v;
+            if v == 0 {
+                break;
+            }
+        }
+        path_buf[MAX_CRASH_PATH_U16 - 1] = 0;
+        let h = unsafe {
+            CreateFileW(
+                path_buf.as_ptr(),
+                FILE_APPEND_DATA,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                core::ptr::null(),
+                OPEN_ALWAYS,
+                FILE_ATTRIBUTE_NORMAL,
+                core::ptr::null_mut(),
+            )
+        };
+        if !h.is_null() && h != INVALID_HANDLE_VALUE {
+            let mut written = 0u32;
+            unsafe {
+                let _ = WriteFile(
+                    h,
+                    bytes.as_ptr(),
+                    bytes.len() as u32,
+                    &mut written,
+                    core::ptr::null_mut(),
+                );
+                let _ = CloseHandle(h);
+            }
+        }
+    }
+
+    // Best-effort lock-free write to raw Win32 STD_ERROR_HANDLE (bypasses Rust stderr Mutex).
+    let stderr_h = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
+    if !stderr_h.is_null() && stderr_h != INVALID_HANDLE_VALUE {
+        let mut written = 0u32;
+        unsafe {
+            let _ = WriteFile(
+                stderr_h,
+                bytes.as_ptr(),
+                bytes.len() as u32,
+                &mut written,
+                core::ptr::null_mut(),
+            );
+        }
+    }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+unsafe extern "system" fn veh_handler(
+    info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
+) -> i32 {
+    const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
+
+    if info.is_null() {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    // SAFETY: Windows OS provides valid `EXCEPTION_POINTERS` to VEH callbacks;
+    // zero heap allocations and zero Rust locks are executed here.
+    let rec_ptr = unsafe { (*info).ExceptionRecord };
+    let ctx_ptr = unsafe { (*info).ContextRecord };
+    if rec_ptr.is_null() {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    let code = unsafe { (*rec_ptr).ExceptionCode as u32 };
+    if !is_fatal_exception_code(code) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    // Guard against recursive exception logging.
+    if CRASH_ALREADY_LOGGED.swap(true, Ordering::AcqRel) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+
+    let rip = if !ctx_ptr.is_null() {
+        unsafe { (*ctx_ptr).Rip }
+    } else {
+        unsafe { (*rec_ptr).ExceptionAddress as u64 }
+    };
+    let rsp = if !ctx_ptr.is_null() {
+        unsafe { (*ctx_ptr).Rsp }
+    } else {
+        0
+    };
+    let num_params = unsafe { (*rec_ptr).NumberParameters };
+    let fault_addr = if (code == 0xC000_0005 || code == 0xC000_0006) && num_params >= 2 {
+        Some(unsafe { (*rec_ptr).ExceptionInformation[1] as u64 })
+    } else {
+        None
+    };
+
+    let base = TITLE_BASE_FOR_CRASH.load(Ordering::Acquire);
+    let size = TITLE_SIZE_FOR_CRASH.load(Ordering::Acquire);
+    let mut stack_buf = [0u8; 256];
+    let n = format_crash_report_buf(&mut stack_buf, code, rip, rsp, fault_addr, base, size);
+    unsafe { write_crash_report_raw_win32(&stack_buf[..n]) };
+    EXCEPTION_CONTINUE_SEARCH
+}

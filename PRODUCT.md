@@ -7,7 +7,7 @@ web and in-game overlay
 ## Users
 
 1. **Players** launching AmericasM into dedicated multiplayer servers: discovering public and whitelisted servers in the Startup Server Browser, connecting through the Custom Loading Screen, building characters in the Character Creator, and playing with live HUD overlays (Cash/Bank, Chat, Scoreboard, 3D Proximity Voice, NUI).
-2. **Server Administrators** operating dedicated AmericasM servers via the Admin Control WebPanel (`apps/cta-webpanel`): toggling modular Lua 5.4 resources and presets, managing live players, whitelists, and bans, tailing console logs, and reviewing audit history.
+2. **Server Administrators** operating dedicated AmericasM servers via the Admin Control WebPanel (`apps/americasm-webpanel`): toggling modular Lua 5.4 resources and presets, managing live players, whitelists, and bans, tailing console logs, and reviewing audit history.
 3. **Directory Operators** running a compatible server directory backend: tracking live verified servers, UDP liveness probes, and moderation rules.
 
 ## Product Purpose
@@ -20,8 +20,8 @@ A clean-room, self-hostable Rust multiplayer runtime and scripting ecosystem com
 
 ## Operating Context
 
-- **In-game surfaces (`resources/cta-core-ui/ui/*`, host overlay integrations):** Rendered over a 1080p full-screen 3D viewport (host overlay + WebView2 NUI), viewed at arm's length on desktop monitors during play sessions.
-- **Web surfaces (`apps/cta-webpanel/web/*`):** Vanilla static HTML/CSS/ES modules served directly by Rust HTTP servers behind strict Content Security Policy (`default-src 'self'`, zero `'unsafe-inline'`, zero external CDN scripts or styles).
+- **In-game surfaces (`resources/americasm-core-ui/ui/*`, host overlay integrations):** Rendered over a 1080p full-screen 3D viewport (host overlay + WebView2 NUI), viewed at arm's length on desktop monitors during play sessions.
+- **Web surfaces (`apps/americasm-webpanel/web/*`):** Vanilla static HTML/CSS/ES modules served directly by Rust HTTP servers behind strict Content Security Policy (`default-src 'self'`, zero `'unsafe-inline'`, zero external CDN scripts or styles).
 
 ## Capabilities and Constraints
 
