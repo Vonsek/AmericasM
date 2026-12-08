@@ -101,9 +101,13 @@ pub const SCR_THREAD_STATE_OFF: usize = 0x344;
 /// Value written to `scrThread::m_State` (`5`: terminated/killable; `GtaThread::Tick` skips and `CreateThread` recycles).
 pub const SCR_THREAD_STATE_KILLED: u8 = 5;
 
-/// Optional allowlist of script program hashes permitted to run under `JustNoScript`.
-/// Empty by default so zero stock SP/Prologue scripts ever execute in MP mode.
-pub const MP_SCRIPT_ALLOWLIST: &[u32] = &[];
+/// Allowlist of core engine persistent script hashes permitted to run under `JustNoScript`.
+///
+/// - `0xb407_af85`: core engine persistent/world-render-init script (required for full 3D world
+///   drawcalls; blocking it leaves the renderer stuck at ~36 draws/frame).
+///
+/// All SP Story / Prologue scripts (including `Story000` `0x5b5e_effe`) remain 100% suppressed.
+pub const MP_SCRIPT_ALLOWLIST: &[u32] = &[0xb407_af85];
 
 /// 16-byte aligned `Vec4` required by RAGE9 `vmovaps` calls (`SetPosAndVel`, `RequestCollisionAtCoord`,
 /// `HasCollisionLoadedAround`, `CGame::CreatePlayer`, `CPed::Teleport`, `g_DefaultSpawnPos`).
@@ -115,6 +119,7 @@ const _: () = assert!(std::mem::align_of::<AlignedVec4>() == 16);
 const _: () = assert!(std::mem::size_of::<AlignedVec4>() == 16);
 
 static JUST_NO_SCRIPT_ACTIVE: AtomicBool = AtomicBool::new(false);
+static JUST_NO_SCRIPT_OBSERVE_ONLY: AtomicBool = AtomicBool::new(false);
 static JUST_NO_SCRIPT_SUPPRESSED_COUNT: AtomicU64 = AtomicU64::new(0);
 static STARTUP_SCRIPT_SKIPPED_COUNT: AtomicU64 = AtomicU64::new(0);
 
@@ -212,12 +217,25 @@ impl JustNoScriptHooks {
     ) -> Self {
         if !mp_enabled {
             JUST_NO_SCRIPT_ACTIVE.store(false, Ordering::Release);
+            JUST_NO_SCRIPT_OBSERVE_ONLY.store(false, Ordering::Release);
             return Self {
                 _scr_thread_run_hook: None,
                 _start_startup_script_hook: None,
                 installed_count: 0,
             };
         }
+        let env_mode = std::env::var("AMERICASM_JUST_NO_SCRIPT").unwrap_or_default();
+        if env_mode.eq_ignore_ascii_case("0") || env_mode.eq_ignore_ascii_case("off") {
+            JUST_NO_SCRIPT_ACTIVE.store(false, Ordering::Release);
+            JUST_NO_SCRIPT_OBSERVE_ONLY.store(false, Ordering::Release);
+            return Self {
+                _scr_thread_run_hook: None,
+                _start_startup_script_hook: None,
+                installed_count: 0,
+            };
+        }
+        let observe_only = env_mode.eq_ignore_ascii_case("log");
+        JUST_NO_SCRIPT_OBSERVE_ONLY.store(observe_only, Ordering::Release);
         JUST_NO_SCRIPT_SUPPRESSED_COUNT.store(0, Ordering::Relaxed);
         STARTUP_SCRIPT_SKIPPED_COUNT.store(0, Ordering::Relaxed);
         JUST_NO_SCRIPT_ACTIVE.store(true, Ordering::Release);
@@ -302,6 +320,23 @@ extern "C" fn on_scr_thread_run_before(regs: *mut HookRegs, _user: usize) {
         }
         // SAFETY: `regs` is our valid 16-byte aligned `HookRegs` frame; `rcx = scrVMContext*`.
         let r = unsafe { &mut *regs };
+        if JUST_NO_SCRIPT_OBSERVE_ONLY.load(Ordering::Relaxed) {
+            let vm_ctx = r.rcx as usize;
+            if is_plausible_user_ptr(vm_ctx) && is_readable_range(vm_ctx, 0x18) {
+                let thread = unsafe { ((vm_ctx + SCR_VM_CTX_OWNER_THREAD_OFF) as *const usize).read_unaligned() };
+                if is_plausible_user_ptr(thread) && is_readable_range(thread, SCR_THREAD_STATE_OFF + 4) {
+                    let prog_hash = unsafe { ((thread + SCR_THREAD_PROG_HASH_OFF) as *const u32).read_unaligned() };
+                    let count = JUST_NO_SCRIPT_SUPPRESSED_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+                    if count <= 32 || count.is_multiple_of(256) {
+                        crate::diag_log::log(
+                            "just_no_script",
+                            &format!("[just_no_script] observe prog_hash=0x{prog_hash:08x} total={count}"),
+                        );
+                    }
+                }
+            }
+            return;
+        }
         if let Some(prog_hash) = suppress_vm_context_if_blocked(r.rcx as usize, true) {
             r.skip_call = 1;
             let count = JUST_NO_SCRIPT_SUPPRESSED_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
@@ -324,6 +359,14 @@ extern "C" fn on_start_startup_script_before(regs: *mut HookRegs, _user: usize) 
         }
         // SAFETY: `regs` is our valid 16-byte aligned `HookRegs` frame.
         let r = unsafe { &mut *regs };
+        if JUST_NO_SCRIPT_OBSERVE_ONLY.load(Ordering::Relaxed) {
+            let count = STARTUP_SCRIPT_SKIPPED_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+            crate::diag_log::log(
+                "just_no_script",
+                &format!("[just_no_script] observe CTheScripts::StartStartupScript count={count}"),
+            );
+            return;
+        }
         r.skip_call = 1;
         let count = STARTUP_SCRIPT_SKIPPED_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
         crate::diag_log::log(
@@ -721,14 +764,13 @@ impl BootEngineOps for EngineBootOps<'_> {
     }
 
     fn load_all_requested_objects(&mut self) -> bool {
-        let Some(rva) = self.title.save_free_boot.streaming_load_all_requested else {
-            return false;
-        };
-        type LoadAllFn = unsafe extern "C" fn();
-        let f: LoadAllFn = unsafe { std::mem::transmute(self.title.base.wrapping_add(rva)) };
-        // SAFETY: called on main script tick thread at bounded intervals.
-        unsafe { f() };
-        true
+        // NOTE: Do NOT call synchronous `CStreaming::LoadAllRequestedObjects` (`0x01dc36e0` /
+        // `0x01c82b20`) from inside `on_script_tick`! On Scarlett master builds its internal
+        // render-flush helper (`0x01e10090`) triggers an `int3` (`0x80000003`) assertion when
+        // invoked mid-script-tick. Instead, rely on the engine's own per-frame asynchronous
+        // streaming pump driven by `CFocusEntityMgr::SetPosAndVel` + `RequestCollisionAtCoord`,
+        // polling `HasCollisionLoadedAround` cleanly across ticks.
+        self.title.save_free_boot.streaming_load_all_requested.is_some()
     }
 
     fn has_collision_loaded_around(&self, pos: [f32; 3], radius: f32) -> Option<bool> {

@@ -2119,11 +2119,16 @@ impl StandaloneWorldSync {
         if self.pending_ped_models.len() >= MAX_PENDING_MODEL_REQUESTS {
             return None;
         }
-        let (_, fw_model_id, model_type) =
-            unsafe { engine_get_model_info_from_hash(base, ws, model_hash) }?;
-        if model_type != MODEL_TYPE_PED {
-            return None;
-        }
+        let resolved = unsafe { engine_get_model_info_from_hash(base, ws, model_hash) }
+            .filter(|&(_, _, mt)| mt == MODEL_TYPE_PED)
+            .or_else(|| {
+                let fallback = crate::overlay_ui::DEFAULT_RP_PED_MODEL;
+                (model_hash != fallback)
+                    .then(|| unsafe { engine_get_model_info_from_hash(base, ws, fallback) })
+                    .flatten()
+                    .filter(|&(_, _, mt)| mt == MODEL_TYPE_PED)
+            });
+        let (_, fw_model_id, _) = resolved?;
         let var12 = unsafe { engine_gen_default_ped_variation(base, ws, fw_model_id) };
         let mut req = Box::new(PedModelRequestBuf::zeroed());
         unsafe { engine_ped_model_request_async(base, ws, &mut req, fw_model_id, &var12) };
