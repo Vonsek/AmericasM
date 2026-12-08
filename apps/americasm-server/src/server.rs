@@ -6662,7 +6662,8 @@ impl Server {
             if !self.scratch_migrations.is_empty() {
                 let mut migrations = std::mem::take(&mut self.scratch_migrations);
                 for transfer in migrations.drain(..) {
-                    self.broadcast_reliable(ReliableMsg::OwnershipTransfer(transfer), None, now);
+                    let bucket = self.entity_authority.bucket_of(transfer.net_id);
+                    self.broadcast_reliable_in_bucket(bucket, ReliableMsg::OwnershipTransfer(transfer), None, now);
                 }
                 self.scratch_migrations = migrations;
             }
@@ -6982,7 +6983,8 @@ impl Server {
             .entity_authority
             .migrate_on_disconnect_in_bucket(client_id, &remaining_players);
         for transfer in ownership_transfers {
-            self.broadcast_reliable(ReliableMsg::OwnershipTransfer(transfer), None, now);
+            let bucket = self.entity_authority.bucket_of(transfer.net_id);
+            self.broadcast_reliable_in_bucket(bucket, ReliableMsg::OwnershipTransfer(transfer), None, now);
         }
         if reason == "timeout" || reason.starts_with("temp-banned:") {
             let pkt = client.reliable.queue_reliable(
