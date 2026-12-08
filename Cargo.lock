@@ -36,7 +36,7 @@ dependencies = [
 
 [[package]]
 name = "americasm-aob"
-version = "1.1.4"
+version = "1.1.5"
 dependencies = [
  "memchr",
  "thiserror",
@@ -44,7 +44,7 @@ dependencies = [
 
 [[package]]
 name = "americasm-api-docgen"
-version = "1.1.4"
+version = "1.1.5"
 dependencies = [
  "americasm-scripting",
  "clap",
@@ -52,7 +52,7 @@ dependencies = [
 
 [[package]]
 name = "americasm-browser"
-version = "1.1.4"
+version = "1.1.5"
 dependencies = [
  "americasm-proto",
  "thiserror",
@@ -60,7 +60,7 @@ dependencies = [
 
 [[package]]
 name = "americasm-client-asi"
-version = "1.1.4"
+version = "1.1.5"
 dependencies = [
  "americasm-aob",
  "americasm-browser",
@@ -79,7 +79,7 @@ dependencies = [
 
 [[package]]
 name = "americasm-diag"
-version = "1.1.4"
+version = "1.1.5"
 dependencies = [
  "blake3",
  "clap",
@@ -88,7 +88,7 @@ dependencies = [
 
 [[package]]
 name = "americasm-hook"
-version = "1.1.4"
+version = "1.1.5"
 dependencies = [
  "iced-x86",
  "thiserror",
@@ -97,7 +97,7 @@ dependencies = [
 
 [[package]]
 name = "americasm-installer"
-version = "1.1.4"
+version = "1.1.5"
 dependencies = [
  "americasm-proto",
  "anyhow",
@@ -108,7 +108,7 @@ dependencies = [
 
 [[package]]
 name = "americasm-nui"
-version = "1.1.4"
+version = "1.1.5"
 dependencies = [
  "americasm-proto",
  "americasm-resources",
@@ -120,7 +120,7 @@ dependencies = [
 
 [[package]]
 name = "americasm-proto"
-version = "1.1.4"
+version = "1.1.5"
 dependencies = [
  "blake3",
  "chacha20poly1305",
@@ -133,7 +133,7 @@ dependencies = [
 
 [[package]]
 name = "americasm-resources"
-version = "1.1.4"
+version = "1.1.5"
 dependencies = [
  "blake3",
  "thiserror",
@@ -141,7 +141,7 @@ dependencies = [
 
 [[package]]
 name = "americasm-script-lua"
-version = "1.1.4"
+version = "1.1.5"
 dependencies = [
  "americasm-proto",
  "americasm-resources",
@@ -152,7 +152,7 @@ dependencies = [
 
 [[package]]
 name = "americasm-scripting"
-version = "1.1.4"
+version = "1.1.5"
 dependencies = [
  "americasm-proto",
  "americasm-resources",
@@ -161,7 +161,7 @@ dependencies = [
 
 [[package]]
 name = "americasm-server"
-version = "1.1.4"
+version = "1.1.5"
 dependencies = [
  "americasm-proto",
  "americasm-resources",
@@ -178,7 +178,7 @@ dependencies = [
 
 [[package]]
 name = "americasm-vfs"
-version = "1.1.4"
+version = "1.1.5"
 dependencies = [
  "americasm-proto",
  "americasm-resources",
@@ -188,7 +188,7 @@ dependencies = [
 
 [[package]]
 name = "americasm-voice"
-version = "1.1.4"
+version = "1.1.5"
 dependencies = [
  "americasm-proto",
  "opus-pure",
@@ -199,7 +199,7 @@ dependencies = [
 
 [[package]]
 name = "americasm-webpanel"
-version = "1.1.4"
+version = "1.1.5"
 dependencies = [
  "americasm-proto",
  "americasm-resources",

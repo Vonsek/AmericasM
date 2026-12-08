@@ -214,6 +214,11 @@ pub struct ResolvedExtendedSync {
     pub player_switch_disabled: Option<usize>,
     pub ui_feed_process_queue_site: Option<usize>,
     pub anim_scene_script_start_site: Option<usize>,
+    // Frontend / loading-screen & pause state flags (keeps `world_ready` dormant until loading finishes).
+    pub ui_frontend_active: Option<usize>,
+    pub user_pause: Option<usize>,
+    pub menu_pause: Option<usize>,
+    pub sys_pause: Option<usize>,
 }
 
 impl ResolvedExtendedSync {
@@ -248,6 +253,10 @@ impl ResolvedExtendedSync {
             player_switch_disabled: get(&["player_switch_disabled"]),
             ui_feed_process_queue_site: get(&["ui_feed_process_queue_site"]),
             anim_scene_script_start_site: get(&["anim_scene_script_start_site"]),
+            ui_frontend_active: get(&["ui_frontend_active"]),
+            user_pause: get(&["user_pause"]),
+            menu_pause: get(&["menu_pause"]),
+            sys_pause: get(&["sys_pause"]),
         }
     }
 

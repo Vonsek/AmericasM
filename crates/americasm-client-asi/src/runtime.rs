@@ -20,6 +20,7 @@ use americasm_proto::{
     PlayerState, ServerRespawn, VehicleState, VoiceRange, WorldSyncEvent,
     normalize_server_endpoint, player_flags,
 };
+use americasm_scripting::{ScriptValue, decode_script_args};
 use americasm_voice::{AudioBackendMode, ListenerPose, LiveAudioConfig, LiveAudioEngine};
 
 use crate::client_resources::{ClientResourceManager, ClientScriptFlush, LocalPlayerNativeState};
@@ -44,6 +45,10 @@ const BLIP_STRIDE: usize = 0x150;
 /// Minimum occupied entries in `PED_POOL` before considering the world loaded (avoids
 /// triggering story-block on loading screens per `#77`).
 const WORLD_READY_MIN_PEDS: u32 = 4;
+
+/// Continuous in-play settle duration required before enabling story purge, script blocking,
+/// and `world_create_player` model swaps (prevents deadlocking native loading-screen fade-out).
+const WORLD_READY_SETTLE: Duration = Duration::from_secs(5);
 
 /// Default story/mission/prologue script program hashes blocked once
 /// `world_ready` is true and `switches.disable_story_missions` is enabled.
@@ -328,6 +333,7 @@ pub struct AsiRuntime {
     connected_at: Option<Instant>,
     entered_world_notified: bool,
     world_ready: bool,
+    world_ready_since: Option<Instant>,
     character_locked: bool,
     last_error: Option<String>,
     scratch_remote_peds: Vec<(PlayerId, PlayerState)>,
@@ -381,6 +387,7 @@ impl AsiRuntime {
             connected_at: None,
             entered_world_notified: false,
             world_ready: false,
+            world_ready_since: None,
             character_locked: false,
             last_error: None,
             scratch_remote_peds: Vec::new(),
@@ -994,6 +1001,7 @@ pub fn detach() {
         rt.script_hook = None;
         rt.title = None;
         rt.world_ready = false;
+        rt.world_ready_since = None;
         rt.pending_despawn_all = false;
         rt.pending_respawn = None;
         rt.pending_force_teleport = None;
@@ -1223,6 +1231,18 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
                 name,
                 payload,
             } => {
+                if name == "cta:spawn:ServerRespawn"
+                    && let Some(respawn) = parse_lua_server_respawn(&payload)
+                {
+                    crate::diag_log::log(
+                        "server_respawn_queued",
+                        &format!(
+                            "source=lua pos=[{:.1},{:.1},{:.1}] hdg={:.2}",
+                            respawn.pos[0], respawn.pos[1], respawn.pos[2], respawn.heading
+                        ),
+                    );
+                    rt.pending_respawn = Some(respawn);
+                }
                 let flush = rt
                     .resources
                     .dispatch_server_net_event(sender_id, &name, &payload);
@@ -1387,21 +1407,42 @@ fn run_script_tick_inner(paused: bool) {
     }
 
     let now = Instant::now();
-    // Safely read LOCAL_PLAYER (untagged) and verify `in_play` (present in `PED_POOL` + occupancy >= 4).
+    // Safely read LOCAL_PLAYER (untagged) and verify `in_play` (not on loading/frontend/pause UI
+    // + present in `PED_POOL`), then wait `WORLD_READY_SETTLE` (5 s) before activating story purge
+    // or `world_create_player` swaps so the game's native loading screen always finishes fading out!
+    let frontend_or_paused = is_frontend_or_paused(title.base, &title.extended_sync);
     let local_ped = read_u64_safe(title.base + title.resolved.local_player)
         .map(untag_ptr)
         .unwrap_or(0);
     let ped_pool_global = title.base + title.resolved.ped_pool;
-    let in_play = local_ped != 0 && compute_local_ped_slot(ped_pool_global, local_ped).is_some();
-    if in_play
-        && !rt.world_ready
-        && ped_pool_occupied_count(ped_pool_global) >= WORLD_READY_MIN_PEDS
-    {
-        rt.world_ready = true;
-        crate::diag_log::log("world_ready", "local_ped_active=true");
-        BLOCK_STORY_SCRIPTS.store(rt.config.switches.disable_story_missions, Ordering::Relaxed);
-        crate::pause_ui::sync_switches(true, &rt.config.switches);
-        crate::story_purge::sync_switches(true, &rt.config.switches);
+    let in_play = !frontend_or_paused
+        && local_ped != 0
+        && compute_local_ped_slot(ped_pool_global, local_ped).is_some();
+    if !rt.world_ready {
+        let occ = if in_play {
+            ped_pool_occupied_count(ped_pool_global)
+        } else {
+            0
+        };
+        if in_play && occ >= WORLD_READY_MIN_PEDS {
+            let since = *rt.world_ready_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= WORLD_READY_SETTLE {
+                rt.world_ready = true;
+                crate::diag_log::log(
+                    "world_ready",
+                    &format!(
+                        "local_ped_active=true occupied_peds={occ} ui_flags={}",
+                        title.extended_sync.ui_frontend_active.is_some()
+                    ),
+                );
+                BLOCK_STORY_SCRIPTS
+                    .store(rt.config.switches.disable_story_missions, Ordering::Relaxed);
+                crate::pause_ui::sync_switches(true, &rt.config.switches);
+                crate::story_purge::sync_switches(true, &rt.config.switches);
+            }
+        } else {
+            rt.world_ready_since = None;
+        }
     }
 
     let (mut local_state, mut local_veh_ptr) = if in_play {
@@ -1773,6 +1814,54 @@ extern "C" fn on_create_thread(regs: *mut HookRegs, _user: usize) {
             r.rcx = 0;
         }
     });
+}
+
+/// Returns `true` when any AOB-resolved frontend/loading-screen or pause global is active.
+/// Gracefully returns `false` for unresolved optional globals on unknown future builds.
+fn is_frontend_or_paused(base: usize, ext: &ResolvedExtendedSync) -> bool {
+    let flag_active = |rva: Option<usize>| -> bool {
+        let Some(rva) = rva else {
+            return false;
+        };
+        let addr = base.wrapping_add(rva);
+        if !is_readable_range(addr, 1) {
+            return true;
+        }
+        // SAFETY: verified committed readable byte at AOB-resolved global flag.
+        unsafe { std::ptr::read_unaligned(addr as *const u8) != 0 }
+    };
+    flag_active(ext.ui_frontend_active)
+        || flag_active(ext.user_pause)
+        || flag_active(ext.menu_pause)
+        || flag_active(ext.sys_pause)
+}
+
+/// Parses a `cta:spawn:ServerRespawn` Lua NetEvent payload (`{ x, y, z, heading }`) into a
+/// [`ServerRespawn`] directive so fresh standalone clients teleport cleanly to the server spawn.
+fn parse_lua_server_respawn(payload: &[u8]) -> Option<ServerRespawn> {
+    let args = decode_script_args(payload).ok()?;
+    let ScriptValue::Map(map) = args.first()? else {
+        return None;
+    };
+    let as_f32 = |key: &str| -> Option<f32> {
+        match map.get(key)? {
+            ScriptValue::Float(v) if v.is_finite() => Some(*v as f32),
+            ScriptValue::Int(v) => Some(*v as f32),
+            _ => None,
+        }
+    };
+    let pos = [as_f32("x")?, as_f32("y")?, as_f32("z")?];
+    if !is_valid_world_pos(pos) {
+        return None;
+    }
+    let heading = as_f32("heading").unwrap_or(0.0);
+    Some(ServerRespawn {
+        player_id: PlayerId::NONE,
+        pos,
+        heading,
+        ped_model: 0,
+        health: 200.0,
+    })
 }
 
 /// Safely reads local player's sector-decoded `[f32; 3]`, heading, and `ped_model`.
