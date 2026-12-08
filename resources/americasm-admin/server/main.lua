@@ -28,18 +28,22 @@ local function requireAdminPermission(src, cmdName)
     if pid == nil then
         return false
     end
-    if exports["americasm-permissions"] == nil then
-        replyAdmin(pid, "[DENIED] Permissions service unavailable.")
-        return false
+    local perm = "command." .. cmdName
+    if exports["americasm-permissions"] ~= nil then
+        local ok, allowed = pcall(function()
+            return exports["americasm-permissions"]:IsAllowed(pid, perm)
+        end)
+        if ok and allowed == true then
+            return true
+        end
+    elseif type(IsPlayerAceAllowed) == "function" then
+        local ok, allowed = pcall(IsPlayerAceAllowed, pid, perm)
+        if ok and allowed == true then
+            return true
+        end
     end
-    local ok, allowed = pcall(function()
-        return exports["americasm-permissions"]:IsAllowed(pid, "command." .. cmdName)
-    end)
-    if not (ok and allowed == true) then
-        replyAdmin(pid, "[DENIED] Missing permission: command." .. cmdName)
-        return false
-    end
-    return true
+    replyAdmin(pid, "[DENIED] Missing permission: " .. perm)
+    return false
 end
 
 local function recordAdminAction(adminSrc, action, target, detail)

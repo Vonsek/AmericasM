@@ -1,10 +1,33 @@
 [resource]
+api_version = 2
 name = "americasm-economy"
-version = "1.0.0"
-author = "CTA Core"
+version = "2.0.0"
+author = "AmericasM Core"
+description = "Server-authoritative multi-account economy (SQLite WAL EconomyBridge, Bank/ATM lib.target zones, transfer logs)"
 dependencies = ["americasm-lib"]
+
+[capabilities]
+db = true
+
+[imports]
+shared = ["@americasm-lib/init.lua"]
 
 [scripts]
 shared = ["shared/config.lua"]
 server = ["server/main.lua"]
 client = ["client/main.lua"]
+
+[exports]
+server = [
+    { name = "GetMoney", params = ["src: integer", "account?: string"], returns = "integer", description = "Reads a player's server-authoritative balance for cash, bank, or custom account." },
+    { name = "SetMoney", params = ["src: integer", "account: string", "amount: integer"], returns = "table", description = "Sets a player's account balance with bounds checks." },
+    { name = "AddMoney", params = ["src: integer", "account: string", "amount: integer"], returns = "table", description = "Credits a positive integer amount to a player's account." },
+    { name = "RemoveMoney", params = ["src: integer", "account: string", "amount: integer"], returns = "table", description = "Debits a positive integer amount from a player's account (rejecting overdrafts)." },
+    { name = "TransferMoney", params = ["fromSrc: integer", "toSrc: integer", "account: string", "amount: integer"], returns = "table", description = "Atomically transfers funds between two online players." },
+    { name = "GetActivePlayerCount", params = [], returns = "integer", description = "Returns count of tracked active economy players." },
+    { name = "GetAllAccounts", params = ["src: integer"], returns = "table?", description = "Returns all account balances for a player." },
+    { name = "RunPaychecks", params = [], returns = "integer", description = "Distributes periodic paychecks to active players." },
+]
+client = [
+    { name = "GetClientBalance", params = ["account?: string"], returns = "integer", description = "Returns locally synced client balance for cash, bank, or custom account." },
+]

@@ -46,13 +46,20 @@ local function hasCommandPermission(src, perm)
     if pid == nil then
         return false
     end
-    if exports["americasm-permissions"] == nil then
-        return false
+    if exports["americasm-permissions"] ~= nil then
+        local ok, allowed = pcall(function()
+            return exports["americasm-permissions"]:IsAllowed(pid, perm)
+        end)
+        if ok and allowed == true then
+            return true
+        end
+    elseif type(IsPlayerAceAllowed) == "function" then
+        local ok, allowed = pcall(IsPlayerAceAllowed, pid, perm)
+        if ok and allowed == true then
+            return true
+        end
     end
-    local ok, allowed = pcall(function()
-        return exports["americasm-permissions"]:IsAllowed(pid, perm)
-    end)
-    return ok and allowed == true
+    return false
 end
 
 local function isPlayerOnline(pid)
@@ -507,6 +514,23 @@ end)
 AddEventHandler("onResourceStart", function(resName)
     if resName == "americasm-economy" then
         GlobalState.economy_addon_enabled = EconomyConfig.enabled
-        print("americasm-economy ready (SQLite WAL native economy + multi-account ledger fallback)")
+        if type(lib) == "table" and type(lib.callback) == "table" and type(lib.callback.register) == "function" then
+            lib.callback.register("americasm:economy:accounts", function(src)
+                local pid = parsePlayerId(src)
+                if pid == nil then
+                    return { ok = false, error = "invalid player" }
+                end
+                return {
+                    ok = true,
+                    cash = getMoney(pid, "cash"),
+                    bank = getMoney(pid, "bank"),
+                }
+            end)
+            lib.callback.register("americasm:economy:transfer", function(src, targetId, account, amount)
+                local ok, msg = transferMoney(src, targetId, account or "bank", amount)
+                return { ok = ok, message = msg }
+            end)
+        end
+        print("americasm-economy v2 ready (SQLite WAL native economy + Bank/ATM RPC + multi-account ledger fallback)")
     end
 end)

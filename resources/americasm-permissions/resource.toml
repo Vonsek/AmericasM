@@ -1,10 +1,30 @@
 [resource]
+api_version = 2
 name = "americasm-permissions"
-version = "1.0.0"
-author = "CTA Core"
+version = "2.0.0"
+author = "AmericasM Core"
+description = "RP group hierarchy, SQLite persistence, and native Rust ACE Engine bridge (/setgroup, /mygroup)"
 dependencies = []
+
+[capabilities]
+ace_mutate = true
+db = true
 
 [scripts]
 shared = ["shared/groups.lua"]
 server = ["server/main.lua"]
 client = ["client/main.lua"]
+
+[exports]
+server = [
+    { name = "IsAllowed", params = ["src: integer", "perm: string"], returns = "boolean", description = "Evaluates whether player has an ACE permission via group hierarchy or native AceEngine." },
+    { name = "SetGroup", params = ["src: integer", "groupName: string"], returns = "boolean", description = "Assigns player to an RP permission group, syncing native ACE principals and SQLite." },
+    { name = "GetGroup", params = ["src: integer"], returns = "string", description = "Returns the player's active primary permission group." },
+    { name = "AddPrincipal", params = ["src: integer", "principal: string"], returns = "boolean", description = "Adds an extra permission principal to a player." },
+    { name = "RemovePrincipal", params = ["src: integer", "principal: string"], returns = "boolean", description = "Removes an extra permission principal from a player." },
+    { name = "GrantPermission", params = ["principal: string", "perm: string"], returns = "boolean", description = "Grants an ACE permission to a principal." },
+    { name = "DenyPermission", params = ["principal: string", "perm: string"], returns = "boolean", description = "Explicitly denies an ACE permission for a principal (overrides allow)." },
+]
+client = [
+    { name = "GetMyGroup", params = [], returns = "string", description = "Returns the local player's synced permission group." },
+]

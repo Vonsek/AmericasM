@@ -73,6 +73,34 @@ RegisterCommand("appearance", function(src, args)
     TriggerClientEvent("cta:chat:appearanceRejected", src, ChatConfig.rpLockAppearanceMessage)
 end, false)
 
+-- Synced V2.3 RP emotes: /e <emote|c> and /stopemote
+RegisterCommand("e", function(src, args)
+    local name = args and args[1] and string.lower(tostring(args[1])) or ""
+    if name == "" then
+        local names = {}
+        for k in pairs(ChatConfig.emotes) do
+            names[#names + 1] = k
+        end
+        table.sort(names)
+        sendSystem(src, "Usage: /e <" .. table.concat(names, "|") .. "|c>")
+        return
+    end
+    if name == "c" or name == "cancel" or name == "stop" then
+        TriggerClientEvent("cta:chat:stopEmote", src)
+        return
+    end
+    local spec = ChatConfig.emotes[name]
+    if spec == nil then
+        sendSystem(src, "Unknown emote '" .. SanitizeChatText(name) .. "'. Try /e wave, /e cheer, /e sit, /e salute, /e dance.")
+        return
+    end
+    TriggerClientEvent("cta:chat:playEmote", src, name, spec.dict, spec.clip, spec.flags)
+end, false)
+
+RegisterCommand("stopemote", function(src, _args)
+    TriggerClientEvent("cta:chat:stopEmote", src)
+end, false)
+
 RegisterNetEvent("cta:chat:say", function(message)
     local src = source
     if not src or src <= 0 then

@@ -1,10 +1,15 @@
 name: CI
+
 on:
   push:
   pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
-  check:
-    # Workspace contains Windows-only crates (americasm-hook, americasm-client-asi).
+  windows-workspace:
+    name: Windows (x86_64 full workspace + resources)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -12,5 +17,75 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --workspace --release -- -D warnings
-      - run: cargo test --workspace --release
+      - name: Clippy (all 17 crates)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test (all 17 crates)
+        run: cargo test --workspace
+      - name: Validate bundled 19-resource V2 RP pack
+        run: cargo run -p americasm-cli -- validate resources
+      - name: Design #2 Flat Industrial CSS lint (zero gradients in resources/)
+        shell: pwsh
+        run: |
+          $hits = Get-ChildItem -Path resources -Recurse -File | Select-String -Pattern "gradient\("
+          if ($hits) {
+            $hits | ForEach-Object { Write-Error "$($_.Path):$($_.LineNumber): $($_.Line)" }
+            exit 1
+          }
+
+  unix-server-tooling:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x86_64 (server / webpanel / cli / diag)
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - name: macOS arm64 (server / webpanel / cli / diag)
+            os: macos-14
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Clippy (cross-platform server, CLI & shared crates)
+        run: >-
+          cargo clippy --target ${{ matrix.target }} --all-targets
+          -p americasm-proto
+          -p americasm-aob
+          -p americasm-resources
+          -p americasm-scripting
+          -p americasm-script-lua
+          -p americasm-vfs
+          -p americasm-nui
+          -p americasm-browser
+          -p americasm-server
+          -p americasm-webpanel
+          -p americasm-diag
+          -p americasm-api-docgen
+          -p americasm-cli
+          -- -D warnings
+      - name: Test (cross-platform server, CLI & shared crates)
+        run: >-
+          cargo test --target ${{ matrix.target }}
+          -p americasm-proto
+          -p americasm-aob
+          -p americasm-resources
+          -p americasm-scripting
+          -p americasm-script-lua
+          -p americasm-vfs
+          -p americasm-nui
+          -p americasm-browser
+          -p americasm-server
+          -p americasm-webpanel
+          -p americasm-diag
+          -p americasm-api-docgen
+          -p americasm-cli
+      - name: Validate bundled 19-resource V2 RP pack
+        run: cargo run --target ${{ matrix.target }} -p americasm-cli -- validate resources

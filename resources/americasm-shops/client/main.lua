@@ -1,22 +1,114 @@
--- Client-side shop interaction keybind & feedback handler for americasm-shops.
+-- Client-side V2 shop blips, 3D markers, lib.target prompts, Flat Industrial NUI catalog & SubmitShopAppearance bridge.
 
 local activeShopZone = nil
 
-local function notify(msg)
-    if ShowNotification then
+local APPEARANCE_PATCHES = {
+    outfit_street = { top_drawable = 4, top_texture = 0 },
+    outfit_denim = { pants_drawable = 2, pants_texture = 0 },
+    outfit_sneakers = { shoes_drawable = 3, shoes_texture = 1 },
+    outfit_shades = { accessories_drawable = 5, accessories_texture = 0 },
+    barber_fade = { hair_style = 2, hair_color = 1 },
+    barber_waves = { hair_style = 5, hair_color = 3 },
+    barber_beard = { beard_style = 3 },
+}
+
+local function notify(msg, kind)
+    if type(lib) == "table" and type(lib.notify) == "function" then
+        lib.notify({ title = "Shops", description = tostring(msg), type = kind or "info" })
+    elseif ShowNotification then
         ShowNotification(tostring(msg))
+    end
+end
+
+local function openShopContextMenu(zoneInfo)
+    if type(lib) ~= "table" or type(lib.registerContext) ~= "function" then
+        return
+    end
+    local kind = string.lower(tostring(zoneInfo.kind or ""))
+    local options = {}
+    for _, item in pairs(ShopsCatalog.items) do
+        if string.lower(tostring(item.kind or "")) == kind then
+            options[#options + 1] = {
+                title = string.format("%s — $%d", tostring(item.label), tonumber(item.price) or 0),
+                description = "Slot: " .. tostring(item.slot or "item"),
+                onSelect = function()
+                    TriggerServerEvent("cta:shops:buy", item.id, 1)
+                end,
+            }
+        end
+    end
+    table.sort(options, function(a, b)
+        return a.title < b.title
+    end)
+    if #options == 0 then
+        options[1] = { title = "No items stocked", disabled = true }
+    end
+    lib.registerContext({
+        id = "americasm_shop_catalog",
+        title = tostring(zoneInfo.zone_name or "Shop"),
+        options = options,
+    })
+    lib.showContext("americasm_shop_catalog")
+end
+
+local function registerShopWorldMarkers()
+    if type(lib) ~= "table" then
+        return
+    end
+    local zones = {}
+    if type(GetShopZones) == "function" then
+        local srvZones = GetShopZones()
+        if type(srvZones) == "table" then
+            for i = 1, #srvZones do
+                zones[#zones + 1] = srvZones[i]
+            end
+        end
+    end
+    if type(ShopsCatalog.extraZones) == "table" then
+        for i = 1, #ShopsCatalog.extraZones do
+            zones[#zones + 1] = ShopsCatalog.extraZones[i]
+        end
+    end
+    for i = 1, #zones do
+        local z = zones[i]
+        local x = tonumber(z.x) or 0.0
+        local y = tonumber(z.y) or 0.0
+        local zz = tonumber(z.z) or 0.0
+        local name = tostring(z.name or z.id or "Shop")
+        if type(lib.blips) == "table" and type(lib.blips.add) == "function" then
+            lib.blips.add({ x = x, y = y, z = zz, label = name })
+        end
+        if type(lib.target) == "table" and type(lib.target.addSphereZone) == "function" then
+            lib.target.addSphereZone({
+                coords = { x = x, y = y, z = zz },
+                radius = math.min(tonumber(z.radius) or 4.0, 4.0),
+                distance = 4.5,
+                label = name,
+                drawMarker = true,
+                prompt = "[E] " .. name,
+                options = {
+                    {
+                        name = "open_shop",
+                        label = "Browse " .. name,
+                        onSelect = function()
+                            TriggerServerEvent("cta:shops:open")
+                        end,
+                    },
+                },
+            })
+        end
     end
 end
 
 RegisterKeyMapping("+cta_shop_interact", "Interact With Nearby Shop", "keyboard", "E")
 
-RegisterCommand("+cta_shop_interact", function(src, args)
+RegisterCommand("+cta_shop_interact", function(_src, _args)
     TriggerServerEvent("cta:shops:open")
 end, false)
 
 RegisterNetEvent("cta:ui:shopZoneChanged", function(zoneId, zoneKind)
     if zoneId and zoneId ~= "" then
-        notify("Entered " .. tostring(zoneKind or "shop") .. " zone (" .. tostring(zoneId) .. ") — press [E]")
+        notify("Entered " .. tostring(zoneKind or "shop") .. " zone (" .. tostring(zoneId) .. ") — press [E]", "info")
     end
 end)
 
@@ -28,12 +120,13 @@ RegisterNetEvent("cta:shops:openResult", function(res)
         activeShopZone = res
         local msg = "Opened " .. tostring(res.zone_name) .. " (" .. tostring(res.kind) .. ")"
         print("[Shops] " .. msg)
-        notify(msg)
+        notify(msg, "info")
+        openShopContextMenu(res)
     else
         activeShopZone = nil
         local msg = "Shop access denied: " .. tostring(res.error or "not in shop zone")
         print("[Shops] " .. msg)
-        notify(msg)
+        notify(msg, "warn")
     end
 end)
 
@@ -44,11 +137,15 @@ RegisterNetEvent("cta:shops:purchaseResult", function(res)
     if res.ok then
         local msg = "Purchased " .. tostring(res.label) .. " ($" .. tostring(res.price) .. ", cash left $" .. tostring(res.cash_remaining) .. ")"
         print("[Shops] " .. msg)
-        notify(msg)
+        notify(msg, "success")
+        local patch = APPEARANCE_PATCHES[tostring(res.item_id or "")]
+        if patch ~= nil and (res.kind == "clothing" or res.kind == "barber") and type(SubmitShopAppearance) == "function" then
+            pcall(SubmitShopAppearance, tostring(res.zone_id or ""), tostring(res.kind), patch)
+        end
     else
         local msg = "Purchase rejected: " .. tostring(res.error or "denied")
         print("[Shops] " .. msg)
-        notify(msg)
+        notify(msg, "error")
     end
 end)
 
@@ -58,6 +155,7 @@ end)
 
 AddEventHandler("onResourceStart", function(resName)
     if resName == "americasm-shops" then
-        print("americasm-shops client bridge active")
+        registerShopWorldMarkers()
+        print("americasm-shops client v2 bridge active (blips, 3D markers, lib.target, SubmitShopAppearance)")
     end
 end)

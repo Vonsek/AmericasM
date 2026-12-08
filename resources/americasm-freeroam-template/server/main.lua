@@ -1,4 +1,4 @@
--- Server-side sandboxed Lua 5.4 freeroam template resource.
+-- Server-side sandboxed Lua 5.4 V2 freeroam template resource.
 
 GlobalState.gamemode = FreeroamConfig.mode
 GlobalState.motd = FreeroamConfig.welcomeMessage
@@ -14,6 +14,16 @@ end)
 
 AddEventHandler("onResourceStart", function(resName)
     if resName == "americasm-freeroam-template" then
-        print("americasm-freeroam-template started (players=" .. tostring(GetPlayersCount()) .. ")")
+        if type(lib) == "table" and type(lib.callback) == "table" and type(lib.callback.register) == "function" then
+            lib.callback.register("americasm:freeroam:info", function(_src)
+                return {
+                    mode = FreeroamConfig.mode,
+                    motd = FreeroamConfig.welcomeMessage,
+                    weather = FreeroamConfig.defaultWeather,
+                    players = GetPlayersCount(),
+                }
+            end)
+        end
+        print("americasm-freeroam-template v2 started (players=" .. tostring(GetPlayersCount()) .. ")")
     end
 end)

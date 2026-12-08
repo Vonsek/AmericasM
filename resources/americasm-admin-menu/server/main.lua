@@ -29,7 +29,7 @@ local function parseCoord(raw)
 end
 
 local function requireAdminPermission(src, perm)
-    -- Server console (src == 0) is trusted; all network clients MUST pass americasm-permissions (fail-closed).
+    -- Server console (src == 0) is trusted; all network clients MUST pass americasm-permissions or native ACE (fail-closed).
     if src == 0 then
         return true
     end
@@ -37,13 +37,20 @@ local function requireAdminPermission(src, perm)
     if pid == nil or type(perm) ~= "string" or perm == "" then
         return false
     end
-    if exports["americasm-permissions"] == nil then
-        return false
+    if exports["americasm-permissions"] ~= nil then
+        local ok, allowed = pcall(function()
+            return exports["americasm-permissions"]:IsAllowed(pid, perm)
+        end)
+        if ok and allowed == true then
+            return true
+        end
+    elseif type(IsPlayerAceAllowed) == "function" then
+        local ok, allowed = pcall(IsPlayerAceAllowed, pid, perm)
+        if ok and allowed == true then
+            return true
+        end
     end
-    local ok, allowed = pcall(function()
-        return exports["americasm-permissions"]:IsAllowed(pid, perm)
-    end)
-    return ok and allowed == true
+    return false
 end
 
 local function appendAudit(actorSrc, action, detail)
@@ -143,6 +150,9 @@ local function executeAdminAction(src, action, args)
                 end
             end)
         end
+        if type(SetPlayerHealth) == "function" then
+            pcall(SetPlayerHealth, targetPid, 100.0)
+        end
         TriggerClientEvent("cta:adminmenu:heal", targetPid, { by = src })
         appendAudit(src, "heal", "target=#" .. tostring(targetPid))
         return true, "Healed player #" .. tostring(targetPid) .. "."
@@ -165,7 +175,20 @@ local function executeAdminAction(src, action, args)
         if model == nil then
             return false, "usage: /car <model> (alphanumeric/underscore/dash, 2-48 chars)"
         end
-        TriggerClientEvent("cta:adminmenu:spawnVehicle", actorPid, { model = model })
+        local spawnedNetId = nil
+        if type(SpawnServerVehicle) == "function" and type(GetPlayerCoords) == "function" then
+            local px, py, pz = GetPlayerCoords(actorPid)
+            if px ~= nil then
+                local okSpawn, netId = pcall(SpawnServerVehicle, model, px + 2.5, py, pz, 0.0, {
+                    plate = "STAFF" .. tostring(actorPid % 1000),
+                    persist = false,
+                })
+                if okSpawn and type(netId) == "number" and netId > 0 then
+                    spawnedNetId = netId
+                end
+            end
+        end
+        TriggerClientEvent("cta:adminmenu:spawnVehicle", actorPid, { model = model, net_id = spawnedNetId })
         appendAudit(actorPid, "car", model)
         return true, "Spawned admin vehicle '" .. model .. "'."
     end
@@ -231,6 +254,22 @@ end)
 AddEventHandler("onResourceStart", function(resName)
     if resName == "americasm-admin-menu" then
         GlobalState.admin_menu_addon_enabled = AdminMenuConfig.enabled
-        print("americasm-admin-menu ready (/noclip, /spectate, /tpwp, /heal, /admindv, /car gated via americasm-permissions)")
+        if type(lib) == "table" and type(lib.callback) == "table" and type(lib.callback.register) == "function" then
+            lib.callback.register("americasm:adminmenu:status", function(src)
+                local allowed = requireAdminPermission(src, "admin.noclip")
+                    or requireAdminPermission(src, "admin.heal")
+                if not allowed then
+                    return { ok = false, error = "missing admin permission" }
+                end
+                return {
+                    ok = true,
+                    players = (type(GetPlayersCount) == "function" and GetPlayersCount()) or 0,
+                    noclip = noclipActive[src] == true,
+                    spectateTarget = spectateTarget[src] or 0,
+                    auditCount = #auditLog,
+                }
+            end)
+        end
+        print("americasm-admin-menu v2 ready (/noclip, /spectate, /tpwp, /heal, /admindv, /car, F9/F10 NUI menu)")
     end
 end)

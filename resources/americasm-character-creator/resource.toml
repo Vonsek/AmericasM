@@ -1,10 +1,33 @@
 [resource]
+api_version = 2
 name = "americasm-character-creator"
-version = "1.0.0"
-author = "CTA Core"
+version = "2.0.0"
+author = "AmericasM Core"
+description = "RP-locked Character Creator with solo routing-bucket isolation, SQLite one-time starter grants & Flat Industrial NUI dialog"
 dependencies = ["americasm-lib"]
+
+[capabilities]
+db = true
+routing_buckets = true
+
+[imports]
+shared = ["@americasm-lib/init.lua"]
 
 [scripts]
 shared = ["shared/config.lua"]
 server = ["server/main.lua"]
 client = ["client/main.lua"]
+
+[exports]
+server = [
+    { name = "IsEnabled", params = [], returns = "boolean", description = "Returns true if the character creator add-on is enabled." },
+    { name = "SetEnabled", params = ["enabled: boolean"], returns = "boolean", description = "Enables or disables the character creator add-on." },
+    { name = "IsCharacterLocked", params = ["src: integer"], returns = "boolean", description = "Returns true if player has already permanently RP-locked their character." },
+    { name = "BeginCreator", params = ["src: integer"], returns = "table", description = "Begins a solo-bucket character creation session for an unlocked player." },
+    { name = "CompleteCreator", params = ["src: integer", "firstName: string", "lastName: string", "pedModel?: string"], returns = "table", description = "Validates and permanently RP-locks a character with a one-time starter grant." },
+    { name = "GetCreatorConfig", params = [], returns = "table", description = "Returns shared CreatorConfig parameters." },
+]
+client = [
+    { name = "IsCreatorOpen", params = [], returns = "boolean", description = "Returns true while the client character creator session is open." },
+    { name = "IsCharacterLocked", params = [], returns = "boolean", description = "Returns true once the local character is permanently RP-locked." },
+]

@@ -1,10 +1,33 @@
 [resource]
+api_version = 2
 name = "americasm-inventory"
-version = "1.0.0"
-author = "CTA Core"
+version = "2.0.0"
+author = "AmericasM Core"
+description = "Weight & slot SQLite inventory with [I] Flat Industrial NUI menu and synced WorldProp ground drops & [E] pickups"
 dependencies = ["americasm-lib"]
+
+[capabilities]
+db = true
+entity_spawn = true
+
+[imports]
+shared = ["@americasm-lib/init.lua"]
 
 [scripts]
 shared = ["shared/config.lua"]
 server = ["server/main.lua"]
 client = ["client/main.lua"]
+
+[exports]
+server = [
+    { name = "AddItem", params = ["src: integer", "itemId: string", "qty: integer"], returns = "table", description = "Adds bounded stack/weight-checked items to a player's inventory." },
+    { name = "RemoveItem", params = ["src: integer", "itemId: string", "qty: integer"], returns = "table", description = "Removes items from a player's inventory." },
+    { name = "GetInventory", params = ["src: integer"], returns = "table?", description = "Returns player's inventory items, slot usage, and weight summary." },
+    { name = "HasItem", params = ["src: integer", "itemId: string", "minQty?: integer"], returns = "boolean", description = "Returns true if player holds at least minQty of an item." },
+    { name = "TransferItem", params = ["fromSrc: integer", "toSrc: integer", "itemId: string", "qty: integer"], returns = "table", description = "Atomically transfers items between two players." },
+    { name = "DropItem", params = ["src: integer", "itemId: string", "qty: integer"], returns = "table", description = "Drops items from inventory and spawns a synced WorldProp pickup." },
+    { name = "PickupDrop", params = ["src: integer", "dropId: integer"], returns = "table", description = "Picks up a nearby synced WorldProp drop and deletes its prop entity." },
+]
+client = [
+    { name = "GetLocalInventory", params = [], returns = "table", description = "Returns locally mirrored inventory state." },
+]

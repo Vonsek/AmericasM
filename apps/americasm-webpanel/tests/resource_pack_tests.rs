@@ -86,12 +86,35 @@ fn all_core_resources_parse_index_blake3_and_boot_cleanly() {
             catalog.discovered().contains_key(res_name),
             "missing core resource '{res_name}'"
         );
+        let was_running = catalog.is_running(res_name);
         let bundles = catalog
             .start_with_deps(res_name)
             .unwrap_or_else(|e| panic!("failed to start '{res_name}': {e}"));
-        assert!(!bundles.is_empty(), "expected bundle for '{res_name}'");
+        if !was_running {
+            assert!(!bundles.is_empty(), "expected bundle for '{res_name}'");
+        }
+        assert!(
+            catalog.is_running(res_name),
+            "resource '{res_name}' should be running after start_with_deps"
+        );
 
         for bundle in bundles {
+            // Every bundled V2.5 resource must declare api_version = 2 and semver 2.0.0.
+            assert_eq!(
+                bundle.manifest.resource.api_version, 2,
+                "resource '{}' must declare api_version = 2",
+                bundle.name()
+            );
+            assert_eq!(
+                bundle.manifest.resource.version, "2.0.0",
+                "resource '{}' must declare version = \"2.0.0\"",
+                bundle.name()
+            );
+            assert!(
+                !bundle.manifest.resource.author.contains("CTA"),
+                "resource '{}' must not use legacy CTA author branding",
+                bundle.name()
+            );
             // Verify every declared file was indexed with a real non-zero BLAKE3 digest.
             assert!(
                 !bundle.files.is_empty(),

@@ -245,6 +245,8 @@ local function registerVehicle(playerId, rawModel, rawPlate, rawGarageId)
     return true, record
 end
 
+local spawnedNetIds = {} -- [plate] = serverNetEntityId
+
 local function storeVehicle(playerId, rawPlate, rawGarageId)
     local pid, ctaId = resolvePlayerIdentity(playerId)
     local plate = SanitizePlate(rawPlate)
@@ -272,6 +274,10 @@ local function storeVehicle(playerId, rawPlate, rawGarageId)
     veh.stored = true
     veh.locked = true
     veh.garageId = garageId
+    if spawnedNetIds[plate] and type(DeleteServerVehicle) == "function" then
+        pcall(DeleteServerVehicle, spawnedNetIds[plate])
+        spawnedNetIds[plate] = nil
+    end
     persistVehicleState(veh)
     syncGarageSummary(pid, ctaId)
     TriggerClientEvent("cta:garage:stored", pid, { plate = plate, garageId = garageId })
@@ -306,12 +312,26 @@ local function spawnVehicle(playerId, rawPlate, rawGarageId)
     veh.garageId = garageId
     persistVehicleState(veh)
     local spot = GarageConfig.garages[garageId]
+    local serverNetId = nil
+    if type(SpawnServerVehicle) == "function" then
+        local okSpawn, netId = pcall(SpawnServerVehicle, veh.model, spot.x, spot.y, spot.z, math.rad(spot.heading or 0.0), {
+            plate = veh.plate,
+            locked = veh.locked,
+            owner_identity = ctaId,
+            persist = true,
+        })
+        if okSpawn and type(netId) == "number" and netId > 0 then
+            serverNetId = netId
+            spawnedNetIds[veh.plate] = netId
+        end
+    end
     syncGarageSummary(pid, ctaId)
     TriggerClientEvent("cta:garage:spawned", pid, {
         plate = veh.plate,
         model = veh.model,
         garageId = garageId,
         locked = veh.locked,
+        net_id = serverNetId,
         x = spot.x,
         y = spot.y,
         z = spot.z,
@@ -492,6 +512,29 @@ AddEventHandler("onResourceStart", function(resName)
     if resName == "americasm-garage" then
         local persisted = initGarageDb()
         GlobalState.garage_addon_enabled = GarageConfig.enabled
-        print("americasm-garage ready (sqlite=" .. tostring(persisted) .. ", /garage, owner-only /lock)")
+        if type(lib) == "table" and type(lib.callback) == "table" and type(lib.callback.register) == "function" then
+            lib.callback.register("americasm:garage:list", function(src)
+                local _, ctaId = resolvePlayerIdentity(src)
+                if ctaId == nil then
+                    return {}
+                end
+                local garage = ensureGarage(ctaId)
+                local out = {}
+                for plate, veh in pairs(garage) do
+                    out[#out + 1] = {
+                        plate = plate,
+                        model = veh.model,
+                        garageId = veh.garageId,
+                        stored = veh.stored,
+                        locked = veh.locked,
+                    }
+                end
+                table.sort(out, function(a, b)
+                    return a.plate < b.plate
+                end)
+                return out
+            end)
+        end
+        print("americasm-garage v2 ready (sqlite=" .. tostring(persisted) .. ", /garage, owner-only /lock, SpawnServerVehicle)")
     end
 end)

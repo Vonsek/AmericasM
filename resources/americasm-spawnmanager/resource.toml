@@ -1,10 +1,25 @@
 [resource]
+api_version = 2
 name = "americasm-spawnmanager"
-version = "1.0.0"
-author = "CTA Core"
-dependencies = []
+version = "2.0.0"
+author = "AmericasM Core"
+description = "Authoritative Harbor/Westside spawn point & ServerRespawn coordinator with RPC spawn listing"
+dependencies = ["americasm-lib"]
+
+[imports]
+shared = ["@americasm-lib/init.lua"]
 
 [scripts]
 shared = ["shared/spawns.lua"]
 server = ["server/main.lua"]
 client = ["client/main.lua"]
+
+[exports]
+server = [
+    { name = "getSpawnPoints", params = [], returns = "table[]", description = "Returns all configured Harbor/Westside spawn point definitions." },
+    { name = "pickSpawnPoint", params = ["requestedId?: string"], returns = "table", description = "Selects a requested or round-robin spawn point." },
+    { name = "requestRespawn", params = ["playerId: integer", "requestedSpawnId?: string"], returns = "table?", description = "Authoritatively respawns a player at the chosen spawn point." },
+]
+client = [
+    { name = "getLastSpawn", params = [], returns = "table?", description = "Returns the most recent ServerRespawn directive received by the client." },
+]

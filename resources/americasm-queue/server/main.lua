@@ -28,13 +28,20 @@ local function hasAdminPermission(src, perm)
     if pid == nil then
         return false
     end
-    if exports["americasm-permissions"] == nil then
-        return false
+    if exports["americasm-permissions"] ~= nil then
+        local ok, allowed = pcall(function()
+            return exports["americasm-permissions"]:IsAllowed(pid, perm)
+        end)
+        if ok and allowed == true then
+            return true
+        end
+    elseif type(IsPlayerAceAllowed) == "function" then
+        local ok, allowed = pcall(IsPlayerAceAllowed, pid, perm)
+        if ok and allowed == true then
+            return true
+        end
     end
-    local ok, allowed = pcall(function()
-        return exports["americasm-permissions"]:IsAllowed(pid, perm)
-    end)
-    return ok and allowed == true
+    return false
 end
 
 local function resolveTierFor(identifier, srcPid)
@@ -386,6 +393,15 @@ AddEventHandler("onResourceStart", function(resName)
     if resName == "americasm-queue" then
         GlobalState.queue_addon_enabled = QueueConfig.enabled
         syncQueueGlobalState()
-        print("americasm-queue ready (owner/admin/vip/default priority tiers, playerConnecting deferrals)")
+        if type(lib) == "table" and type(lib.callback) == "table" and type(lib.callback.register) == "function" then
+            lib.callback.register("americasm:queue:status", function(_src)
+                return {
+                    length = #queueEntries,
+                    maxQueue = QueueConfig.maxQueue,
+                    maxServerSlots = QueueConfig.maxServerSlots,
+                }
+            end)
+        end
+        print("americasm-queue v2 ready (owner/admin/vip/default priority tiers, playerConnecting deferrals)")
     end
 end)

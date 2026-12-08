@@ -140,6 +140,12 @@ end)
 AddEventHandler("onResourceStart", function(resName)
     if resName == "americasm-voice-ui" then
         GlobalState.voice_ui_enabled = VoiceUiConfig.enabled
-        print("americasm-voice-ui ready (Whisper/Normal/Shout + /radio channel HUD)")
+        if type(lib) == "table" and type(lib.callback) == "table" and type(lib.callback.register) == "function" then
+            lib.callback.register("americasm:voice:setRadio", function(src, freq)
+                local ok, msg = setPlayerRadio(src, freq)
+                return { ok = ok, message = msg }
+            end)
+        end
+        print("americasm-voice-ui v2 ready (Whisper/Normal/Shout + /radio channel HUD)")
     end
 end)

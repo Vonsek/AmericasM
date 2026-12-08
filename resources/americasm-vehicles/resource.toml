@@ -1,10 +1,29 @@
 [resource]
+api_version = 2
 name = "americasm-vehicles"
-version = "1.0.0"
-author = "CTA Core"
-dependencies = []
+version = "2.0.0"
+author = "AmericasM Core"
+description = "Server-authoritative vehicle spawning, seat locking, headlights/engine state, and owner cleanup (/veh, /dv, /vlock, /seat)"
+dependencies = ["americasm-lib"]
+
+[capabilities]
+entity_spawn = true
+
+[imports]
+shared = ["@americasm-lib/init.lua"]
 
 [scripts]
 shared = ["shared/vehicles.lua"]
 server = ["server/main.lua"]
 client = ["client/main.lua"]
+
+[exports]
+server = [
+    { name = "getPlayerVehicle", params = ["playerId: integer"], returns = "table?", description = "Returns the player's currently spawned personal vehicle record." },
+    { name = "isVehicleLocked", params = ["netId: integer"], returns = "boolean", description = "Returns true if the specified vehicle is currently locked." },
+    { name = "getActiveVehicleCount", params = [], returns = "integer", description = "Returns total active personal vehicles tracked by this resource." },
+    { name = "enterSeat", params = ["playerId: integer", "netId: integer", "seatIdx: integer"], returns = "table", description = "Authoritatively assigns a nearby player into a vehicle seat enforcing lock & capacity." },
+]
+client = [
+    { name = "getKnownVehicleCount", params = [], returns = "integer", description = "Returns number of tracked vehicles known to the client." },
+]

@@ -1,10 +1,32 @@
 [resource]
+api_version = 2
 name = "americasm-garage"
-version = "1.0.0"
-author = "CTA Core"
+version = "2.0.0"
+author = "AmericasM Core"
+description = "Persistent SQLite personal vehicle garages with map blips, 3D markers, [E] lib.target NUI garage menu & SpawnServerVehicle"
 dependencies = ["americasm-lib"]
+
+[capabilities]
+db = true
+entity_spawn = true
+
+[imports]
+shared = ["@americasm-lib/init.lua"]
 
 [scripts]
 shared = ["shared/config.lua"]
 server = ["server/main.lua"]
 client = ["client/main.lua"]
+
+[exports]
+server = [
+    { name = "RegisterVehicle", params = ["src: integer", "model: string", "plate: string", "garageId?: string"], returns = "table", description = "Registers a new persistent personal vehicle for a player." },
+    { name = "StoreVehicle", params = ["src: integer", "plate: string", "garageId?: string"], returns = "table", description = "Stores a player-owned vehicle at a nearby garage and persists state." },
+    { name = "SpawnVehicle", params = ["src: integer", "plate: string", "garageId?: string"], returns = "table", description = "Spawns a stored player-owned vehicle at a nearby garage." },
+    { name = "ToggleLock", params = ["src: integer", "plate: string"], returns = "table", description = "Toggles owner-only lock state for a registered plate." },
+    { name = "IsOwner", params = ["src: integer", "plate: string"], returns = "boolean", description = "Returns true if player owns the specified license plate." },
+    { name = "GetOwnedVehicles", params = ["src: integer"], returns = "table", description = "Returns all persisted vehicles owned by a player." },
+]
+client = [
+    { name = "GetCachedGarageVehicles", params = [], returns = "table[]", description = "Returns locally cached list of the player's garage vehicles." },
+]

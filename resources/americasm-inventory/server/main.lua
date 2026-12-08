@@ -119,13 +119,20 @@ local function hasAdminPermission(src, perm)
     if pid == nil then
         return false
     end
-    if exports["americasm-permissions"] == nil then
-        return false
+    if exports["americasm-permissions"] ~= nil then
+        local ok, allowed = pcall(function()
+            return exports["americasm-permissions"]:IsAllowed(pid, perm)
+        end)
+        if ok and allowed == true then
+            return true
+        end
+    elseif type(IsPlayerAceAllowed) == "function" then
+        local ok, allowed = pcall(IsPlayerAceAllowed, pid, perm)
+        if ok and allowed == true then
+            return true
+        end
     end
-    local ok, allowed = pcall(function()
-        return exports["americasm-permissions"]:IsAllowed(pid, perm)
-    end)
-    return ok and allowed == true
+    return false
 end
 
 local function ensureInventory(playerId)
@@ -369,6 +376,132 @@ RegisterCommand("giveitem", function(src, args)
     end
 end, true)
 
+local worldDrops = {} -- [dropId] = { id, itemId, label, qty, x, y, z, propNetId, createdAt }
+local nextDropId = 1
+local MAX_WORLD_DROPS = 64
+local DROP_PICKUP_RADIUS = 5.0
+
+local function countWorldDrops()
+    local n = 0
+    for _ in pairs(worldDrops) do
+        n = n + 1
+    end
+    return n
+end
+
+local function removeWorldDrop(dropId)
+    local drop = worldDrops[dropId]
+    if drop == nil then
+        return false
+    end
+    worldDrops[dropId] = nil
+    if drop.propNetId and drop.propNetId > 0 and type(DeleteWorldProp) == "function" then
+        pcall(DeleteWorldProp, drop.propNetId)
+    end
+    TriggerClientEvent("cta:inventory:dropRemoved", -1, dropId)
+    return true
+end
+
+local function evictOldestWorldDrop()
+    local oldestId = nil
+    local oldestTs = math.huge
+    for id, drop in pairs(worldDrops) do
+        if drop.createdAt < oldestTs then
+            oldestTs = drop.createdAt
+            oldestId = id
+        end
+    end
+    if oldestId ~= nil then
+        removeWorldDrop(oldestId)
+    end
+end
+
+local function dropItemToWorld(playerId, rawItemId, rawQty)
+    local pid = parsePlayerId(playerId)
+    local itemId = NormalizeInventoryItemId(rawItemId)
+    local qty = parseQuantity(rawQty)
+    if pid == nil or itemId == nil or qty == nil then
+        return false, "invalid player, item id, or quantity"
+    end
+    local okRem, remOrErr = removeItem(pid, itemId, qty)
+    if not okRem then
+        return false, remOrErr
+    end
+    local px, py, pz
+    if type(GetPlayerCoords) == "function" then
+        px, py, pz = GetPlayerCoords(pid)
+    end
+    if not (isFiniteNumber(px) and isFiniteNumber(py) and isFiniteNumber(pz)) then
+        return true, { remaining = remOrErr, dropId = nil }
+    end
+    if countWorldDrops() >= MAX_WORLD_DROPS then
+        evictOldestWorldDrop()
+    end
+    local dropId = nextDropId
+    nextDropId = nextDropId + 1
+    local def = InventoryConfig.items[itemId]
+    local label = (def and def.label) or itemId
+    local propNetId = nil
+    if type(SpawnWorldProp) == "function" then
+        local metaJson = string.format(
+            '{"dropId":%d,"itemId":"%s","qty":%d}',
+            dropId,
+            InventoryEscapeJson(itemId),
+            qty
+        )
+        local okProp, netId = pcall(SpawnWorldProp, "prop_cs_box_clothes", px, py, pz - 0.5, 0.0, {
+            frozen = true,
+            persist = false,
+            meta_json = metaJson,
+        })
+        if okProp and type(netId) == "number" and netId > 0 then
+            propNetId = netId
+        end
+    end
+    local drop = {
+        id = dropId,
+        itemId = itemId,
+        label = label,
+        qty = qty,
+        x = px,
+        y = py,
+        z = pz,
+        propNetId = propNetId,
+        createdAt = os.time(),
+    }
+    worldDrops[dropId] = drop
+    TriggerClientEvent("cta:inventory:dropSpawned", -1, drop)
+    return true, { remaining = remOrErr, dropId = dropId, propNetId = propNetId }
+end
+
+local function pickupWorldDrop(playerId, rawDropId)
+    local pid = parsePlayerId(playerId)
+    local dropId = tonumber(rawDropId)
+    if pid == nil or not isFiniteNumber(dropId) or math.floor(dropId) ~= dropId then
+        return false, "invalid player or drop id"
+    end
+    local drop = worldDrops[math.floor(dropId)]
+    if drop == nil then
+        return false, "pickup no longer exists"
+    end
+    if type(GetPlayerCoords) == "function" then
+        local px, py, pz = GetPlayerCoords(pid)
+        if isFiniteNumber(px) and isFiniteNumber(py) and isFiniteNumber(pz) then
+            local dx, dy, dz = px - drop.x, py - drop.y, pz - drop.z
+            local dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+            if not isFiniteNumber(dist) or dist > DROP_PICKUP_RADIUS then
+                return false, "too far from dropped item"
+            end
+        end
+    end
+    local okAdd, addOrErr = addItem(pid, drop.itemId, drop.qty)
+    if not okAdd then
+        return false, addOrErr
+    end
+    removeWorldDrop(drop.id)
+    return true, { itemId = drop.itemId, qty = drop.qty, count = addOrErr }
+end
+
 -- /dropitem <item_id> <qty>
 RegisterCommand("dropitem", function(src, args)
     local pid = parsePlayerId(src)
@@ -381,18 +514,49 @@ RegisterCommand("dropitem", function(src, args)
         TriggerClientEvent("cta:ui:chatMessage", pid, "Inventory", "Usage: /dropitem <item_id> <qty>")
         return
     end
-    local ok, res = removeItem(pid, itemId, qty)
+    local ok, res = dropItemToWorld(pid, itemId, qty)
     if ok then
         TriggerClientEvent(
             "cta:ui:chatMessage",
             pid,
             "Inventory",
-            "Dropped " .. tostring(qty) .. "x " .. tostring(itemId) .. " (remaining: " .. tostring(res) .. ")."
+            "Dropped " .. tostring(qty) .. "x " .. tostring(itemId) .. " (remaining: " .. tostring(res.remaining) .. ")."
         )
     else
         TriggerClientEvent("cta:ui:chatMessage", pid, "Inventory", "[DENIED] " .. tostring(res))
     end
 end, false)
+
+RegisterNetEvent("cta:inventory:drop", function(itemId, qty)
+    local pid = parsePlayerId(source)
+    if pid ~= nil then
+        dropItemToWorld(pid, itemId, qty)
+    end
+end)
+
+RegisterNetEvent("cta:inventory:pickup", function(dropId)
+    local pid = parsePlayerId(source)
+    if pid ~= nil then
+        local ok, res = pickupWorldDrop(pid, dropId)
+        if ok then
+            TriggerClientEvent("cta:ui:chatMessage", pid, "Inventory", "Picked up " .. tostring(res.qty) .. "x " .. tostring(res.itemId) .. ".")
+        else
+            TriggerClientEvent("cta:ui:chatMessage", pid, "Inventory", "[DENIED] " .. tostring(res))
+        end
+    end
+end)
+
+AddEventHandler("onResourceStop", function(resName)
+    if resName == "americasm-inventory" then
+        local ids = {}
+        for id in pairs(worldDrops) do
+            ids[#ids + 1] = id
+        end
+        for i = 1, #ids do
+            removeWorldDrop(ids[i])
+        end
+    end
+end)
 
 AddEventHandler("playerDropped", function(playerId)
     local pid = parsePlayerId(playerId) or parsePlayerId(source)
@@ -432,10 +596,25 @@ exports("TransferItem", function(fromSrc, toSrc, itemId, qty)
     return { ok = ok, message = msg }
 end)
 
+exports("DropItem", function(src, itemId, qty)
+    local ok, res = dropItemToWorld(src, itemId, qty)
+    return { ok = ok, dropId = ok and res.dropId or nil, remaining = ok and res.remaining or nil, error = (not ok) and res or nil }
+end)
+
+exports("PickupDrop", function(src, dropId)
+    local ok, res = pickupWorldDrop(src, dropId)
+    return { ok = ok, result = ok and res or nil, error = (not ok) and res or nil }
+end)
+
 AddEventHandler("onResourceStart", function(resName)
     if resName == "americasm-inventory" then
         local persisted = initInventoryDb()
         GlobalState.inventory_addon_enabled = InventoryConfig.enabled
-        print("americasm-inventory ready (sqlite=" .. tostring(persisted) .. ", /inv, /giveitem, /dropitem)")
+        if type(lib) == "table" and type(lib.callback) == "table" and type(lib.callback.register) == "function" then
+            lib.callback.register("americasm:inventory:get", function(src)
+                return getInventory(src)
+            end)
+        end
+        print("americasm-inventory v2 ready (sqlite=" .. tostring(persisted) .. ", WorldProp drops, /inv, /giveitem, /dropitem)")
     end
 end)

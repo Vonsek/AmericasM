@@ -1,10 +1,20 @@
 [resource]
+api_version = 2
 name = "americasm-freeroam-template"
-version = "0.1.0"
-author = "CTA Community"
-dependencies = []
+version = "2.0.0"
+author = "AmericasM Core"
+description = "Reference AmericasM V2 freeroam template demonstrating @americasm-lib/init.lua callbacks, menus, and notifications"
+dependencies = ["americasm-lib"]
+
+[imports]
+shared = ["@americasm-lib/init.lua"]
 
 [scripts]
 shared = ["shared/config.lua"]
 server = ["server/main.lua"]
 client = ["client/main.lua"]
+
+[exports]
+server = [
+    { name = "getWelcomeMessage", params = [], returns = "string", description = "Returns the configured freeroam welcome message." },
+]

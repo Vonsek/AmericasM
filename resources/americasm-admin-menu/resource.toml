@@ -1,10 +1,29 @@
 [resource]
+api_version = 2
 name = "americasm-admin-menu"
-version = "1.0.0"
-author = "CTA Core"
+version = "2.0.0"
+author = "AmericasM Core"
+description = "Flat Industrial NUI Admin Panel & staff actions (/noclip, /spectate, /tpwp, /heal, /admindv, /car) gated by ACE"
 dependencies = ["americasm-lib", "americasm-permissions"]
+
+[capabilities]
+entity_spawn = true
+
+[imports]
+shared = ["@americasm-lib/init.lua"]
 
 [scripts]
 shared = ["shared/config.lua"]
 server = ["server/main.lua"]
 client = ["client/main.lua"]
+
+[exports]
+server = [
+    { name = "ExecuteAction", params = ["src: integer", "action: string", "args?: table"], returns = "table", description = "Executes a server-verified admin action." },
+    { name = "IsNoclipActive", params = ["src: integer"], returns = "boolean", description = "Returns true if staff player currently has noclip active." },
+    { name = "GetSpectateTarget", params = ["src: integer"], returns = "integer", description = "Returns target player ID being spectated (0 if none)." },
+    { name = "GetAuditLog", params = [], returns = "table[]", description = "Returns recent bounded staff audit log entries." },
+]
+client = [
+    { name = "GetAdminClientState", params = [], returns = "table", description = "Returns local staff UI state (menuOpen, noclip, spectateTarget)." },
+]

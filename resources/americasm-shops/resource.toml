@@ -1,10 +1,26 @@
 [resource]
+api_version = 2
 name = "americasm-shops"
-version = "1.0.0"
-author = "CTA Core"
-dependencies = []
+version = "2.0.0"
+author = "AmericasM Core"
+description = "Clothing, Barber, Convenience & Weapon ShopZones with minimap blips, 3D markers, lib.target, SubmitShopAppearance & EconomyBridge"
+dependencies = ["americasm-lib", "americasm-economy"]
+
+[imports]
+shared = ["@americasm-lib/init.lua"]
 
 [scripts]
 shared = ["shared/catalog.lua"]
 server = ["server/main.lua"]
 client = ["client/main.lua"]
+
+[exports]
+server = [
+    { name = "findNearbyShop", params = ["playerId: integer", "requiredKind?: string"], returns = "table?", description = "Finds the closest verified ShopZone within radius of a player." },
+    { name = "purchaseItem", params = ["playerId: integer", "itemId: string", "qty?: integer"], returns = "table", description = "Authoritatively verifies proximity, RP lock, and debits economy cash for a shop purchase." },
+    { name = "getPurchaseHistoryCount", params = [], returns = "integer", description = "Returns number of purchases recorded in the bounded history ring buffer." },
+    { name = "getShopCatalog", params = [], returns = "table", description = "Returns the shared shop item catalog." },
+]
+client = [
+    { name = "getActiveShopZone", params = [], returns = "table?", description = "Returns the currently opened client shop zone metadata." },
+]

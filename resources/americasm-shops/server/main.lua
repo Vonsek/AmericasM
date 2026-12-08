@@ -210,6 +210,11 @@ local function processPurchase(playerId, itemId, rawQty)
         end
     end
 
+    -- 4b. Grant authoritative weapon loadout if weaponHash is configured.
+    if item.kind == "weapon" and item.weaponHash ~= nil and type(GivePlayerWeapon) == "function" then
+        pcall(GivePlayerWeapon, pid, item.weaponHash, 60 * qty)
+    end
+
     recordPurchase({
         playerId = pid,
         zoneId = zone.id,
@@ -330,6 +335,15 @@ end)
 AddEventHandler("onResourceStart", function(resName)
     if resName == "americasm-shops" then
         GlobalState.shops_enabled = true
-        print("americasm-shops ready (Clothing, Barber, Convenience & Weapon shops with GetShopZones + RP-lock + economy checks)")
+        if type(lib) == "table" and type(lib.callback) == "table" and type(lib.callback.register) == "function" then
+            lib.callback.register("americasm:shops:listZones", function(_src)
+                return getAllZones()
+            end)
+            lib.callback.register("americasm:shops:buy", function(src, itemId, qty)
+                local ok, msg = processPurchase(src, itemId, qty)
+                return { ok = ok, message = msg }
+            end)
+        end
+        print("americasm-shops v2 ready (Clothing, Barber, Convenience & Weapon shops with GetShopZones + RPC + EconomyBridge)")
     end
 end)

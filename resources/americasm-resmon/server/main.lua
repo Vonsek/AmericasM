@@ -30,13 +30,20 @@ local function hasResmonPermission(src)
     if pid == nil then
         return false
     end
-    if exports["americasm-permissions"] == nil then
-        return false
+    if exports["americasm-permissions"] ~= nil then
+        local ok, allowed = pcall(function()
+            return exports["americasm-permissions"]:IsAllowed(pid, "admin.resmon")
+        end)
+        if ok and allowed == true then
+            return true
+        end
+    elseif type(IsPlayerAceAllowed) == "function" then
+        local ok, allowed = pcall(IsPlayerAceAllowed, pid, "admin.resmon")
+        if ok and allowed == true then
+            return true
+        end
     end
-    local ok, allowed = pcall(function()
-        return exports["americasm-permissions"]:IsAllowed(pid, "admin.resmon")
-    end)
-    return ok and allowed == true
+    return false
 end
 
 local function allowSnapshotRequest(pid)
@@ -206,6 +213,14 @@ AddEventHandler("onResourceStart", function(resName)
     if resName == "americasm-resmon" then
         GlobalState.resmon_addon_enabled = ResmonConfig.enabled
         publishTelemetry()
-        print("americasm-resmon ready (/resmon live resource & net telemetry monitor)")
+        if type(lib) == "table" and type(lib.callback) == "table" and type(lib.callback.register) == "function" then
+            lib.callback.register("americasm:resmon:snapshot", function(src)
+                if not hasResmonPermission(src) then
+                    return { ok = false, error = "missing permission: admin.resmon" }
+                end
+                return { ok = true, snapshot = publishTelemetry() }
+            end)
+        end
+        print("americasm-resmon v2 ready (/resmon live resource & net telemetry monitor)")
     end
 end)

@@ -30,13 +30,20 @@ local function hasAdminPermission(src, perm)
     if pid == nil then
         return false
     end
-    if exports["americasm-permissions"] == nil then
-        return false
+    if exports["americasm-permissions"] ~= nil then
+        local ok, allowed = pcall(function()
+            return exports["americasm-permissions"]:IsAllowed(pid, perm)
+        end)
+        if ok and allowed == true then
+            return true
+        end
+    elseif type(IsPlayerAceAllowed) == "function" then
+        local ok, allowed = pcall(IsPlayerAceAllowed, pid, perm)
+        if ok and allowed == true then
+            return true
+        end
     end
-    local ok, allowed = pcall(function()
-        return exports["americasm-permissions"]:IsAllowed(pid, perm)
-    end)
-    return ok and allowed == true
+    return false
 end
 
 local function ensureJobState(playerId)
@@ -234,10 +241,24 @@ local function requestJobVehicle(playerId)
         return false, "you must be on duty in a job with an assigned vehicle"
     end
     -- Server selects the authorized job vehicle model strictly from JobsConfig (never from client args).
+    local spawnedNetId = nil
+    if type(SpawnServerVehicle) == "function" and type(GetPlayerCoords) == "function" then
+        local px, py, pz = GetPlayerCoords(pid)
+        if isFiniteNumber(px) and isFiniteNumber(py) and isFiniteNumber(pz) then
+            local okSpawn, netId = pcall(SpawnServerVehicle, def.vehicleModel, px + 3.0, py, pz, 0.0, {
+                plate = string.upper(string.sub(st.job, 1, 3)) .. tostring(pid % 1000),
+                persist = false,
+            })
+            if okSpawn and type(netId) == "number" and netId > 0 then
+                spawnedNetId = netId
+            end
+        end
+    end
     TriggerEvent("cta:jobs:vehicleRequested", pid, st.job, def.vehicleModel)
     TriggerClientEvent("cta:jobs:vehicleApproved", pid, {
         job = st.job,
         model = def.vehicleModel,
+        net_id = spawnedNetId,
     })
     return true, def.vehicleModel
 end
@@ -407,6 +428,12 @@ end)
 AddEventHandler("onResourceStart", function(resName)
     if resName == "americasm-jobs-starter" then
         GlobalState.jobs_addon_enabled = JobsConfig.enabled
-        print("americasm-jobs-starter ready (unemployed, delivery, police, ems, /duty, /setjob, /jobveh)")
+        if type(lib) == "table" and type(lib.callback) == "table" and type(lib.callback.register) == "function" then
+            lib.callback.register("americasm:jobs:select", function(src, jobId)
+                local ok, res = setPlayerJob(src, jobId)
+                return { ok = ok, job = ok and res or nil, error = (not ok) and res or nil }
+            end)
+        end
+        print("americasm-jobs-starter v2 ready (unemployed, delivery, police, ems, /duty, /setjob, /jobveh, Job Center RPC)")
     end
 end)

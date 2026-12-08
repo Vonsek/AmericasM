@@ -237,17 +237,38 @@ pub fn render_luals_meta_with_exports(
          ---@field remove fun(idOrZone: integer|AmericasmZoneHandle)\n\
          ---@field tick fun(x?: number, y?: number, z?: number): integer\n\
          ---@field count fun(): integer\n\n\
+         ---@class AmericasmLibTarget\n\
+         ---@field addSphereZone fun(opts: table): integer\n\
+         ---@field addBoxZone fun(opts: table): integer\n\
+         ---@field addLocalPoint fun(opts: table): integer\n\
+         ---@field removeZone fun(id: integer): boolean\n\
+         ---@field step fun(px?: number, py?: number, pz?: number): table?, number?, table?\n\
+         ---@field getZones fun(): table<integer, table>\n\
+         ---@field clear fun()\n\n\
          ---@class AmericasmLib\n\
          ---@field version string\n\
          ---@field callback AmericasmLibCallback\n\
          ---@field zones AmericasmLibZones\n\
+         ---@field target AmericasmLibTarget\n\
          ---@field math table<string, fun(...: any): any>\n\
          ---@field table table<string, fun(...: any): any>\n\
          ---@field cache table<string, any>\n\
-         ---@field notify fun(optsOrText: string|table)\n\
-         ---@field showTextUI fun(text: string, opts?: table)\n\
-         ---@field hideTextUI fun()\n\
+         ---@field notify fun(optsOrText: string|table, target?: integer): boolean\n\
+         ---@field showTextUI fun(text: string, opts?: table): boolean\n\
+         ---@field hideTextUI fun(): boolean\n\
          ---@field isTextUIOpen fun(): boolean, string?\n\
+         ---@field registerContext fun(ctx: table): boolean\n\
+         ---@field showContext fun(id: string): boolean\n\
+         ---@field hideContext fun(invokeExit?: boolean): boolean\n\
+         ---@field getOpenContextMenu fun(): string?\n\
+         ---@field progressBar fun(opts: table): integer\n\
+         ---@field progressActive fun(): boolean\n\
+         ---@field cancelProgress fun(): boolean\n\
+         ---@field skillCheck fun(difficulty: string|table, inputs?: table|fun(passed: boolean), cb?: fun(passed: boolean)): integer\n\
+         ---@field skillCheckActive fun(): boolean\n\
+         ---@field cancelSkillCheck fun(): boolean\n\
+         ---@field inputDialog fun(heading: string, rows: table[], optsOrCb?: table|fun(values: any[]?)): integer\n\
+         ---@field closeInputDialog fun(): boolean\n\
          ---@field blips table<string, fun(...: any): any>\n\
          ---@field markers table<string, fun(...: any): any>\n\n\
          ---@type AmericasmLib\n\

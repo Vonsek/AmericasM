@@ -1,10 +1,23 @@
 [resource]
+api_version = 2
 name = "americasm-chat"
-version = "1.0.0"
-author = "CTA Core"
-dependencies = []
+version = "2.0.0"
+author = "AmericasM Core"
+description = "RP proximity chat (/me, /do, /ooc, /players, /id, /pos) & synced emotes (/e, /stopemote) with RP-lock enforcement"
+dependencies = ["americasm-lib"]
+
+[imports]
+shared = ["@americasm-lib/init.lua"]
 
 [scripts]
 shared = ["shared/config.lua"]
 server = ["server/main.lua"]
 client = ["client/main.lua"]
+
+[exports]
+server = [
+    { name = "sendSystemMessage", params = ["target: integer", "message: string"], returns = "boolean", description = "Sends a sanitized system chat message to a player or -1 (broadcast)." },
+]
+client = [
+    { name = "getChatHistoryCount", params = [], returns = "integer", description = "Returns number of cached client chat/RP messages." },
+]

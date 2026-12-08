@@ -299,6 +299,19 @@ AddEventHandler("onResourceStart", function(resName)
     if resName == "americasm-character-creator" then
         local persisted = initCreatorDb()
         GlobalState.creator_addon_enabled = CreatorConfig.enabled
-        print("americasm-character-creator ready (sqlite=" .. tostring(persisted) .. ", RP-lock + solo routing bucket + one-time starter grant)")
+        if type(lib) == "table" and type(lib.callback) == "table" and type(lib.callback.register) == "function" then
+            lib.callback.register("americasm:creator:status", function(src)
+                return {
+                    enabled = CreatorConfig.enabled == true,
+                    locked = isLocked(src),
+                    city = CreatorConfig.defaultCity,
+                }
+            end)
+            lib.callback.register("americasm:creator:submit", function(src, firstName, lastName, pedModel)
+                local ok, msg = completeCreator(src, firstName, lastName, pedModel)
+                return { ok = ok, message = msg }
+            end)
+        end
+        print("americasm-character-creator v2 ready (sqlite=" .. tostring(persisted) .. ", RP-lock + solo routing bucket + one-time starter grant)")
     end
 end)

@@ -1,10 +1,25 @@
 [resource]
+api_version = 2
 name = "americasm-voice-ui"
-version = "1.0.0"
-author = "CTA Core"
+version = "2.0.0"
+author = "AmericasM Core"
+description = "Proximity (Whisper/Normal/Shout) & Radio Frequency Voice HUD synchronized via State Bags and Flat Industrial NUI"
 dependencies = ["americasm-lib"]
+
+[imports]
+shared = ["@americasm-lib/init.lua"]
 
 [scripts]
 shared = ["shared/config.lua"]
 server = ["server/main.lua"]
 client = ["client/main.lua"]
+
+[exports]
+server = [
+    { name = "GetPlayerVoiceState", params = ["src: integer"], returns = "table?", description = "Returns a player's server-authoritative voice range & radio frequency." },
+    { name = "SetPlayerRange", params = ["src: integer", "rangeId: string"], returns = "table", description = "Sets a player's proximity voice range (whisper, normal, shout)." },
+    { name = "SetPlayerRadio", params = ["src: integer", "freq: integer"], returns = "table", description = "Tunes a player to a radio channel (0 = off)." },
+]
+client = [
+    { name = "GetVoiceHudState", params = [], returns = "table", description = "Returns local proximity range, radio frequency, and PTT talking state." },
+]

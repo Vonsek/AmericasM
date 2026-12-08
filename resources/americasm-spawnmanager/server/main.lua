@@ -144,6 +144,11 @@ AddEventHandler("onResourceStart", function(resName)
     if resName == "americasm-spawnmanager" then
         GlobalState.spawn_point_count = #SpawnConfig.locations
         GlobalState.default_spawn_id = SpawnConfig.locations[1].id
-        print("americasm-spawnmanager ready (" .. tostring(#SpawnConfig.locations) .. " Harbor/Westside spawns)")
+        if type(lib) == "table" and type(lib.callback) == "table" and type(lib.callback.register) == "function" then
+            lib.callback.register("americasm:spawn:list", function(_src)
+                return SpawnConfig.locations
+            end)
+        end
+        print("americasm-spawnmanager v2 ready (" .. tostring(#SpawnConfig.locations) .. " Harbor/Westside spawns)")
     end
 end)

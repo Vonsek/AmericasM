@@ -1,9 +1,10 @@
--- Server-authoritative ACE-style group hierarchy & principal permission engine.
+-- Server-authoritative ACE-style group hierarchy, native AceEngine bridge & SQLite persistence.
 
 local playerGroups = {}     -- [playerId] = "user" | "vip" | "ems" | "police" | "mod" | "admin" | "owner"
 local playerPrincipals = {} -- [playerId] = { [principalName] = true }
 local dynamicGrants = {}    -- [principalName] = { [perm] = true }
 local dynamicDenies = {}    -- [principalName] = { [perm] = true }
+local dbReady = false
 
 local function isFiniteInRange(n, lo, hi)
     return type(n) == "number" and n == n and n >= lo and n <= hi
@@ -17,7 +18,107 @@ local function parsePlayerId(raw)
     return math.floor(n)
 end
 
+local function resolveIdentifier(pid)
+    if type(GetPlayerIdentifier) ~= "function" then
+        return nil
+    end
+    local cid = GetPlayerIdentifier(pid)
+    if type(cid) == "string" and cid ~= "" then
+        return cid
+    end
+    return nil
+end
+
+local function initPermissionsDb()
+    if type(DbExecute) ~= "function" or type(DbQuery) ~= "function" then
+        dbReady = false
+        return false
+    end
+    local ok = pcall(
+        DbExecute,
+        "CREATE TABLE IF NOT EXISTS res_americasm_permissions_groups (owner_cta_id TEXT PRIMARY KEY, group_name TEXT NOT NULL, updated_at INTEGER NOT NULL)",
+        {}
+    )
+    dbReady = ok == true
+    return dbReady
+end
+
+local function loadPersistedGroup(pid)
+    if not dbReady then
+        return nil
+    end
+    local cid = resolveIdentifier(pid)
+    if cid == nil then
+        return nil
+    end
+    local ok, rows = pcall(
+        DbQuery,
+        "SELECT group_name FROM res_americasm_permissions_groups WHERE owner_cta_id = ?",
+        { cid }
+    )
+    if ok and type(rows) == "table" and type(rows[1]) == "table" then
+        local grp = NormalizeGroupName(rows[1].group_name)
+        if grp ~= nil then
+            playerGroups[pid] = grp
+            return grp
+        end
+    end
+    return nil
+end
+
+local function persistGroup(pid, grp)
+    if not dbReady then
+        return
+    end
+    local cid = resolveIdentifier(pid)
+    if cid == nil then
+        return
+    end
+    pcall(
+        DbExecute,
+        "INSERT OR REPLACE INTO res_americasm_permissions_groups (owner_cta_id, group_name, updated_at) VALUES (?, ?, ?)",
+        { cid, grp, os.time() }
+    )
+end
+
+local function seedNativeAceGroups()
+    if type(AddAce) ~= "function" or type(AddPrincipal) ~= "function" then
+        return
+    end
+    for grpName, def in pairs(PermissionsConfig.groups) do
+        local principal = "group." .. tostring(grpName)
+        if type(def.inherits) == "table" then
+            for i = 1, #def.inherits do
+                pcall(AddPrincipal, principal, "group." .. tostring(def.inherits[i]))
+            end
+        end
+        if type(def.permissions) == "table" then
+            for i = 1, #def.permissions do
+                pcall(AddAce, principal, tostring(def.permissions[i]), true)
+            end
+        end
+    end
+end
+
+local function syncNativePlayerGroup(pid, prevGrp, nextGrp)
+    if type(AddPrincipal) ~= "function" then
+        return
+    end
+    local cid = resolveIdentifier(pid)
+    if cid == nil then
+        return
+    end
+    local identPrincipal = "identifier." .. cid
+    if prevGrp ~= nil and prevGrp ~= nextGrp and type(RemovePrincipal) == "function" then
+        pcall(RemovePrincipal, identPrincipal, "group." .. prevGrp)
+    end
+    pcall(AddPrincipal, identPrincipal, "group." .. nextGrp)
+end
+
 local function getPrimaryGroup(pid)
+    if playerGroups[pid] == nil and pid > 0 then
+        loadPersistedGroup(pid)
+    end
     return playerGroups[pid] or PermissionsConfig.defaultGroup
 end
 
@@ -92,6 +193,14 @@ local function isAllowed(playerId, permission)
             end
         end
     end
+
+    if type(IsPlayerAceAllowed) == "function" then
+        local ok, allowed = pcall(IsPlayerAceAllowed, pid, permission)
+        if ok and allowed == true then
+            return true
+        end
+    end
+
     return false
 end
 
@@ -101,7 +210,10 @@ local function setGroup(playerId, groupName)
     if pid <= 0 or grp == nil then
         return false
     end
+    local prevGrp = playerGroups[pid]
     playerGroups[pid] = grp
+    syncNativePlayerGroup(pid, prevGrp, grp)
+    persistGroup(pid, grp)
     SetStateBag("player:" .. tostring(pid), "perms:group", grp, true)
     TriggerClientEvent("cta:perms:groupUpdated", pid, grp)
     return true
@@ -115,6 +227,11 @@ local function addPrincipal(playerId, principal)
     local clean = string.lower(string.gsub(principal, "%s+", ""))
     playerPrincipals[pid] = playerPrincipals[pid] or {}
     playerPrincipals[pid][clean] = true
+    local cid = resolveIdentifier(pid)
+    if cid ~= nil and type(AddPrincipal) == "function" then
+        local target = string.find(clean, ".", 1, true) and clean or ("group." .. clean)
+        pcall(AddPrincipal, "identifier." .. cid, target)
+    end
     return true
 end
 
@@ -125,6 +242,11 @@ local function removePrincipal(playerId, principal)
     end
     local clean = string.lower(string.gsub(principal, "%s+", ""))
     playerPrincipals[pid][clean] = nil
+    local cid = resolveIdentifier(pid)
+    if cid ~= nil and type(RemovePrincipal) == "function" then
+        local target = string.find(clean, ".", 1, true) and clean or ("group." .. clean)
+        pcall(RemovePrincipal, "identifier." .. cid, target)
+    end
     return true
 end
 
@@ -155,12 +277,21 @@ RegisterCommand("setgroup", function(src, args)
     end
 end, true)
 
-RegisterCommand("mygroup", function(src, args)
+RegisterCommand("mygroup", function(src, _args)
     local pid = math.floor(tonumber(src) or 0)
     if pid > 0 then
         TriggerClientEvent("cta:ui:chatMessage", pid, "Permissions", "Your active group is: " .. getPrimaryGroup(pid))
     end
 end, false)
+
+AddEventHandler("playerJoining", function(playerId)
+    local pid = parsePlayerId(playerId) or parsePlayerId(source)
+    if pid ~= nil then
+        local grp = loadPersistedGroup(pid) or PermissionsConfig.defaultGroup
+        syncNativePlayerGroup(pid, nil, grp)
+        SetStateBag("player:" .. tostring(pid), "perms:group", grp, true)
+    end
+end)
 
 AddEventHandler("playerDropped", function(playerId)
     local pid = math.floor(tonumber(playerId) or tonumber(source) or 0)
@@ -200,6 +331,10 @@ exports("GrantPermission", function(principal, perm)
     if dynamicDenies[key] then
         dynamicDenies[key][perm] = nil
     end
+    if type(AddAce) == "function" then
+        local acePrincipal = string.find(key, ".", 1, true) and key or ("group." .. key)
+        pcall(AddAce, acePrincipal, perm, true)
+    end
     return true
 end)
 
@@ -210,12 +345,18 @@ exports("DenyPermission", function(principal, perm)
     local key = string.lower(principal)
     dynamicDenies[key] = dynamicDenies[key] or {}
     dynamicDenies[key][perm] = true
+    if type(AddAce) == "function" then
+        local acePrincipal = string.find(key, ".", 1, true) and key or ("group." .. key)
+        pcall(AddAce, acePrincipal, perm, false)
+    end
     return true
 end)
 
 AddEventHandler("onResourceStart", function(resName)
     if resName == "americasm-permissions" then
+        local persisted = initPermissionsDb()
+        seedNativeAceGroups()
         GlobalState.permissions_ready = true
-        print("americasm-permissions ready (owner/admin/mod/police/ems/vip/user ACE hierarchy)")
+        print("americasm-permissions v2 ready (sqlite=" .. tostring(persisted) .. ", native ACE bridge active)")
     end
 end)

@@ -1,10 +1,30 @@
 [resource]
+api_version = 2
 name = "americasm-queue"
-version = "1.0.0"
-author = "CTA Core"
+version = "2.0.0"
+author = "AmericasM Core"
+description = "Priority connection queue (owner/admin/vip/default tiers, reconnect grace, ACE-gated /setprio)"
 dependencies = ["americasm-lib", "americasm-permissions"]
+
+[imports]
+shared = ["@americasm-lib/init.lua"]
 
 [scripts]
 shared = ["shared/config.lua"]
 server = ["server/main.lua"]
 client = ["client/main.lua"]
+
+[exports]
+server = [
+    { name = "Enqueue", params = ["identifier: string", "displayName: string", "tier?: string"], returns = "table", description = "Enqueues a connecting player with priority sorting." },
+    { name = "Dequeue", params = ["identifier: string"], returns = "boolean", description = "Removes a player identifier from the priority queue." },
+    { name = "GetQueuePosition", params = ["identifier: string"], returns = "integer?", description = "Returns 1-based queue position for an identifier." },
+    { name = "GetQueueSnapshot", params = [], returns = "table[]", description = "Returns ordered snapshot of queued players." },
+    { name = "SetPriorityTier", params = ["identifier: string", "tier: string"], returns = "boolean", description = "Assigns a queue priority tier override." },
+    { name = "SetMaxQueue", params = ["newMax: integer"], returns = "boolean", description = "Updates maximum queue depth." },
+    { name = "GetMaxQueue", params = [], returns = "integer", description = "Returns configured maximum queue depth." },
+    { name = "ProcessQueue", params = ["availableSlots: integer"], returns = "table[]", description = "Admits up to availableSlots highest-priority players." },
+]
+client = [
+    { name = "GetLastQueueStatus", params = [], returns = "table", description = "Returns the most recent server queue status snapshot." },
+]

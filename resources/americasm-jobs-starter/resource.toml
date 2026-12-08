@@ -1,10 +1,31 @@
 [resource]
+api_version = 2
 name = "americasm-jobs-starter"
-version = "1.0.0"
-author = "CTA Core"
-dependencies = ["americasm-lib"]
+version = "2.0.0"
+author = "AmericasM Core"
+description = "Starter RP jobs (Delivery, Police, EMS) with Job Center blip/marker, Flat Industrial NUI selector, GPS route blips, lib.progressBar & economy payouts"
+dependencies = ["americasm-lib", "americasm-economy"]
+
+[capabilities]
+entity_spawn = true
+
+[imports]
+shared = ["@americasm-lib/init.lua"]
 
 [scripts]
 shared = ["shared/config.lua"]
 server = ["server/main.lua"]
 client = ["client/main.lua"]
+
+[exports]
+server = [
+    { name = "GetPlayerJob", params = ["src: integer"], returns = "table?", description = "Returns a player's current job ID, duty flag, route index, and completed count." },
+    { name = "SetPlayerJob", params = ["src: integer", "jobId: string"], returns = "table", description = "Assigns a player to a configured RP job." },
+    { name = "SetOnDuty", params = ["src: integer", "onDuty: boolean"], returns = "table", description = "Toggles on-duty state for a player's active job." },
+    { name = "AdvanceCheckpoint", params = ["src: integer"], returns = "table", description = "Verifies 3D proximity & cooldown and awards the route checkpoint payout." },
+    { name = "RequestJobVehicle", params = ["src: integer"], returns = "table", description = "Dispatches the authorized on-duty service vehicle." },
+    { name = "PayJobPaychecks", params = [], returns = "integer", description = "Distributes periodic job paychecks to eligible players." },
+]
+client = [
+    { name = "GetClientJobState", params = [], returns = "table", description = "Returns locally synced job, duty status, and active route checkpoint." },
+]

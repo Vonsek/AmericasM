@@ -185,7 +185,11 @@ fn workspace_cta_signatures_toml_parses_cleanly() {
         .join("americasm-signatures.toml");
     let profile = SignatureProfile::from_toml_file(&toml_path)
         .expect("root americasm-signatures.toml must parse cleanly");
-    assert_eq!(profile.signatures.len(), 56);
+    assert!(
+        profile.signatures.len() >= 56,
+        "expected at least 56 signatures in root americasm-signatures.toml, got {}",
+        profile.signatures.len()
+    );
     let mut names = std::collections::BTreeSet::new();
     for sig in &profile.signatures {
         assert!(

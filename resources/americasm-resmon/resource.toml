@@ -1,10 +1,26 @@
 [resource]
+api_version = 2
 name = "americasm-resmon"
-version = "1.0.0"
-author = "CTA Core"
-dependencies = ["americasm-lib"]
+version = "2.0.0"
+author = "AmericasM Core"
+description = "Live server and client resource performance monitor (/resmon) wired to runtime telemetry & Flat Industrial HUD"
+dependencies = ["americasm-lib", "americasm-permissions"]
+
+[imports]
+shared = ["@americasm-lib/init.lua"]
 
 [scripts]
 shared = ["shared/config.lua"]
 server = ["server/main.lua"]
 client = ["client/main.lua"]
+
+[exports]
+server = [
+    { name = "GetTelemetrySnapshot", params = [], returns = "table", description = "Returns live server tick & resource performance telemetry snapshot." },
+    { name = "RecordResourceSample", params = ["resName: string", "ms: number"], returns = "table", description = "Records a bounded per-resource tick sample." },
+    { name = "GetSampleHistory", params = [], returns = "table[]", description = "Returns bounded telemetry history ring buffer." },
+]
+client = [
+    { name = "IsResmonVisible", params = [], returns = "boolean", description = "Returns true when the client resmon HUD strip is visible." },
+    { name = "GetClientTelemetry", params = [], returns = "table", description = "Returns client peak tick duration, sample count, and latest server snapshot." },
+]

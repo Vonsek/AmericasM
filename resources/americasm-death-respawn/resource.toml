@@ -1,10 +1,29 @@
 [resource]
+api_version = 2
 name = "americasm-death-respawn"
-version = "1.0.0"
-author = "CTA Core"
+version = "2.0.0"
+author = "AmericasM Core"
+description = "Server-authoritative RP downed state, bleedout HUD, EMS distress pings, in-place RevivePlayer CPR & hospital respawn"
 dependencies = ["americasm-lib"]
+
+[imports]
+shared = ["@americasm-lib/init.lua"]
 
 [scripts]
 shared = ["shared/config.lua"]
 server = ["server/main.lua"]
 client = ["client/main.lua"]
+
+[exports]
+server = [
+    { name = "IsDowned", params = ["src: integer"], returns = "boolean", description = "Returns true if player is currently incapacitated." },
+    { name = "MarkDowned", params = ["src: integer", "x?: number", "y?: number", "z?: number"], returns = "table", description = "Places a player into server-authoritative downed state and notifies EMS." },
+    { name = "RevivePlayer", params = ["medicSrc: integer", "targetSrc: integer"], returns = "table", description = "Revives a downed player in place via native RevivePlayer." },
+    { name = "RespawnPlayer", params = ["src: integer", "forceInstant?: boolean"], returns = "table", description = "Respawns a player at the nearest configured hospital." },
+    { name = "SetRpDownedEnabled", params = ["enabled: boolean"], returns = "boolean", description = "Toggles RP downed state vs instant hospital respawn." },
+    { name = "SetEnabled", params = ["enabled: boolean"], returns = "boolean", description = "Enables or disables the death/respawn add-on." },
+]
+client = [
+    { name = "IsLocalDowned", params = [], returns = "boolean", description = "Returns true while the local player is incapacitated." },
+    { name = "GetLastHospital", params = [], returns = "table?", description = "Returns the most recent hospital respawn location." },
+]

@@ -1,10 +1,24 @@
 [resource]
+api_version = 2
 name = "americasm-admin"
-version = "1.0.0"
-author = "CTA Core"
-dependencies = []
+version = "2.0.0"
+author = "AmericasM Core"
+description = "ACE-protected server administration commands (/tp, /bring, /freeze, /kick, /ban, /givecash, /time, /weather, /announce)"
+dependencies = ["americasm-lib", "americasm-permissions"]
+
+[imports]
+shared = ["@americasm-lib/init.lua"]
 
 [scripts]
 shared = ["shared/config.lua"]
 server = ["server/main.lua"]
 client = ["client/main.lua"]
+
+[exports]
+server = [
+    { name = "getAdminActionCount", params = [], returns = "integer", description = "Returns total admin actions executed since resource start." },
+]
+client = [
+    { name = "isPlayerFrozen", params = [], returns = "boolean", description = "Returns true if local player is currently admin-frozen." },
+    { name = "getLastAnnouncement", params = [], returns = "string", description = "Returns the most recent server announcement text." },
+]

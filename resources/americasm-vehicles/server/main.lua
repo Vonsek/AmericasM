@@ -79,6 +79,10 @@ local function despawnVehicle(netId, reason)
     SetStateBag(entityBag, "vehicle:locked", nil, true)
     SetStateBag(entityBag, "vehicle:model", nil, true)
 
+    if veh.serverEntityNetId and veh.serverEntityNetId > 0 and type(DeleteServerVehicle) == "function" then
+        pcall(DeleteServerVehicle, veh.serverEntityNetId)
+    end
+
     vehiclesById[netId] = nil
     GlobalState.active_vehicles = countActiveVehicles()
     TriggerClientEvent("cta:vehicles:despawned", -1, netId, tostring(reason or "despawn"))
@@ -110,13 +114,28 @@ local function spawnVehicleForPlayer(playerId, modelName)
     local netId = nextNetId
     nextNetId = nextNetId + 1
 
+    local serverEntityNetId = nil
+    if type(SpawnServerVehicle) == "function" then
+        local okSpawn, srvNet = pcall(SpawnServerVehicle, spec.model, x, y, z, 0.0, {
+            plate = "AM" .. tostring(netId % 100000),
+            locked = false,
+            persist = false,
+        })
+        if okSpawn and type(srvNet) == "number" and srvNet > 0 then
+            serverEntityNetId = srvNet
+        end
+    end
+
     local veh = {
         id = netId,
+        serverEntityNetId = serverEntityNetId,
         owner = pid,
         model = spec.model,
         label = spec.label,
         maxSeats = spec.seats,
         locked = false,
+        headlights = false,
+        engine = true,
         seats = { [0] = pid },
         pos = { x = x, y = y, z = z },
     }
@@ -337,9 +356,49 @@ exports("enterSeat", function(playerId, netId, seatIdx)
     return { ok = ok, message = msg }
 end)
 
+-- /vlights — toggle headlights on owned vehicle
+RegisterCommand("vlights", function(src, _args)
+    local pid = parsePlayerId(src)
+    if pid == nil then
+        return
+    end
+    local netId = playerOwnedVehicle[pid]
+    local veh = netId and vehiclesById[netId]
+    if not veh then
+        TriggerClientEvent("cta:ui:chatMessage", pid, "Vehicles", "[ERROR] You do not own an active vehicle.")
+        return
+    end
+    veh.headlights = not veh.headlights
+    SetStateBag("entity:" .. tostring(netId), "vehicle:headlights", veh.headlights, true)
+    TriggerClientEvent("cta:ui:chatMessage", pid, "Vehicles", "Headlights " .. (veh.headlights and "ON" or "OFF") .. ".")
+end, false)
+
+-- /vengine — toggle engine on owned vehicle
+RegisterCommand("vengine", function(src, _args)
+    local pid = parsePlayerId(src)
+    if pid == nil then
+        return
+    end
+    local netId = playerOwnedVehicle[pid]
+    local veh = netId and vehiclesById[netId]
+    if not veh then
+        TriggerClientEvent("cta:ui:chatMessage", pid, "Vehicles", "[ERROR] You do not own an active vehicle.")
+        return
+    end
+    veh.engine = not veh.engine
+    SetStateBag("entity:" .. tostring(netId), "vehicle:engine", veh.engine, true)
+    TriggerClientEvent("cta:ui:chatMessage", pid, "Vehicles", "Engine " .. (veh.engine and "STARTED" or "STOPPED") .. ".")
+end, false)
+
 AddEventHandler("onResourceStart", function(resName)
     if resName == "americasm-vehicles" then
         GlobalState.active_vehicles = 0
-        print("americasm-vehicles ready (/veh, /dv, /vlock, /seat with owner cleanup)")
+        if type(lib) == "table" and type(lib.callback) == "table" and type(lib.callback.register) == "function" then
+            lib.callback.register("americasm:vehicles:mine", function(src)
+                local netId = playerOwnedVehicle[parsePlayerId(src) or 0]
+                return netId and vehiclesById[netId] or nil
+            end)
+        end
+        print("americasm-vehicles v2 ready (/veh, /dv, /vlock, /vlights, /vengine, /seat with SpawnServerVehicle)")
     end
 end)

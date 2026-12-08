@@ -27,19 +27,30 @@ local function hasMedicalPermission(src)
     if pid == nil then
         return false
     end
-    if exports["americasm-permissions"] == nil then
-        return false
+    if exports["americasm-permissions"] ~= nil then
+        local okMed, allowMed = pcall(function()
+            return exports["americasm-permissions"]:IsAllowed(pid, "medical.revive")
+        end)
+        if okMed and allowMed == true then
+            return true
+        end
+        local okAdm, allowAdm = pcall(function()
+            return exports["americasm-permissions"]:IsAllowed(pid, "admin.revive")
+        end)
+        if okAdm and allowAdm == true then
+            return true
+        end
+    elseif type(IsPlayerAceAllowed) == "function" then
+        local okMed, allowMed = pcall(IsPlayerAceAllowed, pid, "medical.revive")
+        if okMed and allowMed == true then
+            return true
+        end
+        local okAdm, allowAdm = pcall(IsPlayerAceAllowed, pid, "admin.revive")
+        if okAdm and allowAdm == true then
+            return true
+        end
     end
-    local okMed, allowMed = pcall(function()
-        return exports["americasm-permissions"]:IsAllowed(pid, "medical.revive")
-    end)
-    if okMed and allowMed == true then
-        return true
-    end
-    local okAdm, allowAdm = pcall(function()
-        return exports["americasm-permissions"]:IsAllowed(pid, "admin.revive")
-    end)
-    return okAdm and allowAdm == true
+    return false
 end
 
 local function clearDownedState(pid)
@@ -105,6 +116,16 @@ local function markPlayerDowned(playerId, x, y, z)
         bleedoutTimerSecs = DeathRespawnConfig.bleedoutTimerSecs,
         hospitalLabel = hospital.label,
     })
+    -- Broadcast EMS distress ping with coordinates so on-duty paramedics can respond.
+    if IsFiniteDeathCoord(x) and IsFiniteDeathCoord(y) and IsFiniteDeathCoord(z) then
+        TriggerClientEvent("cta:death:emsDistress", -1, {
+            patientId = pid,
+            x = x,
+            y = y,
+            z = z,
+            hospitalLabel = hospital.label,
+        })
+    end
     TriggerClientEvent(
         "cta:ui:chatMessage",
         pid,
@@ -248,6 +269,6 @@ AddEventHandler("onResourceStart", function(resName)
     if resName == "americasm-death-respawn" then
         GlobalState.death_respawn_addon_enabled = DeathRespawnConfig.enabled
         GlobalState.rp_downed_state_enabled = DeathRespawnConfig.rpDownedStateEnabled
-        print("americasm-death-respawn ready (RP downed state, hospital respawn timer, EMS /revive)")
+        print("americasm-death-respawn v2 ready (RP downed state, EMS distress pings, native RevivePlayer, hospital respawn)")
     end
 end)

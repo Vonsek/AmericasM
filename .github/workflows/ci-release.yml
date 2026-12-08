@@ -1,0 +1,143 @@
+name: Release Matrix (Windows, Linux, macOS)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-windows:
+    name: Release Windows (x86_64-pc-windows-msvc)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-win-x86_64
+      - name: Clippy & Test full workspace
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+      - name: Validate 19-resource V2 RP pack
+        run: cargo run -p americasm-cli -- validate resources
+      - name: Build Windows release binaries (client ASI, AmericasM-Setup.exe, server, webpanel, cli, diag)
+        run: >-
+          cargo build --release --target x86_64-pc-windows-msvc
+          -p americasm-client-asi
+          -p americasm-installer
+          -p americasm-server
+          -p americasm-webpanel
+          -p americasm-cli
+          -p americasm-diag
+          -p americasm-api-docgen
+      - name: Package Windows release artifacts
+        shell: pwsh
+        run: |
+          $dist = "dist\americasm-windows-x86_64"
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+          $t = "target\x86_64-pc-windows-msvc\release"
+          Copy-Item "$t\americasm.dll" "$dist\americasm.asi"
+          Copy-Item "$t\americasm.dll" "$dist\americasm.dll"
+          Copy-Item "$t\AmericasM-Setup.exe" "$dist\AmericasM-Setup.exe"
+          Copy-Item "$t\americasm-server.exe" "$dist\americasm-server.exe"
+          Copy-Item "$t\americasm-webpanel.exe" "$dist\americasm-webpanel.exe"
+          Copy-Item "$t\americasm-cli.exe" "$dist\americasm-cli.exe"
+          Copy-Item "$t\americasm-diag.exe" "$dist\americasm-diag.exe"
+          Copy-Item "americasm-signatures.toml" "$dist\americasm-signatures.toml"
+          Copy-Item "server.example.toml" "$dist\server.example.toml"
+          Copy-Item -Recurse "resources" "$dist\resources"
+          Compress-Archive -Path "$dist\*" -DestinationPath "dist\americasm-windows-x86_64.zip" -Force
+          Copy-Item "$t\AmericasM-Setup.exe" "dist\AmericasM-Setup.exe"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x86_64
+          path: |
+            dist/americasm-windows-x86_64.zip
+            dist/AmericasM-Setup.exe
+
+  build-unix:
+    name: Release ${{ matrix.artifact }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - artifact: americasm-linux-x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            cross: false
+          - artifact: americasm-linux-aarch64
+            os: ubuntu-latest
+            target: aarch64-unknown-linux-gnu
+            cross: true
+          - artifact: americasm-macos-aarch64
+            os: macos-14
+            target: aarch64-apple-darwin
+            cross: false
+          - artifact: americasm-macos-x86_64
+            os: macos-14
+            target: x86_64-apple-darwin
+            cross: true
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux aarch64 cross-toolchain
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+      - name: Clippy & Test native targets
+        if: matrix.cross == false
+        run: |
+          cargo clippy --target ${{ matrix.target }} --all-targets \
+            -p americasm-proto -p americasm-aob -p americasm-resources \
+            -p americasm-scripting -p americasm-script-lua -p americasm-vfs \
+            -p americasm-nui -p americasm-server -p americasm-webpanel \
+            -p americasm-diag -p americasm-api-docgen -p americasm-cli -- -D warnings
+          cargo test --target ${{ matrix.target }} \
+            -p americasm-proto -p americasm-aob -p americasm-resources \
+            -p americasm-scripting -p americasm-script-lua -p americasm-vfs \
+            -p americasm-nui -p americasm-server -p americasm-webpanel \
+            -p americasm-diag -p americasm-api-docgen -p americasm-cli
+          cargo run --target ${{ matrix.target }} -p americasm-cli -- validate resources
+      - name: Build release server, webpanel, CLI & diag
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+        run: >-
+          cargo build --release --target ${{ matrix.target }}
+          -p americasm-server
+          -p americasm-webpanel
+          -p americasm-cli
+          -p americasm-diag
+          -p americasm-api-docgen
+      - name: Package Unix release archive
+        run: |
+          DIST="dist/${{ matrix.artifact }}"
+          mkdir -p "$DIST"
+          T="target/${{ matrix.target }}/release"
+          cp "$T/americasm-server" "$T/americasm-webpanel" "$T/americasm-cli" "$T/americasm-diag" "$DIST/"
+          cp server.example.toml "$DIST/"
+          cp -r resources "$DIST/resources"
+          tar -czf "dist/${{ matrix.artifact }}.tar.gz" -C dist "${{ matrix.artifact }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.artifact }}
+          path: dist/${{ matrix.artifact }}.tar.gz

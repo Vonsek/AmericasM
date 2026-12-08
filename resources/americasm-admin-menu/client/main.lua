@@ -1,5 +1,5 @@
--- Client-side staff menu UI state & command effect handlers.
--- Never grants permissions locally; all actions are validated server-side via `americasm-permissions`.
+-- Client-side Flat Industrial NUI Staff Admin Panel & command effect handlers (V2).
+-- Never grants permissions locally; all actions are validated server-side via `americasm-permissions` / ACE.
 
 local clientAdminState = {
     menuOpen = false,
@@ -9,64 +9,159 @@ local clientAdminState = {
     lastVehicleModel = nil,
 }
 
-RegisterKeyMapping("+cta_admin_menu", "Toggle Staff Admin Menu", "keyboard", AdminMenuConfig.toggleKey)
+local function notifyAdmin(title, desc, kind)
+    if type(lib) == "table" and type(lib.notify) == "function" then
+        lib.notify({ title = title, description = desc, type = kind or "info" })
+    elseif ShowNotification then
+        ShowNotification(tostring(desc))
+    end
+end
 
-RegisterCommand("+cta_admin_menu", function(_src, _args)
+local function registerAdminContexts()
+    if type(lib) ~= "table" or type(lib.registerContext) ~= "function" then
+        return
+    end
+    lib.registerContext({
+        id = "americasm_admin_menu",
+        title = "AmericasM Staff Admin Panel",
+        onExit = function()
+            clientAdminState.menuOpen = false
+        end,
+        options = {
+            {
+                title = "Toggle Noclip",
+                description = "Toggle free-flight staff camera movement",
+                onSelect = function()
+                    TriggerServerEvent("cta:adminmenu:action", "noclip", {})
+                end,
+            },
+            {
+                title = "Heal / Revive Self",
+                description = "Restore full health and clear downed state",
+                onSelect = function()
+                    TriggerServerEvent("cta:adminmenu:action", "heal", {})
+                end,
+            },
+            {
+                title = "Spawn Staff Vehicle",
+                description = "Spawn a server-authoritative vehicle by model name",
+                onSelect = function()
+                    lib.inputDialog("Spawn Vehicle", {
+                        { type = "input", label = "Model Name", default = "sultan" },
+                    }, function(values)
+                        if type(values) == "table" and values[1] and tostring(values[1]) ~= "" then
+                            TriggerServerEvent("cta:adminmenu:action", "car", { tostring(values[1]) })
+                        end
+                    end)
+                end,
+            },
+            {
+                title = "Delete Nearby Vehicle",
+                description = "Remove current or closest vehicle",
+                onSelect = function()
+                    TriggerServerEvent("cta:adminmenu:action", "dv", {})
+                end,
+            },
+            {
+                title = "Teleport to Coordinates",
+                description = "Teleport to finite world X / Y / Z coordinates",
+                onSelect = function()
+                    lib.inputDialog("Teleport to Coords", {
+                        { type = "number", label = "X", default = -5361 },
+                        { type = "number", label = "Y", default = 3481 },
+                        { type = "number", label = "Z", default = 67 },
+                    }, function(values)
+                        if type(values) == "table" and values[1] and values[2] and values[3] then
+                            TriggerServerEvent("cta:adminmenu:action", "tpwp", { values[1], values[2], values[3] })
+                        end
+                    end)
+                end,
+            },
+            {
+                title = "Spectate Player",
+                description = "Spectate a player by server ID (or 'off')",
+                onSelect = function()
+                    lib.inputDialog("Spectate Player", {
+                        { type = "input", label = "Player ID or 'off'", default = "off" },
+                    }, function(values)
+                        if type(values) == "table" and values[1] then
+                            TriggerServerEvent("cta:adminmenu:action", "spectate", { tostring(values[1]) })
+                        end
+                    end)
+                end,
+            },
+            {
+                title = "Toggle Live Resmon",
+                description = "Request live server/client resource monitor telemetry",
+                onSelect = function()
+                    TriggerServerEvent("cta:resmon:requestSnapshot")
+                end,
+            },
+        },
+    })
+end
+
+local function toggleAdminMenu()
     clientAdminState.menuOpen = not clientAdminState.menuOpen
-    if ShowHelpText then
-        if clientAdminState.menuOpen then
-            ShowHelpText("Staff Menu: /noclip | /spectate <id> | /tpwp <x> <y> <z> | /heal | /dv | /car <model>")
-        else
+    if clientAdminState.menuOpen then
+        if type(lib) == "table" and type(lib.showContext) == "function" then
+            lib.showContext("americasm_admin_menu")
+        elseif ShowHelpText then
+            ShowHelpText("Staff Menu: /noclip | /spectate <id> | /tpwp <x> <y> <z> | /heal | /admindv | /car <model>")
+        end
+    else
+        if type(lib) == "table" and type(lib.hideContext) == "function" then
+            lib.hideContext(false)
+        elseif ShowHelpText then
             ShowHelpText("Staff Menu closed.")
         end
     end
+end
+
+RegisterKeyMapping("+cta_admin_menu", "Toggle Staff Admin Menu", "keyboard", AdminMenuConfig.toggleKey)
+RegisterKeyMapping("+americasm_admin_panel", "Open Staff Admin Panel (F10)", "keyboard", "F10")
+
+RegisterCommand("+cta_admin_menu", function(_src, _args)
+    toggleAdminMenu()
+end, false)
+
+RegisterCommand("+americasm_admin_panel", function(_src, _args)
+    toggleAdminMenu()
 end, false)
 
 RegisterNetEvent("cta:adminmenu:setNoclip", function(enabled)
     clientAdminState.noclip = (enabled == true)
-    if ShowNotification then
-        ShowNotification("Noclip: " .. (clientAdminState.noclip and "ON" or "OFF"))
-    end
+    notifyAdmin("Admin", "Noclip: " .. (clientAdminState.noclip and "ON" or "OFF"), "info")
 end)
 
 RegisterNetEvent("cta:adminmenu:setSpectate", function(targetId)
     clientAdminState.spectateTarget = math.floor(tonumber(targetId) or 0)
-    if ShowNotification then
-        if clientAdminState.spectateTarget > 0 then
-            ShowNotification("Spectating player #" .. tostring(clientAdminState.spectateTarget))
-        else
-            ShowNotification("Spectate stopped.")
-        end
+    if clientAdminState.spectateTarget > 0 then
+        notifyAdmin("Admin", "Spectating player #" .. tostring(clientAdminState.spectateTarget), "info")
+    else
+        notifyAdmin("Admin", "Spectate stopped.", "info")
     end
 end)
 
 RegisterNetEvent("cta:adminmenu:teleport", function(coords)
     if type(coords) == "table" then
         clientAdminState.lastTeleport = coords
-        if ShowNotification then
-            ShowNotification("Admin teleport applied.")
-        end
+        notifyAdmin("Admin", "Admin teleport applied.", "success")
     end
 end)
 
 RegisterNetEvent("cta:adminmenu:heal", function(_info)
-    if ShowNotification then
-        ShowNotification("Health & stamina restored by staff.")
-    end
+    notifyAdmin("Admin", "Health & stamina restored by staff.", "success")
 end)
 
 RegisterNetEvent("cta:adminmenu:deleteVehicle", function(_info)
-    if ShowNotification then
-        ShowNotification("Vehicle removed.")
-    end
+    notifyAdmin("Admin", "Vehicle removed.", "info")
 end)
 
 RegisterNetEvent("cta:adminmenu:spawnVehicle", function(info)
     if type(info) == "table" then
         clientAdminState.lastVehicleModel = info.model
-        if ShowNotification then
-            ShowNotification("Admin vehicle spawned: " .. tostring(info.model or ""))
-        end
+        notifyAdmin("Admin", "Admin vehicle spawned: " .. tostring(info.model or ""), "success")
     end
 end)
 
@@ -76,6 +171,7 @@ end)
 
 AddEventHandler("onResourceStart", function(resName)
     if resName == "americasm-admin-menu" then
-        print("americasm-admin-menu client ready (F9 toggle, server-enforced permissions)")
+        registerAdminContexts()
+        print("americasm-admin-menu client v2 ready (F9/F10 Flat Industrial NUI, server-enforced ACE)")
     end
 end)
