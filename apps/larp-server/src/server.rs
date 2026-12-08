@@ -49,7 +49,7 @@ use crate::config::{ServerConfig, resolve_client_build_hash};
 use crate::db::{ServerDb, ServerDbHandle};
 use crate::economy::{ECONOMY_BAG_KEY, EconomyStore, PlayerAccount};
 use crate::entity_authority::{EntityAuthority, VehicleAuthError};
-use crate::interest::{CREATOR_ROUTING_BUCKET_BASE, DEFAULT_ROUTING_BUCKET, InterestGrid};
+use crate::interest::{CREATOR_ROUTING_BUCKET_BASE, DEFAULT_ROUTING_BUCKET};
 use crate::lag_comp::LagCompensator;
 use crate::rcon::RconServer;
 use crate::resource_mgr::{EVENT_RESOURCE_HOT_RELOAD, ResourceManager};
@@ -1079,7 +1079,7 @@ struct ClientSlot {
     has_acked_snapshot: bool,
     egress_budget_bytes: f64,
     egress_bytes_sent: u64,
-    peer_priority: HashMap<u32, f32>,
+    peer_priority: HashMap<u32, (f32, u32)>,
     nat_rebind_window_start: Instant,
     nat_rebinds_in_window: u32,
     last_nat_rebind: Option<Instant>,
@@ -1293,7 +1293,6 @@ pub struct Server {
     discover_global_bucket: TokenBucket,
     discover_ip_buckets: HashMap<IpAddr, (TokenBucket, Instant)>,
     state_bags: StateBagStore,
-    interest_grid: InterestGrid,
     entity_authority: EntityAuthority,
     lag_comp: LagCompensator,
     world_state: WorldStateManager,
@@ -1558,7 +1557,6 @@ impl Server {
             discover_global_bucket: TokenBucket::new(100.0, 100.0, now),
             discover_ip_buckets: HashMap::new(),
             state_bags,
-            interest_grid: InterestGrid::new(),
             entity_authority: EntityAuthority::new(),
             lag_comp: LagCompensator::new(),
             world_state: WorldStateManager::new(),
@@ -5016,6 +5014,15 @@ impl Server {
     }
 
     fn handle_local_state(&mut self, client_id: PlayerId, mut state: PlayerState, now: Instant) {
+        // Reordered/duplicate UDP state must not roll back seat/vehicle/lag-comp.
+        if let Some(c) = self.clients.get(&client_id)
+            && c.has_state
+            && state.seq != 0
+            && c.latest_state.seq != 0
+            && (state.seq.wrapping_sub(c.latest_state.seq) as i32) <= 0
+        {
+            return;
+        }
         let policy = self.config.rate_limit;
         let enable_anticheat = self.config.enable_anticheat;
         let character_store = &self.character_store;
@@ -6722,12 +6729,6 @@ impl Server {
             return;
         }
 
-        if has_actors {
-            // Rebuild 128 m × 128 m flat spatial interest grid in-place (0 allocs, ZERO culling!).
-            self.interest_grid
-                .rebuild(self.compact_actors.meta.iter().map(|&(id, pos, _, _, _)| (id, pos)));
-        }
-
         // 3. Single combined fanout pass (both vehicles + players per client while `ClientSlot`
         //    & its `SessionCipher` stay hot in L1 cache; 1 parallel scope instead of 2!).
         let compact_actors = &self.compact_actors;
@@ -7399,8 +7400,10 @@ fn send_compact_snapshots_for_client(
         // Acked-baseline dirty check: if this client has NOT yet acknowledged a snapshot tick
         // covering `actor_changed_tick` (e.g. due to WAN packet loss), keep treating the actor
         // as dirty even after the actor stops moving!
+        let entry = client.peer_priority.entry(raw_sid).or_insert((0.0, 0));
         let acked_dirty = first_sync
             || is_dirty
+            || actor_changed_tick > entry.1
             || (client.has_acked_snapshot && actor_changed_tick > client.acked_snapshot_tick);
 
         // Starvation-proof priority accumulator: deferred peers keep accumulating priority until sent.
@@ -7417,9 +7420,8 @@ fn send_compact_snapshots_for_client(
         } else {
             0.5
         };
-        let acc = client.peer_priority.entry(raw_sid).or_insert(0.0);
-        *acc = (*acc + delta_prio).min(10_000.0);
-        let prio = *acc;
+        entry.0 = (entry.0 + delta_prio).min(10_000.0);
+        let prio = entry.0;
 
         // Rate-cadence filter (bypassed when accumulated priority reaches threshold so deferred
         // or unacked peers are NEVER starved!).
@@ -7467,7 +7469,8 @@ fn send_compact_snapshots_for_client(
                 client.seen_peers.insert(raw_sid);
             }
             if let Some(p) = client.peer_priority.get_mut(&raw_sid) {
-                *p = 0.0;
+                p.0 = 0.0;
+                p.1 = server_tick;
             }
         }
     };

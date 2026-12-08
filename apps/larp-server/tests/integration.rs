@@ -538,6 +538,67 @@ fn mirror_bot_mirrors_player_vehicle_with_lateral_offset_and_live_npc_model() {
 }
 
 #[test]
+fn reordered_local_state_does_not_roll_back_vehicle_seat() {
+    let cfg = ServerConfig {
+        bind: "127.0.0.1:0".to_owned(),
+        max_players: 8,
+        name: "Reorder Test".to_owned(),
+        tick_rate_hz: 50,
+        ..ServerConfig::default()
+    };
+    let mut server = Server::bind(cfg).expect("bind server");
+    let addr = server.local_addr().to_string();
+    let mut client = ClientTransport::new();
+    client.connect(&addr, "Driver", 0xabcd).expect("connect");
+    let mut logs = vec![Vec::new()];
+    assert!(pump_until(
+        &mut server,
+        &mut [&mut client],
+        &mut logs,
+        Duration::from_secs(2),
+        |_, cls, _| cls[0].status() == ConnectionStatus::Connected
+    ));
+
+    let driving = PlayerState {
+        seq: 3,
+        pos: [100.0, 200.0, 30.0],
+        ped_model: 0xabcd,
+        flags: player_flags::IN_VEHICLE,
+        veh_model: 0x1122_3344_5566_7788,
+        veh_pos: [100.0, 200.0, 30.0],
+        seat_idx: 0,
+        ..PlayerState::default()
+    };
+    client.send_local_state(&driving).unwrap();
+    assert!(pump_until(
+        &mut server,
+        &mut [&mut client],
+        &mut logs,
+        Duration::from_secs(2),
+        |srv, _, _| srv.vehicle_count() == 1
+    ));
+
+    // Stale (seq 2) on-foot state arrives late: must be dropped.
+    client
+        .send_local_state(&PlayerState {
+            seq: 2,
+            pos: [120.0, 210.0, 30.0],
+            ped_model: 0xabcd,
+            seat_idx: -1,
+            ..PlayerState::default()
+        })
+        .unwrap();
+    let rolled_back = pump_until(
+        &mut server,
+        &mut [&mut client],
+        &mut logs,
+        Duration::from_millis(500),
+        |srv, _, _| srv.vehicle_count() == 0,
+    );
+    assert!(!rolled_back, "reordered LocalState must not evict the driver");
+}
+
+#[test]
 fn sustained_128_bot_stress_test_zero_timeouts_and_varied_npc_models() {
     let cfg = ServerConfig {
         bind: "127.0.0.1:0".to_owned(),
