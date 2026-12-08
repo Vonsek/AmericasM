@@ -16,6 +16,32 @@ pub mod runtime;
 pub mod world_sync;
 
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Idempotent guard preventing duplicate deferred auto-start scheduling across `DllMain`
+/// and explicit host exports (`cta_mp_init_host_abi` / `cta_mp_attach` / `cta_mp_start_discovery`).
+static AUTO_START_SCHEDULED: AtomicBool = AtomicBool::new(false);
+
+/// Pure, unit-testable helper governing Loader-Lock-safe deferred auto-start scheduling.
+///
+/// Returns `false` immediately when `mp_enabled` is `false` (100% SP dormant) or when `guard`
+/// has already been claimed by an earlier auto-start or explicit host export.
+pub fn try_schedule_autostart_once<F>(mp_enabled: bool, guard: &AtomicBool, submit: F) -> bool
+where
+    F: FnOnce() -> bool,
+{
+    if !mp_enabled {
+        return false;
+    }
+    if guard.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    if !submit() {
+        guard.store(false, Ordering::Release);
+        return false;
+    }
+    true
+}
 
 /// Optional versioned C-ABI handoff export for emulator forks.
 ///
@@ -28,6 +54,7 @@ use std::ptr;
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cta_mp_init_host_abi(abi: *const host_abi::HostAbi) -> bool {
     americasm_hook::ffi_guard("cta_mp_init_host_abi", false, || {
+        AUTO_START_SCHEDULED.store(true, Ordering::Release);
         // SAFETY: `validate_host_abi` checks null, version, struct_size, and bounded UTF-8.
         let Ok(validated) = (unsafe { host_abi::validate_host_abi(abi) }) else {
             return false;
@@ -40,7 +67,10 @@ pub unsafe extern "C" fn cta_mp_init_host_abi(abi: *const host_abi::HostAbi) -> 
 /// at `[base, base + size)`. Returns `false` if SP isolation gate is closed or AOB fails.
 #[unsafe(no_mangle)]
 pub extern "C" fn cta_mp_attach(base: usize, size: usize) -> bool {
-    americasm_hook::ffi_guard("cta_mp_attach", false, || runtime::try_attach_host(base, size))
+    americasm_hook::ffi_guard("cta_mp_attach", false, || {
+        AUTO_START_SCHEDULED.store(true, Ordering::Release);
+        runtime::try_attach_host(base, size)
+    })
 }
 
 /// Connects the embedded LMP2 encrypted UDP client to `addr` with `nick` and `ped_model`.
@@ -143,13 +173,41 @@ pub unsafe extern "C" fn cta_mp_status_json(out_buf: *mut u8, out_cap: usize) ->
 /// Optional export to start background PEB/VAD title discovery safely outside `DllMain`.
 #[unsafe(no_mangle)]
 pub extern "C" fn cta_mp_start_discovery() -> bool {
-    americasm_hook::ffi_guard("cta_mp_start_discovery", false, runtime::start_discovery_thread)
+    americasm_hook::ffi_guard("cta_mp_start_discovery", false, || {
+        AUTO_START_SCHEDULED.store(true, Ordering::Release);
+        runtime::start_discovery_thread()
+    })
 }
 
-/// Windows DLL entry point for standalone `.asi` loading across any emulator fork.
+/// Windows Threadpool callback scheduled by `DllMain(DLL_PROCESS_ATTACH)` via
+/// `TrySubmitThreadpoolCallback` so unmodified third-party forks that only call `LoadLibraryW`
+/// automatically bootstrap PEB/VAD title discovery + D3D12 overlay safely outside Loader Lock.
+#[cfg(all(windows, target_arch = "x86_64", not(test)))]
+unsafe extern "system" fn deferred_autostart_work_cb(
+    _instance: windows_sys::Win32::System::Threading::PTP_CALLBACK_INSTANCE,
+    _context: *mut core::ffi::c_void,
+) {
+    americasm_hook::ffi_guard("asi::deferred_autostart", (), || {
+        // Yield briefly outside Loader Lock so cooperating hosts that immediately invoke
+        // `cta_mp_init_host_abi` or `cta_mp_attach` take precedence cleanly.
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        if runtime::is_detaching() {
+            return;
+        }
+        let _ = runtime::start_discovery_thread();
+    });
+}
+
+/// Windows DLL entry point for standalone `.asi` loading across any compatible host runtime.
 ///
-/// Strictly Loader-Lock safe: performs ZERO filesystem I/O, ZERO mutex locking, and ZERO
-/// `thread::spawn` calls inside `DllMain`.
+/// Strictly Loader-Lock safe:
+/// - Records `HINSTANCE` atomically.
+/// - Checks the read-only SP isolation gate (`AMERICASM_MP=1`, `CTA_MP=1`, `LARP_MP=1`,
+///   or `americasm-mp.enabled` / `cta-mp.enabled`).
+/// - When MP is enabled, schedules a Windows Threadpool callback via `TrySubmitThreadpoolCallback`
+///   (Microsoft-recommended Loader-Lock-safe deferral) so drop-in third-party forks auto-start
+///   without calling custom exports; performs ZERO mutex locking and ZERO `thread::spawn` inside
+///   `DllMain` and stays 100% dormant in Singleplayer.
 ///
 /// # Safety
 /// Invoked exclusively by the Windows OS loader with a valid `HINSTANCE`.
@@ -158,9 +216,10 @@ pub extern "C" fn cta_mp_start_discovery() -> bool {
 pub unsafe extern "system" fn DllMain(
     hinst: *mut core::ffi::c_void,
     reason: u32,
-    _reserved: *mut core::ffi::c_void,
+    reserved: *mut core::ffi::c_void,
 ) -> i32 {
     use windows_sys::Win32::System::LibraryLoader::DisableThreadLibraryCalls;
+    use windows_sys::Win32::System::Threading::TrySubmitThreadpoolCallback;
 
     const DLL_PROCESS_ATTACH: u32 = 1;
     const DLL_PROCESS_DETACH: u32 = 0;
@@ -171,15 +230,69 @@ pub unsafe extern "system" fn DllMain(
             unsafe {
                 let _ = DisableThreadLibraryCalls(hinst);
             }
-            // Capture HINSTANCE atomically; defer all I/O, mutexes, and thread spawns
-            // until host export (`cta_mp_init_host_abi` / `cta_mp_attach` / `cta_mp_start_discovery`).
             runtime::record_dll_hinst(hinst);
+            // Read-only SP isolation check (100% SP dormant: submits 0 callbacks when disabled).
+            let dll_dir = unsafe { runtime::dll_dir_from_hmodule(hinst) };
+            let mp_enabled = isolation::is_mp_enabled(dll_dir.as_deref());
+            let _ = try_schedule_autostart_once(mp_enabled, &AUTO_START_SCHEDULED, || {
+                // SAFETY: `TrySubmitThreadpoolCallback` is Loader-Lock safe on Windows Vista+;
+                // all heavy initialization runs asynchronously outside `DllMain`.
+                unsafe {
+                    TrySubmitThreadpoolCallback(
+                        Some(deferred_autostart_work_cb),
+                        ptr::null_mut(),
+                        ptr::null(),
+                    ) != 0
+                }
+            });
         }
         DLL_PROCESS_DETACH => {
-            // Never acquire `runtime_lock()` inside `DllMain` (prevents Windows Loader-Lock deadlock).
+            // Always signal lock-free teardown first; skip blocking waits when `reserved != null`
+            // (process exit) and never acquire `runtime_lock()` under Loader Lock.
             runtime::mark_detaching();
+            let _ = reserved;
         }
         _ => {}
     }
     1
+}
+
+#[cfg(test)]
+mod autostart_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn deferred_autostart_is_sp_dormant_and_strictly_idempotent() {
+        let guard = AtomicBool::new(false);
+        let calls = AtomicUsize::new(0);
+
+        // 1. SP dormant (`mp_enabled == false`): NEVER submits callback or claims guard.
+        assert!(!try_schedule_autostart_once(false, &guard, || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            true
+        }));
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert!(!guard.load(Ordering::Acquire));
+
+        // 2. Failed submission rolls back guard cleanly so a later retry can succeed.
+        assert!(!try_schedule_autostart_once(true, &guard, || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            false
+        }));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(!guard.load(Ordering::Acquire));
+
+        // 3. MP enabled (`mp_enabled == true`): submits strictly ONCE; subsequent calls are no-ops.
+        assert!(try_schedule_autostart_once(true, &guard, || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            true
+        }));
+        assert!(!try_schedule_autostart_once(true, &guard, || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            true
+        }));
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert!(guard.load(Ordering::Acquire));
+    }
 }
