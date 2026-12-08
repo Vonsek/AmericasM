@@ -1059,6 +1059,11 @@ impl SeenIdBitset {
     }
 }
 
+/// True when `seq` is not newer than `last` (wrapping compare).
+fn seq_is_stale(last: u32, seq: u32) -> bool {
+    (seq.wrapping_sub(last) as i32) <= 0
+}
+
 struct ClientSlot {
     player_id: PlayerId,
     addr: SocketAddr,
@@ -1085,6 +1090,8 @@ struct ClientSlot {
     last_nat_rebind: Option<Instant>,
     pending_cross_ip_rebind: Option<(SocketAddr, u32, Instant)>,
     last_vehicle_state_at: Option<Instant>,
+    /// Last accepted unreliable header seq per vehicle; drops reordered/duplicate states.
+    vehicle_rx_seq: HashMap<NetEntityId, u32>,
     last_self_death_report: Option<Instant>,
     seen_peers: SeenIdBitset,
     seen_vehicles: SeenIdBitset,
@@ -2800,6 +2807,10 @@ impl Server {
 
     pub fn total_player_count(&self) -> usize {
         self.clients.len() + self.bots.len()
+    }
+
+    pub fn vehicle_pos(&self, net_id: NetEntityId) -> Option<[f32; 3]> {
+        self.entity_authority.vehicle(net_id).map(|v| v.pos)
     }
 
     pub fn vehicle_count(&self) -> usize {
@@ -4869,6 +4880,7 @@ impl Server {
                 last_nat_rebind: None,
                 pending_cross_ip_rebind: None,
                 last_vehicle_state_at: None,
+                vehicle_rx_seq: HashMap::new(),
                 last_self_death_report: None,
                 seen_peers: SeenIdBitset::default(),
                 seen_vehicles: SeenIdBitset::default(),
@@ -4980,7 +4992,7 @@ impl Server {
                     return;
                 }
                 PacketPayload::Unreliable(UnreliableMsg::LocalVehicleState(state)) => {
-                    self.handle_local_vehicle_state(client_id, state, now);
+                    self.handle_local_vehicle_state(client_id, state, pkt.header.seq, now);
                     return;
                 }
                 PacketPayload::Unreliable(UnreliableMsg::VoiceFrame(frame)) => {
@@ -5260,6 +5272,7 @@ impl Server {
         &mut self,
         client_id: PlayerId,
         state: VehicleState,
+        pkt_seq: u32,
         now: Instant,
     ) {
         if self.config.enable_anticheat
@@ -5268,6 +5281,16 @@ impl Server {
                 || state.pos[1].abs() > MAX_WORLD_XY
                 || state.pos[2] < MIN_WORLD_Z
                 || state.pos[2] > MAX_WORLD_Z)
+        {
+            return;
+        }
+        if pkt_seq != 0
+            && state.net_id.is_valid()
+            && self
+                .clients
+                .get(&client_id)
+                .and_then(|c| c.vehicle_rx_seq.get(&state.net_id))
+                .is_some_and(|&last| seq_is_stale(last, pkt_seq))
         {
             return;
         }
@@ -5347,6 +5370,16 @@ impl Server {
         };
         match res {
             Ok((net_id, created)) => {
+                if pkt_seq != 0 {
+                    let authority = &self.entity_authority;
+                    if let Some(c) = self.clients.get_mut(&client_id) {
+                        c.vehicle_rx_seq.insert(net_id, pkt_seq);
+                        if c.vehicle_rx_seq.len() > 16 {
+                            c.vehicle_rx_seq
+                                .retain(|id, _| authority.owner_of(*id) == Some(client_id));
+                        }
+                    }
+                }
                 if created {
                     self.broadcast_reliable_in_bucket(
                         sender_bucket,
@@ -7843,6 +7876,16 @@ fn is_local_or_lan_ip(ip: IpAddr) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn seq_is_stale_handles_equal_older_newer_and_wrap() {
+        use super::seq_is_stale;
+        assert!(seq_is_stale(5, 5));
+        assert!(seq_is_stale(5, 4));
+        assert!(!seq_is_stale(5, 6));
+        assert!(!seq_is_stale(u32::MAX - 1, 2));
+        assert!(seq_is_stale(2, u32::MAX - 1));
+    }
+
     use super::*;
 
     #[test]

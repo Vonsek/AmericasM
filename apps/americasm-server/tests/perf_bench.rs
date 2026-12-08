@@ -1024,3 +1024,49 @@ fn perf_bench_32_64_256_release() {
 
     bench_micro_subsystems();
 }
+
+#[test]
+fn reordered_vehicle_state_is_dropped_by_header_seq() {
+    let cfg = ServerConfig {
+        bind: "127.0.0.1:0".to_owned(),
+        profile: ServerProfile::High,
+        max_players: 16,
+        name: "VehicleReorder".to_owned(),
+        tick_rate_hz: 30,
+        client_timeout_ms: 60_000,
+        enable_anticheat: false,
+        ..ServerConfig::default()
+    };
+    let mut server = Server::bind(cfg).expect("bind server");
+    let mut sim_now = Instant::now();
+    let mut clients = BenchClient::connect_batch(&mut server, 1, &mut sim_now);
+    let id = clients[0].player_id;
+    let tick_dt = server.tick_interval();
+    let veh = |pos: [f32; 3]| VehicleState {
+        net_id: NetEntityId(1),
+        owner: id,
+        model: 0x3d45_e1e6_9ec0_9232,
+        pos,
+        rot_quat: [0.0, 0.0, 0.0, 1.0],
+        seat_occupants: vec![(0, id)],
+        ..VehicleState::default()
+    };
+    sim_now += tick_dt;
+    clients[0].send_vehicle_state(veh([0.0, 0.0, 25.0]));
+    server.step(sim_now);
+    assert!(server.vehicle_pos(NetEntityId(1)).is_some());
+
+    let p1 = [1.0f32, 0.0, 25.0];
+    let p2 = [2.0f32, 0.0, 25.0];
+    let a = clients[0]
+        .reliable
+        .build_unreliable(UnreliableMsg::LocalVehicleState(veh(p1)));
+    let b = clients[0]
+        .reliable
+        .build_unreliable(UnreliableMsg::LocalVehicleState(veh(p2)));
+    clients[0].send_packet(&b);
+    clients[0].send_packet(&a);
+    sim_now += tick_dt;
+    server.step(sim_now);
+    assert_eq!(server.vehicle_pos(NetEntityId(1)), Some(p2));
+}
