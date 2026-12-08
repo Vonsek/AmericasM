@@ -392,3 +392,241 @@ files = ["ui/bad.HTML", "ui/bad.svg", "ui/good.svg", "ui/good.html"]
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn v2_1_split_csp_host_shell_css_gradient_rejection_and_flat_industrial_resources() {
+    use americasm_nui::{
+        HOST_SHELL_CSS, HOST_SHELL_HTML, HOST_SHELL_JS, STRICT_NUI_FRAME_CSP, STRICT_NUI_HOST_CSP,
+        VIRTUAL_HOST_SHELL_CSS_URL, VIRTUAL_HOST_SHELL_JS_URL, VIRTUAL_HOST_SHELL_URL,
+    };
+
+    // 1. Split CSP invariants: Host Shell allows framing local iframes & denies being framed;
+    //    Child Frames allow being framed ONLY by https://americasm-nui.local.
+    assert!(STRICT_NUI_HOST_CSP.contains("frame-src https://americasm-nui.local"));
+    assert!(STRICT_NUI_HOST_CSP.contains("frame-ancestors 'none'"));
+    assert!(STRICT_NUI_FRAME_CSP.contains("frame-ancestors https://americasm-nui.local"));
+    assert!(!STRICT_NUI_FRAME_CSP.contains("frame-ancestors 'none'"));
+
+    // 2. Embedded __host__.{html,css,js} resolve with STRICT_NUI_HOST_CSP and pass strict CSP/CSS audit.
+    let empty_catalog = ResourceCatalog::new(std::env::temp_dir().join("nonexistent_nui_dir"));
+    for (url, expected_mime) in [
+        (VIRTUAL_HOST_SHELL_URL, "text/html; charset=utf-8"),
+        (VIRTUAL_HOST_SHELL_CSS_URL, "text/css; charset=utf-8"),
+        (
+            VIRTUAL_HOST_SHELL_JS_URL,
+            "application/javascript; charset=utf-8",
+        ),
+    ] {
+        let resp = VirtualHostMapper::resolve(&empty_catalog, url)
+            .unwrap_or_else(|e| panic!("host shell asset {url} must resolve: {e}"));
+        assert_eq!(resp.content_type, expected_mime);
+        assert_eq!(resp.csp_header, STRICT_NUI_HOST_CSP);
+        assert_eq!(resp.blake3_hex.len(), 64);
+    }
+    audit_nui_asset_csp("__host__.html", HOST_SHELL_HTML).expect("host html passes CSP");
+    audit_nui_asset_csp("__host__.css", HOST_SHELL_CSS).expect("host css passes CSP & Design #2");
+    audit_nui_asset_csp("__host__.js", HOST_SHELL_JS).expect("host js passes CSP");
+
+    // 3. CSS gradient(...) rejection (Design #2 Flat Industrial fail-closed).
+    for bad_css in [
+        ".card { background: linear-gradient(90deg, #171A21, #232C39); }",
+        ".card { background-image: radial-gradient(circle, #4CA3E8, transparent); }",
+        ".ring { background: conic-gradient(#5B8E1C, #4CA3E8); }",
+        ".bar { background: repeating-linear-gradient(45deg, #111, #222 10px); }",
+        ".Sneaky { background: LINEAR-GRADIENT (180deg, #000, #fff); }",
+    ] {
+        assert!(
+            matches!(
+                audit_nui_asset_csp("ui/style.css", bad_css),
+                Err(NuiError::CspViolation { .. })
+            ),
+            "expected CSS gradient rejection for: {bad_css}"
+        );
+    }
+    assert!(
+        audit_nui_asset_csp(
+            "ui/style.css",
+            ".card { background-color: #232C39; border: 1px solid #2E3A4B; backdrop-filter: none; }"
+        )
+        .is_ok()
+    );
+
+    // 4. Verify real workspace NUI resources (americasm-core-ui + americasm-lib) pass BLAKE3,
+    //    STRICT_NUI_FRAME_CSP, zero gradients, and zero legacy branding strings.
+    let resources_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root")
+        .join("resources");
+    let mut catalog = ResourceCatalog::new(&resources_root);
+    let (_count, errs) = catalog.refresh();
+    assert!(errs.is_empty(), "resource manifest errors: {errs:?}");
+    catalog.start_with_deps("americasm-core-ui").unwrap();
+    catalog.start_with_deps("americasm-lib").unwrap();
+
+    for (res, files) in [
+        ("americasm-core-ui", ["ui/index.html", "ui/style.css", "ui/app.js"]),
+        ("americasm-lib", ["ui/index.html", "ui/style.css", "ui/app.js"]),
+    ] {
+        for rel in files {
+            let url = format!("https://americasm-nui.local/{res}/{rel}");
+            let resp = VirtualHostMapper::resolve(&catalog, &url)
+                .unwrap_or_else(|e| panic!("failed to resolve {url}: {e}"));
+            assert_eq!(resp.csp_header, STRICT_NUI_FRAME_CSP);
+            let text = std::str::from_utf8(&resp.body).expect("utf-8 NUI asset");
+            audit_nui_asset_csp(rel, text)
+                .unwrap_or_else(|e| panic!("audit failed on {res}/{rel}: {e}"));
+            if rel.ends_with(".css") {
+                assert!(
+                    !text.to_ascii_lowercase().contains("gradient("),
+                    "{res}/{rel} must contain ZERO CSS gradients"
+                );
+            }
+            for legacy in ["CTA MULTIPLAYER", "Harbor Server", "SERIES X"] {
+                assert!(
+                    !text.contains(legacy),
+                    "{res}/{rel} must not contain legacy copy '{legacy}'"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn v2_1_multiframe_z_order_cap_16_focus_lease_and_inbound_parsing() {
+    use americasm_nui::{MAX_ACTIVE_NUI_FRAMES, NuiLayer, parse_inbound_web_message};
+
+    let mut nui = NuiManager::new_headless();
+    assert_eq!(nui.backend_mode(), NuiBackendMode::HeadlessFallback);
+
+    // Deterministic z-layers: hud (100), chat (200), modal (300), loading (900).
+    nui.mount_frame(
+        "loading-ui",
+        "https://americasm-nui.local/loading-ui/ui/index.html",
+        NuiLayer::Loading,
+    )
+    .unwrap();
+    nui.mount_frame(
+        "hud-ui",
+        "https://americasm-nui.local/hud-ui/ui/index.html",
+        NuiLayer::Hud,
+    )
+    .unwrap();
+    nui.mount_frame(
+        "modal-ui",
+        "https://americasm-nui.local/modal-ui/ui/index.html",
+        NuiLayer::Modal,
+    )
+    .unwrap();
+    nui.mount_frame(
+        "chat-ui",
+        "https://americasm-nui.local/chat-ui/ui/index.html",
+        NuiLayer::Chat,
+    )
+    .unwrap();
+
+    let frames = nui.mounted_frames();
+    let ordered: Vec<(&str, u32)> = frames
+        .iter()
+        .map(|f| (f.resource.as_str(), f.z_index))
+        .collect();
+    assert_eq!(
+        ordered,
+        vec![
+            ("hud-ui", 100),
+            ("chat-ui", 200),
+            ("modal-ui", 300),
+            ("loading-ui", 900),
+        ]
+    );
+
+    // Resource mismatch in URL is rejected.
+    assert!(matches!(
+        nui.mount_frame(
+            "modal-ui",
+            "https://americasm-nui.local/other-res/ui/index.html",
+            NuiLayer::Modal
+        ),
+        Err(NuiError::ResourceMismatch { .. })
+    ));
+
+    // Focus Lease Ownership: acquiring focus for "modal-ui" sets focus_owner and disables click-through.
+    nui.register_resource_callback("modal-ui", "modal:save", |_| {
+        Ok(r#"{"ok":true}"#.to_owned())
+    })
+    .unwrap();
+    nui.set_nui_focus_for("modal-ui", true, true);
+    assert_eq!(nui.focus_owner(), Some("modal-ui"));
+    assert!(nui.focus().should_route_keyboard_to_nui());
+    assert!(nui.focus().should_route_mouse_to_nui());
+    assert!(!nui.focus().should_pass_input_to_game());
+    assert!(!nui.surface().input_transparent);
+
+    // SetNuiFocusKeepInput lets game input pass through while NUI remains focused.
+    nui.set_nui_focus_keep_input(true);
+    assert!(nui.focus().should_pass_input_to_game());
+    nui.set_nui_focus_keep_input(false);
+    assert!(!nui.focus().should_pass_input_to_game());
+
+    // Unregistering an unrelated resource MUST NOT clear modal-ui's focus lease.
+    assert!(!nui.unregister_resource("hud-ui"));
+    assert_eq!(nui.focus_owner(), Some("modal-ui"));
+    assert!(nui.focus().has_focus);
+
+    // Unregistering focus_owner MUST auto-release focus, cursor, keep_input, frame, and callbacks!
+    assert!(nui.unregister_resource("modal-ui"));
+    assert_eq!(nui.focus_owner(), None);
+    assert!(!nui.focus().has_focus);
+    assert!(!nui.focus().has_cursor);
+    assert!(nui.surface().input_transparent);
+    assert!(matches!(
+        nui.dispatch_incoming_callback(VIRTUAL_HOST_ORIGIN, "modal:save", r#"{}"#),
+        Err(NuiError::UnknownCallback(_))
+    ));
+
+    // Hard cap: MAX_ACTIVE_NUI_FRAMES = 16 (already have 2 mounted: chat-ui, loading-ui).
+    for i in 0..(MAX_ACTIVE_NUI_FRAMES - nui.mounted_frame_count()) {
+        let name = format!("extra-ui-{i}");
+        let url = format!("https://americasm-nui.local/{name}/ui/index.html");
+        nui.mount_frame(&name, &url, NuiLayer::Hud).unwrap();
+    }
+    assert_eq!(nui.mounted_frame_count(), MAX_ACTIVE_NUI_FRAMES);
+    assert!(matches!(
+        nui.mount_frame(
+            "overflow-ui",
+            "https://americasm-nui.local/overflow-ui/ui/index.html",
+            NuiLayer::Modal
+        ),
+        Err(NuiError::FrameLimitExceeded { max: 16 })
+    ));
+
+    // Inbound WebMessageReceived parsing enforces exact origin + XSS screening.
+    let parsed = parse_inbound_web_message(
+        VIRTUAL_HOST_ORIGIN,
+        r#"{"__nuiCallback":true,"resource":"americasm-lib","callback":"lib:contextSelect","reqId":7,"payload":{"id":"menu1","index":2}}"#,
+    )
+    .expect("valid inbound NUI callback");
+    assert_eq!(parsed.resource, "americasm-lib");
+    assert_eq!(parsed.callback, "lib:contextSelect");
+    assert_eq!(parsed.req_id, 7);
+    assert!(parsed.payload_json.contains("\"index\":2"));
+    assert!(matches!(
+        parse_inbound_web_message("https://evil.example", r#"{"callback":"x","payload":{}}"#),
+        Err(NuiError::UntrustedOrigin(_))
+    ));
+    assert!(matches!(
+        parse_inbound_web_message(
+            VIRTUAL_HOST_ORIGIN,
+            r#"{"callback":"x","payload":{"html":"<script>pwn()</script>"}}"#
+        ),
+        Err(NuiError::InvalidPayload(_))
+    ));
+
+    // Live WebView2 attach with invalid HWND=0 degrades cleanly to HeadlessFallback.
+    let fallback = NuiManager::attach_live_webview2(
+        0,
+        std::env::temp_dir().join("americasm_nui_fallback_test"),
+        std::sync::Arc::new(|u| Err(NuiError::AssetNotFound(u.to_owned()))),
+    );
+    assert_eq!(fallback.backend_mode(), NuiBackendMode::HeadlessFallback);
+}

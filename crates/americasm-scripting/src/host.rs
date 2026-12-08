@@ -115,6 +115,34 @@ pub const MAX_BLIPS_PER_RESOURCE: usize = 64;
 /// Maximum UTF-8 byte length accepted for `ShowNotification` / `ShowHelpText`.
 pub const MAX_HUD_TEXT_BYTES: usize = 256;
 
+/// Maximum inbound NUI callbacks drained per client Lua tick (inside the 480 us watchdog budget).
+pub const MAX_NUI_CALLBACKS_PER_TICK: usize = 8;
+
+/// Maximum outbound NUI JSON payload size (64 KiB).
+pub const MAX_NUI_JSON_BYTES: usize = 64 * 1024;
+
+/// Outbound JSON message queued by client Lua `SendNUIMessage`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NuiOutboundMessage {
+    pub resource: String,
+    pub payload_json: String,
+}
+
+/// Focus/cursor mutation queued by client Lua `SetNuiFocus(hasFocus, hasCursor)`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NuiFocusUpdate {
+    pub resource: String,
+    pub has_focus: bool,
+    pub has_cursor: bool,
+}
+
+/// Keep-input mutation queued by client Lua `SetNuiFocusKeepInput(keepInput)`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NuiFocusKeepInputUpdate {
+    pub resource: String,
+    pub keep_input: bool,
+}
+
 /// Snapshot of the local client player's live engine state exposed to client Lua 5.4 natives.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LocalPlayerSnapshot {
@@ -370,6 +398,10 @@ struct HostState {
     resource_capabilities: HashMap<String, (u32, CapabilitiesManifest)>,
     capability_policy: CapabilityPolicy,
     server_callbacks: BTreeMap<String, String>,
+    nui_callbacks: BTreeMap<String, String>,
+    nui_messages: Vec<NuiOutboundMessage>,
+    nui_focus_updates: Vec<NuiFocusUpdate>,
+    nui_keep_input_updates: Vec<NuiFocusKeepInputUpdate>,
     state_bag_watchers: BTreeMap<u64, String>,
     current_resource_name: Option<String>,
 }
@@ -420,6 +452,10 @@ impl InMemoryHostApi {
                 resource_capabilities: HashMap::new(),
                 capability_policy: CapabilityPolicy::default(),
                 server_callbacks: BTreeMap::new(),
+                nui_callbacks: BTreeMap::new(),
+                nui_messages: Vec::new(),
+                nui_focus_updates: Vec::new(),
+                nui_keep_input_updates: Vec::new(),
                 state_bag_watchers: BTreeMap::new(),
                 current_resource_name: None,
             }),
@@ -517,6 +553,36 @@ impl InMemoryHostApi {
             .expect("host lock")
             .server_callbacks
             .clone()
+    }
+
+    /// Returns active client NUI callbacks `(callback_name -> owner_resource)`.
+    pub fn registered_nui_callbacks(&self) -> BTreeMap<String, String> {
+        self.inner
+            .lock()
+            .expect("host lock")
+            .nui_callbacks
+            .clone()
+    }
+
+    /// Drains queued outbound `SendNUIMessage` payloads emitted by client Lua scripts.
+    pub fn drain_nui_messages(&self) -> Vec<NuiOutboundMessage> {
+        std::mem::take(&mut self.inner.lock().expect("host lock").nui_messages)
+    }
+
+    /// Drains queued `SetNuiFocus` transitions emitted by client Lua scripts or resource teardown.
+    pub fn drain_nui_focus_updates(&self) -> Vec<NuiFocusUpdate> {
+        std::mem::take(&mut self.inner.lock().expect("host lock").nui_focus_updates)
+    }
+
+    /// Drains queued `SetNuiFocusKeepInput` transitions emitted by client Lua scripts.
+    pub fn drain_nui_keep_input_updates(&self) -> Vec<NuiFocusKeepInputUpdate> {
+        std::mem::take(
+            &mut self
+                .inner
+                .lock()
+                .expect("host lock")
+                .nui_keep_input_updates,
+        )
     }
 
     /// Sets the host-level current resource context name (for non-VM direct host calls).
@@ -1369,6 +1435,105 @@ impl ScriptHostApi for InMemoryHostApi {
             .clone()
     }
 
+    fn register_nui_callback(
+        &self,
+        resource: &str,
+        name: &str,
+    ) -> Result<OwnedHandle, ScriptError> {
+        self.check_capability(resource, ResourceCapability::Nui)?;
+        let trimmed = name.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 64
+            || !trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':'))
+        {
+            return Err(ScriptError::InvalidPayload(format!(
+                "invalid NUI callback name '{name}'"
+            )));
+        }
+        let mut st = self.inner.lock().expect("host lock");
+        st.nui_callbacks
+            .insert(trimmed.to_owned(), resource.to_owned());
+        let _ = st.ownership.remove_matching(resource, |k| {
+            matches!(k, OwnedKind::NuiCallback(n) if n == trimmed)
+        });
+        let handle = st
+            .ownership
+            .register(resource, OwnedKind::NuiCallback(trimmed.to_owned()));
+        Ok(handle)
+    }
+
+    fn send_nui_message(&self, resource: &str, payload_json: &str) -> Result<(), ScriptError> {
+        self.check_capability(resource, ResourceCapability::Nui)?;
+        if payload_json.len() > MAX_NUI_JSON_BYTES {
+            return Err(ScriptError::PayloadTooLarge {
+                got: payload_json.len(),
+                max: MAX_NUI_JSON_BYTES,
+            });
+        }
+        if payload_json.contains('\0') {
+            return Err(ScriptError::InvalidPayload(
+                "NUL byte in NUI message".to_owned(),
+            ));
+        }
+        let trimmed = payload_json.trim();
+        if !((trimmed.starts_with('{') && trimmed.ends_with('}'))
+            || (trimmed.starts_with('[') && trimmed.ends_with(']')))
+        {
+            return Err(ScriptError::InvalidPayload(
+                "SendNUIMessage payload must serialize to a JSON object or array".to_owned(),
+            ));
+        }
+        let mut st = self.inner.lock().expect("host lock");
+        if st.nui_messages.len() < 256 {
+            st.nui_messages.push(NuiOutboundMessage {
+                resource: resource.to_owned(),
+                payload_json: trimmed.to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    fn set_nui_focus(
+        &self,
+        resource: &str,
+        has_focus: bool,
+        has_cursor: bool,
+    ) -> Result<(), ScriptError> {
+        self.check_capability(resource, ResourceCapability::Nui)?;
+        let mut st = self.inner.lock().expect("host lock");
+        if has_focus || has_cursor {
+            let _ = st.ownership.acquire_nui_focus(resource);
+        } else {
+            let _ = st.ownership.release_nui_focus(resource);
+        }
+        if st.nui_focus_updates.len() < 64 {
+            st.nui_focus_updates.push(NuiFocusUpdate {
+                resource: resource.to_owned(),
+                has_focus,
+                has_cursor,
+            });
+        }
+        Ok(())
+    }
+
+    fn set_nui_focus_keep_input(
+        &self,
+        resource: &str,
+        keep_input: bool,
+    ) -> Result<(), ScriptError> {
+        self.check_capability(resource, ResourceCapability::Nui)?;
+        let mut st = self.inner.lock().expect("host lock");
+        if st.nui_keep_input_updates.len() < 64 {
+            st.nui_keep_input_updates.push(NuiFocusKeepInputUpdate {
+                resource: resource.to_owned(),
+                keep_input,
+            });
+        }
+        Ok(())
+    }
+
     fn dispose_resource(&self, resource: &str) -> DisposalReport {
         let mut st = self.inner.lock().expect("host lock");
         let report = st.ownership.dispose_resource(resource);
@@ -1376,9 +1541,21 @@ impl ScriptHostApi for InMemoryHostApi {
         st.key_mappings.retain(|k| k.resource != resource);
         st.blips.retain(|_, b| b.resource != resource);
         st.server_callbacks.retain(|_, owner| owner != resource);
+        st.nui_callbacks.retain(|_, owner| owner != resource);
         st.state_bag_watchers.retain(|_, owner| owner != resource);
         st.resource_capabilities.remove(resource);
         let _ = st.ace.lock().expect("ace lock").revoke_resource(resource);
+        if report.released_nui_focus {
+            st.nui_focus_updates.push(NuiFocusUpdate {
+                resource: resource.to_owned(),
+                has_focus: false,
+                has_cursor: false,
+            });
+            st.nui_keep_input_updates.push(NuiFocusKeepInputUpdate {
+                resource: resource.to_owned(),
+                keep_input: false,
+            });
+        }
         report
     }
 

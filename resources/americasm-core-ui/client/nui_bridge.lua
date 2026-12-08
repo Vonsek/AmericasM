@@ -7,8 +7,28 @@ RegisterKeyMapping("+cta_scoreboard", "Hold Multiplayer Scoreboard", "keyboard",
 RegisterKeyMapping("+cta_scoreboard_alt", "Toggle Multiplayer Scoreboard", "keyboard", "Z")
 RegisterKeyMapping("+americasm_browser", "Open Server Browser", "keyboard", "F3")
 
+if type(RegisterNUICallback) == "function" then
+    RegisterNUICallback("ui:close", function(_data, cb)
+        if type(SetNuiFocus) == "function" then
+            SetNuiFocus(false, false)
+        end
+        if type(cb) == "function" then
+            cb({ ok = true })
+        end
+    end)
+end
+
 RegisterNetEvent("cta:ui:chatMessage", function(sender, text)
-    print("[Chat] " .. tostring(sender) .. ": " .. tostring(text))
+    local who = tostring(sender or "Server")
+    local body = tostring(text or "")
+    if type(SendNUIMessage) == "function" then
+        pcall(SendNUIMessage, {
+            type = "chat:message",
+            sender = who,
+            text = body,
+        })
+    end
+    print("[Chat] " .. who .. ": " .. body)
 end)
 
 RegisterNetEvent("cta:ui:shopZoneChanged", function(zoneId, zoneKind)

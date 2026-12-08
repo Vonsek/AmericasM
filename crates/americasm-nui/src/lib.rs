@@ -1,32 +1,52 @@
-//! Zero-lag WebView2 NUI transparent overlay manager, strict `https://americasm-nui.local/`
-//! virtual-host CSP enforcement, `SendNuiMessage` / `RegisterNuiCallback` JSON bridge,
-//! focus/input routing, and RP-locked UI access gating.
+//! Zero-lag WebView2 NUI transparent overlay manager, multi-frame `__host__.html` compositor,
+//! strict `https://americasm-nui.local/` virtual-host CSP enforcement, `SendNUIMessage` /
+//! `RegisterNUICallback` JSON bridge, focus lease ownership, and RP-locked UI access gating.
+//!
+//! All core modules (`host`, `platform`, `security`, `lib`) contain **zero** `unsafe` code;
+//! Windows COM / HWND FFI is strictly isolated in [`webview2`].
+
+#![deny(unsafe_code)]
 
 pub mod host;
 pub mod platform;
 pub mod security;
+pub mod webview2;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use americasm_proto::ShopKind;
+pub use americasm_resources::NuiLayer;
 use thiserror::Error;
 
-pub use host::{VirtualAssetResponse, VirtualHostMapper};
+pub use host::{
+    HOST_SHELL_CSS, HOST_SHELL_HTML, HOST_SHELL_JS, MAX_ACTIVE_NUI_FRAMES, VirtualAssetResponse,
+    VirtualHostMapper,
+};
 pub use platform::{
     NuiBackendMode, OverlaySurface, detect_webview2_runtime, probe_system32_dll_datafile,
 };
 pub use security::{
     MAX_NUI_MESSAGE_BYTES, NUI_REFERRER_POLICY, NUI_X_CONTENT_TYPE_OPTIONS, STRICT_NUI_CSP,
-    STRICT_SVG_NUI_CSP, VIRTUAL_HOST_ORIGIN, VIRTUAL_HOST_PREFIX, audit_nui_asset_csp,
+    STRICT_NUI_FRAME_CSP, STRICT_NUI_HOST_CSP, STRICT_SVG_NUI_CSP, VIRTUAL_HOST_ORIGIN,
+    VIRTUAL_HOST_PREFIX, VIRTUAL_HOST_SHELL_CSS_URL, VIRTUAL_HOST_SHELL_JS_URL,
+    VIRTUAL_HOST_SHELL_URL, audit_nui_asset_csp, contains_css_gradient,
     contains_xss_or_unsafe_script, mime_type_for_path, validate_callback_name,
     validate_nui_json_payload, validate_nui_origin, validate_nui_url,
+};
+pub use webview2::{
+    AssetResolver, NuiCallbackRequest, NuiHostCmd, WebView2Bridge, WebView2Config,
+    parse_inbound_web_message,
 };
 
 /// Maximum queued outbound NUI messages before dropping oldest stale frames.
 const MAX_OUTBOUND_QUEUE: usize = 256;
 
-/// Errors returned by NUI security, callback, or RP-lock guards.
+/// Maximum queued inbound test/headless callbacks before dropping oldest.
+const MAX_INBOUND_QUEUE: usize = 128;
+
+/// Errors returned by NUI security, multi-frame host, callback, or RP-lock guards.
 #[derive(Debug, Error, Eq, PartialEq)]
 pub enum NuiError {
     #[error(
@@ -55,6 +75,10 @@ pub enum NuiError {
     UnknownCallback(String),
     #[error("RP-locked UI action denied: {0}")]
     RpPolicyDenied(String),
+    #[error("maximum active NUI frames ({max}) exceeded")]
+    FrameLimitExceeded { max: usize },
+    #[error("NUI frame URL resource '{actual}' does not match owning resource '{expected}'")]
+    ResourceMismatch { expected: String, actual: String },
 }
 
 /// Active high-level overlay view tracked by [`NuiManager`].
@@ -71,11 +95,12 @@ pub enum ActiveNuiView {
     BarberShop,
 }
 
-/// Focus & input routing state (`SetNuiFocus(has_focus, has_cursor)`).
+/// Focus & input routing state (`SetNuiFocus(has_focus, has_cursor)` + `SetNuiFocusKeepInput`).
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct NuiFocusState {
     pub has_focus: bool,
     pub has_cursor: bool,
+    pub keep_input: bool,
     pub visible: bool,
     pub active_view: ActiveNuiView,
 }
@@ -90,7 +115,7 @@ impl NuiFocusState {
     }
 
     pub const fn should_pass_input_to_game(self) -> bool {
-        !self.should_route_keyboard_to_nui()
+        !self.should_route_keyboard_to_nui() || self.keep_input
     }
 }
 
@@ -103,18 +128,34 @@ pub struct RpUiPolicyState {
     pub active_shop_zone: Option<(String, ShopKind)>,
 }
 
+/// Metadata for a mounted resource NUI `<iframe>` inside `__host__.html`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MountedNuiFrame {
+    pub resource: String,
+    pub url: String,
+    pub layer: NuiLayer,
+    pub z_index: u32,
+    pub rev: u64,
+}
+
 /// Callback handler signature for `RegisterNuiCallback`.
 pub type NuiCallbackFn = Arc<dyn Fn(&str) -> Result<String, NuiError> + Send + Sync>;
 
-/// Manages the WebView2 NUI overlay lifecycle, focus/input routing, outbound `SendNuiMessage`
-/// queue, `RegisterNuiCallback` dispatch, and RP-locked character/shop UI guards.
+/// Manages the WebView2 NUI overlay lifecycle, multi-frame stacking (`MAX_ACTIVE_NUI_FRAMES = 16`),
+/// exclusive Focus Lease ownership, outbound `SendNUIMessage` queue, `RegisterNUICallback`
+/// dispatch, and RP-locked character/shop UI guards.
 pub struct NuiManager {
     surface: OverlaySurface,
+    bridge: Option<WebView2Bridge>,
     focus: NuiFocusState,
+    focus_owner: Option<String>,
     rp_policy: RpUiPolicyState,
     active_url: Option<String>,
-    callbacks: HashMap<String, NuiCallbackFn>,
+    mounted_frames: BTreeMap<String, MountedNuiFrame>,
+    callbacks: HashMap<String, (Option<String>, NuiCallbackFn)>,
     outbound_messages: VecDeque<String>,
+    outbound_resource_messages: VecDeque<(String, String)>,
+    inbound_queue: VecDeque<NuiCallbackRequest>,
 }
 
 impl Default for NuiManager {
@@ -126,22 +167,115 @@ impl Default for NuiManager {
 impl NuiManager {
     /// Creates a headless NUI manager (safe for unit tests and systems without WebView2).
     pub fn new_headless() -> Self {
-        Self::with_surface(OverlaySurface::headless())
+        Self::with_surface(OverlaySurface::headless(), None)
     }
 
     /// Creates a NUI manager attached to a game `HWND` (auto-falls back to headless if WebView2 absent).
     pub fn attach_to_hwnd(parent_hwnd: usize) -> Self {
-        Self::with_surface(OverlaySurface::attach_to_hwnd(parent_hwnd))
+        Self::with_surface(OverlaySurface::attach_to_hwnd(parent_hwnd), None)
     }
 
-    fn with_surface(surface: OverlaySurface) -> Self {
+    /// Creates a live WebView2 NUI manager backed by a dedicated `americasm-nui-sta` thread,
+    /// isolated `<data-mp>\nui-cache\` profile, and BLAKE3-verified [`AssetResolver`].
+    ///
+    /// Automatically degrades to [`NuiBackendMode::HeadlessFallback`] if WebView2 is absent or
+    /// initialization fails — never panics and never blocks the render thread.
+    pub fn attach_live_webview2(
+        parent_hwnd: usize,
+        user_data_folder: PathBuf,
+        resolver: AssetResolver,
+    ) -> Self {
+        let allow_devtools = std::env::var("AMERICASM_NUI_DEVTOOLS")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"));
+        let config = WebView2Config {
+            parent_hwnd,
+            user_data_folder,
+            allow_devtools,
+        };
+        match WebView2Bridge::spawn(config, resolver) {
+            Ok(bridge) => {
+                let mut surface = OverlaySurface::attach_to_hwnd(parent_hwnd);
+                surface.backend = NuiBackendMode::WebView2DirectComposition;
+                Self::with_surface(surface, Some(bridge))
+            }
+            Err(reason) => {
+                tracing::info!(
+                    target: "americasm::nui",
+                    reason = %reason,
+                    "WebView2 live backend unavailable; using HeadlessFallback"
+                );
+                Self::with_surface(OverlaySurface::headless(), None)
+            }
+        }
+    }
+
+    fn with_surface(surface: OverlaySurface, bridge: Option<WebView2Bridge>) -> Self {
         Self {
             surface,
+            bridge,
             focus: NuiFocusState::default(),
+            focus_owner: None,
             rp_policy: RpUiPolicyState::default(),
             active_url: None,
+            mounted_frames: BTreeMap::new(),
             callbacks: HashMap::new(),
             outbound_messages: VecDeque::with_capacity(64),
+            outbound_resource_messages: VecDeque::with_capacity(64),
+            inbound_queue: VecDeque::with_capacity(16),
+        }
+    }
+
+    /// Attaches a live WebView2 STA backend to an existing manager (replaying any already-mounted
+    /// frames into the freshly created `__host__.html` shell). Falls back cleanly if unavailable.
+    pub fn try_attach_live_webview2(
+        &mut self,
+        parent_hwnd: usize,
+        user_data_folder: PathBuf,
+        resolver: AssetResolver,
+    ) -> bool {
+        if self.bridge.is_some() || parent_hwnd == 0 {
+            return self.bridge.is_some();
+        }
+        let allow_devtools = std::env::var("AMERICASM_NUI_DEVTOOLS")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"));
+        let config = WebView2Config {
+            parent_hwnd,
+            user_data_folder,
+            allow_devtools,
+        };
+        match WebView2Bridge::spawn(config, resolver) {
+            Ok(bridge) => {
+                self.surface.backend = NuiBackendMode::WebView2DirectComposition;
+                self.surface.parent_hwnd = parent_hwnd;
+                for frame in self.mounted_frames() {
+                    bridge.send(NuiHostCmd::MountFrame {
+                        resource: frame.resource,
+                        url: frame.url,
+                        layer: frame.layer,
+                        z_index: frame.z_index,
+                    });
+                }
+                bridge.send(NuiHostCmd::SetFocus {
+                    has_focus: self.focus.has_focus,
+                    has_cursor: self.focus.has_cursor,
+                    keep_input: self.focus.keep_input,
+                    focus_owner: self.focus_owner.clone(),
+                });
+                if self.surface.width > 0 && self.surface.height > 0 {
+                    bridge.send(NuiHostCmd::Resize {
+                        width: self.surface.width,
+                        height: self.surface.height,
+                    });
+                }
+                self.bridge = Some(bridge);
+                true
+            }
+            Err(_) => {
+                self.surface.backend = NuiBackendMode::HeadlessFallback;
+                false
+            }
         }
     }
 
@@ -157,12 +291,127 @@ impl NuiManager {
         self.focus
     }
 
+    /// Returns the name of the resource currently holding the NUI focus lease, if any.
+    pub fn focus_owner(&self) -> Option<&str> {
+        self.focus_owner.as_deref()
+    }
+
     pub fn active_url(&self) -> Option<&str> {
         self.active_url.as_deref()
     }
 
     pub fn rp_policy(&self) -> &RpUiPolicyState {
         &self.rp_policy
+    }
+
+    /// Mounts or updates a resource `<iframe>` inside `__host__.html` on a deterministic z-layer
+    /// (`hud: 100`, `chat: 200`, `modal: 300`, `loading: 900`), enforcing [`MAX_ACTIVE_NUI_FRAMES`].
+    pub fn mount_frame(
+        &mut self,
+        resource: &str,
+        url: &str,
+        layer: NuiLayer,
+    ) -> Result<MountedNuiFrame, NuiError> {
+        let (url_res, _rel) = validate_nui_url(url)?;
+        if url_res != resource {
+            return Err(NuiError::ResourceMismatch {
+                expected: resource.to_owned(),
+                actual: url_res,
+            });
+        }
+        if !self.mounted_frames.contains_key(resource)
+            && self.mounted_frames.len() >= MAX_ACTIVE_NUI_FRAMES
+        {
+            return Err(NuiError::FrameLimitExceeded {
+                max: MAX_ACTIVE_NUI_FRAMES,
+            });
+        }
+        let prev_rev = self
+            .mounted_frames
+            .get(resource)
+            .map_or(0, |f| f.rev.saturating_add(1));
+        let frame = MountedNuiFrame {
+            resource: resource.to_owned(),
+            url: url.to_owned(),
+            layer,
+            z_index: layer.z_index(),
+            rev: prev_rev,
+        };
+        self.mounted_frames
+            .insert(resource.to_owned(), frame.clone());
+        self.focus.visible = !self.mounted_frames.is_empty() || self.focus.has_focus;
+        if let Some(bridge) = &self.bridge {
+            bridge.send(NuiHostCmd::MountFrame {
+                resource: frame.resource.clone(),
+                url: frame.url.clone(),
+                layer: frame.layer,
+                z_index: frame.z_index,
+            });
+        }
+        Ok(frame)
+    }
+
+    /// Triggers a cache-busted hot-reload of an already-mounted resource frame.
+    pub fn reload_frame(&mut self, resource: &str) -> Option<u64> {
+        let frame = self.mounted_frames.get_mut(resource)?;
+        frame.rev = frame.rev.saturating_add(1);
+        let rev = frame.rev;
+        if let Some(bridge) = &self.bridge {
+            bridge.send(NuiHostCmd::ReloadFrame {
+                resource: resource.to_owned(),
+                rev,
+            });
+        }
+        Some(rev)
+    }
+
+    /// Unmounts a resource's `<iframe>` from `__host__.html`.
+    pub fn unmount_frame(&mut self, resource: &str) -> bool {
+        let removed = self.mounted_frames.remove(resource).is_some();
+        if removed && let Some(bridge) = &self.bridge {
+            bridge.send(NuiHostCmd::UnmountFrame {
+                resource: resource.to_owned(),
+            });
+        }
+        if self.mounted_frames.is_empty() && !self.focus.has_focus {
+            self.focus.visible = false;
+        }
+        removed
+    }
+
+    /// Returns all currently mounted frames sorted deterministically by `(z_index, resource)`.
+    pub fn mounted_frames(&self) -> Vec<MountedNuiFrame> {
+        let mut frames: Vec<MountedNuiFrame> = self.mounted_frames.values().cloned().collect();
+        frames.sort_by(|a, b| a.z_index.cmp(&b.z_index).then_with(|| a.resource.cmp(&b.resource)));
+        frames
+    }
+
+    /// Returns the number of currently mounted NUI resource frames.
+    pub fn mounted_frame_count(&self) -> usize {
+        self.mounted_frames.len()
+    }
+
+    /// Unregisters a stopping, restarting, or quarantined resource:
+    /// - unmounts its `<iframe>`
+    /// - removes all NUI callbacks owned by `resource`
+    /// - **Focus Lease Auto-Release:** if `focus_owner == Some(resource)`, immediately clears
+    ///   focus, cursor, and `keep_input` so a crashing/stopped resource can NEVER trap input!
+    ///
+    /// Returns `true` if focus was auto-released.
+    pub fn unregister_resource(&mut self, resource: &str) -> bool {
+        let _ = self.unmount_frame(resource);
+        self.callbacks
+            .retain(|_, (owner, _)| owner.as_deref() != Some(resource));
+        if self.focus_owner.as_deref() == Some(resource) {
+            self.focus.has_focus = false;
+            self.focus.has_cursor = false;
+            self.focus.keep_input = false;
+            self.focus.visible = !self.mounted_frames.is_empty();
+            self.focus_owner = None;
+            self.sync_focus_to_backend();
+            return true;
+        }
+        false
     }
 
     /// Updates server-authoritative RP policy (character lock & active verified shop zone).
@@ -203,9 +452,68 @@ impl NuiManager {
         self.focus.has_cursor = has_cursor;
         if has_focus {
             self.focus.visible = true;
+        } else if !has_cursor {
+            self.focus_owner = None;
+            self.focus.keep_input = false;
         }
+        self.sync_focus_to_backend();
+    }
+
+    /// Sets NUI focus & cursor routing with explicit **Focus Lease Ownership** attributed to `resource`.
+    pub fn set_nui_focus_for(&mut self, resource: &str, has_focus: bool, has_cursor: bool) {
+        if has_focus || has_cursor {
+            self.focus_owner = Some(resource.to_owned());
+            self.focus.has_focus = has_focus;
+            self.focus.has_cursor = has_cursor;
+            self.focus.visible = true;
+        } else if self.focus_owner.is_none() || self.focus_owner.as_deref() == Some(resource) {
+            self.focus.has_focus = false;
+            self.focus.has_cursor = false;
+            self.focus.keep_input = false;
+            self.focus.visible = !self.mounted_frames.is_empty();
+            self.focus_owner = None;
+        }
+        self.sync_focus_to_backend();
+    }
+
+    /// Configures `SetNuiFocusKeepInput(keep_input)` so the game can continue receiving movement
+    /// controls while a non-blocking NUI panel holds focus.
+    pub fn set_nui_focus_keep_input(&mut self, keep_input: bool) {
+        self.focus.keep_input = keep_input;
+        self.sync_focus_to_backend();
+    }
+
+    /// Unblockable emergency escape hatch (`Shift+Esc`): immediately clears NUI focus, cursor,
+    /// `keep_input`, and focus owner, restoring click-through `WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`.
+    pub fn emergency_release_focus(&mut self) {
+        self.focus.has_focus = false;
+        self.focus.has_cursor = false;
+        self.focus.keep_input = false;
+        self.focus.active_view = ActiveNuiView::None;
+        self.focus.visible = !self.mounted_frames.is_empty();
+        self.focus_owner = None;
+        self.sync_focus_to_backend();
+    }
+
+    /// Forwards game window resize/move dimensions (`WM_SIZE` / `WM_MOVE`) to the compositor surface.
+    pub fn resize(&mut self, width: u32, height: u32) {
+        self.surface.set_size(width, height);
+        if let Some(bridge) = &self.bridge {
+            bridge.send(NuiHostCmd::Resize { width, height });
+        }
+    }
+
+    fn sync_focus_to_backend(&mut self) {
         self.surface
             .apply_focus_state(self.focus.visible, self.focus.has_focus);
+        if let Some(bridge) = &self.bridge {
+            bridge.send(NuiHostCmd::SetFocus {
+                has_focus: self.focus.has_focus,
+                has_cursor: self.focus.has_cursor,
+                keep_input: self.focus.keep_input,
+                focus_owner: self.focus_owner.clone(),
+            });
+        }
     }
 
     /// Opens an overlay view while strictly enforcing RP-lock rules!
@@ -253,29 +561,121 @@ impl NuiManager {
         self.focus.visible = visible;
         self.focus.has_focus = has_focus;
         self.focus.has_cursor = has_cursor;
-        self.surface.apply_focus_state(visible, has_focus);
+        self.sync_focus_to_backend();
         Ok(())
     }
 
     /// Hides the active view and returns 100% of keyboard/mouse input to the game.
     pub fn close_view(&mut self) {
         self.focus = NuiFocusState::default();
-        self.surface.apply_focus_state(false, false);
+        self.focus_owner = None;
+        self.sync_focus_to_backend();
     }
 
-    /// Enqueues an outbound JSON message (`SendNuiMessage`) delivered to the NUI page.
+    /// Enqueues an outbound JSON message (`SendNUIMessage`) delivered to the NUI page.
     pub fn send_nui_message(&mut self, json_payload: &str) -> Result<(), NuiError> {
         validate_nui_json_payload(json_payload)?;
         while self.outbound_messages.len() >= MAX_OUTBOUND_QUEUE {
             self.outbound_messages.pop_front();
         }
         self.outbound_messages.push_back(json_payload.to_owned());
+        if let Some(bridge) = &self.bridge {
+            bridge.send(NuiHostCmd::PostResourceMessage {
+                resource: String::new(),
+                json: json_payload.to_owned(),
+            });
+        }
         Ok(())
     }
 
-    /// Drains queued outbound `SendNuiMessage` payloads (flushed to WebView2 `PostWebMessageAsJson` or tests).
+    /// Enqueues an outbound JSON message scoped to `resource`'s mounted `<iframe>`.
+    pub fn send_nui_message_to(
+        &mut self,
+        resource: &str,
+        json_payload: &str,
+    ) -> Result<(), NuiError> {
+        validate_nui_json_payload(json_payload)?;
+        while self.outbound_messages.len() >= MAX_OUTBOUND_QUEUE {
+            self.outbound_messages.pop_front();
+        }
+        self.outbound_messages.push_back(json_payload.to_owned());
+        while self.outbound_resource_messages.len() >= MAX_OUTBOUND_QUEUE {
+            self.outbound_resource_messages.pop_front();
+        }
+        self.outbound_resource_messages
+            .push_back((resource.to_owned(), json_payload.to_owned()));
+        if let Some(bridge) = &self.bridge {
+            bridge.send(NuiHostCmd::PostResourceMessage {
+                resource: resource.to_owned(),
+                json: json_payload.to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Drains queued outbound `SendNUIMessage` payloads (for tests or manual pumping).
     pub fn drain_outbound_messages(&mut self) -> Vec<String> {
         self.outbound_messages.drain(..).collect()
+    }
+
+    /// Drains queued resource-tagged outbound `(resource, json)` messages.
+    pub fn drain_outbound_resource_messages(&mut self) -> Vec<(String, String)> {
+        self.outbound_resource_messages.drain(..).collect()
+    }
+
+    /// Pushes an inbound callback request (used by headless/unit tests; live WebView2 pushes via `mpsc`).
+    pub fn enqueue_inbound_callback(&mut self, req: NuiCallbackRequest) -> Result<(), NuiError> {
+        validate_callback_name(&req.callback)?;
+        validate_nui_json_payload(&req.payload_json)?;
+        if contains_xss_or_unsafe_script(&req.payload_json) {
+            return Err(NuiError::InvalidPayload(
+                "rejected potential XSS/script injection in NUI callback payload".to_owned(),
+            ));
+        }
+        while self.inbound_queue.len() >= MAX_INBOUND_QUEUE {
+            self.inbound_queue.pop_front();
+        }
+        self.inbound_queue.push_back(req);
+        Ok(())
+    }
+
+    /// Drains up to `max_count` inbound JS->Rust callback requests (capped to e.g. 8/tick inside
+    /// the client Lua watchdog budget so excess traffic backpressures cleanly).
+    pub fn drain_inbound_callbacks(&mut self, max_count: usize) -> Vec<NuiCallbackRequest> {
+        let mut out = Vec::with_capacity(max_count.min(16));
+        while out.len() < max_count {
+            let Some(req) = self.inbound_queue.pop_front() else {
+                break;
+            };
+            out.push(req);
+        }
+        if out.len() < max_count
+            && let Some(bridge) = &self.bridge
+        {
+            let rem = max_count - out.len();
+            out.extend(bridge.drain_callbacks(rem));
+        }
+        out
+    }
+
+    /// Sends a JSON callback reply back to `resource`'s iframe for request `req_id`.
+    pub fn reply_to_callback(
+        &mut self,
+        resource: &str,
+        req_id: u64,
+        ok: bool,
+        payload_json: &str,
+    ) -> Result<(), NuiError> {
+        validate_nui_json_payload(payload_json)?;
+        if let Some(bridge) = &self.bridge {
+            bridge.send(NuiHostCmd::CallbackReply {
+                resource: resource.to_owned(),
+                req_id,
+                ok,
+                payload_json: payload_json.to_owned(),
+            });
+        }
+        Ok(())
     }
 
     /// Registers a host callback invoked by NUI JavaScript (`RegisterNuiCallback`).
@@ -284,7 +684,26 @@ impl NuiManager {
         F: Fn(&str) -> Result<String, NuiError> + Send + Sync + 'static,
     {
         validate_callback_name(name)?;
-        self.callbacks.insert(name.to_owned(), Arc::new(handler));
+        self.callbacks
+            .insert(name.to_owned(), (None, Arc::new(handler)));
+        Ok(())
+    }
+
+    /// Registers a resource-owned host callback automatically disposed by [`Self::unregister_resource`].
+    pub fn register_resource_callback<F>(
+        &mut self,
+        resource: &str,
+        name: &str,
+        handler: F,
+    ) -> Result<(), NuiError>
+    where
+        F: Fn(&str) -> Result<String, NuiError> + Send + Sync + 'static,
+    {
+        validate_callback_name(name)?;
+        self.callbacks.insert(
+            name.to_owned(),
+            (Some(resource.to_owned()), Arc::new(handler)),
+        );
         Ok(())
     }
 
@@ -328,7 +747,7 @@ impl NuiManager {
             ));
         }
 
-        let handler = self
+        let (_, handler) = self
             .callbacks
             .get(callback_name)
             .ok_or_else(|| NuiError::UnknownCallback(callback_name.to_owned()))?;

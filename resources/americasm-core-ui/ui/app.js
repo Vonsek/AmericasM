@@ -1,7 +1,9 @@
 "use strict";
 
-// Strict CSP-compliant CTA Core UI controller (zero inline scripts, zero eval, zero innerHTML).
+// Strict CSP-compliant AmericasM Core UI controller (zero inline scripts, zero eval, zero innerHTML).
 (function () {
+  const ORIGIN = "https://americasm-nui.local";
+  let nextReqId = 1;
   const state = {
     activeView: "none",
     characterLocked: false,
@@ -14,12 +16,16 @@
   };
 
   function postNui(callbackName, payload) {
-    const message = JSON.stringify({
+    const reqId = nextReqId++;
+    const envelope = {
       callback: callbackName,
+      reqId: reqId,
       payload: payload || {},
-    });
-    if (window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === "function") {
-      window.chrome.webview.postMessage(message);
+    };
+    if (window.parent && window.parent !== window) {
+      window.parent.postMessage(envelope, ORIGIN);
+    } else if (window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === "function") {
+      window.chrome.webview.postMessage(JSON.stringify(envelope));
     }
   }
 
@@ -57,7 +63,7 @@
 
   function renderLoading(data) {
     showView("view-loading");
-    byId("loading-server-name").textContent = String(data.serverName || "Harbor Server");
+    byId("loading-server-name").textContent = String(data.serverName || "AmericasM Server");
     byId("loading-status").textContent = String(data.status || "Connecting...");
     const pct = Math.max(0, Math.min(100, Number(data.progress || 0)));
     byId("loading-progress-bar").style.width = pct + "%";
@@ -175,7 +181,7 @@
 
   function renderScoreboard(data) {
     showView("view-scoreboard");
-    byId("scoreboard-title").textContent = String(data.serverName || "Harbor Server");
+    byId("scoreboard-title").textContent = String(data.serverName || "AmericasM Server");
     const players = Array.isArray(data.players) ? data.players : [];
     byId("scoreboard-count").textContent = players.length + " / " + Number(data.maxPlayers || 64) + " players";
     const tbody = byId("scoreboard-body");

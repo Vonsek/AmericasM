@@ -1183,6 +1183,17 @@ fn drain_overlay_commands() {
                     }
                 }
             }
+            OverlayCommand::EmergencyReleaseNuiFocus => {
+                crate::overlay_d3d12::set_nui_focus_state(false, false, false);
+                if let Ok(mut rt) = runtime_lock().try_lock() {
+                    rt.resources.emergency_release_nui_focus();
+                }
+            }
+            OverlayCommand::NuiWindowResized { width, height } => {
+                if let Ok(mut rt) = runtime_lock().try_lock() {
+                    rt.resources.resize_nui(width, height);
+                }
+            }
         }
     }
 }
@@ -1207,6 +1218,13 @@ fn apply_client_script_flush(rt: &mut AsiRuntime, flush: ClientScriptFlush) {
     }
     if let Some(help) = flush.help_text {
         crate::overlay_d3d12::set_help_text(help);
+    }
+    if let Some(focus) = flush.nui_focus {
+        crate::overlay_d3d12::set_nui_focus_state(
+            focus.has_focus,
+            focus.has_cursor,
+            focus.keep_input,
+        );
     }
 }
 
@@ -1710,6 +1728,17 @@ fn run_script_tick_inner(paused: bool) {
                     voice_range: rt_ref.voice_range,
                     peers,
                 });
+            }
+
+            // Attach live WebView2 NUI compositor to the captured game HWND with isolated
+            // `<data-mp>\nui-cache\` profile (automatic HeadlessFallback if runtime is absent).
+            let captured_hwnd = crate::overlay_d3d12::captured_game_hwnd();
+            if captured_hwnd != 0 {
+                let nui_cache_dir = crate::isolation::resolve_data_dir(rt_ref.dll_dir.as_deref())
+                    .join("nui-cache");
+                let _ = rt_ref
+                    .resources
+                    .attach_nui_hwnd(captured_hwnd, nui_cache_dir);
             }
 
             // Tick sandboxed client Lua 5.4 resources at 20 Hz (`< 480 us` watchdog).

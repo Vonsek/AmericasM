@@ -2644,3 +2644,152 @@ end, false)
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn v2_1_client_lua_nui_bridge_capability_gating_ownership_and_watchdog() {
+    let root = std::env::temp_dir().join(format!(
+        "americasm_lua_v2_1_nui_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+
+    // 1. Resource WITHOUT capabilities.nui = true MUST fail closed on all 4 NUI natives.
+    let denied_dir = root.join("nui-denied");
+    fs::create_dir_all(denied_dir.join("client")).unwrap();
+    fs::write(
+        denied_dir.join("resource.toml"),
+        r#"
+[resource]
+api_version = 2
+name = "nui-denied"
+version = "2.0.0"
+
+[capabilities]
+nui = false
+
+[scripts]
+client = ["client/main.lua"]
+"#,
+    )
+    .unwrap();
+    fs::write(
+        denied_dir.join("client/main.lua"),
+        r#"
+local ok1 = pcall(SendNUIMessage, { action = "blocked" })
+local ok2 = pcall(SetNuiFocus, true, true)
+local ok3 = pcall(SetNuiFocusKeepInput, true)
+local ok4 = pcall(RegisterNUICallback, "ui:nope", function() end)
+GlobalState.nui_denied_all = (not ok1) and (not ok2) and (not ok3) and (not ok4)
+"#,
+    )
+    .unwrap();
+
+    // 2. Resource WITH capabilities.nui = true succeeds and tracks Focus Lease + NUI Callbacks.
+    let ok_dir = root.join("nui-ok");
+    fs::create_dir_all(ok_dir.join("client")).unwrap();
+    fs::write(
+        ok_dir.join("resource.toml"),
+        r#"
+[resource]
+api_version = 2
+name = "nui-ok"
+version = "2.0.0"
+
+[capabilities]
+nui = true
+
+[scripts]
+client = ["client/main.lua"]
+"#,
+    )
+    .unwrap();
+    fs::write(
+        ok_dir.join("client/main.lua"),
+        r#"
+SendNUIMessage({ action = "hud:init", cash = 500 })
+SetNuiFocus(true, true)
+SetNuiFocusKeepInput(true)
+RegisterNUICallback("ui:echo", function(data, cb)
+    GlobalState.last_nui_echo = tostring(data.msg or "")
+    cb({ ok = true, echoed = data.msg, count = (data.n or 0) + 1 })
+end)
+RegisterNUICallback("ui:spin", function()
+    while true do end
+end)
+"#,
+    )
+    .unwrap();
+
+    let denied_bundle = ResourceBundle::load_from_dir(&denied_dir).unwrap();
+    let ok_bundle = ResourceBundle::load_from_dir(&ok_dir).unwrap();
+
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(
+        ScriptSide::Client,
+        LuaSandboxConfig {
+            hard_budget_us: 480,
+            warn_budget_us: 250,
+            ..LuaSandboxConfig::default()
+        },
+    );
+    rt.load_resource(&denied_bundle, &host).unwrap();
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "nui_denied_all"),
+        Some(BagValue::Bool(true))
+    );
+
+    rt.load_resource(&ok_bundle, &host).unwrap();
+    let msgs = host.drain_nui_messages();
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0].resource, "nui-ok");
+    assert!(msgs[0].payload_json.contains("\"hud:init\""));
+    assert!(msgs[0].payload_json.contains("500"));
+
+    let focus_ops = host.drain_nui_focus_updates();
+    assert_eq!(focus_ops.len(), 1);
+    assert!(focus_ops[0].has_focus && focus_ops[0].has_cursor);
+    assert_eq!(host.nui_focus_owner().as_deref(), Some("nui-ok"));
+
+    let ki_ops = host.drain_nui_keep_input_updates();
+    assert_eq!(ki_ops.len(), 1);
+    assert!(ki_ops[0].keep_input);
+    assert_eq!(
+        host.registered_nui_callbacks().get("ui:echo").map(String::as_str),
+        Some("nui-ok")
+    );
+
+    // Dispatch legitimate NUI callback -> round-trips JSON reply cleanly.
+    let (ok, reply_json) = rt
+        .dispatch_nui_callback(Some("nui-ok"), "ui:echo", r#"{"msg":"hello","n":7}"#, &host)
+        .unwrap();
+    assert!(ok, "expected ok callback reply, got: {reply_json}");
+    assert!(reply_json.contains("\"echoed\":\"hello\""));
+    assert!(reply_json.contains("\"count\":8"));
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "last_nui_echo"),
+        Some(BagValue::Str("hello".to_owned()))
+    );
+
+    // Runaway NUI callback MUST abort inside 480 us client watchdog, quarantine VM, and auto-release focus!
+    let (spin_ok, spin_reply) = rt
+        .dispatch_nui_callback(Some("nui-ok"), "ui:spin", r#"{}"#, &host)
+        .unwrap();
+    assert!(!spin_ok);
+    assert!(spin_reply.contains("watchdog_timeout"));
+    assert!(rt.is_quarantined("nui-ok"));
+    assert_eq!(host.owned_handle_count("nui-ok"), 0);
+    assert_eq!(host.nui_focus_owner(), None);
+    assert!(host.registered_nui_callbacks().is_empty());
+    let release_ops = host.drain_nui_focus_updates();
+    assert!(
+        release_ops
+            .iter()
+            .any(|u| u.resource == "nui-ok" && !u.has_focus && !u.has_cursor),
+        "quarantining focus owner must emit forced SetNuiFocus(false, false)"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

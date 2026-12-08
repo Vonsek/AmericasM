@@ -2376,3 +2376,347 @@ end)
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn v2_1_unblockable_f8_shift_esc_wm_size_and_capped_nui_callback_drain() {
+    use americasm::client_resources::{ClientResourceManager, LocalPlayerNativeState};
+    use americasm::overlay_input::{
+        InputTracker, NuiInputGate, VK_ESCAPE, VK_F8, VK_SHIFT, VK_T, WM_KEYDOWN, WM_KEYUP,
+        WM_LBUTTONDOWN, WM_MOVE, WM_SIZE, process_window_message_with_nui,
+    };
+    use americasm::overlay_ui::{OverlayCommand, StandaloneOverlayUi};
+    use americasm_nui::{NuiCallbackRequest, NuiLayer};
+    use americasm_proto::{BagTarget, BagValue, PlayerId, StateBagStore};
+    use americasm_resources::ResourceBundle;
+    use std::collections::BTreeMap;
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    // 1. Unblockable F8 & Shift+Esc escape hatches + WM_SIZE/WM_MOVE forwarding BEFORE WebView2 focus gating.
+    let mut ui = StandaloneOverlayUi::new("http://127.0.0.1:0".to_owned());
+    ui.enter_world();
+    let mut tracker = InputTracker::default();
+    let now = Instant::now();
+    let nui_focused = NuiInputGate {
+        has_focus: true,
+        has_cursor: true,
+        keep_input: false,
+    };
+
+    // Focused NUI consumes ordinary game hotkeys (T) and mouse clicks.
+    let res_t = process_window_message_with_nui(
+        &mut ui,
+        &mut tracker,
+        nui_focused,
+        WM_KEYDOWN,
+        VK_T as usize,
+        0,
+        Some((1280, 720)),
+        (1280, 720),
+        now,
+        || None,
+    );
+    assert!(res_t.consumed);
+    assert!(!ui.chat_open, "T must not open D3D12 chat while NUI holds focus");
+
+    let res_click = process_window_message_with_nui(
+        &mut ui,
+        &mut tracker,
+        nui_focused,
+        WM_LBUTTONDOWN,
+        0,
+        (200 << 16) | 300,
+        Some((1280, 720)),
+        (1280, 720),
+        now,
+        || None,
+    );
+    assert!(res_click.consumed);
+
+    // Unblockable F8 console ALWAYS toggles even when WebView2 NUI holds focus!
+    let res_f8 = process_window_message_with_nui(
+        &mut ui,
+        &mut tracker,
+        nui_focused,
+        WM_KEYDOWN,
+        VK_F8 as usize,
+        0,
+        Some((1280, 720)),
+        (1280, 720),
+        now,
+        || None,
+    );
+    assert!(res_f8.consumed);
+    assert!(ui.console_open, "F8 must toggle console even when NUI has focus");
+    // Close console again.
+    let _ = process_window_message_with_nui(
+        &mut ui,
+        &mut tracker,
+        nui_focused,
+        WM_KEYDOWN,
+        VK_F8 as usize,
+        0,
+        Some((1280, 720)),
+        (1280, 720),
+        now,
+        || None,
+    );
+    assert!(!ui.console_open);
+
+    // Unblockable Shift+Esc ALWAYS emits EmergencyReleaseNuiFocus BEFORE WebView2 focus gating!
+    let _ = process_window_message_with_nui(
+        &mut ui,
+        &mut tracker,
+        nui_focused,
+        WM_KEYDOWN,
+        VK_SHIFT as usize,
+        0,
+        Some((1280, 720)),
+        (1280, 720),
+        now,
+        || None,
+    );
+    let res_escape = process_window_message_with_nui(
+        &mut ui,
+        &mut tracker,
+        nui_focused,
+        WM_KEYDOWN,
+        VK_ESCAPE as usize,
+        0,
+        Some((1280, 720)),
+        (1280, 720),
+        now,
+        || None,
+    );
+    assert!(res_escape.consumed);
+    assert_eq!(
+        res_escape.command,
+        Some(OverlayCommand::EmergencyReleaseNuiFocus)
+    );
+    let _ = process_window_message_with_nui(
+        &mut ui,
+        &mut tracker,
+        nui_focused,
+        WM_KEYUP,
+        VK_SHIFT as usize,
+        0,
+        Some((1280, 720)),
+        (1280, 720),
+        now,
+        || None,
+    );
+
+    // WM_SIZE & WM_MOVE forward dimensions without consuming the OS message.
+    let size_lparam = ((1080isize) << 16) | 1920isize;
+    let res_size = process_window_message_with_nui(
+        &mut ui,
+        &mut tracker,
+        nui_focused,
+        WM_SIZE,
+        0,
+        size_lparam,
+        Some((1920, 1080)),
+        (1920, 1080),
+        now,
+        || None,
+    );
+    assert!(!res_size.consumed);
+    assert_eq!(
+        res_size.command,
+        Some(OverlayCommand::NuiWindowResized {
+            width: 1920,
+            height: 1080,
+        })
+    );
+    let res_move = process_window_message_with_nui(
+        &mut ui,
+        &mut tracker,
+        nui_focused,
+        WM_MOVE,
+        0,
+        0,
+        Some((1920, 1080)),
+        (1920, 1080),
+        now,
+        || None,
+    );
+    assert!(!res_move.consumed);
+    assert_eq!(
+        res_move.command,
+        Some(OverlayCommand::NuiWindowResized {
+            width: 1920,
+            height: 1080,
+        })
+    );
+
+    // 2. ClientResourceManager NUI frame mounting, americasm-lib UI primitives, 8/tick callback drain cap,
+    //    and Focus Lease auto-release on unload.
+    let tmp = std::env::temp_dir().join(format!(
+        "americasm_asi_v2_1_nui_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let nui_mod = tmp.join("v21-nui-app");
+    std::fs::create_dir_all(nui_mod.join("client")).unwrap();
+    std::fs::create_dir_all(nui_mod.join("ui")).unwrap();
+    std::fs::write(
+        nui_mod.join("resource.toml"),
+        r#"
+[resource]
+api_version = 2
+name = "v21-nui-app"
+version = "2.0.0"
+dependencies = ["americasm-lib >=2.0.0"]
+
+[capabilities]
+nui = true
+
+[imports]
+shared = ["@americasm-lib/init.lua"]
+
+[scripts]
+client = ["client/main.lua"]
+
+[nui]
+page = "ui/index.html"
+layer = "hud"
+cursor_allowed = true
+files = ["ui/index.html"]
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        nui_mod.join("ui/index.html"),
+        "<!doctype html><html><body>HUD</body></html>",
+    )
+    .unwrap();
+    std::fs::write(
+        nui_mod.join("client/main.lua"),
+        r#"
+local hitCount = 0
+RegisterNUICallback("app:ping", function(data, cb)
+    hitCount = hitCount + 1
+    GlobalState.v21_cb_hits = hitCount
+    SetNuiFocus(true, true)
+    cb({ ok = true, seq = data.seq })
+end)
+
+lib.registerContext({
+    id = "shop_ctx",
+    title = "Corner Shop",
+    options = {
+        { title = "Coffee", description = "$5" },
+    },
+})
+lib.showContext("shop_ctx")
+lib.progressBar({ label = "Brewing", duration = 1500, canCancel = true })
+lib.skillCheck({ "easy" }, { "E" })
+lib.notify({ title = "Shop", description = "Welcome", type = "success" })
+lib.showTextUI("Open Counter", { key = "E" })
+lib.inputDialog("Order", { { type = "number", label = "Qty", default = 1 } })
+"#,
+    )
+    .unwrap();
+
+    let repo_lib_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("resources")
+        .join("americasm-lib");
+    let lib_bundle = ResourceBundle::load_from_dir(&repo_lib_dir).expect("load americasm-lib");
+    let app_bundle = ResourceBundle::load_from_dir(&nui_mod).expect("load v21-nui-app");
+
+    let mut mgr = ClientResourceManager::new();
+    mgr.load_verified_bundle(lib_bundle).unwrap();
+    mgr.load_verified_bundle(app_bundle).unwrap();
+
+    // Both frames mounted in deterministic z-order: v21-nui-app (Hud=100) < americasm-lib (Modal=300).
+    let frames = mgr.nui().mounted_frames();
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0].resource, "v21-nui-app");
+    assert_eq!(frames[0].layer, NuiLayer::Hud);
+    assert_eq!(frames[0].z_index, 100);
+    assert_eq!(frames[1].resource, "americasm-lib");
+    assert_eq!(frames[1].layer, NuiLayer::Modal);
+    assert_eq!(frames[1].z_index, 300);
+
+    // Outbound messages emitted by americasm-lib UI primitives + focus acquired.
+    let out_msgs = mgr.nui_mut().drain_outbound_messages();
+    assert!(
+        out_msgs.iter().any(|m| m.contains("\"showContext\"")),
+        "lib.showContext must emit showContext NUI payload"
+    );
+    assert!(
+        out_msgs.iter().any(|m| m.contains("\"progressStart\"")),
+        "lib.progressBar must emit progressStart NUI payload"
+    );
+    assert!(
+        out_msgs.iter().any(|m| m.contains("\"skillCheckStart\"")),
+        "lib.skillCheck must emit skillCheckStart NUI payload"
+    );
+    assert!(
+        out_msgs.iter().any(|m| m.contains("\"openInputDialog\"")),
+        "lib.inputDialog must emit openInputDialog NUI payload"
+    );
+    assert!(mgr.nui().focus().has_focus);
+    assert_eq!(mgr.nui().focus_owner(), Some("americasm-lib"));
+
+    // Enqueue 12 inbound NUI callbacks -> tick 1 MUST cap at 8, tick 2 drains remaining 4!
+    for seq in 1..=12u64 {
+        mgr.nui_mut()
+            .enqueue_inbound_callback(NuiCallbackRequest {
+                resource: "v21-nui-app".to_owned(),
+                callback: "app:ping".to_owned(),
+                req_id: seq,
+                payload_json: format!(r#"{{"seq":{seq}}}"#),
+            })
+            .unwrap();
+    }
+
+    let mut players = BTreeMap::new();
+    players.insert(PlayerId(1), [0.0, 0.0, 70.0]);
+    let bags = StateBagStore::new();
+    let lp = LocalPlayerNativeState::default();
+    let t0 = Instant::now();
+    let f1 = mgr.poll_and_tick(t0, players.clone(), &bags, &[], Some(&lp));
+    assert_eq!(f1.nui_callbacks_processed, 8);
+    assert_eq!(
+        mgr.get_state_bag(BagTarget::Global, "v21_cb_hits"),
+        Some(BagValue::Int(8))
+    );
+    assert_eq!(mgr.nui().focus_owner(), Some("v21-nui-app"));
+
+    let f2 = mgr.poll_and_tick(
+        t0 + Duration::from_millis(60),
+        players,
+        &bags,
+        &[],
+        Some(&lp),
+    );
+    assert_eq!(f2.nui_callbacks_processed, 4);
+    assert_eq!(
+        mgr.get_state_bag(BagTarget::Global, "v21_cb_hits"),
+        Some(BagValue::Int(12))
+    );
+
+    // Unloading focus owner auto-releases focus & cursor and unmounts its frame cleanly.
+    mgr.unload_resource("v21-nui-app");
+    assert_eq!(mgr.nui().focus_owner(), None);
+    assert!(!mgr.nui().focus().has_focus);
+    assert!(!mgr.nui().focus().has_cursor);
+    assert_eq!(mgr.nui().mounted_frame_count(), 1);
+    assert_eq!(mgr.owned_handle_count("v21-nui-app"), 0);
+
+    // Resize updates surface dimensions cleanly.
+    mgr.resize_nui(1920, 1080);
+    assert_eq!(mgr.nui().surface().width, 1920);
+    assert_eq!(mgr.nui().surface().height, 1080);
+
+    mgr.unload_all();
+    let _ = std::fs::remove_dir_all(&tmp);
+}

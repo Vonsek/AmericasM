@@ -1,12 +1,16 @@
-//! Windows WebView2 runtime detection and zero-copy transparent child-HWND overlay backend
-//! with graceful no-op fallback when WebView2 is unavailable or in headless tests.
+//! Windows WebView2 runtime detection and zero-copy transparent child-HWND overlay surface
+//! metadata with graceful no-op fallback when WebView2 is unavailable or in headless tests.
+//!
+//! Contains **zero** `unsafe` code; all Win32 / COM FFI is isolated in [`crate::webview2`].
+
+use crate::webview2;
 
 /// Detected NUI rendering backend mode.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum NuiBackendMode {
     /// WebView2 Edge runtime detected & transparent composition child HWND ready (0 ms game render cost).
     WebView2DirectComposition,
-    /// Headless or WebView2 runtime unavailable — safe no-op fallback (F10 menu still works!).
+    /// Headless or WebView2 runtime unavailable — safe no-op fallback (D3D12 overlay & F8 console still work!).
     HeadlessFallback,
 }
 
@@ -41,41 +45,7 @@ pub fn detect_webview2_runtime() -> bool {
 /// Safely probes whether `dll_name` exists in `%SystemRoot%\System32` without searching CWD/PATH
 /// and without executing `DllMain` (`LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_AS_DATAFILE`).
 pub fn probe_system32_dll_datafile(dll_name: &str) -> bool {
-    if dll_name.is_empty()
-        || dll_name.contains('\0')
-        || dll_name.contains('/')
-        || dll_name.contains('\\')
-        || dll_name.contains(':')
-        || dll_name.contains("..")
-    {
-        return false;
-    }
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::Foundation::FreeLibrary;
-        use windows_sys::Win32::System::LibraryLoader::{
-            LOAD_LIBRARY_AS_DATAFILE, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
-        };
-        let wide: Vec<u16> = dll_name.encode_utf16().chain(std::iter::once(0)).collect();
-        let hmod = unsafe {
-            LoadLibraryExW(
-                wide.as_ptr(),
-                std::ptr::null_mut(),
-                LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_AS_DATAFILE,
-            )
-        };
-        if !hmod.is_null() {
-            unsafe {
-                FreeLibrary(hmod);
-            }
-            return true;
-        }
-        false
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
+    webview2::probe_system32_dll_datafile(dll_name)
 }
 
 /// Platform overlay host handle (holds attached game HWND & visibility state; zero render-thread locks).
@@ -85,6 +55,8 @@ pub struct OverlaySurface {
     pub parent_hwnd: usize,
     pub visible: bool,
     pub input_transparent: bool,
+    pub width: u32,
+    pub height: u32,
 }
 
 impl OverlaySurface {
@@ -95,38 +67,36 @@ impl OverlaySurface {
             parent_hwnd: 0,
             visible: false,
             input_transparent: true,
+            width: 0,
+            height: 0,
         }
     }
 
     /// Attempts to attach to a Windows game `HWND`. Falls back cleanly to [`NuiBackendMode::HeadlessFallback`]
-    /// if `parent_hwnd == 0` or the WebView2 runtime is not installed.
+    /// if `parent_hwnd == 0`, the window handle is invalid, or the WebView2 runtime is not installed.
     pub fn attach_to_hwnd(parent_hwnd: usize) -> Self {
-        if parent_hwnd == 0 || !detect_webview2_runtime() {
+        if parent_hwnd == 0 || !detect_webview2_runtime() || !webview2::is_valid_window(parent_hwnd) {
             return Self::headless();
         }
-        #[cfg(windows)]
-        {
-            use windows_sys::Win32::UI::WindowsAndMessaging::IsWindow;
-            let valid = unsafe { IsWindow(parent_hwnd as _) } != 0;
-            if !valid {
-                return Self::headless();
-            }
-            Self {
-                backend: NuiBackendMode::WebView2DirectComposition,
-                parent_hwnd,
-                visible: false,
-                input_transparent: true,
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            Self::headless()
+        Self {
+            backend: NuiBackendMode::WebView2DirectComposition,
+            parent_hwnd,
+            visible: false,
+            input_transparent: true,
+            width: 0,
+            height: 0,
         }
     }
 
-    /// Updates visibility & click-through input routing (when hidden, suspended -> 0% CPU/GPU).
+    /// Updates visibility & click-through input routing (when unfocused, `WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`).
     pub fn apply_focus_state(&mut self, visible: bool, has_focus: bool) {
         self.visible = visible;
         self.input_transparent = !visible || !has_focus;
+    }
+
+    /// Updates tracked viewport dimensions after `WM_SIZE` / `WM_MOVE`.
+    pub fn set_size(&mut self, width: u32, height: u32) {
+        self.width = width;
+        self.height = height;
     }
 }

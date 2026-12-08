@@ -1,15 +1,28 @@
 [resource]
-api_version = 1
+api_version = 2
 name = "americasm-lib"
 version = "2.0.0"
 author = "AmericasM Core"
-description = "Standard AmericasM V2 framework developer kit (lib.callback, lib.zones, lib.math, lib.table, lib.cache, lib.notify, lib.showTextUI, lib.blips, lib.markers)"
+description = "Standard AmericasM V2 framework developer kit (lib.callback, lib.zones, lib.math, lib.table, lib.cache, lib.notify, lib.showTextUI, lib.registerContext, lib.progressBar, lib.skillCheck, lib.inputDialog, lib.blips, lib.markers)"
 dependencies = []
+
+[capabilities]
+nui = true
 
 [scripts]
 shared = ["shared/config.lua", "init.lua"]
 server = ["server/main.lua"]
 client = ["client/main.lua"]
+
+[nui]
+page = "ui/index.html"
+layer = "modal"
+cursor_allowed = true
+files = [
+    "ui/index.html",
+    "ui/style.css",
+    "ui/app.js",
+]
 
 [exports]
 server = [

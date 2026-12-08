@@ -15,9 +15,13 @@ use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use americasm_nui::{
+    AssetResolver, NuiError, NuiFocusState, NuiManager, VIRTUAL_HOST_PREFIX, VirtualHostMapper,
+};
 use americasm_proto::{BagTarget, BagValue, PlayerId, ServerProfile, ShopZone, StateBagStore};
 use americasm_resources::{
     CapabilitiesManifest, ExportsManifest, FileKind, ImportsManifest, IndexedFile, NuiLayer,
@@ -27,9 +31,9 @@ use americasm_resources::{
 use americasm_script_lua::LuaScriptRuntime;
 use americasm_script_lua::sandbox::{DEFAULT_MEMORY_LIMIT_BYTES, LuaSandboxConfig};
 use americasm_scripting::{
-    EVENT_RPC_RESPONSE, InMemoryHostApi, LocalPlayerSnapshot, OutboundEvent, ScriptBlip,
-    ScriptEvent, ScriptHostApi, ScriptRuntime, ScriptSide, ScriptValue, decode_script_args,
-    encode_script_args,
+    EVENT_RPC_RESPONSE, InMemoryHostApi, LocalPlayerSnapshot, MAX_NUI_CALLBACKS_PER_TICK,
+    OutboundEvent, OwnedKind, ScriptBlip, ScriptEvent, ScriptHostApi, ScriptRuntime, ScriptSide,
+    ScriptValue, decode_script_args, encode_script_args,
 };
 use americasm_vfs::{MountTable, ResourceCacheStore, vfs_budget_bytes};
 
@@ -150,12 +154,17 @@ pub struct ClientScriptFlush {
     pub logs: Vec<(String, String)>,
     pub notifications: Vec<String>,
     pub help_text: Option<String>,
+    pub nui_focus: Option<NuiFocusState>,
+    pub nui_callbacks_processed: usize,
 }
 
 pub struct ClientResourceManager {
     runtime: LuaScriptRuntime,
     host: InMemoryHostApi,
     vfs: MountTable,
+    nui: NuiManager,
+    nui_attached_hwnd: usize,
+    shared_bundles: Arc<RwLock<BTreeMap<String, ResourceBundle>>>,
     active_bundles: BTreeMap<String, ResourceBundle>,
     last_auth_manifest: AuthenticatedManifestMap,
     asset_http_addr: Option<SocketAddr>,
@@ -190,6 +199,9 @@ impl ClientResourceManager {
             runtime: LuaScriptRuntime::new(ScriptSide::Client, sandbox),
             host: InMemoryHostApi::new(),
             vfs: MountTable::new(),
+            nui: NuiManager::new_headless(),
+            nui_attached_hwnd: 0,
+            shared_bundles: Arc::new(RwLock::new(BTreeMap::new())),
             active_bundles: BTreeMap::new(),
             last_auth_manifest: BTreeMap::new(),
             asset_http_addr: None,
@@ -233,6 +245,81 @@ impl ClientResourceManager {
     /// Reads a State Bag entry from the client's host snapshot (useful for diagnostics & tests).
     pub fn get_state_bag(&self, target: BagTarget, key: &str) -> Option<BagValue> {
         self.host.get_state_bag(target, key)
+    }
+
+    /// Returns a read-only reference to the client's [`NuiManager`].
+    pub fn nui(&self) -> &NuiManager {
+        &self.nui
+    }
+
+    /// Returns a mutable reference to the client's [`NuiManager`].
+    pub fn nui_mut(&mut self) -> &mut NuiManager {
+        &mut self.nui
+    }
+
+    /// Attaches the live WebView2 NUI compositor to `parent_hwnd` with isolated profile directory
+    /// `<data-mp>\nui-cache\` (never touching Singleplayer `data\`). Automatically degrades to
+    /// `HeadlessFallback` if WebView2 runtime is absent.
+    pub fn attach_nui_hwnd(&mut self, parent_hwnd: usize, nui_cache_dir: PathBuf) -> bool {
+        if parent_hwnd == 0 || self.nui_attached_hwnd == parent_hwnd {
+            return self.nui_attached_hwnd != 0;
+        }
+        self.nui_attached_hwnd = parent_hwnd;
+        let bundles_arc = Arc::clone(&self.shared_bundles);
+        let resolver: AssetResolver = Arc::new(move |url: &str| {
+            let guard = bundles_arc
+                .read()
+                .map_err(|_| NuiError::AssetNotFound(url.to_owned()))?;
+            VirtualHostMapper::resolve_bundle_map(&guard, url)
+        });
+        let attached = self
+            .nui
+            .try_attach_live_webview2(parent_hwnd, nui_cache_dir, resolver);
+        crate::diag_log::log(
+            "nui_attach",
+            &format!("hwnd=0x{parent_hwnd:x} live={attached} mode={:?}", self.nui.backend_mode()),
+        );
+        attached
+    }
+
+    /// Forwards `WM_SIZE` / `WM_MOVE` dimensions to [`NuiManager::resize`].
+    pub fn resize_nui(&mut self, width: u32, height: u32) {
+        self.nui.resize(width, height);
+    }
+
+    /// Executes the unblockable `Shift+Esc` emergency escape hatch releasing NUI focus & cursor.
+    pub fn emergency_release_nui_focus(&mut self) {
+        if let Some(owner) = self.host.nui_focus_owner() {
+            let _ = self.host.release_nui_focus(&owner);
+        }
+        self.nui.emergency_release_focus();
+    }
+
+    /// Unloads a single client resource cleanly: fires `onClientResourceStop`, disposes all
+    /// `ResourceOwnershipRegistry` handles, unmounts VFS, and unregisters its NUI frame/focus lease.
+    pub fn unload_resource(&mut self, name: &str) {
+        let _ = self.runtime.dispatch_event(
+            &ScriptEvent {
+                name: "onClientResourceStop".to_owned(),
+                source: None,
+                args: vec![ScriptValue::Str(name.to_owned())],
+            },
+            &self.host,
+        );
+        if self
+            .runtime
+            .unload_resource_with_host(name, &self.host)
+            .is_err()
+        {
+            let _ = self.host.dispose_resource(name);
+        }
+        let _ = self.nui.unregister_resource(name);
+        self.vfs.unmount_resource(name);
+        self.active_bundles.remove(name);
+        if let Ok(mut guard) = self.shared_bundles.write() {
+            guard.remove(name);
+        }
+        let _ = self.drain_flush();
     }
 
     pub fn start_connect_sync(
@@ -328,24 +415,13 @@ impl ClientResourceManager {
             .fail_pending_callbacks("disconnected", &self.host);
         let names: Vec<String> = self.active_bundles.keys().cloned().collect();
         for name in names {
-            let _ = self.runtime.dispatch_event(
-                &ScriptEvent {
-                    name: "onClientResourceStop".to_owned(),
-                    source: None,
-                    args: vec![ScriptValue::Str(name.clone())],
-                },
-                &self.host,
-            );
-            if self
-                .runtime
-                .unload_resource_with_host(&name, &self.host)
-                .is_err()
-            {
-                let _ = self.host.dispose_resource(&name);
-            }
-            self.vfs.unmount_resource(&name);
+            self.unload_resource(&name);
         }
+        self.nui.emergency_release_focus();
         self.active_bundles.clear();
+        if let Ok(mut guard) = self.shared_bundles.write() {
+            guard.clear();
+        }
         self.last_auth_manifest.clear();
         self.last_lua_tick = None;
     }
@@ -409,8 +485,31 @@ impl ClientResourceManager {
         self.last_lua_tick = Some(now);
 
         self.sync_host_snapshot(players, state_bags, shop_zones, local_native);
+
+        // Drain up to MAX_NUI_CALLBACKS_PER_TICK (8) inbound JS->Lua NUI callbacks per 20 Hz tick,
+        // each executed inside the 480 us client Lua watchdog budget so excess traffic backpressures cleanly.
+        let inbound_nui = self.nui.drain_inbound_callbacks(MAX_NUI_CALLBACKS_PER_TICK);
+        let nui_callbacks_processed = inbound_nui.len();
+        for req in inbound_nui {
+            let res_filter = (!req.resource.is_empty()).then_some(req.resource.as_str());
+            let (ok, reply_json) = match self.runtime.dispatch_nui_callback(
+                res_filter,
+                &req.callback,
+                &req.payload_json,
+                &self.host,
+            ) {
+                Ok((ok, json)) => (ok, json),
+                Err(_) => (false, r#"{"ok":false,"error":"dispatch_failed"}"#.to_owned()),
+            };
+            let _ = self
+                .nui
+                .reply_to_callback(&req.resource, req.req_id, ok, &reply_json);
+        }
+
         let _ = self.runtime.tick(dt_ms, &self.host);
-        self.drain_flush()
+        let mut flush = self.drain_flush();
+        flush.nui_callbacks_processed = nui_callbacks_processed;
+        flush
     }
 
     pub fn dispatch_server_net_event(
@@ -533,22 +632,7 @@ impl ClientResourceManager {
     pub fn load_verified_bundle(&mut self, mut bundle: ResourceBundle) -> Result<(), String> {
         let name = bundle.name().to_owned();
         if self.active_bundles.contains_key(&name) {
-            let _ = self.runtime.dispatch_event(
-                &ScriptEvent {
-                    name: "onClientResourceStop".to_owned(),
-                    source: None,
-                    args: vec![ScriptValue::Str(name.clone())],
-                },
-                &self.host,
-            );
-            if self
-                .runtime
-                .unload_resource_with_host(&name, &self.host)
-                .is_err()
-            {
-                let _ = self.host.dispose_resource(&name);
-            }
-            self.vfs.unmount_resource(&name);
+            self.unload_resource(&name);
         }
 
         // Resolve any manifest `[imports]` that were not already embedded in `bundle.resolved_imports`
@@ -647,7 +731,30 @@ impl ClientResourceManager {
                 self.pending_help_text = Some(h);
             }
         }
-        self.active_bundles.insert(name, bundle);
+        let nui_allowed =
+            bundle.manifest.resource.api_version < 2 || bundle.manifest.capabilities.nui;
+        let nui_mount_spec = if nui_allowed {
+            bundle.manifest.nui.page.as_ref().map(|page| {
+                (
+                    format!("{VIRTUAL_HOST_PREFIX}{name}/{page}"),
+                    bundle.manifest.nui.layer,
+                )
+            })
+        } else {
+            None
+        };
+
+        if let Ok(mut guard) = self.shared_bundles.write() {
+            guard.insert(name.clone(), bundle.clone());
+        }
+        self.active_bundles.insert(name.clone(), bundle);
+
+        if let Some((url, layer)) = nui_mount_spec {
+            let _ = self
+                .host
+                .register_owned_handle(&name, OwnedKind::NuiFrame(name.clone()));
+            let _ = self.nui.mount_frame(&name, &url, layer);
+        }
         Ok(())
     }
 
@@ -756,6 +863,26 @@ impl ClientResourceManager {
         }
         flush.state_bag_writes = self.host.drain_dirty_state_bags();
         flush.logs.extend(self.host.drain_logs());
+
+        // Forward Lua NUI outbound messages, focus lease updates, and keep-input flags to NuiManager.
+        for msg in self.host.drain_nui_messages() {
+            let _ = self
+                .nui
+                .send_nui_message_to(&msg.resource, &msg.payload_json);
+        }
+        let mut focus_changed = false;
+        for upd in self.host.drain_nui_focus_updates() {
+            self.nui
+                .set_nui_focus_for(&upd.resource, upd.has_focus, upd.has_cursor);
+            focus_changed = true;
+        }
+        for ki in self.host.drain_nui_keep_input_updates() {
+            self.nui.set_nui_focus_keep_input(ki.keep_input);
+            focus_changed = true;
+        }
+        if focus_changed {
+            flush.nui_focus = Some(self.nui.focus());
+        }
         flush
     }
 }

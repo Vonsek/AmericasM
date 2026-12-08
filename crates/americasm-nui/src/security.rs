@@ -11,13 +11,32 @@ pub const VIRTUAL_HOST_ORIGIN: &str = "https://americasm-nui.local";
 /// Prefix required for every NUI resource URL.
 pub const VIRTUAL_HOST_PREFIX: &str = "https://americasm-nui.local/";
 
+/// Embedded read-only multi-frame host shell URL.
+pub const VIRTUAL_HOST_SHELL_URL: &str = "https://americasm-nui.local/__host__.html";
+
+/// Embedded read-only multi-frame host shell stylesheet URL.
+pub const VIRTUAL_HOST_SHELL_CSS_URL: &str = "https://americasm-nui.local/__host__.css";
+
+/// Embedded read-only multi-frame host shell controller script URL.
+pub const VIRTUAL_HOST_SHELL_JS_URL: &str = "https://americasm-nui.local/__host__.js";
+
 /// Maximum NUI bridge JSON message payload size (64 KiB).
 pub const MAX_NUI_MESSAGE_BYTES: usize = 64 * 1024;
 
-/// Strict Content-Security-Policy injected on every virtual-host NUI response.
+/// Strict Content-Security-Policy for the top-level embedded host shell (`__host__.html`).
 ///
-/// Zero external network access, zero `unsafe-inline`, zero `unsafe-eval`, zero framing!
-pub const STRICT_NUI_CSP: &str = "default-src 'none'; script-src https://americasm-nui.local; style-src https://americasm-nui.local; img-src https://americasm-nui.local data:; font-src https://americasm-nui.local; connect-src https://americasm-nui.local; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; object-src 'none';";
+/// Permits framing ONLY exact `https://americasm-nui.local` child resource iframes while
+/// forbidding the host shell itself from ever being framed (`frame-ancestors 'none'`).
+pub const STRICT_NUI_HOST_CSP: &str = "default-src 'none'; script-src https://americasm-nui.local; style-src https://americasm-nui.local; frame-src https://americasm-nui.local; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; object-src 'none';";
+
+/// Strict Content-Security-Policy injected on every sandboxed resource child-frame NUI response.
+///
+/// Zero external network access, zero `unsafe-inline`, zero `unsafe-eval`, and frameable ONLY by
+/// the local `https://americasm-nui.local` host shell (`frame-ancestors https://americasm-nui.local`).
+pub const STRICT_NUI_FRAME_CSP: &str = "default-src 'none'; script-src https://americasm-nui.local; style-src https://americasm-nui.local; img-src https://americasm-nui.local data:; font-src https://americasm-nui.local; connect-src https://americasm-nui.local; base-uri 'none'; form-action 'none'; frame-ancestors https://americasm-nui.local; object-src 'none';";
+
+/// Backward-compatible alias for [`STRICT_NUI_FRAME_CSP`].
+pub const STRICT_NUI_CSP: &str = STRICT_NUI_FRAME_CSP;
 
 /// Hardened sandbox Content-Security-Policy injected on `.svg` NUI responses (forbids all scripts/styles).
 pub const STRICT_SVG_NUI_CSP: &str = "default-src 'none'; sandbox; script-src 'none'; style-src 'none'; object-src 'none'; frame-ancestors 'none';";
@@ -335,9 +354,10 @@ fn contains_protocol_relative_url(lower: &str) -> bool {
     false
 }
 
-/// Audits an HTML/SVG/CSS/JS NUI bundle asset to confirm it obeys [`STRICT_NUI_CSP`] (zero inline
-/// `<script>` blocks, zero inline `on*=` handlers, zero `srcdoc=`, zero `eval(`/`new Function`/
-/// string-arg timers, zero external `http(s)://`/`ws(s)://`/protocol-relative `//` URLs).
+/// Audits an HTML/SVG/CSS/JS NUI bundle asset to confirm it obeys [`STRICT_NUI_FRAME_CSP`]
+/// and Design #2 Flat Industrial policy (zero CSS `gradient(`, zero inline `<script>` blocks,
+/// zero inline `on*=` handlers, zero `srcdoc=`, zero `eval(`/`new Function`/string-arg timers,
+/// zero external `http(s)://`/`ws(s)://`/protocol-relative `//` URLs).
 pub fn audit_nui_asset_csp(rel_path: &str, content: &str) -> Result<(), NuiError> {
     let lower = content.to_ascii_lowercase();
     if contains_dynamic_code_eval(&lower) {
@@ -369,10 +389,20 @@ pub fn audit_nui_asset_csp(rel_path: &str, content: &str) -> Result<(), NuiError
     }
 
     let path_lower = rel_path.to_ascii_lowercase();
+    let is_css = path_lower.ends_with(".css");
     let is_svg = path_lower.ends_with(".svg");
     let is_html = path_lower.ends_with(".html")
         || path_lower.ends_with(".htm")
         || path_lower.ends_with(".xhtml");
+
+    // Design #2 Flat Industrial rule: fail closed on any CSS gradient() function.
+    if (is_css || is_html) && contains_css_gradient(&lower) {
+        return Err(NuiError::CspViolation {
+            file: rel_path.to_owned(),
+            reason: "CSS gradient(...) is forbidden by Design #2 Flat Industrial policy".to_owned(),
+        });
+    }
+
     if is_html || is_svg {
         if contains_inline_event_handler(&lower) {
             return Err(NuiError::CspViolation {
@@ -434,6 +464,25 @@ pub fn audit_nui_asset_csp(rel_path: &str, content: &str) -> Result<(), NuiError
         }
     }
     Ok(())
+}
+
+/// Detects any CSS `gradient(` function (e.g. `linear-gradient(`, `radial-gradient(`,
+/// `conic-gradient(`, `repeating-linear-gradient(`, or `gradient (` with whitespace).
+pub fn contains_css_gradient(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = lower[start..].find("gradient") {
+        let idx = start + rel;
+        let mut j = idx + "gradient".len();
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if j < bytes.len() && bytes[j] == b'(' {
+            return true;
+        }
+        start = idx + "gradient".len();
+    }
+    false
 }
 
 /// Maps file extension to safe static MIME type for the virtual host.

@@ -14,6 +14,8 @@ use crate::overlay_ui::{OverlayCommand, OverlayScreen, StandaloneOverlayUi};
 pub const MAX_CLIPBOARD_PASTE_LEN: usize = 256;
 
 /// Win32 message & virtual-key constants shared between live `WndProc` and unit tests.
+pub const WM_MOVE: u32 = 0x0003;
+pub const WM_SIZE: u32 = 0x0005;
 pub const WM_KEYDOWN: u32 = 0x0100;
 pub const WM_KEYUP: u32 = 0x0101;
 pub const WM_CHAR: u32 = 0x0102;
@@ -27,6 +29,7 @@ pub const WM_MOUSEWHEEL: u32 = 0x020A;
 
 pub const VK_BACK: u32 = 0x08;
 pub const VK_RETURN: u32 = 0x0D;
+pub const VK_SHIFT: u32 = 0x10;
 pub const VK_CONTROL: u32 = 0x11;
 pub const VK_ESCAPE: u32 = 0x1B;
 pub const VK_UP: u32 = 0x26;
@@ -37,6 +40,16 @@ pub const VK_T: u32 = 0x54;
 pub const VK_V: u32 = 0x56;
 pub const VK_Z: u32 = 0x5A;
 pub const VK_F8: u32 = 0x77;
+pub const VK_LSHIFT: u32 = 0xA0;
+pub const VK_RSHIFT: u32 = 0xA1;
+
+/// Live WebView2 NUI focus gate consulted by [`process_window_message_with_nui`].
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct NuiInputGate {
+    pub has_focus: bool,
+    pub has_cursor: bool,
+    pub keep_input: bool,
+}
 
 /// Sanitizes pasted clipboard text by stripping ASCII/Unicode control characters (including CR/LF)
 /// and bounding length to `max_len` characters.
@@ -54,6 +67,7 @@ pub fn sanitize_clipboard_text(raw: &str, max_len: usize) -> String {
 #[derive(Default)]
 pub struct InputTracker {
     pub ctrl_held: bool,
+    pub shift_held: bool,
 }
 
 /// Result of dispatching a Win32 window message into the standalone overlay UI.
@@ -147,6 +161,39 @@ pub fn process_window_message_scaled<F>(
 where
     F: FnOnce() -> Option<String>,
 {
+    process_window_message_with_nui(
+        ui,
+        tracker,
+        NuiInputGate::default(),
+        msg,
+        wparam,
+        lparam,
+        client_size,
+        canvas_size,
+        now,
+        clipboard_reader,
+    )
+}
+
+/// Dispatches a Win32 window message with WebView2 NUI focus gating, `WM_SIZE`/`WM_MOVE`
+/// forwarding, and unblockable `F8` (console) + `Shift+Esc` (emergency NUI focus release)
+/// escape hatches enforced BEFORE WebView2 focus gating.
+#[allow(clippy::too_many_arguments)]
+pub fn process_window_message_with_nui<F>(
+    ui: &mut StandaloneOverlayUi,
+    tracker: &mut InputTracker,
+    nui: NuiInputGate,
+    msg: u32,
+    wparam: usize,
+    lparam: isize,
+    client_size: Option<(i32, i32)>,
+    canvas_size: (u32, u32),
+    now: Instant,
+    clipboard_reader: F,
+) -> InputDispatchResult
+where
+    F: FnOnce() -> Option<String>,
+{
     let map_mouse = |lp: isize| -> (i32, i32) {
         let (raw_x, raw_y) = unpack_mouse_lparam(lp);
         if let Some((cw, ch)) = client_size {
@@ -158,18 +205,47 @@ where
         }
     };
     let capturing = ui.captures_input();
+    let nui_mouse_blocks_game = !capturing && nui.has_focus && nui.has_cursor && !nui.keep_input;
+    let nui_key_blocks_game = !capturing && nui.has_focus && !nui.keep_input;
     match msg {
+        WM_SIZE => {
+            let lw = (lparam & 0xFFFF) as u32;
+            let lh = ((lparam >> 16) & 0xFFFF) as u32;
+            let (width, height) = if lw > 0 && lh > 0 {
+                (lw, lh)
+            } else if let Some((cw, ch)) = client_size {
+                (cw.max(0) as u32, ch.max(0) as u32)
+            } else {
+                (0, 0)
+            };
+            InputDispatchResult {
+                consumed: false,
+                command: Some(OverlayCommand::NuiWindowResized { width, height }),
+            }
+        }
+        WM_MOVE => {
+            let (width, height) = client_size
+                .map(|(cw, ch)| (cw.max(0) as u32, ch.max(0) as u32))
+                .unwrap_or((0, 0));
+            InputDispatchResult {
+                consumed: false,
+                command: Some(OverlayCommand::NuiWindowResized { width, height }),
+            }
+        }
         WM_MOUSEMOVE => {
             let (x, y) = map_mouse(lparam);
             ui.on_mouse_move(x, y);
             InputDispatchResult {
-                consumed: capturing,
+                consumed: capturing || nui_mouse_blocks_game,
                 command: None,
             }
         }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             if !capturing {
-                return InputDispatchResult::default();
+                return InputDispatchResult {
+                    consumed: nui_mouse_blocks_game,
+                    command: None,
+                };
             }
             let (x, y) = map_mouse(lparam);
             let command = ui.on_left_click(x, y, now);
@@ -179,12 +255,15 @@ where
             }
         }
         WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP => InputDispatchResult {
-            consumed: capturing,
+            consumed: capturing || nui_mouse_blocks_game,
             command: None,
         },
         WM_MOUSEWHEEL => {
             if !capturing {
-                return InputDispatchResult::default();
+                return InputDispatchResult {
+                    consumed: nui_mouse_blocks_game,
+                    command: None,
+                };
             }
             ui.on_mouse_wheel(unpack_wheel_delta(wparam));
             InputDispatchResult {
@@ -194,6 +273,14 @@ where
         }
         WM_KEYDOWN => {
             let vk = (wparam & 0xFFFF) as u32;
+            if matches!(vk, VK_SHIFT | VK_LSHIFT | VK_RSHIFT) {
+                tracker.shift_held = true;
+                return InputDispatchResult {
+                    consumed: capturing || nui_key_blocks_game,
+                    command: None,
+                };
+            }
+            // UNBLOCKABLE ESCAPE HATCH #1: F8 console ALWAYS fires before WebView2 focus gating!
             if vk == VK_F8 {
                 ui.toggle_console();
                 return InputDispatchResult {
@@ -201,10 +288,17 @@ where
                     command: None,
                 };
             }
+            // UNBLOCKABLE ESCAPE HATCH #2: Shift+Esc ALWAYS releases NUI focus before WebView2 gating!
+            if tracker.shift_held && vk == VK_ESCAPE {
+                return InputDispatchResult {
+                    consumed: true,
+                    command: Some(OverlayCommand::EmergencyReleaseNuiFocus),
+                };
+            }
             if vk == VK_CONTROL {
                 tracker.ctrl_held = true;
                 return InputDispatchResult {
-                    consumed: capturing,
+                    consumed: capturing || nui_key_blocks_game,
                     command: None,
                 };
             }
@@ -267,7 +361,14 @@ where
                 };
             }
 
-            // In-world hotkeys (Browser/Loading/Chat closed).
+            if nui.has_focus {
+                return InputDispatchResult {
+                    consumed: !nui.keep_input,
+                    command: None,
+                };
+            }
+
+            // In-world hotkeys (Browser/Loading/Chat/NUI focus closed).
             if ui.screen == OverlayScreen::InWorld {
                 if vk == VK_T {
                     ui.chat_open = true;
@@ -296,10 +397,13 @@ where
         }
         WM_KEYUP => {
             let vk = (wparam & 0xFFFF) as u32;
+            if matches!(vk, VK_SHIFT | VK_LSHIFT | VK_RSHIFT) {
+                tracker.shift_held = false;
+            }
             if vk == VK_CONTROL {
                 tracker.ctrl_held = false;
             }
-            if ui.screen == OverlayScreen::InWorld && !capturing {
+            if ui.screen == OverlayScreen::InWorld && !capturing && !nui.has_focus {
                 if vk == VK_Z {
                     ui.scoreboard_open = false;
                 }
@@ -311,13 +415,16 @@ where
                 }
             }
             InputDispatchResult {
-                consumed: capturing,
+                consumed: capturing || nui_key_blocks_game,
                 command: None,
             }
         }
         WM_CHAR => {
             if !capturing {
-                return InputDispatchResult::default();
+                return InputDispatchResult {
+                    consumed: nui_key_blocks_game,
+                    command: None,
+                };
             }
             if !tracker.ctrl_held
                 && let Some(ch) = char::from_u32(wparam as u32)

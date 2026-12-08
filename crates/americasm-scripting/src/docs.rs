@@ -1021,4 +1021,70 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         returns: "boolean",
         example: "RemoveStateBagChangeHandler(cookie)",
     },
+    ApiDocEntry {
+        name: "SendNUIMessage",
+        category: "NUI",
+        side: "client",
+        summary: "Sends a bounded JSON message (table or JSON object string, <= 64 KiB) to this resource's mounted WebView2 NUI iframe (requires `capabilities.nui = true` for `api_version >= 2`).",
+        params: &[ApiParamDoc {
+            name: "message",
+            lua_type: "table|string",
+            description: "Lua table serialized to JSON or pre-encoded JSON object/array string.",
+        }],
+        returns: "boolean",
+        example: "SendNUIMessage({ type = 'hud:update', speed = 64 })",
+    },
+    ApiDocEntry {
+        name: "SetNuiFocus",
+        category: "NUI",
+        side: "client",
+        summary: "Acquires or releases the exclusive WebView2 NUI focus lease and OS cursor visibility (auto-released if the resource stops, restarts, or quarantines; unblockable Shift+Esc always releases).",
+        params: &[
+            ApiParamDoc {
+                name: "hasFocus",
+                lua_type: "boolean",
+                description: "True to route keyboard input to NUI.",
+            },
+            ApiParamDoc {
+                name: "hasCursor",
+                lua_type: "boolean",
+                description: "True to display the cursor and route mouse clicks to NUI.",
+            },
+        ],
+        returns: "nil",
+        example: "SetNuiFocus(true, true)",
+    },
+    ApiDocEntry {
+        name: "SetNuiFocusKeepInput",
+        category: "NUI",
+        side: "client",
+        summary: "Allows game controls to remain active while an NUI panel holds focus.",
+        params: &[ApiParamDoc {
+            name: "keepInput",
+            lua_type: "boolean",
+            description: "True to pass game controls through while NUI is focused.",
+        }],
+        returns: "nil",
+        example: "SetNuiFocusKeepInput(true)",
+    },
+    ApiDocEntry {
+        name: "RegisterNUICallback",
+        category: "NUI",
+        side: "client",
+        summary: "Registers a client Lua handler invoked when this resource's sandboxed NUI page posts a callback (drained <= 8/tick inside the 480 us watchdog budget; auto-disposed on stop/restart).",
+        params: &[
+            ApiParamDoc {
+                name: "name",
+                lua_type: "string",
+                description: "Callback identifier (`[a-zA-Z0-9_:-]`, 1..=64 bytes).",
+            },
+            ApiParamDoc {
+                name: "handler",
+                lua_type: "fun(data: table, cb: fun(reply: any))",
+                description: "Lua handler receiving parsed JSON payload and reply callback `cb(table)`.",
+            },
+        ],
+        returns: "boolean",
+        example: "RegisterNUICallback('ui:close', function(data, cb) SetNuiFocus(false, false); cb({ ok = true }) end)",
+    },
 ];

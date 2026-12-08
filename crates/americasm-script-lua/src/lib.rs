@@ -61,6 +61,9 @@ pub const MAX_EXPORT_CALL_DEPTH: usize = 8;
 /// Hard cap on `RegisterServerCallback` endpoints per server resource VM.
 pub const MAX_SERVER_CALLBACKS_PER_VM: usize = 64;
 
+/// Hard cap on `RegisterNUICallback` endpoints per client resource VM.
+pub const MAX_NUI_CALLBACKS_PER_VM: usize = 64;
+
 /// Hard cap on pending client RPC requests (callback + coroutine await) per resource VM.
 pub const MAX_PENDING_RPC_PER_VM: usize = 32;
 
@@ -242,6 +245,10 @@ struct BridgeState {
     deferral_actions: Vec<DeferralAction>,
     ace_ops: Vec<AceOp>,
     server_callback_regs: Vec<(Arc<str>, String)>,
+    nui_callback_regs: Vec<(Arc<str>, String)>,
+    nui_messages: Vec<(Arc<str>, String)>,
+    nui_focus_ops: Vec<(Arc<str>, bool, bool)>,
+    nui_keep_input_ops: Vec<(Arc<str>, bool)>,
     bag_watcher_ops: Vec<BagWatcherOp>,
     logs: Vec<(Arc<str>, String)>,
 }
@@ -284,6 +291,10 @@ impl Default for BridgeState {
             deferral_actions: Vec::new(),
             ace_ops: Vec::new(),
             server_callback_regs: Vec::new(),
+            nui_callback_regs: Vec::new(),
+            nui_messages: Vec::new(),
+            nui_focus_ops: Vec::new(),
+            nui_keep_input_ops: Vec::new(),
             bag_watcher_ops: Vec::new(),
             logs: Vec::new(),
         }
@@ -553,6 +564,10 @@ impl BridgeState {
             && self.deferral_actions.is_empty()
             && self.ace_ops.is_empty()
             && self.server_callback_regs.is_empty()
+            && self.nui_callback_regs.is_empty()
+            && self.nui_messages.is_empty()
+            && self.nui_focus_ops.is_empty()
+            && self.nui_keep_input_ops.is_empty()
             && self.bag_watcher_ops.is_empty()
             && self.outbound_events.is_empty()
         {
@@ -643,6 +658,18 @@ impl BridgeState {
         }
         for (res, cb_name) in self.server_callback_regs.drain(..) {
             let _ = host.register_server_callback(&res, &cb_name)?;
+        }
+        for (res, cb_name) in self.nui_callback_regs.drain(..) {
+            let _ = host.register_nui_callback(&res, &cb_name)?;
+        }
+        for (res, payload_json) in self.nui_messages.drain(..) {
+            host.send_nui_message(&res, &payload_json)?;
+        }
+        for (res, has_focus, has_cursor) in self.nui_focus_ops.drain(..) {
+            host.set_nui_focus(&res, has_focus, has_cursor)?;
+        }
+        for (res, keep_input) in self.nui_keep_input_ops.drain(..) {
+            host.set_nui_focus_keep_input(&res, keep_input)?;
         }
         for op in self.bag_watcher_ops.drain(..) {
             match op {
@@ -2747,6 +2774,133 @@ impl LuaScriptRuntime {
                     .call(starter)?;
                 globals.set("AwaitServerCallback", await_fn)?;
             }
+
+            // Client-only V2.1 Bidirectional WebView2 NUI Bridge:
+            // `SendNUIMessage(table|json)`, `SetNuiFocus(hasFocus, hasCursor)`,
+            // `SetNuiFocusKeepInput(keepInput)`, `RegisterNUICallback(name, handlerFn)`.
+            {
+                let res = Arc::clone(&res_arc);
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "SendNUIMessage",
+                    lua.create_function(move |_, payload: Value| {
+                        let json = match payload {
+                            Value::String(s) => {
+                                let raw = s.to_str()?.trim().to_owned();
+                                if !((raw.starts_with('{') && raw.ends_with('}'))
+                                    || (raw.starts_with('[') && raw.ends_with(']')))
+                                {
+                                    return Err(mlua::Error::RuntimeError(
+                                        "SendNUIMessage string payload must be a JSON object or array"
+                                            .to_owned(),
+                                    ));
+                                }
+                                raw
+                            }
+                            other => {
+                                let sv = lua_to_script_value(other, 0)?;
+                                match sv {
+                                    ScriptValue::Map(_) | ScriptValue::Array(_) => sv
+                                        .to_json()
+                                        .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?,
+                                    _ => {
+                                        return Err(mlua::Error::RuntimeError(
+                                            "SendNUIMessage expects a Lua table or JSON string"
+                                                .to_owned(),
+                                        ));
+                                    }
+                                }
+                            }
+                        };
+                        if json.len() > americasm_scripting::MAX_NUI_JSON_BYTES {
+                            return Err(mlua::Error::RuntimeError(format!(
+                                "SendNUIMessage payload exceeds {} bytes",
+                                americasm_scripting::MAX_NUI_JSON_BYTES
+                            )));
+                        }
+                        let mut br = bridge.lock().expect("bridge lock");
+                        br.check_capability(&res, ResourceCapability::Nui)?;
+                        if br.nui_messages.len() < MAX_PENDING_OPS {
+                            br.nui_messages.push((Arc::clone(&res), json));
+                        }
+                        Ok(true)
+                    })?,
+                )?;
+            }
+            {
+                let res = Arc::clone(&res_arc);
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "SetNuiFocus",
+                    lua.create_function(move |_, (has_focus, has_cursor): (bool, bool)| {
+                        let mut br = bridge.lock().expect("bridge lock");
+                        br.check_capability(&res, ResourceCapability::Nui)?;
+                        if br.nui_focus_ops.len() < MAX_PENDING_OPS {
+                            br.nui_focus_ops
+                                .push((Arc::clone(&res), has_focus, has_cursor));
+                        }
+                        Ok(())
+                    })?,
+                )?;
+            }
+            {
+                let res = Arc::clone(&res_arc);
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "SetNuiFocusKeepInput",
+                    lua.create_function(move |_, keep_input: bool| {
+                        let mut br = bridge.lock().expect("bridge lock");
+                        br.check_capability(&res, ResourceCapability::Nui)?;
+                        if br.nui_keep_input_ops.len() < MAX_PENDING_OPS {
+                            br.nui_keep_input_ops.push((Arc::clone(&res), keep_input));
+                        }
+                        Ok(())
+                    })?,
+                )?;
+            }
+            {
+                let res = Arc::clone(&res_arc);
+                let bridge = self.bridge.clone();
+                let regs = local_handlers.clone();
+                globals.set(
+                    "RegisterNUICallback",
+                    lua.create_function(move |lua, (name, handler): (String, Function)| {
+                        let trimmed = name.trim();
+                        if trimmed.is_empty()
+                            || trimmed.len() > 64
+                            || !trimmed.bytes().all(|b| {
+                                b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':')
+                            })
+                        {
+                            return Err(mlua::Error::RuntimeError(format!(
+                                "invalid NUI callback name '{name}'"
+                            )));
+                        }
+                        {
+                            let br = bridge.lock().expect("bridge lock");
+                            br.check_capability(&res, ResourceCapability::Nui)?;
+                        }
+                        let mut r = regs.lock().expect("local reg lock");
+                        if !r.nui_callbacks.contains_key(trimmed)
+                            && r.nui_callbacks.len() >= MAX_NUI_CALLBACKS_PER_VM
+                        {
+                            return Err(mlua::Error::RuntimeError(format!(
+                                "maximum NUI callbacks per resource ({MAX_NUI_CALLBACKS_PER_VM}) exceeded"
+                            )));
+                        }
+                        let key = lua.create_registry_value(handler)?;
+                        if let Some(old_key) = r.nui_callbacks.insert(trimmed.to_owned(), key) {
+                            let _ = lua.remove_registry_value(old_key);
+                        }
+                        let mut br = bridge.lock().expect("bridge lock");
+                        if br.nui_callback_regs.len() < MAX_PENDING_OPS {
+                            br.nui_callback_regs
+                                .push((Arc::clone(&res), trimmed.to_owned()));
+                        }
+                        Ok(true)
+                    })?,
+                )?;
+            }
         }
 
         // 11c. Cancellable event hooks (`CancelEvent`, `WasEventCanceled`).
@@ -2923,6 +3077,7 @@ struct LocalReg {
     command_handlers: HashMap<String, (RegistryKey, bool)>,
     exports: HashMap<String, RegistryKey>,
     server_callbacks: HashMap<String, RegistryKey>,
+    nui_callbacks: HashMap<String, RegistryKey>,
     pending_rpc_callbacks: HashMap<u32, PendingRpcCallback>,
     pending_rpc_threads: HashMap<u32, PendingRpcThread>,
     bag_watchers: Vec<StateBagWatcher>,
@@ -3037,6 +3192,138 @@ impl LuaScriptRuntime {
                     (false, ScriptValue::Str("server callback watchdog timeout".to_owned()))
                 }
                 Err(e) => (false, ScriptValue::Str(e.to_string())),
+            }
+        };
+
+        if let Some(q) = to_quarantine {
+            self.quarantine_resource_with_host(&q, Some(host));
+        }
+        self.bridge
+            .lock()
+            .expect("bridge lock")
+            .flush_to_host(host)?;
+        Ok(outcome)
+    }
+
+    /// Invokes a client-side `RegisterNUICallback(name, handler)` endpoint under the owning VM's
+    /// strict 480 us CPU watchdog and returns `(ok, reply_json)`.
+    ///
+    /// Supports both FiveM-style `handler(data, cb)` (`cb(replyTable)`) and direct `return replyTable`.
+    pub fn dispatch_nui_callback(
+        &mut self,
+        resource: Option<&str>,
+        name: &str,
+        payload_json: &str,
+        host: &dyn ScriptHostApi,
+    ) -> Result<(bool, String), ScriptError> {
+        let payload_val = ScriptValue::from_json(payload_json)?;
+        self.bridge
+            .lock()
+            .expect("bridge lock")
+            .sync_from_host(host);
+        self.collect_vms_into_scratch();
+
+        let mut target_vm: Option<Arc<Mutex<ResourceVm>>> = None;
+        for idx in 0..self.scratch_vms.len() {
+            let vm_arc = self.scratch_vms[idx].clone();
+            let matches = {
+                let vm = vm_arc.lock().expect("vm lock");
+                let res_ok = resource.is_none_or(|r| r.is_empty() || vm.name == r);
+                if !res_ok {
+                    false
+                } else {
+                    let reg = vm.regs.lock().expect("local reg lock");
+                    reg.nui_callbacks.contains_key(name)
+                }
+            };
+            if matches {
+                target_vm = Some(vm_arc);
+                break;
+            }
+        }
+        self.scratch_vms.clear();
+
+        let Some(vm_arc) = target_vm else {
+            return Ok((false, r#"{"ok":false,"error":"unknown_nui_callback"}"#.to_owned()));
+        };
+
+        let mut to_quarantine: Option<String> = None;
+        let outcome: (bool, String) = {
+            let mut vm = vm_arc.lock().expect("vm lock");
+            let func_opt: Option<Function> = {
+                let reg = vm.regs.lock().expect("local reg lock");
+                reg.nui_callbacks
+                    .get(name)
+                    .and_then(|k| vm.lua.registry_value::<Function>(k).ok())
+            };
+            let Some(func) = func_opt else {
+                return Ok((false, r#"{"ok":false,"error":"unknown_nui_callback"}"#.to_owned()));
+            };
+
+            let data_lua = match script_to_lua_value(&vm.lua, &payload_val) {
+                Ok(v) => v,
+                Err(_) => return Ok((false, r#"{"ok":false,"error":"invalid_payload"}"#.to_owned())),
+            };
+
+            let reply_slot: Arc<Mutex<Option<ScriptValue>>> = Arc::new(Mutex::new(None));
+            let reply_slot_cb = Arc::clone(&reply_slot);
+            let cb_fn = match vm.lua.create_function(move |_, reply: Option<Value>| {
+                let sv = match reply {
+                    Some(v) => lua_to_script_value(v, 0)?,
+                    None => ScriptValue::Null,
+                };
+                *reply_slot_cb.lock().expect("nui reply lock") = Some(sv);
+                Ok(())
+            }) {
+                Ok(f) => f,
+                Err(_) => return Ok((false, r#"{"ok":false,"error":"callback_setup_failed"}"#.to_owned())),
+            };
+
+            let res = {
+                let _guard = vm.watchdog.arm(None);
+                func.call::<Value>((data_lua, cb_fn))
+            };
+            let elapsed = vm.watchdog.last_elapsed_us();
+            let warned = vm.watchdog.warned();
+            let tripped = vm.watchdog.tripped();
+            vm.record_sample(elapsed, warned, tripped);
+
+            match res {
+                Ok(ret_val) => {
+                    let captured = reply_slot.lock().expect("nui reply lock").take();
+                    let final_sv = if let Some(sv) = captured {
+                        sv
+                    } else if !matches!(ret_val, Value::Nil) {
+                        lua_to_script_value(ret_val, 0).unwrap_or(ScriptValue::Null)
+                    } else {
+                        ScriptValue::Map(BTreeMap::new())
+                    };
+                    let json = match final_sv {
+                        ScriptValue::Map(_) | ScriptValue::Array(_) => final_sv
+                            .to_json()
+                            .unwrap_or_else(|_| "{}".to_owned()),
+                        ScriptValue::Null => "{}".to_owned(),
+                        other => {
+                            let mut map = BTreeMap::new();
+                            map.insert("result".to_owned(), other);
+                            ScriptValue::Map(map)
+                                .to_json()
+                                .unwrap_or_else(|_| "{}".to_owned())
+                        }
+                    };
+                    (true, json)
+                }
+                Err(_) if tripped => {
+                    to_quarantine = Some(vm.name.clone());
+                    (
+                        false,
+                        r#"{"ok":false,"error":"nui_callback_watchdog_timeout"}"#.to_owned(),
+                    )
+                }
+                Err(_) => (
+                    false,
+                    r#"{"ok":false,"error":"nui_callback_runtime_error"}"#.to_owned(),
+                ),
             }
         };
 

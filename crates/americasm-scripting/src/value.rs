@@ -82,6 +82,38 @@ impl ScriptValue {
             }
         }
     }
+    /// Serializes this [`ScriptValue`] into bounded UTF-8 JSON (`<= MAX_EVENT_PAYLOAD_BYTES`,
+    /// depth `<= MAX_VALUE_DEPTH`).
+    pub fn to_json(&self) -> Result<String, ScriptError> {
+        let mut out = String::with_capacity(64);
+        write_json_value(self, 0, &mut out)?;
+        Ok(out)
+    }
+
+    /// Parses bounded UTF-8 JSON (`<= MAX_EVENT_PAYLOAD_BYTES`, depth `<= MAX_VALUE_DEPTH`)
+    /// into a [`ScriptValue`].
+    pub fn from_json(json: &str) -> Result<Self, ScriptError> {
+        if json.len() > MAX_EVENT_PAYLOAD_BYTES {
+            return Err(ScriptError::PayloadTooLarge {
+                got: json.len(),
+                max: MAX_EVENT_PAYLOAD_BYTES,
+            });
+        }
+        if json.contains('\0') {
+            return Err(ScriptError::InvalidPayload(
+                "NUL byte in JSON payload".to_owned(),
+            ));
+        }
+        let mut parser = JsonParser::new(json);
+        let val = parser.parse_value(0)?;
+        parser.skip_ws();
+        if !parser.is_eof() {
+            return Err(ScriptError::InvalidPayload(
+                "trailing characters after JSON value".to_owned(),
+            ));
+        }
+        Ok(val)
+    }
 }
 
 const TAG_NULL: u8 = 0;
@@ -432,5 +464,349 @@ fn read_value(buf: &[u8], cursor: &mut usize, depth: usize) -> Result<ScriptValu
         other => Err(ScriptError::InvalidPayload(format!(
             "unknown ScriptValue tag {other}"
         ))),
+    }
+}
+
+fn push_json_checked(out: &mut String, s: &str) -> Result<(), ScriptError> {
+    if out.len().saturating_add(s.len()) > MAX_EVENT_PAYLOAD_BYTES {
+        return Err(ScriptError::PayloadTooLarge {
+            got: out.len().saturating_add(s.len()),
+            max: MAX_EVENT_PAYLOAD_BYTES,
+        });
+    }
+    out.push_str(s);
+    Ok(())
+}
+
+fn write_json_str(s: &str, out: &mut String) -> Result<(), ScriptError> {
+    push_json_checked(out, "\"")?;
+    for ch in s.chars() {
+        match ch {
+            '"' => push_json_checked(out, "\\\"")?,
+            '\\' => push_json_checked(out, "\\\\")?,
+            '\u{08}' => push_json_checked(out, "\\b")?,
+            '\u{0C}' => push_json_checked(out, "\\f")?,
+            '\n' => push_json_checked(out, "\\n")?,
+            '\r' => push_json_checked(out, "\\r")?,
+            '\t' => push_json_checked(out, "\\t")?,
+            c if (c as u32) < 0x20 => {
+                let esc = format!("\\u{:04x}", c as u32);
+                push_json_checked(out, &esc)?;
+            }
+            c => {
+                let mut buf = [0u8; 4];
+                push_json_checked(out, c.encode_utf8(&mut buf))?;
+            }
+        }
+    }
+    push_json_checked(out, "\"")
+}
+
+fn write_json_value(val: &ScriptValue, depth: usize, out: &mut String) -> Result<(), ScriptError> {
+    if depth > MAX_VALUE_DEPTH {
+        return Err(ScriptError::MaxDepthExceeded(MAX_VALUE_DEPTH));
+    }
+    match val {
+        ScriptValue::Null => push_json_checked(out, "null"),
+        ScriptValue::Bool(b) => push_json_checked(out, if *b { "true" } else { "false" }),
+        ScriptValue::Int(i) => push_json_checked(out, &i.to_string()),
+        ScriptValue::Float(f) => {
+            if !f.is_finite() {
+                return Err(ScriptError::InvalidPayload(
+                    "non-finite float in JSON ScriptValue".to_owned(),
+                ));
+            }
+            push_json_checked(out, &f.to_string())
+        }
+        ScriptValue::Str(s) => write_json_str(s, out),
+        ScriptValue::Bytes(b) => {
+            let lossy = String::from_utf8_lossy(b);
+            write_json_str(&lossy, out)
+        }
+        ScriptValue::Array(items) => {
+            push_json_checked(out, "[")?;
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    push_json_checked(out, ",")?;
+                }
+                write_json_value(item, depth + 1, out)?;
+            }
+            push_json_checked(out, "]")
+        }
+        ScriptValue::Map(map) => {
+            push_json_checked(out, "{")?;
+            for (idx, (k, v)) in map.iter().enumerate() {
+                if idx > 0 {
+                    push_json_checked(out, ",")?;
+                }
+                write_json_str(k, out)?;
+                push_json_checked(out, ":")?;
+                write_json_value(v, depth + 1, out)?;
+            }
+            push_json_checked(out, "}")
+        }
+    }
+}
+
+struct JsonParser<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn new(src: &'a str) -> Self {
+        Self {
+            src,
+            bytes: src.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn is_eof(&self) -> bool {
+        self.pos >= self.bytes.len()
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len()
+            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n')
+        {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Result<ScriptValue, ScriptError> {
+        if depth > MAX_VALUE_DEPTH {
+            return Err(ScriptError::MaxDepthExceeded(MAX_VALUE_DEPTH));
+        }
+        self.skip_ws();
+        let b = self
+            .peek()
+            .ok_or_else(|| ScriptError::InvalidPayload("unexpected end of JSON".to_owned()))?;
+        match b {
+            b'n' => self.expect_lit("null").map(|()| ScriptValue::Null),
+            b't' => self.expect_lit("true").map(|()| ScriptValue::Bool(true)),
+            b'f' => self.expect_lit("false").map(|()| ScriptValue::Bool(false)),
+            b'"' => self.parse_string().map(ScriptValue::Str),
+            b'[' => self.parse_array(depth),
+            b'{' => self.parse_object(depth),
+            b'-' | b'0'..=b'9' => self.parse_number(),
+            _ => Err(ScriptError::InvalidPayload(format!(
+                "unexpected JSON token at byte {}",
+                self.pos
+            ))),
+        }
+    }
+
+    fn expect_lit(&mut self, lit: &str) -> Result<(), ScriptError> {
+        if self.src[self.pos..].starts_with(lit) {
+            self.pos += lit.len();
+            Ok(())
+        } else {
+            Err(ScriptError::InvalidPayload(format!(
+                "expected '{lit}' at byte {}",
+                self.pos
+            )))
+        }
+    }
+
+    fn parse_string(&mut self) -> Result<String, ScriptError> {
+        if self.peek() != Some(b'"') {
+            return Err(ScriptError::InvalidPayload(
+                "expected JSON string".to_owned(),
+            ));
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'"' {
+                self.pos += 1;
+                return Ok(out);
+            }
+            if b == b'\\' {
+                self.pos += 1;
+                let esc = self.peek().ok_or_else(|| {
+                    ScriptError::InvalidPayload("unterminated JSON escape".to_owned())
+                })?;
+                self.pos += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\u{08}'),
+                    b'f' => out.push('\u{0C}'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let code = self.parse_hex4()?;
+                        let ch = char::from_u32(u32::from(code)).ok_or_else(|| {
+                            ScriptError::InvalidPayload("invalid unicode escape".to_owned())
+                        })?;
+                        out.push(ch);
+                    }
+                    _ => {
+                        return Err(ScriptError::InvalidPayload(
+                            "unsupported JSON escape".to_owned(),
+                        ));
+                    }
+                }
+            } else if b < 0x20 {
+                return Err(ScriptError::InvalidPayload(
+                    "unescaped control char in JSON string".to_owned(),
+                ));
+            } else {
+                let ch = self.src[self.pos..].chars().next().ok_or_else(|| {
+                    ScriptError::InvalidPayload("invalid UTF-8 in JSON string".to_owned())
+                })?;
+                out.push(ch);
+                self.pos += ch.len_utf8();
+            }
+        }
+        Err(ScriptError::InvalidPayload(
+            "unterminated JSON string".to_owned(),
+        ))
+    }
+
+    fn parse_hex4(&mut self) -> Result<u16, ScriptError> {
+        if self.pos + 4 > self.bytes.len() {
+            return Err(ScriptError::InvalidPayload(
+                "truncated \\uXXXX escape".to_owned(),
+            ));
+        }
+        let hex = &self.src[self.pos..self.pos + 4];
+        self.pos += 4;
+        u16::from_str_radix(hex, 16)
+            .map_err(|_| ScriptError::InvalidPayload("invalid hex in \\uXXXX".to_owned()))
+    }
+
+    fn parse_number(&mut self) -> Result<ScriptValue, ScriptError> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        let digits_start = self.pos;
+        while matches!(self.peek(), Some(b'0'..=b'9')) {
+            self.pos += 1;
+        }
+        if self.pos == digits_start {
+            return Err(ScriptError::InvalidPayload(
+                "invalid JSON number".to_owned(),
+            ));
+        }
+        let mut is_float = false;
+        if self.peek() == Some(b'.') {
+            is_float = true;
+            self.pos += 1;
+            let frac_start = self.pos;
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+            if self.pos == frac_start {
+                return Err(ScriptError::InvalidPayload(
+                    "invalid JSON decimal".to_owned(),
+                ));
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            is_float = true;
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            let exp_start = self.pos;
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+            if self.pos == exp_start {
+                return Err(ScriptError::InvalidPayload(
+                    "invalid JSON exponent".to_owned(),
+                ));
+            }
+        }
+        let raw = &self.src[start..self.pos];
+        if !is_float && let Ok(i) = raw.parse::<i64>() {
+            return Ok(ScriptValue::Int(i));
+        }
+        let f = raw
+            .parse::<f64>()
+            .map_err(|_| ScriptError::InvalidPayload("invalid JSON float".to_owned()))?;
+        if !f.is_finite() {
+            return Err(ScriptError::InvalidPayload(
+                "non-finite JSON float".to_owned(),
+            ));
+        }
+        Ok(ScriptValue::Float(f))
+    }
+
+    fn parse_array(&mut self, depth: usize) -> Result<ScriptValue, ScriptError> {
+        self.pos += 1; // '['
+        let mut items = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(ScriptValue::Array(items));
+        }
+        loop {
+            items.push(self.parse_value(depth + 1)?);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(ScriptValue::Array(items));
+                }
+                _ => {
+                    return Err(ScriptError::InvalidPayload(
+                        "expected ',' or ']' in JSON array".to_owned(),
+                    ));
+                }
+            }
+        }
+    }
+
+    fn parse_object(&mut self, depth: usize) -> Result<ScriptValue, ScriptError> {
+        self.pos += 1; // '{'
+        let mut map = BTreeMap::new();
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(ScriptValue::Map(map));
+        }
+        loop {
+            self.skip_ws();
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err(ScriptError::InvalidPayload(
+                    "expected ':' in JSON object".to_owned(),
+                ));
+            }
+            self.pos += 1;
+            let val = self.parse_value(depth + 1)?;
+            map.insert(key, val);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(ScriptValue::Map(map));
+                }
+                _ => {
+                    return Err(ScriptError::InvalidPayload(
+                        "expected ',' or '}' in JSON object".to_owned(),
+                    ));
+                }
+            }
+        }
     }
 }

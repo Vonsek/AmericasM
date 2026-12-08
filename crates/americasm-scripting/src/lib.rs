@@ -37,7 +37,8 @@ pub use db::{
 pub use docs::{ApiDocEntry, ApiParamDoc, BUILTIN_API_DOCS};
 pub use host::{
     CapabilityPolicy, CoalescedBagQueue, DeferralAction, DeferralKind, InMemoryHostApi,
-    LocalPlayerSnapshot, MAX_BLIPS_PER_RESOURCE, MAX_HUD_TEXT_BYTES, OutboundEvent,
+    LocalPlayerSnapshot, MAX_BLIPS_PER_RESOURCE, MAX_HUD_TEXT_BYTES, MAX_NUI_CALLBACKS_PER_TICK,
+    MAX_NUI_JSON_BYTES, NuiFocusKeepInputUpdate, NuiFocusUpdate, NuiOutboundMessage, OutboundEvent,
     RoutingBucketOp, ScriptBlip, ScriptCommand, ScriptHudNotice, ScriptKeyMapping,
 };
 pub use ownership::{DisposalReport, OwnedHandle, OwnedKind, ResourceOwnershipRegistry};
@@ -501,6 +502,43 @@ pub trait ScriptHostApi: Send + Sync {
     /// Removes a previously registered state bag change handler owned by `resource`.
     fn remove_state_bag_change_handler(&self, _resource: &str, _watcher_id: u64) -> bool {
         false
+    }
+
+    /// Registers a client-side NUI JavaScript callback endpoint owned by `resource`
+    /// (gated by `ResourceCapability::Nui` for `api_version >= 2`).
+    fn register_nui_callback(
+        &self,
+        _resource: &str,
+        _name: &str,
+    ) -> Result<OwnedHandle, ScriptError> {
+        Ok(OwnedHandle(0))
+    }
+
+    /// Sends a bounded JSON payload from client Lua to `resource`'s mounted NUI frame
+    /// (`SendNUIMessage`, gated by `ResourceCapability::Nui`).
+    fn send_nui_message(&self, _resource: &str, _payload_json: &str) -> Result<(), ScriptError> {
+        Ok(())
+    }
+
+    /// Updates WebView2 NUI keyboard/mouse focus lease for `resource`
+    /// (`SetNuiFocus`, gated by `ResourceCapability::Nui`).
+    fn set_nui_focus(
+        &self,
+        _resource: &str,
+        _has_focus: bool,
+        _has_cursor: bool,
+    ) -> Result<(), ScriptError> {
+        Ok(())
+    }
+
+    /// Updates `SetNuiFocusKeepInput(keepInput)` for `resource`
+    /// (gated by `ResourceCapability::Nui`).
+    fn set_nui_focus_keep_input(
+        &self,
+        _resource: &str,
+        _keep_input: bool,
+    ) -> Result<(), ScriptError> {
+        Ok(())
     }
 
     /// Returns the active resource name if bound by the host (per-VM runtimes bind directly).

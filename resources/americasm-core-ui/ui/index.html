@@ -3,18 +3,18 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>CTA Multiplayer Core UI</title>
+  <title>AmericasM Core UI</title>
   <link rel="stylesheet" href="https://americasm-nui.local/americasm-core-ui/ui/style.css">
 </head>
 <body>
-  <!-- 1. Connect / Loading Screen -->
+  <!-- 1. Connect / Loading Screen (100% Opaque #171A21 Flat Industrial Backdrop) -->
   <section id="view-loading" class="overlay-center hidden" aria-label="Connecting">
     <div class="glass-card loading-card">
       <div class="brand-row">
-        <span class="brand-title">CTA MULTIPLAYER</span>
-        <span id="loading-profile-badge" class="badge badge-high">SERIES X · 64</span>
+        <span class="brand-title">AMERICASM</span>
+        <span id="loading-profile-badge" class="badge badge-high">HIGH · 64</span>
       </div>
-      <h1 id="loading-server-name">Connecting to Harbor...</h1>
+      <h1 id="loading-server-name">Connecting to AmericasM...</h1>
       <p id="loading-status" class="muted">Establishing LMP2 ChaCha20-Poly1305 session...</p>
       <div class="progress-track">
         <div id="loading-progress-bar" class="progress-fill"></div>
@@ -78,10 +78,10 @@
     <div class="glass-card scoreboard-card">
       <header class="card-header">
         <div>
-          <h2 id="scoreboard-title">Harbor Server</h2>
+          <h2 id="scoreboard-title">AmericasM Server</h2>
           <p id="scoreboard-count" class="muted">0 / 64 players</p>
         </div>
-        <span id="scoreboard-profile-badge" class="badge badge-high">SERIES X</span>
+        <span id="scoreboard-profile-badge" class="badge badge-high">HIGH</span>
       </header>
       <table class="scoreboard-table">
         <thead>
@@ -97,7 +97,7 @@
     </div>
   </section>
 
-  <!-- 5. First-Login RP Character Creator (Left Glassmorphic Panel; Center/Right 100% clear for 3D Ped!) -->
+  <!-- 5. First-Login RP Character Creator (Flat Industrial Side Dock; Center/Right 100% clear for 3D Ped) -->
   <section id="view-creator" class="studio-layout hidden" aria-label="Character Creator">
     <aside class="glass-panel studio-sidebar">
       <header class="sidebar-header">
@@ -121,11 +121,11 @@
             <option value="0x0000000000001002">Male MetaPed (Full Customization)</option>
             <option value="0x0000000000001003">Female MetaPed (Full Customization)</option>
             <option value="0x0947ceab51dce8e2">Inmate NPC</option>
-            <option value="0x905a787467808668">Harbor Local A</option>
-            <option value="0x4e158a88df16bff4">Harbor Local B</option>
-            <option value="0x16f688dd327ab1af">Harbor Local C</option>
-            <option value="0x4059bdcfe769db69">Harbor Local D</option>
-            <option value="0x147405eb1bd01145">Harbor Local E</option>
+            <option value="0x905a787467808668">Local Resident A</option>
+            <option value="0x4e158a88df16bff4">Local Resident B</option>
+            <option value="0x16f688dd327ab1af">Local Resident C</option>
+            <option value="0x4059bdcfe769db69">Local Resident D</option>
+            <option value="0x147405eb1bd01145">Local Resident E</option>
           </select>
         </div>
 
@@ -220,7 +220,7 @@
     <aside class="glass-panel studio-sidebar">
       <header class="sidebar-header">
         <span id="shop-kind-badge" class="badge badge-high">CLOTHING STORE</span>
-        <h2 id="shop-title">Midtown Boutique</h2>
+        <h2 id="shop-title">AmericasM Clothing Store</h2>
         <p id="shop-subtitle" class="muted">Only verified clothing slots are available in this store.</p>
       </header>
 

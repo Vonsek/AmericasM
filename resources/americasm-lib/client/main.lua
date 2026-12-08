@@ -104,7 +104,83 @@ end)
 
 RegisterNetEvent("cta:lib:notify", function(text)
     notifyClient(text)
+    if type(SendNUIMessage) == "function" then
+        pcall(SendNUIMessage, {
+            action = "notify",
+            data = { description = tostring(text or ""), type = "info", duration = 4000 },
+        })
+    end
 end)
+
+-- Shared Flat Industrial NUI bridge for all resources importing `@americasm-lib/init.lua`
+AddEventHandler("americasm:lib:nui:send", function(action, data)
+    if type(SendNUIMessage) == "function" then
+        pcall(SendNUIMessage, {
+            action = tostring(action or ""),
+            data = type(data) == "table" and data or {},
+        })
+    end
+end)
+
+AddEventHandler("americasm:lib:nui:focus", function(hasFocus, hasCursor, keepInput)
+    if type(SetNuiFocus) == "function" then
+        pcall(SetNuiFocus, hasFocus == true, hasCursor == true)
+    end
+    if type(SetNuiFocusKeepInput) == "function" then
+        pcall(SetNuiFocusKeepInput, keepInput == true)
+    end
+end)
+
+if type(RegisterNUICallback) == "function" then
+    local function releaseLibFocus()
+        if type(SetNuiFocus) == "function" then
+            pcall(SetNuiFocus, false, false)
+        end
+        if type(SetNuiFocusKeepInput) == "function" then
+            pcall(SetNuiFocusKeepInput, false)
+        end
+    end
+
+    RegisterNUICallback("lib:contextSelect", function(data, cb)
+        releaseLibFocus()
+        TriggerEvent("americasm:lib:nui:reply", "contextSelect", data or {})
+        if type(cb) == "function" then cb({ ok = true }) end
+    end)
+
+    RegisterNUICallback("lib:contextBack", function(data, cb)
+        TriggerEvent("americasm:lib:nui:reply", "contextBack", data or {})
+        if type(cb) == "function" then cb({ ok = true }) end
+    end)
+
+    RegisterNUICallback("lib:contextClose", function(data, cb)
+        releaseLibFocus()
+        TriggerEvent("americasm:lib:nui:reply", "contextClose", data or {})
+        if type(cb) == "function" then cb({ ok = true }) end
+    end)
+
+    RegisterNUICallback("lib:progressComplete", function(data, cb)
+        TriggerEvent("americasm:lib:nui:reply", "progressComplete", data or {})
+        if type(cb) == "function" then cb({ ok = true }) end
+    end)
+
+    RegisterNUICallback("lib:skillCheckResult", function(data, cb)
+        releaseLibFocus()
+        TriggerEvent("americasm:lib:nui:reply", "skillCheckResult", data or {})
+        if type(cb) == "function" then cb({ ok = true }) end
+    end)
+
+    RegisterNUICallback("lib:inputSubmit", function(data, cb)
+        releaseLibFocus()
+        TriggerEvent("americasm:lib:nui:reply", "inputSubmit", data or {})
+        if type(cb) == "function" then cb({ ok = true }) end
+    end)
+
+    RegisterNUICallback("lib:inputCancel", function(data, cb)
+        releaseLibFocus()
+        TriggerEvent("americasm:lib:nui:reply", "inputCancel", data or {})
+        if type(cb) == "function" then cb({ ok = true }) end
+    end)
+end
 
 exports("TriggerCallback", function(name, ...)
     return triggerCallback(name, ...)

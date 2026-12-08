@@ -206,6 +206,13 @@ pub enum OverlayCommand {
         name: String,
         ped_model: u64,
     },
+    /// Unblockable `Shift+Esc` emergency escape hatch releasing WebView2 NUI focus & cursor.
+    EmergencyReleaseNuiFocus,
+    /// Game client window moved or resized (`WM_SIZE` / `WM_MOVE`) -> resize WebView2 child HWND.
+    NuiWindowResized {
+        width: u32,
+        height: u32,
+    },
 }
 
 /// Live in-world HUD & console status snapshot supplied by [`crate::runtime`] on each frame.

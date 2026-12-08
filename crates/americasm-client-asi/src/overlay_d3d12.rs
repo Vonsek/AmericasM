@@ -8,7 +8,7 @@
 //! - Composites the flat Design #2 RGBA8 [`OverlayCanvas`] onto the live swapchain backbuffer
 //!   right before `Present` with resize-safe RTV teardown and zero-leak cleanup on detach.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -16,8 +16,8 @@ use americasm_hook::{EntryDetour, HookRegs};
 
 use crate::host_abi::is_host_ui_active;
 use crate::overlay_input::{
-    InputTracker, ensure_wndproc_hooked, process_window_message_scaled, read_clipboard_text,
-    sync_cursor_visibility, uninstall_wndproc_hook,
+    InputTracker, NuiInputGate, ensure_wndproc_hooked, process_window_message_with_nui,
+    read_clipboard_text, sync_cursor_visibility, uninstall_wndproc_hook,
 };
 use crate::overlay_ui::{
     InWorldHudSnapshot, LoadingStage, OverlayCanvas, OverlayCommand, StandaloneOverlayUi,
@@ -48,6 +48,23 @@ float4 PSMain(VsOut i) : SV_Target {
 "#;
 
 static OVERLAY_HOOKS_INSTALLED: AtomicBool = AtomicBool::new(false);
+static NUI_HAS_FOCUS: AtomicBool = AtomicBool::new(false);
+static NUI_HAS_CURSOR: AtomicBool = AtomicBool::new(false);
+static NUI_KEEP_INPUT: AtomicBool = AtomicBool::new(false);
+static CAPTURED_GAME_HWND: AtomicIsize = AtomicIsize::new(0);
+
+/// Synchronizes live WebView2 NUI focus/cursor/keep-input flags consulted by `WndProc` and cursor visibility.
+pub fn set_nui_focus_state(has_focus: bool, has_cursor: bool, keep_input: bool) {
+    NUI_HAS_FOCUS.store(has_focus, Ordering::Release);
+    NUI_HAS_CURSOR.store(has_cursor, Ordering::Release);
+    NUI_KEEP_INPUT.store(keep_input, Ordering::Release);
+}
+
+/// Returns the live game window `HWND` captured from D3D12 `IDXGISwapChain::GetDesc`, or `0`.
+pub fn captured_game_hwnd() -> usize {
+    let raw = CAPTURED_GAME_HWND.load(Ordering::Acquire);
+    if raw > 0 { raw as usize } else { 0 }
+}
 
 /// Returns `true` when the standalone D3D12 overlay hooks are installed and active.
 pub fn is_overlay_active() -> bool {
@@ -181,15 +198,21 @@ pub fn handle_live_wndproc_message(
         return false;
     };
     let canvas_size = (st.canvas.width, st.canvas.height);
+    let nui_gate = NuiInputGate {
+        has_focus: NUI_HAS_FOCUS.load(Ordering::Acquire),
+        has_cursor: NUI_HAS_CURSOR.load(Ordering::Acquire),
+        keep_input: NUI_KEEP_INPUT.load(Ordering::Acquire),
+    };
     let SharedOverlayState {
         ui,
         input,
         pending_commands,
         ..
     } = &mut *st;
-    let res = process_window_message_scaled(
+    let res = process_window_message_with_nui(
         ui,
         input,
+        nui_gate,
         msg,
         wparam,
         lparam,
@@ -199,6 +222,9 @@ pub fn handle_live_wndproc_message(
         read_clipboard_text,
     );
     if let Some(cmd) = res.command {
+        if matches!(cmd, OverlayCommand::EmergencyReleaseNuiFocus) {
+            set_nui_focus_state(false, false, false);
+        }
         pending_commands.push(cmd);
     }
     res.consumed
@@ -503,6 +529,7 @@ mod d3d12_backend {
             };
             let hwnd_val = full_desc.OutputWindow.0 as isize;
             if hwnd_val != 0 {
+                super::CAPTURED_GAME_HWND.store(hwnd_val, std::sync::atomic::Ordering::Release);
                 let _ = ensure_wndproc_hooked(hwnd_val);
             }
 
@@ -535,7 +562,9 @@ mod d3d12_backend {
                     ui.captures_input(),
                 )
             };
-            sync_cursor_visibility(want_cursor);
+            sync_cursor_visibility(
+                want_cursor || super::NUI_HAS_CURSOR.load(std::sync::atomic::Ordering::Acquire),
+            );
 
             let need_init = slot
                 .compositor

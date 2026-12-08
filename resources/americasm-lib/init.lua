@@ -290,25 +290,75 @@ function lib.callback.await(name, ...)
 end
 
 -- ============================================================================
+-- Shared NUI Bridge Helpers (routes through americasm-lib shared NUI frame)
+-- ============================================================================
+local isClientSide = (type(SendNUIMessage) == "function")
+    or (type(TriggerServerCallback) == "function")
+    or (type(ShowNotification) == "function")
+
+local function sendLibNui(action, data)
+    if not isClientSide then
+        return false
+    end
+    if lib.resource == "americasm-lib" and type(SendNUIMessage) == "function" then
+        local ok = pcall(SendNUIMessage, { action = action, data = data })
+        return ok
+    end
+    if type(TriggerEvent) == "function" then
+        TriggerEvent("americasm:lib:nui:send", action, data)
+        return true
+    end
+    if type(SendNUIMessage) == "function" then
+        local ok = pcall(SendNUIMessage, { action = action, data = data })
+        return ok
+    end
+    return false
+end
+
+local function setLibNuiFocus(hasFocus, hasCursor, keepInput)
+    if not isClientSide then
+        return false
+    end
+    if lib.resource == "americasm-lib" and type(SetNuiFocus) == "function" then
+        pcall(SetNuiFocus, hasFocus == true, hasCursor == true)
+        if keepInput ~= nil and type(SetNuiFocusKeepInput) == "function" then
+            pcall(SetNuiFocusKeepInput, keepInput == true)
+        end
+        return true
+    end
+    if type(TriggerEvent) == "function" then
+        TriggerEvent("americasm:lib:nui:focus", hasFocus == true, hasCursor == true, keepInput == true)
+        return true
+    end
+    return false
+end
+
+-- ============================================================================
 -- lib.notify & lib.showTextUI
 -- ============================================================================
 local textUiOpen = false
 local textUiCurrent = nil
 
 function lib.notify(msgOrOpts, targetOrNil)
-    local text = ""
+    local title = ""
+    local desc = ""
+    local kind = "info"
+    local duration = 4000
     if type(msgOrOpts) == "table" then
-        local title = msgOrOpts.title and tostring(msgOrOpts.title) or ""
-        local desc = msgOrOpts.description and tostring(msgOrOpts.description) or ""
-        if title ~= "" and desc ~= "" then
-            text = title .. ": " .. desc
-        elseif title ~= "" then
-            text = title
-        else
-            text = desc
-        end
+        title = msgOrOpts.title and tostring(msgOrOpts.title) or ""
+        desc = msgOrOpts.description and tostring(msgOrOpts.description) or ""
+        kind = tostring(msgOrOpts.type or "info")
+        duration = tonumber(msgOrOpts.duration) or 4000
     else
-        text = tostring(msgOrOpts or "")
+        desc = tostring(msgOrOpts or "")
+    end
+    local text = ""
+    if title ~= "" and desc ~= "" then
+        text = title .. ": " .. desc
+    elseif title ~= "" then
+        text = title
+    else
+        text = desc
     end
     if text == "" then
         return false
@@ -317,20 +367,30 @@ function lib.notify(msgOrOpts, targetOrNil)
         TriggerClientEvent("cta:lib:notify", tonumber(targetOrNil) or -1, text)
         return true
     end
+    sendLibNui("notify", {
+        title = title ~= "" and title or nil,
+        description = desc ~= "" and desc or title,
+        type = kind,
+        duration = duration,
+    })
     if type(ShowNotification) == "function" then
         ShowNotification(text)
-        return true
     end
-    return false
+    return true
 end
 
-function lib.showTextUI(text)
+function lib.showTextUI(text, opts)
     local msg = tostring(text or "")
     if msg == "" then
         return false
     end
+    opts = type(opts) == "table" and opts or {}
     textUiOpen = true
     textUiCurrent = msg
+    sendLibNui("showTextUI", {
+        text = msg,
+        key = opts.key and tostring(opts.key) or nil,
+    })
     if type(ShowHelpText) == "function" then
         ShowHelpText(msg)
     end
@@ -340,11 +400,310 @@ end
 function lib.hideTextUI()
     textUiOpen = false
     textUiCurrent = nil
+    sendLibNui("hideTextUI", {})
     return true
 end
 
 function lib.isTextUIOpen()
     return textUiOpen, textUiCurrent
+end
+
+-- ============================================================================
+-- lib.registerContext / lib.showContext / lib.hideContext (Flat Industrial NUI)
+-- ============================================================================
+local registeredContexts = {}
+local openContextId = nil
+
+function lib.registerContext(ctx)
+    if type(ctx) ~= "table" or type(ctx.id) ~= "string" or ctx.id == "" then
+        error("lib.registerContext requires a table with a non-empty string 'id'", 2)
+    end
+    registeredContexts[ctx.id] = {
+        id = ctx.id,
+        title = tostring(ctx.title or ctx.id),
+        menu = ctx.menu and tostring(ctx.menu) or nil,
+        onExit = ctx.onExit,
+        options = type(ctx.options) == "table" and ctx.options or {},
+    }
+    return true
+end
+
+function lib.showContext(id)
+    local ctx = registeredContexts[tostring(id or "")]
+    if not ctx then
+        return false
+    end
+    openContextId = ctx.id
+    local wireOptions = {}
+    for i = 1, #ctx.options do
+        local opt = ctx.options[i]
+        if type(opt) == "table" then
+            wireOptions[i] = {
+                title = tostring(opt.title or ("Option " .. tostring(i))),
+                description = opt.description and tostring(opt.description) or nil,
+                disabled = opt.disabled == true,
+                arrow = opt.arrow == true,
+                menu = opt.menu and tostring(opt.menu) or nil,
+            }
+        end
+    end
+    setLibNuiFocus(true, true, false)
+    sendLibNui("showContext", {
+        id = ctx.id,
+        caller = lib.resource,
+        title = ctx.title,
+        menu = ctx.menu,
+        options = wireOptions,
+    })
+    return true
+end
+
+function lib.hideContext(invokeExit)
+    local prevId = openContextId
+    openContextId = nil
+    setLibNuiFocus(false, false, false)
+    sendLibNui("hideContext", {})
+    if invokeExit == true and prevId and registeredContexts[prevId] then
+        local onExit = registeredContexts[prevId].onExit
+        if type(onExit) == "function" then
+            pcall(onExit)
+        end
+    end
+    return true
+end
+
+function lib.getOpenContextMenu()
+    return openContextId
+end
+
+-- ============================================================================
+-- lib.progressBar / lib.cancelProgress (Flat Industrial NUI)
+-- ============================================================================
+local nextUiOpId = 1
+local activeProgress = nil
+
+function lib.progressBar(opts)
+    opts = type(opts) == "table" and opts or {}
+    local duration = max(100, floor(tonumber(opts.duration) or 2000))
+    local label = tostring(opts.label or "Working...")
+    local canCancel = opts.canCancel == true
+    local id = nextUiOpId
+    nextUiOpId = nextUiOpId + 1
+    activeProgress = {
+        id = id,
+        label = label,
+        duration = duration,
+        canCancel = canCancel,
+        onComplete = opts.onComplete or opts.cb,
+    }
+    sendLibNui("progressStart", {
+        id = id,
+        caller = lib.resource,
+        label = label,
+        duration = duration,
+        canCancel = canCancel,
+    })
+    return id
+end
+
+function lib.progressActive()
+    return activeProgress ~= nil
+end
+
+function lib.cancelProgress()
+    if not activeProgress then
+        return false
+    end
+    local prev = activeProgress
+    activeProgress = nil
+    sendLibNui("progressCancel", { id = prev.id })
+    if type(prev.onComplete) == "function" then
+        pcall(prev.onComplete, false)
+    end
+    return true
+end
+
+-- ============================================================================
+-- lib.skillCheck / lib.cancelSkillCheck (Flat Industrial NUI)
+-- ============================================================================
+local activeSkillCheck = nil
+
+local SKILL_PRESETS = {
+    easy = { areaSize = 26, speed = 55 },
+    medium = { areaSize = 18, speed = 78 },
+    hard = { areaSize = 12, speed = 108 },
+}
+
+local function normalizeSkillRounds(difficulty)
+    local list = type(difficulty) == "table" and difficulty or { difficulty or "medium" }
+    local out = {}
+    for i = 1, #list do
+        local entry = list[i]
+        if type(entry) == "string" then
+            local p = SKILL_PRESETS[entry:lower()] or SKILL_PRESETS.medium
+            out[i] = { areaSize = p.areaSize, speed = p.speed }
+        elseif type(entry) == "table" then
+            out[i] = {
+                areaSize = tonumber(entry.areaSize) or 18,
+                speed = tonumber(entry.speed) or 75,
+            }
+        else
+            out[i] = { areaSize = 18, speed = 75 }
+        end
+    end
+    if #out == 0 then
+        out[1] = { areaSize = 18, speed = 75 }
+    end
+    return out
+end
+
+function lib.skillCheck(difficulty, inputs, cb)
+    if type(inputs) == "function" and cb == nil then
+        cb = inputs
+        inputs = { "E" }
+    end
+    local keyList = type(inputs) == "table" and inputs or { "E" }
+    local id = nextUiOpId
+    nextUiOpId = nextUiOpId + 1
+    activeSkillCheck = {
+        id = id,
+        cb = cb,
+    }
+    setLibNuiFocus(true, false, true)
+    sendLibNui("skillCheckStart", {
+        id = id,
+        caller = lib.resource,
+        rounds = normalizeSkillRounds(difficulty),
+        inputs = keyList,
+    })
+    return id
+end
+
+function lib.skillCheckActive()
+    return activeSkillCheck ~= nil
+end
+
+function lib.cancelSkillCheck()
+    if not activeSkillCheck then
+        return false
+    end
+    local prev = activeSkillCheck
+    activeSkillCheck = nil
+    setLibNuiFocus(false, false, false)
+    sendLibNui("skillCheckCancel", { id = prev.id })
+    if type(prev.cb) == "function" then
+        pcall(prev.cb, false)
+    end
+    return true
+end
+
+-- ============================================================================
+-- lib.inputDialog / lib.closeInputDialog (Flat Industrial NUI)
+-- ============================================================================
+local activeInputDialog = nil
+
+function lib.inputDialog(heading, rows, optsOrCb)
+    local opts = type(optsOrCb) == "table" and optsOrCb or {}
+    local cb = type(optsOrCb) == "function" and optsOrCb or opts.onSubmit or opts.cb
+    local id = nextUiOpId
+    nextUiOpId = nextUiOpId + 1
+    activeInputDialog = {
+        id = id,
+        cb = cb,
+    }
+    setLibNuiFocus(true, true, false)
+    sendLibNui("openInputDialog", {
+        id = id,
+        caller = lib.resource,
+        heading = tostring(heading or "Input"),
+        rows = type(rows) == "table" and rows or {},
+    })
+    return id
+end
+
+function lib.closeInputDialog()
+    if not activeInputDialog then
+        return false
+    end
+    local prev = activeInputDialog
+    activeInputDialog = nil
+    setLibNuiFocus(false, false, false)
+    sendLibNui("closeInputDialog", { id = prev.id })
+    if type(prev.cb) == "function" then
+        pcall(prev.cb, nil)
+    end
+    return true
+end
+
+if isClientSide and type(AddEventHandler) == "function" then
+    AddEventHandler("americasm:lib:nui:reply", function(kind, payload)
+        if type(payload) ~= "table" or payload.caller ~= lib.resource then
+            return
+        end
+        if kind == "contextSelect" then
+            local ctx = registeredContexts[tostring(payload.id or "")]
+            local idx = tonumber(payload.index) or 0
+            openContextId = nil
+            if ctx and ctx.options[idx] then
+                local opt = ctx.options[idx]
+                if opt.menu and registeredContexts[opt.menu] then
+                    lib.showContext(opt.menu)
+                    return
+                end
+                if type(opt.onSelect) == "function" then
+                    pcall(opt.onSelect, opt.args)
+                elseif type(opt.event) == "string" and opt.event ~= "" and type(TriggerEvent) == "function" then
+                    TriggerEvent(opt.event, opt.args)
+                elseif type(opt.serverEvent) == "string" and opt.serverEvent ~= "" and type(TriggerServerEvent) == "function" then
+                    TriggerServerEvent(opt.serverEvent, opt.args)
+                end
+            end
+        elseif kind == "contextBack" then
+            local menuId = tostring(payload.menu or "")
+            if menuId ~= "" and registeredContexts[menuId] then
+                lib.showContext(menuId)
+            end
+        elseif kind == "contextClose" then
+            local prevId = tostring(payload.id or openContextId or "")
+            openContextId = nil
+            local ctx = registeredContexts[prevId]
+            if ctx and type(ctx.onExit) == "function" then
+                pcall(ctx.onExit)
+            end
+        elseif kind == "progressComplete" then
+            if activeProgress and activeProgress.id == tonumber(payload.id) then
+                local prev = activeProgress
+                activeProgress = nil
+                if type(prev.onComplete) == "function" then
+                    pcall(prev.onComplete, payload.completed == true)
+                end
+            end
+        elseif kind == "skillCheckResult" then
+            if activeSkillCheck and activeSkillCheck.id == tonumber(payload.id) then
+                local prev = activeSkillCheck
+                activeSkillCheck = nil
+                if type(prev.cb) == "function" then
+                    pcall(prev.cb, payload.passed == true)
+                end
+            end
+        elseif kind == "inputSubmit" then
+            if activeInputDialog and activeInputDialog.id == tonumber(payload.id) then
+                local prev = activeInputDialog
+                activeInputDialog = nil
+                if type(prev.cb) == "function" then
+                    pcall(prev.cb, payload.values)
+                end
+            end
+        elseif kind == "inputCancel" then
+            if activeInputDialog and activeInputDialog.id == tonumber(payload.id) then
+                local prev = activeInputDialog
+                activeInputDialog = nil
+                if type(prev.cb) == "function" then
+                    pcall(prev.cb, nil)
+                end
+            end
+        end
+    end)
 end
 
 -- ============================================================================

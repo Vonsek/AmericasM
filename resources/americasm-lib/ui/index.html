@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AmericasM Framework UI</title>
+  <link rel="stylesheet" href="https://americasm-nui.local/americasm-lib/ui/style.css">
+</head>
+<body>
+  <!-- 1. Notifications Stack (Top-Right) -->
+  <section id="lib-notify-stack" class="notify-stack" aria-live="polite" aria-label="Notifications"></section>
+
+  <!-- 2. Text UI Prompt Pill (Left-Center / Bottom-Center) -->
+  <section id="lib-textui" class="textui-dock hidden" aria-label="Interaction Prompt">
+    <div class="textui-pill">
+      <span id="lib-textui-key" class="textui-key hidden">E</span>
+      <span id="lib-textui-label" class="textui-label"></span>
+    </div>
+  </section>
+
+  <!-- 3. Context Menu Panel (Right-Center) -->
+  <section id="lib-context" class="context-dock hidden" role="dialog" aria-modal="true" aria-label="Context Menu">
+    <div class="panel context-panel">
+      <header class="panel-header">
+        <div class="context-header-left">
+          <button id="lib-context-back" class="btn btn-ghost btn-sm hidden" type="button">Back</button>
+          <div>
+            <div class="micro-label">ACTION MENU</div>
+            <h2 id="lib-context-title" class="panel-title">Menu</h2>
+          </div>
+        </div>
+        <button id="lib-context-close" class="btn btn-ghost btn-sm" type="button">Close</button>
+      </header>
+      <div id="lib-context-list" class="context-list" role="menu"></div>
+      <footer class="panel-footer">
+        <span class="footer-hint">Up/Down navigate · Enter select · Esc close</span>
+      </footer>
+    </div>
+  </section>
+
+  <!-- 4. Progress Bar (Bottom-Center) -->
+  <section id="lib-progress" class="progress-dock hidden" aria-label="Progress">
+    <div class="panel progress-panel">
+      <div class="progress-header">
+        <span id="lib-progress-label" class="progress-label">Working...</span>
+        <span id="lib-progress-time" class="progress-time">0.0s</span>
+      </div>
+      <div class="progress-track">
+        <div id="lib-progress-fill" class="progress-fill"></div>
+      </div>
+      <div id="lib-progress-cancel-hint" class="progress-hint hidden">Press Esc to cancel</div>
+    </div>
+  </section>
+
+  <!-- 5. Skill Check (Center-Lower) -->
+  <section id="lib-skillcheck" class="skill-dock hidden" aria-label="Skill Check">
+    <div class="panel skill-panel">
+      <div class="skill-header">
+        <span class="micro-label">SKILL CHECK</span>
+        <span id="lib-skill-key" class="skill-keycap">E</span>
+      </div>
+      <div class="skill-track">
+        <div id="lib-skill-target" class="skill-target"></div>
+        <div id="lib-skill-needle" class="skill-needle"></div>
+      </div>
+      <div class="skill-meta">
+        <span id="lib-skill-step">Round 1 / 1</span>
+        <span class="footer-hint">Press key inside blue zone</span>
+      </div>
+    </div>
+  </section>
+
+  <!-- 6. Input Dialog Modal (Center) -->
+  <div id="lib-dialog-backdrop" class="dialog-backdrop hidden" role="dialog" aria-modal="true" aria-label="Input Dialog">
+    <form id="lib-dialog-form" class="panel dialog-panel">
+      <header class="panel-header">
+        <div>
+          <div class="micro-label">INPUT REQUIRED</div>
+          <h2 id="lib-dialog-title" class="panel-title">Dialog</h2>
+        </div>
+        <button id="lib-dialog-close" class="btn btn-ghost btn-sm" type="button">Esc</button>
+      </header>
+      <div id="lib-dialog-fields" class="dialog-fields"></div>
+      <footer class="dialog-actions">
+        <button id="lib-dialog-cancel" class="btn btn-ghost" type="button">Cancel</button>
+        <button id="lib-dialog-submit" class="btn btn-primary" type="submit">Confirm</button>
+      </footer>
+    </form>
+  </div>
+
+  <script src="https://americasm-nui.local/americasm-lib/ui/app.js"></script>
+</body>
+</html>

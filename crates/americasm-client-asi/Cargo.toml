@@ -15,6 +15,7 @@ crate-type = ["cdylib", "rlib"]
 americasm-aob.workspace = true
 americasm-browser.workspace = true
 americasm-hook.workspace = true
+americasm-nui.workspace = true
 americasm-resources.workspace = true
 americasm-script-lua.workspace = true
 americasm-scripting.workspace = true
