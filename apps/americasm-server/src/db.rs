@@ -10,7 +10,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use americasm_scripting::{
     DbBridge, DbRow, DbValue, MAX_DB_CELL_BYTES, MAX_DB_QUERY_ROWS, validate_resource_sql,
@@ -72,12 +72,14 @@ enum LuaDbCommand {
         sql: String,
         params: Vec<DbValue>,
         reply: mpsc::SyncSender<Result<Vec<DbRow>, String>>,
+        deadline: Instant,
     },
     Execute {
         resource: String,
         sql: String,
         params: Vec<DbValue>,
         reply: mpsc::SyncSender<Result<u64, String>>,
+        deadline: Instant,
     },
     Shutdown,
 }
@@ -182,6 +184,7 @@ impl DbBridge for ServerDbHandle {
                     sql: sql.to_owned(),
                     params: params.to_vec(),
                     reply: reply_tx,
+                    deadline: Instant::now() + LUA_DB_TIMEOUT,
                 })
                 .map_err(|e| match e {
                     mpsc::TrySendError::Full(_) => {
@@ -219,6 +222,7 @@ impl DbBridge for ServerDbHandle {
                     sql: sql.to_owned(),
                     params: params.to_vec(),
                     reply: reply_tx,
+                    deadline: Instant::now() + LUA_DB_TIMEOUT,
                 })
                 .map_err(|e| match e {
                     mpsc::TrySendError::Full(_) => {
@@ -625,7 +629,13 @@ fn lua_worker_loop(conn: Connection, rx: mpsc::Receiver<LuaDbCommand>) {
                 sql,
                 params,
                 reply,
+                deadline,
             } => {
+                // Caller already timed out: running it now would be an unreported (double) write/read.
+                if Instant::now() >= deadline {
+                    let _ = reply.send(Err("DbQuery expired in queue and was skipped".to_owned()));
+                    continue;
+                }
                 let res = exec_lua_query(&conn, &resource, &sql, &params);
                 let _ = reply.send(res);
             }
@@ -634,7 +644,12 @@ fn lua_worker_loop(conn: Connection, rx: mpsc::Receiver<LuaDbCommand>) {
                 sql,
                 params,
                 reply,
+                deadline,
             } => {
+                if Instant::now() >= deadline {
+                    let _ = reply.send(Err("DbExecute expired in queue and was skipped".to_owned()));
+                    continue;
+                }
                 let res = exec_lua_execute(&conn, &resource, &sql, &params);
                 let _ = reply.send(res);
             }
@@ -1054,6 +1069,25 @@ fn now_unix_i64() -> i64 {
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn lua_worker_skips_commands_past_their_deadline() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE t (x INTEGER);").unwrap();
+        let (tx, rx) = mpsc::sync_channel(4);
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        tx.send(LuaDbCommand::Execute {
+            resource: "r".to_owned(),
+            sql: "INSERT INTO t VALUES (1)".to_owned(),
+            params: vec![],
+            reply: reply_tx,
+            deadline: Instant::now() - Duration::from_millis(1),
+        })
+        .unwrap();
+        tx.send(LuaDbCommand::Shutdown).unwrap();
+        lua_worker_loop(conn, rx);
+        assert!(reply_rx.recv().unwrap().is_err());
+    }
 
     #[test]
     fn critical_writes_never_drop_under_burst_and_runaway_lua_sql_aborts_within_budget() {
