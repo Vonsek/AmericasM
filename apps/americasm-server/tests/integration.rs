@@ -5730,7 +5730,6 @@ fn onesync_ambient_vehicle_promotion_adoption_and_sqlite_relog_persistence() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-
 #[test]
 fn v2_0_rpc_roundtrip_rate_limit_spoof_rejection_and_ace_sqlite_persistence() {
     use americasm_scripting::{
@@ -6027,6 +6026,367 @@ end, true)
         );
 
         alice.disconnect("done");
+        server.shutdown();
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v2_2_combat_kill_feed_downed_revive_server_vehicles_v6_and_doors() {
+    let dir = std::env::temp_dir().join(format!(
+        "americasm_v2_2_combat_veh_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let res_root = dir.join("resources");
+    let mod_dir = res_root.join("v22-test-mod");
+    std::fs::create_dir_all(&mod_dir).unwrap();
+    let db_path = dir.join("server_v2_2.db");
+
+    std::fs::write(
+        mod_dir.join("resource.toml"),
+        r#"[resource]
+name = "v22-test-mod"
+version = "2.0.0"
+api_version = 2
+
+[capabilities]
+entity_spawn = true
+
+[scripts]
+server = ["server.lua"]
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        mod_dir.join("server.lua"),
+        r#"
+AddEventHandler("playerDied", function(victimId, killerId, weaponHash, x, y, z)
+    GlobalState.last_died_victim = victimId
+    GlobalState.last_died_killer = killerId
+    GlobalState.last_died_weapon = weaponHash
+    GlobalState.last_died_x = math.floor(x)
+    SetStateBag("player:" .. tostring(victimId), "player:downed", true, true)
+end)
+
+RegisterCommand("arm", function(_src, args)
+    local pid = tonumber(args[1])
+    GivePlayerWeapon(pid, 0x1b06d571, 60)
+end, false)
+
+RegisterCommand("revive", function(_src, args)
+    local pid = tonumber(args[1])
+    RevivePlayer(pid, 95.0)
+end, false)
+
+RegisterCommand("spawnvehs", function(_src, _args)
+    local persId = SpawnServerVehicle(0x412894d2, 120.0, 240.0, 12.0, 0.5, {
+        plate = "V2PERS",
+        color_primary = 0x5B8E1C,
+        color_secondary = 0x171A21,
+        body_health = 880.0,
+        engine_health = 910.0,
+        locked = true,
+        owner_identity = "cta:owner123",
+        persist = true,
+    })
+    local ephId = SpawnServerVehicle(0x412894d2, 130.0, 240.0, 12.0, 0.0, {
+        plate = "V2EPH",
+        persist = false,
+    })
+    GlobalState.pers_veh_id = persId
+    GlobalState.eph_veh_id = ephId
+end, false)
+
+RegisterCommand("lockdoor", function(_src, _args)
+    SetDoorState(0x12345678, true, 0.0)
+end, false)
+"#,
+    )
+    .unwrap();
+
+    let persisted_vid: NetEntityId;
+    {
+        let cfg = ServerConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            name: "V2.2 Combat & Veh 1".to_owned(),
+            tick_rate_hz: 50,
+            resources_dir: res_root.clone(),
+            ensured_resources: vec!["v22-test-mod".to_owned()],
+            db_path: Some(db_path.clone()),
+            disable_sp_economy: true,
+            enable_anticheat: false,
+            allow_loopback_admin: true,
+            ..ServerConfig::default()
+        };
+        let mut server = Server::bind(cfg).expect("bind server 1");
+        let addr = server.local_addr().to_string();
+
+        let mut alice = ClientTransport::new();
+        let mut bob = ClientTransport::new();
+        alice.connect(&addr, "Alice", 0x1111).unwrap();
+        bob.connect(&addr, "Bob", 0x2222).unwrap();
+        let mut logs = vec![Vec::new(), Vec::new()];
+
+        assert!(pump_until(
+            &mut server,
+            &mut [&mut alice, &mut bob],
+            &mut logs,
+            Duration::from_secs(3),
+            |_, cls, _| cls.iter().all(|c| c.status() == ConnectionStatus::Connected),
+        ));
+        let alice_id = alice.local_player_id().unwrap();
+        let bob_id = bob.local_player_id().unwrap();
+
+        // Sync both players' positions so LagCompensator has history samples.
+        for _ in 0..8 {
+            alice
+                .send_local_state(&PlayerState {
+                    pos: [10.0, 10.0, 5.0],
+                    seat_idx: -1,
+                    ..PlayerState::default()
+                })
+                .unwrap();
+            bob.send_local_state(&PlayerState {
+                pos: [10.0, 15.0, 5.0],
+                seat_idx: -1,
+                ..PlayerState::default()
+            })
+            .unwrap();
+            server.step(Instant::now());
+            let _ = alice.poll();
+            let _ = bob.poll();
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        // 1. Server Lua `GivePlayerWeapon` grants pistol so `disable_sp_economy = true` accepts shots
+        //    and emits `combat:give_weapon` to Alice.
+        let arg_alice = alice_id.raw().to_string();
+        assert_eq!(
+            server.dispatch_player_command(
+                PlayerId::SERVER,
+                "arm",
+                std::slice::from_ref(&arg_alice),
+                "/arm"
+            ),
+            Ok(true)
+        );
+        assert!(pump_until(
+            &mut server,
+            &mut [&mut alice, &mut bob],
+            &mut logs,
+            Duration::from_secs(2),
+            |_, _, lg| lg[0]
+                .iter()
+                .any(|e| matches!(e, ClientEvent::NetEvent { name, .. } if name == "combat:give_weapon")),
+        ));
+
+        // 2. Two pistol headshots (50 dmg each) kill Bob -> triggers DamageAck(lethal=true),
+        //    PlayerDied, server-originated `combat:kill_feed` NetEvent, AND Lua `playerDied` hook
+        //    (which marks `player:downed = true` and suppresses instant freeroam teleport!).
+        logs[0].clear();
+        logs[1].clear();
+        let _ = bob.drain_world_events();
+        for seq in [1u32, 2u32] {
+            alice
+                .send_weapon_fire(&WeaponFireEvent {
+                    shooter_id: alice_id,
+                    shot_seq: seq,
+                    client_time_ms: 0,
+                    weapon_hash: 0x1b06_d571,
+                    origin: [10.0, 10.0, 5.65],
+                    dir: [0.0, 1.0, 0.0],
+                    claimed_target: Some(bob_id),
+                    claimed_hit_pos: [10.0, 15.0, 5.65],
+                    headshot: true,
+                })
+                .unwrap();
+            for _ in 0..8 {
+                server.step(Instant::now());
+                let out_a = alice.poll();
+                let out_b = bob.poll();
+                logs[0].extend(out_a.events);
+                logs[1].extend(out_b.events);
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+        assert!(
+            logs[0].iter().any(|e| matches!(
+                e,
+                ClientEvent::NetEvent {
+                    sender_id,
+                    name,
+                    ..
+                } if *sender_id == PlayerId::SERVER && name == "combat:kill_feed"
+            )),
+            "lethal DamageAck must emit server-originated combat:kill_feed NetEvent"
+        );
+        assert_eq!(
+            server.state_bags().get(BagTarget::Global, "last_died_victim"),
+            Some(&BagValue::Int(i64::from(bob_id.raw())))
+        );
+        assert_eq!(
+            server.state_bags().get(BagTarget::Global, "last_died_killer"),
+            Some(&BagValue::Int(i64::from(alice_id.raw())))
+        );
+        assert_eq!(
+            server
+                .state_bags()
+                .get(BagTarget::Player(bob_id), "player:downed"),
+            Some(&BagValue::Bool(true))
+        );
+        assert!(server.lag_comp().is_dead(bob_id));
+
+        // 3. Server Lua `RevivePlayer(bobId, 95.0)` restores health, clears `player:downed`,
+        //    and sends `ServerRespawn` at Bob's current coordinates (in-place revive!).
+        let _ = bob.drain_world_events();
+        let arg_bob = bob_id.raw().to_string();
+        assert_eq!(
+            server.dispatch_player_command(
+                PlayerId::SERVER,
+                "revive",
+                std::slice::from_ref(&arg_bob),
+                "/revive"
+            ),
+            Ok(true)
+        );
+        let mut got_in_place_revive = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !got_in_place_revive {
+            server.step(Instant::now());
+            let _ = alice.poll();
+            let _ = bob.poll();
+            for ev in bob.drain_world_events() {
+                if let WorldSyncEvent::ServerRespawn(r) = ev
+                    && r.player_id == bob_id
+                    && (r.pos[0] - 10.0).abs() < 0.5
+                    && (r.pos[1] - 15.0).abs() < 0.5
+                    && (r.health - 95.0).abs() < 0.5
+                {
+                    got_in_place_revive = true;
+                }
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(got_in_place_revive, "RevivePlayer must send in-place ServerRespawn");
+        assert!(!server.lag_comp().is_dead(bob_id));
+        assert!((server.lag_comp().health(bob_id) - 95.0).abs() < 0.5);
+        assert_eq!(
+            server
+                .state_bags()
+                .get(BagTarget::Player(bob_id), "player:downed"),
+            Some(&BagValue::Bool(false))
+        );
+
+        // 4. `SetDoorState` broadcasts `WorldSyncEvent::DoorState` to connected clients.
+        assert_eq!(
+            server.dispatch_player_command(PlayerId::SERVER, "lockdoor", &[], "/lockdoor"),
+            Ok(true)
+        );
+        let mut saw_door = false;
+        let d_door = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < d_door && !saw_door {
+            server.step(Instant::now());
+            let _ = alice.poll();
+            for ev in alice.drain_world_events() {
+                if let WorldSyncEvent::DoorState(d) = ev
+                    && d.door_hash == 0x1234_5678
+                    && d.locked
+                {
+                    saw_door = true;
+                }
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(saw_door, "SetDoorState must broadcast DoorState to clients");
+
+        // 5. `SpawnServerVehicle` persists `persist=true` vehicle with v6 metadata AND
+        //    auto-deletes `persist=false` ephemeral vehicle when resource stops!
+        assert_eq!(
+            server.dispatch_player_command(PlayerId::SERVER, "spawnvehs", &[], "/spawnvehs"),
+            Ok(true)
+        );
+        persisted_vid = match server.state_bags().get(BagTarget::Global, "pers_veh_id") {
+            Some(BagValue::Int(i)) => NetEntityId(*i as u32),
+            other => panic!("expected pers_veh_id, got {other:?}"),
+        };
+        let eph_vid = match server.state_bags().get(BagTarget::Global, "eph_veh_id") {
+            Some(BagValue::Int(i)) => NetEntityId(*i as u32),
+            other => panic!("expected eph_veh_id, got {other:?}"),
+        };
+        assert!(server.entity_authority().vehicle(persisted_vid).is_some());
+        assert!(server.entity_authority().vehicle(eph_vid).is_some());
+        assert_eq!(
+            server
+                .state_bags()
+                .get(BagTarget::Entity(persisted_vid), "veh:plate"),
+            Some(&BagValue::Str("V2PERS".to_owned()))
+        );
+
+        // Stopping `v22-test-mod` MUST auto-delete `eph_vid` while keeping `persisted_vid`!
+        assert_eq!(server.stop_resource("v22-test-mod"), Ok(true));
+        assert!(
+            server.entity_authority().vehicle(eph_vid).is_none(),
+            "stopping resource must auto-dispose ephemeral vehicles"
+        );
+        assert!(
+            server.entity_authority().vehicle(persisted_vid).is_some(),
+            "persistent vehicle must survive resource stop"
+        );
+
+        alice.disconnect("done");
+        bob.disconnect("done");
+        server.shutdown();
+    }
+
+    // 6. Restart server against the same SQLite v6 DB -> `persisted_vid` + entity state bags
+    //    are hydrated automatically on boot!
+    {
+        let cfg = ServerConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            name: "V2.2 Combat & Veh 2".to_owned(),
+            tick_rate_hz: 50,
+            resources_dir: res_root.clone(),
+            ensured_resources: Vec::new(),
+            db_path: Some(db_path.clone()),
+            enable_anticheat: false,
+            ..ServerConfig::default()
+        };
+        let mut server = Server::bind(cfg).expect("bind server 2");
+        let restored = server
+            .entity_authority()
+            .vehicle(persisted_vid)
+            .expect("persisted vehicle must restore on server boot");
+        assert!((restored.pos[0] - 120.0).abs() < 0.1);
+        assert_eq!(
+            server
+                .state_bags()
+                .get(BagTarget::Entity(persisted_vid), "veh:plate"),
+            Some(&BagValue::Str("V2PERS".to_owned()))
+        );
+        assert_eq!(
+            server
+                .state_bags()
+                .get(BagTarget::Entity(persisted_vid), "veh:color_primary"),
+            Some(&BagValue::Int(0x5B8E1C))
+        );
+        assert_eq!(
+            server
+                .state_bags()
+                .get(BagTarget::Entity(persisted_vid), "veh:locked"),
+            Some(&BagValue::Bool(true))
+        );
+        assert_eq!(
+            server
+                .state_bags()
+                .get(BagTarget::Entity(persisted_vid), "veh:owner_identity"),
+            Some(&BagValue::Str("cta:owner123".to_owned()))
+        );
         server.shutdown();
     }
 

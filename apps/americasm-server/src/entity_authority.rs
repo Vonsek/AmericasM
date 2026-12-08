@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 
-use americasm_proto::{NetEntityId, OwnershipTransfer, PlayerId, VehicleState};
+use americasm_proto::{NetEntityId, OwnershipTransfer, PlayerId, VehicleState, vehicle_flags};
 
 use crate::interest::DEFAULT_ROUTING_BUCKET;
 
@@ -119,6 +119,7 @@ impl EntityAuthority {
         pos: [f32; 3],
         rot_quat: [f32; 4],
         bucket: u32,
+        locked: bool,
     ) {
         if !net_id.is_valid()
             || model == 0
@@ -127,6 +128,7 @@ impl EntityAuthority {
         {
             return;
         }
+        let flags = if locked { vehicle_flags::LOCKED } else { 0 };
         let state = VehicleState {
             net_id,
             owner: PlayerId::NONE,
@@ -136,7 +138,7 @@ impl EntityAuthority {
             vel: [0.0; 3],
             ang_vel: [0.0; 3],
             steer_angle: 0.0,
-            flags: 0,
+            flags,
             seat_occupants: Vec::new(),
         };
         let insert_at = self.find_idx(net_id).unwrap_or_else(|i| i);
@@ -145,6 +147,76 @@ impl EntityAuthority {
         if bucket != DEFAULT_ROUTING_BUCKET {
             self.buckets.insert(net_id, bucket);
         }
+    }
+
+    /// Spawns a server-originated authoritative vehicle (e.g. Lua `SpawnServerVehicle`) with an
+    /// explicit `net_id` (falling back to `alloc_id` if already occupied or `NONE`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_server_vehicle(
+        &mut self,
+        requested_id: NetEntityId,
+        model: u64,
+        pos: [f32; 3],
+        heading: f32,
+        bucket: u32,
+        flags: u16,
+        next_vehicle_id: &mut u32,
+    ) -> Option<NetEntityId> {
+        if model == 0
+            || !pos.iter().all(|c| c.is_finite())
+            || !heading.is_finite()
+            || self.vehicles.len() >= MAX_AUTHORITATIVE_VEHICLES
+        {
+            return None;
+        }
+        let net_id = if requested_id.is_valid() && self.find_idx(requested_id).is_err() {
+            *next_vehicle_id = (*next_vehicle_id).max(requested_id.raw().wrapping_add(1).max(1));
+            requested_id
+        } else {
+            alloc_id(next_vehicle_id, &self.vehicles)
+        };
+        let (sin_h, cos_h) = (heading * 0.5).sin_cos();
+        let state = VehicleState {
+            net_id,
+            owner: PlayerId::NONE,
+            model,
+            pos,
+            rot_quat: [0.0, 0.0, sin_h, cos_h],
+            vel: [0.0; 3],
+            ang_vel: [0.0; 3],
+            steer_angle: 0.0,
+            flags,
+            seat_occupants: Vec::new(),
+        };
+        let insert_at = self.find_idx(net_id).unwrap_or_else(|i| i);
+        self.vehicles.insert(insert_at, state);
+        self.last_active_tick.insert(net_id, self.current_tick);
+        if bucket != DEFAULT_ROUTING_BUCKET {
+            self.buckets.insert(net_id, bucket);
+        }
+        Some(net_id)
+    }
+
+    /// Removes an authoritative vehicle and cleanly releases all seat reservations inside it.
+    pub fn delete_vehicle(&mut self, net_id: NetEntityId) -> bool {
+        let Ok(idx) = self.find_idx(net_id) else {
+            return false;
+        };
+        self.vehicles.remove(idx);
+        self.buckets.remove(&net_id);
+        self.last_active_tick.remove(&net_id);
+        let seated: Vec<(i8, PlayerId)> = self
+            .seat_occupants
+            .iter()
+            .filter_map(|(&(vid, seat), &pid)| (vid == net_id).then_some((seat, pid)))
+            .collect();
+        for (seat, pid) in seated {
+            self.seat_occupants.remove(&(net_id, seat));
+            if self.player_seat.get(&pid) == Some(&(net_id, seat)) {
+                self.player_seat.remove(&pid);
+            }
+        }
+        true
     }
 
     /// Counts authoritative vehicles in `bucket` within `radius_m` meters of `pos`.
@@ -499,6 +571,24 @@ impl EntityAuthority {
             if veh_bucket != sender_bucket {
                 return Err(VehicleAuthError::NotOwner(existing_owner));
             }
+            // Non-driver passengers (`seat_idx > 0`) MUST NEVER override vehicle transforms,
+            // even if they previously owned the vehicle before moving into a passenger seat!
+            if self
+                .player_seat
+                .get(&sender)
+                .is_some_and(|&(vid, seat)| vid == net_id && seat > DRIVER_SEAT_IDX)
+            {
+                return Err(VehicleAuthError::NotOwner(
+                    self.seat_occupant(net_id, DRIVER_SEAT_IDX)
+                        .unwrap_or(existing_owner),
+                ));
+            }
+            // If another player holds the authoritative driver seat (`seat_idx == 0`), reject.
+            if let Some(driver) = self.seat_occupant(net_id, DRIVER_SEAT_IDX)
+                && driver != sender
+            {
+                return Err(VehicleAuthError::NotOwner(driver));
+            }
             if existing_owner.is_valid() && existing_owner != sender {
                 let sender_is_driver = self.seat_occupant(net_id, DRIVER_SEAT_IDX) == Some(sender);
                 if !sender_is_driver {
@@ -576,6 +666,21 @@ impl EntityAuthority {
                 // Strict cross-bucket isolation: never allow a peer in another bucket to hijack or mutate!
                 if veh_bucket != sender_bucket {
                     return Err(VehicleAuthError::NotOwner(existing_owner));
+                }
+                if self
+                    .player_seat
+                    .get(&sender)
+                    .is_some_and(|&(vid, seat)| vid == net_id && seat > DRIVER_SEAT_IDX)
+                {
+                    return Err(VehicleAuthError::NotOwner(
+                        self.seat_occupant(net_id, DRIVER_SEAT_IDX)
+                            .unwrap_or(existing_owner),
+                    ));
+                }
+                if let Some(driver) = self.seat_occupant(net_id, DRIVER_SEAT_IDX)
+                    && driver != sender
+                {
+                    return Err(VehicleAuthError::NotOwner(driver));
                 }
                 if existing_owner.is_valid() && existing_owner != sender {
                     // Permit clean driver takeover ONLY when sender holds seat 0 (and old owner is not in seat 0).
@@ -1057,5 +1162,94 @@ mod tests {
             auth.try_reserve_seat_checked(PlayerId(2), 0, [103.0, 200.0, 10.0], net_id, 1),
             Ok(None)
         );
+    }
+
+    #[test]
+    fn v2_2_passenger_seat_cannot_override_vehicle_transforms() {
+        let mut auth = EntityAuthority::new();
+        let mut next_id = 1;
+        let base_veh = VehicleState {
+            model: 0x4128_94d2,
+            pos: [50.0, 60.0, 10.0],
+            ..VehicleState::default()
+        };
+        let (net_id, _) = auth
+            .register_or_update_in_bucket(PlayerId(1), 0, base_veh.clone(), &mut next_id)
+            .expect("register vehicle");
+        assert_eq!(auth.try_reserve_seat(PlayerId(1), net_id, 0), Ok(None));
+        assert_eq!(auth.try_reserve_seat(PlayerId(2), net_id, 1), Ok(None));
+
+        // Passenger (Player 2, seat 1) MUST be rejected by BOTH checked & unchecked updates!
+        let spoof_by_p2 = VehicleState {
+            net_id,
+            pos: [52.0, 60.0, 10.0],
+            ..base_veh.clone()
+        };
+        assert_eq!(
+            auth.register_or_update_checked(
+                PlayerId(2),
+                0,
+                Some([50.0, 60.0, 10.0]),
+                spoof_by_p2.clone(),
+                0.2,
+                &mut next_id
+            ),
+            Err(VehicleAuthError::NotOwner(PlayerId(1)))
+        );
+        assert_eq!(
+            auth.register_or_update_in_bucket(PlayerId(2), 0, spoof_by_p2, &mut next_id),
+            Err(VehicleAuthError::NotOwner(PlayerId(1)))
+        );
+
+        // Even if original owner (Player 1) moves to passenger seat 1 while seat 0 is empty,
+        // non-driver (`seat_idx > 0`) MUST STILL be rejected!
+        assert_eq!(auth.release_player_seat(PlayerId(2)), Some((net_id, 1)));
+        assert_eq!(auth.try_reserve_seat(PlayerId(1), net_id, 1), Ok(None));
+        let spoof_by_owner_passenger = VehicleState {
+            net_id,
+            pos: [51.0, 60.0, 10.0],
+            ..base_veh.clone()
+        };
+        assert!(
+            auth.register_or_update_checked(
+                PlayerId(1),
+                0,
+                Some([50.0, 60.0, 10.0]),
+                spoof_by_owner_passenger.clone(),
+                0.2,
+                &mut next_id
+            )
+            .is_err(),
+            "owner seated as passenger (seat_idx > 0) must not override vehicle transform"
+        );
+        assert!(
+            auth.register_or_update_in_bucket(
+                PlayerId(1),
+                0,
+                spoof_by_owner_passenger,
+                &mut next_id
+            )
+            .is_err()
+        );
+
+        // Returning to driver seat 0 restores transform authority cleanly.
+        assert_eq!(auth.try_reserve_seat(PlayerId(1), net_id, 0), Ok(None));
+        let valid_driver = VehicleState {
+            net_id,
+            pos: [51.0, 60.0, 10.0],
+            ..base_veh
+        };
+        assert_eq!(
+            auth.register_or_update_checked(
+                PlayerId(1),
+                0,
+                Some([50.0, 60.0, 10.0]),
+                valid_driver,
+                0.2,
+                &mut next_id
+            ),
+            Ok((net_id, false))
+        );
+        assert_eq!(auth.vehicle(net_id).unwrap().pos, [51.0, 60.0, 10.0]);
     }
 }

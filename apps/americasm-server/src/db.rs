@@ -42,10 +42,10 @@ pub const LUA_DB_TIMEOUT: Duration = Duration::from_millis(25);
 const FLUSH_DB_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Latest schema migration version applied by [`ServerDb`].
-pub const CURRENT_SCHEMA_VERSION: i64 = 5;
+pub const CURRENT_SCHEMA_VERSION: i64 = 6;
 
 /// Persisted world vehicle record stored in SQLite WAL (`world_vehicles`) so synced & parked
-/// vehicles survive player relogs and server restarts.
+/// vehicles and their metadata survive player relogs and server restarts.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PersistedWorldVehicle {
     pub net_id: u32,
@@ -53,6 +53,13 @@ pub struct PersistedWorldVehicle {
     pub pos: [f32; 3],
     pub rot_quat: [f32; 4],
     pub routing_bucket: u32,
+    pub plate: String,
+    pub color_primary: i32,
+    pub color_secondary: i32,
+    pub body_health: f32,
+    pub engine_health: f32,
+    pub locked: bool,
+    pub owner_identity: String,
 }
 
 /// Initial snapshot loaded from SQLite WAL (and optional legacy `.json` auto-import) on boot.
@@ -667,6 +674,29 @@ fn run_migrations(conn: &mut Connection) -> Result<i64, String> {
             .map_err(|e| format!("migration v5 commit failed: {e}"))?;
     }
 
+    if current < 6 {
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| format!("migration v6 begin failed: {e}"))?;
+        tx.execute_batch(
+            "ALTER TABLE world_vehicles ADD COLUMN plate TEXT NOT NULL DEFAULT '';
+             ALTER TABLE world_vehicles ADD COLUMN color_primary INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE world_vehicles ADD COLUMN color_secondary INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE world_vehicles ADD COLUMN body_health REAL NOT NULL DEFAULT 1000.0;
+             ALTER TABLE world_vehicles ADD COLUMN engine_health REAL NOT NULL DEFAULT 1000.0;
+             ALTER TABLE world_vehicles ADD COLUMN locked INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE world_vehicles ADD COLUMN owner_identity TEXT NOT NULL DEFAULT '';",
+        )
+        .map_err(|e| format!("migration v6 DDL failed: {e}"))?;
+        tx.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, name, applied_unix_secs) VALUES (?1, ?2, ?3)",
+            params![6i64, "006_world_vehicles_metadata", now_unix_i64()],
+        )
+        .map_err(|e| format!("migration v6 record failed: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("migration v6 commit failed: {e}"))?;
+    }
+
     Ok(CURRENT_SCHEMA_VERSION)
 }
 
@@ -1058,10 +1088,22 @@ fn replace_world_vehicles_in_tx(
     tx.execute("DELETE FROM world_vehicles", [])
         .map_err(|e| format!("clear world_vehicles failed: {e}"))?;
     for v in vehicles {
+        let body_hp = if v.body_health.is_finite() {
+            v.body_health.clamp(0.0, 1000.0)
+        } else {
+            1000.0
+        };
+        let engine_hp = if v.engine_health.is_finite() {
+            v.engine_health.clamp(0.0, 1000.0)
+        } else {
+            1000.0
+        };
         tx.execute(
             "INSERT OR REPLACE INTO world_vehicles (
-                 net_id, model, pos_x, pos_y, pos_z, qx, qy, qz, qw, routing_bucket, updated_unix_secs
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                 net_id, model, pos_x, pos_y, pos_z, qx, qy, qz, qw, routing_bucket,
+                 plate, color_primary, color_secondary, body_health, engine_health, locked, owner_identity,
+                 updated_unix_secs
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
             params![
                 i64::from(v.net_id),
                 v.model as i64,
@@ -1073,6 +1115,13 @@ fn replace_world_vehicles_in_tx(
                 f64::from(v.rot_quat[2]),
                 f64::from(v.rot_quat[3]),
                 i64::from(v.routing_bucket),
+                v.plate,
+                i64::from(v.color_primary),
+                i64::from(v.color_secondary),
+                f64::from(body_hp),
+                f64::from(engine_hp),
+                i64::from(v.locked),
+                v.owner_identity,
                 now,
             ],
         )
@@ -1084,7 +1133,8 @@ fn replace_world_vehicles_in_tx(
 fn load_world_vehicles(conn: &Connection) -> Result<Vec<PersistedWorldVehicle>, String> {
     let mut stmt = conn
         .prepare(
-            "SELECT net_id, model, pos_x, pos_y, pos_z, qx, qy, qz, qw, routing_bucket
+            "SELECT net_id, model, pos_x, pos_y, pos_z, qx, qy, qz, qw, routing_bucket,
+                    plate, color_primary, color_secondary, body_health, engine_health, locked, owner_identity
              FROM world_vehicles ORDER BY net_id ASC",
         )
         .map_err(|e| format!("prepare load_world_vehicles failed: {e}"))?;
@@ -1093,6 +1143,8 @@ fn load_world_vehicles(conn: &Connection) -> Result<Vec<PersistedWorldVehicle>, 
             let net_id_i64: i64 = row.get(0)?;
             let model_i64: i64 = row.get(1)?;
             let bucket_i64: i64 = row.get(9)?;
+            let body_f64: f64 = row.get(13)?;
+            let engine_f64: f64 = row.get(14)?;
             Ok(PersistedWorldVehicle {
                 net_id: net_id_i64.clamp(0, i64::from(u32::MAX)) as u32,
                 model: model_i64 as u64,
@@ -1108,6 +1160,21 @@ fn load_world_vehicles(conn: &Connection) -> Result<Vec<PersistedWorldVehicle>, 
                     row.get::<_, f64>(8)? as f32,
                 ],
                 routing_bucket: bucket_i64.clamp(0, i64::from(u32::MAX)) as u32,
+                plate: row.get(10)?,
+                color_primary: row.get::<_, i64>(11)?.clamp(0, i64::from(i32::MAX)) as i32,
+                color_secondary: row.get::<_, i64>(12)?.clamp(0, i64::from(i32::MAX)) as i32,
+                body_health: if body_f64.is_finite() {
+                    (body_f64 as f32).clamp(0.0, 1000.0)
+                } else {
+                    1000.0
+                },
+                engine_health: if engine_f64.is_finite() {
+                    (engine_f64 as f32).clamp(0.0, 1000.0)
+                } else {
+                    1000.0
+                },
+                locked: row.get::<_, i64>(15)? != 0,
+                owner_identity: row.get(16)?,
             })
         })
         .map_err(|e| format!("query load_world_vehicles failed: {e}"))?;
@@ -1455,7 +1522,7 @@ mod tests {
         let _ = fs::remove_file(&tmp);
         let (mut db, snap) = ServerDb::open(&tmp, None, None, None).expect("open v5 db");
         assert_eq!(snap.schema_version, CURRENT_SCHEMA_VERSION);
-        assert_eq!(CURRENT_SCHEMA_VERSION, 5);
+        assert_eq!(CURRENT_SCHEMA_VERSION, 6);
 
         let handle = db.handle();
         assert!(
@@ -1495,6 +1562,84 @@ mod tests {
             "admin.nuke".to_owned(),
             false
         )));
+        let _ = db2.shutdown();
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn migration_v6_persists_world_vehicles_metadata_and_upgrades_v5() {
+        let tmp = std::env::temp_dir().join(format!(
+            "larp_db_v6_veh_meta_{}.db",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&tmp);
+
+        // 1. Seed a genuine v5 database (world_vehicles without metadata columns) and verify
+        //    automatic additive upgrade to v6 preserves existing rows with defaults.
+        {
+            let mut conn = Connection::open(&tmp).expect("create legacy v5 db");
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_unix_secs INTEGER NOT NULL);
+                 INSERT INTO schema_migrations VALUES (1, '001_initial_core_tables', 1),
+                                                      (2, '002_economy_custom_accounts', 1),
+                                                      (3, '003_whitelist_table', 1),
+                                                      (4, '004_world_vehicles_table', 1),
+                                                      (5, '005_ace_tables', 1);
+                 CREATE TABLE characters (cta_id TEXT PRIMARY KEY, locked INTEGER NOT NULL, first_name TEXT NOT NULL, last_name TEXT NOT NULL, ped_model INTEGER NOT NULL, hair_style INTEGER NOT NULL, hair_color INTEGER NOT NULL, beard_style INTEGER NOT NULL, top_drawable INTEGER NOT NULL, top_texture INTEGER NOT NULL, pants_drawable INTEGER NOT NULL, pants_texture INTEGER NOT NULL, shoes_drawable INTEGER NOT NULL, shoes_texture INTEGER NOT NULL, accessories_drawable INTEGER NOT NULL, accessories_texture INTEGER NOT NULL, updated_unix_secs INTEGER NOT NULL);
+                 CREATE TABLE economy_accounts (cta_id TEXT PRIMARY KEY, cash INTEGER NOT NULL, bank INTEGER NOT NULL, max_weight REAL NOT NULL, weapons_csv TEXT NOT NULL, items_csv TEXT NOT NULL, custom_accounts_csv TEXT NOT NULL DEFAULT '', updated_unix_secs INTEGER NOT NULL);
+                 CREATE TABLE bans (id INTEGER PRIMARY KEY AUTOINCREMENT, identity_id TEXT, ip TEXT, reason TEXT NOT NULL, created_unix_secs INTEGER NOT NULL, expires_unix_secs INTEGER);
+                 CREATE TABLE whitelist (cta_id TEXT PRIMARY KEY, added_unix_secs INTEGER NOT NULL);
+                 CREATE TABLE world_vehicles (net_id INTEGER PRIMARY KEY, model INTEGER NOT NULL, pos_x REAL NOT NULL, pos_y REAL NOT NULL, pos_z REAL NOT NULL, qx REAL NOT NULL, qy REAL NOT NULL, qz REAL NOT NULL, qw REAL NOT NULL, routing_bucket INTEGER NOT NULL DEFAULT 0, updated_unix_secs INTEGER NOT NULL);
+                 CREATE TABLE ace_principals (child_principal TEXT NOT NULL, parent_principal TEXT NOT NULL, created_unix_secs INTEGER NOT NULL, PRIMARY KEY (child_principal, parent_principal));
+                 CREATE TABLE ace_rules (principal TEXT NOT NULL, object TEXT NOT NULL, allow INTEGER NOT NULL, created_unix_secs INTEGER NOT NULL, PRIMARY KEY (principal, object));
+                 INSERT INTO world_vehicles VALUES (7, 4660, 10.0, 20.0, 30.0, 0.0, 0.0, 0.0, 1.0, 0, 100);",
+            )
+            .expect("seed v5 schema");
+            let ver = run_migrations(&mut conn).expect("upgrade v5 -> v6");
+            assert_eq!(ver, 6);
+        }
+
+        // 2. Open with ServerDb: legacy row survives with v6 defaults.
+        let (mut db, snap) = ServerDb::open(&tmp, None, None, None).expect("open upgraded v6 db");
+        assert_eq!(snap.schema_version, 6);
+        assert_eq!(snap.world_vehicles.len(), 1);
+        assert_eq!(snap.world_vehicles[0].net_id, 7);
+        assert_eq!(snap.world_vehicles[0].plate, "");
+        assert_eq!(snap.world_vehicles[0].body_health, 1000.0);
+        assert_eq!(snap.world_vehicles[0].engine_health, 1000.0);
+        assert!(!snap.world_vehicles[0].locked);
+
+        // 3. Persist rich v6 vehicle metadata and verify roundtrip across restart.
+        db.enqueue_replace_world_vehicles(vec![PersistedWorldVehicle {
+            net_id: 42,
+            model: 0x4128_94d2,
+            pos: [120.5, -340.25, 28.0],
+            rot_quat: [0.0, 0.0, 0.5, 0.866_025_4],
+            routing_bucket: 2,
+            plate: "EMS007".to_owned(),
+            color_primary: 0x5B8E1C,
+            color_secondary: 0x171A21,
+            body_health: 875.5,
+            engine_health: 920.0,
+            locked: true,
+            owner_identity: "cta:00112233445566778899aabbccddeeff".to_owned(),
+        }]);
+        db.flush().expect("flush v6 vehicles");
+        db.shutdown().expect("shutdown");
+
+        let (mut db2, snap2) = ServerDb::open(&tmp, None, None, None).expect("reopen v6 db");
+        assert_eq!(snap2.world_vehicles.len(), 1);
+        let v = &snap2.world_vehicles[0];
+        assert_eq!(v.net_id, 42);
+        assert_eq!(v.plate, "EMS007");
+        assert_eq!(v.color_primary, 0x5B8E1C);
+        assert_eq!(v.color_secondary, 0x171A21);
+        assert!((v.body_health - 875.5).abs() < 1e-3);
+        assert!((v.engine_health - 920.0).abs() < 1e-3);
+        assert!(v.locked);
+        assert_eq!(v.owner_identity, "cta:00112233445566778899aabbccddeeff");
+        assert_eq!(v.routing_bucket, 2);
+
         let _ = db2.shutdown();
         let _ = fs::remove_file(&tmp);
     }

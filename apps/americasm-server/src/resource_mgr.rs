@@ -15,7 +15,7 @@ use americasm_script_lua::sandbox::LuaSandboxConfig;
 use americasm_scripting::{
     AceEngine, CapabilityPolicy, DbBridge, DeferralAction, EconomyBridge, HttpBridge,
     InMemoryHostApi, OutboundEvent, ResourceMetrics, RoutingBucketOp, ScriptError, ScriptEvent,
-    ScriptHostApi, ScriptRuntime, ScriptSide, ScriptValue, decode_script_args,
+    ScriptHostApi, ScriptRuntime, ScriptSide, ScriptValue, ServerWorldOp, decode_script_args,
 };
 
 /// Built-in reliable NetEvent name broadcast on resource hot-reload with BLAKE3 delta JSON.
@@ -27,6 +27,7 @@ pub struct ScriptFlush {
     pub outbound_events: Vec<OutboundEvent>,
     pub dirty_state_bags: Vec<(BagTarget, String, BagValue, bool)>,
     pub routing_bucket_ops: Vec<RoutingBucketOp>,
+    pub world_ops: Vec<ServerWorldOp>,
     pub deferral_actions: Vec<DeferralAction>,
     pub replicated_convars: Vec<(String, String)>,
     pub logs: Vec<(String, String)>,
@@ -283,6 +284,12 @@ impl ResourceManager {
         self.runtime.sync_routing_buckets(bucket_map);
     }
 
+    /// Synchronizes the monotonic next entity ID hint into the scripting host so `SpawnServerVehicle`
+    /// allocates collision-free `NetEntityId`s synchronously.
+    pub fn sync_next_entity_id(&self, next_id: u32) {
+        self.host.set_next_entity_id_hint(next_id);
+    }
+
     /// Synchronizes connected players' verified Ed25519 `cta:<hex>` identities into server Lua VMs
     /// for `GetPlayerIdentifier(playerId)` (`SEC-05`).
     pub fn sync_player_identities(&self, identities: BTreeMap<PlayerId, String>) {
@@ -408,6 +415,7 @@ impl ResourceManager {
         );
         let dirty_state_bags = self.host.drain_dirty_state_bags();
         let routing_bucket_ops = self.host.drain_routing_bucket_ops();
+        let world_ops = self.host.drain_world_ops();
         let deferral_actions = self.host.drain_deferral_actions();
         let replicated_convars: Vec<(String, String)> = self
             .host
@@ -421,6 +429,7 @@ impl ResourceManager {
             outbound_events: remaining_outbound,
             dirty_state_bags,
             routing_bucket_ops,
+            world_ops,
             deferral_actions,
             replicated_convars,
             logs: all_logs,

@@ -178,6 +178,74 @@ pub enum RoutingBucketOp {
     Entity(NetEntityId, u32),
 }
 
+/// Optional metadata supplied to server Lua `SpawnServerVehicle(modelHash, x, y, z, heading, opts)`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpawnVehicleOpts {
+    pub plate: String,
+    pub color_primary: i32,
+    pub color_secondary: i32,
+    pub body_health: f32,
+    pub engine_health: f32,
+    pub locked: bool,
+    pub owner_identity: String,
+    pub routing_bucket: u32,
+    pub persist: bool,
+}
+
+impl Default for SpawnVehicleOpts {
+    fn default() -> Self {
+        Self {
+            plate: String::new(),
+            color_primary: 0,
+            color_secondary: 0,
+            body_health: 1000.0,
+            engine_health: 1000.0,
+            locked: false,
+            owner_identity: String::new(),
+            routing_bucket: 0,
+            persist: false,
+        }
+    }
+}
+
+/// Queued server-authoritative combat, vehicle, and world-door mutation emitted by server Lua.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ServerWorldOp {
+    RevivePlayer {
+        target_id: PlayerId,
+        health: f32,
+    },
+    SetPlayerHealth {
+        target_id: PlayerId,
+        health: f32,
+    },
+    GivePlayerWeapon {
+        target_id: PlayerId,
+        weapon_hash: u32,
+        ammo: u32,
+    },
+    RemovePlayerWeapon {
+        target_id: PlayerId,
+        weapon_hash: u32,
+    },
+    SpawnServerVehicle {
+        resource: String,
+        net_id: NetEntityId,
+        model_hash: u64,
+        pos: [f32; 3],
+        heading: f32,
+        opts: SpawnVehicleOpts,
+    },
+    DeleteServerVehicle {
+        net_id: NetEntityId,
+    },
+    SetDoorState {
+        door_hash: u32,
+        locked: bool,
+        open_ratio: f32,
+    },
+}
+
 /// Lifecycle action emitted by a `playerConnecting` deferral handler.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DeferralKind {
@@ -381,6 +449,8 @@ struct HostState {
     player_in_vehicle: BTreeMap<PlayerId, bool>,
     player_buckets: BTreeMap<PlayerId, u32>,
     routing_bucket_ops: Vec<RoutingBucketOp>,
+    world_ops: Vec<ServerWorldOp>,
+    next_entity_id: u32,
     deferral_actions: Vec<DeferralAction>,
     local_player: Option<LocalPlayerSnapshot>,
     blips: BTreeMap<u32, ScriptBlip>,
@@ -435,6 +505,8 @@ impl InMemoryHostApi {
                 player_in_vehicle: BTreeMap::new(),
                 player_buckets: BTreeMap::new(),
                 routing_bucket_ops: Vec::new(),
+                world_ops: Vec::new(),
+                next_entity_id: 1,
                 deferral_actions: Vec::new(),
                 local_player: None,
                 blips: BTreeMap::new(),
@@ -670,6 +742,17 @@ impl InMemoryHostApi {
 
     pub fn drain_routing_bucket_ops(&self) -> Vec<RoutingBucketOp> {
         std::mem::take(&mut self.inner.lock().expect("host lock").routing_bucket_ops)
+    }
+
+    /// Synchronizes the monotonic next vehicle/entity ID hint from the authoritative server.
+    pub fn set_next_entity_id_hint(&self, next_id: u32) {
+        let mut st = self.inner.lock().expect("host lock");
+        st.next_entity_id = st.next_entity_id.max(next_id.max(1));
+    }
+
+    /// Drains queued server-authoritative combat, vehicle, and world-door ops emitted by Lua.
+    pub fn drain_world_ops(&self) -> Vec<ServerWorldOp> {
+        std::mem::take(&mut self.inner.lock().expect("host lock").world_ops)
     }
 
     /// Updates optional per-player heading, health, and vehicle occupancy telemetry.
@@ -1135,6 +1218,210 @@ impl ScriptHostApi for InMemoryHostApi {
         Ok(())
     }
 
+    fn revive_player(
+        &self,
+        _resource: &str,
+        target_id: PlayerId,
+        health: f32,
+    ) -> Result<bool, ScriptError> {
+        if !target_id.is_valid() || !health.is_finite() {
+            return Ok(false);
+        }
+        let clamped = health.clamp(1.0, 200.0);
+        let mut st = self.inner.lock().expect("host lock");
+        if st.world_ops.len() < 512 {
+            st.world_ops.push(ServerWorldOp::RevivePlayer {
+                target_id,
+                health: clamped,
+            });
+        }
+        Ok(true)
+    }
+
+    fn set_player_health(
+        &self,
+        _resource: &str,
+        target_id: PlayerId,
+        health: f32,
+    ) -> Result<bool, ScriptError> {
+        if !target_id.is_valid() || !health.is_finite() {
+            return Ok(false);
+        }
+        let clamped = health.clamp(0.0, 200.0);
+        let mut st = self.inner.lock().expect("host lock");
+        st.player_healths.insert(target_id, clamped);
+        if st.world_ops.len() < 512 {
+            st.world_ops.push(ServerWorldOp::SetPlayerHealth {
+                target_id,
+                health: clamped,
+            });
+        }
+        Ok(true)
+    }
+
+    fn give_player_weapon(
+        &self,
+        _resource: &str,
+        target_id: PlayerId,
+        weapon_hash: u32,
+        ammo: u32,
+    ) -> Result<bool, ScriptError> {
+        if !target_id.is_valid() || weapon_hash == 0 {
+            return Ok(false);
+        }
+        let mut st = self.inner.lock().expect("host lock");
+        if st.world_ops.len() < 512 {
+            st.world_ops.push(ServerWorldOp::GivePlayerWeapon {
+                target_id,
+                weapon_hash,
+                ammo: ammo.min(9999),
+            });
+        }
+        Ok(true)
+    }
+
+    fn remove_player_weapon(
+        &self,
+        _resource: &str,
+        target_id: PlayerId,
+        weapon_hash: u32,
+    ) -> Result<bool, ScriptError> {
+        if !target_id.is_valid() || weapon_hash == 0 {
+            return Ok(false);
+        }
+        let mut st = self.inner.lock().expect("host lock");
+        if st.world_ops.len() < 512 {
+            st.world_ops.push(ServerWorldOp::RemovePlayerWeapon {
+                target_id,
+                weapon_hash,
+            });
+        }
+        Ok(true)
+    }
+
+    fn spawn_server_vehicle(
+        &self,
+        resource: &str,
+        model_hash: u64,
+        pos: [f32; 3],
+        heading: f32,
+        opts: SpawnVehicleOpts,
+    ) -> Result<NetEntityId, ScriptError> {
+        let next = self.next_entity_id_hint();
+        self.spawn_server_vehicle_with_id(
+            resource,
+            NetEntityId(next),
+            model_hash,
+            pos,
+            heading,
+            opts,
+        )
+    }
+
+    fn spawn_server_vehicle_with_id(
+        &self,
+        resource: &str,
+        net_id: NetEntityId,
+        model_hash: u64,
+        pos: [f32; 3],
+        heading: f32,
+        mut opts: SpawnVehicleOpts,
+    ) -> Result<NetEntityId, ScriptError> {
+        self.check_capability(resource, ResourceCapability::EntitySpawn)?;
+        if model_hash == 0 || !pos.iter().all(|v| v.is_finite()) || !heading.is_finite() {
+            return Err(ScriptError::InvalidPayload(
+                "SpawnServerVehicle requires non-zero modelHash and finite coordinates".to_owned(),
+            ));
+        }
+        opts.plate = truncate_utf8(opts.plate.trim(), 16).to_owned();
+        opts.owner_identity = truncate_utf8(opts.owner_identity.trim(), 96).to_owned();
+        opts.body_health = if opts.body_health.is_finite() {
+            opts.body_health.clamp(0.0, 1000.0)
+        } else {
+            1000.0
+        };
+        opts.engine_health = if opts.engine_health.is_finite() {
+            opts.engine_health.clamp(0.0, 1000.0)
+        } else {
+            1000.0
+        };
+        let mut st = self.inner.lock().expect("host lock");
+        let assigned = if net_id.is_valid() {
+            net_id
+        } else {
+            NetEntityId(st.next_entity_id.max(1))
+        };
+        st.next_entity_id = st.next_entity_id.max(assigned.raw().wrapping_add(1).max(1));
+        if !opts.persist {
+            let _ = st
+                .ownership
+                .remove_matching(resource, |k| matches!(k, OwnedKind::EphemeralVehicle(id) if *id == assigned));
+            st.ownership
+                .register(resource, OwnedKind::EphemeralVehicle(assigned));
+        }
+        if st.world_ops.len() < 512 {
+            st.world_ops.push(ServerWorldOp::SpawnServerVehicle {
+                resource: resource.to_owned(),
+                net_id: assigned,
+                model_hash,
+                pos,
+                heading,
+                opts,
+            });
+        }
+        Ok(assigned)
+    }
+
+    fn next_entity_id_hint(&self) -> u32 {
+        self.inner.lock().expect("host lock").next_entity_id.max(1)
+    }
+
+    fn delete_server_vehicle(
+        &self,
+        resource: &str,
+        net_id: NetEntityId,
+    ) -> Result<bool, ScriptError> {
+        self.check_capability(resource, ResourceCapability::EntitySpawn)?;
+        if !net_id.is_valid() {
+            return Ok(false);
+        }
+        let mut st = self.inner.lock().expect("host lock");
+        let _ = st
+            .ownership
+            .remove_matching(resource, |k| matches!(k, OwnedKind::EphemeralVehicle(id) if *id == net_id));
+        if st.world_ops.len() < 512 {
+            st.world_ops
+                .push(ServerWorldOp::DeleteServerVehicle { net_id });
+        }
+        Ok(true)
+    }
+
+    fn set_door_state(
+        &self,
+        _resource: &str,
+        door_hash: u32,
+        locked: bool,
+        open_ratio: f32,
+    ) -> Result<bool, ScriptError> {
+        if door_hash == 0 {
+            return Ok(false);
+        }
+        let clamped_ratio = if open_ratio.is_finite() {
+            open_ratio.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let mut st = self.inner.lock().expect("host lock");
+        if st.world_ops.len() < 512 {
+            st.world_ops.push(ServerWorldOp::SetDoorState {
+                door_hash,
+                locked,
+                open_ratio: clamped_ratio,
+            });
+        }
+        Ok(true)
+    }
+
     fn shop_zones(&self) -> Vec<ShopZone> {
         self.inner.lock().expect("host lock").shop_zones.clone()
     }
@@ -1545,6 +1832,14 @@ impl ScriptHostApi for InMemoryHostApi {
         st.state_bag_watchers.retain(|_, owner| owner != resource);
         st.resource_capabilities.remove(resource);
         let _ = st.ace.lock().expect("ace lock").revoke_resource(resource);
+        for (_, kind) in &report.disposed {
+            if let OwnedKind::EphemeralVehicle(net_id) = kind
+                && st.world_ops.len() < 512
+            {
+                st.world_ops
+                    .push(ServerWorldOp::DeleteServerVehicle { net_id: *net_id });
+            }
+        }
         if report.released_nui_focus {
             st.nui_focus_updates.push(NuiFocusUpdate {
                 resource: resource.to_owned(),

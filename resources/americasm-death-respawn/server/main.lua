@@ -128,6 +128,9 @@ local function revivePlayer(medicSrc, targetPlayerId)
         return false, "target player is not downed"
     end
     clearDownedState(targetPid)
+    if type(RevivePlayer) == "function" then
+        RevivePlayer(targetPid, 100.0)
+    end
     TriggerClientEvent("cta:death:revived", targetPid, { by = medicSrc })
     TriggerClientEvent("cta:ui:chatMessage", targetPid, "Medical", "You have been revived by medical personnel.")
     return true, "revived #" .. tostring(targetPid)
@@ -172,10 +175,17 @@ RegisterNetEvent("cta:death:requestRespawn", function()
     end
 end)
 
-AddEventHandler("playerDied", function(playerId, x, y, z)
+AddEventHandler("playerDied", function(playerId, a, b, c, d, e)
     local pid = parsePlayerId(playerId) or parsePlayerId(source)
     if pid ~= nil then
-        markPlayerDowned(pid, tonumber(x), tonumber(y), tonumber(z))
+        -- Support both V2.2 6-arg `(victimId, killerId, weaponHash, x, y, z)` and legacy 4-arg `(playerId, x, y, z)`.
+        local x, y, z
+        if d ~= nil and e ~= nil then
+            x, y, z = tonumber(c), tonumber(d), tonumber(e)
+        else
+            x, y, z = tonumber(a), tonumber(b), tonumber(c)
+        end
+        markPlayerDowned(pid, x, y, z)
     end
 end)
 

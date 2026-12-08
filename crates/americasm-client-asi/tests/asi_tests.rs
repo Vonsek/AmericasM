@@ -743,11 +743,12 @@ fn standalone_world_sync_math_guards_veh_crash_log_and_host_abi() {
     let norm_var = normalize_streamed_var12([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 3, 12]);
     assert_eq!(norm_var[0x0a], 1);
 
-    // 2. Entity handle/vtable guard validates live ped & vehicle memory safely.
+    // 2. Entity handle/vtable guard validates live ped & vehicle memory safely (`ENTITY_TYPE_OFF = 0x30`,
+    //    `ENTITY_TYPE_PED = 3`, `ENTITY_TYPE_VEHICLE = 2`).
     let fake_vtable = 0x1400_1234usize;
     let mut fake_ped = [0u8; 0x100];
     fake_ped[0..8].copy_from_slice(&fake_vtable.to_le_bytes());
-    fake_ped[0x0a] = 4; // ENTITY_TYPE_PED
+    fake_ped[0x30] = 3; // ENTITY_TYPE_PED
     fake_ped[0x9c..0xa0].copy_from_slice(&0x1234_5678u32.to_le_bytes());
     let ped_addr = fake_ped.as_ptr() as usize;
     assert!(is_valid_ped_entity(ped_addr, 0x1234_5678, fake_vtable));
@@ -755,7 +756,7 @@ fn standalone_world_sync_math_guards_veh_crash_log_and_host_abi() {
     assert!(!is_valid_vehicle_entity(ped_addr, 0x1234_5678, fake_vtable));
 
     let mut fake_veh = fake_ped;
-    fake_veh[0x0a] = 3; // ENTITY_TYPE_VEHICLE
+    fake_veh[0x30] = 2; // ENTITY_TYPE_VEHICLE
     assert!(is_valid_vehicle_entity(
         fake_veh.as_ptr() as usize,
         0x1234_5678,
@@ -2719,4 +2720,241 @@ lib.inputDialog("Order", { { type = "number", label = "Qty", default = 1 } })
 
     mgr.unload_all();
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn v2_2_resolved_combat_vehicle_sync_group2_and_group3_aobs_present_and_graceful() {
+    use americasm::discovery::ResolvedCombatVehicleSync;
+    use americasm_aob::Pattern;
+
+    // 1. Empty map degrades gracefully (`Option<usize>` -> all None, 0 resolved).
+    let empty = ResolvedCombatVehicleSync::from_symbol_map(&HashMap::new());
+    assert_eq!(empty.resolved_count(), 0);
+    assert!(empty.ped_comp_weapon_get.is_none());
+    assert!(empty.ped_warp_into_vehicle_seat.is_none());
+
+    // 2. Live `americasm-signatures.toml` contains all 31 PE-verified Group 2 & Group 3 AOBs
+    //    with valid masked byte patterns and zero duplicate signature names.
+    let toml_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("americasm-signatures.toml");
+    let toml_text = std::fs::read_to_string(&toml_path).expect("read americasm-signatures.toml");
+
+    let mut names = std::collections::HashSet::new();
+    let mut mock_map = HashMap::new();
+    let mut cur_name: Option<String> = None;
+    for line in toml_text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("name = \"")
+            && let Some(n) = rest.strip_suffix('"')
+        {
+            assert!(
+                names.insert(n.to_owned()),
+                "duplicate signature name '{n}' in americasm-signatures.toml"
+            );
+            cur_name = Some(n.to_owned());
+        } else if let Some(rest) = trimmed.strip_prefix("pattern = \"")
+            && let Some(pat) = rest.strip_suffix('"')
+        {
+            Pattern::parse_tls_safe(pat).unwrap_or_else(|e| {
+                panic!(
+                    "invalid AOB pattern for '{}': {e}",
+                    cur_name.as_deref().unwrap_or("?")
+                )
+            });
+            if let Some(ref n) = cur_name {
+                mock_map.insert(n.clone(), 0x10_0000 + mock_map.len() * 0x10);
+            }
+        }
+    }
+
+    let expected_v2_2 = [
+        // Group 2: Combat, weapons, health
+        "ped_comp_weapon_get",
+        "ped_get_equipped_weapon_in_slot",
+        "weapon_info_get",
+        "item_info_get",
+        "weapon_set_equipped_info",
+        "weapon_ensure_unarmed",
+        "unarmed_weapon_info",
+        "entity_get_health",
+        "entity_get_dead_threshold",
+        "ped_set_health",
+        "entity_set_invincible",
+        "entity_clear_armor",
+        "entity_add_armor",
+        "entity_is_dead_or_fatal",
+        // Group 3: Multi-passenger seats, doors, damage, RGB
+        "global_comp_registry",
+        "veh_comp_seats_get",
+        "ped_warp_into_vehicle_seat",
+        "veh_set_heading",
+        "veh_comp_stride",
+        "veh_comp_map",
+        "veh_comp_pools",
+        "veh_comp_doors_get",
+        "veh_door_find_by_id",
+        "veh_set_door_open",
+        "veh_door_set_open_ratio",
+        "veh_comp_damage_get",
+        "veh_get_part_damage",
+        "veh_part_get_health",
+        "veh_get_custom_shader_effect",
+        "veh_cse_apply_color",
+        "veh_set_custom_rgb_color",
+    ];
+    for sym in expected_v2_2 {
+        assert!(
+            names.contains(sym),
+            "missing PE-verified V2.2 AOB '{sym}' in americasm-signatures.toml"
+        );
+    }
+
+    let resolved = ResolvedCombatVehicleSync::from_symbol_map(&mock_map);
+    assert_eq!(resolved.resolved_count(), expected_v2_2.len());
+    assert!(resolved.ped_comp_weapon_get.is_some());
+    assert!(resolved.ped_set_health.is_some());
+    assert!(resolved.veh_comp_seats_get.is_some());
+    assert!(resolved.ped_warp_into_vehicle_seat.is_some());
+    assert!(resolved.veh_set_custom_rgb_color.is_some());
+}
+
+#[test]
+fn v2_2_rage9_entity_0x30_guard_and_combat_vehicle_helpers() {
+    use americasm::world_sync::{
+        ENTITY_HANDLE_OFF, ENTITY_TYPE_OFF, ENTITY_TYPE_PED, ENTITY_TYPE_VEHICLE, INVALID_MODEL_ID,
+        PED_COMP_PHYSICS_SLOT, PED_COMP_VEHICLE_SLOT, PED_IN_VEHICLE_BIT, PED_PHYSICS_VEL_OFF,
+        PED_VEHICLE_FLAGS_OFF, WEAPON_UNARMED_HASH, build_vehicle_seat_occupants,
+        clamp_safe_ped_health, compute_local_player_flags, detect_ped_seat_in_array,
+        find_shot_target_hit, is_valid_ped_entity, is_valid_vehicle_entity, normalize_weapon_hash,
+        parse_rgb_color,
+    };
+    use americasm_proto::{BagValue, NetEntityId, PlayerId, PlayerState, player_flags};
+
+    // 1. Verify exact RAGE9 constants.
+    assert_eq!(ENTITY_TYPE_OFF, 0x30);
+    assert_eq!(ENTITY_TYPE_VEHICLE, 2);
+    assert_eq!(ENTITY_TYPE_PED, 3);
+    assert_eq!(INVALID_MODEL_ID, 0x003f_ffff);
+    assert_eq!(PED_COMP_PHYSICS_SLOT, 0x32);
+    assert_eq!(PED_PHYSICS_VEL_OFF, 0x620);
+    assert_eq!(PED_COMP_VEHICLE_SLOT, 0x47);
+    assert_eq!(PED_VEHICLE_FLAGS_OFF, 0x10);
+    assert_eq!(PED_IN_VEHICLE_BIT, 0x20);
+
+    // 2. Old 0x0a offset MUST fail guard; RAGE9 0x30 offset with PED=3 / VEH=2 MUST pass.
+    let vt = 0x1400_5678usize;
+    let handle = 0x0006_0042u32;
+    let mut old_layout_ped = [0u8; 0x100];
+    old_layout_ped[0..8].copy_from_slice(&vt.to_le_bytes());
+    old_layout_ped[0x0a] = 4; // legacy wrong offset
+    old_layout_ped[ENTITY_HANDLE_OFF..ENTITY_HANDLE_OFF + 4].copy_from_slice(&handle.to_le_bytes());
+    assert!(
+        !is_valid_ped_entity(old_layout_ped.as_ptr() as usize, handle, vt),
+        "legacy 0x0a entity type offset must be rejected"
+    );
+
+    let mut rage9_ped = [0u8; 0x100];
+    rage9_ped[0..8].copy_from_slice(&vt.to_le_bytes());
+    rage9_ped[0x30] = 3;
+    rage9_ped[ENTITY_HANDLE_OFF..ENTITY_HANDLE_OFF + 4].copy_from_slice(&handle.to_le_bytes());
+    assert!(is_valid_ped_entity(rage9_ped.as_ptr() as usize, handle, vt));
+    assert!(!is_valid_vehicle_entity(rage9_ped.as_ptr() as usize, handle, vt));
+
+    let mut rage9_veh = rage9_ped;
+    rage9_veh[0x30] = 2;
+    assert!(is_valid_vehicle_entity(rage9_veh.as_ptr() as usize, handle, vt));
+    assert!(!is_valid_ped_entity(rage9_veh.as_ptr() as usize, handle, vt));
+
+    // 3. Weapon normalization & safe health clamp (never drops below dead_threshold + 1.0).
+    assert_eq!(normalize_weapon_hash(WEAPON_UNARMED_HASH), 0);
+    assert_eq!(normalize_weapon_hash(0x1b06_d571), 0x1b06_d571);
+    assert_eq!(clamp_safe_ped_health(0.0, 100.0, true), 101.0);
+    assert_eq!(clamp_safe_ped_health(50.0, 100.0, false), 150.0);
+    assert_eq!(clamp_safe_ped_health(100.0, 100.0, false), 200.0);
+
+    // 4. Local combat flags (AIMING / DEAD / SPRINTING / CROUCHING / IN_VEHICLE).
+    let f_sprint = compute_local_player_flags(false, [6.0, 0.0, 0.0], 0x1b06_d571, true, false, false);
+    assert_ne!(f_sprint & player_flags::SPRINTING, 0);
+    assert_ne!(f_sprint & player_flags::AIMING, 0);
+    assert_eq!(f_sprint & player_flags::DEAD, 0);
+    let f_crouch = compute_local_player_flags(false, [1.0, 0.0, 0.0], 0, true, true, false);
+    assert_ne!(f_crouch & player_flags::CROUCHING, 0);
+    assert_eq!(f_crouch & player_flags::AIMING, 0, "unarmed cannot set AIMING");
+    let f_dead = compute_local_player_flags(false, [6.0, 0.0, 0.0], 0x1b06_d571, true, true, true);
+    assert_eq!(f_dead, player_flags::DEAD);
+
+    // 5. Multi-seat detection (`0..=15`) & seat_occupants population & RGB parsing.
+    let target_ped = 0x0000_7ff0_1000_2000usize;
+    let seats = [0x0000_7ff0_1000_1000usize, 0, target_ped | 0x3, 0];
+    assert_eq!(detect_ped_seat_in_array(&seats, target_ped), Some(2));
+    assert_eq!(detect_ped_seat_in_array(&seats, 0x0000_7ff0_1000_9990), None);
+
+    let vid = NetEntityId(42);
+    let remotes = vec![
+        (
+            PlayerId(2),
+            PlayerState {
+                player_id: PlayerId(2),
+                pos: [10.0, 20.0, 5.0],
+                flags: player_flags::IN_VEHICLE,
+                veh_net_id: vid,
+                seat_idx: 1,
+                ..PlayerState::default()
+            },
+        ),
+        (
+            PlayerId(3),
+            PlayerState {
+                player_id: PlayerId(3),
+                pos: [10.0, 20.0, 5.0],
+                flags: player_flags::IN_VEHICLE,
+                veh_net_id: vid,
+                seat_idx: 3,
+                ..PlayerState::default()
+            },
+        ),
+    ];
+    assert_eq!(
+        build_vehicle_seat_occupants(vid, PlayerId(1), 0, &remotes),
+        vec![(0, PlayerId(1)), (1, PlayerId(2)), (3, PlayerId(3))]
+    );
+    assert_eq!(parse_rgb_color(&BagValue::Int(0x112233)), Some((0x11, 0x22, 0x33)));
+    assert_eq!(
+        parse_rgb_color(&BagValue::Str("#5B8E1C".to_owned())),
+        Some((0x5B, 0x8E, 0x1C))
+    );
+
+    // 6. Client shot raycast hit-test (headshot + body hit + dead player skipped).
+    let targets = vec![
+        (
+            PlayerId(7),
+            PlayerState {
+                player_id: PlayerId(7),
+                pos: [0.0, 10.0, 0.0],
+                flags: player_flags::DEAD,
+                ..PlayerState::default()
+            },
+        ),
+        (
+            PlayerId(8),
+            PlayerState {
+                player_id: PlayerId(8),
+                pos: [0.0, 15.0, 0.0],
+                ..PlayerState::default()
+            },
+        ),
+    ];
+    let hit_head = find_shot_target_hit([0.0, 0.0, 0.65], [0.0, 1.0, 0.0], 100.0, &targets)
+        .expect("headshot must hit live player 8 and skip dead player 7");
+    assert_eq!(hit_head.0, PlayerId(8));
+    assert!(hit_head.2, "z=+0.65 ray must classify as headshot");
+    let hit_body = find_shot_target_hit([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 100.0, &targets)
+        .expect("body shot must hit");
+    assert_eq!(hit_body.0, PlayerId(8));
+    assert!(!hit_body.2, "z=0.0 pelvis ray must not classify as headshot");
+    assert!(find_shot_target_hit([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], 100.0, &targets).is_none());
 }

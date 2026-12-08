@@ -232,6 +232,22 @@ impl LagCompensator {
         self.dead.remove(&player_id);
     }
 
+    /// Sets a player's authoritative health (`0.0..=200.0`), updating dead status accordingly.
+    pub fn set_player_health(&mut self, player_id: PlayerId, health: f32) -> f32 {
+        let clamped = if health.is_finite() {
+            health.clamp(0.0, DEFAULT_MAX_HEALTH * 2.0)
+        } else {
+            DEFAULT_MAX_HEALTH
+        };
+        self.health.insert(player_id, clamped);
+        if clamped <= 0.0 {
+            self.dead.insert(player_id);
+        } else {
+            self.dead.remove(&player_id);
+        }
+        clamped
+    }
+
     /// Records a timestamped world position into the player's 500 ms ring buffer.
     pub fn record_sample(&mut self, player_id: PlayerId, time_ms: u32, pos: [f32; 3]) {
         if !player_id.is_valid() || pos.iter().any(|v| !v.is_finite()) {

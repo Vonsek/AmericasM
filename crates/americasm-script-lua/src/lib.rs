@@ -27,8 +27,8 @@ use americasm_scripting::{
     EVENT_RPC_RESPONSE, EconomyBridge, HttpBridge, LocalPlayerSnapshot, MAX_BLIPS_PER_RESOURCE,
     MAX_DB_CELL_BYTES, MAX_DB_PARAMS, MAX_RPC_TIMEOUT_MS, OutboundEvent,
     RESERVED_SYSTEM_EVENT_PREFIX, ResourceCapability, ResourceMetrics, RoutingBucketOp,
-    ScriptError, ScriptEvent, ScriptHostApi, ScriptRuntime, ScriptSide, ScriptValue,
-    validate_convar_key, validate_economy_account_name, validate_resource_sql,
+    ScriptError, ScriptEvent, ScriptHostApi, ScriptRuntime, ScriptSide, ScriptValue, ServerWorldOp,
+    SpawnVehicleOpts, validate_convar_key, validate_economy_account_name, validate_resource_sql,
 };
 use mlua::{Function, Lua, MultiValue, RegistryKey, Table, Thread, ThreadStatus, Value};
 
@@ -222,6 +222,7 @@ struct BridgeState {
     convars: ConvarStore,
     blips: BTreeMap<u32, Arc<str>>,
     next_blip_id: u32,
+    next_entity_id: u32,
     db_bridge: Option<Arc<dyn DbBridge>>,
     http_bridge: Option<Arc<dyn HttpBridge>>,
     economy_bridge: Option<Arc<dyn EconomyBridge>>,
@@ -242,6 +243,7 @@ struct BridgeState {
     blip_ops: Vec<BlipOp>,
     hud_notices: Vec<(Arc<str>, String, bool)>,
     routing_bucket_ops: Vec<(Arc<str>, RoutingBucketOp)>,
+    world_ops: Vec<(Arc<str>, ServerWorldOp)>,
     deferral_actions: Vec<DeferralAction>,
     ace_ops: Vec<AceOp>,
     server_callback_regs: Vec<(Arc<str>, String)>,
@@ -270,6 +272,7 @@ impl Default for BridgeState {
             convars: ConvarStore::new(),
             blips: BTreeMap::new(),
             next_blip_id: 1,
+            next_entity_id: 1,
             db_bridge: None,
             http_bridge: None,
             economy_bridge: None,
@@ -288,6 +291,7 @@ impl Default for BridgeState {
             blip_ops: Vec::new(),
             hud_notices: Vec::new(),
             routing_bucket_ops: Vec::new(),
+            world_ops: Vec::new(),
             deferral_actions: Vec::new(),
             ace_ops: Vec::new(),
             server_callback_regs: Vec::new(),
@@ -380,6 +384,7 @@ impl BridgeState {
             self.economy_bridge = Some(econ);
         }
         self.next_blip_id = self.next_blip_id.max(host.next_blip_id_hint().max(1));
+        self.next_entity_id = self.next_entity_id.max(host.next_entity_id_hint().max(1));
         if let Some(snapshot) = host.synced_state_bags_snapshot() {
             let mut next_cache: BTreeMap<BagTarget, HashMap<String, (BagValue, bool)>> =
                 BTreeMap::new();
@@ -561,6 +566,7 @@ impl BridgeState {
             && self.blip_ops.is_empty()
             && self.hud_notices.is_empty()
             && self.routing_bucket_ops.is_empty()
+            && self.world_ops.is_empty()
             && self.deferral_actions.is_empty()
             && self.ace_ops.is_empty()
             && self.server_callback_regs.is_empty()
@@ -617,6 +623,51 @@ impl BridgeState {
                 }
                 RoutingBucketOp::Entity(nid, bucket) => {
                     host.set_entity_routing_bucket(&res, nid, bucket)?;
+                }
+            }
+        }
+        for (res, op) in self.world_ops.drain(..) {
+            match op {
+                ServerWorldOp::RevivePlayer { target_id, health } => {
+                    let _ = host.revive_player(&res, target_id, health)?;
+                }
+                ServerWorldOp::SetPlayerHealth { target_id, health } => {
+                    let _ = host.set_player_health(&res, target_id, health)?;
+                }
+                ServerWorldOp::GivePlayerWeapon {
+                    target_id,
+                    weapon_hash,
+                    ammo,
+                } => {
+                    let _ = host.give_player_weapon(&res, target_id, weapon_hash, ammo)?;
+                }
+                ServerWorldOp::RemovePlayerWeapon {
+                    target_id,
+                    weapon_hash,
+                } => {
+                    let _ = host.remove_player_weapon(&res, target_id, weapon_hash)?;
+                }
+                ServerWorldOp::SpawnServerVehicle {
+                    net_id,
+                    model_hash,
+                    pos,
+                    heading,
+                    opts,
+                    ..
+                } => {
+                    let _ = host.spawn_server_vehicle_with_id(
+                        &res, net_id, model_hash, pos, heading, opts,
+                    )?;
+                }
+                ServerWorldOp::DeleteServerVehicle { net_id } => {
+                    let _ = host.delete_server_vehicle(&res, net_id)?;
+                }
+                ServerWorldOp::SetDoorState {
+                    door_hash,
+                    locked,
+                    open_ratio,
+                } => {
+                    let _ = host.set_door_state(&res, door_hash, locked, open_ratio)?;
                 }
             }
         }
@@ -2648,6 +2699,243 @@ impl LuaScriptRuntime {
                         }
                         Ok(true)
                     })?,
+                )?;
+            }
+            // Server-only V2.2 Combat, Weapons, Vehicles & World Door natives:
+            // `RevivePlayer`, `SetPlayerHealth`, `GivePlayerWeapon`, `RemovePlayerWeapon`,
+            // `SpawnServerVehicle`, `DeleteServerVehicle`, `SetDoorState`.
+            {
+                let res = Arc::clone(&res_arc);
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "RevivePlayer",
+                    lua.create_function(move |_, (raw_target, raw_health): (Value, Option<f64>)| {
+                        let Ok(target_id) = parse_lua_player_id(raw_target) else {
+                            return Ok(false);
+                        };
+                        let health = match raw_health {
+                            Some(h) if h.is_finite() => (h as f32).clamp(1.0, 200.0),
+                            Some(_) => return Ok(false),
+                            None => 100.0,
+                        };
+                        let mut br = bridge.lock().expect("bridge lock");
+                        br.player_healths.insert(target_id, health);
+                        if br.world_ops.len() < MAX_PENDING_OPS {
+                            br.world_ops.push((
+                                Arc::clone(&res),
+                                ServerWorldOp::RevivePlayer { target_id, health },
+                            ));
+                        }
+                        Ok(true)
+                    })?,
+                )?;
+            }
+            {
+                let res = Arc::clone(&res_arc);
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "SetPlayerHealth",
+                    lua.create_function(move |_, (raw_target, raw_health): (Value, f64)| {
+                        let Ok(target_id) = parse_lua_player_id(raw_target) else {
+                            return Ok(false);
+                        };
+                        if !raw_health.is_finite() {
+                            return Ok(false);
+                        }
+                        let health = (raw_health as f32).clamp(0.0, 200.0);
+                        let mut br = bridge.lock().expect("bridge lock");
+                        br.player_healths.insert(target_id, health);
+                        if br.world_ops.len() < MAX_PENDING_OPS {
+                            br.world_ops.push((
+                                Arc::clone(&res),
+                                ServerWorldOp::SetPlayerHealth { target_id, health },
+                            ));
+                        }
+                        Ok(true)
+                    })?,
+                )?;
+            }
+            {
+                let res = Arc::clone(&res_arc);
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "GivePlayerWeapon",
+                    lua.create_function(
+                        move |_, (raw_target, raw_weapon, raw_ammo): (Value, Value, Option<Value>)| {
+                            let Ok(target_id) = parse_lua_player_id(raw_target) else {
+                                return Ok(false);
+                            };
+                            let Some(weapon_hash) = parse_lua_hash_u32(raw_weapon) else {
+                                return Ok(false);
+                            };
+                            if weapon_hash == 0 {
+                                return Ok(false);
+                            }
+                            let ammo = match raw_ammo {
+                                Some(v) => parse_lua_non_neg_int(v).unwrap_or(0).clamp(0, 9999) as u32,
+                                None => 0,
+                            };
+                            let mut br = bridge.lock().expect("bridge lock");
+                            if br.world_ops.len() < MAX_PENDING_OPS {
+                                br.world_ops.push((
+                                    Arc::clone(&res),
+                                    ServerWorldOp::GivePlayerWeapon {
+                                        target_id,
+                                        weapon_hash,
+                                        ammo,
+                                    },
+                                ));
+                            }
+                            Ok(true)
+                        },
+                    )?,
+                )?;
+            }
+            {
+                let res = Arc::clone(&res_arc);
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "RemovePlayerWeapon",
+                    lua.create_function(move |_, (raw_target, raw_weapon): (Value, Value)| {
+                        let Ok(target_id) = parse_lua_player_id(raw_target) else {
+                            return Ok(false);
+                        };
+                        let Some(weapon_hash) = parse_lua_hash_u32(raw_weapon) else {
+                            return Ok(false);
+                        };
+                        if weapon_hash == 0 {
+                            return Ok(false);
+                        }
+                        let mut br = bridge.lock().expect("bridge lock");
+                        if br.world_ops.len() < MAX_PENDING_OPS {
+                            br.world_ops.push((
+                                Arc::clone(&res),
+                                ServerWorldOp::RemovePlayerWeapon {
+                                    target_id,
+                                    weapon_hash,
+                                },
+                            ));
+                        }
+                        Ok(true)
+                    })?,
+                )?;
+            }
+            {
+                let res = Arc::clone(&res_arc);
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "SpawnServerVehicle",
+                    lua.create_function(
+                        move |_,
+                              (raw_model, x, y, z, heading, raw_opts): (
+                            Value,
+                            f64,
+                            f64,
+                            f64,
+                            Option<f64>,
+                            Option<Table>,
+                        )| {
+                            let Some(model_hash) = parse_lua_hash_u64(raw_model) else {
+                                return Err(mlua::Error::RuntimeError(
+                                    "SpawnServerVehicle requires a valid modelHash".to_owned(),
+                                ));
+                            };
+                            let hdg = heading.unwrap_or(0.0);
+                            if model_hash == 0
+                                || !x.is_finite()
+                                || !y.is_finite()
+                                || !z.is_finite()
+                                || !hdg.is_finite()
+                            {
+                                return Err(mlua::Error::RuntimeError(
+                                    "SpawnServerVehicle requires non-zero modelHash and finite coordinates"
+                                        .to_owned(),
+                                ));
+                            }
+                            let opts = parse_lua_spawn_vehicle_opts(raw_opts)?;
+                            let mut br = bridge.lock().expect("bridge lock");
+                            br.check_capability(&res, ResourceCapability::EntitySpawn)?;
+                            let raw_id = br.next_entity_id.max(1);
+                            br.next_entity_id = raw_id.wrapping_add(1).max(1);
+                            let net_id = NetEntityId(raw_id);
+                            if br.world_ops.len() < MAX_PENDING_OPS {
+                                br.world_ops.push((
+                                    Arc::clone(&res),
+                                    ServerWorldOp::SpawnServerVehicle {
+                                        resource: res.to_string(),
+                                        net_id,
+                                        model_hash,
+                                        pos: [x as f32, y as f32, z as f32],
+                                        heading: hdg as f32,
+                                        opts,
+                                    },
+                                ));
+                            }
+                            Ok(i64::from(raw_id))
+                        },
+                    )?,
+                )?;
+            }
+            {
+                let res = Arc::clone(&res_arc);
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "DeleteServerVehicle",
+                    lua.create_function(move |_, raw_net_id: Value| {
+                        let Ok(id_i64) = parse_lua_non_neg_int(raw_net_id) else {
+                            return Ok(false);
+                        };
+                        let Ok(id_u32) = u32::try_from(id_i64) else {
+                            return Ok(false);
+                        };
+                        if id_u32 == 0 {
+                            return Ok(false);
+                        }
+                        let mut br = bridge.lock().expect("bridge lock");
+                        br.check_capability(&res, ResourceCapability::EntitySpawn)?;
+                        if br.world_ops.len() < MAX_PENDING_OPS {
+                            br.world_ops.push((
+                                Arc::clone(&res),
+                                ServerWorldOp::DeleteServerVehicle {
+                                    net_id: NetEntityId(id_u32),
+                                },
+                            ));
+                        }
+                        Ok(true)
+                    })?,
+                )?;
+            }
+            {
+                let res = Arc::clone(&res_arc);
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "SetDoorState",
+                    lua.create_function(
+                        move |_, (raw_door, locked, open_ratio): (Value, bool, Option<f64>)| {
+                            let Some(door_hash) = parse_lua_hash_u32(raw_door) else {
+                                return Ok(false);
+                            };
+                            if door_hash == 0 {
+                                return Ok(false);
+                            }
+                            let ratio = match open_ratio {
+                                Some(v) if v.is_finite() => (v as f32).clamp(0.0, 1.0),
+                                _ => 0.0,
+                            };
+                            let mut br = bridge.lock().expect("bridge lock");
+                            if br.world_ops.len() < MAX_PENDING_OPS {
+                                br.world_ops.push((
+                                    Arc::clone(&res),
+                                    ServerWorldOp::SetDoorState {
+                                        door_hash,
+                                        locked,
+                                        open_ratio: ratio,
+                                    },
+                                ));
+                            }
+                            Ok(true)
+                        },
+                    )?,
                 )?;
             }
         } else {
@@ -4784,4 +5072,116 @@ fn parse_lua_default_int(v: Option<Value>) -> i64 {
             .unwrap_or(0),
         _ => 0,
     }
+}
+
+fn joaat_hash_u32(name: &str) -> u32 {
+    let mut hash: u32 = 0;
+    for b in name.bytes() {
+        hash = hash.wrapping_add(u32::from(b.to_ascii_lowercase()));
+        hash = hash.wrapping_add(hash << 10);
+        hash ^= hash >> 6;
+    }
+    hash = hash.wrapping_add(hash << 3);
+    hash ^= hash >> 11;
+    hash = hash.wrapping_add(hash << 15);
+    hash
+}
+
+fn parse_lua_hash_u32(v: Value) -> Option<u32> {
+    match v {
+        Value::Integer(i) => Some(i as u32),
+        Value::Number(f) if f.is_finite() => Some(f as i64 as u32),
+        Value::String(s) => {
+            let txt = s.to_str().ok()?;
+            let trimmed = txt.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            if let Some(hex) = trimmed
+                .strip_prefix("0x")
+                .or_else(|| trimmed.strip_prefix("0X"))
+            {
+                u32::from_str_radix(hex, 16).ok()
+            } else if let Ok(num) = trimmed.parse::<u32>() {
+                Some(num)
+            } else {
+                Some(joaat_hash_u32(trimmed))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn parse_lua_hash_u64(v: Value) -> Option<u64> {
+    match v {
+        Value::Integer(i) => Some(i as u64),
+        Value::Number(f) if f.is_finite() => Some(f as i64 as u64),
+        Value::String(s) => {
+            let txt = s.to_str().ok()?;
+            let trimmed = txt.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            if let Some(hex) = trimmed
+                .strip_prefix("0x")
+                .or_else(|| trimmed.strip_prefix("0X"))
+            {
+                u64::from_str_radix(hex, 16).ok()
+            } else if let Ok(num) = trimmed.parse::<u64>() {
+                Some(num)
+            } else {
+                Some(u64::from(joaat_hash_u32(trimmed)))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn parse_lua_spawn_vehicle_opts(opts: Option<Table>) -> mlua::Result<SpawnVehicleOpts> {
+    let mut out = SpawnVehicleOpts::default();
+    let Some(tbl) = opts else {
+        return Ok(out);
+    };
+    if let Ok(Value::String(s)) = tbl.get::<Value>("plate") {
+        out.plate = s.to_string_lossy().trim().chars().take(16).collect();
+    }
+    if let Ok(v) = tbl.get::<Value>("color_primary")
+        && !matches!(v, Value::Nil)
+    {
+        out.color_primary = parse_lua_default_int(Some(v)).clamp(0, 0x00ff_ffff) as i32;
+    }
+    if let Ok(v) = tbl.get::<Value>("color_secondary")
+        && !matches!(v, Value::Nil)
+    {
+        out.color_secondary = parse_lua_default_int(Some(v)).clamp(0, 0x00ff_ffff) as i32;
+    }
+    if let Ok(Value::Number(f)) = tbl.get::<Value>("body_health")
+        && f.is_finite()
+    {
+        out.body_health = (f as f32).clamp(0.0, 1000.0);
+    } else if let Ok(Value::Integer(i)) = tbl.get::<Value>("body_health") {
+        out.body_health = (i as f32).clamp(0.0, 1000.0);
+    }
+    if let Ok(Value::Number(f)) = tbl.get::<Value>("engine_health")
+        && f.is_finite()
+    {
+        out.engine_health = (f as f32).clamp(0.0, 1000.0);
+    } else if let Ok(Value::Integer(i)) = tbl.get::<Value>("engine_health") {
+        out.engine_health = (i as f32).clamp(0.0, 1000.0);
+    }
+    if let Ok(Value::Boolean(b)) = tbl.get::<Value>("locked") {
+        out.locked = b;
+    }
+    if let Ok(Value::String(s)) = tbl.get::<Value>("owner_identity") {
+        out.owner_identity = s.to_string_lossy().trim().chars().take(96).collect();
+    }
+    if let Ok(v) = tbl.get::<Value>("routing_bucket")
+        && !matches!(v, Value::Nil)
+    {
+        out.routing_bucket = parse_lua_default_int(Some(v)).max(0).min(i64::from(u32::MAX)) as u32;
+    }
+    if let Ok(Value::Boolean(b)) = tbl.get::<Value>("persist") {
+        out.persist = b;
+    }
+    Ok(out)
 }

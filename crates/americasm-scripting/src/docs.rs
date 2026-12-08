@@ -1087,4 +1087,167 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         returns: "boolean",
         example: "RegisterNUICallback('ui:close', function(data, cb) SetNuiFocus(false, false); cb({ ok = true }) end)",
     },
+    ApiDocEntry {
+        name: "RevivePlayer",
+        category: "Combat",
+        side: "server",
+        summary: "Resets server-authoritative health, clears the player:downed state bag, and sends an in-place ServerRespawn at the player's current coordinates.",
+        params: &[
+            ApiParamDoc {
+                name: "targetId",
+                lua_type: "integer",
+                description: "Connected target PlayerId (> 0).",
+            },
+            ApiParamDoc {
+                name: "health?",
+                lua_type: "number",
+                description: "Optional restored health (default 100.0, clamped 1..=200).",
+            },
+        ],
+        returns: "boolean",
+        example: "RevivePlayer(targetSrc, 100.0)",
+    },
+    ApiDocEntry {
+        name: "SetPlayerHealth",
+        category: "Combat",
+        side: "server",
+        summary: "Sets a player's server-authoritative health (clamped 0..=200) and notifies interested clients.",
+        params: &[
+            ApiParamDoc {
+                name: "targetId",
+                lua_type: "integer",
+                description: "Connected target PlayerId (> 0).",
+            },
+            ApiParamDoc {
+                name: "health",
+                lua_type: "number",
+                description: "Target health in [0, 200].",
+            },
+        ],
+        returns: "boolean",
+        example: "SetPlayerHealth(src, 100.0)",
+    },
+    ApiDocEntry {
+        name: "GivePlayerWeapon",
+        category: "Combat",
+        side: "server",
+        summary: "Grants a weapon hash into the player's authoritative loadout and instructs the client to equip it.",
+        params: &[
+            ApiParamDoc {
+                name: "targetId",
+                lua_type: "integer",
+                description: "Connected target PlayerId (> 0).",
+            },
+            ApiParamDoc {
+                name: "weaponHash",
+                lua_type: "integer|string",
+                description: "Weapon hash or name.",
+            },
+            ApiParamDoc {
+                name: "ammo",
+                lua_type: "integer",
+                description: "Initial ammunition count (clamped 0..=9999).",
+            },
+        ],
+        returns: "boolean",
+        example: "GivePlayerWeapon(src, 0x1b06d571, 120)",
+    },
+    ApiDocEntry {
+        name: "RemovePlayerWeapon",
+        category: "Combat",
+        side: "server",
+        summary: "Revokes a weapon hash from the player's authoritative loadout and strips it on the client.",
+        params: &[
+            ApiParamDoc {
+                name: "targetId",
+                lua_type: "integer",
+                description: "Connected target PlayerId (> 0).",
+            },
+            ApiParamDoc {
+                name: "weaponHash",
+                lua_type: "integer|string",
+                description: "Weapon hash or name.",
+            },
+        ],
+        returns: "boolean",
+        example: "RemovePlayerWeapon(src, 0x1b06d571)",
+    },
+    ApiDocEntry {
+        name: "SpawnServerVehicle",
+        category: "Vehicles",
+        side: "server",
+        summary: "Spawns an authoritative server vehicle with optional plate, RGB colors, health, lock state, and persistence; auto-disposed on resource stop unless opts.persist == true.",
+        params: &[
+            ApiParamDoc {
+                name: "modelHash",
+                lua_type: "integer|string",
+                description: "Vehicle model hash.",
+            },
+            ApiParamDoc {
+                name: "x",
+                lua_type: "number",
+                description: "World X coordinate.",
+            },
+            ApiParamDoc {
+                name: "y",
+                lua_type: "number",
+                description: "World Y coordinate.",
+            },
+            ApiParamDoc {
+                name: "z",
+                lua_type: "number",
+                description: "World Z coordinate.",
+            },
+            ApiParamDoc {
+                name: "heading",
+                lua_type: "number",
+                description: "Yaw heading in radians.",
+            },
+            ApiParamDoc {
+                name: "opts?",
+                lua_type: "table",
+                description: "Optional { plate, color_primary, color_secondary, body_health, engine_health, locked, owner_identity, routing_bucket, persist }.",
+            },
+        ],
+        returns: "integer",
+        example: "local netId = SpawnServerVehicle(0x412894d2, 0.0, 0.0, 10.0, 0.0, { plate = 'EMS01', persist = false })",
+    },
+    ApiDocEntry {
+        name: "DeleteServerVehicle",
+        category: "Vehicles",
+        side: "server",
+        summary: "Deletes a server-authoritative vehicle by NetEntityId and clears its entity state bags.",
+        params: &[ApiParamDoc {
+            name: "netId",
+            lua_type: "integer",
+            description: "Authoritative vehicle NetEntityId (> 0).",
+        }],
+        returns: "boolean",
+        example: "DeleteServerVehicle(netId)",
+    },
+    ApiDocEntry {
+        name: "SetDoorState",
+        category: "World",
+        side: "server",
+        summary: "Sets a world door's authoritative lock state and open ratio (0..=1) and broadcasts it to all clients.",
+        params: &[
+            ApiParamDoc {
+                name: "doorHash",
+                lua_type: "integer|string",
+                description: "World door hash.",
+            },
+            ApiParamDoc {
+                name: "locked",
+                lua_type: "boolean",
+                description: "True to lock the door.",
+            },
+            ApiParamDoc {
+                name: "openRatio",
+                lua_type: "number",
+                description: "Door open ratio clamped to [0.0, 1.0].",
+            },
+        ],
+        returns: "boolean",
+        example: "SetDoorState(0xdeadbeef, true, 0.0)",
+    },
 ];

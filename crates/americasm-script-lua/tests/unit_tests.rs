@@ -2793,3 +2793,174 @@ end)
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn v2_2_server_combat_vehicle_door_natives_and_ephemeral_disposal() {
+    use americasm_proto::NetEntityId;
+    use americasm_scripting::ServerWorldOp;
+
+    let root = std::env::temp_dir().join(format!(
+        "americasm_lua_v2_2_srv_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    // 1. V2 resource WITHOUT `entity_spawn` capability MUST be denied `SpawnServerVehicle`.
+    let denied_dir = root.join("no-spawn-cap");
+    fs::create_dir_all(&denied_dir).unwrap();
+    fs::write(
+        denied_dir.join("resource.toml"),
+        r#"[resource]
+name = "no-spawn-cap"
+version = "2.0.0"
+api_version = 2
+
+[scripts]
+server = ["server.lua"]
+"#,
+    )
+    .unwrap();
+    fs::write(
+        denied_dir.join("server.lua"),
+        r#"
+local ok, err = pcall(function()
+    SpawnServerVehicle(0x412894d2, 0.0, 0.0, 10.0, 0.0)
+end)
+GlobalState.spawn_denied = (not ok)
+"#,
+    )
+    .unwrap();
+
+    // 2. V2 resource WITH `entity_spawn = true` exercises all 7 V2.2 server Lua natives.
+    let ok_dir = root.join("v22-combat-veh");
+    fs::create_dir_all(&ok_dir).unwrap();
+    fs::write(
+        ok_dir.join("resource.toml"),
+        r#"[resource]
+name = "v22-combat-veh"
+version = "2.0.0"
+api_version = 2
+
+[capabilities]
+entity_spawn = true
+
+[scripts]
+server = ["server.lua"]
+"#,
+    )
+    .unwrap();
+    fs::write(
+        ok_dir.join("server.lua"),
+        r#"
+assert(RevivePlayer(2, 95.0) == true)
+assert(SetPlayerHealth(2, 80.0) == true)
+assert(GivePlayerWeapon(1, 0x1b06d571, 120) == true)
+assert(RemovePlayerWeapon(1, 0x1b06d571) == true)
+
+local ephId = SpawnServerVehicle(0x412894d2, 10.0, 20.0, 30.0, 1.5, {
+    plate = "EPH01",
+    color_primary = 0x5B8E1C,
+    locked = true,
+    persist = false,
+})
+local persId = SpawnServerVehicle(0x412894d2, 40.0, 50.0, 60.0, 0.5, {
+    plate = "PERS02",
+    color_secondary = 0x171A21,
+    body_health = 850.0,
+    engine_health = 900.0,
+    owner_identity = "cta:deadbeef",
+    persist = true,
+})
+local tempId = SpawnServerVehicle(0x412894d2, 1.0, 2.0, 3.0, 0.0)
+assert(DeleteServerVehicle(tempId) == true)
+assert(SetDoorState(0xdeadbeef, true, 0.25) == true)
+
+GlobalState.eph_id = ephId
+GlobalState.pers_id = persId
+GlobalState.temp_id = tempId
+"#,
+    )
+    .unwrap();
+
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+
+    let denied_bundle = ResourceBundle::load_from_dir(&denied_dir).unwrap();
+    host.register_resource_capabilities(
+        "no-spawn-cap",
+        denied_bundle.manifest.resource.api_version,
+        denied_bundle.manifest.capabilities,
+    );
+    rt.load_resource(&denied_bundle, &host).unwrap();
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "spawn_denied"),
+        Some(BagValue::Bool(true))
+    );
+
+    let ok_bundle = ResourceBundle::load_from_dir(&ok_dir).unwrap();
+    host.register_resource_capabilities(
+        "v22-combat-veh",
+        ok_bundle.manifest.resource.api_version,
+        ok_bundle.manifest.capabilities,
+    );
+    rt.load_resource(&ok_bundle, &host).unwrap();
+
+    let eph_id = match host.get_state_bag(BagTarget::Global, "eph_id") {
+        Some(BagValue::Int(i)) => NetEntityId(i as u32),
+        other => panic!("expected eph_id int, got {other:?}"),
+    };
+    let pers_id = match host.get_state_bag(BagTarget::Global, "pers_id") {
+        Some(BagValue::Int(i)) => NetEntityId(i as u32),
+        other => panic!("expected pers_id int, got {other:?}"),
+    };
+    let temp_id = match host.get_state_bag(BagTarget::Global, "temp_id") {
+        Some(BagValue::Int(i)) => NetEntityId(i as u32),
+        other => panic!("expected temp_id int, got {other:?}"),
+    };
+    assert_ne!(eph_id, pers_id);
+    assert_ne!(pers_id, temp_id);
+
+    let ops = host.drain_world_ops();
+    assert!(ops.iter().any(|op| matches!(
+        op,
+        ServerWorldOp::RevivePlayer { target_id, health } if *target_id == PlayerId(2) && (*health - 95.0).abs() < 1e-3
+    )));
+    assert!(ops.iter().any(|op| matches!(
+        op,
+        ServerWorldOp::SetPlayerHealth { target_id, health } if *target_id == PlayerId(2) && (*health - 80.0).abs() < 1e-3
+    )));
+    assert!(ops.iter().any(|op| matches!(
+        op,
+        ServerWorldOp::GivePlayerWeapon { target_id, weapon_hash: 0x1b06_d571, ammo: 120 } if *target_id == PlayerId(1)
+    )));
+    assert!(ops.iter().any(|op| matches!(
+        op,
+        ServerWorldOp::RemovePlayerWeapon { target_id, weapon_hash: 0x1b06_d571 } if *target_id == PlayerId(1)
+    )));
+    assert!(ops.iter().any(|op| matches!(
+        op,
+        ServerWorldOp::DeleteServerVehicle { net_id } if *net_id == temp_id
+    )));
+    assert!(ops.iter().any(|op| matches!(
+        op,
+        ServerWorldOp::SetDoorState { door_hash: 0xdead_beef, locked: true, open_ratio } if (*open_ratio - 0.25).abs() < 1e-3
+    )));
+
+    // Only `eph_id` remains owned by `v22-combat-veh` (`temp_id` deleted, `pers_id` has persist=true).
+    assert_eq!(host.owned_handle_count("v22-combat-veh"), 1);
+
+    // Unloading resource MUST emit `DeleteServerVehicle(eph_id)` and NOT delete `pers_id`!
+    rt.unload_resource_with_host("v22-combat-veh", &host)
+        .unwrap();
+    let dispose_ops = host.drain_world_ops();
+    assert_eq!(
+        dispose_ops,
+        vec![ServerWorldOp::DeleteServerVehicle { net_id: eph_id }]
+    );
+    assert_eq!(host.owned_handle_count("v22-combat-veh"), 0);
+
+    let _ = fs::remove_dir_all(&root);
+}

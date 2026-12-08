@@ -278,6 +278,166 @@ impl ResolvedExtendedSync {
     }
 }
 
+/// Optional V2.2 combat, weapon, health, multi-passenger seat, vehicle door/damage/RGB,
+/// and world-door RVAs resolved dynamically from `americasm-signatures.toml`.
+///
+/// Every field is `Option<usize>` (zero hardcoded RVAs) so standalone `americasm.asi` degrades
+/// gracefully on any alternate build where an optional hook or engine helper is unavailable.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct ResolvedCombatVehicleSync {
+    // Group 2: Combat, weapons, health, and downed state.
+    pub ped_comp_weapon_get: Option<usize>,
+    pub ped_get_equipped_weapon_in_slot: Option<usize>,
+    pub weapon_info_get: Option<usize>,
+    pub item_info_get: Option<usize>,
+    pub weapon_set_equipped_info: Option<usize>,
+    pub weapon_ensure_unarmed: Option<usize>,
+    pub unarmed_weapon_info: Option<usize>,
+    pub entity_get_health: Option<usize>,
+    pub entity_get_dead_threshold: Option<usize>,
+    pub ped_set_health: Option<usize>,
+    pub entity_set_invincible: Option<usize>,
+    pub entity_clear_armor: Option<usize>,
+    pub entity_add_armor: Option<usize>,
+    pub entity_is_dead_or_fatal: Option<usize>,
+    // Optional extended combat hooks (gracefully degraded when absent from TOML).
+    pub weapon_fire_event_site: Option<usize>,
+    pub ped_set_ragdoll: Option<usize>,
+    // Group 3: Multi-passenger seats, vehicle doors, damage, and RGB colors.
+    pub global_comp_registry: Option<usize>,
+    pub veh_comp_seats_get: Option<usize>,
+    pub ped_warp_into_vehicle_seat: Option<usize>,
+    pub veh_set_heading: Option<usize>,
+    pub veh_comp_stride: Option<usize>,
+    pub veh_comp_map: Option<usize>,
+    pub veh_comp_pools: Option<usize>,
+    pub veh_comp_doors_get: Option<usize>,
+    pub veh_door_find_by_id: Option<usize>,
+    pub veh_set_door_open: Option<usize>,
+    pub veh_door_set_open_ratio: Option<usize>,
+    pub veh_comp_damage_get: Option<usize>,
+    pub veh_get_part_damage: Option<usize>,
+    pub veh_part_get_health: Option<usize>,
+    pub veh_get_custom_shader_effect: Option<usize>,
+    pub veh_cse_apply_color: Option<usize>,
+    pub veh_set_custom_rgb_color: Option<usize>,
+    // Optional extended vehicle/door hooks (gracefully degraded when absent from TOML).
+    pub veh_set_lights_state: Option<usize>,
+    pub veh_set_siren_state: Option<usize>,
+    pub veh_set_door_locked: Option<usize>,
+    pub veh_set_plate_text: Option<usize>,
+    pub door_system_find_by_hash: Option<usize>,
+    pub door_system_set_state: Option<usize>,
+}
+
+impl ResolvedCombatVehicleSync {
+    /// Populates optional V2.2 combat/vehicle RVAs from a resolved `americasm-signatures.toml` symbol map.
+    pub fn from_symbol_map(map: &HashMap<String, usize>) -> Self {
+        let get = |names: &[&str]| names.iter().find_map(|&n| map.get(n).copied());
+        Self {
+            ped_comp_weapon_get: get(&["ped_comp_weapon_get", "ped_weapon_mgr_get"]),
+            ped_get_equipped_weapon_in_slot: get(&["ped_get_equipped_weapon_in_slot"]),
+            weapon_info_get: get(&["weapon_info_get"]),
+            item_info_get: get(&["item_info_get"]),
+            weapon_set_equipped_info: get(&["weapon_set_equipped_info", "ped_select_weapon"]),
+            weapon_ensure_unarmed: get(&["weapon_ensure_unarmed"]),
+            unarmed_weapon_info: get(&["unarmed_weapon_info"]),
+            entity_get_health: get(&["entity_get_health"]),
+            entity_get_dead_threshold: get(&["entity_get_dead_threshold"]),
+            ped_set_health: get(&["ped_set_health"]),
+            entity_set_invincible: get(&["entity_set_invincible"]),
+            entity_clear_armor: get(&["entity_clear_armor"]),
+            entity_add_armor: get(&["entity_add_armor"]),
+            entity_is_dead_or_fatal: get(&["entity_is_dead_or_fatal"]),
+            weapon_fire_event_site: get(&["weapon_fire_event_site"]),
+            ped_set_ragdoll: get(&["ped_set_ragdoll"]),
+            global_comp_registry: get(&["global_comp_registry"]),
+            veh_comp_seats_get: get(&["veh_comp_seats_get", "veh_seat_mgr"]),
+            ped_warp_into_vehicle_seat: get(&["ped_warp_into_vehicle_seat"]),
+            veh_set_heading: get(&["veh_set_heading"]),
+            veh_comp_stride: get(&["veh_comp_stride"]),
+            veh_comp_map: get(&["veh_comp_map"]),
+            veh_comp_pools: get(&["veh_comp_pools"]),
+            veh_comp_doors_get: get(&["veh_comp_doors_get"]),
+            veh_door_find_by_id: get(&["veh_door_find_by_id"]),
+            veh_set_door_open: get(&["veh_set_door_open"]),
+            veh_door_set_open_ratio: get(&["veh_door_set_open_ratio"]),
+            veh_comp_damage_get: get(&["veh_comp_damage_get"]),
+            veh_get_part_damage: get(&["veh_get_part_damage"]),
+            veh_part_get_health: get(&["veh_part_get_health"]),
+            veh_get_custom_shader_effect: get(&["veh_get_custom_shader_effect"]),
+            veh_cse_apply_color: get(&["veh_cse_apply_color"]),
+            veh_set_custom_rgb_color: get(&["veh_set_custom_rgb_color", "veh_set_colors"]),
+            veh_set_lights_state: get(&["veh_set_lights_state"]),
+            veh_set_siren_state: get(&["veh_set_siren_state"]),
+            veh_set_door_locked: get(&["veh_set_door_locked"]),
+            veh_set_plate_text: get(&["veh_set_plate_text"]),
+            door_system_find_by_hash: get(&["door_system_find_by_hash"]),
+            door_system_set_state: get(&["door_system_set_state"]),
+        }
+    }
+
+    /// Resolves optional V2.2 combat/vehicle symbols from a `americasm-signatures.toml` document against `text`.
+    pub fn resolve_from_toml(toml_text: &str, text: &[u8], text_rva: usize) -> Self {
+        let map = resolve_symbol_map_from_toml(toml_text, text, text_rva);
+        Self::from_symbol_map(&map)
+    }
+
+    /// Counts how many Group 2 & Group 3 symbols resolved cleanly.
+    pub const fn resolved_count(&self) -> usize {
+        let opts: [Option<usize>; 39] = [
+            self.ped_comp_weapon_get,
+            self.ped_get_equipped_weapon_in_slot,
+            self.weapon_info_get,
+            self.item_info_get,
+            self.weapon_set_equipped_info,
+            self.weapon_ensure_unarmed,
+            self.unarmed_weapon_info,
+            self.entity_get_health,
+            self.entity_get_dead_threshold,
+            self.ped_set_health,
+            self.entity_set_invincible,
+            self.entity_clear_armor,
+            self.entity_add_armor,
+            self.entity_is_dead_or_fatal,
+            self.weapon_fire_event_site,
+            self.ped_set_ragdoll,
+            self.global_comp_registry,
+            self.veh_comp_seats_get,
+            self.ped_warp_into_vehicle_seat,
+            self.veh_set_heading,
+            self.veh_comp_stride,
+            self.veh_comp_map,
+            self.veh_comp_pools,
+            self.veh_comp_doors_get,
+            self.veh_door_find_by_id,
+            self.veh_set_door_open,
+            self.veh_door_set_open_ratio,
+            self.veh_comp_damage_get,
+            self.veh_get_part_damage,
+            self.veh_part_get_health,
+            self.veh_get_custom_shader_effect,
+            self.veh_cse_apply_color,
+            self.veh_set_custom_rgb_color,
+            self.veh_set_lights_state,
+            self.veh_set_siren_state,
+            self.veh_set_door_locked,
+            self.veh_set_plate_text,
+            self.door_system_find_by_hash,
+            self.door_system_set_state,
+        ];
+        let mut n = 0usize;
+        let mut i = 0usize;
+        while i < opts.len() {
+            if opts[i].is_some() {
+                n += 1;
+            }
+            i += 1;
+        }
+        n
+    }
+}
+
 /// Confirmed host title module located in the current process.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct DiscoveredTitle {
@@ -288,6 +448,7 @@ pub struct DiscoveredTitle {
     pub pause_ui: Option<ResolvedPauseUi>,
     pub world_sync: Option<ResolvedWorldSync>,
     pub extended_sync: ResolvedExtendedSync,
+    pub combat_veh_sync: ResolvedCombatVehicleSync,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -637,6 +798,7 @@ pub unsafe fn validate_mapped_candidate(
     let pause_ui = ResolvedPauseUi::from_symbol_map(&toml_map);
     let world_sync = ResolvedWorldSync::from_symbol_map(&toml_map);
     let extended_sync = ResolvedExtendedSync::from_symbol_map(&toml_map);
+    let combat_veh_sync = ResolvedCombatVehicleSync::from_symbol_map(&toml_map);
     Some(DiscoveredTitle {
         base,
         size: image_size,
@@ -645,6 +807,7 @@ pub unsafe fn validate_mapped_candidate(
         pause_ui,
         world_sync,
         extended_sync,
+        combat_veh_sync,
     })
 }
 

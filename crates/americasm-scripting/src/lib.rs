@@ -39,7 +39,8 @@ pub use host::{
     CapabilityPolicy, CoalescedBagQueue, DeferralAction, DeferralKind, InMemoryHostApi,
     LocalPlayerSnapshot, MAX_BLIPS_PER_RESOURCE, MAX_HUD_TEXT_BYTES, MAX_NUI_CALLBACKS_PER_TICK,
     MAX_NUI_JSON_BYTES, NuiFocusKeepInputUpdate, NuiFocusUpdate, NuiOutboundMessage, OutboundEvent,
-    RoutingBucketOp, ScriptBlip, ScriptCommand, ScriptHudNotice, ScriptKeyMapping,
+    RoutingBucketOp, ScriptBlip, ScriptCommand, ScriptHudNotice, ScriptKeyMapping, ServerWorldOp,
+    SpawnVehicleOpts,
 };
 pub use ownership::{DisposalReport, OwnedHandle, OwnedKind, ResourceOwnershipRegistry};
 pub use value::{
@@ -327,6 +328,99 @@ pub trait ScriptHostApi: Send + Sync {
         _bucket: u32,
     ) -> Result<(), ScriptError> {
         Ok(())
+    }
+
+    /// Revives a downed/dead player in place with authoritative `health`, clearing `player:downed`.
+    fn revive_player(
+        &self,
+        _resource: &str,
+        _target_id: PlayerId,
+        _health: f32,
+    ) -> Result<bool, ScriptError> {
+        Ok(false)
+    }
+
+    /// Sets a player's server-authoritative health (`0.0..=200.0`).
+    fn set_player_health(
+        &self,
+        _resource: &str,
+        _target_id: PlayerId,
+        _health: f32,
+    ) -> Result<bool, ScriptError> {
+        Ok(false)
+    }
+
+    /// Grants a weapon hash and ammo to a player's authoritative server loadout.
+    fn give_player_weapon(
+        &self,
+        _resource: &str,
+        _target_id: PlayerId,
+        _weapon_hash: u32,
+        _ammo: u32,
+    ) -> Result<bool, ScriptError> {
+        Ok(false)
+    }
+
+    /// Removes a weapon hash from a player's authoritative server loadout.
+    fn remove_player_weapon(
+        &self,
+        _resource: &str,
+        _target_id: PlayerId,
+        _weapon_hash: u32,
+    ) -> Result<bool, ScriptError> {
+        Ok(false)
+    }
+
+    /// Spawns a server-authoritative vehicle, tracked in `ResourceOwnershipRegistry` unless
+    /// `opts.persist == true`. Returns the allocated `NetEntityId`.
+    fn spawn_server_vehicle(
+        &self,
+        _resource: &str,
+        _model_hash: u64,
+        _pos: [f32; 3],
+        _heading: f32,
+        _opts: SpawnVehicleOpts,
+    ) -> Result<NetEntityId, ScriptError> {
+        Ok(NetEntityId::NONE)
+    }
+
+    /// Spawns a server-authoritative vehicle using a pre-assigned `NetEntityId` so per-VM IDs
+    /// remain 1:1 synchronized with the host registry.
+    fn spawn_server_vehicle_with_id(
+        &self,
+        resource: &str,
+        _net_id: NetEntityId,
+        model_hash: u64,
+        pos: [f32; 3],
+        heading: f32,
+        opts: SpawnVehicleOpts,
+    ) -> Result<NetEntityId, ScriptError> {
+        self.spawn_server_vehicle(resource, model_hash, pos, heading, opts)
+    }
+
+    /// Returns a monotonic lower-bound hint for the next unused entity `NetEntityId` on this host.
+    fn next_entity_id_hint(&self) -> u32 {
+        1
+    }
+
+    /// Deletes a server-authoritative vehicle by `net_id`.
+    fn delete_server_vehicle(
+        &self,
+        _resource: &str,
+        _net_id: NetEntityId,
+    ) -> Result<bool, ScriptError> {
+        Ok(false)
+    }
+
+    /// Sets authoritative world door lock and open ratio (`0.0..=1.0`) and broadcasts to clients.
+    fn set_door_state(
+        &self,
+        _resource: &str,
+        _door_hash: u32,
+        _locked: bool,
+        _open_ratio: f32,
+    ) -> Result<bool, ScriptError> {
+        Ok(false)
     }
 
     /// Returns all server-registered RP shop zones (`Clothing` / `Barber`).

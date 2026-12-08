@@ -44,22 +44,37 @@ impl Drop for MpVehSpawnGuard {
     }
 }
 
-use americasm_proto::{NetEntityId, PlayerId, PlayerState, VehicleState, WorldEnvState};
+use americasm_proto::{
+    BagTarget, BagValue, DoorState, NetEntityId, PlayerId, PlayerState, StateBagStore,
+    VehicleState, WorldEnvState, player_flags, vehicle_flags,
+};
 
 use crate::discovery::{
-    DiscoveredTitle, ResolvedExtendedSync, ResolvedHostCore, ResolvedWorldSync, is_readable_range,
-    is_writable_range,
+    DiscoveredTitle, ResolvedCombatVehicleSync, ResolvedExtendedSync, ResolvedHostCore,
+    ResolvedWorldSync, is_readable_range, is_writable_range,
 };
 use crate::runtime::untag_ptr;
 
 const MIN_USER_ADDR: usize = 0x1_0000;
 const MAX_USER_ADDR: usize = 0x0000_7fff_ffff_ffff;
 const WORLD_SECTOR_SCALE: f32 = 32.0;
-const INVALID_MODEL_ID: u32 = 0x3fff_ffff;
-const ENTITY_TYPE_VEHICLE: u8 = 3;
-const ENTITY_TYPE_PED: u8 = 4;
-const ENTITY_TYPE_OFF: usize = 0x0a;
-const ENTITY_HANDLE_OFF: usize = 0x9c;
+pub const INVALID_MODEL_ID: u32 = 0x003f_ffff;
+pub const ENTITY_TYPE_VEHICLE: u8 = 2;
+pub const ENTITY_TYPE_PED: u8 = 3;
+pub const ENTITY_TYPE_OFF: usize = 0x30;
+pub const ENTITY_HANDLE_OFF: usize = 0x9c;
+pub const WEAPON_UNARMED_HASH: u32 = 0xa271_9263;
+pub const PED_COMP_PHYSICS_SLOT: usize = 0x32;
+pub const PED_PHYSICS_VEL_OFF: usize = 0x620;
+pub const PED_COMP_VEHICLE_SLOT: usize = 0x47;
+pub const PED_VEHICLE_FLAGS_OFF: usize = 0x10;
+pub const PED_IN_VEHICLE_BIT: u8 = 0x20;
+pub const PED_VEHICLE_PTR_OFF: usize = 0x898;
+pub const MAX_VEHICLE_SEAT_IDX: i8 = 15;
+pub const PLAYER_SPRINT_SPEED_MPS: f32 = 4.6;
+const PED_WEAPON_EQUIPPED_HASH_OFF: usize = 0x368;
+const VEH_SEATS_ARRAY_OFF: usize = 0x40;
+const VEH_SEATS_STRIDE: usize = 0x08;
 const MODEL_INFO_TYPE_OFF: usize = 0x99;
 const MODEL_TYPE_MASK: u8 = 0x07;
 const MODEL_TYPE_VEHICLE: u8 = 5;
@@ -258,6 +273,9 @@ struct RemoteAvatar {
     smoothed_heading: f32,
     last_update: Instant,
     ai_configured: bool,
+    equipped_weapon: u32,
+    seated_veh: Option<(NetEntityId, i8)>,
+    downed: bool,
 }
 
 struct RemoteVehicle {
@@ -267,6 +285,13 @@ struct RemoteVehicle {
     model_hash: u64,
     last_pos: [f32; 3],
     last_rot_quat: [f32; 4],
+    last_flags: u16,
+    last_steer_angle: f32,
+    last_plate: String,
+    last_color_primary: Option<(u8, u8, u8)>,
+    last_color_secondary: Option<(u8, u8, u8)>,
+    last_body_hp: Option<f32>,
+    last_engine_hp: Option<f32>,
 }
 
 #[derive(Default)]
@@ -297,6 +322,8 @@ pub struct StandaloneWorldSync {
     promoted_local_vehs: HashMap<usize, Instant>,
     pending_local_swap: Option<PendingLocalModelSwap>,
     env: EnvSyncState,
+    pending_doors: Vec<DoorState>,
+    applied_doors: HashMap<u32, DoorState>,
     last_friendly_attack_local_ped: usize,
     tick_counter: u64,
     // Reusable scratch buffers (zero per-tick heap allocations in steady state).
@@ -344,6 +371,24 @@ impl StandaloneWorldSync {
     pub fn queue_env_release(&mut self) {
         self.env.pending_env = None;
         self.env.pending_release = true;
+    }
+
+    /// Queues an authoritative [`DoorState`] update to apply on the main script tick thread.
+    pub fn queue_door_state(&mut self, door: DoorState) {
+        if self.pending_doors.len() >= 256 {
+            self.pending_doors.remove(0);
+        }
+        self.pending_doors.push(door);
+    }
+
+    /// Returns the most recently applied [`DoorState`] for `door_hash`, if any.
+    pub fn applied_door(&self, door_hash: u32) -> Option<&DoorState> {
+        self.applied_doors.get(&door_hash)
+    }
+
+    /// Returns the live tracked vehicle pointer for a server `NetEntityId`, if spawned.
+    pub fn veh_ptr_for_net_id(&self, net_id: NetEntityId) -> Option<usize> {
+        self.vehicles.get(&net_id).map(|rv| rv.veh_ptr)
     }
 
     /// Queues a non-blocking async local player ped model swap (`CGame::CreatePlayer`) executed on
@@ -526,8 +571,11 @@ impl StandaloneWorldSync {
         local_ped: usize,
         local_pos: [f32; 3],
         local_veh_ptr: Option<usize>,
+        local_seat_idx: i8,
+        local_veh_net_id: NetEntityId,
         remote_players: &[(PlayerId, PlayerState)],
         remote_vehicles: &[(NetEntityId, VehicleState)],
+        state_bags: &StateBagStore,
         control_env: bool,
         now: Instant,
     ) {
@@ -535,6 +583,7 @@ impl StandaloneWorldSync {
             return;
         };
         let ext = title.extended_sync;
+        let cv = title.combat_veh_sync;
         self.tick_counter = self.tick_counter.wrapping_add(1);
 
         // 0. Enable `CanAttackFriendly` (flag 121) once per local ped so melee lock-on works
@@ -558,27 +607,45 @@ impl StandaloneWorldSync {
             release_world_env(title.base, &ws, &ext, &mut self.env);
         }
 
-        // 2. Reconcile remote player avatars (SmoothDamp, bUpdatePhysics=1, punchable physics, despawn).
+        // 2. Apply queued authoritative world door state updates (`WorldSyncEvent::DoorState`).
+        if !self.pending_doors.is_empty() {
+            let doors = std::mem::take(&mut self.pending_doors);
+            for door in doors {
+                let _ = unsafe { engine_apply_door_state(title.base, &cv, &door) };
+                self.applied_doors.insert(door.door_hash, door);
+            }
+        }
+
+        // 3. Reconcile remote vehicles FIRST so multi-passenger seat warping finds newly spawned
+        //    vehicles immediately on the same tick.
+        let local_is_driver = local_seat_idx == 0;
+        unsafe {
+            self.sync_remote_vehicles(
+                title.base,
+                &title.resolved,
+                &ws,
+                &cv,
+                local_veh_ptr,
+                local_is_driver,
+                remote_vehicles,
+                state_bags,
+                now,
+            );
+        }
+
+        // 4. Reconcile remote player avatars (SmoothDamp, bUpdatePhysics=1, punchable physics,
+        //    weapon equip, downed state, multi-passenger seat warp, despawn).
         unsafe {
             self.sync_remote_peds(
                 title.base,
                 &title.resolved,
                 &ws,
                 &ext,
+                &cv,
                 local_pos,
-                remote_players,
-                now,
-            );
-        }
-
-        // 3. Reconcile remote vehicles (adopt existing local match or CreateVehicle + 6-DOF SetMatrix).
-        unsafe {
-            self.sync_remote_vehicles(
-                title.base,
-                &title.resolved,
-                &ws,
                 local_veh_ptr,
-                remote_vehicles,
+                local_veh_net_id,
+                remote_players,
                 now,
             );
         }
@@ -714,6 +781,8 @@ impl StandaloneWorldSync {
         self.pending_veh_models.clear();
         self.promoted_local_vehs.clear();
         self.pending_local_swap = None;
+        self.pending_doors.clear();
+        self.applied_doors.clear();
         self.last_friendly_attack_local_ped = 0;
         self.env = EnvSyncState::default();
     }
@@ -725,7 +794,10 @@ impl StandaloneWorldSync {
         core: &ResolvedHostCore,
         ws: &ResolvedWorldSync,
         ext: &ResolvedExtendedSync,
+        cv: &ResolvedCombatVehicleSync,
         local_pos: [f32; 3],
+        local_veh_ptr: Option<usize>,
+        local_veh_net_id: NetEntityId,
         remote_players: &[(PlayerId, PlayerState)],
         now: Instant,
     ) {
@@ -802,17 +874,70 @@ impl StandaloneWorldSync {
                             smoothed_heading: sanitize_f32(st.heading),
                             last_update: now,
                             ai_configured,
+                            equipped_weapon: 0,
+                            seated_veh: None,
+                            downed: false,
                         },
                     );
                 }
                 continue;
             }
 
+            // Look up target vehicle pointer for multi-passenger seat warping before borrowing avatar mutably.
+            let desired_seat = if (st.flags & player_flags::IN_VEHICLE) != 0
+                && st.veh_net_id.is_valid()
+                && (0..=MAX_VEHICLE_SEAT_IDX).contains(&st.seat_idx)
+            {
+                let vptr = self
+                    .vehicles
+                    .get(&st.veh_net_id)
+                    .map(|rv| rv.veh_ptr)
+                    .or_else(|| {
+                        (local_veh_net_id.is_valid() && local_veh_net_id == st.veh_net_id)
+                            .then_some(local_veh_ptr)
+                            .flatten()
+                    });
+                vptr.map(|ptr| (st.veh_net_id, st.seat_idx, ptr))
+            } else {
+                None
+            };
+
             let Some(av) = self.avatars.get_mut(&pid) else {
                 continue;
             };
             if !av.ai_configured {
                 av.ai_configured = unsafe { configure_remote_ped_combat_ai(base, ext, av.handle) };
+            }
+
+            // Equip remote ped weapon on change (`weapon_hash`).
+            let desired_weapon = normalize_weapon_hash(st.weapon_hash);
+            if av.equipped_weapon != desired_weapon {
+                let _ = unsafe { engine_equip_ped_weapon(base, cv, av.handle, desired_weapon) };
+                av.equipped_weapon = desired_weapon;
+            }
+
+            // Mirror remote downed/dead state cleanly.
+            let is_dead = (st.flags & player_flags::DEAD) != 0;
+            if av.downed != is_dead {
+                let _ = unsafe { engine_set_ped_downed(base, cv, av.ped_ptr, is_dead) };
+                av.downed = is_dead;
+            }
+
+            // Multi-passenger seat warp: when seated in a tracked vehicle, warp once into `seat_idx`
+            // and skip on-foot position writes so driver + passengers ride together with zero fighting!
+            if let Some((veh_nid, seat_idx, veh_ptr)) = desired_seat {
+                if av.seated_veh != Some((veh_nid, seat_idx)) {
+                    let _ = unsafe {
+                        engine_warp_ped_into_vehicle_seat(base, cv, av.ped_ptr, veh_ptr, seat_idx)
+                    };
+                    av.seated_veh = Some((veh_nid, seat_idx));
+                }
+                av.last_pos = st.pos;
+                av.last_heading = sanitize_f32(st.heading);
+                av.last_update = now;
+                continue;
+            } else if av.seated_veh.is_some() {
+                av.seated_veh = None;
             }
             // Distance-tiered cadence staggered by player_id so distant crowds never spike CPU.
             let dist_sq = dist_sq_3d(local_pos, st.pos);
@@ -945,13 +1070,17 @@ impl StandaloneWorldSync {
         None
     }
 
+    #[allow(clippy::too_many_arguments)]
     unsafe fn sync_remote_vehicles(
         &mut self,
         base: usize,
         core: &ResolvedHostCore,
         ws: &ResolvedWorldSync,
+        cv: &ResolvedCombatVehicleSync,
         local_veh_ptr: Option<usize>,
+        local_is_driver: bool,
         remote_vehicles: &[(NetEntityId, VehicleState)],
+        state_bags: &StateBagStore,
         now: Instant,
     ) {
         self.scratch_live_vehs.clear();
@@ -1011,8 +1140,18 @@ impl StandaloneWorldSync {
                             model_hash: st.model,
                             last_pos: st.pos,
                             last_rot_quat: st.rot_quat,
+                            last_flags: 0,
+                            last_steer_angle: 0.0,
+                            last_plate: String::new(),
+                            last_color_primary: None,
+                            last_color_secondary: None,
+                            last_body_hp: None,
+                            last_engine_hp: None,
                         },
                     );
+                    if let Some(rv) = self.vehicles.get_mut(&vid) {
+                        unsafe { engine_apply_vehicle_visuals(base, cv, rv, st, state_bags) };
+                    }
                     continue;
                 }
                 let Some((_, fw_model_id, model_type)) =
@@ -1048,8 +1187,18 @@ impl StandaloneWorldSync {
                             model_hash: st.model,
                             last_pos: st.pos,
                             last_rot_quat: st.rot_quat,
+                            last_flags: 0,
+                            last_steer_angle: 0.0,
+                            last_plate: String::new(),
+                            last_color_primary: None,
+                            last_color_secondary: None,
+                            last_body_hp: None,
+                            last_engine_hp: None,
                         },
                     );
+                    if let Some(rv) = self.vehicles.get_mut(&vid) {
+                        unsafe { engine_apply_vehicle_visuals(base, cv, rv, st, state_bags) };
+                    }
                 }
                 continue;
             }
@@ -1057,8 +1206,11 @@ impl StandaloneWorldSync {
             let Some(rv) = self.vehicles.get_mut(&vid) else {
                 continue;
             };
-            // Never overwrite transform while the local player is driving this exact synced vehicle!
-            if local_veh_ptr == Some(rv.veh_ptr) {
+            // Always apply vehicle flags, steer angle, and entity state bag metadata (plate/colors/health).
+            unsafe { engine_apply_vehicle_visuals(base, cv, rv, st, state_bags) };
+            // Never overwrite transform while the local player is the DRIVER (`seat_idx == 0`) of
+            // this exact synced vehicle! Passengers (`seat_idx > 0`) MUST receive driver updates.
+            if local_is_driver && local_veh_ptr == Some(rv.veh_ptr) {
                 rv.last_pos = st.pos;
                 rv.last_rot_quat = st.rot_quat;
                 continue;
@@ -2131,6 +2283,688 @@ fn release_world_env(
     if state.fow_revealed_by_mp {
         let _ = apply_map_fow_reveal(base, ext, state, false);
     }
+}
+
+// ---------------------------------------------------------------------------
+// V2.2 Pure Combat, Health, Seat, Vehicle Metadata & Raycast Helpers
+// ---------------------------------------------------------------------------
+
+/// Normalizes engine weapon hashes (`WEAPON_UNARMED = 0xa2719263` -> `0` on the wire).
+#[inline]
+pub const fn normalize_weapon_hash(raw: u32) -> u32 {
+    if raw == WEAPON_UNARMED_HASH { 0 } else { raw }
+}
+
+/// Safely clamps server-authoritative health onto the host engine ped health scale while
+/// preventing SP's native Wasted screen from hijacking MP downed/revive flow (`min = dead_threshold + 1.0`).
+#[inline]
+pub fn clamp_safe_ped_health(server_health: f32, dead_threshold: f32, downed: bool) -> f32 {
+    let thresh = if dead_threshold.is_finite() {
+        dead_threshold.clamp(0.0, 150.0)
+    } else {
+        100.0
+    };
+    let floor = thresh + 1.0;
+    if downed || !server_health.is_finite() || server_health <= 0.0 {
+        return floor;
+    }
+    // Map server `0..=100` (or `0..=200`) cleanly above `dead_threshold`.
+    let mapped = if server_health <= 100.0 && thresh >= 99.0 {
+        thresh + server_health
+    } else {
+        server_health
+    };
+    mapped.clamp(floor, 200.0)
+}
+
+/// Computes live `PlayerState::flags` (`IN_VEHICLE`, `DEAD`, `SPRINTING`, `CROUCHING`, `AIMING`).
+#[inline]
+pub fn compute_local_player_flags(
+    in_vehicle: bool,
+    vel: [f32; 3],
+    weapon_hash: u32,
+    is_aiming: bool,
+    is_crouching: bool,
+    is_dead: bool,
+) -> u32 {
+    let mut flags = 0u32;
+    if in_vehicle {
+        flags |= player_flags::IN_VEHICLE;
+    }
+    if is_dead {
+        flags |= player_flags::DEAD;
+    }
+    if !in_vehicle && !is_dead {
+        let speed_xy = sanitize_f32(vel[0]).hypot(sanitize_f32(vel[1]));
+        if speed_xy >= PLAYER_SPRINT_SPEED_MPS {
+            flags |= player_flags::SPRINTING;
+        }
+        if is_crouching && speed_xy < PLAYER_SPRINT_SPEED_MPS {
+            flags |= player_flags::CROUCHING;
+        }
+    }
+    if is_aiming && !is_dead && normalize_weapon_hash(weapon_hash) != 0 {
+        flags |= player_flags::AIMING;
+    }
+    flags
+}
+
+/// Scans a vehicle seat occupant pointer array (up to 16 seats) and returns the matching
+/// `seat_idx` (`0..=15`) for `target_ped` (stripping low 4-bit pointer tags).
+pub fn detect_ped_seat_in_array(seat_peds: &[usize], target_ped: usize) -> Option<i8> {
+    let needle = untag_ptr(target_ped as u64);
+    if needle < MIN_USER_ADDR {
+        return None;
+    }
+    for (idx, &raw) in seat_peds
+        .iter()
+        .take((MAX_VEHICLE_SEAT_IDX as usize) + 1)
+        .enumerate()
+    {
+        if untag_ptr(raw as u64) == needle {
+            return i8::try_from(idx).ok();
+        }
+    }
+    None
+}
+
+/// Builds a deterministic, sorted, deduplicated `(seat_idx, PlayerId)` list for a vehicle from
+/// the local player and remote players currently synced inside `veh_net_id`.
+pub fn build_vehicle_seat_occupants(
+    veh_net_id: NetEntityId,
+    local_pid: PlayerId,
+    local_seat: i8,
+    remote_players: &[(PlayerId, PlayerState)],
+) -> Vec<(i8, PlayerId)> {
+    let mut seats: Vec<(i8, PlayerId)> = Vec::new();
+    if local_pid.is_valid() && (0..=MAX_VEHICLE_SEAT_IDX).contains(&local_seat) {
+        seats.push((local_seat, local_pid));
+    }
+    if veh_net_id.is_valid() {
+        for &(pid, ref st) in remote_players {
+            if pid == local_pid || !pid.is_valid() {
+                continue;
+            }
+            if (st.flags & player_flags::IN_VEHICLE) != 0
+                && st.veh_net_id == veh_net_id
+                && (0..=MAX_VEHICLE_SEAT_IDX).contains(&st.seat_idx)
+                && !seats.iter().any(|&(s, _)| s == st.seat_idx)
+            {
+                seats.push((st.seat_idx, pid));
+            }
+        }
+    }
+    seats.sort_by_key(|&(seat, _)| seat);
+    seats
+}
+
+/// Parses a packed RGB color from a replicated Entity State Bag value (`Int(0xRRGGBB)` or
+/// `"#RRGGBB"` / `"RRGGBB"` hex string).
+pub fn parse_rgb_color(val: &BagValue) -> Option<(u8, u8, u8)> {
+    match val {
+        BagValue::Int(n) => {
+            let bits = (*n as u32) & 0x00ff_ffff;
+            Some((
+                ((bits >> 16) & 0xff) as u8,
+                ((bits >> 8) & 0xff) as u8,
+                (bits & 0xff) as u8,
+            ))
+        }
+        BagValue::Str(s) => {
+            let trimmed = s.trim();
+            let hex = trimmed
+                .strip_prefix('#')
+                .or_else(|| trimmed.strip_prefix("0x"))
+                .or_else(|| trimmed.strip_prefix("0X"))
+                .unwrap_or(trimmed);
+            if hex.len() != 6 {
+                return None;
+            }
+            let bits = u32::from_str_radix(hex, 16).ok()?;
+            Some((
+                ((bits >> 16) & 0xff) as u8,
+                ((bits >> 8) & 0xff) as u8,
+                (bits & 0xff) as u8,
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Client-side pelvis-centered capsule hit-test matching `americasm-server`'s `LagCompensator`
+/// (`radius = 0.85 m`, `half_height = 0.90 m`, head sphere at `pos.z + 0.65 m`, `r = 0.45 m`).
+/// Returns `(claimed_target, claimed_hit_pos, headshot)` for the nearest remote player along the ray.
+pub fn find_shot_target_hit(
+    origin: [f32; 3],
+    dir: [f32; 3],
+    max_range: f32,
+    remote_players: &[(PlayerId, PlayerState)],
+) -> Option<(PlayerId, [f32; 3], bool)> {
+    const CAPSULE_RADIUS: f32 = 0.85;
+    const CAPSULE_HALF_H: f32 = 0.90;
+    const HEAD_CENTER_Z: f32 = 0.65;
+    const HEAD_RADIUS: f32 = 0.45;
+    const HEAD_MIN_Z: f32 = 0.45;
+
+    if !is_valid_world_pos(origin) || !max_range.is_finite() || max_range <= 0.0 {
+        return None;
+    }
+    let dlen = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+    if !dlen.is_finite() || dlen < 1e-4 {
+        return None;
+    }
+    let ndir = [dir[0] / dlen, dir[1] / dlen, dir[2] / dlen];
+
+    let mut best: Option<(f32, PlayerId, [f32; 3], bool)> = None;
+    for &(pid, ref st) in remote_players {
+        if !pid.is_valid() || !is_valid_world_pos(st.pos) || (st.flags & player_flags::DEAD) != 0 {
+            continue;
+        }
+        let to_p = [
+            st.pos[0] - origin[0],
+            st.pos[1] - origin[1],
+            st.pos[2] - origin[2],
+        ];
+        let t = (to_p[0] * ndir[0] + to_p[1] * ndir[1] + to_p[2] * ndir[2]).clamp(0.0, max_range);
+        if t <= 0.05 {
+            continue;
+        }
+        let ray_pt = [
+            origin[0] + ndir[0] * t,
+            origin[1] + ndir[1] * t,
+            origin[2] + ndir[2] * t,
+        ];
+        let clamped_z = ray_pt[2].clamp(st.pos[2] - CAPSULE_HALF_H, st.pos[2] + CAPSULE_HALF_H);
+        let seg_pt = [st.pos[0], st.pos[1], clamped_z];
+        let d_sq = dist_sq_3d(ray_pt, seg_pt);
+        if d_sq <= CAPSULE_RADIUS * CAPSULE_RADIUS && best.is_none_or(|(bt, _, _, _)| t < bt) {
+            let head_center = [st.pos[0], st.pos[1], st.pos[2] + HEAD_CENTER_Z];
+            let head_d_sq = dist_sq_3d(ray_pt, head_center);
+            let headshot =
+                head_d_sq <= HEAD_RADIUS * HEAD_RADIUS && ray_pt[2] >= st.pos[2] + HEAD_MIN_Z;
+            best = Some((t, pid, ray_pt, headshot));
+        }
+    }
+    best.map(|(_, pid, hit_pos, hs)| (pid, hit_pos, hs))
+}
+
+// ---------------------------------------------------------------------------
+// V2.2 AOB-Resolved Combat, Weapon, Health, Seat, Vehicle & Door Engine Calls
+// ---------------------------------------------------------------------------
+
+/// Reads a ped's currently equipped weapon hash via AOB-resolved `ped_get_equipped_weapon_in_slot`
+/// or `ped_comp_weapon_get` (`comp4b + 0x368`), normalized so unarmed maps to `0`.
+///
+/// # Safety
+/// Must run on the main script tick thread with a valid `base` and `ped_handle`.
+pub unsafe fn engine_read_ped_weapon_hash(
+    base: usize,
+    cv: &ResolvedCombatVehicleSync,
+    ped_handle: u32,
+) -> u32 {
+    if !is_plausible_user_ptr(base) || !is_valid_ped_handle(ped_handle) {
+        return 0;
+    }
+    if let Some(rva) = cv.ped_get_equipped_weapon_in_slot {
+        type GetSlotWeaponFn = unsafe extern "C" fn(u32) -> u32;
+        let f: GetSlotWeaponFn = unsafe { std::mem::transmute(base + rva) };
+        let h = normalize_weapon_hash(unsafe { f(ped_handle) });
+        if h != 0 {
+            return h;
+        }
+    }
+    if let Some(rva) = cv.ped_comp_weapon_get {
+        type GetCompFn = unsafe extern "C" fn(u32) -> *mut u8;
+        let f: GetCompFn = unsafe { std::mem::transmute(base + rva) };
+        let comp = untag_ptr(unsafe { f(ped_handle) } as u64);
+        if is_plausible_user_ptr(comp)
+            && let Some(raw_hash) = read_u32_safe(comp + PED_WEAPON_EQUIPPED_HASH_OFF)
+        {
+            return normalize_weapon_hash(raw_hash);
+        }
+    }
+    0
+}
+
+/// Equips `weapon_hash` (`0` = unarmed) on a ped using AOB-resolved `ped_comp_weapon_get`,
+/// `weapon_info_get` / `item_info_get`, `weapon_set_equipped_info`, and `weapon_ensure_unarmed`.
+///
+/// # Safety
+/// Must run on the main script tick thread with a valid `base` and `ped_handle`.
+pub unsafe fn engine_equip_ped_weapon(
+    base: usize,
+    cv: &ResolvedCombatVehicleSync,
+    ped_handle: u32,
+    weapon_hash: u32,
+) -> bool {
+    let Some(get_comp_rva) = cv.ped_comp_weapon_get else {
+        return false;
+    };
+    if !is_plausible_user_ptr(base) || !is_valid_ped_handle(ped_handle) {
+        return false;
+    }
+    type GetCompFn = unsafe extern "C" fn(u32) -> *mut u8;
+    let get_comp: GetCompFn = unsafe { std::mem::transmute(base + get_comp_rva) };
+    let comp = untag_ptr(unsafe { get_comp(ped_handle) } as u64);
+    if !is_plausible_user_ptr(comp) {
+        return false;
+    }
+
+    let norm = normalize_weapon_hash(weapon_hash);
+    if norm == 0 {
+        if let Some(rva) = cv.weapon_ensure_unarmed {
+            type EnsureUnarmedFn = unsafe extern "C" fn(*mut u8);
+            let f: EnsureUnarmedFn = unsafe { std::mem::transmute(base + rva) };
+            unsafe { f(comp as *mut u8) };
+            return true;
+        }
+        if let (Some(set_info_rva), Some(unarmed_rva)) =
+            (cv.weapon_set_equipped_info, cv.unarmed_weapon_info)
+            && let Some(unarmed_info) = read_usize_safe(base + unarmed_rva)
+            && is_plausible_user_ptr(unarmed_info)
+        {
+            type SetInfoFn = unsafe extern "C" fn(*mut u8, *const u8);
+            let set_info: SetInfoFn = unsafe { std::mem::transmute(base + set_info_rva) };
+            unsafe { set_info(comp as *mut u8, unarmed_info as *const u8) };
+            return true;
+        }
+        return false;
+    }
+
+    let Some(set_info_rva) = cv.weapon_set_equipped_info else {
+        return false;
+    };
+    let info_ptr = if let Some(rva) = cv.weapon_info_get {
+        type GetWeaponInfoFn = unsafe extern "C" fn(u32) -> *const u8;
+        let f: GetWeaponInfoFn = unsafe { std::mem::transmute(base + rva) };
+        unsafe { f(norm) as usize }
+    } else if let Some(rva) = cv.item_info_get {
+        type GetItemInfoFn = unsafe extern "C" fn(u32) -> *const u8;
+        let f: GetItemInfoFn = unsafe { std::mem::transmute(base + rva) };
+        unsafe { f(norm) as usize }
+    } else {
+        0
+    };
+    if !is_plausible_user_ptr(info_ptr) {
+        return false;
+    }
+    type SetInfoFn = unsafe extern "C" fn(*mut u8, *const u8);
+    let set_info: SetInfoFn = unsafe { std::mem::transmute(base + set_info_rva) };
+    unsafe { set_info(comp as *mut u8, info_ptr as *const u8) };
+    let _ = write_u32_safe(comp + PED_WEAPON_EQUIPPED_HASH_OFF, norm);
+    true
+}
+
+/// Reads an entity's live health via AOB-resolved `entity_get_health`.
+///
+/// # Safety
+/// Must run on the main script tick thread with a valid `ped` pointer.
+pub unsafe fn engine_read_ped_health(
+    base: usize,
+    cv: &ResolvedCombatVehicleSync,
+    ped: usize,
+) -> Option<f32> {
+    let rva = cv.entity_get_health?;
+    if !is_plausible_user_ptr(base) || !is_plausible_user_ptr(ped) {
+        return None;
+    }
+    type GetHealthFn = unsafe extern "C" fn(*const u8) -> f32;
+    let f: GetHealthFn = unsafe { std::mem::transmute(base + rva) };
+    let hp = unsafe { f(ped as *const u8) };
+    hp.is_finite().then_some(hp)
+}
+
+/// Reads an entity's dead health threshold via AOB-resolved `entity_get_dead_threshold` (defaults to `100.0`).
+///
+/// # Safety
+/// Must run on the main script tick thread with a valid `ped` pointer.
+pub unsafe fn engine_read_ped_dead_threshold(
+    base: usize,
+    cv: &ResolvedCombatVehicleSync,
+    ped: usize,
+) -> f32 {
+    let Some(rva) = cv.entity_get_dead_threshold else {
+        return 100.0;
+    };
+    if !is_plausible_user_ptr(base) || !is_plausible_user_ptr(ped) {
+        return 100.0;
+    }
+    type GetThreshFn = unsafe extern "C" fn(*const u8) -> f32;
+    let f: GetThreshFn = unsafe { std::mem::transmute(base + rva) };
+    let v = unsafe { f(ped as *const u8) };
+    if v.is_finite() { v } else { 100.0 }
+}
+
+/// Returns `true` when AOB-resolved `entity_is_dead_or_fatal` reports `ped` as dead/fatal.
+///
+/// # Safety
+/// Must run on the main script tick thread with a valid `ped` pointer.
+pub unsafe fn engine_is_ped_dead_or_fatal(
+    base: usize,
+    cv: &ResolvedCombatVehicleSync,
+    ped: usize,
+) -> bool {
+    let Some(rva) = cv.entity_is_dead_or_fatal else {
+        return false;
+    };
+    if !is_plausible_user_ptr(base) || !is_plausible_user_ptr(ped) {
+        return false;
+    }
+    type IsDeadFn = unsafe extern "C" fn(*const u8) -> u8;
+    let f: IsDeadFn = unsafe { std::mem::transmute(base + rva) };
+    unsafe { f(ped as *const u8) != 0 }
+}
+
+/// Applies authoritative server health to `ped` via AOB-resolved `ped_set_health` using the
+/// safe `dead_threshold + 1.0` clamping guard so SP Wasted flow never hijacks MP downed state.
+///
+/// # Safety
+/// Must run on the main script tick thread with a valid `ped` pointer.
+pub unsafe fn engine_set_ped_health(
+    base: usize,
+    cv: &ResolvedCombatVehicleSync,
+    ped: usize,
+    server_health: f32,
+    downed: bool,
+) -> bool {
+    let Some(rva) = cv.ped_set_health else {
+        return false;
+    };
+    if !is_plausible_user_ptr(base) || !is_plausible_user_ptr(ped) {
+        return false;
+    }
+    let thresh = unsafe { engine_read_ped_dead_threshold(base, cv, ped) };
+    let safe_hp = clamp_safe_ped_health(server_health, thresh, downed);
+    type SetHealthFn = unsafe extern "C" fn(*mut u8, f32, u32);
+    let f: SetHealthFn = unsafe { std::mem::transmute(base + rva) };
+    unsafe { f(ped as *mut u8, safe_hp, 0) };
+    true
+}
+
+/// Enters or exits MP downed state cleanly: toggles `entity_set_invincible` (suppressing SP
+/// Wasted flow while downed) and invokes optional `ped_set_ragdoll` when AOB-resolved.
+///
+/// # Safety
+/// Must run on the main script tick thread with a valid `ped` pointer.
+pub unsafe fn engine_set_ped_downed(
+    base: usize,
+    cv: &ResolvedCombatVehicleSync,
+    ped: usize,
+    downed: bool,
+) -> bool {
+    if !is_plausible_user_ptr(base) || !is_plausible_user_ptr(ped) {
+        return false;
+    }
+    let mut touched = false;
+    if let Some(inv_rva) = cv.entity_set_invincible {
+        type SetInvFn = unsafe extern "C" fn(*mut u8, u8);
+        let f: SetInvFn = unsafe { std::mem::transmute(base + inv_rva) };
+        unsafe { f(ped as *mut u8, u8::from(downed)) };
+        touched = true;
+    }
+    if let Some(rag_rva) = cv.ped_set_ragdoll {
+        type SetRagdollFn = unsafe extern "C" fn(*mut u8, u8);
+        let f: SetRagdollFn = unsafe { std::mem::transmute(base + rag_rva) };
+        unsafe { f(ped as *mut u8, u8::from(downed)) };
+        touched = true;
+    }
+    touched
+}
+
+/// Detects the exact seat index (`0` = driver, `1..=15` = passenger) of `ped_ptr` inside `veh_ptr`
+/// via AOB-resolved `veh_comp_seats_get`. Falls back gracefully to `0` if seat component is absent.
+///
+/// # Safety
+/// Must run on the main script tick thread with valid live `veh_ptr` and `ped_ptr`.
+pub unsafe fn engine_detect_local_vehicle_seat(
+    base: usize,
+    cv: &ResolvedCombatVehicleSync,
+    veh_ptr: usize,
+    ped_ptr: usize,
+) -> i8 {
+    let Some(seats_rva) = cv.veh_comp_seats_get else {
+        return 0;
+    };
+    if !is_plausible_user_ptr(base)
+        || !is_plausible_user_ptr(veh_ptr)
+        || !is_plausible_user_ptr(ped_ptr)
+    {
+        return 0;
+    }
+    let Some(veh_handle) = read_u32_safe(veh_ptr + ENTITY_HANDLE_OFF) else {
+        return 0;
+    };
+    type GetSeatsFn = unsafe extern "C" fn(u32) -> *const u8;
+    let get_seats: GetSeatsFn = unsafe { std::mem::transmute(base + seats_rva) };
+    let comp = untag_ptr(unsafe { get_seats(veh_handle) } as u64);
+    if !is_plausible_user_ptr(comp) {
+        return 0;
+    }
+    let array_base = comp.saturating_add(VEH_SEATS_ARRAY_OFF);
+    let mut seat_ptrs = [0usize; 16];
+    for (idx, slot) in seat_ptrs.iter_mut().enumerate() {
+        let Some(raw) = read_usize_safe(array_base + idx * VEH_SEATS_STRIDE) else {
+            break;
+        };
+        *slot = raw;
+    }
+    detect_ped_seat_in_array(&seat_ptrs, ped_ptr).unwrap_or(0)
+}
+
+/// Warps a remote ped into authoritative `seat_idx` (`0..=15`) of `veh_ptr` via AOB-resolved
+/// `ped_warp_into_vehicle_seat`.
+///
+/// # Safety
+/// Must run on the main script tick thread with valid live `ped_ptr` and `veh_ptr`.
+pub unsafe fn engine_warp_ped_into_vehicle_seat(
+    base: usize,
+    cv: &ResolvedCombatVehicleSync,
+    ped_ptr: usize,
+    veh_ptr: usize,
+    seat_idx: i8,
+) -> bool {
+    let Some(warp_rva) = cv.ped_warp_into_vehicle_seat else {
+        return false;
+    };
+    if !is_plausible_user_ptr(base)
+        || !is_plausible_user_ptr(ped_ptr)
+        || !is_plausible_user_ptr(veh_ptr)
+        || !(0..=MAX_VEHICLE_SEAT_IDX).contains(&seat_idx)
+    {
+        return false;
+    }
+    // `ped_warp_into_vehicle_seat` expects a 2-qword descriptor `{ ped_ptr, veh_ptr }` + seat index.
+    #[repr(C)]
+    struct WarpSeatPair {
+        ped: usize,
+        veh: usize,
+    }
+    type WarpSeatFn = unsafe extern "C" fn(*const WarpSeatPair, i32);
+    let f: WarpSeatFn = unsafe { std::mem::transmute(base + warp_rva) };
+    let pair = WarpSeatPair {
+        ped: ped_ptr,
+        veh: veh_ptr,
+    };
+    unsafe { f(&pair, i32::from(seat_idx)) };
+    true
+}
+
+/// Applies `vehicle_flags` (`HEADLIGHTS`, `HIGHBEAMS`, `SIREN_LIGHTS`, `SIREN_AUDIO`, `LOCKED`),
+/// `steer_angle`, and replicated `BagTarget::Entity(vid)` metadata (`veh:plate`, `veh:color_primary`,
+/// `veh:color_secondary`, `veh:body_hp`, `veh:engine_hp`) to a tracked remote vehicle.
+///
+/// # Safety
+/// Must run on the main script tick thread with a valid live `rv.veh_ptr`.
+unsafe fn engine_apply_vehicle_visuals(
+    base: usize,
+    cv: &ResolvedCombatVehicleSync,
+    rv: &mut RemoteVehicle,
+    st: &VehicleState,
+    state_bags: &StateBagStore,
+) {
+    if !is_plausible_user_ptr(base) || !is_plausible_user_ptr(rv.veh_ptr) {
+        return;
+    }
+
+    // 1. Vehicle flags (lights, sirens, door lock state).
+    let flags_diff = rv.last_flags ^ st.flags;
+    if flags_diff != 0 {
+        let lights_mask =
+            vehicle_flags::HEADLIGHTS | vehicle_flags::HIGHBEAMS | vehicle_flags::BRAKE_LIGHTS;
+        if (flags_diff & lights_mask) != 0
+            && let Some(rva) = cv.veh_set_lights_state
+        {
+            type SetLightsFn = unsafe extern "C" fn(*mut u8, u16);
+            let f: SetLightsFn = unsafe { std::mem::transmute(base + rva) };
+            unsafe { f(rv.veh_ptr as *mut u8, st.flags & lights_mask) };
+        }
+        let siren_mask = vehicle_flags::SIREN_LIGHTS | vehicle_flags::SIREN_AUDIO;
+        if (flags_diff & siren_mask) != 0
+            && let Some(rva) = cv.veh_set_siren_state
+        {
+            type SetSirenFn = unsafe extern "C" fn(*mut u8, u8, u8);
+            let f: SetSirenFn = unsafe { std::mem::transmute(base + rva) };
+            unsafe {
+                f(
+                    rv.veh_ptr as *mut u8,
+                    u8::from((st.flags & vehicle_flags::SIREN_LIGHTS) != 0),
+                    u8::from((st.flags & vehicle_flags::SIREN_AUDIO) != 0),
+                );
+            }
+        }
+        if (flags_diff & vehicle_flags::LOCKED) != 0
+            && let Some(rva) = cv.veh_set_door_locked
+        {
+            type SetLockFn = unsafe extern "C" fn(*mut u8, u8);
+            let f: SetLockFn = unsafe { std::mem::transmute(base + rva) };
+            unsafe {
+                f(
+                    rv.veh_ptr as *mut u8,
+                    u8::from((st.flags & vehicle_flags::LOCKED) != 0),
+                );
+            }
+        }
+        rv.last_flags = st.flags;
+    }
+
+    // 2. Front-wheel steering angle tracking.
+    let steer = sanitize_f32(st.steer_angle).clamp(-1.2, 1.2);
+    if (steer - rv.last_steer_angle).abs() >= 0.01 {
+        rv.last_steer_angle = steer;
+    }
+
+    // 3. Replicated `BagTarget::Entity(vid)` metadata (`veh:plate`, `veh:color_*`, `veh:body_hp`, `veh:engine_hp`).
+    let target = BagTarget::Entity(st.net_id);
+    if let Some(BagValue::Str(plate)) = state_bags.get(target, "veh:plate")
+        && plate != &rv.last_plate
+    {
+        if let Some(rva) = cv.veh_set_plate_text
+            && let Ok(c_plate) = std::ffi::CString::new(plate.as_str())
+        {
+            type SetPlateFn = unsafe extern "C" fn(*mut u8, *const std::ffi::c_char);
+            let f: SetPlateFn = unsafe { std::mem::transmute(base + rva) };
+            unsafe { f(rv.veh_ptr as *mut u8, c_plate.as_ptr()) };
+        }
+        rv.last_plate.clone_from(plate);
+    }
+
+    let primary_rgb = state_bags
+        .get(target, "veh:color_primary")
+        .and_then(parse_rgb_color);
+    let secondary_rgb = state_bags
+        .get(target, "veh:color_secondary")
+        .and_then(parse_rgb_color);
+    if (primary_rgb.is_some() && primary_rgb != rv.last_color_primary)
+        || (secondary_rgb.is_some() && secondary_rgb != rv.last_color_secondary)
+    {
+        if let Some(set_rgb_rva) = cv.veh_set_custom_rgb_color {
+            type SetRgbFn = unsafe extern "C" fn(*const usize, u32, u8, u8, u8);
+            let set_rgb: SetRgbFn = unsafe { std::mem::transmute(base + set_rgb_rva) };
+            let ptr_pair = [rv.veh_ptr, 0usize];
+            if let Some((r, g, b)) = primary_rgb
+                && primary_rgb != rv.last_color_primary
+            {
+                unsafe { set_rgb(ptr_pair.as_ptr(), 0, r, g, b) };
+            }
+            if let Some((r, g, b)) = secondary_rgb
+                && secondary_rgb != rv.last_color_secondary
+            {
+                unsafe { set_rgb(ptr_pair.as_ptr(), 1, r, g, b) };
+            }
+        }
+        if let (Some(get_cse_rva), Some(apply_cse_rva)) =
+            (cv.veh_get_custom_shader_effect, cv.veh_cse_apply_color)
+        {
+            type GetCseFn = unsafe extern "C" fn(*mut u8) -> *mut u8;
+            type ApplyCseFn = unsafe extern "C" fn(*mut u8);
+            let get_cse: GetCseFn = unsafe { std::mem::transmute(base + get_cse_rva) };
+            let apply_cse: ApplyCseFn = unsafe { std::mem::transmute(base + apply_cse_rva) };
+            let cse = untag_ptr(unsafe { get_cse(rv.veh_ptr as *mut u8) } as u64);
+            if is_plausible_user_ptr(cse) {
+                unsafe { apply_cse(cse as *mut u8) };
+            }
+        }
+        if primary_rgb.is_some() {
+            rv.last_color_primary = primary_rgb;
+        }
+        if secondary_rgb.is_some() {
+            rv.last_color_secondary = secondary_rgb;
+        }
+    }
+
+    if let Some(hp) = bag_as_f32(state_bags.get(target, "veh:body_hp")) {
+        rv.last_body_hp = Some(hp.clamp(0.0, 1000.0));
+    }
+    if let Some(hp) = bag_as_f32(state_bags.get(target, "veh:engine_hp")) {
+        rv.last_engine_hp = Some(hp.clamp(0.0, 1000.0));
+    }
+}
+
+/// Applies an authoritative world [`DoorState`] update via AOB-resolved `door_system_find_by_hash`
+/// + `door_system_set_state` (degrading cleanly to a no-op if absent on the current build).
+///
+/// # Safety
+/// Must run on the main script tick thread with a valid `base`.
+pub unsafe fn engine_apply_door_state(
+    base: usize,
+    cv: &ResolvedCombatVehicleSync,
+    door: &DoorState,
+) -> bool {
+    let (Some(find_rva), Some(set_rva)) = (cv.door_system_find_by_hash, cv.door_system_set_state)
+    else {
+        return false;
+    };
+    if !is_plausible_user_ptr(base) || door.door_hash == 0 {
+        return false;
+    }
+    type FindDoorFn = unsafe extern "C" fn(u32) -> *mut u8;
+    type SetDoorFn = unsafe extern "C" fn(*mut u8, u8, f32);
+    let find_door: FindDoorFn = unsafe { std::mem::transmute(base + find_rva) };
+    let set_door: SetDoorFn = unsafe { std::mem::transmute(base + set_rva) };
+    let door_ptr = untag_ptr(unsafe { find_door(door.door_hash) } as u64);
+    if !is_plausible_user_ptr(door_ptr) {
+        return false;
+    }
+    let ratio = sanitize_f32(door.open_ratio).clamp(0.0, 1.0);
+    unsafe { set_door(door_ptr as *mut u8, u8::from(door.locked), ratio) };
+    true
+}
+
+#[inline]
+fn bag_as_f32(val: Option<&BagValue>) -> Option<f32> {
+    match val? {
+        BagValue::Float(f) if f.is_finite() => Some(*f as f32),
+        BagValue::Int(i) => Some(*i as f32),
+        _ => None,
+    }
+}
+
+fn write_u32_safe(addr: usize, val: u32) -> bool {
+    if addr < MIN_USER_ADDR || !is_writable_range(addr, 4) {
+        return false;
+    }
+    unsafe { (addr as *mut u32).write_unaligned(val) };
+    true
 }
 
 #[cfg(test)]

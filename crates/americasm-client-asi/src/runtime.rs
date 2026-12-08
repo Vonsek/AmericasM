@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -17,23 +17,31 @@ use americasm_hook::{CallSiteHook, EntryDetour, HookRegs, ffi_guard};
 use americasm_proto::{
     BagTarget, BagValue, CharacterAppearance, CharacterCreateRequest, ClientEvent, ClientTransport,
     ConnectionStatus, ForceTeleport, KnownServersStore, MpConfig, NetEntityId, PlayerId,
-    PlayerState, ServerRespawn, VehicleState, VoiceRange, WorldSyncEvent,
-    normalize_server_endpoint, player_flags,
+    PlayerState, ServerRespawn, VehicleState, VoiceRange, WeaponFireEvent, WorldSyncEvent,
+    normalize_server_endpoint, player_flags, vehicle_flags,
 };
 use americasm_scripting::{ScriptValue, decode_script_args};
 use americasm_voice::{AudioBackendMode, ListenerPose, LiveAudioConfig, LiveAudioEngine};
 
 use crate::client_resources::{ClientResourceManager, ClientScriptFlush, LocalPlayerNativeState};
 use crate::discovery::{
-    DiscoveredTitle, DiscoverySource, ResolvedExtendedSync, default_masterlist_url,
-    is_readable_range, is_writable_range,
+    DiscoveredTitle, DiscoverySource, ResolvedCombatVehicleSync, ResolvedExtendedSync,
+    default_masterlist_url, is_readable_range, is_writable_range,
 };
 use crate::host_abi::{ValidatedHostAbi, is_host_ui_active};
 use crate::isolation::{is_mp_enabled, resolve_config_path, resolve_identity_key_path_for};
 use crate::overlay_ui::{DEFAULT_RP_PED_MODEL, InWorldHudSnapshot, LoadingStage, OverlayCommand};
 use crate::pause_ui::{PauseUiHooks, pause_ui_hooks_enabled};
 use crate::story_purge::StoryPurgeHooks;
-use crate::world_sync::{StandaloneWorldSync, is_valid_world_pos};
+use crate::world_sync::{
+    ENTITY_HANDLE_OFF, ENTITY_TYPE_OFF, ENTITY_TYPE_VEHICLE, PED_COMP_PHYSICS_SLOT,
+    PED_COMP_VEHICLE_SLOT, PED_IN_VEHICLE_BIT, PED_PHYSICS_VEL_OFF, PED_VEHICLE_FLAGS_OFF,
+    PED_VEHICLE_PTR_OFF, StandaloneWorldSync, build_vehicle_seat_occupants,
+    compute_local_player_flags, engine_detect_local_vehicle_seat, engine_equip_ped_weapon,
+    engine_is_ped_dead_or_fatal, engine_read_ped_health, engine_read_ped_weapon_hash,
+    engine_set_ped_downed, engine_set_ped_health, find_shot_target_hit, is_valid_world_pos,
+    normalize_weapon_hash,
+};
 
 /// host engine world sector scale (`32.0f` per sector).
 const WORLD_SECTOR_SCALE: f32 = 32.0;
@@ -82,13 +90,11 @@ static BLOCK_STORY_SCRIPTS: AtomicBool = AtomicBool::new(false);
 /// callee-clobbered volatile `rcx` register!
 static ACTIVE_SCRIPT_TICK: AtomicBool = AtomicBool::new(true);
 
-const PROTAGONIST_JASON_HASH: u64 = 0x2278_a255_8339_5d1e;
+const PROTAGONIST_JASON_HASH: u64 = 0xfbf1_dae4_1545_b75d;
 const PROTAGONIST_LUCIA_HASH: u64 = 0x6b13_b6b4_3f95_9856;
-const PED_COMP_VEHICLE_SLOT: usize = 0x47;
-const PED_VEHICLE_PTR_OFF: usize = 0x898;
-const ENTITY_HANDLE_OFF: usize = 0x9c;
-const ENTITY_TYPE_VEHICLE: u8 = 3;
-const ENTITY_TYPE_OFF: usize = 0x0a;
+
+/// Lock-free counter bumped by the optional AOB-resolved `weapon_fire_event_site` hook.
+static PENDING_LOCAL_SHOTS: AtomicU32 = AtomicU32::new(0);
 
 /// Fast-path lock-free stop signal for the background discovery thread.
 static DETACHING: AtomicBool = AtomicBool::new(false);
@@ -346,12 +352,20 @@ pub struct AsiRuntime {
     pending_despawn_all: bool,
     pending_respawn: Option<ServerRespawn>,
     pending_force_teleport: Option<ForceTeleport>,
+    pending_local_health: Option<(f32, bool)>,
+    pending_local_weapon: Option<u32>,
     pending_open_creator: bool,
     creator_auto_swapped: bool,
     local_driven_veh: Option<(u64, NetEntityId, Instant, usize)>,
+    local_health: f32,
+    local_downed: bool,
+    local_shot_seq: u32,
+    last_local_shot_at: Option<Instant>,
+    prev_fire_key_down: bool,
     tick_hook: Option<CallSiteHook>,
     script_hook: Option<EntryDetour>,
     veh_spawn_gate_hook: Option<CallSiteHook>,
+    weapon_fire_hook: Option<CallSiteHook>,
     pause_ui_hooks: Option<PauseUiHooks>,
     story_purge_hooks: Option<StoryPurgeHooks>,
     last_state_send: Instant,
@@ -400,12 +414,20 @@ impl AsiRuntime {
             pending_despawn_all: false,
             pending_respawn: None,
             pending_force_teleport: None,
+            pending_local_health: None,
+            pending_local_weapon: None,
             pending_open_creator: false,
             creator_auto_swapped: false,
             local_driven_veh: None,
+            local_health: 100.0,
+            local_downed: false,
+            local_shot_seq: 0,
+            last_local_shot_at: None,
+            prev_fire_key_down: false,
             tick_hook: None,
             script_hook: None,
             veh_spawn_gate_hook: None,
+            weapon_fire_hook: None,
             pause_ui_hooks: None,
             story_purge_hooks: None,
             last_state_send: now,
@@ -823,15 +845,41 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
             None
         };
 
+        // Install optional AOB-resolved `weapon_fire_event_site` hook for instant local shot reporting.
+        let weapon_fire_hook = if let Some(fire_rva) = title.combat_veh_sync.weapon_fire_event_site
+            && read_u8_safe(title.base + fire_rva) == Some(0xE8)
+        {
+            match unsafe {
+                CallSiteHook::install_after(title.base + fire_rva, on_weapon_fire_after, 0)
+            } {
+                Ok(h) => {
+                    crate::diag_log::log("weapon_fire_hook", "installed");
+                    Some(h)
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "optional weapon_fire_event_site hook failed; using fallback");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         BLOCK_STORY_SCRIPTS.store(false, Ordering::Relaxed);
+        PENDING_LOCAL_SHOTS.store(0, Ordering::Relaxed);
         crate::world_sync::set_block_ambient_vehicles(false);
         rt.title = Some(title);
         rt.tick_hook = tick_hook;
         rt.script_hook = script_hook;
         rt.veh_spawn_gate_hook = veh_spawn_gate_hook;
+        rt.weapon_fire_hook = weapon_fire_hook;
         rt.pause_ui_hooks = pause_ui_hooks;
         rt.story_purge_hooks = Some(story_purge_hooks);
         rt.pending_despawn_all = false;
+        rt.pending_local_health = None;
+        rt.pending_local_weapon = None;
+        rt.local_health = 100.0;
+        rt.local_downed = false;
         rt.character_locked = false;
         rt.last_error = None;
 
@@ -1001,9 +1049,15 @@ pub fn disconnect(reason: &str) -> bool {
     rt.pending_despawn_all = true;
     rt.pending_respawn = None;
     rt.pending_force_teleport = None;
+    rt.pending_local_health = None;
+    rt.pending_local_weapon = None;
     rt.pending_open_creator = false;
     rt.creator_auto_swapped = false;
     rt.local_driven_veh = None;
+    rt.local_health = 100.0;
+    rt.local_downed = false;
+    rt.prev_fire_key_down = false;
+    PENDING_LOCAL_SHOTS.store(0, Ordering::Relaxed);
     rt.world_sync.queue_env_release();
     crate::world_sync::set_block_ambient_vehicles(false);
     rt.character_locked = false;
@@ -1034,6 +1088,7 @@ pub fn detach() {
         rt.world_sync.clear_tracking();
         rt.story_purge_hooks = None;
         rt.pause_ui_hooks = None;
+        rt.weapon_fire_hook = None;
         rt.veh_spawn_gate_hook = None;
         rt.tick_hook = None;
         rt.script_hook = None;
@@ -1043,9 +1098,15 @@ pub fn detach() {
         rt.pending_despawn_all = false;
         rt.pending_respawn = None;
         rt.pending_force_teleport = None;
+        rt.pending_local_health = None;
+        rt.pending_local_weapon = None;
         rt.pending_open_creator = false;
         rt.creator_auto_swapped = false;
         rt.local_driven_veh = None;
+        rt.local_health = 100.0;
+        rt.local_downed = false;
+        rt.prev_fire_key_down = false;
+        PENDING_LOCAL_SHOTS.store(0, Ordering::Relaxed);
         rt.character_locked = false;
     }
 }
@@ -1298,6 +1359,14 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
                         ),
                     );
                     rt.pending_respawn = Some(respawn);
+                } else if sender_id == PlayerId::SERVER && name == "combat:give_weapon" {
+                    if let Ok(args) = decode_script_args(&payload)
+                        && let Some(ScriptValue::Int(hash)) = args.first()
+                    {
+                        rt.pending_local_weapon = Some(*hash as u32);
+                    }
+                } else if sender_id == PlayerId::SERVER && name == "combat:remove_weapon" {
+                    rt.pending_local_weapon = Some(0);
                 }
                 let flush = rt
                     .resources
@@ -1315,9 +1384,15 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
                 rt.pending_despawn_all = true;
                 rt.pending_respawn = None;
                 rt.pending_force_teleport = None;
+                rt.pending_local_health = None;
+                rt.pending_local_weapon = None;
                 rt.pending_open_creator = false;
                 rt.creator_auto_swapped = false;
                 rt.local_driven_veh = None;
+                rt.local_health = 100.0;
+                rt.local_downed = false;
+                rt.prev_fire_key_down = false;
+                PENDING_LOCAL_SHOTS.store(0, Ordering::Relaxed);
                 rt.world_sync.queue_env_release();
                 crate::world_sync::set_block_ambient_vehicles(false);
                 crate::overlay_d3d12::notify_character_ready();
@@ -1366,13 +1441,53 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
                     crate::overlay_d3d12::notify_character_error(res.reason);
                 }
             }
+            WorldSyncEvent::DamageAck(ack) => {
+                let local_pid = rt.transport.local_player_id();
+                if ack.accepted && Some(ack.shooter_id) == local_pid {
+                    crate::overlay_d3d12::notify_hitmarker(ack.lethal);
+                }
+                if ack.accepted && Some(ack.victim_id) == local_pid {
+                    let hp = if ack.remaining_health.is_finite() {
+                        ack.remaining_health.clamp(0.0, 200.0)
+                    } else {
+                        rt.local_health
+                    };
+                    rt.local_health = hp;
+                    if ack.lethal {
+                        rt.local_downed = true;
+                    }
+                    rt.pending_local_health = Some((hp, ack.lethal || rt.local_downed));
+                }
+            }
+            WorldSyncEvent::PlayerDied(died) => {
+                if Some(died.player_id) == rt.transport.local_player_id() {
+                    rt.local_downed = true;
+                    rt.local_health = 0.0;
+                    rt.pending_local_health = Some((0.0, true));
+                    crate::diag_log::log(
+                        "local_player_downed",
+                        &format!(
+                            "killer={} weapon=0x{:08x}",
+                            died.killer_id.map_or(0, PlayerId::raw),
+                            died.weapon_hash
+                        ),
+                    );
+                }
+            }
+            WorldSyncEvent::DoorState(door) => {
+                rt.world_sync.queue_door_state(door);
+            }
             WorldSyncEvent::ServerRespawn(respawn) => {
                 if is_valid_world_pos(respawn.pos) {
                     crate::diag_log::log(
                         "server_respawn_queued",
                         &format!(
-                            "pos=[{:.1},{:.1},{:.1}] hdg={:.2}",
-                            respawn.pos[0], respawn.pos[1], respawn.pos[2], respawn.heading
+                            "pos=[{:.1},{:.1},{:.1}] hdg={:.2} hp={:.1}",
+                            respawn.pos[0],
+                            respawn.pos[1],
+                            respawn.pos[2],
+                            respawn.heading,
+                            respawn.health
                         ),
                     );
                     rt.pending_respawn = Some(respawn);
@@ -1507,13 +1622,50 @@ fn run_script_tick_inner(paused: bool) {
     }
 
     let (mut local_state, mut local_veh_ptr) = if in_play {
-        read_local_player_state_with_vehicle(title.base, &title.extended_sync, local_ped)
+        read_local_player_state_with_vehicle(
+            title.base,
+            &title.extended_sync,
+            &title.combat_veh_sync,
+            local_ped,
+            rt.local_downed,
+        )
     } else {
         (None, None)
     };
+    if in_play
+        && let Some(live_hp) =
+            unsafe { engine_read_ped_health(title.base, &title.combat_veh_sync, local_ped) }
+        && !rt.local_downed
+    {
+        rt.local_health = live_hp;
+    }
 
-    // Execute queued authoritative server spawn / teleport directives immediately once in-world!
+    // Execute queued authoritative server spawn, teleport, health, downed/revive, and weapon directives!
     if rt.world_ready && in_play {
+        if let Some((hp, downed)) = rt.pending_local_health.take() {
+            unsafe {
+                let _ = engine_set_ped_downed(title.base, &title.combat_veh_sync, local_ped, downed);
+                let _ = engine_set_ped_health(
+                    title.base,
+                    &title.combat_veh_sync,
+                    local_ped,
+                    hp,
+                    downed,
+                );
+            }
+        }
+        if let Some(weapon_hash) = rt.pending_local_weapon.take()
+            && let Some(ped_handle) = read_u32_safe(local_ped + ENTITY_HANDLE_OFF)
+        {
+            unsafe {
+                let _ = engine_equip_ped_weapon(
+                    title.base,
+                    &title.combat_veh_sync,
+                    ped_handle,
+                    weapon_hash,
+                );
+            }
+        }
         if let Some(tp) = rt.pending_force_teleport.take() {
             let ok = unsafe {
                 StandaloneWorldSync::teleport_local_ped(title, local_ped, tp.pos, tp.heading)
@@ -1525,26 +1677,64 @@ fn run_script_tick_inner(paused: bool) {
                     tp.pos[0], tp.pos[1], tp.pos[2]
                 ),
             );
-            (local_state, local_veh_ptr) =
-                read_local_player_state_with_vehicle(title.base, &title.extended_sync, local_ped);
+            (local_state, local_veh_ptr) = read_local_player_state_with_vehicle(
+                title.base,
+                &title.extended_sync,
+                &title.combat_veh_sync,
+                local_ped,
+                rt.local_downed,
+            );
         } else if let Some(respawn) = rt.pending_respawn.take() {
-            let ok = unsafe {
-                StandaloneWorldSync::teleport_local_ped(
-                    title,
+            // Clear downed/ragdoll state and restore authoritative health on respawn or in-place medic revive.
+            rt.local_downed = false;
+            rt.local_health = if respawn.health.is_finite() {
+                respawn.health.clamp(1.0, 200.0)
+            } else {
+                100.0
+            };
+            unsafe {
+                let _ = engine_set_ped_downed(title.base, &title.combat_veh_sync, local_ped, false);
+                let _ = engine_set_ped_health(
+                    title.base,
+                    &title.combat_veh_sync,
                     local_ped,
-                    respawn.pos,
-                    respawn.heading,
-                )
+                    rt.local_health,
+                    false,
+                );
+            }
+            // Skip teleport when already within 0.5 m (in-place medic `RevivePlayer`).
+            let need_tp = local_state.as_ref().is_none_or(|lp| {
+                let dx = lp.pos[0] - respawn.pos[0];
+                let dy = lp.pos[1] - respawn.pos[1];
+                let dz = lp.pos[2] - respawn.pos[2];
+                dx * dx + dy * dy + dz * dz > 0.25
+            });
+            let ok = if need_tp {
+                unsafe {
+                    StandaloneWorldSync::teleport_local_ped(
+                        title,
+                        local_ped,
+                        respawn.pos,
+                        respawn.heading,
+                    )
+                }
+            } else {
+                true
             };
             crate::diag_log::log(
                 "server_respawn_exec",
                 &format!(
-                    "ok={ok} pos=[{:.1},{:.1},{:.1}]",
-                    respawn.pos[0], respawn.pos[1], respawn.pos[2]
+                    "ok={ok} in_place={} pos=[{:.1},{:.1},{:.1}] hp={:.1}",
+                    !need_tp, respawn.pos[0], respawn.pos[1], respawn.pos[2], rt.local_health
                 ),
             );
-            (local_state, local_veh_ptr) =
-                read_local_player_state_with_vehicle(title.base, &title.extended_sync, local_ped);
+            (local_state, local_veh_ptr) = read_local_player_state_with_vehicle(
+                title.base,
+                &title.extended_sync,
+                &title.combat_veh_sync,
+                local_ped,
+                rt.local_downed,
+            );
         }
 
         // First-login RP Character Creator + automatic swap off SP protagonist (Jason/Lucia).
@@ -1581,6 +1771,63 @@ fn run_script_tick_inner(paused: bool) {
         }
     }
 
+    // Detect local weapon fire (via `weapon_fire_event_site` hook or fallback trigger edge)
+    // and emit `ReliableMsg::WeaponFire(WeaponFireEvent)` to server `LagCompensator`.
+    if let Some(ref lp) = local_state
+        && rt.world_ready
+        && !rt.local_downed
+        && rt.transport.status() == ConnectionStatus::Connected
+        && let Some(local_pid) = rt.transport.local_player_id()
+    {
+        let hooked_shots = PENDING_LOCAL_SHOTS.swap(0, Ordering::AcqRel);
+        let fallback_fire = if rt.weapon_fire_hook.is_none() {
+            let fire_down = poll_local_fire_input();
+            let edge = fire_down && !rt.prev_fire_key_down;
+            rt.prev_fire_key_down = fire_down;
+            edge && rt
+                .last_local_shot_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(85))
+        } else {
+            false
+        };
+        if hooked_shots > 0 || fallback_fire {
+            rt.last_local_shot_at = Some(now);
+            rt.local_shot_seq = rt.local_shot_seq.wrapping_add(1).max(1);
+            let weapon_hash = normalize_weapon_hash(lp.weapon_hash);
+            let origin = [lp.pos[0], lp.pos[1], lp.pos[2] + 0.6];
+            let (sin_h, cos_h) = lp.heading.sin_cos();
+            let dir = [-sin_h, cos_h, 0.0];
+            let max_range = if weapon_hash == 0 { 3.0 } else { 250.0 };
+            let remote_snap: Vec<(PlayerId, PlayerState)> = rt
+                .transport
+                .remote_players()
+                .iter()
+                .filter_map(|(&pid, rp)| rp.latest_state().map(|s| (pid, s.clone())))
+                .collect();
+            let hit = find_shot_target_hit(origin, dir, max_range, &remote_snap);
+            let (claimed_target, claimed_hit_pos, headshot) = match hit {
+                Some((tid, hpos, hs)) => (Some(tid), hpos, hs),
+                None => (None, [0.0; 3], false),
+            };
+            let client_time_ms = rt
+                .transport
+                .estimated_server_time_ms()
+                .unwrap_or(0) as u32;
+            let fire_ev = WeaponFireEvent {
+                shooter_id: local_pid,
+                shot_seq: rt.local_shot_seq,
+                client_time_ms,
+                weapon_hash,
+                origin,
+                dir,
+                claimed_target,
+                claimed_hit_pos,
+                headshot,
+            };
+            let _ = rt.transport.send_weapon_fire(&fire_ev);
+        }
+    }
+
     if let Some(ref mut state) = local_state
         && rt.world_ready
         && rt.transport.status() == ConnectionStatus::Connected
@@ -1590,11 +1837,17 @@ fn run_script_tick_inner(paused: bool) {
         let local_pid = rt.transport.local_player_id().unwrap_or(PlayerId::NONE);
         state.player_id = local_pid;
 
-        // Stream authoritative local driven vehicle state when driving (`seat_idx == 0`).
+        // Resolve canonical `veh_net_id` for ANY seated player (driver OR passenger).
         let in_veh = (state.flags & player_flags::IN_VEHICLE) != 0;
-        if in_veh && state.seat_idx == 0 && state.veh_model != 0 && local_pid.is_valid() {
+        let synced_ptr_nid = local_veh_ptr.and_then(|p| rt.world_sync.net_id_for_veh_ptr(p));
+        if in_veh && state.seat_idx > 0 {
+            if let Some(nid) = synced_ptr_nid {
+                state.veh_net_id = nid;
+            }
+            // Passenger (`seat_idx > 0`) MUST NOT transmit driver vehicle transform overrides.
+            rt.local_driven_veh = None;
+        } else if in_veh && state.seat_idx == 0 && state.veh_model != 0 && local_pid.is_valid() {
             // Check if player just entered an already-synced server parked vehicle first!
-            let synced_ptr_nid = local_veh_ptr.and_then(|p| rt.world_sync.net_id_for_veh_ptr(p));
             let existing_owned = synced_ptr_nid.or_else(|| {
                 rt.transport
                     .vehicles()
@@ -1633,6 +1886,24 @@ fn run_script_tick_inner(paused: bool) {
             state.veh_net_id = veh_net_id;
             if should_send {
                 let half = state.veh_heading * 0.5;
+                let remote_snap: Vec<(PlayerId, PlayerState)> = rt
+                    .transport
+                    .remote_players()
+                    .iter()
+                    .filter_map(|(&pid, rp)| rp.latest_state().map(|s| (pid, s.clone())))
+                    .collect();
+                let seat_occupants =
+                    build_vehicle_seat_occupants(veh_net_id, local_pid, 0, &remote_snap);
+                let locked = veh_net_id.is_valid()
+                    && matches!(
+                        rt.transport
+                            .get_state_bag(BagTarget::Entity(veh_net_id), "veh:locked"),
+                        Some(BagValue::Bool(true))
+                    );
+                let mut vflags = vehicle_flags::ENGINE_ON;
+                if locked {
+                    vflags |= vehicle_flags::LOCKED;
+                }
                 let veh_state = VehicleState {
                     net_id: veh_net_id,
                     owner: local_pid,
@@ -1642,8 +1913,8 @@ fn run_script_tick_inner(paused: bool) {
                     vel: state.vel,
                     ang_vel: [0.0; 3],
                     steer_angle: 0.0,
-                    flags: 0,
-                    seat_occupants: vec![(0, local_pid)],
+                    flags: vflags,
+                    seat_occupants,
                 };
                 let _ = rt.transport.send_vehicle_state(&veh_state);
             }
@@ -1752,7 +2023,7 @@ fn run_script_tick_inner(paused: bool) {
             let native_snap = LocalPlayerNativeState {
                 pos: lp.pos,
                 heading_deg: lp.heading.to_degrees(),
-                health: 200.0,
+                health: rt_ref.local_health,
                 in_vehicle: (lp.flags & player_flags::IN_VEHICLE) != 0,
                 current_shop: None,
             };
@@ -1771,8 +2042,11 @@ fn run_script_tick_inner(paused: bool) {
                     local_ped,
                     lp.pos,
                     local_veh_ptr,
+                    lp.seat_idx,
+                    lp.veh_net_id,
                     &rt_ref.scratch_remote_peds,
                     &rt_ref.scratch_remote_vehs,
+                    rt_ref.transport.state_bags(),
                     control_env,
                     now,
                 );
@@ -1861,6 +2135,14 @@ fn run_script_tick_inner(paused: bool) {
             BLIPS_SWEPT.fetch_add(swept as u64, Ordering::Relaxed);
         }
     }
+}
+
+/// Optional `weapon_fire_event_site` after-hook: atomically records a local weapon discharge
+/// without touching mutexes inside the engine hook trampoline.
+extern "C" fn on_weapon_fire_after(_regs: *mut HookRegs, _user: usize) {
+    ffi_guard("asi::on_weapon_fire_after", (), || {
+        PENDING_LOCAL_SHOTS.fetch_add(1, Ordering::AcqRel);
+    });
 }
 
 /// `CVehicleFactory::CreateVehicle + 8` (`ValidateVehicleParams`) after-hook: suppresses local
@@ -1977,56 +2259,136 @@ pub fn read_local_player_state(ped: usize) -> Option<PlayerState> {
     })
 }
 
-/// Reads local player pose + driven vehicle (via AOB-resolved `PED_COMP_VEHICLE = 0x47`).
-/// Reads local player pose + driven vehicle (via AOB-resolved `PED_COMP_VEHICLE = 0x47`),
-/// returning `(PlayerState, Option<veh_ptr>)`.
+/// Resolves a ped ECS component pointer (`slot`: e.g. `PED_COMP_PHYSICS_SLOT = 0x32` or
+/// `PED_COMP_VEHICLE_SLOT = 0x47`) via AOB-resolved `ped_comp_stride`/`ped_comp_map`/`ped_comp_pools`.
+fn read_ped_component_ptr(
+    base: usize,
+    ext: &ResolvedExtendedSync,
+    ped_handle: u32,
+    slot: usize,
+    min_elem_size: usize,
+) -> Option<usize> {
+    let (Some(stride_rva), Some(map_rva), Some(pools_rva)) =
+        (ext.ped_comp_stride, ext.ped_comp_map, ext.ped_comp_pools)
+    else {
+        return None;
+    };
+    let ped_idx = (ped_handle & 0x1_ffff) as usize;
+    let stride = read_u32_safe(base + stride_rva)? as usize;
+    let map_ptr = untag_ptr(read_u64_safe(base + map_rva)?);
+    let pools_ptr = untag_ptr(read_u64_safe(base + pools_rva)?);
+    if stride <= slot || map_ptr == 0 || pools_ptr == 0 {
+        return None;
+    }
+    let slot_addr = map_ptr.saturating_add((ped_idx * stride + slot) * 2);
+    let comp_idx = read_u16_safe(slot_addr)?;
+    if comp_idx == 0xffff {
+        return None;
+    }
+    let pool_base = untag_ptr(read_u64_safe(pools_ptr + slot * 16)?);
+    let elem_size = read_u64_safe(pools_ptr + slot * 16 + 8)? as usize;
+    if pool_base == 0 || elem_size < min_elem_size {
+        return None;
+    }
+    Some(pool_base.saturating_add(usize::from(comp_idx) * elem_size))
+}
+
+/// Reads live local combat input flags `(is_aiming, is_crouching)` without interfering with overlay/NUI focus.
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn poll_local_combat_input() -> (bool, bool) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    const VK_RBUTTON: i32 = 0x02;
+    const VK_LCONTROL: i32 = 0xA2;
+    let aiming = (unsafe { GetAsyncKeyState(VK_RBUTTON) } as u16 & 0x8000) != 0;
+    let crouching = (unsafe { GetAsyncKeyState(VK_LCONTROL) } as u16 & 0x8000) != 0;
+    (aiming, crouching)
+}
+
+#[cfg(not(all(windows, target_arch = "x86_64")))]
+fn poll_local_combat_input() -> (bool, bool) {
+    (false, false)
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn poll_local_fire_input() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    const VK_LBUTTON: i32 = 0x01;
+    (unsafe { GetAsyncKeyState(VK_LBUTTON) } as u16 & 0x8000) != 0
+}
+
+#[cfg(not(all(windows, target_arch = "x86_64")))]
+fn poll_local_fire_input() -> bool {
+    false
+}
+
+/// Reads local player pose, physics velocity (`PED_COMP_PHYSICS = 0x32` at `+0x620`), live weapon,
+/// combat flags (`AIMING`/`DEAD`/`SPRINTING`/`CROUCHING`), and multi-seat vehicle occupancy
+/// (`PED_COMP_VEHICLE = 0x47`, `PED_IN_VEHICLE_BIT = 0x20` at `+0x10`, `seat_idx = 0..=15`).
 fn read_local_player_state_with_vehicle(
     base: usize,
     ext: &ResolvedExtendedSync,
+    cv: &ResolvedCombatVehicleSync,
     ped: usize,
+    local_downed: bool,
 ) -> (Option<PlayerState>, Option<usize>) {
     let Some(mut state) = read_local_player_state(ped) else {
         return (None, None);
     };
-    let mut driven_ptr: Option<usize> = None;
-    if let (Some(stride_rva), Some(map_rva), Some(pools_rva)) =
-        (ext.ped_comp_stride, ext.ped_comp_map, ext.ped_comp_pools)
-        && let Some(ped_handle) = read_u32_safe(ped + ENTITY_HANDLE_OFF)
-    {
-        let ped_idx = (ped_handle & 0x1_ffff) as usize;
-        let stride = read_u32_safe(base + stride_rva).unwrap_or(0) as usize;
-        let map_ptr = read_u64_safe(base + map_rva).map(untag_ptr).unwrap_or(0);
-        let pools_ptr = read_u64_safe(base + pools_rva).map(untag_ptr).unwrap_or(0);
-        if stride > PED_COMP_VEHICLE_SLOT && map_ptr != 0 && pools_ptr != 0 {
-            let slot_addr = map_ptr.saturating_add((ped_idx * stride + PED_COMP_VEHICLE_SLOT) * 2);
-            if let Some(comp_idx) = read_u16_safe(slot_addr)
-                && comp_idx != 0xffff
-            {
-                let pool_base = read_u64_safe(pools_ptr + PED_COMP_VEHICLE_SLOT * 16)
-                    .map(untag_ptr)
-                    .unwrap_or(0);
-                let elem_size =
-                    read_u64_safe(pools_ptr + PED_COMP_VEHICLE_SLOT * 16 + 8).unwrap_or(0) as usize;
-                if pool_base != 0 && elem_size >= PED_VEHICLE_PTR_OFF + 8 {
-                    let comp = pool_base.saturating_add(usize::from(comp_idx) * elem_size);
-                    if let Some(veh_ptr) = read_u64_safe(comp + PED_VEHICLE_PTR_OFF).map(untag_ptr)
-                        && veh_ptr != 0
-                        && read_u8_safe(veh_ptr + ENTITY_TYPE_OFF) == Some(ENTITY_TYPE_VEHICLE)
-                        && let Some(veh_st) = read_local_player_state(veh_ptr)
-                        && veh_st.ped_model != 0
-                    {
-                        state.flags |= player_flags::IN_VEHICLE;
-                        state.veh_model = veh_st.ped_model;
-                        state.veh_pos = veh_st.pos;
-                        state.veh_heading = veh_st.heading;
-                        state.seat_idx = 0;
-                        driven_ptr = Some(veh_ptr);
-                    }
-                }
+    let mut veh_ptr_out: Option<usize> = None;
+    let ped_handle = read_u32_safe(ped + ENTITY_HANDLE_OFF);
+
+    if let Some(handle) = ped_handle {
+        // 1. Live physics velocity `[f32; 3]` from `PED_COMP_PHYSICS = 0x32` at `+0x620`.
+        if let Some(comp32) =
+            read_ped_component_ptr(base, ext, handle, PED_COMP_PHYSICS_SLOT, PED_PHYSICS_VEL_OFF + 12)
+            && is_readable_range(comp32 + PED_PHYSICS_VEL_OFF, 12)
+        {
+            let vx = read_f32_safe_rt(comp32 + PED_PHYSICS_VEL_OFF).unwrap_or(0.0);
+            let vy = read_f32_safe_rt(comp32 + PED_PHYSICS_VEL_OFF + 4).unwrap_or(0.0);
+            let vz = read_f32_safe_rt(comp32 + PED_PHYSICS_VEL_OFF + 8).unwrap_or(0.0);
+            if vx.is_finite() && vy.is_finite() && vz.is_finite() {
+                state.vel = [vx, vy, vz];
             }
         }
+
+        // 2. Live equipped weapon hash via AOB-resolved `ped_get_equipped_weapon_in_slot` / `ped_comp_weapon_get`.
+        state.weapon_hash = unsafe { engine_read_ped_weapon_hash(base, cv, handle) };
+
+        // 3. Multi-seat vehicle occupancy (`PED_IN_VEHICLE_BIT = 0x20` at `[comp47 + 0x10]`, `veh_ptr` at `+0x898`).
+        if let Some(comp47) =
+            read_ped_component_ptr(base, ext, handle, PED_COMP_VEHICLE_SLOT, PED_VEHICLE_PTR_OFF + 8)
+            && read_u8_safe(comp47 + PED_VEHICLE_FLAGS_OFF)
+                .is_some_and(|flags| (flags & PED_IN_VEHICLE_BIT) != 0)
+            && let Some(veh_ptr) = read_u64_safe(comp47 + PED_VEHICLE_PTR_OFF).map(untag_ptr)
+            && veh_ptr != 0
+            && read_u8_safe(veh_ptr + ENTITY_TYPE_OFF) == Some(ENTITY_TYPE_VEHICLE)
+            && let Some(veh_st) = read_local_player_state(veh_ptr)
+            && veh_st.ped_model != 0
+        {
+            state.veh_model = veh_st.ped_model;
+            state.veh_pos = veh_st.pos;
+            state.veh_heading = veh_st.heading;
+            state.seat_idx = unsafe { engine_detect_local_vehicle_seat(base, cv, veh_ptr, ped) };
+            veh_ptr_out = Some(veh_ptr);
+        }
     }
-    (Some(state), driven_ptr)
+
+    let in_vehicle = veh_ptr_out.is_some();
+    let engine_dead = unsafe { engine_is_ped_dead_or_fatal(base, cv, ped) };
+    let (is_aiming, is_crouching) = poll_local_combat_input();
+    state.flags = compute_local_player_flags(
+        in_vehicle,
+        state.vel,
+        state.weapon_hash,
+        is_aiming,
+        is_crouching,
+        local_downed || engine_dead,
+    );
+    (Some(state), veh_ptr_out)
+}
+
+fn read_f32_safe_rt(addr: usize) -> Option<f32> {
+    read_u32_safe(addr).map(f32::from_bits)
 }
 
 fn read_u16_safe(addr: usize) -> Option<u16> {
@@ -2541,6 +2903,7 @@ mod tests {
             pause_ui: None,
             world_sync: None,
             extended_sync: ResolvedExtendedSync::default(),
+            combat_veh_sync: ResolvedCombatVehicleSync::default(),
         };
 
         assert!(

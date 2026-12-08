@@ -54,6 +54,7 @@ pub const COL_ACCENT_GREEN_HOVER: [u8; 4] = [0x6E, 0xAA, 0x24, 0xFF];
 pub const COL_ACCENT_BLUE: [u8; 4] = [0x4C, 0xA3, 0xE8, 0xFF];
 pub const COL_STATUS_ONLINE: [u8; 4] = [0x38, 0xB2, 0x61, 0xFF];
 pub const COL_STATUS_WARN: [u8; 4] = [0xD9, 0x77, 0x06, 0xFF];
+pub const COL_DANGER: [u8; 4] = [0xD9, 0x44, 0x44, 0xFF];
 pub const COL_TEXT_PRIMARY: [u8; 4] = [0xE6, 0xEC, 0xF5, 0xFF];
 pub const COL_TEXT_MUTED: [u8; 4] = [0x8B, 0x99, 0xAD, 0xFF];
 pub const COL_CONSOLE_BG: [u8; 4] = [0x11, 0x16, 0x1E, 0xFF];
@@ -503,6 +504,7 @@ pub struct StandaloneOverlayUi {
     pub creator_error: Option<String>,
     pub toasts: Vec<(String, Instant)>,
     pub help_text: Option<(String, Instant)>,
+    pub hitmarker: Option<(bool, Instant)>,
     pub status_banner: Option<String>,
     pub cursor_x: i32,
     pub cursor_y: i32,
@@ -552,6 +554,7 @@ impl StandaloneOverlayUi {
             creator_error: None,
             toasts: Vec::new(),
             help_text: None,
+            hitmarker: None,
             status_banner: None,
             cursor_x: -1,
             cursor_y: -1,
@@ -609,6 +612,11 @@ impl StandaloneOverlayUi {
         } else {
             self.help_text = Some((text, Instant::now()));
         }
+    }
+
+    /// Triggers a crisp Flat Industrial hitmarker flash (`180 ms`; crimson when `lethal`).
+    pub fn trigger_hitmarker(&mut self, lethal: bool) {
+        self.hitmarker = Some((lethal, Instant::now()));
     }
 
     /// Toggles the drop-down `F8` client console overlay.
@@ -2057,6 +2065,26 @@ impl StandaloneOverlayUi {
                 );
             } else {
                 self.help_text = None;
+            }
+        }
+
+        // 6b. Flat Industrial combat hitmarker flash (`180 ms`, crisp 2px crosshair ticks).
+        if let Some((lethal, created)) = self.hitmarker {
+            if now.saturating_duration_since(created) < Duration::from_millis(180) {
+                let cx = w / 2;
+                let cy = h / 2;
+                let col = if lethal { COL_DANGER } else { COL_TEXT_PRIMARY };
+                let arm = if lethal { 8 } else { 6 };
+                let gap = 5;
+                for i in 0..arm {
+                    let d = gap + i;
+                    canvas.fill_rect(cx - d - 1, cy - d - 1, 2, 2, col);
+                    canvas.fill_rect(cx + d - 1, cy - d - 1, 2, 2, col);
+                    canvas.fill_rect(cx - d - 1, cy + d - 1, 2, 2, col);
+                    canvas.fill_rect(cx + d - 1, cy + d - 1, 2, 2, col);
+                }
+            } else {
+                self.hitmarker = None;
             }
         }
 

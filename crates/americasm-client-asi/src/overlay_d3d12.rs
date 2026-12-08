@@ -169,6 +169,13 @@ pub fn set_help_text(text: String) {
     }
 }
 
+/// Flashes the crisp Flat Industrial combat hitmarker on the in-world HUD.
+pub fn notify_hitmarker(lethal: bool) {
+    if let Ok(mut st) = overlay_state_lock().try_lock() {
+        st.ui.trigger_hitmarker(lethal);
+    }
+}
+
 /// Triggers a non-blocking refresh of the masterlist + LAN server directory.
 pub fn trigger_directory_refresh() {
     if let Ok(mut st) = overlay_state_lock().try_lock() {

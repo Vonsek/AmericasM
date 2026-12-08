@@ -14,28 +14,29 @@ use std::time::{Duration, Instant};
 use americasm_proto::{
     BagTarget, BagValue, BotMode, COOKIE_EPOCH_SECS, CharacterResult, CryptoError,
     DEFAULT_GAME_BUILD_HASH, DEFAULT_MASTERLIST_PORT, DEFAULT_RESEND_INTERVAL, DamageAck,
-    EVENT_ADMIN_BOT_ADD, EVENT_ADMIN_BOT_CLEAR, EventTarget, ForceTeleport, LMP2_DATA_HEADER_SIZE,
-    LMP2_TAG_SIZE, Lmp2Frame, MAX_CLIENT_BAG_VALUE_BYTES, MAX_CLIENT_KEYS_PER_PLAYER,
-    MAX_COMPACT_STATES_PER_PACKET, MAX_COMPACT_VEHICLES_PER_PACKET, MAX_PACKET_SIZE,
-    MAX_PEERS_IN_WELCOME, MAX_RESOURCES_IN_WELCOME, MAX_STATE_BAGS_PER_BATCH, MAX_WIRE_PACKET_SIZE,
-    NetEntityId, OwnershipTransfer, PACKET_HEADER_SIZE, PROTOCOL_VERSION, Packet, PacketHeader,
-    PacketPayload, PeerInfo, PlayerDied, PlayerId, PlayerIdentity, PlayerIdentityId, PlayerState,
-    RELEASE_VERSION, ReliableChannel, ReliableLane, ReliableMsg, ResourceManifestFile,
-    ResourceManifestPacket, ServerHandshakeContext, ServerInfo, ServerProfile, SessionCipher,
-    SignedHeartbeat, SpDisableSwitches, StateBagDelta, StateBagStore, UnreliableMsg, VehicleState,
-    VoiceFrame, WorldEnvState, append_compact_player_state_wire, append_compact_vehicle_state_wire,
+    DoorState, EVENT_ADMIN_BOT_ADD, EVENT_ADMIN_BOT_CLEAR, EventTarget, ForceTeleport,
+    LMP2_DATA_HEADER_SIZE, LMP2_TAG_SIZE, Lmp2Frame, MAX_CLIENT_BAG_VALUE_BYTES,
+    MAX_CLIENT_KEYS_PER_PLAYER, MAX_COMPACT_STATES_PER_PACKET, MAX_COMPACT_VEHICLES_PER_PACKET,
+    MAX_PACKET_SIZE, MAX_PEERS_IN_WELCOME, MAX_RESOURCES_IN_WELCOME, MAX_STATE_BAGS_PER_BATCH,
+    MAX_WIRE_PACKET_SIZE, NetEntityId, OwnershipTransfer, PACKET_HEADER_SIZE, PROTOCOL_VERSION,
+    Packet, PacketHeader, PacketPayload, PeerInfo, PlayerDied, PlayerId, PlayerIdentity,
+    PlayerIdentityId, PlayerState, RELEASE_VERSION, ReliableChannel, ReliableLane, ReliableMsg,
+    ResourceManifestFile, ResourceManifestPacket, ServerHandshakeContext, ServerInfo,
+    ServerProfile, ServerRespawn, SessionCipher, SignedHeartbeat, SpDisableSwitches,
+    StateBagDelta, StateBagStore, UnreliableMsg, VehicleState, VoiceFrame, WorldEnvState,
+    append_compact_player_state_wire, append_compact_vehicle_state_wire,
     begin_compact_state_snapshot, begin_compact_vehicle_snapshot, decode_admin_bot_add,
     decode_ed25519_pubkey_hex, decode_packet, encode_ack_only_into, encode_discover_response,
     encode_handshake_reject, encode_packet_into, encode_reliable_msg_into, encode_voice_frame_into,
     estimate_state_bag_delta_wire_len, finish_compact_snapshot_packet, generate_random_8,
     header_flags, npc_model_for_index, parse_lmp2_frame, parse_u64_hex_or_dec,
-    patch_packet_header_in_place, player_flags,
+    patch_packet_header_in_place, player_flags, vehicle_flags,
 };
 use americasm_script_lua::sandbox::LuaSandboxConfig;
 use americasm_scripting::{
     CapabilityPolicy, DeferralAction, DeferralKind, EVENT_RPC_REQUEST, EVENT_RPC_RESPONSE,
     EconomyBridge, MAX_RPC_INFLIGHT_PER_PLAYER, MAX_RPC_REQUESTS_PER_SEC, OutboundEvent,
-    RESERVED_SYSTEM_EVENT_PREFIX, RoutingBucketOp, ScriptValue, decode_script_args,
+    RESERVED_SYSTEM_EVENT_PREFIX, RoutingBucketOp, ScriptValue, ServerWorldOp, decode_script_args,
     encode_script_args,
 };
 
@@ -1441,6 +1442,7 @@ pub struct Server {
 
     vehicles: HashMap<NetEntityId, VehicleRecord>,
     owner_vehicle: HashMap<PlayerId, NetEntityId>,
+    ephemeral_vehicles: BTreeSet<NetEntityId>,
 
     rx_packets: u64,
     tx_packets: u64,
@@ -1697,14 +1699,58 @@ impl Server {
         let mut max_persisted_vid = 0u32;
         for pv in persisted_vehicles {
             max_persisted_vid = max_persisted_vid.max(pv.net_id);
+            let nid = NetEntityId(pv.net_id);
             entity_authority.load_persisted_vehicle(
-                NetEntityId(pv.net_id),
+                nid,
                 pv.model,
                 pv.pos,
                 pv.rot_quat,
                 pv.routing_bucket,
+                pv.locked,
             );
+            let target = BagTarget::Entity(nid);
+            let _ = state_bags.apply_authoritative(target, "veh:plate", BagValue::Str(pv.plate), true);
+            let _ = state_bags.apply_authoritative(
+                target,
+                "veh:color_primary",
+                BagValue::Int(i64::from(pv.color_primary)),
+                true,
+            );
+            let _ = state_bags.apply_authoritative(
+                target,
+                "veh:color_secondary",
+                BagValue::Int(i64::from(pv.color_secondary)),
+                true,
+            );
+            let _ = state_bags.apply_authoritative(
+                target,
+                "veh:body_hp",
+                BagValue::Float(f64::from(pv.body_health)),
+                true,
+            );
+            let _ = state_bags.apply_authoritative(
+                target,
+                "veh:engine_hp",
+                BagValue::Float(f64::from(pv.engine_health)),
+                true,
+            );
+            let _ = state_bags.apply_authoritative(
+                target,
+                "veh:locked",
+                BagValue::Bool(pv.locked),
+                true,
+            );
+            if !pv.owner_identity.is_empty() {
+                let _ = state_bags.apply_authoritative(
+                    target,
+                    "veh:owner_identity",
+                    BagValue::Str(pv.owner_identity),
+                    true,
+                );
+            }
         }
+        let next_vehicle_id = max_persisted_vid.saturating_add(1).max(1);
+        resource_mgr.sync_next_entity_id(next_vehicle_id);
         if !entity_authority.is_empty() {
             tracing::info!(
                 count = entity_authority.len(),
@@ -1759,7 +1805,7 @@ impl Server {
             server_tick: 0,
             next_player_id: 1,
             next_bot_num: 1,
-            next_vehicle_id: max_persisted_vid.saturating_add(1).max(1),
+            next_vehicle_id,
             next_connecting_token: 1,
             manifest_revision: 1,
             pending_sessions: HashMap::new(),
@@ -1772,6 +1818,7 @@ impl Server {
             bots: BTreeMap::new(),
             vehicles: HashMap::new(),
             owner_vehicle: HashMap::new(),
+            ephemeral_vehicles: BTreeSet::new(),
             rx_packets: 0,
             tx_packets: 0,
             tx_buf: Vec::with_capacity(MAX_PACKET_SIZE),
@@ -2777,6 +2824,7 @@ impl Server {
         self.resource_mgr.sync_player_identities(identities);
         self.resource_mgr
             .sync_snapshot(players, routing_buckets, &self.state_bags, shop_zones);
+        self.resource_mgr.sync_next_entity_id(self.next_vehicle_id);
     }
 
     fn flush_script_outputs(&mut self, now: Instant) {
@@ -2793,6 +2841,9 @@ impl Server {
                     let _ = self.set_entity_routing_bucket(nid, bucket);
                 }
             }
+        }
+        if !flush.world_ops.is_empty() {
+            self.process_server_world_ops(flush.world_ops, now);
         }
         if !flush.deferral_actions.is_empty() {
             self.process_deferral_actions(flush.deferral_actions, now);
@@ -2865,6 +2916,258 @@ impl Server {
                         }
                     }
                     EventTarget::Server => {}
+                }
+            }
+        }
+    }
+
+    fn process_server_world_ops(&mut self, ops: Vec<ServerWorldOp>, now: Instant) {
+        for op in ops {
+            match op {
+                ServerWorldOp::RevivePlayer { target_id, health } => {
+                    let Some((pos, heading, ped_model, bucket)) =
+                        self.clients.get(&target_id).map(|c| {
+                            (
+                                c.latest_state.pos,
+                                c.latest_state.heading,
+                                c.ped_model,
+                                c.routing_bucket,
+                            )
+                        })
+                    else {
+                        continue;
+                    };
+                    let clamped_hp = health.clamp(1.0, 200.0);
+                    self.lag_comp.reset_player_health(target_id, clamped_hp);
+                    if let Some(delta) = self.state_bags.apply_authoritative_if_changed(
+                        BagTarget::Player(target_id),
+                        "player:downed",
+                        BagValue::Bool(false),
+                        true,
+                    ) {
+                        self.pending_state_bag_deltas
+                            .insert((delta.target, delta.key.clone()), delta);
+                    }
+                    if let Some(client) = self.clients.get_mut(&target_id) {
+                        client
+                            .guard
+                            .grant_teleport_grace(now + Duration::from_secs(5));
+                        client.guard.reset_accepted_pos(pos, now);
+                        client.latest_state.vel = [0.0; 3];
+                    }
+                    let now_ms = self.elapsed_ms_u32(now);
+                    self.lag_comp.record_sample(target_id, now_ms, pos);
+                    let respawn = ServerRespawn {
+                        player_id: target_id,
+                        pos,
+                        heading,
+                        ped_model,
+                        health: clamped_hp,
+                    };
+                    self.broadcast_reliable_in_bucket(
+                        bucket,
+                        ReliableMsg::ServerRespawn(respawn),
+                        None,
+                        now,
+                    );
+                }
+                ServerWorldOp::SetPlayerHealth { target_id, health } => {
+                    let Some((pos, bucket)) = self
+                        .clients
+                        .get(&target_id)
+                        .map(|c| (c.latest_state.pos, c.routing_bucket))
+                    else {
+                        continue;
+                    };
+                    let clamped = self.lag_comp.set_player_health(target_id, health);
+                    let ack = DamageAck {
+                        shot_seq: 0,
+                        shooter_id: PlayerId::SERVER,
+                        victim_id: target_id,
+                        weapon_hash: 0,
+                        accepted: true,
+                        damage: 0.0,
+                        remaining_health: clamped,
+                        lethal: clamped <= 0.0,
+                        hit_pos: pos,
+                    };
+                    self.broadcast_reliable_in_bucket(
+                        bucket,
+                        ReliableMsg::DamageAck(ack),
+                        None,
+                        now,
+                    );
+                }
+                ServerWorldOp::GivePlayerWeapon {
+                    target_id,
+                    weapon_hash,
+                    ammo,
+                } => {
+                    let Some(identity_id) = self
+                        .clients
+                        .get(&target_id)
+                        .map(|c| c.identity_id.clone())
+                    else {
+                        continue;
+                    };
+                    if self.economy.grant_weapon(identity_id.as_str(), weapon_hash) {
+                        self.persist_economy(identity_id.as_str());
+                    }
+                    self.sync_player_economy_bag(target_id, identity_id.as_str(), now);
+                    if let Ok(payload) = encode_script_args(&[
+                        ScriptValue::Int(i64::from(weapon_hash)),
+                        ScriptValue::Int(i64::from(ammo)),
+                    ]) {
+                        let _ = self.queue_client_reliable(
+                            target_id,
+                            ReliableLane::Events,
+                            ReliableMsg::NetEvent {
+                                target: EventTarget::Player(target_id),
+                                sender_id: PlayerId::SERVER,
+                                name: "combat:give_weapon".to_owned(),
+                                payload,
+                            },
+                            now,
+                        );
+                    }
+                }
+                ServerWorldOp::RemovePlayerWeapon {
+                    target_id,
+                    weapon_hash,
+                } => {
+                    let Some(identity_id) = self
+                        .clients
+                        .get(&target_id)
+                        .map(|c| c.identity_id.clone())
+                    else {
+                        continue;
+                    };
+                    if self.economy.revoke_weapon(identity_id.as_str(), weapon_hash) {
+                        self.persist_economy(identity_id.as_str());
+                    }
+                    self.sync_player_economy_bag(target_id, identity_id.as_str(), now);
+                    if let Ok(payload) =
+                        encode_script_args(&[ScriptValue::Int(i64::from(weapon_hash))])
+                    {
+                        let _ = self.queue_client_reliable(
+                            target_id,
+                            ReliableLane::Events,
+                            ReliableMsg::NetEvent {
+                                target: EventTarget::Player(target_id),
+                                sender_id: PlayerId::SERVER,
+                                name: "combat:remove_weapon".to_owned(),
+                                payload,
+                            },
+                            now,
+                        );
+                    }
+                }
+                ServerWorldOp::SpawnServerVehicle {
+                    net_id,
+                    model_hash,
+                    pos,
+                    heading,
+                    opts,
+                    ..
+                } => {
+                    let flags = if opts.locked {
+                        vehicle_flags::LOCKED
+                    } else {
+                        0
+                    };
+                    if let Some(actual_id) = self.entity_authority.spawn_server_vehicle(
+                        net_id,
+                        model_hash,
+                        pos,
+                        heading,
+                        opts.routing_bucket,
+                        flags,
+                        &mut self.next_vehicle_id,
+                    ) {
+                        let target = BagTarget::Entity(actual_id);
+                        let pairs: [(&str, BagValue); 6] = [
+                            ("veh:plate", BagValue::Str(opts.plate)),
+                            ("veh:color_primary", BagValue::Int(i64::from(opts.color_primary))),
+                            (
+                                "veh:color_secondary",
+                                BagValue::Int(i64::from(opts.color_secondary)),
+                            ),
+                            ("veh:body_hp", BagValue::Float(f64::from(opts.body_health))),
+                            (
+                                "veh:engine_hp",
+                                BagValue::Float(f64::from(opts.engine_health)),
+                            ),
+                            ("veh:locked", BagValue::Bool(opts.locked)),
+                        ];
+                        for (k, v) in pairs {
+                            if let Some(delta) =
+                                self.state_bags
+                                    .apply_authoritative_if_changed(target, k, v, true)
+                            {
+                                self.pending_state_bag_deltas
+                                    .insert((delta.target, delta.key.clone()), delta);
+                            }
+                        }
+                        if !opts.owner_identity.is_empty()
+                            && let Some(delta) = self.state_bags.apply_authoritative_if_changed(
+                                target,
+                                "veh:owner_identity",
+                                BagValue::Str(opts.owner_identity),
+                                true,
+                            )
+                        {
+                            self.pending_state_bag_deltas
+                                .insert((delta.target, delta.key.clone()), delta);
+                        }
+                        if opts.persist {
+                            self.ephemeral_vehicles.remove(&actual_id);
+                            self.world_vehicles_dirty = true;
+                        } else {
+                            self.ephemeral_vehicles.insert(actual_id);
+                        }
+                        self.resource_mgr.sync_next_entity_id(self.next_vehicle_id);
+                    }
+                }
+                ServerWorldOp::DeleteServerVehicle { net_id } => {
+                    let removed = self.entity_authority.delete_vehicle(net_id);
+                    let was_ephemeral = self.ephemeral_vehicles.remove(&net_id);
+                    if removed {
+                        let target = BagTarget::Entity(net_id);
+                        for k in [
+                            "veh:plate",
+                            "veh:color_primary",
+                            "veh:color_secondary",
+                            "veh:body_hp",
+                            "veh:engine_hp",
+                            "veh:locked",
+                            "veh:owner_identity",
+                        ] {
+                            if let Some(delta) = self.state_bags.apply_authoritative_if_changed(
+                                target,
+                                k,
+                                BagValue::Null,
+                                true,
+                            ) {
+                                self.pending_state_bag_deltas
+                                    .insert((delta.target, delta.key.clone()), delta);
+                            }
+                        }
+                        if !was_ephemeral {
+                            self.world_vehicles_dirty = true;
+                        }
+                    }
+                }
+                ServerWorldOp::SetDoorState {
+                    door_hash,
+                    locked,
+                    open_ratio,
+                } => {
+                    let canonical = self.world_state.set_door(DoorState {
+                        door_hash,
+                        locked,
+                        open_ratio,
+                    });
+                    self.broadcast_reliable(ReliableMsg::DoorState(canonical), None, now);
                 }
             }
         }
@@ -4104,6 +4407,7 @@ impl Server {
         }
         self.vehicles.clear();
         self.owner_vehicle.clear();
+        self.ephemeral_vehicles.clear();
         self.entity_authority.clear();
         self.lag_comp.clear();
         self.voice_router.clear();
@@ -6256,10 +6560,16 @@ impl Server {
                     );
                 }
                 if ack.accepted && ack.lethal {
-                    let victim_pos = self
+                    let (victim_pos, victim_name) = self
                         .clients
                         .get(&ack.victim_id)
-                        .map_or(ack.hit_pos, |c| c.latest_state.pos);
+                        .map_or((ack.hit_pos, format!("Player {}", ack.victim_id.raw())), |c| {
+                            (c.latest_state.pos, c.nickname.clone())
+                        });
+                    let killer_name = self
+                        .clients
+                        .get(&client_id)
+                        .map_or_else(|| format!("Player {}", client_id.raw()), |c| c.nickname.clone());
                     self.broadcast_reliable_in_bucket(
                         shooter_bucket,
                         ReliableMsg::PlayerDied(PlayerDied {
@@ -6271,7 +6581,65 @@ impl Server {
                         None,
                         now,
                     );
-                    self.trigger_server_respawn(ack.victim_id, now);
+                    // Server-originated structured `combat:kill_feed` NetEvent.
+                    let mut feed_map = BTreeMap::new();
+                    feed_map.insert(
+                        "victimId".to_owned(),
+                        ScriptValue::Int(i64::from(ack.victim_id.raw())),
+                    );
+                    feed_map.insert("victimName".to_owned(), ScriptValue::Str(victim_name));
+                    feed_map.insert(
+                        "killerId".to_owned(),
+                        ScriptValue::Int(i64::from(client_id.raw())),
+                    );
+                    feed_map.insert("killerName".to_owned(), ScriptValue::Str(killer_name));
+                    feed_map.insert(
+                        "weaponHash".to_owned(),
+                        ScriptValue::Int(i64::from(ack.weapon_hash)),
+                    );
+                    feed_map.insert("x".to_owned(), ScriptValue::Float(f64::from(victim_pos[0])));
+                    feed_map.insert("y".to_owned(), ScriptValue::Float(f64::from(victim_pos[1])));
+                    feed_map.insert("z".to_owned(), ScriptValue::Float(f64::from(victim_pos[2])));
+                    if let Ok(payload) = encode_script_args(&[ScriptValue::Map(feed_map)]) {
+                        self.broadcast_reliable_in_bucket(
+                            shooter_bucket,
+                            ReliableMsg::NetEvent {
+                                target: EventTarget::Broadcast,
+                                sender_id: PlayerId::SERVER,
+                                name: "combat:kill_feed".to_owned(),
+                                payload,
+                            },
+                            None,
+                            now,
+                        );
+                    }
+                    // Server Lua `playerDied(victimId, killerId, weaponHash, x, y, z)` hook so
+                    // `americasm-death-respawn` activates downed state without trusting client reports.
+                    if !self.resource_mgr.catalog().running().is_empty() {
+                        let _ = self.resource_mgr.dispatch_server_hook(
+                            "playerDied",
+                            None,
+                            vec![
+                                ScriptValue::Int(i64::from(ack.victim_id.raw())),
+                                ScriptValue::Int(i64::from(client_id.raw())),
+                                ScriptValue::Int(i64::from(ack.weapon_hash)),
+                                ScriptValue::Float(f64::from(victim_pos[0])),
+                                ScriptValue::Float(f64::from(victim_pos[1])),
+                                ScriptValue::Float(f64::from(victim_pos[2])),
+                            ],
+                        );
+                        self.flush_script_outputs(now);
+                    }
+                    // Only trigger immediate freeroam respawn when no RP death-respawn resource
+                    // placed the victim into `player:downed = true` state.
+                    let is_rp_downed = matches!(
+                        self.state_bags
+                            .get(BagTarget::Player(ack.victim_id), "player:downed"),
+                        Some(BagValue::Bool(true))
+                    );
+                    if !is_rp_downed {
+                        self.trigger_server_respawn(ack.victim_id, now);
+                    }
                 }
             }
             ReliableMsg::PlayerDied(mut died) => {
@@ -7860,13 +8228,59 @@ impl Server {
             .entity_authority
             .vehicles_slice()
             .iter()
-            .filter(|v| v.net_id.is_valid() && v.model != 0 && v.pos.iter().all(|c| c.is_finite()))
-            .map(|v| PersistedWorldVehicle {
-                net_id: v.net_id.raw(),
-                model: v.model,
-                pos: v.pos,
-                rot_quat: v.rot_quat,
-                routing_bucket: self.entity_authority.bucket_of(v.net_id),
+            .filter(|v| {
+                v.net_id.is_valid()
+                    && v.model != 0
+                    && v.pos.iter().all(|c| c.is_finite())
+                    && !self.ephemeral_vehicles.contains(&v.net_id)
+            })
+            .map(|v| {
+                let target = BagTarget::Entity(v.net_id);
+                let plate = match self.state_bags.get(target, "veh:plate") {
+                    Some(BagValue::Str(s)) => s.clone(),
+                    _ => String::new(),
+                };
+                let color_primary = match self.state_bags.get(target, "veh:color_primary") {
+                    Some(BagValue::Int(i)) => (*i).clamp(0, i64::from(i32::MAX)) as i32,
+                    _ => 0,
+                };
+                let color_secondary = match self.state_bags.get(target, "veh:color_secondary") {
+                    Some(BagValue::Int(i)) => (*i).clamp(0, i64::from(i32::MAX)) as i32,
+                    _ => 0,
+                };
+                let body_health = match self.state_bags.get(target, "veh:body_hp") {
+                    Some(BagValue::Float(f)) if f.is_finite() => (*f as f32).clamp(0.0, 1000.0),
+                    Some(BagValue::Int(i)) => (*i as f32).clamp(0.0, 1000.0),
+                    _ => 1000.0,
+                };
+                let engine_health = match self.state_bags.get(target, "veh:engine_hp") {
+                    Some(BagValue::Float(f)) if f.is_finite() => (*f as f32).clamp(0.0, 1000.0),
+                    Some(BagValue::Int(i)) => (*i as f32).clamp(0.0, 1000.0),
+                    _ => 1000.0,
+                };
+                let locked = (v.flags & vehicle_flags::LOCKED) != 0
+                    || matches!(
+                        self.state_bags.get(target, "veh:locked"),
+                        Some(BagValue::Bool(true))
+                    );
+                let owner_identity = match self.state_bags.get(target, "veh:owner_identity") {
+                    Some(BagValue::Str(s)) => s.clone(),
+                    _ => String::new(),
+                };
+                PersistedWorldVehicle {
+                    net_id: v.net_id.raw(),
+                    model: v.model,
+                    pos: v.pos,
+                    rot_quat: v.rot_quat,
+                    routing_bucket: self.entity_authority.bucket_of(v.net_id),
+                    plate,
+                    color_primary,
+                    color_secondary,
+                    body_health,
+                    engine_health,
+                    locked,
+                    owner_identity,
+                }
             })
             .collect();
         db.enqueue_replace_world_vehicles(list);
