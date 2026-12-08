@@ -1098,12 +1098,50 @@ impl ResolvedWorldSync {
     }
 }
 
+/// Resolves the directory containing this ASI DLL (`americasm.asi` / `americasm.dll`) via
+/// `GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS)` so `mods\americasm-signatures.toml`
+/// always takes precedence over any stale file in the process working directory.
+#[cfg(windows)]
+fn current_asi_dll_dir() -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Foundation::HMODULE;
+    use windows_sys::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        GetModuleFileNameW, GetModuleHandleExW,
+    };
+
+    let mut hmod: HMODULE = std::ptr::null_mut();
+    let ok = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            current_asi_dll_dir as *const () as *const u16,
+            &mut hmod,
+        )
+    };
+    if ok == 0 || hmod.is_null() {
+        return None;
+    }
+    let mut buf = [0u16; 1024];
+    let len = unsafe { GetModuleFileNameW(hmod, buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if len == 0 || len >= buf.len() {
+        return None;
+    }
+    let path = PathBuf::from(OsString::from_wide(&buf[..len]));
+    path.parent().map(Path::to_path_buf)
+}
+
+#[cfg(not(windows))]
+fn current_asi_dll_dir() -> Option<PathBuf> {
+    None
+}
+
 /// Attempts to load an external `americasm-signatures.toml` (or legacy `cta-signatures.toml`,
 /// bounded to [`MAX_SIGNATURES_TOML_BYTES`]) from `AMERICASM_SIGNATURES_PATH`,
 /// `CTA_SIGNATURES_PATH`, `<dll_dir>/americasm-signatures.toml`, `<dll_dir>/cta-signatures.toml`,
 /// `./americasm-signatures.toml`, or `./cta-signatures.toml`.
 pub fn load_external_signatures_toml(dll_dir: Option<&Path>) -> Option<String> {
-    let mut candidates: Vec<PathBuf> = Vec::with_capacity(6);
+    let mut candidates: Vec<PathBuf> = Vec::with_capacity(8);
     for env_key in ["AMERICASM_SIGNATURES_PATH", "CTA_SIGNATURES_PATH"] {
         if let Ok(env_path) = std::env::var(env_key) {
             let trimmed = env_path.trim();
@@ -1116,6 +1154,7 @@ pub fn load_external_signatures_toml(dll_dir: Option<&Path>) -> Option<String> {
         candidates.push(dir.join(SIGNATURES_TOML_FILENAME));
         candidates.push(dir.join(LEGACY_SIGNATURES_TOML_FILENAME));
     }
+    candidates.push(PathBuf::from("mods").join(SIGNATURES_TOML_FILENAME));
     candidates.push(PathBuf::from(SIGNATURES_TOML_FILENAME));
     candidates.push(PathBuf::from(LEGACY_SIGNATURES_TOML_FILENAME));
 
@@ -1127,6 +1166,10 @@ pub fn load_external_signatures_toml(dll_dir: Option<&Path>) -> Option<String> {
             continue;
         }
         if let Ok(text) = std::fs::read_to_string(&path) {
+            crate::diag_log::log(
+                "signatures_loaded",
+                &format!("path={} bytes={}", path.display(), text.len()),
+            );
             return Some(text);
         }
     }
@@ -1222,7 +1265,8 @@ pub unsafe fn validate_mapped_candidate(
     // SAFETY: `.text` virtual span verified committed & readable.
     let text_slice =
         unsafe { std::slice::from_raw_parts(text_addr as *const u8, pe.text_virtual_size) };
-    let toml_text = load_external_signatures_toml(None)?;
+    let dll_dir = current_asi_dll_dir();
+    let toml_text = load_external_signatures_toml(dll_dir.as_deref())?;
     let toml_map = resolve_symbol_map_from_toml(&toml_text, text_slice, pe.text_rva);
     let resolved = ResolvedHostCore::from_symbol_map(&toml_map)?;
     let pause_ui = ResolvedPauseUi::from_symbol_map(&toml_map);

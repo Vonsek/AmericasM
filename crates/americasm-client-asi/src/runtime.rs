@@ -819,10 +819,13 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
             &diag_log,
             "aob_resolved",
             &format!(
-                "tick_rva=0x{:x} create_thread_rva=0x{:x} pause_ui={}",
+                "tick_rva=0x{:x} create_thread_rva=0x{:x} pause_ui={} sfb={} stab={} loco={}",
                 title.resolved.script_tick_call_site,
                 title.resolved.scr_create_thread,
-                title.pause_ui.is_some()
+                title.pause_ui.is_some(),
+                title.save_free_boot.resolved_count(),
+                title.stability_hooks.resolved_count(),
+                title.extended_sync.task_goto_point_ctor.is_some(),
             ),
         );
 
