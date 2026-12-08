@@ -2202,3 +2202,445 @@ GlobalState.client_gated = (
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&cdir);
 }
+
+
+#[test]
+fn exports_rejects_lua_function_explicitly_and_enforces_recursion_depth() {
+    let (dir_a, bundle_a) = make_resource(
+        "v2_exp_a",
+        "exp-a",
+        r#"
+exports("Accept", function(x) return x end)
+exports("Recurse", function(n)
+    if n <= 0 then return 0 end
+    return exports["exp-a"]:Recurse(n - 1) + 1
+end)
+"#,
+    );
+    let (dir_b, bundle_b) = make_resource(
+        "v2_exp_b",
+        "exp-b",
+        r#"
+local ok_fn, err_fn = pcall(function()
+    exports["exp-a"]:Accept(function() return 1 end)
+end)
+GlobalState.fn_rejected = (not ok_fn) and (string.find(tostring(err_fn), "cannot pass Lua function", 1, true) ~= nil)
+
+local ok_thr, err_thr = pcall(function()
+    local co = coroutine.create(function() end)
+    exports["exp-a"]:Accept(co)
+end)
+GlobalState.thr_rejected = (not ok_thr) and (string.find(tostring(err_thr), "coroutine thread", 1, true) ~= nil)
+
+-- Depth <= 8 succeeds, depth > 8 fails with MAX_EXPORT_CALL_DEPTH!
+local ok_shallow, val_shallow = pcall(function()
+    return exports["exp-a"]:Recurse(3)
+end)
+GlobalState.shallow_ok = ok_shallow and (val_shallow == 3)
+
+local ok_deep, err_deep = pcall(function()
+    return exports["exp-a"]:Recurse(12)
+end)
+GlobalState.deep_rejected = (not ok_deep) and (string.find(tostring(err_deep), "export call depth", 1, true) ~= nil)
+"#,
+    );
+
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+    rt.load_resource(&bundle_a, &host).unwrap();
+    rt.load_resource(&bundle_b, &host).unwrap();
+
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "fn_rejected"),
+        Some(BagValue::Bool(true))
+    );
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "thr_rejected"),
+        Some(BagValue::Bool(true))
+    );
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "shallow_ok"),
+        Some(BagValue::Bool(true))
+    );
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "deep_rejected"),
+        Some(BagValue::Bool(true))
+    );
+
+    let _ = fs::remove_dir_all(&dir_a);
+    let _ = fs::remove_dir_all(&dir_b);
+}
+
+#[test]
+fn v2_capabilities_fail_closed_while_v1_remains_permissive() {
+    let dir = std::env::temp_dir().join(format!(
+        "americasm_lua_v2_caps_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let v2_dir = dir.join("v2-strict");
+    fs::create_dir_all(v2_dir.join("server")).unwrap();
+    fs::write(
+        v2_dir.join("resource.toml"),
+        r#"
+[resource]
+api_version = 2
+name = "v2-strict"
+version = "1.0.0"
+
+[capabilities]
+db = false
+http = false
+routing_buckets = false
+ace_mutate = false
+
+[scripts]
+server = ["server/main.lua"]
+"#,
+    )
+    .unwrap();
+    fs::write(
+        v2_dir.join("server/main.lua"),
+        r#"
+GlobalState.res_name = GetCurrentResourceName()
+local ok_db, e_db = pcall(function() DbQuery("SELECT 1 FROM res_v2_strict__t", {}) end)
+local ok_http, e_http = pcall(function() PerformHttpRequest("https://example.com", "POST", "{}") end)
+local ok_bucket, e_bucket = pcall(function() SetPlayerRoutingBucket(1, 5) end)
+local ok_ace, e_ace = pcall(function() AddAce("group.mod", "command.kick", true) end)
+GlobalState.db_denied = (not ok_db) and (string.find(tostring(e_db), "permission denied", 1, true) ~= nil)
+GlobalState.http_denied = (not ok_http) and (string.find(tostring(e_http), "permission denied", 1, true) ~= nil)
+GlobalState.bucket_denied = (not ok_bucket) and (string.find(tostring(e_bucket), "permission denied", 1, true) ~= nil)
+GlobalState.ace_denied = (not ok_ace) and (string.find(tostring(e_ace), "permission denied", 1, true) ~= nil)
+"#,
+    )
+    .unwrap();
+
+    let bundle = ResourceBundle::load_from_dir(&v2_dir).unwrap();
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+    rt.load_resource(&bundle, &host).unwrap();
+
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "res_name"),
+        Some(BagValue::Str("v2-strict".to_owned()))
+    );
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "db_denied"),
+        Some(BagValue::Bool(true))
+    );
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "http_denied"),
+        Some(BagValue::Bool(true))
+    );
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "bucket_denied"),
+        Some(BagValue::Bool(true))
+    );
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "ace_denied"),
+        Some(BagValue::Bool(true))
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rpc_callback_roundtrip_timeout_and_zero_leak() {
+    use americasm_scripting::{EVENT_RPC_REQUEST, EVENT_RPC_RESPONSE};
+
+    let (sdir, sbundle) = make_resource(
+        "v2_rpc_srv",
+        "rpc-srv",
+        r#"
+RegisterServerCallback("coffee:price", function(src, item)
+    if item == "espresso" then
+        return { ok = true, price = 12, buyer = src }
+    end
+    return { ok = false, err = "unknown" }
+end)
+RegisterServerCallback("coffee:boom", function()
+    error("simulated failure")
+end)
+local ok_sys, _ = pcall(function()
+    RegisterNetEvent("__am:rpc:req", function() end)
+end)
+GlobalState.sys_event_blocked = (not ok_sys)
+"#,
+    );
+
+    let cdir = std::env::temp_dir().join(format!(
+        "americasm_lua_v2_rpc_cli_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&cdir).unwrap();
+    fs::write(
+        cdir.join("resource.toml"),
+        "[resource]\napi_version = 2\nname = \"rpc-cli\"\nversion = \"1.0.0\"\n[scripts]\nclient = [\"client.lua\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        cdir.join("client.lua"),
+        r#"
+CreateThread(function()
+    local ok, res = AwaitServerCallback("coffee:price", 5000, "espresso")
+    GlobalState.await_ok = ok
+    GlobalState.await_price = res and res.price or -1
+    GlobalState.await_buyer = res and res.buyer or -1
+
+    local ok2, err2 = AwaitServerCallback("coffee:boom", 5000)
+    GlobalState.boom_ok = ok2
+    GlobalState.boom_has_err = (string.find(tostring(err2), "simulated failure", 1, true) ~= nil)
+
+    local ok3, err3 = AwaitServerCallback("coffee:never_replied", 200)
+    GlobalState.timeout_ok = ok3
+    GlobalState.timeout_err = tostring(err3)
+end)
+
+TriggerServerCallback("coffee:price", function(ok, res)
+    GlobalState.cb_ok = ok
+    GlobalState.cb_price = res and res.price or -1
+end, "espresso")
+
+local ok_sys, _ = pcall(function()
+    RegisterNetEvent("__am:rpc:res", function() end)
+end)
+GlobalState.cli_sys_blocked = (not ok_sys)
+"#,
+    )
+    .unwrap();
+    let cbundle = ResourceBundle::load_from_dir(&cdir).unwrap();
+
+    let shost = InMemoryHostApi::new();
+    let mut srt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+    srt.load_resource(&sbundle, &shost).unwrap();
+    assert_eq!(
+        shost.get_state_bag(BagTarget::Global, "sys_event_blocked"),
+        Some(BagValue::Bool(true))
+    );
+
+    let chost = InMemoryHostApi::new();
+    let mut crt = LuaScriptRuntime::new(ScriptSide::Client, LuaSandboxConfig::default());
+    crt.load_resource(&cbundle, &chost).unwrap();
+    assert_eq!(
+        chost.get_state_bag(BagTarget::Global, "cli_sys_blocked"),
+        Some(BagValue::Bool(true))
+    );
+
+    let bridge_once = |crt: &mut LuaScriptRuntime,
+                       chost: &InMemoryHostApi,
+                       srt: &mut LuaScriptRuntime,
+                       shost: &InMemoryHostApi| {
+        for ev in chost.drain_outbound_events() {
+            if let OutboundEvent::Server { name, args, .. } = ev
+                && name == EVENT_RPC_REQUEST
+                && args.len() >= 3
+                && let (
+                    ScriptValue::Int(req_id),
+                    ScriptValue::Str(cb_name),
+                    ScriptValue::Array(cb_args),
+                ) = (&args[0], &args[1], &args[2])
+            {
+                if cb_name == "coffee:never_replied" {
+                    continue;
+                }
+                let (ok, payload) = srt
+                    .dispatch_server_callback(
+                        PlayerId(9),
+                        *req_id as u32,
+                        cb_name,
+                        cb_args.clone(),
+                        shost,
+                    )
+                    .unwrap();
+                crt.dispatch_event(
+                    &ScriptEvent {
+                        name: EVENT_RPC_RESPONSE.to_owned(),
+                        source: Some(PlayerId::SERVER),
+                        args: vec![ScriptValue::Int(*req_id), ScriptValue::Bool(ok), payload],
+                    },
+                    chost,
+                )
+                .unwrap();
+            }
+        }
+    };
+
+    crt.tick(50, &chost).unwrap();
+    bridge_once(&mut crt, &chost, &mut srt, &shost);
+    bridge_once(&mut crt, &chost, &mut srt, &shost);
+    bridge_once(&mut crt, &chost, &mut srt, &shost);
+    assert_eq!(crt.pending_rpc_count(), 1);
+
+    crt.tick(250, &chost).unwrap();
+    assert_eq!(crt.pending_rpc_count(), 0);
+
+    assert_eq!(
+        chost.get_state_bag(BagTarget::Global, "await_ok"),
+        Some(BagValue::Bool(true))
+    );
+    assert_eq!(
+        chost.get_state_bag(BagTarget::Global, "await_price"),
+        Some(BagValue::Int(12))
+    );
+    assert_eq!(
+        chost.get_state_bag(BagTarget::Global, "await_buyer"),
+        Some(BagValue::Int(9))
+    );
+    assert_eq!(
+        chost.get_state_bag(BagTarget::Global, "boom_ok"),
+        Some(BagValue::Bool(false))
+    );
+    assert_eq!(
+        chost.get_state_bag(BagTarget::Global, "boom_has_err"),
+        Some(BagValue::Bool(true))
+    );
+    assert_eq!(
+        chost.get_state_bag(BagTarget::Global, "timeout_ok"),
+        Some(BagValue::Bool(false))
+    );
+    assert_eq!(
+        chost.get_state_bag(BagTarget::Global, "timeout_err"),
+        Some(BagValue::Str("timeout".to_owned()))
+    );
+    assert_eq!(
+        chost.get_state_bag(BagTarget::Global, "cb_ok"),
+        Some(BagValue::Bool(true))
+    );
+    assert_eq!(
+        chost.get_state_bag(BagTarget::Global, "cb_price"),
+        Some(BagValue::Int(12))
+    );
+
+    let _ = fs::remove_dir_all(&sdir);
+    let _ = fs::remove_dir_all(&cdir);
+}
+
+#[test]
+fn v2_ace_command_auth_state_bag_watchers_and_zero_leak_quarantine() {
+    let root = std::env::temp_dir().join(format!(
+        "americasm_lua_v2_life_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let perm_dir = root.join("v2-perms");
+    fs::create_dir_all(perm_dir.join("server")).unwrap();
+    fs::write(
+        perm_dir.join("resource.toml"),
+        r#"
+[resource]
+api_version = 2
+name = "v2-perms"
+version = "1.0.0"
+
+[capabilities]
+ace_mutate = true
+
+[scripts]
+server = ["server/main.lua"]
+"#,
+    )
+    .unwrap();
+    fs::write(
+        perm_dir.join("server/main.lua"),
+        r#"
+AddPrincipal("identifier.cta:mod111", "group.mod")
+AddAce("group.mod", "command.kick", true)
+AddAce("group.mod", "command.ban", false)
+
+RegisterCommand("kick", function(src, args)
+    GlobalState.kicked_by = src
+end, true)
+
+RegisterCommand("ban", function(src, args)
+    GlobalState.banned_by = src
+end, true)
+
+RegisterServerCallback("perms:check", function(src, obj)
+    return IsPlayerAceAllowed(src, obj)
+end)
+
+local watchHits = 0
+local cookie = AddStateBagChangeHandler("weather", "global", function(bag, key, val, _, rep)
+    watchHits = watchHits + 1
+    GlobalState.last_weather_watch = tostring(bag) .. ":" .. tostring(key) .. "=" .. tostring(val)
+    GlobalState.watch_hits = watchHits
+end)
+GlobalState.watcher_cookie = cookie
+
+RegisterCommand("spin", function()
+    while true do end
+end, false)
+"#,
+    )
+    .unwrap();
+
+    let bundle = ResourceBundle::load_from_dir(&perm_dir).unwrap();
+    let host = InMemoryHostApi::new();
+    host.set_player_identifier(PlayerId(5), "cta:mod111".to_owned());
+
+    let mut rt = LuaScriptRuntime::new(
+        ScriptSide::Server,
+        LuaSandboxConfig {
+            hard_budget_us: 2_000,
+            ..LuaSandboxConfig::default()
+        },
+    );
+    rt.load_resource(&bundle, &host).unwrap();
+
+    assert!(
+        rt.dispatch_command_checked(PlayerId(5), false, "kick", &[], "/kick", &host)
+            .unwrap()
+    );
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "kicked_by"),
+        Some(BagValue::Int(5))
+    );
+
+    let deny_err = rt
+        .dispatch_command_checked(PlayerId(5), false, "ban", &[], "/ban", &host)
+        .expect_err("explicitly denied command.ban must fail");
+    assert!(matches!(deny_err, ScriptError::PermissionDenied(_)));
+
+    rt.sync_host_cache(
+        std::collections::HashMap::new(),
+        vec![(
+            BagTarget::Global,
+            "weather".to_owned(),
+            BagValue::Str("RAIN".to_owned()),
+        )],
+    );
+    rt.tick(50, &host).unwrap();
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "last_weather_watch"),
+        Some(BagValue::Str("global:weather=RAIN".to_owned()))
+    );
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "watch_hits"),
+        Some(BagValue::Int(1))
+    );
+
+    host.acquire_nui_focus("v2-perms");
+    assert!(host.owned_handle_count("v2-perms") >= 6);
+    assert_eq!(host.nui_focus_owner().as_deref(), Some("v2-perms"));
+
+    let spin_err = rt
+        .dispatch_command_checked(PlayerId(5), false, "spin", &[], "/spin", &host)
+        .expect_err("runaway loop must trip watchdog");
+    assert!(matches!(spin_err, ScriptError::WatchdogTimeout { .. }));
+    assert!(rt.is_quarantined("v2-perms"));
+    assert_eq!(host.owned_handle_count("v2-perms"), 0);
+    assert_eq!(host.nui_focus_owner(), None);
+    assert!(!host.is_player_ace_allowed(PlayerId(5), "command.kick"));
+
+    let _ = fs::remove_dir_all(&root);
+}

@@ -1,17 +1,437 @@
-//! `resource.toml` manifest parser and strict path-traversal containment validator.
+//! `resource.toml` manifest parser (V1 backward-compatible + V2 capabilities/imports/exports/semver)
+//! and strict path-traversal containment validator.
 
+use std::fmt;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use crate::ResourceError;
 
-/// Top-level `[resource]` metadata.
+/// Default manifest API version when `[resource].api_version` is omitted (V1 backward-compatible).
+pub const DEFAULT_API_VERSION: u32 = 1;
+
+/// Highest supported manifest API version.
+pub const CURRENT_API_VERSION: u32 = 2;
+
+/// Pure zero-dependency semantic version (`major.minor.patch`).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct Semver {
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
+}
+
+impl Semver {
+    /// Parses `major.minor.patch` (ignoring optional `-prerelease` / `+build` suffixes).
+    pub fn parse(raw: &str) -> Result<Self, ResourceError> {
+        let trimmed = raw.trim().strip_prefix('v').unwrap_or(raw.trim());
+        let core = trimmed
+            .split(['-', '+'])
+            .next()
+            .unwrap_or("")
+            .trim();
+        let mut parts = core.split('.');
+        let major_s = parts.next().ok_or_else(|| {
+            ResourceError::InvalidManifest(format!("invalid semver '{raw}'"))
+        })?;
+        let minor_s = parts.next().ok_or_else(|| {
+            ResourceError::InvalidManifest(format!("invalid semver '{raw}' (expected M.m.p)"))
+        })?;
+        let patch_s = parts.next().unwrap_or("0");
+        if parts.next().is_some() {
+            return Err(ResourceError::InvalidManifest(format!(
+                "invalid semver '{raw}' (too many components)"
+            )));
+        }
+        let major = major_s.parse::<u64>().map_err(|_| {
+            ResourceError::InvalidManifest(format!("invalid semver major in '{raw}'"))
+        })?;
+        let minor = minor_s.parse::<u64>().map_err(|_| {
+            ResourceError::InvalidManifest(format!("invalid semver minor in '{raw}'"))
+        })?;
+        let patch = patch_s.parse::<u64>().map_err(|_| {
+            ResourceError::InvalidManifest(format!("invalid semver patch in '{raw}'"))
+        })?;
+        Ok(Self {
+            major,
+            minor,
+            patch,
+        })
+    }
+}
+
+impl fmt::Display for Semver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}.{}", self.major, self.minor, self.patch)
+    }
+}
+
+/// Comparison operator supported in zero-dep semver ranges (`>=`, `<=`, `>`, `<`, `^`, exact).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum SemverOp {
+    Exact,
+    Ge,
+    Gt,
+    Le,
+    Lt,
+    Caret,
+}
+
+/// Single comparator within a [`SemverReq`] conjunction.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub struct SemverComparator {
+    pub op: SemverOp,
+    pub version: Semver,
+}
+
+impl SemverComparator {
+    pub fn parse(raw: &str) -> Result<Self, ResourceError> {
+        let s = raw.trim();
+        if s.is_empty() {
+            return Err(ResourceError::InvalidManifest(
+                "empty semver comparator".to_owned(),
+            ));
+        }
+        let (op, rest) = if let Some(r) = s.strip_prefix(">=") {
+            (SemverOp::Ge, r)
+        } else if let Some(r) = s.strip_prefix("<=") {
+            (SemverOp::Le, r)
+        } else if let Some(r) = s.strip_prefix('>') {
+            (SemverOp::Gt, r)
+        } else if let Some(r) = s.strip_prefix('<') {
+            (SemverOp::Lt, r)
+        } else if let Some(r) = s.strip_prefix('^') {
+            (SemverOp::Caret, r)
+        } else if let Some(r) = s.strip_prefix("==") {
+            (SemverOp::Exact, r)
+        } else if let Some(r) = s.strip_prefix('=') {
+            (SemverOp::Exact, r)
+        } else {
+            (SemverOp::Exact, s)
+        };
+        let version = Semver::parse(rest.trim())?;
+        Ok(Self { op, version })
+    }
+
+    pub fn matches(&self, candidate: Semver) -> bool {
+        match self.op {
+            SemverOp::Exact => candidate == self.version,
+            SemverOp::Ge => candidate >= self.version,
+            SemverOp::Gt => candidate > self.version,
+            SemverOp::Le => candidate <= self.version,
+            SemverOp::Lt => candidate < self.version,
+            SemverOp::Caret => {
+                if candidate < self.version {
+                    return false;
+                }
+                if self.version.major > 0 {
+                    candidate
+                        < Semver {
+                            major: self.version.major.saturating_add(1),
+                            minor: 0,
+                            patch: 0,
+                        }
+                } else if self.version.minor > 0 {
+                    candidate
+                        < Semver {
+                            major: 0,
+                            minor: self.version.minor.saturating_add(1),
+                            patch: 0,
+                        }
+                } else {
+                    candidate == self.version
+                }
+            }
+        }
+    }
+}
+
+/// Comma-separated conjunction of semver comparators (e.g. `">= 2.0.0, < 3.0.0"` or `"^1.2.0"`).
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub struct SemverReq {
+    pub raw: String,
+    pub comparators: Vec<SemverComparator>,
+}
+
+impl SemverReq {
+    pub fn parse(raw: &str) -> Result<Self, ResourceError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(ResourceError::InvalidManifest(
+                "empty semver requirement".to_owned(),
+            ));
+        }
+        let mut comparators = Vec::new();
+        for piece in trimmed.split(',') {
+            let p = piece.trim();
+            if p.is_empty() {
+                return Err(ResourceError::InvalidManifest(format!(
+                    "empty comparator in semver requirement '{raw}'"
+                )));
+            }
+            comparators.push(SemverComparator::parse(p)?);
+        }
+        Ok(Self {
+            raw: trimmed.to_owned(),
+            comparators,
+        })
+    }
+
+    pub fn matches(&self, version: Semver) -> bool {
+        self.comparators.iter().all(|c| c.matches(version))
+    }
+}
+
+impl fmt::Display for SemverReq {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.raw)
+    }
+}
+
+/// Structured dependency entry parsed from `[resource].dependencies`:
+/// accepts bare names (`"americasm-lib"`) or semver ranges (`"americasm-lib >= 2.0.0, < 3.0.0"`).
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub struct DependencySpec {
+    pub name: String,
+    pub version_req: Option<SemverReq>,
+}
+
+impl DependencySpec {
+    pub fn bare(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            version_req: None,
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, ResourceError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(ResourceError::InvalidResourceName(raw.to_owned()));
+        }
+        let split_idx = trimmed
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+            .unwrap_or(trimmed.len());
+        let name = trimmed[..split_idx].trim();
+        validate_resource_name(name)?;
+        let rest = trimmed[split_idx..].trim();
+        let version_req = if rest.is_empty() {
+            None
+        } else {
+            Some(SemverReq::parse(rest)?)
+        };
+        Ok(Self {
+            name: name.to_owned(),
+            version_req,
+        })
+    }
+}
+
+impl fmt::Display for DependencySpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.version_req {
+            Some(req) => write!(f, "{} {}", self.name, req.raw),
+            None => f.write_str(&self.name),
+        }
+    }
+}
+
+impl PartialEq<&str> for DependencySpec {
+    fn eq(&self, other: &&str) -> bool {
+        self == *other
+    }
+}
+
+impl PartialEq<str> for DependencySpec {
+    fn eq(&self, other: &str) -> bool {
+        match &self.version_req {
+            None => self.name == other,
+            Some(req) => other
+                .strip_prefix(self.name.as_str())
+                .and_then(|rest| rest.strip_prefix(' '))
+                .is_some_and(|rest| rest == req.raw),
+        }
+    }
+}
+
+impl PartialEq<String> for DependencySpec {
+    fn eq(&self, other: &String) -> bool {
+        self == other.as_str()
+    }
+}
+
+/// Fine-grained runtime capability gated by `[capabilities]` for `api_version >= 2` resources.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum ResourceCapability {
+    Db,
+    Http,
+    Nui,
+    Stream,
+    EntitySpawn,
+    RoutingBuckets,
+    AceMutate,
+}
+
+impl ResourceCapability {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Db => "db",
+            Self::Http => "http",
+            Self::Nui => "nui",
+            Self::Stream => "stream",
+            Self::EntitySpawn => "entity_spawn",
+            Self::RoutingBuckets => "routing_buckets",
+            Self::AceMutate => "ace_mutate",
+        }
+    }
+}
+
+impl fmt::Display for ResourceCapability {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Declarative fail-closed `[capabilities]` section in `resource.toml` (`api_version >= 2`).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct CapabilitiesManifest {
+    pub db: bool,
+    pub http: bool,
+    pub nui: bool,
+    pub stream: bool,
+    pub entity_spawn: bool,
+    pub routing_buckets: bool,
+    pub ace_mutate: bool,
+}
+
+impl CapabilitiesManifest {
+    /// Returns a permissive capability set matching V1 (`api_version == 1`) semantics.
+    pub const fn all_enabled() -> Self {
+        Self {
+            db: true,
+            http: true,
+            nui: true,
+            stream: true,
+            entity_spawn: true,
+            routing_buckets: true,
+            ace_mutate: true,
+        }
+    }
+
+    pub const fn is_declared(&self, cap: ResourceCapability) -> bool {
+        match cap {
+            ResourceCapability::Db => self.db,
+            ResourceCapability::Http => self.http,
+            ResourceCapability::Nui => self.nui,
+            ResourceCapability::Stream => self.stream,
+            ResourceCapability::EntitySpawn => self.entity_spawn,
+            ResourceCapability::RoutingBuckets => self.routing_buckets,
+            ResourceCapability::AceMutate => self.ace_mutate,
+        }
+    }
+}
+
+/// `[imports]` static cross-resource module imports (`@<declared_dep>/<rel_path>`).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ImportsManifest {
+    pub shared: Vec<String>,
+    pub server: Vec<String>,
+    pub client: Vec<String>,
+}
+
+impl ImportsManifest {
+    pub fn is_empty(&self) -> bool {
+        self.shared.is_empty() && self.server.is_empty() && self.client.is_empty()
+    }
+}
+
+/// Single typed export signature declared under `[exports]` for LuaLS / Markdown docgen.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ExportSignatureDoc {
+    pub name: String,
+    pub params: Vec<String>,
+    pub returns: String,
+    pub description: String,
+}
+
+/// `[exports]` typed export documentation metadata (`server` and `client`).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ExportsManifest {
+    pub server: Vec<ExportSignatureDoc>,
+    pub client: Vec<ExportSignatureDoc>,
+}
+
+/// Deterministic WebView2 NUI frame z-order layer (`[nui].layer`).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub enum NuiLayer {
+    Hud,
+    Chat,
+    #[default]
+    Modal,
+    Loading,
+}
+
+impl NuiLayer {
+    pub fn parse(raw: &str) -> Result<Self, ResourceError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "hud" => Ok(Self::Hud),
+            "chat" => Ok(Self::Chat),
+            "modal" => Ok(Self::Modal),
+            "loading" => Ok(Self::Loading),
+            other => Err(ResourceError::InvalidManifest(format!(
+                "invalid [nui].layer '{other}' (expected 'hud', 'chat', 'modal', or 'loading')"
+            ))),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Hud => "hud",
+            Self::Chat => "chat",
+            Self::Modal => "modal",
+            Self::Loading => "loading",
+        }
+    }
+
+    pub const fn z_index(self) -> u32 {
+        match self {
+            Self::Hud => 100,
+            Self::Chat => 200,
+            Self::Modal => 300,
+            Self::Loading => 900,
+        }
+    }
+}
+
+/// Top-level `[resource]` metadata.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResourceMeta {
+    pub api_version: u32,
     pub name: String,
     pub version: String,
     pub author: String,
-    pub dependencies: Vec<String>,
+    pub description: String,
+    pub dependencies: Vec<DependencySpec>,
+}
+
+impl Default for ResourceMeta {
+    fn default() -> Self {
+        Self {
+            api_version: DEFAULT_API_VERSION,
+            name: String::new(),
+            version: String::new(),
+            author: String::new(),
+            description: String::new(),
+            dependencies: Vec::new(),
+        }
+    }
+}
+
+impl ResourceMeta {
+    /// Returns `true` if `dep_name` is explicitly declared in `[resource].dependencies`.
+    pub fn has_dependency(&self, dep_name: &str) -> bool {
+        self.dependencies.iter().any(|d| d.name == dep_name)
+    }
 }
 
 /// `[scripts]` lists of shared, server, and client script files.
@@ -22,10 +442,12 @@ pub struct ScriptsManifest {
     pub client: Vec<String>,
 }
 
-/// `[nui]` UI page and static web asset declarations.
+/// `[nui]` UI page, layer, cursor policy, and static web asset declarations.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct NuiManifest {
     pub page: Option<String>,
+    pub layer: NuiLayer,
+    pub cursor_allowed: bool,
     pub files: Vec<String>,
 }
 
@@ -39,9 +461,12 @@ pub struct StreamManifest {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ResourceManifest {
     pub resource: ResourceMeta,
+    pub capabilities: CapabilitiesManifest,
+    pub imports: ImportsManifest,
     pub scripts: ScriptsManifest,
     pub nui: NuiManifest,
     pub stream: StreamManifest,
+    pub exports: ExportsManifest,
 }
 
 impl ResourceManifest {
@@ -54,12 +479,41 @@ impl ResourceManifest {
         parse_resource_toml(&text)
     }
 
-    /// Validates resource name, dependency names, and every referenced relative path.
+    /// Validates resource metadata, semver version, dependencies, static `@dep/path` imports,
+    /// export declarations, and every referenced relative path.
     pub fn validate(&mut self) -> Result<(), ResourceError> {
-        validate_resource_name(&self.resource.name)?;
-        for dep in &self.resource.dependencies {
-            validate_resource_name(dep)?;
+        if self.resource.api_version == 0 || self.resource.api_version > CURRENT_API_VERSION {
+            return Err(ResourceError::InvalidManifest(format!(
+                "unsupported api_version {} (supported: 1..={CURRENT_API_VERSION})",
+                self.resource.api_version
+            )));
         }
+
+        validate_resource_name(&self.resource.name)?;
+        if self.resource.api_version >= 2 {
+            let _ = Semver::parse(&self.resource.version)?;
+        }
+
+        let mut seen_deps = std::collections::HashSet::new();
+        for dep in &self.resource.dependencies {
+            validate_resource_name(&dep.name)?;
+            if dep.name == self.resource.name {
+                return Err(ResourceError::InvalidManifest(format!(
+                    "resource '{}' cannot depend on itself",
+                    self.resource.name
+                )));
+            }
+            if !seen_deps.insert(dep.name.clone()) {
+                return Err(ResourceError::InvalidManifest(format!(
+                    "duplicate dependency '{}' in resource '{}'",
+                    dep.name, self.resource.name
+                )));
+            }
+        }
+
+        normalize_import_list(&self.resource, &mut self.imports.shared)?;
+        normalize_import_list(&self.resource, &mut self.imports.server)?;
+        normalize_import_list(&self.resource, &mut self.imports.client)?;
 
         normalize_list(&mut self.scripts.shared)?;
         normalize_list(&mut self.scripts.server)?;
@@ -72,6 +526,15 @@ impl ResourceManifest {
             if !self.nui.files.contains(page) {
                 self.nui.files.push(page.clone());
             }
+        }
+
+        for exp in self
+            .exports
+            .server
+            .iter()
+            .chain(self.exports.client.iter())
+        {
+            validate_export_name(&exp.name)?;
         }
 
         // Reject duplicate relative paths declared across conflicting file categories
@@ -100,6 +563,71 @@ impl ResourceManifest {
         }
         Ok(())
     }
+}
+
+/// Validates and splits a static import spec `"@<dep>/<rel_path>"` into `(dep_name, normalized_rel_path)`.
+pub fn parse_import_spec(spec: &str) -> Result<(String, String), ResourceError> {
+    let trimmed = spec.trim();
+    let Some(rest) = trimmed.strip_prefix('@') else {
+        return Err(ResourceError::InvalidManifest(format!(
+            "import '{spec}' must start with '@<dependency>/<path>'"
+        )));
+    };
+    let Some((dep, rel)) = rest.split_once('/') else {
+        return Err(ResourceError::InvalidManifest(format!(
+            "import '{spec}' must have form '@<dependency>/<path>'"
+        )));
+    };
+    validate_resource_name(dep)?;
+    let norm_rel = validate_relative_path(rel)?;
+    Ok((dep.to_owned(), norm_rel))
+}
+
+fn normalize_import_list(
+    meta: &ResourceMeta,
+    list: &mut Vec<String>,
+) -> Result<(), ResourceError> {
+    let mut out = Vec::with_capacity(list.len());
+    for raw in list.iter() {
+        let (dep, norm_rel) = parse_import_spec(raw)?;
+        if dep == meta.name {
+            return Err(ResourceError::InvalidImport {
+                resource: meta.name.clone(),
+                import: raw.clone(),
+                reason: "cannot import from self; list local scripts under [scripts]".to_owned(),
+            });
+        }
+        if !meta.has_dependency(&dep) {
+            return Err(ResourceError::InvalidImport {
+                resource: meta.name.clone(),
+                import: raw.clone(),
+                reason: format!(
+                    "imported resource '{dep}' must be declared in [resource].dependencies"
+                ),
+            });
+        }
+        let normalized = format!("@{dep}/{norm_rel}");
+        if !out.contains(&normalized) {
+            out.push(normalized);
+        }
+    }
+    *list = out;
+    Ok(())
+}
+
+fn validate_export_name(name: &str) -> Result<(), ResourceError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(ResourceError::InvalidManifest(format!(
+            "invalid export name '{name}'"
+        )));
+    }
+    Ok(())
 }
 
 /// Validates that a resource identifier is safe (non-empty ASCII `[a-zA-Z0-9_-]`, <= 64 chars).
@@ -222,7 +750,8 @@ pub fn resolve_confined_path(
     Ok((normalized, canon_target))
 }
 
-/// Pure-Rust zero-dependency parser for `resource.toml` (`[resource]`, `[scripts]`, `[nui]`, `[stream]`).
+/// Pure-Rust zero-dependency parser for `resource.toml`
+/// (`[resource]`, `[capabilities]`, `[imports]`, `[scripts]`, `[nui]`, `[stream]`, `[exports]`).
 pub fn parse_resource_toml(text: &str) -> Result<ResourceManifest, ResourceError> {
     let mut manifest = ResourceManifest::default();
     let mut section = String::new();
@@ -237,12 +766,39 @@ pub fn parse_resource_toml(text: &str) -> Result<ResourceManifest, ResourceError
         let key_lc = key.trim().to_ascii_lowercase();
         let val = val.trim();
         match (sec, key_lc.as_str()) {
+            ("resource", "api_version") => {
+                manifest.resource.api_version = parse_toml_u32(val)?;
+            }
             ("resource", "name") => manifest.resource.name = parse_toml_string(val)?,
             ("resource", "version") => manifest.resource.version = parse_toml_string(val)?,
             ("resource", "author") => manifest.resource.author = parse_toml_string(val)?,
-            ("resource", "dependencies") => {
-                manifest.resource.dependencies = parse_toml_string_array(val)?;
+            ("resource", "description") => {
+                manifest.resource.description = parse_toml_string(val)?;
             }
+            ("resource", "dependencies") => {
+                let raw_deps = parse_toml_string_array(val)?;
+                let mut specs = Vec::with_capacity(raw_deps.len());
+                for item in raw_deps {
+                    specs.push(DependencySpec::parse(&item)?);
+                }
+                manifest.resource.dependencies = specs;
+            }
+            ("capabilities", "db") => manifest.capabilities.db = parse_toml_bool(val)?,
+            ("capabilities", "http") => manifest.capabilities.http = parse_toml_bool(val)?,
+            ("capabilities", "nui") => manifest.capabilities.nui = parse_toml_bool(val)?,
+            ("capabilities", "stream") => manifest.capabilities.stream = parse_toml_bool(val)?,
+            ("capabilities", "entity_spawn") => {
+                manifest.capabilities.entity_spawn = parse_toml_bool(val)?;
+            }
+            ("capabilities", "routing_buckets") => {
+                manifest.capabilities.routing_buckets = parse_toml_bool(val)?;
+            }
+            ("capabilities", "ace_mutate") => {
+                manifest.capabilities.ace_mutate = parse_toml_bool(val)?;
+            }
+            ("imports", "shared") => manifest.imports.shared = parse_toml_string_array(val)?,
+            ("imports", "server") => manifest.imports.server = parse_toml_string_array(val)?,
+            ("imports", "client") => manifest.imports.client = parse_toml_string_array(val)?,
             ("scripts", "shared") => manifest.scripts.shared = parse_toml_string_array(val)?,
             ("scripts", "server") => manifest.scripts.server = parse_toml_string_array(val)?,
             ("scripts", "client") => manifest.scripts.client = parse_toml_string_array(val)?,
@@ -250,8 +806,21 @@ pub fn parse_resource_toml(text: &str) -> Result<ResourceManifest, ResourceError
                 let s = parse_toml_string(val)?;
                 manifest.nui.page = if s.is_empty() { None } else { Some(s) };
             }
+            ("nui", "layer") => {
+                let s = parse_toml_string(val)?;
+                manifest.nui.layer = NuiLayer::parse(&s)?;
+            }
+            ("nui", "cursor_allowed") => {
+                manifest.nui.cursor_allowed = parse_toml_bool(val)?;
+            }
             ("nui", "files") => manifest.nui.files = parse_toml_string_array(val)?,
             ("stream", "assets") => manifest.stream.assets = parse_toml_string_array(val)?,
+            ("exports", "server") => {
+                manifest.exports.server = parse_toml_export_array(val)?;
+            }
+            ("exports", "client") => {
+                manifest.exports.client = parse_toml_export_array(val)?;
+            }
             _ => {}
         }
         Ok(())
@@ -285,7 +854,7 @@ pub fn parse_resource_toml(text: &str) -> Result<ResourceManifest, ResourceError
             )));
         };
         let v = v.trim();
-        if v.starts_with('[') && !brackets_balanced(v) {
+        if (v.starts_with('[') || v.starts_with('{')) && !brackets_balanced(v) {
             pending_key = Some(k.trim().to_owned());
             pending_val = v.to_owned();
         } else {
@@ -295,7 +864,7 @@ pub fn parse_resource_toml(text: &str) -> Result<ResourceManifest, ResourceError
 
     if let Some(k) = pending_key {
         return Err(ResourceError::InvalidManifest(format!(
-            "unclosed array for key '{k}'"
+            "unclosed array or inline table for key '{k}'"
         )));
     }
 
@@ -339,7 +908,8 @@ fn strip_toml_comment(line: &str) -> &str {
 }
 
 fn brackets_balanced(s: &str) -> bool {
-    let mut depth = 0i32;
+    let mut sq_depth = 0i32;
+    let mut curly_depth = 0i32;
     let mut in_double = false;
     let mut in_single = false;
     let mut escaped = false;
@@ -352,12 +922,31 @@ fn brackets_balanced(s: &str) -> bool {
             '\\' if in_double => escaped = true,
             '"' if !in_single => in_double = !in_double,
             '\'' if !in_double => in_single = !in_single,
-            '[' if !in_double && !in_single => depth += 1,
-            ']' if !in_double && !in_single => depth -= 1,
+            '[' if !in_double && !in_single => sq_depth += 1,
+            ']' if !in_double && !in_single => sq_depth -= 1,
+            '{' if !in_double && !in_single => curly_depth += 1,
+            '}' if !in_double && !in_single => curly_depth -= 1,
             _ => {}
         }
     }
-    depth == 0
+    sq_depth == 0 && curly_depth == 0
+}
+
+fn parse_toml_bool(val: &str) -> Result<bool, ResourceError> {
+    match val.trim() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        other => Err(ResourceError::InvalidManifest(format!(
+            "expected boolean true/false, got '{other}'"
+        ))),
+    }
+}
+
+fn parse_toml_u32(val: &str) -> Result<u32, ResourceError> {
+    val.trim()
+        .replace('_', "")
+        .parse::<u32>()
+        .map_err(|_| ResourceError::InvalidManifest(format!("expected unsigned integer, got '{val}'")))
 }
 
 fn parse_toml_string(val: &str) -> Result<String, ResourceError> {
@@ -401,6 +990,44 @@ fn parse_toml_string(val: &str) -> Result<String, ResourceError> {
     }
 }
 
+fn split_top_level_comma(inner: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut sq_depth = 0i32;
+    let mut curly_depth = 0i32;
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in inner.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_double => escaped = true,
+            '"' if !in_single => in_double = !in_double,
+            '\'' if !in_double => in_single = !in_single,
+            '[' if !in_double && !in_single => sq_depth += 1,
+            ']' if !in_double && !in_single => sq_depth -= 1,
+            '{' if !in_double && !in_single => curly_depth += 1,
+            '}' if !in_double && !in_single => curly_depth -= 1,
+            ',' if !in_double && !in_single && sq_depth == 0 && curly_depth == 0 => {
+                let piece = inner[start..idx].trim();
+                if !piece.is_empty() {
+                    parts.push(piece);
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = inner[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
+}
+
 fn parse_toml_string_array(val: &str) -> Result<Vec<String>, ResourceError> {
     let trimmed = val.trim();
     let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
@@ -409,42 +1036,58 @@ fn parse_toml_string_array(val: &str) -> Result<Vec<String>, ResourceError> {
         )));
     };
     let mut items = Vec::new();
-    let mut cur = String::new();
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    for ch in inner.chars() {
-        if escaped {
-            cur.push(ch);
-            escaped = false;
-            continue;
-        }
-        match ch {
-            '\\' if in_double => {
-                cur.push(ch);
-                escaped = true;
-            }
-            '"' if !in_single => {
-                in_double = !in_double;
-                cur.push(ch);
-            }
-            '\'' if !in_double => {
-                in_single = !in_single;
-                cur.push(ch);
-            }
-            ',' if !in_double && !in_single => {
-                let piece = cur.trim();
-                if !piece.is_empty() {
-                    items.push(parse_toml_string(piece)?);
-                }
-                cur.clear();
-            }
-            _ => cur.push(ch),
-        }
-    }
-    let tail = cur.trim();
-    if !tail.is_empty() {
-        items.push(parse_toml_string(tail)?);
+    for piece in split_top_level_comma(inner) {
+        items.push(parse_toml_string(piece)?);
     }
     Ok(items)
+}
+
+fn parse_toml_export_array(val: &str) -> Result<Vec<ExportSignatureDoc>, ResourceError> {
+    let trimmed = val.trim();
+    let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+        return Err(ResourceError::InvalidManifest(format!(
+            "expected export array [...], got '{trimmed}'"
+        )));
+    };
+    let mut out = Vec::new();
+    for piece in split_top_level_comma(inner) {
+        if piece.starts_with('{') && piece.ends_with('}') {
+            let body = &piece[1..piece.len() - 1];
+            let mut doc = ExportSignatureDoc {
+                name: String::new(),
+                params: Vec::new(),
+                returns: "any".to_owned(),
+                description: String::new(),
+            };
+            for field in split_top_level_comma(body) {
+                let Some((k, v)) = field.split_once('=') else {
+                    return Err(ResourceError::InvalidManifest(format!(
+                        "invalid inline table field '{field}' in [exports]"
+                    )));
+                };
+                match k.trim().to_ascii_lowercase().as_str() {
+                    "name" => doc.name = parse_toml_string(v)?,
+                    "params" => doc.params = parse_toml_string_array(v)?,
+                    "returns" => doc.returns = parse_toml_string(v)?,
+                    "description" | "summary" => doc.description = parse_toml_string(v)?,
+                    _ => {}
+                }
+            }
+            if doc.name.is_empty() {
+                return Err(ResourceError::InvalidManifest(
+                    "[exports] inline table entry missing 'name'".to_owned(),
+                ));
+            }
+            out.push(doc);
+        } else {
+            let name = parse_toml_string(piece)?;
+            out.push(ExportSignatureDoc {
+                name,
+                params: Vec::new(),
+                returns: "any".to_owned(),
+                description: String::new(),
+            });
+        }
+    }
+    Ok(out)
 }

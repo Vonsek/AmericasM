@@ -438,3 +438,150 @@ fn convar_store_bounds_validation_and_replicated_snapshot() {
             .all(|(_, msg)| msg.len() <= americasm_scripting::host::MAX_LOG_LINE_BYTES)
     );
 }
+
+#[test]
+fn ace_engine_inheritance_and_explicit_deny() {
+    use americasm_scripting::{
+        AceEngine, CapabilitiesManifest, CapabilityPolicy, InMemoryHostApi, ScriptError,
+        ScriptHostApi, parse_ace_principal_spec, parse_ace_rule_spec,
+    };
+    use americasm_proto::PlayerId;
+    use std::collections::BTreeSet;
+
+    let mut ace = AceEngine::new();
+    // Persistent principal DAG: user -> group.admin -> group.mod -> group.ems
+    ace.add_principal("identifier.cta:aabbcc", "group.admin", None)
+        .unwrap();
+    ace.add_principal("group.admin", "group.mod", None).unwrap();
+    ace.add_principal("group.mod", "group.ems", None).unwrap();
+    // Intentional cycle: group.ems -> group.admin (must stay 100% cycle-safe!)
+    assert!(ace.would_create_cycle("group.ems", "group.admin"));
+    ace.add_principal("group.ems", "group.admin", None).unwrap();
+
+    ace.add_ace("group.mod", "command.*", true, None).unwrap();
+    ace.add_ace("group.ems", "medical.revive", true, None)
+        .unwrap();
+
+    assert!(ace.is_identity_allowed("cta:aabbcc", "command.kick"));
+    assert!(ace.is_identity_allowed("cta:aabbcc", "medical.revive"));
+    assert!(!ace.is_identity_allowed("cta:aabbcc", "economy.mint"));
+
+    // Explicit deny ALWAYS overrides allow across inherited principals!
+    ace.add_ace("group.admin", "command.ban", false, None)
+        .unwrap();
+    assert!(!ace.is_identity_allowed("cta:aabbcc", "command.ban"));
+    assert!(ace.is_identity_allowed("cta:aabbcc", "command.kick"));
+
+    // Ephemeral resource-owned ACEs revoke cleanly without touching persistent rules!
+    ace.add_ace("group.ems", "ems.helicam", true, Some("ems-plugin"))
+        .unwrap();
+    assert!(ace.is_identity_allowed("cta:aabbcc", "ems.helicam"));
+    assert_eq!(ace.revoke_resource("ems-plugin"), 1);
+    assert!(!ace.is_identity_allowed("cta:aabbcc", "ems.helicam"));
+    assert!(ace.is_identity_allowed("cta:aabbcc", "medical.revive"));
+
+    // Spec parsers for server.toml
+    assert_eq!(
+        parse_ace_principal_spec("identifier.cta:1234 -> group.admin"),
+        Some(("identifier.cta:1234".to_owned(), "group.admin".to_owned()))
+    );
+    assert_eq!(
+        parse_ace_rule_spec("group.vip admin.* deny"),
+        Some(("group.vip".to_owned(), "admin.*".to_owned(), false))
+    );
+
+    // Host API capability gating + ACE check
+    let host = InMemoryHostApi::new();
+    host.set_player_identifier(PlayerId(7), "cta:aabbcc".to_owned());
+    host.register_resource_capabilities(
+        "v2-no-ace",
+        2,
+        CapabilitiesManifest::default(),
+    );
+    assert!(matches!(
+        host.add_ace("v2-no-ace", "group.mod", "foo.bar", true),
+        Err(ScriptError::PermissionDenied(_))
+    ));
+
+    // With manifest ace_mutate = true AND server policy allowlist
+    let mut allow_ace = BTreeSet::new();
+    allow_ace.insert("v2-perms".to_owned());
+    host.set_capability_policy(CapabilityPolicy {
+        allow_http_resources: Some(BTreeSet::new()),
+        allow_ace_mutate_resources: Some(allow_ace),
+    });
+    host.register_resource_capabilities(
+        "v2-perms",
+        2,
+        CapabilitiesManifest {
+            ace_mutate: true,
+            ..CapabilitiesManifest::default()
+        },
+    );
+    host.add_principal("v2-perms", "identifier.cta:aabbcc", "group.mod")
+        .unwrap();
+    host.add_ace("v2-perms", "group.mod", "command.kick", true)
+        .unwrap();
+    assert!(host.is_player_ace_allowed(PlayerId(7), "command.kick"));
+    assert!(!host.is_player_ace_allowed(PlayerId(7), "admin.nuke"));
+
+    // Disposing v2-perms revokes its ephemeral ACEs!
+    let report = host.dispose_resource("v2-perms");
+    assert_eq!(report.total_disposed(), 2);
+    assert!(!host.is_player_ace_allowed(PlayerId(7), "command.kick"));
+}
+
+#[test]
+fn ownership_registry_zero_leak_and_nui_focus_release() {
+    use americasm_proto::NetEntityId;
+    use americasm_scripting::{BUILTIN_API_DOCS, InMemoryHostApi, OwnedKind, ScriptHostApi};
+
+    let host = InMemoryHostApi::new();
+    host.register_command("shop", "buy", false).unwrap();
+    host.register_key_mapping("shop", "+shop", "Open Shop", "keyboard", "E")
+        .unwrap();
+    let blip = host
+        .add_blip_for_coord("shop", [1.0, 2.0, 3.0], "Shop")
+        .unwrap();
+    assert!(blip > 0);
+    host.register_server_callback("shop", "shop:buy").unwrap();
+    host.add_state_bag_change_handler("shop", 101).unwrap();
+    host.register_owned_handle("shop", OwnedKind::WorldMarker(1));
+    host.register_owned_handle("shop", OwnedKind::WorldProp(NetEntityId(55)));
+    host.register_owned_handle("shop", OwnedKind::NuiCallback("close".to_owned()));
+    host.acquire_nui_focus("shop");
+    assert_eq!(host.nui_focus_owner().as_deref(), Some("shop"));
+
+    // Unrelated resource stays untouched when "shop" is disposed.
+    host.register_command("other", "ping", false).unwrap();
+
+    let report = host.dispose_resource("shop");
+    assert!(report.released_nui_focus);
+    assert_eq!(report.total_disposed(), 9);
+    assert_eq!(host.owned_handle_count("shop"), 0);
+    assert_eq!(host.nui_focus_owner(), None);
+    assert!(host.blips().is_empty());
+    assert!(host.registered_server_callbacks().is_empty());
+    assert_eq!(host.commands().len(), 1);
+    assert_eq!(host.commands()[0].resource, "other");
+
+    // Verify all V2.0 natives are documented in BUILTIN_API_DOCS.
+    for expected in [
+        "GetCurrentResourceName",
+        "IsPlayerAceAllowed",
+        "AddAce",
+        "RemoveAce",
+        "AddPrincipal",
+        "RemovePrincipal",
+        "RegisterServerCallback",
+        "TriggerServerCallback",
+        "AwaitServerCallback",
+        "AddStateBagChangeHandler",
+        "RemoveStateBagChangeHandler",
+    ] {
+        assert!(
+            BUILTIN_API_DOCS.iter().any(|d| d.name == expected),
+            "missing V2.0 API doc entry for {expected}"
+        );
+    }
+}

@@ -5729,3 +5729,306 @@ fn onesync_ambient_vehicle_promotion_adoption_and_sqlite_relog_persistence() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+
+#[test]
+fn v2_0_rpc_roundtrip_rate_limit_spoof_rejection_and_ace_sqlite_persistence() {
+    use americasm_scripting::{
+        EVENT_RPC_REQUEST, EVENT_RPC_RESPONSE, ScriptValue, decode_script_args, encode_script_args,
+    };
+
+    let dir = std::env::temp_dir().join(format!(
+        "americasm_srv_v2_int_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let res_root = dir.join("resources");
+    let demo_res = res_root.join("v2-int-test");
+    std::fs::create_dir_all(demo_res.join("server")).expect("mkdir demo resource");
+    std::fs::write(
+        demo_res.join("resource.toml"),
+        r#"
+[resource]
+api_version = 2
+name = "v2-int-test"
+version = "2.0.0"
+author = "IntegrationTest"
+
+[scripts]
+server = ["server/main.lua"]
+"#,
+    )
+    .expect("write resource.toml");
+    std::fs::write(
+        demo_res.join("server/main.lua"),
+        r#"
+RegisterServerCallback("v2:echo", function(src, item)
+    return {
+        ok = true,
+        who = src,
+        item = tostring(item or ""),
+        res = GetCurrentResourceName(),
+    }
+end)
+
+RegisterCommand("secret", function(src)
+    GlobalState.last_secret_caller = src
+end, true)
+"#,
+    )
+    .expect("write server/main.lua");
+
+    let db_path = dir.join("world.sqlite3");
+    let alice_identity = PlayerIdentity::generate().unwrap();
+    let alice_cta = alice_identity.id().as_str().to_owned();
+    let alice_principal = format!("identifier.{alice_cta}");
+
+    // Phase 1: Boot server #1, verify E2E __am:rpc:req -> __am:rpc:res, rate-limit, spoof rejection,
+    // restricted command ACE denial -> ACE grant via ServerCommand -> ACE allow + SQLite persistence.
+    {
+        let cfg = ServerConfig {
+            bind: "127.0.0.1:0".to_owned(),
+            max_players: 8,
+            name: "V2 Integration 1".to_owned(),
+            tick_rate_hz: 50,
+            resources_dir: res_root.clone(),
+            ensured_resources: vec!["v2-int-test".to_owned()],
+            db_path: Some(db_path.clone()),
+            enable_anticheat: false,
+            allow_loopback_admin: false,
+            ..ServerConfig::default()
+        };
+        let mut server = Server::bind(cfg).expect("bind server 1");
+        let addr = server.local_addr().to_string();
+
+        let mut alice = ClientTransport::new();
+        alice.set_identity(alice_identity.clone());
+        alice.connect(&addr, "Alice", 0x1111).unwrap();
+        let mut logs = vec![Vec::new()];
+
+        assert!(pump_until(
+            &mut server,
+            &mut [&mut alice],
+            &mut logs,
+            Duration::from_secs(3),
+            |_, cls, _| cls[0].status() == ConnectionStatus::Connected,
+        ));
+        let alice_id = alice.local_player_id().unwrap();
+
+        // 1. Live UDP/LMP2 RPC roundtrip (`__am:rpc:req` -> `__am:rpc:res`).
+        let req_bytes = encode_script_args(&[
+            ScriptValue::Int(42),
+            ScriptValue::Str("v2:echo".to_owned()),
+            ScriptValue::Str("latte".to_owned()),
+        ])
+        .expect("encode rpc req");
+        alice
+            .send_net_event_to(EventTarget::Server, EVENT_RPC_REQUEST, &req_bytes)
+            .unwrap();
+
+        assert!(
+            pump_until(
+                &mut server,
+                &mut [&mut alice],
+                &mut logs,
+                Duration::from_secs(2),
+                |_, _, evs| {
+                    evs[0].iter().any(|e| {
+                        matches!(
+                            e,
+                            ClientEvent::NetEvent { name, sender_id, .. }
+                                if name == EVENT_RPC_RESPONSE && *sender_id == PlayerId::SERVER
+                        )
+                    })
+                },
+            ),
+            "client must receive __am:rpc:res from PlayerId::SERVER"
+        );
+
+        let rpc_payload = logs[0]
+            .iter()
+            .find_map(|e| match e {
+                ClientEvent::NetEvent { name, payload, .. } if name == EVENT_RPC_RESPONSE => {
+                    Some(payload.clone())
+                }
+                _ => None,
+            })
+            .expect("rpc response payload");
+        let res_args = decode_script_args(&rpc_payload).expect("decode rpc res");
+        assert_eq!(res_args.first(), Some(&ScriptValue::Int(42)));
+        assert_eq!(res_args.get(1), Some(&ScriptValue::Bool(true)));
+        let ScriptValue::Map(map) = res_args.get(2).expect("payload map") else {
+            panic!("expected Map response, got {:?}", res_args.get(2));
+        };
+        assert_eq!(map.get("ok"), Some(&ScriptValue::Bool(true)));
+        assert_eq!(
+            map.get("who"),
+            Some(&ScriptValue::Int(i64::from(alice_id.raw())))
+        );
+        assert_eq!(
+            map.get("item"),
+            Some(&ScriptValue::Str("latte".to_owned()))
+        );
+        assert_eq!(
+            map.get("res"),
+            Some(&ScriptValue::Str("v2-int-test".to_owned()))
+        );
+
+        // 2. Spoofed `__am:rpc:res` from client must be rejected (never echoed/broadcast).
+        logs[0].clear();
+        let spoof = encode_script_args(&[
+            ScriptValue::Int(999),
+            ScriptValue::Bool(true),
+            ScriptValue::Str("spoofed".to_owned()),
+        ])
+        .unwrap();
+        alice
+            .send_net_event_to(EventTarget::Broadcast, EVENT_RPC_RESPONSE, &spoof)
+            .unwrap();
+        pump_until(
+            &mut server,
+            &mut [&mut alice],
+            &mut logs,
+            Duration::from_millis(150),
+            |_, _, _| false,
+        );
+        assert!(
+            !logs[0]
+                .iter()
+                .any(|e| matches!(e, ClientEvent::NetEvent { name, .. } if name == EVENT_RPC_RESPONSE)),
+            "spoofed client __am:rpc:res must never be relayed"
+        );
+
+        // 3. Per-player RPC token bucket (>20 req/s) returns `(req_id, false, "rate_limited")`.
+        logs[0].clear();
+        for seq in 100i64..128 {
+            let burst = encode_script_args(&[
+                ScriptValue::Int(seq),
+                ScriptValue::Str("v2:echo".to_owned()),
+                ScriptValue::Str("burst".to_owned()),
+            ])
+            .unwrap();
+            alice
+                .send_net_event_to(EventTarget::Server, EVENT_RPC_REQUEST, &burst)
+                .unwrap();
+        }
+        assert!(
+            pump_until(
+                &mut server,
+                &mut [&mut alice],
+                &mut logs,
+                Duration::from_secs(2),
+                |_, _, evs| {
+                    evs[0].iter().any(|e| {
+                        if let ClientEvent::NetEvent { name, payload, .. } = e
+                            && name == EVENT_RPC_RESPONSE
+                            && let Ok(args) = decode_script_args(payload)
+                        {
+                            return args.get(1) == Some(&ScriptValue::Bool(false))
+                                && args.get(2)
+                                    == Some(&ScriptValue::Str("rate_limited".to_owned()));
+                        }
+                        false
+                    })
+                },
+            ),
+            "exceeding 20 req/s RPC token bucket must return rate_limited"
+        );
+
+        // 4. Restricted `/secret` command denied before ACE grant, allowed after AddPrincipal + AddAce.
+        let denied_res = server.dispatch_player_command(alice_id, "secret", &[], "/secret");
+        assert!(
+            denied_res.is_err(),
+            "unprivileged player must be denied restricted /secret command, got {denied_res:?}"
+        );
+        assert_eq!(
+            server
+                .state_bags()
+                .get(BagTarget::Global, "last_secret_caller"),
+            None,
+            "unprivileged player must not modify state via /secret"
+        );
+
+        let (out1, quit1) = server.execute_command(
+            ServerCommand::parse(&format!("add_principal {alice_principal} group.vip"))
+                .unwrap()
+                .unwrap(),
+        );
+        assert!(!quit1 && out1.to_ascii_lowercase().contains("principal"));
+        let (out2, quit2) = server.execute_command(
+            ServerCommand::parse("add_ace group.vip command.secret allow")
+                .unwrap()
+                .unwrap(),
+        );
+        assert!(!quit2 && out2.to_ascii_lowercase().contains("ace"));
+
+        let allowed_res = server.dispatch_player_command(alice_id, "secret", &[], "/secret");
+        assert_eq!(
+            allowed_res,
+            Ok(true),
+            "player granted group.vip -> command.secret must execute /secret"
+        );
+        assert_eq!(
+            server
+                .state_bags()
+                .get(BagTarget::Global, "last_secret_caller"),
+            Some(&BagValue::Int(i64::from(alice_id.raw())))
+        );
+
+        alice.disconnect("restart");
+        server.shutdown();
+    }
+
+    // Phase 2: Reboot server #2 on the exact same SQLite DB and verify ACE rules persisted across restart!
+    {
+        let cfg = ServerConfig {
+            bind: "127.0.0.1:0".to_owned(),
+            max_players: 8,
+            name: "V2 Integration 2".to_owned(),
+            tick_rate_hz: 50,
+            resources_dir: res_root.clone(),
+            ensured_resources: vec!["v2-int-test".to_owned()],
+            db_path: Some(db_path.clone()),
+            enable_anticheat: false,
+            allow_loopback_admin: false,
+            ..ServerConfig::default()
+        };
+        let mut server = Server::bind(cfg).expect("bind server 2");
+        let addr = server.local_addr().to_string();
+
+        let mut alice = ClientTransport::new();
+        alice.set_identity(alice_identity);
+        alice.connect(&addr, "Alice", 0x1111).unwrap();
+        let mut logs = vec![Vec::new()];
+
+        assert!(pump_until(
+            &mut server,
+            &mut [&mut alice],
+            &mut logs,
+            Duration::from_secs(3),
+            |_, cls, _| cls[0].status() == ConnectionStatus::Connected,
+        ));
+        let alice_id = alice.local_player_id().unwrap();
+
+        let persisted_res = server.dispatch_player_command(alice_id, "secret", &[], "/secret");
+        assert_eq!(
+            persisted_res,
+            Ok(true),
+            "persisted SQLite v5 ACE rules must survive full server restart"
+        );
+        assert_eq!(
+            server
+                .state_bags()
+                .get(BagTarget::Global, "last_secret_caller"),
+            Some(&BagValue::Int(i64::from(alice_id.raw())))
+        );
+
+        alice.disconnect("done");
+        server.shutdown();
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

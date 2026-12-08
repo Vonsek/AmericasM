@@ -16,21 +16,25 @@ pub mod convert;
 pub mod sandbox;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use americasm_proto::{BagTarget, BagValue, EventTarget, NetEntityId, PlayerId, ShopZone};
 use americasm_resources::ResourceBundle;
 use americasm_scripting::{
-    ConvarStore, DbBridge, DbRow, DbValue, DeferralAction, DeferralKind, EconomyBridge, HttpBridge,
-    LocalPlayerSnapshot, MAX_BLIPS_PER_RESOURCE, MAX_DB_CELL_BYTES, MAX_DB_PARAMS, OutboundEvent,
-    ResourceMetrics, RoutingBucketOp, ScriptError, ScriptEvent, ScriptHostApi, ScriptRuntime,
-    ScriptSide, ScriptValue, validate_convar_key, validate_economy_account_name,
-    validate_resource_sql,
+    AceEngine, CapabilitiesManifest, CapabilityPolicy, ConvarStore, DEFAULT_RPC_TIMEOUT_MS,
+    DbBridge, DbRow, DbValue, DeferralAction, DeferralKind, DisposalReport, EVENT_RPC_REQUEST,
+    EVENT_RPC_RESPONSE, EconomyBridge, HttpBridge, LocalPlayerSnapshot, MAX_BLIPS_PER_RESOURCE,
+    MAX_DB_CELL_BYTES, MAX_DB_PARAMS, MAX_RPC_TIMEOUT_MS, OutboundEvent,
+    RESERVED_SYSTEM_EVENT_PREFIX, ResourceCapability, ResourceMetrics, RoutingBucketOp,
+    ScriptError, ScriptEvent, ScriptHostApi, ScriptRuntime, ScriptSide, ScriptValue,
+    validate_convar_key, validate_economy_account_name, validate_resource_sql,
 };
 use mlua::{Function, Lua, MultiValue, RegistryKey, Table, Thread, ThreadStatus, Value};
 
 use crate::convert::{
-    bag_to_lua_value, lua_to_bag_value, lua_to_script_value, parse_bag_target, script_to_lua_value,
+    bag_to_lua_value, format_bag_target, lua_to_bag_value, lua_to_script_value, parse_bag_target,
+    script_to_lua_value,
 };
 use crate::sandbox::{LuaSandboxConfig, WatchdogState, create_sandboxed_vm};
 
@@ -51,6 +55,18 @@ pub const MAX_TICK_HANDLERS_PER_VM: usize = 8;
 /// Hard cap on `AddEventHandler` / `RegisterNetEvent` handler registrations per resource VM (`SEC-04`).
 pub const MAX_EVENT_HANDLERS_PER_VM: usize = 128;
 
+/// Hard recursion guard on cross-resource and self-export call nesting depth.
+pub const MAX_EXPORT_CALL_DEPTH: usize = 8;
+
+/// Hard cap on `RegisterServerCallback` endpoints per server resource VM.
+pub const MAX_SERVER_CALLBACKS_PER_VM: usize = 64;
+
+/// Hard cap on pending client RPC requests (callback + coroutine await) per resource VM.
+pub const MAX_PENDING_RPC_PER_VM: usize = 32;
+
+/// Hard cap on `AddStateBagChangeHandler` listeners per resource VM.
+pub const MAX_STATE_BAG_WATCHERS_PER_VM: usize = 64;
+
 /// Hard cap on synchronous `DbQuery` / `DbExecute` calls per resource per execution turn (`SEC-03`).
 pub const MAX_DB_CALLS_PER_TURN: usize = 8;
 
@@ -62,6 +78,26 @@ const MAX_WAIT_MS: u64 = 86_400_000;
 
 /// Internal yield sentinel emitted by the `Wait(ms)` Lua shim.
 const WAIT_SENTINEL: &str = "__cta_wait__";
+
+/// Internal yield sentinel emitted by the `AwaitServerCallback(name, timeoutMs, ...)` Lua shim.
+const RPC_AWAIT_SENTINEL: &str = "__am_rpc_await__";
+
+/// Lua shim for `AwaitServerCallback(name, timeoutMs, ...)` capturing genuine `coroutine.yield`
+/// and the hidden native starter closure as upvalues.
+const RPC_AWAIT_SHIM_LUA: &str = r#"
+local _yield = coroutine.yield
+local _running = coroutine.running
+local _error = error
+local _start = ...
+return function(name, timeoutMs, ...)
+    local _, is_main = _running()
+    if is_main then
+        _error("AwaitServerCallback() can only be called inside CreateThread / SetTimeout", 2)
+    end
+    local req_id, eff_timeout = _start(name, timeoutMs, ...)
+    return _yield("__am_rpc_await__", req_id, eff_timeout)
+end
+"#;
 
 /// Lua shim for `Wait(ms)` capturing genuine `coroutine.yield` & `coroutine.running` as upvalues.
 const WAIT_SHIM_LUA: &str = r#"
@@ -112,6 +148,61 @@ enum BlipOp {
     },
 }
 
+enum AceOp {
+    AddAce {
+        resource: Arc<str>,
+        principal: String,
+        object: String,
+        allow: bool,
+    },
+    RemoveAce {
+        resource: Arc<str>,
+        principal: String,
+        object: String,
+    },
+    AddPrincipal {
+        resource: Arc<str>,
+        child: String,
+        parent: String,
+    },
+    RemovePrincipal {
+        resource: Arc<str>,
+        child: String,
+        parent: String,
+    },
+}
+
+enum BagWatcherOp {
+    Add { resource: Arc<str>, id: u64 },
+    Remove { resource: Arc<str>, id: u64 },
+}
+
+/// RAII guard enforcing `MAX_EXPORT_CALL_DEPTH` across nested same-VM and cross-VM export calls.
+struct ExportDepthGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl ExportDepthGuard {
+    fn enter(counter: &Arc<AtomicUsize>) -> mlua::Result<Self> {
+        let prev = counter.fetch_add(1, Ordering::AcqRel);
+        if prev >= MAX_EXPORT_CALL_DEPTH {
+            counter.fetch_sub(1, Ordering::AcqRel);
+            return Err(mlua::Error::RuntimeError(format!(
+                "maximum cross-resource export call depth ({MAX_EXPORT_CALL_DEPTH}) exceeded"
+            )));
+        }
+        Ok(Self {
+            counter: Arc::clone(counter),
+        })
+    }
+}
+
+impl Drop for ExportDepthGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 struct BridgeState {
     // Snapshot of host state refreshed before every VM entry:
     player_count: usize,
@@ -131,11 +222,17 @@ struct BridgeState {
     db_bridge: Option<Arc<dyn DbBridge>>,
     http_bridge: Option<Arc<dyn HttpBridge>>,
     economy_bridge: Option<Arc<dyn EconomyBridge>>,
+    ace_engine: Arc<Mutex<AceEngine>>,
+    capability_policy: CapabilityPolicy,
+    resource_caps: HashMap<String, (u32, CapabilitiesManifest)>,
+    next_rpc_req_id: u32,
+    next_watcher_id: u64,
     event_canceled: bool,
 
     // Outbound queues flushed back into `host: &dyn ScriptHostApi` after VM exit:
     outbound_events: Vec<OutboundEvent>,
     bag_writes: Vec<(Arc<str>, BagTarget, String, BagValue, bool)>,
+    pending_bag_changes: Vec<(BagTarget, String, BagValue, bool)>,
     convar_writes: Vec<(Arc<str>, String, String, bool)>,
     commands: Vec<(Arc<str>, String, bool)>,
     key_mappings: Vec<(Arc<str>, String, String, String, String)>,
@@ -143,6 +240,9 @@ struct BridgeState {
     hud_notices: Vec<(Arc<str>, String, bool)>,
     routing_bucket_ops: Vec<(Arc<str>, RoutingBucketOp)>,
     deferral_actions: Vec<DeferralAction>,
+    ace_ops: Vec<AceOp>,
+    server_callback_regs: Vec<(Arc<str>, String)>,
+    bag_watcher_ops: Vec<BagWatcherOp>,
     logs: Vec<(Arc<str>, String)>,
 }
 
@@ -166,9 +266,15 @@ impl Default for BridgeState {
             db_bridge: None,
             http_bridge: None,
             economy_bridge: None,
+            ace_engine: Arc::new(Mutex::new(AceEngine::new())),
+            capability_policy: CapabilityPolicy::default(),
+            resource_caps: HashMap::new(),
+            next_rpc_req_id: 1,
+            next_watcher_id: 1,
             event_canceled: false,
             outbound_events: Vec::new(),
             bag_writes: Vec::new(),
+            pending_bag_changes: Vec::new(),
             convar_writes: Vec::new(),
             commands: Vec::new(),
             key_mappings: Vec::new(),
@@ -176,14 +282,59 @@ impl Default for BridgeState {
             hud_notices: Vec::new(),
             routing_bucket_ops: Vec::new(),
             deferral_actions: Vec::new(),
+            ace_ops: Vec::new(),
+            server_callback_regs: Vec::new(),
+            bag_watcher_ops: Vec::new(),
             logs: Vec::new(),
         }
     }
 }
 
 impl BridgeState {
+    fn check_capability(&self, resource: &str, cap: ResourceCapability) -> mlua::Result<()> {
+        let Some(&(api_version, caps)) = self.resource_caps.get(resource) else {
+            return Ok(());
+        };
+        self.capability_policy
+            .check(resource, api_version, &caps, cap)
+            .map_err(|e| mlua::Error::RuntimeError(e.to_string()))
+    }
+
+    fn alloc_rpc_req_id(&mut self) -> u32 {
+        let id = self.next_rpc_req_id.max(1);
+        self.next_rpc_req_id = id.wrapping_add(1).max(1);
+        id
+    }
+
+    fn alloc_watcher_id(&mut self) -> u64 {
+        let id = self.next_watcher_id.max(1);
+        self.next_watcher_id = id.wrapping_add(1).max(1);
+        id
+    }
+
+    fn record_bag_change(&mut self, target: BagTarget, key: &str, val: BagValue, rep: bool) {
+        if key.starts_with("__cta_lp_") {
+            return;
+        }
+        if let Some(existing) = self
+            .pending_bag_changes
+            .iter_mut()
+            .find(|(t, k, _, _)| *t == target && k == key)
+        {
+            existing.2 = val;
+            existing.3 = rep;
+        } else if self.pending_bag_changes.len() < MAX_PENDING_OPS {
+            self.pending_bag_changes
+                .push((target, key.to_owned(), val, rep));
+        }
+    }
+
     fn sync_from_host(&mut self, host: &dyn ScriptHostApi) {
         self.player_count = host.player_count();
+        self.capability_policy = host.capability_policy();
+        if let Some(ace) = host.ace_engine() {
+            self.ace_engine = ace;
+        }
         self.local_player = host.local_player_snapshot();
         if let Some(local) = &self.local_player
             && local.player_id.is_valid()
@@ -219,25 +370,53 @@ impl BridgeState {
         }
         self.next_blip_id = self.next_blip_id.max(host.next_blip_id_hint().max(1));
         if let Some(snapshot) = host.synced_state_bags_snapshot() {
-            // Preserve local client synthetic telemetry keys (`__cta_lp_*`) while replacing all
-            // canonical State Bag entries so deleted keys are pruned and `replicated == false`
-            // server-private entries survive every tick.
-            for (target, map) in &mut self.bag_cache {
-                if *target == BagTarget::Global {
-                    map.retain(|k, _| k.starts_with("__cta_lp_"));
-                } else {
-                    map.clear();
+            let mut next_cache: BTreeMap<BagTarget, HashMap<String, (BagValue, bool)>> =
+                BTreeMap::new();
+            if let Some(global_map) = self.bag_cache.get(&BagTarget::Global) {
+                for (k, v) in global_map {
+                    if k.starts_with("__cta_lp_") {
+                        next_cache
+                            .entry(BagTarget::Global)
+                            .or_default()
+                            .insert(k.clone(), v.clone());
+                    }
                 }
             }
             for (target, key, val, rep) in snapshot {
                 if !matches!(val, BagValue::Null) {
-                    self.bag_cache
+                    let changed = self
+                        .bag_cache
+                        .get(&target)
+                        .and_then(|m| m.get(&key))
+                        .is_none_or(|(old_v, _)| old_v != &val);
+                    if changed {
+                        self.record_bag_change(target, &key, val.clone(), rep);
+                    }
+                    next_cache
                         .entry(target)
                         .or_default()
                         .insert(key, (val, rep));
                 }
             }
-            self.bag_cache.retain(|_, map| !map.is_empty());
+            // Detect deleted keys and notify watchers with BagValue::Null.
+            let mut removed_changes = Vec::new();
+            for (&target, old_map) in &self.bag_cache {
+                for (old_k, (_, old_rep)) in old_map {
+                    if old_k.starts_with("__cta_lp_") {
+                        continue;
+                    }
+                    let still_exists = next_cache
+                        .get(&target)
+                        .is_some_and(|m| m.contains_key(old_k));
+                    if !still_exists {
+                        removed_changes.push((target, old_k.clone(), *old_rep));
+                    }
+                }
+            }
+            self.bag_cache = next_cache;
+            for (target, k, rep) in removed_changes {
+                self.record_bag_change(target, &k, BagValue::Null, rep);
+            }
         }
         for (key, val, replicated) in host.convars_snapshot() {
             let _ = self.convars.set(&key, &val, replicated);
@@ -319,9 +498,13 @@ impl BridgeState {
                     rep,
                 ));
             }
+            if existed {
+                self.record_bag_change(target, key, BagValue::Null, rep);
+            }
             return;
         }
 
+        let mut value_changed = true;
         if let Some(map) = self.bag_cache.get_mut(&target)
             && let Some(cached) = map.get_mut(key)
         {
@@ -329,6 +512,7 @@ impl BridgeState {
                 // Value and replication flag are unchanged -> pure no-op, 0 allocs!
                 return;
             }
+            value_changed = cached.0 != val;
             cached.0 = val.clone();
             cached.1 = rep;
         } else {
@@ -336,6 +520,10 @@ impl BridgeState {
                 .entry(target)
                 .or_default()
                 .insert(key.to_owned(), (val.clone(), rep));
+        }
+
+        if value_changed {
+            self.record_bag_change(target, key, val.clone(), rep);
         }
 
         // Coalesce repeated writes to the same `(target, key)` within a single tick in place!
@@ -363,6 +551,9 @@ impl BridgeState {
             && self.hud_notices.is_empty()
             && self.routing_bucket_ops.is_empty()
             && self.deferral_actions.is_empty()
+            && self.ace_ops.is_empty()
+            && self.server_callback_regs.is_empty()
+            && self.bag_watcher_ops.is_empty()
             && self.outbound_events.is_empty()
         {
             return Ok(());
@@ -416,6 +607,52 @@ impl BridgeState {
         }
         for action in self.deferral_actions.drain(..) {
             host.push_deferral_action(action);
+        }
+        for op in self.ace_ops.drain(..) {
+            match op {
+                AceOp::AddAce {
+                    resource,
+                    principal,
+                    object,
+                    allow,
+                } => {
+                    host.add_ace(&resource, &principal, &object, allow)?;
+                }
+                AceOp::RemoveAce {
+                    resource,
+                    principal,
+                    object,
+                } => {
+                    let _ = host.remove_ace(&resource, &principal, &object)?;
+                }
+                AceOp::AddPrincipal {
+                    resource,
+                    child,
+                    parent,
+                } => {
+                    let _ = host.add_principal(&resource, &child, &parent)?;
+                }
+                AceOp::RemovePrincipal {
+                    resource,
+                    child,
+                    parent,
+                } => {
+                    let _ = host.remove_principal(&resource, &child, &parent)?;
+                }
+            }
+        }
+        for (res, cb_name) in self.server_callback_regs.drain(..) {
+            let _ = host.register_server_callback(&res, &cb_name)?;
+        }
+        for op in self.bag_watcher_ops.drain(..) {
+            match op {
+                BagWatcherOp::Add { resource, id } => {
+                    let _ = host.add_state_bag_change_handler(&resource, id)?;
+                }
+                BagWatcherOp::Remove { resource, id } => {
+                    let _ = host.remove_state_bag_change_handler(&resource, id);
+                }
+            }
         }
         for ev in self.outbound_events.drain(..) {
             match ev {
@@ -541,10 +778,7 @@ impl ResourceVm {
                 elapsed_us: elapsed,
                 budget_us: self.watchdog.hard_us(),
             }),
-            Err(e) => Err(ScriptError::Runtime {
-                resource: self.name.clone(),
-                message: e.to_string(),
-            }),
+            Err(e) => Err(map_lua_error(&self.name, e)),
         }
     }
 }
@@ -558,6 +792,7 @@ pub struct LuaScriptRuntime {
     vms: SharedVmMap,
     quarantined: Mutex<HashMap<String, ResourceMetrics>>,
     bridge: Arc<Mutex<BridgeState>>,
+    export_call_depth: Arc<AtomicUsize>,
     scratch_vms: Vec<Arc<Mutex<ResourceVm>>>,
 }
 
@@ -569,6 +804,7 @@ impl LuaScriptRuntime {
             vms: Arc::new(Mutex::new(BTreeMap::new())),
             quarantined: Mutex::new(HashMap::new()),
             bridge: Arc::new(Mutex::new(BridgeState::default())),
+            export_call_depth: Arc::new(AtomicUsize::new(0)),
             scratch_vms: Vec::new(),
         }
     }
@@ -589,8 +825,9 @@ impl LuaScriptRuntime {
     }
 
     /// Stops and quarantines a runaway resource after a watchdog abort so it can no longer
-    /// consume tick/event CPU until explicitly reloaded, while retaining its last metrics snapshot.
-    fn quarantine_resource(&self, name: &str) {
+    /// consume tick/event CPU until explicitly reloaded, while deterministically disposing
+    /// all of its host handles and ephemeral registrations in the same tick.
+    fn quarantine_resource_with_host(&self, name: &str, host: Option<&dyn ScriptHostApi>) {
         let removed = self.vms.lock().expect("vms lock").remove(name);
         let final_metrics = removed
             .map(|arc| {
@@ -607,15 +844,73 @@ impl LuaScriptRuntime {
             .lock()
             .expect("quarantined lock")
             .insert(name.to_owned(), final_metrics);
-        self.bridge
-            .lock()
-            .expect("bridge lock")
-            .blips
-            .retain(|_, owner| owner.as_ref() != name);
+        {
+            let mut br = self.bridge.lock().expect("bridge lock");
+            br.blips.retain(|_, owner| owner.as_ref() != name);
+            br.resource_caps.remove(name);
+            br.commands.retain(|(res, _, _)| res.as_ref() != name);
+            br.key_mappings
+                .retain(|(res, _, _, _, _)| res.as_ref() != name);
+            br.blip_ops.retain(|op| match op {
+                BlipOp::Add { resource, .. } | BlipOp::Remove { resource, .. } => {
+                    resource.as_ref() != name
+                }
+            });
+            br.ace_ops.retain(|op| match op {
+                AceOp::AddAce { resource, .. }
+                | AceOp::RemoveAce { resource, .. }
+                | AceOp::AddPrincipal { resource, .. }
+                | AceOp::RemovePrincipal { resource, .. } => resource.as_ref() != name,
+            });
+            br.server_callback_regs
+                .retain(|(res, _)| res.as_ref() != name);
+            br.bag_watcher_ops.retain(|op| match op {
+                BagWatcherOp::Add { resource, .. } | BagWatcherOp::Remove { resource, .. } => {
+                    resource.as_ref() != name
+                }
+            });
+            let _ = br.ace_engine.lock().expect("ace lock").revoke_resource(name);
+        }
+        if let Some(h) = host {
+            let _ = h.dispose_resource(name);
+        }
         tracing::error!(
             resource = %name,
-            "quarantined runaway Lua resource after watchdog abort"
+            "quarantined runaway Lua resource after watchdog abort and disposed all handles"
         );
+    }
+
+    /// Unloads a running resource VM and deterministically disposes all owned handles via `host`.
+    pub fn unload_resource_with_host(
+        &mut self,
+        name: &str,
+        host: &dyn ScriptHostApi,
+    ) -> Result<DisposalReport, ScriptError> {
+        let removed = self.vms.lock().expect("vms lock").remove(name);
+        if let Some(vm_arc) = removed {
+            vm_arc.lock().expect("vm lock").lua.gc_stop();
+        } else {
+            return Err(ScriptError::ResourceNotLoaded(name.to_owned()));
+        }
+        {
+            let mut br = self.bridge.lock().expect("bridge lock");
+            br.blips.retain(|_, owner| owner.as_ref() != name);
+            br.resource_caps.remove(name);
+            let _ = br.ace_engine.lock().expect("ace lock").revoke_resource(name);
+        }
+        Ok(host.dispose_resource(name))
+    }
+
+    /// Returns total pending client RPC callbacks + coroutine awaits across all loaded VMs.
+    pub fn pending_rpc_count(&self) -> usize {
+        let vms = self.vms.lock().expect("vms lock");
+        vms.values()
+            .map(|vm_arc| {
+                let vm = vm_arc.lock().expect("vm lock");
+                let reg = vm.regs.lock().expect("local reg lock");
+                reg.pending_rpc_callbacks.len() + reg.pending_rpc_threads.len()
+            })
+            .sum()
     }
 
     /// Returns true if `resource` was stopped & quarantined after tripping the CPU watchdog.
@@ -659,10 +954,22 @@ impl LuaScriptRuntime {
         br.player_positions = players;
         for (t, k, v) in bags {
             if matches!(v, BagValue::Null) {
-                if let Some(map) = br.bag_cache.get_mut(&t) {
-                    map.remove(&k);
+                let removed = br
+                    .bag_cache
+                    .get_mut(&t)
+                    .is_some_and(|map| map.remove(&k).is_some());
+                if removed {
+                    br.record_bag_change(t, &k, BagValue::Null, true);
                 }
             } else {
+                let changed = br
+                    .bag_cache
+                    .get(&t)
+                    .and_then(|map| map.get(&k))
+                    .is_none_or(|(old_v, _)| old_v != &v);
+                if changed {
+                    br.record_bag_change(t, &k, v.clone(), true);
+                }
                 br.bag_cache.entry(t).or_default().insert(k, (v, true));
             }
         }
@@ -679,6 +986,7 @@ impl LuaScriptRuntime {
         let mut br = self.bridge.lock().expect("bridge lock");
         br.player_count = players.len();
         br.player_positions = players;
+        let old_cache = br.bag_cache.clone();
         for map in br.bag_cache.values_mut() {
             map.retain(|_, (_, rep)| !*rep);
         }
@@ -688,7 +996,26 @@ impl LuaScriptRuntime {
                     map.remove(&k);
                 }
             } else {
+                let changed = old_cache
+                    .get(&t)
+                    .and_then(|m| m.get(&k))
+                    .is_none_or(|(old_v, _)| old_v != &v);
+                if changed {
+                    br.record_bag_change(t, &k, v.clone(), true);
+                }
                 br.bag_cache.entry(t).or_default().insert(k, (v, true));
+            }
+        }
+        for (target, old_map) in &old_cache {
+            for (k, (_, was_rep)) in old_map {
+                if *was_rep
+                    && !br
+                        .bag_cache
+                        .get(target)
+                        .is_some_and(|m| m.contains_key(k))
+                {
+                    br.record_bag_change(*target, k, BagValue::Null, true);
+                }
             }
         }
         br.bag_cache.retain(|_, map| !map.is_empty());
@@ -788,10 +1115,14 @@ impl LuaScriptRuntime {
             let Some((func, restricted)) = entry else {
                 continue;
             };
-            if restricted && source != PlayerId::SERVER && !is_admin {
+            let allowed = !restricted
+                || source == PlayerId::SERVER
+                || is_admin
+                || host.is_player_ace_allowed(source, &format!("command.{cmd_key}"));
+            if !allowed {
                 if first_err.is_none() {
                     first_err = Some(ScriptError::PermissionDenied(format!(
-                        "command '/{cmd_key}' in resource '{}' requires administrator privilege",
+                        "command '/{cmd_key}' in resource '{}' requires administrator or ACE 'command.{cmd_key}' privilege",
                         vm.name
                     )));
                 }
@@ -823,10 +1154,7 @@ impl LuaScriptRuntime {
                         budget_us: budget,
                     }
                 } else {
-                    ScriptError::Runtime {
-                        resource: name,
-                        message: e.to_string(),
-                    }
+                    map_lua_error(&name, e)
                 };
                 if first_err.is_none() {
                     first_err = Some(err);
@@ -835,7 +1163,7 @@ impl LuaScriptRuntime {
         }
         self.scratch_vms.clear();
         for q in to_quarantine {
-            self.quarantine_resource(&q);
+            self.quarantine_resource_with_host(&q, Some(host));
         }
         self.bridge
             .lock()
@@ -857,6 +1185,15 @@ impl LuaScriptRuntime {
         let globals = lua.globals();
         let res_arc: Arc<str> = Arc::from(resource_name);
 
+        // 0. `GetCurrentResourceName()` -> returns owning resource's canonical name.
+        {
+            let res = resource_name.to_owned();
+            globals.set(
+                "GetCurrentResourceName",
+                lua.create_function(move |_, ()| Ok(res.clone()))?,
+            )?;
+        }
+
         // 1. `print(...)` -> host.log(resource, line)
         {
             let res = Arc::clone(&res_arc);
@@ -874,12 +1211,17 @@ impl LuaScriptRuntime {
             )?;
         }
 
-        // 2. `RegisterNetEvent(name, [handler])`
+        // 2. `RegisterNetEvent(name, [handler])` (rejects reserved `__am:*` system events!)
         {
             let regs = local_handlers.clone();
             globals.set(
                 "RegisterNetEvent",
                 lua.create_function(move |lua, (name, handler): (String, Option<Function>)| {
+                    if is_reserved_system_event(&name) {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "cannot register NetEvent '{name}' on reserved system prefix '{RESERVED_SYSTEM_EVENT_PREFIX}'"
+                        )));
+                    }
                     let mut r = regs.lock().expect("local reg lock");
                     r.net_events.insert(name.clone());
                     if let Some(f) = handler {
@@ -897,12 +1239,17 @@ impl LuaScriptRuntime {
             )?;
         }
 
-        // 3. `AddEventHandler(name, handler)`
+        // 3. `AddEventHandler(name, handler)` (rejects reserved `__am:*` system events!)
         {
             let regs = local_handlers.clone();
             globals.set(
                 "AddEventHandler",
                 lua.create_function(move |lua, (name, handler): (String, Function)| {
+                    if is_reserved_system_event(&name) {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "cannot register event handler '{name}' on reserved system prefix '{RESERVED_SYSTEM_EVENT_PREFIX}'"
+                        )));
+                    }
                     let mut r = regs.lock().expect("local reg lock");
                     if r.total_event_handlers >= MAX_EVENT_HANDLERS_PER_VM {
                         return Err(mlua::Error::RuntimeError(format!(
@@ -941,13 +1288,18 @@ impl LuaScriptRuntime {
             )?;
         }
 
-        // 5. `TriggerServerEvent(name, ...)`
+        // 5. `TriggerServerEvent(name, ...)` (rejects direct Lua spoofing of `__am:*`)
         {
             let res = resource_name.to_owned();
             let bridge = self.bridge.clone();
             globals.set(
                 "TriggerServerEvent",
                 lua.create_function(move |_, (name, args): (String, MultiValue)| {
+                    if is_reserved_system_event(&name) {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "cannot TriggerServerEvent on reserved system prefix '{RESERVED_SYSTEM_EVENT_PREFIX}'"
+                        )));
+                    }
                     let mut svs = Vec::with_capacity(args.len());
                     for a in args {
                         svs.push(lua_to_script_value(a, 0)?);
@@ -965,7 +1317,7 @@ impl LuaScriptRuntime {
             )?;
         }
 
-        // 6. `TriggerClientEvent(name, target, ...)`
+        // 6. `TriggerClientEvent(name, target, ...)` (rejects direct Lua spoofing of `__am:*`)
         {
             let res = resource_name.to_owned();
             let bridge = self.bridge.clone();
@@ -973,6 +1325,11 @@ impl LuaScriptRuntime {
                 "TriggerClientEvent",
                 lua.create_function(
                     move |_, (name, target_id, args): (String, i64, MultiValue)| {
+                        if is_reserved_system_event(&name) {
+                            return Err(mlua::Error::RuntimeError(format!(
+                                "cannot TriggerClientEvent on reserved system prefix '{RESERVED_SYSTEM_EVENT_PREFIX}'"
+                            )));
+                        }
                         let target = if target_id < 0 {
                             EventTarget::Broadcast
                         } else {
@@ -1294,6 +1651,82 @@ impl LuaScriptRuntime {
             globals.set("GlobalState", gs)?;
         }
 
+        // 10b. Reactive State Bag watchers (`AddStateBagChangeHandler`, `RemoveStateBagChangeHandler`).
+        {
+            let res = Arc::clone(&res_arc);
+            let bridge = self.bridge.clone();
+            let regs = local_handlers.clone();
+            globals.set(
+                "AddStateBagChangeHandler",
+                lua.create_function(
+                    move |lua,
+                          (key_filter, bag_filter, handler): (
+                        Option<String>,
+                        Option<String>,
+                        Function,
+                    )| {
+                        let mut r = regs.lock().expect("local reg lock");
+                        if r.bag_watchers.len() >= MAX_STATE_BAG_WATCHERS_PER_VM {
+                            return Err(mlua::Error::RuntimeError(format!(
+                                "maximum state bag change handlers per resource ({MAX_STATE_BAG_WATCHERS_PER_VM}) exceeded"
+                            )));
+                        }
+                        let id = {
+                            let mut br = bridge.lock().expect("bridge lock");
+                            let id = br.alloc_watcher_id();
+                            if br.bag_watcher_ops.len() < MAX_PENDING_OPS {
+                                br.bag_watcher_ops.push(BagWatcherOp::Add {
+                                    resource: Arc::clone(&res),
+                                    id,
+                                });
+                            }
+                            id
+                        };
+                        let key = lua.create_registry_value(handler)?;
+                        r.bag_watchers.push(StateBagWatcher {
+                            id,
+                            key_filter: key_filter.filter(|s| !s.is_empty()),
+                            bag_filter: bag_filter.filter(|s| !s.is_empty()),
+                            key,
+                        });
+                        Ok(i64::try_from(id).unwrap_or(i64::MAX))
+                    },
+                )?,
+            )?;
+        }
+        {
+            let res = Arc::clone(&res_arc);
+            let bridge = self.bridge.clone();
+            let regs = local_handlers.clone();
+            globals.set(
+                "RemoveStateBagChangeHandler",
+                lua.create_function(move |lua, raw_id: i64| {
+                    let Ok(id) = u64::try_from(raw_id) else {
+                        return Ok(false);
+                    };
+                    let removed_key = {
+                        let mut r = regs.lock().expect("local reg lock");
+                        r.bag_watchers
+                            .iter()
+                            .position(|w| w.id == id)
+                            .map(|idx| r.bag_watchers.swap_remove(idx).key)
+                    };
+                    let Some(reg_key) = removed_key else {
+                        return Ok(false);
+                    };
+                    let _ = lua.remove_registry_value(reg_key);
+                    let mut br = bridge.lock().expect("bridge lock");
+                    if br.bag_watcher_ops.len() < MAX_PENDING_OPS {
+                        br.bag_watcher_ops.push(BagWatcherOp::Remove {
+                            resource: Arc::clone(&res),
+                            id,
+                        });
+                    }
+                    Ok(true)
+                })?,
+            )?;
+        }
+
         // 11. `GetPlayersCount()`, `GetPlayerCoords([id])`, `GetPlayerHeading([id])`,
         //     `GetPlayerHealth([id])`, `IsPlayerInVehicle([id])`, `GetShopZones()`,
         //     `GetCurrentShopZone()`, `AddBlipForCoord(...)`, `RemoveBlip(id)`,
@@ -1573,6 +2006,7 @@ impl LuaScriptRuntime {
                             return Ok(());
                         }
                         let mut br = bridge.lock().expect("bridge lock");
+                        br.check_capability(&res, ResourceCapability::RoutingBuckets)?;
                         br.player_buckets.insert(player_id, bucket);
                         if br.routing_bucket_ops.len() < MAX_PENDING_OPS {
                             br.routing_bucket_ops.push((
@@ -1601,6 +2035,7 @@ impl LuaScriptRuntime {
                             return Ok(());
                         }
                         let mut br = bridge.lock().expect("bridge lock");
+                        br.check_capability(&res, ResourceCapability::RoutingBuckets)?;
                         if br.routing_bucket_ops.len() < MAX_PENDING_OPS {
                             br.routing_bucket_ops
                                 .push((Arc::clone(&res), RoutingBucketOp::Entity(net_id, bucket)));
@@ -1640,6 +2075,10 @@ impl LuaScriptRuntime {
                     lua.create_function(move |lua, (sql, params): (String, Option<Table>)| {
                         wd.check_budget()?;
                         {
+                            let br = bridge.lock().expect("bridge lock");
+                            br.check_capability(&res, ResourceCapability::Db)?;
+                        }
+                        {
                             let mut r = regs.lock().expect("local reg lock");
                             if r.db_calls_remaining == 0 {
                                 return Err(mlua::Error::RuntimeError(format!(
@@ -1678,6 +2117,10 @@ impl LuaScriptRuntime {
                     "DbExecute",
                     lua.create_function(move |_, (sql, params): (String, Option<Table>)| {
                         wd.check_budget()?;
+                        {
+                            let br = bridge.lock().expect("bridge lock");
+                            br.check_capability(&res, ResourceCapability::Db)?;
+                        }
                         {
                             let mut r = regs.lock().expect("local reg lock");
                             if r.db_calls_remaining == 0 {
@@ -1721,7 +2164,11 @@ impl LuaScriptRuntime {
                             Option<String>,
                             Option<Table>,
                         )| {
-                            let http = bridge.lock().expect("bridge lock").http_bridge.clone();
+                            let http = {
+                                let br = bridge.lock().expect("bridge lock");
+                                br.check_capability(&res, ResourceCapability::Http)?;
+                                br.http_bridge.clone()
+                            };
                             let Some(http) = http else {
                                 return Ok((
                                     false,
@@ -2004,6 +2451,302 @@ impl LuaScriptRuntime {
                     )?,
                 )?;
             }
+            // Server-only V2.0 Native ACE bindings (`IsPlayerAceAllowed`, `AddAce`, `RemoveAce`,
+            // `AddPrincipal`, `RemovePrincipal`) and `RegisterServerCallback`.
+            {
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "IsPlayerAceAllowed",
+                    lua.create_function(move |_, (raw_src, object): (Value, String)| {
+                        let pid = match raw_src {
+                            Value::Integer(0) => PlayerId::SERVER,
+                            Value::Number(0.0) => PlayerId::SERVER,
+                            other => match parse_lua_player_id(other) {
+                                Ok(p) => p,
+                                Err(_) => return Ok(false),
+                            },
+                        };
+                        if pid == PlayerId::SERVER {
+                            return Ok(true);
+                        }
+                        let (cta_id, ace_arc) = {
+                            let br = bridge.lock().expect("bridge lock");
+                            (
+                                br.player_identifiers.get(&pid).cloned(),
+                                br.ace_engine.clone(),
+                            )
+                        };
+                        let Some(id) = cta_id else {
+                            return Ok(false);
+                        };
+                        Ok(ace_arc
+                            .lock()
+                            .expect("ace lock")
+                            .is_identity_allowed(&id, &object))
+                    })?,
+                )?;
+            }
+            {
+                let res = Arc::clone(&res_arc);
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "AddAce",
+                    lua.create_function(
+                        move |_, (principal, object, allow): (String, String, bool)| {
+                            let mut br = bridge.lock().expect("bridge lock");
+                            br.check_capability(&res, ResourceCapability::AceMutate)?;
+                            br.ace_engine
+                                .lock()
+                                .expect("ace lock")
+                                .add_ace(&principal, &object, allow, Some(&res))
+                                .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                            if br.ace_ops.len() < MAX_PENDING_OPS {
+                                br.ace_ops.push(AceOp::AddAce {
+                                    resource: Arc::clone(&res),
+                                    principal,
+                                    object,
+                                    allow,
+                                });
+                            }
+                            Ok(true)
+                        },
+                    )?,
+                )?;
+            }
+            {
+                let res = Arc::clone(&res_arc);
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "RemoveAce",
+                    lua.create_function(move |_, (principal, object): (String, String)| {
+                        let mut br = bridge.lock().expect("bridge lock");
+                        br.check_capability(&res, ResourceCapability::AceMutate)?;
+                        let removed = br
+                            .ace_engine
+                            .lock()
+                            .expect("ace lock")
+                            .remove_ace(&principal, &object, Some(&res));
+                        if br.ace_ops.len() < MAX_PENDING_OPS {
+                            br.ace_ops.push(AceOp::RemoveAce {
+                                resource: Arc::clone(&res),
+                                principal,
+                                object,
+                            });
+                        }
+                        Ok(removed)
+                    })?,
+                )?;
+            }
+            {
+                let res = Arc::clone(&res_arc);
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "AddPrincipal",
+                    lua.create_function(move |_, (child, parent): (String, String)| {
+                        let mut br = bridge.lock().expect("bridge lock");
+                        br.check_capability(&res, ResourceCapability::AceMutate)?;
+                        let added = br
+                            .ace_engine
+                            .lock()
+                            .expect("ace lock")
+                            .add_principal(&child, &parent, Some(&res))
+                            .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                        if br.ace_ops.len() < MAX_PENDING_OPS {
+                            br.ace_ops.push(AceOp::AddPrincipal {
+                                resource: Arc::clone(&res),
+                                child,
+                                parent,
+                            });
+                        }
+                        Ok(added)
+                    })?,
+                )?;
+            }
+            {
+                let res = Arc::clone(&res_arc);
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "RemovePrincipal",
+                    lua.create_function(move |_, (child, parent): (String, String)| {
+                        let mut br = bridge.lock().expect("bridge lock");
+                        br.check_capability(&res, ResourceCapability::AceMutate)?;
+                        let removed = br
+                            .ace_engine
+                            .lock()
+                            .expect("ace lock")
+                            .remove_principal(&child, &parent, Some(&res));
+                        if br.ace_ops.len() < MAX_PENDING_OPS {
+                            br.ace_ops.push(AceOp::RemovePrincipal {
+                                resource: Arc::clone(&res),
+                                child,
+                                parent,
+                            });
+                        }
+                        Ok(removed)
+                    })?,
+                )?;
+            }
+            {
+                let res = Arc::clone(&res_arc);
+                let bridge = self.bridge.clone();
+                let regs = local_handlers.clone();
+                globals.set(
+                    "RegisterServerCallback",
+                    lua.create_function(move |lua, (name, handler): (String, Function)| {
+                        let trimmed = name.trim();
+                        if trimmed.is_empty()
+                            || trimmed.len() > 64
+                            || trimmed.chars().any(char::is_control)
+                        {
+                            return Err(mlua::Error::RuntimeError(format!(
+                                "invalid server callback name '{name}'"
+                            )));
+                        }
+                        let mut r = regs.lock().expect("local reg lock");
+                        if !r.server_callbacks.contains_key(trimmed)
+                            && r.server_callbacks.len() >= MAX_SERVER_CALLBACKS_PER_VM
+                        {
+                            return Err(mlua::Error::RuntimeError(format!(
+                                "maximum server callbacks per resource ({MAX_SERVER_CALLBACKS_PER_VM}) exceeded"
+                            )));
+                        }
+                        let key = lua.create_registry_value(handler)?;
+                        if let Some(old_key) = r.server_callbacks.insert(trimmed.to_owned(), key) {
+                            let _ = lua.remove_registry_value(old_key);
+                        }
+                        let mut br = bridge.lock().expect("bridge lock");
+                        if br.server_callback_regs.len() < MAX_PENDING_OPS {
+                            br.server_callback_regs
+                                .push((Arc::clone(&res), trimmed.to_owned()));
+                        }
+                        Ok(true)
+                    })?,
+                )?;
+            }
+        } else {
+            // Client-only V2.0 Native Async RPC (`TriggerServerCallback`, `AwaitServerCallback`).
+            {
+                let res = resource_name.to_owned();
+                let bridge = self.bridge.clone();
+                let regs = local_handlers.clone();
+                globals.set(
+                    "TriggerServerCallback",
+                    lua.create_function(
+                        move |lua, (name, cb, args): (String, Function, MultiValue)| {
+                            let trimmed = name.trim();
+                            if trimmed.is_empty()
+                                || trimmed.len() > 64
+                                || trimmed.chars().any(char::is_control)
+                            {
+                                return Err(mlua::Error::RuntimeError(format!(
+                                    "invalid server callback name '{name}'"
+                                )));
+                            }
+                            let mut sv_args = Vec::with_capacity(args.len());
+                            for a in args {
+                                sv_args.push(lua_to_script_value(a, 0)?);
+                            }
+                            let mut r = regs.lock().expect("local reg lock");
+                            if r.pending_rpc_callbacks.len() + r.pending_rpc_threads.len()
+                                >= MAX_PENDING_RPC_PER_VM
+                            {
+                                return Err(mlua::Error::RuntimeError(format!(
+                                    "maximum pending server callbacks per resource ({MAX_PENDING_RPC_PER_VM}) exceeded"
+                                )));
+                            }
+                            let req_id = {
+                                let mut br = bridge.lock().expect("bridge lock");
+                                let id = br.alloc_rpc_req_id();
+                                if br.outbound_events.len() < MAX_PENDING_OPS {
+                                    br.outbound_events.push(OutboundEvent::Server {
+                                        resource: res.clone(),
+                                        name: EVENT_RPC_REQUEST.to_owned(),
+                                        args: vec![
+                                            ScriptValue::Int(i64::from(id)),
+                                            ScriptValue::Str(trimmed.to_owned()),
+                                            ScriptValue::Array(sv_args),
+                                        ],
+                                    });
+                                }
+                                id
+                            };
+                            let key = lua.create_registry_value(cb)?;
+                            let expires_at_ms = r.now_ms.saturating_add(DEFAULT_RPC_TIMEOUT_MS);
+                            r.pending_rpc_callbacks.insert(
+                                req_id,
+                                PendingRpcCallback {
+                                    key,
+                                    expires_at_ms,
+                                },
+                            );
+                            Ok(i64::from(req_id))
+                        },
+                    )?,
+                )?;
+            }
+            {
+                let res = resource_name.to_owned();
+                let bridge = self.bridge.clone();
+                let regs = local_handlers.clone();
+                let starter = lua.create_function(
+                    move |_, (name, raw_timeout, args): (String, Option<Value>, MultiValue)| {
+                        let trimmed = name.trim();
+                        if trimmed.is_empty()
+                            || trimmed.len() > 64
+                            || trimmed.chars().any(char::is_control)
+                        {
+                            return Err(mlua::Error::RuntimeError(format!(
+                                "invalid server callback name '{name}'"
+                            )));
+                        }
+                        let timeout_ms = match raw_timeout {
+                            None | Some(Value::Nil) => DEFAULT_RPC_TIMEOUT_MS,
+                            Some(v) => {
+                                let parsed = parse_lua_delay_ms(v)?;
+                                if parsed == 0 {
+                                    DEFAULT_RPC_TIMEOUT_MS
+                                } else {
+                                    parsed.min(MAX_RPC_TIMEOUT_MS)
+                                }
+                            }
+                        };
+                        let mut sv_args = Vec::with_capacity(args.len());
+                        for a in args {
+                            sv_args.push(lua_to_script_value(a, 0)?);
+                        }
+                        {
+                            let r = regs.lock().expect("local reg lock");
+                            if r.pending_rpc_callbacks.len() + r.pending_rpc_threads.len()
+                                >= MAX_PENDING_RPC_PER_VM
+                            {
+                                return Err(mlua::Error::RuntimeError(format!(
+                                    "maximum pending server callbacks per resource ({MAX_PENDING_RPC_PER_VM}) exceeded"
+                                )));
+                            }
+                        }
+                        let mut br = bridge.lock().expect("bridge lock");
+                        let req_id = br.alloc_rpc_req_id();
+                        if br.outbound_events.len() < MAX_PENDING_OPS {
+                            br.outbound_events.push(OutboundEvent::Server {
+                                resource: res.clone(),
+                                name: EVENT_RPC_REQUEST.to_owned(),
+                                args: vec![
+                                    ScriptValue::Int(i64::from(req_id)),
+                                    ScriptValue::Str(trimmed.to_owned()),
+                                    ScriptValue::Array(sv_args),
+                                ],
+                            });
+                        }
+                        Ok((i64::from(req_id), i64::try_from(timeout_ms).unwrap_or(10_000)))
+                    },
+                )?;
+                let await_fn: Function = lua
+                    .load(RPC_AWAIT_SHIM_LUA)
+                    .set_name("=@am_rpc_await_shim")
+                    .set_mode(mlua::ChunkMode::Text)
+                    .call(starter)?;
+                globals.set("AwaitServerCallback", await_fn)?;
+            }
         }
 
         // 11c. Cancellable event hooks (`CancelEvent`, `WasEventCanceled`).
@@ -2036,6 +2779,7 @@ impl LuaScriptRuntime {
             let regs_for_call = local_handlers.clone();
             let regs_for_self_export = local_handlers;
             let caller_wd = Arc::clone(watchdog);
+            let export_depth = Arc::clone(&self.export_call_depth);
 
             let exports_tbl = lua.create_table()?;
             let exports_mt = lua.create_table()?;
@@ -2066,6 +2810,7 @@ impl LuaScriptRuntime {
                     let vms_inner = vms_ref.clone();
                     let self_regs_inner = regs_for_self_export.clone();
                     let wd_outer = Arc::clone(&caller_wd);
+                    let depth_outer = Arc::clone(&export_depth);
                     proxy_mt.set(
                         "__index",
                         lua.create_function(move |lua, (proxy_tbl, export_name): (Table, String)| {
@@ -2074,9 +2819,11 @@ impl LuaScriptRuntime {
                             let vms = vms_inner.clone();
                             let self_regs = self_regs_inner.clone();
                             let wd_call = Arc::clone(&wd_outer);
+                            let depth_call = Arc::clone(&depth_outer);
                             let proxy_ptr = proxy_tbl.to_pointer() as usize;
                             lua.create_function(move |lua, args: MultiValue| {
                                 wd_call.check_budget()?;
+                                let _depth_guard = ExportDepthGuard::enter(&depth_call)?;
                                 let mut iter = args.into_iter().peekable();
                                 // Support colon syntax `exports["res"]:fn(a, b)` by dropping leading `self` proxy!
                                 if let Some(Value::Table(t)) = iter.peek()
@@ -2151,6 +2898,23 @@ struct ScheduledThread {
     seq: u64,
 }
 
+struct PendingRpcCallback {
+    key: RegistryKey,
+    expires_at_ms: u64,
+}
+
+struct PendingRpcThread {
+    key: RegistryKey,
+    expires_at_ms: u64,
+}
+
+struct StateBagWatcher {
+    id: u64,
+    key_filter: Option<String>,
+    bag_filter: Option<String>,
+    key: RegistryKey,
+}
+
 #[derive(Default)]
 struct LocalReg {
     net_events: HashSet<String>,
@@ -2158,6 +2922,10 @@ struct LocalReg {
     total_event_handlers: usize,
     command_handlers: HashMap<String, (RegistryKey, bool)>,
     exports: HashMap<String, RegistryKey>,
+    server_callbacks: HashMap<String, RegistryKey>,
+    pending_rpc_callbacks: HashMap<u32, PendingRpcCallback>,
+    pending_rpc_threads: HashMap<u32, PendingRpcThread>,
+    bag_watchers: Vec<StateBagWatcher>,
     tick_handlers: Vec<RegistryKey>,
     threads: Vec<ScheduledThread>,
     now_ms: u64,
@@ -2169,7 +2937,10 @@ struct LocalReg {
 impl LocalReg {
     #[inline]
     fn active_thread_count(&self) -> usize {
-        self.threads.len().saturating_add(self.in_flight_threads)
+        self.threads
+            .len()
+            .saturating_add(self.in_flight_threads)
+            .saturating_add(self.pending_rpc_threads.len())
     }
 
     #[inline]
@@ -2181,6 +2952,373 @@ impl LocalReg {
 }
 
 impl LuaScriptRuntime {
+    /// Invokes a server-side callback registered via `RegisterServerCallback(name, handler)`
+    /// under the owning VM's CPU watchdog and returns `(ok, ScriptValue)`.
+    pub fn dispatch_server_callback(
+        &mut self,
+        sender: PlayerId,
+        _req_id: u32,
+        name: &str,
+        args: Vec<ScriptValue>,
+        host: &dyn ScriptHostApi,
+    ) -> Result<(bool, ScriptValue), ScriptError> {
+        self.bridge
+            .lock()
+            .expect("bridge lock")
+            .sync_from_host(host);
+        self.collect_vms_into_scratch();
+
+        let mut target_vm: Option<Arc<Mutex<ResourceVm>>> = None;
+        for idx in 0..self.scratch_vms.len() {
+            let vm_arc = self.scratch_vms[idx].clone();
+            let has_cb = {
+                let vm = vm_arc.lock().expect("vm lock");
+                let reg = vm.regs.lock().expect("local reg lock");
+                reg.server_callbacks.contains_key(name)
+            };
+            if has_cb {
+                target_vm = Some(vm_arc);
+                break;
+            }
+        }
+        self.scratch_vms.clear();
+
+        let Some(vm_arc) = target_vm else {
+            return Ok((
+                false,
+                ScriptValue::Str(format!("unknown server callback '{name}'")),
+            ));
+        };
+
+        let mut to_quarantine: Option<String> = None;
+        let outcome: (bool, ScriptValue) = {
+            let mut vm = vm_arc.lock().expect("vm lock");
+            let func_opt: Option<Function> = {
+                let mut reg = vm.regs.lock().expect("local reg lock");
+                reg.db_calls_remaining = MAX_DB_CALLS_PER_TURN;
+                reg.server_callbacks
+                    .get(name)
+                    .and_then(|k| vm.lua.registry_value::<Function>(k).ok())
+            };
+            let Some(func) = func_opt else {
+                return Ok((
+                    false,
+                    ScriptValue::Str(format!("unknown server callback '{name}'")),
+                ));
+            };
+            let src_int = i64::from(sender.0);
+            if vm.last_source != Some(src_int) {
+                let _ = vm.lua.globals().set("source", src_int);
+                vm.last_source = Some(src_int);
+            }
+            let mut mv = MultiValue::new();
+            mv.push_back(Value::Integer(src_int));
+            for a in &args {
+                match script_to_lua_value(&vm.lua, a) {
+                    Ok(lv) => mv.push_back(lv),
+                    Err(e) => return Ok((false, ScriptValue::Str(e.to_string()))),
+                }
+            }
+            let res = {
+                let _guard = vm.watchdog.arm(None);
+                func.call::<Value>(mv)
+            };
+            let elapsed = vm.watchdog.last_elapsed_us();
+            let warned = vm.watchdog.warned();
+            let tripped = vm.watchdog.tripped();
+            vm.record_sample(elapsed, warned, tripped);
+            match res {
+                Ok(v) => match lua_to_script_value(v, 0) {
+                    Ok(sv) => (true, sv),
+                    Err(e) => (false, ScriptValue::Str(e.to_string())),
+                },
+                Err(_) if tripped => {
+                    to_quarantine = Some(vm.name.clone());
+                    (false, ScriptValue::Str("server callback watchdog timeout".to_owned()))
+                }
+                Err(e) => (false, ScriptValue::Str(e.to_string())),
+            }
+        };
+
+        if let Some(q) = to_quarantine {
+            self.quarantine_resource_with_host(&q, Some(host));
+        }
+        self.bridge
+            .lock()
+            .expect("bridge lock")
+            .flush_to_host(host)?;
+        Ok(outcome)
+    }
+
+    /// Delivers a server `__am:rpc:res` reply `(req_id, ok, payload)` to the waiting client
+    /// callback (`TriggerServerCallback`) or suspended coroutine (`AwaitServerCallback`).
+    pub fn dispatch_server_callback_response(
+        &mut self,
+        req_id: u32,
+        ok: bool,
+        payload: ScriptValue,
+        host: &dyn ScriptHostApi,
+    ) -> Result<bool, ScriptError> {
+        self.bridge
+            .lock()
+            .expect("bridge lock")
+            .sync_from_host(host);
+        self.collect_vms_into_scratch();
+
+        let mut handled = false;
+        let mut first_err: Option<ScriptError> = None;
+        let mut to_quarantine: Vec<String> = Vec::new();
+
+        for idx in 0..self.scratch_vms.len() {
+            let vm_arc = self.scratch_vms[idx].clone();
+            let mut vm = vm_arc.lock().expect("vm lock");
+
+            // 1. Check callback-style waiters (`TriggerServerCallback`).
+            let cb_entry = {
+                let mut reg = vm.regs.lock().expect("local reg lock");
+                reg.pending_rpc_callbacks.remove(&req_id)
+            };
+            if let Some(pending) = cb_entry {
+                handled = true;
+                let func_res = vm.lua.registry_value::<Function>(&pending.key);
+                let _ = vm.lua.remove_registry_value(pending.key);
+                if let Ok(func) = func_res {
+                    let lv = script_to_lua_value(&vm.lua, &payload).unwrap_or(Value::Nil);
+                    let res = {
+                        let _guard = vm.watchdog.arm(None);
+                        func.call::<()>((ok, lv))
+                    };
+                    let elapsed = vm.watchdog.last_elapsed_us();
+                    let warned = vm.watchdog.warned();
+                    let tripped = vm.watchdog.tripped();
+                    vm.record_sample(elapsed, warned, tripped);
+                    if let Err(e) = res {
+                        let err = if tripped {
+                            to_quarantine.push(vm.name.clone());
+                            ScriptError::WatchdogTimeout {
+                                resource: vm.name.clone(),
+                                elapsed_us: elapsed,
+                                budget_us: vm.watchdog.hard_us(),
+                            }
+                        } else {
+                            map_lua_error(&vm.name, e)
+                        };
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                }
+                break;
+            }
+
+            // 2. Check coroutine-await waiters (`AwaitServerCallback`).
+            let thread_entry = {
+                let mut reg = vm.regs.lock().expect("local reg lock");
+                reg.pending_rpc_threads.remove(&req_id)
+            };
+            if let Some(pending) = thread_entry {
+                handled = true;
+                if let Ok(thread) = vm.lua.registry_value::<Thread>(&pending.key) {
+                    let lv = script_to_lua_value(&vm.lua, &payload).unwrap_or(Value::Nil);
+                    let resume_res = {
+                        let _guard = vm.watchdog.arm(None);
+                        thread.resume::<MultiValue>((ok, lv))
+                    };
+                    let elapsed = vm.watchdog.last_elapsed_us();
+                    let warned = vm.watchdog.warned();
+                    let tripped = vm.watchdog.tripped();
+                    vm.record_sample(elapsed, warned, tripped);
+                    if tripped {
+                        let _ = vm.lua.remove_registry_value(pending.key);
+                        to_quarantine.push(vm.name.clone());
+                        if first_err.is_none() {
+                            first_err = Some(ScriptError::WatchdogTimeout {
+                                resource: vm.name.clone(),
+                                elapsed_us: elapsed,
+                                budget_us: vm.watchdog.hard_us(),
+                            });
+                        }
+                    } else {
+                        match resume_res {
+                            Ok(yielded) => {
+                                if thread.status() == ThreadStatus::Resumable {
+                                    let mut reg = vm.regs.lock().expect("local reg lock");
+                                    let now_ms = reg.now_ms;
+                                    if let Some((next_req, timeout_ms)) =
+                                        extract_rpc_await(&yielded)
+                                    {
+                                        reg.pending_rpc_threads.insert(
+                                            next_req,
+                                            PendingRpcThread {
+                                                key: pending.key,
+                                                expires_at_ms: now_ms.saturating_add(timeout_ms),
+                                            },
+                                        );
+                                    } else {
+                                        let delay_ms = extract_wait_delay_ms(&yielded);
+                                        let seq = reg.alloc_seq();
+                                        reg.threads.push(ScheduledThread {
+                                            key: pending.key,
+                                            wake_at_ms: now_ms.saturating_add(delay_ms),
+                                            seq,
+                                        });
+                                    }
+                                } else {
+                                    let _ = vm.lua.remove_registry_value(pending.key);
+                                }
+                            }
+                            Err(e) => {
+                                let _ = vm.lua.remove_registry_value(pending.key);
+                                if first_err.is_none() {
+                                    first_err = Some(map_lua_error(&vm.name, e));
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let _ = vm.lua.remove_registry_value(pending.key);
+                }
+                break;
+            }
+        }
+
+        self.scratch_vms.clear();
+        for q in to_quarantine {
+            self.quarantine_resource_with_host(&q, Some(host));
+        }
+        self.bridge
+            .lock()
+            .expect("bridge lock")
+            .flush_to_host(host)?;
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(handled)
+    }
+
+    /// Immediately fails all pending client RPC waiters across loaded VMs with `(false, reason)`
+    /// (e.g. `"resource_restarted"` on hot-reload or disconnect), leaving zero leaked waiters.
+    pub fn fail_pending_callbacks(
+        &mut self,
+        reason: &str,
+        host: &dyn ScriptHostApi,
+    ) -> Result<usize, ScriptError> {
+        let pending_ids: Vec<u32> = {
+            let vms = self.vms.lock().expect("vms lock");
+            let mut ids = Vec::new();
+            for vm_arc in vms.values() {
+                let vm = vm_arc.lock().expect("vm lock");
+                let reg = vm.regs.lock().expect("local reg lock");
+                ids.extend(reg.pending_rpc_callbacks.keys().copied());
+                ids.extend(reg.pending_rpc_threads.keys().copied());
+            }
+            ids
+        };
+        let mut count = 0usize;
+        for id in pending_ids {
+            if self.dispatch_server_callback_response(
+                id,
+                false,
+                ScriptValue::Str(reason.to_owned()),
+                host,
+            )? {
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
+    /// Fires all registered `AddStateBagChangeHandler` listeners for any State Bag changes
+    /// observed since the last dispatch.
+    pub fn dispatch_state_bag_changes(
+        &mut self,
+        host: &dyn ScriptHostApi,
+    ) -> Result<(), ScriptError> {
+        let changes = {
+            let mut br = self.bridge.lock().expect("bridge lock");
+            std::mem::take(&mut br.pending_bag_changes)
+        };
+        if changes.is_empty() {
+            return Ok(());
+        }
+        self.collect_vms_into_scratch();
+        let mut first_err: Option<ScriptError> = None;
+        let mut to_quarantine: Vec<String> = Vec::new();
+
+        for idx in 0..self.scratch_vms.len() {
+            let vm_arc = self.scratch_vms[idx].clone();
+            let mut vm = vm_arc.lock().expect("vm lock");
+
+            let matching_calls: Vec<(Function, String, String, BagValue, bool)> = {
+                let reg = vm.regs.lock().expect("local reg lock");
+                if reg.bag_watchers.is_empty() {
+                    Vec::new()
+                } else {
+                    let mut out = Vec::new();
+                    for (target, key, val, rep) in &changes {
+                        let bag_name = format_bag_target(*target);
+                        for w in &reg.bag_watchers {
+                            let key_ok = w
+                                .key_filter
+                                .as_deref()
+                                .is_none_or(|f| f == key.as_str());
+                            let bag_ok = bag_filter_matches(w.bag_filter.as_deref(), &bag_name);
+                            if key_ok
+                                && bag_ok
+                                && let Ok(func) = vm.lua.registry_value::<Function>(&w.key)
+                            {
+                                out.push((func, bag_name.clone(), key.clone(), val.clone(), *rep));
+                            }
+                        }
+                    }
+                    out
+                }
+            };
+
+            for (func, bag_name, key, val, rep) in matching_calls {
+                let lv = bag_to_lua_value(&vm.lua, &val).unwrap_or(Value::Nil);
+                let res = {
+                    let _guard = vm.watchdog.arm(None);
+                    func.call::<()>((bag_name, key, lv, 0i64, rep))
+                };
+                let elapsed = vm.watchdog.last_elapsed_us();
+                let warned = vm.watchdog.warned();
+                let tripped = vm.watchdog.tripped();
+                vm.record_sample(elapsed, warned, tripped);
+                if let Err(e) = res {
+                    let err = if tripped {
+                        to_quarantine.push(vm.name.clone());
+                        ScriptError::WatchdogTimeout {
+                            resource: vm.name.clone(),
+                            elapsed_us: elapsed,
+                            budget_us: vm.watchdog.hard_us(),
+                        }
+                    } else {
+                        map_lua_error(&vm.name, e)
+                    };
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                    if tripped {
+                        break;
+                    }
+                }
+            }
+        }
+        self.scratch_vms.clear();
+        for q in to_quarantine {
+            self.quarantine_resource_with_host(&q, Some(host));
+        }
+        self.bridge
+            .lock()
+            .expect("bridge lock")
+            .flush_to_host(host)?;
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(())
+    }
+
     /// Dispatches an event to all matching Lua VMs and returns BOTH `(canceled, errors)` so a
     /// failing sibling resource can never hide or discard `CancelEvent()` from another resource.
     pub fn dispatch_event_cancellable_detailed(
@@ -2188,6 +3326,21 @@ impl LuaScriptRuntime {
         ev: &ScriptEvent,
         host: &dyn ScriptHostApi,
     ) -> Result<(bool, Vec<ScriptError>), ScriptError> {
+        // Intercept reserved client RPC response events before ordinary Lua event dispatch.
+        if self.side == ScriptSide::Client
+            && ev.name == EVENT_RPC_RESPONSE
+            && (ev.source.is_none() || ev.source == Some(PlayerId::SERVER))
+            && ev.args.len() >= 2
+            && let (ScriptValue::Int(req_i64), ScriptValue::Bool(ok)) = (&ev.args[0], &ev.args[1])
+            && let Ok(req_id) = u32::try_from(*req_i64)
+        {
+            let payload = ev.args.get(2).cloned().unwrap_or(ScriptValue::Null);
+            let res = self.dispatch_server_callback_response(req_id, *ok, payload, host);
+            return match res {
+                Ok(_) => Ok((false, Vec::new())),
+                Err(err) => Ok((false, vec![err])),
+            };
+        }
         {
             let mut br = self.bridge.lock().expect("bridge lock");
             br.sync_from_host(host);
@@ -2303,10 +3456,7 @@ impl LuaScriptRuntime {
                             budget_us: vm.watchdog.hard_us(),
                         });
                     }
-                    return Err(ScriptError::Runtime {
-                        resource: vm.name.clone(),
-                        message: e.to_string(),
-                    });
+                    return Err(map_lua_error(&vm.name, e));
                 }
                 Ok(())
             };
@@ -2336,7 +3486,7 @@ impl LuaScriptRuntime {
         }
         self.scratch_vms.clear();
         for q in to_quarantine {
-            self.quarantine_resource(&q);
+            self.quarantine_resource_with_host(&q, Some(host));
         }
         let canceled = {
             let mut br = self.bridge.lock().expect("bridge lock");
@@ -2364,10 +3514,14 @@ impl ScriptRuntime for LuaScriptRuntime {
             ScriptSide::Client => res.load_client_script_sources()?,
         };
 
-        self.bridge
-            .lock()
-            .expect("bridge lock")
-            .sync_from_host(host);
+        {
+            let mut br = self.bridge.lock().expect("bridge lock");
+            br.sync_from_host(host);
+            br.resource_caps.insert(
+                name.clone(),
+                (res.manifest.resource.api_version, res.manifest.capabilities),
+            );
+        }
 
         let (lua, watchdog) =
             create_sandboxed_vm(self.config).map_err(|e| ScriptError::Runtime {
@@ -2404,17 +3558,21 @@ impl ScriptRuntime for LuaScriptRuntime {
             if let Err(e) = exec_res {
                 let _ = self.bridge.lock().expect("bridge lock").flush_to_host(host);
                 if tripped {
-                    self.quarantine_resource(&name);
+                    self.quarantine_resource_with_host(&name, Some(host));
                     return Err(ScriptError::WatchdogTimeout {
                         resource: name,
                         elapsed_us: elapsed,
                         budget_us: load_budget,
                     });
                 }
-                return Err(ScriptError::Runtime {
-                    resource: name,
-                    message: e.to_string(),
-                });
+                {
+                    let mut br = self.bridge.lock().expect("bridge lock");
+                    br.resource_caps.remove(&name);
+                    br.blips.retain(|_, owner| owner.as_ref() != name.as_str());
+                    let _ = br.ace_engine.lock().expect("ace lock").revoke_resource(&name);
+                }
+                let _ = host.dispose_resource(&name);
+                return Err(map_lua_error(&name, e));
             }
         }
 
@@ -2457,11 +3615,10 @@ impl ScriptRuntime for LuaScriptRuntime {
         };
         // Stop GC before dropping the VM so unguarded finalizers can never hang host teardown (`SEC-04`).
         vm_arc.lock().expect("vm lock").lua.gc_stop();
-        self.bridge
-            .lock()
-            .expect("bridge lock")
-            .blips
-            .retain(|_, owner| owner.as_ref() != name);
+        let mut br = self.bridge.lock().expect("bridge lock");
+        br.blips.retain(|_, owner| owner.as_ref() != name);
+        br.resource_caps.remove(name);
+        let _ = br.ace_engine.lock().expect("ace lock").revoke_resource(name);
         Ok(())
     }
 
@@ -2517,7 +3674,7 @@ impl ScriptRuntime for LuaScriptRuntime {
             vm.call_registered_export(export, &args)
         };
         if matches!(res, Err(ScriptError::WatchdogTimeout { .. })) {
-            self.quarantine_resource(resource);
+            self.quarantine_resource_with_host(resource, Some(host));
         }
         self.bridge
             .lock()
@@ -2531,9 +3688,12 @@ impl ScriptRuntime for LuaScriptRuntime {
             .lock()
             .expect("bridge lock")
             .sync_from_host(host);
+        let mut first_err: Option<ScriptError> = None;
+        if let Err(err) = self.dispatch_state_bag_changes(host) {
+            first_err = Some(err);
+        }
         self.collect_vms_into_scratch();
 
-        let mut first_err: Option<ScriptError> = None;
         let mut to_quarantine: Vec<String> = Vec::new();
         for idx in 0..self.scratch_vms.len() {
             let vm_arc = self.scratch_vms[idx].clone();
@@ -2655,11 +3815,12 @@ impl ScriptRuntime for LuaScriptRuntime {
                 }
             }
 
-            // Advance cooperative scheduler clock and step due `CreateThread` / `SetTimeout` coroutines.
+            // Advance cooperative scheduler clock, expire timed-out RPC waiters, and step due
+            // `CreateThread` / `SetTimeout` coroutines.
             // Anti-spin invariant: each due thread resumes AT MOST ONCE per `tick()` call, sharing the
             // same cumulative per-tick `hard_budget_us` deadline (`SEC-04`).
             if !vm_quarantined {
-                let (now_ms, mut due) = {
+                let (now_ms, mut due, expired_cbs, expired_rpc_threads) = {
                     let mut reg = vm.regs.lock().expect("local reg lock");
                     reg.now_ms = reg.now_ms.saturating_add(u64::from(dt_ms));
                     let now = reg.now_ms;
@@ -2672,11 +3833,146 @@ impl ScriptRuntime for LuaScriptRuntime {
                             i += 1;
                         }
                     }
-                    reg.in_flight_threads = ready.len();
-                    (now, ready)
+                    let exp_cb_ids: Vec<u32> = reg
+                        .pending_rpc_callbacks
+                        .iter()
+                        .filter_map(|(&id, p)| (p.expires_at_ms <= now).then_some(id))
+                        .collect();
+                    let mut exp_cbs = Vec::with_capacity(exp_cb_ids.len());
+                    for id in exp_cb_ids {
+                        if let Some(p) = reg.pending_rpc_callbacks.remove(&id) {
+                            exp_cbs.push(p);
+                        }
+                    }
+                    let exp_th_ids: Vec<u32> = reg
+                        .pending_rpc_threads
+                        .iter()
+                        .filter_map(|(&id, p)| (p.expires_at_ms <= now).then_some(id))
+                        .collect();
+                    let mut exp_ths = Vec::with_capacity(exp_th_ids.len());
+                    for id in exp_th_ids {
+                        if let Some(p) = reg.pending_rpc_threads.remove(&id) {
+                            exp_ths.push(p);
+                        }
+                    }
+                    reg.in_flight_threads = ready.len().saturating_add(exp_ths.len());
+                    (now, ready, exp_cbs, exp_ths)
                 };
 
-                if !due.is_empty() {
+                // Expire timed-out callback-style RPC waiters (`TriggerServerCallback`) with zero leak!
+                for pending in expired_cbs {
+                    let func_res = vm.lua.registry_value::<Function>(&pending.key);
+                    let _ = vm.lua.remove_registry_value(pending.key);
+                    if let Ok(func) = func_res {
+                        let remaining = hard_budget_us.saturating_sub(spent_us).max(1);
+                        let res = {
+                            let _guard = vm.watchdog.arm(Some(remaining));
+                            func.call::<()>((false, "timeout"))
+                        };
+                        let elapsed = vm.watchdog.last_elapsed_us();
+                        spent_us = spent_us.saturating_add(elapsed);
+                        let warned = vm.watchdog.warned();
+                        let tripped = vm.watchdog.tripped() || spent_us >= hard_budget_us;
+                        vm.record_sample(elapsed, warned, tripped);
+                        if tripped {
+                            to_quarantine.push(vm.name.clone());
+                            vm_quarantined = true;
+                            if first_err.is_none() {
+                                first_err = Some(ScriptError::WatchdogTimeout {
+                                    resource: vm.name.clone(),
+                                    elapsed_us: spent_us,
+                                    budget_us: hard_budget_us,
+                                });
+                            }
+                            break;
+                        } else if let Err(e) = res
+                            && first_err.is_none()
+                        {
+                            first_err = Some(map_lua_error(&vm.name, e));
+                        }
+                    }
+                }
+
+                // Expire timed-out coroutine-await RPC waiters (`AwaitServerCallback`) with `(false, "timeout")`!
+                if !vm_quarantined {
+                    for pending in expired_rpc_threads {
+                        if let Ok(thread) = vm.lua.registry_value::<Thread>(&pending.key) {
+                            let remaining = hard_budget_us.saturating_sub(spent_us).max(1);
+                            let resume_res = {
+                                let _guard = vm.watchdog.arm(Some(remaining));
+                                thread.resume::<MultiValue>((false, "timeout"))
+                            };
+                            let elapsed = vm.watchdog.last_elapsed_us();
+                            spent_us = spent_us.saturating_add(elapsed);
+                            let warned = vm.watchdog.warned();
+                            let tripped = vm.watchdog.tripped() || spent_us >= hard_budget_us;
+                            vm.record_sample(elapsed, warned, tripped);
+                            if tripped {
+                                let _ = vm.lua.remove_registry_value(pending.key);
+                                vm.regs.lock().expect("local reg lock").in_flight_threads = 0;
+                                to_quarantine.push(vm.name.clone());
+                                vm_quarantined = true;
+                                if first_err.is_none() {
+                                    first_err = Some(ScriptError::WatchdogTimeout {
+                                        resource: vm.name.clone(),
+                                        elapsed_us: spent_us,
+                                        budget_us: hard_budget_us,
+                                    });
+                                }
+                                break;
+                            }
+                            match resume_res {
+                                Ok(yielded) => {
+                                    if thread.status() == ThreadStatus::Resumable {
+                                        let mut reg = vm.regs.lock().expect("local reg lock");
+                                        reg.in_flight_threads =
+                                            reg.in_flight_threads.saturating_sub(1);
+                                        if let Some((next_req, timeout_ms)) =
+                                            extract_rpc_await(&yielded)
+                                        {
+                                            reg.pending_rpc_threads.insert(
+                                                next_req,
+                                                PendingRpcThread {
+                                                    key: pending.key,
+                                                    expires_at_ms: now_ms
+                                                        .saturating_add(timeout_ms),
+                                                },
+                                            );
+                                        } else {
+                                            let delay_ms = extract_wait_delay_ms(&yielded);
+                                            let seq = reg.alloc_seq();
+                                            reg.threads.push(ScheduledThread {
+                                                key: pending.key,
+                                                wake_at_ms: now_ms.saturating_add(delay_ms),
+                                                seq,
+                                            });
+                                        }
+                                    } else {
+                                        let _ = vm.lua.remove_registry_value(pending.key);
+                                        let mut reg = vm.regs.lock().expect("local reg lock");
+                                        reg.in_flight_threads =
+                                            reg.in_flight_threads.saturating_sub(1);
+                                    }
+                                }
+                                Err(e) => {
+                                    let _ = vm.lua.remove_registry_value(pending.key);
+                                    let mut reg = vm.regs.lock().expect("local reg lock");
+                                    reg.in_flight_threads =
+                                        reg.in_flight_threads.saturating_sub(1);
+                                    if first_err.is_none() {
+                                        first_err = Some(map_lua_error(&vm.name, e));
+                                    }
+                                }
+                            }
+                        } else {
+                            let _ = vm.lua.remove_registry_value(pending.key);
+                            let mut reg = vm.regs.lock().expect("local reg lock");
+                            reg.in_flight_threads = reg.in_flight_threads.saturating_sub(1);
+                        }
+                    }
+                }
+
+                if !vm_quarantined && !due.is_empty() {
                     due.sort_by_key(|t| (t.wake_at_ms, t.seq));
                     for st in due {
                         if spent_us >= hard_budget_us {
@@ -2743,15 +4039,26 @@ impl ScriptRuntime for LuaScriptRuntime {
                         match resume_res {
                             Ok(yielded) => {
                                 if thread.status() == ThreadStatus::Resumable {
-                                    let delay_ms = extract_wait_delay_ms(&yielded);
                                     let mut reg = vm.regs.lock().expect("local reg lock");
                                     reg.in_flight_threads = reg.in_flight_threads.saturating_sub(1);
-                                    let seq = reg.alloc_seq();
-                                    reg.threads.push(ScheduledThread {
-                                        key: st.key,
-                                        wake_at_ms: now_ms.saturating_add(delay_ms),
-                                        seq,
-                                    });
+                                    if let Some((req_id, timeout_ms)) = extract_rpc_await(&yielded)
+                                    {
+                                        reg.pending_rpc_threads.insert(
+                                            req_id,
+                                            PendingRpcThread {
+                                                key: st.key,
+                                                expires_at_ms: now_ms.saturating_add(timeout_ms),
+                                            },
+                                        );
+                                    } else {
+                                        let delay_ms = extract_wait_delay_ms(&yielded);
+                                        let seq = reg.alloc_seq();
+                                        reg.threads.push(ScheduledThread {
+                                            key: st.key,
+                                            wake_at_ms: now_ms.saturating_add(delay_ms),
+                                            seq,
+                                        });
+                                    }
                                 } else {
                                     let _ = vm.lua.remove_registry_value(st.key);
                                     let mut reg = vm.regs.lock().expect("local reg lock");
@@ -2762,10 +4069,7 @@ impl ScriptRuntime for LuaScriptRuntime {
                                 let _ = vm.lua.remove_registry_value(st.key);
                                 let mut reg = vm.regs.lock().expect("local reg lock");
                                 reg.in_flight_threads = reg.in_flight_threads.saturating_sub(1);
-                                let err = ScriptError::Runtime {
-                                    resource: vm.name.clone(),
-                                    message: e.to_string(),
-                                };
+                                let err = map_lua_error(&vm.name, e);
                                 tracing::warn!(resource = %vm.name, %err, "isolated Lua coroutine runtime error");
                                 if first_err.is_none() {
                                     first_err = Some(err);
@@ -2799,12 +4103,17 @@ impl ScriptRuntime for LuaScriptRuntime {
 
         self.scratch_vms.clear();
         for q in to_quarantine {
-            self.quarantine_resource(&q);
+            self.quarantine_resource_with_host(&q, Some(host));
         }
         self.bridge
             .lock()
             .expect("bridge lock")
             .flush_to_host(host)?;
+        if let Err(err) = self.dispatch_state_bag_changes(host)
+            && first_err.is_none()
+        {
+            first_err = Some(err);
+        }
         match first_err {
             Some(err) => Err(err),
             None => Ok(()),
@@ -3087,6 +4396,68 @@ fn extract_wait_delay_ms(yielded: &MultiValue) -> u64 {
         Some(Value::Number(f)) if f.is_finite() && *f > 0.0 => (f.floor() as u64).min(MAX_WAIT_MS),
         _ => 0,
     }
+}
+
+fn extract_rpc_await(yielded: &MultiValue) -> Option<(u32, u64)> {
+    let mut iter = yielded.iter();
+    let Value::String(tag) = iter.next()? else {
+        return None;
+    };
+    if tag.as_bytes() != RPC_AWAIT_SENTINEL.as_bytes() {
+        return None;
+    }
+    let req_id = match iter.next()? {
+        Value::Integer(n) => u32::try_from(*n).ok()?,
+        Value::Number(f) if f.is_finite() && *f >= 1.0 => *f as u32,
+        _ => return None,
+    };
+    let timeout_ms = match iter.next() {
+        Some(Value::Integer(n)) if *n > 0 => (*n as u64).min(MAX_RPC_TIMEOUT_MS),
+        Some(Value::Number(f)) if f.is_finite() && *f > 0.0 => {
+            (f.floor() as u64).min(MAX_RPC_TIMEOUT_MS)
+        }
+        _ => DEFAULT_RPC_TIMEOUT_MS,
+    };
+    Some((req_id, timeout_ms))
+}
+
+fn is_reserved_system_event(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.len() >= RESERVED_SYSTEM_EVENT_PREFIX.len()
+        && trimmed[..RESERVED_SYSTEM_EVENT_PREFIX.len()]
+            .eq_ignore_ascii_case(RESERVED_SYSTEM_EVENT_PREFIX)
+}
+
+fn map_lua_error(resource: &str, err: mlua::Error) -> ScriptError {
+    let msg = err.to_string();
+    if msg.to_ascii_lowercase().contains("permission denied:") {
+        ScriptError::PermissionDenied(msg)
+    } else {
+        ScriptError::Runtime {
+            resource: resource.to_owned(),
+            message: msg,
+        }
+    }
+}
+
+fn bag_filter_matches(filter: Option<&str>, bag_name: &str) -> bool {
+    let Some(f) = filter else {
+        return true;
+    };
+    if f.is_empty() {
+        return true;
+    }
+    if f.eq_ignore_ascii_case(bag_name) {
+        return true;
+    }
+    if f.ends_with(':') {
+        return bag_name.len() >= f.len() && bag_name[..f.len()].eq_ignore_ascii_case(f);
+    }
+    if let Some(prefix) = f.strip_suffix('*') {
+        return bag_name.len() >= prefix.len()
+            && bag_name[..prefix.len()].eq_ignore_ascii_case(prefix);
+    }
+    false
 }
 
 fn parse_lua_convar_value(v: Value) -> mlua::Result<String> {

@@ -2146,3 +2146,229 @@ fn v1_1_4_economy_json_character_creator_and_story_purge_signatures() {
         );
     }
 }
+
+
+#[test]
+fn v2_0_client_resources_local_snapshot_real_blips_static_imports_rpc_and_zero_leak() {
+    use std::collections::BTreeMap;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    use americasm::client_resources::{ClientResourceManager, LocalPlayerNativeState};
+    use americasm_proto::{BagTarget, BagValue, PlayerId, StateBagStore};
+    use americasm_resources::ResourceBundle;
+    use americasm_scripting::{
+        EVENT_RPC_REQUEST, EVENT_RPC_RESPONSE, ScriptValue, decode_script_args, encode_script_args,
+    };
+
+    let tmp = std::env::temp_dir().join(format!(
+        "americasm_asi_v2_test_{}_{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let demo_dir = tmp.join("v2-asi-demo");
+    std::fs::create_dir_all(demo_dir.join("client")).expect("mkdir");
+    std::fs::write(
+        demo_dir.join("resource.toml"),
+        r#"
+[resource]
+api_version = 2
+name = "v2-asi-demo"
+version = "2.0.0"
+author = "Test"
+dependencies = ["americasm-lib >=2.0.0"]
+
+[imports]
+shared = ["@americasm-lib/init.lua"]
+
+[scripts]
+client = ["client/main.lua"]
+"#,
+    )
+    .expect("write manifest");
+    std::fs::write(
+        demo_dir.join("client/main.lua"),
+        r#"
+local blipId = AddBlipForCoord(100.0, 200.0, 30.0, "Harbor Espresso")
+ShowNotification("V2 Client Ready")
+ShowHelpText("Press E to order")
+
+local zoneHits = 0
+lib.zones.sphere({
+    coords = { x = 100.0, y = 200.0, z = 30.0 },
+    radius = 5.0,
+    onEnter = function()
+        zoneHits = zoneHits + 1
+        GlobalState.v2_zone_entered = zoneHits
+    end,
+    onExit = function()
+        GlobalState.v2_zone_exited = true
+    end,
+})
+
+CreateThread(function()
+    local x, y, z = GetPlayerCoords()
+    GlobalState.v2_local_x = math.floor(x or -1)
+    GlobalState.v2_local_heading = math.floor((GetPlayerHeading() or -1) * 10)
+    GlobalState.v2_local_health = math.floor(GetPlayerHealth() or -1)
+    GlobalState.v2_local_in_veh = IsPlayerInVehicle() == true
+    GlobalState.v2_blip_id = blipId
+
+    local ok, payload = AwaitServerCallback("shop:price", 5000, "espresso")
+    GlobalState.v2_rpc_ok = ok
+    if type(payload) == "table" then
+        GlobalState.v2_rpc_price = payload.price
+    end
+end)
+"#,
+    )
+    .expect("write client/main.lua");
+
+    let repo_lib_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("resources")
+        .join("americasm-lib");
+    let lib_bundle = ResourceBundle::load_from_dir(&repo_lib_dir).expect("load americasm-lib");
+    let demo_bundle = ResourceBundle::load_from_dir(&demo_dir).expect("load v2-asi-demo");
+
+    let mut mgr = ClientResourceManager::new();
+    mgr.load_verified_bundle(lib_bundle)
+        .expect("load americasm-lib into client manager");
+    mgr.load_verified_bundle(demo_bundle)
+        .expect("load v2-asi-demo with static @americasm-lib/init.lua import");
+
+    assert_eq!(mgr.loaded_count(), 2);
+    assert_eq!(
+        mgr.active_blips().len(),
+        1,
+        "AddBlipForCoord must register a real ScriptBlip in InMemoryHostApi (no Lua shim)"
+    );
+    assert_eq!(mgr.active_blips()[0].label, "Harbor Espresso");
+    assert!(mgr.owned_handle_count("v2-asi-demo") >= 1);
+
+    let mut players = BTreeMap::new();
+    players.insert(PlayerId(1), [100.0, 200.0, 30.0]);
+    let mut bags = StateBagStore::new();
+    let local_inside = LocalPlayerNativeState {
+        pos: [100.0, 200.0, 30.0],
+        heading_deg: 90.0,
+        health: 87.0,
+        in_vehicle: true,
+        current_shop: None,
+    };
+
+    let t0 = Instant::now();
+    let flush1 = mgr.poll_and_tick(t0, players.clone(), &bags, &[], Some(&local_inside));
+    for (target, key, val, replicated) in &flush1.state_bag_writes {
+        bags.apply_authoritative(*target, key.clone(), val.clone(), *replicated);
+    }
+    assert!(
+        flush1.notifications.iter().any(|n| n.contains("V2 Client Ready")),
+        "ShowNotification must drain through real host HUD notice queue"
+    );
+    assert_eq!(flush1.help_text.as_deref(), Some("Press E to order"));
+
+    // Extract outbound __am:rpc:req emitted by AwaitServerCallback coroutine.
+    let rpc_req = flush1
+        .server_events
+        .iter()
+        .find(|(name, _)| name == EVENT_RPC_REQUEST)
+        .expect("AwaitServerCallback must emit __am:rpc:req");
+    let req_args = decode_script_args(&rpc_req.1).expect("decode __am:rpc:req");
+    let req_id = match req_args.first() {
+        Some(ScriptValue::Int(i)) => *i as u32,
+        other => panic!("expected req_id int, got {other:?}"),
+    };
+    assert_eq!(
+        req_args.get(1),
+        Some(&ScriptValue::Str("shop:price".to_owned()))
+    );
+    assert_eq!(
+        req_args.get(2),
+        Some(&ScriptValue::Array(vec![ScriptValue::Str(
+            "espresso".to_owned()
+        )]))
+    );
+    assert_eq!(mgr.pending_rpc_count(), 1);
+
+    // Feed real __am:rpc:res from PlayerId::SERVER and verify coroutine resumes cleanly.
+    let mut price_map = BTreeMap::new();
+    price_map.insert("price".to_owned(), ScriptValue::Int(14));
+    let res_payload = encode_script_args(&[
+        ScriptValue::Int(i64::from(req_id)),
+        ScriptValue::Bool(true),
+        ScriptValue::Map(price_map),
+    ])
+    .expect("encode __am:rpc:res");
+    let flush2 = mgr.dispatch_server_net_event(PlayerId::SERVER, EVENT_RPC_RESPONSE, &res_payload);
+    for (target, key, val, replicated) in &flush2.state_bag_writes {
+        bags.apply_authoritative(*target, key.clone(), val.clone(), *replicated);
+    }
+    assert_eq!(mgr.pending_rpc_count(), 0);
+
+    // Advance one more tick while moving outside zone so onExit fires too.
+    let local_outside = LocalPlayerNativeState {
+        pos: [500.0, 500.0, 30.0],
+        heading_deg: 90.0,
+        health: 87.0,
+        in_vehicle: true,
+        current_shop: None,
+    };
+    let flush3 = mgr.poll_and_tick(
+        t0 + Duration::from_millis(120),
+        players,
+        &bags,
+        &[],
+        Some(&local_outside),
+    );
+    for (target, key, val, replicated) in &flush3.state_bag_writes {
+        bags.apply_authoritative(*target, key.clone(), val.clone(), *replicated);
+    }
+
+    assert_eq!(
+        mgr.get_state_bag(BagTarget::Global, "v2_local_x"),
+        Some(BagValue::Int(100))
+    );
+    assert_eq!(
+        mgr.get_state_bag(BagTarget::Global, "v2_local_heading"),
+        Some(BagValue::Int(15))
+    );
+    assert_eq!(
+        mgr.get_state_bag(BagTarget::Global, "v2_local_health"),
+        Some(BagValue::Int(87))
+    );
+    assert_eq!(
+        mgr.get_state_bag(BagTarget::Global, "v2_local_in_veh"),
+        Some(BagValue::Bool(true))
+    );
+    assert_eq!(
+        mgr.get_state_bag(BagTarget::Global, "v2_zone_entered"),
+        Some(BagValue::Int(1))
+    );
+    assert_eq!(
+        mgr.get_state_bag(BagTarget::Global, "v2_zone_exited"),
+        Some(BagValue::Bool(true))
+    );
+    assert_eq!(
+        mgr.get_state_bag(BagTarget::Global, "v2_rpc_ok"),
+        Some(BagValue::Bool(true))
+    );
+    assert_eq!(
+        mgr.get_state_bag(BagTarget::Global, "v2_rpc_price"),
+        Some(BagValue::Int(14))
+    );
+
+    // Deterministic teardown: unload_all must dispose all blips, handles, and pending RPCs.
+    mgr.unload_all();
+    assert_eq!(mgr.loaded_count(), 0);
+    assert!(mgr.active_blips().is_empty());
+    assert_eq!(mgr.owned_handle_count("v2-asi-demo"), 0);
+    assert_eq!(mgr.pending_rpc_count(), 0);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

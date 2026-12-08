@@ -1,0 +1,23 @@
+[package]
+name = "americasm-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Developer CLI toolkit for AmericasM V2.0 resources (new, validate, test, docgen, sig-verify)."
+
+[lints]
+workspace = true
+
+[dependencies]
+americasm-aob.workspace = true
+americasm-api-docgen.workspace = true
+americasm-nui.workspace = true
+americasm-proto.workspace = true
+americasm-resources.workspace = true
+americasm-script-lua.workspace = true
+americasm-scripting.workspace = true
+clap.workspace = true
+mlua.workspace = true
+rusqlite = { version = "0.32", features = ["bundled"] }

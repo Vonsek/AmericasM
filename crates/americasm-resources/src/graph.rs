@@ -1,9 +1,10 @@
-//! Deterministic topological dependency resolver with explicit cycle detection.
+//! Deterministic topological dependency resolver with explicit cycle detection
+//! and zero-dependency semantic version constraint verification.
 
 use std::collections::{BTreeMap, HashMap};
 
 use crate::ResourceError;
-use crate::manifest::ResourceManifest;
+use crate::manifest::{ResourceManifest, Semver};
 
 #[derive(Copy, Clone, Eq, PartialEq)]
 enum VisitState {
@@ -15,7 +16,8 @@ enum VisitState {
 /// from `manifests`.
 ///
 /// Dependencies always appear **before** any resource that depends on them.
-/// Returns [`ResourceError::DependencyCycle`] with the exact cycle path if circular.
+/// Returns [`ResourceError::DependencyCycle`] with the exact cycle path if circular, or
+/// [`ResourceError::IncompatibleDependencyVersion`] when a declared semver range is not met.
 pub fn resolve_start_order(
     manifests: &BTreeMap<String, ResourceManifest>,
     targets: &[String],
@@ -60,13 +62,24 @@ fn dfs(
     stack.push(name.to_owned());
 
     for dep in &manifest.resource.dependencies {
-        if !manifests.contains_key(dep) {
+        let Some(dep_manifest) = manifests.get(&dep.name) else {
             return Err(ResourceError::MissingDependency {
                 resource: name.to_owned(),
-                dependency: dep.clone(),
+                dependency: dep.name.clone(),
             });
+        };
+        if let Some(req) = &dep.version_req {
+            let found = Semver::parse(&dep_manifest.resource.version)?;
+            if !req.matches(found) {
+                return Err(ResourceError::IncompatibleDependencyVersion {
+                    resource: name.to_owned(),
+                    dependency: dep.name.clone(),
+                    required: req.raw.clone(),
+                    found: dep_manifest.resource.version.clone(),
+                });
+            }
         }
-        dfs(dep, manifests, state, stack, order)?;
+        dfs(&dep.name, manifests, state, stack, order)?;
     }
 
     stack.pop();

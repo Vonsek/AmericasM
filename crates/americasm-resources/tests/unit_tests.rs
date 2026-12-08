@@ -319,3 +319,248 @@ fn rejects_ntfs_ads_and_windows_reserved_names() {
     assert!(americasm_resources::validate_relative_path("server/console.lua").is_ok());
     assert!(americasm_resources::validate_relative_path("client/com10.lua").is_ok());
 }
+
+#[test]
+fn manifest_v2_semver_and_capabilities() {
+    use americasm_resources::{NuiLayer, ResourceCapability, Semver, SemverReq};
+
+    // 1. V1 manifest defaults to api_version = 1 with empty description/capabilities.
+    let v1 = parse_resource_toml("[resource]\nname = \"legacy-res\"\n").unwrap();
+    assert_eq!(v1.resource.api_version, 1);
+    assert_eq!(v1.resource.version, "0.1.0");
+
+    // 2. Full V2 manifest with semver deps, capabilities, imports, nui layer, and typed exports.
+    let v2_toml = r#"
+[resource]
+api_version = 2
+name = "acme-coffee"
+version = "1.2.0"
+author = "ThirdPartyDev"
+description = "Interactive coffee shop"
+dependencies = [
+    "americasm-lib >= 2.0.0, < 3.0.0",
+    "americasm-economy ^2.0.0",
+]
+
+[capabilities]
+db = true
+http = false
+nui = true
+stream = false
+entity_spawn = true
+routing_buckets = false
+ace_mutate = false
+
+[imports]
+shared = ["@americasm-lib/init.lua"]
+
+[scripts]
+shared = ["shared/config.lua"]
+server = ["server/main.lua"]
+client = ["client/main.lua"]
+
+[nui]
+page = "ui/index.html"
+layer = "hud"
+cursor_allowed = true
+files = ["ui/index.html", "ui/style.css", "ui/app.js"]
+
+[exports]
+server = [
+    { name = "GetShopRevenue", params = ["shopId: string"], returns = "integer", description = "Returns shop revenue" },
+]
+client = [
+    { name = "IsMenuOpen", params = [], returns = "boolean" },
+]
+"#;
+    let m = parse_resource_toml(v2_toml).expect("parse v2 manifest");
+    assert_eq!(m.resource.api_version, 2);
+    assert_eq!(m.resource.description, "Interactive coffee shop");
+    assert_eq!(m.resource.dependencies.len(), 2);
+    assert_eq!(m.resource.dependencies[0].name, "americasm-lib");
+    assert!(
+        m.resource.dependencies[0]
+            .version_req
+            .as_ref()
+            .unwrap()
+            .matches(Semver::parse("2.4.1").unwrap())
+    );
+    assert!(
+        !m.resource.dependencies[0]
+            .version_req
+            .as_ref()
+            .unwrap()
+            .matches(Semver::parse("3.0.0").unwrap())
+    );
+    assert!(m.capabilities.is_declared(ResourceCapability::Db));
+    assert!(!m.capabilities.is_declared(ResourceCapability::Http));
+    assert!(m.capabilities.is_declared(ResourceCapability::Nui));
+    assert!(!m.capabilities.is_declared(ResourceCapability::AceMutate));
+    assert_eq!(m.nui.layer, NuiLayer::Hud);
+    assert_eq!(m.nui.layer.z_index(), 100);
+    assert!(m.nui.cursor_allowed);
+    assert_eq!(m.imports.shared, vec!["@americasm-lib/init.lua"]);
+    assert_eq!(m.exports.server.len(), 1);
+    assert_eq!(m.exports.server[0].name, "GetShopRevenue");
+    assert_eq!(m.exports.server[0].params, vec!["shopId: string"]);
+    assert_eq!(m.exports.server[0].returns, "integer");
+    assert_eq!(m.exports.client.len(), 1);
+    assert_eq!(m.exports.client[0].name, "IsMenuOpen");
+
+    // 3. Semver caret and exact matching edge cases.
+    let caret_zero = SemverReq::parse("^0.2.3").unwrap();
+    assert!(caret_zero.matches(Semver::parse("0.2.9").unwrap()));
+    assert!(!caret_zero.matches(Semver::parse("0.3.0").unwrap()));
+    assert!(!caret_zero.matches(Semver::parse("0.2.2").unwrap()));
+
+    let exact = SemverReq::parse("1.5.0").unwrap();
+    assert!(exact.matches(Semver::parse("1.5.0").unwrap()));
+    assert!(!exact.matches(Semver::parse("1.5.1").unwrap()));
+
+    // 4. Rejects import from undeclared dependency.
+    let undeclared = r#"
+[resource]
+api_version = 2
+name = "sneaky"
+version = "1.0.0"
+dependencies = []
+
+[imports]
+shared = ["@americasm-lib/init.lua"]
+"#;
+    assert!(matches!(
+        parse_resource_toml(undeclared),
+        Err(ResourceError::InvalidImport { .. })
+    ));
+
+    // 5. Graph enforces semver dependency constraints cleanly.
+    let mut manifests = BTreeMap::new();
+    manifests.insert(
+        "americasm-lib".to_owned(),
+        parse_resource_toml("[resource]\nname = \"americasm-lib\"\nversion = \"1.9.0\"\n").unwrap(),
+    );
+    manifests.insert(
+        "acme-shop".to_owned(),
+        parse_resource_toml(
+            "[resource]\napi_version = 2\nname = \"acme-shop\"\nversion = \"1.0.0\"\ndependencies = [\"americasm-lib >= 2.0.0, < 3.0.0\"]\n",
+        )
+        .unwrap(),
+    );
+    assert!(matches!(
+        resolve_start_order(&manifests, &["acme-shop".to_owned()]),
+        Err(ResourceError::IncompatibleDependencyVersion { .. })
+    ));
+
+    // Upgrading dependency to 2.1.0 makes topological resolution succeed!
+    manifests.insert(
+        "americasm-lib".to_owned(),
+        parse_resource_toml("[resource]\nname = \"americasm-lib\"\nversion = \"2.1.0\"\n").unwrap(),
+    );
+    assert_eq!(
+        resolve_start_order(&manifests, &["acme-shop".to_owned()]).unwrap(),
+        vec!["americasm-lib", "acme-shop"]
+    );
+}
+
+#[test]
+fn static_imports_resolve_verified_files_and_prevent_server_leak() {
+    let root = unique_temp_dir("static_imports");
+    let lib_dir = root.join("americasm-lib");
+    let app_dir = root.join("coffee-app");
+    fs::create_dir_all(lib_dir.join("server")).unwrap();
+    fs::create_dir_all(app_dir.join("server")).unwrap();
+    fs::create_dir_all(app_dir.join("client")).unwrap();
+
+    fs::write(
+        lib_dir.join("resource.toml"),
+        r#"
+[resource]
+api_version = 2
+name = "americasm-lib"
+version = "2.0.0"
+
+[scripts]
+shared = ["init.lua"]
+server = ["server/secret.lua"]
+"#,
+    )
+    .unwrap();
+    fs::write(lib_dir.join("init.lua"), "lib = { version = '2.0.0' }\n").unwrap();
+    fs::write(
+        lib_dir.join("server/secret.lua"),
+        "SECRET_TOKEN = 'server-only'\n",
+    )
+    .unwrap();
+
+    fs::write(
+        app_dir.join("resource.toml"),
+        r#"
+[resource]
+api_version = 2
+name = "coffee-app"
+version = "1.0.0"
+dependencies = ["americasm-lib >= 2.0.0, < 3.0.0"]
+
+[imports]
+shared = ["@americasm-lib/init.lua"]
+
+[scripts]
+server = ["server/main.lua"]
+client = ["client/main.lua"]
+"#,
+    )
+    .unwrap();
+    fs::write(app_dir.join("server/main.lua"), "print(lib.version)\n").unwrap();
+    fs::write(app_dir.join("client/main.lua"), "print(lib.version)\n").unwrap();
+
+    let mut catalog = ResourceCatalog::new(&root);
+    let (count, errs) = catalog.refresh();
+    assert_eq!(count, 2);
+    assert!(errs.is_empty());
+
+    let started = catalog.start_with_deps("coffee-app").unwrap();
+    assert_eq!(started.len(), 2);
+    let app = &started[1];
+    assert!(app.resolved_imports.contains_key("@americasm-lib/init.lua"));
+
+    // Imported script is prepended BEFORE own scripts on both server and client!
+    let srv_srcs = app.load_server_script_sources().unwrap();
+    assert_eq!(srv_srcs[0].0, "@americasm-lib/init.lua");
+    assert_eq!(srv_srcs[1].0, "server/main.lua");
+
+    let cli_srcs = app.load_client_script_sources().unwrap();
+    assert_eq!(cli_srcs[0].0, "@americasm-lib/init.lua");
+    assert_eq!(cli_srcs[1].0, "client/main.lua");
+
+    // Client manifest JSON and hash lookup include imported client-downloadable files.
+    let manifest_json = catalog.active_client_manifest_json();
+    assert!(manifest_json.contains("@americasm-lib/init.lua"));
+    assert!(!manifest_json.contains("server/secret.lua"));
+    let imp_hash = &app.resolved_imports["@americasm-lib/init.lua"].blake3_hex;
+    assert!(catalog.lookup_client_asset_by_hash(imp_hash).is_some());
+
+    // Attempting to import a dependency's server-only script into client or shared scope MUST FAIL!
+    let leak_dir = root.join("leak-app");
+    fs::create_dir_all(&leak_dir).unwrap();
+    fs::write(
+        leak_dir.join("resource.toml"),
+        r#"
+[resource]
+api_version = 2
+name = "leak-app"
+version = "1.0.0"
+dependencies = ["americasm-lib >= 2.0.0"]
+
+[imports]
+client = ["@americasm-lib/server/secret.lua"]
+"#,
+    )
+    .unwrap();
+    catalog.refresh();
+    let err = catalog
+        .start_with_deps("leak-app")
+        .expect_err("importing server-only script into client scope must be rejected");
+    assert!(matches!(err, ResourceError::InvalidImport { .. }));
+
+    let _ = fs::remove_dir_all(&root);
+}

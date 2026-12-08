@@ -33,7 +33,9 @@ use americasm_proto::{
 };
 use americasm_script_lua::sandbox::LuaSandboxConfig;
 use americasm_scripting::{
-    DeferralAction, DeferralKind, EconomyBridge, OutboundEvent, RoutingBucketOp, ScriptValue,
+    CapabilityPolicy, DeferralAction, DeferralKind, EVENT_RPC_REQUEST, EVENT_RPC_RESPONSE,
+    EconomyBridge, MAX_RPC_INFLIGHT_PER_PLAYER, MAX_RPC_REQUESTS_PER_SEC, OutboundEvent,
+    RESERVED_SYSTEM_EVENT_PREFIX, RoutingBucketOp, ScriptValue, decode_script_args,
     encode_script_args,
 };
 
@@ -144,6 +146,23 @@ pub enum ServerCommand {
     WhitelistAdd(String),
     WhitelistRemove(String),
     WhitelistList,
+    AddAce {
+        principal: String,
+        object: String,
+        allow: bool,
+    },
+    RemoveAce {
+        principal: String,
+        object: String,
+    },
+    AddPrincipal {
+        child: String,
+        parent: String,
+    },
+    RemovePrincipal {
+        child: String,
+        parent: String,
+    },
     Help,
     Quit,
 }
@@ -480,6 +499,49 @@ impl ServerCommand {
                         "usage: whitelist <on|off|add <cta:id>|remove <cta:id>|list>".to_owned(),
                     ),
                 }
+            }
+            "add_ace" => {
+                let (Some(p), Some(o), Some(mode)) = (parts.next(), parts.next(), parts.next())
+                else {
+                    return Err("usage: add_ace <principal> <object> <allow|deny>".to_owned());
+                };
+                let allow = match mode.to_ascii_lowercase().as_str() {
+                    "allow" | "true" | "1" => true,
+                    "deny" | "false" | "0" => false,
+                    _ => return Err("usage: add_ace <principal> <object> <allow|deny>".to_owned()),
+                };
+                Ok(Some(Self::AddAce {
+                    principal: p.to_owned(),
+                    object: o.to_owned(),
+                    allow,
+                }))
+            }
+            "remove_ace" => {
+                let (Some(p), Some(o)) = (parts.next(), parts.next()) else {
+                    return Err("usage: remove_ace <principal> <object>".to_owned());
+                };
+                Ok(Some(Self::RemoveAce {
+                    principal: p.to_owned(),
+                    object: o.to_owned(),
+                }))
+            }
+            "add_principal" => {
+                let (Some(c), Some(p)) = (parts.next(), parts.next()) else {
+                    return Err("usage: add_principal <child> <parent>".to_owned());
+                };
+                Ok(Some(Self::AddPrincipal {
+                    child: c.to_owned(),
+                    parent: p.to_owned(),
+                }))
+            }
+            "remove_principal" => {
+                let (Some(c), Some(p)) = (parts.next(), parts.next()) else {
+                    return Err("usage: remove_principal <child> <parent>".to_owned());
+                };
+                Ok(Some(Self::RemovePrincipal {
+                    child: c.to_owned(),
+                    parent: p.to_owned(),
+                }))
             }
             "quit" | "exit" => Ok(Some(Self::Quit)),
             other => Err(format!("unknown command '{other}' (type 'help')")),
@@ -1104,6 +1166,8 @@ struct ClientSlot {
     seen_peers: SeenIdBitset,
     seen_vehicles: SeenIdBitset,
     routing_bucket: u32,
+    rpc_bucket: TokenBucket,
+    rpc_in_flight: usize,
 }
 
 /// Natural neighborhood spawn spread & independent waypoint wander bounds for `BotMode::Crowd`.
@@ -1442,8 +1506,16 @@ impl Server {
         }
         handshake_ctx.set_game_build_hash(allowed_build_hashes[0]);
 
-        let (db, bans, character_store, economy, mut whitelist, persisted_vehicles) =
-            if let Some(db_path) = &config.db_path {
+        let (
+            db,
+            bans,
+            character_store,
+            economy,
+            mut whitelist,
+            persisted_vehicles,
+            persisted_ace_principals,
+            persisted_ace_rules,
+        ) = if let Some(db_path) = &config.db_path {
                 let (server_db, snap) = ServerDb::open(
                     db_path,
                     config.characters_path.as_deref(),
@@ -1476,6 +1548,8 @@ impl Server {
                     EconomyStore::from_accounts(snap.economy_accounts),
                     db_whitelist,
                     snap.world_vehicles,
+                    snap.ace_principals,
+                    snap.ace_rules,
                 )
             } else {
                 let bans = match &config.bans_path {
@@ -1496,6 +1570,8 @@ impl Server {
                     character_store,
                     economy,
                     BTreeSet::new(),
+                    Vec::new(),
+                    Vec::new(),
                     Vec::new(),
                 )
             };
@@ -1561,6 +1637,35 @@ impl Server {
         }
         resource_mgr.set_http_bridge(Some(Arc::new(webhook.handle())));
         resource_mgr.set_economy_bridge(Some(economy_bridge.clone()));
+        // Initialize native Rust ACE engine with defaults + SQLite WAL + server.toml + admin_identities.
+        {
+            let ace_arc = resource_mgr.ace();
+            let mut ace = ace_arc.lock().expect("ace lock");
+            let _ = ace.add_ace("group.owner", "*", true, None);
+            let _ = ace.add_ace("group.admin", "command.*", true, None);
+            let _ = ace.add_ace("group.admin", "admin.*", true, None);
+            ace.load_persistent(&persisted_ace_principals, &persisted_ace_rules);
+            ace.load_persistent(&config.ace_principals, &config.ace_rules);
+            for raw_id in &config.admin_identities {
+                let norm = raw_id.trim().to_ascii_lowercase();
+                if !norm.is_empty() {
+                    let principal = if norm.starts_with("identifier.") {
+                        norm
+                    } else {
+                        format!("identifier.{norm}")
+                    };
+                    let _ = ace.add_principal(&principal, "group.owner", None);
+                }
+            }
+        }
+        if config.has_capabilities_section {
+            resource_mgr.set_capability_policy(CapabilityPolicy {
+                allow_http_resources: Some(config.allow_http_resources.iter().cloned().collect()),
+                allow_ace_mutate_resources: Some(
+                    config.allow_ace_mutate_resources.iter().cloned().collect(),
+                ),
+            });
+        }
         for (k, v) in &config.convars {
             let _ = resource_mgr.set_convar(k, v, false);
         }
@@ -2153,6 +2258,69 @@ impl Server {
 
     pub fn resource_manager_mut(&mut self) -> &mut ResourceManager {
         &mut self.resource_mgr
+    }
+
+    /// Evaluates whether a connected client is authorized for ACE `object` via its verified
+    /// Ed25519 `cta:` principal, persistent/ephemeral ACE rules, or `admin_identities` / loopback admin.
+    pub fn is_client_ace_allowed(&self, player_id: PlayerId, object: &str) -> bool {
+        if player_id == PlayerId::SERVER {
+            return true;
+        }
+        let Some(client) = self.clients.get(&player_id) else {
+            return false;
+        };
+        if is_authorized_admin(
+            &client.identity_id,
+            client.addr.ip(),
+            &self.config.admin_identities,
+            self.config.allow_loopback_admin,
+        ) {
+            return true;
+        }
+        self.resource_mgr
+            .ace()
+            .lock()
+            .expect("ace lock")
+            .is_identity_allowed(client.identity_id.as_str(), object)
+    }
+
+    /// Dispatches a player chat/console Lua command (`RegisterCommand`), enforcing `restricted = true`
+    /// via `is_authorized_admin` OR native `AceEngine` (`command.<name>`).
+    pub fn dispatch_player_command(
+        &mut self,
+        player_id: PlayerId,
+        command: &str,
+        args: &[String],
+        raw: &str,
+    ) -> Result<bool, String> {
+        let now = Instant::now();
+        self.sync_script_snapshot();
+        let is_admin = if player_id == PlayerId::SERVER {
+            true
+        } else {
+            self.clients.get(&player_id).is_some_and(|c| {
+                is_authorized_admin(
+                    &c.identity_id,
+                    c.addr.ip(),
+                    &self.config.admin_identities,
+                    self.config.allow_loopback_admin,
+                )
+            })
+        };
+        let res = self
+            .resource_mgr
+            .dispatch_command_checked(player_id, is_admin, command, args, raw)
+            .map_err(|e| e.to_string());
+        self.flush_script_outputs(now);
+        res
+    }
+
+    fn persist_ace(&self) {
+        if let Some(db) = &self.db {
+            let ace_arc = self.resource_mgr.ace();
+            let ace = ace_arc.lock().expect("ace lock");
+            db.enqueue_replace_ace(ace.persistent_principals(), ace.persistent_rules());
+        }
     }
 
     /// Builds MTU-safe chunked [`ResourceManifestPacket`]s for every running resource (or a single
@@ -3628,8 +3796,100 @@ impl Server {
                     )
                 }
             }
+            ServerCommand::AddAce {
+                principal,
+                object,
+                allow,
+            } => {
+                let res = self
+                    .resource_mgr
+                    .ace()
+                    .lock()
+                    .expect("ace lock")
+                    .add_ace(&principal, &object, allow, None);
+                match res {
+                    Ok(()) => {
+                        self.persist_ace();
+                        self.audit_log.record(
+                            "console",
+                            "add_ace",
+                            &principal,
+                            format!("{object} allow={allow}"),
+                        );
+                        (
+                            format!(
+                                "Added ACE: {principal} {object} {}",
+                                if allow { "allow" } else { "deny" }
+                            ),
+                            false,
+                        )
+                    }
+                    Err(e) => (format!("Failed to add ACE: {e}"), false),
+                }
+            }
+            ServerCommand::RemoveAce { principal, object } => {
+                let removed = self
+                    .resource_mgr
+                    .ace()
+                    .lock()
+                    .expect("ace lock")
+                    .remove_ace(&principal, &object, None);
+                if removed {
+                    self.persist_ace();
+                    self.audit_log
+                        .record("console", "remove_ace", &principal, &object);
+                    (format!("Removed ACE: {principal} {object}"), false)
+                } else {
+                    (format!("ACE rule not found: {principal} {object}"), false)
+                }
+            }
+            ServerCommand::AddPrincipal { child, parent } => {
+                let res = self
+                    .resource_mgr
+                    .ace()
+                    .lock()
+                    .expect("ace lock")
+                    .add_principal(&child, &parent, None);
+                match res {
+                    Ok(added) => {
+                        if added {
+                            self.persist_ace();
+                            self.audit_log
+                                .record("console", "add_principal", &child, &parent);
+                        }
+                        (
+                            if added {
+                                format!("Added principal: {child} -> {parent}")
+                            } else {
+                                format!("Principal link unchanged: {child} -> {parent}")
+                            },
+                            false,
+                        )
+                    }
+                    Err(e) => (format!("Failed to add principal: {e}"), false),
+                }
+            }
+            ServerCommand::RemovePrincipal { child, parent } => {
+                let removed = self
+                    .resource_mgr
+                    .ace()
+                    .lock()
+                    .expect("ace lock")
+                    .remove_principal(&child, &parent, None);
+                if removed {
+                    self.persist_ace();
+                    self.audit_log
+                        .record("console", "remove_principal", &child, &parent);
+                    (format!("Removed principal: {child} -> {parent}"), false)
+                } else {
+                    (
+                        format!("Principal link not found: {child} -> {parent}"),
+                        false,
+                    )
+                }
+            }
             ServerCommand::Help => (
-                "Commands: status | players | say <msg> | announce <msg> | kick <id> | ban <id> [reason] | unban <cta_id|ip> | bans | whitelist <on|off|add|remove|list> | mute/unmute <id> | bucket <id> <bucket> | tp <id> <x> <y> <z> | bring <id> [dest] | freeze <id> <on|off> | spectate <admin_id> <target|off> | givecash <id> <amt> | giveweapon <id> <hash> | start/stop/restart/ensure <res> | refresh | resources | bot add/stress/clear | quit"
+                "Commands: status | players | say <msg> | announce <msg> | kick <id> | ban <id> [reason] | unban <cta_id|ip> | bans | whitelist <on|off|add|remove|list> | add_ace/remove_ace/add_principal/remove_principal | mute/unmute <id> | bucket <id> <bucket> | tp <id> <x> <y> <z> | bring <id> [dest] | freeze <id> <on|off> | spectate <admin_id> <target|off> | givecash <id> <amt> | giveweapon <id> <hash> | start/stop/restart/ensure <res> | refresh | resources | bot add/stress/clear | quit"
                     .to_owned(),
                 false,
             ),
@@ -4967,6 +5227,12 @@ impl Server {
                 seen_peers: SeenIdBitset::default(),
                 seen_vehicles: SeenIdBitset::default(),
                 routing_bucket: initial_bucket,
+                rpc_bucket: TokenBucket::new(
+                    MAX_RPC_REQUESTS_PER_SEC,
+                    MAX_RPC_REQUESTS_PER_SEC,
+                    now,
+                ),
+                rpc_in_flight: 0,
             },
         );
         self.addr_to_id.insert(src, player_id);
@@ -6246,6 +6512,129 @@ impl Server {
         }
     }
 
+    fn send_rpc_response(
+        &mut self,
+        dest_id: PlayerId,
+        req_id: u32,
+        ok: bool,
+        payload: ScriptValue,
+        now: Instant,
+    ) {
+        let encoded = match encode_script_args(&[
+            ScriptValue::Int(i64::from(req_id)),
+            ScriptValue::Bool(ok),
+            payload,
+        ]) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                encode_script_args(&[
+                    ScriptValue::Int(i64::from(req_id)),
+                    ScriptValue::Bool(false),
+                    ScriptValue::Str("rpc response payload exceeded wire limit".to_owned()),
+                ])
+                .unwrap_or_default()
+            }
+        };
+        let _ = self.queue_client_reliable(
+            dest_id,
+            ReliableLane::Events,
+            ReliableMsg::NetEvent {
+                target: EventTarget::Player(dest_id),
+                sender_id: PlayerId::SERVER,
+                name: EVENT_RPC_RESPONSE.to_owned(),
+                payload: encoded,
+            },
+            now,
+        );
+    }
+
+    fn handle_rpc_request(&mut self, sender_id: PlayerId, payload: &[u8], now: Instant) {
+        let decoded = match decode_script_args(payload) {
+            Ok(args) if args.len() >= 2 => args,
+            _ => {
+                tracing::warn!(%sender_id, bytes = payload.len(), "malformed __am:rpc:req payload");
+                return;
+            }
+        };
+        let (ScriptValue::Int(req_i64), ScriptValue::Str(cb_name)) = (&decoded[0], &decoded[1])
+        else {
+            return;
+        };
+        let Ok(req_id) = u32::try_from(*req_i64) else {
+            return;
+        };
+        let cb_args = match decoded.get(2) {
+            Some(ScriptValue::Array(arr)) => arr.clone(),
+            Some(other) => vec![other.clone()],
+            None => Vec::new(),
+        };
+
+        // Enforce per-player 20 req/s token bucket and max 16 in-flight cap!
+        let (rate_ok, inflight_ok) = match self.clients.get_mut(&sender_id) {
+            Some(c) => {
+                if !c.rpc_bucket.allow(1.0, now) {
+                    (false, true)
+                } else if c.rpc_in_flight >= MAX_RPC_INFLIGHT_PER_PLAYER {
+                    (true, false)
+                } else {
+                    c.rpc_in_flight += 1;
+                    (true, true)
+                }
+            }
+            None => return,
+        };
+        if !rate_ok {
+            tracing::warn!(
+                security_event = "rpc_rate_limited",
+                %sender_id,
+                callback = %cb_name,
+                "rate limited __am:rpc:req (> 20 req/s)"
+            );
+            self.send_rpc_response(
+                sender_id,
+                req_id,
+                false,
+                ScriptValue::Str("rate_limited".to_owned()),
+                now,
+            );
+            return;
+        }
+        if !inflight_ok {
+            self.send_rpc_response(
+                sender_id,
+                req_id,
+                false,
+                ScriptValue::Str("too_many_inflight".to_owned()),
+                now,
+            );
+            return;
+        }
+
+        self.sync_script_snapshot();
+        let outcome = self
+            .resource_mgr
+            .dispatch_server_callback(sender_id, req_id, cb_name, cb_args);
+        if let Some(c) = self.clients.get_mut(&sender_id) {
+            c.rpc_in_flight = c.rpc_in_flight.saturating_sub(1);
+        }
+        self.flush_script_outputs(now);
+
+        match outcome {
+            Ok((ok, res_val)) => {
+                self.send_rpc_response(sender_id, req_id, ok, res_val, now);
+            }
+            Err(err) => {
+                self.send_rpc_response(
+                    sender_id,
+                    req_id,
+                    false,
+                    ScriptValue::Str(err.to_string()),
+                    now,
+                );
+            }
+        }
+    }
+
     fn handle_net_event(
         &mut self,
         sender_id: PlayerId,
@@ -6254,8 +6643,35 @@ impl Server {
         payload: Vec<u8>,
         now: Instant,
     ) {
-        // Authenticate ALL `admin:*` events case-insensitively (`SEC-22`).
+        // Handle reserved internal `__am:*` system events exclusively in Rust before Lua dispatch!
         let name_lc = name.to_ascii_lowercase();
+        if name_lc.starts_with(RESERVED_SYSTEM_EVENT_PREFIX) {
+            if target == EventTarget::Server && name == EVENT_RPC_REQUEST {
+                self.handle_rpc_request(sender_id, &payload, now);
+                return;
+            }
+            tracing::warn!(
+                security_event = "reserved_system_event_spoof",
+                %sender_id,
+                event = %name,
+                "rejected client NetEvent targeting reserved __am:* namespace"
+            );
+            let policy = self.config.rate_limit;
+            if let Some(action) = self
+                .clients
+                .get_mut(&sender_id)
+                .map(|c| c.guard.record_violation(4, &policy, now))
+            {
+                self.apply_client_strike_action(
+                    sender_id,
+                    "reserved system event spoof",
+                    action,
+                );
+            }
+            return;
+        }
+
+        // Authenticate ALL `admin:*` events case-insensitively (`SEC-22`) via admin_identities or ACE!
         if name_lc.starts_with("admin:") {
             let Some((identity_id, src_ip)) = self
                 .clients
@@ -6264,12 +6680,9 @@ impl Server {
             else {
                 return;
             };
-            if !is_authorized_admin(
-                &identity_id,
-                src_ip,
-                &self.config.admin_identities,
-                self.config.allow_loopback_admin,
-            ) {
+            let ace_allowed = self.is_client_ace_allowed(sender_id, &format!("event.{name_lc}"))
+                || self.is_client_ace_allowed(sender_id, "admin.*");
+            if !ace_allowed {
                 tracing::warn!(
                     security_event = "unauthorized_admin",
                     %sender_id,

@@ -1,10 +1,30 @@
 [resource]
+api_version = 1
 name = "americasm-lib"
-version = "1.0.0"
-author = "CTA Core"
+version = "2.0.0"
+author = "AmericasM Core"
+description = "Standard AmericasM V2 framework developer kit (lib.callback, lib.zones, lib.math, lib.table, lib.cache, lib.notify, lib.showTextUI, lib.blips, lib.markers)"
 dependencies = []
 
 [scripts]
-shared = ["shared/config.lua"]
+shared = ["shared/config.lua", "init.lua"]
 server = ["server/main.lua"]
 client = ["client/main.lua"]
+
+[exports]
+server = [
+    { name = "RegisterCallback", params = ["name: string", "handler: fun(source: integer, ...: any): any"], returns = "boolean", description = "Legacy V1 callback registration (use lib.callback.register in V2)." },
+    { name = "InvokeCallback", params = ["name: string", "src: integer", "args: any[]"], returns = "table", description = "Invokes a registered V1 callback synchronously." },
+    { name = "HasCallback", params = ["name: string"], returns = "boolean", description = "Returns true if a V1 callback name is registered." },
+    { name = "GetCallbackCount", params = [], returns = "integer", description = "Returns count of registered V1 callbacks." },
+    { name = "Notify", params = ["target: integer", "message: string"], returns = "boolean", description = "Sends a client notification to target player or -1 (broadcast)." },
+]
+client = [
+    { name = "TriggerCallback", params = ["name: string", "...: any"], returns = "integer", description = "Legacy V1 client callback trigger (use lib.callback.await in V2)." },
+    { name = "GetCallbackResult", params = ["reqId: integer"], returns = "table?", description = "Reads a completed V1 callback response." },
+    { name = "RegisterInteractZone", params = ["id: string", "x: number", "y: number", "z: number", "radius?: number", "prompt?: string", "eventName?: string"], returns = "boolean", description = "Registers a legacy V1 [E] interact zone." },
+    { name = "RemoveInteractZone", params = ["id: string"], returns = "boolean", description = "Removes a legacy V1 interact zone." },
+    { name = "FindNearestZone", params = ["px: number", "py: number", "pz: number"], returns = "table?", description = "Finds the nearest legacy V1 interact zone." },
+    { name = "Notify", params = ["text: string"], returns = "boolean", description = "Shows a client toast notification." },
+    { name = "HelpText", params = ["text: string"], returns = "boolean", description = "Shows a client contextual help prompt." },
+]

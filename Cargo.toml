@@ -17,6 +17,7 @@ members = [
     "apps/americasm-installer",
     "apps/americasm-diag",
     "tools/americasm-api-docgen",
+    "tools/americasm-cli",
 ]
 
 [workspace.package]
@@ -30,8 +31,10 @@ publish = false
 # Internal crates
 americasm-proto = { path = "crates/americasm-proto" }
 americasm-aob = { path = "crates/americasm-aob" }
+americasm-api-docgen = { path = "tools/americasm-api-docgen" }
 americasm-browser = { path = "crates/americasm-browser" }
 americasm-hook = { path = "crates/americasm-hook" }
+americasm-nui = { path = "crates/americasm-nui" }
 americasm-resources = { path = "crates/americasm-resources" }
 americasm-scripting = { path = "crates/americasm-scripting" }
 americasm-script-lua = { path = "crates/americasm-script-lua" }

@@ -13,6 +13,9 @@ use mlua::{Lua, Value};
 pub const MAX_LUA_CONVERT_NODES: usize = 4_096;
 
 /// Converts an `mlua::Value` into a bounded [`ScriptValue`].
+///
+/// Explicitly rejects non-serializable Lua types (`Function`, `Thread`, `UserData`,
+/// `LightUserData`, `Error`) instead of silently coercing them to `Null`.
 pub fn lua_to_script_value(val: Value, depth: usize) -> Result<ScriptValue, mlua::Error> {
     let mut nodes = 0usize;
     lua_to_script_value_budgeted(val, depth, &mut nodes)
@@ -93,7 +96,25 @@ fn lua_to_script_value_budgeted(
                 Ok(ScriptValue::Map(map))
             }
         }
-        _ => Ok(ScriptValue::Null),
+        Value::Function(_) => Err(mlua::Error::RuntimeError(
+            "cannot pass Lua function across VM or network boundary; use RegisterServerCallback or resource.toml [imports]"
+                .to_owned(),
+        )),
+        Value::Thread(_) => Err(mlua::Error::RuntimeError(
+            "cannot pass Lua coroutine thread across VM or network boundary".to_owned(),
+        )),
+        Value::UserData(_) => Err(mlua::Error::RuntimeError(
+            "cannot pass Lua userdata across VM or network boundary".to_owned(),
+        )),
+        Value::LightUserData(_) => Err(mlua::Error::RuntimeError(
+            "cannot pass Lua light userdata across VM or network boundary".to_owned(),
+        )),
+        Value::Error(err) => Err(mlua::Error::RuntimeError(format!(
+            "cannot pass Lua error across VM or network boundary: {err}"
+        ))),
+        Value::Other(_) => Err(mlua::Error::RuntimeError(
+            "cannot pass unsupported Lua value across VM or network boundary".to_owned(),
+        )),
     }
 }
 
@@ -147,6 +168,15 @@ pub fn bag_to_lua_value(lua: &Lua, val: &BagValue) -> Result<Value, mlua::Error>
             }
             Ok(Value::String(lua.create_string(b)?))
         }
+    }
+}
+
+/// Formats a [`BagTarget`] into its canonical Lua bag name (`"global"`, `"player:<id>"`, `"entity:<id>"`).
+pub fn format_bag_target(target: BagTarget) -> String {
+    match target {
+        BagTarget::Global => "global".to_owned(),
+        BagTarget::Player(pid) => format!("player:{}", pid.raw()),
+        BagTarget::Entity(nid) => format!("entity:{}", nid.raw()),
     }
 }
 

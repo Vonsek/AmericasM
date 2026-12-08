@@ -5,11 +5,12 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Generates Markdown API reference and LuaLS ---@meta stubs (cta_natives.lua) directly from americasm-scripting Rust bindings."
+description = "Generates Markdown API reference and LuaLS ---@meta stubs (americasm_natives.lua + cta_natives.lua) directly from americasm-scripting Rust bindings and resource [exports]."
 
 [lints]
 workspace = true
 
 [dependencies]
 clap.workspace = true
+americasm-resources.workspace = true
 americasm-scripting.workspace = true

@@ -6,16 +6,16 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use americasm_proto::{BagTarget, BagValue, PlayerId, ShopZone, StateBagStore};
 use americasm_resources::{ManifestDiff, ResourceCatalog, ResourceError};
 use americasm_script_lua::LuaScriptRuntime;
 use americasm_script_lua::sandbox::LuaSandboxConfig;
 use americasm_scripting::{
-    DbBridge, DeferralAction, EconomyBridge, HttpBridge, InMemoryHostApi, OutboundEvent,
-    ResourceMetrics, RoutingBucketOp, ScriptError, ScriptEvent, ScriptHostApi, ScriptRuntime,
-    ScriptSide, ScriptValue, decode_script_args,
+    AceEngine, CapabilityPolicy, DbBridge, DeferralAction, EconomyBridge, HttpBridge,
+    InMemoryHostApi, OutboundEvent, ResourceMetrics, RoutingBucketOp, ScriptError, ScriptEvent,
+    ScriptHostApi, ScriptRuntime, ScriptSide, ScriptValue, decode_script_args,
 };
 
 /// Built-in reliable NetEvent name broadcast on resource hot-reload with BLAKE3 delta JSON.
@@ -54,6 +54,43 @@ impl ResourceManager {
 
     pub fn runtime(&self) -> &LuaScriptRuntime {
         &self.runtime
+    }
+
+    pub fn host(&self) -> &InMemoryHostApi {
+        &self.host
+    }
+
+    /// Returns the shared [`AceEngine`] used for command/script/admin permission checks.
+    pub fn ace(&self) -> Arc<Mutex<AceEngine>> {
+        self.host.ace()
+    }
+
+    /// Configures server-level capability allowlists enforced on `api_version >= 2` resources.
+    pub fn set_capability_policy(&self, policy: CapabilityPolicy) {
+        self.host.set_capability_policy(policy);
+    }
+
+    /// Evaluates whether a connected player's verified Ed25519 identity is allowed `object`.
+    pub fn is_player_ace_allowed(&self, player_id: PlayerId, object: &str) -> bool {
+        self.host.is_player_ace_allowed(player_id, object)
+    }
+
+    /// Dispatches a client->server RPC request (`__am:rpc:req`) to the registered server callback.
+    pub fn dispatch_server_callback(
+        &mut self,
+        sender: PlayerId,
+        req_id: u32,
+        name: &str,
+        args: Vec<ScriptValue>,
+    ) -> Result<(bool, ScriptValue), ScriptError> {
+        if self.catalog.running().is_empty() {
+            return Ok((
+                false,
+                ScriptValue::Str(format!("unknown server callback '{name}'")),
+            ));
+        }
+        self.runtime
+            .dispatch_server_callback(sender, req_id, name, args, &self.host)
     }
 
     /// Attaches (or clears) a host SQLite [`DbBridge`] for server-side Lua `DbQuery` / `DbExecute`.
@@ -126,7 +163,13 @@ impl ResourceManager {
         let mut started_names = Vec::with_capacity(bundles.len());
         for bundle in bundles {
             let rname = bundle.name().to_owned();
+            self.host.register_resource_capabilities(
+                &rname,
+                bundle.manifest.resource.api_version,
+                bundle.manifest.capabilities,
+            );
             if let Err(err) = self.runtime.load_resource(&bundle, &self.host) {
+                let _ = self.host.dispose_resource(&rname);
                 self.catalog.stop(&rname);
                 return Err(err);
             }
@@ -151,7 +194,7 @@ impl ResourceManager {
         self.start(name)
     }
 
-    /// Stops a running resource and unloads its isolated Lua 5.4 VM.
+    /// Stops a running resource, unloads its isolated Lua 5.4 VM, and deterministically disposes all handles.
     pub fn stop(&mut self, name: &str) -> Result<bool, ScriptError> {
         if !self.catalog.is_running(name) {
             return Ok(false);
@@ -164,8 +207,9 @@ impl ResourceManager {
             },
             &self.host,
         );
-        let _ = self.runtime.unload_resource(name);
-        self.host.clear_resource_registrations(name);
+        if self.runtime.unload_resource_with_host(name, &self.host).is_err() {
+            let _ = self.host.dispose_resource(name);
+        }
         self.catalog.stop(name);
         Ok(true)
     }
@@ -185,11 +229,18 @@ impl ResourceManager {
                 },
                 &self.host,
             );
-            let _ = self.runtime.unload_resource(name);
-            self.host.clear_resource_registrations(name);
+            if self.runtime.unload_resource_with_host(name, &self.host).is_err() {
+                let _ = self.host.dispose_resource(name);
+            }
         }
         let (bundle, diff) = self.catalog.reload_resource(name)?;
+        self.host.register_resource_capabilities(
+            name,
+            bundle.manifest.resource.api_version,
+            bundle.manifest.capabilities,
+        );
         if let Err(err) = self.runtime.load_resource(&bundle, &self.host) {
+            let _ = self.host.dispose_resource(name);
             self.catalog.stop(name);
             return Err(err);
         }

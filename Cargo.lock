@@ -46,6 +46,7 @@ dependencies = [
 name = "americasm-api-docgen"
 version = "1.1.5"
 dependencies = [
+ "americasm-resources",
  "americasm-scripting",
  "clap",
 ]
@@ -56,6 +57,22 @@ version = "1.1.5"
 dependencies = [
  "americasm-proto",
  "thiserror",
+]
+
+[[package]]
+name = "americasm-cli"
+version = "1.1.5"
+dependencies = [
+ "americasm-aob",
+ "americasm-api-docgen",
+ "americasm-nui",
+ "americasm-proto",
+ "americasm-resources",
+ "americasm-script-lua",
+ "americasm-scripting",
+ "clap",
+ "mlua",
+ "rusqlite",
 ]
 
 [[package]]

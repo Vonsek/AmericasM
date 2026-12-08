@@ -1,43 +1,72 @@
 //! Language-agnostic scripting runtime traits (`ScriptRuntime`, `ScriptHostApi`),
-//! bounded `ScriptValue` wire codec, coalesced State Bag queue, and canonical API
-//! metadata consumed by `tools/americasm-api-docgen`.
+//! bounded `ScriptValue` wire codec, coalesced State Bag queue, native ACE permission engine,
+//! deterministic `ResourceOwnershipRegistry`, and canonical API metadata consumed by
+//! `tools/americasm-api-docgen`.
 //!
 //! Contains **zero** unsafe code.
 
 #![forbid(unsafe_code)]
 
+pub mod ace;
 pub mod convar;
 pub mod db;
 pub mod docs;
 pub mod host;
+pub mod ownership;
 pub mod value;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use americasm_proto::{BagTarget, BagValue, EventTarget, NetEntityId, PlayerId, ShopZone};
 use americasm_resources::ResourceBundle;
 use thiserror::Error;
 
+pub use ace::{
+    AceEngine, AceRule, MAX_ACE_TOKEN_LEN, MAX_EPHEMERAL_ACE_PER_RESOURCE, ace_object_matches,
+    normalize_ace_token, parse_ace_principal_spec, parse_ace_rule_spec,
+};
+pub use americasm_resources::{CapabilitiesManifest, ResourceCapability};
 pub use convar::{
     ConvarEntry, ConvarStore, MAX_CONVAR_KEY_LEN, MAX_CONVAR_VAL_LEN, MAX_CONVARS,
     validate_convar_key, validate_convar_value,
 };
-
 pub use db::{
     DbBridge, DbRow, DbValue, MAX_DB_CELL_BYTES, MAX_DB_PARAMS, MAX_DB_QUERY_ROWS, MAX_DB_SQL_LEN,
     resource_db_table_prefix, validate_resource_sql,
 };
 pub use docs::{ApiDocEntry, ApiParamDoc, BUILTIN_API_DOCS};
 pub use host::{
-    CoalescedBagQueue, DeferralAction, DeferralKind, InMemoryHostApi, LocalPlayerSnapshot,
-    MAX_BLIPS_PER_RESOURCE, MAX_HUD_TEXT_BYTES, OutboundEvent, RoutingBucketOp, ScriptBlip,
-    ScriptCommand, ScriptHudNotice, ScriptKeyMapping,
+    CapabilityPolicy, CoalescedBagQueue, DeferralAction, DeferralKind, InMemoryHostApi,
+    LocalPlayerSnapshot, MAX_BLIPS_PER_RESOURCE, MAX_HUD_TEXT_BYTES, OutboundEvent,
+    RoutingBucketOp, ScriptBlip, ScriptCommand, ScriptHudNotice, ScriptKeyMapping,
 };
+pub use ownership::{DisposalReport, OwnedHandle, OwnedKind, ResourceOwnershipRegistry};
 pub use value::{
     BAG_STRUCTURED_MAGIC, MAX_EVENT_ARGS, MAX_EVENT_PAYLOAD_BYTES, MAX_VALUE_DEPTH, ScriptValue,
     decode_script_args, decode_script_value, encode_script_args, encode_script_value,
     validate_script_args,
 };
+
+/// Reserved prefix for internal AmericasM framework events (rejected in Lua `RegisterNetEvent`).
+pub const RESERVED_SYSTEM_EVENT_PREFIX: &str = "__am:";
+
+/// Reserved client->server RPC request NetEvent name (`[req_id, name, args]`).
+pub const EVENT_RPC_REQUEST: &str = "__am:rpc:req";
+
+/// Reserved server->client RPC response NetEvent name (`[req_id, ok, payload]`).
+pub const EVENT_RPC_RESPONSE: &str = "__am:rpc:res";
+
+/// Default timeout in milliseconds for `TriggerServerCallback` / `AwaitServerCallback`.
+pub const DEFAULT_RPC_TIMEOUT_MS: u64 = 10_000;
+
+/// Maximum permitted timeout in milliseconds for `AwaitServerCallback`.
+pub const MAX_RPC_TIMEOUT_MS: u64 = 30_000;
+
+/// Maximum concurrent in-flight server RPC requests permitted per connected player.
+pub const MAX_RPC_INFLIGHT_PER_PLAYER: usize = 16;
+
+/// Sustained per-player server RPC token-bucket refill rate (requests per second).
+pub const MAX_RPC_REQUESTS_PER_SEC: f64 = 20.0;
 
 /// Execution side of a script runtime (Server vs Client).
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -364,6 +393,127 @@ pub trait ScriptHostApi: Send + Sync {
         Vec::new()
     }
 
+    /// Verifies that `resource` is permitted to invoke capability `cap` under its manifest
+    /// (`api_version >= 2`) and server capability policy.
+    fn check_capability(
+        &self,
+        _resource: &str,
+        _cap: ResourceCapability,
+    ) -> Result<(), ScriptError> {
+        Ok(())
+    }
+
+    /// Returns the host's server-level [`CapabilityPolicy`].
+    fn capability_policy(&self) -> CapabilityPolicy {
+        CapabilityPolicy::default()
+    }
+
+    /// Optional shared [`AceEngine`] used for live synchronous ACE checks and mutations.
+    fn ace_engine(&self) -> Option<Arc<Mutex<AceEngine>>> {
+        None
+    }
+
+    /// Evaluates whether `player_id` is authorized for ACE `object` via its verified Ed25519 identity.
+    fn is_player_ace_allowed(&self, _player_id: PlayerId, _object: &str) -> bool {
+        false
+    }
+
+    /// Adds a resource-owned ephemeral ACE rule `(principal, object, allow)`.
+    fn add_ace(
+        &self,
+        _resource: &str,
+        _principal: &str,
+        _object: &str,
+        _allow: bool,
+    ) -> Result<(), ScriptError> {
+        Ok(())
+    }
+
+    /// Removes a resource-owned ephemeral ACE rule `(principal, object)`.
+    fn remove_ace(
+        &self,
+        _resource: &str,
+        _principal: &str,
+        _object: &str,
+    ) -> Result<bool, ScriptError> {
+        Ok(false)
+    }
+
+    /// Adds a resource-owned ephemeral principal link `child -> parent`.
+    fn add_principal(
+        &self,
+        _resource: &str,
+        _child: &str,
+        _parent: &str,
+    ) -> Result<bool, ScriptError> {
+        Ok(false)
+    }
+
+    /// Removes a resource-owned ephemeral principal link `child -> parent`.
+    fn remove_principal(
+        &self,
+        _resource: &str,
+        _child: &str,
+        _parent: &str,
+    ) -> Result<bool, ScriptError> {
+        Ok(false)
+    }
+
+    /// Registers a server-side RPC callback endpoint owned by `resource`.
+    fn register_server_callback(
+        &self,
+        _resource: &str,
+        _name: &str,
+    ) -> Result<OwnedHandle, ScriptError> {
+        Ok(OwnedHandle(0))
+    }
+
+    /// Enqueues a reserved `__am:rpc:res` reply to `target` for request `req_id`.
+    fn invoke_server_callback_reply(
+        &self,
+        resource: &str,
+        target: PlayerId,
+        req_id: u32,
+        ok: bool,
+        payload: ScriptValue,
+    ) -> Result<(), ScriptError> {
+        self.trigger_client_event(
+            resource,
+            EVENT_RPC_RESPONSE,
+            EventTarget::Player(target),
+            vec![
+                ScriptValue::Int(i64::from(req_id)),
+                ScriptValue::Bool(ok),
+                payload,
+            ],
+        )
+    }
+
+    /// Registers a reactive state bag change handler owned by `resource`.
+    fn add_state_bag_change_handler(
+        &self,
+        _resource: &str,
+        _watcher_id: u64,
+    ) -> Result<OwnedHandle, ScriptError> {
+        Ok(OwnedHandle(0))
+    }
+
+    /// Removes a previously registered state bag change handler owned by `resource`.
+    fn remove_state_bag_change_handler(&self, _resource: &str, _watcher_id: u64) -> bool {
+        false
+    }
+
+    /// Returns the active resource name if bound by the host (per-VM runtimes bind directly).
+    fn get_current_resource_name(&self) -> Option<String> {
+        None
+    }
+
+    /// Deterministically disposes every host handle, registration, focus lease, and ephemeral ACE
+    /// rule owned by `resource` on stop, restart, or watchdog quarantine.
+    fn dispose_resource(&self, _resource: &str) -> DisposalReport {
+        DisposalReport::default()
+    }
+
     /// Executes a parameterized read-only SQLite query (`SELECT`) inside `resource`'s table namespace.
     fn db_query(
         &self,
@@ -371,6 +521,7 @@ pub trait ScriptHostApi: Send + Sync {
         sql: &str,
         params: &[DbValue],
     ) -> Result<Vec<DbRow>, ScriptError> {
+        self.check_capability(resource, ResourceCapability::Db)?;
         let Some(bridge) = self.db_bridge() else {
             return Err(ScriptError::SandboxViolation(
                 "database bridge is not available on this host".to_owned(),
@@ -394,6 +545,7 @@ pub trait ScriptHostApi: Send + Sync {
         sql: &str,
         params: &[DbValue],
     ) -> Result<u64, ScriptError> {
+        self.check_capability(resource, ResourceCapability::Db)?;
         let Some(bridge) = self.db_bridge() else {
             return Err(ScriptError::SandboxViolation(
                 "database bridge is not available on this host".to_owned(),

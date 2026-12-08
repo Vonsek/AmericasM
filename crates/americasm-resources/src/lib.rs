@@ -14,8 +14,11 @@ use thiserror::Error;
 pub use graph::resolve_start_order;
 pub use index::{FileKind, IndexedFile, ManifestDiff, ResourceBundle, ResourceCatalog};
 pub use manifest::{
-    NuiManifest, ResourceManifest, ResourceMeta, ScriptsManifest, StreamManifest,
-    parse_resource_toml, resolve_confined_path, validate_relative_path,
+    CURRENT_API_VERSION, CapabilitiesManifest, DEFAULT_API_VERSION, DependencySpec,
+    ExportSignatureDoc, ExportsManifest, ImportsManifest, NuiLayer, NuiManifest,
+    ResourceCapability, ResourceManifest, ResourceMeta, ScriptsManifest, Semver, SemverComparator,
+    SemverOp, SemverReq, StreamManifest, parse_import_spec, parse_resource_toml,
+    resolve_confined_path, validate_relative_path, validate_resource_name,
 };
 
 /// Errors produced while parsing, validating, indexing, or ordering resources.
@@ -40,6 +43,21 @@ pub enum ResourceError {
         resource: String,
         dependency: String,
     },
+    #[error(
+        "resource '{resource}' requires '{dependency} {required}', but found version '{found}'"
+    )]
+    IncompatibleDependencyVersion {
+        resource: String,
+        dependency: String,
+        required: String,
+        found: String,
+    },
     #[error("dependency cycle detected: {}", .0.join(" -> "))]
     DependencyCycle(Vec<String>),
+    #[error("invalid import '{import}' in resource '{resource}': {reason}")]
+    InvalidImport {
+        resource: String,
+        import: String,
+        reason: String,
+    },
 }

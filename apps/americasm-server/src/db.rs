@@ -42,7 +42,7 @@ pub const LUA_DB_TIMEOUT: Duration = Duration::from_millis(25);
 const FLUSH_DB_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Latest schema migration version applied by [`ServerDb`].
-pub const CURRENT_SCHEMA_VERSION: i64 = 4;
+pub const CURRENT_SCHEMA_VERSION: i64 = 5;
 
 /// Persisted world vehicle record stored in SQLite WAL (`world_vehicles`) so synced & parked
 /// vehicles survive player relogs and server restarts.
@@ -63,6 +63,8 @@ pub struct LoadedDbSnapshot {
     pub bans: Vec<BanEntry>,
     pub whitelist_ids: Vec<String>,
     pub world_vehicles: Vec<PersistedWorldVehicle>,
+    pub ace_principals: Vec<(String, String)>,
+    pub ace_rules: Vec<(String, String, bool)>,
     pub imported_legacy_characters: usize,
     pub imported_legacy_economy: usize,
     pub imported_legacy_bans: usize,
@@ -75,6 +77,10 @@ enum DbCommand {
     ReplaceBans(Vec<BanEntry>),
     ReplaceWhitelist(Vec<String>),
     ReplaceWorldVehicles(Vec<PersistedWorldVehicle>),
+    ReplaceAce {
+        principals: Vec<(String, String)>,
+        rules: Vec<(String, String, bool)>,
+    },
     Flush(mpsc::SyncSender<Result<(), String>>),
     Shutdown(mpsc::SyncSender<Result<(), String>>),
 }
@@ -136,6 +142,15 @@ impl ServerDbHandle {
     /// Non-blocking off-tick enqueue replacing the persisted world vehicles table snapshot.
     pub fn enqueue_replace_world_vehicles(&self, vehicles: Vec<PersistedWorldVehicle>) {
         self.try_enqueue(DbCommand::ReplaceWorldVehicles(vehicles), "world_vehicles");
+    }
+
+    /// Non-blocking off-tick enqueue replacing the persisted ACE principals & rules snapshot.
+    pub fn enqueue_replace_ace(
+        &self,
+        principals: Vec<(String, String)>,
+        rules: Vec<(String, String, bool)>,
+    ) {
+        self.try_enqueue(DbCommand::ReplaceAce { principals, rules }, "ace");
     }
 
     fn try_enqueue(&self, cmd: DbCommand, kind: &'static str) {
@@ -348,6 +363,8 @@ impl ServerDb {
         }
         snapshot.whitelist_ids = load_whitelist(&conn)?;
         snapshot.world_vehicles = load_world_vehicles(&conn)?;
+        snapshot.ace_principals = load_ace_principals(&conn)?;
+        snapshot.ace_rules = load_ace_rules(&conn)?;
 
         // Open a dedicated WAL-mode SQLite connection exclusively for sandboxed Lua queries so
         // `lua_interrupt.interrupt()` on a slow Lua query can NEVER abort authoritative persistence!
@@ -410,6 +427,14 @@ impl ServerDb {
 
     pub fn enqueue_replace_world_vehicles(&self, vehicles: Vec<PersistedWorldVehicle>) {
         self.handle.enqueue_replace_world_vehicles(vehicles);
+    }
+
+    pub fn enqueue_replace_ace(
+        &self,
+        principals: Vec<(String, String)>,
+        rules: Vec<(String, String, bool)>,
+    ) {
+        self.handle.enqueue_replace_ace(principals, rules);
     }
 
     pub fn flush(&self) -> Result<(), String> {
@@ -613,6 +638,35 @@ fn run_migrations(conn: &mut Connection) -> Result<i64, String> {
             .map_err(|e| format!("migration v4 commit failed: {e}"))?;
     }
 
+    if current < 5 {
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| format!("migration v5 begin failed: {e}"))?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS ace_principals (
+                 child_principal TEXT NOT NULL,
+                 parent_principal TEXT NOT NULL,
+                 created_unix_secs INTEGER NOT NULL,
+                 PRIMARY KEY (child_principal, parent_principal)
+             );
+             CREATE TABLE IF NOT EXISTS ace_rules (
+                 principal TEXT NOT NULL,
+                 object TEXT NOT NULL,
+                 allow INTEGER NOT NULL,
+                 created_unix_secs INTEGER NOT NULL,
+                 PRIMARY KEY (principal, object)
+             );",
+        )
+        .map_err(|e| format!("migration v5 DDL failed: {e}"))?;
+        tx.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, name, applied_unix_secs) VALUES (?1, ?2, ?3)",
+            params![5i64, "005_ace_tables", now_unix_i64()],
+        )
+        .map_err(|e| format!("migration v5 record failed: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("migration v5 commit failed: {e}"))?;
+    }
+
     Ok(CURRENT_SCHEMA_VERSION)
 }
 
@@ -632,7 +686,8 @@ fn worker_loop(mut conn: Connection, rx: mpsc::Receiver<DbCommand>, inner: Arc<D
             | DbCommand::UpsertEconomy(_)
             | DbCommand::ReplaceBans(_)
             | DbCommand::ReplaceWhitelist(_)
-            | DbCommand::ReplaceWorldVehicles(_) => {
+            | DbCommand::ReplaceWorldVehicles(_)
+            | DbCommand::ReplaceAce { .. } => {
                 let mut batch = Vec::with_capacity(8);
                 batch.push(cmd);
                 while batch.len() < MAX_WRITE_BATCH {
@@ -642,7 +697,8 @@ fn worker_loop(mut conn: Connection, rx: mpsc::Receiver<DbCommand>, inner: Arc<D
                             | DbCommand::UpsertEconomy(_)
                             | DbCommand::ReplaceBans(_)
                             | DbCommand::ReplaceWhitelist(_)
-                            | DbCommand::ReplaceWorldVehicles(_)),
+                            | DbCommand::ReplaceWorldVehicles(_)
+                            | DbCommand::ReplaceAce { .. }),
                         ) => batch.push(next),
                         Ok(other) => {
                             deferred = Some(other);
@@ -724,6 +780,9 @@ fn apply_write_batch(conn: &mut Connection, batch: Vec<DbCommand>) -> Result<(),
             DbCommand::ReplaceBans(entries) => replace_bans_in_tx(&tx, &entries)?,
             DbCommand::ReplaceWhitelist(ids) => replace_whitelist_in_tx(&tx, &ids, now)?,
             DbCommand::ReplaceWorldVehicles(vehs) => replace_world_vehicles_in_tx(&tx, &vehs, now)?,
+            DbCommand::ReplaceAce { principals, rules } => {
+                replace_ace_in_tx(&tx, &principals, &rules, now)?;
+            }
             _ => {}
         }
     }
@@ -1062,6 +1121,73 @@ fn load_world_vehicles(conn: &Connection) -> Result<Vec<PersistedWorldVehicle>, 
     Ok(out)
 }
 
+fn replace_ace_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    principals: &[(String, String)],
+    rules: &[(String, String, bool)],
+    now: i64,
+) -> Result<(), String> {
+    tx.execute("DELETE FROM ace_principals", [])
+        .map_err(|e| format!("clear ace_principals failed: {e}"))?;
+    tx.execute("DELETE FROM ace_rules", [])
+        .map_err(|e| format!("clear ace_rules failed: {e}"))?;
+    for (child, parent) in principals {
+        tx.execute(
+            "INSERT OR IGNORE INTO ace_principals (child_principal, parent_principal, created_unix_secs)
+             VALUES (?1, ?2, ?3)",
+            params![child, parent, now],
+        )
+        .map_err(|e| format!("insert ace_principal '{child}' -> '{parent}' failed: {e}"))?;
+    }
+    for (principal, object, allow) in rules {
+        tx.execute(
+            "INSERT OR REPLACE INTO ace_rules (principal, object, allow, created_unix_secs)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![principal, object, i64::from(*allow), now],
+        )
+        .map_err(|e| format!("insert ace_rule '{principal}' '{object}' failed: {e}"))?;
+    }
+    Ok(())
+}
+
+fn load_ace_principals(conn: &Connection) -> Result<Vec<(String, String)>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT child_principal, parent_principal FROM ace_principals ORDER BY child_principal ASC, parent_principal ASC",
+        )
+        .map_err(|e| format!("prepare load_ace_principals failed: {e}"))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(|e| format!("query load_ace_principals failed: {e}"))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|e| format!("decode ace_principal row failed: {e}"))?);
+    }
+    Ok(out)
+}
+
+fn load_ace_rules(conn: &Connection) -> Result<Vec<(String, String, bool)>, String> {
+    let mut stmt = conn
+        .prepare("SELECT principal, object, allow FROM ace_rules ORDER BY principal ASC, object ASC")
+        .map_err(|e| format!("prepare load_ace_rules failed: {e}"))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)? != 0,
+            ))
+        })
+        .map_err(|e| format!("query load_ace_rules failed: {e}"))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|e| format!("decode ace_rule row failed: {e}"))?);
+    }
+    Ok(out)
+}
+
 fn exec_lua_query(
     conn: &Connection,
     resource: &str,
@@ -1319,6 +1445,56 @@ mod tests {
             snap.whitelist_ids,
             vec!["cta:00000000000000000000000000000001".to_owned()]
         );
+        let _ = db2.shutdown();
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn migration_v5_persists_ace_tables_and_blocks_lua_sql_access() {
+        let tmp = std::env::temp_dir().join(format!("larp_db_v5_ace_{}.db", std::process::id()));
+        let _ = fs::remove_file(&tmp);
+        let (mut db, snap) = ServerDb::open(&tmp, None, None, None).expect("open v5 db");
+        assert_eq!(snap.schema_version, CURRENT_SCHEMA_VERSION);
+        assert_eq!(CURRENT_SCHEMA_VERSION, 5);
+
+        let handle = db.handle();
+        assert!(
+            handle
+                .query("evilmod", "SELECT * FROM ace_principals", &[])
+                .is_err()
+        );
+        assert!(
+            handle
+                .query("evilmod", "SELECT * FROM ace_rules", &[])
+                .is_err()
+        );
+
+        db.enqueue_replace_ace(
+            vec![
+                ("identifier.cta:abc123".to_owned(), "group.mod".to_owned()),
+                ("group.admin".to_owned(), "group.mod".to_owned()),
+            ],
+            vec![
+                ("group.mod".to_owned(), "command.kick".to_owned(), true),
+                ("group.mod".to_owned(), "admin.nuke".to_owned(), false),
+            ],
+        );
+        db.flush().expect("flush ace tables");
+        db.shutdown().expect("shutdown");
+
+        let (mut db2, snap2) = ServerDb::open(&tmp, None, None, None).expect("reopen v5 db");
+        assert_eq!(snap2.ace_principals.len(), 2);
+        assert_eq!(snap2.ace_rules.len(), 2);
+        assert!(snap2.ace_rules.contains(&(
+            "group.mod".to_owned(),
+            "command.kick".to_owned(),
+            true
+        )));
+        assert!(snap2.ace_rules.contains(&(
+            "group.mod".to_owned(),
+            "admin.nuke".to_owned(),
+            false
+        )));
         let _ = db2.shutdown();
         let _ = fs::remove_file(&tmp);
     }

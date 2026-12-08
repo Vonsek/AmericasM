@@ -6,8 +6,9 @@
 //! - Downloads asset bytes (`/asset/<blake3>`) on a non-blocking background thread so game FPS
 //!   never stalls, verifying every payload against LMP2-authenticated `(blake3, size)`.
 //! - Stores verified assets exclusively inside `<data-mp>\resource-cache\<blake3>`.
-//! - Runs client & shared Lua 5.4 scripts inside `LuaScriptRuntime` with a strict `< 0.5 ms` tick
-//!   watchdog (`warn_budget_us = 250`, `hard_budget_us = 480`).
+//! - Feeds live `LocalPlayerSnapshot` directly into `InMemoryHostApi` + `LuaScriptRuntime`
+//!   (zero fake Lua prelude shims, real Rust `ScriptBlip` handles, native `__am:rpc:*` RPC,
+//!   static `@dep/path` imports, and deterministic `ResourceOwnershipRegistry` teardown).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, Read, Write};
@@ -19,83 +20,22 @@ use std::time::{Duration, Instant};
 
 use americasm_proto::{BagTarget, BagValue, PlayerId, ServerProfile, ShopZone, StateBagStore};
 use americasm_resources::{
-    FileKind, IndexedFile, NuiManifest, ResourceBundle, ResourceManifest, ResourceMeta,
-    ScriptsManifest, StreamManifest, parse_resource_toml, validate_relative_path,
+    CapabilitiesManifest, ExportsManifest, FileKind, ImportsManifest, IndexedFile, NuiLayer,
+    NuiManifest, ResourceBundle, ResourceManifest, ResourceMeta, ScriptsManifest, StreamManifest,
+    parse_resource_toml, validate_relative_path,
 };
 use americasm_script_lua::LuaScriptRuntime;
 use americasm_script_lua::sandbox::{DEFAULT_MEMORY_LIMIT_BYTES, LuaSandboxConfig};
 use americasm_scripting::{
-    InMemoryHostApi, OutboundEvent, ScriptEvent, ScriptRuntime, ScriptSide, ScriptValue,
-    decode_script_args, encode_script_args,
+    EVENT_RPC_RESPONSE, InMemoryHostApi, LocalPlayerSnapshot, OutboundEvent, ScriptBlip,
+    ScriptEvent, ScriptHostApi, ScriptRuntime, ScriptSide, ScriptValue, decode_script_args,
+    encode_script_args,
 };
 use americasm_vfs::{MountTable, ResourceCacheStore, vfs_budget_bytes};
 
 pub const EVENT_RESOURCE_HOT_RELOAD: &str = "cta:resource_hot_reload";
 pub const MAX_TOAST_TEXT_CHARS: usize = 180;
 pub const MAX_HELP_TEXT_CHARS: usize = 160;
-
-const NATIVE_EV_NOTIFY: &str = "__cta_native:notify";
-const NATIVE_EV_HELP_TEXT: &str = "__cta_native:help_text";
-
-const CLIENT_NATIVES_PRELUDE_LUA: &str = r#"
-local __cta_orig_get_player_coords = GetPlayerCoords
-
-function GetPlayerCoords(playerId)
-    if playerId == nil then
-        local x = GlobalState.__cta_lp_x
-        if x == nil then return nil end
-        return x, GlobalState.__cta_lp_y or 0.0, GlobalState.__cta_lp_z or 0.0
-    end
-    if __cta_orig_get_player_coords then
-        return __cta_orig_get_player_coords(playerId)
-    end
-    return nil
-end
-
-function GetPlayerHeading()
-    return GlobalState.__cta_lp_heading or 0.0
-end
-
-function GetPlayerHealth()
-    return GlobalState.__cta_lp_health or 200.0
-end
-
-function IsPlayerInVehicle()
-    return GlobalState.__cta_lp_in_veh == true
-end
-
-function GetCurrentShopZone()
-    local id = GlobalState.__cta_lp_shop_id
-    if id == nil then return nil end
-    return {
-        id = id,
-        name = GlobalState.__cta_lp_shop_name or "",
-        kind = GlobalState.__cta_lp_shop_kind or "clothing",
-        x = GlobalState.__cta_lp_shop_x or 0.0,
-        y = GlobalState.__cta_lp_shop_y or 0.0,
-        z = GlobalState.__cta_lp_shop_z or 0.0,
-        radius = GlobalState.__cta_lp_shop_radius or 0.0,
-    }
-end
-
-function AddBlipForCoord(x, y, z, label)
-    return nil
-end
-
-function RemoveBlip(id)
-    return false
-end
-
-function ShowNotification(text)
-    if text == nil then return end
-    TriggerEvent("__cta_native:notify", tostring(text))
-end
-
-function ShowHelpText(text)
-    if text == nil then return end
-    TriggerEvent("__cta_native:help_text", tostring(text))
-end
-"#;
 
 #[derive(Clone, Debug)]
 pub struct LocalPlayerNativeState {
@@ -148,7 +88,7 @@ pub fn verify_authenticated_asset_bytes(
 
 pub fn infer_file_kind_from_path(rel_path: &str) -> FileKind {
     let lower = rel_path.to_ascii_lowercase();
-    if lower.starts_with("shared/") || lower.ends_with(".shared.lua") {
+    if lower.starts_with('@') || lower.starts_with("shared/") || lower.ends_with(".shared.lua") {
         FileKind::SharedScript
     } else if lower.starts_with("stream/") {
         FileKind::StreamAsset
@@ -230,7 +170,6 @@ pub struct ClientResourceManager {
     cached_hit_count: usize,
     pending_notifications: Vec<String>,
     pending_help_text: Option<String>,
-    prelude_path: Option<PathBuf>,
 }
 
 impl Default for ClientResourceManager {
@@ -265,7 +204,6 @@ impl ClientResourceManager {
             cached_hit_count: 0,
             pending_notifications: Vec::new(),
             pending_help_text: None,
-            prelude_path: None,
         }
     }
 
@@ -275,6 +213,26 @@ impl ClientResourceManager {
 
     pub fn loaded_resources(&self) -> Vec<String> {
         self.runtime.loaded_resources()
+    }
+
+    /// Returns all active resource-owned coordinate blips registered via native `AddBlipForCoord`.
+    pub fn active_blips(&self) -> Vec<ScriptBlip> {
+        self.host.blips()
+    }
+
+    /// Returns active owned handle count for `resource` in the client `ResourceOwnershipRegistry`.
+    pub fn owned_handle_count(&self, resource: &str) -> usize {
+        self.host.owned_handle_count(resource)
+    }
+
+    /// Returns total pending client RPC waiters across loaded VMs.
+    pub fn pending_rpc_count(&self) -> usize {
+        self.runtime.pending_rpc_count()
+    }
+
+    /// Reads a State Bag entry from the client's host snapshot (useful for diagnostics & tests).
+    pub fn get_state_bag(&self, target: BagTarget, key: &str) -> Option<BagValue> {
+        self.host.get_state_bag(target, key)
     }
 
     pub fn start_connect_sync(
@@ -365,6 +323,9 @@ impl ClientResourceManager {
     pub fn unload_all(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.syncing = false;
+        let _ = self
+            .runtime
+            .fail_pending_callbacks("disconnected", &self.host);
         let names: Vec<String> = self.active_bundles.keys().cloned().collect();
         for name in names {
             let _ = self.runtime.dispatch_event(
@@ -375,8 +336,13 @@ impl ClientResourceManager {
                 },
                 &self.host,
             );
-            let _ = self.runtime.unload_resource(&name);
-            self.host.clear_resource_registrations(&name);
+            if self
+                .runtime
+                .unload_resource_with_host(&name, &self.host)
+                .is_err()
+            {
+                let _ = self.host.dispose_resource(&name);
+            }
             self.vfs.unmount_resource(&name);
         }
         self.active_bundles.clear();
@@ -468,6 +434,21 @@ impl ClientResourceManager {
                 }
             }
         };
+        if name == EVENT_RPC_RESPONSE && sender_id == PlayerId::SERVER {
+            if args.len() >= 2
+                && let (ScriptValue::Int(req_i64), ScriptValue::Bool(ok)) = (&args[0], &args[1])
+                && let Ok(req_id) = u32::try_from(*req_i64)
+            {
+                let res_val = args.get(2).cloned().unwrap_or(ScriptValue::Null);
+                let _ = self.runtime.dispatch_server_callback_response(
+                    req_id,
+                    *ok,
+                    res_val,
+                    &self.host,
+                );
+            }
+            return self.drain_flush();
+        }
         let _ = self.runtime.dispatch_event(
             &ScriptEvent {
                 name: name.to_owned(),
@@ -513,16 +494,20 @@ impl ClientResourceManager {
                 } else {
                     &self.last_auth_manifest
                 };
-                bundle.files.iter().all(|(rel, idx)| {
-                    expected_auth
-                        .get(&name)
-                        .and_then(|files| files.get(rel))
-                        .is_some_and(|&(exp_hash, exp_size)| {
-                            exp_size == idx.size_bytes
-                                && blake3::Hash::from_bytes(exp_hash).to_hex().as_str()
-                                    == idx.blake3_hex
-                        })
-                })
+                bundle
+                    .files
+                    .iter()
+                    .chain(bundle.resolved_imports.iter())
+                    .all(|(rel, idx)| {
+                        expected_auth
+                            .get(&name)
+                            .and_then(|files| files.get(rel))
+                            .is_some_and(|&(exp_hash, exp_size)| {
+                                exp_size == idx.size_bytes
+                                    && blake3::Hash::from_bytes(exp_hash).to_hex().as_str()
+                                        == idx.blake3_hex
+                            })
+                    })
             };
             if !valid {
                 continue;
@@ -543,39 +528,85 @@ impl ClientResourceManager {
         );
     }
 
-    fn load_verified_bundle(&mut self, bundle: ResourceBundle) -> Result<(), String> {
+    /// Loads a verified [`ResourceBundle`] directly into the client runtime (resolving any static
+    /// `@<dep>/<path>` imports against already-loaded client bundles and verifying BLAKE3 hashes).
+    pub fn load_verified_bundle(&mut self, mut bundle: ResourceBundle) -> Result<(), String> {
         let name = bundle.name().to_owned();
         if self.active_bundles.contains_key(&name) {
-            let _ = self.runtime.unload_resource(&name);
-            self.host.clear_resource_registrations(&name);
+            let _ = self.runtime.dispatch_event(
+                &ScriptEvent {
+                    name: "onClientResourceStop".to_owned(),
+                    source: None,
+                    args: vec![ScriptValue::Str(name.clone())],
+                },
+                &self.host,
+            );
+            if self
+                .runtime
+                .unload_resource_with_host(&name, &self.host)
+                .is_err()
+            {
+                let _ = self.host.dispose_resource(&name);
+            }
             self.vfs.unmount_resource(&name);
         }
-        for file in bundle.files.values() {
-            if file.kind == FileKind::StreamAsset {
-                let _ = if !self.cache_dir.as_os_str().is_empty() {
-                    self.vfs.mount_file_in_root(
-                        &name,
-                        &file.rel_path,
-                        &file.blake3_hex,
-                        file.size_bytes,
-                        file.disk_path.clone(),
-                        &self.cache_dir,
-                    )
-                } else {
-                    self.vfs.mount_file(
-                        &name,
-                        &file.rel_path,
-                        &file.blake3_hex,
-                        file.size_bytes,
-                        file.disk_path.clone(),
-                    )
-                };
+
+        // Resolve any manifest `[imports]` that were not already embedded in `bundle.resolved_imports`
+        // strictly against already-active verified dependency bundles.
+        let needs_import_resolve = !bundle.manifest.imports.shared.is_empty()
+            || !bundle.manifest.imports.client.is_empty();
+        if needs_import_resolve {
+            let missing_any = bundle
+                .manifest
+                .imports
+                .shared
+                .iter()
+                .chain(bundle.manifest.imports.client.iter())
+                .any(|spec| !bundle.resolved_imports.contains_key(spec));
+            if missing_any {
+                bundle
+                    .resolve_imports_from(&self.active_bundles)
+                    .map_err(|e| e.to_string())?;
             }
         }
-        let has_scripts = !bundle.manifest.scripts.shared.is_empty()
-            || !bundle.manifest.scripts.client.is_empty();
-        if has_scripts {
+
+        let stream_allowed =
+            bundle.manifest.resource.api_version < 2 || bundle.manifest.capabilities.stream;
+        if stream_allowed {
             for file in bundle.files.values() {
+                if file.kind == FileKind::StreamAsset {
+                    let _ = if !self.cache_dir.as_os_str().is_empty() {
+                        self.vfs.mount_file_in_root(
+                            &name,
+                            &file.rel_path,
+                            &file.blake3_hex,
+                            file.size_bytes,
+                            file.disk_path.clone(),
+                            &self.cache_dir,
+                        )
+                    } else {
+                        self.vfs.mount_file(
+                            &name,
+                            &file.rel_path,
+                            &file.blake3_hex,
+                            file.size_bytes,
+                            file.disk_path.clone(),
+                        )
+                    };
+                }
+            }
+        }
+
+        let has_scripts = !bundle.manifest.scripts.shared.is_empty()
+            || !bundle.manifest.scripts.client.is_empty()
+            || !bundle.manifest.imports.shared.is_empty()
+            || !bundle.manifest.imports.client.is_empty();
+        if has_scripts {
+            for file in bundle
+                .files
+                .values()
+                .chain(bundle.resolved_imports.values())
+            {
                 if !matches!(file.kind, FileKind::ClientScript | FileKind::SharedScript) {
                     continue;
                 }
@@ -591,10 +622,17 @@ impl ClientResourceManager {
                     return Err("hash mismatch".to_owned());
                 }
             }
-            let instrumented = self.with_client_natives_prelude(&bundle)?;
+            self.host.register_resource_capabilities(
+                &name,
+                bundle.manifest.resource.api_version,
+                bundle.manifest.capabilities,
+            );
             self.runtime
-                .load_resource(&instrumented, &self.host)
-                .map_err(|e| e.to_string())?;
+                .load_resource(&bundle, &self.host)
+                .map_err(|e| {
+                    let _ = self.host.dispose_resource(&name);
+                    e.to_string()
+                })?;
             let _ = self.runtime.dispatch_event(
                 &ScriptEvent {
                     name: "onClientResourceStart".to_owned(),
@@ -613,62 +651,6 @@ impl ClientResourceManager {
         Ok(())
     }
 
-    fn ensure_prelude_file(&mut self) -> Result<PathBuf, String> {
-        let expected_hash = blake3::hash(CLIENT_NATIVES_PRELUDE_LUA.as_bytes());
-        let expected_hex = expected_hash.to_hex().to_string();
-        if let Some(ref p) = self.prelude_path
-            && std::fs::read(p)
-                .ok()
-                .is_some_and(|b| blake3::hash(&b) == expected_hash)
-        {
-            return Ok(p.clone());
-        }
-        let base_dir = if !self.cache_dir.as_os_str().is_empty() {
-            self.cache_dir.clone()
-        } else {
-            std::env::temp_dir().join(format!("asi-client-natives-{}", std::process::id()))
-        };
-        std::fs::create_dir_all(&base_dir).map_err(|e| e.to_string())?;
-        let path = base_dir.join(format!("__asi_natives_{}.lua", &expected_hex[..16]));
-        if !std::fs::read(&path)
-            .ok()
-            .is_some_and(|b| blake3::hash(&b) == expected_hash)
-        {
-            std::fs::write(&path, CLIENT_NATIVES_PRELUDE_LUA.as_bytes())
-                .map_err(|e| e.to_string())?;
-        }
-        self.prelude_path = Some(path.clone());
-        Ok(path)
-    }
-
-    fn with_client_natives_prelude(
-        &mut self,
-        bundle: &ResourceBundle,
-    ) -> Result<ResourceBundle, String> {
-        const PRELUDE_REL: &str = "__asi_client_natives.lua";
-        let prelude_disk = self.ensure_prelude_file()?;
-        let mut cloned = bundle.clone();
-        let blake3_hex = blake3::hash(CLIENT_NATIVES_PRELUDE_LUA.as_bytes())
-            .to_hex()
-            .to_string();
-        cloned.files.insert(
-            PRELUDE_REL.to_owned(),
-            IndexedFile {
-                rel_path: PRELUDE_REL.to_owned(),
-                blake3_hex,
-                size_bytes: CLIENT_NATIVES_PRELUDE_LUA.len() as u64,
-                kind: FileKind::SharedScript,
-                disk_path: prelude_disk,
-            },
-        );
-        cloned
-            .manifest
-            .scripts
-            .shared
-            .insert(0, PRELUDE_REL.to_owned());
-        Ok(cloned)
-    }
-
     fn sync_host_snapshot(
         &self,
         players: BTreeMap<PlayerId, [f32; 3]>,
@@ -676,123 +658,36 @@ impl ClientResourceManager {
         shop_zones: &[ShopZone],
         local_native: Option<&LocalPlayerNativeState>,
     ) {
+        let local_pid = players
+            .keys()
+            .next()
+            .copied()
+            .unwrap_or(PlayerId::SERVER);
         let player_map: HashMap<PlayerId, [f32; 3]> =
             players.iter().map(|(&id, &p)| (id, p)).collect();
         self.host.set_player_snapshot(players);
         self.host.set_shop_zones(shop_zones.to_vec());
         self.host.sync_state_bags_from(state_bags);
 
-        let mut bag_entries: Vec<(BagTarget, String, BagValue)> = state_bags
+        if let Some(lp) = local_native {
+            let snap = LocalPlayerSnapshot {
+                player_id: local_pid,
+                pos: lp.pos,
+                heading: lp.heading_deg.to_radians(),
+                health: lp.health,
+                in_vehicle: lp.in_vehicle,
+                current_shop_zone: lp.current_shop.clone(),
+            };
+            self.host.set_local_player_snapshot(snap.clone());
+            self.runtime.sync_local_player_snapshot(snap);
+        }
+
+        let bag_entries: Vec<(BagTarget, String, BagValue)> = state_bags
             .replicated_snapshot()
             .into_iter()
             .map(|d| (d.target, d.key, d.value))
             .collect();
-
-        if let Some(lp) = local_native {
-            bag_entries.push((
-                BagTarget::Global,
-                "__cta_lp_x".to_owned(),
-                BagValue::Float(f64::from(lp.pos[0])),
-            ));
-            bag_entries.push((
-                BagTarget::Global,
-                "__cta_lp_y".to_owned(),
-                BagValue::Float(f64::from(lp.pos[1])),
-            ));
-            bag_entries.push((
-                BagTarget::Global,
-                "__cta_lp_z".to_owned(),
-                BagValue::Float(f64::from(lp.pos[2])),
-            ));
-            bag_entries.push((
-                BagTarget::Global,
-                "__cta_lp_heading".to_owned(),
-                BagValue::Float(f64::from(lp.heading_deg)),
-            ));
-            bag_entries.push((
-                BagTarget::Global,
-                "__cta_lp_health".to_owned(),
-                BagValue::Float(f64::from(lp.health)),
-            ));
-            bag_entries.push((
-                BagTarget::Global,
-                "__cta_lp_in_veh".to_owned(),
-                BagValue::Bool(lp.in_vehicle),
-            ));
-            if let Some(shop) = &lp.current_shop {
-                bag_entries.push((
-                    BagTarget::Global,
-                    "__cta_lp_shop_id".to_owned(),
-                    BagValue::Str(shop.id.clone()),
-                ));
-                bag_entries.push((
-                    BagTarget::Global,
-                    "__cta_lp_shop_name".to_owned(),
-                    BagValue::Str(shop.name.clone()),
-                ));
-                bag_entries.push((
-                    BagTarget::Global,
-                    "__cta_lp_shop_kind".to_owned(),
-                    BagValue::Str(shop.kind.as_str().to_owned()),
-                ));
-                bag_entries.push((
-                    BagTarget::Global,
-                    "__cta_lp_shop_x".to_owned(),
-                    BagValue::Float(f64::from(shop.pos[0])),
-                ));
-                bag_entries.push((
-                    BagTarget::Global,
-                    "__cta_lp_shop_y".to_owned(),
-                    BagValue::Float(f64::from(shop.pos[1])),
-                ));
-                bag_entries.push((
-                    BagTarget::Global,
-                    "__cta_lp_shop_z".to_owned(),
-                    BagValue::Float(f64::from(shop.pos[2])),
-                ));
-                bag_entries.push((
-                    BagTarget::Global,
-                    "__cta_lp_shop_radius".to_owned(),
-                    BagValue::Float(f64::from(shop.radius)),
-                ));
-            } else {
-                bag_entries.push((
-                    BagTarget::Global,
-                    "__cta_lp_shop_id".to_owned(),
-                    BagValue::Null,
-                ));
-            }
-        }
         self.runtime.sync_host_cache(player_map, bag_entries);
-    }
-
-    fn handle_native_local_event(
-        &mut self,
-        name: &str,
-        args: &[ScriptValue],
-        flush: &mut ClientScriptFlush,
-    ) -> bool {
-        match name {
-            NATIVE_EV_NOTIFY => {
-                if let Some(ScriptValue::Str(raw)) = args.first() {
-                    let clean = sanitize_hud_text(raw, MAX_TOAST_TEXT_CHARS);
-                    if !clean.is_empty() {
-                        flush.notifications.push(clean);
-                    }
-                }
-                true
-            }
-            NATIVE_EV_HELP_TEXT => {
-                if let Some(ScriptValue::Str(raw)) = args.first() {
-                    let clean = sanitize_hud_text(raw, MAX_HELP_TEXT_CHARS);
-                    if !clean.is_empty() {
-                        flush.help_text = Some(clean);
-                    }
-                }
-                true
-            }
-            _ => false,
-        }
     }
 
     fn drain_flush(&mut self) -> ClientScriptFlush {
@@ -802,26 +697,19 @@ impl ClientResourceManager {
             help_text: self.pending_help_text.take(),
             ..Default::default()
         };
-        for ev in self.host.drain_outbound_events() {
-            match ev {
-                OutboundEvent::Server { name, args, .. } => {
-                    if let Ok(encoded) = encode_script_args(&args) {
-                        flush.server_events.push((name, encoded));
-                    }
+        for notice in self.host.drain_hud_notices() {
+            let limit = if notice.is_help {
+                MAX_HELP_TEXT_CHARS
+            } else {
+                MAX_TOAST_TEXT_CHARS
+            };
+            let clean = sanitize_hud_text(&notice.text, limit);
+            if !clean.is_empty() {
+                if notice.is_help {
+                    flush.help_text = Some(clean);
+                } else {
+                    flush.notifications.push(clean);
                 }
-                OutboundEvent::Local { name, args, .. } => {
-                    if !self.handle_native_local_event(&name, &args, &mut flush) {
-                        let _ = self.runtime.dispatch_event(
-                            &ScriptEvent {
-                                name,
-                                source: None,
-                                args,
-                            },
-                            &self.host,
-                        );
-                    }
-                }
-                OutboundEvent::Client { .. } => {}
             }
         }
         for ev in self.host.drain_outbound_events() {
@@ -832,17 +720,41 @@ impl ClientResourceManager {
                     }
                 }
                 OutboundEvent::Local { name, args, .. } => {
-                    let _ = self.handle_native_local_event(&name, &args, &mut flush);
+                    let _ = self.runtime.dispatch_event(
+                        &ScriptEvent {
+                            name,
+                            source: None,
+                            args,
+                        },
+                        &self.host,
+                    );
                 }
                 OutboundEvent::Client { .. } => {}
             }
         }
-        flush.state_bag_writes = self
-            .host
-            .drain_dirty_state_bags()
-            .into_iter()
-            .filter(|(_, key, _, _)| !key.starts_with("__cta_lp_"))
-            .collect();
+        for notice in self.host.drain_hud_notices() {
+            let limit = if notice.is_help {
+                MAX_HELP_TEXT_CHARS
+            } else {
+                MAX_TOAST_TEXT_CHARS
+            };
+            let clean = sanitize_hud_text(&notice.text, limit);
+            if !clean.is_empty() {
+                if notice.is_help {
+                    flush.help_text = Some(clean);
+                } else {
+                    flush.notifications.push(clean);
+                }
+            }
+        }
+        for ev in self.host.drain_outbound_events() {
+            if let OutboundEvent::Server { name, args, .. } = ev
+                && let Ok(encoded) = encode_script_args(&args)
+            {
+                flush.server_events.push((name, encoded));
+            }
+        }
+        flush.state_bag_writes = self.host.drain_dirty_state_bags();
         flush.logs.extend(self.host.drain_logs());
         flush
     }
@@ -920,6 +832,8 @@ fn run_sync_job(
             continue;
         }
         let mut files = BTreeMap::new();
+        let mut resolved_imports = BTreeMap::new();
+        let mut import_shared = Vec::new();
         let mut shared = Vec::new();
         let mut client = Vec::new();
         let mut nui_files = Vec::new();
@@ -1010,6 +924,20 @@ fn run_sync_job(
                 }
                 continue;
             }
+            if norm_path.starts_with('@') {
+                import_shared.push(norm_path.clone());
+                resolved_imports.insert(
+                    norm_path.clone(),
+                    IndexedFile {
+                        rel_path: norm_path,
+                        blake3_hex: expected_hex,
+                        size_bytes: expected_size,
+                        kind: FileKind::SharedScript,
+                        disk_path,
+                    },
+                );
+                continue;
+            }
             match kind {
                 FileKind::SharedScript => shared.push(norm_path.clone()),
                 FileKind::ClientScript => client.push(norm_path.clone()),
@@ -1030,65 +958,101 @@ fn run_sync_job(
         }
 
         if res_ok {
-            let (version, author, dependencies, ordered_shared, ordered_client) =
-                if let Some(decl) = parsed_toml {
-                    let keep_declared =
-                        |decl_list: &[String], fallback: &[String]| -> Vec<String> {
-                            let mut out = Vec::new();
-                            for p in decl_list {
-                                if let Ok(norm) = validate_relative_path(p)
-                                    && files.contains_key(&norm)
-                                    && !out.contains(&norm)
-                                {
-                                    out.push(norm);
-                                }
-                            }
-                            for p in fallback {
-                                if !out.contains(p) {
-                                    out.push(p.clone());
-                                }
-                            }
-                            out
-                        };
-                    (
-                        decl.resource.version,
-                        decl.resource.author,
-                        decl.resource.dependencies,
-                        keep_declared(&decl.scripts.shared, &shared),
-                        keep_declared(&decl.scripts.client, &client),
-                    )
-                } else {
-                    (
-                        "1.0.0".to_owned(),
-                        String::new(),
-                        Vec::new(),
-                        shared,
-                        client,
-                    )
+            let manifest = if let Some(decl) = parsed_toml {
+                let keep_declared = |decl_list: &[String], fallback: &[String]| -> Vec<String> {
+                    let mut out = Vec::new();
+                    for p in decl_list {
+                        if let Ok(norm) = validate_relative_path(p)
+                            && files.contains_key(&norm)
+                            && !out.contains(&norm)
+                        {
+                            out.push(norm);
+                        }
+                    }
+                    for p in fallback {
+                        if !out.contains(p) {
+                            out.push(p.clone());
+                        }
+                    }
+                    out
                 };
-            result.bundles.push(ResourceBundle {
-                root_dir: cache_dir.clone(),
-                manifest: ResourceManifest {
+                let mut ordered_import_shared = decl.imports.shared.clone();
+                for imp in &import_shared {
+                    if !ordered_import_shared.contains(imp)
+                        && !decl.imports.client.contains(imp)
+                    {
+                        ordered_import_shared.push(imp.clone());
+                    }
+                }
+                ResourceManifest {
                     resource: ResourceMeta {
+                        api_version: decl.resource.api_version,
                         name: res_name.clone(),
-                        version,
-                        author,
-                        dependencies,
+                        version: decl.resource.version,
+                        author: decl.resource.author,
+                        description: decl.resource.description,
+                        dependencies: decl.resource.dependencies,
+                    },
+                    capabilities: decl.capabilities,
+                    imports: ImportsManifest {
+                        shared: ordered_import_shared,
+                        server: Vec::new(),
+                        client: decl.imports.client,
                     },
                     scripts: ScriptsManifest {
-                        shared: ordered_shared,
+                        shared: keep_declared(&decl.scripts.shared, &shared),
                         server: Vec::new(),
-                        client: ordered_client,
+                        client: keep_declared(&decl.scripts.client, &client),
                     },
                     nui: NuiManifest {
-                        page: None,
+                        page: decl.nui.page,
+                        layer: decl.nui.layer,
+                        cursor_allowed: decl.nui.cursor_allowed,
                         files: nui_files,
                     },
                     stream: StreamManifest {
                         assets: stream_assets,
                     },
-                },
+                    exports: decl.exports,
+                }
+            } else {
+                ResourceManifest {
+                    resource: ResourceMeta {
+                        api_version: 1,
+                        name: res_name.clone(),
+                        version: "1.0.0".to_owned(),
+                        author: String::new(),
+                        description: String::new(),
+                        dependencies: Vec::new(),
+                    },
+                    capabilities: CapabilitiesManifest::default(),
+                    imports: ImportsManifest {
+                        shared: import_shared,
+                        server: Vec::new(),
+                        client: Vec::new(),
+                    },
+                    scripts: ScriptsManifest {
+                        shared,
+                        server: Vec::new(),
+                        client,
+                    },
+                    nui: NuiManifest {
+                        page: None,
+                        layer: NuiLayer::Modal,
+                        cursor_allowed: false,
+                        files: nui_files,
+                    },
+                    stream: StreamManifest {
+                        assets: stream_assets,
+                    },
+                    exports: ExportsManifest::default(),
+                }
+            };
+            result.bundles.push(ResourceBundle {
+                root_dir: cache_dir.clone(),
+                manifest,
                 files,
+                resolved_imports,
             });
         }
     }
@@ -1104,7 +1068,7 @@ fn run_sync_job(
                     .resource
                     .dependencies
                     .iter()
-                    .all(|d| loaded_names.contains(d))
+                    .all(|d| loaded_names.contains(&d.name))
                 {
                     loaded_names.insert(b.name().to_owned());
                     result.bundles.push(b);

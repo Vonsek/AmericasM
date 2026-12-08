@@ -120,3 +120,19 @@ admin_identities = []
 # Admin REST API & RCON bind addresses (listeners stay disabled until tokens/passwords are set).
 admin_api_bind = "127.0.0.1:30123"
 rcon_bind = "127.0.0.1:30121"
+
+[ace]
+# Persistent ACE principal inheritance links ("child -> parent" or "child parent"):
+# Example: ["identifier.cta:<hex> -> group.admin", "group.admin -> group.mod"]
+principals = []
+
+# Persistent ACE rules ("principal object allow|deny"):
+# Example: ["group.mod command.kick allow", "group.vip admin.* deny"]
+rules = []
+
+[capabilities]
+# Resources (api_version >= 2) permitted to make outbound PerformHttpRequest calls (in addition to webhook_allowed_hosts).
+allow_http_resources = []
+
+# Resources (api_version >= 2) permitted to mutate runtime ACE rules via AddAce / AddPrincipal.
+allow_ace_mutate_resources = ["americasm-permissions"]

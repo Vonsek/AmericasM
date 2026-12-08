@@ -799,4 +799,226 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         returns: "boolean, integer | string, integer?",
         example: "local ok, fromBal, toBal = TransferPlayerMoney(src, target, 'bank', 1500)",
     },
+    ApiDocEntry {
+        name: "GetCurrentResourceName",
+        category: "Resources",
+        side: "shared",
+        summary: "Returns the canonical name of the currently executing resource VM.",
+        params: &[],
+        returns: "string",
+        example: "local res = GetCurrentResourceName()",
+    },
+    ApiDocEntry {
+        name: "IsPlayerAceAllowed",
+        category: "Permissions",
+        side: "server",
+        summary: "Evaluates whether a connected player's verified Ed25519 identity is permitted for an ACE object (supports principal DAG inheritance, wildcards, and explicit-deny precedence).",
+        params: &[
+            ApiParamDoc {
+                name: "playerId",
+                lua_type: "integer",
+                description: "Connected player ID (`0` for server console, or `1..=65535`).",
+            },
+            ApiParamDoc {
+                name: "object",
+                lua_type: "string",
+                description: "ACE permission object (e.g. `'command.kick'`, `'admin.menu'`).",
+            },
+        ],
+        returns: "boolean",
+        example: "if IsPlayerAceAllowed(source, 'admin.menu') then print('allowed') end",
+    },
+    ApiDocEntry {
+        name: "AddAce",
+        category: "Permissions",
+        side: "server",
+        summary: "Adds a resource-owned ephemeral ACE rule (`allow` or `deny`); requires `ace_mutate = true` capability on `api_version = 2` resources and auto-revokes on resource stop/restart.",
+        params: &[
+            ApiParamDoc {
+                name: "principal",
+                lua_type: "string",
+                description: "Principal name (e.g. `'group.ems'`, `'identifier.cta:<hex>'`).",
+            },
+            ApiParamDoc {
+                name: "object",
+                lua_type: "string",
+                description: "ACE object or wildcard pattern (e.g. `'medical.revive'`, `'command.*'`).",
+            },
+            ApiParamDoc {
+                name: "allow",
+                lua_type: "boolean",
+                description: "True to allow, false for explicit deny (deny always takes precedence).",
+            },
+        ],
+        returns: "boolean",
+        example: "AddAce('group.ems', 'medical.revive', true)",
+    },
+    ApiDocEntry {
+        name: "RemoveAce",
+        category: "Permissions",
+        side: "server",
+        summary: "Removes an ephemeral ACE rule previously added by this resource; requires `ace_mutate = true` capability on `api_version = 2`.",
+        params: &[
+            ApiParamDoc {
+                name: "principal",
+                lua_type: "string",
+                description: "Principal name.",
+            },
+            ApiParamDoc {
+                name: "object",
+                lua_type: "string",
+                description: "ACE object pattern.",
+            },
+        ],
+        returns: "boolean",
+        example: "RemoveAce('group.ems', 'medical.revive')",
+    },
+    ApiDocEntry {
+        name: "AddPrincipal",
+        category: "Permissions",
+        side: "server",
+        summary: "Adds a resource-owned ephemeral principal inheritance link (`child` inherits from `parent`); requires `ace_mutate = true` capability on `api_version = 2`.",
+        params: &[
+            ApiParamDoc {
+                name: "child",
+                lua_type: "string",
+                description: "Child principal (e.g. `'identifier.cta:<hex>'` or `'group.admin'`).",
+            },
+            ApiParamDoc {
+                name: "parent",
+                lua_type: "string",
+                description: "Parent principal (e.g. `'group.mod'`).",
+            },
+        ],
+        returns: "boolean",
+        example: "AddPrincipal('group.admin', 'group.mod')",
+    },
+    ApiDocEntry {
+        name: "RemovePrincipal",
+        category: "Permissions",
+        side: "server",
+        summary: "Removes an ephemeral principal inheritance link previously added by this resource; requires `ace_mutate = true` capability on `api_version = 2`.",
+        params: &[
+            ApiParamDoc {
+                name: "child",
+                lua_type: "string",
+                description: "Child principal.",
+            },
+            ApiParamDoc {
+                name: "parent",
+                lua_type: "string",
+                description: "Parent principal.",
+            },
+        ],
+        returns: "boolean",
+        example: "RemovePrincipal('group.admin', 'group.mod')",
+    },
+    ApiDocEntry {
+        name: "RegisterServerCallback",
+        category: "RPC",
+        side: "server",
+        summary: "Registers a named server-side RPC handler callable from clients via TriggerServerCallback / AwaitServerCallback (auto-disposed on stop/restart).",
+        params: &[
+            ApiParamDoc {
+                name: "name",
+                lua_type: "string",
+                description: "Unique RPC callback name (e.g. `'coffee:buy'`).",
+            },
+            ApiParamDoc {
+                name: "handler",
+                lua_type: "fun(source: integer, ...: any): any",
+                description: "Server handler receiving caller PlayerId and request arguments.",
+            },
+        ],
+        returns: "boolean",
+        example: "RegisterServerCallback('shop:price', function(src, item) return { ok = true, price = 12 } end)",
+    },
+    ApiDocEntry {
+        name: "TriggerServerCallback",
+        category: "RPC",
+        side: "client",
+        summary: "Invokes a server RPC callback asynchronously over reserved `__am:rpc:req` / `__am:rpc:res` with automatic 10 s timeout cleanup.",
+        params: &[
+            ApiParamDoc {
+                name: "name",
+                lua_type: "string",
+                description: "Registered server callback name.",
+            },
+            ApiParamDoc {
+                name: "cb",
+                lua_type: "fun(ok: boolean, result: any)",
+                description: "Client callback invoked with `(ok, payloadOrError)`.",
+            },
+            ApiParamDoc {
+                name: "...",
+                lua_type: "any",
+                description: "Serializable request arguments.",
+            },
+        ],
+        returns: "integer",
+        example: "TriggerServerCallback('shop:price', function(ok, res) print(ok, res) end, 'espresso')",
+    },
+    ApiDocEntry {
+        name: "AwaitServerCallback",
+        category: "RPC",
+        side: "client",
+        summary: "Coroutine-yielding client RPC call (must run inside CreateThread/SetTimeout) returning `(ok, result)` with mandatory timeout cleanup (default 10000 ms, max 30000 ms).",
+        params: &[
+            ApiParamDoc {
+                name: "name",
+                lua_type: "string",
+                description: "Registered server callback name.",
+            },
+            ApiParamDoc {
+                name: "timeoutMs?",
+                lua_type: "integer",
+                description: "Optional timeout in milliseconds (default 10000, max 30000).",
+            },
+            ApiParamDoc {
+                name: "...",
+                lua_type: "any",
+                description: "Serializable request arguments.",
+            },
+        ],
+        returns: "boolean, any",
+        example: "local ok, res = AwaitServerCallback('shop:price', 10000, 'espresso')",
+    },
+    ApiDocEntry {
+        name: "AddStateBagChangeHandler",
+        category: "StateBags",
+        side: "shared",
+        summary: "Registers a reactive listener fired whenever matching State Bag keys change (auto-disposed on resource stop/restart).",
+        params: &[
+            ApiParamDoc {
+                name: "keyFilter",
+                lua_type: "string?",
+                description: "Exact key name to watch, or nil to watch all keys.",
+            },
+            ApiParamDoc {
+                name: "bagFilter",
+                lua_type: "string?",
+                description: "Target bag filter (`'global'`, `'player:1'`, `'player:'`, `'entity:'`), or nil for all bags.",
+            },
+            ApiParamDoc {
+                name: "handler",
+                lua_type: "fun(bagName: string, key: string, value: any, reserved: integer, replicated: boolean)",
+                description: "Callback invoked when a matching State Bag entry changes.",
+            },
+        ],
+        returns: "integer",
+        example: "local cookie = AddStateBagChangeHandler('weather', 'global', function(bag, key, val) print(val) end)",
+    },
+    ApiDocEntry {
+        name: "RemoveStateBagChangeHandler",
+        category: "StateBags",
+        side: "shared",
+        summary: "Unregisters a State Bag change handler previously returned by AddStateBagChangeHandler.",
+        params: &[ApiParamDoc {
+            name: "cookie",
+            lua_type: "integer",
+            description: "Numeric watcher cookie returned by AddStateBagChangeHandler.",
+        }],
+        returns: "boolean",
+        example: "RemoveStateBagChangeHandler(cookie)",
+    },
 ];

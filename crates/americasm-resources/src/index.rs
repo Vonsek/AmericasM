@@ -1,4 +1,5 @@
-//! BLAKE3 file hash index, hot-reload manifest diffing, and resource catalog manager.
+//! BLAKE3 file hash index, static `@<dep>/<path>` import resolver, hot-reload manifest diffing,
+//! and resource catalog manager.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -6,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use crate::ResourceError;
 use crate::graph::resolve_start_order;
-use crate::manifest::{ResourceManifest, resolve_confined_path};
+use crate::manifest::{ResourceManifest, parse_import_spec, resolve_confined_path};
 
 /// Classification of a file declared in `resource.toml`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -56,6 +57,9 @@ pub struct ResourceBundle {
     pub root_dir: PathBuf,
     pub manifest: ResourceManifest,
     pub files: BTreeMap<String, IndexedFile>,
+    /// Verified static `@<dep>/<rel_path>` imported files resolved strictly from declared
+    /// dependencies' allowlisted scripts.
+    pub resolved_imports: BTreeMap<String, IndexedFile>,
 }
 
 impl ResourceBundle {
@@ -106,6 +110,7 @@ impl ResourceBundle {
             root_dir: root_dir.to_path_buf(),
             manifest,
             files,
+            resolved_imports: BTreeMap::new(),
         })
     }
 
@@ -113,9 +118,162 @@ impl ResourceBundle {
         &self.manifest.resource.name
     }
 
-    /// Reads all server-side Lua script sources in deterministic load order (`shared` then `server`).
+    /// Resolves all declared `[imports]` (`@<dep>/<rel_path>`) strictly against verified files
+    /// inside loaded declared dependencies in `available_deps`.
+    ///
+    /// Security invariants:
+    /// - `<dep>` MUST be declared in `self.manifest.resource.dependencies` and present in `available_deps`.
+    /// - `imports.shared` may ONLY reference `FileKind::SharedScript`.
+    /// - `imports.client` may ONLY reference `FileKind::SharedScript | FileKind::ClientScript` (never server scripts).
+    /// - `imports.server` may reference `FileKind::SharedScript | FileKind::ServerScript`.
+    /// - Live disk bytes MUST match the dependency's indexed BLAKE3 digest and byte size.
+    pub fn resolve_imports_from(
+        &mut self,
+        available_deps: &BTreeMap<String, ResourceBundle>,
+    ) -> Result<(), ResourceError> {
+        self.resolved_imports.clear();
+        if self.manifest.imports.is_empty() {
+            return Ok(());
+        }
+
+        let res_name = self.manifest.resource.name.clone();
+        let groups: [(&[String], FileKind); 3] = [
+            (&self.manifest.imports.shared, FileKind::SharedScript),
+            (&self.manifest.imports.client, FileKind::ClientScript),
+            (&self.manifest.imports.server, FileKind::ServerScript),
+        ];
+
+        for (specs, target_kind) in groups {
+            for spec in specs {
+                let (dep_name, rel_path) = parse_import_spec(spec)?;
+                if !self.manifest.resource.has_dependency(&dep_name) {
+                    return Err(ResourceError::InvalidImport {
+                        resource: res_name,
+                        import: spec.clone(),
+                        reason: format!(
+                            "dependency '{dep_name}' is not declared in [resource].dependencies"
+                        ),
+                    });
+                }
+                let Some(dep_bundle) = available_deps.get(&dep_name) else {
+                    return Err(ResourceError::InvalidImport {
+                        resource: res_name,
+                        import: spec.clone(),
+                        reason: format!("declared dependency '{dep_name}' is not loaded"),
+                    });
+                };
+                let Some(dep_file) = dep_bundle.files.get(&rel_path) else {
+                    return Err(ResourceError::InvalidImport {
+                        resource: res_name,
+                        import: spec.clone(),
+                        reason: format!(
+                            "file '{rel_path}' is not an indexed script of dependency '{dep_name}'"
+                        ),
+                    });
+                };
+
+                let kind_allowed = match target_kind {
+                    FileKind::SharedScript => dep_file.kind == FileKind::SharedScript,
+                    FileKind::ClientScript => {
+                        matches!(dep_file.kind, FileKind::SharedScript | FileKind::ClientScript)
+                    }
+                    FileKind::ServerScript => {
+                        matches!(dep_file.kind, FileKind::SharedScript | FileKind::ServerScript)
+                    }
+                    _ => false,
+                };
+                if !kind_allowed {
+                    return Err(ResourceError::InvalidImport {
+                        resource: res_name,
+                        import: spec.clone(),
+                        reason: format!(
+                            "cannot import {} file '{}' into {} scope",
+                            dep_file.kind.as_str(),
+                            rel_path,
+                            target_kind.as_str()
+                        ),
+                    });
+                }
+
+                // Verify live on-disk BLAKE3 matches dependency's indexed hash.
+                let bytes = fs::read(&dep_file.disk_path).map_err(|source| ResourceError::Io {
+                    path: dep_file.disk_path.display().to_string(),
+                    source,
+                })?;
+                let actual_hex = blake3::hash(&bytes).to_hex().to_string();
+                if actual_hex != dep_file.blake3_hex || bytes.len() as u64 != dep_file.size_bytes {
+                    return Err(ResourceError::InvalidImport {
+                        resource: res_name,
+                        import: spec.clone(),
+                        reason: "dependency file BLAKE3 digest mismatch".to_owned(),
+                    });
+                }
+
+                // Never downgrade an already client-downloadable import entry to ServerScript.
+                let effective_kind = match self.resolved_imports.get(spec) {
+                    Some(existing) if existing.kind.is_client_downloadable() => existing.kind,
+                    _ => target_kind,
+                };
+                self.resolved_imports.insert(
+                    spec.clone(),
+                    IndexedFile {
+                        rel_path: spec.clone(),
+                        blake3_hex: dep_file.blake3_hex.clone(),
+                        size_bytes: dep_file.size_bytes,
+                        kind: effective_kind,
+                        disk_path: dep_file.disk_path.clone(),
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn read_verified_script(
+        &self,
+        entry: &IndexedFile,
+        label: &str,
+    ) -> Result<(String, String), ResourceError> {
+        let bytes = fs::read(&entry.disk_path).map_err(|source| ResourceError::Io {
+            path: entry.disk_path.display().to_string(),
+            source,
+        })?;
+        let actual = blake3::hash(&bytes).to_hex().to_string();
+        if actual != entry.blake3_hex || bytes.len() as u64 != entry.size_bytes {
+            return Err(ResourceError::InvalidImport {
+                resource: self.name().to_owned(),
+                import: label.to_owned(),
+                reason: "script file BLAKE3 verification failed".to_owned(),
+            });
+        }
+        let src = String::from_utf8(bytes).map_err(|_| {
+            ResourceError::InvalidManifest(format!("script '{label}' is not valid UTF-8"))
+        })?;
+        Ok((label.to_owned(), src))
+    }
+
+    /// Reads all server-side Lua script sources in deterministic load order:
+    /// resolved `[imports]` (`shared` then `server`) prepended before `[scripts]` (`shared` then `server`).
     pub fn load_server_script_sources(&self) -> Result<Vec<(String, String)>, ResourceError> {
         let mut out = Vec::new();
+        for spec in self
+            .manifest
+            .imports
+            .shared
+            .iter()
+            .chain(self.manifest.imports.server.iter())
+        {
+            let entry = self
+                .resolved_imports
+                .get(spec)
+                .ok_or_else(|| ResourceError::InvalidImport {
+                    resource: self.name().to_owned(),
+                    import: spec.clone(),
+                    reason: "static import has not been resolved against loaded dependencies"
+                        .to_owned(),
+                })?;
+            out.push(self.read_verified_script(entry, spec)?);
+        }
         for rel in self
             .manifest
             .scripts
@@ -136,9 +294,35 @@ impl ResourceBundle {
         Ok(out)
     }
 
-    /// Reads all client-side Lua script sources in deterministic load order (`shared` then `client`).
+    /// Reads all client-side Lua script sources in deterministic load order:
+    /// resolved `[imports]` (`shared` then `client`) prepended before `[scripts]` (`shared` then `client`).
     pub fn load_client_script_sources(&self) -> Result<Vec<(String, String)>, ResourceError> {
         let mut out = Vec::new();
+        for spec in self
+            .manifest
+            .imports
+            .shared
+            .iter()
+            .chain(self.manifest.imports.client.iter())
+        {
+            let entry = self
+                .resolved_imports
+                .get(spec)
+                .ok_or_else(|| ResourceError::InvalidImport {
+                    resource: self.name().to_owned(),
+                    import: spec.clone(),
+                    reason: "static import has not been resolved against loaded dependencies"
+                        .to_owned(),
+                })?;
+            if !entry.kind.is_client_downloadable() {
+                return Err(ResourceError::InvalidImport {
+                    resource: self.name().to_owned(),
+                    import: spec.clone(),
+                    reason: "server-only import cannot be loaded in client VM".to_owned(),
+                });
+            }
+            out.push(self.read_verified_script(entry, spec)?);
+        }
         for rel in self
             .manifest
             .scripts
@@ -159,10 +343,12 @@ impl ResourceBundle {
         Ok(out)
     }
 
-    /// Returns all client-downloadable files (excludes server-only scripts!).
+    /// Returns all client-downloadable files (including resolved shared/client `@dep` imports;
+    /// strictly excludes server-only scripts!).
     pub fn client_files(&self) -> impl Iterator<Item = &IndexedFile> {
         self.files
             .values()
+            .chain(self.resolved_imports.values())
             .filter(|f| f.kind.is_client_downloadable())
     }
 
@@ -172,8 +358,12 @@ impl ResourceBundle {
         let mut modified = Vec::new();
         let mut removed = Vec::new();
 
-        for (rel, new_file) in &self.files {
-            match old.files.get(rel) {
+        for (rel, new_file) in self.files.iter().chain(self.resolved_imports.iter()) {
+            let old_entry = old
+                .files
+                .get(rel)
+                .or_else(|| old.resolved_imports.get(rel));
+            match old_entry {
                 None => added.push(new_file.clone()),
                 Some(old_file) if old_file.blake3_hex != new_file.blake3_hex => {
                     modified.push(new_file.clone());
@@ -181,8 +371,8 @@ impl ResourceBundle {
                 Some(_) => {}
             }
         }
-        for rel in old.files.keys() {
-            if !self.files.contains_key(rel) {
+        for rel in old.files.keys().chain(old.resolved_imports.keys()) {
+            if !self.files.contains_key(rel) && !self.resolved_imports.contains_key(rel) {
                 removed.push(rel.clone());
             }
         }
@@ -331,20 +521,44 @@ impl ResourceCatalog {
         resolve_start_order(&manifests, targets)
     }
 
-    /// Marks `name` (and its dependencies in topological order) as running, returning the
+    /// Resolves `bundle`'s static `@<dep>/<path>` imports strictly against currently running
+    /// declared dependencies.
+    pub fn resolve_imports(&self, bundle: &mut ResourceBundle) -> Result<(), ResourceError> {
+        bundle.resolve_imports_from(&self.running)
+    }
+
+    /// Resolves `bundle`'s static `@<dep>/<path>` imports against discovered bundles (for offline
+    /// static validation such as `americasm validate`).
+    pub fn resolve_imports_from_discovered(
+        &self,
+        bundle: &mut ResourceBundle,
+    ) -> Result<(), ResourceError> {
+        bundle.resolve_imports_from(&self.discovered)
+    }
+
+    /// Marks `name` (and its dependencies in topological order) as running, resolving static
+    /// `@<dep>/<path>` imports strictly against already-loaded dependencies, and returning the
     /// bundles newly transitioned into the running state.
     pub fn start_with_deps(&mut self, name: &str) -> Result<Vec<ResourceBundle>, ResourceError> {
         let order = self.resolve_order(&[name.to_owned()])?;
-        let mut started = Vec::new();
+        let mut started: Vec<ResourceBundle> = Vec::new();
         for res_name in order {
             if self.running.contains_key(&res_name) {
                 continue;
             }
-            let bundle = self
+            let mut bundle = self
                 .discovered
                 .get(&res_name)
                 .cloned()
                 .ok_or_else(|| ResourceError::MissingResource(res_name.clone()))?;
+            if let Err(err) = bundle.resolve_imports_from(&self.running) {
+                // Roll back anything started earlier in this batch on failure.
+                for prev in &started {
+                    self.running.remove(prev.name());
+                }
+                self.rebuild_asset_index();
+                return Err(err);
+            }
             self.running.insert(res_name, bundle.clone());
             started.push(bundle);
         }
@@ -361,7 +575,8 @@ impl ResourceCatalog {
         removed
     }
 
-    /// Re-indexes `name` from disk, computes the [`ManifestDiff`] against the previous running
+    /// Re-indexes `name` from disk, resolves static `@<dep>/<path>` imports against running
+    /// declared dependencies, computes the [`ManifestDiff`] against the previous running
     /// version, updates the running catalog & BLAKE3 index, and returns `(new_bundle, diff)`.
     pub fn reload_resource(
         &mut self,
@@ -374,18 +589,24 @@ impl ResourceCatalog {
             .map(|b| b.root_dir.clone())
             .ok_or_else(|| ResourceError::MissingResource(name.to_owned()))?;
 
-        let new_bundle = ResourceBundle::load_from_dir(&root_dir)?;
+        let mut new_bundle = ResourceBundle::load_from_dir(&root_dir)?;
         if new_bundle.name() != name {
             return Err(ResourceError::InvalidManifest(format!(
                 "hot-reload cannot rename resource '{name}' to '{}'; stop and start the renamed resource explicitly",
                 new_bundle.name()
             )));
         }
+        new_bundle.resolve_imports_from(&self.running)?;
         let diff = match self.running.get(name) {
             Some(old) => new_bundle.diff_from(old),
             None => ManifestDiff {
                 resource: new_bundle.name().to_owned(),
-                added: new_bundle.files.values().cloned().collect(),
+                added: new_bundle
+                    .files
+                    .values()
+                    .chain(new_bundle.resolved_imports.values())
+                    .cloned()
+                    .collect(),
                 modified: Vec::new(),
                 removed: Vec::new(),
             },
@@ -419,9 +640,10 @@ impl ResourceCatalog {
                 out.push(',');
             }
             out.push_str(&format!(
-                r#"{{"name":"{}","version":"{}","files":["#,
+                r#"{{"name":"{}","version":"{}","api_version":{},"files":["#,
                 escape_json(bundle.name()),
                 escape_json(&bundle.manifest.resource.version),
+                bundle.manifest.resource.api_version,
             ));
             for (fi, f) in bundle.client_files().enumerate() {
                 if fi > 0 {

@@ -11,6 +11,7 @@ use americasm_proto::{
     BotMode, DEFAULT_GAME_BUILD_HASH, DEFAULT_PORT, MAX_ALLOWED_PLAYERS, MAX_RESOURCES_IN_WELCOME,
     ServerProfile,
 };
+use americasm_scripting::{parse_ace_principal_spec, parse_ace_rule_spec};
 
 use crate::admin_http::{DEFAULT_ADMIN_API_BIND, VALID_WORLD_WEATHERS};
 use crate::rcon::DEFAULT_RCON_BIND;
@@ -237,6 +238,22 @@ admin_identities = []
 # Admin REST API & RCON bind addresses (listeners stay disabled until tokens/passwords are set).
 admin_api_bind = "127.0.0.1:30123"
 rcon_bind = "127.0.0.1:30121"
+
+[ace]
+# Persistent ACE principal inheritance links ("child -> parent" or "child parent"):
+# Example: ["identifier.cta:<hex> -> group.admin", "group.admin -> group.mod"]
+principals = []
+
+# Persistent ACE rules ("principal object allow|deny"):
+# Example: ["group.mod command.kick allow", "group.vip admin.* deny"]
+rules = []
+
+[capabilities]
+# Resources (api_version >= 2) permitted to make outbound PerformHttpRequest calls (in addition to webhook_allowed_hosts).
+allow_http_resources = []
+
+# Resources (api_version >= 2) permitted to mutate runtime ACE rules via AddAce / AddPrincipal.
+allow_ace_mutate_resources = ["americasm-permissions"]
 "#;
 
 /// Atomically creates a default `server.toml` at `path` if it does not already exist.
@@ -416,6 +433,16 @@ pub struct ServerConfig {
     pub enabled_resources: Vec<String>,
     /// List of Lua 5.4 resources explicitly disabled in `server.toml`.
     pub disabled_resources: Vec<String>,
+    /// Persistent ACE principal inheritance links (`(child, parent)`) from `[ace].principals` / `add_principal`.
+    pub ace_principals: Vec<(String, String)>,
+    /// Persistent ACE rules (`(principal, object, allow)`) from `[ace].rules` / `add_ace`.
+    pub ace_rules: Vec<(String, String, bool)>,
+    /// Server-level allowlist of `api_version >= 2` resources permitted to call `PerformHttpRequest`.
+    pub allow_http_resources: Vec<String>,
+    /// Server-level allowlist of `api_version >= 2` resources permitted to call `AddAce` / `AddPrincipal`.
+    pub allow_ace_mutate_resources: Vec<String>,
+    /// Set when `[capabilities]` allowlist keys were explicitly configured in `server.toml`.
+    pub has_capabilities_section: bool,
 }
 
 impl Default for ServerConfig {
@@ -483,6 +510,11 @@ impl Default for ServerConfig {
             enable_voice: true,
             enabled_resources: Vec::new(),
             disabled_resources: Vec::new(),
+            ace_principals: Vec::new(),
+            ace_rules: Vec::new(),
+            allow_http_resources: Vec::new(),
+            allow_ace_mutate_resources: Vec::new(),
+            has_capabilities_section: false,
         }
     }
 }
@@ -767,6 +799,27 @@ impl ServerConfig {
                 "disabled_resources" => {
                     cfg.disabled_resources = parse_string_list(val);
                 }
+                // V2.0 ACE & capability allowlists
+                "principals" => {
+                    cfg.ace_principals = parse_string_list(val)
+                        .into_iter()
+                        .filter_map(|s| parse_ace_principal_spec(&s))
+                        .collect();
+                }
+                "rules" => {
+                    cfg.ace_rules = parse_string_list(val)
+                        .into_iter()
+                        .filter_map(|s| parse_ace_rule_spec(&s))
+                        .collect();
+                }
+                "allow_http_resources" => {
+                    cfg.has_capabilities_section = true;
+                    cfg.allow_http_resources = parse_string_list(val);
+                }
+                "allow_ace_mutate_resources" => {
+                    cfg.has_capabilities_section = true;
+                    cfg.allow_ace_mutate_resources = parse_string_list(val);
+                }
                 _ => {}
             }
         }
@@ -884,6 +937,20 @@ impl ServerConfig {
                 }
                 "add_admin" if tokens.len() >= 2 => {
                     cfg.admin_identities.push(tokens[1].clone());
+                }
+                "add_principal" if tokens.len() >= 3 => {
+                    if let Some(pair) =
+                        parse_ace_principal_spec(&format!("{} {}", tokens[1], tokens[2]))
+                    {
+                        cfg.ace_principals.push(pair);
+                    }
+                }
+                "add_ace" if tokens.len() >= 4 => {
+                    if let Some(rule) =
+                        parse_ace_rule_spec(&format!("{} {} {}", tokens[1], tokens[2], tokens[3]))
+                    {
+                        cfg.ace_rules.push(rule);
+                    }
                 }
                 "sv_allow_loopback_admin" if tokens.len() >= 2 => {
                     if let Some(b) = parse_bool(&tokens[1]) {

@@ -1,15 +1,18 @@
 //! Host-side event/command/keybind queues, per-tick coalesced State Bag queue (fixing
-//! AmericasM's `#TODO` unthrottled write storm per `performance design guidelines` §3.1), and `InMemoryHostApi`.
+//! AmericasM's `#TODO` unthrottled write storm per `performance design guidelines` §3.1),
+//! centralized [`ResourceOwnershipRegistry`], [`AceEngine`] integration, and [`InMemoryHostApi`].
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 use americasm_proto::{
     BagTarget, BagValue, EventTarget, NetEntityId, PlayerId, ShopZone, StateBagStore,
 };
+use americasm_resources::{CapabilitiesManifest, ResourceCapability};
 
 use crate::{
-    ConvarStore, DbBridge, EconomyBridge, HttpBridge, ScriptError, ScriptHostApi, ScriptValue,
+    AceEngine, ConvarStore, DbBridge, DisposalReport, EconomyBridge, HttpBridge, OwnedHandle,
+    OwnedKind, ResourceOwnershipRegistry, ScriptError, ScriptHostApi, ScriptValue,
     validate_script_args,
 };
 
@@ -18,6 +21,64 @@ pub const MAX_LOGS_PER_TICK: usize = 256;
 
 /// Maximum byte length of a single script log line in [`InMemoryHostApi`].
 pub const MAX_LOG_LINE_BYTES: usize = 512;
+
+/// Server-level allowlist policy applied on top of `[capabilities]` in `api_version >= 2` manifests.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CapabilityPolicy {
+    /// When `Some`, only listed resources (or `"*"`) may use `PerformHttpRequest` even if their
+    /// manifest declares `http = true`.
+    pub allow_http_resources: Option<BTreeSet<String>>,
+    /// When `Some`, only listed resources (or `"*"`) may call `AddAce`/`AddPrincipal` even if
+    /// their manifest declares `ace_mutate = true`.
+    pub allow_ace_mutate_resources: Option<BTreeSet<String>>,
+}
+
+impl CapabilityPolicy {
+    /// Evaluates whether `resource` (at `api_version` with declared `caps`) may use `cap`.
+    ///
+    /// `api_version == 1` resources remain permissive for 100% V1 backward compatibility.
+    pub fn check(
+        &self,
+        resource: &str,
+        api_version: u32,
+        caps: &CapabilitiesManifest,
+        cap: ResourceCapability,
+    ) -> Result<(), ScriptError> {
+        if api_version < 2 {
+            return Ok(());
+        }
+        if !caps.is_declared(cap) {
+            return Err(ScriptError::PermissionDenied(format!(
+                "resource '{resource}' (api_version = {api_version}) does not declare capability '{}' in resource.toml",
+                cap.as_str()
+            )));
+        }
+        match cap {
+            ResourceCapability::Http => {
+                if let Some(allowed) = &self.allow_http_resources
+                    && !allowed.contains("*")
+                    && !allowed.contains(resource)
+                {
+                    return Err(ScriptError::PermissionDenied(format!(
+                        "resource '{resource}' is not permitted in server.toml [capabilities].allow_http_resources"
+                    )));
+                }
+            }
+            ResourceCapability::AceMutate => {
+                if let Some(allowed) = &self.allow_ace_mutate_resources
+                    && !allowed.contains("*")
+                    && !allowed.contains(resource)
+                {
+                    return Err(ScriptError::PermissionDenied(format!(
+                        "resource '{resource}' is not permitted in server.toml [capabilities].allow_ace_mutate_resources"
+                    )));
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
 
 /// Queued outbound event emitted by a script during a tick.
 #[derive(Clone, Debug, PartialEq)]
@@ -304,10 +365,17 @@ struct HostState {
     economy_bridge: Option<Arc<dyn EconomyBridge>>,
     convars: ConvarStore,
     logs: Vec<(String, String)>,
+    ownership: ResourceOwnershipRegistry,
+    ace: Arc<Mutex<AceEngine>>,
+    resource_capabilities: HashMap<String, (u32, CapabilitiesManifest)>,
+    capability_policy: CapabilityPolicy,
+    server_callbacks: BTreeMap<String, String>,
+    state_bag_watchers: BTreeMap<u64, String>,
+    current_resource_name: Option<String>,
 }
 
-/// Thread-safe, pure-Rust [`ScriptHostApi`] implementation used both by `americasm-server`
-/// (bridging into `Server` at tick boundaries) and by standalone unit tests.
+/// Thread-safe, pure-Rust [`ScriptHostApi`] implementation used by `americasm-server`,
+/// `americasm-client-asi`, `americasm-cli`, and standalone unit tests.
 pub struct InMemoryHostApi {
     inner: Mutex<HostState>,
 }
@@ -347,8 +415,116 @@ impl InMemoryHostApi {
                 economy_bridge: None,
                 convars: ConvarStore::new(),
                 logs: Vec::new(),
+                ownership: ResourceOwnershipRegistry::new(),
+                ace: Arc::new(Mutex::new(AceEngine::new())),
+                resource_capabilities: HashMap::new(),
+                capability_policy: CapabilityPolicy::default(),
+                server_callbacks: BTreeMap::new(),
+                state_bag_watchers: BTreeMap::new(),
+                current_resource_name: None,
             }),
         }
+    }
+
+    /// Returns the shared [`AceEngine`] handle for direct server/CLI configuration and persistence.
+    pub fn ace(&self) -> Arc<Mutex<AceEngine>> {
+        self.inner.lock().expect("host lock").ace.clone()
+    }
+
+    /// Replaces the shared [`AceEngine`] instance.
+    pub fn set_ace_engine(&self, ace: Arc<Mutex<AceEngine>>) {
+        self.inner.lock().expect("host lock").ace = ace;
+    }
+
+    /// Sets the server-level [`CapabilityPolicy`] enforced on `api_version >= 2` resources.
+    pub fn set_capability_policy(&self, policy: CapabilityPolicy) {
+        self.inner.lock().expect("host lock").capability_policy = policy;
+    }
+
+    /// Registers a resource's manifest API version and declared [`CapabilitiesManifest`].
+    pub fn register_resource_capabilities(
+        &self,
+        resource: &str,
+        api_version: u32,
+        caps: CapabilitiesManifest,
+    ) {
+        self.inner
+            .lock()
+            .expect("host lock")
+            .resource_capabilities
+            .insert(resource.to_owned(), (api_version, caps));
+    }
+
+    /// Registers an arbitrary resource-owned handle in [`ResourceOwnershipRegistry`].
+    pub fn register_owned_handle(&self, resource: &str, kind: OwnedKind) -> OwnedHandle {
+        self.inner
+            .lock()
+            .expect("host lock")
+            .ownership
+            .register(resource, kind)
+    }
+
+    /// Acquires the exclusive NUI focus lease for `resource`.
+    pub fn acquire_nui_focus(&self, resource: &str) -> OwnedHandle {
+        self.inner
+            .lock()
+            .expect("host lock")
+            .ownership
+            .acquire_nui_focus(resource)
+    }
+
+    /// Explicitly releases the NUI focus lease if currently held by `resource`.
+    pub fn release_nui_focus(&self, resource: &str) -> bool {
+        self.inner
+            .lock()
+            .expect("host lock")
+            .ownership
+            .release_nui_focus(resource)
+    }
+
+    /// Returns the resource currently holding the NUI focus lease, if any.
+    pub fn nui_focus_owner(&self) -> Option<String> {
+        self.inner
+            .lock()
+            .expect("host lock")
+            .ownership
+            .nui_focus_owner()
+            .map(str::to_owned)
+    }
+
+    /// Returns active owned handle count for `resource`.
+    pub fn owned_handle_count(&self, resource: &str) -> usize {
+        self.inner
+            .lock()
+            .expect("host lock")
+            .ownership
+            .count_for(resource)
+    }
+
+    /// Returns total active owned handles across all resources.
+    pub fn total_owned_handles(&self) -> usize {
+        self.inner
+            .lock()
+            .expect("host lock")
+            .ownership
+            .total_handles()
+    }
+
+    /// Returns active server callbacks `(callback_name -> owner_resource)`.
+    pub fn registered_server_callbacks(&self) -> BTreeMap<String, String> {
+        self.inner
+            .lock()
+            .expect("host lock")
+            .server_callbacks
+            .clone()
+    }
+
+    /// Sets the host-level current resource context name (for non-VM direct host calls).
+    pub fn set_current_resource_name(&self, name: Option<String>) {
+        self.inner
+            .lock()
+            .expect("host lock")
+            .current_resource_name = name;
     }
 
     /// Attaches (or clears) a host SQLite [`DbBridge`] exposed to server-side Lua scripts.
@@ -527,11 +703,10 @@ impl InMemoryHostApi {
         std::mem::take(&mut self.inner.lock().expect("host lock").logs)
     }
 
+    /// Deterministically disposes every registration, handle, focus lease, and ephemeral ACE rule
+    /// owned by `resource`.
     pub fn clear_resource_registrations(&self, resource: &str) {
-        let mut st = self.inner.lock().expect("host lock");
-        st.commands.retain(|_, c| c.resource != resource);
-        st.key_mappings.retain(|k| k.resource != resource);
-        st.blips.retain(|_, b| b.resource != resource);
+        let _ = ScriptHostApi::dispose_resource(self, resource);
     }
 }
 
@@ -542,7 +717,6 @@ impl ScriptHostApi for InMemoryHostApi {
         name: &str,
         args: Vec<ScriptValue>,
     ) -> Result<(), ScriptError> {
-        // Validate bounded payload size upfront with zero heap allocations!
         let _ = validate_script_args(&args)?;
         self.inner
             .lock()
@@ -608,14 +782,20 @@ impl ScriptHostApi for InMemoryHostApi {
                 "invalid command name '{name}'"
             )));
         }
-        self.inner.lock().expect("host lock").commands.insert(
-            trimmed.to_ascii_lowercase(),
+        let cmd_lc = trimmed.to_ascii_lowercase();
+        let mut st = self.inner.lock().expect("host lock");
+        st.commands.insert(
+            cmd_lc.clone(),
             ScriptCommand {
                 resource: resource.to_owned(),
                 name: trimmed.to_owned(),
                 restricted,
             },
         );
+        let _ = st
+            .ownership
+            .remove_matching(resource, |k| matches!(k, OwnedKind::Command(c) if *c == cmd_lc));
+        st.ownership.register(resource, OwnedKind::Command(cmd_lc));
         Ok(())
     }
 
@@ -627,17 +807,21 @@ impl ScriptHostApi for InMemoryHostApi {
         mapper: &str,
         key: &str,
     ) -> Result<(), ScriptError> {
-        self.inner
-            .lock()
-            .expect("host lock")
-            .key_mappings
-            .push(ScriptKeyMapping {
-                resource: resource.to_owned(),
+        let mut st = self.inner.lock().expect("host lock");
+        st.key_mappings.push(ScriptKeyMapping {
+            resource: resource.to_owned(),
+            command: command.to_owned(),
+            description: description.to_owned(),
+            mapper: mapper.to_owned(),
+            key: key.to_owned(),
+        });
+        st.ownership.register(
+            resource,
+            OwnedKind::KeyMapping {
                 command: command.to_owned(),
-                description: description.to_owned(),
-                mapper: mapper.to_owned(),
                 key: key.to_owned(),
-            });
+            },
+        );
         Ok(())
     }
 
@@ -747,6 +931,7 @@ impl ScriptHostApi for InMemoryHostApi {
                 label: clean_label,
             },
         );
+        st.ownership.register(resource, OwnedKind::Blip(id));
         Ok(id)
     }
 
@@ -780,6 +965,10 @@ impl ScriptHostApi for InMemoryHostApi {
                 label: clean_label,
             },
         );
+        let _ = st
+            .ownership
+            .remove_matching(resource, |k| matches!(k, OwnedKind::Blip(id) if *id == blip_id));
+        st.ownership.register(resource, OwnedKind::Blip(blip_id));
         st.next_blip_id = st.next_blip_id.max(blip_id.wrapping_add(1).max(1));
         Ok(blip_id)
     }
@@ -795,7 +984,13 @@ impl ScriptHostApi for InMemoryHostApi {
             .get(&blip_id)
             .is_some_and(|b| b.resource == resource)
         {
-            st.blips.remove(&blip_id).is_some()
+            let removed = st.blips.remove(&blip_id).is_some();
+            if removed {
+                let _ = st.ownership.remove_matching(resource, |k| {
+                    matches!(k, OwnedKind::Blip(id) if *id == blip_id)
+                });
+            }
+            removed
         } else {
             false
         }
@@ -845,10 +1040,11 @@ impl ScriptHostApi for InMemoryHostApi {
 
     fn set_player_routing_bucket(
         &self,
-        _resource: &str,
+        resource: &str,
         player_id: PlayerId,
         bucket: u32,
     ) -> Result<(), ScriptError> {
+        self.check_capability(resource, ResourceCapability::RoutingBuckets)?;
         let mut st = self.inner.lock().expect("host lock");
         st.player_buckets.insert(player_id, bucket);
         if st.routing_bucket_ops.len() < 256 {
@@ -860,10 +1056,11 @@ impl ScriptHostApi for InMemoryHostApi {
 
     fn set_entity_routing_bucket(
         &self,
-        _resource: &str,
+        resource: &str,
         net_id: NetEntityId,
         bucket: u32,
     ) -> Result<(), ScriptError> {
+        self.check_capability(resource, ResourceCapability::RoutingBuckets)?;
         let mut st = self.inner.lock().expect("host lock");
         if st.routing_bucket_ops.len() < 256 {
             st.routing_bucket_ops
@@ -957,6 +1154,232 @@ impl ScriptHostApi for InMemoryHostApi {
             .iter()
             .map(|(&pid, id)| (pid, id.clone()))
             .collect()
+    }
+
+    fn check_capability(
+        &self,
+        resource: &str,
+        cap: ResourceCapability,
+    ) -> Result<(), ScriptError> {
+        let st = self.inner.lock().expect("host lock");
+        let Some(&(api_version, caps)) = st.resource_capabilities.get(resource) else {
+            return Ok(());
+        };
+        st.capability_policy.check(resource, api_version, &caps, cap)
+    }
+
+    fn capability_policy(&self) -> CapabilityPolicy {
+        self.inner
+            .lock()
+            .expect("host lock")
+            .capability_policy
+            .clone()
+    }
+
+    fn ace_engine(&self) -> Option<Arc<Mutex<AceEngine>>> {
+        Some(self.inner.lock().expect("host lock").ace.clone())
+    }
+
+    fn is_player_ace_allowed(&self, player_id: PlayerId, object: &str) -> bool {
+        if player_id == PlayerId::SERVER {
+            return true;
+        }
+        let (cta_id, ace_arc) = {
+            let st = self.inner.lock().expect("host lock");
+            (
+                st.player_identifiers.get(&player_id).cloned(),
+                st.ace.clone(),
+            )
+        };
+        let Some(id) = cta_id else {
+            return false;
+        };
+        ace_arc.lock().expect("ace lock").is_identity_allowed(&id, object)
+    }
+
+    fn add_ace(
+        &self,
+        resource: &str,
+        principal: &str,
+        object: &str,
+        allow: bool,
+    ) -> Result<(), ScriptError> {
+        self.check_capability(resource, ResourceCapability::AceMutate)?;
+        let mut st = self.inner.lock().expect("host lock");
+        st.ace
+            .lock()
+            .expect("ace lock")
+            .add_ace(principal, object, allow, Some(resource))?;
+        let p_norm = principal.trim().to_ascii_lowercase();
+        let o_norm = object.trim().to_ascii_lowercase();
+        let _ = st.ownership.remove_matching(resource, |k| {
+            matches!(
+                k,
+                OwnedKind::EphemeralAce { principal: p, object: o }
+                if *p == p_norm && *o == o_norm
+            )
+        });
+        st.ownership.register(
+            resource,
+            OwnedKind::EphemeralAce {
+                principal: p_norm,
+                object: o_norm,
+            },
+        );
+        Ok(())
+    }
+
+    fn remove_ace(
+        &self,
+        resource: &str,
+        principal: &str,
+        object: &str,
+    ) -> Result<bool, ScriptError> {
+        self.check_capability(resource, ResourceCapability::AceMutate)?;
+        let mut st = self.inner.lock().expect("host lock");
+        let removed = st
+            .ace
+            .lock()
+            .expect("ace lock")
+            .remove_ace(principal, object, Some(resource));
+        if removed {
+            let p_norm = principal.trim().to_ascii_lowercase();
+            let o_norm = object.trim().to_ascii_lowercase();
+            let _ = st.ownership.remove_matching(resource, |k| {
+                matches!(
+                    k,
+                    OwnedKind::EphemeralAce { principal: p, object: o }
+                    if *p == p_norm && *o == o_norm
+                )
+            });
+        }
+        Ok(removed)
+    }
+
+    fn add_principal(
+        &self,
+        resource: &str,
+        child: &str,
+        parent: &str,
+    ) -> Result<bool, ScriptError> {
+        self.check_capability(resource, ResourceCapability::AceMutate)?;
+        let mut st = self.inner.lock().expect("host lock");
+        let added = st
+            .ace
+            .lock()
+            .expect("ace lock")
+            .add_principal(child, parent, Some(resource))?;
+        if added {
+            st.ownership.register(
+                resource,
+                OwnedKind::EphemeralPrincipal {
+                    child: child.trim().to_ascii_lowercase(),
+                    parent: parent.trim().to_ascii_lowercase(),
+                },
+            );
+        }
+        Ok(added)
+    }
+
+    fn remove_principal(
+        &self,
+        resource: &str,
+        child: &str,
+        parent: &str,
+    ) -> Result<bool, ScriptError> {
+        self.check_capability(resource, ResourceCapability::AceMutate)?;
+        let mut st = self.inner.lock().expect("host lock");
+        let removed = st
+            .ace
+            .lock()
+            .expect("ace lock")
+            .remove_principal(child, parent, Some(resource));
+        if removed {
+            let c_norm = child.trim().to_ascii_lowercase();
+            let p_norm = parent.trim().to_ascii_lowercase();
+            let _ = st.ownership.remove_matching(resource, |k| {
+                matches!(
+                    k,
+                    OwnedKind::EphemeralPrincipal { child: c, parent: p }
+                    if *c == c_norm && *p == p_norm
+                )
+            });
+        }
+        Ok(removed)
+    }
+
+    fn register_server_callback(
+        &self,
+        resource: &str,
+        name: &str,
+    ) -> Result<OwnedHandle, ScriptError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() || trimmed.len() > 64 {
+            return Err(ScriptError::InvalidPayload(format!(
+                "invalid server callback name '{name}'"
+            )));
+        }
+        let mut st = self.inner.lock().expect("host lock");
+        st.server_callbacks
+            .insert(trimmed.to_owned(), resource.to_owned());
+        let _ = st.ownership.remove_matching(resource, |k| {
+            matches!(k, OwnedKind::ServerCallback(n) if n == trimmed)
+        });
+        let handle = st
+            .ownership
+            .register(resource, OwnedKind::ServerCallback(trimmed.to_owned()));
+        Ok(handle)
+    }
+
+    fn add_state_bag_change_handler(
+        &self,
+        resource: &str,
+        watcher_id: u64,
+    ) -> Result<OwnedHandle, ScriptError> {
+        let mut st = self.inner.lock().expect("host lock");
+        st.state_bag_watchers
+            .insert(watcher_id, resource.to_owned());
+        let handle = st
+            .ownership
+            .register(resource, OwnedKind::StateBagWatcher(watcher_id));
+        Ok(handle)
+    }
+
+    fn remove_state_bag_change_handler(&self, resource: &str, watcher_id: u64) -> bool {
+        let mut st = self.inner.lock().expect("host lock");
+        let owned = st
+            .state_bag_watchers
+            .get(&watcher_id)
+            .is_some_and(|owner| owner == resource);
+        if !owned {
+            return false;
+        }
+        st.state_bag_watchers.remove(&watcher_id);
+        let _ = st.ownership.remove_matching(resource, |k| {
+            matches!(k, OwnedKind::StateBagWatcher(id) if *id == watcher_id)
+        });
+        true
+    }
+
+    fn get_current_resource_name(&self) -> Option<String> {
+        self.inner
+            .lock()
+            .expect("host lock")
+            .current_resource_name
+            .clone()
+    }
+
+    fn dispose_resource(&self, resource: &str) -> DisposalReport {
+        let mut st = self.inner.lock().expect("host lock");
+        let report = st.ownership.dispose_resource(resource);
+        st.commands.retain(|_, c| c.resource != resource);
+        st.key_mappings.retain(|k| k.resource != resource);
+        st.blips.retain(|_, b| b.resource != resource);
+        st.server_callbacks.retain(|_, owner| owner != resource);
+        st.state_bag_watchers.retain(|_, owner| owner != resource);
+        st.resource_capabilities.remove(resource);
+        let _ = st.ace.lock().expect("ace lock").revoke_resource(resource);
+        report
     }
 
     fn log(&self, resource: &str, message: &str) {
