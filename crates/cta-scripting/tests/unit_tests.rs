@@ -1,0 +1,429 @@
+use std::collections::BTreeMap;
+
+use cta_scripting::{
+    BUILTIN_API_DOCS, ConvarStore, InMemoryHostApi, MAX_CONVAR_KEY_LEN, MAX_CONVAR_VAL_LEN,
+    MAX_CONVARS, MAX_EVENT_PAYLOAD_BYTES, MAX_VALUE_DEPTH, ScriptError, ScriptHostApi, ScriptValue,
+    decode_script_args, decode_script_value, encode_script_args, encode_script_value,
+    resource_db_table_prefix, validate_resource_sql,
+};
+use larp_mp_proto::{BagTarget, BagValue};
+
+#[test]
+fn script_value_codec_roundtrip_and_bounds() {
+    let mut map = BTreeMap::new();
+    map.insert("name".to_owned(), ScriptValue::Str("Harbor".to_owned()));
+    map.insert("score".to_owned(), ScriptValue::Int(1337));
+    map.insert("ratio".to_owned(), ScriptValue::Float(0.75));
+    map.insert("raw".to_owned(), ScriptValue::Bytes(vec![1, 2, 3, 4]));
+    map.insert("flag".to_owned(), ScriptValue::Bool(true));
+    map.insert("empty".to_owned(), ScriptValue::Null);
+
+    let val = ScriptValue::Array(vec![ScriptValue::Map(map), ScriptValue::Int(-42)]);
+    let bytes = encode_script_value(&val).expect("encode");
+    assert_eq!(decode_script_value(&bytes).expect("decode"), val);
+
+    let args = vec![val.clone(), ScriptValue::Str("ok".to_owned())];
+    let arg_bytes = encode_script_args(&args).expect("encode args");
+    assert_eq!(decode_script_args(&arg_bytes).expect("decode args"), args);
+
+    // Payload exceeding 64 KiB rejected.
+    let huge = ScriptValue::Str("A".repeat(MAX_EVENT_PAYLOAD_BYTES + 16));
+    assert!(matches!(
+        encode_script_value(&huge),
+        Err(ScriptError::PayloadTooLarge { .. })
+    ));
+
+    // Non-finite float rejected.
+    assert!(matches!(
+        encode_script_value(&ScriptValue::Float(f64::NAN)),
+        Err(ScriptError::InvalidPayload(_))
+    ));
+
+    // Excessive nesting depth rejected.
+    let mut deep = ScriptValue::Int(1);
+    for _ in 0..=(MAX_VALUE_DEPTH + 2) {
+        deep = ScriptValue::Array(vec![deep]);
+    }
+    assert!(matches!(
+        encode_script_value(&deep),
+        Err(ScriptError::MaxDepthExceeded(_))
+    ));
+}
+
+#[test]
+fn state_bag_writes_coalesce_and_deduplicate_per_tick() {
+    let host = InMemoryHostApi::new();
+    // 100 rapid writes to the same key within 1 tick collapse into ONE dirty entry!
+    for i in 0..100 {
+        host.set_state_bag("res", BagTarget::Global, "counter", BagValue::Int(i), true)
+            .unwrap();
+    }
+    let drained = host.drain_dirty_state_bags();
+    assert_eq!(drained.len(), 1);
+    assert_eq!(drained[0].2, BagValue::Int(99));
+
+    // Writing the identical value again produces ZERO dirty entries!
+    host.set_state_bag("res", BagTarget::Global, "counter", BagValue::Int(99), true)
+        .unwrap();
+    assert!(host.drain_dirty_state_bags().is_empty());
+
+    // Flipping `replicated` (`false -> true`) with an unchanged value MUST NOT be deduplicated away!
+    host.set_state_bag("res", BagTarget::Global, "secret", BagValue::Int(7), false)
+        .unwrap();
+    let d1 = host.drain_dirty_state_bags();
+    assert_eq!(d1.len(), 1);
+    assert!(!d1[0].3);
+    host.set_state_bag("res", BagTarget::Global, "secret", BagValue::Int(7), true)
+        .unwrap();
+    let d2 = host.drain_dirty_state_bags();
+    assert_eq!(d2.len(), 1);
+    assert!(d2[0].3);
+
+    // Server-private (`replicated == false`) bags survive `sync_state_bags_from`!
+    let mut store = larp_mp_proto::StateBagStore::new();
+    store.apply_authoritative(BagTarget::Global, "srv_only", BagValue::Str("priv".to_owned()), false);
+    store.apply_authoritative(BagTarget::Global, "pub_key", BagValue::Int(1), true);
+    host.sync_state_bags_from(&store);
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "srv_only"),
+        Some(BagValue::Str("priv".to_owned()))
+    );
+    assert_eq!(host.get_state_bag(BagTarget::Global, "pub_key"), Some(BagValue::Int(1)));
+
+    // Deleting a key with `BagValue::Null` clears `get_state_bag` immediately; deleting an absent key is a no-op!
+    host.set_state_bag("res", BagTarget::Global, "pub_key", BagValue::Null, true)
+        .unwrap();
+    assert_eq!(host.get_state_bag(BagTarget::Global, "pub_key"), None);
+    assert_eq!(host.drain_dirty_state_bags().len(), 1);
+    host.set_state_bag("res", BagTarget::Global, "never_existed", BagValue::Null, true)
+        .unwrap();
+    assert!(host.drain_dirty_state_bags().is_empty());
+
+    // Structured ScriptValue round-trips losslessly through BagValue via BAG_STRUCTURED_MAGIC.
+    let mut nested = BTreeMap::new();
+    nested.insert("a".to_owned(), ScriptValue::Int(42));
+    nested.insert(
+        "list".to_owned(),
+        ScriptValue::Array(vec![ScriptValue::Str("x".to_owned())]),
+    );
+    let sv = ScriptValue::Map(nested);
+    let bv = sv.to_bag_value().unwrap();
+    assert_eq!(ScriptValue::from_bag_value(bv), sv);
+
+    assert!(!BUILTIN_API_DOCS.is_empty());
+}
+
+#[test]
+fn resource_sql_validator_enforces_namespace_and_parameterization() {
+    assert_eq!(resource_db_table_prefix("cta-shop"), "res_cta_shop__");
+    assert_eq!(resource_db_table_prefix("cta__shop"), "res_cta_shop__");
+    assert_eq!(resource_db_table_prefix("Mod_Alpha"), "res_mod_alpha__");
+
+    // Valid canonical (`res_<clean>__*`) and collision-free legacy (`res_<clean>_<word>`) SQL.
+    assert!(
+        validate_resource_sql(
+            "cta-shop",
+            "CREATE TABLE IF NOT EXISTS res_cta_shop__orders (id INTEGER PRIMARY KEY, res_id INTEGER, item TEXT, price INTEGER)",
+            0,
+            false
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_resource_sql(
+            "cta-shop",
+            "CREATE TABLE IF NOT EXISTS res_cta_shop_orders (id INTEGER PRIMARY KEY, item TEXT, price INTEGER)",
+            0,
+            false
+        )
+        .is_ok()
+    );
+    // Single-quoted literals containing `;`, `--`, `/*` MUST succeed!
+    assert!(
+        validate_resource_sql(
+            "a",
+            "INSERT INTO res_a__t1 VALUES ('a;b--c')",
+            0,
+            false
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_resource_sql(
+            "a",
+            "SELECT res_id FROM res_a__t1 WHERE note = '/*ok*/' AND id = ?",
+            1,
+            true
+        )
+        .is_ok()
+    );
+    // Prefix-collision hijack: resource `"cta"` MUST NOT touch `"cta-shop"` tables (canonical or legacy)!
+    assert!(
+        validate_resource_sql("cta", "DROP TABLE res_cta_shop__items", 0, false).is_err()
+    );
+    assert!(
+        validate_resource_sql("cta", "DROP TABLE res_cta_shop_items", 0, false).is_err()
+    );
+    assert!(
+        validate_resource_sql("cta", "SELECT * FROM res_cta_inventory_items", 0, true).is_err()
+    );
+    // Comma-after-JOIN bypass MUST be rejected!
+    assert!(
+        validate_resource_sql(
+            "a",
+            "SELECT * FROM res_a__t1 JOIN res_a__t2 ON 1=1, sqlite_stat1",
+            0,
+            true
+        )
+        .is_err()
+    );
+    // Valid JOIN with commas inside ON expression + ORDER BY MUST succeed!
+    assert!(
+        validate_resource_sql(
+            "a",
+            "SELECT res_a__t1.id FROM res_a__t1 JOIN res_a__t2 ON coalesce(res_a__t1.id, 0) = res_a__t2.id ORDER BY res_a__t1.id, res_a__t2.id",
+            0,
+            true
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_resource_sql(
+            "cta-shop",
+            "INSERT INTO res_cta_shop_orders (item, price) VALUES (?, ?)",
+            2,
+            false
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_resource_sql(
+            "cta-shop",
+            "SELECT id, item, price FROM res_cta_shop_orders WHERE item = ? ORDER BY id DESC",
+            1,
+            true
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_resource_sql(
+            "cta-shop",
+            "UPDATE res_cta_shop_orders SET price = ? WHERE id = ?",
+            2,
+            false
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_resource_sql(
+            "cta-shop",
+            "DELETE FROM res_cta_shop_orders WHERE id = ?",
+            1,
+            false
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_resource_sql(
+            "cta-shop",
+            "DROP TABLE IF EXISTS res_cta_shop_orders",
+            0,
+            false
+        )
+        .is_ok()
+    );
+
+    // Core server tables & SQLite catalog tables MUST be rejected.
+    for forbidden in [
+        "SELECT * FROM characters",
+        "SELECT * FROM economy_accounts",
+        "SELECT * FROM economy",
+        "SELECT * FROM bans",
+        "SELECT * FROM schema_migrations",
+        "SELECT * FROM sqlite_master",
+        "SELECT * FROM sqlite_schema",
+        "SELECT * FROM \"characters\"",
+        "SELECT * FROM `bans`",
+        "SELECT * FROM [economy_accounts]",
+        // Cross-resource table access (direct, comma-join, aliased comma-join, NOT INDEXED / INDEXED BY, FK REFERENCES) MUST be rejected!
+        "SELECT * FROM res_other_mod_orders",
+        "SELECT * FROM res_cta_shop_orders, res_other_mod_orders",
+        "SELECT * FROM res_cta_shop_orders AS a, res_other_mod_orders AS b",
+        "SELECT * FROM res_cta_shop_orders a, res_other_mod_orders b",
+        "SELECT * FROM res_cta_shop_orders NOT INDEXED, res_other_mod_orders",
+        "SELECT * FROM res_cta_shop_orders INDEXED BY idx_shop, res_other_mod_orders",
+        "SELECT res_other_mod_orders.id FROM res_cta_shop_orders",
+        "CREATE TABLE res_cta_shop_x (id INT REFERENCES res_other_mod_orders(id))",
+        // PRAGMA table-valued functions & WITH CTE shadowing MUST be rejected!
+        "SELECT * FROM res_cta_shop_orders, pragma_table_list",
+        "WITH res_cta_shop_fake AS (SELECT 1) SELECT * FROM res_cta_shop_fake",
+        // Multi-statement & SQL comments MUST be rejected!
+        "SELECT * FROM res_cta_shop_orders; DROP TABLE characters",
+        "SELECT * FROM res_cta_shop_orders -- comment",
+        "SELECT * FROM res_cta_shop_orders /* comment */",
+        // Named/numbered parameters MUST be rejected!
+        "SELECT * FROM res_cta_shop_orders WHERE id = ?1",
+        "SELECT * FROM res_cta_shop_orders WHERE id = :id",
+        // PRAGMA / ATTACH / VACUUM MUST be rejected!
+        "PRAGMA journal_mode = DELETE",
+        "ATTACH DATABASE 'evil.db' AS evil",
+        "VACUUM",
+    ] {
+        assert!(
+            validate_resource_sql("cta-shop", forbidden, 0, true).is_err(),
+            "query should have been rejected: {forbidden}"
+        );
+        assert!(
+            validate_resource_sql("cta-shop", forbidden, 0, false).is_err(),
+            "execute should have been rejected: {forbidden}"
+        );
+    }
+
+    // 4. SEC-03: Subquery comma-join bypasses, `whitelist`, `zeroblob`/`randomblob`, and
+    //    cross-resource single-underscore tables MUST ALL be rejected!
+    for sec03_bad in [
+        "SELECT * FROM (SELECT 1) a, whitelist",
+        "SELECT * FROM (SELECT 1) a, res_cta_inventory_items",
+        "SELECT * FROM res_other__t1, (SELECT 1) a, whitelist",
+        "SELECT * FROM res_other__t1, (SELECT 1) a, res_cta_inventory_items",
+        "SELECT * FROM whitelist",
+        "SELECT * FROM schema_meta",
+        "SELECT * FROM sqlite_stat1",
+        "SELECT zeroblob(100000000) FROM res_other__t1",
+        "SELECT randomblob(100000000) FROM res_other__t1",
+        "SELECT * FROM res_cta_inventory_items",
+    ] {
+        assert!(
+            validate_resource_sql("other", sec03_bad, 0, true).is_err(),
+            "SEC-03 SQL must be rejected for 'other': {sec03_bad}"
+        );
+    }
+
+    // Wrong placeholder count & query/execute statement mismatch rejected.
+    assert!(
+        validate_resource_sql(
+            "cta-shop",
+            "SELECT * FROM res_cta_shop_orders WHERE id = ?",
+            0,
+            true
+        )
+        .is_err()
+    );
+    assert!(
+        validate_resource_sql(
+            "cta-shop",
+            "DELETE FROM res_cta_shop_orders WHERE id = ?",
+            1,
+            true
+        )
+        .is_err()
+    );
+    assert!(
+        validate_resource_sql("cta-shop", "SELECT * FROM res_cta_shop_orders", 0, false).is_err()
+    );
+}
+
+#[test]
+fn convar_store_bounds_validation_and_replicated_snapshot() {
+    let mut store = ConvarStore::new();
+    store.set("SV_MaxClients", "64", true).unwrap();
+    store.set("sv_secret_key", "hidden", false).unwrap();
+    store.set("sv_neg_offset", "-42", false).unwrap();
+    store.set("sv_float_val", "19.8", false).unwrap();
+    store.set("sv_text", "Harbor", true).unwrap();
+
+    assert_eq!(store.get("sv_maxclients"), Some("64"));
+    assert_eq!(store.get("SV_MAXCLIENTS"), Some("64"));
+    assert_eq!(store.get_int("sv_maxclients"), Some(64));
+    assert_eq!(store.get_int("sv_neg_offset"), Some(-42));
+    assert_eq!(store.get_int("sv_float_val"), Some(19));
+    assert_eq!(store.get_int("sv_text"), None);
+    assert_eq!(store.get("missing"), None);
+
+    let rep = store.replicated_snapshot();
+    assert_eq!(
+        rep,
+        vec![
+            ("sv_maxclients".to_owned(), "64".to_owned()),
+            ("sv_text".to_owned(), "Harbor".to_owned()),
+        ]
+    );
+
+    // Boundary key/value lengths and invalid inputs rejected.
+    let ok_key = "k".repeat(MAX_CONVAR_KEY_LEN);
+    let ok_val = "v".repeat(MAX_CONVAR_VAL_LEN);
+    assert!(store.set(&ok_key, &ok_val, false).is_ok());
+
+    let bad_key = "k".repeat(MAX_CONVAR_KEY_LEN + 1);
+    assert!(matches!(
+        store.set(&bad_key, "1", false),
+        Err(ScriptError::InvalidPayload(_))
+    ));
+    assert!(matches!(
+        store.set("bad key!", "1", false),
+        Err(ScriptError::InvalidPayload(_))
+    ));
+    assert!(matches!(
+        store.set("", "1", false),
+        Err(ScriptError::InvalidPayload(_))
+    ));
+
+    let bad_val = "v".repeat(MAX_CONVAR_VAL_LEN + 1);
+    assert!(matches!(
+        store.set("sv_big", &bad_val, false),
+        Err(ScriptError::PayloadTooLarge { .. })
+    ));
+    assert!(matches!(
+        store.set("sv_nul", "abc\0def", false),
+        Err(ScriptError::InvalidPayload(_))
+    ));
+
+    // Hard cap MAX_CONVARS (256): fill remaining slots, updating existing succeeds, 257th fails!
+    let mut cap_store = ConvarStore::new();
+    for i in 0..MAX_CONVARS {
+        cap_store.set(&format!("cv_{i}"), "ok", false).unwrap();
+    }
+    assert_eq!(cap_store.len(), MAX_CONVARS);
+    assert!(cap_store.set("cv_0", "updated", true).is_ok());
+    assert!(matches!(
+        cap_store.set("cv_overflow", "nope", false),
+        Err(ScriptError::SandboxViolation(_))
+    ));
+
+    // InMemoryHostApi integration + API doc registration verification.
+    let host = InMemoryHostApi::new();
+    host.set_convar("core", "sv_hostname", "AmericasM RP", true)
+        .unwrap();
+    host.set_convar("core", "sv_internal", "1", false).unwrap();
+    assert_eq!(host.get_convar("SV_HOSTNAME"), Some("AmericasM RP".to_owned()));
+    assert_eq!(
+        host.replicated_convars(),
+        vec![("sv_hostname".to_owned(), "AmericasM RP".to_owned())]
+    );
+
+    for expected in [
+        "CreateThread",
+        "Wait",
+        "SetTimeout",
+        "GetConvar",
+        "GetConvarInt",
+        "SetConvar",
+        "SetConvarReplicated",
+        "GetPlayerIdentifier",
+    ] {
+        assert!(
+            BUILTIN_API_DOCS.iter().any(|d| d.name == expected),
+            "missing API doc entry for {expected}"
+        );
+    }
+
+    // SEC-25: InMemoryHostApi::log is bounded to MAX_LOGS_PER_TICK (256) and 512 B per line!
+    let log_host = InMemoryHostApi::new();
+    let long_msg = "X".repeat(2_000);
+    for _ in 0..400 {
+        log_host.log("noisy", &long_msg);
+    }
+    let drained = log_host.drain_logs();
+    assert_eq!(drained.len(), cta_scripting::host::MAX_LOGS_PER_TICK);
+    assert!(drained.iter().all(|(_, msg)| msg.len() <= cta_scripting::host::MAX_LOG_LINE_BYTES));
+}

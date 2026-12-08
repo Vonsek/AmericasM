@@ -1,0 +1,10 @@
+[resource]
+name = "cta-character-creator"
+version = "1.0.0"
+author = "CTA Core"
+dependencies = ["cta-lib"]
+
+[scripts]
+shared = ["shared/config.lua"]
+server = ["server/main.lua"]
+client = ["client/main.lua"]

@@ -1,0 +1,715 @@
+//! Multi-stream reliable ordered UDP channel state shared by both clients and server.
+//!
+//! Splits reliable traffic into 4 independent ordered lanes ([`ReliableLane`]:
+//! `Events`, `StateBags`, `VoiceControl`, `Resources`) so a dropped chunk on one lane
+//! (e.g. a `ResourceManifest` chunk) NEVER head-of-line blocks chat, combat events, or
+//! State Bags on other lanes!
+//!
+//! Each lane uses cumulative acknowledgement (`ack = next_deliver_seq - 1`) paired with
+//! a 32-bit forward selective-ack bitmask (`ack_bits`).
+
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+use thiserror::Error;
+
+use crate::types::{
+    PROTOCOL_VERSION, Packet, PacketHeader, PacketPayload, ReliableLane, ReliableMsg,
+    UnreliableMsg, header_flags,
+};
+
+/// Maximum buffered out-of-order incoming reliable messages per lane before dropping far-future seqs.
+const MAX_REORDER_BUFFER: usize = 2048;
+
+/// Maximum unacked outgoing reliable messages retained in flight per lane.
+pub const MAX_IN_FLIGHT: usize = 2048;
+
+/// Maximum aggregate unacked outgoing reliable payload bytes across all lanes per peer (512 KiB).
+pub const MAX_IN_FLIGHT_BYTES: usize = 512 * 1024;
+
+/// Errors returned by fallible [`ReliableChannel`] queueing operations.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Error)]
+pub enum ReliableError {
+    /// Lane already holds [`MAX_IN_FLIGHT`] unacknowledged messages; refusing to evict the
+    /// oldest packet prevents permanent head-of-line deadlock on the receiver.
+    #[error("reliable lane {lane:?} in-flight queue is full ({limit} messages)")]
+    QueueFull { lane: ReliableLane, limit: usize },
+    /// Peer's aggregate unacknowledged payload bytes across all lanes would exceed
+    /// [`MAX_IN_FLIGHT_BYTES`].
+    #[error("reliable channel in-flight byte budget exceeded on {lane:?} ({limit_bytes} bytes)")]
+    ByteBudgetExceeded {
+        lane: ReliableLane,
+        limit_bytes: usize,
+    },
+}
+
+/// Default retransmission interval for unacknowledged reliable messages.
+pub const DEFAULT_RESEND_INTERVAL: Duration = Duration::from_millis(150);
+
+/// Maximum reliable retransmissions emitted in a single tick across all lanes.
+pub const MAX_RETRANSMITS_PER_TICK: usize = 16;
+
+struct PendingReliable {
+    msg: ReliableMsg,
+    approx_bytes: usize,
+    first_sent: Instant,
+    last_sent: Instant,
+    retries: u32,
+}
+
+struct LaneState {
+    next_reliable_seq: u32,
+    in_flight: BTreeMap<u32, PendingReliable>,
+    in_flight_bytes: usize,
+    /// Next reliable sequence number to deliver in-order on this lane (starts at 1).
+    next_deliver_seq: u32,
+    /// Out-of-order received reliable messages awaiting earlier sequences on this lane.
+    reorder_buf: BTreeMap<u32, ReliableMsg>,
+    /// True whenever a reliable packet arrived on this lane since the last outgoing ACK for it.
+    ack_dirty: bool,
+}
+
+impl LaneState {
+    fn new() -> Self {
+        Self {
+            next_reliable_seq: 1,
+            in_flight: BTreeMap::new(),
+            in_flight_bytes: 0,
+            next_deliver_seq: 1,
+            reorder_buf: BTreeMap::new(),
+            ack_dirty: false,
+        }
+    }
+
+    fn ack_pair(&self) -> (u32, u32) {
+        let ack = self.next_deliver_seq.saturating_sub(1);
+        let mut bits = 0u32;
+        for &seq in self.reorder_buf.keys() {
+            let diff = seq.saturating_sub(ack);
+            if (1..=32).contains(&diff) {
+                bits |= 1u32 << (diff - 1);
+            } else if diff > 32 {
+                break;
+            }
+        }
+        (ack, bits)
+    }
+}
+
+/// Per-peer multi-lane reliable + unreliable sequence/ack state machine.
+pub struct ReliableChannel {
+    lanes: [LaneState; ReliableLane::COUNT],
+    next_unreliable_seq: u32,
+    ack_rr_cursor: usize,
+    resend_rr_cursor: usize,
+    overflowed: bool,
+}
+
+impl Default for ReliableChannel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ReliableChannel {
+    pub fn new() -> Self {
+        Self {
+            lanes: [
+                LaneState::new(),
+                LaneState::new(),
+                LaneState::new(),
+                LaneState::new(),
+            ],
+            next_unreliable_seq: 1,
+            ack_rr_cursor: 0,
+            resend_rr_cursor: 0,
+            overflowed: false,
+        }
+    }
+
+    /// Resets all sequence and ack state across every lane (e.g. on reconnect).
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    /// Total outgoing reliable packets still awaiting acknowledgement across all lanes.
+    pub fn in_flight_count(&self) -> usize {
+        self.lanes.iter().map(|l| l.in_flight.len()).sum()
+    }
+
+    /// Aggregate estimated payload bytes still awaiting acknowledgement across all lanes.
+    pub fn in_flight_bytes(&self) -> usize {
+        self.lanes
+            .iter()
+            .fold(0usize, |acc, l| acc.saturating_add(l.in_flight_bytes))
+    }
+
+    /// True if an infallible queueing call overflowed the bounded in-flight window.
+    pub fn is_overflowed(&self) -> bool {
+        self.overflowed
+    }
+
+    /// Outgoing reliable packets still awaiting acknowledgement on a specific `lane`.
+    pub fn in_flight_count_lane(&self, lane: ReliableLane) -> usize {
+        self.lanes[lane.as_index()].in_flight.len()
+    }
+
+    /// True if ANY lane received a reliable packet since the last outgoing ACK for that lane.
+    pub fn needs_ack(&self) -> bool {
+        self.lanes.iter().any(|l| l.ack_dirty)
+    }
+
+    /// True if the specified `lane` has reached [`MAX_IN_FLIGHT`] or the channel has reached
+    /// [`MAX_IN_FLIGHT_BYTES`].
+    pub fn is_lane_full(&self, lane: ReliableLane) -> bool {
+        self.lanes[lane.as_index()].in_flight.len() >= MAX_IN_FLIGHT
+            || self.in_flight_bytes() >= MAX_IN_FLIGHT_BYTES
+    }
+
+    /// Picks the next dirty lane (round-robin) to piggyback its ACK, rotating across all 4
+    /// lanes even when idle so no lane's cumulative ACK ever starves.
+    fn select_ack_lane(&mut self) -> ReliableLane {
+        for offset in 0..ReliableLane::COUNT {
+            let idx = (self.ack_rr_cursor + offset) % ReliableLane::COUNT;
+            if self.lanes[idx].ack_dirty {
+                self.ack_rr_cursor = (idx + 1) % ReliableLane::COUNT;
+                return ReliableLane::ALL[idx];
+            }
+        }
+        let idx = self.ack_rr_cursor % ReliableLane::COUNT;
+        self.ack_rr_cursor = (idx + 1) % ReliableLane::COUNT;
+        ReliableLane::ALL[idx]
+    }
+
+    /// Backpressure-aware queueing on an explicit [`ReliableLane`].
+    ///
+    /// Returns [`ReliableError::QueueFull`] or [`ReliableError::ByteBudgetExceeded`] without
+    /// evicting the oldest unacked message when `in_flight` reaches [`MAX_IN_FLIGHT`] or
+    /// [`MAX_IN_FLIGHT_BYTES`], preventing both OOM DoS and receiver head-of-line deadlock.
+    pub fn try_queue_reliable_header_on_lane(
+        &mut self,
+        lane: ReliableLane,
+        msg: ReliableMsg,
+        now: Instant,
+    ) -> Result<PacketHeader, ReliableError> {
+        let total_bytes = self.in_flight_bytes();
+        let approx_bytes = estimate_reliable_msg_bytes(&msg);
+        let state = &mut self.lanes[lane.as_index()];
+        if state.in_flight.len() >= MAX_IN_FLIGHT {
+            return Err(ReliableError::QueueFull {
+                lane,
+                limit: MAX_IN_FLIGHT,
+            });
+        }
+        if total_bytes.saturating_add(approx_bytes) > MAX_IN_FLIGHT_BYTES {
+            return Err(ReliableError::ByteBudgetExceeded {
+                lane,
+                limit_bytes: MAX_IN_FLIGHT_BYTES,
+            });
+        }
+        let seq = state.next_reliable_seq;
+        state.next_reliable_seq = state.next_reliable_seq.wrapping_add(1).max(1);
+        state.in_flight_bytes = state.in_flight_bytes.saturating_add(approx_bytes);
+        state.in_flight.insert(
+            seq,
+            PendingReliable {
+                msg,
+                approx_bytes,
+                first_sent: now,
+                last_sent: now,
+                retries: 0,
+            },
+        );
+        state.ack_dirty = false;
+        let (ack, ack_bits) = state.ack_pair();
+
+        Ok(PacketHeader {
+            version: PROTOCOL_VERSION,
+            flags: header_flags::RELIABLE | lane.to_flag_bits(),
+            seq,
+            ack,
+            ack_bits,
+        })
+    }
+
+    /// Backpressure-aware queueing on the canonical [`ReliableLane`] for `msg`.
+    pub fn try_queue_reliable_header(
+        &mut self,
+        msg: ReliableMsg,
+        now: Instant,
+    ) -> Result<PacketHeader, ReliableError> {
+        let lane = ReliableLane::for_message(&msg);
+        self.try_queue_reliable_header_on_lane(lane, msg, now)
+    }
+
+    /// Backpressure-aware queueing on an explicit [`ReliableLane`] returning the framed [`Packet`].
+    pub fn try_queue_reliable_on_lane(
+        &mut self,
+        lane: ReliableLane,
+        msg: ReliableMsg,
+        now: Instant,
+    ) -> Result<Packet, ReliableError> {
+        let header = self.try_queue_reliable_header_on_lane(lane, msg.clone(), now)?;
+        Ok(Packet {
+            header,
+            payload: PacketPayload::Reliable(msg),
+        })
+    }
+
+    /// Backpressure-aware queueing on the canonical [`ReliableLane`] returning the framed [`Packet`].
+    pub fn try_queue_reliable(
+        &mut self,
+        msg: ReliableMsg,
+        now: Instant,
+    ) -> Result<Packet, ReliableError> {
+        let lane = ReliableLane::for_message(&msg);
+        self.try_queue_reliable_on_lane(lane, msg, now)
+    }
+
+    /// Queues an outgoing reliable message on an explicit [`ReliableLane`] and returns its [`PacketHeader`].
+    ///
+    /// Preserves the oldest unacked message (never evicting it) and enforces [`MAX_IN_FLIGHT`]
+    /// and [`MAX_IN_FLIGHT_BYTES`]; if full, sets [`Self::is_overflowed`] without allocating
+    /// unboundedly in `in_flight`. Prefer [`Self::try_queue_reliable_header_on_lane`].
+    pub fn queue_reliable_header_on_lane(
+        &mut self,
+        lane: ReliableLane,
+        msg: ReliableMsg,
+        now: Instant,
+    ) -> PacketHeader {
+        match self.try_queue_reliable_header_on_lane(lane, msg, now) {
+            Ok(header) => header,
+            Err(_) => {
+                self.overflowed = true;
+                let state = &mut self.lanes[lane.as_index()];
+                let seq = state.next_reliable_seq;
+                state.ack_dirty = false;
+                let (ack, ack_bits) = state.ack_pair();
+                PacketHeader {
+                    version: PROTOCOL_VERSION,
+                    flags: header_flags::RELIABLE | lane.to_flag_bits(),
+                    seq,
+                    ack,
+                    ack_bits,
+                }
+            }
+        }
+    }
+
+    /// Queues an outgoing reliable message on its canonical [`ReliableLane`] and returns only its [`PacketHeader`].
+    pub fn queue_reliable_header(&mut self, msg: ReliableMsg, now: Instant) -> PacketHeader {
+        let lane = ReliableLane::for_message(&msg);
+        self.queue_reliable_header_on_lane(lane, msg, now)
+    }
+
+    /// Queues an outgoing reliable message on an explicit [`ReliableLane`] and returns the framed [`Packet`].
+    pub fn queue_reliable_on_lane(
+        &mut self,
+        lane: ReliableLane,
+        msg: ReliableMsg,
+        now: Instant,
+    ) -> Packet {
+        let header = self.queue_reliable_header_on_lane(lane, msg.clone(), now);
+        Packet {
+            header,
+            payload: PacketPayload::Reliable(msg),
+        }
+    }
+
+    /// Queues an outgoing reliable message on its canonical [`ReliableLane`] and returns the framed [`Packet`].
+    pub fn queue_reliable(&mut self, msg: ReliableMsg, now: Instant) -> Packet {
+        let lane = ReliableLane::for_message(&msg);
+        self.queue_reliable_on_lane(lane, msg, now)
+    }
+
+    /// Advances the unreliable sequence counter, piggybacking an ACK for the next dirty lane.
+    #[inline]
+    pub fn next_unreliable_header(&mut self) -> PacketHeader {
+        let seq = self.next_unreliable_seq;
+        self.next_unreliable_seq = self.next_unreliable_seq.wrapping_add(1).max(1);
+        let ack_lane = self.select_ack_lane();
+        let state = &mut self.lanes[ack_lane.as_index()];
+        state.ack_dirty = false;
+        let (ack, ack_bits) = state.ack_pair();
+        PacketHeader {
+            version: PROTOCOL_VERSION,
+            flags: header_flags::UNRELIABLE | ack_lane.to_flag_bits(),
+            seq,
+            ack,
+            ack_bits,
+        }
+    }
+
+    /// Builds an unreliable packet carrying the latest ack header for the next dirty lane.
+    pub fn build_unreliable(&mut self, msg: UnreliableMsg) -> Packet {
+        let header = self.next_unreliable_header();
+        Packet {
+            header,
+            payload: PacketPayload::Unreliable(msg),
+        }
+    }
+
+    /// Clears `ack_dirty` for the next dirty lane and returns an ack-only [`PacketHeader`].
+    #[inline]
+    pub fn next_ack_only_header(&mut self) -> PacketHeader {
+        let ack_lane = self.select_ack_lane();
+        let state = &mut self.lanes[ack_lane.as_index()];
+        state.ack_dirty = false;
+        let (ack, ack_bits) = state.ack_pair();
+        PacketHeader {
+            version: PROTOCOL_VERSION,
+            flags: header_flags::ACK_ONLY | ack_lane.to_flag_bits(),
+            seq: 0,
+            ack,
+            ack_bits,
+        }
+    }
+
+    /// Builds an ack-only packet to flush pending acknowledgements for the next dirty lane.
+    pub fn build_ack_only(&mut self) -> Packet {
+        let header = self.next_ack_only_header();
+        Packet {
+            header,
+            payload: PacketPayload::AckOnly,
+        }
+    }
+
+    /// Builds ack-only packets for ALL currently dirty lanes (useful when multiple lanes
+    /// received packets in the same tick and need prompt independent ACKs).
+    pub fn build_all_pending_acks(&mut self) -> Vec<Packet> {
+        let mut out = Vec::new();
+        for lane in ReliableLane::ALL {
+            let state = &mut self.lanes[lane.as_index()];
+            if state.ack_dirty {
+                state.ack_dirty = false;
+                let (ack, ack_bits) = state.ack_pair();
+                out.push(Packet {
+                    header: PacketHeader {
+                        version: PROTOCOL_VERSION,
+                        flags: header_flags::ACK_ONLY | lane.to_flag_bits(),
+                        seq: 0,
+                        ack,
+                        ack_bits,
+                    },
+                    payload: PacketPayload::AckOnly,
+                });
+            }
+        }
+        out
+    }
+
+    /// Processes `(ack, ack_bits)` from a received [`PacketHeader`] targeting the lane encoded in `flags`.
+    pub fn process_ack_for_flags(
+        &mut self,
+        flags: u8,
+        ack: u32,
+        ack_bits: u32,
+        now: Instant,
+    ) -> Option<Duration> {
+        let lane = ReliableLane::from_flag_bits(flags);
+        self.process_ack_on_lane(lane, ack, ack_bits, now)
+    }
+
+    /// Processes `(ack, ack_bits)` on a specific [`ReliableLane`].
+    pub fn process_ack_on_lane(
+        &mut self,
+        lane: ReliableLane,
+        ack: u32,
+        ack_bits: u32,
+        now: Instant,
+    ) -> Option<Duration> {
+        let state = &mut self.lanes[lane.as_index()];
+        if (ack == 0 && ack_bits == 0) || state.in_flight.is_empty() {
+            return None;
+        }
+        let mut rtt_sample = None;
+        let mut freed_bytes = 0usize;
+        state.in_flight.retain(|&seq, entry| {
+            if is_seq_acked(seq, ack, ack_bits) {
+                if entry.retries == 0 {
+                    rtt_sample = Some(now.saturating_duration_since(entry.first_sent));
+                }
+                freed_bytes = freed_bytes.saturating_add(entry.approx_bytes);
+                false
+            } else {
+                true
+            }
+        });
+        state.in_flight_bytes = state.in_flight_bytes.saturating_sub(freed_bytes);
+        rtt_sample
+    }
+
+    /// Backward-compatible ACK processing on default lane (`ReliableLane::Events`).
+    pub fn process_ack(&mut self, ack: u32, ack_bits: u32, now: Instant) -> Option<Duration> {
+        self.process_ack_on_lane(ReliableLane::Events, ack, ack_bits, now)
+    }
+
+    /// Records an incoming reliable message on an explicit [`ReliableLane`] (from `header.flags`).
+    pub fn on_receive_reliable_on_lane(&mut self, lane: ReliableLane, seq: u32, msg: ReliableMsg) {
+        if seq == 0 {
+            return;
+        }
+        let state = &mut self.lanes[lane.as_index()];
+        state.ack_dirty = true;
+
+        if seq < state.next_deliver_seq || state.reorder_buf.contains_key(&seq) {
+            return;
+        }
+        if seq.saturating_sub(state.next_deliver_seq) as usize >= MAX_REORDER_BUFFER {
+            return;
+        }
+        state.reorder_buf.insert(seq, msg);
+    }
+
+    /// Records an incoming reliable message, inferring its lane via [`ReliableLane::for_message`].
+    pub fn on_receive_reliable(&mut self, seq: u32, msg: ReliableMsg) {
+        let lane = ReliableLane::for_message(&msg);
+        self.on_receive_reliable_on_lane(lane, seq, msg);
+    }
+
+    /// Drains all consecutive ready messages across ALL 4 independent lanes into `out`!
+    /// A missing sequence on one lane NEVER stalls ready messages on any other lane.
+    pub fn drain_ordered_into(&mut self, out: &mut Vec<ReliableMsg>) {
+        out.clear();
+        for state in &mut self.lanes {
+            while let Some(msg) = state.reorder_buf.remove(&state.next_deliver_seq) {
+                out.push(msg);
+                state.next_deliver_seq = state.next_deliver_seq.wrapping_add(1).max(1);
+            }
+        }
+    }
+
+    /// Drains all consecutive reliable messages ready for in-order delivery across all lanes.
+    pub fn drain_ordered(&mut self) -> Vec<ReliableMsg> {
+        let mut out = Vec::new();
+        self.drain_ordered_into(&mut out);
+        out
+    }
+
+    /// Collects unacknowledged reliable packets due for retransmission across all lanes into `out`.
+    ///
+    /// Caps emissions to [`MAX_RETRANSMITS_PER_TICK`] (`16`) per tick with exponential backoff
+    /// (`interval * 2^min(retries, 4)`) to prevent outbound amplification against stalled peers.
+    pub fn collect_resends_into(&mut self, now: Instant, interval: Duration, out: &mut Vec<Packet>) {
+        out.clear();
+        let start = self.resend_rr_cursor % ReliableLane::COUNT;
+        self.resend_rr_cursor = (start + 1) % ReliableLane::COUNT;
+        for offset in 0..ReliableLane::COUNT {
+            let lane = ReliableLane::ALL[(start + offset) % ReliableLane::COUNT];
+            let state = &mut self.lanes[lane.as_index()];
+            if state.in_flight.is_empty() {
+                continue;
+            }
+            let (ack, ack_bits) = state.ack_pair();
+            let mut sent_any_on_lane = false;
+            for (&seq, entry) in &mut state.in_flight {
+                if out.len() >= MAX_RETRANSMITS_PER_TICK {
+                    break;
+                }
+                let shift = entry.retries.min(4);
+                let backoff = interval.saturating_mul(1u32 << shift);
+                if now.saturating_duration_since(entry.last_sent) >= backoff {
+                    entry.last_sent = now;
+                    entry.retries = entry.retries.saturating_add(1);
+                    sent_any_on_lane = true;
+                    out.push(Packet {
+                        header: PacketHeader {
+                            version: PROTOCOL_VERSION,
+                            flags: header_flags::RELIABLE | lane.to_flag_bits(),
+                            seq,
+                            ack,
+                            ack_bits,
+                        },
+                        payload: PacketPayload::Reliable(entry.msg.clone()),
+                    });
+                }
+            }
+            if sent_any_on_lane {
+                state.ack_dirty = false;
+            }
+            if out.len() >= MAX_RETRANSMITS_PER_TICK {
+                break;
+            }
+        }
+    }
+
+    /// Collects unacknowledged reliable packets due for retransmission.
+    pub fn collect_resends(&mut self, now: Instant, interval: Duration) -> Vec<Packet> {
+        let mut out = Vec::new();
+        self.collect_resends_into(now, interval, &mut out);
+        out
+    }
+}
+
+/// Returns true if `seq` is acknowledged by cumulative `ack` or selective bitmask `ack_bits`.
+#[inline]
+fn is_seq_acked(seq: u32, ack: u32, ack_bits: u32) -> bool {
+    if seq == 0 {
+        return false;
+    }
+    if seq <= ack {
+        return true;
+    }
+    let diff = seq - ack;
+    if (1..=32).contains(&diff) {
+        (ack_bits & (1u32 << (diff - 1))) != 0
+    } else {
+        false
+    }
+}
+
+fn estimate_bag_value_bytes(v: &crate::state_bag::BagValue) -> usize {
+    use crate::state_bag::BagValue;
+    match v {
+        BagValue::Null | BagValue::Bool(_) => 2,
+        BagValue::Int(_) | BagValue::Float(_) => 9,
+        BagValue::Str(s) => 4 + s.len(),
+        BagValue::Bytes(b) => 4 + b.len(),
+    }
+}
+
+fn estimate_reliable_msg_bytes(msg: &ReliableMsg) -> usize {
+    match msg {
+        ReliableMsg::Ping { .. } | ReliableMsg::Pong { .. } => 16,
+        ReliableMsg::Hello { nickname, .. } => 24 + nickname.len(),
+        ReliableMsg::Welcome {
+            server_info,
+            existing_players,
+            ..
+        } => {
+            64 + server_info.name.len()
+                + server_info
+                    .resources
+                    .iter()
+                    .map(|r| 8 + r.len())
+                    .sum::<usize>()
+                + existing_players
+                    .iter()
+                    .map(|p| 24 + p.nickname.len())
+                    .sum::<usize>()
+        }
+        ReliableMsg::PlayerJoin { player } => 24 + player.nickname.len(),
+        ReliableMsg::PlayerLeave { reason, .. } | ReliableMsg::Disconnect { reason } => {
+            16 + reason.len()
+        }
+        ReliableMsg::SetModel { .. } => 20,
+        ReliableMsg::Chat {
+            sender_name,
+            message,
+            ..
+        } => 24 + sender_name.len() + message.len(),
+        ReliableMsg::NetEvent { name, payload, .. } => 24 + name.len() + payload.len(),
+        ReliableMsg::StateBagDelta(d) => 24 + d.key.len() + estimate_bag_value_bytes(&d.value),
+        ReliableMsg::StateBagBatch(deltas) => {
+            16 + deltas
+                .iter()
+                .map(|d| 24 + d.key.len() + estimate_bag_value_bytes(&d.value))
+                .sum::<usize>()
+        }
+        ReliableMsg::ResourceManifest(m) => {
+            64 + m.resource.len()
+                + m.files.iter().map(|f| 48 + f.path.len()).sum::<usize>()
+        }
+        ReliableMsg::ForceTeleport(tp) => 32 + tp.reason.len(),
+        ReliableMsg::CharacterResult(res) => 64 + res.reason.len(),
+        ReliableMsg::CharacterCreate(_)
+        | ReliableMsg::AnimSync(_)
+        | ReliableMsg::OwnershipTransfer(_)
+        | ReliableMsg::WeaponFire(_)
+        | ReliableMsg::DamageAck(_)
+        | ReliableMsg::PlayerDied(_)
+        | ReliableMsg::ServerRespawn(_)
+        | ReliableMsg::DoorState(_)
+        | ReliableMsg::WorldEnvState(_)
+        | ReliableMsg::ShopAppearance(_) => 64,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::EventTarget;
+
+    #[test]
+    fn try_queue_rejects_beyond_max_in_flight_and_byte_cap() {
+        let now = Instant::now();
+
+        // 1. Message count cap (MAX_IN_FLIGHT).
+        let mut ch = ReliableChannel::new();
+        for i in 0..MAX_IN_FLIGHT {
+            ch.try_queue_reliable_on_lane(
+                ReliableLane::Events,
+                ReliableMsg::Ping {
+                    nonce: i as u32,
+                    client_time_ms: i as u32,
+                },
+                now,
+            )
+            .expect("within MAX_IN_FLIGHT");
+        }
+        assert_eq!(
+            ch.try_queue_reliable_on_lane(
+                ReliableLane::Events,
+                ReliableMsg::Ping {
+                    nonce: 0,
+                    client_time_ms: 0,
+                },
+                now,
+            ),
+            Err(ReliableError::QueueFull {
+                lane: ReliableLane::Events,
+                limit: MAX_IN_FLIGHT,
+            })
+        );
+
+        // Legacy infallible queue_reliable caps in_flight and flags overflowed instead of OOMing.
+        let _ = ch.queue_reliable_on_lane(
+            ReliableLane::Events,
+            ReliableMsg::Ping {
+                nonce: 1,
+                client_time_ms: 1,
+            },
+            now,
+        );
+        assert!(ch.is_overflowed());
+        assert_eq!(ch.in_flight_count_lane(ReliableLane::Events), MAX_IN_FLIGHT);
+
+        // 2. Aggregate byte cap (MAX_IN_FLIGHT_BYTES = 512 KiB).
+        let mut ch_bytes = ReliableChannel::new();
+        let big_payload = vec![0xABu8; 4096];
+        let mut queued = 0usize;
+        let mut hit_byte_cap = false;
+        for i in 0..512 {
+            let msg = ReliableMsg::NetEvent {
+                sender_id: crate::types::PlayerId::SERVER,
+                target: EventTarget::Broadcast,
+                name: format!("evt:{i}"),
+                payload: big_payload.clone(),
+            };
+            match ch_bytes.try_queue_reliable(msg, now) {
+                Ok(_) => queued += 1,
+                Err(ReliableError::ByteBudgetExceeded { limit_bytes, .. }) => {
+                    assert_eq!(limit_bytes, MAX_IN_FLIGHT_BYTES);
+                    hit_byte_cap = true;
+                    break;
+                }
+                Err(other) => panic!("expected ByteBudgetExceeded, got {other:?}"),
+            }
+        }
+        assert!(hit_byte_cap, "large payloads must hit MAX_IN_FLIGHT_BYTES");
+        assert!(queued > 0 && queued < MAX_IN_FLIGHT);
+        assert!(ch_bytes.in_flight_bytes() <= MAX_IN_FLIGHT_BYTES);
+
+        // 3. Retransmits capped at MAX_RETRANSMITS_PER_TICK (16) with exponential backoff.
+        let resends1 = ch.collect_resends(now + Duration::from_millis(160), DEFAULT_RESEND_INTERVAL);
+        assert_eq!(resends1.len(), MAX_RETRANSMITS_PER_TICK);
+        // Immediate follow-up at +160 ms after first resend (320 ms total): the first 16 packets
+        // now require 2x backoff (300 ms since last_sent), so seq=1 must NOT resend yet.
+        let resends2 = ch.collect_resends(now + Duration::from_millis(320), DEFAULT_RESEND_INTERVAL);
+        assert_eq!(resends2.len(), MAX_RETRANSMITS_PER_TICK);
+        assert!(
+            resends2.iter().all(|p| p.header.seq != 1),
+            "seq=1 must wait for 2x exponential backoff"
+        );
+    }
+}

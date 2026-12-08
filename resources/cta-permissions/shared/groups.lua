@@ -1,0 +1,90 @@
+-- Shared ACE-style role hierarchy & wildcard permission matcher for cta-permissions.
+
+PermissionsConfig = {
+    defaultGroup = "user",
+    groups = {
+        owner = {
+            inherits = { "admin" },
+            permissions = { "*" },
+        },
+        admin = {
+            inherits = { "mod" },
+            permissions = {
+                "admin.*",
+                "command.*",
+                "economy.admin",
+                "creator.admin",
+                "voice.admin",
+                "perms.manage",
+            },
+        },
+        mod = {
+            inherits = { "vip" },
+            permissions = {
+                "admin.kick",
+                "admin.freeze",
+                "admin.announce",
+                "command.kick",
+                "command.freeze",
+                "command.announce",
+                "chat.staff",
+            },
+        },
+        police = {
+            inherits = { "user" },
+            permissions = {
+                "job.police",
+                "radio.gov",
+                "door.police",
+                "armory.access",
+            },
+        },
+        ems = {
+            inherits = { "user" },
+            permissions = {
+                "job.ems",
+                "radio.ems",
+                "medical.revive",
+            },
+        },
+        vip = {
+            inherits = { "user" },
+            permissions = {
+                "vip.queue",
+                "vip.slots",
+            },
+        },
+        user = {
+            inherits = {},
+            permissions = {
+                "chat.basic",
+                "voice.basic",
+            },
+        },
+    },
+}
+
+function NormalizeGroupName(raw)
+    if type(raw) ~= "string" then
+        return nil
+    end
+    local key = string.lower(string.gsub(raw, "%s+", ""))
+    if PermissionsConfig.groups[key] ~= nil then
+        return key
+    end
+    return nil
+end
+
+function MatchesAcePermission(granted, requested)
+    if type(granted) ~= "string" or type(requested) ~= "string" then
+        return false
+    end
+    if granted == "*" or granted == requested then
+        return true
+    end
+    if string.sub(granted, -2) == ".*" then
+        local prefix = string.sub(granted, 1, -2) -- keep trailing '.'
+        return string.sub(requested, 1, #prefix) == prefix
+    end
+    return false
+end

@@ -1,0 +1,146 @@
+-- Client-side developer toolkit: async TriggerCallback, [E] interaction zones, and toast/help wrappers.
+
+local nextReqId = 1
+local pendingCallbacks = {}
+local completedResults = {}
+local interactZones = {}
+
+local function notifyClient(text)
+    local msg = CtaLib.Trim(tostring(text or ""))
+    if msg == "" then
+        return false
+    end
+    if ShowNotification then
+        ShowNotification(msg)
+    end
+    print("[Notify] " .. msg)
+    return true
+end
+
+local function showHelpClient(text)
+    local msg = CtaLib.Trim(tostring(text or ""))
+    if msg == "" then
+        return false
+    end
+    if ShowHelpText then
+        ShowHelpText(msg)
+    end
+    return true
+end
+
+local function triggerCallback(name, ...)
+    local key = CtaLib.Trim(name)
+    if key == "" then
+        return 0
+    end
+    local reqId = nextReqId
+    nextReqId = nextReqId + 1
+    local args = { ... }
+    pendingCallbacks[reqId] = {
+        name = key,
+        createdAt = os.time(),
+    }
+    TriggerServerEvent("cta:lib:callbackRequest", reqId, key, args)
+    return reqId
+end
+
+local function registerInteractZone(id, x, y, z, radius, prompt, eventName)
+    local key = CtaLib.Trim(id)
+    if key == "" then
+        return false
+    end
+    interactZones[key] = {
+        id = key,
+        x = tonumber(x) or 0.0,
+        y = tonumber(y) or 0.0,
+        z = tonumber(z) or 0.0,
+        radius = CtaLib.Clamp(radius or CtaLibConfig.defaultInteractRadius, 0.5, 50.0),
+        prompt = CtaLib.Trim(prompt or "[E] Interact"),
+        eventName = CtaLib.Trim(eventName or ""),
+    }
+    return true
+end
+
+local function findNearestZone(px, py, pz)
+    local best = nil
+    local bestDist = 1e9
+    for _, zone in pairs(interactZones) do
+        local d = CtaLib.Distance3D(px, py, pz, zone.x, zone.y, zone.z)
+        if d <= zone.radius and d < bestDist then
+            best = zone
+            bestDist = d
+        end
+    end
+    return best
+end
+
+RegisterKeyMapping("+cta_lib_interact", "Interact With Nearby Point", "keyboard", CtaLibConfig.defaultInteractKey)
+
+RegisterCommand("+cta_lib_interact", function(src, args)
+    if not GetPlayerCoords then
+        return
+    end
+    local px, py, pz = GetPlayerCoords(src or 0)
+    if px == nil then
+        return
+    end
+    local zone = findNearestZone(px, py, pz)
+    if zone ~= nil then
+        showHelpClient(zone.prompt)
+        if zone.eventName ~= "" then
+            TriggerEvent(zone.eventName, zone.id)
+        end
+    end
+end, false)
+
+RegisterNetEvent("cta:lib:callbackResponse", function(reqId, ok, result)
+    local id = tonumber(reqId) or 0
+    pendingCallbacks[id] = nil
+    completedResults[id] = {
+        ok = (ok == true),
+        result = result,
+    }
+end)
+
+RegisterNetEvent("cta:lib:notify", function(text)
+    notifyClient(text)
+end)
+
+exports("TriggerCallback", function(name, ...)
+    return triggerCallback(name, ...)
+end)
+
+exports("GetCallbackResult", function(reqId)
+    return completedResults[tonumber(reqId) or 0]
+end)
+
+exports("RegisterInteractZone", function(id, x, y, z, radius, prompt, eventName)
+    return registerInteractZone(id, x, y, z, radius, prompt, eventName)
+end)
+
+exports("RemoveInteractZone", function(id)
+    local key = CtaLib.Trim(id)
+    if interactZones[key] ~= nil then
+        interactZones[key] = nil
+        return true
+    end
+    return false
+end)
+
+exports("FindNearestZone", function(px, py, pz)
+    return findNearestZone(px, py, pz)
+end)
+
+exports("Notify", function(text)
+    return notifyClient(text)
+end)
+
+exports("HelpText", function(text)
+    return showHelpClient(text)
+end)
+
+AddEventHandler("onResourceStart", function(resName)
+    if resName == "cta-lib" then
+        print("cta-lib client toolkit ready")
+    end
+end)

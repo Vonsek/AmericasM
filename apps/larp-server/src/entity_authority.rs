@@ -1,0 +1,933 @@
+//! Authoritative network entity ownership & automatic migration (`NetEntityId -> PlayerId`).
+//!
+//! Tracks 6-DOF [`VehicleState`] entities with a single authoritative owner per entity.
+//! Ownership automatically migrates to the nearest connected peer when:
+//! - the current owner disconnects, or
+//! - the current owner moves farther than [`OWNERSHIP_MIGRATION_DISTANCE_M`] (200 m) from the
+//!   entity while another player is closer (with hysteresis to prevent ping-ponging).
+
+use std::collections::HashMap;
+
+use larp_mp_proto::{NetEntityId, OwnershipTransfer, PlayerId, VehicleState};
+
+use crate::interest::DEFAULT_ROUTING_BUCKET;
+
+/// Distance threshold (meters) beyond which vehicle ownership migrates to a closer peer.
+pub const OWNERSHIP_MIGRATION_DISTANCE_M: f32 = 200.0;
+
+const OWNERSHIP_MIGRATION_DISTANCE_SQ: f32 =
+    OWNERSHIP_MIGRATION_DISTANCE_M * OWNERSHIP_MIGRATION_DISTANCE_M;
+
+/// Distance hysteresis (meters) required before migrating away from a distant owner.
+pub const MIGRATION_HYSTERESIS_M: f32 = 15.0;
+
+/// Maximum concurrent authoritative networked vehicles tracked by the server (anti-DoS cap).
+pub const MAX_AUTHORITATIVE_VEHICLES: usize = 256;
+
+/// Maximum authoritative vehicles a single player may simultaneously create/own.
+pub const MAX_VEHICLES_PER_PLAYER: usize = 4;
+
+/// Authoritative driver seat index (`0` = driver, `1..=MAX_VEHICLE_SEAT_IDX` = passenger).
+pub const DRIVER_SEAT_IDX: i8 = 0;
+
+/// Maximum valid vehicle seat index accepted by seat reservation.
+pub const MAX_VEHICLE_SEAT_IDX: i8 = 15;
+
+/// Maximum 3D proximity (m) allowed between a player and a vehicle when reserving a seat
+/// or adopting ownership of an unowned vehicle.
+pub const MAX_SEAT_INTERACT_DIST_M: f32 = 15.0;
+
+/// Rejection reasons from [`EntityAuthority::register_or_update`].
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum VehicleAuthError {
+    NotOwner(PlayerId),
+    CapacityReached,
+    OwnerQuotaReached,
+    ImpossibleTeleport { prev_pos: [f32; 3] },
+}
+
+/// Server-authoritative registry of networked vehicles, their owners, and exclusive seat locks.
+///
+/// Stored as a contiguous `Vec<VehicleState>` sorted by `NetEntityId` (capped at 256 entries)
+/// so snapshot broadcasts borrow `&[VehicleState]` directly with zero allocations or clones.
+#[derive(Default)]
+pub struct EntityAuthority {
+    vehicles: Vec<VehicleState>,
+    /// Per-entity routing bucket (absent entries default to `DEFAULT_ROUTING_BUCKET = 0`).
+    buckets: HashMap<NetEntityId, u32>,
+    /// Exclusive authoritative seat occupancy map: `(vehicle_net_id, seat_idx) -> occupant`.
+    /// Guarantees two players can NEVER occupy the same seat simultaneously.
+    seat_occupants: HashMap<(NetEntityId, i8), PlayerId>,
+    /// Reverse lookup `player_id -> (vehicle_net_id, seat_idx)` for O(1) seat release & checks.
+    player_seat: HashMap<PlayerId, (NetEntityId, i8)>,
+    /// Last server tick each vehicle was created/updated/occupied (drives idle-vehicle GC).
+    last_active_tick: HashMap<NetEntityId, u64>,
+    /// Monotonic server tick observed by this authority registry.
+    current_tick: u64,
+}
+
+impl EntityAuthority {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.vehicles.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.vehicles.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.vehicles.clear();
+        self.buckets.clear();
+        self.seat_occupants.clear();
+        self.player_seat.clear();
+        self.last_active_tick.clear();
+        self.current_tick = 0;
+    }
+
+    /// Updates the current monotonic tick used to timestamp vehicle activity for idle GC.
+    #[inline]
+    pub fn set_current_tick(&mut self, tick: u64) {
+        self.current_tick = tick;
+    }
+
+    /// Evicts unoccupied vehicles whose last activity is older than `idle_ttl_ticks` ticks,
+    /// freeing slots so cumulative spawns never permanently exhaust `MAX_AUTHORITATIVE_VEHICLES`.
+    pub fn gc_idle_unoccupied(&mut self, now_tick: u64, idle_ttl_ticks: u64) -> Vec<NetEntityId> {
+        self.current_tick = now_tick;
+        let mut evicted = Vec::new();
+        let mut idx = 0usize;
+        while idx < self.vehicles.len() {
+            let net_id = self.vehicles[idx].net_id;
+            let occupied = !self.vehicles[idx].seat_occupants.is_empty()
+                || self.seat_occupants.keys().any(|&(vid, _)| vid == net_id);
+            let last_tick = self.last_active_tick.get(&net_id).copied().unwrap_or(0);
+            if !occupied && now_tick.saturating_sub(last_tick) >= idle_ttl_ticks {
+                self.vehicles.remove(idx);
+                self.buckets.remove(&net_id);
+                self.last_active_tick.remove(&net_id);
+                evicted.push(net_id);
+            } else {
+                idx += 1;
+            }
+        }
+        evicted
+    }
+
+    /// Ensures a tracked authoritative vehicle exists for `owner` driving `model` in `bucket`,
+    /// unifying driver `StateSnapshot.veh_net_id` and `VehicleSnapshot.net_id` under ONE ID!
+    pub fn ensure_driver_vehicle(
+        &mut self,
+        owner: PlayerId,
+        bucket: u32,
+        model: u64,
+        pos: [f32; 3],
+        heading: f32,
+        next_vehicle_id: &mut u32,
+    ) -> Result<NetEntityId, VehicleAuthError> {
+        if let Some((existing_id, seat)) = self.player_seat.get(&owner).copied()
+            && seat == DRIVER_SEAT_IDX
+            && let Ok(idx) = self.find_idx(existing_id)
+            && self.vehicles[idx].model == model
+            && self.bucket_of(existing_id) == bucket
+        {
+            self.vehicles[idx].pos = pos;
+            self.vehicles[idx].owner = owner;
+            self.last_active_tick.insert(existing_id, self.current_tick);
+            return Ok(existing_id);
+        }
+
+        // Reuse an already-owned vehicle with matching model in the same bucket if free.
+        if let Some(existing_id) = self
+            .vehicles
+            .iter()
+            .find(|v| {
+                v.owner == owner
+                    && v.model == model
+                    && self.bucket_of(v.net_id) == bucket
+                    && self
+                        .seat_occupant(v.net_id, DRIVER_SEAT_IDX)
+                        .is_none_or(|d| d == owner)
+            })
+            .map(|v| v.net_id)
+        {
+            let _ = self.try_reserve_seat(owner, existing_id, DRIVER_SEAT_IDX);
+            if let Ok(idx) = self.find_idx(existing_id) {
+                self.vehicles[idx].pos = pos;
+            }
+            self.last_active_tick.insert(existing_id, self.current_tick);
+            return Ok(existing_id);
+        }
+
+        let (sin_h, cos_h) = (heading * 0.5).sin_cos();
+        let state = VehicleState {
+            net_id: NetEntityId::NONE,
+            owner,
+            model,
+            pos,
+            rot_quat: [0.0, 0.0, sin_h, cos_h],
+            ..VehicleState::default()
+        };
+        let (net_id, _) =
+            self.register_or_update_in_bucket(owner, bucket, state, next_vehicle_id)?;
+        let _ = self.try_reserve_seat(owner, net_id, DRIVER_SEAT_IDX);
+        Ok(net_id)
+    }
+
+    /// Returns the authoritative occupant of `(net_id, seat_idx)`, if any.
+    #[inline]
+    pub fn seat_occupant(&self, net_id: NetEntityId, seat_idx: i8) -> Option<PlayerId> {
+        self.seat_occupants.get(&(net_id, seat_idx)).copied()
+    }
+
+    /// Returns the `(vehicle_net_id, seat_idx)` currently reserved for `player_id`, if any.
+    #[inline]
+    pub fn player_seat(&self, player_id: PlayerId) -> Option<(NetEntityId, i8)> {
+        self.player_seat.get(&player_id).copied()
+    }
+
+    /// Returns `true` when `player_id` currently holds a reserved passenger seat (`seat_idx > 0`).
+    #[inline]
+    pub fn is_seated_passenger(&self, player_id: PlayerId) -> bool {
+        self.player_seat
+            .get(&player_id)
+            .is_some_and(|&(_, seat)| seat > DRIVER_SEAT_IDX)
+    }
+
+    /// Security-checked seat reservation enforcing vehicle existence, matching routing bucket,
+    /// and 3D proximity (`<= MAX_SEAT_INTERACT_DIST_M` = 15 m) so a remote or cross-bucket client
+    /// can never hijack seats or bypass anticheat via arbitrary `veh_net_id`.
+    pub fn try_reserve_seat_checked(
+        &mut self,
+        player_id: PlayerId,
+        player_bucket: u32,
+        player_pos: [f32; 3],
+        net_id: NetEntityId,
+        seat_idx: i8,
+    ) -> Result<Option<OwnershipTransfer>, PlayerId> {
+        let Ok(idx) = self.find_idx(net_id) else {
+            return Err(PlayerId::NONE);
+        };
+        if self.bucket_of(net_id) != player_bucket {
+            return Err(self.vehicles[idx].owner);
+        }
+        // If the player is already seated in THIS exact vehicle, allow seat updates without re-checking entry distance.
+        let already_in_vehicle = self
+            .player_seat
+            .get(&player_id)
+            .is_some_and(|&(vid, _)| vid == net_id);
+        if !already_in_vehicle {
+            let vpos = self.vehicles[idx].pos;
+            let dx = player_pos[0] - vpos[0];
+            let dy = player_pos[1] - vpos[1];
+            let dz = player_pos[2] - vpos[2];
+            let d_sq = dx * dx + dy * dy + dz * dz;
+            if !d_sq.is_finite() || d_sq > MAX_SEAT_INTERACT_DIST_M * MAX_SEAT_INTERACT_DIST_M {
+                return Err(self.vehicles[idx].owner);
+            }
+        }
+        self.try_reserve_seat(player_id, net_id, seat_idx)
+    }
+
+    /// Attempts to exclusively reserve `(net_id, seat_idx)` for `player_id`.
+    ///
+    /// - Rejects with `Err(existing_occupant)` if another player already holds `(net_id, seat_idx)`.
+    /// - Cleanly releases any prior seat held by `player_id`.
+    /// - When reserving the driver seat (`seat_idx == 0`) on a tracked vehicle whose current owner
+    ///   differs from `player_id`, migrates ownership cleanly and returns `Ok(Some(transfer))`.
+    pub fn try_reserve_seat(
+        &mut self,
+        player_id: PlayerId,
+        net_id: NetEntityId,
+        seat_idx: i8,
+    ) -> Result<Option<OwnershipTransfer>, PlayerId> {
+        if !player_id.is_valid()
+            || !net_id.is_valid()
+            || !(DRIVER_SEAT_IDX..=MAX_VEHICLE_SEAT_IDX).contains(&seat_idx)
+        {
+            return Err(PlayerId::NONE);
+        }
+        if let Some(&occupant) = self.seat_occupants.get(&(net_id, seat_idx))
+            && occupant != player_id
+        {
+            return Err(occupant);
+        }
+
+        if let Some((prev_veh, prev_seat)) = self.player_seat.get(&player_id).copied()
+            && (prev_veh != net_id || prev_seat != seat_idx)
+        {
+            if self.seat_occupants.get(&(prev_veh, prev_seat)) == Some(&player_id) {
+                self.seat_occupants.remove(&(prev_veh, prev_seat));
+            }
+            self.sync_vehicle_seat_list(prev_veh);
+        }
+
+        self.seat_occupants.insert((net_id, seat_idx), player_id);
+        self.player_seat.insert(player_id, (net_id, seat_idx));
+        self.last_active_tick.insert(net_id, self.current_tick);
+        self.sync_vehicle_seat_list(net_id);
+
+        if seat_idx == DRIVER_SEAT_IDX
+            && let Ok(idx) = self.find_idx(net_id)
+        {
+            let old_owner = self.vehicles[idx].owner;
+            if old_owner != player_id {
+                self.vehicles[idx].owner = player_id;
+                return Ok(Some(OwnershipTransfer {
+                    net_id,
+                    old_owner,
+                    new_owner: player_id,
+                    reason: "driver_seat_handoff".to_owned(),
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Cleanly releases any seat held by `player_id` (e.g. on vehicle exit or disconnect).
+    pub fn release_player_seat(&mut self, player_id: PlayerId) -> Option<(NetEntityId, i8)> {
+        let (net_id, seat_idx) = self.player_seat.remove(&player_id)?;
+        if self.seat_occupants.get(&(net_id, seat_idx)) == Some(&player_id) {
+            self.seat_occupants.remove(&(net_id, seat_idx));
+        }
+        self.sync_vehicle_seat_list(net_id);
+        Some((net_id, seat_idx))
+    }
+
+    fn sync_vehicle_seat_list(&mut self, net_id: NetEntityId) {
+        let Ok(idx) = self.find_idx(net_id) else {
+            return;
+        };
+        let mut seats: Vec<(i8, PlayerId)> = self
+            .seat_occupants
+            .iter()
+            .filter_map(|(&(vid, seat), &pid)| (vid == net_id).then_some((seat, pid)))
+            .collect();
+        seats.sort_by_key(|&(seat, _)| seat);
+        self.vehicles[idx].seat_occupants = seats;
+    }
+
+    /// Returns the routing bucket of `net_id` (`0` default if unset).
+    #[inline]
+    pub fn bucket_of(&self, net_id: NetEntityId) -> u32 {
+        self.buckets
+            .get(&net_id)
+            .copied()
+            .unwrap_or(DEFAULT_ROUTING_BUCKET)
+    }
+
+    /// Assigns `net_id` to `bucket`. Returns `true` if `net_id` is a tracked vehicle entity.
+    pub fn set_entity_bucket(&mut self, net_id: NetEntityId, bucket: u32) -> bool {
+        if self.find_idx(net_id).is_err() {
+            return false;
+        }
+        if bucket == DEFAULT_ROUTING_BUCKET {
+            self.buckets.remove(&net_id);
+        } else {
+            self.buckets.insert(net_id, bucket);
+        }
+        true
+    }
+
+    #[inline]
+    fn find_idx(&self, net_id: NetEntityId) -> Result<usize, usize> {
+        self.vehicles.binary_search_by_key(&net_id, |v| v.net_id)
+    }
+
+    #[inline]
+    pub fn owner_of(&self, net_id: NetEntityId) -> Option<PlayerId> {
+        self.find_idx(net_id).ok().map(|i| self.vehicles[i].owner)
+    }
+
+    /// Counts how many authoritative vehicles are currently owned by `owner`.
+    #[inline]
+    pub fn owned_count(&self, owner: PlayerId) -> usize {
+        self.vehicles.iter().filter(|v| v.owner == owner).count()
+    }
+
+    #[inline]
+    pub fn vehicle(&self, net_id: NetEntityId) -> Option<&VehicleState> {
+        self.find_idx(net_id).ok().map(|i| &self.vehicles[i])
+    }
+
+    /// Zero-copy contiguous slice of all authoritative vehicles sorted by `NetEntityId`.
+    #[inline]
+    pub fn vehicles_slice(&self) -> &[VehicleState] {
+        &self.vehicles
+    }
+
+    pub fn snapshot_vehicles(&self) -> Vec<VehicleState> {
+        self.vehicles.clone()
+    }
+
+    /// Registers a new vehicle entity or applies an owner-verified 6-DOF state update in `DEFAULT_ROUTING_BUCKET`.
+    pub fn register_or_update(
+        &mut self,
+        sender: PlayerId,
+        state: VehicleState,
+        next_vehicle_id: &mut u32,
+    ) -> Result<(NetEntityId, bool), VehicleAuthError> {
+        self.register_or_update_in_bucket(sender, DEFAULT_ROUTING_BUCKET, state, next_vehicle_id)
+    }
+
+    /// Registers a new vehicle entity (inheriting `sender_bucket`) or applies an owner-verified
+    /// 6-DOF update with unowned-adoption proximity checks and vehicle delta-speed validation.
+    pub fn register_or_update_checked(
+        &mut self,
+        sender: PlayerId,
+        sender_bucket: u32,
+        sender_pos: Option<[f32; 3]>,
+        mut state: VehicleState,
+        dt_s: f32,
+        next_vehicle_id: &mut u32,
+    ) -> Result<(NetEntityId, bool), VehicleAuthError> {
+        if state.net_id.is_valid()
+            && let Ok(idx) = self.find_idx(state.net_id)
+        {
+            let net_id = state.net_id;
+            let veh_bucket = self.bucket_of(net_id);
+            let existing_owner = self.vehicles[idx].owner;
+            if veh_bucket != sender_bucket {
+                return Err(VehicleAuthError::NotOwner(existing_owner));
+            }
+            if existing_owner.is_valid() && existing_owner != sender {
+                let sender_is_driver =
+                    self.seat_occupant(net_id, DRIVER_SEAT_IDX) == Some(sender);
+                if !sender_is_driver {
+                    return Err(VehicleAuthError::NotOwner(existing_owner));
+                }
+            } else if !existing_owner.is_valid() {
+                // Adopting an unowned vehicle requires proximity <= 15 m!
+                let Some(ppos) = sender_pos else {
+                    return Err(VehicleAuthError::NotOwner(PlayerId::NONE));
+                };
+                let vpos = self.vehicles[idx].pos;
+                let d_sq = (ppos[0] - vpos[0]).powi(2)
+                    + (ppos[1] - vpos[1]).powi(2)
+                    + (ppos[2] - vpos[2]).powi(2);
+                if !d_sq.is_finite()
+                    || d_sq > MAX_SEAT_INTERACT_DIST_M * MAX_SEAT_INTERACT_DIST_M
+                {
+                    return Err(VehicleAuthError::NotOwner(PlayerId::NONE));
+                }
+            }
+
+            // Delta-speed / teleport check on existing tracked vehicle.
+            let prev_pos = self.vehicles[idx].pos;
+            let dx = state.pos[0] - prev_pos[0];
+            let dy = state.pos[1] - prev_pos[1];
+            let dz = state.pos[2] - prev_pos[2];
+            let dist_sq = dx * dx + dy * dy + dz * dz;
+            let max_step = crate::security::JITTER_ALLOWANCE_M
+                + crate::security::MAX_VEHICLE_SPEED_MPS * dt_s.clamp(0.05, 5.0);
+            if !dist_sq.is_finite() || dist_sq > max_step * max_step {
+                return Err(VehicleAuthError::ImpossibleTeleport { prev_pos });
+            }
+
+            state.owner = sender;
+            state.seat_occupants = self.vehicles[idx].seat_occupants.clone();
+            self.vehicles[idx] = state;
+            self.last_active_tick.insert(net_id, self.current_tick);
+            return Ok((net_id, false));
+        }
+
+        self.register_or_update_in_bucket(sender, sender_bucket, state, next_vehicle_id)
+    }
+
+    /// Registers a new vehicle entity (inheriting `sender_bucket`) or applies an owner-verified 6-DOF update.
+    pub fn register_or_update_in_bucket(
+        &mut self,
+        sender: PlayerId,
+        sender_bucket: u32,
+        mut state: VehicleState,
+        next_vehicle_id: &mut u32,
+    ) -> Result<(NetEntityId, bool), VehicleAuthError> {
+        if !state.net_id.is_valid() {
+            if self.vehicles.len() >= MAX_AUTHORITATIVE_VEHICLES {
+                return Err(VehicleAuthError::CapacityReached);
+            }
+            if self.owned_count(sender) >= MAX_VEHICLES_PER_PLAYER {
+                return Err(VehicleAuthError::OwnerQuotaReached);
+            }
+            let net_id = alloc_id(next_vehicle_id, &self.vehicles);
+            state.net_id = net_id;
+            state.owner = sender;
+            state.seat_occupants.clear();
+            let insert_at = self.find_idx(net_id).unwrap_or_else(|i| i);
+            self.vehicles.insert(insert_at, state);
+            self.last_active_tick.insert(net_id, self.current_tick);
+            if sender_bucket != DEFAULT_ROUTING_BUCKET {
+                self.buckets.insert(net_id, sender_bucket);
+            }
+            return Ok((net_id, true));
+        }
+
+        let net_id = state.net_id;
+        match self.find_idx(net_id) {
+            Ok(idx) => {
+                let veh_bucket = self.bucket_of(net_id);
+                let existing_owner = self.vehicles[idx].owner;
+                // Strict cross-bucket isolation: never allow a peer in another bucket to hijack or mutate!
+                if veh_bucket != sender_bucket {
+                    return Err(VehicleAuthError::NotOwner(existing_owner));
+                }
+                if existing_owner.is_valid() && existing_owner != sender {
+                    // Permit clean driver takeover ONLY when sender holds seat 0 (and old owner is not in seat 0).
+                    let sender_is_driver =
+                        self.seat_occupant(net_id, DRIVER_SEAT_IDX) == Some(sender);
+                    if !sender_is_driver {
+                        return Err(VehicleAuthError::NotOwner(existing_owner));
+                    }
+                }
+                state.owner = sender;
+                // Preserve server-authoritative seat reservations rather than trusting client vec.
+                state.seat_occupants = self.vehicles[idx].seat_occupants.clone();
+                self.vehicles[idx] = state;
+                self.last_active_tick.insert(net_id, self.current_tick);
+                Ok((net_id, false))
+            }
+            Err(_) => {
+                // Unknown client-chosen `net_id`: allocate strictly server-side so a malicious client
+                // can NEVER bump `next_vehicle_id` to `u32::MAX` or spoof arbitrary IDs!
+                if self.vehicles.len() >= MAX_AUTHORITATIVE_VEHICLES {
+                    return Err(VehicleAuthError::CapacityReached);
+                }
+                if self.owned_count(sender) >= MAX_VEHICLES_PER_PLAYER {
+                    return Err(VehicleAuthError::OwnerQuotaReached);
+                }
+                let server_id = alloc_id(next_vehicle_id, &self.vehicles);
+                state.net_id = server_id;
+                state.owner = sender;
+                state.seat_occupants.clear();
+                let insert_at = self.find_idx(server_id).unwrap_or_else(|i| i);
+                self.vehicles.insert(insert_at, state);
+                self.last_active_tick.insert(server_id, self.current_tick);
+                self.sync_vehicle_seat_list(server_id);
+                if sender_bucket != DEFAULT_ROUTING_BUCKET {
+                    self.buckets.insert(server_id, sender_bucket);
+                }
+                Ok((server_id, true))
+            }
+        }
+    }
+
+    /// Migrates all entities owned by `disconnected` to the nearest remaining connected peer
+    /// (assuming all peers are in `DEFAULT_ROUTING_BUCKET`).
+    pub fn migrate_on_disconnect(
+        &mut self,
+        disconnected: PlayerId,
+        candidates: &[(PlayerId, [f32; 3])],
+    ) -> Vec<OwnershipTransfer> {
+        let with_buckets: Vec<(PlayerId, [f32; 3], u32)> = candidates
+            .iter()
+            .map(|&(id, pos)| (id, pos, DEFAULT_ROUTING_BUCKET))
+            .collect();
+        self.migrate_on_disconnect_in_bucket(disconnected, &with_buckets)
+    }
+
+    /// Migrates all entities owned by `disconnected` strictly to the nearest remaining peer
+    /// in the **same routing bucket** (or `PlayerId::NONE` if none exist in that bucket).
+    pub fn migrate_on_disconnect_in_bucket(
+        &mut self,
+        disconnected: PlayerId,
+        candidates: &[(PlayerId, [f32; 3], u32)],
+    ) -> Vec<OwnershipTransfer> {
+        let _ = self.release_player_seat(disconnected);
+        let mut transfers = Vec::new();
+        for veh in &mut self.vehicles {
+            veh.seat_occupants.retain(|&(_, pid)| pid != disconnected);
+            if veh.owner != disconnected {
+                continue;
+            }
+            let veh_bucket = self
+                .buckets
+                .get(&veh.net_id)
+                .copied()
+                .unwrap_or(DEFAULT_ROUTING_BUCKET);
+            let new_owner = nearest_player_in_bucket(veh.pos, veh_bucket, disconnected, candidates)
+                .map_or(PlayerId::NONE, |(id, _)| id);
+            veh.owner = new_owner;
+            transfers.push(OwnershipTransfer {
+                net_id: veh.net_id,
+                old_owner: disconnected,
+                new_owner,
+                reason: "owner_disconnected".to_owned(),
+            });
+        }
+        transfers
+    }
+
+    /// Bucket-aware distance & cross-bucket ownership migration with zero heap allocations
+    /// when no migrations fire.
+    pub fn check_distance_migrations_in_bucket_into(
+        &mut self,
+        players: &[(PlayerId, [f32; 3], u32)],
+        out: &mut Vec<OwnershipTransfer>,
+    ) {
+        out.clear();
+        for veh in &mut self.vehicles {
+            let veh_bucket = self
+                .buckets
+                .get(&veh.net_id)
+                .copied()
+                .unwrap_or(DEFAULT_ROUTING_BUCKET);
+            let old_owner = veh.owner;
+            if !old_owner.is_valid() {
+                if let Some((best_id, best_dist_sq)) =
+                    nearest_player_in_bucket(veh.pos, veh_bucket, PlayerId::NONE, players)
+                    && best_dist_sq <= OWNERSHIP_MIGRATION_DISTANCE_SQ
+                {
+                    veh.owner = best_id;
+                    out.push(OwnershipTransfer {
+                        net_id: veh.net_id,
+                        old_owner,
+                        new_owner: best_id,
+                        reason: "claimed_unowned".to_owned(),
+                    });
+                }
+                continue;
+            }
+
+            // If owner moved to a different routing bucket, treat distance as INFINITY so an
+            // in-bucket peer takes ownership immediately (or unown if bucket is empty).
+            let owner_in_bucket = players
+                .iter()
+                .find(|&&(id, _, b)| id == old_owner && b == veh_bucket);
+            let owner_dist_sq =
+                owner_in_bucket.map_or(f32::INFINITY, |&(_, pos, _)| dist_3d_sq(pos, veh.pos));
+
+            if owner_dist_sq <= OWNERSHIP_MIGRATION_DISTANCE_SQ {
+                continue;
+            }
+
+            let owner_dist = owner_dist_sq.sqrt();
+            if let Some((best_id, best_dist_sq)) =
+                nearest_player_in_bucket(veh.pos, veh_bucket, old_owner, players)
+                && best_dist_sq.sqrt() + MIGRATION_HYSTERESIS_M < owner_dist
+            {
+                veh.owner = best_id;
+                out.push(OwnershipTransfer {
+                    net_id: veh.net_id,
+                    old_owner,
+                    new_owner: best_id,
+                    reason: if owner_in_bucket.is_none() {
+                        "bucket_migration".to_owned()
+                    } else {
+                        "distance_migration".to_owned()
+                    },
+                });
+            } else if owner_in_bucket.is_none() {
+                veh.owner = PlayerId::NONE;
+                out.push(OwnershipTransfer {
+                    net_id: veh.net_id,
+                    old_owner,
+                    new_owner: PlayerId::NONE,
+                    reason: "bucket_migration".to_owned(),
+                });
+            }
+        }
+    }
+
+    /// Checks all owned entities and appends migrations into `out` (clearing `out` first)
+    /// assuming all players are in `DEFAULT_ROUTING_BUCKET`.
+    pub fn check_distance_migrations_into(
+        &mut self,
+        players: &[(PlayerId, [f32; 3])],
+        out: &mut Vec<OwnershipTransfer>,
+    ) {
+        let with_buckets: Vec<(PlayerId, [f32; 3], u32)> = players
+            .iter()
+            .map(|&(id, pos)| (id, pos, DEFAULT_ROUTING_BUCKET))
+            .collect();
+        self.check_distance_migrations_in_bucket_into(&with_buckets, out);
+    }
+
+    /// Checks all owned entities and migrates ownership whenever the current owner is farther
+    /// than [`OWNERSHIP_MIGRATION_DISTANCE_M`] (or unowned) and another peer is significantly closer.
+    pub fn check_distance_migrations(
+        &mut self,
+        players: &[(PlayerId, [f32; 3])],
+    ) -> Vec<OwnershipTransfer> {
+        let mut transfers = Vec::new();
+        self.check_distance_migrations_into(players, &mut transfers);
+        transfers
+    }
+}
+
+fn alloc_id(next_id: &mut u32, existing: &[VehicleState]) -> NetEntityId {
+    loop {
+        let candidate = NetEntityId((*next_id).max(1));
+        *next_id = candidate.0.wrapping_add(1).max(1);
+        if existing
+            .binary_search_by_key(&candidate, |v| v.net_id)
+            .is_err()
+        {
+            return candidate;
+        }
+    }
+}
+
+fn nearest_player_in_bucket(
+    origin: [f32; 3],
+    bucket: u32,
+    exclude: PlayerId,
+    players: &[(PlayerId, [f32; 3], u32)],
+) -> Option<(PlayerId, f32)> {
+    let mut best: Option<(PlayerId, f32)> = None;
+    for &(id, pos, p_bucket) in players {
+        if id == exclude || !id.is_valid() || p_bucket != bucket {
+            continue;
+        }
+        let d_sq = dist_3d_sq(pos, origin);
+        if !d_sq.is_finite() {
+            continue;
+        }
+        if best.is_none_or(|(_, best_d_sq)| d_sq < best_d_sq) {
+            best = Some((id, d_sq));
+        }
+    }
+    best
+}
+
+#[inline(always)]
+fn dist_3d_sq(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let dx = a[0] - b[0];
+    let dy = a[1] - b[1];
+    let dz = a[2] - b[2];
+    dx * dx + dy * dy + dz * dz
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrates_on_disconnect_and_distance() {
+        let mut auth = EntityAuthority::new();
+        let mut next_id = 1;
+        let veh = VehicleState {
+            net_id: NetEntityId::NONE,
+            model: 0x1111,
+            pos: [10.0, 20.0, 5.0],
+            ..VehicleState::default()
+        };
+        let (net_id, created) = auth
+            .register_or_update(PlayerId(1), veh, &mut next_id)
+            .expect("register");
+        assert!(created);
+        assert_eq!(auth.owner_of(net_id), Some(PlayerId(1)));
+
+        // Non-owner update rejected.
+        let mut spoof = auth.vehicle(net_id).unwrap().clone();
+        spoof.pos = [99.0, 99.0, 5.0];
+        assert_eq!(
+            auth.register_or_update(PlayerId(2), spoof, &mut next_id),
+            Err(VehicleAuthError::NotOwner(PlayerId(1)))
+        );
+
+        // Owner moves 250 m away while Player 2 stands 5 m away -> migrates.
+        let xfers = auth.check_distance_migrations(&[
+            (PlayerId(1), [260.0, 20.0, 5.0]),
+            (PlayerId(2), [15.0, 20.0, 5.0]),
+        ]);
+        assert_eq!(xfers.len(), 1);
+        assert_eq!(xfers[0].old_owner, PlayerId(1));
+        assert_eq!(xfers[0].new_owner, PlayerId(2));
+        assert_eq!(auth.owner_of(net_id), Some(PlayerId(2)));
+
+        // Player 2 disconnects -> migrates to nearest remaining Player 3.
+        let disc = auth.migrate_on_disconnect(
+            PlayerId(2),
+            &[(PlayerId(1), [260.0, 20.0, 5.0]), (PlayerId(3), [30.0, 20.0, 5.0])],
+        );
+        assert_eq!(disc.len(), 1);
+        assert_eq!(disc[0].new_owner, PlayerId(3));
+        assert_eq!(auth.owner_of(net_id), Some(PlayerId(3)));
+    }
+
+    #[test]
+    fn enforces_max_authoritative_vehicles_cap() {
+        let mut auth = EntityAuthority::new();
+        let mut next_id = 1;
+        for i in 0..MAX_AUTHORITATIVE_VEHICLES {
+            let pid = PlayerId((i / MAX_VEHICLES_PER_PLAYER + 1) as u16);
+            assert!(
+                auth.register_or_update(pid, VehicleState::default(), &mut next_id)
+                    .is_ok()
+            );
+        }
+        assert_eq!(auth.len(), MAX_AUTHORITATIVE_VEHICLES);
+        assert_eq!(
+            auth.register_or_update(PlayerId(999), VehicleState::default(), &mut next_id),
+            Err(VehicleAuthError::CapacityReached)
+        );
+    }
+
+    #[test]
+    fn enforces_per_player_vehicle_creation_quota() {
+        let mut auth = EntityAuthority::new();
+        let mut next_id = 1;
+        for _ in 0..MAX_VEHICLES_PER_PLAYER {
+            assert!(
+                auth.register_or_update(PlayerId(1), VehicleState::default(), &mut next_id)
+                    .is_ok()
+            );
+        }
+        assert_eq!(auth.owned_count(PlayerId(1)), MAX_VEHICLES_PER_PLAYER);
+        assert_eq!(
+            auth.register_or_update(PlayerId(1), VehicleState::default(), &mut next_id),
+            Err(VehicleAuthError::OwnerQuotaReached)
+        );
+        // Existing vehicle updates by owner still succeed!
+        let existing = auth.vehicles_slice()[0].clone();
+        assert!(
+            auth.register_or_update(PlayerId(1), existing, &mut next_id)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn strict_seat_reservation_collision_reject_release_and_driver_handoff() {
+        let mut auth = EntityAuthority::new();
+        let mut next_id = 1;
+        let veh = VehicleState {
+            net_id: NetEntityId::NONE,
+            model: 0x5555,
+            pos: [10.0, 10.0, 1.0],
+            ..VehicleState::default()
+        };
+        let (net_id, _) = auth
+            .register_or_update(PlayerId(1), veh, &mut next_id)
+            .expect("register vehicle");
+
+        // Player 1 takes driver seat 0; Player 2 takes passenger seat 1.
+        assert_eq!(auth.try_reserve_seat(PlayerId(1), net_id, 0), Ok(None));
+        assert_eq!(auth.try_reserve_seat(PlayerId(2), net_id, 1), Ok(None));
+        assert_eq!(auth.seat_occupant(net_id, 0), Some(PlayerId(1)));
+        assert_eq!(auth.seat_occupant(net_id, 1), Some(PlayerId(2)));
+        assert!(auth.is_seated_passenger(PlayerId(2)));
+        assert!(!auth.is_seated_passenger(PlayerId(1)));
+
+        // Duplicate claims on occupied driver OR passenger seats MUST be rejected!
+        assert_eq!(auth.try_reserve_seat(PlayerId(3), net_id, 0), Err(PlayerId(1)));
+        assert_eq!(auth.try_reserve_seat(PlayerId(3), net_id, 1), Err(PlayerId(2)));
+
+        // Driver exits -> seat 0 freed -> Player 2 shifts from seat 1 to driver seat 0 -> clean handoff!
+        assert_eq!(auth.release_player_seat(PlayerId(1)), Some((net_id, 0)));
+        assert_eq!(auth.seat_occupant(net_id, 0), None);
+
+        let transfer = auth
+            .try_reserve_seat(PlayerId(2), net_id, 0)
+            .expect("driver seat handoff succeeds")
+            .expect("ownership transfer emitted");
+        assert_eq!(transfer.net_id, net_id);
+        assert_eq!(transfer.old_owner, PlayerId(1));
+        assert_eq!(transfer.new_owner, PlayerId(2));
+        assert_eq!(transfer.reason, "driver_seat_handoff");
+        assert_eq!(auth.owner_of(net_id), Some(PlayerId(2)));
+        assert_eq!(auth.seat_occupant(net_id, 1), None, "old passenger seat released");
+        assert_eq!(auth.seat_occupant(net_id, 0), Some(PlayerId(2)));
+
+        // Disconnect cleans up Player 2's seat too!
+        let _ = auth.migrate_on_disconnect_in_bucket(PlayerId(2), &[]);
+        assert_eq!(auth.seat_occupant(net_id, 0), None);
+        assert_eq!(auth.player_seat(PlayerId(2)), None);
+    }
+
+    #[test]
+    fn cross_bucket_rejection_client_net_id_defense_and_idle_gc_past_256() {
+        let mut auth = EntityAuthority::new();
+        let mut next_id = 1;
+
+        // 1. Client-chosen spoofed net_id = u32::MAX must allocate server-side without bumping next_id!
+        let spoof = VehicleState {
+            net_id: NetEntityId(u32::MAX),
+            model: 0x1234,
+            ..VehicleState::default()
+        };
+        let (assigned, created) = auth
+            .register_or_update_in_bucket(PlayerId(1), 0, spoof, &mut next_id)
+            .expect("register");
+        assert!(created);
+        assert_eq!(assigned, NetEntityId(1));
+        assert!(next_id < 10, "next_vehicle_id must not be bumped by client input");
+
+        // 2. Cross-bucket update MUST be rejected even by the owner!
+        let cross = VehicleState {
+            net_id: assigned,
+            model: 0x1234,
+            pos: [99.0, 0.0, 0.0],
+            ..VehicleState::default()
+        };
+        assert_eq!(
+            auth.register_or_update_in_bucket(PlayerId(1), 5, cross, &mut next_id),
+            Err(VehicleAuthError::NotOwner(PlayerId(1)))
+        );
+
+        // 3. Idle GC evicts unoccupied vehicles so cumulative spawns exceed MAX_AUTHORITATIVE_VEHICLES (256)!
+        auth.clear();
+        next_id = 1;
+        auth.set_current_tick(10);
+        for i in 0..MAX_AUTHORITATIVE_VEHICLES {
+            let pid = PlayerId((i / MAX_VEHICLES_PER_PLAYER + 1) as u16);
+            assert!(
+                auth.register_or_update_in_bucket(pid, 0, VehicleState::default(), &mut next_id)
+                    .is_ok()
+            );
+        }
+        assert_eq!(auth.len(), MAX_AUTHORITATIVE_VEHICLES);
+        // Reserve seat 0 on vehicle #1 so it stays alive during GC!
+        let kept_id = auth.vehicles_slice()[0].net_id;
+        assert!(auth.try_reserve_seat(PlayerId(1), kept_id, 0).is_ok());
+
+        let evicted = auth.gc_idle_unoccupied(500, 100);
+        assert_eq!(evicted.len(), MAX_AUTHORITATIVE_VEHICLES - 1);
+        assert_eq!(auth.len(), 1);
+        assert!(auth.vehicle(kept_id).is_some());
+
+        // New vehicle spawns cleanly past 256 cumulative spawns!
+        assert!(
+            auth.register_or_update_in_bucket(PlayerId(999), 0, VehicleState::default(), &mut next_id)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn reserve_seat_rejects_cross_bucket_and_distant_player() {
+        let mut auth = EntityAuthority::new();
+        let mut next_id = 1u32;
+        let veh = VehicleState {
+            pos: [100.0, 200.0, 10.0],
+            ..VehicleState::default()
+        };
+        let (net_id, _) = auth
+            .register_or_update_in_bucket(PlayerId(1), 0, veh, &mut next_id)
+            .expect("spawn vehicle in bucket 0");
+
+        // Cross-bucket player at identical coordinates -> rejected!
+        assert!(
+            auth.try_reserve_seat_checked(PlayerId(2), 5, [100.0, 200.0, 10.0], net_id, 1)
+                .is_err()
+        );
+        // Same-bucket player > 15 m away -> rejected!
+        assert!(
+            auth.try_reserve_seat_checked(PlayerId(2), 0, [130.0, 200.0, 10.0], net_id, 1)
+                .is_err()
+        );
+        // Non-existent vehicle -> rejected!
+        assert!(
+            auth.try_reserve_seat_checked(PlayerId(2), 0, [100.0, 200.0, 10.0], NetEntityId(9999), 1)
+                .is_err()
+        );
+        // Same-bucket player within 15 m -> accepted!
+        assert_eq!(
+            auth.try_reserve_seat_checked(PlayerId(2), 0, [103.0, 200.0, 10.0], net_id, 1),
+            Ok(None)
+        );
+    }
+}

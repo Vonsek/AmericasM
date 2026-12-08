@@ -1,0 +1,77 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/larp-mp-proto",
+    "crates/cta-aob",
+    "crates/cta-hook",
+    "crates/cta-client-asi",
+    "crates/cta-resources",
+    "crates/cta-scripting",
+    "crates/cta-script-lua",
+    "crates/cta-vfs",
+    "crates/cta-voice",
+    "crates/cta-nui",
+    "crates/cta-browser",
+    "apps/larp-server",
+    "apps/cta-webpanel",
+    "apps/cta-installer",
+    "apps/cta-diag",
+    "tools/cta-api-docgen",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[workspace.dependencies]
+# Internal crates
+larp-mp-proto = { path = "crates/larp-mp-proto" }
+cta-aob = { path = "crates/cta-aob" }
+cta-hook = { path = "crates/cta-hook" }
+cta-resources = { path = "crates/cta-resources" }
+cta-scripting = { path = "crates/cta-scripting" }
+cta-script-lua = { path = "crates/cta-script-lua" }
+
+# External crates
+anyhow = "1.0.104"
+blake3 = "1.8.7"
+chacha20poly1305 = "0.10.1"
+clap = { version = "4.6.9", features = ["derive"] }
+ed25519-dalek = "2.1.1"
+getrandom = "0.3.2"
+iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info"] }
+memchr = "2.8.3"
+mlua = { version = "0.10.5", features = ["lua54", "vendored", "serialize", "send"] }
+opus-pure = "0.2.4"
+thiserror = "2.0.21"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+windows = "0.62.2"
+windows-sys = "0.61.2"
+x25519-dalek = { version = "2.0.1", features = ["static_secrets"] }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+type_complexity = "allow"
+needless_range_loop = "allow"
+chunks_exact_to_as_chunks = "allow"
+sliced_string_as_bytes = "allow"
+collapsible_match = "allow"
+manual_clamp = "allow"
+implicit_saturating_sub = "allow"
+min_max = "allow"
+undocumented_unsafe_blocks = "allow"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+debug = "line-tables-only"
+lto = "thin"

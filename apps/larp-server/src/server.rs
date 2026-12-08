@@ -1,0 +1,8058 @@
+//! Core N-player UDP server engine running over LMP2 ChaCha20-Poly1305 AEAD,
+//! with Ed25519 identity authentication, admin authorization, rate limiting,
+//! persistent bans, anticheat sanity checks, vehicle entity registry, and simulated ghost bots.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::f32::consts::TAU;
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
+use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{self, SyncSender};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use cta_script_lua::sandbox::LuaSandboxConfig;
+use cta_scripting::{
+    DeferralAction, DeferralKind, EconomyBridge, OutboundEvent, RoutingBucketOp, ScriptValue,
+    encode_script_args,
+};
+use larp_mp_proto::{
+    BagTarget, BagValue, BotMode, COOKIE_EPOCH_SECS, CharacterResult, CryptoError,
+    DEFAULT_GAME_BUILD_HASH, DEFAULT_MASTERLIST_PORT,
+    DEFAULT_RESEND_INTERVAL, DamageAck, EVENT_ADMIN_BOT_ADD, EVENT_ADMIN_BOT_CLEAR, EventTarget,
+    ForceTeleport, LMP2_DATA_HEADER_SIZE, LMP2_TAG_SIZE, Lmp2Frame,
+    MAX_CLIENT_BAG_VALUE_BYTES, MAX_CLIENT_KEYS_PER_PLAYER, MAX_COMPACT_STATES_PER_PACKET,
+    MAX_COMPACT_VEHICLES_PER_PACKET, MAX_PACKET_SIZE, MAX_PEERS_IN_WELCOME,
+    MAX_RESOURCES_IN_WELCOME, MAX_STATE_BAGS_PER_BATCH, MAX_WIRE_PACKET_SIZE,
+    NetEntityId, OwnershipTransfer, PACKET_HEADER_SIZE, PROTOCOL_VERSION, Packet, PacketHeader,
+    PacketPayload, PeerInfo, PlayerDied, PlayerId, PlayerIdentity, PlayerIdentityId, PlayerState,
+    ReliableChannel, ReliableLane, ReliableMsg, ResourceManifestFile, ResourceManifestPacket,
+    ServerHandshakeContext, ServerInfo, ServerProfile, SessionCipher, SignedHeartbeat,
+    SpDisableSwitches, StateBagDelta, StateBagStore, UnreliableMsg, VehicleState, VoiceFrame,
+    WorldEnvState, append_compact_player_state_wire, append_compact_vehicle_state_wire,
+    begin_compact_state_snapshot, begin_compact_vehicle_snapshot, decode_admin_bot_add,
+    decode_ed25519_pubkey_hex, decode_packet, encode_ack_only_into, encode_discover_response,
+    encode_handshake_reject, encode_packet_into, encode_reliable_msg_into,
+    encode_voice_frame_into, estimate_state_bag_delta_wire_len, finish_compact_snapshot_packet,
+    generate_random_8, header_flags, npc_model_for_index, parse_lmp2_frame, parse_u64_hex_or_dec,
+    patch_packet_header_in_place, player_flags,
+};
+
+use crate::admin::AdminAuditLog;
+use crate::admin_http::{
+    AdminApiRequest, AdminHttpServer, SwitchesPatch, WhitelistPatch, WorldPolicyPatch,
+};
+use crate::asset_http::AssetHttpServer;
+use crate::bans::{BanEntry, BanList, canonicalize_ip};
+use crate::character_store::{CHARACTER_BAG_KEY, CharacterStore};
+use crate::config::{ServerConfig, resolve_client_build_hash};
+use crate::db::{ServerDb, ServerDbHandle};
+use crate::economy::{ECONOMY_BAG_KEY, EconomyStore, PlayerAccount};
+use crate::entity_authority::{EntityAuthority, VehicleAuthError};
+use crate::interest::{CREATOR_ROUTING_BUCKET_BASE, DEFAULT_ROUTING_BUCKET, InterestGrid};
+use crate::lag_comp::LagCompensator;
+use crate::rcon::RconServer;
+use crate::resource_mgr::{EVENT_RESOURCE_HOT_RELOAD, ResourceManager};
+use crate::security::{
+    AnticheatViolation, ClientGuard, IpGuard, MAX_WORLD_XY, MAX_WORLD_Z, MIN_WORLD_Z,
+    StrikeAction, TokenBucket, is_authorized_admin,
+};
+use crate::voice_router::VoiceRouter;
+use crate::webhook::{WebhookDispatcher, WebhookHandle};
+use crate::world_state::WorldStateManager;
+
+/// Maximum incoming UDP datagrams processed per `step()` call.
+const MAX_RECV_PER_STEP: usize = 4096;
+
+/// Periodic server telemetry log interval when players are connected.
+const TELEMETRY_LOG_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Maximum lifetime of an established LMP2 crypto session awaiting encrypted `ReliableMsg::Hello`.
+const PENDING_SESSION_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Maximum concurrent unjoined pending LMP2 sessions to bound memory under floods.
+const MAX_PENDING_SESSIONS: usize = 256;
+
+/// Masterlist signed heartbeat interval.
+/// Built-in reliable NetEvent name broadcast whenever server world policy (`SpDisableSwitches`) changes.
+pub const EVENT_SERVER_POLICY: &str = "cta:server_policy";
+
+const MASTERLIST_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(20);
+
+/// Console / admin commands handled by [`Server::execute_command`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum ServerCommand {
+    Status,
+    Players,
+    Say(String),
+    Kick(PlayerId),
+    Ban {
+        player_id: PlayerId,
+        reason: String,
+    },
+    Unban(String),
+    Bans,
+    BotAdd {
+        mode: BotMode,
+        ped_model: u64,
+    },
+    BotStress {
+        count: u16,
+        mode: BotMode,
+    },
+    BotClear,
+    Start(String),
+    Stop(String),
+    Restart(String),
+    Ensure(String),
+    Refresh,
+    Resources,
+    Mute(PlayerId),
+    Unmute(PlayerId),
+    Tp {
+        player_id: PlayerId,
+        pos: [f32; 3],
+    },
+    Bring {
+        player_id: PlayerId,
+        target_id: Option<PlayerId>,
+    },
+    Freeze {
+        player_id: PlayerId,
+        frozen: bool,
+    },
+    Spectate {
+        admin_id: PlayerId,
+        target_id: Option<PlayerId>,
+    },
+    GiveCash {
+        player_id: PlayerId,
+        amount: i64,
+    },
+    GiveWeapon {
+        player_id: PlayerId,
+        weapon_hash: u32,
+    },
+    Bucket {
+        player_id: PlayerId,
+        bucket: u32,
+    },
+    Announce(String),
+    WhitelistOn,
+    WhitelistOff,
+    WhitelistAdd(String),
+    WhitelistRemove(String),
+    WhitelistList,
+    Help,
+    Quit,
+}
+
+impl ServerCommand {
+    /// Parses a line from the interactive server console.
+    pub fn parse(line: &str) -> Result<Option<Self>, String> {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let mut parts = trimmed.split_whitespace();
+        let cmd = parts.next().unwrap_or("").to_ascii_lowercase();
+        match cmd.as_str() {
+            "status" => Ok(Some(Self::Status)),
+            "players" | "list" => Ok(Some(Self::Players)),
+            "say" => {
+                let msg = trimmed
+                    .split_once(char::is_whitespace)
+                    .map(|(_, rest)| rest.trim())
+                    .unwrap_or("");
+                if msg.is_empty() {
+                    Err("usage: say <message>".to_owned())
+                } else {
+                    Ok(Some(Self::Say(msg.to_owned())))
+                }
+            }
+            "kick" => {
+                let Some(id_str) = parts.next() else {
+                    return Err("usage: kick <player_id>".to_owned());
+                };
+                let id = id_str
+                    .parse::<u16>()
+                    .map_err(|_| format!("invalid player id '{id_str}'"))?;
+                if id == 0 {
+                    return Err("player id must be >= 1".to_owned());
+                }
+                Ok(Some(Self::Kick(PlayerId(id))))
+            }
+            "ban" => {
+                let Some(id_str) = parts.next() else {
+                    return Err("usage: ban <player_id> [reason]".to_owned());
+                };
+                let id = id_str
+                    .parse::<u16>()
+                    .map_err(|_| format!("invalid player id '{id_str}'"))?;
+                if id == 0 {
+                    return Err("player id must be >= 1".to_owned());
+                }
+                let reason_parts: Vec<&str> = parts.collect();
+                let reason = if reason_parts.is_empty() {
+                    "banned by server console".to_owned()
+                } else {
+                    reason_parts.join(" ")
+                };
+                Ok(Some(Self::Ban {
+                    player_id: PlayerId(id),
+                    reason,
+                }))
+            }
+            "unban" => {
+                let Some(target) = parts.next() else {
+                    return Err("usage: unban <cta_id|ip>".to_owned());
+                };
+                Ok(Some(Self::Unban(target.to_owned())))
+            }
+            "bans" => Ok(Some(Self::Bans)),
+            "bot" => {
+                let sub = parts.next().unwrap_or("").to_ascii_lowercase();
+                match sub.as_str() {
+                    "add" => {
+                        let mode = match parts.next() {
+                            Some(m) => m.parse::<BotMode>().map_err(|e| e.to_owned())?,
+                            None => BotMode::Crowd,
+                        };
+                        let ped_model = match parts.next() {
+                            Some(m) => parse_u64_hex_or_dec(m)
+                                .ok_or_else(|| format!("invalid ped_model '{m}'"))?,
+                            None => 0,
+                        };
+                        Ok(Some(Self::BotAdd { mode, ped_model }))
+                    }
+                    "stress" => {
+                        let Some(cnt_str) = parts.next() else {
+                            return Err("usage: bot stress <count> [mirror|orbit|crowd]".to_owned());
+                        };
+                        let count = cnt_str
+                            .parse::<u16>()
+                            .map_err(|_| format!("invalid bot count '{cnt_str}'"))?;
+                        let mode = match parts.next() {
+                            Some(m) => m.parse::<BotMode>().map_err(|e| e.to_owned())?,
+                            None => BotMode::Crowd,
+                        };
+                        Ok(Some(Self::BotStress { count, mode }))
+                    }
+                    "clear" => Ok(Some(Self::BotClear)),
+                    _ => Err(
+                        "usage: bot <add [mirror|orbit|crowd] [ped_model_hex] | stress <count> [mode] | clear>"
+                            .to_owned(),
+                    ),
+                }
+            }
+            "help" | "?" => Ok(Some(Self::Help)),
+            "start" => {
+                let Some(name) = parts.next() else {
+                    return Err("usage: start <resource>".to_owned());
+                };
+                Ok(Some(Self::Start(name.to_owned())))
+            }
+            "stop" => match parts.next() {
+                Some(name) => Ok(Some(Self::Stop(name.to_owned()))),
+                None => Ok(Some(Self::Quit)),
+            },
+            "restart" => {
+                let Some(name) = parts.next() else {
+                    return Err("usage: restart <resource>".to_owned());
+                };
+                Ok(Some(Self::Restart(name.to_owned())))
+            }
+            "ensure" => {
+                let Some(name) = parts.next() else {
+                    return Err("usage: ensure <resource>".to_owned());
+                };
+                Ok(Some(Self::Ensure(name.to_owned())))
+            }
+            "refresh" => Ok(Some(Self::Refresh)),
+            "resources" => Ok(Some(Self::Resources)),
+            "mute" => {
+                let Some(id_str) = parts.next() else {
+                    return Err("usage: mute <player_id>".to_owned());
+                };
+                let id = id_str
+                    .parse::<u16>()
+                    .map_err(|_| format!("invalid player id '{id_str}'"))?;
+                if id == 0 {
+                    return Err("player id must be >= 1".to_owned());
+                }
+                Ok(Some(Self::Mute(PlayerId(id))))
+            }
+            "unmute" => {
+                let Some(id_str) = parts.next() else {
+                    return Err("usage: unmute <player_id>".to_owned());
+                };
+                let id = id_str
+                    .parse::<u16>()
+                    .map_err(|_| format!("invalid player id '{id_str}'"))?;
+                if id == 0 {
+                    return Err("player id must be >= 1".to_owned());
+                }
+                Ok(Some(Self::Unmute(PlayerId(id))))
+            }
+            "tp" => {
+                let Some(id_s) = parts.next() else {
+                    return Err("usage: tp <player_id> <x> <y> <z>".to_owned());
+                };
+                let id = id_s
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|&v| v > 0)
+                    .ok_or_else(|| format!("invalid player id '{id_s}'"))?;
+                let (Some(xs), Some(ys), Some(zs)) = (parts.next(), parts.next(), parts.next())
+                else {
+                    return Err("usage: tp <player_id> <x> <y> <z>".to_owned());
+                };
+                let x = xs.parse::<f32>().map_err(|_| format!("invalid x '{xs}'"))?;
+                let y = ys.parse::<f32>().map_err(|_| format!("invalid y '{ys}'"))?;
+                let z = zs.parse::<f32>().map_err(|_| format!("invalid z '{zs}'"))?;
+                if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                    return Err("tp coordinates must be finite".to_owned());
+                }
+                Ok(Some(Self::Tp {
+                    player_id: PlayerId(id),
+                    pos: [x, y, z],
+                }))
+            }
+            "bring" => {
+                let Some(id_s) = parts.next() else {
+                    return Err("usage: bring <player_id> [dest_player_id]".to_owned());
+                };
+                let id = id_s
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|&v| v > 0)
+                    .ok_or_else(|| format!("invalid player id '{id_s}'"))?;
+                let target_id = match parts.next() {
+                    Some(ts) => Some(PlayerId(
+                        ts.parse::<u16>()
+                            .ok()
+                            .filter(|&v| v > 0)
+                            .ok_or_else(|| format!("invalid target id '{ts}'"))?,
+                    )),
+                    None => None,
+                };
+                Ok(Some(Self::Bring {
+                    player_id: PlayerId(id),
+                    target_id,
+                }))
+            }
+            "freeze" => {
+                let (Some(id_s), Some(flag)) = (parts.next(), parts.next()) else {
+                    return Err("usage: freeze <player_id> <on|off>".to_owned());
+                };
+                let id = id_s
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|&v| v > 0)
+                    .ok_or_else(|| format!("invalid player id '{id_s}'"))?;
+                let frozen = match flag.to_ascii_lowercase().as_str() {
+                    "on" | "1" | "true" => true,
+                    "off" | "0" | "false" => false,
+                    _ => return Err("usage: freeze <player_id> <on|off>".to_owned()),
+                };
+                Ok(Some(Self::Freeze {
+                    player_id: PlayerId(id),
+                    frozen,
+                }))
+            }
+            "spectate" => {
+                let (Some(adm_s), Some(tgt_s)) = (parts.next(), parts.next()) else {
+                    return Err("usage: spectate <admin_id> <target_id|off>".to_owned());
+                };
+                let admin_id = PlayerId(
+                    adm_s
+                        .parse::<u16>()
+                        .ok()
+                        .filter(|&v| v > 0)
+                        .ok_or_else(|| format!("invalid admin id '{adm_s}'"))?,
+                );
+                let target_id = if tgt_s.eq_ignore_ascii_case("off") {
+                    None
+                } else {
+                    Some(PlayerId(
+                        tgt_s
+                            .parse::<u16>()
+                            .ok()
+                            .filter(|&v| v > 0)
+                            .ok_or_else(|| format!("invalid target id '{tgt_s}'"))?,
+                    ))
+                };
+                Ok(Some(Self::Spectate {
+                    admin_id,
+                    target_id,
+                }))
+            }
+            "givecash" => {
+                let (Some(id_s), Some(amt_s)) = (parts.next(), parts.next()) else {
+                    return Err("usage: givecash <player_id> <amount>".to_owned());
+                };
+                let id = id_s
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|&v| v > 0)
+                    .ok_or_else(|| format!("invalid player id '{id_s}'"))?;
+                let amount = amt_s
+                    .parse::<i64>()
+                    .map_err(|_| format!("invalid amount '{amt_s}'"))?;
+                Ok(Some(Self::GiveCash {
+                    player_id: PlayerId(id),
+                    amount,
+                }))
+            }
+            "giveweapon" => {
+                let (Some(id_s), Some(hash_s)) = (parts.next(), parts.next()) else {
+                    return Err("usage: giveweapon <player_id> <weapon_hash>".to_owned());
+                };
+                let id = id_s
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|&v| v > 0)
+                    .ok_or_else(|| format!("invalid player id '{id_s}'"))?;
+                let hash64 = parse_u64_hex_or_dec(hash_s)
+                    .ok_or_else(|| format!("invalid weapon hash '{hash_s}'"))?;
+                let weapon_hash = u32::try_from(hash64)
+                    .map_err(|_| format!("weapon hash exceeds u32: '{hash_s}'"))?;
+                Ok(Some(Self::GiveWeapon {
+                    player_id: PlayerId(id),
+                    weapon_hash,
+                }))
+            }
+            "bucket" => {
+                let Some(id_str) = parts.next() else {
+                    return Err("usage: bucket <player_id> <bucket_id>".to_owned());
+                };
+                let id = id_str
+                    .parse::<u16>()
+                    .map_err(|_| format!("invalid player id '{id_str}'"))?;
+                if id == 0 {
+                    return Err("player id must be >= 1".to_owned());
+                }
+                let Some(b_str) = parts.next() else {
+                    return Err("usage: bucket <player_id> <bucket_id>".to_owned());
+                };
+                let bucket = b_str
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid bucket id '{b_str}'"))?;
+                Ok(Some(Self::Bucket {
+                    player_id: PlayerId(id),
+                    bucket,
+                }))
+            }
+            "announce" => {
+                let msg = trimmed
+                    .split_once(char::is_whitespace)
+                    .map(|(_, rest)| rest.trim())
+                    .unwrap_or("");
+                if msg.is_empty() {
+                    Err("usage: announce <message>".to_owned())
+                } else {
+                    Ok(Some(Self::Announce(msg.to_owned())))
+                }
+            }
+            "whitelist" => {
+                let sub = parts.next().map(|s| s.to_ascii_lowercase());
+                match sub.as_deref() {
+                    Some("on") => Ok(Some(Self::WhitelistOn)),
+                    Some("off") => Ok(Some(Self::WhitelistOff)),
+                    Some("list") | None => Ok(Some(Self::WhitelistList)),
+                    Some("add") => {
+                        let Some(id) = parts.next().map(str::trim).filter(|s| !s.is_empty()) else {
+                            return Err("usage: whitelist add <cta:id>".to_owned());
+                        };
+                        if id.len() > 128 || id.chars().any(|c| c.is_control()) {
+                            return Err("invalid whitelist identity ID".to_owned());
+                        }
+                        Ok(Some(Self::WhitelistAdd(id.to_ascii_lowercase())))
+                    }
+                    Some("remove" | "rm" | "del") => {
+                        let Some(id) = parts.next().map(str::trim).filter(|s| !s.is_empty()) else {
+                            return Err("usage: whitelist remove <cta:id>".to_owned());
+                        };
+                        Ok(Some(Self::WhitelistRemove(id.to_ascii_lowercase())))
+                    }
+                    _ => Err("usage: whitelist <on|off|add <cta:id>|remove <cta:id>|list>".to_owned()),
+                }
+            }
+            "quit" | "exit" => Ok(Some(Self::Quit)),
+            other => Err(format!("unknown command '{other}' (type 'help')")),
+        }
+    }
+}
+
+/// Summary statistics returned by [`Server::stats`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ServerStats {
+    pub name: String,
+    pub bind_addr: String,
+    pub server_profile: ServerProfile,
+    pub uptime_secs: u64,
+    pub real_players: usize,
+    pub bots: usize,
+    pub max_players: u16,
+    pub tick_rate_hz: u16,
+    pub server_tick: u32,
+    pub active_vehicles: usize,
+    pub rx_packets: u64,
+    pub tx_packets: u64,
+    pub active_bans: usize,
+}
+
+/// Snapshot row for `players` console listing and tests.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlayerListEntry {
+    pub player_id: PlayerId,
+    pub nickname: String,
+    pub identity_id: Option<String>,
+    pub addr: Option<SocketAddr>,
+    pub bot_mode: Option<BotMode>,
+    pub rtt_ms: u32,
+    pub pos: [f32; 3],
+    pub ped_model: u64,
+    pub veh_net_id: NetEntityId,
+}
+
+struct PendingSession {
+    auth_digest: [u8; 32],
+    identity_id: PlayerIdentityId,
+    cipher: SessionCipher,
+    server_hello_packet: Vec<u8>,
+    established_at: Instant,
+}
+
+struct ConnectingEntry {
+    src: SocketAddr,
+    pending: PendingSession,
+    hello_seq: u32,
+    protocol_version: u8,
+    nickname: String,
+    ped_model: u64,
+    started_at: Instant,
+    last_update_msg: Option<String>,
+}
+
+struct SharedEconomyState {
+    store: EconomyStore,
+    player_to_cta: HashMap<PlayerId, String>,
+    dirty: Vec<(PlayerId, PlayerAccount)>,
+    db: Option<ServerDbHandle>,
+}
+
+struct ServerEconomyBridge {
+    inner: Mutex<SharedEconomyState>,
+}
+
+impl ServerEconomyBridge {
+    fn new(initial_accounts: Vec<PlayerAccount>, db: Option<ServerDbHandle>) -> Self {
+        Self {
+            inner: Mutex::new(SharedEconomyState {
+                store: EconomyStore::from_accounts(initial_accounts),
+                player_to_cta: HashMap::new(),
+                dirty: Vec::new(),
+                db,
+            }),
+        }
+    }
+
+    fn register_player(&self, player_id: PlayerId, account: PlayerAccount) {
+        let mut st = self.inner.lock().expect("economy bridge lock");
+        st.player_to_cta.insert(player_id, account.cta_id.clone());
+        st.store.upsert_account_in_memory(account);
+    }
+
+    fn unregister_player(&self, player_id: PlayerId) {
+        self.inner
+            .lock()
+            .expect("economy bridge lock")
+            .player_to_cta
+            .remove(&player_id);
+    }
+
+    fn mirror_account(&self, account: PlayerAccount) {
+        self.inner
+            .lock()
+            .expect("economy bridge lock")
+            .store
+            .upsert_account_in_memory(account);
+    }
+
+    fn drain_dirty(&self) -> Vec<(PlayerId, PlayerAccount)> {
+        std::mem::take(&mut self.inner.lock().expect("economy bridge lock").dirty)
+    }
+}
+
+impl EconomyBridge for ServerEconomyBridge {
+    fn get_money(&self, player_id: PlayerId, account: &str) -> Result<i64, String> {
+        let st = self.inner.lock().expect("economy bridge lock");
+        let cta = st
+            .player_to_cta
+            .get(&player_id)
+            .ok_or_else(|| format!("player #{player_id} is not connected"))?;
+        st.store
+            .get_money(cta, account)
+            .map_err(|e| e.to_string())
+    }
+
+    fn set_money(&self, player_id: PlayerId, account: &str, amount: i64) -> Result<i64, String> {
+        let mut st = self.inner.lock().expect("economy bridge lock");
+        let cta = st
+            .player_to_cta
+            .get(&player_id)
+            .cloned()
+            .ok_or_else(|| format!("player #{player_id} is not connected"))?;
+        let new_bal = st
+            .store
+            .set_money(&cta, account, amount)
+            .map_err(|e| e.to_string())?;
+        if let Some(acc) = st.store.get(&cta).cloned() {
+            if let Some(db) = &st.db {
+                db.enqueue_upsert_economy(acc.clone());
+            }
+            st.dirty.push((player_id, acc));
+        }
+        Ok(new_bal)
+    }
+
+    fn add_money(&self, player_id: PlayerId, account: &str, delta: i64) -> Result<i64, String> {
+        let mut st = self.inner.lock().expect("economy bridge lock");
+        let cta = st
+            .player_to_cta
+            .get(&player_id)
+            .cloned()
+            .ok_or_else(|| format!("player #{player_id} is not connected"))?;
+        let new_bal = st
+            .store
+            .add_money(&cta, account, delta)
+            .map_err(|e| e.to_string())?;
+        if let Some(acc) = st.store.get(&cta).cloned() {
+            if let Some(db) = &st.db {
+                db.enqueue_upsert_economy(acc.clone());
+            }
+            st.dirty.push((player_id, acc));
+        }
+        Ok(new_bal)
+    }
+
+    fn remove_money(&self, player_id: PlayerId, account: &str, delta: i64) -> Result<i64, String> {
+        let mut st = self.inner.lock().expect("economy bridge lock");
+        let cta = st
+            .player_to_cta
+            .get(&player_id)
+            .cloned()
+            .ok_or_else(|| format!("player #{player_id} is not connected"))?;
+        let new_bal = st
+            .store
+            .remove_money(&cta, account, delta)
+            .map_err(|e| e.to_string())?;
+        if let Some(acc) = st.store.get(&cta).cloned() {
+            if let Some(db) = &st.db {
+                db.enqueue_upsert_economy(acc.clone());
+            }
+            st.dirty.push((player_id, acc));
+        }
+        Ok(new_bal)
+    }
+
+    fn transfer_money(
+        &self,
+        from: PlayerId,
+        to: PlayerId,
+        account: &str,
+        amount: i64,
+    ) -> Result<(i64, i64), String> {
+        let mut st = self.inner.lock().expect("economy bridge lock");
+        let from_cta = st
+            .player_to_cta
+            .get(&from)
+            .cloned()
+            .ok_or_else(|| format!("sender #{from} is not connected"))?;
+        let to_cta = st
+            .player_to_cta
+            .get(&to)
+            .cloned()
+            .ok_or_else(|| format!("recipient #{to} is not connected"))?;
+        let res = st
+            .store
+            .transfer_money(&from_cta, &to_cta, account, amount)
+            .map_err(|e| e.to_string())?;
+        if let Some(acc) = st.store.get(&from_cta).cloned() {
+            if let Some(db) = &st.db {
+                db.enqueue_upsert_economy(acc.clone());
+            }
+            st.dirty.push((from, acc));
+        }
+        if let Some(acc) = st.store.get(&to_cta).cloned() {
+            if let Some(db) = &st.db {
+                db.enqueue_upsert_economy(acc.clone());
+            }
+            st.dirty.push((to, acc));
+        }
+        Ok(res)
+    }
+}
+
+/// Minimum connected client count at which snapshot / vehicle / reliable fanout uses
+/// multi-core `std::thread::scope` parallel AEAD + UDP send workers.
+const PARALLEL_FANOUT_THRESHOLD: usize = 96;
+
+/// Idle player heartbeat cadence (ticks): unchanged stationary players still emit a refresh
+/// every 15 ticks (~2 Hz @ 30 Hz) so late-recovering clients stay synced with zero invisibility.
+const IDLE_HEARTBEAT_DIVISOR: u32 = 15;
+
+/// Staggered `ped_model` refresh cadence (ticks, ~3 s @ 30 Hz). Chosen as a multiple of
+/// `lcm(1, 2, 5, 15) = 30` and phase-aligned with `(recipient + subject)` so Near, Mid, Far,
+/// and Idle peers all recover non-zero `ped_model` automatically after any dropped UDP packet.
+const PLAYER_MODEL_REFRESH_DIVISOR: u32 = 90;
+
+/// Staggered vehicle `model` refresh cadence (ticks, ~2 s @ 30 Hz). Multiple of `lcm(1, 2, 5) = 10`
+/// and phase-aligned with `(recipient + veh_id)` so Near, Mid, and Far vehicles all recover
+/// non-zero `vehicle.model` automatically if the initial unreliable `VehicleSnapshot` is dropped.
+const VEHICLE_MODEL_REFRESH_DIVISOR: u32 = 60;
+
+/// Inline flat lookup table size for O(1) `PlayerId -> ClientTable` slot indexing.
+const CLIENT_TABLE_INLINE_CAP: usize = 2048;
+
+/// Dense contiguous `ClientSlot` storage with O(1) `PlayerId` lookup and zero-alloc slice splitting
+/// for parallel multi-core AEAD fanout at 128–1024 players.
+struct ClientTable {
+    slots: Vec<ClientSlot>,
+    id_to_idx: Vec<u32>,
+    overflow: HashMap<PlayerId, usize>,
+}
+
+impl ClientTable {
+    fn new() -> Self {
+        Self {
+            slots: Vec::with_capacity(64),
+            id_to_idx: vec![u32::MAX; CLIENT_TABLE_INLINE_CAP],
+            overflow: HashMap::new(),
+        }
+    }
+
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    #[inline(always)]
+    fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    #[inline(always)]
+    fn index_of(&self, id: PlayerId) -> Option<usize> {
+        let raw = usize::from(id.raw());
+        if raw < self.id_to_idx.len() {
+            let idx = self.id_to_idx[raw];
+            (idx != u32::MAX).then_some(idx as usize)
+        } else {
+            self.overflow.get(&id).copied()
+        }
+    }
+
+    #[inline(always)]
+    fn contains_key(&self, id: &PlayerId) -> bool {
+        self.index_of(*id).is_some()
+    }
+
+    #[inline(always)]
+    fn get(&self, id: &PlayerId) -> Option<&ClientSlot> {
+        let idx = self.index_of(*id)?;
+        Some(&self.slots[idx])
+    }
+
+    #[inline(always)]
+    fn get_mut(&mut self, id: &PlayerId) -> Option<&mut ClientSlot> {
+        let idx = self.index_of(*id)?;
+        Some(&mut self.slots[idx])
+    }
+
+    fn insert(&mut self, id: PlayerId, slot: ClientSlot) {
+        if let Some(idx) = self.index_of(id) {
+            self.slots[idx] = slot;
+            return;
+        }
+        let idx = self.slots.len();
+        self.slots.push(slot);
+        let raw = usize::from(id.raw());
+        if raw < self.id_to_idx.len() {
+            self.id_to_idx[raw] = idx as u32;
+        } else {
+            self.overflow.insert(id, idx);
+        }
+    }
+
+    fn remove(&mut self, id: &PlayerId) -> Option<ClientSlot> {
+        let idx = self.index_of(*id)?;
+        let raw = usize::from(id.raw());
+        if raw < self.id_to_idx.len() {
+            self.id_to_idx[raw] = u32::MAX;
+        } else {
+            self.overflow.remove(id);
+        }
+        let removed = self.slots.swap_remove(idx);
+        if idx < self.slots.len() {
+            let moved_id = self.slots[idx].player_id;
+            let moved_raw = usize::from(moved_id.raw());
+            if moved_raw < self.id_to_idx.len() {
+                self.id_to_idx[moved_raw] = idx as u32;
+            } else {
+                self.overflow.insert(moved_id, idx);
+            }
+        }
+        Some(removed)
+    }
+
+    #[inline]
+    fn values(&self) -> std::slice::Iter<'_, ClientSlot> {
+        self.slots.iter()
+    }
+
+    #[inline]
+    fn values_mut(&mut self) -> std::slice::IterMut<'_, ClientSlot> {
+        self.slots.iter_mut()
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [ClientSlot] {
+        &mut self.slots
+    }
+
+    fn keys(&self) -> impl Iterator<Item = PlayerId> + '_ {
+        self.slots.iter().map(|c| c.player_id)
+    }
+}
+
+/// Per-session NAT-rebind rate-limit window (prevents address churn/hijack amplification).
+const NAT_REBIND_WINDOW: Duration = Duration::from_secs(10);
+/// Maximum authenticated NAT IP:port rebinds allowed per session within `NAT_REBIND_WINDOW`.
+const MAX_NAT_REBINDS_PER_WINDOW: u32 = 4;
+/// Minimum cooldown between consecutive NAT rebinds for a single session.
+const NAT_REBIND_COOLDOWN: Duration = Duration::from_millis(50);
+
+/// Per-worker reusable TX/AEAD scratch buffers for zero-allocation parallel fanout.
+struct WorkerTxScratch {
+    tx_buf: Vec<u8>,
+    wire_tx_buf: Vec<u8>,
+    prio_candidates: Vec<(usize, u32, f32, bool, bool)>,
+}
+
+impl WorkerTxScratch {
+    fn new() -> Self {
+        Self {
+            tx_buf: Vec::with_capacity(MAX_PACKET_SIZE),
+            wire_tx_buf: Vec::with_capacity(MAX_WIRE_PACKET_SIZE),
+            prio_candidates: Vec::with_capacity(128),
+        }
+    }
+}
+
+/// Pre-encoded per-tick compact quantized player snapshot tables (encoded ONCE per actor).
+#[derive(Default)]
+struct CompactActorBuffers {
+    /// `(player_id, pos, is_dirty, routing_bucket, last_changed_tick)`
+    meta: Vec<(PlayerId, [f32; 3], bool, u32, u32)>,
+    near_steady: Vec<u8>,
+    near_steady_spans: Vec<(u32, u32)>,
+    far_steady: Vec<u8>,
+    far_steady_spans: Vec<(u32, u32)>,
+    near_first: Vec<u8>,
+    near_first_spans: Vec<(u32, u32)>,
+}
+
+impl CompactActorBuffers {
+    fn clear(&mut self) {
+        self.meta.clear();
+        self.near_steady.clear();
+        self.near_steady_spans.clear();
+        self.far_steady.clear();
+        self.far_steady_spans.clear();
+        self.near_first.clear();
+        self.near_first_spans.clear();
+    }
+
+    fn push_actor(
+        &mut self,
+        state: &PlayerState,
+        dirty: bool,
+        routing_bucket: u32,
+        last_changed_tick: u32,
+    ) {
+        let ns_start = self.near_steady.len() as u32;
+        if append_compact_player_state_wire(state, true, false, &mut self.near_steady).is_err() {
+            self.near_steady.truncate(ns_start as usize);
+            return;
+        }
+        let ns_end = self.near_steady.len() as u32;
+
+        let fs_start = self.far_steady.len() as u32;
+        if append_compact_player_state_wire(state, false, false, &mut self.far_steady).is_err() {
+            self.near_steady.truncate(ns_start as usize);
+            self.far_steady.truncate(fs_start as usize);
+            return;
+        }
+        let fs_end = self.far_steady.len() as u32;
+
+        let nf_start = self.near_first.len() as u32;
+        if append_compact_player_state_wire(state, true, true, &mut self.near_first).is_err() {
+            self.near_steady.truncate(ns_start as usize);
+            self.far_steady.truncate(fs_start as usize);
+            self.near_first.truncate(nf_start as usize);
+            return;
+        }
+        let nf_end = self.near_first.len() as u32;
+
+        self.meta.push((
+            state.player_id,
+            state.pos,
+            dirty,
+            routing_bucket,
+            last_changed_tick,
+        ));
+        self.near_steady_spans.push((ns_start, ns_end));
+        self.far_steady_spans.push((fs_start, fs_end));
+        self.near_first_spans.push((nf_start, nf_end));
+    }
+}
+
+/// Pre-encoded per-tick compact quantized vehicle snapshot tables (encoded ONCE per vehicle).
+#[derive(Default)]
+struct CompactVehicleBuffers {
+    /// `(net_id_raw, pos, routing_bucket)`
+    meta: Vec<(u32, [f32; 3], u32)>,
+    near_steady: Vec<u8>,
+    near_steady_spans: Vec<(u32, u32)>,
+    far_steady: Vec<u8>,
+    far_steady_spans: Vec<(u32, u32)>,
+    near_first: Vec<u8>,
+    near_first_spans: Vec<(u32, u32)>,
+}
+
+impl CompactVehicleBuffers {
+    fn clear(&mut self) {
+        self.meta.clear();
+        self.near_steady.clear();
+        self.near_steady_spans.clear();
+        self.far_steady.clear();
+        self.far_steady_spans.clear();
+        self.near_first.clear();
+        self.near_first_spans.clear();
+    }
+
+    fn push_vehicle(&mut self, veh: &VehicleState, routing_bucket: u32) {
+        let ns_start = self.near_steady.len() as u32;
+        if append_compact_vehicle_state_wire(veh, true, false, &mut self.near_steady).is_err() {
+            self.near_steady.truncate(ns_start as usize);
+            return;
+        }
+        let ns_end = self.near_steady.len() as u32;
+
+        let fs_start = self.far_steady.len() as u32;
+        if append_compact_vehicle_state_wire(veh, false, false, &mut self.far_steady).is_err() {
+            self.near_steady.truncate(ns_start as usize);
+            self.far_steady.truncate(fs_start as usize);
+            return;
+        }
+        let fs_end = self.far_steady.len() as u32;
+
+        let nf_start = self.near_first.len() as u32;
+        if append_compact_vehicle_state_wire(veh, true, true, &mut self.near_first).is_err() {
+            self.near_steady.truncate(ns_start as usize);
+            self.far_steady.truncate(fs_start as usize);
+            self.near_first.truncate(nf_start as usize);
+            return;
+        }
+        let nf_end = self.near_first.len() as u32;
+
+        self.meta.push((veh.net_id.raw(), veh.pos, routing_bucket));
+        self.near_steady_spans.push((ns_start, ns_end));
+        self.far_steady_spans.push((fs_start, fs_end));
+        self.near_first_spans.push((nf_start, nf_end));
+    }
+}
+
+/// Checks whether `PlayerState` meaningfully changed compared to its last broadcast snapshot.
+#[inline]
+fn player_state_changed(prev: &PlayerState, cur: &PlayerState) -> bool {
+    let dx = cur.pos[0] - prev.pos[0];
+    let dy = cur.pos[1] - prev.pos[1];
+    let dz = cur.pos[2] - prev.pos[2];
+    if dx * dx + dy * dy + dz * dz > 2.5e-7 {
+        return true;
+    }
+    let dvx = cur.vel[0] - prev.vel[0];
+    let dvy = cur.vel[1] - prev.vel[1];
+    let dvz = cur.vel[2] - prev.vel[2];
+    if dvx * dvx + dvy * dvy + dvz * dvz > 1e-4 {
+        return true;
+    }
+    if (cur.heading - prev.heading).abs() > 1e-3
+        || cur.flags != prev.flags
+        || cur.weapon_hash != prev.weapon_hash
+        || cur.ped_model != prev.ped_model
+        || cur.veh_net_id != prev.veh_net_id
+        || cur.veh_model != prev.veh_model
+        || cur.seat_idx != prev.seat_idx
+    {
+        return true;
+    }
+    if cur.veh_model != 0 || cur.seat_idx >= 0 {
+        let vdx = cur.veh_pos[0] - prev.veh_pos[0];
+        let vdy = cur.veh_pos[1] - prev.veh_pos[1];
+        let vdz = cur.veh_pos[2] - prev.veh_pos[2];
+        if vdx * vdx + vdy * vdy + vdz * vdz > 2.5e-7
+            || (cur.veh_heading - prev.veh_heading).abs() > 1e-3
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Compact inline bitset for O(1) zero-hash, zero-allocation first-sync tracking
+/// (covers IDs `0..1024` inline in 128 bytes, with small fallback Vec for IDs `>= 1024`).
+#[derive(Default)]
+struct SeenIdBitset {
+    inline_bits: [u64; 16],
+    overflow: Vec<u32>,
+}
+
+impl SeenIdBitset {
+    #[inline(always)]
+    fn contains(&self, raw_id: u32) -> bool {
+        let idx = (raw_id as usize) >> 6;
+        if idx < self.inline_bits.len() {
+            (self.inline_bits[idx] & (1u64 << (raw_id & 63))) != 0
+        } else {
+            self.overflow.contains(&raw_id)
+        }
+    }
+
+    #[inline(always)]
+    fn insert(&mut self, raw_id: u32) {
+        let idx = (raw_id as usize) >> 6;
+        if idx < self.inline_bits.len() {
+            self.inline_bits[idx] |= 1u64 << (raw_id & 63);
+        } else if !self.overflow.contains(&raw_id) {
+            self.overflow.push(raw_id);
+        }
+    }
+
+    #[inline(always)]
+    fn remove(&mut self, raw_id: u32) {
+        let idx = (raw_id as usize) >> 6;
+        if idx < self.inline_bits.len() {
+            self.inline_bits[idx] &= !(1u64 << (raw_id & 63));
+        } else if let Some(pos) = self.overflow.iter().position(|&v| v == raw_id) {
+            self.overflow.swap_remove(pos);
+        }
+    }
+
+    #[inline(always)]
+    fn clear(&mut self) {
+        self.inline_bits.fill(0);
+        self.overflow.clear();
+    }
+}
+
+struct ClientSlot {
+    player_id: PlayerId,
+    addr: SocketAddr,
+    identity_id: PlayerIdentityId,
+    nickname: String,
+    ped_model: u64,
+    handshake_auth_digest: [u8; 32],
+    cipher: SessionCipher,
+    reliable: ReliableChannel,
+    guard: ClientGuard,
+    last_heard: Instant,
+    rtt_ms: u32,
+    has_state: bool,
+    latest_state: PlayerState,
+    last_broadcast_state: Option<PlayerState>,
+    last_changed_tick: u32,
+    acked_snapshot_tick: u32,
+    has_acked_snapshot: bool,
+    egress_budget_bytes: f64,
+    egress_bytes_sent: u64,
+    peer_priority: HashMap<u32, f32>,
+    nat_rebind_window_start: Instant,
+    nat_rebinds_in_window: u32,
+    last_nat_rebind: Option<Instant>,
+    pending_cross_ip_rebind: Option<(SocketAddr, u32, Instant)>,
+    last_vehicle_state_at: Option<Instant>,
+    last_self_death_report: Option<Instant>,
+    seen_peers: SeenIdBitset,
+    seen_vehicles: SeenIdBitset,
+    routing_bucket: u32,
+}
+
+/// Natural neighborhood spawn spread & independent waypoint wander bounds for `BotMode::Crowd`.
+const CROWD_SPAWN_MIN_RADIUS_M: f32 = 12.0;
+const CROWD_SPAWN_MAX_RADIUS_M: f32 = 65.0;
+const CROWD_WAYPOINT_MIN_RADIUS_M: f32 = 8.0;
+const CROWD_WAYPOINT_MAX_RADIUS_M: f32 = 22.0;
+const CROWD_WALK_SPEED_MIN_MPS: f32 = 1.3;
+const CROWD_WALK_SPEED_MAX_MPS: f32 = 2.1;
+const CROWD_IDLE_PAUSE_MIN_S: f32 = 2.5;
+const CROWD_IDLE_PAUSE_MAX_S: f32 = 6.5;
+
+/// World-anchored free-roam waypoint state for `BotMode::Crowd` (never tethered to moving players).
+#[derive(Clone, Debug)]
+struct CrowdRoamState {
+    bot_num: u32,
+    anchor: Option<[f32; 3]>,
+    pos: [f32; 3],
+    heading: f32,
+    vel: [f32; 3],
+    target_xy: [f32; 2],
+    walk_speed: f32,
+    idle_remaining_s: f32,
+    last_step: Instant,
+    rng: u64,
+}
+
+impl CrowdRoamState {
+    fn new(bot_num: u32, initial_origin: Option<[f32; 3]>, now: Instant) -> Self {
+        // Unique deterministic SplitMix64 seed per bot.
+        let seed = (u64::from(bot_num).wrapping_mul(0x9e37_79b9_7f4a_7c15)) ^ 0x517c_c1b7_2722_0a95;
+        let mut st = Self {
+            bot_num,
+            anchor: None,
+            pos: [0.0; 3],
+            heading: 0.0,
+            vel: [0.0; 3],
+            target_xy: [0.0; 2],
+            walk_speed: 1.6,
+            idle_remaining_s: 0.0,
+            last_step: now,
+            rng: seed,
+        };
+        if let Some(origin) = initial_origin {
+            st.lock_anchor(origin);
+        } else {
+            // Temporary pre-player world spread (locked permanently once first player reports state).
+            let (pos, hdg) = st.sample_spawn_around([0.0, 0.0, 0.0]);
+            st.pos = pos;
+            st.heading = hdg;
+            st.target_xy = [pos[0], pos[1]];
+        }
+        st
+    }
+
+    #[inline]
+    fn next_u64(&mut self) -> u64 {
+        self.rng = self.rng.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.rng;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    #[inline]
+    fn next_unit(&mut self) -> f32 {
+        // Uniform [0.0, 1.0) using top 24 bits of SplitMix64 output.
+        ((self.next_u64() >> 40) as f32) * (1.0 / 16_777_216.0)
+    }
+
+    #[inline]
+    fn next_range(&mut self, min: f32, max: f32) -> f32 {
+        min + self.next_unit() * (max - min)
+    }
+
+    fn sample_spawn_around(&mut self, origin: [f32; 3]) -> ([f32; 3], f32) {
+        // Golden angle + per-bot jitter spreads bots naturally across a 12–65 m neighborhood.
+        let golden = (self.bot_num as f32) * 2.399_963_2 + self.next_range(-0.35, 0.35);
+        // Square-root radius distribution gives uniform area density across [12 m, 65 m].
+        let r_min_sq = CROWD_SPAWN_MIN_RADIUS_M * CROWD_SPAWN_MIN_RADIUS_M;
+        let r_max_sq = CROWD_SPAWN_MAX_RADIUS_M * CROWD_SPAWN_MAX_RADIUS_M;
+        let radius = (r_min_sq + self.next_unit() * (r_max_sq - r_min_sq)).sqrt();
+        let (sin_a, cos_a) = golden.sin_cos();
+        let pos = [
+            origin[0] + radius * cos_a,
+            origin[1] + radius * sin_a,
+            origin[2],
+        ];
+        let heading = self.next_range(0.0, TAU);
+        (pos, heading)
+    }
+
+    /// Permanently locks this bot's world anchor ONCE around `origin` (`12–65 m` spread).
+    fn lock_anchor(&mut self, origin: [f32; 3]) {
+        if self.anchor.is_some() {
+            return;
+        }
+        let (anchor, heading) = self.sample_spawn_around(origin);
+        self.anchor = Some(anchor);
+        self.pos = anchor;
+        self.heading = heading;
+        self.vel = [0.0; 3];
+        self.pick_next_waypoint();
+        // Stagger initial idle pauses so bots don't start walking in unison (~40% start walking immediately).
+        self.idle_remaining_s = if self.next_unit() < 0.4 {
+            0.0
+        } else {
+            self.next_range(0.5, 4.0)
+        };
+    }
+
+    fn pick_next_waypoint(&mut self) {
+        let anchor = self.anchor.unwrap_or(self.pos);
+        let angle = self.next_range(0.0, TAU);
+        let dist = self.next_range(CROWD_WAYPOINT_MIN_RADIUS_M, CROWD_WAYPOINT_MAX_RADIUS_M);
+        let (sin_a, cos_a) = angle.sin_cos();
+        self.target_xy = [anchor[0] + dist * cos_a, anchor[1] + dist * sin_a];
+        self.walk_speed = self.next_range(CROWD_WALK_SPEED_MIN_MPS, CROWD_WALK_SPEED_MAX_MPS);
+    }
+
+    /// Advances smooth independent waypoint wandering around the fixed world anchor.
+    fn step(&mut self, now: Instant, first_player_pos: Option<[f32; 3]>) {
+        if self.anchor.is_none()
+            && let Some(origin) = first_player_pos
+        {
+            self.lock_anchor(origin);
+            self.last_step = now;
+            return;
+        }
+
+        let dt = now
+            .saturating_duration_since(self.last_step)
+            .as_secs_f32()
+            .clamp(0.0, 0.25);
+        self.last_step = now;
+        if dt <= 0.0 || self.anchor.is_none() {
+            return;
+        }
+
+        if self.idle_remaining_s > 0.0 {
+            self.idle_remaining_s = (self.idle_remaining_s - dt).max(0.0);
+            self.vel = [0.0; 3];
+            if self.idle_remaining_s == 0.0 {
+                self.pick_next_waypoint();
+            }
+            return;
+        }
+
+        let dx = self.target_xy[0] - self.pos[0];
+        let dy = self.target_xy[1] - self.pos[1];
+        let dist_sq = dx * dx + dy * dy;
+        let step_dist = self.walk_speed * dt;
+        if dist_sq <= 0.0625 || step_dist * step_dist >= dist_sq {
+            self.pos[0] = self.target_xy[0];
+            self.pos[1] = self.target_xy[1];
+            self.vel = [0.0; 3];
+            self.idle_remaining_s = self.next_range(CROWD_IDLE_PAUSE_MIN_S, CROWD_IDLE_PAUSE_MAX_S);
+        } else {
+            let inv_dist = 1.0 / dist_sq.sqrt();
+            let ux = dx * inv_dist;
+            let uy = dy * inv_dist;
+            self.pos[0] += ux * step_dist;
+            self.pos[1] += uy * step_dist;
+            self.vel = [ux * self.walk_speed, uy * self.walk_speed, 0.0];
+            // host engine forward vector is (-sin(h), cos(h)): 0 = +Y North, +PI/2 = -X West.
+            self.heading = (-ux).atan2(uy);
+        }
+    }
+}
+
+struct BotSlot {
+    player_id: PlayerId,
+    nickname: String,
+    mode: BotMode,
+    ped_model: u64,
+    seq: u32,
+    latest_state: PlayerState,
+    last_broadcast_state: Option<PlayerState>,
+    last_changed_tick: u32,
+    roam: CrowdRoamState,
+    routing_bucket: u32,
+}
+
+struct VehicleRecord {
+    owner: PlayerId,
+    model: u64,
+}
+
+/// Dedicated N-player UDP game server with LMP2 AEAD encryption and security hardening.
+pub struct Server {
+    config: ServerConfig,
+    socket: UdpSocket,
+    local_addr: SocketAddr,
+    resources: Vec<String>,
+    server_identity: PlayerIdentity,
+    handshake_ctx: ServerHandshakeContext,
+    allowed_build_hashes: Vec<[u8; 32]>,
+    db: Option<ServerDb>,
+    bans: BanList,
+    whitelist: BTreeSet<String>,
+    ip_guard: IpGuard,
+    discover_global_bucket: TokenBucket,
+    discover_ip_buckets: HashMap<IpAddr, (TokenBucket, Instant)>,
+    state_bags: StateBagStore,
+    interest_grid: InterestGrid,
+    entity_authority: EntityAuthority,
+    lag_comp: LagCompensator,
+    world_state: WorldStateManager,
+    sp_switches: SpDisableSwitches,
+    traffic_density: u8,
+    ped_density: u8,
+    pvp_friendly_fire: bool,
+    weather_name: String,
+    character_store: CharacterStore,
+    economy: EconomyStore,
+    economy_bridge: Arc<ServerEconomyBridge>,
+    audit_log: AdminAuditLog,
+    voice_router: VoiceRouter,
+    webhook: WebhookDispatcher,
+    resource_mgr: ResourceManager,
+    asset_http: Option<AssetHttpServer>,
+    admin_http: Option<AdminHttpServer>,
+    rcon: Option<RconServer>,
+    heartbeat_tx: Option<SyncSender<SignedHeartbeat>>,
+    last_heartbeat_sent: Option<Instant>,
+    quit_requested: bool,
+
+    started_at: Instant,
+    last_broadcast: Instant,
+    last_telemetry_log: Instant,
+    last_housekeeping: Instant,
+    tick_interval: Duration,
+    client_timeout: Duration,
+    server_tick: u32,
+
+    next_player_id: u16,
+    next_bot_num: u32,
+    next_vehicle_id: u32,
+    next_connecting_token: u64,
+    manifest_revision: u32,
+
+    pending_sessions: HashMap<SocketAddr, PendingSession>,
+    connecting_queue: HashMap<u64, ConnectingEntry>,
+    connecting_addr_to_token: HashMap<SocketAddr, u64>,
+    clients: ClientTable,
+    addr_to_id: HashMap<SocketAddr, PlayerId>,
+    session_to_id: HashMap<u64, PlayerId>,
+    nat_rebinds: u64,
+    bots: BTreeMap<PlayerId, BotSlot>,
+
+    vehicles: HashMap<NetEntityId, VehicleRecord>,
+    owner_vehicle: HashMap<PlayerId, NetEntityId>,
+
+    rx_packets: u64,
+    tx_packets: u64,
+    tx_buf: Vec<u8>,
+    wire_tx_buf: Vec<u8>,
+    plain_rx_buf: Vec<u8>,
+
+    // Pre-allocated scratch buffers reused across 30 Hz `Server::step()` ticks (0 steady-state allocs).
+    compact_actors: CompactActorBuffers,
+    compact_vehicles: CompactVehicleBuffers,
+    worker_scratches: Vec<WorkerTxScratch>,
+    scratch_player_positions: Vec<(PlayerId, [f32; 3], u32)>,
+    scratch_voice_listeners: Vec<(PlayerId, Option<[f32; 3]>, u32)>,
+    scratch_voice_recipients: Vec<PlayerId>,
+    scratch_resends: Vec<Packet>,
+    scratch_ordered_msgs: Vec<ReliableMsg>,
+    scratch_migrations: Vec<OwnershipTransfer>,
+    scratch_timed_out: Vec<PlayerId>,
+    scratch_mirror_ids: Vec<PlayerId>,
+    scratch_mirror_vehs: Vec<(PlayerId, NetEntityId)>,
+    scratch_prio_candidates: Vec<(usize, u32, f32, bool, bool)>,
+    pending_state_bag_deltas: BTreeMap<(BagTarget, String), StateBagDelta>,
+}
+
+impl Server {
+    /// Binds a non-blocking UDP socket according to `config` and initializes server state.
+    pub fn bind(mut config: ServerConfig) -> io::Result<Self> {
+        config.sanitize();
+        let socket = UdpSocket::bind(&config.bind)?;
+        socket.set_nonblocking(true)?;
+        let local_addr = socket.local_addr()?;
+        let mut resources = config.discover_resources();
+        for res in &config.ensured_resources {
+            if !resources.contains(res) && resources.len() < MAX_RESOURCES_IN_WELCOME {
+                resources.push(res.clone());
+            }
+        }
+
+        let server_identity = match &config.server_key_path {
+            Some(path) => PlayerIdentity::load_or_generate(path)
+                .map_err(|e| io::Error::other(e.to_string()))?,
+            None => PlayerIdentity::generate().map_err(|e| io::Error::other(e.to_string()))?,
+        };
+        let mut handshake_ctx = ServerHandshakeContext::new(server_identity.clone())
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        let mut allowed_build_hashes: Vec<[u8; 32]> = Vec::new();
+        if !config.allowed_client_builds.is_empty() {
+            for spec in &config.allowed_client_builds {
+                let h = resolve_client_build_hash(spec);
+                if !allowed_build_hashes.contains(&h) {
+                    allowed_build_hashes.push(h);
+                }
+            }
+            if let Some(build_hash) = config.expected_game_build_hash
+                && !allowed_build_hashes.contains(&build_hash)
+            {
+                allowed_build_hashes.push(build_hash);
+            }
+        } else if let Some(build_hash) = config.expected_game_build_hash {
+            allowed_build_hashes.push(build_hash);
+        } else {
+            allowed_build_hashes.push(DEFAULT_GAME_BUILD_HASH);
+        }
+        handshake_ctx.set_game_build_hash(allowed_build_hashes[0]);
+
+        let (db, bans, character_store, economy, mut whitelist) = if let Some(db_path) =
+            &config.db_path
+        {
+            let (server_db, snap) = ServerDb::open(
+                db_path,
+                config.characters_path.as_deref(),
+                config.economy_path.as_deref(),
+                config.bans_path.as_deref(),
+            )
+            .map_err(io::Error::other)?;
+            if snap.imported_legacy_characters > 0
+                || snap.imported_legacy_economy > 0
+                || snap.imported_legacy_bans > 0
+            {
+                tracing::info!(
+                    path = %db_path.display(),
+                    characters = snap.imported_legacy_characters,
+                    economy = snap.imported_legacy_economy,
+                    bans = snap.imported_legacy_bans,
+                    "auto-imported legacy JSON stores into SQLite WAL database"
+                );
+            }
+            let db_whitelist: BTreeSet<String> = snap
+                .whitelist_ids
+                .into_iter()
+                .map(|id| id.trim().to_ascii_lowercase())
+                .filter(|id| !id.is_empty())
+                .collect();
+            (
+                Some(server_db),
+                BanList::from_entries(snap.bans),
+                CharacterStore::from_records(snap.characters),
+                EconomyStore::from_accounts(snap.economy_accounts),
+                db_whitelist,
+            )
+        } else {
+            let bans = match &config.bans_path {
+                Some(path) => BanList::load(path)?,
+                None => BanList::new(),
+            };
+            let character_store = match &config.characters_path {
+                Some(path) => CharacterStore::load_or_empty(path),
+                None => CharacterStore::new(),
+            };
+            let economy = match &config.economy_path {
+                Some(path) => EconomyStore::load_or_empty(path),
+                None => EconomyStore::new(),
+            };
+            (None, bans, character_store, economy, BTreeSet::new())
+        };
+        let mut whitelist_seeded_from_config = false;
+        for raw_id in &config.whitelist_ids {
+            let norm = raw_id.trim().to_ascii_lowercase();
+            if !norm.is_empty() && norm.len() <= 128 && !norm.chars().any(|c| c.is_control())
+                && whitelist.insert(norm)
+            {
+                whitelist_seeded_from_config = true;
+            }
+        }
+        if whitelist_seeded_from_config && let Some(server_db) = &db {
+            server_db.enqueue_replace_whitelist(whitelist.iter().cloned().collect());
+        }
+        let audit_log = AdminAuditLog::new(config.admin_audit_path.clone());
+        let ip_guard = IpGuard::new(config.rate_limit);
+
+        let mut state_bags = StateBagStore::new();
+        for (k, v) in &config.replicated_convars {
+            state_bags.apply_authoritative(
+                BagTarget::Global,
+                k.clone(),
+                BagValue::Str(v.clone()),
+                true,
+            );
+            let norm = k.trim().to_ascii_lowercase();
+            if !norm.is_empty() {
+                state_bags.apply_authoritative(
+                    BagTarget::Global,
+                    format!("convar:{norm}"),
+                    BagValue::Str(v.clone()),
+                    true,
+                );
+            }
+        }
+
+        let rcon = match &config.rcon_password {
+            Some(pw) if !pw.is_empty() => Some(RconServer::bind(&config.rcon_bind, pw)?),
+            _ => None,
+        };
+        let asset_http = match &config.asset_http_bind {
+            Some(bind) if !bind.trim().is_empty() => Some(AssetHttpServer::bind(bind)?),
+            _ => None,
+        };
+        let admin_http = match &config.admin_api_token {
+            Some(tok) if !tok.trim().is_empty() => {
+                Some(AdminHttpServer::bind(&config.admin_api_bind, tok)?)
+            }
+            _ => None,
+        };
+        let webhook = WebhookDispatcher::new(config.webhook_allowed_hosts.clone());
+        let economy_bridge = Arc::new(ServerEconomyBridge::new(
+            economy.accounts().cloned().collect(),
+            db.as_ref().map(ServerDb::handle),
+        ));
+        let mut resource_mgr =
+            ResourceManager::new(&config.resources_dir, LuaSandboxConfig::default());
+        if let Some(server_db) = &db {
+            resource_mgr.set_db_bridge(Some(Arc::new(server_db.handle())));
+        }
+        resource_mgr.set_http_bridge(Some(Arc::new(webhook.handle())));
+        resource_mgr.set_economy_bridge(Some(economy_bridge.clone()));
+        for (k, v) in &config.convars {
+            let _ = resource_mgr.set_convar(k, v, false);
+        }
+        for (k, v) in &config.replicated_convars {
+            let _ = resource_mgr.set_convar(k, v, true);
+        }
+        let (_discovered_count, discover_errs) = resource_mgr.refresh();
+        for (dir, err) in discover_errs {
+            tracing::warn!(resource_dir = %dir, %err, "skipped invalid resource manifest");
+        }
+
+        let heartbeat_tx = config
+            .masterlist_url
+            .clone()
+            .filter(|u| !u.trim().is_empty())
+            .map(spawn_heartbeat_worker);
+
+        let now = Instant::now();
+        let tick_interval = Duration::from_secs_f64(1.0 / f64::from(config.tick_rate_hz));
+        let client_timeout = Duration::from_millis(config.client_timeout_ms);
+        let initial_bot = config.initial_bot_mode;
+
+        let sp_switches = SpDisableSwitches {
+            disable_sp_economy: config.disable_sp_economy,
+            ..SpDisableSwitches::default()
+        };
+
+        let mut server = Self {
+            config,
+            socket,
+            local_addr,
+            resources,
+            server_identity,
+            handshake_ctx,
+            allowed_build_hashes,
+            db,
+            bans,
+            whitelist,
+            ip_guard,
+            discover_global_bucket: TokenBucket::new(100.0, 100.0, now),
+            discover_ip_buckets: HashMap::new(),
+            state_bags,
+            interest_grid: InterestGrid::new(),
+            entity_authority: EntityAuthority::new(),
+            lag_comp: LagCompensator::new(),
+            world_state: WorldStateManager::new(),
+            sp_switches,
+            traffic_density: 100,
+            ped_density: 100,
+            pvp_friendly_fire: true,
+            weather_name: "CLEAR".to_owned(),
+            character_store,
+            economy,
+            economy_bridge,
+            audit_log,
+            voice_router: VoiceRouter::default(),
+            webhook,
+            resource_mgr,
+            asset_http,
+            admin_http,
+            rcon,
+            heartbeat_tx,
+            last_heartbeat_sent: None,
+            quit_requested: false,
+            started_at: now,
+            last_broadcast: now,
+            last_telemetry_log: now,
+            last_housekeeping: now,
+            tick_interval,
+            client_timeout,
+            server_tick: 0,
+            next_player_id: 1,
+            next_bot_num: 1,
+            next_vehicle_id: 1,
+            next_connecting_token: 1,
+            manifest_revision: 1,
+            pending_sessions: HashMap::new(),
+            connecting_queue: HashMap::new(),
+            connecting_addr_to_token: HashMap::new(),
+            clients: ClientTable::new(),
+            addr_to_id: HashMap::new(),
+            session_to_id: HashMap::new(),
+            nat_rebinds: 0,
+            bots: BTreeMap::new(),
+            vehicles: HashMap::new(),
+            owner_vehicle: HashMap::new(),
+            rx_packets: 0,
+            tx_packets: 0,
+            tx_buf: Vec::with_capacity(MAX_PACKET_SIZE),
+            wire_tx_buf: Vec::with_capacity(MAX_WIRE_PACKET_SIZE),
+            plain_rx_buf: Vec::with_capacity(MAX_PACKET_SIZE),
+            compact_actors: CompactActorBuffers::default(),
+            compact_vehicles: CompactVehicleBuffers::default(),
+            worker_scratches: (0..8).map(|_| WorkerTxScratch::new()).collect(),
+            scratch_player_positions: Vec::with_capacity(64),
+            scratch_voice_listeners: Vec::with_capacity(64),
+            scratch_voice_recipients: Vec::with_capacity(16),
+            scratch_resends: Vec::with_capacity(16),
+            scratch_ordered_msgs: Vec::with_capacity(8),
+            scratch_migrations: Vec::with_capacity(8),
+            scratch_timed_out: Vec::with_capacity(8),
+            scratch_mirror_ids: Vec::new(),
+            scratch_mirror_vehs: Vec::new(),
+            scratch_prio_candidates: Vec::with_capacity(128),
+            pending_state_bag_deltas: BTreeMap::new(),
+        };
+
+        if let Some(mode) = initial_bot {
+            server.add_bot(mode, 0);
+        }
+
+        let ensured = server.config.ensured_resources.clone();
+        for res_name in ensured {
+            if let Err(err) = server.ensure_resource(&res_name) {
+                tracing::warn!(resource = %res_name, %err, "failed to auto-ensure configured resource");
+            }
+        }
+
+        Ok(server)
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    pub fn config(&self) -> &ServerConfig {
+        &self.config
+    }
+
+    pub fn server_identity_id(&self) -> &PlayerIdentityId {
+        self.handshake_ctx.identity_id()
+    }
+
+    pub fn client_identity(&self, id: PlayerId) -> Option<&PlayerIdentityId> {
+        self.clients.get(&id).map(|c| &c.identity_id)
+    }
+
+    /// Returns the server's 32-byte Ed25519 public key (for client pinning / TOFU).
+    pub fn server_ed_pub(&self) -> [u8; 32] {
+        self.handshake_ctx.server_ed_pub()
+    }
+
+    /// Total authenticated mid-session NAT IP:port rebinds performed without dropping sessions.
+    pub fn nat_rebinds(&self) -> u64 {
+        self.nat_rebinds
+    }
+
+    /// Returns the latest `StateSnapshot` tick acknowledged by `id`, if connected.
+    pub fn client_acked_snapshot_tick(&self, id: PlayerId) -> Option<u32> {
+        self.clients.get(&id).map(|c| c.acked_snapshot_tick)
+    }
+
+    /// Returns total encrypted snapshot wire bytes sent to `id`, if connected.
+    pub fn client_egress_bytes(&self, id: PlayerId) -> Option<u64> {
+        self.clients.get(&id).map(|c| c.egress_bytes_sent)
+    }
+
+    /// Returns a connected client's current observed UDP `SocketAddr` (reflects live NAT rebinds).
+    pub fn client_addr(&self, id: PlayerId) -> Option<SocketAddr> {
+        self.clients.get(&id).map(|c| c.addr)
+    }
+
+    pub fn ban_list(&self) -> &BanList {
+        &self.bans
+    }
+
+    pub fn state_bags(&self) -> &StateBagStore {
+        &self.state_bags
+    }
+
+    pub fn entity_authority(&self) -> &EntityAuthority {
+        &self.entity_authority
+    }
+
+    pub fn lag_comp(&self) -> &LagCompensator {
+        &self.lag_comp
+    }
+
+    pub fn lag_comp_mut(&mut self) -> &mut LagCompensator {
+        &mut self.lag_comp
+    }
+
+    pub fn world_state(&self) -> &WorldStateManager {
+        &self.world_state
+    }
+
+    pub fn world_state_mut(&mut self) -> &mut WorldStateManager {
+        &mut self.world_state
+    }
+
+    pub fn character_store(&self) -> &CharacterStore {
+        &self.character_store
+    }
+
+    pub fn character_store_mut(&mut self) -> &mut CharacterStore {
+        &mut self.character_store
+    }
+
+    pub fn voice_router(&self) -> &VoiceRouter {
+        &self.voice_router
+    }
+
+    pub fn voice_router_mut(&mut self) -> &mut VoiceRouter {
+        &mut self.voice_router
+    }
+
+    /// Updates synchronized world clock/weather/population settings and broadcasts to all clients.
+    pub fn set_world_env(&mut self, env: WorldEnvState) -> WorldEnvState {
+        let canonical = self.world_state.set_env(env);
+        self.broadcast_reliable(
+            ReliableMsg::WorldEnvState(canonical.clone()),
+            None,
+            Instant::now(),
+        );
+        canonical
+    }
+
+    /// Enables or disables opt-in server population control (`false` by default).
+    pub fn set_population_control(&mut self, enabled: bool, density: f32) -> WorldEnvState {
+        let canonical = self.world_state.set_population_control(enabled, density);
+        self.broadcast_reliable(
+            ReliableMsg::WorldEnvState(canonical.clone()),
+            None,
+            Instant::now(),
+        );
+        canonical
+    }
+
+    pub fn rcon_addr(&self) -> Option<SocketAddr> {
+        self.rcon.as_ref().map(RconServer::local_addr)
+    }
+
+    pub fn asset_http_addr(&self) -> Option<SocketAddr> {
+        self.asset_http.as_ref().map(AssetHttpServer::local_addr)
+    }
+
+    pub fn admin_http_addr(&self) -> Option<SocketAddr> {
+        self.admin_http.as_ref().map(AdminHttpServer::local_addr)
+    }
+
+    pub fn economy(&self) -> &EconomyStore {
+        &self.economy
+    }
+
+    pub fn economy_mut(&mut self) -> &mut EconomyStore {
+        &mut self.economy
+    }
+
+    /// Returns a cloneable handle to the off-tick SQLite WAL worker, if enabled.
+    pub fn db_handle(&self) -> Option<ServerDbHandle> {
+        self.db.as_ref().map(ServerDb::handle)
+    }
+
+    /// Synchronously flushes all queued off-tick SQLite WAL writes to disk.
+    pub fn flush_db(&self) -> Result<(), String> {
+        match &self.db {
+            Some(db) => db.flush(),
+            None => Ok(()),
+        }
+    }
+
+    /// Returns a cloneable handle to the SSRF-safe outbound webhook dispatcher.
+    pub fn webhook_handle(&self) -> WebhookHandle {
+        self.webhook.handle()
+    }
+
+    /// Number of clients currently held in `playerConnecting` deferrals.
+    pub fn connecting_queue_len(&self) -> usize {
+        self.connecting_queue.len()
+    }
+
+    /// Latest `deferrals.update(msg)` message recorded for a deferred connection token.
+    pub fn connecting_status_message(&self, token: u64) -> Option<&str> {
+        self.connecting_queue
+            .get(&token)
+            .and_then(|e| e.last_update_msg.as_deref())
+    }
+
+    pub fn audit_log(&self) -> &AdminAuditLog {
+        &self.audit_log
+    }
+
+    pub fn sp_switches(&self) -> &SpDisableSwitches {
+        &self.sp_switches
+    }
+
+    /// Returns a player's (or bot's) current resource-based routing bucket (dimension ID).
+    pub fn player_routing_bucket(&self, player_id: PlayerId) -> Option<u32> {
+        self.clients
+            .get(&player_id)
+            .map(|c| c.routing_bucket)
+            .or_else(|| self.bots.get(&player_id).map(|b| b.routing_bucket))
+    }
+
+    /// Moves a player (or bot) into routing bucket `bucket`, sending `PlayerLeave` / `PlayerJoin`
+    /// visibility deltas between old and new buckets and resetting peer/vehicle first-sync bitsets
+    /// so re-entering any bucket immediately delivers full models (0 invisible players & 0 frozen ghosts!).
+    pub fn set_player_routing_bucket(&mut self, player_id: PlayerId, bucket: u32) -> bool {
+        let mut old_bucket = None;
+        let mut moved_peer: Option<PeerInfo> = None;
+        let mut is_real_client = false;
+
+        if let Some(client) = self.clients.get_mut(&player_id) {
+            old_bucket = Some(client.routing_bucket);
+            moved_peer = Some(PeerInfo {
+                player_id,
+                nickname: client.nickname.clone(),
+                ped_model: client.ped_model,
+            });
+            is_real_client = true;
+            if client.routing_bucket != bucket {
+                client.routing_bucket = bucket;
+                client.seen_peers.clear();
+                client.seen_vehicles.clear();
+            }
+        } else if let Some(bot) = self.bots.get_mut(&player_id) {
+            old_bucket = Some(bot.routing_bucket);
+            moved_peer = Some(PeerInfo {
+                player_id,
+                nickname: bot.nickname.clone(),
+                ped_model: bot.ped_model,
+            });
+            bot.routing_bucket = bucket;
+        }
+        let (Some(prev_bucket), Some(peer_info)) = (old_bucket, moved_peer) else {
+            return false;
+        };
+        let raw_id = u32::from(player_id.raw());
+        for other in self.clients.values_mut() {
+            other.seen_peers.remove(raw_id);
+        }
+        let now = Instant::now();
+
+        if prev_bucket != bucket {
+            // Collect peers in the old bucket and new bucket for bidirectional visibility deltas.
+            let mut old_bucket_clients: Vec<PlayerId> = Vec::new();
+            let mut new_bucket_clients: Vec<PlayerId> = Vec::new();
+            let mut old_bucket_peer_ids: Vec<PlayerId> = Vec::new();
+            let mut new_bucket_peers: Vec<PeerInfo> = Vec::new();
+
+            for c in self.clients.values() {
+                if c.player_id == player_id {
+                    continue;
+                }
+                if c.routing_bucket == prev_bucket {
+                    old_bucket_clients.push(c.player_id);
+                    old_bucket_peer_ids.push(c.player_id);
+                } else if c.routing_bucket == bucket {
+                    new_bucket_clients.push(c.player_id);
+                    new_bucket_peers.push(PeerInfo {
+                        player_id: c.player_id,
+                        nickname: c.nickname.clone(),
+                        ped_model: c.ped_model,
+                    });
+                }
+            }
+            for b in self.bots.values() {
+                if b.player_id == player_id {
+                    continue;
+                }
+                if b.routing_bucket == prev_bucket {
+                    old_bucket_peer_ids.push(b.player_id);
+                } else if b.routing_bucket == bucket {
+                    new_bucket_peers.push(PeerInfo {
+                        player_id: b.player_id,
+                        nickname: b.nickname.clone(),
+                        ped_model: b.ped_model,
+                    });
+                }
+            }
+
+            // 1. Old-bucket peers despawn the departing player.
+            for other_id in old_bucket_clients {
+                if let Some(pkt) = self.clients.get_mut(&other_id).map(|c| {
+                    c.reliable.queue_reliable(
+                        ReliableMsg::PlayerLeave {
+                            player_id,
+                            reason: "routing_bucket".to_owned(),
+                        },
+                        now,
+                    )
+                }) {
+                    self.send_to_client_id(other_id, &pkt);
+                }
+            }
+            // 2. New-bucket peers spawn the arriving player.
+            for other_id in new_bucket_clients {
+                if let Some(pkt) = self.clients.get_mut(&other_id).map(|c| {
+                    c.reliable.queue_reliable(
+                        ReliableMsg::PlayerJoin {
+                            player: peer_info.clone(),
+                        },
+                        now,
+                    )
+                }) {
+                    self.send_to_client_id(other_id, &pkt);
+                }
+            }
+            // 3. Moving real client despawns old-bucket peers and spawns new-bucket peers.
+            if is_real_client {
+                for old_pid in old_bucket_peer_ids {
+                    if let Some(pkt) = self.clients.get_mut(&player_id).map(|c| {
+                        c.reliable.queue_reliable(
+                            ReliableMsg::PlayerLeave {
+                                player_id: old_pid,
+                                reason: "routing_bucket".to_owned(),
+                            },
+                            now,
+                        )
+                    }) {
+                        self.send_to_client_id(player_id, &pkt);
+                    }
+                }
+                for new_peer in new_bucket_peers {
+                    if let Some(pkt) = self.clients.get_mut(&player_id).map(|c| {
+                        c.reliable.queue_reliable(
+                            ReliableMsg::PlayerJoin { player: new_peer },
+                            now,
+                        )
+                    }) {
+                        self.send_to_client_id(player_id, &pkt);
+                    }
+                }
+            }
+        }
+
+        if let Some(delta) = self.state_bags.apply_authoritative_if_changed(
+            BagTarget::Player(player_id),
+            "routing_bucket",
+            BagValue::Int(i64::from(bucket)),
+            true,
+        ) {
+            self.broadcast_reliable(ReliableMsg::StateBagDelta(delta), None, now);
+        }
+        tracing::info!(%player_id, prev_bucket, bucket, "updated player routing bucket");
+        true
+    }
+
+    /// Reads a server ConVar by name (case-insensitive).
+    pub fn get_convar(&self, name: &str) -> Option<String> {
+        self.resource_mgr.get_convar(name)
+    }
+
+    /// Sets a server ConVar and, when `replicated == true`, replicates it to `GlobalState["convar:<name>"]`.
+    pub fn set_convar(&mut self, name: &str, value: &str, replicated: bool) -> Result<(), String> {
+        self.resource_mgr
+            .set_convar(name, value, replicated)
+            .map_err(|e| e.to_string())?;
+        if replicated {
+            let norm = name.trim().to_ascii_lowercase();
+            let now = Instant::now();
+            if let Some(delta) = self.state_bags.apply_authoritative_if_changed(
+                BagTarget::Global,
+                format!("convar:{norm}"),
+                BagValue::Str(value.to_owned()),
+                true,
+            ) {
+                self.broadcast_reliable(ReliableMsg::StateBagDelta(delta), None, now);
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns a networked vehicle's current routing bucket, if tracked.
+    pub fn entity_routing_bucket(&self, net_id: NetEntityId) -> Option<u32> {
+        self.entity_authority
+            .vehicle(net_id)
+            .map(|_| self.entity_authority.bucket_of(net_id))
+    }
+
+    /// Moves a networked vehicle entity into routing bucket `bucket`.
+    pub fn set_entity_routing_bucket(&mut self, net_id: NetEntityId, bucket: u32) -> bool {
+        if !self.entity_authority.set_entity_bucket(net_id, bucket) {
+            return false;
+        }
+        let raw_vid = net_id.raw();
+        for client in self.clients.values_mut() {
+            client.seen_vehicles.remove(raw_vid);
+        }
+        tracing::info!(%net_id, bucket, "updated entity routing bucket");
+        true
+    }
+
+    /// Applies a partial `SpDisableSwitches` patch, syncs economy/population policy,
+    /// updates `GlobalState.server_policy`, and broadcasts `cta:server_policy` to all clients.
+    pub fn apply_sp_switches_patch(&mut self, patch: &SwitchesPatch) -> Vec<&'static str> {
+        let prev_pop = self.sp_switches.server_controls_population;
+        let changed = patch.apply_to(&mut self.sp_switches);
+        self.config.disable_sp_economy = self.sp_switches.disable_sp_economy;
+
+        let now = Instant::now();
+        if self.sp_switches.server_controls_population != prev_pop {
+            let density = self.world_state.env().population_density;
+            let env = self
+                .world_state
+                .set_population_control(self.sp_switches.server_controls_population, density);
+            self.broadcast_reliable(ReliableMsg::WorldEnvState(env), None, now);
+        }
+
+        let policy_json = self.sp_switches_json(false);
+        let bag_json = self.sp_switches_bag_json();
+        if let Some(delta) = self.state_bags.apply_authoritative_if_changed(
+            BagTarget::Global,
+            "server_policy",
+            BagValue::Str(bag_json),
+            true,
+        ) {
+            self.broadcast_reliable(ReliableMsg::StateBagDelta(delta), None, now);
+        }
+        self.broadcast_reliable(
+            ReliableMsg::NetEvent {
+                target: EventTarget::Broadcast,
+                sender_id: PlayerId::SERVER,
+                name: EVENT_SERVER_POLICY.to_owned(),
+                payload: policy_json.into_bytes(),
+            },
+            None,
+            now,
+        );
+        changed
+    }
+
+    /// Compact policy summary fitting strictly within `MAX_BAG_STR_LEN` (256 B) for `GlobalState`.
+    fn sp_switches_bag_json(&self) -> String {
+        let sw = &self.sp_switches;
+        format!(
+            r#"{{"profile":"{}","disable_wanted":{},"disable_sp_economy":{},"server_controls_respawn":{},"server_controls_time_weather":{},"server_controls_population":{},"disable_sp_criminal_profile":{},"disable_sp_story_hud":{}}}"#,
+            self.config.profile,
+            sw.disable_wanted,
+            sw.disable_sp_economy,
+            sw.server_controls_respawn,
+            sw.server_controls_time_weather,
+            sw.server_controls_population,
+            sw.disable_sp_criminal_profile,
+            sw.disable_sp_story_hud,
+        )
+    }
+
+    fn sp_switches_json(&self, include_ok: bool) -> String {
+        let sw = &self.sp_switches;
+        let prefix = if include_ok { r#""ok":true,"# } else { "" };
+        format!(
+            r#"{{{prefix}"profile":"{}","disable_story_missions":{},"disable_cutscenes":{},"disable_intro_prologue":{},"disable_sp_autosave":{},"disable_character_switch":{},"disable_story_phone_sms":{},"disable_mission_markers_blips":{},"disable_sp_random_events":{},"disable_sp_criminal_profile":{},"disable_sp_story_hud":{},"disable_pause_on_menu_or_focus":{},"disable_slowmo_special_ability":{},"disable_wanted":{},"disable_sp_economy":{},"disable_sp_shops_garages":{},"disable_sp_stats":{},"server_controls_respawn":{},"disable_achievements":{},"block_platform_online":{},"server_controls_time_weather":{},"server_controls_population":{}}}"#,
+            self.config.profile,
+            sw.disable_story_missions,
+            sw.disable_cutscenes,
+            sw.disable_intro_prologue,
+            sw.disable_sp_autosave,
+            sw.disable_character_switch,
+            sw.disable_story_phone_sms,
+            sw.disable_mission_markers_blips,
+            sw.disable_sp_random_events,
+            sw.disable_sp_criminal_profile,
+            sw.disable_sp_story_hud,
+            sw.disable_pause_on_menu_or_focus,
+            sw.disable_slowmo_special_ability,
+            sw.disable_wanted,
+            sw.disable_sp_economy,
+            sw.disable_sp_shops_garages,
+            sw.disable_sp_stats,
+            sw.server_controls_respawn,
+            sw.disable_achievements,
+            sw.block_platform_online,
+            sw.server_controls_time_weather,
+            sw.server_controls_population,
+        )
+    }
+
+    pub fn resource_manager(&self) -> &ResourceManager {
+        &self.resource_mgr
+    }
+
+    pub fn resource_manager_mut(&mut self) -> &mut ResourceManager {
+        &mut self.resource_mgr
+    }
+
+    /// Builds MTU-safe chunked [`ResourceManifestPacket`]s for every running resource (or a single
+    /// resource when `filter_name` is `Some`), authenticating every client-downloadable file's
+    /// BLAKE3 hash inside the encrypted `LMP2` AEAD channel before HTTP serves any bytes.
+    fn build_resource_manifest_packets(
+        &self,
+        filter_name: Option<&str>,
+    ) -> Vec<ResourceManifestPacket> {
+        const FILES_PER_CHUNK: usize = 8;
+        let mut packets = Vec::new();
+        for (res_name, bundle) in self.resource_mgr.catalog().running() {
+            if let Some(target) = filter_name
+                && res_name != target
+            {
+                continue;
+            }
+            let mut files = Vec::new();
+            let mut root_hasher = blake3::Hasher::new();
+            root_hasher.update(res_name.as_bytes());
+            for f in bundle.client_files() {
+                let Some(blake3) = decode_ed25519_pubkey_hex(&f.blake3_hex) else {
+                    continue;
+                };
+                root_hasher.update(f.rel_path.as_bytes());
+                root_hasher.update(&blake3);
+                root_hasher.update(&f.size_bytes.to_le_bytes());
+                files.push(ResourceManifestFile {
+                    path: f.rel_path.clone(),
+                    blake3,
+                    size: f.size_bytes,
+                });
+            }
+            let blake3_root = *root_hasher.finalize().as_bytes();
+            if files.is_empty() {
+                packets.push(ResourceManifestPacket {
+                    revision: self.manifest_revision,
+                    total_chunks: 1,
+                    chunk_index: 0,
+                    resource: res_name.clone(),
+                    blake3_root,
+                    files: Vec::new(),
+                });
+                continue;
+            }
+            let total_chunks = files.len().div_ceil(FILES_PER_CHUNK) as u16;
+            for (idx, chunk) in files.chunks(FILES_PER_CHUNK).enumerate() {
+                packets.push(ResourceManifestPacket {
+                    revision: self.manifest_revision,
+                    total_chunks,
+                    chunk_index: idx as u16,
+                    resource: res_name.clone(),
+                    blake3_root,
+                    files: chunk.to_vec(),
+                });
+            }
+        }
+        packets
+    }
+
+    /// Starts a resource (with topological dependencies) and flushes script side-effects.
+    pub fn start_resource(&mut self, name: &str) -> Result<Vec<String>, String> {
+        let now = Instant::now();
+        self.sync_script_snapshot();
+        let started = self
+            .resource_mgr
+            .start(name)
+            .map_err(|e| e.to_string())?;
+        self.flush_script_outputs(now);
+        if !started.is_empty() {
+            self.manifest_revision = self.manifest_revision.wrapping_add(1).max(1);
+            for res in &started {
+                for pkt in self.build_resource_manifest_packets(Some(res)) {
+                    self.broadcast_reliable(ReliableMsg::ResourceManifest(pkt), None, now);
+                }
+            }
+        }
+        Ok(started)
+    }
+
+    /// Ensures a resource is running (idempotent).
+    pub fn ensure_resource(&mut self, name: &str) -> Result<Vec<String>, String> {
+        let now = Instant::now();
+        self.sync_script_snapshot();
+        let started = self
+            .resource_mgr
+            .ensure(name)
+            .map_err(|e| e.to_string())?;
+        self.flush_script_outputs(now);
+        if !started.is_empty() {
+            self.manifest_revision = self.manifest_revision.wrapping_add(1).max(1);
+            for res in &started {
+                for pkt in self.build_resource_manifest_packets(Some(res)) {
+                    self.broadcast_reliable(ReliableMsg::ResourceManifest(pkt), None, now);
+                }
+            }
+        }
+        Ok(started)
+    }
+
+    /// Stops a running resource and unloads its Lua 5.4 VM.
+    pub fn stop_resource(&mut self, name: &str) -> Result<bool, String> {
+        self.sync_script_snapshot();
+        let stopped = self
+            .resource_mgr
+            .stop(name)
+            .map_err(|e| e.to_string())?;
+        self.flush_script_outputs(Instant::now());
+        Ok(stopped)
+    }
+
+    /// Restarts (hot-reloads) a resource, broadcasting its LMP2-authenticated `ResourceManifest`
+    /// and BLAKE3 delta JSON to connected clients.
+    pub fn restart_resource(&mut self, name: &str) -> Result<cta_resources::ManifestDiff, String> {
+        let now = Instant::now();
+        self.sync_script_snapshot();
+        let diff = self
+            .resource_mgr
+            .restart(name)
+            .map_err(|e| e.to_string())?;
+        self.flush_script_outputs(now);
+        self.manifest_revision = self.manifest_revision.wrapping_add(1).max(1);
+        for pkt in self.build_resource_manifest_packets(Some(name)) {
+            self.broadcast_reliable(ReliableMsg::ResourceManifest(pkt), None, now);
+        }
+        let payload = diff.to_client_json().into_bytes();
+        self.broadcast_reliable(
+            ReliableMsg::NetEvent {
+                target: EventTarget::Broadcast,
+                sender_id: PlayerId::SERVER,
+                name: EVENT_RESOURCE_HOT_RELOAD.to_owned(),
+                payload,
+            },
+            None,
+            now,
+        );
+        Ok(diff)
+    }
+
+    fn sync_player_economy_bag(&mut self, player_id: PlayerId, cta_id: &str, now: Instant) {
+        if let Some(acc) = self.economy.get(cta_id) {
+            let delta = self.state_bags.apply_authoritative(
+                BagTarget::Player(player_id),
+                ECONOMY_BAG_KEY,
+                BagValue::Str(acc.to_state_bag_json()),
+                true,
+            );
+            self.broadcast_reliable(ReliableMsg::StateBagDelta(delta), None, now);
+        }
+    }
+
+    fn handle_admin_api_request(&mut self, req: AdminApiRequest) -> (u16, String) {
+        match req {
+            AdminApiRequest::Status => {
+                let s = self.stats();
+                let running = self.resource_mgr.catalog().running().len();
+                (
+                    200,
+                    format!(
+                        r#"{{"name":"{}","profile":"{}","players":{},"bots":{},"max_players":{},"tick_rate_hz":{},"server_tick":{},"uptime_secs":{},"active_bans":{},"running_resources":{},"whitelist_only":{},"whitelist_count":{}}}"#,
+                        escape_json_str(&s.name),
+                        s.server_profile,
+                        s.real_players,
+                        s.bots,
+                        s.max_players,
+                        s.tick_rate_hz,
+                        s.server_tick,
+                        s.uptime_secs,
+                        s.active_bans,
+                        running,
+                        self.config.whitelist_only,
+                        self.whitelist.len(),
+                    ),
+                )
+            }
+            AdminApiRequest::Players => {
+                let list = self.players_snapshot();
+                let mut out = String::from("[");
+                for (i, p) in list.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    let id_str = p.identity_id.as_deref().unwrap_or("");
+                    let rp_locked = !id_str.is_empty()
+                        && self.character_store.get(id_str).is_some_and(|r| r.locked);
+                    out.push_str(&format!(
+                        r#"{{"id":{},"nickname":"{}","identity_id":"{}","rtt_ms":{},"pos":[{:.2},{:.2},{:.2}],"ped_model":"0x{:016x}","rp_locked":{}}}"#,
+                        p.player_id.raw(),
+                        escape_json_str(&p.nickname),
+                        escape_json_str(id_str),
+                        p.rtt_ms,
+                        p.pos[0],
+                        p.pos[1],
+                        p.pos[2],
+                        p.ped_model,
+                        rp_locked,
+                    ));
+                }
+                out.push(']');
+                (200, out)
+            }
+            AdminApiRequest::Resources => {
+                let running_names: Vec<String> = self
+                    .resource_mgr
+                    .catalog()
+                    .running()
+                    .keys()
+                    .cloned()
+                    .collect();
+                let running: Vec<String> = running_names
+                    .iter()
+                    .map(|k| format!(r#""{}""#, escape_json_str(k)))
+                    .collect();
+                let discovered: Vec<String> = self
+                    .resource_mgr
+                    .catalog()
+                    .discovered()
+                    .keys()
+                    .map(|k| format!(r#""{}""#, escape_json_str(k)))
+                    .collect();
+                let metrics: Vec<String> = running_names
+                    .iter()
+                    .filter_map(|k| {
+                        let m = self.resource_mgr.metrics(k)?;
+                        Some(format!(
+                            r#"{{"name":"{}","last_tick_us":{},"tick_p99_us":{},"memory_bytes":{},"warnings":{}}}"#,
+                            escape_json_str(k),
+                            m.last_tick_us,
+                            m.tick_p99_us,
+                            m.memory_bytes,
+                            m.warnings,
+                        ))
+                    })
+                    .collect();
+                (
+                    200,
+                    format!(
+                        r#"{{"running":[{}],"discovered":[{}],"metrics":[{}]}}"#,
+                        running.join(","),
+                        discovered.join(","),
+                        metrics.join(","),
+                    ),
+                )
+            }
+            AdminApiRequest::Audit { limit } => (200, self.audit_log.tail_json(limit)),
+            AdminApiRequest::Bans => {
+                self.bans.prune_expired(BanList::now_unix_secs());
+                (200, self.bans.to_json_string())
+            }
+            AdminApiRequest::GetSwitches => (200, self.sp_switches_json(false)),
+            AdminApiRequest::SetSwitches { patch } => {
+                let changed = self.apply_sp_switches_patch(&patch);
+                self.audit_log.record(
+                    "admin_http",
+                    "switches",
+                    "server_policy",
+                    if changed.is_empty() {
+                        "no-op".to_owned()
+                    } else {
+                        changed.join(",")
+                    },
+                );
+                (200, self.sp_switches_json(true))
+            }
+            AdminApiRequest::GetWorldPolicy => (200, self.world_policy_json(false)),
+            AdminApiRequest::SetWorldPolicy { patch } => {
+                let summary = self.apply_world_policy_patch(&patch);
+                self.audit_log
+                    .record("admin_http", "world_policy", "world", summary);
+                (200, self.world_policy_json(true))
+            }
+            AdminApiRequest::GetWhitelist => (200, self.whitelist_json(false)),
+            AdminApiRequest::SetWhitelist { patch } => {
+                let summary = self.apply_whitelist_patch(&patch);
+                self.audit_log
+                    .record("admin_http", "whitelist", "access", summary);
+                (200, self.whitelist_json(true))
+            }
+            AdminApiRequest::Kick { player_id, reason } => {
+                if self.kick(player_id, &reason) {
+                    self.audit_log
+                        .record("admin_http", "kick", format!("#{player_id}"), &reason);
+                    (200, format!(r#"{{"ok":true,"kicked":{}}}"#, player_id.raw()))
+                } else {
+                    (404, r#"{"ok":false,"error":"player not found"}"#.to_owned())
+                }
+            }
+            AdminApiRequest::Ban { player_id, reason } => {
+                if self.ban_player(player_id, &reason, None) {
+                    self.audit_log
+                        .record("admin_http", "ban", format!("#{player_id}"), &reason);
+                    (200, format!(r#"{{"ok":true,"banned":{}}}"#, player_id.raw()))
+                } else {
+                    (404, r#"{"ok":false,"error":"player not found"}"#.to_owned())
+                }
+            }
+            AdminApiRequest::Unban { target } => {
+                if self.unban(&target) {
+                    self.audit_log
+                        .record("admin_http", "unban", &target, "removed=true");
+                    (
+                        200,
+                        format!(
+                            r#"{{"ok":true,"target":"{}","removed":true}}"#,
+                            escape_json_str(&target)
+                        ),
+                    )
+                } else {
+                    (404, r#"{"ok":false,"error":"ban not found"}"#.to_owned())
+                }
+            }
+            AdminApiRequest::Console { command } => match ServerCommand::parse(&command) {
+                Ok(None) => (
+                    400,
+                    r#"{"ok":false,"error":"empty console command"}"#.to_owned(),
+                ),
+                Ok(Some(ServerCommand::Quit)) => {
+                    self.audit_log
+                        .record("admin_http", "console_blocked", &command, "quit forbidden");
+                    (
+                        403,
+                        r#"{"ok":false,"error":"quit/stop-server is disabled via HTTP console"}"#
+                            .to_owned(),
+                    )
+                }
+                Ok(Some(parsed)) => {
+                    let (output, _) = self.execute_command(parsed);
+                    let lines: Vec<String> = output
+                        .lines()
+                        .map(|l| format!(r#""{}""#, escape_json_str(l)))
+                        .collect();
+                    self.audit_log.record(
+                        "admin_http",
+                        "console",
+                        &command,
+                        format!("lines={}", lines.len()),
+                    );
+                    (
+                        200,
+                        format!(
+                            r#"{{"ok":true,"command":"{}","output":"{}","lines":[{}]}}"#,
+                            escape_json_str(&command),
+                            escape_json_str(&output),
+                            lines.join(",")
+                        ),
+                    )
+                }
+                Err(err) => (
+                    400,
+                    format!(r#"{{"ok":false,"error":"{}"}}"#, escape_json_str(&err)),
+                ),
+            },
+            AdminApiRequest::Announce { message } => {
+                self.broadcast_server_chat(&message);
+                self.audit_log
+                    .record("admin_http", "announce", "all", &message);
+                (
+                    200,
+                    format!(
+                        r#"{{"ok":true,"message":"{}"}}"#,
+                        escape_json_str(&message)
+                    ),
+                )
+            }
+            AdminApiRequest::StartResource { resource } => match self.start_resource(&resource) {
+                Ok(started) => {
+                    self.audit_log.record(
+                        "admin_http",
+                        "start_resource",
+                        &resource,
+                        format!("started={}", started.len()),
+                    );
+                    let started_json: Vec<String> = started
+                        .iter()
+                        .map(|s| format!(r#""{}""#, escape_json_str(s)))
+                        .collect();
+                    (
+                        200,
+                        format!(
+                            r#"{{"ok":true,"resource":"{}","started":[{}]}}"#,
+                            escape_json_str(&resource),
+                            started_json.join(",")
+                        ),
+                    )
+                }
+                Err(err) => (
+                    400,
+                    format!(r#"{{"ok":false,"error":"{}"}}"#, escape_json_str(&err)),
+                ),
+            },
+            AdminApiRequest::StopResource { resource } => match self.stop_resource(&resource) {
+                Ok(stopped) => {
+                    self.audit_log.record(
+                        "admin_http",
+                        "stop_resource",
+                        &resource,
+                        format!("stopped={stopped}"),
+                    );
+                    (
+                        200,
+                        format!(
+                            r#"{{"ok":true,"resource":"{}","stopped":{}}}"#,
+                            escape_json_str(&resource),
+                            stopped
+                        ),
+                    )
+                }
+                Err(err) => (
+                    400,
+                    format!(r#"{{"ok":false,"error":"{}"}}"#, escape_json_str(&err)),
+                ),
+            },
+            AdminApiRequest::RestartResource { resource } => match self.restart_resource(&resource)
+            {
+                Ok(diff) => {
+                    self.audit_log.record(
+                        "admin_http",
+                        "restart_resource",
+                        &resource,
+                        format!("modified={}", diff.modified.len()),
+                    );
+                    (
+                        200,
+                        format!(
+                            r#"{{"ok":true,"resource":"{}","modified":{}}}"#,
+                            escape_json_str(&resource),
+                            diff.modified.len()
+                        ),
+                    )
+                }
+                Err(err) => (
+                    400,
+                    format!(r#"{{"ok":false,"error":"{}"}}"#, escape_json_str(&err)),
+                ),
+            },
+        }
+    }
+
+    fn sync_script_snapshot(&self) {
+        let players: BTreeMap<PlayerId, [f32; 3]> = self
+            .clients
+            .values()
+            .map(|c| (c.player_id, c.latest_state.pos))
+            .collect();
+        let routing_buckets: BTreeMap<PlayerId, u32> = self
+            .clients
+            .values()
+            .map(|c| (c.player_id, c.routing_bucket))
+            .collect();
+        let identities: BTreeMap<PlayerId, String> = self
+            .clients
+            .values()
+            .map(|c| (c.player_id, c.identity_id.as_str().to_owned()))
+            .collect();
+        let shop_zones = self.character_store.shop_zones().to_vec();
+        self.resource_mgr.sync_player_identities(identities);
+        self.resource_mgr
+            .sync_snapshot(players, routing_buckets, &self.state_bags, shop_zones);
+    }
+
+    fn flush_script_outputs(&mut self, now: Instant) {
+        let flush = self.resource_mgr.drain_flush();
+        for (res, msg) in flush.logs {
+            tracing::info!(resource = %res, "[Lua] {msg}");
+        }
+        for op in flush.routing_bucket_ops {
+            match op {
+                RoutingBucketOp::Player(pid, bucket) => {
+                    let _ = self.set_player_routing_bucket(pid, bucket);
+                }
+                RoutingBucketOp::Entity(nid, bucket) => {
+                    let _ = self.set_entity_routing_bucket(nid, bucket);
+                }
+            }
+        }
+        if !flush.deferral_actions.is_empty() {
+            self.process_deferral_actions(flush.deferral_actions, now);
+        }
+        for (pid, acc) in self.economy_bridge.drain_dirty() {
+            let cta = acc.cta_id.clone();
+            self.economy.upsert_account_in_memory(acc);
+            if self.db.is_none() {
+                let _ = self.economy.save();
+            }
+            self.sync_player_economy_bag(pid, &cta, now);
+        }
+        for (target, key, val, replicated) in flush.dirty_state_bags {
+            if let Some(delta) =
+                self.state_bags
+                    .apply_authoritative_if_changed(target, key, val, replicated)
+                && delta.replicated
+            {
+                self.pending_state_bag_deltas
+                    .insert((delta.target, delta.key.clone()), delta);
+            }
+        }
+        for (convar_key, convar_val) in flush.replicated_convars {
+            if let Some(delta) = self.state_bags.apply_authoritative_if_changed(
+                BagTarget::Global,
+                format!("convar:{convar_key}"),
+                BagValue::Str(convar_val),
+                true,
+            ) {
+                self.pending_state_bag_deltas
+                    .insert((delta.target, delta.key.clone()), delta);
+            }
+        }
+        self.flush_pending_state_bags(now);
+        for ev in flush.outbound_events {
+            if let OutboundEvent::Client {
+                name, target, args, ..
+            } = ev
+            {
+                let Ok(payload) = encode_script_args(&args) else {
+                    continue;
+                };
+                match target {
+                    EventTarget::Broadcast => {
+                        self.broadcast_reliable(
+                            ReliableMsg::NetEvent {
+                                target: EventTarget::Broadcast,
+                                sender_id: PlayerId::SERVER,
+                                name,
+                                payload,
+                            },
+                            None,
+                            now,
+                        );
+                    }
+                    EventTarget::Player(dest_id) => {
+                        let pkt = self.clients.get_mut(&dest_id).map(|c| {
+                            c.reliable.queue_reliable(
+                                ReliableMsg::NetEvent {
+                                    target: EventTarget::Player(dest_id),
+                                    sender_id: PlayerId::SERVER,
+                                    name,
+                                    payload,
+                                },
+                                now,
+                            )
+                        });
+                        if let Some(pkt) = pkt {
+                            self.send_to_client_id(dest_id, &pkt);
+                        }
+                    }
+                    EventTarget::Server => {}
+                }
+            }
+        }
+    }
+
+    pub fn quit_requested(&self) -> bool {
+        self.quit_requested
+    }
+
+    /// Sets a replicated global State Bag value and broadcasts it to all connected clients.
+    pub fn set_global_state_bag(
+        &mut self,
+        key: impl Into<String>,
+        value: BagValue,
+    ) -> StateBagDelta {
+        let delta = self
+            .state_bags
+            .apply_authoritative(BagTarget::Global, key, value, true);
+        self.broadcast_reliable(
+            ReliableMsg::StateBagDelta(delta.clone()),
+            None,
+            Instant::now(),
+        );
+        delta
+    }
+
+    /// Builds an Ed25519-signed masterlist heartbeat reflecting current server state.
+    pub fn build_signed_heartbeat(&self) -> SignedHeartbeat {
+        let endpoint = self
+            .config
+            .public_endpoint
+            .clone()
+            .unwrap_or_else(|| self.local_addr.to_string());
+        SignedHeartbeat::sign_with_whitelist(
+            &self.server_identity,
+            self.config.name.clone(),
+            endpoint,
+            self.config.profile,
+            self.total_player_count().min(usize::from(u16::MAX)) as u16,
+            self.config.max_players,
+            self.config.tags.clone(),
+            self.config.whitelist_only,
+            BanList::now_unix_secs(),
+        )
+    }
+
+    /// Returns whether this server enforces whitelist-only access.
+    pub fn is_whitelist_only(&self) -> bool {
+        self.config.whitelist_only
+    }
+
+    /// Returns whether `cta_id` is present on this server's whitelist.
+    pub fn is_whitelisted(&self, cta_id: &str) -> bool {
+        let norm = cta_id.trim().to_ascii_lowercase();
+        !norm.is_empty() && self.whitelist.contains(&norm)
+    }
+
+    /// Returns a sorted snapshot of all whitelisted `cta:` IDs.
+    pub fn whitelist_ids(&self) -> Vec<String> {
+        self.whitelist.iter().cloned().collect()
+    }
+
+    /// Enables or disables whitelist-only access at runtime.
+    pub fn set_whitelist_only(&mut self, enabled: bool) {
+        self.config.whitelist_only = enabled;
+    }
+
+    /// Adds a `cta:` identity ID to the whitelist and persists it to SQLite WAL if configured.
+    /// Returns `true` if the ID was newly added.
+    pub fn whitelist_add(&mut self, cta_id: &str) -> bool {
+        let norm = cta_id.trim().to_ascii_lowercase();
+        if norm.is_empty() || norm.len() > 128 || norm.chars().any(|c| c.is_control()) {
+            return false;
+        }
+        let inserted = self.whitelist.insert(norm);
+        if inserted {
+            self.persist_whitelist();
+        }
+        inserted
+    }
+
+    /// Removes a `cta:` identity ID from the whitelist and persists the change to SQLite WAL.
+    /// Returns `true` if the ID was present and removed.
+    pub fn whitelist_remove(&mut self, cta_id: &str) -> bool {
+        let norm = cta_id.trim().to_ascii_lowercase();
+        let removed = self.whitelist.remove(&norm);
+        if removed {
+            self.persist_whitelist();
+        }
+        removed
+    }
+
+    fn persist_whitelist(&self) {
+        if let Some(db) = &self.db {
+            db.enqueue_replace_whitelist(self.whitelist.iter().cloned().collect());
+        }
+    }
+
+    fn whitelist_json(&self, include_ok: bool) -> String {
+        let ids_json: Vec<String> = self
+            .whitelist
+            .iter()
+            .map(|id| format!(r#""{}""#, escape_json_str(id)))
+            .collect();
+        let prefix = if include_ok { r#""ok":true,"# } else { "" };
+        format!(
+            r#"{{{prefix}"whitelist_only":{},"count":{},"ids":[{}]}}"#,
+            self.config.whitelist_only,
+            self.whitelist.len(),
+            ids_json.join(",")
+        )
+    }
+
+    fn apply_whitelist_patch(&mut self, patch: &WhitelistPatch) -> String {
+        let mut actions = Vec::new();
+        if let Some(enabled) = patch.whitelist_only {
+            self.set_whitelist_only(enabled);
+            actions.push(format!("whitelist_only={enabled}"));
+        }
+        if let Some(id) = &patch.add {
+            let added = self.whitelist_add(id);
+            actions.push(format!("add={}({added})", id.trim()));
+        }
+        if let Some(id) = &patch.remove {
+            let removed = self.whitelist_remove(id);
+            actions.push(format!("remove={}({removed})", id.trim()));
+        }
+        if actions.is_empty() {
+            "no-op".to_owned()
+        } else {
+            actions.join(",")
+        }
+    }
+
+    pub fn tick_interval(&self) -> Duration {
+        self.tick_interval
+    }
+
+    pub fn client_count(&self) -> usize {
+        self.clients.len()
+    }
+
+    pub fn bot_count(&self) -> usize {
+        self.bots.len()
+    }
+
+    pub fn total_player_count(&self) -> usize {
+        self.clients.len() + self.bots.len()
+    }
+
+    pub fn vehicle_count(&self) -> usize {
+        self.vehicles.len()
+    }
+
+    pub fn stats(&self) -> ServerStats {
+        ServerStats {
+            name: self.config.name.clone(),
+            bind_addr: self.local_addr.to_string(),
+            server_profile: self.config.profile,
+            uptime_secs: self.started_at.elapsed().as_secs(),
+            real_players: self.clients.len(),
+            bots: self.bots.len(),
+            max_players: self.config.max_players,
+            tick_rate_hz: self.config.tick_rate_hz,
+            server_tick: self.server_tick,
+            active_vehicles: self.vehicles.len(),
+            rx_packets: self.rx_packets,
+            tx_packets: self.tx_packets,
+            active_bans: self.bans.entries().len(),
+        }
+    }
+
+    pub fn players_snapshot(&self) -> Vec<PlayerListEntry> {
+        let mut out = Vec::with_capacity(self.total_player_count());
+        for client in self.clients.values() {
+            out.push(PlayerListEntry {
+                player_id: client.player_id,
+                nickname: client.nickname.clone(),
+                identity_id: Some(client.identity_id.as_str().to_owned()),
+                addr: Some(client.addr),
+                bot_mode: None,
+                rtt_ms: client.rtt_ms,
+                pos: client.latest_state.pos,
+                ped_model: client.ped_model,
+                veh_net_id: client.latest_state.veh_net_id,
+            });
+        }
+        for bot in self.bots.values() {
+            out.push(PlayerListEntry {
+                player_id: bot.player_id,
+                nickname: bot.nickname.clone(),
+                identity_id: None,
+                addr: None,
+                bot_mode: Some(bot.mode),
+                rtt_ms: 0,
+                pos: bot.latest_state.pos,
+                ped_model: bot.ped_model,
+                veh_net_id: bot.latest_state.veh_net_id,
+            });
+        }
+        out
+    }
+
+    /// Spawns a single simulated remote player ("ghost bot") and broadcasts `PlayerJoin`.
+    /// When `ped_model == 0`, selects a varied live-verified NPC hash from `NPC_MODELS`.
+    pub fn add_bot(&mut self, mode: BotMode, ped_model: u64) -> Option<PlayerId> {
+        let now = Instant::now();
+        let id = self.spawn_bot_inner(mode, ped_model, now)?;
+        self.update_bots(now);
+        Some(id)
+    }
+
+    /// Spawns up to `count` simulated bots (clamped by remaining `max_players` capacity).
+    pub fn add_bots(&mut self, mode: BotMode, count: u16, ped_model: u64) -> usize {
+        let now = Instant::now();
+        let mut spawned = 0usize;
+        for _ in 0..count {
+            if self.spawn_bot_inner(mode, ped_model, now).is_some() {
+                spawned += 1;
+            } else {
+                break;
+            }
+        }
+        if spawned > 0 {
+            self.update_bots(now);
+        }
+        spawned
+    }
+
+    fn spawn_bot_inner(&mut self, mode: BotMode, ped_model: u64, now: Instant) -> Option<PlayerId> {
+        if self.total_player_count() >= usize::from(self.config.max_players) {
+            return None;
+        }
+        let id = self.alloc_player_id()?;
+        let num = self.next_bot_num;
+        self.next_bot_num = self.next_bot_num.wrapping_add(1).max(1);
+        let nickname = format!("Bot-{num}");
+        let resolved_model = if ped_model != 0 {
+            ped_model
+        } else {
+            npc_model_for_index(num.saturating_sub(1) as usize)
+        };
+        let initial_origin = self
+            .clients
+            .values()
+            .find(|c| c.has_state)
+            .map(|c| c.latest_state.pos);
+        let roam = CrowdRoamState::new(num, initial_origin, now);
+        let state = PlayerState {
+            player_id: id,
+            pos: roam.pos,
+            heading: roam.heading,
+            ped_model: resolved_model,
+            ..PlayerState::default()
+        };
+
+        let peer = PeerInfo {
+            player_id: id,
+            nickname: nickname.clone(),
+            ped_model: resolved_model,
+        };
+        self.bots.insert(
+            id,
+            BotSlot {
+                player_id: id,
+                nickname: nickname.clone(),
+                mode,
+                ped_model: resolved_model,
+                seq: 0,
+                latest_state: state,
+                last_broadcast_state: None,
+                last_changed_tick: self.server_tick.max(1),
+                roam,
+                routing_bucket: DEFAULT_ROUTING_BUCKET,
+            },
+        );
+
+        self.broadcast_reliable(ReliableMsg::PlayerJoin { player: peer }, None, now);
+        tracing::info!(
+            %id,
+            %nickname,
+            %mode,
+            ped_model = format_args!("0x{resolved_model:016x}"),
+            "bot spawned"
+        );
+        Some(id)
+    }
+
+    /// Removes all simulated bots and broadcasts `PlayerLeave` for each.
+    pub fn clear_bots(&mut self) -> usize {
+        if self.bots.is_empty() {
+            return 0;
+        }
+        let ids: Vec<PlayerId> = self.bots.keys().copied().collect();
+        self.bots.clear();
+        let now = Instant::now();
+        for id in &ids {
+            self.release_owner_vehicle(*id);
+            self.broadcast_reliable(
+                ReliableMsg::PlayerLeave {
+                    player_id: *id,
+                    reason: "bot cleared".to_owned(),
+                },
+                None,
+                now,
+            );
+        }
+        tracing::info!(cleared = ids.len(), "cleared all simulated bots");
+        ids.len()
+    }
+
+    /// Kicks a real client or removes a bot by `PlayerId`.
+    /// Real clients always delegate full teardown through [`Self::remove_client`] so zero subsystems leak.
+    pub fn kick(&mut self, id: PlayerId, reason: &str) -> bool {
+        let now = Instant::now();
+        if self.bots.remove(&id).is_some() {
+            self.release_owner_vehicle(id);
+            self.lag_comp.remove_player(id);
+            self.broadcast_reliable(
+                ReliableMsg::PlayerLeave {
+                    player_id: id,
+                    reason: reason.to_owned(),
+                },
+                None,
+                now,
+            );
+            tracing::info!(%id, reason, "removed bot via kick");
+            return true;
+        }
+        if self.clients.contains_key(&id) {
+            if let Some(pkt) = self.clients.get_mut(&id).map(|c| {
+                c.reliable.queue_reliable(
+                    ReliableMsg::Disconnect {
+                        reason: reason.to_owned(),
+                    },
+                    now,
+                )
+            }) {
+                self.send_to_client_id(id, &pkt);
+            }
+            self.remove_client(id, reason, now);
+            return true;
+        }
+        false
+    }
+
+    /// Bans a connected player by Ed25519 identity + IP, persists `bans.json`, and kicks them.
+    pub fn ban_player(&mut self, id: PlayerId, reason: &str, duration: Option<Duration>) -> bool {
+        let Some((identity_id, ip)) = self
+            .clients
+            .get(&id)
+            .map(|c| (c.identity_id.as_str().to_owned(), c.addr.ip()))
+        else {
+            return false;
+        };
+        let now_unix = BanList::now_unix_secs();
+        let expires_unix_secs = duration.map(|d| now_unix.saturating_add(d.as_secs()));
+        self.bans.add_ban(BanEntry {
+            identity_id: Some(identity_id.clone()),
+            ip: Some(ip),
+            reason: reason.to_owned(),
+            created_unix_secs: now_unix,
+            expires_unix_secs,
+        });
+        self.persist_bans();
+        let kick_reason = format!("banned: {reason}");
+        tracing::warn!(
+            security_event = "player_banned",
+            %id,
+            identity = %identity_id,
+            %ip,
+            reason,
+            ?duration,
+            "banned player"
+        );
+        self.kick(id, &kick_reason)
+    }
+
+    /// Unbans by `cta:...` Ed25519 ID or IP string, persisting `bans.json`.
+    pub fn unban(&mut self, target: &str) -> bool {
+        let removed = if let Ok(ip) = target.parse::<IpAddr>() {
+            self.bans.unban_ip(ip)
+        } else {
+            self.bans.unban_identity(target)
+        };
+        if removed {
+            self.persist_bans();
+            tracing::info!(security_event = "player_unbanned", target, "removed ban");
+        }
+        removed
+    }
+
+    /// Broadcasts a server-originated chat message (`say <msg>`) to all connected clients.
+    pub fn broadcast_server_chat(&mut self, message: &str) {
+        let now = Instant::now();
+        self.broadcast_reliable(
+            ReliableMsg::Chat {
+                sender_id: PlayerId::SERVER,
+                sender_name: "Server".to_owned(),
+                message: message.to_owned(),
+            },
+            None,
+            now,
+        );
+        tracing::info!(message, "[Server Chat]");
+    }
+
+    /// Executes an interactive console command and returns formatted output + `should_quit`.
+    pub fn execute_command(&mut self, cmd: ServerCommand) -> (String, bool) {
+        match cmd {
+            ServerCommand::Status => {
+                let s = self.stats();
+                let out = format!(
+                    "Server '{}' on {} [profile={}] | uptime {}s | players {}/{} ({} real, {} bots) | tick {} Hz (#{}) | vehicles {} | bans {} | rx {} / tx {} pkts",
+                    s.name,
+                    s.bind_addr,
+                    s.server_profile,
+                    s.uptime_secs,
+                    s.real_players + s.bots,
+                    s.max_players,
+                    s.real_players,
+                    s.bots,
+                    s.tick_rate_hz,
+                    s.server_tick,
+                    s.active_vehicles,
+                    s.active_bans,
+                    s.rx_packets,
+                    s.tx_packets,
+                );
+                (out, false)
+            }
+            ServerCommand::Players => {
+                let list = self.players_snapshot();
+                if list.is_empty() {
+                    return ("No players connected.".to_owned(), false);
+                }
+                let mut lines = Vec::with_capacity(list.len() + 1);
+                lines.push(format!(
+                    "Connected ({}/{}):",
+                    list.len(),
+                    self.config.max_players
+                ));
+                for p in list {
+                    let kind = match p.bot_mode {
+                        Some(mode) => format!("[BOT:{mode}]"),
+                        None => format!(
+                            "{} {} ({} ms)",
+                            p.identity_id.as_deref().unwrap_or("?"),
+                            p.addr.map_or_else(|| "?".to_owned(), |a| a.to_string()),
+                            p.rtt_ms
+                        ),
+                    };
+                    lines.push(format!(
+                        "  #{} {} | {} | pos=({:.1}, {:.1}, {:.1}) | model=0x{:016x} | veh={}",
+                        p.player_id,
+                        p.nickname,
+                        kind,
+                        p.pos[0],
+                        p.pos[1],
+                        p.pos[2],
+                        p.ped_model,
+                        p.veh_net_id,
+                    ));
+                }
+                (lines.join("\n"), false)
+            }
+            ServerCommand::Say(msg) => {
+                self.broadcast_server_chat(&msg);
+                (format!("[Server]: {msg}"), false)
+            }
+            ServerCommand::Kick(id) => {
+                if self.kick(id, "kicked by server console") {
+                    (format!("Kicked player #{id}."), false)
+                } else {
+                    (format!("No player or bot with id #{id}."), false)
+                }
+            }
+            ServerCommand::Ban { player_id, reason } => {
+                if self.ban_player(player_id, &reason, None) {
+                    (format!("Banned player #{player_id}: {reason}"), false)
+                } else {
+                    (format!("No real player with id #{player_id}."), false)
+                }
+            }
+            ServerCommand::Unban(target) => {
+                if self.unban(&target) {
+                    (format!("Unbanned '{target}'."), false)
+                } else {
+                    (format!("No ban entry matching '{target}'."), false)
+                }
+            }
+            ServerCommand::Bans => {
+                let now_unix = BanList::now_unix_secs();
+                let active: Vec<&BanEntry> = self
+                    .bans
+                    .entries()
+                    .iter()
+                    .filter(|e| !e.is_expired(now_unix))
+                    .collect();
+                if active.is_empty() {
+                    return ("No active bans.".to_owned(), false);
+                }
+                let mut lines = Vec::with_capacity(active.len() + 1);
+                lines.push(format!("Active bans ({}):", active.len()));
+                for b in active {
+                    let exp = match b.expires_unix_secs {
+                        Some(ts) => format!("expires in {}s", ts.saturating_sub(now_unix)),
+                        None => "permanent".to_owned(),
+                    };
+                    lines.push(format!(
+                        "  id={} | ip={} | {} | {}",
+                        b.identity_id.as_deref().unwrap_or("-"),
+                        b.ip.map_or_else(|| "-".to_owned(), |i| i.to_string()),
+                        exp,
+                        b.reason
+                    ));
+                }
+                (lines.join("\n"), false)
+            }
+            ServerCommand::BotAdd { mode, ped_model } => match self.add_bot(mode, ped_model) {
+                Some(id) => (
+                    format!(
+                        "Spawned bot #{id} (mode={mode}, total={}/{}).",
+                        self.total_player_count(),
+                        self.config.max_players
+                    ),
+                    false,
+                ),
+                None => (
+                    format!(
+                        "Cannot spawn bot: server full ({}/{}).",
+                        self.total_player_count(),
+                        self.config.max_players
+                    ),
+                    false,
+                ),
+            },
+            ServerCommand::BotStress { count, mode } => {
+                let spawned = self.add_bots(mode, count, 0);
+                (
+                    format!(
+                        "Spawned {spawned}/{count} {mode} bot(s) (total={}/{}).",
+                        self.total_player_count(),
+                        self.config.max_players
+                    ),
+                    false,
+                )
+            }
+            ServerCommand::BotClear => {
+                let cleared = self.clear_bots();
+                (format!("Cleared {cleared} bot(s)."), false)
+            }
+            ServerCommand::Start(name) => match self.start_resource(&name) {
+                Ok(started) if started.is_empty() => {
+                    (format!("Resource '{name}' is already running."), false)
+                }
+                Ok(started) => (format!("Started resource(s): {}", started.join(", ")), false),
+                Err(err) => (format!("Failed to start '{name}': {err}"), false),
+            },
+            ServerCommand::Stop(name) => match self.stop_resource(&name) {
+                Ok(true) => (format!("Stopped resource '{name}'."), false),
+                Ok(false) => (format!("Resource '{name}' is not running."), false),
+                Err(err) => (format!("Failed to stop '{name}': {err}"), false),
+            },
+            ServerCommand::Restart(name) => match self.restart_resource(&name) {
+                Ok(diff) => (
+                    format!(
+                        "Restarted '{name}' (added={}, modified={}, removed={}).",
+                        diff.added.len(),
+                        diff.modified.len(),
+                        diff.removed.len()
+                    ),
+                    false,
+                ),
+                Err(err) => (format!("Failed to restart '{name}': {err}"), false),
+            },
+            ServerCommand::Ensure(name) => match self.ensure_resource(&name) {
+                Ok(started) if started.is_empty() => {
+                    (format!("Resource '{name}' already running."), false)
+                }
+                Ok(started) => (format!("Ensured resource(s): {}", started.join(", ")), false),
+                Err(err) => (format!("Failed to ensure '{name}': {err}"), false),
+            },
+            ServerCommand::Refresh => {
+                let (count, errs) = self.resource_mgr.refresh();
+                let mut msg = format!("Refreshed resources: {count} valid manifest(s) discovered.");
+                if !errs.is_empty() {
+                    msg.push_str(&format!(" ({} invalid skipped)", errs.len()));
+                }
+                (msg, false)
+            }
+            ServerCommand::Resources => {
+                let running: Vec<String> = self
+                    .resource_mgr
+                    .catalog()
+                    .running()
+                    .keys()
+                    .cloned()
+                    .collect();
+                let discovered = self.resource_mgr.catalog().discovered().len();
+                if running.is_empty() {
+                    (
+                        format!("Running resources (0 / {discovered} discovered): none"),
+                        false,
+                    )
+                } else {
+                    (
+                        format!(
+                            "Running resources ({} / {discovered} discovered): {}",
+                            running.len(),
+                            running.join(", ")
+                        ),
+                        false,
+                    )
+                }
+            }
+            ServerCommand::Mute(id) => {
+                self.voice_router.set_muted(id, true);
+                self.audit_log
+                    .record("console", "mute", format!("#{id}"), "voice muted");
+                (format!("Muted voice for player #{id}."), false)
+            }
+            ServerCommand::Unmute(id) => {
+                self.voice_router.set_muted(id, false);
+                self.audit_log
+                    .record("console", "unmute", format!("#{id}"), "voice unmuted");
+                (format!("Unmuted voice for player #{id}."), false)
+            }
+            ServerCommand::Tp { player_id, pos } => {
+                let now = Instant::now();
+                let Some(client) = self.clients.get_mut(&player_id) else {
+                    return (format!("No real player with id #{player_id}."), false);
+                };
+                client.guard.grant_teleport_grace(now + Duration::from_secs(5));
+                client.guard.reset_accepted_pos(pos, now);
+                client.latest_state.pos = pos;
+                client.has_state = true;
+                let heading = client.latest_state.heading;
+                let force_tp_pkt = client.reliable.queue_reliable_on_lane(
+                    ReliableLane::Events,
+                    ReliableMsg::ForceTeleport(ForceTeleport {
+                        pos,
+                        heading,
+                        reason: "admin tp".to_owned(),
+                    }),
+                    now,
+                );
+                let payload = format!(r#"{{"x":{:.3},"y":{:.3},"z":{:.3}}}"#, pos[0], pos[1], pos[2])
+                    .into_bytes();
+                let evt_pkt = client.reliable.queue_reliable_on_lane(
+                    ReliableLane::Events,
+                    ReliableMsg::NetEvent {
+                        target: EventTarget::Player(player_id),
+                        sender_id: PlayerId::SERVER,
+                        name: "admin:tp".to_owned(),
+                        payload,
+                    },
+                    now,
+                );
+                self.send_to_client_id(player_id, &force_tp_pkt);
+                self.send_to_client_id(player_id, &evt_pkt);
+                let now_ms = self.elapsed_ms_u32(now);
+                self.lag_comp.record_sample(player_id, now_ms, pos);
+                let detail = format!("({:.1}, {:.1}, {:.1})", pos[0], pos[1], pos[2]);
+                self.audit_log
+                    .record("console", "tp", format!("#{player_id}"), &detail);
+                (format!("Teleported player #{player_id} to {detail}."), false)
+            }
+            ServerCommand::Bring {
+                player_id,
+                target_id,
+            } => {
+                let dest_pos = target_id
+                    .and_then(|tid| self.clients.get(&tid).map(|c| c.latest_state.pos))
+                    .or_else(|| {
+                        self.clients
+                            .values()
+                            .find(|c| c.player_id != player_id)
+                            .map(|c| c.latest_state.pos)
+                    })
+                    .unwrap_or([0.0, 0.0, 10.0]);
+                let (out, quit) = self.execute_command(ServerCommand::Tp {
+                    player_id,
+                    pos: dest_pos,
+                });
+                self.audit_log.record(
+                    "console",
+                    "bring",
+                    format!("#{player_id}"),
+                    format!("to {:?}", target_id),
+                );
+                (out, quit)
+            }
+            ServerCommand::Freeze { player_id, frozen } => {
+                if !self.clients.contains_key(&player_id) {
+                    return (format!("No real player with id #{player_id}."), false);
+                }
+                let now = Instant::now();
+                let delta = self.state_bags.apply_authoritative(
+                    BagTarget::Player(player_id),
+                    "admin:frozen",
+                    BagValue::Bool(frozen),
+                    true,
+                );
+                self.broadcast_reliable(ReliableMsg::StateBagDelta(delta), None, now);
+                self.audit_log.record(
+                    "console",
+                    "freeze",
+                    format!("#{player_id}"),
+                    if frozen { "on" } else { "off" },
+                );
+                (
+                    format!(
+                        "Player #{player_id} freeze set to {}.",
+                        if frozen { "ON" } else { "OFF" }
+                    ),
+                    false,
+                )
+            }
+            ServerCommand::Spectate {
+                admin_id,
+                target_id,
+            } => {
+                if !self.clients.contains_key(&admin_id) {
+                    return (format!("No real player with id #{admin_id}."), false);
+                }
+                if let Some(tid) = target_id
+                    && !self.clients.contains_key(&tid)
+                    && !self.bots.contains_key(&tid)
+                {
+                    return (format!("No spectate target #{tid}."), false);
+                }
+                let now = Instant::now();
+                let val = match target_id {
+                    Some(tid) => BagValue::Int(i64::from(tid.raw())),
+                    None => BagValue::Null,
+                };
+                let delta = self.state_bags.apply_authoritative(
+                    BagTarget::Player(admin_id),
+                    "admin:spectate",
+                    val,
+                    true,
+                );
+                self.broadcast_reliable(ReliableMsg::StateBagDelta(delta), None, now);
+                let detail = target_id.map_or_else(|| "off".to_owned(), |t| format!("#{t}"));
+                self.audit_log
+                    .record("console", "spectate", format!("#{admin_id}"), &detail);
+                (format!("Spectate for #{admin_id} -> {detail}."), false)
+            }
+            ServerCommand::GiveCash { player_id, amount } => {
+                let Some(cta_id) = self
+                    .clients
+                    .get(&player_id)
+                    .map(|c| c.identity_id.as_str().to_owned())
+                else {
+                    return (format!("No real player with id #{player_id}."), false);
+                };
+                match self.economy.give_cash(&cta_id, amount) {
+                    Ok(new_cash) => {
+                        self.persist_economy(&cta_id);
+                        self.sync_player_economy_bag(player_id, &cta_id, Instant::now());
+                        self.audit_log.record(
+                            "console",
+                            "givecash",
+                            format!("#{player_id}"),
+                            format!("delta={amount} balance={new_cash}"),
+                        );
+                        (
+                            format!("Adjusted cash for #{player_id} by {amount} (balance={new_cash})."),
+                            false,
+                        )
+                    }
+                    Err(err) => (format!("givecash failed: {err}"), false),
+                }
+            }
+            ServerCommand::GiveWeapon {
+                player_id,
+                weapon_hash,
+            } => {
+                let Some(cta_id) = self
+                    .clients
+                    .get(&player_id)
+                    .map(|c| c.identity_id.as_str().to_owned())
+                else {
+                    return (format!("No real player with id #{player_id}."), false);
+                };
+                self.economy.grant_weapon(&cta_id, weapon_hash);
+                self.persist_economy(&cta_id);
+                let now = Instant::now();
+                self.sync_player_economy_bag(player_id, &cta_id, now);
+                let pkt = self.clients.get_mut(&player_id).map(|c| {
+                    c.reliable.queue_reliable(
+                        ReliableMsg::NetEvent {
+                            target: EventTarget::Player(player_id),
+                            sender_id: PlayerId::SERVER,
+                            name: "admin:giveweapon".to_owned(),
+                            payload: format!(r#"{{"weapon_hash":{weapon_hash}}}"#).into_bytes(),
+                        },
+                        now,
+                    )
+                });
+                if let Some(pkt) = pkt {
+                    self.send_to_client_id(player_id, &pkt);
+                }
+                self.audit_log.record(
+                    "console",
+                    "giveweapon",
+                    format!("#{player_id}"),
+                    format!("0x{weapon_hash:08x}"),
+                );
+                (
+                    format!("Granted weapon 0x{weapon_hash:08x} to player #{player_id}."),
+                    false,
+                )
+            }
+            ServerCommand::Bucket { player_id, bucket } => {
+                if self.set_player_routing_bucket(player_id, bucket) {
+                    self.audit_log.record(
+                        "console",
+                        "bucket",
+                        format!("#{player_id}"),
+                        format!("bucket={bucket}"),
+                    );
+                    (
+                        format!("Moved player #{player_id} to routing bucket {bucket}."),
+                        false,
+                    )
+                } else {
+                    (format!("Player #{player_id} not found."), false)
+                }
+            }
+            ServerCommand::Announce(msg) => {
+                let now = Instant::now();
+                self.broadcast_server_chat(&format!("[ANNOUNCEMENT] {msg}"));
+                self.broadcast_reliable(
+                    ReliableMsg::NetEvent {
+                        target: EventTarget::Broadcast,
+                        sender_id: PlayerId::SERVER,
+                        name: "admin:announce".to_owned(),
+                        payload: msg.as_bytes().to_vec(),
+                    },
+                    None,
+                    now,
+                );
+                self.audit_log
+                    .record("console", "announce", "all", &msg);
+                (format!("[Announcement]: {msg}"), false)
+            }
+            ServerCommand::WhitelistOn => {
+                self.set_whitelist_only(true);
+                self.audit_log
+                    .record("console", "whitelist_on", "access", "enabled=true");
+                (
+                    format!(
+                        "Whitelist enabled ({} allowed ID(s)).",
+                        self.whitelist.len()
+                    ),
+                    false,
+                )
+            }
+            ServerCommand::WhitelistOff => {
+                self.set_whitelist_only(false);
+                self.audit_log
+                    .record("console", "whitelist_off", "access", "enabled=false");
+                ("Whitelist disabled (server is now Public).".to_owned(), false)
+            }
+            ServerCommand::WhitelistAdd(id) => {
+                let added = self.whitelist_add(&id);
+                self.audit_log.record(
+                    "console",
+                    "whitelist_add",
+                    &id,
+                    if added { "added=true" } else { "already_present" },
+                );
+                if added {
+                    (format!("Added '{id}' to whitelist."), false)
+                } else {
+                    (format!("'{id}' is already on the whitelist."), false)
+                }
+            }
+            ServerCommand::WhitelistRemove(id) => {
+                let removed = self.whitelist_remove(&id);
+                self.audit_log.record(
+                    "console",
+                    "whitelist_remove",
+                    &id,
+                    if removed { "removed=true" } else { "not_found" },
+                );
+                if removed {
+                    (format!("Removed '{id}' from whitelist."), false)
+                } else {
+                    (format!("'{id}' was not on the whitelist."), false)
+                }
+            }
+            ServerCommand::WhitelistList => {
+                let mode = if self.config.whitelist_only {
+                    "WHITELISTED"
+                } else {
+                    "PUBLIC"
+                };
+                if self.whitelist.is_empty() {
+                    (format!("Access mode: {mode} | Whitelist is empty."), false)
+                } else {
+                    let ids: Vec<&str> = self.whitelist.iter().map(String::as_str).collect();
+                    (
+                        format!(
+                            "Access mode: {mode} | {} allowed ID(s): {}",
+                            ids.len(),
+                            ids.join(", ")
+                        ),
+                        false,
+                    )
+                }
+            }
+            ServerCommand::Help => (
+                "Commands: status | players | say <msg> | announce <msg> | kick <id> | ban <id> [reason] | unban <cta_id|ip> | bans | whitelist <on|off|add|remove|list> | mute/unmute <id> | bucket <id> <bucket> | tp <id> <x> <y> <z> | bring <id> [dest] | freeze <id> <on|off> | spectate <admin_id> <target|off> | givecash <id> <amt> | giveweapon <id> <hash> | start/stop/restart/ensure <res> | refresh | resources | bot add/stress/clear | quit"
+                    .to_owned(),
+                false,
+            ),
+            ServerCommand::Quit => ("Shutting down server...".to_owned(), true),
+        }
+    }
+
+    /// Runs one non-blocking server iteration: drains UDP, validates LMP2 handshakes & AEAD,
+    /// enforces rate limits & anticheat, ticks bots & snapshot broadcasts, and evicts timed-out clients.
+    pub fn step(&mut self, now: Instant) {
+        // 1. Drain incoming UDP packets directly via stack buffer (0 heap allocations per datagram).
+        let mut rx_buf = [0u8; MAX_WIRE_PACKET_SIZE + 64];
+        let mut received = 0usize;
+        while received < MAX_RECV_PER_STEP {
+            match self.socket.recv_from(&mut rx_buf) {
+                Ok((len, src)) => {
+                    received += 1;
+                    self.rx_packets = self.rx_packets.saturating_add(1);
+                    self.handle_wire_datagram(src, &rx_buf[..len], now);
+                }
+                Err(e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::Interrupted =>
+                {
+                    break;
+                }
+                Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {
+                    continue;
+                }
+                Err(e) => {
+                    tracing::warn!(%e, "server UDP recv error");
+                    break;
+                }
+            }
+        }
+
+        // 2. Evict timed-out clients, expired connecting deferrals, & stale pending handshake sessions.
+        self.evict_timed_out(now);
+        self.evict_timed_out_connecting(now);
+        if now.saturating_duration_since(self.last_housekeeping) >= Duration::from_secs(5) {
+            self.last_housekeeping = now;
+            self.pending_sessions.retain(|_, p| {
+                now.saturating_duration_since(p.established_at) < PENDING_SESSION_TIMEOUT
+            });
+            self.ip_guard.prune_stale(now);
+            let now_unix = BanList::now_unix_secs();
+            if self.bans.prune_expired(now_unix) > 0 {
+                self.persist_bans();
+            }
+            // GC unoccupied vehicles idle > 5 minutes so cumulative spawns never hit permanent 256 cap (`P0-09`).
+            let idle_ttl_ticks = u64::from(self.config.tick_rate_hz).saturating_mul(300).max(300);
+            let evicted = self
+                .entity_authority
+                .gc_idle_unoccupied(u64::from(self.server_tick), idle_ttl_ticks);
+            for net_id in evicted {
+                self.vehicles.remove(&net_id);
+                self.state_bags.remove_entity(net_id);
+                let raw_vid = net_id.raw();
+                for c in self.clients.values_mut() {
+                    c.seen_vehicles.remove(raw_vid);
+                }
+            }
+        }
+
+        // 3. Broadcast tick (fixed-phase deadline prevents sawtooth jitter; clamp only on >2 tick overrun).
+        if now.saturating_duration_since(self.last_broadcast) >= self.tick_interval {
+            self.last_broadcast += self.tick_interval;
+            if now.saturating_duration_since(self.last_broadcast) > self.tick_interval * 2 {
+                self.last_broadcast = now;
+            }
+            self.server_tick = self.server_tick.wrapping_add(1);
+            self.entity_authority
+                .set_current_tick(u64::from(self.server_tick));
+            self.update_bots(now);
+            self.step_world_sync(now);
+            self.flush_pending_state_bags(now);
+            self.broadcast_snapshots_and_vehicles(now);
+        }
+
+        // 4. Retransmit unacked reliable packets & flush dirty acks (0 allocations in steady state).
+        {
+            let socket = &self.socket;
+            let tx_buf = &mut self.tx_buf;
+            let wire_tx_buf = &mut self.wire_tx_buf;
+            let tx_packets = &mut self.tx_packets;
+            let scratch_resends = &mut self.scratch_resends;
+            for client in self.clients.values_mut() {
+                client
+                    .reliable
+                    .collect_resends_into(now, DEFAULT_RESEND_INTERVAL, scratch_resends);
+                for pkt in scratch_resends.iter() {
+                    if let Err(err) = encode_packet_into(pkt, tx_buf) {
+                        tracing::error!(client_id = %client.player_id, %err, "failed to encode resend packet");
+                        continue;
+                    }
+                    send_tx_buf_encrypted(
+                        socket,
+                        tx_buf,
+                        wire_tx_buf,
+                        tx_packets,
+                        client.addr,
+                        &mut client.cipher,
+                    );
+                }
+                while client.reliable.needs_ack() {
+                    let hdr = client.reliable.next_ack_only_header();
+                    if encode_ack_only_into(hdr, tx_buf).is_ok() {
+                        send_tx_buf_encrypted(
+                            socket,
+                            tx_buf,
+                            wire_tx_buf,
+                            tx_packets,
+                            client.addr,
+                            &mut client.cipher,
+                        );
+                    }
+                }
+            }
+        }
+
+        // 5. Poll authenticated TCP RCON (when enabled via `rcon_password`).
+        if let Some(mut rcon) = self.rcon.take() {
+            let quit = rcon.poll(now, |line| match ServerCommand::parse(line) {
+                Ok(Some(cmd)) => self.execute_command(cmd),
+                Ok(None) => (String::new(), false),
+                Err(err) => (format!("Error: {err}"), false),
+            });
+            if quit {
+                self.quit_requested = true;
+            }
+            self.rcon = Some(rcon);
+        }
+
+        // 5b. Poll pure-Rust HTTP/1.1 BLAKE3 asset server (when enabled).
+        if let Some(mut http) = self.asset_http.take() {
+            http.poll(self.resource_mgr.catalog(), now);
+            self.asset_http = Some(http);
+        }
+
+        // 5c. Poll strictly non-blocking token-protected Admin REST API (when enabled).
+        if let Some(mut api) = self.admin_http.take() {
+            api.poll(now, |req| self.handle_admin_api_request(req));
+            self.admin_http = Some(api);
+        }
+
+        // 6. Periodic signed heartbeat to configured resource-based masterlist (non-blocking).
+        if let Some(tx) = &self.heartbeat_tx {
+            let due = self
+                .last_heartbeat_sent
+                .is_none_or(|t| now.saturating_duration_since(t) >= MASTERLIST_HEARTBEAT_INTERVAL);
+            if due {
+                self.last_heartbeat_sent = Some(now);
+                let hb = self.build_signed_heartbeat();
+                let _ = tx.try_send(hb);
+            }
+        }
+
+        // 7. Periodic telemetry log.
+        if !self.clients.is_empty()
+            && now.saturating_duration_since(self.last_telemetry_log) >= TELEMETRY_LOG_INTERVAL
+        {
+            self.last_telemetry_log = now;
+            tracing::info!(
+                real_players = self.clients.len(),
+                bots = self.bots.len(),
+                max_players = self.config.max_players,
+                vehicles = self.vehicles.len(),
+                tick = self.server_tick,
+                "server heartbeat"
+            );
+        }
+    }
+
+    /// Notifies all connected clients that the server is shutting down cleanly.
+    pub fn shutdown(&mut self) {
+        let now = Instant::now();
+        let ids: Vec<PlayerId> = self.clients.keys().collect();
+        for id in ids {
+            if let Some(mut client) = self.clients.remove(&id) {
+                let pkt = client.reliable.queue_reliable(
+                    ReliableMsg::Disconnect {
+                        reason: "server shutting down".to_owned(),
+                    },
+                    now,
+                );
+                self.send_encrypted_raw(client.addr, &mut client.cipher, &pkt);
+            }
+        }
+        self.pending_sessions.clear();
+        self.connecting_queue.clear();
+        self.connecting_addr_to_token.clear();
+        self.addr_to_id.clear();
+        self.session_to_id.clear();
+        self.bots.clear();
+        self.vehicles.clear();
+        self.owner_vehicle.clear();
+        self.entity_authority.clear();
+        self.lag_comp.clear();
+        self.voice_router.clear();
+        self.pending_state_bag_deltas.clear();
+        if let Some(db) = &mut self.db
+            && let Err(err) = db.shutdown()
+        {
+            tracing::warn!(%err, "SQLite WAL shutdown checkpoint failed");
+        }
+    }
+
+    fn handle_wire_datagram(&mut self, src: SocketAddr, raw: &[u8], now: Instant) {
+        let ip = src.ip();
+
+        // 1. Per-IP packet flood check (drop excess ONLY — NEVER IP-ban or kick NAT peers!).
+        match self.ip_guard.allow_packet(ip, now) {
+            StrikeAction::Allow => {}
+            StrikeAction::Warn => {
+                tracing::debug!(security_event = "ip_packet_rate_warn", %src, "dropping excess UDP packet");
+                return;
+            }
+            StrikeAction::Drop | StrikeAction::Kick | StrikeAction::TempBan(_) => {
+                return;
+            }
+        }
+
+        // 2. Parse outer LMP2 frame (ZERO plaintext packets accepted!).
+        //    Unauthenticated / spoofed outer frames are silently dropped so forged UDP traffic
+        //    can NEVER kick or IP-ban innocent players behind a shared NAT!
+        let frame = match parse_lmp2_frame(raw) {
+            Ok(f) => f,
+            Err(err) => {
+                tracing::debug!(security_event = "malformed_or_plaintext_packet", %src, %err, len = raw.len(), "dropping non-LMP2 packet");
+                let _ = self.ip_guard.record_bad_packet(ip, now);
+                return;
+            }
+        };
+
+        match frame {
+            Lmp2Frame::EncryptedData {
+                session_id,
+                nonce,
+                aad,
+                ciphertext_and_tag,
+            } => {
+                // Hot path: decrypt using already-parsed outer header (no double parse, no wall-clock syscall).
+                if let Some(&client_id) = self.addr_to_id.get(&src) {
+                    let decrypt_res = match self.clients.get_mut(&client_id) {
+                        Some(c) if c.cipher.session_id() == session_id => c
+                            .cipher
+                            .decrypt_frame_into(
+                                nonce,
+                                aad,
+                                ciphertext_and_tag,
+                                &mut self.plain_rx_buf,
+                            ),
+                        Some(_) => Err(larp_mp_proto::CryptoError::AuthenticationFailed),
+                        None => return,
+                    };
+                    if let Err(err) = decrypt_res {
+                        // NEVER kick or IP-ban on failed AEAD/replay — could be spoofed off-path UDP!
+                        tracing::debug!(
+                            security_event = "aead_or_replay_rejected",
+                            %src,
+                            %client_id,
+                            %err,
+                            "silently dropped tampered or replayed LMP2 packet"
+                        );
+                        return;
+                    }
+                    match decode_packet(&self.plain_rx_buf) {
+                        Ok(pkt) => self.handle_client_packet(client_id, pkt, now),
+                        Err(err) => {
+                            // Inner packet passed AEAD -> authenticated session-only strike!
+                            tracing::warn!(security_event = "malformed_inner_packet", %src, %client_id, %err, "dropping malformed inner packet");
+                            let policy = self.config.rate_limit;
+                            if let Some(action) = self
+                                .clients
+                                .get_mut(&client_id)
+                                .map(|c| c.guard.record_violation(3, &policy, now))
+                            {
+                                self.apply_client_strike_action(
+                                    client_id,
+                                    "malformed inner packet",
+                                    action,
+                                );
+                            }
+                        }
+                    }
+                } else if let Some(&client_id) = self.session_to_id.get(&session_id) {
+                    // Authenticated NAT-Rebinding Roaming:
+                    // 1. Always check IP ban list BEFORE allowing any rebind!
+                    // 2. Allow immediate zero-RTT rebind ONLY for same-IP port remappings.
+                    // 3. For cross-IP changes, require a verified encrypted path challenge-response
+                    //    so a forwarded/replayed packet from another IP can NEVER hijack or blackhole
+                    //    the victim's return path!
+                    let now_unix = BanList::now_unix_secs();
+                    if self.bans.is_banned(None, ip, now_unix).is_some() {
+                        tracing::warn!(
+                            security_event = "nat_rebind_banned_ip",
+                            %client_id,
+                            %src,
+                            "rejected NAT rebind from banned IP"
+                        );
+                        return;
+                    }
+                    enum RebindAction {
+                        SameIpMigrated(SocketAddr),
+                        CrossIpChallenge(Packet),
+                        CrossIpCompleted(SocketAddr),
+                        Dropped,
+                    }
+                    let rebind_result = match self.clients.get_mut(&client_id) {
+                        Some(c) => {
+                            let same_ip = canonicalize_ip(c.addr.ip()) == canonicalize_ip(ip);
+                            if now.saturating_duration_since(c.nat_rebind_window_start)
+                                >= NAT_REBIND_WINDOW
+                            {
+                                c.nat_rebind_window_start = now;
+                                c.nat_rebinds_in_window = 0;
+                            }
+                            let cooldown_ok = c.last_nat_rebind.is_none_or(|last| {
+                                now.saturating_duration_since(last) >= NAT_REBIND_COOLDOWN
+                            });
+                            if same_ip
+                                && (c.nat_rebinds_in_window >= MAX_NAT_REBINDS_PER_WINDOW
+                                    || !cooldown_ok)
+                            {
+                                tracing::warn!(
+                                    security_event = "nat_rebind_rate_limited",
+                                    %client_id,
+                                    %src,
+                                    session_id,
+                                    "rate limited NAT address rebind"
+                                );
+                                return;
+                            }
+                            match c.cipher.decrypt_frame_into(
+                                nonce,
+                                aad,
+                                ciphertext_and_tag,
+                                &mut self.plain_rx_buf,
+                            ) {
+                                Ok(()) => {
+                                    if same_ip {
+                                        let old_addr = c.addr;
+                                        c.addr = src;
+                                        c.pending_cross_ip_rebind = None;
+                                        c.nat_rebinds_in_window =
+                                            c.nat_rebinds_in_window.saturating_add(1);
+                                        c.last_nat_rebind = Some(now);
+                                        Ok(RebindAction::SameIpMigrated(old_addr))
+                                    } else {
+                                        // Check if this packet proves round-trip reachability of `src`
+                                        // by echoing our pending path challenge nonce via Pong.
+                                        let validated = if let Some((cand_addr, expected_nonce, exp)) =
+                                            c.pending_cross_ip_rebind
+                                            && cand_addr == src
+                                            && now <= exp
+                                            && let Ok(Packet {
+                                                payload:
+                                                    PacketPayload::Reliable(ReliableMsg::Pong {
+                                                        nonce: resp_nonce,
+                                                        ..
+                                                    }),
+                                                ..
+                                            }) = decode_packet(&self.plain_rx_buf)
+                                            && resp_nonce == expected_nonce
+                                        {
+                                            true
+                                        } else {
+                                            false
+                                        };
+                                        if validated {
+                                            let old_addr = c.addr;
+                                            c.addr = src;
+                                            c.pending_cross_ip_rebind = None;
+                                            c.nat_rebinds_in_window =
+                                                c.nat_rebinds_in_window.saturating_add(1);
+                                            c.last_nat_rebind = Some(now);
+                                            Ok(RebindAction::CrossIpCompleted(old_addr))
+                                        } else if c.nat_rebinds_in_window < MAX_NAT_REBINDS_PER_WINDOW
+                                            && cooldown_ok
+                                            && c.pending_cross_ip_rebind
+                                                .is_none_or(|(_, _, exp)| now > exp)
+                                        {
+                                            let chal_nonce = generate_random_8()
+                                                .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                                                .unwrap_or(1)
+                                                .max(1);
+                                            c.pending_cross_ip_rebind =
+                                                Some((src, chal_nonce, now + Duration::from_secs(5)));
+                                            let chal_pkt = c.reliable.queue_reliable(
+                                                ReliableMsg::Ping {
+                                                    nonce: chal_nonce,
+                                                    client_time_ms: 0,
+                                                },
+                                                now,
+                                            );
+                                            Ok(RebindAction::CrossIpChallenge(chal_pkt))
+                                        } else {
+                                            Ok(RebindAction::Dropped)
+                                        }
+                                    }
+                                }
+                                Err(err) => Err(err),
+                            }
+                        }
+                        None => return,
+                    };
+                    match rebind_result {
+                        Ok(RebindAction::SameIpMigrated(old_addr))
+                        | Ok(RebindAction::CrossIpCompleted(old_addr)) => {
+                            self.addr_to_id.remove(&old_addr);
+                            self.addr_to_id.insert(src, client_id);
+                            self.nat_rebinds = self.nat_rebinds.saturating_add(1);
+                            tracing::info!(
+                                %client_id,
+                                %old_addr,
+                                new_addr = %src,
+                                session_id,
+                                "roamed authenticated session across NAT rebind"
+                            );
+                            match decode_packet(&self.plain_rx_buf) {
+                                Ok(pkt) => self.handle_client_packet(client_id, pkt, now),
+                                Err(err) => {
+                                    tracing::warn!(security_event = "malformed_inner_packet", %src, %client_id, %err, "dropping malformed inner packet after NAT rebind");
+                                }
+                            }
+                        }
+                        Ok(RebindAction::CrossIpChallenge(chal_pkt)) => {
+                            if let Some(c) = self.clients.get_mut(&client_id)
+                                && encode_packet_into(&chal_pkt, &mut self.tx_buf).is_ok()
+                            {
+                                send_tx_buf_encrypted(
+                                    &self.socket,
+                                    &self.tx_buf,
+                                    &mut self.wire_tx_buf,
+                                    &mut self.tx_packets,
+                                    src,
+                                    &mut c.cipher,
+                                );
+                            }
+                        }
+                        Ok(RebindAction::Dropped) => {}
+                        Err(err) => {
+                            // Forged packet claiming a valid session_id from spoofed IP -> silent drop!
+                            tracing::debug!(
+                                security_event = "nat_rebind_aead_rejected",
+                                %src,
+                                %client_id,
+                                %err,
+                                "silently dropped unauthenticated NAT rebind attempt"
+                            );
+                        }
+                    }
+                } else if let Some(pending) = self.pending_sessions.get_mut(&src) {
+                    if pending.cipher.session_id() != session_id {
+                        return;
+                    }
+                    if let Err(err) = pending.cipher.decrypt_frame_into(
+                        nonce,
+                        aad,
+                        ciphertext_and_tag,
+                        &mut self.plain_rx_buf,
+                    ) {
+                        tracing::debug!(security_event = "pending_aead_rejected", %src, %err, "silently dropped bad packet on pending session");
+                        return;
+                    }
+                    match decode_packet(&self.plain_rx_buf) {
+                        Ok(pkt) => self.handle_pending_packet(src, pkt, now),
+                        Err(err) => {
+                            tracing::debug!(%src, %err, "dropping malformed pending packet");
+                        }
+                    }
+                } else if let Some(&token) = self.connecting_addr_to_token.get(&src) {
+                    // Client is parked in a `playerConnecting` deferral; accept encrypted retries
+                    // cleanly (and cancel deferral immediately if the client disconnects).
+                    let should_cancel = if let Some(entry) = self.connecting_queue.get_mut(&token) {
+                        if entry.pending.cipher.session_id() != session_id {
+                            return;
+                        }
+                        if entry
+                            .pending
+                            .cipher
+                            .decrypt_frame_into(nonce, aad, ciphertext_and_tag, &mut self.plain_rx_buf)
+                            .is_err()
+                        {
+                            return;
+                        }
+                        matches!(
+                            decode_packet(&self.plain_rx_buf),
+                            Ok(Packet {
+                                payload: PacketPayload::Reliable(ReliableMsg::Disconnect { .. }),
+                                ..
+                            })
+                        )
+                    } else {
+                        false
+                    };
+                    if should_cancel {
+                        self.connecting_queue.remove(&token);
+                        self.connecting_addr_to_token.remove(&src);
+                    }
+                } else {
+                    // Unknown encrypted session -> silently drop (no NAT IP ban!).
+                    let _ = self.ip_guard.record_bad_packet(ip, now);
+                }
+            }
+            Lmp2Frame::ClientHello {
+                client_random,
+                client_eph_pub,
+                client_ed_pub,
+            } => {
+                if !self.ip_guard.allow_handshake(ip, now) {
+                    tracing::warn!(security_event = "handshake_rate_limit", %src, "dropping ClientHello flood");
+                    return;
+                }
+                let now_unix = BanList::now_unix_secs();
+                if self.bans.is_banned(None, ip, now_unix).is_some() {
+                    // Silent drop before cookie verification to prevent reflection.
+                    return;
+                }
+                let now_epoch = now_unix / COOKIE_EPOCH_SECS;
+                let challenge = self.handshake_ctx.build_challenge(
+                    src,
+                    now_epoch,
+                    client_random,
+                    client_eph_pub,
+                    client_ed_pub,
+                );
+                self.send_wire_bytes(src, &challenge);
+            }
+            Lmp2Frame::ClientAuth {
+                client_random,
+                cookie_epoch,
+                cookie_mac,
+                client_eph_pub,
+                client_ed_pub,
+                client_sig,
+            } => {
+                if !self.ip_guard.allow_handshake(ip, now) {
+                    tracing::warn!(security_event = "handshake_rate_limit", %src, "dropping ClientAuth flood");
+                    return;
+                }
+                let mut auth_hasher = blake3::Hasher::new();
+                auth_hasher.update(&client_random);
+                auth_hasher.update(&cookie_epoch.to_le_bytes());
+                auth_hasher.update(&cookie_mac);
+                auth_hasher.update(&client_eph_pub);
+                auth_hasher.update(&client_ed_pub);
+                auth_hasher.update(&client_sig);
+                let auth_digest = *auth_hasher.finalize().as_bytes();
+
+                // Idempotent WAN retry handling: if this exact authenticated `ClientAuth` already
+                // succeeded on a pending session (e.g. RTT > 250 ms resend or dropped ServerHello),
+                // re-send the cached `ServerHello` WITHOUT regenerating ephemeral keys/cipher!
+                if let Some(existing) = self
+                    .pending_sessions
+                    .get(&src)
+                    .filter(|p| p.auth_digest == auth_digest)
+                {
+                    let cached = existing.server_hello_packet.clone();
+                    self.send_wire_bytes(src, &cached);
+                    return;
+                }
+                // Ignore delayed duplicate `ClientAuth` for an already-promoted active session.
+                if let Some(&cid) = self.addr_to_id.get(&src)
+                    && self
+                        .clients
+                        .get(&cid)
+                        .is_some_and(|c| c.handshake_auth_digest == auth_digest)
+                {
+                    return;
+                }
+                let now_unix = BanList::now_unix_secs();
+                let now_epoch = now_unix / COOKIE_EPOCH_SECS;
+                let mut auth_res = None;
+                let mut last_err = CryptoError::InvalidSignature;
+                for &build_hash in &self.allowed_build_hashes {
+                    self.handshake_ctx.set_game_build_hash(build_hash);
+                    match self.handshake_ctx.verify_client_auth(
+                        src,
+                        now_epoch,
+                        client_random,
+                        cookie_epoch,
+                        cookie_mac,
+                        client_eph_pub,
+                        client_ed_pub,
+                        client_sig,
+                    ) {
+                        Ok(r) => {
+                            auth_res = Some(r);
+                            break;
+                        }
+                        Err(CryptoError::InvalidCookie) => {
+                            last_err = CryptoError::InvalidCookie;
+                            break;
+                        }
+                        Err(err) => {
+                            last_err = err;
+                        }
+                    }
+                }
+                let res = match auth_res {
+                    Some(r) => r,
+                    None => {
+                        tracing::debug!(security_event = "handshake_auth_failed", %src, err = %last_err, "dropping invalid ClientAuth");
+                        let _ = self.ip_guard.record_bad_packet(ip, now);
+                        return;
+                    }
+                };
+
+                // Cookie + Ed25519 signature verified — now check Ed25519 & IP ban list!
+                if let Some(ban) = self
+                    .bans
+                    .is_banned(Some(res.identity_id.as_str()), ip, now_unix)
+                {
+                    let reason = format!("banned: {}", ban.reason);
+                    tracing::warn!(
+                        security_event = "banned_connect_rejected",
+                        %src,
+                        identity = %res.identity_id,
+                        reason = %ban.reason,
+                        "rejected banned player"
+                    );
+                    let reject = encode_handshake_reject(client_random, &reason);
+                    self.send_wire_bytes(src, &reject);
+                    return;
+                }
+
+                // Enforce whitelist-only access on verified Ed25519 identity.
+                if self.config.whitelist_only && !self.is_whitelisted(res.identity_id.as_str()) {
+                    const WHITELIST_REJECT_MSG: &str =
+                        "This server is whitelisted. Ask an admin to add your ID.";
+                    tracing::warn!(
+                        security_event = "whitelist_connect_rejected",
+                        %src,
+                        identity = %res.identity_id,
+                        "rejected non-whitelisted player"
+                    );
+                    let reject = encode_handshake_reject(client_random, WHITELIST_REJECT_MSG);
+                    self.send_wire_bytes(src, &reject);
+                    return;
+                }
+
+                // Check server capacity (unless reconnecting from same socket).
+                let is_existing = self.addr_to_id.contains_key(&src);
+                if !is_existing && self.total_player_count() >= usize::from(self.config.max_players)
+                {
+                    let reject = encode_handshake_reject(client_random, "server full");
+                    self.send_wire_bytes(src, &reject);
+                    return;
+                }
+
+                // Bound pending session table size.
+                if self.pending_sessions.len() >= MAX_PENDING_SESSIONS
+                    && !self.pending_sessions.contains_key(&src)
+                    && let Some(oldest_addr) = self
+                        .pending_sessions
+                        .iter()
+                        .min_by_key(|(_, p)| p.established_at)
+                        .map(|(&k, _)| k)
+                {
+                    self.pending_sessions.remove(&oldest_addr);
+                }
+
+                self.send_wire_bytes(src, &res.server_hello_packet);
+                self.pending_sessions.insert(
+                    src,
+                    PendingSession {
+                        auth_digest,
+                        identity_id: res.identity_id,
+                        cipher: res.cipher,
+                        server_hello_packet: res.server_hello_packet.to_vec(),
+                        established_at: now,
+                    },
+                );
+            }
+            Lmp2Frame::Discover { nonce } => {
+                let canon_ip = canonicalize_ip(ip);
+                if !self.config.enable_wan_discovery && !is_local_or_lan_ip(canon_ip) {
+                    return;
+                }
+                if !self.allow_discover(canon_ip, now) {
+                    return;
+                }
+                let resp = encode_discover_response(
+                    nonce,
+                    self.config.profile,
+                    self.total_player_count().min(usize::from(u16::MAX)) as u16,
+                    self.config.max_players,
+                    &self.config.name,
+                );
+                self.send_wire_bytes(src, &resp);
+            }
+            Lmp2Frame::ServerChallenge { .. }
+            | Lmp2Frame::ServerHello { .. }
+            | Lmp2Frame::HandshakeReject { .. }
+            | Lmp2Frame::DiscoverResponse { .. } => {
+                let _ = self.ip_guard.record_bad_packet(ip, now);
+            }
+        }
+    }
+
+    fn apply_client_strike_action(
+        &mut self,
+        client_id: PlayerId,
+        reason: &str,
+        action: StrikeAction,
+    ) {
+        let category = if reason.contains("anticheat") || reason.contains("teleport") || reason.contains("speed") {
+            "movement"
+        } else if reason.contains("state bag") {
+            "spoofed_bag"
+        } else if reason.contains("unowned weapon") {
+            "unowned_weapon"
+        } else if reason.contains("flood") {
+            "flood"
+        } else {
+            "security"
+        };
+        self.fire_suspicious_action(client_id, category, reason, Instant::now());
+        match action {
+            StrikeAction::Allow | StrikeAction::Drop => {}
+            StrikeAction::Warn => {
+                tracing::warn!(security_event = "client_strike_warn", %client_id, reason, "client security warning");
+            }
+            StrikeAction::Kick => {
+                tracing::warn!(security_event = "client_strike_kick", %client_id, reason, "kicking client for repeated violations");
+                self.kick(client_id, reason);
+            }
+            StrikeAction::TempBan(duration) => {
+                // Session/identity-only temp-ban (ip: None) so abusive clients NEVER ban innocent NAT peers!
+                if let Some(identity_id) = self
+                    .clients
+                    .get(&client_id)
+                    .map(|c| c.identity_id.as_str().to_owned())
+                {
+                    let now_unix = BanList::now_unix_secs();
+                    self.bans.add_ban(BanEntry {
+                        identity_id: Some(identity_id),
+                        ip: None,
+                        reason: reason.to_owned(),
+                        created_unix_secs: now_unix,
+                        expires_unix_secs: Some(now_unix.saturating_add(duration.as_secs())),
+                    });
+                    self.persist_bans();
+                    self.kick(client_id, &format!("temp-banned: {reason}"));
+                }
+            }
+        }
+    }
+
+    fn handle_pending_packet(&mut self, src: SocketAddr, pkt: Packet, now: Instant) {
+        let PacketPayload::Reliable(ReliableMsg::Hello {
+            protocol_version,
+            nickname,
+            ped_model,
+        }) = pkt.payload
+        else {
+            return;
+        };
+        let Some(mut pending) = self.pending_sessions.remove(&src) else {
+            return;
+        };
+
+        if protocol_version != PROTOCOL_VERSION {
+            let mut ch = ReliableChannel::new();
+            ch.on_receive_reliable(
+                pkt.header.seq,
+                ReliableMsg::Hello {
+                    protocol_version,
+                    nickname,
+                    ped_model,
+                },
+            );
+            let _ = ch.drain_ordered();
+            let disc = ch.queue_reliable(
+                ReliableMsg::Disconnect {
+                    reason: format!(
+                        "protocol version mismatch (client={protocol_version}, server={PROTOCOL_VERSION})"
+                    ),
+                },
+                now,
+            );
+            self.send_encrypted_raw(src, &mut pending.cipher, &disc);
+            return;
+        }
+
+        if self.total_player_count() >= usize::from(self.config.max_players) {
+            let mut ch = ReliableChannel::new();
+            let disc = ch.queue_reliable(
+                ReliableMsg::Disconnect {
+                    reason: "server full".to_owned(),
+                },
+                now,
+            );
+            self.send_encrypted_raw(src, &mut pending.cipher, &disc);
+            return;
+        }
+
+        // Dispatch `playerConnecting` deferral hook before finalizing join!
+        let token = self.next_connecting_token;
+        self.next_connecting_token = self.next_connecting_token.wrapping_add(1).max(1);
+        let identity_str = pending.identity_id.as_str().to_owned();
+        let hook_nickname = if nickname.trim().is_empty() {
+            format!("Connecting-{token}")
+        } else {
+            nickname.clone()
+        };
+
+        let _ = self.resource_mgr.dispatch_server_hook(
+            "playerConnecting",
+            None,
+            vec![
+                ScriptValue::Str(hook_nickname),
+                ScriptValue::Str(identity_str),
+                ScriptValue::Int(i64::try_from(token).unwrap_or(i64::MAX)),
+            ],
+        );
+        let flush = self.resource_mgr.drain_flush();
+        let mut deferred = false;
+        let mut last_update: Option<String> = None;
+        let mut done_action: Option<Option<String>> = None;
+        let mut other_deferrals = Vec::new();
+        for act in flush.deferral_actions {
+            if act.token == token {
+                match act.kind {
+                    DeferralKind::Defer => deferred = true,
+                    DeferralKind::Update(msg) => last_update = Some(msg),
+                    DeferralKind::Done(reason) => done_action = Some(reason),
+                }
+            } else {
+                other_deferrals.push(act);
+            }
+        }
+        // Flush any logs/state bags/other deferral actions emitted during `playerConnecting`.
+        for (res, msg) in flush.logs {
+            tracing::info!(resource = %res, "[Lua] {msg}");
+        }
+        for (target, key, val, replicated) in flush.dirty_state_bags {
+            if let Some(delta) =
+                self.state_bags
+                    .apply_authoritative_if_changed(target, key, val, replicated)
+                && delta.replicated
+            {
+                self.pending_state_bag_deltas
+                    .insert((delta.target, delta.key.clone()), delta);
+            }
+        }
+        for (convar_key, convar_val) in flush.replicated_convars {
+            if let Some(delta) = self.state_bags.apply_authoritative_if_changed(
+                BagTarget::Global,
+                format!("convar:{convar_key}"),
+                BagValue::Str(convar_val),
+                true,
+            ) {
+                self.pending_state_bag_deltas
+                    .insert((delta.target, delta.key.clone()), delta);
+            }
+        }
+        self.flush_pending_state_bags(now);
+        if !other_deferrals.is_empty() {
+            self.process_deferral_actions(other_deferrals, now);
+        }
+
+        match done_action {
+            Some(Some(reject_reason)) => {
+                let mut ch = ReliableChannel::new();
+                let disc = ch.queue_reliable(
+                    ReliableMsg::Disconnect {
+                        reason: reject_reason,
+                    },
+                    now,
+                );
+                self.send_encrypted_raw(src, &mut pending.cipher, &disc);
+                return;
+            }
+            Some(None) => {
+                // Explicitly accepted synchronously -> finalize join immediately!
+            }
+            None if deferred => {
+                if self.connecting_queue.len() >= self.config.max_connecting_queue {
+                    let mut ch = ReliableChannel::new();
+                    let disc = ch.queue_reliable(
+                        ReliableMsg::Disconnect {
+                            reason: "connection queue full".to_owned(),
+                        },
+                        now,
+                    );
+                    self.send_encrypted_raw(src, &mut pending.cipher, &disc);
+                    return;
+                }
+                self.connecting_addr_to_token.insert(src, token);
+                self.connecting_queue.insert(
+                    token,
+                    ConnectingEntry {
+                        src,
+                        pending,
+                        hello_seq: pkt.header.seq,
+                        protocol_version,
+                        nickname,
+                        ped_model,
+                        started_at: now,
+                        last_update_msg: last_update,
+                    },
+                );
+                return;
+            }
+            None => {
+                // No script deferred the connection -> zero-overhead immediate join!
+            }
+        }
+
+        self.finalize_client_join(
+            src,
+            pending,
+            pkt.header.seq,
+            protocol_version,
+            nickname,
+            ped_model,
+            now,
+        );
+    }
+
+    fn process_deferral_actions(&mut self, actions: Vec<DeferralAction>, now: Instant) {
+        for act in actions {
+            match act.kind {
+                DeferralKind::Defer => {}
+                DeferralKind::Update(msg) => {
+                    if let Some(entry) = self.connecting_queue.get_mut(&act.token) {
+                        entry.last_update_msg = Some(msg);
+                    }
+                }
+                DeferralKind::Done(None) => {
+                    if let Some(entry) = self.connecting_queue.remove(&act.token) {
+                        self.connecting_addr_to_token.remove(&entry.src);
+                        self.finalize_client_join(
+                            entry.src,
+                            entry.pending,
+                            entry.hello_seq,
+                            entry.protocol_version,
+                            entry.nickname,
+                            entry.ped_model,
+                            now,
+                        );
+                    }
+                }
+                DeferralKind::Done(Some(reason)) => {
+                    if let Some(mut entry) = self.connecting_queue.remove(&act.token) {
+                        self.connecting_addr_to_token.remove(&entry.src);
+                        let mut ch = ReliableChannel::new();
+                        let disc = ch.queue_reliable(ReliableMsg::Disconnect { reason }, now);
+                        self.send_encrypted_raw(entry.src, &mut entry.pending.cipher, &disc);
+                    }
+                }
+            }
+        }
+    }
+
+    fn evict_timed_out_connecting(&mut self, now: Instant) {
+        if self.connecting_queue.is_empty() {
+            return;
+        }
+        let max_age = Duration::from_millis(self.config.connecting_timeout_ms);
+        let expired: Vec<u64> = self
+            .connecting_queue
+            .iter()
+            .filter(|(_, e)| now.saturating_duration_since(e.started_at) >= max_age)
+            .map(|(&tok, _)| tok)
+            .collect();
+        for tok in expired {
+            if let Some(mut entry) = self.connecting_queue.remove(&tok) {
+                self.connecting_addr_to_token.remove(&entry.src);
+                let mut ch = ReliableChannel::new();
+                let disc = ch.queue_reliable(
+                    ReliableMsg::Disconnect {
+                        reason: "connection deferral timed out".to_owned(),
+                    },
+                    now,
+                );
+                self.send_encrypted_raw(entry.src, &mut entry.pending.cipher, &disc);
+            }
+        }
+    }
+
+    fn fire_suspicious_action(
+        &mut self,
+        client_id: PlayerId,
+        category: &str,
+        details: &str,
+        now: Instant,
+    ) {
+        if self.resource_mgr.catalog().running().is_empty() {
+            return;
+        }
+        let strikes = self
+            .clients
+            .get(&client_id)
+            .map_or(0u32, |c| c.guard.strikes());
+        let _ = self.resource_mgr.dispatch_server_hook(
+            "OnSuspiciousAction",
+            None,
+            vec![
+                ScriptValue::Int(i64::from(client_id.raw())),
+                ScriptValue::Str(category.to_owned()),
+                ScriptValue::Str(details.to_owned()),
+                ScriptValue::Int(i64::from(strikes)),
+            ],
+        );
+        self.flush_script_outputs(now);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finalize_client_join(
+        &mut self,
+        src: SocketAddr,
+        mut pending: PendingSession,
+        hello_seq: u32,
+        protocol_version: u8,
+        nickname: String,
+        ped_model: u64,
+        now: Instant,
+    ) {
+        // Re-verify ban list and whitelist at deferral/join completion so enabling whitelist or
+        // banning a player while parked in `playerConnecting` can never be bypassed (`SEC-22`).
+        let now_unix = BanList::now_unix_secs();
+        if let Some(ban) = self
+            .bans
+            .is_banned(Some(pending.identity_id.as_str()), src.ip(), now_unix)
+        {
+            let mut ch = ReliableChannel::new();
+            let disc = ch.queue_reliable(
+                ReliableMsg::Disconnect {
+                    reason: format!("banned: {}", ban.reason),
+                },
+                now,
+            );
+            self.send_encrypted_raw(src, &mut pending.cipher, &disc);
+            return;
+        }
+        if self.config.whitelist_only && !self.is_whitelisted(pending.identity_id.as_str()) {
+            let mut ch = ReliableChannel::new();
+            let disc = ch.queue_reliable(
+                ReliableMsg::Disconnect {
+                    reason: "This server is whitelisted. Ask an admin to add your ID.".to_owned(),
+                },
+                now,
+            );
+            self.send_encrypted_raw(src, &mut pending.cipher, &disc);
+            return;
+        }
+
+        // Evict any stale session with the same Ed25519 identity OR same UDP socket before joining
+        // so fast reconnects never duplicate accounts or orphan `addr_to_id` (`P1-07`).
+        let stale_ids: Vec<PlayerId> = self
+            .clients
+            .values()
+            .filter(|c| c.identity_id == pending.identity_id || c.addr == src)
+            .map(|c| c.player_id)
+            .collect();
+        for old_id in stale_ids {
+            self.remove_client(old_id, "reconnected", now);
+        }
+
+        if self.total_player_count() >= usize::from(self.config.max_players) {
+            let mut ch = ReliableChannel::new();
+            let disc = ch.queue_reliable(
+                ReliableMsg::Disconnect {
+                    reason: "server full".to_owned(),
+                },
+                now,
+            );
+            self.send_encrypted_raw(src, &mut pending.cipher, &disc);
+            return;
+        }
+
+        let Some(player_id) = self.alloc_player_id() else {
+            return;
+        };
+
+        let nickname = if nickname.trim().is_empty() {
+            format!("Player-{player_id}")
+        } else {
+            nickname
+        };
+
+        let identity_id = pending.identity_id;
+        let persisted_char = self
+            .character_store
+            .get(identity_id.as_str())
+            .map(|r| r.appearance.clone());
+        let effective_ped_model = persisted_char
+            .as_ref()
+            .filter(|a| a.ped_model != 0)
+            .map_or(ped_model, |a| a.ped_model);
+
+        let initial_bucket =
+            if self.config.isolate_character_creator_bucket && persisted_char.is_none() {
+                CREATOR_ROUTING_BUCKET_BASE + u32::from(player_id.raw())
+            } else {
+                DEFAULT_ROUTING_BUCKET
+            };
+
+        // Filter `Welcome.existing_players` strictly by `initial_bucket` so Creator-bucket joins
+        // never leak bucket-0 ghost avatars (`P0-10`).
+        let existing_peers: Vec<PeerInfo> = self
+            .clients
+            .values()
+            .filter(|c| c.routing_bucket == initial_bucket)
+            .map(|c| PeerInfo {
+                player_id: c.player_id,
+                nickname: c.nickname.clone(),
+                ped_model: c.ped_model,
+            })
+            .chain(
+                self.bots
+                    .values()
+                    .filter(|b| b.routing_bucket == initial_bucket)
+                    .map(|b| PeerInfo {
+                        player_id: b.player_id,
+                        nickname: b.nickname.clone(),
+                        ped_model: b.ped_model,
+                    }),
+            )
+            .collect();
+
+        // Advertise live running resources in `ServerInfo` (falling back to static config list, `P1-03`).
+        let live_resources: Vec<String> = {
+            let mut running: Vec<String> = self
+                .resource_mgr
+                .catalog()
+                .running()
+                .keys()
+                .cloned()
+                .collect();
+            running.sort();
+            if running.is_empty() {
+                self.resources.clone()
+            } else {
+                running.truncate(MAX_RESOURCES_IN_WELCOME);
+                running
+            }
+        };
+
+        let mut welcome_peers = Vec::new();
+        let mut overflow_peers = Vec::new();
+        let mut approx_bytes = 64
+            + self.config.name.len()
+            + live_resources.iter().map(|r| r.len() + 2).sum::<usize>();
+        for peer in existing_peers {
+            let entry_bytes = 12 + peer.nickname.len();
+            if welcome_peers.len() < MAX_PEERS_IN_WELCOME
+                && approx_bytes + entry_bytes <= MAX_PACKET_SIZE - 64
+            {
+                approx_bytes += entry_bytes;
+                welcome_peers.push(peer);
+            } else {
+                overflow_peers.push(peer);
+            }
+        }
+
+        let mut reliable = ReliableChannel::new();
+        reliable.on_receive_reliable(
+            hello_seq,
+            ReliableMsg::Hello {
+                protocol_version,
+                nickname: nickname.clone(),
+                ped_model,
+            },
+        );
+        let _ = reliable.drain_ordered();
+
+        let server_info = ServerInfo {
+            name: self.config.name.clone(),
+            max_players: self.config.max_players,
+            tick_rate_hz: self.config.tick_rate_hz,
+            server_profile: self.config.profile,
+            resources: live_resources,
+        };
+
+        let welcome_pkt = reliable.queue_reliable(
+            ReliableMsg::Welcome {
+                player_id,
+                server_info,
+                existing_players: welcome_peers,
+            },
+            now,
+        );
+
+        let mut extra_packets = Vec::with_capacity(overflow_peers.len() + 8);
+        for peer in overflow_peers {
+            extra_packets
+                .push(reliable.queue_reliable(ReliableMsg::PlayerJoin { player: peer }, now));
+        }
+        // Authenticate all running client resource file BLAKE3 hashes INSIDE LMP2 AEAD right after Welcome!
+        for manifest_pkt in self.build_resource_manifest_packets(None) {
+            extra_packets.push(
+                reliable.queue_reliable(ReliableMsg::ResourceManifest(manifest_pkt), now),
+            );
+        }
+        // Full-sync all replicated State Bags in MTU-safe `StateBagBatch` chunks so large servers
+        // never overflow the client's ReplayWindow or MAX_IN_FLIGHT on join (`P1-03`).
+        {
+            let max_body = MAX_PACKET_SIZE.saturating_sub(PACKET_HEADER_SIZE + 2);
+            let mut batch: Vec<StateBagDelta> = Vec::new();
+            let mut batch_bytes = 0usize;
+            for delta in self.state_bags.replicated_snapshot() {
+                let item_bytes = estimate_state_bag_delta_wire_len(&delta);
+                if !batch.is_empty()
+                    && (batch.len() >= MAX_STATE_BAGS_PER_BATCH
+                        || batch_bytes + item_bytes > max_body)
+                {
+                    let to_send = std::mem::take(&mut batch);
+                    batch_bytes = 0;
+                    let msg = if to_send.len() == 1 {
+                        ReliableMsg::StateBagDelta(to_send.into_iter().next().unwrap())
+                    } else {
+                        ReliableMsg::StateBagBatch(to_send)
+                    };
+                    extra_packets.push(reliable.queue_reliable(msg, now));
+                }
+                batch_bytes += item_bytes;
+                batch.push(delta);
+            }
+            if !batch.is_empty() {
+                let msg = if batch.len() == 1 {
+                    ReliableMsg::StateBagDelta(batch.into_iter().next().unwrap())
+                } else {
+                    ReliableMsg::StateBagBatch(batch)
+                };
+                extra_packets.push(reliable.queue_reliable(msg, now));
+            }
+        }
+        extra_packets.push(reliable.queue_reliable(
+            ReliableMsg::WorldEnvState(self.world_state.env().clone()),
+            now,
+        ));
+        for door in self.world_state.doors() {
+            extra_packets
+                .push(reliable.queue_reliable(ReliableMsg::DoorState(door.clone()), now));
+        }
+
+        if let Some(app) = &persisted_char {
+            extra_packets.push(reliable.queue_reliable(
+                ReliableMsg::CharacterResult(CharacterResult {
+                    accepted: true,
+                    locked: true,
+                    appearance: Some(app.clone()),
+                    reason: "loaded persisted character".to_owned(),
+                }),
+                now,
+            ));
+        }
+
+        let initial_state = PlayerState {
+            player_id,
+            ped_model: effective_ped_model,
+            ..PlayerState::default()
+        };
+
+        let new_peer = PeerInfo {
+            player_id,
+            nickname: nickname.clone(),
+            ped_model: effective_ped_model,
+        };
+
+        let guard = ClientGuard::new(&self.config.rate_limit, now);
+
+        let session_id = pending.cipher.session_id();
+        let initial_budget = if self.config.max_egress_bytes_per_sec > 0 {
+            (f64::from(self.config.max_egress_bytes_per_sec) * 0.25)
+                .max((MAX_WIRE_PACKET_SIZE * 2) as f64)
+        } else {
+            f64::INFINITY
+        };
+        self.clients.insert(
+            player_id,
+            ClientSlot {
+                player_id,
+                addr: src,
+                identity_id: identity_id.clone(),
+                nickname: nickname.clone(),
+                ped_model: effective_ped_model,
+                handshake_auth_digest: pending.auth_digest,
+                cipher: pending.cipher,
+                reliable,
+                guard,
+                last_heard: now,
+                rtt_ms: 0,
+                has_state: false,
+                latest_state: initial_state,
+                last_broadcast_state: None,
+                last_changed_tick: self.server_tick.max(1),
+                acked_snapshot_tick: 0,
+                has_acked_snapshot: false,
+                egress_budget_bytes: initial_budget,
+                egress_bytes_sent: 0,
+                peer_priority: HashMap::new(),
+                nat_rebind_window_start: now,
+                nat_rebinds_in_window: 0,
+                last_nat_rebind: None,
+                pending_cross_ip_rebind: None,
+                last_vehicle_state_at: None,
+                last_self_death_report: None,
+                seen_peers: SeenIdBitset::default(),
+                seen_vehicles: SeenIdBitset::default(),
+                routing_bucket: initial_bucket,
+            },
+        );
+        self.addr_to_id.insert(src, player_id);
+        self.session_to_id.insert(session_id, player_id);
+
+        self.send_to_client_id(player_id, &welcome_pkt);
+        for extra in extra_packets {
+            self.send_to_client_id(player_id, &extra);
+        }
+
+        // Broadcast `PlayerJoin` strictly to peers in `initial_bucket` (`P0-10`).
+        let same_bucket_peers: Vec<PlayerId> = self
+            .clients
+            .values()
+            .filter(|c| c.player_id != player_id && c.routing_bucket == initial_bucket)
+            .map(|c| c.player_id)
+            .collect();
+        for other_id in same_bucket_peers {
+            if let Some(pkt) = self.clients.get_mut(&other_id).map(|c| {
+                c.reliable.queue_reliable(
+                    ReliableMsg::PlayerJoin {
+                        player: new_peer.clone(),
+                    },
+                    now,
+                )
+            }) {
+                self.send_to_client_id(other_id, &pkt);
+            }
+        }
+
+        if let Some(app) = persisted_char {
+            let bag_delta = self.state_bags.apply_authoritative(
+                BagTarget::Player(player_id),
+                CHARACTER_BAG_KEY,
+                BagValue::Str(app.to_state_bag_json()),
+                true,
+            );
+            self.broadcast_reliable(ReliableMsg::StateBagDelta(bag_delta), None, now);
+        }
+        let cta_str = identity_id.as_str().to_owned();
+        let created_account = self.economy.get(&cta_str).is_none();
+        let acc_snapshot = self.economy.ensure_account(&cta_str).clone();
+        self.economy_bridge.register_player(player_id, acc_snapshot);
+        if created_account {
+            self.persist_economy(&cta_str);
+        }
+        self.sync_player_economy_bag(player_id, &cta_str, now);
+
+        tracing::info!(
+            %player_id,
+            %nickname,
+            identity = %identity_id,
+            %src,
+            players = self.total_player_count(),
+            max_players = self.config.max_players,
+            "player joined (LMP2 AEAD authenticated)"
+        );
+    }
+
+    fn handle_client_packet(&mut self, client_id: PlayerId, pkt: Packet, now: Instant) {
+        let mut immediate_reply: Option<Packet> = None;
+        let has_reliable = {
+            let Some(client) = self.clients.get_mut(&client_id) else {
+                return;
+            };
+            client.last_heard = now;
+            if let Some(rtt) = client.reliable.process_ack_for_flags(
+                pkt.header.flags,
+                pkt.header.ack,
+                pkt.header.ack_bits,
+                now,
+            ) {
+                let sample = rtt.as_millis().min(u128::from(u32::MAX)) as u32;
+                client.rtt_ms = if client.rtt_ms == 0 {
+                    sample
+                } else {
+                    (client.rtt_ms.saturating_mul(3).saturating_add(sample)) / 4
+                };
+            }
+
+            match pkt.payload {
+                PacketPayload::Reliable(msg) => {
+                    let lane = ReliableLane::from_flag_bits(pkt.header.flags);
+                    client
+                        .reliable
+                        .on_receive_reliable_on_lane(lane, pkt.header.seq, msg);
+                    client
+                        .reliable
+                        .drain_ordered_into(&mut self.scratch_ordered_msgs);
+                    !self.scratch_ordered_msgs.is_empty()
+                }
+                PacketPayload::Unreliable(UnreliableMsg::LocalState(state)) => {
+                    self.handle_local_state(client_id, state, now);
+                    return;
+                }
+                PacketPayload::Unreliable(UnreliableMsg::LocalStateAcked {
+                    state,
+                    acked_snapshot_tick,
+                }) => {
+                    client.has_acked_snapshot = true;
+                    if acked_snapshot_tick > client.acked_snapshot_tick {
+                        client.acked_snapshot_tick = acked_snapshot_tick;
+                    }
+                    self.handle_local_state(client_id, state, now);
+                    return;
+                }
+                PacketPayload::Unreliable(UnreliableMsg::LocalVehicleState(state)) => {
+                    self.handle_local_vehicle_state(client_id, state, now);
+                    return;
+                }
+                PacketPayload::Unreliable(UnreliableMsg::VoiceFrame(frame)) => {
+                    self.handle_voice_frame(client_id, frame, now);
+                    return;
+                }
+                PacketPayload::Unreliable(UnreliableMsg::Keepalive {
+                    nonce,
+                    client_time_ms,
+                }) => {
+                    let server_time_ms = now
+                        .saturating_duration_since(self.started_at)
+                        .as_millis() as u32;
+                    let ack_pkt = client.reliable.build_unreliable(UnreliableMsg::KeepaliveAck {
+                        nonce,
+                        client_time_ms,
+                        server_time_ms,
+                    });
+                    immediate_reply = Some(ack_pkt);
+                    false
+                }
+                PacketPayload::Unreliable(
+                    UnreliableMsg::StateSnapshot { .. }
+                    | UnreliableMsg::VehicleSnapshot { .. }
+                    | UnreliableMsg::KeepaliveAck { .. },
+                )
+                | PacketPayload::AckOnly => {
+                    return;
+                }
+            }
+        };
+
+        if let Some(reply_pkt) = immediate_reply {
+            self.send_to_client_id(client_id, &reply_pkt);
+            return;
+        }
+
+        if has_reliable {
+            let mut ordered = std::mem::take(&mut self.scratch_ordered_msgs);
+            for msg in ordered.drain(..) {
+                self.handle_client_reliable(client_id, msg, now);
+                if !self.clients.contains_key(&client_id) {
+                    break;
+                }
+            }
+            ordered.clear();
+            self.scratch_ordered_msgs = ordered;
+        }
+    }
+
+    fn handle_local_state(&mut self, client_id: PlayerId, mut state: PlayerState, now: Instant) {
+        let policy = self.config.rate_limit;
+        let enable_anticheat = self.config.enable_anticheat;
+        let character_store = &self.character_store;
+        let client_bucket = self
+            .clients
+            .get(&client_id)
+            .map_or(DEFAULT_ROUTING_BUCKET, |c| c.routing_bucket);
+
+        // Resolve authoritative vehicle/passenger status EXCLUSIVELY from server-tracked
+        // `entity_authority.player_seat(client_id)` in matching routing bucket (NEVER fall back
+        // to untrusted client-reported `state.seat_idx`/`state.veh_net_id` — `SEC-02`).
+        let authoritative_seat = self
+            .entity_authority
+            .player_seat(client_id)
+            .filter(|&(vid, _)| self.entity_authority.bucket_of(vid) == client_bucket);
+        let server_in_veh = authoritative_seat.is_some();
+        let tracked_vehicle_pos: Option<[f32; 3]> = authoritative_seat
+            .filter(|&(_, seat)| seat > 0)
+            .and_then(|(vid, _)| {
+                self.entity_authority
+                    .vehicle(vid)
+                    .map(|v| v.pos)
+                    .or_else(|| {
+                        self.entity_authority
+                            .seat_occupant(vid, 0)
+                            .and_then(|drv| self.clients.get(&drv))
+                            .filter(|c| c.has_state && c.routing_bucket == client_bucket)
+                            .map(|c| c.latest_state.pos)
+                    })
+                    .or_else(|| {
+                        self.vehicles
+                            .get(&vid)
+                            .and_then(|rec| self.clients.get(&rec.owner))
+                            .filter(|c| c.has_state && c.routing_bucket == client_bucket)
+                            .map(|c| c.latest_state.pos)
+                    })
+            });
+
+        // Single lookup for anticheat validation + locked character model check (0 String clones on happy path!).
+        let locked_model_or_err = {
+            let Some(client) = self.clients.get_mut(&client_id) else {
+                return;
+            };
+            if enable_anticheat
+                && let Err(violation) = client.guard.validate_state_authoritative(
+                    client_id,
+                    &state,
+                    server_in_veh,
+                    tracked_vehicle_pos,
+                    now,
+                )
+            {
+                if violation == AnticheatViolation::PendingSnapBack {
+                    // Drop stale in-flight UDP packet without mutating state or piling up strikes.
+                    return;
+                }
+                let action = client.guard.record_violation(4, &policy, now);
+                let snap_back = if matches!(
+                    violation,
+                    AnticheatViolation::ImpossibleSpeed { .. }
+                        | AnticheatViolation::OutOfWorldBounds { .. }
+                ) {
+                    client
+                        .guard
+                        .last_accepted_pos()
+                        .or_else(|| client.has_state.then_some(client.latest_state.pos))
+                        .map(|pos| (pos, client.latest_state.heading, state.pos))
+                } else {
+                    None
+                };
+                Err((violation, action, client.identity_id.clone(), snap_back))
+            } else {
+                let locked = character_store
+                    .get(client.identity_id.as_str())
+                    .filter(|rec| rec.locked && rec.appearance.ped_model != 0)
+                    .map(|rec| rec.appearance.ped_model);
+                Ok(locked)
+            }
+        };
+
+        let locked_model = match locked_model_or_err {
+            Ok(m) => m,
+            Err((violation, action, identity, snap_back)) => {
+                tracing::warn!(
+                    security_event = "anticheat_violation",
+                    %client_id,
+                    %identity,
+                    ?violation,
+                    "rejected invalid PlayerState"
+                );
+                if let Some((snap_pos, heading, rejected_pos)) = snap_back
+                    && let Some(c) = self.clients.get_mut(&client_id)
+                {
+                    // Set a BOUNDED snap-back target (accepts ONLY packets within 12 m of
+                    // `snap_pos`, drops 1-RTT in-flight packets near `rejected_pos`, and rejects
+                    // arbitrary new teleport targets immediately!).
+                    c.guard.set_snap_back_target_with_origin(
+                        snap_pos,
+                        Some(rejected_pos),
+                        now,
+                        now + Duration::from_secs(3),
+                    );
+                    c.guard.reset_accepted_pos(snap_pos, now);
+                    let _ = self.queue_client_reliable(
+                        client_id,
+                        ReliableLane::Events,
+                        ReliableMsg::ForceTeleport(ForceTeleport {
+                            pos: snap_pos,
+                            heading,
+                            reason: "anticheat snap-back".to_owned(),
+                        }),
+                        now,
+                    );
+                }
+                self.apply_client_strike_action(client_id, "anticheat violation", action);
+                return;
+            }
+        };
+
+        state.player_id = client_id;
+        if let Some(m) = locked_model {
+            state.ped_model = m;
+        }
+
+        // Authoritative vehicle NetEntityId allocation, exclusive seat locking (bucket + 15 m
+        // proximity checked), & driver handoff.
+        let seat_check_pos = state.pos;
+        if state.seat_idx == 0 && (state.veh_model != 0 || state.veh_net_id.is_valid()) {
+            let existing_tracked = state.veh_net_id.is_valid()
+                && (self.entity_authority.vehicle(state.veh_net_id).is_some()
+                    || self.entity_authority.seat_occupant(state.veh_net_id, 0).is_some());
+            if existing_tracked {
+                match self.entity_authority.try_reserve_seat_checked(
+                    client_id,
+                    client_bucket,
+                    seat_check_pos,
+                    state.veh_net_id,
+                    0,
+                ) {
+                    Ok(maybe_transfer) => {
+                        if let Some(transfer) = maybe_transfer {
+                            if self.owner_vehicle.get(&transfer.old_owner) == Some(&transfer.net_id)
+                            {
+                                self.owner_vehicle.remove(&transfer.old_owner);
+                            }
+                            self.owner_vehicle.insert(client_id, transfer.net_id);
+                            self.broadcast_reliable_in_bucket(
+                                client_bucket,
+                                ReliableMsg::OwnershipTransfer(transfer),
+                                None,
+                                now,
+                            );
+                        } else {
+                            self.owner_vehicle.insert(client_id, state.veh_net_id);
+                        }
+                    }
+                    Err(existing_driver) => {
+                        tracing::warn!(
+                            security_event = "seat_collision_rejected",
+                            %client_id,
+                            net_id = state.veh_net_id.0,
+                            seat_idx = 0,
+                            %existing_driver,
+                            "rejected invalid/cross-bucket/distant/duplicate driver seat claim"
+                        );
+                        state.seat_idx = -1;
+                        state.veh_net_id = NetEntityId::NONE;
+                        state.veh_model = 0;
+                    }
+                }
+            } else if state.veh_model != 0 {
+                let net_id = self.ensure_owner_vehicle(client_id, state.veh_model);
+                state.veh_net_id = net_id;
+                let _ = self.entity_authority.try_reserve_seat(client_id, net_id, 0);
+            }
+        } else if state.seat_idx > 0 && state.veh_net_id.is_valid() {
+            if let Err(existing_occupant) = self.entity_authority.try_reserve_seat_checked(
+                client_id,
+                client_bucket,
+                seat_check_pos,
+                state.veh_net_id,
+                state.seat_idx,
+            ) {
+                tracing::warn!(
+                    security_event = "seat_collision_rejected",
+                    %client_id,
+                    net_id = state.veh_net_id.0,
+                    seat_idx = state.seat_idx,
+                    %existing_occupant,
+                    "rejected invalid/cross-bucket/distant/duplicate passenger seat claim"
+                );
+                state.seat_idx = -1;
+                state.veh_net_id = NetEntityId::NONE;
+                state.veh_model = 0;
+            }
+        } else if state.seat_idx < 0 || (state.veh_model == 0 && !state.veh_net_id.is_valid()) {
+            let _ = self.entity_authority.release_player_seat(client_id);
+            if self.owner_vehicle.contains_key(&client_id) {
+                self.release_owner_vehicle(client_id);
+            }
+            state.veh_net_id = NetEntityId::NONE;
+        }
+
+        let pos = state.pos;
+        if let Some(client) = self.clients.get_mut(&client_id) {
+            if state.ped_model != 0 {
+                client.ped_model = state.ped_model;
+            }
+            client.has_state = true;
+            client.latest_state = state;
+        }
+        let now_ms = self.elapsed_ms_u32(now);
+        self.lag_comp.record_sample(client_id, now_ms, pos);
+    }
+
+    fn handle_local_vehicle_state(
+        &mut self,
+        client_id: PlayerId,
+        state: VehicleState,
+        now: Instant,
+    ) {
+        if self.config.enable_anticheat
+            && (state.pos.iter().any(|v| !v.is_finite())
+                || state.pos[0].abs() > MAX_WORLD_XY
+                || state.pos[1].abs() > MAX_WORLD_XY
+                || state.pos[2] < MIN_WORLD_Z
+                || state.pos[2] > MAX_WORLD_Z)
+        {
+            return;
+        }
+        // Rate-limit NEW vehicle entity registrations to prevent entity-table DoS floods.
+        let is_new_spawn =
+            !state.net_id.is_valid() || self.entity_authority.vehicle(state.net_id).is_none();
+        if is_new_spawn {
+            let policy = self.config.rate_limit;
+            let action = match self.clients.get_mut(&client_id) {
+                Some(c) => c.guard.allow_event(&policy, now),
+                None => return,
+            };
+            if action != StrikeAction::Allow {
+                tracing::warn!(
+                    security_event = "vehicle_spawn_rate_limit",
+                    %client_id,
+                    "rate limited new vehicle entity registration"
+                );
+                self.apply_client_strike_action(client_id, "vehicle spawn flood", action);
+                return;
+            }
+            // Cancellable server anti-cheat hook: `OnEntityCreating(src, entityType, modelHash, x, y, z)`.
+            if !self.resource_mgr.catalog().running().is_empty() {
+                let canceled = self
+                    .resource_mgr
+                    .dispatch_server_hook(
+                        "OnEntityCreating",
+                        None,
+                        vec![
+                            ScriptValue::Int(i64::from(client_id.raw())),
+                            ScriptValue::Str("vehicle".to_owned()),
+                            ScriptValue::Int(state.model as i64),
+                            ScriptValue::Float(f64::from(state.pos[0])),
+                            ScriptValue::Float(f64::from(state.pos[1])),
+                            ScriptValue::Float(f64::from(state.pos[2])),
+                        ],
+                    )
+                    .unwrap_or(false);
+                self.flush_script_outputs(now);
+                if canceled {
+                    tracing::info!(
+                        security_event = "entity_creating_canceled",
+                        %client_id,
+                        model_hash = format_args!("0x{:x}", state.model),
+                        "blocked new vehicle spawn via OnEntityCreating CancelEvent()"
+                    );
+                    return;
+                }
+            }
+        }
+        let (sender_bucket, sender_pos, dt_s) = match self.clients.get_mut(&client_id) {
+            Some(c) => {
+                let dt = c
+                    .last_vehicle_state_at
+                    .map_or(1.0, |prev| now.saturating_duration_since(prev).as_secs_f32());
+                c.last_vehicle_state_at = Some(now);
+                (c.routing_bucket, c.has_state.then_some(c.latest_state.pos), dt)
+            }
+            None => return,
+        };
+        let res = if self.config.enable_anticheat {
+            self.entity_authority.register_or_update_checked(
+                client_id,
+                sender_bucket,
+                sender_pos,
+                state,
+                dt_s,
+                &mut self.next_vehicle_id,
+            )
+        } else {
+            self.entity_authority.register_or_update_in_bucket(
+                client_id,
+                sender_bucket,
+                state,
+                &mut self.next_vehicle_id,
+            )
+        };
+        match res {
+            Ok((net_id, created)) => {
+                if created {
+                    self.broadcast_reliable_in_bucket(
+                        sender_bucket,
+                        ReliableMsg::OwnershipTransfer(OwnershipTransfer {
+                            net_id,
+                            old_owner: PlayerId::NONE,
+                            new_owner: client_id,
+                            reason: "entity_created".to_owned(),
+                        }),
+                        None,
+                        now,
+                    );
+                }
+            }
+            Err(VehicleAuthError::NotOwner(actual_owner)) => {
+                tracing::debug!(
+                    %client_id,
+                    %actual_owner,
+                    "dropped LocalVehicleState from non-owner"
+                );
+            }
+            Err(VehicleAuthError::CapacityReached) => {
+                tracing::warn!(
+                    security_event = "vehicle_capacity_cap",
+                    %client_id,
+                    "rejected LocalVehicleState: MAX_AUTHORITATIVE_VEHICLES reached"
+                );
+            }
+            Err(VehicleAuthError::OwnerQuotaReached) => {
+                tracing::warn!(
+                    security_event = "vehicle_owner_quota",
+                    %client_id,
+                    "rejected LocalVehicleState: per-player vehicle creation quota reached"
+                );
+                let policy = self.config.rate_limit;
+                if let Some(action) = self
+                    .clients
+                    .get_mut(&client_id)
+                    .map(|c| c.guard.record_violation(2, &policy, now))
+                {
+                    self.apply_client_strike_action(
+                        client_id,
+                        "vehicle creation quota exceeded",
+                        action,
+                    );
+                }
+            }
+            Err(VehicleAuthError::ImpossibleTeleport { prev_pos }) => {
+                tracing::warn!(
+                    security_event = "vehicle_teleport_rejected",
+                    %client_id,
+                    ?prev_pos,
+                    "rejected impossible vehicle teleport delta"
+                );
+                let policy = self.config.rate_limit;
+                let heading = self
+                    .clients
+                    .get(&client_id)
+                    .map_or(0.0, |c| c.latest_state.heading);
+                if let Some(c) = self.clients.get_mut(&client_id) {
+                    c.guard
+                        .set_snap_back_target(prev_pos, now + Duration::from_secs(3));
+                    c.guard.reset_accepted_pos(prev_pos, now);
+                }
+                let _ = self.queue_client_reliable(
+                    client_id,
+                    ReliableLane::Events,
+                    ReliableMsg::ForceTeleport(ForceTeleport {
+                        pos: prev_pos,
+                        heading,
+                        reason: "vehicle teleport snap-back".to_owned(),
+                    }),
+                    now,
+                );
+                if let Some(action) = self
+                    .clients
+                    .get_mut(&client_id)
+                    .map(|c| c.guard.record_violation(4, &policy, now))
+                {
+                    self.apply_client_strike_action(
+                        client_id,
+                        "vehicle teleport violation",
+                        action,
+                    );
+                }
+            }
+        }
+    }
+
+    fn handle_voice_frame(&mut self, client_id: PlayerId, mut frame: VoiceFrame, now: Instant) {
+        frame.speaker_id = client_id;
+        let (speaker_pos, speaker_bucket) = match self.clients.get(&client_id) {
+            Some(c) => (c.has_state.then_some(c.latest_state.pos), c.routing_bucket),
+            None => return,
+        };
+
+        self.scratch_voice_listeners.clear();
+        for c in self.clients.values() {
+            self.scratch_voice_listeners.push((
+                c.player_id,
+                c.has_state.then_some(c.latest_state.pos),
+                c.routing_bucket,
+            ));
+        }
+
+        if let Err(reason) = self.voice_router.route_recipients_in_bucket_into(
+            client_id,
+            speaker_pos,
+            speaker_bucket,
+            &frame,
+            &self.scratch_voice_listeners,
+            now,
+            &mut self.scratch_voice_recipients,
+        ) {
+            tracing::debug!(%client_id, ?reason, "dropped VoiceFrame");
+            return;
+        }
+
+        // Zero-alloc fan-out: borrow `&frame` directly into `tx_buf` without cloning audio `Vec<u8>`.
+        let socket = &self.socket;
+        let tx_buf = &mut self.tx_buf;
+        let wire_tx_buf = &mut self.wire_tx_buf;
+        let tx_packets = &mut self.tx_packets;
+        for &dest_id in &self.scratch_voice_recipients {
+            let Some(client) = self.clients.get_mut(&dest_id) else {
+                continue;
+            };
+            let hdr = client.reliable.next_unreliable_header();
+            if let Err(err) = encode_voice_frame_into(hdr, &frame, tx_buf) {
+                tracing::error!(%dest_id, %err, "failed to encode voice frame");
+                continue;
+            }
+            send_tx_buf_encrypted(
+                socket,
+                tx_buf,
+                wire_tx_buf,
+                tx_packets,
+                client.addr,
+                &mut client.cipher,
+            );
+        }
+    }
+
+    fn handle_client_reliable(&mut self, client_id: PlayerId, msg: ReliableMsg, now: Instant) {
+        match msg {
+            ReliableMsg::Disconnect { reason } => {
+                self.remove_client(client_id, &reason, now);
+            }
+            ReliableMsg::SetModel { ped_model, .. } => {
+                let policy = self.config.rate_limit;
+                let (action, identity_id) = match self.clients.get_mut(&client_id) {
+                    Some(c) => (c.guard.allow_event(&policy, now), c.identity_id.clone()),
+                    None => return,
+                };
+                if action != StrikeAction::Allow {
+                    tracing::warn!(security_event = "event_rate_limit", %client_id, "rate limited SetModel");
+                    self.apply_client_strike_action(client_id, "event rate limit", action);
+                    return;
+                }
+                if self
+                    .character_store
+                    .get(identity_id.as_str())
+                    .is_some_and(|rec| rec.locked)
+                {
+                    tracing::warn!(
+                        security_event = "locked_character_set_model_rejected",
+                        %client_id,
+                        identity = %identity_id,
+                        "rejected SetModel for RP-locked character"
+                    );
+                    return;
+                }
+                if let Some(client) = self.clients.get_mut(&client_id) {
+                    client.ped_model = ped_model;
+                    client.latest_state.ped_model = ped_model;
+                }
+                self.broadcast_reliable(
+                    ReliableMsg::SetModel {
+                        player_id: client_id,
+                        ped_model,
+                    },
+                    Some(client_id),
+                    now,
+                );
+                tracing::info!(
+                    %client_id,
+                    ped_model = format_args!("0x{ped_model:016x}"),
+                    "player changed model"
+                );
+            }
+            ReliableMsg::Ping {
+                nonce,
+                client_time_ms,
+            } => {
+                let allowed = self
+                    .clients
+                    .get_mut(&client_id)
+                    .is_some_and(|c| c.guard.allow_ping(now));
+                if !allowed {
+                    return;
+                }
+                let server_time_ms = self.elapsed_ms_u32(now);
+                let _ = self.queue_client_reliable(
+                    client_id,
+                    ReliableLane::Events,
+                    ReliableMsg::Pong {
+                        nonce,
+                        client_time_ms,
+                        server_time_ms,
+                    },
+                    now,
+                );
+            }
+            ReliableMsg::Chat { message, .. } => {
+                let policy = self.config.rate_limit;
+                let (action, sender_name) = match self.clients.get_mut(&client_id) {
+                    Some(c) => (c.guard.allow_chat(&policy, now), c.nickname.clone()),
+                    None => return,
+                };
+                if action != StrikeAction::Allow {
+                    tracing::warn!(security_event = "chat_rate_limit", %client_id, "rate limited chat message");
+                    self.apply_client_strike_action(client_id, "chat flood", action);
+                    return;
+                }
+                tracing::info!(%client_id, %sender_name, %message, "[Chat]");
+                self.broadcast_reliable(
+                    ReliableMsg::Chat {
+                        sender_id: client_id,
+                        sender_name,
+                        message,
+                    },
+                    None,
+                    now,
+                );
+            }
+            ReliableMsg::NetEvent {
+                target,
+                name,
+                payload,
+                ..
+            } => {
+                let policy = self.config.rate_limit;
+                let action = match self.clients.get_mut(&client_id) {
+                    Some(c) => c.guard.allow_event(&policy, now),
+                    None => return,
+                };
+                if action != StrikeAction::Allow {
+                    tracing::warn!(security_event = "event_rate_limit", %client_id, %name, "rate limited NetEvent");
+                    self.apply_client_strike_action(client_id, "event flood", action);
+                    return;
+                }
+                self.handle_net_event(client_id, target, name, payload, now);
+            }
+            ReliableMsg::StateBagDelta(delta) => {
+                let policy = self.config.rate_limit;
+                let action = match self.clients.get_mut(&client_id) {
+                    Some(c) => c.guard.allow_event(&policy, now),
+                    None => return,
+                };
+                if action != StrikeAction::Allow {
+                    tracing::warn!(security_event = "state_bag_rate_limit", %client_id, "rate limited StateBagDelta");
+                    self.apply_client_strike_action(client_id, "state bag flood", action);
+                    return;
+                }
+                self.handle_state_bag_write(client_id, delta, now);
+            }
+            ReliableMsg::WeaponFire(mut ev) => {
+                let policy = self.config.rate_limit;
+                let (action, shooter_rtt_ms, shooter_pos, identity_id, shooter_bucket) =
+                    match self.clients.get_mut(&client_id) {
+                        Some(c) => (
+                            c.guard.allow_event(&policy, now),
+                            c.rtt_ms,
+                            c.has_state.then_some(c.latest_state.pos),
+                            c.identity_id.clone(),
+                            c.routing_bucket,
+                        ),
+                        None => return,
+                    };
+                if action != StrikeAction::Allow {
+                    self.apply_client_strike_action(client_id, "weapon fire flood", action);
+                    return;
+                }
+                ev.shooter_id = client_id;
+                let victim_id = ev.claimed_target.unwrap_or(PlayerId::NONE);
+                // Reject dead shooters immediately (unicast DamageAck to shooter only — `SEC-11`).
+                if self.lag_comp.is_dead(client_id) || self.lag_comp.health(client_id) <= 0.0 {
+                    let reject_ack = DamageAck {
+                        shot_seq: ev.shot_seq,
+                        shooter_id: client_id,
+                        victim_id,
+                        weapon_hash: ev.weapon_hash,
+                        accepted: false,
+                        damage: 0.0,
+                        remaining_health: self.lag_comp.health(victim_id),
+                        lethal: false,
+                        hit_pos: ev.claimed_hit_pos,
+                    };
+                    let _ = self.queue_client_reliable(
+                        client_id,
+                        ReliableLane::Events,
+                        ReliableMsg::DamageAck(reject_ack),
+                        now,
+                    );
+                    return;
+                }
+                // Enforce PvP policy and matching routing bucket before validating damage (`P0-13`/`SEC-11`).
+                if victim_id.is_valid() {
+                    let victim_bucket = self.player_routing_bucket(victim_id);
+                    let pvp_blocked = !self.pvp_friendly_fire && self.clients.contains_key(&victim_id);
+                    let bucket_mismatch = victim_bucket.is_some_and(|vb| shooter_bucket != vb);
+                    if pvp_blocked || bucket_mismatch {
+                        let reject_ack = DamageAck {
+                            shot_seq: ev.shot_seq,
+                            shooter_id: client_id,
+                            victim_id,
+                            weapon_hash: ev.weapon_hash,
+                            accepted: false,
+                            damage: 0.0,
+                            remaining_health: self.lag_comp.health(victim_id),
+                            lethal: false,
+                            hit_pos: ev.claimed_hit_pos,
+                        };
+                        let _ = self.queue_client_reliable(
+                            client_id,
+                            ReliableLane::Events,
+                            ReliableMsg::DamageAck(reject_ack),
+                            now,
+                        );
+                        return;
+                    }
+                }
+                if self.config.disable_sp_economy
+                    && ev.weapon_hash != 0
+                    && !self.economy.owns_weapon(identity_id.as_str(), ev.weapon_hash)
+                {
+                    tracing::warn!(
+                        security_event = "unowned_weapon_fire",
+                        %client_id,
+                        identity = %identity_id,
+                        weapon_hash = format_args!("0x{:08x}", ev.weapon_hash),
+                        "rejected WeaponFire for unowned weapon"
+                    );
+                    let reject_ack = DamageAck {
+                        shot_seq: ev.shot_seq,
+                        shooter_id: client_id,
+                        victim_id,
+                        weapon_hash: ev.weapon_hash,
+                        accepted: false,
+                        damage: 0.0,
+                        remaining_health: self.lag_comp.health(victim_id),
+                        lethal: false,
+                        hit_pos: ev.claimed_hit_pos,
+                    };
+                    let _ = self.queue_client_reliable(
+                        client_id,
+                        ReliableLane::Events,
+                        ReliableMsg::DamageAck(reject_ack),
+                        now,
+                    );
+                    if let Some(strike_act) = self
+                        .clients
+                        .get_mut(&client_id)
+                        .map(|c| c.guard.record_violation(4, &policy, now))
+                    {
+                        self.apply_client_strike_action(
+                            client_id,
+                            "unowned weapon fire spoof",
+                            strike_act,
+                        );
+                    }
+                    return;
+                }
+                let now_ms = self.elapsed_ms_u32(now);
+                if self.config.enable_anticheat
+                    && !self
+                        .lag_comp
+                        .check_fire_rate(client_id, ev.weapon_hash, now_ms)
+                {
+                    tracing::warn!(
+                        security_event = "rapid_fire_rejected",
+                        %client_id,
+                        identity = %identity_id,
+                        weapon_hash = format_args!("0x{:08x}", ev.weapon_hash),
+                        "rejected WeaponFire violating minimum fire interval"
+                    );
+                    let reject_ack = DamageAck {
+                        shot_seq: ev.shot_seq,
+                        shooter_id: client_id,
+                        victim_id,
+                        weapon_hash: ev.weapon_hash,
+                        accepted: false,
+                        damage: 0.0,
+                        remaining_health: self.lag_comp.health(victim_id),
+                        lethal: false,
+                        hit_pos: ev.claimed_hit_pos,
+                    };
+                    let _ = self.queue_client_reliable(
+                        client_id,
+                        ReliableLane::Events,
+                        ReliableMsg::DamageAck(reject_ack),
+                        now,
+                    );
+                    if let Some(strike_act) = self
+                        .clients
+                        .get_mut(&client_id)
+                        .map(|c| c.guard.record_violation(2, &policy, now))
+                    {
+                        self.fire_suspicious_action(
+                            client_id,
+                            "rapid_fire",
+                            &format!("weapon=0x{:08x}", ev.weapon_hash),
+                            now,
+                        );
+                        self.apply_client_strike_action(
+                            client_id,
+                            "rapid fire rate limit",
+                            strike_act,
+                        );
+                    }
+                    return;
+                }
+                let ack = match self
+                    .lag_comp
+                    .preview_shot(&ev, shooter_pos, shooter_rtt_ms, now_ms)
+                {
+                    Ok(hit) => {
+                        // Cancellable server anti-cheat hook:
+                        // `OnWeaponDamage(attacker, victim, weaponHash, damage, hitBone)`.
+                        let canceled = if !self.resource_mgr.catalog().running().is_empty() {
+                            let c = self
+                                .resource_mgr
+                                .dispatch_server_hook(
+                                    "OnWeaponDamage",
+                                    None,
+                                    vec![
+                                        ScriptValue::Int(i64::from(hit.shooter_id.raw())),
+                                        ScriptValue::Int(i64::from(hit.victim_id.raw())),
+                                        ScriptValue::Int(i64::from(hit.weapon_hash)),
+                                        ScriptValue::Float(f64::from(hit.damage)),
+                                        ScriptValue::Int(i64::from(hit.hit_bone)),
+                                    ],
+                                )
+                                .unwrap_or(false);
+                            self.flush_script_outputs(now);
+                            c
+                        } else {
+                            false
+                        };
+                        if canceled {
+                            DamageAck {
+                                shot_seq: hit.shot_seq,
+                                shooter_id: hit.shooter_id,
+                                victim_id: hit.victim_id,
+                                weapon_hash: hit.weapon_hash,
+                                accepted: false,
+                                damage: 0.0,
+                                remaining_health: self.lag_comp.health(hit.victim_id),
+                                lethal: false,
+                                hit_pos: hit.hit_pos,
+                            }
+                        } else {
+                            self.lag_comp.apply_validated_hit(hit)
+                        }
+                    }
+                    Err(reject_ack) => reject_ack,
+                };
+                if ack.accepted {
+                    self.broadcast_reliable_in_bucket(
+                        shooter_bucket,
+                        ReliableMsg::DamageAck(ack.clone()),
+                        None,
+                        now,
+                    );
+                } else {
+                    // Rejected DamageAck sent UNICAST to shooter only (never leaks cross-bucket or amplifies N×!).
+                    let _ = self.queue_client_reliable(
+                        client_id,
+                        ReliableLane::Events,
+                        ReliableMsg::DamageAck(ack.clone()),
+                        now,
+                    );
+                }
+                if ack.accepted && ack.lethal {
+                    let victim_pos = self
+                        .clients
+                        .get(&ack.victim_id)
+                        .map_or(ack.hit_pos, |c| c.latest_state.pos);
+                    self.broadcast_reliable_in_bucket(
+                        shooter_bucket,
+                        ReliableMsg::PlayerDied(PlayerDied {
+                            player_id: ack.victim_id,
+                            killer_id: Some(client_id),
+                            weapon_hash: ack.weapon_hash,
+                            pos: victim_pos,
+                        }),
+                        None,
+                        now,
+                    );
+                    self.trigger_server_respawn(ack.victim_id, now);
+                }
+            }
+            ReliableMsg::PlayerDied(mut died) => {
+                let policy = self.config.rate_limit;
+                let (action, last_self_report, client_bucket) =
+                    match self.clients.get_mut(&client_id) {
+                        Some(c) => (
+                            c.guard.allow_event(&policy, now),
+                            c.last_self_death_report,
+                            c.routing_bucket,
+                        ),
+                        None => return,
+                    };
+                if action != StrikeAction::Allow {
+                    self.apply_client_strike_action(client_id, "death event flood", action);
+                    return;
+                }
+                let server_confirmed_dead =
+                    self.lag_comp.is_dead(client_id) || self.lag_comp.health(client_id) <= 0.0;
+                let env_cooldown_ok = last_self_report.is_none_or(|prev| {
+                    now.saturating_duration_since(prev) >= Duration::from_secs(10)
+                });
+                if !server_confirmed_dead && !env_cooldown_ok {
+                    tracing::warn!(
+                        security_event = "spoofed_player_died",
+                        %client_id,
+                        "ignored rapid self-reported PlayerDied while player is alive"
+                    );
+                    return;
+                }
+                if let Some(c) = self.clients.get_mut(&client_id) {
+                    c.last_self_death_report = Some(now);
+                }
+                died.player_id = client_id;
+                self.broadcast_reliable_in_bucket(
+                    client_bucket,
+                    ReliableMsg::PlayerDied(died),
+                    None,
+                    now,
+                );
+                if self.sp_switches.server_controls_respawn {
+                    self.trigger_server_respawn(client_id, now);
+                } else if server_confirmed_dead
+                    && let Some(client) = self.clients.get_mut(&client_id)
+                {
+                    // Only grant hospital respawn teleport grace when death is server-verified
+                    // (never granting free unlimited teleport grace on live self-reports — `SEC-02`).
+                    client
+                        .guard
+                        .grant_teleport_grace(now + Duration::from_secs(10));
+                }
+            }
+            ReliableMsg::AnimSync(mut anim) => {
+                let policy = self.config.rate_limit;
+                let action = match self.clients.get_mut(&client_id) {
+                    Some(c) => c.guard.allow_event(&policy, now),
+                    None => return,
+                };
+                if action != StrikeAction::Allow {
+                    self.apply_client_strike_action(client_id, "anim sync flood", action);
+                    return;
+                }
+                anim.player_id = client_id;
+                self.broadcast_reliable(ReliableMsg::AnimSync(anim), Some(client_id), now);
+            }
+            ReliableMsg::DoorState(door) => {
+                let policy = self.config.rate_limit;
+                let (action, actor_pos, is_admin) = match self.clients.get_mut(&client_id) {
+                    Some(c) => {
+                        let act = c.guard.allow_event(&policy, now);
+                        let pos = c.has_state.then_some(c.latest_state.pos);
+                        let adm = is_authorized_admin(
+                            &c.identity_id,
+                            c.addr.ip(),
+                            &self.config.admin_identities,
+                            self.config.allow_loopback_admin,
+                        );
+                        (act, pos, adm)
+                    }
+                    None => return,
+                };
+                if action != StrikeAction::Allow {
+                    self.apply_client_strike_action(client_id, "door event flood", action);
+                    return;
+                }
+                match self
+                    .world_state
+                    .validate_and_set_door(door, actor_pos, is_admin)
+                {
+                    Ok(canonical) => {
+                        self.broadcast_reliable(ReliableMsg::DoorState(canonical), None, now);
+                    }
+                    Err(dist_m) => {
+                        tracing::warn!(
+                            security_event = "door_distance_violation",
+                            %client_id,
+                            dist_m,
+                            "rejected remote DoorState beyond 12 m interaction radius"
+                        );
+                        if let Some(strike_act) = self
+                            .clients
+                            .get_mut(&client_id)
+                            .map(|c| c.guard.record_violation(3, &policy, now))
+                        {
+                            self.apply_client_strike_action(
+                                client_id,
+                                "remote door interaction spoof",
+                                strike_act,
+                            );
+                        }
+                    }
+                }
+            }
+            ReliableMsg::CharacterCreate(req) => {
+                let policy = self.config.rate_limit;
+                let (action, identity_id) = match self.clients.get_mut(&client_id) {
+                    Some(c) => (c.guard.allow_event(&policy, now), c.identity_id.clone()),
+                    None => return,
+                };
+                if action != StrikeAction::Allow {
+                    self.apply_client_strike_action(client_id, "character create flood", action);
+                    return;
+                }
+                let res = self
+                    .character_store
+                    .create_character(identity_id.as_str(), &req);
+                let reply_pkt = self
+                    .clients
+                    .get_mut(&client_id)
+                    .map(|c| c.reliable.queue_reliable(ReliableMsg::CharacterResult(res.clone()), now));
+                if let Some(pkt) = reply_pkt {
+                    self.send_to_client_id(client_id, &pkt);
+                }
+                if res.accepted
+                    && let Some(app) = &res.appearance
+                {
+                    self.persist_character(identity_id.as_str());
+                    if let Some(client) = self.clients.get_mut(&client_id) {
+                        client.ped_model = app.ped_model;
+                        client.latest_state.ped_model = app.ped_model;
+                    }
+                    let bag_delta = self.state_bags.apply_authoritative(
+                        BagTarget::Player(client_id),
+                        CHARACTER_BAG_KEY,
+                        BagValue::Str(app.to_state_bag_json()),
+                        true,
+                    );
+                    self.broadcast_reliable(ReliableMsg::StateBagDelta(bag_delta), None, now);
+                    // Auto-return from private Creator bucket (`10_000 + id`) to default world bucket `0`!
+                    let creator_bucket = CREATOR_ROUTING_BUCKET_BASE + u32::from(client_id.raw());
+                    if self.config.isolate_character_creator_bucket
+                        && self.player_routing_bucket(client_id) == Some(creator_bucket)
+                    {
+                        self.set_player_routing_bucket(client_id, DEFAULT_ROUTING_BUCKET);
+                    }
+                }
+            }
+            ReliableMsg::ShopAppearance(req) => {
+                let policy = self.config.rate_limit;
+                let (action, identity_id, has_state, player_pos) =
+                    match self.clients.get_mut(&client_id) {
+                        Some(c) => (
+                            c.guard.allow_event(&policy, now),
+                            c.identity_id.clone(),
+                            c.has_state,
+                            c.latest_state.pos,
+                        ),
+                        None => return,
+                    };
+                if action != StrikeAction::Allow {
+                    self.apply_client_strike_action(client_id, "shop appearance flood", action);
+                    return;
+                }
+                let res = if !has_state {
+                    let existing = self.character_store.get(identity_id.as_str());
+                    CharacterResult {
+                        accepted: false,
+                        locked: existing.is_some_and(|r| r.locked),
+                        appearance: existing.map(|r| r.appearance.clone()),
+                        reason: "player position not yet synchronized".to_owned(),
+                    }
+                } else {
+                    self.character_store.apply_shop_appearance(
+                        identity_id.as_str(),
+                        player_pos,
+                        &req,
+                    )
+                };
+                let reply_pkt = self
+                    .clients
+                    .get_mut(&client_id)
+                    .map(|c| c.reliable.queue_reliable(ReliableMsg::CharacterResult(res.clone()), now));
+                if let Some(pkt) = reply_pkt {
+                    self.send_to_client_id(client_id, &pkt);
+                }
+                if res.accepted
+                    && let Some(app) = &res.appearance
+                {
+                    self.persist_character(identity_id.as_str());
+                    let bag_delta = self.state_bags.apply_authoritative(
+                        BagTarget::Player(client_id),
+                        CHARACTER_BAG_KEY,
+                        BagValue::Str(app.to_state_bag_json()),
+                        true,
+                    );
+                    self.broadcast_reliable(ReliableMsg::StateBagDelta(bag_delta), None, now);
+                    // Auto-return from private Creator bucket (`10_000 + id`) to default world bucket `0`!
+                    let creator_bucket = CREATOR_ROUTING_BUCKET_BASE + u32::from(client_id.raw());
+                    if self.config.isolate_character_creator_bucket
+                        && self.player_routing_bucket(client_id) == Some(creator_bucket)
+                    {
+                        self.set_player_routing_bucket(client_id, DEFAULT_ROUTING_BUCKET);
+                    }
+                }
+            }
+            ReliableMsg::Hello { .. }
+            | ReliableMsg::Welcome { .. }
+            | ReliableMsg::PlayerJoin { .. }
+            | ReliableMsg::PlayerLeave { .. }
+            | ReliableMsg::Pong { .. }
+            | ReliableMsg::OwnershipTransfer(_)
+            | ReliableMsg::DamageAck(_)
+            | ReliableMsg::ServerRespawn(_)
+            | ReliableMsg::StateBagBatch(_)
+            | ReliableMsg::WorldEnvState(_)
+            | ReliableMsg::CharacterResult(_)
+            | ReliableMsg::ResourceManifest(_)
+            | ReliableMsg::ForceTeleport(_) => {}
+        }
+    }
+
+    fn handle_net_event(
+        &mut self,
+        sender_id: PlayerId,
+        target: EventTarget,
+        name: String,
+        payload: Vec<u8>,
+        now: Instant,
+    ) {
+        // Authenticate ALL `admin:*` events case-insensitively (`SEC-22`).
+        let name_lc = name.to_ascii_lowercase();
+        if name_lc.starts_with("admin:") {
+            let Some((identity_id, src_ip)) = self
+                .clients
+                .get(&sender_id)
+                .map(|c| (c.identity_id.clone(), c.addr.ip()))
+            else {
+                return;
+            };
+            if !is_authorized_admin(
+                &identity_id,
+                src_ip,
+                &self.config.admin_identities,
+                self.config.allow_loopback_admin,
+            ) {
+                tracing::warn!(
+                    security_event = "unauthorized_admin",
+                    %sender_id,
+                    identity = %identity_id,
+                    %src_ip,
+                    event = %name,
+                    "rejected unauthorized admin NetEvent"
+                );
+                let policy = self.config.rate_limit;
+                if let Some(action) = self
+                    .clients
+                    .get_mut(&sender_id)
+                    .map(|c| c.guard.record_violation(5, &policy, now))
+                {
+                    self.apply_client_strike_action(sender_id, "unauthorized admin attempt", action);
+                }
+                return;
+            }
+        }
+
+        // Built-in admin / stress-test events (shared contract with F10 -> Multiplayer UI).
+        if name == EVENT_ADMIN_BOT_ADD {
+            if let Some((mode, count)) = decode_admin_bot_add(&payload) {
+                let spawned = self.add_bots(mode, count, 0);
+                tracing::info!(
+                    %sender_id,
+                    %mode,
+                    requested = count,
+                    spawned,
+                    total_bots = self.bots.len(),
+                    "handled admin:bot_add"
+                );
+            } else {
+                tracing::warn!(%sender_id, len = payload.len(), "invalid admin:bot_add payload");
+            }
+            return;
+        }
+        if name == EVENT_ADMIN_BOT_CLEAR {
+            let cleared = self.clear_bots();
+            tracing::info!(%sender_id, cleared, "handled admin:bot_clear");
+            return;
+        }
+
+        // General resource-based NetEvent routing.
+        match target {
+            EventTarget::Server => {
+                tracing::debug!(%sender_id, %name, bytes = payload.len(), "received server NetEvent");
+                if !self.resource_mgr.catalog().running().is_empty() {
+                    self.sync_script_snapshot();
+                    if let Err(err) = self
+                        .resource_mgr
+                        .dispatch_client_net_event(sender_id, &name, &payload)
+                    {
+                        tracing::warn!(%sender_id, event = %name, %err, "Lua server NetEvent error");
+                    }
+                    self.flush_script_outputs(now);
+                }
+            }
+            EventTarget::Broadcast => {
+                let (is_admin, sender_bucket) = match self.clients.get(&sender_id) {
+                    Some(c) => (
+                        is_authorized_admin(
+                            &c.identity_id,
+                            c.addr.ip(),
+                            &self.config.admin_identities,
+                            self.config.allow_loopback_admin,
+                        ),
+                        c.routing_bucket,
+                    ),
+                    None => return,
+                };
+                if !is_admin
+                    && !is_allowed_client_relay_event(
+                        &name,
+                        &self.config.client_relay_event_allowlist,
+                    )
+                {
+                    tracing::warn!(
+                        security_event = "disallowed_relay_event",
+                        %sender_id,
+                        event = %name,
+                        "rejected non-allowlisted client Broadcast NetEvent"
+                    );
+                    let policy = self.config.rate_limit;
+                    if let Some(action) = self
+                        .clients
+                        .get_mut(&sender_id)
+                        .map(|c| c.guard.record_violation(4, &policy, now))
+                    {
+                        self.apply_client_strike_action(
+                            sender_id,
+                            "disallowed client relay event",
+                            action,
+                        );
+                    }
+                    return;
+                }
+                let msg = ReliableMsg::NetEvent {
+                    target: EventTarget::Broadcast,
+                    sender_id,
+                    name,
+                    payload,
+                };
+                if is_admin {
+                    self.broadcast_reliable(msg, Some(sender_id), now);
+                } else {
+                    self.broadcast_reliable_in_bucket(sender_bucket, msg, Some(sender_id), now);
+                }
+            }
+            EventTarget::Player(dest_id) => {
+                let (is_admin, sender_bucket) = match self.clients.get(&sender_id) {
+                    Some(c) => (
+                        is_authorized_admin(
+                            &c.identity_id,
+                            c.addr.ip(),
+                            &self.config.admin_identities,
+                            self.config.allow_loopback_admin,
+                        ),
+                        c.routing_bucket,
+                    ),
+                    None => return,
+                };
+                if !is_admin
+                    && !is_allowed_client_relay_event(
+                        &name,
+                        &self.config.client_relay_event_allowlist,
+                    )
+                {
+                    tracing::warn!(
+                        security_event = "disallowed_relay_event",
+                        %sender_id,
+                        %dest_id,
+                        event = %name,
+                        "rejected non-allowlisted client Player NetEvent"
+                    );
+                    let policy = self.config.rate_limit;
+                    if let Some(action) = self
+                        .clients
+                        .get_mut(&sender_id)
+                        .map(|c| c.guard.record_violation(4, &policy, now))
+                    {
+                        self.apply_client_strike_action(
+                            sender_id,
+                            "disallowed client relay event",
+                            action,
+                        );
+                    }
+                    return;
+                }
+                if !is_admin
+                    && self
+                        .clients
+                        .get(&dest_id)
+                        .is_some_and(|dest| dest.routing_bucket != sender_bucket)
+                {
+                    return;
+                }
+                let _ = self.queue_client_reliable(
+                    dest_id,
+                    ReliableLane::Events,
+                    ReliableMsg::NetEvent {
+                        target: EventTarget::Player(dest_id),
+                        sender_id,
+                        name,
+                        payload,
+                    },
+                    now,
+                );
+            }
+        }
+    }
+
+    fn handle_state_bag_write(
+        &mut self,
+        sender_id: PlayerId,
+        delta: StateBagDelta,
+        now: Instant,
+    ) {
+        let Some((identity_id, src_ip)) = self
+            .clients
+            .get(&sender_id)
+            .map(|c| (c.identity_id.clone(), c.addr.ip()))
+        else {
+            return;
+        };
+        let is_admin = is_authorized_admin(
+            &identity_id,
+            src_ip,
+            &self.config.admin_identities,
+            self.config.allow_loopback_admin,
+        );
+        let authorized = match delta.target {
+            BagTarget::Global => is_admin,
+            BagTarget::Player(target_id) => {
+                is_admin
+                    || (target_id == sender_id && is_client_writable_player_bag_key(&delta.key))
+            }
+            BagTarget::Entity(net_id) => {
+                is_admin
+                    || ((self
+                        .vehicles
+                        .get(&net_id)
+                        .is_some_and(|v| v.owner == sender_id)
+                        || self.entity_authority.owner_of(net_id) == Some(sender_id))
+                        && is_client_writable_entity_bag_key(&delta.key))
+            }
+        };
+        if !authorized {
+            tracing::warn!(
+                security_event = "unauthorized_state_bag",
+                %sender_id,
+                identity = %identity_id,
+                target = ?delta.target,
+                key = %delta.key,
+                "rejected unauthorized State Bag write"
+            );
+            let policy = self.config.rate_limit;
+            if let Some(action) = self
+                .clients
+                .get_mut(&sender_id)
+                .map(|c| c.guard.record_violation(4, &policy, now))
+            {
+                self.apply_client_strike_action(sender_id, "unauthorized state bag write", action);
+            }
+            return;
+        }
+
+        // Route unprivileged client writes through per-player & global client quotas so a
+        // single client can NEVER exhaust server-authoritative State Bags (`SEC-10`).
+        if is_admin {
+            if let Some(canonical) = self.state_bags.try_apply_authoritative_if_changed(
+                delta.target,
+                delta.key,
+                delta.value,
+                delta.replicated,
+            ) && canonical.replicated
+            {
+                self.pending_state_bag_deltas
+                    .insert((canonical.target, canonical.key.clone()), canonical);
+            }
+        } else {
+            match self.state_bags.apply_client_write_with_quota(
+                sender_id,
+                delta.target,
+                delta.key,
+                delta.value,
+                MAX_CLIENT_KEYS_PER_PLAYER,
+                MAX_CLIENT_BAG_VALUE_BYTES,
+            ) {
+                Ok(Some(canonical)) => {
+                    if canonical.replicated {
+                        self.pending_state_bag_deltas
+                            .insert((canonical.target, canonical.key.clone()), canonical);
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        security_event = "state_bag_quota_exceeded",
+                        %sender_id,
+                        identity = %identity_id,
+                        %err,
+                        "rejected client State Bag write exceeding quota"
+                    );
+                    let policy = self.config.rate_limit;
+                    if let Some(action) = self
+                        .clients
+                        .get_mut(&sender_id)
+                        .map(|c| c.guard.record_violation(3, &policy, now))
+                    {
+                        self.apply_client_strike_action(
+                            sender_id,
+                            "state bag quota exceeded",
+                            action,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn flush_pending_state_bags(&mut self, now: Instant) {
+        if self.pending_state_bag_deltas.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending_state_bag_deltas);
+        if pending.len() == 1 {
+            if let Some((_, delta)) = pending.into_iter().next() {
+                self.broadcast_reliable(ReliableMsg::StateBagDelta(delta), None, now);
+            }
+            return;
+        }
+
+        // Pack dirty State Bag deltas into MTU-safe `StateBagBatch` datagrams (`<= MAX_PACKET_SIZE`),
+        // collapsing N per-tick mutations into 1 encrypted UDP packet per client!
+        let max_body = MAX_PACKET_SIZE.saturating_sub(PACKET_HEADER_SIZE + 2);
+        let mut batch: Vec<StateBagDelta> = Vec::with_capacity(pending.len().min(MAX_STATE_BAGS_PER_BATCH));
+        let mut batch_bytes = 0usize;
+
+        for (_, delta) in pending {
+            let item_bytes = estimate_state_bag_delta_wire_len(&delta);
+            if !batch.is_empty()
+                && (batch.len() >= MAX_STATE_BAGS_PER_BATCH || batch_bytes + item_bytes > max_body)
+            {
+                let to_send = std::mem::take(&mut batch);
+                batch_bytes = 0;
+                if to_send.len() == 1 {
+                    if let Some(single) = to_send.into_iter().next() {
+                        self.broadcast_reliable(ReliableMsg::StateBagDelta(single), None, now);
+                    }
+                } else {
+                    self.broadcast_reliable(ReliableMsg::StateBagBatch(to_send), None, now);
+                }
+            }
+            batch_bytes += item_bytes;
+            batch.push(delta);
+        }
+
+        if batch.len() == 1 {
+            if let Some(single) = batch.into_iter().next() {
+                self.broadcast_reliable(ReliableMsg::StateBagDelta(single), None, now);
+            }
+        } else if !batch.is_empty() {
+            self.broadcast_reliable(ReliableMsg::StateBagBatch(batch), None, now);
+        }
+    }
+
+    fn update_bots(&mut self, now: Instant) {
+        if self.bots.is_empty() {
+            return;
+        }
+        let elapsed_s = now.saturating_duration_since(self.started_at).as_secs_f32();
+        let tick_ms = self.elapsed_ms_u32(now);
+
+        let first_real_player_pos = self
+            .clients
+            .values()
+            .find(|c| c.has_state)
+            .map(|c| c.latest_state.pos);
+
+        let anchor_state = self
+            .clients
+            .values()
+            .find(|c| c.has_state)
+            .or_else(|| self.clients.values().next())
+            .map(|c| c.latest_state.clone())
+            .unwrap_or_default();
+
+        let anchor_pos = anchor_state.pos;
+        let anchor_heading = anchor_state.heading;
+        let anchor_vel = anchor_state.vel;
+        let anchor_driving = anchor_state.veh_model != 0 && anchor_state.seat_idx >= 0;
+
+        let orbit_total = self
+            .bots
+            .values()
+            .filter(|b| b.mode == BotMode::Orbit)
+            .count()
+            .max(1);
+
+        self.scratch_mirror_ids.clear();
+        for b in self.bots.values() {
+            if b.mode == BotMode::Mirror {
+                self.scratch_mirror_ids.push(b.player_id);
+            }
+        }
+        self.scratch_mirror_vehs.clear();
+        for i in 0..self.scratch_mirror_ids.len() {
+            let bot_id = self.scratch_mirror_ids[i];
+            if anchor_driving {
+                let net_id = self.ensure_owner_vehicle(bot_id, anchor_state.veh_model);
+                self.scratch_mirror_vehs.push((bot_id, net_id));
+            } else if self.owner_vehicle.contains_key(&bot_id) {
+                self.release_owner_vehicle(bot_id);
+            }
+        }
+
+        let mut mirror_idx = 0usize;
+        let mut orbit_idx = 0usize;
+
+        for bot in self.bots.values_mut() {
+            bot.seq = bot.seq.wrapping_add(1).max(1);
+            bot.latest_state.player_id = bot.player_id;
+            bot.latest_state.seq = bot.seq;
+            bot.latest_state.tick_ms = tick_ms;
+            bot.latest_state.ped_model = bot.ped_model;
+            bot.latest_state.flags = 0;
+            bot.latest_state.seat_idx = -1;
+            bot.latest_state.veh_net_id = NetEntityId::NONE;
+            bot.latest_state.veh_model = 0;
+            bot.latest_state.veh_pos = [0.0; 3];
+            bot.latest_state.veh_heading = 0.0;
+
+            match bot.mode {
+                BotMode::Mirror => {
+                    if anchor_driving {
+                        let (sin_h, cos_h) = anchor_state.veh_heading.sin_cos();
+                        let lat = 5.0 * (mirror_idx as f32 + 1.0);
+                        let veh_pos = [
+                            anchor_state.veh_pos[0] + lat * cos_h,
+                            anchor_state.veh_pos[1] + lat * sin_h,
+                            anchor_state.veh_pos[2],
+                        ];
+                        bot.latest_state.pos = veh_pos;
+                        bot.latest_state.heading = anchor_state.veh_heading;
+                        bot.latest_state.vel = anchor_vel;
+                        bot.latest_state.flags = player_flags::IN_VEHICLE;
+                        bot.latest_state.veh_net_id = self
+                            .scratch_mirror_vehs
+                            .iter()
+                            .find_map(|&(id, nid)| (id == bot.player_id).then_some(nid))
+                            .unwrap_or(NetEntityId::NONE);
+                        bot.latest_state.veh_model = anchor_state.veh_model;
+                        bot.latest_state.veh_pos = veh_pos;
+                        bot.latest_state.veh_heading = anchor_state.veh_heading;
+                        bot.latest_state.seat_idx = 0;
+                    } else {
+                        let offset_x = 3.0 * (mirror_idx as f32 + 1.0);
+                        bot.latest_state.pos = [
+                            anchor_pos[0] + offset_x,
+                            anchor_pos[1],
+                            anchor_pos[2],
+                        ];
+                        bot.latest_state.heading = anchor_heading;
+                        bot.latest_state.vel = anchor_vel;
+                    }
+                    mirror_idx += 1;
+                }
+                BotMode::Orbit => {
+                    let radius = 4.0f32;
+                    let speed = 3.0f32;
+                    let omega = speed / radius;
+                    let phase = (orbit_idx as f32) * (TAU / orbit_total as f32);
+                    let angle = elapsed_s * omega + phase;
+                    let (sin_a, cos_a) = angle.sin_cos();
+                    let vx = -speed * sin_a;
+                    let vy = speed * cos_a;
+                    bot.latest_state.pos = [
+                        anchor_pos[0] + radius * cos_a,
+                        anchor_pos[1] + radius * sin_a,
+                        anchor_pos[2],
+                    ];
+                    bot.latest_state.vel = [vx, vy, 0.0];
+                    // host engine forward vector is (-sin(h), cos(h)): 0 = +Y North, +PI/2 = -X West.
+                    bot.latest_state.heading = (-vx).atan2(vy);
+                    orbit_idx += 1;
+                }
+                BotMode::Crowd => {
+                    bot.roam.step(now, first_real_player_pos);
+                    bot.latest_state.pos = bot.roam.pos;
+                    bot.latest_state.vel = bot.roam.vel;
+                    bot.latest_state.heading = bot.roam.heading;
+                }
+            }
+        }
+        // Record bot positions in lag-compensation history so shots at bots validate accurately (`P0-13`).
+        let bot_now_ms = self.elapsed_ms_u32(now);
+        for bot in self.bots.values() {
+            self.lag_comp
+                .record_sample(bot.player_id, bot_now_ms, bot.latest_state.pos);
+        }
+    }
+
+    fn ensure_owner_vehicle(&mut self, owner: PlayerId, model: u64) -> NetEntityId {
+        let (bucket, pos, heading) = self
+            .clients
+            .get(&owner)
+            .map(|c| (c.routing_bucket, c.latest_state.pos, c.latest_state.heading))
+            .or_else(|| {
+                self.bots
+                    .get(&owner)
+                    .map(|b| (b.routing_bucket, b.latest_state.pos, b.latest_state.heading))
+            })
+            .unwrap_or((DEFAULT_ROUTING_BUCKET, [0.0; 3], 0.0));
+
+        // Unify driver `StateSnapshot.veh_net_id` and `VehicleSnapshot.net_id` under `EntityAuthority` (`P0-08`).
+        if let Ok(net_id) = self.entity_authority.ensure_driver_vehicle(
+            owner,
+            bucket,
+            model,
+            pos,
+            heading,
+            &mut self.next_vehicle_id,
+        ) {
+            self.owner_vehicle.insert(owner, net_id);
+            self.vehicles.insert(net_id, VehicleRecord { owner, model });
+            return net_id;
+        }
+
+        let net_id = match self.owner_vehicle.get(&owner).copied() {
+            Some(existing)
+                if self
+                    .vehicles
+                    .get(&existing)
+                    .is_some_and(|v| v.model == model) =>
+            {
+                existing
+            }
+            Some(old) => {
+                self.vehicles.remove(&old);
+                let id = self.alloc_vehicle_id();
+                self.owner_vehicle.insert(owner, id);
+                id
+            }
+            None => {
+                let id = self.alloc_vehicle_id();
+                self.owner_vehicle.insert(owner, id);
+                id
+            }
+        };
+        self.vehicles.insert(net_id, VehicleRecord { owner, model });
+        net_id
+    }
+
+    fn trigger_server_respawn(&mut self, player_id: PlayerId, now: Instant) {
+        let Some(ped_model) = self.clients.get(&player_id).map(|c| c.ped_model) else {
+            return;
+        };
+        let respawn = self.world_state.build_respawn(player_id, ped_model);
+        self.lag_comp.reset_player_health(player_id, respawn.health);
+        if let Some(client) = self.clients.get_mut(&player_id) {
+            client.guard.grant_teleport_grace(now + Duration::from_secs(5));
+            client.guard.reset_accepted_pos(respawn.pos, now);
+            client.latest_state.pos = respawn.pos;
+            client.latest_state.heading = respawn.heading;
+            client.latest_state.vel = [0.0; 3];
+            client.has_state = true;
+        }
+        let now_ms = self.elapsed_ms_u32(now);
+        self.lag_comp.record_sample(player_id, now_ms, respawn.pos);
+        self.broadcast_reliable(ReliableMsg::ServerRespawn(respawn), None, now);
+    }
+
+    fn step_world_sync(&mut self, now: Instant) {
+        let now_ms = self.elapsed_ms_u32(now);
+        self.scratch_player_positions.clear();
+        for c in self.clients.values() {
+            if c.has_state {
+                self.scratch_player_positions
+                    .push((c.player_id, c.latest_state.pos, c.routing_bucket));
+            }
+        }
+
+        for &(pid, pos, _) in &self.scratch_player_positions {
+            self.lag_comp.record_sample(pid, now_ms, pos);
+        }
+
+        if !self.entity_authority.is_empty() {
+            self.entity_authority
+                .check_distance_migrations_in_bucket_into(
+                    &self.scratch_player_positions,
+                    &mut self.scratch_migrations,
+                );
+            if !self.scratch_migrations.is_empty() {
+                let mut migrations = std::mem::take(&mut self.scratch_migrations);
+                for transfer in migrations.drain(..) {
+                    self.broadcast_reliable(ReliableMsg::OwnershipTransfer(transfer), None, now);
+                }
+                self.scratch_migrations = migrations;
+            }
+        }
+
+        if self
+            .world_state
+            .advance_clock(self.tick_interval.as_secs_f32())
+            && !self.clients.is_empty()
+        {
+            self.broadcast_reliable(
+                ReliableMsg::WorldEnvState(self.world_state.env().clone()),
+                None,
+                now,
+            );
+        }
+
+        if !self.resource_mgr.catalog().running().is_empty() {
+            self.sync_script_snapshot();
+            let dt_ms = self.tick_interval.as_millis().min(u128::from(u32::MAX)) as u32;
+            if let Err(err) = self.resource_mgr.tick(dt_ms) {
+                tracing::debug!(%err, "Lua resource tick isolated error");
+            }
+            self.flush_script_outputs(now);
+        }
+    }
+
+    fn broadcast_snapshots_and_vehicles(&mut self, now: Instant) {
+        if self.clients.is_empty() {
+            return;
+        }
+        let server_time_ms = self.elapsed_ms_u32(now);
+        let server_tick = self.server_tick;
+
+        // 1. Pre-encode every active vehicle ONCE per tick into compact quantized tables.
+        self.compact_vehicles.clear();
+        if !self.entity_authority.is_empty() {
+            for veh in self.entity_authority.vehicles_slice() {
+                let bucket = self.entity_authority.bucket_of(veh.net_id);
+                self.compact_vehicles.push_vehicle(veh, bucket);
+            }
+        }
+
+        // 2. Pre-encode every active actor's compact quantized wire representations ONCE per tick
+        //    (Near sub-mm 0.488 mm, Mid/Far compact 3.125 cm, and FirstSync with ped_model).
+        self.compact_actors.clear();
+        for client in self.clients.values_mut() {
+            if !client.has_state {
+                continue;
+            }
+            let dirty = client
+                .last_broadcast_state
+                .as_ref()
+                .is_none_or(|prev| player_state_changed(prev, &client.latest_state));
+            if dirty {
+                client.last_broadcast_state = Some(client.latest_state.clone());
+                client.last_changed_tick = server_tick.max(1);
+            }
+            self.compact_actors.push_actor(
+                &client.latest_state,
+                dirty,
+                client.routing_bucket,
+                client.last_changed_tick,
+            );
+        }
+        for bot in self.bots.values_mut() {
+            let dirty = bot
+                .last_broadcast_state
+                .as_ref()
+                .is_none_or(|prev| player_state_changed(prev, &bot.latest_state));
+            if dirty {
+                bot.last_broadcast_state = Some(bot.latest_state.clone());
+                bot.last_changed_tick = server_tick.max(1);
+            }
+            self.compact_actors.push_actor(
+                &bot.latest_state,
+                dirty,
+                bot.routing_bucket,
+                bot.last_changed_tick,
+            );
+        }
+
+        let has_actors = !self.compact_actors.meta.is_empty();
+        let has_vehicles = !self.compact_vehicles.meta.is_empty();
+        if !has_actors && !has_vehicles {
+            return;
+        }
+
+        if has_actors {
+            // Rebuild 128 m × 128 m flat spatial interest grid in-place (0 allocs, ZERO culling!).
+            self.interest_grid
+                .rebuild(self.compact_actors.meta.iter().map(|&(id, pos, _, _, _)| (id, pos)));
+        }
+
+        // 3. Single combined fanout pass (both vehicles + players per client while `ClientSlot`
+        //    & its `SessionCipher` stay hot in L1 cache; 1 parallel scope instead of 2!).
+        let compact_actors = &self.compact_actors;
+        let compact_vehicles = &self.compact_vehicles;
+        let socket = &self.socket;
+        let client_count = self.clients.len();
+        let max_egress_bps = self.config.max_egress_bytes_per_sec;
+        let dt_secs = self.tick_interval.as_secs_f64();
+
+        if client_count >= PARALLEL_FANOUT_THRESHOLD && self.worker_scratches.len() >= 2 {
+            let max_workers = std::thread::available_parallelism()
+                .map(std::num::NonZeroUsize::get)
+                .unwrap_or(1)
+                .min(self.worker_scratches.len())
+                .min(client_count / 32)
+                .max(2);
+            let chunk_size = client_count.div_ceil(max_workers);
+            let scratches = &mut self.worker_scratches[..max_workers];
+            let clients_slice = self.clients.as_mut_slice();
+
+            let sent_total: u64 = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(max_workers);
+                for (client_chunk, scratch) in
+                    clients_slice.chunks_mut(chunk_size).zip(scratches.iter_mut())
+                {
+                    handles.push(scope.spawn(move || {
+                        let mut local_tx = 0u64;
+                        for client in client_chunk {
+                            refill_client_egress_budget(client, max_egress_bps, dt_secs);
+                            if has_vehicles {
+                                send_compact_vehicles_for_client(
+                                    client,
+                                    compact_vehicles,
+                                    server_tick,
+                                    socket,
+                                    &mut scratch.tx_buf,
+                                    &mut scratch.wire_tx_buf,
+                                    &mut local_tx,
+                                );
+                            }
+                            if has_actors {
+                                send_compact_snapshots_for_client(
+                                    client,
+                                    compact_actors,
+                                    server_tick,
+                                    server_time_ms,
+                                    max_egress_bps,
+                                    socket,
+                                    &mut scratch.tx_buf,
+                                    &mut scratch.wire_tx_buf,
+                                    &mut scratch.prio_candidates,
+                                    &mut local_tx,
+                                );
+                            }
+                        }
+                        local_tx
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| match h.join() {
+                        Ok(n) => n,
+                        Err(_) => {
+                            tracing::error!("snapshot fanout worker panicked");
+                            0
+                        }
+                    })
+                    .sum()
+            });
+            self.tx_packets = self.tx_packets.saturating_add(sent_total);
+        } else {
+            let tx_buf = &mut self.tx_buf;
+            let wire_tx_buf = &mut self.wire_tx_buf;
+            let prio_candidates = &mut self.scratch_prio_candidates;
+            let tx_packets = &mut self.tx_packets;
+            for client in self.clients.values_mut() {
+                refill_client_egress_budget(client, max_egress_bps, dt_secs);
+                if has_vehicles {
+                    send_compact_vehicles_for_client(
+                        client,
+                        compact_vehicles,
+                        server_tick,
+                        socket,
+                        tx_buf,
+                        wire_tx_buf,
+                        tx_packets,
+                    );
+                }
+                if has_actors {
+                    send_compact_snapshots_for_client(
+                        client,
+                        compact_actors,
+                        server_tick,
+                        server_time_ms,
+                        max_egress_bps,
+                        socket,
+                        tx_buf,
+                        wire_tx_buf,
+                        prio_candidates,
+                        tx_packets,
+                    );
+                }
+            }
+        }
+    }
+
+    fn evict_timed_out(&mut self, now: Instant) {
+        self.scratch_timed_out.clear();
+        let mut overflowed: Vec<PlayerId> = Vec::new();
+        for c in self.clients.values() {
+            if c.reliable.is_overflowed() {
+                overflowed.push(c.player_id);
+            } else if now.saturating_duration_since(c.last_heard) >= self.client_timeout {
+                self.scratch_timed_out.push(c.player_id);
+            }
+        }
+        for id in overflowed {
+            self.remove_client(id, "reliable queue overflow", now);
+        }
+        if !self.scratch_timed_out.is_empty() {
+            let mut timed_out = std::mem::take(&mut self.scratch_timed_out);
+            for id in timed_out.drain(..) {
+                self.remove_client(id, "timeout", now);
+            }
+            self.scratch_timed_out = timed_out;
+        }
+    }
+
+    fn allow_discover(&mut self, ip: IpAddr, now: Instant) -> bool {
+        if !self.discover_global_bucket.allow(1.0, now) {
+            return false;
+        }
+        if self.discover_ip_buckets.len() >= 1024 && !self.discover_ip_buckets.contains_key(&ip) {
+            self.discover_ip_buckets
+                .retain(|_, (_, last)| now.saturating_duration_since(*last) < Duration::from_secs(60));
+            if self.discover_ip_buckets.len() >= 1024 {
+                return false;
+            }
+        }
+        let (bucket, last) = self
+            .discover_ip_buckets
+            .entry(ip)
+            .or_insert_with(|| (TokenBucket::new(5.0, 5.0, now), now));
+        *last = now;
+        bucket.allow(1.0, now)
+    }
+
+    fn queue_client_reliable(
+        &mut self,
+        client_id: PlayerId,
+        lane: ReliableLane,
+        msg: ReliableMsg,
+        now: Instant,
+    ) -> bool {
+        let res = match self.clients.get_mut(&client_id) {
+            Some(c) => c.reliable.try_queue_reliable_on_lane(lane, msg, now),
+            None => return false,
+        };
+        match res {
+            Ok(pkt) => {
+                self.send_to_client_id(client_id, &pkt);
+                true
+            }
+            Err(err) => {
+                tracing::warn!(
+                    security_event = "reliable_queue_overflow",
+                    %client_id,
+                    %err,
+                    "disconnecting stalled peer after reliable queue overflow"
+                );
+                self.remove_client(client_id, "reliable queue overflow", now);
+                false
+            }
+        }
+    }
+
+    fn broadcast_reliable_in_bucket(
+        &mut self,
+        bucket: u32,
+        msg: ReliableMsg,
+        exclude: Option<PlayerId>,
+        now: Instant,
+    ) {
+        let targets: Vec<PlayerId> = self
+            .clients
+            .values()
+            .filter(|c| c.routing_bucket == bucket && exclude != Some(c.player_id))
+            .map(|c| c.player_id)
+            .collect();
+        let lane = ReliableLane::for_message(&msg);
+        for pid in targets {
+            let _ = self.queue_client_reliable(pid, lane, msg.clone(), now);
+        }
+    }
+
+    fn remove_client(&mut self, client_id: PlayerId, reason: &str, now: Instant) {
+        let Some(mut client) = self.clients.remove(&client_id) else {
+            return;
+        };
+        self.addr_to_id.remove(&client.addr);
+        self.session_to_id.remove(&client.cipher.session_id());
+        let _ = self.entity_authority.release_player_seat(client_id);
+        self.release_owner_vehicle(client_id);
+        self.lag_comp.remove_player(client_id);
+        self.voice_router.remove_player(client_id);
+        self.economy_bridge.unregister_player(client_id);
+        self.state_bags.remove_player(client_id);
+        let orphan_client_bags = self.state_bags.remove_client_owned_keys(client_id);
+        for delta in orphan_client_bags {
+            self.pending_state_bag_deltas
+                .insert((delta.target, delta.key.clone()), delta);
+        }
+        self.pending_state_bag_deltas
+            .retain(|(target, _), _| *target != BagTarget::Player(client_id));
+        let raw_cid = u32::from(client_id.raw());
+        for other in self.clients.values_mut() {
+            other.seen_peers.remove(raw_cid);
+            other.peer_priority.remove(&raw_cid);
+        }
+        let remaining_players: Vec<(PlayerId, [f32; 3], u32)> = self
+            .clients
+            .values()
+            .map(|c| (c.player_id, c.latest_state.pos, c.routing_bucket))
+            .collect();
+        let ownership_transfers = self
+            .entity_authority
+            .migrate_on_disconnect_in_bucket(client_id, &remaining_players);
+        for transfer in ownership_transfers {
+            self.broadcast_reliable(ReliableMsg::OwnershipTransfer(transfer), None, now);
+        }
+        if reason == "timeout" || reason.starts_with("temp-banned:") {
+            let pkt = client.reliable.queue_reliable(
+                ReliableMsg::Disconnect {
+                    reason: reason.to_owned(),
+                },
+                now,
+            );
+            self.send_encrypted_raw(client.addr, &mut client.cipher, &pkt);
+        }
+        // Broadcast `PlayerLeave` strictly to peers in the departing client's routing bucket.
+        let departing_bucket = client.routing_bucket;
+        let same_bucket_peers: Vec<PlayerId> = self
+            .clients
+            .values()
+            .filter(|c| c.routing_bucket == departing_bucket)
+            .map(|c| c.player_id)
+            .collect();
+        for other_id in same_bucket_peers {
+            if let Some(pkt) = self.clients.get_mut(&other_id).map(|c| {
+                c.reliable.queue_reliable(
+                    ReliableMsg::PlayerLeave {
+                        player_id: client_id,
+                        reason: reason.to_owned(),
+                    },
+                    now,
+                )
+            }) {
+                self.send_to_client_id(other_id, &pkt);
+            }
+        }
+        // Dispatch standard Lua `playerDropped` event so resources clean up per-player state (`P0-15`).
+        self.resource_mgr.dispatch_player_dropped(client_id, reason);
+        self.flush_script_outputs(now);
+        tracing::info!(
+            %client_id,
+            nickname = %client.nickname,
+            identity = %client.identity_id,
+            src = %client.addr,
+            reason,
+            players = self.total_player_count(),
+            "player left"
+        );
+    }
+
+    fn release_owner_vehicle(&mut self, owner: PlayerId) {
+        if let Some(net_id) = self.owner_vehicle.remove(&owner)
+            && self
+                .vehicles
+                .get(&net_id)
+                .is_some_and(|v| v.owner == owner)
+        {
+            self.vehicles.remove(&net_id);
+            self.state_bags.remove_entity(net_id);
+        }
+    }
+
+    fn broadcast_reliable(&mut self, msg: ReliableMsg, exclude: Option<PlayerId>, now: Instant) {
+        if self.clients.is_empty() {
+            return;
+        }
+        // Encode the reliable message body ONCE into `tx_buf`, then patch only the 12-byte
+        // per-client `(seq, ack, ack_bits)` header slice for each recipient!
+        let placeholder = PacketHeader {
+            version: PROTOCOL_VERSION,
+            flags: header_flags::RELIABLE,
+            seq: 0,
+            ack: 0,
+            ack_bits: 0,
+        };
+        if let Err(err) = encode_reliable_msg_into(placeholder, &msg, &mut self.tx_buf) {
+            tracing::error!(%err, "failed to encode broadcast reliable msg");
+            return;
+        }
+
+        let socket = &self.socket;
+        let client_count = self.clients.len();
+        if client_count >= PARALLEL_FANOUT_THRESHOLD && self.worker_scratches.len() >= 2 {
+            let template: &[u8] = &self.tx_buf;
+            let msg_ref = &msg;
+            let max_workers = std::thread::available_parallelism()
+                .map(std::num::NonZeroUsize::get)
+                .unwrap_or(1)
+                .min(self.worker_scratches.len())
+                .min(client_count / 32)
+                .max(2);
+            let chunk_size = client_count.div_ceil(max_workers);
+            let scratches = &mut self.worker_scratches[..max_workers];
+            let clients_slice = self.clients.as_mut_slice();
+
+            let sent_total: u64 = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(max_workers);
+                for (client_chunk, scratch) in
+                    clients_slice.chunks_mut(chunk_size).zip(scratches.iter_mut())
+                {
+                    handles.push(scope.spawn(move || {
+                        let mut local_tx = 0u64;
+                        scratch.tx_buf.clear();
+                        scratch.tx_buf.extend_from_slice(template);
+                        for client in client_chunk {
+                            if exclude == Some(client.player_id) {
+                                continue;
+                            }
+                            let hdr = client.reliable.queue_reliable_header(msg_ref.clone(), now);
+                            patch_packet_header_in_place(&mut scratch.tx_buf, hdr);
+                            send_tx_buf_encrypted(
+                                socket,
+                                &scratch.tx_buf,
+                                &mut scratch.wire_tx_buf,
+                                &mut local_tx,
+                                client.addr,
+                                &mut client.cipher,
+                            );
+                        }
+                        local_tx
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| match h.join() {
+                        Ok(n) => n,
+                        Err(_) => {
+                            tracing::error!("reliable fanout worker panicked");
+                            0
+                        }
+                    })
+                    .sum()
+            });
+            self.tx_packets = self.tx_packets.saturating_add(sent_total);
+        } else {
+            let tx_buf = &mut self.tx_buf;
+            let wire_tx_buf = &mut self.wire_tx_buf;
+            let tx_packets = &mut self.tx_packets;
+            for client in self.clients.values_mut() {
+                if exclude == Some(client.player_id) {
+                    continue;
+                }
+                let hdr = client.reliable.queue_reliable_header(msg.clone(), now);
+                patch_packet_header_in_place(tx_buf, hdr);
+                send_tx_buf_encrypted(
+                    socket,
+                    tx_buf,
+                    wire_tx_buf,
+                    tx_packets,
+                    client.addr,
+                    &mut client.cipher,
+                );
+            }
+        }
+    }
+
+    fn send_to_client_id(&mut self, client_id: PlayerId, pkt: &Packet) {
+        let Some(client) = self.clients.get_mut(&client_id) else {
+            return;
+        };
+        if let Err(err) = encode_packet_into(pkt, &mut self.tx_buf) {
+            tracing::error!(%client_id, %err, "failed to encode outgoing server packet");
+            return;
+        }
+        send_tx_buf_encrypted(
+            &self.socket,
+            &self.tx_buf,
+            &mut self.wire_tx_buf,
+            &mut self.tx_packets,
+            client.addr,
+            &mut client.cipher,
+        );
+    }
+
+    fn send_encrypted_raw(&mut self, addr: SocketAddr, cipher: &mut SessionCipher, pkt: &Packet) {
+        if let Err(err) = encode_packet_into(pkt, &mut self.tx_buf) {
+            tracing::error!(%addr, %err, "failed to encode outgoing packet");
+            return;
+        }
+        send_tx_buf_encrypted(
+            &self.socket,
+            &self.tx_buf,
+            &mut self.wire_tx_buf,
+            &mut self.tx_packets,
+            addr,
+            cipher,
+        );
+    }
+
+    fn send_wire_bytes(&mut self, addr: SocketAddr, bytes: &[u8]) {
+        match self.socket.send_to(bytes, addr) {
+            Ok(_) => {
+                self.tx_packets = self.tx_packets.saturating_add(1);
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) => {
+                tracing::debug!(%addr, %e, "server UDP handshake send error");
+            }
+        }
+    }
+
+    fn persist_bans(&self) {
+        if let Some(db) = &self.db {
+            db.enqueue_replace_bans(self.bans.entries().to_vec());
+            return;
+        }
+        if let Some(path) = &self.config.bans_path
+            && let Err(err) = self.bans.save(path)
+        {
+            tracing::error!(path = %path.display(), %err, "failed to persist bans.json");
+        }
+    }
+
+    fn persist_character(&self, cta_id: &str) {
+        if let Some(db) = &self.db
+            && let Some(rec) = self.character_store.get(cta_id)
+        {
+            db.enqueue_upsert_character(rec.clone());
+        }
+    }
+
+    fn persist_economy(&self, cta_id: &str) {
+        if let Some(acc) = self.economy.get(cta_id) {
+            self.economy_bridge.mirror_account(acc.clone());
+            if let Some(db) = &self.db {
+                db.enqueue_upsert_economy(acc.clone());
+            }
+        }
+    }
+
+    fn world_policy_json(&self, include_ok: bool) -> String {
+        let env = self.world_state.env();
+        let sw = &self.sp_switches;
+        let enable_police = !sw.disable_wanted;
+        let purge_story = sw.disable_story_missions
+            && sw.disable_cutscenes
+            && sw.disable_sp_criminal_profile
+            && sw.disable_sp_story_hud;
+        let prefix = if include_ok { r#""ok":true,"# } else { "" };
+        format!(
+            r#"{{{prefix}"traffic_density":{},"ped_density":{},"enable_police":{},"purge_story":{},"disable_sp_economy":{},"pvp_friendly_fire":{},"clock_frozen":{},"clock_hour":{},"clock_minute":{},"weather":"{}"}}"#,
+            self.traffic_density,
+            self.ped_density,
+            enable_police,
+            purge_story,
+            sw.disable_sp_economy,
+            self.pvp_friendly_fire,
+            env.freeze_clock,
+            env.hour,
+            env.minute,
+            escape_json_str(&self.weather_name),
+        )
+    }
+
+    fn apply_world_policy_patch(&mut self, patch: &WorldPolicyPatch) -> String {
+        let now = Instant::now();
+        let mut sw_patch = SwitchesPatch::default();
+        if let Some(v) = patch.traffic_density {
+            self.traffic_density = v.min(100);
+        }
+        if let Some(v) = patch.ped_density {
+            self.ped_density = v.min(100);
+        }
+        if patch.traffic_density.is_some() || patch.ped_density.is_some() {
+            sw_patch.server_controls_population =
+                Some(self.traffic_density < 100 || self.ped_density < 100);
+        }
+        if let Some(police) = patch.enable_police {
+            sw_patch.disable_wanted = Some(!police);
+        }
+        if let Some(purge) = patch.purge_story {
+            sw_patch.disable_story_missions = Some(purge);
+            sw_patch.disable_cutscenes = Some(purge);
+            sw_patch.disable_sp_criminal_profile = Some(purge);
+            sw_patch.disable_sp_story_hud = Some(purge);
+        }
+        if let Some(econ) = patch.disable_sp_economy {
+            sw_patch.disable_sp_economy = Some(econ);
+        }
+        if let Some(pvp) = patch.pvp_friendly_fire {
+            self.pvp_friendly_fire = pvp;
+        }
+        if patch.clock_frozen.is_some()
+            || patch.clock_hour.is_some()
+            || patch.clock_minute.is_some()
+            || patch.weather.is_some()
+        {
+            sw_patch.server_controls_time_weather = Some(true);
+        }
+
+        if !sw_patch.is_empty() {
+            let _ = self.apply_sp_switches_patch(&sw_patch);
+        }
+
+        let mut env = self.world_state.env().clone();
+        env.server_controls_population = self.sp_switches.server_controls_population;
+        env.population_density = f32::from(self.traffic_density.max(self.ped_density)) / 100.0;
+        if let Some(frozen) = patch.clock_frozen {
+            env.freeze_clock = frozen;
+        }
+        if let Some(h) = patch.clock_hour {
+            env.hour = h % 24;
+        }
+        if let Some(m) = patch.clock_minute {
+            env.minute = m % 60;
+        }
+        if let Some(w) = &patch.weather {
+            self.weather_name = w.clone();
+            let wh = joaat_ascii_lower(w);
+            env.weather_hash = wh;
+            env.next_weather_hash = wh;
+            env.transition_pct = 0.0;
+        }
+        let updated_env = self.world_state.set_env(env);
+        self.broadcast_reliable(ReliableMsg::WorldEnvState(updated_env), None, now);
+
+        let policy_json = self.world_policy_json(false);
+        let delta = self.state_bags.apply_authoritative(
+            BagTarget::Global,
+            "world:policy",
+            BagValue::Str(policy_json),
+            true,
+        );
+        self.broadcast_reliable(ReliableMsg::StateBagDelta(delta), None, now);
+
+        format!(
+            "traffic={}%, ped={}%, police={}, purge={}, econ={}, pvp={}, freeze={}, {:02}:{:02} {}",
+            self.traffic_density,
+            self.ped_density,
+            !self.sp_switches.disable_wanted,
+            self.sp_switches.disable_story_missions,
+            self.sp_switches.disable_sp_economy,
+            self.pvp_friendly_fire,
+            self.world_state.env().freeze_clock,
+            self.world_state.env().hour,
+            self.world_state.env().minute,
+            self.weather_name
+        )
+    }
+}
+
+fn joaat_ascii_lower(s: &str) -> u32 {
+    let mut hash: u32 = 0;
+    for b in s.bytes() {
+        hash = hash.wrapping_add(u32::from(b.to_ascii_lowercase()));
+        hash = hash.wrapping_add(hash << 10);
+        hash ^= hash >> 6;
+    }
+    hash = hash.wrapping_add(hash << 3);
+    hash ^= hash >> 11;
+    hash.wrapping_add(hash << 15)
+}
+
+impl Server {
+
+    fn alloc_player_id(&mut self) -> Option<PlayerId> {
+        for _ in 0..u16::MAX {
+            let candidate = PlayerId(self.next_player_id);
+            self.next_player_id = self.next_player_id.wrapping_add(1);
+            if self.next_player_id == 0 {
+                self.next_player_id = 1;
+            }
+            if candidate.is_valid()
+                && !self.clients.contains_key(&candidate)
+                && !self.bots.contains_key(&candidate)
+            {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
+    fn alloc_vehicle_id(&mut self) -> NetEntityId {
+        loop {
+            let candidate = NetEntityId(self.next_vehicle_id);
+            self.next_vehicle_id = self.next_vehicle_id.wrapping_add(1);
+            if self.next_vehicle_id == 0 {
+                self.next_vehicle_id = 1;
+            }
+            if candidate.is_valid()
+                && !self.vehicles.contains_key(&candidate)
+                && self.entity_authority.vehicle(candidate).is_none()
+            {
+                return candidate;
+            }
+        }
+    }
+
+    fn elapsed_ms_u32(&self, now: Instant) -> u32 {
+        now.saturating_duration_since(self.started_at).as_millis() as u32
+    }
+}
+
+/// Refills a client's outbound snapshot bandwidth token bucket for the current tick.
+#[inline]
+fn refill_client_egress_budget(client: &mut ClientSlot, max_egress_bps: u32, dt_secs: f64) {
+    if max_egress_bps == 0 {
+        client.egress_budget_bytes = f64::INFINITY;
+        return;
+    }
+    let burst_cap = (f64::from(max_egress_bps) * 0.25).max((MAX_WIRE_PACKET_SIZE * 2) as f64);
+    client.egress_budget_bytes =
+        (client.egress_budget_bytes + f64::from(max_egress_bps) * dt_secs).min(burst_cap);
+}
+
+/// Packs and transmits MTU-safe compact quantized player snapshots for a single `client`
+/// using acked-baseline dirty tracking, a starvation-proof per-peer priority accumulator,
+/// and the per-client outbound bandwidth budget (zero steady-state heap allocations).
+#[allow(clippy::too_many_arguments)]
+fn send_compact_snapshots_for_client(
+    client: &mut ClientSlot,
+    actors: &CompactActorBuffers,
+    server_tick: u32,
+    server_time_ms: u32,
+    max_egress_bps: u32,
+    socket: &UdpSocket,
+    tx_buf: &mut Vec<u8>,
+    wire_tx_buf: &mut Vec<u8>,
+    candidates: &mut Vec<(usize, u32, f32, bool, bool)>,
+    tx_packets: &mut u64,
+) {
+    let id = client.player_id;
+    let recipient_raw = u32::from(id.raw());
+    let recipient_pos = client.latest_state.pos;
+    let near_sq = crate::interest::NEAR_RADIUS_M * crate::interest::NEAR_RADIUS_M;
+    let mid_sq = crate::interest::MID_RADIUS_M * crate::interest::MID_RADIUS_M;
+    let recipient_bucket = client.routing_bucket;
+
+    candidates.clear();
+    for (idx, &(sid, spos, is_dirty, actor_bucket, actor_changed_tick)) in
+        actors.meta.iter().enumerate()
+    {
+        if sid == id || actor_bucket != recipient_bucket {
+            continue;
+        }
+        let raw_sid = u32::from(sid.raw());
+        let first_sync = !client.seen_peers.contains(raw_sid);
+        let phase = server_tick.wrapping_sub(recipient_raw.wrapping_add(raw_sid));
+
+        let dx = recipient_pos[0] - spos[0];
+        let dy = recipient_pos[1] - spos[1];
+        let dist_sq = dx * dx + dy * dy;
+        let is_near = dist_sq <= near_sq;
+
+        // Acked-baseline dirty check: if this client has NOT yet acknowledged a snapshot tick
+        // covering `actor_changed_tick` (e.g. due to WAN packet loss), keep treating the actor
+        // as dirty even after the actor stops moving!
+        let acked_dirty = first_sync
+            || is_dirty
+            || (client.has_acked_snapshot && actor_changed_tick > client.acked_snapshot_tick);
+
+        // Starvation-proof priority accumulator: deferred peers keep accumulating priority until sent.
+        let delta_prio: f32 = if first_sync {
+            1000.0
+        } else if acked_dirty {
+            if is_near {
+                12.0
+            } else if dist_sq <= mid_sq {
+                5.0
+            } else {
+                2.0
+            }
+        } else {
+            0.5
+        };
+        let acc = client.peer_priority.entry(raw_sid).or_insert(0.0);
+        *acc = (*acc + delta_prio).min(10_000.0);
+        let prio = *acc;
+
+        // Rate-cadence filter (bypassed when accumulated priority reaches threshold so deferred
+        // or unacked peers are NEVER starved!).
+        if !first_sync && prio < 10.0 {
+            if !acked_dirty {
+                if phase % IDLE_HEARTBEAT_DIVISOR != 0 {
+                    continue;
+                }
+            } else if !is_near {
+                if dist_sq <= mid_sq {
+                    if (phase & 1) != 0 {
+                        continue;
+                    }
+                } else if (phase % 5) != 0 {
+                    continue;
+                }
+            }
+        }
+
+        candidates.push((idx, raw_sid, prio, first_sync, is_near));
+    }
+
+    if candidates.is_empty() {
+        return;
+    }
+
+    // Order highest-priority actors first (deterministic tie-break by actor index).
+    if max_egress_bps > 0 && candidates.len() > 1 {
+        candidates.sort_unstable_by(|a, b| {
+            b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0))
+        });
+    }
+
+    let mut count_offset = 0usize;
+    let mut pkt_count = 0usize;
+    let overhead = (LMP2_DATA_HEADER_SIZE + LMP2_TAG_SIZE) as f64;
+    let mut budget_exhausted = false;
+    // Defer `seen_peers` / `peer_priority` commit until the packet passes egress budget & sends (`P0-11`).
+    let mut pkt_peers: [(u32, bool); MAX_COMPACT_STATES_PER_PACKET] =
+        [(0, false); MAX_COMPACT_STATES_PER_PACKET];
+
+    let commit_sent_peers = |client: &mut ClientSlot, sent: &[(u32, bool)]| {
+        for &(raw_sid, first_sync) in sent {
+            if first_sync {
+                client.seen_peers.insert(raw_sid);
+            }
+            if let Some(p) = client.peer_priority.get_mut(&raw_sid) {
+                *p = 0.0;
+            }
+        }
+    };
+
+    for &(idx, raw_sid, _prio, first_sync, is_near) in candidates.iter() {
+        let phase = server_tick.wrapping_sub(recipient_raw.wrapping_add(raw_sid));
+        // Phase-aligned 3 s model refresh (`90` is a multiple of 1, 2, 5, 15) guarantees recovery
+        // of non-zero `ped_model` if the initial unreliable `first_sync` UDP datagram was dropped.
+        let send_model = first_sync || (phase % PLAYER_MODEL_REFRESH_DIVISOR == 0);
+        let record: &[u8] = if send_model {
+            let (s, e) = actors.near_first_spans[idx];
+            &actors.near_first[s as usize..e as usize]
+        } else if is_near {
+            let (s, e) = actors.near_steady_spans[idx];
+            &actors.near_steady[s as usize..e as usize]
+        } else {
+            let (s, e) = actors.far_steady_spans[idx];
+            &actors.far_steady[s as usize..e as usize]
+        };
+
+        if pkt_count > 0
+            && (pkt_count >= MAX_COMPACT_STATES_PER_PACKET
+                || tx_buf.len() + record.len() > MAX_PACKET_SIZE)
+        {
+            let wire_cost = tx_buf.len() as f64 + overhead;
+            if max_egress_bps > 0 && client.egress_budget_bytes < wire_cost {
+                budget_exhausted = true;
+                break;
+            }
+            finish_compact_snapshot_packet(tx_buf, count_offset, pkt_count as u8);
+            send_tx_buf_encrypted(
+                socket,
+                tx_buf,
+                wire_tx_buf,
+                tx_packets,
+                client.addr,
+                &mut client.cipher,
+            );
+            commit_sent_peers(client, &pkt_peers[..pkt_count]);
+            client.egress_bytes_sent = client.egress_bytes_sent.saturating_add(wire_cost as u64);
+            if max_egress_bps > 0 {
+                client.egress_budget_bytes = (client.egress_budget_bytes - wire_cost).max(0.0);
+            }
+            pkt_count = 0;
+        }
+
+        if pkt_count == 0 {
+            let min_pkt_cost = (PACKET_HEADER_SIZE + 9 + record.len()) as f64 + overhead;
+            if max_egress_bps > 0 && client.egress_budget_bytes < min_pkt_cost {
+                budget_exhausted = true;
+                break;
+            }
+            let hdr = client.reliable.next_unreliable_header();
+            count_offset = begin_compact_state_snapshot(hdr, server_tick, server_time_ms, tx_buf);
+        } else if max_egress_bps > 0
+            && client.egress_budget_bytes < (tx_buf.len() + record.len()) as f64 + overhead
+        {
+            // Flush what already fits within the client's bandwidth budget, then stop for this tick!
+            let wire_cost = tx_buf.len() as f64 + overhead;
+            finish_compact_snapshot_packet(tx_buf, count_offset, pkt_count as u8);
+            send_tx_buf_encrypted(
+                socket,
+                tx_buf,
+                wire_tx_buf,
+                tx_packets,
+                client.addr,
+                &mut client.cipher,
+            );
+            commit_sent_peers(client, &pkt_peers[..pkt_count]);
+            client.egress_bytes_sent = client.egress_bytes_sent.saturating_add(wire_cost as u64);
+            client.egress_budget_bytes = (client.egress_budget_bytes - wire_cost).max(0.0);
+            pkt_count = 0;
+            budget_exhausted = true;
+            break;
+        }
+
+        pkt_peers[pkt_count] = (raw_sid, first_sync);
+        tx_buf.extend_from_slice(record);
+        pkt_count += 1;
+    }
+
+    if pkt_count > 0 && !budget_exhausted {
+        let wire_cost = tx_buf.len() as f64 + overhead;
+        if max_egress_bps == 0 || client.egress_budget_bytes >= wire_cost {
+            finish_compact_snapshot_packet(tx_buf, count_offset, pkt_count as u8);
+            send_tx_buf_encrypted(
+                socket,
+                tx_buf,
+                wire_tx_buf,
+                tx_packets,
+                client.addr,
+                &mut client.cipher,
+            );
+            commit_sent_peers(client, &pkt_peers[..pkt_count]);
+            client.egress_bytes_sent = client.egress_bytes_sent.saturating_add(wire_cost as u64);
+            if max_egress_bps > 0 {
+                client.egress_budget_bytes = (client.egress_budget_bytes - wire_cost).max(0.0);
+            }
+        }
+    }
+}
+
+/// Packs and transmits MTU-safe compact quantized vehicle snapshots for a single `client`
+/// from the pre-encoded per-tick `CompactVehicleBuffers` (zero heap allocations).
+#[allow(clippy::too_many_arguments)]
+fn send_compact_vehicles_for_client(
+    client: &mut ClientSlot,
+    vehicles: &CompactVehicleBuffers,
+    server_tick: u32,
+    socket: &UdpSocket,
+    tx_buf: &mut Vec<u8>,
+    wire_tx_buf: &mut Vec<u8>,
+    tx_packets: &mut u64,
+) {
+    let recipient_raw = u32::from(client.player_id.raw());
+    let recipient_pos = client.latest_state.pos;
+    let near_sq = crate::interest::NEAR_RADIUS_M * crate::interest::NEAR_RADIUS_M;
+    let mid_sq = crate::interest::MID_RADIUS_M * crate::interest::MID_RADIUS_M;
+
+    let recipient_bucket = client.routing_bucket;
+    let mut count_offset = 0usize;
+    let mut pkt_count = 0usize;
+    let mut pkt_vehs: [(u32, bool); MAX_COMPACT_VEHICLES_PER_PACKET] =
+        [(0, false); MAX_COMPACT_VEHICLES_PER_PACKET];
+
+    for (idx, &(raw_vid, vpos, veh_bucket)) in vehicles.meta.iter().enumerate() {
+        if veh_bucket != recipient_bucket {
+            continue;
+        }
+        let first_sync = !client.seen_vehicles.contains(raw_vid);
+        let phase = server_tick.wrapping_sub(recipient_raw.wrapping_add(raw_vid & 0xFFFF));
+        let dx = recipient_pos[0] - vpos[0];
+        let dy = recipient_pos[1] - vpos[1];
+        let dist_sq = dx * dx + dy * dy;
+        let is_near = dist_sq <= near_sq;
+
+        if !first_sync && !is_near {
+            if dist_sq <= mid_sq {
+                if (phase & 1) != 0 {
+                    continue;
+                }
+            } else if (phase % 5) != 0 {
+                continue;
+            }
+        }
+
+        // Phase-aligned 2 s model refresh (`60` is a multiple of 1, 2, 5) guarantees recovery
+        // of non-zero `vehicle.model` even if the initial unreliable `VehicleSnapshot` was dropped.
+        let send_model = first_sync || (phase % VEHICLE_MODEL_REFRESH_DIVISOR == 0);
+        let record: &[u8] = if send_model {
+            let (s, e) = vehicles.near_first_spans[idx];
+            &vehicles.near_first[s as usize..e as usize]
+        } else if is_near {
+            let (s, e) = vehicles.near_steady_spans[idx];
+            &vehicles.near_steady[s as usize..e as usize]
+        } else {
+            let (s, e) = vehicles.far_steady_spans[idx];
+            &vehicles.far_steady[s as usize..e as usize]
+        };
+
+        if pkt_count > 0
+            && (pkt_count >= MAX_COMPACT_VEHICLES_PER_PACKET
+                || tx_buf.len() + record.len() > MAX_PACKET_SIZE)
+        {
+            finish_compact_snapshot_packet(tx_buf, count_offset, pkt_count as u8);
+            send_tx_buf_encrypted(
+                socket,
+                tx_buf,
+                wire_tx_buf,
+                tx_packets,
+                client.addr,
+                &mut client.cipher,
+            );
+            for &(vid, was_first) in &pkt_vehs[..pkt_count] {
+                if was_first {
+                    client.seen_vehicles.insert(vid);
+                }
+            }
+            pkt_count = 0;
+        }
+
+        if pkt_count == 0 {
+            let hdr = client.reliable.next_unreliable_header();
+            count_offset = begin_compact_vehicle_snapshot(hdr, server_tick, tx_buf);
+        }
+        pkt_vehs[pkt_count] = (raw_vid, first_sync);
+        tx_buf.extend_from_slice(record);
+        pkt_count += 1;
+    }
+
+    if pkt_count > 0 {
+        finish_compact_snapshot_packet(tx_buf, count_offset, pkt_count as u8);
+        send_tx_buf_encrypted(
+            socket,
+            tx_buf,
+            wire_tx_buf,
+            tx_packets,
+            client.addr,
+            &mut client.cipher,
+        );
+        for &(vid, was_first) in &pkt_vehs[..pkt_count] {
+            if was_first {
+                client.seen_vehicles.insert(vid);
+            }
+        }
+    }
+}
+
+/// Encrypts `plain_tx_buf` with `cipher` into `wire_tx_buf` and transmits it over `socket`.
+/// Split-borrow helper allowing zero-allocation per-client loops directly over `self.clients`.
+#[inline]
+fn send_tx_buf_encrypted(
+    socket: &UdpSocket,
+    plain_tx_buf: &[u8],
+    wire_tx_buf: &mut Vec<u8>,
+    tx_packets: &mut u64,
+    addr: SocketAddr,
+    cipher: &mut SessionCipher,
+) {
+    if let Err(err) = cipher.encrypt_into(plain_tx_buf, wire_tx_buf) {
+        tracing::error!(%addr, %err, "failed to encrypt outgoing server packet");
+        return;
+    }
+    match socket.send_to(wire_tx_buf, addr) {
+        Ok(_) => {
+            *tx_packets = tx_packets.saturating_add(1);
+        }
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+        Err(e) => {
+            tracing::debug!(%addr, %e, "server UDP send error");
+        }
+    }
+}
+
+fn escape_json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Spawns a single bounded background worker that delivers signed heartbeats to `masterlist_url`
+/// without ever blocking the UDP server tick loop. Exits automatically when `Server` drops.
+fn spawn_heartbeat_worker(base_url: String) -> SyncSender<SignedHeartbeat> {
+    let (tx, rx) = mpsc::sync_channel::<SignedHeartbeat>(2);
+    let _ = thread::Builder::new()
+        .name("larp-server-masterlist".to_owned())
+        .spawn(move || {
+            while let Ok(hb) = rx.recv() {
+                if let Err(err) = post_signed_heartbeat_http(&base_url, &hb) {
+                    tracing::debug!(url = %base_url, %err, "masterlist heartbeat delivery failed");
+                }
+            }
+        });
+    tx
+}
+
+fn post_signed_heartbeat_http(base_url: &str, hb: &SignedHeartbeat) -> io::Result<()> {
+    let stripped = base_url
+        .trim()
+        .strip_prefix("http://")
+        .unwrap_or_else(|| base_url.trim());
+    let (host_port, base_path) = match stripped.split_once('/') {
+        Some((h, p)) => (h.to_owned(), format!("/{p}")),
+        None => (stripped.to_owned(), String::new()),
+    };
+    let host_port = if host_port.contains(':') {
+        host_port
+    } else {
+        format!("{host_port}:{DEFAULT_MASTERLIST_PORT}")
+    };
+    let addr = host_port
+        .to_socket_addrs()?
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, host_port.clone()))?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
+    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+
+    let path = format!("{}/v1/heartbeat", base_path.trim_end_matches('/'));
+    let body = hb.to_json();
+    let req = format!(
+        "POST {path} HTTP/1.1\r\n\
+         Host: {host_port}\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n\
+         {body}",
+        body.len()
+    );
+    stream.write_all(req.as_bytes())?;
+    let mut discard = [0u8; 256];
+    let _ = stream.read(&mut discard);
+    Ok(())
+}
+
+/// Explicit strict allowlist of State Bag keys a non-admin player may write on their own `Player(id)` bag.
+///
+/// Server-authoritative keys (`admin:frozen`, `admin:spectate`, `character:*`, `economy:*`,
+/// `routing_bucket`, etc.) are strictly forbidden from direct client mutation.
+pub fn is_client_writable_player_bag_key(key: &str) -> bool {
+    key == "player:anim"
+        || key == "player:voice_mode"
+        || key.strip_prefix("player:custom:").is_some_and(|s| !s.is_empty())
+}
+
+/// Explicit strict allowlist of State Bag keys a non-admin entity owner may write on their owned `Entity(id)`.
+pub fn is_client_writable_entity_bag_key(key: &str) -> bool {
+    key == "entity:anim"
+        || key == "entity:lights"
+        || key.strip_prefix("entity:custom:").is_some_and(|s| !s.is_empty())
+}
+
+/// Checks whether a client-relayed `NetEvent` name matches the server's explicit allowlist.
+pub fn is_allowed_client_relay_event(name: &str, allowlist: &[String]) -> bool {
+    allowlist.iter().any(|rule| {
+        if let Some(prefix) = rule.strip_suffix('*') {
+            !prefix.is_empty() && name.starts_with(prefix) && name.len() > prefix.len()
+        } else {
+            name == rule
+        }
+    })
+}
+
+fn is_local_or_lan_ip(ip: IpAddr) -> bool {
+    match canonicalize_ip(ip) {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            let seg0 = v6.segments()[0];
+            v6.is_loopback() || (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crowd_roam_locks_world_anchor_walks_independently_and_never_tethers() {
+        let t0 = Instant::now();
+        let spawn_origin = [100.0f32, -200.0, 25.0];
+
+        // Spawn 20 bots around spawn_origin: every anchor must lie in [12 m, 65 m] radius.
+        let mut bots: Vec<CrowdRoamState> = (1..=20)
+            .map(|n| CrowdRoamState::new(n, Some(spawn_origin), t0))
+            .collect();
+
+        for b in &bots {
+            let anchor = b.anchor.expect("anchor locked on spawn");
+            let dx = anchor[0] - spawn_origin[0];
+            let dy = anchor[1] - spawn_origin[1];
+            let r = (dx * dx + dy * dy).sqrt();
+            assert!(
+                (CROWD_SPAWN_MIN_RADIUS_M - 0.01..=CROWD_SPAWN_MAX_RADIUS_M + 0.01).contains(&r),
+                "bot {} anchor radius {r:.2} m outside 12..=65 m",
+                b.bot_num
+            );
+            assert!((anchor[2] - spawn_origin[2]).abs() < 1e-4);
+        }
+
+        // Move the "player" 80 m away & +15 m higher in Z, then simulate 30 s of wandering.
+        let moved_player = [spawn_origin[0] + 80.0, spawn_origin[1] + 50.0, spawn_origin[2] + 15.0];
+        let mut saw_walking = false;
+        let mut saw_idle_pause = false;
+
+        let mut now = t0;
+        for _ in 0..300 {
+            now += Duration::from_millis(100);
+            for b in &mut bots {
+                let fixed_anchor = b.anchor.expect("anchor stays locked");
+                b.step(now, Some(moved_player));
+
+                // Anchor & Z MUST NEVER drift toward moved_player!
+                assert_eq!(b.anchor, Some(fixed_anchor));
+                assert!((b.pos[2] - fixed_anchor[2]).abs() < 1e-4);
+
+                let adx = b.pos[0] - fixed_anchor[0];
+                let ady = b.pos[1] - fixed_anchor[1];
+                let from_anchor = (adx * adx + ady * ady).sqrt();
+                assert!(
+                    from_anchor <= CROWD_WAYPOINT_MAX_RADIUS_M + 0.5,
+                    "bot {} drifted {from_anchor:.2} m from fixed world anchor",
+                    b.bot_num
+                );
+
+                let speed = (b.vel[0] * b.vel[0] + b.vel[1] * b.vel[1]).sqrt();
+                if speed > 0.1 {
+                    saw_walking = true;
+                    assert!(
+                        (CROWD_WALK_SPEED_MIN_MPS - 0.05..=CROWD_WALK_SPEED_MAX_MPS + 0.05)
+                            .contains(&speed),
+                        "unnatural walk speed {speed:.2} m/s"
+                    );
+                    let expected_hdg = (-b.vel[0]).atan2(b.vel[1]);
+                    assert!((b.heading - expected_hdg).abs() < 1e-3);
+                } else if b.idle_remaining_s > 0.0 {
+                    saw_idle_pause = true;
+                }
+            }
+        }
+        assert!(saw_walking, "crowd bots must walk smoothly between waypoints");
+        assert!(saw_idle_pause, "crowd bots must pause idly between walks");
+    }
+
+    #[test]
+    fn console_tp_emits_force_teleport_updates_authority_and_grants_ac_grace() {
+        use larp_mp_proto::{ClientEvent, ClientTransport, ConnectionStatus};
+
+        let mut cfg = ServerConfig {
+            bind: "127.0.0.1:0".to_owned(),
+            tick_rate_hz: 50,
+            enable_anticheat: true,
+            ..ServerConfig::default()
+        };
+        cfg.sanitize();
+        let mut server = Server::bind(cfg).expect("bind server");
+        let addr = server.local_addr().to_string();
+
+        let mut client = ClientTransport::new();
+        client.connect(&addr, "TpTester", 0x11).expect("connect");
+
+        let connect_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < connect_deadline && client.status() != ConnectionStatus::Connected {
+            server.step(Instant::now());
+            let _ = client.poll();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(client.status(), ConnectionStatus::Connected);
+        let pid = client.local_player_id().expect("local player id");
+
+        client
+            .send_local_state(&PlayerState {
+                pos: [0.0, 0.0, 10.0],
+                heading: 0.75,
+                ..PlayerState::default()
+            })
+            .expect("send initial state");
+        for _ in 0..6 {
+            server.step(Instant::now());
+            let _ = client.poll();
+            thread::sleep(Duration::from_millis(5));
+        }
+        let _ = client.drain_force_teleports();
+
+        let target_pos = [123.5, -456.25, 42.0];
+        let (out, quit) = server.execute_command(
+            ServerCommand::parse(&format!(
+                "tp {} {} {} {}",
+                pid.raw(),
+                target_pos[0],
+                target_pos[1],
+                target_pos[2]
+            ))
+            .expect("parse tp")
+            .expect("some tp"),
+        );
+        assert!(!quit);
+        assert!(out.contains("Teleported"), "out={out}");
+
+        let mut saw_force_tp = None;
+        let mut saw_admin_tp_evt = false;
+        let tp_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < tp_deadline && (saw_force_tp.is_none() || !saw_admin_tp_evt) {
+            server.step(Instant::now());
+            for ev in client.poll().events {
+                if let ClientEvent::NetEvent { name, .. } = ev
+                    && name == "admin:tp"
+                {
+                    saw_admin_tp_evt = true;
+                }
+            }
+            if let Some(ft) = client.drain_force_teleports().into_iter().next() {
+                saw_force_tp = Some(ft);
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let ft = saw_force_tp.expect("console tp must emit ReliableMsg::ForceTeleport");
+        assert_eq!(ft.pos, target_pos);
+        assert!((ft.heading - 0.75).abs() < 1e-3);
+        assert!(saw_admin_tp_evt, "console tp must preserve admin:tp NetEvent");
+
+        // Sending LocalState immediately at target_pos (> 470 m jump) must be accepted under AC grace!
+        client
+            .send_local_state(&PlayerState {
+                pos: target_pos,
+                heading: 0.75,
+                ..PlayerState::default()
+            })
+            .expect("send post-tp state");
+        for _ in 0..8 {
+            server.step(Instant::now());
+            let _ = client.poll();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(client.status(), ConnectionStatus::Connected);
+        assert!(
+            client.drain_force_teleports().is_empty(),
+            "post-tp state must NOT trigger anticheat snap-back"
+        );
+        assert_eq!(
+            server.clients.get(&pid).map(|c| c.latest_state.pos),
+            Some(target_pos)
+        );
+
+        client.disconnect("done");
+        server.shutdown();
+    }
+
+    #[test]
+    fn ping_rate_limit_drops_excess_pongs_and_reliable_overflow_disconnects_peer() {
+        use larp_mp_proto::{ClientTransport, ConnectionStatus};
+
+        let mut server = Server::bind(ServerConfig {
+            bind: "127.0.0.1:0".to_owned(),
+            tick_rate_hz: 50,
+            ..ServerConfig::default()
+        })
+        .expect("bind");
+        let addr = server.local_addr().to_string();
+
+        let mut client = ClientTransport::new();
+        client.connect(&addr, "FloodPeer", 0x1111).expect("connect");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && client.status() != ConnectionStatus::Connected {
+            server.step(Instant::now());
+            let _ = client.poll();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(client.status(), ConnectionStatus::Connected);
+        let pid = client.local_player_id().unwrap();
+
+        // 1. Ping flood: 20 ReliableMsg::Ping within one instant -> <= 4 Pongs queued (`SEC-01`).
+        let t0 = Instant::now();
+        let before = server.clients.get(&pid).unwrap().reliable.in_flight_count();
+        for i in 0..20u32 {
+            server.handle_client_reliable(
+                pid,
+                ReliableMsg::Ping {
+                    nonce: i + 1,
+                    client_time_ms: i,
+                },
+                t0,
+            );
+        }
+        let after = server.clients.get(&pid).unwrap().reliable.in_flight_count();
+        assert!(
+            after.saturating_sub(before) <= 4,
+            "ping rate limiter must cap burst to <= 4 Pongs, got {}",
+            after.saturating_sub(before)
+        );
+
+        // 2. Unacked reliable flood: queuing beyond MAX_IN_FLIGHT_BYTES disconnects stalled peer!
+        let big = vec![0xEEu8; 4096];
+        for i in 0..256 {
+            if !server.clients.contains_key(&pid) {
+                break;
+            }
+            let _ = server.queue_client_reliable(
+                pid,
+                ReliableLane::Events,
+                ReliableMsg::NetEvent {
+                    sender_id: PlayerId::SERVER,
+                    target: EventTarget::Player(pid),
+                    name: format!("flood:{i}"),
+                    payload: big.clone(),
+                },
+                t0,
+            );
+        }
+        assert!(
+            !server.clients.contains_key(&pid),
+            "stalled peer exceeding MAX_IN_FLIGHT_BYTES must be disconnected immediately"
+        );
+
+        server.shutdown();
+    }
+}

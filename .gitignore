@@ -1,0 +1,12 @@
+/target
+*.exe
+*.dll
+*.asi
+*.pdb
+*.key
+bans.json
+characters.json
+economy.json
+admin_audit.jsonl
+data-mp/
+*.log

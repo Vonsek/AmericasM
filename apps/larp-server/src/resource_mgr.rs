@@ -1,0 +1,378 @@
+//! Server-side resource lifecycle & sandboxed Lua 5.4 script manager.
+//!
+//! Coordinates [`ResourceCatalog`] (`start`/`stop`/`restart`/`ensure`/`refresh`),
+//! [`LuaScriptRuntime`], hot-reload BLAKE3 diffs, and tick-boundary flushing of
+//! outbound script NetEvents and coalesced State Bag writes.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use cta_resources::{ManifestDiff, ResourceCatalog, ResourceError};
+use cta_script_lua::LuaScriptRuntime;
+use cta_script_lua::sandbox::LuaSandboxConfig;
+use cta_scripting::{
+    DbBridge, DeferralAction, EconomyBridge, HttpBridge, InMemoryHostApi, OutboundEvent,
+    ResourceMetrics, RoutingBucketOp, ScriptError, ScriptEvent, ScriptHostApi, ScriptRuntime,
+    ScriptSide, ScriptValue, decode_script_args,
+};
+use larp_mp_proto::{BagTarget, BagValue, PlayerId, ShopZone, StateBagStore};
+
+/// Built-in reliable NetEvent name broadcast on resource hot-reload with BLAKE3 delta JSON.
+pub const EVENT_RESOURCE_HOT_RELOAD: &str = "cta:resource_hot_reload";
+
+/// Result of flushing script side-effects at a tick or command boundary.
+#[derive(Default)]
+pub struct ScriptFlush {
+    pub outbound_events: Vec<OutboundEvent>,
+    pub dirty_state_bags: Vec<(BagTarget, String, BagValue, bool)>,
+    pub routing_bucket_ops: Vec<RoutingBucketOp>,
+    pub deferral_actions: Vec<DeferralAction>,
+    pub replicated_convars: Vec<(String, String)>,
+    pub logs: Vec<(String, String)>,
+}
+
+/// Manages discovered/running server resources and their sandboxed Lua 5.4 VMs.
+pub struct ResourceManager {
+    catalog: ResourceCatalog,
+    runtime: LuaScriptRuntime,
+    host: InMemoryHostApi,
+}
+
+impl ResourceManager {
+    pub fn new(resources_dir: impl Into<PathBuf>, sandbox: LuaSandboxConfig) -> Self {
+        Self {
+            catalog: ResourceCatalog::new(resources_dir),
+            runtime: LuaScriptRuntime::new(ScriptSide::Server, sandbox),
+            host: InMemoryHostApi::new(),
+        }
+    }
+
+    pub fn catalog(&self) -> &ResourceCatalog {
+        &self.catalog
+    }
+
+    pub fn runtime(&self) -> &LuaScriptRuntime {
+        &self.runtime
+    }
+
+    /// Attaches (or clears) a host SQLite [`DbBridge`] for server-side Lua `DbQuery` / `DbExecute`.
+    pub fn set_db_bridge(&self, bridge: Option<Arc<dyn DbBridge>>) {
+        self.host.set_db_bridge(bridge.clone());
+        self.runtime.set_db_bridge(bridge);
+    }
+
+    /// Attaches (or clears) an SSRF-safe outbound [`HttpBridge`] for server-side `PerformHttpRequest`.
+    pub fn set_http_bridge(&self, bridge: Option<Arc<dyn HttpBridge>>) {
+        self.host.set_http_bridge(bridge.clone());
+        self.runtime.set_http_bridge(bridge);
+    }
+
+    /// Attaches (or clears) a server-authoritative [`EconomyBridge`] for server-side Lua economy natives.
+    pub fn set_economy_bridge(&self, bridge: Option<Arc<dyn EconomyBridge>>) {
+        self.host.set_economy_bridge(bridge.clone());
+        self.runtime.set_economy_bridge(bridge);
+    }
+
+    /// Seeds or updates a ConVar in the shared host [`cta_scripting::ConvarStore`].
+    pub fn set_convar(&self, name: &str, value: &str, replicated: bool) -> Result<(), ScriptError> {
+        self.host.set_convar("server", name, value, replicated)
+    }
+
+    /// Reads a ConVar string value from the shared host [`cta_scripting::ConvarStore`].
+    pub fn get_convar(&self, name: &str) -> Option<String> {
+        self.host.get_convar(name)
+    }
+
+    /// Returns a snapshot of all `(key, value, replicated)` ConVars.
+    pub fn convars_snapshot(&self) -> Vec<(String, String, bool)> {
+        self.host.convars_snapshot()
+    }
+
+    /// Dispatches the server-originated `playerDropped(src, reason)` event to all running server Lua VMs
+    /// (uses `source: None` so untrusted clients cannot spoof `playerDropped` via `RegisterNetEvent`).
+    pub fn dispatch_player_dropped(&mut self, player_id: PlayerId, reason: &str) {
+        if self.catalog.running().is_empty() {
+            return;
+        }
+        let _ = self.runtime.dispatch_event(
+            &ScriptEvent {
+                name: "playerDropped".to_owned(),
+                source: None,
+                args: vec![
+                    ScriptValue::Int(i64::from(player_id.raw())),
+                    ScriptValue::Str(reason.to_owned()),
+                ],
+            },
+            &self.host,
+        );
+    }
+
+    pub fn metrics(&self, resource: &str) -> Option<ResourceMetrics> {
+        self.runtime.metrics(resource)
+    }
+
+    /// Scans `resources_dir` for valid `resource.toml` directories.
+    pub fn refresh(&mut self) -> (usize, Vec<(String, ResourceError)>) {
+        self.catalog.refresh()
+    }
+
+    /// Starts `name` and any missing dependencies in topological order.
+    pub fn start(&mut self, name: &str) -> Result<Vec<String>, ScriptError> {
+        if !self.catalog.discovered().contains_key(name) {
+            let _ = self.catalog.refresh();
+        }
+        let bundles = self.catalog.start_with_deps(name)?;
+        let mut started_names = Vec::with_capacity(bundles.len());
+        for bundle in bundles {
+            let rname = bundle.name().to_owned();
+            if let Err(err) = self.runtime.load_resource(&bundle, &self.host) {
+                self.catalog.stop(&rname);
+                return Err(err);
+            }
+            let _ = self.runtime.dispatch_event(
+                &ScriptEvent {
+                    name: "onResourceStart".to_owned(),
+                    source: None,
+                    args: vec![ScriptValue::Str(rname.clone())],
+                },
+                &self.host,
+            );
+            started_names.push(rname);
+        }
+        Ok(started_names)
+    }
+
+    /// Ensures `name` is running (idempotent if already running; starts with deps if stopped).
+    pub fn ensure(&mut self, name: &str) -> Result<Vec<String>, ScriptError> {
+        if self.catalog.is_running(name) {
+            return Ok(Vec::new());
+        }
+        self.start(name)
+    }
+
+    /// Stops a running resource and unloads its isolated Lua 5.4 VM.
+    pub fn stop(&mut self, name: &str) -> Result<bool, ScriptError> {
+        if !self.catalog.is_running(name) {
+            return Ok(false);
+        }
+        let _ = self.runtime.dispatch_event(
+            &ScriptEvent {
+                name: "onResourceStop".to_owned(),
+                source: None,
+                args: vec![ScriptValue::Str(name.to_owned())],
+            },
+            &self.host,
+        );
+        let _ = self.runtime.unload_resource(name);
+        self.host.clear_resource_registrations(name);
+        self.catalog.stop(name);
+        Ok(true)
+    }
+
+    /// Hot-reloads `name` from disk, computes the BLAKE3 [`ManifestDiff`], restarts its Lua VM,
+    /// and returns the diff so the server can notify connected clients without disconnecting them!
+    pub fn restart(&mut self, name: &str) -> Result<ManifestDiff, ScriptError> {
+        if !self.catalog.discovered().contains_key(name) && !self.catalog.is_running(name) {
+            let _ = self.catalog.refresh();
+        }
+        if self.catalog.is_running(name) {
+            let _ = self.runtime.dispatch_event(
+                &ScriptEvent {
+                    name: "onResourceStop".to_owned(),
+                    source: None,
+                    args: vec![ScriptValue::Str(name.to_owned())],
+                },
+                &self.host,
+            );
+            let _ = self.runtime.unload_resource(name);
+            self.host.clear_resource_registrations(name);
+        }
+        let (bundle, diff) = self.catalog.reload_resource(name)?;
+        if let Err(err) = self.runtime.load_resource(&bundle, &self.host) {
+            self.catalog.stop(name);
+            return Err(err);
+        }
+        let _ = self.runtime.dispatch_event(
+            &ScriptEvent {
+                name: "onResourceStart".to_owned(),
+                source: None,
+                args: vec![ScriptValue::Str(name.to_owned())],
+            },
+            &self.host,
+        );
+        Ok(diff)
+    }
+
+    /// Refreshes the read-only host snapshot (player coords, routing buckets, State Bags, ShopZones) for Lua VMs.
+    pub fn sync_snapshot(
+        &self,
+        players: BTreeMap<PlayerId, [f32; 3]>,
+        routing_buckets: BTreeMap<PlayerId, u32>,
+        state_bags: &StateBagStore,
+        shop_zones: Vec<ShopZone>,
+    ) {
+        let player_map: HashMap<PlayerId, [f32; 3]> =
+            players.iter().map(|(&id, &p)| (id, p)).collect();
+        let bucket_map: HashMap<PlayerId, u32> =
+            routing_buckets.iter().map(|(&id, &b)| (id, b)).collect();
+        self.host.set_player_snapshot(players);
+        self.host.set_player_routing_buckets(routing_buckets);
+        self.host.set_shop_zones(shop_zones);
+        self.host.sync_state_bags_from(state_bags);
+
+        // Sync ALL State Bags (including `replicated == false` server-private bags) so server Lua VMs
+        // never lose private state on tick refresh (`P1-02`).
+        let bag_entries: Vec<(BagTarget, String, BagValue)> = state_bags
+            .all_entries_snapshot()
+            .into_iter()
+            .map(|d| (d.target, d.key, d.value))
+            .collect();
+        self.runtime.sync_host_cache(player_map, bag_entries);
+        self.runtime.sync_routing_buckets(bucket_map);
+    }
+
+    /// Synchronizes connected players' verified Ed25519 `cta:<hex>` identities into server Lua VMs
+    /// for `GetPlayerIdentifier(playerId)` (`SEC-05`).
+    pub fn sync_player_identities(&self, identities: BTreeMap<PlayerId, String>) {
+        let id_map: HashMap<PlayerId, String> = identities
+            .iter()
+            .map(|(&pid, id)| (pid, id.clone()))
+            .collect();
+        self.host.set_player_identifiers(identities);
+        self.runtime.sync_player_identifiers(id_map);
+    }
+
+    /// Dispatches a Lua command registered via `RegisterCommand`, enforcing `restricted = true`
+    /// against `(source == PlayerId::SERVER || is_admin)` (`SEC-07`).
+    pub fn dispatch_command_checked(
+        &mut self,
+        source: PlayerId,
+        is_admin: bool,
+        command: &str,
+        args: &[String],
+        raw: &str,
+    ) -> Result<bool, ScriptError> {
+        if self.catalog.running().is_empty() {
+            return Ok(false);
+        }
+        self.runtime
+            .dispatch_command_checked(source, is_admin, command, args, raw, &self.host)
+    }
+
+    /// Dispatches a client->server NetEvent to all loaded Lua VMs listening via `RegisterNetEvent`.
+    pub fn dispatch_client_net_event(
+        &mut self,
+        sender_id: PlayerId,
+        name: &str,
+        payload: &[u8],
+    ) -> Result<(), ScriptError> {
+        let args = match decode_script_args(payload) {
+            Ok(decoded) => decoded,
+            Err(_) => {
+                if payload.is_empty() {
+                    Vec::new()
+                } else if let Ok(s) = std::str::from_utf8(payload) {
+                    vec![ScriptValue::Str(s.to_owned())]
+                } else {
+                    vec![ScriptValue::Bytes(payload.to_vec())]
+                }
+            }
+        };
+        self.runtime.dispatch_event(
+            &ScriptEvent {
+                name: name.to_owned(),
+                source: Some(sender_id),
+                args,
+            },
+            &self.host,
+        )
+    }
+
+    /// Dispatches a server-side hook event (such as `OnSuspiciousAction`, `OnEntityCreating`,
+    /// `OnWeaponDamage`, or `playerConnecting`) and returns `true` if any Lua handler called
+    /// `CancelEvent()`. Fast-paths cleanly with zero allocations if no resources are running.
+    pub fn dispatch_server_hook(
+        &mut self,
+        name: &str,
+        source: Option<PlayerId>,
+        args: Vec<ScriptValue>,
+    ) -> Result<bool, ScriptError> {
+        if self.catalog.running().is_empty() {
+            return Ok(false);
+        }
+        self.runtime.dispatch_event_cancellable(
+            &ScriptEvent {
+                name: name.to_owned(),
+                source,
+                args,
+            },
+            &self.host,
+        )
+    }
+
+    /// Ticks all running Lua resources (with watchdog isolation & bounded incremental GC).
+    pub fn tick(&mut self, dt_ms: u32) -> Result<(), ScriptError> {
+        if self.catalog.running().is_empty() {
+            return Ok(());
+        }
+        self.runtime.tick(dt_ms, &self.host)
+    }
+
+    /// Calls an exported Lua function directly (useful for integration tests & server hooks).
+    pub fn call_export(
+        &mut self,
+        resource: &str,
+        export: &str,
+        args: Vec<ScriptValue>,
+    ) -> Result<ScriptValue, ScriptError> {
+        self.runtime.call_export(resource, export, args, &self.host)
+    }
+
+    /// Drains queued script logs, outbound events, and coalesced dirty State Bag writes.
+    pub fn drain_flush(&mut self) -> ScriptFlush {
+        let logs = self.host.drain_logs();
+        let mut outbound_events = self.host.drain_outbound_events();
+        // Dispatch any queued Local events immediately across loaded resources (single hop).
+        let mut remaining_outbound = Vec::new();
+        for ev in outbound_events.drain(..) {
+            if let OutboundEvent::Local { name, args, .. } = ev {
+                let _ = self.runtime.dispatch_event(
+                    &ScriptEvent {
+                        name,
+                        source: None,
+                        args,
+                    },
+                    &self.host,
+                );
+            } else {
+                remaining_outbound.push(ev);
+            }
+        }
+        remaining_outbound.extend(
+            self.host
+                .drain_outbound_events()
+                .into_iter()
+                .filter(|e| !matches!(e, OutboundEvent::Local { .. })),
+        );
+        let dirty_state_bags = self.host.drain_dirty_state_bags();
+        let routing_bucket_ops = self.host.drain_routing_bucket_ops();
+        let deferral_actions = self.host.drain_deferral_actions();
+        let replicated_convars: Vec<(String, String)> = self
+            .host
+            .convars_snapshot()
+            .into_iter()
+            .filter_map(|(k, v, rep)| rep.then_some((k, v)))
+            .collect();
+        let mut all_logs = logs;
+        all_logs.extend(self.host.drain_logs());
+        ScriptFlush {
+            outbound_events: remaining_outbound,
+            dirty_state_bags,
+            routing_bucket_ops,
+            deferral_actions,
+            replicated_convars,
+            logs: all_logs,
+        }
+    }
+}

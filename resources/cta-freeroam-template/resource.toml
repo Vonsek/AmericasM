@@ -1,0 +1,10 @@
+[resource]
+name = "cta-freeroam-template"
+version = "0.1.0"
+author = "CTA Community"
+dependencies = []
+
+[scripts]
+shared = ["shared/config.lua"]
+server = ["server/main.lua"]
+client = ["client/main.lua"]

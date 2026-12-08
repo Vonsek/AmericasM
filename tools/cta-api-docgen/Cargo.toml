@@ -1,0 +1,15 @@
+[package]
+name = "cta-api-docgen"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Generates Markdown API reference and LuaLS ---@meta stubs (cta_natives.lua) directly from cta-scripting Rust bindings."
+
+[lints]
+workspace = true
+
+[dependencies]
+clap.workspace = true
+cta-scripting.workspace = true
