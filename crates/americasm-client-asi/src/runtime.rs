@@ -6,6 +6,8 @@
 //! `g_BlipPool`, and unhooks cleanly on `DLL_PROCESS_DETACH`.
 
 use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -72,8 +74,72 @@ static DLL_HINST: AtomicUsize = AtomicUsize::new(0);
 /// Ensures lazy `DLL_HINST` -> `dll_dir` resolution runs at most once outside `DllMain`.
 static HINST_RESOLVED: AtomicBool = AtomicBool::new(false);
 
+/// Diagnostic milestone log written inside isolated `<data-mp>/americasm_asi.log` (zero secrets).
+pub const ASI_DIAG_LOG_FILENAME: &str = "americasm_asi.log";
+/// Maximum size of `americasm_asi.log` in bytes before further appends are suppressed.
+const MAX_DIAG_LOG_BYTES: u64 = 64 * 1024;
+
 /// Ensures background discovery thread is spawned at most once outside `DllMain`.
 static DISCOVERY_STARTED: AtomicBool = AtomicBool::new(false);
+
+/// Ensures the 50 Hz fallback transport poll thread is spawned at most once.
+static TRANSPORT_POLL_STARTED: AtomicBool = AtomicBool::new(false);
+
+/// Appends a single timestamped milestone line to `<data-mp>/americasm_asi.log` (bounded, zero secrets).
+pub fn append_diag_log(path: &Path, milestone: &str, detail: &str) {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(meta) = fs::metadata(path)
+        && meta.len() >= MAX_DIAG_LOG_BYTES
+    {
+        return;
+    }
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "[americasm.asi] {milestone}: {detail}");
+    }
+}
+
+/// Truncates `<data-mp>/americasm_asi.log` cleanly on attach and writes the opening milestone.
+pub fn reset_diag_log(path: &Path, detail: &str) {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(mut f) = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(path)
+    {
+        let _ = writeln!(f, "[americasm.asi] attach_begin: {detail}");
+    }
+}
+
+/// Applies optional `CTA_SERVER` / `CTA_NICKNAME` environment overrides onto `cfg` so drop-in
+/// cross-fork launches can specify a target server without editing `multiplayer.ini`.
+pub fn apply_env_connect_overrides(
+    cfg: &mut MpConfig,
+    cta_server_env: Option<&str>,
+    cta_nick_env: Option<&str>,
+) {
+    if let Some(raw) = cta_server_env {
+        let norm = normalize_server_endpoint(raw);
+        if !norm.is_empty() {
+            cfg.server = norm;
+            cfg.auto_connect = true;
+        }
+    }
+    if let Some(raw_nick) = cta_nick_env {
+        let trimmed = raw_nick.trim();
+        if !trimmed.is_empty() {
+            cfg.nickname = trimmed.to_owned();
+        }
+    }
+}
 
 /// Total SP story blips swept across the session.
 static BLIPS_SWEPT: AtomicU64 = AtomicU64::new(0);
@@ -122,6 +188,10 @@ pub fn start_discovery_thread() -> bool {
     let spawned = std::thread::Builder::new()
         .name("cta-mp-discovery".to_owned())
         .spawn(|| {
+            if let Ok(rt) = runtime_lock().lock() {
+                let log_path = rt.diag_log_path();
+                append_diag_log(&log_path, "autostart", "background PEB/VAD discovery thread started");
+            }
             while !is_detaching() {
                 if let Ok(rt) = runtime_lock().lock()
                     && rt.is_attached()
@@ -136,6 +206,45 @@ pub fn start_discovery_thread() -> bool {
             }
         });
     spawned.is_ok()
+}
+
+/// Spawns a lightweight 20 ms (`50 Hz`) background transport poll thread that keeps `ClientTransport`
+/// handshaking and pumping whenever `tick_hook` is unavailable OR has not fired within the last
+/// 100 ms (e.g. during boot / loading screens on unmodified third-party forks).
+/// Terminates cleanly as soon as [`is_detaching`] becomes `true`.
+pub fn spawn_transport_poll_thread() -> bool {
+    if TRANSPORT_POLL_STARTED.swap(true, Ordering::AcqRel) {
+        return true;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("cta-mp-net-poll".to_owned())
+        .spawn(|| {
+            while !is_detaching() {
+                std::thread::sleep(Duration::from_millis(20));
+                if is_detaching() {
+                    break;
+                }
+                let should_bg_poll = runtime_lock().try_lock().is_ok_and(|rt| {
+                    rt.enabled
+                        && (rt.tick_hook.is_none()
+                            || rt
+                                .last_script_tick
+                                .is_none_or(|t| t.elapsed() >= Duration::from_millis(100)))
+                });
+                if !should_bg_poll {
+                    continue;
+                }
+                drain_overlay_commands();
+                if let Ok(mut rt) = runtime_lock().try_lock() {
+                    poll_transport_and_events(&mut rt);
+                }
+            }
+        });
+    if spawned.is_err() {
+        TRANSPORT_POLL_STARTED.store(false, Ordering::Release);
+        return false;
+    }
+    true
 }
 
 /// Evaluates whether 48 kHz Opus voice is enabled (defaults `true` unless `CTA_MP_VOICE=0|false`).
@@ -185,6 +294,7 @@ pub struct AsiRuntime {
     last_state_send: Instant,
     last_voice_mix: Instant,
     last_blip_sweep: Instant,
+    last_script_tick: Option<Instant>,
     world_ready: bool,
     character_locked: bool,
     last_error: Option<String>,
@@ -199,9 +309,7 @@ unsafe impl Send for AsiRuntime {}
 impl AsiRuntime {
     fn new() -> Self {
         let now = Instant::now();
-        let voice_env = std::env::var("AMERICASM_VOICE")
-            .ok()
-            .or_else(|| std::env::var("CTA_MP_VOICE").ok());
+        let voice_env = std::env::var("AMERICASM_VOICE").ok().or_else(|| std::env::var("CTA_MP_VOICE").ok());
         let enable_voice = voice_enabled_from_env(voice_env.as_deref());
         Self {
             dll_dir: None,
@@ -226,6 +334,7 @@ impl AsiRuntime {
             last_state_send: now,
             last_voice_mix: now,
             last_blip_sweep: now,
+            last_script_tick: None,
             world_ready: false,
             character_locked: false,
             last_error: None,
@@ -235,7 +344,7 @@ impl AsiRuntime {
         }
     }
 
-    /// Lazily initializes `americasm-voice` (48 kHz Opus + WASAPI with headless fallback) ONLY when
+    /// Lazily initializes `cta-voice` (48 kHz Opus + WASAPI with headless fallback) ONLY when
     /// MP is active and `enable_voice` is true (never touches audio hardware in dormant SP!).
     fn ensure_voice_initialized(&mut self) {
         if !self.enabled || !self.enable_voice || self.voice.is_some() {
@@ -337,6 +446,14 @@ impl AsiRuntime {
         resolve_identity_key_path_for(&cfg)
     }
 
+    fn diag_log_path(&self) -> PathBuf {
+        let cfg = self.effective_config_path();
+        match cfg.parent() {
+            Some(dir) if !dir.as_os_str().is_empty() => dir.join(ASI_DIAG_LOG_FILENAME),
+            _ => PathBuf::from(ASI_DIAG_LOG_FILENAME),
+        }
+    }
+
     /// Loads or generates the persistent Ed25519 `identity.key` beside `multiplayer.ini` /
     /// `data-mp` (matching R22/R23). Never called when dormant in singleplayer (`!enabled`).
     fn ensure_identity_loaded(&mut self) {
@@ -404,7 +521,7 @@ pub fn init_host_abi(abi: ValidatedHostAbi) -> bool {
     ensure_initialized_from_hinst();
     let module_span = abi.module_base;
     let register_tick = abi.register_tick_cb;
-    // Wire `HostAbi::near_alloc` directly into `americasm-hook`'s ±2 GiB trampoline allocator!
+    // Wire `HostAbi::near_alloc` directly into `cta-hook`'s ±2 GiB trampoline allocator!
     americasm_hook::register_near_allocator(abi.near_alloc);
     let crash_dir = {
         let Ok(mut rt) = runtime_lock().lock() else {
@@ -450,7 +567,7 @@ extern "C" fn on_host_tick(_user: usize) {
 /// `americasm_hook` hooks, loads isolated `multiplayer.ini` + `identity.key`, and optionally
 /// auto-connects over LMP2 encrypted UDP.
 pub fn attach_discovered(title: DiscoveredTitle) -> bool {
-    let auto_connect_params = {
+    let (diag_log, auto_connect_params) = {
         let Ok(mut rt) = runtime_lock().lock() else {
             return false;
         };
@@ -467,6 +584,41 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
 
         let ini_path = rt.effective_config_path();
         rt.config = MpConfig::load_or_default(&ini_path);
+        let env_server = std::env::var("AMERICASM_SERVER")
+            .ok()
+            .or_else(|| std::env::var("CTA_SERVER").ok());
+        let env_nick = std::env::var("AMERICASM_NICKNAME")
+            .ok()
+            .or_else(|| std::env::var("CTA_NICKNAME").ok());
+        apply_env_connect_overrides(&mut rt.config, env_server.as_deref(), env_nick.as_deref());
+        let diag_log = ini_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map_or_else(
+                || PathBuf::from(ASI_DIAG_LOG_FILENAME),
+                |dir| dir.join(ASI_DIAG_LOG_FILENAME),
+            );
+        reset_diag_log(
+            &diag_log,
+            &format!(
+                "source={} base=0x{:016x} size=0x{:x} world_sync={}",
+                title.source.as_str(),
+                title.base,
+                title.size,
+                title.world_sync.is_some()
+            ),
+        );
+        append_diag_log(
+            &diag_log,
+            "aob_resolved",
+            &format!(
+                "tick_rva=0x{:x} create_thread_rva=0x{:x} pause_ui={}",
+                title.resolved.script_tick_call_site,
+                title.resolved.scr_create_thread,
+                title.pause_ui.is_some()
+            ),
+        );
+
         if let Some(mp_dir) = ini_path.parent() {
             let _ = crate::crash::install_veh_crash_handler(mp_dir);
         }
@@ -477,22 +629,27 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
         let tick_site = title.base + title.resolved.script_tick_call_site;
         let create_thread = title.base + title.resolved.scr_create_thread;
 
-        // Install main-thread script tick `after` hook via `americasm_hook` unless host already registered a tick callback.
-        // SAFETY: `tick_site` was uniquely AOB-verified as a 5-byte `E8` call instruction in `.text`.
+        // Install main-thread script tick `after` hook via `americasm_hook` unless host already
+        // registered a tick callback. Non-fatal on failure: fallback 50 Hz poll thread keeps
+        // LMP2 transport & standalone overlay 100% functional on any fork!
         let tick_hook = if rt.host_tick_registered {
+            append_diag_log(&diag_log, "tick_hook", "host_abi_callback");
             None
         } else {
             match unsafe { CallSiteHook::install_after(tick_site, on_script_tick, 0) } {
-                Ok(h) => Some(h),
+                Ok(h) => {
+                    append_diag_log(&diag_log, "tick_hook", "installed");
+                    Some(h)
+                }
                 Err(err) => {
-                    rt.last_error = Some(format!("tick hook failed: {err}"));
-                    return false;
+                    tracing::warn!(%err, "tick CallSiteHook failed; continuing with 50 Hz background transport poll");
+                    append_diag_log(&diag_log, "tick_hook", &format!("fallback_bg_poll ({err})"));
+                    None
                 }
             }
         };
 
         // Install `scrThread::CreateThread` entry detour via `americasm_hook`.
-        // SAFETY: `create_thread` was uniquely AOB-verified as a valid x64 function entry in `.text`.
         let script_hook = match unsafe { EntryDetour::install(create_thread, on_create_thread, 0) } {
             Ok(h) => Some(h),
             Err(err) => {
@@ -521,7 +678,7 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
         rt.character_locked = false;
         rt.last_error = None;
 
-        if rt.config.auto_connect {
+        let auto_connect = if rt.config.auto_connect {
             Some((
                 rt.resolved_identity_path(),
                 rt.config.server.clone(),
@@ -530,14 +687,32 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
             ))
         } else {
             None
-        }
+        };
+        (diag_log, auto_connect)
     };
 
+    // Always start the lightweight 50 Hz fallback poll thread so LMP2 handshake + overlay commands
+    // progress immediately during boot/loading screens or when `tick_hook` is unavailable.
+    let _ = spawn_transport_poll_thread();
+
     // Install standalone D3D12 overlay ONLY when host fork has not marked its own UI active.
-    let _ = crate::overlay_d3d12::try_install_overlay_hooks(true);
+    let overlay_ok = crate::overlay_d3d12::try_install_overlay_hooks(true);
+    append_diag_log(
+        &diag_log,
+        "overlay_hooks",
+        &format!(
+            "installed={overlay_ok} host_ui_active={}",
+            is_host_ui_active()
+        ),
+    );
 
     // Perform DNS resolution & UDP bind OUTSIDE `runtime_lock()` so the game main thread never stalls!
     if let Some((key_path, server, nick, model)) = auto_connect_params {
+        append_diag_log(
+            &diag_log,
+            "connect_started",
+            &format!("endpoint={server} nick={nick}"),
+        );
         let res = connect_transport_unlocked(&key_path, &server, &nick, model);
         if let Ok(mut rt) = runtime_lock().lock() {
             match res {
@@ -547,6 +722,7 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
                     rt.last_error = None;
                 }
                 Err(err) => {
+                    append_diag_log(&diag_log, "connect_error", &err);
                     rt.last_error = Some(err);
                 }
             }
@@ -576,6 +752,9 @@ pub fn connect(server_addr: &str, nickname: &str, ped_model: u64) -> bool {
         }
         rt.resolved_identity_path()
     };
+
+    // Always ensure the 50 Hz fallback poll thread is running when connecting explicitly.
+    let _ = spawn_transport_poll_thread();
 
     // DNS + UDP bind + initial handshake send run completely OUTSIDE `runtime_lock()`.
     let res = connect_transport_unlocked(&key_path, server_addr, nickname, ped_model);
@@ -718,74 +897,80 @@ extern "C" fn on_script_tick(regs: *mut HookRegs, _user: usize) {
     });
 }
 
-fn run_script_tick_inner(paused: bool) {
-    if DETACHING.load(Ordering::Relaxed) {
+/// Drains interactive standalone overlay commands OUTSIDE `runtime_lock()` so Connect DNS
+/// never contends with the game main thread.
+fn drain_overlay_commands() {
+    if !crate::overlay_d3d12::is_overlay_active() {
         return;
     }
-
-    // Drain any interactive standalone overlay commands OUTSIDE `runtime_lock()` so Connect DNS
-    // never contends with the game main thread.
-    if crate::overlay_d3d12::is_overlay_active() {
-        for cmd in crate::overlay_d3d12::drain_pending_commands() {
-            match cmd {
-                OverlayCommand::Connect { endpoint, .. } => {
-                    let (nick, model) = runtime_lock()
-                        .try_lock()
-                        .map(|rt| (rt.config.nickname.clone(), rt.config.ped_model))
-                        .unwrap_or_else(|_| ("Player".to_owned(), 0));
-                    crate::overlay_d3d12::notify_loading_stage(LoadingStage::SecuringSession);
-                    let _ = std::thread::Builder::new()
-                        .name("cta-asi-connect".to_owned())
-                        .spawn(move || {
-                            if !connect(&endpoint, &nick, model) {
-                                crate::overlay_d3d12::notify_disconnected(Some(format!(
-                                    "Failed to connect to {endpoint}"
-                                )));
-                            }
-                        });
+    for cmd in crate::overlay_d3d12::drain_pending_commands() {
+        match cmd {
+            OverlayCommand::Connect { endpoint, .. } => {
+                let (nick, model) = runtime_lock()
+                    .try_lock()
+                    .map(|rt| (rt.config.nickname.clone(), rt.config.ped_model))
+                    .unwrap_or_else(|_| ("Player".to_owned(), 0));
+                crate::overlay_d3d12::notify_loading_stage(LoadingStage::SecuringSession);
+                let _ = std::thread::Builder::new()
+                    .name("cta-asi-connect".to_owned())
+                    .spawn(move || {
+                        if !connect(&endpoint, &nick, model) {
+                            crate::overlay_d3d12::notify_disconnected(Some(format!(
+                                "Failed to connect to {endpoint}"
+                            )));
+                        }
+                    });
+            }
+            OverlayCommand::CancelConnect => {
+                let _ = disconnect("cancelled by user");
+            }
+            OverlayCommand::Disconnect => {
+                let _ = disconnect("console disconnect");
+            }
+            OverlayCommand::Quit => {
+                detach();
+                std::process::exit(0);
+            }
+            OverlayCommand::SendChat(text) => {
+                if let Ok(mut rt) = runtime_lock().try_lock() {
+                    let _ = rt.transport.send_chat(&text);
                 }
-                OverlayCommand::CancelConnect => {
-                    let _ = disconnect("cancelled by user");
-                }
-                OverlayCommand::Disconnect => {
-                    let _ = disconnect("console disconnect");
-                }
-                OverlayCommand::Quit => {
-                    detach();
-                    std::process::exit(0);
-                }
-                OverlayCommand::SendChat(text) => {
-                    if let Ok(mut rt) = runtime_lock().try_lock() {
-                        let _ = rt.transport.send_chat(&text);
-                    }
-                }
-                OverlayCommand::SetPtt(active) => {
-                    let _ = set_push_to_talk(active);
-                }
-                OverlayCommand::RefreshDirectory => {
-                    crate::overlay_d3d12::trigger_directory_refresh();
-                }
+            }
+            OverlayCommand::SetPtt(active) => {
+                let _ = set_push_to_talk(active);
+            }
+            OverlayCommand::RefreshDirectory => {
+                crate::overlay_d3d12::trigger_directory_refresh();
             }
         }
     }
+}
 
-    let Ok(mut rt) = runtime_lock().try_lock() else {
-        return;
-    };
-    let Some(title) = rt.title else {
-        return;
-    };
-
-    // Refresh per-tick VirtualQuery PageCache epoch so reprotected pages are never stale across ticks.
-    crate::discovery::bump_page_cache_epoch();
-
+/// Polls `rt.transport` and processes connection/chat/world events. Safe to invoke from either
+/// the main script tick hook OR the 50 Hz fallback background transport poll thread (zero host engine
+/// entity mutations occur here).
+pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
     let poll_out = rt.transport.poll();
     for ev in poll_out.events {
         match ev {
-            ClientEvent::Connected { .. } => {
+            ClientEvent::Connected {
+                local_player_id,
+                server_info,
+            } => {
                 rt.pending_despawn_all = false;
                 rt.ensure_voice_initialized();
                 crate::overlay_d3d12::notify_loading_stage(LoadingStage::SyncingWorld);
+                let log_path = rt.diag_log_path();
+                append_diag_log(
+                    &log_path,
+                    "connected",
+                    &format!(
+                        "pid={} server='{}' encrypted={}",
+                        local_player_id.raw(),
+                        server_info.name,
+                        rt.transport.is_encrypted()
+                    ),
+                );
                 if rt.config.switches.server_controls_time_weather {
                     let env = rt.transport.world_env().clone();
                     rt.world_sync.queue_env_state(env);
@@ -820,6 +1005,27 @@ fn run_script_tick_inner(paused: bool) {
             _ => {}
         }
     }
+}
+
+fn run_script_tick_inner(paused: bool) {
+    if DETACHING.load(Ordering::Relaxed) {
+        return;
+    }
+
+    drain_overlay_commands();
+
+    let Ok(mut rt) = runtime_lock().try_lock() else {
+        return;
+    };
+    rt.last_script_tick = Some(Instant::now());
+    let Some(title) = rt.title else {
+        return;
+    };
+
+    // Refresh per-tick VirtualQuery PageCache epoch so reprotected pages are never stale across ticks.
+    crate::discovery::bump_page_cache_epoch();
+
+    poll_transport_and_events(&mut rt);
 
     // Never read/mutate live host engine entities while paused or on loading screens (`cl != 0`).
     if paused {
@@ -1263,4 +1469,172 @@ pub unsafe fn dll_dir_from_hmodule(hmodule: *mut core::ffi::c_void) -> Option<Pa
     }
     let path = PathBuf::from(String::from_utf16_lossy(&buf[..len]));
     path.parent().map(Path::to_path_buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::UdpSocket;
+
+    use americasm_proto::{
+        Lmp2Frame, PROTOCOL_VERSION, Packet, PacketHeader, PacketPayload, PlayerIdentity,
+        ReliableMsg, ServerHandshakeContext, ServerInfo, encode_packet, header_flags,
+        parse_lmp2_frame,
+    };
+
+    #[test]
+    fn nonfatal_tick_hook_fallback_completes_lmp2_aead_handshake_and_writes_diag_log() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cta_asi_tick_fallback_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        // 1. Verify CTA_SERVER / CTA_NICKNAME env overrides normalize portless host & enable auto-connect.
+        let mut cfg = MpConfig::default();
+        assert!(!cfg.auto_connect);
+        apply_env_connect_overrides(&mut cfg, Some("play.americasm.tech"), Some("DropInASI"));
+        assert!(cfg.auto_connect);
+        assert_eq!(cfg.server, "play.americasm.tech:30120");
+        assert_eq!(cfg.nickname, "DropInASI");
+
+        // 2. Bind a local loopback UDP peer speaking real LMP2 AEAD handshake + Welcome.
+        let srv_sock = UdpSocket::bind("127.0.0.1:0").expect("bind mock LMP2 server");
+        srv_sock
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let srv_addr = srv_sock.local_addr().unwrap();
+        let srv_id = PlayerIdentity::generate().unwrap();
+        let srv_ctx = ServerHandshakeContext::new(srv_id).unwrap();
+
+        let key_path = tmp.join("identity.key");
+        let transport =
+            connect_transport_unlocked(&key_path, &srv_addr.to_string(), "DropInASI", 0)
+                .expect("unlocked connect");
+
+        // Simulate `AsiRuntime` after non-fatal `tick_hook = None` fallback.
+        let mut rt = AsiRuntime::new();
+        rt.enabled = true;
+        rt.config_path = Some(tmp.join("multiplayer.ini"));
+        rt.tick_hook = None;
+        rt.transport = transport;
+        let log_path = rt.diag_log_path();
+        reset_diag_log(&log_path, "test_attach");
+        append_diag_log(&log_path, "tick_hook", "fallback_bg_poll");
+
+        // Receive ClientHello -> send ServerChallenge.
+        let mut buf = [0u8; 2048];
+        let (n1, cli_addr) = srv_sock.recv_from(&mut buf).expect("recv ClientHello");
+        let (client_random, client_eph_pub, client_ed_pub) = match parse_lmp2_frame(&buf[..n1]) {
+            Ok(Lmp2Frame::ClientHello {
+                client_random,
+                client_eph_pub,
+                client_ed_pub,
+            }) => (client_random, client_eph_pub, client_ed_pub),
+            other => panic!("expected ClientHello, got {other:?}"),
+        };
+        let challenge = srv_ctx.build_challenge(
+            cli_addr,
+            1,
+            client_random,
+            client_eph_pub,
+            client_ed_pub,
+        );
+        srv_sock.send_to(&challenge, cli_addr).unwrap();
+
+        // Pump via fallback `poll_transport_and_events` (ZERO tick_hook!).
+        poll_transport_and_events(&mut rt);
+
+        // Receive ClientAuth -> finish handshake & send ServerHello + encrypted Welcome!
+        let (n2, _) = srv_sock.recv_from(&mut buf).expect("recv ClientAuth");
+        let (auth_rand, auth_epoch, cookie_mac, auth_eph, auth_ed, auth_sig) =
+            match parse_lmp2_frame(&buf[..n2]) {
+                Ok(Lmp2Frame::ClientAuth {
+                    client_random,
+                    cookie_epoch,
+                    cookie_mac,
+                    client_eph_pub,
+                    client_ed_pub,
+                    client_sig,
+                }) => (
+                    client_random,
+                    cookie_epoch,
+                    cookie_mac,
+                    client_eph_pub,
+                    client_ed_pub,
+                    client_sig,
+                ),
+                other => panic!("expected ClientAuth, got {other:?}"),
+            };
+        let hs = srv_ctx
+            .verify_client_auth(
+                cli_addr,
+                1,
+                auth_rand,
+                auth_epoch,
+                cookie_mac,
+                auth_eph,
+                auth_ed,
+                auth_sig,
+            )
+            .expect("verify_client_auth");
+        srv_sock.send_to(&hs.server_hello_packet, cli_addr).unwrap();
+        let mut cipher = hs.cipher;
+
+        // Pump fallback poll -> client completes LMP2 AEAD and sends encrypted Hello.
+        for _ in 0..5 {
+            poll_transport_and_events(&mut rt);
+            if rt.transport.is_encrypted() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            rt.transport.is_encrypted(),
+            "LMP2 AEAD must establish without tick_hook"
+        );
+
+        // Send encrypted Welcome so client transitions to `Connected` and logs `connected`.
+        let welcome_pkt = Packet {
+            header: PacketHeader {
+                version: PROTOCOL_VERSION,
+                flags: header_flags::RELIABLE,
+                seq: 1,
+                ack: 1,
+                ack_bits: 0,
+            },
+            payload: PacketPayload::Reliable(ReliableMsg::Welcome {
+                player_id: PlayerId(42),
+                server_info: ServerInfo {
+                    name: "DropIn Test".to_owned(),
+                    max_players: 64,
+                    tick_rate_hz: 30,
+                    ..ServerInfo::default()
+                },
+                existing_players: Vec::new(),
+            }),
+        };
+        let plain = encode_packet(&welcome_pkt).unwrap();
+        let mut wire = Vec::new();
+        cipher.encrypt_into(&plain, &mut wire).unwrap();
+        srv_sock.send_to(&wire, cli_addr).unwrap();
+
+        for _ in 0..5 {
+            poll_transport_and_events(&mut rt);
+            if rt.transport.status() == ConnectionStatus::Connected {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(rt.transport.status(), ConnectionStatus::Connected);
+        assert_eq!(rt.transport.local_player_id(), Some(PlayerId(42)));
+
+        let log_contents = fs::read_to_string(&log_path).expect("read americasm_asi.log");
+        assert!(log_contents.contains("tick_hook: fallback_bg_poll"));
+        assert!(log_contents.contains("connected: pid=42 server='DropIn Test' encrypted=true"));
+
+        rt.transport.disconnect("test cleanup");
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }
