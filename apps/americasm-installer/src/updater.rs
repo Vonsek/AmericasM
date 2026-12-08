@@ -221,21 +221,52 @@ pub fn perform_signed_github_update(
     api_url: Option<&str>,
     force: bool,
 ) -> Result<Option<UpdateApplyReport>, InstallerError> {
+    perform_signed_github_update_with_progress(
+        target_dir,
+        expected_pubkey_hex,
+        api_url,
+        force,
+        |_, _| {},
+    )
+}
+
+/// Same as [`perform_signed_github_update`], reporting live `(progress_pct, step_message)` updates
+/// for the native GUI setup wizard and silent launcher splash.
+pub fn perform_signed_github_update_with_progress(
+    target_dir: &Path,
+    expected_pubkey_hex: &str,
+    api_url: Option<&str>,
+    force: bool,
+    mut on_progress: impl FnMut(u8, &str),
+) -> Result<Option<UpdateApplyReport>, InstallerError> {
     validate_target_dir(target_dir)?;
+    on_progress(10, "Cleaning stale temporary files...");
     let _ = cleanup_stale_old_files(target_dir);
     let _ = decode_ed25519_pubkey_hex(expected_pubkey_hex.trim())
         .ok_or(InstallerError::InvalidPublicKeyHex)?;
 
     let current_version = read_installed_version(target_dir);
+    on_progress(18, "Checking GitHub Releases for latest signed build...");
     let check = check_github_latest_release(&current_version, api_url)?;
     if !force && !check.update_available {
+        on_progress(
+            90,
+            &format!("Already up to date (v{}).", check.current_version),
+        );
         return Ok(None);
     }
 
+    on_progress(
+        28,
+        &format!(
+            "Found signed release v{} — validating HTTPS download hosts...",
+            check.latest_version
+        ),
+    );
     let asi_asset = find_asset(&check.release.assets, &["americasm.asi", ASI_FILENAME])
         .ok_or_else(|| {
             InstallerError::Manifest(
-                "GitHub release is missing required americasm.asi / americasm.asi asset".to_owned(),
+                "GitHub release is missing required americasm.asi asset".to_owned(),
             )
         })?;
     let asi_sig_asset = find_detached_sig_asset(&check.release.assets, &asi_asset.name)
@@ -300,6 +331,7 @@ pub fn perform_signed_github_update(
     // Download into an isolated staging temp dir; RAII guard deletes staging on all exit paths.
     let stage = StageDirGuard::create()?;
 
+    on_progress(40, "Downloading americasm.asi & Ed25519 signature...");
     let asi_bytes = https_get_bytes(
         &asi_asset.browser_download_url,
         GITHUB_ASSET_ALLOWED_HOSTS,
@@ -321,6 +353,7 @@ pub fn perform_signed_github_update(
     fs::write(stage.path().join(&asi_sig_asset.name), &asi_sig_json)?;
 
     let signatures_toml = if let Some((toml_asset, toml_sig)) = sig_toml_pair {
+        on_progress(58, "Downloading americasm-signatures.toml & signature...");
         let toml_bytes = https_get_bytes(
             &toml_asset.browser_download_url,
             GITHUB_ASSET_ALLOWED_HOSTS,
@@ -346,6 +379,7 @@ pub fn perform_signed_github_update(
     };
 
     let setup_exe = if let Some((exe_asset, exe_sig)) = setup_pair {
+        on_progress(70, "Downloading updated AmericasM-Setup.exe & signature...");
         let exe_bytes = https_get_bytes(
             &exe_asset.browser_download_url,
             GITHUB_ASSET_ALLOWED_HOSTS,
@@ -379,7 +413,18 @@ pub fn perform_signed_github_update(
         setup_exe,
     };
 
+    on_progress(
+        82,
+        "Verifying Ed25519 + BLAKE3 signatures & applying atomic swap...",
+    );
     let report = apply_verified_staged_update(target_dir, &payload, expected_pubkey_hex)?;
+    on_progress(
+        92,
+        &format!(
+            "Verified & installed v{} (SP data\\ untouched).",
+            report.installed_version
+        ),
+    );
     Ok(Some(report))
 }
 
@@ -521,7 +566,6 @@ pub fn apply_verified_staged_update(
     ));
 
     apply_transactional_swaps(&plan)?;
-    let _ = crate::locator::seed_mp_freeroam_save(target_dir)?;
     let _ = crate::locator::write_launcher_script(target_dir)?;
 
     Ok(UpdateApplyReport {

@@ -1,26 +1,31 @@
-//! AmericasM Client Installer & Signed Auto-Updater (`AmericasM-Setup.exe`).
+//! AmericasM Client Installer, Native Flat Industrial GUI Wizard, Signed Auto-Updater,
+//! and Silent Launcher (`AmericasM-Setup.exe`).
 //!
-//! Supports interactive guided setup, automatic signed upgrade on outdated installs,
-//! top-level flags (`--check-update`, `--update`), and scripted CLI subcommands:
-//! - `--check-update [--target <dir>] [--current-version <ver>]`
-//! - `--update --target <dir> --pubkey <hex> [--force]`
-//! - `install --target <dir> --asi <path> --sig <path> --pubkey <hex> [--version <ver>]`
-//! - `uninstall --target <dir> [--purge-data-mp]`
-//! - `check-update [--manifest-url <url>] [--target <dir>] [--current-version <ver>] [--pubkey <hex>]`
-//! - `update --target <dir> --pubkey <hex> [--force]`
-//! - `status --target <dir> [--pubkey <hex>]`
+//! Zero Console Flash:
+//! - Compiled with `#![cfg_attr(windows, windows_subsystem = "windows")]`.
+//! - Double-clicking `AmericasM-Setup.exe` (zero args) opens the native Win32 Flat Industrial
+//!   5-page Setup Wizard with ZERO console window.
+//! - Running `AmericasM-Setup.exe --launch [--target <dir>]` opens the sleek `420x180` silent
+//!   launcher splash, checks signed updates, and launches `larp.exe` with `LARP_MP=0`,
+//!   `AMERICASM_MP=1`, `CTA_MP=1`, and isolated `data-mp\` — ZERO console window.
+//! - Passing explicit CLI flags/subcommands (`--check-update`, `--update`, `install`, `uninstall`,
+//!   `check-update`, `update`, `status`, `interactive`, `--help`, `--version`) attaches to the
+//!   parent terminal console (unless stdout/stderr are already redirected pipes) so scripting works
+//!   cleanly.
 
-#![forbid(unsafe_code)]
+#![cfg_attr(windows, windows_subsystem = "windows")]
+#![deny(unsafe_code)]
+
+#[cfg(windows)]
+mod gui;
 
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
 use americasm_installer::{
-    InstallRequest, auto_detect_install_dirs, check_github_latest_release, check_update_from_url,
-    cleanup_stale_old_files, default_saved_path_file, inspect_install, install_verified,
-    load_saved_install_path, perform_signed_github_update, pick_folder_dialog,
-    read_installed_version, resolve_release_pubkey, save_install_path, uninstall,
-    write_launcher_script,
+    InstallRequest, check_github_latest_release, check_update_from_url, cleanup_stale_old_files,
+    inspect_install, install_verified, perform_signed_github_update, read_installed_version,
+    resolve_release_pubkey, uninstall,
 };
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -29,9 +34,13 @@ use clap::{Parser, Subcommand};
 #[command(
     name = "AmericasM-Setup",
     version,
-    about = "AmericasM verified client installer, uninstaller, and signed auto-updater"
+    about = "AmericasM verified client installer, uninstaller, signed auto-updater, and silent launcher"
 )]
 struct Cli {
+    /// Launch AmericasM silently via the compact Flat Industrial splash (zero console window).
+    #[arg(long, default_value_t = false)]
+    launch: bool,
+
     /// Check GitHub Releases (https://api.github.com/repos/Vonsek/AmericasM/releases/latest) for updates.
     #[arg(long, default_value_t = false)]
     check_update: bool,
@@ -40,11 +49,11 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     update: bool,
 
-    /// Host runtime installation directory (used with --check-update, --update, or automatic outdated-install upgrade).
+    /// Host runtime installation directory (used with --launch, --check-update, --update, or automatic outdated-install upgrade).
     #[arg(long)]
     target: Option<PathBuf>,
 
-    /// Expected 64-character lowercase hex Ed25519 release signing public key (required for signed --update).
+    /// Expected 64-character lowercase hex Ed25519 release signing public key (optional override of pinned official key).
     #[arg(long)]
     pubkey: Option<String>,
 
@@ -62,7 +71,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Launch interactive guided setup wizard.
+    /// Launch interactive terminal setup wizard.
     Interactive,
 
     /// Verify Ed25519 + BLAKE3 release signature and install AmericasM into a host runtime directory.
@@ -134,8 +143,57 @@ enum Commands {
     },
 }
 
+/// Returns `true` when raw CLI arguments indicate an explicit terminal CLI invocation
+/// (as opposed to double-click zero-args GUI wizard or `--launch` silent GUI splash).
+fn is_explicit_cli_invocation(args: &[String]) -> bool {
+    if args.is_empty() {
+        return false;
+    }
+    if args.iter().any(|a| a == "--launch") {
+        return false;
+    }
+    args.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "--check-update"
+                | "--update"
+                | "--target"
+                | "--help"
+                | "-h"
+                | "--version"
+                | "-V"
+                | "install"
+                | "uninstall"
+                | "check-update"
+                | "update"
+                | "status"
+                | "interactive"
+                | "help"
+        ) || a.starts_with("--target=")
+    })
+}
+
 fn main() -> Result<()> {
+    #[cfg(windows)]
+    {
+        let raw_args: Vec<String> = std::env::args().skip(1).collect();
+        if is_explicit_cli_invocation(&raw_args) {
+            gui::attach_parent_console_if_needed();
+        }
+    }
+
     let cli = Cli::parse();
+
+    if cli.launch && cli.command.is_none() {
+        #[cfg(windows)]
+        {
+            return gui::run_silent_launcher_splash(cli.target, cli.pubkey);
+        }
+        #[cfg(not(windows))]
+        {
+            anyhow::bail!("silent GUI launcher (--launch) requires Windows");
+        }
+    }
 
     if cli.check_update && cli.command.is_none() {
         return run_github_check_update(cli.target.as_deref(), cli.current_version.as_deref());
@@ -163,7 +221,16 @@ fn main() -> Result<()> {
     }
 
     match cli.command {
-        None => run_zero_cli_setup(cli.pubkey.as_deref(), cli.force),
+        None => {
+            #[cfg(windows)]
+            {
+                gui::run_setup_wizard(cli.pubkey, cli.force)
+            }
+            #[cfg(not(windows))]
+            {
+                run_zero_cli_setup_fallback(cli.pubkey.as_deref(), cli.force)
+            }
+        }
         Some(Commands::Interactive) => run_interactive_wizard(),
         Some(Commands::Install {
             target,
@@ -307,33 +374,22 @@ fn run_signed_update(target: &Path, pubkey: &str, force: bool) -> Result<()> {
     Ok(())
 }
 
-/// Zero-CLI double-click setup & auto-update flow:
-/// 1. Checks `%LOCALAPPDATA%\AmericasM\install_path.txt` — if found, auto-updates with 0 prompts!
-/// 2. Otherwise runs bounded shallow auto-detection and opens the native Windows Folder Picker
-///    pre-seeded to the best detected candidate so the player picks their folder in 1 click.
-/// 3. Saves the chosen path, downloads & verifies Ed25519 + BLAKE3 release from `Vonsek/AmericasM`
-///    using the built-in pinned key (overridable via `--pubkey`), and creates `Play-AmericasM.cmd`.
-fn run_zero_cli_setup(pubkey_override: Option<&str>, force: bool) -> Result<()> {
+#[cfg(not(windows))]
+fn run_zero_cli_setup_fallback(pubkey_override: Option<&str>, force: bool) -> Result<()> {
+    use americasm_installer::{
+        auto_detect_install_dirs, default_saved_path_file, load_saved_install_path,
+        pick_folder_dialog, save_install_path, write_launcher_script,
+    };
+
     let pubkey =
         resolve_release_pubkey(pubkey_override).context("invalid Ed25519 release public key")?;
     let state_file = default_saved_path_file();
-
     let saved_dir = state_file.as_deref().and_then(load_saved_install_path);
-
     let target_dir = if let Some(remembered) = saved_dir {
-        println!(
-            "AmericasM: Using remembered install folder: {}",
-            remembered.display()
-        );
         remembered
     } else {
-        println!("AmericasM Setup — Ed25519 + BLAKE3 Verified Installer & Auto-Updater");
         let detected = auto_detect_install_dirs();
         let initial_hint = detected.first().map(PathBuf::as_path);
-        if let Some(hint) = initial_hint {
-            println!("Detected game / build folder: {}", hint.display());
-        }
-        println!("Select your game / build folder for AmericasM...");
         let Some(picked) = pick_folder_dialog(initial_hint) else {
             println!("Setup cancelled — no files were modified.");
             return Ok(());
@@ -346,11 +402,8 @@ fn run_zero_cli_setup(pubkey_override: Option<&str>, force: bool) -> Result<()> 
 
     let _ = cleanup_stale_old_files(&target_dir);
     let st = inspect_install(&target_dir, None).context("inspect target directory")?;
-    let need_install = !st.installed || force;
-    run_signed_update(&target_dir, &pubkey, need_install)?;
-    let launcher = write_launcher_script(&target_dir).context("write Play-AmericasM.cmd")?;
-    println!("  Launcher:           {}", launcher.display());
-    println!("  Singleplayer data/: UNTOUCHED");
+    run_signed_update(&target_dir, &pubkey, !st.installed || force)?;
+    let _ = write_launcher_script(&target_dir)?;
     Ok(())
 }
 
@@ -363,7 +416,7 @@ fn run_interactive_wizard() -> Result<()> {
         stdout,
         "===================================================="
     )?;
-    writeln!(stdout, "  AmericasM Client Setup & Auto-Updater (v0.1.0)")?;
+    writeln!(stdout, "  AmericasM Client Setup & Auto-Updater (v2.0.0)")?;
     writeln!(stdout, "  Ed25519 + BLAKE3 Verified · Isolated data-mp/")?;
     writeln!(
         stdout,
@@ -532,4 +585,27 @@ fn prompt_required<R: BufRead, W: Write>(
         anyhow::bail!("required input was empty");
     }
     Ok(val)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_explicit_cli_invocation;
+
+    #[test]
+    fn cli_console_attachment_classification() {
+        assert!(!is_explicit_cli_invocation(&[]));
+        assert!(!is_explicit_cli_invocation(&["--launch".to_owned()]));
+        assert!(!is_explicit_cli_invocation(&[
+            "--launch".to_owned(),
+            "--target".to_owned(),
+            r"K:\Larp Game".to_owned()
+        ]));
+        assert!(is_explicit_cli_invocation(&["--help".to_owned()]));
+        assert!(is_explicit_cli_invocation(&["--version".to_owned()]));
+        assert!(is_explicit_cli_invocation(&["--check-update".to_owned()]));
+        assert!(is_explicit_cli_invocation(&["--update".to_owned()]));
+        assert!(is_explicit_cli_invocation(&["status".to_owned()]));
+        assert!(is_explicit_cli_invocation(&["install".to_owned()]));
+        assert!(is_explicit_cli_invocation(&["uninstall".to_owned()]));
+    }
 }

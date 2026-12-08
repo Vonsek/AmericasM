@@ -777,3 +777,282 @@ fn zero_cli_locator_persists_path_validates_shallow_candidates_launcher_and_defa
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn wizard_state_machine_transitions_validation_and_existing_install_mode() {
+    use americasm_installer::{
+        FolderValidation, WizardAction, WizardMode, WizardOutcome, WizardPage, WizardState,
+        validate_install_folder,
+    };
+
+    let root = fresh_temp_dir("wizard_sm");
+    let valid_dir = root.join("LarpGame");
+    let custom_dir = root.join("CustomFolder");
+    fs::create_dir_all(valid_dir.join("bin")).unwrap();
+    fs::create_dir_all(valid_dir.join("data")).unwrap();
+    fs::write(valid_dir.join("bin").join("larp.exe"), b"MZ").unwrap();
+    fs::write(valid_dir.join("game-dir.txt"), "K:\\Game\n").unwrap();
+    fs::create_dir_all(&custom_dir).unwrap();
+
+    // 1. Fresh install state starts on Welcome, rejects SP `data/` folder explicitly!
+    assert!(matches!(
+        validate_install_folder(&valid_dir.join("data")),
+        FolderValidation::Invalid { .. }
+    ));
+    assert!(matches!(
+        validate_install_folder(&custom_dir),
+        FolderValidation::NeedsAttention { .. }
+    ));
+    assert!(matches!(
+        validate_install_folder(&valid_dir),
+        FolderValidation::Valid {
+            has_larp_exe: true,
+            has_game_dir_txt: true,
+            existing_version: None,
+            ..
+        }
+    ));
+
+    let mut sm = WizardState::new(None, vec![valid_dir.clone()]);
+    assert_eq!(sm.page, WizardPage::Welcome);
+    assert_eq!(sm.mode, WizardMode::FreshInstall);
+    assert_eq!(sm.action, WizardAction::Install);
+    assert!(!sm.can_go_back());
+    assert!(sm.can_go_next());
+    assert!(sm.options.create_desktop_shortcut);
+    assert!(sm.options.create_start_menu_shortcut);
+    assert!(sm.options.auto_update_on_launch);
+
+    // Welcome -> InstallFolder -> Options -> Progress
+    assert!(!sm.advance());
+    assert_eq!(sm.page, WizardPage::InstallFolder);
+    assert!(sm.can_go_back());
+    assert!(!sm.advance());
+    assert_eq!(sm.page, WizardPage::Options);
+    assert!(sm.back());
+    assert_eq!(sm.page, WizardPage::InstallFolder);
+    assert!(!sm.advance());
+    assert_eq!(sm.page, WizardPage::Options);
+
+    // Entering Progress returns true to trigger background worker and disables back/next.
+    assert!(sm.advance());
+    assert_eq!(sm.page, WizardPage::Progress);
+    assert!(sm.operation_running);
+    assert!(!sm.can_go_back());
+    assert!(!sm.can_go_next());
+
+    sm.push_progress(50, "Downloading americasm.asi...");
+    assert_eq!(sm.progress_pct, 50);
+    assert_eq!(sm.log_lines.len(), 1);
+
+    // Failure allows stepping back to Options.
+    sm.finish(WizardOutcome::Failed {
+        message: "network timeout".to_owned(),
+    });
+    assert_eq!(sm.page, WizardPage::Complete);
+    assert!(!sm.operation_running);
+    assert!(sm.can_go_back());
+    assert!(sm.back());
+    assert_eq!(sm.page, WizardPage::Options);
+
+    // 2. Existing installation switches mode to ExistingInstall (Update / Repair / Uninstall).
+    fs::create_dir_all(valid_dir.join(MODS_SUBDIR)).unwrap();
+    fs::write(valid_dir.join(MODS_SUBDIR).join(ASI_FILENAME), b"MZ").unwrap();
+    fs::write(valid_dir.join(VERSION_FILENAME), "2.0.0\n").unwrap();
+
+    let mut sm2 = WizardState::new(Some(valid_dir.clone()), vec![]);
+    assert!(matches!(
+        sm2.mode,
+        WizardMode::ExistingInstall {
+            installed_version: Some(ref v),
+            ..
+        } if v == "2.0.0"
+    ));
+    assert_eq!(sm2.action, WizardAction::Update);
+    sm2.select_action(WizardAction::Uninstall);
+    assert!(sm2.action.is_uninstall());
+    sm2.finish(WizardOutcome::Installed {
+        version: "2.0.0".to_owned(),
+        blake3_short: "abcdef0123456789".to_owned(),
+        already_up_to_date: false,
+        shortcuts_created: 3,
+    });
+    assert_eq!(sm2.page, WizardPage::Complete);
+    assert!(!sm2.can_go_back());
+    sm2.return_to_manage();
+    assert_eq!(sm2.page, WizardPage::Welcome);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn shortcut_formatting_and_silent_launcher_spec_enforce_larp_mp_zero_and_isolation() {
+    use americasm_installer::{
+        InstallOptions, LauncherConfig, PLAY_SHORTCUT_FILENAME, START_MENU_SUBDIR,
+        build_game_launch_spec, build_shortcut_specs, format_launch_shortcut_args,
+        prepare_isolated_launch_dirs, read_launcher_config, write_launcher_config,
+        write_launcher_script,
+    };
+
+    // 1. Shortcut argument quoting strips trailing slash so CommandLineToArgvW never breaks!
+    assert_eq!(
+        format_launch_shortcut_args(Path::new(r"K:\Larp Game\")),
+        r#"--launch --target "K:\Larp Game""#
+    );
+    assert_eq!(
+        format_launch_shortcut_args(Path::new(r"C:\Program Files\AmericasM")),
+        r#"--launch --target "C:\Program Files\AmericasM""#
+    );
+
+    let target = PathBuf::from(r"K:\Larp Game");
+    let desktop = PathBuf::from(r"C:\Users\Player\Desktop");
+    let programs = PathBuf::from(r"C:\Users\Player\AppData\Roaming\Microsoft\Windows\Start Menu\Programs");
+    let specs = build_shortcut_specs(
+        &target,
+        &InstallOptions::default(),
+        Some(&desktop),
+        Some(&programs),
+    );
+    assert_eq!(specs.len(), 3);
+    assert_eq!(specs[0].link_path, target.join(PLAY_SHORTCUT_FILENAME));
+    assert_eq!(specs[1].link_path, desktop.join(PLAY_SHORTCUT_FILENAME));
+    assert_eq!(
+        specs[2].link_path,
+        programs.join(START_MENU_SUBDIR).join(PLAY_SHORTCUT_FILENAME)
+    );
+    for s in &specs {
+        assert_eq!(s.target_exe, target.join(SETUP_EXE_FILENAME));
+        assert_eq!(s.icon_path, target.join(SETUP_EXE_FILENAME));
+        assert_eq!(s.arguments, r#"--launch --target "K:\Larp Game""#);
+    }
+
+    // Disabling Desktop + Start Menu keeps only install-dir Play AmericasM.lnk.
+    let opts_min = InstallOptions {
+        create_desktop_shortcut: false,
+        create_start_menu_shortcut: false,
+        auto_update_on_launch: false,
+        purge_data_mp_on_uninstall: false,
+    };
+    let min_specs = build_shortcut_specs(&target, &opts_min, Some(&desktop), Some(&programs));
+    assert_eq!(min_specs.len(), 1);
+
+    // 2. Game launch spec enforces LARP_MP=0, AMERICASM_MP=1, CTA_MP=1, data-mp isolation!
+    let root = fresh_temp_dir("launch_spec");
+    let runtime = root.join("runtime");
+    let game_dir = root.join("game");
+    fs::create_dir_all(runtime.join("bin")).unwrap();
+    fs::create_dir_all(&game_dir).unwrap();
+    let sp_hash_before = seed_sp_data_dir(&runtime);
+    fs::write(runtime.join("bin").join("larp.exe"), b"MZ").unwrap();
+    fs::write(game_dir.join("game_scarlett_master.exe"), b"MZ").unwrap();
+    fs::write(
+        runtime.join("game-dir.txt"),
+        format!("{}\n", game_dir.display()),
+    )
+    .unwrap();
+    fs::write(
+        runtime.join("options.ini"),
+        "frame_rate = 60\nstream_budget = 8192\n",
+    )
+    .unwrap();
+
+    let spec = build_game_launch_spec(&runtime).expect("build game launch spec");
+    assert_eq!(spec.larp_exe, runtime.join("bin").join("larp.exe"));
+    assert_eq!(
+        spec.args,
+        vec![
+            "run".to_owned(),
+            game_dir
+                .join("game_scarlett_master.exe")
+                .to_string_lossy()
+                .into_owned(),
+            "--execute".to_owned(),
+            "--stream-budget".to_owned(),
+            "8192".to_owned(),
+            "--".to_owned(),
+            "-skipToIIS".to_owned(),
+        ]
+    );
+    assert_eq!(
+        spec.env.get("LARP_MP").map(String::as_str),
+        Some("0"),
+        "standalone americasm.asi MUST set LARP_MP=0"
+    );
+    assert_eq!(spec.env.get("AMERICASM_MP").map(String::as_str), Some("1"));
+    assert_eq!(spec.env.get("CTA_MP").map(String::as_str), Some("1"));
+    assert_eq!(
+        spec.env.get("LARP_DATA_DIR").map(String::as_str),
+        Some(runtime.join(DATA_MP_SUBDIR).to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        spec.env.get("AMERICASM_DATA_DIR").map(String::as_str),
+        Some(runtime.join(DATA_MP_SUBDIR).to_string_lossy().as_ref())
+    );
+
+    // Launcher preferences persist strictly inside data-mp/config/launcher.ini!
+    assert!(read_launcher_config(&runtime).unwrap().auto_update_on_launch);
+    write_launcher_config(
+        &runtime,
+        &LauncherConfig {
+            auto_update_on_launch: false,
+        },
+    )
+    .unwrap();
+    assert!(!read_launcher_config(&runtime).unwrap().auto_update_on_launch);
+
+    // Play-AmericasM.cmd and bin/launch-americasm.ps1 set LARP_MP=0 and delegate to --launch!
+    let cmd_path = write_launcher_script(&runtime).unwrap();
+    let cmd_text = fs::read_to_string(&cmd_path).unwrap();
+    assert!(cmd_text.contains("set LARP_MP=0"));
+    assert!(!cmd_text.contains("LARP_MP=1"));
+    assert!(cmd_text.contains("--launch --target"));
+    let ps1_text = fs::read_to_string(runtime.join("bin").join("launch-americasm.ps1")).unwrap();
+    assert!(ps1_text.contains("$env:LARP_MP = '0'"));
+    assert!(!ps1_text.contains("$env:LARP_MP = '1'"));
+
+    prepare_isolated_launch_dirs(&runtime).unwrap();
+    let sp_hash_after = hash_directory_tree_blake3(&runtime.join(SP_DATA_SUBDIR)).unwrap();
+    assert_eq!(sp_hash_before, sp_hash_after);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn zero_save_seeding_isolation_v2_save_free_native_boot() {
+    let root = fresh_temp_dir("zero_save_v2");
+    let staging = root.join("release");
+    let target = root.join("runtime");
+    fs::create_dir_all(&staging).unwrap();
+    fs::create_dir_all(&target).unwrap();
+    let sp_hash_before = seed_sp_data_dir(&target);
+
+    let signer = PlayerIdentity::generate().unwrap();
+    let pubkey_hex = encode_ed25519_pubkey_hex(&signer.verifying_key_bytes());
+    let payload = b"MZ\x90\x00V2-SAVE-FREE-NATIVE-BOOT-MODULE";
+    let asi_src = staging.join(ASI_FILENAME);
+    let sig_src = staging.join(ASI_SIDECAR_FILENAME);
+    fs::write(&asi_src, payload).unwrap();
+    sign_asi_bytes(payload, ASI_FILENAME, "2.0.0", &signer)
+        .unwrap()
+        .save_json(&sig_src)
+        .unwrap();
+
+    install_verified(&InstallRequest {
+        target_dir: target.clone(),
+        asi_path: asi_src,
+        sig_path: sig_src,
+        expected_pubkey_hex: pubkey_hex,
+        expected_version: Some("2.0.0".to_owned()),
+    })
+    .expect("v2 install must succeed");
+
+    // V2 Save-Free Native Boot: ZERO embedded save files seeded into data-mp/!
+    assert!(
+        !target.join(DATA_MP_SUBDIR).join("7952987A").exists(),
+        "V2 installer must NOT seed any embedded freeroam save files into data-mp/"
+    );
+    let sp_hash_after = hash_directory_tree_blake3(&target.join(SP_DATA_SUBDIR)).unwrap();
+    assert_eq!(sp_hash_before, sp_hash_after);
+
+    let _ = fs::remove_dir_all(&root);
+}

@@ -325,117 +325,16 @@ pub fn pick_folder_dialog(_initial_dir: Option<&Path>) -> Option<PathBuf> {
     None
 }
 
-/// Isolated multiplayer freeroam save container under `<target>/data-mp/7952987A/saves/`.
-const MP_FREEROAM_SAVES_REL: &str = "7952987A/saves";
-const MP_FREEROAM_CONTAINER_REL: &str =
-    "7952987A/saves/0009000000000001/00000000-0000-0000-0000-00007952987a";
-const MP_FREEROAM_SEED_MARKER: &str = ".americasm-freeroam-seed-v1";
-
-const EMBEDDED_FREEROAM_SAVE: &[(&str, &[u8])] = &[
-    (
-        "Player~333dc56ddffd8ea0/v91/0",
-        include_bytes!("../../../assets/freeroam-save/Player~333dc56ddffd8ea0/v91/0"),
-    ),
-    (
-        "Player~333dc56ddffd8ea0/v91/1",
-        include_bytes!("../../../assets/freeroam-save/Player~333dc56ddffd8ea0/v91/1"),
-    ),
-    (
-        "Player~333dc56ddffd8ea0/v91/manifest",
-        include_bytes!("../../../assets/freeroam-save/Player~333dc56ddffd8ea0/v91/manifest"),
-    ),
-    (
-        "SARC0015~f3ad35e1a05a7da0/v447/0",
-        include_bytes!("../../../assets/freeroam-save/SARC0015~f3ad35e1a05a7da0/v447/0"),
-    ),
-    (
-        "SARC0015~f3ad35e1a05a7da0/v447/1",
-        include_bytes!("../../../assets/freeroam-save/SARC0015~f3ad35e1a05a7da0/v447/1"),
-    ),
-    (
-        "SARC0015~f3ad35e1a05a7da0/v447/manifest",
-        include_bytes!("../../../assets/freeroam-save/SARC0015~f3ad35e1a05a7da0/v447/manifest"),
-    ),
-    (
-        "SettingsProfileSettings~0b4e25fca06268d0/v12/0",
-        include_bytes!(
-            "../../../assets/freeroam-save/SettingsProfileSettings~0b4e25fca06268d0/v12/0"
-        ),
-    ),
-    (
-        "SettingsProfileSettings~0b4e25fca06268d0/v12/1",
-        include_bytes!(
-            "../../../assets/freeroam-save/SettingsProfileSettings~0b4e25fca06268d0/v12/1"
-        ),
-    ),
-    (
-        "SettingsProfileSettings~0b4e25fca06268d0/v12/manifest",
-        include_bytes!(
-            "../../../assets/freeroam-save/SettingsProfileSettings~0b4e25fca06268d0/v12/manifest"
-        ),
-    ),
-];
-
-/// Seeds the verified open-world freeroam bootstrap save into `<target>/data-mp/7952987A/saves/`
-/// once (guarded by `.americasm-freeroam-seed-v1`) so every player skips Prologue automatically
-/// without ever reading or modifying Singleplayer `<target>/data/`.
-pub fn seed_mp_freeroam_save(target_dir: &Path) -> Result<bool, InstallerError> {
-    validate_target_dir(target_dir)?;
-    let data_mp_dir = target_dir.join(DATA_MP_SUBDIR);
-    let saves_dir = data_mp_dir.join(MP_FREEROAM_SAVES_REL);
-    let marker_path = saves_dir.join(MP_FREEROAM_SEED_MARKER);
-    ensure_outside_sp_data(target_dir, &saves_dir)?;
-    ensure_outside_sp_data(target_dir, &marker_path)?;
-    if marker_path.is_file() {
-        return Ok(false);
-    }
-
-    let container_dir = data_mp_dir.join(MP_FREEROAM_CONTAINER_REL);
-    ensure_outside_sp_data(target_dir, &container_dir)?;
-    if container_dir.is_dir() {
-        for entry in fs::read_dir(&container_dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            ensure_outside_sp_data(target_dir, &path)?;
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if name.starts_with("SARC")
-                || name.starts_with("Player~")
-                || name.starts_with("SettingsProfileSettings~")
-            {
-                if path.is_dir() {
-                    let _ = fs::remove_dir_all(&path);
-                } else {
-                    let _ = fs::remove_file(&path);
-                }
-            }
-        }
-    }
-
-    for (rel, bytes) in EMBEDDED_FREEROAM_SAVE {
-        let dest = container_dir.join(rel);
-        ensure_outside_sp_data(target_dir, &dest)?;
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        atomic_write(&dest, bytes)?;
-    }
-
-    fs::create_dir_all(&saves_dir)?;
-    atomic_write(&marker_path, b"freeroam-seed=v1\n")?;
-    Ok(true)
-}
-
 /// Generated isolated MP PowerShell launcher written into `<target>/bin/launch-americasm.ps1`
 /// so upstream host forks never fall back to singleplayer `bin/launch.ps1` (`LARP_DATA_DIR = data`).
 pub const LAUNCHER_PS1_FILENAME: &str = "launch-americasm.ps1";
 
 /// Writes a clean one-click launcher `<target>/Play-AmericasM.cmd` (and isolated
-/// `<target>/bin/launch-americasm.ps1` when `bin/` exists) that checks for signed updates
-/// (when `AmericasM-Setup.exe` is present) and launches the host runtime with `AMERICASM_MP=1` /
-/// `CTA_MP=1` and **`LARP_DATA_DIR = <target>\data-mp`** without ever modifying or loading
-/// singleplayer `<target>/data/`.
+/// `<target>/bin/launch-americasm.ps1` when `bin/` exists) that delegates to the silent GUI
+/// launcher `AmericasM-Setup.exe --launch --target "<target>"` (with zero console flash when
+/// present) or launches the host runtime with `LARP_MP=0`, `AMERICASM_MP=1`, `CTA_MP=1`, and
+/// **`LARP_DATA_DIR = <target>\data-mp`** without ever modifying or loading singleplayer
+/// `<target>/data/`.
 pub fn write_launcher_script(target_dir: &Path) -> Result<PathBuf, InstallerError> {
     validate_target_dir(target_dir)?;
     let launcher_path = target_dir.join(LAUNCHER_CMD_FILENAME);
@@ -482,7 +381,7 @@ pub fn write_launcher_script(target_dir: &Path) -> Result<PathBuf, InstallerErro
             "$env:LARP_PROMPTS = 'auto'\r\n",
             "$env:AMERICASM_MP = '1'\r\n",
             "$env:CTA_MP = '1'\r\n",
-            "$env:LARP_MP = '1'\r\n",
+            "$env:LARP_MP = '0'\r\n",
             "\r\n",
             "$logs = Join-Path $here 'logs'\r\n",
             "New-Item -ItemType Directory -Force $env:LARP_CACHE_DIR, $env:LARP_DATA_DIR, $logs | Out-Null\r\n",
@@ -520,17 +419,12 @@ if \"%TARGET_DIR:~-1%\"==\"\\\" set \"TARGET_DIR=%TARGET_DIR:~0,-1%\"\r\n\
 cd /d \"%TARGET_DIR%\"\r\n\
 set CTA_MP=1\r\n\
 set AMERICASM_MP=1\r\n\
-set LARP_MP=1\r\n\
+set LARP_MP=0\r\n\
 set \"LARP_DATA_DIR=%TARGET_DIR%\\data-mp\"\r\n\
 set \"AMERICASM_DATA_DIR=%TARGET_DIR%\\data-mp\"\r\n\
 if exist \"%TARGET_DIR%\\AmericasM-Setup.exe\" (\r\n\
-  echo [AmericasM] Checking for signed updates...\r\n\
-  \"%TARGET_DIR%\\AmericasM-Setup.exe\" --update --target \"%TARGET_DIR%\"\r\n\
-)\r\n\
-if exist \"%TARGET_DIR%\\bin\\launch-mp.ps1\" (\r\n\
-  powershell -NoProfile -ExecutionPolicy Bypass -File \"%TARGET_DIR%\\bin\\launch-mp.ps1\" %*\r\n\
-  if errorlevel 1 pause\r\n\
-  exit /b %errorlevel%\r\n\
+  start \"\" \"%TARGET_DIR%\\AmericasM-Setup.exe\" --launch --target \"%TARGET_DIR%\"\r\n\
+  exit /b 0\r\n\
 )\r\n\
 if exist \"%TARGET_DIR%\\bin\\launch-americasm.ps1\" (\r\n\
   powershell -NoProfile -ExecutionPolicy Bypass -File \"%TARGET_DIR%\\bin\\launch-americasm.ps1\" %*\r\n\

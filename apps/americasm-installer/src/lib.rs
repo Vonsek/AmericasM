@@ -11,6 +11,7 @@
 pub mod locator;
 pub mod updater;
 pub mod winhttp;
+pub mod wizard;
 
 pub use locator::{
     LAUNCHER_CMD_FILENAME, OFFICIAL_RELEASE_PUBKEY_HEX, SAVED_PATH_DIR, SAVED_PATH_FILENAME,
@@ -25,11 +26,19 @@ pub use updater::{
     SETUP_EXE_FILENAME, SETUP_EXE_SIG_FILENAME, SIGNATURES_TOML_FILENAME,
     SIGNATURES_TOML_SIG_FILENAME, StagedUpdatePayload, UpdateApplyReport, VERSION_FILENAME,
     apply_verified_staged_update, check_github_latest_release, cleanup_stale_old_files,
-    parse_github_release_json, perform_signed_github_update, read_installed_version,
+    parse_github_release_json, perform_signed_github_update,
+    perform_signed_github_update_with_progress, read_installed_version,
 };
 pub use winhttp::{
     GITHUB_API_ALLOWED_HOSTS, GITHUB_ASSET_ALLOWED_HOSTS, ParsedHttpsUrl, UPDATER_USER_AGENT,
     validate_allowed_https_url,
+};
+pub use wizard::{
+    FolderValidation, GameLaunchSpec, InstallOptions, LAUNCHER_CONFIG_REL, LauncherConfig,
+    PLAY_SHORTCUT_FILENAME, START_MENU_SUBDIR, ShortcutSpec, WizardAction, WizardMode,
+    WizardOutcome, WizardPage, WizardState, build_game_launch_spec, build_shortcut_specs,
+    ensure_setup_exe_in_target, format_launch_shortcut_args, prepare_isolated_launch_dirs,
+    read_launcher_config, validate_install_folder, write_launcher_config,
 };
 
 use std::cmp::Ordering;
@@ -251,7 +260,6 @@ pub fn install_verified(req: &InstallRequest) -> Result<InstallReceipt, Installe
     );
     atomic_write(&receipt_path, receipt_json.as_bytes())?;
     updater::write_installed_version(&req.target_dir, &sig.version)?;
-    let _ = locator::seed_mp_freeroam_save(&req.target_dir)?;
     let _ = locator::write_launcher_script(&req.target_dir)?;
 
     Ok(InstallReceipt {
@@ -293,6 +301,7 @@ pub fn uninstall(
     let _ = remove_file_if_exists(&target_dir.join(SIGNATURES_TOML_FILENAME))?;
     let _ = remove_file_if_exists(&target_dir.join(SIGNATURES_TOML_SIG_FILENAME))?;
     let _ = remove_file_if_exists(&target_dir.join(LAUNCHER_CMD_FILENAME))?;
+    let _ = remove_file_if_exists(&target_dir.join(PLAY_SHORTCUT_FILENAME))?;
     let _ = cleanup_stale_old_files(target_dir);
 
     let removed_data_mp = if purge_data_mp {
