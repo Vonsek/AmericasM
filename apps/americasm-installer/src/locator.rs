@@ -335,29 +335,39 @@ pub fn write_launcher_script(target_dir: &Path) -> Result<PathBuf, InstallerErro
 
     let script = "@echo off\r\n\
 setlocal\r\n\
-cd /d \"%~dp0\"\r\n\
+set \"TARGET_DIR=%~dp0\"\r\n\
+if \"%TARGET_DIR:~-1%\"==\"\\\" set \"TARGET_DIR=%TARGET_DIR:~0,-1%\"\r\n\
+cd /d \"%TARGET_DIR%\"\r\n\
 set CTA_MP=1\r\n\
+set AMERICASM_MP=1\r\n\
 set LARP_MP=1\r\n\
-if exist \"%~dp0AmericasM-Setup.exe\" (\r\n\
-  \"%~dp0AmericasM-Setup.exe\" --update --target \"%~dp0\" >nul 2>&1\r\n\
+if exist \"%TARGET_DIR%\\AmericasM-Setup.exe\" (\r\n\
+  echo [AmericasM] Checking for signed updates...\r\n\
+  \"%TARGET_DIR%\\AmericasM-Setup.exe\" --update --target \"%TARGET_DIR%\"\r\n\
 )\r\n\
-if exist \"%~dp0bin\\larp.exe\" (\r\n\
-  start \"\" \"%~dp0bin\\larp.exe\"\r\n\
-  exit /b 0\r\n\
+if exist \"%TARGET_DIR%\\bin\\launch-mp.ps1\" (\r\n\
+  powershell -NoProfile -ExecutionPolicy Bypass -File \"%TARGET_DIR%\\bin\\launch-mp.ps1\" %*\r\n\
+  if errorlevel 1 pause\r\n\
+  exit /b %errorlevel%\r\n\
 )\r\n\
-for %%F in (\"%~dp0bin\\*.exe\" \"%~dp0*.exe\") do (\r\n\
-  if /I not \"%%~nxF\"==\"AmericasM-Setup.exe\" (\r\n\
-    if /I not \"%%~nxF\"==\"americasm-server.exe\" (\r\n\
-      if /I not \"%%~nxF\"==\"americasm-diag.exe\" (\r\n\
-        if /I not \"%%~nxF\"==\"americasm-webpanel.exe\" (\r\n\
-          start \"\" \"%%~fF\"\r\n\
-          exit /b 0\r\n\
-        )\r\n\
-      )\r\n\
-    )\r\n\
+if exist \"%TARGET_DIR%\\bin\\launch.ps1\" (\r\n\
+  powershell -NoProfile -ExecutionPolicy Bypass -File \"%TARGET_DIR%\\bin\\launch.ps1\" %*\r\n\
+  if errorlevel 1 pause\r\n\
+  exit /b %errorlevel%\r\n\
+)\r\n\
+if exist \"%TARGET_DIR%\\series-x.cmd\" (\r\n\
+  call \"%TARGET_DIR%\\series-x.cmd\" %*\r\n\
+  exit /b %errorlevel%\r\n\
+)\r\n\
+if exist \"%TARGET_DIR%\\bin\\larp.exe\" (\r\n\
+  if exist \"%TARGET_DIR%\\game-dir.txt\" (\r\n\
+    set /p GAME_DIR=<\"%TARGET_DIR%\\game-dir.txt\"\r\n\
+    \"%TARGET_DIR%\\bin\\larp.exe\" run \"%GAME_DIR%\\game_scarlett_master.exe\" --execute -- -skipToIIS\r\n\
+    if errorlevel 1 pause\r\n\
+    exit /b %errorlevel%\r\n\
   )\r\n\
 )\r\n\
-echo Could not find host runtime executable in \"%~dp0\" or \"%~dp0bin\\\".\r\n\
+echo Could not find host runtime launcher in \"%TARGET_DIR%\" or \"%TARGET_DIR%\\bin\\\".\r\n\
 pause\r\n\
 exit /b 1\r\n";
 
