@@ -168,24 +168,26 @@ pub fn ensure_initialized_from_hinst() {
 /// Starts the background PEB/VAD title discovery thread safely outside `DllMain` (no-op in SP).
 pub fn start_discovery_thread() -> bool {
     ensure_initialized_from_hinst();
-    let enabled = {
+    let (enabled, dll_dir, masterlist_url) = {
         let Ok(mut rt) = runtime_lock().lock() else {
             return false;
         };
         if !rt.enabled {
             rt.enabled = is_mp_enabled(rt.dll_dir.as_deref());
         }
-        rt.enabled
+        (rt.enabled, rt.dll_dir.clone(), rt.masterlist_url.clone())
     };
     if !enabled {
         return false;
     }
+    crate::diag_log::init_session(dll_dir.as_deref(), is_host_ui_active(), &masterlist_url);
     if DISCOVERY_STARTED.swap(true, Ordering::AcqRel) {
         return true;
     }
     let spawned = std::thread::Builder::new()
         .name("cta-mp-discovery".to_owned())
         .spawn(|| {
+            crate::diag_log::log("autostart", "background PEB/VAD discovery thread started");
             if let Ok(rt) = runtime_lock().lock() {
                 let log_path = rt.diag_log_path();
                 append_diag_log(
@@ -578,6 +580,22 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
         if rt.title.is_some() {
             return true;
         }
+        crate::diag_log::init_session(
+            rt.dll_dir.as_deref(),
+            is_host_ui_active(),
+            &rt.masterlist_url,
+        );
+        crate::diag_log::log(
+            "attach_begin",
+            &format!(
+                "source={} base=0x{:016x} size=0x{:x} world_sync={} pause_ui={}",
+                title.source.as_str(),
+                title.base,
+                title.size,
+                title.world_sync.is_some(),
+                title.pause_ui.is_some()
+            ),
+        );
 
         let ini_path = rt.effective_config_path();
         rt.config = MpConfig::load_or_default(&ini_path);
@@ -695,22 +713,18 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
 
     // Install standalone D3D12 overlay ONLY when host fork has not marked its own UI active.
     let overlay_ok = crate::overlay_d3d12::try_install_overlay_hooks(true);
-    append_diag_log(
-        &diag_log,
-        "overlay_hooks",
-        &format!(
-            "installed={overlay_ok} host_ui_active={}",
-            is_host_ui_active()
-        ),
+    let overlay_detail = format!(
+        "installed={overlay_ok} host_ui_active={}",
+        is_host_ui_active()
     );
+    append_diag_log(&diag_log, "overlay_hooks", &overlay_detail);
+    crate::diag_log::log("overlay_hooks", &overlay_detail);
 
     // Perform DNS resolution & UDP bind OUTSIDE `runtime_lock()` so the game main thread never stalls!
     if let Some((key_path, server, nick, model)) = auto_connect_params {
-        append_diag_log(
-            &diag_log,
-            "connect_started",
-            &format!("endpoint={server} nick={nick}"),
-        );
+        let detail = format!("endpoint={server} nick={nick}");
+        append_diag_log(&diag_log, "connect_started", &detail);
+        crate::diag_log::log("connect_started", &detail);
         let res = connect_transport_unlocked(&key_path, &server, &nick, model);
         if let Ok(mut rt) = runtime_lock().lock() {
             match res {
@@ -721,6 +735,7 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
                 }
                 Err(err) => {
                     append_diag_log(&diag_log, "connect_error", &err);
+                    crate::diag_log::log("connect_error", &format!("endpoint={server} err={err}"));
                     rt.last_error = Some(err);
                 }
             }
@@ -734,7 +749,7 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
 /// DNS resolution and socket binding execute completely outside `runtime_lock()` so
 /// connecting NEVER stalls the game main thread's `on_script_tick`!
 pub fn connect(server_addr: &str, nickname: &str, ped_model: u64) -> bool {
-    let key_path = {
+    let (key_path, dll_dir, masterlist_url) = {
         let Ok(mut rt) = runtime_lock().lock() else {
             return false;
         };
@@ -748,8 +763,18 @@ pub fn connect(server_addr: &str, nickname: &str, ped_model: u64) -> bool {
             let ini_path = resolve_config_path(rt.dll_dir.as_deref());
             rt.config_path = Some(ini_path);
         }
-        rt.resolved_identity_path()
+        (
+            rt.resolved_identity_path(),
+            rt.dll_dir.clone(),
+            rt.masterlist_url.clone(),
+        )
     };
+    crate::diag_log::init_session(dll_dir.as_deref(), is_host_ui_active(), &masterlist_url);
+    let normalized = normalize_server_endpoint(server_addr);
+    crate::diag_log::log(
+        "connect_started",
+        &format!("endpoint={normalized} nick={nickname}"),
+    );
 
     // Always ensure the 50 Hz fallback poll thread is running when connecting explicitly.
     let _ = spawn_transport_poll_thread();
@@ -760,7 +785,7 @@ pub fn connect(server_addr: &str, nickname: &str, ped_model: u64) -> bool {
     let Ok(mut rt) = runtime_lock().lock() else {
         return false;
     };
-    rt.config.server = normalize_server_endpoint(server_addr);
+    rt.config.server = normalized.clone();
     rt.config.nickname = nickname.to_owned();
     rt.config.ped_model = ped_model;
     rt.character_locked = false;
@@ -769,9 +794,14 @@ pub fn connect(server_addr: &str, nickname: &str, ped_model: u64) -> bool {
             rt.transport.disconnect("switching server");
             rt.transport = connected;
             rt.last_error = None;
+            crate::diag_log::log(
+                "connect_socket_ready",
+                &format!("endpoint={normalized} handshake_sent=true"),
+            );
             true
         }
         Err(err) => {
+            crate::diag_log::log("connect_error", &format!("endpoint={normalized} err={err}"));
             rt.last_error = Some(err);
             false
         }
@@ -820,6 +850,7 @@ pub fn set_voice_channel(range: VoiceRange, radio_freq: u32) -> bool {
 
 /// Disconnects the active LMP2 session cleanly.
 pub fn disconnect(reason: &str) -> bool {
+    crate::diag_log::log("disconnect", &format!("reason={reason}"));
     let Ok(mut rt) = runtime_lock().lock() else {
         return false;
     };
@@ -959,16 +990,14 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
                 rt.ensure_voice_initialized();
                 crate::overlay_d3d12::notify_loading_stage(LoadingStage::SyncingWorld);
                 let log_path = rt.diag_log_path();
-                append_diag_log(
-                    &log_path,
-                    "connected",
-                    &format!(
-                        "pid={} server='{}' encrypted={}",
-                        local_player_id.raw(),
-                        server_info.name,
-                        rt.transport.is_encrypted()
-                    ),
+                let conn_detail = format!(
+                    "pid={} server='{}' encrypted={}",
+                    local_player_id.raw(),
+                    server_info.name,
+                    rt.transport.is_encrypted()
                 );
+                append_diag_log(&log_path, "connected", &conn_detail);
+                crate::diag_log::log("handshake_connected", &conn_detail);
                 if rt.config.switches.server_controls_time_weather {
                     let env = rt.transport.world_env().clone();
                     rt.world_sync.queue_env_state(env);
@@ -982,6 +1011,9 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
                 crate::overlay_d3d12::push_incoming_chat(format!("{sender_name}: {message}"));
             }
             ClientEvent::Disconnected { reason } => {
+                let log_path = rt.diag_log_path();
+                append_diag_log(&log_path, "disconnected", &reason);
+                crate::diag_log::log("disconnected", &format!("reason={reason}"));
                 rt.voice = None;
                 rt.pending_despawn_all = true;
                 rt.world_sync.queue_env_release();

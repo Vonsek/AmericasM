@@ -5,6 +5,7 @@
 //! or an `americasm-mp.enabled` / `cta-mp.enabled` marker file is present beside the DLL.
 
 pub mod crash;
+pub mod diag_log;
 pub mod discovery;
 pub mod host_abi;
 pub mod isolation;
@@ -138,6 +139,7 @@ pub extern "C" fn cta_mp_set_ptt(active: bool) -> bool {
 pub extern "C" fn cta_mp_set_host_ui_active(active: bool) {
     americasm_hook::ffi_guard("cta_mp_set_host_ui_active", (), || {
         host_abi::set_host_ui_active(active);
+        diag_log::log("host_ui", &format!("host_ui_active={active}"));
         if active {
             overlay_d3d12::uninstall_overlay_hooks();
         }

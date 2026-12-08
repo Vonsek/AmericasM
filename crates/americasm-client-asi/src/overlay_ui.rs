@@ -593,6 +593,7 @@ impl StandaloneOverlayUi {
         self.console_history_idx = None;
         self.console_scroll = 0;
         self.push_console_log(format!("> {trimmed}"));
+        crate::diag_log::log("console_cmd", trimmed);
 
         let (verb, rest) = match trimmed.split_once(char::is_whitespace) {
             Some((v, r)) => (v, r.trim()),
@@ -675,10 +676,15 @@ impl StandaloneOverlayUi {
             .spawn(move || {
                 let mut combined = Vec::new();
                 let mut err_msg = None;
+                let mut masterlist_count = 0usize;
                 match fetch_masterlist_servers(&url, Duration::from_secs(3)) {
-                    Ok(list) => combined.extend(list),
+                    Ok(list) => {
+                        masterlist_count = list.len();
+                        combined.extend(list);
+                    }
                     Err(e) => err_msg = Some(e.to_string()),
                 }
+                let mut lan_count = 0usize;
                 let mut lan = LanScanner::new();
                 let bcast = std::net::SocketAddr::from((
                     [255, 255, 255, 255],
@@ -696,6 +702,7 @@ impl StandaloneOverlayUi {
                             .iter()
                             .any(|s| s.endpoint.eq_ignore_ascii_case(&ep))
                         {
+                            lan_count += 1;
                             combined.push(ServerListing {
                                 server_id: format!("lan:{ep}"),
                                 name: format!("[LAN] {}", entry.name),
@@ -708,6 +715,16 @@ impl StandaloneOverlayUi {
                             });
                         }
                     }
+                }
+                match &err_msg {
+                    Some(err) => crate::diag_log::log(
+                        "masterlist",
+                        &format!("url={url} status=err lan={lan_count} err={err}"),
+                    ),
+                    None => crate::diag_log::log(
+                        "masterlist",
+                        &format!("url={url} status=ok servers={masterlist_count} lan={lan_count}"),
+                    ),
                 }
                 if let Ok(mut slot) = slot_arc.lock() {
                     slot.listings = combined;

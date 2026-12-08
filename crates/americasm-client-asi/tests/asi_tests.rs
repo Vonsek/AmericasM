@@ -1985,3 +1985,82 @@ fn v1_1_1_dpi_hitbox_scaling_and_antialiased_ttf_fonts_preserve_mixed_case() {
         );
     }
 }
+
+#[test]
+fn v1_1_1_diagnostic_log_dual_paths_redaction_timestamp_and_256k_cap() {
+    use americasm::diag_log::{
+        CLIENT_VERSION, DIAGNOSTIC_LOG_FILENAME, MAX_LOG_BYTES, append_line_bounded,
+        derive_install_dir, format_log_line, format_utc_timestamp, reset_file_with_line,
+        resolve_log_paths, sanitize_log_text,
+    };
+
+    assert_eq!(CLIENT_VERSION, "1.1.1");
+    assert_eq!(DIAGNOSTIC_LOG_FILENAME, "americasm.log");
+    assert_eq!(MAX_LOG_BYTES, 256 * 1024);
+
+    // 1. Dual sink resolution: %LOCALAPPDATA%\AmericasM\americasm.log + <install_dir>\logs\americasm.log
+    let lad = Path::new("C:\\Users\\Test\\AppData\\Local");
+    let mods_dir = Path::new("C:\\HostGame\\mods");
+    assert_eq!(derive_install_dir(mods_dir), Path::new("C:\\HostGame"));
+    let paths = resolve_log_paths(Some(lad), Some(mods_dir));
+    assert_eq!(paths.len(), 2);
+    assert_eq!(
+        paths[0],
+        lad.join("AmericasM").join(DIAGNOSTIC_LOG_FILENAME)
+    );
+    assert_eq!(
+        paths[1],
+        Path::new("C:\\HostGame")
+            .join("logs")
+            .join(DIAGNOSTIC_LOG_FILENAME)
+    );
+
+    // 2. UTC ISO-8601 timestamp formatting & version/protocol header stamp.
+    assert_eq!(format_utc_timestamp(0), "1970-01-01T00:00:00.000Z");
+    assert_eq!(
+        format_utc_timestamp(1_700_000_000_123),
+        "2023-11-14T22:13:20.123Z"
+    );
+    let line = format_log_line(
+        "masterlist",
+        "url=https://americasm.tech status=ok servers=3",
+    );
+    assert!(line.contains("[v1.1.1 proto=2]"));
+    assert!(line.contains("[masterlist]"));
+    assert!(line.contains("servers=3"));
+
+    // 3. CRLF stripping & secret/token/key redaction (ZERO private keys/tokens leaked).
+    let raw =
+        "connect host\r\nBearer supersecret123 token=abc999 private_key=deadbeef password hunter2";
+    let clean = sanitize_log_text(raw);
+    assert!(!clean.contains('\r') && !clean.contains('\n'));
+    assert!(!clean.contains("supersecret123"));
+    assert!(!clean.contains("abc999"));
+    assert!(!clean.contains("deadbeef"));
+    assert!(!clean.contains("hunter2"));
+    assert!(clean.contains("[REDACTED]"));
+
+    // 4. Bounded 256 KiB file cap verified on disk in isolated temp dir.
+    let tmp = std::env::temp_dir().join(format!(
+        "americasm_diag_log_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let log_file = tmp.join("logs").join(DIAGNOSTIC_LOG_FILENAME);
+    assert!(reset_file_with_line(&log_file, &line));
+    let big_line = format_log_line("console_cmd", &"a".repeat(480));
+    let mut appended = 0usize;
+    while append_line_bounded(&log_file, &big_line) {
+        appended += 1;
+        if appended > 2000 {
+            panic!("bounded log failed to stop at 256 KiB cap");
+        }
+    }
+    let final_len = std::fs::metadata(&log_file).unwrap().len();
+    assert!(final_len <= MAX_LOG_BYTES);
+    assert!(final_len > MAX_LOG_BYTES - 1024);
+    let _ = std::fs::remove_dir_all(&tmp);
+}

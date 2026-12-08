@@ -1117,6 +1117,13 @@ pub fn try_install_overlay_hooks(mp_enabled: bool) -> bool {
             _execute_cmd_lists: execute_cmd_lists,
         });
         OVERLAY_HOOKS_INSTALLED.store(true, Ordering::Release);
+        crate::diag_log::log(
+            "overlay_init",
+            &format!(
+                "d3d12_hooks=installed present=0x{:x} resize=0x{:x} exec=0x{:x}",
+                vt.present, vt.resize_buffers, vt.execute_command_lists
+            ),
+        );
         if let Ok(mut st) = overlay_state_lock().lock() {
             st.ui.trigger_directory_refresh();
         }

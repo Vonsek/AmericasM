@@ -445,10 +445,12 @@ pub unsafe fn ensure_wndproc_hooked(hwnd: isize) -> bool {
         )
     };
     if prev == 0 {
+        crate::diag_log::log("wndproc", &format!("hooked=false hwnd=0x{hwnd:x}"));
         return false;
     }
     ORIGINAL_WNDPROC.store(prev, Ordering::Release);
     SUBCLASSED_HWND.store(hwnd, Ordering::Release);
+    crate::diag_log::log("wndproc", &format!("hooked=true hwnd=0x{hwnd:x}"));
     true
 }
 
