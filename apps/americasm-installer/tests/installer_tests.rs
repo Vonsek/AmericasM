@@ -750,12 +750,21 @@ fn zero_cli_locator_persists_path_validates_shallow_candidates_launcher_and_defa
         "bounded shallow scan must NOT recurse deeply"
     );
 
-    // 4. `Play-AmericasM.cmd` launcher is created outside SP `data/` and never touches SP saves!
+    // 4. `Play-AmericasM.cmd` + `bin/launch-americasm.ps1` isolate MP in `data-mp/` and NEVER invoke SP `launch.ps1`!
+    fs::create_dir_all(build_dir.join("bin")).unwrap();
     let launcher = write_launcher_script(&build_dir).expect("write Play-AmericasM.cmd");
     assert_eq!(launcher, build_dir.join(LAUNCHER_CMD_FILENAME));
     let cmd_text = fs::read_to_string(&launcher).expect("read Play-AmericasM.cmd");
     assert!(cmd_text.contains("CTA_MP=1"));
     assert!(cmd_text.contains("AmericasM-Setup.exe"));
+    assert!(cmd_text.contains("launch-americasm.ps1"));
+    assert!(
+        !cmd_text.contains("bin\\launch.ps1"),
+        "Play-AmericasM.cmd must NEVER fall back to singleplayer bin\\launch.ps1"
+    );
+    let ps1_text = fs::read_to_string(build_dir.join("bin").join("launch-americasm.ps1"))
+        .expect("read bin/launch-americasm.ps1");
+    assert!(ps1_text.contains("Join-Path $here 'data-mp'"));
     assert_eq!(
         fs::read(build_dir.join("data").join("sp_save.bin")).unwrap(),
         b"SP-SAVE",

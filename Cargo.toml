@@ -35,6 +35,7 @@ americasm-hook = { path = "crates/americasm-hook" }
 americasm-resources = { path = "crates/americasm-resources" }
 americasm-scripting = { path = "crates/americasm-scripting" }
 americasm-script-lua = { path = "crates/americasm-script-lua" }
+americasm-vfs = { path = "crates/americasm-vfs" }
 americasm-voice = { path = "crates/americasm-voice" }
 
 # External crates

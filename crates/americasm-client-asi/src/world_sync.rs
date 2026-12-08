@@ -244,13 +244,22 @@ struct EnvSyncState {
     last_weather_hash: u32,
 }
 
-/// Standalone remote-ped, remote-vehicle 6-DOF, and clock/weather synchronizer for `americasm.asi`.
+struct PendingLocalModelSwap {
+    model_hash: u64,
+    fw_model_id: u32,
+    req: Box<PedModelRequestBuf>,
+    started: Instant,
+}
+
+/// Standalone remote-ped, remote-vehicle 6-DOF, local teleport/model-swap, and clock/weather
+/// synchronizer for `americasm.asi`.
 #[derive(Default)]
 pub struct StandaloneWorldSync {
     avatars: HashMap<PlayerId, RemoteAvatar>,
     vehicles: HashMap<NetEntityId, RemoteVehicle>,
     pending_ped_models: HashMap<u64, PendingPedModel>,
     pending_veh_models: HashMap<u64, Instant>,
+    pending_local_swap: Option<PendingLocalModelSwap>,
     env: EnvSyncState,
     last_friendly_attack_local_ped: usize,
     tick_counter: u64,
@@ -287,6 +296,174 @@ impl StandaloneWorldSync {
     pub fn queue_env_release(&mut self) {
         self.env.pending_env = None;
         self.env.pending_release = true;
+    }
+
+    /// Queues a non-blocking async local player ped model swap (`CGame::CreatePlayer`) executed on
+    /// the game's main script tick thread once the model streams into memory.
+    pub fn queue_local_model_swap(&mut self, model_hash: u64) {
+        if model_hash == 0 {
+            return;
+        }
+        if self
+            .pending_local_swap
+            .as_ref()
+            .is_some_and(|s| s.model_hash == model_hash)
+        {
+            return;
+        }
+        self.pending_local_swap = Some(PendingLocalModelSwap {
+            model_hash,
+            fw_model_id: INVALID_MODEL_ID,
+            req: Box::new(PedModelRequestBuf::zeroed()),
+            started: Instant::now(),
+        });
+    }
+
+    /// Teleports the local player ped authoritatively using AOB-resolved `CPed::Teleport`
+    /// (and sets heading when finite).
+    ///
+    /// # Safety
+    /// Must run on the main script tick thread with a valid live `local_ped`.
+    pub unsafe fn teleport_local_ped(
+        title: DiscoveredTitle,
+        local_ped: usize,
+        pos: [f32; 3],
+        heading: f32,
+    ) -> bool {
+        if local_ped < MIN_USER_ADDR || !is_valid_world_pos(pos) {
+            return false;
+        }
+        type TpFn = unsafe extern "C" fn(*mut u8, *const Vec4Aligned);
+        let tp: TpFn = unsafe { std::mem::transmute(title.base + title.resolved.ped_teleport) };
+        let v = Vec4Aligned([
+            sanitize_f32(pos[0]),
+            sanitize_f32(pos[1]),
+            sanitize_f32(pos[2]),
+            0.0,
+        ]);
+        unsafe { tp(local_ped as *mut u8, &v) };
+        if heading.is_finite()
+            && let Some(ws) = title.world_sync
+        {
+            unsafe { engine_set_ped_heading(title.base, &ws, local_ped, heading) };
+        }
+        true
+    }
+
+    /// Drives any pending local ped model swap (`CPed::DestroyWrapper` -> `CGame::CreatePlayer`).
+    /// Returns `true` if `LOCAL_PLAYER` was recreated this tick (caller must not dereference the
+    /// old pre-swap `local_ped` pointer on this tick).
+    ///
+    /// # Safety
+    /// Must run exclusively on the game's main script tick thread while `title` is valid.
+    pub unsafe fn step_local_model_swap(
+        &mut self,
+        title: DiscoveredTitle,
+        local_pos: [f32; 3],
+        local_heading: f32,
+        in_vehicle: bool,
+        now: Instant,
+    ) -> bool {
+        let Some(ws) = title.world_sync else {
+            self.pending_local_swap = None;
+            return false;
+        };
+        let Some(mut swap) = self.pending_local_swap.take() else {
+            return false;
+        };
+
+        // Step 1: Resolve `fw_model_id` and start async streaming request.
+        if swap.fw_model_id == INVALID_MODEL_ID {
+            let Some((_, fw_id, mtype)) =
+                (unsafe { engine_get_model_info_from_hash(title.base, &ws, swap.model_hash) })
+            else {
+                crate::diag_log::log(
+                    "local_swap_err",
+                    &format!("model=0x{:016x} not_found", swap.model_hash),
+                );
+                return false;
+            };
+            if mtype != MODEL_TYPE_PED {
+                return false;
+            }
+            swap.fw_model_id = fw_id;
+            let var12 = unsafe { engine_gen_default_ped_variation(title.base, &ws, fw_id) };
+            unsafe {
+                engine_ped_model_request_async(title.base, &ws, &mut swap.req, fw_id, &var12);
+            }
+            self.pending_local_swap = Some(swap);
+            return false;
+        }
+
+        // Step 2: Poll non-blocking until resident in RAM.
+        let loaded = unsafe { engine_ped_model_req_is_loaded(title.base, &ws, &swap.req) }
+            && unsafe { engine_have_assets_loaded(title.base, &ws, swap.fw_model_id) };
+        if !loaded {
+            if now.saturating_duration_since(swap.started) >= MODEL_REQ_TIMEOUT {
+                unsafe { engine_ped_model_release(title.base, &ws, &mut swap.req) };
+                crate::diag_log::log(
+                    "local_swap_timeout",
+                    &format!("model=0x{:016x}", swap.model_hash),
+                );
+            } else {
+                self.pending_local_swap = Some(swap);
+            }
+            return false;
+        }
+
+        // Step 3: Wait until on foot so we never destroy a seated driver.
+        if in_vehicle {
+            if now.saturating_duration_since(swap.started) >= MODEL_REQ_TIMEOUT {
+                unsafe { engine_ped_model_release(title.base, &ws, &mut swap.req) };
+            } else {
+                self.pending_local_swap = Some(swap);
+            }
+            return false;
+        }
+
+        let local_player_addr = title.base + title.resolved.local_player;
+        let old_player = read_usize_safe(local_player_addr)
+            .map(|p| untag_ptr(p as u64))
+            .unwrap_or(0);
+        if old_player < MIN_USER_ADDR {
+            unsafe { engine_ped_model_release(title.base, &ws, &mut swap.req) };
+            return false;
+        }
+
+        let mut pos16 = Vec4Aligned([
+            sanitize_f32(local_pos[0]),
+            sanitize_f32(local_pos[1]),
+            sanitize_f32(local_pos[2]),
+            0.0,
+        ]);
+        unsafe { engine_destroy_ped(title.base, &ws, old_player) };
+        if read_usize_safe(local_player_addr).unwrap_or(1) != 0 {
+            unsafe { engine_ped_model_release(title.base, &ws, &mut swap.req) };
+            return true;
+        }
+
+        type CreatePlayerFn = unsafe extern "C" fn(*mut Vec4Aligned, u64);
+        let create_player: CreatePlayerFn =
+            unsafe { std::mem::transmute(title.base + title.resolved.create_player) };
+        unsafe {
+            create_player(&mut pos16, swap.model_hash);
+            engine_ped_model_release(title.base, &ws, &mut swap.req);
+        }
+
+        if let Some(new_player) = read_usize_safe(local_player_addr)
+            .map(|p| untag_ptr(p as u64))
+            .filter(|&p| p >= MIN_USER_ADDR)
+        {
+            if local_heading.is_finite() {
+                unsafe { engine_set_ped_heading(title.base, &ws, new_player, local_heading) };
+            }
+            self.last_friendly_attack_local_ped = 0;
+            crate::diag_log::log(
+                "local_swap_ok",
+                &format!("model=0x{:016x}", swap.model_hash),
+            );
+        }
+        true
     }
 
     /// Synchronizes remote players, remote vehicles, and server clock/weather onto the live
@@ -374,6 +551,11 @@ impl StandaloneWorldSync {
         for (_, mut req) in self.pending_ped_models.drain() {
             unsafe { engine_ped_model_release(title.base, &ws, &mut req.req) };
         }
+        if let Some(mut swap) = self.pending_local_swap.take()
+            && swap.fw_model_id != INVALID_MODEL_ID
+        {
+            unsafe { engine_ped_model_release(title.base, &ws, &mut swap.req) };
+        }
         self.pending_veh_models.clear();
         self.last_friendly_attack_local_ped = 0;
         release_world_env(title.base, &ws, &title.extended_sync, &mut self.env);
@@ -385,6 +567,7 @@ impl StandaloneWorldSync {
         self.vehicles.clear();
         self.pending_ped_models.clear();
         self.pending_veh_models.clear();
+        self.pending_local_swap = None;
         self.last_friendly_attack_local_ped = 0;
         self.env = EnvSyncState::default();
     }

@@ -117,6 +117,41 @@ pub fn push_incoming_chat(line: String) {
     }
 }
 
+/// Opens the standalone Design #2 RP Character Creator modal on first login.
+pub fn notify_character_required(default_name: &str) {
+    if let Ok(mut st) = overlay_state_lock().try_lock() {
+        st.ui.open_character_creator(default_name);
+    }
+}
+
+/// Closes the standalone RP Character Creator modal once character creation succeeds or loads.
+pub fn notify_character_ready() {
+    if let Ok(mut st) = overlay_state_lock().try_lock() {
+        st.ui.close_character_creator();
+    }
+}
+
+/// Shows an error banner inside the RP Character Creator modal.
+pub fn notify_character_error(msg: String) {
+    if let Ok(mut st) = overlay_state_lock().try_lock() {
+        st.ui.set_creator_error(msg);
+    }
+}
+
+/// Pushes a client Lua `ShowNotification` toast to the in-world HUD.
+pub fn push_toast(text: String) {
+    if let Ok(mut st) = overlay_state_lock().try_lock() {
+        st.ui.push_toast(text);
+    }
+}
+
+/// Updates the client Lua `ShowHelpText` prompt on the in-world HUD.
+pub fn set_help_text(text: String) {
+    if let Ok(mut st) = overlay_state_lock().try_lock() {
+        st.ui.set_help_text(text);
+    }
+}
+
 /// Triggers a non-blocking refresh of the masterlist + LAN server directory.
 pub fn trigger_directory_refresh() {
     if let Ok(mut st) = overlay_state_lock().try_lock() {

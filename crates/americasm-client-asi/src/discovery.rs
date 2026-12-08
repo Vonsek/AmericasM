@@ -197,6 +197,23 @@ pub struct ResolvedExtendedSync {
     pub vtable_task_tree_ped: Option<usize>,
     pub map_fow_hide: Option<usize>,
     pub map_fow_hide_render: Option<usize>,
+    // Local vehicle ECS globals (`PED_COMP_VEHICLE = 0x47`).
+    pub ped_comp_stride: Option<usize>,
+    pub ped_comp_map: Option<usize>,
+    pub ped_comp_pools: Option<usize>,
+    // Optional SP Story Purge & SP currency wallet hide hooks (all AOB-resolved, graceful when absent).
+    pub fwui_set_prop_from_binding: Option<usize>,
+    pub vtable_currency_converter_1: Option<usize>,
+    pub vtable_currency_converter_2: Option<usize>,
+    pub crim_profile_on_action_site: Option<usize>,
+    pub crim_profile_add_delta_site: Option<usize>,
+    pub hud_vm_get_protag_site: Option<usize>,
+    pub hud_vm_crim_profile_none_ret: Option<usize>,
+    pub hud_vm_map_trust_site: Option<usize>,
+    pub player_switch_start_site: Option<usize>,
+    pub player_switch_disabled: Option<usize>,
+    pub ui_feed_process_queue_site: Option<usize>,
+    pub anim_scene_script_start_site: Option<usize>,
 }
 
 impl ResolvedExtendedSync {
@@ -216,6 +233,21 @@ impl ResolvedExtendedSync {
             vtable_task_tree_ped: get(&["vtable_task_tree_ped", "vtable_CTaskTreePed"]),
             map_fow_hide: get(&["map_fow_hide", "g_MapFogOfWar_Hide"]),
             map_fow_hide_render: get(&["map_fow_hide_render", "g_MapFogOfWar_HideRender"]),
+            ped_comp_stride: get(&["ped_comp_stride"]),
+            ped_comp_map: get(&["ped_comp_map"]),
+            ped_comp_pools: get(&["ped_comp_pools"]),
+            fwui_set_prop_from_binding: get(&["fwui_set_prop_from_binding"]),
+            vtable_currency_converter_1: get(&["vtable_currency_converter_1"]),
+            vtable_currency_converter_2: get(&["vtable_currency_converter_2"]),
+            crim_profile_on_action_site: get(&["crim_profile_on_action_site"]),
+            crim_profile_add_delta_site: get(&["crim_profile_add_delta_site"]),
+            hud_vm_get_protag_site: get(&["hud_vm_get_protag_site"]),
+            hud_vm_crim_profile_none_ret: get(&["hud_vm_crim_profile_none_ret"]),
+            hud_vm_map_trust_site: get(&["hud_vm_map_trust_site"]),
+            player_switch_start_site: get(&["player_switch_start_site"]),
+            player_switch_disabled: get(&["player_switch_disabled"]),
+            ui_feed_process_queue_site: get(&["ui_feed_process_queue_site"]),
+            anim_scene_script_start_site: get(&["anim_scene_script_start_site"]),
         }
     }
 

@@ -2072,3 +2072,77 @@ fn v1_1_1_diagnostic_log_dual_paths_redaction_timestamp_and_256k_cap() {
     assert!(final_len > MAX_LOG_BYTES - 1024);
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn v1_1_4_economy_json_character_creator_and_story_purge_signatures() {
+    use americasm::overlay_ui::{
+        DEFAULT_RP_PED_MODEL, OverlayCommand, RP_PED_PRESETS, StandaloneOverlayUi,
+    };
+    use americasm::runtime::parse_economy_balance_json;
+
+    // 1. `"economy:balance"` JSON string parsing matches `americasm-economy` wire format.
+    assert_eq!(
+        parse_economy_balance_json(r#"{"cash":500,"bank":5000,"dirty":0}"#),
+        (Some(500), Some(5000))
+    );
+    assert_eq!(
+        parse_economy_balance_json(r#"{"cash":"1250","bank":"-50"}"#),
+        (Some(1250), Some(-50))
+    );
+
+    // 2. Standalone Character Creator modal opens, captures input, types name, and submits RP ped.
+    let mut ui = StandaloneOverlayUi::new("https://americasm.tech");
+    ui.enter_world();
+    assert!(!ui.captures_input());
+    ui.open_character_creator("Karp");
+    assert!(ui.captures_input());
+    assert_eq!(ui.creator_name, "Karp");
+    for ch in " Test".chars() {
+        ui.on_text_char(ch);
+    }
+    let cmd = ui.on_enter().expect("submit character creator");
+    assert_eq!(
+        cmd,
+        OverlayCommand::CreateCharacter {
+            name: "Karp Test".to_owned(),
+            ped_model: DEFAULT_RP_PED_MODEL,
+        }
+    );
+    assert!(!RP_PED_PRESETS.is_empty());
+    ui.close_character_creator();
+    assert!(!ui.captures_input());
+
+    // 3. Repository `americasm-signatures.toml` declares all Story Purge, FOW, & Vehicle ECS AOBs.
+    let sig_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("americasm-signatures.toml");
+    let toml = std::fs::read_to_string(&sig_path).expect("read americasm-signatures.toml");
+    for required in [
+        "map_fow_hide",
+        "map_fow_hide_render",
+        "fwui_set_prop_from_binding",
+        "vtable_currency_converter_1",
+        "vtable_currency_converter_2",
+        "crim_profile_on_action_site",
+        "crim_profile_add_delta_site",
+        "hud_vm_get_protag_site",
+        "hud_vm_crim_profile_none_ret",
+        "hud_vm_map_trust_site",
+        "player_switch_start_site",
+        "player_switch_disabled",
+        "ui_feed_process_queue_site",
+        "anim_scene_script_start_site",
+        "ped_comp_config_flags",
+        "ped_comp_stride",
+        "ped_comp_map",
+        "ped_comp_pools",
+    ] {
+        assert!(
+            toml.contains(&format!("name = \"{required}\"")),
+            "americasm-signatures.toml missing required signature '{required}'"
+        );
+    }
+}

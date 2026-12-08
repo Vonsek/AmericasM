@@ -4,6 +4,7 @@
 //! Stays 100% dormant in singleplayer unless `AMERICASM_MP=1`, `CTA_MP=1`, `LARP_MP=1`,
 //! or an `americasm-mp.enabled` / `cta-mp.enabled` marker file is present beside the DLL.
 
+pub mod client_resources;
 pub mod crash;
 pub mod diag_log;
 pub mod discovery;
@@ -14,6 +15,7 @@ pub mod overlay_input;
 pub mod overlay_ui;
 pub mod pause_ui;
 pub mod runtime;
+pub mod story_purge;
 pub mod world_sync;
 
 use std::ptr;

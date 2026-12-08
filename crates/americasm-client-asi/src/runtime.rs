@@ -5,7 +5,7 @@
 //! hooks, streams local player state over LMP2 encrypted UDP, sweeps story blips on
 //! `g_BlipPool`, and unhooks cleanly on `DLL_PROCESS_DETACH`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -15,20 +15,24 @@ use std::time::{Duration, Instant};
 
 use americasm_hook::{CallSiteHook, EntryDetour, HookRegs, ffi_guard};
 use americasm_proto::{
-    BagTarget, BagValue, ClientEvent, ClientTransport, ConnectionStatus, KnownServersStore,
-    MpConfig, NetEntityId, PlayerId, PlayerState, VehicleState, VoiceRange, WorldSyncEvent,
-    normalize_server_endpoint,
+    BagTarget, BagValue, CharacterAppearance, CharacterCreateRequest, ClientEvent, ClientTransport,
+    ConnectionStatus, ForceTeleport, KnownServersStore, MpConfig, NetEntityId, PlayerId,
+    PlayerState, ServerRespawn, VehicleState, VoiceRange, WorldSyncEvent,
+    normalize_server_endpoint, player_flags,
 };
 use americasm_voice::{AudioBackendMode, ListenerPose, LiveAudioConfig, LiveAudioEngine};
 
+use crate::client_resources::{ClientResourceManager, ClientScriptFlush, LocalPlayerNativeState};
 use crate::discovery::{
-    DiscoveredTitle, DiscoverySource, default_masterlist_url, is_readable_range, is_writable_range,
+    DiscoveredTitle, DiscoverySource, ResolvedExtendedSync, default_masterlist_url,
+    is_readable_range, is_writable_range,
 };
 use crate::host_abi::{ValidatedHostAbi, is_host_ui_active};
 use crate::isolation::{is_mp_enabled, resolve_config_path, resolve_identity_key_path_for};
-use crate::overlay_ui::{InWorldHudSnapshot, LoadingStage, OverlayCommand};
+use crate::overlay_ui::{DEFAULT_RP_PED_MODEL, InWorldHudSnapshot, LoadingStage, OverlayCommand};
 use crate::pause_ui::{PauseUiHooks, pause_ui_hooks_enabled};
-use crate::world_sync::StandaloneWorldSync;
+use crate::story_purge::StoryPurgeHooks;
+use crate::world_sync::{StandaloneWorldSync, is_valid_world_pos};
 
 /// host engine world sector scale (`32.0f` per sector).
 const WORLD_SECTOR_SCALE: f32 = 32.0;
@@ -61,6 +65,19 @@ pub const fn untag_ptr(ptr: u64) -> usize {
 
 /// Fast-path lock-free flag checked by `scrThread::CreateThread` detour.
 static BLOCK_STORY_SCRIPTS: AtomicBool = AtomicBool::new(false);
+
+/// Captures `CTheScripts::UpdateAll`'s `cl` argument (`cl != 0` = active/unpaused gameplay tick,
+/// `cl == 0` = paused/loading) in the `before` callback so the `after` callback never reads a
+/// callee-clobbered volatile `rcx` register!
+static ACTIVE_SCRIPT_TICK: AtomicBool = AtomicBool::new(true);
+
+const PROTAGONIST_JASON_HASH: u64 = 0x2278_a255_8339_5d1e;
+const PROTAGONIST_LUCIA_HASH: u64 = 0x6b13_b6b4_3f95_9856;
+const PED_COMP_VEHICLE_SLOT: usize = 0x47;
+const PED_VEHICLE_PTR_OFF: usize = 0x898;
+const ENTITY_HANDLE_OFF: usize = 0x9c;
+const ENTITY_TYPE_VEHICLE: u8 = 3;
+const ENTITY_TYPE_OFF: usize = 0x0a;
 
 /// Fast-path lock-free stop signal for the background discovery thread.
 static DETACHING: AtomicBool = AtomicBool::new(false);
@@ -291,10 +308,17 @@ pub struct AsiRuntime {
     voice_radio_freq: u32,
     transport: ClientTransport,
     world_sync: StandaloneWorldSync,
+    resources: ClientResourceManager,
     pending_despawn_all: bool,
+    pending_respawn: Option<ServerRespawn>,
+    pending_force_teleport: Option<ForceTeleport>,
+    pending_open_creator: bool,
+    creator_auto_swapped: bool,
+    local_driven_veh: Option<(u64, NetEntityId, Instant)>,
     tick_hook: Option<CallSiteHook>,
     script_hook: Option<EntryDetour>,
     pause_ui_hooks: Option<PauseUiHooks>,
+    story_purge_hooks: Option<StoryPurgeHooks>,
     last_state_send: Instant,
     last_voice_mix: Instant,
     last_blip_sweep: Instant,
@@ -335,10 +359,17 @@ impl AsiRuntime {
             voice_radio_freq: 0,
             transport: ClientTransport::new(),
             world_sync: StandaloneWorldSync::new(),
+            resources: ClientResourceManager::new(),
             pending_despawn_all: false,
+            pending_respawn: None,
+            pending_force_teleport: None,
+            pending_open_creator: false,
+            creator_auto_swapped: false,
+            local_driven_veh: None,
             tick_hook: None,
             script_hook: None,
             pause_ui_hooks: None,
+            story_purge_hooks: None,
             last_state_send: now,
             last_voice_mix: now,
             last_blip_sweep: now,
@@ -666,7 +697,14 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
             crate::diag_log::log("tick_hook", "host_abi_callback");
             None
         } else {
-            match unsafe { CallSiteHook::install_after(tick_site, on_script_tick, 0) } {
+            match unsafe {
+                CallSiteHook::install_before_after(
+                    tick_site,
+                    on_script_tick_before,
+                    on_script_tick_after,
+                    0,
+                )
+            } {
                 Ok(h) => {
                     append_diag_log(&diag_log, "tick_hook", "installed");
                     crate::diag_log::log("tick_hook", "installed");
@@ -702,11 +740,26 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
             None
         };
 
+        // Install AOB-resolved SP Story Purge & SP currency wallet hide hooks.
+        let story_purge_hooks = unsafe {
+            StoryPurgeHooks::install(
+                title.base,
+                &title.extended_sync,
+                title.pause_ui.as_ref(),
+                &rt.config.switches,
+            )
+        };
+        crate::diag_log::log(
+            "story_purge_hooks",
+            &format!("installed={}", story_purge_hooks.installed_count()),
+        );
+
         BLOCK_STORY_SCRIPTS.store(false, Ordering::Relaxed);
         rt.title = Some(title);
         rt.tick_hook = tick_hook;
         rt.script_hook = script_hook;
         rt.pause_ui_hooks = pause_ui_hooks;
+        rt.story_purge_hooks = Some(story_purge_hooks);
         rt.pending_despawn_all = false;
         rt.character_locked = false;
         rt.last_error = None;
@@ -873,9 +926,16 @@ pub fn disconnect(reason: &str) -> bool {
     };
     rt.transport.disconnect(reason);
     rt.voice = None;
+    rt.resources.unload_all();
     rt.pending_despawn_all = true;
+    rt.pending_respawn = None;
+    rt.pending_force_teleport = None;
+    rt.pending_open_creator = false;
+    rt.creator_auto_swapped = false;
+    rt.local_driven_veh = None;
     rt.world_sync.queue_env_release();
     rt.character_locked = false;
+    crate::overlay_d3d12::notify_character_ready();
     true
 }
 
@@ -885,6 +945,7 @@ pub fn mark_detaching() {
     DETACHING.store(true, Ordering::SeqCst);
     BLOCK_STORY_SCRIPTS.store(false, Ordering::SeqCst);
     crate::pause_ui::deactivate();
+    crate::story_purge::deactivate();
 }
 
 /// Cleanly disconnects and unhooks all `americasm_hook` trampolines (called ONLY on explicit
@@ -896,13 +957,20 @@ pub fn detach() {
     if let Ok(mut rt) = runtime_lock().lock() {
         rt.transport.disconnect("dll detach");
         rt.voice = None;
+        rt.resources.unload_all();
         rt.world_sync.clear_tracking();
+        rt.story_purge_hooks = None;
         rt.pause_ui_hooks = None;
         rt.tick_hook = None;
         rt.script_hook = None;
         rt.title = None;
         rt.world_ready = false;
         rt.pending_despawn_all = false;
+        rt.pending_respawn = None;
+        rt.pending_force_teleport = None;
+        rt.pending_open_creator = false;
+        rt.creator_auto_swapped = false;
+        rt.local_driven_veh = None;
         rt.character_locked = false;
     }
 }
@@ -931,14 +999,23 @@ pub fn try_attach_host(base: usize, size: usize) -> bool {
     attach_discovered(title)
 }
 
+/// Captures `CTheScripts::UpdateAll`'s `cl` argument before the call runs (`cl != 0` = active
+/// gameplay tick, `cl == 0` = paused/loading).
+extern "C" fn on_script_tick_before(regs: *mut HookRegs, _user: usize) {
+    if !regs.is_null() {
+        let active = (unsafe { (*regs).rcx } & 0xff) != 0;
+        ACTIVE_SCRIPT_TICK.store(active, Ordering::Relaxed);
+    }
+}
+
 /// Main-thread script tick callback (`CTheScripts::Process->UpdateAll` after-hook).
 ///
-/// Inspects `cl = (regs.rcx & 0xff)`: when `cl != 0` (game paused / loading screen), keeps the
-/// UDP transport alive via `poll()` but skips all host engine entity mutations.
-extern "C" fn on_script_tick(regs: *mut HookRegs, _user: usize) {
-    ffi_guard("asi::on_script_tick", (), || {
-        // SAFETY: `regs` is our 16-byte aligned HookRegs frame (or null if invoked synthetically).
-        let paused = !regs.is_null() && ((unsafe { (*regs).rcx } & 0xff) != 0);
+/// Uses `ACTIVE_SCRIPT_TICK` captured before `UpdateAll` (`cl != 0` = active gameplay,
+/// `cl == 0` = paused/loading). While paused/loading, keeps UDP transport alive via `poll()`
+/// while skipping host engine entity mutations.
+extern "C" fn on_script_tick_after(_regs: *mut HookRegs, _user: usize) {
+    ffi_guard("asi::on_script_tick_after", (), || {
+        let paused = !ACTIVE_SCRIPT_TICK.load(Ordering::Relaxed);
         run_script_tick_inner(paused);
     });
 }
@@ -979,7 +1056,24 @@ fn drain_overlay_commands() {
             }
             OverlayCommand::SendChat(text) => {
                 if let Ok(mut rt) = runtime_lock().try_lock() {
-                    let _ = rt.transport.send_chat(&text);
+                    let trimmed = text.trim();
+                    let mut handled_locally = false;
+                    if let Some(rest) = trimmed.strip_prefix('/') {
+                        let mut parts = rest.split_whitespace();
+                        if let Some(cmd) = parts.next() {
+                            let args: Vec<String> = parts.map(str::to_owned).collect();
+                            let local_pid =
+                                rt.transport.local_player_id().unwrap_or(PlayerId::NONE);
+                            let (handled, flush) = rt
+                                .resources
+                                .dispatch_chat_command(local_pid, cmd, &args, trimmed);
+                            apply_client_script_flush(&mut rt, flush);
+                            handled_locally = handled;
+                        }
+                    }
+                    if !handled_locally {
+                        let _ = rt.transport.send_chat(&text);
+                    }
                 }
             }
             OverlayCommand::SetPtt(active) => {
@@ -988,7 +1082,56 @@ fn drain_overlay_commands() {
             OverlayCommand::RefreshDirectory => {
                 crate::overlay_d3d12::trigger_directory_refresh();
             }
+            OverlayCommand::PreviewCharacterModel(model_hash) => {
+                if let Ok(mut rt) = runtime_lock().try_lock() {
+                    rt.world_sync.queue_local_model_swap(model_hash);
+                }
+            }
+            OverlayCommand::CreateCharacter { name, ped_model } => {
+                if let Ok(mut rt) = runtime_lock().try_lock() {
+                    let (first_name, last_name) = split_character_name(&name);
+                    let req = CharacterCreateRequest {
+                        appearance: CharacterAppearance {
+                            first_name,
+                            last_name,
+                            ped_model,
+                            ..CharacterAppearance::default()
+                        },
+                    };
+                    if let Err(err) = rt.transport.send_character_create(&req) {
+                        crate::overlay_d3d12::notify_character_error(format!(
+                            "Failed to submit character: {err}"
+                        ));
+                    } else {
+                        rt.config.nickname = name;
+                        rt.world_sync.queue_local_model_swap(ped_model);
+                    }
+                }
+            }
         }
+    }
+}
+
+fn split_character_name(raw: &str) -> (String, String) {
+    let trimmed = raw.trim();
+    match trimmed.split_once(char::is_whitespace) {
+        Some((first, last)) => (first.trim().to_owned(), last.trim().to_owned()),
+        None => (trimmed.to_owned(), "Citizen".to_owned()),
+    }
+}
+
+fn apply_client_script_flush(rt: &mut AsiRuntime, flush: ClientScriptFlush) {
+    for (name, payload) in flush.server_events {
+        let _ = rt.transport.send_net_event(&name, &payload);
+    }
+    for (target, key, value, replicated) in flush.state_bag_writes {
+        let _ = rt.transport.set_state_bag(target, key, value, replicated);
+    }
+    for toast in flush.notifications {
+        crate::overlay_d3d12::push_toast(toast);
+    }
+    if let Some(help) = flush.help_text {
+        crate::overlay_d3d12::set_help_text(help);
     }
 }
 
@@ -1006,7 +1149,24 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
                 rt.pending_despawn_all = false;
                 rt.connected_at = Some(Instant::now());
                 rt.entered_world_notified = false;
+                rt.creator_auto_swapped = false;
+                rt.pending_open_creator = !rt.transport.character_locked();
                 rt.ensure_voice_initialized();
+                if let Some(server_addr) = rt.transport.server_addr() {
+                    let cache_dir = rt
+                        .effective_config_path()
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .map_or_else(
+                            || PathBuf::from("resource-cache"),
+                            |dir| dir.join("resource-cache"),
+                        );
+                    rt.resources.start_connect_sync(
+                        server_addr,
+                        cache_dir,
+                        server_info.server_profile,
+                    );
+                }
                 crate::overlay_d3d12::notify_loading_stage(LoadingStage::SyncingWorld);
                 let log_path = rt.diag_log_path();
                 let conn_detail = format!(
@@ -1029,24 +1189,88 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
             } => {
                 crate::overlay_d3d12::push_incoming_chat(format!("{sender_name}: {message}"));
             }
+            ClientEvent::NetEvent {
+                sender_id,
+                name,
+                payload,
+            } => {
+                let flush = rt
+                    .resources
+                    .dispatch_server_net_event(sender_id, &name, &payload);
+                apply_client_script_flush(rt, flush);
+            }
             ClientEvent::Disconnected { reason } => {
                 let log_path = rt.diag_log_path();
                 append_diag_log(&log_path, "disconnected", &reason);
                 crate::diag_log::log("disconnected", &format!("reason={reason}"));
                 rt.voice = None;
+                rt.resources.unload_all();
                 rt.connected_at = None;
                 rt.entered_world_notified = false;
                 rt.pending_despawn_all = true;
+                rt.pending_respawn = None;
+                rt.pending_force_teleport = None;
+                rt.pending_open_creator = false;
+                rt.creator_auto_swapped = false;
+                rt.local_driven_veh = None;
                 rt.world_sync.queue_env_release();
+                crate::overlay_d3d12::notify_character_ready();
                 crate::overlay_d3d12::notify_disconnected(Some(reason));
             }
             _ => {}
+        }
+    }
+    // Kick off non-blocking BLAKE3 client Lua resource sync as soon as LMP2 manifests arrive.
+    if rt.transport.status() == ConnectionStatus::Connected {
+        let manifests = rt.transport.authenticated_manifests().clone();
+        rt.resources.sync_from_authenticated_manifests(&manifests);
+    }
+    for tp in rt.transport.drain_force_teleports() {
+        if is_valid_world_pos(tp.pos) {
+            crate::diag_log::log(
+                "force_teleport_queued",
+                &format!(
+                    "pos=[{:.1},{:.1},{:.1}] reason={}",
+                    tp.pos[0], tp.pos[1], tp.pos[2], tp.reason
+                ),
+            );
+            rt.pending_force_teleport = Some(tp);
         }
     }
     for ev in rt.transport.drain_world_events() {
         match ev {
             WorldSyncEvent::CharacterResult(res) => {
                 rt.character_locked = res.locked;
+                if res.accepted && res.locked {
+                    rt.pending_open_creator = false;
+                    crate::overlay_d3d12::notify_character_ready();
+                    if let Some(app) = res.appearance {
+                        let full_name = format!("{} {}", app.first_name, app.last_name)
+                            .trim()
+                            .to_owned();
+                        if !full_name.is_empty() {
+                            rt.config.nickname = full_name;
+                        }
+                        if app.ped_model != 0 {
+                            rt.world_sync.queue_local_model_swap(app.ped_model);
+                        }
+                    }
+                    crate::diag_log::log("character_ready", "locked=true");
+                } else if !res.accepted {
+                    crate::overlay_d3d12::notify_character_error(res.reason);
+                }
+            }
+            WorldSyncEvent::ServerRespawn(respawn) => {
+                if is_valid_world_pos(respawn.pos) {
+                    crate::diag_log::log(
+                        "server_respawn_queued",
+                        &format!(
+                            "pos=[{:.1},{:.1},{:.1}] hdg={:.2}",
+                            respawn.pos[0], respawn.pos[1], respawn.pos[2], respawn.heading
+                        ),
+                    );
+                    rt.pending_respawn = Some(respawn);
+                }
             }
             WorldSyncEvent::WorldEnvState(env) => {
                 if rt.config.switches.server_controls_time_weather {
@@ -1147,19 +1371,149 @@ fn run_script_tick_inner(paused: bool) {
         crate::diag_log::log("world_ready", "local_ped_active=true");
         BLOCK_STORY_SCRIPTS.store(rt.config.switches.disable_story_missions, Ordering::Relaxed);
         crate::pause_ui::sync_switches(true, &rt.config.switches);
+        crate::story_purge::sync_switches(true, &rt.config.switches);
     }
 
-    let local_state = if in_play {
-        read_local_player_state(local_ped)
+    let mut local_state = if in_play {
+        read_local_player_state_with_vehicle(title.base, &title.extended_sync, local_ped)
     } else {
         None
     };
 
-    if let Some(ref state) = local_state
+    // Execute queued authoritative server spawn / teleport directives immediately once in-world!
+    if rt.world_ready && in_play {
+        if let Some(tp) = rt.pending_force_teleport.take() {
+            let ok = unsafe {
+                StandaloneWorldSync::teleport_local_ped(title, local_ped, tp.pos, tp.heading)
+            };
+            crate::diag_log::log(
+                "force_teleport_exec",
+                &format!(
+                    "ok={ok} pos=[{:.1},{:.1},{:.1}]",
+                    tp.pos[0], tp.pos[1], tp.pos[2]
+                ),
+            );
+            local_state =
+                read_local_player_state_with_vehicle(title.base, &title.extended_sync, local_ped);
+        } else if let Some(respawn) = rt.pending_respawn.take() {
+            let ok = unsafe {
+                StandaloneWorldSync::teleport_local_ped(
+                    title,
+                    local_ped,
+                    respawn.pos,
+                    respawn.heading,
+                )
+            };
+            crate::diag_log::log(
+                "server_respawn_exec",
+                &format!(
+                    "ok={ok} pos=[{:.1},{:.1},{:.1}]",
+                    respawn.pos[0], respawn.pos[1], respawn.pos[2]
+                ),
+            );
+            local_state =
+                read_local_player_state_with_vehicle(title.base, &title.extended_sync, local_ped);
+        }
+
+        // First-login RP Character Creator + automatic swap off SP protagonist (Jason/Lucia).
+        if rt.transport.status() == ConnectionStatus::Connected
+            && let Some(ref lp) = local_state
+        {
+            if rt.character_locked {
+                if let Some(saved_model) = rt.transport.character().map(|c| c.ped_model)
+                    && saved_model != 0
+                    && lp.ped_model != saved_model
+                {
+                    rt.world_sync.queue_local_model_swap(saved_model);
+                }
+            } else if rt.pending_open_creator {
+                rt.pending_open_creator = false;
+                crate::overlay_d3d12::notify_character_required(&rt.config.nickname);
+                if !rt.creator_auto_swapped
+                    && (lp.ped_model == PROTAGONIST_JASON_HASH
+                        || lp.ped_model == PROTAGONIST_LUCIA_HASH)
+                {
+                    rt.creator_auto_swapped = true;
+                    rt.world_sync.queue_local_model_swap(DEFAULT_RP_PED_MODEL);
+                }
+            }
+
+            let in_veh = (lp.flags & player_flags::IN_VEHICLE) != 0;
+            if unsafe {
+                rt.world_sync
+                    .step_local_model_swap(title, lp.pos, lp.heading, in_veh, now)
+            } {
+                // `LOCAL_PLAYER` was recreated this tick; let the next tick read the fresh pointer.
+                return;
+            }
+        }
+    }
+
+    if let Some(ref mut state) = local_state
+        && rt.world_ready
         && rt.transport.status() == ConnectionStatus::Connected
         && now.saturating_duration_since(rt.last_state_send) >= Duration::from_millis(33)
     {
         rt.last_state_send = now;
+        let local_pid = rt.transport.local_player_id().unwrap_or(PlayerId::NONE);
+        state.player_id = local_pid;
+
+        // Stream authoritative local driven vehicle state when driving (`seat_idx == 0`).
+        let in_veh = (state.flags & player_flags::IN_VEHICLE) != 0;
+        if in_veh && state.seat_idx == 0 && state.veh_model != 0 && local_pid.is_valid() {
+            let existing_owned = rt
+                .transport
+                .vehicles()
+                .values()
+                .find(|v| v.owner == local_pid && v.model == state.veh_model)
+                .map(|v| v.net_id);
+            let veh_net_id: NetEntityId;
+            let should_send = match &mut rt.local_driven_veh {
+                Some((m, nid, last_create)) if *m == state.veh_model => {
+                    if !nid.is_valid()
+                        && let Some(found) = existing_owned
+                    {
+                        *nid = found;
+                    }
+                    veh_net_id = *nid;
+                    if nid.is_valid() {
+                        true
+                    } else if now.saturating_duration_since(*last_create)
+                        >= Duration::from_millis(500)
+                    {
+                        *last_create = now;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                _ => {
+                    let nid = existing_owned.unwrap_or(NetEntityId::NONE);
+                    veh_net_id = nid;
+                    rt.local_driven_veh = Some((state.veh_model, nid, now));
+                    true
+                }
+            };
+            state.veh_net_id = veh_net_id;
+            if should_send {
+                let half = state.veh_heading * 0.5;
+                let veh_state = VehicleState {
+                    net_id: veh_net_id,
+                    owner: local_pid,
+                    model: state.veh_model,
+                    pos: state.veh_pos,
+                    rot_quat: [0.0, 0.0, half.sin(), half.cos()],
+                    vel: state.vel,
+                    ang_vel: [0.0; 3],
+                    steer_angle: 0.0,
+                    flags: 0,
+                    seat_occupants: vec![(0, local_pid)],
+                };
+                let _ = rt.transport.send_vehicle_state(&veh_state);
+            }
+        } else {
+            rt.local_driven_veh = None;
+        }
         let _ = rt.transport.send_local_state(state);
     }
 
@@ -1187,15 +1541,10 @@ fn run_script_tick_inner(paused: bool) {
             if crate::overlay_d3d12::is_overlay_active() {
                 crate::overlay_d3d12::notify_entered_world();
                 let sum = rt_ref.transport.summary();
-                let local_target = sum.local_player_id.map(BagTarget::Player);
-                let bag_i64 = |keys: &[&str]| -> Option<i64> {
-                    let tgt = local_target?;
-                    keys.iter()
-                        .find_map(|&k| match rt_ref.transport.get_state_bag(tgt, k) {
-                            Some(BagValue::Int(v)) => Some(*v),
-                            _ => None,
-                        })
-                };
+                let (cash, bank) = sum
+                    .local_player_id
+                    .map(|pid| read_local_economy_balances(&rt_ref.transport, pid))
+                    .unwrap_or((None, None));
                 let peers = rt_ref
                     .transport
                     .remote_players()
@@ -1215,14 +1564,38 @@ fn run_script_tick_inner(paused: bool) {
                     max_players: sum.max_players,
                     rtt_ms: sum.rtt_ms,
                     local_nickname: rt_ref.config.nickname.clone(),
-                    cash: bag_i64(&["economy:cash", "cash"]),
-                    bank: bag_i64(&["economy:bank", "bank"]),
+                    cash,
+                    bank,
                     voice_enabled: rt_ref.enable_voice,
                     voice_ptt: rt_ref.voice_ptt,
                     voice_range: rt_ref.voice_range,
                     peers,
                 });
             }
+
+            // Tick sandboxed client Lua 5.4 resources at 20 Hz (`< 480 us` watchdog).
+            let mut lua_players = BTreeMap::new();
+            if let Some(lid) = rt_ref.transport.local_player_id() {
+                lua_players.insert(lid, lp.pos);
+            }
+            for &(pid, ref st) in &rt_ref.scratch_remote_peds {
+                lua_players.insert(pid, st.pos);
+            }
+            let native_snap = LocalPlayerNativeState {
+                pos: lp.pos,
+                heading_deg: lp.heading.to_degrees(),
+                health: 200.0,
+                in_vehicle: (lp.flags & player_flags::IN_VEHICLE) != 0,
+                current_shop: None,
+            };
+            let lua_flush = rt_ref.resources.poll_and_tick(
+                now,
+                lua_players,
+                rt_ref.transport.state_bags(),
+                &[],
+                Some(&native_snap),
+            );
+            apply_client_script_flush(rt_ref, lua_flush);
             // SAFETY: running on main script tick thread with valid `title`.
             unsafe {
                 rt_ref.world_sync.step_main_thread(
@@ -1346,6 +1719,138 @@ pub fn read_local_player_state(ped: usize) -> Option<PlayerState> {
         ped_model,
         ..PlayerState::default()
     })
+}
+
+/// Reads local player pose + driven vehicle (via AOB-resolved `PED_COMP_VEHICLE = 0x47`).
+fn read_local_player_state_with_vehicle(
+    base: usize,
+    ext: &ResolvedExtendedSync,
+    ped: usize,
+) -> Option<PlayerState> {
+    let mut state = read_local_player_state(ped)?;
+    if let (Some(stride_rva), Some(map_rva), Some(pools_rva)) =
+        (ext.ped_comp_stride, ext.ped_comp_map, ext.ped_comp_pools)
+        && let Some(ped_handle) = read_u32_safe(ped + ENTITY_HANDLE_OFF)
+    {
+        let ped_idx = (ped_handle & 0x1_ffff) as usize;
+        let stride = read_u32_safe(base + stride_rva).unwrap_or(0) as usize;
+        let map_ptr = read_u64_safe(base + map_rva).map(untag_ptr).unwrap_or(0);
+        let pools_ptr = read_u64_safe(base + pools_rva).map(untag_ptr).unwrap_or(0);
+        if stride > PED_COMP_VEHICLE_SLOT && map_ptr != 0 && pools_ptr != 0 {
+            let slot_addr = map_ptr.saturating_add((ped_idx * stride + PED_COMP_VEHICLE_SLOT) * 2);
+            if let Some(comp_idx) = read_u16_safe(slot_addr)
+                && comp_idx != 0xffff
+            {
+                let pool_base = read_u64_safe(pools_ptr + PED_COMP_VEHICLE_SLOT * 16)
+                    .map(untag_ptr)
+                    .unwrap_or(0);
+                let elem_size =
+                    read_u64_safe(pools_ptr + PED_COMP_VEHICLE_SLOT * 16 + 8).unwrap_or(0) as usize;
+                if pool_base != 0 && elem_size >= PED_VEHICLE_PTR_OFF + 8 {
+                    let comp = pool_base.saturating_add(usize::from(comp_idx) * elem_size);
+                    if let Some(veh_ptr) = read_u64_safe(comp + PED_VEHICLE_PTR_OFF).map(untag_ptr)
+                        && veh_ptr != 0
+                        && read_u8_safe(veh_ptr + ENTITY_TYPE_OFF) == Some(ENTITY_TYPE_VEHICLE)
+                        && let Some(veh_st) = read_local_player_state(veh_ptr)
+                        && veh_st.ped_model != 0
+                    {
+                        state.flags |= player_flags::IN_VEHICLE;
+                        state.veh_model = veh_st.ped_model;
+                        state.veh_pos = veh_st.pos;
+                        state.veh_heading = veh_st.heading;
+                        state.seat_idx = 0;
+                    }
+                }
+            }
+        }
+    }
+    Some(state)
+}
+
+fn read_u16_safe(addr: usize) -> Option<u16> {
+    if !is_readable_range(addr, 2) {
+        return None;
+    }
+    Some(unsafe { std::ptr::read_unaligned(addr as *const u16) })
+}
+
+fn bag_value_as_economy_amount(val: &BagValue) -> Option<i64> {
+    match val {
+        BagValue::Int(v) => Some(*v),
+        BagValue::Float(f) if f.is_finite() => Some(f.round() as i64),
+        BagValue::Str(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+/// Parses `"cash"` and `"bank"` balances from `"economy:balance"` JSON strings.
+pub fn parse_economy_balance_json(raw: &str) -> (Option<i64>, Option<i64>) {
+    fn extract_field(raw: &str, key: &str) -> Option<i64> {
+        let needle = format!("\"{key}\"");
+        let idx = raw.find(&needle)?;
+        let after_key = &raw[idx + needle.len()..];
+        let colon = after_key.find(':')?;
+        let mut rest = after_key[colon + 1..].trim_start();
+        if let Some(quoted) = rest.strip_prefix('"') {
+            let end = quoted.find('"')?;
+            return quoted[..end].trim().parse::<i64>().ok();
+        }
+        let end = rest
+            .find(|c: char| !(c.is_ascii_digit() || c == '-'))
+            .unwrap_or(rest.len());
+        rest = &rest[..end];
+        rest.parse::<i64>().ok()
+    }
+    (extract_field(raw, "cash"), extract_field(raw, "bank"))
+}
+
+/// Reads the local player's `(cash, bank)` from State Bags (`"player:economy:{cash,bank}"`,
+/// `"economy:{cash,bank}"`, AND `"economy:balance"` JSON on both `Player` and `Entity` targets).
+pub fn read_local_economy_balances(
+    transport: &ClientTransport,
+    local_pid: PlayerId,
+) -> (Option<i64>, Option<i64>) {
+    let mut cash: Option<i64> = None;
+    let mut bank: Option<i64> = None;
+    let targets = [
+        BagTarget::Player(local_pid),
+        BagTarget::Entity(NetEntityId(u32::from(local_pid.raw()))),
+    ];
+    for target in targets {
+        if cash.is_none() {
+            cash = ["player:economy:cash", "economy:cash", "cash"]
+                .iter()
+                .find_map(|k| {
+                    transport
+                        .get_state_bag(target, k)
+                        .and_then(bag_value_as_economy_amount)
+                });
+        }
+        if bank.is_none() {
+            bank = ["player:economy:bank", "economy:bank", "bank"]
+                .iter()
+                .find_map(|k| {
+                    transport
+                        .get_state_bag(target, k)
+                        .and_then(bag_value_as_economy_amount)
+                });
+        }
+        if (cash.is_none() || bank.is_none())
+            && let Some(BagValue::Str(json)) = transport.get_state_bag(target, "economy:balance")
+        {
+            let (jc, jb) = parse_economy_balance_json(json);
+            if cash.is_none() {
+                cash = jc;
+            }
+            if bank.is_none() {
+                bank = jb;
+            }
+        }
+        if cash.is_some() && bank.is_some() {
+            break;
+        }
+    }
+    (cash, bank)
 }
 
 /// Non-destructively hides SP story/activity blips in `g_BlipPool` while preserving

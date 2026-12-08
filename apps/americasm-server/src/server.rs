@@ -2833,7 +2833,7 @@ impl Server {
             max_players: self.config.max_players,
             tick_rate_hz: self.config.tick_rate_hz,
             server_tick: self.server_tick,
-            active_vehicles: self.vehicles.len(),
+            active_vehicles: self.entity_authority.len().max(self.vehicles.len()),
             rx_packets: self.rx_packets,
             tx_packets: self.tx_packets,
             active_bans: self.bans.entries().len(),
@@ -5291,9 +5291,7 @@ impl Server {
             }
         } else if state.seat_idx < 0 || (state.veh_model == 0 && !state.veh_net_id.is_valid()) {
             let _ = self.entity_authority.release_player_seat(client_id);
-            if self.owner_vehicle.contains_key(&client_id) {
-                self.release_owner_vehicle(client_id);
-            }
+            self.park_owner_vehicle(client_id);
             state.veh_net_id = NetEntityId::NONE;
         }
 
@@ -7116,7 +7114,7 @@ impl Server {
         self.addr_to_id.remove(&client.addr);
         self.session_to_id.remove(&client.cipher.session_id());
         let _ = self.entity_authority.release_player_seat(client_id);
-        self.release_owner_vehicle(client_id);
+        self.park_owner_vehicle(client_id);
         self.lag_comp.remove_player(client_id);
         self.voice_router.remove_player(client_id);
         self.economy_bridge.unregister_player(client_id);
@@ -7189,6 +7187,17 @@ impl Server {
             players = self.total_player_count(),
             "player left"
         );
+    }
+
+    /// Unlinks the player's active-driver mapping in the legacy driven-vehicle map while preserving
+    /// the parked 6-DOF vehicle and its entity state bags inside `entity_authority` until idle GC
+    /// evicts it (5 minutes) or another player enters and takes ownership.
+    fn park_owner_vehicle(&mut self, owner: PlayerId) {
+        if let Some(net_id) = self.owner_vehicle.remove(&owner)
+            && self.vehicles.get(&net_id).is_some_and(|v| v.owner == owner)
+        {
+            self.vehicles.remove(&net_id);
+        }
     }
 
     fn release_owner_vehicle(&mut self, owner: PlayerId) {

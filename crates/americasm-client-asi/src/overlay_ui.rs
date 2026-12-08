@@ -152,6 +152,25 @@ impl HitRect {
     }
 }
 
+/// Live-verified non-protagonist human RP citizen ped presets (zero Jason/Lucia/inmate/animals).
+pub const RP_PED_PRESETS: &[(&str, u64)] = &[
+    ("Leonida Citizen 01", 0x4e15_8a88_df16_bff4),
+    ("Leonida Citizen 02", 0x905a_7874_6780_8668),
+    ("Leonida Citizen 03", 0x16f6_88dd_327a_b1af),
+    ("Leonida Citizen 04", 0x4059_bdcf_e769_db69),
+    ("Leonida Citizen 05", 0x1474_05eb_1bd0_1145),
+    ("Leonida Citizen 06", 0x939e_9a80_fe07_01d5),
+    ("Leonida Citizen 07", 0xd80e_285d_1861_b2da),
+    ("Leonida Citizen 08", 0x3586_da97_eccb_1157),
+    ("Leonida Citizen 09", 0x78b2_6fde_4636_0cd8),
+    ("Leonida Citizen 10", 0x83f6_7ab7_9345_8094),
+    ("Leonida Citizen 11", 0x96c4_6ff5_b2df_4d34),
+    ("Leonida Citizen 12", 0xfd6f_2540_6770_0879),
+];
+
+/// Default clean RP citizen model used when replacing SP protagonist on join.
+pub const DEFAULT_RP_PED_MODEL: u64 = RP_PED_PRESETS[0].1;
+
 /// Semantic action triggered when a [`HitRect`] is clicked.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum HitAction {
@@ -164,6 +183,9 @@ pub enum HitAction {
     SelectServerRow(usize),
     ToggleFavoriteRow(usize),
     ClickCancelLoading,
+    CreatorPrevModel,
+    CreatorNextModel,
+    CreatorSubmit,
 }
 
 /// High-level action emitted by UI interactions for [`crate::runtime`] to execute.
@@ -179,6 +201,11 @@ pub enum OverlayCommand {
     SendChat(String),
     RefreshDirectory,
     SetPtt(bool),
+    PreviewCharacterModel(u64),
+    CreateCharacter {
+        name: String,
+        ped_model: u64,
+    },
 }
 
 /// Live in-world HUD & console status snapshot supplied by [`crate::runtime`] on each frame.
@@ -463,6 +490,12 @@ pub struct StandaloneOverlayUi {
     pub console_scroll: usize,
     pub cached_status_summary: String,
     pub scoreboard_open: bool,
+    pub creator_open: bool,
+    pub creator_name: String,
+    pub creator_preset_idx: usize,
+    pub creator_error: Option<String>,
+    pub toasts: Vec<(String, Instant)>,
+    pub help_text: Option<(String, Instant)>,
     pub status_banner: Option<String>,
     pub cursor_x: i32,
     pub cursor_y: i32,
@@ -506,6 +539,12 @@ impl StandaloneOverlayUi {
             cached_status_summary: "STATUS: DISCONNECTED | PING: 0 MS | ID: 0 | VOICE: OFF"
                 .to_owned(),
             scoreboard_open: false,
+            creator_open: false,
+            creator_name: String::new(),
+            creator_preset_idx: 0,
+            creator_error: None,
+            toasts: Vec::new(),
+            help_text: None,
             status_banner: None,
             cursor_x: -1,
             cursor_y: -1,
@@ -524,6 +563,45 @@ impl StandaloneOverlayUi {
             OverlayScreen::StartupBrowser | OverlayScreen::Loading
         ) || self.chat_open
             || self.console_open
+            || self.creator_open
+    }
+
+    pub fn open_character_creator(&mut self, default_name: &str) {
+        self.creator_open = true;
+        self.creator_error = None;
+        if self.creator_name.trim().is_empty() {
+            let trimmed = default_name.trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("Player") {
+                self.creator_name = trimmed.chars().take(28).collect();
+            }
+        }
+    }
+
+    pub fn close_character_creator(&mut self) {
+        self.creator_open = false;
+        self.creator_error = None;
+    }
+
+    pub fn set_creator_error(&mut self, msg: String) {
+        self.creator_error = Some(msg);
+    }
+
+    pub fn push_toast(&mut self, text: String) {
+        if text.trim().is_empty() {
+            return;
+        }
+        if self.toasts.len() >= 5 {
+            self.toasts.remove(0);
+        }
+        self.toasts.push((text, Instant::now()));
+    }
+
+    pub fn set_help_text(&mut self, text: String) {
+        if text.trim().is_empty() {
+            self.help_text = None;
+        } else {
+            self.help_text = Some((text, Instant::now()));
+        }
     }
 
     /// Toggles the drop-down `F8` client console overlay.
@@ -913,7 +991,35 @@ impl StandaloneOverlayUi {
                 None
             }
             HitAction::ClickConnectButton => self.submit_connect(),
+            HitAction::CreatorPrevModel => {
+                self.creator_preset_idx = if self.creator_preset_idx == 0 {
+                    RP_PED_PRESETS.len() - 1
+                } else {
+                    self.creator_preset_idx - 1
+                };
+                Some(OverlayCommand::PreviewCharacterModel(
+                    RP_PED_PRESETS[self.creator_preset_idx].1,
+                ))
+            }
+            HitAction::CreatorNextModel => {
+                self.creator_preset_idx = (self.creator_preset_idx + 1) % RP_PED_PRESETS.len();
+                Some(OverlayCommand::PreviewCharacterModel(
+                    RP_PED_PRESETS[self.creator_preset_idx].1,
+                ))
+            }
+            HitAction::CreatorSubmit => self.submit_character_creator(),
         }
+    }
+
+    fn submit_character_creator(&mut self) -> Option<OverlayCommand> {
+        let name = self.creator_name.trim().to_owned();
+        if name.len() < 2 {
+            self.creator_error = Some("Enter a character name (at least 2 characters).".to_owned());
+            return None;
+        }
+        self.creator_error = None;
+        let ped_model = RP_PED_PRESETS[self.creator_preset_idx % RP_PED_PRESETS.len()].1;
+        Some(OverlayCommand::CreateCharacter { name, ped_model })
     }
 
     /// Submits the currently focused Direct Connect endpoint (or selected server row) using
@@ -970,6 +1076,10 @@ impl StandaloneOverlayUi {
             }
             if self.direct_connect.len() < MAX_DIRECT_CONNECT_LEN {
                 self.direct_connect.push(ch);
+            }
+        } else if self.screen == OverlayScreen::InWorld && self.creator_open {
+            if self.creator_name.len() < 28 {
+                self.creator_name.push(ch);
             }
         } else if self.screen == OverlayScreen::InWorld && self.chat_open {
             if self.chat_select_all {
@@ -1056,6 +1166,8 @@ impl StandaloneOverlayUi {
             } else {
                 self.direct_connect.pop();
             }
+        } else if self.screen == OverlayScreen::InWorld && self.creator_open {
+            self.creator_name.pop();
         } else if self.screen == OverlayScreen::InWorld && self.chat_open {
             if self.chat_select_all {
                 self.chat_input.clear();
@@ -1075,6 +1187,9 @@ impl StandaloneOverlayUi {
         }
         if self.screen == OverlayScreen::StartupBrowser {
             return self.submit_connect();
+        }
+        if self.screen == OverlayScreen::InWorld && self.creator_open {
+            return self.submit_character_creator();
         }
         if self.screen == OverlayScreen::InWorld && self.chat_open {
             let msg = self.chat_input.trim().to_owned();
@@ -1715,31 +1830,49 @@ impl StandaloneOverlayUi {
 
         // 1. Top-Right Cash / Bank Money HUD (state-bag driven; hidden if economy off).
         if hud.cash.is_some() || hud.bank.is_some() {
-            let box_w = 220;
+            let box_w = 230;
             let box_h = 62;
             let bx = w - box_w - 20;
             let by = 20;
             canvas.fill_rect(bx, by, box_w, box_h, COL_BG_SURFACE);
             canvas.stroke_rect(bx, by, box_w, box_h, 1, COL_BORDER);
-            let cash_str = format!("Cash  ${}", hud.cash.unwrap_or(0));
-            let bank_str = format!("Bank  ${}", hud.bank.unwrap_or(0));
+            let cash_val = format_dollars(hud.cash.unwrap_or(0));
+            let bank_val = format_dollars(hud.bank.unwrap_or(0));
             canvas.draw_text_styled(
                 bx + 12,
                 by + 10,
-                &cash_str,
+                "CASH",
+                OverlayFont::SegoeUi,
+                14,
+                600,
+                COL_TEXT_MUTED,
+            );
+            canvas.draw_text_styled(
+                bx + 76,
+                by + 9,
+                &cash_val,
                 OverlayFont::SegoeUi,
                 16,
-                600,
+                700,
                 COL_STATUS_ONLINE,
             );
             canvas.draw_text_styled(
                 bx + 12,
+                by + 35,
+                "BANK",
+                OverlayFont::SegoeUi,
+                14,
+                600,
+                COL_TEXT_MUTED,
+            );
+            canvas.draw_text_styled(
+                bx + 76,
                 by + 34,
-                &bank_str,
+                &bank_val,
                 OverlayFont::SegoeUi,
                 16,
-                600,
-                COL_ACCENT_BLUE,
+                700,
+                COL_TEXT_PRIMARY,
             );
         }
 
@@ -1871,7 +2004,236 @@ impl StandaloneOverlayUi {
                 );
             }
         }
+        // 5. Client Lua Toasts (`ShowNotification`) stacked above bottom-left voice indicator.
+        let now = Instant::now();
+        self.toasts.retain(|(_, created)| {
+            now.saturating_duration_since(*created) < Duration::from_secs(6)
+        });
+        for (idx, (msg, _)) in self.toasts.iter().rev().take(4).enumerate() {
+            let tw = 420;
+            let th = 30;
+            let tx = 20;
+            let ty = h - 88 - (idx as i32) * (th + 6);
+            canvas.fill_rect(tx, ty, tw, th, COL_BG_SURFACE);
+            canvas.fill_rect(tx, ty, 3, th, COL_ACCENT_BLUE);
+            canvas.stroke_rect(tx, ty, tw, th, 1, COL_BORDER);
+            canvas.draw_text_clipped(
+                tx + 12,
+                ty + 7,
+                tw - 20,
+                msg,
+                OverlayFont::SegoeUi,
+                14,
+                600,
+                COL_TEXT_PRIMARY,
+            );
+        }
+
+        // 6. Client Lua Help Prompt (`ShowHelpText`) top-center.
+        if let Some((ref help, created)) = self.help_text {
+            if now.saturating_duration_since(created) < Duration::from_millis(2600) {
+                let hw = 460;
+                let hh = 32;
+                let hx = (w - hw) / 2;
+                let hy = 20;
+                canvas.fill_rect(hx, hy, hw, hh, COL_BG_SURFACE);
+                canvas.stroke_rect(hx, hy, hw, hh, 1, COL_ACCENT_BLUE);
+                canvas.draw_text_clipped(
+                    hx + 14,
+                    hy + 8,
+                    hw - 28,
+                    help,
+                    OverlayFont::SegoeUi,
+                    14,
+                    600,
+                    COL_TEXT_PRIMARY,
+                );
+            } else {
+                self.help_text = None;
+            }
+        }
+
+        // 7. Standalone Design #2 RP Character Creator Modal (first login on server).
+        if self.creator_open {
+            let mw = 420;
+            let mh = 290;
+            let mx = 36;
+            let my = (h - mh) / 2;
+            canvas.fill_rect(mx, my, mw, mh, COL_BG_APP);
+            canvas.fill_rect(mx, my, mw, 42, COL_BG_SURFACE);
+            canvas.stroke_rect(mx, my, mw, mh, 1, COL_BORDER);
+            canvas.fill_rect(mx, my + 42, mw, 1, COL_BORDER);
+            canvas.draw_text_styled(
+                mx + 16,
+                my + 11,
+                "CREATE CHARACTER",
+                OverlayFont::Outfit,
+                18,
+                700,
+                COL_TEXT_PRIMARY,
+            );
+
+            canvas.draw_text_styled(
+                mx + 16,
+                my + 58,
+                "CHARACTER NAME",
+                OverlayFont::SegoeUi,
+                13,
+                600,
+                COL_TEXT_MUTED,
+            );
+            let name_box = HitRect::new(mx + 16, my + 78, mw - 32, 34);
+            canvas.fill_rect(
+                name_box.x,
+                name_box.y,
+                name_box.w,
+                name_box.h,
+                COL_BG_ROW_ALT,
+            );
+            canvas.stroke_rect(
+                name_box.x,
+                name_box.y,
+                name_box.w,
+                name_box.h,
+                1,
+                COL_ACCENT_BLUE,
+            );
+            let name_disp = format!("{}_", self.creator_name);
+            canvas.draw_text_clipped(
+                name_box.x + 10,
+                name_box.y + 8,
+                name_box.w - 20,
+                &name_disp,
+                OverlayFont::SegoeUi,
+                15,
+                600,
+                COL_TEXT_PRIMARY,
+            );
+
+            canvas.draw_text_styled(
+                mx + 16,
+                my + 128,
+                "APPEARANCE MODEL",
+                OverlayFont::SegoeUi,
+                13,
+                600,
+                COL_TEXT_MUTED,
+            );
+            let prev_btn = HitRect::new(mx + 16, my + 148, 72, 34);
+            let next_btn = HitRect::new(mx + mw - 16 - 72, my + 148, 72, 34);
+            let mid_x = prev_btn.x + prev_btn.w + 8;
+            let mid_w = next_btn.x - mid_x - 8;
+            let prev_col = if prev_btn.contains(self.cursor_x, self.cursor_y) {
+                COL_BG_HOVER
+            } else {
+                COL_BG_SURFACE
+            };
+            let next_col = if next_btn.contains(self.cursor_x, self.cursor_y) {
+                COL_BG_HOVER
+            } else {
+                COL_BG_SURFACE
+            };
+            canvas.fill_rect(prev_btn.x, prev_btn.y, prev_btn.w, prev_btn.h, prev_col);
+            canvas.stroke_rect(
+                prev_btn.x, prev_btn.y, prev_btn.w, prev_btn.h, 1, COL_BORDER,
+            );
+            canvas.draw_text_styled(
+                prev_btn.x + 16,
+                prev_btn.y + 9,
+                "< Prev",
+                OverlayFont::SegoeUi,
+                14,
+                600,
+                COL_TEXT_PRIMARY,
+            );
+            canvas.fill_rect(next_btn.x, next_btn.y, next_btn.w, next_btn.h, next_col);
+            canvas.stroke_rect(
+                next_btn.x, next_btn.y, next_btn.w, next_btn.h, 1, COL_BORDER,
+            );
+            canvas.draw_text_styled(
+                next_btn.x + 16,
+                next_btn.y + 9,
+                "Next >",
+                OverlayFont::SegoeUi,
+                14,
+                600,
+                COL_TEXT_PRIMARY,
+            );
+
+            canvas.fill_rect(mid_x, my + 148, mid_w, 34, COL_BG_ROW_ALT);
+            canvas.stroke_rect(mid_x, my + 148, mid_w, 34, 1, COL_BORDER);
+            let preset_label = RP_PED_PRESETS[self.creator_preset_idx % RP_PED_PRESETS.len()].0;
+            canvas.draw_text_clipped(
+                mid_x + 10,
+                my + 156,
+                mid_w - 20,
+                preset_label,
+                OverlayFont::SegoeUi,
+                14,
+                600,
+                COL_TEXT_PRIMARY,
+            );
+            self.hit_rects.push((prev_btn, HitAction::CreatorPrevModel));
+            self.hit_rects.push((next_btn, HitAction::CreatorNextModel));
+
+            if let Some(ref err) = self.creator_error {
+                canvas.draw_text_clipped(
+                    mx + 16,
+                    my + 194,
+                    mw - 32,
+                    err,
+                    OverlayFont::SegoeUi,
+                    13,
+                    600,
+                    COL_STATUS_WARN,
+                );
+            }
+
+            let submit_btn = HitRect::new(mx + 16, my + mh - 52, mw - 32, 36);
+            let submit_col = if submit_btn.contains(self.cursor_x, self.cursor_y) {
+                COL_ACCENT_GREEN_HOVER
+            } else {
+                COL_ACCENT_GREEN
+            };
+            canvas.fill_rect(
+                submit_btn.x,
+                submit_btn.y,
+                submit_btn.w,
+                submit_btn.h,
+                submit_col,
+            );
+            let lbl = "CREATE & ENTER WORLD";
+            let (lw, lh) = OverlayCanvas::measure_text(lbl, OverlayFont::Outfit, 15, 700);
+            canvas.draw_text_styled(
+                submit_btn.x + (submit_btn.w - lw) / 2,
+                submit_btn.y + (submit_btn.h - lh) / 2,
+                lbl,
+                OverlayFont::Outfit,
+                15,
+                700,
+                COL_TEXT_PRIMARY,
+            );
+            self.hit_rects.push((submit_btn, HitAction::CreatorSubmit));
+        }
     }
+}
+
+fn format_dollars(amount: i64) -> String {
+    let neg = amount < 0;
+    let digits = amount.unsigned_abs().to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3 + 2);
+    if neg {
+        out.push('-');
+    }
+    out.push('$');
+    let len = digits.len();
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (len - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 /// Win32 GDI DIB anti-aliased TrueType glyph rasterizer with embedded `Outfit.ttf`

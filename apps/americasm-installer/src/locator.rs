@@ -325,13 +325,85 @@ pub fn pick_folder_dialog(_initial_dir: Option<&Path>) -> Option<PathBuf> {
     None
 }
 
-/// Writes a clean one-click launcher `<target>/Play-AmericasM.cmd` that checks for signed updates
-/// (when `AmericasM-Setup.exe` is present) and launches the host runtime with `CTA_MP=1` /
-/// `LARP_MP=1` without ever modifying singleplayer `<target>/data/`.
+/// Generated isolated MP PowerShell launcher written into `<target>/bin/launch-americasm.ps1`
+/// so upstream host forks never fall back to singleplayer `bin/launch.ps1` (`LARP_DATA_DIR = data`).
+pub const LAUNCHER_PS1_FILENAME: &str = "launch-americasm.ps1";
+
+/// Writes a clean one-click launcher `<target>/Play-AmericasM.cmd` (and isolated
+/// `<target>/bin/launch-americasm.ps1` when `bin/` exists) that checks for signed updates
+/// (when `AmericasM-Setup.exe` is present) and launches the host runtime with `AMERICASM_MP=1` /
+/// `CTA_MP=1` and **`LARP_DATA_DIR = <target>\data-mp`** without ever modifying or loading
+/// singleplayer `<target>/data/`.
 pub fn write_launcher_script(target_dir: &Path) -> Result<PathBuf, InstallerError> {
     validate_target_dir(target_dir)?;
     let launcher_path = target_dir.join(LAUNCHER_CMD_FILENAME);
     ensure_outside_sp_data(target_dir, &launcher_path)?;
+
+    let bin_dir = target_dir.join("bin");
+    if bin_dir.is_dir() {
+        let ps1_path = bin_dir.join(LAUNCHER_PS1_FILENAME);
+        ensure_outside_sp_data(target_dir, &ps1_path)?;
+        let ps1 = concat!(
+            "# AmericasM Isolated Multiplayer Launcher (leaves singleplayer data\\ 100% untouched).\r\n",
+            "param([switch]$Intro, [switch]$SeriesS)\r\n",
+            "$ErrorActionPreference = 'Stop'\r\n",
+            "$bin = $PSScriptRoot\r\n",
+            "$here = Split-Path -Parent $bin\r\n",
+            "\r\n",
+            "$gameFile = Join-Path $here 'game-dir.txt'\r\n",
+            "if (-not (Test-Path $gameFile)) { throw 'no game-dir.txt: run configure.cmd first' }\r\n",
+            "$gameDir = (Get-Content $gameFile -TotalCount 1).Trim()\r\n",
+            "$title = Join-Path $gameDir 'game_scarlett_master.exe'\r\n",
+            "if (-not (Test-Path $title)) { throw \"no game at ${title}: run configure.cmd again\" }\r\n",
+            "\r\n",
+            "$ini = Join-Path $here 'options.ini'\r\n",
+            "$opt = @{ frame_rate = '60'; stream_budget = 'default' }\r\n",
+            "if (Test-Path $ini) {\r\n",
+            "    foreach ($line in Get-Content $ini) {\r\n",
+            "        $t = ($line -replace '[;#].*$', '').Trim()\r\n",
+            "        if (-not $t) { continue }\r\n",
+            "        $k, $v = $t -split '=', 2 | ForEach-Object { $_.Trim().ToLowerInvariant() }\r\n",
+            "        if ($null -ne $v -and $opt.ContainsKey($k)) { $opt[$k] = $v }\r\n",
+            "    }\r\n",
+            "}\r\n",
+            "if ($opt['frame_rate'] -notin '30', '40', '60') { $opt['frame_rate'] = '60' }\r\n",
+            "if ($opt['stream_budget'] -notmatch '^(default|[1-9][0-9]{0,6})$') { $opt['stream_budget'] = 'default' }\r\n",
+            "\r\n",
+            "Get-ChildItem env:LARP_* -ErrorAction SilentlyContinue | ForEach-Object { Remove-Item \"env:$($_.Name)\" }\r\n",
+            "$env:LARP_CACHE_DIR = Join-Path $here 'cache'\r\n",
+            "$env:LARP_DATA_DIR = Join-Path $here 'data-mp'\r\n",
+            "$env:AMERICASM_DATA_DIR = $env:LARP_DATA_DIR\r\n",
+            "$env:LARP_FRAME_RATE = $opt['frame_rate']\r\n",
+            "$env:LARP_DLSS_PATH = Join-Path $bin 'dlss'\r\n",
+            "$env:LARP_FSR_PATH = Join-Path $bin 'fsr'\r\n",
+            "$env:LARP_DS_TRIGGERS = '1'\r\n",
+            "$env:LARP_PROMPTS = 'auto'\r\n",
+            "$env:AMERICASM_MP = '1'\r\n",
+            "$env:CTA_MP = '1'\r\n",
+            "$env:LARP_MP = '1'\r\n",
+            "\r\n",
+            "$logs = Join-Path $here 'logs'\r\n",
+            "New-Item -ItemType Directory -Force $env:LARP_CACHE_DIR, $env:LARP_DATA_DIR, $logs | Out-Null\r\n",
+            "$log = Join-Path $logs 'americasm-play.log'\r\n",
+            "Set-Location $here\r\n",
+            "$args_ = @('run', \"`\"$title`\"\", '--execute')\r\n",
+            "if ($SeriesS) { $args_ += @('--console', 'series-s') }\r\n",
+            "if ($opt['stream_budget'] -ne 'default') { $args_ += @('--stream-budget', $opt['stream_budget']) }\r\n",
+            "$args_ += '--'\r\n",
+            "if (-not $Intro) { $args_ += '-skipToIIS' }\r\n",
+            "Write-Host \"[AmericasM] Isolated MP data: $($env:LARP_DATA_DIR) (SP data\\ untouched)\"\r\n",
+            "$p = Start-Process -FilePath (Join-Path $bin 'larp.exe') -ArgumentList $args_ -NoNewWindow -PassThru `\r\n",
+            "    -RedirectStandardOutput $log -RedirectStandardError \"$log.err\"\r\n",
+            "$null = $p.Handle\r\n",
+            "$p.WaitForExit()\r\n",
+            "if (Test-Path \"$log.err\") {\r\n",
+            "    Get-Content \"$log.err\" | Add-Content $log\r\n",
+            "    Remove-Item -LiteralPath \"$log.err\" -ErrorAction SilentlyContinue\r\n",
+            "}\r\n",
+            "exit $p.ExitCode\r\n",
+        );
+        atomic_write(&ps1_path, ps1.as_bytes())?;
+    }
 
     let script = "@echo off\r\n\
 setlocal\r\n\
@@ -341,6 +413,8 @@ cd /d \"%TARGET_DIR%\"\r\n\
 set CTA_MP=1\r\n\
 set AMERICASM_MP=1\r\n\
 set LARP_MP=1\r\n\
+set \"LARP_DATA_DIR=%TARGET_DIR%\\data-mp\"\r\n\
+set \"AMERICASM_DATA_DIR=%TARGET_DIR%\\data-mp\"\r\n\
 if exist \"%TARGET_DIR%\\AmericasM-Setup.exe\" (\r\n\
   echo [AmericasM] Checking for signed updates...\r\n\
   \"%TARGET_DIR%\\AmericasM-Setup.exe\" --update --target \"%TARGET_DIR%\"\r\n\
@@ -350,13 +424,9 @@ if exist \"%TARGET_DIR%\\bin\\launch-mp.ps1\" (\r\n\
   if errorlevel 1 pause\r\n\
   exit /b %errorlevel%\r\n\
 )\r\n\
-if exist \"%TARGET_DIR%\\bin\\launch.ps1\" (\r\n\
-  powershell -NoProfile -ExecutionPolicy Bypass -File \"%TARGET_DIR%\\bin\\launch.ps1\" %*\r\n\
+if exist \"%TARGET_DIR%\\bin\\launch-americasm.ps1\" (\r\n\
+  powershell -NoProfile -ExecutionPolicy Bypass -File \"%TARGET_DIR%\\bin\\launch-americasm.ps1\" %*\r\n\
   if errorlevel 1 pause\r\n\
-  exit /b %errorlevel%\r\n\
-)\r\n\
-if exist \"%TARGET_DIR%\\series-x.cmd\" (\r\n\
-  call \"%TARGET_DIR%\\series-x.cmd\" %*\r\n\
   exit /b %errorlevel%\r\n\
 )\r\n\
 if exist \"%TARGET_DIR%\\bin\\larp.exe\" (\r\n\
