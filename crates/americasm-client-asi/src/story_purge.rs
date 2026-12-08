@@ -37,16 +37,23 @@ const UI_FEED_ENABLED_MASK_OFF: usize = 0x1454;
 const FWUI_OBJ_VISIBLE_OFF: usize = 0x154;
 const FWUI_OBJ_PARENT_OFF: usize = 0x70;
 const MAX_CAPTURED_CURRENCY_OBJS: usize = 32;
+const ACCOUNT_CONFIRMED_STATE_HASH: u32 = 0x3cca_f19b;
+const ACCOUNT_PICKER_BUSY_STATE_HASH: u32 = 0x4bcd_2941;
 
 static PURGE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static ANIM_SCENE_PURGE_ARMED: AtomicBool = AtomicBool::new(false);
 static DISABLE_CRIM_PROFILE: AtomicBool = AtomicBool::new(false);
 static DISABLE_STORY_HUD: AtomicBool = AtomicBool::new(false);
+static ACCOUNT_PICKER_CONFIRMED: AtomicBool = AtomicBool::new(false);
 
 static TITLE_BASE: AtomicUsize = AtomicUsize::new(0);
 static FWUI_SET_VISIBLE_RVA: AtomicUsize = AtomicUsize::new(0);
 static CURRENCY_CONV_VT1_RVA: AtomicUsize = AtomicUsize::new(0);
 static CURRENCY_CONV_VT2_RVA: AtomicUsize = AtomicUsize::new(0);
 static PLAYER_SWITCH_DISABLED_RVA: AtomicUsize = AtomicUsize::new(0);
+static GET_ACTIVE_USER_RVA: AtomicUsize = AtomicUsize::new(0);
+static USER_MGR_RVA: AtomicUsize = AtomicUsize::new(0);
+static GET_DEFAULT_PAD_RVA: AtomicUsize = AtomicUsize::new(0);
 
 static CAPTURED_CURRENCY_DIRTY: AtomicBool = AtomicBool::new(false);
 static CURRENCY_WIDGETS_HIDDEN: AtomicU64 = AtomicU64::new(0);
@@ -62,6 +69,7 @@ pub struct StoryPurgeHooks {
     _ui_feed: Option<CallSiteHook>,
     _anim_scene: Option<CallSiteHook>,
     _set_prop_binding: Option<EntryDetour>,
+    _account_picker: Option<CallSiteHook>,
     installed_count: usize,
 }
 
@@ -91,6 +99,22 @@ impl StoryPurgeHooks {
         );
         PLAYER_SWITCH_DISABLED_RVA
             .store(ext.player_switch_disabled.unwrap_or(0), Ordering::Release);
+        GET_ACTIVE_USER_RVA.store(
+            ext.fn_get_active_signed_in_user.unwrap_or(0),
+            Ordering::Release,
+        );
+        USER_MGR_RVA.store(ext.g_user_mgr.unwrap_or(0), Ordering::Release);
+        GET_DEFAULT_PAD_RVA.store(
+            ext.fn_get_default_pad_index.unwrap_or(0),
+            Ordering::Release,
+        );
+        ACCOUNT_PICKER_CONFIRMED.store(false, Ordering::Release);
+        if let Some(skip_rva) = ext.g_skip_to_iis {
+            let addr = title_base + skip_rva;
+            if is_writable_range(addr, 1) {
+                unsafe { std::ptr::write_unaligned(addr as *mut u8, 1u8) };
+            }
+        }
         sync_switches(false, switches);
 
         let mut count = 0usize;
@@ -141,6 +165,12 @@ impl StoryPurgeHooks {
             None
         };
 
+        let account_picker = ext.account_picker_refresh_site.and_then(|rva| {
+            unsafe { CallSiteHook::install_before(title_base + rva, on_account_picker_before, 0) }
+                .ok()
+                .inspect(|_| count += 1)
+        });
+
         Self {
             _crim_on_action: crim_on_action,
             _crim_add_delta: crim_add_delta,
@@ -150,6 +180,7 @@ impl StoryPurgeHooks {
             _ui_feed: ui_feed,
             _anim_scene: anim_scene,
             _set_prop_binding: set_prop_binding,
+            _account_picker: account_picker,
             installed_count: count,
         }
     }
@@ -169,15 +200,25 @@ impl Drop for StoryPurgeHooks {
 pub fn sync_switches(world_ready: bool, switches: &SpDisableSwitches) {
     DISABLE_CRIM_PROFILE.store(switches.disable_sp_criminal_profile, Ordering::Relaxed);
     DISABLE_STORY_HUD.store(switches.disable_sp_story_hud, Ordering::Relaxed);
+    if !world_ready {
+        ANIM_SCENE_PURGE_ARMED.store(false, Ordering::Release);
+    }
     PURGE_ACTIVE.store(world_ready, Ordering::Release);
     if world_ready && switches.disable_sp_story_hud {
         assert_player_switch_disabled();
     }
 }
 
+/// Arms `CAnimScene::ScriptStart` suppression once the native loading screen & initial spawn
+/// fade-out have completely settled so fresh saves can never deadlock on loading transitions.
+pub fn enable_anim_scene_purge() {
+    ANIM_SCENE_PURGE_ARMED.store(true, Ordering::Release);
+}
+
 /// Deactivates all Story Purge callbacks cleanly (used on detach / disconnect).
 pub fn deactivate() {
     PURGE_ACTIVE.store(false, Ordering::SeqCst);
+    ANIM_SCENE_PURGE_ARMED.store(false, Ordering::SeqCst);
     DISABLE_CRIM_PROFILE.store(false, Ordering::SeqCst);
     DISABLE_STORY_HUD.store(false, Ordering::SeqCst);
     CAPTURED_CURRENCY_DIRTY.store(false, Ordering::SeqCst);
@@ -255,9 +296,95 @@ extern "C" fn on_player_switch_before(_regs: *mut HookRegs, _user: usize) {
     });
 }
 
+/// Auto-confirms the boot `ACCOUNT PICKER / PLAYER` screen on standalone upstream forks so players
+/// proceed directly into the live world without hanging on hidden `PRESS A / ACCOUNT PICKER` UI.
+extern "C" fn on_account_picker_before(regs: *mut HookRegs, _user: usize) {
+    ffi_guard("asi::on_account_picker_before", (), || {
+        if regs.is_null() || ACCOUNT_PICKER_CONFIRMED.load(Ordering::Acquire) {
+            return;
+        }
+        let base = TITLE_BASE.load(Ordering::Acquire);
+        if base < MIN_USER_ADDR {
+            return;
+        }
+        let this_ptr = unsafe { (*regs).rcx } as usize;
+        if !(MIN_USER_ADDR..=MAX_USER_ADDR).contains(&this_ptr)
+            || !is_readable_range(this_ptr, 0x84)
+            || !is_writable_range(this_ptr + 0x18, 4)
+        {
+            return;
+        }
+        let user_handle = unsafe { std::ptr::read_unaligned((this_ptr + 0x78) as *const u64) };
+        if user_handle == 0 {
+            return;
+        }
+        let busy1 = unsafe { std::ptr::read_unaligned((this_ptr + 0x81) as *const u8) };
+        let busy2 = unsafe { std::ptr::read_unaligned((this_ptr + 0x82) as *const u8) };
+        if busy1 != 0 || busy2 != 0 {
+            return;
+        }
+        let cur_state = unsafe { std::ptr::read_unaligned((this_ptr + 0x58) as *const u32) };
+        if cur_state == ACCOUNT_PICKER_BUSY_STATE_HASH {
+            return;
+        }
+        if ACCOUNT_PICKER_CONFIRMED.swap(true, Ordering::AcqRel) {
+            return;
+        }
+
+        let get_active_rva = GET_ACTIVE_USER_RVA.load(Ordering::Acquire);
+        let user_mgr_rva = USER_MGR_RVA.load(Ordering::Acquire);
+        let get_pad_rva = GET_DEFAULT_PAD_RVA.load(Ordering::Acquire);
+        if get_active_rva != 0 && user_mgr_rva != 0 && get_pad_rva != 0 {
+            type GetActiveUserFn = unsafe extern "C" fn() -> u64;
+            type GetDefaultPadFn = unsafe extern "C" fn() -> i32;
+            type FindUserFn = unsafe extern "C" fn(*mut u8, u64, *mut u64, *mut u64) -> u8;
+            type SetActiveUserFn = unsafe extern "C" fn(*mut u8, i32, u64, u8);
+
+            let get_active: GetActiveUserFn =
+                unsafe { std::mem::transmute(base + get_active_rva) };
+            if unsafe { get_active() } == 0 {
+                let user_mgr = base + user_mgr_rva;
+                if is_readable_range(user_mgr, 8) {
+                    let vt = unsafe { std::ptr::read_unaligned(user_mgr as *const usize) };
+                    if (MIN_USER_ADDR..=MAX_USER_ADDR).contains(&vt)
+                        && is_readable_range(vt + 0x30, 16)
+                    {
+                        let find_fn_addr =
+                            unsafe { std::ptr::read_unaligned((vt + 0x30) as *const usize) };
+                        let set_fn_addr =
+                            unsafe { std::ptr::read_unaligned((vt + 0x38) as *const usize) };
+                        if find_fn_addr >= MIN_USER_ADDR && set_fn_addr >= MIN_USER_ADDR {
+                            let find_user: FindUserFn = unsafe { std::mem::transmute(find_fn_addr) };
+                            let set_active: SetActiveUserFn =
+                                unsafe { std::mem::transmute(set_fn_addr) };
+                            let get_pad: GetDefaultPadFn =
+                                unsafe { std::mem::transmute(base + get_pad_rva) };
+                            let mut out_user = 0u64;
+                            let mut tmp = 0u64;
+                            let _ = unsafe {
+                                find_user(user_mgr as *mut u8, user_handle, &mut out_user, &mut tmp)
+                            };
+                            let pad_idx = unsafe { get_pad() };
+                            let target_user = if out_user != 0 { out_user } else { user_handle };
+                            unsafe { set_active(user_mgr as *mut u8, pad_idx, target_user, 1) };
+                        }
+                    }
+                }
+            }
+        }
+        // Equivalent to `FN_UI_TRANSITION_TO_STATE(this, ACCOUNT_CONFIRMED_STATE_HASH)` (`mov [rcx+0x18], edx; ret`).
+        unsafe { std::ptr::write_unaligned((this_ptr + 0x18) as *mut u32, ACCOUNT_CONFIRMED_STATE_HASH) };
+        crate::diag_log::log(
+            "account_picker_confirmed",
+            &format!("user_handle=0x{user_handle:x}"),
+        );
+    });
+}
+
 extern "C" fn on_anim_scene_before(regs: *mut HookRegs, _user: usize) {
     ffi_guard("asi::on_anim_scene_before", (), || {
         if !PURGE_ACTIVE.load(Ordering::Relaxed)
+            || !ANIM_SCENE_PURGE_ARMED.load(Ordering::Relaxed)
             || !DISABLE_STORY_HUD.load(Ordering::Relaxed)
             || regs.is_null()
         {

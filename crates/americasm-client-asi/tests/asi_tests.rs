@@ -156,7 +156,11 @@ fn resolved_host_core_all_13_from_symbol_map() {
 
 #[test]
 fn mock_blip_pool_sweeper_uses_u32_alloc_mask_untag_and_preserves_local_player() {
-    assert_eq!(STORY_DENY_HASHES.len(), 7);
+    assert_eq!(STORY_DENY_HASHES.len(), 10);
+    assert!(
+        !STORY_DENY_HASHES.contains(&0xb5dd_d565),
+        "0xb5ddd565 must stay allowed so Prologue/fresh saves never deadlock the native loading screen"
+    );
     assert_eq!(untag_ptr(0x0000_1234_5678_9ab5), 0x0000_1234_5678_9ab0);
 
     #[repr(C, align(16))]

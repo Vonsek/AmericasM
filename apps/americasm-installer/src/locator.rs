@@ -325,6 +325,108 @@ pub fn pick_folder_dialog(_initial_dir: Option<&Path>) -> Option<PathBuf> {
     None
 }
 
+/// Isolated multiplayer freeroam save container under `<target>/data-mp/7952987A/saves/`.
+const MP_FREEROAM_SAVES_REL: &str = "7952987A/saves";
+const MP_FREEROAM_CONTAINER_REL: &str =
+    "7952987A/saves/0009000000000001/00000000-0000-0000-0000-00007952987a";
+const MP_FREEROAM_SEED_MARKER: &str = ".americasm-freeroam-seed-v1";
+
+const EMBEDDED_FREEROAM_SAVE: &[(&str, &[u8])] = &[
+    (
+        "Player~333dc56ddffd8ea0/v91/0",
+        include_bytes!("../../../assets/freeroam-save/Player~333dc56ddffd8ea0/v91/0"),
+    ),
+    (
+        "Player~333dc56ddffd8ea0/v91/1",
+        include_bytes!("../../../assets/freeroam-save/Player~333dc56ddffd8ea0/v91/1"),
+    ),
+    (
+        "Player~333dc56ddffd8ea0/v91/manifest",
+        include_bytes!("../../../assets/freeroam-save/Player~333dc56ddffd8ea0/v91/manifest"),
+    ),
+    (
+        "SARC0015~f3ad35e1a05a7da0/v447/0",
+        include_bytes!("../../../assets/freeroam-save/SARC0015~f3ad35e1a05a7da0/v447/0"),
+    ),
+    (
+        "SARC0015~f3ad35e1a05a7da0/v447/1",
+        include_bytes!("../../../assets/freeroam-save/SARC0015~f3ad35e1a05a7da0/v447/1"),
+    ),
+    (
+        "SARC0015~f3ad35e1a05a7da0/v447/manifest",
+        include_bytes!("../../../assets/freeroam-save/SARC0015~f3ad35e1a05a7da0/v447/manifest"),
+    ),
+    (
+        "SettingsProfileSettings~0b4e25fca06268d0/v12/0",
+        include_bytes!(
+            "../../../assets/freeroam-save/SettingsProfileSettings~0b4e25fca06268d0/v12/0"
+        ),
+    ),
+    (
+        "SettingsProfileSettings~0b4e25fca06268d0/v12/1",
+        include_bytes!(
+            "../../../assets/freeroam-save/SettingsProfileSettings~0b4e25fca06268d0/v12/1"
+        ),
+    ),
+    (
+        "SettingsProfileSettings~0b4e25fca06268d0/v12/manifest",
+        include_bytes!(
+            "../../../assets/freeroam-save/SettingsProfileSettings~0b4e25fca06268d0/v12/manifest"
+        ),
+    ),
+];
+
+/// Seeds the verified open-world freeroam bootstrap save into `<target>/data-mp/7952987A/saves/`
+/// once (guarded by `.americasm-freeroam-seed-v1`) so every player skips Prologue automatically
+/// without ever reading or modifying Singleplayer `<target>/data/`.
+pub fn seed_mp_freeroam_save(target_dir: &Path) -> Result<bool, InstallerError> {
+    validate_target_dir(target_dir)?;
+    let data_mp_dir = target_dir.join(DATA_MP_SUBDIR);
+    let saves_dir = data_mp_dir.join(MP_FREEROAM_SAVES_REL);
+    let marker_path = saves_dir.join(MP_FREEROAM_SEED_MARKER);
+    ensure_outside_sp_data(target_dir, &saves_dir)?;
+    ensure_outside_sp_data(target_dir, &marker_path)?;
+    if marker_path.is_file() {
+        return Ok(false);
+    }
+
+    let container_dir = data_mp_dir.join(MP_FREEROAM_CONTAINER_REL);
+    ensure_outside_sp_data(target_dir, &container_dir)?;
+    if container_dir.is_dir() {
+        for entry in fs::read_dir(&container_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            ensure_outside_sp_data(target_dir, &path)?;
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.starts_with("SARC")
+                || name.starts_with("Player~")
+                || name.starts_with("SettingsProfileSettings~")
+            {
+                if path.is_dir() {
+                    let _ = fs::remove_dir_all(&path);
+                } else {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
+    }
+
+    for (rel, bytes) in EMBEDDED_FREEROAM_SAVE {
+        let dest = container_dir.join(rel);
+        ensure_outside_sp_data(target_dir, &dest)?;
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        atomic_write(&dest, bytes)?;
+    }
+
+    fs::create_dir_all(&saves_dir)?;
+    atomic_write(&marker_path, b"freeroam-seed=v1\n")?;
+    Ok(true)
+}
+
 /// Generated isolated MP PowerShell launcher written into `<target>/bin/launch-americasm.ps1`
 /// so upstream host forks never fall back to singleplayer `bin/launch.ps1` (`LARP_DATA_DIR = data`).
 pub const LAUNCHER_PS1_FILENAME: &str = "launch-americasm.ps1";
@@ -384,13 +486,6 @@ pub fn write_launcher_script(target_dir: &Path) -> Result<PathBuf, InstallerErro
             "\r\n",
             "$logs = Join-Path $here 'logs'\r\n",
             "New-Item -ItemType Directory -Force $env:LARP_CACHE_DIR, $env:LARP_DATA_DIR, $logs | Out-Null\r\n",
-            "# One-time read-only seed copy of existing freeroam saves into isolated data-mp\\ (never writes to data\\).\r\n",
-            "$spSaveSrc = Join-Path $here 'data\\7952987A\\saves'\r\n",
-            "$mpSaveDst = Join-Path $env:LARP_DATA_DIR '7952987A\\saves'\r\n",
-            "if ((-not (Test-Path $mpSaveDst)) -and (Test-Path $spSaveSrc)) {\r\n",
-            "    New-Item -ItemType Directory -Force (Split-Path -Parent $mpSaveDst) | Out-Null\r\n",
-            "    Copy-Item -Path $spSaveSrc -Destination $mpSaveDst -Recurse -Force -ErrorAction SilentlyContinue\r\n",
-            "}\r\n",
             "$spSettings = Join-Path $here 'data\\7952987A\\settings.ini'\r\n",
             "$mpSettings = Join-Path $env:LARP_DATA_DIR '7952987A\\settings.ini'\r\n",
             "if ((-not (Test-Path $mpSettings)) -and (Test-Path $spSettings)) {\r\n",

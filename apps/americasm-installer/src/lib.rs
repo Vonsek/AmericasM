@@ -251,6 +251,7 @@ pub fn install_verified(req: &InstallRequest) -> Result<InstallReceipt, Installe
     );
     atomic_write(&receipt_path, receipt_json.as_bytes())?;
     updater::write_installed_version(&req.target_dir, &sig.version)?;
+    let _ = locator::seed_mp_freeroam_save(&req.target_dir)?;
     let _ = locator::write_launcher_script(&req.target_dir)?;
 
     Ok(InstallReceipt {
