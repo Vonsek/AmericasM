@@ -13,6 +13,7 @@ pub mod economy;
 pub mod entity_authority;
 pub mod interest;
 pub mod lag_comp;
+pub mod log_buffer;
 pub mod rcon;
 pub mod resource_mgr;
 pub mod security;
@@ -23,7 +24,8 @@ pub mod world_state;
 
 pub use admin::{AdminAuditEntry, AdminAuditLog};
 pub use admin_http::{
-    AdminApiRequest, AdminHttpServer, DEFAULT_ADMIN_API_BIND, MAX_PENDING_ADMIN_CONNS,
+    AdminApiRequest, AdminHttpServer, BUILTIN_PANEL_CSS, BUILTIN_PANEL_HTML, BUILTIN_PANEL_JS,
+    BUILTIN_SETUP_HTML, DEFAULT_ADMIN_API_BIND, MAX_PENDING_ADMIN_CONNS, SetupWizardPatch,
     SwitchesPatch, VALID_WORLD_WEATHERS, WhitelistPatch, WorldPolicyPatch, admin_http_request,
     verify_token_hash_ct,
 };
@@ -33,21 +35,26 @@ pub use asset_http::{
 pub use bans::{BanEntry, BanList};
 pub use character_store::{CHARACTER_BAG_KEY, CharacterRecord, CharacterStore, default_shop_zones};
 pub use config::{
-    DEFAULT_CLIENT_TIMEOUT_MS, DEFAULT_MAX_EGRESS_BYTES_PER_SEC, DEFAULT_TICK_RATE_HZ,
-    MAX_ALLOWED_CLIENT_BUILDS, ServerConfig, resolve_client_build_hash,
+    DEFAULT_ADMIN_TOKEN_FILE, DEFAULT_CLIENT_TIMEOUT_MS, DEFAULT_MAX_EGRESS_BYTES_PER_SEC,
+    DEFAULT_TICK_RATE_HZ, DEFAULT_WEB_PANEL_BIND, MAX_ALLOWED_CLIENT_BUILDS,
+    OneSyncPopulationMode, ServerConfig, ServerVisibility, SetupWizardConfig, WorldPreset,
+    ensure_admin_token_file, format_startup_summary_card, generate_admin_token, render_server_toml,
+    resolve_client_build_hash,
 };
 pub use db::{
-    CURRENT_SCHEMA_VERSION, DB_QUEUE_CAPACITY, LUA_DB_TIMEOUT, LoadedDbSnapshot,
-    PersistedWorldProp, PersistedWorldVehicle, ServerDb, ServerDbHandle,
+    CURRENT_SCHEMA_VERSION, DB_QUEUE_CAPACITY, DEFAULT_DB_FILENAME, LEGACY_DB_FILENAME,
+    LUA_DB_TIMEOUT, LoadedDbSnapshot, PersistedWorldProp, PersistedWorldVehicle, ServerDb,
+    ServerDbHandle, resolve_default_db_path,
 };
 pub use economy::{
     DEFAULT_MAX_INVENTORY_WEIGHT, DEFAULT_STARTING_BANK, DEFAULT_STARTING_CASH, ECONOMY_BAG_KEY,
     EconomyError, EconomyStore, InventoryItem, MAX_BALANCE, MAX_ITEM_STACK, PlayerAccount,
 };
 pub use entity_authority::{
-    DRIVER_SEAT_IDX, EntityAuthority, MAX_AUTHORITATIVE_VEHICLES, MAX_VEHICLE_SEAT_IDX,
-    MAX_VEHICLES_PER_PLAYER, MAX_WORLD_PROPS, MAX_WORLD_PROPS_PER_ZONE, MIGRATION_HYSTERESIS_M,
-    OWNERSHIP_MIGRATION_DISTANCE_M, VehicleAuthError, WORLD_PROP_META_BAG_KEY, WorldProp,
+    DRIVER_SEAT_IDX, EntityAuthority, MAX_AUTHORITATIVE_VEHICLES, MAX_SERVER_PEDS,
+    MAX_SERVER_PEDS_PER_ZONE, MAX_VEHICLE_SEAT_IDX, MAX_VEHICLES_PER_PLAYER, MAX_WORLD_PROPS,
+    MAX_WORLD_PROPS_PER_ZONE, MIGRATION_HYSTERESIS_M, OWNERSHIP_MIGRATION_DISTANCE_M,
+    SERVER_PED_META_BAG_KEY, ServerPed, VehicleAuthError, WORLD_PROP_META_BAG_KEY, WorldProp,
 };
 pub use interest::{
     CREATOR_ROUTING_BUCKET_BASE, DEFAULT_ROUTING_BUCKET, GridCell, INTEREST_CELL_SIZE_M,
@@ -60,11 +67,16 @@ pub use lag_comp::{
     PED_HEAD_CENTER_Z, PED_HEAD_MIN_Z, PED_HEAD_RADIUS_M, ValidatedShotHit, WeaponProfile,
     max_rewind_window_ms, weapon_profile,
 };
+pub use log_buffer::{
+    LogEntry, LogRingBuffer, LogRingLayer, MAX_LOG_RING_ENTRIES, global_log_buffer,
+};
 pub use rcon::{
     DEFAULT_RCON_BIND, RconClient, RconServer, compute_rcon_frame_mac, compute_rcon_mac,
     derive_rcon_key, derive_rcon_session_key,
 };
-pub use resource_mgr::{EVENT_RESOURCE_HOT_RELOAD, ResourceManager, ScriptFlush};
+pub use resource_mgr::{
+    EVENT_RESOURCE_HOT_RELOAD, EVENT_RESOURCE_STOPPED, ResourceManager, ScriptFlush,
+};
 pub use security::{
     AnticheatViolation, ClientGuard, IpGuard, MAX_FOOT_SPEED_MPS, MAX_VEHICLE_SPEED_MPS,
     MAX_WORLD_XY, MAX_WORLD_Z, MIN_WORLD_Z, RateLimitPolicy, StrikeAction, TokenBucket,

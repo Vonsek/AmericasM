@@ -227,6 +227,16 @@ impl Default for SpawnWorldPropOpts {
     }
 }
 
+/// Optional metadata supplied to server Lua `SpawnServerPed(modelHash, x, y, z, heading, opts)`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SpawnServerPedOpts {
+    pub routing_bucket: u32,
+    pub frozen: bool,
+    pub invincible: bool,
+    pub scenario: String,
+    pub meta_json: String,
+}
+
 /// Normalizes a control name (e.g. `"[E]"`, `"e"`, `"Tab"`, `"Alt"`) to a canonical uppercase key.
 pub fn normalize_control_name(raw: &str) -> String {
     raw.trim()
@@ -326,6 +336,17 @@ pub enum ServerWorldOp {
         opts: SpawnWorldPropOpts,
     },
     DeleteWorldProp {
+        net_id: NetEntityId,
+    },
+    SpawnServerPed {
+        resource: String,
+        net_id: NetEntityId,
+        model_hash: u64,
+        pos: [f32; 3],
+        heading: f32,
+        opts: SpawnServerPedOpts,
+    },
+    DeleteServerPed {
         net_id: NetEntityId,
     },
 }
@@ -1879,6 +1900,79 @@ impl ScriptHostApi for InMemoryHostApi {
         Ok(true)
     }
 
+    fn spawn_server_ped(
+        &self,
+        resource: &str,
+        model_hash: u64,
+        pos: [f32; 3],
+        heading: f32,
+        opts: SpawnServerPedOpts,
+    ) -> Result<NetEntityId, ScriptError> {
+        let next = self.next_entity_id_hint();
+        self.spawn_server_ped_with_id(resource, NetEntityId(next), model_hash, pos, heading, opts)
+    }
+
+    fn spawn_server_ped_with_id(
+        &self,
+        resource: &str,
+        net_id: NetEntityId,
+        model_hash: u64,
+        pos: [f32; 3],
+        heading: f32,
+        mut opts: SpawnServerPedOpts,
+    ) -> Result<NetEntityId, ScriptError> {
+        self.check_capability(resource, ResourceCapability::EntitySpawn)?;
+        if model_hash == 0 || !pos.iter().all(|v| v.is_finite()) || !heading.is_finite() {
+            return Err(ScriptError::InvalidPayload(
+                "SpawnServerPed requires non-zero modelHash and finite coordinates".to_owned(),
+            ));
+        }
+        opts.scenario = truncate_utf8(opts.scenario.trim(), 96).to_owned();
+        opts.meta_json = truncate_utf8(opts.meta_json.trim(), 1024).to_owned();
+        let mut st = self.inner.lock().expect("host lock");
+        let assigned = if net_id.is_valid() {
+            net_id
+        } else {
+            NetEntityId(st.next_entity_id.max(1))
+        };
+        st.next_entity_id = st.next_entity_id.max(assigned.raw().wrapping_add(1).max(1));
+        let _ = st
+            .ownership
+            .remove_matching(resource, |k| matches!(k, OwnedKind::ServerPed(id) if *id == assigned));
+        st.ownership
+            .register(resource, OwnedKind::ServerPed(assigned));
+        if st.world_ops.len() < 512 {
+            st.world_ops.push(ServerWorldOp::SpawnServerPed {
+                resource: resource.to_owned(),
+                net_id: assigned,
+                model_hash,
+                pos,
+                heading,
+                opts,
+            });
+        }
+        Ok(assigned)
+    }
+
+    fn delete_server_ped(
+        &self,
+        resource: &str,
+        net_id: NetEntityId,
+    ) -> Result<bool, ScriptError> {
+        self.check_capability(resource, ResourceCapability::EntitySpawn)?;
+        if !net_id.is_valid() {
+            return Ok(false);
+        }
+        let mut st = self.inner.lock().expect("host lock");
+        let _ = st
+            .ownership
+            .remove_matching(resource, |k| matches!(k, OwnedKind::ServerPed(id) if *id == net_id));
+        if st.world_ops.len() < 512 {
+            st.world_ops.push(ServerWorldOp::DeleteServerPed { net_id });
+        }
+        Ok(true)
+    }
+
     fn shop_zones(&self) -> Vec<ShopZone> {
         self.inner.lock().expect("host lock").shop_zones.clone()
     }
@@ -2300,6 +2394,10 @@ impl ScriptHostApi for InMemoryHostApi {
                 OwnedKind::WorldProp(net_id) if st.world_ops.len() < 512 => {
                     st.world_ops
                         .push(ServerWorldOp::DeleteWorldProp { net_id: *net_id });
+                }
+                OwnedKind::ServerPed(net_id) if st.world_ops.len() < 512 => {
+                    st.world_ops
+                        .push(ServerWorldOp::DeleteServerPed { net_id: *net_id });
                 }
                 _ => {}
             }

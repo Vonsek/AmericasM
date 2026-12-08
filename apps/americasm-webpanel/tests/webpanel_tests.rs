@@ -1212,3 +1212,60 @@ fn sec26_sec32_https_rejection_fail_closed_throttle_framing_guards_and_token_fil
     );
     let _ = std::fs::remove_file(&tmp);
 }
+
+#[test]
+fn v2_4_webpanel_proxies_resmon_and_live_logs_with_flat_industrial_css() {
+    assert!(
+        !americasm_webpanel::STYLE_CSS
+            .to_ascii_lowercase()
+            .contains("gradient("),
+        "americasm-webpanel CSS must have ZERO gradient("
+    );
+    assert!(americasm_webpanel::INDEX_HTML.contains(r#"id="view-resmon""#));
+    assert!(americasm_webpanel::INDEX_HTML.contains(r#"id="live-logs-output""#));
+    assert!(americasm_webpanel::APP_JS.contains("/api/resmon"));
+    assert!(americasm_webpanel::APP_JS.contains("/api/logs?since="));
+
+    let upstream = MockUpstream::start(|method, path, headers, _body| {
+        if !headers.contains("Authorization: Bearer v24-tok") {
+            return (401, r#"{"error":"unauthorized"}"#.to_owned());
+        }
+        match (method, path) {
+            ("GET", "/v1/resmon") => (
+                200,
+                r#"{"tick_rate_hz":25,"server_tick":10,"tick_ema_us":42.5,"tick_p99_us":88,"resources":[{"name":"americasm-chat","avg_us":12.3,"peak_us":40,"memory_kb":64.0,"handles":2,"status":"running"}]}"#
+                    .to_owned(),
+            ),
+            ("GET", "/v1/logs?since=7&limit=25") => (
+                200,
+                r#"{"latest_seq":9,"entries":[{"seq":8,"unix_secs":1700000100,"level":"INFO","target":"resources","message":"restarted americasm-chat"}]}"#
+                    .to_owned(),
+            ),
+            _ => (404, format!(r#"{{"error":"unexpected {method} {path}"}}"#)),
+        }
+    });
+
+    let mut cfg = WebPanelConfig::new(format!("http://{}", upstream.addr), "v24-tok");
+    cfg.bind = "127.0.0.1:0".to_owned();
+    cfg.audit_log_path = None;
+    let panel = PanelHarness::start(cfg);
+    let auth = [("Authorization", "Bearer v24-tok")];
+
+    let (st_rm, _, rm_body) =
+        raw_http_request(panel.addr, "GET", "/api/resmon", &auth, None).unwrap();
+    assert_eq!(st_rm, 200, "rm_body={rm_body}");
+    assert!(rm_body.contains("americasm-chat"));
+    assert!(rm_body.contains(r#""tick_ema_us":42.5"#));
+
+    let (st_lg, _, lg_body) = raw_http_request(
+        panel.addr,
+        "GET",
+        "/api/logs?since=7&limit=25",
+        &auth,
+        None,
+    )
+    .unwrap();
+    assert_eq!(st_lg, 200, "lg_body={lg_body}");
+    assert!(lg_body.contains(r#""latest_seq":9"#));
+    assert!(lg_body.contains("restarted americasm-chat"));
+}

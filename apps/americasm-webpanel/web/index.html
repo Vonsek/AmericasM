@@ -57,6 +57,10 @@
           <span>Resource Manager</span>
           <span id="nav-resources-count" class="nav-pill">0</span>
         </button>
+        <button type="button" class="nav-btn" data-view="resmon">
+          <span>Performance (resmon)</span>
+          <span id="nav-resmon-pill" class="nav-pill">0 us</span>
+        </button>
         <button type="button" class="nav-btn" data-view="bans">
           <span>Bans Manager</span>
           <span id="nav-bans-count" class="nav-pill">0</span>
@@ -466,6 +470,92 @@
             <input id="console-input" type="text" class="input console-input mono" maxlength="512" placeholder="Enter command (e.g. status, players, restart americasm-chat, givecash 1 500, announce Hi)..." required>
             <button type="submit" class="btn btn-primary">Run</button>
           </form>
+        </div>
+
+        <div class="card panel-card">
+          <div class="card-head toolbar">
+            <div>
+              <h3>Live Server Log Stream</h3>
+              <p class="muted">Cursor-tailed bounded ring buffer (<code>GET /v1/logs</code>) — real-time server, resource &amp; Lua logs.</p>
+            </div>
+            <div class="action-group">
+              <select id="logs-level-filter" class="input btn-sm" aria-label="Log level filter">
+                <option value="ALL">All Levels</option>
+                <option value="INFO">INFO</option>
+                <option value="WARN">WARN</option>
+                <option value="ERROR">ERROR</option>
+              </select>
+              <button id="logs-pause-btn" type="button" class="btn btn-sm">Pause Stream</button>
+              <button id="logs-clear-btn" type="button" class="btn btn-sm btn-ghost">Clear View</button>
+            </div>
+          </div>
+          <div id="live-logs-output" class="console-output live-logs-output" role="log" aria-live="polite">
+            <div class="console-line sys">Waiting for live server log stream...</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- View 6b: Performance / Resmon -->
+      <section id="view-resmon" class="view hidden">
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <div class="kpi-label">Server Tick EMA</div>
+            <div id="resmon-tick-ema" class="kpi-value">0.0 us</div>
+            <div id="resmon-tick-hz" class="kpi-sub">25 Hz target</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Server Tick p99</div>
+            <div id="resmon-tick-p99" class="kpi-value">0 us</div>
+            <div id="resmon-tick-seq" class="kpi-sub">Tick #0</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Authoritative Entities</div>
+            <div id="resmon-entities" class="kpi-value">0</div>
+            <div id="resmon-entities-sub" class="kpi-sub">0 veh · 0 props · 0 peds</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Replicated State Bags</div>
+            <div id="resmon-state-bags" class="kpi-value">0</div>
+            <div class="kpi-sub">Active synced keys</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head toolbar">
+            <div>
+              <h3>Real-Time Resource Monitor (resmon)</h3>
+              <p class="muted">Per-resource Lua 5.4 CPU time, RAM usage, owned handle count, and instant hot-reload controls.</p>
+            </div>
+            <div class="action-group">
+              <select id="resmon-sort" class="input btn-sm" aria-label="Sort resources">
+                <option value="avg_us">Sort: Avg CPU (us)</option>
+                <option value="peak_us">Sort: Peak CPU (us)</option>
+                <option value="memory_kb">Sort: Memory (KiB)</option>
+                <option value="handles">Sort: Handles</option>
+                <option value="name">Sort: Name</option>
+              </select>
+              <button id="refresh-resmon-btn" type="button" class="btn">Refresh</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Resource</th>
+                  <th>Avg (us)</th>
+                  <th>Peak (us)</th>
+                  <th>p99 (us)</th>
+                  <th>Memory (KiB)</th>
+                  <th>Handles</th>
+                  <th>Status</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="resmon-tbody">
+                <tr><td colspan="8" class="empty">Loading live resmon telemetry...</td></tr>
+              </tbody>
+            </table>
+          </div>
         </div>
       </section>
 

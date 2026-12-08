@@ -21,6 +21,10 @@ use americasm_scripting::{
 /// Built-in reliable NetEvent name broadcast on resource hot-reload with BLAKE3 delta JSON.
 pub const EVENT_RESOURCE_HOT_RELOAD: &str = "cta:resource_hot_reload";
 
+/// Built-in reliable NetEvent name broadcast when a single resource is stopped live so
+/// connected clients unload ONLY that resource without disconnecting.
+pub const EVENT_RESOURCE_STOPPED: &str = "cta:resource_stopped";
+
 /// Result of flushing script side-effects at a tick or command boundary.
 #[derive(Default)]
 pub struct ScriptFlush {

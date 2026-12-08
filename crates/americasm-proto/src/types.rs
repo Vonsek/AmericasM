@@ -670,7 +670,10 @@ impl ReliableLane {
             ReliableMsg::StateBagDelta(_) | ReliableMsg::StateBagBatch(_) => Self::StateBags,
             ReliableMsg::ResourceManifest(_) => Self::Resources,
             ReliableMsg::NetEvent { name, .. } => {
-                if name == "cta:resource_hot_reload" || name.starts_with("resource:") {
+                if name == "cta:resource_hot_reload"
+                    || name == "cta:resource_stopped"
+                    || name.starts_with("resource:")
+                {
                     Self::Resources
                 } else if name.starts_with("voice:") || name.starts_with("radio:") {
                     Self::VoiceControl

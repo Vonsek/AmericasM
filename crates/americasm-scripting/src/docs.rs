@@ -1454,4 +1454,57 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         returns: "boolean",
         example: "DeleteWorldProp(propId)",
     },
+    ApiDocEntry {
+        name: "SpawnServerPed",
+        category: "World",
+        side: "server",
+        summary: "Spawns a server-authoritative replicated NPC ped (`entity_spawn` capability required on `api_version >= 2`; auto-disposed on resource stop, routing-bucket isolated, and subject to OneSync global/zone caps).",
+        params: &[
+            ApiParamDoc {
+                name: "modelHash",
+                lua_type: "integer|string",
+                description: "Ped model hash or name.",
+            },
+            ApiParamDoc {
+                name: "x",
+                lua_type: "number",
+                description: "World X coordinate.",
+            },
+            ApiParamDoc {
+                name: "y",
+                lua_type: "number",
+                description: "World Y coordinate.",
+            },
+            ApiParamDoc {
+                name: "z",
+                lua_type: "number",
+                description: "World Z coordinate.",
+            },
+            ApiParamDoc {
+                name: "heading",
+                lua_type: "number",
+                description: "Yaw heading in radians.",
+            },
+            ApiParamDoc {
+                name: "opts?",
+                lua_type: "table",
+                description: "Optional `{ routing_bucket, frozen, invincible, scenario, meta_json }`.",
+            },
+        ],
+        returns: "integer",
+        example: "local pedId = SpawnServerPed('s_m_y_cop_01', 100.0, 200.0, 12.0, 1.57, { frozen = true, invincible = true })",
+    },
+    ApiDocEntry {
+        name: "DeleteServerPed",
+        category: "World",
+        side: "server",
+        summary: "Deletes a server-authoritative replicated NPC ped by NetEntityId (`entity_spawn` capability required on `api_version >= 2`).",
+        params: &[ApiParamDoc {
+            name: "netId",
+            lua_type: "integer",
+            description: "Authoritative ServerPed NetEntityId (> 0).",
+        }],
+        returns: "boolean",
+        example: "DeleteServerPed(pedId)",
+    },
 ];

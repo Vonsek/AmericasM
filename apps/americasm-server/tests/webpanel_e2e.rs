@@ -411,3 +411,225 @@ fn webpanel_world_policy_roundtrip_1_to_1_alignment() {
     server.shutdown();
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn v2_4_resmon_live_logs_db_fallback_and_builtin_localhost_webpanel_setup() {
+    use americasm_server::{
+        BUILTIN_PANEL_CSS, DEFAULT_DB_FILENAME, LEGACY_DB_FILENAME, OneSyncPopulationMode,
+        ServerVisibility, SetupWizardConfig, WorldPreset, ensure_admin_token_file,
+        format_startup_summary_card, render_server_toml, resolve_default_db_path,
+    };
+
+    let tmp = std::env::temp_dir().join(format!(
+        "americasm_v24_panel_e2e_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let fresh_dir = tmp.join("fresh");
+    let legacy_dir = tmp.join("legacy");
+    let res_dir = tmp.join("resources");
+    let demo_res = res_dir.join("v24-demo");
+    fs::create_dir_all(&fresh_dir).unwrap();
+    fs::create_dir_all(&legacy_dir).unwrap();
+    fs::create_dir_all(demo_res.join("server")).unwrap();
+
+    // 1. Default DB filename `americasm.db` for fresh servers + automatic fallback to existing `cta_server.db`!
+    assert_eq!(
+        resolve_default_db_path(&fresh_dir),
+        fresh_dir.join(DEFAULT_DB_FILENAME)
+    );
+    fs::write(legacy_dir.join(LEGACY_DB_FILENAME), b"").unwrap();
+    assert_eq!(
+        resolve_default_db_path(&legacy_dir),
+        legacy_dir.join(LEGACY_DB_FILENAME)
+    );
+    // Once `americasm.db` exists alongside `cta_server.db`, `americasm.db` takes precedence.
+    fs::write(legacy_dir.join(DEFAULT_DB_FILENAME), b"").unwrap();
+    assert_eq!(
+        resolve_default_db_path(&legacy_dir),
+        legacy_dir.join(DEFAULT_DB_FILENAME)
+    );
+
+    // 2. Setup wizard TOML renderer, admin_token.txt helper, and startup summary card.
+    let setup = SetupWizardConfig {
+        name: "Harbor City V2.4".to_owned(),
+        preset: WorldPreset::RpStarter,
+        max_players: 48,
+        visibility: ServerVisibility::PublicWhitelisted,
+        bind: "0.0.0.0:30120".to_owned(),
+        onesync_population_mode: OneSyncPopulationMode::Full,
+        web_panel_bind: "127.0.0.1:40120".to_owned(),
+    };
+    let rendered = render_server_toml(&setup);
+    let parsed = ServerConfig::parse_toml(&rendered);
+    assert_eq!(parsed.name, "Harbor City V2.4");
+    assert_eq!(parsed.preset, WorldPreset::RpStarter);
+    assert_eq!(parsed.max_players, 48);
+    assert_eq!(parsed.visibility, ServerVisibility::PublicWhitelisted);
+    assert!(parsed.whitelist_only);
+    assert_eq!(parsed.onesync_population_mode, OneSyncPopulationMode::Full);
+    assert_eq!(parsed.web_panel_bind.as_deref(), Some("127.0.0.1:40120"));
+    assert_eq!(
+        ServerConfig::parse_toml("web_panel_bind = \"\"\n").web_panel_bind,
+        None
+    );
+
+    let tok_file = tmp.join("admin_token.txt");
+    let (tok1, created1) = ensure_admin_token_file(&tok_file).unwrap();
+    assert!(created1);
+    assert_eq!(tok1.len(), 64);
+    let (tok2, created2) = ensure_admin_token_file(&tok_file).unwrap();
+    assert!(!created2);
+    assert_eq!(tok1, tok2);
+
+    let card = format_startup_summary_card(
+        "Harbor City V2.4",
+        "0.0.0.0:30120",
+        Some("http://127.0.0.1:40120"),
+        Some(&tok_file),
+        Some(&fresh_dir.join("americasm.db")),
+        19,
+        48,
+        americasm_proto::ServerProfile::High,
+        OneSyncPopulationMode::Full,
+    );
+    assert!(card.contains("http://127.0.0.1:40120"));
+    assert!(card.contains("/setup"));
+    assert!(card.contains("americasm.db"));
+    assert!(card.contains("19 running"));
+
+    // 3. Built-in panel CSS MUST have ZERO CSS `gradient(`!
+    assert!(
+        !BUILTIN_PANEL_CSS.to_ascii_lowercase().contains("gradient("),
+        "built-in panel CSS must stay strictly Flat Industrial with zero gradient("
+    );
+
+    // 4. Auto-disable check: default ServerConfig never binds web_panel port 40120!
+    {
+        let disabled_srv = Server::bind(ServerConfig {
+            bind: "127.0.0.1:0".to_owned(),
+            ..ServerConfig::default()
+        })
+        .unwrap();
+        assert!(disabled_srv.web_panel_addr().is_none());
+    }
+
+    // 5. Live server with built-in localhost Web Admin Panel + `/setup` + `/v1/resmon` + `/v1/logs`!
+    fs::write(
+        demo_res.join("resource.toml"),
+        "[resource]\napi_version = 2\nname = \"v24-demo\"\nversion = \"1.0.0\"\n[scripts]\nserver = [\"server/main.lua\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        demo_res.join("server/main.lua"),
+        "print('v24 resmon demo boot')\nRegisterCommand('pingdemo', function() end)\n",
+    )
+    .unwrap();
+
+    let cfg_file = tmp.join("server.toml");
+    let api_token = tok1.clone();
+    let mut server = Server::bind(ServerConfig {
+        bind: "127.0.0.1:0".to_owned(),
+        name: "V2.4 Panel Server".to_owned(),
+        tick_rate_hz: 50,
+        resources_dir: res_dir.clone(),
+        ensured_resources: vec!["v24-demo".to_owned()],
+        admin_api_token: Some(api_token.clone()),
+        admin_api_bind: "127.0.0.1:0".to_owned(),
+        web_panel_bind: Some("127.0.0.1:0".to_owned()),
+        config_path: Some(cfg_file.clone()),
+        ..ServerConfig::default()
+    })
+    .expect("bind v24 server with built-in web panel");
+    // Pump a few ticks so tick EMA & log buffer populate.
+    for _ in 0..4 {
+        server.step(Instant::now());
+        thread::sleep(Duration::from_millis(25));
+    }
+    server.log_buffer().push("WARN", "test", "v24 custom warning line");
+
+    let api_addr = server.admin_http_addr().expect("admin_http bound");
+    let panel_addr = server.web_panel_addr().expect("web_panel bound");
+    let tok_for_thread = api_token.clone();
+
+    let worker = thread::spawn(move || {
+        // 5a. Unauthenticated GET /v1/resmon and GET /v1/logs MUST return 401!
+        let (st_unauth_rm, _) = admin_http_request(api_addr, "GET", "/v1/resmon", None, None).unwrap();
+        assert_eq!(st_unauth_rm, 401);
+        let (st_unauth_lg, _) = admin_http_request(api_addr, "GET", "/v1/logs", None, None).unwrap();
+        assert_eq!(st_unauth_lg, 401);
+
+        // 5b. Authenticated GET /v1/resmon returns tick health + v24-demo metrics + handles!
+        let (st_rm, rm_body) =
+            admin_http_request(api_addr, "GET", "/v1/resmon", Some(&tok_for_thread), None).unwrap();
+        assert_eq!(st_rm, 200, "rm_body={rm_body}");
+        assert!(rm_body.contains(r#""tick_ema_us":"#));
+        assert!(rm_body.contains(r#""name":"v24-demo""#));
+        assert!(rm_body.contains(r#""handles":1"#), "expected 1 command handle: {rm_body}");
+
+        // 5c. Authenticated GET /v1/logs cursor tailing!
+        let (st_lg, lg_body) = admin_http_request(
+            api_addr,
+            "GET",
+            "/v1/logs?since=0&limit=50",
+            Some(&tok_for_thread),
+            None,
+        )
+        .unwrap();
+        assert_eq!(st_lg, 200, "lg_body={lg_body}");
+        assert!(lg_body.contains("v24 resmon demo boot"), "lg_body={lg_body}");
+        assert!(lg_body.contains("v24 custom warning line"), "lg_body={lg_body}");
+
+        // 5d. Built-in localhost Web Admin Panel serves `/`, `/setup`, `/panel.css`, `/panel.js`, `/health`!
+        let (st_idx, idx_html) = admin_http_request(panel_addr, "GET", "/", None, None).unwrap();
+        assert_eq!(st_idx, 200);
+        assert!(idx_html.contains("AmericasM Localhost Admin Panel"));
+
+        let (st_setup_page, setup_html) =
+            admin_http_request(panel_addr, "GET", "/setup", None, None).unwrap();
+        assert_eq!(st_setup_page, 200);
+        assert!(setup_html.contains("AmericasM First-Run Setup Wizard"));
+
+        let (st_css, css_body) =
+            admin_http_request(panel_addr, "GET", "/panel.css", None, None).unwrap();
+        assert_eq!(st_css, 200);
+        assert!(!css_body.to_ascii_lowercase().contains("gradient("));
+
+        let (st_js, js_body) =
+            admin_http_request(panel_addr, "GET", "/panel.js", None, None).unwrap();
+        assert_eq!(st_js, 200);
+        assert!(js_body.contains("/v1/resmon"));
+
+        // 5e. Built-in `/v1/setup` requires Bearer auth and persists `server.toml`!
+        let (st_su_401, _) = admin_http_request(panel_addr, "GET", "/v1/setup", None, None).unwrap();
+        assert_eq!(st_su_401, 401);
+        let (st_su_post, su_body) = admin_http_request(
+            panel_addr,
+            "POST",
+            "/v1/setup",
+            Some(&tok_for_thread),
+            Some(r#"{"name":"Wizard City","preset":"rp-starter","max_players":32,"visibility":"private","onesync_population_mode":"full"}"#),
+        )
+        .unwrap();
+        assert_eq!(st_su_post, 200, "su_body={su_body}");
+        assert!(su_body.contains(r#""saved_file":true"#));
+        assert!(su_body.contains(r#""name":"Wizard City""#));
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while !worker.is_finished() && Instant::now() < deadline {
+        server.step(Instant::now());
+        thread::sleep(Duration::from_millis(5));
+    }
+    worker.join().expect("v24 webpanel & resmon HTTP worker passed");
+
+    let written_toml = fs::read_to_string(&cfg_file).expect("POST /v1/setup must write server.toml");
+    assert!(written_toml.contains(r#"name = "Wizard City""#));
+    assert!(written_toml.contains(r#"onesync_population_mode = "full""#));
+
+    server.shutdown();
+    let _ = fs::remove_dir_all(&tmp);
+}

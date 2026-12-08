@@ -3326,3 +3326,92 @@ GlobalState.target_id = tid
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn v2_4_spawn_server_ped_capability_and_auto_disposal() {
+    use americasm_proto::NetEntityId;
+    use americasm_scripting::ServerWorldOp;
+    let root = std::env::temp_dir().join(format!(
+        "americasm_lua_v24_ped_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+
+    // 1. api_version = 2 resource WITHOUT `entity_spawn` capability MUST be denied!
+    let denied_dir = root.join("v24-ped-denied");
+    fs::create_dir_all(denied_dir.join("server")).unwrap();
+    fs::write(
+        denied_dir.join("resource.toml"),
+        "[resource]\napi_version = 2\nname = \"v24-ped-denied\"\nversion = \"1.0.0\"\n[scripts]\nserver = [\"server/main.lua\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        denied_dir.join("server/main.lua"),
+        r#"SpawnServerPed("s_m_y_cop_01", 10.0, 20.0, 5.0, 0.0)"#,
+    )
+    .unwrap();
+    let denied_bundle = ResourceBundle::load_from_dir(&denied_dir).unwrap();
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+    host.register_resource_capabilities("v24-ped-denied", 2, denied_bundle.manifest.capabilities);
+    assert!(
+        rt.load_resource(&denied_bundle, &host).is_err(),
+        "SpawnServerPed must require entity_spawn capability for api_version >= 2"
+    );
+
+    // 2. api_version = 2 resource WITH `entity_spawn = true` spawns, deletes, and auto-disposes on stop!
+    let ok_dir = root.join("v24-ped-ok");
+    fs::create_dir_all(ok_dir.join("server")).unwrap();
+    fs::write(
+        ok_dir.join("resource.toml"),
+        "[resource]\napi_version = 2\nname = \"v24-ped-ok\"\nversion = \"1.0.0\"\n[capabilities]\nentity_spawn = true\n[scripts]\nserver = [\"server/main.lua\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        ok_dir.join("server/main.lua"),
+        r#"
+GlobalState.guard_ped = SpawnServerPed("s_m_y_cop_01", 12.0, 34.0, 5.0, 1.5, {
+    routing_bucket = 3,
+    frozen = true,
+    invincible = true,
+    scenario = "WORLD_HUMAN_GUARD_STAND",
+    meta_json = "pd_desk"
+})
+GlobalState.temp_ped = SpawnServerPed(0x12345678, 20.0, 30.0, 5.0, 0.0)
+GlobalState.del_ped_ok = DeleteServerPed(GlobalState.temp_ped)
+"#,
+    )
+    .unwrap();
+    let ok_bundle = ResourceBundle::load_from_dir(&ok_dir).unwrap();
+    host.register_resource_capabilities("v24-ped-ok", 2, ok_bundle.manifest.capabilities);
+    rt.load_resource(&ok_bundle, &host).unwrap();
+
+    let guard_id = match host.get_state_bag(BagTarget::Global, "guard_ped") {
+        Some(BagValue::Int(i)) => NetEntityId(i as u32),
+        other => panic!("expected guard_ped int, got {other:?}"),
+    };
+    let ops = host.drain_world_ops();
+    assert!(ops.iter().any(|op| matches!(
+        op,
+        ServerWorldOp::SpawnServerPed { net_id, opts, .. }
+            if *net_id == guard_id
+                && opts.routing_bucket == 3
+                && opts.frozen
+                && opts.invincible
+                && opts.scenario == "WORLD_HUMAN_GUARD_STAND"
+    )));
+    assert_eq!(host.owned_handle_count("v24-ped-ok"), 1);
+
+    rt.unload_resource_with_host("v24-ped-ok", &host).unwrap();
+    let dispose_ops = host.drain_world_ops();
+    assert_eq!(
+        dispose_ops,
+        vec![ServerWorldOp::DeleteServerPed { net_id: guard_id }]
+    );
+    assert_eq!(host.owned_handle_count("v24-ped-ok"), 0);
+
+    let _ = fs::remove_dir_all(&root);
+}

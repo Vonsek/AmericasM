@@ -57,6 +57,9 @@ traffic_density = 1.0
 # Ambient pedestrian population density (0.0 = empty sidewalks, 1.0 = full crowd).
 ped_density = 1.0
 
+# OneSync ambient population mode: "off", "vehicles" (default), or "full" (vehicles + NPCs).
+onesync_population_mode = "vehicles"
+
 # Allow player-vs-player damage / friendly fire.
 enable_pvp = true
 
@@ -117,9 +120,11 @@ allow_loopback_admin = false
 # Permanent Ed25519 cta: identities granted admin privileges from any IP.
 admin_identities = []
 
-# Admin REST API & RCON bind addresses (listeners stay disabled until tokens/passwords are set).
+# Admin REST API, RCON & built-in localhost Web Admin Panel bind addresses.
+# Set web_panel_bind = "" to disable the built-in localhost Web Admin Panel / /setup wizard.
 admin_api_bind = "127.0.0.1:30123"
 rcon_bind = "127.0.0.1:30121"
+web_panel_bind = "127.0.0.1:40120"
 
 [ace]
 # Persistent ACE principal inheritance links ("child -> parent" or "child parent"):

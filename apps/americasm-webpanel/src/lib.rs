@@ -407,7 +407,11 @@ impl WebPanelServer {
         };
         let mut parts = first_line.split_whitespace();
         let method = parts.next().unwrap_or("");
-        let path = parts.next().unwrap_or("").split('?').next().unwrap_or("");
+        let raw_target = parts.next().unwrap_or("");
+        let (path, query) = match raw_target.split_once('?') {
+            Some((p, q)) => (p, Some(q)),
+            None => (raw_target, None),
+        };
 
         // Reject HTTP request smuggling ambiguities (`Transfer-Encoding` or duplicate/malformed
         // `Content-Length`) before touching auth or routing (`SEC-26`).
@@ -502,7 +506,7 @@ impl WebPanelServer {
                 }
                 return build_json_response(401, r#"{"error":"unauthorized"}"#);
             }
-            return self.handle_authed_api(method, path, body_str);
+            return self.handle_authed_api(method, path, query, body_str);
         }
 
         build_json_response(404, r#"{"error":"not found"}"#)
@@ -628,7 +632,13 @@ impl WebPanelServer {
         build_json_response_with_headers(200, r#"{"ok":true}"#, &[("Set-Cookie", &clear)])
     }
 
-    fn handle_authed_api(&mut self, method: &str, path: &str, body: &str) -> Vec<u8> {
+    fn handle_authed_api(
+        &mut self,
+        method: &str,
+        path: &str,
+        query: Option<&str>,
+        body: &str,
+    ) -> Vec<u8> {
         match (method, path) {
             ("GET", "/api/session") => {
                 let ml = self.config.masterlist_url.as_deref().unwrap_or("");
@@ -642,6 +652,18 @@ impl WebPanelServer {
             ("GET", "/api/status") => self.proxy_admin_api("GET", "/v1/status", None),
             ("GET", "/api/players") => self.proxy_admin_api("GET", "/v1/players", None),
             ("GET", "/api/resources") => self.proxy_admin_api("GET", "/v1/resources", None),
+            ("GET", "/api/resmon") => self.proxy_admin_api("GET", "/v1/resmon", None),
+            ("GET", "/api/logs") => {
+                let since = query
+                    .and_then(|q| parse_query_u64_param(q, "since"))
+                    .unwrap_or(0);
+                let limit = query
+                    .and_then(|q| parse_query_u64_param(q, "limit"))
+                    .unwrap_or(100)
+                    .clamp(1, 256);
+                let upstream_path = format!("/v1/logs?since={since}&limit={limit}");
+                self.proxy_admin_api("GET", &upstream_path, None)
+            }
             ("POST", "/api/kick") => {
                 let Some(pid) = parse_json_u16(body, "player_id").filter(|&id| id > 0) else {
                     return build_json_response(400, r#"{"error":"missing valid player_id"}"#);
@@ -1326,6 +1348,17 @@ fn validate_framing_headers(headers: &str) -> Result<(), &'static str> {
 }
 
 /// Returns `true` if a single `Content-Type` header starts with `application/json`.
+fn parse_query_u64_param(query: &str, key: &str) -> Option<u64> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == key
+        {
+            return v.trim().parse::<u64>().ok();
+        }
+    }
+    None
+}
+
 fn has_json_content_type(headers: &str) -> bool {
     let mut found = false;
     for line in headers.lines().skip(1) {

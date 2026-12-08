@@ -6639,3 +6639,273 @@ GlobalState.b5_prop_id = SpawnWorldProp(0x0000beef, 52.0, 60.0, 7.0, 0.0, {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn v2_4_zero_reconnect_stop_ensure_hot_reload_and_server_ped_onesync() {
+    use americasm_server::{
+        EVENT_RESOURCE_STOPPED, EntityAuthority, MAX_SERVER_PEDS, MAX_SERVER_PEDS_PER_ZONE,
+        OneSyncPopulationMode, SERVER_PED_META_BAG_KEY,
+    };
+
+    // 1. ServerConfig backward-compatibility + onesync_population_mode parsing.
+    let legacy_cfg = ServerConfig::parse_toml("[server]\nname = \"Legacy\"\n");
+    assert_eq!(
+        legacy_cfg.onesync_population_mode,
+        OneSyncPopulationMode::Vehicles
+    );
+    assert_eq!(
+        ServerConfig::parse_toml("[world]\nonesync_population_mode = \"full\"\n")
+            .onesync_population_mode,
+        OneSyncPopulationMode::Full
+    );
+    assert_eq!(
+        ServerConfig::parse_toml("[world]\nonesync_population_mode = \"off\"\n")
+            .onesync_population_mode,
+        OneSyncPopulationMode::Off
+    );
+
+    // 2. EntityAuthority ServerPed strict per-zone (16) and global (128) caps + bucket isolation.
+    {
+        let mut auth = EntityAuthority::new();
+        let mut next_id = 1u32;
+        for i in 0..MAX_SERVER_PEDS_PER_ZONE {
+            assert!(
+                auth.spawn_server_ped(
+                    NetEntityId::NONE,
+                    0x1001,
+                    [i as f32, 0.0, 5.0],
+                    0.0,
+                    0,
+                    true,
+                    true,
+                    "STAND".to_owned(),
+                    "res".to_owned(),
+                    String::new(),
+                    &mut next_id,
+                )
+                .is_some()
+            );
+        }
+        assert!(
+            auth.spawn_server_ped(
+                NetEntityId::NONE,
+                0x1001,
+                [1.0, 1.0, 5.0],
+                0.0,
+                0,
+                true,
+                true,
+                String::new(),
+                "res".to_owned(),
+                String::new(),
+                &mut next_id,
+            )
+            .is_none(),
+            "per-zone cap (16) must block 17th ped in same zone and bucket"
+        );
+        assert!(
+            auth.spawn_server_ped(
+                NetEntityId::NONE,
+                0x1001,
+                [1.0, 1.0, 5.0],
+                0.0,
+                2,
+                true,
+                true,
+                String::new(),
+                "res".to_owned(),
+                String::new(),
+                &mut next_id,
+            )
+            .is_some()
+        );
+        let mut zone_idx = 1usize;
+        while auth.server_ped_count() < MAX_SERVER_PEDS {
+            let x = (zone_idx as f32) * 400.0;
+            if auth
+                .spawn_server_ped(
+                    NetEntityId::NONE,
+                    0x1002,
+                    [x, 0.0, 5.0],
+                    0.0,
+                    0,
+                    false,
+                    false,
+                    String::new(),
+                    "res".to_owned(),
+                    String::new(),
+                    &mut next_id,
+                )
+                .is_none()
+            {
+                zone_idx += 1;
+            }
+        }
+        assert_eq!(auth.server_ped_count(), MAX_SERVER_PEDS);
+        assert!(
+            auth.spawn_server_ped(
+                NetEntityId::NONE,
+                0x1002,
+                [99_000.0, 0.0, 5.0],
+                0.0,
+                0,
+                false,
+                false,
+                String::new(),
+                "res".to_owned(),
+                String::new(),
+                &mut next_id,
+            )
+            .is_none(),
+            "global cap (128) must reject 129th ServerPed"
+        );
+    }
+
+    // 3. E2E server test: SpawnServerPed routing-bucket isolation + stop_resource emits
+    //    `cta:resource_stopped` + auto-disposes ServerPed + ensure_resource emits hot-reload,
+    //    all WITHOUT disconnecting the connected client!
+    let dir = std::env::temp_dir().join(format!(
+        "americasm_v24_e2e_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let res_root = dir.join("resources");
+    let ped_res = res_root.join("v24-peds");
+    std::fs::create_dir_all(ped_res.join("server")).unwrap();
+    std::fs::create_dir_all(ped_res.join("client")).unwrap();
+    std::fs::write(
+        ped_res.join("resource.toml"),
+        "[resource]\napi_version = 2\nname = \"v24-peds\"\nversion = \"1.0.0\"\n[capabilities]\nentity_spawn = true\n[scripts]\nserver = [\"server/main.lua\"]\nclient = [\"client/main.lua\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ped_res.join("server/main.lua"),
+        r#"
+GlobalState.b0_ped = SpawnServerPed(0x0000aaaa, 10.0, 20.0, 5.0, 1.0, {
+    routing_bucket = 0,
+    frozen = true,
+    invincible = true,
+    scenario = "WORLD_HUMAN_STAND",
+    meta_json = "clerk"
+})
+GlobalState.b4_ped = SpawnServerPed(0x0000bbbb, 12.0, 20.0, 5.0, 0.0, {
+    routing_bucket = 4
+})
+"#,
+    )
+    .unwrap();
+    std::fs::write(ped_res.join("client/main.lua"), "print('v24 client v1')\n").unwrap();
+
+    let cfg = ServerConfig {
+        bind: "127.0.0.1:0".to_owned(),
+        name: "V2.4 OneSync + HotReload".to_owned(),
+        tick_rate_hz: 50,
+        resources_dir: res_root.clone(),
+        ensured_resources: vec!["v24-peds".to_owned()],
+        onesync_population_mode: OneSyncPopulationMode::Full,
+        enable_anticheat: false,
+        ..ServerConfig::default()
+    };
+    let mut server = Server::bind(cfg).expect("bind v24 server");
+    let addr = server.local_addr();
+    let b0_ped_id = match server.state_bags().get(BagTarget::Global, "b0_ped") {
+        Some(BagValue::Int(i)) => NetEntityId(*i as u32),
+        other => panic!("expected b0_ped int, got {other:?}"),
+    };
+    let b4_ped_id = match server.state_bags().get(BagTarget::Global, "b4_ped") {
+        Some(BagValue::Int(i)) => NetEntityId(*i as u32),
+        other => panic!("expected b4_ped int, got {other:?}"),
+    };
+    assert_eq!(server.server_ped_count(), 2);
+
+    let mut alice = ClientTransport::new();
+    alice
+        .connect(&addr.to_string(), "Alice", 0x1001)
+        .expect("connect alice");
+    let mut logs = vec![Vec::new()];
+    assert!(pump_until(
+        &mut server,
+        &mut [&mut alice],
+        &mut logs,
+        Duration::from_secs(2),
+        |_, cls, _| cls[0].status() == ConnectionStatus::Connected
+            && cls[0]
+                .state_bags()
+                .get(BagTarget::Entity(b0_ped_id), SERVER_PED_META_BAG_KEY)
+                .is_some(),
+    ));
+    assert!(
+        alice
+            .state_bags()
+            .get(BagTarget::Entity(b4_ped_id), SERVER_PED_META_BAG_KEY)
+            .is_none(),
+        "bucket-0 client must NOT receive bucket-4 ServerPed state bag"
+    );
+
+    let _ = alice.send_local_state(&PlayerState {
+        pos: [10.0, 20.0, 5.0],
+        ..PlayerState::default()
+    });
+    let wait_pop_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < wait_pop_deadline {
+        server.step(Instant::now());
+        for ev in alice.poll().events {
+            logs[0].push(ev);
+        }
+        if matches!(
+            alice.state_bags().get(BagTarget::Global, "world:pop_mode"),
+            Some(BagValue::Str(s)) if s == "full"
+        ) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(
+        alice.state_bags().get(BagTarget::Global, "world:pop_mode"),
+        Some(&BagValue::Str("full".to_owned()))
+    );
+
+    // Stop `v24-peds` live -> auto-disposes ServerPed + emits `cta:resource_stopped` WITHOUT disconnecting!
+    logs[0].clear();
+    assert!(server.stop_resource("v24-peds").expect("stop v24-peds"));
+    assert_eq!(server.server_ped_count(), 0);
+    assert!(pump_until(
+        &mut server,
+        &mut [&mut alice],
+        &mut logs,
+        Duration::from_secs(2),
+        |_, cls, evs| cls[0].status() == ConnectionStatus::Connected
+            && evs[0].iter().any(|e| matches!(
+                e,
+                ClientEvent::NetEvent { name, payload, .. }
+                if name == EVENT_RESOURCE_STOPPED
+                    && std::str::from_utf8(payload).is_ok_and(|s| s.contains("v24-peds"))
+            )),
+    ));
+
+    // Ensure `v24-peds` live again -> emits `cta:resource_hot_reload` WITHOUT disconnecting!
+    logs[0].clear();
+    let ensured = server.ensure_resource("v24-peds").expect("ensure v24-peds");
+    assert_eq!(ensured, vec!["v24-peds".to_owned()]);
+    assert_eq!(server.server_ped_count(), 2);
+    assert!(pump_until(
+        &mut server,
+        &mut [&mut alice],
+        &mut logs,
+        Duration::from_secs(2),
+        |_, cls, evs| cls[0].status() == ConnectionStatus::Connected
+            && evs[0].iter().any(|e| matches!(
+                e,
+                ClientEvent::NetEvent { name, payload, .. }
+                if name == EVENT_RESOURCE_HOT_RELOAD
+                    && std::str::from_utf8(payload).is_ok_and(|s| s.contains("v24-peds"))
+            )),
+    ));
+
+    alice.disconnect("done");
+    server.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}

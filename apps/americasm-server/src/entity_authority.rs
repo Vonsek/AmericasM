@@ -34,6 +34,51 @@ pub const MAX_WORLD_PROPS_PER_ZONE: usize = 64;
 /// State bag key replicating `WorldProp` descriptors over `BagTarget::Entity(net_id)`.
 pub const WORLD_PROP_META_BAG_KEY: &str = "prop:meta";
 
+/// Maximum concurrent server-authoritative replicated NPC peds (`ServerPed`) tracked globally.
+pub const MAX_SERVER_PEDS: usize = 128;
+
+/// Maximum server-authoritative replicated NPC peds permitted inside a single 160 m spatial zone
+/// (within the same routing bucket).
+pub const MAX_SERVER_PEDS_PER_ZONE: usize = 16;
+
+/// State bag key replicating `ServerPed` descriptors over `BagTarget::Entity(net_id)`.
+pub const SERVER_PED_META_BAG_KEY: &str = "ped:meta";
+
+/// Server-authoritative replicated NPC ped (`SpawnServerPed` / OneSync ambient ped).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ServerPed {
+    pub net_id: NetEntityId,
+    pub model: u64,
+    pub pos: [f32; 3],
+    pub heading: f32,
+    pub routing_bucket: u32,
+    pub frozen: bool,
+    pub invincible: bool,
+    pub scenario: String,
+    pub owner_resource: String,
+    pub meta_json: String,
+}
+
+impl ServerPed {
+    /// Serializes this `ServerPed` into compact JSON for `BagTarget::Entity(net_id)` `"ped:meta"`.
+    pub fn to_state_bag_json(&self) -> String {
+        format!(
+            r#"{{"model":"0x{:016x}","pos":[{:.3},{:.3},{:.3}],"heading":{:.4},"frozen":{},"invincible":{},"bucket":{},"scenario":"{}","res":"{}","meta":"{}"}}"#,
+            self.model,
+            self.pos[0],
+            self.pos[1],
+            self.pos[2],
+            self.heading,
+            self.frozen,
+            self.invincible,
+            self.routing_bucket,
+            escape_json_str(&self.scenario),
+            escape_json_str(&self.owner_resource),
+            escape_json_str(&self.meta_json),
+        )
+    }
+}
+
 /// Server-authoritative static or interactive world prop replicated via `BagTarget::Entity(net_id)`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WorldProp {
@@ -126,6 +171,9 @@ pub struct EntityAuthority {
     /// Server-authoritative replicated `WorldProp`s capped at [`MAX_WORLD_PROPS`] (512) and
     /// [`MAX_WORLD_PROPS_PER_ZONE`] (64) per 160 m spatial zone.
     props: BTreeMap<NetEntityId, WorldProp>,
+    /// Server-authoritative replicated NPC `ServerPed`s capped at [`MAX_SERVER_PEDS`] (128) and
+    /// [`MAX_SERVER_PEDS_PER_ZONE`] (16) per 160 m spatial zone.
+    peds: BTreeMap<NetEntityId, ServerPed>,
     /// Per-entity routing bucket (absent entries default to `DEFAULT_ROUTING_BUCKET = 0`).
     buckets: HashMap<NetEntityId, u32>,
     /// Exclusive authoritative seat occupancy map: `(vehicle_net_id, seat_idx) -> occupant`.
@@ -157,6 +205,7 @@ impl EntityAuthority {
     pub fn clear(&mut self) {
         self.vehicles.clear();
         self.props.clear();
+        self.peds.clear();
         self.buckets.clear();
         self.seat_occupants.clear();
         self.player_seat.clear();
@@ -207,6 +256,7 @@ impl EntityAuthority {
             || !pos.iter().all(|c| c.is_finite())
             || self.props.len() >= MAX_WORLD_PROPS
             || self.props.contains_key(&net_id)
+            || self.peds.contains_key(&net_id)
             || self.find_idx(net_id).is_ok()
         {
             return None;
@@ -259,6 +309,7 @@ impl EntityAuthority {
         }
         let net_id = if requested_id.is_valid()
             && !self.props.contains_key(&requested_id)
+            && !self.peds.contains_key(&requested_id)
             && self.find_idx(requested_id).is_err()
         {
             *next_entity_id = (*next_entity_id).max(requested_id.raw().wrapping_add(1).max(1));
@@ -267,7 +318,10 @@ impl EntityAuthority {
             loop {
                 let id = NetEntityId((*next_entity_id).max(1));
                 *next_entity_id = id.raw().wrapping_add(1).max(1);
-                if !self.props.contains_key(&id) && self.find_idx(id).is_err() {
+                if !self.props.contains_key(&id)
+                    && !self.peds.contains_key(&id)
+                    && self.find_idx(id).is_err()
+                {
                     break id;
                 }
             }
@@ -295,6 +349,103 @@ impl EntityAuthority {
     /// Removes a server-authoritative `WorldProp` by `net_id`. Returns the removed prop if found.
     pub fn delete_world_prop(&mut self, net_id: NetEntityId) -> Option<WorldProp> {
         let removed = self.props.remove(&net_id)?;
+        self.buckets.remove(&net_id);
+        Some(removed)
+    }
+
+    /// Returns the number of active server-authoritative `ServerPed`s.
+    #[inline]
+    pub fn server_ped_count(&self) -> usize {
+        self.peds.len()
+    }
+
+    /// Returns a read-only reference to a tracked `ServerPed` by `net_id`.
+    pub fn server_ped(&self, net_id: NetEntityId) -> Option<&ServerPed> {
+        self.peds.get(&net_id)
+    }
+
+    /// Iterates over all tracked `ServerPed`s in deterministic `NetEntityId` order.
+    pub fn server_peds(&self) -> impl Iterator<Item = &ServerPed> {
+        self.peds.values()
+    }
+
+    /// Counts `ServerPed`s in `bucket` within [`ONESYNC_ZONE_RADIUS_M`] (160 m) of `pos`.
+    pub fn count_server_peds_in_zone(&self, pos: [f32; 3], bucket: u32) -> usize {
+        let r_sq = ONESYNC_ZONE_RADIUS_M * ONESYNC_ZONE_RADIUS_M;
+        self.peds
+            .values()
+            .filter(|p| p.routing_bucket == bucket && dist_3d_sq(p.pos, pos) <= r_sq)
+            .count()
+    }
+
+    /// Spawns a server-authoritative `ServerPed`, enforcing global [`MAX_SERVER_PEDS`] (128) and
+    /// per-160 m-zone [`MAX_SERVER_PEDS_PER_ZONE`] (16) caps scoped by routing bucket.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_server_ped(
+        &mut self,
+        requested_id: NetEntityId,
+        model: u64,
+        pos: [f32; 3],
+        heading: f32,
+        routing_bucket: u32,
+        frozen: bool,
+        invincible: bool,
+        scenario: String,
+        owner_resource: String,
+        meta_json: String,
+        next_entity_id: &mut u32,
+    ) -> Option<ServerPed> {
+        if model == 0
+            || !pos.iter().all(|c| c.is_finite())
+            || !heading.is_finite()
+            || self.peds.len() >= MAX_SERVER_PEDS
+        {
+            return None;
+        }
+        if self.count_server_peds_in_zone(pos, routing_bucket) >= MAX_SERVER_PEDS_PER_ZONE {
+            return None;
+        }
+        let net_id = if requested_id.is_valid()
+            && !self.peds.contains_key(&requested_id)
+            && !self.props.contains_key(&requested_id)
+            && self.find_idx(requested_id).is_err()
+        {
+            *next_entity_id = (*next_entity_id).max(requested_id.raw().wrapping_add(1).max(1));
+            requested_id
+        } else {
+            loop {
+                let id = NetEntityId((*next_entity_id).max(1));
+                *next_entity_id = id.raw().wrapping_add(1).max(1);
+                if !self.peds.contains_key(&id)
+                    && !self.props.contains_key(&id)
+                    && self.find_idx(id).is_err()
+                {
+                    break id;
+                }
+            }
+        };
+        let ped = ServerPed {
+            net_id,
+            model,
+            pos,
+            heading,
+            routing_bucket,
+            frozen,
+            invincible,
+            scenario,
+            owner_resource,
+            meta_json,
+        };
+        if routing_bucket != DEFAULT_ROUTING_BUCKET {
+            self.buckets.insert(net_id, routing_bucket);
+        }
+        self.peds.insert(net_id, ped.clone());
+        Some(ped)
+    }
+
+    /// Removes a server-authoritative `ServerPed` by `net_id`. Returns the removed ped if found.
+    pub fn delete_server_ped(&mut self, net_id: NetEntityId) -> Option<ServerPed> {
+        let removed = self.peds.remove(&net_id)?;
         self.buckets.remove(&net_id);
         Some(removed)
     }

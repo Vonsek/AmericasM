@@ -43,7 +43,8 @@ pub use host::{
     MAX_MARKERS_PER_RESOURCE, MAX_NUI_CALLBACKS_PER_TICK, MAX_NUI_JSON_BYTES,
     MAX_WORLD_TEXTS_PER_RESOURCE, NuiFocusKeepInputUpdate, NuiFocusUpdate, NuiOutboundMessage,
     OutboundEvent, RoutingBucketOp, ScriptBlip, ScriptCommand, ScriptHudNotice, ScriptKeyMapping,
-    ScriptWorldMarker, ScriptWorldText, ServerWorldOp, SpawnVehicleOpts, SpawnWorldPropOpts,
+    ScriptWorldMarker, ScriptWorldText, ServerWorldOp, SpawnServerPedOpts, SpawnVehicleOpts,
+    SpawnWorldPropOpts,
     normalize_control_name,
 };
 pub use ownership::{DisposalReport, OwnedHandle, OwnedKind, ResourceOwnershipRegistry};
@@ -548,6 +549,41 @@ pub trait ScriptHostApi: Send + Sync {
 
     /// Deletes a server-authoritative `WorldProp` by `net_id`.
     fn delete_world_prop(
+        &self,
+        _resource: &str,
+        _net_id: NetEntityId,
+    ) -> Result<bool, ScriptError> {
+        Ok(false)
+    }
+
+    /// Spawns a server-authoritative replicated `ServerPed` (NPC), auto-disposed on resource stop.
+    /// Gated by `ResourceCapability::EntitySpawn` for `api_version >= 2`.
+    fn spawn_server_ped(
+        &self,
+        _resource: &str,
+        _model_hash: u64,
+        _pos: [f32; 3],
+        _heading: f32,
+        _opts: SpawnServerPedOpts,
+    ) -> Result<NetEntityId, ScriptError> {
+        Ok(NetEntityId::NONE)
+    }
+
+    /// Spawns a server-authoritative replicated `ServerPed` with a pre-assigned `NetEntityId`.
+    fn spawn_server_ped_with_id(
+        &self,
+        resource: &str,
+        _net_id: NetEntityId,
+        model_hash: u64,
+        pos: [f32; 3],
+        heading: f32,
+        opts: SpawnServerPedOpts,
+    ) -> Result<NetEntityId, ScriptError> {
+        self.spawn_server_ped(resource, model_hash, pos, heading, opts)
+    }
+
+    /// Deletes a server-authoritative replicated `ServerPed` by `net_id`.
+    fn delete_server_ped(
         &self,
         _resource: &str,
         _net_id: NetEntityId,

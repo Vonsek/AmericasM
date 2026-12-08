@@ -368,3 +368,42 @@ fn sec27_async_bulk_queue_enforces_bounded_backpressure() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn v2_4_safe_stream_audio_meta_allowlist_and_hard_pso_blocklist() {
+    assert_eq!(
+        AssetCategory::classify_path("stream/audio/siren.ogg").unwrap(),
+        AssetCategory::Audio
+    );
+    assert_eq!(
+        AssetCategory::classify_path("stream/audio/radio.wav").unwrap(),
+        AssetCategory::Audio
+    );
+    assert_eq!(
+        AssetCategory::classify_path("stream/meta/handling.json").unwrap(),
+        AssetCategory::Meta
+    );
+    assert!(matches!(
+        AssetCategory::classify_path("stream/config.json"),
+        Err(VfsError::UnsupportedExtension(_))
+    ));
+    for blocked in [
+        "stream/a.pso",
+        "stream/b.cso",
+        "stream/c.dxil",
+        "stream/d.spv",
+        "stream/e.exe",
+        "stream/f.dll",
+        "stream/g.asi",
+        "stream/audio/evil.dll",
+        "stream/meta/evil.pso",
+    ] {
+        assert!(
+            matches!(
+                AssetCategory::classify_path(blocked),
+                Err(VfsError::ForbiddenShaderAsset(_))
+            ),
+            "expected ForbiddenShaderAsset for {blocked}"
+        );
+    }
+}

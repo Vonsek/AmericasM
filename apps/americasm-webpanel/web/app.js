@@ -25,6 +25,12 @@
     },
     presetVerified: null,
     audit: [],
+    resmon: null,
+    resmonSort: "avg_us",
+    logs: [],
+    logsSinceSeq: 0,
+    logsPaused: false,
+    logsLevel: "ALL",
     consoleHistory: [],
     consoleHistoryIdx: -1,
     pollTimer: null,
@@ -279,7 +285,7 @@
 
   function switchView(viewName) {
     state.activeView = viewName;
-    const views = ["dashboard", "presets", "players", "resources", "bans", "whitelist", "console", "switches", "audit"];
+    const views = ["dashboard", "presets", "players", "resources", "resmon", "bans", "whitelist", "console", "switches", "audit"];
     for (const v of views) {
       const el = byId("view-" + v);
       if (el) {
@@ -301,6 +307,8 @@
       loadWorld();
       loadSwitches();
       renderAddonsMatrix();
+    } else if (viewName === "resmon") {
+      loadResmon();
     } else if (viewName === "bans") {
       loadBans();
     } else if (viewName === "whitelist") {
@@ -311,6 +319,7 @@
       loadAudit();
       loadMasterlist();
     } else if (viewName === "console") {
+      loadLogs();
       byId("console-input").focus();
     }
   }
@@ -1356,12 +1365,206 @@
         renderResources();
         renderAddonsMatrix();
       }
+
+      if (state.activeView === "resmon" || !state.resmon) {
+        loadResmon();
+      }
+      if (state.activeView === "console" && !state.logsPaused) {
+        loadLogs();
+      }
+    } catch (_) {}
+  }
+
+  function renderResmon() {
+    const tbody = byId("resmon-tbody");
+    const data = state.resmon;
+    if (!tbody) {
+      return;
+    }
+    if (!data) {
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = 8;
+      td.className = "empty";
+      td.textContent = "Resmon telemetry unavailable.";
+      tr.appendChild(td);
+      tbody.replaceChildren(tr);
+      return;
+    }
+    const ema = Number(data.tick_ema_us || 0);
+    const p99 = Number(data.tick_p99_us || 0);
+    const navPill = byId("nav-resmon-pill");
+    if (navPill) {
+      navPill.textContent = ema.toFixed(0) + " us";
+    }
+    byId("resmon-tick-ema").textContent = ema.toFixed(1) + " us";
+    byId("resmon-tick-hz").textContent = String(data.tick_rate_hz || 25) + " Hz target";
+    byId("resmon-tick-p99").textContent = String(p99) + " us";
+    byId("resmon-tick-seq").textContent = "Tick #" + String(data.server_tick || 0);
+    const veh = Number(data.active_vehicles || 0);
+    const props = Number(data.active_world_props || 0);
+    const peds = Number(data.active_server_peds || 0);
+    byId("resmon-entities").textContent = String(veh + props + peds);
+    byId("resmon-entities-sub").textContent = veh + " veh · " + props + " props · " + peds + " peds";
+    byId("resmon-state-bags").textContent = String(data.state_bag_count || 0);
+
+    const list = Array.isArray(data.resources) ? data.resources.slice() : [];
+    const sortBy = state.resmonSort || "avg_us";
+    list.sort(function (a, b) {
+      if (sortBy === "name") {
+        return String(a.name || "").localeCompare(String(b.name || ""));
+      }
+      return Number(b[sortBy] || 0) - Number(a[sortBy] || 0);
+    });
+    if (list.length === 0) {
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = 8;
+      td.className = "empty";
+      td.textContent = "No running Lua resources.";
+      tr.appendChild(td);
+      tbody.replaceChildren(tr);
+      return;
+    }
+    const rows = [];
+    for (const r of list) {
+      const tr = document.createElement("tr");
+      const tdName = document.createElement("td");
+      tdName.className = "mono";
+      tdName.textContent = String(r.name || "");
+      const tdAvg = document.createElement("td");
+      tdAvg.className = "mono";
+      tdAvg.textContent = Number(r.avg_us || 0).toFixed(1);
+      const tdPeak = document.createElement("td");
+      tdPeak.className = "mono";
+      tdPeak.textContent = String(Number(r.peak_us || 0));
+      const tdP99 = document.createElement("td");
+      tdP99.className = "mono";
+      tdP99.textContent = String(Number(r.p99_us || 0));
+      const tdMem = document.createElement("td");
+      tdMem.className = "mono";
+      tdMem.textContent = Number(r.memory_kb || 0).toFixed(1);
+      const tdHandles = document.createElement("td");
+      tdHandles.className = "mono";
+      tdHandles.textContent = String(Number(r.handles || 0));
+      const tdStatus = document.createElement("td");
+      const badge = document.createElement("span");
+      const st = String(r.status || "running");
+      badge.className =
+        "badge " +
+        (st === "quarantined" ? "badge-danger" : st === "warning" ? "badge-warn" : "badge-ok");
+      badge.textContent = st;
+      tdStatus.appendChild(badge);
+      const tdAct = document.createElement("td");
+      const grp = document.createElement("div");
+      grp.className = "action-group";
+      const btnRestart = document.createElement("button");
+      btnRestart.type = "button";
+      btnRestart.className = "btn btn-sm";
+      btnRestart.textContent = "Restart";
+      btnRestart.addEventListener("click", function () {
+        resourceAction("restart", String(r.name || ""), btnRestart);
+      });
+      const btnStop = document.createElement("button");
+      btnStop.type = "button";
+      btnStop.className = "btn btn-sm btn-danger";
+      btnStop.textContent = "Stop";
+      btnStop.addEventListener("click", function () {
+        resourceAction("stop", String(r.name || ""), btnStop);
+      });
+      grp.appendChild(btnRestart);
+      grp.appendChild(btnStop);
+      tdAct.appendChild(grp);
+      tr.appendChild(tdName);
+      tr.appendChild(tdAvg);
+      tr.appendChild(tdPeak);
+      tr.appendChild(tdP99);
+      tr.appendChild(tdMem);
+      tr.appendChild(tdHandles);
+      tr.appendChild(tdStatus);
+      tr.appendChild(tdAct);
+      rows.push(tr);
+    }
+    tbody.replaceChildren.apply(tbody, rows);
+  }
+
+  async function loadResmon() {
+    try {
+      const res = await apiFetch("/api/resmon");
+      if (res.ok && res.data && typeof res.data === "object") {
+        state.resmon = res.data;
+        renderResmon();
+      }
+    } catch (_) {}
+  }
+
+  function renderLiveLogs() {
+    const out = byId("live-logs-output");
+    if (!out) {
+      return;
+    }
+    const lvlFilter = state.logsLevel || "ALL";
+    const filtered = state.logs.filter(function (entry) {
+      return lvlFilter === "ALL" || String(entry.level || "").toUpperCase() === lvlFilter;
+    });
+    if (filtered.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "console-line sys";
+      empty.textContent = "No server log entries matching filter.";
+      out.replaceChildren(empty);
+      return;
+    }
+    const nodes = [];
+    for (const entry of filtered) {
+      const line = document.createElement("div");
+      const lvl = String(entry.level || "INFO").toUpperCase();
+      line.className =
+        "console-line log-line" +
+        (lvl === "ERROR" ? " err" : lvl === "WARN" ? " warn" : "");
+      const ts = entry.unix_secs ? new Date(Number(entry.unix_secs) * 1000).toISOString().slice(11, 19) : "--:--:--";
+      line.textContent =
+        "[" + ts + "] [" + lvl + "] [" + String(entry.target || "server") + "] " + String(entry.message || "");
+      nodes.push(line);
+    }
+    out.replaceChildren.apply(out, nodes);
+    out.scrollTop = out.scrollHeight;
+  }
+
+  async function loadLogs() {
+    try {
+      const url = "/api/logs?since=" + String(state.logsSinceSeq || 0) + "&limit=100";
+      const res = await apiFetch(url);
+      if (res.ok && res.data && Array.isArray(res.data.entries)) {
+        if (typeof res.data.latest_seq === "number" && res.data.latest_seq > state.logsSinceSeq) {
+          state.logsSinceSeq = res.data.latest_seq;
+        }
+        if (res.data.entries.length > 0) {
+          for (const e of res.data.entries) {
+            state.logs.push(e);
+          }
+          if (state.logs.length > 400) {
+            state.logs = state.logs.slice(state.logs.length - 400);
+          }
+          renderLiveLogs();
+        } else if (state.logs.length === 0) {
+          renderLiveLogs();
+        }
+      }
     } catch (_) {}
   }
 
   async function refreshAll() {
     await refreshLive();
-    await Promise.all([loadWorld(), loadAudit(), loadMasterlist(), loadBans(), loadWhitelist(), loadSwitches()]);
+    await Promise.all([
+      loadWorld(),
+      loadAudit(),
+      loadMasterlist(),
+      loadBans(),
+      loadWhitelist(),
+      loadSwitches(),
+      loadResmon(),
+      loadLogs(),
+    ]);
   }
 
   // Wire up DOM events (strict CSP: zero inline handlers).
@@ -1408,6 +1611,26 @@
   byId("refresh-bans-btn").addEventListener("click", loadBans);
   byId("refresh-whitelist-btn").addEventListener("click", loadWhitelist);
   byId("refresh-switches-btn").addEventListener("click", loadSwitches);
+  byId("refresh-resmon-btn").addEventListener("click", loadResmon);
+  byId("resmon-sort").addEventListener("change", function (ev) {
+    state.resmonSort = String(ev.target.value || "avg_us");
+    renderResmon();
+  });
+  byId("logs-level-filter").addEventListener("change", function (ev) {
+    state.logsLevel = String(ev.target.value || "ALL");
+    renderLiveLogs();
+  });
+  byId("logs-pause-btn").addEventListener("click", function (ev) {
+    state.logsPaused = !state.logsPaused;
+    ev.currentTarget.textContent = state.logsPaused ? "Resume Stream" : "Pause Stream";
+    if (!state.logsPaused) {
+      loadLogs();
+    }
+  });
+  byId("logs-clear-btn").addEventListener("click", function () {
+    state.logs = [];
+    renderLiveLogs();
+  });
 
   byId("toggle-whitelist-only").addEventListener("click", function (ev) {
     const btn = ev.currentTarget;

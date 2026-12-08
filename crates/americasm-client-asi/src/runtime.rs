@@ -26,7 +26,10 @@ use americasm_voice::{AudioBackendMode, ListenerPose, LiveAudioConfig, LiveAudio
 use crate::boot_spawn::{
     DEFAULT_SAVEFREE_SPAWN_POS, EngineBootOps, JustNoScriptHooks, SaveFreeBootMachine,
 };
-use crate::client_resources::{ClientResourceManager, ClientScriptFlush, LocalPlayerNativeState};
+use crate::client_resources::{
+    ClientResourceManager, ClientScriptFlush, EVENT_RESOURCE_HOT_RELOAD, EVENT_RESOURCE_STOPPED,
+    LocalPlayerNativeState, parse_resource_event_name,
+};
 use crate::discovery::{
     DiscoveredTitle, DiscoverySource, ResolvedCombatVehicleSync, ResolvedExtendedSync,
     default_masterlist_url, is_readable_range, is_writable_range,
@@ -35,7 +38,7 @@ use crate::host_abi::{ValidatedHostAbi, is_host_ui_active};
 use crate::isolation::{is_mp_enabled, resolve_config_path, resolve_identity_key_path_for};
 use crate::overlay_ui::{
     COL_ACCENT_BLUE, DEFAULT_RP_PED_MODEL, InWorldHudSnapshot, LoadingStage, NametagRender,
-    OverlayCommand, RadarBlipRender, WorldMarkerRender, WorldTextRender,
+    OverlayCommand, RadarBlipRender, ResmonEntryRender, WorldMarkerRender, WorldTextRender,
 };
 use crate::pause_ui::{PauseUiHooks, pause_ui_hooks_enabled};
 use crate::stability_hooks::StabilityHooks;
@@ -1531,6 +1534,19 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
                     {
                         rt.pending_local_weapon = Some(*hash as u32);
                     }
+                } else if sender_id == PlayerId::SERVER && name == EVENT_RESOURCE_STOPPED {
+                    if let Some(res_name) = parse_resource_event_name(&payload) {
+                        rt.transport.remove_authenticated_manifest(&res_name);
+                        rt.resources.handle_resource_stopped(&res_name);
+                    }
+                    continue;
+                } else if sender_id == PlayerId::SERVER && name == EVENT_RESOURCE_HOT_RELOAD {
+                    if let Some(res_name) = parse_resource_event_name(&payload) {
+                        let manifests = rt.transport.authenticated_manifests().clone();
+                        rt.resources
+                            .handle_resource_hot_reload(&res_name, &manifests);
+                    }
+                    continue;
                 } else if sender_id == PlayerId::SERVER && name == "combat:remove_weapon" {
                     rt.pending_local_weapon = Some(0);
                 }
@@ -2325,6 +2341,26 @@ fn run_script_tick_inner(paused: bool) {
                     &title.world_3d_sync,
                     false,
                 );
+                let resmon_entries: Vec<ResmonEntryRender> = rt_ref
+                    .resources
+                    .resource_metrics_snapshot()
+                    .into_iter()
+                    .map(|(name, m, handles)| {
+                        let avg_us = if m.tick_ema_us > 0.0 {
+                            m.tick_ema_us.round() as u64
+                        } else {
+                            m.last_tick_us
+                        };
+                        ResmonEntryRender {
+                            name,
+                            avg_us,
+                            peak_us: m.tick_p99_us.max(m.last_tick_us),
+                            memory_kb: (m.memory_bytes / 1024) as u32,
+                            handles: handles as u32,
+                            warnings: m.warnings.min(u64::from(u32::MAX)) as u32,
+                        }
+                    })
+                    .collect();
                 crate::overlay_d3d12::update_hud_snapshot(InWorldHudSnapshot {
                     connection_status: sum.status.as_str().to_owned(),
                     server_name: sum.server_name,
@@ -2349,6 +2385,7 @@ fn run_script_tick_inner(paused: bool) {
                     world_texts,
                     nametags,
                     radar_blips: fallback_radar_blips,
+                    resmon_entries,
                 });
             }
 

@@ -269,6 +269,17 @@ pub struct RadarBlipRender {
     pub color: [u8; 4],
 }
 
+/// Per-resource live client telemetry entry rendered in `F8 resmon` and the Flat Industrial HUD strip.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ResmonEntryRender {
+    pub name: String,
+    pub avg_us: u64,
+    pub peak_us: u64,
+    pub memory_kb: u32,
+    pub handles: u32,
+    pub warnings: u32,
+}
+
 /// Live in-world HUD & console status snapshot supplied by [`crate::runtime`] on each frame.
 #[derive(Clone, Debug, Default)]
 pub struct InWorldHudSnapshot {
@@ -292,6 +303,7 @@ pub struct InWorldHudSnapshot {
     pub world_texts: Vec<WorldTextRender>,
     pub nametags: Vec<NametagRender>,
     pub radar_blips: Vec<RadarBlipRender>,
+    pub resmon_entries: Vec<ResmonEntryRender>,
 }
 
 /// CPU-side RGBA8 overlay framebuffer rendered cleanly with zero gradients.
@@ -589,6 +601,8 @@ pub struct StandaloneOverlayUi {
     pub console_history_idx: Option<usize>,
     pub console_scroll: usize,
     pub cached_status_summary: String,
+    pub resmon_hud_open: bool,
+    pub cached_resmon_entries: Vec<ResmonEntryRender>,
     pub scoreboard_open: bool,
     pub creator_open: bool,
     pub creator_name: String,
@@ -639,6 +653,8 @@ impl StandaloneOverlayUi {
             console_scroll: 0,
             cached_status_summary: "STATUS: DISCONNECTED | PING: 0 MS | ID: 0 | VOICE: OFF"
                 .to_owned(),
+            resmon_hud_open: false,
+            cached_resmon_entries: Vec::new(),
             scoreboard_open: false,
             creator_open: false,
             creator_name: String::new(),
@@ -813,6 +829,29 @@ impl StandaloneOverlayUi {
                 self.push_console_log(line);
                 None
             }
+            "resmon" => {
+                match rest.to_ascii_lowercase().as_str() {
+                    "on" | "1" | "show" => self.resmon_hud_open = true,
+                    "off" | "0" | "hide" => self.resmon_hud_open = false,
+                    _ => self.resmon_hud_open = !self.resmon_hud_open,
+                }
+                let state_str = if self.resmon_hud_open { "ON" } else { "OFF" };
+                let total_us: u64 = self.cached_resmon_entries.iter().map(|e| e.avg_us).sum();
+                let total_kb: u32 = self.cached_resmon_entries.iter().map(|e| e.memory_kb).sum();
+                let total_handles: u32 = self.cached_resmon_entries.iter().map(|e| e.handles).sum();
+                self.push_console_log(format!(
+                    "RESMON HUD: {state_str} | CLIENT VMs: {} | CPU: {total_us} / 480 US | RAM: {total_kb} KIB | HANDLES: {total_handles}",
+                    self.cached_resmon_entries.len()
+                ));
+                let snapshot = self.cached_resmon_entries.clone();
+                for entry in snapshot.iter().take(12) {
+                    self.push_console_log(format!(
+                        "  {:<26} avg={:>4}us peak={:>4}us mem={:>5}KiB handles={}",
+                        entry.name, entry.avg_us, entry.peak_us, entry.memory_kb, entry.handles
+                    ));
+                }
+                None
+            }
             "clear" => {
                 self.console_logs.clear();
                 self.console_scroll = 0;
@@ -829,7 +868,7 @@ impl StandaloneOverlayUi {
             }
             "help" => {
                 self.push_console_log(
-                    "COMMANDS: CONNECT <HOST> | JOIN <HOST> | DISCONNECT | STATUS | SAY <MSG> | CLEAR | QUIT",
+                    "COMMANDS: CONNECT <HOST> | JOIN <HOST> | DISCONNECT | STATUS | RESMON [ON|OFF] | SAY <MSG> | CLEAR | QUIT",
                 );
                 None
             }
@@ -1366,6 +1405,7 @@ impl StandaloneOverlayUi {
             hud.local_player_id,
             if hud.encrypted { "ON" } else { "OFF" }
         );
+        self.cached_resmon_entries = hud.resmon_entries.clone();
         match self.screen {
             OverlayScreen::StartupBrowser => self.render_startup_browser(canvas),
             OverlayScreen::Loading => self.render_loading_screen(canvas),
@@ -1928,6 +1968,97 @@ impl StandaloneOverlayUi {
             .push((cancel_rect, HitAction::ClickCancelLoading));
     }
 
+    /// Renders a crisp Flat Industrial resmon HUD strip in the top-left corner (zero gradients).
+    fn render_resmon_hud_strip(&self, canvas: &mut OverlayCanvas, hud: &InWorldHudSnapshot) {
+        let rows = hud.resmon_entries.len().min(8);
+        let strip_w = 420.min((canvas.width as i32) - 40).max(240);
+        let header_h = 26;
+        let row_h = 20;
+        let strip_h = header_h + 10 + (rows.max(1) as i32) * row_h;
+        let sx = 20;
+        let sy = 20;
+
+        canvas.fill_rect(sx, sy, strip_w, strip_h, COL_BG_APP);
+        canvas.stroke_rect(sx, sy, strip_w, strip_h, 1, COL_BORDER);
+        canvas.fill_rect(sx + 1, sy + 1, strip_w - 2, header_h - 1, COL_BG_SURFACE);
+
+        let total_us: u64 = hud.resmon_entries.iter().map(|e| e.avg_us).sum();
+        let total_kb: u32 = hud.resmon_entries.iter().map(|e| e.memory_kb).sum();
+        let total_handles: u32 = hud.resmon_entries.iter().map(|e| e.handles).sum();
+        let budget_col = if total_us > 480 {
+            COL_DANGER
+        } else if total_us > 250 {
+            COL_STATUS_WARN
+        } else {
+            COL_STATUS_ONLINE
+        };
+        let header = format!(
+            "RESMON  {} VMs | {}us / 480us | {} KiB | {} hdl",
+            hud.resmon_entries.len(),
+            total_us,
+            total_kb,
+            total_handles
+        );
+        canvas.draw_text_clipped(
+            sx + 10,
+            sy + 6,
+            (strip_w - 20).max(0),
+            &header,
+            OverlayFont::Consolas,
+            13,
+            600,
+            budget_col,
+        );
+
+        if hud.resmon_entries.is_empty() {
+            canvas.draw_text_clipped(
+                sx + 10,
+                sy + header_h + 6,
+                (strip_w - 20).max(0),
+                "No active client Lua resources",
+                OverlayFont::Consolas,
+                12,
+                400,
+                COL_TEXT_MUTED,
+            );
+            return;
+        }
+
+        let mut sorted = hud.resmon_entries.clone();
+        sorted.sort_by(|a, b| b.avg_us.cmp(&a.avg_us).then_with(|| a.name.cmp(&b.name)));
+        for (i, entry) in sorted.iter().take(8).enumerate() {
+            let ry = sy + header_h + 4 + (i as i32) * row_h;
+            if i % 2 == 1 {
+                canvas.fill_rect(sx + 1, ry, strip_w - 2, row_h, COL_BG_SIDEBAR);
+            }
+            let row_col = if entry.avg_us > 480 {
+                COL_DANGER
+            } else if entry.avg_us > 250 || entry.warnings > 0 {
+                COL_STATUS_WARN
+            } else {
+                COL_TEXT_PRIMARY
+            };
+            let line = format!(
+                "{:<22} {:>4}us (pk {:>4}) {:>4}K h:{}",
+                entry.name.chars().take(22).collect::<String>(),
+                entry.avg_us,
+                entry.peak_us,
+                entry.memory_kb,
+                entry.handles
+            );
+            canvas.draw_text_clipped(
+                sx + 10,
+                ry + 3,
+                (strip_w - 20).max(0),
+                &line,
+                OverlayFont::Consolas,
+                12,
+                400,
+                row_col,
+            );
+        }
+    }
+
     fn render_in_world_hud(&mut self, canvas: &mut OverlayCanvas, hud: &InWorldHudSnapshot) {
         // Transparent background so the live 3D game world shows cleanly underneath.
         canvas.clear(COL_TRANSPARENT);
@@ -1937,6 +2068,11 @@ impl StandaloneOverlayUi {
 
         // 0. Native-framerate 3D World Overlays (ground markers, floating prompts, overhead nametags).
         render_world_3d_overlay(canvas, hud);
+
+        // 0b. Flat Industrial Resmon HUD Strip (toggled via F8 `resmon` command, zero gradients).
+        if self.resmon_hud_open {
+            self.render_resmon_hud_strip(canvas, hud);
+        }
 
         // 1. Top-Right Cash / Bank Money HUD (state-bag driven; hidden if economy off).
         if hud.cash.is_some() || hud.bank.is_some() {

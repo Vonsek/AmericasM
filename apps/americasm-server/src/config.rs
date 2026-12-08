@@ -20,6 +20,12 @@ use crate::security::RateLimitPolicy;
 /// Default public masterlist URL used when `visibility` is `"public"` or `"public-whitelisted"`.
 pub const DEFAULT_PUBLIC_MASTERLIST_URL: &str = "https://americasm.tech";
 
+/// Default loopback bind address for the built-in localhost Web Admin Panel & `/setup` wizard.
+pub const DEFAULT_WEB_PANEL_BIND: &str = "127.0.0.1:40120";
+
+/// Default filename storing the auto-generated Bearer admin token for localhost Web Admin Panel.
+pub const DEFAULT_ADMIN_TOKEN_FILE: &str = "admin_token.txt";
+
 /// All 19 bundled modular Lua 5.4 server/client resources.
 pub const ALL_BUNDLED_RESOURCES: &[&str] = &[
     "americasm-lib",
@@ -115,6 +121,41 @@ impl FromStr for WorldPreset {
     }
 }
 
+/// OneSync ambient population sync mode declared in `[world] onesync_population_mode`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OneSyncPopulationMode {
+    /// Disable OneSync ambient population promotion (server-spawned entities only).
+    Off,
+    /// Proven V1 baseline: sync ambient street vehicles only (default).
+    #[default]
+    Vehicles,
+    /// Opt-in V2.4 full OneSync: sync both ambient street vehicles and ambient NPC pedestrians.
+    Full,
+}
+
+impl fmt::Display for OneSyncPopulationMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Off => f.write_str("off"),
+            Self::Vehicles => f.write_str("vehicles"),
+            Self::Full => f.write_str("full"),
+        }
+    }
+}
+
+impl FromStr for OneSyncPopulationMode {
+    type Err = &'static str;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "disabled" => Ok(Self::Off),
+            "vehicles" | "vehicle" => Ok(Self::Vehicles),
+            "full" | "all" | "npcs" => Ok(Self::Full),
+            _ => Err("expected 'off', 'vehicles', or 'full'"),
+        }
+    }
+}
+
 /// Cleanly commented default `server.toml` generated on first launch (identical to `server.example.toml`).
 pub const DEFAULT_SERVER_TOML: &str = r#"# ==============================================================================
 # AmericasM Dedicated Server Configuration (server.toml)
@@ -174,6 +215,9 @@ traffic_density = 1.0
 
 # Ambient pedestrian population density (0.0 = empty sidewalks, 1.0 = full crowd).
 ped_density = 1.0
+
+# OneSync ambient population mode: "off", "vehicles" (default), or "full" (vehicles + NPCs).
+onesync_population_mode = "vehicles"
 
 # Allow player-vs-player damage / friendly fire.
 enable_pvp = true
@@ -235,9 +279,11 @@ allow_loopback_admin = false
 # Permanent Ed25519 cta: identities granted admin privileges from any IP.
 admin_identities = []
 
-# Admin REST API & RCON bind addresses (listeners stay disabled until tokens/passwords are set).
+# Admin REST API, RCON & built-in localhost Web Admin Panel bind addresses.
+# Set web_panel_bind = "" to disable the built-in localhost Web Admin Panel / /setup wizard.
 admin_api_bind = "127.0.0.1:30123"
 rcon_bind = "127.0.0.1:30121"
+web_panel_bind = "127.0.0.1:40120"
 
 [ace]
 # Persistent ACE principal inheritance links ("child -> parent" or "child parent"):
@@ -255,6 +301,226 @@ allow_http_resources = []
 # Resources (api_version >= 2) permitted to mutate runtime ACE rules via AddAce / AddPrincipal.
 allow_ace_mutate_resources = ["americasm-permissions"]
 "#;
+
+/// Guided first-run setup configuration produced by `americasm-server --init` or `POST /v1/setup`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SetupWizardConfig {
+    pub name: String,
+    pub preset: WorldPreset,
+    pub max_players: u16,
+    pub visibility: ServerVisibility,
+    pub bind: String,
+    pub onesync_population_mode: OneSyncPopulationMode,
+    pub web_panel_bind: String,
+}
+
+impl Default for SetupWizardConfig {
+    fn default() -> Self {
+        Self {
+            name: "AmericasM Dedicated Server".to_owned(),
+            preset: WorldPreset::Freeroam,
+            max_players: 64,
+            visibility: ServerVisibility::Private,
+            bind: format!("0.0.0.0:{DEFAULT_PORT}"),
+            onesync_population_mode: OneSyncPopulationMode::Vehicles,
+            web_panel_bind: DEFAULT_WEB_PANEL_BIND.to_owned(),
+        }
+    }
+}
+
+/// Renders a clean, valid `server.toml` from a [`SetupWizardConfig`].
+pub fn render_server_toml(setup: &SetupWizardConfig) -> String {
+    let clean_name = setup.name.replace(['"', '\\', '\r', '\n'], "").trim().to_owned();
+    let name = if clean_name.is_empty() {
+        "AmericasM Dedicated Server"
+    } else {
+        clean_name.as_str()
+    };
+    let max_players = setup.max_players.clamp(1, MAX_ALLOWED_PLAYERS);
+    let profile = if max_players <= 32 { "standard" } else { "high" };
+    let enabled_resources: &[&str] = match setup.preset {
+        WorldPreset::RpStarter | WorldPreset::Custom => ALL_BUNDLED_RESOURCES,
+        WorldPreset::Freeroam => &[
+            "americasm-lib",
+            "americasm-permissions",
+            "americasm-core-ui",
+            "americasm-freeroam-template",
+            "americasm-spawnmanager",
+            "americasm-chat",
+            "americasm-admin",
+            "americasm-admin-menu",
+            "americasm-vehicles",
+            "americasm-voice-ui",
+            "americasm-resmon",
+            "americasm-queue",
+        ],
+        WorldPreset::BlankSandbox => &[],
+    };
+    let whitelist_enabled = setup.visibility == ServerVisibility::PublicWhitelisted;
+    let res_list = if enabled_resources.is_empty() {
+        "[]".to_owned()
+    } else {
+        let items: Vec<String> = enabled_resources
+            .iter()
+            .map(|r| format!("    \"{r}\","))
+            .collect();
+        format!("[\n{}\n]", items.join("\n"))
+    };
+    let clean_bind = setup.bind.replace(['"', '\\', '\r', '\n'], "");
+    let clean_panel = setup.web_panel_bind.replace(['"', '\\', '\r', '\n'], "");
+    format!(
+        r#"# ==============================================================================
+# AmericasM Dedicated Server Configuration (server.toml)
+# Generated by AmericasM First-Run Setup Wizard
+# ==============================================================================
+
+[server]
+name = "{name}"
+bind = "{clean_bind}"
+profile = "{profile}"
+max_players = {max_players}
+tick_rate_hz = 25
+tags = ["{preset}", "cross-play"]
+
+[visibility]
+visibility = "{visibility}"
+whitelist_enabled = {whitelist_enabled}
+whitelist_ids = []
+
+[world]
+preset = "{preset}"
+enable_police = true
+enable_npc_encounters = true
+traffic_density = 1.0
+ped_density = 1.0
+onesync_population_mode = "{onesync}"
+enable_pvp = true
+purge_story_hud = true
+weather = "CLEAR"
+time_hour = 12
+time_minute = 0
+freeze_clock = false
+enable_economy = true
+enable_voice = true
+
+[resources]
+resources_dir = "resources"
+enabled_resources = {res_list}
+disabled_resources = []
+
+[admin]
+enable_anticheat = false
+allow_loopback_admin = false
+admin_identities = []
+admin_api_bind = "{admin_api}"
+rcon_bind = "{rcon}"
+web_panel_bind = "{clean_panel}"
+
+[ace]
+principals = []
+rules = []
+
+[capabilities]
+allow_http_resources = []
+allow_ace_mutate_resources = ["americasm-permissions"]
+"#,
+        preset = setup.preset,
+        visibility = setup.visibility,
+        onesync = setup.onesync_population_mode,
+        admin_api = DEFAULT_ADMIN_API_BIND,
+        rcon = DEFAULT_RCON_BIND,
+    )
+}
+
+/// Generates a cryptographically strong 64-char lowercase hex Bearer token (256 bits OS CSPRNG).
+pub fn generate_admin_token() -> String {
+    let mut hasher = blake3::Hasher::new();
+    if let Ok((sk, pk)) = americasm_proto::generate_x25519_keypair() {
+        hasher.update(&sk);
+        hasher.update(&pk);
+    }
+    if let Ok(r8) = americasm_proto::generate_random_8() {
+        hasher.update(&r8);
+    }
+    hasher.update(&std::process::id().to_le_bytes());
+    let now_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    hasher.update(&now_ns.to_le_bytes());
+    hasher.finalize().to_hex().to_string()
+}
+
+/// Loads an existing non-empty token from `path`, or atomically generates and writes a new
+/// strong random token to `path`. Returns `(token, was_created)`.
+pub fn ensure_admin_token_file(path: &Path) -> io::Result<(String, bool)> {
+    if path.exists() {
+        let raw = fs::read_to_string(path)?;
+        let trimmed = raw.trim().to_owned();
+        if !trimmed.is_empty() {
+            return Ok((trimmed, false));
+        }
+    }
+    let token = generate_admin_token();
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+    }
+    writeln!(file, "{token}")?;
+    file.flush()?;
+    Ok((token, true))
+}
+
+/// Formats a crisp Flat Industrial startup summary card printed cleanly when the server boots.
+#[allow(clippy::too_many_arguments)]
+pub fn format_startup_summary_card(
+    server_name: &str,
+    join_addr: &str,
+    web_panel_url: Option<&str>,
+    token_path: Option<&Path>,
+    db_path: Option<&Path>,
+    resources_loaded: usize,
+    max_players: u16,
+    profile: ServerProfile,
+    onesync_mode: OneSyncPopulationMode,
+) -> String {
+    let panel_line = match web_panel_url {
+        Some(url) => format!("{url}  (Setup Wizard: {url}/setup)"),
+        None => "disabled (set web_panel_bind = \"127.0.0.1:40120\")".to_owned(),
+    };
+    let token_line = token_path
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "not configured".to_owned());
+    let db_line = db_path
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "in-memory".to_owned());
+    format!(
+        "\
++----------------------------------------------------------------------+
+|  AMERICASM DEDICATED SERVER (LMP2 AEAD)                              |
++----------------------------------------------------------------------+
+|  Server Name      : {server_name}
+|  Join Address     : {join_addr} (UDP)
+|  Web Admin Panel  : {panel_line}
+|  Admin Token File : {token_line}
+|  Database         : {db_line}
+|  Resources Loaded : {resources_loaded} running
+|  Capacity / Mode  : {max_players} max players ({profile}, OneSync: {onesync_mode})
+|  Quick Commands   : status | players | resources | restart <res> | quit
++----------------------------------------------------------------------+"
+    )
+}
 
 /// Atomically creates a default `server.toml` at `path` if it does not already exist.
 /// Returns `Ok(true)` if a new file was written, or `Ok(false)` if it already existed.
@@ -389,6 +655,11 @@ pub struct ServerConfig {
     pub admin_api_token: Option<String>,
     /// TCP bind address for the Admin REST API when `admin_api_token` is configured.
     pub admin_api_bind: String,
+    /// Optional TCP bind address for the built-in localhost Web Admin Panel + `/setup` wizard
+    /// (default `None` in `ServerConfig::default()` so tests never collide; `"127.0.0.1:40120"` in `server.toml`).
+    pub web_panel_bind: Option<String>,
+    /// Optional path to the active `server.toml` file (allows `/setup` wizard to save updates).
+    pub config_path: Option<PathBuf>,
     /// Optional HTTP masterlist base URL (e.g. `"http://127.0.0.1:30130"`).
     pub masterlist_url: Option<String>,
     /// Public `host:port` endpoint advertised to masterlist (defaults to `bind`).
@@ -413,6 +684,8 @@ pub struct ServerConfig {
     pub traffic_density: f32,
     /// Ambient pedestrian population density (`0.0..=1.0`, default `1.0`).
     pub ped_density: f32,
+    /// OneSync ambient population mode (`"off" | "vehicles" | "full"`, default `"vehicles"`).
+    pub onesync_population_mode: OneSyncPopulationMode,
     /// Allow player-vs-player damage (`true` by default).
     pub enable_pvp: bool,
     /// Hide single-player story HUD prompts (`true` by default).
@@ -488,6 +761,8 @@ impl Default for ServerConfig {
             asset_http_bind: None,
             admin_api_token: None,
             admin_api_bind: DEFAULT_ADMIN_API_BIND.to_owned(),
+            web_panel_bind: None,
+            config_path: None,
             masterlist_url: None,
             public_endpoint: None,
             tags: Vec::new(),
@@ -500,6 +775,7 @@ impl Default for ServerConfig {
             enable_npc_encounters: true,
             traffic_density: 1.0,
             ped_density: 1.0,
+            onesync_population_mode: OneSyncPopulationMode::Vehicles,
             enable_pvp: true,
             purge_story_hud: true,
             weather: "CLEAR".to_owned(),
@@ -659,6 +935,17 @@ impl ServerConfig {
                 "admin_api_bind" if !unquoted.is_empty() => {
                     cfg.admin_api_bind = unquoted.to_owned();
                 }
+                "web_panel_bind" => {
+                    let trimmed = unquoted.trim();
+                    if trimmed.is_empty()
+                        || trimmed.eq_ignore_ascii_case("off")
+                        || trimmed.eq_ignore_ascii_case("disabled")
+                    {
+                        cfg.web_panel_bind = None;
+                    } else {
+                        cfg.web_panel_bind = Some(trimmed.to_owned());
+                    }
+                }
                 "server_key_file" | "server_key_path" if !unquoted.is_empty() => {
                     cfg.server_key_path = Some(PathBuf::from(unquoted));
                 }
@@ -730,6 +1017,13 @@ impl ServerConfig {
                         cfg.ped_density = clamped;
                         cfg.replicated_convars
                             .insert("world_ped_density".to_owned(), format!("{clamped:.2}"));
+                    }
+                }
+                "onesync_population_mode" if !unquoted.is_empty() => {
+                    if let Ok(mode) = unquoted.parse::<OneSyncPopulationMode>() {
+                        cfg.onesync_population_mode = mode;
+                        cfg.replicated_convars
+                            .insert("onesync_population_mode".to_owned(), mode.to_string());
                     }
                 }
                 "enable_pvp" => {

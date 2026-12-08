@@ -1,6 +1,6 @@
 //! Dedicated headless N-player UDP server binary (`americasm-server.exe`).
 
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -8,10 +8,16 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use americasm_proto::{BotMode, ServerProfile};
-use americasm_server::{Server, ServerCommand, ServerConfig};
+use americasm_server::{
+    DEFAULT_ADMIN_TOKEN_FILE, LogRingLayer, OneSyncPopulationMode, Server, ServerCommand,
+    ServerConfig, ServerVisibility, SetupWizardConfig, WorldPreset, ensure_admin_token_file,
+    format_startup_summary_card, global_log_buffer, render_server_toml, resolve_default_db_path,
+};
 use anyhow::{Context, Result};
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
@@ -82,6 +88,19 @@ struct Cli {
     #[arg(long)]
     admin_api_bind: Option<String>,
 
+    /// Optional TCP bind address for the built-in localhost Web Admin Panel + `/setup` wizard
+    /// (default `127.0.0.1:40120`; pass `""` or `"off"` to disable).
+    #[arg(long)]
+    web_panel_bind: Option<String>,
+
+    /// Run guided first-run server setup (`server.toml` + `admin_token.txt`) and exit cleanly.
+    #[arg(long, default_value_t = false)]
+    init: bool,
+
+    /// Never prompt on stdin (generate safe default `server.toml` + `admin_token.txt` automatically).
+    #[arg(long, default_value_t = false)]
+    non_interactive: bool,
+
     /// Optional resource-based master server list URL (e.g. `http://127.0.0.1:30130`).
     #[arg(long)]
     masterlist_url: Option<String>,
@@ -96,6 +115,12 @@ fn main() -> Result<()> {
     install_ctrlc_handler();
 
     let cli = Cli::parse();
+
+    if cli.init {
+        run_init_setup(&cli)?;
+        return Ok(());
+    }
+
     let mut cfg = if cli.config.exists() {
         ServerConfig::load(&cli.config)
             .with_context(|| format!("failed to load {}", cli.config.display()))?
@@ -198,14 +223,50 @@ fn main() -> Result<()> {
     if let Some(api_bind) = cli.admin_api_bind {
         cfg.admin_api_bind = api_bind;
     }
+    if let Some(panel_bind) = cli.web_panel_bind {
+        let trimmed = panel_bind.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("off")
+            || trimmed.eq_ignore_ascii_case("disabled")
+        {
+            cfg.web_panel_bind = None;
+        } else {
+            cfg.web_panel_bind = Some(trimmed.to_owned());
+        }
+    }
+    let mut token_file_used: Option<PathBuf> = cli.admin_api_token_file.clone();
+    if cfg.web_panel_bind.is_some() && cfg.admin_api_token.is_none() {
+        let default_tok_path = PathBuf::from(DEFAULT_ADMIN_TOKEN_FILE);
+        match ensure_admin_token_file(&default_tok_path) {
+            Ok((tok, created)) => {
+                if created {
+                    tracing::info!(
+                        path = %default_tok_path.display(),
+                        "generated strong random admin token for built-in localhost Web Admin Panel"
+                    );
+                }
+                cfg.admin_api_token = Some(tok);
+                token_file_used = Some(default_tok_path);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    path = %default_tok_path.display(),
+                    %err,
+                    "could not create admin_token.txt; disabling built-in localhost Web Admin Panel"
+                );
+                cfg.web_panel_bind = None;
+            }
+        }
+    }
     if let Some(url) = cli.masterlist_url {
         cfg.masterlist_url = Some(url);
     }
     if cli.dev_loopback_admin {
         cfg.allow_loopback_admin = true;
     }
+    cfg.config_path = Some(cli.config.clone());
     if cfg.db_path.is_none() {
-        cfg.db_path = Some(PathBuf::from("cta_server.db"));
+        cfg.db_path = Some(resolve_default_db_path(Path::new(".")));
     }
     if cfg.bans_path.is_none() {
         cfg.bans_path = Some(PathBuf::from("bans.json"));
@@ -225,6 +286,23 @@ fn main() -> Result<()> {
     cfg.sanitize();
 
     let mut server = Server::bind(cfg).context("failed to bind UDP socket for americasm-server")?;
+    server.attach_log_buffer(global_log_buffer());
+
+    let panel_url = server
+        .web_panel_addr()
+        .map(|addr| format!("http://{addr}"));
+    let summary_card = format_startup_summary_card(
+        &server.config().name,
+        &server.local_addr().to_string(),
+        panel_url.as_deref(),
+        token_file_used.as_deref(),
+        server.config().db_path.as_deref(),
+        server.resource_manager().catalog().running().len(),
+        server.config().max_players,
+        server.config().profile,
+        server.config().onesync_population_mode,
+    );
+    let _ = writeln!(io::stdout(), "\n{summary_card}\n");
 
     tracing::info!(
         name = %server.config().name,
@@ -344,14 +422,121 @@ fn read_secret_file(path: &Path) -> io::Result<String> {
     Ok(trimmed)
 }
 
+fn run_init_setup(cli: &Cli) -> Result<()> {
+    let interactive = !cli.non_interactive && io::stdin().is_terminal();
+    let mut setup = SetupWizardConfig::default();
+    if let Some(ref name) = cli.name {
+        setup.name = name.clone();
+    }
+    if let Some(mp) = cli.max_players {
+        setup.max_players = mp;
+    }
+    if let Some(ref bind) = cli.bind {
+        setup.bind = bind.clone();
+    }
+    if let Some(ref panel) = cli.web_panel_bind {
+        setup.web_panel_bind = panel.clone();
+    }
+
+    if interactive {
+        let mut stdout = io::stdout();
+        let stdin = io::stdin();
+        let mut lock = stdin.lock();
+        let _ = writeln!(stdout, "\n=== AmericasM Guided Server Setup (--init) ===");
+
+        let ask = |lock: &mut io::StdinLock<'_>,
+                   stdout: &mut io::Stdout,
+                   label: &str,
+                   default: &str|
+         -> String {
+            let _ = write!(stdout, "{label} [{default}]: ");
+            let _ = stdout.flush();
+            let mut buf = String::new();
+            if lock.read_line(&mut buf).is_ok() {
+                let trimmed = buf.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.to_owned();
+                }
+            }
+            default.to_owned()
+        };
+
+        setup.name = ask(&mut lock, &mut stdout, "Server Name", &setup.name);
+        let preset_in = ask(
+            &mut lock,
+            &mut stdout,
+            "Preset (rp-starter / freeroam / blank-sandbox)",
+            &setup.preset.to_string(),
+        );
+        if let Ok(p) = preset_in.parse::<WorldPreset>() {
+            setup.preset = p;
+        }
+        let mp_in = ask(
+            &mut lock,
+            &mut stdout,
+            "Max Players (1..1024)",
+            &setup.max_players.to_string(),
+        );
+        if let Ok(n) = mp_in.parse::<u16>() {
+            setup.max_players = n.clamp(1, 1024);
+        }
+        let vis_in = ask(
+            &mut lock,
+            &mut stdout,
+            "Visibility (private / public / public-whitelisted)",
+            &setup.visibility.to_string(),
+        );
+        if let Ok(v) = vis_in.parse::<ServerVisibility>() {
+            setup.visibility = v;
+        }
+        setup.bind = ask(&mut lock, &mut stdout, "UDP Bind Address", &setup.bind);
+        let os_in = ask(
+            &mut lock,
+            &mut stdout,
+            "OneSync Population Mode (vehicles / full / off)",
+            &setup.onesync_population_mode.to_string(),
+        );
+        if let Ok(m) = os_in.parse::<OneSyncPopulationMode>() {
+            setup.onesync_population_mode = m;
+        }
+    }
+
+    let toml_text = render_server_toml(&setup);
+    std::fs::write(&cli.config, toml_text)
+        .with_context(|| format!("failed to write {}", cli.config.display()))?;
+    let token_path = cli
+        .config
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.join(DEFAULT_ADMIN_TOKEN_FILE))
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_ADMIN_TOKEN_FILE));
+    let (_token, created) = ensure_admin_token_file(&token_path)
+        .with_context(|| format!("failed to write {}", token_path.display()))?;
+
+    let _ = writeln!(
+        io::stdout(),
+        "AmericasM setup complete:\n  Config : {}\n  Token  : {} ({})\n  Panel  : http://{}\nRun `americasm-server` to start.",
+        cli.config.display(),
+        token_path.display(),
+        if created { "generated" } else { "existing" },
+        if setup.web_panel_bind.is_empty() {
+            "disabled"
+        } else {
+            &setup.web_panel_bind
+        },
+    );
+    Ok(())
+}
+
 fn init_logging() {
     let filter = EnvFilter::try_from_env("AMERICASM_LOG")
         .or_else(|_| EnvFilter::try_from_env("LARP_LOG"))
         .or_else(|_| EnvFilter::try_from_env("RUST_LOG"))
         .unwrap_or_else(|_| EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(false)
+    let _ = tracing_subscriber::registry()
+        .with(filter)
+        .with(tracing_subscriber::fmt::layer().with_target(false))
+        .with(LogRingLayer::new(global_log_buffer()))
         .try_init();
 }
 

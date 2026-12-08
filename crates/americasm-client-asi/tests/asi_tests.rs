@@ -3798,3 +3798,168 @@ fn v2_stability_hooks_slot_compaction_timescale_page_cache_and_zero_freeroam_see
         }
     }
 }
+
+#[test]
+fn v2_4_client_hot_reload_vfs_blocklist_server_ped_mirror_and_f8_resmon() {
+    use americasm::client_resources::{
+        ClientResourceManager, EVENT_RESOURCE_STOPPED, parse_resource_event_name,
+    };
+    use americasm::overlay_ui::{
+        InWorldHudSnapshot, OverlayCanvas, ResmonEntryRender, StandaloneOverlayUi,
+    };
+    use americasm::world_sync::{SERVER_PED_META_BAG_KEY, StandaloneWorldSync};
+    use americasm_proto::{BagTarget, BagValue, NetEntityId, PlayerId, StateBagStore};
+    use americasm_resources::{FileKind, IndexedFile, ResourceBundle};
+    use std::path::PathBuf;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "americasm_asi_v24_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let res_a = tmp.join("res-a");
+    let res_b = tmp.join("res-b");
+    std::fs::create_dir_all(res_a.join("client")).unwrap();
+    std::fs::create_dir_all(res_a.join("stream")).unwrap();
+    std::fs::create_dir_all(res_b.join("client")).unwrap();
+
+    // 1. Safe `stream/` VFS mounting + PSO/executable blocklist + single-resource stop isolation!
+    std::fs::write(
+        res_a.join("resource.toml"),
+        "[resource]\napi_version = 2\nname = \"res-a\"\nversion = \"1.0.0\"\n[capabilities]\nstream = true\n[scripts]\nclient = [\"client/main.lua\"]\n[stream]\nassets = [\"stream/car.yft\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        res_a.join("client/main.lua"),
+        "AddBlipForCoord(10.0, 20.0, 5.0, 'A')\nRegisterWorldMarker({ kind = 'cylinder', x = 10.0, y = 20.0, z = 5.0 })\nRegisterWorldText(10.0, 20.0, 6.0, '[E] A')\n",
+    )
+    .unwrap();
+    std::fs::write(res_a.join("stream/car.yft"), b"SAFE_VEHICLE_YFT_BYTES").unwrap();
+    let evil_pso = res_a.join("stream/evil.pso");
+    std::fs::write(&evil_pso, b"EVIL_SHADER_BYTES").unwrap();
+    let evil_hash = blake3::hash(b"EVIL_SHADER_BYTES").to_hex().to_string();
+
+    std::fs::write(
+        res_b.join("resource.toml"),
+        "[resource]\napi_version = 2\nname = \"res-b\"\nversion = \"1.0.0\"\n[scripts]\nclient = [\"client/main.lua\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        res_b.join("client/main.lua"),
+        "AddBlipForCoord(50.0, 60.0, 5.0, 'B')\n",
+    )
+    .unwrap();
+
+    let mut bundle_a = ResourceBundle::load_from_dir(&res_a).unwrap();
+    // Inject a forbidden `.pso` asset into bundle_a to prove VFS blocklist rejects it at mount time!
+    bundle_a.files.insert(
+        "stream/evil.pso".to_owned(),
+        IndexedFile {
+            rel_path: "stream/evil.pso".to_owned(),
+            blake3_hex: evil_hash,
+            size_bytes: 17,
+            kind: FileKind::StreamAsset,
+            disk_path: PathBuf::from(&evil_pso),
+        },
+    );
+    let bundle_b = ResourceBundle::load_from_dir(&res_b).unwrap();
+
+    let mut mgr = ClientResourceManager::new();
+    mgr.load_verified_bundle(bundle_a).expect("load res-a");
+    mgr.load_verified_bundle(bundle_b).expect("load res-b");
+
+    assert_eq!(mgr.loaded_count(), 2);
+    assert_eq!(mgr.active_blips().len(), 2);
+    assert_eq!(mgr.active_world_markers().len(), 1);
+    assert_eq!(mgr.active_world_texts().len(), 1);
+    assert_eq!(mgr.vfs_mounted_count(), 1, "only safe car.yft may mount; evil.pso must be rejected");
+    assert!(mgr.vfs().contains("stream/car.yft"));
+    assert!(!mgr.vfs().contains("stream/evil.pso"));
+
+    // Receiving `cta:resource_stopped` for `res-a` disposes ONLY `res-a` (blips/markers/texts/VFS) while `res-b` stays 100% live!
+    let stop_payload = br#"{"resource":"res-a","revision":2}"#;
+    assert_eq!(parse_resource_event_name(stop_payload).as_deref(), Some("res-a"));
+    let _ = mgr.dispatch_server_net_event(PlayerId::SERVER, EVENT_RESOURCE_STOPPED, stop_payload);
+    assert_eq!(mgr.loaded_count(), 1);
+    assert_eq!(mgr.owned_handle_count("res-a"), 0);
+    assert_eq!(mgr.active_blips().len(), 1, "res-b blip must stay intact");
+    assert_eq!(mgr.active_blips()[0].label, "B");
+    assert_eq!(mgr.active_world_markers().len(), 0);
+    assert_eq!(mgr.active_world_texts().len(), 0);
+    assert_eq!(mgr.vfs_mounted_count(), 0, "res-a VFS mount must unmount cleanly");
+
+    // Client resmon snapshot reports live loaded resource `res-b`.
+    let snap = mgr.resource_metrics_snapshot();
+    assert_eq!(snap.len(), 1);
+    assert_eq!(snap[0].0, "res-b");
+    assert_eq!(snap[0].2, 1);
+
+    // 2. Client `WorldSyncState` mirrors replicated `ServerPed` (`"ped:meta"`), deduplicates by NetEntityId,
+    //    tracks `world:pop_mode`, and cleans up completely on disconnect (`clear_tracking`).
+    let mut bags = StateBagStore::new();
+    let ped_id = NetEntityId(42);
+    bags.apply_authoritative(
+        BagTarget::Entity(ped_id),
+        SERVER_PED_META_BAG_KEY,
+        BagValue::Str(
+            r#"{"model":"0x000000001234abcd","pos":[10.5,20.5,5.0],"heading":1.5,"frozen":true,"invincible":true,"bucket":0,"scenario":"STAND","res":"v24-peds","meta":"clerk"}"#.to_owned(),
+        ),
+        true,
+    );
+    bags.apply_authoritative(
+        BagTarget::Global,
+        "world:pop_mode",
+        BagValue::Str("full".to_owned()),
+        true,
+    );
+    let mut ws = StandaloneWorldSync::default();
+    ws.sync_replicated_peds(&bags);
+    ws.sync_replicated_peds(&bags); // idempotent anti-cloning
+    assert_eq!(ws.replicated_ped_count(), 1);
+    assert_eq!(ws.onesync_pop_mode(), "full");
+    let ped = ws.replicated_peds().get(&ped_id).unwrap();
+    assert_eq!(ped.model_hash, 0x1234_abcd);
+    assert!(ped.frozen && ped.invincible);
+    assert_eq!(ped.scenario, "STAND");
+    ws.clear_tracking();
+    assert_eq!(ws.replicated_ped_count(), 0);
+
+    // 3. F8 console `resmon` command displays live client resource stats + toggles Flat Industrial HUD strip!
+    let mut ui = StandaloneOverlayUi::new("https://americasm.tech");
+    ui.enter_world();
+    let mut canvas = OverlayCanvas::new(1280, 720);
+    let hud = InWorldHudSnapshot {
+        connection_status: "Connected".to_owned(),
+        server_name: "V2.4 Test".to_owned(),
+        resmon_entries: vec![ResmonEntryRender {
+            name: "res-b".to_owned(),
+            avg_us: 42,
+            peak_us: 95,
+            memory_kb: 128,
+            handles: 3,
+            warnings: 0,
+        }],
+        ..InWorldHudSnapshot::default()
+    };
+    ui.render(&mut canvas, &hud);
+    assert!(!ui.resmon_hud_open);
+    assert_eq!(ui.execute_console_command("resmon"), None);
+    assert!(ui.resmon_hud_open);
+    assert!(
+        ui.console_logs
+            .iter()
+            .any(|l| l.contains("RESMON HUD: ON") && l.contains("42 / 480 US"))
+    );
+    assert!(ui.console_logs.iter().any(|l| l.contains("res-b")));
+    ui.render(&mut canvas, &hud);
+    // Verify the top-left Flat Industrial resmon HUD strip actually drew non-transparent pixels!
+    let idx = ((25 * 1280) + 25) * 4;
+    assert_eq!(canvas.pixels[idx + 3], 0xFF, "resmon HUD strip must render opaque Flat Industrial box");
+    assert_eq!(ui.execute_console_command("resmon off"), None);
+    assert!(!ui.resmon_hud_open);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

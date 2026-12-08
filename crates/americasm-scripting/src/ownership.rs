@@ -23,6 +23,7 @@ pub enum OwnedKind {
     WorldMarker(u32),
     WorldText(u32),
     WorldProp(NetEntityId),
+    ServerPed(NetEntityId),
     EphemeralVehicle(NetEntityId),
     NuiFrame(String),
     NuiCallback(String),

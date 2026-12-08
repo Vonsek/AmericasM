@@ -600,6 +600,13 @@ impl ClientTransport {
         &self.authenticated_manifests
     }
 
+    /// Removes a stopped resource's manifest entry from the authenticated manifest table so
+    /// subsequent client resource sync ticks do not resurrect unloaded resources.
+    pub fn remove_authenticated_manifest(&mut self, resource: &str) -> bool {
+        self.manifest_meta.remove(resource);
+        self.authenticated_manifests.remove(resource).is_some()
+    }
+
     /// Verifies raw bytes downloaded over HTTP against the BLAKE3 hash & size already
     /// authenticated inside the encrypted `LMP2` `ResourceManifest` control channel.
     pub fn verify_http_asset_bytes(&self, resource: &str, path: &str, bytes: &[u8]) -> bool {

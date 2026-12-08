@@ -164,12 +164,33 @@ impl WhitelistPatch {
     }
 }
 
+/// Partial update payload for `POST /v1/setup` (built-in txAdmin-style first-run web wizard).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SetupWizardPatch {
+    pub name: Option<String>,
+    pub preset: Option<String>,
+    pub max_players: Option<u16>,
+    pub visibility: Option<String>,
+    pub bind: Option<String>,
+    pub onesync_population_mode: Option<String>,
+}
+
+impl SetupWizardPatch {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// Parsed Admin REST request dispatched to [`crate::Server`] callback.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AdminApiRequest {
     Status,
     Players,
     Resources,
+    Resmon,
+    Logs { since: u64, limit: usize },
+    GetSetup,
+    SaveSetup { patch: SetupWizardPatch },
     Audit { limit: usize },
     Bans,
     GetSwitches,
@@ -216,11 +237,12 @@ struct AdminAuthFailureWindow {
     locked_until: Option<Instant>,
 }
 
-/// Strictly non-blocking bearer-token-authenticated Admin REST API server.
+/// Strictly non-blocking bearer-token-authenticated Admin REST API & optional built-in Web Panel server.
 pub struct AdminHttpServer {
     listener: TcpListener,
     local_addr: SocketAddr,
     token_hash: [u8; 32],
+    serve_web_ui: bool,
     ip_buckets: HashMap<IpAddr, TrackedAdminBucket>,
     auth_failures: HashMap<IpAddr, AdminAuthFailureWindow>,
     pending: Vec<PendingAdminConn>,
@@ -229,6 +251,16 @@ pub struct AdminHttpServer {
 impl AdminHttpServer {
     /// Binds a non-blocking Admin REST API listener requiring `Authorization: Bearer <token>`.
     pub fn bind(bind_addr: &str, token: &str) -> io::Result<Self> {
+        Self::bind_with_ui(bind_addr, token, false)
+    }
+
+    /// Binds the built-in localhost Web Admin Panel + `/setup` first-run web wizard listener
+    /// (Flat Industrial Design #2, strict CSP `default-src 'self'`, Bearer auth on `/v1/*`).
+    pub fn bind_web_panel(bind_addr: &str, token: &str) -> io::Result<Self> {
+        Self::bind_with_ui(bind_addr, token, true)
+    }
+
+    fn bind_with_ui(bind_addr: &str, token: &str, serve_web_ui: bool) -> io::Result<Self> {
         if token.trim().is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -243,6 +275,7 @@ impl AdminHttpServer {
             listener,
             local_addr,
             token_hash,
+            serve_web_ui,
             ip_buckets: HashMap::new(),
             auth_failures: HashMap::new(),
             pending: Vec::with_capacity(MAX_PENDING_ADMIN_CONNS),
@@ -533,18 +566,6 @@ impl AdminHttpServer {
         }
         let body_str = std::str::from_utf8(body_bytes).unwrap_or("");
 
-        // Per-IP brute-force lockout checked BEFORE accepting any Bearer token.
-        if self.is_auth_locked_out(ip, now) {
-            return build_json_response(429, r#"{"error":"auth throttled"}"#);
-        }
-
-        // Constant-time BLAKE3 bearer token verification on EVERY request!
-        let provided_token = extract_bearer_token(header_str).unwrap_or("");
-        if !verify_token_hash_ct(&self.token_hash, provided_token) {
-            let _ = self.record_auth_failure(ip, now);
-            return build_json_response(401, r#"{"error":"unauthorized"}"#);
-        }
-
         let Some(first_line) = header_str.lines().next() else {
             return build_json_response(400, r#"{"error":"empty request line"}"#);
         };
@@ -556,10 +577,71 @@ impl AdminHttpServer {
             None => (raw_target, None),
         };
 
+        // Public static UI assets when serving the built-in localhost Web Admin Panel / /setup wizard.
+        // Every `/v1/*` API route STILL requires constant-time BLAKE3 Bearer token verification below!
+        if self.serve_web_ui {
+            match (method, path) {
+                ("GET", "/" | "/index.html") => {
+                    return build_static_response(200, "text/html; charset=utf-8", BUILTIN_PANEL_HTML);
+                }
+                ("GET", "/setup") => {
+                    return build_static_response(200, "text/html; charset=utf-8", BUILTIN_SETUP_HTML);
+                }
+                ("GET", "/panel.css") => {
+                    return build_static_response(200, "text/css; charset=utf-8", BUILTIN_PANEL_CSS);
+                }
+                ("GET", "/panel.js") => {
+                    return build_static_response(
+                        200,
+                        "application/javascript; charset=utf-8",
+                        BUILTIN_PANEL_JS,
+                    );
+                }
+                ("GET", "/health") => {
+                    return build_json_response(
+                        200,
+                        r#"{"status":"ok","service":"americasm-server-panel"}"#,
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        // Per-IP brute-force lockout checked BEFORE accepting any Bearer token.
+        if self.is_auth_locked_out(ip, now) {
+            return build_json_response(429, r#"{"error":"auth throttled"}"#);
+        }
+
+        // Constant-time BLAKE3 bearer token verification on EVERY API request!
+        let provided_token = extract_bearer_token(header_str).unwrap_or("");
+        if !verify_token_hash_ct(&self.token_hash, provided_token) {
+            let _ = self.record_auth_failure(ip, now);
+            return build_json_response(401, r#"{"error":"unauthorized"}"#);
+        }
+
         let req = match (method, path) {
             ("GET", "/v1/status") => AdminApiRequest::Status,
             ("GET", "/v1/players") => AdminApiRequest::Players,
             ("GET", "/v1/resources") => AdminApiRequest::Resources,
+            ("GET", "/v1/resmon") => AdminApiRequest::Resmon,
+            ("GET", "/v1/logs") => {
+                let since = query
+                    .and_then(|q| parse_query_u64(q, "since"))
+                    .unwrap_or(0);
+                let limit = query
+                    .and_then(|q| parse_query_usize(q, "limit"))
+                    .unwrap_or(100)
+                    .clamp(1, 256);
+                AdminApiRequest::Logs { since, limit }
+            }
+            ("GET", "/v1/setup") => AdminApiRequest::GetSetup,
+            ("POST", "/v1/setup") => {
+                let patch = parse_setup_wizard_patch(body_str);
+                if patch.is_empty() {
+                    return build_json_response(400, r#"{"error":"missing valid setup fields"}"#);
+                }
+                AdminApiRequest::SaveSetup { patch }
+            }
             ("GET", "/v1/audit") => {
                 let limit = query
                     .and_then(|q| parse_query_usize(q, "limit"))
@@ -897,6 +979,17 @@ fn parse_query_usize(query: &str, key: &str) -> Option<usize> {
     None
 }
 
+fn parse_query_u64(query: &str, key: &str) -> Option<u64> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == key
+        {
+            return v.trim().parse::<u64>().ok();
+        }
+    }
+    None
+}
+
 /// Locates the value slice immediately following `"key" :` (skipping string values or escaped quotes
 /// that happen to equal `key`).
 fn find_json_field_value<'a>(json: &'a str, key: &str) -> Option<&'a str> {
@@ -1081,6 +1174,372 @@ fn build_json_response(status: u16, body: &str) -> Vec<u8> {
     out.extend_from_slice(body.as_bytes());
     out
 }
+
+fn build_static_response(status: u16, content_type: &str, body: &str) -> Vec<u8> {
+    let reason = match status {
+        200 => "OK",
+        404 => "Not Found",
+        _ => "Error",
+    };
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\n\
+         Content-Type: {content_type}\r\n\
+         Content-Length: {}\r\n\
+         Cache-Control: no-store\r\n\
+         X-Content-Type-Options: nosniff\r\n\
+         X-Frame-Options: DENY\r\n\
+         Content-Security-Policy: default-src 'self'; style-src 'self'; script-src 'self'; frame-ancestors 'none'\r\n\
+         Connection: close\r\n\r\n",
+        body.len()
+    );
+    let mut out = Vec::with_capacity(head.len() + body.len());
+    out.extend_from_slice(head.as_bytes());
+    out.extend_from_slice(body.as_bytes());
+    out
+}
+
+fn parse_setup_wizard_patch(body: &str) -> SetupWizardPatch {
+    SetupWizardPatch {
+        name: parse_json_str(body, "name")
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty() && s.len() <= MAX_STRING_LEN),
+        preset: parse_json_str(body, "preset")
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty()),
+        max_players: parse_json_u16(body, "max_players").filter(|&n| (1..=1024).contains(&n)),
+        visibility: parse_json_str(body, "visibility")
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty()),
+        bind: parse_json_str(body, "bind")
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty() && s.len() <= 64),
+        onesync_population_mode: parse_json_str(body, "onesync_population_mode")
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty()),
+    }
+}
+
+/// Built-in localhost Web Admin Panel HTML (Flat Industrial Design #2, strict CSP, zero inline JS).
+pub const BUILTIN_PANEL_HTML: &str = r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AmericasM Localhost Admin Panel</title>
+  <link rel="stylesheet" href="/panel.css">
+</head>
+<body data-page="panel">
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="logo">AM</span>
+        <div>
+          <h1>AmericasM Server Admin</h1>
+          <div id="srv-sub" class="muted">Built-in Localhost Control Plane</div>
+        </div>
+      </div>
+      <div class="actions">
+        <a href="/setup" class="btn">Setup Wizard</a>
+        <button id="btn-refresh" type="button" class="btn btn-primary">Refresh</button>
+      </div>
+    </header>
+
+    <section id="auth-card" class="card">
+      <h2>Authenticate (admin_token.txt)</h2>
+      <p class="muted">Paste the Bearer token from <code>admin_token.txt</code> in your server folder.</p>
+      <form id="auth-form" class="row" autocomplete="off">
+        <input id="token-input" type="password" class="input" placeholder="Admin Bearer token..." required>
+        <button type="submit" class="btn btn-primary">Connect</button>
+      </form>
+      <div id="auth-err" class="err hidden"></div>
+    </section>
+
+    <main id="panel-main" class="hidden">
+      <div class="kpis">
+        <div class="kpi"><div class="kpi-l">Players</div><div id="k-players" class="kpi-v">0 / 64</div></div>
+        <div class="kpi"><div class="kpi-l">Tick Health</div><div id="k-tick" class="kpi-v">25 Hz · 0 us</div></div>
+        <div class="kpi"><div class="kpi-l">Resources</div><div id="k-res" class="kpi-v">0</div></div>
+        <div class="kpi"><div class="kpi-l">Entities</div><div id="k-ent" class="kpi-v">0</div></div>
+      </div>
+
+      <section class="card">
+        <div class="card-h"><h2>Performance (resmon) &amp; Hot-Reload</h2></div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Resource</th><th>Avg (us)</th><th>Peak (us)</th><th>RAM (KiB)</th><th>Handles</th><th>Status</th><th>Actions</th></tr></thead>
+            <tbody id="resmon-rows"><tr><td colspan="7" class="muted">Loading...</td></tr></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-h"><h2>Live Console &amp; Log Stream</h2></div>
+        <div id="log-box" class="console-box"></div>
+        <form id="cmd-form" class="row" autocomplete="off">
+          <input id="cmd-input" type="text" class="input mono" placeholder="status | players | resources | restart <res>..." required>
+          <button type="submit" class="btn btn-primary">Run</button>
+        </form>
+      </section>
+    </main>
+  </div>
+  <script src="/panel.js"></script>
+</body>
+</html>
+"#;
+
+/// Built-in txAdmin-style First-Run Web Setup Wizard HTML (`/setup`, Flat Industrial Design #2).
+pub const BUILTIN_SETUP_HTML: &str = r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AmericasM First-Run Setup Wizard</title>
+  <link rel="stylesheet" href="/panel.css">
+</head>
+<body data-page="setup">
+  <div class="shell narrow">
+    <header class="topbar">
+      <div class="brand">
+        <span class="logo">AM</span>
+        <div>
+          <h1>AmericasM Setup Wizard</h1>
+          <div class="muted">Configure server.toml without editing files manually</div>
+        </div>
+      </div>
+      <a href="/" class="btn">Back to Admin Panel</a>
+    </header>
+
+    <section class="card">
+      <h2>Admin Token</h2>
+      <p class="muted">Required to read and save <code>server.toml</code> (copied from <code>admin_token.txt</code>).</p>
+      <div class="row">
+        <input id="setup-token" type="password" class="input" placeholder="Paste admin_token.txt value...">
+        <button id="setup-load-btn" type="button" class="btn">Load Current</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Server Profile</h2>
+      <form id="setup-form" class="stack">
+        <label class="field"><span>Server Name</span><input id="s-name" type="text" class="input" value="AmericasM Dedicated Server" required></label>
+        <label class="field"><span>Gameplay Preset</span>
+          <select id="s-preset" class="input">
+            <option value="rp-starter">rp-starter (Full 19-resource RP City)</option>
+            <option value="freeroam" selected>freeroam (Open Sandbox + Vehicles/Chat/Voice)</option>
+            <option value="blank-sandbox">blank-sandbox (Minimal Clean World)</option>
+          </select>
+        </label>
+        <div class="grid2">
+          <label class="field"><span>Max Players (1..1024)</span><input id="s-max" type="number" min="1" max="1024" class="input" value="64"></label>
+          <label class="field"><span>UDP Bind Address</span><input id="s-bind" type="text" class="input mono" value="0.0.0.0:30120"></label>
+        </div>
+        <div class="grid2">
+          <label class="field"><span>Visibility</span>
+            <select id="s-vis" class="input">
+              <option value="private">private (Direct Connect / LAN)</option>
+              <option value="public">public (Listed on americasm.tech)</option>
+              <option value="public-whitelisted">public-whitelisted (Listed + Whitelist)</option>
+            </select>
+          </label>
+          <label class="field"><span>OneSync Population Mode</span>
+            <select id="s-onesync" class="input">
+              <option value="vehicles" selected>vehicles (Synced parked &amp; street cars)</option>
+              <option value="full">full (Synced ambient vehicles + NPC peds)</option>
+              <option value="off">off (Server-spawned entities only)</option>
+            </select>
+          </label>
+        </div>
+        <button type="submit" class="btn btn-primary">Save Configuration</button>
+        <div id="setup-msg" class="muted"></div>
+      </form>
+    </section>
+  </div>
+  <script src="/panel.js"></script>
+</body>
+</html>
+"#;
+
+/// Built-in Flat Industrial Design #2 stylesheet (ZERO CSS `gradient(`!).
+pub const BUILTIN_PANEL_CSS: &str = r#"* { box-sizing: border-box; margin: 0; padding: 0; }
+body { background-color: #171A21; color: #E6ECF5; font-family: "Segoe UI", system-ui, sans-serif; font-size: 14px; line-height: 1.45; }
+.shell { max-width: 1120px; margin: 0 auto; padding: 20px; display: flex; flex-direction: column; gap: 16px; }
+.shell.narrow { max-width: 720px; }
+.topbar { display: flex; justify-content: space-between; align-items: center; gap: 12px; background-color: #161C24; border: 1px solid #2E3A4B; padding: 14px 16px; }
+.brand { display: flex; align-items: center; gap: 12px; }
+.logo { display: inline-flex; align-items: center; justify-content: center; width: 34px; height: 34px; background-color: #5B8E1C; color: #FFFFFF; font-weight: 700; border: 1px solid #6EAA24; }
+h1 { font-size: 18px; font-weight: 700; }
+h2 { font-size: 15px; font-weight: 700; margin-bottom: 8px; }
+.muted { color: #8B99AD; font-size: 13px; }
+.mono { font-family: Consolas, ui-monospace, monospace; }
+.hidden { display: none; }
+.err { color: #FCA5A5; margin-top: 8px; font-size: 13px; }
+.card { background-color: #1B222C; border: 1px solid #2E3A4B; padding: 16px; }
+.card-h { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
+.kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; }
+.kpi { background-color: #1B222C; border: 1px solid #2E3A4B; padding: 14px; }
+.kpi-l { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: #8B99AD; }
+.kpi-v { font-size: 20px; font-weight: 700; margin-top: 4px; font-variant-numeric: tabular-nums; }
+.row { display: flex; gap: 8px; align-items: center; margin-top: 8px; }
+.actions { display: flex; gap: 8px; align-items: center; }
+.stack { display: flex; flex-direction: column; gap: 12px; }
+.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.field { display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
+.input { background-color: #11161E; color: #E6ECF5; border: 1px solid #2E3A4B; padding: 8px 10px; font-size: 13px; flex: 1 1 auto; }
+.btn { display: inline-flex; align-items: center; justify-content: center; background-color: #232C39; color: #E6ECF5; border: 1px solid #2E3A4B; padding: 8px 12px; font-size: 13px; font-weight: 600; cursor: pointer; text-decoration: none; }
+.btn:hover { background-color: #2A3545; }
+.btn-primary { background-color: #5B8E1C; border-color: #6EAA24; color: #FFFFFF; }
+.btn-primary:hover { background-color: #6EAA24; }
+.btn-danger { background-color: #7F1D1D; border-color: #D94444; color: #FFFFFF; }
+.btn-sm { padding: 4px 8px; font-size: 12px; }
+.table-wrap { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
+th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid #2E3A4B; }
+th { background-color: #161C24; color: #8B99AD; font-size: 11px; text-transform: uppercase; }
+.console-box { background-color: #11161E; border: 1px solid #2E3A4B; height: 240px; overflow-y: auto; padding: 10px; font-family: Consolas, ui-monospace, monospace; font-size: 12px; }
+.log-row { white-space: pre-wrap; margin-bottom: 3px; }
+"#;
+
+/// Built-in localhost Web Admin Panel + `/setup` controller (zero `innerHTML`, strict CSP).
+pub const BUILTIN_PANEL_JS: &str = r#""use strict";
+(function () {
+  const page = document.body.dataset.page || "panel";
+  const KEY = "americasm_builtin_token";
+  let token = sessionStorage.getItem(KEY) || "";
+  let logSeq = 0;
+
+  function el(id) { return document.getElementById(id); }
+  async function api(method, path, body) {
+    const headers = { Authorization: "Bearer " + token };
+    const opts = { method: method, headers: headers, cache: "no-store" };
+    if (body !== undefined) {
+      headers["Content-Type"] = "application/json";
+      opts.body = JSON.stringify(body);
+    }
+    const res = await fetch(path, opts);
+    const data = await res.json().catch(function () { return {}; });
+    return { ok: res.ok, status: res.status, data: data };
+  }
+
+  if (page === "setup") {
+    const tokIn = el("setup-token");
+    if (token) { tokIn.value = token; }
+    async function loadSetup() {
+      token = tokIn.value.trim();
+      if (token) { sessionStorage.setItem(KEY, token); }
+      const r = await api("GET", "/v1/setup");
+      const msg = el("setup-msg");
+      if (!r.ok) { msg.textContent = "Auth failed (" + r.status + ")"; return; }
+      const d = r.data || {};
+      if (d.name) { el("s-name").value = d.name; }
+      if (d.preset) { el("s-preset").value = d.preset; }
+      if (d.max_players) { el("s-max").value = String(d.max_players); }
+      if (d.bind) { el("s-bind").value = d.bind; }
+      if (d.visibility) { el("s-vis").value = d.visibility; }
+      if (d.onesync_population_mode) { el("s-onesync").value = d.onesync_population_mode; }
+      msg.textContent = "Loaded current configuration.";
+    }
+    el("setup-load-btn").addEventListener("click", loadSetup);
+    el("setup-form").addEventListener("submit", async function (ev) {
+      ev.preventDefault();
+      token = tokIn.value.trim();
+      if (token) { sessionStorage.setItem(KEY, token); }
+      const r = await api("POST", "/v1/setup", {
+        name: el("s-name").value.trim(),
+        preset: el("s-preset").value,
+        max_players: Number(el("s-max").value) || 64,
+        bind: el("s-bind").value.trim(),
+        visibility: el("s-vis").value,
+        onesync_population_mode: el("s-onesync").value
+      });
+      el("setup-msg").textContent = r.ok ? "Saved configuration successfully." : ("Error: " + (r.data.error || r.status));
+    });
+    if (token) { loadSetup(); }
+    return;
+  }
+
+  function appendLog(text) {
+    const box = el("log-box");
+    const div = document.createElement("div");
+    div.className = "log-row";
+    div.textContent = String(text);
+    box.appendChild(div);
+    while (box.childNodes.length > 250) { box.removeChild(box.firstChild); }
+    box.scrollTop = box.scrollHeight;
+  }
+
+  async function refresh() {
+    if (!token) { return; }
+    const [st, rm, lg] = await Promise.all([
+      api("GET", "/v1/status"),
+      api("GET", "/v1/resmon"),
+      api("GET", "/v1/logs?since=" + logSeq + "&limit=80")
+    ]);
+    if (!st.ok) {
+      el("auth-card").classList.remove("hidden");
+      el("panel-main").classList.add("hidden");
+      el("auth-err").textContent = "Unauthorized (" + st.status + ")";
+      el("auth-err").classList.remove("hidden");
+      return;
+    }
+    el("auth-card").classList.add("hidden");
+    el("panel-main").classList.remove("hidden");
+    el("srv-sub").textContent = String(st.data.name || "AmericasM Server") + " · " + String(st.data.profile || "high");
+    el("k-players").textContent = String(st.data.players || 0) + " / " + String(st.data.max_players || 64);
+    el("k-res").textContent = String(st.data.running_resources || 0);
+    if (rm.ok && rm.data) {
+      el("k-tick").textContent = String(rm.data.tick_rate_hz || 25) + " Hz · " + Number(rm.data.tick_ema_us || 0).toFixed(1) + " us";
+      const ent = Number(rm.data.active_vehicles || 0) + Number(rm.data.active_world_props || 0) + Number(rm.data.active_server_peds || 0);
+      el("k-ent").textContent = String(ent);
+      const tbody = el("resmon-rows");
+      const rows = [];
+      for (const r of (rm.data.resources || [])) {
+        const tr = document.createElement("tr");
+        const cols = [r.name, Number(r.avg_us || 0).toFixed(1), String(r.peak_us || 0), Number(r.memory_kb || 0).toFixed(1), String(r.handles || 0), r.status || "running"];
+        for (const c of cols) { const td = document.createElement("td"); td.textContent = String(c); tr.appendChild(td); }
+        const tdA = document.createElement("td");
+        const bR = document.createElement("button"); bR.type = "button"; bR.className = "btn btn-sm"; bR.textContent = "Restart";
+        bR.addEventListener("click", async function () { await api("POST", "/v1/resource/restart", { resource: r.name }); refresh(); });
+        const bS = document.createElement("button"); bS.type = "button"; bS.className = "btn btn-sm btn-danger"; bS.textContent = "Stop";
+        bS.addEventListener("click", async function () { await api("POST", "/v1/resource/stop", { resource: r.name }); refresh(); });
+        tdA.appendChild(bR); tdA.appendChild(document.createTextNode(" ")); tdA.appendChild(bS);
+        tr.appendChild(tdA);
+        rows.push(tr);
+      }
+      if (rows.length === 0) {
+        const tr = document.createElement("tr"); const td = document.createElement("td"); td.colSpan = 7; td.className = "muted"; td.textContent = "No running resources."; tr.appendChild(td); rows.push(tr);
+      }
+      tbody.replaceChildren.apply(tbody, rows);
+    }
+    if (lg.ok && lg.data && Array.isArray(lg.data.entries)) {
+      if (typeof lg.data.latest_seq === "number" && lg.data.latest_seq > logSeq) { logSeq = lg.data.latest_seq; }
+      for (const e of lg.data.entries) {
+        appendLog("[" + String(e.level || "INFO") + "] [" + String(e.target || "server") + "] " + String(e.message || ""));
+      }
+    }
+  }
+
+  el("auth-form").addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    token = el("token-input").value.trim();
+    sessionStorage.setItem(KEY, token);
+    el("auth-err").classList.add("hidden");
+    refresh();
+  });
+  el("btn-refresh").addEventListener("click", refresh);
+  el("cmd-form").addEventListener("submit", async function (ev) {
+    ev.preventDefault();
+    const cmd = el("cmd-input").value.trim();
+    if (!cmd) { return; }
+    el("cmd-input").value = "";
+    appendLog("> " + cmd);
+    const r = await api("POST", "/v1/console", { command: cmd });
+    appendLog(r.ok ? String(r.data.output || "OK") : ("ERROR: " + String(r.data.error || r.status)));
+    refresh();
+  });
+  if (token) { refresh(); }
+  setInterval(refresh, 2500);
+})();
+"#;
 
 #[cfg(test)]
 mod tests {

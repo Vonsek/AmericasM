@@ -32,13 +32,14 @@ use americasm_script_lua::LuaScriptRuntime;
 use americasm_script_lua::sandbox::{DEFAULT_MEMORY_LIMIT_BYTES, LuaSandboxConfig};
 use americasm_scripting::{
     ClientWorldOp, EVENT_RPC_RESPONSE, InMemoryHostApi, LocalPlayerSnapshot,
-    MAX_NUI_CALLBACKS_PER_TICK, OutboundEvent, OwnedKind, ScriptBlip, ScriptEvent, ScriptHostApi,
-    ScriptRuntime, ScriptSide, ScriptValue, ScriptWorldMarker, ScriptWorldText, decode_script_args,
-    encode_script_args,
+    MAX_NUI_CALLBACKS_PER_TICK, OutboundEvent, OwnedKind, ResourceMetrics, ScriptBlip, ScriptEvent,
+    ScriptHostApi, ScriptRuntime, ScriptSide, ScriptValue, ScriptWorldMarker, ScriptWorldText,
+    decode_script_args, encode_script_args,
 };
-use americasm_vfs::{MountTable, ResourceCacheStore, vfs_budget_bytes};
+use americasm_vfs::{MountTable, ResourceCacheStore, StreamingManifest, vfs_budget_bytes};
 
 pub const EVENT_RESOURCE_HOT_RELOAD: &str = "cta:resource_hot_reload";
+pub const EVENT_RESOURCE_STOPPED: &str = "cta:resource_stopped";
 pub const MAX_TOAST_TEXT_CHARS: usize = 180;
 pub const MAX_HELP_TEXT_CHARS: usize = 160;
 
@@ -164,6 +165,7 @@ pub struct ClientResourceManager {
     runtime: LuaScriptRuntime,
     host: InMemoryHostApi,
     vfs: MountTable,
+    vfs_cache: Option<ResourceCacheStore>,
     nui: NuiManager,
     nui_attached_hwnd: usize,
     shared_bundles: Arc<RwLock<BTreeMap<String, ResourceBundle>>>,
@@ -201,6 +203,7 @@ impl ClientResourceManager {
             runtime: LuaScriptRuntime::new(ScriptSide::Client, sandbox),
             host: InMemoryHostApi::new(),
             vfs: MountTable::new(),
+            vfs_cache: None,
             nui: NuiManager::new_headless(),
             nui_attached_hwnd: 0,
             shared_bundles: Arc::new(RwLock::new(BTreeMap::new())),
@@ -227,6 +230,40 @@ impl ClientResourceManager {
 
     pub fn loaded_resources(&self) -> Vec<String> {
         self.runtime.loaded_resources()
+    }
+
+    /// Returns a read-only reference to the PSO-safe `stream/` VFS [`MountTable`].
+    pub fn vfs(&self) -> &MountTable {
+        &self.vfs
+    }
+
+    /// Returns the number of currently mounted PSO-safe `stream/` VFS assets.
+    pub fn vfs_mounted_count(&self) -> usize {
+        self.vfs.len()
+    }
+
+    /// Returns the deterministic `CStreaming` manifest of all mounted `stream/` assets.
+    pub fn vfs_streaming_manifest(&self) -> StreamingManifest {
+        self.vfs.streaming_manifest()
+    }
+
+    /// Returns live per-resource client Lua metrics `(name, metrics, owned_handles)` for `F8 resmon`.
+    pub fn resource_metrics_snapshot(&self) -> Vec<(String, ResourceMetrics, usize)> {
+        let mut names: Vec<String> = self.active_bundles.keys().cloned().collect();
+        for loaded in self.runtime.loaded_resources() {
+            if !names.contains(&loaded) {
+                names.push(loaded);
+            }
+        }
+        names.sort();
+        names
+            .into_iter()
+            .map(|name| {
+                let metrics = self.runtime.metrics(&name).unwrap_or_default();
+                let handles = self.host.owned_handle_count(&name);
+                (name, metrics, handles)
+            })
+            .collect()
     }
 
     /// Returns all active resource-owned coordinate blips registered via native `AddBlipForCoord`.
@@ -333,12 +370,74 @@ impl ClientResourceManager {
             let _ = self.host.dispose_resource(name);
         }
         let _ = self.nui.unregister_resource(name);
-        self.vfs.unmount_resource(name);
+        if let Some(cache) = &mut self.vfs_cache {
+            self.vfs.unmount_resource_with_cache(name, cache);
+        } else {
+            self.vfs.unmount_resource(name);
+        }
         self.active_bundles.remove(name);
         if let Ok(mut guard) = self.shared_bundles.write() {
             guard.remove(name);
         }
         let _ = self.drain_flush();
+    }
+
+    /// Handles a server-originated `cta:resource_stopped` event by deterministically stopping and
+    /// disposing ONLY `resource` without disconnecting or disturbing other running resources.
+    pub fn handle_resource_stopped(&mut self, resource: &str) -> bool {
+        let was_tracked = self.last_auth_manifest.remove(resource).is_some()
+            || self.active_bundles.contains_key(resource)
+            || self.runtime.loaded_resources().iter().any(|r| r == resource);
+        if was_tracked {
+            self.unload_resource(resource);
+            crate::diag_log::log("resource_stopped_live", &format!("resource={resource}"));
+        }
+        was_tracked
+    }
+
+    /// Handles a server-originated `cta:resource_hot_reload` event by unloading ONLY `resource`
+    /// and queueing a targeted BLAKE3 delta sync for that single resource (leaving all other
+    /// running resources, VMs, blips, markers, and NUI frames untouched, with zero disconnect!).
+    pub fn handle_resource_hot_reload(
+        &mut self,
+        resource: &str,
+        auth_manifests: &AuthenticatedManifestMap,
+    ) -> bool {
+        let Some(files) = auth_manifests.get(resource) else {
+            return false;
+        };
+        if self.active_bundles.contains_key(resource) {
+            self.unload_resource(resource);
+        }
+        self.last_auth_manifest
+            .insert(resource.to_owned(), files.clone());
+        let Some(asset_addr) = self.asset_http_addr else {
+            return false;
+        };
+        if self.cache_dir.as_os_str().is_empty() {
+            return false;
+        }
+        let mut target_map = AuthenticatedManifestMap::new();
+        target_map.insert(resource.to_owned(), files.clone());
+        self.generation = self.generation.wrapping_add(1);
+        let job = SyncJob {
+            asset_addr,
+            cache_dir: self.cache_dir.clone(),
+            profile: self.profile,
+            generation: self.generation,
+            auth_manifests: target_map,
+        };
+        if let Some(tx) = self.ensure_sync_worker()
+            && tx.send(job).is_ok()
+        {
+            self.syncing = true;
+            crate::diag_log::log(
+                "resource_hot_reload_start",
+                &format!("resource={resource} files={}", files.len()),
+            );
+            return true;
+        }
+        false
     }
 
     pub fn start_connect_sync(
@@ -350,6 +449,7 @@ impl ClientResourceManager {
         self.unload_all();
         let asset_addr = resolve_asset_http_addr(server_udp_addr);
         self.asset_http_addr = Some(asset_addr);
+        self.vfs_cache = ResourceCacheStore::open(&cache_dir, vfs_budget_bytes(profile)).ok();
         self.cache_dir = cache_dir;
         self.profile = profile;
         self.last_auth_manifest.clear();
@@ -358,23 +458,46 @@ impl ClientResourceManager {
     }
 
     pub fn sync_from_authenticated_manifests(&mut self, auth_manifests: &AuthenticatedManifestMap) {
-        if auth_manifests.is_empty() || self.cache_dir.as_os_str().is_empty() {
+        if self.cache_dir.as_os_str().is_empty() {
             return;
         }
         let Some(asset_addr) = self.asset_http_addr else {
             return;
         };
-        if auth_manifests == &self.last_auth_manifest {
+        // 1. Unload any resource removed from the authenticated manifest table without touching others.
+        let removed: Vec<String> = self
+            .last_auth_manifest
+            .keys()
+            .filter(|name| !auth_manifests.contains_key(*name))
+            .cloned()
+            .collect();
+        for name in removed {
+            self.last_auth_manifest.remove(&name);
+            self.unload_resource(&name);
+        }
+        if auth_manifests.is_empty() || auth_manifests == &self.last_auth_manifest {
             return;
         }
+        // 2. Compute strictly the changed/new resources so unchanged VMs & NUI frames stay live!
+        let mut delta_manifests = AuthenticatedManifestMap::new();
+        for (name, files) in auth_manifests {
+            let unchanged = self.last_auth_manifest.get(name) == Some(files)
+                && self.active_bundles.contains_key(name);
+            if !unchanged {
+                delta_manifests.insert(name.clone(), files.clone());
+            }
+        }
         self.last_auth_manifest = auth_manifests.clone();
+        if delta_manifests.is_empty() {
+            return;
+        }
         self.generation = self.generation.wrapping_add(1);
         let job = SyncJob {
             asset_addr,
             cache_dir: self.cache_dir.clone(),
             profile: self.profile,
             generation: self.generation,
-            auth_manifests: auth_manifests.clone(),
+            auth_manifests: delta_manifests.clone(),
         };
         if let Some(tx) = self.ensure_sync_worker()
             && tx.send(job).is_ok()
@@ -382,7 +505,11 @@ impl ClientResourceManager {
             self.syncing = true;
             crate::diag_log::log(
                 "resource_sync_start",
-                &format!("resources={} asset_http={asset_addr}", auth_manifests.len()),
+                &format!(
+                    "resources={} total={} asset_http={asset_addr}",
+                    delta_manifests.len(),
+                    auth_manifests.len()
+                ),
             );
             return;
         }
@@ -537,6 +664,12 @@ impl ClientResourceManager {
         name: &str,
         payload: &[u8],
     ) -> ClientScriptFlush {
+        if sender_id == PlayerId::SERVER && name == EVENT_RESOURCE_STOPPED {
+            if let Some(res_name) = parse_resource_event_name(payload) {
+                self.handle_resource_stopped(&res_name);
+            }
+            return self.drain_flush();
+        }
         if self.active_bundles.is_empty() {
             return ClientScriptFlush::default();
         }
@@ -676,9 +809,22 @@ impl ClientResourceManager {
         let stream_allowed =
             bundle.manifest.resource.api_version < 2 || bundle.manifest.capabilities.stream;
         if stream_allowed {
+            if self.vfs_cache.is_none() && !self.cache_dir.as_os_str().is_empty() {
+                self.vfs_cache =
+                    ResourceCacheStore::open(&self.cache_dir, vfs_budget_bytes(self.profile)).ok();
+            }
             for file in bundle.files.values() {
                 if file.kind == FileKind::StreamAsset {
-                    let _ = if !self.cache_dir.as_os_str().is_empty() {
+                    let res = if let Some(cache) = &mut self.vfs_cache {
+                        self.vfs.mount_file_pinned(
+                            &name,
+                            &file.rel_path,
+                            &file.blake3_hex,
+                            file.size_bytes,
+                            file.disk_path.clone(),
+                            cache,
+                        )
+                    } else if !self.cache_dir.as_os_str().is_empty() {
                         self.vfs.mount_file_in_root(
                             &name,
                             &file.rel_path,
@@ -696,6 +842,12 @@ impl ClientResourceManager {
                             file.disk_path.clone(),
                         )
                     };
+                    if let Err(err) = res {
+                        crate::diag_log::log(
+                            "vfs_mount_rejected",
+                            &format!("resource={name} path={} err={err}", file.rel_path),
+                        );
+                    }
                 }
             }
         }
@@ -905,6 +1057,19 @@ impl ClientResourceManager {
         }
         flush
     }
+}
+
+pub fn parse_resource_event_name(payload: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(payload).ok()?;
+    let key = "\"resource\":\"";
+    let start = text.find(key)? + key.len();
+    let rest = &text[start..];
+    let end = rest.find('"')?;
+    let name = rest[..end].trim();
+    if name.is_empty() || name.len() > 64 {
+        return None;
+    }
+    Some(name.to_owned())
 }
 
 pub fn sanitize_hud_text(raw: &str, max_chars: usize) -> String {

@@ -123,6 +123,24 @@ pub const CHARACTER_APPEARANCE_BAG_KEY: &str = "character:appearance";
 /// State bag key used for replicated server-authoritative `WorldProp` metadata (`BagTarget::Entity(id)`).
 pub const WORLD_PROP_META_BAG_KEY: &str = "prop:meta";
 
+/// State bag key used for replicated server-authoritative `ServerPed` metadata (`BagTarget::Entity(id)`).
+pub const SERVER_PED_META_BAG_KEY: &str = "ped:meta";
+
+/// Client-side tracked replicated `ServerPed` decoded from `BagTarget::Entity(id)` `"ped:meta"`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReplicatedServerPed {
+    pub net_id: NetEntityId,
+    pub model_hash: u64,
+    pub pos: [f32; 3],
+    pub heading: f32,
+    pub frozen: bool,
+    pub invincible: bool,
+    pub routing_bucket: u32,
+    pub scenario: String,
+    pub owner_resource: String,
+    pub meta_json: String,
+}
+
 /// Parsed clothing & appearance descriptor decoded from `character:appearance` state bag JSON.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ParsedAppearance {
@@ -244,6 +262,53 @@ pub fn parse_world_prop_meta_json(net_id: NetEntityId, json: &str) -> Option<Rep
         heading,
         frozen,
         routing_bucket,
+        owner_resource,
+        meta_json,
+    })
+}
+
+/// Parses replicated `ServerPed` `"ped:meta"` JSON produced by server `EntityAuthority`.
+pub fn parse_server_ped_meta_json(net_id: NetEntityId, json: &str) -> Option<ReplicatedServerPed> {
+    let trimmed = json.trim();
+    if !net_id.is_valid() || !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+        return None;
+    }
+    let model_hash = extract_json_string(trimmed, "model")
+        .and_then(|s| {
+            s.strip_prefix("0x")
+                .or_else(|| s.strip_prefix("0X"))
+                .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+                .or_else(|| s.parse::<u64>().ok())
+        })
+        .or_else(|| extract_json_u64(trimmed, "model"))?;
+    if model_hash == 0 {
+        return None;
+    }
+    let pos = extract_json_f32_triple(trimmed, "pos")?;
+    if !pos.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let heading = extract_json_f32(trimmed, "heading")
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0);
+    let frozen = extract_json_bool(trimmed, "frozen").unwrap_or(false);
+    let invincible = extract_json_bool(trimmed, "invincible").unwrap_or(false);
+    let routing_bucket = extract_json_u64(trimmed, "bucket")
+        .map(|v| v.min(u64::from(u32::MAX)) as u32)
+        .unwrap_or(0);
+    let scenario = extract_json_string(trimmed, "scenario").unwrap_or_default();
+    let owner_resource = extract_json_string(trimmed, "res").unwrap_or_default();
+    let meta_json = extract_json_string(trimmed, "meta").unwrap_or_default();
+
+    Some(ReplicatedServerPed {
+        net_id,
+        model_hash,
+        pos,
+        heading,
+        frozen,
+        invincible,
+        routing_bucket,
+        scenario,
         owner_resource,
         meta_json,
     })
@@ -1071,6 +1136,8 @@ pub struct StandaloneWorldSync {
     applied_appearances: HashMap<PlayerId, String>,
     local_appearance_ped_ptr: usize,
     replicated_props: BTreeMap<NetEntityId, ReplicatedWorldProp>,
+    replicated_peds: BTreeMap<NetEntityId, ReplicatedServerPed>,
+    onesync_pop_mode: String,
     last_friendly_attack_local_ped: usize,
     tick_counter: u64,
     // Reusable scratch buffers (zero per-tick heap allocations in steady state).
@@ -1169,6 +1236,47 @@ impl StandaloneWorldSync {
     /// Returns all currently replicated server-authoritative `WorldProp`s tracked on the client.
     pub fn replicated_props(&self) -> &BTreeMap<NetEntityId, ReplicatedWorldProp> {
         &self.replicated_props
+    }
+
+    /// Reconciles client-tracked replicated `ServerPed`s directly from `BagTarget::Entity(id)`
+    /// `"ped:meta"` state bags (anti-cloning 1:1 `NetEntityId` map + removal on delete/disconnect)
+    /// and caches the server's active `world:pop_mode` (`"off" | "vehicles" | "full"`).
+    pub fn sync_replicated_peds(&mut self, state_bags: &StateBagStore) {
+        let mut next: BTreeMap<NetEntityId, ReplicatedServerPed> = BTreeMap::new();
+        for delta in state_bags.replicated_snapshot() {
+            if let BagTarget::Entity(net_id) = delta.target
+                && delta.key == SERVER_PED_META_BAG_KEY
+                && let BagValue::Str(ref json) = delta.value
+                && let Some(ped) = parse_server_ped_meta_json(net_id, json)
+            {
+                next.insert(net_id, ped);
+            } else if delta.target == BagTarget::Global
+                && delta.key == "world:pop_mode"
+                && let BagValue::Str(ref mode) = delta.value
+            {
+                self.onesync_pop_mode = mode.clone();
+            }
+        }
+        self.replicated_peds = next;
+    }
+
+    /// Returns all currently replicated server-authoritative `ServerPed`s tracked on the client.
+    pub fn replicated_peds(&self) -> &BTreeMap<NetEntityId, ReplicatedServerPed> {
+        &self.replicated_peds
+    }
+
+    /// Returns the number of replicated server-authoritative NPC peds currently tracked.
+    pub fn replicated_ped_count(&self) -> usize {
+        self.replicated_peds.len()
+    }
+
+    /// Returns the server's active OneSync population mode (`"off" | "vehicles" | "full"`).
+    pub fn onesync_pop_mode(&self) -> &str {
+        if self.onesync_pop_mode.is_empty() {
+            "vehicles"
+        } else {
+            &self.onesync_pop_mode
+        }
     }
 
     /// Returns the live tracked vehicle pointer for a server `NetEntityId`, if spawned.
@@ -1513,8 +1621,9 @@ impl StandaloneWorldSync {
         self.active_anims
             .retain(|pid, _| Some(*pid) == local_player_id || self.avatars.contains_key(pid));
 
-        // 7. Reconcile replicated `WorldProp` entries from `BagTarget::Entity(id)` `"prop:meta"`.
+        // 7. Reconcile replicated `WorldProp` and `ServerPed` entries from State Bags.
         self.sync_replicated_props(state_bags);
+        self.sync_replicated_peds(state_bags);
     }
 
     /// OneSync ambient vehicle sync (1 Hz on main script thread):
@@ -1645,6 +1754,8 @@ impl StandaloneWorldSync {
         self.applied_appearances.clear();
         self.local_appearance_ped_ptr = 0;
         self.replicated_props.clear();
+        self.replicated_peds.clear();
+        self.onesync_pop_mode.clear();
         self.last_friendly_attack_local_ped = 0;
         release_world_env(title.base, &ws, &title.extended_sync, &mut self.env);
     }
@@ -1666,6 +1777,8 @@ impl StandaloneWorldSync {
         self.applied_appearances.clear();
         self.local_appearance_ped_ptr = 0;
         self.replicated_props.clear();
+        self.replicated_peds.clear();
+        self.onesync_pop_mode.clear();
         self.last_friendly_attack_local_ped = 0;
         self.env = EnvSyncState::default();
     }

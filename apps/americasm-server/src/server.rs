@@ -47,17 +47,22 @@ use crate::admin_http::{
 use crate::asset_http::AssetHttpServer;
 use crate::bans::{BanEntry, BanList, canonicalize_ip};
 use crate::character_store::{CHARACTER_BAG_KEY, CharacterStore};
-use crate::config::{ServerConfig, resolve_client_build_hash};
+use crate::config::{
+    OneSyncPopulationMode, ServerConfig, ServerVisibility, SetupWizardConfig, WorldPreset,
+    render_server_toml, resolve_client_build_hash,
+};
 use crate::db::{PersistedWorldProp, PersistedWorldVehicle, ServerDb, ServerDbHandle};
 use crate::economy::{ECONOMY_BAG_KEY, EconomyStore, PlayerAccount};
 use crate::entity_authority::{
-    EntityAuthority, ONESYNC_ZONE_RADIUS_M, VEHICLE_FLAG_AMBIENT_PROMOTE, VehicleAuthError,
-    WORLD_PROP_META_BAG_KEY, WorldProp,
+    EntityAuthority, MAX_AMBIENT_VEHICLES_PER_ZONE, MAX_SERVER_PEDS_PER_ZONE,
+    ONESYNC_ZONE_RADIUS_M, SERVER_PED_META_BAG_KEY, ServerPed, VEHICLE_FLAG_AMBIENT_PROMOTE,
+    VehicleAuthError, WORLD_PROP_META_BAG_KEY, WorldProp,
 };
 use crate::interest::{CREATOR_ROUTING_BUCKET_BASE, DEFAULT_ROUTING_BUCKET};
 use crate::lag_comp::LagCompensator;
+use crate::log_buffer::LogRingBuffer;
 use crate::rcon::RconServer;
-use crate::resource_mgr::{EVENT_RESOURCE_HOT_RELOAD, ResourceManager};
+use crate::resource_mgr::{EVENT_RESOURCE_HOT_RELOAD, EVENT_RESOURCE_STOPPED, ResourceManager};
 use crate::security::{
     AnticheatViolation, ClientGuard, IpGuard, MAX_WORLD_XY, MAX_WORLD_Z, MIN_WORLD_Z, StrikeAction,
     TokenBucket, is_authorized_admin,
@@ -1406,11 +1411,17 @@ pub struct Server {
     economy: EconomyStore,
     economy_bridge: Arc<ServerEconomyBridge>,
     audit_log: AdminAuditLog,
+    log_buffer: Arc<LogRingBuffer>,
+    tick_ema_us: f64,
+    tick_samples_us: [u64; 64],
+    tick_sample_idx: usize,
+    tick_sample_count: usize,
     voice_router: VoiceRouter,
     webhook: WebhookDispatcher,
     resource_mgr: ResourceManager,
     asset_http: Option<AssetHttpServer>,
     admin_http: Option<AdminHttpServer>,
+    web_panel: Option<AdminHttpServer>,
     rcon: Option<RconServer>,
     heartbeat_tx: Option<SyncSender<SignedHeartbeat>>,
     last_heartbeat_sent: Option<Instant>,
@@ -1632,6 +1643,12 @@ impl Server {
             }
             _ => None,
         };
+        let web_panel = match (&config.web_panel_bind, &config.admin_api_token) {
+            (Some(bind), Some(tok)) if !bind.trim().is_empty() && !tok.trim().is_empty() => {
+                Some(AdminHttpServer::bind_web_panel(bind, tok)?)
+            }
+            _ => None,
+        };
         let webhook = WebhookDispatcher::new(config.webhook_allowed_hosts.clone());
         let economy_bridge = Arc::new(ServerEconomyBridge::new(
             economy.accounts().cloned().collect(),
@@ -1813,11 +1830,17 @@ impl Server {
             economy,
             economy_bridge,
             audit_log,
+            log_buffer: Arc::new(LogRingBuffer::new()),
+            tick_ema_us: 0.0,
+            tick_samples_us: [0u64; 64],
+            tick_sample_idx: 0,
+            tick_sample_count: 0,
             voice_router: VoiceRouter::default(),
             webhook,
             resource_mgr,
             asset_http,
             admin_http,
+            web_panel,
             rcon,
             heartbeat_tx,
             last_heartbeat_sent: None,
@@ -2000,6 +2023,11 @@ impl Server {
 
     pub fn admin_http_addr(&self) -> Option<SocketAddr> {
         self.admin_http.as_ref().map(AdminHttpServer::local_addr)
+    }
+
+    /// Returns the bound address of the built-in localhost Web Admin Panel + `/setup` wizard, if enabled.
+    pub fn web_panel_addr(&self) -> Option<SocketAddr> {
+        self.web_panel.as_ref().map(AdminHttpServer::local_addr)
     }
 
     pub fn economy(&self) -> &EconomyStore {
@@ -2464,11 +2492,27 @@ impl Server {
         let started = self.resource_mgr.start(name).map_err(|e| e.to_string())?;
         self.flush_script_outputs(now);
         if !started.is_empty() {
+            self.log_buffer.push(
+                "INFO",
+                "resources",
+                format!("started resources: {}", started.join(", ")),
+            );
             self.manifest_revision = self.manifest_revision.wrapping_add(1).max(1);
             for res in &started {
                 for pkt in self.build_resource_manifest_packets(Some(res)) {
                     self.broadcast_reliable(ReliableMsg::ResourceManifest(pkt), None, now);
                 }
+                let payload = self.build_resource_started_payload(res);
+                self.broadcast_reliable(
+                    ReliableMsg::NetEvent {
+                        target: EventTarget::Broadcast,
+                        sender_id: PlayerId::SERVER,
+                        name: EVENT_RESOURCE_HOT_RELOAD.to_owned(),
+                        payload,
+                    },
+                    None,
+                    now,
+                );
             }
         }
         Ok(started)
@@ -2481,26 +2525,65 @@ impl Server {
         let started = self.resource_mgr.ensure(name).map_err(|e| e.to_string())?;
         self.flush_script_outputs(now);
         if !started.is_empty() {
+            self.log_buffer.push(
+                "INFO",
+                "resources",
+                format!("started resources: {}", started.join(", ")),
+            );
             self.manifest_revision = self.manifest_revision.wrapping_add(1).max(1);
             for res in &started {
                 for pkt in self.build_resource_manifest_packets(Some(res)) {
                     self.broadcast_reliable(ReliableMsg::ResourceManifest(pkt), None, now);
                 }
+                let payload = self.build_resource_started_payload(res);
+                self.broadcast_reliable(
+                    ReliableMsg::NetEvent {
+                        target: EventTarget::Broadcast,
+                        sender_id: PlayerId::SERVER,
+                        name: EVENT_RESOURCE_HOT_RELOAD.to_owned(),
+                        payload,
+                    },
+                    None,
+                    now,
+                );
             }
         }
         Ok(started)
     }
 
-    /// Stops a running resource and unloads its Lua 5.4 VM.
+    /// Stops a running resource, disposes its owned handles, and broadcasts
+    /// `cta:resource_stopped` so connected clients unload ONLY that resource without disconnecting.
     pub fn stop_resource(&mut self, name: &str) -> Result<bool, String> {
+        let now = Instant::now();
         self.sync_script_snapshot();
         let stopped = self.resource_mgr.stop(name).map_err(|e| e.to_string())?;
-        self.flush_script_outputs(Instant::now());
+        self.flush_script_outputs(now);
+        if stopped {
+            self.log_buffer
+                .push("INFO", "resources", format!("stopped resource '{name}'"));
+            self.manifest_revision = self.manifest_revision.wrapping_add(1).max(1);
+            let payload = format!(
+                r#"{{"resource":"{}","revision":{}}}"#,
+                escape_json_str(name),
+                self.manifest_revision
+            )
+            .into_bytes();
+            self.broadcast_reliable(
+                ReliableMsg::NetEvent {
+                    target: EventTarget::Broadcast,
+                    sender_id: PlayerId::SERVER,
+                    name: EVENT_RESOURCE_STOPPED.to_owned(),
+                    payload,
+                },
+                None,
+                now,
+            );
+        }
         Ok(stopped)
     }
 
     /// Restarts (hot-reloads) a resource, broadcasting its LMP2-authenticated `ResourceManifest`
-    /// and BLAKE3 delta JSON to connected clients.
+    /// and BLAKE3 delta JSON to connected clients without disconnecting them.
     pub fn restart_resource(
         &mut self,
         name: &str,
@@ -2509,11 +2592,26 @@ impl Server {
         self.sync_script_snapshot();
         let diff = self.resource_mgr.restart(name).map_err(|e| e.to_string())?;
         self.flush_script_outputs(now);
+        self.log_buffer.push(
+            "INFO",
+            "resources",
+            format!(
+                "restarted resource '{name}' (added={}, modified={}, removed={})",
+                diff.added.len(),
+                diff.modified.len(),
+                diff.removed.len()
+            ),
+        );
         self.manifest_revision = self.manifest_revision.wrapping_add(1).max(1);
         for pkt in self.build_resource_manifest_packets(Some(name)) {
             self.broadcast_reliable(ReliableMsg::ResourceManifest(pkt), None, now);
         }
-        let payload = diff.to_client_json().into_bytes();
+        let base_json = diff.to_client_json();
+        let payload = if let Some(rest) = base_json.strip_prefix('{') {
+            format!(r#"{{"revision":{},{rest}"#, self.manifest_revision).into_bytes()
+        } else {
+            base_json.into_bytes()
+        };
         self.broadcast_reliable(
             ReliableMsg::NetEvent {
                 target: EventTarget::Broadcast,
@@ -2525,6 +2623,28 @@ impl Server {
             now,
         );
         Ok(diff)
+    }
+
+    fn build_resource_started_payload(&self, res_name: &str) -> Vec<u8> {
+        let mut changed = Vec::new();
+        if let Some(bundle) = self.resource_mgr.catalog().running().get(res_name) {
+            for f in bundle.client_files() {
+                changed.push(format!(
+                    r#"{{"path":"{}","blake3":"{}","size":{},"kind":"{}"}}"#,
+                    escape_json_str(&f.rel_path),
+                    f.blake3_hex,
+                    f.size_bytes,
+                    f.kind.as_str(),
+                ));
+            }
+        }
+        format!(
+            r#"{{"revision":{},"resource":"{}","changed":[{}],"removed":[]}}"#,
+            self.manifest_revision,
+            escape_json_str(res_name),
+            changed.join(","),
+        )
+        .into_bytes()
     }
 
     fn sync_player_economy_bag(&mut self, player_id: PlayerId, cta_id: &str, now: Instant) {
@@ -2629,6 +2749,98 @@ impl Server {
                         running.join(","),
                         discovered.join(","),
                         metrics.join(","),
+                    ),
+                )
+            }
+            AdminApiRequest::Resmon => (200, self.resmon_json()),
+            AdminApiRequest::Logs { since, limit } => {
+                (200, self.log_buffer.to_json_since(since, limit))
+            }
+            AdminApiRequest::GetSetup => (
+                200,
+                format!(
+                    r#"{{"name":"{}","preset":"{}","max_players":{},"visibility":"{}","bind":"{}","onesync_population_mode":"{}","web_panel_bind":"{}"}}"#,
+                    escape_json_str(&self.config.name),
+                    self.config.preset,
+                    self.config.max_players,
+                    self.config.visibility,
+                    escape_json_str(&self.config.bind),
+                    self.config.onesync_population_mode,
+                    escape_json_str(self.config.web_panel_bind.as_deref().unwrap_or("")),
+                ),
+            ),
+            AdminApiRequest::SaveSetup { patch } => {
+                if let Some(name) = patch.name {
+                    self.config.name = name;
+                }
+                if let Some(preset_str) = patch.preset
+                    && let Ok(p) = preset_str.parse::<WorldPreset>()
+                {
+                    self.config.preset = p;
+                }
+                if let Some(mp) = patch.max_players {
+                    self.config.max_players = mp.clamp(1, americasm_proto::MAX_ALLOWED_PLAYERS);
+                }
+                if let Some(vis_str) = patch.visibility
+                    && let Ok(v) = vis_str.parse::<ServerVisibility>()
+                {
+                    self.config.visibility = v;
+                    self.config.whitelist_only = v == ServerVisibility::PublicWhitelisted;
+                }
+                if let Some(bind) = patch.bind {
+                    self.config.bind = bind;
+                }
+                if let Some(mode_str) = patch.onesync_population_mode
+                    && let Ok(mode) = mode_str.parse::<OneSyncPopulationMode>()
+                {
+                    self.config.onesync_population_mode = mode;
+                }
+                let mut saved_file = false;
+                if let Some(cfg_path) = &self.config.config_path {
+                    let setup = SetupWizardConfig {
+                        name: self.config.name.clone(),
+                        preset: self.config.preset,
+                        max_players: self.config.max_players,
+                        visibility: self.config.visibility,
+                        bind: self.config.bind.clone(),
+                        onesync_population_mode: self.config.onesync_population_mode,
+                        web_panel_bind: self
+                            .config
+                            .web_panel_bind
+                            .clone()
+                            .unwrap_or_default(),
+                    };
+                    let toml_text = render_server_toml(&setup);
+                    if std::fs::write(cfg_path, toml_text).is_ok() {
+                        saved_file = true;
+                    }
+                }
+                self.audit_log.record(
+                    "admin_http",
+                    "setup",
+                    "server.toml",
+                    format!("saved_file={saved_file}"),
+                );
+                self.log_buffer.push(
+                    "INFO",
+                    "setup",
+                    format!(
+                        "updated server setup (name={}, preset={}, max_players={}, onesync={}, saved_file={saved_file})",
+                        self.config.name,
+                        self.config.preset,
+                        self.config.max_players,
+                        self.config.onesync_population_mode
+                    ),
+                );
+                (
+                    200,
+                    format!(
+                        r#"{{"ok":true,"saved_file":{saved_file},"name":"{}","preset":"{}","max_players":{},"visibility":"{}","onesync_population_mode":"{}"}}"#,
+                        escape_json_str(&self.config.name),
+                        self.config.preset,
+                        self.config.max_players,
+                        self.config.visibility,
+                        self.config.onesync_population_mode,
                     ),
                 )
             }
@@ -2860,6 +3072,8 @@ impl Server {
         let flush = self.resource_mgr.drain_flush();
         for (res, msg) in flush.logs {
             tracing::info!(resource = %res, "[Lua] {msg}");
+            self.log_buffer
+                .push("INFO", &format!("lua:{res}"), &msg);
         }
         for op in flush.routing_bucket_ops {
             match op {
@@ -3248,6 +3462,53 @@ impl Server {
                         if removed.persist {
                             self.world_props_dirty = true;
                         }
+                    }
+                }
+                ServerWorldOp::SpawnServerPed {
+                    resource,
+                    net_id,
+                    model_hash,
+                    pos,
+                    heading,
+                    opts,
+                } => {
+                    if let Some(ped) = self.entity_authority.spawn_server_ped(
+                        net_id,
+                        model_hash,
+                        pos,
+                        heading,
+                        opts.routing_bucket,
+                        opts.frozen,
+                        opts.invincible,
+                        opts.scenario,
+                        resource,
+                        opts.meta_json,
+                        &mut self.next_vehicle_id,
+                    ) {
+                        let meta = ped.to_state_bag_json();
+                        if let Some(delta) = self.state_bags.apply_authoritative_if_changed(
+                            BagTarget::Entity(ped.net_id),
+                            SERVER_PED_META_BAG_KEY,
+                            BagValue::Str(meta),
+                            true,
+                        ) {
+                            self.pending_state_bag_deltas
+                                .insert((delta.target, delta.key.clone()), delta);
+                        }
+                        self.resource_mgr.sync_next_entity_id(self.next_vehicle_id);
+                    }
+                }
+                ServerWorldOp::DeleteServerPed { net_id } => {
+                    if self.entity_authority.delete_server_ped(net_id).is_some()
+                        && let Some(delta) = self.state_bags.apply_authoritative_if_changed(
+                            BagTarget::Entity(net_id),
+                            SERVER_PED_META_BAG_KEY,
+                            BagValue::Null,
+                            true,
+                        )
+                    {
+                        self.pending_state_bag_deltas
+                            .insert((delta.target, delta.key.clone()), delta);
                     }
                 }
             }
@@ -4358,6 +4619,7 @@ impl Server {
 
         // 3. Broadcast tick (fixed-phase deadline prevents sawtooth jitter; clamp only on >2 tick overrun).
         if now.saturating_duration_since(self.last_broadcast) >= self.tick_interval {
+            let tick_started = Instant::now();
             self.last_broadcast += self.tick_interval;
             if now.saturating_duration_since(self.last_broadcast) > self.tick_interval * 2 {
                 self.last_broadcast = now;
@@ -4369,6 +4631,8 @@ impl Server {
             self.step_world_sync(now);
             self.flush_pending_state_bags(now);
             self.broadcast_snapshots_and_vehicles(now);
+            let elapsed_us = tick_started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+            self.record_tick_sample_us(elapsed_us);
         }
 
         // 4. Retransmit unacked reliable packets & flush dirty acks (0 allocations in steady state).
@@ -4435,6 +4699,12 @@ impl Server {
         if let Some(mut api) = self.admin_http.take() {
             api.poll(now, |req| self.handle_admin_api_request(req));
             self.admin_http = Some(api);
+        }
+
+        // 5d. Poll built-in localhost Web Admin Panel + `/setup` wizard (when enabled).
+        if let Some(mut panel) = self.web_panel.take() {
+            panel.poll(now, |req| self.handle_admin_api_request(req));
+            self.web_panel = Some(panel);
         }
 
         // 6. Periodic signed heartbeat to configured resource-based masterlist (non-blocking).
@@ -5152,6 +5422,8 @@ impl Server {
         // Flush any logs/state bags/other deferral actions emitted during `playerConnecting`.
         for (res, msg) in flush.logs {
             tracing::info!(resource = %res, "[Lua] {msg}");
+            self.log_buffer
+                .push("INFO", &format!("lua:{res}"), &msg);
         }
         for (target, key, val, replicated) in flush.dirty_state_bags {
             if let Some(delta) = self
@@ -5520,11 +5792,16 @@ impl Server {
             let mut batch_bytes = 0usize;
             for delta in self.state_bags.replicated_snapshot() {
                 if let BagTarget::Entity(nid) = delta.target
-                    && delta.key == WORLD_PROP_META_BAG_KEY
-                    && self
-                        .entity_authority
-                        .world_prop(nid)
-                        .is_some_and(|p| p.routing_bucket != initial_bucket)
+                    && ((delta.key == WORLD_PROP_META_BAG_KEY
+                        && self
+                            .entity_authority
+                            .world_prop(nid)
+                            .is_some_and(|p| p.routing_bucket != initial_bucket))
+                        || (delta.key == SERVER_PED_META_BAG_KEY
+                            && self
+                                .entity_authority
+                                .server_ped(nid)
+                                .is_some_and(|p| p.routing_bucket != initial_bucket)))
                 {
                     continue;
                 }
@@ -7438,12 +7715,21 @@ impl Server {
         let mut bucket_pending: BTreeMap<u32, Vec<StateBagDelta>> = BTreeMap::new();
         for (_, delta) in pending {
             if let BagTarget::Entity(nid) = delta.target
-                && delta.key == WORLD_PROP_META_BAG_KEY
                 && !matches!(delta.value, BagValue::Null)
+                && delta.key == WORLD_PROP_META_BAG_KEY
                 && let Some(prop) = self.entity_authority.world_prop(nid)
             {
                 bucket_pending
                     .entry(prop.routing_bucket)
+                    .or_default()
+                    .push(delta);
+            } else if let BagTarget::Entity(nid) = delta.target
+                && !matches!(delta.value, BagValue::Null)
+                && delta.key == SERVER_PED_META_BAG_KEY
+                && let Some(ped) = self.entity_authority.server_ped(nid)
+            {
+                bucket_pending
+                    .entry(ped.routing_bucket)
                     .or_default()
                     .push(delta);
             } else {
@@ -8466,16 +8752,126 @@ impl Server {
         self.entity_authority.world_prop(net_id)
     }
 
-    /// Assigns OneSync zone population ownership (`"world:pop_owner"` replicated player State Bag).
-    ///
-    /// Within each 250 m spatial zone (scoped by routing bucket), at most ONE player (lowest
-    /// `PlayerId`) receives `world:pop_owner = true` — and ONLY while fewer than 6 synced server
-    /// vehicles exist within `ONESYNC_ZONE_RADIUS_M`. Once a zone is populated (or when another
-    /// player joins / relogs), `world:pop_owner = false` instructs clients to suppress local random
-    /// vehicle spawns and render the exact server-synced vehicles instead.
+    /// Returns the count of active server-authoritative replicated `ServerPed`s.
+    pub fn server_ped_count(&self) -> usize {
+        self.entity_authority.server_ped_count()
+    }
+
+    /// Returns a read-only view of a tracked `ServerPed` by `NetEntityId`.
+    pub fn server_ped(&self, net_id: NetEntityId) -> Option<&ServerPed> {
+        self.entity_authority.server_ped(net_id)
+    }
+
+    /// Replaces the live [`LogRingBuffer`] (used by `main.rs` to share the tracing layer's buffer).
+    pub fn attach_log_buffer(&mut self, buf: Arc<LogRingBuffer>) {
+        self.log_buffer = buf;
+    }
+
+    /// Returns a reference to this server's bounded live [`LogRingBuffer`].
+    pub fn log_buffer(&self) -> &Arc<LogRingBuffer> {
+        &self.log_buffer
+    }
+
+    /// Records a single tick duration sample in microseconds for `GET /v1/resmon`.
+    fn record_tick_sample_us(&mut self, us: u64) {
+        if self.tick_sample_count == 0 {
+            self.tick_ema_us = us as f64;
+        } else {
+            self.tick_ema_us = self.tick_ema_us * 0.9 + (us as f64) * 0.1;
+        }
+        self.tick_samples_us[self.tick_sample_idx] = us;
+        self.tick_sample_idx = (self.tick_sample_idx + 1) % self.tick_samples_us.len();
+        self.tick_sample_count = (self.tick_sample_count + 1).min(self.tick_samples_us.len());
+    }
+
+    fn tick_p99_us(&self) -> u64 {
+        if self.tick_sample_count == 0 {
+            return 0;
+        }
+        let mut sorted = [0u64; 64];
+        let n = self.tick_sample_count;
+        sorted[..n].copy_from_slice(&self.tick_samples_us[..n]);
+        sorted[..n].sort_unstable();
+        let idx = ((n * 99) / 100).min(n - 1);
+        sorted[idx]
+    }
+
+    /// Builds the real-time `GET /v1/resmon` JSON snapshot (server tick health, entity/bag counts,
+    /// and per-resource Lua CPU/memory/handle metrics).
+    pub fn resmon_json(&self) -> String {
+        let s = self.stats();
+        let tick_p99 = self.tick_p99_us();
+        let state_bag_count = self.state_bags.replicated_snapshot().len();
+        let mut resources_json = Vec::new();
+        for res_name in self.resource_mgr.catalog().running().keys() {
+            let m = self.resource_mgr.metrics(res_name).unwrap_or_default();
+            let handles = self.resource_mgr.host().owned_handle_count(res_name);
+            let peak_us = m.tick_p99_us.max(m.last_tick_us);
+            let avg_us = if m.tick_ema_us > 0.0 {
+                m.tick_ema_us
+            } else {
+                m.last_tick_us as f64
+            };
+            let memory_kb = (m.memory_bytes as f64) / 1024.0;
+            let quarantined = m.throttled_ticks >= 3;
+            let status = if quarantined {
+                "quarantined"
+            } else if m.warnings > 0 {
+                "warning"
+            } else {
+                "running"
+            };
+            resources_json.push(format!(
+                r#"{{"name":"{}","avg_us":{:.1},"last_us":{},"p99_us":{},"peak_us":{},"memory_kb":{:.1},"memory_bytes":{},"handles":{},"warnings":{},"throttled_ticks":{},"quarantined":{},"status":"{}"}}"#,
+                escape_json_str(res_name),
+                avg_us,
+                m.last_tick_us,
+                m.tick_p99_us,
+                peak_us,
+                memory_kb,
+                m.memory_bytes,
+                handles,
+                m.warnings,
+                m.throttled_ticks,
+                quarantined,
+                status,
+            ));
+        }
+        format!(
+            r#"{{"tick_rate_hz":{},"server_tick":{},"tick_ema_us":{:.1},"tick_p99_us":{},"uptime_secs":{},"players":{},"bots":{},"active_vehicles":{},"active_world_props":{},"active_server_peds":{},"state_bag_count":{},"resources":[{}]}}"#,
+            s.tick_rate_hz,
+            s.server_tick,
+            self.tick_ema_us,
+            tick_p99,
+            s.uptime_secs,
+            s.real_players,
+            s.bots,
+            self.entity_authority.len(),
+            self.entity_authority.world_prop_count(),
+            self.entity_authority.server_ped_count(),
+            state_bag_count,
+            resources_json.join(","),
+        )
+    }
+
+    /// Assigns OneSync zone population ownership (`"world:pop_owner"` replicated player State Bag)
+    /// and publishes `world:pop_mode` (`"off" | "vehicles" | "full"`) in `BagTarget::Global`.
     fn sync_onesync_zone_population_owners(&mut self) {
         const ZONE_CELL_M: f32 = 250.0;
         const ZONE_TARGET_MIN_VEHICLES: usize = 6;
+
+        let pop_mode = self.config.onesync_population_mode;
+        let pop_mode_str = pop_mode.to_string();
+        if let Some(delta) = self.state_bags.apply_authoritative_if_changed(
+            BagTarget::Global,
+            "world:pop_mode",
+            BagValue::Str(pop_mode_str),
+            true,
+        ) {
+            self.pending_state_bag_deltas
+                .insert((delta.target, delta.key.clone()), delta);
+        }
+
         let mut zone_lowest: HashMap<(u32, i32, i32), PlayerId> = HashMap::new();
         let mut client_zones: Vec<(PlayerId, [f32; 3], u32, (u32, i32, i32))> =
             Vec::with_capacity(self.clients.len());
@@ -8500,10 +8896,28 @@ impl Server {
         }
         for (pid, pos, bucket, key) in client_zones {
             let is_lowest = zone_lowest.get(&key) == Some(&pid);
-            let nearby =
-                self.entity_authority
-                    .count_nearby_in_bucket(pos, bucket, ONESYNC_ZONE_RADIUS_M);
-            let want_owner = is_lowest && nearby < ZONE_TARGET_MIN_VEHICLES;
+            let want_owner = match pop_mode {
+                OneSyncPopulationMode::Off => false,
+                OneSyncPopulationMode::Vehicles => {
+                    let nearby = self.entity_authority.count_nearby_in_bucket(
+                        pos,
+                        bucket,
+                        ONESYNC_ZONE_RADIUS_M,
+                    );
+                    is_lowest && nearby < ZONE_TARGET_MIN_VEHICLES
+                }
+                OneSyncPopulationMode::Full => {
+                    let nearby_vehs = self.entity_authority.count_nearby_in_bucket(
+                        pos,
+                        bucket,
+                        ONESYNC_ZONE_RADIUS_M,
+                    );
+                    let nearby_peds = self.entity_authority.count_server_peds_in_zone(pos, bucket);
+                    is_lowest
+                        && (nearby_vehs < MAX_AMBIENT_VEHICLES_PER_ZONE
+                            || nearby_peds < MAX_SERVER_PEDS_PER_ZONE)
+                }
+            };
             let target = BagTarget::Player(pid);
             let already = matches!(
                 self.state_bags.get(target, "world:pop_owner"),

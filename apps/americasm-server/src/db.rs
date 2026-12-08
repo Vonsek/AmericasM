@@ -6,7 +6,7 @@
 
 use std::fs;
 use std::net::IpAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
@@ -43,6 +43,27 @@ const FLUSH_DB_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Latest schema migration version applied by [`ServerDb`].
 pub const CURRENT_SCHEMA_VERSION: i64 = 7;
+
+/// Default SQLite WAL database filename used by fresh V2.4+ servers.
+pub const DEFAULT_DB_FILENAME: &str = "americasm.db";
+
+/// Legacy V1 SQLite WAL database filename automatically honored if already present on disk.
+pub const LEGACY_DB_FILENAME: &str = "cta_server.db";
+
+/// Resolves the default SQLite database path inside `base_dir`:
+/// - Uses `americasm.db` for fresh servers (or when `americasm.db` already exists).
+/// - Automatically falls back to legacy `cta_server.db` if it exists on disk and `americasm.db` does not.
+pub fn resolve_default_db_path(base_dir: &Path) -> PathBuf {
+    let modern = base_dir.join(DEFAULT_DB_FILENAME);
+    if modern.exists() {
+        return modern;
+    }
+    let legacy = base_dir.join(LEGACY_DB_FILENAME);
+    if legacy.exists() {
+        return legacy;
+    }
+    modern
+}
 
 /// Persisted world vehicle record stored in SQLite WAL (`world_vehicles`) so synced & parked
 /// vehicles and their metadata survive player relogs and server restarts.

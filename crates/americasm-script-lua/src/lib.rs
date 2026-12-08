@@ -31,7 +31,8 @@ use americasm_scripting::{
     MAX_BLIPS_PER_RESOURCE, MAX_DB_CELL_BYTES, MAX_DB_PARAMS, MAX_MARKERS_PER_RESOURCE,
     MAX_RPC_TIMEOUT_MS, MAX_WORLD_TEXTS_PER_RESOURCE, OutboundEvent, RESERVED_SYSTEM_EVENT_PREFIX,
     ResourceCapability, ResourceMetrics, RoutingBucketOp, ScriptError, ScriptEvent, ScriptHostApi,
-    ScriptRuntime, ScriptSide, ScriptValue, ServerWorldOp, SpawnVehicleOpts, SpawnWorldPropOpts,
+    ScriptRuntime, ScriptSide, ScriptValue, ServerWorldOp, SpawnServerPedOpts, SpawnVehicleOpts,
+    SpawnWorldPropOpts,
     normalize_control_name, validate_convar_key, validate_economy_account_name,
     validate_resource_sql,
 };
@@ -806,6 +807,20 @@ impl BridgeState {
                 }
                 ServerWorldOp::DeleteWorldProp { net_id } => {
                     let _ = host.delete_world_prop(&res, net_id)?;
+                }
+                ServerWorldOp::SpawnServerPed {
+                    net_id,
+                    model_hash,
+                    pos,
+                    heading,
+                    opts,
+                    ..
+                } => {
+                    let _ = host
+                        .spawn_server_ped_with_id(&res, net_id, model_hash, pos, heading, opts)?;
+                }
+                ServerWorldOp::DeleteServerPed { net_id } => {
+                    let _ = host.delete_server_ped(&res, net_id)?;
                 }
             }
         }
@@ -3192,6 +3207,91 @@ impl LuaScriptRuntime {
                             br.world_ops.push((
                                 Arc::clone(&res),
                                 ServerWorldOp::DeleteWorldProp {
+                                    net_id: NetEntityId(id_u32),
+                                },
+                            ));
+                        }
+                        Ok(true)
+                    })?,
+                )?;
+            }
+            {
+                let res = Arc::clone(&res_arc);
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "SpawnServerPed",
+                    lua.create_function(
+                        move |_,
+                              (raw_model, x, y, z, heading, raw_opts): (
+                            Value,
+                            f64,
+                            f64,
+                            f64,
+                            Option<f64>,
+                            Option<Table>,
+                        )| {
+                            let Some(model_hash) = parse_lua_hash_u64(raw_model) else {
+                                return Err(mlua::Error::RuntimeError(
+                                    "SpawnServerPed requires a valid modelHash".to_owned(),
+                                ));
+                            };
+                            let hdg = heading.unwrap_or(0.0);
+                            if model_hash == 0
+                                || !x.is_finite()
+                                || !y.is_finite()
+                                || !z.is_finite()
+                                || !hdg.is_finite()
+                            {
+                                return Err(mlua::Error::RuntimeError(
+                                    "SpawnServerPed requires non-zero modelHash and finite coordinates"
+                                        .to_owned(),
+                                ));
+                            }
+                            let opts = parse_lua_spawn_server_ped_opts(raw_opts)?;
+                            let mut br = bridge.lock().expect("bridge lock");
+                            br.check_capability(&res, ResourceCapability::EntitySpawn)?;
+                            let raw_id = br.next_entity_id.max(1);
+                            br.next_entity_id = raw_id.wrapping_add(1).max(1);
+                            let net_id = NetEntityId(raw_id);
+                            if br.world_ops.len() < MAX_PENDING_OPS {
+                                br.world_ops.push((
+                                    Arc::clone(&res),
+                                    ServerWorldOp::SpawnServerPed {
+                                        resource: res.to_string(),
+                                        net_id,
+                                        model_hash,
+                                        pos: [x as f32, y as f32, z as f32],
+                                        heading: hdg as f32,
+                                        opts,
+                                    },
+                                ));
+                            }
+                            Ok(i64::from(raw_id))
+                        },
+                    )?,
+                )?;
+            }
+            {
+                let res = Arc::clone(&res_arc);
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "DeleteServerPed",
+                    lua.create_function(move |_, raw_net_id: Value| {
+                        let Ok(id_i64) = parse_lua_non_neg_int(raw_net_id) else {
+                            return Ok(false);
+                        };
+                        let Ok(id_u32) = u32::try_from(id_i64) else {
+                            return Ok(false);
+                        };
+                        if id_u32 == 0 {
+                            return Ok(false);
+                        }
+                        let mut br = bridge.lock().expect("bridge lock");
+                        br.check_capability(&res, ResourceCapability::EntitySpawn)?;
+                        if br.world_ops.len() < MAX_PENDING_OPS {
+                            br.world_ops.push((
+                                Arc::clone(&res),
+                                ServerWorldOp::DeleteServerPed {
                                     net_id: NetEntityId(id_u32),
                                 },
                             ));
@@ -5747,6 +5847,33 @@ fn parse_lua_spawn_world_prop_opts(opts: Option<Table>) -> mlua::Result<SpawnWor
     }
     if let Ok(Value::Boolean(b)) = tbl.get::<Value>("persist") {
         out.persist = b;
+    }
+    if let Ok(Value::String(s)) = tbl.get::<Value>("meta_json") {
+        out.meta_json = s.to_string_lossy().trim().chars().take(1024).collect();
+    } else if let Ok(Value::String(s)) = tbl.get::<Value>("meta") {
+        out.meta_json = s.to_string_lossy().trim().chars().take(1024).collect();
+    }
+    Ok(out)
+}
+
+fn parse_lua_spawn_server_ped_opts(opts: Option<Table>) -> mlua::Result<SpawnServerPedOpts> {
+    let mut out = SpawnServerPedOpts::default();
+    let Some(tbl) = opts else {
+        return Ok(out);
+    };
+    if let Ok(v) = tbl.get::<Value>("routing_bucket")
+        && !matches!(v, Value::Nil)
+    {
+        out.routing_bucket = parse_lua_default_int(Some(v)).max(0).min(i64::from(u32::MAX)) as u32;
+    }
+    if let Ok(Value::Boolean(b)) = tbl.get::<Value>("frozen") {
+        out.frozen = b;
+    }
+    if let Ok(Value::Boolean(b)) = tbl.get::<Value>("invincible") {
+        out.invincible = b;
+    }
+    if let Ok(Value::String(s)) = tbl.get::<Value>("scenario") {
+        out.scenario = s.to_string_lossy().trim().chars().take(96).collect();
     }
     if let Ok(Value::String(s)) = tbl.get::<Value>("meta_json") {
         out.meta_json = s.to_string_lossy().trim().chars().take(1024).collect();
