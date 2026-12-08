@@ -120,8 +120,11 @@ const _: () = assert!(std::mem::size_of::<AlignedVec4>() == 16);
 
 static JUST_NO_SCRIPT_ACTIVE: AtomicBool = AtomicBool::new(false);
 static JUST_NO_SCRIPT_OBSERVE_ONLY: AtomicBool = AtomicBool::new(false);
+static EMPTY_BOOT_BYPASS_ACTIVE: AtomicBool = AtomicBool::new(false);
 static JUST_NO_SCRIPT_SUPPRESSED_COUNT: AtomicU64 = AtomicU64::new(0);
 static STARTUP_SCRIPT_SKIPPED_COUNT: AtomicU64 = AtomicU64::new(0);
+static BOOT_FASTSKIP_HITS: AtomicU64 = AtomicU64::new(0);
+static BOOT_LEGAL_SKIP_HITS: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
 fn is_plausible_user_ptr(addr: usize) -> bool {
@@ -197,16 +200,20 @@ pub fn suppress_vm_context_if_blocked(vm_ctx: usize, enabled: bool) -> Option<u3
     Some(prog_hash)
 }
 
-/// Active AOB-resolved `JustNoScript` hooks (MP-only; automatically unhooked & deactivated on `Drop`).
+/// Active AOB-resolved `JustNoScript` + Empty-`data-mp\` boot bypass hooks
+/// (MP-only; automatically unhooked & deactivated on `Drop`).
 pub struct JustNoScriptHooks {
     _scr_thread_run_hook: Option<CallSiteHook>,
     _start_startup_script_hook: Option<CallSiteHook>,
+    _boot_profile_fastskip_hook: Option<CallSiteHook>,
+    _boot_legal_check_a_hook: Option<CallSiteHook>,
+    _boot_legal_check_b_hook: Option<CallSiteHook>,
     installed_count: usize,
 }
 
 impl JustNoScriptHooks {
-    /// Installs `scr_thread_run_call_site` and `start_startup_script_call_site` skippable call-site
-    /// hooks when `mp_enabled == true` (100% no-op in Singleplayer).
+    /// Installs `scr_thread_run_call_site`, `start_startup_script_call_site`, and empty-`data-mp\`
+    /// `boot_flow` calibration/legal fast-skip hooks when `mp_enabled == true` (100% no-op in Singleplayer).
     ///
     /// # Safety
     /// `title_base` and `sfb` must come from a verified mapped title module.
@@ -218,12 +225,63 @@ impl JustNoScriptHooks {
         if !mp_enabled {
             JUST_NO_SCRIPT_ACTIVE.store(false, Ordering::Release);
             JUST_NO_SCRIPT_OBSERVE_ONLY.store(false, Ordering::Release);
+            EMPTY_BOOT_BYPASS_ACTIVE.store(false, Ordering::Release);
             return Self {
                 _scr_thread_run_hook: None,
                 _start_startup_script_hook: None,
+                _boot_profile_fastskip_hook: None,
+                _boot_legal_check_a_hook: None,
+                _boot_legal_check_b_hook: None,
                 installed_count: 0,
             };
         }
+
+        // Empty `data-mp\` bypass hooks: skip First-Time Calibration (`0x4bcd2941`) and Legal/EULA
+        // modal (`0x027e90d0`) so `boot_flow` closes cleanly into `CGame::InitSession` with ZERO
+        // save files and ZERO manual clicks.
+        BOOT_FASTSKIP_HITS.store(0, Ordering::Relaxed);
+        BOOT_LEGAL_SKIP_HITS.store(0, Ordering::Relaxed);
+        EMPTY_BOOT_BYPASS_ACTIVE.store(true, Ordering::Release);
+
+        let mut storage_alert_ok = false;
+        if let Some(rva) = sfb.g_storage_alert_dismissed {
+            let addr = title_base.wrapping_add(rva);
+            if is_plausible_user_ptr(addr) && is_writable_range(addr, 1) {
+                // SAFETY: verified writable byte at AOB-resolved `g_storage_alert_dismissed`.
+                unsafe { (addr as *mut u8).write_unaligned(1u8) };
+                storage_alert_ok = true;
+            }
+        }
+        let mut installed = 0usize;
+        let boot_profile_fastskip_hook = sfb.boot_profile_fastskip_site.and_then(|rva| {
+            let site = title_base.wrapping_add(rva);
+            unsafe { CallSiteHook::install_before_skippable(site, on_boot_profile_fastskip_before, 0) }
+                .ok()
+                .inspect(|_| installed += 1)
+        });
+        let boot_legal_check_a_hook = sfb.boot_legal_check_site_a.and_then(|rva| {
+            let site = title_base.wrapping_add(rva);
+            unsafe { CallSiteHook::install_before_skippable(site, on_boot_legal_check_before, 0) }
+                .ok()
+                .inspect(|_| installed += 1)
+        });
+        let boot_legal_check_b_hook = sfb.boot_legal_check_site_b.and_then(|rva| {
+            let site = title_base.wrapping_add(rva);
+            unsafe { CallSiteHook::install_before_skippable(site, on_boot_legal_check_before, 0) }
+                .ok()
+                .inspect(|_| installed += 1)
+        });
+        crate::diag_log::log(
+            "empty_boot_bypass",
+            &format!(
+                "profile_fastskip={} legal_a={} legal_b={} storage_alert={}",
+                boot_profile_fastskip_hook.is_some(),
+                boot_legal_check_a_hook.is_some(),
+                boot_legal_check_b_hook.is_some(),
+                storage_alert_ok
+            ),
+        );
+
         let env_mode = std::env::var("AMERICASM_JUST_NO_SCRIPT").unwrap_or_default();
         if env_mode.eq_ignore_ascii_case("0") || env_mode.eq_ignore_ascii_case("off") {
             JUST_NO_SCRIPT_ACTIVE.store(false, Ordering::Release);
@@ -231,7 +289,10 @@ impl JustNoScriptHooks {
             return Self {
                 _scr_thread_run_hook: None,
                 _start_startup_script_hook: None,
-                installed_count: 0,
+                _boot_profile_fastskip_hook: boot_profile_fastskip_hook,
+                _boot_legal_check_a_hook: boot_legal_check_a_hook,
+                _boot_legal_check_b_hook: boot_legal_check_b_hook,
+                installed_count: installed,
             };
         }
         let observe_only = env_mode.eq_ignore_ascii_case("log");
@@ -240,7 +301,6 @@ impl JustNoScriptHooks {
         STARTUP_SCRIPT_SKIPPED_COUNT.store(0, Ordering::Relaxed);
         JUST_NO_SCRIPT_ACTIVE.store(true, Ordering::Release);
 
-        let mut installed = 0usize;
         let scr_thread_run_hook = sfb.scr_thread_run_call_site.and_then(|rva| {
             let site = title_base.wrapping_add(rva);
             match unsafe {
@@ -260,26 +320,13 @@ impl JustNoScriptHooks {
             }
         });
 
-        let start_startup_script_hook = sfb.start_startup_script_call_site.and_then(|rva| {
-            let site = title_base.wrapping_add(rva);
-            match unsafe {
-                CallSiteHook::install_before_skippable(site, on_start_startup_script_before, 0)
-            } {
-                Ok(h) => {
-                    installed += 1;
-                    Some(h)
-                }
-                Err(err) => {
-                    crate::diag_log::log(
-                        "just_no_script",
-                        &format!(
-                            "[just_no_script] start_startup_script_call_site hook failed: {err}"
-                        ),
-                    );
-                    None
-                }
-            }
-        });
+        // Do NOT skip `CTheScripts::StartStartupScript` itself — its internal
+        // `CStreaming::LoadAllRequestedObjects()` call (`0x029df361`) runs at the engine's safe
+        // post-InitSession boundary and finishes initial world/collision/population streaming.
+        // Instead, let `StartStartupScript` flush streaming and suppress `Story000` (`0x5b5eeffe`)
+        // cleanly inside `scr_thread_run_call_site` (keeping core engine script `0xb407af85` alive).
+        let start_startup_script_hook: Option<CallSiteHook> = None;
+        let _ = sfb.start_startup_script_call_site;
 
         crate::diag_log::log(
             "just_no_script",
@@ -293,6 +340,9 @@ impl JustNoScriptHooks {
         Self {
             _scr_thread_run_hook: scr_thread_run_hook,
             _start_startup_script_hook: start_startup_script_hook,
+            _boot_profile_fastskip_hook: boot_profile_fastskip_hook,
+            _boot_legal_check_a_hook: boot_legal_check_a_hook,
+            _boot_legal_check_b_hook: boot_legal_check_b_hook,
             installed_count: installed,
         }
     }
@@ -308,9 +358,48 @@ impl Drop for JustNoScriptHooks {
     }
 }
 
-/// Lock-free deactivation signal for `JustNoScript` hooks (called on detach / drop).
+/// Lock-free deactivation signal for `JustNoScript` and empty-boot bypass hooks (called on detach / drop).
 pub fn deactivate_just_no_script() {
     JUST_NO_SCRIPT_ACTIVE.store(false, Ordering::SeqCst);
+    EMPTY_BOOT_BYPASS_ACTIVE.store(false, Ordering::SeqCst);
+}
+
+extern "C" fn on_boot_profile_fastskip_before(regs: *mut HookRegs, _user: usize) {
+    ffi_guard("asi::boot_profile_fastskip", (), || {
+        if regs.is_null() || !EMPTY_BOOT_BYPASS_ACTIVE.load(Ordering::Relaxed) {
+            return;
+        }
+        // SAFETY: `regs` is our valid 16-byte aligned `HookRegs` frame.
+        let r = unsafe { &mut *regs };
+        r.rax = 1;
+        r.skip_call = 1;
+        let count = BOOT_FASTSKIP_HITS.fetch_add(1, Ordering::Relaxed) + 1;
+        if count <= 3 {
+            crate::diag_log::log(
+                "empty_boot_bypass",
+                &format!("boot_profile_fastskip triggered count={count}"),
+            );
+        }
+    });
+}
+
+extern "C" fn on_boot_legal_check_before(regs: *mut HookRegs, _user: usize) {
+    ffi_guard("asi::boot_legal_check_skip", (), || {
+        if regs.is_null() || !EMPTY_BOOT_BYPASS_ACTIVE.load(Ordering::Relaxed) {
+            return;
+        }
+        // SAFETY: `regs` is our valid 16-byte aligned `HookRegs` frame.
+        let r = unsafe { &mut *regs };
+        r.rax = 0;
+        r.skip_call = 1;
+        let count = BOOT_LEGAL_SKIP_HITS.fetch_add(1, Ordering::Relaxed) + 1;
+        if count <= 3 {
+            crate::diag_log::log(
+                "empty_boot_bypass",
+                &format!("boot_legal_check skipped count={count}"),
+            );
+        }
+    });
 }
 
 extern "C" fn on_scr_thread_run_before(regs: *mut HookRegs, _user: usize) {
@@ -352,6 +441,7 @@ extern "C" fn on_scr_thread_run_before(regs: *mut HookRegs, _user: usize) {
     });
 }
 
+#[allow(dead_code)]
 extern "C" fn on_start_startup_script_before(regs: *mut HookRegs, _user: usize) {
     ffi_guard("asi::just_no_script_startup", (), || {
         if regs.is_null() || !JUST_NO_SCRIPT_ACTIVE.load(Ordering::Relaxed) {
@@ -423,6 +513,13 @@ pub trait BootEngineOps {
     fn cam_fade_in_layer0(&mut self, duration_ms: u32) -> bool;
     fn cam_fade_in_layer2(&mut self, duration_ms: u32, argb_color: u32) -> bool;
     fn clear_stuck_pause_flags(&mut self) -> u32;
+    /// Unlocks full 3D world rendering when stock `Story000` is suppressed: sets
+    /// `g_force_render_when_faded_out = 1`, clears `g_force_faded_render_override` &
+    /// `g_render_switch_pause`, clears any remaining faded-out camera layers, and calls
+    /// `render_thread_clear_override()`.
+    fn unlock_world_render(&mut self) -> bool {
+        true
+    }
 }
 
 /// Bounded, non-blocking save-free native boot state machine.
@@ -654,18 +751,19 @@ impl SaveFreeBootMachine {
             BootPhase::FadeIn => {
                 let l0 = ops.cam_fade_in_layer0(CAM_FADE_IN_DURATION_MS);
                 let l2 = ops.cam_fade_in_layer2(CAM_FADE_IN_DURATION_MS, CAM_FADE_BLACK_ARGB);
+                let render_unlocked = ops.unlock_world_render();
                 let cleared_pause = ops.clear_stuck_pause_flags();
                 crate::diag_log::log(
                     "cam_fade_in",
                     &format!(
-                        "[cam_fade_in] layer0_ok={l0} layer2_ok={l2} duration_ms={CAM_FADE_IN_DURATION_MS} cleared_pause_flags={cleared_pause}"
+                        "[cam_fade_in] layer0_ok={l0} layer2_ok={l2} render_unlocked={render_unlocked} duration_ms={CAM_FADE_IN_DURATION_MS} cleared_pause_flags={cleared_pause}"
                     ),
                 );
                 let total_ms = now.saturating_duration_since(self.started_at).as_millis();
                 self.transition(
                     BootPhase::Ready,
                     now,
-                    &format!("total_ms={total_ms} cleared_pause={cleared_pause}"),
+                    &format!("total_ms={total_ms} cleared_pause={cleared_pause} render_unlocked={render_unlocked}"),
                 );
             }
             BootPhase::Ready => {}
@@ -680,6 +778,42 @@ pub struct EngineBootOps<'a> {
 }
 
 impl<'a> EngineBootOps<'a> {
+    pub fn log_post_boot_render_state(&self) {
+        let sfb = &self.title.save_free_boot;
+        let base = self.title.base;
+        let ru8 = |opt: Option<usize>| -> Option<u8> {
+            let addr = base.wrapping_add(opt?);
+            (is_plausible_user_ptr(addr) && is_readable_range(addr, 1))
+                .then(|| unsafe { (addr as *const u8).read_unaligned() })
+        };
+        let ru32 = |opt: Option<usize>| -> Option<u32> {
+            let addr = base.wrapping_add(opt?);
+            (is_plausible_user_ptr(addr) && is_readable_range(addr, 4))
+                .then(|| unsafe { (addr as *const u32).read_unaligned() })
+        };
+        let ru64 = |opt: Option<usize>, off: usize| -> Option<u64> {
+            let addr = base.wrapping_add(opt?).wrapping_add(off);
+            (is_plausible_user_ptr(addr) && is_readable_range(addr, 8))
+                .then(|| unsafe { (addr as *const u64).read_unaligned() })
+        };
+        let sess = ru8(sfb.g_session_started);
+        let lctx = ru32(sfb.g_loading_screen_context);
+        let rcb_lo = ru64(sfb.g_render_override_cb, 0);
+        let rcb_hi = ru64(sfb.g_render_override_cb, 16);
+        let force_faded = ru8(sfb.g_force_render_when_faded_out);
+        let force_ov = ru8(sfb.g_force_faded_render_override);
+        let sw_pause = ru8(sfb.g_render_switch_pause);
+        let fade_flags = ru8(sfb.g_cam_fade_flags);
+        let fade_layer = ru32(sfb.g_cam_active_fade_layer).map(|v| v as i32);
+        let local_ped = self.read_local_player();
+        crate::diag_log::log(
+            "render_state_probe",
+            &format!(
+                "sess={sess:?} lctx={lctx:?} rcb=({rcb_lo:#x?},{rcb_hi:#x?}) force_faded={force_faded:?} force_ov={force_ov:?} sw_pause={sw_pause:?} fade_flags={fade_flags:#x?} fade_layer={fade_layer:?} ped=0x{local_ped:x}"
+            ),
+        );
+    }
+
     pub fn new(title: &'a DiscoveredTitle) -> Self {
         Self { title }
     }
@@ -895,9 +1029,83 @@ impl BootEngineOps for EngineBootOps<'_> {
         };
         type FadeInExFn = unsafe extern "C" fn(u32, *const u32, u32, u32);
         let f: FadeInExFn = unsafe { std::mem::transmute(self.title.base.wrapping_add(rva)) };
-        // SAFETY: main script tick thread (`camInterface::FadeInEx`, layer 2 loading transition).
-        unsafe { f(duration_ms, &argb_color, CAM_FADE_LAYER_LOADING, 0) };
+        // Fade in ALL 4 RAGE9 camera fader layers (3, 2, 1, 0) in descending priority order so
+        // `camInterface::IsFadedOut()` never remains latched on layer 1 or 3.
+        for layer in [3u32, CAM_FADE_LAYER_LOADING, 1u32, 0u32] {
+            // SAFETY: main script tick thread (`camInterface::FadeInEx`).
+            unsafe { f(duration_ms, &argb_color, layer, 0) };
+        }
         true
+    }
+
+    fn unlock_world_render(&mut self) -> bool {
+        let sfb = &self.title.save_free_boot;
+        let base = self.title.base;
+        let mut force_faded_ok = false;
+        if let Some(rva) = sfb.g_force_render_when_faded_out {
+            let addr = base.wrapping_add(rva);
+            if is_plausible_user_ptr(addr) && is_writable_range(addr, 1) {
+                // SAFETY: verified writable byte at AOB-resolved `g_force_render_when_faded_out`.
+                unsafe { (addr as *mut u8).write_unaligned(1u8) };
+                force_faded_ok = true;
+            }
+        }
+        if let Some(rva) = sfb.g_force_faded_render_override {
+            let addr = base.wrapping_add(rva);
+            if is_plausible_user_ptr(addr) && is_writable_range(addr, 1) {
+                // SAFETY: verified writable byte at AOB-resolved `g_force_faded_render_override`.
+                unsafe { (addr as *mut u8).write_unaligned(0u8) };
+            }
+        }
+        if let Some(rva) = sfb.g_render_switch_pause {
+            let addr = base.wrapping_add(rva);
+            if is_plausible_user_ptr(addr) && is_writable_range(addr, 1) {
+                // SAFETY: verified writable byte at AOB-resolved `g_render_switch_pause`.
+                unsafe { (addr as *mut u8).write_unaligned(0u8) };
+            }
+        }
+        let mut cam_cleared = false;
+        if let Some(rva) = sfb.cam_clear_active_fade {
+            // `cam_clear_active_fade` indexes `ms_FadeLayers[g_cam_active_fade_layer]` without
+            // bounds checking, so ONLY invoke it when `g_cam_active_fade_layer` is in `0..4`!
+            let active_layer = sfb.g_cam_active_fade_layer.and_then(|lrva| {
+                let laddr = base.wrapping_add(lrva);
+                (is_plausible_user_ptr(laddr) && is_readable_range(laddr, 4))
+                    .then(|| unsafe { (laddr as *const i32).read_unaligned() })
+            });
+            if active_layer.is_some_and(|l| (0..4).contains(&l)) {
+                type CamClearFn = unsafe extern "C" fn();
+                let f: CamClearFn = unsafe { std::mem::transmute(base.wrapping_add(rva)) };
+                // SAFETY: main script tick thread with verified `active_layer in 0..4`.
+                unsafe { f() };
+                cam_cleared = true;
+            }
+        }
+        if let Some(rva) = sfb.g_cam_fade_flags {
+            let addr = base.wrapping_add(rva);
+            if is_plausible_user_ptr(addr) && is_readable_range(addr, 1) && is_writable_range(addr, 1) {
+                // SAFETY: clear `IS_FADING | IS_FADED_OUT` bits (`0x03`) so black overlay clears immediately.
+                unsafe {
+                    let cur = (addr as *const u8).read_unaligned();
+                    (addr as *mut u8).write_unaligned(cur & !0x03);
+                }
+            }
+        }
+        let mut clear_override_ok = false;
+        if let Some(rva) = sfb.render_thread_clear_override {
+            type ClearOverrideFn = unsafe extern "C" fn();
+            let f: ClearOverrideFn = unsafe { std::mem::transmute(base.wrapping_add(rva)) };
+            // SAFETY: main script tick thread (`render_thread_clear_override` -> zeroes `g_RenderOverrideCb`).
+            unsafe { f() };
+            clear_override_ok = true;
+        }
+        crate::diag_log::log(
+            "world_render_unlock",
+            &format!(
+                "force_render_faded={force_faded_ok} cam_cleared={cam_cleared} clear_override={clear_override_ok}"
+            ),
+        );
+        force_faded_ok || clear_override_ok
     }
 
     fn clear_stuck_pause_flags(&mut self) -> u32 {

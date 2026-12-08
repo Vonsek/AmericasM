@@ -694,6 +694,22 @@ pub struct ResolvedSaveFreeBoot {
     pub g_default_spawn_pos: Option<usize>,
     pub g_session_started: Option<usize>,
     pub g_game_mode_manager: Option<usize>,
+    // Target 6: Empty data-mp\ Boot Bypass & 3D World Render Unlock (15/15 PE-verified 1/1).
+    pub boot_profile_fastskip_site: Option<usize>,
+    pub boot_profile_gate_site: Option<usize>,
+    pub boot_storage_alert_check_site: Option<usize>,
+    pub g_storage_alert_dismissed: Option<usize>,
+    pub boot_legal_check_site_a: Option<usize>,
+    pub boot_legal_check_site_b: Option<usize>,
+    pub fn_boot_flow_close: Option<usize>,
+    pub fn_set_first_time_calib: Option<usize>,
+    pub g_force_render_when_faded_out: Option<usize>,
+    pub g_force_faded_render_override: Option<usize>,
+    pub render_thread_clear_override: Option<usize>,
+    pub g_render_override_cb: Option<usize>,
+    pub cam_clear_active_fade: Option<usize>,
+    pub g_cam_active_fade_layer: Option<usize>,
+    pub g_render_switch_pause: Option<usize>,
 }
 
 impl ResolvedSaveFreeBoot {
@@ -744,6 +760,21 @@ impl ResolvedSaveFreeBoot {
             g_default_spawn_pos: get("g_default_spawn_pos"),
             g_session_started: get("g_session_started"),
             g_game_mode_manager: get("g_game_mode_manager"),
+            boot_profile_fastskip_site: get("boot_profile_fastskip_site"),
+            boot_profile_gate_site: get("boot_profile_gate_site"),
+            boot_storage_alert_check_site: get("boot_storage_alert_check_site"),
+            g_storage_alert_dismissed: get("g_storage_alert_dismissed"),
+            boot_legal_check_site_a: get("boot_legal_check_site_a"),
+            boot_legal_check_site_b: get("boot_legal_check_site_b"),
+            fn_boot_flow_close: get("fn_boot_flow_close"),
+            fn_set_first_time_calib: get("fn_set_first_time_calib"),
+            g_force_render_when_faded_out: get("g_force_render_when_faded_out"),
+            g_force_faded_render_override: get("g_force_faded_render_override"),
+            render_thread_clear_override: get("render_thread_clear_override"),
+            g_render_override_cb: get("g_render_override_cb"),
+            cam_clear_active_fade: get("cam_clear_active_fade"),
+            g_cam_active_fade_layer: get("g_cam_active_fade_layer"),
+            g_render_switch_pause: get("g_render_switch_pause"),
         }
     }
 
@@ -753,9 +784,9 @@ impl ResolvedSaveFreeBoot {
         Self::from_symbol_map(&map)
     }
 
-    /// Counts how many of the 43 Save-Free Boot symbols resolved cleanly.
+    /// Counts how many of the 58 Save-Free Boot symbols resolved cleanly.
     pub const fn resolved_count(&self) -> usize {
-        let opts: [Option<usize>; 43] = [
+        let opts: [Option<usize>; 58] = [
             self.scr_thread_run_call_site,
             self.scr_thread_run,
             self.scr_vm_context_run_vt17,
@@ -799,6 +830,21 @@ impl ResolvedSaveFreeBoot {
             self.g_default_spawn_pos,
             self.g_session_started,
             self.g_game_mode_manager,
+            self.boot_profile_fastskip_site,
+            self.boot_profile_gate_site,
+            self.boot_storage_alert_check_site,
+            self.g_storage_alert_dismissed,
+            self.boot_legal_check_site_a,
+            self.boot_legal_check_site_b,
+            self.fn_boot_flow_close,
+            self.fn_set_first_time_calib,
+            self.g_force_render_when_faded_out,
+            self.g_force_faded_render_override,
+            self.render_thread_clear_override,
+            self.g_render_override_cb,
+            self.cam_clear_active_fade,
+            self.g_cam_active_fade_layer,
+            self.g_render_switch_pause,
         ];
         let mut n = 0usize;
         let mut i = 0usize;
