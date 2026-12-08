@@ -213,7 +213,10 @@ pub fn parse_and_validate_webhook_url(
         .bytes()
         .any(|b| !(0x21..=0x7E).contains(&b) || b == b'\\')
     {
-        return Err("webhook URL must contain only printable ASCII characters (0x21..=0x7E, no backslash)".to_owned());
+        return Err(
+            "webhook URL must contain only printable ASCII characters (0x21..=0x7E, no backslash)"
+                .to_owned(),
+        );
     }
 
     let (is_https, default_port, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
@@ -326,10 +329,7 @@ pub fn validate_webhook_request_parts(
         ));
     }
     for (k, v) in headers {
-        if k.is_empty()
-            || k.len() > MAX_WEBHOOK_HEADER_LEN
-            || v.len() > MAX_WEBHOOK_HEADER_LEN
-        {
+        if k.is_empty() || k.len() > MAX_WEBHOOK_HEADER_LEN || v.len() > MAX_WEBHOOK_HEADER_LEN {
             return Err("webhook header key or value length out of bounds".to_owned());
         }
         if !k
@@ -339,7 +339,9 @@ pub fn validate_webhook_request_parts(
             return Err(format!("invalid webhook header name '{k}'"));
         }
         if v.bytes().any(|b| !(0x20..=0x7E).contains(&b)) {
-            return Err(format!("invalid non-ASCII or control character in header '{k}'"));
+            return Err(format!(
+                "invalid non-ASCII or control character in header '{k}'"
+            ));
         }
         let klc = k.to_ascii_lowercase();
         if matches!(
@@ -678,7 +680,9 @@ mod tests {
         assert!(parse_and_validate_webhook_url("http://hooks.example.com:6379/", &allow).is_err());
         assert!(parse_and_validate_webhook_url("http://hooks.example.com:8080/", &allow).is_err());
         assert!(parse_and_validate_webhook_url("https://hooks.example.com:443/ok", &allow).is_ok());
-        assert!(parse_and_validate_webhook_url("http://hooks.example.com/caf\u{00e9}", &allow).is_err());
+        assert!(
+            parse_and_validate_webhook_url("http://hooks.example.com/caf\u{00e9}", &allow).is_err()
+        );
 
         for bad_hdr in [
             "TE",

@@ -18,7 +18,7 @@ use americasm_proto::ServerProfile;
 use thiserror::Error;
 
 pub use cache::{
-    ResourceCacheStore, STANDARD_VFS_BUDGET_BYTES, HIGH_VFS_BUDGET_BYTES,
+    HIGH_VFS_BUDGET_BYTES, ResourceCacheStore, STANDARD_VFS_BUDGET_BYTES,
     default_vfs_budget_for_profile,
 };
 pub use mount::{

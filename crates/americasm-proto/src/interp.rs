@@ -284,9 +284,7 @@ fn interpolate(a: &PlayerState, b: &PlayerState, t: f32) -> InterpolatedState {
 }
 
 fn extrapolate(s: &PlayerState, snap_ms: u64, target_ms: u64) -> InterpolatedState {
-    let dt_ms = target_ms
-        .saturating_sub(snap_ms)
-        .min(MAX_EXTRAPOLATION_MS);
+    let dt_ms = target_ms.saturating_sub(snap_ms).min(MAX_EXTRAPOLATION_MS);
     let dt = dt_ms as f32 / 1000.0;
     let mut out = InterpolatedState::from(s);
     if dt > 0.0 {

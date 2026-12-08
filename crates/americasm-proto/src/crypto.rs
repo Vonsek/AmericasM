@@ -873,8 +873,12 @@ impl ServerHandshakeContext {
             return Err(CryptoError::WeakKeyExchange);
         }
 
-        let (c2s_key, s2c_key, session_id) =
-            derive_session_keys(dh_ee.as_bytes(), dh_es.as_bytes(), &transcript, &server_eph_pub);
+        let (c2s_key, s2c_key, session_id) = derive_session_keys(
+            dh_ee.as_bytes(),
+            dh_es.as_bytes(),
+            &transcript,
+            &server_eph_pub,
+        );
 
         // 4. Sign ServerHello with server's Ed25519 identity key (mutual authentication!).
         let sh_digest = server_hello_digest(&transcript, &server_eph_pub, session_id);

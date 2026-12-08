@@ -51,11 +51,8 @@ impl BenchClient {
                 let identity = PlayerIdentity::generate().expect("ed25519");
                 let (eph_sec, eph_pub) = generate_x25519_keypair().expect("x25519");
                 let client_random = generate_random_8().expect("random8");
-                let hello = encode_client_hello(
-                    client_random,
-                    eph_pub,
-                    identity.verifying_key_bytes(),
-                );
+                let hello =
+                    encode_client_hello(client_random, eph_pub, identity.verifying_key_bytes());
                 socket.send_to(&hello, server_addr).expect("send hello");
                 wave_clients.push((n, socket, identity, eph_sec, eph_pub, client_random));
             }
@@ -143,8 +140,12 @@ impl BenchClient {
                 let mut tx_plain = Vec::with_capacity(256);
                 let mut tx_wire = Vec::with_capacity(256);
                 encode_packet_into(&hello_pkt, &mut tx_plain).expect("encode hello");
-                cipher.encrypt_into(&tx_plain, &mut tx_wire).expect("encrypt hello");
-                socket.send_to(&tx_wire, server_addr).expect("send inner hello");
+                cipher
+                    .encrypt_into(&tx_plain, &mut tx_wire)
+                    .expect("encrypt hello");
+                socket
+                    .send_to(&tx_wire, server_addr)
+                    .expect("send inner hello");
 
                 joined.push(Self {
                     socket,
@@ -420,7 +421,11 @@ fn run_server_scenario(
 
         if tick == warmup_ticks {
             // Verify zero invisible players after warmup (every player has seen all N-1 peers).
-            let min_vis = clients.iter().map(|c| c.seen_peers.len()).min().unwrap_or(0);
+            let min_vis = clients
+                .iter()
+                .map(|c| c.seen_peers.len())
+                .min()
+                .unwrap_or(0);
             assert_eq!(
                 min_vis,
                 players - 1,
@@ -515,7 +520,11 @@ fn run_server_scenario(
     let tx_pkts_delta = stats_after.tx_packets.saturating_sub(tx_pkts_before);
     let total_rx_bytes: u64 = clients.iter().map(|c| c.rx_bytes).sum();
     let total_state_bags: u64 = clients.iter().map(|c| c.rx_state_bags).sum();
-    let min_visible_peers = clients.iter().map(|c| c.seen_peers.len()).min().unwrap_or(0);
+    let min_visible_peers = clients
+        .iter()
+        .map(|c| c.seen_peers.len())
+        .min()
+        .unwrap_or(0);
 
     step_times_us.sort_by(|a, b| a.total_cmp(b));
     let mean_us = step_times_us.iter().sum::<f64>() / (step_times_us.len() as f64);
@@ -588,7 +597,10 @@ fn bench_micro_subsystems() {
     let t1 = Instant::now();
     let mut hits = 0usize;
     for _ in 0..10_000usize {
-        if bags.get(BagTarget::Player(PlayerId(128)), "rp:duty").is_some() {
+        if bags
+            .get(BagTarget::Player(PlayerId(128)), "rp:duty")
+            .is_some()
+        {
             hits += 1;
         }
     }
@@ -596,10 +608,8 @@ fn bench_micro_subsystems() {
 
     // 3. VoiceRouter 3D proximity routing @ 256 listeners (2,000 frames)
     let mut router = VoiceRouter::new(10_000_000.0, 10_000_000.0);
-    let listeners: Vec<(PlayerId, Option<[f32; 3]>)> = actors
-        .iter()
-        .map(|&(id, pos)| (id, Some(pos)))
-        .collect();
+    let listeners: Vec<(PlayerId, Option<[f32; 3]>)> =
+        actors.iter().map(|&(id, pos)| (id, Some(pos))).collect();
     let frame = VoiceFrame {
         speaker_id: PlayerId(1),
         seq: 1,
@@ -626,7 +636,9 @@ fn bench_micro_subsystems() {
         "InterestGrid (256p rebuild + 65,536 queries): {grid_us_per_tick:.2} us/tick (sent={sent_count})"
     );
     println!("StateBagStore::get(): {bag_get_ns:.1} ns/op (hits={hits})");
-    println!("VoiceRouter::route_recipients (256 listeners): {voice_ns:.1} ns/frame (routed={routed})");
+    println!(
+        "VoiceRouter::route_recipients (256 listeners): {voice_ns:.1} ns/frame (routed={routed})"
+    );
 }
 
 #[test]
@@ -847,7 +859,11 @@ fn run_megascale_scenario(
     let total_ticks = warmup_ticks + measured_ticks;
     for tick in 0..total_ticks {
         if tick == warmup_ticks {
-            let min_vis = clients.iter().map(|c| c.seen_peers.len()).min().unwrap_or(0);
+            let min_vis = clients
+                .iter()
+                .map(|c| c.seen_peers.len())
+                .min()
+                .unwrap_or(0);
             assert_eq!(
                 min_vis,
                 players - 1,
@@ -942,7 +958,11 @@ fn run_megascale_scenario(
     let tx_pkts_delta = stats_after.tx_packets.saturating_sub(tx_pkts_before);
     let total_rx_bytes: u64 = clients.iter().map(|c| c.rx_bytes).sum();
     let total_state_bags: u64 = clients.iter().map(|c| c.rx_state_bags).sum();
-    let min_visible_peers = clients.iter().map(|c| c.seen_peers.len()).min().unwrap_or(0);
+    let min_visible_peers = clients
+        .iter()
+        .map(|c| c.seen_peers.len())
+        .min()
+        .unwrap_or(0);
 
     step_times_us.sort_by(|a, b| a.total_cmp(b));
     let mean_us = step_times_us.iter().sum::<f64>() / (step_times_us.len() as f64);
@@ -1023,4 +1043,50 @@ fn perf_bench_32_64_256_release() {
     }
 
     bench_micro_subsystems();
+}
+
+#[test]
+fn reordered_vehicle_state_is_dropped_by_header_seq() {
+    let cfg = ServerConfig {
+        bind: "127.0.0.1:0".to_owned(),
+        profile: ServerProfile::High,
+        max_players: 16,
+        name: "VehicleReorder".to_owned(),
+        tick_rate_hz: 30,
+        client_timeout_ms: 60_000,
+        enable_anticheat: false,
+        ..ServerConfig::default()
+    };
+    let mut server = Server::bind(cfg).expect("bind server");
+    let mut sim_now = Instant::now();
+    let mut clients = BenchClient::connect_batch(&mut server, 1, &mut sim_now);
+    let id = clients[0].player_id;
+    let tick_dt = server.tick_interval();
+    let veh = |pos: [f32; 3]| VehicleState {
+        net_id: NetEntityId(1),
+        owner: id,
+        model: 0x3d45_e1e6_9ec0_9232,
+        pos,
+        rot_quat: [0.0, 0.0, 0.0, 1.0],
+        seat_occupants: vec![(0, id)],
+        ..VehicleState::default()
+    };
+    sim_now += tick_dt;
+    clients[0].send_vehicle_state(veh([0.0, 0.0, 25.0]));
+    server.step(sim_now);
+    assert!(server.vehicle_pos(NetEntityId(1)).is_some());
+
+    let p1 = [1.0f32, 0.0, 25.0];
+    let p2 = [2.0f32, 0.0, 25.0];
+    let a = clients[0]
+        .reliable
+        .build_unreliable(UnreliableMsg::LocalVehicleState(veh(p1)));
+    let b = clients[0]
+        .reliable
+        .build_unreliable(UnreliableMsg::LocalVehicleState(veh(p2)));
+    clients[0].send_packet(&b);
+    clients[0].send_packet(&a);
+    sim_now += tick_dt;
+    server.step(sim_now);
+    assert_eq!(server.vehicle_pos(NetEntityId(1)), Some(p2));
 }

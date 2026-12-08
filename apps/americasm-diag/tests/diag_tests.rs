@@ -159,9 +159,8 @@ fn flight_recorder_rotates_and_enforces_strict_byte_budget() {
     // 4 KiB total cap, 1 KiB per-segment rotation.
     let mut rec = FlightRecorder::open_with_limits(&diag_dir, 1024, 4096).unwrap();
 
-    let fps = compute_fps_percentiles(&[
-        16.6, 16.6, 16.7, 16.5, 16.6, 16.8, 16.6, 16.6, 16.7, 33.3,
-    ]);
+    let fps =
+        compute_fps_percentiles(&[16.6, 16.6, 16.7, 16.5, 16.6, 16.8, 16.6, 16.6, 16.7, 33.3]);
     assert!((fps.p50 - 60.2).abs() < 2.0);
     assert!(fps.one_percent_low < fps.p50);
 
@@ -247,7 +246,11 @@ fn analyzer_detects_all_red_flags_and_passes_clean_runtime() {
         rec.flush().unwrap();
     }
     let clean = analyze_runtime(&healthy_dir).unwrap();
-    assert!(clean.is_healthy(), "expected clean report, got {:?}", clean.red_flags);
+    assert!(
+        clean.is_healthy(),
+        "expected clean report, got {:?}",
+        clean.red_flags
+    );
     assert_eq!(clean.diag_events_parsed, 3);
 
     // 2. Unhealthy runtime directory triggering every major red-flag category.
@@ -343,8 +346,16 @@ fn cli_e2e_collect_and_analyze_exit_codes_and_redaction() {
         "[multiplayer]\nnickname = CliTester\nrcon_password = CLI_CANARY_PASS_777\n",
     )
     .unwrap();
-    fs::write(healthy.join("data-mp").join("server_db.sqlite"), b"SQLITE_HDR").unwrap();
-    fs::write(healthy.join("data-mp").join("server_db.sqlite-wal"), b"WAL_BYTES").unwrap();
+    fs::write(
+        healthy.join("data-mp").join("server_db.sqlite"),
+        b"SQLITE_HDR",
+    )
+    .unwrap();
+    fs::write(
+        healthy.join("data-mp").join("server_db.sqlite-wal"),
+        b"WAL_BYTES",
+    )
+    .unwrap();
 
     let out_json = healthy.join("bundle.json");
     let collect_out = Command::new(exe)
@@ -452,8 +463,14 @@ fn sec19_redacts_webhooks_url_auth_cli_flags_inline_colons_multiline_pem_logs_an
         "AliceSecret",
         "BobSecret",
     ] {
-        assert!(!json.contains(canary), "JSON bundle leaked '{canary}'!\n{json}");
-        assert!(!txt.contains(canary), "TXT bundle leaked '{canary}'!\n{txt}");
+        assert!(
+            !json.contains(canary),
+            "JSON bundle leaked '{canary}'!\n{json}"
+        );
+        assert!(
+            !txt.contains(canary),
+            "TXT bundle leaked '{canary}'!\n{txt}"
+        );
     }
     assert!(txt.contains("C:\\Users\\[REDACTED]\\AppData"));
     assert!(txt.contains("/home/[REDACTED]/app"));

@@ -83,13 +83,13 @@ pub use sync::{
 };
 pub use types::{
     BotMode, DEFAULT_MAX_PLAYERS, DEFAULT_PORT, EVENT_ADMIN_BOT_ADD, EVENT_ADMIN_BOT_CLEAR,
-    EventTarget, ForceTeleport, MAX_ALLOWED_PLAYERS, MAX_EVENT_PAYLOAD_LEN,
-    MAX_MANIFEST_FILES_PER_PACKET, MAX_MANIFEST_PATH_LEN, MAX_MANIFEST_RESOURCE_LEN,
-    MAX_PACKET_SIZE, MAX_PEERS_IN_WELCOME, MAX_RESOURCES_IN_WELCOME,
+    EventTarget, ForceTeleport, HIGH_DEFAULT_MAX_PLAYERS, MAX_ALLOWED_PLAYERS,
+    MAX_EVENT_PAYLOAD_LEN, MAX_MANIFEST_FILES_PER_PACKET, MAX_MANIFEST_PATH_LEN,
+    MAX_MANIFEST_RESOURCE_LEN, MAX_PACKET_SIZE, MAX_PEERS_IN_WELCOME, MAX_RESOURCES_IN_WELCOME,
     MAX_STATES_PER_SNAPSHOT_PACKET, MAX_STRING_LEN, NPC_MODELS, NetEntityId, PACKET_HEADER_SIZE,
     PLAYER_STATE_WIRE_SIZE, PROTOCOL_MAGIC, PROTOCOL_VERSION, Packet, PacketHeader, PacketPayload,
     PeerInfo, PlayerId, PlayerState, ReliableLane, ReliableMsg, ResourceManifestFile,
-    ResourceManifestPacket, STANDARD_DEFAULT_MAX_PLAYERS, HIGH_DEFAULT_MAX_PLAYERS, ServerInfo, ServerProfile,
+    ResourceManifestPacket, STANDARD_DEFAULT_MAX_PLAYERS, ServerInfo, ServerProfile,
     SpDisableSwitches, UnreliableMsg, decode_admin_bot_add, encode_admin_bot_add, header_flags,
     npc_model_for_index, npc_model_name, player_flags,
 };

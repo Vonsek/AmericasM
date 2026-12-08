@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use americasm_proto::{BagTarget, BagValue, PlayerId, ShopZone, StateBagStore};
 use americasm_resources::{ManifestDiff, ResourceCatalog, ResourceError};
 use americasm_script_lua::LuaScriptRuntime;
 use americasm_script_lua::sandbox::LuaSandboxConfig;
@@ -16,7 +17,6 @@ use americasm_scripting::{
     ResourceMetrics, RoutingBucketOp, ScriptError, ScriptEvent, ScriptHostApi, ScriptRuntime,
     ScriptSide, ScriptValue, decode_script_args,
 };
-use americasm_proto::{BagTarget, BagValue, PlayerId, ShopZone, StateBagStore};
 
 /// Built-in reliable NetEvent name broadcast on resource hot-reload with BLAKE3 delta JSON.
 pub const EVENT_RESOURCE_HOT_RELOAD: &str = "cta:resource_hot_reload";

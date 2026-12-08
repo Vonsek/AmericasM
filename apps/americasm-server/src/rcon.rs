@@ -115,9 +115,7 @@ impl RconServer {
         if trimmed.len() < MIN_RCON_PASSWORD_LEN {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!(
-                    "RCON password must be at least {MIN_RCON_PASSWORD_LEN} characters"
-                ),
+                format!("RCON password must be at least {MIN_RCON_PASSWORD_LEN} characters"),
             ));
         }
         let listener = TcpListener::bind(bind_addr)?;
@@ -182,7 +180,9 @@ impl RconServer {
                         }
                     }
                     let (Ok(challenge), Ok(salt)) = (make_challenge(), make_challenge()) else {
-                        tracing::error!("OS CSPRNG failure generating RCON challenge; rejecting peer");
+                        tracing::error!(
+                            "OS CSPRNG failure generating RCON challenge; rejecting peer"
+                        );
                         let _ = stream.write_all(b"ERR rng_unavailable\n");
                         continue;
                     };
@@ -649,8 +649,12 @@ mod tests {
 
         // 2. Raw TCP adversarial client tests plaintext rejection, forged MAC rejection, and replay rejection!
         let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        stream.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
         let mut reader = BufReader::new(stream);
 
         let mut challenge_line = String::new();
@@ -728,7 +732,9 @@ mod tests {
         });
 
         let mut client = RconClient::connect_and_auth(addr, "big-resp-pw").expect("auth");
-        let got = client.command("dump").expect("256 KiB response must verify MAC intact");
+        let got = client
+            .command("dump")
+            .expect("256 KiB response must verify MAC intact");
         assert_eq!(got.len(), expected.len());
         assert_eq!(got, expected);
 

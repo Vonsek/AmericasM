@@ -145,7 +145,10 @@ pub enum HitAction {
 /// High-level action emitted by UI interactions for [`crate::runtime`] to execute.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum OverlayCommand {
-    Connect { endpoint: String, server_name: String },
+    Connect {
+        endpoint: String,
+        server_name: String,
+    },
     CancelConnect,
     Disconnect,
     Quit,
@@ -514,7 +517,10 @@ impl StandaloneOverlayUi {
                     Err(e) => err_msg = Some(e.to_string()),
                 }
                 let mut lan = LanScanner::new();
-                let bcast = std::net::SocketAddr::from(([255, 255, 255, 255], americasm_proto::DEFAULT_PORT));
+                let bcast = std::net::SocketAddr::from((
+                    [255, 255, 255, 255],
+                    americasm_proto::DEFAULT_PORT,
+                ));
                 if lan.start_scan(bcast).is_ok() {
                     let deadline = Instant::now() + Duration::from_millis(350);
                     while Instant::now() < deadline {
@@ -523,7 +529,10 @@ impl StandaloneOverlayUi {
                     }
                     for entry in lan.entries() {
                         let ep = entry.addr.to_string();
-                        if !combined.iter().any(|s| s.endpoint.eq_ignore_ascii_case(&ep)) {
+                        if !combined
+                            .iter()
+                            .any(|s| s.endpoint.eq_ignore_ascii_case(&ep))
+                        {
                             combined.push(ServerListing {
                                 server_id: format!("lan:{ep}"),
                                 name: format!("[LAN] {}", entry.name),
@@ -1061,9 +1070,28 @@ impl StandaloneOverlayUi {
         } else {
             COL_BG_ROW_ALT
         };
-        canvas.fill_rect(refresh_rect.x, refresh_rect.y, refresh_rect.w, refresh_rect.h, refresh_bg);
-        canvas.stroke_rect(refresh_rect.x, refresh_rect.y, refresh_rect.w, refresh_rect.h, 1, COL_BORDER);
-        canvas.draw_text(refresh_rect.x + 16, refresh_rect.y + 11, "REFRESH", 2, COL_TEXT_PRIMARY);
+        canvas.fill_rect(
+            refresh_rect.x,
+            refresh_rect.y,
+            refresh_rect.w,
+            refresh_rect.h,
+            refresh_bg,
+        );
+        canvas.stroke_rect(
+            refresh_rect.x,
+            refresh_rect.y,
+            refresh_rect.w,
+            refresh_rect.h,
+            1,
+            COL_BORDER,
+        );
+        canvas.draw_text(
+            refresh_rect.x + 16,
+            refresh_rect.y + 11,
+            "REFRESH",
+            2,
+            COL_TEXT_PRIMARY,
+        );
         self.hit_rects.push((refresh_rect, HitAction::ClickRefresh));
 
         // Left sidebar (#161C24).
@@ -1105,7 +1133,8 @@ impl StandaloneOverlayUi {
             COL_TEXT_PRIMARY
         };
         canvas.draw_text(dc_rect.x + 10, dc_rect.y + 12, dc_text, 2, dc_col);
-        self.hit_rects.push((dc_rect, HitAction::FocusDirectConnect));
+        self.hit_rects
+            .push((dc_rect, HitAction::FocusDirectConnect));
 
         let connect_rect = HitRect::new(pad, top_h + 92, inner_w, 40);
         let connect_bg = if connect_rect.contains(self.cursor_x, self.cursor_y) {
@@ -1113,7 +1142,13 @@ impl StandaloneOverlayUi {
         } else {
             COL_ACCENT_GREEN
         };
-        canvas.fill_rect(connect_rect.x, connect_rect.y, connect_rect.w, connect_rect.h, connect_bg);
+        canvas.fill_rect(
+            connect_rect.x,
+            connect_rect.y,
+            connect_rect.w,
+            connect_rect.h,
+            connect_bg,
+        );
         canvas.draw_text(
             connect_rect.x + 14,
             connect_rect.y + 13,
@@ -1121,7 +1156,8 @@ impl StandaloneOverlayUi {
             2,
             COL_TEXT_PRIMARY,
         );
-        self.hit_rects.push((connect_rect, HitAction::ClickConnectButton));
+        self.hit_rects
+            .push((connect_rect, HitAction::ClickConnectButton));
 
         // Sidebar: Filter toggles.
         canvas.draw_text(pad, top_h + 156, "FILTERS", 2, COL_TEXT_MUTED);
@@ -1135,7 +1171,11 @@ impl StandaloneOverlayUi {
         canvas.draw_text(
             hf_rect.x + 10,
             hf_rect.y + 9,
-            if self.hide_full { "[X] HIDE FULL" } else { "[ ] HIDE FULL" },
+            if self.hide_full {
+                "[X] HIDE FULL"
+            } else {
+                "[ ] HIDE FULL"
+            },
             2,
             COL_TEXT_PRIMARY,
         );
@@ -1151,7 +1191,11 @@ impl StandaloneOverlayUi {
         canvas.draw_text(
             he_rect.x + 10,
             he_rect.y + 9,
-            if self.hide_empty { "[X] HIDE EMPTY" } else { "[ ] HIDE EMPTY" },
+            if self.hide_empty {
+                "[X] HIDE EMPTY"
+            } else {
+                "[ ] HIDE EMPTY"
+            },
             2,
             COL_TEXT_PRIMARY,
         );
@@ -1166,8 +1210,20 @@ impl StandaloneOverlayUi {
         canvas.fill_rect(list_x, list_y, list_w, hdr_h, COL_BG_SURFACE);
         canvas.stroke_rect(list_x, list_y, list_w, hdr_h, 1, COL_BORDER);
         canvas.draw_text(list_x + 14, list_y + 10, "SERVER", 2, COL_TEXT_MUTED);
-        canvas.draw_text(list_x + list_w - 220, list_y + 10, "PLAYERS", 2, COL_TEXT_MUTED);
-        canvas.draw_text(list_x + list_w - 100, list_y + 10, "ACCESS", 2, COL_TEXT_MUTED);
+        canvas.draw_text(
+            list_x + list_w - 220,
+            list_y + 10,
+            "PLAYERS",
+            2,
+            COL_TEXT_MUTED,
+        );
+        canvas.draw_text(
+            list_x + list_w - 100,
+            list_y + 10,
+            "ACCESS",
+            2,
+            COL_TEXT_MUTED,
+        );
 
         let visible = self.visible_servers();
         let row_h = 42;
@@ -1180,7 +1236,12 @@ impl StandaloneOverlayUi {
                 .unwrap_or("NO LIVE SERVERS ONLINE YET - USE DIRECT CONNECT OR CLICK REFRESH");
             canvas.draw_text(list_x + 14, list_y + hdr_h + 24, msg, 2, COL_TEXT_MUTED);
         } else {
-            for (slot, srv) in visible.iter().enumerate().skip(self.scroll_offset).take(max_rows) {
+            for (slot, srv) in visible
+                .iter()
+                .enumerate()
+                .skip(self.scroll_offset)
+                .take(max_rows)
+            {
                 let ry = list_y + hdr_h + ((slot - self.scroll_offset) as i32) * row_h;
                 let row_rect = HitRect::new(list_x, ry, list_w, row_h - 2);
                 let is_sel = self.selected_row == Some(slot);
@@ -1205,7 +1266,13 @@ impl StandaloneOverlayUi {
                 } else {
                     &srv.name
                 };
-                canvas.draw_text(row_rect.x + 28, row_rect.y + 13, display_name, 2, COL_TEXT_PRIMARY);
+                canvas.draw_text(
+                    row_rect.x + 28,
+                    row_rect.y + 13,
+                    display_name,
+                    2,
+                    COL_TEXT_PRIMARY,
+                );
 
                 let players_str = format!("{}/{}", srv.players, srv.max_players);
                 canvas.draw_text(
@@ -1215,22 +1282,36 @@ impl StandaloneOverlayUi {
                     2,
                     COL_TEXT_PRIMARY,
                 );
-                let access = if srv.is_whitelisted() { "WHITELIST" } else { "PUBLIC" };
+                let access = if srv.is_whitelisted() {
+                    "WHITELIST"
+                } else {
+                    "PUBLIC"
+                };
                 let access_col = if srv.is_whitelisted() {
                     COL_STATUS_WARN
                 } else {
                     COL_STATUS_ONLINE
                 };
-                canvas.draw_text(row_rect.x + list_w - 100, row_rect.y + 13, access, 2, access_col);
+                canvas.draw_text(
+                    row_rect.x + list_w - 100,
+                    row_rect.y + 13,
+                    access,
+                    2,
+                    access_col,
+                );
 
-                self.hit_rects.push((row_rect, HitAction::SelectServerRow(slot)));
+                self.hit_rects
+                    .push((row_rect, HitAction::SelectServerRow(slot)));
             }
         }
 
         // Bottom status strip.
         let foot_y = h - 30;
         canvas.fill_rect(sidebar_w, foot_y, w - sidebar_w, 30, COL_BG_SURFACE);
-        let footer = format!("DIRECTORY: {}   |   LMP2 AEAD ENCRYPTED", self.masterlist_url);
+        let footer = format!(
+            "DIRECTORY: {}   |   LMP2 AEAD ENCRYPTED",
+            self.masterlist_url
+        );
         canvas.draw_text(sidebar_w + 16, foot_y + 9, &footer, 2, COL_TEXT_MUTED);
     }
 
@@ -1249,8 +1330,20 @@ impl StandaloneOverlayUi {
         canvas.stroke_rect(cx, cy, card_w, card_h, 1, COL_BORDER);
 
         canvas.draw_text(cx + 24, cy + 24, "CONNECTING TO SERVER", 2, COL_TEXT_MUTED);
-        canvas.draw_text(cx + 24, cy + 52, &self.loading_server_name, 3, COL_TEXT_PRIMARY);
-        canvas.draw_text(cx + 24, cy + 96, self.loading_stage.label(), 2, COL_ACCENT_BLUE);
+        canvas.draw_text(
+            cx + 24,
+            cy + 52,
+            &self.loading_server_name,
+            3,
+            COL_TEXT_PRIMARY,
+        );
+        canvas.draw_text(
+            cx + 24,
+            cy + 96,
+            self.loading_stage.label(),
+            2,
+            COL_ACCENT_BLUE,
+        );
 
         // Flat `#5B8E1C` progress bar (0 gradients!).
         let bar_x = cx + 24;
@@ -1268,10 +1361,30 @@ impl StandaloneOverlayUi {
         } else {
             COL_BG_ROW_ALT
         };
-        canvas.fill_rect(cancel_rect.x, cancel_rect.y, cancel_rect.w, cancel_rect.h, cancel_bg);
-        canvas.stroke_rect(cancel_rect.x, cancel_rect.y, cancel_rect.w, cancel_rect.h, 1, COL_BORDER);
-        canvas.draw_text(cancel_rect.x + 22, cancel_rect.y + 11, "CANCEL", 2, COL_TEXT_PRIMARY);
-        self.hit_rects.push((cancel_rect, HitAction::ClickCancelLoading));
+        canvas.fill_rect(
+            cancel_rect.x,
+            cancel_rect.y,
+            cancel_rect.w,
+            cancel_rect.h,
+            cancel_bg,
+        );
+        canvas.stroke_rect(
+            cancel_rect.x,
+            cancel_rect.y,
+            cancel_rect.w,
+            cancel_rect.h,
+            1,
+            COL_BORDER,
+        );
+        canvas.draw_text(
+            cancel_rect.x + 22,
+            cancel_rect.y + 11,
+            "CANCEL",
+            2,
+            COL_TEXT_PRIMARY,
+        );
+        self.hit_rects
+            .push((cancel_rect, HitAction::ClickCancelLoading));
     }
 
     fn render_in_world_hud(&mut self, canvas: &mut OverlayCanvas, hud: &InWorldHudSnapshot) {
@@ -1359,13 +1472,25 @@ impl StandaloneOverlayUi {
             );
             canvas.draw_text(sx + 16, sy + 16, &header, 2, COL_TEXT_PRIMARY);
             canvas.fill_rect(sx, sy + 44, sw, 1, COL_BORDER);
-            canvas.draw_text(sx + 16, sy + 54, &format!("LOCAL: {}", hud.local_nickname), 2, COL_ACCENT_BLUE);
+            canvas.draw_text(
+                sx + 16,
+                sy + 54,
+                &format!("LOCAL: {}", hud.local_nickname),
+                2,
+                COL_ACCENT_BLUE,
+            );
             for (i, (pid, nick)) in hud.peers.iter().take(16).enumerate() {
                 let ry = sy + 80 + (i as i32) * 26;
                 if i % 2 == 1 {
                     canvas.fill_rect(sx + 8, ry - 2, sw - 16, 24, COL_BG_ROW_ALT);
                 }
-                canvas.draw_text(sx + 16, ry + 3, &format!("#{pid}  {nick}"), 2, COL_TEXT_PRIMARY);
+                canvas.draw_text(
+                    sx + 16,
+                    ry + 3,
+                    &format!("#{pid}  {nick}"),
+                    2,
+                    COL_TEXT_PRIMARY,
+                );
             }
         }
     }

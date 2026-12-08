@@ -1371,9 +1371,11 @@ fn encode_unreliable(w: &mut Writer<'_>, msg: &UnreliableMsg) -> Result<(), Code
         UnreliableMsg::LocalStateAcked {
             state,
             acked_snapshot_tick,
+            ack_bits,
         } => {
             w.u8(TAG_LOCAL_STATE_ACKED);
             w.u32(*acked_snapshot_tick);
+            w.u64(*ack_bits);
             encode_player_state(w, state)?;
         }
         UnreliableMsg::StateSnapshot {
@@ -1461,10 +1463,12 @@ fn decode_unreliable(r: &mut Reader<'_>) -> Result<UnreliableMsg, CodecError> {
         TAG_LOCAL_STATE => Ok(UnreliableMsg::LocalState(decode_player_state(r)?)),
         TAG_LOCAL_STATE_ACKED => {
             let acked_snapshot_tick = r.u32()?;
+            let ack_bits = r.u64()?;
             let state = decode_player_state(r)?;
             Ok(UnreliableMsg::LocalStateAcked {
                 state,
                 acked_snapshot_tick,
+                ack_bits,
             })
         }
         TAG_STATE_SNAPSHOT => {
@@ -1477,7 +1481,8 @@ fn decode_unreliable(r: &mut Reader<'_>) -> Result<UnreliableMsg, CodecError> {
                     limit: MAX_STATES_PER_SNAPSHOT_PACKET,
                 });
             }
-            let mut states = Vec::with_capacity(count.min(r.remaining() / crate::types::PLAYER_STATE_WIRE_SIZE));
+            let mut states =
+                Vec::with_capacity(count.min(r.remaining() / crate::types::PLAYER_STATE_WIRE_SIZE));
             for _ in 0..count {
                 states.push(decode_player_state(r)?);
             }
@@ -1578,7 +1583,10 @@ fn decode_unreliable(r: &mut Reader<'_>) -> Result<UnreliableMsg, CodecError> {
     }
 }
 
-fn encode_state_bag_delta_body(w: &mut Writer<'_>, delta: &StateBagDelta) -> Result<(), CodecError> {
+fn encode_state_bag_delta_body(
+    w: &mut Writer<'_>,
+    delta: &StateBagDelta,
+) -> Result<(), CodecError> {
     match delta.target {
         BagTarget::Global => w.u8(BAG_TARGET_GLOBAL),
         BagTarget::Player(id) => {
@@ -1643,9 +1651,7 @@ fn decode_state_bag_delta_body(r: &mut Reader<'_>) -> Result<StateBagDelta, Code
         }
         BAG_VAL_FLOAT => {
             let b = r.take(8)?;
-            let v = f64::from_le_bytes([
-                b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-            ]);
+            let v = f64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
             if !v.is_finite() {
                 return Err(CodecError::NonFiniteFloat);
             }

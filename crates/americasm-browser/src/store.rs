@@ -65,12 +65,7 @@ impl ServerBrowserStore {
     }
 
     /// Toggles favorite status for `endpoint` and persists to disk if a path is configured.
-    pub fn toggle_favorite(
-        &mut self,
-        endpoint: &str,
-        name: &str,
-        profile: ServerProfile,
-    ) -> bool {
+    pub fn toggle_favorite(&mut self, endpoint: &str, name: &str, profile: ServerProfile) -> bool {
         let key = endpoint.trim().to_ascii_lowercase();
         let new_state = match self.entries.get_mut(&key) {
             Some(e) => {
@@ -159,7 +154,10 @@ impl ServerBrowserStore {
             out.push_str(&format!("name = \"{}\"\n", escape_toml(&e.name)));
             out.push_str(&format!("profile = \"{}\"\n", e.profile));
             out.push_str(&format!("favorite = {}\n", e.favorite));
-            out.push_str(&format!("last_connected_unix = {}\n", e.last_connected_unix));
+            out.push_str(&format!(
+                "last_connected_unix = {}\n",
+                e.last_connected_unix
+            ));
         }
         out
     }

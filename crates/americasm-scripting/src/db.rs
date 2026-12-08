@@ -225,10 +225,7 @@ pub fn validate_resource_sql(
         }
         if kw == ")" {
             paren_depth = paren_depth.saturating_sub(1);
-            while table_list_depths
-                .last()
-                .is_some_and(|&d| d > paren_depth)
-            {
+            while table_list_depths.last().is_some_and(|&d| d > paren_depth) {
                 table_list_depths.pop();
             }
             i += 1;
@@ -409,11 +406,7 @@ fn tokenize_sql(sql: &str) -> Result<(Vec<String>, usize), String> {
     Ok((tokens, placeholders))
 }
 
-fn validate_table_token(
-    raw_opt: Option<&String>,
-    kw: &str,
-    prefix: &str,
-) -> Result<(), String> {
+fn validate_table_token(raw_opt: Option<&String>, kw: &str, prefix: &str) -> Result<(), String> {
     let Some(raw_table) = raw_opt else {
         return Err(format!("missing table name after {kw}"));
     };

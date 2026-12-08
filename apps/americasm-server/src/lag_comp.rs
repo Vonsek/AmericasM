@@ -345,8 +345,7 @@ impl LagCompensator {
             return Err(reject(0.0));
         }
 
-        let dir_len =
-            (event.dir[0].powi(2) + event.dir[1].powi(2) + event.dir[2].powi(2)).sqrt();
+        let dir_len = (event.dir[0].powi(2) + event.dir[1].powi(2) + event.dir[2].powi(2)).sqrt();
         if !dir_len.is_finite() || dir_len < 1e-4 {
             return Err(reject(self.health(victim_id)));
         }
@@ -382,9 +381,13 @@ impl LagCompensator {
             victim_pos[1],
             victim_pos[2] + PED_CAPSULE_HALF_HEIGHT_M,
         ];
-        let Some((closest_ray_pt, dist_to_capsule)) =
-            ray_to_segment_distance(event.origin, dir, profile.max_range_m, capsule_bot, capsule_top)
-        else {
+        let Some((closest_ray_pt, dist_to_capsule)) = ray_to_segment_distance(
+            event.origin,
+            dir,
+            profile.max_range_m,
+            capsule_bot,
+            capsule_top,
+        ) else {
             return Err(reject(self.health(victim_id)));
         };
 
@@ -397,7 +400,8 @@ impl LagCompensator {
 
         // If client provided a non-zero claimed hit point, verify it is near the rewound capsule.
         let claimed_nonzero = event.claimed_hit_pos.iter().any(|v| v.abs() > 1e-3);
-        if claimed_nonzero && dist_3d(event.claimed_hit_pos, closest_ray_pt) > CLAIMED_HIT_TOLERANCE_M
+        if claimed_nonzero
+            && dist_3d(event.claimed_hit_pos, closest_ray_pt) > CLAIMED_HIT_TOLERANCE_M
         {
             return Err(reject(self.health(victim_id)));
         }
@@ -421,8 +425,7 @@ impl LagCompensator {
                 event.origin[2] + dir[2] * t_head,
             ];
             let head_dist = dist_3d(head_ray_pt, head_center);
-            head_dist <= PED_HEAD_RADIUS_M
-                && closest_ray_pt[2] >= victim_pos[2] + PED_HEAD_MIN_Z
+            head_dist <= PED_HEAD_RADIUS_M && closest_ray_pt[2] >= victim_pos[2] + PED_HEAD_MIN_Z
         } else {
             false
         };
@@ -445,7 +448,10 @@ impl LagCompensator {
 
     /// Commits a previously validated shot hit to victim health and produces [`DamageAck`].
     pub fn apply_validated_hit(&mut self, hit: ValidatedShotHit) -> DamageAck {
-        let hp_entry = self.health.entry(hit.victim_id).or_insert(DEFAULT_MAX_HEALTH);
+        let hp_entry = self
+            .health
+            .entry(hit.victim_id)
+            .or_insert(DEFAULT_MAX_HEALTH);
         *hp_entry = (*hp_entry - hit.damage).max(0.0);
         let remaining_health = *hp_entry;
         let lethal = remaining_health <= 0.0;
@@ -494,9 +500,17 @@ fn ray_to_segment_distance(
     seg_b: [f32; 3],
 ) -> Option<([f32; 3], f32)> {
     // Evaluate distance along the vertical ped capsule (3 representative heights + continuous min).
-    let seg_dir = [seg_b[0] - seg_a[0], seg_b[1] - seg_a[1], seg_b[2] - seg_a[2]];
+    let seg_dir = [
+        seg_b[0] - seg_a[0],
+        seg_b[1] - seg_a[1],
+        seg_b[2] - seg_a[2],
+    ];
     let seg_len_sq = dot(seg_dir, seg_dir);
-    let w0 = [origin[0] - seg_a[0], origin[1] - seg_a[1], origin[2] - seg_a[2]];
+    let w0 = [
+        origin[0] - seg_a[0],
+        origin[1] - seg_a[1],
+        origin[2] - seg_a[2],
+    ];
     let a = dot(dir, dir); // ~1.0
     let b = dot(dir, seg_dir);
     let c = seg_len_sq;
@@ -665,7 +679,8 @@ mod tests {
             headshot: true,
         };
         assert!(
-            !lc.validate_shot(&over_head, Some([15.0, 0.0, 0.0]), 800, 1000).accepted,
+            !lc.validate_shot(&over_head, Some([15.0, 0.0, 0.0]), 800, 1000)
+                .accepted,
             "ray at pos.z + 1.2 above pelvis-centered capsule must miss"
         );
 
@@ -682,7 +697,10 @@ mod tests {
             headshot: true,
         };
         let leg_ack = lc.validate_shot(&leg_spoof, Some([15.0, 0.0, 0.0]), 800, 1000);
-        assert!(leg_ack.accepted, "ray at pos.z - 0.5 must hit pelvis-centered capsule");
+        assert!(
+            leg_ack.accepted,
+            "ray at pos.z - 0.5 must hit pelvis-centered capsule"
+        );
         assert_eq!(
             leg_ack.damage,
             weapon_profile(0x1b06_d571).body_damage,
@@ -735,14 +753,20 @@ mod tests {
             headshot: false,
         };
         let ack = lc.validate_shot(&punch_far, Some([0.0, 0.0, 0.0]), 0, 1000);
-        assert!(!ack.accepted, "unarmed weapon_hash=0 at 10 m must be rejected");
+        assert!(
+            !ack.accepted,
+            "unarmed weapon_hash=0 at 10 m must be rejected"
+        );
         // Missing shooter_pos must fail closed even within range.
         let close = WeaponFireEvent {
             origin: [0.0, 8.0, 0.0],
             ..punch_far
         };
         assert!(!lc.validate_shot(&close, None, 0, 1000).accepted);
-        assert!(lc.validate_shot(&close, Some([0.0, 8.0, 0.0]), 0, 1000).accepted);
+        assert!(
+            lc.validate_shot(&close, Some([0.0, 8.0, 0.0]), 0, 1000)
+                .accepted
+        );
     }
 
     #[test]

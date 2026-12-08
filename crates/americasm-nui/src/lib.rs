@@ -29,7 +29,9 @@ const MAX_OUTBOUND_QUEUE: usize = 256;
 /// Errors returned by NUI security, callback, or RP-lock guards.
 #[derive(Debug, Error, Eq, PartialEq)]
 pub enum NuiError {
-    #[error("forbidden NUI URL (only https://americasm-nui.local/<resource>/<path> allowed): '{0}'")]
+    #[error(
+        "forbidden NUI URL (only https://americasm-nui.local/<resource>/<path> allowed): '{0}'"
+    )]
     ForbiddenUrl(String),
     #[error("untrusted NUI message origin '{0}' (expected https://americasm-nui.local)")]
     UntrustedOrigin(String),
@@ -172,7 +174,10 @@ impl NuiManager {
                 self.close_view();
             }
             ActiveNuiView::ClothingShop
-                if !matches!(self.rp_policy.active_shop_zone, Some((_, ShopKind::Clothing))) =>
+                if !matches!(
+                    self.rp_policy.active_shop_zone,
+                    Some((_, ShopKind::Clothing))
+                ) =>
             {
                 self.close_view();
             }
@@ -216,7 +221,10 @@ impl NuiManager {
                 ));
             }
             ActiveNuiView::ClothingShop
-                if !matches!(self.rp_policy.active_shop_zone, Some((_, ShopKind::Clothing))) =>
+                if !matches!(
+                    self.rp_policy.active_shop_zone,
+                    Some((_, ShopKind::Clothing))
+                ) =>
             {
                 return Err(NuiError::RpPolicyDenied(
                     "must be inside a server-verified Clothing Store zone".to_owned(),
@@ -303,7 +311,10 @@ impl NuiManager {
             ));
         }
         if callback_name == "shop:applyClothing"
-            && !matches!(self.rp_policy.active_shop_zone, Some((_, ShopKind::Clothing)))
+            && !matches!(
+                self.rp_policy.active_shop_zone,
+                Some((_, ShopKind::Clothing))
+            )
         {
             return Err(NuiError::RpPolicyDenied(
                 "clothing edits require a server-verified Clothing Store zone".to_owned(),

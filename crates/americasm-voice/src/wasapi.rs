@@ -354,7 +354,9 @@ mod win_wasapi {
         active: Arc<AtomicBool>,
     ) {
         let Some(_com) = ComGuard::init() else {
-            tracing::warn!("americasm-voice: COM init failed on capture thread; falling back headless");
+            tracing::warn!(
+                "americasm-voice: COM init failed on capture thread; falling back headless"
+            );
             return;
         };
         let _timer = TimePeriodGuard::new(1);
@@ -463,7 +465,9 @@ mod win_wasapi {
         active: Arc<AtomicBool>,
     ) {
         let Some(_com) = ComGuard::init() else {
-            tracing::warn!("americasm-voice: COM init failed on playback thread; falling back headless");
+            tracing::warn!(
+                "americasm-voice: COM init failed on playback thread; falling back headless"
+            );
             return;
         };
         let _timer = TimePeriodGuard::new(1);

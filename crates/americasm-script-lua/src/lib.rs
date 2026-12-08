@@ -18,6 +18,7 @@ pub mod sandbox;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
+use americasm_proto::{BagTarget, BagValue, EventTarget, NetEntityId, PlayerId, ShopZone};
 use americasm_resources::ResourceBundle;
 use americasm_scripting::{
     ConvarStore, DbBridge, DbRow, DbValue, DeferralAction, DeferralKind, EconomyBridge, HttpBridge,
@@ -26,7 +27,6 @@ use americasm_scripting::{
     ScriptSide, ScriptValue, validate_convar_key, validate_economy_account_name,
     validate_resource_sql,
 };
-use americasm_proto::{BagTarget, BagValue, EventTarget, NetEntityId, PlayerId, ShopZone};
 use mlua::{Function, Lua, MultiValue, RegistryKey, Table, Thread, ThreadStatus, Value};
 
 use crate::convert::{
@@ -311,8 +311,13 @@ impl BridgeState {
                 self.bag_writes[idx].3 = BagValue::Null;
                 self.bag_writes[idx].4 = rep;
             } else if existed {
-                self.bag_writes
-                    .push((Arc::clone(res), target, key.to_owned(), BagValue::Null, rep));
+                self.bag_writes.push((
+                    Arc::clone(res),
+                    target,
+                    key.to_owned(),
+                    BagValue::Null,
+                    rep,
+                ));
             }
             return;
         }
@@ -458,8 +463,7 @@ impl ResourceVm {
         if self.metrics.tick_ema_us == 0.0 {
             self.metrics.tick_ema_us = elapsed_us as f64;
         } else {
-            self.metrics.tick_ema_us =
-                self.metrics.tick_ema_us * 0.85 + (elapsed_us as f64) * 0.15;
+            self.metrics.tick_ema_us = self.metrics.tick_ema_us * 0.85 + (elapsed_us as f64) * 0.15;
         }
         self.recent_ticks_us[self.recent_head] = elapsed_us;
         self.recent_head = (self.recent_head + 1) & METRICS_MASK;
@@ -728,12 +732,7 @@ impl LuaScriptRuntime {
 
     /// Returns names of all currently loaded Lua resources.
     pub fn loaded_resources(&self) -> Vec<String> {
-        self.vms
-            .lock()
-            .expect("vms lock")
-            .keys()
-            .cloned()
-            .collect()
+        self.vms.lock().expect("vms lock").keys().cloned().collect()
     }
 
     /// Invokes a Lua command handler registered via `RegisterCommand`, enforcing `restricted = true`
@@ -761,7 +760,10 @@ impl LuaScriptRuntime {
         raw: &str,
         host: &dyn ScriptHostApi,
     ) -> Result<bool, ScriptError> {
-        self.bridge.lock().expect("bridge lock").sync_from_host(host);
+        self.bridge
+            .lock()
+            .expect("bridge lock")
+            .sync_from_host(host);
         let cmd_key = command.trim().to_ascii_lowercase();
         self.collect_vms_into_scratch();
 
@@ -835,7 +837,10 @@ impl LuaScriptRuntime {
         for q in to_quarantine {
             self.quarantine_resource(&q);
         }
-        self.bridge.lock().expect("bridge lock").flush_to_host(host)?;
+        self.bridge
+            .lock()
+            .expect("bridge lock")
+            .flush_to_host(host)?;
         if let Some(err) = first_err {
             return Err(err);
         }
@@ -1142,10 +1147,7 @@ impl LuaScriptRuntime {
                 lua.create_function(move |_, (name, default): (String, Option<Value>)| {
                     let fallback = parse_lua_default_str(default);
                     let br = bridge.lock().expect("bridge lock");
-                    Ok(br
-                        .convars
-                        .get(&name)
-                        .map_or(fallback, str::to_owned))
+                    Ok(br.convars.get(&name).map_or(fallback, str::to_owned))
                 })?,
             )?;
         }
@@ -1600,10 +1602,8 @@ impl LuaScriptRuntime {
                         }
                         let mut br = bridge.lock().expect("bridge lock");
                         if br.routing_bucket_ops.len() < MAX_PENDING_OPS {
-                            br.routing_bucket_ops.push((
-                                Arc::clone(&res),
-                                RoutingBucketOp::Entity(net_id, bucket),
-                            ));
+                            br.routing_bucket_ops
+                                .push((Arc::clone(&res), RoutingBucketOp::Entity(net_id, bucket)));
                         }
                         Ok(())
                     })?,
@@ -1782,9 +1782,9 @@ impl LuaScriptRuntime {
                         else {
                             return Ok((
                                 Value::Nil,
-                                Value::String(
-                                    lua.create_string("economy bridge is not available on this server")?,
-                                ),
+                                Value::String(lua.create_string(
+                                    "economy bridge is not available on this server",
+                                )?),
                             ));
                         };
                         match econ.get_money(pid, &acct) {
@@ -1823,11 +1823,9 @@ impl LuaScriptRuntime {
                             else {
                                 return Ok((
                                     false,
-                                    Value::String(
-                                        lua.create_string(
-                                            "economy bridge is not available on this server",
-                                        )?,
-                                    ),
+                                    Value::String(lua.create_string(
+                                        "economy bridge is not available on this server",
+                                    )?),
                                 ));
                             };
                             match econ.set_money(pid, &acct, amt) {
@@ -1867,11 +1865,9 @@ impl LuaScriptRuntime {
                             else {
                                 return Ok((
                                     false,
-                                    Value::String(
-                                        lua.create_string(
-                                            "economy bridge is not available on this server",
-                                        )?,
-                                    ),
+                                    Value::String(lua.create_string(
+                                        "economy bridge is not available on this server",
+                                    )?),
                                 ));
                             };
                             match econ.add_money(pid, &acct, delta) {
@@ -1911,11 +1907,9 @@ impl LuaScriptRuntime {
                             else {
                                 return Ok((
                                     false,
-                                    Value::String(
-                                        lua.create_string(
-                                            "economy bridge is not available on this server",
-                                        )?,
-                                    ),
+                                    Value::String(lua.create_string(
+                                        "economy bridge is not available on this server",
+                                    )?),
                                 ));
                             };
                             match econ.remove_money(pid, &acct, delta) {
@@ -1992,11 +1986,9 @@ impl LuaScriptRuntime {
                             else {
                                 return Ok((
                                     false,
-                                    Value::String(
-                                        lua.create_string(
-                                            "economy bridge is not available on this server",
-                                        )?,
-                                    ),
+                                    Value::String(lua.create_string(
+                                        "economy bridge is not available on this server",
+                                    )?),
                                     Value::Nil,
                                 ));
                             };
@@ -2004,11 +1996,9 @@ impl LuaScriptRuntime {
                                 Ok((from_bal, to_bal)) => {
                                     Ok((true, Value::Integer(from_bal), Value::Integer(to_bal)))
                                 }
-                                Err(err) => Ok((
-                                    false,
-                                    Value::String(lua.create_string(err)?),
-                                    Value::Nil,
-                                )),
+                                Err(err) => {
+                                    Ok((false, Value::String(lua.create_string(err)?), Value::Nil))
+                                }
                             }
                         },
                     )?,
@@ -2053,15 +2043,17 @@ impl LuaScriptRuntime {
             // `exports(name, fn)`
             exports_mt.set(
                 "__call",
-                lua.create_function(move |lua, (_self_tbl, name, func): (Table, String, Function)| {
-                    let key = lua.create_registry_value(func)?;
-                    regs_for_call
-                        .lock()
-                        .expect("local reg lock")
-                        .exports
-                        .insert(name, key);
-                    Ok(())
-                })?,
+                lua.create_function(
+                    move |lua, (_self_tbl, name, func): (Table, String, Function)| {
+                        let key = lua.create_registry_value(func)?;
+                        regs_for_call
+                            .lock()
+                            .expect("local reg lock")
+                            .exports
+                            .insert(name, key);
+                        Ok(())
+                    },
+                )?,
             )?;
 
             // `exports["target_resource"]` -> proxy table supporting both `.fn(...)` and `:fn(...)`!
@@ -2288,11 +2280,12 @@ impl LuaScriptRuntime {
                 } else {
                     let mut mv = MultiValue::new();
                     for arg in &ev.args {
-                        let lv =
-                            script_to_lua_value(&vm.lua, arg).map_err(|e| ScriptError::Runtime {
+                        let lv = script_to_lua_value(&vm.lua, arg).map_err(|e| {
+                            ScriptError::Runtime {
                                 resource: vm.name.clone(),
                                 message: e.to_string(),
-                            })?;
+                            }
+                        })?;
                         mv.push_back(lv);
                     }
                     let _guard = vm.watchdog.arm(None);
@@ -2371,12 +2364,16 @@ impl ScriptRuntime for LuaScriptRuntime {
             ScriptSide::Client => res.load_client_script_sources()?,
         };
 
-        self.bridge.lock().expect("bridge lock").sync_from_host(host);
+        self.bridge
+            .lock()
+            .expect("bridge lock")
+            .sync_from_host(host);
 
-        let (lua, watchdog) = create_sandboxed_vm(self.config).map_err(|e| ScriptError::Runtime {
-            resource: name.clone(),
-            message: e.to_string(),
-        })?;
+        let (lua, watchdog) =
+            create_sandboxed_vm(self.config).map_err(|e| ScriptError::Runtime {
+                resource: name.clone(),
+                message: e.to_string(),
+            })?;
         let local_reg = Arc::new(Mutex::new(LocalReg {
             db_calls_remaining: MAX_DB_CALLS_ON_LOAD,
             ..LocalReg::default()
@@ -2446,7 +2443,10 @@ impl ScriptRuntime for LuaScriptRuntime {
             .lock()
             .expect("vms lock")
             .insert(name, Arc::new(Mutex::new(vm)));
-        self.bridge.lock().expect("bridge lock").flush_to_host(host)?;
+        self.bridge
+            .lock()
+            .expect("bridge lock")
+            .flush_to_host(host)?;
         Ok(())
     }
 
@@ -2500,7 +2500,10 @@ impl ScriptRuntime for LuaScriptRuntime {
         args: Vec<ScriptValue>,
         host: &dyn ScriptHostApi,
     ) -> Result<ScriptValue, ScriptError> {
-        self.bridge.lock().expect("bridge lock").sync_from_host(host);
+        self.bridge
+            .lock()
+            .expect("bridge lock")
+            .sync_from_host(host);
         let vm_arc = self
             .vms
             .lock()
@@ -2516,12 +2519,18 @@ impl ScriptRuntime for LuaScriptRuntime {
         if matches!(res, Err(ScriptError::WatchdogTimeout { .. })) {
             self.quarantine_resource(resource);
         }
-        self.bridge.lock().expect("bridge lock").flush_to_host(host)?;
+        self.bridge
+            .lock()
+            .expect("bridge lock")
+            .flush_to_host(host)?;
         res
     }
 
     fn tick(&mut self, dt_ms: u32, host: &dyn ScriptHostApi) -> Result<(), ScriptError> {
-        self.bridge.lock().expect("bridge lock").sync_from_host(host);
+        self.bridge
+            .lock()
+            .expect("bridge lock")
+            .sync_from_host(host);
         self.collect_vms_into_scratch();
 
         let mut first_err: Option<ScriptError> = None;
@@ -2558,60 +2567,62 @@ impl ScriptRuntime for LuaScriptRuntime {
             let hard_budget_us = vm.watchdog.hard_us();
             let mut spent_us: u64 = 0;
 
-            let run_one =
-                |vm: &mut ResourceVm, func: Function, spent: &mut u64| -> Option<ScriptError> {
-                    if *spent >= hard_budget_us {
-                        return Some(ScriptError::WatchdogTimeout {
-                            resource: vm.name.clone(),
-                            elapsed_us: *spent,
-                            budget_us: hard_budget_us,
-                        });
-                    }
-                    let remaining = hard_budget_us.saturating_sub(*spent).max(1);
-                    let res = {
-                        let _guard = vm.watchdog.arm(Some(remaining));
-                        func.call::<()>(i64::from(dt_ms))
-                    };
-                    let elapsed = vm.watchdog.last_elapsed_us();
-                    *spent = spent.saturating_add(elapsed);
-                    let warned = vm.watchdog.warned();
-                    let tripped = vm.watchdog.tripped() || *spent >= hard_budget_us;
-                    vm.record_sample(elapsed, warned, tripped);
-                    if warned {
-                        tracing::warn!(
-                            resource = %vm.name,
-                            elapsed_us = elapsed,
-                            cumulative_us = *spent,
-                            "Lua resource exceeded 0.5 ms tick warning budget"
-                        );
-                    }
-                    if let Err(e) = res {
-                        let err = if tripped {
-                            ScriptError::WatchdogTimeout {
-                                resource: vm.name.clone(),
-                                elapsed_us: *spent,
-                                budget_us: hard_budget_us,
-                            }
-                        } else {
-                            ScriptError::Runtime {
-                                resource: vm.name.clone(),
-                                message: e.to_string(),
-                            }
-                        };
-                        tracing::warn!(resource = %vm.name, %err, "isolated Lua tick error");
-                        return Some(err);
-                    }
-                    if tripped {
-                        let err = ScriptError::WatchdogTimeout {
-                            resource: vm.name.clone(),
-                            elapsed_us: *spent,
-                            budget_us: hard_budget_us,
-                        };
-                        tracing::warn!(resource = %vm.name, %err, "isolated Lua cumulative tick watchdog abort");
-                        return Some(err);
-                    }
-                    None
+            let run_one = |vm: &mut ResourceVm,
+                           func: Function,
+                           spent: &mut u64|
+             -> Option<ScriptError> {
+                if *spent >= hard_budget_us {
+                    return Some(ScriptError::WatchdogTimeout {
+                        resource: vm.name.clone(),
+                        elapsed_us: *spent,
+                        budget_us: hard_budget_us,
+                    });
+                }
+                let remaining = hard_budget_us.saturating_sub(*spent).max(1);
+                let res = {
+                    let _guard = vm.watchdog.arm(Some(remaining));
+                    func.call::<()>(i64::from(dt_ms))
                 };
+                let elapsed = vm.watchdog.last_elapsed_us();
+                *spent = spent.saturating_add(elapsed);
+                let warned = vm.watchdog.warned();
+                let tripped = vm.watchdog.tripped() || *spent >= hard_budget_us;
+                vm.record_sample(elapsed, warned, tripped);
+                if warned {
+                    tracing::warn!(
+                        resource = %vm.name,
+                        elapsed_us = elapsed,
+                        cumulative_us = *spent,
+                        "Lua resource exceeded 0.5 ms tick warning budget"
+                    );
+                }
+                if let Err(e) = res {
+                    let err = if tripped {
+                        ScriptError::WatchdogTimeout {
+                            resource: vm.name.clone(),
+                            elapsed_us: *spent,
+                            budget_us: hard_budget_us,
+                        }
+                    } else {
+                        ScriptError::Runtime {
+                            resource: vm.name.clone(),
+                            message: e.to_string(),
+                        }
+                    };
+                    tracing::warn!(resource = %vm.name, %err, "isolated Lua tick error");
+                    return Some(err);
+                }
+                if tripped {
+                    let err = ScriptError::WatchdogTimeout {
+                        resource: vm.name.clone(),
+                        elapsed_us: *spent,
+                        budget_us: hard_budget_us,
+                    };
+                    tracing::warn!(resource = %vm.name, %err, "isolated Lua cumulative tick watchdog abort");
+                    return Some(err);
+                }
+                None
+            };
 
             let mut vm_quarantined = false;
             match funcs {
@@ -2790,7 +2801,10 @@ impl ScriptRuntime for LuaScriptRuntime {
         for q in to_quarantine {
             self.quarantine_resource(&q);
         }
-        self.bridge.lock().expect("bridge lock").flush_to_host(host)?;
+        self.bridge
+            .lock()
+            .expect("bridge lock")
+            .flush_to_host(host)?;
         match first_err {
             Some(err) => Err(err),
             None => Ok(()),
@@ -3100,7 +3114,9 @@ fn parse_lua_default_str(v: Option<Value>) -> String {
 fn parse_lua_default_int(v: Option<Value>) -> i64 {
     match v {
         Some(Value::Integer(i)) => i,
-        Some(Value::Number(f)) if f.is_finite() && f >= (i64::MIN as f64) && f <= (i64::MAX as f64) => {
+        Some(Value::Number(f))
+            if f.is_finite() && f >= (i64::MIN as f64) && f <= (i64::MAX as f64) =>
+        {
             f.trunc() as i64
         }
         Some(Value::String(s)) => s

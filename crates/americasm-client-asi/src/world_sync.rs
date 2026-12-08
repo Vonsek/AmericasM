@@ -9,9 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use americasm_proto::{
-    NetEntityId, PlayerId, PlayerState, VehicleState, WorldEnvState,
-};
+use americasm_proto::{NetEntityId, PlayerId, PlayerState, VehicleState, WorldEnvState};
 
 use crate::discovery::{
     DiscoveredTitle, ResolvedExtendedSync, ResolvedHostCore, ResolvedWorldSync, is_readable_range,
@@ -117,7 +115,12 @@ impl Mat34V {
             col0: [c, s, 0.0, 0.0],
             col1: [-s, c, 0.0, 0.0],
             col2: [0.0, 0.0, 1.0, 0.0],
-            col3: [sanitize_f32(pos[0]), sanitize_f32(pos[1]), sanitize_f32(pos[2]), 0.0],
+            col3: [
+                sanitize_f32(pos[0]),
+                sanitize_f32(pos[1]),
+                sanitize_f32(pos[2]),
+                0.0,
+            ],
         }
     }
 }
@@ -580,7 +583,9 @@ impl StandaloneWorldSync {
             let raw_var12 = unsafe { engine_ped_model_req_resolve_var12(base, ws, &pending.req) };
             let var12 = normalize_streamed_var12(raw_var12);
             let fw_model_id = pending.fw_model_id;
-            let spawned = unsafe { engine_spawn_ped(base, core, ws, fw_model_id, &var12, st.pos, st.heading) };
+            let spawned = unsafe {
+                engine_spawn_ped(base, core, ws, fw_model_id, &var12, st.pos, st.heading)
+            };
             if spawned.is_some()
                 && let Some(mut req) = self.pending_ped_models.remove(&model_hash)
             {
@@ -858,15 +863,34 @@ pub fn build_sector_mat34v_from_quat(
     let wy = qw * qy;
     let wz = qw * qz;
 
-    let col0 = [1.0 - 2.0 * (yy + zz), 2.0 * (xy + wz), 2.0 * (xz - wy), old_w[0]];
-    let col1 = [2.0 * (xy - wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz + wx), old_w[1]];
-    let col2 = [2.0 * (xz + wy), 2.0 * (yz - wx), 1.0 - 2.0 * (xx + yy), old_w[2]];
+    let col0 = [
+        1.0 - 2.0 * (yy + zz),
+        2.0 * (xy + wz),
+        2.0 * (xz - wy),
+        old_w[0],
+    ];
+    let col1 = [
+        2.0 * (xy - wz),
+        1.0 - 2.0 * (xx + zz),
+        2.0 * (yz + wx),
+        old_w[1],
+    ];
+    let col2 = [
+        2.0 * (xz + wy),
+        2.0 * (yz - wx),
+        1.0 - 2.0 * (xx + yy),
+        old_w[2],
+    ];
 
     let wx_pos = sanitize_f32(pos[0]);
     let wy_pos = sanitize_f32(pos[1]);
     let wz_pos = sanitize_f32(pos[2]);
-    let sx = (wx_pos / WORLD_SECTOR_SCALE).floor().clamp(-32768.0, 32767.0) as i16;
-    let sy = (wy_pos / WORLD_SECTOR_SCALE).floor().clamp(-32768.0, 32767.0) as i16;
+    let sx = (wx_pos / WORLD_SECTOR_SCALE)
+        .floor()
+        .clamp(-32768.0, 32767.0) as i16;
+    let sy = (wy_pos / WORLD_SECTOR_SCALE)
+        .floor()
+        .clamp(-32768.0, 32767.0) as i16;
     let lx = wx_pos - f32::from(sx) * WORLD_SECTOR_SCALE;
     let ly = wy_pos - f32::from(sy) * WORLD_SECTOR_SCALE;
 
@@ -1390,7 +1414,8 @@ unsafe fn has_active_hit_reaction_or_ragdoll(
     ext: &ResolvedExtendedSync,
     ped_handle: u32,
 ) -> bool {
-    let (Some(intel_rva), Some(tree_vt_rva)) = (ext.ped_comp_intelligence, ext.vtable_task_tree_ped)
+    let (Some(intel_rva), Some(tree_vt_rva)) =
+        (ext.ped_comp_intelligence, ext.vtable_task_tree_ped)
     else {
         return false;
     };
@@ -1426,7 +1451,12 @@ unsafe fn engine_set_ped_pos(
 ) {
     type SetPosFn = unsafe extern "C" fn(*mut u8, *const Vec4Aligned, u8, u8, u8);
     let f: SetPosFn = unsafe { std::mem::transmute(base + ws.entity_set_position) };
-    let v = Vec4Aligned([sanitize_f32(pos[0]), sanitize_f32(pos[1]), sanitize_f32(pos[2]), 0.0]);
+    let v = Vec4Aligned([
+        sanitize_f32(pos[0]),
+        sanitize_f32(pos[1]),
+        sanitize_f32(pos[2]),
+        0.0,
+    ]);
     // Always pass `bUpdatePhysics = 1` (`r9b = 1`) so collision capsules track the visual ped
     // smoothly for melee punches; gate heavy portal rescans via 5th arg (`update_portal || warp`).
     unsafe { f(ped as *mut u8, &v, 1, 1, u8::from(update_portal || warp)) };
@@ -1443,11 +1473,7 @@ unsafe fn engine_set_ped_heading(
     unsafe { f(ped as *mut u8, sanitize_f32(heading_rad)) };
 }
 
-unsafe fn engine_have_assets_loaded(
-    base: usize,
-    ws: &ResolvedWorldSync,
-    fw_model_id: u32,
-) -> bool {
+unsafe fn engine_have_assets_loaded(base: usize, ws: &ResolvedWorldSync, fw_model_id: u32) -> bool {
     type FnType = unsafe extern "C" fn(u32) -> u8;
     let f: FnType = unsafe { std::mem::transmute(base + ws.have_assets_loaded) };
     unsafe { f(fw_model_id) != 0 }
@@ -1526,7 +1552,12 @@ unsafe fn engine_set_veh_pos(
 ) {
     type SetPosFn = unsafe extern "C" fn(*mut u8, *const Vec4Aligned, u8, u8, u8);
     let f: SetPosFn = unsafe { std::mem::transmute(base + ws.veh_set_position) };
-    let v = Vec4Aligned([sanitize_f32(pos[0]), sanitize_f32(pos[1]), sanitize_f32(pos[2]), 0.0]);
+    let v = Vec4Aligned([
+        sanitize_f32(pos[0]),
+        sanitize_f32(pos[1]),
+        sanitize_f32(pos[2]),
+        0.0,
+    ]);
     unsafe { f(veh as *mut u8, &v, 1, 1, u8::from(warp)) };
 }
 

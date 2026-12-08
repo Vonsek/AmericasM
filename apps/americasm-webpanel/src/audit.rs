@@ -179,10 +179,8 @@ mod tests {
 
     #[test]
     fn read_jsonl_tail_handles_multibyte_utf8_at_tail_boundary() {
-        let tmp = std::env::temp_dir().join(format!(
-            "cta_audit_utf8_tail_{}.jsonl",
-            std::process::id()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("cta_audit_utf8_tail_{}.jsonl", std::process::id()));
         let mut buf = String::new();
         // Repeat multi-byte UTF-8 characters so total size exceeds 256 KiB and End(-256 KiB)
         // lands inside a multi-byte sequence on a line with Unicode text.

@@ -95,14 +95,7 @@ pub fn is_protected_map_or_header_label(raw: &str) -> bool {
     }
     matches!(
         up.as_str(),
-        "MAP"
-            | "SETTINGS"
-            | "EXIT"
-            | "BACK"
-            | "RESUME"
-            | "QUIT"
-            | "ONLINE"
-            | "MULTIPLAYER"
+        "MAP" | "SETTINGS" | "EXIT" | "BACK" | "RESUME" | "QUIT" | "ONLINE" | "MULTIPLAYER"
     ) || up.contains("SETT")
         || up.contains("RECENTER")
         || up.contains("2D VIEW")
@@ -458,8 +451,7 @@ pub fn plan_pause_scene_hides(
             let is_rail_member = n.behaviors.iter().any(|&(bvt, orient)| {
                 bvt == vt.filter_focus
                     || (has_map_obj
-                        && ((bvt == vt.current_tab && orient == Some(1))
-                            || bvt == vt.fwui_list))
+                        && ((bvt == vt.current_tab && orient == Some(1)) || bvt == vt.fwui_list))
             });
             if !is_rail_member || protected.contains(&n.ptr) {
                 continue;
@@ -750,7 +742,8 @@ extern "C" fn on_dispatch_app_transition(regs: *mut HookRegs, _user: usize) {
 
 extern "C" fn on_pause_update_flags_before(regs: *mut HookRegs, _user: usize) {
     americasm_hook::ffi_guard("asi::on_pause_update_flags_before", (), || {
-        if crate::runtime::is_detaching() || !WORLD_READY.load(Ordering::Relaxed) || regs.is_null() {
+        if crate::runtime::is_detaching() || !WORLD_READY.load(Ordering::Relaxed) || regs.is_null()
+        {
             PAUSE_UPDATE_INNER.with(|c| c.set(0));
             return;
         }
@@ -1158,8 +1151,7 @@ unsafe fn engine_current_tab_get_button(base: usize, ct: u64, idx: u32) -> Optio
     if idx >= count {
         return None;
     }
-    let entries = read_u64_safe(ct as usize + 0x2c8)
-        .filter(|&p| (p as usize) >= MIN_USER_ADDR)?;
+    let entries = read_u64_safe(ct as usize + 0x2c8).filter(|&p| (p as usize) >= MIN_USER_ADDR)?;
     type GetBtnFn = unsafe extern "C" fn(u32, *const u8, u32) -> u64;
     // SAFETY: AOB-verified `CurrentTab::GetTabButtonAt`, 3-arg ABI `(count, entries, idx)`.
     let f: GetBtnFn = unsafe { std::mem::transmute(base + rva) };

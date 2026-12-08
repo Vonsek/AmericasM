@@ -155,7 +155,11 @@ struct SplitMix64(u64);
 
 impl SplitMix64 {
     fn new(seed: u64) -> Self {
-        Self(if seed == 0 { 0x9e37_79b9_7f4a_7c15 } else { seed })
+        Self(if seed == 0 {
+            0x9e37_79b9_7f4a_7c15
+        } else {
+            seed
+        })
     }
 
     #[inline]
@@ -367,7 +371,8 @@ impl ImpairedUdpSocket {
                             data: scratch[..len].to_vec(),
                         });
                     }
-                    if self.rng.chance_pct(self.config.duplicate_pct) && self.rx_queue.len() < 4096 {
+                    if self.rng.chance_pct(self.config.duplicate_pct) && self.rx_queue.len() < 4096
+                    {
                         let dup_delay = delay_ms.saturating_add(5 + (self.rng.next_u64() % 20));
                         self.stats.rx_duplicated += 1;
                         self.rx_queue.push(QueuedPacket {

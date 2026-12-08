@@ -52,7 +52,9 @@ pub enum AsiSignError {
     VersionMismatch { expected: String, declared: String },
     #[error("signer public key mismatch: expected {expected}, sidecar declares {declared}")]
     SignerKeyMismatch { expected: String, declared: String },
-    #[error("BLAKE3 digest mismatch (binary tampered or corrupted): expected {expected}, computed {computed}")]
+    #[error(
+        "BLAKE3 digest mismatch (binary tampered or corrupted): expected {expected}, computed {computed}"
+    )]
     DigestMismatch { expected: String, computed: String },
     #[error("Ed25519 release signature verification failed")]
     InvalidSignature,
@@ -96,10 +98,9 @@ impl AsiReleaseSignature {
         }
         let fields = parse_flat_json_object(raw)?;
         let take_req = |key: &'static str| -> Result<String, AsiSignError> {
-            fields
-                .get(key)
-                .cloned()
-                .ok_or_else(|| AsiSignError::MalformedJson(format!("missing required field '{key}'")))
+            fields.get(key).cloned().ok_or_else(|| {
+                AsiSignError::MalformedJson(format!("missing required field '{key}'"))
+            })
         };
 
         let version = take_req("version")?;
@@ -330,10 +331,9 @@ fn hash_file_blake3(path: &Path) -> Result<[u8; 32], io::Error> {
 }
 
 fn extract_safe_filename(path: &Path) -> Result<String, AsiSignError> {
-    let name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .ok_or_else(|| AsiSignError::InvalidFilename("path has no valid UTF-8 filename".to_owned()))?;
+    let name = path.file_name().and_then(|s| s.to_str()).ok_or_else(|| {
+        AsiSignError::InvalidFilename("path has no valid UTF-8 filename".to_owned())
+    })?;
     validate_filename(name)?;
     Ok(name.to_owned())
 }
@@ -470,7 +470,9 @@ fn parse_flat_json_object(raw: &str) -> Result<BTreeMap<String, String>, AsiSign
         let (key, next_i) = parse_json_str(raw, i)?;
         i = skip_ws(bytes, next_i);
         if bytes.get(i).copied() != Some(b':') {
-            return Err(AsiSignError::MalformedJson("expected ':' after key".to_owned()));
+            return Err(AsiSignError::MalformedJson(
+                "expected ':' after key".to_owned(),
+            ));
         }
         i = skip_ws(bytes, i + 1);
         let (val, next_i) = parse_json_str(raw, i)?;
@@ -523,9 +525,9 @@ fn parse_json_str(s: &str, start: usize) -> Result<(String, usize), AsiSignError
         let b = bytes[i];
         if b == b'\\' {
             i += 1;
-            let esc = *bytes
-                .get(i)
-                .ok_or_else(|| AsiSignError::MalformedJson("truncated escape sequence".to_owned()))?;
+            let esc = *bytes.get(i).ok_or_else(|| {
+                AsiSignError::MalformedJson("truncated escape sequence".to_owned())
+            })?;
             match esc {
                 b'"' => out.push('"'),
                 b'\\' => out.push('\\'),
@@ -594,8 +596,14 @@ mod tests {
         let parsed = AsiReleaseSignature::from_json(&json).expect("parse sidecar JSON");
         assert_eq!(parsed, sig);
 
-        verify_asi_bytes(payload, "americasm.asi", Some("1.2.6-rc.1"), &parsed, &pubkey)
-            .expect("valid signature verifies");
+        verify_asi_bytes(
+            payload,
+            "americasm.asi",
+            Some("1.2.6-rc.1"),
+            &parsed,
+            &pubkey,
+        )
+        .expect("valid signature verifies");
         verify_asi_bytes(payload, "americasm.asi", None, &parsed, &pubkey)
             .expect("valid signature verifies without explicit version pin");
     }
@@ -610,8 +618,14 @@ mod tests {
         // Flip 1 single bit in payload -> MUST fail with DigestMismatch.
         let mut tampered_payload = payload.to_vec();
         tampered_payload[17] ^= 0x01;
-        let err = verify_asi_bytes(&tampered_payload, "americasm.asi", Some("1.0.0"), &sig, &pubkey)
-            .unwrap_err();
+        let err = verify_asi_bytes(
+            &tampered_payload,
+            "americasm.asi",
+            Some("1.0.0"),
+            &sig,
+            &pubkey,
+        )
+        .unwrap_err();
         assert!(matches!(err, AsiSignError::DigestMismatch { .. }));
 
         // Even if an attacker recomputes blake3_hex for tampered payload without private key -> InvalidSignature!
@@ -633,8 +647,14 @@ mod tests {
         tampered_sig
             .signature_hex
             .push(if last == '0' { '1' } else { '0' });
-        let err = verify_asi_bytes(payload, "americasm.asi", Some("1.0.0"), &tampered_sig, &pubkey)
-            .unwrap_err();
+        let err = verify_asi_bytes(
+            payload,
+            "americasm.asi",
+            Some("1.0.0"),
+            &tampered_sig,
+            &pubkey,
+        )
+        .unwrap_err();
         assert!(matches!(err, AsiSignError::InvalidSignature));
     }
 
@@ -758,8 +778,9 @@ mod tests {
         let mut modified = payload.to_vec();
         modified[0] ^= 0x80;
         fs::write(&asi_path, &modified).unwrap();
-        let err = verify_asi_file_with_sidecar(&asi_path, Some(&sidecar_path), Some("1.3.0"), &pubkey)
-            .unwrap_err();
+        let err =
+            verify_asi_file_with_sidecar(&asi_path, Some(&sidecar_path), Some("1.3.0"), &pubkey)
+                .unwrap_err();
         assert!(matches!(err, AsiSignError::DigestMismatch { .. }));
 
         let _ = fs::remove_dir_all(&dir);

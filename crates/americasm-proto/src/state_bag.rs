@@ -570,9 +570,7 @@ impl StateBagStore {
         {
             return false;
         }
-        if let Some(&deleted_rev) = self
-            .tombstones
-            .get(&(delta.target, delta.key.clone()))
+        if let Some(&deleted_rev) = self.tombstones.get(&(delta.target, delta.key.clone()))
             && delta.revision <= deleted_rev
         {
             return false;
@@ -602,8 +600,7 @@ impl StateBagStore {
                 .entries
                 .get(&delta.target)
                 .is_some_and(|bag| bag.contains_key(delta.key.as_str()));
-            if !exists
-                && self.total_entries >= MAX_STATE_BAG_ENTRIES + MAX_CLIENT_STATE_BAG_ENTRIES
+            if !exists && self.total_entries >= MAX_STATE_BAG_ENTRIES + MAX_CLIENT_STATE_BAG_ENTRIES
             {
                 return false;
             }

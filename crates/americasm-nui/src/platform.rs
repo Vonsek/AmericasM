@@ -16,15 +16,12 @@ pub fn detect_webview2_runtime() -> bool {
     {
         // Check standard system-wide & per-user Edge WebView2 runtime directories without spawning processes.
         let candidates = [
-            std::env::var_os("ProgramFiles(x86)").map(|p| {
-                std::path::PathBuf::from(p).join(r"Microsoft\EdgeWebView\Application")
-            }),
-            std::env::var_os("ProgramFiles").map(|p| {
-                std::path::PathBuf::from(p).join(r"Microsoft\EdgeWebView\Application")
-            }),
-            std::env::var_os("LOCALAPPDATA").map(|p| {
-                std::path::PathBuf::from(p).join(r"Microsoft\EdgeWebView\Application")
-            }),
+            std::env::var_os("ProgramFiles(x86)")
+                .map(|p| std::path::PathBuf::from(p).join(r"Microsoft\EdgeWebView\Application")),
+            std::env::var_os("ProgramFiles")
+                .map(|p| std::path::PathBuf::from(p).join(r"Microsoft\EdgeWebView\Application")),
+            std::env::var_os("LOCALAPPDATA")
+                .map(|p| std::path::PathBuf::from(p).join(r"Microsoft\EdgeWebView\Application")),
         ];
         for dir in candidates.into_iter().flatten() {
             if dir.is_dir() {

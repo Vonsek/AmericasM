@@ -2,10 +2,10 @@
 
 use std::collections::BTreeMap;
 
+use americasm_proto::{BagTarget, BagValue, NetEntityId, PlayerId};
 use americasm_scripting::{
     BAG_STRUCTURED_MAGIC, MAX_VALUE_DEPTH, ScriptError, ScriptValue, decode_script_value,
 };
-use americasm_proto::{BagTarget, BagValue, NetEntityId, PlayerId};
 use mlua::{Lua, Value};
 
 /// Hard cap on total Lua nodes traversed during a single `lua_to_script_value` conversion

@@ -20,7 +20,12 @@ use americasm::runtime::{STORY_DENY_HASHES, sweep_story_blips_at, untag_ptr};
 use americasm::{cta_mp_attach, cta_mp_connect, cta_mp_disconnect, cta_mp_status_json};
 use americasm_proto::{ClientTransport, SpDisableSwitches};
 
-fn build_synthetic_pe64_header(size_of_image: u32, opt_magic: u16, text_va: u32, text_vs: u32) -> Vec<u8> {
+fn build_synthetic_pe64_header(
+    size_of_image: u32,
+    opt_magic: u16,
+    text_va: u32,
+    text_vs: u32,
+) -> Vec<u8> {
     let mut hdr = vec![0u8; 0x1000];
     hdr[0..2].copy_from_slice(b"MZ");
     let lfanew: usize = 0x80;
@@ -78,7 +83,12 @@ fn parse_mapped_pe_info_validates_64bit_large_images_and_rejects_small_dlls() {
     );
 
     // Reject < 64 MiB regular system/mod DLLs.
-    let small = build_synthetic_pe64_header((MIN_TITLE_IMAGE_SIZE as u32) - 0x1000, 0x020B, 0x1000, 0x10_0000);
+    let small = build_synthetic_pe64_header(
+        (MIN_TITLE_IMAGE_SIZE as u32) - 0x1000,
+        0x020B,
+        0x1000,
+        0x10_0000,
+    );
     assert_eq!(parse_mapped_pe_info(&small), None);
 
     // Reject 32-bit PE32 optional header.
@@ -192,7 +202,8 @@ fn mock_blip_pool_sweeper_uses_u32_alloc_mask_untag_and_preserves_local_player()
     // Slot 2: PENDING_DELETE
     blip_storage[2 * stride + 0x14a] = 1;
     // Slot 3: Compass
-    blip_storage[3 * stride + 0x88..3 * stride + 0x8c].copy_from_slice(&0xd981_9535u32.to_le_bytes());
+    blip_storage[3 * stride + 0x88..3 * stride + 0x8c]
+        .copy_from_slice(&0xd981_9535u32.to_le_bytes());
 
     // Slot 4 target: CRegdEntityBlipTarget with tagged local_ped ptr at +0x20.
     let mut target_regd = Aligned([0u8; 0x60]);
@@ -243,7 +254,10 @@ fn mock_blip_pool_sweeper_uses_u32_alloc_mask_untag_and_preserves_local_player()
             blip_storage[kept_idx * stride + 0x114],
             blip_storage[kept_idx * stride + 0x115],
         ]);
-        assert_eq!(f114, 0x0001, "slot {kept_idx} flags_114 must NOT be modified");
+        assert_eq!(
+            f114, 0x0001,
+            "slot {kept_idx} flags_114 must NOT be modified"
+        );
     }
 
     // Second sweep is idempotent (0 newly hidden).
@@ -290,14 +304,22 @@ fn persistent_identity_key_resolves_beside_ini_and_reuses_same_cta_id_across_res
 
     // Persisted Ed25519 identity survives restarts with the exact same `cta:` ID.
     let mut t1 = ClientTransport::new();
-    t1.load_or_create_identity(&key_path).expect("create identity.key");
+    t1.load_or_create_identity(&key_path)
+        .expect("create identity.key");
     let id1 = t1.identity_id().expect("id1 present").clone();
-    assert!(key_path.is_file(), "identity.key must be written beside multiplayer.ini");
+    assert!(
+        key_path.is_file(),
+        "identity.key must be written beside multiplayer.ini"
+    );
 
     let mut t2 = ClientTransport::new();
-    t2.load_or_create_identity(&key_path).expect("reload identity.key");
+    t2.load_or_create_identity(&key_path)
+        .expect("reload identity.key");
     let id2 = t2.identity_id().expect("id2 present").clone();
-    assert_eq!(id1, id2, "reloaded Ed25519 cta: ID must match across restarts");
+    assert_eq!(
+        id1, id2,
+        "reloaded Ed25519 cta: ID must match across restarts"
+    );
 
     let _ = std::fs::remove_dir_all(&temp_root);
 }
@@ -959,8 +981,9 @@ fn sec28_host_abi_rejects_truncated_struct_size_connect_aborts_on_identity_err_a
         abi_version: americasm::host_abi::CTA_HOST_ABI_VERSION,
         struct_size: 8,
     };
-    let err = unsafe { americasm::host_abi::validate_host_abi((&tiny as *const TinyHeader).cast()) }
-        .unwrap_err();
+    let err =
+        unsafe { americasm::host_abi::validate_host_abi((&tiny as *const TinyHeader).cast()) }
+            .unwrap_err();
     assert_eq!(err, "HostAbi struct_size too small");
 
     // Unreadable / low pointer rejected before dereference!
@@ -971,10 +994,8 @@ fn sec28_host_abi_rejects_truncated_struct_size_connect_aborts_on_identity_err_a
     assert_eq!(err_low, "HostAbi header is not readable");
 
     // 2. connect_transport_unlocked MUST abort (return Err) if identity.key cannot be loaded/created!
-    let dir_as_key = std::env::temp_dir().join(format!(
-        "cta_asi_sec28_keydir_{}",
-        std::process::id()
-    ));
+    let dir_as_key =
+        std::env::temp_dir().join(format!("cta_asi_sec28_keydir_{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir_as_key);
     let connect_res =
         americasm::runtime::connect_transport_unlocked(&dir_as_key, "127.0.0.1:30120", "Tester", 0);
@@ -988,10 +1009,22 @@ fn sec28_host_abi_rejects_truncated_struct_size_connect_aborts_on_identity_err_a
     assert_eq!(americasm::world_sync::MAX_REMOTE_PEDS, 64);
     assert_eq!(americasm::world_sync::MAX_REMOTE_VEHICLES, 64);
     assert_eq!(americasm::world_sync::MAX_PENDING_MODEL_REQUESTS, 16);
-    assert!(americasm::world_sync::is_valid_world_pos([100.0, -250.0, 42.0]));
-    assert!(!americasm::world_sync::is_valid_world_pos([f32::NAN, 0.0, 0.0]));
-    assert!(!americasm::world_sync::is_valid_world_pos([f32::INFINITY, 0.0, 0.0]));
-    assert!(!americasm::world_sync::is_valid_world_pos([25_000.0, 0.0, 0.0]));
+    assert!(americasm::world_sync::is_valid_world_pos([
+        100.0, -250.0, 42.0
+    ]));
+    assert!(!americasm::world_sync::is_valid_world_pos([
+        f32::NAN,
+        0.0,
+        0.0
+    ]));
+    assert!(!americasm::world_sync::is_valid_world_pos([
+        f32::INFINITY,
+        0.0,
+        0.0
+    ]));
+    assert!(!americasm::world_sync::is_valid_world_pos([
+        25_000.0, 0.0, 0.0
+    ]));
 }
 
 #[test]
@@ -1097,7 +1130,10 @@ fn milestone_b_smooth_damp_convergence_hit_reaction_yield_and_weather_clear_map(
 
     // 2. Smooth heading slerp wraps cleanly across +/- PI.
     let h_next = slerp_heading(3.05, -3.05, 0.05);
-    assert!(h_next > 3.05, "heading slerp must take shortest arc across +PI/-PI");
+    assert!(
+        h_next > 3.05,
+        "heading slerp must take shortest arc across +PI/-PI"
+    );
 
     // 3. Priority 0/1 hit-reaction yield gates (< 3.0 m non-warp yields; >= 3.0 m or snap overrides).
     assert!(should_yield_for_hit_reaction(true, 1.5 * 1.5, false));
@@ -1106,19 +1142,25 @@ fn milestone_b_smooth_damp_convergence_hit_reaction_yield_and_weather_clear_map(
     assert!(!should_yield_for_hit_reaction(false, 0.5 * 0.5, false));
 
     // 4. Weather CLEAR & legacy EXTRASUNNY normalize to verified 0x000b_4d9c.
-    assert_eq!(normalize_engine_weather_hash(0x36a8_3d84), WEATHER_CLEAR_FALLBACK_HASH);
-    assert_eq!(normalize_engine_weather_hash(0x97aa_0a79), WEATHER_CLEAR_FALLBACK_HASH);
+    assert_eq!(
+        normalize_engine_weather_hash(0x36a8_3d84),
+        WEATHER_CLEAR_FALLBACK_HASH
+    );
+    assert_eq!(
+        normalize_engine_weather_hash(0x97aa_0a79),
+        WEATHER_CLEAR_FALLBACK_HASH
+    );
     assert_eq!(normalize_engine_weather_hash(0x54a6_9840), 0x54a6_9840);
 }
 
 #[test]
 fn milestone_b_zero_hardcoded_rva_invariant_portless_connect_masterlist_and_voice_fallback() {
-    use americasm::discovery::{default_masterlist_url_with_env};
+    use americasm::discovery::default_masterlist_url_with_env;
     use americasm::runtime::{
         connect_transport_unlocked, init_voice_engine, voice_enabled_from_env,
     };
-    use americasm_voice::{AudioBackendMode, ListenerPose, OPUS_FRAME_SAMPLES};
     use americasm_proto::{DEFAULT_PUBLIC_MASTERLIST_URL, PlayerId, normalize_server_endpoint};
+    use americasm_voice::{AudioBackendMode, ListenerPose, OPUS_FRAME_SAMPLES};
     use std::collections::HashMap;
     use std::time::Instant;
 
@@ -1144,17 +1186,17 @@ fn milestone_b_zero_hardcoded_rva_invariant_portless_connect_masterlist_and_voic
         default_masterlist_url_with_env(None),
         DEFAULT_PUBLIC_MASTERLIST_URL
     );
-    assert_eq!(default_masterlist_url_with_env(None), "https://americasm.tech");
+    assert_eq!(
+        default_masterlist_url_with_env(None),
+        "https://americasm.tech"
+    );
     assert_eq!(
         default_masterlist_url_with_env(Some("  http://127.0.0.1:30130/  ")),
         "http://127.0.0.1:30130"
     );
 
     // 3. Portless connect in `connect_transport_unlocked` normalizes bare IPv4 to `:30120`.
-    let tmp = std::env::temp_dir().join(format!(
-        "cta_asi_portless_connect_{}",
-        std::process::id()
-    ));
+    let tmp = std::env::temp_dir().join(format!("cta_asi_portless_connect_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
     let key_path = tmp.join("identity.key");
@@ -1226,9 +1268,8 @@ fn milestone_b_phase2_design2_opacity_hit_testing_clipboard_and_sp_host_dormancy
     use americasm_proto::{ServerListing, ServerProfile, VoiceRange};
     use std::time::{Duration, Instant};
 
-    let pack_xy = |x: i32, y: i32| -> isize {
-        ((x as u16 as usize) | ((y as u16 as usize) << 16)) as isize
-    };
+    let pack_xy =
+        |x: i32, y: i32| -> isize { ((x as u16 as usize) | ((y as u16 as usize) << 16)) as isize };
 
     // 1. SP dormancy & Host-Coexistence Guard (0 hooks when disabled or host UI active).
     assert!(!should_activate_overlay(false, false, false));
@@ -1245,7 +1286,10 @@ fn milestone_b_phase2_design2_opacity_hit_testing_clipboard_and_sp_host_dormancy
 
     // 2. Startup Browser starts with ZERO hardcoded placeholder IPs and 100% opaque alpha=255!
     let mut ui = StandaloneOverlayUi::new("https://americasm.tech");
-    assert!(ui.servers.is_empty(), "initial server list must be empty (0 hardcoded IPs)");
+    assert!(
+        ui.servers.is_empty(),
+        "initial server list must be empty (0 hardcoded IPs)"
+    );
     assert_eq!(ui.screen, OverlayScreen::StartupBrowser);
     let mut canvas = OverlayCanvas::new(1280, 720);
     let hud = InWorldHudSnapshot::default();
@@ -1312,7 +1356,15 @@ fn milestone_b_phase2_design2_opacity_hit_testing_clipboard_and_sp_host_dormancy
     );
     assert!(ui.direct_connect_focused);
 
-    let _ = process_window_message(&mut ui, &mut tracker, WM_KEYDOWN, VK_CONTROL as usize, 0, t0, || None);
+    let _ = process_window_message(
+        &mut ui,
+        &mut tracker,
+        WM_KEYDOWN,
+        VK_CONTROL as usize,
+        0,
+        t0,
+        || None,
+    );
     let _ = process_window_message(
         &mut ui,
         &mut tracker,
@@ -1322,7 +1374,15 @@ fn milestone_b_phase2_design2_opacity_hit_testing_clipboard_and_sp_host_dormancy
         t0,
         || Some("  americasm://play.americasm.tech/\r\n".to_owned()),
     );
-    let _ = process_window_message(&mut ui, &mut tracker, WM_KEYUP, VK_CONTROL as usize, 0, t0, || None);
+    let _ = process_window_message(
+        &mut ui,
+        &mut tracker,
+        WM_KEYUP,
+        VK_CONTROL as usize,
+        0,
+        t0,
+        || None,
+    );
     assert_eq!(ui.direct_connect, "americasm://play.americasm.tech/");
 
     let conn_rect = ui
@@ -1445,25 +1505,124 @@ fn milestone_b_phase2_design2_opacity_hit_testing_clipboard_and_sp_host_dormancy
     assert_eq!(canvas.pixels[hud_off + 3], 255);
 
     // N keydown/keyup toggles PTT; Z keydown/keyup toggles Scoreboard; T opens Chat.
-    let ptt_on = process_window_message(&mut ui, &mut tracker, WM_KEYDOWN, VK_N as usize, 0, t0, || None);
+    let ptt_on = process_window_message(
+        &mut ui,
+        &mut tracker,
+        WM_KEYDOWN,
+        VK_N as usize,
+        0,
+        t0,
+        || None,
+    );
     assert_eq!(ptt_on.command, Some(OverlayCommand::SetPtt(true)));
-    let ptt_off = process_window_message(&mut ui, &mut tracker, WM_KEYUP, VK_N as usize, 0, t0, || None);
+    let ptt_off = process_window_message(
+        &mut ui,
+        &mut tracker,
+        WM_KEYUP,
+        VK_N as usize,
+        0,
+        t0,
+        || None,
+    );
     assert_eq!(ptt_off.command, Some(OverlayCommand::SetPtt(false)));
-    let _ = process_window_message(&mut ui, &mut tracker, WM_KEYDOWN, VK_Z as usize, 0, t0, || None);
+    let _ = process_window_message(
+        &mut ui,
+        &mut tracker,
+        WM_KEYDOWN,
+        VK_Z as usize,
+        0,
+        t0,
+        || None,
+    );
     assert!(ui.scoreboard_open);
-    let _ = process_window_message(&mut ui, &mut tracker, WM_KEYUP, VK_Z as usize, 0, t0, || None);
+    let _ = process_window_message(
+        &mut ui,
+        &mut tracker,
+        WM_KEYUP,
+        VK_Z as usize,
+        0,
+        t0,
+        || None,
+    );
     assert!(!ui.scoreboard_open);
-    let _ = process_window_message(&mut ui, &mut tracker, WM_KEYDOWN, VK_T as usize, 0, t0, || None);
+    let _ = process_window_message(
+        &mut ui,
+        &mut tracker,
+        WM_KEYDOWN,
+        VK_T as usize,
+        0,
+        t0,
+        || None,
+    );
     assert!(ui.chat_open);
-    let _ = process_window_message(&mut ui, &mut tracker, WM_KEYDOWN, VK_CONTROL as usize, 0, t0, || None);
-    let _ = process_window_message(&mut ui, &mut tracker, WM_KEYDOWN, VK_V as usize, 0, t0, || Some("hello world".to_owned()));
-    let _ = process_window_message(&mut ui, &mut tracker, WM_KEYDOWN, VK_A as usize, 0, t0, || None);
-    let _ = process_window_message(&mut ui, &mut tracker, WM_KEYUP, VK_CONTROL as usize, 0, t0, || None);
-    let _ = process_window_message(&mut ui, &mut tracker, WM_MOUSEMOVE, 0, pack_xy(50, 50), t0, || None);
-    let sent = process_window_message(&mut ui, &mut tracker, WM_KEYDOWN, VK_RETURN as usize, 0, t0, || None);
-    assert_eq!(sent.command, Some(OverlayCommand::SendChat("hello world".to_owned())));
+    let _ = process_window_message(
+        &mut ui,
+        &mut tracker,
+        WM_KEYDOWN,
+        VK_CONTROL as usize,
+        0,
+        t0,
+        || None,
+    );
+    let _ = process_window_message(
+        &mut ui,
+        &mut tracker,
+        WM_KEYDOWN,
+        VK_V as usize,
+        0,
+        t0,
+        || Some("hello world".to_owned()),
+    );
+    let _ = process_window_message(
+        &mut ui,
+        &mut tracker,
+        WM_KEYDOWN,
+        VK_A as usize,
+        0,
+        t0,
+        || None,
+    );
+    let _ = process_window_message(
+        &mut ui,
+        &mut tracker,
+        WM_KEYUP,
+        VK_CONTROL as usize,
+        0,
+        t0,
+        || None,
+    );
+    let _ = process_window_message(
+        &mut ui,
+        &mut tracker,
+        WM_MOUSEMOVE,
+        0,
+        pack_xy(50, 50),
+        t0,
+        || None,
+    );
+    let sent = process_window_message(
+        &mut ui,
+        &mut tracker,
+        WM_KEYDOWN,
+        VK_RETURN as usize,
+        0,
+        t0,
+        || None,
+    );
+    assert_eq!(
+        sent.command,
+        Some(OverlayCommand::SendChat("hello world".to_owned()))
+    );
     assert!(!ui.chat_open);
-    let _ = process_window_message(&mut ui, &mut tracker, WM_KEYDOWN, VK_ESCAPE as usize, 0, t0, || None);
+    let _ = process_window_message(
+        &mut ui,
+        &mut tracker,
+        WM_KEYDOWN,
+        VK_ESCAPE as usize,
+        0,
+        t0,
+        || None,
+    );
 }
 
 #[test]
@@ -1505,7 +1664,15 @@ fn f8_dropdown_console_toggle_commands_history_scroll_and_clipboard() {
     // 1. InWorld does NOT capture input until F8 opens the console.
     assert!(!ui.console_open);
     assert!(!ui.captures_input());
-    let open = process_window_message(&mut ui, &mut tracker, WM_KEYDOWN, VK_F8 as usize, 0, t0, || None);
+    let open = process_window_message(
+        &mut ui,
+        &mut tracker,
+        WM_KEYDOWN,
+        VK_F8 as usize,
+        0,
+        t0,
+        || None,
+    );
     assert!(open.consumed);
     assert!(ui.console_open);
     assert!(ui.captures_input());
@@ -1542,13 +1709,45 @@ fn f8_dropdown_console_toggle_commands_history_scroll_and_clipboard() {
     );
 
     // Up/Down history recalls previous commands cleanly.
-    let _ = process_window_message(&mut ui, &mut tracker, WM_KEYDOWN, VK_UP as usize, 0, t0, || None);
+    let _ = process_window_message(
+        &mut ui,
+        &mut tracker,
+        WM_KEYDOWN,
+        VK_UP as usize,
+        0,
+        t0,
+        || None,
+    );
     assert_eq!(ui.console_input, "say hello console");
-    let _ = process_window_message(&mut ui, &mut tracker, WM_KEYDOWN, VK_UP as usize, 0, t0, || None);
+    let _ = process_window_message(
+        &mut ui,
+        &mut tracker,
+        WM_KEYDOWN,
+        VK_UP as usize,
+        0,
+        t0,
+        || None,
+    );
     assert_eq!(ui.console_input, "status");
-    let _ = process_window_message(&mut ui, &mut tracker, WM_KEYDOWN, VK_DOWN as usize, 0, t0, || None);
+    let _ = process_window_message(
+        &mut ui,
+        &mut tracker,
+        WM_KEYDOWN,
+        VK_DOWN as usize,
+        0,
+        t0,
+        || None,
+    );
     assert_eq!(ui.console_input, "say hello console");
-    let _ = process_window_message(&mut ui, &mut tracker, WM_KEYDOWN, VK_DOWN as usize, 0, t0, || None);
+    let _ = process_window_message(
+        &mut ui,
+        &mut tracker,
+        WM_KEYDOWN,
+        VK_DOWN as usize,
+        0,
+        t0,
+        || None,
+    );
     assert!(ui.console_input.is_empty());
 
     // Mouse-wheel scroll up/down adjusts console_scroll cleanly.
@@ -1578,7 +1777,15 @@ fn f8_dropdown_console_toggle_commands_history_scroll_and_clipboard() {
     assert!(ui.console_logs.is_empty());
 
     // 3. Ctrl+V paste + portless `connect play.americasm.tech` normalizes to `:30120`!
-    let _ = process_window_message(&mut ui, &mut tracker, WM_KEYDOWN, VK_CONTROL as usize, 0, t0, || None);
+    let _ = process_window_message(
+        &mut ui,
+        &mut tracker,
+        WM_KEYDOWN,
+        VK_CONTROL as usize,
+        0,
+        t0,
+        || None,
+    );
     let _ = process_window_message(
         &mut ui,
         &mut tracker,
@@ -1588,9 +1795,24 @@ fn f8_dropdown_console_toggle_commands_history_scroll_and_clipboard() {
         t0,
         || Some("connect play.americasm.tech\r\n".to_owned()),
     );
-    let _ = process_window_message(&mut ui, &mut tracker, WM_KEYUP, VK_CONTROL as usize, 0, t0, || None);
-    let conn_cmd =
-        process_window_message(&mut ui, &mut tracker, WM_KEYDOWN, VK_RETURN as usize, 0, t0, || None);
+    let _ = process_window_message(
+        &mut ui,
+        &mut tracker,
+        WM_KEYUP,
+        VK_CONTROL as usize,
+        0,
+        t0,
+        || None,
+    );
+    let conn_cmd = process_window_message(
+        &mut ui,
+        &mut tracker,
+        WM_KEYDOWN,
+        VK_RETURN as usize,
+        0,
+        t0,
+        || None,
+    );
     assert_eq!(
         conn_cmd.command,
         Some(OverlayCommand::Connect {
@@ -1602,7 +1824,15 @@ fn f8_dropdown_console_toggle_commands_history_scroll_and_clipboard() {
     assert_eq!(ui.screen, OverlayScreen::Loading);
 
     // 4. Re-open with F8 -> `disconnect` returns cleanly to StartupBrowser; `quit` emits Quit; Esc closes.
-    let _ = process_window_message(&mut ui, &mut tracker, WM_KEYDOWN, VK_F8 as usize, 0, t0, || None);
+    let _ = process_window_message(
+        &mut ui,
+        &mut tracker,
+        WM_KEYDOWN,
+        VK_F8 as usize,
+        0,
+        t0,
+        || None,
+    );
     assert_eq!(
         type_and_enter(&mut ui, &mut tracker, "disconnect"),
         Some(OverlayCommand::Disconnect)
@@ -1612,6 +1842,14 @@ fn f8_dropdown_console_toggle_commands_history_scroll_and_clipboard() {
         type_and_enter(&mut ui, &mut tracker, "quit"),
         Some(OverlayCommand::Quit)
     );
-    let _ = process_window_message(&mut ui, &mut tracker, WM_KEYDOWN, VK_ESCAPE as usize, 0, t0, || None);
+    let _ = process_window_message(
+        &mut ui,
+        &mut tracker,
+        WM_KEYDOWN,
+        VK_ESCAPE as usize,
+        0,
+        t0,
+        || None,
+    );
     assert!(!ui.console_open);
 }

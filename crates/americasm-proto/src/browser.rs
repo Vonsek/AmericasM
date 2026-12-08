@@ -153,10 +153,9 @@ impl SignedHeartbeat {
         if skew > HEARTBEAT_MAX_SKEW_SECS {
             return Err("heartbeat timestamp outside allowed skew window");
         }
-        let pubkey = decode_hex_fixed::<32>(&self.ed25519_pub_hex)
-            .ok_or("invalid ed25519_pub_hex")?;
-        let sig = decode_hex_fixed::<64>(&self.signature_hex)
-            .ok_or("invalid signature_hex")?;
+        let pubkey =
+            decode_hex_fixed::<32>(&self.ed25519_pub_hex).ok_or("invalid ed25519_pub_hex")?;
+        let sig = decode_hex_fixed::<64>(&self.signature_hex).ok_or("invalid signature_hex")?;
         let derived_id = PlayerIdentityId::from_pubkey(&pubkey);
         if !derived_id.as_str().eq_ignore_ascii_case(&self.server_id) {
             return Err("server_id does not match ed25519 public key");
@@ -429,13 +428,16 @@ pub fn parse_server_listings_json(text: &str) -> Result<Vec<ServerListing>, Stri
 
 /// Broadcasts an `LMP2` LAN discovery probe to `target` (e.g. `255.255.255.255:30120` or
 /// `127.0.0.1:<port>`) and collects all responding servers within `timeout`.
-pub fn discover_lan_servers(target: SocketAddr, timeout: Duration) -> io::Result<Vec<LanServerEntry>> {
+pub fn discover_lan_servers(
+    target: SocketAddr,
+    timeout: Duration,
+) -> io::Result<Vec<LanServerEntry>> {
     let sock = UdpSocket::bind("0.0.0.0:0")?;
     sock.set_broadcast(true)?;
     sock.set_read_timeout(Some(Duration::from_millis(50)))?;
 
-    let nonce = generate_random_8()
-        .map_err(|e| io::Error::other(format!("OS CSPRNG failure: {e}")))?;
+    let nonce =
+        generate_random_8().map_err(|e| io::Error::other(format!("OS CSPRNG failure: {e}")))?;
     let probe = encode_discover_request(nonce);
     sock.send_to(&probe, target)?;
 

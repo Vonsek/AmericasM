@@ -9,20 +9,20 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use americasm_proto::{
     AnimSync, BagTarget, BagValue, CharacterAppearance, CharacterCreateRequest, CharacterResult,
-    CodecError, CryptoError, DamageAck, DoorState, EventTarget, LMP2_DATA_HEADER_SIZE,
-    LMP2_MAGIC, LMP2_TAG_SIZE, LMP2_VERSION, Lmp2Frame, MAX_PACKET_SIZE, MAX_WIRE_PACKET_SIZE,
-    MpConfig, NetEntityId, OwnershipTransfer, PACKET_HEADER_SIZE, PROTOCOL_MAGIC, PROTOCOL_VERSION, Packet,
+    CodecError, CryptoError, DamageAck, DoorState, EventTarget, LMP2_DATA_HEADER_SIZE, LMP2_MAGIC,
+    LMP2_TAG_SIZE, LMP2_VERSION, Lmp2Frame, MAX_PACKET_SIZE, MAX_WIRE_PACKET_SIZE, MpConfig,
+    NetEntityId, OwnershipTransfer, PACKET_HEADER_SIZE, PROTOCOL_MAGIC, PROTOCOL_VERSION, Packet,
     PacketHeader, PacketPayload, PeerInfo, PlayerDied, PlayerId, PlayerIdentity, PlayerState,
     ReliableMsg, ServerHandshakeContext, ServerInfo, ServerProfile, ServerRespawn,
     ShopAppearanceRequest, ShopKind, SignedHeartbeat, StateBagDelta, UnreliableMsg, VehicleState,
     VoiceFrame, VoiceRange, WeaponFireEvent, WorldEnvState, append_compact_player_state_wire,
-    append_compact_vehicle_state_wire, begin_compact_state_snapshot, begin_compact_vehicle_snapshot,
-    client_finish_handshake, decode_packet, encode_client_auth, encode_client_hello,
-    encode_discover_request, encode_discover_response, encode_handshake_reject, encode_packet,
-    finish_compact_snapshot_packet, generate_random_8, generate_x25519_keypair,
-    handshake_transcript_hash, header_flags, pack_pos_compact_7b, pack_pos_submm_10b,
-    pack_quat35_5b, parse_lmp2_frame, parse_server_listings_json, unpack_pos_compact_7b,
-    unpack_pos_submm_10b, unpack_quat35_5b,
+    append_compact_vehicle_state_wire, begin_compact_state_snapshot,
+    begin_compact_vehicle_snapshot, client_finish_handshake, decode_packet, encode_client_auth,
+    encode_client_hello, encode_discover_request, encode_discover_response,
+    encode_handshake_reject, encode_packet, finish_compact_snapshot_packet, generate_random_8,
+    generate_x25519_keypair, handshake_transcript_hash, header_flags, pack_pos_compact_7b,
+    pack_pos_submm_10b, pack_quat35_5b, parse_lmp2_frame, parse_server_listings_json,
+    unpack_pos_compact_7b, unpack_pos_submm_10b, unpack_quat35_5b,
 };
 
 /// Fast deterministic SplitMix64 PRNG (zero external crates, 100% reproducible).
@@ -458,8 +458,11 @@ fn build_seed_corpus() -> Vec<Vec<u8>> {
     // Add TAG_COMPACT_VEHICLE_SNAPSHOT (both high-precision and compact modes).
     for (hi, inc_model) in [(true, true), (false, false)] {
         let mut buf = Vec::new();
-        let off =
-            begin_compact_vehicle_snapshot(make_header(header_flags::UNRELIABLE, 24), 120, &mut buf);
+        let off = begin_compact_vehicle_snapshot(
+            make_header(header_flags::UNRELIABLE, 24),
+            120,
+            &mut buf,
+        );
         append_compact_vehicle_state_wire(&sample_vehicle, hi, inc_model, &mut buf)
             .expect("compact vehicle state");
         finish_compact_snapshot_packet(&mut buf, off, 1);
@@ -561,8 +564,8 @@ fn fuzz_decode_packet_30000_deterministic_inputs() {
             3 => {
                 // Inject NaN / +/-Inf pattern at a random 4-byte offset inside payload.
                 if buf.len() >= PACKET_HEADER_SIZE + 4 {
-                    let off = PACKET_HEADER_SIZE
-                        + rng.range_usize(buf.len() - PACKET_HEADER_SIZE - 3);
+                    let off =
+                        PACKET_HEADER_SIZE + rng.range_usize(buf.len() - PACKET_HEADER_SIZE - 3);
                     let pat = nan_inf_patterns[rng.range_usize(nan_inf_patterns.len())];
                     buf[off..off + 4].copy_from_slice(&pat);
                 }
@@ -570,8 +573,8 @@ fn fuzz_decode_packet_30000_deterministic_inputs() {
             4 => {
                 // Inflate a u16 length/count byte pair to 0xFFFF to test OOM resistance.
                 if buf.len() >= PACKET_HEADER_SIZE + 2 {
-                    let off = PACKET_HEADER_SIZE
-                        + rng.range_usize(buf.len() - PACKET_HEADER_SIZE - 1);
+                    let off =
+                        PACKET_HEADER_SIZE + rng.range_usize(buf.len() - PACKET_HEADER_SIZE - 1);
                     buf[off] = 0xFF;
                     buf[off + 1] = 0xFF;
                 }
@@ -600,7 +603,10 @@ fn fuzz_decode_packet_30000_deterministic_inputs() {
         }
     }
 
-    assert!(decoded_ok < 30_000, "sanity check that most fuzz inputs are rejected");
+    assert!(
+        decoded_ok < 30_000,
+        "sanity check that most fuzz inputs are rejected"
+    );
 }
 
 #[test]
@@ -888,7 +894,8 @@ fn fuzz_lmp2_handshake_and_aead_tampering_10000() {
     );
     // Low-order all-zero X25519 public key -> WeakKeyExchange.
     let zero_eph = [0u8; 32];
-    let zero_cookie = server_ctx.compute_cookie(src, epoch, &client_random, &zero_eph, &client_ed_pub);
+    let zero_cookie =
+        server_ctx.compute_cookie(src, epoch, &client_random, &zero_eph, &client_ed_pub);
     let zero_transcript = handshake_transcript_hash(
         &client_random,
         &zero_eph,

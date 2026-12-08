@@ -159,7 +159,11 @@ impl SupportBundle {
         // log_tails
         out.push_str("  \"log_tails\": [\n");
         for (i, l) in self.log_tails.iter().enumerate() {
-            let comma = if i + 1 < self.log_tails.len() { "," } else { "" };
+            let comma = if i + 1 < self.log_tails.len() {
+                ","
+            } else {
+                ""
+            };
             out.push_str(&format!(
                 "    {{\"path\": \"{}\", \"total_bytes\": {}, \"lines\": [",
                 escape_json_str(&l.rel_path),
@@ -180,7 +184,11 @@ impl SupportBundle {
         // sqlite_wals
         out.push_str("  \"sqlite_wals\": [\n");
         for (i, w) in self.sqlite_wals.iter().enumerate() {
-            let comma = if i + 1 < self.sqlite_wals.len() { "," } else { "" };
+            let comma = if i + 1 < self.sqlite_wals.len() {
+                ","
+            } else {
+                ""
+            };
             out.push_str(&format!(
                 "    {{\"path\": \"{}\", \"db_bytes\": {}, \"wal_present\": {}, \"wal_bytes\": {}, \"shm_present\": {}, \"shm_bytes\": {}}}{comma}\n",
                 escape_json_str(&w.rel_path),
@@ -228,7 +236,10 @@ impl SupportBundle {
     pub fn to_text(&self) -> String {
         let mut out = String::with_capacity(4096);
         out.push_str("=== AmericasM Diagnostics Support Bundle ===\n");
-        out.push_str(&format!("Collected At (Unix ms): {}\n", self.collected_at_unix_ms));
+        out.push_str(&format!(
+            "Collected At (Unix ms): {}\n",
+            self.collected_at_unix_ms
+        ));
         out.push_str(&format!("Runtime Dir: {}\n\n", self.runtime_dir));
 
         out.push_str(&format!("[Binaries ({})]\n", self.binaries.len()));
@@ -427,7 +438,12 @@ pub fn collect_support_bundle(runtime_dir: &Path) -> Result<SupportBundle, DiagE
     // 4. Read-only BLAKE3 manifest of SP `data/` directory (proves SP save isolation!).
     let sp_data_dir = runtime_dir.join("data");
     if is_confined_dir(&canon_root, &sp_data_dir) {
-        collect_sp_data_manifest(&canon_root, runtime_dir, &sp_data_dir, &mut bundle.sp_data_manifest)?;
+        collect_sp_data_manifest(
+            &canon_root,
+            runtime_dir,
+            &sp_data_dir,
+            &mut bundle.sp_data_manifest,
+        )?;
     }
 
     bundle.configs.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
@@ -598,7 +614,11 @@ impl HealthReport {
         out.push_str(&format!("  \"max_wal_bytes\": {},\n", self.max_wal_bytes));
         out.push_str("  \"red_flags\": [\n");
         for (i, f) in self.red_flags.iter().enumerate() {
-            let comma = if i + 1 < self.red_flags.len() { "," } else { "" };
+            let comma = if i + 1 < self.red_flags.len() {
+                ","
+            } else {
+                ""
+            };
             out.push_str(&format!(
                 "    {{\"severity\": \"{}\", \"category\": \"{}\", \"count\": {}, \"summary\": \"{}\"}}{comma}\n",
                 f.severity.as_str(),
@@ -820,7 +840,10 @@ pub fn analyze_runtime(runtime_dir: &Path) -> Result<HealthReport, DiagError> {
             severity: Severity::Critical,
             category: "crash".to_owned(),
             count: report.crash_entries,
-            summary: format!("{} fatal crash/exception record(s) detected", report.crash_entries),
+            summary: format!(
+                "{} fatal crash/exception record(s) detected",
+                report.crash_entries
+            ),
         });
     }
     if report.vq_calls_total > 0 {

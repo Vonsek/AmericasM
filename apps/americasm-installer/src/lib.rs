@@ -266,7 +266,10 @@ pub fn install_verified(req: &InstallRequest) -> Result<InstallReceipt, Installe
 }
 
 /// Cleanly removes installed AmericasM files without touching singleplayer `<target>/data/`.
-pub fn uninstall(target_dir: &Path, purge_data_mp: bool) -> Result<UninstallReport, InstallerError> {
+pub fn uninstall(
+    target_dir: &Path,
+    purge_data_mp: bool,
+) -> Result<UninstallReport, InstallerError> {
     validate_target_dir(target_dir)?;
 
     let mods_dir = target_dir.join(MODS_SUBDIR);
@@ -315,7 +318,9 @@ pub fn uninstall(target_dir: &Path, purge_data_mp: bool) -> Result<UninstallRepo
     };
 
     let removed_empty_mods_dir = match fs::symlink_metadata(&mods_dir) {
-        Ok(meta) if !is_symlink_or_reparse_point(&meta) && meta.is_dir() && is_dir_empty(&mods_dir)? => {
+        Ok(meta)
+            if !is_symlink_or_reparse_point(&meta) && meta.is_dir() && is_dir_empty(&mods_dir)? =>
+        {
             fs::remove_dir(&mods_dir)?;
             true
         }
@@ -545,7 +550,10 @@ pub fn parse_update_manifest_json(raw: &str) -> Result<UpdateManifest, Installer
     let blake3_hex = req("blake3_hex")?.to_ascii_lowercase();
     let signer_pubkey_hex = req("signer_pubkey_hex")?.to_ascii_lowercase();
     let signature_hex = req("signature_hex")?.to_ascii_lowercase();
-    let download_url = fields.get("download_url").cloned().filter(|s| !s.is_empty());
+    let download_url = fields
+        .get("download_url")
+        .cloned()
+        .filter(|s| !s.is_empty());
 
     // Validate cryptographic hex field lengths via AsiReleaseSignature::from_json.
     let sidecar_only = format!(
@@ -651,7 +659,10 @@ pub(crate) fn validate_target_dir(dir: &Path) -> Result<(), InstallerError> {
     Ok(())
 }
 
-pub(crate) fn ensure_outside_sp_data(target_dir: &Path, candidate: &Path) -> Result<(), InstallerError> {
+pub(crate) fn ensure_outside_sp_data(
+    target_dir: &Path,
+    candidate: &Path,
+) -> Result<(), InstallerError> {
     let rel = candidate
         .strip_prefix(target_dir)
         .map_err(|_| InstallerError::UnsafePath(candidate.display().to_string()))?;
@@ -678,7 +689,8 @@ pub(crate) fn ensure_outside_sp_data(target_dir: &Path, candidate: &Path) -> Res
     let canon_target = fs::canonicalize(target_dir)
         .map_err(|_| InstallerError::InvalidTargetDir(target_dir.to_path_buf()))?;
     let sp_data_path = target_dir.join(SP_DATA_SUBDIR);
-    let canon_sp_data = fs::canonicalize(&sp_data_path).unwrap_or_else(|_| canon_target.join(SP_DATA_SUBDIR));
+    let canon_sp_data =
+        fs::canonicalize(&sp_data_path).unwrap_or_else(|_| canon_target.join(SP_DATA_SUBDIR));
 
     let mut cur = target_dir.to_path_buf();
     let mut deepest_existing = canon_target.clone();
@@ -709,7 +721,8 @@ pub(crate) fn ensure_outside_sp_data(target_dir: &Path, candidate: &Path) -> Res
             Err(_) => return Err(InstallerError::UnsafePath(cur.display().to_string())),
         }
     }
-    if !deepest_existing.starts_with(&canon_target) || deepest_existing.starts_with(&canon_sp_data) {
+    if !deepest_existing.starts_with(&canon_target) || deepest_existing.starts_with(&canon_sp_data)
+    {
         return Err(InstallerError::UnsafePath(candidate.display().to_string()));
     }
     Ok(())
@@ -816,10 +829,14 @@ fn fetch_http_get(url: &str) -> Result<String, InstallerError> {
     }
     let host_port = if let Some(after_open) = host_port_raw.strip_prefix('[') {
         let Some((ipv6, tail)) = after_open.split_once(']') else {
-            return Err(InstallerError::Manifest("invalid IPv6 manifest URL".to_owned()));
+            return Err(InstallerError::Manifest(
+                "invalid IPv6 manifest URL".to_owned(),
+            ));
         };
         if ipv6.is_empty() {
-            return Err(InstallerError::Manifest("empty IPv6 host in manifest URL".to_owned()));
+            return Err(InstallerError::Manifest(
+                "empty IPv6 host in manifest URL".to_owned(),
+            ));
         }
         if tail.is_empty() {
             format!("[{ipv6}]:80")
@@ -831,11 +848,15 @@ fn fetch_http_get(url: &str) -> Result<String, InstallerError> {
                 .ok_or_else(|| InstallerError::Manifest("invalid manifest URL port".to_owned()))?;
             format!("[{ipv6}]:{port}")
         } else {
-            return Err(InstallerError::Manifest("invalid IPv6 manifest URL".to_owned()));
+            return Err(InstallerError::Manifest(
+                "invalid IPv6 manifest URL".to_owned(),
+            ));
         }
     } else if let Some((host, port_str)) = host_port_raw.rsplit_once(':') {
         if host.is_empty() || host.contains(':') {
-            return Err(InstallerError::Manifest("invalid manifest URL host".to_owned()));
+            return Err(InstallerError::Manifest(
+                "invalid manifest URL host".to_owned(),
+            ));
         }
         let port = port_str
             .parse::<u16>()
@@ -911,13 +932,17 @@ fn parse_flat_json_strings(raw: &str) -> Result<BTreeMap<String, String>, Instal
     loop {
         skip_ws(&mut i);
         if i >= len {
-            return Err(InstallerError::Manifest("unterminated JSON object".to_owned()));
+            return Err(InstallerError::Manifest(
+                "unterminated JSON object".to_owned(),
+            ));
         }
         if bytes[i] == b'}' {
             i += 1;
             skip_ws(&mut i);
             if i != len {
-                return Err(InstallerError::Manifest("trailing bytes after JSON".to_owned()));
+                return Err(InstallerError::Manifest(
+                    "trailing bytes after JSON".to_owned(),
+                ));
             }
             return Ok(map);
         }
@@ -994,7 +1019,9 @@ fn parse_json_string(raw: &str, start: usize) -> Result<(String, usize), Install
             }
         }
     }
-    Err(InstallerError::Manifest("unterminated JSON string".to_owned()))
+    Err(InstallerError::Manifest(
+        "unterminated JSON string".to_owned(),
+    ))
 }
 
 pub(crate) fn escape_json(s: &str) -> String {

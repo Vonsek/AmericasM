@@ -7,10 +7,10 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
-use clap::Parser;
 use americasm_proto::{BotMode, ServerProfile};
 use americasm_server::{Server, ServerCommand, ServerConfig};
+use anyhow::{Context, Result};
+use clap::Parser;
 use tracing_subscriber::EnvFilter;
 
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
@@ -156,10 +156,10 @@ fn main() -> Result<()> {
         cfg.initial_bot_mode = Some(bot);
     }
     if let Some(ref path) = cli.rcon_password_file {
-        cfg.rcon_password = Some(
-            read_secret_file(path)
-                .with_context(|| format!("failed to read --rcon-password-file {}", path.display()))?,
-        );
+        cfg.rcon_password =
+            Some(read_secret_file(path).with_context(|| {
+                format!("failed to read --rcon-password-file {}", path.display())
+            })?);
     } else if let Some(pw) = cli.rcon_password {
         tracing::warn!(
             "passing --rcon-password on the CLI exposes secrets in process listings; prefer --rcon-password-file, server.cfg, or LARP_RCON_PASSWORD"
@@ -179,10 +179,9 @@ fn main() -> Result<()> {
         cfg.asset_http_bind = Some(asset_bind);
     }
     if let Some(ref path) = cli.admin_api_token_file {
-        cfg.admin_api_token = Some(
-            read_secret_file(path)
-                .with_context(|| format!("failed to read --admin-api-token-file {}", path.display()))?,
-        );
+        cfg.admin_api_token = Some(read_secret_file(path).with_context(|| {
+            format!("failed to read --admin-api-token-file {}", path.display())
+        })?);
     } else if let Some(tok) = cli.admin_api_token {
         tracing::warn!(
             "passing --admin-api-token on the CLI exposes secrets in process listings; prefer --admin-api-token-file, server.cfg, or LARP_ADMIN_API_TOKEN"
@@ -225,8 +224,7 @@ fn main() -> Result<()> {
     }
     cfg.sanitize();
 
-    let mut server =
-        Server::bind(cfg).context("failed to bind UDP socket for americasm-server")?;
+    let mut server = Server::bind(cfg).context("failed to bind UDP socket for americasm-server")?;
 
     tracing::info!(
         name = %server.config().name,

@@ -401,7 +401,10 @@ impl ResourceCatalog {
     /// O(1) lookup of a client-downloadable file by its exact 64-char lowercase BLAKE3 hex hash.
     /// Returns `None` for any unregistered hash or server-only script!
     pub fn lookup_client_asset_by_hash(&self, blake3_hex: &str) -> Option<&IndexedFile> {
-        if blake3_hex.len() != 64 || !blake3_hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        if blake3_hex.len() != 64
+            || !blake3_hex
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
         {
             return None;
         }

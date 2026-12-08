@@ -212,10 +212,7 @@ impl ResolvedExtendedSync {
                 "SetBlockingOfNonTemporaryEvents",
             ]),
             flush_all_events: get(&["ped_flush_all_events", "FlushAllEvents"]),
-            clear_task_at_priority: get(&[
-                "task_tree_clear_at_priority",
-                "ClearTaskAtPriority",
-            ]),
+            clear_task_at_priority: get(&["task_tree_clear_at_priority", "ClearTaskAtPriority"]),
             vtable_task_tree_ped: get(&["vtable_task_tree_ped", "vtable_CTaskTreePed"]),
             map_fow_hide: get(&["map_fow_hide", "g_MapFogOfWar_Hide"]),
             map_fow_hide_render: get(&["map_fow_hide_render", "g_MapFogOfWar_HideRender"]),
@@ -499,7 +496,8 @@ pub fn parse_mapped_pe_info(header: &[u8]) -> Option<MappedPeInfo> {
     if header.len() < 0x100 || &header[0..2] != b"MZ" {
         return None;
     }
-    let lfanew = u32::from_le_bytes([header[0x3c], header[0x3d], header[0x3e], header[0x3f]]) as usize;
+    let lfanew =
+        u32::from_le_bytes([header[0x3c], header[0x3d], header[0x3e], header[0x3f]]) as usize;
     if lfanew.checked_add(0x108)? > header.len() || &header[lfanew..lfanew + 4] != b"PE\0\0" {
         return None;
     }
@@ -532,12 +530,9 @@ pub fn parse_mapped_pe_info(header: &[u8]) -> Option<MappedPeInfo> {
         let o = sec_table + i * 40;
         let name = &header[o..o + 8];
         if name.starts_with(b".text\0") || name == b".text\0\0\0" {
-            let vsize = u32::from_le_bytes([
-                header[o + 8],
-                header[o + 9],
-                header[o + 10],
-                header[o + 11],
-            ]) as usize;
+            let vsize =
+                u32::from_le_bytes([header[o + 8], header[o + 9], header[o + 10], header[o + 11]])
+                    as usize;
             let vaddr = u32::from_le_bytes([
                 header[o + 12],
                 header[o + 13],
@@ -582,7 +577,8 @@ pub unsafe fn validate_mapped_candidate(
         return None;
     }
     // SAFETY: `.text` virtual span verified committed & readable.
-    let text_slice = unsafe { std::slice::from_raw_parts(text_addr as *const u8, pe.text_virtual_size) };
+    let text_slice =
+        unsafe { std::slice::from_raw_parts(text_addr as *const u8, pe.text_virtual_size) };
     let toml_text = load_external_signatures_toml(None)?;
     let toml_map = resolve_symbol_map_from_toml(&toml_text, text_slice, pe.text_rva);
     let resolved = ResolvedHostCore::from_symbol_map(&toml_map)?;
@@ -649,7 +645,8 @@ fn scan_peb_modules() -> Option<DiscoveredTitle> {
             if size < MIN_TITLE_IMAGE_SIZE {
                 continue;
             }
-            if let Some(found) = validate_mapped_candidate(base, size, DiscoverySource::PebModuleScan)
+            if let Some(found) =
+                validate_mapped_candidate(base, size, DiscoverySource::PebModuleScan)
             {
                 return Some(found);
             }
@@ -692,10 +689,7 @@ fn scan_vad_manual_maps() -> Option<DiscoveredTitle> {
         let alloc_base = mbi.AllocationBase as usize;
         let readable = (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0
             && (mbi.Protect
-                & (PAGE_READONLY
-                    | PAGE_READWRITE
-                    | PAGE_EXECUTE_READ
-                    | PAGE_EXECUTE_READWRITE))
+                & (PAGE_READONLY | PAGE_READWRITE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE))
                 != 0;
 
         if mbi.State == MEM_COMMIT && base == alloc_base && readable && mbi.RegionSize >= 0x1000 {

@@ -81,7 +81,9 @@ pub fn validate_allowed_https_url(
     }
     let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
         let Some((ipv6, tail)) = after_open.split_once(']') else {
-            return Err(InstallerError::Manifest("unterminated IPv6 host".to_owned()));
+            return Err(InstallerError::Manifest(
+                "unterminated IPv6 host".to_owned(),
+            ));
         };
         let port = if tail.is_empty() {
             443

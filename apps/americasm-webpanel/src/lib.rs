@@ -21,8 +21,8 @@ use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-pub use crate::auth::read_token_file;
 use crate::audit::{AuditBuffer, encode_audit_json};
+pub use crate::auth::read_token_file;
 use crate::auth::{
     AuthManager, SESSION_COOKIE_NAME, SESSION_TTL, extract_bearer_token, extract_session_cookie,
 };
@@ -407,12 +407,7 @@ impl WebPanelServer {
         };
         let mut parts = first_line.split_whitespace();
         let method = parts.next().unwrap_or("");
-        let path = parts
-            .next()
-            .unwrap_or("")
-            .split('?')
-            .next()
-            .unwrap_or("");
+        let path = parts.next().unwrap_or("").split('?').next().unwrap_or("");
 
         // Reject HTTP request smuggling ambiguities (`Transfer-Encoding` or duplicate/malformed
         // `Content-Length`) before touching auth or routing (`SEC-26`).
@@ -478,7 +473,10 @@ impl WebPanelServer {
                 );
             }
             ("GET", "/health") => {
-                return build_json_response(200, r#"{"status":"ok","service":"americasm-webpanel"}"#);
+                return build_json_response(
+                    200,
+                    r#"{"status":"ok","service":"americasm-webpanel"}"#,
+                );
             }
             ("POST", "/api/login") => return self.handle_login(body_str, ip, now),
             ("POST", "/api/logout") => return self.handle_logout(header_str),
@@ -613,7 +611,8 @@ impl WebPanelServer {
             "{SESSION_COOKIE_NAME}={session_token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
             SESSION_TTL.as_secs()
         );
-        self.audit.record("panel_login", &ip.to_string(), "session created");
+        self.audit
+            .record("panel_login", &ip.to_string(), "session created");
         build_json_response_with_headers(
             200,
             r#"{"ok":true,"authenticated":true}"#,
@@ -625,9 +624,7 @@ impl WebPanelServer {
         if let Some(sess) = extract_session_cookie(headers) {
             self.auth.revoke_session(sess);
         }
-        let clear = format!(
-            "{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
-        );
+        let clear = format!("{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0");
         build_json_response_with_headers(200, r#"{"ok":true}"#, &[("Set-Cookie", &clear)])
     }
 
@@ -679,15 +676,24 @@ impl WebPanelServer {
                 self.audit.record("ban", &format!("#{pid}"), &reason);
                 resp
             }
-            ("POST", "/api/resource/restart") => {
-                self.proxy_resource_action(body, "/v1/resource/restart", "restart_resource", "hot-reload requested")
-            }
-            ("POST", "/api/resource/start") => {
-                self.proxy_resource_action(body, "/v1/resource/start", "start_resource", "start requested")
-            }
-            ("POST", "/api/resource/stop") => {
-                self.proxy_resource_action(body, "/v1/resource/stop", "stop_resource", "stop requested")
-            }
+            ("POST", "/api/resource/restart") => self.proxy_resource_action(
+                body,
+                "/v1/resource/restart",
+                "restart_resource",
+                "hot-reload requested",
+            ),
+            ("POST", "/api/resource/start") => self.proxy_resource_action(
+                body,
+                "/v1/resource/start",
+                "start_resource",
+                "start requested",
+            ),
+            ("POST", "/api/resource/stop") => self.proxy_resource_action(
+                body,
+                "/v1/resource/stop",
+                "stop_resource",
+                "stop requested",
+            ),
             ("POST", "/api/announce") => {
                 let Some(msg) = parse_json_str(body, "message")
                     .map(|s| s.trim().to_owned())
@@ -948,7 +954,10 @@ impl WebPanelServer {
             }
         }
         if !changed {
-            return build_json_response(400, r#"{"error":"no valid world control fields provided"}"#);
+            return build_json_response(
+                400,
+                r#"{"error":"no valid world control fields provided"}"#,
+            );
         }
 
         // Best-effort sync to upstream server switches & console without failing offline tests.
@@ -965,7 +974,10 @@ impl WebPanelServer {
             Some(&sw_payload),
         );
         if time_changed {
-            let cmd = format!(r#"{{"command":"time {} {}"}}"#, self.world.hour, self.world.minute);
+            let cmd = format!(
+                r#"{{"command":"time {} {}"}}"#,
+                self.world.hour, self.world.minute
+            );
             let _ = upstream_http_request(
                 &self.config.api_url,
                 DEFAULT_API_PORT,
@@ -1163,9 +1175,8 @@ impl WebPanelServer {
         }
 
         self.world = next_world;
-        let verified = switches_ok
-            && started.len() == to_start.len()
-            && stopped.len() == to_stop.len();
+        let verified =
+            switches_ok && started.len() == to_start.len() && stopped.len() == to_stop.len();
         self.audit.record(
             "apply_preset",
             &preset,
@@ -1240,7 +1251,8 @@ impl WebPanelServer {
                 r#"{"configured":false,"url":"","online":false,"servers":0}"#,
             );
         };
-        let health = upstream_http_request(url, DEFAULT_MASTERLIST_PORT, "GET", "/health", None, None);
+        let health =
+            upstream_http_request(url, DEFAULT_MASTERLIST_PORT, "GET", "/health", None, None);
         match health {
             Ok((200, body)) => {
                 let servers = crate::http::parse_json_u64(&body, "servers").unwrap_or(0);

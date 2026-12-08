@@ -52,7 +52,9 @@ pub enum HookError {
     ProtectFailed { addr: usize, code: u32 },
     #[error("could not decode >= 5-byte instruction boundary at 0x{addr:016x}")]
     InvalidPrologue { addr: usize },
-    #[error("prologue at 0x{addr:016x} contains PC-relative instruction that cannot be trivially copied")]
+    #[error(
+        "prologue at 0x{addr:016x} contains PC-relative instruction that cannot be trivially copied"
+    )]
     PcRelativePrologue { addr: usize },
     #[error("unreadable or unmapped code range [0x{addr:016x}, +0x{len:x})")]
     UnreadableCode { addr: usize, len: usize },
@@ -231,14 +233,8 @@ pub unsafe fn patch_code(addr: usize, new_bytes: &[u8]) -> Result<Vec<u8>, HookE
 
         let mut old_prot = 0u32;
         // SAFETY: `addr` is validated by caller; `VirtualProtect` adjusts page permissions.
-        let ok = unsafe {
-            VirtualProtect(
-                addr as *const _,
-                len,
-                PAGE_EXECUTE_READWRITE,
-                &mut old_prot,
-            )
-        };
+        let ok =
+            unsafe { VirtualProtect(addr as *const _, len, PAGE_EXECUTE_READWRITE, &mut old_prot) };
         if ok == 0 {
             let code = unsafe { GetLastError() };
             drop(_suspended);
@@ -318,22 +314,13 @@ impl SuspendedPeerThreads {
 
         #[link(name = "kernel32")]
         unsafe extern "system" {
-            fn GetThreadContext(
-                h_thread: *mut core::ffi::c_void,
-                lp_context: *mut CONTEXT,
-            ) -> i32;
+            fn GetThreadContext(h_thread: *mut core::ffi::c_void, lp_context: *mut CONTEXT) -> i32;
             fn CreateToolhelp32Snapshot(
                 dw_flags: u32,
                 th32_process_id: u32,
             ) -> *mut core::ffi::c_void;
-            fn Thread32First(
-                h_snapshot: *mut core::ffi::c_void,
-                lpte: *mut ThreadEntry32,
-            ) -> i32;
-            fn Thread32Next(
-                h_snapshot: *mut core::ffi::c_void,
-                lpte: *mut ThreadEntry32,
-            ) -> i32;
+            fn Thread32First(h_snapshot: *mut core::ffi::c_void, lpte: *mut ThreadEntry32) -> i32;
+            fn Thread32Next(h_snapshot: *mut core::ffi::c_void, lpte: *mut ThreadEntry32) -> i32;
         }
 
         let mut guard = Self {

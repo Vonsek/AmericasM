@@ -200,10 +200,7 @@ fn dir_has_host_exe(dir: &Path) -> bool {
             continue;
         };
         let lower = name.to_ascii_lowercase();
-        if lower.ends_with(".exe")
-            && !IGNORED_EXES.contains(&lower.as_str())
-            && path.is_file()
-        {
+        if lower.ends_with(".exe") && !IGNORED_EXES.contains(&lower.as_str()) && path.is_file() {
             return true;
         }
     }

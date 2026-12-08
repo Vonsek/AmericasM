@@ -396,8 +396,7 @@ impl EntityAuthority {
                 return Err(VehicleAuthError::NotOwner(existing_owner));
             }
             if existing_owner.is_valid() && existing_owner != sender {
-                let sender_is_driver =
-                    self.seat_occupant(net_id, DRIVER_SEAT_IDX) == Some(sender);
+                let sender_is_driver = self.seat_occupant(net_id, DRIVER_SEAT_IDX) == Some(sender);
                 if !sender_is_driver {
                     return Err(VehicleAuthError::NotOwner(existing_owner));
                 }
@@ -410,9 +409,7 @@ impl EntityAuthority {
                 let d_sq = (ppos[0] - vpos[0]).powi(2)
                     + (ppos[1] - vpos[1]).powi(2)
                     + (ppos[2] - vpos[2]).powi(2);
-                if !d_sq.is_finite()
-                    || d_sq > MAX_SEAT_INTERACT_DIST_M * MAX_SEAT_INTERACT_DIST_M
-                {
+                if !d_sq.is_finite() || d_sq > MAX_SEAT_INTERACT_DIST_M * MAX_SEAT_INTERACT_DIST_M {
                     return Err(VehicleAuthError::NotOwner(PlayerId::NONE));
                 }
             }
@@ -743,7 +740,10 @@ mod tests {
         // Player 2 disconnects -> migrates to nearest remaining Player 3.
         let disc = auth.migrate_on_disconnect(
             PlayerId(2),
-            &[(PlayerId(1), [260.0, 20.0, 5.0]), (PlayerId(3), [30.0, 20.0, 5.0])],
+            &[
+                (PlayerId(1), [260.0, 20.0, 5.0]),
+                (PlayerId(3), [30.0, 20.0, 5.0]),
+            ],
         );
         assert_eq!(disc.len(), 1);
         assert_eq!(disc[0].new_owner, PlayerId(3));
@@ -814,8 +814,14 @@ mod tests {
         assert!(!auth.is_seated_passenger(PlayerId(1)));
 
         // Duplicate claims on occupied driver OR passenger seats MUST be rejected!
-        assert_eq!(auth.try_reserve_seat(PlayerId(3), net_id, 0), Err(PlayerId(1)));
-        assert_eq!(auth.try_reserve_seat(PlayerId(3), net_id, 1), Err(PlayerId(2)));
+        assert_eq!(
+            auth.try_reserve_seat(PlayerId(3), net_id, 0),
+            Err(PlayerId(1))
+        );
+        assert_eq!(
+            auth.try_reserve_seat(PlayerId(3), net_id, 1),
+            Err(PlayerId(2))
+        );
 
         // Driver exits -> seat 0 freed -> Player 2 shifts from seat 1 to driver seat 0 -> clean handoff!
         assert_eq!(auth.release_player_seat(PlayerId(1)), Some((net_id, 0)));
@@ -830,7 +836,11 @@ mod tests {
         assert_eq!(transfer.new_owner, PlayerId(2));
         assert_eq!(transfer.reason, "driver_seat_handoff");
         assert_eq!(auth.owner_of(net_id), Some(PlayerId(2)));
-        assert_eq!(auth.seat_occupant(net_id, 1), None, "old passenger seat released");
+        assert_eq!(
+            auth.seat_occupant(net_id, 1),
+            None,
+            "old passenger seat released"
+        );
         assert_eq!(auth.seat_occupant(net_id, 0), Some(PlayerId(2)));
 
         // Disconnect cleans up Player 2's seat too!
@@ -855,7 +865,10 @@ mod tests {
             .expect("register");
         assert!(created);
         assert_eq!(assigned, NetEntityId(1));
-        assert!(next_id < 10, "next_vehicle_id must not be bumped by client input");
+        assert!(
+            next_id < 10,
+            "next_vehicle_id must not be bumped by client input"
+        );
 
         // 2. Cross-bucket update MUST be rejected even by the owner!
         let cross = VehicleState {
@@ -892,8 +905,13 @@ mod tests {
 
         // New vehicle spawns cleanly past 256 cumulative spawns!
         assert!(
-            auth.register_or_update_in_bucket(PlayerId(999), 0, VehicleState::default(), &mut next_id)
-                .is_ok()
+            auth.register_or_update_in_bucket(
+                PlayerId(999),
+                0,
+                VehicleState::default(),
+                &mut next_id
+            )
+            .is_ok()
         );
     }
 
@@ -921,8 +939,14 @@ mod tests {
         );
         // Non-existent vehicle -> rejected!
         assert!(
-            auth.try_reserve_seat_checked(PlayerId(2), 0, [100.0, 200.0, 10.0], NetEntityId(9999), 1)
-                .is_err()
+            auth.try_reserve_seat_checked(
+                PlayerId(2),
+                0,
+                [100.0, 200.0, 10.0],
+                NetEntityId(9999),
+                1
+            )
+            .is_err()
         );
         // Same-bucket player within 15 m -> accepted!
         assert_eq!(

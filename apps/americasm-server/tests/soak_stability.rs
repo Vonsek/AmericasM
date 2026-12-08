@@ -15,10 +15,10 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use americasm_proto::{
-    BagTarget, BagValue, CharacterAppearance, CharacterCreateRequest, ClientEvent, ClientTransport,
-    ConnectionStatus, NetEntityId, PlayerId, PlayerIdentity, PlayerState, ServerProfile,
-    ShopAppearanceRequest, ShopKind, VehicleState, VoiceFrame, VoiceRange, WeaponFireEvent,
-    WorldSyncEvent,
+    AnimSync, BagTarget, BagValue, CharacterAppearance, CharacterCreateRequest, ClientEvent,
+    ClientTransport, ConnectionStatus, NetEntityId, PlayerId, PlayerIdentity, PlayerState,
+    ServerProfile, ShopAppearanceRequest, ShopKind, VehicleState, VoiceFrame, VoiceRange,
+    WeaponFireEvent, WorldSyncEvent,
 };
 use americasm_server::{
     CREATOR_ROUTING_BUCKET_BASE, CharacterStore, DEFAULT_ROUTING_BUCKET, EVENT_SERVER_POLICY,
@@ -34,11 +34,7 @@ fn unique_temp_dir(tag: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let dir = std::env::temp_dir().join(format!(
-        "cta_{tag}_{}_{}",
-        std::process::id(),
-        nanos
-    ));
+    let dir = std::env::temp_dir().join(format!("cta_{tag}_{}_{}", std::process::id(), nanos));
     let _ = fs::create_dir_all(&dir);
     dir
 }
@@ -219,8 +215,19 @@ fn soak_24_clients_chaos_and_stability() {
 
     let deadline = Instant::now() + Duration::from_secs(8);
     while Instant::now() < deadline {
-        step_all(&mut server, &mut clients, 2, 5, &mut evs, &mut world_evs, &mut voice_evs);
-        if clients.iter().all(|c| c.status() == ConnectionStatus::Connected) {
+        step_all(
+            &mut server,
+            &mut clients,
+            2,
+            5,
+            &mut evs,
+            &mut world_evs,
+            &mut voice_evs,
+        );
+        if clients
+            .iter()
+            .all(|c| c.status() == ConnectionStatus::Connected)
+        {
             break;
         }
     }
@@ -248,7 +255,15 @@ fn soak_24_clients_chaos_and_stability() {
         })
         .expect("send initial state");
     }
-    step_all(&mut server, &mut clients, 10, 5, &mut evs, &mut world_evs, &mut voice_evs);
+    step_all(
+        &mut server,
+        &mut clients,
+        10,
+        5,
+        &mut evs,
+        &mut world_evs,
+        &mut voice_evs,
+    );
 
     // ---------------------------------------------------------------------
     // Phase 2: All 24 clients create & permanently lock their RP characters.
@@ -259,10 +274,21 @@ fn soak_24_clients_chaos_and_stability() {
         })
         .expect("send CharacterCreate");
     }
-    step_all(&mut server, &mut clients, 12, 5, &mut evs, &mut world_evs, &mut voice_evs);
+    step_all(
+        &mut server,
+        &mut clients,
+        12,
+        5,
+        &mut evs,
+        &mut world_evs,
+        &mut voice_evs,
+    );
 
     for (i, c) in clients.iter().enumerate() {
-        assert!(c.character_locked(), "client {i} character must be RP-locked");
+        assert!(
+            c.character_locked(),
+            "client {i} character must be RP-locked"
+        );
         let app = c.character().expect("client character cached");
         assert_eq!(app.first_name, format!("Player{i:02}"));
     }
@@ -275,7 +301,9 @@ fn soak_24_clients_chaos_and_stability() {
     }
 
     // 3a. Client 0 tries spoofed SetModel after RP lock -> MUST be ignored/kept locked.
-    clients[0].send_set_model(SPOOF_MODEL).expect("send spoofed SetModel");
+    clients[0]
+        .send_set_model(SPOOF_MODEL)
+        .expect("send spoofed SetModel");
 
     // 3b. Client 1 tries ShopAppearance while FAR outside downtown_clothing_1 -> MUST reject!
     clients[1]
@@ -325,13 +353,27 @@ fn soak_24_clients_chaos_and_stability() {
         })
         .expect("send OOB teleport");
 
-    step_all(&mut server, &mut clients, 12, 5, &mut evs, &mut world_evs, &mut voice_evs);
+    step_all(
+        &mut server,
+        &mut clients,
+        12,
+        5,
+        &mut evs,
+        &mut world_evs,
+        &mut voice_evs,
+    );
 
     // Verify 3a: Client 0's authoritative ped_model on server is still locked, NOT SPOOF_MODEL!
     let snap = server.players_snapshot();
     let p0_id = clients[0].local_player_id().expect("p0");
-    let p0_snap = snap.iter().find(|p| p.player_id == p0_id).expect("p0 in snapshot");
-    assert_eq!(p0_snap.ped_model, PED_MODEL_BASE, "spoofed SetModel must be blocked");
+    let p0_snap = snap
+        .iter()
+        .find(|p| p.player_id == p0_id)
+        .expect("p0 in snapshot");
+    assert_eq!(
+        p0_snap.ped_model, PED_MODEL_BASE,
+        "spoofed SetModel must be blocked"
+    );
 
     // Verify 3b: Client 1 received rejected CharacterResult and top_drawable unchanged.
     assert!(world_evs[1].iter().any(|e| matches!(
@@ -350,7 +392,10 @@ fn soak_24_clients_chaos_and_stability() {
     );
 
     // Verify 3d: Client 4's server position remained within valid world bounds (not 99,999!).
-    let p4_snap = snap.iter().find(|p| p.player_id == p4_id).expect("p4 in snapshot");
+    let p4_snap = snap
+        .iter()
+        .find(|p| p.player_id == p4_id)
+        .expect("p4 in snapshot");
     assert!(
         p4_snap.pos[0].abs() < 1_000.0 && p4_snap.pos[2].abs() < 1_000.0,
         "out-of-bounds teleport must be rejected, got {:?}",
@@ -363,13 +408,15 @@ fn soak_24_clients_chaos_and_stability() {
         "core server must not pre-populate hardcoded shop zones"
     );
     let c5_pos = initial_pos(5);
-    server.character_store_mut().register_shop_zone(americasm_proto::ShopZone {
-        id: "soak_boutique".to_owned(),
-        name: "Soak Boutique".to_owned(),
-        kind: ShopKind::Clothing,
-        pos: c5_pos,
-        radius: 10.0,
-    });
+    server
+        .character_store_mut()
+        .register_shop_zone(americasm_proto::ShopZone {
+            id: "soak_boutique".to_owned(),
+            name: "Soak Boutique".to_owned(),
+            kind: ShopKind::Clothing,
+            pos: c5_pos,
+            radius: 10.0,
+        });
     clients[5]
         .send_shop_appearance(&ShopAppearanceRequest {
             shop_id: "soak_boutique".to_owned(),
@@ -387,7 +434,15 @@ fn soak_24_clients_chaos_and_stability() {
             accessories_texture: None,
         })
         .expect("send valid shop req");
-    step_all(&mut server, &mut clients, 10, 5, &mut evs, &mut world_evs, &mut voice_evs);
+    step_all(
+        &mut server,
+        &mut clients,
+        10,
+        5,
+        &mut evs,
+        &mut world_evs,
+        &mut voice_evs,
+    );
     assert_eq!(
         clients[5].character().expect("c5 char").top_drawable,
         77,
@@ -426,7 +481,15 @@ fn soak_24_clients_chaos_and_stability() {
         seat_occupants: vec![(0, p0_id)],
     };
     clients[0].send_vehicle_state(&veh).expect("send veh");
-    step_all(&mut server, &mut clients, 8, 5, &mut evs, &mut world_evs, &mut voice_evs);
+    step_all(
+        &mut server,
+        &mut clients,
+        8,
+        5,
+        &mut evs,
+        &mut world_evs,
+        &mut voice_evs,
+    );
     let veh_net_id = server
         .entity_authority()
         .vehicles_slice()
@@ -438,8 +501,18 @@ fn soak_24_clients_chaos_and_stability() {
     let mut spoof_veh = veh.clone();
     spoof_veh.net_id = veh_net_id;
     spoof_veh.pos = [500.0, 500.0, 20.0];
-    clients[3].send_vehicle_state(&spoof_veh).expect("send spoofed veh");
-    step_all(&mut server, &mut clients, 6, 5, &mut evs, &mut world_evs, &mut voice_evs);
+    clients[3]
+        .send_vehicle_state(&spoof_veh)
+        .expect("send spoofed veh");
+    step_all(
+        &mut server,
+        &mut clients,
+        6,
+        5,
+        &mut evs,
+        &mut world_evs,
+        &mut voice_evs,
+    );
     assert_eq!(
         server.entity_authority().owner_of(veh_net_id),
         Some(p0_id),
@@ -462,7 +535,15 @@ fn soak_24_clients_chaos_and_stability() {
                 ..PlayerState::default()
             })
             .expect("walk c0 away");
-        step_all(&mut server, &mut clients, 2, 5, &mut evs, &mut world_evs, &mut voice_evs);
+        step_all(
+            &mut server,
+            &mut clients,
+            2,
+            5,
+            &mut evs,
+            &mut world_evs,
+            &mut voice_evs,
+        );
         if server.entity_authority().owner_of(veh_net_id) != Some(p0_id) {
             break;
         }
@@ -498,7 +579,15 @@ fn soak_24_clients_chaos_and_stability() {
             data: vec![0x5A; 48],
         })
         .expect("send proximity voice");
-    step_all(&mut server, &mut clients, 10, 5, &mut evs, &mut world_evs, &mut voice_evs);
+    step_all(
+        &mut server,
+        &mut clients,
+        10,
+        5,
+        &mut evs,
+        &mut world_evs,
+        &mut voice_evs,
+    );
 
     assert!(
         evs[6].iter().any(|e| matches!(
@@ -533,7 +622,15 @@ fn soak_24_clients_chaos_and_stability() {
         )
     });
     for _ in 0..30 {
-        step_all(&mut server, &mut clients, 1, 5, &mut evs, &mut world_evs, &mut voice_evs);
+        step_all(
+            &mut server,
+            &mut clients,
+            1,
+            5,
+            &mut evs,
+            &mut world_evs,
+            &mut voice_evs,
+        );
         if api_handle.is_finished() {
             break;
         }
@@ -545,7 +642,15 @@ fn soak_24_clients_chaos_and_stability() {
     assert_eq!(st_restart, 200, "restart failed: {body_restart}");
     assert!(body_restart.contains("\"ok\":true"));
 
-    step_all(&mut server, &mut clients, 15, 5, &mut evs, &mut world_evs, &mut voice_evs);
+    step_all(
+        &mut server,
+        &mut clients,
+        15,
+        5,
+        &mut evs,
+        &mut world_evs,
+        &mut voice_evs,
+    );
 
     // ALL 24 clients MUST remain connected (zero disconnects on hot reload!) and see v2 State Bag!
     for (i, c) in clients.iter().enumerate() {
@@ -574,7 +679,15 @@ fn soak_24_clients_chaos_and_stability() {
     for c in &mut clients[18..NUM_CLIENTS] {
         c.disconnect("planned reconnect");
     }
-    step_all(&mut server, &mut clients, 12, 5, &mut evs, &mut world_evs, &mut voice_evs);
+    step_all(
+        &mut server,
+        &mut clients,
+        12,
+        5,
+        &mut evs,
+        &mut world_evs,
+        &mut voice_evs,
+    );
     assert_eq!(server.stats().real_players, 18);
 
     // Reconnect clients 18..24 using their exact persisted `identity.key` files!
@@ -589,8 +702,19 @@ fn soak_24_clients_chaos_and_stability() {
 
     let reconn_deadline = Instant::now() + Duration::from_secs(8);
     while Instant::now() < reconn_deadline {
-        step_all(&mut server, &mut clients, 2, 5, &mut evs, &mut world_evs, &mut voice_evs);
-        if clients.iter().all(|c| c.status() == ConnectionStatus::Connected) {
+        step_all(
+            &mut server,
+            &mut clients,
+            2,
+            5,
+            &mut evs,
+            &mut world_evs,
+            &mut voice_evs,
+        );
+        if clients
+            .iter()
+            .all(|c| c.status() == ConnectionStatus::Connected)
+        {
             break;
         }
     }
@@ -626,7 +750,15 @@ fn soak_24_clients_chaos_and_stability() {
             })
             .expect("send soak state");
         }
-        step_all(&mut server, &mut clients, 2, 10, &mut evs, &mut world_evs, &mut voice_evs);
+        step_all(
+            &mut server,
+            &mut clients,
+            2,
+            10,
+            &mut evs,
+            &mut world_evs,
+            &mut voice_evs,
+        );
     }
 
     assert!(
@@ -657,7 +789,10 @@ fn soak_24_clients_chaos_and_stability() {
         for (&rid, rp) in c.remote_players() {
             assert_ne!(rid, my_id);
             assert!(all_ids.contains(&rid));
-            assert_ne!(rp.ped_model, 0, "remote peer {rid} on client {i} has ped_model=0");
+            assert_ne!(
+                rp.ped_model, 0,
+                "remote peer {rid} on client {i} has ped_model=0"
+            );
             let st = rp
                 .latest_state()
                 .expect("remote peer must have received live state snapshot");
@@ -865,7 +1000,10 @@ fn admin_rest_api_full_endpoints_and_hardening() {
             admin_http_request(api_addr, "GET", "/v1/audit?limit=10", Some(token), None)
                 .expect("GET /v1/audit");
         assert_eq!(st_aud, 200, "aud_body={aud_body}");
-        assert!(aud_body.contains("\"action\":\"announce\""), "aud_body={aud_body}");
+        assert!(
+            aud_body.contains("\"action\":\"announce\""),
+            "aud_body={aud_body}"
+        );
         assert!(
             aud_body.contains("\"action\":\"stop_resource\""),
             "aud_body={aud_body}"
@@ -974,11 +1112,7 @@ fn admin_rest_api_bans_console_and_switches() {
     assert_eq!(alice.status(), ConnectionStatus::Connected);
     assert_eq!(bob.status(), ConnectionStatus::Connected);
     let bob_pid = bob.local_player_id().expect("bob pid").raw();
-    let bob_cta = bob
-        .identity_id()
-        .expect("bob cta id")
-        .as_str()
-        .to_owned();
+    let bob_cta = bob.identity_id().expect("bob cta id").as_str().to_owned();
 
     let bob_cta_for_worker = bob_cta.clone();
     let worker = thread::spawn(move || {
@@ -997,7 +1131,9 @@ fn admin_rest_api_bans_console_and_switches() {
             "POST",
             "/v1/ban",
             Some(token),
-            Some(&format!(r#"{{"player_id":{bob_pid},"reason":"chaos test"}}"#)),
+            Some(&format!(
+                r#"{{"player_id":{bob_pid},"reason":"chaos test"}}"#
+            )),
         )
         .expect("ban bob");
         assert_eq!(st_ban, 200, "ban_body={ban_body}");
@@ -1194,8 +1330,19 @@ fn soak_64_clients_high_cap_and_reconnect_wave() {
         }
         let wave_deadline = Instant::now() + Duration::from_secs(6);
         while Instant::now() < wave_deadline {
-            step_all(&mut server, &mut clients, 2, 4, &mut evs, &mut world_evs, &mut voice_evs);
-            if clients.iter().all(|c| c.status() == ConnectionStatus::Connected) {
+            step_all(
+                &mut server,
+                &mut clients,
+                2,
+                4,
+                &mut evs,
+                &mut world_evs,
+                &mut voice_evs,
+            );
+            if clients
+                .iter()
+                .all(|c| c.status() == ConnectionStatus::Connected)
+            {
                 break;
             }
         }
@@ -1203,7 +1350,11 @@ fn soak_64_clients_high_cap_and_reconnect_wave() {
 
     assert_eq!(server.stats().real_players, CAP_CLIENTS);
     for (i, c) in clients.iter().enumerate() {
-        assert_eq!(c.status(), ConnectionStatus::Connected, "client {i} not connected");
+        assert_eq!(
+            c.status(),
+            ConnectionStatus::Connected,
+            "client {i} not connected"
+        );
         assert!(c.is_encrypted(), "client {i} not LMP2 encrypted");
     }
 
@@ -1212,13 +1363,29 @@ fn soak_64_clients_high_cap_and_reconnect_wave() {
     server
         .restart_resource("cta-soak-mod")
         .expect("hot-reload cta-soak-mod with 64 clients");
-    step_all(&mut server, &mut clients, 10, 5, &mut evs, &mut world_evs, &mut voice_evs);
+    step_all(
+        &mut server,
+        &mut clients,
+        10,
+        5,
+        &mut evs,
+        &mut world_evs,
+        &mut voice_evs,
+    );
 
     // Reconnect wave: disconnect 8 clients (56..64), step, then reconnect with persistent keys!
     for c in &mut clients[56..CAP_CLIENTS] {
         c.disconnect("64p wave reconnect");
     }
-    step_all(&mut server, &mut clients, 10, 5, &mut evs, &mut world_evs, &mut voice_evs);
+    step_all(
+        &mut server,
+        &mut clients,
+        10,
+        5,
+        &mut evs,
+        &mut world_evs,
+        &mut voice_evs,
+    );
     assert_eq!(server.stats().real_players, 56);
 
     for i in 56..CAP_CLIENTS {
@@ -1230,8 +1397,19 @@ fn soak_64_clients_high_cap_and_reconnect_wave() {
     }
     let reconn_deadline = Instant::now() + Duration::from_secs(8);
     while Instant::now() < reconn_deadline {
-        step_all(&mut server, &mut clients, 2, 4, &mut evs, &mut world_evs, &mut voice_evs);
-        if clients.iter().all(|c| c.status() == ConnectionStatus::Connected) {
+        step_all(
+            &mut server,
+            &mut clients,
+            2,
+            4,
+            &mut evs,
+            &mut world_evs,
+            &mut voice_evs,
+        );
+        if clients
+            .iter()
+            .all(|c| c.status() == ConnectionStatus::Connected)
+        {
             break;
         }
     }
@@ -1254,7 +1432,15 @@ fn soak_64_clients_high_cap_and_reconnect_wave() {
             .expect("send 64p state");
         }
         // Drain client sockets thoroughly each tick so localhost UDP buffers never drop snapshots.
-        step_all(&mut server, &mut clients, 3, 12, &mut evs, &mut world_evs, &mut voice_evs);
+        step_all(
+            &mut server,
+            &mut clients,
+            3,
+            12,
+            &mut evs,
+            &mut world_evs,
+            &mut voice_evs,
+        );
     }
 
     // Final invariants across ALL 64 clients: 0 dropped peers, 63/63 visible peers, consistent State Bags!
@@ -1265,7 +1451,11 @@ fn soak_64_clients_high_cap_and_reconnect_wave() {
     assert_eq!(all_ids.len(), CAP_CLIENTS);
 
     for (i, c) in clients.iter().enumerate() {
-        assert_eq!(c.status(), ConnectionStatus::Connected, "client {i} dropped!");
+        assert_eq!(
+            c.status(),
+            ConnectionStatus::Connected,
+            "client {i} dropped!"
+        );
         assert_eq!(
             c.remote_players().len(),
             CAP_CLIENTS - 1,
@@ -1275,7 +1465,10 @@ fn soak_64_clients_high_cap_and_reconnect_wave() {
         );
         for (&rid, rp) in c.remote_players() {
             assert!(all_ids.contains(&rid));
-            assert_ne!(rp.ped_model, 0, "64p client {i} sees peer {rid} with ped_model=0");
+            assert_ne!(
+                rp.ped_model, 0,
+                "64p client {i} sees peer {rid} with ped_model=0"
+            );
             let st = rp
                 .latest_state()
                 .expect("64p remote peer must have received live state snapshot");
@@ -1362,13 +1555,28 @@ end)
 
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
-        step_all(&mut server, &mut clients, 2, 4, &mut evs, &mut world_evs, &mut voice_evs);
-        if clients.iter().all(|c| c.status() == ConnectionStatus::Connected) {
+        step_all(
+            &mut server,
+            &mut clients,
+            2,
+            4,
+            &mut evs,
+            &mut world_evs,
+            &mut voice_evs,
+        );
+        if clients
+            .iter()
+            .all(|c| c.status() == ConnectionStatus::Connected)
+        {
             break;
         }
     }
     for (i, c) in clients.iter().enumerate() {
-        assert_eq!(c.status(), ConnectionStatus::Connected, "client {i} connected");
+        assert_eq!(
+            c.status(),
+            ConnectionStatus::Connected,
+            "client {i} connected"
+        );
     }
     let alice_id = clients[0].local_player_id().expect("alice id");
     let bob_id = clients[1].local_player_id().expect("bob id");
@@ -1400,7 +1608,15 @@ end)
             })
             .expect("send creator state");
         }
-        step_all(&mut server, &mut clients, 2, 5, &mut evs, &mut world_evs, &mut voice_evs);
+        step_all(
+            &mut server,
+            &mut clients,
+            2,
+            5,
+            &mut evs,
+            &mut world_evs,
+            &mut voice_evs,
+        );
     }
     for (i, c) in clients.iter().enumerate() {
         for (&rid, rp) in c.remote_players() {
@@ -1418,10 +1634,27 @@ end)
         })
         .expect("send character create");
     }
-    step_all(&mut server, &mut clients, 10, 5, &mut evs, &mut world_evs, &mut voice_evs);
-    assert_eq!(server.player_routing_bucket(alice_id), Some(DEFAULT_ROUTING_BUCKET));
-    assert_eq!(server.player_routing_bucket(bob_id), Some(DEFAULT_ROUTING_BUCKET));
-    assert_eq!(server.player_routing_bucket(charlie_id), Some(DEFAULT_ROUTING_BUCKET));
+    step_all(
+        &mut server,
+        &mut clients,
+        10,
+        5,
+        &mut evs,
+        &mut world_evs,
+        &mut voice_evs,
+    );
+    assert_eq!(
+        server.player_routing_bucket(alice_id),
+        Some(DEFAULT_ROUTING_BUCKET)
+    );
+    assert_eq!(
+        server.player_routing_bucket(bob_id),
+        Some(DEFAULT_ROUTING_BUCKET)
+    );
+    assert_eq!(
+        server.player_routing_bucket(charlie_id),
+        Some(DEFAULT_ROUTING_BUCKET)
+    );
 
     for _ in 0..10 {
         for (i, c) in clients.iter_mut().enumerate() {
@@ -1434,12 +1667,27 @@ end)
             })
             .expect("send bucket 0 state");
         }
-        step_all(&mut server, &mut clients, 2, 5, &mut evs, &mut world_evs, &mut voice_evs);
+        step_all(
+            &mut server,
+            &mut clients,
+            2,
+            5,
+            &mut evs,
+            &mut world_evs,
+            &mut voice_evs,
+        );
     }
     for (i, c) in clients.iter().enumerate() {
-        assert_eq!(c.remote_players().len(), 2, "client {i} sees both peers in bucket 0");
+        assert_eq!(
+            c.remote_players().len(),
+            2,
+            "client {i} sees both peers in bucket 0"
+        );
         for (&rid, rp) in c.remote_players() {
-            assert_ne!(rp.ped_model, 0, "client {i} sees peer {rid} with ped_model != 0");
+            assert_ne!(
+                rp.ped_model, 0,
+                "client {i} sees peer {rid} with ped_model != 0"
+            );
             assert!(
                 rp.latest_state().is_some(),
                 "client {i} must receive live state for peer {rid} in bucket 0"
@@ -1455,13 +1703,54 @@ end)
     assert!(!should_quit);
     assert!(cmd_out.contains("bucket 7"), "cmd_out={cmd_out}");
     assert_eq!(server.player_routing_bucket(charlie_id), Some(7));
-    step_all(&mut server, &mut clients, 8, 5, &mut evs, &mut world_evs, &mut voice_evs);
+    step_all(
+        &mut server,
+        &mut clients,
+        8,
+        5,
+        &mut evs,
+        &mut world_evs,
+        &mut voice_evs,
+    );
     assert_eq!(
         clients[0]
             .state_bags()
             .get(BagTarget::Player(charlie_id), "routing_bucket"),
         Some(&BagValue::Int(7)),
         "Player(charlie).routing_bucket State Bag must replicate bucket 7"
+    );
+
+    // AnimSync must stay inside the sender's routing bucket (Alice/Bob in 0, Charlie in 7).
+    for w in world_evs.iter_mut() {
+        w.clear();
+    }
+    let anim = AnimSync {
+        player_id: alice_id,
+        dict_hash: 1,
+        clip_hash: 2,
+        phase: 0.0,
+        speed: 1.0,
+        flags: 0,
+    };
+    clients[0].send_anim_sync(&anim).expect("alice anim sync");
+    step_all(
+        &mut server,
+        &mut clients,
+        8,
+        5,
+        &mut evs,
+        &mut world_evs,
+        &mut voice_evs,
+    );
+    let got_anim =
+        |w: &Vec<WorldSyncEvent>| w.iter().any(|e| matches!(e, WorldSyncEvent::AnimSync(_)));
+    assert!(
+        got_anim(&world_evs[1]),
+        "bob (same bucket) must receive alice AnimSync"
+    );
+    assert!(
+        !got_anim(&world_evs[2]),
+        "charlie (bucket 7) must NOT receive alice AnimSync"
     );
 
     // Smoothly walk Alice to [110, 200, 30], Bob to [135, 200, 30] in bucket 0,
@@ -1493,7 +1782,15 @@ end)
                 ..PlayerState::default()
             })
             .expect("charlie move");
-        step_all(&mut server, &mut clients, 2, 5, &mut evs, &mut world_evs, &mut voice_evs);
+        step_all(
+            &mut server,
+            &mut clients,
+            2,
+            5,
+            &mut evs,
+            &mut world_evs,
+            &mut voice_evs,
+        );
     }
 
     // Alice & Bob see each other's new positions, but NOT Charlie's [155+, 255, 30].
@@ -1502,7 +1799,10 @@ end)
         .get(&bob_id)
         .and_then(|p| p.latest_state())
         .expect("alice sees bob");
-    assert!(bob_seen_by_alice.pos[0] > 130.0, "alice must track bob in bucket 0");
+    assert!(
+        bob_seen_by_alice.pos[0] > 130.0,
+        "alice must track bob in bucket 0"
+    );
     // P0-10: routing-bucket split sends `PlayerLeave` deltas so zero frozen ghosts remain!
     assert!(
         clients[0].remote_players().get(&charlie_id).is_none(),
@@ -1534,7 +1834,15 @@ end)
             ..VehicleState::default()
         })
         .expect("charlie spawns v7");
-    step_all(&mut server, &mut clients, 10, 5, &mut evs, &mut world_evs, &mut voice_evs);
+    step_all(
+        &mut server,
+        &mut clients,
+        10,
+        5,
+        &mut evs,
+        &mut world_evs,
+        &mut voice_evs,
+    );
     let v0_id = server
         .entity_authority()
         .vehicles_slice()
@@ -1552,18 +1860,37 @@ end)
 
     assert_eq!(server.entity_routing_bucket(v0_id), Some(0));
     assert_eq!(server.entity_routing_bucket(v7_id), Some(7));
-    assert!(clients[1].vehicles().contains_key(&v0_id), "Bob (bucket 0) sees V0");
-    assert!(!clients[1].vehicles().contains_key(&v7_id), "Bob (bucket 0) must NOT see V7");
-    assert!(!clients[0].vehicles().contains_key(&v7_id), "Alice (bucket 0) must NOT see V7");
-    assert!(clients[2].vehicles().contains_key(&v7_id), "Charlie (bucket 7) sees V7");
-    assert!(!clients[2].vehicles().contains_key(&v0_id), "Charlie (bucket 7) must NOT see V0");
+    assert!(
+        clients[1].vehicles().contains_key(&v0_id),
+        "Bob (bucket 0) sees V0"
+    );
+    assert!(
+        !clients[1].vehicles().contains_key(&v7_id),
+        "Bob (bucket 0) must NOT see V7"
+    );
+    assert!(
+        !clients[0].vehicles().contains_key(&v7_id),
+        "Alice (bucket 0) must NOT see V7"
+    );
+    assert!(
+        clients[2].vehicles().contains_key(&v7_id),
+        "Charlie (bucket 7) sees V7"
+    );
+    assert!(
+        !clients[2].vehicles().contains_key(&v0_id),
+        "Charlie (bucket 7) must NOT see V0"
+    );
 
     // Place Charlie RIGHT ON TOP of V0 [110, 200, 30] while still in bucket 7, and walk Alice >230m away.
     // Ownership of V0 MUST migrate to Bob (bucket 0, 25m away), NEVER to Charlie (bucket 7, 0m away)!
     for step in 1..=4 {
         thread::sleep(Duration::from_millis(60));
         let t = step as f32 / 4.0;
-        let c_pos = [155.0 + (110.0 - 155.0) * t, 255.0 + (200.0 - 255.0) * t, 30.0];
+        let c_pos = [
+            155.0 + (110.0 - 155.0) * t,
+            255.0 + (200.0 - 255.0) * t,
+            30.0,
+        ];
         clients[2]
             .send_local_state(&PlayerState {
                 player_id: charlie_id,
@@ -1572,7 +1899,15 @@ end)
                 ..PlayerState::default()
             })
             .expect("move charlie onto v0 coords in bucket 7");
-        step_all(&mut server, &mut clients, 2, 5, &mut evs, &mut world_evs, &mut voice_evs);
+        step_all(
+            &mut server,
+            &mut clients,
+            2,
+            5,
+            &mut evs,
+            &mut world_evs,
+            &mut voice_evs,
+        );
     }
     let mut a_pos = [114.0, 200.0, 30.0];
     for _ in 0..10 {
@@ -1586,7 +1921,15 @@ end)
                 ..PlayerState::default()
             })
             .expect("walk alice far away");
-        step_all(&mut server, &mut clients, 2, 5, &mut evs, &mut world_evs, &mut voice_evs);
+        step_all(
+            &mut server,
+            &mut clients,
+            2,
+            5,
+            &mut evs,
+            &mut world_evs,
+            &mut voice_evs,
+        );
         if server.entity_authority().owner_of(v0_id) != Some(alice_id) {
             break;
         }
@@ -1613,7 +1956,15 @@ end)
                 ..PlayerState::default()
             })
             .expect("bob next to charlie coords");
-        step_all(&mut server, &mut clients, 2, 5, &mut evs, &mut world_evs, &mut voice_evs);
+        step_all(
+            &mut server,
+            &mut clients,
+            2,
+            5,
+            &mut evs,
+            &mut world_evs,
+            &mut voice_evs,
+        );
     }
 
     clients[2]
@@ -1628,7 +1979,15 @@ end)
             data: vec![0xAA; 32],
         })
         .expect("charlie proximity voice");
-    step_all(&mut server, &mut clients, 6, 5, &mut evs, &mut world_evs, &mut voice_evs);
+    step_all(
+        &mut server,
+        &mut clients,
+        6,
+        5,
+        &mut evs,
+        &mut world_evs,
+        &mut voice_evs,
+    );
     assert!(
         voice_evs[1].is_empty(),
         "Bob (bucket 0) must NOT hear Charlie's (bucket 7) proximity voice even 1m away"
@@ -1649,7 +2008,15 @@ end)
             data: vec![0xBB; 32],
         })
         .expect("charlie radio voice");
-    step_all(&mut server, &mut clients, 6, 5, &mut evs, &mut world_evs, &mut voice_evs);
+    step_all(
+        &mut server,
+        &mut clients,
+        6,
+        5,
+        &mut evs,
+        &mut world_evs,
+        &mut voice_evs,
+    );
     assert!(
         voice_evs[0]
             .iter()
@@ -1670,16 +2037,28 @@ end)
     clients[0]
         .send_net_event("bucket:return_pair", &payload)
         .expect("trigger Lua bucket:return_pair");
-    step_all(&mut server, &mut clients, 10, 5, &mut evs, &mut world_evs, &mut voice_evs);
+    step_all(
+        &mut server,
+        &mut clients,
+        10,
+        5,
+        &mut evs,
+        &mut world_evs,
+        &mut voice_evs,
+    );
 
     assert_eq!(server.player_routing_bucket(charlie_id), Some(0));
     assert_eq!(server.entity_routing_bucket(v7_id), Some(0));
     assert_eq!(
-        clients[0].state_bags().get(BagTarget::Global, "lua_prev_bucket"),
+        clients[0]
+            .state_bags()
+            .get(BagTarget::Global, "lua_prev_bucket"),
         Some(&BagValue::Int(7))
     );
     assert_eq!(
-        clients[0].state_bags().get(BagTarget::Global, "lua_new_bucket"),
+        clients[0]
+            .state_bags()
+            .get(BagTarget::Global, "lua_new_bucket"),
         Some(&BagValue::Int(0))
     );
 
@@ -1692,14 +2071,27 @@ end)
             ..PlayerState::default()
         })
         .expect("charlie fresh move in bucket 0");
-    step_all(&mut server, &mut clients, 10, 5, &mut evs, &mut world_evs, &mut voice_evs);
+    step_all(
+        &mut server,
+        &mut clients,
+        10,
+        5,
+        &mut evs,
+        &mut world_evs,
+        &mut voice_evs,
+    );
 
     let charlie_after = clients[1]
         .remote_players()
         .get(&charlie_id)
         .expect("bob sees charlie after return to bucket 0");
-    assert_ne!(charlie_after.ped_model, 0, "0 invisible players on bucket re-entry");
-    let st_after = charlie_after.latest_state().expect("fresh state after return");
+    assert_ne!(
+        charlie_after.ped_model, 0,
+        "0 invisible players on bucket re-entry"
+    );
+    let st_after = charlie_after
+        .latest_state()
+        .expect("fresh state after return");
     assert!(
         (st_after.pos[0] - 112.0).abs() < 1.0 && (st_after.pos[1] - 202.0).abs() < 1.0,
         "bob must receive Charlie's live bucket-0 position after return, got {:?}",
@@ -1887,7 +2279,8 @@ impl WanChaosProxy {
                     }
                     WanDir::ServerToClient => {
                         if let Some(dst) = self.client_addrs[dgram.client_idx] {
-                            let _ = self.client_facing[dgram.client_idx].send_to(&dgram.payload, dst);
+                            let _ =
+                                self.client_facing[dgram.client_idx].send_to(&dgram.payload, dst);
                             self.delivered_s2c += 1;
                         }
                     }
@@ -1932,7 +2325,8 @@ fn soak_wan_5pct_loss_jitter_and_reordering() {
         160,
     );
 
-    let mut clients: Vec<ClientTransport> = (0..WAN_CLIENTS).map(|_| ClientTransport::new()).collect();
+    let mut clients: Vec<ClientTransport> =
+        (0..WAN_CLIENTS).map(|_| ClientTransport::new()).collect();
     for (i, c) in clients.iter_mut().enumerate() {
         let ident = PlayerIdentity::load_or_generate(&tmp.join(format!("wan_{i}.key")))
             .expect("wan identity");
@@ -1955,7 +2349,10 @@ fn soak_wan_5pct_loss_jitter_and_reordering() {
         for c in &mut clients {
             let _ = c.poll();
         }
-        if clients.iter().all(|c| c.status() == ConnectionStatus::Connected) {
+        if clients
+            .iter()
+            .all(|c| c.status() == ConnectionStatus::Connected)
+        {
             break;
         }
         thread::sleep(Duration::from_millis(5));
@@ -1966,15 +2363,18 @@ fn soak_wan_5pct_loss_jitter_and_reordering() {
             ConnectionStatus::Connected,
             "WAN client {i} failed LMP2 handshake under 5% loss + 80-160ms jitter"
         );
-        assert!(c.is_encrypted(), "WAN client {i} must be LMP2 AEAD encrypted");
+        assert!(
+            c.is_encrypted(),
+            "WAN client {i} must be LMP2 AEAD encrypted"
+        );
     }
     assert_eq!(server.stats().real_players, WAN_CLIENTS);
 
-    // Phase 2: Sustained 2.8s WAN chaos soak (~140 server ticks @ 50 Hz -> exceeds both
+    // Phase 2: Sustained 7s WAN chaos soak (~140 server ticks @ 50 Hz -> exceeds both
     // PLAYER_MODEL_REFRESH_DIVISOR=90 and VEHICLE_MODEL_REFRESH_DIVISOR=60 so any dropped
     // initial `first_sync` model packet MUST recover via periodic refresh!).
     let soak_start = Instant::now();
-    let soak_duration = Duration::from_millis(2_800);
+    let soak_duration = Duration::from_millis(7_000);
     let mut last_send = Instant::now() - Duration::from_millis(25);
     let mut tick_idx: u32 = 0;
     let mut bags_pushed: usize = 0;
@@ -2007,7 +2407,8 @@ fn soak_wan_5pct_loss_jitter_and_reordering() {
                         .iter()
                         .find(|v| v.owner == pid && v.model == expected_model)
                         .map(|v| v.net_id);
-                    if assigned_vid.is_some() || tick_idx <= 2 || tick_idx.is_multiple_of(8) {
+                    // Create once after player state has landed (>160 ms); retry only after 400 ms so no duplicate NONE creates race.
+                    if assigned_vid.is_some() || tick_idx % 16 == 8 {
                         c.send_vehicle_state(&VehicleState {
                             net_id: assigned_vid.unwrap_or(NetEntityId::NONE),
                             owner: pid,
@@ -2070,7 +2471,11 @@ fn soak_wan_5pct_loss_jitter_and_reordering() {
     // Final invariants across ALL 16 LMP2 AEAD clients:
     // 0 disconnects, 0 replay-window lockouts, 15/15 peers with non-zero ped_model,
     // 4/4 vehicles with non-zero model, and 8/8 converged GlobalState bags!
-    assert_eq!(server.stats().real_players, WAN_CLIENTS, "0 disconnects on server");
+    assert_eq!(
+        server.stats().real_players,
+        WAN_CLIENTS,
+        "0 disconnects on server"
+    );
     for (i, c) in clients.iter().enumerate() {
         assert_eq!(
             c.status(),
@@ -2108,7 +2513,8 @@ fn soak_wan_5pct_loss_jitter_and_reordering() {
         }
         for b in 0..WAN_BAGS {
             assert_eq!(
-                c.state_bags().get(BagTarget::Global, &format!("wan_bag_{b}")),
+                c.state_bags()
+                    .get(BagTarget::Global, &format!("wan_bag_{b}")),
                 Some(&BagValue::Int(1000 + b as i64)),
                 "WAN client {i} failed to converge on GlobalState.wan_bag_{b}"
             );
@@ -2369,7 +2775,10 @@ fn soak_32_clients_wan_3pct_loss_100ms_rtt_jitter_reordering_and_nat_rebind() {
             CLIENTS_32 - 1
         );
         for (&rid, rp) in c.remote_players() {
-            assert_ne!(rp.ped_model, 0, "32p client {i} sees peer {rid} with ped_model=0");
+            assert_ne!(
+                rp.ped_model, 0,
+                "32p client {i} sees peer {rid} with ped_model=0"
+            );
             let st = rp
                 .latest_state()
                 .expect("32p remote peer must have live PlayerState");

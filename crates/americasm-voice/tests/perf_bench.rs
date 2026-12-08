@@ -2,12 +2,12 @@
 
 use std::time::Instant;
 
+use americasm_proto::{PlayerId, VoiceFrame, VoiceRange};
 use americasm_voice::{
     ImaAdpcmCodec, JitterBuffer, JitterPlayout, ListenerPose, VOICE_FRAME_SAMPLES,
     VOICE_SAMPLE_RATE_HZ, VoiceCodec, accumulate_stereo_mix_f32, apply_stereo_mix,
     compute_spatial_mix, finalize_stereo_mix_i16,
 };
-use americasm_proto::{PlayerId, VoiceFrame, VoiceRange};
 
 #[test]
 #[ignore = "run in --release: cargo test --release -p americasm-voice --test perf_bench -- --ignored --nocapture"]
@@ -15,8 +15,10 @@ fn perf_bench_voice_16_speakers_release() {
     const SPEAKERS: usize = 16;
     const FRAMES: usize = 2_000;
 
-    let mut enc_codecs: Vec<ImaAdpcmCodec> = (0..SPEAKERS).map(|_| ImaAdpcmCodec::default()).collect();
-    let mut dec_codecs: Vec<ImaAdpcmCodec> = (0..SPEAKERS).map(|_| ImaAdpcmCodec::default()).collect();
+    let mut enc_codecs: Vec<ImaAdpcmCodec> =
+        (0..SPEAKERS).map(|_| ImaAdpcmCodec::default()).collect();
+    let mut dec_codecs: Vec<ImaAdpcmCodec> =
+        (0..SPEAKERS).map(|_| ImaAdpcmCodec::default()).collect();
     let mut jitters: Vec<JitterBuffer> = (0..SPEAKERS).map(|_| JitterBuffer::default()).collect();
 
     // Synthesize realistic 440+ Hz speech-like PCM16 frames for each speaker.

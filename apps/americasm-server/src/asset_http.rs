@@ -72,7 +72,9 @@ enum AssetWorkerResult {
 
 enum ConnPhase {
     ReadingHeaders,
-    LoadingAsset { job_id: u64 },
+    LoadingAsset {
+        job_id: u64,
+    },
     WritingResponse,
     StreamingAsset {
         file: File,
@@ -150,9 +152,11 @@ impl AssetHttpServer {
     pub fn poll(&mut self, catalog: &ResourceCatalog, now: Instant) {
         // 0. Drain completed off-tick BLAKE3 asset verifications into matching waiting connections.
         while let Ok((job_id, res)) = self.io_rx.try_recv() {
-            if let Some(conn) = self.pending.iter_mut().find(|c| {
-                matches!(c.phase, ConnPhase::LoadingAsset { job_id: j } if j == job_id)
-            }) {
+            if let Some(conn) = self
+                .pending
+                .iter_mut()
+                .find(|c| matches!(c.phase, ConnPhase::LoadingAsset { job_id: j } if j == job_id))
+            {
                 match res {
                     AssetWorkerResult::Immediate(resp) => {
                         conn.resp_buf = resp;
@@ -228,7 +232,8 @@ impl AssetHttpServer {
             if matches!(self.pending[idx].phase, ConnPhase::ReadingHeaders) {
                 let mut tmp = [0u8; 1024];
                 loop {
-                    let remaining = MAX_HTTP_REQ_BYTES.saturating_sub(self.pending[idx].req_buf.len());
+                    let remaining =
+                        MAX_HTTP_REQ_BYTES.saturating_sub(self.pending[idx].req_buf.len());
                     if remaining == 0 {
                         ready_to_build = true;
                         break;
@@ -442,8 +447,9 @@ impl AssetHttpServer {
     fn allow_ip(&mut self, ip: IpAddr, now: Instant) -> bool {
         let ip = crate::bans::canonicalize_ip(ip);
         if self.ip_buckets.len() >= MAX_TRACKED_HTTP_IPS && !self.ip_buckets.contains_key(&ip) {
-            self.ip_buckets
-                .retain(|_, b| now.saturating_duration_since(b.last_seen) < Duration::from_secs(60));
+            self.ip_buckets.retain(|_, b| {
+                now.saturating_duration_since(b.last_seen) < Duration::from_secs(60)
+            });
             if self.ip_buckets.len() >= MAX_TRACKED_HTTP_IPS {
                 // Fail closed: never clear active/throttled buckets on IP rotation flood!
                 return false;

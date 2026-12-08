@@ -4,7 +4,9 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
-use americasm_proto::{BagTarget, BagValue, EventTarget, NetEntityId, PlayerId, ShopZone, StateBagStore};
+use americasm_proto::{
+    BagTarget, BagValue, EventTarget, NetEntityId, PlayerId, ShopZone, StateBagStore,
+};
 
 use crate::{
     ConvarStore, DbBridge, EconomyBridge, HttpBridge, ScriptError, ScriptHostApi, ScriptValue,
@@ -130,7 +132,13 @@ impl CoalescedBagQueue {
 
     /// Records the replication flag of a committed entry in `store` so `replicated` flips
     /// (`false -> true` or `true -> false`) with an unchanged value are never deduplicated away.
-    pub fn record_committed(&mut self, target: BagTarget, key: &str, value: &BagValue, replicated: bool) {
+    pub fn record_committed(
+        &mut self,
+        target: BagTarget,
+        key: &str,
+        value: &BagValue,
+        replicated: bool,
+    ) {
         if matches!(value, BagValue::Null) {
             if let Some(m) = self.committed_replicated.get_mut(&target) {
                 m.remove(key);
@@ -723,11 +731,7 @@ impl ScriptHostApi for InMemoryHostApi {
             ));
         }
         let mut st = self.inner.lock().expect("host lock");
-        let existing_for_res = st
-            .blips
-            .values()
-            .filter(|b| b.resource == resource)
-            .count();
+        let existing_for_res = st.blips.values().filter(|b| b.resource == resource).count();
         if existing_for_res >= MAX_BLIPS_PER_RESOURCE {
             return Ok(0);
         }
@@ -762,11 +766,7 @@ impl ScriptHostApi for InMemoryHostApi {
             ));
         }
         let mut st = self.inner.lock().expect("host lock");
-        let existing_for_res = st
-            .blips
-            .values()
-            .filter(|b| b.resource == resource)
-            .count();
+        let existing_for_res = st.blips.values().filter(|b| b.resource == resource).count();
         if !st.blips.contains_key(&blip_id) && existing_for_res >= MAX_BLIPS_PER_RESOURCE {
             return Ok(0);
         }

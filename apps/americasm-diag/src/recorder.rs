@@ -285,7 +285,8 @@ impl FlightRecorder {
         line.push('\n');
         let line_bytes = line.len() as u64;
 
-        if self.active_bytes > 0 && self.active_bytes.saturating_add(line_bytes) > self.max_file_bytes
+        if self.active_bytes > 0
+            && self.active_bytes.saturating_add(line_bytes) > self.max_file_bytes
         {
             self.rotate()?;
         }

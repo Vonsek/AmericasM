@@ -52,7 +52,9 @@ impl MountTable {
     /// handle never triggers `ERROR_SHARING_VIOLATION` during cache replacement or cleanup.
     pub fn open_bulk(&self, virtual_path: &str) -> Result<BulkHandle, VfsError> {
         let entry = self.resolve(virtual_path)?;
-        let cached_file = open_shared_read_only(&entry.cached_disk_path).ok().map(Arc::new);
+        let cached_file = open_shared_read_only(&entry.cached_disk_path)
+            .ok()
+            .map(Arc::new);
         Ok(BulkHandle {
             virtual_path: entry.virtual_path,
             category: entry.category,

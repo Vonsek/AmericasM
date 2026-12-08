@@ -388,6 +388,8 @@ pub struct ClientTransport {
     next_ping_nonce: u32,
     local_state_seq: u32,
     last_rx_snapshot_tick: u32,
+    /// Bit `n` set: snapshot tick `last_rx_snapshot_tick - n` was received.
+    rx_tick_bits: u64,
     last_rx_vehicle_tick: u32,
     last_rx_unreliable_seq: u32,
     pending_snapshot_tick: Option<u32>,
@@ -463,6 +465,7 @@ impl ClientTransport {
             next_ping_nonce: 1,
             local_state_seq: 1,
             last_rx_snapshot_tick: 0,
+            rx_tick_bits: 0,
             last_rx_vehicle_tick: 0,
             last_rx_unreliable_seq: 0,
             pending_snapshot_tick: None,
@@ -544,7 +547,9 @@ impl ClientTransport {
 
     /// Returns WAN impairment counters when the client socket is running under impairment.
     pub fn impairment_stats(&self) -> Option<ImpairmentStats> {
-        self.socket.as_ref().and_then(ClientSocket::impairment_stats)
+        self.socket
+            .as_ref()
+            .and_then(ClientSocket::impairment_stats)
     }
 
     /// Returns the last `StateSnapshot` server tick received and acknowledged by this client.
@@ -653,9 +658,8 @@ impl ClientTransport {
                 Some(a) => a,
                 None => {
                     let err = TransportError::NoAddresses(normalized.clone());
-                    self.last_error = Some(format!(
-                        "Could not resolve server address '{normalized}'."
-                    ));
+                    self.last_error =
+                        Some(format!("Could not resolve server address '{normalized}'."));
                     return Err(err);
                 }
             },
@@ -731,6 +735,7 @@ impl ClientTransport {
         self.last_ping_sent = now;
         self.local_state_seq = 1;
         self.last_rx_snapshot_tick = 0;
+        self.rx_tick_bits = 0;
         self.last_rx_vehicle_tick = 0;
         self.last_rx_unreliable_seq = 0;
         self.pending_snapshot_tick = None;
@@ -783,7 +788,9 @@ impl ClientTransport {
     pub fn last_disconnect_is_tofu_mismatch(&self) -> bool {
         self.last_error.as_deref().is_some_and(|msg| {
             let lc = msg.to_ascii_lowercase();
-            lc.contains("tofu") || lc.contains("known_servers") || lc.contains("public key mismatch")
+            lc.contains("tofu")
+                || lc.contains("known_servers")
+                || lc.contains("public key mismatch")
         })
     }
 
@@ -958,6 +965,7 @@ impl ClientTransport {
             .build_unreliable(UnreliableMsg::LocalStateAcked {
                 state: stamped,
                 acked_snapshot_tick: self.last_rx_snapshot_tick,
+                ack_bits: self.rx_tick_bits,
             });
         self.send_packet(&pkt)
     }
@@ -1269,6 +1277,15 @@ impl ClientTransport {
         for pkt in resends {
             let _ = self.send_packet(&pkt);
         }
+        if self.reliable.is_overflowed() {
+            let reason = "Reliable send queue overflow.".to_owned();
+            self.reset_disconnected(Some(reason.clone()));
+            events.push(ClientEvent::Disconnected { reason });
+            return PollOutput {
+                events,
+                summary: self.summary(),
+            };
+        }
 
         // 6. Periodic unblocked keepalive & RTT probe while connected (piggybacks ACKs
         //    and cannot be head-of-line blocked by large reliable join/leave bursts).
@@ -1289,9 +1306,9 @@ impl ClientTransport {
         if self.status == ConnectionStatus::Connected && !self.vehicles.is_empty() {
             let last_seen = &mut self.vehicle_last_seen;
             self.vehicles.retain(|net_id, _| {
-                let keep = last_seen
-                    .get(net_id)
-                    .is_some_and(|&ts| now.saturating_duration_since(ts) < CLIENT_VEHICLE_STALE_TTL);
+                let keep = last_seen.get(net_id).is_some_and(|&ts| {
+                    now.saturating_duration_since(ts) < CLIENT_VEHICLE_STALE_TTL
+                });
                 if !keep {
                     last_seen.remove(net_id);
                 }
@@ -1709,6 +1726,15 @@ impl ClientTransport {
                     && server_tick != 0
                     && (server_tick.wrapping_sub(self.last_rx_vehicle_tick) as i32) < 0
                 {
+                    // Reordered packet: drop its stale pose, but keep a model we have not learned yet.
+                    for v in &vehicles {
+                        if v.model != 0
+                            && let Some(known) = self.vehicles.get_mut(&v.net_id)
+                            && known.model == 0
+                        {
+                            known.model = v.model;
+                        }
+                    }
                     return;
                 }
                 if server_tick != 0
@@ -1994,7 +2020,9 @@ impl ClientTransport {
                     return;
                 }
                 if self.authenticated_manifests.len() >= MAX_MANIFEST_RESOURCES
-                    && !self.authenticated_manifests.contains_key(&manifest.resource)
+                    && !self
+                        .authenticated_manifests
+                        .contains_key(&manifest.resource)
                 {
                     return;
                 }
@@ -2101,11 +2129,20 @@ impl ClientTransport {
     }
 
     fn promote_acked_snapshot_tick(&mut self, tick: u32) {
-        if tick != 0
-            && (self.last_rx_snapshot_tick == 0
-                || (tick.wrapping_sub(self.last_rx_snapshot_tick) as i32) > 0)
-        {
+        if tick == 0 {
+            return;
+        }
+        if self.last_rx_snapshot_tick == 0 {
             self.last_rx_snapshot_tick = tick;
+            self.rx_tick_bits = 1;
+            return;
+        }
+        let d = tick.wrapping_sub(self.last_rx_snapshot_tick) as i32;
+        if d > 0 {
+            self.rx_tick_bits = if d >= 64 { 0 } else { self.rx_tick_bits << d } | 1;
+            self.last_rx_snapshot_tick = tick;
+        } else if d > -64 {
+            self.rx_tick_bits |= 1u64 << d.unsigned_abs();
         }
     }
 
@@ -2187,6 +2224,7 @@ impl ClientTransport {
         self.manifest_meta.clear();
         self.pending_force_teleports.clear();
         self.last_rx_snapshot_tick = 0;
+        self.rx_tick_bits = 0;
         self.last_rx_vehicle_tick = 0;
         self.last_rx_unreliable_seq = 0;
         self.pending_snapshot_tick = None;
@@ -2223,6 +2261,21 @@ impl ClientTransport {
 mod tests {
     use super::*;
     use crate::types::{PacketHeader, header_flags};
+
+    #[test]
+    fn rx_tick_bits_shift_and_set_on_promote() {
+        let mut c = ClientTransport::new();
+        c.promote_acked_snapshot_tick(100);
+        assert_eq!((c.last_rx_snapshot_tick, c.rx_tick_bits), (100, 1));
+        c.promote_acked_snapshot_tick(103);
+        assert_eq!(c.rx_tick_bits, 0b1001);
+        c.promote_acked_snapshot_tick(101);
+        assert_eq!(c.rx_tick_bits, 0b1101);
+        c.promote_acked_snapshot_tick(103 - 64);
+        assert_eq!(c.rx_tick_bits, 0b1101, "tick outside 64 window is ignored");
+        c.promote_acked_snapshot_tick(103 + 64);
+        assert_eq!((c.last_rx_snapshot_tick, c.rx_tick_bits), (167, 1));
+    }
 
     fn connected_client_with_peers(peers: &[u16]) -> ClientTransport {
         let mut client = ClientTransport::new();
@@ -2713,10 +2766,7 @@ mod tests {
             normalize_server_endpoint("[::1]"),
             format!("[::1]:{DEFAULT_PORT}")
         );
-        assert_eq!(
-            normalize_server_endpoint("[::1]:30125"),
-            "[::1]:30125"
-        );
+        assert_eq!(normalize_server_endpoint("[::1]:30125"), "[::1]:30125");
         assert_eq!(
             normalize_server_endpoint("::1"),
             format!("[::1]:{DEFAULT_PORT}")
@@ -2731,7 +2781,10 @@ mod tests {
         c2.server_endpoint_label = "AMERICASM://PLAY.AMERICASM.TECH/".to_owned();
         let mut c3 = ClientTransport::new();
         c3.server_endpoint_label = format!("play.americasm.tech:{DEFAULT_PORT}");
-        assert_eq!(c1.tofu_endpoint_key(), format!("play.americasm.tech:{DEFAULT_PORT}"));
+        assert_eq!(
+            c1.tofu_endpoint_key(),
+            format!("play.americasm.tech:{DEFAULT_PORT}")
+        );
         assert_eq!(c1.tofu_endpoint_key(), c2.tofu_endpoint_key());
         assert_eq!(c1.tofu_endpoint_key(), c3.tofu_endpoint_key());
 
@@ -2743,7 +2796,10 @@ mod tests {
             live.server_addr,
             Some(SocketAddr::from(([127, 0, 0, 1], DEFAULT_PORT)))
         );
-        assert_eq!(live.tofu_endpoint_key(), format!("127.0.0.1:{DEFAULT_PORT}"));
+        assert_eq!(
+            live.tofu_endpoint_key(),
+            format!("127.0.0.1:{DEFAULT_PORT}")
+        );
         live.disconnect("test cleanup");
     }
 }

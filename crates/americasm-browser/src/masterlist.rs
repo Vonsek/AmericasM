@@ -27,7 +27,9 @@ pub fn fetch_masterlist_servers(
     stream.set_write_timeout(Some(timeout))?;
 
     let path = format!("{}/v1/servers", base_path.trim_end_matches('/'));
-    let req = format!("GET {path} HTTP/1.1\r\nHost: {host_port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n");
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host_port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+    );
     stream.write_all(req.as_bytes())?;
     stream.flush()?;
 
@@ -52,7 +54,9 @@ pub fn fetch_masterlist_servers(
     let split = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| BrowserError::MalformedResponse("missing HTTP header terminator".to_owned()))?;
+        .ok_or_else(|| {
+            BrowserError::MalformedResponse("missing HTTP header terminator".to_owned())
+        })?;
     let header_str = std::str::from_utf8(&raw[..split])
         .map_err(|_| BrowserError::MalformedResponse("non-UTF8 HTTP headers".to_owned()))?;
     let status = header_str
@@ -67,8 +71,7 @@ pub fn fetch_masterlist_servers(
 
     let body = std::str::from_utf8(&raw[split + 4..])
         .map_err(|_| BrowserError::MalformedResponse("non-UTF8 JSON body".to_owned()))?;
-    parse_server_listings_json(body)
-        .map_err(|e| BrowserError::MalformedResponse(e.to_owned()))
+    parse_server_listings_json(body).map_err(|e| BrowserError::MalformedResponse(e.to_owned()))
 }
 
 fn parse_http_base_url(url: &str) -> Result<(String, String), BrowserError> {

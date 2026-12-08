@@ -4,8 +4,8 @@ use americasm_nui::{
     ActiveNuiView, MAX_NUI_MESSAGE_BYTES, NuiBackendMode, NuiError, NuiManager, RpUiPolicyState,
     STRICT_NUI_CSP, VIRTUAL_HOST_ORIGIN, VirtualHostMapper, audit_nui_asset_csp, validate_nui_url,
 };
-use americasm_resources::ResourceCatalog;
 use americasm_proto::ShopKind;
+use americasm_resources::ResourceCatalog;
 
 #[test]
 fn strict_virtual_host_url_origin_and_csp_validation() {
@@ -161,21 +161,31 @@ files = ["ui/index.html", "ui/app.js"]
     )
     .unwrap();
     fs::write(mod_dir.join("server/secret.lua"), "SECRET = 1\n").unwrap();
-    fs::write(mod_dir.join("ui/index.html"), "<!doctype html><html></html>").unwrap();
+    fs::write(
+        mod_dir.join("ui/index.html"),
+        "<!doctype html><html></html>",
+    )
+    .unwrap();
     fs::write(mod_dir.join("ui/app.js"), "console.log('ok');").unwrap();
 
     let mut catalog = ResourceCatalog::new(&dir);
     catalog.refresh();
     catalog.start_with_deps("demo-ui").unwrap();
 
-    let resp = VirtualHostMapper::resolve(&catalog, "https://americasm-nui.local/demo-ui/ui/index.html")
-        .expect("resolve NUI html");
+    let resp = VirtualHostMapper::resolve(
+        &catalog,
+        "https://americasm-nui.local/demo-ui/ui/index.html",
+    )
+    .expect("resolve NUI html");
     assert_eq!(resp.content_type, "text/html; charset=utf-8");
     assert_eq!(resp.csp_header, STRICT_NUI_CSP);
 
     // Server script MUST NOT be reachable via NUI virtual host!
     assert!(matches!(
-        VirtualHostMapper::resolve(&catalog, "https://americasm-nui.local/demo-ui/server/secret.lua"),
+        VirtualHostMapper::resolve(
+            &catalog,
+            "https://americasm-nui.local/demo-ui/server/secret.lua"
+        ),
         Err(NuiError::AssetNotFound(_))
     ));
 
@@ -193,9 +203,14 @@ fn real_cta_core_ui_resource_passes_blake3_vhost_and_strict_csp_audit() {
     let mut catalog = ResourceCatalog::new(&resources_root);
     let (count, errs) = catalog.refresh();
     assert!(errs.is_empty(), "resource manifest errors: {errs:?}");
-    assert!(count >= 2, "expected americasm-core-ui + americasm-freeroam-template");
+    assert!(
+        count >= 2,
+        "expected americasm-core-ui + americasm-freeroam-template"
+    );
 
-    catalog.start_with_deps("americasm-core-ui").expect("start americasm-core-ui");
+    catalog
+        .start_with_deps("americasm-core-ui")
+        .expect("start americasm-core-ui");
 
     for rel in ["ui/index.html", "ui/style.css", "ui/app.js"] {
         let url = format!("https://americasm-nui.local/americasm-core-ui/{rel}");
@@ -230,10 +245,18 @@ fn real_cta_core_ui_resource_passes_blake3_vhost_and_strict_csp_audit() {
 #[test]
 fn sec16_webview2_probe_ignores_relative_paths_and_non_system32_dlls() {
     assert!(!americasm_nui::probe_system32_dll_datafile(""));
-    assert!(!americasm_nui::probe_system32_dll_datafile("../WebView2Loader.dll"));
-    assert!(!americasm_nui::probe_system32_dll_datafile(r".\WebView2Loader.dll"));
-    assert!(!americasm_nui::probe_system32_dll_datafile("C:\\Windows\\System32\\kernel32.dll"));
-    assert!(!americasm_nui::probe_system32_dll_datafile("cta_nonexistent_planted_dll_12345.dll"));
+    assert!(!americasm_nui::probe_system32_dll_datafile(
+        "../WebView2Loader.dll"
+    ));
+    assert!(!americasm_nui::probe_system32_dll_datafile(
+        r".\WebView2Loader.dll"
+    ));
+    assert!(!americasm_nui::probe_system32_dll_datafile(
+        "C:\\Windows\\System32\\kernel32.dll"
+    ));
+    assert!(!americasm_nui::probe_system32_dll_datafile(
+        "cta_nonexistent_planted_dll_12345.dll"
+    ));
     #[cfg(windows)]
     assert!(americasm_nui::probe_system32_dll_datafile("kernel32.dll"));
 }
@@ -253,7 +276,10 @@ fn sec17_csp_auditor_rejects_lookalike_origin_svg_script_uppercase_html_and_vhos
         "new Function('return 1')()",
     ] {
         assert!(
-            matches!(audit_nui_asset_csp("ui/app.js", evil), Err(NuiError::CspViolation { .. })),
+            matches!(
+                audit_nui_asset_csp("ui/app.js", evil),
+                Err(NuiError::CspViolation { .. })
+            ),
             "expected CspViolation for JS payload: {evil}"
         );
     }
@@ -263,7 +289,10 @@ fn sec17_csp_auditor_rejects_lookalike_origin_svg_script_uppercase_html_and_vhos
         ("ui/INDEX.HTML", "<script>alert(1)</script>"),
         ("ui/page.XHTML", "<img src=x onfocus=\"alert(1)\">"),
         ("ui/index.html", "<div onanimationstart = \"pwn()\"></div>"),
-        ("ui/index.html", "<iframe srcdoc=\"<script>alert(1)</script>\"></iframe>"),
+        (
+            "ui/index.html",
+            "<iframe srcdoc=\"<script>alert(1)</script>\"></iframe>",
+        ),
         ("ui/index.html", "<script src=\"//evil.tld/a.js\"></script>"),
         (
             "ui/index.html",
@@ -273,7 +302,10 @@ fn sec17_csp_auditor_rejects_lookalike_origin_svg_script_uppercase_html_and_vhos
         ("ui/icon.svg", "<svg onload=\"alert(1)\"></svg>"),
     ] {
         assert!(
-            matches!(audit_nui_asset_csp(file, markup), Err(NuiError::CspViolation { .. })),
+            matches!(
+                audit_nui_asset_csp(file, markup),
+                Err(NuiError::CspViolation { .. })
+            ),
             "expected CspViolation for '{file}': {markup}"
         );
     }
@@ -300,14 +332,32 @@ files = ["ui/bad.HTML", "ui/bad.svg", "ui/good.svg", "ui/good.html"]
 "#,
     )
     .unwrap();
-    fs::write(mod_dir.join("ui/bad.HTML"), "<img src=x onerror=\"alert(1)\">").unwrap();
-    fs::write(mod_dir.join("ui/bad.svg"), "<svg><script>alert(1)</script></svg>").unwrap();
-    fs::write(mod_dir.join("ui/good.svg"), "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>")
-        .unwrap();
+    fs::write(
+        mod_dir.join("ui/bad.HTML"),
+        "<img src=x onerror=\"alert(1)\">",
+    )
+    .unwrap();
+    fs::write(
+        mod_dir.join("ui/bad.svg"),
+        "<svg><script>alert(1)</script></svg>",
+    )
+    .unwrap();
+    fs::write(
+        mod_dir.join("ui/good.svg"),
+        "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>",
+    )
+    .unwrap();
     // Note: xmlns URLs in SVG would be external http://; keep clean static SVG without external URLs!
-    fs::write(mod_dir.join("ui/good.svg"), "<svg viewBox=\"0 0 10 10\"><circle r=\"4\"/></svg>")
-        .unwrap();
-    fs::write(mod_dir.join("ui/good.html"), "<!doctype html><html><body>OK</body></html>").unwrap();
+    fs::write(
+        mod_dir.join("ui/good.svg"),
+        "<svg viewBox=\"0 0 10 10\"><circle r=\"4\"/></svg>",
+    )
+    .unwrap();
+    fs::write(
+        mod_dir.join("ui/good.html"),
+        "<!doctype html><html><body>OK</body></html>",
+    )
+    .unwrap();
 
     let mut catalog = ResourceCatalog::new(&dir);
     catalog.refresh();
@@ -325,12 +375,17 @@ files = ["ui/bad.HTML", "ui/bad.svg", "ui/good.svg", "ui/good.html"]
         VirtualHostMapper::resolve(&catalog, "https://americasm-nui.local/sec17-ui/ui/good.svg")
             .expect("clean svg resolves");
     assert_eq!(svg_resp.csp_header, americasm_nui::STRICT_SVG_NUI_CSP);
-    assert_eq!(svg_resp.x_content_type_options, americasm_nui::NUI_X_CONTENT_TYPE_OPTIONS);
+    assert_eq!(
+        svg_resp.x_content_type_options,
+        americasm_nui::NUI_X_CONTENT_TYPE_OPTIONS
+    );
     assert_eq!(svg_resp.referrer_policy, americasm_nui::NUI_REFERRER_POLICY);
 
-    let html_resp =
-        VirtualHostMapper::resolve(&catalog, "https://americasm-nui.local/sec17-ui/ui/good.html")
-            .expect("clean html resolves");
+    let html_resp = VirtualHostMapper::resolve(
+        &catalog,
+        "https://americasm-nui.local/sec17-ui/ui/good.html",
+    )
+    .expect("clean html resolves");
     assert_eq!(html_resp.csp_header, STRICT_NUI_CSP);
     assert_eq!(html_resp.x_content_type_options, "nosniff");
     assert_eq!(html_resp.referrer_policy, "no-referrer");
