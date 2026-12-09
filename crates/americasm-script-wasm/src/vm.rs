@@ -495,11 +495,36 @@ impl WasmInstance {
                 Instr::Call(callee_idx) => {
                     let import_cnt = self.module.imports.len() as u32;
                     let callee_type_idx = if callee_idx < import_cnt {
-                        self.module.imports[callee_idx as usize].type_idx as usize
+                        self.module
+                            .imports
+                            .get(callee_idx as usize)
+                            .ok_or_else(|| {
+                                ScriptError::SandboxViolation(format!(
+                                    "WASM module '{}': import call target {callee_idx} out of bounds",
+                                    self.resource
+                                ))
+                            })?
+                            .type_idx as usize
                     } else {
-                        self.module.func_type_indices[(callee_idx - import_cnt) as usize] as usize
+                        let local_idx = (callee_idx - import_cnt) as usize;
+                        *self
+                            .module
+                            .func_type_indices
+                            .get(local_idx)
+                            .ok_or_else(|| {
+                                ScriptError::SandboxViolation(format!(
+                                    "WASM module '{}': call target {callee_idx} out of bounds",
+                                    self.resource
+                                ))
+                            })? as usize
                     };
-                    let param_cnt = self.module.types[callee_type_idx].params.len();
+                    let func_type = self.module.types.get(callee_type_idx).ok_or_else(|| {
+                        ScriptError::SandboxViolation(format!(
+                            "WASM module '{}': callee type index {callee_type_idx} out of bounds",
+                            self.resource
+                        ))
+                    })?;
+                    let param_cnt = func_type.params.len();
                     let mut call_args = vec![WasmVal::I32(0); param_cnt];
                     for slot in call_args.iter_mut().rev() {
                         *slot = pop_val(&mut stack, &self.resource)?;
@@ -558,12 +583,24 @@ impl WasmInstance {
                     pc += 1;
                 }
                 Instr::GlobalSet(idx) => {
+                    let def = self.module.globals.get(idx as usize).ok_or_else(|| {
+                        ScriptError::SandboxViolation(format!(
+                            "WASM module '{}': global.set {idx} out of bounds",
+                            self.resource
+                        ))
+                    })?;
+                    if !def.mutable {
+                        return Err(ScriptError::SandboxViolation(format!(
+                            "WASM module '{}': global.set {idx} attempted to mutate immutable global",
+                            self.resource
+                        )));
+                    }
                     let v = pop_val(&mut stack, &self.resource)?;
                     let slot = self.globals.get_mut(idx as usize).ok_or_else(|| {
-                        ScriptError::Runtime {
-                            resource: self.resource.clone(),
-                            message: format!("global.set {idx} out of bounds"),
-                        }
+                        ScriptError::SandboxViolation(format!(
+                            "WASM module '{}': global.set {idx} out of bounds",
+                            self.resource
+                        ))
                     })?;
                     *slot = v;
                     pc += 1;

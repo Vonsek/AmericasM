@@ -1,45 +1,28 @@
 # AmericasM V3 Development Status (`feat/v3-dev`)
 
-> **Pause-Anywhere Progress Receipt** — Branch: `feat/v3-dev` (`K:\AmericasM-v3`)
-> `main` (`K:\AmericasM`) remains frozen for Mythos V2 review. All V3 code is 100% original clean-room Rust with zero heavy external dependencies.
+> **Branch:** `feat/v3-dev` (`K:\AmericasM-v3`) — isolated worktree from frozen V2 `main` (`K:\AmericasM` @ `4886567`)
+> **Invariants:** 100% original clean-room Rust/Lua/TS/JS/WASM, zero hardcoded RVAs (`248/248` 1/1 `sig-verify`), zero embedded saves, zero CSS `gradient(`, zero Singleplayer `data\` / `K:\Leonardo\game\` writes.
 
-## Completed & Active Waves (Waves 1–4)
+## Completed & Hardware-Verified Waves (Waves 1–6 + 2-Agent PC QA Fix Pass)
 
-| Track | Scope | Wave / Commit | Key Crates / Paths | Status |
-|---|---|---|---|---|
-| **V3.0** | LMP3 capability negotiation (100% LMP2 wire compat), 40-bit smallest-three quat & 16-bit mm delta quantization (63.42% BW savings @ 128 clients), `AMPCAP01` anonymized pcap recorder + Hermite/SLERP/lag-comp replay, 64/128/256-client synthetic bench | Wave 1 (`57d87dd`) | `crates/americasm-proto/{lmp3,quant}.rs`, `tools/americasm-pcap`, `tools/americasm-bench` | Landed & Verified |
-| **V3.1** | OneSync Infinity: 80m `SpatialHashGrid`, 4-tier LOD (30/15/5/0 Hz), `max_peds=64` / `max_vehicles=64` caps, deterministic `ScopeDelta`, 160m `ZonePopulationOwner` lowest-RTT election (`onesync_population_mode='infinity'`), monotonic `owner_epoch: u32` entity migration | Wave 2 (`f47036e`) | `apps/americasm-server/src/{interest,entity_authority,server}.rs` | Landed & Verified |
-| **V3.2** | Action / Vehicle / Attachment Sync Core: `PedActionFlags` & `PedActionStateV2`, `VehiclePhysicsStateV2` (16B), `EntityAttachmentEdge` (27B q40) with cycle-safe `AttachmentGraph` (`MAX_ATTACHMENT_DEPTH=4`), `SyncedExplosion`/`Projectile`, deterministic `TrafficLightPhase` clock, client transition trackers | Wave 3 (`2913757`) | `crates/americasm-proto/src/action_sync.rs`, `crates/americasm-client-asi/src/{locomotion,world_sync}.rs` | Landed & Verified |
-| **V3.3** | `#![forbid(unsafe_code)]` VFS asset validator (PE/DXBC/SPIR-V smuggling block, ADS/traversal block, DDS 4K/2K + VRAM budget, OGG/WAV header checks), CLI `asset-check`, plus CDN/HTTP Range streaming & bounded LRU cache | Waves 2–4 (`f47036e`, `2913757`, Wave 4) | `crates/americasm-vfs`, `tools/americasm-cli/src/asset_check.rs`, `apps/americasm-server` | Landed (W2–W3) / In Wave 4 |
-| **V3.4** | Clean-room `americasm-compat-fivem` RP adapter + `docs/MIGRATING_FROM_FIVEM.md`, TypeScript `americasm.d.ts` generator (78 natives, 19 resources / 117 exports) synced to `sdk/` & `docs/`, `americasm-cli dev` (<150ms watcher + hot-reload), `americasm-cli new --template ts`, VS Code extension (`resource.toml` schema + Lua/TS snippets) | Waves 1 & 3 (`57d87dd`, `2913757`) | `resources/americasm-compat-fivem`, `tools/americasm-api-docgen`, `tools/americasm-cli`, `editors/vscode-americasm`, `sdk/americasm.d.ts` | Landed & Verified |
-| **V3.5** | Voice v2 DSP: 3D `SpatialVoiceMixer` (ILD/ITD HRTF, inverse-distance, per-player mute/volume), `AcousticOcclusionFilter` (18 kHz -> 900 Hz LPF), `RadioDspProcessor` (300–3400 Hz bandpass, squelch, static, priority ducking), `EnergyZcrVad` & `NoiseGate` | Wave 2 (`f47036e`) | `crates/americasm-voice/src/{dsp,spatial}.rs` | Landed & Verified |
-| **V3.6** | Anti-Cheat v2 (`AntiCheatEngine` physics/combat/entity-spam heuristics with teleport/ragdoll/RTT grace, keyed BLAKE3 `SaltedBanMatcher`, 3-minute `QueueGraceTable`) + Masterlist v2 Ed25519 `SignedServerHeartbeat` (120s replay window, `<=1024` players, `HeartbeatAntiSpoofGuard`, tag/region/language sanitization) & `FederatedIdentity` (`discord:`, `steam:`, `github:`, `sso:`) | Waves 2 & 4 (`f47036e`, Wave 4) | `apps/americasm-server/src/anticheat.rs`, `crates/americasm-browser/src/masterlist_v2.rs` | Landed (W2) / Verified (W4) |
-| **V3.7** | Cloud Ops & Cross-Platform: multi-arch `Dockerfile`, `docker-compose.yml` (optional Postgres profile), Pterodactyl `PTDL_v2` egg, Grafana dashboard JSON, Bearer-protected Prometheus `GET /metrics`, traversal-safe `VACUUM INTO` SQLite backup, Postgres DSN/schema parity, `americasm://connect/` deep links + zero-UAC HKCU registration, and Proton/Wine/Steam Deck detection + `ProtonFallbackBridge` (`ProtonNativeDx12Fallback`) | Waves 1, 2 & 4 (`57d87dd`, `f47036e`, Wave 4) | `deploy/**`, `apps/americasm-server`, `apps/americasm-installer/src/deeplink.rs`, `crates/americasm-nui/src/proton_fallback.rs` | Landed (W1–W2) / Verified (W4) |
+| Wave | Tracks | Key Deliverables |
+|---|---|---|
+| **Wave 1** (`57d87dd`) | **V3.0, V3.4, V3.7** | Backward-compatible LMP3 capability negotiation (`lmp3.rs`), 40-bit smallest-three quat & 16-bit mm delta quantization (`quant.rs`, ~63% wire cut), `tools/americasm-pcap` (`AMPCAP01` anonymized recorder + Hermite/SLERP/lag-comp replay), `tools/americasm-bench` (64/128/256-client bench), clean-room `resources/americasm-compat-fivem` + `docs/MIGRATING_FROM_FIVEM.md`, `deploy/` (multi-arch Docker, Compose + Postgres profile, Pterodactyl `PTDL_v2` egg, Grafana dashboard). |
+| **Wave 2** (`f47036e`) | **V3.1, V3.3, V3.5, V3.6, V3.7** | OneSync Infinity (`80m` `SpatialHashGrid`, 30/15/5/0 Hz LOD, `max_peds=64`/`max_vehicles=64` caps, `ScopeDelta`, `160m` `ZonePopulationOwner`, monotonic `owner_epoch: u32` migration), Anti-Cheat v2 (`anticheat.rs`, keyed BLAKE3 `SaltedBanMatcher`, 3-min `QueueGraceTable`), Voice v2 DSP (`SpatialVoiceMixer`, `AcousticOcclusionFilter`, `RadioDspProcessor`, `EnergyZcrVad`, `NoiseGate`), `#![forbid(unsafe_code)]` VFS `asset_validator`, Prometheus `GET /metrics`, `VACUUM INTO` SQLite backup, `americasm://connect/` deep links + zero-UAC HKCU registration. |
+| **Wave 3** (`2913757`) | **V3.2, V3.3, V3.4** | `PedActionFlags` & `PedActionStateV2`, `VehiclePhysicsStateV2` (16B), `EntityAttachmentEdge` (27B q40) with cycle-safe `AttachmentGraph` (`MAX_ATTACHMENT_DEPTH=4`), `SyncedExplosion`/`Projectile`, deterministic `TrafficLightPhase` clock, TypeScript `americasm.d.ts` docgen (`sdk/americasm.d.ts`, 79 natives / 117 exports), `americasm-cli dev`, `americasm-cli asset-check`, `new --template ts`, and VS Code extension (`editors/vscode-americasm/`). |
+| **Wave 4** (`5aaca90`) | **V3.3, V3.6, V3.7** | Optional PostgreSQL `StorageDsn` (redacted password) + v7 DDL parity, Asset HTTP RFC 9110 `Range` (`206`/`416`) + validated `asset_cdn_url` `302` redirect with authoritative BLAKE3 `/manifest`, `#![forbid(unsafe_code)]` bounded `StreamLruCache` (4 GiB cap), Ed25519 Masterlist v2 `SignedServerHeartbeat` + `FederatedIdentity`, and Wine/Proton/Steam Deck `ProtonFallbackBridge` (`ProtonNativeDx12Fallback`). |
+| **Wave 5** (`65dca6a` / `7c5fb12`) | **Live Wiring + V2↔V3 Compat** | Live post-handshake `__americasm:lmp3:hello`/`ack` negotiation (keeping exact 118B V2 handshake intact for bidirectional V2↔V3 cross-fork compatibility), live OneSync Infinity + `entityEnteredScope`/`entityLeftScope` Lua events + `owner_epoch` in `Server::step()`, live Anti-Cheat v2 + WebPanel v3 tabs (`/v1/anticheat`, `/v1/onesync`, `POST /v1/backup`), `GetPlayerIdentifiers(pid)` (79 bindings), `F8 netdump`/`F8 devhud`, `RegisterKeyMapping` (`<data-mp>\keybinds.json`), Browser live search, live Voice v2 DSP, `StreamLruCache` + `Range`, `ProtonFallbackBridge` DX12 rendering, Ed25519+BLAKE3 `AMDPATCH1` delta patcher, and `--export-crash-bundle`. |
+| **Wave 6** (`35eb06b`) | **Browser Perf, Ctrl Popup Kill, SP Guard, V3.2 RE, Hub & JS/WASM** | Ironclad `guard_mp_write_path()` SP write-guard on all client/installer writes, FNV-1a D3D12 browser dirty-fingerprint (0 CPU/GPU idle uploads) + 1024-entry LRU `GlyphCache`, 1/1 PE-verified `controller_disconnected_check_site` (`0x0223480e`) suppressing Xbox "Controller Disconnected" popup, +7 PE-verified V3.2 vehicle sync AOBs (`248/248` `sig-verify`), ultra-lightweight `1.69 MB` native Win32 Quick-Play Server Hub (`--hub`), and `#![forbid(unsafe_code)]` sandboxed `americasm-script-js` + fuel-metered `americasm-script-wasm` runtimes with cross-language Lua↔JS↔WASM `exports`/events. |
+| **V3 QA Fix Pass** | **2-Agent PC QA Hardening** | Closed all 6 server/sandbox/AC P0s (WASM `p_cnt`/`r_cnt` OOM cap, `Instr::Call` bounds, `GlobalSet` mutability; JS `i64::MIN % -1`, parser depth guards, pre-alloc memory checks & reclamation; full canonical bundle tree Ed25519 verification for `require_signed_resources`; authoritative Anti-Cheat v2 movement/ragdoll/leaky-bucket/snapback/godmode+heal hardening), D3D12 `transition_barrier` COM leak fix + per-backbuffer allocators, external `--export-crash-bundle` + `%LOCALAPPDATA%` log + IPv6 redaction, `D:\Data\...\data-mp\` SP-guard refinement, radar blip fingerprint, `AMERICASM_DATABASE_URL`, unauth `/health`, Docker/Compose fixes, async off-tick `.ampcap` writes, Mach-O/script blocklist hardening, and `HeartbeatAntiSpoofGuard` cap (`4096`). |
 
-## Wave 4 Highlights (Uncommitted on `feat/v3-dev`)
+## Live PC Hardware & Cross-Fork Verification Receipts
+- **Ultra Singleplayer Isolation:** `0` diffs across `K:\Larp Game\data\` (12/12 SHA256), `K:\Leonardo\game\` (110/110), `options.ini`, and `controls.ini`.
+- **Cross-Fork Live Matrix (5/5 PASS, 0 crashes):** V2 Client → V3 Server (`LMP2`, 19/19), V3 Client → V2 Server (`LMP3→LMP2` fallback, 19/19), V3 Client → V3 Server (`onesync_population_mode="infinity"`, `LMP3` live, `ctrl_popup_kill=true`, 20/20 over default TCP `30122`, 60s soak, `37–48 fps`, `6,175–6,563 draws`, 0 quarantines), dirty `7952987A` (`Story000` 100% suppressed), and SP dormancy (0 hooks, 0 MP logs).
+- **256-Client Synthetic Load (`americasm-bench`):** 64c `p99=38.9 µs` (`63.4%` wire cut), 128c `p99=96.4 µs` (`63.4%`), 256c `p99=237.5 µs` (`62.5%`).
+- **AOB & Resources:** `248/248` 1/1 `sig-verify`; `20/20` resources validated (`59` Lua, `6` NUI, `0` errors); `0` CSS `gradient(`.
 
-- **Masterlist v2 & Federated Identity (`crates/americasm-browser/src/masterlist_v2.rs`)**:
-  - `SignedServerHeartbeat` using existing workspace `ed25519-dalek` over a domain-separated, length-prefixed canonical payload.
-  - Strict verification: `verify_strict`, `|now - timestamp_s| <= 120`, `1 <= max_players <= 1024`, `players <= max_players`, safe UTF-8/ASCII tags (max 8 tags, max 24 chars, zero control/CRLF/markup chars), region/language/endpoint validation.
-  - `HeartbeatAntiSpoofGuard`: enforces monotonic timestamps & sequence numbers and rejects sudden player-count spoofing spikes per server key.
-  - `FederatedIdentity`: strict parser/formatter for `discord:<digits>`, `steam:<hex>`, `github:<digits>`, and `sso:<provider>:<id>`.
-- **Proton / Wine / Steam Deck NUI Fallback (`crates/americasm-nui/src/proton_fallback.rs`)**:
-  - `HostEnvSnapshot` / `detect_host_runtime_env()` classifies `NativeWindows | Wine | ProtonSteamDeck` via `WINEPREFIX`, `STEAM_COMPAT_DATA_PATH`, `PROTON_VERSION`, `SteamDeck`, and a crash-safe `ntdll.dll!wine_get_version` export probe on Windows.
-  - `ProtonFallbackBridge` selects `FallbackRenderMode::ProtonNativeDx12Fallback` when Edge WebView2 is absent under Wine/Proton and emits deterministic render commands for HUD banners, bounded chat log, expiring toasts, server browser rows, and focus lease state.
-- **VFS CDN / Range Streaming & Postgres Parity** (`crates/americasm-vfs`, `apps/americasm-server`, sibling worker `v3-storage-cdn`):
-  - HTTP Range streaming, bounded LRU cache, and Postgres DSN/schema parity.
-
-## Remaining Live-RE & Runtime Milestones (Future Sessions)
-
-1. **Live RAGE9 Game-Memory Hooks for V3.2 Sync**:
-   - Wire `PedActionStateV2`, `VehiclePhysicsStateV2`, and `EntityAttachmentEdge` from `americasm-client-asi` into verified live RAGE9 locomotion, vehicle physics/siren, and entity attachment AOBs/hooks.
-2. **Native DX12 Overlay Consumer for `ProtonFallbackBridge`**:
-   - Connect `ProtonFallbackBridge::build_render_commands()` to the client DX12 overlay draw pass and validate end-to-end under Proton Experimental / Steam Deck Game Mode.
-3. **Live Multi-Client Soak & Pcap Replay Calibration**:
-   - Run 64–256 player synthetic & LAN/WAN soak tests, capture `AMPCAP01` traces, and tune Hermite/SLERP interpolation + Anti-Cheat v2 thresholds against real jitter/packet-loss.
-4. **Masterlist v2 Server Ingest & OAuth/OIDC Bridge**:
-   - Expose Masterlist v2 heartbeat ingest endpoint using `HeartbeatAntiSpoofGuard` and wire live Discord/Steam/GitHub/SSO OAuth verification into `FederatedIdentity`.
-5. **Live PostgreSQL & CDN Integration Tests**:
-   - Run end-to-end integration tests against containerized PostgreSQL (`deploy/docker/docker-compose.yml --profile postgres`) and HTTP Range CDN edge caches.
-6. **Voice v2 Live Acoustic Raycast Occlusion**:
-   - Feed live client world-geometry raycast hits into `AcousticOcclusionFilter` for real-time wall/vehicle muffled voice attenuation.
+## Remaining Future Post-Mythos Milestones (Optional / Additive)
+1. Live RAGE9 `fwArchetype` / `CModelInfo` / IPL virtual packfile mounting (Phase 3.3b/3.3c custom addon vehicles & MLO interiors).
+2. Live RAGE9 `AttachEntityToEntity` / `ADD_EXPLOSION` / acoustic world raycast AOBs to feed `AttachmentGraph` & `AcousticOcclusionFilter`.
+3. Live PostgreSQL driver (`--features postgres`) and Masterlist v2 standalone ingest server + live Discord/Steam OAuth2 verifier.
+4. Live Linux / Steam Deck Proton Experimental validation of `ProtonFallbackBridge`.

@@ -5,12 +5,13 @@
 //! outbound script NetEvents and coalesced State Bag writes.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use americasm_proto::{
-    BagTarget, BagValue, PlayerId, ShopZone, StateBagStore, decode_ed25519_pubkey_hex,
-    verify_asi_file_with_sidecar,
+    AsiReleaseSignature, BagTarget, BagValue, PlayerId, PlayerIdentity, ShopZone, StateBagStore,
+    decode_ed25519_pubkey_hex, sign_asi_bytes, verify_asi_bytes,
 };
 use americasm_resources::{ManifestDiff, ResourceBundle, ResourceCatalog, ResourceError};
 use americasm_script_js::{JsSandboxConfig, JsScriptRuntime};
@@ -22,6 +23,85 @@ use americasm_scripting::{
     InMemoryHostApi, OutboundEvent, ResourceMetrics, RoutingBucketOp, ScriptError, ScriptEvent,
     ScriptHostApi, ScriptRuntime, ScriptSide, ScriptValue, ServerWorldOp, decode_script_args,
 };
+
+/// Domain separator for canonical sorted BLAKE3 resource bundle tree digests.
+const RESOURCE_BUNDLE_TREE_DOMAIN: &[u8] = b"AMERICASM-RESOURCE-BUNDLE-TREE-V1\0";
+
+fn collect_bundle_tree_hashes(
+    root: &Path,
+    dir: &Path,
+    out: &mut BTreeMap<String, [u8; 32]>,
+) -> io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("symlink forbidden inside signed resource bundle: {}", path.display()),
+            ));
+        }
+        let rel = path
+            .strip_prefix(root)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let rel_posix = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/");
+        if rel_posix == "resource.toml.sig.json" || rel_posix == "resource.toml.sig.json.tmp" {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_bundle_tree_hashes(root, &path, out)?;
+        } else if meta.is_file() {
+            let bytes = std::fs::read(&path)?;
+            let digest = blake3::hash(&bytes);
+            out.insert(rel_posix, *digest.as_bytes());
+        }
+    }
+    Ok(())
+}
+
+/// Computes a canonical, domain-separated, sorted byte representation of every file's
+/// relative POSIX path and BLAKE3 digest in `root_dir` (excluding `resource.toml.sig.json`).
+pub fn compute_bundle_tree_manifest_bytes(root_dir: &Path) -> io::Result<Vec<u8>> {
+    let mut entries = BTreeMap::new();
+    collect_bundle_tree_hashes(root_dir, root_dir, &mut entries)?;
+    if !entries.contains_key("resource.toml") {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "resource.toml missing from resource bundle",
+        ));
+    }
+    let mut out = Vec::with_capacity(RESOURCE_BUNDLE_TREE_DOMAIN.len() + 4 + entries.len() * 64);
+    out.extend_from_slice(RESOURCE_BUNDLE_TREE_DOMAIN);
+    out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    for (rel_path, hash) in &entries {
+        out.extend_from_slice(&(rel_path.len() as u32).to_le_bytes());
+        out.extend_from_slice(rel_path.as_bytes());
+        out.extend_from_slice(hash);
+    }
+    Ok(out)
+}
+
+/// Signs the full resource bundle tree in `root_dir` and writes `resource.toml.sig.json`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn sign_resource_bundle(
+    root_dir: &Path,
+    version: &str,
+    signer: &PlayerIdentity,
+) -> Result<AsiReleaseSignature, String> {
+    let tree_bytes =
+        compute_bundle_tree_manifest_bytes(root_dir).map_err(|e| format!("bundle hash failed: {e}"))?;
+    let sig = sign_asi_bytes(&tree_bytes, "resource.toml", version, signer)
+        .map_err(|e| format!("bundle sign failed: {e}"))?;
+    let sidecar_path = root_dir.join("resource.toml.sig.json");
+    sig.save_json(&sidecar_path)
+        .map_err(|e| format!("failed to write sidecar: {e}"))?;
+    Ok(sig)
+}
 
 /// Built-in reliable NetEvent name broadcast on resource hot-reload with BLAKE3 delta JSON.
 pub const EVENT_RESOURCE_HOT_RELOAD: &str = "cta:resource_hot_reload";
@@ -250,7 +330,8 @@ impl ResourceManager {
             .collect();
     }
 
-    /// Verifies a resource bundle's `resource.toml` against its detached Ed25519
+    /// Verifies a resource bundle's full canonical BLAKE3 file tree (`resource.toml` plus every
+    /// script, NUI, and stream file in `root_dir`) against its detached Ed25519
     /// `resource.toml.sig.json` sidecar when `require_signed_resources` is enabled.
     fn verify_bundle_signature(
         &self,
@@ -266,17 +347,26 @@ impl ResourceManager {
                 message: "require_signed_resources=true but no valid resource_signing_pubkeys configured".to_owned(),
             });
         }
-        let manifest_path = root_dir.join("resource.toml");
+        let sidecar_path = root_dir.join("resource.toml.sig.json");
+        let sig = AsiReleaseSignature::load_json(&sidecar_path).map_err(|e| ScriptError::Runtime {
+            resource: name.to_owned(),
+            message: format!("failed to load resource.toml.sig.json: {e}"),
+        })?;
+        let tree_bytes =
+            compute_bundle_tree_manifest_bytes(root_dir).map_err(|e| ScriptError::Runtime {
+                resource: name.to_owned(),
+                message: format!("failed to compute resource bundle tree digest: {e}"),
+            })?;
         let mut last_err = String::new();
         for pk in &self.trusted_signing_pubkeys {
-            match verify_asi_file_with_sidecar(&manifest_path, None, None, pk) {
-                Ok(_) => return Ok(()),
+            match verify_asi_bytes(&tree_bytes, "resource.toml", None, &sig, pk) {
+                Ok(()) => return Ok(()),
                 Err(e) => last_err = e.to_string(),
             }
         }
         Err(ScriptError::Runtime {
             resource: name.to_owned(),
-            message: format!("failed Ed25519 .sig.json signature verification: {last_err}"),
+            message: format!("failed Ed25519 bundle tree .sig.json verification: {last_err}"),
         })
     }
 
@@ -720,5 +810,79 @@ impl ResourceManager {
             replicated_convars,
             logs: all_logs,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use americasm_proto::{encode_ed25519_pubkey_hex, sign_asi_file};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_temp_bundle_root(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "americasm_res_sig_{tag}_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let res = dir.join("signed_demo");
+        std::fs::create_dir_all(res.join("server")).unwrap();
+        std::fs::write(
+            res.join("resource.toml"),
+            "[resource]\nname = \"signed_demo\"\nversion = \"1.0.0\"\n[scripts]\nserver = [\"server/main.lua\"]\n",
+        )
+        .unwrap();
+        std::fs::write(res.join("server/main.lua"), "print('legit')\n").unwrap();
+        dir
+    }
+
+    #[test]
+    fn signed_resource_verification_rejects_script_tampering_and_manifest_only_sigs() {
+        let root = make_temp_bundle_root("tamper");
+        let res_dir = root.join("signed_demo");
+        let signer = PlayerIdentity::generate().unwrap();
+        let pubkey_hex = encode_ed25519_pubkey_hex(&signer.verifying_key_bytes());
+
+        // 1. Valid full-tree bundle signature loads cleanly.
+        sign_resource_bundle(&res_dir, "1.0.0", &signer).unwrap();
+        let mut mgr = ResourceManager::new(&root, LuaSandboxConfig::default());
+        mgr.set_signed_resource_policy(true, std::slice::from_ref(&pubkey_hex));
+        let _ = mgr.refresh();
+        let started = mgr.start("signed_demo").expect("valid signed bundle must start");
+        assert_eq!(started, vec!["signed_demo".to_owned()]);
+
+        // 2. Tamper with server/main.lua while keeping resource.toml + resource.toml.sig.json intact -> REJECTED!
+        std::fs::write(res_dir.join("server/main.lua"), "print('pwned')\n").unwrap();
+        let mut mgr2 = ResourceManager::new(&root, LuaSandboxConfig::default());
+        mgr2.set_signed_resource_policy(true, std::slice::from_ref(&pubkey_hex));
+        let _ = mgr2.refresh();
+        let err2 = mgr2
+            .start("signed_demo")
+            .expect_err("tampered script must be rejected");
+        assert!(
+            err2.to_string().contains(".sig.json") || err2.to_string().contains("verification"),
+            "expected signature verification error, got {err2}"
+        );
+
+        // 3. Old bypass: signing only resource.toml directly (not the bundle tree) -> REJECTED!
+        let manifest_only = sign_asi_file(&res_dir.join("resource.toml"), "1.0.0", &signer).unwrap();
+        manifest_only
+            .save_json(&res_dir.join("resource.toml.sig.json"))
+            .unwrap();
+        let mut mgr3 = ResourceManager::new(&root, LuaSandboxConfig::default());
+        mgr3.set_signed_resource_policy(true, std::slice::from_ref(&pubkey_hex));
+        let _ = mgr3.refresh();
+        let err3 = mgr3
+            .start("signed_demo")
+            .expect_err("manifest-only signature must not bypass tree digest");
+        assert!(
+            err3.to_string().contains(".sig.json") || err3.to_string().contains("verification"),
+            "expected signature verification error, got {err3}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

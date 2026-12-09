@@ -2273,6 +2273,30 @@ impl StandaloneOverlayUi {
                     h.usize(hud.nametags.len());
                 }
                 h.usize(hud.radar_blips.len());
+                if !hud.radar_blips.is_empty() {
+                    for v in hud.local_pos {
+                        h.u32(((v * 10.0).round() as i32) as u32);
+                    }
+                    h.u32(((hud.local_heading_deg * 2.0).round() as i32) as u32);
+                    if let Some(ref cam) = hud.camera {
+                        h.bool(true);
+                        for v in cam.cam_pos {
+                            h.u32(((v * 10.0).round() as i32) as u32);
+                        }
+                        for v in cam.cam_fwd {
+                            h.u32(((v * 100.0).round() as i32) as u32);
+                        }
+                    } else {
+                        h.bool(false);
+                    }
+                    for blip in hud.radar_blips.iter().take(16) {
+                        h.u32(((blip.pos[0] * 10.0).round() as i32) as u32);
+                        h.u32(((blip.pos[1] * 10.0).round() as i32) as u32);
+                        for c in blip.color {
+                            h.u8(c);
+                        }
+                    }
+                }
                 h.usize(hud.proton_fallback_commands.len());
                 for cmd in &hud.proton_fallback_commands {
                     h.str(&format!("{cmd:?}"));
@@ -5239,5 +5263,60 @@ mod browser_perf_tests {
         });
         assert_eq!(cache.hits(), before_hits + 1);
         assert_eq!(rasterize_calls, 5);
+    }
+
+    #[test]
+    fn radar_blip_movement_invalidates_fingerprint_while_stationary_skips_redraws() {
+        let mut ui = StandaloneOverlayUi::new("https://masterlist.example/servers");
+        ui.enter_world();
+        let mut canvas = OverlayCanvas::new(1280, 720);
+        let mut hud = InWorldHudSnapshot {
+            local_pos: [100.0, 200.0, 10.0],
+            local_heading_deg: 45.0,
+            camera: Some(CameraProjectionSnapshot {
+                view_proj: [[0.0; 4]; 4],
+                cam_pos: [100.0, 200.0, 12.0],
+                cam_fwd: [0.0, 1.0, 0.0],
+            }),
+            radar_blips: vec![RadarBlipRender {
+                id: 1,
+                pos: [120.0, 240.0, 10.0],
+                label: "Target".to_owned(),
+                color: [0x2F, 0x80, 0xED, 0xFF],
+            }],
+            ..InWorldHudSnapshot::default()
+        };
+
+        // Initial frame renders once.
+        assert!(ui.render_if_dirty(&mut canvas, &hud, false));
+
+        // 20 stationary idle frames must produce 0 redraws.
+        let mut stationary_redraws = 0usize;
+        for _ in 0..20 {
+            if ui.render_if_dirty(&mut canvas, &hud, false) {
+                stationary_redraws += 1;
+            }
+        }
+        assert_eq!(
+            stationary_redraws, 0,
+            "stationary radar blips must produce 0 redraws"
+        );
+
+        // Moving the radar blip must immediately invalidate the fingerprint and redraw.
+        hud.radar_blips[0].pos[0] = 155.0;
+        assert!(
+            ui.render_if_dirty(&mut canvas, &hud, false),
+            "moving radar blip must trigger redraw"
+        );
+        // Next frame at the new stationary position skips redraw again.
+        assert!(!ui.render_if_dirty(&mut canvas, &hud, false));
+
+        // Rotating local heading with radar visible must also invalidate.
+        hud.local_heading_deg = 90.0;
+        assert!(
+            ui.render_if_dirty(&mut canvas, &hud, false),
+            "local heading change with radar visible must trigger redraw"
+        );
+        assert!(!ui.render_if_dirty(&mut canvas, &hud, false));
     }
 }

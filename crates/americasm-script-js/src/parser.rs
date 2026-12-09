@@ -454,7 +454,10 @@ impl Parser {
         };
         if let Some(op) = op {
             self.advance();
-            let rhs = self.parse_assignment()?;
+            self.enter_depth()?;
+            let rhs = self.parse_assignment();
+            self.leave_depth();
+            let rhs = rhs?;
             Ok(Expr::Assign {
                 op,
                 target: Box::new(lhs),
@@ -468,14 +471,19 @@ impl Parser {
     fn parse_ternary(&mut self) -> Result<Expr, String> {
         let cond = self.parse_or()?;
         if self.eat(&TokenKind::Question) {
-            let then_expr = self.parse_expr()?;
-            self.expect(&TokenKind::Colon)?;
-            let else_expr = self.parse_ternary()?;
-            Ok(Expr::Ternary {
-                cond: Box::new(cond),
-                then_expr: Box::new(then_expr),
-                else_expr: Box::new(else_expr),
-            })
+            self.enter_depth()?;
+            let res = (|| {
+                let then_expr = self.parse_expr()?;
+                self.expect(&TokenKind::Colon)?;
+                let else_expr = self.parse_ternary()?;
+                Ok(Expr::Ternary {
+                    cond: Box::new(cond),
+                    then_expr: Box::new(then_expr),
+                    else_expr: Box::new(else_expr),
+                })
+            })();
+            self.leave_depth();
+            res
         } else {
             Ok(cond)
         }
@@ -590,28 +598,20 @@ impl Parser {
 
     fn parse_unary(&mut self) -> Result<Expr, String> {
         match self.peek().kind {
-            TokenKind::Minus => {
+            TokenKind::Minus | TokenKind::Bang | TokenKind::Typeof => {
+                let op = match self.peek().kind {
+                    TokenKind::Minus => UnaryOp::Neg,
+                    TokenKind::Bang => UnaryOp::Not,
+                    TokenKind::Typeof => UnaryOp::Typeof,
+                    _ => unreachable!(),
+                };
                 self.advance();
-                let expr = self.parse_unary()?;
+                self.enter_depth()?;
+                let expr = self.parse_unary();
+                self.leave_depth();
                 Ok(Expr::Unary {
-                    op: UnaryOp::Neg,
-                    expr: Box::new(expr),
-                })
-            }
-            TokenKind::Bang => {
-                self.advance();
-                let expr = self.parse_unary()?;
-                Ok(Expr::Unary {
-                    op: UnaryOp::Not,
-                    expr: Box::new(expr),
-                })
-            }
-            TokenKind::Typeof => {
-                self.advance();
-                let expr = self.parse_unary()?;
-                Ok(Expr::Unary {
-                    op: UnaryOp::Typeof,
-                    expr: Box::new(expr),
+                    op,
+                    expr: Box::new(expr?),
                 })
             }
             TokenKind::PlusPlus => {

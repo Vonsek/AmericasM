@@ -27,7 +27,7 @@ pub const DEFAULT_MAX_STREAM_VRAM_MB: u64 = 256;
 /// Immutable blocklist of forbidden shader and executable extensions.
 pub const FORBIDDEN_ASSET_EXTENSIONS: &[&str] = &[
     "pso", "cso", "dxil", "spv", "fxc", "hlsl", "glsl", "sps", "shaders", "exe", "dll", "asi",
-    "sys", "bat", "cmd", "ps1", "com", "scr", "msi",
+    "sys", "bat", "cmd", "ps1", "com", "scr", "msi", "so", "dylib", "sh", "vbs", "hta", "lnk",
 ];
 
 const DDS_MAGIC: &[u8; 4] = b"DDS ";
@@ -251,6 +251,19 @@ pub fn reject_forbidden_magic(path: &str, bytes: &[u8]) -> Result<(), AssetValid
             return Err(AssetValidationError::ForbiddenMagicBytes {
                 path: path.to_owned(),
                 magic: "ELF",
+            });
+        }
+        if matches!(
+            head,
+            [0xFE, 0xED, 0xFA, 0xCE]
+                | [0xFE, 0xED, 0xFA, 0xCF]
+                | [0xCE, 0xFA, 0xED, 0xFE]
+                | [0xCF, 0xFA, 0xED, 0xFE]
+                | [0xCA, 0xFE, 0xBA, 0xBE]
+        ) {
+            return Err(AssetValidationError::ForbiddenMagicBytes {
+                path: path.to_owned(),
+                magic: "Mach-O",
             });
         }
     }
@@ -743,5 +756,42 @@ impl ResourceVramBudgetTracker {
     /// Releases all tracked VRAM for an unmounted resource.
     pub fn release_resource(&mut self, resource: &str) {
         self.used_by_resource.remove(resource);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_macho_magics_and_additional_executable_extensions() {
+        let cfg = AssetBudgetConfig::default();
+        for ext in ["so", "dylib", "sh", "vbs", "hta", "lnk"] {
+            let path = format!("stream/evil.{ext}");
+            let err = validate_stream_asset("res", &path, b"dummy", &cfg).unwrap_err();
+            assert!(
+                matches!(err, AssetValidationError::ForbiddenExtension(_)),
+                "expected ForbiddenExtension for .{ext}, got {err:?}"
+            );
+        }
+
+        for magic in [
+            [0xFE, 0xED, 0xFA, 0xCE],
+            [0xFE, 0xED, 0xFA, 0xCF],
+            [0xCE, 0xFA, 0xED, 0xFE],
+            [0xCF, 0xFA, 0xED, 0xFE],
+            [0xCA, 0xFE, 0xBA, 0xBE],
+        ] {
+            let mut buf = Vec::from(magic);
+            buf.extend_from_slice(&[0u8; 128]);
+            let err = validate_stream_asset("res", "stream/tex.dds", &buf, &cfg).unwrap_err();
+            assert_eq!(
+                err,
+                AssetValidationError::ForbiddenMagicBytes {
+                    path: "stream/tex.dds".to_owned(),
+                    magic: "Mach-O",
+                }
+            );
+        }
     }
 }

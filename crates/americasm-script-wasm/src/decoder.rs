@@ -23,6 +23,9 @@ pub const WASM_PAGE_BYTES: usize = 65_536;
 /// Default hard cap on linear memory pages (`16 pages = 1 MiB`).
 pub const DEFAULT_MAX_MEMORY_PAGES: u32 = 16;
 
+/// Hard cap on function parameters or results per WASM type signature.
+pub const MAX_FUNC_PARAMS: u32 = 256;
+
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum ValType {
     I32,
@@ -254,11 +257,21 @@ impl WasmModule {
                             )));
                         }
                         let p_cnt = sr.read_u32_leb()?;
+                        if p_cnt > MAX_FUNC_PARAMS || (p_cnt as usize) > sr.remaining() {
+                            return Err(ScriptError::SandboxViolation(format!(
+                                "WASM module '{resource}': invalid parameter count {p_cnt}"
+                            )));
+                        }
                         let mut params = Vec::with_capacity(p_cnt as usize);
                         for _ in 0..p_cnt {
                             params.push(sr.read_valtype()?);
                         }
                         let r_cnt = sr.read_u32_leb()?;
+                        if r_cnt > MAX_FUNC_PARAMS || (r_cnt as usize) > sr.remaining() {
+                            return Err(ScriptError::SandboxViolation(format!(
+                                "WASM module '{resource}': invalid result count {r_cnt}"
+                            )));
+                        }
                         let mut results = Vec::with_capacity(r_cnt as usize);
                         for _ in 0..r_cnt {
                             results.push(sr.read_valtype()?);
@@ -449,6 +462,19 @@ impl WasmModule {
             return Err(ScriptError::SandboxViolation(format!(
                 "WASM module '{resource}': missing code section for declared functions"
             )));
+        }
+
+        let total_funcs = module.imports.len() + module.func_type_indices.len();
+        for body in &module.bodies {
+            for instr in &body.instrs {
+                if let Instr::Call(callee_idx) = *instr
+                    && (callee_idx as usize) >= total_funcs
+                {
+                    return Err(ScriptError::SandboxViolation(format!(
+                        "WASM module '{resource}': call target index {callee_idx} out of bounds (total functions: {total_funcs})"
+                    )));
+                }
+            }
         }
 
         Ok(module)
@@ -675,6 +701,10 @@ impl<'a> Reader<'a> {
 
     fn is_eof(&self) -> bool {
         self.pos >= self.bytes.len()
+    }
+
+    fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.pos)
     }
 
     fn expect_eof(&self) -> Result<(), ScriptError> {

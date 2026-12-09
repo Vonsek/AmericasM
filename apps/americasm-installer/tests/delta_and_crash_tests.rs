@@ -118,7 +118,11 @@ fn crash_bundle_packager_redacts_secrets_and_public_ips_without_touching_sp_data
     .expect("write veh log");
 
     let report = export_redacted_crash_bundle(&root, &out_dir).expect("export crash bundle");
-    assert_eq!(report.files_collected, 2);
+    assert!(
+        report.files_collected >= 2,
+        "expected at least 2 collected files (plus optional LOCALAPPDATA log), got {}",
+        report.files_collected
+    );
     assert!(report.redactions_applied >= 3);
 
     let content = fs::read_to_string(&report.bundle_path).expect("read bundle");

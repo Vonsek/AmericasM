@@ -68,6 +68,177 @@ impl HubServerEntry {
     }
 }
 
+/// Strips Windows-ignored trailing dots and spaces from a single path segment
+/// (e.g. `"data."` -> `"data"`, `"options.ini "` -> `"options.ini"`).
+fn win_canonical_segment(seg: &str) -> &str {
+    seg.trim_end_matches(['.', ' '])
+}
+
+/// Checks whether a normalized path has any unprotected Singleplayer `data` segment,
+/// `Leonardo\game` segment, protected SP filename, or ancestor containing `game_scarlett_master.exe`.
+fn check_sp_isolation_segments(path: &Path) -> Result<Vec<String>, InstallerError> {
+    let raw = path.to_string_lossy();
+    if raw.trim().is_empty() || raw.contains('\0') {
+        return Err(InstallerError::UnsafePath(
+            "empty or NUL write path rejected by SP isolation guard".to_owned(),
+        ));
+    }
+    let stripped = raw
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| raw.strip_prefix(r"\\?\"))
+        .or_else(|| raw.strip_prefix(r"\\.\"))
+        .or_else(|| raw.strip_prefix("//?/"))
+        .or_else(|| raw.strip_prefix("//./"))
+        .unwrap_or(&raw);
+    let normalized = stripped.replace('/', "\\").to_ascii_lowercase();
+
+    let segments: Vec<String> = normalized
+        .split('\\')
+        .filter(|s| !s.is_empty())
+        .map(|s| win_canonical_segment(s).to_owned())
+        .collect();
+
+    // Hard-block any path targeting `Leonardo\game` (never touch SP game installation!).
+    for window in segments.windows(2) {
+        if window[0] == "leonardo" && window[1] == "game" {
+            return Err(InstallerError::UnsafePath(format!(
+                "refusing write inside protected game directory: {}",
+                path.display()
+            )));
+        }
+    }
+
+    // Hard-block protected SP filenames anywhere (even with trailing dots/spaces).
+    const PROTECTED_FILENAMES: &[&str] = &[
+        "options.ini",
+        "controls.ini",
+        "game_scarlett_master.exe",
+    ];
+    if let Some(last) = segments.last()
+        && PROTECTED_FILENAMES.contains(&last.as_str())
+    {
+        return Err(InstallerError::UnsafePath(format!(
+            "refusing write to protected Singleplayer file '{}': {}",
+            last,
+            path.display()
+        )));
+    }
+    if segments.iter().any(|s| s == "game_scarlett_master.exe") {
+        return Err(InstallerError::UnsafePath(format!(
+            "refusing write targeting game executable: {}",
+            path.display()
+        )));
+    }
+
+    // Narrowed Singleplayer `data` segment check:
+    // Allow an ancestor directory named `Data` (e.g. `D:\Data\Larp Game\data-mp\known_servers.json`)
+    // ONLY when an explicit isolated `data-mp` or `americasm-data` segment appears strictly later
+    // (at least 2 segments after `data`, never `data\data-mp`), and the `data` segment's parent
+    // is not a LARP runtime root on disk.
+    let isolated_pos = segments
+        .iter()
+        .rposition(|s| s == DATA_MP_SUBDIR || s == "americasm-data");
+    for (idx, seg) in segments.iter().enumerate() {
+        if seg == "data" {
+            let isolated_after = isolated_pos.is_some_and(|iso| iso > idx + 1);
+            if !isolated_after {
+                return Err(InstallerError::UnsafePath(format!(
+                    "refusing write inside Singleplayer data\\ directory: {}",
+                    path.display()
+                )));
+            }
+            // Even with a later `data-mp`, reject if this `data`'s parent is a LARP root on disk.
+            if idx > 0 {
+                let mut parent = PathBuf::new();
+                for (p_idx, p_seg) in segments[..idx].iter().enumerate() {
+                    if p_idx == 0 && p_seg.ends_with(':') {
+                        parent.push(format!("{p_seg}\\"));
+                    } else {
+                        parent.push(p_seg);
+                    }
+                }
+                if parent.join("options.ini").is_file()
+                    || parent.join("controls.ini").is_file()
+                    || parent.join("bin").join("larp.exe").is_file()
+                {
+                    return Err(InstallerError::UnsafePath(format!(
+                        "refusing write inside Singleplayer data\\ directory: {}",
+                        path.display()
+                    )));
+                }
+            }
+        }
+    }
+
+    // Reject any write inside a directory containing `game_scarlett_master.exe`.
+    for ancestor in path.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        if ancestor.join("game_scarlett_master.exe").is_file() {
+            return Err(InstallerError::UnsafePath(format!(
+                "refusing write inside read-only game directory: {}",
+                ancestor.display()
+            )));
+        }
+    }
+
+    Ok(segments)
+}
+
+/// Resolves the deepest existing ancestor of `path` via `fs::canonicalize` so NTFS junctions
+/// and symlinks pointing into Singleplayer `data\` or `<game_dir>` cannot bypass lexical checks.
+fn resolve_existing_junction_target(path: &Path) -> Option<PathBuf> {
+    let mut suffix_parts: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = path;
+    loop {
+        if std::fs::symlink_metadata(cur).is_ok() {
+            let canon = std::fs::canonicalize(cur).ok()?;
+            let mut resolved = canon;
+            for part in suffix_parts.into_iter().rev() {
+                resolved.push(part);
+            }
+            return Some(resolved);
+        }
+        let name = cur.file_name()?.to_os_string();
+        suffix_parts.push(name);
+        cur = cur.parent()?;
+        if cur.as_os_str().is_empty() {
+            return None;
+        }
+    }
+}
+
+/// Ironclad Singleplayer Isolation Guard for user-chosen output paths (such as
+/// `--export-crash-bundle <output_dir>`).
+///
+/// Permits external user directories (Desktop, Downloads, scratch) while strictly rejecting:
+/// - Empty paths or parent-directory traversal (`..`)
+/// - Any Singleplayer `data\` (or `data.` / `data `) directory
+/// - `<game_dir>` containing `game_scarlett_master.exe` or `Leonardo\game`
+/// - Protected SP config files (`options.ini`, `controls.ini`)
+/// - Existing NTFS junctions / symlinks resolving into any forbidden location
+pub fn guard_installer_safe_output_path(path: &Path) -> Result<(), InstallerError> {
+    if path.as_os_str().is_empty() {
+        return Err(InstallerError::UnsafePath(
+            "empty write path rejected by SP isolation guard".to_owned(),
+        ));
+    }
+    for comp in path.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(InstallerError::UnsafePath(format!(
+                "path traversal '..' rejected by SP isolation guard: {}",
+                path.display()
+            )));
+        }
+    }
+    let _ = check_sp_isolation_segments(path)?;
+    if let Some(resolved) = resolve_existing_junction_target(path) {
+        let _ = check_sp_isolation_segments(&resolved)?;
+    }
+    Ok(())
+}
+
 /// Ironclad Singleplayer Isolation Write Guard for the installer & Quick-Play Hub.
 ///
 /// Rejects ANY write path that:
@@ -91,41 +262,13 @@ pub fn guard_installer_mp_write_path(path: &Path) -> Result<(), InstallerError> 
         }
     }
 
-    let raw = path.to_string_lossy();
-    let stripped = raw
-        .strip_prefix(r"\\?\UNC\")
-        .or_else(|| raw.strip_prefix(r"\\?\"))
-        .or_else(|| raw.strip_prefix(r"\\.\"))
-        .unwrap_or(&raw);
-    let normalized = stripped.replace('/', "\\").to_ascii_lowercase();
-
-    // Hard-block any path targeting `Leonardo\game` (never touch SP game installation!).
-    if normalized.contains(r"\leonardo\game\")
-        || normalized.ends_with(r"\leonardo\game")
-        || normalized.starts_with(r"leonardo\game\")
-        || normalized == r"leonardo\game"
-    {
-        return Err(InstallerError::UnsafePath(format!(
-            "refusing write inside protected game directory: {}",
-            path.display()
-        )));
-    }
-
-    let segments: Vec<&str> = normalized
-        .split('\\')
-        .filter(|s| !s.is_empty())
-        .collect();
-
-    // Hard-block any path containing a Singleplayer `data` segment.
-    if segments.contains(&"data") {
-        return Err(InstallerError::UnsafePath(format!(
-            "refusing write inside Singleplayer data\\ directory: {}",
-            path.display()
-        )));
+    let segments = check_sp_isolation_segments(path)?;
+    if let Some(resolved) = resolve_existing_junction_target(path) {
+        let _ = check_sp_isolation_segments(&resolved)?;
     }
 
     // Require every guarded MP write to live strictly inside `data-mp`.
-    let data_mp_pos = segments.iter().position(|&seg| seg == DATA_MP_SUBDIR);
+    let data_mp_pos = segments.iter().position(|seg| seg == DATA_MP_SUBDIR);
     match data_mp_pos {
         Some(idx) if idx + 1 < segments.len() => Ok(()),
         _ => Err(InstallerError::UnsafePath(format!(
@@ -429,6 +572,11 @@ mod tests {
             Path::new(r"K:\Larp Game\data\known_servers.json"),
             Path::new(r"\\?\K:\Larp Game\data\known_servers.json"),
             Path::new(r"K:/Larp Game/data/settings.ini"),
+            Path::new(r"D:\Data\Larp Game\data\7952987A\save"),
+            Path::new(r"K:\Larp Game\data.\test"),
+            Path::new(r"K:\Larp Game\options.ini "),
+            Path::new(r"K:\Larp Game\data-mp\options.ini "),
+            Path::new(r"K:\Larp Game\data-mp\controls.ini."),
             Path::new(r"K:\Leonardo\game\known_servers.json"),
             Path::new(r"\\?\K:\Leonardo\game\mods\test.bin"),
             Path::new(r"k:\leonardo\game\data-mp\known_servers.json"),
@@ -449,6 +597,7 @@ mod tests {
             Path::new(r"\\?\K:\Larp Game\data-mp\known_servers.json"),
             Path::new(r"K:\Larp Game\data-mp\config\launcher.ini"),
             Path::new(r"C:\Games\LARP\data-mp\known_servers.json"),
+            Path::new(r"D:\Data\Larp Game\data-mp\known_servers.json"),
         ];
         for p in allowed {
             assert!(

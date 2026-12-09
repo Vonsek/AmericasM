@@ -131,7 +131,9 @@ impl StorageDsn {
         }
 
         let Some((scheme_raw, rest)) = trimmed.split_once("://") else {
-            return Err(StorageDsnError::UnsupportedScheme(trimmed.to_owned()));
+            return Err(StorageDsnError::UnsupportedScheme(
+                "<missing-scheme-redacted>".to_owned(),
+            ));
         };
         let scheme = scheme_raw.to_ascii_lowercase();
 
@@ -926,5 +928,15 @@ mod tests {
         assert!(kv.delete("shop", "item:1").unwrap());
         assert!(!kv.delete("shop", "item:1").unwrap());
         assert_eq!(kv.get("shop", "item:1").unwrap(), None);
+    }
+
+    #[test]
+    fn malformed_dsn_missing_scheme_redacts_password() {
+        let err = StorageDsn::parse("postgres:admin:SUPER_SECRET_PW@db.example/prod").unwrap_err();
+        let msg = format!("{err} | {err:?}");
+        assert!(
+            !msg.contains("SUPER_SECRET_PW"),
+            "malformed DSN error leaked raw password: {msg}"
+        );
     }
 }

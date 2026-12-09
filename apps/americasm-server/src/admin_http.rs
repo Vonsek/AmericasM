@@ -589,6 +589,11 @@ impl AdminHttpServer {
             return build_json_response(403, r#"{"error":"forbidden origin"}"#);
         }
 
+        // Lightweight unauthenticated liveness probe (zero secrets leaked) for Docker / Pterodactyl.
+        if method == "GET" && path == "/health" {
+            return build_json_response(200, r#"{"ok":true}"#);
+        }
+
         // Public static UI assets when serving the built-in localhost Web Admin Panel / /setup wizard.
         // Every `/v1/*` API route STILL requires constant-time BLAKE3 Bearer token verification below!
         if self.serve_web_ui {
@@ -607,12 +612,6 @@ impl AdminHttpServer {
                         200,
                         "application/javascript; charset=utf-8",
                         BUILTIN_PANEL_JS,
-                    );
-                }
-                ("GET", "/health") => {
-                    return build_json_response(
-                        200,
-                        r#"{"status":"ok","service":"americasm-server-panel"}"#,
                     );
                 }
                 _ => {}
@@ -958,6 +957,14 @@ fn is_allowed_admin_host(host_header: Option<&str>, local_addr: SocketAddr) -> b
     } else {
         (raw, None)
     };
+    if !local_addr.ip().is_loopback() {
+        // Explicitly bound to a non-loopback interface (e.g. 0.0.0.0 in Docker/Pterodactyl):
+        // accept any syntactically safe Host header so remote operators and reverse proxies work.
+        return !host.is_empty()
+            && !host
+                .bytes()
+                .any(|b| b <= 0x20 || b == 0x7F || matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#'));
+    }
     match port {
         Some(p) if p == port_str => {}
         Some(_) => return false,
@@ -1918,5 +1925,40 @@ mod tests {
         assert_eq!(post_with_origin(&mut srv, Some(&format!("http://{addr}"))), 200);
         assert_eq!(post_with_origin(&mut srv, Some("http://localhost:40120")), 200);
         assert_eq!(post_with_origin(&mut srv, None), 200);
+    }
+
+    #[test]
+    fn health_endpoint_is_unauthenticated_and_host_check_respects_bind_scope() {
+        // Loopback bind strictly blocks non-loopback Host headers.
+        let loopback: SocketAddr = "127.0.0.1:40120".parse().unwrap();
+        assert!(is_allowed_admin_host(Some("127.0.0.1:40120"), loopback));
+        assert!(is_allowed_admin_host(Some("localhost:40120"), loopback));
+        assert!(!is_allowed_admin_host(Some("203.0.113.10:40120"), loopback));
+        assert!(!is_allowed_admin_host(Some("panel.example.com:40120"), loopback));
+
+        // Explicit non-loopback bind (Docker/Pterodactyl 0.0.0.0) allows remote Host headers.
+        let wildcard: SocketAddr = "0.0.0.0:40120".parse().unwrap();
+        assert!(is_allowed_admin_host(Some("203.0.113.10:40120"), wildcard));
+        assert!(is_allowed_admin_host(Some("panel.example.com:40120"), wildcard));
+        assert!(is_allowed_admin_host(Some("127.0.0.1:40120"), wildcard));
+        assert!(!is_allowed_admin_host(Some("evil/path:40120"), wildcard));
+        assert!(!is_allowed_admin_host(None, wildcard));
+
+        // Live unauthenticated GET /health returns 200 {"ok":true} even on non-WebPanel admin listener.
+        let mut srv = AdminHttpServer::bind("127.0.0.1:0", "health-secret-token").unwrap();
+        let addr = srv.local_addr();
+        let t0 = Instant::now();
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let req = format!("GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+        s.write_all(req.as_bytes()).unwrap();
+        for _ in 0..40 {
+            srv.poll(t0, |_| (500, "should not invoke authed handler".to_owned()));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        assert!(out.starts_with("HTTP/1.1 200 OK"), "got: {out}");
+        assert!(out.contains(r#"{"ok":true}"#), "got: {out}");
     }
 }

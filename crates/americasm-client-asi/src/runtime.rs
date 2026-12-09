@@ -1963,6 +1963,7 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
             } => {
                 rt.pending_despawn_all = false;
                 rt.negotiated_lmp3_caps = Lmp3Capabilities::NONE;
+                crate::diag_log::set_active_protocol_version(americasm_proto::PROTOCOL_VERSION);
                 rt.connected_at = Some(Instant::now());
                 rt.last_connected_server_name = server_info.name.clone();
                 rt.entered_world_notified = false;
@@ -2024,6 +2025,7 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
                 if sender_id == PlayerId::SERVER && name == EVENT_LMP3_ACK {
                     if let Some(neg) = apply_lmp3_ack(Lmp3Capabilities::ALL_KNOWN, &payload) {
                         rt.negotiated_lmp3_caps = neg.active_caps;
+                        crate::diag_log::set_active_protocol_version(neg.negotiated_version);
                         crate::diag_log::log(
                             "lmp3_negotiated",
                             &format!(
@@ -2108,6 +2110,7 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
                 mp_blip_allowlist_clear();
                 rt.active_speakers.clear();
                 rt.negotiated_lmp3_caps = Lmp3Capabilities::NONE;
+                crate::diag_log::set_active_protocol_version(americasm_proto::PROTOCOL_VERSION);
                 rt.prev_control_keys_down = 0;
                 rt.connected_at = None;
                 rt.entered_world_notified = false;

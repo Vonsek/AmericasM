@@ -219,6 +219,9 @@ pub struct ServerHeartbeatState {
     pub last_players: u16,
 }
 
+/// Maximum number of distinct server keys tracked in [`HeartbeatAntiSpoofGuard::seen`].
+pub const MAX_SEEN_SERVERS: usize = 4096;
+
 /// Stateful Masterlist v2 verifier enforcing monotonic timestamps/sequences and anti-spoof
 /// player-count spike protection per server public key.
 #[derive(Clone, Debug)]
@@ -272,6 +275,33 @@ impl HeartbeatAntiSpoofGuard {
                     current: hb.payload.players,
                     max_delta: self.max_player_spike_delta,
                 });
+            }
+        } else {
+            // First-beat spike guard: a brand-new server key cannot jump from 0 straight to
+            // an implausible player count (allows normal restart re-announcement up to 256,
+            // blocks 1024-player first-beat spoofing).
+            let max_first_beat = self.max_player_spike_delta.max(256);
+            if hb.payload.players > max_first_beat {
+                return Err(MasterlistV2Error::PlayerCountSpike {
+                    previous: 0,
+                    current: hb.payload.players,
+                    max_delta: max_first_beat,
+                });
+            }
+            // Enforce bounded memory cap with TTL pruning + oldest eviction.
+            if self.seen.len() >= MAX_SEEN_SERVERS {
+                let window = self.replay_window_s;
+                self.seen
+                    .retain(|_, st| now_s.saturating_sub(st.last_timestamp_s) <= window);
+            }
+            if self.seen.len() >= MAX_SEEN_SERVERS
+                && let Some(oldest_key) = self
+                    .seen
+                    .iter()
+                    .min_by_key(|(_, st)| st.last_timestamp_s)
+                    .map(|(k, _)| *k)
+            {
+                self.seen.remove(&oldest_key);
             }
         }
 
@@ -584,4 +614,68 @@ fn validate_digits(
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::SigningKey;
+
+    #[test]
+    fn masterlist_guard_blocks_first_beat_spike_and_caps_seen_map() {
+        let mut guard = HeartbeatAntiSpoofGuard::default();
+        let now = 1_700_000_000u64;
+
+        // Brand-new key reporting 1024 players on beat #1 is rejected!
+        let sk0 = SigningKey::from_bytes(&[7u8; 32]);
+        let spike_payload = ServerHeartbeatPayload {
+            name: "Test Server".to_owned(),
+            endpoint: "127.0.0.1:30120".to_owned(),
+            players: 1024,
+            max_players: 1024,
+            tags: vec!["rp".to_owned()],
+            region: "us-east".to_owned(),
+            language: "en".to_owned(),
+            timestamp_s: now,
+            seq: 1,
+        };
+        let spike_hb = SignedServerHeartbeat::sign(spike_payload, &sk0).unwrap();
+        let err = guard.verify_and_record(&spike_hb, now).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                MasterlistV2Error::PlayerCountSpike {
+                    previous: 0,
+                    current: 1024,
+                    ..
+                }
+            ),
+            "expected first-beat PlayerCountSpike, got {err:?}"
+        );
+
+        // Seen map never exceeds MAX_SEEN_SERVERS even under unique-key flood.
+        for i in 0..(MAX_SEEN_SERVERS + 32) {
+            let mut seed = [0u8; 32];
+            seed[0..8].copy_from_slice(&(i as u64).to_le_bytes());
+            let sk = SigningKey::from_bytes(&seed);
+            let payload = ServerHeartbeatPayload {
+                name: "Flood Test".to_owned(),
+                endpoint: "127.0.0.1:30120".to_owned(),
+                players: 1,
+                max_players: 64,
+                tags: vec![],
+                region: "us-east".to_owned(),
+                language: "en".to_owned(),
+                timestamp_s: now,
+                seq: 1,
+            };
+            let hb = SignedServerHeartbeat::sign(payload, &sk).unwrap();
+            guard.verify_and_record(&hb, now).unwrap();
+        }
+        assert!(
+            guard.seen.len() <= MAX_SEEN_SERVERS,
+            "seen map exceeded MAX_SEEN_SERVERS: {}",
+            guard.seen.len()
+        );
+    }
 }

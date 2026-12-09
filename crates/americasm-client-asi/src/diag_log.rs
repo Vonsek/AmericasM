@@ -16,10 +16,30 @@ use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use americasm_proto::PROTOCOL_VERSION;
+
+/// Dynamic active protocol version stamped into log lines (`2` by default; updated to `3`
+/// once LMP3 capability negotiation completes, and reset back to `PROTOCOL_VERSION` on disconnect).
+static ACTIVE_PROTOCOL_VERSION: AtomicU8 = AtomicU8::new(PROTOCOL_VERSION);
+
+/// Updates the active protocol version stamped into subsequent diagnostic log lines.
+pub fn set_active_protocol_version(version: u8) {
+    let clamped = if version == 0 {
+        PROTOCOL_VERSION
+    } else {
+        version
+    };
+    ACTIVE_PROTOCOL_VERSION.store(clamped, Ordering::Release);
+}
+
+/// Returns the currently active protocol version stamped into diagnostic log lines.
+pub fn active_protocol_version() -> u8 {
+    ACTIVE_PROTOCOL_VERSION.load(Ordering::Acquire)
+}
 
 /// Diagnostic log filename written into `%LOCALAPPDATA%\AmericasM\` and `<install_dir>\logs\`.
 pub const DIAGNOSTIC_LOG_FILENAME: &str = "americasm.log";
@@ -168,7 +188,8 @@ pub fn format_log_line(category: &str, detail: &str) -> String {
     let ts = format_utc_timestamp(unix_ms);
     let safe_cat = sanitize_log_text(category);
     let safe_detail = sanitize_log_text(detail);
-    format!("[{ts}] [v{CLIENT_VERSION} proto={PROTOCOL_VERSION}] [{safe_cat}] {safe_detail}")
+    let proto = active_protocol_version();
+    format!("[{ts}] [v{CLIENT_VERSION} proto={proto}] [{safe_cat}] {safe_detail}")
 }
 
 /// Appends a single pre-formatted line to `path` if the file is currently under [`MAX_LOG_BYTES`].
@@ -472,8 +493,9 @@ pub fn export_redacted_diagnostics(
 
     let mut raw = String::with_capacity(4096);
     raw.push_str("=== AmericasM Redacted Diagnostics Report ===\n");
+    let active_proto = active_protocol_version();
     raw.push_str(&format!(
-        "Build Version : v{CLIENT_VERSION} (protocol={PROTOCOL_VERSION})\n"
+        "Build Version : v{CLIENT_VERSION} (protocol={active_proto})\n"
     ));
     raw.push_str(&format!("Generated UTC : {ts_iso}\n\n"));
 
@@ -529,4 +551,24 @@ pub fn export_redacted_diagnostics(
     let redacted = redact_diagnostics_text(&raw);
     fs::write(&path, redacted).map_err(|e| format!("failed to write diagnostics file: {e}"))?;
     Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dynamic_protocol_tag_updates_on_lmp3_negotiation_and_resets() {
+        set_active_protocol_version(PROTOCOL_VERSION);
+        let before = format_log_line("handshake", "connecting");
+        assert!(before.contains(&format!("proto={PROTOCOL_VERSION}]")));
+
+        set_active_protocol_version(3);
+        let after = format_log_line("lmp3_negotiated", "mode=LMP3");
+        assert!(after.contains("proto=3]"));
+
+        // Restore default so other tests in the same binary observe baseline state.
+        set_active_protocol_version(PROTOCOL_VERSION);
+        assert_eq!(active_protocol_version(), PROTOCOL_VERSION);
+    }
 }

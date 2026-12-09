@@ -32,6 +32,7 @@ services:
       - "--non-interactive"
     environment:
       RUST_LOG: "${RUST_LOG:-info}"
+      WEBPANEL_PORT: "${WEBPANEL_PORT:-40120}"
       LARP_ADMIN_API_TOKEN: "${LARP_ADMIN_API_TOKEN:-}"
       LARP_RCON_PASSWORD: "${LARP_RCON_PASSWORD:-}"
       AMERICASM_DATABASE_URL: "${AMERICASM_DATABASE_URL:-}"
@@ -40,7 +41,6 @@ services:
       - "${ASSET_PORT:-30122}:${ASSET_PORT:-30122}/tcp"
       - "127.0.0.1:${WEBPANEL_PORT:-40120}:${WEBPANEL_PORT:-40120}/tcp"
     volumes:
-      - ./server.toml:/data/server.toml:ro
       - ./resources:/opt/americasm/resources:ro
       - ./data:/data
     security_opt:

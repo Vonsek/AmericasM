@@ -3503,6 +3503,10 @@ impl Server {
                     };
                     let clamped_hp = health.clamp(1.0, 200.0);
                     self.lag_comp.reset_player_health(target_id, clamped_hp);
+                    self.anticheat_v2.record_authorized_heal(
+                        target_id,
+                        clamped_hp.round().clamp(0.0, u16::MAX as f32) as u16,
+                    );
                     if let Some(delta) = self.state_bags.apply_authoritative_if_changed(
                         BagTarget::Player(target_id),
                         "player:downed",
@@ -3556,6 +3560,10 @@ impl Server {
                         continue;
                     };
                     let clamped = self.lag_comp.set_player_health(target_id, health);
+                    self.anticheat_v2.record_authorized_heal(
+                        target_id,
+                        clamped.round().clamp(0.0, u16::MAX as f32) as u16,
+                    );
                     let ack = DamageAck {
                         shot_seq: 0,
                         shooter_id: PlayerId::SERVER,
@@ -6715,15 +6723,48 @@ impl Server {
         // V3 Anti-Cheat v2 live movement envelope validation (default safe Warn/Log mode).
         if self.config.anticheat.enabled {
             let rtt_ms = self.clients.get(&client_id).map_or(0, |c| c.rtt_ms);
-            let mode = if authoritative_seat.is_some() || state.seat_idx >= 0 {
+            // Strictly server-authoritative mode & ragdoll state (NEVER trust client seat_idx or DEAD flag!).
+            let mode = if authoritative_seat.is_some() {
                 MovementMode::GroundVehicle
             } else {
                 MovementMode::OnFoot
             };
-            let is_ragdoll = (state.flags & player_flags::DEAD) != 0;
+            let is_ragdoll = self.lag_comp.is_dead(client_id);
             if let Err(finding) = self
                 .anticheat_v2
                 .validate_movement(client_id, state.pos, mode, rtt_ms, is_ragdoll, now)
+            {
+                let should_drop = self.record_anticheat_finding(finding, now);
+                if should_drop {
+                    return;
+                }
+            }
+
+            // Live godmode discrepancy check against server-authoritative damage & reported health/alive state.
+            let observed_hp = match self
+                .state_bags
+                .get(BagTarget::Player(client_id), "player:health")
+            {
+                Some(BagValue::Int(h)) => (*h).clamp(0, i64::from(u16::MAX)) as u16,
+                Some(BagValue::Float(h)) if h.is_finite() => {
+                    h.round().clamp(0.0, f64::from(u16::MAX)) as u16
+                }
+                _ => {
+                    if self.lag_comp.is_dead(client_id) && (state.flags & player_flags::DEAD) == 0 {
+                        200
+                    } else if (state.flags & player_flags::DEAD) != 0 {
+                        0
+                    } else {
+                        self.lag_comp
+                            .health(client_id)
+                            .round()
+                            .clamp(0.0, f32::from(u16::MAX)) as u16
+                    }
+                }
+            };
+            if let Err(finding) = self
+                .anticheat_v2
+                .report_observed_health(client_id, observed_hp)
             {
                 let should_drop = self.record_anticheat_finding(finding, now);
                 if should_drop {
@@ -7514,6 +7555,12 @@ impl Server {
                     Err(reject_ack) => reject_ack,
                 };
                 if ack.accepted {
+                    if self.config.anticheat.enabled && ack.damage > 0.0 {
+                        self.anticheat_v2.record_expected_damage(
+                            ack.victim_id,
+                            ack.damage.round().clamp(0.0, f32::from(u16::MAX)) as u16,
+                        );
+                    }
                     self.broadcast_reliable_in_bucket(
                         shooter_bucket,
                         ReliableMsg::DamageAck(ack.clone()),
@@ -8625,6 +8672,10 @@ impl Server {
         };
         let respawn = self.world_state.build_respawn(player_id, ped_model);
         self.lag_comp.reset_player_health(player_id, respawn.health);
+        self.anticheat_v2.record_authorized_heal(
+            player_id,
+            respawn.health.round().clamp(0.0, f32::from(u16::MAX)) as u16,
+        );
         if let Some(client) = self.clients.get_mut(&player_id) {
             client
                 .guard
@@ -9074,16 +9125,18 @@ impl Server {
             let bytes = self
                 .pcap_recorder
                 .encode_ampcap(Some(finding.player_id.raw()));
-            if std::fs::create_dir_all(&self.config.pcap_dir).is_ok() {
-                let full_path = self.config.pcap_dir.join(&clip_name);
-                if std::fs::write(&full_path, &bytes).is_ok() {
-                    Some(full_path.to_string_lossy().into_owned())
-                } else {
-                    Some(clip_name)
-                }
-            } else {
-                Some(clip_name)
-            }
+            let pcap_dir = self.config.pcap_dir.clone();
+            let full_path = pcap_dir.join(&clip_name);
+            let out_path = full_path.to_string_lossy().into_owned();
+            // Dispatch .ampcap clip write asynchronously off the UDP tick thread.
+            let _ = std::thread::Builder::new()
+                .name("am-pcap-clip".to_owned())
+                .spawn(move || {
+                    if std::fs::create_dir_all(&pcap_dir).is_ok() {
+                        let _ = std::fs::write(&full_path, &bytes);
+                    }
+                });
+            Some(out_path)
         } else {
             Some(clip_name)
         };
@@ -9126,7 +9179,7 @@ impl Server {
                         .clients
                         .get(&finding.player_id)
                         .map_or(0.0, |c| c.latest_state.heading);
-                    self.anticheat_v2.grant_teleport_grace(
+                    self.anticheat_v2.record_snapback(
                         finding.player_id,
                         snap_pos,
                         now,

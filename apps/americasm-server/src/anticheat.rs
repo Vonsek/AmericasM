@@ -161,18 +161,28 @@ pub struct AntiCheatFinding {
     pub snapback_pos: Option<[f32; 3]>,
 }
 
+/// Maximum distance (m) from `snap_pos` accepted when a client complies with a snapback.
+pub const SNAPBACK_ACCEPT_RADIUS_M: f32 = 4.0;
+
 /// Per-player Anti-Cheat v2 tracking state.
 #[derive(Clone, Debug)]
 struct PlayerTrack {
     last_pos: Option<[f32; 3]>,
     last_vel_mps: f32,
     last_sample_at: Option<Instant>,
+    /// Leaky-bucket distance burst budget (m) that absorbs single-packet lag spikes
+    /// without allowing sustained per-tick micro-step speed hacks.
+    burst_budget_m: Option<f32>,
     teleport_grace_until: Option<Instant>,
+    /// Pending snapback target and deadline; client must return near `snap_pos` before re-anchoring.
+    snapback_anchor: Option<([f32; 3], Instant)>,
     ragdoll_grace_until: Option<Instant>,
     last_shot_at: Option<Instant>,
     rapid_fire_streak: u32,
     expected_damage_unaccounted: u32,
     last_observed_health: Option<u16>,
+    /// Lowest client-reported health observed since the last server-authorized heal/respawn.
+    min_observed_health_since_heal: Option<u16>,
     entity_spawns: VecDeque<Instant>,
 }
 
@@ -182,12 +192,15 @@ impl Default for PlayerTrack {
             last_pos: None,
             last_vel_mps: 0.0,
             last_sample_at: None,
+            burst_budget_m: None,
             teleport_grace_until: None,
+            snapback_anchor: None,
             ragdoll_grace_until: None,
             last_shot_at: None,
             rapid_fire_streak: 0,
             expected_damage_unaccounted: 0,
             last_observed_health: None,
+            min_observed_health_since_heal: None,
             entity_spawns: VecDeque::new(),
         }
     }
@@ -240,7 +253,27 @@ impl AntiCheatEngine {
         track.last_pos = Some(target_pos);
         track.last_vel_mps = 0.0;
         track.last_sample_at = Some(now);
+        track.burst_budget_m = None;
+        track.snapback_anchor = None;
         track.teleport_grace_until = Some(now + duration);
+    }
+
+    /// Records an Anti-Cheat `Snapback` enforcement at `snap_pos`.
+    /// Unlike `grant_teleport_grace`, this does NOT blindly re-anchor to arbitrary client
+    /// positions; the client must report a position within [`SNAPBACK_ACCEPT_RADIUS_M`] of
+    /// `snap_pos` to clear the snapback state.
+    pub fn record_snapback(
+        &mut self,
+        player_id: PlayerId,
+        snap_pos: [f32; 3],
+        now: Instant,
+        duration: Duration,
+    ) {
+        let track = self.players.entry(player_id).or_default();
+        track.last_pos = Some(snap_pos);
+        track.last_vel_mps = 0.0;
+        track.last_sample_at = Some(now);
+        track.snapback_anchor = Some((snap_pos, now + duration));
     }
 
     /// Grants a ragdoll/knockback grace window so explosion launches or falls never trigger false positives.
@@ -288,6 +321,34 @@ impl AntiCheatEngine {
             return Ok(());
         };
 
+        // Pending snapback enforcement: ONLY re-anchor if client actually snapped within
+        // SNAPBACK_ACCEPT_RADIUS_M of snap_pos (blocks free-teleport-during-grace bypass).
+        if let Some((snap_pos, until)) = track.snapback_anchor {
+            if now < until {
+                let sdx = pos[0] - snap_pos[0];
+                let sdy = pos[1] - snap_pos[1];
+                let sdz = pos[2] - snap_pos[2];
+                let dist_to_snap = (sdx * sdx + sdy * sdy + sdz * sdz).sqrt();
+                if dist_to_snap <= SNAPBACK_ACCEPT_RADIUS_M {
+                    track.snapback_anchor = None;
+                    track.last_pos = Some(pos);
+                    track.last_vel_mps = 0.0;
+                    track.last_sample_at = Some(now);
+                    return Ok(());
+                }
+                return Err(AntiCheatFinding {
+                    player_id,
+                    rule: AntiCheatRule::Teleport,
+                    action: self.policy.action_for(AntiCheatRule::Teleport),
+                    detail: format!(
+                        "ignored snapback anchor (dist_to_snap={dist_to_snap:.1}m > {SNAPBACK_ACCEPT_RADIUS_M:.1}m)"
+                    ),
+                    snapback_pos: Some(snap_pos),
+                });
+            }
+            track.snapback_anchor = None;
+        }
+
         // Inside server-teleport or ragdoll grace window: accept seamlessly and update anchor.
         let in_tp_grace = track.teleport_grace_until.is_some_and(|until| now < until);
         let in_ragdoll_grace = track.ragdoll_grace_until.is_some_and(|until| now < until);
@@ -308,13 +369,20 @@ impl AntiCheatEngine {
         let dist_m = (dx * dx + dy * dy + dz * dz).sqrt();
         let env = mode.envelope();
 
-        // RTT-scaled latency allowance: high-latency jitter can bunch 2-3 packets together.
+        // Leaky-bucket distance burst budget: absorbs genuine RTT jitter / lag spikes while
+        // preventing sustained per-tick micro-step speed bypasses.
         let rtt_sec = (rtt_ms.min(1_000) as f32) / 1000.0;
-        let latency_allowance_m = env.base_jitter_m + env.max_speed_mps * (rtt_sec * 0.5);
-        let max_step_m = env.max_speed_mps * dt_s + latency_allowance_m;
+        let max_burst_m = env.base_jitter_m + env.max_speed_mps * (rtt_sec * 0.5);
+        let mut budget_m = track.burst_budget_m.unwrap_or(max_burst_m).min(max_burst_m);
+        let nominal_step_m = env.max_speed_mps * dt_s;
+        let excess_m = (dist_m - nominal_step_m).max(0.0);
+        if excess_m == 0.0 {
+            budget_m = (budget_m + env.base_jitter_m * 0.5 * dt_s).min(max_burst_m);
+        }
+        let max_step_m = nominal_step_m + budget_m;
 
-        // Blatant single-step teleport check (> 4x allowed step and > 60 m).
-        if dist_m > (max_step_m * 4.0).max(60.0) {
+        // Blatant single-step teleport check (> 4x full envelope and > 60 m).
+        if dist_m > ((nominal_step_m + max_burst_m) * 4.0).max(60.0) {
             return Err(AntiCheatFinding {
                 player_id,
                 rule: AntiCheatRule::Teleport,
@@ -327,7 +395,7 @@ impl AntiCheatEngine {
             });
         }
 
-        // Sustained speed envelope check.
+        // Sustained speed / burst-exhausted envelope check.
         if dist_m > max_step_m {
             let eff_speed = dist_m / dt_s;
             return Err(AntiCheatFinding {
@@ -335,15 +403,15 @@ impl AntiCheatEngine {
                 rule: AntiCheatRule::MovementSpeed,
                 action: self.policy.action_for(AntiCheatRule::MovementSpeed),
                 detail: format!(
-                    "speed {:.1}m/s exceeds envelope {:.1}m/s (dist={:.1}m, dt={:.3}s, mode={mode:?})",
-                    eff_speed, env.max_speed_mps, dist_m, dt_s
+                    "speed {:.1}m/s exceeds envelope {:.1}m/s (dist={:.1}m, dt={:.3}s, budget={:.1}m, mode={mode:?})",
+                    eff_speed, env.max_speed_mps, dist_m, dt_s, budget_m
                 ),
                 snapback_pos: Some(prev_pos),
             });
         }
 
-        // Acceleration envelope check (after subtracting latency jitter).
-        let effective_dist = (dist_m - latency_allowance_m).max(0.0);
+        // Acceleration envelope check (after subtracting max burst jitter allowance).
+        let effective_dist = (dist_m - max_burst_m).max(0.0);
         let speed_mps = effective_dist / dt_s;
         let accel_mps2 = (speed_mps - track.last_vel_mps).abs() / dt_s;
         if effective_dist > 0.0 && accel_mps2 > env.max_accel_mps2 * 2.5 {
@@ -360,6 +428,7 @@ impl AntiCheatEngine {
             });
         }
 
+        track.burst_budget_m = Some((budget_m - excess_m).max(0.0));
         track.last_pos = Some(pos);
         track.last_vel_mps = (dist_m / dt_s).min(env.max_speed_mps);
         track.last_sample_at = Some(now);
@@ -428,18 +497,36 @@ impl AntiCheatEngine {
             .saturating_add(u32::from(damage));
     }
 
+    /// Records a server-authorized heal, revive, or health reset so subsequent legitimate
+    /// damage is measured cleanly from `new_health`.
+    pub fn record_authorized_heal(&mut self, player_id: PlayerId, new_health: u16) {
+        let track = self.players.entry(player_id).or_default();
+        track.min_observed_health_since_heal = Some(new_health);
+        track.last_observed_health = Some(new_health);
+        track.expected_damage_unaccounted = 0;
+    }
+
     /// Reports the client's observed health and checks for godmode damage-vs-health discrepancy.
+    ///
+    /// Tracks `min_observed_health_since_heal` so a cheater oscillating reported HP
+    /// (`200 -> 100 -> 200 -> 100`) without a server-authorized heal cannot drain
+    /// `expected_damage_unaccounted`.
     pub fn report_observed_health(
         &mut self,
         player_id: PlayerId,
         observed_health: u16,
     ) -> Result<(), AntiCheatFinding> {
         let track = self.players.entry(player_id).or_default();
-        if let Some(prev_hp) = track.last_observed_health {
-            let actual_drop = u32::from(prev_hp.saturating_sub(observed_health));
-            track.expected_damage_unaccounted = track
-                .expected_damage_unaccounted
-                .saturating_sub(actual_drop);
+        if let Some(min_hp) = track.min_observed_health_since_heal {
+            if observed_health < min_hp {
+                let real_drop = u32::from(min_hp - observed_health);
+                track.expected_damage_unaccounted = track
+                    .expected_damage_unaccounted
+                    .saturating_sub(real_drop);
+                track.min_observed_health_since_heal = Some(observed_health);
+            }
+        } else {
+            track.min_observed_health_since_heal = Some(observed_health);
         }
         track.last_observed_health = Some(observed_health);
 
@@ -828,5 +915,133 @@ mod tests {
         table.record_disconnect("cta:player3", t0);
         assert_eq!(table.prune_expired(t0 + Duration::from_secs(181)), 1);
         assert_eq!(table.active_count(t0 + Duration::from_secs(181)), 0);
+    }
+
+    #[test]
+    fn leaky_bucket_blocks_180mps_microstep_bypass_with_zero_false_positives_on_lag_spike() {
+        let mut ac = AntiCheatEngine::new(AntiCheatPolicy {
+            movement_speed: AntiCheatAction::Snapback,
+            ..Default::default()
+        });
+        let legit = PlayerId(21);
+        let cheater = PlayerId(22);
+        let t0 = Instant::now();
+
+        // Legitimate player sprints at 10 m/s with a single 200 ms lag spike (3 m jump) -> 0 FP!
+        assert!(
+            ac.validate_movement(legit, [0.0, 0.0, 0.0], MovementMode::OnFoot, 60, false, t0)
+                .is_ok()
+        );
+        let mut x = 0.0f32;
+        for tick in 1..=60u64 {
+            let step = if tick == 20 { 3.0 } else { 0.33 };
+            x += step;
+            let t = t0 + Duration::from_millis(tick * 33);
+            assert!(
+                ac.validate_movement(legit, [x, 0.0, 0.0], MovementMode::OnFoot, 60, false, t)
+                    .is_ok(),
+                "legitimate player with single lag spike must not trigger FP at tick {tick}"
+            );
+        }
+
+        // Cheater micro-stepping 6.0 m per 33 ms tick (180 m/s on foot) -> caught within 3 ticks!
+        assert!(
+            ac.validate_movement(cheater, [0.0, 0.0, 0.0], MovementMode::OnFoot, 0, false, t0)
+                .is_ok()
+        );
+        let mut caught = false;
+        for tick in 1..=5u64 {
+            let t = t0 + Duration::from_millis(tick * 33);
+            if let Err(finding) = ac.validate_movement(
+                cheater,
+                [(tick as f32) * 6.0, 0.0, 0.0],
+                MovementMode::OnFoot,
+                0,
+                false,
+                t,
+            ) {
+                assert_eq!(finding.rule, AntiCheatRule::MovementSpeed);
+                caught = true;
+                break;
+            }
+        }
+        assert!(caught, "180 m/s micro-step bypass must be caught by leaky-bucket budget");
+    }
+
+    #[test]
+    fn snapback_anchor_blocks_free_teleport_during_grace_window() {
+        let mut ac = AntiCheatEngine::new(AntiCheatPolicy {
+            teleport: AntiCheatAction::Snapback,
+            ..Default::default()
+        });
+        let pid = PlayerId(23);
+        let t0 = Instant::now();
+
+        assert!(
+            ac.validate_movement(pid, [10.0, 10.0, 0.0], MovementMode::OnFoot, 20, false, t0)
+                .is_ok()
+        );
+        // Trigger snapback at [10, 10, 0]
+        ac.record_snapback(pid, [10.0, 10.0, 0.0], t0 + Duration::from_millis(33), DEFAULT_TELEPORT_GRACE);
+
+        // During the 1.5s snapback window, sending a distant position [999, 999, 0] MUST be rejected
+        // and MUST NOT re-anchor last_pos!
+        let err = ac
+            .validate_movement(
+                pid,
+                [999.0, 999.0, 0.0],
+                MovementMode::OnFoot,
+                20,
+                false,
+                t0 + Duration::from_millis(200),
+            )
+            .expect_err("distant pos during snapback grace must be rejected");
+        assert_eq!(err.rule, AntiCheatRule::Teleport);
+        assert_eq!(err.snapback_pos, Some([10.0, 10.0, 0.0]));
+
+        // Once the client actually complies and snaps back within SNAPBACK_ACCEPT_RADIUS_M -> Ok!
+        assert!(
+            ac.validate_movement(
+                pid,
+                [10.5, 10.0, 0.0],
+                MovementMode::OnFoot,
+                20,
+                false,
+                t0 + Duration::from_millis(300),
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn godmode_blocks_health_oscillation_drain_while_honoring_authorized_heals() {
+        let mut ac = AntiCheatEngine::new(AntiCheatPolicy {
+            godmode: AntiCheatAction::Ban,
+            godmode_damage_threshold: 150,
+            ..Default::default()
+        });
+        let cheater = PlayerId(24);
+        assert!(ac.report_observed_health(cheater, 200).is_ok());
+
+        // Deal 250 damage while cheater oscillates 200 -> 100 -> 200 -> 100 without server heal.
+        ac.record_expected_damage(cheater, 100);
+        assert!(ac.report_observed_health(cheater, 100).is_ok()); // first drop credits 100
+        assert!(ac.report_observed_health(cheater, 200).is_ok()); // unauthorized rise ignored for min_hp
+        ac.record_expected_damage(cheater, 100);
+        assert!(ac.report_observed_health(cheater, 100).is_ok()); // oscillation does NOT drain!
+        ac.record_expected_damage(cheater, 60);
+        let err = ac
+            .report_observed_health(cheater, 100)
+            .expect_err("oscillating HP cheater must be caught");
+        assert_eq!(err.rule, AntiCheatRule::Godmode);
+
+        // Legitimate player with server-authorized heal -> 0 false positives!
+        let legit = PlayerId(25);
+        assert!(ac.report_observed_health(legit, 200).is_ok());
+        ac.record_expected_damage(legit, 100);
+        assert!(ac.report_observed_health(legit, 100).is_ok());
+        ac.record_authorized_heal(legit, 200);
+        ac.record_expected_damage(legit, 100);
+        assert!(ac.report_observed_health(legit, 100).is_ok());
     }
 }

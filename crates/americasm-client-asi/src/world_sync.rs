@@ -89,8 +89,8 @@ pub const VEH_INTERP_DELAY_MS: u64 = 100;
 /// Maximum bounded dead-reckoning horizon for vehicles when network snapshots stall (`250 ms`).
 pub const VEH_DEAD_RECKON_MAX_MS: u64 = 250;
 
-/// FiveM `netBlender.cpp` orientation correction deadzone (`0.08 rad` ~ 4.58 deg) eliminating
-/// micro-rotation jitter on synced vehicles.
+/// Orientation correction deadzone (`0.08 rad` ~ 4.58 deg) eliminating micro-rotation jitter on
+/// interpolated synced vehicles.
 pub const VEH_ORIENT_DEADZONE_RAD: f32 = 0.08;
 
 /// Fixed ring-buffer capacity for [`VehicleInterpBuffer`] (zero per-tick heap allocations).

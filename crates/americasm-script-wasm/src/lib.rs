@@ -474,4 +474,74 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn wasm_rejects_huge_param_count_oom_payload() {
+        // 16-byte crafted WASM: magic + v1 + Type section(1) with count=1, tag=0x60, p_cnt=0xFFFF_FFFF
+        let payload: [u8; 17] = [
+            0x00, 0x61, 0x73, 0x6D, // \0asm
+            0x01, 0x00, 0x00, 0x00, // version 1
+            0x01, // Type section
+            0x07, // section len = 7
+            0x01, // 1 type
+            0x60, // functype tag
+            0xFF, 0xFF, 0xFF, 0xFF, 0x0F, // p_cnt = 0xFFFF_FFFF (LEB128)
+        ];
+        let err = WasmModule::decode_and_validate(&payload, 16, "oom_bomb").unwrap_err();
+        assert!(
+            matches!(err, ScriptError::SandboxViolation(_)),
+            "expected SandboxViolation on huge p_cnt, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn wasm_rejects_out_of_bounds_call_target() {
+        let mut b = WasmModuleBuilder::new();
+        let t_void = b.add_type(&[], &[]);
+        let mut body = Vec::new();
+        body.push(0x10); // call
+        push_u32_leb(&mut body, 99_999);
+        let f_bad = b.add_func(t_void, body);
+        b.export_func("boom", f_bad);
+        let bytes = b.finish();
+
+        let err = WasmModule::decode_and_validate(&bytes, 16, "bad_call").unwrap_err();
+        assert!(
+            matches!(err, ScriptError::SandboxViolation(_)),
+            "expected SandboxViolation on call 99999, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn wasm_rejects_mutating_immutable_global() {
+        // Build raw WASM module with 1 immutable i32 global (init 7) and a func doing:
+        // i32.const 42; global.set 0; end
+        let mut wasm = Vec::new();
+        wasm.extend_from_slice(&[0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00]);
+        // Type section (1): 1 type () -> ()
+        wasm.extend_from_slice(&[0x01, 0x04, 0x01, 0x60, 0x00, 0x00]);
+        // Function section (3): 1 func of type 0
+        wasm.extend_from_slice(&[0x03, 0x02, 0x01, 0x00]);
+        // Global section (6): 1 global, i32 (0x7F), mutable=0, i32.const 7 (0x41 0x07), end (0x0B)
+        wasm.extend_from_slice(&[0x06, 0x06, 0x01, 0x7F, 0x00, 0x41, 0x07, 0x0B]);
+        // Export section (7): export "mutate" -> func 0
+        wasm.extend_from_slice(&[
+            0x07, 0x0A, 0x01, 0x06, b'm', b'u', b't', b'a', b't', b'e', 0x00, 0x00,
+        ]);
+        // Code section (10): 1 body, len=6: 0 locals, i32.const 42, global.set 0, end
+        wasm.extend_from_slice(&[0x0A, 0x08, 0x01, 0x06, 0x00, 0x41, 0x2A, 0x24, 0x00, 0x0B]);
+
+        let (root, bundle) = make_temp_wasm_resource("wasm_immut_global", &wasm);
+        let host = InMemoryHostApi::new();
+        let mut rt = WasmScriptRuntime::new(ScriptSide::Server, WasmSandboxConfig::default());
+        rt.load_resource(&bundle, &host).unwrap();
+        let err = rt
+            .call_export("wasm_immut_global", "mutate", vec![], &host)
+            .unwrap_err();
+        assert!(
+            matches!(err, ScriptError::SandboxViolation(_)),
+            "expected SandboxViolation when mutating immutable global, got {err:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
 }

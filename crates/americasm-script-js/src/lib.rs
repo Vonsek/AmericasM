@@ -375,4 +375,110 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&root3);
     }
+
+    #[test]
+    fn js_i64_min_mod_neg_one_does_not_panic() {
+        let script = r#"
+            exports.register("rem", () => (-9223372036854775807 - 1) % -1);
+        "#;
+        let (root, bundle) = make_temp_js_resource("js_rem", script);
+        let host = InMemoryHostApi::new();
+        let mut rt = JsScriptRuntime::new(ScriptSide::Server, JsSandboxConfig::default());
+        rt.load_resource(&bundle, &host).unwrap();
+        let out = rt.call_export("js_rem", "rem", vec![], &host).unwrap();
+        assert_eq!(out, ScriptValue::Int(0));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn js_deep_unary_and_assignment_chains_return_err_without_stack_overflow() {
+        let bangs = format!("let x = {}1;", "!".repeat(20_000));
+        assert!(
+            parser::parse_program(&bangs).is_err(),
+            "20,000 unary `!` must return parse Err without stack overflow"
+        );
+        let assigns = format!("{}1;", "a = ".repeat(500));
+        assert!(
+            parser::parse_program(&assigns).is_err(),
+            "500 chained assignments must return parse Err"
+        );
+        let ternaries = format!("{}1", "a ? 1 : ".repeat(500));
+        assert!(
+            parser::parse_program(&ternaries).is_err(),
+            "500 chained ternaries must return parse Err"
+        );
+    }
+
+    #[test]
+    fn js_array_join_oom_bomb_is_blocked_before_allocation() {
+        let script = r#"
+            let s = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+            for (let i = 0; i < 8; i++) {
+                s = s + s;
+            }
+            let arr = [];
+            for (let j = 0; j < 200; j++) {
+                arr.push("x");
+            }
+            let boom = arr.join(s);
+        "#;
+        let (root, bundle) = make_temp_js_resource("js_join_bomb", script);
+        let host = InMemoryHostApi::new();
+        let mut rt = JsScriptRuntime::new(
+            ScriptSide::Server,
+            JsSandboxConfig {
+                step_budget: 50_000,
+                hard_budget_us: 100_000,
+                max_memory_bytes: 512 * 1024,
+            },
+        );
+        let err = rt.load_resource(&bundle, &host).unwrap_err();
+        assert!(
+            matches!(err, ScriptError::SandboxViolation(_)),
+            "expected SandboxViolation on Array.join OOM bomb, got {err:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn js_long_running_vm_reclaims_memory_across_5000_event_calls() {
+        let script = r#"
+            let count = 0;
+            AddEventHandler("tick:ping", (payload) => {
+                let tmp = payload + ":" + payload + ":" + payload + ":" + payload;
+                let j = JSON.stringify({ k: tmp, n: count });
+                count += 1;
+            });
+            exports.register("getCount", () => count);
+        "#;
+        let (root, bundle) = make_temp_js_resource("js_reclaim", script);
+        let host = InMemoryHostApi::new();
+        // Tight 64 KiB cap; 5,000 calls * ~1 KiB/call = ~5 MiB cumulative if not reclaimed!
+        let mut rt = JsScriptRuntime::new(
+            ScriptSide::Server,
+            JsSandboxConfig {
+                step_budget: 50_000,
+                hard_budget_us: 100_000,
+                max_memory_bytes: 64 * 1024,
+            },
+        );
+        rt.load_resource(&bundle, &host).unwrap();
+        let payload = "x".repeat(256);
+        for _ in 0..5_000 {
+            rt.dispatch_event(
+                &ScriptEvent {
+                    name: "tick:ping".to_owned(),
+                    source: None,
+                    args: vec![ScriptValue::Str(payload.clone())],
+                },
+                &host,
+            )
+            .unwrap();
+        }
+        let count = rt
+            .call_export("js_reclaim", "getCount", vec![], &host)
+            .unwrap();
+        assert_eq!(count, ScriptValue::Int(5_000));
+        let _ = fs::remove_dir_all(&root);
+    }
 }

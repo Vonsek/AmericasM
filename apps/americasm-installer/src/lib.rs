@@ -17,7 +17,10 @@ pub mod updater;
 pub mod winhttp;
 pub mod wizard;
 
-pub use crash_bundle::{CrashBundleReport, export_redacted_crash_bundle, redact_sensitive_line};
+pub use crash_bundle::{
+    CrashBundleReport, export_redacted_crash_bundle,
+    export_redacted_crash_bundle_with_localappdata, redact_sensitive_line,
+};
 pub use deeplink::{
     AMERICASM_SERVER_ENV, ConnectTarget, DEFAULT_AMERICASM_PORT, HKCU_PROTOCOL_KEY,
     ProtocolRegistrationSpec, build_hkcu_protocol_spec, parse_americasm_deep_link,
@@ -31,6 +34,7 @@ pub use delta_patch::{
 pub use hub::{
     AMERICASM_SERIES_S_ENV, HubPingResult, HubServerEntry, HubTab, KNOWN_SERVERS_FILENAME,
     LARP_SERIES_S_ENV, apply_ping_result, filter_hub_servers, guard_installer_mp_write_path,
+    guard_installer_safe_output_path,
     known_servers_path_for_target, load_hub_servers, make_known_server_meta, mark_ping_offline,
     probe_server_udp, record_hub_recent_connection, sanitize_direct_connect_addr,
     set_hub_server_favorite,

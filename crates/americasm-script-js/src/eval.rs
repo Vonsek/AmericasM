@@ -237,6 +237,24 @@ impl JsResourceVm {
         self.steps_used = 0;
         self.turn_start = Instant::now();
         self.call_depth = 0;
+        self.recompute_live_memory();
+    }
+
+    fn recompute_live_memory(&mut self) {
+        let mut live: usize = 0;
+        for scope in &self.scopes {
+            for (k, binding) in scope {
+                live = live
+                    .saturating_add(k.len())
+                    .saturating_add(binding.value.approx_bytes());
+            }
+        }
+        self.estimated_memory = live;
+    }
+
+    fn pop_scope(&mut self) {
+        self.scopes.pop();
+        self.recompute_live_memory();
     }
 
     fn tick_step(&mut self) -> Result<(), ScriptError> {
@@ -279,7 +297,9 @@ impl JsResourceVm {
         bridge: &mut Option<&mut dyn ExportBridge>,
     ) -> Result<(), ScriptError> {
         self.reset_turn();
-        let _ = self.exec_block_inner(stmts, host, bridge)?;
+        let res = self.exec_block_inner(stmts, host, bridge);
+        self.recompute_live_memory();
+        let _ = res?;
         Ok(())
     }
 
@@ -291,7 +311,9 @@ impl JsResourceVm {
         bridge: &mut Option<&mut dyn ExportBridge>,
     ) -> Result<JsValue, ScriptError> {
         self.reset_turn();
-        self.invoke_func(func, args, host, bridge)
+        let res = self.invoke_func(func, args, host, bridge);
+        self.recompute_live_memory();
+        res
     }
 
     fn invoke_func(
@@ -323,7 +345,7 @@ impl JsResourceVm {
         }
         self.scopes.push(frame);
         let res = self.exec_block_inner(&func.body, host, bridge);
-        self.scopes.pop();
+        self.pop_scope();
         self.call_depth -= 1;
 
         match res? {
@@ -408,12 +430,12 @@ impl JsResourceVm {
                 if c.is_truthy() {
                     self.scopes.push(BTreeMap::new());
                     let flow = self.exec_block_inner(then_branch, host, bridge);
-                    self.scopes.pop();
+                    self.pop_scope();
                     flow
                 } else if let Some(eb) = else_branch {
                     self.scopes.push(BTreeMap::new());
                     let flow = self.exec_block_inner(eb, host, bridge);
-                    self.scopes.pop();
+                    self.pop_scope();
                     flow
                 } else {
                     Ok(Flow::None)
@@ -427,7 +449,7 @@ impl JsResourceVm {
                     }
                     self.scopes.push(BTreeMap::new());
                     let flow = self.exec_block_inner(body, host, bridge);
-                    self.scopes.pop();
+                    self.pop_scope();
                     match flow? {
                         Flow::None | Flow::Continue => {}
                         Flow::Break => break,
@@ -456,7 +478,7 @@ impl JsResourceVm {
                         }
                         self.scopes.push(BTreeMap::new());
                         let flow = self.exec_block_inner(body, host, bridge);
-                        self.scopes.pop();
+                        self.pop_scope();
                         match flow? {
                             Flow::None | Flow::Continue => {}
                             Flow::Break => break,
@@ -468,7 +490,7 @@ impl JsResourceVm {
                     }
                     Ok(Flow::None)
                 })();
-                self.scopes.pop();
+                self.pop_scope();
                 res
             }
             Stmt::ForOf {
@@ -494,7 +516,7 @@ impl JsResourceVm {
                     );
                     self.scopes.push(frame);
                     let flow = self.exec_block_inner(body, host, bridge);
-                    self.scopes.pop();
+                    self.pop_scope();
                     match flow? {
                         Flow::None | Flow::Continue => {}
                         Flow::Break => break,
@@ -508,7 +530,7 @@ impl JsResourceVm {
             Stmt::Block(stmts) => {
                 self.scopes.push(BTreeMap::new());
                 let flow = self.exec_block_inner(stmts, host, bridge);
-                self.scopes.pop();
+                self.pop_scope();
                 flow
             }
             Stmt::Expr(e) => {
@@ -528,7 +550,18 @@ impl JsResourceVm {
     }
 
     fn set_var(&mut self, name: &str, value: JsValue) -> Result<(), ScriptError> {
-        self.charge_memory(value.approx_bytes())?;
+        let new_bytes = value.approx_bytes();
+        let old_bytes = self
+            .scopes
+            .iter()
+            .rev()
+            .find_map(|s| s.get(name).map(|b| b.value.approx_bytes()))
+            .unwrap_or(0);
+        if new_bytes > old_bytes {
+            self.charge_memory(new_bytes - old_bytes)?;
+        } else {
+            self.estimated_memory = self.estimated_memory.saturating_sub(old_bytes - new_bytes);
+        }
         for scope in self.scopes.iter_mut().rev() {
             if let Some(b) = scope.get_mut(name) {
                 if b.is_const {
@@ -789,14 +822,30 @@ impl JsResourceVm {
         match op {
             BinaryOp::Add => match (l, r) {
                 (JsValue::Int(a), JsValue::Int(b)) => Ok(JsValue::Int(a.saturating_add(b))),
+                (JsValue::Str(a), JsValue::Str(b)) => {
+                    let total = a.len().saturating_add(b.len());
+                    self.charge_memory(total)?;
+                    let mut s = String::with_capacity(total);
+                    s.push_str(&a);
+                    s.push_str(&b);
+                    Ok(JsValue::Str(s))
+                }
                 (JsValue::Str(a), b) => {
-                    let s = format!("{a}{}", b.to_display_string());
-                    self.charge_memory(s.len())?;
+                    let b_str = b.to_display_string();
+                    let total = a.len().saturating_add(b_str.len());
+                    self.charge_memory(total)?;
+                    let mut s = String::with_capacity(total);
+                    s.push_str(&a);
+                    s.push_str(&b_str);
                     Ok(JsValue::Str(s))
                 }
                 (a, JsValue::Str(b)) => {
-                    let s = format!("{}{b}", a.to_display_string());
-                    self.charge_memory(s.len())?;
+                    let a_str = a.to_display_string();
+                    let total = a_str.len().saturating_add(b.len());
+                    self.charge_memory(total)?;
+                    let mut s = String::with_capacity(total);
+                    s.push_str(&a_str);
+                    s.push_str(&b);
                     Ok(JsValue::Str(s))
                 }
                 (a, b) => Ok(JsValue::Float(
@@ -821,7 +870,7 @@ impl JsResourceVm {
                 Ok(JsValue::Float(a / b))
             }
             BinaryOp::Mod => match (l, r) {
-                (JsValue::Int(a), JsValue::Int(b)) if b != 0 => Ok(JsValue::Int(a % b)),
+                (JsValue::Int(a), JsValue::Int(b)) if b != 0 => Ok(JsValue::Int(a.wrapping_rem(b))),
                 (a, b) => Ok(JsValue::Float(
                     a.as_f64().unwrap_or(f64::NAN) % b.as_f64().unwrap_or(f64::NAN),
                 )),
@@ -863,12 +912,26 @@ impl JsResourceVm {
                     }
                     ("JSON", "stringify") => {
                         let v = args.first().unwrap_or(&JsValue::Null);
-                        let s = json_stringify(v, 0).map_err(|m| ScriptError::Runtime {
-                            resource: self.resource.clone(),
-                            message: m,
+                        let remaining = self
+                            .config
+                            .max_memory_bytes
+                            .saturating_sub(self.estimated_memory);
+                        let mut out = String::new();
+                        json_stringify_bounded(v, 0, &mut out, remaining).map_err(|m| {
+                            if m.contains("memory cap") {
+                                ScriptError::SandboxViolation(format!(
+                                    "JS VM '{}' exceeded memory cap during JSON.stringify",
+                                    self.resource
+                                ))
+                            } else {
+                                ScriptError::Runtime {
+                                    resource: self.resource.clone(),
+                                    message: m,
+                                }
+                            }
                         })?;
-                        self.charge_memory(s.len())?;
-                        return Ok(JsValue::Str(s));
+                        self.charge_memory(out.len())?;
+                        return Ok(JsValue::Str(out));
                     }
                     ("JSON", "parse") => {
                         let s = args
@@ -913,11 +976,34 @@ impl JsResourceVm {
                                 .first()
                                 .map(JsValue::to_display_string)
                                 .unwrap_or_else(|| ",".to_owned());
-                            let joined: String = arr
-                                .iter()
-                                .map(JsValue::to_display_string)
-                                .collect::<Vec<_>>()
-                                .join(&sep);
+                            let remaining = self
+                                .config
+                                .max_memory_bytes
+                                .saturating_sub(self.estimated_memory);
+                            let mut total_len: usize = 0;
+                            let mut parts: Vec<String> = Vec::with_capacity(arr.len().min(1024));
+                            for (i, item) in arr.iter().enumerate() {
+                                if i > 0 {
+                                    total_len = total_len.saturating_add(sep.len());
+                                }
+                                let piece = item.to_display_string();
+                                total_len = total_len.saturating_add(piece.len());
+                                if total_len > remaining {
+                                    return Err(ScriptError::SandboxViolation(format!(
+                                        "JS VM '{}' exceeded memory cap during Array.join ({total_len} > {remaining} bytes remaining)",
+                                        self.resource
+                                    )));
+                                }
+                                parts.push(piece);
+                            }
+                            self.charge_memory(total_len)?;
+                            let mut joined = String::with_capacity(total_len);
+                            for (i, piece) in parts.iter().enumerate() {
+                                if i > 0 {
+                                    joined.push_str(&sep);
+                                }
+                                joined.push_str(piece);
+                            }
                             return Ok(JsValue::Str(joined));
                         }
                         (JsValue::Str(s), "toUpperCase") => {
@@ -1220,34 +1306,71 @@ fn js_cmp(a: &JsValue, b: &JsValue) -> Option<i8> {
 }
 
 pub fn json_stringify(val: &JsValue, depth: usize) -> Result<String, String> {
+    let mut out = String::new();
+    json_stringify_bounded(val, depth, &mut out, usize::MAX)?;
+    Ok(out)
+}
+
+fn push_json_bounded(out: &mut String, s: &str, max_bytes: usize) -> Result<(), String> {
+    if out.len().saturating_add(s.len()) > max_bytes {
+        return Err("JSON.stringify exceeded memory cap".to_owned());
+    }
+    out.push_str(s);
+    Ok(())
+}
+
+fn json_stringify_bounded(
+    val: &JsValue,
+    depth: usize,
+    out: &mut String,
+    max_bytes: usize,
+) -> Result<(), String> {
     if depth > MAX_JSON_DEPTH {
         return Err("JSON nesting depth exceeded".to_owned());
     }
     match val {
-        JsValue::Null | JsValue::Func(_) => Ok("null".to_owned()),
-        JsValue::Bool(b) => Ok(b.to_string()),
-        JsValue::Int(n) => Ok(n.to_string()),
+        JsValue::Null | JsValue::Func(_) => push_json_bounded(out, "null", max_bytes),
+        JsValue::Bool(b) => push_json_bounded(out, if *b { "true" } else { "false" }, max_bytes),
+        JsValue::Int(n) => push_json_bounded(out, &n.to_string(), max_bytes),
         JsValue::Float(f) => {
             if f.is_finite() {
-                Ok(f.to_string())
+                push_json_bounded(out, &f.to_string(), max_bytes)
             } else {
-                Ok("null".to_owned())
+                push_json_bounded(out, "null", max_bytes)
             }
         }
-        JsValue::Str(s) => Ok(escape_json_str(s)),
-        JsValue::Array(items) => {
-            let mut parts = Vec::with_capacity(items.len());
-            for it in items {
-                parts.push(json_stringify(it, depth + 1)?);
+        JsValue::Str(s) => {
+            if out.len().saturating_add(s.len()).saturating_add(2) > max_bytes {
+                return Err("JSON.stringify exceeded memory cap".to_owned());
             }
-            Ok(format!("[{}]", parts.join(",")))
+            let escaped = escape_json_str(s);
+            push_json_bounded(out, &escaped, max_bytes)
+        }
+        JsValue::Array(items) => {
+            push_json_bounded(out, "[", max_bytes)?;
+            for (i, it) in items.iter().enumerate() {
+                if i > 0 {
+                    push_json_bounded(out, ",", max_bytes)?;
+                }
+                json_stringify_bounded(it, depth + 1, out, max_bytes)?;
+            }
+            push_json_bounded(out, "]", max_bytes)
         }
         JsValue::Object(map) => {
-            let mut parts = Vec::with_capacity(map.len());
-            for (k, v) in map {
-                parts.push(format!("{}:{}", escape_json_str(k), json_stringify(v, depth + 1)?));
+            push_json_bounded(out, "{", max_bytes)?;
+            for (i, (k, v)) in map.iter().enumerate() {
+                if i > 0 {
+                    push_json_bounded(out, ",", max_bytes)?;
+                }
+                if out.len().saturating_add(k.len()).saturating_add(3) > max_bytes {
+                    return Err("JSON.stringify exceeded memory cap".to_owned());
+                }
+                let escaped_k = escape_json_str(k);
+                push_json_bounded(out, &escaped_k, max_bytes)?;
+                push_json_bounded(out, ":", max_bytes)?;
+                json_stringify_bounded(v, depth + 1, out, max_bytes)?;
             }
-            Ok(format!("{{{}}}", parts.join(",")))
+            push_json_bounded(out, "}", max_bytes)
         }
     }
 }

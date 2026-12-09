@@ -1147,6 +1147,7 @@ impl ServerConfig {
         let mut saw_whitelist = false;
         let mut saw_disable_sp_economy = false;
         let mut saw_enable_economy = false;
+        let mut saw_enabled_resources = false;
 
         let logical_lines = collect_toml_kv_lines(text);
         for (raw_key, raw_val) in logical_lines {
@@ -1465,6 +1466,7 @@ impl ServerConfig {
                 }
                 // Modular Lua 5.4 script toggles
                 "enabled_resources" => {
+                    saw_enabled_resources = true;
                     cfg.enabled_resources = parse_string_list(val);
                 }
                 "disabled_resources" => {
@@ -1603,6 +1605,14 @@ impl ServerConfig {
         }
         if saw_enable_economy && !saw_disable_sp_economy {
             cfg.disable_sp_economy = cfg.enable_economy;
+        }
+        if !saw_enabled_resources && cfg.ensured_resources.is_empty() {
+            for &res in ALL_BUNDLED_RESOURCES {
+                let owned = res.to_owned();
+                if !cfg.disabled_resources.contains(&owned) {
+                    cfg.enabled_resources.push(owned);
+                }
+            }
         }
         if !cfg.enabled_resources.is_empty() {
             for res in &cfg.enabled_resources {
@@ -1864,10 +1874,36 @@ impl ServerConfig {
         if let Some(raw_cdn) = self.asset_cdn_url.as_deref() {
             self.asset_cdn_url = validate_asset_cdn_url(raw_cdn).ok();
         }
+        if self.database_url.is_none()
+            && let Ok(env_db) = std::env::var("AMERICASM_DATABASE_URL")
+            && !env_db.trim().is_empty()
+        {
+            self.database_url = Some(env_db.trim().to_owned());
+        }
         if let Some(raw_db) = self.database_url.as_deref()
             && StorageDsn::parse(raw_db).is_err()
         {
             self.database_url = None;
+        }
+        if self.pcap_dir.is_relative() {
+            let base_dir = self
+                .config_path
+                .as_deref()
+                .and_then(|p| p.parent())
+                .filter(|p| !p.as_os_str().is_empty())
+                .or_else(|| {
+                    self.db_path
+                        .as_deref()
+                        .and_then(|p| p.parent())
+                        .filter(|p| !p.as_os_str().is_empty())
+                });
+            if let Some(dir) = base_dir {
+                self.pcap_dir = dir.join(&self.pcap_dir);
+            } else if self.config_path.is_none() && self.db_path.is_none() {
+                self.pcap_dir = std::env::temp_dir()
+                    .join("americasm-server")
+                    .join(&self.pcap_dir);
+            }
         }
     }
 
@@ -2371,5 +2407,33 @@ disabled_resources = ["americasm-economy"]
         assert_eq!(reloaded.resources_dir, PathBuf::from("custom_resources"));
         assert_eq!(reloaded.weather, "RAIN");
         assert!((reloaded.traffic_density - 0.45).abs() < 1e-4);
+    }
+
+    #[test]
+    fn minimal_toml_defaults_to_bundled_resources_and_resolves_pcap_dir() {
+        let minimal = ServerConfig::parse_toml("name = \"Minimal Server\"\n");
+        assert_eq!(minimal.enabled_resources.len(), ALL_BUNDLED_RESOURCES.len());
+        assert_eq!(minimal.ensured_resources.len(), ALL_BUNDLED_RESOURCES.len());
+
+        // Explicit empty list still loads zero resources.
+        let explicit_empty = ServerConfig::parse_toml("enabled_resources = []\n");
+        assert!(explicit_empty.enabled_resources.is_empty());
+        assert!(explicit_empty.ensured_resources.is_empty());
+
+        // Relative pcap_dir resolves relative to config_path parent (data dir) or temp dir in bare tests.
+        let mut cfg = ServerConfig {
+            config_path: Some(PathBuf::from("/data/server.toml")),
+            ..Default::default()
+        };
+        cfg.sanitize();
+        assert_eq!(cfg.pcap_dir, PathBuf::from("/data/netdumps"));
+
+        let mut bare = ServerConfig::default();
+        bare.sanitize();
+        assert!(
+            bare.pcap_dir.is_absolute(),
+            "bare test config pcap_dir must not pollute repo CWD: {:?}",
+            bare.pcap_dir
+        );
     }
 }

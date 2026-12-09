@@ -550,10 +550,20 @@ end)
         "unsigned resource must be rejected when require_signed_resources=true: {start_out}"
     );
 
-    // 2. Sign resource.toml with Ed25519 .sig.json -> now starts cleanly!
-    let sig = sign_asi_file(&manifest_path, "1.0.0", &signer).expect("sign resource.toml");
-    sig.save_json(&AsiReleaseSignature::default_sidecar_path(&manifest_path))
-        .expect("write .sig.json");
+    // 2. Manifest-only signature (without covering scripts) MUST be rejected;
+    //    full bundle tree Ed25519 .sig.json starts cleanly!
+    let manifest_only = sign_asi_file(&manifest_path, "1.0.0", &signer).expect("sign resource.toml");
+    manifest_only
+        .save_json(&AsiReleaseSignature::default_sidecar_path(&manifest_path))
+        .expect("write manifest-only .sig.json");
+    let (start_manifest_only, _) = server.execute_command(ServerCommand::Start("id_probe".to_owned()));
+    assert!(
+        start_manifest_only.contains("Failed"),
+        "manifest-only signature must be rejected: {start_manifest_only}"
+    );
+
+    americasm_server::resource_mgr::sign_resource_bundle(&res_dir, "1.0.0", &signer)
+        .expect("sign full resource bundle tree");
     let (start_ok, _) = server.execute_command(ServerCommand::Start("id_probe".to_owned()));
     assert!(
         start_ok.contains("Started"),

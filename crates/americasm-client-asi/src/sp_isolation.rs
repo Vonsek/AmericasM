@@ -99,42 +99,95 @@ pub fn normalize_lexical_path(path: &Path) -> Result<PathBuf, String> {
     Ok(out)
 }
 
-/// Validates that `path` is strictly isolated from Singleplayer files/directories and
-/// returns the normalized [`PathBuf`] on success.
-///
-/// Hard-rejects:
-/// 1. Any path containing a `data` path segment (case-insensitive), e.g. `K:\Larp Game\data\...`
-///    or `data-mp\..\data\keybinds.json`, while permitting `data-mp`, `americasm-data`, etc.
-/// 2. Any path targeting a directory (or any subdirectory of a directory) that contains
-///    `game_scarlett_master.exe`, or targeting `game_scarlett_master.exe` itself.
-/// 3. Any path targeting `options.ini` or `controls.ini` (case-insensitive).
-pub fn guard_mp_write_path(path: &Path) -> Result<PathBuf, String> {
-    let normalized = normalize_lexical_path(path)?;
+/// Strips Windows-ignored trailing dots and spaces from a single path segment
+/// (e.g. `"data."` -> `"data"`, `"options.ini "` -> `"options.ini"`).
+fn win_canonical_segment(seg: &str) -> &str {
+    seg.trim_end_matches(['.', ' '])
+}
 
-    // 1. Inspect every path segment (case-insensitive Windows matching).
+/// Resolves the deepest existing ancestor of `normalized` via `fs::canonicalize` so NTFS
+/// junctions and symlinks pointing into Singleplayer `data\` or `<game_dir>` cannot bypass
+/// lexical path validation.
+fn resolve_existing_junction_target(normalized: &Path) -> Option<PathBuf> {
+    let mut suffix_parts: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = normalized;
+    loop {
+        if std::fs::symlink_metadata(cur).is_ok() {
+            let canon = std::fs::canonicalize(cur).ok()?;
+            let mut resolved = canon;
+            for part in suffix_parts.into_iter().rev() {
+                resolved.push(part);
+            }
+            return normalize_lexical_path(&resolved).ok();
+        }
+        let name = cur.file_name()?.to_os_string();
+        suffix_parts.push(name);
+        cur = cur.parent()?;
+        if cur.as_os_str().is_empty() {
+            return None;
+        }
+    }
+}
+
+fn validate_normalized_mp_path(normalized: &Path) -> Result<(), String> {
+    // Collect normal path segments along with the prefix path before each segment.
+    let mut normal_segments: Vec<(PathBuf, String)> = Vec::new();
+    let mut prefix_so_far = PathBuf::new();
     for comp in normalized.components() {
-        if let Component::Normal(seg) = comp {
-            let seg_str = seg.to_string_lossy();
-            if seg_str.eq_ignore_ascii_case("data") {
+        match comp {
+            Component::Normal(seg) => {
+                let seg_str = seg.to_string_lossy();
+                let canon = win_canonical_segment(&seg_str).to_owned();
+                if canon.eq_ignore_ascii_case(PROTECTED_GAME_EXE) {
+                    return Err(format!(
+                        "SP isolation violation: refused write targeting '{}' ('{}')",
+                        PROTECTED_GAME_EXE,
+                        normalized.display()
+                    ));
+                }
+                normal_segments.push((prefix_so_far.clone(), canon));
+                prefix_so_far.push(seg);
+            }
+            other => {
+                prefix_so_far.push(other.as_os_str());
+            }
+        }
+    }
+
+    // 1. Narrowed Singleplayer `data` segment check:
+    //    Permit an ancestor directory named `Data` (e.g. `D:\Data\Larp Game\data-mp\known_servers.json`)
+    //    ONLY when an explicit isolated `data-mp` or `americasm-data` segment appears strictly
+    //    later (at least 2 segments after `data`, never `data\data-mp`) AND the `data` segment's
+    //    parent directory on disk is not a LARP runtime root.
+    let isolated_pos = normal_segments.iter().rposition(|(_, seg)| {
+        seg.eq_ignore_ascii_case("data-mp") || seg.eq_ignore_ascii_case("americasm-data")
+    });
+    for (idx, (parent_dir, seg)) in normal_segments.iter().enumerate() {
+        if seg.eq_ignore_ascii_case("data") {
+            let isolated_after = isolated_pos.is_some_and(|iso| iso > idx + 1);
+            if !isolated_after {
                 return Err(format!(
                     "SP isolation violation: refused write into Singleplayer 'data' directory ('{}')",
                     normalized.display()
                 ));
             }
-            if seg_str.eq_ignore_ascii_case(PROTECTED_GAME_EXE) {
+            if !parent_dir.as_os_str().is_empty()
+                && (parent_dir.join("options.ini").is_file()
+                    || parent_dir.join("controls.ini").is_file()
+                    || parent_dir.join("bin").join("larp.exe").is_file())
+            {
                 return Err(format!(
-                    "SP isolation violation: refused write targeting '{}' ('{}')",
-                    PROTECTED_GAME_EXE,
+                    "SP isolation violation: refused write into Singleplayer 'data' directory ('{}')",
                     normalized.display()
                 ));
             }
         }
     }
 
-    // 2. Reject protected SP config filenames anywhere.
-    if let Some(fname) = normalized.file_name().and_then(|n| n.to_str()) {
+    // 2. Reject protected SP config filenames anywhere (including trailing dots/spaces).
+    if let Some((_, last_seg)) = normal_segments.last() {
         for &protected in PROTECTED_SP_FILENAMES {
-            if fname.eq_ignore_ascii_case(protected) {
+            if last_seg.eq_ignore_ascii_case(protected) {
                 return Err(format!(
                     "SP isolation violation: refused write to protected Singleplayer file '{}' ('{}')",
                     protected,
@@ -158,6 +211,31 @@ pub fn guard_mp_write_path(path: &Path) -> Result<PathBuf, String> {
                 PROTECTED_GAME_EXE
             ));
         }
+    }
+
+    Ok(())
+}
+
+/// Validates that `path` is strictly isolated from Singleplayer files/directories and
+/// returns the normalized [`PathBuf`] on success.
+///
+/// Hard-rejects:
+/// 1. Any path targeting a Singleplayer `data` (or `data.` / `data `) directory segment, e.g.
+///    `K:\Larp Game\data\...`, `D:\Data\Larp Game\data\7952987A\save`, or `data-mp\..\data\...`,
+///    while permitting isolated `data-mp` paths even under a drive-level `D:\Data\...` parent.
+/// 2. Any path targeting a directory (or any subdirectory of a directory) that contains
+///    `game_scarlett_master.exe`, or targeting `game_scarlett_master.exe` itself.
+/// 3. Any path targeting `options.ini` or `controls.ini` (case-insensitive, including Windows
+///    trailing dots/spaces).
+/// 4. Existing NTFS junctions or symlinks whose canonical target violates any rule above.
+pub fn guard_mp_write_path(path: &Path) -> Result<PathBuf, String> {
+    let normalized = normalize_lexical_path(path)?;
+    validate_normalized_mp_path(&normalized)?;
+
+    if let Some(resolved) = resolve_existing_junction_target(&normalized)
+        && resolved != normalized
+    {
+        validate_normalized_mp_path(&resolved)?;
     }
 
     Ok(normalized)
@@ -190,6 +268,11 @@ mod tests {
             r"data\americasm_asi.log",
             r"data/keybinds.json",
             r"K:\Larp Game\data",
+            r"D:\Data\Larp Game\data\7952987A\save",
+            r"K:\Larp Game\data.\test",
+            r"K:\Larp Game\data \test",
+            r"K:\Larp Game\data..\test",
+            r"K:\Larp Game\data\data-mp\sneaky.json",
         ];
         for raw in forbidden {
             let res = guard_mp_write_path(Path::new(raw));
@@ -208,6 +291,9 @@ mod tests {
             r"K:\Larp Game\data-mp\controls.ini",
             r"K:\Larp Game\americasm-data\Controls.Ini",
             r"C:\Temp\options.ini",
+            r"K:\Larp Game\options.ini ",
+            r"K:\Larp Game\data-mp\options.ini.",
+            r"K:\Larp Game\data-mp\controls.ini ",
         ];
         for raw in forbidden {
             let res = guard_mp_write_path(Path::new(raw));
@@ -251,6 +337,8 @@ mod tests {
             r"K:\Larp Game\data-mp\americasm-diag-20261209-000000.txt",
             r"C:\Users\Lucas\AppData\Local\AmericasM\americasm.log",
             r"K:\Larp Game\americasm-data\multiplayer.ini",
+            r"D:\Data\Larp Game\data-mp\known_servers.json",
+            r"D:\Data\Games\Larp Game\data-mp\keybinds.json",
         ];
         for raw in allowed {
             let res = guard_mp_write_path(Path::new(raw));

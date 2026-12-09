@@ -43,9 +43,7 @@ USER 10001:10001
 EXPOSE 30120/udp 30122/tcp 40120/tcp
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-    CMD curl -fsS --max-time 3 http://127.0.0.1:30123/v1/status >/dev/null 2>&1 \
-        || bash -c 'exec 3<>/dev/tcp/127.0.0.1/30122' >/dev/null 2>&1 \
-        || exit 1
+    CMD sh -c 'curl -fsS --max-time 3 "http://127.0.0.1:${WEBPANEL_PORT:-40120}/health" >/dev/null 2>&1' || exit 1
 
 ENTRYPOINT ["/usr/local/bin/americasm-server"]
 CMD [ \

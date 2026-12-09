@@ -729,7 +729,9 @@ mod d3d12_backend {
     struct GpuCompositor {
         device_raw: usize,
         device: ID3D12Device,
-        cmd_alloc: ID3D12CommandAllocator,
+        cmd_allocs: Vec<ID3D12CommandAllocator>,
+        frame_fence_values: Vec<u64>,
+        last_upload_fence_value: u64,
         cmd_list: ID3D12GraphicsCommandList,
         fence: ID3D12Fence,
         fence_value: u64,
@@ -755,6 +757,12 @@ mod d3d12_backend {
 
     impl Drop for GpuCompositor {
         fn drop(&mut self) {
+            if self.fence_value != 0 {
+                // SAFETY: wait for any in-flight GPU work before unmapping/releasing resources.
+                unsafe {
+                    wait_for_fence_value(&self.fence, self.fence_event, self.fence_value);
+                }
+            }
             if let Some(ref up) = self.upload_buf
                 && !self.upload_mapped.is_null()
             {
@@ -833,7 +841,15 @@ mod d3d12_backend {
         if let Ok(mut slot) = renderer_lock().lock()
             && let Some(ref mut comp) = slot.compositor
         {
+            if comp.fence_value != 0 {
+                // SAFETY: drain in-flight overlay command lists before releasing swapchain backbuffers.
+                unsafe {
+                    wait_for_fence_value(&comp.fence, comp.fence_event, comp.fence_value);
+                }
+            }
             comp.backbuffers.clear();
+            comp.frame_fence_values.fill(0);
+            comp.last_upload_fence_value = 0;
         }
     }
 
@@ -950,6 +966,15 @@ mod d3d12_backend {
                 let dirty = ui.render_if_dirty(canvas, &hud, need_initial_upload);
                 let mut uploaded = false;
                 if dirty {
+                    // Ensure any prior CopyTextureRegion reading from `upload_buf` has completed
+                    // before overwriting the mapped upload buffer.
+                    if comp.last_upload_fence_value != 0 {
+                        wait_for_fence_value(
+                            &comp.fence,
+                            comp.fence_event,
+                            comp.last_upload_fence_value,
+                        );
+                    }
                     let w = canvas.width as usize;
                     let h = canvas.height as usize;
                     let src_stride = w * 4;
@@ -972,9 +997,20 @@ mod d3d12_backend {
             );
 
             let bb_idx = sc3.GetCurrentBackBufferIndex() as usize;
-            let Some(bb) = comp.backbuffers.get(bb_idx) else {
+            if bb_idx >= comp.backbuffers.len()
+                || bb_idx >= comp.cmd_allocs.len()
+                || bb_idx >= comp.frame_fence_values.len()
+            {
                 return;
-            };
+            }
+            // Wait ONLY if this specific backbuffer's command allocator is still in flight on the GPU.
+            let pending_fence = comp.frame_fence_values[bb_idx];
+            if pending_fence != 0 {
+                wait_for_fence_value(&comp.fence, comp.fence_event, pending_fence);
+            }
+
+            let bb = &comp.backbuffers[bb_idx];
+            let cmd_alloc = &comp.cmd_allocs[bb_idx];
             let Some(ref tex) = comp.overlay_tex else {
                 return;
             };
@@ -982,14 +1018,10 @@ mod d3d12_backend {
                 return;
             };
 
-            if comp.cmd_alloc.Reset().is_err() {
+            if cmd_alloc.Reset().is_err() {
                 return;
             }
-            if comp
-                .cmd_list
-                .Reset(&comp.cmd_alloc, Some(&comp.pso))
-                .is_err()
-            {
+            if comp.cmd_list.Reset(cmd_alloc, Some(&comp.pso)).is_err() {
                 return;
             }
 
@@ -1000,7 +1032,7 @@ mod d3d12_backend {
                     D3D12_RESOURCE_STATE_COMMON
                 };
                 let b_tex_copy = transition_barrier(tex, tex_before, D3D12_RESOURCE_STATE_COPY_DEST);
-                comp.cmd_list.ResourceBarrier(&[b_tex_copy]);
+                record_transition_barriers(&comp.cmd_list, [b_tex_copy]);
 
                 let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
                     pResource: std::mem::ManuallyDrop::new(Some(tex.clone())),
@@ -1041,7 +1073,7 @@ mod d3d12_backend {
                     D3D12_RESOURCE_STATE_PRESENT,
                     D3D12_RESOURCE_STATE_RENDER_TARGET,
                 );
-                comp.cmd_list.ResourceBarrier(&[b_tex_srv, b_bb_rtv]);
+                record_transition_barriers(&comp.cmd_list, [b_tex_srv, b_bb_rtv]);
                 comp.tex_in_srv_state = true;
             } else {
                 // Idle frame fast-path: `overlay_tex` is already in PIXEL_SHADER_RESOURCE with
@@ -1051,7 +1083,7 @@ mod d3d12_backend {
                     D3D12_RESOURCE_STATE_PRESENT,
                     D3D12_RESOURCE_STATE_RENDER_TARGET,
                 );
-                comp.cmd_list.ResourceBarrier(&[b_bb_rtv]);
+                record_transition_barriers(&comp.cmd_list, [b_bb_rtv]);
             }
 
             let rtv_start = comp.rtv_heap.GetCPUDescriptorHandleForHeapStart();
@@ -1092,7 +1124,7 @@ mod d3d12_backend {
                 D3D12_RESOURCE_STATE_RENDER_TARGET,
                 D3D12_RESOURCE_STATE_PRESENT,
             );
-            comp.cmd_list.ResourceBarrier(&[b_bb_pres]);
+            record_transition_barriers(&comp.cmd_list, [b_bb_pres]);
             if comp.cmd_list.Close().is_err() {
                 return;
             }
@@ -1100,16 +1132,49 @@ mod d3d12_backend {
             let list_base: ID3D12CommandList = comp.cmd_list.clone().into();
             queue.ExecuteCommandLists(&[Some(list_base)]);
 
+            // Signal per-backbuffer fence asynchronously (zero synchronous pipeline drain!).
             comp.fence_value = comp.fence_value.wrapping_add(1);
-            if queue.Signal(&comp.fence, comp.fence_value).is_ok()
-                && comp.fence.GetCompletedValue() < comp.fence_value
-                && comp
-                    .fence
-                    .SetEventOnCompletion(comp.fence_value, comp.fence_event)
-                    .is_ok()
-            {
-                let _ = WaitForSingleObject(comp.fence_event, INFINITE);
+            if comp.fence_value == 0 {
+                comp.fence_value = 1;
             }
+            if queue.Signal(&comp.fence, comp.fence_value).is_ok() {
+                comp.frame_fence_values[bb_idx] = comp.fence_value;
+                if do_gpu_upload {
+                    comp.last_upload_fence_value = comp.fence_value;
+                }
+            }
+        }
+    }
+
+    unsafe fn wait_for_fence_value(fence: &ID3D12Fence, fence_event: HANDLE, target_value: u64) {
+        if target_value == 0 {
+            return;
+        }
+        // SAFETY: `fence` and `fence_event` are valid D3D12/Win32 handles owned by `GpuCompositor`.
+        unsafe {
+            if fence.GetCompletedValue() < target_value
+                && fence.SetEventOnCompletion(target_value, fence_event).is_ok()
+            {
+                let _ = WaitForSingleObject(fence_event, INFINITE);
+            }
+        }
+    }
+
+    unsafe fn release_transition_barrier(barrier: D3D12_RESOURCE_BARRIER) {
+        debug_assert_eq!(barrier.Type, D3D12_RESOURCE_BARRIER_TYPE_TRANSITION);
+        // SAFETY: `barrier` was created by `transition_barrier` with the `Transition` union variant.
+        let trans = std::mem::ManuallyDrop::into_inner(unsafe { barrier.Anonymous.Transition });
+        let _ = std::mem::ManuallyDrop::into_inner(trans.pResource);
+    }
+
+    unsafe fn record_transition_barriers<const N: usize>(
+        cmd_list: &ID3D12GraphicsCommandList,
+        barriers: [D3D12_RESOURCE_BARRIER; N],
+    ) {
+        // SAFETY: `cmd_list` is open and every barrier was created by `transition_barrier`.
+        unsafe { cmd_list.ResourceBarrier(&barriers) };
+        for barrier in barriers {
+            unsafe { release_transition_barrier(barrier) };
         }
     }
 
@@ -1161,14 +1226,19 @@ mod d3d12_backend {
         rtv_format: DXGI_FORMAT,
         buffer_count: u32,
     ) -> Option<GpuCompositor> {
-        let cmd_alloc: ID3D12CommandAllocator = unsafe {
-            device
-                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
-                .ok()?
-        };
+        let alloc_count = buffer_count.max(2) as usize;
+        let mut cmd_allocs = Vec::with_capacity(alloc_count);
+        for _ in 0..alloc_count {
+            let alloc: ID3D12CommandAllocator = unsafe {
+                device
+                    .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                    .ok()?
+            };
+            cmd_allocs.push(alloc);
+        }
         let cmd_list: ID3D12GraphicsCommandList = unsafe {
             device
-                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &cmd_alloc, None)
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &cmd_allocs[0], None)
                 .ok()?
         };
         unsafe {
@@ -1318,7 +1388,9 @@ mod d3d12_backend {
         Some(GpuCompositor {
             device_raw,
             device: device.clone(),
-            cmd_alloc,
+            cmd_allocs,
+            frame_fence_values: vec![0; alloc_count],
+            last_upload_fence_value: 0,
             cmd_list,
             fence,
             fence_value: 0,
@@ -1346,6 +1418,16 @@ mod d3d12_backend {
         buffer_count: u32,
     ) -> bool {
         comp.backbuffers.clear();
+        let needed = buffer_count as usize;
+        while comp.cmd_allocs.len() < needed {
+            let Ok(alloc): Result<ID3D12CommandAllocator, _> =
+                (unsafe { comp.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) })
+            else {
+                return false;
+            };
+            comp.cmd_allocs.push(alloc);
+            comp.frame_fence_values.push(0);
+        }
         let start = unsafe { comp.rtv_heap.GetCPUDescriptorHandleForHeapStart() };
         for i in 0..buffer_count {
             let Ok(bb): Result<ID3D12Resource, _> = (unsafe { sc3.GetBuffer(i) }) else {
@@ -1362,6 +1444,13 @@ mod d3d12_backend {
     }
 
     unsafe fn rebuild_overlay_texture(comp: &mut GpuCompositor, width: u32, height: u32) -> bool {
+        if comp.fence_value != 0 {
+            // SAFETY: ensure GPU is no longer reading the previous overlay texture or upload buffer.
+            unsafe {
+                wait_for_fence_value(&comp.fence, comp.fence_event, comp.fence_value);
+            }
+            comp.last_upload_fence_value = 0;
+        }
         if let Some(ref up) = comp.upload_buf
             && !comp.upload_mapped.is_null()
         {
@@ -1485,6 +1574,82 @@ mod d3d12_backend {
         comp.upload_row_pitch = row_pitch;
         true
     }
+
+    #[cfg(test)]
+    pub fn assert_transition_barrier_zero_com_leak() {
+        // SAFETY: creates a temporary D3D12 device and 256-byte upload buffer solely to verify
+        // that `transition_barrier` + `release_transition_barrier` preserves exact COM refcount.
+        unsafe {
+            let mut device: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut device).is_err() {
+                return;
+            }
+            let Some(device) = device else {
+                return;
+            };
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_UPLOAD,
+                ..Default::default()
+            };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 256,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: D3D12_RESOURCE_FLAG_NONE,
+                ..Default::default()
+            };
+            let mut res: Option<ID3D12Resource> = None;
+            if device
+                .CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                    None,
+                    &mut res,
+                )
+                .is_err()
+            {
+                return;
+            }
+            let Some(res) = res else {
+                return;
+            };
+
+            let measure_refcount = |r: &ID3D12Resource| -> u32 {
+                let raw = r.as_raw();
+                let vtbl = *(raw as *const *const usize);
+                let add_ref: unsafe extern "system" fn(*mut c_void) -> u32 =
+                    std::mem::transmute(*vtbl.add(1));
+                let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+                    std::mem::transmute(*vtbl.add(2));
+                let _ = add_ref(raw);
+                release(raw)
+            };
+
+            let rc_before = measure_refcount(&res);
+            for _ in 0..64 {
+                let b = transition_barrier(
+                    &res,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                );
+                release_transition_barrier(b);
+            }
+            let rc_after = measure_refcount(&res);
+            assert_eq!(
+                rc_after, rc_before,
+                "transition_barrier leaked COM refcounts: before={rc_before}, after={rc_after}"
+            );
+        }
+    }
 }
 
 fn on_present_detour(regs: &mut HookRegs, _user: usize) {
@@ -1597,4 +1762,14 @@ pub fn uninstall_overlay_hooks() {
     }
     #[cfg(all(windows, target_arch = "x86_64"))]
     d3d12_backend::shutdown_gpu_resources();
+}
+
+#[cfg(all(test, windows, target_arch = "x86_64"))]
+mod d3d12_regression_tests {
+    use super::d3d12_backend;
+
+    #[test]
+    fn transition_barrier_release_does_not_leak_com_refcount() {
+        d3d12_backend::assert_transition_barrier_zero_com_leak();
+    }
 }
