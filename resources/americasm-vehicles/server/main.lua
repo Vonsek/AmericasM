@@ -220,6 +220,10 @@ RegisterCommand("veh", function(src, args)
     if pid == nil then
         return
     end
+    if not lib.throttle("vehicles:spawn", pid, 3, 0.2) then
+        TriggerClientEvent("cta:ui:chatMessage", pid, "Vehicles", "[DENIED] Slow down.")
+        return
+    end
     local model = args and args[1] or "sultan"
     local veh, err = spawnVehicleForPlayer(pid, model)
     if veh then
@@ -264,6 +268,10 @@ RegisterCommand("vlock", function(src, _args)
     if pid == nil then
         return
     end
+    if not lib.throttle("vehicles:lock", pid, 4, 1) then
+        TriggerClientEvent("cta:ui:chatMessage", pid, "Vehicles", "[DENIED] Slow down.")
+        return
+    end
     local locked, err = toggleVehicleLock(pid)
     if err then
         TriggerClientEvent("cta:ui:chatMessage", pid, "Vehicles", "[ERROR] " .. tostring(err))
@@ -294,20 +302,24 @@ RegisterCommand("seat", function(src, args)
         TriggerClientEvent("cta:ui:chatMessage", pid, "Vehicles", "No target vehicle.")
         return
     end
+    if not lib.throttle("vehicles:seat", pid, 4, 2) then
+        TriggerClientEvent("cta:ui:chatMessage", pid, "Vehicles", "[DENIED] Slow down.")
+        return
+    end
     local ok, msg = assignSeat(pid, vid, seatIdx)
     TriggerClientEvent("cta:ui:chatMessage", pid, "Vehicles", (ok and "[OK] " or "[DENIED] ") .. tostring(msg))
 end, false)
 
 RegisterNetEvent("cta:vehicles:toggleLock", function()
     local src = source
-    if src and src > 0 then
+    if src and src > 0 and lib.throttle("vehicles:lock", src, 4, 1) then
         toggleVehicleLock(src)
     end
 end)
 
 RegisterNetEvent("cta:vehicles:enterSeat", function(netId, seatIdx)
     local src = source
-    if src and src > 0 then
+    if src and src > 0 and lib.throttle("vehicles:seat", src, 4, 2) then
         assignSeat(src, netId, seatIdx)
     end
 end)

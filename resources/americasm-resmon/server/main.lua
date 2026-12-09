@@ -30,18 +30,8 @@ local function hasResmonPermission(src)
     if pid == nil then
         return false
     end
-    if exports["americasm-permissions"] ~= nil then
-        local ok, allowed = pcall(function()
-            return exports["americasm-permissions"]:IsAllowed(pid, "admin.resmon")
-        end)
-        if ok and allowed == true then
-            return true
-        end
-    elseif type(IsPlayerAceAllowed) == "function" then
-        local ok, allowed = pcall(IsPlayerAceAllowed, pid, "admin.resmon")
-        if ok and allowed == true then
-            return true
-        end
+    if lib.isAllowed(pid, "admin.resmon") then
+        return true
     end
     return false
 end

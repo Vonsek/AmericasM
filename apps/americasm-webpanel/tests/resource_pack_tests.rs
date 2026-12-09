@@ -2902,3 +2902,330 @@ fn rp_resource_audit_jobs_spawn_admin_inventory_regressions() {
         .unwrap();
     assert!(format!("{pick:?}").contains("coordinates unavailable"), "{pick:?}");
 }
+
+#[test]
+fn inv02_world_drops_stay_escrowed_and_are_capped_per_player() {
+    let econ = Arc::new(MockEconomyBridge::default());
+    let db = Arc::new(MockResourceDb::default());
+    let (a, b) = (
+        "cta:cdcd0000000000000000000000000001",
+        "cta:cdcd0000000000000000000000000002",
+    );
+    let inv = "americasm-inventory";
+    let s = |v: &str| ScriptValue::Str(v.to_owned());
+    let row = |owner: &str| {
+        db.inv_items
+            .lock()
+            .unwrap()
+            .get(&(owner.to_owned(), "water_bottle".to_owned()))
+            .copied()
+    };
+    let setup = |rt: &mut LuaScriptRuntime, host: &InMemoryHostApi| {
+        host.set_player_identifier(PlayerId(1), a.to_owned());
+        host.set_player_identifier(PlayerId(2), b.to_owned());
+        let pts: BTreeMap<PlayerId, [f32; 3]> = [
+            (PlayerId(1), [0.0_f32, 0.0, 70.0]),
+            (PlayerId(2), [0.0_f32, 0.0, 70.0]),
+        ]
+        .into_iter()
+        .collect();
+        host.set_player_snapshot(pts.clone());
+        rt.sync_host_cache(pts.into_iter().collect(), std::iter::empty());
+    };
+
+    {
+        let (mut rt, host) = boot_persistence_runtime(Arc::clone(&econ), Arc::clone(&db));
+        setup(&mut rt, &host);
+        rt.call_export(inv, "AddItem", vec![ScriptValue::Int(1), s("water_bottle"), ScriptValue::Int(20)], &host)
+            .unwrap();
+
+        // 1. A drop stays in the owner's persisted row until someone picks it up.
+        let d = rt
+            .call_export(inv, "DropItem", vec![ScriptValue::Int(1), s("water_bottle"), ScriptValue::Int(2)], &host)
+            .unwrap();
+        assert!(format!("{d:?}").contains("\"ok\": Bool(true)"), "{d:?}");
+        assert_eq!(row(a), Some(20), "dropped items must stay in the owner's row");
+        let p = rt
+            .call_export(inv, "PickupDrop", vec![ScriptValue::Int(2), ScriptValue::Int(1)], &host)
+            .unwrap();
+        assert!(format!("{p:?}").contains("\"ok\": Bool(true)"), "{p:?}");
+        assert_eq!(row(a), Some(18));
+        assert_eq!(row(b), Some(2));
+
+        // 2. The per-player cap refuses the drop (no eviction) and the item stays with the player.
+        for i in 0..16 {
+            let d = rt
+                .call_export(inv, "DropItem", vec![ScriptValue::Int(1), s("water_bottle"), ScriptValue::Int(1)], &host)
+                .unwrap();
+            assert!(format!("{d:?}").contains("\"ok\": Bool(true)"), "drop {i}: {d:?}");
+        }
+        let over = rt
+            .call_export(inv, "DropItem", vec![ScriptValue::Int(1), s("water_bottle"), ScriptValue::Int(1)], &host)
+            .unwrap();
+        assert!(format!("{over:?}").contains("\"ok\": Bool(false)"), "{over:?}");
+        assert_eq!(
+            rt.call_export(inv, "HasItem", vec![ScriptValue::Int(1), s("water_bottle"), ScriptValue::Int(2)], &host)
+                .unwrap(),
+            ScriptValue::Bool(true)
+        );
+        assert_eq!(row(a), Some(18));
+
+        // 3. Stopping the resource removes the props, not the items.
+        rt.dispatch_event(
+            &ScriptEvent {
+                name: "onResourceStop".to_owned(),
+                source: None,
+                args: vec![s(inv)],
+            },
+            &host,
+        )
+        .unwrap();
+    }
+
+    // 4. After a restart the owner holds the 16 unpicked items again (2 kept + 16 returned).
+    let (mut rt2, host2) = boot_persistence_runtime(Arc::clone(&econ), Arc::clone(&db));
+    setup(&mut rt2, &host2);
+    assert_eq!(
+        rt2.call_export(inv, "HasItem", vec![ScriptValue::Int(1), s("water_bottle"), ScriptValue::Int(18)], &host2)
+            .unwrap(),
+        ScriptValue::Bool(true)
+    );
+}
+
+#[test]
+fn dos01_broadcasting_net_events_are_throttled_per_player() {
+    fn count_client_events(evs: &[OutboundEvent], wanted: &str) -> usize {
+        evs.iter()
+            .filter(|e| matches!(e, OutboundEvent::Client { name, .. } if name == wanted))
+            .count()
+    }
+    let (mut rt, host) = boot_all_server_resources(None);
+    let fire = |rt: &mut LuaScriptRuntime, who: PlayerId, name: &str, args: Vec<ScriptValue>| {
+        rt.dispatch_event(
+            &ScriptEvent {
+                name: name.to_owned(),
+                source: Some(who),
+                args,
+            },
+            &host,
+        )
+        .unwrap();
+    };
+
+    let _ = host.drain_outbound_events();
+    for _ in 0..20 {
+        fire(&mut rt, PlayerId(1), "cta:chat:say", vec![ScriptValue::Str("spam".to_owned())]);
+    }
+    let said = count_client_events(&host.drain_outbound_events(), "cta:ui:chatMessage");
+    assert!((1..=6).contains(&said), "chat broadcasts in one burst: {said}");
+    fire(&mut rt, PlayerId(2), "cta:chat:say", vec![ScriptValue::Str("hello".to_owned())]);
+    assert_eq!(
+        count_client_events(&host.drain_outbound_events(), "cta:ui:chatMessage"),
+        1,
+        "another player keeps its own budget"
+    );
+
+    rt.dispatch_command(PlayerId(1), "veh", &["sultan".to_owned()], "/veh sultan", &host)
+        .unwrap();
+    let _ = host.drain_outbound_events();
+    for _ in 0..20 {
+        fire(&mut rt, PlayerId(1), "cta:vehicles:toggleLock", vec![]);
+    }
+    let locks = count_client_events(&host.drain_outbound_events(), "cta:vehicles:lockChanged");
+    assert!((1..=5).contains(&locks), "lock broadcasts in one burst: {locks}");
+}
+
+#[test]
+fn perm02_default_group_lookup_hits_the_db_once_per_identity() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct CountingPermsDb {
+        selects: AtomicUsize,
+    }
+    impl DbBridge for CountingPermsDb {
+        fn query(&self, resource: &str, sql: &str, _params: &[DbValue]) -> Result<Vec<DbRow>, String> {
+            if resource == "americasm-permissions" && sql.contains("res_americasm_permissions_groups") {
+                self.selects.fetch_add(1, Ordering::SeqCst);
+                return Ok(Vec::new());
+            }
+            Err(format!("unsupported mock query for {resource}: {sql}"))
+        }
+        fn execute(&self, _resource: &str, _sql: &str, _params: &[DbValue]) -> Result<u64, String> {
+            Ok(1)
+        }
+    }
+
+    let db = Arc::new(CountingPermsDb::default());
+    let mut catalog = ResourceCatalog::new(repo_resources_dir());
+    let (_, errors) = catalog.refresh();
+    assert!(errors.is_empty(), "errors: {errors:?}");
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+    rt.set_db_bridge(Some(Arc::clone(&db) as Arc<dyn DbBridge>));
+    for bundle in catalog.start_with_deps("americasm-permissions").expect("start") {
+        rt.load_resource(&bundle, &host).expect("load");
+        rt.dispatch_event(
+            &ScriptEvent {
+                name: "onResourceStart".to_owned(),
+                source: None,
+                args: vec![ScriptValue::Str(bundle.name().to_owned())],
+            },
+            &host,
+        )
+        .expect("onResourceStart");
+    }
+    host.set_player_identifier(PlayerId(1), "cta:9999000000000000000000000000aaaa".to_owned());
+    let perm = "americasm-permissions";
+    let allowed = |rt: &mut LuaScriptRuntime| {
+        rt.call_export(perm, "IsAllowed", vec![ScriptValue::Int(1), ScriptValue::Str("admin.kick".to_owned())], &host)
+            .unwrap()
+    };
+    let selects = || db.selects.load(Ordering::SeqCst);
+
+    for _ in 0..10 {
+        assert_eq!(allowed(&mut rt), ScriptValue::Bool(false));
+    }
+    assert_eq!(selects(), 1, "default-group checks must be served from the cache");
+
+    // setGroup invalidates and needs no further SELECT.
+    rt.call_export(perm, "SetGroup", vec![ScriptValue::Int(1), ScriptValue::Str("mod".to_owned())], &host)
+        .unwrap();
+    assert_eq!(allowed(&mut rt), ScriptValue::Bool(true));
+    assert_eq!(selects(), 1);
+
+    // playerDropped invalidates: the next check reloads once.
+    rt.dispatch_event(
+        &ScriptEvent {
+            name: "playerDropped".to_owned(),
+            source: None,
+            args: vec![ScriptValue::Int(1)],
+        },
+        &host,
+    )
+    .unwrap();
+    assert_eq!(allowed(&mut rt), ScriptValue::Bool(false));
+    assert_eq!(allowed(&mut rt), ScriptValue::Bool(false));
+    assert_eq!(selects(), 2);
+
+    // A different identity on the same slot is looked up again.
+    host.set_player_identifier(PlayerId(1), "cta:9999000000000000000000000000bbbb".to_owned());
+    assert_eq!(allowed(&mut rt), ScriptValue::Bool(false));
+    assert_eq!(selects(), 3);
+}
+
+#[test]
+fn garage01_spawned_vehicles_are_ephemeral_and_removed_on_stop() {
+    use americasm_scripting::ServerWorldOp;
+
+    let econ = Arc::new(MockEconomyBridge::default());
+    let db = Arc::new(MockResourceDb::default());
+    let (mut rt, host) = boot_persistence_runtime(econ, db);
+    host.set_player_identifier(PlayerId(1), "cta:ffff0000000000000000000000000001".to_owned());
+    let pts: BTreeMap<PlayerId, [f32; 3]> = [(PlayerId(1), [-5365.0_f32, 3468.0, 66.8])].into_iter().collect();
+    host.set_player_snapshot(pts.clone());
+    rt.sync_host_cache(pts.into_iter().collect(), std::iter::empty());
+    let s = |v: &str| ScriptValue::Str(v.to_owned());
+
+    let reg = rt
+        .call_export("americasm-garage", "RegisterVehicle", vec![ScriptValue::Int(1), s("sultan"), s("DUPE-01"), s("harbor_central")], &host)
+        .unwrap();
+    assert_purchase_ok(&reg, true);
+    let _ = host.drain_world_ops();
+    let spawned = rt
+        .call_export("americasm-garage", "SpawnVehicle", vec![ScriptValue::Int(1), s("DUPE-01"), s("harbor_central")], &host)
+        .unwrap();
+    assert_purchase_ok(&spawned, true);
+
+    let (net_id, persist) = host
+        .drain_world_ops()
+        .iter()
+        .find_map(|op| match op {
+            ServerWorldOp::SpawnServerVehicle { resource, net_id, opts, .. } if resource == "americasm-garage" => {
+                Some((*net_id, opts.persist))
+            }
+            _ => None,
+        })
+        .expect("garage spawn op");
+    assert!(!persist, "a persisted garage car survives the restart that resets stored = 1");
+
+    rt.unload_resource_with_host("americasm-garage", &host).unwrap();
+    let stop_ops = host.drain_world_ops();
+    assert!(
+        stop_ops
+            .iter()
+            .any(|op| matches!(op, ServerWorldOp::DeleteServerVehicle { net_id: id } if *id == net_id)),
+        "stopping the garage must delete its spawned car: {stop_ops:?}"
+    );
+}
+
+#[test]
+fn info01_admin_checks_fall_back_to_native_ace_without_permissions() {
+    let econ = Arc::new(MockEconomyBridge::default());
+    let db = Arc::new(MockResourceDb::default());
+    let (mut rt, host) = boot_persistence_runtime(econ, db);
+    let cta = "cta:abab0000000000000000000000000001";
+    host.set_player_identifier(PlayerId(1), cta.to_owned());
+    host.ace()
+        .lock()
+        .unwrap()
+        .add_ace(&format!("identifier.{cta}"), "admin.inventory", true, None)
+        .unwrap();
+    let args: Vec<String> = ["1", "water_bottle", "2"].iter().map(|v| (*v).to_owned()).collect();
+    // is_admin = true only passes the engine's restricted-command gate; the Lua check still runs.
+    rt.dispatch_command_checked(PlayerId(1), true, "giveitem", &args, "/giveitem 1 water_bottle 2", &host)
+        .unwrap();
+    assert_eq!(
+        rt.call_export(
+            "americasm-inventory",
+            "HasItem",
+            vec![ScriptValue::Int(1), ScriptValue::Str("water_bottle".to_owned()), ScriptValue::Int(2)],
+            &host,
+        )
+        .unwrap(),
+        ScriptValue::Bool(true),
+        "native ACE must apply when americasm-permissions is not running"
+    );
+}
+
+#[test]
+fn info02_restricted_radio_channels_require_the_matching_permission() {
+    let (mut rt, host) = boot_all_server_resources(None);
+    let radio = |rt: &mut LuaScriptRuntime| -> ScriptValue {
+        match rt
+            .call_export("americasm-voice-ui", "GetPlayerVoiceState", vec![ScriptValue::Int(1)], &host)
+            .unwrap()
+        {
+            ScriptValue::Map(m) => m.get("radioFreq").cloned().unwrap_or(ScriptValue::Null),
+            other => panic!("voice state: {other:?}"),
+        }
+    };
+    let tune = |rt: &mut LuaScriptRuntime, freq: i64| {
+        rt.dispatch_event(
+            &ScriptEvent {
+                name: "cta:voice:setRadio".to_owned(),
+                source: Some(PlayerId(1)),
+                args: vec![ScriptValue::Int(freq)],
+            },
+            &host,
+        )
+        .unwrap();
+    };
+
+    tune(&mut rt, 5);
+    assert_eq!(radio(&mut rt), ScriptValue::Int(0), "default group must not join a government channel");
+    tune(&mut rt, 500);
+    assert_eq!(radio(&mut rt), ScriptValue::Int(500), "open channels stay open");
+
+    rt.call_export(
+        "americasm-permissions",
+        "SetGroup",
+        vec![ScriptValue::Int(1), ScriptValue::Str("police".to_owned())],
+        &host,
+    )
+    .unwrap();
+    tune(&mut rt, 5);
+    assert_eq!(radio(&mut rt), ScriptValue::Int(5));
+    tune(&mut rt, 15);
+    assert_eq!(radio(&mut rt), ScriptValue::Int(5), "police must not join the EMS channels");
+}

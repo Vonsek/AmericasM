@@ -37,18 +37,8 @@ local function requireAdminPermission(src, perm)
     if pid == nil or type(perm) ~= "string" or perm == "" then
         return false
     end
-    if exports["americasm-permissions"] ~= nil then
-        local ok, allowed = pcall(function()
-            return exports["americasm-permissions"]:IsAllowed(pid, perm)
-        end)
-        if ok and allowed == true then
-            return true
-        end
-    elseif type(IsPlayerAceAllowed) == "function" then
-        local ok, allowed = pcall(IsPlayerAceAllowed, pid, perm)
-        if ok and allowed == true then
-            return true
-        end
+    if lib.isAllowed(pid, perm) then
+        return true
     end
     return false
 end

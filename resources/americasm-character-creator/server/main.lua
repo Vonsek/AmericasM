@@ -248,14 +248,14 @@ end
 
 RegisterNetEvent("cta:creator:begin", function()
     local src = source
-    if src and src > 0 then
+    if src and src > 0 and lib.throttle("creator", src, 3, 0.5) then
         beginCreator(src)
     end
 end)
 
 RegisterNetEvent("cta:creator:submit", function(firstName, lastName, pedModel)
     local src = source
-    if src and src > 0 then
+    if src and src > 0 and lib.throttle("creator", src, 3, 0.5) then
         completeCreator(src, firstName, lastName, pedModel)
     end
 end)

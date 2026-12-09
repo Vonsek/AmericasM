@@ -6,6 +6,26 @@
 local playerInventories = {} -- [ownerCtaId] = { [itemId] = count }
 local activeCtaByPid = {}    -- [playerId] = ownerCtaId
 local dbReady = false
+-- [ownerCtaId] = { [itemId] = qty } lying in world drops. These items stay counted in the
+-- owner's persisted row until someone picks them up, so a resource restart or crash returns
+-- them to the owner instead of destroying them.
+local dropEscrow = {}
+
+local function escrowOf(ownerCtaId, itemId)
+    local e = dropEscrow[ownerCtaId]
+    return (e ~= nil and e[itemId]) or 0
+end
+
+local function adjustEscrow(ownerCtaId, itemId, delta)
+    local e = dropEscrow[ownerCtaId] or {}
+    local nextQty = (e[itemId] or 0) + delta
+    if nextQty > 0 then
+        e[itemId] = nextQty
+    else
+        e[itemId] = nil
+    end
+    dropEscrow[ownerCtaId] = (next(e) ~= nil) and e or nil
+end
 
 local function isFiniteNumber(n)
     return type(n) == "number" and n == n and n ~= math.huge and n ~= -math.huge
@@ -72,6 +92,7 @@ local function persistItemRow(ownerCtaId, itemId, qty)
     if not dbReady or type(ownerCtaId) ~= "string" or ownerCtaId == "" then
         return true
     end
+    qty = qty + escrowOf(ownerCtaId, itemId)
     local ok, res
     if qty <= 0 then
         ok, res = pcall(
@@ -105,7 +126,11 @@ local function loadInventoryFromDb(ownerCtaId)
                 local itemId = NormalizeInventoryItemId(row.item_id)
                 local qty = parseQuantity(row.qty)
                 if itemId ~= nil and qty ~= nil then
-                    inv[itemId] = qty
+                    -- The persisted row still counts this owner's items lying in world drops.
+                    qty = qty - escrowOf(ownerCtaId, itemId)
+                    if qty > 0 then
+                        inv[itemId] = qty
+                    end
                 end
             end
         end
@@ -121,18 +146,8 @@ local function hasAdminPermission(src, perm)
     if pid == nil then
         return false
     end
-    if exports["americasm-permissions"] ~= nil then
-        local ok, allowed = pcall(function()
-            return exports["americasm-permissions"]:IsAllowed(pid, perm)
-        end)
-        if ok and allowed == true then
-            return true
-        end
-    elseif type(IsPlayerAceAllowed) == "function" then
-        local ok, allowed = pcall(IsPlayerAceAllowed, pid, perm)
-        if ok and allowed == true then
-            return true
-        end
+    if lib.isAllowed(pid, perm) then
+        return true
     end
     return false
 end
@@ -385,8 +400,10 @@ RegisterCommand("giveitem", function(src, args)
 end, true)
 
 local worldDrops = {} -- [dropId] = { id, itemId, label, qty, x, y, z, propNetId, createdAt }
+local dropOwners = {} -- [dropId] = ownerCtaId (kept out of the drop table, which is broadcast to clients)
 local nextDropId = 1
 local MAX_WORLD_DROPS = 64
+local MAX_WORLD_DROPS_PER_PLAYER = 16
 local DROP_PICKUP_RADIUS = 5.0
 
 local function countWorldDrops()
@@ -403,6 +420,7 @@ local function removeWorldDrop(dropId)
         return false
     end
     worldDrops[dropId] = nil
+    dropOwners[dropId] = nil
     if drop.propNetId and drop.propNetId > 0 and type(DeleteWorldProp) == "function" then
         pcall(DeleteWorldProp, drop.propNetId)
     end
@@ -410,18 +428,14 @@ local function removeWorldDrop(dropId)
     return true
 end
 
-local function evictOldestWorldDrop()
-    local oldestId = nil
-    local oldestTs = math.huge
-    for id, drop in pairs(worldDrops) do
-        if drop.createdAt < oldestTs then
-            oldestTs = drop.createdAt
-            oldestId = id
+local function countDropsOwnedBy(ownerCtaId)
+    local n = 0
+    for _, owner in pairs(dropOwners) do
+        if owner == ownerCtaId then
+            n = n + 1
         end
     end
-    if oldestId ~= nil then
-        removeWorldDrop(oldestId)
-    end
+    return n
 end
 
 local function dropItemToWorld(playerId, rawItemId, rawQty)
@@ -438,12 +452,23 @@ local function dropItemToWorld(playerId, rawItemId, rawQty)
     if not (isFiniteNumber(px) and isFiniteNumber(py) and isFiniteNumber(pz)) then
         return false, "player coordinates unavailable"
     end
+    -- Load the cached inventory before the escrow changes (loadInventoryFromDb subtracts escrow).
+    local inv, _, ownerCtaId = ensureInventory(pid)
+    if inv == nil or ownerCtaId == nil then
+        return false, "player identity unavailable"
+    end
+    -- Refuse instead of evicting: eviction destroyed another player's items.
+    if countWorldDrops() >= MAX_WORLD_DROPS then
+        return false, "too many dropped items in the world; pick some up first"
+    end
+    if countDropsOwnedBy(ownerCtaId) >= MAX_WORLD_DROPS_PER_PLAYER then
+        return false, "you have too many dropped items in the world"
+    end
+    adjustEscrow(ownerCtaId, itemId, qty)
     local okRem, remOrErr = removeItem(pid, itemId, qty)
     if not okRem then
+        adjustEscrow(ownerCtaId, itemId, -qty)
         return false, remOrErr
-    end
-    if countWorldDrops() >= MAX_WORLD_DROPS then
-        evictOldestWorldDrop()
     end
     local dropId = nextDropId
     nextDropId = nextDropId + 1
@@ -478,6 +503,7 @@ local function dropItemToWorld(playerId, rawItemId, rawQty)
         createdAt = os.time(),
     }
     worldDrops[dropId] = drop
+    dropOwners[dropId] = ownerCtaId
     TriggerClientEvent("cta:inventory:dropSpawned", -1, drop)
     return true, { remaining = remOrErr, dropId = dropId, propNetId = propNetId }
 end
@@ -504,9 +530,25 @@ local function pickupWorldDrop(playerId, rawDropId)
     if not isFiniteNumber(dist) or dist > DROP_PICKUP_RADIUS then
         return false, "too far from dropped item"
     end
+    -- Load the picker's cache, then read the owner's live count, before the escrow changes
+    -- (loadInventoryFromDb subtracts escrow).
+    ensureInventory(pid)
+    local ownerCtaId = dropOwners[drop.id]
+    local ownerInv = nil
+    if ownerCtaId ~= nil then
+        ownerInv = playerInventories[ownerCtaId] or loadInventoryFromDb(ownerCtaId)
+        adjustEscrow(ownerCtaId, drop.itemId, -drop.qty)
+    end
     local okAdd, addOrErr = addItem(pid, drop.itemId, drop.qty)
     if not okAdd then
+        if ownerCtaId ~= nil then
+            adjustEscrow(ownerCtaId, drop.itemId, drop.qty)
+        end
         return false, addOrErr
+    end
+    -- Someone else picked it up: rewrite the owner's row without the released escrow.
+    if ownerCtaId ~= nil and ownerCtaId ~= activeCtaByPid[pid] then
+        persistItemRow(ownerCtaId, drop.itemId, ownerInv[drop.itemId] or 0)
     end
     removeWorldDrop(drop.id)
     return true, { itemId = drop.itemId, qty = drop.qty, count = addOrErr }
@@ -516,6 +558,10 @@ end
 RegisterCommand("dropitem", function(src, args)
     local pid = parsePlayerId(src)
     if pid == nil then
+        return
+    end
+    if not lib.throttle("inventory:drop", pid, 5, 1) then
+        TriggerClientEvent("cta:ui:chatMessage", pid, "Inventory", "[DENIED] Slow down.")
         return
     end
     local itemId = args and args[1]
@@ -539,14 +585,14 @@ end, false)
 
 RegisterNetEvent("cta:inventory:drop", function(itemId, qty)
     local pid = parsePlayerId(source)
-    if pid ~= nil then
+    if pid ~= nil and lib.throttle("inventory:drop", pid, 5, 1) then
         dropItemToWorld(pid, itemId, qty)
     end
 end)
 
 RegisterNetEvent("cta:inventory:pickup", function(dropId)
     local pid = parsePlayerId(source)
-    if pid ~= nil then
+    if pid ~= nil and lib.throttle("inventory:pickup", pid, 5, 2) then
         local ok, res = pickupWorldDrop(pid, dropId)
         if ok then
             TriggerClientEvent("cta:ui:chatMessage", pid, "Inventory", "Picked up " .. tostring(res.qty) .. "x " .. tostring(res.itemId) .. ".")

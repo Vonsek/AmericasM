@@ -15,6 +15,10 @@ RegisterCommand("me", function(src, args)
         sendSystem(src, "Usage: /me <action>")
         return
     end
+    if not lib.throttle("chat:broadcast", src, 5, 1) then
+        sendSystem(src, "[DENIED] Slow down.")
+        return
+    end
     local x, y, z = GetPlayerCoords(src)
     if x ~= nil then
         TriggerClientEvent("cta:chat:proximity", -1, src, "me", "* Player #" .. tostring(src) .. " " .. msg, x, y, z, ChatConfig.proximityRadius)
@@ -29,6 +33,10 @@ RegisterCommand("do", function(src, args)
         sendSystem(src, "Usage: /do <environment description>")
         return
     end
+    if not lib.throttle("chat:broadcast", src, 5, 1) then
+        sendSystem(src, "[DENIED] Slow down.")
+        return
+    end
     local x, y, z = GetPlayerCoords(src)
     if x ~= nil then
         TriggerClientEvent("cta:chat:proximity", -1, src, "do", "** " .. msg .. " (( #" .. tostring(src) .. " ))", x, y, z, ChatConfig.proximityRadius)
@@ -41,6 +49,10 @@ RegisterCommand("ooc", function(src, args)
     local msg = JoinArgs(args, 1)
     if msg == "" then
         sendSystem(src, "Usage: /ooc <out-of-character message>")
+        return
+    end
+    if not lib.throttle("chat:broadcast", src, 5, 1) then
+        sendSystem(src, "[DENIED] Slow down.")
         return
     end
     broadcastChat("OOC #" .. tostring(src), msg)
@@ -103,7 +115,7 @@ end, false)
 
 RegisterNetEvent("cta:chat:say", function(message)
     local src = source
-    if not src or src <= 0 then
+    if not src or src <= 0 or not lib.throttle("chat:broadcast", src, 5, 1) then
         return
     end
     local msg = SanitizeChatText(message)
