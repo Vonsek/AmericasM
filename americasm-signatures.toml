@@ -1669,3 +1669,19 @@ pattern = "56 57 48 83 EC 28 48 8D 3D ?? ?? ?? ?? 89 CE 48 89 F9 E8 ?? ?? ?? ?? 
 resolve = "rip_rel32"
 disp_offset = 27
 instr_end_offset = 31
+
+# ---------------------------------------------------------------------------
+# V3 Local Player Model Swap Async Streaming Bypass — 2/2 PE-verified 1/1
+# ---------------------------------------------------------------------------
+
+[[signatures]]
+name = "world_create_player_sync_req_site"
+pattern = "8B 54 24 50 48 8D 74 24 58 48 8D 4C 24 68 41 B1 01 49 89 F0 E8 ?? ?? ?? ?? 8B 56 08 4C 8D 8C 24 80 00 00 00"
+resolve = "direct"
+offset = 20
+
+[[signatures]]
+name = "ped_gen_random_variation"
+pattern = "56 57 48 83 EC 28 48 89 CE 89 D1 4C 89 C7 E8 ?? ?? ?? ?? 48 85 C0 74 24 8A 88 99 00 00 00"
+resolve = "direct"
+offset = 0
