@@ -171,12 +171,17 @@ pub struct StabilityHooks {
     _prune_ped_hook: Option<CallSiteHook>,
     _prune_ent2_hook: Option<CallSiteHook>,
     _fwtimer_lock_hook: Option<CallSiteHook>,
+    _pause_menu_live_hook: Option<CallSiteHook>,
+    _sys_pause_bit1_hook: Option<CallSiteHook>,
+    _focus_loss_pause_hook: Option<CallSiteHook>,
+    _script_user_pause_hook: Option<CallSiteHook>,
     installed_count: usize,
 }
 
 impl StabilityHooks {
-    /// Installs `PED_POOL` & `ENT2_POOL` stale-slot compaction hooks + `fwTimer` 1.0 timescale
-    /// lock hook when `mp_enabled == true` (100% SP dormant; graceful fallback when AOBs absent).
+    /// Installs `PED_POOL` & `ENT2_POOL` stale-slot compaction hooks, `fwTimer` 1.0 timescale
+    /// lock hook, and FiveM/GTA-Online non-freezing Pause Menu / Alt-Tab hooks when `mp_enabled`
+    /// is true (100% SP dormant; graceful fallback when AOBs absent).
     ///
     /// # Safety
     /// `title_base`, `core`, and `stab` must come from a verified mapped title module.
@@ -192,6 +197,10 @@ impl StabilityHooks {
                 _prune_ped_hook: None,
                 _prune_ent2_hook: None,
                 _fwtimer_lock_hook: None,
+                _pause_menu_live_hook: None,
+                _sys_pause_bit1_hook: None,
+                _focus_loss_pause_hook: None,
+                _script_user_pause_hook: None,
                 installed_count: 0,
             };
         }
@@ -269,14 +278,60 @@ impl StabilityHooks {
             None
         };
 
+        let pause_menu_live_hook = stab.pause_menu_freeze_check_site.and_then(|rva| {
+            let site = title_base.wrapping_add(rva);
+            unsafe {
+                CallSiteHook::install_before_skippable(site, on_before_pause_menu_freeze_check, 0)
+            }
+            .ok()
+            .inspect(|_| installed += 1)
+        });
+
+        let sys_pause_bit1_hook = stab.fwtimer_sys_pause_bit1_site.and_then(|rva| {
+            let site = title_base.wrapping_add(rva);
+            unsafe { CallSiteHook::install_before_skippable(site, on_before_skip_mp_pause, 0) }
+                .ok()
+                .inspect(|_| installed += 1)
+        });
+
+        let focus_loss_pause_hook = stab.focus_loss_pause_call_site.and_then(|rva| {
+            let site = title_base.wrapping_add(rva);
+            unsafe { CallSiteHook::install_before_skippable(site, on_before_skip_mp_pause, 0) }
+                .ok()
+                .inspect(|_| installed += 1)
+        });
+
+        let script_user_pause_hook = stab.script_user_pause_start_site.and_then(|rva| {
+            let site = title_base.wrapping_add(rva);
+            unsafe { CallSiteHook::install_before_skippable(site, on_before_skip_mp_pause, 0) }
+                .ok()
+                .inspect(|_| installed += 1)
+        });
+
+        // Clear any latched menu/user pause requests on MP attach so `fwTimer` runs live immediately.
+        if let Some(rva) = stab.fn_fwtimer_end_menu_pause {
+            type EndPauseFn = unsafe extern "C" fn();
+            let f: EndPauseFn = unsafe { std::mem::transmute(title_base.wrapping_add(rva)) };
+            unsafe { f() };
+        }
+        if let Some(rva) = stab.fn_fwtimer_end_user_pause {
+            type EndPauseFn = unsafe extern "C" fn();
+            let f: EndPauseFn = unsafe { std::mem::transmute(title_base.wrapping_add(rva)) };
+            unsafe { f() };
+        }
+
         STABILITY_MP_ACTIVE.store(true, Ordering::Release);
         crate::diag_log::log(
             "stability_hooks",
             &format!(
-                "installed={installed} ped_prune={} ent2_prune={} fwtimer_lock={}",
+                "installed={installed} ped_prune={} ent2_prune={} fwtimer_lock={} pause_live={} sys_pause_live={} focus_live={} script_pause_live={}",
                 prune_ped_hook.is_some(),
                 prune_ent2_hook.is_some(),
-                fwtimer_lock_hook.is_some()
+                fwtimer_lock_hook.is_some(),
+                pause_menu_live_hook.is_some(),
+                sys_pause_bit1_hook.is_some(),
+                focus_loss_pause_hook.is_some(),
+                script_user_pause_hook.is_some(),
             ),
         );
 
@@ -284,6 +339,10 @@ impl StabilityHooks {
             _prune_ped_hook: prune_ped_hook,
             _prune_ent2_hook: prune_ent2_hook,
             _fwtimer_lock_hook: fwtimer_lock_hook,
+            _pause_menu_live_hook: pause_menu_live_hook,
+            _sys_pause_bit1_hook: sys_pause_bit1_hook,
+            _focus_loss_pause_hook: focus_loss_pause_hook,
+            _script_user_pause_hook: script_user_pause_hook,
             installed_count: installed,
         }
     }
@@ -346,5 +405,34 @@ extern "C" fn on_before_fwtimer_update_lock(_regs: *mut HookRegs, _user: usize) 
         let scales = FWTIMER_SCALES_ADDR.load(Ordering::Acquire);
         let eff = EFFECTIVE_TIMESCALE_ADDR.load(Ordering::Acquire);
         let _ = enforce_mp_timescale_one(scales, eff, true);
+    });
+}
+
+/// Skippable call-site callback for `CPauseMenu::UpdateMenuPause` (`pause_menu_freeze_check_site`):
+/// returning `rax = 1` + `skip_call = 1` keeps Pause Menu / Map UI 100% interactive and keeps
+/// gameplay controls blocked (`0x008788b9..e5`), while preventing `menu_pause` from freezing
+/// `fwTimer`, world physics, remote players, vehicles, world audio, or the server clock.
+extern "C" fn on_before_pause_menu_freeze_check(regs: *mut HookRegs, _user: usize) {
+    ffi_guard("asi::on_before_pause_menu_freeze_check", (), || {
+        if !STABILITY_MP_ACTIVE.load(Ordering::Relaxed) || regs.is_null() {
+            return;
+        }
+        // SAFETY: `regs` is our valid 16-byte aligned `HookRegs` frame.
+        let r = unsafe { &mut *regs };
+        r.rax = 1;
+        r.skip_call = 1;
+    });
+}
+
+/// Skippable call-site callback suppressing Alt-Tab `sys_pause |= 1`, focus-loss pause, and
+/// stock script `SET_GAME_PAUSED` in MP mode so `fwTimer` & UDP heartbeats never freeze.
+extern "C" fn on_before_skip_mp_pause(regs: *mut HookRegs, _user: usize) {
+    ffi_guard("asi::on_before_skip_mp_pause", (), || {
+        if !STABILITY_MP_ACTIVE.load(Ordering::Relaxed) || regs.is_null() {
+            return;
+        }
+        // SAFETY: `regs` is our valid 16-byte aligned `HookRegs` frame.
+        let r = unsafe { &mut *regs };
+        r.skip_call = 1;
     });
 }

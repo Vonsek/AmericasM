@@ -710,6 +710,12 @@ pub struct ResolvedSaveFreeBoot {
     pub cam_clear_active_fade: Option<usize>,
     pub g_cam_active_fade_layer: Option<usize>,
     pub g_render_switch_pause: Option<usize>,
+    // Target 7: World Streaming / 3D Scene / Collision / Population Unlock (5/5 PE-verified 1/1).
+    pub fn_enable_world_streaming: Option<usize>,
+    pub g_world_streaming_enabled: Option<usize>,
+    pub g_world_event_mgr: Option<usize>,
+    pub g_streaming_disabled: Option<usize>,
+    pub g_render_phase_gbuf: Option<usize>,
 }
 
 impl ResolvedSaveFreeBoot {
@@ -775,6 +781,11 @@ impl ResolvedSaveFreeBoot {
             cam_clear_active_fade: get("cam_clear_active_fade"),
             g_cam_active_fade_layer: get("g_cam_active_fade_layer"),
             g_render_switch_pause: get("g_render_switch_pause"),
+            fn_enable_world_streaming: get("fn_enable_world_streaming"),
+            g_world_streaming_enabled: get("g_world_streaming_enabled"),
+            g_world_event_mgr: get("g_world_event_mgr"),
+            g_streaming_disabled: get("g_streaming_disabled"),
+            g_render_phase_gbuf: get("g_render_phase_gbuf"),
         }
     }
 
@@ -784,9 +795,9 @@ impl ResolvedSaveFreeBoot {
         Self::from_symbol_map(&map)
     }
 
-    /// Counts how many of the 58 Save-Free Boot symbols resolved cleanly.
+    /// Counts how many of the 63 Save-Free Boot symbols resolved cleanly.
     pub const fn resolved_count(&self) -> usize {
-        let opts: [Option<usize>; 58] = [
+        let opts: [Option<usize>; 63] = [
             self.scr_thread_run_call_site,
             self.scr_thread_run,
             self.scr_vm_context_run_vt17,
@@ -845,6 +856,11 @@ impl ResolvedSaveFreeBoot {
             self.cam_clear_active_fade,
             self.g_cam_active_fade_layer,
             self.g_render_switch_pause,
+            self.fn_enable_world_streaming,
+            self.g_world_streaming_enabled,
+            self.g_world_event_mgr,
+            self.g_streaming_disabled,
+            self.g_render_phase_gbuf,
         ];
         let mut n = 0usize;
         let mut i = 0usize;
@@ -869,6 +885,16 @@ pub struct ResolvedStabilityHooks {
     pub fwtimer_update_lock_site: Option<usize>,
     pub g_fwtimer_scales: Option<usize>,
     pub g_effective_timescale: Option<usize>,
+    // FiveM / GTA Online non-freezing Pause Menu & Alt-Tab (`fwTimer` always live in MP).
+    pub pause_menu_freeze_check_site: Option<usize>,
+    pub pause_menu_start_menu_pause_site: Option<usize>,
+    pub fwtimer_sys_pause_bit1_site: Option<usize>,
+    pub fwtimer_sys_pause_bit2_site: Option<usize>,
+    pub focus_loss_pause_call_site: Option<usize>,
+    pub script_user_pause_start_site: Option<usize>,
+    pub fn_fwtimer_end_menu_pause: Option<usize>,
+    pub fn_fwtimer_end_user_pause: Option<usize>,
+    pub g_fwtimer_req_menu_pause: Option<usize>,
 }
 
 impl ResolvedStabilityHooks {
@@ -881,6 +907,15 @@ impl ResolvedStabilityHooks {
             fwtimer_update_lock_site: get("fwtimer_update_lock_site"),
             g_fwtimer_scales: get("g_fwtimer_scales"),
             g_effective_timescale: get("g_effective_timescale"),
+            pause_menu_freeze_check_site: get("pause_menu_freeze_check_site"),
+            pause_menu_start_menu_pause_site: get("pause_menu_start_menu_pause_site"),
+            fwtimer_sys_pause_bit1_site: get("fwtimer_sys_pause_bit1_site"),
+            fwtimer_sys_pause_bit2_site: get("fwtimer_sys_pause_bit2_site"),
+            focus_loss_pause_call_site: get("focus_loss_pause_call_site"),
+            script_user_pause_start_site: get("script_user_pause_start_site"),
+            fn_fwtimer_end_menu_pause: get("fn_fwtimer_end_menu_pause"),
+            fn_fwtimer_end_user_pause: get("fn_fwtimer_end_user_pause"),
+            g_fwtimer_req_menu_pause: get("g_fwtimer_req_menu_pause"),
         }
     }
 
@@ -890,14 +925,23 @@ impl ResolvedStabilityHooks {
         Self::from_symbol_map(&map)
     }
 
-    /// Counts how many of the 5 stability hook symbols resolved cleanly.
+    /// Counts how many of the 14 stability & non-freezing MP pause symbols resolved cleanly.
     pub const fn resolved_count(&self) -> usize {
-        let opts: [Option<usize>; 5] = [
+        let opts: [Option<usize>; 14] = [
             self.prune_ped_slots_site,
             self.prune_ent2_slots_site,
             self.fwtimer_update_lock_site,
             self.g_fwtimer_scales,
             self.g_effective_timescale,
+            self.pause_menu_freeze_check_site,
+            self.pause_menu_start_menu_pause_site,
+            self.fwtimer_sys_pause_bit1_site,
+            self.fwtimer_sys_pause_bit2_site,
+            self.focus_loss_pause_call_site,
+            self.script_user_pause_start_site,
+            self.fn_fwtimer_end_menu_pause,
+            self.fn_fwtimer_end_user_pause,
+            self.g_fwtimer_req_menu_pause,
         ];
         let mut n = 0usize;
         let mut i = 0usize;

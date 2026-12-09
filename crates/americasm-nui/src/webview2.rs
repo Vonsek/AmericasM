@@ -829,6 +829,7 @@ mod win_impl {
         add_frame_navigation_starting: *const c_void,
         remove_frame_navigation_starting: *const c_void,
         add_frame_navigation_completed: *const c_void,
+        remove_frame_navigation_completed: *const c_void,
         add_script_dialog_opening: *const c_void,
         remove_script_dialog_opening: *const c_void,
         add_permission_requested: *const c_void,
@@ -872,6 +873,21 @@ mod win_impl {
             unsafe extern "system" fn(*mut c_void, *const u16, i32) -> HResult,
         remove_web_resource_requested_filter: *const c_void,
     }
+
+    // Compile-time ABI guards matching official Microsoft Edge WebView2.h vtable indices.
+    const _: () = {
+        const PTR: usize = std::mem::size_of::<*const c_void>();
+        assert!(std::mem::offset_of!(ICoreWebView2Vtbl, get_settings) == 3 * PTR);
+        assert!(std::mem::offset_of!(ICoreWebView2Vtbl, navigate) == 5 * PTR);
+        assert!(std::mem::offset_of!(ICoreWebView2Vtbl, add_navigation_starting) == 7 * PTR);
+        assert!(std::mem::offset_of!(ICoreWebView2Vtbl, post_web_message_as_json) == 32 * PTR);
+        assert!(std::mem::offset_of!(ICoreWebView2Vtbl, add_web_message_received) == 34 * PTR);
+        assert!(std::mem::offset_of!(ICoreWebView2Vtbl, add_new_window_requested) == 44 * PTR);
+        assert!(std::mem::offset_of!(ICoreWebView2Vtbl, add_web_resource_requested) == 55 * PTR);
+        assert!(std::mem::offset_of!(ICoreWebView2Vtbl, add_web_resource_requested_filter) == 57 * PTR);
+        assert!(std::mem::offset_of!(ICoreWebView2ControllerVtbl, get_core_webview2) == 25 * PTR);
+        assert!(std::mem::offset_of!(ICoreWebView2Controller2Vtbl, put_default_background_color) == 27 * PTR);
+    };
 
     #[repr(C)]
     struct ICoreWebView2WebResourceRequestVtbl {

@@ -520,6 +520,13 @@ pub trait BootEngineOps {
     fn unlock_world_render(&mut self) -> bool {
         true
     }
+    /// Enables RAGE9 world streaming (`CStreaming::ms_bEnableStreaming` / `fn_enable_world_streaming`
+    /// native `0x098b4fcd5ac5bbc7`) cleared to 0 by `CGame::InitSession (INIT_SESSION=8)`.
+    /// Unlocks `CStreaming`, `CBoxStreamer` collision bounds, `CPopulation`, and `CRenderPhaseGBuf`
+    /// 3D world drawcalls on an empty `data-mp\` when `Story000` is suppressed.
+    fn enable_world_streaming(&mut self) -> bool {
+        true
+    }
 }
 
 /// Bounded, non-blocking save-free native boot state machine.
@@ -629,6 +636,12 @@ impl SaveFreeBootMachine {
                 }
             }
             BootPhase::StreamWorld => {
+                // Enable RAGE9 world streaming (`fn_enable_world_streaming` -> `g_world_streaming_enabled = 1`)
+                // as soon as `CGame::InitSession` finishes (`is_session_started()`), unlocking
+                // `CStreaming`, `CBoxStreamer` collision, `CPopulation`, and `CRenderPhaseGBuf` 3D geometry.
+                if ops.is_session_started() {
+                    let _ = ops.enable_world_streaming();
+                }
                 if !self.stream_focus_requested {
                     self.stream_focus_requested = true;
                     let _ = ops.set_focus_pos_and_vel(self.spawn_pos, [0.0; 3]);
@@ -749,6 +762,7 @@ impl SaveFreeBootMachine {
                 }
             }
             BootPhase::FadeIn => {
+                let _ = ops.enable_world_streaming();
                 let l0 = ops.cam_fade_in_layer0(CAM_FADE_IN_DURATION_MS);
                 let l2 = ops.cam_fade_in_layer2(CAM_FADE_IN_DURATION_MS, CAM_FADE_BLACK_ARGB);
                 let render_unlocked = ops.unlock_world_render();
@@ -1106,6 +1120,64 @@ impl BootEngineOps for EngineBootOps<'_> {
             ),
         );
         force_faded_ok || clear_override_ok
+    }
+
+    fn enable_world_streaming(&mut self) -> bool {
+        let sfb = &self.title.save_free_boot;
+        let base = self.title.base;
+
+        // Clear `g_streaming_disabled` (`0x077ae3a2`) if set.
+        if let Some(rva) = sfb.g_streaming_disabled {
+            let addr = base.wrapping_add(rva);
+            if is_plausible_user_ptr(addr) && is_writable_range(addr, 1) {
+                unsafe { (addr as *mut u8).write_unaligned(0u8) };
+            }
+        }
+
+        // Check whether `g_world_streaming_enabled` (`0x0aa552d0`) is already 1.
+        let already_enabled = sfb.g_world_streaming_enabled.is_some_and(|rva| {
+            let addr = base.wrapping_add(rva);
+            is_plausible_user_ptr(addr)
+                && is_readable_range(addr, 1)
+                && unsafe { (addr as *const u8).read_unaligned() != 0 }
+        });
+        if already_enabled {
+            return true;
+        }
+
+        // Invoke native `fn_enable_world_streaming()` (`0x05bbef30`) when `g_world_event_mgr != 0`,
+        // which sets `g_world_streaming_enabled = 1` AND dispatches `0x05bbef50([g_world_event_mgr], 0)`.
+        let mut called_fn = false;
+        let mgr_non_null = sfb.g_world_event_mgr.is_some_and(|rva| {
+            let addr = base.wrapping_add(rva);
+            is_plausible_user_ptr(addr)
+                && is_readable_range(addr, 8)
+                && unsafe { (addr as *const usize).read_unaligned() >= MIN_USER_ADDR }
+        });
+        if mgr_non_null
+            && let Some(rva) = sfb.fn_enable_world_streaming
+        {
+            type EnableWorldStreamingFn = unsafe extern "C" fn();
+            let f: EnableWorldStreamingFn = unsafe { std::mem::transmute(base.wrapping_add(rva)) };
+            // SAFETY: main script tick thread with verified non-null `g_world_event_mgr`.
+            unsafe { f() };
+            called_fn = true;
+        }
+
+        // Belt-and-suspenders: ensure `g_world_streaming_enabled` byte is 1.
+        let mut flag_set = false;
+        if let Some(rva) = sfb.g_world_streaming_enabled {
+            let addr = base.wrapping_add(rva);
+            if is_plausible_user_ptr(addr) && is_writable_range(addr, 1) {
+                unsafe { (addr as *mut u8).write_unaligned(1u8) };
+                flag_set = true;
+            }
+        }
+        crate::diag_log::log(
+            "world_streaming_enabled",
+            &format!("called_fn={called_fn} mgr_non_null={mgr_non_null} flag_set={flag_set}"),
+        );
+        called_fn || flag_set
     }
 
     fn clear_stuck_pause_flags(&mut self) -> u32 {

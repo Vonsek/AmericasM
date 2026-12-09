@@ -1964,14 +1964,18 @@ fn run_script_tick_inner(paused: bool) {
     // BEFORE `if paused { return; }` so it can stream collision, spawn/unfreeze `LOCAL_PLAYER`,
     // dismiss `CLoadingScreens`, fade in layers 0 & 2, and clear stuck pause flags on an empty `data-mp\`.
     let pending_spawn_pos = rt.pending_respawn.as_ref().map(|r| r.pos);
-    if let Some(ref mut bm) = rt.boot_machine
-        && !bm.is_ready()
-    {
-        if let Some(pos) = pending_spawn_pos {
-            bm.set_spawn_pos(pos);
-        }
+    if let Some(ref mut bm) = rt.boot_machine {
         let mut ops = EngineBootOps::new(&title);
-        let _ = bm.step(&mut ops, now);
+        if !bm.is_ready() {
+            if let Some(pos) = pending_spawn_pos {
+                bm.set_spawn_pos(pos);
+            }
+            let _ = bm.step(&mut ops, now);
+        } else if crate::boot_spawn::BootEngineOps::is_session_started(&ops) {
+            // Fast 1-byte check: if `CGame::InitSession` finished after `BootPhase::Ready` and
+            // cleared `g_world_streaming_enabled`, wake `fn_enable_world_streaming` immediately.
+            let _ = crate::boot_spawn::BootEngineOps::enable_world_streaming(&mut ops);
+        }
     }
 
     // Never read/mutate live host engine entities while paused or on loading screens (`cl != 0`).
