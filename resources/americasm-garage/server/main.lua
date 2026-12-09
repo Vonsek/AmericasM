@@ -363,6 +363,8 @@ local function toggleLock(playerId, rawPlate)
     local netId = spawnedNetIds[plate]
     if netId ~= nil then
         SetStateBag("entity:" .. tostring(netId), "vehicle:locked", veh.locked, true)
+        -- The server enforces locks from the authoritative "veh:locked" bag (seat and ownership claims).
+        SetStateBag("entity:" .. tostring(netId), "veh:locked", veh.locked, true)
     end
     syncGarageSummary(pid, ctaId)
     TriggerClientEvent("cta:garage:lockChanged", pid, { plate = plate, locked = veh.locked, net_id = netId })
