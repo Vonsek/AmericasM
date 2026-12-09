@@ -27,28 +27,8 @@ local function hasMedicalPermission(src)
     if pid == nil then
         return false
     end
-    if exports["americasm-permissions"] ~= nil then
-        local okMed, allowMed = pcall(function()
-            return exports["americasm-permissions"]:IsAllowed(pid, "medical.revive")
-        end)
-        if okMed and allowMed == true then
-            return true
-        end
-        local okAdm, allowAdm = pcall(function()
-            return exports["americasm-permissions"]:IsAllowed(pid, "admin.revive")
-        end)
-        if okAdm and allowAdm == true then
-            return true
-        end
-    elseif type(IsPlayerAceAllowed) == "function" then
-        local okMed, allowMed = pcall(IsPlayerAceAllowed, pid, "medical.revive")
-        if okMed and allowMed == true then
-            return true
-        end
-        local okAdm, allowAdm = pcall(IsPlayerAceAllowed, pid, "admin.revive")
-        if okAdm and allowAdm == true then
-            return true
-        end
+    if lib.isAllowed(pid, "medical.revive") or lib.isAllowed(pid, "admin.revive") then
+        return true
     end
     return false
 end

@@ -34,6 +34,10 @@ PermissionsConfig = {
                 "chat.staff",
             },
         },
+        -- radio.gov / radio.ems gate the reserved channels in americasm-voice-ui
+        -- (VoiceUiConfig.restrictedChannels). door.police, armory.access and vip.slots are not
+        -- checked by any bundled resource; they are defined for server owners' own resources,
+        -- e.g. exports["americasm-permissions"]:IsAllowed(src, "door.police").
         police = {
             inherits = { "user" },
             permissions = {

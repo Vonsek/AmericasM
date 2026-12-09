@@ -247,22 +247,37 @@ pub fn select_best_edge_webview_runtime_in_roots(roots: &[PathBuf]) -> Option<Ed
     best
 }
 
-/// Discovers the highest-version installed Microsoft Edge WebView2 Runtime across standard
-/// Windows system and per-user roots (`ProgramFiles(x86)`, `ProgramFiles`, `LOCALAPPDATA`).
+/// Picks the WebView2 runtime from the admin-writable machine roots first. The user-writable
+/// per-user roots are used only when no machine-wide runtime exists, so a same-user process cannot
+/// plant a higher "version" under `%LOCALAPPDATA%` to get its DLL loaded instead.
+pub fn select_edge_webview_runtime_preferring_machine(
+    machine_roots: &[PathBuf],
+    user_roots: &[PathBuf],
+) -> Option<EdgeWebViewRuntime> {
+    select_best_edge_webview_runtime_in_roots(machine_roots)
+        .or_else(|| select_best_edge_webview_runtime_in_roots(user_roots))
+}
+
+/// Discovers the installed Microsoft Edge WebView2 Runtime: the highest version under the
+/// machine-wide roots (`ProgramFiles(x86)`, `ProgramFiles`), else the per-user `LOCALAPPDATA` root.
 pub fn discover_edge_webview_runtime() -> Option<EdgeWebViewRuntime> {
-    let mut roots = Vec::with_capacity(3);
-    for var in ["ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"] {
-        if let Some(base) = std::env::var_os(var) {
-            let candidate = PathBuf::from(base)
-                .join("Microsoft")
-                .join("EdgeWebView")
-                .join("Application");
-            if candidate.is_absolute() && !roots.iter().any(|r| r == &candidate) {
-                roots.push(candidate);
-            }
+    let root_for = |var: &str| -> Option<PathBuf> {
+        let candidate = PathBuf::from(std::env::var_os(var)?)
+            .join("Microsoft")
+            .join("EdgeWebView")
+            .join("Application");
+        candidate.is_absolute().then_some(candidate)
+    };
+    let mut machine_roots: Vec<PathBuf> = Vec::with_capacity(2);
+    for var in ["ProgramFiles(x86)", "ProgramFiles"] {
+        if let Some(candidate) = root_for(var)
+            && !machine_roots.contains(&candidate)
+        {
+            machine_roots.push(candidate);
         }
     }
-    select_best_edge_webview_runtime_in_roots(&roots)
+    let user_roots: Vec<PathBuf> = root_for("LOCALAPPDATA").into_iter().collect();
+    select_edge_webview_runtime_preferring_machine(&machine_roots, &user_roots)
 }
 
 /// Lock-free command sent from Rust/Lua to the dedicated `americasm-nui-sta` thread.
@@ -783,6 +798,9 @@ mod win_impl {
     unsafe extern "system" {
         fn GetKeyState(n_virt_key: i32) -> i16;
         fn EnableWindow(hwnd: HWND, enable: BOOL) -> BOOL;
+        fn GetFocus() -> HWND;
+        fn SetFocus(hwnd: HWND) -> HWND;
+        fn IsChild(hwnd_parent: HWND, hwnd: HWND) -> BOOL;
         fn GetRegisteredRawInputDevices(
             p_raw_input_devices: *mut super::RawInputDeviceRecord,
             pui_num_devices: *mut u32,
@@ -929,6 +947,65 @@ mod win_impl {
         data4: [0x92, 0xEB, 0x47, 0xEE, 0x3F, 0xA9, 0x6E, 0xAB],
     };
 
+    // Handler interface IIDs (WebView2.h). A `CallbackHandler` answers QueryInterface only for
+    // `IUnknown` and the one IID it was created with.
+
+    /// `ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler` `{4e8a3389-c9d8-4bd2-b6b5-124fee6cc14d}`.
+    const IID_ENVIRONMENT_COMPLETED_HANDLER: Guid = Guid {
+        data1: 0x4E8A_3389,
+        data2: 0xC9D8,
+        data3: 0x4BD2,
+        data4: [0xB6, 0xB5, 0x12, 0x4F, 0xEE, 0x6C, 0xC1, 0x4D],
+    };
+
+    /// `ICoreWebView2CreateCoreWebView2ControllerCompletedHandler` `{6c4819f3-c9b7-4260-8127-c9f5bde7f68c}`.
+    const IID_CONTROLLER_COMPLETED_HANDLER: Guid = Guid {
+        data1: 0x6C48_19F3,
+        data2: 0xC9B7,
+        data3: 0x4260,
+        data4: [0x81, 0x27, 0xC9, 0xF5, 0xBD, 0xE7, 0xF6, 0x8C],
+    };
+
+    /// `ICoreWebView2WebResourceRequestedEventHandler` `{ab00b74c-15f1-4646-80e8-e76341d25d71}`.
+    const IID_ICOREWEBVIEW2_WEB_RESOURCE_REQUESTED_EVENT_HANDLER: Guid = Guid {
+        data1: 0xAB00_B74C,
+        data2: 0x15F1,
+        data3: 0x4646,
+        data4: [0x80, 0xE8, 0xE7, 0x63, 0x41, 0xD2, 0x5D, 0x71],
+    };
+
+    /// `ICoreWebView2NavigationStartingEventHandler` `{9adbe429-f36d-432b-9ddc-f8881fbd76e3}`.
+    const IID_ICOREWEBVIEW2_NAVIGATION_STARTING_EVENT_HANDLER: Guid = Guid {
+        data1: 0x9ADB_E429,
+        data2: 0xF36D,
+        data3: 0x432B,
+        data4: [0x9D, 0xDC, 0xF8, 0x88, 0x1F, 0xBD, 0x76, 0xE3],
+    };
+
+    /// `ICoreWebView2NewWindowRequestedEventHandler` `{d4c185fe-c81c-4989-97af-2d3fa7ab5651}`.
+    const IID_ICOREWEBVIEW2_NEW_WINDOW_REQUESTED_EVENT_HANDLER: Guid = Guid {
+        data1: 0xD4C1_85FE,
+        data2: 0xC81C,
+        data3: 0x4989,
+        data4: [0x97, 0xAF, 0x2D, 0x3F, 0xA7, 0xAB, 0x56, 0x51],
+    };
+
+    /// `ICoreWebView2WebMessageReceivedEventHandler` `{57213f19-00e6-49fa-8e07-898ea01ecbd2}`.
+    const IID_ICOREWEBVIEW2_WEB_MESSAGE_RECEIVED_EVENT_HANDLER: Guid = Guid {
+        data1: 0x5721_3F19,
+        data2: 0x00E6,
+        data3: 0x49FA,
+        data4: [0x8E, 0x07, 0x89, 0x8E, 0xA0, 0x1E, 0xCB, 0xD2],
+    };
+
+    /// `ICoreWebView2AcceleratorKeyPressedEventHandler` `{b29c7e28-fa79-41a8-8e44-65811c76dcb2}`.
+    const IID_ICOREWEBVIEW2_ACCELERATOR_KEY_PRESSED_EVENT_HANDLER: Guid = Guid {
+        data1: 0xB29C_7E28,
+        data2: 0xFA79,
+        data3: 0x41A8,
+        data4: [0x8E, 0x44, 0x65, 0x81, 0x1C, 0x76, 0xDC, 0xB2],
+    };
+
     #[repr(C)]
     #[derive(Copy, Clone)]
     struct EventRegistrationToken {
@@ -978,6 +1055,22 @@ mod win_impl {
             unsafe {
                 ((*(*obj).vtbl).add_ref)(ptr);
             }
+        }
+    }
+
+    /// Owns one COM reference and releases it when dropped (for pointers captured by handlers).
+    /// Read it with [`ComRefGuard::get`] inside closures so the whole guard is captured.
+    struct ComRefGuard(*mut c_void);
+
+    impl ComRefGuard {
+        fn get(&self) -> *mut c_void {
+            self.0
+        }
+    }
+
+    impl Drop for ComRefGuard {
+        fn drop(&mut self) {
+            unsafe { com_release(self.0) };
         }
     }
 
@@ -1090,7 +1183,8 @@ mod win_impl {
         remove_frame_navigation_completed: *const c_void,
         add_script_dialog_opening: *const c_void,
         remove_script_dialog_opening: *const c_void,
-        add_permission_requested: *const c_void,
+        add_permission_requested:
+            unsafe extern "system" fn(*mut c_void, *mut c_void, *mut EventRegistrationToken) -> HResult,
         remove_permission_requested: *const c_void,
         add_process_failed: *const c_void,
         remove_process_failed: *const c_void,
@@ -1212,6 +1306,94 @@ mod win_impl {
         put_cancel: unsafe extern "system" fn(*mut c_void, BOOL) -> HResult,
     }
 
+    /// `ICoreWebView2_4` `{20d02d59-6df2-42dc-bd06-f98a694b1302}`.
+    const IID_ICOREWEBVIEW2_4: Guid = Guid {
+        data1: 0x20D0_2D59,
+        data2: 0x6DF2,
+        data3: 0x42DC,
+        data4: [0xBD, 0x06, 0xF9, 0x8A, 0x69, 0x4B, 0x13, 0x02],
+    };
+
+    /// `ICoreWebView2DownloadStartingEventHandler` `{efedc989-c396-41ca-83f7-07f845a55724}`.
+    const IID_ICOREWEBVIEW2_DOWNLOAD_STARTING_EVENT_HANDLER: Guid = Guid {
+        data1: 0xEFED_C989,
+        data2: 0xC396,
+        data3: 0x41CA,
+        data4: [0x83, 0xF7, 0x07, 0xF8, 0x45, 0xA5, 0x57, 0x24],
+    };
+
+    /// `ICoreWebView2PermissionRequestedEventHandler` `{15e1c6a3-c72a-4df3-91d7-d097fbec6bfd}`.
+    const IID_ICOREWEBVIEW2_PERMISSION_REQUESTED_EVENT_HANDLER: Guid = Guid {
+        data1: 0x15E1_C6A3,
+        data2: 0xC72A,
+        data3: 0x4DF3,
+        data4: [0x91, 0xD7, 0xD0, 0x97, 0xFB, 0xEC, 0x6B, 0xFD],
+    };
+
+    /// `COREWEBVIEW2_PERMISSION_STATE_DENY`.
+    const COREWEBVIEW2_PERMISSION_STATE_DENY: i32 = 2;
+
+    /// `ICoreWebView2_4` = `ICoreWebView2` + `_2` + `_3` + `_4` slots (WebView2.h order).
+    #[repr(C)]
+    struct ICoreWebView2_4Vtbl {
+        base: ICoreWebView2Vtbl,
+        add_window_close_requested: *const c_void,
+        remove_window_close_requested: *const c_void,
+        // ICoreWebView2_2
+        add_web_resource_response_received: *const c_void,
+        remove_web_resource_response_received: *const c_void,
+        navigate_with_web_resource_request: *const c_void,
+        add_dom_content_loaded: *const c_void,
+        remove_dom_content_loaded: *const c_void,
+        get_cookie_manager: *const c_void,
+        get_environment: *const c_void,
+        // ICoreWebView2_3
+        try_suspend: *const c_void,
+        resume: *const c_void,
+        get_is_suspended: *const c_void,
+        set_virtual_host_name_to_folder_mapping: *const c_void,
+        clear_virtual_host_name_to_folder_mapping: *const c_void,
+        // ICoreWebView2_4
+        add_frame_created: *const c_void,
+        remove_frame_created: *const c_void,
+        add_download_starting:
+            unsafe extern "system" fn(*mut c_void, *mut c_void, *mut EventRegistrationToken) -> HResult,
+        remove_download_starting: *const c_void,
+    }
+
+    #[repr(C)]
+    struct ICoreWebView2DownloadStartingEventArgsVtbl {
+        base: IUnknownVtbl,
+        get_download_operation: *const c_void,
+        get_cancel: *const c_void,
+        put_cancel: unsafe extern "system" fn(*mut c_void, BOOL) -> HResult,
+    }
+
+    #[repr(C)]
+    struct ICoreWebView2PermissionRequestedEventArgsVtbl {
+        base: IUnknownVtbl,
+        get_uri: *const c_void,
+        get_permission_kind: *const c_void,
+        get_is_user_initiated: *const c_void,
+        get_state: *const c_void,
+        put_state: unsafe extern "system" fn(*mut c_void, i32) -> HResult,
+    }
+
+    // Compile-time ABI guards for the slots above (indexes from WebView2.h 1.0.2903.40).
+    const _: () = {
+        const PTR: usize = std::mem::size_of::<*const c_void>();
+        assert!(std::mem::offset_of!(ICoreWebView2Vtbl, add_permission_requested) == 23 * PTR);
+        assert!(std::mem::size_of::<ICoreWebView2Vtbl>() == 59 * PTR);
+        assert!(std::mem::offset_of!(ICoreWebView2_4Vtbl, add_download_starting) == 75 * PTR);
+        assert!(
+            std::mem::offset_of!(ICoreWebView2DownloadStartingEventArgsVtbl, put_cancel) == 5 * PTR
+        );
+        assert!(
+            std::mem::offset_of!(ICoreWebView2PermissionRequestedEventArgsVtbl, put_state)
+                == 7 * PTR
+        );
+    };
+
     #[repr(C)]
     struct ICoreWebView2NewWindowRequestedEventArgsVtbl {
         base: IUnknownVtbl,
@@ -1235,6 +1417,8 @@ mod win_impl {
     struct CallbackHandler<A: 'static, B: 'static> {
         vtbl: *const CallbackHandlerVtbl<A, B>,
         refs: AtomicU32,
+        /// The one WebView2 handler interface this object implements (besides `IUnknown`).
+        iid: Guid,
         func: Box<dyn FnMut(A, B) -> HResult>,
     }
 
@@ -1248,10 +1432,11 @@ mod win_impl {
             invoke: Self::invoke,
         };
 
-        fn into_com_ptr<F: FnMut(A, B) -> HResult + 'static>(f: F) -> *mut c_void {
+        fn into_com_ptr<F: FnMut(A, B) -> HResult + 'static>(iid: Guid, f: F) -> *mut c_void {
             let obj = Box::new(Self {
                 vtbl: &Self::VTBL,
                 refs: AtomicU32::new(1),
+                iid,
                 func: Box::new(f),
             });
             Box::into_raw(obj) as *mut c_void
@@ -1265,19 +1450,24 @@ mod win_impl {
             if ppv.is_null() {
                 return E_NOINTERFACE;
             }
-            if !riid.is_null() && unsafe { *riid } == IID_IUNKNOWN {
+            unsafe {
+                *ppv = ptr::null_mut();
+            }
+            if riid.is_null() {
+                return E_NOINTERFACE;
+            }
+            let me = unsafe { &*(this as *const Self) };
+            let requested = unsafe { *riid };
+            // Never claim IAgileObject, IMarshal or any other interface: they would let COM call
+            // this STA-bound object from another thread or through slots it does not have.
+            if requested == IID_IUNKNOWN || requested == me.iid {
                 unsafe {
                     *ppv = this;
                     Self::add_ref(this);
                 }
                 return S_OK;
             }
-            // WebView2 invokes handlers through its known single-method callback interface.
-            unsafe {
-                *ppv = this;
-                Self::add_ref(this);
-            }
-            S_OK
+            E_NOINTERFACE
         }
 
         unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
@@ -1537,6 +1727,16 @@ mod win_impl {
                 // Keep the WebView2 child window disabled whenever unfocused so its internal
                 // Chromium child HWND can never steal Win32 keyboard focus from the game/overlay.
                 let _ = EnableWindow(self.child_hwnd, BOOL::from(focused));
+                // Hand Win32 keyboard focus back to the game, so a released NUI never keeps the
+                // keyboard.
+                if !focused && !self.parent_hwnd.is_null() {
+                    let cur_focus = GetFocus();
+                    if !cur_focus.is_null()
+                        && (cur_focus == self.child_hwnd || IsChild(self.child_hwnd, cur_focus) != 0)
+                    {
+                        let _ = SetFocus(self.parent_hwnd);
+                    }
+                }
             }
         }
 
@@ -1723,7 +1923,7 @@ mod win_impl {
                 com_release(controller);
                 return;
             }
-            com_add_ref(webview);
+            // `get_CoreWebView2` already returned an AddRef'd pointer; `StaRuntime::drop` releases it.
 
             let (allow_devtools, resolver, cb_tx) = {
                 let mut rt = rt_rc.borrow_mut();
@@ -1770,12 +1970,14 @@ mod win_impl {
 
             // WebResourceRequested handler: serve ONLY verified BLAKE3+CSP virtual-host assets.
             com_add_ref(env);
-            let env_for_req = env;
+            // Released when WebView2 destroys the handler (the closure owns the guard).
+            let env_guard = ComRefGuard(env);
             let res_handler =
-                CallbackHandler::<*mut c_void, *mut c_void>::into_com_ptr(move |_sender, args| {
+                CallbackHandler::<*mut c_void, *mut c_void>::into_com_ptr(IID_ICOREWEBVIEW2_WEB_RESOURCE_REQUESTED_EVENT_HANDLER, move |_sender, args| {
                 if args.is_null() {
                     return S_OK;
                 }
+                let env_for_req = env_guard.get();
                 let args_vtbl = *(args as *const *const ICoreWebView2WebResourceRequestedEventArgsVtbl);
                 let mut req: *mut c_void = ptr::null_mut();
                 if ((*args_vtbl).get_request)(args, &mut req) != S_OK || req.is_null() {
@@ -1796,8 +1998,10 @@ mod win_impl {
                     && let Ok(asset) = (resolver)(&uri)
                 {
                     let stream = SHCreateMemStream(asset.body.as_ptr(), asset.body.len() as u32);
+                    // Sandboxed frames have an opaque origin, so their CORS-mode loads (fonts) need
+                    // an explicit allow. Every virtual-host asset is public resource data.
                     let headers = format!(
-                        "Content-Type: {}\r\nContent-Security-Policy: {}\r\nX-Content-Type-Options: {}\r\nReferrer-Policy: {}\r\nCache-Control: no-store",
+                        "Content-Type: {}\r\nContent-Security-Policy: {}\r\nX-Content-Type-Options: {}\r\nReferrer-Policy: {}\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *",
                         asset.content_type,
                         asset.csp_header,
                         asset.x_content_type_options,
@@ -1844,7 +2048,7 @@ mod win_impl {
 
             // NavigationStarting handler: hard-cancel any non-virtual-host navigation.
             let nav_handler =
-                CallbackHandler::<*mut c_void, *mut c_void>::into_com_ptr(move |_sender, args| {
+                CallbackHandler::<*mut c_void, *mut c_void>::into_com_ptr(IID_ICOREWEBVIEW2_NAVIGATION_STARTING_EVENT_HANDLER, move |_sender, args| {
                 if args.is_null() {
                     return S_OK;
                 }
@@ -1866,7 +2070,7 @@ mod win_impl {
 
             // NewWindowRequested handler: unconditionally block all popups.
             let popup_handler =
-                CallbackHandler::<*mut c_void, *mut c_void>::into_com_ptr(move |_sender, args| {
+                CallbackHandler::<*mut c_void, *mut c_void>::into_com_ptr(IID_ICOREWEBVIEW2_NEW_WINDOW_REQUESTED_EVENT_HANDLER, move |_sender, args| {
                 if !args.is_null() {
                     let args_vtbl =
                         *(args as *const *const ICoreWebView2NewWindowRequestedEventArgsVtbl);
@@ -1877,9 +2081,47 @@ mod win_impl {
             let _ = ((*wv_vtbl).add_new_window_requested)(webview, popup_handler, &mut tok);
             com_release(popup_handler);
 
+            // PermissionRequested: deny every permission (mic, camera, geolocation, clipboard...).
+            let perm_handler = CallbackHandler::<*mut c_void, *mut c_void>::into_com_ptr(
+                IID_ICOREWEBVIEW2_PERMISSION_REQUESTED_EVENT_HANDLER,
+                move |_sender, args| {
+                    if !args.is_null() {
+                        let args_vtbl =
+                            *(args as *const *const ICoreWebView2PermissionRequestedEventArgsVtbl);
+                        let _ = ((*args_vtbl).put_state)(args, COREWEBVIEW2_PERMISSION_STATE_DENY);
+                    }
+                    S_OK
+                },
+            );
+            let _ = ((*wv_vtbl).add_permission_requested)(webview, perm_handler, &mut tok);
+            com_release(perm_handler);
+
+            // DownloadStarting (ICoreWebView2_4): cancel every download. blob:/data: links bypass
+            // WebResourceRequested and CSP and would otherwise land in the user's Downloads folder.
+            let mut wv4: *mut c_void = ptr::null_mut();
+            if ((*wv_vtbl).base.query_interface)(webview, &IID_ICOREWEBVIEW2_4, &mut wv4) == S_OK
+                && !wv4.is_null()
+            {
+                let wv4_vtbl = *(wv4 as *const *const ICoreWebView2_4Vtbl);
+                let download_handler = CallbackHandler::<*mut c_void, *mut c_void>::into_com_ptr(
+                    IID_ICOREWEBVIEW2_DOWNLOAD_STARTING_EVENT_HANDLER,
+                    move |_sender, args| {
+                        if !args.is_null() {
+                            let args_vtbl =
+                                *(args as *const *const ICoreWebView2DownloadStartingEventArgsVtbl);
+                            let _ = ((*args_vtbl).put_cancel)(args, 1);
+                        }
+                        S_OK
+                    },
+                );
+                let _ = ((*wv4_vtbl).add_download_starting)(wv4, download_handler, &mut tok);
+                com_release(download_handler);
+                com_release(wv4);
+            }
+
             // WebMessageReceived handler: verify origin + XSS + bounds and forward to mpsc.
             let msg_handler =
-                CallbackHandler::<*mut c_void, *mut c_void>::into_com_ptr(move |_sender, args| {
+                CallbackHandler::<*mut c_void, *mut c_void>::into_com_ptr(IID_ICOREWEBVIEW2_WEB_MESSAGE_RECEIVED_EVENT_HANDLER, move |_sender, args| {
                 if args.is_null() {
                     return S_OK;
                 }
@@ -1911,7 +2153,7 @@ mod win_impl {
             // Shift+Esc (emergency NUI focus release) even when WebView2 child HWND holds focus!
             let parent_hwnd_for_keys = rt_rc.borrow().parent_hwnd;
             let accel_handler =
-                CallbackHandler::<*mut c_void, *mut c_void>::into_com_ptr(move |_sender, args| {
+                CallbackHandler::<*mut c_void, *mut c_void>::into_com_ptr(IID_ICOREWEBVIEW2_ACCELERATOR_KEY_PRESSED_EVENT_HANDLER, move |_sender, args| {
                     if args.is_null() {
                         return S_OK;
                     }
@@ -2086,7 +2328,7 @@ mod win_impl {
                 let user_data_w = to_wide(&PathBuf::from(&config.user_data_folder).to_string_lossy());
                 let rt_for_env = Rc::clone(&rt_rc);
                 let env_handler =
-                    CallbackHandler::<HResult, *mut c_void>::into_com_ptr(move |hr, env| {
+                    CallbackHandler::<HResult, *mut c_void>::into_com_ptr(IID_ENVIRONMENT_COMPLETED_HANDLER, move |hr, env| {
                         if hr != S_OK || env.is_null() {
                             return S_OK;
                         }
@@ -2097,6 +2339,7 @@ mod win_impl {
                         let rt_for_ctrl = Rc::clone(&rt_for_env);
                         let env_copy = env;
                         let ctrl_handler = CallbackHandler::<HResult, *mut c_void>::into_com_ptr(
+                            IID_CONTROLLER_COMPLETED_HANDLER,
                             move |hr2, ctrl| {
                                 if hr2 == S_OK && !ctrl.is_null() {
                                     setup_webview_instance(Rc::clone(&rt_for_ctrl), env_copy, ctrl);
@@ -2173,8 +2416,10 @@ mod win_impl {
                 });
                 drop(rt_rc);
                 sta_hwnd_bg.store(0, Ordering::Release);
+                // `loader_mod` stays loaded on purpose: in DirectRuntime mode it is
+                // EmbeddedBrowserWebView.dll itself, and the runtime can still own objects and
+                // threads after `Close()`. Unloading it here can crash the game on exit.
                 unsafe {
-                    FreeLibrary(loader_mod);
                     if com_inited {
                         CoUninitialize();
                     }
@@ -2192,5 +2437,113 @@ mod win_impl {
             sta_hwnd: sta_hwnd_slot,
             thread: Some(handle),
         })
+    }
+
+    #[cfg(test)]
+    mod com_ref_guard_regression {
+        use std::ffi::c_void;
+
+        use windows_sys::Win32::Foundation::S_OK;
+
+        use super::{CallbackHandler, ComRefGuard, Guid, IUnknownVtbl, com_add_ref, com_release};
+
+        const IID_TEST_HANDLER: Guid = Guid {
+            data1: 0x6A1D_0F42,
+            data2: 0x3B7C,
+            data3: 0x4E59,
+            data4: [0x9C, 0x21, 0x5D, 0x88, 0x0E, 0x17, 0xA4, 0x63],
+        };
+
+        /// AddRefs `p` and returns the new count (the caller releases it again).
+        fn add_ref_count(p: *mut c_void) -> u32 {
+            unsafe {
+                let vtbl = *(p as *const *const IUnknownVtbl);
+                ((*vtbl).add_ref)(p)
+            }
+        }
+
+        #[test]
+        fn nui_08_captured_com_ref_is_released_when_the_handler_dies() {
+            let target = CallbackHandler::<*mut c_void, *mut c_void>::into_com_ptr(
+                IID_TEST_HANDLER,
+                |_sender, _args| S_OK,
+            );
+            unsafe { com_add_ref(target) }; // refs = 2: one is owned by the guard below
+            let guard = ComRefGuard(target);
+            let owner = CallbackHandler::<*mut c_void, *mut c_void>::into_com_ptr(
+                IID_TEST_HANDLER,
+                move |_sender, _args| {
+                    let _p = guard.get();
+                    S_OK
+                },
+            );
+            assert_eq!(add_ref_count(target), 3, "the guard must hold its reference while the handler lives");
+            unsafe { com_release(target) };
+            unsafe { com_release(owner) }; // handler refs 1 -> 0: drops the closure and the guard
+            assert_eq!(add_ref_count(target), 2, "dropping the handler must release the captured reference");
+            unsafe {
+                com_release(target);
+                com_release(target);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod com_handler_regression {
+        use std::ffi::c_void;
+
+        use windows_sys::Win32::Foundation::{E_NOINTERFACE, S_OK};
+
+        use super::{CallbackHandler, Guid, HResult, IID_IUNKNOWN, IUnknownVtbl, com_release};
+
+        const IID_TEST_HANDLER: Guid = Guid {
+            data1: 0x1D5E_0A77,
+            data2: 0x52C4,
+            data3: 0x4F0B,
+            data4: [0x8A, 0x3E, 0x61, 0x09, 0xD2, 0x4C, 0x7B, 0x15],
+        };
+        /// `IAgileObject` `{94ea2b94-e9cc-49e0-c0ff-ee64ca8f5b90}`.
+        const IID_IAGILE_OBJECT: Guid = Guid {
+            data1: 0x94EA_2B94,
+            data2: 0xE9CC,
+            data3: 0x49E0,
+            data4: [0xC0, 0xFF, 0xEE, 0x64, 0xCA, 0x8F, 0x5B, 0x90],
+        };
+        /// `IMarshal` `{00000003-0000-0000-c000-000000000046}`.
+        const IID_IMARSHAL: Guid = Guid {
+            data1: 0x0000_0003,
+            data2: 0x0000,
+            data3: 0x0000,
+            data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+        };
+
+        fn query(obj: *mut c_void, iid: &Guid) -> (HResult, *mut c_void) {
+            let mut out: *mut c_void = obj; // non-null sentinel: a refused QI must null it
+            let hr = unsafe {
+                let vtbl = *(obj as *const *const IUnknownVtbl);
+                ((*vtbl).query_interface)(obj, iid, &mut out)
+            };
+            (hr, out)
+        }
+
+        #[test]
+        fn nui_07_qi_answers_only_iunknown_and_the_handler_iid() {
+            let obj = CallbackHandler::<*mut c_void, *mut c_void>::into_com_ptr(
+                IID_TEST_HANDLER,
+                |_sender, _args| S_OK,
+            );
+            for refused in [IID_IAGILE_OBJECT, IID_IMARSHAL] {
+                let (hr, out) = query(obj, &refused);
+                assert_eq!(hr, E_NOINTERFACE);
+                assert!(out.is_null());
+            }
+            for accepted in [IID_IUNKNOWN, IID_TEST_HANDLER] {
+                let (hr, out) = query(obj, &accepted);
+                assert_eq!(hr, S_OK);
+                assert_eq!(out, obj);
+                unsafe { com_release(out) };
+            }
+            unsafe { com_release(obj) };
+        }
     }
 }

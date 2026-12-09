@@ -57,6 +57,9 @@ static OVERLAY_HOOKS_INSTALLED: AtomicBool = AtomicBool::new(false);
 static NUI_HAS_FOCUS: AtomicBool = AtomicBool::new(false);
 static NUI_HAS_CURSOR: AtomicBool = AtomicBool::new(false);
 static NUI_KEEP_INPUT: AtomicBool = AtomicBool::new(false);
+/// Set when a `Shift+Esc` release could not be queued under a lock; [`drain_pending_commands`]
+/// turns it into [`OverlayCommand::EmergencyReleaseNuiFocus`].
+static NUI_EMERGENCY_RELEASE_PENDING: AtomicBool = AtomicBool::new(false);
 static GAME_PAUSED: AtomicBool = AtomicBool::new(false);
 static MEASURED_FPS: AtomicU32 = AtomicU32::new(0);
 static CAPTURED_GAME_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -300,6 +303,14 @@ pub fn set_nui_focus_state(has_focus: bool, has_cursor: bool, keep_input: bool) 
     NUI_KEEP_INPUT.store(keep_input, Ordering::Release);
 }
 
+/// Lock-free `Shift+Esc` path: stops routing input to the NUI at once and queues the full release
+/// for the next [`drain_pending_commands`], even while `overlay_state_lock()` or `runtime_lock()`
+/// is busy.
+pub fn request_emergency_nui_release() {
+    set_nui_focus_state(false, false, false);
+    NUI_EMERGENCY_RELEASE_PENDING.store(true, Ordering::Release);
+}
+
 /// Returns the live game window `HWND` captured from D3D12 `IDXGISwapChain::GetDesc`, or `0`.
 pub fn captured_game_hwnd() -> usize {
     let raw = CAPTURED_GAME_HWND.load(Ordering::Acquire);
@@ -520,10 +531,16 @@ pub fn trigger_directory_refresh() {
 
 /// Drains queued [`OverlayCommand`]s produced by mouse/keyboard input for execution in `runtime`.
 pub fn drain_pending_commands() -> Vec<OverlayCommand> {
-    let Ok(mut st) = overlay_state_lock().try_lock() else {
-        return Vec::new();
+    let mut out = match overlay_state_lock().try_lock() {
+        Ok(mut st) => std::mem::take(&mut st.pending_commands),
+        Err(_) => Vec::new(),
     };
-    std::mem::take(&mut st.pending_commands)
+    if NUI_EMERGENCY_RELEASE_PENDING.swap(false, Ordering::AcqRel)
+        && !out.contains(&OverlayCommand::EmergencyReleaseNuiFocus)
+    {
+        out.push(OverlayCommand::EmergencyReleaseNuiFocus);
+    }
+    out
 }
 
 /// Computes the capped logical software-canvas resolution for the D3D12 overlay.
@@ -556,6 +573,11 @@ pub fn handle_live_wndproc_message(
         return false;
     }
     let Ok(mut st) = overlay_state_lock().try_lock() else {
+        // The Present thread holds the lock while rasterizing: never drop the escape hatch.
+        if msg == crate::overlay_input::WM_APP_NUI_SHIFT_ESC {
+            request_emergency_nui_release();
+            return true;
+        }
         return false;
     };
     let canvas_size = (st.canvas.width, st.canvas.height);
@@ -1830,5 +1852,30 @@ mod d3d12_regression_tests {
     #[test]
     fn transition_barrier_release_does_not_leak_com_refcount() {
         d3d12_backend::assert_transition_barrier_zero_com_leak();
+    }
+}
+
+#[cfg(test)]
+mod nui_emergency_release_tests {
+    use std::sync::atomic::Ordering;
+
+    use super::{
+        NUI_HAS_FOCUS, drain_pending_commands, overlay_state_lock, request_emergency_nui_release,
+        set_nui_focus_state,
+    };
+    use crate::overlay_ui::OverlayCommand;
+
+    #[test]
+    fn nui_05_shift_esc_survives_overlay_lock_contention() {
+        set_nui_focus_state(true, true, false);
+        // Simulate the Present thread rasterizing while Shift+Esc arrives.
+        let held = overlay_state_lock().lock().expect("overlay lock");
+        request_emergency_nui_release();
+        assert!(!NUI_HAS_FOCUS.load(Ordering::Acquire));
+        let cmds = drain_pending_commands(); // try_lock fails: this thread holds the lock
+        drop(held);
+        assert!(cmds.contains(&OverlayCommand::EmergencyReleaseNuiFocus));
+        // Delivered exactly once.
+        assert!(!drain_pending_commands().contains(&OverlayCommand::EmergencyReleaseNuiFocus));
     }
 }

@@ -14,8 +14,9 @@ pub mod security;
 pub mod webview2;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use americasm_proto::ShopKind;
 pub use americasm_resources::NuiLayer;
@@ -56,6 +57,9 @@ const MAX_OUTBOUND_QUEUE: usize = 256;
 
 /// Maximum queued inbound test/headless callbacks before dropping oldest.
 const MAX_INBOUND_QUEUE: usize = 128;
+
+/// After a user `Shift+Esc`, no resource may take NUI focus back for this long.
+pub const EMERGENCY_FOCUS_LOCKOUT: Duration = Duration::from_secs(10);
 
 /// Errors returned by NUI security, multi-frame host, callback, or RP-lock guards.
 #[derive(Debug, Error, Eq, PartialEq)]
@@ -152,6 +156,14 @@ pub struct MountedNuiFrame {
 /// Callback handler signature for `RegisterNuiCallback`.
 pub type NuiCallbackFn = Arc<dyn Fn(&str) -> Result<String, NuiError> + Send + Sync>;
 
+/// Per-server WebView2 user-data folder `<nui_cache_root>\srv-<16 hex>` so `localStorage`,
+/// IndexedDB, cookies and autofill written by one server's NUI are never visible to another.
+pub fn nui_profile_dir_for_server(nui_cache_root: &Path, server_endpoint: &str) -> PathBuf {
+    let key = server_endpoint.trim().to_ascii_lowercase();
+    let hex = blake3::hash(key.as_bytes()).to_hex().to_string();
+    nui_cache_root.join(format!("srv-{}", &hex[..16]))
+}
+
 /// Manages the WebView2 NUI overlay lifecycle, multi-frame stacking (`MAX_ACTIVE_NUI_FRAMES = 16`),
 /// exclusive Focus Lease ownership, outbound `SendNUIMessage` queue, `RegisterNUICallback`
 /// dispatch, and RP-locked character/shop UI guards.
@@ -168,6 +180,8 @@ pub struct NuiManager {
     outbound_messages: VecDeque<String>,
     outbound_resource_messages: VecDeque<(String, String)>,
     inbound_queue: VecDeque<NuiCallbackRequest>,
+    /// Focus grants are ignored until this instant (set by a user `Shift+Esc`).
+    focus_lockout_until: Option<Instant>,
 }
 
 impl Default for NuiManager {
@@ -242,6 +256,7 @@ impl NuiManager {
             outbound_messages: VecDeque::with_capacity(64),
             outbound_resource_messages: VecDeque::with_capacity(64),
             inbound_queue: VecDeque::with_capacity(16),
+            focus_lockout_until: None,
         }
     }
 
@@ -311,6 +326,18 @@ impl NuiManager {
                 false
             }
         }
+    }
+
+    /// Stops the live WebView2 backend (before re-attaching with another server's profile).
+    /// The STA thread is joined on a helper thread: joining here could block the game thread on
+    /// the cross-thread child `HWND` teardown.
+    pub fn detach_live_webview2(&mut self) {
+        if let Some(bridge) = self.bridge.take() {
+            let _ = std::thread::Builder::new()
+                .name("americasm-nui-detach".to_owned())
+                .spawn(move || drop(bridge));
+        }
+        self.surface.backend = NuiBackendMode::HeadlessFallback;
     }
 
     /// Returns the loaded WebView2 backend/version string or the exact fallback failure reason.
@@ -500,6 +527,21 @@ impl NuiManager {
 
     /// Sets NUI focus & cursor routing with explicit **Focus Lease Ownership** attributed to `resource`.
     pub fn set_nui_focus_for(&mut self, resource: &str, has_focus: bool, has_cursor: bool) {
+        self.set_nui_focus_for_at(resource, has_focus, has_cursor, Instant::now());
+    }
+
+    /// [`Self::set_nui_focus_for`] with an explicit clock. Focus grants are ignored while the
+    /// [`EMERGENCY_FOCUS_LOCKOUT`] after a user `Shift+Esc` runs; releases always apply.
+    pub fn set_nui_focus_for_at(
+        &mut self,
+        resource: &str,
+        has_focus: bool,
+        has_cursor: bool,
+        now: Instant,
+    ) {
+        if (has_focus || has_cursor) && self.focus_lockout_until.is_some_and(|until| now < until) {
+            return;
+        }
         if has_focus || has_cursor {
             self.focus_owner = Some(resource.to_owned());
             self.focus.has_focus = has_focus;
@@ -525,6 +567,7 @@ impl NuiManager {
     /// Unblockable emergency escape hatch (`Shift+Esc`): immediately clears NUI focus, cursor,
     /// `keep_input`, and focus owner, restoring click-through `WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`.
     pub fn emergency_release_focus(&mut self) {
+        self.focus_lockout_until = None;
         self.focus.has_focus = false;
         self.focus.has_cursor = false;
         self.focus.keep_input = false;
@@ -532,6 +575,13 @@ impl NuiManager {
         self.focus.visible = !self.mounted_frames.is_empty();
         self.focus_owner = None;
         self.sync_focus_to_backend();
+    }
+
+    /// User-pressed `Shift+Esc`: [`Self::emergency_release_focus`] plus an
+    /// [`EMERGENCY_FOCUS_LOCKOUT`] during which no resource can take focus back.
+    pub fn user_emergency_release_focus_at(&mut self, now: Instant) {
+        self.emergency_release_focus();
+        self.focus_lockout_until = Some(now + EMERGENCY_FOCUS_LOCKOUT);
     }
 
     /// Forwards game window resize/move dimensions (`WM_SIZE` / `WM_MOVE`) to the compositor surface.

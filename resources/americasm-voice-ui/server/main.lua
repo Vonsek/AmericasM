@@ -58,13 +58,31 @@ local function setPlayerRange(playerId, rangeId)
     return true, spec.label .. " (" .. tostring(spec.meters) .. "m)"
 end
 
-local function setPlayerRadio(playerId, freq)
+local function canUseRadioChannel(pid, freq)
+    local list = VoiceUiConfig.restrictedChannels
+    if freq == 0 or type(list) ~= "table" then
+        return true
+    end
+    for i = 1, #list do
+        local r = list[i]
+        if type(r) == "table" and freq >= (tonumber(r.min) or 1) and freq <= (tonumber(r.max) or 0) then
+            return type(r.permission) == "string" and lib.isAllowed(pid, r.permission)
+        end
+    end
+    return true
+end
+
+-- checkAccess = true for player-initiated changes; server exports may assign any channel.
+local function setPlayerRadio(playerId, freq, checkAccess)
     local pid = parsePlayerId(playerId)
     local n = tonumber(freq)
     if pid == nil or not isFiniteInRange(n, 0, VoiceUiConfig.maxRadioFreq) or math.floor(n) ~= n then
         return false, "invalid radio frequency (must be integer 0.." .. tostring(VoiceUiConfig.maxRadioFreq) .. ")"
     end
     local f = math.floor(n)
+    if checkAccess == true and not canUseRadioChannel(pid, f) then
+        return false, "radio channel " .. tostring(f) .. " is restricted"
+    end
     local st = ensureVoiceState(pid)
     st.radioFreq = f
     syncPlayerVoice(pid)
@@ -88,7 +106,7 @@ RegisterCommand("radio", function(src, args)
         return
     end
     local freq = (string.lower(tostring(raw)) == "off") and 0 or tonumber(raw)
-    local ok, msg = setPlayerRadio(pid, freq)
+    local ok, msg = setPlayerRadio(pid, freq, true)
     TriggerClientEvent("cta:ui:chatMessage", pid, "Voice", (ok and "[OK] " or "[ERROR] ") .. tostring(msg))
 end, false)
 
@@ -112,7 +130,7 @@ end)
 RegisterNetEvent("cta:voice:setRadio", function(freq)
     local src = source
     if src and src > 0 then
-        setPlayerRadio(src, freq)
+        setPlayerRadio(src, freq, true)
     end
 end)
 
@@ -142,7 +160,7 @@ AddEventHandler("onResourceStart", function(resName)
         GlobalState.voice_ui_enabled = VoiceUiConfig.enabled
         if type(lib) == "table" and type(lib.callback) == "table" and type(lib.callback.register) == "function" then
             lib.callback.register("americasm:voice:setRadio", function(src, freq)
-                local ok, msg = setPlayerRadio(src, freq)
+                local ok, msg = setPlayerRadio(src, freq, true)
                 return { ok = ok, message = msg }
             end)
         end

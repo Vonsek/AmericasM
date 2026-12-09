@@ -3,6 +3,12 @@
 VoiceUiConfig = {
     enabled = true,
     maxRadioFreq = 9999,
+    -- Radio channels reserved for a permission (americasm-permissions: police has radio.gov,
+    -- ems has radio.ems). Set to {} to leave every channel open.
+    restrictedChannels = {
+        { min = 1, max = 10, permission = "radio.gov" },
+        { min = 11, max = 20, permission = "radio.ems" },
+    },
     defaultRangeIndex = 2, -- Normal (12 m)
     ranges = {
         { id = "whisper", label = "Whisper", meters = 3 },

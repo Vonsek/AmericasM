@@ -57,6 +57,7 @@ Each resource runs in its **own isolated Lua 5.4 VM**:
   default-src 'none'; script-src https://americasm-nui.local; style-src https://americasm-nui.local; ...
   ```
   Inline `<script>` blocks, `onclick=` handlers, `eval()`, and external `http(s)://` URLs are rejected. Always render untrusted strings via `textContent` (never `innerHTML`).
+- **Sandboxed Frames:** each resource page runs in `<iframe sandbox="allow-scripts allow-forms">` with an opaque origin: no `localStorage`, IndexedDB or cookies, and no access to the parent or sibling frames. Send callbacks with `parent.postMessage({ callback, reqId, payload }, "https://americasm-nui.local")` and accept messages only when `event.source === window.parent`. Load fonts and other assets by relative URL.
 - **Zero Render Overhead:** WebView2 DirectComposition renders on its own GPU compositor surface (`0 ms` render-thread cost) and suspends when hidden; falls back cleanly to headless/F10 if WebView2 is absent.
 
 ---

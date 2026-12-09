@@ -290,6 +290,67 @@ function lib.callback.await(name, ...)
 end
 
 -- ============================================================================
+-- lib.isAllowed / lib.throttle (server-side guards for network handlers)
+-- ============================================================================
+
+-- Asks americasm-permissions first. `exports[...]` always returns a proxy, so availability is
+-- probed by the call itself: only when that call fails (resource stopped or erroring) does the
+-- check fall back to the engine's native ACE. Fails closed.
+function lib.isAllowed(playerId, perm)
+    local pid = tonumber(playerId)
+    if pid == nil or pid ~= pid or pid < 1 or floor(pid) ~= pid or type(perm) ~= "string" or perm == "" then
+        return false
+    end
+    local ok, allowed = pcall(function()
+        return exports["americasm-permissions"]:IsAllowed(pid, perm)
+    end)
+    if ok then
+        return allowed == true
+    end
+    if type(IsPlayerAceAllowed) == "function" then
+        local okAce, aceAllowed = pcall(IsPlayerAceAllowed, pid, perm)
+        return okAce and aceAllowed == true
+    end
+    return false
+end
+
+-- Per-player token bucket for handlers that write to the DB or broadcast to every client.
+-- Allows `burst` calls at once, refilled at `perSec` per second. Returns true if the call may
+-- proceed. The console (playerId <= 0) is never throttled.
+local throttleBuckets = {}
+local throttleEntries = 0
+local MAX_THROTTLE_ENTRIES = 4096
+
+function lib.throttle(name, playerId, burst, perSec)
+    local pid = tonumber(playerId)
+    if pid == nil or pid ~= pid or pid <= 0 or type(os) ~= "table" or type(os.clock) ~= "function" then
+        return true
+    end
+    local cap = max(1, tonumber(burst) or 5)
+    local rate = max(0, tonumber(perSec) or 1)
+    local key = tostring(name) .. ":" .. tostring(floor(pid))
+    local now = os.clock()
+    local b = throttleBuckets[key]
+    if b == nil then
+        if throttleEntries >= MAX_THROTTLE_ENTRIES then
+            throttleBuckets = {}
+            throttleEntries = 0
+        end
+        b = { tokens = cap, at = now }
+        throttleBuckets[key] = b
+        throttleEntries = throttleEntries + 1
+    else
+        b.tokens = min(cap, b.tokens + (now - b.at) * rate)
+        b.at = now
+    end
+    if b.tokens < 1 then
+        return false
+    end
+    b.tokens = b.tokens - 1
+    return true
+end
+
+-- ============================================================================
 -- Shared NUI Bridge Helpers (routes through americasm-lib shared NUI frame)
 -- ============================================================================
 local isClientSide = (type(SendNUIMessage) == "function")

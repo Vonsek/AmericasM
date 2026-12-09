@@ -311,11 +311,13 @@ local function spawnVehicle(playerId, rawPlate, rawGarageId)
     local spot = GarageConfig.garages[garageId]
     local serverNetId = nil
     if type(SpawnServerVehicle) == "function" then
+        -- Not persisted: the garage DB is the source of truth and resets stored = 1 on start, so a
+        -- persisted entity would survive a restart next to a fresh spawn (garage-01).
         local okSpawn, netId = pcall(SpawnServerVehicle, veh.model, spot.x, spot.y, spot.z, math.rad(spot.heading or 0.0), {
             plate = veh.plate,
             locked = veh.locked,
             owner_identity = ctaId,
-            persist = true,
+            persist = false,
         })
         if not okSpawn or type(netId) ~= "number" or netId <= 0 then
             return false, "failed to spawn server vehicle"
@@ -377,6 +379,10 @@ RegisterCommand("garage", function(src, args)
     if pid == nil then
         return
     end
+    if not lib.throttle("garage:write", pid, 4, 1) then
+        TriggerClientEvent("cta:ui:chatMessage", pid, "Garage", "[DENIED] Slow down.")
+        return
+    end
     local sub = string.lower(tostring((args and args[1]) or "list"))
     if sub == "list" then
         local _, ctaId = resolvePlayerIdentity(pid)
@@ -430,6 +436,10 @@ RegisterCommand("lock", function(src, args)
         TriggerClientEvent("cta:ui:chatMessage", pid, "Garage", "Usage: /lock <plate>")
         return
     end
+    if not lib.throttle("garage:write", pid, 4, 1) then
+        TriggerClientEvent("cta:ui:chatMessage", pid, "Garage", "[DENIED] Slow down.")
+        return
+    end
     local ok, res = toggleLock(pid, plate)
     TriggerClientEvent(
         "cta:ui:chatMessage",
@@ -442,21 +452,21 @@ end, false)
 
 RegisterNetEvent("cta:garage:spawn", function(plate, garageId)
     local pid = parsePlayerId(source)
-    if pid ~= nil then
+    if pid ~= nil and lib.throttle("garage:write", pid, 4, 1) then
         spawnVehicle(pid, plate, garageId)
     end
 end)
 
 RegisterNetEvent("cta:garage:store", function(plate, garageId)
     local pid = parsePlayerId(source)
-    if pid ~= nil then
+    if pid ~= nil and lib.throttle("garage:write", pid, 4, 1) then
         storeVehicle(pid, plate, garageId)
     end
 end)
 
 RegisterNetEvent("cta:garage:toggleLock", function(plate)
     local pid = parsePlayerId(source)
-    if pid ~= nil then
+    if pid ~= nil and lib.throttle("garage:write", pid, 4, 1) then
         toggleLock(pid, plate)
     end
 end)

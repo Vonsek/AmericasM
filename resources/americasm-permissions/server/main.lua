@@ -4,6 +4,7 @@ local playerGroups = {}     -- [playerId] = "user" | "vip" | "ems" | "police" | 
 local playerPrincipals = {} -- [playerId] = { [principalName] = true }
 local dynamicGrants = {}    -- [principalName] = { [perm] = true }
 local dynamicDenies = {}    -- [principalName] = { [perm] = true }
+local defaultGroupCid = {}  -- [playerId] = cta id whose DB lookup found no group row (perm-02 cache)
 local dbReady = false
 
 local function isFiniteInRange(n, lo, hi)
@@ -63,6 +64,10 @@ local function loadPersistedGroup(pid)
             return grp
         end
     end
+    if ok and type(rows) == "table" then
+        -- No usable row: this identity has the default group until a mutation says otherwise.
+        defaultGroupCid[pid] = cid
+    end
     return nil
 end
 
@@ -117,7 +122,10 @@ end
 
 local function getPrimaryGroup(pid)
     if playerGroups[pid] == nil and pid > 0 then
-        loadPersistedGroup(pid)
+        local cached = defaultGroupCid[pid]
+        if cached == nil or cached ~= resolveIdentifier(pid) then
+            loadPersistedGroup(pid)
+        end
     end
     return playerGroups[pid] or PermissionsConfig.defaultGroup
 end
@@ -212,6 +220,7 @@ local function setGroup(playerId, groupName)
     end
     local prevGrp = playerGroups[pid]
     playerGroups[pid] = grp
+    defaultGroupCid[pid] = nil
     syncNativePlayerGroup(pid, prevGrp, grp)
     persistGroup(pid, grp)
     SetStateBag("player:" .. tostring(pid), "perms:group", grp, true)
@@ -333,8 +342,16 @@ end)
 AddEventHandler("playerDropped", function(playerId)
     local pid = math.floor(tonumber(playerId) or tonumber(source) or 0)
     if pid > 0 then
+        local prevGrp = playerGroups[pid]
+        if prevGrp ~= nil and type(RemovePrincipal) == "function" then
+            local cid = resolveIdentifier(pid)
+            if cid ~= nil then
+                pcall(RemovePrincipal, "identifier." .. cid, "group." .. prevGrp)
+            end
+        end
         playerGroups[pid] = nil
         playerPrincipals[pid] = nil
+        defaultGroupCid[pid] = nil
     end
 end)
 

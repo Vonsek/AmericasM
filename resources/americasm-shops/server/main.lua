@@ -193,8 +193,14 @@ local function processPurchase(playerId, itemId, rawQty)
 
     -- 3. Verify inventory service is available for inventory-backed items BEFORE debiting cash.
     local invItemId = INVENTORY_ITEM_MAP[item.id]
-    if invItemId ~= nil and exports["americasm-inventory"] == nil then
-        return false, "Inventory service is currently unavailable; purchase cancelled."
+    if invItemId ~= nil then
+        -- exports[...] is never nil; probe with a cheap read-only call instead.
+        local invUp = pcall(function()
+            return exports["americasm-inventory"]:HasItem(pid, invItemId, 1)
+        end)
+        if not invUp then
+            return false, "Inventory service is currently unavailable; purchase cancelled."
+        end
     end
 
     -- 4. Authoritatively debit player cash via native economy bridge or americasm-economy.
@@ -279,7 +285,7 @@ end)
 
 RegisterNetEvent("cta:shops:buy", function(itemId, qty)
     local src = source
-    if not src or src <= 0 then
+    if not src or src <= 0 or not lib.throttle("shops:buy", src, 5, 2) then
         return
     end
     local ok, msg = processPurchase(src, itemId, qty)
@@ -311,6 +317,10 @@ end, false)
 
 RegisterCommand("buy", function(src, args)
     if not src or src <= 0 then
+        return
+    end
+    if not lib.throttle("shops:buy", src, 5, 2) then
+        TriggerClientEvent("cta:ui:chatMessage", src, "Shops", "[DENIED] Slow down.")
         return
     end
     local itemId = args and args[1] or ""

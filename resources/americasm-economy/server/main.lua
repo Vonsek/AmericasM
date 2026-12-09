@@ -46,18 +46,8 @@ local function hasCommandPermission(src, perm)
     if pid == nil then
         return false
     end
-    if exports["americasm-permissions"] ~= nil then
-        local ok, allowed = pcall(function()
-            return exports["americasm-permissions"]:IsAllowed(pid, perm)
-        end)
-        if ok and allowed == true then
-            return true
-        end
-    elseif type(IsPlayerAceAllowed) == "function" then
-        local ok, allowed = pcall(IsPlayerAceAllowed, pid, perm)
-        if ok and allowed == true then
-            return true
-        end
+    if lib.isAllowed(pid, perm) then
+        return true
     end
     return false
 end
@@ -365,6 +355,10 @@ RegisterCommand("pay", function(src, args)
         end
         return
     end
+    if not lib.throttle("economy:pay", pid, 3, 0.5) then
+        TriggerClientEvent("cta:ui:chatMessage", pid, "Economy", "[DENIED] Slow down.")
+        return
+    end
     local ok, detail = transferMoney(pid, target, account, amount)
     if ok then
         TriggerClientEvent("cta:ui:chatMessage", pid, "Economy", "Paid #" .. tostring(target) .. ": " .. detail)
@@ -543,6 +537,9 @@ AddEventHandler("onResourceStart", function(resName)
                 }
             end)
             lib.callback.register("americasm:economy:transfer", function(src, targetId, account, amount)
+                if not lib.throttle("economy:pay", src, 3, 0.5) then
+                    return { ok = false, message = "slow down" }
+                end
                 local ok, msg = transferMoney(src, targetId, account or "bank", amount)
                 return { ok = ok, message = msg }
             end)

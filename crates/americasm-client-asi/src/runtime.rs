@@ -1876,6 +1876,9 @@ fn drain_overlay_commands() {
                 crate::overlay_d3d12::set_nui_focus_state(false, false, false);
                 if let Ok(mut rt) = runtime_lock().try_lock() {
                     rt.resources.emergency_release_nui_focus();
+                } else {
+                    // Retry on the next drain instead of losing the release.
+                    crate::overlay_d3d12::request_emergency_nui_release();
                 }
             }
             OverlayCommand::NuiWindowResized { width, height } => {
@@ -3367,8 +3370,10 @@ fn run_script_tick_inner(paused: bool) {
             // `<data-mp>\nui-cache\` profile (automatic HeadlessFallback if runtime is absent).
             let captured_hwnd = crate::overlay_d3d12::captured_game_hwnd();
             if captured_hwnd != 0 {
-                let nui_cache_dir = crate::isolation::resolve_data_dir(rt_ref.dll_dir.as_deref())
-                    .join("nui-cache");
+                let nui_cache_dir = americasm_nui::nui_profile_dir_for_server(
+                    &crate::isolation::resolve_data_dir(rt_ref.dll_dir.as_deref()).join("nui-cache"),
+                    &rt_ref.last_connected_endpoint,
+                );
                 let _ = rt_ref.resources.attach_nui_hwnd_with_dir(
                     captured_hwnd,
                     nui_cache_dir,
