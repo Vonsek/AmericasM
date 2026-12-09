@@ -518,6 +518,9 @@ where
             if vk == VK_CONTROL {
                 tracker.ctrl_held = false;
             }
+            if vk == BOUND_VK_CHAT.load(Ordering::Relaxed) {
+                tracker.skip_next_char = false;
+            }
             // Always consume F8 / console keyup so closing the console never leaks to the host game.
             if vk == VK_F8 || vk == console_vk {
                 return InputDispatchResult {

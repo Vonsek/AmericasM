@@ -597,9 +597,9 @@ pub fn handle_live_wndproc_message(
         0x0100 | 0x0101 | 0x0102 | 0x0201 | 0x0202 | 0x0204 | 0x0205 | 0x020A
     );
     let mut guard = overlay_state_lock().try_lock();
-    if guard.is_err() && is_discrete_input && is_overlay_capturing_input() {
-        // Bounded 4 ms retry so discrete clicks/typing in Browser/Creator/Chat are not dropped
-        // when D3D12 `Present()` is briefly rasterizing a dirty overlay frame.
+    if guard.is_err() && is_discrete_input {
+        // Bounded 4 ms retry so discrete hotkeys (T/F8/Z/N) and clicks/typing in Browser/Creator/Chat
+        // are never dropped when D3D12 `Present()` is briefly rasterizing a dirty overlay frame.
         for _ in 0..16 {
             std::thread::sleep(std::time::Duration::from_micros(250));
             guard = overlay_state_lock().try_lock();
@@ -686,14 +686,15 @@ mod d3d12_backend {
         D3D12_DESCRIPTOR_RANGE, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, D3D12_FENCE_FLAG_NONE,
         D3D12_FILL_MODE_SOLID, D3D12_FILTER_MIN_MAG_MIP_POINT, D3D12_GRAPHICS_PIPELINE_STATE_DESC,
         D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT,
-        D3D12_HEAP_TYPE_UPLOAD, D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+        D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_UPLOAD, D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
         D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, D3D12_RASTERIZER_DESC,
         D3D12_RENDER_TARGET_BLEND_DESC, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0,
         D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_BARRIER_FLAG_NONE,
         D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_DESC,
         D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
         D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST,
-        D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+        D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_GENERIC_READ,
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
         D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATES,
         D3D12_RESOURCE_TRANSITION_BARRIER, D3D12_ROOT_DESCRIPTOR_TABLE, D3D12_ROOT_PARAMETER,
         D3D12_ROOT_PARAMETER_0, D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
@@ -710,7 +711,9 @@ mod d3d12_backend {
         ID3D12GraphicsCommandList, ID3D12PipelineState, ID3D12Resource, ID3D12RootSignature,
     };
     use windows::Win32::Graphics::Dxgi::Common::{
-        DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+        DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
+        DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+        DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_SAMPLE_DESC,
     };
     use windows::Win32::Graphics::Dxgi::{
         CreateDXGIFactory1, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
@@ -1223,12 +1226,69 @@ mod d3d12_backend {
                 .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             comp.cmd_list.DrawInstanced(3, 1, 0, 0);
 
-            let b_bb_pres = transition_barrier(
-                bb,
-                D3D12_RESOURCE_STATE_RENDER_TARGET,
-                D3D12_RESOURCE_STATE_PRESENT,
-            );
-            record_transition_barriers(&comp.cmd_list, [b_bb_pres]);
+            let qa_capture_req = poll_qa_capture_request();
+            let mut qa_readback: Option<(ID3D12Resource, u32, u32, u32, DXGI_FORMAT, std::path::PathBuf)> =
+                None;
+            if let Some(out_path) = qa_capture_req {
+                let row_pitch = (desc.Width * 4).div_ceil(256) * 256;
+                let total_bytes = u64::from(row_pitch) * u64::from(desc.Height);
+                if let Ok(rb) = create_readback_buffer(&comp.device, total_bytes) {
+                    let b_bb_src = transition_barrier(
+                        bb,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    );
+                    record_transition_barriers(&comp.cmd_list, [b_bb_src]);
+                    let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::ManuallyDrop::new(Some(rb.clone())),
+                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                            PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                                Offset: 0,
+                                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                    Format: desc.Format,
+                                    Width: desc.Width,
+                                    Height: desc.Height,
+                                    Depth: 1,
+                                    RowPitch: row_pitch,
+                                },
+                            },
+                        },
+                    };
+                    let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::ManuallyDrop::new(Some(bb.clone())),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                            SubresourceIndex: 0,
+                        },
+                    };
+                    comp.cmd_list
+                        .CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None);
+                    let _ = std::mem::ManuallyDrop::into_inner(dst_loc.pResource);
+                    let _ = std::mem::ManuallyDrop::into_inner(src_loc.pResource);
+                    let b_bb_pres = transition_barrier(
+                        bb,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_PRESENT,
+                    );
+                    record_transition_barriers(&comp.cmd_list, [b_bb_pres]);
+                    qa_readback = Some((rb, desc.Width, desc.Height, row_pitch, desc.Format, out_path));
+                } else {
+                    let b_bb_pres = transition_barrier(
+                        bb,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        D3D12_RESOURCE_STATE_PRESENT,
+                    );
+                    record_transition_barriers(&comp.cmd_list, [b_bb_pres]);
+                }
+            } else {
+                let b_bb_pres = transition_barrier(
+                    bb,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    D3D12_RESOURCE_STATE_PRESENT,
+                );
+                record_transition_barriers(&comp.cmd_list, [b_bb_pres]);
+            }
             if comp.cmd_list.Close().is_err() {
                 return;
             }
@@ -1246,6 +1306,10 @@ mod d3d12_backend {
                 if do_gpu_upload {
                     comp.last_upload_fence_value = comp.fence_value;
                 }
+                if let Some((rb, rw, rh, pitch, fmt, out_path)) = qa_readback {
+                    wait_for_fence_value(&comp.fence, comp.fence_event, comp.fence_value);
+                    save_readback_bmp(&rb, rw, rh, pitch, fmt, &out_path);
+                }
             }
         }
     }
@@ -1262,6 +1326,164 @@ mod d3d12_backend {
                 let _ = WaitForSingleObject(fence_event, INFINITE);
             }
         }
+    }
+
+    fn qa_capture_dir() -> Option<&'static std::path::PathBuf> {
+        static DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+        DIR.get_or_init(|| {
+            let raw = std::env::var_os("AMERICASM_QA_CAPTURE_DIR")?;
+            if raw.is_empty() {
+                return None;
+            }
+            let p = std::path::PathBuf::from(raw);
+            let safe = crate::sp_isolation::guard_mp_write_path(&p.join("probe.bmp")).ok()?;
+            safe.parent().map(std::path::Path::to_path_buf)
+        })
+        .as_ref()
+    }
+
+    fn poll_qa_capture_request() -> Option<std::path::PathBuf> {
+        let dir = qa_capture_dir()?;
+        static LAST_POLL: OnceLock<Mutex<std::time::Instant>> = OnceLock::new();
+        let now = std::time::Instant::now();
+        let mut last = LAST_POLL
+            .get_or_init(|| Mutex::new(now - std::time::Duration::from_secs(1)))
+            .try_lock()
+            .ok()?;
+        if now.duration_since(*last) < std::time::Duration::from_millis(150) {
+            return None;
+        }
+        *last = now;
+        drop(last);
+
+        let req_path = dir.join("capture.req");
+        let raw_label = std::fs::read_to_string(&req_path).ok()?;
+        let _ = std::fs::remove_file(&req_path);
+        let label: String = raw_label
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .take(64)
+            .collect();
+        if label.is_empty() {
+            return None;
+        }
+        let out = dir.join(format!("{label}.bmp"));
+        crate::sp_isolation::guard_mp_write_path(&out).ok()
+    }
+
+    unsafe fn create_readback_buffer(
+        device: &ID3D12Device,
+        byte_size: u64,
+    ) -> windows::core::Result<ID3D12Resource> {
+        let heap_props = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_READBACK,
+            ..Default::default()
+        };
+        let buf_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: byte_size,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut out: Option<ID3D12Resource> = None;
+        // SAFETY: `device` is a valid D3D12 device and `buf_desc` describes a linear readback buffer.
+        unsafe {
+            device.CreateCommittedResource(
+                &heap_props,
+                D3D12_HEAP_FLAG_NONE,
+                &buf_desc,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                None,
+                &mut out,
+            )?;
+        }
+        out.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))
+    }
+
+    unsafe fn save_readback_bmp(
+        rb: &ID3D12Resource,
+        width: u32,
+        height: u32,
+        row_pitch: u32,
+        fmt: DXGI_FORMAT,
+        out_path: &std::path::Path,
+    ) {
+        let mut mapped: *mut c_void = ptr::null_mut();
+        // SAFETY: `rb` is a committed READBACK buffer whose GPU copy fence has completed.
+        if unsafe { rb.Map(0, None, Some(&mut mapped)) }.is_err() || mapped.is_null() {
+            return;
+        }
+        let w = width as usize;
+        let h = height as usize;
+        let pitch = row_pitch as usize;
+        let bmp_row_stride = (w * 3).div_ceil(4) * 4;
+        let img_bytes = bmp_row_stride * h;
+        let file_size = 54 + img_bytes;
+        let mut bmp = Vec::with_capacity(file_size);
+        // 14-byte BITMAPFILEHEADER
+        bmp.extend_from_slice(b"BM");
+        bmp.extend_from_slice(&(file_size as u32).to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&54u32.to_le_bytes());
+        // 40-byte BITMAPINFOHEADER (negative height = top-down scanlines)
+        bmp.extend_from_slice(&40u32.to_le_bytes());
+        bmp.extend_from_slice(&(width as i32).to_le_bytes());
+        bmp.extend_from_slice(&(-(height as i32)).to_le_bytes());
+        bmp.extend_from_slice(&1u16.to_le_bytes()); // planes
+        bmp.extend_from_slice(&24u16.to_le_bytes()); // 24bpp BGR
+        bmp.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+        bmp.extend_from_slice(&(img_bytes as u32).to_le_bytes());
+        bmp.extend_from_slice(&2835i32.to_le_bytes());
+        bmp.extend_from_slice(&2835i32.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+
+        let is_bgra = fmt == DXGI_FORMAT_B8G8R8A8_UNORM || fmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+        let is_r10g10b10a2 = fmt == DXGI_FORMAT_R10G10B10A2_UNORM;
+        let _is_rgba = fmt == DXGI_FORMAT_R8G8B8A8_UNORM || fmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+        let pad = bmp_row_stride - w * 3;
+        let src_base = mapped.cast::<u8>();
+        for y in 0..h {
+            // SAFETY: `y * pitch + w * 4 <= total_bytes` of mapped readback buffer.
+            let row = unsafe { std::slice::from_raw_parts(src_base.add(y * pitch), w * 4) };
+            for x in 0..w {
+                let p = x * 4;
+                let (b, g, r) = if is_bgra {
+                    (row[p], row[p + 1], row[p + 2])
+                } else if is_r10g10b10a2 {
+                    let v = u32::from_le_bytes([row[p], row[p + 1], row[p + 2], row[p + 3]]);
+                    let r10 = ((v & 0x3FF) * 255 / 1023) as u8;
+                    let g10 = (((v >> 10) & 0x3FF) * 255 / 1023) as u8;
+                    let b10 = (((v >> 20) & 0x3FF) * 255 / 1023) as u8;
+                    (b10, g10, r10)
+                } else {
+                    (row[p + 2], row[p + 1], row[p])
+                };
+                bmp.push(b);
+                bmp.push(g);
+                bmp.push(r);
+            }
+            if pad > 0 {
+                bmp.resize(bmp.len() + pad, 0);
+            }
+        }
+        unsafe { rb.Unmap(0, None) };
+        if let Some(parent) = out_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let ok = std::fs::write(out_path, &bmp).is_ok();
+        crate::diag_log::log(
+            "qa_capture",
+            &format!("ok={ok} path={} size={width}x{height} fmt={}", out_path.display(), fmt.0),
+        );
     }
 
     unsafe fn release_transition_barrier(barrier: D3D12_RESOURCE_BARRIER) {

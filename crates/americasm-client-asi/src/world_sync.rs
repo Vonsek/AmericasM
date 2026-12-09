@@ -1644,6 +1644,7 @@ struct RemoteVehicle {
     last_color_secondary: Option<(u8, u8, u8)>,
     last_body_hp: Option<f32>,
     last_engine_hp: Option<f32>,
+    spawned_at: Instant,
 }
 
 #[derive(Default)]
@@ -2330,6 +2331,19 @@ impl StandaloneWorldSync {
         if pool_entries.is_empty() {
             return;
         }
+        static LOGGED_AMBIENT_VEHS: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if !LOGGED_AMBIENT_VEHS.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            let sample: Vec<String> = pool_entries
+                .iter()
+                .take(8)
+                .map(|(_, m, p, _)| format!("0x{m:016x}@[{:.1},{:.1},{:.1}]", p[0], p[1], p[2]))
+                .collect();
+            crate::diag_log::log(
+                "ambient_veh_models",
+                &format!("count={} sample=[{}]", pool_entries.len(), sample.join(",")),
+            );
+        }
 
         if is_pop_owner {
             let mut candidates: Vec<(f32, usize, u64, [f32; 3], f32)> = Vec::new();
@@ -2556,6 +2570,11 @@ impl StandaloneWorldSync {
                     let ai_configured =
                         unsafe { configure_remote_ped_combat_ai(base, ext, handle) };
                     let loco_ready = crate::locomotion::is_locomotion_ready(ext);
+                    // Wake up RAGE9's locomotion/idle graph immediately on spawn so stationary
+                    // remote peds drop out of A-pose into natural standing idle.
+                    let _ = unsafe {
+                        crate::locomotion::issue_go_to_point_task(base, ext, handle, st.pos, 1.0)
+                    };
                     self.avatars.insert(
                         pid,
                         RemoteAvatar {
@@ -2720,6 +2739,9 @@ impl StandaloneWorldSync {
                     unsafe {
                         engine_set_ped_pos(base, ws, av.ped_ptr, pos, true, true);
                         engine_set_ped_heading(base, ws, av.ped_ptr, heading);
+                        let _ = crate::locomotion::issue_go_to_point_task(
+                            base, ext, av.handle, pos, 1.0,
+                        );
                     }
                     write_ped_velocity(base, ext, av.handle, [0.0, 0.0, 0.0], true);
                     av.anim_graph_loco.reset();
@@ -3019,11 +3041,19 @@ impl StandaloneWorldSync {
                 None => true,
             };
             if need_respawn {
-                if let Some(old) = self.vehicles.remove(&vid)
-                    && is_valid_vehicle_entity(old.veh_ptr, old.handle, old.vtable)
-                {
-                    forget_if_same(&mut local_veh_ptr, old.veh_ptr);
-                    unsafe { engine_destroy_vehicle(base, ws, old.veh_ptr) };
+                if let Some(old) = self.vehicles.remove(&vid) {
+                    let was_valid = is_valid_vehicle_entity(old.veh_ptr, old.handle, old.vtable);
+                    if was_valid {
+                        forget_if_same(&mut local_veh_ptr, old.veh_ptr);
+                        unsafe { engine_destroy_vehicle(base, ws, old.veh_ptr) };
+                    } else if now.saturating_duration_since(old.spawned_at)
+                        < Duration::from_secs(2)
+                    {
+                        // Guard against rapid overlap-eviction respawn storms in RAGE9's vehicle factory.
+                        self.veh_spawn_cooldown
+                            .insert(vid, now + SPAWN_FAIL_COOLDOWN);
+                        continue;
+                    }
                 }
                 if st.model == 0 || self.vehicles.len() >= MAX_REMOTE_VEHICLES {
                     continue;
@@ -3061,6 +3091,7 @@ impl StandaloneWorldSync {
                             last_color_secondary: None,
                             last_body_hp: None,
                             last_engine_hp: None,
+                            spawned_at: now,
                         },
                     );
                     if let Some(rv) = self.vehicles.get_mut(&vid) {
@@ -3071,9 +3102,21 @@ impl StandaloneWorldSync {
                 let Some((_, fw_model_id, model_type)) =
                     (unsafe { engine_get_model_info_from_hash(base, ws, st.model) })
                 else {
+                    crate::diag_log::log(
+                        "remote_veh_model_unknown",
+                        &format!("vid={} model=0x{:016x}", vid.raw(), st.model),
+                    );
+                    self.veh_spawn_cooldown
+                        .insert(vid, now + SPAWN_FAIL_COOLDOWN);
                     continue;
                 };
                 if model_type != MODEL_TYPE_VEHICLE {
+                    crate::diag_log::log(
+                        "remote_veh_model_wrong_type",
+                        &format!("vid={} model=0x{:016x} type={model_type}", vid.raw(), st.model),
+                    );
+                    self.veh_spawn_cooldown
+                        .insert(vid, now + SPAWN_FAIL_COOLDOWN);
                     continue;
                 }
                 if !unsafe { engine_have_assets_loaded(base, ws, fw_model_id) } {
@@ -3092,6 +3135,19 @@ impl StandaloneWorldSync {
                 if let Some((veh_ptr, handle, vtable)) =
                     unsafe { engine_spawn_vehicle(base, core, ws, fw_model_id, st.pos, heading) }
                 {
+                    crate::diag_log::log(
+                        "remote_veh_spawn",
+                        &format!(
+                            "vid={} handle=0x{:08x} model=0x{:016x} pos=[{:.1},{:.1},{:.1}] active={}",
+                            vid.raw(),
+                            handle,
+                            st.model,
+                            st.pos[0],
+                            st.pos[1],
+                            st.pos[2],
+                            self.vehicles.len() + 1
+                        ),
+                    );
                     self.veh_spawn_cooldown.remove(&vid);
                     let mut interp = VehicleInterpBuffer::new(st.rot_quat);
                     interp.push(now, st.pos, st.rot_quat, st.vel, st.ang_vel, st.steer_angle);
@@ -3112,6 +3168,7 @@ impl StandaloneWorldSync {
                             last_color_secondary: None,
                             last_body_hp: None,
                             last_engine_hp: None,
+                            spawned_at: now,
                         },
                     );
                     if let Some(rv) = self.vehicles.get_mut(&vid) {

@@ -1899,13 +1899,16 @@ impl StandaloneOverlayUi {
     }
 
     pub fn enter_world(&mut self) {
+        let was_in_world = self.screen == OverlayScreen::InWorld;
         self.screen = OverlayScreen::InWorld;
         self.loading_started_at = None;
         self.disconnect_card = None;
         self.direct_connect_open = false;
         self.direct_connect_focused = false;
         self.search_focused = false;
-        self.chat_open = false;
+        if !was_in_world {
+            self.chat_open = false;
+        }
     }
 
     pub fn return_to_browser(&mut self, reason: Option<String>) {
@@ -5463,12 +5466,17 @@ impl StandaloneOverlayUi {
             );
         }
 
-        // 2. Bottom-Left 3D Proximity Voice Indicator (`N` PTT).
+        // 2. Top-Right 3D Proximity Voice Indicator (`N` PTT), stacked cleanly under CASH/BANK
+        //    so it never overlaps native bottom-left street/zone name popups.
         if hud.voice_enabled {
-            let vx = 20;
-            let vy = h - 48;
-            let vw = 250;
+            let vw = 230;
             let vh = 28;
+            let vx = w - vw - 20;
+            let vy = if hud.cash.is_some() || hud.bank.is_some() {
+                90
+            } else {
+                20
+            };
             canvas.fill_rect(vx, vy, vw, vh, COL_BG_SURFACE);
             canvas.stroke_rect(vx, vy, vw, vh, 1, COL_BORDER);
             let dot_col = if hud.voice_ptt {
@@ -7591,5 +7599,26 @@ mod browser_perf_tests {
         ui.direct_connect_open = false;
         assert!(ui.render_if_dirty(&mut canvas, &hud, false));
         assert!(!ui.render_if_dirty(&mut canvas, &hud, false));
+    }
+
+    #[test]
+    fn enter_world_is_idempotent_and_preserves_open_chat() {
+        let mut ui = StandaloneOverlayUi::new("https://masterlist.example/servers");
+        ui.chat_open = true;
+        ui.enter_world();
+        assert_eq!(ui.screen, OverlayScreen::InWorld);
+        assert!(
+            !ui.chat_open,
+            "transitioning from browser into world resets stale chat_open"
+        );
+
+        ui.chat_open = true;
+        ui.chat_input = "/veh cheetah".to_owned();
+        ui.enter_world();
+        assert!(
+            ui.chat_open,
+            "repeated enter_world while already InWorld must never close active chat"
+        );
+        assert_eq!(ui.chat_input, "/veh cheetah");
     }
 }

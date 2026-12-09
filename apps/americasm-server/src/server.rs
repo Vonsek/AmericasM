@@ -5608,7 +5608,11 @@ impl Server {
                 real_players = self.clients.len(),
                 bots = self.bots.len(),
                 max_players = self.config.max_players,
-                vehicles = self.vehicles.len(),
+                vehicles = self
+                    .entity_authority
+                    .vehicles_slice()
+                    .len()
+                    .max(self.vehicles.len()),
                 tick = self.server_tick,
                 "server heartbeat"
             );
@@ -7843,6 +7847,44 @@ impl Server {
                     tracing::warn!(security_event = "chat_rate_limit", %client_id, "rate limited chat message");
                     self.apply_client_strike_action(client_id, "chat flood", action);
                     return;
+                }
+                let trimmed = message.trim();
+                if let Some(rest) = trimmed.strip_prefix('/') {
+                    let mut parts = rest.split_whitespace();
+                    if let Some(cmd) = parts.next() {
+                        let args: Vec<String> = parts.map(str::to_owned).collect();
+                        match self.dispatch_player_command(client_id, cmd, &args, trimmed) {
+                            Ok(true) => {
+                                tracing::info!(%client_id, %sender_name, %cmd, "[ChatCommand]");
+                            }
+                            Ok(false) => {
+                                let _ = self.queue_client_reliable(
+                                    client_id,
+                                    ReliableLane::Events,
+                                    ReliableMsg::Chat {
+                                        sender_id: PlayerId::SERVER,
+                                        sender_name: "System".to_owned(),
+                                        message: format!("Unknown command: /{cmd}"),
+                                    },
+                                    now,
+                                );
+                            }
+                            Err(err) => {
+                                tracing::warn!(%client_id, %sender_name, %cmd, %err, "[ChatCommand] failed");
+                                let _ = self.queue_client_reliable(
+                                    client_id,
+                                    ReliableLane::Events,
+                                    ReliableMsg::Chat {
+                                        sender_id: PlayerId::SERVER,
+                                        sender_name: "System".to_owned(),
+                                        message: format!("[Command] {err}"),
+                                    },
+                                    now,
+                                );
+                            }
+                        }
+                        return;
+                    }
                 }
                 tracing::info!(%client_id, %sender_name, %message, "[Chat]");
                 self.broadcast_reliable(

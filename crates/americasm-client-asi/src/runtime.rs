@@ -1278,9 +1278,18 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
         };
 
         // Initialize the bounded non-blocking Save-Free Boot state machine when save-free AOBs resolved.
+        // Apply a small deterministic ring offset per client process so simultaneous local players
+        // never spawn stacked on the exact same centimeter on frame 1.
+        let spawn_slot = (std::process::id() as usize) % 8;
+        let spawn_angle = (spawn_slot as f32) * std::f32::consts::FRAC_PI_4;
+        let initial_spawn_pos = [
+            DEFAULT_SAVEFREE_SPAWN_POS[0] + spawn_angle.cos() * 1.6,
+            DEFAULT_SAVEFREE_SPAWN_POS[1] + spawn_angle.sin() * 1.6,
+            DEFAULT_SAVEFREE_SPAWN_POS[2],
+        ];
         let boot_machine = if title.save_free_boot.resolved_count() > 0 {
             let mut bm = SaveFreeBootMachine::new(
-                DEFAULT_SAVEFREE_SPAWN_POS,
+                initial_spawn_pos,
                 rt.config.ped_model,
                 Instant::now(),
             );
@@ -1815,7 +1824,7 @@ fn drain_overlay_commands() {
                 std::process::exit(0);
             }
             OverlayCommand::SendChat(text) => {
-                if let Ok(mut rt) = runtime_lock().try_lock() {
+                if let Ok(mut rt) = runtime_lock().lock() {
                     let trimmed = text.trim();
                     let mut handled_locally = false;
                     if let Some(rest) = trimmed.strip_prefix('/') {
@@ -1832,7 +1841,11 @@ fn drain_overlay_commands() {
                         }
                     }
                     if !handled_locally {
-                        let _ = rt.transport.send_chat(&text);
+                        let ok = rt.transport.send_chat(&text).is_ok();
+                        crate::diag_log::log(
+                            "chat_send",
+                            &format!("ok={ok} len={} cmd={}", trimmed.len(), trimmed.starts_with('/')),
+                        );
                     }
                 }
             }
@@ -2381,6 +2394,21 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
                     continue;
                 } else if sender_id == PlayerId::SERVER && name == "combat:remove_weapon" {
                     rt.pending_local_weapon = Some(0);
+                } else if sender_id == PlayerId::SERVER
+                    && name == "cta:ui:chatMessage"
+                    && let Ok(args) = decode_script_args(&payload)
+                {
+                    let who = match args.first() {
+                        Some(ScriptValue::Str(s)) => s.as_str(),
+                        _ => "Server",
+                    };
+                    let body = match args.get(1) {
+                        Some(ScriptValue::Str(s)) => s.as_str(),
+                        _ => "",
+                    };
+                    if !body.is_empty() {
+                        crate::overlay_d3d12::push_incoming_chat(format!("[{who}] {body}"));
+                    }
                 }
                 let flush = rt
                     .resources
@@ -3176,25 +3204,27 @@ fn run_script_tick_inner(paused: bool) {
         {
             let rt_ref = &mut *rt;
             rt_ref.scratch_remote_peds.clear();
-            for (pid, ist) in rt_ref.transport.sample_remote_players() {
-                rt_ref.scratch_remote_peds.push((
-                    pid,
-                    PlayerState {
-                        player_id: ist.player_id,
-                        pos: ist.pos,
-                        heading: ist.heading,
-                        vel: ist.vel,
-                        ped_model: ist.ped_model,
-                        weapon_hash: ist.weapon_hash,
-                        flags: ist.flags,
-                        veh_net_id: ist.veh_net_id,
-                        veh_model: ist.veh_model,
-                        veh_pos: ist.veh_pos,
-                        veh_heading: ist.veh_heading,
-                        seat_idx: ist.seat_idx,
-                        ..PlayerState::default()
-                    },
-                ));
+            if !crate::overlay_d3d12::is_creator_open() {
+                for (pid, ist) in rt_ref.transport.sample_remote_players() {
+                    rt_ref.scratch_remote_peds.push((
+                        pid,
+                        PlayerState {
+                            player_id: ist.player_id,
+                            pos: ist.pos,
+                            heading: ist.heading,
+                            vel: ist.vel,
+                            ped_model: ist.ped_model,
+                            weapon_hash: ist.weapon_hash,
+                            flags: ist.flags,
+                            veh_net_id: ist.veh_net_id,
+                            veh_model: ist.veh_model,
+                            veh_pos: ist.veh_pos,
+                            veh_heading: ist.veh_heading,
+                            seat_idx: ist.seat_idx,
+                            ..PlayerState::default()
+                        },
+                    ));
+                }
             }
             rt_ref.scratch_remote_vehs.clear();
             for (&vid, vst) in rt_ref.transport.vehicles() {
@@ -3255,7 +3285,10 @@ fn run_script_tick_inner(paused: bool) {
                 .retain(|_, ts| now.saturating_duration_since(*ts) <= Duration::from_millis(450));
 
             if crate::overlay_d3d12::is_overlay_active() {
-                crate::overlay_d3d12::notify_entered_world();
+                if !rt_ref.entered_world_notified {
+                    rt_ref.entered_world_notified = true;
+                    crate::overlay_d3d12::notify_entered_world();
+                }
                 let sum = rt_ref.transport.summary();
                 let (cash, bank) = sum
                     .local_player_id
