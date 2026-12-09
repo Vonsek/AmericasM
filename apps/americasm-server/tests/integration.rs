@@ -6909,3 +6909,569 @@ GlobalState.b4_ped = SpawnServerPed(0x0000bbbb, 12.0, 20.0, 5.0, 0.0, {
     server.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Pumps `server` and `clients` for `dur` without checking anything.
+fn audit_pump(server: &mut Server, clients: &mut [&mut ClientTransport], dur: Duration) {
+    let deadline = Instant::now() + dur;
+    while Instant::now() < deadline {
+        server.step(Instant::now());
+        for c in clients.iter_mut() {
+            let _ = c.poll();
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// veh-auth-01: with `enable_anticheat = false`, adopting an unowned vehicle still needs
+/// proximity, and a vehicle received through a distance-migration claim cannot be teleported.
+#[test]
+fn audit_unchecked_vehicle_adoption_requires_proximity_and_rejects_teleport() {
+    let cfg = ServerConfig {
+        bind: "127.0.0.1:0".to_owned(),
+        tick_rate_hz: 50,
+        enable_anticheat: false,
+        ..ServerConfig::default()
+    };
+    let mut server = Server::bind(cfg).expect("bind server");
+    let addr = server.local_addr().to_string();
+    let parked_pos = [5.0f32, 0.0, 10.0];
+
+    // Alice parks a vehicle and leaves: with nobody else online it becomes unowned.
+    let mut alice = ClientTransport::new();
+    alice.connect(&addr, "Alice", 0x1111).unwrap();
+    let mut logs = vec![Vec::new(), Vec::new()];
+    assert!(pump_until(
+        &mut server,
+        &mut [&mut alice],
+        &mut logs,
+        Duration::from_secs(3),
+        |_, cls, _| cls[0].status() == ConnectionStatus::Connected,
+    ));
+    alice
+        .send_local_state(&PlayerState {
+            pos: [0.0, 0.0, 10.0],
+            seat_idx: -1,
+            ..PlayerState::default()
+        })
+        .unwrap();
+    alice
+        .send_vehicle_state(&VehicleState {
+            model: 0x0000_0000_0000_1001,
+            pos: parked_pos,
+            rot_quat: [0.0, 0.0, 0.0, 1.0],
+            ..VehicleState::default()
+        })
+        .unwrap();
+    assert!(pump_until(
+        &mut server,
+        &mut [&mut alice],
+        &mut logs,
+        Duration::from_secs(2),
+        |srv, _, _| srv.entity_authority().len() == 1,
+    ));
+    let vid = server.entity_authority().vehicles_slice()[0].net_id;
+    alice.disconnect("bye");
+    assert!(pump_until(
+        &mut server,
+        &mut [],
+        &mut logs,
+        Duration::from_secs(2),
+        |srv, _, _| srv.entity_authority().owner_of(vid) == Some(PlayerId::NONE),
+    ));
+
+    // Bob, 1 km away, tries to adopt it and drag it to himself.
+    let mut bob = ClientTransport::new();
+    bob.connect(&addr, "Bob", 0x2222).unwrap();
+    assert!(pump_until(
+        &mut server,
+        &mut [&mut bob],
+        &mut logs,
+        Duration::from_secs(3),
+        |_, cls, _| cls[0].status() == ConnectionStatus::Connected,
+    ));
+    let bob_id = bob.local_player_id().unwrap();
+    bob.send_local_state(&PlayerState {
+        pos: [1000.0, 0.0, 10.0],
+        seat_idx: -1,
+        ..PlayerState::default()
+    })
+    .unwrap();
+    audit_pump(&mut server, &mut [&mut bob], Duration::from_millis(200));
+    bob.send_vehicle_state(&VehicleState {
+        net_id: vid,
+        model: 0x0000_0000_0000_1001,
+        pos: [999.0, 0.0, 10.0],
+        rot_quat: [0.0, 0.0, 0.0, 1.0],
+        ..VehicleState::default()
+    })
+    .unwrap();
+    audit_pump(&mut server, &mut [&mut bob], Duration::from_millis(400));
+    assert_ne!(
+        server.entity_authority().owner_of(vid),
+        Some(bob_id),
+        "a distant player must not adopt an unowned vehicle"
+    );
+    assert_eq!(
+        server.entity_authority().vehicle(vid).unwrap().pos,
+        parked_pos
+    );
+
+    // Bob walks up: the distance migration hands him simulation ownership, but he still
+    // cannot teleport the vehicle he is not driving.
+    bob.send_local_state(&PlayerState {
+        pos: [30.0, 0.0, 10.0],
+        seat_idx: -1,
+        ..PlayerState::default()
+    })
+    .unwrap();
+    assert!(pump_until(
+        &mut server,
+        &mut [&mut bob],
+        &mut logs,
+        Duration::from_secs(3),
+        |srv, _, _| srv.entity_authority().owner_of(vid) == Some(bob_id),
+    ));
+    bob.send_vehicle_state(&VehicleState {
+        net_id: vid,
+        model: 0x0000_0000_0000_1001,
+        pos: [9000.0, 0.0, 10.0],
+        rot_quat: [0.0, 0.0, 0.0, 1.0],
+        ..VehicleState::default()
+    })
+    .unwrap();
+    audit_pump(&mut server, &mut [&mut bob], Duration::from_millis(400));
+    assert_eq!(
+        server.entity_authority().vehicle(vid).unwrap().pos,
+        parked_pos,
+        "a non-driving owner must not teleport the vehicle"
+    );
+    bob.disconnect("done");
+    server.shutdown();
+}
+
+/// veh-auth-02: the server enforces vehicle locks for seat claims and the LOCKED flag.
+#[test]
+fn audit_locked_vehicle_rejects_non_owner_seat_claims_and_flag_clear() {
+    let dir = std::env::temp_dir().join(format!(
+        "americasm_audit_vehlock_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let res_root = dir.join("resources");
+    let mod_dir = res_root.join("audit-lock");
+    std::fs::create_dir_all(&mod_dir).unwrap();
+    std::fs::write(
+        mod_dir.join("resource.toml"),
+        "[resource]\nname = \"audit-lock\"\nversion = \"1.0.0\"\napi_version = 2\n[capabilities]\nentity_spawn = true\n[scripts]\nserver = [\"server.lua\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        mod_dir.join("server.lua"),
+        r#"
+local lockedId = nil
+RegisterCommand("spawnlocked", function(_src, args)
+    local pid = tonumber(args[1])
+    lockedId = SpawnServerVehicle(0x412894d2, 50.0, 0.0, 10.0, 0.0, {
+        locked = true,
+        owner_identity = GetPlayerIdentifier(pid),
+        persist = false,
+    })
+    GlobalState.audit_locked_id = lockedId
+end, false)
+RegisterCommand("unlockveh", function(_src, _args)
+    SetStateBag("entity:" .. tostring(lockedId), "veh:locked", false, true)
+end, false)
+"#,
+    )
+    .unwrap();
+    let cfg = ServerConfig {
+        bind: "127.0.0.1:0".to_owned(),
+        tick_rate_hz: 50,
+        resources_dir: res_root,
+        ensured_resources: vec!["audit-lock".to_owned()],
+        enable_anticheat: false,
+        ..ServerConfig::default()
+    };
+    let mut server = Server::bind(cfg).expect("bind server");
+    let addr = server.local_addr().to_string();
+    let mut alice = ClientTransport::new();
+    let mut bob = ClientTransport::new();
+    alice.connect(&addr, "Alice", 0x1111).unwrap();
+    bob.connect(&addr, "Bob", 0x2222).unwrap();
+    let mut logs = vec![Vec::new(), Vec::new()];
+    assert!(pump_until(
+        &mut server,
+        &mut [&mut alice, &mut bob],
+        &mut logs,
+        Duration::from_secs(3),
+        |_, cls, _| cls
+            .iter()
+            .all(|c| c.status() == ConnectionStatus::Connected),
+    ));
+    let alice_id = alice.local_player_id().unwrap();
+    let bob_id = bob.local_player_id().unwrap();
+    alice
+        .send_local_state(&PlayerState {
+            pos: [60.0, 0.0, 10.0],
+            seat_idx: -1,
+            ..PlayerState::default()
+        })
+        .unwrap();
+    bob.send_local_state(&PlayerState {
+        pos: [49.0, 0.0, 10.0],
+        seat_idx: -1,
+        ..PlayerState::default()
+    })
+    .unwrap();
+    audit_pump(
+        &mut server,
+        &mut [&mut alice, &mut bob],
+        Duration::from_millis(200),
+    );
+    assert_eq!(
+        server.dispatch_player_command(
+            PlayerId::SERVER,
+            "spawnlocked",
+            &[alice_id.raw().to_string()],
+            "/spawnlocked"
+        ),
+        Ok(true)
+    );
+    let vid = match server
+        .state_bags()
+        .get(BagTarget::Global, "audit_locked_id")
+    {
+        Some(BagValue::Int(i)) => NetEntityId(*i as u32),
+        other => panic!("spawnlocked did not return a vehicle id: {other:?}"),
+    };
+    // Bob is nearest, so the distance migration makes him the (simulation) owner.
+    assert!(pump_until(
+        &mut server,
+        &mut [&mut alice, &mut bob],
+        &mut logs,
+        Duration::from_secs(3),
+        |srv, _, _| srv.entity_authority().owner_of(vid) == Some(bob_id),
+    ));
+
+    // 1. Bob (not the owner identity) cannot take the driver or a passenger seat.
+    for seat in [0i8, 1] {
+        bob.send_local_state(&PlayerState {
+            pos: [49.0, 0.0, 10.0],
+            flags: player_flags::IN_VEHICLE,
+            veh_net_id: vid,
+            veh_model: 0x412894d2,
+            veh_pos: [50.0, 0.0, 10.0],
+            seat_idx: seat,
+            ..PlayerState::default()
+        })
+        .unwrap();
+        audit_pump(
+            &mut server,
+            &mut [&mut alice, &mut bob],
+            Duration::from_millis(200),
+        );
+        assert_ne!(
+            server.entity_authority().seat_occupant(vid, seat),
+            Some(bob_id),
+            "non-owner must not claim seat {seat} of a locked vehicle"
+        );
+    }
+
+    // 2. Bob cannot clear the LOCKED flag through LocalVehicleState.
+    bob.send_vehicle_state(&VehicleState {
+        net_id: vid,
+        model: 0x412894d2,
+        pos: [50.0, 0.0, 10.0],
+        rot_quat: [0.0, 0.0, 0.0, 1.0],
+        flags: 0,
+        ..VehicleState::default()
+    })
+    .unwrap();
+    audit_pump(
+        &mut server,
+        &mut [&mut alice, &mut bob],
+        Duration::from_millis(300),
+    );
+    assert_ne!(
+        server.entity_authority().vehicle(vid).unwrap().flags & vehicle_flags::LOCKED,
+        0,
+        "non-owner must not clear the LOCKED flag"
+    );
+
+    // 3. The owner identity can still drive it.
+    alice
+        .send_local_state(&PlayerState {
+            pos: [52.0, 0.0, 10.0],
+            flags: player_flags::IN_VEHICLE,
+            veh_net_id: vid,
+            veh_model: 0x412894d2,
+            veh_pos: [50.0, 0.0, 10.0],
+            seat_idx: 0,
+            ..PlayerState::default()
+        })
+        .unwrap();
+    assert!(pump_until(
+        &mut server,
+        &mut [&mut alice, &mut bob],
+        &mut logs,
+        Duration::from_secs(2),
+        |srv, _, _| srv.entity_authority().seat_occupant(vid, 0) == Some(alice_id),
+    ));
+
+    // 4. Once a server script unlocks it, anyone nearby can ride along.
+    assert_eq!(
+        server.dispatch_player_command(PlayerId::SERVER, "unlockveh", &[], "/unlockveh"),
+        Ok(true)
+    );
+    audit_pump(
+        &mut server,
+        &mut [&mut alice, &mut bob],
+        Duration::from_millis(100),
+    );
+    bob.send_local_state(&PlayerState {
+        pos: [49.0, 0.0, 10.0],
+        flags: player_flags::IN_VEHICLE,
+        veh_net_id: vid,
+        veh_model: 0x412894d2,
+        veh_pos: [50.0, 0.0, 10.0],
+        seat_idx: 1,
+        ..PlayerState::default()
+    })
+    .unwrap();
+    assert!(pump_until(
+        &mut server,
+        &mut [&mut alice, &mut bob],
+        &mut logs,
+        Duration::from_secs(2),
+        |srv, _, _| srv.entity_authority().seat_occupant(vid, 1) == Some(bob_id),
+    ));
+
+    alice.disconnect("done");
+    bob.disconnect("done");
+    server.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// onesync-01: the zone population owner cannot promote ambient vehicles far from itself.
+#[test]
+fn audit_ambient_promotion_must_be_near_the_population_owner() {
+    let cfg = ServerConfig {
+        bind: "127.0.0.1:0".to_owned(),
+        tick_rate_hz: 50,
+        enable_anticheat: false,
+        ..ServerConfig::default()
+    };
+    let mut server = Server::bind(cfg).expect("bind server");
+    let addr = server.local_addr().to_string();
+    let mut alice = ClientTransport::new();
+    alice.connect(&addr, "Alice", 0x1111).unwrap();
+    let mut logs = vec![Vec::new()];
+    assert!(pump_until(
+        &mut server,
+        &mut [&mut alice],
+        &mut logs,
+        Duration::from_secs(3),
+        |_, cls, _| cls[0].status() == ConnectionStatus::Connected,
+    ));
+    let alice_id = alice.local_player_id().unwrap();
+    alice
+        .send_local_state(&PlayerState {
+            pos: [-5361.0, 3481.0, 66.8],
+            seat_idx: -1,
+            ..PlayerState::default()
+        })
+        .unwrap();
+    assert!(pump_until(
+        &mut server,
+        &mut [&mut alice],
+        &mut logs,
+        Duration::from_secs(3),
+        |_, cls, _| matches!(
+            cls[0].get_state_bag(BagTarget::Player(alice_id), "world:pop_owner"),
+            Some(BagValue::Bool(true))
+        ),
+    ));
+    for k in 0..4 {
+        alice
+            .send_vehicle_state(&VehicleState {
+                model: 0xAAAA_0001,
+                pos: [k as f32 * 400.0, 0.0, 10.0],
+                rot_quat: [0.0, 0.0, 0.0, 1.0],
+                flags: 0x8000,
+                ..VehicleState::default()
+            })
+            .unwrap();
+    }
+    audit_pump(&mut server, &mut [&mut alice], Duration::from_millis(400));
+    assert_eq!(
+        server.entity_authority().len(),
+        0,
+        "ambient promotions kilometres away from the population owner must be rejected"
+    );
+    // A promotion next to the owner still works.
+    alice
+        .send_vehicle_state(&VehicleState {
+            model: 0xAAAA_0001,
+            pos: [-5350.0, 3481.0, 66.8],
+            rot_quat: [0.0, 0.0, 0.0, 1.0],
+            flags: 0x8000,
+            ..VehicleState::default()
+        })
+        .unwrap();
+    assert!(pump_until(
+        &mut server,
+        &mut [&mut alice],
+        &mut logs,
+        Duration::from_secs(2),
+        |srv, _, _| srv.entity_authority().len() == 1,
+    ));
+    alice.disconnect("done");
+    server.shutdown();
+}
+
+/// wire-01: an oversized unicast script event is dropped, not queued, so the recipient's
+/// Events lane keeps delivering later messages.
+#[test]
+fn audit_oversized_unicast_event_does_not_block_events_lane() {
+    let dir = std::env::temp_dir().join(format!(
+        "americasm_audit_bigevt_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let res_root = dir.join("resources");
+    let mod_dir = res_root.join("audit-bigevt");
+    std::fs::create_dir_all(&mod_dir).unwrap();
+    std::fs::write(
+        mod_dir.join("resource.toml"),
+        "[resource]\nname = \"audit-bigevt\"\nversion = \"1.0.0\"\napi_version = 2\n[scripts]\nserver = [\"server.lua\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        mod_dir.join("server.lua"),
+        r#"
+RegisterCommand("bigevent", function(_src, args)
+    local pid = tonumber(args[1])
+    TriggerClientEvent("audit:big", pid, string.rep("a", 1000))
+    TriggerClientEvent("audit:after", pid, "ok")
+end, false)
+"#,
+    )
+    .unwrap();
+    let cfg = ServerConfig {
+        bind: "127.0.0.1:0".to_owned(),
+        tick_rate_hz: 50,
+        resources_dir: res_root,
+        ensured_resources: vec!["audit-bigevt".to_owned()],
+        ..ServerConfig::default()
+    };
+    let mut server = Server::bind(cfg).expect("bind server");
+    let addr = server.local_addr().to_string();
+    let mut alice = ClientTransport::new();
+    alice.connect(&addr, "Alice", 0x1111).unwrap();
+    let mut logs = vec![Vec::new()];
+    assert!(pump_until(
+        &mut server,
+        &mut [&mut alice],
+        &mut logs,
+        Duration::from_secs(3),
+        |_, cls, _| cls[0].status() == ConnectionStatus::Connected,
+    ));
+    let alice_id = alice.local_player_id().unwrap();
+    assert_eq!(
+        server.dispatch_player_command(
+            PlayerId::SERVER,
+            "bigevent",
+            &[alice_id.raw().to_string()],
+            "/bigevent"
+        ),
+        Ok(true)
+    );
+    assert!(
+        pump_until(
+            &mut server,
+            &mut [&mut alice],
+            &mut logs,
+            Duration::from_secs(3),
+            |_, _, evs| evs[0]
+                .iter()
+                .any(|e| matches!(e, ClientEvent::NetEvent { name, .. } if name == "audit:after")),
+        ),
+        "the event after an oversized one must still be delivered"
+    );
+    assert_eq!(alice.status(), ConnectionStatus::Connected);
+    alice.disconnect("done");
+    server.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// wire-03: forged datagrams from a player's IP must not starve that player's authenticated
+/// traffic (the shared pre-auth per-IP bucket only guards unauthenticated packets).
+#[test]
+fn audit_spoofed_same_ip_flood_does_not_starve_authenticated_session() {
+    let cfg = ServerConfig {
+        bind: "127.0.0.1:0".to_owned(),
+        tick_rate_hz: 50,
+        enable_anticheat: false,
+        ..ServerConfig::default()
+    };
+    let mut server = Server::bind(cfg).expect("bind server");
+    let server_addr = server.local_addr();
+    let addr = server_addr.to_string();
+    let mut alice = ClientTransport::new();
+    let mut bob = ClientTransport::new();
+    alice.connect(&addr, "Alice", 0x1111).unwrap();
+    bob.connect(&addr, "Bob", 0x2222).unwrap();
+    let mut logs = vec![Vec::new(), Vec::new()];
+    assert!(pump_until(
+        &mut server,
+        &mut [&mut alice, &mut bob],
+        &mut logs,
+        Duration::from_secs(3),
+        |_, cls, _| cls
+            .iter()
+            .all(|c| c.status() == ConnectionStatus::Connected),
+    ));
+    let alice_id = alice.local_player_id().unwrap();
+    let spoofer = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mut last_x = 0.0f32;
+    for i in 1..=60 {
+        for _ in 0..40 {
+            let _ = spoofer.send_to(&[0u8; 5], server_addr);
+        }
+        last_x = i as f32;
+        alice
+            .send_local_state(&PlayerState {
+                pos: [last_x, 0.0, 10.0],
+                seat_idx: -1,
+                ..PlayerState::default()
+            })
+            .unwrap();
+        server.step(Instant::now());
+        let _ = alice.poll();
+        let _ = bob.poll();
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        pump_until(
+            &mut server,
+            &mut [&mut alice, &mut bob],
+            &mut logs,
+            Duration::from_secs(2),
+            |_, cls, _| cls[1]
+                .remote_players()
+                .get(&alice_id)
+                .and_then(|rp| rp.latest_state())
+                .is_some_and(|s| (s.pos[0] - last_x).abs() < 0.01),
+        ),
+        "Alice's last state must get through a forged same-IP flood"
+    );
+    alice.disconnect("done");
+    bob.disconnect("done");
+    server.shutdown();
+}

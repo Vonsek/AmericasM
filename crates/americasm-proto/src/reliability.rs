@@ -28,6 +28,16 @@ pub const MAX_IN_FLIGHT: usize = 2048;
 /// Maximum aggregate unacked outgoing reliable payload bytes across all lanes per peer (512 KiB).
 pub const MAX_IN_FLIGHT_BYTES: usize = 512 * 1024;
 
+/// Maximum estimated bytes buffered out of order across all lanes per peer. A well-behaved
+/// sender never has more than [`MAX_IN_FLIGHT_BYTES`] unacked plus 32 selectively acked
+/// messages per lane outstanding, so this cap only bites a peer that withholds a sequence.
+/// Messages over the cap are dropped unacked, so an honest sender simply retransmits them.
+pub const MAX_REORDER_BYTES: usize = 2 * MAX_IN_FLIGHT_BYTES;
+
+/// How long a lane may hold out-of-order messages without its next sequence arriving before
+/// [`ReliableChannel::reorder_gap_expired`] reports the peer as stalled.
+pub const REORDER_GAP_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Errors returned by fallible [`ReliableChannel`] queueing operations.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Error)]
 pub enum ReliableError {
@@ -66,6 +76,10 @@ struct LaneState {
     next_deliver_seq: u32,
     /// Out-of-order received reliable messages awaiting earlier sequences on this lane.
     reorder_buf: BTreeMap<u32, ReliableMsg>,
+    /// Estimated bytes held in `reorder_buf`.
+    reorder_bytes: usize,
+    /// `(next_deliver_seq, first seen)` while `reorder_buf` waits on the same missing sequence.
+    reorder_stall: Option<(u32, Instant)>,
     /// True whenever a reliable packet arrived on this lane since the last outgoing ACK for it.
     ack_dirty: bool,
 }
@@ -78,6 +92,8 @@ impl LaneState {
             in_flight_bytes: 0,
             next_deliver_seq: 1,
             reorder_buf: BTreeMap::new(),
+            reorder_bytes: 0,
+            reorder_stall: None,
             ack_dirty: false,
         }
     }
@@ -466,6 +482,7 @@ impl ReliableChannel {
         if seq == 0 {
             return;
         }
+        let total_reorder_bytes: usize = self.lanes.iter().map(|l| l.reorder_bytes).sum();
         let state = &mut self.lanes[lane.as_index()];
         state.ack_dirty = true;
 
@@ -475,7 +492,31 @@ impl ReliableChannel {
         if seq.saturating_sub(state.next_deliver_seq) as usize >= MAX_REORDER_BUFFER {
             return;
         }
+        let bytes = estimate_reliable_msg_bytes(&msg);
+        if total_reorder_bytes.saturating_add(bytes) > MAX_REORDER_BYTES {
+            return;
+        }
+        state.reorder_bytes = state.reorder_bytes.saturating_add(bytes);
         state.reorder_buf.insert(seq, msg);
+    }
+
+    /// True when some lane has held out-of-order messages for at least `timeout` while still
+    /// waiting on the same missing sequence (a peer that never fills the gap). Call once per tick.
+    pub fn reorder_gap_expired(&mut self, now: Instant, timeout: Duration) -> bool {
+        let mut expired = false;
+        for state in &mut self.lanes {
+            if state.reorder_buf.is_empty() {
+                state.reorder_stall = None;
+                continue;
+            }
+            match state.reorder_stall {
+                Some((seq, since)) if seq == state.next_deliver_seq => {
+                    expired |= now.saturating_duration_since(since) >= timeout;
+                }
+                _ => state.reorder_stall = Some((state.next_deliver_seq, now)),
+            }
+        }
+        expired
     }
 
     /// Records an incoming reliable message, inferring its lane via [`ReliableLane::for_message`].
@@ -490,6 +531,9 @@ impl ReliableChannel {
         out.clear();
         for state in &mut self.lanes {
             while let Some(msg) = state.reorder_buf.remove(&state.next_deliver_seq) {
+                state.reorder_bytes = state
+                    .reorder_bytes
+                    .saturating_sub(estimate_reliable_msg_bytes(&msg));
                 out.push(msg);
                 state.next_deliver_seq = state.next_deliver_seq.wrapping_add(1).max(1);
             }
@@ -786,5 +830,66 @@ mod tests {
             resends2.iter().all(|p| p.header.seq != 1),
             "seq=1 must wait for 2x exponential backoff"
         );
+    }
+
+    fn reorder_bytes_of(ch: &ReliableChannel) -> usize {
+        ch.lanes
+            .iter()
+            .flat_map(|l| l.reorder_buf.values())
+            .map(estimate_reliable_msg_bytes)
+            .sum()
+    }
+
+    /// wire-04: a peer that never sends the missing sequence cannot park megabytes of
+    /// out-of-order messages in the reorder buffer.
+    #[test]
+    fn audit_reorder_buffer_is_bounded_by_bytes() {
+        let mut rx = ReliableChannel::new();
+        let big = ReliableMsg::NetEvent {
+            sender_id: crate::types::PlayerId(1),
+            target: EventTarget::Server,
+            name: "a".repeat(256),
+            payload: vec![0u8; 900],
+        };
+        for lane in ReliableLane::ALL {
+            for seq in 2..=MAX_REORDER_BUFFER as u32 {
+                rx.on_receive_reliable_on_lane(lane, seq, big.clone());
+            }
+        }
+        let held = reorder_bytes_of(&rx);
+        assert!(
+            held <= 2 * MAX_IN_FLIGHT_BYTES,
+            "reorder buffers hold {held} bytes for one peer"
+        );
+        // The well-behaved window still works: filling the gap delivers in order.
+        let mut ok = ReliableChannel::new();
+        for seq in (1..=40u32).rev() {
+            ok.on_receive_reliable_on_lane(ReliableLane::Events, seq, big.clone());
+        }
+        assert_eq!(ok.drain_ordered().len(), 40);
+        assert_eq!(reorder_bytes_of(&ok), 0);
+        assert_eq!(ok.lanes[0].reorder_bytes, 0);
+    }
+
+    /// wire-04: a gap that is never filled is reported after the timeout; progress resets it.
+    #[test]
+    fn audit_reorder_gap_expires_only_while_stalled() {
+        let t0 = Instant::now();
+        let timeout = REORDER_GAP_TIMEOUT;
+        let mut rx = ReliableChannel::new();
+        assert!(!rx.reorder_gap_expired(t0, timeout));
+        rx.on_receive_reliable_on_lane(ReliableLane::Events, 3, ping(3));
+        assert!(!rx.reorder_gap_expired(t0, timeout));
+        assert!(!rx.reorder_gap_expired(t0 + timeout / 2, timeout));
+        // Seq 1 arrives: progress restarts the clock even though seq 2 is still missing.
+        rx.on_receive_reliable_on_lane(ReliableLane::Events, 1, ping(1));
+        assert_eq!(rx.drain_ordered().len(), 1);
+        assert!(!rx.reorder_gap_expired(t0 + timeout, timeout));
+        assert!(!rx.reorder_gap_expired(t0 + timeout + timeout / 2, timeout));
+        assert!(rx.reorder_gap_expired(t0 + timeout * 2, timeout));
+        // Filling the gap clears the stall.
+        rx.on_receive_reliable_on_lane(ReliableLane::Events, 2, ping(2));
+        assert_eq!(rx.drain_ordered().len(), 2);
+        assert!(!rx.reorder_gap_expired(t0 + timeout * 10, timeout));
     }
 }

@@ -2,7 +2,7 @@
 //! per-client token-bucket rate limiting with strike escalation, and server-authoritative
 //! anticheat sanity validation.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
@@ -120,6 +120,8 @@ struct IpEntry {
 pub struct IpGuard {
     policy: RateLimitPolicy,
     entries: HashMap<IpAddr, IpEntry>,
+    /// Tracked IPs in insertion order, so a full table evicts in O(1) instead of scanning.
+    order: VecDeque<IpAddr>,
 }
 
 impl IpGuard {
@@ -127,6 +129,7 @@ impl IpGuard {
         Self {
             policy,
             entries: HashMap::new(),
+            order: VecDeque::new(),
         }
     }
 
@@ -168,20 +171,22 @@ impl IpGuard {
         let cutoff = Duration::from_secs(60);
         self.entries
             .retain(|_, e| now.saturating_duration_since(e.last_seen) < cutoff);
+        let entries = &self.entries;
+        self.order.retain(|ip| entries.contains_key(ip));
     }
 
     fn get_or_insert(&mut self, ip: IpAddr, now: Instant) -> &mut IpEntry {
-        if self.entries.len() >= MAX_TRACKED_IPS && !self.entries.contains_key(&ip) {
-            self.prune_stale(now);
-            if self.entries.len() >= MAX_TRACKED_IPS
-                && let Some(oldest_ip) = self
-                    .entries
-                    .iter()
-                    .min_by_key(|(_, e)| e.last_seen)
-                    .map(|(&k, _)| k)
-            {
-                self.entries.remove(&oldest_ip);
+        // Full table: evict the oldest-tracked IP in O(1). Stale entries are pruned on the
+        // housekeeping timer, never per packet (a spoofed-source flood must not scan the table).
+        if !self.entries.contains_key(&ip) {
+            if self.entries.len() >= MAX_TRACKED_IPS {
+                while let Some(oldest_ip) = self.order.pop_front() {
+                    if self.entries.remove(&oldest_ip).is_some() {
+                        break;
+                    }
+                }
             }
+            self.order.push_back(ip);
         }
         let policy = &self.policy;
         self.entries.entry(ip).or_insert_with(|| IpEntry {
@@ -246,6 +251,10 @@ pub struct ClientGuard {
     teleport_grace_until: Option<Instant>,
     expected_snap: Option<([f32; 3], Option<[f32; 3]>, Instant, Instant)>,
     ping_bucket: TokenBucket,
+    /// Own packet budget for AEAD-authenticated datagrams, which skip the shared per-IP bucket.
+    session_packet_bucket: TokenBucket,
+    /// OneSync ambient promotions (a legit population owner sends at most 6 per second).
+    ambient_promote_bucket: TokenBucket,
 }
 
 impl ClientGuard {
@@ -261,7 +270,23 @@ impl ClientGuard {
             teleport_grace_until: None,
             expected_snap: None,
             ping_bucket: TokenBucket::new(4.0, 2.0, now),
+            session_packet_bucket: TokenBucket::new(
+                policy.packet_burst,
+                policy.packets_per_sec,
+                now,
+            ),
+            ambient_promote_bucket: TokenBucket::new(12.0, 6.0, now),
         }
+    }
+
+    /// Per-session budget for authenticated datagrams (same rate as the per-IP packet budget).
+    pub fn allow_session_packet(&mut self, now: Instant) -> bool {
+        self.session_packet_bucket.allow(1.0, now)
+    }
+
+    /// Per-client OneSync ambient vehicle promotion budget (burst 12, 6/sec).
+    pub fn allow_ambient_promote(&mut self, now: Instant) -> bool {
+        self.ambient_promote_bucket.allow(1.0, now)
     }
 
     /// Per-client `ReliableMsg::Ping` token bucket (burst 4, 2/sec) preventing Pong amplification.
@@ -705,6 +730,31 @@ mod tests {
                 )
                 .is_err(),
             "spoofed veh_model while server_in_veh=false must be rejected on strike 1"
+        );
+    }
+
+    /// wire-02: once the table is full, a packet from a new source must not cost a full-table
+    /// scan (spoofed-source floods would otherwise stall the single-threaded step loop).
+    #[test]
+    fn audit_full_ip_table_new_source_is_not_a_table_scan() {
+        let t0 = Instant::now();
+        let mut guard = IpGuard::new(RateLimitPolicy::default());
+        let ip = |n: u32| IpAddr::V4(std::net::Ipv4Addr::from(0x0A00_0000 | n));
+        for n in 0..MAX_TRACKED_IPS as u32 {
+            assert_eq!(guard.allow_packet(ip(n), t0), StrikeAction::Allow);
+        }
+        let start = Instant::now();
+        for n in 0..20_000u32 {
+            assert_eq!(
+                guard.allow_packet(ip(MAX_TRACKED_IPS as u32 + n), t0),
+                StrikeAction::Allow
+            );
+        }
+        let elapsed = start.elapsed();
+        assert!(guard.entries.len() <= MAX_TRACKED_IPS);
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "20k new-source packets on a full table took {elapsed:?}"
         );
     }
 }

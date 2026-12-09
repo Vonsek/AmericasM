@@ -1071,6 +1071,12 @@ fn reordered_vehicle_state_is_dropped_by_header_seq() {
         seat_occupants: vec![(0, id)],
         ..VehicleState::default()
     };
+    // Like a real client, report a position so the vehicle stays with its creator.
+    clients[0].send_local_state(PlayerState {
+        player_id: id,
+        pos: [0.0, 0.0, 25.0],
+        ..PlayerState::default()
+    });
     sim_now += tick_dt;
     clients[0].send_vehicle_state(veh([0.0, 0.0, 25.0]));
     server.step(sim_now);
