@@ -88,6 +88,20 @@ impl fmt::Display for StorageDsnError {
 
 impl std::error::Error for StorageDsnError {}
 
+impl StorageDsnError {
+    /// Drops any text copied from the DSN (audit info-01). Used when the DSN carries userinfo,
+    /// because a malformed password can shift into the host, port or database part.
+    fn without_dsn_text(self) -> Self {
+        const REDACTED: &str = "<redacted>";
+        match self {
+            Self::InvalidHost(_) => Self::InvalidHost(REDACTED.to_owned()),
+            Self::InvalidPort(_) => Self::InvalidPort(REDACTED.to_owned()),
+            Self::InvalidDatabase(_) => Self::InvalidDatabase(REDACTED.to_owned()),
+            other => other,
+        }
+    }
+}
+
 /// Parsed and validated storage connection DSN.
 ///
 /// Both [`fmt::Display`] and [`fmt::Debug`] **always** redact any PostgreSQL password as `***`
@@ -139,7 +153,13 @@ impl StorageDsn {
 
         match scheme.as_str() {
             "sqlite" => Self::parse_sqlite(rest),
-            "postgres" | "postgresql" => Self::parse_postgres(rest),
+            "postgres" | "postgresql" => Self::parse_postgres(rest).map_err(|err| {
+                if rest.contains('@') {
+                    err.without_dsn_text()
+                } else {
+                    err
+                }
+            }),
             other => Err(StorageDsnError::UnsupportedScheme(other.to_owned())),
         }
     }
@@ -305,10 +325,14 @@ impl StorageDsn {
                         }
                         out.push_str(k);
                         out.push('=');
-                        if k.eq_ignore_ascii_case("password") {
-                            out.push_str("***");
-                        } else {
+                        // Only values known to be harmless are printed (audit info-01).
+                        if matches!(
+                            k.to_ascii_lowercase().as_str(),
+                            "sslmode" | "connect_timeout" | "application_name" | "target_session_attrs"
+                        ) {
                             out.push_str(v);
+                        } else {
+                            out.push_str("***");
                         }
                     }
                 }
@@ -938,5 +962,28 @@ mod tests {
             !msg.contains("SUPER_SECRET_PW"),
             "malformed DSN error leaked raw password: {msg}"
         );
+    }
+
+    #[test]
+    fn dsn_parse_errors_and_query_params_never_echo_secrets() {
+        // A raw '/' in the password splits the authority early (audit info-01).
+        for dsn in [
+            "postgres://app:abc/def+gh==@db:5432/americasm",
+            "postgres://app:4242/TOPSECRET@db:5432/americasm",
+        ] {
+            let err = StorageDsn::parse(dsn).unwrap_err();
+            let msg = format!("{err} | {err:?}");
+            for fragment in ["abc", "def+gh", "TOPSECRET"] {
+                assert!(!msg.contains(fragment), "DSN error leaked '{fragment}': {msg}");
+            }
+        }
+        let dsn = StorageDsn::parse(
+            "postgres://app:pw@db:5432/americasm?sslmode=require&sslpassword=KEYPASS&options=-c%20secret",
+        )
+        .unwrap();
+        let shown = dsn.to_string();
+        assert!(shown.contains("sslmode=require"), "{shown}");
+        assert!(!shown.contains("KEYPASS"), "{shown}");
+        assert!(!shown.contains("secret"), "{shown}");
     }
 }

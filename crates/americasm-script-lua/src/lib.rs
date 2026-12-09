@@ -5171,6 +5171,23 @@ impl LuaScriptRuntime {
     }
 }
 
+/// OnTick soft-budget overruns allowed in a row before quarantine.
+const WATCHDOG_QUARANTINE_STRIKES: u32 = 3;
+/// Score added per overrun; one clean tick removes 1 (audit lua-03). A resource that overruns on
+/// more than one tick in `WATCHDOG_STRIKE_WEIGHT + 1` keeps climbing until it is quarantined.
+const WATCHDOG_STRIKE_WEIGHT: u32 = 4;
+
+fn next_watchdog_strike_score(score: u32, overran: bool) -> u32 {
+    if overran {
+        score.saturating_add(WATCHDOG_STRIKE_WEIGHT)
+    } else {
+        score.saturating_sub(1)
+    }
+}
+
+fn watchdog_strikes_exhausted(score: u32) -> bool {
+    score >= WATCHDOG_QUARANTINE_STRIKES * WATCHDOG_STRIKE_WEIGHT
+}
 impl ScriptRuntime for LuaScriptRuntime {
     fn language(&self) -> &'static str {
         "lua"
@@ -5420,7 +5437,6 @@ impl ScriptRuntime for LuaScriptRuntime {
                 let elapsed = vm.watchdog.last_elapsed_us();
                 *spent = spent.saturating_add(elapsed);
                 let warned = vm.watchdog.warned();
-                const WATCHDOG_QUARANTINE_STRIKES: u32 = 3;
                 const WATCHDOG_HARD_RUNAWAY_US: u64 = 15_000;
                 let hook_tripped = vm.watchdog.tripped();
                 let budget_exceeded = *spent >= hard_budget_us;
@@ -5452,10 +5468,10 @@ impl ScriptRuntime for LuaScriptRuntime {
                 }
                 if tripped {
                     vm.consecutive_watchdog_strikes =
-                        vm.consecutive_watchdog_strikes.saturating_add(1);
+                        next_watchdog_strike_score(vm.consecutive_watchdog_strikes, true);
                     let should_quarantine = hook_tripped
                         || *spent >= WATCHDOG_HARD_RUNAWAY_US
-                        || vm.consecutive_watchdog_strikes >= WATCHDOG_QUARANTINE_STRIKES;
+                        || watchdog_strikes_exhausted(vm.consecutive_watchdog_strikes);
                     if should_quarantine {
                         let err = ScriptError::WatchdogTimeout {
                             resource: vm.name.clone(),
@@ -5474,12 +5490,10 @@ impl ScriptRuntime for LuaScriptRuntime {
                         resource = %vm.name,
                         elapsed_us = *spent,
                         budget_us = hard_budget_us,
-                        strike = vm.consecutive_watchdog_strikes,
-                        max_strikes = WATCHDOG_QUARANTINE_STRIKES,
+                        strike_score = vm.consecutive_watchdog_strikes,
+                        quarantine_score = WATCHDOG_QUARANTINE_STRIKES * WATCHDOG_STRIKE_WEIGHT,
                         "Lua tick exceeded soft budget (transient spike; not quarantining yet)"
                     );
-                } else {
-                    vm.consecutive_watchdog_strikes = 0;
                 }
                 None
             };
@@ -5513,6 +5527,13 @@ impl ScriptRuntime for LuaScriptRuntime {
                         }
                     }
                 }
+            }
+
+            // Audit lua-03: one decay step per tick, and only when this tick's OnTick handlers
+            // stayed under budget (not once per handler, so extra empty handlers cannot drain it).
+            if !vm_quarantined && spent_us < hard_budget_us {
+                vm.consecutive_watchdog_strikes =
+                    next_watchdog_strike_score(vm.consecutive_watchdog_strikes, false);
             }
 
             // Advance cooperative scheduler clock, expire timed-out RPC waiters, and step due
@@ -6468,4 +6489,40 @@ fn parse_lua_shop_appearance_patch(
     req.accessories_drawable = get_u16("accessories_drawable");
     req.accessories_texture = get_u8("accessories_texture");
     req
+}
+
+#[cfg(test)]
+mod watchdog_strike_tests {
+    use super::*;
+
+    #[test]
+    fn overrun_every_other_tick_reaches_quarantine() {
+        let mut score = 0;
+        let mut quarantined = false;
+        for tick in 0..64u32 {
+            score = next_watchdog_strike_score(score, tick % 2 == 0);
+            if watchdog_strikes_exhausted(score) {
+                quarantined = true;
+                break;
+            }
+        }
+        assert!(quarantined, "a resource that stalls every other tick must be quarantined");
+    }
+
+    #[test]
+    fn three_in_a_row_quarantine_and_rare_spikes_do_not() {
+        let mut score = 0;
+        for _ in 0..2 {
+            score = next_watchdog_strike_score(score, true);
+            assert!(!watchdog_strikes_exhausted(score));
+        }
+        score = next_watchdog_strike_score(score, true);
+        assert!(watchdog_strikes_exhausted(score));
+
+        let mut score = 0;
+        for tick in 0..1_000u32 {
+            score = next_watchdog_strike_score(score, tick % 8 == 0);
+            assert!(!watchdog_strikes_exhausted(score), "tick {tick}");
+        }
+    }
 }

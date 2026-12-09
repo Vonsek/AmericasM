@@ -50,9 +50,13 @@ impl Default for WasmSandboxConfig {
 }
 
 /// Trait used to resolve `env.am_call_export` across runtimes.
+///
+/// `caller` is the WASM resource whose module made the call, so the target runtime can report
+/// it as the invoking resource.
 pub trait WasmExportBridge {
     fn call_cross_runtime_export(
         &mut self,
+        caller: &str,
         resource: &str,
         export: &str,
         args: Vec<ScriptValue>,
@@ -61,15 +65,16 @@ pub trait WasmExportBridge {
 
 impl<F> WasmExportBridge for F
 where
-    F: FnMut(&str, &str, Vec<ScriptValue>) -> Result<ScriptValue, ScriptError>,
+    F: FnMut(&str, &str, &str, Vec<ScriptValue>) -> Result<ScriptValue, ScriptError>,
 {
     fn call_cross_runtime_export(
         &mut self,
+        caller: &str,
         resource: &str,
         export: &str,
         args: Vec<ScriptValue>,
     ) -> Result<ScriptValue, ScriptError> {
-        self(resource, export, args)
+        self(caller, resource, export, args)
     }
 }
 
@@ -384,7 +389,12 @@ impl WasmInstance {
                 let target_fn = self.read_mem_str(fptr, flen)?;
 
                 let out = if let Some(cb) = bridge.as_deref_mut() {
-                    cb.call_cross_runtime_export(&target_res, &target_fn, vec![ScriptValue::Int(arg0)])?
+                    cb.call_cross_runtime_export(
+                        &self.resource,
+                        &target_res,
+                        &target_fn,
+                        vec![ScriptValue::Int(arg0)],
+                    )?
                 } else {
                     return Err(ScriptError::ExportNotFound {
                         resource: target_res,

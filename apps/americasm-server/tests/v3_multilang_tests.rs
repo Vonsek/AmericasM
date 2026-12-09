@@ -396,7 +396,8 @@ server = ["calc.wasm"]
 
 /// Audit ace-01 (V3 part): a JS resource calling a Lua export must not look like the host
 /// (`GetInvokingResource() == nil`), or it would pass caller gates such as the one in
-/// americasm-permissions.
+/// americasm-permissions. It must be named exactly, so an operator can trust one JS resource
+/// in `trustedExportCallers` without trusting every JS resource.
 #[test]
 fn js_caller_of_lua_export_is_not_seen_as_host() {
     let root = temp_resources_root("invoker");
@@ -438,7 +439,8 @@ fn js_caller_of_lua_export_is_not_seen_as_host() {
     );
     assert_eq!(
         rm.call_export("js_caller", "ask", vec![]).unwrap(),
-        ScriptValue::Str("@js".to_owned())
+        ScriptValue::Str("js_caller".to_owned()),
+        "a JS caller must be reported by its own resource name, not the runtime tag"
     );
     let _ = fs::remove_dir_all(&root);
 }

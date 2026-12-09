@@ -252,6 +252,31 @@ impl ResourceBundle {
         Ok((label.to_owned(), src))
     }
 
+    /// Reads a file declared in this bundle and checks it still matches the BLAKE3 digest and
+    /// size recorded when the bundle was indexed (audit sig-02). Runtimes load scripts through
+    /// this, so the bytes they execute are the bytes that were indexed and, when signing is
+    /// enforced, verified.
+    pub fn read_verified_file(&self, rel: &str) -> Result<Vec<u8>, ResourceError> {
+        let (norm, _) = resolve_confined_path(&self.root_dir, rel)?;
+        let entry = self
+            .files
+            .get(&norm)
+            .ok_or_else(|| ResourceError::UnsafePath(rel.to_owned()))?;
+        let bytes = fs::read(&entry.disk_path).map_err(|source| ResourceError::Io {
+            path: entry.disk_path.display().to_string(),
+            source,
+        })?;
+        if bytes.len() as u64 != entry.size_bytes
+            || blake3::hash(&bytes).to_hex().as_str() != entry.blake3_hex
+        {
+            return Err(ResourceError::InvalidManifest(format!(
+                "resource '{}' file '{norm}' changed on disk after it was indexed; run refresh or restart",
+                self.name()
+            )));
+        }
+        Ok(bytes)
+    }
+
     /// Reads all server-side Lua script sources in deterministic load order:
     /// resolved `[imports]` (`shared` then `server`) prepended before `[scripts]` (`shared` then `server`).
     pub fn load_server_script_sources(&self) -> Result<Vec<(String, String)>, ResourceError> {
@@ -281,13 +306,9 @@ impl ResourceBundle {
             .iter()
             .chain(self.manifest.scripts.server.iter())
         {
-            let entry = self
-                .files
-                .get(rel)
-                .ok_or_else(|| ResourceError::UnsafePath(rel.clone()))?;
-            let src = fs::read_to_string(&entry.disk_path).map_err(|source| ResourceError::Io {
-                path: entry.disk_path.display().to_string(),
-                source,
+            let bytes = self.read_verified_file(rel)?;
+            let src = String::from_utf8(bytes).map_err(|_| {
+                ResourceError::InvalidManifest(format!("script '{rel}' is not valid UTF-8"))
             })?;
             out.push((rel.clone(), src));
         }

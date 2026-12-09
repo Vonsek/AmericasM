@@ -23,10 +23,11 @@ pub mod decoder;
 pub mod vm;
 
 use std::collections::BTreeMap;
+#[cfg(test)]
 use std::fs;
 use std::time::Instant;
 
-use americasm_resources::{ResourceBundle, resolve_confined_path};
+use americasm_resources::ResourceBundle;
 use americasm_scripting::{
     ResourceMetrics, ScriptError, ScriptEvent, ScriptHostApi, ScriptRuntime, ScriptSide,
     ScriptValue,
@@ -103,11 +104,7 @@ impl WasmScriptRuntime {
             })?;
 
         let start = Instant::now();
-        let (_, abs) = resolve_confined_path(&res.root_dir, wasm_rel)?;
-        let bytes = fs::read(&abs).map_err(|e| ScriptError::Runtime {
-            resource: name.clone(),
-            message: format!("failed to read wasm module '{wasm_rel}': {e}"),
-        })?;
+        let bytes = res.read_verified_file(wasm_rel)?;
         if bytes.len() > MAX_WASM_BINARY_BYTES {
             return Err(ScriptError::SandboxViolation(format!(
                 "WASM module '{name}' exceeds max binary size ({MAX_WASM_BINARY_BYTES} bytes)"

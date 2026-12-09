@@ -13,7 +13,9 @@ use americasm_proto::{
     AsiReleaseSignature, BagTarget, BagValue, PlayerId, PlayerIdentity, ShopZone, StateBagStore,
     decode_ed25519_pubkey_hex, sign_asi_bytes, verify_asi_bytes,
 };
-use americasm_resources::{ManifestDiff, ResourceBundle, ResourceCatalog, ResourceError};
+use americasm_resources::{
+    ManifestDiff, ResourceBundle, ResourceCatalog, ResourceError, Semver, parse_resource_toml,
+};
 use americasm_script_js::{JsSandboxConfig, JsScriptRuntime};
 use americasm_script_lua::LuaScriptRuntime;
 use americasm_script_lua::sandbox::LuaSandboxConfig;
@@ -22,6 +24,7 @@ use americasm_scripting::{
     AceEngine, CapabilityPolicy, DbBridge, DeferralAction, EconomyBridge, HttpBridge,
     InMemoryHostApi, OutboundEvent, ResourceMetrics, RoutingBucketOp, ScriptError, ScriptEvent,
     ScriptHostApi, ScriptRuntime, ScriptSide, ScriptValue, ServerWorldOp, decode_script_args,
+    resource_db_table_prefix,
 };
 
 /// Domain separator for canonical sorted BLAKE3 resource bundle tree digests.
@@ -69,6 +72,11 @@ fn collect_bundle_tree_hashes(
 pub fn compute_bundle_tree_manifest_bytes(root_dir: &Path) -> io::Result<Vec<u8>> {
     let mut entries = BTreeMap::new();
     collect_bundle_tree_hashes(root_dir, root_dir, &mut entries)?;
+    encode_bundle_tree_entries(&entries)
+}
+
+/// Encodes collected `(relative POSIX path, BLAKE3 digest)` entries in the signed tree format.
+fn encode_bundle_tree_entries(entries: &BTreeMap<String, [u8; 32]>) -> io::Result<Vec<u8>> {
     if !entries.contains_key("resource.toml") {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -78,7 +86,7 @@ pub fn compute_bundle_tree_manifest_bytes(root_dir: &Path) -> io::Result<Vec<u8>
     let mut out = Vec::with_capacity(RESOURCE_BUNDLE_TREE_DOMAIN.len() + 4 + entries.len() * 64);
     out.extend_from_slice(RESOURCE_BUNDLE_TREE_DOMAIN);
     out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
-    for (rel_path, hash) in &entries {
+    for (rel_path, hash) in entries {
         out.extend_from_slice(&(rel_path.len() as u32).to_le_bytes());
         out.extend_from_slice(rel_path.as_bytes());
         out.extend_from_slice(hash);
@@ -164,6 +172,12 @@ fn detect_resource_runtime(bundle: &ResourceBundle) -> Result<ResourceRuntimeKin
     Ok(ResourceRuntimeKind::Lua)
 }
 
+/// Name a Lua export sees as `GetInvokingResource()` for a cross-runtime call: the calling
+/// JS/WASM resource, or the runtime tag (`@js` / `@wasm`) if the runtime did not name one.
+fn bridge_invoker<'a>(caller: &'a str, runtime_tag: &'a str) -> &'a str {
+    if caller.is_empty() { runtime_tag } else { caller }
+}
+
 /// Manages discovered/running server resources and their sandboxed Lua 5.4, JS, and WASM VMs.
 pub struct ResourceManager {
     catalog: ResourceCatalog,
@@ -174,6 +188,10 @@ pub struct ResourceManager {
     host: InMemoryHostApi,
     require_signed_resources: bool,
     trusted_signing_pubkeys: Vec<[u8; 32]>,
+    /// Highest signed version started per resource (audit sig-03 rollback floor).
+    signed_version_floor: BTreeMap<String, Semver>,
+    /// Where the floor is persisted; `None` keeps it in memory only.
+    signed_version_floor_path: Option<PathBuf>,
 }
 
 impl ResourceManager {
@@ -187,6 +205,8 @@ impl ResourceManager {
             host: InMemoryHostApi::new(),
             require_signed_resources: false,
             trusted_signing_pubkeys: Vec::new(),
+            signed_version_floor: BTreeMap::new(),
+            signed_version_floor_path: None,
         }
     }
 
@@ -206,9 +226,9 @@ impl ResourceManager {
             let wasm_rt = &mut self.wasm_runtime;
             let host = &self.host;
             let runtimes = &self.resource_runtimes;
-            let mut bridge = |target_res: &str, export_name: &str, args: Vec<ScriptValue>| {
+            let mut bridge = |caller: &str, target_res: &str, export_name: &str, args: Vec<ScriptValue>| {
                 match runtimes.get(target_res).copied().unwrap_or(ResourceRuntimeKind::Lua) {
-                    ResourceRuntimeKind::Lua => lua_rt.call_export_from(Some("@js"), target_res, export_name, args, host),
+                    ResourceRuntimeKind::Lua => lua_rt.call_export_from(Some(bridge_invoker(caller, "@js")), target_res, export_name, args, host),
                     ResourceRuntimeKind::Wasm => {
                         wasm_rt.call_export(target_res, export_name, args, host)
                     }
@@ -232,9 +252,9 @@ impl ResourceManager {
             let js_rt = &mut self.js_runtime;
             let host = &self.host;
             let runtimes = &self.resource_runtimes;
-            let mut bridge = |target_res: &str, export_name: &str, args: Vec<ScriptValue>| {
+            let mut bridge = |caller: &str, target_res: &str, export_name: &str, args: Vec<ScriptValue>| {
                 match runtimes.get(target_res).copied().unwrap_or(ResourceRuntimeKind::Lua) {
-                    ResourceRuntimeKind::Lua => lua_rt.call_export_from(Some("@wasm"), target_res, export_name, args, host),
+                    ResourceRuntimeKind::Lua => lua_rt.call_export_from(Some(bridge_invoker(caller, "@wasm")), target_res, export_name, args, host),
                     ResourceRuntimeKind::Js => {
                         js_rt.call_export(target_res, export_name, args, host)
                     }
@@ -268,11 +288,15 @@ impl ResourceManager {
                 let wasm_rt = &mut self.wasm_runtime;
                 let host = &self.host;
                 let runtimes = &self.resource_runtimes;
-                let mut bridge = |target_res: &str, export_name: &str, args: Vec<ScriptValue>| {
+                let mut bridge = |caller: &str, target_res: &str, export_name: &str, args: Vec<ScriptValue>| {
                     match runtimes.get(target_res).copied().unwrap_or(ResourceRuntimeKind::Lua) {
-                        ResourceRuntimeKind::Lua => {
-                            lua_rt.call_export_from(Some("@js"), target_res, export_name, args, host)
-                        }
+                        ResourceRuntimeKind::Lua => lua_rt.call_export_from(
+                            Some(bridge_invoker(caller, "@js")),
+                            target_res,
+                            export_name,
+                            args,
+                            host,
+                        ),
                         ResourceRuntimeKind::Wasm => {
                             wasm_rt.call_export(target_res, export_name, args, host)
                         }
@@ -335,39 +359,144 @@ impl ResourceManager {
     /// `resource.toml.sig.json` sidecar when `require_signed_resources` is enabled.
     fn verify_bundle_signature(
         &self,
-        root_dir: &std::path::Path,
+        bundle: &ResourceBundle,
         name: &str,
     ) -> Result<(), ScriptError> {
         if !self.require_signed_resources {
             return Ok(());
         }
-        if self.trusted_signing_pubkeys.is_empty() {
-            return Err(ScriptError::Runtime {
-                resource: name.to_owned(),
-                message: "require_signed_resources=true but no valid resource_signing_pubkeys configured".to_owned(),
-            });
-        }
-        let sidecar_path = root_dir.join("resource.toml.sig.json");
-        let sig = AsiReleaseSignature::load_json(&sidecar_path).map_err(|e| ScriptError::Runtime {
+        let fail = |message: String| ScriptError::Runtime {
             resource: name.to_owned(),
-            message: format!("failed to load resource.toml.sig.json: {e}"),
-        })?;
-        let tree_bytes =
-            compute_bundle_tree_manifest_bytes(root_dir).map_err(|e| ScriptError::Runtime {
-                resource: name.to_owned(),
-                message: format!("failed to compute resource bundle tree digest: {e}"),
-            })?;
+            message,
+        };
+        if self.trusted_signing_pubkeys.is_empty() {
+            return Err(fail(
+                "require_signed_resources=true but no valid resource_signing_pubkeys configured"
+                    .to_owned(),
+            ));
+        }
+        let root_dir = bundle.root_dir.as_path();
+        let sidecar_path = root_dir.join("resource.toml.sig.json");
+        let sig = AsiReleaseSignature::load_json(&sidecar_path)
+            .map_err(|e| fail(format!("failed to load resource.toml.sig.json: {e}")))?;
+        let mut entries = BTreeMap::new();
+        collect_bundle_tree_hashes(root_dir, root_dir, &mut entries)
+            .map_err(|e| fail(format!("failed to compute resource bundle tree digest: {e}")))?;
+        let tree_bytes = encode_bundle_tree_entries(&entries)
+            .map_err(|e| fail(format!("failed to compute resource bundle tree digest: {e}")))?;
         let mut last_err = String::new();
+        let mut verified = false;
         for pk in &self.trusted_signing_pubkeys {
             match verify_asi_bytes(&tree_bytes, "resource.toml", None, &sig, pk) {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    verified = true;
+                    break;
+                }
                 Err(e) => last_err = e.to_string(),
             }
         }
-        Err(ScriptError::Runtime {
-            resource: name.to_owned(),
-            message: format!("failed Ed25519 bundle tree .sig.json verification: {last_err}"),
-        })
+        if !verified {
+            return Err(fail(format!(
+                "failed Ed25519 bundle tree .sig.json verification: {last_err}"
+            )));
+        }
+        // Audit sig-02: the manifest that gets registered and the files that get executed must be
+        // the ones just verified, not the copy parsed at refresh time.
+        let manifest_bytes = std::fs::read(root_dir.join("resource.toml"))
+            .map_err(|e| fail(format!("failed to read resource.toml: {e}")))?;
+        let manifest_in_tree =
+            entries.get("resource.toml") == Some(blake3::hash(&manifest_bytes).as_bytes());
+        let signed_manifest = std::str::from_utf8(&manifest_bytes)
+            .ok()
+            .and_then(|text| parse_resource_toml(text).ok());
+        if !manifest_in_tree || signed_manifest.as_ref() != Some(&bundle.manifest) {
+            return Err(fail(
+                "resource.toml changed after it was loaded and no longer matches the signed bundle; run refresh and start it again"
+                    .to_owned(),
+            ));
+        }
+        for (rel, file) in &bundle.files {
+            let signed_hex = entries
+                .get(rel)
+                .map(|digest| blake3::Hash::from(*digest).to_hex());
+            if signed_hex.as_ref().map(|h| h.as_str()) != Some(file.blake3_hex.as_str()) {
+                return Err(fail(format!(
+                    "'{rel}' changed after it was indexed and no longer matches the signed bundle; run refresh and start it again"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuses `name` when another installed resource maps to the same `res_<clean>__` DB
+    /// namespace (audit db-01). Every discovered resource counts, running or not, so a
+    /// colliding resource cannot claim the namespace while its owner is stopped.
+    fn check_db_namespace_unique(&self, name: &str) -> Result<(), ScriptError> {
+        let prefix = resource_db_table_prefix(name);
+        if let Some(other) = self
+            .catalog
+            .discovered()
+            .keys()
+            .find(|k| k.as_str() != name && resource_db_table_prefix(k) == prefix)
+        {
+            return Err(ScriptError::PermissionDenied(format!(
+                "resource '{name}' shares DB table namespace '{prefix}' with installed resource '{other}'; rename or remove one of them"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Loads and persists the per-resource signed-version floor in `path` (one `name version`
+    /// line per resource) so a rollback to an older signed bundle is refused across restarts.
+    /// `path` must be outside `resources_dir`.
+    pub fn set_signed_version_floor_file(&mut self, path: PathBuf) {
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            for line in text.lines() {
+                if let Some((res, ver)) = line.trim().split_once(' ')
+                    && let Ok(v) = Semver::parse(ver.trim())
+                {
+                    self.signed_version_floor.insert(res.to_owned(), v);
+                }
+            }
+        }
+        self.signed_version_floor_path = Some(path);
+    }
+
+    /// Refuses a signed bundle older than the highest version already started under signing,
+    /// then raises the floor (audit sig-03).
+    fn check_and_raise_version_floor(
+        &mut self,
+        name: &str,
+        version: &str,
+    ) -> Result<(), ScriptError> {
+        if !self.require_signed_resources {
+            return Ok(());
+        }
+        let Ok(v) = Semver::parse(version) else {
+            return Ok(());
+        };
+        if let Some(floor) = self.signed_version_floor.get(name)
+            && v < *floor
+        {
+            return Err(ScriptError::Runtime {
+                resource: name.to_owned(),
+                message: format!(
+                    "signed bundle version {version} is older than the last started version {floor}; rollback refused"
+                ),
+            });
+        }
+        if self.signed_version_floor.get(name) != Some(&v) {
+            self.signed_version_floor.insert(name.to_owned(), v);
+            if let Some(path) = &self.signed_version_floor_path {
+                let text: String = self
+                    .signed_version_floor
+                    .iter()
+                    .map(|(res, ver)| format!("{res} {ver}\n"))
+                    .collect();
+                let _ = std::fs::write(path, text);
+            }
+        }
+        Ok(())
     }
 
     pub fn catalog(&self) -> &ResourceCatalog {
@@ -507,7 +636,17 @@ impl ResourceManager {
         let mut started_names = Vec::with_capacity(bundles.len());
         for bundle in bundles {
             let rname = bundle.name().to_owned();
-            if let Err(err) = self.verify_bundle_signature(&bundle.root_dir, &rname) {
+            if let Err(err) = self.check_db_namespace_unique(&rname) {
+                self.catalog.stop(&rname);
+                return Err(err);
+            }
+            if let Err(err) = self.verify_bundle_signature(&bundle, &rname) {
+                self.catalog.stop(&rname);
+                return Err(err);
+            }
+            if let Err(err) =
+                self.check_and_raise_version_floor(&rname, &bundle.manifest.resource.version)
+            {
                 self.catalog.stop(&rname);
                 return Err(err);
             }
@@ -569,8 +708,17 @@ impl ResourceManager {
             self.unload_from_runtime(name);
         }
         let (bundle, diff) = self.catalog.reload_resource(name)?;
+        if let Err(err) = self.check_db_namespace_unique(name) {
+            self.catalog.stop(name);
+            return Err(err);
+        }
         // Same gate as `start()`: a hot-reload must not load tampered or never-signed code.
-        if let Err(err) = self.verify_bundle_signature(&bundle.root_dir, name) {
+        if let Err(err) = self.verify_bundle_signature(&bundle, name) {
+            self.catalog.stop(name);
+            return Err(err);
+        }
+        if let Err(err) = self.check_and_raise_version_floor(name, &bundle.manifest.resource.version)
+        {
             self.catalog.stop(name);
             return Err(err);
         }
@@ -759,11 +907,15 @@ impl ResourceManager {
                 let wasm_rt = &mut self.wasm_runtime;
                 let host = &self.host;
                 let runtimes = &self.resource_runtimes;
-                let mut bridge = |target_res: &str, export_name: &str, cb_args: Vec<ScriptValue>| {
+                let mut bridge = |caller: &str, target_res: &str, export_name: &str, cb_args: Vec<ScriptValue>| {
                     match runtimes.get(target_res).copied().unwrap_or(ResourceRuntimeKind::Lua) {
-                        ResourceRuntimeKind::Lua => {
-                            lua_rt.call_export_from(Some("@js"), target_res, export_name, cb_args, host)
-                        }
+                        ResourceRuntimeKind::Lua => lua_rt.call_export_from(
+                            Some(bridge_invoker(caller, "@js")),
+                            target_res,
+                            export_name,
+                            cb_args,
+                            host,
+                        ),
                         ResourceRuntimeKind::Wasm => {
                             wasm_rt.call_export(target_res, export_name, cb_args, host)
                         }
@@ -781,11 +933,15 @@ impl ResourceManager {
                 let js_rt = &mut self.js_runtime;
                 let host = &self.host;
                 let runtimes = &self.resource_runtimes;
-                let mut bridge = |target_res: &str, export_name: &str, cb_args: Vec<ScriptValue>| {
+                let mut bridge = |caller: &str, target_res: &str, export_name: &str, cb_args: Vec<ScriptValue>| {
                     match runtimes.get(target_res).copied().unwrap_or(ResourceRuntimeKind::Lua) {
-                        ResourceRuntimeKind::Lua => {
-                            lua_rt.call_export_from(Some("@wasm"), target_res, export_name, cb_args, host)
-                        }
+                        ResourceRuntimeKind::Lua => lua_rt.call_export_from(
+                            Some(bridge_invoker(caller, "@wasm")),
+                            target_res,
+                            export_name,
+                            cb_args,
+                            host,
+                        ),
                         ResourceRuntimeKind::Js => {
                             js_rt.call_export(target_res, export_name, cb_args, host)
                         }
@@ -961,6 +1117,85 @@ mod tests {
         std::fs::write(evil.join("server/main.lua"), "print('evil')\n").unwrap();
         assert!(mgr.restart("evil").is_err());
         assert!(!mgr.catalog().is_running("evil"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn signed_start_refuses_manifest_or_script_swapped_after_refresh() {
+        let root = make_temp_bundle_root("toctou");
+        let res_dir = root.join("signed_demo");
+        let signer = PlayerIdentity::generate().unwrap();
+        let pubkey_hex = encode_ed25519_pubkey_hex(&signer.verifying_key_bytes());
+        sign_resource_bundle(&res_dir, "1.0.0", &signer).unwrap();
+        let signed_manifest = std::fs::read(res_dir.join("resource.toml")).unwrap();
+
+        // 1. A different manifest is on disk at refresh time; the signed one is restored before
+        //    start. The refresh-time manifest must not be registered.
+        std::fs::write(
+            res_dir.join("resource.toml"),
+            "[resource]\nname = \"signed_demo\"\nversion = \"1.0.1\"\n[scripts]\nserver = [\"server/main.lua\"]\n",
+        )
+        .unwrap();
+        let mut mgr = ResourceManager::new(&root, LuaSandboxConfig::default());
+        mgr.set_signed_resource_policy(true, std::slice::from_ref(&pubkey_hex));
+        let _ = mgr.refresh();
+        std::fs::write(res_dir.join("resource.toml"), &signed_manifest).unwrap();
+        let err = mgr
+            .start("signed_demo")
+            .expect_err("manifest parsed before verification must not be registered");
+        assert!(err.to_string().contains("signed"), "got {err}");
+        assert!(!mgr.catalog().is_running("signed_demo"));
+
+        // 2. Script bytes that differ from the indexed digest are never executed.
+        let mut mgr2 = ResourceManager::new(&root, LuaSandboxConfig::default());
+        let _ = mgr2.refresh();
+        std::fs::write(res_dir.join("server/main.lua"), "print('swapped')\n").unwrap();
+        assert!(mgr2.start("signed_demo").is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn signed_bundle_rollback_to_older_version_is_refused() {
+        let root = make_temp_bundle_root("rollback");
+        let res_dir = root.join("signed_demo");
+        let signer = PlayerIdentity::generate().unwrap();
+        let pubkey_hex = encode_ed25519_pubkey_hex(&signer.verifying_key_bytes());
+        // Keep a signed copy of 1.0.0 to roll back to later.
+        sign_resource_bundle(&res_dir, "1.0.0", &signer).unwrap();
+        let v1_manifest = std::fs::read(res_dir.join("resource.toml")).unwrap();
+        let v1_sig = std::fs::read(res_dir.join("resource.toml.sig.json")).unwrap();
+        // Publish 1.1.0.
+        std::fs::write(
+            res_dir.join("resource.toml"),
+            "[resource]\nname = \"signed_demo\"\nversion = \"1.1.0\"\n[scripts]\nserver = [\"server/main.lua\"]\n",
+        )
+        .unwrap();
+        sign_resource_bundle(&res_dir, "1.1.0", &signer).unwrap();
+
+        let floor_file = root.join("signed_floor.txt");
+        let mut mgr = ResourceManager::new(&root, LuaSandboxConfig::default());
+        mgr.set_signed_resource_policy(true, std::slice::from_ref(&pubkey_hex));
+        mgr.set_signed_version_floor_file(floor_file.clone());
+        let _ = mgr.refresh();
+        mgr.start("signed_demo").expect("signed 1.1.0 must start");
+        mgr.stop("signed_demo").unwrap();
+
+        // Roll back to the still validly signed 1.0.0 bundle.
+        std::fs::write(res_dir.join("resource.toml"), &v1_manifest).unwrap();
+        std::fs::write(res_dir.join("resource.toml.sig.json"), &v1_sig).unwrap();
+        let err = mgr
+            .restart("signed_demo")
+            .expect_err("older signed bundle must be refused");
+        assert!(err.to_string().contains("rollback"), "got {err}");
+
+        // The floor survives a server restart.
+        let mut mgr2 = ResourceManager::new(&root, LuaSandboxConfig::default());
+        mgr2.set_signed_resource_policy(true, std::slice::from_ref(&pubkey_hex));
+        mgr2.set_signed_version_floor_file(floor_file);
+        let _ = mgr2.refresh();
+        assert!(mgr2.start("signed_demo").is_err());
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -17,10 +17,11 @@ pub mod lexer;
 pub mod parser;
 
 use std::collections::BTreeMap;
+#[cfg(test)]
 use std::fs;
 use std::time::Instant;
 
-use americasm_resources::{ResourceBundle, resolve_confined_path};
+use americasm_resources::ResourceBundle;
 use americasm_scripting::{
     ResourceMetrics, ScriptError, ScriptEvent, ScriptHostApi, ScriptRuntime, ScriptSide,
     ScriptValue,
@@ -85,10 +86,11 @@ impl JsScriptRuntime {
 
         let start = Instant::now();
         for rel in scripts {
-            let (_, abs) = resolve_confined_path(&res.root_dir, rel)?;
-            let src = fs::read_to_string(&abs).map_err(|e| ScriptError::Runtime {
-                resource: name.clone(),
-                message: format!("failed to read script '{rel}': {e}"),
+            let src = String::from_utf8(res.read_verified_file(rel)?).map_err(|_| {
+                ScriptError::Runtime {
+                    resource: name.clone(),
+                    message: format!("failed to read script '{rel}': not valid UTF-8"),
+                }
             })?;
             let ast = parse_program(&src).map_err(|e| ScriptError::Runtime {
                 resource: name.clone(),

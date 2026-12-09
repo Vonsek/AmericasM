@@ -62,9 +62,13 @@ impl Default for JsSandboxConfig {
 }
 
 /// Trait used to resolve `exports.call(resource, name, ...args)` across runtimes.
+///
+/// `caller` is the JS resource whose code made the call, so the target runtime can report it
+/// as the invoking resource.
 pub trait ExportBridge {
     fn call_cross_runtime_export(
         &mut self,
+        caller: &str,
         resource: &str,
         export: &str,
         args: Vec<ScriptValue>,
@@ -73,15 +77,16 @@ pub trait ExportBridge {
 
 impl<F> ExportBridge for F
 where
-    F: FnMut(&str, &str, Vec<ScriptValue>) -> Result<ScriptValue, ScriptError>,
+    F: FnMut(&str, &str, &str, Vec<ScriptValue>) -> Result<ScriptValue, ScriptError>,
 {
     fn call_cross_runtime_export(
         &mut self,
+        caller: &str,
         resource: &str,
         export: &str,
         args: Vec<ScriptValue>,
     ) -> Result<ScriptValue, ScriptError> {
-        self(resource, export, args)
+        self(caller, resource, export, args)
     }
 }
 
@@ -1964,7 +1969,8 @@ impl JsResourceVm {
         }
 
         if let Some(cb) = bridge.as_deref_mut() {
-            let out = cb.call_cross_runtime_export(&target_res, &export_name, sv_args)?;
+            let out =
+                cb.call_cross_runtime_export(&self.resource, &target_res, &export_name, sv_args)?;
             Ok(script_to_js_value(&out))
         } else {
             Err(ScriptError::ExportNotFound {

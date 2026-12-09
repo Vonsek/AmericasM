@@ -515,6 +515,23 @@ impl RconClient {
     }
 }
 
+/// Returns true when every address `bind_addr` resolves to is loopback. Unresolvable input
+/// returns false so the caller treats it as remote (audit rcon-01).
+pub fn rcon_bind_is_loopback(bind_addr: &str) -> bool {
+    use std::net::ToSocketAddrs;
+    let Ok(addrs) = bind_addr.to_socket_addrs() else {
+        return false;
+    };
+    let mut any = false;
+    for addr in addrs {
+        if !addr.ip().is_loopback() {
+            return false;
+        }
+        any = true;
+    }
+    any
+}
+
 /// Derives a 32-byte BLAKE3 RCON base key from the configured password.
 pub fn derive_rcon_key(password: &str) -> [u8; 32] {
     blake3::derive_key("LMP2 v2 RCON authentication key", password.as_bytes())
@@ -807,5 +824,14 @@ mod tests {
 
         stop.store(true, Ordering::Relaxed);
         let _ = handle.join();
+    }
+
+    #[test]
+    fn rcon_bind_loopback_detection() {
+        assert!(rcon_bind_is_loopback("127.0.0.1:30121"));
+        assert!(rcon_bind_is_loopback("[::1]:30121"));
+        assert!(!rcon_bind_is_loopback("0.0.0.0:30121"));
+        assert!(!rcon_bind_is_loopback("192.168.1.20:30121"));
+        assert!(!rcon_bind_is_loopback("not-an-address"));
     }
 }
