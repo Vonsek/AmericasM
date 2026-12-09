@@ -52,6 +52,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "americasm-bench"
+version = "2.0.0"
+dependencies = [
+ "americasm-proto",
+ "clap",
+]
+
+[[package]]
 name = "americasm-browser"
 version = "2.0.0"
 dependencies = [
@@ -136,6 +144,15 @@ dependencies = [
  "thiserror",
  "tracing",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "americasm-pcap"
+version = "2.0.0"
+dependencies = [
+ "americasm-proto",
+ "clap",
+ "thiserror",
 ]
 
 [[package]]

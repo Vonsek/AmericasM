@@ -15,6 +15,8 @@ pub mod crypto;
 pub mod identity;
 pub mod impair;
 pub mod interp;
+pub mod lmp3;
+pub mod quant;
 pub mod reliability;
 pub mod state_bag;
 pub mod sync;
@@ -65,6 +67,16 @@ pub use impair::{
 };
 pub use interp::{
     DEFAULT_INTERP_DELAY_MS, InterpolatedState, MAX_EXTRAPOLATION_MS, RemotePlayer, lerp_angle,
+};
+pub use lmp3::{
+    LMP3_CAP_TLV_LEN, LMP3_CAP_TLV_MAGIC, LMP3_VERSION, Lmp3Capabilities, ProtocolNegotiation,
+    decode_capability_tlv, encode_capability_tlv, negotiate_capabilities, negotiate_protocol,
+};
+pub use quant::{
+    DELTA_FRAME_HEADER_SIZE, DELTA_POS16_MAX_METERS, DeltaPos16, EntityDelta, EntityDeltaFrame,
+    EntitySnapshot, MAX_ENTITIES_PER_DELTA_FRAME, QuantError, UNCOMPRESSED_ENTITY_WIRE_SIZE,
+    encode_uncompressed_snapshot_frame, entity_dirty, pack_quat_40, pack_vel_16,
+    quat_angular_error_rad, unpack_quat_40, unpack_vel_16,
 };
 pub use reliability::{
     DEFAULT_RESEND_INTERVAL, MAX_IN_FLIGHT, MAX_IN_FLIGHT_BYTES, MAX_RETRANSMITS_PER_TICK,

@@ -18,6 +18,8 @@ members = [
     "apps/americasm-diag",
     "tools/americasm-api-docgen",
     "tools/americasm-cli",
+    "tools/americasm-pcap",
+    "tools/americasm-bench",
 ]
 
 [workspace.package]

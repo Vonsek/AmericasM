@@ -1,0 +1,84 @@
+# `americasm-compat-fivem`
+
+Opt-in, 100% clean-room Lua 5.4 compatibility adapter for RP scripts migrating to AmericasM V2/V3.
+
+This resource adds thin ergonomic shims over native AmericasM APIs without modifying core runtime semantics or overwriting existing native globals.
+
+## Enabling the Resource
+
+Add `"americasm-compat-fivem"` to `enabled_resources` in your `server.toml`:
+
+```toml
+[resources]
+enabled_resources = [
+    "americasm-lib",
+    "americasm-compat-fivem",
+    # ... your other resources
+]
+```
+
+## Using in Your Resource
+
+### Option 1: Static Import (Recommended)
+
+Declare a dependency and static shared import in your `resource.toml` so `Compat` runs directly inside your resource's Lua 5.4 VM:
+
+```toml
+[resource]
+api_version = 2
+name = "my-rp-script"
+version = "1.0.0"
+dependencies = ["americasm-compat-fivem >= 3.0.0"]
+
+[imports]
+shared = ["@americasm-compat-fivem/shared/compat.lua"]
+```
+
+Then use the `Compat` namespace directly:
+
+```lua
+Compat.CreateThread(function()
+    Compat.Wait(1000)
+    local weather = Compat.GlobalState.weather
+    print("Current weather:", weather)
+end)
+```
+
+### Option 2: Non-Destructive Global Aliases
+
+If a ported script expects `Citizen`, `Player(src).state`, `Entity(netId).state`, `LocalPlayer.state`, `GetPlayers()`, `GetPlayerPed()`, or `IsAceAllowed()`, call `Compat.InstallGlobals()` once at startup:
+
+```lua
+Compat.InstallGlobals()
+```
+
+`Compat.InstallGlobals()` **never overwrites** an existing native AmericasM global; it only populates slots that are `nil`.
+
+### Option 3: Cross-Resource Exports
+
+Call server/client helpers without importing:
+
+```lua
+local players = exports["americasm-compat-fivem"].GetPlayers()
+local allowed = exports["americasm-compat-fivem"].IsAceAllowed(source, "admin.menu")
+```
+
+## API Summary
+
+| Helper | Side | Description |
+|---|---|---|
+| `Compat.RegisterCommand(name, fn, restricted)` | Shared | Wraps native `RegisterCommand`. |
+| `Compat.CreateThread(fn)` / `Compat.Wait(ms)` / `Compat.SetTimeout(ms, fn)` | Shared | Wraps native watchdog-guarded coroutine scheduling. |
+| `Compat.GlobalState` | Shared | Read/write State Bag proxy for `"global"` (`proxy[k]`, `proxy:set(k, v, replicated)`). |
+| `Compat.PlayerState(src)` / `Compat.EntityState(netId)` | Shared | Returns `{ state = <proxy> }` backed by `GetStateBag` / `SetStateBag`. |
+| `Compat.SafeExport(res, fn, ...)` | Shared | Calls `exports[res][fn](...)` inside `pcall`, returning `(ok, resultOrErr)`. |
+| `Compat.GetPlayers()` | Server | Returns sorted array of connected player IDs tracked via `playerJoining` / `playerDropped`. |
+| `Compat.GetPlayerIdentifier(src)` / `Compat.GetPlayerIdentifiers(src)` | Server | Wraps verified Ed25519 `cta:<hex>` player identity. |
+| `Compat.IsAceAllowed(src, object)` | Server | Wraps native `IsPlayerAceAllowed(src, object)`. |
+| `Compat.Callback.register(name, fn)` | Server | Delegates to `lib.callback.register` or native `RegisterServerCallback`. |
+| `Compat.LocalPlayerState` | Client | State Bag proxy for the local player (`player:local`). |
+| `Compat.GetPlayerPed(playerId?)` | Client | Clean-room ped handle shim (`1` for local player, player ID otherwise). |
+| `Compat.Callback.trigger(name, cb, ...)` / `Compat.Callback.await(name, timeoutMs?, ...)` | Client | Delegates to `lib.callback` or native `TriggerServerCallback` / `AwaitServerCallback`. |
+| `Compat.InstallGlobals()` | Shared | Opt-in installer for missing global aliases (`Citizen`, `Player`, `Entity`, `LocalPlayer`, `GetPlayers`, `GetPlayerPed`, `IsAceAllowed`). |
+
+See [`docs/MIGRATING_FROM_FIVEM.md`](../../docs/MIGRATING_FROM_FIVEM.md) for the full migration guide.

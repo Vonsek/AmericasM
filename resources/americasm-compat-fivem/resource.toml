@@ -1,0 +1,25 @@
+[resource]
+api_version = 2
+name = "americasm-compat-fivem"
+version = "3.0.0"
+author = "AmericasM Core"
+description = "Opt-in clean-room Lua 5.4 compatibility adapter providing ergonomic shims and non-destructive aliases for RP scripts migrating to AmericasM"
+dependencies = []
+
+[scripts]
+shared = ["shared/compat.lua"]
+server = ["server/compat.lua"]
+client = ["client/compat.lua"]
+
+[exports]
+server = [
+    { name = "GetPlayers", params = [], returns = "integer[]", description = "Returns an ordered list of currently connected player IDs tracked by the compat adapter." },
+    { name = "GetPlayerIdentifier", params = ["src: integer"], returns = "string?", description = "Returns the verified Ed25519 cta:<hex> identity for a connected player." },
+    { name = "GetPlayerIdentifiers", params = ["src: integer"], returns = "string[]", description = "Returns a list containing the player's verified cta:<hex> identity (empty if offline)." },
+    { name = "IsAceAllowed", params = ["src: integer", "object: string"], returns = "boolean", description = "Evaluates native AmericasM ACE permission for a player ID and permission object." },
+    { name = "SafeExport", params = ["resourceName: string", "exportName: string", "...: any"], returns = "boolean, any", description = "Invokes another resource's export inside pcall and returns (ok, resultOrError)." },
+]
+client = [
+    { name = "GetPlayerPed", params = ["playerId?: integer"], returns = "integer", description = "Returns a clean-room ped handle for the local player (-1 or omitted) or specified player ID." },
+    { name = "SafeExport", params = ["resourceName: string", "exportName: string", "...: any"], returns = "boolean, any", description = "Invokes another resource's client export inside pcall and returns (ok, resultOrError)." },
+]
