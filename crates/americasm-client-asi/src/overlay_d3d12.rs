@@ -950,11 +950,10 @@ mod d3d12_backend {
             {
                 return;
             }
-            let (log_w, log_h) = super::logical_overlay_size(desc.Width, desc.Height);
-            if (comp.tex_width != log_w
-                || comp.tex_height != log_h
+            if (comp.tex_width != desc.Width
+                || comp.tex_height != desc.Height
                 || comp.overlay_tex.is_none())
-                && !rebuild_overlay_texture(comp, log_w, log_h)
+                && !rebuild_overlay_texture(comp, desc.Width, desc.Height)
             {
                 return;
             }
@@ -982,7 +981,7 @@ mod d3d12_backend {
                     hud.camera = Some(cam);
                 }
                 let SharedOverlayState { ui, canvas, .. } = &mut *st;
-                canvas.resize(log_w, log_h);
+                canvas.resize_physical(desc.Width, desc.Height);
                 let dirty = ui.render_if_dirty(canvas, &hud, need_initial_upload);
                 let mut uploaded = false;
                 if dirty {
@@ -995,8 +994,8 @@ mod d3d12_backend {
                             comp.last_upload_fence_value,
                         );
                     }
-                    let w = canvas.width as usize;
-                    let h = canvas.height as usize;
+                    let w = canvas.phys_width as usize;
+                    let h = canvas.phys_height as usize;
                     let src_stride = w * 4;
                     let dst_stride = comp.upload_row_pitch as usize;
                     if canvas.pixels.len() >= w * h * 4 && dst_stride >= src_stride {
@@ -1010,7 +1009,7 @@ mod d3d12_backend {
                         uploaded = true;
                     }
                 }
-                (canvas.width, canvas.height, ui.captures_input(), uploaded)
+                (canvas.phys_width, canvas.phys_height, ui.captures_input(), uploaded)
             };
             sync_cursor_visibility(
                 want_cursor || super::NUI_HAS_CURSOR.load(std::sync::atomic::Ordering::Acquire),

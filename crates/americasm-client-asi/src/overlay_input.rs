@@ -756,8 +756,85 @@ pub unsafe fn ensure_wndproc_hooked(hwnd: isize) -> bool {
     }
     ORIGINAL_WNDPROC.store(prev, Ordering::Release);
     SUBCLASSED_HWND.store(hwnd, Ordering::Release);
+    apply_americasm_window_icon(hwnd as *mut core::ffi::c_void);
     crate::diag_log::log("wndproc", &format!("hooked=true hwnd=0x{hwnd:x}"));
     true
+}
+
+/// Embedded official A1 multi-size `.ico` (16..256px PNG-compressed frames) applied to the
+/// hooked game HWND in MP mode so the Windows taskbar & titlebar show the crisp AmericasM logo.
+#[cfg(all(windows, target_arch = "x86_64"))]
+const AMERICASM_GAME_ICO: &[u8] =
+    include_bytes!("../../../apps/americasm-installer/assets/americasm.ico");
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn extract_ico_frame(ico: &[u8], target_size: u32) -> Option<&[u8]> {
+    if ico.len() < 6 {
+        return None;
+    }
+    let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
+    let mut best: Option<(u32, &[u8])> = None;
+    for i in 0..count {
+        let off = 6 + i * 16;
+        if off + 16 > ico.len() {
+            break;
+        }
+        let w = if ico[off] == 0 { 256 } else { ico[off] as u32 };
+        let size = u32::from_le_bytes([ico[off + 8], ico[off + 9], ico[off + 10], ico[off + 11]])
+            as usize;
+        let data_off =
+            u32::from_le_bytes([ico[off + 12], ico[off + 13], ico[off + 14], ico[off + 15]])
+                as usize;
+        if data_off.saturating_add(size) > ico.len() || size == 0 {
+            continue;
+        }
+        let diff = w.abs_diff(target_size);
+        if best.is_none_or(|(bd, _)| diff < bd) {
+            best = Some((diff, &ico[data_off..data_off + size]));
+        }
+    }
+    best.map(|(_, bytes)| bytes)
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn apply_americasm_window_icon(hwnd: *mut core::ffi::c_void) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateIconFromResourceEx, PostMessageW, WM_SETICON,
+    };
+    const ICON_SMALL: usize = 0;
+    const ICON_BIG: usize = 1;
+    // SAFETY: valid PNG icon frames from embedded ICO, posted asynchronously via PostMessageW
+    // so we never deadlock cross-thread WndProc.
+    unsafe {
+        if let Some(big_bytes) = extract_ico_frame(AMERICASM_GAME_ICO, 48) {
+            let hbig = CreateIconFromResourceEx(
+                big_bytes.as_ptr(),
+                big_bytes.len() as u32,
+                1,
+                0x0003_0000,
+                48,
+                48,
+                0,
+            );
+            if !hbig.is_null() {
+                let _ = PostMessageW(hwnd, WM_SETICON, ICON_BIG, hbig as isize);
+            }
+        }
+        if let Some(small_bytes) = extract_ico_frame(AMERICASM_GAME_ICO, 16) {
+            let hsmall = CreateIconFromResourceEx(
+                small_bytes.as_ptr(),
+                small_bytes.len() as u32,
+                1,
+                0x0003_0000,
+                16,
+                16,
+                0,
+            );
+            if !hsmall.is_null() {
+                let _ = PostMessageW(hwnd, WM_SETICON, ICON_SMALL, hsmall as isize);
+            }
+        }
+    }
 }
 
 #[cfg(not(all(windows, target_arch = "x86_64")))]

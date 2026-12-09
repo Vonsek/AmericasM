@@ -633,9 +633,17 @@ impl InWorldHudSnapshot {
 }
 
 /// CPU-side RGBA8 overlay framebuffer rendered cleanly with zero gradients.
+///
+/// On high-DPI / 1440p / 4K displays (`phys_height > 1080`), `resize_physical(phys_w, phys_h)`
+/// keeps `width × height` in logical 1080p coordinates while allocating the full native
+/// `phys_width × phys_height` pixel buffer and rasterizing TTF fonts at native `px_size * dpi_scale`
+/// (e.g. crisp 30px native 4K glyphs instead of blurry 1080p bilinear upscaling).
 pub struct OverlayCanvas {
     pub width: u32,
     pub height: u32,
+    pub phys_width: u32,
+    pub phys_height: u32,
+    pub dpi_scale: f32,
     pub pixels: Vec<u8>,
 }
 
@@ -646,6 +654,9 @@ impl OverlayCanvas {
         Self {
             width: w,
             height: h,
+            phys_width: w,
+            phys_height: h,
+            dpi_scale: 1.0,
             pixels: vec![0u8; (w as usize) * (h as usize) * 4],
         }
     }
@@ -653,12 +664,53 @@ impl OverlayCanvas {
     pub fn resize(&mut self, width: u32, height: u32) {
         let w = width.max(1);
         let h = height.max(1);
-        if self.width == w && self.height == h {
+        if self.width == w && self.height == h && self.phys_width == w && self.phys_height == h {
+            self.dpi_scale = 1.0;
             return;
         }
         self.width = w;
         self.height = h;
+        self.phys_width = w;
+        self.phys_height = h;
+        self.dpi_scale = 1.0;
         self.pixels.resize((w as usize) * (h as usize) * 4, 0);
+    }
+
+    /// Resizes the canvas to native physical swapchain dimensions (`phys_w × phys_h`) while
+    /// scaling logical layout coordinates (`width × height`) cleanly to 1080p on 1440p/4K displays.
+    pub fn resize_physical(&mut self, phys_w: u32, phys_h: u32) {
+        let pw = phys_w.max(1);
+        let ph = phys_h.max(1);
+        let scale = if ph > 1080 {
+            (ph as f32 / 1080.0).clamp(1.0, 2.5)
+        } else {
+            1.0
+        };
+        let lw = ((pw as f32 / scale).round() as u32).max(1);
+        let lh = ((ph as f32 / scale).round() as u32).max(1);
+        if self.phys_width == pw
+            && self.phys_height == ph
+            && self.width == lw
+            && self.height == lh
+        {
+            self.dpi_scale = scale;
+            return;
+        }
+        self.width = lw;
+        self.height = lh;
+        self.phys_width = pw;
+        self.phys_height = ph;
+        self.dpi_scale = scale;
+        self.pixels.resize((pw as usize) * (ph as usize) * 4, 0);
+    }
+
+    #[inline]
+    fn to_phys(&self, logical: i32) -> i32 {
+        if (self.dpi_scale - 1.0).abs() < 0.001 {
+            logical
+        } else {
+            ((logical as f32) * self.dpi_scale).round() as i32
+        }
     }
 
     pub fn clear(&mut self, color: [u8; 4]) {
@@ -671,14 +723,18 @@ impl OverlayCanvas {
         if w <= 0 || h <= 0 {
             return;
         }
-        let x0 = x.max(0) as u32;
-        let y0 = y.max(0) as u32;
-        let x1 = (x.saturating_add(w)).clamp(0, self.width as i32) as u32;
-        let y1 = (y.saturating_add(h)).clamp(0, self.height as i32) as u32;
+        let px0 = self.to_phys(x);
+        let py0 = self.to_phys(y);
+        let px1 = self.to_phys(x.saturating_add(w));
+        let py1 = self.to_phys(y.saturating_add(h));
+        let x0 = px0.clamp(0, self.phys_width as i32) as u32;
+        let y0 = py0.clamp(0, self.phys_height as i32) as u32;
+        let x1 = px1.clamp(0, self.phys_width as i32) as u32;
+        let y1 = py1.clamp(0, self.phys_height as i32) as u32;
         if x0 >= x1 || y0 >= y1 {
             return;
         }
-        let stride = self.width as usize * 4;
+        let stride = self.phys_width as usize * 4;
         for row in y0..y1 {
             let row_start = row as usize * stride;
             for col in x0..x1 {
@@ -751,8 +807,8 @@ impl OverlayCanvas {
         self.draw_text_clipped(x, y, max_w, text, font, px_size, weight, color);
     }
 
-    /// Draws anti-aliased mixed-case text clipped horizontally to `max_w` pixels using the
-    /// bounded per-glyph LRU bitmap cache (`GlyphCache`).
+    /// Draws anti-aliased mixed-case text clipped horizontally to `max_w` logical pixels using the
+    /// bounded per-glyph LRU bitmap cache (`GlyphCache`) at native physical DPI resolution.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_text_clipped(
         &mut self,
@@ -768,16 +824,23 @@ impl OverlayCanvas {
         if text.is_empty() || max_w <= 0 || color[3] == 0 {
             return;
         }
-        let clip_right = (x.saturating_add(max_w)).min(self.width as i32);
-        let mut cx = x;
+        let phys_x = self.to_phys(x);
+        let phys_y = self.to_phys(y);
+        let phys_clip_right = self.to_phys(x.saturating_add(max_w)).min(self.phys_width as i32);
+        let phys_px = if (self.dpi_scale - 1.0).abs() < 0.001 {
+            px_size
+        } else {
+            ((px_size as f32 * self.dpi_scale).round() as u16).clamp(8, 128)
+        };
+        let mut cx = phys_x;
         for ch in text.chars() {
-            if cx >= clip_right {
+            if cx >= phys_clip_right {
                 break;
             }
-            let glyph = get_or_rasterize_glyph(font, px_size, weight, ch);
-            let avail_w = clip_right.saturating_sub(cx);
+            let glyph = get_or_rasterize_glyph(font, phys_px, weight, ch);
+            let avail_w = phys_clip_right.saturating_sub(cx);
             if avail_w > 0 && glyph.width > 0 && glyph.height > 0 {
-                self.blit_glyph_alpha(cx, y, avail_w, &glyph, color);
+                self.blit_glyph_alpha(cx, phys_y, avail_w, &glyph, color);
             }
             cx = cx.saturating_add(glyph.advance.max(1));
         }
@@ -809,9 +872,9 @@ impl OverlayCanvas {
     ) {
         let rw = glyph.width as i32;
         let rh = glyph.height as i32;
-        let clip_right = (x.saturating_add(max_w)).min(self.width as i32);
-        let clip_bottom = self.height as i32;
-        let stride = self.width as usize * 4;
+        let clip_right = (x.saturating_add(max_w)).min(self.phys_width as i32);
+        let clip_bottom = self.phys_height as i32;
+        let stride = self.phys_width as usize * 4;
         let ca = u32::from(color[3]);
 
         for gy in 0..rh {
