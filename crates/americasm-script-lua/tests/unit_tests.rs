@@ -3941,3 +3941,84 @@ end)
     assert!(!resp[0].contains("secret") && !resp[0].contains("unknown"), "{resp:?}");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn to_be_closed_variables_are_rejected_at_load() {
+    // lua-02: `__close` can be added to a metatable after `setmetatable`, and its handler then
+    // runs inside the watchdog hook's error path with hooks off, so `while true do end` in it
+    // hung the server tick for good. The `<close>` attribute is refused instead.
+    for (i, body) in [
+        "local g <close> = obj",
+        "local g < close > = obj",
+        "local g <--[[c]] close
+> = obj",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (dir, bundle) = make_resource(
+            &format!("tbc_{i}"),
+            &format!("tbc-{i}"),
+            &format!(
+                "local mt = {{}} local obj = setmetatable({{}}, mt)
+                 mt.__close = function() while true do end end
+                 OnTick(function() {body} while true do end end)"
+            ),
+        );
+        let host = InMemoryHostApi::new();
+        let mut rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+        let err = rt.load_resource(&bundle, &host).unwrap_err();
+        assert!(err.to_string().contains("<close>"), "{body}: {err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+    // Text that merely looks like the attribute must still load.
+    let (dir, bundle) = make_resource(
+        "tbc_ok",
+        "tbc-ok",
+        "local s = \"<close>\" -- <close>
+local t = [[ <close> ]] local a, close, b = 1, 2, 3
+         local x, y, z = (a << close) > b, a <= close, close > b",
+    );
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+    rt.load_resource(&bundle, &host).unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn watchdog_meters_every_thread_after_coroutines_are_created() {
+    // lua-04: mlua keeps one hooked thread per state, so hooking a new coroutine used to take
+    // the CPU watchdog off the main thread and off every older coroutine. Bounded loops stand
+    // in for `while true do end` so a regression fails instead of hanging the test run.
+    let spin = "local n = 0 for i = 1, 200000000 do n = n + 1 end";
+    for (tag, src) in [
+        ("main-after-create", format!("coroutine.create(function() end) OnTick(function() {spin} end)")),
+        ("main-after-thread", format!("CreateThread(function() end) OnTick(function() {spin} end)")),
+        ("main-after-resume", format!(
+            "OnTick(function() local co = coroutine.create(function() end) coroutine.resume(co) {spin} end)"
+        )),
+        ("older-coroutine", format!(
+            "local a = coroutine.create(function() {spin} end) coroutine.create(function() end)
+             OnTick(function() coroutine.resume(a) end)"
+        )),
+        ("wrapped", format!(
+            "local f = coroutine.wrap(function() {spin} end) coroutine.create(function() end)
+             OnTick(function() f() end)"
+        )),
+        ("scheduled-thread", format!("CreateThread(function() {spin} end) CreateThread(function() end)")),
+    ] {
+        let (dir, bundle) = make_resource(tag, tag, &src);
+        let host = InMemoryHostApi::new();
+        let mut rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+        rt.load_resource(&bundle, &host).unwrap();
+        let t = std::time::Instant::now();
+        let res = rt.tick(16, &host);
+        let elapsed = t.elapsed();
+        assert!(
+            matches!(res, Err(ScriptError::WatchdogTimeout { .. })),
+            "{tag}: ran unmetered for {elapsed:?}: {res:?}"
+        );
+        assert!(elapsed < std::time::Duration::from_millis(150), "{tag}: tick stalled {elapsed:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
