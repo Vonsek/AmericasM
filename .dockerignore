@@ -1,0 +1,13 @@
+# Build context filter for docker/Dockerfile and deploy/docker/Dockerfile (context = repo root).
+.git
+.github
+target
+**/target
+**/.env
+**/*.key
+**/*.pem
+**/server.toml
+**/admin_token.txt
+**/data-mp
+deploy/docker/data
+**/*.log

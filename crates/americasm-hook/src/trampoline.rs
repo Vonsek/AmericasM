@@ -137,6 +137,46 @@ pub fn rel32(next_rip: usize, target: usize) -> Result<i32, HookError> {
     })
 }
 
+/// True when `patch_code` must suspend peers and check their `RIP` before writing: always for a
+/// window that spans several original instructions, otherwise only when the patch is not one
+/// aligned 8-byte store.
+#[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
+fn needs_peer_suspension(addr: usize, len: usize, spans_multiple_instructions: bool) -> bool {
+    spans_multiple_instructions || !(len <= 8 && (addr & 7) == 0)
+}
+
+/// Registers one x64 `RUNTIME_FUNCTION` stored inside a sealed trampoline at
+/// `base + runtime_function_off` (its RVAs are relative to `base`), so the system unwinder can
+/// walk through that trampoline frame (hook-03). Never deregistered: trampolines are retired,
+/// not freed. Returns `false` when registration fails or off Windows x64.
+pub(crate) fn register_trampoline_unwind(base: usize, runtime_function_off: usize) -> bool {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn RtlAddFunctionTable(
+                function_table: *const u32,
+                entry_count: u32,
+                base_address: u64,
+            ) -> u8;
+        }
+        // SAFETY: the RUNTIME_FUNCTION and UNWIND_INFO bytes live in the sealed trampoline,
+        // which stays mapped for the life of the process.
+        unsafe {
+            RtlAddFunctionTable(
+                base.wrapping_add(runtime_function_off) as *const u32,
+                1,
+                base as u64,
+            ) != 0
+        }
+    }
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    {
+        let _ = (base, runtime_function_off);
+        false
+    }
+}
+
 /// Verifies via `VirtualQuery` that every byte in `[addr, addr + len)` resides in committed,
 /// readable (non-guard, non-noaccess) pages before any raw slice read or patch occurs.
 pub fn is_code_readable(addr: usize, len: usize) -> bool {
@@ -203,6 +243,28 @@ pub fn is_code_readable(addr: usize, len: usize) -> bool {
 /// # Safety
 /// Caller must guarantee `addr..addr+new_bytes.len()` points to valid mapped code memory.
 pub unsafe fn patch_code(addr: usize, new_bytes: &[u8]) -> Result<Vec<u8>, HookError> {
+    unsafe { patch_code_inner(addr, new_bytes, false) }
+}
+
+/// Like [`patch_code`], but always suspends peer threads and rejects any thread whose `RIP` is
+/// inside `[addr, addr + len)`, even when the patch fits one aligned 8-byte store. Use it when the
+/// window covers more than one original instruction (entry-detour prologues): the atomic store
+/// keeps the write untorn but cannot help a thread parked on an inner instruction boundary.
+///
+/// # Safety
+/// Same as [`patch_code`].
+pub(crate) unsafe fn patch_code_multi_insn(
+    addr: usize,
+    new_bytes: &[u8],
+) -> Result<Vec<u8>, HookError> {
+    unsafe { patch_code_inner(addr, new_bytes, true) }
+}
+
+unsafe fn patch_code_inner(
+    addr: usize,
+    new_bytes: &[u8],
+    spans_multiple_instructions: bool,
+) -> Result<Vec<u8>, HookError> {
     #[cfg(all(windows, target_arch = "x86_64"))]
     {
         use windows_sys::Win32::Foundation::GetLastError;
@@ -223,8 +285,9 @@ pub unsafe fn patch_code(addr: usize, new_bytes: &[u8]) -> Result<Vec<u8>, HookE
             .lock()
             .unwrap_or_else(|e| e.into_inner());
 
-        // Suspend peer threads when patch cannot be performed as a single aligned 8-byte atomic store.
-        let need_suspend = !(len <= 8 && (addr & 7) == 0);
+        // Suspend peer threads when the patch cannot be one aligned 8-byte atomic store, or when
+        // it covers several original instructions (hook-02).
+        let need_suspend = needs_peer_suspension(addr, len, spans_multiple_instructions);
         let _suspended = if need_suspend {
             Some(SuspendedPeerThreads::suspend_for_patch(addr, len)?)
         } else {
@@ -274,7 +337,7 @@ pub unsafe fn patch_code(addr: usize, new_bytes: &[u8]) -> Result<Vec<u8>, HookE
     }
     #[cfg(not(all(windows, target_arch = "x86_64")))]
     {
-        let _ = (addr, new_bytes);
+        let _ = (addr, new_bytes, spans_multiple_instructions);
         Err(HookError::UnsupportedPlatform)
     }
 }
@@ -590,4 +653,21 @@ fn align_up(v: usize, align: usize) -> usize {
 #[inline]
 fn align_down(v: usize, align: usize) -> usize {
     v & !(align - 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::needs_peer_suspension;
+
+    #[test]
+    fn multi_instruction_patch_always_suspends_even_when_aligned_and_short() {
+        // 6-byte prologue at a 16-byte aligned entry: one atomic store, but two instructions.
+        assert!(needs_peer_suspension(0x1400_1000, 6, true));
+        assert!(needs_peer_suspension(0x1400_1000, 5, true));
+        // A single 5-byte E8 call-site rewrite at an aligned address keeps the atomic path.
+        assert!(!needs_peer_suspension(0x1400_1000, 5, false));
+        // Unaligned, or longer than 8 bytes, always suspends.
+        assert!(needs_peer_suspension(0x1400_1004, 5, false));
+        assert!(needs_peer_suspension(0x1400_1000, 9, false));
+    }
 }

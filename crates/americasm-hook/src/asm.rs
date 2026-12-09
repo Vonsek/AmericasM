@@ -181,11 +181,27 @@ pub fn build_after_stub(
     after_cb: HookCallback,
     user_data: usize,
 ) -> Vec<u8> {
+    build_after_stub_with_unwind(original_target, before_cb, after_cb, user_data).0
+}
+
+/// Same as [`build_after_stub`], plus an x64 `UNWIND_INFO` and one `RUNTIME_FUNCTION` appended
+/// after the code. They describe the `sub rsp, 0x28; call [original]; add rsp, 0x28` frame that
+/// is live while the original callee runs, so the system unwinder can walk from the callee back
+/// to `call_site + 5` (hook-03). Returns the stub and the byte offset of that `RUNTIME_FUNCTION`;
+/// its RVAs are relative to the stub start. Register it with
+/// [`crate::trampoline::register_trampoline_unwind`] once the stub is sealed.
+pub fn build_after_stub_with_unwind(
+    original_target: usize,
+    before_cb: Option<HookCallback>,
+    after_cb: HookCallback,
+    user_data: usize,
+) -> (Vec<u8>, usize) {
     let mut out = Vec::with_capacity(512);
     if let Some(before) = before_cb {
         emit_callback_block(&mut out, before, user_data);
     }
 
+    let frame_begin = out.len();
     // sub rsp, 0x28 (32B shadow + 8B alignment -> 16B aligned before `call`)
     out.extend_from_slice(&[0x48, 0x83, 0xEC, 0x28]);
 
@@ -197,6 +213,8 @@ pub fn build_after_stub(
 
     // add rsp, 0x28 (back to RSP = 16n + 8)
     out.extend_from_slice(&[0x48, 0x83, 0xC4, 0x28]);
+    // The callee's return address (`next_rip_off`) must fall inside the registered range.
+    let frame_end = out.len();
 
     // Invoke `after_cb` (preserves RAX & XMM0 return values!).
     emit_callback_block(&mut out, after_cb, user_data);
@@ -212,7 +230,24 @@ pub fn build_after_stub(
     let disp = (slot_off - next_rip_off) as i32;
     out[disp_pos..disp_pos + 4].copy_from_slice(&disp.to_le_bytes());
     out.extend_from_slice(&(original_target as u64).to_le_bytes());
-    out
+
+    // UNWIND_INFO (DWORD aligned: `out.len()` is a multiple of 8 here).
+    let unwind_info_off = out.len();
+    out.extend_from_slice(&[
+        0x01, // Version 1, no flags
+        0x04, // SizeOfProlog: `sub rsp, 0x28` is 4 bytes
+        0x01, // CountOfCodes
+        0x00, // no frame register
+        0x04, // UNWIND_CODE.CodeOffset: end of `sub rsp, 0x28`
+        0x42, // UnwindOp = UWOP_ALLOC_SMALL (2), OpInfo = 4 -> 4 * 8 + 8 = 0x28 bytes
+        0x00, 0x00, // pad the code array to an even count
+    ]);
+    // RUNTIME_FUNCTION { BeginAddress, EndAddress, UnwindData } as RVAs from the stub start.
+    let runtime_function_off = out.len();
+    out.extend_from_slice(&(frame_begin as u32).to_le_bytes());
+    out.extend_from_slice(&(frame_end as u32).to_le_bytes());
+    out.extend_from_slice(&(unwind_info_off as u32).to_le_bytes());
+    (out, runtime_function_off)
 }
 
 /// Builds an entry-detour trampoline: runs `callback`, executes the copied `prologue_bytes`,

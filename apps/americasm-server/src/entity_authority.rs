@@ -976,6 +976,11 @@ impl EntityAuthority {
                 }
             }
 
+            // A tracked net_id keeps its model (wsync-02): a model change makes every client
+            // destroy and respawn the vehicle, including under seated passengers.
+            if state.model != self.vehicles[idx].model {
+                return Err(VehicleAuthError::NotOwner(existing_owner));
+            }
             // Delta-speed / teleport check on existing tracked vehicle.
             let prev_pos = self.vehicles[idx].pos;
             let dx = state.pos[0] - prev_pos[0];
@@ -1057,6 +1062,10 @@ impl EntityAuthority {
                     if !sender_is_driver {
                         return Err(VehicleAuthError::NotOwner(existing_owner));
                     }
+                }
+                // A tracked net_id keeps its model (wsync-02).
+                if state.model != self.vehicles[idx].model {
+                    return Err(VehicleAuthError::NotOwner(existing_owner));
                 }
                 state.owner = sender;
                 // Preserve server-authoritative seat reservations rather than trusting client vec.
@@ -1822,5 +1831,59 @@ mod tests {
         ]);
         assert!(xfers.iter().any(|t| t.net_id == parked && t.new_owner == PlayerId(2)));
         assert_eq!(auth.owner_of(parked), Some(PlayerId(2)));
+    }
+
+    #[test]
+    fn wsync02_model_change_on_tracked_net_id_is_rejected() {
+        let mut auth = EntityAuthority::new();
+        let mut next_id = 1u32;
+        let (net_id, _) = auth
+            .register_or_update(
+                PlayerId(1),
+                VehicleState {
+                    model: 0x1111,
+                    pos: [10.0, 10.0, 1.0],
+                    ..VehicleState::default()
+                },
+                &mut next_id,
+            )
+            .expect("register");
+        assert_eq!(auth.try_reserve_seat(PlayerId(1), net_id, 0), Ok(None));
+        assert_eq!(auth.try_reserve_seat(PlayerId(2), net_id, 1), Ok(None));
+
+        let swapped = VehicleState {
+            net_id,
+            model: 0x2222,
+            pos: [10.0, 10.0, 1.0],
+            ..VehicleState::default()
+        };
+        assert_eq!(
+            auth.register_or_update(PlayerId(1), swapped.clone(), &mut next_id),
+            Err(VehicleAuthError::NotOwner(PlayerId(1)))
+        );
+        assert_eq!(
+            auth.register_or_update_checked(
+                PlayerId(1),
+                DEFAULT_ROUTING_BUCKET,
+                Some([10.0, 10.0, 1.0]),
+                swapped,
+                0.1,
+                &mut next_id
+            ),
+            Err(VehicleAuthError::NotOwner(PlayerId(1)))
+        );
+        assert_eq!(auth.vehicle(net_id).map(|v| v.model), Some(0x1111));
+
+        // The same model still updates normally.
+        let moved = VehicleState {
+            net_id,
+            model: 0x1111,
+            pos: [11.0, 10.0, 1.0],
+            ..VehicleState::default()
+        };
+        assert_eq!(
+            auth.register_or_update(PlayerId(1), moved, &mut next_id),
+            Ok((net_id, false))
+        );
     }
 }

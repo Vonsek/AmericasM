@@ -509,3 +509,101 @@ fn skippable_call_site_hook_runs_or_skips_callee_cleanly() {
     assert_eq!(call_fn(10, 20), 30);
     assert_eq!(CALLEE_RUNS.load(Ordering::Relaxed), 2);
 }
+
+#[test]
+fn entry_detour_install_waits_for_threads_inside_the_prologue() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::thread;
+
+    // Five 1-byte instructions form the 5-byte patch window, so a running thread can be parked
+    // on any inner boundary (target+1..target+4). The allocation is 64 KiB aligned, which used
+    // to select the unsuspended single-store path in `patch_code` (hook-02).
+    let fn_code: [u8; 12] = [
+        0x50, // push rax
+        0x58, // pop rax
+        0x50, // push rax
+        0x58, // pop rax
+        0x90, // nop
+        0x48, 0x89, 0xC8, // mov rax, rcx
+        0x48, 0x01, 0xD0, // add rax, rdx
+        0xC3, // ret
+    ];
+    let fn_mem =
+        TrampolineMem::allocate_and_seal(real_target_mixed as *const () as usize, &fn_code)
+            .unwrap();
+    let fn_addr = fn_mem.addr();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut workers = Vec::new();
+    for _ in 0..3 {
+        let stop_c = Arc::clone(&stop);
+        workers.push(thread::spawn(move || {
+            let f: extern "C" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(fn_addr) };
+            while !stop_c.load(Ordering::Relaxed) {
+                assert_eq!(f(2, 3), 5);
+            }
+        }));
+    }
+
+    for _ in 0..200 {
+        let detour = loop {
+            match unsafe { EntryDetour::install(fn_addr, dummy_cb, 0) } {
+                Ok(d) => break d,
+                // A worker stayed inside the window for every retry: try again.
+                Err(americasm_hook::HookError::PeerThreadInPatchWindow { .. }) => {
+                    thread::yield_now()
+                }
+                Err(e) => panic!("install failed: {e}"),
+            }
+        };
+        assert_eq!(detour.prologue_len(), 5);
+        drop(detour);
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    for w in workers {
+        w.join().expect("worker must not crash");
+    }
+}
+
+#[test]
+fn after_hook_trampoline_registers_unwind_info_for_call_original_frame() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn RtlLookupFunctionEntry(
+            control_pc: u64,
+            image_base: *mut u64,
+            history_table: *mut core::ffi::c_void,
+        ) -> *const u32;
+    }
+
+    let target_addr = real_target_mixed as *const () as usize;
+    let placeholder = [
+        0x48, 0x83, 0xEC, 0x28, // sub rsp, 0x28
+        0xE8, 0x00, 0x00, 0x00, 0x00, // call rel32
+        0x48, 0x83, 0xC4, 0x28, // add rsp, 0x28
+        0xC3, // ret
+    ];
+    let caller_mem = TrampolineMem::allocate_and_seal(target_addr, &placeholder).unwrap();
+    let call_site = caller_mem.addr() + 4;
+    let disp = rel32(call_site + 5, target_addr).unwrap();
+    let mut e8 = [0xE8, 0, 0, 0, 0];
+    e8[1..5].copy_from_slice(&disp.to_le_bytes());
+    unsafe { americasm_hook::patch_code(call_site, &e8).unwrap() };
+
+    let hook =
+        unsafe { CallSiteHook::install_after(call_site, dummy_cb, 0).expect("install_after") };
+    // With no before block the stub starts with `sub rsp, 0x28` (4 bytes) and
+    // `call [rip+x]` (6 bytes), so the callee's return address is trampoline + 10.
+    let return_addr = (hook.trampoline_addr() + 10) as u64;
+    let mut image_base = 0u64;
+    let rf = unsafe {
+        RtlLookupFunctionEntry(return_addr, &mut image_base, std::ptr::null_mut())
+    };
+    assert!(!rf.is_null(), "no RUNTIME_FUNCTION covers the call-original frame");
+    assert_eq!(image_base, hook.trampoline_addr() as u64);
+    // BeginAddress is the `sub rsp, 0x28` at stub offset 0.
+    assert_eq!(unsafe { *rf }, 0);
+    drop(hook);
+}

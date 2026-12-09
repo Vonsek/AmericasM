@@ -67,8 +67,11 @@ impl Default for LocalPlayerNativeState {
 pub type AuthenticatedManifestMap = BTreeMap<String, BTreeMap<String, ([u8; 32], u64)>>;
 
 const MAX_ASSET_BYTES: usize = 64 * 1024 * 1024;
-const MAX_SYNC_RESOURCES: usize = 64;
-const MAX_FILES_PER_RESOURCE: usize = 512;
+/// Same limits as the transport's manifest table (`americasm-proto` client.rs
+/// `MAX_MANIFEST_RESOURCES` / `MAX_MANIFEST_FILES_PER_RESOURCE`); `MAX_TOTAL_SYNC_BYTES` still
+/// bounds the work per job.
+const MAX_SYNC_RESOURCES: usize = 128;
+const MAX_FILES_PER_RESOURCE: usize = 1024;
 const MAX_TOTAL_SYNC_BYTES: u64 = 256 * 1024 * 1024;
 const CLIENT_LUA_TICK_INTERVAL: Duration = Duration::from_millis(50);
 const CLIENT_LUA_HARD_BUDGET_US: u64 = 480;
@@ -138,6 +141,8 @@ struct SyncJob {
     profile: ServerProfile,
     generation: u64,
     auth_manifests: AuthenticatedManifestMap,
+    /// BLAKE3 hashes of files used by running resources; the worker never evicts them.
+    keep_hashes: Vec<String>,
 }
 
 struct SyncBatchResult {
@@ -474,6 +479,7 @@ impl ClientResourceManager {
             profile: self.profile,
             generation: self.generation,
             auth_manifests: target_map,
+            keep_hashes: bundle_file_hashes(self.active_bundles.values()),
         };
         if let Some(tx) = self.ensure_sync_worker()
             && tx.send(job).is_ok()
@@ -559,6 +565,7 @@ impl ClientResourceManager {
             profile: self.profile,
             generation: self.generation,
             auth_manifests: delta_manifests.clone(),
+            keep_hashes: bundle_file_hashes(self.active_bundles.values()),
         };
         if let Some(tx) = self.ensure_sync_worker()
             && tx.send(job).is_ok()
@@ -599,6 +606,7 @@ impl ClientResourceManager {
                         job.profile,
                         job.generation,
                         job.auth_manifests,
+                        job.keep_hashes,
                     );
                     if res_tx.send(res).is_err() {
                         break;
@@ -1173,12 +1181,22 @@ pub fn resolve_asset_http_addr(server_udp_addr: SocketAddr) -> SocketAddr {
     )
 }
 
+/// BLAKE3 hashes of every file (own files and resolved imports) of `bundles`.
+fn bundle_file_hashes<'a>(bundles: impl IntoIterator<Item = &'a ResourceBundle>) -> Vec<String> {
+    bundles
+        .into_iter()
+        .flat_map(|b| b.files.values().chain(b.resolved_imports.values()))
+        .map(|f| f.blake3_hex.clone())
+        .collect()
+}
+
 fn run_sync_job(
     asset_addr: SocketAddr,
     cache_dir: PathBuf,
     profile: ServerProfile,
     generation: u64,
     auth_manifests: AuthenticatedManifestMap,
+    keep_hashes: Vec<String>,
 ) -> SyncBatchResult {
     let mut result = SyncBatchResult {
         generation,
@@ -1188,7 +1206,14 @@ fn run_sync_job(
         cached_hits: 0,
         errors: Vec::new(),
     };
-    if auth_manifests.is_empty() || auth_manifests.len() > MAX_SYNC_RESOURCES {
+    if auth_manifests.is_empty() {
+        return result;
+    }
+    if auth_manifests.len() > MAX_SYNC_RESOURCES {
+        result.errors.push(format!(
+            "too many resources: {} (client limit {MAX_SYNC_RESOURCES})",
+            auth_manifests.len()
+        ));
         return result;
     }
     let safe_cache_dir = match crate::sp_isolation::guard_mp_write_path(&cache_dir) {
@@ -1205,10 +1230,19 @@ fn run_sync_job(
             return result;
         }
     };
+    // Never evict files of resources that are running now: the manager's own store instance
+    // does not see this instance's evictions (cache-pin-instances-01).
+    for hash in &keep_hashes {
+        cache.pin(hash);
+    }
     let mut cumulative_bytes: u64 = 0;
 
     for (res_name, auth_files) in &auth_manifests {
         if auth_files.len() > MAX_FILES_PER_RESOURCE {
+            result.errors.push(format!(
+                "{res_name}: too many files: {} (client limit {MAX_FILES_PER_RESOURCE})",
+                auth_files.len()
+            ));
             continue;
         }
         let mut files = BTreeMap::new();
@@ -1296,6 +1330,9 @@ fn run_sync_job(
                 }
             };
 
+            // Keep this job's own files: a later file of the same job must not evict them before
+            // `load_verified_bundle` reads or mounts them (cache-pin-instances-01).
+            cache.pin(&expected_hex);
             if is_toml {
                 if let Ok(text) = std::str::from_utf8(&verified_bytes)
                     && let Ok(parsed) = parse_resource_toml(text)
@@ -1515,4 +1552,88 @@ fn http_get_bounded(
         return Err(io::Error::new(io::ErrorKind::InvalidData, "body too large"));
     }
     Ok((status, body))
+}
+
+#[cfg(test)]
+mod audit_sync_tests {
+    use super::*;
+
+    fn unique_dir(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "am_audit_sync_{label}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ))
+    }
+
+    #[test]
+    fn sync_reports_resources_and_files_over_the_client_limit() {
+        let root = unique_dir("limits");
+        let cache_dir = root.join("resource-cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let mut too_many_resources = AuthenticatedManifestMap::new();
+        for i in 0..=MAX_SYNC_RESOURCES {
+            let mut files = BTreeMap::new();
+            files.insert("client.lua".to_owned(), ([0u8; 32], 1u64));
+            too_many_resources.insert(format!("res{i}"), files);
+        }
+        let res = run_sync_job(
+            "127.0.0.1:1".parse().unwrap(),
+            cache_dir.clone(),
+            ServerProfile::default(),
+            1,
+            too_many_resources,
+            Vec::new(),
+        );
+        assert!(res.bundles.is_empty());
+        assert!(
+            res.errors.iter().any(|e| e.contains("too many resources")),
+            "errors: {:?}",
+            res.errors
+        );
+
+        let mut files = BTreeMap::new();
+        for i in 0..=MAX_FILES_PER_RESOURCE {
+            files.insert(format!("f{i}.lua"), ([0u8; 32], 1u64));
+        }
+        let mut too_many_files = AuthenticatedManifestMap::new();
+        too_many_files.insert("bigres".to_owned(), files);
+        let res = run_sync_job(
+            "127.0.0.1:1".parse().unwrap(),
+            cache_dir,
+            ServerProfile::default(),
+            2,
+            too_many_files,
+            Vec::new(),
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(res.bundles.is_empty());
+        assert!(
+            res.errors.iter().any(|e| e.contains("bigres: too many files")),
+            "errors: {:?}",
+            res.errors
+        );
+    }
+
+    #[test]
+    fn sync_job_keeps_files_of_active_bundles() {
+        let dir = unique_dir("keep_hashes");
+        std::fs::create_dir_all(dir.join("client")).unwrap();
+        std::fs::write(
+            dir.join("resource.toml"),
+            "[resource]\nname = \"keep-test\"\nversion = \"1.0.0\"\n\n[scripts]\nclient = [\"client/main.lua\"]\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("client/main.lua"), "print('keep')\n").unwrap();
+        let bundle = ResourceBundle::load_from_dir(&dir).unwrap();
+        let hashes = bundle_file_hashes([&bundle]);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            hashes,
+            vec![blake3::hash(b"print('keep')\n").to_hex().to_string()]
+        );
+    }
 }

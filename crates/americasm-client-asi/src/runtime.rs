@@ -323,6 +323,7 @@ pub fn start_discovery_thread() -> bool {
     if !enabled {
         return false;
     }
+    pin_self_module();
     crate::diag_log::init_session(dll_dir.as_deref(), is_host_ui_active(), &masterlist_url);
     if DISCOVERY_STARTED.swap(true, Ordering::AcqRel) {
         return true;
@@ -761,6 +762,7 @@ pub fn init_host_abi(abi: ValidatedHostAbi) -> bool {
 
     // SP dormancy: never wire the near-allocator or a host tick callback unless MP is enabled.
     if enabled {
+        pin_self_module();
         // Wire `HostAbi::near_alloc` directly into `cta-hook`'s ±2 GiB trampoline allocator!
         americasm_hook::register_near_allocator(near_alloc);
     }
@@ -800,6 +802,7 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
                 return false;
             }
         }
+        pin_self_module();
         if rt.title.is_some() {
             return true;
         }
@@ -1242,6 +1245,44 @@ pub fn disconnect(reason: &str) -> bool {
     true
 }
 
+static MODULE_PINNED: AtomicBool = AtomicBool::new(false);
+
+/// Pins this DLL for the rest of the process (`GET_MODULE_HANDLE_EX_FLAG_PIN`), so a host
+/// `FreeLibrary` can never unmap code that the VEH, a patched game call site or one of our
+/// threads still points into (hook-05). Called only once MP is enabled. Returns `true` once
+/// the module is pinned.
+pub fn pin_self_module() -> bool {
+    if MODULE_PINNED.load(Ordering::Acquire) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        const GET_MODULE_HANDLE_EX_FLAG_PIN: u32 = 0x0000_0001;
+        const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x0000_0004;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetModuleHandleExW(
+                dw_flags: u32,
+                lp_module_name: *const u16,
+                ph_module: *mut *mut core::ffi::c_void,
+            ) -> i32;
+        }
+        let mut hmod: *mut core::ffi::c_void = core::ptr::null_mut();
+        // SAFETY: with `FROM_ADDRESS`, `lp_module_name` is any address inside this image.
+        let ok = unsafe {
+            GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                pin_self_module as *const () as *const u16,
+                &mut hmod,
+            )
+        };
+        if ok != 0 {
+            MODULE_PINNED.store(true, Ordering::Release);
+        }
+    }
+    MODULE_PINNED.load(Ordering::Acquire)
+}
+
 /// Lock-free teardown signal used when `DLL_PROCESS_DETACH` fires during process exit
 /// (`reserved != null`), avoiding any risk of deadlocking on killed threads holding `RUNTIME`.
 pub fn mark_detaching() {
@@ -1254,8 +1295,9 @@ pub fn mark_detaching() {
     crate::stability_hooks::deactivate();
 }
 
-/// Cleanly disconnects and unhooks all `americasm_hook` trampolines (called ONLY on explicit
-/// `FreeLibrary` `DLL_PROCESS_DETACH` where `reserved == null`).
+/// Cleanly disconnects and unhooks all `americasm_hook` trampolines. Called from the overlay
+/// `Quit` command only; `DllMain` never calls it, and the module is pinned once MP is enabled
+/// (see [`pin_self_module`]), so `FreeLibrary` cannot unmap live hook or VEH targets.
 pub fn detach() {
     mark_detaching();
     crate::discovery::bump_page_cache_epoch();
@@ -3680,5 +3722,14 @@ mod tests {
             !crate::overlay_input::is_wndproc_hooked(),
             "WndProc hook must NOT install when yielding"
         );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod pin_tests {
+    #[test]
+    fn pin_self_module_pins_once_and_stays_pinned() {
+        assert!(super::pin_self_module());
+        assert!(super::pin_self_module());
     }
 }

@@ -1129,6 +1129,16 @@ impl SeenIdBitset {
     }
 }
 
+/// Weapon hash relayed to peers for a player when the server economy is on (`wsync-03`): an
+/// unowned weapon is relayed as unarmed (`0`), matching the `WeaponFire` ownership rule.
+fn relayed_weapon_hash(weapon_hash: u32, owns: impl FnOnce(u32) -> bool) -> u32 {
+    if weapon_hash == 0 || owns(weapon_hash) {
+        weapon_hash
+    } else {
+        0
+    }
+}
+
 /// True when the client's ack state (`acked` tick + 64-bit receipt mask) covers snapshot tick `t`.
 fn snapshot_received(acked: u32, bits: u64, t: u32) -> bool {
     t == acked || (acked.wrapping_sub(t) < 64 && bits & (1u64 << acked.wrapping_sub(t)) != 0)
@@ -6381,6 +6391,15 @@ impl Server {
         if let Some(m) = locked_model {
             state.ped_model = m;
         }
+        // wsync-03: with the server economy on, relay only a weapon this player owns, so peers
+        // never equip an arbitrary weapon hash on this player's avatar.
+        if self.config.disable_sp_economy {
+            state.weapon_hash = relayed_weapon_hash(state.weapon_hash, |hash| {
+                self.clients
+                    .get(&client_id)
+                    .is_some_and(|c| self.economy.owns_weapon(c.identity_id.as_str(), hash))
+            });
+        }
 
         // Authoritative vehicle NetEntityId allocation, exclusive seat locking (bucket + 15 m
         // proximity checked), & driver handoff.
@@ -10277,5 +10296,13 @@ mod tests {
         }
 
         server.shutdown();
+    }
+
+    #[test]
+    fn wsync03_unowned_weapon_is_relayed_as_unarmed() {
+        use super::relayed_weapon_hash;
+        assert_eq!(relayed_weapon_hash(0x1b06_d571, |_| true), 0x1b06_d571);
+        assert_eq!(relayed_weapon_hash(0x1b06_d571, |_| false), 0);
+        assert_eq!(relayed_weapon_hash(0, |_| false), 0);
     }
 }

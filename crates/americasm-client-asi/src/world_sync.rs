@@ -1506,8 +1506,9 @@ impl StandaloneWorldSync {
         if !self.pending_doors.is_empty() {
             let doors = std::mem::take(&mut self.pending_doors);
             for door in doors {
-                let _ = unsafe { engine_apply_door_state(title.base, &cv, &door) };
-                self.applied_doors.insert(door.door_hash, door);
+                if unsafe { engine_apply_door_state(title.base, &cv, &door) } {
+                    record_applied_door(&mut self.applied_doors, door, MAX_APPLIED_DOORS);
+                }
             }
         }
 
@@ -2274,6 +2275,7 @@ impl StandaloneWorldSync {
         for &(id, _) in remote_vehicles {
             self.scratch_live_vehs.insert(id);
         }
+        prune_spawn_cooldowns(&mut self.veh_spawn_cooldown, &self.scratch_live_vehs, now);
         self.scratch_stale_vehs.clear();
         for &id in self.vehicles.keys() {
             if !self.scratch_live_vehs.contains(&id) {
@@ -3053,6 +3055,26 @@ fn forget_if_same(local_veh_ptr: &mut Option<usize>, destroyed: usize) {
     if *local_veh_ptr == Some(destroyed) {
         *local_veh_ptr = None;
     }
+}
+
+/// Upper bound on distinct doors kept in `applied_doors` (same as the transport's door cap).
+pub const MAX_APPLIED_DOORS: usize = 2048;
+
+/// Records an applied door without letting a server grow the map past `cap` distinct doors;
+/// updates to an already tracked door are always kept (wsync-06).
+fn record_applied_door(applied: &mut HashMap<u32, DoorState>, door: DoorState, cap: usize) {
+    if applied.len() < cap || applied.contains_key(&door.door_hash) {
+        applied.insert(door.door_hash, door);
+    }
+}
+
+/// Drops spawn cooldowns that expired or whose vehicle the server no longer lists (wsync-06).
+fn prune_spawn_cooldowns(
+    cooldowns: &mut HashMap<NetEntityId, Instant>,
+    live: &HashSet<NetEntityId>,
+    now: Instant,
+) {
+    cooldowns.retain(|vid, until| live.contains(vid) && now < *until);
 }
 
 /// Validates that `veh_ptr` still points to the exact live `CVehicle` entity (`type == 3`,
@@ -4429,6 +4451,36 @@ mod layout_tests {
         assert_eq!(local, Some(0x1000));
         forget_if_same(&mut local, 0x1000);
         assert_eq!(local, None);
+    }
+
+    #[test]
+    fn wsync_06_door_map_and_spawn_cooldowns_stay_bounded() {
+        let door = |door_hash: u32| DoorState {
+            door_hash,
+            locked: false,
+            open_ratio: 0.0,
+        };
+        let mut applied = HashMap::new();
+        for hash in 1..=4u32 {
+            record_applied_door(&mut applied, door(hash), 2);
+        }
+        assert_eq!(applied.len(), 2);
+        // An update to a tracked door is still kept at the cap.
+        record_applied_door(&mut applied, door(1), 2);
+        assert_eq!(applied.len(), 2);
+
+        let now = Instant::now();
+        let live_id = NetEntityId(1);
+        let gone_id = NetEntityId(2);
+        let mut cooldowns = HashMap::new();
+        cooldowns.insert(live_id, now + Duration::from_secs(5));
+        cooldowns.insert(gone_id, now + Duration::from_secs(5));
+        let live: HashSet<NetEntityId> = [live_id].into_iter().collect();
+        prune_spawn_cooldowns(&mut cooldowns, &live, now);
+        assert!(cooldowns.contains_key(&live_id));
+        assert!(!cooldowns.contains_key(&gone_id));
+        prune_spawn_cooldowns(&mut cooldowns, &live, now + Duration::from_secs(6));
+        assert!(cooldowns.is_empty());
     }
 
     #[test]
