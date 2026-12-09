@@ -1064,3 +1064,69 @@ fn validate_allowed_https_url_does_not_panic_on_non_ascii() {
         assert!(validate_allowed_https_url(u, &["github.com"]).is_err(), "{u}");
     }
 }
+
+#[test]
+fn install_uninstall_update_reject_game_install_and_sp_data_as_target_dir() {
+    let root = fresh_temp_dir("sp_target_guard");
+    let staging = root.join("release");
+    fs::create_dir_all(&staging).unwrap();
+    let signer = PlayerIdentity::generate().unwrap();
+    let pubkey_hex = encode_ed25519_pubkey_hex(&signer.verifying_key_bytes());
+    let asi_bytes = b"MZ\x90\x00AMERICASM-TARGET-GUARD";
+    let asi_path = staging.join(ASI_FILENAME);
+    let sig_path = staging.join(ASI_SIDECAR_FILENAME);
+    fs::write(&asi_path, asi_bytes).unwrap();
+    let sig = sign_asi_bytes(asi_bytes, ASI_FILENAME, "1.0.0", &signer).unwrap();
+    sig.save_json(&sig_path).unwrap();
+
+    // Original game install (contains game_scarlett_master.exe), a subfolder of it, a
+    // `Leonardo\game` path, and SP `data\` itself (also with a Windows-trimmed trailing dot).
+    let game = root.join("xbox_game");
+    fs::create_dir_all(game.join("sub")).unwrap();
+    fs::write(game.join("game_scarlett_master.exe"), b"MZ").unwrap();
+    let leonardo = root.join("Leonardo").join("game");
+    let sp_data = root.join("Larp Game").join(SP_DATA_SUBDIR);
+    fs::create_dir_all(&leonardo).unwrap();
+    fs::create_dir_all(&sp_data).unwrap();
+    let sp_data_dot = root.join("Larp Game").join("data.");
+
+    for target in [game.clone(), game.join("sub"), leonardo, sp_data, sp_data_dot] {
+        let before = hash_directory_tree_blake3(&target).unwrap();
+        let err = install_verified(&InstallRequest {
+            target_dir: target.clone(),
+            asi_path: asi_path.clone(),
+            sig_path: sig_path.clone(),
+            expected_pubkey_hex: pubkey_hex.clone(),
+            expected_version: Some("1.0.0".to_owned()),
+        })
+        .expect_err("install into protected target must fail");
+        assert!(matches!(err, InstallerError::UnsafePath(_)), "{target:?}: {err:?}");
+        assert!(matches!(uninstall(&target, true), Err(InstallerError::UnsafePath(_))));
+        assert!(matches!(
+            americasm_installer::write_launcher_script(&target),
+            Err(InstallerError::UnsafePath(_))
+        ));
+        let update = apply_verified_staged_update(
+            &target,
+            &StagedUpdatePayload {
+                version: "1.0.0".to_owned(),
+                asi_asset_name: ASI_FILENAME.to_owned(),
+                asi_bytes: asi_bytes.to_vec(),
+                asi_sig_json: sig.to_json(),
+                signatures_toml: None,
+                setup_exe: None,
+            },
+            &pubkey_hex,
+        );
+        assert!(matches!(update, Err(InstallerError::UnsafePath(_))), "{target:?}");
+        assert_eq!(
+            hash_directory_tree_blake3(&target).unwrap(),
+            before,
+            "{target:?} must be untouched"
+        );
+        assert!(!target.join(MODS_SUBDIR).exists());
+        assert!(!target.join(DATA_MP_SUBDIR).exists());
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}

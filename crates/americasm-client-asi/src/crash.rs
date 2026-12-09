@@ -142,12 +142,13 @@ pub fn format_crash_report(
 
 /// Appends a formatted crash report cleanly into `path` (creating parent MP directory if needed).
 pub fn write_crash_log_to(path: &Path, report: &str) -> std::io::Result<()> {
-    if let Some(parent) = path.parent()
+    let safe_path = crate::sp_isolation::guard_mp_write_path_io(path)?;
+    if let Some(parent) = safe_path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)?;
     }
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    let mut file = OpenOptions::new().create(true).append(true).open(&safe_path)?;
     file.write_all(report.as_bytes())?;
     file.flush()
 }
@@ -177,8 +178,15 @@ fn store_utf16_crash_path(log_path: &Path) {
 /// Installs the Windows VEH crash-log handler targeting `<data_mp_dir>/asi-crash.log`.
 /// Safe to call multiple times (updates target path without registering duplicate VEH handlers).
 pub fn install_veh_crash_handler(data_mp_dir: &Path) -> PathBuf {
-    let _ = std::fs::create_dir_all(data_mp_dir);
-    let log_path = data_mp_dir.join(CRASH_LOG_FILENAME);
+    let raw_log_path = data_mp_dir.join(CRASH_LOG_FILENAME);
+    let Ok(log_path) = crate::sp_isolation::guard_mp_write_path(&raw_log_path) else {
+        return raw_log_path;
+    };
+    if let Some(parent) = log_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
     let cell = CRASH_LOG_PATH.get_or_init(|| Mutex::new(None));
     if let Ok(mut guard) = cell.lock() {
         *guard = Some(log_path.clone());

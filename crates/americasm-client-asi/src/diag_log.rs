@@ -173,18 +173,21 @@ pub fn format_log_line(category: &str, detail: &str) -> String {
 
 /// Appends a single pre-formatted line to `path` if the file is currently under [`MAX_LOG_BYTES`].
 pub fn append_line_bounded(path: &Path, line: &str) -> bool {
-    if let Some(parent) = path.parent()
+    let Ok(safe_path) = crate::sp_isolation::guard_mp_write_path(path) else {
+        return false;
+    };
+    if let Some(parent) = safe_path.parent()
         && !parent.as_os_str().is_empty()
         && fs::create_dir_all(parent).is_err()
     {
         return false;
     }
-    if let Ok(meta) = fs::metadata(path)
+    if let Ok(meta) = fs::metadata(&safe_path)
         && meta.len().saturating_add(line.len() as u64 + 1) > MAX_LOG_BYTES
     {
         return false;
     }
-    let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) else {
+    let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&safe_path) else {
         return false;
     };
     writeln!(f, "{line}").is_ok()
@@ -192,7 +195,10 @@ pub fn append_line_bounded(path: &Path, line: &str) -> bool {
 
 /// Truncates `path` cleanly for a fresh session and writes the opening line.
 pub fn reset_file_with_line(path: &Path, line: &str) -> bool {
-    if let Some(parent) = path.parent()
+    let Ok(safe_path) = crate::sp_isolation::guard_mp_write_path(path) else {
+        return false;
+    };
+    if let Some(parent) = safe_path.parent()
         && !parent.as_os_str().is_empty()
         && fs::create_dir_all(parent).is_err()
     {
@@ -202,7 +208,7 @@ pub fn reset_file_with_line(path: &Path, line: &str) -> bool {
         .create(true)
         .write(true)
         .truncate(true)
-        .open(path)
+        .open(&safe_path)
     else {
         return false;
     };
@@ -452,7 +458,8 @@ pub fn export_redacted_diagnostics(
     if data_mp_dir.as_os_str().is_empty() {
         return Err("data-mp directory is not configured".to_owned());
     }
-    fs::create_dir_all(data_mp_dir)
+    let safe_dir = crate::sp_isolation::guard_mp_write_path(data_mp_dir)?;
+    fs::create_dir_all(&safe_dir)
         .map_err(|e| format!("failed to create diagnostics dir: {e}"))?;
 
     let unix_secs = SystemTime::now()
@@ -460,7 +467,8 @@ pub fn export_redacted_diagnostics(
         .map_or(0, |d| d.as_secs());
     let ts_tag = format_filename_utc_timestamp(unix_secs);
     let ts_iso = format_utc_timestamp(u128::from(unix_secs) * 1000);
-    let path = data_mp_dir.join(format!("americasm-diag-{ts_tag}.txt"));
+    let path =
+        crate::sp_isolation::guard_mp_write_path(&safe_dir.join(format!("americasm-diag-{ts_tag}.txt")))?;
 
     let mut raw = String::with_capacity(4096);
     raw.push_str("=== AmericasM Redacted Diagnostics Report ===\n");

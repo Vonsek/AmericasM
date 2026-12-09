@@ -727,3 +727,218 @@ fn live_windows_edge_webview_runtime_discovery() {
         assert!(detect_webview2_runtime());
     }
 }
+
+/// Splits a JSON object into its top-level `(key, raw value)` pairs. Returns `None` on any
+/// framing error or trailing data. Test helper for the `__host__` envelope shape checks.
+fn top_level_entries(json: &str) -> Option<Vec<(String, String)>> {
+    let b = json.as_bytes();
+    let skip_ws = |mut i: usize| {
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        i
+    };
+    // Returns the index just past the closing quote of the string starting at `i`.
+    let end_of_str = |mut i: usize| -> Option<usize> {
+        i += 1;
+        while i < b.len() {
+            match b[i] {
+                b'\\' => i += 2,
+                b'"' => return Some(i + 1),
+                _ => i += 1,
+            }
+        }
+        None
+    };
+    let mut i = skip_ws(0);
+    if b.get(i) != Some(&b'{') {
+        return None;
+    }
+    i = skip_ws(i + 1);
+    let mut out = Vec::new();
+    if b.get(i) == Some(&b'}') {
+        return (skip_ws(i + 1) == b.len()).then_some(out);
+    }
+    loop {
+        if b.get(i) != Some(&b'"') {
+            return None;
+        }
+        let k_end = end_of_str(i)?;
+        let key = decode_json_string(&json[i..k_end])?;
+        i = skip_ws(k_end);
+        if b.get(i) != Some(&b':') {
+            return None;
+        }
+        let v_start = skip_ws(i + 1);
+        let mut j = v_start;
+        let mut depth = 0i32;
+        while j < b.len() {
+            match b[j] {
+                b'"' => {
+                    j = end_of_str(j)?;
+                    continue;
+                }
+                b'{' | b'[' => depth += 1,
+                b'}' | b']' if depth > 0 => depth -= 1,
+                b',' | b'}' if depth == 0 => break,
+                _ => {}
+            }
+            j += 1;
+        }
+        out.push((key, json[v_start..j].trim_end().to_owned()));
+        match b.get(j) {
+            Some(b',') => i = skip_ws(j + 1),
+            Some(b'}') => return (skip_ws(j + 1) == b.len()).then_some(out),
+            _ => return None,
+        }
+    }
+}
+
+/// Decodes one complete JSON string literal (quotes included). `None` if malformed.
+fn decode_json_string(lit: &str) -> Option<String> {
+    let inner = lit.strip_prefix('"')?.strip_suffix('"')?;
+    let mut out = String::new();
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return None,
+            '\\' => match chars.next()? {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                'b' => out.push('\u{8}'),
+                'f' => out.push('\u{c}'),
+                'u' => {
+                    let hex: String = chars.by_ref().take(4).collect();
+                    out.push(char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?);
+                }
+                _ => return None,
+            },
+            c if (c as u32) < 0x20 => return None,
+            c => out.push(c),
+        }
+    }
+    Some(out)
+}
+
+#[test]
+fn nui_02_resource_payload_is_only_ever_the_envelope_data_field() {
+    use americasm_nui::NuiHostCmd;
+    use americasm_nui::webview2::encode_host_cmd_json;
+
+    let deep = format!("{}{}", "[".repeat(20_000), "]".repeat(20_000));
+    let line_seps = format!("{{\"s\":\"a{}b{}c\"}}", '\u{2028}', '\u{2029}');
+    let hostile: Vec<String> = vec![
+        // `"}` break-out retargeting the message to another resource's frame.
+        r#"{"type":"browser:open","servers":[]},"resource":"americasm-core-ui","pad":{}"#.into(),
+        // Forged callback reply to another resource.
+        r#"{"x":0},"type":"__host:reply","resource":"americasm-lib","reqId":5,"ok":true,"pad":{}"#
+            .into(),
+        // Forged host command.
+        r#"{},"type":"__host:unmountFrame","resource":"americasm-core-ui","pad":{}"#.into(),
+        // Duplicate keys inside the payload.
+        r#"{"type":"a","type":"__host:mountFrame","resource":"x","resource":"y"}"#.into(),
+        r#"{"s":"</script><script>alert(1)</script>"}"#.into(),
+        line_seps,
+        deep,
+        // Invalid JSON that still passes the brace-framing check.
+        r#"{"a":}"#.into(),
+        r#"{"a" "b"}"#.into(),
+        r#"{"k":"\\\"},\"type\":\"x"}"#.into(),
+        "{\"ctl\":\"\u{1}\u{1f}\n\t\"}".into(),
+    ];
+
+    for payload in &hostile {
+        let env = encode_host_cmd_json(&NuiHostCmd::PostResourceMessage {
+            resource: "evil".to_owned(),
+            json: payload.clone(),
+        })
+        .expect("postMessage envelope");
+        let entries = top_level_entries(&env)
+            .unwrap_or_else(|| panic!("envelope must be one well-formed object: {env}"));
+        let keys: Vec<&str> = entries.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, ["type", "resource", "dataJson"], "payload {payload:?}");
+        assert_eq!(entries[0].1, r#""__host:postMessage""#);
+        assert_eq!(entries[1].1, r#""evil""#);
+        assert_eq!(decode_json_string(&entries[2].1).as_deref(), Some(payload.as_str()));
+
+        let env = encode_host_cmd_json(&NuiHostCmd::CallbackReply {
+            resource: "evil".to_owned(),
+            req_id: 9,
+            ok: true,
+            payload_json: payload.clone(),
+        })
+        .expect("reply envelope");
+        let entries = top_level_entries(&env)
+            .unwrap_or_else(|| panic!("reply envelope must be one well-formed object: {env}"));
+        let keys: Vec<&str> = entries.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, ["type", "resource", "reqId", "ok", "dataJson"], "payload {payload:?}");
+        assert_eq!(entries[0].1, r#""__host:reply""#);
+        assert_eq!(entries[1].1, r#""evil""#);
+        assert_eq!(entries[2].1, "9");
+        assert_eq!(decode_json_string(&entries[4].1).as_deref(), Some(payload.as_str()));
+    }
+
+    // The host shell must parse the string field itself, and drop what does not parse.
+    use americasm_nui::HOST_SHELL_JS;
+    assert!(HOST_SHELL_JS.contains("parseDataJson(msg.dataJson)"));
+    assert!(!HOST_SHELL_JS.contains("forwardToFrame(msg.resource, msg.data)"));
+}
+
+#[test]
+fn nui_01_native_side_accepts_only_host_shell_shaped_callbacks() {
+    use americasm_nui::parse_inbound_web_message;
+    use americasm_nui::webview2::inbound_message_origin;
+
+    // Only the embedded host shell document may post natively.
+    assert_eq!(
+        inbound_message_origin("https://americasm-nui.local/__host__.html"),
+        VIRTUAL_HOST_ORIGIN
+    );
+    assert_eq!(
+        inbound_message_origin("https://americasm-nui.local/__host__.html?x=1#y"),
+        VIRTUAL_HOST_ORIGIN
+    );
+    for bad in [
+        "https://americasm-nui.local/evil/ui/index.html",
+        "https://americasm-nui.local.evil.example/__host__.html",
+        "https://americasm-nui.local",
+        "https://americasm-nui.local/__host__.html.evil",
+        "",
+    ] {
+        assert!(
+            parse_inbound_web_message(
+                inbound_message_origin(bad),
+                r#"{"__nuiCallback":true,"resource":"a","callback":"x","reqId":1,"payload":{}}"#
+            )
+            .is_err(),
+            "source {bad:?} must be rejected"
+        );
+    }
+
+    // The host shell always sets __nuiCallback:true and the frame-derived resource.
+    let ok = parse_inbound_web_message(
+        VIRTUAL_HOST_ORIGIN,
+        r#"{"__nuiCallback":true,"resource":"americasm-lib","callback":"lib:x","reqId":3,"payload":{"a":1}}"#,
+    )
+    .expect("host-shell shaped envelope");
+    assert_eq!(ok.resource, "americasm-lib");
+    for raw in [
+        // No resource: would otherwise dispatch to every resource's callbacks.
+        r#"{"__nuiCallback":true,"callback":"lib:x","reqId":3,"payload":{}}"#,
+        r#"{"__nuiCallback":true,"resource":"","callback":"lib:x","reqId":3,"payload":{}}"#,
+        // Not produced by the host shell (bundled UI top-level fallback shape).
+        r#"{"resource":"americasm-lib","callback":"lib:x","reqId":3,"payload":{}}"#,
+        r#"{"__nuiCallback":"true","resource":"americasm-lib","callback":"lib:x","payload":{}}"#,
+        r#"{"__nuiCallback":false,"resource":"americasm-lib","callback":"lib:x","payload":{}}"#,
+        r#"{"payload":{"__nuiCallback":true},"resource":"americasm-lib","callback":"lib:x"}"#,
+    ] {
+        assert!(
+            parse_inbound_web_message(VIRTUAL_HOST_ORIGIN, raw).is_err(),
+            "{raw} must be rejected"
+        );
+    }
+}

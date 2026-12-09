@@ -969,7 +969,10 @@ impl StandaloneOverlayUi {
     /// Loads persisted Favorites & Recent Servers from `<data-mp>\known_servers.json`
     /// (never touching Singleplayer `data\`).
     pub fn configure_known_servers_path(&mut self, path: &Path) {
-        self.browser_store = ServerBrowserStore::load_or_empty(path);
+        let Ok(safe_path) = crate::sp_isolation::guard_mp_write_path(path) else {
+            return;
+        };
+        self.browser_store = ServerBrowserStore::load_or_empty(&safe_path);
         self.favorites = self.browser_store.favorite_endpoints();
     }
 

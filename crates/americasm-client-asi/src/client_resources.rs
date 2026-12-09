@@ -342,6 +342,14 @@ impl ClientResourceManager {
             return self.nui_attached_hwnd != 0;
         }
         self.nui_attached_hwnd = parent_hwnd;
+        // The WebView2 user-data folder receives a full browser profile: SP-isolation guard it.
+        let nui_cache_dir = match crate::sp_isolation::guard_mp_write_path(&nui_cache_dir) {
+            Ok(p) => p,
+            Err(e) => {
+                crate::diag_log::log("nui_attach", &format!("nui-cache path rejected: {e}"));
+                return false;
+            }
+        };
         let bundles_arc = Arc::clone(&self.shared_bundles);
         let resolver: AssetResolver = Arc::new(move |url: &str| {
             let guard = bundles_arc
@@ -477,7 +485,20 @@ impl ClientResourceManager {
         self.unload_all();
         let asset_addr = resolve_asset_http_addr(server_udp_addr);
         self.asset_http_addr = Some(asset_addr);
-        self.vfs_cache = ResourceCacheStore::open(&cache_dir, vfs_budget_bytes(profile)).ok();
+        // SP-isolation guard: a rejected path leaves `cache_dir` empty, which disables resource
+        // sync and every later `ResourceCacheStore::open` on it.
+        let cache_dir = match crate::sp_isolation::guard_mp_write_path(&cache_dir) {
+            Ok(p) => p,
+            Err(e) => {
+                crate::diag_log::log("resource_sync_arm", &format!("cache path rejected: {e}"));
+                PathBuf::new()
+            }
+        };
+        self.vfs_cache = if cache_dir.as_os_str().is_empty() {
+            None
+        } else {
+            ResourceCacheStore::open(&cache_dir, vfs_budget_bytes(profile)).ok()
+        };
         self.cache_dir = cache_dir;
         self.profile = profile;
         self.last_auth_manifest.clear();
@@ -1158,7 +1179,14 @@ fn run_sync_job(
     if auth_manifests.is_empty() || auth_manifests.len() > MAX_SYNC_RESOURCES {
         return result;
     }
-    let mut cache = match ResourceCacheStore::open(&cache_dir, vfs_budget_bytes(profile)) {
+    let safe_cache_dir = match crate::sp_isolation::guard_mp_write_path(&cache_dir) {
+        Ok(p) => p,
+        Err(e) => {
+            result.errors.push(format!("cache path rejected: {e}"));
+            return result;
+        }
+    };
+    let mut cache = match ResourceCacheStore::open(&safe_cache_dir, vfs_budget_bytes(profile)) {
         Ok(c) => c,
         Err(e) => {
             result.errors.push(format!("cache open failed: {e}"));
