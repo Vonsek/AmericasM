@@ -8,7 +8,7 @@
 use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 /// Filename inside `<data_mp_dir>` where fatal VEH diagnostics are appended.
@@ -27,7 +27,12 @@ static CRASH_LOG_APPDATA_UTF16_READY: AtomicBool = AtomicBool::new(false);
 static TITLE_BASE_FOR_CRASH: AtomicUsize = AtomicUsize::new(0);
 static TITLE_SIZE_FOR_CRASH: AtomicUsize = AtomicUsize::new(0);
 static VEH_HANDLE: AtomicUsize = AtomicUsize::new(0);
-static CRASH_ALREADY_LOGGED: AtomicBool = AtomicBool::new(false);
+/// Reports one VEH install may write. The VEH sees first-chance exceptions, many of which a later
+/// `__try`/`catch` handles, so one benign event must not use up the log (hook-06).
+const MAX_VEH_REPORTS: u32 = 16;
+static VEH_REPORTS_LOGGED: AtomicU32 = AtomicU32::new(0);
+/// Re-entrancy guard: an exception raised while formatting a report is not logged again.
+static VEH_IN_HANDLER: AtomicBool = AtomicBool::new(false);
 
 /// Returns a short human-readable label for a fatal NTSTATUS exception code.
 pub const fn exception_code_name(code: u32) -> &'static str {
@@ -59,6 +64,18 @@ pub const fn is_fatal_exception_code(code: u32) -> bool {
             | 0xC000_008C // STATUS_ARRAY_BOUNDS_EXCEEDED
             | 0xC000_0409 // STATUS_STACK_BUFFER_OVERRUN
     )
+}
+
+/// Claims one report slot out of `max`. Lock-free and allocation-free, so it is safe inside the VEH.
+pub fn claim_veh_report_slot(counter: &AtomicU32, max: u32) -> bool {
+    let mut cur = counter.load(Ordering::Acquire);
+    while cur < max {
+        match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(next) => cur = next,
+        }
+    }
+    false
 }
 
 /// Zero-allocation stack-buffer writer used inside the VEH handler so fatal crashes
@@ -107,7 +124,7 @@ pub fn format_crash_report_buf(
     title_size: usize,
 ) -> usize {
     let mut w = StackBufWriter::new(buf);
-    w.push_bytes(b"[americasm-veh] FATAL exception=0x");
+    w.push_bytes(b"[americasm-veh] first-chance exception=0x");
     w.push_hex(u64::from(exception_code), 8);
     w.push_bytes(b" rip=0x");
     w.push_hex(rip, 16);
@@ -251,7 +268,7 @@ pub fn install_veh_crash_handler(data_mp_dir: &Path) -> PathBuf {
             );
         }
     }
-    CRASH_ALREADY_LOGGED.store(false, Ordering::Release);
+    VEH_REPORTS_LOGGED.store(0, Ordering::Release);
 
     #[cfg(all(windows, target_arch = "x86_64"))]
     {
@@ -280,7 +297,7 @@ pub fn install_veh_crash_handler(data_mp_dir: &Path) -> PathBuf {
     log_path
 }
 
-/// Removes the installed Windows VEH crash-log handler (called on explicit `FreeLibrary` detach).
+/// Removes the installed Windows VEH crash-log handler (called from `runtime::detach`).
 pub fn uninstall_veh_crash_handler() {
     #[cfg(all(windows, target_arch = "x86_64"))]
     {
@@ -498,8 +515,8 @@ unsafe extern "system" fn veh_handler(
     if info.is_null() {
         return EXCEPTION_CONTINUE_SEARCH;
     }
-    // SAFETY: Windows OS provides valid `EXCEPTION_POINTERS` to VEH callbacks;
-    // zero heap allocations and zero Rust locks are executed here.
+    // SAFETY: Windows OS provides valid `EXCEPTION_POINTERS` to VEH callbacks. No Rust heap
+    // allocations or Rust locks run here; the Win32 calls below may still allocate internally.
     let rec_ptr = unsafe { (*info).ExceptionRecord };
     let ctx_ptr = unsafe { (*info).ContextRecord };
     if rec_ptr.is_null() {
@@ -510,8 +527,13 @@ unsafe extern "system" fn veh_handler(
     if !is_fatal_exception_code(code) && !is_unhandled_assert {
         return EXCEPTION_CONTINUE_SEARCH;
     }
-    // Guard against recursive exception logging.
-    if CRASH_ALREADY_LOGGED.swap(true, Ordering::AcqRel) {
+    // Re-entrancy guard plus a per-install report budget instead of a one-shot latch: this runs
+    // before frame-based handlers, so the exception may still be handled further down.
+    if VEH_IN_HANDLER.swap(true, Ordering::AcqRel) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    if !claim_veh_report_slot(&VEH_REPORTS_LOGGED, MAX_VEH_REPORTS) {
+        VEH_IN_HANDLER.store(false, Ordering::Release);
         return EXCEPTION_CONTINUE_SEARCH;
     }
 
@@ -537,7 +559,7 @@ unsafe extern "system" fn veh_handler(
     let mut stack_buf = [0u8; 4096];
     let mut w = StackBufWriter::new(&mut stack_buf);
 
-    w.push_bytes(b"[americasm-veh] FATAL exception=0x");
+    w.push_bytes(b"[americasm-veh] first-chance exception=0x");
     w.push_hex(u64::from(code), 8);
     w.push_bytes(b" (");
     w.push_bytes(exception_code_name(code).as_bytes());
@@ -617,5 +639,22 @@ unsafe extern "system" fn veh_handler(
 
     let n = w.pos;
     unsafe { write_crash_report_raw_win32(&stack_buf[..n]) };
+    VEH_IN_HANDLER.store(false, Ordering::Release);
     EXCEPTION_CONTINUE_SEARCH
+}
+
+#[cfg(test)]
+mod veh_budget_tests {
+    use super::claim_veh_report_slot;
+    use std::sync::atomic::AtomicU32;
+
+    #[test]
+    fn veh_report_budget_allows_several_reports_then_stops() {
+        let counter = AtomicU32::new(0);
+        for _ in 0..3 {
+            assert!(claim_veh_report_slot(&counter, 3));
+        }
+        assert!(!claim_veh_report_slot(&counter, 3));
+        assert!(!claim_veh_report_slot(&counter, 3));
+    }
 }

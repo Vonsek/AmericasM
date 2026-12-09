@@ -447,3 +447,26 @@ fn mounting_many_stream_entries_one_by_one_is_not_quadratic() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn resource_cache_caps_entry_count_not_only_bytes() {
+    let dir = temp_cache_dir("entry_cap");
+    let mut cache = ResourceCacheStore::open(&dir, 1024 * 1024).unwrap();
+    cache.set_max_entries(2);
+    let payloads: [&[u8]; 3] = [b"a1", b"b2", b"c3"];
+    let hashes: Vec<String> = payloads
+        .iter()
+        .map(|p| blake3::hash(p).to_hex().to_string())
+        .collect();
+    for (p, h) in payloads.iter().zip(&hashes) {
+        cache.put_verified(h, p).unwrap();
+    }
+    let len = cache.len();
+    let oldest_kept = cache.contains(&hashes[0]);
+    let newest_kept = cache.contains(&hashes[2]);
+    drop(cache);
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(len, 2, "a third tiny file must evict the least recently used one");
+    assert!(!oldest_kept);
+    assert!(newest_kept);
+}

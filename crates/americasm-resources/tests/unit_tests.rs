@@ -599,3 +599,25 @@ fn parse_resource_toml_large_multiline_array_is_linear_time() {
         start.elapsed()
     );
 }
+
+#[test]
+fn client_scripts_changed_after_indexing_are_rejected() {
+    let dir = unique_temp_dir("toctou_client");
+    fs::create_dir_all(dir.join("client")).unwrap();
+    fs::write(
+        dir.join("resource.toml"),
+        "[resource]\nname = \"swap-test\"\nversion = \"1.0.0\"\n\n[scripts]\nclient = [\"client/main.lua\"]\n",
+    )
+    .unwrap();
+    fs::write(dir.join("client/main.lua"), "print('verified')\n").unwrap();
+    let bundle = ResourceBundle::load_from_dir(&dir).unwrap();
+    let first = bundle.load_client_script_sources().unwrap();
+    fs::write(dir.join("client/main.lua"), "print('swapped')\n").unwrap();
+    let second = bundle.load_client_script_sources();
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(first[0].1, "print('verified')\n");
+    assert!(
+        second.is_err(),
+        "a client script that no longer matches its BLAKE3 must not load"
+    );
+}

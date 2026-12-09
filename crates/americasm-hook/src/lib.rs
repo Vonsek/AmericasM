@@ -121,7 +121,7 @@ impl CallSiteHook {
     ) -> Result<Self, HookError> {
         let original_target = unsafe { decode_call_site(call_site)? };
         let stub = asm::build_before_stub(original_target, before_cb, user_data);
-        unsafe { Self::patch_with_stub(call_site, original_target, &stub, [None, None]) }
+        unsafe { Self::patch_with_stub(call_site, original_target, &stub, [None, None], None) }
     }
 
     /// Redirects the 5-byte `E8 rel32` instruction at `call_site` so `before_cb` runs
@@ -138,7 +138,7 @@ impl CallSiteHook {
     ) -> Result<Self, HookError> {
         let original_target = unsafe { decode_call_site(call_site)? };
         let stub = asm::build_skippable_before_stub(original_target, before_cb, user_data);
-        unsafe { Self::patch_with_stub(call_site, original_target, &stub, [None, None]) }
+        unsafe { Self::patch_with_stub(call_site, original_target, &stub, [None, None], None) }
     }
 
     /// Panic-safe variant of [`Self::install_before`] that runs a Rust [`SafeHookCallback`]
@@ -160,7 +160,9 @@ impl CallSiteHook {
         });
         let ctx_ptr = (&*boxed as *const SafeCallbackBox) as usize;
         let stub = asm::build_before_stub(original_target, safe_callback_trampoline, ctx_ptr);
-        unsafe { Self::patch_with_stub(call_site, original_target, &stub, [Some(boxed), None]) }
+        unsafe {
+            Self::patch_with_stub(call_site, original_target, &stub, [Some(boxed), None], None)
+        }
     }
 
     /// Redirects the 5-byte `E8 rel32` instruction at `call_site` so `after_cb` runs
@@ -176,8 +178,11 @@ impl CallSiteHook {
         user_data: usize,
     ) -> Result<Self, HookError> {
         let original_target = unsafe { decode_call_site(call_site)? };
-        let stub = asm::build_after_stub(original_target, None, after_cb, user_data);
-        unsafe { Self::patch_with_stub(call_site, original_target, &stub, [None, None]) }
+        let (stub, rf_off) =
+            asm::build_after_stub_with_unwind(original_target, None, after_cb, user_data);
+        unsafe {
+            Self::patch_with_stub(call_site, original_target, &stub, [None, None], Some(rf_off))
+        }
     }
 
     /// Panic-safe variant of [`Self::install_after`] wrapping `after_cb` in `catch_unwind`.
@@ -197,8 +202,21 @@ impl CallSiteHook {
             user_data,
         });
         let ctx_ptr = (&*boxed as *const SafeCallbackBox) as usize;
-        let stub = asm::build_after_stub(original_target, None, safe_callback_trampoline, ctx_ptr);
-        unsafe { Self::patch_with_stub(call_site, original_target, &stub, [None, Some(boxed)]) }
+        let (stub, rf_off) = asm::build_after_stub_with_unwind(
+            original_target,
+            None,
+            safe_callback_trampoline,
+            ctx_ptr,
+        );
+        unsafe {
+            Self::patch_with_stub(
+                call_site,
+                original_target,
+                &stub,
+                [None, Some(boxed)],
+                Some(rf_off),
+            )
+        }
     }
 
     /// Redirects `call_site` to invoke `before_cb`, then the original callee, then `after_cb`.
@@ -212,8 +230,15 @@ impl CallSiteHook {
         user_data: usize,
     ) -> Result<Self, HookError> {
         let original_target = unsafe { decode_call_site(call_site)? };
-        let stub = asm::build_after_stub(original_target, Some(before_cb), after_cb, user_data);
-        unsafe { Self::patch_with_stub(call_site, original_target, &stub, [None, None]) }
+        let (stub, rf_off) = asm::build_after_stub_with_unwind(
+            original_target,
+            Some(before_cb),
+            after_cb,
+            user_data,
+        );
+        unsafe {
+            Self::patch_with_stub(call_site, original_target, &stub, [None, None], Some(rf_off))
+        }
     }
 
     unsafe fn patch_with_stub(
@@ -221,8 +246,14 @@ impl CallSiteHook {
         original_target: usize,
         stub: &[u8],
         safe_boxes: [Option<Box<SafeCallbackBox>>; 2],
+        unwind_rf_off: Option<usize>,
     ) -> Result<Self, HookError> {
         let trampoline = TrampolineMem::allocate_and_seal(call_site, stub)?;
+        if let Some(rf_off) = unwind_rf_off {
+            // Register before the call site is patched, so no thread can run in the frame first.
+            // Best effort: on failure the hook still works on the non-exception path (hook-03).
+            let _ = crate::trampoline::register_trampoline_unwind(trampoline.addr(), rf_off);
+        }
         let disp = rel32(call_site + 5, trampoline.addr())?;
         let mut patch = [0u8; 5];
         patch[0] = 0xE8;
@@ -350,7 +381,9 @@ impl EntryDetour {
         patch[0] = 0xE9;
         patch[1..5].copy_from_slice(&disp.to_le_bytes());
 
-        let original_bytes = unsafe { patch_code(target_fn, &patch)? };
+        // The prologue window holds several original instructions: always suspend peers (hook-02).
+        let original_bytes =
+            unsafe { crate::trampoline::patch_code_multi_insn(target_fn, &patch)? };
 
         Ok(Self {
             target_fn,

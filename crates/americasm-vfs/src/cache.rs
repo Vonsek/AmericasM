@@ -36,6 +36,10 @@ pub const HIGH_VFS_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
 /// Default VFS cache budget for Standard-capacity profile (192 MiB).
 pub const STANDARD_VFS_BUDGET_BYTES: u64 = 192 * 1024 * 1024;
 
+/// Maximum number of files a [`ResourceCacheStore`] keeps, whatever their byte size. Every file
+/// costs at least one NTFS cluster or MFT record, so a byte cap alone does not bound disk use.
+pub const MAX_RESOURCE_CACHE_ENTRIES: usize = 32_768;
+
 /// Returns the default VFS LRU cache budget for `profile`.
 pub const fn default_vfs_budget_for_profile(profile: ServerProfile) -> u64 {
     match profile {
@@ -62,6 +66,7 @@ impl CacheEntry {
 pub struct ResourceCacheStore {
     cache_root: PathBuf,
     max_bytes: u64,
+    max_entries: usize,
     total_bytes: u64,
     entries: HashMap<String, CacheEntry>,
     /// Front = least recently used, Back = most recently used.
@@ -77,6 +82,7 @@ impl ResourceCacheStore {
         let mut store = Self {
             cache_root: canon_root,
             max_bytes,
+            max_entries: MAX_RESOURCE_CACHE_ENTRIES,
             total_bytes: 0,
             entries: HashMap::new(),
             lru_order: VecDeque::new(),
@@ -91,6 +97,11 @@ impl ResourceCacheStore {
 
     pub fn max_bytes(&self) -> u64 {
         self.max_bytes
+    }
+
+    /// Overrides the entry-count cap (default [`MAX_RESOURCE_CACHE_ENTRIES`], minimum 1).
+    pub fn set_max_entries(&mut self, max_entries: usize) {
+        self.max_entries = max_entries.max(1);
     }
 
     pub fn total_bytes(&self) -> u64 {
@@ -343,7 +354,10 @@ impl ResourceCacheStore {
 
     fn evict_for(&mut self, needed: u64) -> Result<(), VfsError> {
         let mut checked = 0usize;
-        while self.total_bytes.saturating_add(needed) > self.max_bytes {
+        // Bytes and entry count are both capped; `needed` belongs to one new entry.
+        while self.total_bytes.saturating_add(needed) > self.max_bytes
+            || self.entries.len() >= self.max_entries
+        {
             if checked >= self.lru_order.len() {
                 return Err(VfsError::ExceedsBudget {
                     size: needed,

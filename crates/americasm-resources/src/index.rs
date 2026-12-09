@@ -355,11 +355,8 @@ impl ResourceBundle {
                 .files
                 .get(rel)
                 .ok_or_else(|| ResourceError::UnsafePath(rel.clone()))?;
-            let src = fs::read_to_string(&entry.disk_path).map_err(|source| ResourceError::Io {
-                path: entry.disk_path.display().to_string(),
-                source,
-            })?;
-            out.push((rel.clone(), src));
+            // Single read that is both verified and returned (toctou-script-01).
+            out.push(self.read_verified_script(entry, rel)?);
         }
         Ok(out)
     }

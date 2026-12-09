@@ -40,8 +40,7 @@ use americasm_scripting::{
     validate_kvp_value,
 };
 use americasm_vfs::{
-    DEFAULT_STREAM_CACHE_MAX_BYTES, MountTable, ResourceCacheStore, ResourceVramBudgetTracker,
-    StreamLruCache, StreamingManifest, default_stream_cache_dir, vfs_budget_bytes,
+    MountTable, ResourceCacheStore, ResourceVramBudgetTracker, StreamingManifest, vfs_budget_bytes,
 };
 
 pub const EVENT_RESOURCE_HOT_RELOAD: &str = "cta:resource_hot_reload";
@@ -73,8 +72,11 @@ impl Default for LocalPlayerNativeState {
 pub type AuthenticatedManifestMap = BTreeMap<String, BTreeMap<String, ([u8; 32], u64)>>;
 
 const MAX_ASSET_BYTES: usize = 64 * 1024 * 1024;
-const MAX_SYNC_RESOURCES: usize = 64;
-const MAX_FILES_PER_RESOURCE: usize = 512;
+/// Same limits as the transport's manifest table (`americasm-proto` client.rs
+/// `MAX_MANIFEST_RESOURCES` / `MAX_MANIFEST_FILES_PER_RESOURCE`); `MAX_TOTAL_SYNC_BYTES` still
+/// bounds the work per job.
+const MAX_SYNC_RESOURCES: usize = 128;
+const MAX_FILES_PER_RESOURCE: usize = 1024;
 const MAX_TOTAL_SYNC_BYTES: u64 = 256 * 1024 * 1024;
 const CLIENT_LUA_TICK_INTERVAL: Duration = Duration::from_millis(50);
 const CLIENT_LUA_HARD_BUDGET_US: u64 = 480;
@@ -144,6 +146,8 @@ struct SyncJob {
     profile: ServerProfile,
     generation: u64,
     auth_manifests: AuthenticatedManifestMap,
+    /// BLAKE3 hashes of files used by running resources; the worker never evicts them.
+    keep_hashes: Vec<String>,
 }
 
 struct SyncBatchResult {
@@ -480,6 +484,7 @@ impl ClientResourceManager {
             profile: self.profile,
             generation: self.generation,
             auth_manifests: target_map,
+            keep_hashes: bundle_file_hashes(self.active_bundles.values()),
         };
         if let Some(tx) = self.ensure_sync_worker()
             && tx.send(job).is_ok()
@@ -582,6 +587,7 @@ impl ClientResourceManager {
             profile: self.profile,
             generation: self.generation,
             auth_manifests: delta_manifests.clone(),
+            keep_hashes: bundle_file_hashes(self.active_bundles.values()),
         };
         if let Some(tx) = self.ensure_sync_worker()
             && tx.send(job).is_ok()
@@ -622,6 +628,7 @@ impl ClientResourceManager {
                         job.profile,
                         job.generation,
                         job.auth_manifests,
+                        job.keep_hashes,
                     );
                     if res_tx.send(res).is_err() {
                         break;
@@ -1216,12 +1223,22 @@ pub fn resolve_asset_http_addr(server_udp_addr: SocketAddr) -> SocketAddr {
     )
 }
 
+/// BLAKE3 hashes of every file (own files and resolved imports) of `bundles`.
+fn bundle_file_hashes<'a>(bundles: impl IntoIterator<Item = &'a ResourceBundle>) -> Vec<String> {
+    bundles
+        .into_iter()
+        .flat_map(|b| b.files.values().chain(b.resolved_imports.values()))
+        .map(|f| f.blake3_hex.clone())
+        .collect()
+}
+
 fn run_sync_job(
     asset_addr: SocketAddr,
     cache_dir: PathBuf,
     profile: ServerProfile,
     generation: u64,
     auth_manifests: AuthenticatedManifestMap,
+    keep_hashes: Vec<String>,
 ) -> SyncBatchResult {
     let mut result = SyncBatchResult {
         generation,
@@ -1231,7 +1248,14 @@ fn run_sync_job(
         cached_hits: 0,
         errors: Vec::new(),
     };
-    if auth_manifests.is_empty() || auth_manifests.len() > MAX_SYNC_RESOURCES {
+    if auth_manifests.is_empty() {
+        return result;
+    }
+    if auth_manifests.len() > MAX_SYNC_RESOURCES {
+        result.errors.push(format!(
+            "too many resources: {} (client limit {MAX_SYNC_RESOURCES})",
+            auth_manifests.len()
+        ));
         return result;
     }
     let safe_cache_dir = match crate::sp_isolation::guard_mp_write_path(&cache_dir) {
@@ -1248,21 +1272,20 @@ fn run_sync_job(
             return result;
         }
     };
-    let raw_stream_cache_dir = safe_cache_dir
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .map_or_else(
-            || safe_cache_dir.join("stream-cache"),
-            default_stream_cache_dir,
-        );
-    let mut stream_cache = crate::sp_isolation::guard_mp_write_path(&raw_stream_cache_dir)
-        .ok()
-        .and_then(|safe_dir| StreamLruCache::open(&safe_dir, DEFAULT_STREAM_CACHE_MAX_BYTES).ok());
+    // Never evict files of resources that are running now: their stream files are mounted, and
+    // the manager's own store instance does not see this instance's evictions (cache-pin-instances-01).
+    for hash in &keep_hashes {
+        cache.pin(hash);
+    }
     let mut cumulative_bytes: u64 = 0;
     let mut vram_budget = ResourceVramBudgetTracker::default();
 
     for (res_name, auth_files) in &auth_manifests {
         if auth_files.len() > MAX_FILES_PER_RESOURCE {
+            result.errors.push(format!(
+                "{res_name}: too many files: {} (client limit {MAX_FILES_PER_RESOURCE})",
+                auth_files.len()
+            ));
             continue;
         }
         let mut files = BTreeMap::new();
@@ -1296,14 +1319,9 @@ fn run_sync_job(
             let kind = infer_file_kind_from_path(&norm_path);
 
             let is_stream_asset = matches!(kind, FileKind::StreamAsset);
-            let cached = if is_stream_asset {
-                stream_cache.as_mut().and_then(|sc| {
-                    let bytes = sc.get(&expected_hex).ok()?;
-                    let path = sc.get_path(&expected_hex).ok()?;
-                    verify_authenticated_asset_bytes(&auth_manifests, res_name, raw_path, &bytes)
-                        .then_some((path, bytes))
-                })
-            } else if cache.contains(&expected_hex) {
+            // Stream assets live in the resource cache too, so `load_verified_bundle` can mount
+            // and pin them against that cache's root (vfs-cache-roots-01).
+            let cached = if cache.contains(&expected_hex) {
                 cache.get_path(&expected_hex).ok().and_then(|p| {
                     let bytes = std::fs::read(&p).ok()?;
                     verify_authenticated_asset_bytes(&auth_manifests, res_name, raw_path, &bytes)
@@ -1337,19 +1355,9 @@ fn run_sync_job(
                             &bytes,
                         ) =>
                     {
-                        let stored = if is_stream_asset {
-                            if let Some(sc) = stream_cache.as_mut() {
-                                sc.put(&expected_hex, &bytes).map_err(|e| e.to_string())
-                            } else {
-                                cache
-                                    .put_verified(&expected_hex, &bytes)
-                                    .map_err(|e| e.to_string())
-                            }
-                        } else {
-                            cache
-                                .put_verified(&expected_hex, &bytes)
-                                .map_err(|e| e.to_string())
-                        };
+                        let stored = cache
+                            .put_verified(&expected_hex, &bytes)
+                            .map_err(|e| e.to_string());
                         match stored {
                             Ok(p) => {
                                 result.downloaded_files += 1;
@@ -1394,6 +1402,9 @@ fn run_sync_job(
                 continue;
             }
 
+            // Keep this job's own files: a later file of the same job must not evict them before
+            // `load_verified_bundle` reads or mounts them (cache-pin-instances-01).
+            cache.pin(&expected_hex);
             if is_toml {
                 if let Ok(text) = std::str::from_utf8(&verified_bytes)
                     && let Ok(parsed) = parse_resource_toml(text)
@@ -2121,9 +2132,9 @@ mod kvp_tests {
         let mut bytes = b"MZ".to_vec();
         bytes.resize(256, 0);
         let hash = blake3::hash(&bytes);
-        StreamLruCache::open(default_stream_cache_dir(&root), DEFAULT_STREAM_CACHE_MAX_BYTES)
+        ResourceCacheStore::open(&cache_dir, vfs_budget_bytes(ServerProfile::default()))
             .unwrap()
-            .put(&hash.to_hex(), &bytes)
+            .put_verified(&hash.to_hex(), &bytes)
             .unwrap();
 
         let mut files = BTreeMap::new();
@@ -2140,6 +2151,7 @@ mod kvp_tests {
             ServerProfile::default(),
             1,
             auth,
+            Vec::new(),
         );
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(res.cached_hits, 1, "errors: {:?}", res.errors);
@@ -2149,5 +2161,137 @@ mod kvp_tests {
             "errors: {:?}",
             res.errors
         );
+    }
+}
+
+#[cfg(test)]
+mod audit_sync_tests {
+    use super::*;
+
+    fn unique_dir(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "am_audit_sync_{label}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ))
+    }
+
+    #[test]
+    fn sync_reports_resources_and_files_over_the_client_limit() {
+        let root = unique_dir("limits");
+        let cache_dir = root.join("resource-cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let mut too_many_resources = AuthenticatedManifestMap::new();
+        for i in 0..=MAX_SYNC_RESOURCES {
+            let mut files = BTreeMap::new();
+            files.insert("client.lua".to_owned(), ([0u8; 32], 1u64));
+            too_many_resources.insert(format!("res{i}"), files);
+        }
+        let res = run_sync_job(
+            "127.0.0.1:1".parse().unwrap(),
+            cache_dir.clone(),
+            ServerProfile::default(),
+            1,
+            too_many_resources,
+            Vec::new(),
+        );
+        assert!(res.bundles.is_empty());
+        assert!(
+            res.errors.iter().any(|e| e.contains("too many resources")),
+            "errors: {:?}",
+            res.errors
+        );
+
+        let mut files = BTreeMap::new();
+        for i in 0..=MAX_FILES_PER_RESOURCE {
+            files.insert(format!("f{i}.lua"), ([0u8; 32], 1u64));
+        }
+        let mut too_many_files = AuthenticatedManifestMap::new();
+        too_many_files.insert("bigres".to_owned(), files);
+        let res = run_sync_job(
+            "127.0.0.1:1".parse().unwrap(),
+            cache_dir,
+            ServerProfile::default(),
+            2,
+            too_many_files,
+            Vec::new(),
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(res.bundles.is_empty());
+        assert!(
+            res.errors.iter().any(|e| e.contains("bigres: too many files")),
+            "errors: {:?}",
+            res.errors
+        );
+    }
+
+    #[test]
+    fn sync_job_keeps_files_of_active_bundles() {
+        let dir = unique_dir("keep_hashes");
+        std::fs::create_dir_all(dir.join("client")).unwrap();
+        std::fs::write(
+            dir.join("resource.toml"),
+            "[resource]\nname = \"keep-test\"\nversion = \"1.0.0\"\n\n[scripts]\nclient = [\"client/main.lua\"]\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("client/main.lua"), "print('keep')\n").unwrap();
+        let bundle = ResourceBundle::load_from_dir(&dir).unwrap();
+        let hashes = bundle_file_hashes([&bundle]);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            hashes,
+            vec![blake3::hash(b"print('keep')\n").to_hex().to_string()]
+        );
+    }
+
+    #[test]
+    fn stream_asset_is_stored_in_resource_cache_and_mounts() {
+        let root = unique_dir("stream_mount");
+        let cache_dir = root.join("resource-cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let bytes = vec![0x11u8; 512];
+        let hash = blake3::hash(&bytes);
+        ResourceCacheStore::open(&cache_dir, vfs_budget_bytes(ServerProfile::default()))
+            .unwrap()
+            .put_verified(&hash.to_hex(), &bytes)
+            .unwrap();
+        let mut files = BTreeMap::new();
+        files.insert(
+            "stream/car.yft".to_owned(),
+            (*hash.as_bytes(), bytes.len() as u64),
+        );
+        let mut auth = AuthenticatedManifestMap::new();
+        auth.insert("carres".to_owned(), files);
+
+        let res = run_sync_job(
+            "127.0.0.1:1".parse().unwrap(),
+            cache_dir.clone(),
+            ServerProfile::default(),
+            1,
+            auth,
+            Vec::new(),
+        );
+        assert_eq!(res.bundles.len(), 1, "errors: {:?}", res.errors);
+        let file = &res.bundles[0].files["stream/car.yft"];
+        let mut cache =
+            ResourceCacheStore::open(&cache_dir, vfs_budget_bytes(ServerProfile::default()))
+                .unwrap();
+        let mount = MountTable::new();
+        let mounted = mount.mount_file_pinned(
+            "carres",
+            &file.rel_path,
+            &file.blake3_hex,
+            file.size_bytes,
+            file.disk_path.clone(),
+            &mut cache,
+        );
+        let pinned = cache.is_pinned(&file.blake3_hex);
+        drop(cache);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(mounted.is_ok(), "mount failed: {:?}", mounted.err());
+        assert!(pinned);
     }
 }
