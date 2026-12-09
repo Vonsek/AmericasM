@@ -181,6 +181,26 @@ impl SetupWizardPatch {
     }
 }
 
+/// Partial update payload for `POST /v1/loading-screen` (customizable loading screen branding).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct LoadingScreenPatch {
+    pub enabled: Option<bool>,
+    pub title: Option<String>,
+    pub subtitle: Option<String>,
+    pub accent_hex: Option<String>,
+    pub bg_hex: Option<String>,
+    pub discord_url: Option<String>,
+    pub website_url: Option<String>,
+    pub tips: Option<Vec<String>>,
+    pub rules: Option<Vec<String>>,
+}
+
+impl LoadingScreenPatch {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// Parsed Admin REST request dispatched to [`crate::Server`] callback.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AdminApiRequest {
@@ -196,6 +216,8 @@ pub enum AdminApiRequest {
     Logs { since: u64, limit: usize },
     GetSetup,
     SaveSetup { patch: SetupWizardPatch },
+    GetLoadingScreen,
+    SetLoadingScreen { patch: LoadingScreenPatch },
     Audit { limit: usize },
     Bans,
     GetSwitches,
@@ -680,6 +702,17 @@ impl AdminHttpServer {
                     return build_json_response(400, r#"{"error":"missing valid setup fields"}"#);
                 }
                 AdminApiRequest::SaveSetup { patch }
+            }
+            ("GET", "/v1/loading-screen") => AdminApiRequest::GetLoadingScreen,
+            ("POST", "/v1/loading-screen") => {
+                let patch = parse_loading_screen_patch(body_str);
+                if patch.is_empty() {
+                    return build_json_response(
+                        400,
+                        r#"{"error":"missing valid loading_screen fields"}"#,
+                    );
+                }
+                AdminApiRequest::SetLoadingScreen { patch }
             }
             ("GET", "/v1/audit") => {
                 let limit = query
@@ -1217,6 +1250,65 @@ fn parse_json_bool(json: &str, key: &str) -> Option<bool> {
         return Some(false);
     }
     None
+}
+
+fn parse_json_string_array(json: &str, key: &str) -> Option<Vec<String>> {
+    let after = find_json_field_value(json, key)?;
+    let rest = after.strip_prefix('[')?;
+    let mut items = Vec::new();
+    let mut chars = rest.chars();
+    loop {
+        let mut ch = loop {
+            match chars.next() {
+                Some(c) if c.is_ascii_whitespace() || c == ',' => continue,
+                Some(c) => break c,
+                None => return None,
+            }
+        };
+        if ch == ']' {
+            return Some(items);
+        }
+        if ch != '"' {
+            return None;
+        }
+        let mut out = String::new();
+        let mut escaped = false;
+        loop {
+            ch = chars.next()?;
+            if escaped {
+                match ch {
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    other => out.push(other),
+                }
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                break;
+            } else {
+                out.push(ch);
+            }
+        }
+        items.push(out);
+    }
+}
+
+fn parse_loading_screen_patch(json: &str) -> LoadingScreenPatch {
+    LoadingScreenPatch {
+        enabled: parse_json_bool(json, "enabled"),
+        title: parse_json_str(json, "title"),
+        subtitle: parse_json_str(json, "subtitle"),
+        accent_hex: parse_json_str(json, "accent_hex"),
+        bg_hex: parse_json_str(json, "bg_hex"),
+        discord_url: parse_json_str(json, "discord_url"),
+        website_url: parse_json_str(json, "website_url"),
+        tips: parse_json_string_array(json, "tips"),
+        rules: parse_json_string_array(json, "rules"),
+    }
 }
 
 fn parse_switches_patch(json: &str) -> SwitchesPatch {

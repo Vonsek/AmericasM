@@ -158,6 +158,83 @@
             <button type="button" class="btn btn-danger bot-cmd-btn" data-bot-cmd="bot clear">Clear Bots</button>
           </div>
         </div>
+
+        <div id="loading-screen-card" class="card panel-card">
+          <div class="card-head toolbar">
+            <div>
+              <h3>Loading Screen &amp; Branding</h3>
+              <p class="muted">Customize the native D3D12 &amp; NUI loading screen theme, rotating tips, rules, and community links live via GlobalState.</p>
+            </div>
+            <div class="action-group">
+              <label class="inline-check">
+                <input id="ls-enabled" type="checkbox" checked>
+                <span>Custom Branding Enabled</span>
+              </label>
+              <button id="ls-reload-btn" type="button" class="btn">Reload</button>
+            </div>
+          </div>
+
+          <form id="ls-form" class="ls-form" autocomplete="off">
+            <div class="ls-grid">
+              <div class="ls-field">
+                <label for="ls-title" class="field-label">Loading Title</label>
+                <input id="ls-title" type="text" class="input" maxlength="64" placeholder="AmericasM Dedicated Server">
+              </div>
+              <div class="ls-field">
+                <label for="ls-subtitle" class="field-label">Subtitle / Tagline</label>
+                <input id="ls-subtitle" type="text" class="input" maxlength="96" placeholder="LMP2 ChaCha20-Poly1305 AEAD · Dedicated Multiplayer">
+              </div>
+              <div class="ls-field">
+                <label for="ls-accent-hex" class="field-label">Accent Color (#RRGGBB)</label>
+                <div class="ls-color-row">
+                  <input id="ls-accent-picker" type="color" class="ls-color-swatch" value="#5B8E1C" aria-label="Accent color picker">
+                  <input id="ls-accent-hex" type="text" class="input mono" maxlength="7" value="#5B8E1C" placeholder="#5B8E1C">
+                </div>
+              </div>
+              <div class="ls-field">
+                <label for="ls-bg-hex" class="field-label">Background Color (#RRGGBB)</label>
+                <div class="ls-color-row">
+                  <input id="ls-bg-picker" type="color" class="ls-color-swatch" value="#171A21" aria-label="Background color picker">
+                  <input id="ls-bg-hex" type="text" class="input mono" maxlength="7" value="#171A21" placeholder="#171A21">
+                </div>
+              </div>
+              <div class="ls-field">
+                <label for="ls-discord-url" class="field-label">Discord Invite URL</label>
+                <input id="ls-discord-url" type="text" class="input" maxlength="96" placeholder="https://discord.gg/your-server">
+              </div>
+              <div class="ls-field">
+                <label for="ls-website-url" class="field-label">Website URL</label>
+                <input id="ls-website-url" type="text" class="input" maxlength="96" placeholder="https://americasm.tech">
+              </div>
+              <div class="ls-field">
+                <label for="ls-tips" class="field-label">Rotating Tips (1 per line, max 8)</label>
+                <textarea id="ls-tips" class="input ls-textarea" rows="4" placeholder="Press F8 to open console."></textarea>
+              </div>
+              <div class="ls-field">
+                <label for="ls-rules" class="field-label">Server Rules (1 per line, max 8)</label>
+                <textarea id="ls-rules" class="input ls-textarea" rows="4" placeholder="Respect all players and staff."></textarea>
+              </div>
+            </div>
+
+            <div id="ls-preview" class="ls-preview">
+              <div class="ls-preview-head">
+                <span class="ls-preview-tag">LIVE PREVIEW</span>
+                <span id="ls-preview-links" class="mono muted">https://americasm.tech</span>
+              </div>
+              <div id="ls-preview-title" class="ls-preview-title">AmericasM Dedicated Server</div>
+              <div id="ls-preview-subtitle" class="muted">LMP2 ChaCha20-Poly1305 AEAD · Dedicated Multiplayer</div>
+              <div class="ls-preview-bar-bg">
+                <div id="ls-preview-bar-fill" class="ls-preview-bar-fill"></div>
+              </div>
+              <div id="ls-preview-tip" class="ls-preview-tip">Tip: Press F8 at any time to open the developer console.</div>
+            </div>
+
+            <div class="ls-actions">
+              <span id="ls-status-note" class="muted">Updates GlobalState["americasm:loading_screen"] and persists to server.toml.</span>
+              <button id="ls-save-btn" type="submit" class="btn btn-primary">Save Loading Screen</button>
+            </div>
+          </form>
+        </div>
       </section>
 
       <!-- View 2: World & Presets -->

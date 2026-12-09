@@ -32,11 +32,12 @@ pub const DEFAULT_ASSET_HTTP_BIND: &str = "0.0.0.0:30122";
 /// Default filename storing the auto-generated Bearer admin token for localhost Web Admin Panel.
 pub const DEFAULT_ADMIN_TOKEN_FILE: &str = "admin_token.txt";
 
-/// All 19 bundled modular Lua 5.4 server/client resources.
+/// All 20 bundled modular Lua 5.4 server/client resources.
 pub const ALL_BUNDLED_RESOURCES: &[&str] = &[
     "americasm-lib",
     "americasm-permissions",
     "americasm-core-ui",
+    "americasm-loadingscreen",
     "americasm-freeroam-template",
     "americasm-spawnmanager",
     "americasm-chat",
@@ -260,12 +261,13 @@ enable_voice = true
 # Directory containing modular Lua 5.4 resource packages.
 resources_dir = "resources"
 
-# Toggle any of the 19 bundled Lua 5.4 scripts by adding/removing names below
+# Toggle any of the 20 bundled Lua 5.4 scripts by adding/removing names below
 # (or list scripts to skip inside disabled_resources).
 enabled_resources = [
     "americasm-lib",
     "americasm-permissions",
     "americasm-core-ui",
+    "americasm-loadingscreen",
     "americasm-freeroam-template",
     "americasm-spawnmanager",
     "americasm-chat",
@@ -633,9 +635,13 @@ allow_ace_mutate_resources = {allow_ace_mutate_resources}
     )
 }
 
-/// Config sections whose keys are free-form convars, not server settings.
-const SETUP_PATCH_SKIP_SECTIONS: [&str; 3] =
-    ["convars", "replicated_convars", "server_info_convars"];
+/// Config sections whose keys are free-form convars or section-scoped settings.
+const SETUP_PATCH_SKIP_SECTIONS: [&str; 4] = [
+    "convars",
+    "replicated_convars",
+    "server_info_convars",
+    "loading_screen",
+];
 
 /// Returns true when `value` can sit inside a double-quoted `server.toml` string and be read back
 /// unchanged. The config parser does not unescape, so quotes, backslashes and control characters
@@ -661,42 +667,70 @@ pub fn patch_server_toml_keys(existing: &str, updates: &[(&str, &[&str], String)
             continue;
         };
         let new_line = format!("{canonical} = {value}");
+        let section_scoped = *section == "loading_screen";
         let mut current_section = String::new();
         let mut in_array = false;
+        let mut drop_array_tail = false;
         let mut header_idx: Option<usize> = None;
         let mut replaced = false;
-        for (idx, line) in lines.iter_mut().enumerate() {
+        let mut next_lines: Vec<String> = Vec::with_capacity(lines.len() + 2);
+        for line in lines.drain(..) {
             let cleaned = strip_comment(line.as_str()).trim().to_owned();
             if in_array {
-                in_array = !has_unquoted_close_bracket(&cleaned);
+                let ends_array = has_unquoted_close_bracket(&cleaned);
+                if !drop_array_tail {
+                    next_lines.push(line);
+                }
+                if ends_array {
+                    in_array = false;
+                    drop_array_tail = false;
+                }
                 continue;
             }
             if cleaned.is_empty() || cleaned.starts_with(';') {
+                next_lines.push(line);
                 continue;
             }
             if let Some(rest) = cleaned.strip_prefix('[') {
                 if let Some(header) = rest.strip_suffix(']') {
                     current_section = header.trim().to_ascii_lowercase();
                     if header_idx.is_none() && current_section == *section {
-                        header_idx = Some(idx);
+                        header_idx = Some(next_lines.len());
                     }
                 }
+                next_lines.push(line);
                 continue;
             }
             let Some((key, val)) = cleaned.split_once('=') else {
+                next_lines.push(line);
                 continue;
             };
             let val = val.trim();
-            in_array = val.starts_with('[') && !has_unquoted_close_bracket(val);
-            if SETUP_PATCH_SKIP_SECTIONS.contains(&current_section.as_str()) {
+            let starts_multiline_array = val.starts_with('[') && !has_unquoted_close_bracket(val);
+            let skip = if section_scoped {
+                current_section != *section
+            } else {
+                SETUP_PATCH_SKIP_SECTIONS.contains(&current_section.as_str())
+            };
+            if skip {
+                in_array = starts_multiline_array;
+                drop_array_tail = false;
+                next_lines.push(line);
                 continue;
             }
             let key = key.trim().to_ascii_lowercase();
             if keys.iter().any(|k| *k == key) {
-                *line = new_line.clone();
+                next_lines.push(new_line.clone());
                 replaced = true;
+                in_array = starts_multiline_array;
+                drop_array_tail = starts_multiline_array;
+            } else {
+                in_array = starts_multiline_array;
+                drop_array_tail = false;
+                next_lines.push(line);
             }
         }
+        lines = next_lines;
         if !replaced {
             match header_idx {
                 Some(idx) => lines.insert(idx + 1, new_line),
@@ -981,6 +1015,310 @@ pub fn parse_anticheat_action(raw: &str) -> Option<AntiCheatAction> {
     }
 }
 
+/// GlobalState bag key carrying the server's customizable loading screen branding JSON.
+pub const LOADING_SCREEN_STATE_BAG_KEY: &str = "americasm:loading_screen";
+
+/// Default Flat Industrial loading screen accent color (`#5B8E1C`).
+pub const DEFAULT_LOADING_ACCENT_HEX: &str = "#5B8E1C";
+
+/// Default Flat Industrial loading screen background color (`#171A21`).
+pub const DEFAULT_LOADING_BG_HEX: &str = "#171A21";
+
+pub const MAX_LOADING_TITLE_LEN: usize = 64;
+pub const MAX_LOADING_SUBTITLE_LEN: usize = 96;
+pub const MAX_LOADING_URL_LEN: usize = 96;
+pub const MAX_LOADING_TIPS: usize = 8;
+pub const MAX_LOADING_RULES: usize = 8;
+pub const MAX_LOADING_ITEM_LEN: usize = 120;
+
+/// Customizable `[loading_screen]` branding & tips/rules configuration in `server.toml`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoadingScreenConfig {
+    pub enabled: bool,
+    pub title: String,
+    pub subtitle: String,
+    pub accent_hex: String,
+    pub bg_hex: String,
+    pub discord_url: String,
+    pub website_url: String,
+    pub tips: Vec<String>,
+    pub rules: Vec<String>,
+}
+
+impl Default for LoadingScreenConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            title: String::new(),
+            subtitle: "LMP2 ChaCha20-Poly1305 AEAD · Dedicated Multiplayer".to_owned(),
+            accent_hex: DEFAULT_LOADING_ACCENT_HEX.to_owned(),
+            bg_hex: DEFAULT_LOADING_BG_HEX.to_owned(),
+            discord_url: String::new(),
+            website_url: "https://americasm.tech".to_owned(),
+            tips: vec![
+                "Press F8 at any time to open the developer console.".to_owned(),
+                "Press T to chat and F11 to cycle proximity voice range.".to_owned(),
+                "All gameplay traffic is encrypted with ChaCha20-Poly1305 AEAD.".to_owned(),
+            ],
+            rules: vec![
+                "Respect all players and staff members.".to_owned(),
+                "No exploiting, cheating, or unauthorized automation.".to_owned(),
+                "Stay in character during active roleplay scenes.".to_owned(),
+            ],
+        }
+    }
+}
+
+/// Sanitizes a loading-screen text string by stripping control characters and bounding its length.
+pub fn sanitize_loading_text(raw: &str, max_chars: usize) -> String {
+    raw.trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(max_chars)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+/// Sanitizes a `#RRGGBB` hex color string, returning uppercase `#RRGGBB` or `fallback`.
+pub fn sanitize_hex_color(raw: &str, fallback: &str) -> String {
+    let trimmed = raw.trim();
+    let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        format!("#{}", hex.to_ascii_uppercase())
+    } else {
+        fallback.to_owned()
+    }
+}
+
+/// Sanitizes an optional Discord/website URL (rejects `javascript:`/`data:` schemes and control chars).
+pub fn sanitize_loading_url(raw: &str, max_chars: usize) -> String {
+    let clean = sanitize_loading_text(raw, max_chars);
+    if clean.is_empty() {
+        return String::new();
+    }
+    let lc = clean.to_ascii_lowercase();
+    if lc.starts_with("https://")
+        || lc.starts_with("http://")
+        || lc.starts_with("discord.gg/")
+        || lc.starts_with("www.")
+    {
+        clean
+    } else {
+        String::new()
+    }
+}
+
+fn escape_loading_json(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn truncate_str_chars(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+
+impl LoadingScreenConfig {
+    /// Returns a sanitized, bounded copy of this loading screen configuration.
+    pub fn sanitized(&self) -> Self {
+        let tips = self
+            .tips
+            .iter()
+            .map(|s| sanitize_loading_text(s, MAX_LOADING_ITEM_LEN))
+            .filter(|s| !s.is_empty())
+            .take(MAX_LOADING_TIPS)
+            .collect();
+        let rules = self
+            .rules
+            .iter()
+            .map(|s| sanitize_loading_text(s, MAX_LOADING_ITEM_LEN))
+            .filter(|s| !s.is_empty())
+            .take(MAX_LOADING_RULES)
+            .collect();
+        Self {
+            enabled: self.enabled,
+            title: sanitize_loading_text(&self.title, MAX_LOADING_TITLE_LEN),
+            subtitle: sanitize_loading_text(&self.subtitle, MAX_LOADING_SUBTITLE_LEN),
+            accent_hex: sanitize_hex_color(&self.accent_hex, DEFAULT_LOADING_ACCENT_HEX),
+            bg_hex: sanitize_hex_color(&self.bg_hex, DEFAULT_LOADING_BG_HEX),
+            discord_url: sanitize_loading_url(&self.discord_url, MAX_LOADING_URL_LEN),
+            website_url: sanitize_loading_url(&self.website_url, MAX_LOADING_URL_LEN),
+            tips,
+            rules,
+        }
+    }
+
+    /// Serializes the full sanitized configuration as JSON for `GET /v1/loading-screen`.
+    pub fn to_full_json(&self, fallback_title: &str) -> String {
+        let clean = self.sanitized();
+        let title = if clean.title.is_empty() {
+            sanitize_loading_text(fallback_title, MAX_LOADING_TITLE_LEN)
+        } else {
+            clean.title
+        };
+        let tips_json: Vec<String> = clean
+            .tips
+            .iter()
+            .map(|t| format!("\"{}\"", escape_loading_json(t)))
+            .collect();
+        let rules_json: Vec<String> = clean
+            .rules
+            .iter()
+            .map(|r| format!("\"{}\"", escape_loading_json(r)))
+            .collect();
+        format!(
+            r#"{{"enabled":{},"title":"{}","subtitle":"{}","accent_hex":"{}","bg_hex":"{}","discord_url":"{}","website_url":"{}","tips":[{}],"rules":[{}]}}"#,
+            clean.enabled,
+            escape_loading_json(&title),
+            escape_loading_json(&clean.subtitle),
+            escape_loading_json(&clean.accent_hex),
+            escape_loading_json(&clean.bg_hex),
+            escape_loading_json(&clean.discord_url),
+            escape_loading_json(&clean.website_url),
+            tips_json.join(","),
+            rules_json.join(","),
+        )
+    }
+
+    /// Encodes this configuration into replicated `GlobalState` key/value pairs where EVERY
+    /// `Some(value)` is strictly `<= americasm_proto::MAX_BAG_STR_LEN` (256 bytes) so LMP2
+    /// wire encoding never fails.
+    ///
+    /// - Always sets `americasm:loading_screen` to valid JSON (`<= 256` bytes).
+    /// - If the full JSON fits in `<= 256` bytes, stores it directly in `americasm:loading_screen`
+    ///   and clears companion keys.
+    /// - Otherwise stores core branding in `americasm:loading_screen` and replicates links/tips/rules
+    ///   in bounded companion keys (`americasm:loading_screen:links`, `:tip:0..7`, `:rule:0..7`).
+    pub fn to_state_bag_entries(&self, fallback_title: &str) -> Vec<(String, Option<String>)> {
+        let max_len = americasm_proto::MAX_BAG_STR_LEN;
+        let clean = self.sanitized();
+        let full = clean.to_full_json(fallback_title);
+        let mut out = Vec::with_capacity(2 + MAX_LOADING_TIPS + MAX_LOADING_RULES);
+        if full.len() <= max_len {
+            out.push((LOADING_SCREEN_STATE_BAG_KEY.to_owned(), Some(full)));
+            out.push((format!("{LOADING_SCREEN_STATE_BAG_KEY}:links"), None));
+            for i in 0..MAX_LOADING_TIPS {
+                out.push((format!("{LOADING_SCREEN_STATE_BAG_KEY}:tip:{i}"), None));
+            }
+            for i in 0..MAX_LOADING_RULES {
+                out.push((format!("{LOADING_SCREEN_STATE_BAG_KEY}:rule:{i}"), None));
+            }
+            return out;
+        }
+
+        let mut title = if clean.title.is_empty() {
+            sanitize_loading_text(fallback_title, MAX_LOADING_TITLE_LEN)
+        } else {
+            clean.title.clone()
+        };
+        let mut subtitle = clean.subtitle.clone();
+        let build_core = |t: &str, s: &str| {
+            format!(
+                r#"{{"enabled":{},"title":"{}","subtitle":"{}","accent_hex":"{}","bg_hex":"{}"}}"#,
+                clean.enabled,
+                escape_loading_json(t),
+                escape_loading_json(s),
+                escape_loading_json(&clean.accent_hex),
+                escape_loading_json(&clean.bg_hex),
+            )
+        };
+        let mut core = build_core(&title, &subtitle);
+        while core.len() > max_len && !subtitle.is_empty() {
+            let next_chars = subtitle.chars().count().saturating_sub(4);
+            subtitle = truncate_str_chars(&subtitle, next_chars);
+            core = build_core(&title, &subtitle);
+        }
+        while core.len() > max_len && !title.is_empty() {
+            let next_chars = title.chars().count().saturating_sub(4);
+            title = truncate_str_chars(&title, next_chars);
+            core = build_core(&title, &subtitle);
+        }
+        out.push((LOADING_SCREEN_STATE_BAG_KEY.to_owned(), Some(core)));
+
+        if clean.discord_url.is_empty() && clean.website_url.is_empty() {
+            out.push((format!("{LOADING_SCREEN_STATE_BAG_KEY}:links"), None));
+        } else {
+            let links_json = format!(
+                r#"{{"discord_url":"{}","website_url":"{}"}}"#,
+                escape_loading_json(&clean.discord_url),
+                escape_loading_json(&clean.website_url),
+            );
+            let links_val = if links_json.len() <= max_len {
+                Some(links_json)
+            } else {
+                Some(format!(
+                    r#"{{"discord_url":"{}","website_url":"{}"}}"#,
+                    escape_loading_json(&truncate_str_chars(&clean.discord_url, 64)),
+                    escape_loading_json(&truncate_str_chars(&clean.website_url, 64)),
+                ))
+            };
+            out.push((format!("{LOADING_SCREEN_STATE_BAG_KEY}:links"), links_val));
+        }
+
+        for i in 0..MAX_LOADING_TIPS {
+            let val = clean.tips.get(i).cloned().map(|mut s| {
+                while s.len() > max_len {
+                    let n = s.chars().count().saturating_sub(4);
+                    s = truncate_str_chars(&s, n);
+                }
+                s
+            });
+            out.push((format!("{LOADING_SCREEN_STATE_BAG_KEY}:tip:{i}"), val));
+        }
+        for i in 0..MAX_LOADING_RULES {
+            let val = clean.rules.get(i).cloned().map(|mut s| {
+                while s.len() > max_len {
+                    let n = s.chars().count().saturating_sub(4);
+                    s = truncate_str_chars(&s, n);
+                }
+                s
+            });
+            out.push((format!("{LOADING_SCREEN_STATE_BAG_KEY}:rule:{i}"), val));
+        }
+        out
+    }
+
+    /// Formats a TOML single-line array of strings safe for `patch_server_toml_keys`.
+    pub fn to_toml_updates(&self) -> Vec<(&'static str, &'static [&'static str], String)> {
+        let clean = self.sanitized();
+        let safe = |s: &str| {
+            s.replace(['"', '\\'], "'")
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect::<String>()
+        };
+        let fmt_list = |items: &[String]| {
+            let parts: Vec<String> = items
+                .iter()
+                .map(|s| format!("\"{}\"", safe(s)))
+                .collect();
+            format!("[{}]", parts.join(", "))
+        };
+        vec![
+            ("loading_screen", &["enabled"][..], clean.enabled.to_string()),
+            ("loading_screen", &["title"][..], format!("\"{}\"", safe(&clean.title))),
+            ("loading_screen", &["subtitle"][..], format!("\"{}\"", safe(&clean.subtitle))),
+            ("loading_screen", &["accent_hex"][..], format!("\"{}\"", safe(&clean.accent_hex))),
+            ("loading_screen", &["bg_hex"][..], format!("\"{}\"", safe(&clean.bg_hex))),
+            ("loading_screen", &["discord_url"][..], format!("\"{}\"", safe(&clean.discord_url))),
+            ("loading_screen", &["website_url"][..], format!("\"{}\"", safe(&clean.website_url))),
+            ("loading_screen", &["tips"][..], fmt_list(&clean.tips)),
+            ("loading_screen", &["rules"][..], fmt_list(&clean.rules)),
+        ]
+    }
+}
+
 /// Runtime configuration for [`crate::Server`].
 #[derive(Clone)]
 pub struct ServerConfig {
@@ -1151,6 +1489,8 @@ pub struct ServerConfig {
     pub pcap_dir: PathBuf,
     /// Output directory for SQLite hot backups triggered via `backup` command or `POST /v1/backup`.
     pub backup_dir: PathBuf,
+    /// Customizable `[loading_screen]` branding, theme colors, tips, and rules.
+    pub loading_screen: LoadingScreenConfig,
 }
 
 /// Hand-written so `{:?}` never prints `rcon_password` or `admin_api_token`
@@ -1257,6 +1597,7 @@ impl Default for ServerConfig {
             masterlist_tags: Vec::new(),
             pcap_dir: PathBuf::from("netdumps"),
             backup_dir: PathBuf::from("backups"),
+            loading_screen: LoadingScreenConfig::default(),
         }
     }
 }
@@ -1300,6 +1641,57 @@ impl ServerConfig {
                     let k = unquote(raw_key.trim()).trim().to_owned();
                     if !k.is_empty() {
                         cfg.server_info_convars.insert(k, unquoted.to_owned());
+                    }
+                    continue;
+                }
+                "loading_screen" => {
+                    match key.as_str() {
+                        "enabled" => {
+                            if let Some(b) = parse_bool(unquoted) {
+                                cfg.loading_screen.enabled = b;
+                            }
+                        }
+                        "title" => {
+                            cfg.loading_screen.title =
+                                sanitize_loading_text(unquoted, MAX_LOADING_TITLE_LEN);
+                        }
+                        "subtitle" => {
+                            cfg.loading_screen.subtitle =
+                                sanitize_loading_text(unquoted, MAX_LOADING_SUBTITLE_LEN);
+                        }
+                        "accent_hex" => {
+                            cfg.loading_screen.accent_hex =
+                                sanitize_hex_color(unquoted, DEFAULT_LOADING_ACCENT_HEX);
+                        }
+                        "bg_hex" => {
+                            cfg.loading_screen.bg_hex =
+                                sanitize_hex_color(unquoted, DEFAULT_LOADING_BG_HEX);
+                        }
+                        "discord_url" => {
+                            cfg.loading_screen.discord_url =
+                                sanitize_loading_url(unquoted, MAX_LOADING_URL_LEN);
+                        }
+                        "website_url" => {
+                            cfg.loading_screen.website_url =
+                                sanitize_loading_url(unquoted, MAX_LOADING_URL_LEN);
+                        }
+                        "tips" => {
+                            cfg.loading_screen.tips = parse_string_list(val)
+                                .into_iter()
+                                .map(|s| sanitize_loading_text(&s, MAX_LOADING_ITEM_LEN))
+                                .filter(|s| !s.is_empty())
+                                .take(MAX_LOADING_TIPS)
+                                .collect();
+                        }
+                        "rules" => {
+                            cfg.loading_screen.rules = parse_string_list(val)
+                                .into_iter()
+                                .map(|s| sanitize_loading_text(&s, MAX_LOADING_ITEM_LEN))
+                                .filter(|s| !s.is_empty())
+                                .take(MAX_LOADING_RULES)
+                                .collect();
+                        }
+                        _ => {}
                     }
                     continue;
                 }
@@ -2685,5 +3077,59 @@ allowed_client_builds = [
             !ServerConfig::default().enable_anticheat,
             "configs without the key keep the previous behaviour"
         );
+    }
+
+    #[test]
+    fn loading_screen_toml_parsing_sanitization_and_ace_isolation() {
+        let toml = r##"
+[server]
+name = "Leonida RP"
+
+[ace]
+rules = ["group.mod command.kick allow"]
+
+[loading_screen]
+enabled = true
+title = "Leonida Roleplay"
+subtitle = "Serious RP · 64 Slots"
+accent_hex = "#4ca3e8"
+bg_hex = "not-a-color"
+discord_url = "https://discord.gg/leonida"
+website_url = "javascript:alert(1)"
+tips = ["Tip 1", "Tip 2"]
+rules = ["No RDM", "No VDM"]
+"##;
+        let cfg = ServerConfig::parse_toml(toml);
+        assert_eq!(cfg.ace_rules.len(), 1, "[ace].rules must stay isolated");
+        assert!(cfg.loading_screen.enabled);
+        assert_eq!(cfg.loading_screen.title, "Leonida Roleplay");
+        assert_eq!(cfg.loading_screen.subtitle, "Serious RP · 64 Slots");
+        assert_eq!(cfg.loading_screen.accent_hex, "#4CA3E8");
+        assert_eq!(cfg.loading_screen.bg_hex, DEFAULT_LOADING_BG_HEX);
+        assert_eq!(cfg.loading_screen.discord_url, "https://discord.gg/leonida");
+        assert!(cfg.loading_screen.website_url.is_empty(), "javascript: URL must be rejected");
+        assert_eq!(cfg.loading_screen.tips, vec!["Tip 1", "Tip 2"]);
+        assert_eq!(cfg.loading_screen.rules, vec!["No RDM", "No VDM"]);
+
+        // State bag entries must always stay strictly within MAX_BAG_STR_LEN (256 B).
+        let entries = cfg.loading_screen.to_state_bag_entries(&cfg.name);
+        assert!(entries.iter().any(|(k, v)| k == LOADING_SCREEN_STATE_BAG_KEY && v.is_some()));
+        for (k, v) in &entries {
+            if let Some(s) = v {
+                assert!(
+                    s.len() <= americasm_proto::MAX_BAG_STR_LEN,
+                    "state bag key '{k}' exceeded MAX_BAG_STR_LEN: {} bytes",
+                    s.len()
+                );
+            }
+        }
+
+        // Patching [loading_screen] must NOT clobber [ace].rules.
+        let mut updated = cfg.loading_screen.clone();
+        updated.rules = vec!["Rule Alpha".to_owned()];
+        let patched = patch_server_toml_keys(toml, &updated.to_toml_updates());
+        let reparsed = ServerConfig::parse_toml(&patched);
+        assert_eq!(reparsed.ace_rules.len(), 1);
+        assert_eq!(reparsed.loading_screen.rules, vec!["Rule Alpha"]);
     }
 }

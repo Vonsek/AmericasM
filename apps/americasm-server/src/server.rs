@@ -2035,6 +2035,13 @@ impl Server {
                 );
             }
         }
+        // Seed customizable [loading_screen] branding into GlobalState["americasm:loading_screen"]
+        // (and bounded companion keys when needed, each strictly <= MAX_BAG_STR_LEN).
+        for (key, maybe_val) in config.loading_screen.to_state_bag_entries(&config.name) {
+            if let Some(val) = maybe_val {
+                state_bags.apply_authoritative(BagTarget::Global, key, BagValue::Str(val), true);
+            }
+        }
 
         let rcon = match &config.rcon_password {
             Some(pw) if !pw.is_empty() => {
@@ -3215,6 +3222,9 @@ impl Server {
             None,
             now,
         );
+        if name.eq_ignore_ascii_case("americasm-loadingscreen") {
+            self.reload_loading_screen_from_config(now);
+        }
         Ok(diff)
     }
 
@@ -3468,6 +3478,7 @@ impl Server {
                     "server.toml",
                     format!("saved_file={saved_file}"),
                 );
+                self.sync_loading_screen_state_bags(Instant::now());
                 self.log_buffer.push(
                     "INFO",
                     "setup",
@@ -3488,6 +3499,85 @@ impl Server {
                         self.config.max_players,
                         self.config.visibility,
                         self.config.onesync_population_mode,
+                    ),
+                )
+            }
+            AdminApiRequest::GetLoadingScreen => (
+                200,
+                self.config.loading_screen.to_full_json(&self.config.name),
+            ),
+            AdminApiRequest::SetLoadingScreen { patch } => {
+                if let Some(enabled) = patch.enabled {
+                    self.config.loading_screen.enabled = enabled;
+                }
+                if let Some(title) = patch.title {
+                    self.config.loading_screen.title = title;
+                }
+                if let Some(subtitle) = patch.subtitle {
+                    self.config.loading_screen.subtitle = subtitle;
+                }
+                if let Some(accent_hex) = patch.accent_hex {
+                    self.config.loading_screen.accent_hex = accent_hex;
+                }
+                if let Some(bg_hex) = patch.bg_hex {
+                    self.config.loading_screen.bg_hex = bg_hex;
+                }
+                if let Some(discord_url) = patch.discord_url {
+                    self.config.loading_screen.discord_url = discord_url;
+                }
+                if let Some(website_url) = patch.website_url {
+                    self.config.loading_screen.website_url = website_url;
+                }
+                if let Some(tips) = patch.tips {
+                    self.config.loading_screen.tips = tips;
+                }
+                if let Some(rules) = patch.rules {
+                    self.config.loading_screen.rules = rules;
+                }
+                self.config.loading_screen = self.config.loading_screen.sanitized();
+                self.sync_loading_screen_state_bags(Instant::now());
+
+                let mut saved_file = false;
+                if let Some(cfg_path) = &self.config.config_path {
+                    let is_cfg = cfg_path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("cfg"));
+                    let existing = match std::fs::read_to_string(cfg_path) {
+                        Ok(text) => Some(text),
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => Some(String::new()),
+                        Err(_) => None,
+                    };
+                    if !is_cfg && let Some(existing) = existing {
+                        let toml_updates = self.config.loading_screen.to_toml_updates();
+                        let toml_text = patch_server_toml_keys(&existing, &toml_updates);
+                        saved_file = write_config_atomically(cfg_path, &toml_text).is_ok();
+                    }
+                }
+                self.audit_log.record(
+                    "admin_http",
+                    "loading_screen",
+                    "server.toml",
+                    format!(
+                        "enabled={} saved_file={saved_file}",
+                        self.config.loading_screen.enabled
+                    ),
+                );
+                self.log_buffer.push(
+                    "INFO",
+                    "loading_screen",
+                    format!(
+                        "updated loading screen branding (enabled={}, accent={}, bg={}, saved_file={saved_file})",
+                        self.config.loading_screen.enabled,
+                        self.config.loading_screen.accent_hex,
+                        self.config.loading_screen.bg_hex
+                    ),
+                );
+                let full_json = self.config.loading_screen.to_full_json(&self.config.name);
+                (
+                    200,
+                    format!(
+                        r#"{{"ok":true,"saved_file":{saved_file},"loading_screen":{full_json}}}"#
                     ),
                 )
             }
@@ -4221,6 +4311,42 @@ impl Server {
             Instant::now(),
         );
         delta
+    }
+
+    /// Replicates the active `[loading_screen]` branding into `GlobalState["americasm:loading_screen"]`
+    /// (and bounded companion keys) and broadcasts deltas to connected clients.
+    pub fn sync_loading_screen_state_bags(&mut self, now: Instant) {
+        let entries = self
+            .config
+            .loading_screen
+            .to_state_bag_entries(&self.config.name);
+        for (key, maybe_val) in entries {
+            let bag_val = match maybe_val {
+                Some(s) => BagValue::Str(s),
+                None => {
+                    if self.state_bags.get(BagTarget::Global, &key).is_none() {
+                        continue;
+                    }
+                    BagValue::Null
+                }
+            };
+            let delta = self
+                .state_bags
+                .apply_authoritative(BagTarget::Global, key, bag_val, true);
+            self.broadcast_reliable(ReliableMsg::StateBagDelta(delta), None, now);
+        }
+    }
+
+    /// Reloads `[loading_screen]` from `self.config.config_path` (if present) and re-seeds
+    /// `GlobalState["americasm:loading_screen"]` live.
+    pub fn reload_loading_screen_from_config(&mut self, now: Instant) {
+        if let Some(cfg_path) = &self.config.config_path
+            && let Ok(text) = std::fs::read_to_string(cfg_path)
+        {
+            let parsed = ServerConfig::parse_toml(&text);
+            self.config.loading_screen = parsed.loading_screen.sanitized();
+        }
+        self.sync_loading_screen_state_bags(now);
     }
 
     /// Returns all `ServerInfo` ConVars (`sets` / `SetConvarServerInfo` / `SetGameType` / `SetMapName`).

@@ -192,6 +192,240 @@ impl LoadingStage {
     }
 }
 
+/// GlobalState bag key carrying customizable loading screen branding JSON.
+pub const LOADING_SCREEN_BAG_KEY: &str = "americasm:loading_screen";
+
+/// Parsed server-authoritative Flat Industrial loading screen theme from
+/// `GlobalState["americasm:loading_screen"]` (and optional bounded companion keys).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LoadingScreenTheme {
+    pub enabled: bool,
+    pub title: String,
+    pub subtitle: String,
+    pub accent_rgba: [u8; 4],
+    pub bg_rgba: [u8; 4],
+    pub discord_url: String,
+    pub website_url: String,
+    pub tips: Vec<String>,
+    pub rules: Vec<String>,
+}
+
+impl Default for LoadingScreenTheme {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            title: String::new(),
+            subtitle: String::new(),
+            accent_rgba: COL_ACCENT_GREEN,
+            bg_rgba: COL_BG_APP,
+            discord_url: String::new(),
+            website_url: String::new(),
+            tips: Vec::new(),
+            rules: Vec::new(),
+        }
+    }
+}
+
+/// Parses `#RRGGBB` or `RRGGBB` into an opaque RGBA8 color (`alpha = 0xFF`), or returns `fallback`.
+pub fn parse_hex_rgba(raw: &str, fallback: [u8; 4]) -> [u8; 4] {
+    let trimmed = raw.trim();
+    let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return fallback;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).unwrap_or(fallback[0]);
+    let g = u8::from_str_radix(&hex[2..4], 16).unwrap_or(fallback[1]);
+    let b = u8::from_str_radix(&hex[4..6], 16).unwrap_or(fallback[2]);
+    [r, g, b, 0xFF]
+}
+
+fn find_json_key_val<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("\"{key}\"");
+    let mut search_from = 0usize;
+    while let Some(rel) = json[search_from..].find(&needle) {
+        let abs = search_from + rel;
+        let after_key = json[abs + needle.len()..].trim_start();
+        if let Some(after_colon) = after_key.strip_prefix(':') {
+            return Some(after_colon.trim_start());
+        }
+        search_from = abs + needle.len();
+    }
+    None
+}
+
+fn parse_theme_json_bool(json: &str, key: &str) -> Option<bool> {
+    let after = find_json_key_val(json, key)?;
+    if after.starts_with("true") {
+        Some(true)
+    } else if after.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn parse_theme_json_str(json: &str, key: &str) -> Option<String> {
+    let after = find_json_key_val(json, key)?;
+    let rest = after.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut escaped = false;
+    for ch in rest.chars() {
+        if escaped {
+            match ch {
+                'n' => out.push(' '),
+                'r' => {}
+                't' => out.push(' '),
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                other => out.push(other),
+            }
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            return Some(out);
+        } else if !ch.is_control() {
+            out.push(ch);
+        }
+    }
+    None
+}
+
+fn parse_theme_json_str_array(json: &str, key: &str) -> Option<Vec<String>> {
+    let after = find_json_key_val(json, key)?;
+    let rest = after.strip_prefix('[')?;
+    let mut items = Vec::new();
+    let mut chars = rest.chars();
+    loop {
+        let mut ch = loop {
+            match chars.next() {
+                Some(c) if c.is_ascii_whitespace() || c == ',' => continue,
+                Some(c) => break c,
+                None => return None,
+            }
+        };
+        if ch == ']' {
+            return Some(items);
+        }
+        if ch != '"' {
+            return None;
+        }
+        let mut out = String::new();
+        let mut escaped = false;
+        loop {
+            ch = chars.next()?;
+            if escaped {
+                match ch {
+                    'n' | 't' => out.push(' '),
+                    'r' => {}
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    other => out.push(other),
+                }
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                break;
+            } else if !ch.is_control() {
+                out.push(ch);
+            }
+        }
+        let trimmed = out.trim().to_owned();
+        if !trimmed.is_empty() && items.len() < 8 {
+            items.push(trimmed);
+        }
+    }
+}
+
+impl LoadingScreenTheme {
+    /// Parses a `GlobalState["americasm:loading_screen"]` JSON string into a [`LoadingScreenTheme`].
+    pub fn from_json(json: &str) -> Option<Self> {
+        let trimmed = json.trim();
+        if !trimmed.starts_with('{') {
+            return None;
+        }
+        let enabled = parse_theme_json_bool(trimmed, "enabled").unwrap_or(true);
+        let title = parse_theme_json_str(trimmed, "title").unwrap_or_default();
+        let subtitle = parse_theme_json_str(trimmed, "subtitle").unwrap_or_default();
+        let accent_rgba = parse_theme_json_str(trimmed, "accent_hex")
+            .map_or(COL_ACCENT_GREEN, |s| parse_hex_rgba(&s, COL_ACCENT_GREEN));
+        let bg_rgba = parse_theme_json_str(trimmed, "bg_hex")
+            .map_or(COL_BG_APP, |s| parse_hex_rgba(&s, COL_BG_APP));
+        let discord_url = parse_theme_json_str(trimmed, "discord_url").unwrap_or_default();
+        let website_url = parse_theme_json_str(trimmed, "website_url").unwrap_or_default();
+        let tips = parse_theme_json_str_array(trimmed, "tips").unwrap_or_default();
+        let rules = parse_theme_json_str_array(trimmed, "rules").unwrap_or_default();
+        Some(Self {
+            enabled,
+            title,
+            subtitle,
+            accent_rgba,
+            bg_rgba,
+            discord_url,
+            website_url,
+            tips,
+            rules,
+        })
+    }
+
+    /// Reads `GlobalState["americasm:loading_screen"]` (plus optional bounded companion keys)
+    /// from the replicated [`americasm_proto::StateBagStore`].
+    pub fn from_state_bags(bags: &americasm_proto::StateBagStore) -> Option<Self> {
+        use americasm_proto::{BagTarget, BagValue};
+        let BagValue::Str(raw) = bags.get(BagTarget::Global, LOADING_SCREEN_BAG_KEY)? else {
+            return None;
+        };
+        let mut theme = Self::from_json(raw)?;
+        if let Some(BagValue::Str(links_json)) =
+            bags.get(BagTarget::Global, "americasm:loading_screen:links")
+        {
+            if theme.discord_url.is_empty()
+                && let Some(d) = parse_theme_json_str(links_json, "discord_url")
+            {
+                theme.discord_url = d;
+            }
+            if theme.website_url.is_empty()
+                && let Some(w) = parse_theme_json_str(links_json, "website_url")
+            {
+                theme.website_url = w;
+            }
+        }
+        if theme.tips.is_empty() {
+            for i in 0..8 {
+                let key = format!("{LOADING_SCREEN_BAG_KEY}:tip:{i}");
+                if let Some(BagValue::Str(s)) = bags.get(BagTarget::Global, &key) {
+                    let t = s.trim();
+                    if !t.is_empty() {
+                        theme.tips.push(t.to_owned());
+                    }
+                }
+            }
+        }
+        if theme.rules.is_empty() {
+            for i in 0..8 {
+                let key = format!("{LOADING_SCREEN_BAG_KEY}:rule:{i}");
+                if let Some(BagValue::Str(s)) = bags.get(BagTarget::Global, &key) {
+                    let r = s.trim();
+                    if !r.is_empty() {
+                        theme.rules.push(r.to_owned());
+                    }
+                }
+            }
+        }
+        Some(theme)
+    }
+
+    /// Returns the rotating tip for the given elapsed seconds (rotates every 4 seconds).
+    pub fn active_tip(&self, elapsed_secs: u64) -> Option<&str> {
+        if self.tips.is_empty() {
+            return None;
+        }
+        let idx = ((elapsed_secs / 4) as usize) % self.tips.len();
+        self.tips.get(idx).map(String::as_str)
+    }
+}
+
 /// Unexpected disconnect / server-restart recovery card shown over the Startup Browser.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DisconnectCard {
@@ -1265,6 +1499,7 @@ pub struct StandaloneOverlayUi {
     pub loading_started_at: Option<Instant>,
     pub loading_resource_synced: usize,
     pub loading_resource_total: usize,
+    pub loading_theme: Option<LoadingScreenTheme>,
     pub disconnect_card: Option<DisconnectCard>,
     pub chat_open: bool,
     pub chat_input: String,
@@ -1336,6 +1571,7 @@ impl StandaloneOverlayUi {
             loading_started_at: None,
             loading_resource_synced: 0,
             loading_resource_total: 0,
+            loading_theme: None,
             disconnect_card: None,
             chat_open: false,
             chat_input: String::new(),
@@ -1950,17 +2186,24 @@ impl StandaloneOverlayUi {
     }
 
     pub fn begin_loading(&mut self, endpoint: &str, name: &str) {
+        let norm = normalize_server_endpoint(endpoint);
+        let same_loading = self.screen == OverlayScreen::Loading && self.loading_endpoint == norm;
         self.screen = OverlayScreen::Loading;
-        self.loading_endpoint = normalize_server_endpoint(endpoint);
-        self.loading_server_name = if name.trim().is_empty() {
-            self.loading_endpoint.clone()
-        } else {
-            name.trim().to_owned()
-        };
-        self.loading_stage = LoadingStage::Resolving;
-        self.loading_started_at = Some(Instant::now());
-        self.loading_resource_synced = 0;
-        self.loading_resource_total = 0;
+        self.loading_endpoint = norm;
+        if !same_loading || self.loading_server_name == self.loading_endpoint {
+            self.loading_server_name = if name.trim().is_empty() {
+                self.loading_endpoint.clone()
+            } else {
+                name.trim().to_owned()
+            };
+        }
+        if !same_loading {
+            self.loading_stage = LoadingStage::Resolving;
+            self.loading_started_at = Some(Instant::now());
+            self.loading_resource_synced = 0;
+            self.loading_resource_total = 0;
+            self.loading_theme = None;
+        }
         self.disconnect_card = None;
         self.direct_connect_open = false;
         self.direct_connect_focused = false;
@@ -1982,10 +2225,15 @@ impl StandaloneOverlayUi {
         }
     }
 
+    pub fn set_loading_theme(&mut self, theme: Option<LoadingScreenTheme>) {
+        self.loading_theme = theme;
+    }
+
     pub fn enter_world(&mut self) {
         let was_in_world = self.screen == OverlayScreen::InWorld;
         self.screen = OverlayScreen::InWorld;
         self.loading_started_at = None;
+        self.loading_theme = None;
         self.disconnect_card = None;
         self.direct_connect_open = false;
         self.direct_connect_focused = false;
@@ -1998,6 +2246,7 @@ impl StandaloneOverlayUi {
     pub fn return_to_browser(&mut self, reason: Option<String>) {
         self.screen = OverlayScreen::StartupBrowser;
         self.loading_started_at = None;
+        self.loading_theme = None;
         self.disconnect_card = None;
         self.chat_open = false;
         self.scoreboard_open = false;
@@ -2885,10 +3134,35 @@ impl StandaloneOverlayUi {
                 h.u8(self.loading_stage.step_index());
                 h.usize(self.loading_resource_synced);
                 h.usize(self.loading_resource_total);
-                h.u64(
-                    self.loading_started_at
-                        .map_or(0, |t| t.elapsed().as_secs()),
-                );
+                let elapsed_secs = self
+                    .loading_started_at
+                    .map_or(0, |t| t.elapsed().as_secs());
+                h.u64(elapsed_secs);
+                h.u64(elapsed_secs / 4);
+                if let Some(theme) = &self.loading_theme {
+                    h.bool(true);
+                    h.bool(theme.enabled);
+                    h.str(&theme.title);
+                    h.str(&theme.subtitle);
+                    for b in theme.accent_rgba {
+                        h.u8(b);
+                    }
+                    for b in theme.bg_rgba {
+                        h.u8(b);
+                    }
+                    h.str(&theme.discord_url);
+                    h.str(&theme.website_url);
+                    h.usize(theme.tips.len());
+                    for tip in &theme.tips {
+                        h.str(tip);
+                    }
+                    h.usize(theme.rules.len());
+                    for rule in &theme.rules {
+                        h.str(rule);
+                    }
+                } else {
+                    h.bool(false);
+                }
                 h.opt_hit_action(self.hovered_hit_action());
                 h.opt_str(self.status_banner.as_deref());
             }
@@ -3262,7 +3536,7 @@ impl StandaloneOverlayUi {
         let right_footer = if self.browser_view == BrowserView::ServerList {
             "Double-click server or press Enter to connect  |  LMP3 AEAD"
         } else {
-            "AmericasM V3  |  LMP3 AEAD Encrypted"
+            "AmericasM v2.0.0  |  LMP3 AEAD Encrypted"
         };
         let (rf_w, rf_h) = OverlayCanvas::measure_text(right_footer, OverlayFont::Outfit, 13, 500);
         let (_, lf_h) = OverlayCanvas::measure_text(&left_footer, OverlayFont::Outfit, 13, 500);
@@ -4465,7 +4739,7 @@ impl StandaloneOverlayUi {
 
         let updates: [(&str, &str, &str, [u8; 4]); 3] = [
             (
-                "AmericasM V3 - OneSync & LMP3",
+                "AmericasM v2.0.0 - OneSync & LMP3",
                 "Encrypted LMP3 AEAD transport, spatial Voice v2 DSP, and smooth entity sync.",
                 "PLATFORM",
                 COL_ACCENT_GREEN,
@@ -4522,7 +4796,7 @@ impl StandaloneOverlayUi {
         }
 
         // Version badge at bottom-right of rail.
-        let ver_label = "v3.0.0-dev · LMP3 AEAD";
+        let ver_label = "v2.0.0 · LMP3 AEAD";
         let (vw, vh) = OverlayCanvas::measure_text(ver_label, OverlayFont::Consolas, 12, 600);
         let badge_w = vw + 20;
         let badge_x = right_x + right_w - badge_w;
@@ -5070,22 +5344,39 @@ impl StandaloneOverlayUi {
     }
 
     fn render_loading_screen(&mut self, canvas: &mut OverlayCanvas) {
-        // 100% opaque `#171A21` loading cover (`alpha = 255` on every pixel!).
-        canvas.clear(COL_BG_APP);
+        let active_theme = self.loading_theme.as_ref().filter(|t| t.enabled);
+        let bg_col = active_theme.map_or(COL_BG_APP, |t| t.bg_rgba);
+        let accent_col = active_theme.map_or(COL_ACCENT_GREEN, |t| t.accent_rgba);
+
+        // 100% opaque loading cover (`alpha = 255` on every pixel, 0 gradients!).
+        canvas.clear([bg_col[0], bg_col[1], bg_col[2], 0xFF]);
 
         let w = canvas.width as i32;
         let h = canvas.height as i32;
-        let card_w = (w / 2).clamp(480, 680);
-        let card_h = 330;
+        let has_rules = active_theme.is_some_and(|t| !t.rules.is_empty());
+        let has_tips = active_theme.is_some_and(|t| !t.tips.is_empty());
+        let has_subtitle = active_theme.is_some_and(|t| !t.subtitle.is_empty());
+        let card_w = if has_rules {
+            (w * 2 / 3).clamp(640, 880).min((w - 32).max(420))
+        } else {
+            (w / 2).clamp(480, 680).min((w - 32).max(420))
+        };
+        let card_h = if has_tips || has_subtitle {
+            396.min((h - 32).max(320))
+        } else {
+            344.min((h - 32).max(300))
+        };
         let cx = (w - card_w) / 2;
         let cy = (h - card_h) / 2;
 
         canvas.fill_rect(cx, cy, card_w, card_h, COL_BG_SURFACE);
         canvas.stroke_rect(cx, cy, card_w, card_h, 1, COL_BORDER);
+        // Flat Industrial 4px top accent bar (0 gradients!).
+        canvas.fill_rect(cx, cy, card_w, 4, accent_col);
 
         canvas.draw_text_styled(
             cx + 24,
-            cy + 22,
+            cy + 20,
             "Connecting to Server",
             OverlayFont::Outfit,
             14,
@@ -5101,7 +5392,7 @@ impl StandaloneOverlayUi {
         let (ew, _) = OverlayCanvas::measure_text(&elapsed_str, OverlayFont::Consolas, 13, 600);
         canvas.draw_text_styled(
             cx + card_w - ew - 24,
-            cy + 23,
+            cy + 21,
             &elapsed_str,
             OverlayFont::Consolas,
             13,
@@ -5109,23 +5400,41 @@ impl StandaloneOverlayUi {
             COL_TEXT_MUTED,
         );
 
+        let display_title = active_theme
+            .filter(|t| !t.title.is_empty())
+            .map_or(self.loading_server_name.as_str(), |t| t.title.as_str());
         canvas.draw_text_clipped(
             cx + 24,
-            cy + 46,
+            cy + 44,
             (card_w - 48).max(0),
-            &self.loading_server_name,
+            display_title,
             OverlayFont::Outfit,
             24,
             700,
             COL_TEXT_PRIMARY,
         );
 
+        let mut content_y = cy + 80;
+        if let Some(sub) = active_theme.filter(|t| !t.subtitle.is_empty()).map(|t| t.subtitle.as_str()) {
+            canvas.draw_text_clipped(
+                cx + 24,
+                cy + 74,
+                (card_w - 48).max(0),
+                sub,
+                OverlayFont::Outfit,
+                14,
+                500,
+                COL_TEXT_MUTED,
+            );
+            content_y = cy + 98;
+        }
+
         let stage_label = self
             .loading_stage
             .label_with_progress(self.loading_resource_synced, self.loading_resource_total);
         canvas.draw_text_clipped(
             cx + 24,
-            cy + 86,
+            content_y,
             (card_w - 48).max(0),
             &stage_label,
             OverlayFont::Outfit,
@@ -5134,9 +5443,9 @@ impl StandaloneOverlayUi {
             COL_ACCENT_BLUE,
         );
 
-        // Flat `#5B8E1C` progress bar (0 gradients!).
+        // Flat solid accent progress bar (0 gradients!).
         let bar_x = cx + 24;
-        let bar_y = cy + 118;
+        let bar_y = content_y + 28;
         let bar_w = card_w - 48;
         let bar_h = 16;
         canvas.fill_rect(bar_x, bar_y, bar_w, bar_h, COL_BG_ROW_ALT);
@@ -5145,9 +5454,15 @@ impl StandaloneOverlayUi {
             self.loading_resource_total,
         );
         let fill_w = (bar_w * i32::from(pct)) / 100;
-        canvas.fill_rect(bar_x, bar_y, fill_w, bar_h, COL_ACCENT_GREEN);
+        canvas.fill_rect(bar_x, bar_y, fill_w, bar_h, accent_col);
 
-        // Step-by-step Flat Industrial stage list.
+        // Left column: Step-by-step Flat Industrial stage list.
+        let left_w = if has_rules {
+            (card_w - 64) / 2
+        } else {
+            card_w - 48
+        };
+        let steps_top_y = bar_y + 28;
         let steps = [
             LoadingStage::Resolving,
             LoadingStage::Connecting,
@@ -5157,7 +5472,7 @@ impl StandaloneOverlayUi {
         ];
         let cur_idx = self.loading_stage.step_index();
         for (i, st) in steps.iter().enumerate() {
-            let sy = cy + 148 + (i as i32) * 23;
+            let sy = steps_top_y + (i as i32) * 22;
             let idx = st.step_index();
             let (tag, col) = if idx < cur_idx {
                 ("[OK]", COL_STATUS_ONLINE)
@@ -5179,13 +5494,96 @@ impl StandaloneOverlayUi {
             canvas.draw_text_clipped(
                 cx + 24,
                 sy,
-                (card_w - 48).max(0),
+                left_w.max(0),
                 &text,
                 OverlayFont::Consolas,
                 13,
                 if idx == cur_idx { 700 } else { 400 },
                 col,
             );
+        }
+
+        // Right column (optional): Server Rules panel.
+        if let Some(theme) = active_theme.filter(|t| !t.rules.is_empty()) {
+            let rx = cx + 24 + left_w + 16;
+            let rw = (card_w - 48 - left_w - 16).max(120);
+            let rh = 114;
+            canvas.fill_rect(rx, steps_top_y - 4, rw, rh, COL_BG_ROW_ALT);
+            canvas.stroke_rect(rx, steps_top_y - 4, rw, rh, 1, COL_BORDER);
+            canvas.draw_text_styled(
+                rx + 10,
+                steps_top_y + 2,
+                "SERVER RULES",
+                OverlayFont::Outfit,
+                12,
+                700,
+                accent_col,
+            );
+            for (idx, rule) in theme.rules.iter().take(4).enumerate() {
+                let already_numbered = rule
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_digit())
+                    && rule.contains(". ");
+                let line = if already_numbered {
+                    rule.clone()
+                } else {
+                    format!("{}. {rule}", idx + 1)
+                };
+                canvas.draw_text_clipped(
+                    rx + 10,
+                    steps_top_y + 22 + (idx as i32) * 20,
+                    (rw - 20).max(0),
+                    &line,
+                    OverlayFont::Outfit,
+                    13,
+                    400,
+                    COL_TEXT_PRIMARY,
+                );
+            }
+        }
+
+        // Rotating Tip bar (rotates every 4 seconds).
+        if let Some(tip) = active_theme.and_then(|t| t.active_tip(elapsed_secs)) {
+            let tip_y = cy + card_h - 92;
+            canvas.fill_rect(cx + 24, tip_y, card_w - 48, 28, COL_BG_ROW_ALT);
+            canvas.fill_rect(cx + 24, tip_y, 3, 28, accent_col);
+            let tip_line = format!("TIP: {tip}");
+            canvas.draw_text_clipped(
+                cx + 34,
+                tip_y + 6,
+                (card_w - 68).max(0),
+                &tip_line,
+                OverlayFont::Outfit,
+                13,
+                500,
+                COL_TEXT_PRIMARY,
+            );
+        }
+
+        // Discord / Website footer badge strip on the bottom-left.
+        if let Some(theme) = active_theme {
+            let mut badges = Vec::new();
+            if !theme.discord_url.is_empty() {
+                badges.push(format!("DISCORD: {}", theme.discord_url));
+            }
+            if !theme.website_url.is_empty() {
+                badges.push(format!("WEB: {}", theme.website_url));
+            }
+            if !badges.is_empty() {
+                let badge_text = badges.join("   |   ");
+                let badge_max_w = (card_w - 184).max(0);
+                canvas.draw_text_clipped(
+                    cx + 24,
+                    cy + card_h - 42,
+                    badge_max_w,
+                    &badge_text,
+                    OverlayFont::Consolas,
+                    12,
+                    600,
+                    COL_TAG_TEXT,
+                );
+            }
         }
 
         // Clickable Cancel button.
@@ -7857,5 +8255,34 @@ mod browser_perf_tests {
             "repeated enter_world while already InWorld must never close active chat"
         );
         assert_eq!(ui.chat_input, "/veh cheetah");
+    }
+
+    #[test]
+    fn loading_screen_theme_parsing_tip_rotation_and_dirty_fingerprint() {
+        let json = r##"{"enabled":true,"title":"Vice Metro RP","subtitle":"64-Slot Serious RP","accent_hex":"#4CA3E8","bg_hex":"#12161E","discord_url":"https://discord.gg/vicemetro","website_url":"https://vicemetro.example","tips":["Press F8 for console","Press T to chat"],"rules":["No RDM","Respect staff"]}"##;
+        let theme = LoadingScreenTheme::from_json(json).expect("valid loading theme json");
+        assert!(theme.enabled);
+        assert_eq!(theme.title, "Vice Metro RP");
+        assert_eq!(theme.subtitle, "64-Slot Serious RP");
+        assert_eq!(theme.accent_rgba, [0x4C, 0xA3, 0xE8, 0xFF]);
+        assert_eq!(theme.bg_rgba, [0x12, 0x16, 0x1E, 0xFF]);
+        assert_eq!(theme.active_tip(0), Some("Press F8 for console"));
+        assert_eq!(theme.active_tip(3), Some("Press F8 for console"));
+        assert_eq!(theme.active_tip(4), Some("Press T to chat"));
+        assert_eq!(theme.active_tip(8), Some("Press F8 for console"));
+
+        let mut ui = StandaloneOverlayUi::new("https://masterlist.example/servers");
+        let mut canvas = OverlayCanvas::new(1280, 720);
+        let hud = InWorldHudSnapshot::default();
+        ui.begin_loading("127.0.0.1:30120", "Fallback Server");
+        assert!(ui.render_if_dirty(&mut canvas, &hud, false));
+        assert!(!ui.render_if_dirty(&mut canvas, &hud, false));
+
+        // Applying custom theme immediately invalidates dirty fingerprint and paints custom bg.
+        ui.set_loading_theme(Some(theme));
+        assert!(ui.render_if_dirty(&mut canvas, &hud, false));
+        assert!(!ui.render_if_dirty(&mut canvas, &hud, false));
+        // Top-left corner pixel uses custom opaque bg `#12161E` (`alpha = 255`).
+        assert_eq!(&canvas.pixels[0..4], &[0x12, 0x16, 0x1E, 0xFF]);
     }
 }

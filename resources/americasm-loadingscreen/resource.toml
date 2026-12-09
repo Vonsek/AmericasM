@@ -1,0 +1,26 @@
+[resource]
+api_version = 2
+name = "americasm-loadingscreen"
+version = "1.0.0"
+author = "AmericasM Core"
+description = "Customizable Flat Industrial NUI Loading Screen driven by server.toml [loading_screen] & GlobalState"
+dependencies = []
+
+[capabilities]
+nui = true
+
+[scripts]
+server = ["server/main.lua"]
+client = ["client/main.lua"]
+
+[nui]
+page = "ui/loading.html"
+loadscreen = "ui/loading.html"
+loadscreen_manual_shutdown = false
+layer = "loading"
+cursor_allowed = false
+files = [
+    "ui/loading.html",
+    "ui/style.css",
+    "ui/app.js",
+]

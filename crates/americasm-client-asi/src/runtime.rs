@@ -44,8 +44,8 @@ use crate::keybinds::KeybindRegistry;
 use crate::netdump::{ClientNetdumpRecorder, NetdumpDirection};
 use crate::overlay_ui::{
     COL_ACCENT_BLUE, CameraProjectionSnapshot, CreatorAppearanceDraft, DEFAULT_RP_PED_MODEL,
-    InWorldHudSnapshot, LoadingStage, NametagRender, OverlayCommand, RadarBlipRender,
-    ResmonEntryRender, WorldMarkerRender, WorldTextRender,
+    InWorldHudSnapshot, LoadingScreenTheme, LoadingStage, NametagRender, OverlayCommand,
+    RadarBlipRender, ResmonEntryRender, WorldMarkerRender, WorldTextRender,
 };
 use crate::pause_ui::{PauseUiHooks, pause_ui_hooks_enabled};
 use crate::stability_hooks::StabilityHooks;
@@ -757,6 +757,7 @@ pub struct AsiRuntime {
     last_connected_endpoint: String,
     last_connected_server_name: String,
     entered_world_notified: bool,
+    last_loading_theme: Option<LoadingScreenTheme>,
     world_ready: bool,
     world_ready_since: Option<Instant>,
     character_locked: bool,
@@ -841,6 +842,7 @@ impl AsiRuntime {
             last_connected_endpoint: String::new(),
             last_connected_server_name: String::new(),
             entered_world_notified: false,
+            last_loading_theme: None,
             world_ready: false,
             world_ready_since: None,
             character_locked: false,
@@ -1470,6 +1472,7 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
         let detail = format!("endpoint={server} nick={nick}");
         append_diag_log(&diag_log, "connect_started", &detail);
         crate::diag_log::log("connect_started", &detail);
+        crate::overlay_d3d12::notify_begin_loading(&server, &server);
         let res = connect_transport_unlocked(&key_path, &server, &nick, model);
         if let Ok(mut rt) = runtime_lock().lock() {
             match res {
@@ -1477,6 +1480,7 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
                     rt.transport.disconnect("reconnecting");
                     rt.transport = connected;
                     rt.last_error = None;
+                    crate::overlay_d3d12::notify_loading_stage(LoadingStage::Connecting);
                 }
                 Err(err) => {
                     append_diag_log(&diag_log, "connect_error", &err);
@@ -1520,6 +1524,7 @@ pub fn connect(server_addr: &str, nickname: &str, ped_model: u64) -> bool {
         "connect_started",
         &format!("endpoint={normalized} nick={nickname}"),
     );
+    crate::overlay_d3d12::notify_begin_loading(&normalized, &normalized);
 
     // Always ensure the 50 Hz fallback poll thread is running when connecting explicitly.
     let _ = spawn_transport_poll_thread();
@@ -2503,12 +2508,20 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
     }
     // Kick off non-blocking BLAKE3 client Lua resource sync as soon as LMP2 manifests arrive.
     if rt.transport.status() == ConnectionStatus::Connected {
+        let theme = LoadingScreenTheme::from_state_bags(rt.transport.state_bags());
+        if theme != rt.last_loading_theme {
+            rt.last_loading_theme = theme.clone();
+            crate::overlay_d3d12::notify_loading_theme(theme);
+        }
         let manifests = rt.transport.authenticated_manifests().clone();
         rt.resources.sync_from_authenticated_manifests(&manifests);
         let (synced, total) = rt.resources.sync_progress();
         if total > 0 && !rt.entered_world_notified {
             crate::overlay_d3d12::notify_loading_resource_progress(synced, total);
         }
+    } else if rt.last_loading_theme.is_some() {
+        rt.last_loading_theme = None;
+        crate::overlay_d3d12::notify_loading_theme(None);
     }
     for tp in rt.transport.drain_force_teleports() {
         if is_valid_world_pos(tp.pos) {
@@ -2609,17 +2622,20 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
         }
     }
 
-    // Never trap upstream-fork players indefinitely on opaque `3/4 Synchronizing World State`:
-    // on upstream forks without built-in boot auto-skip, the game underneath may be waiting on
-    // its Account Picker / Press A / Title screen for keyboard or pad input! Once connected,
-    // release the opaque loading cover after 800 ms (or immediately once `world_ready`) so the
-    // player sees and controls the game while live world sync finishes in the background.
+    // Keep the customizable loading screen visible while Save-Free Boot compiles pipelines and
+    // streams Leonida (`world_ready == true`, with a 30 s safety cap). On upstream forks without
+    // Save-Free Boot (`boot_machine.is_none()`), release after 800 ms so manual title prompts work.
+    let loading_release_cap = if rt.boot_machine.is_some() {
+        Duration::from_secs(30)
+    } else {
+        Duration::from_millis(800)
+    };
     if rt.transport.status() == ConnectionStatus::Connected
         && !rt.entered_world_notified
         && (rt.world_ready
             || rt
                 .connected_at
-                .is_some_and(|t| t.elapsed() >= Duration::from_millis(800)))
+                .is_some_and(|t| t.elapsed() >= loading_release_cap))
     {
         rt.entered_world_notified = true;
         if crate::overlay_d3d12::is_overlay_active() {

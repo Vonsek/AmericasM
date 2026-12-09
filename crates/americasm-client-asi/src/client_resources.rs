@@ -1495,6 +1495,8 @@ fn run_sync_job(
                     },
                     nui: NuiManifest {
                         page: decl.nui.page,
+                        loadscreen: decl.nui.loadscreen,
+                        loadscreen_manual_shutdown: decl.nui.loadscreen_manual_shutdown,
                         layer: decl.nui.layer,
                         cursor_allowed: decl.nui.cursor_allowed,
                         files: nui_files,
@@ -1527,6 +1529,8 @@ fn run_sync_job(
                     },
                     nui: NuiManifest {
                         page: None,
+                        loadscreen: None,
+                        loadscreen_manual_shutdown: false,
                         layer: NuiLayer::Modal,
                         cursor_allowed: false,
                         files: nui_files,

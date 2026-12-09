@@ -25,8 +25,8 @@ use crate::overlay_input::{
     read_clipboard_text, sync_cursor_visibility, uninstall_wndproc_hook,
 };
 use crate::overlay_ui::{
-    CameraProjectionSnapshot, InWorldHudSnapshot, LoadingStage, OverlayCanvas, OverlayCommand,
-    StandaloneOverlayUi,
+    CameraProjectionSnapshot, InWorldHudSnapshot, LoadingScreenTheme, LoadingStage, OverlayCanvas,
+    OverlayCommand, StandaloneOverlayUi,
 };
 
 /// Embedded HLSL shader compositing the RGBA8 Design #2 overlay texture over the D3D12 backbuffer.
@@ -422,6 +422,15 @@ pub fn update_hud_snapshot(mut snapshot: InWorldHudSnapshot) {
     }
 }
 
+/// Transitions the standalone overlay into Loading state for `endpoint` / `server_name`
+/// (used by Quick-Play Hub / `AMERICASM_SERVER` auto-connect and programmatic connects).
+pub fn notify_begin_loading(endpoint: &str, server_name: &str) {
+    if let Ok(mut st) = overlay_state_lock().lock() {
+        st.ui.begin_loading(endpoint, server_name);
+        sync_overlay_ui_flags(&st.ui);
+    }
+}
+
 /// Transitions the standalone overlay into Loading state with a specific stage.
 pub fn notify_loading_stage(stage: LoadingStage) {
     if let Ok(mut st) = overlay_state_lock().lock() {
@@ -434,6 +443,15 @@ pub fn notify_loading_stage(stage: LoadingStage) {
 pub fn notify_loading_resource_progress(synced: usize, total: usize) {
     if let Ok(mut st) = overlay_state_lock().try_lock() {
         st.ui.set_loading_resource_progress(synced, total);
+    }
+}
+
+/// Applies a parsed server-authoritative [`LoadingScreenTheme`] from `GlobalState["americasm:loading_screen"]`.
+pub fn notify_loading_theme(theme: Option<LoadingScreenTheme>) {
+    if let Ok(mut st) = overlay_state_lock().lock()
+        && st.ui.loading_theme != theme
+    {
+        st.ui.set_loading_theme(theme);
     }
 }
 

@@ -817,6 +817,12 @@ impl WebPanelServer {
             }
             ("GET", "/api/switches") => self.proxy_admin_api("GET", "/v1/switches", None),
             ("POST", "/api/switches") => self.handle_switches_update(body),
+            ("GET", "/api/loading-screen") => {
+                self.proxy_admin_api("GET", "/v1/loading-screen", None)
+            }
+            ("POST", "/api/loading-screen") => {
+                self.proxy_admin_api("POST", "/v1/loading-screen", Some(body))
+            }
             ("GET", "/api/whitelist") => self.proxy_admin_api("GET", "/v1/whitelist", None),
             ("POST", "/api/whitelist") => self.handle_whitelist_update(body),
             ("GET", "/api/world") => build_json_response(200, &self.world.to_json()),
