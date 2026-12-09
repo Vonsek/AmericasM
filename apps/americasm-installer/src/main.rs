@@ -24,7 +24,8 @@ use std::path::{Path, PathBuf};
 
 use americasm_installer::{
     InstallRequest, check_github_latest_release, check_update_from_url, cleanup_stale_old_files,
-    inspect_install, install_verified, perform_signed_github_update, read_installed_version,
+    ensure_setup_exe_in_target, inspect_install, install_verified, parse_americasm_deep_link,
+    perform_signed_github_update, read_installed_version, register_americasm_url_protocol_hkcu,
     resolve_release_pubkey, uninstall,
 };
 use anyhow::{Context, Result};
@@ -40,6 +41,10 @@ struct Cli {
     /// Launch AmericasM silently via the compact Flat Industrial splash (zero console window).
     #[arg(long, default_value_t = false)]
     launch: bool,
+
+    /// Handle an `americasm://connect/<host>[:<port>]` deep link and launch isolated MP with AMERICASM_SERVER.
+    #[arg(long)]
+    connect_uri: Option<String>,
 
     /// Check GitHub Releases (https://api.github.com/repos/Vonsek/AmericasM/releases/latest) for updates.
     #[arg(long, default_value_t = false)]
@@ -149,7 +154,10 @@ fn is_explicit_cli_invocation(args: &[String]) -> bool {
     if args.is_empty() {
         return false;
     }
-    if args.iter().any(|a| a == "--launch") {
+    if args
+        .iter()
+        .any(|a| a == "--launch" || a == "--connect-uri" || a.starts_with("--connect-uri="))
+    {
         return false;
     }
     args.iter().any(|a| {
@@ -183,6 +191,26 @@ fn main() -> Result<()> {
     }
 
     let cli = Cli::parse();
+
+    if let Some(uri) = cli.connect_uri.as_deref()
+        && cli.command.is_none()
+    {
+        let connect_target = parse_americasm_deep_link(uri)
+            .map_err(|e| anyhow::anyhow!("invalid americasm:// deep link: {e}"))?;
+        #[cfg(windows)]
+        {
+            return gui::run_silent_launcher_splash_with_server(
+                cli.target,
+                cli.pubkey,
+                Some(connect_target),
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = connect_target;
+            anyhow::bail!("americasm:// deep link launcher (--connect-uri) requires Windows");
+        }
+    }
 
     if cli.launch && cli.command.is_none() {
         #[cfg(windows)]
@@ -241,13 +269,16 @@ fn main() -> Result<()> {
         }) => {
             let _ = cleanup_stale_old_files(&target);
             let receipt = install_verified(&InstallRequest {
-                target_dir: target,
+                target_dir: target.clone(),
                 asi_path: asi,
                 sig_path: sig,
                 expected_pubkey_hex: pubkey,
                 expected_version: version,
             })
             .context("verified installation failed")?;
+            if let Ok(setup_exe) = ensure_setup_exe_in_target(&target) {
+                let _ = register_americasm_url_protocol_hkcu(&setup_exe);
+            }
             println!("AmericasM {} installed and verified!", receipt.version);
             println!("  Module:  {}", receipt.installed_asi_path.display());
             println!("  Sidecar: {}", receipt.installed_sig_path.display());

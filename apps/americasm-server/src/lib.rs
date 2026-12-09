@@ -4,6 +4,7 @@
 
 pub mod admin;
 pub mod admin_http;
+pub mod anticheat;
 pub mod asset_http;
 pub mod bans;
 pub mod character_store;
@@ -29,6 +30,11 @@ pub use admin_http::{
     SwitchesPatch, VALID_WORLD_WEATHERS, WhitelistPatch, WorldPolicyPatch, admin_http_request,
     verify_token_hash_ct,
 };
+pub use anticheat::{
+    AntiCheatAction, AntiCheatEngine, AntiCheatFinding, AntiCheatPolicy, AntiCheatRule,
+    DEFAULT_QUEUE_GRACE_DURATION, DEFAULT_RAGDOLL_GRACE, DEFAULT_TELEPORT_GRACE, MovementMode,
+    PhysicsEnvelope, QueueGraceTable, SaltedBanMatcher, SaltedBanRecord,
+};
 pub use asset_http::{
     AssetHttpServer, DEFAULT_ASSET_HTTP_BIND, download_and_verify_asset, fetch_manifest, http_get,
 };
@@ -45,21 +51,27 @@ pub use config::{
 pub use db::{
     CURRENT_SCHEMA_VERSION, DB_QUEUE_CAPACITY, DEFAULT_DB_FILENAME, LEGACY_DB_FILENAME,
     LUA_DB_TIMEOUT, LoadedDbSnapshot, PersistedWorldProp, PersistedWorldVehicle, ServerDb,
-    ServerDbHandle, resolve_default_db_path,
+    ServerDbHandle, backup_sqlite_database, backup_sqlite_database_named,
+    format_utc_backup_timestamp, resolve_default_db_path,
 };
 pub use economy::{
     DEFAULT_MAX_INVENTORY_WEIGHT, DEFAULT_STARTING_BANK, DEFAULT_STARTING_CASH, ECONOMY_BAG_KEY,
     EconomyError, EconomyStore, InventoryItem, MAX_BALANCE, MAX_ITEM_STACK, PlayerAccount,
 };
 pub use entity_authority::{
-    DRIVER_SEAT_IDX, EntityAuthority, MAX_AUTHORITATIVE_VEHICLES, MAX_SERVER_PEDS,
+    DRIVER_SEAT_IDX, EntityAuthority, EntityOwnershipLease, EpochOwnershipTransfer,
+    INFINITY_MIGRATION_DISTANCE_M, MAX_AUTHORITATIVE_VEHICLES, MAX_SERVER_PEDS,
     MAX_SERVER_PEDS_PER_ZONE, MAX_VEHICLE_SEAT_IDX, MAX_VEHICLES_PER_PLAYER, MAX_WORLD_PROPS,
     MAX_WORLD_PROPS_PER_ZONE, MIGRATION_HYSTERESIS_M, OWNERSHIP_MIGRATION_DISTANCE_M,
     SERVER_PED_META_BAG_KEY, ServerPed, VehicleAuthError, WORLD_PROP_META_BAG_KEY, WorldProp,
 };
 pub use interest::{
-    CREATOR_ROUTING_BUCKET_BASE, DEFAULT_ROUTING_BUCKET, GridCell, INTEREST_CELL_SIZE_M,
-    InterestGrid, InterestTier, MID_RADIUS_M, NEAR_RADIUS_M,
+    CREATOR_ROUTING_BUCKET_BASE, DEFAULT_MAX_SCOPED_PEDS, DEFAULT_MAX_SCOPED_PROPS,
+    DEFAULT_MAX_SCOPED_VEHICLES, DEFAULT_ROUTING_BUCKET, EVENT_ENTITY_ENTERED_SCOPE,
+    EVENT_ENTITY_LEFT_SCOPE, GridCell, INFINITY_CELL_SIZE_M, INTEREST_CELL_SIZE_M, InterestGrid,
+    InterestTier, LOD_FAR_RADIUS_M, LOD_MID_RADIUS_M, LOD_NEAR_RADIUS_M, LodTier, MID_RADIUS_M,
+    NEAR_RADIUS_M, POPULATION_ZONE_SIZE_M, ScopeCaps, ScopeDelta, ScopeEntry, ScopedEntity,
+    ScopedEntityKind, SpatialHashGrid, ZonePopulationOwner,
 };
 pub use lag_comp::{
     BASE_SHOT_DAMAGE, DEFAULT_INTERP_DELAY_MS, DEFAULT_MAX_HEALTH, DEFAULT_MIN_FIRE_INTERVAL_MS,

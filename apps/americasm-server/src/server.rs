@@ -1416,6 +1416,9 @@ pub struct Server {
     tick_samples_us: [u64; 64],
     tick_sample_idx: usize,
     tick_sample_count: usize,
+    tick_hist_buckets: [u64; 7],
+    tick_hist_count: u64,
+    tick_hist_sum_secs: f64,
     voice_router: VoiceRouter,
     webhook: WebhookDispatcher,
     resource_mgr: ResourceManager,
@@ -1459,6 +1462,7 @@ pub struct Server {
 
     rx_packets: u64,
     tx_packets: u64,
+    rx_dropped_packets: u64,
     tx_buf: Vec<u8>,
     wire_tx_buf: Vec<u8>,
     plain_rx_buf: Vec<u8>,
@@ -1858,6 +1862,9 @@ impl Server {
             tick_samples_us: [0u64; 64],
             tick_sample_idx: 0,
             tick_sample_count: 0,
+            tick_hist_buckets: [0u64; 7],
+            tick_hist_count: 0,
+            tick_hist_sum_secs: 0.0,
             voice_router: VoiceRouter::default(),
             webhook,
             resource_mgr,
@@ -1896,6 +1903,7 @@ impl Server {
             ephemeral_vehicles: BTreeSet::new(),
             rx_packets: 0,
             tx_packets: 0,
+            rx_dropped_packets: 0,
             tx_buf: Vec::with_capacity(MAX_PACKET_SIZE),
             wire_tx_buf: Vec::with_capacity(MAX_WIRE_PACKET_SIZE),
             plain_rx_buf: Vec::with_capacity(MAX_PACKET_SIZE),
@@ -2783,6 +2791,7 @@ impl Server {
                     ),
                 )
             }
+            AdminApiRequest::Metrics => (200, self.prometheus_metrics_text()),
             AdminApiRequest::Resmon => (200, self.resmon_json()),
             AdminApiRequest::Logs { since, limit } => {
                 (200, self.log_buffer.to_json_since(since, limit))
@@ -6559,6 +6568,14 @@ impl Server {
                     );
                 }
             }
+            Err(VehicleAuthError::StaleEpoch { provided, current }) => {
+                tracing::debug!(
+                    client = client_id.raw(),
+                    provided,
+                    current,
+                    "dropped stale-epoch vehicle update"
+                );
+            }
         }
     }
 
@@ -8802,7 +8819,7 @@ impl Server {
         &self.log_buffer
     }
 
-    /// Records a single tick duration sample in microseconds for `GET /v1/resmon`.
+    /// Records a single tick duration sample in microseconds for `GET /v1/resmon` and `/metrics`.
     fn record_tick_sample_us(&mut self, us: u64) {
         if self.tick_sample_count == 0 {
             self.tick_ema_us = us as f64;
@@ -8812,6 +8829,141 @@ impl Server {
         self.tick_samples_us[self.tick_sample_idx] = us;
         self.tick_sample_idx = (self.tick_sample_idx + 1) % self.tick_samples_us.len();
         self.tick_sample_count = (self.tick_sample_count + 1).min(self.tick_samples_us.len());
+
+        // Update cumulative Prometheus histogram buckets (seconds):
+        // [0.001, 0.005, 0.01, 0.02, 0.035, 0.05, 0.1]
+        const BUCKET_UPPER_US: [u64; 7] = [1_000, 5_000, 10_000, 20_000, 35_000, 50_000, 100_000];
+        for (idx, &upper) in BUCKET_UPPER_US.iter().enumerate() {
+            if us <= upper {
+                self.tick_hist_buckets[idx] = self.tick_hist_buckets[idx].saturating_add(1);
+            }
+        }
+        self.tick_hist_count = self.tick_hist_count.saturating_add(1);
+        self.tick_hist_sum_secs += (us as f64) / 1_000_000.0;
+    }
+
+    /// Exports Prometheus text exposition format (`0.0.4`) for `GET /metrics` matching
+    /// `deploy/grafana/americasm-dashboard.json`.
+    pub fn prometheus_metrics_text(&self) -> String {
+        use std::fmt::Write as _;
+
+        let s = self.stats();
+        let mut out = String::with_capacity(2048);
+
+        // 1. americasm_tick_duration_seconds (histogram)
+        let _ = writeln!(
+            out,
+            "# HELP americasm_tick_duration_seconds Server simulation tick duration in seconds."
+        );
+        let _ = writeln!(out, "# TYPE americasm_tick_duration_seconds histogram");
+        const BUCKET_LABELS: [&str; 7] = ["0.001", "0.005", "0.01", "0.02", "0.035", "0.05", "0.1"];
+        for (label, &count) in BUCKET_LABELS.iter().zip(self.tick_hist_buckets.iter()) {
+            let _ = writeln!(
+                out,
+                "americasm_tick_duration_seconds_bucket{{le=\"{label}\"}} {count}"
+            );
+        }
+        let _ = writeln!(
+            out,
+            "americasm_tick_duration_seconds_bucket{{le=\"+Inf\"}} {}",
+            self.tick_hist_count
+        );
+        let _ = writeln!(
+            out,
+            "americasm_tick_duration_seconds_sum {:.6}",
+            self.tick_hist_sum_secs
+        );
+        let _ = writeln!(
+            out,
+            "americasm_tick_duration_seconds_count {}",
+            self.tick_hist_count
+        );
+
+        // 2. americasm_players_online (gauge)
+        let _ = writeln!(
+            out,
+            "# HELP americasm_players_online Number of connected human players."
+        );
+        let _ = writeln!(out, "# TYPE americasm_players_online gauge");
+        let _ = writeln!(out, "americasm_players_online {}", s.real_players);
+
+        // 3. americasm_entities_active (gauge by kind)
+        let _ = writeln!(
+            out,
+            "# HELP americasm_entities_active Active networked entities by kind."
+        );
+        let _ = writeln!(out, "# TYPE americasm_entities_active gauge");
+        let _ = writeln!(
+            out,
+            "americasm_entities_active{{kind=\"players\"}} {}",
+            s.real_players + s.bots
+        );
+        let _ = writeln!(
+            out,
+            "americasm_entities_active{{kind=\"vehicles\"}} {}",
+            self.entity_authority.len()
+        );
+        let _ = writeln!(
+            out,
+            "americasm_entities_active{{kind=\"peds\"}} {}",
+            self.entity_authority.server_ped_count()
+        );
+        let _ = writeln!(
+            out,
+            "americasm_entities_active{{kind=\"props\"}} {}",
+            self.entity_authority.world_prop_count()
+        );
+
+        // 4. americasm_packet_loss_ratio (gauge 0.0..=1.0)
+        let total_pkts = s.rx_packets.saturating_add(self.rx_dropped_packets);
+        let bad_ratio = if total_pkts == 0 {
+            0.0
+        } else {
+            ((self.rx_dropped_packets as f64) / (total_pkts as f64)).clamp(0.0, 1.0)
+        };
+        let _ = writeln!(
+            out,
+            "# HELP americasm_packet_loss_ratio Observed UDP packet drop/loss ratio (0.0-1.0)."
+        );
+        let _ = writeln!(out, "# TYPE americasm_packet_loss_ratio gauge");
+        let _ = writeln!(out, "americasm_packet_loss_ratio {bad_ratio:.6}");
+
+        // 5. americasm_lua_resource_cpu_us (gauge by resource)
+        let _ = writeln!(
+            out,
+            "# HELP americasm_lua_resource_cpu_us Per-resource Lua 5.4 CPU time in microseconds per tick."
+        );
+        let _ = writeln!(out, "# TYPE americasm_lua_resource_cpu_us gauge");
+        for res_name in self.resource_mgr.catalog().running().keys() {
+            let m = self.resource_mgr.metrics(res_name).unwrap_or_default();
+            let avg_us = if m.tick_ema_us > 0.0 {
+                m.tick_ema_us
+            } else {
+                m.last_tick_us as f64
+            };
+            let escaped = res_name
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('\n', "\\n");
+            let _ = writeln!(
+                out,
+                "americasm_lua_resource_cpu_us{{resource=\"{escaped}\"}} {avg_us:.2}"
+            );
+        }
+
+        out
+    }
+
+    /// Safely flushes the SQLite WAL worker (if enabled) and writes a consistent standalone backup
+    /// into `<backups_root>/americasm-YYYYMMDD-HHMMSS.db` with path traversal protection.
+    pub fn backup_database(&self, backups_root: &std::path::Path) -> Result<std::path::PathBuf, String> {
+        let Some(db_path) = self.config.db_path.as_deref() else {
+            return Err("server is running without a configured SQLite db_path".to_owned());
+        };
+        if let Some(db) = &self.db {
+            db.flush()?;
+        }
+        crate::db::backup_sqlite_database(db_path, backups_root)
     }
 
     fn tick_p99_us(&self) -> u64 {
@@ -8924,6 +9076,17 @@ impl Server {
                 .or_insert(c.player_id);
             client_zones.push((c.player_id, c.latest_state.pos, c.routing_bucket, key));
         }
+        let mut infinity_zones = crate::interest::ZonePopulationOwner::new();
+        if pop_mode == OneSyncPopulationMode::Infinity {
+            let players_rtt: Vec<(PlayerId, [f32; 3], u32, u32)> = self
+                .clients
+                .values()
+                .filter(|c| c.has_state)
+                .map(|c| (c.player_id, c.latest_state.pos, c.routing_bucket, c.rtt_ms))
+                .collect();
+            infinity_zones.elect(&players_rtt);
+        }
+
         for (pid, pos, bucket, key) in client_zones {
             let is_lowest = zone_lowest.get(&key) == Some(&pid);
             let want_owner = match pop_mode {
@@ -8944,6 +9107,18 @@ impl Server {
                     );
                     let nearby_peds = self.entity_authority.count_server_peds_in_zone(pos, bucket);
                     is_lowest
+                        && (nearby_vehs < MAX_AMBIENT_VEHICLES_PER_ZONE
+                            || nearby_peds < MAX_SERVER_PEDS_PER_ZONE)
+                }
+                OneSyncPopulationMode::Infinity => {
+                    let is_rtt_owner = infinity_zones.is_zone_owner(pid, pos, bucket);
+                    let nearby_vehs = self.entity_authority.count_nearby_in_bucket(
+                        pos,
+                        bucket,
+                        ONESYNC_ZONE_RADIUS_M,
+                    );
+                    let nearby_peds = self.entity_authority.count_server_peds_in_zone(pos, bucket);
+                    is_rtt_owner
                         && (nearby_vehs < MAX_AMBIENT_VEHICLES_PER_ZONE
                             || nearby_peds < MAX_SERVER_PEDS_PER_ZONE)
                 }
@@ -10010,6 +10185,83 @@ mod tests {
                 st.pos
             );
         }
+
+        server.shutdown();
+    }
+
+    #[test]
+    fn v3_7_prometheus_metrics_endpoint_and_onesync_infinity_config() {
+        assert_eq!(
+            "infinity".parse::<OneSyncPopulationMode>(),
+            Ok(OneSyncPopulationMode::Infinity)
+        );
+        assert_eq!(OneSyncPopulationMode::Infinity.to_string(), "infinity");
+        assert_eq!(
+            "none".parse::<OneSyncPopulationMode>(),
+            Ok(OneSyncPopulationMode::Off)
+        );
+        assert_eq!(
+            "vehicles".parse::<OneSyncPopulationMode>(),
+            Ok(OneSyncPopulationMode::Vehicles)
+        );
+        assert_eq!(
+            "full".parse::<OneSyncPopulationMode>(),
+            Ok(OneSyncPopulationMode::Full)
+        );
+
+        let token = "v3-metrics-test-bearer-token-0123456789abcdef";
+        let cfg = ServerConfig {
+            bind: "127.0.0.1:0".to_owned(),
+            asset_http_bind: None,
+            web_panel_bind: None,
+            admin_api_bind: "127.0.0.1:0".to_owned(),
+            admin_api_token: Some(token.to_owned()),
+            rcon_password: None,
+            onesync_population_mode: OneSyncPopulationMode::Infinity,
+            ..ServerConfig::default()
+        };
+        let mut server = Server::bind(cfg).expect("bind server with admin api");
+        let admin_addr = server.admin_http_addr().expect("admin api bound");
+
+        // Record a sample tick so histogram count > 0.
+        server.record_tick_sample_us(1_500);
+
+        let handle = std::thread::spawn(move || {
+            let unauth = crate::admin_http::admin_http_request(
+                admin_addr,
+                "GET",
+                "/metrics",
+                None,
+                None,
+            )
+            .expect("unauth GET /metrics");
+            let auth = crate::admin_http::admin_http_request(
+                admin_addr,
+                "GET",
+                "/metrics",
+                Some(token),
+                None,
+            )
+            .expect("auth GET /metrics");
+            (unauth, auth)
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !handle.is_finished() && Instant::now() < deadline {
+            server.step(Instant::now());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        let ((unauth_status, _), (auth_status, body)) = handle.join().expect("join http client");
+        assert_eq!(unauth_status, 401, "unauthenticated /metrics must be rejected");
+        assert_eq!(auth_status, 200, "authenticated /metrics must return 200");
+        assert!(body.contains("americasm_tick_duration_seconds_bucket{le=\"0.005\"}"));
+        assert!(body.contains("americasm_tick_duration_seconds_sum "));
+        assert!(body.contains("americasm_tick_duration_seconds_count "));
+        assert!(body.contains("americasm_players_online 0"));
+        assert!(body.contains("americasm_entities_active{kind=\"vehicles\"} 0"));
+        assert!(body.contains("americasm_packet_loss_ratio "));
+        assert!(body.contains("# TYPE americasm_lua_resource_cpu_us gauge"));
 
         server.shutdown();
     }

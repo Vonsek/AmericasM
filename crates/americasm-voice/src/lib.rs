@@ -11,6 +11,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod codec;
+pub mod dsp;
 pub mod engine;
 pub mod jitter;
 pub mod opus;
@@ -23,6 +24,12 @@ use thiserror::Error;
 pub use codec::{
     CODEC_IMA_ADPCM, CODEC_OPUS, CODEC_PCM16, ImaAdpcmCodec, Pcm16Codec, VOICE_FRAME_MS,
     VOICE_FRAME_SAMPLES, VOICE_SAMPLE_RATE_HZ, VadGate, VoiceCodec, compute_rms_db,
+};
+pub use dsp::{
+    AcousticOcclusionFilter, CameraListenerPose, DSP_DEFAULT_SAMPLE_RATE_HZ, EnergyZcrVad,
+    MAX_PLAYER_VOLUME_GAIN, NoiseGate, OCCLUSION_CLOSED_HZ, OCCLUSION_OPEN_AIR_HZ,
+    PlayerVoiceOverride, RADIO_HPF_HZ, RADIO_LPF_HZ, RadioChannelInput, RadioDspConfig,
+    RadioDspProcessor, SpatialHrtfParams, SpatialVoiceMixer, compute_rms_f32, compute_zcr_f32,
 };
 pub use engine::{
     DEFAULT_CAPTURE_RING_SAMPLES, DEFAULT_PLAYBACK_RING_SAMPLES, LiveAudioConfig, LiveAudioEngine,

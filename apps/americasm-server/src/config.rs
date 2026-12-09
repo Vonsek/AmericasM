@@ -134,6 +134,9 @@ pub enum OneSyncPopulationMode {
     Vehicles,
     /// Opt-in V2.4 full OneSync: sync both ambient street vehicles and ambient NPC pedestrians.
     Full,
+    /// V3.1 OneSync Infinity: 80m hierarchical spatial grid, 4-tier LOD, hard entity caps,
+    /// and 160m lowest-RTT population-zone owner election.
+    Infinity,
 }
 
 impl fmt::Display for OneSyncPopulationMode {
@@ -142,6 +145,7 @@ impl fmt::Display for OneSyncPopulationMode {
             Self::Off => f.write_str("off"),
             Self::Vehicles => f.write_str("vehicles"),
             Self::Full => f.write_str("full"),
+            Self::Infinity => f.write_str("infinity"),
         }
     }
 }
@@ -154,7 +158,8 @@ impl FromStr for OneSyncPopulationMode {
             "off" | "none" | "disabled" => Ok(Self::Off),
             "vehicles" | "vehicle" => Ok(Self::Vehicles),
             "full" | "all" | "npcs" => Ok(Self::Full),
-            _ => Err("expected 'off', 'vehicles', or 'full'"),
+            "infinity" | "onesync_infinity" | "onesync-infinity" => Ok(Self::Infinity),
+            _ => Err("expected 'off', 'vehicles', 'full', or 'infinity'"),
         }
     }
 }

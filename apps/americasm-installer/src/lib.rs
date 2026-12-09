@@ -8,10 +8,17 @@
 
 #![deny(unsafe_code)]
 
+pub mod deeplink;
 pub mod locator;
 pub mod updater;
 pub mod winhttp;
 pub mod wizard;
+
+pub use deeplink::{
+    AMERICASM_SERVER_ENV, ConnectTarget, DEFAULT_AMERICASM_PORT, HKCU_PROTOCOL_KEY,
+    ProtocolRegistrationSpec, build_hkcu_protocol_spec, parse_americasm_deep_link,
+    register_americasm_url_protocol_hkcu,
+};
 
 pub use locator::{
     LAUNCHER_CMD_FILENAME, OFFICIAL_RELEASE_PUBKEY_HEX, SAVED_PATH_DIR, SAVED_PATH_FILENAME,
@@ -36,9 +43,10 @@ pub use winhttp::{
 pub use wizard::{
     FolderValidation, GameLaunchSpec, InstallOptions, LAUNCHER_CONFIG_REL, LauncherConfig,
     PLAY_SHORTCUT_FILENAME, START_MENU_SUBDIR, ShortcutSpec, WizardAction, WizardMode,
-    WizardOutcome, WizardPage, WizardState, build_game_launch_spec, build_shortcut_specs,
-    ensure_setup_exe_in_target, format_launch_shortcut_args, prepare_isolated_launch_dirs,
-    read_launcher_config, validate_install_folder, write_launcher_config,
+    WizardOutcome, WizardPage, WizardState, build_game_launch_spec,
+    build_game_launch_spec_with_server, build_shortcut_specs, ensure_setup_exe_in_target,
+    format_launch_shortcut_args, prepare_isolated_launch_dirs, read_launcher_config,
+    validate_install_folder, write_launcher_config,
 };
 
 use std::cmp::Ordering;

@@ -185,6 +185,7 @@ impl SetupWizardPatch {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AdminApiRequest {
     Status,
+    Metrics,
     Players,
     Resources,
     Resmon,
@@ -628,6 +629,7 @@ impl AdminHttpServer {
         }
 
         let req = match (method, path) {
+            ("GET", "/metrics") => AdminApiRequest::Metrics,
             ("GET", "/v1/status") => AdminApiRequest::Status,
             ("GET", "/v1/players") => AdminApiRequest::Players,
             ("GET", "/v1/resources") => AdminApiRequest::Resources,
@@ -792,8 +794,13 @@ impl AdminHttpServer {
             _ => return build_json_response(404, r#"{"error":"not found"}"#),
         };
 
-        let (status, json_body) = handler(req);
-        build_json_response(status, &json_body)
+        let is_metrics = matches!(req, AdminApiRequest::Metrics);
+        let (status, body) = handler(req);
+        if is_metrics {
+            build_static_response(status, "text/plain; version=0.0.4; charset=utf-8", &body)
+        } else {
+            build_json_response(status, &body)
+        }
     }
 }
 

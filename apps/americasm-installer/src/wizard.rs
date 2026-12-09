@@ -732,6 +732,22 @@ pub fn build_game_launch_spec(target_dir: &Path) -> Result<GameLaunchSpec, Insta
     })
 }
 
+/// Builds a [`GameLaunchSpec`] and optionally attaches a validated `americasm://connect/`
+/// server address via the `AMERICASM_SERVER` environment variable (never touching SP `data\`).
+pub fn build_game_launch_spec_with_server(
+    target_dir: &Path,
+    connect_target: Option<&crate::ConnectTarget>,
+) -> Result<GameLaunchSpec, InstallerError> {
+    let mut spec = build_game_launch_spec(target_dir)?;
+    if let Some(target) = connect_target {
+        spec.env.insert(
+            crate::AMERICASM_SERVER_ENV.to_owned(),
+            target.to_server_addr(),
+        );
+    }
+    Ok(spec)
+}
+
 /// Ensures isolated `data-mp/`, `cache/`, and `logs/` directories exist before launch, and
 /// performs a one-time read-only copy of display/controller `settings.ini` from SP `data\` if
 /// `data-mp\7952987A\settings.ini` does not exist yet (never writes to SP `data\`).

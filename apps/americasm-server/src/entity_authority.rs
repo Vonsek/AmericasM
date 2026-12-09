@@ -18,6 +18,12 @@ pub const OWNERSHIP_MIGRATION_DISTANCE_M: f32 = 200.0;
 const OWNERSHIP_MIGRATION_DISTANCE_SQ: f32 =
     OWNERSHIP_MIGRATION_DISTANCE_M * OWNERSHIP_MIGRATION_DISTANCE_M;
 
+/// V3.1 OneSync Infinity seamless handoff distance threshold (220.0 m).
+pub const INFINITY_MIGRATION_DISTANCE_M: f32 = 220.0;
+
+const INFINITY_MIGRATION_DISTANCE_SQ: f32 =
+    INFINITY_MIGRATION_DISTANCE_M * INFINITY_MIGRATION_DISTANCE_M;
+
 /// Distance hysteresis (meters) required before migrating away from a distant owner.
 pub const MIGRATION_HYSTERESIS_M: f32 = 15.0;
 
@@ -159,6 +165,24 @@ pub enum VehicleAuthError {
     CapacityReached,
     OwnerQuotaReached,
     ImpossibleTeleport { prev_pos: [f32; 3] },
+    StaleEpoch { provided: u32, current: u32 },
+}
+
+/// Monotonic ownership lease for any replicated entity (vehicle, `ServerPed`, or dynamic `WorldProp`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct EntityOwnershipLease {
+    pub owner: PlayerId,
+    pub owner_epoch: u32,
+}
+
+/// Epoch-stamped ownership handoff record emitted on disconnect, vehicle exit, or >220 m migration.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EpochOwnershipTransfer {
+    pub net_id: NetEntityId,
+    pub old_owner: PlayerId,
+    pub new_owner: PlayerId,
+    pub owner_epoch: u32,
+    pub reason: String,
 }
 
 /// Server-authoritative registry of networked vehicles, their owners, and exclusive seat locks.
@@ -176,6 +200,8 @@ pub struct EntityAuthority {
     peds: BTreeMap<NetEntityId, ServerPed>,
     /// Per-entity routing bucket (absent entries default to `DEFAULT_ROUTING_BUCKET = 0`).
     buckets: HashMap<NetEntityId, u32>,
+    /// Monotonic `owner_epoch` lease table covering vehicles, `ServerPed`s, and dynamic `WorldProp`s.
+    leases: HashMap<NetEntityId, EntityOwnershipLease>,
     /// Exclusive authoritative seat occupancy map: `(vehicle_net_id, seat_idx) -> occupant`.
     /// Guarantees two players can NEVER occupy the same seat simultaneously.
     seat_occupants: HashMap<(NetEntityId, i8), PlayerId>,
@@ -207,10 +233,72 @@ impl EntityAuthority {
         self.props.clear();
         self.peds.clear();
         self.buckets.clear();
+        self.leases.clear();
         self.seat_occupants.clear();
         self.player_seat.clear();
         self.last_active_tick.clear();
         self.current_tick = 0;
+    }
+
+    /// Initializes a monotonic ownership lease (`owner_epoch = 1`) for a newly registered entity.
+    fn init_lease(&mut self, net_id: NetEntityId, owner: PlayerId) -> u32 {
+        let lease = EntityOwnershipLease {
+            owner,
+            owner_epoch: 1,
+        };
+        self.leases.insert(net_id, lease);
+        lease.owner_epoch
+    }
+
+    /// Bumps `owner_epoch` monotonically and updates the lease owner for `net_id`.
+    fn bump_lease(&mut self, net_id: NetEntityId, new_owner: PlayerId) -> u32 {
+        let next_epoch = self
+            .leases
+            .get(&net_id)
+            .map_or(1, |l| l.owner_epoch.saturating_add(1).max(1));
+        self.leases.insert(
+            net_id,
+            EntityOwnershipLease {
+                owner: new_owner,
+                owner_epoch: next_epoch,
+            },
+        );
+        next_epoch
+    }
+
+    /// Returns the current monotonic `owner_epoch` for any tracked vehicle, `ServerPed`, or `WorldProp`.
+    #[inline]
+    pub fn owner_epoch(&self, net_id: NetEntityId) -> Option<u32> {
+        self.leases.get(&net_id).map(|l| l.owner_epoch)
+    }
+
+    /// Returns the current [`EntityOwnershipLease`] for `net_id`, if tracked.
+    #[inline]
+    pub fn ownership_lease(&self, net_id: NetEntityId) -> Option<EntityOwnershipLease> {
+        self.leases.get(&net_id).copied()
+    }
+
+    /// Validates that `sender` holds the current lease for `net_id` and that `epoch >= current_epoch`.
+    /// Rejects stale in-flight packets from previous owners with [`VehicleAuthError::StaleEpoch`].
+    pub fn validate_owner_epoch(
+        &self,
+        net_id: NetEntityId,
+        sender: PlayerId,
+        epoch: u32,
+    ) -> Result<u32, VehicleAuthError> {
+        let Some(lease) = self.leases.get(&net_id).copied() else {
+            return Err(VehicleAuthError::NotOwner(PlayerId::NONE));
+        };
+        if epoch < lease.owner_epoch {
+            return Err(VehicleAuthError::StaleEpoch {
+                provided: epoch,
+                current: lease.owner_epoch,
+            });
+        }
+        if lease.owner != sender {
+            return Err(VehicleAuthError::NotOwner(lease.owner));
+        }
+        Ok(lease.owner_epoch)
     }
 
     /// Returns the number of active server-authoritative `WorldProp`s.
@@ -278,6 +366,7 @@ impl EntityAuthority {
             self.buckets.insert(net_id, routing_bucket);
         }
         self.props.insert(net_id, prop);
+        self.init_lease(net_id, PlayerId::NONE);
         self.props.get(&net_id)
     }
 
@@ -343,6 +432,7 @@ impl EntityAuthority {
             self.buckets.insert(net_id, routing_bucket);
         }
         self.props.insert(net_id, prop.clone());
+        self.init_lease(net_id, PlayerId::NONE);
         Some(prop)
     }
 
@@ -350,6 +440,7 @@ impl EntityAuthority {
     pub fn delete_world_prop(&mut self, net_id: NetEntityId) -> Option<WorldProp> {
         let removed = self.props.remove(&net_id)?;
         self.buckets.remove(&net_id);
+        self.leases.remove(&net_id);
         Some(removed)
     }
 
@@ -440,6 +531,7 @@ impl EntityAuthority {
             self.buckets.insert(net_id, routing_bucket);
         }
         self.peds.insert(net_id, ped.clone());
+        self.init_lease(net_id, PlayerId::NONE);
         Some(ped)
     }
 
@@ -447,6 +539,7 @@ impl EntityAuthority {
     pub fn delete_server_ped(&mut self, net_id: NetEntityId) -> Option<ServerPed> {
         let removed = self.peds.remove(&net_id)?;
         self.buckets.remove(&net_id);
+        self.leases.remove(&net_id);
         Some(removed)
     }
 
@@ -490,6 +583,7 @@ impl EntityAuthority {
         let insert_at = self.find_idx(net_id).unwrap_or_else(|i| i);
         self.vehicles.insert(insert_at, state);
         self.last_active_tick.insert(net_id, self.current_tick);
+        self.init_lease(net_id, PlayerId::NONE);
         if bucket != DEFAULT_ROUTING_BUCKET {
             self.buckets.insert(net_id, bucket);
         }
@@ -537,6 +631,7 @@ impl EntityAuthority {
         let insert_at = self.find_idx(net_id).unwrap_or_else(|i| i);
         self.vehicles.insert(insert_at, state);
         self.last_active_tick.insert(net_id, self.current_tick);
+        self.init_lease(net_id, PlayerId::NONE);
         if bucket != DEFAULT_ROUTING_BUCKET {
             self.buckets.insert(net_id, bucket);
         }
@@ -550,6 +645,7 @@ impl EntityAuthority {
         };
         self.vehicles.remove(idx);
         self.buckets.remove(&net_id);
+        self.leases.remove(&net_id);
         self.last_active_tick.remove(&net_id);
         let seated: Vec<(i8, PlayerId)> = self
             .seat_occupants
@@ -612,6 +708,7 @@ impl EntityAuthority {
         let insert_at = self.find_idx(net_id).unwrap_or_else(|i| i);
         self.vehicles.insert(insert_at, state);
         self.last_active_tick.insert(net_id, self.current_tick);
+        self.init_lease(net_id, PlayerId::NONE);
         if bucket != DEFAULT_ROUTING_BUCKET {
             self.buckets.insert(net_id, bucket);
         }
@@ -632,6 +729,7 @@ impl EntityAuthority {
             if !occupied && now_tick.saturating_sub(last_tick) >= idle_ttl_ticks {
                 self.vehicles.remove(idx);
                 self.buckets.remove(&net_id);
+                self.leases.remove(&net_id);
                 self.last_active_tick.remove(&net_id);
                 evicted.push(net_id);
             } else {
@@ -800,6 +898,7 @@ impl EntityAuthority {
             let old_owner = self.vehicles[idx].owner;
             if old_owner != player_id {
                 self.vehicles[idx].owner = player_id;
+                self.bump_lease(net_id, player_id);
                 return Ok(Some(OwnershipTransfer {
                     net_id,
                     old_owner,
@@ -976,6 +1075,9 @@ impl EntityAuthority {
             state.owner = sender;
             state.seat_occupants = self.vehicles[idx].seat_occupants.clone();
             self.vehicles[idx] = state;
+            if existing_owner != sender {
+                self.bump_lease(net_id, sender);
+            }
             self.last_active_tick.insert(net_id, self.current_tick);
             return Ok((net_id, false));
         }
@@ -1005,6 +1107,7 @@ impl EntityAuthority {
             let insert_at = self.find_idx(net_id).unwrap_or_else(|i| i);
             self.vehicles.insert(insert_at, state);
             self.last_active_tick.insert(net_id, self.current_tick);
+            self.init_lease(net_id, sender);
             if sender_bucket != DEFAULT_ROUTING_BUCKET {
                 self.buckets.insert(net_id, sender_bucket);
             }
@@ -1047,6 +1150,9 @@ impl EntityAuthority {
                 // Preserve server-authoritative seat reservations rather than trusting client vec.
                 state.seat_occupants = self.vehicles[idx].seat_occupants.clone();
                 self.vehicles[idx] = state;
+                if existing_owner != sender {
+                    self.bump_lease(net_id, sender);
+                }
                 self.last_active_tick.insert(net_id, self.current_tick);
                 Ok((net_id, false))
             }
@@ -1066,6 +1172,7 @@ impl EntityAuthority {
                 let insert_at = self.find_idx(server_id).unwrap_or_else(|i| i);
                 self.vehicles.insert(insert_at, state);
                 self.last_active_tick.insert(server_id, self.current_tick);
+                self.init_lease(server_id, sender);
                 self.sync_vehicle_seat_list(server_id);
                 if sender_bucket != DEFAULT_ROUTING_BUCKET {
                     self.buckets.insert(server_id, sender_bucket);
@@ -1111,6 +1218,17 @@ impl EntityAuthority {
             let new_owner = nearest_player_in_bucket(veh.pos, veh_bucket, disconnected, candidates)
                 .map_or(PlayerId::NONE, |(id, _)| id);
             veh.owner = new_owner;
+            let next_epoch = self
+                .leases
+                .get(&veh.net_id)
+                .map_or(1, |l| l.owner_epoch.saturating_add(1).max(1));
+            self.leases.insert(
+                veh.net_id,
+                EntityOwnershipLease {
+                    owner: new_owner,
+                    owner_epoch: next_epoch,
+                },
+            );
             transfers.push(OwnershipTransfer {
                 net_id: veh.net_id,
                 old_owner: disconnected,
@@ -1142,6 +1260,17 @@ impl EntityAuthority {
                     && best_dist_sq <= OWNERSHIP_MIGRATION_DISTANCE_SQ
                 {
                     veh.owner = best_id;
+                    let next_epoch = self
+                        .leases
+                        .get(&veh.net_id)
+                        .map_or(1, |l| l.owner_epoch.saturating_add(1).max(1));
+                    self.leases.insert(
+                        veh.net_id,
+                        EntityOwnershipLease {
+                            owner: best_id,
+                            owner_epoch: next_epoch,
+                        },
+                    );
                     out.push(OwnershipTransfer {
                         net_id: veh.net_id,
                         old_owner,
@@ -1170,6 +1299,17 @@ impl EntityAuthority {
                 && best_dist_sq.sqrt() + MIGRATION_HYSTERESIS_M < owner_dist
             {
                 veh.owner = best_id;
+                let next_epoch = self
+                    .leases
+                    .get(&veh.net_id)
+                    .map_or(1, |l| l.owner_epoch.saturating_add(1).max(1));
+                self.leases.insert(
+                    veh.net_id,
+                    EntityOwnershipLease {
+                        owner: best_id,
+                        owner_epoch: next_epoch,
+                    },
+                );
                 out.push(OwnershipTransfer {
                     net_id: veh.net_id,
                     old_owner,
@@ -1182,6 +1322,17 @@ impl EntityAuthority {
                 });
             } else if owner_in_bucket.is_none() {
                 veh.owner = PlayerId::NONE;
+                let next_epoch = self
+                    .leases
+                    .get(&veh.net_id)
+                    .map_or(1, |l| l.owner_epoch.saturating_add(1).max(1));
+                self.leases.insert(
+                    veh.net_id,
+                    EntityOwnershipLease {
+                        owner: PlayerId::NONE,
+                        owner_epoch: next_epoch,
+                    },
+                );
                 out.push(OwnershipTransfer {
                     net_id: veh.net_id,
                     old_owner,
@@ -1216,6 +1367,332 @@ impl EntityAuthority {
         self.check_distance_migrations_into(players, &mut transfers);
         transfers
     }
+
+    // ========================================================================
+    // V3.1 Seamless Ownership Migration with Monotonic `owner_epoch: u32`
+    // ========================================================================
+
+    /// Applies a vehicle state update after verifying monotonic `owner_epoch` (`epoch >= current_epoch`).
+    /// Stale in-flight packets from previous owners are cleanly rejected with [`VehicleAuthError::StaleEpoch`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_vehicle_update_with_epoch(
+        &mut self,
+        sender: PlayerId,
+        sender_bucket: u32,
+        sender_pos: Option<[f32; 3]>,
+        epoch: u32,
+        state: VehicleState,
+        dt_s: f32,
+        next_vehicle_id: &mut u32,
+    ) -> Result<(NetEntityId, u32), VehicleAuthError> {
+        if state.net_id.is_valid()
+            && let Some(lease) = self.leases.get(&state.net_id).copied()
+            && epoch < lease.owner_epoch
+        {
+            return Err(VehicleAuthError::StaleEpoch {
+                provided: epoch,
+                current: lease.owner_epoch,
+            });
+        }
+        let (net_id, _) = self.register_or_update_checked(
+            sender,
+            sender_bucket,
+            sender_pos,
+            state,
+            dt_s,
+            next_vehicle_id,
+        )?;
+        let current_epoch = self.owner_epoch(net_id).unwrap_or(1);
+        Ok((net_id, current_epoch))
+    }
+
+    /// Applies an owner- and epoch-verified position/heading update to a tracked `ServerPed`.
+    pub fn apply_ped_state_with_epoch(
+        &mut self,
+        net_id: NetEntityId,
+        sender: PlayerId,
+        epoch: u32,
+        pos: [f32; 3],
+        heading: f32,
+    ) -> Result<u32, VehicleAuthError> {
+        let current = self.validate_owner_epoch(net_id, sender, epoch)?;
+        let Some(ped) = self.peds.get_mut(&net_id) else {
+            return Err(VehicleAuthError::NotOwner(PlayerId::NONE));
+        };
+        if pos.iter().all(|c| c.is_finite()) && heading.is_finite() {
+            ped.pos = pos;
+            ped.heading = heading;
+        }
+        Ok(current)
+    }
+
+    /// Applies an owner- and epoch-verified transform update to a dynamic (`!frozen`) `WorldProp`.
+    pub fn apply_prop_state_with_epoch(
+        &mut self,
+        net_id: NetEntityId,
+        sender: PlayerId,
+        epoch: u32,
+        pos: [f32; 3],
+        rot_quat: [f32; 4],
+    ) -> Result<u32, VehicleAuthError> {
+        let current = self.validate_owner_epoch(net_id, sender, epoch)?;
+        let Some(prop) = self.props.get_mut(&net_id) else {
+            return Err(VehicleAuthError::NotOwner(PlayerId::NONE));
+        };
+        if prop.frozen {
+            return Err(VehicleAuthError::NotOwner(PlayerId::NONE));
+        }
+        if pos.iter().all(|c| c.is_finite()) && rot_quat.iter().all(|c| c.is_finite()) {
+            prop.pos = pos;
+            prop.rot_quat = rot_quat;
+            let heading = 2.0 * rot_quat[2].atan2(rot_quat[3]);
+            if heading.is_finite() {
+                prop.heading = heading;
+            }
+        }
+        Ok(current)
+    }
+
+    /// Seamless ownership handoff when `exiting_player` exits `net_id`.
+    /// Preserves the vehicle's exact position/velocity (zero position reset), bumps `owner_epoch`,
+    /// and transfers ownership to the nearest eligible same-bucket observer (preferring a seated passenger).
+    pub fn handoff_on_vehicle_exit(
+        &mut self,
+        exiting_player: PlayerId,
+        net_id: NetEntityId,
+        candidates: &[(PlayerId, [f32; 3], u32)],
+    ) -> Option<EpochOwnershipTransfer> {
+        let _ = self.release_player_seat(exiting_player);
+        let idx = self.find_idx(net_id).ok()?;
+        let old_owner = self.vehicles[idx].owner;
+        if old_owner != exiting_player {
+            return None;
+        }
+        let veh_pos = self.vehicles[idx].pos;
+        let veh_bucket = self.bucket_of(net_id);
+
+        // Prefer a remaining seated passenger first, otherwise nearest observer within 220 m.
+        let passenger_candidate = self.vehicles[idx]
+            .seat_occupants
+            .iter()
+            .find_map(|&(_, pid)| (pid != exiting_player && pid.is_valid()).then_some(pid));
+
+        let new_owner = if let Some(p) = passenger_candidate {
+            p
+        } else if let Some((best_id, best_dist_sq)) =
+            nearest_player_in_bucket(veh_pos, veh_bucket, exiting_player, candidates)
+            && best_dist_sq <= INFINITY_MIGRATION_DISTANCE_SQ
+        {
+            best_id
+        } else {
+            return None;
+        };
+
+        self.vehicles[idx].owner = new_owner;
+        let owner_epoch = self.bump_lease(net_id, new_owner);
+        Some(EpochOwnershipTransfer {
+            net_id,
+            old_owner,
+            new_owner,
+            owner_epoch,
+            reason: "vehicle_exit_handoff".to_owned(),
+        })
+    }
+
+    /// Migrates all vehicles, `ServerPed`s, and dynamic `WorldProp`s owned by `disconnected`
+    /// to the nearest eligible same-bucket observer with monotonic `owner_epoch` increments
+    /// and zero position reset.
+    pub fn migrate_all_on_disconnect_with_epoch(
+        &mut self,
+        disconnected: PlayerId,
+        candidates: &[(PlayerId, [f32; 3], u32)],
+    ) -> Vec<EpochOwnershipTransfer> {
+        let mut out = Vec::new();
+        let veh_transfers = self.migrate_on_disconnect_in_bucket(disconnected, candidates);
+        for t in veh_transfers {
+            let owner_epoch = self.owner_epoch(t.net_id).unwrap_or(1);
+            out.push(EpochOwnershipTransfer {
+                net_id: t.net_id,
+                old_owner: t.old_owner,
+                new_owner: t.new_owner,
+                owner_epoch,
+                reason: t.reason,
+            });
+        }
+
+        let ped_ids: Vec<(NetEntityId, [f32; 3], u32)> = self
+            .peds
+            .values()
+            .filter(|p| self.leases.get(&p.net_id).is_some_and(|l| l.owner == disconnected))
+            .map(|p| (p.net_id, p.pos, p.routing_bucket))
+            .collect();
+        for (net_id, pos, bucket) in ped_ids {
+            let new_owner = nearest_player_in_bucket(pos, bucket, disconnected, candidates)
+                .map_or(PlayerId::NONE, |(id, _)| id);
+            let owner_epoch = self.bump_lease(net_id, new_owner);
+            out.push(EpochOwnershipTransfer {
+                net_id,
+                old_owner: disconnected,
+                new_owner,
+                owner_epoch,
+                reason: "owner_disconnected".to_owned(),
+            });
+        }
+
+        let prop_ids: Vec<(NetEntityId, [f32; 3], u32)> = self
+            .props
+            .values()
+            .filter(|p| {
+                !p.frozen && self.leases.get(&p.net_id).is_some_and(|l| l.owner == disconnected)
+            })
+            .map(|p| (p.net_id, p.pos, p.routing_bucket))
+            .collect();
+        for (net_id, pos, bucket) in prop_ids {
+            let new_owner = nearest_player_in_bucket(pos, bucket, disconnected, candidates)
+                .map_or(PlayerId::NONE, |(id, _)| id);
+            let owner_epoch = self.bump_lease(net_id, new_owner);
+            out.push(EpochOwnershipTransfer {
+                net_id,
+                old_owner: disconnected,
+                new_owner,
+                owner_epoch,
+                reason: "owner_disconnected".to_owned(),
+            });
+        }
+
+        out
+    }
+
+    /// Evaluates vehicles, `ServerPed`s, and dynamic (`!frozen`) `WorldProp`s for OneSync Infinity
+    /// ownership migration whenever an entity is unowned or its owner is farther than `220.0 m`
+    /// (`INFINITY_MIGRATION_DISTANCE_M`), bumping `owner_epoch` monotonically with zero position reset.
+    pub fn check_infinity_migrations_with_epoch(
+        &mut self,
+        players: &[(PlayerId, [f32; 3], u32)],
+    ) -> Vec<EpochOwnershipTransfer> {
+        let mut out = Vec::new();
+
+        // 1. Vehicles
+        for i in 0..self.vehicles.len() {
+            let net_id = self.vehicles[i].net_id;
+            let pos = self.vehicles[i].pos;
+            let old_owner = self.vehicles[i].owner;
+            let bucket = self.bucket_of(net_id);
+            if let Some((new_owner, reason)) =
+                pick_infinity_owner(pos, bucket, old_owner, players)
+            {
+                self.vehicles[i].owner = new_owner;
+                let owner_epoch = self.bump_lease(net_id, new_owner);
+                out.push(EpochOwnershipTransfer {
+                    net_id,
+                    old_owner,
+                    new_owner,
+                    owner_epoch,
+                    reason: reason.to_owned(),
+                });
+            }
+        }
+
+        // 2. ServerPeds
+        let ped_snapshots: Vec<(NetEntityId, [f32; 3], u32, PlayerId)> = self
+            .peds
+            .values()
+            .map(|p| {
+                let owner = self
+                    .leases
+                    .get(&p.net_id)
+                    .map_or(PlayerId::NONE, |l| l.owner);
+                (p.net_id, p.pos, p.routing_bucket, owner)
+            })
+            .collect();
+        for (net_id, pos, bucket, old_owner) in ped_snapshots {
+            if let Some((new_owner, reason)) =
+                pick_infinity_owner(pos, bucket, old_owner, players)
+            {
+                let owner_epoch = self.bump_lease(net_id, new_owner);
+                out.push(EpochOwnershipTransfer {
+                    net_id,
+                    old_owner,
+                    new_owner,
+                    owner_epoch,
+                    reason: reason.to_owned(),
+                });
+            }
+        }
+
+        // 3. Dynamic (non-frozen) WorldProps
+        let prop_snapshots: Vec<(NetEntityId, [f32; 3], u32, PlayerId)> = self
+            .props
+            .values()
+            .filter(|p| !p.frozen)
+            .map(|p| {
+                let owner = self
+                    .leases
+                    .get(&p.net_id)
+                    .map_or(PlayerId::NONE, |l| l.owner);
+                (p.net_id, p.pos, p.routing_bucket, owner)
+            })
+            .collect();
+        for (net_id, pos, bucket, old_owner) in prop_snapshots {
+            if let Some((new_owner, reason)) =
+                pick_infinity_owner(pos, bucket, old_owner, players)
+            {
+                let owner_epoch = self.bump_lease(net_id, new_owner);
+                out.push(EpochOwnershipTransfer {
+                    net_id,
+                    old_owner,
+                    new_owner,
+                    owner_epoch,
+                    reason: reason.to_owned(),
+                });
+            }
+        }
+
+        out
+    }
+}
+
+fn pick_infinity_owner(
+    pos: [f32; 3],
+    bucket: u32,
+    old_owner: PlayerId,
+    players: &[(PlayerId, [f32; 3], u32)],
+) -> Option<(PlayerId, &'static str)> {
+    if !old_owner.is_valid() {
+        let (best_id, best_dist_sq) =
+            nearest_player_in_bucket(pos, bucket, PlayerId::NONE, players)?;
+        if best_dist_sq <= INFINITY_MIGRATION_DISTANCE_SQ {
+            return Some((best_id, "claimed_unowned"));
+        }
+        return None;
+    }
+
+    let owner_in_bucket = players
+        .iter()
+        .find(|&&(id, _, b)| id == old_owner && b == bucket);
+    let owner_dist_sq =
+        owner_in_bucket.map_or(f32::INFINITY, |&(_, ppos, _)| dist_3d_sq(ppos, pos));
+    if owner_dist_sq <= INFINITY_MIGRATION_DISTANCE_SQ {
+        return None;
+    }
+
+    let owner_dist = owner_dist_sq.sqrt();
+    if let Some((best_id, best_dist_sq)) =
+        nearest_player_in_bucket(pos, bucket, old_owner, players)
+        && best_dist_sq.sqrt() + MIGRATION_HYSTERESIS_M < owner_dist
+    {
+        let reason = if owner_in_bucket.is_none() {
+            "bucket_migration"
+        } else {
+            "distance_migration_220m"
+        };
+        return Some((best_id, reason));
+    }
+
+    if owner_in_bucket.is_none() {
+        return Some((PlayerId::NONE, "bucket_migration"));
+    }
+    None
 }
 
 fn alloc_id(next_id: &mut u32, existing: &[VehicleState]) -> NetEntityId {
@@ -1604,5 +2081,181 @@ mod tests {
             Ok((net_id, false))
         );
         assert_eq!(auth.vehicle(net_id).unwrap().pos, [51.0, 60.0, 10.0]);
+    }
+
+    #[test]
+    fn v3_1_owner_epoch_handoff_zero_reset_and_stale_packet_rejection() {
+        let mut auth = EntityAuthority::new();
+        let mut next_id = 1u32;
+
+        // 1. Register vehicle owned by Player 1 -> owner_epoch == 1.
+        let initial_pos = [120.5, -45.25, 12.0];
+        let veh = VehicleState {
+            model: 0xABCD,
+            pos: initial_pos,
+            vel: [8.0, 0.0, 0.0],
+            ..VehicleState::default()
+        };
+        let (veh_id, epoch1) = auth
+            .apply_vehicle_update_with_epoch(
+                PlayerId(1),
+                0,
+                Some(initial_pos),
+                1,
+                veh,
+                0.05,
+                &mut next_id,
+            )
+            .expect("register vehicle with epoch 1");
+        assert_eq!(epoch1, 1);
+        assert_eq!(auth.owner_epoch(veh_id), Some(1));
+        assert_eq!(auth.try_reserve_seat(PlayerId(1), veh_id, 0), Ok(None));
+
+        // 2. Player 1 exits vehicle while Player 2 is nearby -> seamless handoff, epoch bumps to 2, zero position reset.
+        let exit_xfer = auth
+            .handoff_on_vehicle_exit(
+                PlayerId(1),
+                veh_id,
+                &[
+                    (PlayerId(1), initial_pos, 0),
+                    (PlayerId(2), [125.0, -45.25, 12.0], 0),
+                ],
+            )
+            .expect("handoff on vehicle exit");
+        assert_eq!(exit_xfer.old_owner, PlayerId(1));
+        assert_eq!(exit_xfer.new_owner, PlayerId(2));
+        assert_eq!(exit_xfer.owner_epoch, 2);
+        assert_eq!(
+            auth.vehicle(veh_id).unwrap().pos,
+            initial_pos,
+            "handoff must never reset vehicle position"
+        );
+
+        // 3. Stale in-flight packet from Player 1 with epoch 1 MUST be rejected with StaleEpoch!
+        let mut stale_pkt = auth.vehicle(veh_id).unwrap().clone();
+        stale_pkt.pos = [121.0, -45.25, 12.0];
+        assert_eq!(
+            auth.apply_vehicle_update_with_epoch(
+                PlayerId(1),
+                0,
+                Some(initial_pos),
+                1,
+                stale_pkt,
+                0.05,
+                &mut next_id,
+            ),
+            Err(VehicleAuthError::StaleEpoch {
+                provided: 1,
+                current: 2
+            })
+        );
+
+        // 4. Spawn a ServerPed and a dynamic (!frozen) WorldProp; verify >220m migration & disconnect handoff.
+        let ped = auth
+            .spawn_server_ped(
+                NetEntityId::NONE,
+                0x2222,
+                [10.0, 10.0, 5.0],
+                0.5,
+                0,
+                false,
+                false,
+                String::new(),
+                "test".to_owned(),
+                String::new(),
+                &mut next_id,
+            )
+            .expect("spawn ped");
+        let prop = auth
+            .spawn_world_prop(
+                NetEntityId::NONE,
+                0x3333,
+                [12.0, 10.0, 5.0],
+                0.0,
+                0,
+                false, // dynamic prop
+                "test".to_owned(),
+                String::new(),
+                false,
+                &mut next_id,
+            )
+            .expect("spawn dynamic prop");
+
+        // Initial claim by Player 3 at [11, 10, 5].
+        let claimed = auth.check_infinity_migrations_with_epoch(&[
+            (PlayerId(2), [125.0, -45.25, 12.0], 0),
+            (PlayerId(3), [11.0, 10.0, 5.0], 0),
+        ]);
+        assert!(claimed.iter().any(|t| t.net_id == ped.net_id && t.new_owner == PlayerId(3)));
+        assert!(claimed.iter().any(|t| t.net_id == prop.net_id && t.new_owner == PlayerId(3)));
+        let ped_ep = auth.owner_epoch(ped.net_id).unwrap();
+        let prop_ep = auth.owner_epoch(prop.net_id).unwrap();
+
+        // Player 3 updates ped & prop with valid epoch.
+        assert_eq!(
+            auth.apply_ped_state_with_epoch(ped.net_id, PlayerId(3), ped_ep, [10.5, 10.0, 5.0], 1.0),
+            Ok(ped_ep)
+        );
+        assert_eq!(
+            auth.apply_prop_state_with_epoch(
+                prop.net_id,
+                PlayerId(3),
+                prop_ep,
+                [12.5, 10.0, 5.0],
+                [0.0, 0.0, 0.0, 1.0]
+            ),
+            Ok(prop_ep)
+        );
+
+        // Player 3 moves 240 m away (> 220 m threshold) while Player 4 is at [13, 10, 5] -> migrates cleanly!
+        let dist_xfers = auth.check_infinity_migrations_with_epoch(&[
+            (PlayerId(2), [125.0, -45.25, 12.0], 0),
+            (PlayerId(3), [260.0, 10.0, 5.0], 0),
+            (PlayerId(4), [13.0, 10.0, 5.0], 0),
+        ]);
+        assert!(dist_xfers.iter().any(|t| t.net_id == ped.net_id
+            && t.old_owner == PlayerId(3)
+            && t.new_owner == PlayerId(4)
+            && t.owner_epoch == ped_ep + 1));
+        assert!(dist_xfers.iter().any(|t| t.net_id == prop.net_id
+            && t.old_owner == PlayerId(3)
+            && t.new_owner == PlayerId(4)
+            && t.owner_epoch == prop_ep + 1));
+        assert_eq!(auth.server_ped(ped.net_id).unwrap().pos, [10.5, 10.0, 5.0]);
+        assert_eq!(auth.world_prop(prop.net_id).unwrap().pos, [12.5, 10.0, 5.0]);
+
+        // Stale ped/prop updates from Player 3 with old epoch MUST fail with StaleEpoch.
+        assert_eq!(
+            auth.apply_ped_state_with_epoch(ped.net_id, PlayerId(3), ped_ep, [0.0, 0.0, 0.0], 0.0),
+            Err(VehicleAuthError::StaleEpoch {
+                provided: ped_ep,
+                current: ped_ep + 1
+            })
+        );
+        assert_eq!(
+            auth.apply_prop_state_with_epoch(
+                prop.net_id,
+                PlayerId(3),
+                prop_ep,
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0]
+            ),
+            Err(VehicleAuthError::StaleEpoch {
+                provided: prop_ep,
+                current: prop_ep + 1
+            })
+        );
+
+        // Player 4 disconnects -> ped & prop seamlessly migrate to Player 2 with bumped epoch!
+        let disc = auth.migrate_all_on_disconnect_with_epoch(
+            PlayerId(4),
+            &[(PlayerId(2), [20.0, 10.0, 5.0], 0)],
+        );
+        assert!(disc.iter().any(|t| t.net_id == ped.net_id
+            && t.new_owner == PlayerId(2)
+            && t.owner_epoch == ped_ep + 2));
+        assert!(disc.iter().any(|t| t.net_id == prop.net_id
+            && t.new_owner == PlayerId(2)
+            && t.owner_epoch == prop_ep + 2));
     }
 }

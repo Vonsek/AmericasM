@@ -98,7 +98,7 @@ impl AssetCategory {
             "yft" | "yvr" => Ok(Self::Vehicle),
             "ydd" | "ymt" | "yld" => Ok(Self::Clothing),
             "ymap" | "ytyp" | "ybn" | "ynv" | "ydr" => Ok(Self::Map),
-            "ytd" => Ok(Self::Texture),
+            "ytd" | "dds" => Ok(Self::Texture),
             "awc" | "rel" | "oac" => Ok(Self::Audio),
             "ogg" | "wav" if lower_path.starts_with("stream/audio/") => Ok(Self::Audio),
             "json" if lower_path.starts_with("stream/meta/") => Ok(Self::Meta),

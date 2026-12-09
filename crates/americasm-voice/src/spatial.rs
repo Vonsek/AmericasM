@@ -24,6 +24,18 @@ impl ListenerPose {
             right: [c, s, 0.0],
         }
     }
+
+    /// Computes the orthonormal upward camera vector (`right × forward`, falling back to `+Z`).
+    pub fn up(&self) -> [f32; 3] {
+        let c = crate::dsp::cross3(self.right, self.forward);
+        let len_sq = c[0] * c[0] + c[1] * c[1] + c[2] * c[2];
+        if !len_sq.is_finite() || len_sq <= 1e-12 {
+            [0.0, 0.0, 1.0]
+        } else {
+            let inv = 1.0 / len_sq.sqrt();
+            [c[0] * inv, c[1] * inv, c[2] * inv]
+        }
+    }
 }
 
 /// Stereo gain and routing metadata for rendering one speaker frame.

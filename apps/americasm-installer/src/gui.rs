@@ -15,13 +15,14 @@ use std::ptr::{null, null_mut};
 use std::thread;
 
 use americasm_installer::{
-    FolderValidation, LauncherConfig, PLAY_SHORTCUT_FILENAME, START_MENU_SUBDIR, ShortcutSpec,
-    WizardAction, WizardMode, WizardOutcome, WizardPage, WizardState, auto_detect_install_dirs,
-    build_game_launch_spec, build_shortcut_specs, cleanup_stale_old_files, default_saved_path_file,
-    ensure_setup_exe_in_target, inspect_install, load_saved_install_path,
-    perform_signed_github_update_with_progress, prepare_isolated_launch_dirs,
-    read_installed_version, read_launcher_config, resolve_release_pubkey, save_install_path,
-    uninstall, write_launcher_config, write_launcher_script,
+    ConnectTarget, FolderValidation, LauncherConfig, PLAY_SHORTCUT_FILENAME, START_MENU_SUBDIR,
+    ShortcutSpec, WizardAction, WizardMode, WizardOutcome, WizardPage, WizardState,
+    auto_detect_install_dirs, build_game_launch_spec_with_server, build_shortcut_specs,
+    cleanup_stale_old_files, default_saved_path_file, ensure_setup_exe_in_target, inspect_install,
+    load_saved_install_path, perform_signed_github_update_with_progress,
+    prepare_isolated_launch_dirs, read_installed_version, read_launcher_config,
+    register_americasm_url_protocol_hkcu, resolve_release_pubkey, save_install_path, uninstall,
+    write_launcher_config, write_launcher_script,
 };
 use anyhow::{Context, Result};
 use windows::Win32::Foundation::HWND as WinHwnd;
@@ -260,7 +261,17 @@ fn remove_user_shortcuts() {
 /// Spawns `larp.exe run <game_exe> --execute -- -skipToIIS` silently with `LARP_MP=0`,
 /// `AMERICASM_MP=1`, `CTA_MP=1`, and isolated `data-mp\` — zero terminal flash.
 pub fn spawn_game_silent(target_dir: &Path) -> Result<()> {
-    let spec = build_game_launch_spec(target_dir).context("prepare isolated MP launch spec")?;
+    spawn_game_silent_with_server(target_dir, None)
+}
+
+/// Spawns `larp.exe` silently with optional `AMERICASM_SERVER` forwarded from a validated
+/// `americasm://connect/` deep link (never touches SP `data\`).
+pub fn spawn_game_silent_with_server(
+    target_dir: &Path,
+    connect_target: Option<&ConnectTarget>,
+) -> Result<()> {
+    let spec = build_game_launch_spec_with_server(target_dir, connect_target)
+        .context("prepare isolated MP launch spec")?;
     prepare_isolated_launch_dirs(target_dir).context("prepare isolated data-mp directories")?;
 
     let log_out = OpenOptions::new()
@@ -715,7 +726,9 @@ impl WizardWindowState {
                         },
                     );
                     let _ = write_launcher_script(&target_dir);
-                    let _ = ensure_setup_exe_in_target(&target_dir);
+                    if let Ok(setup_exe) = ensure_setup_exe_in_target(&target_dir) {
+                        let _ = register_americasm_url_protocol_hkcu(&setup_exe);
+                    }
 
                     send(WizardWorkerEvent::Progress(
                         97,
@@ -2323,6 +2336,16 @@ pub fn run_silent_launcher_splash(
     target_override: Option<PathBuf>,
     pubkey_override: Option<String>,
 ) -> Result<()> {
+    run_silent_launcher_splash_with_server(target_override, pubkey_override, None)
+}
+
+/// Runs the silent launcher splash and forwards an optional validated `americasm://connect/`
+/// server target via `AMERICASM_SERVER` (never touching SP `data\`).
+pub fn run_silent_launcher_splash_with_server(
+    target_override: Option<PathBuf>,
+    pubkey_override: Option<String>,
+    connect_target: Option<ConnectTarget>,
+) -> Result<()> {
     let target_dir = resolve_launch_target(target_override)?;
 
     unsafe {
@@ -2449,7 +2472,7 @@ pub fn run_silent_launcher_splash(
                 90,
                 "Starting AmericasM (isolated data-mp\\, SP data\\ untouched)...".to_owned(),
             ));
-            match spawn_game_silent(&target_dir) {
+            match spawn_game_silent_with_server(&target_dir, connect_target.as_ref()) {
                 Ok(()) => {
                     send(SplashWorkerEvent::Progress(100, "Launching game...".to_owned()));
                     thread::sleep(std::time::Duration::from_millis(250));

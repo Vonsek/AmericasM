@@ -65,6 +65,104 @@ pub fn resolve_default_db_path(base_dir: &Path) -> PathBuf {
     modern
 }
 
+/// Formats a UTC Unix timestamp (seconds) as `YYYYMMDD-HHMMSS` using Howard Hinnant's
+/// proleptic Gregorian civil-from-days algorithm (zero external crate dependencies).
+pub fn format_utc_backup_timestamp(unix_secs: u64) -> String {
+    let secs_of_day = unix_secs % 86_400;
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+
+    let z = (unix_secs / 86_400) as i64 + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64; // [0, 146096]
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let day = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
+    let year = y + i64::from(month <= 2);
+
+    format!("{year:04}{month:02}{day:02}-{hour:02}{minute:02}{second:02}")
+}
+
+/// Creates a crash-safe, consistent standalone backup of a live SQLite WAL database using
+/// parameterized `VACUUM INTO ?1` inside `<backups_root>/americasm-YYYYMMDD-HHMMSS.db`.
+///
+/// Enforces path traversal safety: rejects any `..` components in `backups_root` and verifies
+/// the destination stays strictly inside `backups_root`.
+pub fn backup_sqlite_database(
+    source_db_path: &Path,
+    backups_root: &Path,
+) -> Result<PathBuf, String> {
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let ts = format_utc_backup_timestamp(now_secs);
+    let filename = format!("americasm-{ts}.db");
+    backup_sqlite_database_named(source_db_path, backups_root, &filename)
+}
+
+/// Creates a crash-safe SQLite WAL backup at `<backups_root>/<filename>` via `VACUUM INTO ?1`,
+/// strictly validating `filename` and `backups_root` against path traversal.
+pub fn backup_sqlite_database_named(
+    source_db_path: &Path,
+    backups_root: &Path,
+    filename: &str,
+) -> Result<PathBuf, String> {
+    if !source_db_path.is_file() {
+        return Err(format!(
+            "source SQLite database does not exist: {}",
+            source_db_path.display()
+        ));
+    }
+    if backups_root
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("backups_root must not contain parent directory traversal ('..')".to_owned());
+    }
+    if filename.is_empty()
+        || filename.contains('/')
+        || filename.contains('\\')
+        || filename.contains("..")
+        || filename.contains('\0')
+        || !filename.ends_with(".db")
+    {
+        return Err("invalid backup filename (path traversal or non-.db extension rejected)".to_owned());
+    }
+
+    fs::create_dir_all(backups_root)
+        .map_err(|e| format!("failed to create backups directory: {e}"))?;
+    let canon_root = fs::canonicalize(backups_root)
+        .map_err(|e| format!("failed to canonicalize backups directory: {e}"))?;
+    let dest_path = canon_root.join(filename);
+    if dest_path.parent() != Some(canon_root.as_path()) {
+        return Err("backup destination escaped backups_root".to_owned());
+    }
+    if dest_path.exists() {
+        return Err(format!(
+            "backup target already exists: {}",
+            dest_path.display()
+        ));
+    }
+
+    let dest_str = dest_path
+        .to_str()
+        .ok_or_else(|| "backup destination path is not valid UTF-8".to_owned())?;
+
+    let conn = Connection::open(source_db_path)
+        .map_err(|e| format!("failed to open source SQLite database: {e}"))?;
+    conn.busy_timeout(Duration::from_secs(5))
+        .map_err(|e| format!("failed to set busy_timeout: {e}"))?;
+    conn.execute("VACUUM INTO ?1", params![dest_str])
+        .map_err(|e| format!("SQLite VACUUM INTO backup failed: {e}"))?;
+
+    Ok(dest_path)
+}
+
 /// Persisted world vehicle record stored in SQLite WAL (`world_vehicles`) so synced & parked
 /// vehicles and their metadata survive player relogs and server restarts.
 #[derive(Clone, Debug, PartialEq)]
@@ -1871,5 +1969,63 @@ mod tests {
 
         let _ = db2.shutdown();
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn v3_7_backup_sqlite_database_creates_valid_wal_snapshot_and_blocks_traversal() {
+        let base_dir = std::env::temp_dir().join(format!(
+            "americasm_v3_backup_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base_dir);
+        fs::create_dir_all(&base_dir).expect("create temp dir");
+        let db_path = base_dir.join("americasm.db");
+        let backups_dir = base_dir.join("backups");
+
+        let (mut db, _) = ServerDb::open(&db_path, None, None, None).expect("open WAL db");
+        db.enqueue_replace_whitelist(vec!["cta:0123456789abcdef".to_owned()]);
+        db.flush().expect("flush WAL write");
+
+        // Path traversal attempts MUST be rejected.
+        assert!(
+            backup_sqlite_database_named(&db_path, &backups_dir, "../escape.db").is_err(),
+            "parent traversal filename must fail"
+        );
+        assert!(
+            backup_sqlite_database_named(&db_path, &backups_dir, "sub/escape.db").is_err(),
+            "nested path filename must fail"
+        );
+        assert!(
+            backup_sqlite_database(&db_path, Path::new("../bad_backups")).is_err(),
+            "parent traversal backups_root must fail"
+        );
+
+        // Timestamp formatter sanity check (2026-12-09 01:02:03 UTC -> 1796778123).
+        assert_eq!(format_utc_backup_timestamp(0), "19700101-000000");
+
+        // Live WAL backup succeeds while ServerDb is still open!
+        let backup_file =
+            backup_sqlite_database(&db_path, &backups_dir).expect("WAL VACUUM INTO backup");
+        assert!(backup_file.is_file());
+        let fname = backup_file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .expect("utf-8 filename");
+        assert!(fname.starts_with("americasm-") && fname.ends_with(".db"));
+
+        // Verify the backup is a complete, readable SQLite database containing the flushed row!
+        let verify_conn = Connection::open(&backup_file).expect("open backup db");
+        let wl_count: i64 = verify_conn
+            .query_row(
+                "SELECT COUNT(*) FROM whitelist WHERE cta_id = 'cta:0123456789abcdef'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("query backup whitelist");
+        assert_eq!(wl_count, 1);
+
+        drop(verify_conn);
+        let _ = db.shutdown();
+        let _ = fs::remove_dir_all(&base_dir);
     }
 }
