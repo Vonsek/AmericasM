@@ -189,6 +189,9 @@ pub enum AdminApiRequest {
     Players,
     Resources,
     Resmon,
+    AntiCheat,
+    OneSync,
+    Backup,
     Logs { since: u64, limit: usize },
     GetSetup,
     SaveSetup { patch: SetupWizardPatch },
@@ -634,6 +637,9 @@ impl AdminHttpServer {
             ("GET", "/v1/players") => AdminApiRequest::Players,
             ("GET", "/v1/resources") => AdminApiRequest::Resources,
             ("GET", "/v1/resmon") => AdminApiRequest::Resmon,
+            ("GET", "/v1/anticheat") => AdminApiRequest::AntiCheat,
+            ("GET", "/v1/onesync") => AdminApiRequest::OneSync,
+            ("POST", "/v1/backup") => AdminApiRequest::Backup,
             ("GET", "/v1/logs") => {
                 let since = query
                     .and_then(|q| parse_query_u64(q, "since"))
@@ -1309,31 +1315,84 @@ pub const BUILTIN_PANEL_HTML: &str = r#"<!DOCTYPE html>
     </section>
 
     <main id="panel-main" class="hidden">
-      <div class="kpis">
-        <div class="kpi"><div class="kpi-l">Players</div><div id="k-players" class="kpi-v">0 / 64</div></div>
-        <div class="kpi"><div class="kpi-l">Tick Health</div><div id="k-tick" class="kpi-v">25 Hz · 0 us</div></div>
-        <div class="kpi"><div class="kpi-l">Resources</div><div id="k-res" class="kpi-v">0</div></div>
-        <div class="kpi"><div class="kpi-l">Entities</div><div id="k-ent" class="kpi-v">0</div></div>
+      <nav class="tabbar" role="tablist">
+        <button type="button" class="tab-btn active" data-tab="overview">Overview &amp; Resmon</button>
+        <button type="button" class="tab-btn" data-tab="onesync">OneSync Infinity</button>
+        <button type="button" class="tab-btn" data-tab="anticheat">Anti-Cheat v2 &amp; Backups</button>
+      </nav>
+
+      <div id="tab-overview" class="tab-pane stack">
+        <div class="kpis">
+          <div class="kpi"><div class="kpi-l">Players</div><div id="k-players" class="kpi-v">0 / 64</div></div>
+          <div class="kpi"><div class="kpi-l">Tick Health</div><div id="k-tick" class="kpi-v">25 Hz · 0 us</div></div>
+          <div class="kpi"><div class="kpi-l">Resources</div><div id="k-res" class="kpi-v">0</div></div>
+          <div class="kpi"><div class="kpi-l">Entities</div><div id="k-ent" class="kpi-v">0</div></div>
+        </div>
+
+        <section class="card">
+          <div class="card-h"><h2>Performance (resmon) &amp; Hot-Reload</h2></div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Resource</th><th>Avg (us)</th><th>Peak (us)</th><th>RAM (KiB)</th><th>Handles</th><th>Status</th><th>Actions</th></tr></thead>
+              <tbody id="resmon-rows"><tr><td colspan="7" class="muted">Loading...</td></tr></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-h"><h2>Live Console &amp; Log Stream</h2></div>
+          <div id="log-box" class="console-box"></div>
+          <form id="cmd-form" class="row" autocomplete="off">
+            <input id="cmd-input" type="text" class="input mono" placeholder="status | players | resources | pcap start | backup..." required>
+            <button type="submit" class="btn btn-primary">Run</button>
+          </form>
+        </section>
       </div>
 
-      <section class="card">
-        <div class="card-h"><h2>Performance (resmon) &amp; Hot-Reload</h2></div>
-        <div class="table-wrap">
-          <table>
-            <thead><tr><th>Resource</th><th>Avg (us)</th><th>Peak (us)</th><th>RAM (KiB)</th><th>Handles</th><th>Status</th><th>Actions</th></tr></thead>
-            <tbody id="resmon-rows"><tr><td colspan="7" class="muted">Loading...</td></tr></tbody>
-          </table>
+      <div id="tab-onesync" class="tab-pane stack hidden">
+        <div class="kpis">
+          <div class="kpi"><div class="kpi-l">OneSync Mode</div><div id="os-mode" class="kpi-v">vehicles</div></div>
+          <div class="kpi"><div class="kpi-l">Spatial Grid</div><div id="os-grid" class="kpi-v">0 ent · 0 cells</div></div>
+          <div class="kpi"><div class="kpi-l">LOD Tiers (N/M/F)</div><div id="os-lod" class="kpi-v">0 / 0 / 0</div></div>
+          <div class="kpi"><div class="kpi-l">LMP3 / V2 Peers</div><div id="os-proto" class="kpi-v">0 / 0</div></div>
         </div>
-      </section>
+        <section class="card">
+          <div class="card-h"><h2>OneSync Infinity Spatial &amp; Epoch Telemetry</h2></div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Metric</th><th>Value</th></tr></thead>
+              <tbody id="onesync-rows"><tr><td colspan="2" class="muted">Loading...</td></tr></tbody>
+            </table>
+          </div>
+        </section>
+      </div>
 
-      <section class="card">
-        <div class="card-h"><h2>Live Console &amp; Log Stream</h2></div>
-        <div id="log-box" class="console-box"></div>
-        <form id="cmd-form" class="row" autocomplete="off">
-          <input id="cmd-input" type="text" class="input mono" placeholder="status | players | resources | restart <res>..." required>
-          <button type="submit" class="btn btn-primary">Run</button>
-        </form>
-      </section>
+      <div id="tab-anticheat" class="tab-pane stack hidden">
+        <div class="kpis">
+          <div class="kpi"><div class="kpi-l">Anti-Cheat v2</div><div id="ac-state" class="kpi-v">Enabled</div></div>
+          <div class="kpi"><div class="kpi-l">Violations</div><div id="ac-count" class="kpi-v">0</div></div>
+          <div class="kpi"><div class="kpi-l">Salted Bans</div><div id="ac-bans" class="kpi-v">0</div></div>
+          <div class="kpi"><div class="kpi-l">PCAP Clips</div><div id="ac-pcap" class="kpi-v">0</div></div>
+        </div>
+        <section class="card">
+          <div class="card-h">
+            <h2>SQLite Hot Backup &amp; Packet Capture</h2>
+            <div class="actions">
+              <button id="btn-backup" type="button" class="btn btn-primary btn-sm">Run SQLite Backup</button>
+            </div>
+          </div>
+          <div id="backup-msg" class="muted">No backup triggered this session.</div>
+        </section>
+        <section class="card">
+          <div class="card-h"><h2>Recent Anti-Cheat v2 Findings</h2></div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Player</th><th>Rule</th><th>Action</th><th>Detail</th><th>PCAP Clip</th></tr></thead>
+              <tbody id="ac-rows"><tr><td colspan="5" class="muted">No violations recorded.</td></tr></tbody>
+            </table>
+          </div>
+        </section>
+      </div>
     </main>
   </div>
   <script src="/panel.js"></script>
@@ -1397,6 +1456,7 @@ pub const BUILTIN_SETUP_HTML: &str = r#"<!DOCTYPE html>
           </label>
           <label class="field"><span>OneSync Population Mode</span>
             <select id="s-onesync" class="input">
+              <option value="infinity">infinity (V3 80m Spatial Grid + 4-Tier LOD)</option>
               <option value="vehicles" selected>vehicles (Synced parked &amp; street cars)</option>
               <option value="full">full (Synced ambient vehicles + NPC peds)</option>
               <option value="off">off (Server-spawned entities only)</option>
@@ -1452,6 +1512,10 @@ th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid #2E3A4B; 
 th { background-color: #161C24; color: #8B99AD; font-size: 11px; text-transform: uppercase; }
 .console-box { background-color: #11161E; border: 1px solid #2E3A4B; height: 240px; overflow-y: auto; padding: 10px; font-family: Consolas, ui-monospace, monospace; font-size: 12px; }
 .log-row { white-space: pre-wrap; margin-bottom: 3px; }
+.tabbar { display: flex; gap: 6px; border-bottom: 1px solid #2E3A4B; padding-bottom: 8px; }
+.tab-btn { background-color: #1B222C; color: #8B99AD; border: 1px solid #2E3A4B; padding: 7px 14px; font-size: 13px; font-weight: 600; cursor: pointer; }
+.tab-btn:hover { color: #E6ECF5; background-color: #232C39; }
+.tab-btn.active { background-color: #5B8E1C; border-color: #6EAA24; color: #FFFFFF; }
 "#;
 
 /// Built-in localhost Web Admin Panel + `/setup` controller (zero `innerHTML`, strict CSP).
@@ -1585,6 +1649,68 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
         appendLog("[" + String(e.level || "INFO") + "] [" + String(e.target || "server") + "] " + String(e.message || ""));
       }
     }
+    const [os, ac] = await Promise.all([api("GET", "/v1/onesync"), api("GET", "/v1/anticheat")]);
+    if (os.ok && os.data) {
+      el("os-mode").textContent = String(os.data.mode || "vehicles");
+      el("os-grid").textContent = String(os.data.entities || 0) + " ent · " + String(os.data.cells || 0) + " cells";
+      el("os-lod").textContent = String(os.data.near_scoped || 0) + " / " + String(os.data.mid_scoped || 0) + " / " + String(os.data.far_scoped || 0);
+      el("os-proto").textContent = String(os.data.lmp3_clients || 0) + " / " + String(os.data.v2_clients || 0);
+      const osBody = el("onesync-rows");
+      const osRows = [];
+      const pairs = [
+        ["Population Zones (160m)", os.data.population_zones],
+        ["Scope Enters (total)", os.data.scope_enters_total],
+        ["Scope Leaves (total)", os.data.scope_leaves_total],
+        ["Epoch Migrations (total)", os.data.epoch_migrations_total],
+        ["Stale Epoch Rejects (total)", os.data.stale_epoch_rejects_total],
+        ["Hard Caps (peds / vehicles)", String(os.data.max_peds_cap || 64) + " / " + String(os.data.max_vehicles_cap || 64)]
+      ];
+      for (const p of pairs) {
+        const tr = document.createElement("tr");
+        const td1 = document.createElement("td"); td1.textContent = String(p[0]);
+        const td2 = document.createElement("td"); td2.className = "mono"; td2.textContent = String(p[1] ?? 0);
+        tr.appendChild(td1); tr.appendChild(td2); osRows.push(tr);
+      }
+      osBody.replaceChildren.apply(osBody, osRows);
+    }
+    if (ac.ok && ac.data) {
+      el("ac-state").textContent = ac.data.enabled ? "Enabled" : "Disabled";
+      el("ac-count").textContent = String(ac.data.violations_total || 0);
+      el("ac-bans").textContent = String(ac.data.salted_ban_records || 0);
+      el("ac-pcap").textContent = String(ac.data.pcap_clips_captured || 0);
+      if (ac.data.last_backup_path) {
+        el("backup-msg").textContent = "Last backup: " + String(ac.data.last_backup_path);
+      }
+      const acBody = el("ac-rows");
+      const acRows = [];
+      for (const f of (ac.data.recent || [])) {
+        const tr = document.createElement("tr");
+        const cols = [String(f.player_id || 0), String(f.rule || ""), String(f.action || ""), String(f.detail || ""), String(f.clip_path || "-")];
+        for (const c of cols) { const td = document.createElement("td"); td.textContent = c; tr.appendChild(td); }
+        acRows.push(tr);
+      }
+      if (acRows.length === 0) {
+        const tr = document.createElement("tr"); const td = document.createElement("td"); td.colSpan = 5; td.className = "muted"; td.textContent = "No violations recorded."; tr.appendChild(td); acRows.push(tr);
+      }
+      acBody.replaceChildren.apply(acBody, acRows);
+    }
+  }
+
+  for (const btn of document.querySelectorAll(".tab-btn")) {
+    btn.addEventListener("click", function () {
+      const target = btn.dataset.tab;
+      for (const b of document.querySelectorAll(".tab-btn")) { b.classList.toggle("active", b === btn); }
+      for (const p of document.querySelectorAll(".tab-pane")) { p.classList.toggle("hidden", p.id !== ("tab-" + target)); }
+    });
+  }
+  const btnBackup = el("btn-backup");
+  if (btnBackup) {
+    btnBackup.addEventListener("click", async function () {
+      el("backup-msg").textContent = "Running SQLite hot backup...";
+      const r = await api("POST", "/v1/backup", {});
+      el("backup-msg").textContent = r.ok ? ("Backup saved: " + String(r.data.path || "OK")) : ("Backup failed: " + String(r.data.error || r.status));
+      refresh();
+    });
   }
 
   el("auth-form").addEventListener("submit", function (ev) {

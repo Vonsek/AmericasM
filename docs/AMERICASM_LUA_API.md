@@ -508,6 +508,18 @@ Returns the verified persistent Ed25519 `cta:<hex>` identity string for a connec
 local ctaId = GetPlayerIdentifier(source)
 ```
 
+### `GetPlayerIdentifiers(playerId: integer) -> string[]` (`server`)
+
+Returns an array of all verified identifiers for a connected player: the primary `cta:<hex>` Ed25519 identity followed by any verified federated identity tokens (`discord:...`, `steam:...`, `github:...`, `sso:...`).
+
+| Parameter | Type | Description |
+|---|---|---|
+| `playerId` | `integer` | Connected player ID (`1..=65535`). |
+
+```lua
+local ids = GetPlayerIdentifiers(source)
+```
+
 ### `GetPlayerCoords(playerId?: integer) -> number?, number?, number?` (`shared`)
 
 Returns a player's latest world position as (x, y, z), or the local player's coords when playerId is omitted on client.
@@ -1113,6 +1125,27 @@ RP proximity chat (/me, /do, /ooc, /players, /id, /pos) & synced emotes (/e, /st
 | Export | Signature | Returns | Description |
 |---|---|---|---|
 | `exports["americasm-chat"].getChatHistoryCount` | `()` | `integer` | Returns number of cached client chat/RP messages. |
+
+### `americasm-compat-fivem` (`v3.0.0`)
+
+Opt-in clean-room Lua 5.4 compatibility adapter providing ergonomic shims and non-destructive aliases for RP scripts migrating to AmericasM
+
+#### Server Exports
+
+| Export | Signature | Returns | Description |
+|---|---|---|---|
+| `exports["americasm-compat-fivem"].GetPlayers` | `()` | `integer[]` | Returns an ordered list of currently connected player IDs tracked by the compat adapter. |
+| `exports["americasm-compat-fivem"].GetPlayerIdentifier` | `(src: integer)` | `string?` | Returns the verified Ed25519 cta:<hex> identity for a connected player. |
+| `exports["americasm-compat-fivem"].GetPlayerIdentifiers` | `(src: integer)` | `string[]` | Returns a list containing the player's verified cta:<hex> identity (empty if offline). |
+| `exports["americasm-compat-fivem"].IsAceAllowed` | `(src: integer, object: string)` | `boolean` | Evaluates native AmericasM ACE permission for a player ID and permission object. |
+| `exports["americasm-compat-fivem"].SafeExport` | `(resourceName: string, exportName: string, ...: any)` | `boolean, any` | Invokes another resource's export inside pcall and returns (ok, resultOrError). |
+
+#### Client Exports
+
+| Export | Signature | Returns | Description |
+|---|---|---|---|
+| `exports["americasm-compat-fivem"].GetPlayerPed` | `(playerId?: integer)` | `integer` | Returns a clean-room ped handle for the local player (-1 or omitted) or specified player ID. |
+| `exports["americasm-compat-fivem"].SafeExport` | `(resourceName: string, exportName: string, ...: any)` | `boolean, any` | Invokes another resource's client export inside pcall and returns (ok, resultOrError). |
 
 ### `americasm-death-respawn` (`v2.0.0`)
 

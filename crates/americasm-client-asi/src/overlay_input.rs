@@ -5,9 +5,12 @@
 //! - All FFI callbacks wrapped inside [`americasm_hook::ffi_guard`].
 //! - Restores original `WndProc` and cursor visibility cleanly on [`uninstall_wndproc_hook`].
 
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, Ordering};
 use std::time::Instant;
 
+use crate::keybinds::{
+    ACTION_CHAT, ACTION_CONSOLE, ACTION_SCOREBOARD, ACTION_VOICE_PTT, KeybindRegistry,
+};
 use crate::overlay_ui::{OverlayCommand, OverlayScreen, StandaloneOverlayUi};
 
 /// Maximum characters accepted from a single `Ctrl+V` clipboard paste.
@@ -51,6 +54,32 @@ pub const VK_F4: u32 = 0x73;
 pub const VK_F8: u32 = 0x77;
 pub const VK_LSHIFT: u32 = 0xA0;
 pub const VK_RSHIFT: u32 = 0xA1;
+
+/// Lock-free active Win32 VK codes synced from [`KeybindRegistry`] (`<data-mp>\keybinds.json`).
+static BOUND_VK_CONSOLE: AtomicU32 = AtomicU32::new(VK_F8);
+static BOUND_VK_CHAT: AtomicU32 = AtomicU32::new(VK_T);
+static BOUND_VK_SCOREBOARD: AtomicU32 = AtomicU32::new(VK_Z);
+static BOUND_VK_VOICE_PTT: AtomicU32 = AtomicU32::new(VK_N);
+
+/// Synchronizes lock-free WndProc hotkeys from the persistent [`KeybindRegistry`].
+pub fn sync_bound_vks(registry: &KeybindRegistry) {
+    BOUND_VK_CONSOLE.store(
+        registry.vk_for_action(ACTION_CONSOLE).unwrap_or(VK_F8),
+        Ordering::Relaxed,
+    );
+    BOUND_VK_CHAT.store(
+        registry.vk_for_action(ACTION_CHAT).unwrap_or(VK_T),
+        Ordering::Relaxed,
+    );
+    BOUND_VK_SCOREBOARD.store(
+        registry.vk_for_action(ACTION_SCOREBOARD).unwrap_or(VK_Z),
+        Ordering::Relaxed,
+    );
+    BOUND_VK_VOICE_PTT.store(
+        registry.vk_for_action(ACTION_VOICE_PTT).unwrap_or(VK_N),
+        Ordering::Relaxed,
+    );
+}
 
 /// Live WebView2 NUI focus & game pause gate consulted by [`process_window_message_with_nui`].
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
@@ -343,8 +372,9 @@ where
                     command: None,
                 };
             }
-            // UNBLOCKABLE ESCAPE HATCH #1: F8 console ALWAYS fires before WebView2 focus gating!
-            if vk == VK_F8 {
+            // UNBLOCKABLE ESCAPE HATCH #1: F8 (or remapped console key) ALWAYS fires before WebView2 focus gating!
+            let console_vk = BOUND_VK_CONSOLE.load(Ordering::Relaxed);
+            if vk == VK_F8 || vk == console_vk {
                 ui.toggle_console();
                 if !ui.console_open {
                     tracker.reset_modifiers();
@@ -438,9 +468,12 @@ where
                 };
             }
 
-            // In-world hotkeys (Browser/Loading/Chat/NUI focus/Pause Menu closed).
+            // In-world hotkeys (Browser/Loading/Chat/NUI focus/Pause Menu closed), respecting `<data-mp>\keybinds.json`.
             if ui.screen == OverlayScreen::InWorld && !nui.game_paused {
-                if vk == VK_T {
+                let chat_vk = BOUND_VK_CHAT.load(Ordering::Relaxed);
+                let scoreboard_vk = BOUND_VK_SCOREBOARD.load(Ordering::Relaxed);
+                let ptt_vk = BOUND_VK_VOICE_PTT.load(Ordering::Relaxed);
+                if vk == chat_vk {
                     ui.chat_open = true;
                     ui.chat_input.clear();
                     ui.chat_select_all = false;
@@ -450,14 +483,14 @@ where
                         command: None,
                     };
                 }
-                if vk == VK_Z {
+                if vk == scoreboard_vk {
                     ui.scoreboard_open = true;
                     return InputDispatchResult {
                         consumed: false,
                         command: None,
                     };
                 }
-                if vk == VK_N {
+                if vk == ptt_vk {
                     return InputDispatchResult {
                         consumed: false,
                         command: Some(OverlayCommand::SetPtt(true)),
@@ -468,24 +501,27 @@ where
         }
         WM_KEYUP => {
             let vk = (wparam & 0xFFFF) as u32;
+            let console_vk = BOUND_VK_CONSOLE.load(Ordering::Relaxed);
+            let scoreboard_vk = BOUND_VK_SCOREBOARD.load(Ordering::Relaxed);
+            let ptt_vk = BOUND_VK_VOICE_PTT.load(Ordering::Relaxed);
             if matches!(vk, VK_SHIFT | VK_LSHIFT | VK_RSHIFT) {
                 tracker.shift_held = false;
             }
             if vk == VK_CONTROL {
                 tracker.ctrl_held = false;
             }
-            // Always consume F8 keyup so closing the console never leaks F8 to the host game.
-            if vk == VK_F8 {
+            // Always consume F8 / console keyup so closing the console never leaks to the host game.
+            if vk == VK_F8 || vk == console_vk {
                 return InputDispatchResult {
                     consumed: true,
                     command: None,
                 };
             }
-            // Always release hold-to-view scoreboard (Z) and PTT (N) regardless of capturing/NUI focus.
-            if vk == VK_Z {
+            // Always release hold-to-view scoreboard and PTT regardless of capturing/NUI focus.
+            if vk == scoreboard_vk {
                 ui.scoreboard_open = false;
             }
-            if vk == VK_N {
+            if vk == ptt_vk {
                 return InputDispatchResult {
                     consumed: capturing || nui_key_blocks_game,
                     command: Some(OverlayCommand::SetPtt(false)),

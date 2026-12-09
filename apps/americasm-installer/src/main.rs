@@ -24,7 +24,8 @@ use std::path::{Path, PathBuf};
 
 use americasm_installer::{
     InstallRequest, check_github_latest_release, check_update_from_url, cleanup_stale_old_files,
-    ensure_setup_exe_in_target, inspect_install, install_verified, parse_americasm_deep_link,
+    default_saved_path_file, ensure_setup_exe_in_target, export_redacted_crash_bundle,
+    inspect_install, install_verified, load_saved_install_path, parse_americasm_deep_link,
     perform_signed_github_update, read_installed_version, register_americasm_url_protocol_hkcu,
     resolve_release_pubkey, uninstall,
 };
@@ -69,6 +70,10 @@ struct Cli {
     /// Force re-applying the latest signed release even if already up to date.
     #[arg(long, default_value_t = false)]
     force: bool,
+
+    /// Export a redacted crash & diagnostics bundle from `<target>/data-mp/` into `<output_dir>` (never touches SP `data/`).
+    #[arg(long)]
+    export_crash_bundle: Option<PathBuf>,
 
     #[command(subcommand)]
     command: Option<Commands>,
@@ -165,6 +170,7 @@ fn is_explicit_cli_invocation(args: &[String]) -> bool {
             a.as_str(),
             "--check-update"
                 | "--update"
+                | "--export-crash-bundle"
                 | "--target"
                 | "--help"
                 | "-h"
@@ -178,6 +184,7 @@ fn is_explicit_cli_invocation(args: &[String]) -> bool {
                 | "interactive"
                 | "help"
         ) || a.starts_with("--target=")
+            || a.starts_with("--export-crash-bundle=")
     })
 }
 
@@ -221,6 +228,26 @@ fn main() -> Result<()> {
         {
             anyhow::bail!("silent GUI launcher (--launch) requires Windows");
         }
+    }
+
+    if let Some(output_dir) = cli.export_crash_bundle.as_deref()
+        && cli.command.is_none()
+    {
+        let target = cli
+            .target
+            .clone()
+            .or_else(|| default_saved_path_file().and_then(|p| load_saved_install_path(&p)))
+            .context("--export-crash-bundle requires --target <dir> (or a saved install path)")?;
+        let report = export_redacted_crash_bundle(&target, output_dir)
+            .context("export redacted crash bundle")?;
+        println!(
+            "Exported redacted crash bundle: {} (files={}, redactions={}, bytes={})",
+            report.bundle_path.display(),
+            report.files_collected,
+            report.redactions_applied,
+            report.total_bytes
+        );
+        return Ok(());
     }
 
     if cli.check_update && cli.command.is_none() {

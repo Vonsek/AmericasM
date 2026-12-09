@@ -557,6 +557,7 @@ struct HostState {
     dirty_bags: CoalescedBagQueue,
     players: BTreeMap<PlayerId, [f32; 3]>,
     player_identifiers: BTreeMap<PlayerId, String>,
+    player_federated_identities: BTreeMap<PlayerId, Vec<String>>,
     player_headings: BTreeMap<PlayerId, f32>,
     player_healths: BTreeMap<PlayerId, f32>,
     player_in_vehicle: BTreeMap<PlayerId, bool>,
@@ -620,6 +621,7 @@ impl InMemoryHostApi {
                 dirty_bags: CoalescedBagQueue::new(),
                 players: BTreeMap::new(),
                 player_identifiers: BTreeMap::new(),
+                player_federated_identities: BTreeMap::new(),
                 player_headings: BTreeMap::new(),
                 player_healths: BTreeMap::new(),
                 player_in_vehicle: BTreeMap::new(),
@@ -861,6 +863,33 @@ impl InMemoryHostApi {
             .expect("host lock")
             .player_identifiers
             .insert(player_id, cta_id);
+    }
+
+    /// Replaces the connected `PlayerId -> Vec<federated_token>` map exposed to server Lua `GetPlayerIdentifiers`.
+    pub fn set_player_federated_identities(&self, federated: BTreeMap<PlayerId, Vec<String>>) {
+        self.inner
+            .lock()
+            .expect("host lock")
+            .player_federated_identities = federated;
+    }
+
+    /// Returns all verified identifiers for `player_id`: primary `cta:<hex>` plus any federated tokens.
+    pub fn player_identifiers_for(&self, player_id: PlayerId) -> Vec<String> {
+        let st = self.inner.lock().expect("host lock");
+        let mut out = Vec::new();
+        if let Some(cta) = st.player_identifiers.get(&player_id)
+            && !cta.is_empty()
+        {
+            out.push(cta.clone());
+        }
+        if let Some(extra) = st.player_federated_identities.get(&player_id) {
+            for tok in extra {
+                if !tok.is_empty() && !out.contains(tok) {
+                    out.push(tok.clone());
+                }
+            }
+        }
+        out
     }
 
     pub fn set_player_routing_buckets(&self, buckets: BTreeMap<PlayerId, u32>) {

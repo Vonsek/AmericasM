@@ -14,14 +14,18 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use americasm_hook::{CallSiteHook, EntryDetour, HookRegs, ffi_guard};
+use americasm_nui::NuiBackendMode;
 use americasm_proto::{
     AnimSync, BagTarget, BagValue, CharacterAppearance, CharacterCreateRequest, ClientEvent,
-    ClientTransport, ConnectionStatus, ForceTeleport, KnownServersStore, MpConfig, NetEntityId,
-    PlayerId, PlayerState, ServerRespawn, VehicleState, VoiceRange, WeaponFireEvent,
-    WorldSyncEvent, normalize_server_endpoint, player_flags, vehicle_flags,
+    ClientTransport, ConnectionStatus, ForceTeleport, KnownServersStore, Lmp3Capabilities,
+    MpConfig, NetEntityId, PlayerId, PlayerState, ProtocolNegotiation, ServerRespawn, VehicleState,
+    VoiceRange, WeaponFireEvent, WorldSyncEvent, decode_capability_tlv, negotiate_capabilities,
+    normalize_server_endpoint, player_flags, vehicle_flags,
 };
 use americasm_scripting::{ClientWorldOp, ScriptValue, decode_script_args};
-use americasm_voice::{AudioBackendMode, ListenerPose, LiveAudioConfig, LiveAudioEngine};
+use americasm_voice::{
+    AudioBackendMode, CameraListenerPose, LiveAudioConfig, LiveAudioEngine,
+};
 
 use crate::boot_spawn::{
     DEFAULT_SAVEFREE_SPAWN_POS, EngineBootOps, JustNoScriptHooks, SaveFreeBootMachine,
@@ -36,9 +40,12 @@ use crate::discovery::{
 };
 use crate::host_abi::{ValidatedHostAbi, is_host_ui_active};
 use crate::isolation::{is_mp_enabled, resolve_config_path, resolve_identity_key_path_for};
+use crate::keybinds::KeybindRegistry;
+use crate::netdump::{ClientNetdumpRecorder, NetdumpDirection};
 use crate::overlay_ui::{
-    COL_ACCENT_BLUE, DEFAULT_RP_PED_MODEL, InWorldHudSnapshot, LoadingStage, NametagRender,
-    OverlayCommand, RadarBlipRender, ResmonEntryRender, WorldMarkerRender, WorldTextRender,
+    COL_ACCENT_BLUE, CameraProjectionSnapshot, DEFAULT_RP_PED_MODEL, InWorldHudSnapshot,
+    LoadingStage, NametagRender, OverlayCommand, RadarBlipRender, ResmonEntryRender,
+    WorldMarkerRender, WorldTextRender,
 };
 use crate::pause_ui::{PauseUiHooks, pause_ui_hooks_enabled};
 use crate::stability_hooks::StabilityHooks;
@@ -419,6 +426,146 @@ pub fn init_voice_engine(
     }))
 }
 
+/// Post-handshake encrypted event advertising V3 client `Lmp3Capabilities::ALL_KNOWN.bits()`.
+pub const EVENT_LMP3_HELLO: &str = "__americasm:lmp3:hello";
+
+/// Server reply event carrying negotiated `Lmp3Capabilities::bits()` (ignored by legacy V2 servers).
+pub const EVENT_LMP3_ACK: &str = "__americasm:lmp3:ack";
+
+/// Encodes client `Lmp3Capabilities` for `"__americasm:lmp3:hello"` (`0x<hex>`).
+pub fn encode_lmp3_hello_payload(caps: Lmp3Capabilities) -> Vec<u8> {
+    format!("0x{:x}", caps.bits()).into_bytes()
+}
+
+/// Decodes a capability bitmask from `"__americasm:lmp3:ack"` payload bytes, supporting ASCII
+/// `0x<hex>`, ASCII decimal, 10-byte `L3` TLV, raw 8-byte LE `u64`, and encoded script args.
+pub fn parse_lmp3_caps_payload(payload: &[u8]) -> Option<Lmp3Capabilities> {
+    if payload.is_empty() {
+        return None;
+    }
+    if payload.len() == americasm_proto::LMP3_CAP_TLV_LEN
+        && payload[0..2] == americasm_proto::LMP3_CAP_TLV_MAGIC
+        && let Ok(caps) = decode_capability_tlv(payload)
+    {
+        return Some(caps);
+    }
+    if let Ok(text) = std::str::from_utf8(payload) {
+        let trimmed = text.trim();
+        if let Some(hex) = trimmed
+            .strip_prefix("0x")
+            .or_else(|| trimmed.strip_prefix("0X"))
+            && let Ok(bits) = u64::from_str_radix(hex, 16)
+        {
+            return Some(Lmp3Capabilities::from_raw(bits));
+        }
+        if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(bits) = trimmed.parse::<u64>()
+        {
+            return Some(Lmp3Capabilities::from_raw(bits));
+        }
+        if !trimmed.is_empty()
+            && trimmed.len() <= 16
+            && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+            && let Ok(bits) = u64::from_str_radix(trimmed, 16)
+        {
+            return Some(Lmp3Capabilities::from_raw(bits));
+        }
+    }
+    if payload.len() == 8 {
+        let raw = u64::from_le_bytes([
+            payload[0], payload[1], payload[2], payload[3], payload[4], payload[5], payload[6],
+            payload[7],
+        ]);
+        return Some(Lmp3Capabilities::from_raw(raw));
+    }
+    if let Ok(args) = decode_script_args(payload) {
+        match args.first() {
+            Some(ScriptValue::Int(v)) if *v >= 0 => {
+                return Some(Lmp3Capabilities::from_raw(*v as u64));
+            }
+            Some(ScriptValue::Str(s)) => return parse_lmp3_caps_payload(s.as_bytes()),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Applies an incoming `"__americasm:lmp3:ack"` payload against client `Lmp3Capabilities`.
+pub fn apply_lmp3_ack(
+    client_caps: Lmp3Capabilities,
+    payload: &[u8],
+) -> Option<ProtocolNegotiation> {
+    let server_caps = parse_lmp3_caps_payload(payload)?;
+    Some(negotiate_capabilities(client_caps, server_caps))
+}
+
+/// Counts active remote entities across OneSync scope tiers (`Near <= 40m`, `Mid <= 120m`, `Far <= 300m`).
+pub fn compute_scope_tier_counts(
+    local_pos: [f32; 3],
+    remote_peds: &[(PlayerId, PlayerState)],
+    remote_vehs: &[(NetEntityId, VehicleState)],
+) -> (u32, u32, u32) {
+    let mut near = 0u32;
+    let mut mid = 0u32;
+    let mut far = 0u32;
+    let mut classify = |pos: [f32; 3]| {
+        let dx = pos[0] - local_pos[0];
+        let dy = pos[1] - local_pos[1];
+        let dz = pos[2] - local_pos[2];
+        let d2 = dx * dx + dy * dy + dz * dz;
+        if !d2.is_finite() {
+            return;
+        }
+        if d2 <= 40.0 * 40.0 {
+            near += 1;
+        } else if d2 <= 120.0 * 120.0 {
+            mid += 1;
+        } else if d2 <= 300.0 * 300.0 {
+            far += 1;
+        }
+    };
+    for (_, st) in remote_peds {
+        classify(st.pos);
+    }
+    for (_, vst) in remote_vehs {
+        classify(vst.pos);
+    }
+    (near, mid, far)
+}
+
+/// Builds a 3D Voice v2 [`CameraListenerPose`] from a live `grcViewport` camera snapshot when
+/// available, falling back cleanly to the local player's position and heading.
+pub fn camera_listener_pose(
+    cam: Option<CameraProjectionSnapshot>,
+    fallback_pos: [f32; 3],
+    fallback_heading: f32,
+) -> CameraListenerPose {
+    if let Some(c) = cam
+        && c.cam_pos.iter().all(|v| v.is_finite())
+        && c.cam_fwd.iter().all(|v| v.is_finite())
+    {
+        let f = c.cam_fwd;
+        let len_sq = f[0] * f[0] + f[1] * f[1] + f[2] * f[2];
+        if len_sq > 1e-6 {
+            let inv = 1.0 / len_sq.sqrt();
+            let fwd = [f[0] * inv, f[1] * inv, f[2] * inv];
+            let world_up = [0.0f32, 0.0, 1.0];
+            let right = [
+                fwd[1] * world_up[2] - fwd[2] * world_up[1],
+                fwd[2] * world_up[0] - fwd[0] * world_up[2],
+                fwd[0] * world_up[1] - fwd[1] * world_up[0],
+            ];
+            let up = [
+                right[1] * fwd[2] - right[2] * fwd[1],
+                right[2] * fwd[0] - right[0] * fwd[2],
+                right[0] * fwd[1] - right[1] * fwd[0],
+            ];
+            return CameraListenerPose::new(c.cam_pos, fwd, right, up);
+        }
+    }
+    CameraListenerPose::from_pos_heading(fallback_pos, fallback_heading)
+}
+
 pub struct AsiRuntime {
     dll_dir: Option<PathBuf>,
     host_abi: Option<ValidatedHostAbi>,
@@ -477,6 +624,10 @@ pub struct AsiRuntime {
     active_speakers: HashMap<PlayerId, Instant>,
     script_to_native_blips: HashMap<u32, u32>,
     prev_control_keys_down: u16,
+    negotiated_lmp3_caps: Lmp3Capabilities,
+    keybinds: KeybindRegistry,
+    netdump: ClientNetdumpRecorder,
+    netdump_tick: u32,
 }
 
 // SAFETY: `AsiRuntime` is strictly synchronized behind the global `RUNTIME` `Mutex`.
@@ -547,6 +698,26 @@ impl AsiRuntime {
             active_speakers: HashMap::new(),
             script_to_native_blips: HashMap::new(),
             prev_control_keys_down: 0,
+            negotiated_lmp3_caps: Lmp3Capabilities::NONE,
+            keybinds: KeybindRegistry::new(),
+            netdump: ClientNetdumpRecorder::default(),
+            netdump_tick: 0,
+        }
+    }
+
+    fn data_mp_dir(&self) -> PathBuf {
+        self.effective_config_path()
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| crate::isolation::resolve_data_dir(self.dll_dir.as_deref()))
+    }
+
+    fn protocol_mode_label(&self) -> &'static str {
+        if self.negotiated_lmp3_caps.is_empty() {
+            "LMP2"
+        } else {
+            "LMP3"
         }
     }
 
@@ -593,12 +764,14 @@ impl AsiRuntime {
             .or(self.last_error.as_deref())
             .unwrap_or("");
         format!(
-            r#"{{"enabled":{},"attached":{},"discovery_source":"{}","title_base":"0x{:016x}","status":"{}","encrypted":{},"identity_id":"{}","character_locked":{},"local_player_id":{},"player_count":{},"max_players":{},"server_profile":"{}","rtt_ms":{},"rx_packets_per_sec":{},"server":"{}","masterlist_url":"{}","host_ui_active":{},"overlay_active":{},"voice_enabled":{},"voice_live":{},"voice_headless":{},"voice_ptt":{},"blips_swept":{},"world_sync_ready":{},"remote_peds":{},"remote_vehicles":{},"pause_ui_hooks":{},"pause_tabs_hidden":{},"map_rails_hidden":{},"pause_apps_blocked":{},"last_error":"{}"}}"#,
+            r#"{{"enabled":{},"attached":{},"discovery_source":"{}","title_base":"0x{:016x}","status":"{}","protocol":"{}","lmp3_caps":{},"encrypted":{},"identity_id":"{}","character_locked":{},"local_player_id":{},"player_count":{},"max_players":{},"server_profile":"{}","rtt_ms":{},"rx_packets_per_sec":{},"server":"{}","masterlist_url":"{}","host_ui_active":{},"overlay_active":{},"voice_enabled":{},"voice_live":{},"voice_headless":{},"voice_ptt":{},"blips_swept":{},"world_sync_ready":{},"remote_peds":{},"remote_vehicles":{},"pause_ui_hooks":{},"pause_tabs_hidden":{},"map_rails_hidden":{},"pause_apps_blocked":{},"last_error":"{}"}}"#,
             self.enabled,
             self.title.is_some(),
             source,
             base,
             sum.status.as_str(),
+            self.protocol_mode_label(),
+            self.negotiated_lmp3_caps.bits(),
             self.transport.is_encrypted(),
             escape_json(identity),
             self.character_locked,
@@ -1437,6 +1610,146 @@ fn drain_overlay_commands() {
                     rt.resources.resize_nui(width, height);
                 }
             }
+            OverlayCommand::NetdumpControl(mode) => {
+                if let Ok(mut rt) = runtime_lock().try_lock() {
+                    let start = mode.unwrap_or(!rt.netdump.is_active());
+                    if start {
+                        let hz = rt.transport.server_tick_hz().max(30);
+                        rt.netdump.start(hz);
+                        crate::diag_log::log("netdump_start", &format!("tick_hz={hz}"));
+                        crate::overlay_d3d12::push_console_log(format!(
+                            "NETDUMP STARTED (AMPCAP01 anonymized ring, {hz}Hz)"
+                        ));
+                    } else if rt.netdump.is_active() || !rt.netdump.is_empty() {
+                        let data_mp_dir = rt.data_mp_dir();
+                        match rt.netdump.stop_and_write(&data_mp_dir) {
+                            Ok((path, count)) => {
+                                let p = path.display().to_string();
+                                crate::diag_log::log(
+                                    "netdump_stop",
+                                    &format!("path={p} records={count}"),
+                                );
+                                crate::overlay_d3d12::push_console_log(format!(
+                                    "NETDUMP SAVED ({count} records): {p}"
+                                ));
+                            }
+                            Err(err) => {
+                                crate::overlay_d3d12::push_console_log(format!(
+                                    "NETDUMP SAVE FAILED: {err}"
+                                ));
+                            }
+                        }
+                    } else {
+                        crate::overlay_d3d12::push_console_log("NETDUMP IS NOT ACTIVE".to_owned());
+                    }
+                }
+            }
+            OverlayCommand::ListKeybinds => {
+                if let Ok(mut rt) = runtime_lock().try_lock() {
+                    if rt.keybinds.storage_path().is_none() {
+                        let dir = rt.data_mp_dir();
+                        rt.keybinds.configure_storage_dir(&dir);
+                        crate::overlay_input::sync_bound_vks(&rt.keybinds);
+                    }
+                    let binds = rt.keybinds.list();
+                    crate::overlay_d3d12::push_console_log(format!(
+                        "REGISTERED KEYBINDS ({}):",
+                        binds.len()
+                    ));
+                    for b in binds {
+                        crate::overlay_d3d12::push_console_log(format!(
+                            "  {:<18} key={:<8} default={:<8} ({})",
+                            b.action, b.bound_key, b.default_key, b.description
+                        ));
+                    }
+                }
+            }
+            OverlayCommand::BindKey { action, key } => {
+                if let Ok(mut rt) = runtime_lock().try_lock() {
+                    if rt.keybinds.storage_path().is_none() {
+                        let dir = rt.data_mp_dir();
+                        rt.keybinds.configure_storage_dir(&dir);
+                    }
+                    match rt.keybinds.rebind(&action, &key) {
+                        Ok(updated) => {
+                            crate::overlay_input::sync_bound_vks(&rt.keybinds);
+                            crate::diag_log::log(
+                                "keybind_updated",
+                                &format!("action={} key={}", updated.action, updated.bound_key),
+                            );
+                            crate::overlay_d3d12::push_console_log(format!(
+                                "BOUND '{}' -> {} (saved to keybinds.json)",
+                                updated.action, updated.bound_key
+                            ));
+                        }
+                        Err(err) => {
+                            crate::overlay_d3d12::push_console_log(format!("BIND ERROR: {err}"));
+                        }
+                    }
+                }
+            }
+            OverlayCommand::VoiceSetVolume {
+                player_id,
+                volume_x100,
+            } => {
+                if let Ok(mut rt) = runtime_lock().try_lock() {
+                    rt.ensure_voice_initialized();
+                    let gain = (f32::from(volume_x100) / 100.0).clamp(0.0, 2.0);
+                    if let Some(ref mut voice) = rt.voice {
+                        voice.set_player_volume(PlayerId(player_id), gain);
+                        crate::overlay_d3d12::push_console_log(format!(
+                            "VOICE VOLUME: PID {player_id} -> {:.2}x",
+                            gain
+                        ));
+                    } else {
+                        crate::overlay_d3d12::push_console_log("VOICE ENGINE DISABLED".to_owned());
+                    }
+                }
+            }
+            OverlayCommand::VoiceToggleMute { player_id } => {
+                if let Ok(mut rt) = runtime_lock().try_lock() {
+                    rt.ensure_voice_initialized();
+                    if let Some(ref mut voice) = rt.voice {
+                        let muted = voice.toggle_player_mute(PlayerId(player_id));
+                        let st = if muted { "MUTED" } else { "UNMUTED" };
+                        crate::overlay_d3d12::push_console_log(format!(
+                            "VOICE MUTE: PID {player_id} -> {st}"
+                        ));
+                    } else {
+                        crate::overlay_d3d12::push_console_log("VOICE ENGINE DISABLED".to_owned());
+                    }
+                }
+            }
+            OverlayCommand::VoiceSetVad(mode) => {
+                if let Ok(mut rt) = runtime_lock().try_lock() {
+                    rt.ensure_voice_initialized();
+                    if let Some(ref mut voice) = rt.voice {
+                        let next = mode.unwrap_or(!voice.vad_enabled());
+                        voice.set_vad_enabled(next);
+                        let st = if next { "ON" } else { "OFF" };
+                        crate::overlay_d3d12::push_console_log(format!(
+                            "VOICE ENERGY+ZCR VAD: {st}"
+                        ));
+                    } else {
+                        crate::overlay_d3d12::push_console_log("VOICE ENGINE DISABLED".to_owned());
+                    }
+                }
+            }
+            OverlayCommand::VoiceTest => {
+                if let Ok(mut rt) = runtime_lock().try_lock() {
+                    rt.ensure_voice_initialized();
+                    if let Some(ref mut voice) = rt.voice {
+                        voice.trigger_voice_test_tone();
+                        let st = voice.status();
+                        crate::overlay_d3d12::push_console_log(format!(
+                            "VOICE TEST TONE QUEUED (440Hz, playback_live={} headless={})",
+                            st.playback_live, st.headless
+                        ));
+                    } else {
+                        crate::overlay_d3d12::push_console_log("VOICE ENGINE DISABLED".to_owned());
+                    }
+                }
+            }
         }
     }
 }
@@ -1483,8 +1796,10 @@ fn export_diagnostics_from_runtime() {
         );
         let sum = rt.transport.summary();
         let network_summary = format!(
-            "status={} encrypted={} rtt_ms={} loss_pct={:.1} tick_hz={} players={}/{} remote_peds={} remote_vehicles={} fps={}",
+            "status={} proto={} lmp3_caps=0x{:x} encrypted={} rtt_ms={} loss_pct={:.1} tick_hz={} players={}/{} remote_peds={} remote_vehicles={} fps={}",
             sum.status.as_str(),
+            rt.protocol_mode_label(),
+            rt.negotiated_lmp3_caps.bits(),
             rt.transport.is_encrypted(),
             sum.rtt_ms,
             rt.transport.packet_loss_pct(),
@@ -1628,12 +1943,23 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
                 server_info,
             } => {
                 rt.pending_despawn_all = false;
+                rt.negotiated_lmp3_caps = Lmp3Capabilities::NONE;
                 rt.connected_at = Some(Instant::now());
                 rt.last_connected_server_name = server_info.name.clone();
                 rt.entered_world_notified = false;
                 rt.creator_auto_swapped = false;
                 rt.pending_open_creator = !rt.transport.character_locked();
                 rt.ensure_voice_initialized();
+                // Load persisted `<data-mp>\keybinds.json` and sync WndProc hotkeys.
+                let data_mp_dir = rt.data_mp_dir();
+                rt.keybinds.configure_storage_dir(&data_mp_dir);
+                crate::overlay_input::sync_bound_vks(&rt.keybinds);
+                // Advertise V3 LMP3 capabilities over the encrypted LMP2 channel.
+                // Legacy V2 servers ignore this event cleanly, keeping the client in LMP2 mode.
+                let hello_payload = encode_lmp3_hello_payload(Lmp3Capabilities::ALL_KNOWN);
+                let _ = rt
+                    .transport
+                    .send_net_event(EVENT_LMP3_HELLO, &hello_payload);
                 if let Some(server_addr) = rt.transport.server_addr() {
                     let cache_dir = rt
                         .effective_config_path()
@@ -1676,6 +2002,31 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
                 name,
                 payload,
             } => {
+                if sender_id == PlayerId::SERVER && name == EVENT_LMP3_ACK {
+                    if let Some(neg) = apply_lmp3_ack(Lmp3Capabilities::ALL_KNOWN, &payload) {
+                        rt.negotiated_lmp3_caps = neg.active_caps;
+                        crate::diag_log::log(
+                            "lmp3_negotiated",
+                            &format!(
+                                "mode={} version={} caps={}",
+                                rt.protocol_mode_label(),
+                                neg.negotiated_version,
+                                neg.active_caps
+                            ),
+                        );
+                    }
+                    continue;
+                }
+                if rt.netdump.is_active() {
+                    rt.netdump_tick = rt.netdump_tick.wrapping_add(1);
+                    rt.netdump.record(
+                        rt.netdump_tick,
+                        sender_id.raw(),
+                        NetdumpDirection::ServerToClient,
+                        0,
+                        &payload,
+                    );
+                }
                 if name == "cta:spawn:ServerRespawn"
                     && let Some(respawn) = parse_lua_server_respawn(&payload)
                 {
@@ -1737,6 +2088,7 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
                 }
                 mp_blip_allowlist_clear();
                 rt.active_speakers.clear();
+                rt.negotiated_lmp3_caps = Lmp3Capabilities::NONE;
                 rt.prev_control_keys_down = 0;
                 rt.connected_at = None;
                 rt.entered_world_notified = false;
@@ -2559,6 +2911,11 @@ fn run_script_tick_inner(paused: bool) {
                         }
                     })
                     .collect();
+                let (scope_near, scope_mid, scope_far) = compute_scope_tier_counts(
+                    lp.pos,
+                    &rt_ref.scratch_remote_peds,
+                    &rt_ref.scratch_remote_vehs,
+                );
                 crate::overlay_d3d12::update_hud_snapshot(InWorldHudSnapshot {
                     connection_status: sum.status.as_str().to_owned(),
                     server_name: sum.server_name,
@@ -2590,6 +2947,14 @@ fn run_script_tick_inner(paused: bool) {
                     nametags,
                     radar_blips: fallback_radar_blips,
                     resmon_entries,
+                    lmp3_caps: rt_ref.negotiated_lmp3_caps.bits(),
+                    local_pos: lp.pos,
+                    local_heading_deg: lp.heading.to_degrees().rem_euclid(360.0),
+                    scope_near_count: scope_near,
+                    scope_mid_count: scope_mid,
+                    scope_far_count: scope_far,
+                    netdump_active: rt_ref.netdump.is_active(),
+                    proton_fallback_commands: Vec::new(),
                 });
             }
 
@@ -2615,6 +2980,11 @@ fn run_script_tick_inner(paused: bool) {
                     nui_cache_dir,
                     rt_ref.dll_dir.clone(),
                 );
+                let webview2_ok = matches!(
+                    rt_ref.resources.nui().backend_mode(),
+                    NuiBackendMode::WebView2DirectComposition
+                );
+                crate::overlay_d3d12::sync_proton_fallback_webview2(webview2_ok);
             }
 
             // Tick sandboxed client Lua 5.4 resources at 20 Hz (`< 480 us` watchdog).
@@ -2718,13 +3088,23 @@ fn run_script_tick_inner(paused: bool) {
                         for &(pid, ref st) in &rt_ref.scratch_remote_peds {
                             rt_ref.scratch_speaker_positions.insert(pid, st.pos);
                         }
-                        let (sin_h, cos_h) = lp.heading.sin_cos();
-                        let listener = ListenerPose {
-                            pos: lp.pos,
-                            forward: [-sin_h, cos_h, 0.0],
-                            right: [cos_h, sin_h, 0.0],
+                        let live_cam = crate::overlay_d3d12::read_live_camera_snapshot(
+                            title.base,
+                            &title.world_3d_sync,
+                            false,
+                        );
+                        let listener = camera_listener_pose(live_cam, lp.pos, lp.heading);
+                        let local_occlusion = if (lp.flags & player_flags::IN_VEHICLE) != 0 {
+                            0.65
+                        } else {
+                            0.0
                         };
-                        let _ = voice.step_rx_mix(listener, &rt_ref.scratch_speaker_positions, now);
+                        let _ = voice.step_rx_mix_v2(
+                            listener,
+                            &rt_ref.scratch_speaker_positions,
+                            local_occlusion,
+                            now,
+                        );
                     }
                 }
             }

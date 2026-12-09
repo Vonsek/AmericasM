@@ -249,6 +249,7 @@ struct BridgeState {
     player_count: usize,
     player_positions: HashMap<PlayerId, [f32; 3]>,
     player_identifiers: HashMap<PlayerId, String>,
+    player_federated_identities: HashMap<PlayerId, Vec<String>>,
     player_headings: HashMap<PlayerId, f32>,
     player_healths: HashMap<PlayerId, f32>,
     player_in_vehicle: HashSet<PlayerId>,
@@ -308,6 +309,7 @@ impl Default for BridgeState {
             player_count: 0,
             player_positions: HashMap::new(),
             player_identifiers: HashMap::new(),
+            player_federated_identities: HashMap::new(),
             player_headings: HashMap::new(),
             player_healths: HashMap::new(),
             player_in_vehicle: HashSet::new(),
@@ -1282,6 +1284,14 @@ impl LuaScriptRuntime {
     /// Updates cached connected player cryptographic `cta:<hex>` identities for `GetPlayerIdentifier`.
     pub fn sync_player_identifiers(&self, identifiers: HashMap<PlayerId, String>) {
         self.bridge.lock().expect("bridge lock").player_identifiers = identifiers;
+    }
+
+    /// Updates cached connected player verified federated identity tokens for `GetPlayerIdentifiers`.
+    pub fn sync_player_federated_identities(&self, federated: HashMap<PlayerId, Vec<String>>) {
+        self.bridge
+            .lock()
+            .expect("bridge lock")
+            .player_federated_identities = federated;
     }
 
     /// Pre-populates cached ConVars for synchronous `GetConvar` / `GetConvarInt` reads.
@@ -2339,6 +2349,39 @@ impl LuaScriptRuntime {
                             Some(id) if !id.is_empty() => Ok(Value::String(lua.create_string(id)?)),
                             _ => Ok(Value::Nil),
                         }
+                    })?,
+                )?;
+            }
+            {
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "GetPlayerIdentifiers",
+                    lua.create_function(move |lua, raw_pid: Value| {
+                        let tbl = lua.create_table()?;
+                        let Ok(pid) = parse_lua_player_id(raw_pid) else {
+                            return Ok(tbl);
+                        };
+                        let ids: Vec<String> = {
+                            let br = bridge.lock().expect("bridge lock");
+                            let mut out = Vec::new();
+                            if let Some(primary) = br.player_identifiers.get(&pid)
+                                && !primary.is_empty()
+                            {
+                                out.push(primary.clone());
+                            }
+                            if let Some(extra) = br.player_federated_identities.get(&pid) {
+                                for tok in extra {
+                                    if !tok.is_empty() && !out.contains(tok) {
+                                        out.push(tok.clone());
+                                    }
+                                }
+                            }
+                            out
+                        };
+                        for (idx, id) in ids.into_iter().enumerate() {
+                            tbl.set(idx + 1, id)?;
+                        }
+                        Ok(tbl)
                     })?,
                 )?;
             }

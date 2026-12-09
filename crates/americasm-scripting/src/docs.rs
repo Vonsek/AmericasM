@@ -256,6 +256,19 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         example: "local ctaId = GetPlayerIdentifier(source)",
     },
     ApiDocEntry {
+        name: "GetPlayerIdentifiers",
+        category: "Players",
+        side: "server",
+        summary: "Returns an array of all verified identifiers for a connected player: the primary `cta:<hex>` Ed25519 identity followed by any verified federated identity tokens (`discord:...`, `steam:...`, `github:...`, `sso:...`).",
+        params: &[ApiParamDoc {
+            name: "playerId",
+            lua_type: "integer",
+            description: "Connected player ID (`1..=65535`).",
+        }],
+        returns: "string[]",
+        example: "local ids = GetPlayerIdentifiers(source)",
+    },
+    ApiDocEntry {
         name: "GetPlayerCoords",
         category: "Players",
         side: "shared",

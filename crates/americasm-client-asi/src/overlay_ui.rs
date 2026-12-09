@@ -447,6 +447,7 @@ pub enum HitAction {
     ToggleHideFull,
     ToggleHideEmpty,
     FocusDirectConnect,
+    FocusSearch,
     ClickConnectButton,
     ClickRefresh,
     ClickQuit,
@@ -488,6 +489,28 @@ pub enum OverlayCommand {
         width: u32,
         height: u32,
     },
+    /// Toggle or explicitly start/stop anonymized `AMPCAP01` client netdump recorder (`F8 netdump`).
+    NetdumpControl(Option<bool>),
+    /// List registered `RegisterKeyMapping` actions (`F8 binds`).
+    ListKeybinds,
+    /// Remap a keybind action (`F8 bind <action> <key>`).
+    BindKey {
+        action: String,
+        key: String,
+    },
+    /// Set per-player Voice v2 volume multiplier (`volume_x100` in `0..=200`, `F8 voice_vol`).
+    VoiceSetVolume {
+        player_id: u16,
+        volume_x100: u16,
+    },
+    /// Toggle per-player Voice v2 mute (`F8 voice_mute <pid>`).
+    VoiceToggleMute {
+        player_id: u16,
+    },
+    /// Toggle or explicitly enable/disable Energy+ZCR VAD (`F8 voice_vad [on|off]`).
+    VoiceSetVad(Option<bool>),
+    /// Play a short 440 Hz stereo audio test burst (`F8 voice_test`).
+    VoiceTest,
 }
 
 /// Live camera projection state sampled from `grcViewport` for native-framerate 3D overlays.
@@ -581,6 +604,32 @@ pub struct InWorldHudSnapshot {
     pub nametags: Vec<NametagRender>,
     pub radar_blips: Vec<RadarBlipRender>,
     pub resmon_entries: Vec<ResmonEntryRender>,
+    /// Negotiated LMP3 capability bitmask (`0` = legacy `LMP2`, non-zero = `LMP3`).
+    pub lmp3_caps: u64,
+    /// Local player world position `(x, y, z)` for `F8 devhud`.
+    pub local_pos: [f32; 3],
+    /// Local player heading in degrees `[0, 360)` for `F8 devhud`.
+    pub local_heading_deg: f32,
+    /// OneSync scope tier counts around local player (`Near <= 40m`, `Mid <= 120m`, `Far <= 300m`).
+    pub scope_near_count: u32,
+    pub scope_mid_count: u32,
+    pub scope_far_count: u32,
+    /// `true` while `F8 netdump` is actively recording anonymized `AMPCAP01` frames.
+    pub netdump_active: bool,
+    /// Native DX12 fallback render commands emitted by `ProtonFallbackBridge` when WebView2 is absent.
+    pub proton_fallback_commands: Vec<americasm_nui::FallbackRenderCommand>,
+}
+
+impl InWorldHudSnapshot {
+    /// Returns `"LMP3"` when LMP3 capabilities were negotiated, or `"LMP2"` in fallback mode.
+    #[inline]
+    pub const fn protocol_mode_label(&self) -> &'static str {
+        if self.lmp3_caps != 0 {
+            "LMP3"
+        } else {
+            "LMP2"
+        }
+    }
 }
 
 /// CPU-side RGBA8 overlay framebuffer rendered cleanly with zero gradients.
@@ -860,6 +909,9 @@ pub struct StandaloneOverlayUi {
     pub direct_connect: String,
     pub direct_connect_focused: bool,
     pub direct_connect_select_all: bool,
+    pub search_query: String,
+    pub search_focused: bool,
+    pub search_select_all: bool,
     pub selected_row: Option<usize>,
     pub scroll_offset: usize,
     pub favorites: HashSet<String>,
@@ -887,6 +939,7 @@ pub struct StandaloneOverlayUi {
     pub cached_status_summary: String,
     pub resmon_hud_open: bool,
     pub netgraph_open: bool,
+    pub devhud_open: bool,
     pub cached_resmon_entries: Vec<ResmonEntryRender>,
     pub scoreboard_open: bool,
     pub creator_open: bool,
@@ -916,6 +969,9 @@ impl StandaloneOverlayUi {
             direct_connect: String::new(),
             direct_connect_focused: false,
             direct_connect_select_all: false,
+            search_query: String::new(),
+            search_focused: false,
+            search_select_all: false,
             selected_row: None,
             scroll_offset: 0,
             favorites: HashSet::new(),
@@ -946,6 +1002,7 @@ impl StandaloneOverlayUi {
                 .to_owned(),
             resmon_hud_open: false,
             netgraph_open: false,
+            devhud_open: false,
             cached_resmon_entries: Vec::new(),
             scoreboard_open: false,
             creator_open: false,
@@ -1157,6 +1214,84 @@ impl StandaloneOverlayUi {
                 self.push_console_log(format!("NETGRAPH TELEMETRY: {state_str}"));
                 None
             }
+            "devhud" => {
+                match rest.to_ascii_lowercase().as_str() {
+                    "on" | "1" | "show" => self.devhud_open = true,
+                    "off" | "0" | "hide" => self.devhud_open = false,
+                    _ => self.devhud_open = !self.devhud_open,
+                }
+                let state_str = if self.devhud_open { "ON" } else { "OFF" };
+                self.push_console_log(format!("DEVHUD OVERLAY: {state_str}"));
+                None
+            }
+            "netdump" => {
+                let mode = match rest.to_ascii_lowercase().as_str() {
+                    "start" | "on" | "1" => Some(true),
+                    "stop" | "off" | "0" => Some(false),
+                    "" => None,
+                    _ => {
+                        self.push_console_log("USAGE: NETDUMP [START|STOP]");
+                        return None;
+                    }
+                };
+                Some(OverlayCommand::NetdumpControl(mode))
+            }
+            "binds" => Some(OverlayCommand::ListKeybinds),
+            "bind" => {
+                let mut parts = rest.split_whitespace();
+                let (Some(action), Some(key)) = (parts.next(), parts.next()) else {
+                    self.push_console_log("USAGE: BIND <ACTION> <KEY>");
+                    return None;
+                };
+                Some(OverlayCommand::BindKey {
+                    action: action.to_owned(),
+                    key: key.to_owned(),
+                })
+            }
+            "voice_vol" => {
+                let mut parts = rest.split_whitespace();
+                let (Some(pid_str), Some(vol_str)) = (parts.next(), parts.next()) else {
+                    self.push_console_log("USAGE: VOICE_VOL <PID> <0.0..2.0>");
+                    return None;
+                };
+                let Ok(player_id) = pid_str.parse::<u16>() else {
+                    self.push_console_log("VOICE_VOL ERROR: INVALID PLAYER ID");
+                    return None;
+                };
+                let Ok(vol) = vol_str.parse::<f32>() else {
+                    self.push_console_log("VOICE_VOL ERROR: INVALID VOLUME (0.0..2.0)");
+                    return None;
+                };
+                if !vol.is_finite() || !(0.0..=2.0).contains(&vol) {
+                    self.push_console_log("VOICE_VOL ERROR: VOLUME MUST BE IN 0.0..2.0");
+                    return None;
+                }
+                let volume_x100 = (vol * 100.0).round() as u16;
+                Some(OverlayCommand::VoiceSetVolume {
+                    player_id,
+                    volume_x100,
+                })
+            }
+            "voice_mute" => {
+                let Ok(player_id) = rest.parse::<u16>() else {
+                    self.push_console_log("USAGE: VOICE_MUTE <PID>");
+                    return None;
+                };
+                Some(OverlayCommand::VoiceToggleMute { player_id })
+            }
+            "voice_vad" => {
+                let mode = match rest.to_ascii_lowercase().as_str() {
+                    "on" | "1" | "true" => Some(true),
+                    "off" | "0" | "false" => Some(false),
+                    "" => None,
+                    _ => {
+                        self.push_console_log("USAGE: VOICE_VAD [ON|OFF]");
+                        return None;
+                    }
+                };
+                Some(OverlayCommand::VoiceSetVad(mode))
+            }
+            "voice_test" => Some(OverlayCommand::VoiceTest),
             "diag" | "diagnostics" => {
                 self.push_console_log("EXPORTING REDACTED DIAGNOSTICS REPORT...");
                 Some(OverlayCommand::ExportDiagnostics)
@@ -1200,7 +1335,7 @@ impl StandaloneOverlayUi {
             }
             "help" => {
                 self.push_console_log(
-                    "COMMANDS: CONNECT <HOST> | DISCONNECT | STATUS | NETGRAPH [ON|OFF] | RESMON [ON|OFF] | DIAG | SAY <MSG> | CLEAR | QUIT",
+                    "COMMANDS: CONNECT <HOST> | DISCONNECT | STATUS | NETGRAPH | DEVHUD | NETDUMP [START|STOP] | RESMON | DIAG | BINDS | BIND <ACT> <KEY> | VOICE_VOL <PID> <0..2> | VOICE_MUTE <PID> | VOICE_VAD [ON|OFF] | VOICE_TEST | SAY <MSG> | CLEAR | QUIT",
                 );
                 None
             }
@@ -1398,7 +1533,7 @@ impl StandaloneOverlayUi {
             fav_keys.insert(normalize_server_endpoint(f).to_ascii_lowercase());
         }
         let filter = ServerFilter {
-            query: String::new(),
+            query: self.search_query.clone(),
             profile: None,
             favorites_only: self.tab == BrowserTab::Favorites,
             hide_full: self.hide_full,
@@ -1427,6 +1562,7 @@ impl StandaloneOverlayUi {
         self.loading_resource_total = 0;
         self.disconnect_card = None;
         self.direct_connect_focused = false;
+        self.search_focused = false;
         self.chat_open = false;
     }
 
@@ -1449,6 +1585,7 @@ impl StandaloneOverlayUi {
         self.loading_started_at = None;
         self.disconnect_card = None;
         self.direct_connect_focused = false;
+        self.search_focused = false;
         self.chat_open = false;
     }
 
@@ -1541,6 +1678,10 @@ impl StandaloneOverlayUi {
             self.direct_connect_focused = false;
             self.direct_connect_select_all = false;
         }
+        if !matches!(hit, Some(HitAction::FocusSearch)) {
+            self.search_focused = false;
+            self.search_select_all = false;
+        }
 
         match hit? {
             HitAction::SelectTab(tab) => {
@@ -1562,6 +1703,11 @@ impl StandaloneOverlayUi {
             HitAction::FocusDirectConnect => {
                 self.direct_connect_focused = true;
                 self.direct_connect_select_all = false;
+                None
+            }
+            HitAction::FocusSearch => {
+                self.search_focused = true;
+                self.search_select_all = false;
                 None
             }
             HitAction::ClickRefresh => Some(OverlayCommand::RefreshDirectory),
@@ -1718,7 +1864,16 @@ impl StandaloneOverlayUi {
             }
             return;
         }
-        if self.screen == OverlayScreen::StartupBrowser && self.direct_connect_focused {
+        if self.screen == OverlayScreen::StartupBrowser && self.search_focused {
+            if self.search_select_all {
+                self.search_query.clear();
+                self.search_select_all = false;
+            }
+            if self.search_query.len() < 64 {
+                self.search_query.push(ch);
+                self.scroll_offset = 0;
+            }
+        } else if self.screen == OverlayScreen::StartupBrowser && self.direct_connect_focused {
             if self.direct_connect_select_all {
                 self.direct_connect.clear();
                 self.direct_connect_select_all = false;
@@ -1759,7 +1914,19 @@ impl StandaloneOverlayUi {
             }
             return;
         }
-        if self.screen == OverlayScreen::StartupBrowser && self.direct_connect_focused {
+        if self.screen == OverlayScreen::StartupBrowser && self.search_focused {
+            if self.search_select_all {
+                self.search_query.clear();
+                self.search_select_all = false;
+            }
+            for ch in sanitized.chars() {
+                if self.search_query.len() >= 64 {
+                    break;
+                }
+                self.search_query.push(ch);
+            }
+            self.scroll_offset = 0;
+        } else if self.screen == OverlayScreen::StartupBrowser && self.direct_connect_focused {
             if self.direct_connect_select_all {
                 self.direct_connect.clear();
                 self.direct_connect_select_all = false;
@@ -1790,7 +1957,9 @@ impl StandaloneOverlayUi {
             self.console_select_all = true;
             return;
         }
-        if self.screen == OverlayScreen::StartupBrowser && self.direct_connect_focused {
+        if self.screen == OverlayScreen::StartupBrowser && self.search_focused {
+            self.search_select_all = true;
+        } else if self.screen == OverlayScreen::StartupBrowser && self.direct_connect_focused {
             self.direct_connect_select_all = true;
         } else if self.screen == OverlayScreen::InWorld && self.chat_open {
             self.chat_select_all = true;
@@ -1808,7 +1977,15 @@ impl StandaloneOverlayUi {
             }
             return;
         }
-        if self.screen == OverlayScreen::StartupBrowser && self.direct_connect_focused {
+        if self.screen == OverlayScreen::StartupBrowser && self.search_focused {
+            if self.search_select_all {
+                self.search_query.clear();
+                self.search_select_all = false;
+            } else {
+                self.search_query.pop();
+            }
+            self.scroll_offset = 0;
+        } else if self.screen == OverlayScreen::StartupBrowser && self.direct_connect_focused {
             if self.direct_connect_select_all {
                 self.direct_connect.clear();
                 self.direct_connect_select_all = false;
@@ -1873,6 +2050,8 @@ impl StandaloneOverlayUi {
             OverlayScreen::StartupBrowser => {
                 self.direct_connect_focused = false;
                 self.direct_connect_select_all = false;
+                self.search_focused = false;
+                self.search_select_all = false;
                 None
             }
             _ => None,
@@ -2289,10 +2468,56 @@ impl StandaloneOverlayUi {
         );
         self.hit_rects.push((quit_rect, HitAction::ClickQuit));
 
-        // Main server catalog table.
+        // Main server catalog search bar + table (Flat Industrial Design #2, 0 gradients).
         let list_x = sidebar_w + 20;
-        let list_y = top_h + 20;
         let list_w = (w - list_x - 20).max(200);
+        let search_rect = HitRect::new(list_x, top_h + 18, list_w, 34);
+        let search_bg = if search_rect.contains(self.cursor_x, self.cursor_y) {
+            COL_BG_HOVER
+        } else {
+            COL_BG_ROW_ALT
+        };
+        canvas.fill_rect(
+            search_rect.x,
+            search_rect.y,
+            search_rect.w,
+            search_rect.h,
+            search_bg,
+        );
+        canvas.stroke_rect(
+            search_rect.x,
+            search_rect.y,
+            search_rect.w,
+            search_rect.h,
+            if self.search_focused { 2 } else { 1 },
+            if self.search_focused {
+                COL_ACCENT_BLUE
+            } else {
+                COL_BORDER
+            },
+        );
+        let (search_text, search_col) = if self.search_query.is_empty() {
+            (
+                "Search servers by name, tags, or region...",
+                COL_TEXT_MUTED,
+            )
+        } else {
+            (self.search_query.as_str(), COL_TEXT_PRIMARY)
+        };
+        let (_, search_th) = OverlayCanvas::measure_text(search_text, OverlayFont::Outfit, 14, 500);
+        canvas.draw_text_clipped(
+            search_rect.x + 12,
+            search_rect.y + (search_rect.h - search_th) / 2,
+            (search_rect.w - 24).max(40),
+            search_text,
+            OverlayFont::Outfit,
+            14,
+            500,
+            search_col,
+        );
+        self.hit_rects.push((search_rect, HitAction::FocusSearch));
+
+        let list_y = top_h + 62;
         let hdr_h = 34;
 
         canvas.fill_rect(list_x, list_y, list_w, hdr_h, COL_BG_SURFACE);
@@ -2784,8 +3009,10 @@ impl StandaloneOverlayUi {
         } else {
             0.0
         };
+        let netdump_tag = if hud.netdump_active { " | REC" } else { "" };
         let line = format!(
-            "NET  PING {}ms | LOSS {:.1}% | TICK {}Hz | P:{} V:{} O:{} | FPS {}",
+            "NET {} | PING {}ms | LOSS {:.1}% | TICK {}Hz | P:{} V:{} O:{} | FPS {}{}",
+            hud.protocol_mode_label(),
             hud.rtt_ms,
             loss,
             hud.server_tick_hz,
@@ -2793,6 +3020,7 @@ impl StandaloneOverlayUi {
             hud.active_remote_vehicles,
             hud.active_remote_props,
             hud.fps,
+            netdump_tag,
         );
         let (tw, th) = OverlayCanvas::measure_text(&line, OverlayFont::Consolas, 12, 600);
         let strip_w = (tw + 24).clamp(320, (w - 40).max(320));
@@ -2820,6 +3048,241 @@ impl StandaloneOverlayUi {
             600,
             COL_TEXT_PRIMARY,
         );
+    }
+
+    /// Renders a compact Flat Industrial `devhud` developer telemetry strip in the top-center
+    /// (zero gradients), showing local coords `(x, y, z, heading)`, active remote ped/vehicle/prop
+    /// counts, OneSync scope tier counts (`Near 40m / Mid 120m / Far 300m`), and active `LMP2/LMP3`.
+    fn render_devhud_strip(&self, canvas: &mut OverlayCanvas, hud: &InWorldHudSnapshot) {
+        let w = canvas.width as i32;
+        let line1 = format!(
+            "DEVHUD {} | POS ({:.1}, {:.1}, {:.1}) HDG {:.0}°",
+            hud.protocol_mode_label(),
+            hud.local_pos[0],
+            hud.local_pos[1],
+            hud.local_pos[2],
+            hud.local_heading_deg,
+        );
+        let line2 = format!(
+            "ENT P:{} V:{} O:{} | SCOPE N40:{} M120:{} F300:{}",
+            hud.active_remote_peds,
+            hud.active_remote_vehicles,
+            hud.active_remote_props,
+            hud.scope_near_count,
+            hud.scope_mid_count,
+            hud.scope_far_count,
+        );
+        let (w1, _) = OverlayCanvas::measure_text(&line1, OverlayFont::Consolas, 12, 600);
+        let (w2, _) = OverlayCanvas::measure_text(&line2, OverlayFont::Consolas, 12, 500);
+        let strip_w = (w1.max(w2) + 28).clamp(360, (w - 40).max(360));
+        let strip_h = 46;
+        let sx = ((w - strip_w) / 2).max(20);
+        let sy = 16;
+
+        canvas.fill_rect(sx, sy, strip_w, strip_h, COL_BG_APP);
+        canvas.stroke_rect(sx, sy, strip_w, strip_h, 1, COL_CONSOLE_BORDER);
+        let proto_col = if hud.lmp3_caps != 0 {
+            COL_STATUS_ONLINE
+        } else {
+            COL_ACCENT_BLUE
+        };
+        canvas.fill_rect(sx, sy, 3, strip_h, proto_col);
+        canvas.draw_text_clipped(
+            sx + 10,
+            sy + 6,
+            (strip_w - 18).max(20),
+            &line1,
+            OverlayFont::Consolas,
+            12,
+            600,
+            COL_TEXT_PRIMARY,
+        );
+        canvas.draw_text_clipped(
+            sx + 10,
+            sy + 24,
+            (strip_w - 18).max(20),
+            &line2,
+            OverlayFont::Consolas,
+            12,
+            500,
+            COL_TEXT_MUTED,
+        );
+    }
+
+    /// Renders native DX12 fallback UI commands emitted by `americasm_nui::ProtonFallbackBridge`
+    /// when Edge WebView2 is absent (e.g. Wine/Proton/Steam Deck), using Flat Industrial styling.
+    fn render_proton_fallback_commands(
+        &self,
+        canvas: &mut OverlayCanvas,
+        commands: &[americasm_nui::FallbackRenderCommand],
+    ) {
+        use americasm_nui::{FallbackRenderCommand, NotificationSeverity};
+
+        let w = canvas.width as i32;
+        let h = canvas.height as i32;
+        let mut banner_y = 74;
+        let mut toast_y = (h - 110).max(100);
+
+        for cmd in commands {
+            match cmd {
+                FallbackRenderCommand::DrawBanner(banner) => {
+                    let bw = 380.min((w - 40).max(200));
+                    let bh = 42;
+                    let bx = (w - bw - 20).max(20);
+                    let accent = [
+                        ((banner.accent_rgba >> 24) & 0xFF) as u8,
+                        ((banner.accent_rgba >> 16) & 0xFF) as u8,
+                        ((banner.accent_rgba >> 8) & 0xFF) as u8,
+                        (banner.accent_rgba & 0xFF).max(200) as u8,
+                    ];
+                    canvas.fill_rect(bx, banner_y, bw, bh, COL_BG_SURFACE);
+                    canvas.stroke_rect(bx, banner_y, bw, bh, 1, COL_BORDER);
+                    canvas.fill_rect(bx, banner_y, 4, bh, accent);
+                    canvas.draw_text_clipped(
+                        bx + 12,
+                        banner_y + 5,
+                        bw - 20,
+                        &banner.title,
+                        OverlayFont::Outfit,
+                        13,
+                        600,
+                        COL_TEXT_PRIMARY,
+                    );
+                    if !banner.subtitle.is_empty() {
+                        canvas.draw_text_clipped(
+                            bx + 12,
+                            banner_y + 22,
+                            bw - 20,
+                            &banner.subtitle,
+                            OverlayFont::Consolas,
+                            11,
+                            500,
+                            COL_TEXT_MUTED,
+                        );
+                    }
+                    banner_y += bh + 8;
+                }
+                FallbackRenderCommand::DrawToast(toast) => {
+                    let tw = 340.min((w - 40).max(200));
+                    let th = 42;
+                    let tx = (w - tw - 20).max(20);
+                    let accent = match toast.severity {
+                        NotificationSeverity::Info => COL_ACCENT_BLUE,
+                        NotificationSeverity::Success => COL_STATUS_ONLINE,
+                        NotificationSeverity::Warning => COL_STATUS_WARN,
+                        NotificationSeverity::Error => COL_DANGER,
+                    };
+                    canvas.fill_rect(tx, toast_y, tw, th, COL_BG_SURFACE);
+                    canvas.stroke_rect(tx, toast_y, tw, th, 1, COL_BORDER);
+                    canvas.fill_rect(tx, toast_y, 4, th, accent);
+                    canvas.draw_text_clipped(
+                        tx + 12,
+                        toast_y + 5,
+                        tw - 20,
+                        &toast.title,
+                        OverlayFont::Outfit,
+                        13,
+                        600,
+                        COL_TEXT_PRIMARY,
+                    );
+                    canvas.draw_text_clipped(
+                        tx + 12,
+                        toast_y + 22,
+                        tw - 20,
+                        &toast.body,
+                        OverlayFont::SegoeUi,
+                        12,
+                        400,
+                        COL_TEXT_MUTED,
+                    );
+                    toast_y = (toast_y - th - 8).max(80);
+                }
+                FallbackRenderCommand::DrawChatLog { open, entries } => {
+                    if !open && entries.is_empty() {
+                        continue;
+                    }
+                    let cw = 420.min((w - 40).max(220));
+                    let visible = entries.len().min(6);
+                    let ch = 26 + (visible.max(1) as i32) * 18;
+                    let cx = 20;
+                    let cy = 84;
+                    canvas.fill_rect(cx, cy, cw, ch, COL_BG_APP);
+                    canvas.stroke_rect(cx, cy, cw, ch, 1, COL_BORDER);
+                    let hdr = if *open {
+                        "PROTON FALLBACK CHAT (OPEN)"
+                    } else {
+                        "PROTON FALLBACK CHAT"
+                    };
+                    canvas.draw_text_clipped(
+                        cx + 10,
+                        cy + 5,
+                        cw - 20,
+                        hdr,
+                        OverlayFont::Consolas,
+                        11,
+                        600,
+                        COL_ACCENT_BLUE,
+                    );
+                    let start = entries.len().saturating_sub(visible);
+                    for (i, msg) in entries[start..].iter().enumerate() {
+                        let line = format!("[{}] {}: {}", msg.channel, msg.sender, msg.text);
+                        canvas.draw_text_clipped(
+                            cx + 10,
+                            cy + 22 + (i as i32) * 18,
+                            cw - 20,
+                            &line,
+                            OverlayFont::Consolas,
+                            12,
+                            400,
+                            COL_TEXT_PRIMARY,
+                        );
+                    }
+                }
+                FallbackRenderCommand::DrawServerBrowser {
+                    entries,
+                    selected_index,
+                } => {
+                    let bw = 460.min((w - 40).max(240));
+                    let rows = entries.len().min(6);
+                    let bh = 30 + (rows.max(1) as i32) * 22;
+                    let bx = ((w - bw) / 2).max(20);
+                    let by = ((h - bh) / 2).max(60);
+                    canvas.fill_rect(bx, by, bw, bh, COL_BG_APP);
+                    canvas.stroke_rect(bx, by, bw, bh, 1, COL_BORDER);
+                    canvas.draw_text_clipped(
+                        bx + 10,
+                        by + 6,
+                        bw - 20,
+                        "SERVERS (PROTON DX12 FALLBACK)",
+                        OverlayFont::Outfit,
+                        13,
+                        600,
+                        COL_TEXT_PRIMARY,
+                    );
+                    for (i, srv) in entries.iter().take(rows).enumerate() {
+                        let ry = by + 28 + (i as i32) * 22;
+                        if i == *selected_index {
+                            canvas.fill_rect(bx + 2, ry - 2, bw - 4, 20, COL_BG_HOVER);
+                        }
+                        let row_txt = format!(
+                            "{}  ({}/{})  {}",
+                            srv.name, srv.players, srv.max_players, srv.endpoint
+                        );
+                        canvas.draw_text_clipped(
+                            bx + 10,
+                            ry,
+                            bw - 20,
+                            &row_txt,
+                            OverlayFont::Consolas,
+                            12,
+                            500,
+                            COL_TEXT_PRIMARY,
+                        );
+                    }
+                }
+                FallbackRenderCommand::UpdateCursor { .. } => {}
+            }
+        }
     }
 
     /// Renders a crisp Flat Industrial resmon HUD strip in the top-left corner (zero gradients).
@@ -2931,6 +3394,16 @@ impl StandaloneOverlayUi {
         // 0c. Flat Industrial Netgraph Telemetry Strip (toggled via F8 `netgraph` command, zero gradients).
         if self.netgraph_open {
             self.render_netgraph_strip(canvas, hud);
+        }
+
+        // 0d. Flat Industrial Developer HUD Strip (toggled via F8 `devhud` command, zero gradients).
+        if self.devhud_open {
+            self.render_devhud_strip(canvas, hud);
+        }
+
+        // 0e. Native DX12 Proton/Wine NUI fallback render commands (when Edge WebView2 is absent).
+        if !hud.proton_fallback_commands.is_empty() {
+            self.render_proton_fallback_commands(canvas, &hud.proton_fallback_commands);
         }
 
         // 1. Top-Right Cash / Bank Money HUD (state-bag driven; hidden if economy off).

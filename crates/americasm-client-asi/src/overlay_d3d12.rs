@@ -11,9 +11,12 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use americasm_hook::{EntryDetour, HookRegs};
+use americasm_nui::{
+    FallbackRenderMode, NotificationSeverity, ProtonFallbackBridge, detect_host_runtime_env,
+};
 
 use crate::discovery::{ResolvedWorld3dSync, is_readable_range};
 use crate::host_abi::is_host_ui_active;
@@ -310,25 +313,76 @@ struct SharedOverlayState {
     canvas: OverlayCanvas,
     hud: InWorldHudSnapshot,
     pending_commands: Vec<OverlayCommand>,
+    proton_bridge: ProtonFallbackBridge,
 }
 
 static OVERLAY_STATE: OnceLock<Mutex<SharedOverlayState>> = OnceLock::new();
 
 fn overlay_state_lock() -> &'static Mutex<SharedOverlayState> {
     OVERLAY_STATE.get_or_init(|| {
+        let host_env = detect_host_runtime_env();
+        let bridge = ProtonFallbackBridge::new(host_env, false);
         Mutex::new(SharedOverlayState {
             ui: StandaloneOverlayUi::new(crate::discovery::default_masterlist_url()),
             input: InputTracker::default(),
             canvas: OverlayCanvas::new(1280, 720),
             hud: InWorldHudSnapshot::default(),
             pending_commands: Vec::new(),
+            proton_bridge: bridge,
         })
     })
 }
 
-/// Updates the in-world HUD snapshot pushed from the script tick thread.
-pub fn update_hud_snapshot(snapshot: InWorldHudSnapshot) {
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis().min(u128::from(u64::MAX)) as u64)
+}
+
+/// Updates the `ProtonFallbackBridge` WebView2 availability flag so that under Wine/Proton
+/// when WebView2 is absent (`mode=ProtonNativeDx12Fallback`), NUI banners/chat/toasts/focus
+/// render automatically through the native DX12 overlay.
+pub fn sync_proton_fallback_webview2(webview2_available: bool) {
     if let Ok(mut st) = overlay_state_lock().try_lock() {
+        let host_env = detect_host_runtime_env();
+        let desired = americasm_nui::select_fallback_render_mode(host_env, webview2_available);
+        if st.proton_bridge.mode() != desired {
+            st.proton_bridge = ProtonFallbackBridge::new(host_env, webview2_available);
+            if st.proton_bridge.is_proton_dx12_fallback() {
+                st.proton_bridge.set_banner(
+                    "proton_mode",
+                    "Proton Native DX12 NUI Fallback",
+                    "WebView2 absent — rendering NUI overlays via DX12",
+                    0x2F80_EDFF,
+                );
+            }
+            crate::diag_log::log(
+                "nui_proton_fallback",
+                &format!("env={host_env} webview2={webview2_available} mode={desired}"),
+            );
+        }
+    }
+}
+
+/// Returns the active [`FallbackRenderMode`] tracked by the DX12 overlay's [`ProtonFallbackBridge`].
+pub fn proton_fallback_mode() -> FallbackRenderMode {
+    overlay_state_lock()
+        .try_lock()
+        .map_or(FallbackRenderMode::HeadlessFallback, |st| {
+            st.proton_bridge.mode()
+        })
+}
+
+/// Updates the in-world HUD snapshot pushed from the script tick thread, automatically attaching
+/// native DX12 [`ProtonFallbackBridge::build_render_commands`] when `ProtonNativeDx12Fallback`
+/// is active.
+pub fn update_hud_snapshot(mut snapshot: InWorldHudSnapshot) {
+    if let Ok(mut st) = overlay_state_lock().try_lock() {
+        if st.proton_bridge.is_proton_dx12_fallback() && snapshot.proton_fallback_commands.is_empty()
+        {
+            snapshot.proton_fallback_commands =
+                st.proton_bridge.build_render_commands(now_unix_ms());
+        }
         st.hud = snapshot;
     }
 }
@@ -385,6 +439,13 @@ pub fn push_console_log(line: String) {
 /// Appends a chat line received from the server into the standalone overlay chat box.
 pub fn push_incoming_chat(line: String) {
     if let Ok(mut st) = overlay_state_lock().try_lock() {
+        if st.proton_bridge.is_proton_dx12_fallback() {
+            let (sender, msg) = line
+                .split_once(':')
+                .map_or(("Server", line.as_str()), |(s, m)| (s.trim(), m.trim()));
+            st.proton_bridge
+                .push_chat(sender, "global", msg, now_unix_ms());
+        }
         st.ui.push_chat_line(line);
     }
 }
@@ -413,6 +474,15 @@ pub fn notify_character_error(msg: String) {
 /// Pushes a client Lua `ShowNotification` toast to the in-world HUD.
 pub fn push_toast(text: String) {
     if let Ok(mut st) = overlay_state_lock().try_lock() {
+        if st.proton_bridge.is_proton_dx12_fallback() {
+            st.proton_bridge.push_toast(
+                NotificationSeverity::Info,
+                "Notification",
+                &text,
+                now_unix_ms(),
+                5_000,
+            );
+        }
         st.ui.push_toast(text);
     }
 }

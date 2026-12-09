@@ -8,16 +8,24 @@
 
 #![deny(unsafe_code)]
 
+pub mod crash_bundle;
 pub mod deeplink;
+pub mod delta_patch;
 pub mod locator;
 pub mod updater;
 pub mod winhttp;
 pub mod wizard;
 
+pub use crash_bundle::{CrashBundleReport, export_redacted_crash_bundle, redact_sensitive_line};
 pub use deeplink::{
     AMERICASM_SERVER_ENV, ConnectTarget, DEFAULT_AMERICASM_PORT, HKCU_PROTOCOL_KEY,
     ProtocolRegistrationSpec, build_hkcu_protocol_spec, parse_americasm_deep_link,
     register_americasm_url_protocol_hkcu,
+};
+pub use delta_patch::{
+    AMDPATCH_HEADER_LEN, AMDPATCH_MAGIC, AMDPATCH_SIG_LEN, AMDPATCH_VERSION, DeltaPatchError,
+    DeltaPatchReport, apply_verified_delta_patch_file, create_delta_patch,
+    verify_and_apply_delta_patch,
 };
 
 pub use locator::{

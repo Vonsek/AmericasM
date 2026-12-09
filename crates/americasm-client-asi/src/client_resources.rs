@@ -36,7 +36,10 @@ use americasm_scripting::{
     ScriptHostApi, ScriptRuntime, ScriptSide, ScriptValue, ScriptWorldMarker, ScriptWorldText,
     decode_script_args, encode_script_args,
 };
-use americasm_vfs::{MountTable, ResourceCacheStore, StreamingManifest, vfs_budget_bytes};
+use americasm_vfs::{
+    DEFAULT_STREAM_CACHE_MAX_BYTES, MountTable, ResourceCacheStore, StreamLruCache,
+    StreamingManifest, default_stream_cache_dir, vfs_budget_bytes,
+};
 
 pub const EVENT_RESOURCE_HOT_RELOAD: &str = "cta:resource_hot_reload";
 pub const EVENT_RESOURCE_STOPPED: &str = "cta:resource_stopped";
@@ -1165,6 +1168,15 @@ fn run_sync_job(
             return result;
         }
     };
+    let stream_cache_dir = cache_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map_or_else(
+            || cache_dir.join("stream-cache"),
+            default_stream_cache_dir,
+        );
+    let mut stream_cache =
+        StreamLruCache::open(&stream_cache_dir, DEFAULT_STREAM_CACHE_MAX_BYTES).ok();
     let mut cumulative_bytes: u64 = 0;
 
     for (res_name, auth_files) in &auth_manifests {
@@ -1201,7 +1213,15 @@ fn run_sync_job(
             let is_toml = norm_path.eq_ignore_ascii_case("resource.toml");
             let kind = infer_file_kind_from_path(&norm_path);
 
-            let cached = if cache.contains(&expected_hex) {
+            let is_stream_asset = matches!(kind, FileKind::StreamAsset);
+            let cached = if is_stream_asset {
+                stream_cache.as_mut().and_then(|sc| {
+                    let bytes = sc.get(&expected_hex).ok()?;
+                    let path = sc.get_path(&expected_hex).ok()?;
+                    verify_authenticated_asset_bytes(&auth_manifests, res_name, raw_path, &bytes)
+                        .then_some((path, bytes))
+                })
+            } else if cache.contains(&expected_hex) {
                 cache.get_path(&expected_hex).ok().and_then(|p| {
                     let bytes = std::fs::read(&p).ok()?;
                     verify_authenticated_asset_bytes(&auth_manifests, res_name, raw_path, &bytes)
@@ -1216,8 +1236,18 @@ fn run_sync_job(
                 (p, bytes)
             } else {
                 let url_path = format!("/asset/{expected_hex}");
-                match http_get_bounded(asset_addr, &url_path, MAX_ASSET_BYTES) {
-                    Ok((200, bytes))
+                let fetch = if is_stream_asset {
+                    http_get_with_range_resume(
+                        asset_addr,
+                        &url_path,
+                        expected_size as usize,
+                        MAX_ASSET_BYTES,
+                    )
+                } else {
+                    http_get_bounded(asset_addr, &url_path, MAX_ASSET_BYTES)
+                };
+                match fetch {
+                    Ok((200 | 206, bytes))
                         if verify_authenticated_asset_bytes(
                             &auth_manifests,
                             res_name,
@@ -1225,7 +1255,20 @@ fn run_sync_job(
                             &bytes,
                         ) =>
                     {
-                        match cache.put_verified(&expected_hex, &bytes) {
+                        let stored = if is_stream_asset {
+                            if let Some(sc) = stream_cache.as_mut() {
+                                sc.put(&expected_hex, &bytes).map_err(|e| e.to_string())
+                            } else {
+                                cache
+                                    .put_verified(&expected_hex, &bytes)
+                                    .map_err(|e| e.to_string())
+                            }
+                        } else {
+                            cache
+                                .put_verified(&expected_hex, &bytes)
+                                .map_err(|e| e.to_string())
+                        };
+                        match stored {
                             Ok(p) => {
                                 result.downloaded_files += 1;
                                 (p, bytes)
@@ -1473,6 +1516,81 @@ fn http_get_bounded(
     let body = resp[split + 4..].to_vec();
     if body.len() > max_body_bytes {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "body too large"));
+    }
+    Ok((status, body))
+}
+
+/// Fetches `path` from `addr` with RFC 9110 `Range: bytes=<offset>-` resume fallback when an
+/// initial transfer is truncated short of `expected_size` (bounded to 4 resume attempts and
+/// `max_body_bytes`).
+pub fn http_get_with_range_resume(
+    addr: SocketAddr,
+    path: &str,
+    expected_size: usize,
+    max_body_bytes: usize,
+) -> io::Result<(u16, Vec<u8>)> {
+    let (status, mut body) = http_get_bounded(addr, path, max_body_bytes)?;
+    if (status != 200 && status != 206) || body.len() >= expected_size {
+        return Ok((status, body));
+    }
+    for _ in 0..4 {
+        let offset = body.len();
+        if offset >= expected_size || offset >= max_body_bytes {
+            break;
+        }
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: {addr}\r\nRange: bytes={offset}-\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes())?;
+        stream.flush()?;
+
+        let max_total = max_body_bytes.saturating_sub(offset).saturating_add(16 * 1024);
+        let mut resp = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if resp.len().saturating_add(n) > max_total {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "range response too large",
+                        ));
+                    }
+                    resp.extend_from_slice(&chunk[..n]);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        let Some(split) = resp.windows(4).position(|w| w == b"\r\n\r\n") else {
+            break;
+        };
+        let header_str = std::str::from_utf8(&resp[..split])
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let part_status = header_str
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|code| code.parse::<u16>().ok())
+            .unwrap_or(0);
+        let part_body = &resp[split + 4..];
+        if part_status == 206 && !part_body.is_empty() {
+            if body.len().saturating_add(part_body.len()) > max_body_bytes {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "body too large"));
+            }
+            body.extend_from_slice(part_body);
+            if body.len() >= expected_size {
+                return Ok((200, body));
+            }
+        } else if part_status == 200 && part_body.len() == expected_size {
+            return Ok((200, part_body.to_vec()));
+        } else {
+            break;
+        }
     }
     Ok((status, body))
 }

@@ -44,11 +44,12 @@ pub use asset_http::{
 pub use bans::{BanEntry, BanList};
 pub use character_store::{CHARACTER_BAG_KEY, CharacterRecord, CharacterStore, default_shop_zones};
 pub use config::{
-    DEFAULT_ADMIN_TOKEN_FILE, DEFAULT_CLIENT_TIMEOUT_MS, DEFAULT_MAX_EGRESS_BYTES_PER_SEC,
-    DEFAULT_TICK_RATE_HZ, DEFAULT_WEB_PANEL_BIND, MAX_ALLOWED_CLIENT_BUILDS,
-    OneSyncPopulationMode, ServerConfig, ServerVisibility, SetupWizardConfig, WorldPreset,
-    derive_asset_http_bind, ensure_admin_token_file, format_port_forwarding_hint,
-    format_startup_summary_card, format_startup_summary_card_with_asset_port, generate_admin_token,
+    AntiCheatConfig, DEFAULT_ADMIN_TOKEN_FILE, DEFAULT_CLIENT_TIMEOUT_MS,
+    DEFAULT_MAX_EGRESS_BYTES_PER_SEC, DEFAULT_TICK_RATE_HZ, DEFAULT_WEB_PANEL_BIND,
+    MAX_ALLOWED_CLIENT_BUILDS, OneSyncPopulationMode, ServerConfig, ServerVisibility,
+    SetupWizardConfig, WorldPreset, derive_asset_http_bind, ensure_admin_token_file,
+    format_port_forwarding_hint, format_startup_summary_card,
+    format_startup_summary_card_with_asset_port, generate_admin_token, parse_anticheat_action,
     parse_bind_port, render_server_toml, render_server_toml_from_config, resolve_client_build_hash,
 };
 pub use db::{
@@ -99,9 +100,10 @@ pub use security::{
     is_authorized_admin,
 };
 pub use server::{
-    EVENT_SERVER_POLICY, PlayerListEntry, Server, ServerCommand, ServerStats,
-    is_allowed_client_relay_event, is_client_writable_entity_bag_key,
-    is_client_writable_player_bag_key,
+    AntiCheatViolationRecord, EVENT_LMP3_ACK, EVENT_LMP3_HELLO, EVENT_LMP3_SCOPE,
+    EVENT_LMP3_TELEMETRY, EVENT_SERVER_POLICY, PlayerListEntry, Server, ServerCommand, ServerStats,
+    encode_lmp3_caps_payload, is_allowed_client_relay_event, is_client_writable_entity_bag_key,
+    is_client_writable_player_bag_key, parse_lmp3_caps_payload,
 };
 pub use storage_pg::{
     DEFAULT_POSTGRES_PORT, KeyValueStore, POSTGRES_MIGRATIONS_V7, POSTGRES_REQUIRED_TABLES,

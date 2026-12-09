@@ -486,6 +486,12 @@ declare function GetPlayersCount(): number;
 declare function GetPlayerIdentifier(playerId: number): string | null;
 
 /**
+ * [server] Returns an array of all verified identifiers for a connected player: the primary `cta:<hex>` Ed25519 identity followed by any verified federated identity tokens (`discord:...`, `steam:...`, `github:...`, `sso:...`).
+ * @param playerId Connected player ID (`1..=65535`).
+ */
+declare function GetPlayerIdentifiers(playerId: number): string[];
+
+/**
  * [shared] Returns a player's latest world position as (x, y, z), or the local player's coords when playerId is omitted on client.
  * @param playerId Optional PlayerId (defaults to the local player on client).
  */

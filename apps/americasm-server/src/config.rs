@@ -16,6 +16,7 @@ use americasm_scripting::{parse_ace_principal_spec, parse_ace_rule_spec};
 use crate::admin_http::{DEFAULT_ADMIN_API_BIND, VALID_WORLD_WEATHERS};
 use crate::asset_http::{AssetCdnUrlError, validate_asset_cdn_url};
 use crate::rcon::DEFAULT_RCON_BIND;
+use crate::anticheat::{AntiCheatAction, AntiCheatPolicy};
 use crate::security::RateLimitPolicy;
 use crate::storage_pg::{StorageDsn, StorageDsnError};
 
@@ -840,6 +841,46 @@ pub fn resolve_client_build_hash(spec: &str) -> [u8; 32] {
 /// guarantees zero entity starvation. Set to `0` for unlimited egress.
 pub const DEFAULT_MAX_EGRESS_BYTES_PER_SEC: u32 = 131_072;
 
+/// Configurable `[anticheat]` section for Anti-Cheat v2.
+///
+/// Defaults to enabled in safe `Warn`/`Log` mode so legitimate players and existing tests
+/// suffer zero false positives while recording structured violations for admins.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AntiCheatConfig {
+    pub enabled: bool,
+    pub policy: AntiCheatPolicy,
+}
+
+impl Default for AntiCheatConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            policy: AntiCheatPolicy {
+                movement_speed: AntiCheatAction::Warn,
+                movement_acceleration: AntiCheatAction::Log,
+                teleport: AntiCheatAction::Warn,
+                fire_rate: AntiCheatAction::Warn,
+                weapon_range: AntiCheatAction::Log,
+                godmode: AntiCheatAction::Warn,
+                entity_spam: AntiCheatAction::Warn,
+                ..AntiCheatPolicy::default()
+            },
+        }
+    }
+}
+
+/// Parses an [`AntiCheatAction`] string (`"log" | "warn" | "snapback" | "kick" | "ban"`).
+pub fn parse_anticheat_action(raw: &str) -> Option<AntiCheatAction> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "log" => Some(AntiCheatAction::Log),
+        "warn" => Some(AntiCheatAction::Warn),
+        "snapback" | "snap" => Some(AntiCheatAction::Snapback),
+        "kick" => Some(AntiCheatAction::Kick),
+        "ban" => Some(AntiCheatAction::Ban),
+        _ => None,
+    }
+}
+
 /// Runtime configuration for [`crate::Server`].
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
@@ -985,6 +1026,24 @@ pub struct ServerConfig {
     pub allow_ace_mutate_resources: Vec<String>,
     /// Set when `[capabilities]` allowlist keys were explicitly configured in `server.toml`.
     pub has_capabilities_section: bool,
+    /// V3 Anti-Cheat v2 `[anticheat]` configuration (default enabled in `Warn`/`Log` safe mode).
+    pub anticheat: AntiCheatConfig,
+    /// Require Ed25519 `.sig.json` resource pack signatures before loading resources (default `false` for V2 compat).
+    pub require_signed_resources: bool,
+    /// Trusted Ed25519 64-hex public keys allowed to sign resources when `require_signed_resources = true`.
+    pub resource_signing_pubkeys: Vec<String>,
+    /// Enable Masterlist v2 `SignedServerHeartbeat` emission when `masterlist_url` is configured.
+    pub masterlist_v2_enabled: bool,
+    /// Region code advertised in Masterlist v2 heartbeats (e.g. `"US"`, `"EU"`).
+    pub masterlist_region: String,
+    /// Language code advertised in Masterlist v2 heartbeats (e.g. `"en"`).
+    pub masterlist_language: String,
+    /// Tags advertised in Masterlist v2 heartbeats (max 8, sanitized).
+    pub masterlist_tags: Vec<String>,
+    /// Output directory for anonymized `.ampcap` packet captures.
+    pub pcap_dir: PathBuf,
+    /// Output directory for SQLite hot backups triggered via `backup` command or `POST /v1/backup`.
+    pub backup_dir: PathBuf,
 }
 
 impl Default for ServerConfig {
@@ -1063,6 +1122,15 @@ impl Default for ServerConfig {
             allow_http_resources: Vec::new(),
             allow_ace_mutate_resources: Vec::new(),
             has_capabilities_section: false,
+            anticheat: AntiCheatConfig::default(),
+            require_signed_resources: false,
+            resource_signing_pubkeys: Vec::new(),
+            masterlist_v2_enabled: false,
+            masterlist_region: "US".to_owned(),
+            masterlist_language: "en".to_owned(),
+            masterlist_tags: Vec::new(),
+            pcap_dir: PathBuf::from("netdumps"),
+            backup_dir: PathBuf::from("backups"),
         }
     }
 }
@@ -1422,6 +1490,84 @@ impl ServerConfig {
                 "allow_ace_mutate_resources" => {
                     cfg.has_capabilities_section = true;
                     cfg.allow_ace_mutate_resources = parse_string_list(val);
+                }
+                "anticheat_enabled" | "ac_enabled" => {
+                    if let Some(b) = parse_bool(unquoted) {
+                        cfg.anticheat.enabled = b;
+                    }
+                }
+                "movement_speed_action" | "ac_movement_speed" => {
+                    if let Some(act) = parse_anticheat_action(unquoted) {
+                        cfg.anticheat.policy.movement_speed = act;
+                    }
+                }
+                "movement_acceleration_action" | "ac_movement_acceleration" => {
+                    if let Some(act) = parse_anticheat_action(unquoted) {
+                        cfg.anticheat.policy.movement_acceleration = act;
+                    }
+                }
+                "teleport_action" | "ac_teleport" => {
+                    if let Some(act) = parse_anticheat_action(unquoted) {
+                        cfg.anticheat.policy.teleport = act;
+                    }
+                }
+                "fire_rate_action" | "ac_fire_rate" => {
+                    if let Some(act) = parse_anticheat_action(unquoted) {
+                        cfg.anticheat.policy.fire_rate = act;
+                    }
+                }
+                "weapon_range_action" | "ac_weapon_range" => {
+                    if let Some(act) = parse_anticheat_action(unquoted) {
+                        cfg.anticheat.policy.weapon_range = act;
+                    }
+                }
+                "godmode_action" | "ac_godmode" => {
+                    if let Some(act) = parse_anticheat_action(unquoted) {
+                        cfg.anticheat.policy.godmode = act;
+                    }
+                }
+                "entity_spam_action" | "ac_entity_spam" => {
+                    if let Some(act) = parse_anticheat_action(unquoted) {
+                        cfg.anticheat.policy.entity_spam = act;
+                    }
+                }
+                "max_entity_spawns_per_window" => {
+                    if let Ok(v) = unquoted.parse::<usize>() {
+                        cfg.anticheat.policy.max_entity_spawns_per_window = v.clamp(1, 500);
+                    }
+                }
+                "godmode_damage_threshold" => {
+                    if let Ok(v) = unquoted.parse::<u32>() {
+                        cfg.anticheat.policy.godmode_damage_threshold = v.clamp(25, 10_000);
+                    }
+                }
+                "require_signed_resources" => {
+                    if let Some(b) = parse_bool(unquoted) {
+                        cfg.require_signed_resources = b;
+                    }
+                }
+                "resource_signing_pubkeys" => {
+                    cfg.resource_signing_pubkeys = parse_string_list(val);
+                }
+                "masterlist_v2_enabled" | "masterlist_v2" => {
+                    if let Some(b) = parse_bool(unquoted) {
+                        cfg.masterlist_v2_enabled = b;
+                    }
+                }
+                "masterlist_region" | "region" if !unquoted.is_empty() => {
+                    cfg.masterlist_region = unquoted.to_owned();
+                }
+                "masterlist_language" | "language" if !unquoted.is_empty() => {
+                    cfg.masterlist_language = unquoted.to_owned();
+                }
+                "masterlist_tags" => {
+                    cfg.masterlist_tags = parse_string_list(val);
+                }
+                "pcap_dir" if !unquoted.is_empty() => {
+                    cfg.pcap_dir = PathBuf::from(unquoted);
+                }
+                "backup_dir" if !unquoted.is_empty() => {
+                    cfg.backup_dir = PathBuf::from(unquoted);
                 }
                 _ => {}
             }

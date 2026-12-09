@@ -94,6 +94,14 @@ lib = {}
 ---@field getChatHistoryCount fun(): integer Returns number of cached client chat/RP messages.
 ---@field sendSystemMessage fun(target: integer, message: string): boolean Sends a sanitized system chat message to a player or -1 (broadcast).
 
+---@class AmericasmExports_americasm_compat_fivem
+---@field GetPlayerIdentifier fun(src: integer): string? Returns the verified Ed25519 cta:<hex> identity for a connected player.
+---@field GetPlayerIdentifiers fun(src: integer): string[] Returns a list containing the player's verified cta:<hex> identity (empty if offline).
+---@field GetPlayerPed fun(playerId?: integer): integer Returns a clean-room ped handle for the local player (-1 or omitted) or specified player ID.
+---@field GetPlayers fun(): integer[] Returns an ordered list of currently connected player IDs tracked by the compat adapter.
+---@field IsAceAllowed fun(src: integer, object: string): boolean Evaluates native AmericasM ACE permission for a player ID and permission object.
+---@field SafeExport fun(resourceName: string, exportName: string, ...: any): boolean, any Invokes another resource's export inside pcall and returns (ok, resultOrError).
+
 ---@class AmericasmExports_americasm_death_respawn
 ---@field GetLastHospital fun(): table? Returns the most recent hospital respawn location.
 ---@field IsDowned fun(src: integer): boolean Returns true if player is currently incapacitated.
@@ -218,6 +226,7 @@ lib = {}
 ---@field ["americasm-admin-menu"] AmericasmExports_americasm_admin_menu
 ---@field ["americasm-character-creator"] AmericasmExports_americasm_character_creator
 ---@field ["americasm-chat"] AmericasmExports_americasm_chat
+---@field ["americasm-compat-fivem"] AmericasmExports_americasm_compat_fivem
 ---@field ["americasm-death-respawn"] AmericasmExports_americasm_death_respawn
 ---@field ["americasm-economy"] AmericasmExports_americasm_economy
 ---@field ["americasm-freeroam-template"] AmericasmExports_americasm_freeroam_template
@@ -296,6 +305,11 @@ function GetPlayersCount() end
 ---@param playerId integer Connected player ID (`1..=65535`).
 ---@return string?
 function GetPlayerIdentifier(playerId) end
+
+--- [server] Returns an array of all verified identifiers for a connected player: the primary `cta:<hex>` Ed25519 identity followed by any verified federated identity tokens (`discord:...`, `steam:...`, `github:...`, `sso:...`).
+---@param playerId integer Connected player ID (`1..=65535`).
+---@return string[]
+function GetPlayerIdentifiers(playerId) end
 
 --- [shared] Returns a player's latest world position as (x, y, z), or the local player's coords when playerId is omitted on client.
 ---@param playerId? integer Optional PlayerId (defaults to the local player on client).

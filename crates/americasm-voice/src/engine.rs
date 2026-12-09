@@ -14,15 +14,17 @@ use crate::codec::{
     CODEC_IMA_ADPCM, CODEC_OPUS, CODEC_PCM16, ImaAdpcmCodec, Pcm16Codec, VOICE_SAMPLE_RATE_HZ,
     VadGate, VoiceCodec,
 };
+use crate::dsp::{
+    CameraListenerPose, DSP_DEFAULT_SAMPLE_RATE_HZ, EnergyZcrVad, RadioDspConfig,
+    RadioDspProcessor, SpatialVoiceMixer,
+};
 use crate::jitter::{DEFAULT_JITTER_TARGET_FRAMES, JitterBuffer, JitterPlayout};
 use crate::opus::{
     OPUS_DEFAULT_BITRATE_BPS, OPUS_DEFAULT_COMPLEXITY, OPUS_DEFAULT_EXPECTED_LOSS_PERC,
     OPUS_FRAME_SAMPLES, OPUS_SAMPLE_RATE_HZ, OpusVoiceCodec,
 };
 use crate::ring::SpscPcmRing;
-use crate::spatial::{
-    ListenerPose, accumulate_stereo_mix_f32, compute_spatial_mix, finalize_stereo_mix_i16,
-};
+use crate::spatial::ListenerPose;
 use crate::wasapi::{AudioBackendMode, WasapiBackend, resample_mono_i16};
 
 /// Default capture ring buffer size (`8192` mono samples ~ 170 ms at 48 kHz).
@@ -118,16 +120,23 @@ pub struct LiveAudioEngine {
     backend: WasapiBackend,
     tx_codec: OpusVoiceCodec,
     vad: VadGate,
+    energy_vad: EnergyZcrVad,
+    vad_enabled: bool,
     ptt_active: bool,
     range: VoiceRange,
     radio_freq: u32,
     tx_seq: u32,
     jitter_target_frames: usize,
     tx_pcm_scratch: [i16; OPUS_FRAME_SAMPLES],
+    tx_f32_scratch: Vec<f32>,
     tx_encoded_scratch: Vec<u8>,
     speakers: HashMap<PlayerId, RemoteSpeakerDecoder>,
+    spatial_mixer: SpatialVoiceMixer,
+    radio_dsp: RadioDspProcessor,
+    muted_speakers: HashMap<PlayerId, bool>,
     rx_decode_scratch: Vec<i16>,
     rx_resampled_scratch: Vec<i16>,
+    rx_mono_f32_scratch: Vec<f32>,
     mix_accum_f32: Vec<f32>,
     mix_out_i16: Vec<i16>,
     tx_frames: u64,
@@ -162,16 +171,23 @@ impl LiveAudioEngine {
             backend,
             tx_codec,
             vad,
+            energy_vad: EnergyZcrVad::default(),
+            vad_enabled: false,
             ptt_active: false,
             range: VoiceRange::Normal,
             radio_freq: 0,
             tx_seq: 1,
             jitter_target_frames: config.jitter_target_frames,
             tx_pcm_scratch: [0i16; OPUS_FRAME_SAMPLES],
+            tx_f32_scratch: Vec::with_capacity(OPUS_FRAME_SAMPLES),
             tx_encoded_scratch: Vec::with_capacity(MAX_VOICE_PAYLOAD_BYTES),
             speakers: HashMap::new(),
+            spatial_mixer: SpatialVoiceMixer::new(DSP_DEFAULT_SAMPLE_RATE_HZ),
+            radio_dsp: RadioDspProcessor::new(RadioDspConfig::default()),
+            muted_speakers: HashMap::new(),
             rx_decode_scratch: Vec::with_capacity(OPUS_FRAME_SAMPLES),
             rx_resampled_scratch: Vec::with_capacity(OPUS_FRAME_SAMPLES),
+            rx_mono_f32_scratch: Vec::with_capacity(OPUS_FRAME_SAMPLES),
             mix_accum_f32: vec![0.0f32; OPUS_FRAME_SAMPLES * 2],
             mix_out_i16: Vec::with_capacity(OPUS_FRAME_SAMPLES * 2),
             tx_frames: 0,
@@ -199,7 +215,76 @@ impl LiveAudioEngine {
     }
 
     pub fn set_radio_freq(&mut self, radio_freq: u32) {
+        if self.radio_freq == 0 && radio_freq != 0 {
+            self.radio_dsp.trigger_squelch_open();
+        } else if self.radio_freq != 0 && radio_freq == 0 {
+            self.radio_dsp.trigger_squelch_close();
+        }
         self.radio_freq = radio_freq;
+    }
+
+    /// Enables or disables Energy+ZCR Voice Activity Detection (hands-free TX alongside PTT).
+    pub fn set_vad_enabled(&mut self, enabled: bool) {
+        self.vad_enabled = enabled;
+        if !enabled {
+            self.energy_vad.reset();
+        }
+    }
+
+    /// Returns whether Energy+ZCR VAD is currently enabled.
+    pub fn vad_enabled(&self) -> bool {
+        self.vad_enabled
+    }
+
+    /// Sets per-player volume multiplier (`0.0..=2.0`) on the Voice v2 [`SpatialVoiceMixer`].
+    pub fn set_player_volume(&mut self, player_id: PlayerId, gain: f32) {
+        self.spatial_mixer.set_player_volume(player_id, gain);
+    }
+
+    /// Sets per-player mute flag on the Voice v2 [`SpatialVoiceMixer`].
+    pub fn set_player_muted(&mut self, player_id: PlayerId, muted: bool) {
+        self.muted_speakers.insert(player_id, muted);
+        self.spatial_mixer.set_player_muted(player_id, muted);
+    }
+
+    /// Toggles per-player mute state and returns the new muted flag (`true` = muted).
+    pub fn toggle_player_mute(&mut self, player_id: PlayerId) -> bool {
+        let next = !self
+            .muted_speakers
+            .get(&player_id)
+            .copied()
+            .unwrap_or(false);
+        self.set_player_muted(player_id, next);
+        next
+    }
+
+    /// Returns the effective Voice v2 gain multiplier for `player_id` (`0.0` when muted).
+    pub fn player_effective_gain(&self, player_id: PlayerId) -> f32 {
+        self.spatial_mixer.player_effective_gain(player_id)
+    }
+
+    /// Injects a short, clean 440 Hz stereo test burst (60 ms) into the playback ring for `F8 voice_test`.
+    pub fn trigger_voice_test_tone(&mut self) {
+        let total_frames = OPUS_FRAME_SAMPLES * 3;
+        let mut stereo = Vec::with_capacity(total_frames * 2);
+        let freq = 440.0f32;
+        let sr = DSP_DEFAULT_SAMPLE_RATE_HZ;
+        for i in 0..total_frames {
+            let env = if i < 240 {
+                i as f32 / 240.0
+            } else if i + 240 > total_frames {
+                (total_frames - i) as f32 / 240.0
+            } else {
+                1.0
+            };
+            let s = ((2.0 * std::f32::consts::PI * freq * (i as f32) / sr).sin() * 0.25 * env
+                * 32767.0)
+                .round()
+                .clamp(-32768.0, 32767.0) as i16;
+            stereo.push(s);
+            stereo.push(s);
+        }
+        let _ = self.playback_ring.push_slice(&stereo);
     }
 
     /// Returns a shared handle to the lock-free 48 kHz mono capture ring buffer.
@@ -228,7 +313,18 @@ impl LiveAudioEngine {
         if !self.capture_ring.pop_exact(&mut self.tx_pcm_scratch) {
             return None;
         }
-        if !self.vad.should_transmit(&self.tx_pcm_scratch) {
+        let should_tx = if self.vad_enabled {
+            self.tx_f32_scratch.clear();
+            self.tx_f32_scratch.extend(
+                self.tx_pcm_scratch
+                    .iter()
+                    .map(|&s| f32::from(s) * (1.0 / 32768.0)),
+            );
+            self.ptt_active || self.energy_vad.is_voice_active(&self.tx_f32_scratch)
+        } else {
+            self.vad.should_transmit(&self.tx_pcm_scratch)
+        };
+        if !should_tx {
             return None;
         }
         self.tx_codec
@@ -289,19 +385,41 @@ impl LiveAudioEngine {
         }
     }
 
-    /// Decodes one 20 ms playout frame across all active speakers (using Opus in-band FEC when
-    /// the subsequent frame is buffered, or Opus PLC on loss), mixes 3D stereo audio, and
-    /// pushes the resulting `960` stereo frames (`1920` samples) into the lock-free playback ring.
-    ///
-    /// Returns `true` if at least one speaker contributed audio to the playback ring.
+    /// Decodes one 20 ms playout frame across all active speakers using the Voice v2 DSP
+    /// pipeline (`SpatialVoiceMixer` + `AcousticOcclusionFilter` + `RadioDspProcessor`) with
+    /// zero acoustic occlusion (`0.0`).
     pub fn step_rx_mix(
         &mut self,
         listener: ListenerPose,
         speaker_positions: &HashMap<PlayerId, [f32; 3]>,
         now: Instant,
     ) -> bool {
-        self.speakers
-            .retain(|_, st| now.duration_since(st.last_heard) < SPEAKER_EVICT_AFTER);
+        self.step_rx_mix_v2(listener, speaker_positions, 0.0, now)
+    }
+
+    /// Decodes one 20 ms playout frame across all active speakers using full Voice v2 DSP:
+    /// - 3D HRTF ITD/ILD spatialization via [`SpatialVoiceMixer`] using live camera `listener` pose
+    /// - Smooth acoustic occlusion low-pass filtering (`0.0` open air .. `1.0` closed windows/interior)
+    /// - Walkie-talkie 300–3400 Hz bandpass + static + squelch via [`RadioDspProcessor`] when
+    ///   speaker and listener share a non-zero `radio_freq`
+    /// - Per-player volume (`0.0..=2.0`) and mute overrides
+    ///
+    /// Returns `true` if at least one speaker contributed audio to the playback ring.
+    pub fn step_rx_mix_v2(
+        &mut self,
+        listener: impl Into<CameraListenerPose>,
+        speaker_positions: &HashMap<PlayerId, [f32; 3]>,
+        local_occlusion: f32,
+        now: Instant,
+    ) -> bool {
+        let listener_pose: CameraListenerPose = listener.into();
+        self.speakers.retain(|&pid, st| {
+            let keep = now.duration_since(st.last_heard) < SPEAKER_EVICT_AFTER;
+            if !keep {
+                self.spatial_mixer.remove_player(pid);
+            }
+            keep
+        });
         if self.speakers.is_empty() {
             return false;
         }
@@ -309,6 +427,11 @@ impl LiveAudioEngine {
         self.mix_accum_f32.fill(0.0);
         let mut mixed_any = false;
         let listener_radio = self.radio_freq;
+        let occlusion = if local_occlusion.is_finite() {
+            local_occlusion.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
 
         for (&pid, st) in &mut self.speakers {
             let playout = st.jitter.pop_next_frame();
@@ -391,18 +514,58 @@ impl LiveAudioEngine {
                 }
             };
 
-            let spk_pos = speaker_positions.get(&pid).copied().unwrap_or(listener.pos);
-            let mix = compute_spatial_mix(listener, spk_pos, range, radio_freq, listener_radio);
-            if mix.gain > 0.0 {
-                accumulate_stereo_mix_f32(mono_48k, mix, &mut self.mix_accum_f32);
+            let player_gain = self.spatial_mixer.player_effective_gain(pid);
+            if player_gain <= 0.0 {
+                continue;
+            }
+
+            self.rx_mono_f32_scratch.clear();
+            self.rx_mono_f32_scratch
+                .extend(mono_48k.iter().map(|&s| f32::from(s) * (1.0 / 32768.0)));
+
+            // Shared active radio channel -> process through RadioDspProcessor (300-3400 Hz bandpass + static/squelch).
+            if listener_radio != 0 && radio_freq == listener_radio {
+                self.radio_dsp.process_block(&mut self.rx_mono_f32_scratch);
+                let radio_gain = 0.85 * player_gain;
+                for (&s, dst) in self
+                    .rx_mono_f32_scratch
+                    .iter()
+                    .zip(self.mix_accum_f32.chunks_exact_mut(2))
+                {
+                    dst[0] += s * radio_gain;
+                    dst[1] += s * radio_gain;
+                }
                 mixed_any = true;
+            } else {
+                let spk_pos = speaker_positions
+                    .get(&pid)
+                    .copied()
+                    .unwrap_or(listener_pose.pos);
+                let params = self.spatial_mixer.mix_speaker_f32(
+                    pid,
+                    listener_pose,
+                    spk_pos,
+                    range,
+                    occlusion,
+                    &self.rx_mono_f32_scratch,
+                    &mut self.mix_accum_f32,
+                );
+                if params.left_gain > 0.0 || params.right_gain > 0.0 {
+                    mixed_any = true;
+                }
             }
         }
 
         if !mixed_any {
             return false;
         }
-        finalize_stereo_mix_i16(&self.mix_accum_f32, &mut self.mix_out_i16);
+        SpatialVoiceMixer::finalize_stereo_bus_f32(&mut self.mix_accum_f32);
+        self.mix_out_i16.clear();
+        self.mix_out_i16.extend(
+            self.mix_accum_f32
+                .iter()
+                .map(|&s| (s * 32_767.0).round().clamp(-32_768.0, 32_767.0) as i16),
+        );
         self.playback_ring.push_slice(&self.mix_out_i16);
         true
     }
@@ -434,6 +597,8 @@ impl LiveAudioEngine {
         self.capture_ring.clear();
         self.playback_ring.request_clear();
         self.tx_codec.reset();
+        self.radio_dsp.reset();
+        self.energy_vad.reset();
     }
 }
 

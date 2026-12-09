@@ -8,7 +8,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use americasm_proto::{BagTarget, BagValue, PlayerId, ShopZone, StateBagStore};
+use americasm_proto::{
+    BagTarget, BagValue, PlayerId, ShopZone, StateBagStore, decode_ed25519_pubkey_hex,
+    verify_asi_file_with_sidecar,
+};
 use americasm_resources::{ManifestDiff, ResourceCatalog, ResourceError};
 use americasm_script_lua::LuaScriptRuntime;
 use americasm_script_lua::sandbox::LuaSandboxConfig;
@@ -42,6 +45,8 @@ pub struct ResourceManager {
     catalog: ResourceCatalog,
     runtime: LuaScriptRuntime,
     host: InMemoryHostApi,
+    require_signed_resources: bool,
+    trusted_signing_pubkeys: Vec<[u8; 32]>,
 }
 
 impl ResourceManager {
@@ -50,7 +55,53 @@ impl ResourceManager {
             catalog: ResourceCatalog::new(resources_dir),
             runtime: LuaScriptRuntime::new(ScriptSide::Server, sandbox),
             host: InMemoryHostApi::new(),
+            require_signed_resources: false,
+            trusted_signing_pubkeys: Vec::new(),
         }
+    }
+
+    /// Configures optional Ed25519 `.sig.json` resource pack signature enforcement.
+    /// Defaults to `require_signed = false` for 100% V2 backward compatibility.
+    pub fn set_signed_resource_policy(
+        &mut self,
+        require_signed: bool,
+        trusted_hex_pubkeys: &[String],
+    ) {
+        self.require_signed_resources = require_signed;
+        self.trusted_signing_pubkeys = trusted_hex_pubkeys
+            .iter()
+            .filter_map(|hex| decode_ed25519_pubkey_hex(hex.trim()))
+            .collect();
+    }
+
+    /// Verifies a resource bundle's `resource.toml` against its detached Ed25519
+    /// `resource.toml.sig.json` sidecar when `require_signed_resources` is enabled.
+    fn verify_bundle_signature(
+        &self,
+        root_dir: &std::path::Path,
+        name: &str,
+    ) -> Result<(), ScriptError> {
+        if !self.require_signed_resources {
+            return Ok(());
+        }
+        if self.trusted_signing_pubkeys.is_empty() {
+            return Err(ScriptError::Runtime {
+                resource: name.to_owned(),
+                message: "require_signed_resources=true but no valid resource_signing_pubkeys configured".to_owned(),
+            });
+        }
+        let manifest_path = root_dir.join("resource.toml");
+        let mut last_err = String::new();
+        for pk in &self.trusted_signing_pubkeys {
+            match verify_asi_file_with_sidecar(&manifest_path, None, None, pk) {
+                Ok(_) => return Ok(()),
+                Err(e) => last_err = e.to_string(),
+            }
+        }
+        Err(ScriptError::Runtime {
+            resource: name.to_owned(),
+            message: format!("failed Ed25519 .sig.json signature verification: {last_err}"),
+        })
     }
 
     pub fn catalog(&self) -> &ResourceCatalog {
@@ -168,6 +219,10 @@ impl ResourceManager {
         let mut started_names = Vec::with_capacity(bundles.len());
         for bundle in bundles {
             let rname = bundle.name().to_owned();
+            if let Err(err) = self.verify_bundle_signature(&bundle.root_dir, &rname) {
+                self.catalog.stop(&rname);
+                return Err(err);
+            }
             self.host.register_resource_capabilities(
                 &rname,
                 bundle.manifest.resource.api_version,
@@ -303,6 +358,17 @@ impl ResourceManager {
             .collect();
         self.host.set_player_identifiers(identities);
         self.runtime.sync_player_identifiers(id_map);
+    }
+
+    /// Synchronizes connected players' verified federated identity tokens (`discord:...`, `steam:...`,
+    /// `github:...`, `sso:...`) into server Lua VMs for `GetPlayerIdentifiers(playerId)`.
+    pub fn sync_player_federated_identities(&self, federated: BTreeMap<PlayerId, Vec<String>>) {
+        let fed_map: HashMap<PlayerId, Vec<String>> = federated
+            .iter()
+            .map(|(&pid, toks)| (pid, toks.clone()))
+            .collect();
+        self.host.set_player_federated_identities(federated);
+        self.runtime.sync_player_federated_identities(fed_map);
     }
 
     /// Dispatches a Lua command registered via `RegisterCommand`, enforcing `restricted = true`
