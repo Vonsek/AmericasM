@@ -30,6 +30,8 @@ pub const FORBIDDEN_ASSET_EXTENSIONS: &[&str] = &[
     "sys", "bat", "cmd", "ps1", "com", "scr", "msi", "so", "dylib", "sh", "vbs", "hta", "lnk",
 ];
 
+/// Maximum DX10 array layers (x6 for cubemaps) and volume depth accepted (D3D limit is 2048).
+const MAX_DDS_LAYERS: u32 = 2048;
 const DDS_MAGIC: &[u8; 4] = b"DDS ";
 const DXBC_MAGIC: &[u8; 4] = b"DXBC";
 const OGG_MAGIC: &[u8; 4] = b"OggS";
@@ -429,11 +431,50 @@ pub fn validate_dds_header(
         });
     }
 
-    let estimated_vram_bytes = estimate_dds_vram_bytes(width, height, mip_count, format)
-        .ok_or_else(|| AssetValidationError::InvalidDdsHeader {
-            path: path.to_owned(),
-            reason: "VRAM footprint calculation overflow".to_owned(),
-        })?;
+    // Layers (DX10 arraySize, cubemap faces) and volume depth multiply the footprint.
+    let bad = |reason: String| AssetValidationError::InvalidDdsHeader {
+        path: path.to_owned(),
+        reason,
+    };
+    let le32 = |o: usize| u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
+    const DDSCAPS2_CUBEMAP: u32 = 0x200;
+    const DDSCAPS2_VOLUME: u32 = 0x20_0000;
+    let (mut cube, mut volume) = (
+        le32(112) & DDSCAPS2_CUBEMAP != 0,
+        le32(112) & DDSCAPS2_VOLUME != 0,
+    );
+    let (mut array_size, mut data_offset) = (1u32, 128u64);
+    if (pf_flags & DDPF_FOURCC) != 0 && fourcc == b"DX10" {
+        data_offset = 148;
+        array_size = le32(140);
+        cube |= le32(136) & 0x4 != 0; // D3D11_RESOURCE_MISC_TEXTURECUBE
+        match le32(132) {
+            2 | 3 => {}
+            4 => volume = true,
+            dim => return Err(bad(format!("unsupported DX10 resourceDimension {dim}"))),
+        }
+    }
+    let depth = if volume { le32(24) } else { 1 };
+    let layers = array_size.saturating_mul(if cube { 6 } else { 1 });
+    if array_size == 0 || layers > MAX_DDS_LAYERS {
+        return Err(bad(format!(
+            "DDS array/cubemap layer count {layers} outside 1..={MAX_DDS_LAYERS}"
+        )));
+    }
+    if volume && (depth == 0 || depth > MAX_DDS_LAYERS || layers > 1) {
+        return Err(bad(format!("invalid DDS volume depth {depth} / layers {layers}")));
+    }
+    let estimated_vram_bytes = estimate_dds_vram_bytes_3d(width, height, depth, mip_count, format)
+        .and_then(|per_layer| per_layer.checked_mul(u64::from(layers)))
+        .ok_or_else(|| bad("VRAM footprint calculation overflow".to_owned()))?;
+    // The file must actually carry the payload its header claims.
+    if data_offset.checked_add(estimated_vram_bytes).is_none_or(|need| (bytes.len() as u64) < need) {
+        return Err(bad(format!(
+            "payload shorter than header claims ({} bytes, need {} + {estimated_vram_bytes})",
+            bytes.len(),
+            data_offset
+        )));
+    }
 
     Ok(DdsHeaderInfo {
         width,
@@ -473,6 +514,23 @@ fn parse_dxgi_format(dxgi: u32) -> Option<DdsFormat> {
         60..=65 => Some(DdsFormat::Uncompressed { bytes_per_pixel: 1 }),
         _ => None,
     }
+}
+
+/// Estimates VRAM bytes of one layer of a (possibly volume) DDS texture across its mip chain;
+/// each mip's depth halves like its width/height. Overflow-checked.
+fn estimate_dds_vram_bytes_3d(
+    width: u32,
+    height: u32,
+    depth: u32,
+    mip_count: u32,
+    format: DdsFormat,
+) -> Option<u64> {
+    let mut total: u64 = 0;
+    for i in 0..mip_count.max(1).min(32) {
+        let slice = estimate_dds_vram_bytes((width >> i).max(1), (height >> i).max(1), 1, format)?;
+        total = total.checked_add(slice.checked_mul(u64::from((depth >> i).max(1)))?)?;
+    }
+    Some(total)
 }
 
 /// Estimates total GPU VRAM footprint in bytes for a 2D DDS texture across its mip chain.

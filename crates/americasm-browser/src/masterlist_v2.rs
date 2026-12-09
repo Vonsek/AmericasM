@@ -256,6 +256,13 @@ impl HeartbeatAntiSpoofGuard {
     ) -> Result<(), MasterlistV2Error> {
         hb.verify_with_window(now_s, self.replay_window_s)?;
 
+        // Expire replay state older than the replay window on every call: a heartbeat that old is
+        // already rejected by the window check, so keeping it only locks out a restarted server
+        // (seq reset to 0) and wastes slots.
+        let window = self.replay_window_s;
+        self.seen
+            .retain(|_, st| now_s.saturating_sub(st.last_timestamp_s) <= window);
+
         if let Some(prev) = self.seen.get(&hb.public_key) {
             if hb.payload.timestamp_s < prev.last_timestamp_s {
                 return Err(MasterlistV2Error::NonMonotonicTimestamp {
@@ -288,20 +295,13 @@ impl HeartbeatAntiSpoofGuard {
                     max_delta: max_first_beat,
                 });
             }
-            // Enforce bounded memory cap with TTL pruning + oldest eviction.
+            // Bounded memory: when full, reject the NEW key instead of evicting an established
+            // server's replay state (a fresh-key flood must not reopen replays).
             if self.seen.len() >= MAX_SEEN_SERVERS {
-                let window = self.replay_window_s;
-                self.seen
-                    .retain(|_, st| now_s.saturating_sub(st.last_timestamp_s) <= window);
-            }
-            if self.seen.len() >= MAX_SEEN_SERVERS
-                && let Some(oldest_key) = self
-                    .seen
-                    .iter()
-                    .min_by_key(|(_, st)| st.last_timestamp_s)
-                    .map(|(k, _)| *k)
-            {
-                self.seen.remove(&oldest_key);
+                return Err(MasterlistV2Error::InvalidField {
+                    field: "public_key",
+                    reason: "replay-state table full; new server keys rejected until entries expire",
+                });
             }
         }
 
@@ -670,7 +670,12 @@ mod tests {
                 seq: 1,
             };
             let hb = SignedServerHeartbeat::sign(payload, &sk).unwrap();
-            guard.verify_and_record(&hb, now).unwrap();
+            let res = guard.verify_and_record(&hb, now);
+            if i < MAX_SEEN_SERVERS {
+                res.unwrap();
+            } else {
+                assert!(res.is_err(), "new key accepted while table is full");
+            }
         }
         assert!(
             guard.seen.len() <= MAX_SEEN_SERVERS,

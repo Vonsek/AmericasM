@@ -230,6 +230,12 @@ pub fn write_ampcap(file: &PcapFile, out: &mut Vec<u8>) -> Result<(), PcapError>
     Ok(())
 }
 
+/// Record-vector pre-allocation bound: never trust the header count beyond what the remaining
+/// input can hold (each record is at least 18 bytes).
+fn prealloc_records(count: usize, remaining: usize) -> usize {
+    count.min(remaining / 18)
+}
+
 /// Deserializes a binary `.ampcap` buffer with strict bounds and version checks.
 pub fn read_ampcap(buf: &[u8]) -> Result<PcapFile, PcapError> {
     if buf.len() < AMPCAP_HEADER_SIZE {
@@ -258,7 +264,7 @@ pub fn read_ampcap(buf: &[u8]) -> Result<PcapFile, PcapError> {
     }
 
     let mut pos = AMPCAP_HEADER_SIZE;
-    let mut records = Vec::with_capacity(count);
+    let mut records = Vec::with_capacity(prealloc_records(count, buf.len() - pos));
     for _ in 0..count {
         const REC_HDR: usize = 18; // 8 + 4 + 2 + 1 + 1 + 2
         if buf.len().saturating_sub(pos) < REC_HDR {
@@ -899,6 +905,21 @@ pub fn analyze_ampcap(file: &PcapFile) -> Result<ReplayReport, PcapError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_ampcap_does_not_preallocate_from_untrusted_count() {
+        // Header-only file claiming 1,000,000 records: bounded by the (empty) remaining input.
+        assert_eq!(prealloc_records(1_000_000, 0), 0);
+        assert_eq!(prealloc_records(1_000_000, 18 * 3 + 17), 3);
+        assert_eq!(prealloc_records(2, 10_000), 2);
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&AMPCAP_MAGIC);
+        buf.extend_from_slice(&AMPCAP_VERSION.to_le_bytes());
+        buf.extend_from_slice(&30u16.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        buf.extend_from_slice(&1_000_000u32.to_le_bytes());
+        assert!(matches!(read_ampcap(&buf), Err(PcapError::Truncated { .. })));
+    }
 
     #[test]
     fn ring_recorder_evicts_oldest_and_round_trips_ampcap_binary() {

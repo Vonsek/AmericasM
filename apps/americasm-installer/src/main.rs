@@ -208,13 +208,16 @@ fn main() -> Result<()> {
     if let Some(uri) = cli.connect_uri.as_deref()
         && cli.command.is_none()
     {
+        let raw_args: Vec<String> = std::env::args().skip(1).collect();
+        americasm_installer::deeplink::protocol_handler_args_are_exact(&raw_args)
+            .map_err(|e| anyhow::anyhow!("invalid americasm:// protocol launch: {e}"))?;
         let connect_target = parse_americasm_deep_link(uri)
             .map_err(|e| anyhow::anyhow!("invalid americasm:// deep link: {e}"))?;
         #[cfg(windows)]
         {
             return gui::run_silent_launcher_splash_with_server(
-                cli.target,
-                cli.pubkey,
+                None,
+                None,
                 Some(connect_target),
             );
         }

@@ -37,32 +37,11 @@ pub struct CrashBundleReport {
 /// Returns `(redacted_line, redaction_count)`.
 pub fn redact_sensitive_line(line: &str) -> (String, usize) {
     let mut count = 0usize;
-    let lower = line.to_ascii_lowercase();
 
-    // 1. Redact explicit key/token/secret/password assignments.
-    let secret_keys = [
-        "token=",
-        "auth_token=",
-        "session_token=",
-        "secret=",
-        "password=",
-        "passwd=",
-        "private_key=",
-        "privkey=",
-        "bearer ",
-        "authorization:",
-    ];
-    let mut out = line.to_owned();
-    for needle in secret_keys {
-        if let Some(pos) = lower.find(needle) {
-            let prefix_end = pos + needle.len();
-            if prefix_end <= out.len() {
-                out.replace_range(prefix_end.., "[REDACTED_SECRET]");
-                count += 1;
-                return (out, count);
-            }
-        }
-    }
+    // 1. Redact every secret assignment, bearer header, DSN password and user-profile name
+    //    on the line (not just the first one).
+    let (out, secret_hits) = redact_secrets(line);
+    count += secret_hits;
 
     // 2. Redact public IPv6 literals first (so IPv4-mapped IPv6 like `::ffff:203.0.113.42`
     //    becomes a single `[REDACTED_IP]`, preserving `::1`, `::`, `fe80::/10`, and `fc00::/7`).
@@ -73,6 +52,168 @@ pub fn redact_sensitive_line(line: &str) -> (String, usize) {
     let (ip_redacted, ip_hits) = redact_public_ipv4s(&v6_redacted);
     count += ip_hits;
     (ip_redacted, count)
+}
+
+/// Key names (matched as substrings, so `admin_token` and `api_key` are covered) whose value is secret.
+const SECRET_KEYS: [&str; 10] = [
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "passphrase",
+    "private_key",
+    "privkey",
+    "api_key",
+    "apikey",
+    "authorization",
+];
+
+/// Redacts `key=v`, `key: v`, `"key":"v"`, `--key v`, `bearer v`, `authorization: ...` values,
+/// `scheme://user:pass@host` passwords and `C:\Users\<name>\` profile names, all occurrences.
+/// Over-redaction is acceptable; a leaked secret is not.
+fn redact_secrets(line: &str) -> (String, usize) {
+    let lower = line.to_ascii_lowercase();
+    let b = lower.as_bytes();
+    let is_ws = |c: u8| c == b' ' || c == b'\t';
+    let mut out = String::with_capacity(line.len());
+    let (mut last, mut i, mut hits) = (0usize, 0usize, 0usize);
+    while i < b.len() {
+        let rest = &b[i..];
+        let mut span: Option<(usize, usize)> = None; // value range to replace
+        if rest.starts_with(b"bearer") {
+            let mut j = i + 6;
+            let ws_start = j;
+            while j < b.len() && is_ws(b[j]) {
+                j += 1;
+            }
+            let end = b[j..]
+                .iter()
+                .position(|&c| is_ws(c))
+                .map_or(b.len(), |p| j + p);
+            if j > ws_start && end > j {
+                span = Some((j, end));
+            }
+        } else if let Some(key) = SECRET_KEYS.iter().find(|k| rest.starts_with(k.as_bytes())) {
+            let mut j = i + key.len();
+            if j < b.len() && (b[j] == b'"' || b[j] == b'\'') {
+                j += 1;
+            }
+            let ws_start = j;
+            while j < b.len() && is_ws(b[j]) {
+                j += 1;
+            }
+            let cli_flag = b[..i].ends_with(b"--") && j > ws_start;
+            if j < b.len() && (b[j] == b'=' || b[j] == b':') {
+                j += 1;
+                while j < b.len() && is_ws(b[j]) {
+                    j += 1;
+                }
+            } else if !cli_flag {
+                j = usize::MAX;
+            }
+            if j < b.len() {
+                let rest_of_line = *key == "authorization";
+                let (start, end) = if !rest_of_line && (b[j] == b'"' || b[j] == b'\'') {
+                    let q = b[j];
+                    (
+                        j + 1,
+                        b[j + 1..]
+                            .iter()
+                            .position(|&c| c == q)
+                            .map_or(b.len(), |p| j + 1 + p),
+                    )
+                } else if rest_of_line {
+                    (j, b.len())
+                } else {
+                    let p = b[j..]
+                        .iter()
+                        .position(|&c| is_ws(c) || c == b'"' || c == b'\'');
+                    (j, p.map_or(b.len(), |p| j + p))
+                };
+                if end > start {
+                    span = Some((start, end));
+                }
+            }
+        }
+        if let Some((start, end)) = span {
+            out.push_str(&line[last..start]);
+            out.push_str("[REDACTED_SECRET]");
+            last = end;
+            i = end;
+            hits += 1;
+        } else {
+            i += 1;
+        }
+    }
+    out.push_str(&line[last..]);
+    let (out, dsn_hits) = redact_dsn_passwords(&out);
+    let (out, user_hits) = redact_windows_users(&out);
+    (out, hits + dsn_hits + user_hits)
+}
+
+/// `scheme://user:pass@host` -> `scheme://user:[REDACTED_SECRET]@host` (password may contain `/`, `@`).
+fn redact_dsn_passwords(input: &str) -> (String, usize) {
+    let (mut out, mut hits, mut rest) = (String::new(), 0usize, input);
+    while let Some(p) = rest.find("://") {
+        let auth_start = p + 3;
+        out.push_str(&rest[..auth_start]);
+        let tail = &rest[auth_start..];
+        let seg_end = tail
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>'))
+            .unwrap_or(tail.len());
+        let seg = &tail[..seg_end];
+        match (seg.rfind('@'), seg.find(':')) {
+            (Some(at), Some(colon)) if colon < at => {
+                out.push_str(&seg[..=colon]);
+                out.push_str("[REDACTED_SECRET]");
+                hits += 1;
+                out.push_str(&seg[at..]);
+            }
+            _ => out.push_str(seg),
+        }
+        rest = &tail[seg_end..];
+    }
+    out.push_str(rest);
+    (out, hits)
+}
+
+/// `C:\Users\Alice\x` (also `/`, `\\` JSON-escaped, any case) -> `C:\Users\[REDACTED_USER]\x`.
+fn redact_windows_users(input: &str) -> (String, usize) {
+    let lower = input.to_ascii_lowercase();
+    let b = lower.as_bytes();
+    let is_sep = |c: u8| c == b'\\' || c == b'/';
+    let (mut out, mut last, mut hits, mut i) = (String::new(), 0usize, 0usize, 0usize);
+    while i + 5 < b.len() {
+        if b[i] == b':' && is_sep(b[i + 1]) {
+            let mut j = i + 1;
+            while j < b.len() && is_sep(b[j]) {
+                j += 1;
+            }
+            if b[j..].starts_with(b"users") && j + 5 < b.len() && is_sep(b[j + 5]) {
+                j += 5;
+                while j < b.len() && is_sep(b[j]) {
+                    j += 1;
+                }
+                let end = b[j..]
+                    .iter()
+                    .position(|&c| {
+                        is_sep(c) || matches!(c, b'"' | b'\'' | b'<' | b'>' | b'|' | b'*' | b'?')
+                    })
+                    .map_or(b.len(), |p| j + p);
+                if end > j && &input[j..end] != "[REDACTED_USER]" {
+                    out.push_str(&input[last..j]);
+                    out.push_str("[REDACTED_USER]");
+                    last = end;
+                    hits += 1;
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&input[last..]);
+    (out, hits)
 }
 
 fn redact_public_ipv6s(input: &str) -> (String, usize) {
@@ -103,9 +244,15 @@ fn redact_public_ipv6s(input: &str) -> (String, usize) {
                 (&after_lead[..trim_end_len], &after_lead[trim_end_len..])
             };
 
+            // Also catch an unbracketed `addr:port` that is not itself a valid IPv6 literal.
+            let public_v6 = |c: &str| c.parse::<Ipv6Addr>().is_ok_and(is_public_ipv6);
             if candidate.matches(':').count() >= 2
-                && let Ok(addr) = candidate.parse::<Ipv6Addr>()
-                && is_public_ipv6(addr)
+                && (public_v6(candidate)
+                    || candidate.rsplit_once(':').is_some_and(|(head, port)| {
+                        port.len() == 5
+                            && port.bytes().all(|c| c.is_ascii_digit())
+                            && public_v6(head)
+                    }))
             {
                 out.push_str(lead);
                 out.push_str("[REDACTED_IP]");
@@ -156,12 +303,15 @@ fn redact_public_ipv4s(input: &str) -> (String, usize) {
             while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
                 i += 1;
             }
-            let token = &input[start..i];
+            let full = &input[start..i];
+            // Sentence-final `203.0.113.42.` -> test without the trailing dots.
+            let token = full.trim_end_matches('.');
             if is_public_ipv4(token) {
                 out.push_str("[REDACTED_IP]");
+                out.push_str(&full[token.len()..]);
                 hits += 1;
             } else {
-                out.push_str(token);
+                out.push_str(full);
             }
         } else {
             let ch = input[i..].chars().next().unwrap_or(' ');
@@ -363,6 +513,73 @@ mod tests {
     }
 
     #[test]
+    fn redacts_every_secret_form_and_every_secret_on_a_line() {
+        // (input line, substrings that must NOT survive)
+        let cases: &[(&str, &[&str])] = &[
+            ("login ok password=hunter2 token=abc", &["hunter2", "abc"]),
+            ("peer 203.0.113.42 sent token=abc", &["203.0.113.42", "abc"]),
+            (
+                "secret=S1 mid 198.51.100.7 token=T2 end 2001:4860:4860::8888",
+                &["S1", "198.51.100.7", "T2", "2001:4860"],
+            ),
+            ("client 203.0.113.42.", &["203.0.113.42"]),
+            (
+                "from 203.0.113.42, then 198.51.100.9.",
+                &["203.0.113.42", "198.51.100.9"],
+            ),
+            (
+                "v6 2001:db8::1. and ::ffff:203.0.113.42.",
+                &["2001:db8::1", "203.0.113.42"],
+            ),
+            ("v6 2606:4700:4700::1111:30120 up", &["2606:4700"]),
+            (
+                "{\"admin_token\":\"s3cr3t\",\"ip\":\"203.0.113.42\"}",
+                &["s3cr3t", "203.0.113.42"],
+            ),
+            ("{\"token\": \"a b c\"}", &["a b c"]),
+            ("password: hunter2 and secret : two", &["hunter2", "two"]),
+            ("run --password hunter2 --token t0k", &["hunter2", "t0k"]),
+            (
+                "db=postgres://app:Sup3rSecret@db.example.com:5432/am",
+                &["Sup3rSecret"],
+            ),
+            (
+                "a redis://u:p@ss/w@10.0.0.1 b mysql://x:Pw9@h",
+                &["p@ss/w", "Pw9"],
+            ),
+            ("Authorization: Bearer abc.def.ghi", &["abc.def.ghi"]),
+            ("hdr bearer XyZ123 and token=Q", &["XyZ123", "Q"]),
+            (
+                "crash at C:\\Users\\Lucas\\AppData\\Local\\x.dll",
+                &["Lucas"],
+            ),
+            (
+                "c:/users/Jane Doe/x and C:\\\\Users\\\\Bob\\\\y",
+                &["Jane Doe", "Bob"],
+            ),
+            (
+                "C:\\Users\\Lucas\\a token=zz from 203.0.113.42.",
+                &["Lucas", "zz", "203.0.113.42"],
+            ),
+        ];
+        for (line, gone) in cases {
+            let (out, hits) = redact_sensitive_line(line);
+            assert!(hits >= 1, "no redaction for {line:?}");
+            for g in *gone {
+                assert!(!out.contains(g), "{g:?} leaked from {line:?} -> {out:?}");
+            }
+        }
+        let (_, hits) = redact_sensitive_line("login ok password=hunter2 token=abc 203.0.113.42");
+        assert_eq!(hits, 3);
+        // Private / loopback addresses and plain text stay readable.
+        let (keep, h) = redact_sensitive_line("lan 192.168.1.5. loopback 127.0.0.1 token expired");
+        assert_eq!(
+            (keep.as_str(), h),
+            ("lan 192.168.1.5. loopback 127.0.0.1 token expired", 0)
+        );
+    }
+
+    #[test]
     fn external_output_dir_and_localappdata_log_capture_work_while_sp_data_rejected() {
         let base = std::env::temp_dir().join(format!(
             "americasm_crash_bundle_ext_test_{}",
@@ -380,11 +597,7 @@ mod tests {
         fs::create_dir_all(&sp_data).unwrap();
         fs::create_dir_all(&lad_dir).unwrap();
 
-        fs::write(
-            data_mp.join("americasm_asi.log"),
-            "mp_peer=2001:db8::42\n",
-        )
-        .unwrap();
+        fs::write(data_mp.join("americasm_asi.log"), "mp_peer=2001:db8::42\n").unwrap();
         fs::write(
             lad_dir.join("americasm.log"),
             "[2026-12-09T08:00:00.000Z] [v3.0.0 proto=3] [lmp3_negotiated] mode=LMP3 peer=2606:4700:4700::1111\n",

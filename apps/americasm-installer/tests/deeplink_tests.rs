@@ -141,3 +141,32 @@ fn hkcu_protocol_spec_and_isolated_launch_env_forwarding() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn protocol_handler_accepts_exactly_one_connect_uri_argument() {
+    use americasm_installer::deeplink::protocol_handler_args_are_exact as exact;
+    let v = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    assert!(exact(&v(&["--connect-uri", "americasm://connect/1.2.3.4"])).is_ok());
+    assert!(exact(&v(&["--connect-uri=americasm://connect/1.2.3.4"])).is_ok());
+    // What Windows produces when `%1` carries a raw quote: extra flags ride along.
+    assert!(
+        exact(&v(&[
+            "--connect-uri", "americasm://connect/1.2.3.4",
+            "--target", r"\\evil\share\g", "--pubkey", "aa",
+        ]))
+        .is_err()
+    );
+    assert!(exact(&v(&["--target", "x", "--connect-uri", "americasm://connect/1.2.3.4"])).is_err());
+    assert!(exact(&v(&["--connect-uri"])).is_err());
+    assert!(exact(&v(&[])).is_err());
+    // The URI itself may not carry quotes, whitespace, controls or percent escapes.
+    for bad in [
+        "americasm://connect/1.2.3.4\" --target",
+        "americasm://connect/1.2.3.4 --target",
+        "americasm://connect/1.2.3.4\t",
+        "americasm://connect/1.2.3.4%22",
+        "americasm://connect/1.2.3.4\u{0}",
+    ] {
+        assert!(parse_americasm_deep_link(bad).is_err(), "{bad:?}");
+    }
+}

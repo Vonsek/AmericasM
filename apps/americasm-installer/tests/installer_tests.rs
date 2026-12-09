@@ -1057,3 +1057,36 @@ fn zero_save_seeding_isolation_v2_save_free_native_boot() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn direct_connect_sanitizer_does_not_panic_on_non_ascii_at_prefix_boundary() {
+    // Byte 12 falls inside the multi-byte char: slicing at a fixed index used to panic.
+    for input in ["abcdefghijk\u{e9}", "play.example.\u{e9}", "abcdefghij\u{1F600}x", "\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}"] {
+        assert!(americasm_installer::sanitize_direct_connect_addr(input).is_err(), "{input:?}");
+    }
+}
+
+#[test]
+fn sp_guard_rejects_unc_form_of_sp_data_child_data_mp() {
+    let base = fresh_temp_dir("unc_sp");
+    let game = base.join("Larp Game");
+    let nested = game.join("data").join("x");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(game.join("options.ini"), b"sp").unwrap();
+    let local = nested.join("data-mp");
+    // `C:\a\b` -> `\\localhost\C$\a\b` (administrative share of the same volume).
+    let s = local.to_string_lossy().into_owned();
+    let (drive, rest) = s.split_at(2);
+    let unc = PathBuf::from(format!(r"\\localhost\{}${}", &drive[..1], rest));
+    assert!(americasm_installer::guard_installer_safe_output_path(&local).is_err());
+    if fs::metadata(unc.parent().unwrap()).is_ok() {
+        assert!(
+            americasm_installer::guard_installer_safe_output_path(&unc).is_err(),
+            "UNC form must be rejected too: {}",
+            unc.display()
+        );
+    } else {
+        eprintln!("admin share not reachable; UNC half skipped");
+    }
+    let _ = fs::remove_dir_all(&base);
+}

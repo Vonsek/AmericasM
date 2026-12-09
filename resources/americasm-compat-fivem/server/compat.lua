@@ -72,12 +72,14 @@ end
 
 --- Evaluates whether `src` holds native AmericasM ACE permission `object`.
 function Compat.IsAceAllowed(src, object)
-    local pid = tonumber(src)
-    if pid == nil or type(object) ~= "string" or object == "" then
+    local pid = math.tointeger(tonumber(src))
+    -- Player 0 is the server console (always allowed by the engine); fractions, NaN and
+    -- infinity must not collapse onto it, so require a real integer id >= 1.
+    if pid == nil or pid < 1 or type(object) ~= "string" or object == "" then
         return false
     end
     if type(IsPlayerAceAllowed) == "function" then
-        return IsPlayerAceAllowed(math.floor(pid), object) == true
+        return IsPlayerAceAllowed(pid, object) == true
     end
     return false
 end

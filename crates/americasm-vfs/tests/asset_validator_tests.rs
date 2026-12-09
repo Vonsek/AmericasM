@@ -23,6 +23,8 @@ fn build_dds_dx10(width: u32, height: u32, mips: u32, dxgi_format: u32) -> Vec<u
     let mut buf = build_dds_fourcc(width, height, mips, b"DX10");
     buf.resize(148, 0);
     buf[128..132].copy_from_slice(&dxgi_format.to_le_bytes());
+    buf[132..136].copy_from_slice(&3u32.to_le_bytes()); // D3D10_RESOURCE_DIMENSION_TEXTURE2D
+    buf[140..144].copy_from_slice(&1u32.to_le_bytes()); // arraySize
     buf
 }
 
@@ -36,6 +38,12 @@ fn build_dds_rgba8(width: u32, height: u32, mips: u32) -> Vec<u8> {
     buf[76..80].copy_from_slice(&32u32.to_le_bytes());
     buf[80..84].copy_from_slice(&0x41u32.to_le_bytes()); // DDPF_RGB | DDPF_ALPHAPIXELS
     buf[88..92].copy_from_slice(&32u32.to_le_bytes()); // 32 bpp
+    buf
+}
+
+/// Appends `extra` payload bytes so a header-claimed texture is also fully present.
+fn with_payload(mut buf: Vec<u8>, extra: usize) -> Vec<u8> {
+    buf.resize(buf.len() + extra, 0);
     buf
 }
 
@@ -223,14 +231,14 @@ fn rejects_vram_budget_overflow_and_accepts_valid_dds_wav_ogg() {
     let mut tracker = ResourceVramBudgetTracker::new(cfg);
 
     // 4096x4096 RGBA8 uncompressed = 64 MiB -> rejected immediately!
-    let rgba_4k = build_dds_rgba8(4096, 4096, 1);
+    let rgba_4k = with_payload(build_dds_rgba8(4096, 4096, 1), 64 << 20);
     assert!(matches!(
         tracker.validate_and_reserve("heavy-pack", "stream/huge.dds", &rgba_4k),
         Err(AssetValidationError::VramBudgetExceeded { .. })
     ));
 
     // 4096x4096 DX10 BC7 (1 B/px = 16 MiB base) fits twice (32 MiB), 3rd overflows!
-    let bc7_4k = build_dds_dx10(4096, 4096, 1, 98); // DXGI_FORMAT_BC7_UNORM
+    let bc7_4k = with_payload(build_dds_dx10(4096, 4096, 1, 98), 16 << 20); // DXGI_FORMAT_BC7_UNORM
     let r1 = tracker
         .validate_and_reserve("rp-cars", "stream/car1_albedo.dds", &bc7_4k)
         .unwrap();
@@ -245,14 +253,14 @@ fn rejects_vram_budget_overflow_and_accepts_valid_dds_wav_ogg() {
     assert_eq!(tracker.used_vram_bytes("rp-cars"), 32 * 1024 * 1024);
 
     // 3rd texture pushes over 32 MiB -> rejected!
-    let bc1_1k = build_dds_fourcc(1024, 1024, 1, b"DXT1");
+    let bc1_1k = with_payload(build_dds_fourcc(1024, 1024, 1, b"DXT1"), 512 << 10);
     assert!(matches!(
         tracker.validate_and_reserve("rp-cars", "stream/car3.dds", &bc1_1k),
         Err(AssetValidationError::VramBudgetExceeded { .. })
     ));
 
     // Valid 2048x2048 normal map (BC5) accepted in another resource
-    let nrm_2k = build_dds_fourcc(2048, 2048, 1, b"ATI2");
+    let nrm_2k = with_payload(build_dds_fourcc(2048, 2048, 1, b"ATI2"), 4 << 20);
     let rn = tracker
         .validate_and_reserve("rp-props", "stream/prop_nrm.dds", &nrm_2k)
         .unwrap();
@@ -281,4 +289,44 @@ fn rejects_vram_budget_overflow_and_accepts_valid_dds_wav_ogg() {
         .validate_and_reserve("rp-audio", "stream/audio/radio_click.ogg", &ogg)
         .unwrap();
     assert!(matches!(ro.audio, Some(AudioHeaderInfo::Ogg { .. })));
+}
+
+#[test]
+fn dds_estimate_counts_array_cubemap_volume_and_requires_full_payload() {
+    let cfg = AssetBudgetConfig::default();
+    let est = |name: &str, buf: &[u8]| validate_stream_asset("res", name, buf, &cfg);
+    let bc7_1k = 1024usize * 1024; // BC7 = 1 byte/px, single mip
+
+    // Audit PoC: 148-byte file claiming a 4096x4096 BC7 array of 65535 layers is rejected.
+    let mut poc = build_dds_dx10(4096, 4096, 1, 98);
+    poc[132..136].copy_from_slice(&3u32.to_le_bytes());
+    poc[140..144].copy_from_slice(&65535u32.to_le_bytes());
+    assert!(matches!(est("stream/a.dds", &poc), Err(AssetValidationError::InvalidDdsHeader { .. })));
+
+    // DX10 array of 4 with full payload: estimate is 4x one slice.
+    let mut arr = build_dds_dx10(1024, 1024, 1, 98);
+    arr[132..136].copy_from_slice(&3u32.to_le_bytes());
+    arr[140..144].copy_from_slice(&4u32.to_le_bytes());
+    let ok = est("stream/arr.dds", &with_payload(arr.clone(), 4 * bc7_1k)).unwrap();
+    assert_eq!(ok.estimated_vram_bytes, 4 * bc7_1k as u64);
+    // ...and rejected when the payload covers only one slice.
+    assert!(est("stream/arr.dds", &with_payload(arr, bc7_1k)).is_err());
+
+    // Legacy cubemap (caps2 bit 0x200) = 6 faces.
+    let mut cube = build_dds_fourcc(1024, 1024, 1, b"DXT5");
+    cube[112..116].copy_from_slice(&0x200u32.to_le_bytes());
+    let ok = est("stream/cube.dds", &with_payload(cube.clone(), 6 * bc7_1k)).unwrap();
+    assert_eq!(ok.estimated_vram_bytes, 6 * bc7_1k as u64);
+    assert!(est("stream/cube.dds", &with_payload(cube, bc7_1k)).is_err());
+
+    // Volume texture (caps2 0x200000, depth 16): depth multiplies the footprint.
+    let mut vol = build_dds_fourcc(256, 256, 1, b"DXT5");
+    vol[112..116].copy_from_slice(&0x20_0000u32.to_le_bytes());
+    vol[24..28].copy_from_slice(&16u32.to_le_bytes());
+    let ok = est("stream/vol.dds", &with_payload(vol.clone(), 16 * 256 * 256)).unwrap();
+    assert_eq!(ok.estimated_vram_bytes, 16 * 256 * 256);
+    assert!(est("stream/vol.dds", &with_payload(vol, 256 * 256)).is_err());
+
+    // Plain 4096x4096 header with no payload at all is truncated.
+    assert!(est("stream/t.dds", &build_dds_fourcc(4096, 4096, 1, b"DXT1")).is_err());
 }

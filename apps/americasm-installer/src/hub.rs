@@ -90,6 +90,8 @@ fn check_sp_isolation_segments(path: &Path) -> Result<Vec<String>, InstallerErro
         .or_else(|| raw.strip_prefix("//?/"))
         .or_else(|| raw.strip_prefix("//./"))
         .unwrap_or(&raw);
+    let is_unc = raw.starts_with(r"\\?\UNC\")
+        || (stripped.len() == raw.len() && (raw.starts_with(r"\\") || raw.starts_with("//")));
     let normalized = stripped.replace('/', "\\").to_ascii_lowercase();
 
     let segments: Vec<String> = normalized
@@ -156,6 +158,10 @@ fn check_sp_isolation_segments(path: &Path) -> Result<Vec<String>, InstallerErro
                     } else {
                         parent.push(p_seg);
                     }
+                }
+                if is_unc {
+                    // `\\server\share\...`: rebuild as a UNC path, not a relative one.
+                    parent = PathBuf::from(format!(r"\\{}", segments[..idx].join("\\")));
                 }
                 if parent.join("options.ini").is_file()
                     || parent.join("controls.ini").is_file()
@@ -311,8 +317,9 @@ pub fn sanitize_direct_connect_addr(raw: &str) -> Result<ConnectTarget, String> 
     let deduped = deduplicate_double_paste(trimmed);
 
     // Strip optional `americasm://connect/` prefix (case-insensitive) if user pasted a full URI.
-    let authority = if deduped.len() >= "americasm://".len()
-        && deduped[.."americasm://".len()].eq_ignore_ascii_case("americasm://")
+    let authority = if deduped
+        .get(.."americasm://".len())
+        .is_some_and(|p| p.eq_ignore_ascii_case("americasm://"))
     {
         return parse_americasm_deep_link(&deduped);
     } else {

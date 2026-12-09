@@ -290,3 +290,48 @@ fn federated_identity_parses_valid_and_rejects_malicious_tokens() {
     let oversized = format!("sso:okta:{}", "a".repeat(125));
     assert!(FederatedIdentity::parse(&oversized).is_err());
 }
+
+#[test]
+fn guard_replay_state_expires_so_restarted_server_is_not_locked_out() {
+    let key = sample_key(0x61);
+    let mut guard = HeartbeatAntiSpoofGuard::new(120, 20);
+    let now = 1_750_005_000;
+    let old = SignedServerHeartbeat::sign(sample_payload(now, 1000, 10), &key).expect("sign");
+    assert_eq!(guard.verify_and_record(&old, now), Ok(()));
+
+    // Restart: seq counter back at 1. Inside the window it is still a replay-looking beat...
+    let restarted = SignedServerHeartbeat::sign(sample_payload(now + 30, 1, 10), &key).expect("sign");
+    assert!(matches!(
+        guard.verify_and_record(&restarted, now + 30),
+        Err(MasterlistV2Error::NonMonotonicSequence { .. })
+    ));
+    // ...but once the stored state is older than the replay window it must be forgotten.
+    let later = now + 121 + 5;
+    let restarted = SignedServerHeartbeat::sign(sample_payload(later, 1, 10), &key).expect("sign");
+    assert_eq!(guard.verify_and_record(&restarted, later), Ok(()));
+    assert_eq!(guard.last_state(&key.verifying_key().to_bytes()).unwrap().last_seq, 1);
+}
+
+#[test]
+fn guard_fresh_key_flood_does_not_evict_established_replay_state() {
+    let victim = sample_key(0x71);
+    let mut guard = HeartbeatAntiSpoofGuard::new(120, 20);
+    let now = 1_750_006_000;
+    let hb = SignedServerHeartbeat::sign(sample_payload(now, 5, 10), &victim).expect("sign");
+    assert_eq!(guard.verify_and_record(&hb, now), Ok(()));
+
+    // Flood with fresh keys carrying later timestamps; the table fills and then refuses new keys.
+    for i in 0u64..(americasm_browser::masterlist_v2::MAX_SEEN_SERVERS as u64 + 64) {
+        let mut seed = [0u8; 32];
+        seed[0..8].copy_from_slice(&(i + 1).to_le_bytes());
+        seed[31] = 0xEE;
+        let hb = SignedServerHeartbeat::sign(sample_payload(now + 100, 1, 1), &SigningKey::from_bytes(&seed))
+            .expect("sign");
+        let _ = guard.verify_and_record(&hb, now + 100);
+    }
+    // The captured heartbeat of the established server must still be rejected as a replay.
+    assert!(matches!(
+        guard.verify_and_record(&hb, now + 100),
+        Err(MasterlistV2Error::NonMonotonicSequence { .. })
+    ));
+}

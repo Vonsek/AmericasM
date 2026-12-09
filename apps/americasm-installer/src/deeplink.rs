@@ -227,6 +227,18 @@ pub struct ProtocolRegistrationSpec {
     pub command_value: String,
 }
 
+/// Protocol-handler guard: the registered command is `"<exe>" --connect-uri "%1"`, and Windows
+/// substitutes `%1` verbatim, so a raw `"` in the URL could smuggle extra installer flags
+/// (`--target`, `--pubkey`). `raw_args` (without argv[0]) must be exactly `--connect-uri <uri>` or
+/// `--connect-uri=<uri>`; anything else is rejected.
+pub fn protocol_handler_args_are_exact(raw_args: &[String]) -> Result<(), String> {
+    match raw_args {
+        [flag, _] if flag == "--connect-uri" => Ok(()),
+        [single] if single.starts_with("--connect-uri=") => Ok(()),
+        _ => Err("--connect-uri accepts exactly one argument and no other flags".to_owned()),
+    }
+}
+
 /// Builds the HKCU `Software\Classes\americasm` registry specification for `setup_exe`.
 pub fn build_hkcu_protocol_spec(setup_exe: &Path) -> Result<ProtocolRegistrationSpec, String> {
     let raw = setup_exe.to_string_lossy();
