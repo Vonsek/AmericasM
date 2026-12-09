@@ -3156,7 +3156,7 @@ impl HubWindowState {
 
         // Server list container (#11161E inset box)
         let list_y = tab_y + tab_h + scale(12, dpi);
-        let list_h = scale(224, dpi);
+        let list_h = scale(194, dpi);
         let list_r = mk_rect(pad, list_y, w - pad * 2, list_h);
         unsafe { draw_flat_box(hdc, &list_r, COL_BG_INSET, COL_BORDER) };
 
@@ -3475,7 +3475,8 @@ pub fn run_quick_play_hub(target_override: Option<PathBuf>) -> Result<()> {
 
         let dpi = GetDpiForSystem().max(96);
         let win_w = scale(680, dpi);
-        let win_h = scale(480, dpi);
+        let win_h = scale(508, dpi);
+        let icon_header = load_app_icon(hinstance, scale(28, dpi));
         let mut work = RECT {
             left: 0,
             top: 0,
@@ -3497,7 +3498,7 @@ pub fn run_quick_play_hub(target_override: Option<PathBuf>) -> Result<()> {
             search_edit: null_mut(),
             direct_edit: null_mut(),
             edit_bg_brush: CreateSolidBrush(COL_BG_INSET),
-            icon_small,
+            icon_small: if !icon_header.is_null() { icon_header } else { icon_big },
             dpi,
             fonts: FontSet::create(dpi),
             target_dir,
@@ -3624,7 +3625,7 @@ unsafe extern "system" fn hub_wndproc(
                 st.search_edit = search_hwnd;
 
                 let list_y = tab_y + tab_h + scale(12, dpi);
-                let list_h = scale(224, dpi);
+                let list_h = scale(194, dpi);
                 let dc_y = list_y + list_h + scale(14, dpi);
                 let direct_y = dc_y + scale(22, dpi);
                 let direct_w = (cw - pad * 2 - scale(160, dpi)).max(scale(200, dpi));

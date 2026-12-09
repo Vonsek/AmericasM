@@ -663,9 +663,10 @@ pub fn build_game_launch_spec(target_dir: &Path) -> Result<GameLaunchSpec, Insta
     }
     let game_dir_text = read_bounded_utf8(&game_dir_file, MAX_TEXT_CONFIG_BYTES)?;
     let game_dir_line = game_dir_text
+        .trim_start_matches('\u{FEFF}')
         .lines()
         .next()
-        .map(str::trim)
+        .map(|s| s.trim().trim_start_matches('\u{FEFF}'))
         .filter(|s| !s.is_empty())
         .ok_or_else(|| InstallerError::Manifest("game-dir.txt is empty".to_owned()))?;
     let game_exe = PathBuf::from(game_dir_line).join("game_scarlett_master.exe");
@@ -685,7 +686,7 @@ pub fn build_game_launch_spec(target_dir: &Path) -> Result<GameLaunchSpec, Insta
         && meta.is_file()
         && let Ok(text) = read_bounded_utf8(&options_ini, MAX_TEXT_CONFIG_BYTES)
     {
-        for line in text.lines() {
+        for line in text.trim_start_matches('\u{FEFF}').lines() {
             let clean = line.split(['#', ';']).next().unwrap_or("").trim();
             if let Some((k, v)) = clean.split_once('=') {
                 let key = k.trim().to_ascii_lowercase();
