@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+use std::sync::Arc;
+
 use crate::lexer::{Token, TokenKind, tokenize};
 
 const MAX_PARSE_DEPTH: usize = 64;
@@ -15,8 +17,8 @@ pub enum Stmt {
     },
     FuncDecl {
         name: String,
-        params: Vec<String>,
-        body: Vec<Stmt>,
+        params: Arc<[String]>,
+        body: Arc<[Stmt]>,
     },
     Return(Option<Expr>),
     If {
@@ -86,13 +88,13 @@ pub enum Expr {
     Bool(bool),
     Int(i64),
     Float(f64),
-    Str(String),
+    Str(Arc<str>),
     Ident(String),
     Array(Vec<Expr>),
     Object(Vec<(String, Expr)>),
     Function {
-        params: Vec<String>,
-        body: Vec<Stmt>,
+        params: Arc<[String]>,
+        body: Arc<[Stmt]>,
     },
     Unary {
         op: UnaryOp,
@@ -295,7 +297,11 @@ impl Parser {
         let name = self.expect_ident()?;
         let params = self.parse_param_list()?;
         let body = self.parse_block()?;
-        Ok(Stmt::FuncDecl { name, params, body })
+        Ok(Stmt::FuncDecl {
+            name,
+            params: params.into(),
+            body: body.into(),
+        })
     }
 
     fn parse_param_list(&mut self) -> Result<Vec<String>, String> {
@@ -490,8 +496,10 @@ impl Parser {
     }
 
     fn parse_or(&mut self) -> Result<Expr, String> {
+        let start_depth = self.depth;
         let mut left = self.parse_and()?;
         while self.eat(&TokenKind::OrOr) {
+            self.enter_depth()?;
             let right = self.parse_and()?;
             left = Expr::Binary {
                 op: BinaryOp::Or,
@@ -499,12 +507,15 @@ impl Parser {
                 right: Box::new(right),
             };
         }
+        self.depth = start_depth;
         Ok(left)
     }
 
     fn parse_and(&mut self) -> Result<Expr, String> {
+        let start_depth = self.depth;
         let mut left = self.parse_equality()?;
         while self.eat(&TokenKind::AndAnd) {
+            self.enter_depth()?;
             let right = self.parse_equality()?;
             left = Expr::Binary {
                 op: BinaryOp::And,
@@ -512,10 +523,12 @@ impl Parser {
                 right: Box::new(right),
             };
         }
+        self.depth = start_depth;
         Ok(left)
     }
 
     fn parse_equality(&mut self) -> Result<Expr, String> {
+        let start_depth = self.depth;
         let mut left = self.parse_comparison()?;
         loop {
             let op = match self.peek().kind {
@@ -526,6 +539,7 @@ impl Parser {
                 _ => break,
             };
             self.advance();
+            self.enter_depth()?;
             let right = self.parse_comparison()?;
             left = Expr::Binary {
                 op,
@@ -533,10 +547,12 @@ impl Parser {
                 right: Box::new(right),
             };
         }
+        self.depth = start_depth;
         Ok(left)
     }
 
     fn parse_comparison(&mut self) -> Result<Expr, String> {
+        let start_depth = self.depth;
         let mut left = self.parse_additive()?;
         loop {
             let op = match self.peek().kind {
@@ -547,6 +563,7 @@ impl Parser {
                 _ => break,
             };
             self.advance();
+            self.enter_depth()?;
             let right = self.parse_additive()?;
             left = Expr::Binary {
                 op,
@@ -554,10 +571,12 @@ impl Parser {
                 right: Box::new(right),
             };
         }
+        self.depth = start_depth;
         Ok(left)
     }
 
     fn parse_additive(&mut self) -> Result<Expr, String> {
+        let start_depth = self.depth;
         let mut left = self.parse_multiplicative()?;
         loop {
             let op = match self.peek().kind {
@@ -566,6 +585,7 @@ impl Parser {
                 _ => break,
             };
             self.advance();
+            self.enter_depth()?;
             let right = self.parse_multiplicative()?;
             left = Expr::Binary {
                 op,
@@ -573,10 +593,12 @@ impl Parser {
                 right: Box::new(right),
             };
         }
+        self.depth = start_depth;
         Ok(left)
     }
 
     fn parse_multiplicative(&mut self) -> Result<Expr, String> {
+        let start_depth = self.depth;
         let mut left = self.parse_unary()?;
         loop {
             let op = match self.peek().kind {
@@ -586,6 +608,7 @@ impl Parser {
                 _ => break,
             };
             self.advance();
+            self.enter_depth()?;
             let right = self.parse_unary()?;
             left = Expr::Binary {
                 op,
@@ -593,6 +616,7 @@ impl Parser {
                 right: Box::new(right),
             };
         }
+        self.depth = start_depth;
         Ok(left)
     }
 
@@ -637,8 +661,19 @@ impl Parser {
     }
 
     fn parse_postfix(&mut self) -> Result<Expr, String> {
+        let start_depth = self.depth;
         let mut expr = self.parse_primary()?;
         loop {
+            if matches!(
+                self.peek().kind,
+                TokenKind::Dot
+                    | TokenKind::LBracket
+                    | TokenKind::LParen
+                    | TokenKind::PlusPlus
+                    | TokenKind::MinusMinus
+            ) {
+                self.enter_depth()?;
+            }
             match self.peek().kind {
                 TokenKind::Dot => {
                     self.advance();
@@ -691,6 +726,7 @@ impl Parser {
                 _ => break,
             }
         }
+        self.depth = start_depth;
         Ok(expr)
     }
 
@@ -719,8 +755,8 @@ impl Parser {
             self.expect(&TokenKind::Arrow)?;
             let body = self.parse_arrow_body()?;
             return Ok(Expr::Function {
-                params: vec![param],
-                body,
+                params: vec![param].into(),
+                body: body.into(),
             });
         }
 
@@ -729,7 +765,10 @@ impl Parser {
             let params = self.parse_param_list()?;
             self.expect(&TokenKind::Arrow)?;
             let body = self.parse_arrow_body()?;
-            return Ok(Expr::Function { params, body });
+            return Ok(Expr::Function {
+                params: params.into(),
+                body: body.into(),
+            });
         }
 
         let tok = self.advance();
@@ -739,7 +778,7 @@ impl Parser {
             TokenKind::False => Ok(Expr::Bool(false)),
             TokenKind::Int(n) => Ok(Expr::Int(n)),
             TokenKind::Float(f) => Ok(Expr::Float(f)),
-            TokenKind::Str(s) => Ok(Expr::Str(s)),
+            TokenKind::Str(s) => Ok(Expr::Str(s.into())),
             TokenKind::Ident(s) => Ok(Expr::Ident(s)),
             TokenKind::LParen => {
                 let e = self.parse_expr()?;
@@ -788,7 +827,10 @@ impl Parser {
                 }
                 let params = self.parse_param_list()?;
                 let body = self.parse_block()?;
-                Ok(Expr::Function { params, body })
+                Ok(Expr::Function {
+                    params: params.into(),
+                    body: body.into(),
+                })
             }
             other => Err(format!(
                 "line {}: unexpected token {:?}",

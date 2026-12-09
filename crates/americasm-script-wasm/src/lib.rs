@@ -11,6 +11,8 @@
 //!   - `env.am_emit_event(name_ptr, name_len, payload_ptr, payload_len)`
 //!   - `env.am_call_export(res_ptr, res_len, fn_ptr, fn_len, arg_i64) -> i64`
 //!   - `env.am_set_return(ptr, len)`
+//!   - `env.am_register_net_event(name_ptr, name_len)`: opts in to receiving that client NetEvent
+//!     in `on_event` (client NetEvents are otherwise never delivered, as in Lua/JS)
 //! - Invokes exported lifecycle hooks (`on_resource_start`, `on_resource_stop`, `on_event`,
 //!   `on_export`) as well as direct exported functions by name!
 
@@ -140,47 +142,62 @@ impl WasmScriptRuntime {
         mut bridge: Option<&mut dyn WasmExportBridge>,
     ) -> Result<(), ScriptError> {
         let names: Vec<String> = self.instances.keys().cloned().collect();
+        let mut first_err: Option<ScriptError> = None;
         for rname in names {
             let Some(inst) = self.instances.get_mut(&rname) else {
                 continue;
             };
             let start = Instant::now();
+            // Client NetEvents reach only `on_event`, and only for names the module registered.
+            let is_network = ev.source.is_some();
 
-            if ev.name == "onResourceStart"
-                && ev.args.first() == Some(&ScriptValue::Str(rname.clone()))
-                && inst.has_export("on_resource_start")
-            {
-                let _ = inst.call_exported("on_resource_start", &[], host, &mut bridge)?;
-            } else if ev.name == "onResourceStop"
-                && ev.args.first() == Some(&ScriptValue::Str(rname.clone()))
-                && inst.has_export("on_resource_stop")
-            {
-                let _ = inst.call_exported("on_resource_stop", &[], host, &mut bridge)?;
-            } else if inst.has_export("on_event") {
-                let name_bytes = ev.name.as_bytes();
-                let arg_str = match ev.args.first() {
-                    Some(ScriptValue::Str(s)) => s.clone(),
-                    Some(ScriptValue::Int(n)) => n.to_string(),
-                    Some(ScriptValue::Bool(b)) => b.to_string(),
-                    _ => String::new(),
-                };
-                let arg_bytes = arg_str.as_bytes();
-                if inst.memory_bytes() >= SCRATCH_OFFSET + name_bytes.len() + arg_bytes.len() + 16 {
-                    let (nptr, nlen) = inst.write_scratch_bytes(SCRATCH_OFFSET, name_bytes)?;
-                    let (aptr, alen) =
-                        inst.write_scratch_bytes(SCRATCH_OFFSET + name_bytes.len() + 1, arg_bytes)?;
-                    let _ = inst.call_exported(
-                        "on_event",
-                        &[
-                            WasmVal::I32(nptr),
-                            WasmVal::I32(nlen),
-                            WasmVal::I32(aptr),
-                            WasmVal::I32(alen),
-                        ],
-                        host,
-                        &mut bridge,
-                    )?;
+            if is_network && !inst.is_net_event(&ev.name) {
+                continue;
+            }
+            // A failing instance must not stop delivery to the rest; report the first error.
+            let mut deliver = || -> Result<(), ScriptError> {
+                if !is_network
+                    && ev.name == "onResourceStart"
+                    && ev.args.first() == Some(&ScriptValue::Str(rname.clone()))
+                    && inst.has_export("on_resource_start")
+                {
+                    let _ = inst.call_exported("on_resource_start", &[], host, &mut bridge)?;
+                } else if !is_network
+                    && ev.name == "onResourceStop"
+                    && ev.args.first() == Some(&ScriptValue::Str(rname.clone()))
+                    && inst.has_export("on_resource_stop")
+                {
+                    let _ = inst.call_exported("on_resource_stop", &[], host, &mut bridge)?;
+                } else if inst.has_export("on_event") {
+                    let name_bytes = ev.name.as_bytes();
+                    let arg_str = match ev.args.first() {
+                        Some(ScriptValue::Str(s)) => s.clone(),
+                        Some(ScriptValue::Int(n)) => n.to_string(),
+                        Some(ScriptValue::Bool(b)) => b.to_string(),
+                        _ => String::new(),
+                    };
+                    let arg_bytes = arg_str.as_bytes();
+                    if inst.memory_bytes() >= SCRATCH_OFFSET + name_bytes.len() + arg_bytes.len() + 16 {
+                        let (nptr, nlen) = inst.write_scratch_bytes(SCRATCH_OFFSET, name_bytes)?;
+                        let (aptr, alen) =
+                            inst.write_scratch_bytes(SCRATCH_OFFSET + name_bytes.len() + 1, arg_bytes)?;
+                        let _ = inst.call_exported(
+                            "on_event",
+                            &[
+                                WasmVal::I32(nptr),
+                                WasmVal::I32(nlen),
+                                WasmVal::I32(aptr),
+                                WasmVal::I32(alen),
+                            ],
+                            host,
+                            &mut bridge,
+                        )?;
+                    }
                 }
+                Ok(())
+            };
+            if let Err(e) = deliver() {
+                first_err.get_or_insert(e);
             }
 
             let elapsed_us = start.elapsed().as_micros() as u64;
@@ -189,7 +206,7 @@ impl WasmScriptRuntime {
                 m.memory_bytes = inst.memory_bytes();
             }
         }
-        Ok(())
+        first_err.map_or(Ok(()), Err)
     }
 
     /// Calls a directly exported WASM function by name (or falls back to `on_export`).
@@ -472,6 +489,157 @@ mod tests {
             "expected WatchdogTimeout on infinite loop, got {err:?}"
         );
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Module that logs "stopped" from `on_resource_stop` and "evt" from `on_event`.
+    fn build_event_logger_module(register_net_event: Option<&str>) -> Vec<u8> {
+        let mut b = WasmModuleBuilder::new();
+        b.set_memory(1, Some(1));
+        let t_ptr_len = b.add_type(&[0x7F, 0x7F], &[]);
+        let t_void = b.add_type(&[], &[]);
+        let t_event = b.add_type(&[0x7F, 0x7F, 0x7F, 0x7F], &[]);
+        let fn_log = b.add_import_func("env", "am_log", t_ptr_len);
+        let fn_reg = register_net_event
+            .map(|_| b.add_import_func("env", "am_register_net_event", t_ptr_len));
+        b.add_data(0, b"stopped");
+        b.add_data(16, b"evt");
+        let log_call = |ptr: i32, len: i32| {
+            let mut body = vec![0x41];
+            push_i32_leb(&mut body, ptr);
+            body.push(0x41);
+            push_i32_leb(&mut body, len);
+            body.push(0x10);
+            push_u32_leb(&mut body, fn_log);
+            body
+        };
+        let f_stop = b.add_func(t_void, log_call(0, 7));
+        b.export_func("on_resource_stop", f_stop);
+        let f_event = b.add_func(t_event, log_call(16, 3));
+        b.export_func("on_event", f_event);
+        if let (Some(name), Some(fn_reg)) = (register_net_event, fn_reg) {
+            b.add_data(32, name.as_bytes());
+            let mut body = vec![0x41];
+            push_i32_leb(&mut body, 32);
+            body.push(0x41);
+            push_i32_leb(&mut body, name.len() as i32);
+            body.push(0x10);
+            push_u32_leb(&mut body, fn_reg);
+            let f_start = b.add_func(t_void, body);
+            b.export_func("on_resource_start", f_start);
+        }
+        b.finish()
+    }
+
+    fn dispatch(rt: &mut WasmScriptRuntime, host: &InMemoryHostApi, name: &str, net: bool, arg: &str) {
+        let _ = rt.dispatch_event(
+            &ScriptEvent {
+                name: name.to_owned(),
+                source: net.then_some(americasm_proto::PlayerId(1)),
+                args: vec![ScriptValue::Str(arg.to_owned())],
+            },
+            host,
+        );
+    }
+
+    #[test]
+    fn wasm_client_net_events_are_gated_like_lua_and_js() {
+        let (root, bundle) = make_temp_wasm_resource("wasm_gate", &build_event_logger_module(None));
+        let host = InMemoryHostApi::new();
+        let mut rt = WasmScriptRuntime::new(ScriptSide::Server, WasmSandboxConfig::default());
+        rt.load_resource(&bundle, &host).unwrap();
+
+        // A player cannot fire lifecycle exports or unregistered server events.
+        dispatch(&mut rt, &host, "onResourceStop", true, "wasm_gate");
+        dispatch(&mut rt, &host, "playerDropped", true, "1");
+        let logs = host.drain_logs();
+        assert!(logs.is_empty(), "client NetEvents reached the module: {logs:?}");
+
+        // Server-local events still arrive.
+        dispatch(&mut rt, &host, "playerDropped", false, "1");
+        dispatch(&mut rt, &host, "onResourceStop", false, "wasm_gate");
+        let logs: Vec<String> = host.drain_logs().into_iter().map(|(_, m)| m).collect();
+        assert_eq!(logs, vec!["evt".to_owned(), "stopped".to_owned()]);
+        let _ = fs::remove_dir_all(&root);
+
+        // A module that registers a NetEvent receives exactly that one from clients.
+        let (root, bundle) = make_temp_wasm_resource(
+            "wasm_gate_reg",
+            &build_event_logger_module(Some("allowed:ping")),
+        );
+        rt.load_resource(&bundle, &host).unwrap();
+        dispatch(&mut rt, &host, "onResourceStart", false, "wasm_gate_reg");
+        dispatch(&mut rt, &host, "allowed:ping", true, "");
+        dispatch(&mut rt, &host, "onResourceStop", true, "wasm_gate_reg");
+        let logs: Vec<String> = host
+            .drain_logs()
+            .into_iter()
+            .filter(|(r, _)| r == "wasm_gate_reg")
+            .map(|(_, m)| m)
+            .collect();
+        assert_eq!(logs, vec!["evt".to_owned()]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wasm_failing_instance_does_not_block_later_instances() {
+        let mut b = WasmModuleBuilder::new();
+        b.set_memory(1, Some(1));
+        let t_event = b.add_type(&[0x7F, 0x7F, 0x7F, 0x7F], &[]);
+        let f_trap = b.add_func(t_event, vec![0x00]); // unreachable
+        b.export_func("on_event", f_trap);
+        let (root_a, bundle_a) = make_temp_wasm_resource("aaa_trap", &b.finish());
+        let (root_b, bundle_b) = make_temp_wasm_resource("bbb_log", &build_event_logger_module(None));
+        let host = InMemoryHostApi::new();
+        let mut rt = WasmScriptRuntime::new(ScriptSide::Server, WasmSandboxConfig::default());
+        rt.load_resource(&bundle_a, &host).unwrap();
+        rt.load_resource(&bundle_b, &host).unwrap();
+        let res = rt.dispatch_event(
+            &ScriptEvent {
+                name: "ping".to_owned(),
+                source: None,
+                args: vec![],
+            },
+            &host,
+        );
+        assert!(res.is_err(), "the trap is still reported");
+        assert_eq!(host.drain_logs(), vec![("bbb_log".to_owned(), "evt".to_owned())]);
+        let _ = fs::remove_dir_all(&root_a);
+        let _ = fs::remove_dir_all(&root_b);
+    }
+
+    #[test]
+    fn wasm_fuel_bounds_cpu_when_calling_a_huge_function() {
+        // $big = [return, nop x 200k]: one call costs 1 fuel, so calling it must be O(1).
+        let mut b = WasmModuleBuilder::new();
+        let t_void = b.add_type(&[], &[]);
+        let mut big = vec![0x0F];
+        big.resize(200_001, 0x01);
+        let f_big = b.add_func(t_void, big);
+        // spin_calls() = loop { call $big; br 0 }
+        let mut spin = vec![0x03, 0x40, 0x10];
+        push_u32_leb(&mut spin, f_big);
+        spin.extend_from_slice(&[0x0C, 0x00, 0x0B]);
+        let f_spin = b.add_func(t_void, spin);
+        b.export_func("spin_calls", f_spin);
+        let (root, bundle) = make_temp_wasm_resource("wasm_big_call", &b.finish());
+        let host = InMemoryHostApi::new();
+        let mut rt = WasmScriptRuntime::new(
+            ScriptSide::Server,
+            WasmSandboxConfig {
+                fuel_budget: 20_000,
+                ..WasmSandboxConfig::default()
+            },
+        );
+        rt.load_resource(&bundle, &host).unwrap();
+        let start = Instant::now();
+        let err = rt.call_export("wasm_big_call", "spin_calls", vec![], &host).unwrap_err();
+        let elapsed = start.elapsed();
+        assert!(matches!(err, ScriptError::WatchdogTimeout { .. }), "got {err:?}");
+        assert!(
+            elapsed.as_millis() < 1_000,
+            "one fuel budget took {elapsed:?}; per-call cost is not bounded by fuel"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 

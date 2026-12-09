@@ -352,3 +352,44 @@ exports.register("double", (x) => x * 10);
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn client_net_event_cannot_trigger_wasm_lifecycle_exports() {
+    let root = temp_resources_root("wasm_gate");
+    let wasm_dir = root.join("wasm_calc");
+    fs::create_dir_all(&wasm_dir).unwrap();
+    fs::write(
+        wasm_dir.join("resource.toml"),
+        r#"
+[resource]
+api_version = 2
+name = "wasm_calc"
+version = "1.0.0"
+runtime = "wasm"
+
+[scripts]
+server = ["calc.wasm"]
+"#,
+    )
+    .unwrap();
+    fs::write(wasm_dir.join("calc.wasm"), build_wasm_calc_module(0)).unwrap();
+
+    let mut rm = ResourceManager::new(&root, LuaSandboxConfig::default());
+    let (discovered, errs) = rm.refresh();
+    assert_eq!(discovered, 1, "manifest errors: {errs:?}");
+    rm.start("wasm_calc").unwrap();
+    let boot = rm.drain_flush();
+    assert!(boot.logs.iter().any(|(r, m)| r == "wasm_calc" && m == "wasm_started"));
+
+    // A player spoofing the lifecycle event must not re-run `on_resource_start`.
+    rm.dispatch_client_net_event(americasm_proto::PlayerId(1), "onResourceStart", b"wasm_calc")
+        .unwrap();
+    let after = rm.drain_flush();
+    assert!(
+        !after.logs.iter().any(|(_, m)| m == "wasm_started"),
+        "client NetEvent re-ran on_resource_start: {:?}",
+        after.logs
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

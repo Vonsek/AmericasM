@@ -2,10 +2,11 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::time::Instant;
 
-use americasm_scripting::{ScriptError, ScriptHostApi, ScriptValue};
+use americasm_scripting::{RESERVED_SYSTEM_EVENT_PREFIX, ScriptError, ScriptHostApi, ScriptValue};
 
 use crate::decoder::{
     DEFAULT_MAX_MEMORY_PAGES, HostImportKind, Instr, ValType, WASM_PAGE_BYTES, WasmInitVal,
@@ -14,6 +15,15 @@ use crate::decoder::{
 
 /// Maximum nested WASM call stack depth.
 pub const MAX_WASM_CALL_DEPTH: usize = 64;
+
+/// Maximum client NetEvent names a WASM instance may register.
+pub const MAX_WASM_NET_EVENTS: usize = 128;
+
+/// Locals initialised per extra unit of fuel on function entry.
+const LOCALS_PER_FUEL: usize = 16;
+
+/// Bytes copied out of linear memory per extra unit of fuel in host imports.
+const BYTES_PER_FUEL: usize = 1024;
 
 /// Maximum operand stack entries.
 const MAX_VALUE_STACK: usize = 4096;
@@ -127,6 +137,8 @@ pub struct WasmInstance {
     pub memory: Vec<u8>,
     pub globals: Vec<WasmVal>,
     pub exported_funcs: BTreeMap<String, u32>,
+    /// Event names registered via `env.am_register_net_event`; the only client NetEvents delivered.
+    net_events: BTreeSet<String>,
     fuel_remaining: u64,
     turn_start: Instant,
     call_depth: usize,
@@ -179,6 +191,7 @@ impl WasmInstance {
             memory,
             globals,
             exported_funcs,
+            net_events: BTreeSet::new(),
             fuel_remaining: 0,
             turn_start: Instant::now(),
             call_depth: 0,
@@ -188,6 +201,11 @@ impl WasmInstance {
 
     pub fn memory_bytes(&self) -> usize {
         self.memory.len()
+    }
+
+    /// Whether the module registered `name` as a client NetEvent (like Lua/JS `RegisterNetEvent`).
+    pub fn is_net_event(&self, name: &str) -> bool {
+        self.net_events.contains(name)
     }
 
     pub fn has_export(&self, name: &str) -> bool {
@@ -256,7 +274,14 @@ impl WasmInstance {
     }
 
     fn consume_fuel(&mut self) -> Result<(), ScriptError> {
-        if self.fuel_remaining == 0 {
+        self.consume_fuel_n(1)
+    }
+
+    /// Consumes `n` fuel (work proportional to data size costs proportional fuel).
+    fn consume_fuel_n(&mut self, n: usize) -> Result<(), ScriptError> {
+        let n = n as u64;
+        if self.fuel_remaining < n {
+            self.fuel_remaining = 0;
             let elapsed_us = self.turn_start.elapsed().as_micros() as u64;
             return Err(ScriptError::WatchdogTimeout {
                 resource: self.resource.clone(),
@@ -264,11 +289,11 @@ impl WasmInstance {
                 budget_us: self.config.hard_budget_us,
             });
         }
-        self.fuel_remaining -= 1;
+        self.fuel_remaining -= n;
         Ok(())
     }
 
-    fn read_mem_str(&self, ptr: i32, len: i32) -> Result<String, ScriptError> {
+    fn read_mem_str(&mut self, ptr: i32, len: i32) -> Result<String, ScriptError> {
         if ptr < 0 || len < 0 {
             return Err(ScriptError::SandboxViolation(format!(
                 "WASM '{}': negative memory pointer/length",
@@ -289,6 +314,7 @@ impl WasmInstance {
                 self.memory.len()
             )));
         }
+        self.consume_fuel_n((end - start) / BYTES_PER_FUEL)?;
         Ok(String::from_utf8_lossy(&self.memory[start..end]).into_owned())
     }
 
@@ -380,6 +406,25 @@ impl WasmInstance {
                 self.pending_return_str = Some(s);
                 Ok(None)
             }
+            HostImportKind::AmRegisterNetEvent => {
+                let ptr = args.first().copied().unwrap_or(WasmVal::I32(0)).as_i32(&self.resource)?;
+                let len = args.get(1).copied().unwrap_or(WasmVal::I32(0)).as_i32(&self.resource)?;
+                let name = self.read_mem_str(ptr, len)?;
+                if name.starts_with(RESERVED_SYSTEM_EVENT_PREFIX) {
+                    return Err(ScriptError::SandboxViolation(format!(
+                        "WASM '{}': cannot register reserved system NetEvent '{name}'",
+                        self.resource
+                    )));
+                }
+                if self.net_events.len() >= MAX_WASM_NET_EVENTS && !self.net_events.contains(&name) {
+                    return Err(ScriptError::SandboxViolation(format!(
+                        "WASM '{}': exceeded max NetEvent registrations ({MAX_WASM_NET_EVENTS})",
+                        self.resource
+                    )));
+                }
+                self.net_events.insert(name);
+                Ok(None)
+            }
         }
     }
 
@@ -398,8 +443,9 @@ impl WasmInstance {
                 resource: self.resource.clone(),
                 message: format!("invalid function index {def_idx}"),
             })? as usize;
-        let ftype = self.module.types[type_idx].clone();
-        let body = self.module.bodies[def_idx].clone();
+        let ftype = &self.module.types[type_idx];
+        let has_result = !ftype.results.is_empty();
+        let body = Arc::clone(&self.module.bodies[def_idx]);
 
         let mut locals = Vec::with_capacity(ftype.params.len() + body.locals.len());
         for (i, &pt) in ftype.params.iter().enumerate() {
@@ -408,6 +454,7 @@ impl WasmInstance {
         for &lt in &body.locals {
             locals.push(WasmVal::default_for(lt));
         }
+        self.consume_fuel_n(locals.len() / LOCALS_PER_FUEL)?;
 
         let mut stack: Vec<WasmVal> = Vec::with_capacity(64);
         let mut labels: Vec<Label> = Vec::new();
@@ -821,7 +868,7 @@ impl WasmInstance {
             }
         }
 
-        if ftype.results.is_empty() {
+        if !has_result {
             Ok(None)
         } else {
             Ok(stack.pop())
