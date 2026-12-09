@@ -37,8 +37,8 @@ use americasm_scripting::{
     decode_script_args, encode_script_args,
 };
 use americasm_vfs::{
-    DEFAULT_STREAM_CACHE_MAX_BYTES, MountTable, ResourceCacheStore, StreamLruCache,
-    StreamingManifest, default_stream_cache_dir, vfs_budget_bytes,
+    DEFAULT_STREAM_CACHE_MAX_BYTES, MountTable, ResourceCacheStore, ResourceVramBudgetTracker,
+    StreamLruCache, StreamingManifest, default_stream_cache_dir, vfs_budget_bytes,
 };
 
 pub const EVENT_RESOURCE_HOT_RELOAD: &str = "cta:resource_hot_reload";
@@ -1207,6 +1207,7 @@ fn run_sync_job(
         .ok()
         .and_then(|safe_dir| StreamLruCache::open(&safe_dir, DEFAULT_STREAM_CACHE_MAX_BYTES).ok());
     let mut cumulative_bytes: u64 = 0;
+    let mut vram_budget = ResourceVramBudgetTracker::default();
 
     for (res_name, auth_files) in &auth_manifests {
         if auth_files.len() > MAX_FILES_PER_RESOURCE {
@@ -1327,6 +1328,19 @@ fn run_sync_job(
                     }
                 }
             };
+
+            // Content check (path, forbidden magic, DDS/OGG/WAV headers, per-resource VRAM budget)
+            // for every stream asset, cached or freshly downloaded, before it can reach a mount.
+            if is_stream_asset
+                && let Err(e) =
+                    vram_budget.validate_and_reserve(res_name, &norm_path, &verified_bytes)
+            {
+                result
+                    .errors
+                    .push(format!("{res_name}: stream asset {norm_path} rejected: {e}"));
+                res_ok = false;
+                continue;
+            }
 
             if is_toml {
                 if let Ok(text) = std::str::from_utf8(&verified_bytes)
@@ -1622,4 +1636,54 @@ pub fn http_get_with_range_resume(
         }
     }
     Ok((status, body))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_rejects_stream_asset_failing_content_validation() {
+        let root = std::env::temp_dir().join(format!(
+            "am_sync_validator_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let cache_dir = root.join("resource-cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        // PE executable smuggled under a texture name.
+        let mut bytes = b"MZ".to_vec();
+        bytes.resize(256, 0);
+        let hash = blake3::hash(&bytes);
+        StreamLruCache::open(default_stream_cache_dir(&root), DEFAULT_STREAM_CACHE_MAX_BYTES)
+            .unwrap()
+            .put(&hash.to_hex(), &bytes)
+            .unwrap();
+
+        let mut files = BTreeMap::new();
+        files.insert(
+            "stream/evil.dds".to_owned(),
+            (*hash.as_bytes(), bytes.len() as u64),
+        );
+        let mut auth = AuthenticatedManifestMap::new();
+        auth.insert("evilres".to_owned(), files);
+
+        let res = run_sync_job(
+            "127.0.0.1:1".parse().unwrap(),
+            cache_dir,
+            ServerProfile::default(),
+            1,
+            auth,
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(res.cached_hits, 1, "errors: {:?}", res.errors);
+        assert!(res.bundles.is_empty(), "invalid stream asset must fail the resource");
+        assert!(
+            res.errors.iter().any(|e| e.contains("stream/evil.dds rejected")),
+            "errors: {:?}",
+            res.errors
+        );
+    }
 }

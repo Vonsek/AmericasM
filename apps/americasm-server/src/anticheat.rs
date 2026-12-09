@@ -359,10 +359,11 @@ impl AntiCheatEngine {
             return Ok(());
         }
 
-        let dt_s = now
-            .saturating_duration_since(prev_at)
-            .as_secs_f32()
-            .max(0.016);
+        // Packets closer together than MIN_DT_S are checked against the floored allowance but do
+        // not advance the anchor, so a burst of fast packets cannot each claim a full 16 ms step.
+        const MIN_DT_S: f32 = 0.016;
+        let raw_dt_s = now.saturating_duration_since(prev_at).as_secs_f32();
+        let dt_s = raw_dt_s.max(MIN_DT_S);
         let dx = pos[0] - prev_pos[0];
         let dy = pos[1] - prev_pos[1];
         let dz = pos[2] - prev_pos[2];
@@ -382,8 +383,8 @@ impl AntiCheatEngine {
         let max_step_m = nominal_step_m + budget_m;
 
         // Blatant single-step teleport check (> 4x full envelope and > 60 m).
-        if dist_m > ((nominal_step_m + max_burst_m) * 4.0).max(60.0) {
-            return Err(AntiCheatFinding {
+        let finding = if dist_m > ((nominal_step_m + max_burst_m) * 4.0).max(60.0) {
+            Some(AntiCheatFinding {
                 player_id,
                 rule: AntiCheatRule::Teleport,
                 action: self.policy.action_for(AntiCheatRule::Teleport),
@@ -392,13 +393,11 @@ impl AntiCheatEngine {
                     dist_m, dt_s, max_step_m
                 ),
                 snapback_pos: Some(prev_pos),
-            });
-        }
-
-        // Sustained speed / burst-exhausted envelope check.
-        if dist_m > max_step_m {
+            })
+        } else if dist_m > max_step_m {
+            // Sustained speed / burst-exhausted envelope check.
             let eff_speed = dist_m / dt_s;
-            return Err(AntiCheatFinding {
+            Some(AntiCheatFinding {
                 player_id,
                 rule: AntiCheatRule::MovementSpeed,
                 action: self.policy.action_for(AntiCheatRule::MovementSpeed),
@@ -407,15 +406,13 @@ impl AntiCheatEngine {
                     eff_speed, env.max_speed_mps, dist_m, dt_s, budget_m
                 ),
                 snapback_pos: Some(prev_pos),
-            });
-        }
-
-        // Acceleration envelope check (after subtracting max burst jitter allowance).
-        let effective_dist = (dist_m - max_burst_m).max(0.0);
-        let speed_mps = effective_dist / dt_s;
-        let accel_mps2 = (speed_mps - track.last_vel_mps).abs() / dt_s;
-        if effective_dist > 0.0 && accel_mps2 > env.max_accel_mps2 * 2.5 {
-            return Err(AntiCheatFinding {
+            })
+        } else {
+            // Acceleration envelope check (after subtracting max burst jitter allowance).
+            let effective_dist = (dist_m - max_burst_m).max(0.0);
+            let speed_mps = effective_dist / dt_s;
+            let accel_mps2 = (speed_mps - track.last_vel_mps).abs() / dt_s;
+            (effective_dist > 0.0 && accel_mps2 > env.max_accel_mps2 * 2.5).then(|| AntiCheatFinding {
                 player_id,
                 rule: AntiCheatRule::MovementAcceleration,
                 action: self.policy.action_for(AntiCheatRule::MovementAcceleration),
@@ -425,7 +422,23 @@ impl AntiCheatEngine {
                     env.max_accel_mps2 * 2.5
                 ),
                 snapback_pos: Some(prev_pos),
-            });
+            })
+        };
+
+        if let Some(finding) = finding {
+            // Log/Warn let the state through, so re-anchor on it: one jump yields one finding
+            // instead of flagging every following packet until dt*speed catches up.
+            if matches!(finding.action, AntiCheatAction::Log | AntiCheatAction::Warn) {
+                track.last_pos = Some(pos);
+                track.last_vel_mps = 0.0;
+                track.last_sample_at = Some(now);
+                track.burst_budget_m = None;
+            }
+            return Err(finding);
+        }
+
+        if raw_dt_s < MIN_DT_S {
+            return Ok(());
         }
 
         track.burst_budget_m = Some((budget_m - excess_m).max(0.0));
@@ -793,6 +806,64 @@ mod tests {
         assert_eq!(finding.rule, AntiCheatRule::Teleport);
         assert_eq!(finding.action, AntiCheatAction::Snapback);
         assert_eq!(finding.snapback_pos, Some([5_000.0, -2_000.0, 50.0]));
+    }
+
+    #[test]
+    fn warn_mode_teleport_reanchors_so_one_jump_yields_one_finding() {
+        let mut ac = AntiCheatEngine::new(AntiCheatPolicy {
+            movement_speed: AntiCheatAction::Warn,
+            teleport: AntiCheatAction::Warn,
+            ..AntiCheatPolicy::default()
+        });
+        let pid = PlayerId(7);
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        ac.validate_movement(pid, [0.0; 3], MovementMode::OnFoot, 50, false, t0)
+            .unwrap();
+        ac.validate_movement(pid, [1_000.0, 0.0, 0.0], MovementMode::OnFoot, 50, false, ms(50))
+            .expect_err("jump flagged");
+        for i in 1..=20u64 {
+            let x = 1_000.0 + i as f32 * 0.4;
+            assert!(
+                ac.validate_movement(pid, [x, 0.0, 0.0], MovementMode::OnFoot, 50, false, ms(50 + i * 50))
+                    .is_ok(),
+                "packet {i} after a Warn-mode jump must not be re-flagged"
+            );
+        }
+    }
+
+    #[test]
+    fn sub_floor_packet_burst_cannot_stack_16ms_allowances() {
+        let mut ac = AntiCheatEngine::default();
+        let pid = PlayerId(8);
+        let t0 = Instant::now();
+        ac.validate_movement(pid, [0.0; 3], MovementMode::OnFoot, 50, false, t0)
+            .unwrap();
+        // ~180 pps, 0.22 m each (just under 14 m/s * 16 ms) => ~40 m/s sustained.
+        let flagged = (1..=180u64).any(|i| {
+            let t = t0 + Duration::from_micros(i * 5_555);
+            ac.validate_movement(pid, [i as f32 * 0.22, 0.0, 0.0], MovementMode::OnFoot, 50, false, t)
+                .is_err()
+        });
+        assert!(flagged, "3x on-foot speed via packet flooding must be flagged");
+    }
+
+    #[test]
+    fn honest_60hz_with_bunched_arrivals_is_not_flagged() {
+        let mut ac = AntiCheatEngine::default();
+        let pid = PlayerId(9);
+        let t0 = Instant::now();
+        // Sprinting at 9 m/s, 60 Hz sends; every 3rd packet arrives 15 ms late, bunching with the next.
+        for i in 0..600u64 {
+            let sent_us = i * 16_667;
+            let arrive_us = if i % 3 == 1 { sent_us + 15_000 } else { sent_us };
+            let x = sent_us as f32 / 1e6 * 9.0;
+            assert!(
+                ac.validate_movement(pid, [x, 0.0, 0.0], MovementMode::OnFoot, 80, false, t0 + Duration::from_micros(arrive_us))
+                    .is_ok(),
+                "honest packet {i} flagged"
+            );
+        }
     }
 
     #[test]

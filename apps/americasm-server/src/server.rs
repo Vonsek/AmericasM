@@ -51,7 +51,8 @@ use crate::admin_http::{
     AdminApiRequest, AdminHttpServer, SwitchesPatch, WhitelistPatch, WorldPolicyPatch,
 };
 use crate::anticheat::{
-    AntiCheatAction, AntiCheatEngine, AntiCheatFinding, DEFAULT_TELEPORT_GRACE, MovementMode,
+    AntiCheatAction, AntiCheatEngine, AntiCheatFinding, AntiCheatRule, DEFAULT_TELEPORT_GRACE,
+    MovementMode,
     QueueGraceTable, SaltedBanMatcher,
 };
 use crate::asset_http::AssetHttpServer;
@@ -1742,6 +1743,8 @@ pub struct Server {
     // V3 Anti-Cheat v2, 3-min QueueGraceTable, BLAKE3 SaltedBanMatcher, and .ampcap recorder.
     anticheat_v2: AntiCheatEngine,
     anticheat_findings: VecDeque<AntiCheatViolationRecord>,
+    /// Last time a finding was emitted (log/audit/clip) per (player, rule); throttles floods.
+    anticheat_last_emit: HashMap<(PlayerId, AntiCheatRule), Instant>,
     anticheat_violations_total: u64,
     queue_grace: QueueGraceTable,
     salted_bans: SaltedBanMatcher,
@@ -2212,6 +2215,7 @@ impl Server {
             scratch_scope_entries: Vec::with_capacity(128),
             anticheat_v2,
             anticheat_findings: VecDeque::with_capacity(64),
+            anticheat_last_emit: HashMap::new(),
             anticheat_violations_total: 0,
             queue_grace: QueueGraceTable::default(),
             salted_bans,
@@ -9238,6 +9242,24 @@ impl Server {
     /// should be dropped/rejected.
     fn record_anticheat_finding(&mut self, finding: AntiCheatFinding, now: Instant) -> bool {
         self.anticheat_violations_total = self.anticheat_violations_total.saturating_add(1);
+        // Throttle the side effects (log, audit append, clip thread + file, findings ring) to one
+        // per (player, rule) per window. Enforcement below always runs.
+        const EMIT_WINDOW: Duration = Duration::from_secs(5);
+        let key = (finding.player_id, finding.rule);
+        let throttled = self
+            .anticheat_last_emit
+            .get(&key)
+            .is_some_and(|&t| now.saturating_duration_since(t) < EMIT_WINDOW);
+        if !throttled {
+            self.anticheat_last_emit.insert(key, now);
+            self.emit_anticheat_finding(&finding);
+        }
+        self.enforce_anticheat_finding(finding, now)
+    }
+
+    fn emit_anticheat_finding(&mut self, finding: &AntiCheatFinding) {
+        /// Max auto clips kept in `pcap_dir`; further clips are skipped (operator prunes).
+        const MAX_AC_CLIPS: usize = 500;
         let unix_secs = BanList::now_unix_secs();
 
         // Auto-capture anonymized .ampcap clip metadata (never fails or blocks tick).
@@ -9259,7 +9281,15 @@ impl Server {
             let _ = std::thread::Builder::new()
                 .name("am-pcap-clip".to_owned())
                 .spawn(move || {
-                    if std::fs::create_dir_all(&pcap_dir).is_ok() {
+                    if std::fs::create_dir_all(&pcap_dir).is_err() {
+                        return;
+                    }
+                    let kept = std::fs::read_dir(&pcap_dir).map_or(usize::MAX, |rd| {
+                        rd.filter_map(Result::ok)
+                            .filter(|e| e.file_name().to_string_lossy().starts_with("ac-clip-"))
+                            .count()
+                    });
+                    if kept < MAX_AC_CLIPS {
                         let _ = std::fs::write(&full_path, &bytes);
                     }
                 });
@@ -9297,7 +9327,9 @@ impl Server {
             detail: finding.detail.clone(),
             clip_path,
         });
+    }
 
+    fn enforce_anticheat_finding(&mut self, finding: AntiCheatFinding, now: Instant) -> bool {
         match finding.action {
             AntiCheatAction::Log | AntiCheatAction::Warn => false,
             AntiCheatAction::Snapback => {
@@ -9345,7 +9377,7 @@ impl Server {
                         identity_id: Some(id_str),
                         ip: Some(ip),
                         reason: reason.clone(),
-                        created_unix_secs: unix_secs,
+                        created_unix_secs: BanList::now_unix_secs(),
                         expires_unix_secs: None,
                     });
                     self.persist_bans();
@@ -9825,6 +9857,7 @@ impl Server {
         self.forget_peer(raw_cid);
         let _ = self.spatial_grid.remove_observer(client_id);
         self.anticheat_v2.remove_player(client_id);
+        self.anticheat_last_emit.retain(|(p, _), _| *p != client_id);
         if reason != "kicked"
             && !reason.starts_with("banned")
             && !reason.starts_with("temp-banned")

@@ -378,6 +378,23 @@ fn anticheat_v2_live_hooks_grace_salted_bans_and_pcap() {
         "AC finding must attach auto-captured .ampcap clip metadata"
     );
 
+    // 2b. Walking on from the jump target and further jumps within the throttle window must not
+    // flood findings/clips/audit lines (Warn mode re-anchors; emission is throttled per rule).
+    for (i, x) in [800.4f32, 800.8, 1_600.0, 2_400.0].into_iter().enumerate() {
+        let st = PlayerState {
+            pos: [x, 800.0, 30.0],
+            seq: 101 + i as u32,
+            ..PlayerState::default()
+        };
+        let _ = c1.send_local_state(&st);
+        let _ = step_pair(&mut server, &mut [&mut c1], 6, 5);
+    }
+    assert_eq!(
+        server.anticheat_findings().len(),
+        1,
+        "one Warn-mode teleport burst must emit a single throttled finding"
+    );
+
     // 3. Stop pcap & trigger SQLite hot backup via console commands.
     let (pcap_out, _) =
         server.execute_command(ServerCommand::parse("pcap stop").unwrap().unwrap());
