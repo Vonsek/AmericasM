@@ -1136,14 +1136,24 @@ impl EntityAuthority {
         transfers
     }
 
-    /// Bucket-aware distance & cross-bucket ownership migration with zero heap allocations
-    /// when no migrations fire.
+    /// Bucket-aware distance & cross-bucket ownership migration. Allocation-free unless an
+    /// unowned vehicle exists (then owned counts are gathered for the quota check).
     pub fn check_distance_migrations_in_bucket_into(
         &mut self,
         players: &[(PlayerId, [f32; 3], u32)],
         out: &mut Vec<OwnershipTransfer>,
     ) {
         out.clear();
+        // Auto-claims must respect MAX_VEHICLES_PER_PLAYER, or placing unowned vehicles around a
+        // player pushes them over quota and their own spawns get rejected and struck.
+        let mut owned_counts: HashMap<PlayerId, usize> = HashMap::new();
+        if self.vehicles.iter().any(|v| !v.owner.is_valid()) {
+            for v in &self.vehicles {
+                if v.owner.is_valid() {
+                    *owned_counts.entry(v.owner).or_insert(0) += 1;
+                }
+            }
+        }
         for veh in &mut self.vehicles {
             let veh_bucket = self
                 .buckets
@@ -1155,7 +1165,9 @@ impl EntityAuthority {
                 if let Some((best_id, best_dist_sq)) =
                     nearest_player_in_bucket(veh.pos, veh_bucket, PlayerId::NONE, players)
                     && best_dist_sq <= OWNERSHIP_MIGRATION_DISTANCE_SQ
+                    && owned_counts.get(&best_id).copied().unwrap_or(0) < MAX_VEHICLES_PER_PLAYER
                 {
+                    *owned_counts.entry(best_id).or_insert(0) += 1;
                     veh.owner = best_id;
                     out.push(OwnershipTransfer {
                         net_id: veh.net_id,
@@ -1767,5 +1779,48 @@ mod tests {
         ]);
         assert!(transfers.is_empty(), "unexpected transfers {transfers:?}");
         assert_eq!(auth.owner_of(net_id), Some(PlayerId(1)));
+    }
+
+    /// Auto-claim of unowned vehicles must not push a player over MAX_VEHICLES_PER_PLAYER.
+    #[test]
+    fn audit_claimed_unowned_respects_per_player_quota() {
+        let mut auth = EntityAuthority::new();
+        let mut next_id = 1u32;
+        for i in 0..MAX_VEHICLES_PER_PLAYER {
+            let v = VehicleState {
+                model: 0x1111,
+                pos: [i as f32 * 20.0, 0.0, 0.0],
+                ..VehicleState::default()
+            };
+            auth.register_or_update_in_bucket(PlayerId(1), 0, v, &mut next_id)
+                .expect("own vehicle");
+        }
+        let parked = auth
+            .spawn_server_vehicle(
+                NetEntityId::NONE,
+                0x2222,
+                [10.0, 0.0, 0.0],
+                0.0,
+                0,
+                0,
+                &mut next_id,
+            )
+            .expect("unowned parked vehicle");
+
+        let xfers = auth.check_distance_migrations(&[(PlayerId(1), [0.0, 0.0, 0.0])]);
+        assert!(
+            xfers.iter().all(|t| t.net_id != parked),
+            "a player at quota must not auto-claim an unowned vehicle"
+        );
+        assert_eq!(auth.owner_of(parked), Some(PlayerId::NONE));
+        assert_eq!(auth.owned_count(PlayerId(1)), MAX_VEHICLES_PER_PLAYER);
+
+        // A nearer player under quota still claims it.
+        let xfers = auth.check_distance_migrations(&[
+            (PlayerId(1), [0.0, 0.0, 0.0]),
+            (PlayerId(2), [12.0, 0.0, 0.0]),
+        ]);
+        assert!(xfers.iter().any(|t| t.net_id == parked && t.new_owner == PlayerId(2)));
+        assert_eq!(auth.owner_of(parked), Some(PlayerId(2)));
     }
 }

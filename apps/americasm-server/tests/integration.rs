@@ -5685,8 +5685,8 @@ fn onesync_ambient_vehicle_promotion_adoption_and_sqlite_relog_persistence() {
         let mut server = Server::bind(cfg).expect("bind server 2");
         assert_eq!(
             server.stats().active_vehicles,
-            6,
-            "All 6 persisted world vehicles must reload from SQLite WAL on restart"
+            0,
+            "promoted ambient street vehicles must not be persisted (onesync-01)"
         );
         let addr = server.local_addr().to_string();
         let mut alice = ClientTransport::new();
@@ -5708,20 +5708,17 @@ fn onesync_ambient_vehicle_promotion_adoption_and_sqlite_relog_persistence() {
                 ..PlayerState::default()
             })
             .unwrap();
+        // Let the server replicate anything it still holds, then confirm nothing came back.
+        let _ = pump_until(
+            &mut server,
+            &mut [&mut alice],
+            &mut logs,
+            Duration::from_millis(500),
+            |_, _, _| false,
+        );
         assert!(
-            pump_until(
-                &mut server,
-                &mut [&mut alice],
-                &mut logs,
-                Duration::from_secs(3),
-                |_, cls, _| cls[0].vehicles().len() == 6
-                    && cls[0]
-                        .vehicles()
-                        .get(&moved_id)
-                        .is_some_and(|v| (v.pos[0] - moved_pos[0]).abs() < 0.5
-                            && (v.pos[1] - moved_pos[1]).abs() < 0.5),
-            ),
-            "After relog + server restart, car #3 must still be parked at its exact new coordinates"
+            alice.vehicles().is_empty() && !alice.vehicles().contains_key(&moved_id),
+            "promoted ambient cars, even one a player drove, must not reload after restart"
         );
         alice.disconnect("done");
         server.shutdown();
@@ -7541,4 +7538,34 @@ fn rcon_refuses_non_loopback_bind_unless_opted_in() {
 
     assert!(ServerConfig::parse_toml("[admin]\nrcon_allow_remote = true\n").rcon_allow_remote);
     assert!(!ServerConfig::default().rcon_allow_remote);
+}
+
+/// Pen test: oversized UDP datagrams (WSAEMSGSIZE on Windows) must not end the receive drain;
+/// small datagrams queued behind them are still read in the same step.
+#[test]
+fn oversized_udp_datagrams_do_not_stall_receive_loop() {
+    let cfg = ServerConfig {
+        bind: "127.0.0.1:0".to_owned(),
+        ..ServerConfig::default()
+    };
+    let mut server = Server::bind(cfg).expect("bind server");
+    let srv_addr = server.local_addr();
+
+    let raw_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let oversized = vec![0xA5u8; 4000];
+    let small = [0x5Au8; 32];
+    for _ in 0..3 {
+        raw_sock.send_to(&oversized, srv_addr).unwrap();
+        raw_sock.send_to(&small, srv_addr).unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(50));
+
+    let before = server.stats().rx_packets;
+    server.step(Instant::now());
+    let drained = server.stats().rx_packets - before;
+    assert!(
+        drained >= 3,
+        "datagrams behind oversized ones must be drained in the same step (got {drained})"
+    );
+    assert_eq!(server.client_count(), 0);
 }

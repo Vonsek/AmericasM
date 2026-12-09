@@ -1,5 +1,5 @@
 //! LMP2 authenticated UDP handshake, stateless anti-amplification cookies,
-//! ChaCha20-Poly1305 AEAD framing, and 64-packet sliding anti-replay window.
+//! ChaCha20-Poly1305 AEAD framing, and 256-packet sliding anti-replay window.
 //!
 //! Protocol overview (all post-handshake traffic is 100% encrypted):
 //! 1. `ClientHello` (118 B padded): ephemeral X25519 pub + Ed25519 pub + random nonce

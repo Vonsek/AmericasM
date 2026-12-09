@@ -1139,6 +1139,12 @@ fn seq_is_stale(last: u32, seq: u32) -> bool {
     (seq.wrapping_sub(last) as i32) <= 0
 }
 
+/// Windows reports a UDP datagram larger than the receive buffer as WSAEMSGSIZE (10040) after it
+/// has been consumed; other platforms truncate it and return `Ok`.
+fn is_oversized_datagram_error(e: &io::Error) -> bool {
+    cfg!(windows) && e.raw_os_error() == Some(10040)
+}
+
 struct ClientSlot {
     player_id: PlayerId,
     addr: SocketAddr,
@@ -1459,6 +1465,9 @@ pub struct Server {
 
     rx_packets: u64,
     tx_packets: u64,
+    /// Last time a UDP receive error was logged, and how many were suppressed since (rate limit).
+    udp_recv_err_logged_at: Option<Instant>,
+    udp_recv_err_suppressed: u64,
     tx_buf: Vec<u8>,
     wire_tx_buf: Vec<u8>,
     plain_rx_buf: Vec<u8>,
@@ -1916,6 +1925,8 @@ impl Server {
             ephemeral_vehicles: BTreeSet::new(),
             rx_packets: 0,
             tx_packets: 0,
+            udp_recv_err_logged_at: None,
+            udp_recv_err_suppressed: 0,
             tx_buf: Vec::with_capacity(MAX_PACKET_SIZE),
             wire_tx_buf: Vec::with_capacity(MAX_WIRE_PACKET_SIZE),
             plain_rx_buf: Vec::with_capacity(MAX_PACKET_SIZE),
@@ -1952,6 +1963,13 @@ impl Server {
                     tracing::warn!(resource = %res_name, %err, "failed to auto-ensure configured resource");
                 }
             }
+        }
+
+        // defaults-01: warn when nothing enforces movement.
+        if !server.config.enable_anticheat {
+            tracing::warn!(
+                "no movement enforcement: enable_anticheat = false; modified clients can teleport freely"
+            );
         }
 
         Ok(server)
@@ -4645,6 +4663,22 @@ impl Server {
         }
     }
 
+    /// Logs a UDP receive error at most once per second, with the count suppressed since the last
+    /// line, so a datagram flood cannot become a log flood.
+    fn note_udp_recv_error(&mut self, e: &io::Error, now: Instant) {
+        const UDP_RECV_ERR_LOG_INTERVAL: Duration = Duration::from_secs(1);
+        if self
+            .udp_recv_err_logged_at
+            .is_some_and(|t| now.saturating_duration_since(t) < UDP_RECV_ERR_LOG_INTERVAL)
+        {
+            self.udp_recv_err_suppressed = self.udp_recv_err_suppressed.saturating_add(1);
+            return;
+        }
+        let suppressed = std::mem::take(&mut self.udp_recv_err_suppressed);
+        self.udp_recv_err_logged_at = Some(now);
+        tracing::warn!(%e, suppressed, "server UDP recv error");
+    }
+
     /// Runs one non-blocking server iteration: drains UDP, validates LMP2 handshakes & AEAD,
     /// enforces rate limits & anticheat, ticks bots & snapshot broadcasts, and evicts timed-out clients.
     pub fn step(&mut self, now: Instant) {
@@ -4667,8 +4701,14 @@ impl Server {
                 Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {
                     continue;
                 }
+                Err(e) if is_oversized_datagram_error(&e) => {
+                    // The oversized datagram is already consumed: drop it, count it, keep draining.
+                    received += 1;
+                    self.note_udp_recv_error(&e, now);
+                    continue;
+                }
                 Err(e) => {
-                    tracing::warn!(%e, "server UDP recv error");
+                    self.note_udp_recv_error(&e, now);
                     break;
                 }
             }
@@ -4700,6 +4740,7 @@ impl Server {
             }
             for net_id in evicted {
                 self.vehicles.remove(&net_id);
+                self.ephemeral_vehicles.remove(&net_id);
                 self.state_bags.remove_entity(net_id);
                 let raw_vid = net_id.raw();
                 for c in self.clients.values_mut() {
@@ -6533,12 +6574,12 @@ impl Server {
             if !near_sender {
                 return;
             }
-            if self
+            if let Some(net_id) = self
                 .entity_authority
                 .promote_ambient_vehicle(sender_bucket, state, &mut self.next_vehicle_id)
-                .is_some()
             {
-                self.world_vehicles_dirty = true;
+                // Ambient street traffic is not a parked car: keep it out of the DB (onesync-01).
+                self.ephemeral_vehicles.insert(net_id);
             }
             return;
         }
