@@ -260,11 +260,106 @@ pub fn create_sandboxed_vm(
 }
 
 /// Attaches the uncatchable `LUA_MASKCOUNT` CPU watchdog hook to an individual Lua coroutine thread.
+///
+/// mlua keeps ONE hooked thread per Lua state: hooking a thread silently unhooks every other
+/// one the next time its count hook fires. The hook therefore has to follow execution: hook a
+/// coroutine right before it is resumed and re-hook the resumer (`hook_current_thread`) as
+/// soon as control comes back. Never hook a thread that is not about to run.
 pub(crate) fn attach_watchdog_hook(thread: &Thread, watchdog: &Arc<WatchdogState>) {
     thread.set_hook(
         HookTriggers::new().every_nth_instruction(WATCHDOG_INSTRUCTION_INTERVAL),
         make_watchdog_hook(watchdog.clone()),
     );
+}
+
+/// Puts the watchdog hook back on the thread that is running now (the main thread when called
+/// from host code, the calling coroutine when called from inside a Lua callback).
+pub(crate) fn hook_current_thread(lua: &Lua, watchdog: &Arc<WatchdogState>) {
+    lua.set_hook(
+        HookTriggers::new().every_nth_instruction(WATCHDOG_INSTRUCTION_INTERVAL),
+        make_watchdog_hook(watchdog.clone()),
+    );
+}
+
+/// Rejects the `<close>` local attribute. A to-be-closed variable's `__close` handler runs
+/// inside the watchdog hook's own error path, where Lua has hooks switched off, so a handler
+/// that loops can never be interrupted. `setmetatable` already refuses `__close`, but the field
+/// can be added to the metatable afterwards; refusing the syntax closes that for good (`load`
+/// is stripped, so resource source files are the only way to compile code).
+pub(crate) fn reject_to_be_closed_syntax(src: &str) -> Result<(), String> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Tok {
+        Lt,
+        Close,
+        Other,
+    }
+    // Length of a long-bracket opener `[`, `=`*, `[` at `i`, as the number of `=` signs.
+    fn long_open(b: &[u8], i: usize) -> Option<usize> {
+        if b.get(i) != Some(&b'[') {
+            return None;
+        }
+        let eqs = b[i + 1..].iter().take_while(|&&c| c == b'=').count();
+        (b.get(i + 1 + eqs) == Some(&b'[')).then_some(eqs)
+    }
+    // Index just past the matching `]`, `=`*, `]`, or the end of input.
+    fn long_end(b: &[u8], mut i: usize, eqs: usize) -> usize {
+        while i < b.len() {
+            if b[i] == b']'
+                && b[i + 1..].iter().take_while(|&&c| c == b'=').count() == eqs
+                && b.get(i + 1 + eqs) == Some(&b']')
+            {
+                return i + eqs + 2;
+            }
+            i += 1;
+        }
+        b.len()
+    }
+    let b = src.as_bytes();
+    let (mut prev2, mut prev1) = (Tok::Other, Tok::Other);
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        let tok = if c.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        } else if c == b'-' && b.get(i + 1) == Some(&b'-') {
+            i = match long_open(b, i + 2) {
+                Some(eqs) => long_end(b, i + 4 + eqs, eqs),
+                None => b[i..].iter().position(|&c| c == b'\n').map_or(b.len(), |n| i + n),
+            };
+            continue;
+        } else if let Some(eqs) = long_open(b, i) {
+            i = long_end(b, i + 2 + eqs, eqs);
+            Tok::Other
+        } else if c == b'"' || c == b'\'' {
+            i += 1;
+            while i < b.len() && b[i] != c && b[i] != b'\n' {
+                i += if b[i] == b'\\' { 2 } else { 1 };
+            }
+            i += 1;
+            Tok::Other
+        } else if c.is_ascii_alphabetic() || c == b'_' {
+            let start = i;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            if &b[start..i] == b"close" { Tok::Close } else { Tok::Other }
+        } else if c == b'<' && !matches!(b.get(i + 1), Some(b'<' | b'=')) {
+            i += 1;
+            Tok::Lt
+        } else if c == b'>' && prev2 == Tok::Lt && prev1 == Tok::Close {
+            return Err(
+                "to-be-closed variables (`<close>`) are forbidden by the Lua sandbox".to_owned(),
+            );
+        } else {
+            // `<<` and `<=` are one token each, so skip both characters.
+            i += if c == b'<' { 2 } else { 1 };
+            Tok::Other
+        };
+        prev2 = prev1;
+        prev1 = tok;
+    }
+    Ok(())
 }
 
 fn make_watchdog_hook(
@@ -382,12 +477,8 @@ fn install_uncatchable_coroutine_and_pcall_guards(
             "create",
             lua.create_function(move |_, func: Function| {
                 check_watchdog_not_tripped(&wd)?;
-                let thread: Thread = orig_create_c.call(func)?;
-                thread.set_hook(
-                    HookTriggers::new().every_nth_instruction(WATCHDOG_INSTRUCTION_INTERVAL),
-                    make_watchdog_hook(wd.clone()),
-                );
-                Ok(thread)
+                // Hooked when it is resumed, not here: see `attach_watchdog_hook`.
+                orig_create_c.call::<Thread>(func)
             })?,
         )?;
     }
@@ -397,9 +488,14 @@ fn install_uncatchable_coroutine_and_pcall_guards(
         let orig_resume_c = orig_resume.clone();
         coro_tbl.set(
             "resume",
-            lua.create_function(move |_, args: MultiValue| {
+            lua.create_function(move |lua, args: MultiValue| {
                 check_watchdog_not_tripped(&wd)?;
-                let res: MultiValue = orig_resume_c.call(args)?;
+                if let Some(Value::Thread(target)) = args.front() {
+                    attach_watchdog_hook(target, &wd);
+                }
+                let res = orig_resume_c.call::<MultiValue>(args);
+                hook_current_thread(lua, &wd);
+                let res = res?;
                 check_watchdog_not_tripped(&wd)?;
                 Ok(res)
             })?,
@@ -413,20 +509,19 @@ fn install_uncatchable_coroutine_and_pcall_guards(
             lua.create_function(move |lua, func: Function| {
                 check_watchdog_not_tripped(&wd)?;
                 let thread: Thread = orig_create.call(func)?;
-                thread.set_hook(
-                    HookTriggers::new().every_nth_instruction(WATCHDOG_INSTRUCTION_INTERVAL),
-                    make_watchdog_hook(wd.clone()),
-                );
                 let wd_inner = wd.clone();
                 let orig_resume_inner = orig_resume.clone();
-                lua.create_function(move |_, args: MultiValue| {
+                lua.create_function(move |lua, args: MultiValue| {
                     check_watchdog_not_tripped(&wd_inner)?;
                     let mut resume_args = MultiValue::new();
                     resume_args.push_back(Value::Thread(thread.clone()));
                     for a in args {
                         resume_args.push_back(a);
                     }
-                    let mut out: MultiValue = orig_resume_inner.call(resume_args)?;
+                    attach_watchdog_hook(&thread, &wd_inner);
+                    let out = orig_resume_inner.call::<MultiValue>(resume_args);
+                    hook_current_thread(lua, &wd_inner);
+                    let mut out = out?;
                     check_watchdog_not_tripped(&wd_inner)?;
                     let ok = matches!(out.pop_front(), Some(Value::Boolean(true)));
                     if !ok {

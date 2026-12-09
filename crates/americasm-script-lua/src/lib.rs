@@ -1719,7 +1719,6 @@ impl LuaScriptRuntime {
 
             let create_thread_fn = {
                 let regs = local_handlers.clone();
-                let wd = Arc::clone(watchdog);
                 lua.create_function(move |lua, func: Function| {
                     let mut r = regs.lock().expect("local reg lock");
                     if r.active_thread_count() >= MAX_THREADS_PER_VM {
@@ -1727,8 +1726,8 @@ impl LuaScriptRuntime {
                             "maximum active threads per resource ({MAX_THREADS_PER_VM}) exceeded"
                         )));
                     }
+                    // Hooked when the scheduler resumes it (`resume_hooked`), not here.
                     let thread = lua.create_thread(func)?;
-                    crate::sandbox::attach_watchdog_hook(&thread, &wd);
                     let key = lua.create_registry_value(thread)?;
                     let seq = r.alloc_seq();
                     let wake_at_ms = r.now_ms;
@@ -1744,7 +1743,6 @@ impl LuaScriptRuntime {
 
             let set_timeout_fn = {
                 let regs = local_handlers.clone();
-                let wd = Arc::clone(watchdog);
                 lua.create_function(move |lua, (raw_ms, func): (Value, Function)| {
                     let delay_ms = parse_lua_delay_ms(raw_ms)?;
                     let mut r = regs.lock().expect("local reg lock");
@@ -1753,8 +1751,8 @@ impl LuaScriptRuntime {
                             "maximum active threads per resource ({MAX_THREADS_PER_VM}) exceeded"
                         )));
                     }
+                    // Hooked when the scheduler resumes it (`resume_hooked`), not here.
                     let thread = lua.create_thread(func)?;
-                    crate::sandbox::attach_watchdog_hook(&thread, &wd);
                     let key = lua.create_registry_value(thread)?;
                     let seq = r.alloc_seq();
                     let wake_at_ms = r.now_ms.saturating_add(delay_ms);
@@ -4461,7 +4459,7 @@ impl LuaScriptRuntime {
                     let lv = script_to_lua_value(&vm.lua, &payload).unwrap_or(Value::Nil);
                     let resume_res = {
                         let _guard = vm.watchdog.arm(None);
-                        thread.resume::<MultiValue>((ok, lv))
+                        resume_hooked(&vm.lua, &thread, &vm.watchdog, (ok, lv))
                     };
                     let elapsed = vm.watchdog.last_elapsed_us();
                     let warned = vm.watchdog.warned();
@@ -4837,6 +4835,20 @@ impl LuaScriptRuntime {
     }
 }
 
+/// Resumes a scheduler-owned coroutine with the CPU watchdog hooked on it, then moves the hook
+/// back to the main thread (mlua keeps a single hooked thread; see `attach_watchdog_hook`).
+fn resume_hooked(
+    lua: &Lua,
+    thread: &Thread,
+    watchdog: &Arc<WatchdogState>,
+    args: impl mlua::IntoLuaMulti,
+) -> mlua::Result<MultiValue> {
+    crate::sandbox::attach_watchdog_hook(thread, watchdog);
+    let res = thread.resume::<MultiValue>(args);
+    crate::sandbox::hook_current_thread(lua, watchdog);
+    res
+}
+
 impl ScriptRuntime for LuaScriptRuntime {
     fn language(&self) -> &'static str {
         "lua"
@@ -4897,7 +4909,9 @@ impl ScriptRuntime for LuaScriptRuntime {
             .saturating_mul(LOAD_BUDGET_MULTIPLIER);
 
         for (rel_path, src) in sources {
-            let exec_res = {
+            let exec_res = if let Err(message) = crate::sandbox::reject_to_be_closed_syntax(&src) {
+                Err(mlua::Error::RuntimeError(format!("{name}/{rel_path}: {message}")))
+            } else {
                 let _guard = watchdog.arm(Some(load_budget));
                 // Force text-only mode (`set_mode(ChunkMode::Text)`) so compiled binary Lua
                 // bytecode can NEVER bypass source inspection or exploit the Lua VM!
@@ -5286,7 +5300,7 @@ impl ScriptRuntime for LuaScriptRuntime {
                             let remaining = hard_budget_us.saturating_sub(spent_us).max(1);
                             let resume_res = {
                                 let _guard = vm.watchdog.arm(Some(remaining));
-                                thread.resume::<MultiValue>((false, "timeout"))
+                                resume_hooked(&vm.lua, &thread, &vm.watchdog, (false, "timeout"))
                             };
                             let elapsed = vm.watchdog.last_elapsed_us();
                             spent_us = spent_us.saturating_add(elapsed);
@@ -5389,7 +5403,7 @@ impl ScriptRuntime for LuaScriptRuntime {
                         let remaining = hard_budget_us.saturating_sub(spent_us).max(1);
                         let resume_res = {
                             let _guard = vm.watchdog.arm(Some(remaining));
-                            thread.resume::<MultiValue>(())
+                            resume_hooked(&vm.lua, &thread, &vm.watchdog, ())
                         };
                         let elapsed = vm.watchdog.last_elapsed_us();
                         spent_us = spent_us.saturating_add(elapsed);
