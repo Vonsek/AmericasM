@@ -2380,6 +2380,10 @@ impl StandaloneOverlayUi {
         app.pants_item_hash = resolve_u16(&mut app.pants_drawable, WardrobeSlot::Pants);
         app.shoes_item_hash = resolve_u16(&mut app.shoes_drawable, WardrobeSlot::Shoes);
         app.accessory_item_hash = resolve_u16(&mut app.accessories_drawable, WardrobeSlot::Accessory);
+        // Pack Body Muscle / Chest / Belly into unused texture bytes for zero-breakage MP & SQLite sync.
+        app.pants_texture = crate::metaped_wardrobe::encode_body_slider_u8(app.body_muscle);
+        app.shoes_texture = crate::metaped_wardrobe::encode_body_slider_u8(app.body_chest);
+        app.accessories_texture = crate::metaped_wardrobe::encode_body_slider_u8(app.body_belly);
     }
 
     fn step_creator_field(&mut self, field: CreatorField, delta: i8) {
@@ -5880,7 +5884,7 @@ impl StandaloneOverlayUi {
         // 7. Standalone Design #2 Custom RP Character Studio (first login on server).
         if self.creator_open {
             let mw = 460;
-            let mh = 708.min(h - 32);
+            let mh = 760.min(h - 32);
             let mx = 36;
             let my = ((h - mh) / 2).max(16);
             canvas.fill_rect(mx, my, mw, mh, COL_BG_APP);
@@ -6135,6 +6139,16 @@ impl StandaloneOverlayUi {
                         "BODY CHEST",
                         morph_label(app.body_chest),
                         CreatorField::BodyChest,
+                    )),
+                ),
+                (
+                    "BODY BELLY",
+                    morph_label(app.body_belly),
+                    CreatorField::BodyBelly,
+                    Some((
+                        "BODY HIP",
+                        morph_label(app.body_hip),
+                        CreatorField::BodyHip,
                     )),
                 ),
             ];

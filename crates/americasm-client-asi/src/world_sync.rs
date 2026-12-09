@@ -325,14 +325,23 @@ pub fn parsed_appearance_to_wardrobe_request(
         ),
     ];
     let items: Vec<u32> = hashes.into_iter().filter(|&h| h != 0).collect();
+    let muscle = app
+        .body_muscle
+        .or_else(|| crate::metaped_wardrobe::decode_body_slider_u8(app.pants_texture));
+    let chest = app
+        .body_chest
+        .or_else(|| crate::metaped_wardrobe::decode_body_slider_u8(app.shoes_texture));
+    let belly = app
+        .body_belly
+        .or_else(|| crate::metaped_wardrobe::decode_body_slider_u8(app.accessories_texture));
     WardrobeRequest {
         items,
         remove_items: Vec::new(),
         remove_categories: Vec::new(),
         body_shape: BodyShapeSliders {
-            chest: app.body_chest,
-            belly: app.body_belly,
-            muscle: app.body_muscle,
+            chest,
+            belly,
+            muscle,
             hip: app.body_hip,
             shoulder: app.body_shoulder,
         },

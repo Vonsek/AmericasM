@@ -6356,6 +6356,25 @@ pub fn rage9_model_key_u64(name: &str) -> u64 {
     h1.wrapping_add(h2)
 }
 
+/// Maps friendly/resource vehicle names (e.g. `police`, `patrol_cruiser`, `delivery_van`,
+/// `ambulance_unit`, `cheetah`, `granger`) to canonical RAGE9 64-bit vehicle model names so
+/// `/veh`, `/car`, `/garage`, and `/jobveh` all spawn real verified GTA VI vehicles.
+pub fn resolve_rage9_model_alias(name: &str) -> &str {
+    match name {
+        "police" | "patrol_cruiser" | "police_cruiser" => "stanierg2",
+        "cruiser" | "police2" | "interceptor" => "buffalo6",
+        "delivery_van" | "delivery" => "bison",
+        "ambulance_unit" | "ems" => "ambulance",
+        "cheetah" => "cheetah2",
+        "infernus" => "infernus2",
+        "granger" => "granger3600lx",
+        "comet" => "comet7",
+        "dominator" => "dominator9",
+        "coquette" => "coquette4",
+        other => other,
+    }
+}
+
 fn parse_lua_hash_u64(v: Value) -> Option<u64> {
     match v {
         Value::Integer(i) => Some(i as u64),
@@ -6374,7 +6393,9 @@ fn parse_lua_hash_u64(v: Value) -> Option<u64> {
             } else if let Ok(num) = trimmed.parse::<u64>() {
                 Some(num)
             } else {
-                Some(rage9_model_key_u64(trimmed))
+                let lower = trimmed.to_ascii_lowercase();
+                let canonical = resolve_rage9_model_alias(&lower);
+                Some(rage9_model_key_u64(canonical))
             }
         }
         _ => None,
@@ -6646,5 +6667,11 @@ mod watchdog_strike_tests {
                 "mismatch for model name {name}"
             );
         }
+        assert_eq!(resolve_rage9_model_alias("police"), "stanierg2");
+        assert_eq!(resolve_rage9_model_alias("patrol_cruiser"), "stanierg2");
+        assert_eq!(resolve_rage9_model_alias("delivery_van"), "bison");
+        assert_eq!(resolve_rage9_model_alias("ambulance_unit"), "ambulance");
+        assert_eq!(resolve_rage9_model_alias("cheetah"), "cheetah2");
+        assert_eq!(resolve_rage9_model_alias("granger"), "granger3600lx");
     }
 }

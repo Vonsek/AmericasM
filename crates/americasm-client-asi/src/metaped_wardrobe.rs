@@ -505,6 +505,33 @@ pub fn clamp_body_slider(v: f32) -> Option<f32> {
     v.is_finite().then(|| v.clamp(BODY_SLIDER_MIN, BODY_SLIDER_MAX))
 }
 
+/// Encodes an optional body-shape morph float (`[-0.5, +1.5]` in 0.1 steps) into a compact `u8`
+/// (`0` = default/`None`, `1..=21` = `-0.5..=+1.5`) for zero-breakage multiplayer & SQLite sync.
+pub fn encode_body_slider_u8(v: Option<f32>) -> u8 {
+    let Some(clamped) = v.and_then(clamp_body_slider) else {
+        return 0;
+    };
+    if clamped.abs() < 0.01 {
+        return 0;
+    }
+    let step = ((clamped - BODY_SLIDER_MIN) * 10.0).round() as i32;
+    (step.clamp(0, 20) + 1) as u8
+}
+
+/// Decodes a compact `u8` encoded by [`encode_body_slider_u8`] back into an optional `[-0.5, +1.5]` float.
+pub fn decode_body_slider_u8(raw: u8) -> Option<f32> {
+    if raw == 0 || raw > 21 {
+        return None;
+    }
+    let val = (((i32::from(raw) - 1) as f32) * 0.1 + BODY_SLIDER_MIN) * 10.0;
+    let rounded = val.round() / 10.0;
+    if rounded.abs() < 0.01 {
+        None
+    } else {
+        Some(rounded.clamp(BODY_SLIDER_MIN, BODY_SLIDER_MAX))
+    }
+}
+
 /// Optional body-shape morph sliders (`[-0.5, 1.5]`, `None` = unchanged).
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
 pub struct BodyShapeSliders {
@@ -1560,5 +1587,38 @@ mod tests {
         assert_eq!(fem_draft.pants_item_hash, 0x0161_CA1E);
         assert_eq!(fem_draft.shoes_item_hash, 0x402A_97EB);
         assert_eq!(fem_draft.accessory_item_hash, 0x6E2A_9DB7);
+    }
+
+    #[test]
+    fn body_slider_u8_codec_roundtrips_all_steps_and_state_bag_sync() {
+        assert_eq!(encode_body_slider_u8(None), 0);
+        assert_eq!(encode_body_slider_u8(Some(0.0)), 0);
+        assert_eq!(decode_body_slider_u8(0), None);
+        assert_eq!(decode_body_slider_u8(99), None);
+
+        for step in -5..=15 {
+            let v = (step as f32) * 0.1;
+            let enc = encode_body_slider_u8(Some(v));
+            let dec = decode_body_slider_u8(enc);
+            if step == 0 {
+                assert_eq!(enc, 0);
+                assert_eq!(dec, None);
+            } else {
+                let got = dec.expect("non-zero step decodes");
+                assert!((got - v).abs() < 1e-5, "step={step} v={v} got={got}");
+            }
+        }
+
+        // Verify full StateBag -> ParsedAppearance -> WardrobeRequest multiplayer body morph sync.
+        let parsed = crate::world_sync::ParsedAppearance {
+            pants_texture: encode_body_slider_u8(Some(0.4)),
+            shoes_texture: encode_body_slider_u8(Some(0.3)),
+            accessories_texture: encode_body_slider_u8(Some(-0.2)),
+            ..Default::default()
+        };
+        let req = crate::world_sync::parsed_appearance_to_wardrobe_request(&parsed);
+        assert_eq!(req.body_shape.muscle, Some(0.4));
+        assert_eq!(req.body_shape.chest, Some(0.3));
+        assert_eq!(req.body_shape.belly, Some(-0.2));
     }
 }
