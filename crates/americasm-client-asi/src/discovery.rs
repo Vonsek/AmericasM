@@ -236,6 +236,12 @@ pub struct ResolvedExtendedSync {
     pub task_achieve_heading_ctor: Option<usize>,
     pub build_heading_packet: Option<usize>,
     pub motion_set_desired_heading: Option<usize>,
+    // RAGE9 Script-VM native dispatch call site (AOB-resolved, panic-safe NativeInvoker).
+    pub script_vm_native_dispatch_site: Option<usize>,
+    // Local player model-swap sync-streaming bypass (`world_create_player` -> `0x05bafa20` call site
+    // and random outfit fallback `0x0075f0e0` for generic citizens without a fixed default outfit).
+    pub world_create_player_sync_req_site: Option<usize>,
+    pub ped_gen_random_variation: Option<usize>,
 }
 
 impl ResolvedExtendedSync {
@@ -297,6 +303,9 @@ impl ResolvedExtendedSync {
             task_achieve_heading_ctor: get(&["task_achieve_heading_ctor"]),
             build_heading_packet: get(&["build_heading_packet"]),
             motion_set_desired_heading: get(&["motion_set_desired_heading"]),
+            script_vm_native_dispatch_site: get(&["script_vm_native_dispatch_site"]),
+            world_create_player_sync_req_site: get(&["world_create_player_sync_req_site"]),
+            ped_gen_random_variation: get(&["ped_gen_random_variation"]),
         }
     }
 
@@ -343,7 +352,14 @@ pub struct ResolvedCombatVehicleSync {
     pub veh_comp_doors_get: Option<usize>,
     pub veh_door_find_by_id: Option<usize>,
     pub veh_set_door_open: Option<usize>,
+    pub veh_set_door_shut: Option<usize>,
     pub veh_door_set_open_ratio: Option<usize>,
+    pub veh_set_tyre_burst: Option<usize>,
+    pub veh_set_window_state: Option<usize>,
+    pub veh_comp_lights_get: Option<usize>,
+    pub veh_comp_siren_get: Option<usize>,
+    pub veh_set_light_flags_by_handle: Option<usize>,
+    pub veh_set_siren_active: Option<usize>,
     pub veh_comp_damage_get: Option<usize>,
     pub veh_get_part_damage: Option<usize>,
     pub veh_part_get_health: Option<usize>,
@@ -390,7 +406,14 @@ impl ResolvedCombatVehicleSync {
             veh_comp_doors_get: get(&["veh_comp_doors_get"]),
             veh_door_find_by_id: get(&["veh_door_find_by_id"]),
             veh_set_door_open: get(&["veh_set_door_open"]),
+            veh_set_door_shut: get(&["veh_set_door_shut"]),
             veh_door_set_open_ratio: get(&["veh_door_set_open_ratio"]),
+            veh_set_tyre_burst: get(&["veh_set_tyre_burst"]),
+            veh_set_window_state: get(&["veh_set_window_state"]),
+            veh_comp_lights_get: get(&["veh_comp_lights_get"]),
+            veh_comp_siren_get: get(&["veh_comp_siren_get"]),
+            veh_set_light_flags_by_handle: get(&["veh_set_light_flags_by_handle"]),
+            veh_set_siren_active: get(&["veh_set_siren_active"]),
             veh_comp_damage_get: get(&["veh_comp_damage_get"]),
             veh_get_part_damage: get(&["veh_get_part_damage"]),
             veh_part_get_health: get(&["veh_part_get_health"]),
@@ -412,9 +435,9 @@ impl ResolvedCombatVehicleSync {
         Self::from_symbol_map(&map)
     }
 
-    /// Counts how many Group 2 & Group 3 symbols resolved cleanly.
+    /// Counts how many Group 2 & Group 3 + V3.2 vehicle symbols resolved cleanly.
     pub const fn resolved_count(&self) -> usize {
-        let opts: [Option<usize>; 39] = [
+        let opts: [Option<usize>; 46] = [
             self.ped_comp_weapon_get,
             self.ped_get_equipped_weapon_in_slot,
             self.weapon_info_get,
@@ -441,7 +464,14 @@ impl ResolvedCombatVehicleSync {
             self.veh_comp_doors_get,
             self.veh_door_find_by_id,
             self.veh_set_door_open,
+            self.veh_set_door_shut,
             self.veh_door_set_open_ratio,
+            self.veh_set_tyre_burst,
+            self.veh_set_window_state,
+            self.veh_comp_lights_get,
+            self.veh_comp_siren_get,
+            self.veh_set_light_flags_by_handle,
+            self.veh_set_siren_active,
             self.veh_comp_damage_get,
             self.veh_get_part_damage,
             self.veh_part_get_health,
@@ -490,6 +520,7 @@ pub struct ResolvedWorld3dSync {
     pub ped_stream_and_apply_var12: Option<usize>,
     pub metaped_get_variants: Option<usize>,
     pub metaped_find_item: Option<usize>,
+    pub g_metaped_item_tables: Option<usize>,
     pub metaped_find_outfit: Option<usize>,
     pub metaped_get_item_category: Option<usize>,
     pub metaped_remove_category: Option<usize>,
@@ -521,6 +552,163 @@ pub struct ResolvedWorld3dSync {
     pub ped_set_component_variation: Option<usize>,
     pub ped_play_anim_clip: Option<usize>,
     pub ped_stop_anim: Option<usize>,
+    /// MetaPed wardrobe direct-equip, look, body-shape, and face-morph RVAs.
+    pub metaped_wardrobe: ResolvedMetaPedWardrobe,
+}
+
+/// All 29 MetaPed wardrobe direct-equip, removal, look-inventory, body-shape, and skeleton
+/// face-morph RVAs resolved dynamically from `americasm-signatures.toml` (4 reused core/metaped
+/// symbols + 25 dedicated wardrobe/body/skeleton symbols; zero hardcoded RVAs).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct ResolvedMetaPedWardrobe {
+    // Reused core / MetaPed symbols (4).
+    pub model_info_from_hash: Option<usize>,
+    pub ped_pool: Option<usize>,
+    pub ped_comp_variation_get: Option<usize>,
+    pub metaped_build_var12_item: Option<usize>,
+    // MetaPed equip / remove / clear / look symbols (9).
+    pub resolve_ped_from_ref: Option<usize>,
+    pub metaped_remove_categories: Option<usize>,
+    pub metaped_remove_item: Option<usize>,
+    pub metaped_is_asset_resident: Option<usize>,
+    pub metaped_request_asset: Option<usize>,
+    pub metaped_direct_equip_item: Option<usize>,
+    pub metaped_stream_and_equip_item: Option<usize>,
+    pub metaped_outfit_record: Option<usize>,
+    pub metaped_default_look: Option<usize>,
+    // Story-character look inventory rebuild symbols (6).
+    pub look_inv_new: Option<usize>,
+    pub look_inv_attach: Option<usize>,
+    pub look_inv_fill: Option<usize>,
+    pub look_inv_build_async: Option<usize>,
+    pub look_inv_on_built: Option<usize>,
+    pub look_inv_on_failed: Option<usize>,
+    // Body-shape parameter store symbols (5).
+    pub body_entity_from_ecs_id: Option<usize>,
+    pub body_set_control_param: Option<usize>,
+    pub g_body_comp_type1: Option<usize>,
+    pub g_body_comp_type2: Option<usize>,
+    pub g_body_comp_type3: Option<usize>,
+    // Skeleton face-morph symbols (5).
+    pub skel_get_bone_index: Option<usize>,
+    pub skel_update_object_matrices: Option<usize>,
+    pub skel_pose_from_anim_frame: Option<usize>,
+    pub skel_get_bone_world_pos: Option<usize>,
+    pub skel_get_bone_world_rot: Option<usize>,
+}
+
+impl ResolvedMetaPedWardrobe {
+    /// Populates MetaPed wardrobe, look, body-shape, and skeleton RVAs from a resolved
+    /// `americasm-signatures.toml` symbol map.
+    pub fn from_symbol_map(map: &HashMap<String, usize>) -> Self {
+        let get = |name: &str| map.get(name).copied();
+        Self {
+            model_info_from_hash: get("model_info_from_hash"),
+            ped_pool: get("ped_pool"),
+            ped_comp_variation_get: get("ped_comp_variation_get"),
+            metaped_build_var12_item: get("metaped_build_var12_item"),
+            resolve_ped_from_ref: get("resolve_ped_from_ref"),
+            metaped_remove_categories: get("metaped_remove_categories"),
+            metaped_remove_item: get("metaped_remove_item"),
+            metaped_is_asset_resident: get("metaped_is_asset_resident"),
+            metaped_request_asset: get("metaped_request_asset"),
+            metaped_direct_equip_item: get("metaped_direct_equip_item"),
+            metaped_stream_and_equip_item: get("metaped_stream_and_equip_item"),
+            metaped_outfit_record: get("metaped_outfit_record"),
+            metaped_default_look: get("metaped_default_look"),
+            look_inv_new: get("look_inv_new"),
+            look_inv_attach: get("look_inv_attach"),
+            look_inv_fill: get("look_inv_fill"),
+            look_inv_build_async: get("look_inv_build_async"),
+            look_inv_on_built: get("look_inv_on_built"),
+            look_inv_on_failed: get("look_inv_on_failed"),
+            body_entity_from_ecs_id: get("body_entity_from_ecs_id"),
+            body_set_control_param: get("body_set_control_param"),
+            g_body_comp_type1: get("g_body_comp_type1"),
+            g_body_comp_type2: get("g_body_comp_type2"),
+            g_body_comp_type3: get("g_body_comp_type3"),
+            skel_get_bone_index: get("skel_get_bone_index"),
+            skel_update_object_matrices: get("skel_update_object_matrices"),
+            skel_pose_from_anim_frame: get("skel_pose_from_anim_frame"),
+            skel_get_bone_world_pos: get("skel_get_bone_world_pos"),
+            skel_get_bone_world_rot: get("skel_get_bone_world_rot"),
+        }
+    }
+
+    /// Resolves MetaPed wardrobe symbols from a `americasm-signatures.toml` document against `text`.
+    pub fn resolve_from_toml(toml_text: &str, text: &[u8], text_rva: usize) -> Self {
+        let map = resolve_symbol_map_from_toml(toml_text, text, text_rva);
+        Self::from_symbol_map(&map)
+    }
+
+    /// Returns `true` when the non-blocking async streaming & direct-equip pipeline has all
+    /// required AOB-resolved entry points.
+    pub const fn has_direct_equip_pipeline(&self) -> bool {
+        self.metaped_build_var12_item.is_some()
+            && self.metaped_is_asset_resident.is_some()
+            && self.metaped_request_asset.is_some()
+            && self.metaped_direct_equip_item.is_some()
+    }
+
+    /// Returns `true` when safe body-layer-guarded removal/clearing has all required symbols.
+    pub const fn has_remove_pipeline(&self) -> bool {
+        self.ped_comp_variation_get.is_some()
+            && self.metaped_remove_item.is_some()
+            && self.metaped_remove_categories.is_some()
+    }
+
+    /// Returns `true` when the body-shape parameter store pipeline has all required symbols.
+    pub const fn has_body_shape_pipeline(&self) -> bool {
+        self.body_entity_from_ecs_id.is_some()
+            && self.body_set_control_param.is_some()
+            && self.g_body_comp_type1.is_some()
+            && self.g_body_comp_type2.is_some()
+            && self.g_body_comp_type3.is_some()
+    }
+
+    /// Counts how many of the 29 MetaPed wardrobe, look, body-shape, and skeleton symbols resolved.
+    pub const fn resolved_count(&self) -> usize {
+        let opts: [Option<usize>; 29] = [
+            self.model_info_from_hash,
+            self.ped_pool,
+            self.ped_comp_variation_get,
+            self.metaped_build_var12_item,
+            self.resolve_ped_from_ref,
+            self.metaped_remove_categories,
+            self.metaped_remove_item,
+            self.metaped_is_asset_resident,
+            self.metaped_request_asset,
+            self.metaped_direct_equip_item,
+            self.metaped_stream_and_equip_item,
+            self.metaped_outfit_record,
+            self.metaped_default_look,
+            self.look_inv_new,
+            self.look_inv_attach,
+            self.look_inv_fill,
+            self.look_inv_build_async,
+            self.look_inv_on_built,
+            self.look_inv_on_failed,
+            self.body_entity_from_ecs_id,
+            self.body_set_control_param,
+            self.g_body_comp_type1,
+            self.g_body_comp_type2,
+            self.g_body_comp_type3,
+            self.skel_get_bone_index,
+            self.skel_update_object_matrices,
+            self.skel_pose_from_anim_frame,
+            self.skel_get_bone_world_pos,
+            self.skel_get_bone_world_rot,
+        ];
+        let mut n = 0usize;
+        let mut i = 0usize;
+        while i < opts.len() {
+            if opts[i].is_some() {
+                n += 1;
+            }
+            i += 1;
+        }
+        n
+    }
 }
 
 impl ResolvedWorld3dSync {
@@ -543,6 +731,7 @@ impl ResolvedWorld3dSync {
             ped_stream_and_apply_var12: get(&["ped_stream_and_apply_var12"]),
             metaped_get_variants: get(&["metaped_get_variants"]),
             metaped_find_item: get(&["metaped_find_item"]),
+            g_metaped_item_tables: get(&["g_metaped_item_tables"]),
             metaped_find_outfit: get(&["metaped_find_outfit"]),
             metaped_get_item_category: get(&["metaped_get_item_category"]),
             metaped_remove_category: get(&["metaped_remove_category"]),
@@ -571,6 +760,7 @@ impl ResolvedWorld3dSync {
             ped_set_component_variation: get(&["ped_set_component_variation"]),
             ped_play_anim_clip: get(&["ped_play_anim_clip"]),
             ped_stop_anim: get(&["ped_stop_anim"]),
+            metaped_wardrobe: ResolvedMetaPedWardrobe::from_symbol_map(map),
         }
     }
 
@@ -582,7 +772,7 @@ impl ResolvedWorld3dSync {
 
     /// Counts how many Group 1 & Group 4 symbols resolved cleanly.
     pub const fn resolved_count(&self) -> usize {
-        let opts: [Option<usize>; 42] = [
+        let opts: [Option<usize>; 43] = [
             self.primary_game_viewport,
             self.render_thread_viewports,
             self.render_thread_buf_idx,
@@ -597,6 +787,7 @@ impl ResolvedWorld3dSync {
             self.ped_stream_and_apply_var12,
             self.metaped_get_variants,
             self.metaped_find_item,
+            self.g_metaped_item_tables,
             self.metaped_find_outfit,
             self.metaped_get_item_category,
             self.metaped_remove_category,
@@ -716,6 +907,10 @@ pub struct ResolvedSaveFreeBoot {
     pub g_world_event_mgr: Option<usize>,
     pub g_streaming_disabled: Option<usize>,
     pub g_render_phase_gbuf: Option<usize>,
+    // Target 8: Boot Pad Auto-Pairing (slot-0 auto-pair on save-free MP boot, 3/3 PE-verified 1/1).
+    pub boot_pair_pads_site: Option<usize>,
+    pub fn_pair_pad_slot: Option<usize>,
+    pub g_active_pad_index: Option<usize>,
 }
 
 impl ResolvedSaveFreeBoot {
@@ -786,6 +981,9 @@ impl ResolvedSaveFreeBoot {
             g_world_event_mgr: get("g_world_event_mgr"),
             g_streaming_disabled: get("g_streaming_disabled"),
             g_render_phase_gbuf: get("g_render_phase_gbuf"),
+            boot_pair_pads_site: get("boot_pair_pads_site"),
+            fn_pair_pad_slot: get("fn_pair_pad_slot"),
+            g_active_pad_index: get("g_active_pad_index"),
         }
     }
 
@@ -795,9 +993,9 @@ impl ResolvedSaveFreeBoot {
         Self::from_symbol_map(&map)
     }
 
-    /// Counts how many of the 63 Save-Free Boot symbols resolved cleanly.
+    /// Counts how many of the 66 Save-Free Boot symbols resolved cleanly.
     pub const fn resolved_count(&self) -> usize {
-        let opts: [Option<usize>; 63] = [
+        let opts: [Option<usize>; 66] = [
             self.scr_thread_run_call_site,
             self.scr_thread_run,
             self.scr_vm_context_run_vt17,
@@ -861,6 +1059,9 @@ impl ResolvedSaveFreeBoot {
             self.g_world_event_mgr,
             self.g_streaming_disabled,
             self.g_render_phase_gbuf,
+            self.boot_pair_pads_site,
+            self.fn_pair_pad_slot,
+            self.g_active_pad_index,
         ];
         let mut n = 0usize;
         let mut i = 0usize;
@@ -895,6 +1096,8 @@ pub struct ResolvedStabilityHooks {
     pub fn_fwtimer_end_menu_pause: Option<usize>,
     pub fn_fwtimer_end_user_pause: Option<usize>,
     pub g_fwtimer_req_menu_pause: Option<usize>,
+    // Xbox Scarlett "Controller Disconnected" popup & gameplay-input lockout suppression.
+    pub controller_disconnected_check_site: Option<usize>,
 }
 
 impl ResolvedStabilityHooks {
@@ -916,6 +1119,7 @@ impl ResolvedStabilityHooks {
             fn_fwtimer_end_menu_pause: get("fn_fwtimer_end_menu_pause"),
             fn_fwtimer_end_user_pause: get("fn_fwtimer_end_user_pause"),
             g_fwtimer_req_menu_pause: get("g_fwtimer_req_menu_pause"),
+            controller_disconnected_check_site: get("controller_disconnected_check_site"),
         }
     }
 
@@ -925,9 +1129,9 @@ impl ResolvedStabilityHooks {
         Self::from_symbol_map(&map)
     }
 
-    /// Counts how many of the 14 stability & non-freezing MP pause symbols resolved cleanly.
+    /// Counts how many of the 15 stability, non-freezing MP pause, & controller-popup symbols resolved cleanly.
     pub const fn resolved_count(&self) -> usize {
-        let opts: [Option<usize>; 14] = [
+        let opts: [Option<usize>; 15] = [
             self.prune_ped_slots_site,
             self.prune_ent2_slots_site,
             self.fwtimer_update_lock_site,
@@ -942,6 +1146,7 @@ impl ResolvedStabilityHooks {
             self.fn_fwtimer_end_menu_pause,
             self.fn_fwtimer_end_user_pause,
             self.g_fwtimer_req_menu_pause,
+            self.controller_disconnected_check_site,
         ];
         let mut n = 0usize;
         let mut i = 0usize;

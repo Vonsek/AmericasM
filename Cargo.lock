@@ -52,10 +52,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "americasm-bench"
+version = "2.0.0"
+dependencies = [
+ "americasm-proto",
+ "clap",
+]
+
+[[package]]
 name = "americasm-browser"
 version = "2.0.0"
 dependencies = [
  "americasm-proto",
+ "ed25519-dalek",
  "thiserror",
 ]
 
@@ -70,6 +79,8 @@ dependencies = [
  "americasm-resources",
  "americasm-script-lua",
  "americasm-scripting",
+ "americasm-vfs",
+ "blake3",
  "clap",
  "mlua",
  "rusqlite",
@@ -139,6 +150,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "americasm-pcap"
+version = "2.0.0"
+dependencies = [
+ "americasm-proto",
+ "clap",
+ "thiserror",
+]
+
+[[package]]
 name = "americasm-proto"
 version = "2.0.0"
 dependencies = [
@@ -160,6 +180,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "americasm-script-js"
+version = "2.0.0"
+dependencies = [
+ "americasm-proto",
+ "americasm-resources",
+ "americasm-scripting",
+]
+
+[[package]]
 name = "americasm-script-lua"
 version = "2.0.0"
 dependencies = [
@@ -168,6 +197,15 @@ dependencies = [
  "americasm-scripting",
  "mlua",
  "tracing",
+]
+
+[[package]]
+name = "americasm-script-wasm"
+version = "2.0.0"
+dependencies = [
+ "americasm-proto",
+ "americasm-resources",
+ "americasm-scripting",
 ]
 
 [[package]]
@@ -183,9 +221,12 @@ dependencies = [
 name = "americasm-server"
 version = "2.0.0"
 dependencies = [
+ "americasm-browser",
  "americasm-proto",
  "americasm-resources",
+ "americasm-script-js",
  "americasm-script-lua",
+ "americasm-script-wasm",
  "americasm-scripting",
  "anyhow",
  "blake3",

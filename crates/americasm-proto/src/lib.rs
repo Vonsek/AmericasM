@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod action_sync;
 pub mod asi_sign;
 pub mod browser;
 pub mod client;
@@ -15,11 +16,23 @@ pub mod crypto;
 pub mod identity;
 pub mod impair;
 pub mod interp;
+pub mod lmp3;
+pub mod quant;
 pub mod reliability;
 pub mod state_bag;
 pub mod sync;
 pub mod types;
 
+pub use action_sync::{
+    ActionSyncError, ENTITY_ATTACHMENT_EDGE_WIRE_SIZE, EntityAttachmentEdge, HitReaction,
+    MAX_ACTION_COORD_ABS, MAX_ATTACHMENT_OFFSET_M, MAX_EXPLOSION_CAMERA_SHAKE,
+    MAX_EXPLOSION_DAMAGE_SCALE, MAX_EXPLOSION_RADIUS_M, MAX_EXPLOSION_TYPE, MAX_HIT_IMPULSE_ABS,
+    MAX_LANDING_GEAR_STATE, MAX_PROJECTILE_FUSE_MS, MAX_PROJECTILE_SPEED_MPS, MAX_ROOF_STATE,
+    PedActionFlags, PedActionStateV2, SYNCED_EXPLOSION_WIRE_SIZE, SYNCED_PROJECTILE_WIRE_SIZE,
+    SyncedExplosionEvent, SyncedProjectileEvent, TRAFFIC_LIGHT_CYCLE_MS, TRAFFIC_LIGHT_GREEN_MS,
+    TRAFFIC_LIGHT_YELLOW_MS, TrafficLightPhase, VEHICLE_PHYSICS_V2_WIRE_SIZE,
+    VehiclePhysicsStateV2, dequantize_q8, quantize_q8, vehicle_light_flags, vehicle_siren,
+};
 pub use asi_sign::{
     ASI_RELEASE_DOMAIN, AsiReleaseSignature, AsiSignError, MAX_ASI_FILENAME_LEN,
     MAX_ASI_SIDECAR_BYTES, MAX_ASI_VERSION_LEN, asi_release_transcript, sign_asi_bytes,
@@ -65,6 +78,16 @@ pub use impair::{
 };
 pub use interp::{
     DEFAULT_INTERP_DELAY_MS, InterpolatedState, MAX_EXTRAPOLATION_MS, RemotePlayer, lerp_angle,
+};
+pub use lmp3::{
+    LMP3_CAP_TLV_LEN, LMP3_CAP_TLV_MAGIC, LMP3_VERSION, Lmp3Capabilities, ProtocolNegotiation,
+    decode_capability_tlv, encode_capability_tlv, negotiate_capabilities, negotiate_protocol,
+};
+pub use quant::{
+    DELTA_FRAME_HEADER_SIZE, DELTA_POS16_MAX_METERS, DeltaPos16, EntityDelta, EntityDeltaFrame,
+    EntitySnapshot, MAX_ENTITIES_PER_DELTA_FRAME, QuantError, UNCOMPRESSED_ENTITY_WIRE_SIZE,
+    encode_uncompressed_snapshot_frame, entity_dirty, pack_quat_40, pack_vel_16,
+    quat_angular_error_rad, unpack_quat_40, unpack_vel_16,
 };
 pub use reliability::{
     DEFAULT_RESEND_INTERVAL, MAX_IN_FLIGHT, MAX_IN_FLIGHT_BYTES, MAX_RETRANSMITS_PER_TICK,

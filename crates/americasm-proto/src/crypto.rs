@@ -1327,6 +1327,13 @@ impl KnownServersStore {
         self.entries.get(key.as_str())
     }
 
+    /// Removes the pinned Ed25519 public key for `endpoint` while preserving favorites/recents metadata.
+    /// Used only on explicit user confirmation ("Trust New Key").
+    pub fn clear_pin(&mut self, endpoint: &str) -> bool {
+        let key = Self::canonical_endpoint(endpoint);
+        self.entries.remove(key.as_str()).is_some()
+    }
+
     /// Read-only TOFU check against any previously pinned key for `endpoint`.
     ///
     /// Returns `Ok(Some(TofuOutcome::Matched))` when pinned and matching, `Ok(None)` when

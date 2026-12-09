@@ -18,6 +18,8 @@ use crate::{
 
 /// Shortcut filename placed on Desktop, Start Menu, and `<target>\Play AmericasM.lnk`.
 pub const PLAY_SHORTCUT_FILENAME: &str = "Play AmericasM.lnk";
+/// Optional Quick-Play Server Hub shortcut filename.
+pub const HUB_SHORTCUT_FILENAME: &str = "AmericasM Quick-Play Hub.lnk";
 /// Start Menu subfolder under `%APPDATA%\Microsoft\Windows\Start Menu\Programs`.
 pub const START_MENU_SUBDIR: &str = "AmericasM";
 /// Launcher preferences stored inside `<target>\data-mp\config\launcher.ini`.
@@ -496,6 +498,20 @@ pub fn format_launch_shortcut_args(target_dir: &Path) -> String {
     format!("--launch --target \"{sanitized}\"")
 }
 
+/// Formats command-line arguments for a Quick-Play Server Hub shortcut:
+/// `--hub --target "<target_dir>"`.
+pub fn format_hub_shortcut_args(target_dir: &Path) -> String {
+    let raw = target_dir.to_string_lossy();
+    let trimmed = raw.trim();
+    let safe = if trimmed.len() > 3 {
+        trimmed.trim_end_matches(['\\', '/'])
+    } else {
+        trimmed
+    };
+    let sanitized = safe.replace('"', "");
+    format!("--hub --target \"{sanitized}\"")
+}
+
 /// Builds the list of `.lnk` shortcuts to create for `target_dir` given user options and known
 /// Desktop / Start Menu roots.
 pub fn build_shortcut_specs(
@@ -540,12 +556,14 @@ pub fn build_shortcut_specs(
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LauncherConfig {
     pub auto_update_on_launch: bool,
+    pub series_s_mode: bool,
 }
 
 impl Default for LauncherConfig {
     fn default() -> Self {
         Self {
             auto_update_on_launch: true,
+            series_s_mode: false,
         }
     }
 }
@@ -563,14 +581,18 @@ pub fn read_launcher_config(target_dir: &Path) -> Result<LauncherConfig, Install
     let mut cfg = LauncherConfig::default();
     for line in text.lines() {
         let stripped = line.split(['#', ';']).next().unwrap_or("").trim();
-        if let Some((k, v)) = stripped.split_once('=')
-            && k.trim().eq_ignore_ascii_case("auto_update_on_launch")
-        {
+        if let Some((k, v)) = stripped.split_once('=') {
+            let key = k.trim();
             let val = v.trim();
-            cfg.auto_update_on_launch = matches!(
+            let truthy = matches!(
                 val.to_ascii_lowercase().as_str(),
                 "1" | "true" | "yes" | "on"
             );
+            if key.eq_ignore_ascii_case("auto_update_on_launch") {
+                cfg.auto_update_on_launch = truthy;
+            } else if key.eq_ignore_ascii_case("series_s_mode") {
+                cfg.series_s_mode = truthy;
+            }
         }
     }
     Ok(cfg)
@@ -584,12 +606,14 @@ pub fn write_launcher_config(
     validate_target_dir(target_dir)?;
     let path = target_dir.join(DATA_MP_SUBDIR).join(LAUNCHER_CONFIG_REL);
     ensure_outside_sp_data(target_dir, &path)?;
+    crate::guard_installer_mp_write_path(&path)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     let content = format!(
-        "# AmericasM Launcher Preferences (isolated in data-mp/)\r\nauto_update_on_launch={}\r\n",
-        if cfg.auto_update_on_launch { "1" } else { "0" }
+        "# AmericasM Launcher Preferences (isolated in data-mp/)\r\nauto_update_on_launch={}\r\nseries_s_mode={}\r\n",
+        if cfg.auto_update_on_launch { "1" } else { "0" },
+        if cfg.series_s_mode { "1" } else { "0" }
     );
     atomic_write(&path, content.as_bytes())?;
     Ok(path)
@@ -662,7 +686,7 @@ pub fn build_game_launch_spec(target_dir: &Path) -> Result<GameLaunchSpec, Insta
         && meta.is_file()
         && let Ok(text) = read_bounded_utf8(&options_ini, MAX_TEXT_CONFIG_BYTES)
     {
-        for line in text.lines() {
+        for line in text.trim_start_matches('\u{FEFF}').lines() {
             let clean = line.split(['#', ';']).next().unwrap_or("").trim();
             if let Some((k, v)) = clean.split_once('=') {
                 let key = k.trim().to_ascii_lowercase();
@@ -733,28 +757,116 @@ pub fn build_game_launch_spec(target_dir: &Path) -> Result<GameLaunchSpec, Insta
     })
 }
 
-/// Ensures isolated `data-mp/`, `cache/`, and `logs/` directories exist before launch, and
-/// performs a one-time read-only copy of display/controller `settings.ini` from SP `data\` if
-/// `data-mp\7952987A\settings.ini` does not exist yet (never writes to SP `data\`).
-pub fn prepare_isolated_launch_dirs(target_dir: &Path) -> Result<(), InstallerError> {
-    validate_target_dir(target_dir)?;
-    let data_mp = target_dir.join(DATA_MP_SUBDIR);
-    let cache_dir = target_dir.join("cache");
-    let logs_dir = target_dir.join("logs");
-    ensure_outside_sp_data(target_dir, &data_mp)?;
-    ensure_outside_sp_data(target_dir, &cache_dir)?;
-    ensure_outside_sp_data(target_dir, &logs_dir)?;
+/// Builds a [`GameLaunchSpec`] and optionally attaches a validated `americasm://connect/`
+/// server address via the `AMERICASM_SERVER` environment variable (never touching SP `data\`).
+pub fn build_game_launch_spec_with_server(
+    target_dir: &Path,
+    connect_target: Option<&crate::ConnectTarget>,
+) -> Result<GameLaunchSpec, InstallerError> {
+    build_game_launch_spec_with_options(target_dir, connect_target, false)
+}
 
-    fs::create_dir_all(&data_mp)?;
-    fs::create_dir_all(&cache_dir)?;
-    fs::create_dir_all(&logs_dir)?;
+/// Builds a [`GameLaunchSpec`] with optional `AMERICASM_SERVER` direct-connect target,
+/// optional **Series S Mode** (`LARP_SERIES_S=1`, `AMERICASM_SERIES_S=1`), and optional
+/// `%LOCALAPPDATA%\AmericasM\` AppData isolation (still sharing `<target>\cache\` for pre-warmed
+/// shaders and never touching SP `data\`).
+pub fn build_game_launch_spec_with_appdata(
+    target_dir: &Path,
+    connect_target: Option<&crate::ConnectTarget>,
+    series_s_mode: bool,
+    appdata_layout: Option<&crate::AppDataLayout>,
+) -> Result<GameLaunchSpec, InstallerError> {
+    let mut spec = build_game_launch_spec(target_dir)?;
+    if let Some(layout) = appdata_layout {
+        let data_mp_probe = layout.data_mp_dir.join(".probe");
+        let play_log = layout.play_log_path();
+        crate::guard_installer_mp_write_path(&data_mp_probe)?;
+        crate::guard_installer_mp_write_path(&play_log)?;
+
+        let data_mp_str = layout.data_mp_dir.to_string_lossy().into_owned();
+        spec.env.insert("LARP_DATA_DIR".to_owned(), data_mp_str.clone());
+        spec.env.insert("AMERICASM_DATA_DIR".to_owned(), data_mp_str);
+        spec.log_file = play_log;
+    }
+    if let Some(target) = connect_target {
+        spec.env.insert(
+            crate::AMERICASM_SERVER_ENV.to_owned(),
+            target.to_server_addr(),
+        );
+    }
+    if series_s_mode {
+        spec.env
+            .insert(crate::LARP_SERIES_S_ENV.to_owned(), "1".to_owned());
+        spec.env
+            .insert(crate::AMERICASM_SERIES_S_ENV.to_owned(), "1".to_owned());
+    }
+    Ok(spec)
+}
+
+/// Builds a [`GameLaunchSpec`] with optional `AMERICASM_SERVER` direct-connect target and
+/// optional **Series S Mode** (`LARP_SERIES_S=1`, `AMERICASM_SERIES_S=1`), automatically using
+/// `%LOCALAPPDATA%\AmericasM\` when AppData mode is active and never touching SP `data\`.
+pub fn build_game_launch_spec_with_options(
+    target_dir: &Path,
+    connect_target: Option<&crate::ConnectTarget>,
+    series_s_mode: bool,
+) -> Result<GameLaunchSpec, InstallerError> {
+    let appdata = crate::resolve_active_appdata_for_target(target_dir, connect_target.is_some());
+    build_game_launch_spec_with_appdata(
+        target_dir,
+        connect_target,
+        series_s_mode,
+        appdata.as_ref(),
+    )
+}
+
+/// Ensures isolated `data-mp/`, `cache/`, and `logs/` directories exist before launch (using
+/// `appdata_layout` when provided, or portable `<target>\data-mp\` when `None`), and performs
+/// a one-time read-only copy of display/controller `settings.ini` from SP `data\` if
+/// `7952987A\settings.ini` does not exist yet (never writes to SP `data\`, `options.ini`, or
+/// `controls.ini`).
+pub fn prepare_isolated_launch_dirs_with_appdata(
+    target_dir: &Path,
+    appdata_layout: Option<&crate::AppDataLayout>,
+) -> Result<(), InstallerError> {
+    validate_target_dir(target_dir)?;
+    let cache_dir = target_dir.join("cache");
+    ensure_outside_sp_data(target_dir, &cache_dir)?;
+
+    let (data_mp, logs_dir, mp_settings) = if let Some(layout) = appdata_layout {
+        let data_mp_probe = layout.data_mp_dir.join(".probe");
+        let kvp_probe = layout.kvp_dir().join(".probe");
+        let play_log = layout.play_log_path();
+        let settings_path = layout.settings_ini_path();
+        crate::guard_installer_mp_write_path(&data_mp_probe)?;
+        crate::guard_installer_mp_write_path(&kvp_probe)?;
+        crate::guard_installer_mp_write_path(&play_log)?;
+        crate::guard_installer_mp_write_path(&settings_path)?;
+
+        fs::create_dir_all(&layout.data_mp_dir)?;
+        fs::create_dir_all(layout.kvp_dir())?;
+        fs::create_dir_all(&layout.logs_dir)?;
+        fs::create_dir_all(&cache_dir)?;
+        (layout.data_mp_dir.clone(), layout.logs_dir.clone(), settings_path)
+    } else {
+        let data_mp = target_dir.join(DATA_MP_SUBDIR);
+        let logs_dir = target_dir.join("logs");
+        ensure_outside_sp_data(target_dir, &data_mp)?;
+        ensure_outside_sp_data(target_dir, &logs_dir)?;
+
+        fs::create_dir_all(&data_mp)?;
+        fs::create_dir_all(&cache_dir)?;
+        fs::create_dir_all(&logs_dir)?;
+        let mp_settings = data_mp.join("7952987A").join("settings.ini");
+        ensure_outside_sp_data(target_dir, &mp_settings)?;
+        (data_mp, logs_dir, mp_settings)
+    };
+    let _ = (&data_mp, &logs_dir);
 
     let sp_settings = target_dir
         .join(SP_DATA_SUBDIR)
         .join("7952987A")
         .join("settings.ini");
-    let mp_settings = data_mp.join("7952987A").join("settings.ini");
-    ensure_outside_sp_data(target_dir, &mp_settings)?;
     if !mp_settings.is_file()
         && let Ok(meta) = fs::symlink_metadata(&sp_settings)
         && !is_symlink_or_reparse_point(&meta)
@@ -768,6 +880,14 @@ pub fn prepare_isolated_launch_dirs(target_dir: &Path) -> Result<(), InstallerEr
         let _ = atomic_write(&mp_settings, &bytes);
     }
     Ok(())
+}
+
+/// Ensures isolated `data-mp/`, `cache/`, and `logs/` directories exist before launch, and
+/// performs a one-time read-only copy of display/controller `settings.ini` from SP `data\` if
+/// `data-mp\7952987A\settings.ini` does not exist yet (never writes to SP `data\`).
+pub fn prepare_isolated_launch_dirs(target_dir: &Path) -> Result<(), InstallerError> {
+    let appdata = crate::resolve_active_appdata_for_target(target_dir, false);
+    prepare_isolated_launch_dirs_with_appdata(target_dir, appdata.as_ref())
 }
 
 /// Ensures `<target>\AmericasM-Setup.exe` exists so shortcuts & `Play-AmericasM.cmd` can invoke

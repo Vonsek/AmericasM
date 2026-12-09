@@ -2,7 +2,7 @@
 //! with Ed25519 identity authentication, admin authorization, rate limiting,
 //! persistent bans, anticheat sanity checks, vehicle entity registry, and simulated ghost bots.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::f32::consts::TAU;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
@@ -11,13 +11,18 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use americasm_browser::masterlist_v2::{
+    FederatedIdentity, MAX_HEARTBEAT_PLAYERS, MAX_HEARTBEAT_TAGS, MasterlistV2Error,
+    ServerHeartbeatPayload, SignedServerHeartbeat, sanitize_tag,
+};
 use americasm_proto::{
     BagTarget, BagValue, BotMode, COOKIE_EPOCH_SECS, CharacterResult, CryptoError,
     DEFAULT_GAME_BUILD_HASH, DEFAULT_MASTERLIST_PORT, DEFAULT_RESEND_INTERVAL, DamageAck,
     DoorState, EVENT_ADMIN_BOT_ADD, EVENT_ADMIN_BOT_CLEAR, EventTarget, ForceTeleport,
-    LMP2_DATA_HEADER_SIZE, LMP2_TAG_SIZE, Lmp2Frame, MAX_CLIENT_BAG_VALUE_BYTES,
-    MAX_CLIENT_KEYS_PER_PLAYER, MAX_COMPACT_STATES_PER_PACKET, MAX_COMPACT_VEHICLES_PER_PACKET,
-    MAX_PACKET_SIZE, MAX_PEERS_IN_WELCOME, MAX_RESOURCES_IN_WELCOME, MAX_STATE_BAGS_PER_BATCH,
+    LMP2_DATA_HEADER_SIZE, LMP2_TAG_SIZE, LMP3_CAP_TLV_LEN, LMP3_CAP_TLV_MAGIC, Lmp2Frame,
+    Lmp3Capabilities, MAX_CLIENT_BAG_VALUE_BYTES, MAX_CLIENT_KEYS_PER_PLAYER,
+    MAX_COMPACT_STATES_PER_PACKET, MAX_COMPACT_VEHICLES_PER_PACKET, MAX_PACKET_SIZE,
+    MAX_PEERS_IN_WELCOME, MAX_RESOURCES_IN_WELCOME, MAX_STATE_BAGS_PER_BATCH,
     MAX_WIRE_PACKET_SIZE, NetEntityId, OwnershipTransfer, PACKET_HEADER_SIZE, PROTOCOL_VERSION,
     Packet, PacketHeader, PacketPayload, PeerInfo, PlayerDied, PlayerId, PlayerIdentity,
     PlayerIdentityId, PlayerState, RELEASE_VERSION, ReliableChannel, ReliableLane, ReliableMsg,
@@ -26,10 +31,11 @@ use americasm_proto::{
     StateBagDelta, StateBagStore, UnreliableMsg, VehicleState, VoiceFrame, WorldEnvState,
     append_compact_player_state_wire, append_compact_vehicle_state_wire,
     begin_compact_state_snapshot, begin_compact_vehicle_snapshot, decode_admin_bot_add,
-    decode_ed25519_pubkey_hex, decode_packet, encode_ack_only_into, encode_discover_response,
-    encode_handshake_reject, encode_packet_into, encode_reliable_msg_into, encode_voice_frame_into,
-    estimate_state_bag_delta_wire_len, finish_compact_snapshot_packet, generate_random_8,
-    header_flags, npc_model_for_index, parse_lmp2_frame, parse_u64_hex_or_dec,
+    decode_capability_tlv, decode_ed25519_pubkey_hex, decode_packet, encode_ack_only_into,
+    encode_discover_response, encode_handshake_reject, encode_packet_into,
+    encode_reliable_msg_into, encode_voice_frame_into, estimate_state_bag_delta_wire_len,
+    finish_compact_snapshot_packet, generate_random_8, header_flags, negotiate_capabilities,
+    npc_model_for_index, pack_vel_16, parse_lmp2_frame, parse_u64_hex_or_dec,
     patch_packet_header_in_place, player_flags, vehicle_flags,
 };
 use americasm_script_lua::sandbox::LuaSandboxConfig;
@@ -44,6 +50,10 @@ use crate::admin::AdminAuditLog;
 use crate::admin_http::{
     AdminApiRequest, AdminHttpServer, SwitchesPatch, WhitelistPatch, WorldPolicyPatch,
 };
+use crate::anticheat::{
+    AntiCheatAction, AntiCheatEngine, AntiCheatFinding, AntiCheatRule, DEFAULT_TELEPORT_GRACE,
+    QueueGraceTable, SaltedBanMatcher,
+};
 use crate::asset_http::AssetHttpServer;
 use crate::bans::{BanEntry, BanList, canonicalize_ip};
 use crate::character_store::{CHARACTER_BAG_KEY, CharacterStore};
@@ -51,15 +61,21 @@ use crate::config::{
     OneSyncPopulationMode, ServerConfig, ServerVisibility, WorldPreset, is_setup_toml_string_safe,
     patch_server_toml_keys, resolve_client_build_hash, write_config_atomically,
 };
-use crate::db::{PersistedWorldProp, PersistedWorldVehicle, ServerDb, ServerDbHandle};
+use crate::db::{
+    PersistedWorldProp, PersistedWorldVehicle, ServerDb, ServerDbHandle, backup_sqlite_database,
+};
 use crate::economy::{ECONOMY_BAG_KEY, EconomyStore, PlayerAccount};
 use crate::entity_authority::{
     EntityAuthority, MAX_AMBIENT_VEHICLES_PER_ZONE, MAX_SERVER_PEDS_PER_ZONE,
     ONESYNC_ZONE_RADIUS_M, SERVER_PED_META_BAG_KEY, ServerPed, VEHICLE_FLAG_AMBIENT_PROMOTE,
     VehicleAuthError, WORLD_PROP_META_BAG_KEY, WorldProp,
 };
-use crate::interest::{CREATOR_ROUTING_BUCKET_BASE, DEFAULT_ROUTING_BUCKET};
-use crate::lag_comp::LagCompensator;
+use crate::interest::{
+    CREATOR_ROUTING_BUCKET_BASE, DEFAULT_ROUTING_BUCKET, EVENT_ENTITY_ENTERED_SCOPE,
+    EVENT_ENTITY_LEFT_SCOPE, LodTier, ScopeCaps, ScopeEntry, ScopedEntity, ScopedEntityKind,
+    SpatialHashGrid, ZonePopulationOwner,
+};
+use crate::lag_comp::{LagCompensator, weapon_profile};
 use crate::log_buffer::LogRingBuffer;
 use crate::rcon::{RconServer, rcon_bind_is_loopback};
 use crate::resource_mgr::{EVENT_RESOURCE_HOT_RELOAD, EVENT_RESOURCE_STOPPED, ResourceManager};
@@ -86,6 +102,94 @@ const MAX_PENDING_SESSIONS: usize = 256;
 /// Masterlist signed heartbeat interval.
 /// Built-in reliable NetEvent name broadcast whenever server world policy (`SpDisableSwitches`) changes.
 pub const EVENT_SERVER_POLICY: &str = "cta:server_policy";
+
+/// Encrypted post-handshake LMP3 capability negotiation request (`client -> server`).
+pub const EVENT_LMP3_HELLO: &str = "__americasm:lmp3:hello";
+/// Encrypted post-handshake LMP3 capability negotiation reply (`server -> client`).
+pub const EVENT_LMP3_ACK: &str = "__americasm:lmp3:ack";
+/// Compact LMP3 delta/quantized telemetry event sent to negotiated V3 peers (`server -> client`).
+pub const EVENT_LMP3_TELEMETRY: &str = "__americasm:lmp3:telemetry";
+/// Compact LMP3 OneSync Infinity scope delta event sent to negotiated V3 peers (`server -> client`).
+pub const EVENT_LMP3_SCOPE: &str = "__americasm:lmp3:scope";
+/// Prefix of all engine LMP3 events. The historic names stay on the wire for V2/V3 compatibility,
+/// but clients and resources may not use the prefix (wire-07).
+const LMP3_EVENT_PREFIX: &str = "__americasm:lmp3:";
+
+/// Max entity ids per `__americasm:lmp3:scope` event. An id is at most 10 digits plus a comma,
+/// so 64 ids stay well under the 900-byte `MAX_EVENT_PAYLOAD_LEN`; a bigger delta is split
+/// across several events instead of producing one that can never be encoded.
+const SCOPE_EVENT_MAX_IDS: usize = 64;
+
+fn scope_event_payloads(tick: u32, entered: &[u32], left: &[u32]) -> Vec<Vec<u8>> {
+    const PLAYER_SCOPE_TAG: u32 = 0x8000_0000;
+    let join = |ids: &[u32]| {
+        ids.iter()
+            .map(|id| (id & !PLAYER_SCOPE_TAG).to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let one = |e: &[u32], l: &[u32]| {
+        format!(r#"{{"tick":{tick},"entered":[{}],"left":[{}]}}"#, join(e), join(l)).into_bytes()
+    };
+    if entered.len() + left.len() <= SCOPE_EVENT_MAX_IDS {
+        return vec![one(entered, left)];
+    }
+    entered
+        .chunks(SCOPE_EVENT_MAX_IDS)
+        .map(|c| one(c, &[]))
+        .chain(left.chunks(SCOPE_EVENT_MAX_IDS).map(|c| one(&[], c)))
+        .collect()
+}
+
+/// Parses an LMP3 capability bitmask from `"__americasm:lmp3:hello"` / `"__americasm:lmp3:ack"` payloads.
+///
+/// Supports:
+/// - 10-byte `"L3" || u64_le` capability TLV (`encode_capability_tlv`)
+/// - UTF-8 hex (`"0x3f"` / `"3f"`) or decimal (`"63"`) strings
+/// - Raw 8-byte little-endian `u64`
+pub fn parse_lmp3_caps_payload(payload: &[u8]) -> Option<Lmp3Capabilities> {
+    if payload.is_empty() {
+        return Some(Lmp3Capabilities::NONE);
+    }
+    if payload.len() == LMP3_CAP_TLV_LEN && payload[..2] == LMP3_CAP_TLV_MAGIC {
+        return decode_capability_tlv(payload).ok();
+    }
+    if let Ok(text) = std::str::from_utf8(payload) {
+        let trimmed = text.trim();
+        if let Some(hex) = trimmed
+            .strip_prefix("0x")
+            .or_else(|| trimmed.strip_prefix("0X"))
+            && !hex.is_empty()
+            && let Ok(bits) = u64::from_str_radix(hex, 16)
+        {
+            return Some(Lmp3Capabilities::from_raw(bits));
+        }
+        if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(bits) = trimmed.parse::<u64>()
+        {
+            return Some(Lmp3Capabilities::from_raw(bits));
+        }
+        if payload.len() != 8
+            && !trimmed.is_empty()
+            && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+            && let Ok(bits) = u64::from_str_radix(trimmed, 16)
+        {
+            return Some(Lmp3Capabilities::from_raw(bits));
+        }
+    }
+    if payload.len() == 8 {
+        let mut raw = [0u8; 8];
+        raw.copy_from_slice(payload);
+        return Some(Lmp3Capabilities::from_raw(u64::from_le_bytes(raw)));
+    }
+    None
+}
+
+/// Encodes negotiated LMP3 capability bits as canonical lowercase `"0x<hex>"` bytes.
+#[inline]
+pub fn encode_lmp3_caps_payload(caps: Lmp3Capabilities) -> Vec<u8> {
+    format!("0x{:x}", caps.bits()).into_bytes()
+}
 
 const MASTERLIST_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(20);
 
@@ -170,6 +274,16 @@ pub enum ServerCommand {
         child: String,
         parent: String,
     },
+    PcapStart(Option<PlayerId>),
+    PcapStop,
+    Backup,
+    SetConvar {
+        key: String,
+        value: String,
+        scope: americasm_scripting::ConVarScope,
+    },
+    GetConvar(String),
+    ListConvars,
     Help,
     Quit,
 }
@@ -550,6 +664,61 @@ impl ServerCommand {
                     parent: p.to_owned(),
                 }))
             }
+            "pcap" => {
+                let sub = parts.next().unwrap_or("").to_ascii_lowercase();
+                match sub.as_str() {
+                    "start" => {
+                        let filter_pid = match parts.next() {
+                            Some(id_s) => {
+                                let id = id_s
+                                    .parse::<u16>()
+                                    .ok()
+                                    .filter(|&v| v > 0)
+                                    .ok_or_else(|| format!("invalid player id '{id_s}'"))?;
+                                Some(PlayerId(id))
+                            }
+                            None => None,
+                        };
+                        Ok(Some(Self::PcapStart(filter_pid)))
+                    }
+                    "stop" => Ok(Some(Self::PcapStop)),
+                    _ => Err("usage: pcap <start [player_id]|stop>".to_owned()),
+                }
+            }
+            "backup" => Ok(Some(Self::Backup)),
+            "set" | "setr" | "sets" => {
+                let scope = match cmd.as_str() {
+                    "setr" => americasm_scripting::ConVarScope::Replicated,
+                    "sets" => americasm_scripting::ConVarScope::ServerInfo,
+                    _ => americasm_scripting::ConVarScope::ServerOnly,
+                };
+                let Some(key) = parts.next() else {
+                    return Err(format!("usage: {cmd} <key> <value>"));
+                };
+                let rest: Vec<&str> = parts.collect();
+                if rest.is_empty() {
+                    return Err(format!("usage: {cmd} <key> <value>"));
+                }
+                let raw_val = rest.join(" ");
+                let val = raw_val
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .or_else(|| raw_val.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                    .unwrap_or(&raw_val)
+                    .to_owned();
+                Ok(Some(Self::SetConvar {
+                    key: key.to_owned(),
+                    value: val,
+                    scope,
+                }))
+            }
+            "get" => {
+                let Some(key) = parts.next() else {
+                    return Err("usage: get <key>".to_owned());
+                };
+                Ok(Some(Self::GetConvar(key.to_owned())))
+            }
+            "convars" => Ok(Some(Self::ListConvars)),
             "quit" | "exit" => Ok(Some(Self::Quit)),
             other => Err(format!("unknown command '{other}' (type 'help')")),
         }
@@ -989,11 +1158,19 @@ impl CompactActorBuffers {
     }
 }
 
+/// Maximum reliable join-burst packets sent synchronously inside `finalize_client_join`
+/// (keeps initial burst well below `ReplayWindow::WINDOW_SIZE = 256` and OS `SO_RCVBUF`).
+const JOIN_INITIAL_BURST_PACKETS: usize = 48;
+
+/// Number of queued post-join reliable messages (overflow peers / state bags / doors) drained
+/// per client per server broadcast tick (~600 pkt/s at 25 Hz).
+const JOIN_DRAIN_PER_TICK: usize = 24;
+
 /// Pre-encoded per-tick compact quantized vehicle snapshot tables (encoded ONCE per vehicle).
 #[derive(Default)]
 struct CompactVehicleBuffers {
-    /// `(net_id_raw, pos, routing_bucket)`
-    meta: Vec<(u32, [f32; 3], u32)>,
+    /// `(net_id_raw, pos, is_dirty, routing_bucket)`
+    meta: Vec<(u32, [f32; 3], bool, u32)>,
     near_steady: Vec<u8>,
     near_steady_spans: Vec<(u32, u32)>,
     far_steady: Vec<u8>,
@@ -1013,7 +1190,7 @@ impl CompactVehicleBuffers {
         self.near_first_spans.clear();
     }
 
-    fn push_vehicle(&mut self, veh: &VehicleState, routing_bucket: u32) {
+    fn push_vehicle(&mut self, veh: &VehicleState, dirty: bool, routing_bucket: u32) {
         let ns_start = self.near_steady.len() as u32;
         if append_compact_vehicle_state_wire(veh, true, false, &mut self.near_steady).is_err() {
             self.near_steady.truncate(ns_start as usize);
@@ -1038,11 +1215,40 @@ impl CompactVehicleBuffers {
         }
         let nf_end = self.near_first.len() as u32;
 
-        self.meta.push((veh.net_id.raw(), veh.pos, routing_bucket));
+        self.meta
+            .push((veh.net_id.raw(), veh.pos, dirty, routing_bucket));
         self.near_steady_spans.push((ns_start, ns_end));
         self.far_steady_spans.push((fs_start, fs_end));
         self.near_first_spans.push((nf_start, nf_end));
     }
+}
+
+/// Checks whether a `VehicleState` meaningfully changed compared to its last broadcast pose.
+#[inline]
+fn vehicle_state_changed(
+    prev: &([f32; 3], [f32; 4], [f32; 3], u16),
+    cur: &VehicleState,
+) -> bool {
+    let dx = cur.pos[0] - prev.0[0];
+    let dy = cur.pos[1] - prev.0[1];
+    let dz = cur.pos[2] - prev.0[2];
+    if dx * dx + dy * dy + dz * dz > 2.5e-5 {
+        return true;
+    }
+    let dq = (cur.rot_quat[0] - prev.1[0]).abs()
+        + (cur.rot_quat[1] - prev.1[1]).abs()
+        + (cur.rot_quat[2] - prev.1[2]).abs()
+        + (cur.rot_quat[3] - prev.1[3]).abs();
+    if dq > 2e-3 {
+        return true;
+    }
+    let dvx = cur.vel[0] - prev.2[0];
+    let dvy = cur.vel[1] - prev.2[1];
+    let dvz = cur.vel[2] - prev.2[2];
+    if dvx * dvx + dvy * dvy + dvz * dvz > 1e-3 {
+        return true;
+    }
+    cur.flags != prev.3
 }
 
 /// Checks whether `PlayerState` meaningfully changed compared to its last broadcast snapshot.
@@ -1155,6 +1361,32 @@ fn is_oversized_datagram_error(e: &io::Error) -> bool {
     cfg!(windows) && e.raw_os_error() == Some(10040)
 }
 
+/// Deletes `ac-clip-*` files in `dir` last modified more than `max_age` ago and returns how many
+/// `ac-clip-*` entries remain (`usize::MAX` if `dir` cannot be read, so no clip is written).
+fn prune_ac_clips(dir: &std::path::Path, max_age: Duration) -> usize {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return usize::MAX;
+    };
+    let now = std::time::SystemTime::now();
+    let mut kept = 0usize;
+    for entry in rd.filter_map(Result::ok) {
+        if !entry.file_name().to_string_lossy().starts_with("ac-clip-") {
+            continue;
+        }
+        let expired = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| now.duration_since(t).ok())
+            .is_some_and(|age| age > max_age);
+        if expired && std::fs::remove_file(entry.path()).is_ok() {
+            continue;
+        }
+        kept += 1;
+    }
+    kept
+}
+
 struct ClientSlot {
     player_id: PlayerId,
     addr: SocketAddr,
@@ -1182,15 +1414,21 @@ struct ClientSlot {
     nat_rebinds_in_window: u32,
     last_nat_rebind: Option<Instant>,
     pending_cross_ip_rebind: Option<(SocketAddr, u32, Instant)>,
-    last_vehicle_state_at: Option<Instant>,
+    /// Per-vehicle last accepted update timestamp so owning multiple vehicles never cross-contaminates `dt_s`.
+    last_vehicle_update_at: HashMap<NetEntityId, Instant>,
     /// Last accepted unreliable header seq per vehicle; drops reordered/duplicate states.
     vehicle_rx_seq: HashMap<NetEntityId, u32>,
+    /// Paced post-join reliable messages (overflow peers / state bags / doors) drained smoothly
+    /// across ticks so large 64-player servers never overflow `ReplayWindow` (256) on join.
+    pending_join_msgs: VecDeque<ReliableMsg>,
     last_self_death_report: Option<Instant>,
     seen_peers: SeenIdBitset,
     seen_vehicles: SeenIdBitset,
     routing_bucket: u32,
     rpc_bucket: TokenBucket,
     rpc_in_flight: usize,
+    negotiated_lmp3_caps: Lmp3Capabilities,
+    federated_identities: Vec<String>,
 }
 
 /// Natural neighborhood spawn spread & independent waypoint wander bounds for `BotMode::Crowd`.
@@ -1399,6 +1637,119 @@ struct VehicleRecord {
     model: u64,
 }
 
+/// Structured Anti-Cheat v2 violation record retained in memory for `GET /v1/anticheat`.
+#[derive(Clone, Debug)]
+pub struct AntiCheatViolationRecord {
+    pub unix_secs: u64,
+    pub player_id: PlayerId,
+    pub rule: String,
+    pub action: String,
+    pub detail: String,
+    pub clip_path: Option<String>,
+}
+
+/// Anonymized binary `.ampcap` (`AMPCAP01`) ring-buffer packet capture record (zero IPs/PII).
+#[derive(Clone, Debug)]
+struct PcapFrameRecord {
+    timestamp_us: u64,
+    tick: u32,
+    anon_slot_id: u16,
+    direction: u8,
+    flags: u8,
+    payload: Vec<u8>,
+}
+
+/// Bounded in-memory `.ampcap` recorder supporting `pcap start [player_id]` / `pcap stop`
+/// and automatic short clip capture on Anti-Cheat v2 violations.
+#[derive(Clone, Debug)]
+struct ServerPcapRecorder {
+    active: bool,
+    filter_player: Option<PlayerId>,
+    tick_rate_hz: u16,
+    start_mono_us: u64,
+    capacity: usize,
+    ring: VecDeque<PcapFrameRecord>,
+    last_written_path: Option<String>,
+    clips_captured: u64,
+}
+
+impl ServerPcapRecorder {
+    fn new(capacity: usize, tick_rate_hz: u16) -> Self {
+        Self {
+            active: false,
+            filter_player: None,
+            tick_rate_hz: tick_rate_hz.max(1),
+            start_mono_us: 0,
+            capacity: capacity.max(64),
+            ring: VecDeque::with_capacity(capacity.min(2048)),
+            last_written_path: None,
+            clips_captured: 0,
+        }
+    }
+
+    fn start(&mut self, filter_player: Option<PlayerId>, start_mono_us: u64) {
+        self.active = true;
+        self.filter_player = filter_player;
+        self.start_mono_us = start_mono_us;
+        self.ring.clear();
+    }
+
+    fn push_frame(
+        &mut self,
+        timestamp_us: u64,
+        tick: u32,
+        player_id: PlayerId,
+        direction: u8,
+        flags: u8,
+        payload: Vec<u8>,
+    ) {
+        if let Some(target) = self.filter_player
+            && target != player_id
+        {
+            return;
+        }
+        if self.start_mono_us == 0 {
+            self.start_mono_us = timestamp_us;
+        }
+        if self.ring.len() >= self.capacity {
+            self.ring.pop_front();
+        }
+        self.ring.push_back(PcapFrameRecord {
+            timestamp_us,
+            tick,
+            anon_slot_id: player_id.raw(),
+            direction,
+            flags,
+            payload,
+        });
+    }
+
+    fn encode_ampcap(&self, filter_slot: Option<u16>) -> Vec<u8> {
+        let records: Vec<&PcapFrameRecord> = self
+            .ring
+            .iter()
+            .filter(|r| filter_slot.is_none_or(|slot| r.anon_slot_id == slot))
+            .collect();
+        let mut out = Vec::with_capacity(24 + records.len() * 40);
+        out.extend_from_slice(b"AMPCAP01");
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&self.tick_rate_hz.to_le_bytes());
+        out.extend_from_slice(&self.start_mono_us.to_le_bytes());
+        out.extend_from_slice(&(records.len() as u32).to_le_bytes());
+        for rec in records {
+            let len = rec.payload.len().min(4096);
+            out.extend_from_slice(&rec.timestamp_us.to_le_bytes());
+            out.extend_from_slice(&rec.tick.to_le_bytes());
+            out.extend_from_slice(&rec.anon_slot_id.to_le_bytes());
+            out.push(rec.direction);
+            out.push(rec.flags);
+            out.extend_from_slice(&(len as u16).to_le_bytes());
+            out.extend_from_slice(&rec.payload[..len]);
+        }
+        out
+    }
+}
+
 /// Dedicated N-player UDP game server with LMP2 AEAD encryption and security hardening.
 pub struct Server {
     config: ServerConfig,
@@ -1432,6 +1783,9 @@ pub struct Server {
     tick_samples_us: [u64; 64],
     tick_sample_idx: usize,
     tick_sample_count: usize,
+    tick_hist_buckets: [u64; 7],
+    tick_hist_count: u64,
+    tick_hist_sum_secs: f64,
     voice_router: VoiceRouter,
     webhook: WebhookDispatcher,
     resource_mgr: ResourceManager,
@@ -1441,6 +1795,8 @@ pub struct Server {
     rcon: Option<RconServer>,
     heartbeat_tx: Option<SyncSender<SignedHeartbeat>>,
     last_heartbeat_sent: Option<Instant>,
+    heartbeat_v2_seq: u64,
+    last_heartbeat_v2: Option<SignedServerHeartbeat>,
     quit_requested: bool,
 
     started_at: Instant,
@@ -1472,9 +1828,11 @@ pub struct Server {
     vehicles: HashMap<NetEntityId, VehicleRecord>,
     owner_vehicle: HashMap<PlayerId, NetEntityId>,
     ephemeral_vehicles: BTreeSet<NetEntityId>,
+    last_broadcast_vehicles: HashMap<NetEntityId, ([f32; 3], [f32; 4], [f32; 3], u16)>,
 
     rx_packets: u64,
     tx_packets: u64,
+    rx_dropped_packets: u64,
     /// Last time a UDP receive error was logged, and how many were suppressed since (rate limit).
     udp_recv_err_logged_at: Option<Instant>,
     udp_recv_err_suppressed: u64,
@@ -1497,6 +1855,30 @@ pub struct Server {
     scratch_mirror_vehs: Vec<(PlayerId, NetEntityId)>,
     scratch_prio_candidates: Vec<(usize, u32, f32, bool, bool)>,
     pending_state_bag_deltas: BTreeMap<(BagTarget, String), StateBagDelta>,
+
+    // V3 OneSync Infinity spatial hash grid, 4-tier LOD, scope deltas, and zone population owner.
+    spatial_grid: SpatialHashGrid,
+    zone_pop_owner: ZonePopulationOwner,
+    onesync_scope_enters_total: u64,
+    onesync_scope_leaves_total: u64,
+    onesync_epoch_migrations_total: u64,
+    onesync_stale_epoch_rejects_total: u64,
+    onesync_last_near_count: usize,
+    onesync_last_mid_count: usize,
+    onesync_last_far_count: usize,
+    scratch_scoped_entities: Vec<ScopedEntity>,
+    scratch_scope_entries: Vec<ScopeEntry>,
+
+    // V3 Anti-Cheat v2, 3-min QueueGraceTable, BLAKE3 SaltedBanMatcher, and .ampcap recorder.
+    anticheat_v2: AntiCheatEngine,
+    anticheat_findings: VecDeque<AntiCheatViolationRecord>,
+    /// Last time a finding was emitted (log/audit/clip) per (player, rule); throttles floods.
+    anticheat_last_emit: HashMap<(PlayerId, AntiCheatRule), Instant>,
+    anticheat_violations_total: u64,
+    queue_grace: QueueGraceTable,
+    salted_bans: SaltedBanMatcher,
+    pcap_recorder: ServerPcapRecorder,
+    last_backup_path: Option<String>,
 }
 
 impl Server {
@@ -1641,10 +2023,23 @@ impl Server {
             if !norm.is_empty() {
                 state_bags.apply_authoritative(
                     BagTarget::Global,
+                    format!("{}{norm}", americasm_scripting::CONVAR_STATE_BAG_PREFIX),
+                    BagValue::Str(v.clone()),
+                    true,
+                );
+                state_bags.apply_authoritative(
+                    BagTarget::Global,
                     format!("convar:{norm}"),
                     BagValue::Str(v.clone()),
                     true,
                 );
+            }
+        }
+        // Seed customizable [loading_screen] branding into GlobalState["americasm:loading_screen"]
+        // (and bounded companion keys when needed, each strictly <= MAX_BAG_STR_LEN).
+        for (key, maybe_val) in config.loading_screen.to_state_bag_entries(&config.name) {
+            if let Some(val) = maybe_val {
+                state_bags.apply_authoritative(BagTarget::Global, key, BagValue::Str(val), true);
             }
         }
 
@@ -1707,8 +2102,19 @@ impl Server {
         ));
         let mut resource_mgr =
             ResourceManager::new(&config.resources_dir, LuaSandboxConfig::default());
+        resource_mgr.set_signed_resource_policy(
+            config.require_signed_resources,
+            &config.resource_signing_pubkeys,
+        );
+        if config.require_signed_resources
+            && let Some(db_path) = &config.db_path
+        {
+            resource_mgr.set_signed_version_floor_file(db_path.with_extension("signed_floor"));
+        }
         if let Some(server_db) = &db {
-            resource_mgr.set_db_bridge(Some(Arc::new(server_db.handle())));
+            let db_handle = Arc::new(server_db.handle());
+            resource_mgr.set_db_bridge(Some(db_handle.clone()));
+            resource_mgr.set_kvp_bridge(Some(db_handle));
         }
         resource_mgr.set_http_bridge(Some(Arc::new(webhook.handle())));
         resource_mgr.set_economy_bridge(Some(economy_bridge.clone()));
@@ -1742,10 +2148,16 @@ impl Server {
             });
         }
         for (k, v) in &config.convars {
-            let _ = resource_mgr.set_convar(k, v, false);
+            let _ =
+                resource_mgr.set_convar_scoped(k, v, americasm_scripting::ConVarScope::ServerOnly);
         }
         for (k, v) in &config.replicated_convars {
-            let _ = resource_mgr.set_convar(k, v, true);
+            let _ =
+                resource_mgr.set_convar_scoped(k, v, americasm_scripting::ConVarScope::Replicated);
+        }
+        for (k, v) in &config.server_info_convars {
+            let _ =
+                resource_mgr.set_convar_scoped(k, v, americasm_scripting::ConVarScope::ServerInfo);
         }
         let (_discovered_count, discover_errs) = resource_mgr.refresh();
         for (dir, err) in discover_errs {
@@ -1865,6 +2277,13 @@ impl Server {
             true,
         );
 
+        let anticheat_v2 = AntiCheatEngine::new(config.anticheat.policy.clone());
+        let salted_bans = {
+            let salt = *blake3::hash(&server_identity.verifying_key_bytes()).as_bytes();
+            SaltedBanMatcher::new(salt)
+        };
+        let pcap_recorder = ServerPcapRecorder::new(2048, config.tick_rate_hz);
+
         let mut server = Self {
             config,
             socket,
@@ -1897,6 +2316,9 @@ impl Server {
             tick_samples_us: [0u64; 64],
             tick_sample_idx: 0,
             tick_sample_count: 0,
+            tick_hist_buckets: [0u64; 7],
+            tick_hist_count: 0,
+            tick_hist_sum_secs: 0.0,
             voice_router: VoiceRouter::default(),
             webhook,
             resource_mgr,
@@ -1906,6 +2328,8 @@ impl Server {
             rcon,
             heartbeat_tx,
             last_heartbeat_sent: None,
+            heartbeat_v2_seq: 0,
+            last_heartbeat_v2: None,
             quit_requested: false,
             started_at: now,
             last_broadcast: now,
@@ -1933,8 +2357,10 @@ impl Server {
             vehicles: HashMap::new(),
             owner_vehicle: HashMap::new(),
             ephemeral_vehicles: BTreeSet::new(),
+            last_broadcast_vehicles: HashMap::new(),
             rx_packets: 0,
             tx_packets: 0,
+            rx_dropped_packets: 0,
             udp_recv_err_logged_at: None,
             udp_recv_err_suppressed: 0,
             tx_buf: Vec::with_capacity(MAX_PACKET_SIZE),
@@ -1954,6 +2380,25 @@ impl Server {
             scratch_mirror_vehs: Vec::new(),
             scratch_prio_candidates: Vec::with_capacity(128),
             pending_state_bag_deltas: BTreeMap::new(),
+            spatial_grid: SpatialHashGrid::new(),
+            zone_pop_owner: ZonePopulationOwner::new(),
+            onesync_scope_enters_total: 0,
+            onesync_scope_leaves_total: 0,
+            onesync_epoch_migrations_total: 0,
+            onesync_stale_epoch_rejects_total: 0,
+            onesync_last_near_count: 0,
+            onesync_last_mid_count: 0,
+            onesync_last_far_count: 0,
+            scratch_scoped_entities: Vec::with_capacity(128),
+            scratch_scope_entries: Vec::with_capacity(128),
+            anticheat_v2,
+            anticheat_findings: VecDeque::with_capacity(64),
+            anticheat_last_emit: HashMap::new(),
+            anticheat_violations_total: 0,
+            queue_grace: QueueGraceTable::default(),
+            salted_bans,
+            pcap_recorder,
+            last_backup_path: None,
         };
 
         if let Some(mode) = initial_bot {
@@ -1975,10 +2420,22 @@ impl Server {
             }
         }
 
-        // defaults-01: warn when nothing enforces movement.
-        if !server.config.enable_anticheat {
+        // defaults-01: warn when nothing enforces movement (legacy guard off and Anti-Cheat v2 off
+        // or only logging speed/teleport findings).
+        let ac = &server.config.anticheat;
+        let v2_enforces_movement = ac.enabled
+            && [AntiCheatRule::MovementSpeed, AntiCheatRule::Teleport]
+                .into_iter()
+                .any(|r| {
+                    !matches!(
+                        ac.policy.action_for(r),
+                        AntiCheatAction::Log | AntiCheatAction::Warn
+                    )
+                });
+        if !server.config.enable_anticheat && !v2_enforces_movement {
             tracing::warn!(
-                "no movement enforcement: enable_anticheat = false; modified clients can teleport freely"
+                "no movement enforcement: enable_anticheat = false and Anti-Cheat v2 speed/teleport \
+                 actions are log/warn only; modified clients can teleport freely"
             );
         }
 
@@ -2310,24 +2767,88 @@ impl Server {
         self.resource_mgr.get_convar(name)
     }
 
-    /// Sets a server ConVar and, when `replicated == true`, replicates it to `GlobalState["convar:<name>"]`.
-    pub fn set_convar(&mut self, name: &str, value: &str, replicated: bool) -> Result<(), String> {
+    /// Sets a server ConVar with an explicit [`americasm_scripting::ConVarScope`].
+    ///
+    /// When `scope == ConVarScope::Replicated`, replicates it to `GlobalState["__convar:<name>"]`
+    /// (and V2 compat `"convar:<name>"`). `ServerOnly` ConVars are NEVER replicated!
+    pub fn set_convar_scoped(
+        &mut self,
+        name: &str,
+        value: &str,
+        scope: americasm_scripting::ConVarScope,
+    ) -> Result<(), String> {
         self.resource_mgr
-            .set_convar(name, value, replicated)
+            .set_convar_scoped(name, value, scope)
             .map_err(|e| e.to_string())?;
-        if replicated {
-            let norm = name.trim().to_ascii_lowercase();
-            let now = Instant::now();
-            if let Some(delta) = self.state_bags.apply_authoritative_if_changed(
-                BagTarget::Global,
+        let norm = name.trim().to_ascii_lowercase();
+        let now = Instant::now();
+        if scope == americasm_scripting::ConVarScope::Replicated {
+            for bag_key in [
+                format!("{}{norm}", americasm_scripting::CONVAR_STATE_BAG_PREFIX),
                 format!("convar:{norm}"),
-                BagValue::Str(value.to_owned()),
-                true,
-            ) {
-                self.broadcast_reliable(ReliableMsg::StateBagDelta(delta), None, now);
+            ] {
+                if let Some(delta) = self.state_bags.apply_authoritative_if_changed(
+                    BagTarget::Global,
+                    bag_key,
+                    BagValue::Str(value.to_owned()),
+                    true,
+                ) {
+                    self.broadcast_reliable(ReliableMsg::StateBagDelta(delta), None, now);
+                }
+            }
+        } else {
+            // Ensure downgrading a previously replicated ConVar to ServerOnly/ServerInfo
+            // removes it from GlobalState so it can never remain replicated.
+            for bag_key in [
+                format!("{}{norm}", americasm_scripting::CONVAR_STATE_BAG_PREFIX),
+                format!("convar:{norm}"),
+            ] {
+                if let Some(delta) = self.state_bags.apply_authoritative_if_changed(
+                    BagTarget::Global,
+                    bag_key,
+                    BagValue::Null,
+                    true,
+                ) {
+                    self.broadcast_reliable(ReliableMsg::StateBagDelta(delta), None, now);
+                }
             }
         }
         Ok(())
+    }
+
+    /// Sets a server ConVar and, when `replicated == true`, replicates it to `GlobalState["__convar:<name>"]`.
+    pub fn set_convar(&mut self, name: &str, value: &str, replicated: bool) -> Result<(), String> {
+        let scope = if replicated {
+            americasm_scripting::ConVarScope::Replicated
+        } else {
+            americasm_scripting::ConVarScope::ServerOnly
+        };
+        self.set_convar_scoped(name, value, scope)
+    }
+
+    /// Serializes all ConVars for `GET /v1/convars`, automatically redacting sensitive `ServerOnly` values.
+    pub fn convars_json(&self) -> String {
+        let entries = self.resource_mgr.convars_scoped_snapshot();
+        let items: Vec<String> = entries
+            .iter()
+            .map(|(k, v, scope)| {
+                let redacted = americasm_scripting::should_redact_convar(k, *scope);
+                let display_val = if redacted { "[REDACTED]" } else { v.as_str() };
+                format!(
+                    r#"{{"key":"{}","value":"{}","scope":"{}","replicated":{},"redacted":{}}}"#,
+                    escape_json_str(k),
+                    escape_json_str(display_val),
+                    scope.as_str(),
+                    *scope == americasm_scripting::ConVarScope::Replicated,
+                    redacted,
+                )
+            })
+            .collect();
+        format!(
+            r#"{{"count":{},"convars":[{}]}}"#,
+            items.len(),
+            items.join(",")
+        )
     }
 
     /// Returns a networked vehicle's current routing bucket, if tracked.
@@ -2701,6 +3222,9 @@ impl Server {
             None,
             now,
         );
+        if name.eq_ignore_ascii_case("americasm-loadingscreen") {
+            self.reload_loading_screen_from_config(now);
+        }
         Ok(diff)
     }
 
@@ -2831,7 +3355,25 @@ impl Server {
                     ),
                 )
             }
+            AdminApiRequest::Metrics => (200, self.prometheus_metrics_text()),
             AdminApiRequest::Resmon => (200, self.resmon_json()),
+            AdminApiRequest::Convars => (200, self.convars_json()),
+            AdminApiRequest::AntiCheat => (200, self.anticheat_status_json()),
+            AdminApiRequest::OneSync => (200, self.onesync_stats_json()),
+            AdminApiRequest::Backup => match self.trigger_backup() {
+                Ok(path) => {
+                    self.audit_log
+                        .record("admin_api", "backup", "sqlite", &path);
+                    (
+                        200,
+                        format!(r#"{{"ok":true,"path":"{}"}}"#, escape_json_str(&path)),
+                    )
+                }
+                Err(err) => (
+                    500,
+                    format!(r#"{{"ok":false,"error":"{}"}}"#, escape_json_str(&err)),
+                ),
+            },
             AdminApiRequest::Logs { since, limit } => {
                 (200, self.log_buffer.to_json_since(since, limit))
             }
@@ -2936,6 +3478,7 @@ impl Server {
                     "server.toml",
                     format!("saved_file={saved_file}"),
                 );
+                self.sync_loading_screen_state_bags(Instant::now());
                 self.log_buffer.push(
                     "INFO",
                     "setup",
@@ -2956,6 +3499,85 @@ impl Server {
                         self.config.max_players,
                         self.config.visibility,
                         self.config.onesync_population_mode,
+                    ),
+                )
+            }
+            AdminApiRequest::GetLoadingScreen => (
+                200,
+                self.config.loading_screen.to_full_json(&self.config.name),
+            ),
+            AdminApiRequest::SetLoadingScreen { patch } => {
+                if let Some(enabled) = patch.enabled {
+                    self.config.loading_screen.enabled = enabled;
+                }
+                if let Some(title) = patch.title {
+                    self.config.loading_screen.title = title;
+                }
+                if let Some(subtitle) = patch.subtitle {
+                    self.config.loading_screen.subtitle = subtitle;
+                }
+                if let Some(accent_hex) = patch.accent_hex {
+                    self.config.loading_screen.accent_hex = accent_hex;
+                }
+                if let Some(bg_hex) = patch.bg_hex {
+                    self.config.loading_screen.bg_hex = bg_hex;
+                }
+                if let Some(discord_url) = patch.discord_url {
+                    self.config.loading_screen.discord_url = discord_url;
+                }
+                if let Some(website_url) = patch.website_url {
+                    self.config.loading_screen.website_url = website_url;
+                }
+                if let Some(tips) = patch.tips {
+                    self.config.loading_screen.tips = tips;
+                }
+                if let Some(rules) = patch.rules {
+                    self.config.loading_screen.rules = rules;
+                }
+                self.config.loading_screen = self.config.loading_screen.sanitized();
+                self.sync_loading_screen_state_bags(Instant::now());
+
+                let mut saved_file = false;
+                if let Some(cfg_path) = &self.config.config_path {
+                    let is_cfg = cfg_path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("cfg"));
+                    let existing = match std::fs::read_to_string(cfg_path) {
+                        Ok(text) => Some(text),
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => Some(String::new()),
+                        Err(_) => None,
+                    };
+                    if !is_cfg && let Some(existing) = existing {
+                        let toml_updates = self.config.loading_screen.to_toml_updates();
+                        let toml_text = patch_server_toml_keys(&existing, &toml_updates);
+                        saved_file = write_config_atomically(cfg_path, &toml_text).is_ok();
+                    }
+                }
+                self.audit_log.record(
+                    "admin_http",
+                    "loading_screen",
+                    "server.toml",
+                    format!(
+                        "enabled={} saved_file={saved_file}",
+                        self.config.loading_screen.enabled
+                    ),
+                );
+                self.log_buffer.push(
+                    "INFO",
+                    "loading_screen",
+                    format!(
+                        "updated loading screen branding (enabled={}, accent={}, bg={}, saved_file={saved_file})",
+                        self.config.loading_screen.enabled,
+                        self.config.loading_screen.accent_hex,
+                        self.config.loading_screen.bg_hex
+                    ),
+                );
+                let full_json = self.config.loading_screen.to_full_json(&self.config.name);
+                (
+                    200,
+                    format!(
+                        r#"{{"ok":true,"saved_file":{saved_file},"loading_screen":{full_json}}}"#
                     ),
                 )
             }
@@ -3176,8 +3798,16 @@ impl Server {
             .values()
             .map(|c| (c.player_id, c.identity_id.as_str().to_owned()))
             .collect();
+        let federated_identities: BTreeMap<PlayerId, Vec<String>> = self
+            .clients
+            .values()
+            .filter(|c| !c.federated_identities.is_empty())
+            .map(|c| (c.player_id, c.federated_identities.clone()))
+            .collect();
         let shop_zones = self.character_store.shop_zones().to_vec();
         self.resource_mgr.sync_player_identities(identities);
+        self.resource_mgr
+            .sync_player_federated_identities(federated_identities);
         self.resource_mgr
             .sync_snapshot(players, routing_buckets, &self.state_bags, shop_zones);
         self.resource_mgr.sync_next_entity_id(self.next_vehicle_id);
@@ -3225,14 +3855,19 @@ impl Server {
             }
         }
         for (convar_key, convar_val) in flush.replicated_convars {
-            if let Some(delta) = self.state_bags.apply_authoritative_if_changed(
-                BagTarget::Global,
+            for bag_key in [
+                format!("{}{convar_key}", americasm_scripting::CONVAR_STATE_BAG_PREFIX),
                 format!("convar:{convar_key}"),
-                BagValue::Str(convar_val),
-                true,
-            ) {
-                self.pending_state_bag_deltas
-                    .insert((delta.target, delta.key.clone()), delta);
+            ] {
+                if let Some(delta) = self.state_bags.apply_authoritative_if_changed(
+                    BagTarget::Global,
+                    bag_key,
+                    BagValue::Str(convar_val.clone()),
+                    true,
+                ) {
+                    self.pending_state_bag_deltas
+                        .insert((delta.target, delta.key.clone()), delta);
+                }
             }
         }
         self.flush_pending_state_bags(now);
@@ -3301,6 +3936,10 @@ impl Server {
                     };
                     let clamped_hp = health.clamp(1.0, 200.0);
                     self.lag_comp.reset_player_health(target_id, clamped_hp);
+                    self.anticheat_v2.record_authorized_heal(
+                        target_id,
+                        clamped_hp.round().clamp(0.0, u16::MAX as f32) as u16,
+                    );
                     if let Some(delta) = self.state_bags.apply_authoritative_if_changed(
                         BagTarget::Player(target_id),
                         "player:downed",
@@ -3354,6 +3993,10 @@ impl Server {
                         continue;
                     };
                     let clamped = self.lag_comp.set_player_health(target_id, health);
+                    self.anticheat_v2.record_authorized_heal(
+                        target_id,
+                        clamped.round().clamp(0.0, u16::MAX as f32) as u16,
+                    );
                     let ack = DamageAck {
                         shot_seq: 0,
                         shooter_id: PlayerId::SERVER,
@@ -3642,6 +4285,9 @@ impl Server {
                             .insert((delta.target, delta.key.clone()), delta);
                     }
                 }
+                ServerWorldOp::SetEntityOrphanMode { net_id, mode } => {
+                    let _ = self.entity_authority.set_entity_orphan_mode(net_id, mode);
+                }
             }
         }
     }
@@ -3667,13 +4313,82 @@ impl Server {
         delta
     }
 
-    /// Builds an Ed25519-signed masterlist heartbeat reflecting current server state.
+    /// Replicates the active `[loading_screen]` branding into `GlobalState["americasm:loading_screen"]`
+    /// (and bounded companion keys) and broadcasts deltas to connected clients.
+    pub fn sync_loading_screen_state_bags(&mut self, now: Instant) {
+        let entries = self
+            .config
+            .loading_screen
+            .to_state_bag_entries(&self.config.name);
+        for (key, maybe_val) in entries {
+            let bag_val = match maybe_val {
+                Some(s) => BagValue::Str(s),
+                None => {
+                    if self.state_bags.get(BagTarget::Global, &key).is_none() {
+                        continue;
+                    }
+                    BagValue::Null
+                }
+            };
+            let delta = self
+                .state_bags
+                .apply_authoritative(BagTarget::Global, key, bag_val, true);
+            self.broadcast_reliable(ReliableMsg::StateBagDelta(delta), None, now);
+        }
+    }
+
+    /// Reloads `[loading_screen]` from `self.config.config_path` (if present) and re-seeds
+    /// `GlobalState["americasm:loading_screen"]` live.
+    pub fn reload_loading_screen_from_config(&mut self, now: Instant) {
+        if let Some(cfg_path) = &self.config.config_path
+            && let Ok(text) = std::fs::read_to_string(cfg_path)
+        {
+            let parsed = ServerConfig::parse_toml(&text);
+            self.config.loading_screen = parsed.loading_screen.sanitized();
+        }
+        self.sync_loading_screen_state_bags(now);
+    }
+
+    /// Returns all `ServerInfo` ConVars (`sets` / `SetConvarServerInfo` / `SetGameType` / `SetMapName`).
+    pub fn server_info_convars(&self) -> Vec<(String, String)> {
+        self.resource_mgr.server_info_convars()
+    }
+
+    /// Returns the active `gametype` `ServerInfo` ConVar value, if configured via `SetGameType`.
+    pub fn gametype(&self) -> Option<String> {
+        self.resource_mgr
+            .get_convar(americasm_scripting::CONVAR_GAMETYPE)
+            .filter(|v| !v.trim().is_empty())
+    }
+
+    /// Returns the active `mapname` `ServerInfo` ConVar value, if configured via `SetMapName`.
+    pub fn mapname(&self) -> Option<String> {
+        self.resource_mgr
+            .get_convar(americasm_scripting::CONVAR_MAPNAME)
+            .filter(|v| !v.trim().is_empty())
+    }
+
+    /// Builds an Ed25519-signed masterlist heartbeat reflecting current server state
+    /// (including `gametype` and `mapname` `ServerInfo` metadata when set).
     pub fn build_signed_heartbeat(&self) -> SignedHeartbeat {
         let endpoint = self
             .config
             .public_endpoint
             .clone()
             .unwrap_or_else(|| self.local_addr.to_string());
+        let mut tags = self.config.tags.clone();
+        if let Some(gt) = self.gametype() {
+            let entry = format!("gametype:{gt}");
+            if !tags.contains(&entry) {
+                tags.push(entry);
+            }
+        }
+        if let Some(mn) = self.mapname() {
+            let entry = format!("mapname:{mn}");
+            if !tags.contains(&entry) {
+                tags.push(entry);
+            }
+        }
         SignedHeartbeat::sign_with_whitelist(
             &self.server_identity,
             self.config.name.clone(),
@@ -3681,10 +4396,101 @@ impl Server {
             self.config.profile,
             self.total_player_count().min(usize::from(u16::MAX)) as u16,
             self.config.max_players,
-            self.config.tags.clone(),
+            tags,
             self.config.whitelist_only,
             BanList::now_unix_secs(),
         )
+    }
+
+    /// Builds an Ed25519-signed Masterlist v2 [`SignedServerHeartbeat`] reflecting current server state
+    /// (including `gametype` and `mapname` `ServerInfo` metadata when set).
+    pub fn build_signed_heartbeat_v2(
+        &mut self,
+    ) -> Result<SignedServerHeartbeat, MasterlistV2Error> {
+        self.heartbeat_v2_seq = self.heartbeat_v2_seq.saturating_add(1);
+        let endpoint = self
+            .config
+            .public_endpoint
+            .clone()
+            .unwrap_or_else(|| self.local_addr.to_string());
+        let max_players = self.config.max_players.clamp(1, MAX_HEARTBEAT_PLAYERS);
+        let players = (self.total_player_count().min(usize::from(max_players))) as u16;
+        let raw_tags = if !self.config.masterlist_tags.is_empty() {
+            &self.config.masterlist_tags
+        } else {
+            &self.config.tags
+        };
+        let mut tags: Vec<String> = raw_tags
+            .iter()
+            .filter_map(|t| sanitize_tag(t).ok())
+            .take(MAX_HEARTBEAT_TAGS)
+            .collect();
+        for meta in [
+            self.gametype().map(|v| format!("gametype:{v}")),
+            self.mapname().map(|v| format!("mapname:{v}")),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if tags.len() >= MAX_HEARTBEAT_TAGS {
+                break;
+            }
+            if let Ok(clean) = sanitize_tag(&meta)
+                && !tags.contains(&clean)
+            {
+                tags.push(clean);
+            }
+        }
+        let payload = ServerHeartbeatPayload {
+            name: self.config.name.clone(),
+            endpoint,
+            players,
+            max_players,
+            tags,
+            region: self.config.masterlist_region.clone(),
+            language: self.config.masterlist_language.clone(),
+            timestamp_s: BanList::now_unix_secs(),
+            seq: self.heartbeat_v2_seq,
+        };
+        payload.validate()?;
+        let signature = self.server_identity.sign(&payload.canonical_bytes());
+        let hb = SignedServerHeartbeat {
+            payload,
+            public_key: self.server_identity.verifying_key_bytes(),
+            signature,
+        };
+        self.last_heartbeat_v2 = Some(hb.clone());
+        Ok(hb)
+    }
+
+    /// Returns the most recently emitted Masterlist v2 [`SignedServerHeartbeat`], if any.
+    pub fn last_heartbeat_v2(&self) -> Option<&SignedServerHeartbeat> {
+        self.last_heartbeat_v2.as_ref()
+    }
+
+    /// Attaches verified [`FederatedIdentity`] tokens (e.g., `discord:...`, `steam:...`,
+    /// `github:...`, `sso:...`) to a connected player and syncs them to Lua `GetPlayerIdentifiers(pid)`.
+    pub fn set_client_federated_identities(
+        &mut self,
+        player_id: PlayerId,
+        raw_tokens: &[&str],
+    ) -> Result<Vec<String>, String> {
+        let mut parsed = Vec::with_capacity(raw_tokens.len());
+        for raw in raw_tokens {
+            let fed: FederatedIdentity = raw
+                .parse()
+                .map_err(|e: MasterlistV2Error| e.to_string())?;
+            let formatted = fed.to_string();
+            if !parsed.contains(&formatted) {
+                parsed.push(formatted);
+            }
+        }
+        let Some(client) = self.clients.get_mut(&player_id) else {
+            return Err(format!("player {player_id} not connected"));
+        };
+        client.federated_identities = parsed.clone();
+        self.sync_script_snapshot();
+        Ok(parsed)
     }
 
     /// Returns whether this server enforces whitelist-only access.
@@ -4305,6 +5111,8 @@ impl Server {
                     }),
                     now,
                 );
+                self.anticheat_v2
+                    .grant_teleport_grace(player_id, pos, now, DEFAULT_TELEPORT_GRACE);
                 let payload = format!(r#"{{"x":{:.3},"y":{:.3},"z":{:.3}}}"#, pos[0], pos[1], pos[2])
                     .into_bytes();
                 let evt_pkt = client.reliable.queue_reliable_on_lane(
@@ -4664,8 +5472,78 @@ impl Server {
                     )
                 }
             }
+            ServerCommand::PcapStart(filter_pid) => {
+                let msg = self.start_pcap(filter_pid, Instant::now());
+                self.audit_log.record(
+                    "console",
+                    "pcap_start",
+                    filter_pid.map_or_else(|| "all".to_owned(), |p| p.to_string()),
+                    &msg,
+                );
+                (msg, false)
+            }
+            ServerCommand::PcapStop => {
+                let msg = match self.stop_pcap() {
+                    Ok(path) => format!("Stopped pcap capture; wrote {path}"),
+                    Err(e) => format!("Failed to stop pcap capture: {e}"),
+                };
+                self.audit_log.record("console", "pcap_stop", "server", &msg);
+                (msg, false)
+            }
+            ServerCommand::Backup => match self.trigger_backup() {
+                Ok(path) => {
+                    self.audit_log.record("console", "backup", "sqlite", &path);
+                    (format!("SQLite hot backup completed: {path}"), false)
+                }
+                Err(e) => (format!("SQLite backup failed: {e}"), false),
+            },
+            ServerCommand::SetConvar { key, value, scope } => {
+                match self.set_convar_scoped(&key, &value, scope) {
+                    Ok(()) => {
+                        let redacted = americasm_scripting::should_redact_convar(&key, scope);
+                        let shown = if redacted { "[REDACTED]" } else { value.as_str() };
+                        self.audit_log.record(
+                            "console",
+                            scope.directive(),
+                            &key,
+                            shown,
+                        );
+                        (
+                            format!("{} {} = {}", scope.directive(), key.to_ascii_lowercase(), shown),
+                            false,
+                        )
+                    }
+                    Err(e) => (format!("Failed to set convar '{key}': {e}"), false),
+                }
+            }
+            ServerCommand::GetConvar(key) => match self.get_convar(&key) {
+                Some(val) => (format!("{} = {}", key.to_ascii_lowercase(), val), false),
+                None => (format!("ConVar '{}' is not set.", key.to_ascii_lowercase()), false),
+            },
+            ServerCommand::ListConvars => {
+                let entries = self.resource_mgr.convars_scoped_snapshot();
+                if entries.is_empty() {
+                    ("No ConVars set.".to_owned(), false)
+                } else {
+                    let lines: Vec<String> = entries
+                        .iter()
+                        .map(|(k, v, scope)| {
+                            let shown = if americasm_scripting::should_redact_convar(k, *scope) {
+                                "[REDACTED]"
+                            } else {
+                                v.as_str()
+                            };
+                            format!("[{}] {} = {}", scope.directive(), k, shown)
+                        })
+                        .collect();
+                    (
+                        format!("{} ConVar(s):\n{}", lines.len(), lines.join("\n")),
+                        false,
+                    )
+                }
+            }
             ServerCommand::Help => (
-                "Commands: status | players | say <msg> | announce <msg> | kick <id> | ban <id> [reason] | unban <cta_id|ip> | bans | whitelist <on|off|add|remove|list> | add_ace/remove_ace/add_principal/remove_principal | mute/unmute <id> | bucket <id> <bucket> | tp <id> <x> <y> <z> | bring <id> [dest] | freeze <id> <on|off> | spectate <admin_id> <target|off> | givecash <id> <amt> | giveweapon <id> <hash> | start/stop/restart/ensure <res> | refresh | resources | bot add/stress/clear | quit"
+                "Commands: status | players | say <msg> | announce <msg> | kick <id> | ban <id> [reason] | unban <cta_id|ip> | bans | whitelist <on|off|add|remove|list> | add_ace/remove_ace/add_principal/remove_principal | set/setr/sets <k> <v> | get <k> | convars | mute/unmute <id> | bucket <id> <bucket> | tp <id> <x> <y> <z> | bring <id> [dest] | freeze <id> <on|off> | spectate <admin_id> <target|off> | givecash <id> <amt> | giveweapon <id> <hash> | start/stop/restart/ensure <res> | refresh | resources | pcap <start [player_id]|stop> | backup | bot add/stress/clear | quit"
                     .to_owned(),
                 false,
             ),
@@ -4714,6 +5592,7 @@ impl Server {
                 Err(e) if is_oversized_datagram_error(&e) => {
                     // The oversized datagram is already consumed: drop it, count it, keep draining.
                     received += 1;
+                    self.rx_dropped_packets = self.rx_dropped_packets.saturating_add(1);
                     self.note_udp_recv_error(&e, now);
                     continue;
                 }
@@ -4737,20 +5616,31 @@ impl Server {
             if self.bans.prune_expired(now_unix) > 0 {
                 self.persist_bans();
             }
-            // GC unoccupied vehicles idle > 60 minutes so parked cars persist cleanly across relogs
-            // without permanently exhausting the 256-vehicle server cap.
+            let _ = self.queue_grace.prune_expired(now);
+            // GC unoccupied vehicles idle > 60 minutes ONLY when no same-bucket player is within
+            // 160 m so parked cars never despawn in front of active players.
             let idle_ttl_ticks = u64::from(self.config.tick_rate_hz)
                 .saturating_mul(3600)
                 .max(3600);
-            let evicted = self
-                .entity_authority
-                .gc_idle_unoccupied(u64::from(self.server_tick), idle_ttl_ticks);
+            let gc_observers: Vec<(PlayerId, [f32; 3], u32)> = self
+                .clients
+                .values()
+                .filter(|c| c.has_state)
+                .map(|c| (c.player_id, c.latest_state.pos, c.routing_bucket))
+                .collect();
+            let evicted = self.entity_authority.gc_idle_unoccupied_with_observers(
+                u64::from(self.server_tick),
+                idle_ttl_ticks,
+                &gc_observers,
+                ONESYNC_ZONE_RADIUS_M,
+            );
             if !evicted.is_empty() {
                 self.world_vehicles_dirty = true;
             }
             for net_id in evicted {
                 self.vehicles.remove(&net_id);
                 self.ephemeral_vehicles.remove(&net_id);
+                self.last_broadcast_vehicles.remove(&net_id);
                 self.state_bags.remove_entity(net_id);
                 let raw_vid = net_id.raw();
                 for c in self.clients.values_mut() {
@@ -4783,6 +5673,7 @@ impl Server {
                 .set_current_tick(u64::from(self.server_tick));
             self.update_bots(now);
             self.step_world_sync(now);
+            self.drain_pending_join_msgs(now);
             self.flush_pending_state_bags(now);
             self.broadcast_snapshots_and_vehicles(now);
             let elapsed_us = tick_started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
@@ -4870,6 +5761,21 @@ impl Server {
                 self.last_heartbeat_sent = Some(now);
                 let hb = self.build_signed_heartbeat();
                 let _ = tx.try_send(hb);
+                if self.config.masterlist_v2_enabled
+                    && let Err(err) = self.build_signed_heartbeat_v2()
+                {
+                    tracing::debug!(%err, "Masterlist v2 heartbeat validation skipped");
+                }
+            }
+        } else if self.config.masterlist_v2_enabled {
+            let due = self
+                .last_heartbeat_sent
+                .is_none_or(|t| now.saturating_duration_since(t) >= MASTERLIST_HEARTBEAT_INTERVAL);
+            if due {
+                self.last_heartbeat_sent = Some(now);
+                if let Err(err) = self.build_signed_heartbeat_v2() {
+                    tracing::debug!(%err, "Masterlist v2 heartbeat validation skipped");
+                }
             }
         }
 
@@ -4882,7 +5788,11 @@ impl Server {
                 real_players = self.clients.len(),
                 bots = self.bots.len(),
                 max_players = self.config.max_players,
-                vehicles = self.vehicles.len(),
+                vehicles = self
+                    .entity_authority
+                    .vehicles_slice()
+                    .len()
+                    .max(self.vehicles.len()),
                 tick = self.server_tick,
                 "server heartbeat"
             );
@@ -5408,9 +6318,14 @@ impl Server {
                     return;
                 }
 
-                // Check server capacity (unless reconnecting from same socket).
+                // Check server capacity (unless reconnecting from same socket or holding a crash-grace slot).
                 let is_existing = self.addr_to_id.contains_key(&src);
-                if !is_existing && self.total_player_count() >= usize::from(self.config.max_players)
+                let has_crash_grace = self
+                    .queue_grace
+                    .has_active_grace(res.identity_id.as_str(), now);
+                if !is_existing
+                    && !has_crash_grace
+                    && self.total_player_count() >= usize::from(self.config.max_players)
                 {
                     let reject = encode_handshake_reject(client_random, "server full");
                     self.send_wire_bytes(src, &reject);
@@ -5555,7 +6470,11 @@ impl Server {
             return;
         }
 
-        if self.total_player_count() >= usize::from(self.config.max_players) {
+        // Peek only: `finalize_client_join` consumes the hold and re-checks capacity (grace-01).
+        let has_crash_grace = self
+            .queue_grace
+            .has_active_grace(pending.identity_id.as_str(), now);
+        if self.total_player_count() >= usize::from(self.config.max_players) && !has_crash_grace {
             let mut ch = ReliableChannel::new();
             let disc = ch.queue_reliable(
                 ReliableMsg::Disconnect {
@@ -5619,14 +6538,19 @@ impl Server {
             }
         }
         for (convar_key, convar_val) in flush.replicated_convars {
-            if let Some(delta) = self.state_bags.apply_authoritative_if_changed(
-                BagTarget::Global,
+            for bag_key in [
+                format!("{}{convar_key}", americasm_scripting::CONVAR_STATE_BAG_PREFIX),
                 format!("convar:{convar_key}"),
-                BagValue::Str(convar_val),
-                true,
-            ) {
-                self.pending_state_bag_deltas
-                    .insert((delta.target, delta.key.clone()), delta);
+            ] {
+                if let Some(delta) = self.state_bags.apply_authoritative_if_changed(
+                    BagTarget::Global,
+                    bag_key,
+                    BagValue::Str(convar_val.clone()),
+                    true,
+                ) {
+                    self.pending_state_bag_deltas
+                        .insert((delta.target, delta.key.clone()), delta);
+                }
             }
         }
         self.flush_pending_state_bags(now);
@@ -5809,6 +6733,21 @@ impl Server {
             self.send_encrypted_raw(src, &mut pending.cipher, &disc);
             return;
         }
+        let ip_str = src.ip().to_string();
+        if let Some(salted_ban) = self
+            .salted_bans
+            .match_tokens(&[pending.identity_id.as_str(), ip_str.as_str()])
+        {
+            let mut ch = ReliableChannel::new();
+            let disc = ch.queue_reliable(
+                ReliableMsg::Disconnect {
+                    reason: format!("banned: {}", salted_ban.reason),
+                },
+                now,
+            );
+            self.send_encrypted_raw(src, &mut pending.cipher, &disc);
+            return;
+        }
         if self.config.whitelist_only && !self.is_whitelisted(pending.identity_id.as_str()) {
             let mut ch = ReliableChannel::new();
             let disc = ch.queue_reliable(
@@ -5833,7 +6772,10 @@ impl Server {
             self.remove_client(old_id, "reconnected", now);
         }
 
-        if self.total_player_count() >= usize::from(self.config.max_players) {
+        let has_crash_grace = self
+            .queue_grace
+            .consume_grace(pending.identity_id.as_str(), now);
+        if self.total_player_count() >= usize::from(self.config.max_players) && !has_crash_grace {
             let mut ch = ReliableChannel::new();
             let disc = ch.queue_reliable(
                 ReliableMsg::Disconnect {
@@ -5843,6 +6785,12 @@ impl Server {
             );
             self.send_encrypted_raw(src, &mut pending.cipher, &disc);
             return;
+        }
+        if has_crash_grace {
+            tracing::info!(
+                identity = %pending.identity_id,
+                "honored 3-minute crash-grace slot hold on reconnect"
+            );
         }
 
         let Some(player_id) = self.alloc_player_id() else {
@@ -5957,15 +6905,13 @@ impl Server {
             now,
         );
 
-        let mut extra_packets = Vec::with_capacity(overflow_peers.len() + 8);
+        let mut extra_msgs: Vec<ReliableMsg> = Vec::with_capacity(overflow_peers.len() + 16);
         for peer in overflow_peers {
-            extra_packets
-                .push(reliable.queue_reliable(ReliableMsg::PlayerJoin { player: peer }, now));
+            extra_msgs.push(ReliableMsg::PlayerJoin { player: peer });
         }
         // Authenticate all running client resource file BLAKE3 hashes INSIDE LMP2 AEAD right after Welcome!
         for manifest_pkt in self.build_resource_manifest_packets(None) {
-            extra_packets
-                .push(reliable.queue_reliable(ReliableMsg::ResourceManifest(manifest_pkt), now));
+            extra_msgs.push(ReliableMsg::ResourceManifest(manifest_pkt));
         }
         // Full-sync all replicated State Bags in MTU-safe `StateBagBatch` chunks so large servers
         // never overflow the client's ReplayWindow or MAX_IN_FLIGHT on join (`P1-03`).
@@ -6000,7 +6946,7 @@ impl Server {
                     } else {
                         ReliableMsg::StateBagBatch(to_send)
                     };
-                    extra_packets.push(reliable.queue_reliable(msg, now));
+                    extra_msgs.push(msg);
                 }
                 batch_bytes += item_bytes;
                 batch.push(delta);
@@ -6011,27 +6957,34 @@ impl Server {
                 } else {
                     ReliableMsg::StateBagBatch(batch)
                 };
-                extra_packets.push(reliable.queue_reliable(msg, now));
+                extra_msgs.push(msg);
             }
         }
-        extra_packets.push(reliable.queue_reliable(
-            ReliableMsg::WorldEnvState(self.world_state.env().clone()),
-            now,
-        ));
+        extra_msgs.push(ReliableMsg::WorldEnvState(self.world_state.env().clone()));
         for door in self.world_state.doors() {
-            extra_packets.push(reliable.queue_reliable(ReliableMsg::DoorState(door.clone()), now));
+            extra_msgs.push(ReliableMsg::DoorState(door.clone()));
         }
 
         if let Some(app) = &persisted_char {
-            extra_packets.push(reliable.queue_reliable(
-                ReliableMsg::CharacterResult(CharacterResult {
-                    accepted: true,
-                    locked: true,
-                    appearance: Some(app.clone()),
-                    reason: "loaded persisted character".to_owned(),
-                }),
-                now,
-            ));
+            extra_msgs.push(ReliableMsg::CharacterResult(CharacterResult {
+                accepted: true,
+                locked: true,
+                appearance: Some(app.clone()),
+                reason: "loaded persisted character".to_owned(),
+            }));
+        }
+
+        // Send only the first `JOIN_INITIAL_BURST_PACKETS` (48) synchronously on join so
+        // 64-player servers with hundreds of state bags never overflow `ReplayWindow` (256)
+        // or OS UDP receive buffers; drain the tail smoothly over subsequent ticks.
+        let mut extra_packets = Vec::with_capacity(extra_msgs.len().min(JOIN_INITIAL_BURST_PACKETS));
+        let mut pending_join_msgs = VecDeque::new();
+        for (i, msg) in extra_msgs.into_iter().enumerate() {
+            if i < JOIN_INITIAL_BURST_PACKETS {
+                extra_packets.push(reliable.queue_reliable(msg, now));
+            } else {
+                pending_join_msgs.push_back(msg);
+            }
         }
 
         let initial_state = PlayerState {
@@ -6083,8 +7036,9 @@ impl Server {
                 nat_rebinds_in_window: 0,
                 last_nat_rebind: None,
                 pending_cross_ip_rebind: None,
-                last_vehicle_state_at: None,
+                last_vehicle_update_at: HashMap::new(),
                 vehicle_rx_seq: HashMap::new(),
+                pending_join_msgs,
                 last_self_death_report: None,
                 seen_peers: SeenIdBitset::default(),
                 seen_vehicles: SeenIdBitset::default(),
@@ -6095,6 +7049,8 @@ impl Server {
                     now,
                 ),
                 rpc_in_flight: 0,
+                negotiated_lmp3_caps: Lmp3Capabilities::NONE,
+                federated_identities: Vec::new(),
             },
         );
         self.addr_to_id.insert(src, player_id);
@@ -6371,6 +7327,12 @@ impl Server {
                         now + Duration::from_secs(3),
                     );
                     c.guard.reset_accepted_pos(snap_pos, now);
+                    self.anticheat_v2.grant_teleport_grace(
+                        client_id,
+                        snap_pos,
+                        now,
+                        DEFAULT_TELEPORT_GRACE,
+                    );
                     let _ = self.queue_client_reliable(
                         client_id,
                         ReliableLane::Events,
@@ -6399,6 +7361,78 @@ impl Server {
                     .get(&client_id)
                     .is_some_and(|c| self.economy.owns_weapon(c.identity_id.as_str(), hash))
             });
+        }
+
+        // Record anonymized movement frame into .ampcap ring buffer (always when pcap active or AC v2 enabled).
+        {
+            let ts_us = now
+                .saturating_duration_since(self.started_at)
+                .as_micros()
+                .min(u128::from(u64::MAX)) as u64;
+            let mut frame = Vec::with_capacity(18);
+            frame.extend_from_slice(&state.pos[0].to_le_bytes());
+            frame.extend_from_slice(&state.pos[1].to_le_bytes());
+            frame.extend_from_slice(&state.pos[2].to_le_bytes());
+            let qv = pack_vel_16(state.vel).unwrap_or([0, 0, 0]);
+            frame.extend_from_slice(&qv[0].to_le_bytes());
+            frame.extend_from_slice(&qv[1].to_le_bytes());
+            frame.extend_from_slice(&qv[2].to_le_bytes());
+            self.pcap_recorder
+                .push_frame(ts_us, self.server_tick, client_id, 0, 1, frame);
+        }
+
+        // V3 Anti-Cheat v2 live movement envelope validation (default safe Warn/Log mode).
+        if self.config.anticheat.enabled {
+            let rtt_ms = self.clients.get(&client_id).map_or(0, |c| c.rtt_ms);
+            // Strictly server-authoritative mode & ragdoll state (NEVER trust client seat_idx or DEAD flag!).
+            // A seat change only switches the envelope after SEAT_ENVELOPE_GRACE (ac2-02).
+            let mode = self.anticheat_v2.movement_mode_for_seat(
+                client_id,
+                authoritative_seat.map(|(vid, _)| vid),
+                now,
+            );
+            let is_ragdoll = self.lag_comp.is_dead(client_id);
+            if let Err(finding) = self
+                .anticheat_v2
+                .validate_movement(client_id, state.pos, mode, rtt_ms, is_ragdoll, now)
+            {
+                let should_drop = self.record_anticheat_finding(finding, now);
+                if should_drop {
+                    return;
+                }
+            }
+
+            // Live godmode discrepancy check against server-authoritative damage & reported health/alive state.
+            let observed_hp = match self
+                .state_bags
+                .get(BagTarget::Player(client_id), "player:health")
+            {
+                Some(BagValue::Int(h)) => (*h).clamp(0, i64::from(u16::MAX)) as u16,
+                Some(BagValue::Float(h)) if h.is_finite() => {
+                    h.round().clamp(0.0, f64::from(u16::MAX)) as u16
+                }
+                _ => {
+                    if self.lag_comp.is_dead(client_id) && (state.flags & player_flags::DEAD) == 0 {
+                        200
+                    } else if (state.flags & player_flags::DEAD) != 0 {
+                        0
+                    } else {
+                        self.lag_comp
+                            .health(client_id)
+                            .round()
+                            .clamp(0.0, f32::from(u16::MAX)) as u16
+                    }
+                }
+            };
+            if let Err(finding) = self
+                .anticheat_v2
+                .report_observed_health(client_id, observed_hp)
+            {
+                let should_drop = self.record_anticheat_finding(finding, now);
+                if should_drop {
+                    return;
+                }
+            }
         }
 
         // Authoritative vehicle NetEntityId allocation, exclusive seat locking (bucket + 15 m
@@ -6458,7 +7492,15 @@ impl Server {
             } else if state.veh_model != 0 {
                 let net_id = self.ensure_owner_vehicle(client_id, state.veh_model);
                 state.veh_net_id = net_id;
-                let _ = self.entity_authority.try_reserve_seat(client_id, net_id, 0);
+                // Checked: a seat (and with it the vehicle envelope) only for a vehicle the server
+                // tracks, in this bucket, near the player. The legacy fallback id gets no seat.
+                let _ = self.entity_authority.try_reserve_seat_checked(
+                    client_id,
+                    client_bucket,
+                    seat_check_pos,
+                    net_id,
+                    0,
+                );
             }
         } else if state.seat_idx > 0 && state.veh_net_id.is_valid() {
             let claim = if self.vehicle_seat_locked_out(client_id, state.veh_net_id) {
@@ -6486,7 +7528,45 @@ impl Server {
                 state.veh_model = 0;
             }
         } else if state.seat_idx < 0 || (state.veh_model == 0 && !state.veh_net_id.is_valid()) {
-            let _ = self.entity_authority.release_player_seat(client_id);
+            let prev_seat_veh = if self.config.onesync_population_mode
+                == OneSyncPopulationMode::Infinity
+            {
+                self.entity_authority
+                    .player_seat(client_id)
+                    .map(|(net_id, _)| net_id)
+            } else {
+                None
+            };
+            if let Some(prev_veh_id) = prev_seat_veh {
+                let candidates: Vec<(PlayerId, [f32; 3], u32)> = self
+                    .clients
+                    .values()
+                    .filter(|c| c.has_state)
+                    .map(|c| (c.player_id, c.latest_state.pos, c.routing_bucket))
+                    .collect();
+                if let Some(transfer) = self.entity_authority.handoff_on_vehicle_exit(
+                    client_id,
+                    prev_veh_id,
+                    &candidates,
+                ) {
+                    self.onesync_epoch_migrations_total =
+                        self.onesync_epoch_migrations_total.saturating_add(1);
+                    let bucket = self.entity_authority.bucket_of(transfer.net_id);
+                    self.broadcast_reliable_in_bucket(
+                        bucket,
+                        ReliableMsg::OwnershipTransfer(OwnershipTransfer {
+                            net_id: transfer.net_id,
+                            old_owner: transfer.old_owner,
+                            new_owner: transfer.new_owner,
+                            reason: transfer.reason,
+                        }),
+                        None,
+                        now,
+                    );
+                }
+            } else {
+                let _ = self.entity_authority.release_player_seat(client_id);
+            }
             self.park_owner_vehicle(client_id);
             state.veh_net_id = NetEntityId::NONE;
         }
@@ -6668,12 +7748,17 @@ impl Server {
                 }
             }
         }
-        let (sender_bucket, sender_pos, dt_s) = match self.clients.get_mut(&client_id) {
+        let req_net_id = state.net_id;
+        let rejected_pos = state.pos;
+        let (sender_bucket, sender_pos, dt_s) = match self.clients.get(&client_id) {
             Some(c) => {
-                let dt = c.last_vehicle_state_at.map_or(1.0, |prev| {
-                    now.saturating_duration_since(prev).as_secs_f32()
-                });
-                c.last_vehicle_state_at = Some(now);
+                let dt = if req_net_id.is_valid() {
+                    c.last_vehicle_update_at.get(&req_net_id).map_or(1.0, |prev| {
+                        now.saturating_duration_since(*prev).as_secs_f32()
+                    })
+                } else {
+                    1.0
+                };
                 (
                     c.routing_bucket,
                     c.has_state.then_some(c.latest_state.pos),
@@ -6708,17 +7793,29 @@ impl Server {
         match res {
             Ok((net_id, created)) => {
                 self.world_vehicles_dirty = true;
-                if pkt_seq != 0 {
+                {
                     let authority = &self.entity_authority;
                     if let Some(c) = self.clients.get_mut(&client_id) {
-                        c.vehicle_rx_seq.insert(net_id, pkt_seq);
-                        if c.vehicle_rx_seq.len() > 16 {
-                            c.vehicle_rx_seq
+                        c.last_vehicle_update_at.insert(net_id, now);
+                        if c.last_vehicle_update_at.len() > 16 {
+                            c.last_vehicle_update_at
                                 .retain(|id, _| authority.owner_of(*id) == Some(client_id));
+                        }
+                        if pkt_seq != 0 {
+                            c.vehicle_rx_seq.insert(net_id, pkt_seq);
+                            if c.vehicle_rx_seq.len() > 16 {
+                                c.vehicle_rx_seq
+                                    .retain(|id, _| authority.owner_of(*id) == Some(client_id));
+                            }
                         }
                     }
                 }
                 if created {
+                    if self.config.anticheat.enabled
+                        && let Err(finding) = self.anticheat_v2.check_entity_spawn(client_id, now)
+                    {
+                        let _ = self.record_anticheat_finding(finding, now);
+                    }
                     self.broadcast_reliable_in_bucket(
                         sender_bucket,
                         ReliableMsg::OwnershipTransfer(OwnershipTransfer {
@@ -6778,10 +7875,20 @@ impl Server {
                     .get(&client_id)
                     .map_or(0.0, |c| c.latest_state.heading);
                 if let Some(c) = self.clients.get_mut(&client_id) {
-                    c.guard
-                        .set_snap_back_target(prev_pos, now + Duration::from_secs(3));
+                    c.guard.set_snap_back_target_with_origin(
+                        prev_pos,
+                        Some(rejected_pos),
+                        now,
+                        now + Duration::from_secs(3),
+                    );
                     c.guard.reset_accepted_pos(prev_pos, now);
                 }
+                self.anticheat_v2.grant_teleport_grace(
+                    client_id,
+                    prev_pos,
+                    now,
+                    DEFAULT_TELEPORT_GRACE,
+                );
                 let _ = self.queue_client_reliable(
                     client_id,
                     ReliableLane::Events,
@@ -6803,6 +7910,14 @@ impl Server {
                         action,
                     );
                 }
+            }
+            Err(VehicleAuthError::StaleEpoch { provided, current }) => {
+                tracing::debug!(
+                    client = client_id.raw(),
+                    provided,
+                    current,
+                    "dropped stale-epoch vehicle update"
+                );
             }
         }
     }
@@ -6946,6 +8061,44 @@ impl Server {
                     tracing::warn!(security_event = "chat_rate_limit", %client_id, "rate limited chat message");
                     self.apply_client_strike_action(client_id, "chat flood", action);
                     return;
+                }
+                let trimmed = message.trim();
+                if let Some(rest) = trimmed.strip_prefix('/') {
+                    let mut parts = rest.split_whitespace();
+                    if let Some(cmd) = parts.next() {
+                        let args: Vec<String> = parts.map(str::to_owned).collect();
+                        match self.dispatch_player_command(client_id, cmd, &args, trimmed) {
+                            Ok(true) => {
+                                tracing::info!(%client_id, %sender_name, %cmd, "[ChatCommand]");
+                            }
+                            Ok(false) => {
+                                let _ = self.queue_client_reliable(
+                                    client_id,
+                                    ReliableLane::Events,
+                                    ReliableMsg::Chat {
+                                        sender_id: PlayerId::SERVER,
+                                        sender_name: "System".to_owned(),
+                                        message: format!("Unknown command: /{cmd}"),
+                                    },
+                                    now,
+                                );
+                            }
+                            Err(err) => {
+                                tracing::warn!(%client_id, %sender_name, %cmd, %err, "[ChatCommand] failed");
+                                let _ = self.queue_client_reliable(
+                                    client_id,
+                                    ReliableLane::Events,
+                                    ReliableMsg::Chat {
+                                        sender_id: PlayerId::SERVER,
+                                        sender_name: "System".to_owned(),
+                                        message: format!("[Command] {err}"),
+                                    },
+                                    now,
+                                );
+                            }
+                        }
+                        return;
+                    }
                 }
                 tracing::info!(%client_id, %sender_name, %message, "[Chat]");
                 self.broadcast_reliable(
@@ -7100,6 +8253,27 @@ impl Server {
                     return;
                 }
                 let now_ms = self.elapsed_ms_u32(now);
+                if self.config.anticheat.enabled {
+                    let prof = weapon_profile(ev.weapon_hash);
+                    let reported_dist = shooter_pos.map_or(0.0, |sp| {
+                        let dx = ev.claimed_hit_pos[0] - sp[0];
+                        let dy = ev.claimed_hit_pos[1] - sp[1];
+                        let dz = ev.claimed_hit_pos[2] - sp[2];
+                        (dx * dx + dy * dy + dz * dz).sqrt()
+                    });
+                    if let Err(finding) = self.anticheat_v2.validate_weapon_shot(
+                        client_id,
+                        prof.min_fire_interval_ms,
+                        prof.max_range_m,
+                        reported_dist,
+                        now,
+                    ) {
+                        let should_drop = self.record_anticheat_finding(finding, now);
+                        if should_drop {
+                            return;
+                        }
+                    }
+                }
                 if self.config.enable_anticheat
                     && !self
                         .lag_comp
@@ -7194,6 +8368,12 @@ impl Server {
                     Err(reject_ack) => reject_ack,
                 };
                 if ack.accepted {
+                    if self.config.anticheat.enabled && ack.damage > 0.0 {
+                        self.anticheat_v2.record_expected_damage(
+                            ack.victim_id,
+                            ack.damage.round().clamp(0.0, f32::from(u16::MAX)) as u16,
+                        );
+                    }
                     self.broadcast_reliable_in_bucket(
                         shooter_bucket,
                         ReliableMsg::DamageAck(ack.clone()),
@@ -7661,8 +8841,42 @@ impl Server {
         payload: Vec<u8>,
         now: Instant,
     ) {
+        // Encrypted post-handshake LMP3 capability negotiation (100% V2 <-> V3 cross-compatible).
+        if target == EventTarget::Server && name == EVENT_LMP3_HELLO {
+            let client_caps = parse_lmp3_caps_payload(&payload).unwrap_or(Lmp3Capabilities::NONE);
+            let negotiation = negotiate_capabilities(client_caps, Lmp3Capabilities::ALL_KNOWN);
+            if let Some(client) = self.clients.get_mut(&sender_id) {
+                client.negotiated_lmp3_caps = negotiation.active_caps;
+            }
+            let ack_payload = encode_lmp3_caps_payload(negotiation.active_caps);
+            let _ = self.queue_client_reliable(
+                sender_id,
+                ReliableLane::Events,
+                ReliableMsg::NetEvent {
+                    sender_id: PlayerId::NONE,
+                    target: EventTarget::Player(sender_id),
+                    name: EVENT_LMP3_ACK.to_owned(),
+                    payload: ack_payload,
+                },
+                now,
+            );
+            tracing::debug!(
+                %sender_id,
+                version = negotiation.negotiated_version,
+                caps = %negotiation.active_caps,
+                legacy_fallback = negotiation.legacy_lmp2_fallback,
+                "negotiated post-handshake LMP3 capabilities"
+            );
+            return;
+        }
+
         // Handle reserved internal `__am:*` system events exclusively in Rust before Lua dispatch!
         let name_lc = name.to_ascii_lowercase();
+        // LMP3 `ack`/`scope`/`telemetry` only travel server -> client; drop client copies before
+        // relay or Lua (no strike: older clients must keep working).
+        if name_lc.starts_with(LMP3_EVENT_PREFIX) {
+            return;
+        }
         if name_lc.starts_with(RESERVED_SYSTEM_EVENT_PREFIX) {
             if target == EventTarget::Server && name == EVENT_RPC_REQUEST {
                 self.handle_rpc_request(sender_id, &payload, now);
@@ -8276,6 +9490,10 @@ impl Server {
         };
         let respawn = self.world_state.build_respawn(player_id, ped_model);
         self.lag_comp.reset_player_health(player_id, respawn.health);
+        self.anticheat_v2.record_authorized_heal(
+            player_id,
+            respawn.health.round().clamp(0.0, f32::from(u16::MAX)) as u16,
+        );
         if let Some(client) = self.clients.get_mut(&player_id) {
             client
                 .guard
@@ -8312,26 +9530,54 @@ impl Server {
             self.lag_comp.record_sample(pid, now_ms, pos);
         }
 
-        if !self.entity_authority.is_empty() {
-            self.entity_authority
-                .check_distance_migrations_in_bucket_into(
-                    &self.scratch_player_positions,
-                    &mut self.scratch_migrations,
-                );
-            if !self.scratch_migrations.is_empty() {
-                let mut migrations = std::mem::take(&mut self.scratch_migrations);
-                for transfer in migrations.drain(..) {
+        if !self.entity_authority.is_empty()
+            || self.entity_authority.server_ped_count() > 0
+            || self.entity_authority.world_prop_count() > 0
+        {
+            if self.config.onesync_population_mode == OneSyncPopulationMode::Infinity {
+                let epoch_transfers = self
+                    .entity_authority
+                    .check_infinity_migrations_with_epoch(&self.scratch_player_positions);
+                for transfer in epoch_transfers {
+                    self.onesync_epoch_migrations_total =
+                        self.onesync_epoch_migrations_total.saturating_add(1);
                     let bucket = self.entity_authority.bucket_of(transfer.net_id);
                     self.broadcast_reliable_in_bucket(
                         bucket,
-                        ReliableMsg::OwnershipTransfer(transfer),
+                        ReliableMsg::OwnershipTransfer(OwnershipTransfer {
+                            net_id: transfer.net_id,
+                            old_owner: transfer.old_owner,
+                            new_owner: transfer.new_owner,
+                            reason: transfer.reason,
+                        }),
                         None,
                         now,
                     );
                 }
-                self.scratch_migrations = migrations;
+            } else if !self.entity_authority.is_empty() {
+                self.entity_authority
+                    .check_distance_migrations_in_bucket_into(
+                        &self.scratch_player_positions,
+                        &mut self.scratch_migrations,
+                    );
+                if !self.scratch_migrations.is_empty() {
+                    let mut migrations = std::mem::take(&mut self.scratch_migrations);
+                    for transfer in migrations.drain(..) {
+                        let bucket = self.entity_authority.bucket_of(transfer.net_id);
+                        self.broadcast_reliable_in_bucket(
+                            bucket,
+                            ReliableMsg::OwnershipTransfer(transfer),
+                            None,
+                            now,
+                        );
+                    }
+                    self.scratch_migrations = migrations;
+                }
             }
         }
+
+        // V3 OneSync Infinity spatial hash grid + 4-tier LOD + ScopeDelta dispatch.
+        self.step_onesync_spatial_scope(now);
 
         if self
             .world_state
@@ -8355,6 +9601,591 @@ impl Server {
         }
     }
 
+    /// Rebuilds the V3 OneSync Infinity 80 m spatial hash grid, computes per-observer
+    /// capped 4-tier LOD scopes, dispatches `entityEnteredScope`/`entityLeftScope` Lua
+    /// server hooks, and sends optional LMP3 scope/telemetry events to negotiated V3 peers
+    /// without altering legacy V2 snapshots.
+    fn step_onesync_spatial_scope(&mut self, now: Instant) {
+        const PLAYER_SCOPE_TAG: u32 = 0x8000_0000;
+
+        self.scratch_scoped_entities.clear();
+        for c in self.clients.values() {
+            if !c.has_state {
+                continue;
+            }
+            self.scratch_scoped_entities.push(ScopedEntity {
+                entity_id: u32::from(c.player_id.raw()) | PLAYER_SCOPE_TAG,
+                kind: ScopedEntityKind::Player,
+                pos: c.latest_state.pos,
+                routing_bucket: c.routing_bucket,
+                voice_active: false,
+                combat_relevant: false,
+                owner_player: Some(c.player_id),
+            });
+        }
+        for bot in self.bots.values() {
+            if !bot.is_ready_for_snapshot() {
+                continue;
+            }
+            self.scratch_scoped_entities.push(ScopedEntity {
+                entity_id: u32::from(bot.player_id.raw()) | PLAYER_SCOPE_TAG,
+                kind: ScopedEntityKind::Ped,
+                pos: bot.latest_state.pos,
+                routing_bucket: bot.routing_bucket,
+                voice_active: false,
+                combat_relevant: false,
+                owner_player: None,
+            });
+        }
+        for veh in self.entity_authority.vehicles_slice() {
+            self.scratch_scoped_entities.push(ScopedEntity {
+                entity_id: veh.net_id.raw() & !PLAYER_SCOPE_TAG,
+                kind: ScopedEntityKind::Vehicle,
+                pos: veh.pos,
+                routing_bucket: self.entity_authority.bucket_of(veh.net_id),
+                voice_active: false,
+                combat_relevant: false,
+                owner_player: None,
+            });
+        }
+        for ped in self.entity_authority.server_peds() {
+            self.scratch_scoped_entities.push(ScopedEntity {
+                entity_id: ped.net_id.raw() & !PLAYER_SCOPE_TAG,
+                kind: ScopedEntityKind::Ped,
+                pos: ped.pos,
+                routing_bucket: ped.routing_bucket,
+                voice_active: false,
+                combat_relevant: false,
+                owner_player: None,
+            });
+        }
+        for prop in self.entity_authority.world_props() {
+            self.scratch_scoped_entities.push(ScopedEntity {
+                entity_id: prop.net_id.raw() & !PLAYER_SCOPE_TAG,
+                kind: ScopedEntityKind::Prop,
+                pos: prop.pos,
+                routing_bucket: prop.routing_bucket,
+                voice_active: false,
+                combat_relevant: false,
+                owner_player: None,
+            });
+        }
+
+        self.spatial_grid.rebuild(&self.scratch_scoped_entities);
+
+        let caps = ScopeCaps::default();
+        let observers: Vec<(PlayerId, [f32; 3], [f32; 3], u32, Lmp3Capabilities)> = self
+            .clients
+            .values()
+            .filter(|c| c.has_state)
+            .map(|c| {
+                (
+                    c.player_id,
+                    c.latest_state.pos,
+                    c.latest_state.vel,
+                    c.routing_bucket,
+                    c.negotiated_lmp3_caps,
+                )
+            })
+            .collect();
+
+        let mut near_total = 0usize;
+        let mut mid_total = 0usize;
+        let mut far_total = 0usize;
+        // Each hook dispatch locks the bridge and every VM; only dispatch scope hooks a resource
+        // actually handles (scope-01).
+        let has_enter_hook = self
+            .resource_mgr
+            .has_server_hook_handler(EVENT_ENTITY_ENTERED_SCOPE);
+        let has_leave_hook = self
+            .resource_mgr
+            .has_server_hook_handler(EVENT_ENTITY_LEFT_SCOPE);
+        let mut lua_dispatched = false;
+
+        for (observer, obs_pos, obs_vel, obs_bucket, lmp3_caps) in observers {
+            let delta = self.spatial_grid.compute_observer_scope(
+                observer,
+                obs_pos,
+                obs_bucket,
+                caps,
+                &mut self.scratch_scope_entries,
+            );
+            for entry in &self.scratch_scope_entries {
+                match entry.tier {
+                    LodTier::Near => near_total += 1,
+                    LodTier::Mid => mid_total += 1,
+                    LodTier::Far => far_total += 1,
+                    LodTier::Culled => {}
+                }
+            }
+
+            if !delta.is_empty() {
+                self.onesync_scope_enters_total = self
+                    .onesync_scope_enters_total
+                    .saturating_add(delta.entered.len() as u64);
+                self.onesync_scope_leaves_total = self
+                    .onesync_scope_leaves_total
+                    .saturating_add(delta.left.len() as u64);
+
+                if has_enter_hook {
+                    for &ent_id in &delta.entered {
+                        let raw_id = ent_id & !PLAYER_SCOPE_TAG;
+                        let _ = self.resource_mgr.dispatch_server_hook(
+                            EVENT_ENTITY_ENTERED_SCOPE,
+                            None,
+                            vec![
+                                ScriptValue::Int(i64::from(observer.raw())),
+                                ScriptValue::Int(i64::from(raw_id)),
+                            ],
+                        );
+                        lua_dispatched = true;
+                    }
+                }
+                if has_leave_hook {
+                    for &ent_id in &delta.left {
+                        let raw_id = ent_id & !PLAYER_SCOPE_TAG;
+                        let _ = self.resource_mgr.dispatch_server_hook(
+                            EVENT_ENTITY_LEFT_SCOPE,
+                            None,
+                            vec![
+                                ScriptValue::Int(i64::from(observer.raw())),
+                                ScriptValue::Int(i64::from(raw_id)),
+                            ],
+                        );
+                        lua_dispatched = true;
+                    }
+                }
+
+                // V3 peers advertising `SCOPE_EVENTS` receive compact scope transition notifications.
+                if lmp3_caps.contains(Lmp3Capabilities::SCOPE_EVENTS) {
+                    for payload in scope_event_payloads(self.server_tick, &delta.entered, &delta.left) {
+                        let _ = self.queue_client_reliable(
+                            observer,
+                            ReliableLane::Events,
+                            ReliableMsg::NetEvent {
+                                sender_id: PlayerId::NONE,
+                                target: EventTarget::Player(observer),
+                                name: EVENT_LMP3_SCOPE.to_owned(),
+                                payload,
+                            },
+                            now,
+                        );
+                    }
+                }
+            }
+
+            // V3 peers advertising `DELTA_BITPACK` additionally receive compact quantized LMP3 telemetry.
+            if lmp3_caps.contains(Lmp3Capabilities::DELTA_BITPACK)
+                && self.server_tick.is_multiple_of(10)
+            {
+                let [qvx, qvy, qvz] = pack_vel_16(obs_vel).unwrap_or([0, 0, 0]);
+                let payload = format!(
+                    r#"{{"tick":{},"caps":"0x{:x}","scoped":{},"qvel":[{},{},{}]}}"#,
+                    self.server_tick,
+                    lmp3_caps.bits(),
+                    self.scratch_scope_entries.len(),
+                    qvx,
+                    qvy,
+                    qvz,
+                )
+                .into_bytes();
+                let _ = self.queue_client_reliable(
+                    observer,
+                    ReliableLane::Events,
+                    ReliableMsg::NetEvent {
+                        sender_id: PlayerId::NONE,
+                        target: EventTarget::Player(observer),
+                        name: EVENT_LMP3_TELEMETRY.to_owned(),
+                        payload,
+                    },
+                    now,
+                );
+            }
+        }
+
+        self.onesync_last_near_count = near_total;
+        self.onesync_last_mid_count = mid_total;
+        self.onesync_last_far_count = far_total;
+
+        if lua_dispatched {
+            self.flush_script_outputs(now);
+        }
+    }
+
+    /// Returns the negotiated LMP3 capability bitmask for `player_id` (`NONE` for legacy V2 peers).
+    pub fn client_lmp3_caps(&self, player_id: PlayerId) -> Option<Lmp3Capabilities> {
+        self.clients.get(&player_id).map(|c| c.negotiated_lmp3_caps)
+    }
+
+    /// Applies a vehicle update guarded by monotonic `owner_epoch`, rejecting stale epochs cleanly.
+    /// Not on the live packet path: the LMP2 wire carries no epoch, so live updates are guarded by
+    /// owner-id equality only and `stale_epoch_rejects_total` stays 0 in production (epoch-01).
+    pub fn apply_vehicle_update_with_epoch(
+        &mut self,
+        sender: PlayerId,
+        epoch: u32,
+        state: VehicleState,
+        dt_s: f32,
+    ) -> Result<(NetEntityId, u32), VehicleAuthError> {
+        let (bucket, pos) = match self.clients.get(&sender) {
+            Some(c) => (c.routing_bucket, c.has_state.then_some(c.latest_state.pos)),
+            None => return Err(VehicleAuthError::NotOwner(PlayerId::NONE)),
+        };
+        let res = self.entity_authority.apply_vehicle_update_with_epoch(
+            sender,
+            bucket,
+            pos,
+            epoch,
+            state,
+            dt_s,
+            &mut self.next_vehicle_id,
+        );
+        if matches!(res, Err(VehicleAuthError::StaleEpoch { .. })) {
+            self.onesync_stale_epoch_rejects_total =
+                self.onesync_stale_epoch_rejects_total.saturating_add(1);
+        }
+        res
+    }
+
+    /// Applies a `ServerPed` transform update guarded by monotonic `owner_epoch`.
+    /// Not on the live packet path (no epoch on the wire); see `apply_vehicle_update_with_epoch`.
+    pub fn apply_ped_state_with_epoch(
+        &mut self,
+        net_id: NetEntityId,
+        sender: PlayerId,
+        epoch: u32,
+        pos: [f32; 3],
+        heading: f32,
+    ) -> Result<u32, VehicleAuthError> {
+        let res = self
+            .entity_authority
+            .apply_ped_state_with_epoch(net_id, sender, epoch, pos, heading);
+        if matches!(res, Err(VehicleAuthError::StaleEpoch { .. })) {
+            self.onesync_stale_epoch_rejects_total =
+                self.onesync_stale_epoch_rejects_total.saturating_add(1);
+        }
+        res
+    }
+
+    /// Formats live OneSync Infinity spatial grid & epoch-migration stats as JSON for `GET /v1/onesync`.
+    pub fn onesync_stats_json(&self) -> String {
+        let lmp3_clients = self
+            .clients
+            .values()
+            .filter(|c| !c.negotiated_lmp3_caps.is_empty())
+            .count();
+        format!(
+            r#"{{"mode":"{}","entities":{},"cells":{},"population_zones":{},"near_scoped":{},"mid_scoped":{},"far_scoped":{},"scope_enters_total":{},"scope_leaves_total":{},"epoch_migrations_total":{},"stale_epoch_rejects_total":{},"max_peds_cap":{},"max_vehicles_cap":{},"lmp3_clients":{},"v2_clients":{}}}"#,
+            self.config.onesync_population_mode,
+            self.spatial_grid.entity_count(),
+            self.spatial_grid.cell_count(),
+            self.zone_pop_owner.zone_count(),
+            self.onesync_last_near_count,
+            self.onesync_last_mid_count,
+            self.onesync_last_far_count,
+            self.onesync_scope_enters_total,
+            self.onesync_scope_leaves_total,
+            self.onesync_epoch_migrations_total,
+            self.onesync_stale_epoch_rejects_total,
+            crate::interest::DEFAULT_MAX_SCOPED_PEDS,
+            crate::interest::DEFAULT_MAX_SCOPED_VEHICLES,
+            lmp3_clients,
+            self.clients.len().saturating_sub(lmp3_clients),
+        )
+    }
+
+    /// Grants a server-authorized teleport grace window in Anti-Cheat v2 so legitimate spawns
+    /// and teleports produce 0 false positives.
+    pub fn grant_anticheat_teleport_grace(
+        &mut self,
+        player_id: PlayerId,
+        target_pos: [f32; 3],
+        now: Instant,
+    ) {
+        self.anticheat_v2
+            .grant_teleport_grace(player_id, target_pos, now, DEFAULT_TELEPORT_GRACE);
+    }
+
+    /// Mutable access to the keyed BLAKE3 `SaltedBanMatcher` for tests/admin tooling.
+    pub fn salted_bans_mut(&mut self) -> &mut SaltedBanMatcher {
+        &mut self.salted_bans
+    }
+
+    /// Read-only access to the 3-minute crash-grace slot table.
+    pub fn queue_grace(&self) -> &QueueGraceTable {
+        &self.queue_grace
+    }
+
+    /// Read-only access to recent Anti-Cheat v2 findings.
+    pub fn anticheat_findings(&self) -> &VecDeque<AntiCheatViolationRecord> {
+        &self.anticheat_findings
+    }
+
+    /// Records an Anti-Cheat v2 finding, captures anonymized `.ampcap` clip metadata, and
+    /// enforces the configured [`AntiCheatAction`]. Returns `true` if the offending packet
+    /// should be dropped/rejected.
+    fn record_anticheat_finding(&mut self, finding: AntiCheatFinding, now: Instant) -> bool {
+        self.anticheat_violations_total = self.anticheat_violations_total.saturating_add(1);
+        // Throttle the side effects (log, audit append, clip thread + file, findings ring) to one
+        // per (player, rule) per window. Enforcement below always runs.
+        const EMIT_WINDOW: Duration = Duration::from_secs(5);
+        let key = (finding.player_id, finding.rule);
+        let throttled = self
+            .anticheat_last_emit
+            .get(&key)
+            .is_some_and(|&t| now.saturating_duration_since(t) < EMIT_WINDOW);
+        if !throttled {
+            self.anticheat_last_emit.insert(key, now);
+            self.emit_anticheat_finding(&finding);
+        }
+        self.enforce_anticheat_finding(finding, now)
+    }
+
+    fn emit_anticheat_finding(&mut self, finding: &AntiCheatFinding) {
+        /// Max auto clips kept in `pcap_dir`; further clips are skipped until old ones age out.
+        const MAX_AC_CLIPS: usize = 500;
+        /// Auto clips older than this are deleted before a new clip is written.
+        const AC_CLIP_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+        let unix_secs = BanList::now_unix_secs();
+
+        // Auto-capture anonymized .ampcap clip metadata (never fails or blocks tick).
+        let clip_name = format!(
+            "ac-clip-slot{}-{:?}-{}.ampcap",
+            finding.player_id.raw(),
+            finding.rule,
+            unix_secs
+        );
+        self.pcap_recorder.clips_captured = self.pcap_recorder.clips_captured.saturating_add(1);
+        let clip_path = if self.pcap_recorder.active || !self.pcap_recorder.ring.is_empty() {
+            let bytes = self
+                .pcap_recorder
+                .encode_ampcap(Some(finding.player_id.raw()));
+            let pcap_dir = self.config.pcap_dir.clone();
+            let full_path = pcap_dir.join(&clip_name);
+            let out_path = full_path.to_string_lossy().into_owned();
+            // Dispatch .ampcap clip write asynchronously off the UDP tick thread.
+            let _ = std::thread::Builder::new()
+                .name("am-pcap-clip".to_owned())
+                .spawn(move || {
+                    if std::fs::create_dir_all(&pcap_dir).is_err() {
+                        return;
+                    }
+                    let kept = prune_ac_clips(&pcap_dir, AC_CLIP_MAX_AGE);
+                    if kept < MAX_AC_CLIPS {
+                        let _ = std::fs::write(&full_path, &bytes);
+                    }
+                });
+            Some(out_path)
+        } else {
+            Some(clip_name)
+        };
+
+        let rule_str = format!("{:?}", finding.rule);
+        let action_str = format!("{:?}", finding.action);
+        tracing::warn!(
+            security_event = "anticheat_v2_finding",
+            player_id = %finding.player_id,
+            rule = %rule_str,
+            action = %action_str,
+            detail = %finding.detail,
+            clip = ?clip_path,
+            "Anti-Cheat v2 violation recorded"
+        );
+        self.audit_log.record(
+            "anticheat_v2",
+            &action_str,
+            finding.player_id.to_string(),
+            format!("{rule_str}: {}", finding.detail),
+        );
+
+        while self.anticheat_findings.len() >= 128 {
+            self.anticheat_findings.pop_front();
+        }
+        self.anticheat_findings.push_back(AntiCheatViolationRecord {
+            unix_secs,
+            player_id: finding.player_id,
+            rule: rule_str,
+            action: action_str,
+            detail: finding.detail.clone(),
+            clip_path,
+        });
+    }
+
+    fn enforce_anticheat_finding(&mut self, finding: AntiCheatFinding, now: Instant) -> bool {
+        match finding.action {
+            AntiCheatAction::Log | AntiCheatAction::Warn => false,
+            AntiCheatAction::Snapback => {
+                if let Some(snap_pos) = finding.snapback_pos {
+                    let heading = self
+                        .clients
+                        .get(&finding.player_id)
+                        .map_or(0.0, |c| c.latest_state.heading);
+                    self.anticheat_v2.record_snapback(
+                        finding.player_id,
+                        snap_pos,
+                        now,
+                        DEFAULT_TELEPORT_GRACE,
+                    );
+                    let _ = self.queue_client_reliable(
+                        finding.player_id,
+                        ReliableLane::Events,
+                        ReliableMsg::ForceTeleport(ForceTeleport {
+                            pos: snap_pos,
+                            heading,
+                            reason: "anticheat_v2 snapback".to_owned(),
+                        }),
+                        now,
+                    );
+                }
+                true
+            }
+            AntiCheatAction::Kick => {
+                self.remove_client(
+                    finding.player_id,
+                    &format!("anticheat_v2: {:?}", finding.rule),
+                    now,
+                );
+                true
+            }
+            AntiCheatAction::Ban => {
+                if let Some(c) = self.clients.get(&finding.player_id) {
+                    let id_str = c.identity_id.as_str().to_owned();
+                    let ip = canonicalize_ip(c.addr.ip());
+                    let ip_str = ip.to_string();
+                    let reason = format!("anticheat_v2: {:?}", finding.rule);
+                    self.salted_bans
+                        .add_ban_tokens(&id_str, &reason, &[id_str.as_str(), ip_str.as_str()]);
+                    self.bans.add_ban(BanEntry {
+                        identity_id: Some(id_str),
+                        ip: Some(ip),
+                        reason: reason.clone(),
+                        created_unix_secs: BanList::now_unix_secs(),
+                        expires_unix_secs: None,
+                    });
+                    self.persist_bans();
+                    self.remove_client(finding.player_id, &format!("banned: {reason}"), now);
+                }
+                true
+            }
+        }
+    }
+
+    /// Starts anonymized `.ampcap` packet recording (all players or a single `filter_player`).
+    pub fn start_pcap(&mut self, filter_player: Option<PlayerId>, now: Instant) -> String {
+        let start_us = now
+            .saturating_duration_since(self.started_at)
+            .as_micros()
+            .min(u128::from(u64::MAX)) as u64;
+        self.pcap_recorder.start(filter_player, start_us);
+        match filter_player {
+            Some(pid) => format!("Started .ampcap recording for player {pid}"),
+            None => "Started .ampcap recording for all players".to_owned(),
+        }
+    }
+
+    /// Stops `.ampcap` recording and writes the anonymized `AMPCAP01` capture file to `pcap_dir`.
+    pub fn stop_pcap(&mut self) -> Result<String, String> {
+        self.pcap_recorder.active = false;
+        let bytes = self.pcap_recorder.encode_ampcap(
+            self.pcap_recorder.filter_player.map(PlayerId::raw),
+        );
+        std::fs::create_dir_all(&self.config.pcap_dir)
+            .map_err(|e| format!("create pcap_dir '{}': {e}", self.config.pcap_dir.display()))?;
+        let ts = BanList::now_unix_secs();
+        let path = self.config.pcap_dir.join(format!("capture-{ts}.ampcap"));
+        std::fs::write(&path, &bytes)
+            .map_err(|e| format!("write '{}': {e}", path.display()))?;
+        let display = path.to_string_lossy().into_owned();
+        self.pcap_recorder.last_written_path = Some(display.clone());
+        Ok(display)
+    }
+
+    /// Performs an online SQLite hot backup via [`backup_sqlite_database`] into `config.backup_dir`.
+    pub fn trigger_backup(&mut self) -> Result<String, String> {
+        if let Some(db) = &self.db {
+            let _ = db.flush();
+        }
+        let Some(db_path) = self.config.db_path.as_deref() else {
+            return Err("no SQLite database path configured (db_path is None)".to_owned());
+        };
+        let out_path = backup_sqlite_database(db_path, &self.config.backup_dir)?;
+        let display = out_path.to_string_lossy().into_owned();
+        self.last_backup_path = Some(display.clone());
+        Ok(display)
+    }
+
+    /// Formats live Anti-Cheat v2 status, policy, recent violations, and pcap state as JSON
+    /// for `GET /v1/anticheat`.
+    pub fn anticheat_status_json(&self) -> String {
+        let mut recent_json = String::from("[");
+        for (i, rec) in self.anticheat_findings.iter().rev().take(32).enumerate() {
+            if i > 0 {
+                recent_json.push(',');
+            }
+            let clip_json = match &rec.clip_path {
+                Some(p) => format!(r#""{}""#, escape_json_str(p)),
+                None => "null".to_owned(),
+            };
+            recent_json.push_str(&format!(
+                r#"{{"unix_secs":{},"player_id":{},"rule":"{}","action":"{}","detail":"{}","clip_path":{}}}"#,
+                rec.unix_secs,
+                rec.player_id.raw(),
+                escape_json_str(&rec.rule),
+                escape_json_str(&rec.action),
+                escape_json_str(&rec.detail),
+                clip_json,
+            ));
+        }
+        recent_json.push(']');
+        let last_pcap = match &self.pcap_recorder.last_written_path {
+            Some(p) => format!(r#""{}""#, escape_json_str(p)),
+            None => "null".to_owned(),
+        };
+        let last_backup = match &self.last_backup_path {
+            Some(p) => format!(r#""{}""#, escape_json_str(p)),
+            None => "null".to_owned(),
+        };
+        let pol = self.anticheat_v2.policy();
+        format!(
+            r#"{{"enabled":{},"violations_total":{},"salted_ban_records":{},"pcap_active":{},"pcap_clips_captured":{},"last_pcap_path":{},"last_backup_path":{},"policy":{{"movement_speed":"{:?}","movement_acceleration":"{:?}","teleport":"{:?}","fire_rate":"{:?}","weapon_range":"{:?}","godmode":"{:?}","entity_spam":"{:?}"}},"recent":{}}}"#,
+            self.config.anticheat.enabled,
+            self.anticheat_violations_total,
+            self.salted_bans.len(),
+            self.pcap_recorder.active,
+            self.pcap_recorder.clips_captured,
+            last_pcap,
+            last_backup,
+            pol.movement_speed,
+            pol.movement_acceleration,
+            pol.teleport,
+            pol.fire_rate,
+            pol.weapon_range,
+            pol.godmode,
+            pol.entity_spam,
+            recent_json,
+        )
+    }
+
+    /// Drains up to [`JOIN_DRAIN_PER_TICK`] queued post-join reliable messages per client per tick
+    /// so 64-player servers with large state-bag tables never overflow `ReplayWindow` (256) on join.
+    fn drain_pending_join_msgs(&mut self, now: Instant) {
+        let mut to_send: Vec<(PlayerId, ReliableMsg)> = Vec::new();
+        for c in self.clients.values_mut() {
+            if c.pending_join_msgs.is_empty() {
+                continue;
+            }
+            for _ in 0..JOIN_DRAIN_PER_TICK {
+                let Some(msg) = c.pending_join_msgs.pop_front() else {
+                    break;
+                };
+                to_send.push((c.player_id, msg));
+            }
+        }
+        for (pid, msg) in to_send {
+            let _ = self.queue_client_reliable(pid, ReliableLane::Events, msg, now);
+        }
+    }
+
     fn broadcast_snapshots_and_vehicles(&mut self, now: Instant) {
         if self.clients.is_empty() {
             return;
@@ -8362,13 +10193,31 @@ impl Server {
         let server_time_ms = self.elapsed_ms_u32(now);
         let server_tick = self.server_tick;
 
-        // 1. Pre-encode every active vehicle ONCE per tick into compact quantized tables.
+        // 1. Pre-encode every active vehicle ONCE per tick into compact quantized tables,
+        //    tracking per-vehicle dirty state so stationary parked cars use idle heartbeat cadence.
         self.compact_vehicles.clear();
         if !self.entity_authority.is_empty() {
             for veh in self.entity_authority.vehicles_slice() {
                 let bucket = self.entity_authority.bucket_of(veh.net_id);
-                self.compact_vehicles.push_vehicle(veh, bucket);
+                let dirty = self
+                    .last_broadcast_vehicles
+                    .get(&veh.net_id)
+                    .is_none_or(|prev| vehicle_state_changed(prev, veh));
+                if dirty {
+                    self.last_broadcast_vehicles.insert(
+                        veh.net_id,
+                        (veh.pos, veh.rot_quat, veh.vel, veh.flags),
+                    );
+                }
+                self.compact_vehicles.push_vehicle(veh, dirty, bucket);
             }
+            if self.last_broadcast_vehicles.len() > self.entity_authority.len() {
+                let auth = &self.entity_authority;
+                self.last_broadcast_vehicles
+                    .retain(|id, _| auth.vehicle(*id).is_some());
+            }
+        } else if !self.last_broadcast_vehicles.is_empty() {
+            self.last_broadcast_vehicles.clear();
         }
 
         // 2. Pre-encode every active actor's compact quantized wire representations ONCE per tick
@@ -8454,6 +10303,7 @@ impl Server {
                                     client,
                                     compact_vehicles,
                                     server_tick,
+                                    max_egress_bps,
                                     socket,
                                     &mut scratch.tx_buf,
                                     &mut scratch.wire_tx_buf,
@@ -8502,6 +10352,7 @@ impl Server {
                         client,
                         compact_vehicles,
                         server_tick,
+                        max_egress_bps,
                         socket,
                         tx_buf,
                         wire_tx_buf,
@@ -8726,19 +10577,41 @@ impl Server {
             .retain(|(target, _), _| *target != BagTarget::Player(client_id));
         let raw_cid = u32::from(client_id.raw());
         self.forget_peer(raw_cid);
+        let _ = self.spatial_grid.remove_observer(client_id);
+        self.anticheat_v2.remove_player(client_id);
+        self.anticheat_last_emit.retain(|(p, _), _| *p != client_id);
+        if reason != "kicked"
+            && !reason.starts_with("banned")
+            && !reason.starts_with("temp-banned")
+            && reason != "reconnected"
+        {
+            self.queue_grace
+                .record_disconnect(client.identity_id.as_str(), now);
+        }
         let remaining_players: Vec<(PlayerId, [f32; 3], u32)> = self
             .clients
             .values()
             .map(|c| (c.player_id, c.latest_state.pos, c.routing_bucket))
             .collect();
+        let pruned_orphans = self.entity_authority.prune_orphaned_on_disconnect(client_id);
+        for net_id in pruned_orphans {
+            self.vehicles.remove(&net_id);
+        }
         let ownership_transfers = self
             .entity_authority
-            .migrate_on_disconnect_in_bucket(client_id, &remaining_players);
+            .migrate_all_on_disconnect_with_epoch(client_id, &remaining_players);
         for transfer in ownership_transfers {
+            self.onesync_epoch_migrations_total =
+                self.onesync_epoch_migrations_total.saturating_add(1);
             let bucket = self.entity_authority.bucket_of(transfer.net_id);
             self.broadcast_reliable_in_bucket(
                 bucket,
-                ReliableMsg::OwnershipTransfer(transfer),
+                ReliableMsg::OwnershipTransfer(OwnershipTransfer {
+                    net_id: transfer.net_id,
+                    old_owner: transfer.old_owner,
+                    new_owner: transfer.new_owner,
+                    reason: transfer.reason,
+                }),
                 None,
                 now,
             );
@@ -9085,7 +10958,7 @@ impl Server {
         &self.log_buffer
     }
 
-    /// Records a single tick duration sample in microseconds for `GET /v1/resmon`.
+    /// Records a single tick duration sample in microseconds for `GET /v1/resmon` and `/metrics`.
     fn record_tick_sample_us(&mut self, us: u64) {
         if self.tick_sample_count == 0 {
             self.tick_ema_us = us as f64;
@@ -9095,6 +10968,208 @@ impl Server {
         self.tick_samples_us[self.tick_sample_idx] = us;
         self.tick_sample_idx = (self.tick_sample_idx + 1) % self.tick_samples_us.len();
         self.tick_sample_count = (self.tick_sample_count + 1).min(self.tick_samples_us.len());
+
+        // Update cumulative Prometheus histogram buckets (seconds):
+        // [0.001, 0.005, 0.01, 0.02, 0.035, 0.05, 0.1]
+        const BUCKET_UPPER_US: [u64; 7] = [1_000, 5_000, 10_000, 20_000, 35_000, 50_000, 100_000];
+        for (idx, &upper) in BUCKET_UPPER_US.iter().enumerate() {
+            if us <= upper {
+                self.tick_hist_buckets[idx] = self.tick_hist_buckets[idx].saturating_add(1);
+            }
+        }
+        self.tick_hist_count = self.tick_hist_count.saturating_add(1);
+        self.tick_hist_sum_secs += (us as f64) / 1_000_000.0;
+    }
+
+    /// Exports Prometheus text exposition format (`0.0.4`) for `GET /metrics` matching
+    /// `deploy/grafana/americasm-dashboard.json`.
+    pub fn prometheus_metrics_text(&self) -> String {
+        use std::fmt::Write as _;
+
+        let s = self.stats();
+        let mut out = String::with_capacity(2048);
+
+        // 1. americasm_tick_duration_seconds (histogram)
+        let _ = writeln!(
+            out,
+            "# HELP americasm_tick_duration_seconds Server simulation tick duration in seconds."
+        );
+        let _ = writeln!(out, "# TYPE americasm_tick_duration_seconds histogram");
+        const BUCKET_LABELS: [&str; 7] = ["0.001", "0.005", "0.01", "0.02", "0.035", "0.05", "0.1"];
+        for (label, &count) in BUCKET_LABELS.iter().zip(self.tick_hist_buckets.iter()) {
+            let _ = writeln!(
+                out,
+                "americasm_tick_duration_seconds_bucket{{le=\"{label}\"}} {count}"
+            );
+        }
+        let _ = writeln!(
+            out,
+            "americasm_tick_duration_seconds_bucket{{le=\"+Inf\"}} {}",
+            self.tick_hist_count
+        );
+        let _ = writeln!(
+            out,
+            "americasm_tick_duration_seconds_sum {:.6}",
+            self.tick_hist_sum_secs
+        );
+        let _ = writeln!(
+            out,
+            "americasm_tick_duration_seconds_count {}",
+            self.tick_hist_count
+        );
+
+        // 2. americasm_players_online (gauge)
+        let _ = writeln!(
+            out,
+            "# HELP americasm_players_online Number of connected human players."
+        );
+        let _ = writeln!(out, "# TYPE americasm_players_online gauge");
+        let _ = writeln!(out, "americasm_players_online {}", s.real_players);
+
+        // 3. americasm_entities_active (gauge by kind)
+        let _ = writeln!(
+            out,
+            "# HELP americasm_entities_active Active networked entities by kind."
+        );
+        let _ = writeln!(out, "# TYPE americasm_entities_active gauge");
+        let _ = writeln!(
+            out,
+            "americasm_entities_active{{kind=\"players\"}} {}",
+            s.real_players + s.bots
+        );
+        let _ = writeln!(
+            out,
+            "americasm_entities_active{{kind=\"vehicles\"}} {}",
+            self.entity_authority.len()
+        );
+        let _ = writeln!(
+            out,
+            "americasm_entities_active{{kind=\"peds\"}} {}",
+            self.entity_authority.server_ped_count()
+        );
+        let _ = writeln!(
+            out,
+            "americasm_entities_active{{kind=\"props\"}} {}",
+            self.entity_authority.world_prop_count()
+        );
+
+        // 3b. V3 OneSync Infinity spatial grid & Anti-Cheat v2 counters
+        let _ = writeln!(
+            out,
+            "# HELP americasm_onesync_spatial_entities Entities currently indexed in the OneSync Infinity 80m spatial hash grid."
+        );
+        let _ = writeln!(out, "# TYPE americasm_onesync_spatial_entities gauge");
+        let _ = writeln!(
+            out,
+            "americasm_onesync_spatial_entities {}",
+            self.spatial_grid.entity_count()
+        );
+        let _ = writeln!(
+            out,
+            "# HELP americasm_onesync_spatial_cells Active non-empty 80m spatial hash cells."
+        );
+        let _ = writeln!(out, "# TYPE americasm_onesync_spatial_cells gauge");
+        let _ = writeln!(
+            out,
+            "americasm_onesync_spatial_cells {}",
+            self.spatial_grid.cell_count()
+        );
+        let _ = writeln!(
+            out,
+            "# HELP americasm_onesync_population_zones Active 160m lowest-RTT population owner zones."
+        );
+        let _ = writeln!(out, "# TYPE americasm_onesync_population_zones gauge");
+        let _ = writeln!(
+            out,
+            "americasm_onesync_population_zones {}",
+            self.zone_pop_owner.zone_count()
+        );
+        let _ = writeln!(
+            out,
+            "# HELP americasm_onesync_scope_transitions_total Total entity scope enter/leave transitions."
+        );
+        let _ = writeln!(out, "# TYPE americasm_onesync_scope_transitions_total counter");
+        let _ = writeln!(
+            out,
+            "americasm_onesync_scope_transitions_total{{kind=\"enter\"}} {}",
+            self.onesync_scope_enters_total
+        );
+        let _ = writeln!(
+            out,
+            "americasm_onesync_scope_transitions_total{{kind=\"leave\"}} {}",
+            self.onesync_scope_leaves_total
+        );
+        let _ = writeln!(
+            out,
+            "# HELP americasm_onesync_epoch_migrations_total Total monotonic owner_epoch ownership migrations."
+        );
+        let _ = writeln!(out, "# TYPE americasm_onesync_epoch_migrations_total counter");
+        let _ = writeln!(
+            out,
+            "americasm_onesync_epoch_migrations_total {}",
+            self.onesync_epoch_migrations_total
+        );
+        let _ = writeln!(
+            out,
+            "# HELP americasm_anticheat_violations_total Total Anti-Cheat v2 violations recorded."
+        );
+        let _ = writeln!(out, "# TYPE americasm_anticheat_violations_total counter");
+        let _ = writeln!(
+            out,
+            "americasm_anticheat_violations_total {}",
+            self.anticheat_violations_total
+        );
+
+        // 4. americasm_packet_loss_ratio (gauge 0.0..=1.0)
+        let total_pkts = s.rx_packets.saturating_add(self.rx_dropped_packets);
+        let bad_ratio = if total_pkts == 0 {
+            0.0
+        } else {
+            ((self.rx_dropped_packets as f64) / (total_pkts as f64)).clamp(0.0, 1.0)
+        };
+        let _ = writeln!(
+            out,
+            "# HELP americasm_packet_loss_ratio Observed UDP packet drop/loss ratio (0.0-1.0)."
+        );
+        let _ = writeln!(out, "# TYPE americasm_packet_loss_ratio gauge");
+        let _ = writeln!(out, "americasm_packet_loss_ratio {bad_ratio:.6}");
+
+        // 5. americasm_lua_resource_cpu_us (gauge by resource)
+        let _ = writeln!(
+            out,
+            "# HELP americasm_lua_resource_cpu_us Per-resource Lua 5.4 CPU time in microseconds per tick."
+        );
+        let _ = writeln!(out, "# TYPE americasm_lua_resource_cpu_us gauge");
+        for res_name in self.resource_mgr.catalog().running().keys() {
+            let m = self.resource_mgr.metrics(res_name).unwrap_or_default();
+            let avg_us = if m.tick_ema_us > 0.0 {
+                m.tick_ema_us
+            } else {
+                m.last_tick_us as f64
+            };
+            let escaped = res_name
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('\n', "\\n");
+            let _ = writeln!(
+                out,
+                "americasm_lua_resource_cpu_us{{resource=\"{escaped}\"}} {avg_us:.2}"
+            );
+        }
+
+        out
+    }
+
+    /// Safely flushes the SQLite WAL worker (if enabled) and writes a consistent standalone backup
+    /// into `<backups_root>/americasm-YYYYMMDD-HHMMSS.db` with path traversal protection.
+    pub fn backup_database(&self, backups_root: &std::path::Path) -> Result<std::path::PathBuf, String> {
+        let Some(db_path) = self.config.db_path.as_deref() else {
+            return Err("server is running without a configured SQLite db_path".to_owned());
+        };
+        if let Some(db) = &self.db {
+            db.flush()?;
+        }
+        crate::db::backup_sqlite_database(db_path, backups_root)
     }
 
     fn tick_p99_us(&self) -> u64 {
@@ -9207,6 +11282,17 @@ impl Server {
                 .or_insert(c.player_id);
             client_zones.push((c.player_id, c.latest_state.pos, c.routing_bucket, key));
         }
+        self.zone_pop_owner = ZonePopulationOwner::new();
+        if pop_mode == OneSyncPopulationMode::Infinity {
+            let players_rtt: Vec<(PlayerId, [f32; 3], u32, u32)> = self
+                .clients
+                .values()
+                .filter(|c| c.has_state)
+                .map(|c| (c.player_id, c.latest_state.pos, c.routing_bucket, c.rtt_ms))
+                .collect();
+            self.zone_pop_owner.elect(&players_rtt);
+        }
+
         for (pid, pos, bucket, key) in client_zones {
             let is_lowest = zone_lowest.get(&key) == Some(&pid);
             let want_owner = match pop_mode {
@@ -9227,6 +11313,18 @@ impl Server {
                     );
                     let nearby_peds = self.entity_authority.count_server_peds_in_zone(pos, bucket);
                     is_lowest
+                        && (nearby_vehs < MAX_AMBIENT_VEHICLES_PER_ZONE
+                            || nearby_peds < MAX_SERVER_PEDS_PER_ZONE)
+                }
+                OneSyncPopulationMode::Infinity => {
+                    let is_rtt_owner = self.zone_pop_owner.is_zone_owner(pid, pos, bucket);
+                    let nearby_vehs = self.entity_authority.count_nearby_in_bucket(
+                        pos,
+                        bucket,
+                        ONESYNC_ZONE_RADIUS_M,
+                    );
+                    let nearby_peds = self.entity_authority.count_server_peds_in_zone(pos, bucket);
+                    is_rtt_owner
                         && (nearby_vehs < MAX_AMBIENT_VEHICLES_PER_ZONE
                             || nearby_peds < MAX_SERVER_PEDS_PER_ZONE)
                 }
@@ -9667,11 +11765,15 @@ fn send_compact_snapshots_for_client(
 
 /// Packs and transmits MTU-safe compact quantized vehicle snapshots for a single `client`
 /// from the pre-encoded per-tick `CompactVehicleBuffers` (zero heap allocations).
+///
+/// Stationary parked vehicles use [`IDLE_HEARTBEAT_DIVISOR`] (15 ticks ~ 0.6 s << 10 s client TTL),
+/// cutting parked-car egress by ~93% at 32–64 players while enforcing `max_egress_bps`.
 #[allow(clippy::too_many_arguments)]
 fn send_compact_vehicles_for_client(
     client: &mut ClientSlot,
     vehicles: &CompactVehicleBuffers,
     server_tick: u32,
+    max_egress_bps: u32,
     socket: &UdpSocket,
     tx_buf: &mut Vec<u8>,
     wire_tx_buf: &mut Vec<u8>,
@@ -9683,12 +11785,14 @@ fn send_compact_vehicles_for_client(
     let mid_sq = crate::interest::MID_RADIUS_M * crate::interest::MID_RADIUS_M;
 
     let recipient_bucket = client.routing_bucket;
+    let overhead = (LMP2_DATA_HEADER_SIZE + LMP2_TAG_SIZE) as f64;
     let mut count_offset = 0usize;
     let mut pkt_count = 0usize;
+    let mut budget_exhausted = false;
     let mut pkt_vehs: [(u32, bool); MAX_COMPACT_VEHICLES_PER_PACKET] =
         [(0, false); MAX_COMPACT_VEHICLES_PER_PACKET];
 
-    for (idx, &(raw_vid, vpos, veh_bucket)) in vehicles.meta.iter().enumerate() {
+    for (idx, &(raw_vid, vpos, is_dirty, veh_bucket)) in vehicles.meta.iter().enumerate() {
         if veh_bucket != recipient_bucket {
             continue;
         }
@@ -9699,17 +11803,23 @@ fn send_compact_vehicles_for_client(
         let dist_sq = dx * dx + dy * dy;
         let is_near = dist_sq <= near_sq;
 
-        if !first_sync && !is_near {
-            if dist_sq <= mid_sq {
-                if (phase & 1) != 0 {
+        if !first_sync {
+            if !is_dirty {
+                if phase % IDLE_HEARTBEAT_DIVISOR != 0 {
                     continue;
                 }
-            } else if (phase % 5) != 0 {
-                continue;
+            } else if !is_near {
+                if dist_sq <= mid_sq {
+                    if (phase & 1) != 0 {
+                        continue;
+                    }
+                } else if (phase % 5) != 0 {
+                    continue;
+                }
             }
         }
 
-        // Phase-aligned 2 s model refresh (`60` is a multiple of 1, 2, 5) guarantees recovery
+        // Phase-aligned 2 s model refresh (`60` is a multiple of 1, 2, 5, 15) guarantees recovery
         // of non-zero `vehicle.model` even if the initial unreliable `VehicleSnapshot` was dropped.
         let send_model = first_sync || (phase % VEHICLE_MODEL_REFRESH_DIVISOR == 0);
         let record: &[u8] = if send_model {
@@ -9727,6 +11837,11 @@ fn send_compact_vehicles_for_client(
             && (pkt_count >= MAX_COMPACT_VEHICLES_PER_PACKET
                 || tx_buf.len() + record.len() > MAX_PACKET_SIZE)
         {
+            let wire_cost = tx_buf.len() as f64 + overhead;
+            if max_egress_bps > 0 && client.egress_budget_bytes < wire_cost {
+                budget_exhausted = true;
+                break;
+            }
             finish_compact_snapshot_packet(tx_buf, count_offset, pkt_count as u8);
             send_tx_buf_encrypted(
                 socket,
@@ -9741,31 +11856,70 @@ fn send_compact_vehicles_for_client(
                     client.seen_vehicles.insert(vid);
                 }
             }
+            client.egress_bytes_sent = client.egress_bytes_sent.saturating_add(wire_cost as u64);
+            if max_egress_bps > 0 {
+                client.egress_budget_bytes = (client.egress_budget_bytes - wire_cost).max(0.0);
+            }
             pkt_count = 0;
         }
 
         if pkt_count == 0 {
+            let min_pkt_cost = (PACKET_HEADER_SIZE + 6 + record.len()) as f64 + overhead;
+            if max_egress_bps > 0 && client.egress_budget_bytes < min_pkt_cost {
+                budget_exhausted = true;
+                break;
+            }
             let hdr = client.reliable.next_unreliable_header();
             count_offset = begin_compact_vehicle_snapshot(hdr, server_tick, tx_buf);
+        } else if max_egress_bps > 0
+            && client.egress_budget_bytes < (tx_buf.len() + record.len()) as f64 + overhead
+        {
+            let wire_cost = tx_buf.len() as f64 + overhead;
+            finish_compact_snapshot_packet(tx_buf, count_offset, pkt_count as u8);
+            send_tx_buf_encrypted(
+                socket,
+                tx_buf,
+                wire_tx_buf,
+                tx_packets,
+                client.addr,
+                &mut client.cipher,
+            );
+            for &(vid, was_first) in &pkt_vehs[..pkt_count] {
+                if was_first {
+                    client.seen_vehicles.insert(vid);
+                }
+            }
+            client.egress_bytes_sent = client.egress_bytes_sent.saturating_add(wire_cost as u64);
+            client.egress_budget_bytes = (client.egress_budget_bytes - wire_cost).max(0.0);
+            pkt_count = 0;
+            budget_exhausted = true;
+            break;
         }
         pkt_vehs[pkt_count] = (raw_vid, first_sync);
         tx_buf.extend_from_slice(record);
         pkt_count += 1;
     }
 
-    if pkt_count > 0 {
-        finish_compact_snapshot_packet(tx_buf, count_offset, pkt_count as u8);
-        send_tx_buf_encrypted(
-            socket,
-            tx_buf,
-            wire_tx_buf,
-            tx_packets,
-            client.addr,
-            &mut client.cipher,
-        );
-        for &(vid, was_first) in &pkt_vehs[..pkt_count] {
-            if was_first {
-                client.seen_vehicles.insert(vid);
+    if pkt_count > 0 && !budget_exhausted {
+        let wire_cost = tx_buf.len() as f64 + overhead;
+        if max_egress_bps == 0 || client.egress_budget_bytes >= wire_cost {
+            finish_compact_snapshot_packet(tx_buf, count_offset, pkt_count as u8);
+            send_tx_buf_encrypted(
+                socket,
+                tx_buf,
+                wire_tx_buf,
+                tx_packets,
+                client.addr,
+                &mut client.cipher,
+            );
+            for &(vid, was_first) in &pkt_vehs[..pkt_count] {
+                if was_first {
+                    client.seen_vehicles.insert(vid);
+                }
+            }
+            client.egress_bytes_sent = client.egress_bytes_sent.saturating_add(wire_cost as u64);
+            if max_egress_bps > 0 {
+                client.egress_budget_bytes = (client.egress_budget_bytes - wire_cost).max(0.0);
             }
         }
     }
@@ -10299,10 +12453,193 @@ mod tests {
     }
 
     #[test]
+    fn v3_7_prometheus_metrics_endpoint_and_onesync_infinity_config() {
+        assert_eq!(
+            "infinity".parse::<OneSyncPopulationMode>(),
+            Ok(OneSyncPopulationMode::Infinity)
+        );
+        assert_eq!(OneSyncPopulationMode::Infinity.to_string(), "infinity");
+        assert_eq!(
+            "none".parse::<OneSyncPopulationMode>(),
+            Ok(OneSyncPopulationMode::Off)
+        );
+        assert_eq!(
+            "vehicles".parse::<OneSyncPopulationMode>(),
+            Ok(OneSyncPopulationMode::Vehicles)
+        );
+        assert_eq!(
+            "full".parse::<OneSyncPopulationMode>(),
+            Ok(OneSyncPopulationMode::Full)
+        );
+
+        let token = "v3-metrics-test-bearer-token-0123456789abcdef";
+        let cfg = ServerConfig {
+            bind: "127.0.0.1:0".to_owned(),
+            asset_http_bind: None,
+            web_panel_bind: None,
+            admin_api_bind: "127.0.0.1:0".to_owned(),
+            admin_api_token: Some(token.to_owned()),
+            rcon_password: None,
+            onesync_population_mode: OneSyncPopulationMode::Infinity,
+            ..ServerConfig::default()
+        };
+        let mut server = Server::bind(cfg).expect("bind server with admin api");
+        let admin_addr = server.admin_http_addr().expect("admin api bound");
+
+        // Record a sample tick so histogram count > 0.
+        server.record_tick_sample_us(1_500);
+
+        let handle = std::thread::spawn(move || {
+            let unauth = crate::admin_http::admin_http_request(
+                admin_addr,
+                "GET",
+                "/metrics",
+                None,
+                None,
+            )
+            .expect("unauth GET /metrics");
+            let auth = crate::admin_http::admin_http_request(
+                admin_addr,
+                "GET",
+                "/metrics",
+                Some(token),
+                None,
+            )
+            .expect("auth GET /metrics");
+            (unauth, auth)
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !handle.is_finished() && Instant::now() < deadline {
+            server.step(Instant::now());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        let ((unauth_status, _), (auth_status, body)) = handle.join().expect("join http client");
+        assert_eq!(unauth_status, 401, "unauthenticated /metrics must be rejected");
+        assert_eq!(auth_status, 200, "authenticated /metrics must return 200");
+        assert!(body.contains("americasm_tick_duration_seconds_bucket{le=\"0.005\"}"));
+        assert!(body.contains("americasm_tick_duration_seconds_sum "));
+        assert!(body.contains("americasm_tick_duration_seconds_count "));
+        assert!(body.contains("americasm_players_online 0"));
+        assert!(body.contains("americasm_entities_active{kind=\"vehicles\"} 0"));
+        assert!(body.contains("americasm_packet_loss_ratio "));
+        assert!(body.contains("# TYPE americasm_lua_resource_cpu_us gauge"));
+
+        server.shutdown();
+    }
+
+    #[test]
+    fn scope_event_payloads_always_fit_the_wire_limit() {
+        // Audit wire-01: 512 ids in one event could never be encoded and blocked the lane.
+        let entered: Vec<u32> = (0..256).map(|i| u32::MAX - i).collect();
+        let left: Vec<u32> = (0..256).map(|i| 0x7FFF_FFFF - i).collect();
+        let payloads = scope_event_payloads(u32::MAX, &entered, &left);
+        assert_eq!(payloads.len(), 8);
+        for p in &payloads {
+            assert!(p.len() <= americasm_proto::MAX_EVENT_PAYLOAD_LEN, "{} bytes", p.len());
+        }
+        // Small deltas keep the single-event shape.
+        assert_eq!(
+            scope_event_payloads(7, &[1, 0x8000_0002], &[3]),
+            vec![br#"{"tick":7,"entered":[1,2],"left":[3]}"#.to_vec()]
+        );
+    }
+
+    #[test]
+    fn prune_ac_clips_removes_only_expired_auto_clips() {
+        use super::prune_ac_clips;
+        use std::time::{Duration, SystemTime};
+
+        let dir = std::env::temp_dir().join(format!(
+            "americasm_ac_clip_prune_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("ac-clip-slot1-Teleport-1.ampcap");
+        let fresh = dir.join("ac-clip-slot1-Teleport-2.ampcap");
+        let manual = dir.join("capture-1.ampcap");
+        for p in [&old, &fresh, &manual] {
+            std::fs::write(p, b"AMPCAP01").unwrap();
+        }
+        let eight_days_ago = SystemTime::now() - Duration::from_secs(8 * 24 * 60 * 60);
+        for p in [&old, &manual] {
+            std::fs::File::options()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_modified(eight_days_ago)
+                .unwrap();
+        }
+
+        assert_eq!(prune_ac_clips(&dir, Duration::from_secs(7 * 24 * 60 * 60)), 1);
+        assert!(!old.exists(), "expired auto clip must be deleted");
+        assert!(fresh.exists(), "recent auto clip must be kept");
+        assert!(manual.exists(), "manual captures are never pruned");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn wsync03_unowned_weapon_is_relayed_as_unarmed() {
         use super::relayed_weapon_hash;
         assert_eq!(relayed_weapon_hash(0x1b06_d571, |_| true), 0x1b06_d571);
         assert_eq!(relayed_weapon_hash(0x1b06_d571, |_| false), 0);
         assert_eq!(relayed_weapon_hash(0, |_| false), 0);
+    }
+
+    #[test]
+    fn audit_vehicle_state_changed_throttles_stationary_parked_cars() {
+        use super::{IDLE_HEARTBEAT_DIVISOR, VEHICLE_MODEL_REFRESH_DIVISOR, vehicle_state_changed};
+        let v = americasm_proto::VehicleState {
+            pos: [100.0, 200.0, 10.0],
+            rot_quat: [0.0, 0.0, 0.0, 1.0],
+            vel: [0.0, 0.0, 0.0],
+            flags: 0,
+            ..americasm_proto::VehicleState::default()
+        };
+        let prev = (v.pos, v.rot_quat, v.vel, v.flags);
+        assert!(
+            !vehicle_state_changed(&prev, &v),
+            "identical parked vehicle must not be marked dirty"
+        );
+        let mut moved = v.clone();
+        moved.pos[0] += 0.05;
+        assert!(
+            vehicle_state_changed(&prev, &moved),
+            "5 cm displacement must mark vehicle dirty"
+        );
+        let mut locked = v;
+        locked.flags |= americasm_proto::vehicle_flags::LOCKED;
+        assert!(
+            vehicle_state_changed(&prev, &locked),
+            "flag change must mark vehicle dirty"
+        );
+        assert_eq!(
+            VEHICLE_MODEL_REFRESH_DIVISOR % IDLE_HEARTBEAT_DIVISOR,
+            0,
+            "model refresh divisor must stay phase-aligned with idle heartbeat"
+        );
+    }
+
+    #[test]
+    fn audit_join_burst_pacing_caps_initial_burst_below_replay_window() {
+        use super::{JOIN_DRAIN_PER_TICK, JOIN_INITIAL_BURST_PACKETS};
+        const {
+            assert!(JOIN_INITIAL_BURST_PACKETS < 128);
+            assert!(JOIN_DRAIN_PER_TICK >= 16 && JOIN_DRAIN_PER_TICK <= 64);
+        }
+        // Verify runtime pacing math: 200 join messages split into 48 immediate + 152 queued
+        // (drained in 7 ticks = 280 ms at 25 Hz).
+        let total = 200usize;
+        let immediate = total.min(JOIN_INITIAL_BURST_PACKETS);
+        let queued = total.saturating_sub(immediate);
+        let ticks_to_drain = queued.div_ceil(JOIN_DRAIN_PER_TICK);
+        assert_eq!(immediate, 48);
+        assert_eq!(queued, 152);
+        assert_eq!(ticks_to_drain, 7);
     }
 }

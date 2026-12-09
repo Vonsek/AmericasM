@@ -14,8 +14,11 @@ use americasm_proto::{
 use americasm_scripting::{parse_ace_principal_spec, parse_ace_rule_spec};
 
 use crate::admin_http::{DEFAULT_ADMIN_API_BIND, VALID_WORLD_WEATHERS};
+use crate::asset_http::{AssetCdnUrlError, validate_asset_cdn_url};
 use crate::rcon::DEFAULT_RCON_BIND;
+use crate::anticheat::{AntiCheatAction, AntiCheatPolicy};
 use crate::security::RateLimitPolicy;
+use crate::storage_pg::{StorageDsn, StorageDsnError};
 
 /// Default public masterlist URL used when `visibility` is `"public"` or `"public-whitelisted"`.
 pub const DEFAULT_PUBLIC_MASTERLIST_URL: &str = "https://americasm.tech";
@@ -29,11 +32,12 @@ pub const DEFAULT_ASSET_HTTP_BIND: &str = "0.0.0.0:30122";
 /// Default filename storing the auto-generated Bearer admin token for localhost Web Admin Panel.
 pub const DEFAULT_ADMIN_TOKEN_FILE: &str = "admin_token.txt";
 
-/// All 19 bundled modular Lua 5.4 server/client resources.
+/// All 20 bundled modular Lua 5.4 server/client resources.
 pub const ALL_BUNDLED_RESOURCES: &[&str] = &[
     "americasm-lib",
     "americasm-permissions",
     "americasm-core-ui",
+    "americasm-loadingscreen",
     "americasm-freeroam-template",
     "americasm-spawnmanager",
     "americasm-chat",
@@ -134,6 +138,9 @@ pub enum OneSyncPopulationMode {
     Vehicles,
     /// Opt-in V2.4 full OneSync: sync both ambient street vehicles and ambient NPC pedestrians.
     Full,
+    /// V3.1 OneSync Infinity: 80m hierarchical spatial grid, 4-tier LOD, hard entity caps,
+    /// and 160m lowest-RTT population-zone owner election.
+    Infinity,
 }
 
 impl fmt::Display for OneSyncPopulationMode {
@@ -142,6 +149,7 @@ impl fmt::Display for OneSyncPopulationMode {
             Self::Off => f.write_str("off"),
             Self::Vehicles => f.write_str("vehicles"),
             Self::Full => f.write_str("full"),
+            Self::Infinity => f.write_str("infinity"),
         }
     }
 }
@@ -154,7 +162,8 @@ impl FromStr for OneSyncPopulationMode {
             "off" | "none" | "disabled" => Ok(Self::Off),
             "vehicles" | "vehicle" => Ok(Self::Vehicles),
             "full" | "all" | "npcs" => Ok(Self::Full),
-            _ => Err("expected 'off', 'vehicles', or 'full'"),
+            "infinity" | "onesync_infinity" | "onesync-infinity" => Ok(Self::Infinity),
+            _ => Err("expected 'off', 'vehicles', 'full', or 'infinity'"),
         }
     }
 }
@@ -252,12 +261,13 @@ enable_voice = true
 # Directory containing modular Lua 5.4 resource packages.
 resources_dir = "resources"
 
-# Toggle any of the 19 bundled Lua 5.4 scripts by adding/removing names below
+# Toggle any of the 20 bundled Lua 5.4 scripts by adding/removing names below
 # (or list scripts to skip inside disabled_resources).
 enabled_resources = [
     "americasm-lib",
     "americasm-permissions",
     "americasm-core-ui",
+    "americasm-loadingscreen",
     "americasm-freeroam-template",
     "americasm-spawnmanager",
     "americasm-chat",
@@ -527,6 +537,14 @@ pub fn render_server_toml_from_config(cfg: &ServerConfig) -> String {
     let allow_ace_mutate_resources = format_toml_string_list(&cfg.allow_ace_mutate_resources);
     let weather = escape_toml_str(&cfg.weather);
 
+    let mut server_extras = String::new();
+    if let Some(cdn) = &cfg.asset_cdn_url {
+        server_extras.push_str(&format!("asset_cdn_url = \"{}\"\n", escape_toml_str(cdn)));
+    }
+    if let Some(db_url) = &cfg.database_url {
+        server_extras.push_str(&format!("database_url = \"{}\"\n", escape_toml_str(db_url)));
+    }
+
     let mut visibility_extras = String::new();
     if let Some(url) = &cfg.masterlist_url {
         visibility_extras.push_str(&format!("masterlist_url = \"{}\"\n", escape_toml_str(url)));
@@ -545,7 +563,7 @@ pub fn render_server_toml_from_config(cfg: &ServerConfig) -> String {
 name = "{name}"
 bind = "{bind}"
 asset_http_bind = "{asset_http_bind}"
-profile = "{profile}"
+{server_extras}profile = "{profile}"
 max_players = {max_players}
 tick_rate_hz = {tick_rate_hz}
 tags = {tags}
@@ -617,9 +635,13 @@ allow_ace_mutate_resources = {allow_ace_mutate_resources}
     )
 }
 
-/// Config sections whose keys are free-form convars, not server settings.
-const SETUP_PATCH_SKIP_SECTIONS: [&str; 3] =
-    ["convars", "replicated_convars", "server_info_convars"];
+/// Config sections whose keys are free-form convars or section-scoped settings.
+const SETUP_PATCH_SKIP_SECTIONS: [&str; 4] = [
+    "convars",
+    "replicated_convars",
+    "server_info_convars",
+    "loading_screen",
+];
 
 /// Returns true when `value` can sit inside a double-quoted `server.toml` string and be read back
 /// unchanged. The config parser does not unescape, so quotes, backslashes and control characters
@@ -645,42 +667,70 @@ pub fn patch_server_toml_keys(existing: &str, updates: &[(&str, &[&str], String)
             continue;
         };
         let new_line = format!("{canonical} = {value}");
+        let section_scoped = *section == "loading_screen";
         let mut current_section = String::new();
         let mut in_array = false;
+        let mut drop_array_tail = false;
         let mut header_idx: Option<usize> = None;
         let mut replaced = false;
-        for (idx, line) in lines.iter_mut().enumerate() {
+        let mut next_lines: Vec<String> = Vec::with_capacity(lines.len() + 2);
+        for line in lines.drain(..) {
             let cleaned = strip_comment(line.as_str()).trim().to_owned();
             if in_array {
-                in_array = !has_unquoted_close_bracket(&cleaned);
+                let ends_array = has_unquoted_close_bracket(&cleaned);
+                if !drop_array_tail {
+                    next_lines.push(line);
+                }
+                if ends_array {
+                    in_array = false;
+                    drop_array_tail = false;
+                }
                 continue;
             }
             if cleaned.is_empty() || cleaned.starts_with(';') {
+                next_lines.push(line);
                 continue;
             }
             if let Some(rest) = cleaned.strip_prefix('[') {
                 if let Some(header) = rest.strip_suffix(']') {
                     current_section = header.trim().to_ascii_lowercase();
                     if header_idx.is_none() && current_section == *section {
-                        header_idx = Some(idx);
+                        header_idx = Some(next_lines.len());
                     }
                 }
+                next_lines.push(line);
                 continue;
             }
             let Some((key, val)) = cleaned.split_once('=') else {
+                next_lines.push(line);
                 continue;
             };
             let val = val.trim();
-            in_array = val.starts_with('[') && !has_unquoted_close_bracket(val);
-            if SETUP_PATCH_SKIP_SECTIONS.contains(&current_section.as_str()) {
+            let starts_multiline_array = val.starts_with('[') && !has_unquoted_close_bracket(val);
+            let skip = if section_scoped {
+                current_section != *section
+            } else {
+                SETUP_PATCH_SKIP_SECTIONS.contains(&current_section.as_str())
+            };
+            if skip {
+                in_array = starts_multiline_array;
+                drop_array_tail = false;
+                next_lines.push(line);
                 continue;
             }
             let key = key.trim().to_ascii_lowercase();
             if keys.iter().any(|k| *k == key) {
-                *line = new_line.clone();
+                next_lines.push(new_line.clone());
                 replaced = true;
+                in_array = starts_multiline_array;
+                drop_array_tail = starts_multiline_array;
+            } else {
+                in_array = starts_multiline_array;
+                drop_array_tail = false;
+                next_lines.push(line);
             }
         }
+        lines = next_lines;
         if !replaced {
             match header_idx {
                 Some(idx) => lines.insert(idx + 1, new_line),
@@ -925,6 +975,350 @@ pub fn resolve_client_build_hash(spec: &str) -> [u8; 32] {
 /// guarantees zero entity starvation. Set to `0` for unlimited egress.
 pub const DEFAULT_MAX_EGRESS_BYTES_PER_SEC: u32 = 131_072;
 
+/// Configurable `[anticheat]` section for Anti-Cheat v2.
+///
+/// Defaults to enabled in safe `Warn`/`Log` mode so legitimate players and existing tests
+/// suffer zero false positives while recording structured violations for admins.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AntiCheatConfig {
+    pub enabled: bool,
+    pub policy: AntiCheatPolicy,
+}
+
+impl Default for AntiCheatConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            policy: AntiCheatPolicy {
+                movement_speed: AntiCheatAction::Warn,
+                movement_acceleration: AntiCheatAction::Log,
+                teleport: AntiCheatAction::Warn,
+                fire_rate: AntiCheatAction::Warn,
+                weapon_range: AntiCheatAction::Log,
+                godmode: AntiCheatAction::Warn,
+                entity_spam: AntiCheatAction::Warn,
+                ..AntiCheatPolicy::default()
+            },
+        }
+    }
+}
+
+/// Parses an [`AntiCheatAction`] string (`"log" | "warn" | "snapback" | "kick" | "ban"`).
+pub fn parse_anticheat_action(raw: &str) -> Option<AntiCheatAction> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "log" => Some(AntiCheatAction::Log),
+        "warn" => Some(AntiCheatAction::Warn),
+        "snapback" | "snap" => Some(AntiCheatAction::Snapback),
+        "kick" => Some(AntiCheatAction::Kick),
+        "ban" => Some(AntiCheatAction::Ban),
+        _ => None,
+    }
+}
+
+/// GlobalState bag key carrying the server's customizable loading screen branding JSON.
+pub const LOADING_SCREEN_STATE_BAG_KEY: &str = "americasm:loading_screen";
+
+/// Default Flat Industrial loading screen accent color (`#5B8E1C`).
+pub const DEFAULT_LOADING_ACCENT_HEX: &str = "#5B8E1C";
+
+/// Default Flat Industrial loading screen background color (`#171A21`).
+pub const DEFAULT_LOADING_BG_HEX: &str = "#171A21";
+
+pub const MAX_LOADING_TITLE_LEN: usize = 64;
+pub const MAX_LOADING_SUBTITLE_LEN: usize = 96;
+pub const MAX_LOADING_URL_LEN: usize = 96;
+pub const MAX_LOADING_TIPS: usize = 8;
+pub const MAX_LOADING_RULES: usize = 8;
+pub const MAX_LOADING_ITEM_LEN: usize = 120;
+
+/// Customizable `[loading_screen]` branding & tips/rules configuration in `server.toml`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoadingScreenConfig {
+    pub enabled: bool,
+    pub title: String,
+    pub subtitle: String,
+    pub accent_hex: String,
+    pub bg_hex: String,
+    pub discord_url: String,
+    pub website_url: String,
+    pub tips: Vec<String>,
+    pub rules: Vec<String>,
+}
+
+impl Default for LoadingScreenConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            title: String::new(),
+            subtitle: "LMP2 ChaCha20-Poly1305 AEAD · Dedicated Multiplayer".to_owned(),
+            accent_hex: DEFAULT_LOADING_ACCENT_HEX.to_owned(),
+            bg_hex: DEFAULT_LOADING_BG_HEX.to_owned(),
+            discord_url: String::new(),
+            website_url: "https://americasm.tech".to_owned(),
+            tips: vec![
+                "Press F8 at any time to open the developer console.".to_owned(),
+                "Press T to chat and F11 to cycle proximity voice range.".to_owned(),
+                "All gameplay traffic is encrypted with ChaCha20-Poly1305 AEAD.".to_owned(),
+            ],
+            rules: vec![
+                "Respect all players and staff members.".to_owned(),
+                "No exploiting, cheating, or unauthorized automation.".to_owned(),
+                "Stay in character during active roleplay scenes.".to_owned(),
+            ],
+        }
+    }
+}
+
+/// Sanitizes a loading-screen text string by stripping control characters and bounding its length.
+pub fn sanitize_loading_text(raw: &str, max_chars: usize) -> String {
+    raw.trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(max_chars)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+/// Sanitizes a `#RRGGBB` hex color string, returning uppercase `#RRGGBB` or `fallback`.
+pub fn sanitize_hex_color(raw: &str, fallback: &str) -> String {
+    let trimmed = raw.trim();
+    let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        format!("#{}", hex.to_ascii_uppercase())
+    } else {
+        fallback.to_owned()
+    }
+}
+
+/// Sanitizes an optional Discord/website URL (rejects `javascript:`/`data:` schemes and control chars).
+pub fn sanitize_loading_url(raw: &str, max_chars: usize) -> String {
+    let clean = sanitize_loading_text(raw, max_chars);
+    if clean.is_empty() {
+        return String::new();
+    }
+    let lc = clean.to_ascii_lowercase();
+    if lc.starts_with("https://")
+        || lc.starts_with("http://")
+        || lc.starts_with("discord.gg/")
+        || lc.starts_with("www.")
+    {
+        clean
+    } else {
+        String::new()
+    }
+}
+
+fn escape_loading_json(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn truncate_str_chars(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+
+impl LoadingScreenConfig {
+    /// Returns a sanitized, bounded copy of this loading screen configuration.
+    pub fn sanitized(&self) -> Self {
+        let tips = self
+            .tips
+            .iter()
+            .map(|s| sanitize_loading_text(s, MAX_LOADING_ITEM_LEN))
+            .filter(|s| !s.is_empty())
+            .take(MAX_LOADING_TIPS)
+            .collect();
+        let rules = self
+            .rules
+            .iter()
+            .map(|s| sanitize_loading_text(s, MAX_LOADING_ITEM_LEN))
+            .filter(|s| !s.is_empty())
+            .take(MAX_LOADING_RULES)
+            .collect();
+        Self {
+            enabled: self.enabled,
+            title: sanitize_loading_text(&self.title, MAX_LOADING_TITLE_LEN),
+            subtitle: sanitize_loading_text(&self.subtitle, MAX_LOADING_SUBTITLE_LEN),
+            accent_hex: sanitize_hex_color(&self.accent_hex, DEFAULT_LOADING_ACCENT_HEX),
+            bg_hex: sanitize_hex_color(&self.bg_hex, DEFAULT_LOADING_BG_HEX),
+            discord_url: sanitize_loading_url(&self.discord_url, MAX_LOADING_URL_LEN),
+            website_url: sanitize_loading_url(&self.website_url, MAX_LOADING_URL_LEN),
+            tips,
+            rules,
+        }
+    }
+
+    /// Serializes the full sanitized configuration as JSON for `GET /v1/loading-screen`.
+    pub fn to_full_json(&self, fallback_title: &str) -> String {
+        let clean = self.sanitized();
+        let title = if clean.title.is_empty() {
+            sanitize_loading_text(fallback_title, MAX_LOADING_TITLE_LEN)
+        } else {
+            clean.title
+        };
+        let tips_json: Vec<String> = clean
+            .tips
+            .iter()
+            .map(|t| format!("\"{}\"", escape_loading_json(t)))
+            .collect();
+        let rules_json: Vec<String> = clean
+            .rules
+            .iter()
+            .map(|r| format!("\"{}\"", escape_loading_json(r)))
+            .collect();
+        format!(
+            r#"{{"enabled":{},"title":"{}","subtitle":"{}","accent_hex":"{}","bg_hex":"{}","discord_url":"{}","website_url":"{}","tips":[{}],"rules":[{}]}}"#,
+            clean.enabled,
+            escape_loading_json(&title),
+            escape_loading_json(&clean.subtitle),
+            escape_loading_json(&clean.accent_hex),
+            escape_loading_json(&clean.bg_hex),
+            escape_loading_json(&clean.discord_url),
+            escape_loading_json(&clean.website_url),
+            tips_json.join(","),
+            rules_json.join(","),
+        )
+    }
+
+    /// Encodes this configuration into replicated `GlobalState` key/value pairs where EVERY
+    /// `Some(value)` is strictly `<= americasm_proto::MAX_BAG_STR_LEN` (256 bytes) so LMP2
+    /// wire encoding never fails.
+    ///
+    /// - Always sets `americasm:loading_screen` to valid JSON (`<= 256` bytes).
+    /// - If the full JSON fits in `<= 256` bytes, stores it directly in `americasm:loading_screen`
+    ///   and clears companion keys.
+    /// - Otherwise stores core branding in `americasm:loading_screen` and replicates links/tips/rules
+    ///   in bounded companion keys (`americasm:loading_screen:links`, `:tip:0..7`, `:rule:0..7`).
+    pub fn to_state_bag_entries(&self, fallback_title: &str) -> Vec<(String, Option<String>)> {
+        let max_len = americasm_proto::MAX_BAG_STR_LEN;
+        let clean = self.sanitized();
+        let full = clean.to_full_json(fallback_title);
+        let mut out = Vec::with_capacity(2 + MAX_LOADING_TIPS + MAX_LOADING_RULES);
+        if full.len() <= max_len {
+            out.push((LOADING_SCREEN_STATE_BAG_KEY.to_owned(), Some(full)));
+            out.push((format!("{LOADING_SCREEN_STATE_BAG_KEY}:links"), None));
+            for i in 0..MAX_LOADING_TIPS {
+                out.push((format!("{LOADING_SCREEN_STATE_BAG_KEY}:tip:{i}"), None));
+            }
+            for i in 0..MAX_LOADING_RULES {
+                out.push((format!("{LOADING_SCREEN_STATE_BAG_KEY}:rule:{i}"), None));
+            }
+            return out;
+        }
+
+        let mut title = if clean.title.is_empty() {
+            sanitize_loading_text(fallback_title, MAX_LOADING_TITLE_LEN)
+        } else {
+            clean.title.clone()
+        };
+        let mut subtitle = clean.subtitle.clone();
+        let build_core = |t: &str, s: &str| {
+            format!(
+                r#"{{"enabled":{},"title":"{}","subtitle":"{}","accent_hex":"{}","bg_hex":"{}"}}"#,
+                clean.enabled,
+                escape_loading_json(t),
+                escape_loading_json(s),
+                escape_loading_json(&clean.accent_hex),
+                escape_loading_json(&clean.bg_hex),
+            )
+        };
+        let mut core = build_core(&title, &subtitle);
+        while core.len() > max_len && !subtitle.is_empty() {
+            let next_chars = subtitle.chars().count().saturating_sub(4);
+            subtitle = truncate_str_chars(&subtitle, next_chars);
+            core = build_core(&title, &subtitle);
+        }
+        while core.len() > max_len && !title.is_empty() {
+            let next_chars = title.chars().count().saturating_sub(4);
+            title = truncate_str_chars(&title, next_chars);
+            core = build_core(&title, &subtitle);
+        }
+        out.push((LOADING_SCREEN_STATE_BAG_KEY.to_owned(), Some(core)));
+
+        if clean.discord_url.is_empty() && clean.website_url.is_empty() {
+            out.push((format!("{LOADING_SCREEN_STATE_BAG_KEY}:links"), None));
+        } else {
+            let links_json = format!(
+                r#"{{"discord_url":"{}","website_url":"{}"}}"#,
+                escape_loading_json(&clean.discord_url),
+                escape_loading_json(&clean.website_url),
+            );
+            let links_val = if links_json.len() <= max_len {
+                Some(links_json)
+            } else {
+                Some(format!(
+                    r#"{{"discord_url":"{}","website_url":"{}"}}"#,
+                    escape_loading_json(&truncate_str_chars(&clean.discord_url, 64)),
+                    escape_loading_json(&truncate_str_chars(&clean.website_url, 64)),
+                ))
+            };
+            out.push((format!("{LOADING_SCREEN_STATE_BAG_KEY}:links"), links_val));
+        }
+
+        for i in 0..MAX_LOADING_TIPS {
+            let val = clean.tips.get(i).cloned().map(|mut s| {
+                while s.len() > max_len {
+                    let n = s.chars().count().saturating_sub(4);
+                    s = truncate_str_chars(&s, n);
+                }
+                s
+            });
+            out.push((format!("{LOADING_SCREEN_STATE_BAG_KEY}:tip:{i}"), val));
+        }
+        for i in 0..MAX_LOADING_RULES {
+            let val = clean.rules.get(i).cloned().map(|mut s| {
+                while s.len() > max_len {
+                    let n = s.chars().count().saturating_sub(4);
+                    s = truncate_str_chars(&s, n);
+                }
+                s
+            });
+            out.push((format!("{LOADING_SCREEN_STATE_BAG_KEY}:rule:{i}"), val));
+        }
+        out
+    }
+
+    /// Formats a TOML single-line array of strings safe for `patch_server_toml_keys`.
+    pub fn to_toml_updates(&self) -> Vec<(&'static str, &'static [&'static str], String)> {
+        let clean = self.sanitized();
+        let safe = |s: &str| {
+            s.replace(['"', '\\'], "'")
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect::<String>()
+        };
+        let fmt_list = |items: &[String]| {
+            let parts: Vec<String> = items
+                .iter()
+                .map(|s| format!("\"{}\"", safe(s)))
+                .collect();
+            format!("[{}]", parts.join(", "))
+        };
+        vec![
+            ("loading_screen", &["enabled"][..], clean.enabled.to_string()),
+            ("loading_screen", &["title"][..], format!("\"{}\"", safe(&clean.title))),
+            ("loading_screen", &["subtitle"][..], format!("\"{}\"", safe(&clean.subtitle))),
+            ("loading_screen", &["accent_hex"][..], format!("\"{}\"", safe(&clean.accent_hex))),
+            ("loading_screen", &["bg_hex"][..], format!("\"{}\"", safe(&clean.bg_hex))),
+            ("loading_screen", &["discord_url"][..], format!("\"{}\"", safe(&clean.discord_url))),
+            ("loading_screen", &["website_url"][..], format!("\"{}\"", safe(&clean.website_url))),
+            ("loading_screen", &["tips"][..], fmt_list(&clean.tips)),
+            ("loading_screen", &["rules"][..], fmt_list(&clean.rules)),
+        ]
+    }
+}
+
 /// Runtime configuration for [`crate::Server`].
 #[derive(Clone)]
 pub struct ServerConfig {
@@ -945,6 +1339,9 @@ pub struct ServerConfig {
     /// Optional path to crash-safe off-tick SQLite WAL database (default `Some("cta_server.db")`
     /// in CLI binary; auto-imports legacy `characters.json`/`economy.json`/`bans.json` on first boot).
     pub db_path: Option<PathBuf>,
+    /// Optional database DSN (`sqlite://...` or `postgres://...` / `postgresql://...`).
+    /// Defaults to `None` -> zero-config SQLite WAL (`americasm.db`).
+    pub database_url: Option<String>,
     /// Optional path to persistent `bans.json` (default `Some("bans.json")` in CLI binary).
     pub bans_path: Option<PathBuf>,
     /// Optional path to persistent RP `characters.json` (default `Some("characters.json")` in CLI binary).
@@ -1000,6 +1397,10 @@ pub struct ServerConfig {
     pub rcon_allow_remote: bool,
     /// Optional TCP bind address for HTTP/1.1 BLAKE3 client asset server (disabled unless set).
     pub asset_http_bind: Option<String>,
+    /// Optional external CDN base URL (`https://...` or `http://127.0.0.1[:port]` for local tests)
+    /// advertised in `/manifest` and used for `302 Found` stream asset redirects while preserving
+    /// authoritative BLAKE3 hashes on `/manifest`.
+    pub asset_cdn_url: Option<String>,
     /// Optional bearer token enabling the loopback-default Admin REST API (disabled unless set).
     pub admin_api_token: Option<String>,
     /// TCP bind address for the Admin REST API when `admin_api_token` is configured.
@@ -1017,10 +1418,12 @@ pub struct ServerConfig {
     pub tags: Vec<String>,
     /// Explicit resources listed via `ensure <name>` in `server.cfg`.
     pub ensured_resources: Vec<String>,
-    /// Server-only (non-replicated) ConVars loaded from `server.cfg` `set <key> <val>`.
+    /// Server-only (non-replicated) ConVars loaded from `server.toml` `[convars]` or `server.cfg` `set <key> <val>`.
     pub convars: BTreeMap<String, String>,
-    /// Replicated global convars seeded via `setr <key> <val>` into `BagTarget::Global` State Bags.
+    /// Replicated global convars loaded from `server.toml` `[replicated_convars]` or `server.cfg` `setr <key> <val>`.
     pub replicated_convars: BTreeMap<String, String>,
+    /// Server-info metadata convars loaded from `server.toml` `[server_info_convars]` or `server.cfg` `sets <key> <val>`.
+    pub server_info_convars: BTreeMap<String, String>,
     /// Server directory visibility mode (`private` | `public` | `public-whitelisted`).
     pub visibility: ServerVisibility,
     /// World gameplay preset (`rp-starter` | `freeroam` | `blank-sandbox` | `custom`).
@@ -1068,6 +1471,26 @@ pub struct ServerConfig {
     pub allow_ace_mutate_resources: Vec<String>,
     /// Set when `[capabilities]` allowlist keys were explicitly configured in `server.toml`.
     pub has_capabilities_section: bool,
+    /// V3 Anti-Cheat v2 `[anticheat]` configuration (default enabled in `Warn`/`Log` safe mode).
+    pub anticheat: AntiCheatConfig,
+    /// Require Ed25519 `.sig.json` resource pack signatures before loading resources (default `false` for V2 compat).
+    pub require_signed_resources: bool,
+    /// Trusted Ed25519 64-hex public keys allowed to sign resources when `require_signed_resources = true`.
+    pub resource_signing_pubkeys: Vec<String>,
+    /// Enable Masterlist v2 `SignedServerHeartbeat` emission when `masterlist_url` is configured.
+    pub masterlist_v2_enabled: bool,
+    /// Region code advertised in Masterlist v2 heartbeats (e.g. `"US"`, `"EU"`).
+    pub masterlist_region: String,
+    /// Language code advertised in Masterlist v2 heartbeats (e.g. `"en"`).
+    pub masterlist_language: String,
+    /// Tags advertised in Masterlist v2 heartbeats (max 8, sanitized).
+    pub masterlist_tags: Vec<String>,
+    /// Output directory for anonymized `.ampcap` packet captures.
+    pub pcap_dir: PathBuf,
+    /// Output directory for SQLite hot backups triggered via `backup` command or `POST /v1/backup`.
+    pub backup_dir: PathBuf,
+    /// Customizable `[loading_screen]` branding, theme colors, tips, and rules.
+    pub loading_screen: LoadingScreenConfig,
 }
 
 /// Hand-written so `{:?}` never prints `rcon_password` or `admin_api_token`
@@ -1080,6 +1503,7 @@ impl fmt::Debug for ServerConfig {
             .field("profile", &self.profile)
             .field("max_players", &self.max_players)
             .field("config_path", &self.config_path)
+            .field("database_url", &self.database_url.as_ref().map(|_| "***"))
             .field("rcon_password", &self.rcon_password.as_ref().map(|_| "***"))
             .field("admin_api_token", &self.admin_api_token.as_ref().map(|_| "***"))
             .finish_non_exhaustive()
@@ -1101,6 +1525,7 @@ impl Default for ServerConfig {
             admin_identities: Vec::new(),
             allow_loopback_admin: false,
             db_path: None,
+            database_url: None,
             bans_path: None,
             characters_path: None,
             economy_path: None,
@@ -1128,6 +1553,7 @@ impl Default for ServerConfig {
             rcon_bind: DEFAULT_RCON_BIND.to_owned(),
             rcon_allow_remote: false,
             asset_http_bind: Some(DEFAULT_ASSET_HTTP_BIND.to_owned()),
+            asset_cdn_url: None,
             admin_api_token: None,
             admin_api_bind: DEFAULT_ADMIN_API_BIND.to_owned(),
             web_panel_bind: None,
@@ -1138,6 +1564,7 @@ impl Default for ServerConfig {
             ensured_resources: Vec::new(),
             convars: BTreeMap::new(),
             replicated_convars: BTreeMap::new(),
+            server_info_convars: BTreeMap::new(),
             visibility: ServerVisibility::Private,
             preset: WorldPreset::Freeroam,
             enable_police: true,
@@ -1161,6 +1588,16 @@ impl Default for ServerConfig {
             allow_http_resources: Vec::new(),
             allow_ace_mutate_resources: Vec::new(),
             has_capabilities_section: false,
+            anticheat: AntiCheatConfig::default(),
+            require_signed_resources: false,
+            resource_signing_pubkeys: Vec::new(),
+            masterlist_v2_enabled: false,
+            masterlist_region: "US".to_owned(),
+            masterlist_language: "en".to_owned(),
+            masterlist_tags: Vec::new(),
+            pcap_dir: PathBuf::from("netdumps"),
+            backup_dir: PathBuf::from("backups"),
+            loading_screen: LoadingScreenConfig::default(),
         }
     }
 }
@@ -1177,12 +1614,89 @@ impl ServerConfig {
         let mut saw_whitelist = false;
         let mut saw_disable_sp_economy = false;
         let mut saw_enable_economy = false;
+        let mut saw_enabled_resources = false;
 
         let logical_lines = collect_toml_kv_lines(text);
-        for (raw_key, raw_val) in logical_lines {
+        for (section, raw_key, raw_val) in logical_lines {
             let key = raw_key.trim().to_ascii_lowercase();
             let val = raw_val.trim();
             let unquoted = unquote(val);
+
+            match section.as_str() {
+                "convars" => {
+                    let k = unquote(raw_key.trim()).trim().to_owned();
+                    if !k.is_empty() {
+                        cfg.convars.insert(k, unquoted.to_owned());
+                    }
+                    continue;
+                }
+                "replicated_convars" => {
+                    let k = unquote(raw_key.trim()).trim().to_owned();
+                    if !k.is_empty() {
+                        cfg.replicated_convars.insert(k, unquoted.to_owned());
+                    }
+                    continue;
+                }
+                "server_info_convars" => {
+                    let k = unquote(raw_key.trim()).trim().to_owned();
+                    if !k.is_empty() {
+                        cfg.server_info_convars.insert(k, unquoted.to_owned());
+                    }
+                    continue;
+                }
+                "loading_screen" => {
+                    match key.as_str() {
+                        "enabled" => {
+                            if let Some(b) = parse_bool(unquoted) {
+                                cfg.loading_screen.enabled = b;
+                            }
+                        }
+                        "title" => {
+                            cfg.loading_screen.title =
+                                sanitize_loading_text(unquoted, MAX_LOADING_TITLE_LEN);
+                        }
+                        "subtitle" => {
+                            cfg.loading_screen.subtitle =
+                                sanitize_loading_text(unquoted, MAX_LOADING_SUBTITLE_LEN);
+                        }
+                        "accent_hex" => {
+                            cfg.loading_screen.accent_hex =
+                                sanitize_hex_color(unquoted, DEFAULT_LOADING_ACCENT_HEX);
+                        }
+                        "bg_hex" => {
+                            cfg.loading_screen.bg_hex =
+                                sanitize_hex_color(unquoted, DEFAULT_LOADING_BG_HEX);
+                        }
+                        "discord_url" => {
+                            cfg.loading_screen.discord_url =
+                                sanitize_loading_url(unquoted, MAX_LOADING_URL_LEN);
+                        }
+                        "website_url" => {
+                            cfg.loading_screen.website_url =
+                                sanitize_loading_url(unquoted, MAX_LOADING_URL_LEN);
+                        }
+                        "tips" => {
+                            cfg.loading_screen.tips = parse_string_list(val)
+                                .into_iter()
+                                .map(|s| sanitize_loading_text(&s, MAX_LOADING_ITEM_LEN))
+                                .filter(|s| !s.is_empty())
+                                .take(MAX_LOADING_TIPS)
+                                .collect();
+                        }
+                        "rules" => {
+                            cfg.loading_screen.rules = parse_string_list(val)
+                                .into_iter()
+                                .map(|s| sanitize_loading_text(&s, MAX_LOADING_ITEM_LEN))
+                                .filter(|s| !s.is_empty())
+                                .take(MAX_LOADING_RULES)
+                                .collect();
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+                _ => {}
+            }
 
             match key.as_str() {
                 "bind" if !unquoted.is_empty() => cfg.bind = unquoted.to_owned(),
@@ -1232,6 +1746,17 @@ impl ServerConfig {
                 }
                 "db_file" | "db_path" if !unquoted.is_empty() => {
                     cfg.db_path = Some(PathBuf::from(unquoted));
+                }
+                "database_url" | "sv_database_url" => {
+                    let trimmed = unquoted.trim();
+                    if trimmed.is_empty()
+                        || trimmed.eq_ignore_ascii_case("off")
+                        || trimmed.eq_ignore_ascii_case("disabled")
+                    {
+                        cfg.database_url = None;
+                    } else if StorageDsn::parse(trimmed).is_ok() {
+                        cfg.database_url = Some(trimmed.to_owned());
+                    }
                 }
                 "bans_file" | "bans_path" if !unquoted.is_empty() => {
                     cfg.bans_path = Some(PathBuf::from(unquoted));
@@ -1344,6 +1869,17 @@ impl ServerConfig {
                         cfg.asset_http_bind = None;
                     } else {
                         cfg.asset_http_bind = Some(trimmed.to_owned());
+                    }
+                }
+                "asset_cdn_url" | "sv_asset_cdn_url" => {
+                    let trimmed = unquoted.trim();
+                    if trimmed.is_empty()
+                        || trimmed.eq_ignore_ascii_case("off")
+                        || trimmed.eq_ignore_ascii_case("disabled")
+                    {
+                        cfg.asset_cdn_url = None;
+                    } else if let Ok(valid) = validate_asset_cdn_url(trimmed) {
+                        cfg.asset_cdn_url = Some(valid);
                     }
                 }
                 "masterlist_url" | "sv_masterlist" => {
@@ -1478,6 +2014,7 @@ impl ServerConfig {
                 }
                 // Modular Lua 5.4 script toggles
                 "enabled_resources" => {
+                    saw_enabled_resources = true;
                     cfg.enabled_resources = parse_string_list(val);
                 }
                 "disabled_resources" => {
@@ -1503,6 +2040,84 @@ impl ServerConfig {
                 "allow_ace_mutate_resources" => {
                     cfg.has_capabilities_section = true;
                     cfg.allow_ace_mutate_resources = parse_string_list(val);
+                }
+                "anticheat_enabled" | "ac_enabled" => {
+                    if let Some(b) = parse_bool(unquoted) {
+                        cfg.anticheat.enabled = b;
+                    }
+                }
+                "movement_speed_action" | "ac_movement_speed" => {
+                    if let Some(act) = parse_anticheat_action(unquoted) {
+                        cfg.anticheat.policy.movement_speed = act;
+                    }
+                }
+                "movement_acceleration_action" | "ac_movement_acceleration" => {
+                    if let Some(act) = parse_anticheat_action(unquoted) {
+                        cfg.anticheat.policy.movement_acceleration = act;
+                    }
+                }
+                "teleport_action" | "ac_teleport" => {
+                    if let Some(act) = parse_anticheat_action(unquoted) {
+                        cfg.anticheat.policy.teleport = act;
+                    }
+                }
+                "fire_rate_action" | "ac_fire_rate" => {
+                    if let Some(act) = parse_anticheat_action(unquoted) {
+                        cfg.anticheat.policy.fire_rate = act;
+                    }
+                }
+                "weapon_range_action" | "ac_weapon_range" => {
+                    if let Some(act) = parse_anticheat_action(unquoted) {
+                        cfg.anticheat.policy.weapon_range = act;
+                    }
+                }
+                "godmode_action" | "ac_godmode" => {
+                    if let Some(act) = parse_anticheat_action(unquoted) {
+                        cfg.anticheat.policy.godmode = act;
+                    }
+                }
+                "entity_spam_action" | "ac_entity_spam" => {
+                    if let Some(act) = parse_anticheat_action(unquoted) {
+                        cfg.anticheat.policy.entity_spam = act;
+                    }
+                }
+                "max_entity_spawns_per_window" => {
+                    if let Ok(v) = unquoted.parse::<usize>() {
+                        cfg.anticheat.policy.max_entity_spawns_per_window = v.clamp(1, 500);
+                    }
+                }
+                "godmode_damage_threshold" => {
+                    if let Ok(v) = unquoted.parse::<u32>() {
+                        cfg.anticheat.policy.godmode_damage_threshold = v.clamp(25, 10_000);
+                    }
+                }
+                "require_signed_resources" => {
+                    if let Some(b) = parse_bool(unquoted) {
+                        cfg.require_signed_resources = b;
+                    }
+                }
+                "resource_signing_pubkeys" => {
+                    cfg.resource_signing_pubkeys = parse_string_list(val);
+                }
+                "masterlist_v2_enabled" | "masterlist_v2" => {
+                    if let Some(b) = parse_bool(unquoted) {
+                        cfg.masterlist_v2_enabled = b;
+                    }
+                }
+                "masterlist_region" | "region" if !unquoted.is_empty() => {
+                    cfg.masterlist_region = unquoted.to_owned();
+                }
+                "masterlist_language" | "language" if !unquoted.is_empty() => {
+                    cfg.masterlist_language = unquoted.to_owned();
+                }
+                "masterlist_tags" => {
+                    cfg.masterlist_tags = parse_string_list(val);
+                }
+                "pcap_dir" if !unquoted.is_empty() => {
+                    cfg.pcap_dir = PathBuf::from(unquoted);
+                }
+                "backup_dir" if !unquoted.is_empty() => {
+                    cfg.backup_dir = PathBuf::from(unquoted);
                 }
                 _ => {}
             }
@@ -1538,6 +2153,14 @@ impl ServerConfig {
         }
         if saw_enable_economy && !saw_disable_sp_economy {
             cfg.disable_sp_economy = cfg.enable_economy;
+        }
+        if !saw_enabled_resources && cfg.ensured_resources.is_empty() {
+            for &res in ALL_BUNDLED_RESOURCES {
+                let owned = res.to_owned();
+                if !cfg.disabled_resources.contains(&owned) {
+                    cfg.enabled_resources.push(owned);
+                }
+            }
         }
         if !cfg.enabled_resources.is_empty() {
             for res in &cfg.enabled_resources {
@@ -1597,6 +2220,16 @@ impl ServerConfig {
                 "sv_asset_http_bind" if tokens.len() >= 2 && !tokens[1].is_empty() => {
                     cfg.asset_http_bind = Some(tokens[1].clone());
                 }
+                "sv_asset_cdn_url" if tokens.len() >= 2 && !tokens[1].is_empty() => {
+                    if let Ok(valid) = validate_asset_cdn_url(&tokens[1]) {
+                        cfg.asset_cdn_url = Some(valid);
+                    }
+                }
+                "sv_database_url" if tokens.len() >= 2 && !tokens[1].is_empty() => {
+                    if StorageDsn::parse(&tokens[1]).is_ok() {
+                        cfg.database_url = Some(tokens[1].clone());
+                    }
+                }
                 "sv_masterlist" if tokens.len() >= 2 && !tokens[1].is_empty() => {
                     cfg.masterlist_url = Some(tokens[1].clone());
                 }
@@ -1622,6 +2255,10 @@ impl ServerConfig {
                 }
                 "setr" if tokens.len() >= 3 => {
                     cfg.replicated_convars
+                        .insert(tokens[1].clone(), tokens[2..].join(" "));
+                }
+                "sets" if tokens.len() >= 3 => {
+                    cfg.server_info_convars
                         .insert(tokens[1].clone(), tokens[2..].join(" "));
                 }
                 "add_admin" if tokens.len() >= 2 => {
@@ -1791,6 +2428,56 @@ impl ServerConfig {
             let disabled = &self.disabled_resources;
             self.ensured_resources.retain(|r| !disabled.contains(r));
         }
+        if let Some(raw_cdn) = self.asset_cdn_url.as_deref() {
+            self.asset_cdn_url = validate_asset_cdn_url(raw_cdn).ok();
+        }
+        if self.database_url.is_none()
+            && let Ok(env_db) = std::env::var("AMERICASM_DATABASE_URL")
+            && !env_db.trim().is_empty()
+        {
+            self.database_url = Some(env_db.trim().to_owned());
+        }
+        if let Some(raw_db) = self.database_url.as_deref()
+            && StorageDsn::parse(raw_db).is_err()
+        {
+            self.database_url = None;
+        }
+        if self.pcap_dir.is_relative() {
+            let base_dir = self
+                .config_path
+                .as_deref()
+                .and_then(|p| p.parent())
+                .filter(|p| !p.as_os_str().is_empty())
+                .or_else(|| {
+                    self.db_path
+                        .as_deref()
+                        .and_then(|p| p.parent())
+                        .filter(|p| !p.as_os_str().is_empty())
+                });
+            if let Some(dir) = base_dir {
+                self.pcap_dir = dir.join(&self.pcap_dir);
+            } else if self.config_path.is_none() && self.db_path.is_none() {
+                self.pcap_dir = std::env::temp_dir()
+                    .join("americasm-server")
+                    .join(&self.pcap_dir);
+            }
+        }
+    }
+
+    /// Parses and returns the configured [`StorageDsn`] when `database_url` is set.
+    pub fn validated_storage_dsn(&self) -> Result<Option<StorageDsn>, StorageDsnError> {
+        match self.database_url.as_deref() {
+            Some(url) => StorageDsn::parse(url).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Validates and returns the normalized `asset_cdn_url` when configured.
+    pub fn validated_asset_cdn_url(&self) -> Result<Option<String>, AssetCdnUrlError> {
+        match self.asset_cdn_url.as_deref() {
+            Some(url) => validate_asset_cdn_url(url).map(Some),
+            None => Ok(None),
+        }
     }
 
     /// Discovers modular resource package directories under `resources_dir`,
@@ -1824,13 +2511,14 @@ impl ServerConfig {
     }
 }
 
-fn collect_toml_kv_lines(text: &str) -> Vec<(String, String)> {
+fn collect_toml_kv_lines(text: &str) -> Vec<(String, String, String)> {
     let mut out = Vec::new();
-    let mut pending: Option<(String, String)> = None;
+    let mut current_section = String::new();
+    let mut pending: Option<(String, String, String)> = None;
 
     for raw in text.trim_start_matches('\u{FEFF}').lines() {
         let cleaned = strip_comment(raw).trim();
-        if let Some((key, mut acc)) = pending.take() {
+        if let Some((sec, key, mut acc)) = pending.take() {
             if !cleaned.is_empty() {
                 if !acc.ends_with('[') && !cleaned.starts_with(']') {
                     acc.push(' ');
@@ -1838,14 +2526,20 @@ fn collect_toml_kv_lines(text: &str) -> Vec<(String, String)> {
                 acc.push_str(cleaned);
             }
             if has_unquoted_close_bracket(&acc) {
-                out.push((key, acc));
+                out.push((sec, key, acc));
             } else {
-                pending = Some((key, acc));
+                pending = Some((sec, key, acc));
             }
             continue;
         }
 
-        if cleaned.is_empty() || cleaned.starts_with([';', '[']) {
+        if cleaned.is_empty() || cleaned.starts_with(';') {
+            continue;
+        }
+        if let Some(rest) = cleaned.strip_prefix('[') {
+            if let Some(header) = rest.strip_suffix(']') {
+                current_section = header.trim().to_ascii_lowercase();
+            }
             continue;
         }
         let Some((key, val)) = cleaned.split_once('=') else {
@@ -1853,13 +2547,21 @@ fn collect_toml_kv_lines(text: &str) -> Vec<(String, String)> {
         };
         let val = val.trim();
         if val.starts_with('[') && !has_unquoted_close_bracket(val) {
-            pending = Some((key.trim().to_owned(), val.to_owned()));
+            pending = Some((
+                current_section.clone(),
+                key.trim().to_owned(),
+                val.to_owned(),
+            ));
         } else {
-            out.push((key.trim().to_owned(), val.to_owned()));
+            out.push((
+                current_section.clone(),
+                key.trim().to_owned(),
+                val.to_owned(),
+            ));
         }
     }
-    if let Some((key, acc)) = pending {
-        out.push((key, acc));
+    if let Some((sec, key, acc)) = pending {
+        out.push((sec, key, acc));
     }
     out
 }
@@ -2280,6 +2982,34 @@ disabled_resources = ["americasm-economy"]
     }
 
     #[test]
+    fn minimal_toml_defaults_to_bundled_resources_and_resolves_pcap_dir() {
+        let minimal = ServerConfig::parse_toml("name = \"Minimal Server\"\n");
+        assert_eq!(minimal.enabled_resources.len(), ALL_BUNDLED_RESOURCES.len());
+        assert_eq!(minimal.ensured_resources.len(), ALL_BUNDLED_RESOURCES.len());
+
+        // Explicit empty list still loads zero resources.
+        let explicit_empty = ServerConfig::parse_toml("enabled_resources = []\n");
+        assert!(explicit_empty.enabled_resources.is_empty());
+        assert!(explicit_empty.ensured_resources.is_empty());
+
+        // Relative pcap_dir resolves relative to config_path parent (data dir) or temp dir in bare tests.
+        let mut cfg = ServerConfig {
+            config_path: Some(PathBuf::from("/data/server.toml")),
+            ..Default::default()
+        };
+        cfg.sanitize();
+        assert_eq!(cfg.pcap_dir, PathBuf::from("/data/netdumps"));
+
+        let mut bare = ServerConfig::default();
+        bare.sanitize();
+        assert!(
+            bare.pcap_dir.is_absolute(),
+            "bare test config pcap_dir must not pollute repo CWD: {:?}",
+            bare.pcap_dir
+        );
+    }
+
+    #[test]
     fn setup_patch_keeps_unrelated_keys_and_never_writes_overrides() {
         let existing = "\
 [server]
@@ -2328,12 +3058,13 @@ allowed_client_builds = [
     #[test]
     fn server_config_debug_never_prints_secrets() {
         let cfg = ServerConfig {
+            database_url: Some("postgres://app:DSN_SECRET_1@db:5432/x".to_owned()),
             rcon_password: Some("RCON_SECRET_2".to_owned()),
             admin_api_token: Some("TOKEN_SECRET_3".to_owned()),
             ..ServerConfig::default()
         };
         let dbg = format!("{cfg:?}");
-        for secret in ["RCON_SECRET_2", "TOKEN_SECRET_3"] {
+        for secret in ["DSN_SECRET_1", "RCON_SECRET_2", "TOKEN_SECRET_3"] {
             assert!(!dbg.contains(secret), "Debug leaked {secret}: {dbg}");
         }
     }
@@ -2346,5 +3077,59 @@ allowed_client_builds = [
             !ServerConfig::default().enable_anticheat,
             "configs without the key keep the previous behaviour"
         );
+    }
+
+    #[test]
+    fn loading_screen_toml_parsing_sanitization_and_ace_isolation() {
+        let toml = r##"
+[server]
+name = "Leonida RP"
+
+[ace]
+rules = ["group.mod command.kick allow"]
+
+[loading_screen]
+enabled = true
+title = "Leonida Roleplay"
+subtitle = "Serious RP · 64 Slots"
+accent_hex = "#4ca3e8"
+bg_hex = "not-a-color"
+discord_url = "https://discord.gg/leonida"
+website_url = "javascript:alert(1)"
+tips = ["Tip 1", "Tip 2"]
+rules = ["No RDM", "No VDM"]
+"##;
+        let cfg = ServerConfig::parse_toml(toml);
+        assert_eq!(cfg.ace_rules.len(), 1, "[ace].rules must stay isolated");
+        assert!(cfg.loading_screen.enabled);
+        assert_eq!(cfg.loading_screen.title, "Leonida Roleplay");
+        assert_eq!(cfg.loading_screen.subtitle, "Serious RP · 64 Slots");
+        assert_eq!(cfg.loading_screen.accent_hex, "#4CA3E8");
+        assert_eq!(cfg.loading_screen.bg_hex, DEFAULT_LOADING_BG_HEX);
+        assert_eq!(cfg.loading_screen.discord_url, "https://discord.gg/leonida");
+        assert!(cfg.loading_screen.website_url.is_empty(), "javascript: URL must be rejected");
+        assert_eq!(cfg.loading_screen.tips, vec!["Tip 1", "Tip 2"]);
+        assert_eq!(cfg.loading_screen.rules, vec!["No RDM", "No VDM"]);
+
+        // State bag entries must always stay strictly within MAX_BAG_STR_LEN (256 B).
+        let entries = cfg.loading_screen.to_state_bag_entries(&cfg.name);
+        assert!(entries.iter().any(|(k, v)| k == LOADING_SCREEN_STATE_BAG_KEY && v.is_some()));
+        for (k, v) in &entries {
+            if let Some(s) = v {
+                assert!(
+                    s.len() <= americasm_proto::MAX_BAG_STR_LEN,
+                    "state bag key '{k}' exceeded MAX_BAG_STR_LEN: {} bytes",
+                    s.len()
+                );
+            }
+        }
+
+        // Patching [loading_screen] must NOT clobber [ace].rules.
+        let mut updated = cfg.loading_screen.clone();
+        updated.rules = vec!["Rule Alpha".to_owned()];
+        let patched = patch_server_toml_keys(toml, &updated.to_toml_updates());
+        let reparsed = ServerConfig::parse_toml(&patched);
+        assert_eq!(reparsed.ace_rules.len(), 1);
+        assert_eq!(reparsed.loading_screen.rules, vec!["Rule Alpha"]);
     }
 }

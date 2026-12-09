@@ -9,6 +9,7 @@
 
 pub mod host;
 pub mod platform;
+pub mod proton_fallback;
 pub mod security;
 pub mod webview2;
 
@@ -28,6 +29,13 @@ pub use host::{
 pub use platform::{
     NuiBackendMode, OverlaySurface, detect_webview2_runtime, probe_system32_dll_datafile,
 };
+pub use proton_fallback::{
+    FallbackChatMessage, FallbackFocusLease, FallbackRenderCommand, FallbackRenderMode,
+    FallbackServerEntry, FallbackToast, HostEnvSnapshot, HostRuntimeEnv, HudBanner,
+    MAX_FALLBACK_BANNERS, MAX_FALLBACK_CHAT_MESSAGES, MAX_FALLBACK_SERVERS, MAX_FALLBACK_TOASTS,
+    NotificationSeverity, ProtonFallbackBridge, detect_host_runtime_env,
+    probe_ntdll_wine_get_version, select_fallback_render_mode,
+};
 pub use security::{
     MAX_NUI_MESSAGE_BYTES, NUI_REFERRER_POLICY, NUI_X_CONTENT_TYPE_OPTIONS, STRICT_NUI_CSP,
     STRICT_NUI_FRAME_CSP, STRICT_NUI_HOST_CSP, STRICT_SVG_NUI_CSP, VIRTUAL_HOST_ORIGIN,
@@ -37,10 +45,11 @@ pub use security::{
     validate_nui_json_payload, validate_nui_origin, validate_nui_url,
 };
 pub use webview2::{
-    AssetResolver, EdgeWebViewRuntime, NuiCallbackRequest, NuiHostCmd, WebView2Bridge,
+    AssetResolver, EdgeWebViewRuntime, MAX_RAW_INPUT_DEVICES, NuiCallbackRequest, NuiHostCmd,
+    RawInputApi, RawInputDeviceRecord, RawInputQueryResult, RawInputSnapshot, WebView2Bridge,
     WebView2Config, discover_edge_webview_runtime, is_verified_absolute_dll_path,
     is_verified_existing_dll, parse_edge_webview_semver, parse_inbound_web_message,
-    select_best_edge_webview_runtime_in_roots,
+    restore_raw_input_with, select_best_edge_webview_runtime_in_roots, snapshot_raw_input_with,
 };
 
 /// Maximum queued outbound NUI messages before dropping oldest stale frames.

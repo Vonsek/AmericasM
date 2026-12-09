@@ -1,0 +1,15 @@
+[package]
+name = "americasm-bench"
+description = "Synthetic load and performance regression harness for AmericasM V3 LMP3 delta quantization and fan-out."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+americasm-proto.workspace = true
+clap.workspace = true

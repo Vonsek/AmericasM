@@ -1,0 +1,151 @@
+"use strict";
+
+// AmericasM Customizable NUI Loading Screen controller.
+// Safe DOM only (zero innerHTML, zero eval, zero CSS gradients).
+(function () {
+  const startedAt = Date.now();
+  let tips = [
+    "Press F8 at any time to open the developer console.",
+    "Press T to chat and F11 to cycle proximity voice range.",
+    "All gameplay traffic is encrypted with ChaCha20-Poly1305 AEAD.",
+  ];
+  let tipIndex = 0;
+
+  function byId(id) {
+    return document.getElementById(id);
+  }
+
+  function sanitizeHex(raw, fallback) {
+    const clean = String(raw || "").trim().replace(/^#/, "");
+    return /^[0-9a-fA-F]{6}$/.test(clean) ? "#" + clean.toUpperCase() : fallback;
+  }
+
+  function applyConfig(cfg) {
+    if (!cfg || typeof cfg !== "object") {
+      return;
+    }
+    const root = byId("ls-root");
+    if (cfg.enabled === false) {
+      root.classList.add("hidden");
+      return;
+    }
+    root.classList.remove("hidden");
+
+    const accent = sanitizeHex(cfg.accent_hex, "#5B8E1C");
+    const bg = sanitizeHex(cfg.bg_hex, "#171A21");
+    document.documentElement.style.setProperty("--ls-accent", accent);
+    document.documentElement.style.setProperty("--ls-bg", bg);
+
+    if (typeof cfg.title === "string" && cfg.title.trim()) {
+      byId("ls-title").textContent = cfg.title.trim();
+    }
+    if (typeof cfg.subtitle === "string") {
+      byId("ls-subtitle").textContent = cfg.subtitle.trim();
+    }
+
+    if (Array.isArray(cfg.tips) && cfg.tips.length > 0) {
+      tips = cfg.tips.map(String).filter(function (s) { return s.trim().length > 0; });
+      tipIndex = 0;
+      if (tips.length > 0) {
+        byId("ls-tip-text").textContent = tips[0];
+      }
+    }
+
+    if (Array.isArray(cfg.rules) && cfg.rules.length > 0) {
+      const list = byId("ls-rules-list");
+      const frag = document.createDocumentFragment();
+      cfg.rules.slice(0, 8).forEach(function (rule) {
+        const text = String(rule || "").trim();
+        if (!text) {
+          return;
+        }
+        const li = document.createElement("li");
+        li.textContent = text;
+        frag.appendChild(li);
+      });
+      list.replaceChildren(frag);
+    }
+
+    const linksWrap = byId("ls-links");
+    const frag = document.createDocumentFragment();
+    if (typeof cfg.discord_url === "string" && cfg.discord_url.trim()) {
+      const b = document.createElement("span");
+      b.className = "ls-badge";
+      b.textContent = "DISCORD: " + cfg.discord_url.trim();
+      frag.appendChild(b);
+    }
+    if (typeof cfg.website_url === "string" && cfg.website_url.trim()) {
+      const b = document.createElement("span");
+      b.className = "ls-badge";
+      b.textContent = "WEB: " + cfg.website_url.trim();
+      frag.appendChild(b);
+    }
+    linksWrap.replaceChildren(frag);
+  }
+
+  function applyProgress(msg) {
+    const pct = Math.max(0, Math.min(100, Math.round(Number(msg.pct) || 0)));
+    const synced = Number(msg.synced) || 0;
+    const total = Number(msg.total) || 0;
+    let label = String(msg.stage || "Connecting");
+    if (total > 0) {
+      label += " (" + Math.min(synced, total) + "/" + total + ")";
+    }
+    byId("ls-stage").textContent = label;
+    byId("ls-pct").textContent = String(pct) + "%";
+    byId("ls-bar-fill").style.width = String(pct) + "%";
+  }
+
+  window.addEventListener("message", function (ev) {
+    const data = ev && ev.data;
+    if (!data || typeof data !== "object") {
+      return;
+    }
+    if (data.type === "loading:config") {
+      let merged = {};
+      if (typeof data.raw_json === "string" && data.raw_json.trim()) {
+        try {
+          merged = JSON.parse(data.raw_json);
+        } catch (_) {}
+      } else if (data.config && typeof data.config === "object") {
+        merged = Object.assign({}, data.config);
+      }
+      if (typeof data.links_json === "string" && data.links_json.trim()) {
+        try {
+          const links = JSON.parse(data.links_json);
+          if (!merged.discord_url && links.discord_url) {
+            merged.discord_url = links.discord_url;
+          }
+          if (!merged.website_url && links.website_url) {
+            merged.website_url = links.website_url;
+          }
+        } catch (_) {}
+      }
+      if ((!Array.isArray(merged.tips) || merged.tips.length === 0) && Array.isArray(data.tips) && data.tips.length > 0) {
+        merged.tips = data.tips;
+      }
+      if ((!Array.isArray(merged.rules) || merged.rules.length === 0) && Array.isArray(data.rules) && data.rules.length > 0) {
+        merged.rules = data.rules;
+      }
+      applyConfig(merged);
+    } else if (data.type === "loading:progress") {
+      applyProgress(data);
+    } else if (data.type === "loading:shutdown") {
+      byId("ls-root").classList.add("hidden");
+    }
+  });
+
+  window.setInterval(function () {
+    const secs = Math.floor((Date.now() - startedAt) / 1000);
+    const mm = String(Math.floor(secs / 60)).padStart(2, "0");
+    const ss = String(secs % 60).padStart(2, "0");
+    byId("ls-elapsed").textContent = "Elapsed " + mm + ":" + ss;
+    if (tips.length > 0) {
+      const nextIdx = Math.floor(secs / 4) % tips.length;
+      if (nextIdx !== tipIndex) {
+        tipIndex = nextIdx;
+        byId("ls-tip-text").textContent = tips[tipIndex];
+      }
+    }
+  }, 1000);
+})();

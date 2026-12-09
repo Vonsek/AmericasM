@@ -995,6 +995,7 @@ fn shortcut_formatting_and_silent_launcher_spec_enforce_larp_mp_zero_and_isolati
         &runtime,
         &LauncherConfig {
             auto_update_on_launch: false,
+            series_s_mode: false,
         },
     )
     .unwrap();
@@ -1055,6 +1056,39 @@ fn zero_save_seeding_isolation_v2_save_free_native_boot() {
     assert_eq!(sp_hash_before, sp_hash_after);
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn direct_connect_sanitizer_does_not_panic_on_non_ascii_at_prefix_boundary() {
+    // Byte 12 falls inside the multi-byte char: slicing at a fixed index used to panic.
+    for input in ["abcdefghijk\u{e9}", "play.example.\u{e9}", "abcdefghij\u{1F600}x", "\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}"] {
+        assert!(americasm_installer::sanitize_direct_connect_addr(input).is_err(), "{input:?}");
+    }
+}
+
+#[test]
+fn sp_guard_rejects_unc_form_of_sp_data_child_data_mp() {
+    let base = fresh_temp_dir("unc_sp");
+    let game = base.join("Larp Game");
+    let nested = game.join("data").join("x");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(game.join("options.ini"), b"sp").unwrap();
+    let local = nested.join("data-mp");
+    // `C:\a\b` -> `\\localhost\C$\a\b` (administrative share of the same volume).
+    let s = local.to_string_lossy().into_owned();
+    let (drive, rest) = s.split_at(2);
+    let unc = PathBuf::from(format!(r"\\localhost\{}${}", &drive[..1], rest));
+    assert!(americasm_installer::guard_installer_safe_output_path(&local).is_err());
+    if fs::metadata(unc.parent().unwrap()).is_ok() {
+        assert!(
+            americasm_installer::guard_installer_safe_output_path(&unc).is_err(),
+            "UNC form must be rejected too: {}",
+            unc.display()
+        );
+    } else {
+        eprintln!("admin share not reachable; UNC half skipped");
+    }
+    let _ = fs::remove_dir_all(&base);
 }
 
 #[test]
@@ -1268,4 +1302,37 @@ fn install_never_writes_an_mp_opt_in_marker_beside_the_asi() {
         );
     }
     let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(windows)]
+#[test]
+fn hub_write_guards_fail_closed_on_dangling_junction() {
+    let base = fresh_temp_dir("hub_dangling_junction");
+    let dest = base.join("gone");
+    let link = base.join(DATA_MP_SUBDIR);
+    fs::create_dir_all(&dest).unwrap();
+    let made = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&link)
+        .arg(&dest)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !made {
+        eprintln!("mklink /J unavailable; dangling-junction test skipped");
+        let _ = fs::remove_dir_all(&base);
+        return;
+    }
+    fs::remove_dir(&dest).unwrap();
+    assert!(link.symlink_metadata().is_ok() && fs::canonicalize(&link).is_err());
+    assert!(matches!(
+        americasm_installer::guard_installer_mp_write_path(&link.join("known_servers.json")),
+        Err(InstallerError::UnsafePath(_))
+    ));
+    assert!(matches!(
+        americasm_installer::guard_installer_safe_output_path(&link),
+        Err(InstallerError::UnsafePath(_))
+    ));
+    let _ = fs::remove_dir(&link);
+    let _ = fs::remove_dir_all(&base);
 }

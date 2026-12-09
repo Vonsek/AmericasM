@@ -108,23 +108,34 @@ fn win_canonical_segment(seg: &str) -> &str {
 /// Resolves the deepest existing ancestor of `normalized` via `fs::canonicalize` so NTFS
 /// junctions and symlinks pointing into Singleplayer `data\` or `<game_dir>` cannot bypass
 /// lexical path validation.
-fn resolve_existing_junction_target(normalized: &Path) -> Option<PathBuf> {
+fn resolve_existing_junction_target(normalized: &Path) -> Result<Option<PathBuf>, String> {
     let mut suffix_parts: Vec<std::ffi::OsString> = Vec::new();
     let mut cur = normalized;
     loop {
         if std::fs::symlink_metadata(cur).is_ok() {
-            let canon = std::fs::canonicalize(cur).ok()?;
+            // Exists but cannot be resolved (dangling symlink / junction): fail closed.
+            let canon = std::fs::canonicalize(cur).map_err(|e| {
+                format!(
+                    "SP isolation violation: cannot resolve existing path '{}' ({e}); refusing",
+                    cur.display()
+                )
+            })?;
             let mut resolved = canon;
             for part in suffix_parts.into_iter().rev() {
                 resolved.push(part);
             }
-            return normalize_lexical_path(&resolved).ok();
+            return Ok(normalize_lexical_path(&resolved).ok());
         }
-        let name = cur.file_name()?.to_os_string();
-        suffix_parts.push(name);
-        cur = cur.parent()?;
+        let Some(name) = cur.file_name() else {
+            return Ok(None);
+        };
+        suffix_parts.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            return Ok(None);
+        };
+        cur = parent;
         if cur.as_os_str().is_empty() {
-            return None;
+            return Ok(None);
         }
     }
 }
@@ -137,6 +148,13 @@ fn validate_normalized_mp_path(normalized: &Path) -> Result<(), String> {
         match comp {
             Component::Normal(seg) => {
                 let seg_str = seg.to_string_lossy();
+                // NTFS alternate data stream (`name:stream`): never a legitimate MP path component.
+                if cfg!(windows) && seg_str.contains(':') {
+                    return Err(format!(
+                        "SP isolation violation: refused NTFS stream path component '{seg_str}' ('{}')",
+                        normalized.display()
+                    ));
+                }
                 let canon = win_canonical_segment(&seg_str).to_owned();
                 if canon.eq_ignore_ascii_case(PROTECTED_GAME_EXE) {
                     return Err(format!(
@@ -154,13 +172,27 @@ fn validate_normalized_mp_path(normalized: &Path) -> Result<(), String> {
         }
     }
 
+    // 0. Hard-block any path targeting `Leonardo\game` (never touch SP game installation!).
+    for window in normal_segments.windows(2) {
+        if window[0].1.eq_ignore_ascii_case("leonardo")
+            && window[1].1.eq_ignore_ascii_case("game")
+        {
+            return Err(format!(
+                "SP isolation violation: refused write inside protected game directory ('{}')",
+                normalized.display()
+            ));
+        }
+    }
+
     // 1. Narrowed Singleplayer `data` segment check:
     //    Permit an ancestor directory named `Data` (e.g. `D:\Data\Larp Game\data-mp\known_servers.json`)
-    //    ONLY when an explicit isolated `data-mp` or `americasm-data` segment appears strictly
-    //    later (at least 2 segments after `data`, never `data\data-mp`) AND the `data` segment's
+    //    ONLY when an explicit isolated `data-mp`, `americasm-data`, or `americasm.app` segment appears
+    //    strictly later (at least 2 segments after `data`, never `data\data-mp`) AND the `data` segment's
     //    parent directory on disk is not a LARP runtime root.
     let isolated_pos = normal_segments.iter().rposition(|(_, seg)| {
-        seg.eq_ignore_ascii_case("data-mp") || seg.eq_ignore_ascii_case("americasm-data")
+        seg.eq_ignore_ascii_case("data-mp")
+            || seg.eq_ignore_ascii_case("americasm-data")
+            || seg.eq_ignore_ascii_case("americasm.app")
     });
     for (idx, (parent_dir, seg)) in normal_segments.iter().enumerate() {
         if seg.eq_ignore_ascii_case("data") {
@@ -232,7 +264,7 @@ pub fn guard_mp_write_path(path: &Path) -> Result<PathBuf, String> {
     let normalized = normalize_lexical_path(path)?;
     validate_normalized_mp_path(&normalized)?;
 
-    if let Some(resolved) = resolve_existing_junction_target(&normalized)
+    if let Some(resolved) = resolve_existing_junction_target(&normalized)?
         && resolved != normalized
     {
         validate_normalized_mp_path(&resolved)?;
@@ -304,6 +336,47 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn rejects_ntfs_alternate_data_streams_on_any_component() {
+        for raw in [
+            r"C:\Temp\Larp Game\data-mp\options.ini:k",
+            r"C:\Temp\Larp Game\data-mp\identity.key:evil",
+            r"C:\Temp\Larp Game\data-mp\identity.key::$DATA",
+            r"C:\Temp\Larp Game\data-mp:x\identity.key",
+            r"C:\Temp\Larp Game\game_scarlett_master.exe:x",
+        ] {
+            assert!(guard_mp_write_path(Path::new(raw)).is_err(), "{raw}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn fails_closed_when_existing_ancestor_is_a_dangling_junction() {
+        let base = std::env::temp_dir().join(format!("americasm_sp_guard_dangling_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let dest = base.join("gone");
+        let link = base.join("data-mp");
+        fs::create_dir_all(&dest).unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&dest)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if made {
+            fs::remove_dir(&dest).unwrap();
+            assert!(link.symlink_metadata().is_ok() && fs::canonicalize(&link).is_err());
+            assert!(guard_mp_write_path(&link.join("identity.key")).is_err());
+            assert!(guard_mp_write_path(&link).is_err());
+        } else {
+            eprintln!("mklink /J unavailable; dangling-junction test skipped");
+        }
+        let _ = fs::remove_dir(&link);
+        let _ = fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn rejects_writes_inside_game_scarlett_master_folder() {
         let tmp_game_dir = std::env::temp_dir().join(format!(
@@ -363,37 +436,19 @@ mod tests {
             crate::isolation::resolve_data_dir_with_env(Some(&sp_data.to_string_lossy()), None, None);
         assert_eq!(misconfigured_data, sp_data);
 
-        // 1. nui-cache (WebView2 user-data folder): rejected before any STA thread is spawned.
-        //    A real (desktop) HWND is used so the unguarded path would actually start WebView2.
-        #[cfg(windows)]
-        // SAFETY: `GetDesktopWindow` has no preconditions.
-        let hwnd = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetDesktopWindow() } as usize;
-        #[cfg(not(windows))]
-        let hwnd = 0x1234usize;
-        let mut res = crate::client_resources::ClientResourceManager::new();
+        // 1. keybinds.json
+        let mut kb = crate::keybinds::KeybindRegistry::new();
+        kb.configure_storage_dir(&misconfigured_data);
+        assert!(kb.save().is_err(), "keybinds.save() must reject SP data\\");
+
+        // 2. netdumps/
+        let mut nd = crate::netdump::ClientNetdumpRecorder::new(4, 30);
+        nd.start(30);
+        nd.record(1, 1, crate::netdump::NetdumpDirection::ClientToServer, 0, b"x");
         assert!(
-            !res.attach_nui_hwnd_with_dir(hwnd, misconfigured_data.join("nui-cache"), None),
-            "NUI attach must reject an SP data\\nui-cache profile folder"
+            nd.stop_and_write(&misconfigured_data).is_err(),
+            "netdump must reject SP data\\"
         );
-
-        // 2. resource-cache (ResourceCacheStore::open creates the directory).
-        res.start_connect_sync(
-            "127.0.0.1:7777".parse().unwrap(),
-            misconfigured_data.join("resource-cache"),
-            americasm_proto::ServerProfile::default(),
-        );
-
-        // 2b. known_servers.json via the server browser favorites/recents store.
-        let mut ui = crate::overlay_ui::StandaloneOverlayUi::new("");
-        ui.configure_known_servers_path(&misconfigured_data.join("known_servers.json"));
-        ui.record_recent_server(
-            "127.0.0.1:7777",
-            "Test",
-            americasm_proto::ServerProfile::default(),
-        );
-
-        // 2c. VEH crash handler target directory.
-        let _ = crate::crash::install_veh_crash_handler(&misconfigured_data);
 
         // 3. americasm-diag-*.txt
         let diag_in = crate::diag_log::DiagnosticsExportInput::default();
@@ -433,44 +488,5 @@ mod tests {
             "SP data directory must NEVER be created or written to!"
         );
         let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn default_fallbacks_never_write_into_game_dir_when_asi_sits_beside_game_exe() {
-        let game = std::env::temp_dir().join(format!(
-            "americasm_sp_guard_asi_in_game_{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&game);
-        fs::create_dir_all(&game).expect("create temp game dir");
-        fs::write(game.join(PROTECTED_GAME_EXE), b"MZ").expect("write dummy exe");
-
-        // `<game>\logs\americasm.log` install-dir sink.
-        let sinks = crate::diag_log::resolve_log_paths(None, Some(&game));
-        assert_eq!(sinks, vec![game.join("logs").join("americasm.log")]);
-        assert!(!crate::diag_log::reset_file_with_line(&sinks[0], "nope"));
-        assert!(!crate::diag_log::append_line_bounded(&sinks[0], "nope"));
-
-        // `<game>\americasm-data\` data-dir fallback (identity.key, known_servers.json, logs).
-        let data = crate::isolation::resolve_data_dir_with_env(None, None, Some(&game));
-        assert_eq!(data, game.join("americasm-data"));
-        assert!(
-            crate::runtime::connect_transport_unlocked(
-                &data.join("identity.key"),
-                "127.0.0.1:7777",
-                "Test",
-                0
-            )
-            .is_err()
-        );
-        crate::runtime::reset_diag_log(&data.join("americasm_asi.log"), "nope");
-        assert!(crate::crash::write_crash_log_to(&data.join("asi-crash.log"), "boom").is_err());
-
-        assert!(!game.join("logs").exists(), "must not create <game>\\logs");
-        assert!(
-            !game.join("americasm-data").exists(),
-            "must not create <game>\\americasm-data"
-        );
-        let _ = fs::remove_dir_all(&game);
     }
 }

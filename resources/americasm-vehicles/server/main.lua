@@ -108,15 +108,44 @@ local function spawnVehicleForPlayer(playerId, modelName)
 
     local x, y, z = GetPlayerCoords(pid)
     if x == nil then
-        x, y, z = -5361.0, 3481.0, 66.8
+        x, y, z = -5354.0, 3489.0, 66.8
     end
+    local hdg = (type(GetPlayerHeading) == "function" and GetPlayerHeading(pid)) or 0.0
+    -- Spawn 4.8m ahead of the player and offset laterally if another vehicle occupies the bay.
+    local spawnX = x - math.sin(hdg) * 4.8
+    local spawnY = y + math.cos(hdg) * 4.8
+    local spawnZ = z + 0.35
+    local rightX = math.cos(hdg)
+    local rightY = math.sin(hdg)
+    for attempt = 0, 5 do
+        local cx = spawnX + rightX * (attempt * 6.5)
+        local cy = spawnY + rightY * (attempt * 6.5)
+        local occupied = false
+        for _, existing in pairs(vehiclesById) do
+            if existing.pos then
+                local dx = existing.pos.x - cx
+                local dy = existing.pos.y - cy
+                if (dx * dx + dy * dy) < (6.0 * 6.0) then
+                    occupied = true
+                    break
+                end
+            end
+        end
+        if not occupied then
+            spawnX = cx
+            spawnY = cy
+            break
+        end
+    end
+    local vehHeading = hdg + 1.5707963
 
     local netId = nextNetId
     nextNetId = nextNetId + 1
 
     local serverEntityNetId = nil
     if type(SpawnServerVehicle) == "function" then
-        local okSpawn, srvNet = pcall(SpawnServerVehicle, spec.model, x, y, z, 0.0, {
+        local spawnModel = spec.hash or spec.model
+        local okSpawn, srvNet = pcall(SpawnServerVehicle, spawnModel, spawnX, spawnY, spawnZ, vehHeading, {
             plate = "AM" .. tostring(netId % 100000),
             locked = false,
             persist = false,
@@ -137,7 +166,7 @@ local function spawnVehicleForPlayer(playerId, modelName)
         headlights = false,
         engine = true,
         seats = { [0] = pid },
-        pos = { x = x, y = y, z = z },
+        pos = { x = spawnX, y = spawnY, z = spawnZ },
     }
     vehiclesById[netId] = veh
     playerOwnedVehicle[pid] = netId
@@ -161,9 +190,9 @@ local function spawnVehicleForPlayer(playerId, modelName)
         label = spec.label,
         seats = spec.seats,
         locked = false,
-        x = x,
-        y = y,
-        z = z,
+        x = spawnX,
+        y = spawnY,
+        z = spawnZ,
     })
     return veh, nil
 end

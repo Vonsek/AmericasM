@@ -23,9 +23,13 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
 use americasm_installer::{
-    InstallRequest, check_github_latest_release, check_update_from_url, cleanup_stale_old_files,
-    inspect_install, install_verified, perform_signed_github_update, read_installed_version,
-    resolve_release_pubkey, uninstall,
+    AppDataLayout, InstallRequest, auto_detect_install_dirs,
+    bootstrap_single_exe_appdata_with_registration, check_github_latest_release,
+    check_update_from_url, cleanup_stale_old_files, default_saved_path_file,
+    ensure_setup_exe_in_target, export_redacted_crash_bundle, inspect_appdata_status,
+    inspect_install, install_verified, load_saved_install_path, parse_americasm_deep_link,
+    perform_signed_github_update, read_appdata_launcher_config, read_installed_version,
+    register_americasm_url_protocol_hkcu, resolve_release_pubkey, uninstall,
 };
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -40,6 +44,23 @@ struct Cli {
     /// Launch AmericasM silently via the compact Flat Industrial splash (zero console window).
     #[arg(long, default_value_t = false)]
     launch: bool,
+
+    /// Open the ultra-lightweight native Win32 Quick-Play Server Hub (zero console window).
+    #[arg(long, default_value_t = false)]
+    hub: bool,
+
+    /// Handle an `americasm://connect/<host>[:<port>]` deep link and launch isolated MP with AMERICASM_SERVER.
+    #[arg(long)]
+    connect_uri: Option<String>,
+
+    /// Bootstrap the canonical `%LOCALAPPDATA%\AmericasM\` single-EXE AppData layout,
+    /// migrate legacy `data-mp\` user files read-only, persist target runtime dir, and register HKCU protocol.
+    #[arg(long, default_value_t = false)]
+    bootstrap_appdata: bool,
+
+    /// Print the current status of the `%LOCALAPPDATA%\AmericasM\` single-EXE AppData layout.
+    #[arg(long, default_value_t = false)]
+    appdata_status: bool,
 
     /// Check GitHub Releases (https://api.github.com/repos/Vonsek/AmericasM/releases/latest) for updates.
     #[arg(long, default_value_t = false)]
@@ -64,6 +85,10 @@ struct Cli {
     /// Force re-applying the latest signed release even if already up to date.
     #[arg(long, default_value_t = false)]
     force: bool,
+
+    /// Export a redacted crash & diagnostics bundle from `<target>/data-mp/` into `<output_dir>` (never touches SP `data/`).
+    #[arg(long)]
+    export_crash_bundle: Option<PathBuf>,
 
     #[command(subcommand)]
     command: Option<Commands>,
@@ -149,7 +174,12 @@ fn is_explicit_cli_invocation(args: &[String]) -> bool {
     if args.is_empty() {
         return false;
     }
-    if args.iter().any(|a| a == "--launch") {
+    if args.iter().any(|a| {
+        a == "--launch"
+            || a == "--hub"
+            || a == "--connect-uri"
+            || a.starts_with("--connect-uri=")
+    }) {
         return false;
     }
     args.iter().any(|a| {
@@ -157,6 +187,9 @@ fn is_explicit_cli_invocation(args: &[String]) -> bool {
             a.as_str(),
             "--check-update"
                 | "--update"
+                | "--bootstrap-appdata"
+                | "--appdata-status"
+                | "--export-crash-bundle"
                 | "--target"
                 | "--help"
                 | "-h"
@@ -170,6 +203,7 @@ fn is_explicit_cli_invocation(args: &[String]) -> bool {
                 | "interactive"
                 | "help"
         ) || a.starts_with("--target=")
+            || a.starts_with("--export-crash-bundle=")
     })
 }
 
@@ -184,6 +218,101 @@ fn main() -> Result<()> {
 
     let cli = Cli::parse();
 
+    if cli.appdata_status && cli.command.is_none() {
+        let layout = AppDataLayout::resolve()
+            .context("unable to resolve %LOCALAPPDATA%\\AmericasM or AMERICASM_APPDATA_DIR")?;
+        let st = inspect_appdata_status(&layout);
+        println!("AppData root:         {}", st.layout.root.display());
+        println!("AppData app_dir:      {}", st.layout.app_dir.display());
+        println!("AppData data_mp_dir:  {}", st.layout.data_mp_dir.display());
+        println!("AppData logs_dir:     {}", st.layout.logs_dir.display());
+        println!("Initialized:          {}", st.initialized);
+        println!("AmericasM.exe:        {}", st.app_exe_present);
+        println!("data-mp/ present:     {}", st.data_mp_present);
+        println!("data-mp/kvp/ present: {}", st.kvp_dir_present);
+        println!("logs/ present:        {}", st.logs_dir_present);
+        println!("known_servers.json:   {}", st.known_servers_present);
+        println!("keybinds.json:        {}", st.keybinds_present);
+        println!("identity.key:         {}", st.identity_key_present);
+        println!("Portable mode env:    {}", st.portable_mode_env);
+        if let Some(dir) = st.target_runtime_dir {
+            println!("Target runtime dir:   {}", dir.display());
+        } else {
+            println!("Target runtime dir:   (unset)");
+        }
+        return Ok(());
+    }
+
+    if cli.bootstrap_appdata && cli.command.is_none() {
+        let layout = AppDataLayout::resolve()
+            .context("unable to resolve %LOCALAPPDATA%\\AmericasM or AMERICASM_APPDATA_DIR")?;
+        let current_exe = std::env::current_exe().context("resolve current executable path")?;
+        let target_dir = cli
+            .target
+            .clone()
+            .or_else(|| {
+                read_appdata_launcher_config(&layout)
+                    .ok()
+                    .and_then(|c| c.target_runtime_dir)
+                    .filter(|d| d.is_dir())
+            })
+            .or_else(|| default_saved_path_file().and_then(|p| load_saved_install_path(&p)))
+            .or_else(|| auto_detect_install_dirs().into_iter().next());
+        let report = bootstrap_single_exe_appdata_with_registration(
+            &current_exe,
+            target_dir.as_deref(),
+            &layout,
+            true,
+        )
+        .context("bootstrap single-EXE AppData layout")?;
+        println!("AmericasM single-EXE AppData bootstrap complete!");
+        println!("  AppData root:       {}", report.layout.root.display());
+        println!("  Executable:         {}", report.layout.app_exe_path().display());
+        println!("  Copied exe:         {}", report.copied_exe);
+        println!("  Skipped same exe:   {}", report.skipped_same_exe);
+        println!("  Migrated files:     {:?}", report.migrated_files);
+        if let Some(dir) = report.persisted_target_dir {
+            println!("  Target runtime dir: {}", dir.display());
+        }
+        println!("  HKCU protocol reg:  {}", report.protocol_registered);
+        println!("  Singleplayer data/: UNTOUCHED");
+        return Ok(());
+    }
+
+    if let Some(uri) = cli.connect_uri.as_deref()
+        && cli.command.is_none()
+    {
+        let raw_args: Vec<String> = std::env::args().skip(1).collect();
+        americasm_installer::deeplink::protocol_handler_args_are_exact(&raw_args)
+            .map_err(|e| anyhow::anyhow!("invalid americasm:// protocol launch: {e}"))?;
+        let connect_target = parse_americasm_deep_link(uri)
+            .map_err(|e| anyhow::anyhow!("invalid americasm:// deep link: {e}"))?;
+        #[cfg(windows)]
+        {
+            return gui::run_silent_launcher_splash_with_server(
+                None,
+                None,
+                Some(connect_target),
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = connect_target;
+            anyhow::bail!("americasm:// deep link launcher (--connect-uri) requires Windows");
+        }
+    }
+
+    if cli.hub && cli.command.is_none() {
+        #[cfg(windows)]
+        {
+            return gui::run_quick_play_hub(cli.target);
+        }
+        #[cfg(not(windows))]
+        {
+            anyhow::bail!("Quick-Play Server Hub (--hub) requires Windows");
+        }
+    }
+
     if cli.launch && cli.command.is_none() {
         #[cfg(windows)]
         {
@@ -193,6 +322,26 @@ fn main() -> Result<()> {
         {
             anyhow::bail!("silent GUI launcher (--launch) requires Windows");
         }
+    }
+
+    if let Some(output_dir) = cli.export_crash_bundle.as_deref()
+        && cli.command.is_none()
+    {
+        let target = cli
+            .target
+            .clone()
+            .or_else(|| default_saved_path_file().and_then(|p| load_saved_install_path(&p)))
+            .context("--export-crash-bundle requires --target <dir> (or a saved install path)")?;
+        let report = export_redacted_crash_bundle(&target, output_dir)
+            .context("export redacted crash bundle")?;
+        println!(
+            "Exported redacted crash bundle: {} (files={}, redactions={}, bytes={})",
+            report.bundle_path.display(),
+            report.files_collected,
+            report.redactions_applied,
+            report.total_bytes
+        );
+        return Ok(());
     }
 
     if cli.check_update && cli.command.is_none() {
@@ -241,13 +390,16 @@ fn main() -> Result<()> {
         }) => {
             let _ = cleanup_stale_old_files(&target);
             let receipt = install_verified(&InstallRequest {
-                target_dir: target,
+                target_dir: target.clone(),
                 asi_path: asi,
                 sig_path: sig,
                 expected_pubkey_hex: pubkey,
                 expected_version: version,
             })
             .context("verified installation failed")?;
+            if let Ok(setup_exe) = ensure_setup_exe_in_target(&target) {
+                let _ = register_americasm_url_protocol_hkcu(&setup_exe);
+            }
             println!("AmericasM {} installed and verified!", receipt.version);
             println!("  Module:  {}", receipt.installed_asi_path.display());
             println!("  Sidecar: {}", receipt.installed_sig_path.display());
@@ -589,12 +741,19 @@ fn prompt_required<R: BufRead, W: Write>(
 
 #[cfg(test)]
 mod tests {
-    use super::is_explicit_cli_invocation;
+    use super::{Cli, is_explicit_cli_invocation};
+    use clap::Parser;
 
     #[test]
     fn cli_console_attachment_classification() {
         assert!(!is_explicit_cli_invocation(&[]));
         assert!(!is_explicit_cli_invocation(&["--launch".to_owned()]));
+        assert!(!is_explicit_cli_invocation(&["--hub".to_owned()]));
+        assert!(!is_explicit_cli_invocation(&[
+            "--hub".to_owned(),
+            "--target".to_owned(),
+            r"K:\Larp Game".to_owned()
+        ]));
         assert!(!is_explicit_cli_invocation(&[
             "--launch".to_owned(),
             "--target".to_owned(),
@@ -604,8 +763,57 @@ mod tests {
         assert!(is_explicit_cli_invocation(&["--version".to_owned()]));
         assert!(is_explicit_cli_invocation(&["--check-update".to_owned()]));
         assert!(is_explicit_cli_invocation(&["--update".to_owned()]));
+        assert!(is_explicit_cli_invocation(&[
+            "--bootstrap-appdata".to_owned()
+        ]));
+        assert!(is_explicit_cli_invocation(&[
+            "--appdata-status".to_owned()
+        ]));
         assert!(is_explicit_cli_invocation(&["status".to_owned()]));
         assert!(is_explicit_cli_invocation(&["install".to_owned()]));
         assert!(is_explicit_cli_invocation(&["uninstall".to_owned()]));
+    }
+
+    #[test]
+    fn cli_parses_hub_launch_and_connect_uri_flags() {
+        let hub_cli = Cli::try_parse_from(["AmericasM-Setup", "--hub", "--target", r"K:\Larp Game"])
+            .expect("parse --hub");
+        assert!(hub_cli.hub);
+        assert!(!hub_cli.launch);
+        assert_eq!(
+            hub_cli.target.as_deref(),
+            Some(std::path::Path::new(r"K:\Larp Game"))
+        );
+
+        let launch_cli = Cli::try_parse_from(["AmericasM-Setup", "--launch"]).expect("parse --launch");
+        assert!(launch_cli.launch);
+        assert!(!launch_cli.hub);
+
+        let uri_cli = Cli::try_parse_from([
+            "AmericasM-Setup",
+            "--connect-uri",
+            "americasm://connect/127.0.0.1:30120",
+        ])
+        .expect("parse --connect-uri");
+        assert_eq!(
+            uri_cli.connect_uri.as_deref(),
+            Some("americasm://connect/127.0.0.1:30120")
+        );
+        assert!(!uri_cli.hub);
+
+        let boot_cli = Cli::try_parse_from([
+            "AmericasM-Setup",
+            "--bootstrap-appdata",
+            "--target",
+            r"K:\Larp Game",
+        ])
+        .expect("parse --bootstrap-appdata");
+        assert!(boot_cli.bootstrap_appdata);
+        assert!(!boot_cli.appdata_status);
+
+        let status_cli =
+            Cli::try_parse_from(["AmericasM-Setup", "--appdata-status"]).expect("parse --appdata-status");
+        assert!(status_cli.appdata_status);
+        assert!(!status_cli.bootstrap_appdata);
     }
 }

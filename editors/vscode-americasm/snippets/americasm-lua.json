@@ -1,0 +1,78 @@
+{
+  "RegisterNetEvent Handler": {
+    "prefix": "am-netevent",
+    "body": [
+      "RegisterNetEvent(\"${1:resource}:${2:event}\", function(${3:...})",
+      "  local src = source",
+      "  $0",
+      "end)"
+    ],
+    "description": "Register a bounded reliable AmericasM network event handler."
+  },
+  "Server RPC Callback": {
+    "prefix": "am-callback",
+    "body": [
+      "lib.callback.register(\"${1:resource}:${2:action}\", function(src, ${3:payload})",
+      "  $0",
+      "  return { ok = true }",
+      "end)"
+    ],
+    "description": "Register a typed AmericasM server RPC callback via lib.callback.register."
+  },
+  "Await Server Callback": {
+    "prefix": "am-await-cb",
+    "body": [
+      "local ok, result = lib.callback.await(\"${1:resource}:${2:action}\", ${3:5000}, ${4:payload})",
+      "if ok then",
+      "  $0",
+      "end"
+    ],
+    "description": "Await a server RPC callback from a client script."
+  },
+  "CreateThread Loop": {
+    "prefix": "am-thread",
+    "body": [
+      "CreateThread(function()",
+      "  while true do",
+      "    $0",
+      "    Wait(${1:100})",
+      "  end",
+      "end)"
+    ],
+    "description": "Create a cooperative scheduled thread with Wait() yield."
+  },
+  "Register Resource Export": {
+    "prefix": "am-export",
+    "body": [
+      "exports(\"${1:exportName}\", function(${2:arg})",
+      "  $0",
+      "end)"
+    ],
+    "description": "Expose a callable function from this resource via exports()."
+  },
+  "Sphere Zone": {
+    "prefix": "am-zone-sphere",
+    "body": [
+      "local ${1:zone} = lib.zones.sphere({",
+      "  coords = { x = ${2:0.0}, y = ${3:0.0}, z = ${4:0.0} },",
+      "  radius = ${5:3.0},",
+      "  onEnter = function()",
+      "    lib.showTextUI(\"${6:[E] Interact}\")",
+      "  end,",
+      "  onExit = function()",
+      "    lib.hideTextUI()",
+      "  end,",
+      "})"
+    ],
+    "description": "Create an americasm-lib sphere zone with TextUI enter/exit hooks."
+  },
+  "ACE Permission Guard": {
+    "prefix": "am-ace-guard",
+    "body": [
+      "if not IsPlayerAceAllowed(src, \"${1:command.admin}\") then",
+      "  return { ok = false, reason = \"ace_denied\" }",
+      "end"
+    ],
+    "description": "Guard a server handler with IsPlayerAceAllowed."
+  }
+}

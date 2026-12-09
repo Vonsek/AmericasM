@@ -8,10 +8,13 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+americasm-browser.workspace = true
 americasm-proto.workspace = true
 americasm-resources.workspace = true
 americasm-scripting.workspace = true
+americasm-script-js.workspace = true
 americasm-script-lua.workspace = true
+americasm-script-wasm.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
 clap.workspace = true

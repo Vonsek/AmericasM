@@ -57,11 +57,297 @@ const MAX_HTTP_CLIENT_RESP_BYTES: usize = MAX_ASSET_FILE_BYTES + 8192;
 /// Maximum tracked distinct client IPs in the HTTP rate limiter.
 const MAX_TRACKED_HTTP_IPS: usize = 2048;
 
+/// Error returned when validating `ServerConfig::asset_cdn_url`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AssetCdnUrlError {
+    Empty,
+    ControlOrWhitespace,
+    UnsupportedScheme,
+    InsecureHttpHost,
+    UserInfoForbidden,
+    InvalidHost,
+    InvalidPort,
+    QueryOrFragmentForbidden,
+    PathTraversal,
+}
+
+impl std::fmt::Display for AssetCdnUrlError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty => f.write_str("asset_cdn_url must not be empty"),
+            Self::ControlOrWhitespace => {
+                f.write_str("asset_cdn_url must not contain CRLF, control chars, or whitespace")
+            }
+            Self::UnsupportedScheme => {
+                f.write_str("asset_cdn_url must use https:// (or http://127.0.0.1 for local tests)")
+            }
+            Self::InsecureHttpHost => {
+                f.write_str("http:// asset_cdn_url is only permitted for 127.0.0.1 loopback")
+            }
+            Self::UserInfoForbidden => {
+                f.write_str("asset_cdn_url must not contain userinfo ('@')")
+            }
+            Self::InvalidHost => f.write_str("asset_cdn_url has an invalid host"),
+            Self::InvalidPort => f.write_str("asset_cdn_url has an invalid port"),
+            Self::QueryOrFragmentForbidden => {
+                f.write_str("asset_cdn_url must not contain query ('?') or fragment ('#')")
+            }
+            Self::PathTraversal => {
+                f.write_str("asset_cdn_url must not contain path traversal or backslashes")
+            }
+        }
+    }
+}
+
+impl std::error::Error for AssetCdnUrlError {}
+
+/// Strictly validates `asset_cdn_url` and returns the normalized base URL (without trailing `/`).
+///
+/// Security rules:
+/// - Only `https://` is accepted for remote hosts; `http://` is strictly limited to `127.0.0.1`
+///   for local integration tests.
+/// - Rejects CRLF, ASCII control characters, whitespace, userinfo (`@`), query/fragment (`?`/`#`),
+///   backslashes (`\`), and path traversal (`..`, `.`, `//`, percent-encoded dots/slashes).
+pub fn validate_asset_cdn_url(raw: &str) -> Result<String, AssetCdnUrlError> {
+    if raw.is_empty() {
+        return Err(AssetCdnUrlError::Empty);
+    }
+    if raw
+        .bytes()
+        .any(|b| b <= 0x20 || b == 0x7F || b.is_ascii_whitespace())
+    {
+        return Err(AssetCdnUrlError::ControlOrWhitespace);
+    }
+    if raw.contains('?') || raw.contains('#') {
+        return Err(AssetCdnUrlError::QueryOrFragmentForbidden);
+    }
+    if raw.contains('\\') {
+        return Err(AssetCdnUrlError::PathTraversal);
+    }
+
+    let (scheme, rest) = if let Some(r) = raw.strip_prefix("https://") {
+        ("https", r)
+    } else if let Some(r) = raw.strip_prefix("http://") {
+        ("http", r)
+    } else {
+        return Err(AssetCdnUrlError::UnsupportedScheme);
+    };
+
+    let (authority, path_raw) = match rest.split_once('/') {
+        Some((a, p)) => (a, Some(p)),
+        None => (rest, None),
+    };
+
+    if authority.is_empty() {
+        return Err(AssetCdnUrlError::InvalidHost);
+    }
+    if authority.contains('@') {
+        return Err(AssetCdnUrlError::UserInfoForbidden);
+    }
+
+    let (host, port_opt) = if let Some(after_bracket) = authority.strip_prefix('[') {
+        let Some((ipv6, port_rest)) = after_bracket.split_once(']') else {
+            return Err(AssetCdnUrlError::InvalidHost);
+        };
+        if ipv6.is_empty()
+            || !ipv6
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+        {
+            return Err(AssetCdnUrlError::InvalidHost);
+        }
+        let port = parse_cdn_port_suffix(port_rest)?;
+        (format!("[{ipv6}]"), port)
+    } else {
+        match authority.rsplit_once(':') {
+            Some((h, p_str)) => {
+                if p_str.is_empty() || !p_str.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(AssetCdnUrlError::InvalidPort);
+                }
+                let port = p_str
+                    .parse::<u16>()
+                    .map_err(|_| AssetCdnUrlError::InvalidPort)?;
+                if port == 0 {
+                    return Err(AssetCdnUrlError::InvalidPort);
+                }
+                (h.to_owned(), Some(port))
+            }
+            None => (authority.to_owned(), None),
+        }
+    };
+
+    if host.is_empty()
+        || (!host.starts_with('[')
+            && !host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')))
+    {
+        return Err(AssetCdnUrlError::InvalidHost);
+    }
+
+    if scheme == "http" && host != "127.0.0.1" {
+        return Err(AssetCdnUrlError::InsecureHttpHost);
+    }
+
+    let mut normalized = match port_opt {
+        Some(p) => format!("{scheme}://{host}:{p}"),
+        None => format!("{scheme}://{host}"),
+    };
+
+    if let Some(path) = path_raw {
+        let trimmed = path.trim_end_matches('/');
+        if !trimmed.is_empty() {
+            let lower = trimmed.to_ascii_lowercase();
+            if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") {
+                return Err(AssetCdnUrlError::PathTraversal);
+            }
+            for seg in trimmed.split('/') {
+                if seg.is_empty() || seg == "." || seg == ".." {
+                    return Err(AssetCdnUrlError::PathTraversal);
+                }
+            }
+            normalized.push('/');
+            normalized.push_str(trimmed);
+        }
+    }
+
+    Ok(normalized)
+}
+
+fn parse_cdn_port_suffix(port_rest: &str) -> Result<Option<u16>, AssetCdnUrlError> {
+    if port_rest.is_empty() {
+        return Ok(None);
+    }
+    let Some(p_str) = port_rest.strip_prefix(':') else {
+        return Err(AssetCdnUrlError::InvalidPort);
+    };
+    if p_str.is_empty() || !p_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(AssetCdnUrlError::InvalidPort);
+    }
+    let port = p_str
+        .parse::<u16>()
+        .map_err(|_| AssetCdnUrlError::InvalidPort)?;
+    if port == 0 {
+        return Err(AssetCdnUrlError::InvalidPort);
+    }
+    Ok(Some(port))
+}
+
+/// Inclusive RFC 9110 byte range (`start..=end` out of `total` bytes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ByteRange {
+    pub start: u64,
+    pub end: u64,
+    pub total: u64,
+}
+
+impl ByteRange {
+    #[inline]
+    pub const fn len(&self) -> u64 {
+        self.end - self.start + 1
+    }
+
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        false
+    }
+
+    /// Formats the RFC 9110 `Content-Range` header value (`bytes <start>-<end>/<total>`).
+    pub fn content_range_header(&self) -> String {
+        format!("bytes {}-{}/{}", self.start, self.end, self.total)
+    }
+}
+
+/// Error returned when an HTTP `Range` header cannot be satisfied (`416 Range Not Satisfiable`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RangeParseError {
+    Malformed,
+    MultiRangeUnsupported,
+    Unsatisfiable,
+}
+
+/// Parses a single RFC 9110 `Range: bytes=<start>-<end>` header value against `total_len`.
+///
+/// Supports:
+/// - `bytes=start-end` (inclusive; `end` clamped to `total_len - 1`)
+/// - `bytes=start-` (open-ended to EOF)
+/// - `bytes=-suffix` (last `suffix` bytes)
+pub fn parse_byte_range(header_val: &str, total_len: u64) -> Result<ByteRange, RangeParseError> {
+    let trimmed = header_val.trim();
+    let Some((unit, spec)) = trimmed.split_once('=') else {
+        return Err(RangeParseError::Malformed);
+    };
+    if !unit.trim().eq_ignore_ascii_case("bytes") {
+        return Err(RangeParseError::Malformed);
+    }
+    let spec = spec.trim();
+    if spec.contains(',') {
+        return Err(RangeParseError::MultiRangeUnsupported);
+    }
+    let Some((start_str, end_str)) = spec.split_once('-') else {
+        return Err(RangeParseError::Malformed);
+    };
+    if end_str.contains('-') {
+        return Err(RangeParseError::Malformed);
+    }
+    let start_str = start_str.trim();
+    let end_str = end_str.trim();
+
+    if total_len == 0 {
+        return Err(RangeParseError::Unsatisfiable);
+    }
+
+    if start_str.is_empty() {
+        // Suffix range: bytes=-<suffix_len>
+        if end_str.is_empty() {
+            return Err(RangeParseError::Malformed);
+        }
+        let suffix = end_str
+            .parse::<u64>()
+            .map_err(|_| RangeParseError::Malformed)?;
+        if suffix == 0 {
+            return Err(RangeParseError::Unsatisfiable);
+        }
+        let start = total_len.saturating_sub(suffix);
+        return Ok(ByteRange {
+            start,
+            end: total_len - 1,
+            total: total_len,
+        });
+    }
+
+    let start = start_str
+        .parse::<u64>()
+        .map_err(|_| RangeParseError::Malformed)?;
+    if start >= total_len {
+        return Err(RangeParseError::Unsatisfiable);
+    }
+
+    let end = if end_str.is_empty() {
+        total_len - 1
+    } else {
+        let parsed_end = end_str
+            .parse::<u64>()
+            .map_err(|_| RangeParseError::Malformed)?;
+        if parsed_end < start {
+            return Err(RangeParseError::Unsatisfiable);
+        }
+        parsed_end.min(total_len - 1)
+    };
+
+    Ok(ByteRange {
+        start,
+        end,
+        total: total_len,
+    })
+}
+
 struct AssetReadJob {
     job_id: u64,
     hash: String,
     rel_path: String,
     disk_path: PathBuf,
+    range_header: Option<String>,
 }
 
 enum AssetWorkerResult {
@@ -115,10 +401,13 @@ struct PendingHttpConn {
     rate_limited: bool,
 }
 
-/// Strictly non-blocking pure-Rust HTTP/1.1 BLAKE3 asset delivery server with off-tick chunked I/O.
+/// Strictly non-blocking pure-Rust HTTP/1.1 BLAKE3 asset delivery server with off-tick chunked I/O,
+/// RFC 9110 byte-range resumption (`206 Partial Content` / `416 Range Not Satisfiable`), and
+/// optional signed-manifest CDN redirect (`asset_cdn_url`).
 pub struct AssetHttpServer {
     listener: TcpListener,
     local_addr: SocketAddr,
+    asset_cdn_url: Option<String>,
     ip_buckets: HashMap<IpAddr, TrackedHttpBucket>,
     pending: Vec<PendingHttpConn>,
     io_tx: SyncSender<AssetReadJob>,
@@ -129,6 +418,18 @@ pub struct AssetHttpServer {
 impl AssetHttpServer {
     /// Binds a non-blocking TCP listener at `bind_addr` and spawns a bounded off-tick asset I/O worker.
     pub fn bind(bind_addr: &str) -> io::Result<Self> {
+        Self::bind_with_cdn(bind_addr, None)
+    }
+
+    /// Binds a non-blocking TCP listener at `bind_addr` with an optional validated `asset_cdn_url`.
+    pub fn bind_with_cdn(bind_addr: &str, asset_cdn_url: Option<&str>) -> io::Result<Self> {
+        let validated_cdn = match asset_cdn_url {
+            Some(raw) => Some(
+                validate_asset_cdn_url(raw)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
+            ),
+            None => None,
+        };
         let listener = TcpListener::bind(bind_addr)?;
         listener.set_nonblocking(true)?;
         let local_addr = listener.local_addr()?;
@@ -147,6 +448,7 @@ impl AssetHttpServer {
         Ok(Self {
             listener,
             local_addr,
+            asset_cdn_url: validated_cdn,
             ip_buckets: HashMap::new(),
             pending: Vec::with_capacity(MAX_PENDING_HTTP_CONNS),
             io_tx,
@@ -157,6 +459,19 @@ impl AssetHttpServer {
 
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    pub fn asset_cdn_url(&self) -> Option<&str> {
+        self.asset_cdn_url.as_deref()
+    }
+
+    /// Updates the optional CDN base URL after strictly validating it.
+    pub fn set_asset_cdn_url(&mut self, asset_cdn_url: Option<&str>) -> Result<(), AssetCdnUrlError> {
+        self.asset_cdn_url = match asset_cdn_url {
+            Some(raw) => Some(validate_asset_cdn_url(raw)?),
+            None => None,
+        };
+        Ok(())
     }
 
     pub fn pending_count(&self) -> usize {
@@ -309,7 +624,11 @@ impl AssetHttpServer {
                     self.pending[idx].resp_written = 0;
                     self.pending[idx].phase = ConnPhase::WritingResponse;
                 } else {
-                    match route_request(&self.pending[idx].req_buf, catalog) {
+                    match route_request(
+                        &self.pending[idx].req_buf,
+                        catalog,
+                        self.asset_cdn_url.as_deref(),
+                    ) {
                         RouteDecision::Immediate(resp) => {
                             self.pending[idx].resp_buf = resp;
                             self.pending[idx].resp_written = 0;
@@ -319,6 +638,7 @@ impl AssetHttpServer {
                             hash,
                             rel_path,
                             disk_path,
+                            range_header,
                         } => {
                             let job_id = self.next_job_id;
                             self.next_job_id = self.next_job_id.wrapping_add(1).max(1);
@@ -327,6 +647,7 @@ impl AssetHttpServer {
                                 hash,
                                 rel_path,
                                 disk_path,
+                                range_header,
                             };
                             if self.io_tx.try_send(job).is_ok() {
                                 self.pending[idx].phase = ConnPhase::LoadingAsset { job_id };
@@ -518,10 +839,73 @@ enum RouteDecision {
         hash: String,
         rel_path: String,
         disk_path: PathBuf,
+        range_header: Option<String>,
     },
 }
 
-fn route_request(req_buf: &[u8], catalog: &ResourceCatalog) -> RouteDecision {
+fn extract_header_value<'a>(req_str: &'a str, target_name: &str) -> Option<&'a str> {
+    for line in req_str.lines().skip(1) {
+        let trimmed = line.trim_end_matches('\r');
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':')
+            && k.trim().eq_ignore_ascii_case(target_name)
+        {
+            return Some(v.trim());
+        }
+    }
+    None
+}
+
+fn inject_cdn_base_url_into_manifest(manifest_json: &str, cdn_base_url: Option<&str>) -> String {
+    let Some(cdn) = cdn_base_url else {
+        return manifest_json.to_owned();
+    };
+    let escaped: String = cdn
+        .chars()
+        .map(|ch| match ch {
+            '"' => "\\\"".to_owned(),
+            '\\' => "\\\\".to_owned(),
+            c => c.to_string(),
+        })
+        .collect();
+    if let Some(rest) = manifest_json.strip_prefix('{') {
+        format!(r#"{{"cdn_base_url":"{escaped}",{rest}"#)
+    } else {
+        manifest_json.to_owned()
+    }
+}
+
+fn is_safe_url_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg != "."
+        && seg != ".."
+        && !seg.contains('/')
+        && !seg.contains('\\')
+        && !seg.contains('%')
+        && !seg.bytes().any(|b| b <= 0x20 || b == 0x7F)
+}
+
+fn parse_stream_resource_path(path: &str) -> Option<(&str, &str)> {
+    let rest = path.strip_prefix("/resources/")?;
+    let (res_name, after_res) = rest.split_once("/stream/")?;
+    if !is_safe_url_segment(res_name) || after_res.is_empty() {
+        return None;
+    }
+    for seg in after_res.split('/') {
+        if !is_safe_url_segment(seg) {
+            return None;
+        }
+    }
+    Some((res_name, after_res))
+}
+
+fn route_request(
+    req_buf: &[u8],
+    catalog: &ResourceCatalog,
+    asset_cdn_url: Option<&str>,
+) -> RouteDecision {
     if req_buf.is_empty() {
         return RouteDecision::Immediate(build_http_response(
             "400 Bad Request",
@@ -550,6 +934,7 @@ fn route_request(req_buf: &[u8], catalog: &ResourceCatalog) -> RouteDecision {
     let method = parts.next().unwrap_or("");
     let raw_path = parts.next().unwrap_or("");
     let path = raw_path.split('?').next().unwrap_or("");
+    let range_header = extract_header_value(req_str, "Range").map(str::to_owned);
 
     if method != "GET" {
         return RouteDecision::Immediate(build_http_response(
@@ -560,8 +945,11 @@ fn route_request(req_buf: &[u8], catalog: &ResourceCatalog) -> RouteDecision {
         ));
     }
 
+    // `/manifest` is ALWAYS served directly from the authoritative game server (never redirected!)
+    // and preserves BLAKE3 hashes for every file even when `asset_cdn_url` is advertised.
     if path == "/manifest" {
-        let body = catalog.active_client_manifest_json();
+        let base_json = catalog.active_client_manifest_json();
+        let body = inject_cdn_base_url_into_manifest(&base_json, asset_cdn_url);
         return RouteDecision::Immediate(build_http_response(
             "200 OK",
             "application/json",
@@ -584,6 +972,42 @@ fn route_request(req_buf: &[u8], catalog: &ResourceCatalog) -> RouteDecision {
             hash: hash.to_owned(),
             rel_path: entry.rel_path.clone(),
             disk_path: entry.disk_path.clone(),
+            range_header,
+        };
+    }
+
+    if let Some((res_name, stream_file)) = parse_stream_resource_path(path) {
+        let expected_rel = format!("stream/{stream_file}");
+        let entry_opt = catalog
+            .running()
+            .get(res_name)
+            .and_then(|bundle| bundle.client_files().find(|f| f.rel_path == expected_rel));
+        let Some(entry) = entry_opt else {
+            return RouteDecision::Immediate(build_http_response(
+                "404 Not Found",
+                "text/plain",
+                &[],
+                b"stream asset not found in active manifest",
+            ));
+        };
+        if let Some(cdn) = asset_cdn_url {
+            let location = format!("{cdn}/resources/{res_name}/stream/{stream_file}");
+            return RouteDecision::Immediate(build_http_response(
+                "302 Found",
+                "text/plain",
+                &[
+                    ("Location", location.as_str()),
+                    ("X-Content-BLAKE3", entry.blake3_hex.as_str()),
+                    ("Cache-Control", "no-store"),
+                ],
+                b"redirecting to asset CDN",
+            ));
+        }
+        return RouteDecision::ReadAsset {
+            hash: entry.blake3_hex.clone(),
+            rel_path: entry.rel_path.clone(),
+            disk_path: entry.disk_path.clone(),
+            range_header,
         };
     }
 
@@ -654,6 +1078,45 @@ fn verify_asset_streaming_job(job: &AssetReadJob) -> AssetWorkerResult {
             b"asset hash mismatch (run refresh/restart)",
         ));
     }
+    let etag = format!("\"{}\"", job.hash);
+    if let Some(raw_range) = job.range_header.as_deref() {
+        let range = match parse_byte_range(raw_range, total_bytes) {
+            Ok(r) => r,
+            Err(_) => {
+                let cr = format!("bytes */{total_bytes}");
+                return AssetWorkerResult::Immediate(build_http_response(
+                    "416 Range Not Satisfiable",
+                    "text/plain",
+                    &[
+                        ("Accept-Ranges", "bytes"),
+                        ("Content-Range", cr.as_str()),
+                    ],
+                    b"range not satisfiable",
+                ));
+            }
+        };
+        if file.seek(SeekFrom::Start(range.start)).is_err() {
+            return AssetWorkerResult::Immediate(build_http_response(
+                "500 Internal Server Error",
+                "text/plain",
+                &[],
+                b"asset seek failed",
+            ));
+        }
+        let range_len = range.len();
+        let content_range = range.content_range_header();
+        let headers = format!(
+            "HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\nX-Content-Type-Options: nosniff\r\nAccept-Ranges: bytes\r\nContent-Range: {content_range}\r\nContent-Length: {range_len}\r\nConnection: close\r\nETag: {etag}\r\nX-Content-BLAKE3: {}\r\nCache-Control: public, max-age=31536000, immutable\r\n\r\n",
+            job.hash
+        )
+        .into_bytes();
+        return AssetWorkerResult::VerifiedStream {
+            headers,
+            file,
+            remaining: range_len,
+        };
+    }
+
     if file.seek(SeekFrom::Start(0)).is_err() {
         return AssetWorkerResult::Immediate(build_http_response(
             "500 Internal Server Error",
@@ -663,9 +1126,8 @@ fn verify_asset_streaming_job(job: &AssetReadJob) -> AssetWorkerResult {
         ));
     }
 
-    let etag = format!("\"{}\"", job.hash);
     let headers = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {total_bytes}\r\nConnection: close\r\nETag: {etag}\r\nX-Content-BLAKE3: {}\r\nCache-Control: public, max-age=31536000, immutable\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nX-Content-Type-Options: nosniff\r\nAccept-Ranges: bytes\r\nContent-Length: {total_bytes}\r\nConnection: close\r\nETag: {etag}\r\nX-Content-BLAKE3: {}\r\nCache-Control: public, max-age=31536000, immutable\r\n\r\n",
         job.hash
     )
     .into_bytes();
@@ -707,10 +1169,25 @@ pub fn download_and_verify_asset(addr: SocketAddr, blake3_hex: &str) -> io::Resu
 
 /// Minimal pure-Rust HTTP/1.1 GET client returning `(status_code, body_bytes)`.
 pub fn http_get(addr: SocketAddr, path: &str) -> io::Result<(u16, Vec<u8>)> {
+    let (status, _headers, body) = http_get_with_headers(addr, path, &[])?;
+    Ok((status, body))
+}
+
+/// Pure-Rust HTTP/1.1 GET client supporting custom request headers (e.g. `Range`) and returning
+/// `(status_code, lowercase_response_headers, body_bytes)`.
+pub fn http_get_with_headers(
+    addr: SocketAddr,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+) -> io::Result<(u16, HashMap<String, String>, Vec<u8>)> {
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-    let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    let mut req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
+    for (k, v) in extra_headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
     stream.write_all(req.as_bytes())?;
     stream.flush()?;
 
@@ -730,13 +1207,19 @@ pub fn http_get(addr: SocketAddr, path: &str) -> io::Result<(u16, Vec<u8>)> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed HTTP response"))?;
     let header_str = std::str::from_utf8(&resp[..split])
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let status = header_str
-        .lines()
+    let mut lines = header_str.lines();
+    let status = lines
         .next()
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|code| code.parse::<u16>().ok())
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing HTTP status code"))?;
-    Ok((status, resp[split + 4..].to_vec()))
+    let mut headers = HashMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.trim_end_matches('\r').split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+        }
+    }
+    Ok((status, headers, resp[split + 4..].to_vec()))
 }
 
 fn build_http_response(

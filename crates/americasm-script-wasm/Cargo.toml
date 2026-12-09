@@ -1,0 +1,16 @@
+[package]
+name = "americasm-script-wasm"
+description = "Fuel-metered, sandboxed WebAssembly 1.0 binary validator and interpreter for AmericasM resources."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+americasm-proto.workspace = true
+americasm-resources.workspace = true
+americasm-scripting.workspace = true
+
+[lints]
+workspace = true

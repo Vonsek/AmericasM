@@ -1,0 +1,38 @@
+{
+  "TypeScript NetEvent Handler": {
+    "prefix": "am-ts-netevent",
+    "body": [
+      "RegisterNetEvent(\"${1:resource}:${2:event}\", (${3:payload: Record<string, any>}) => {",
+      "  $0",
+      "});"
+    ],
+    "description": "Register an AmericasM network event handler in TypeScript."
+  },
+  "TypeScript Server RPC Callback": {
+    "prefix": "am-ts-callback",
+    "body": [
+      "lib.callback.register(\"${1:resource}:${2:action}\", (src: number, ${3:payload?: Record<string, any>}) => {",
+      "  $0",
+      "  return { ok: true, player: src };",
+      "});"
+    ],
+    "description": "Register a typed server RPC callback in TypeScript."
+  },
+  "TypeScript Resource Export": {
+    "prefix": "am-ts-export",
+    "body": [
+      "exports(\"${1:exportName}\", (${2:arg: string}): ${3:string} => {",
+      "  $0",
+      "  return ${2:arg};",
+      "});"
+    ],
+    "description": "Declare a typed resource export in TypeScript."
+  },
+  "TypeScript SDK Reference Header": {
+    "prefix": "am-ts-ref",
+    "body": [
+      "/// <reference path=\"${1:../../../sdk/americasm.d.ts}\" />"
+    ],
+    "description": "Add a triple-slash reference to AmericasM TypeScript ambient declarations."
+  }
+}

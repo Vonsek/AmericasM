@@ -18,6 +18,8 @@ americasm-proto.workspace = true
 americasm-resources.workspace = true
 americasm-script-lua.workspace = true
 americasm-scripting.workspace = true
+americasm-vfs.workspace = true
+blake3.workspace = true
 clap.workspace = true
 mlua.workspace = true
 rusqlite = { version = "0.32", features = ["bundled"] }

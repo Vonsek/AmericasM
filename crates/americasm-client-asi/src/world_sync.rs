@@ -11,6 +11,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::process_mem::{ProcessMemory, SelfProcessMemory};
+
 /// Wire flag bit requesting server-side OneSync ambient street vehicle promotion (`owner = NONE`).
 pub const VEHICLE_FLAG_AMBIENT_PROMOTE: u16 = 0x8000;
 
@@ -44,9 +46,115 @@ impl Drop for MpVehSpawnGuard {
     }
 }
 
+/// Pre-streamed `(fw_model_id, var12)` payload armed strictly for the duration of
+/// `step_local_model_swap`'s `CGame::CreatePlayer` call so `world_create_player_sync_req_site`
+/// (`0x0267399c` -> `0x05bafa20`) bypasses RAGE9's synchronous `LoadAllRequestedObjects` flush
+/// (which triggers an `int3` assertion at `title+0x009d9c1f` when invoked from `on_script_tick`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct PreloadedLocalSwapPayload {
+    fw_model_id: u32,
+    var12: [u8; 12],
+    bypassed: bool,
+}
+
+static LOCAL_SWAP_PRELOAD_ARMED: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    static PRELOADED_LOCAL_SWAP: Cell<Option<PreloadedLocalSwapPayload>> = const { Cell::new(None) };
+}
+
+struct LocalSwapPreloadGuard;
+
+impl LocalSwapPreloadGuard {
+    fn arm(fw_model_id: u32, var12: [u8; 12]) -> Self {
+        PRELOADED_LOCAL_SWAP.with(|c| {
+            c.set(Some(PreloadedLocalSwapPayload {
+                fw_model_id,
+                var12,
+                bypassed: false,
+            }));
+        });
+        LOCAL_SWAP_PRELOAD_ARMED.store(true, Ordering::Release);
+        Self
+    }
+
+    fn was_bypassed(&self) -> bool {
+        PRELOADED_LOCAL_SWAP.with(|c| c.get().is_some_and(|p| p.bypassed))
+    }
+}
+
+impl Drop for LocalSwapPreloadGuard {
+    fn drop(&mut self) {
+        LOCAL_SWAP_PRELOAD_ARMED.store(false, Ordering::Release);
+        PRELOADED_LOCAL_SWAP.with(|c| c.set(None));
+    }
+}
+
+/// Returns `true` when a `PedVariation12` has no concrete outfit hash (`var12[0..4] == 0`),
+/// meaning `0x05bafa20` would otherwise invoke the PRNG outfit picker (`0x0075f0e0`) and
+/// force a synchronous `LoadAllRequestedObjects` flush.
+#[inline]
+pub fn var12_needs_random_outfit(var12: &[u8; 12]) -> bool {
+    u32::from_le_bytes([var12[0], var12[1], var12[2], var12[3]]) == 0
+}
+
+/// Applies the preloaded local-swap bypass to the `world_create_player_sync_req_site` register
+/// snapshot (`RCX = out_req`, `EDX = fw_model_id`, `R8 = var12_ptr`).
+///
+/// # Safety
+/// When armed with a matching `fw_model_id`, `regs.rcx` must point to at least `0x18` writable
+/// bytes (`PedModelRequestBuf`) and `regs.r8` must point to at least `12` writable bytes (`var12`).
+unsafe fn apply_create_player_sync_req_bypass(regs: &mut americasm_hook::HookRegs) -> bool {
+    let Some(mut payload) = PRELOADED_LOCAL_SWAP.with(Cell::get) else {
+        return false;
+    };
+    if (regs.rdx as u32) != payload.fw_model_id {
+        return false;
+    }
+    let out_req = regs.rcx as usize;
+    let var12_ptr = regs.r8 as usize;
+    if out_req < MIN_USER_ADDR || var12_ptr < MIN_USER_ADDR {
+        return false;
+    }
+    // Zero `out_req` so `world_create_player`'s epilogue (`0x5da07d0` -> `0x52d56f0`) sees
+    // `slot == 0` and safely no-ops while `step_local_model_swap`'s own `swap.req` pins the
+    // streamed assets across `CreatePedWithVar`.
+    // SAFETY: Caller (`world_create_player`) passes stack-allocated `[rsp+0x68]` (0x18B) and
+    // `[rsp+0x58]` (12B), both verified above `MIN_USER_ADDR`.
+    unsafe {
+        std::ptr::write_bytes(out_req as *mut u8, 0, std::mem::size_of::<PedModelRequestBuf>());
+        std::ptr::copy_nonoverlapping(payload.var12.as_ptr(), var12_ptr as *mut u8, 12);
+    }
+    regs.rax = regs.rcx;
+    regs.skip_call = 1;
+    payload.bypassed = true;
+    PRELOADED_LOCAL_SWAP.with(|c| c.set(Some(payload)));
+    true
+}
+
+/// Skippable call-site hook installed at `world_create_player_sync_req_site` (`0x0267399c` ->
+/// `0x05bafa20`). Passes through untouched for native game boot; during `step_local_model_swap`,
+/// injects our already-streamed `(fw_model_id, var12)` and skips `0x05bafa20` so RAGE9 never
+/// invokes synchronous `CStreaming::LoadAllRequestedObjects` (`0x01c82b20`) mid-script-tick.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn on_create_player_sync_req_before(
+    regs: *mut americasm_hook::HookRegs,
+    _user_data: usize,
+) {
+    if !LOCAL_SWAP_PRELOAD_ARMED.load(Ordering::Acquire) || regs.is_null() {
+        return;
+    }
+    americasm_hook::ffi_guard("world_create_player_sync_req", (), || {
+        // SAFETY: `regs` is a valid non-null 16-byte aligned `HookRegs` frame from `americasm-hook`.
+        let r = unsafe { &mut *regs };
+        let _ = unsafe { apply_create_player_sync_req_bypass(r) };
+    });
+}
+
 use americasm_proto::{
-    AnimSync, BagTarget, BagValue, DoorState, NetEntityId, PlayerId, PlayerState, StateBagStore,
-    VehicleState, WorldEnvState, player_flags, vehicle_flags,
+    ActionSyncError, AnimSync, BagTarget, BagValue, DoorState, EntityAttachmentEdge, NetEntityId,
+    PlayerId, PlayerState, StateBagStore, VehiclePhysicsStateV2, VehicleState, WorldEnvState,
+    player_flags, vehicle_flags,
 };
 
 use crate::discovery::{
@@ -88,8 +196,8 @@ pub const VEH_INTERP_DELAY_MS: u64 = 100;
 /// Maximum bounded dead-reckoning horizon for vehicles when network snapshots stall (`250 ms`).
 pub const VEH_DEAD_RECKON_MAX_MS: u64 = 250;
 
-/// FiveM `netBlender.cpp` orientation correction deadzone (`0.08 rad` ~ 4.58 deg) eliminating
-/// micro-rotation jitter on synced vehicles.
+/// Orientation correction deadzone (`0.08 rad` ~ 4.58 deg) eliminating micro-rotation jitter on
+/// interpolated synced vehicles.
 pub const VEH_ORIENT_DEADZONE_RAD: f32 = 0.08;
 
 /// Fixed ring-buffer capacity for [`VehicleInterpBuffer`] (zero per-tick heap allocations).
@@ -142,7 +250,7 @@ pub struct ReplicatedServerPed {
 }
 
 /// Parsed clothing & appearance descriptor decoded from `character:appearance` state bag JSON.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ParsedAppearance {
     pub ped_model: u64,
     pub hair_style: u16,
@@ -156,6 +264,88 @@ pub struct ParsedAppearance {
     pub shoes_texture: u8,
     pub accessories_drawable: u16,
     pub accessories_texture: u8,
+    pub hair_item_hash: u32,
+    pub hair_color_item_hash: u32,
+    pub beard_item_hash: u32,
+    pub eyebrows_item_hash: u32,
+    pub top_item_hash: u32,
+    pub pants_item_hash: u32,
+    pub shoes_item_hash: u32,
+    pub accessory_item_hash: u32,
+    pub body_chest: Option<f32>,
+    pub body_belly: Option<f32>,
+    pub body_muscle: Option<f32>,
+    pub body_hip: Option<f32>,
+    pub body_shoulder: Option<f32>,
+}
+
+/// Converts a [`ParsedAppearance`] (from Character Creator preview or synced `character:appearance`
+/// state bag JSON) into a deterministic [`crate::metaped_wardrobe::WardrobeRequest`] with exact
+/// 32-bit RAGE9 wardrobe hashes and optional body-shape sliders.
+pub fn parsed_appearance_to_wardrobe_request(
+    app: &ParsedAppearance,
+) -> crate::metaped_wardrobe::WardrobeRequest {
+    use crate::metaped_wardrobe::{
+        BodyShapeSliders, WardrobeRequest, WardrobeSlot, item_at_slot_and_gender, model_gender,
+    };
+    let gender = model_gender(app.ped_model);
+    let resolve_slot = |explicit: u32, idx: u16, slot: WardrobeSlot| -> u32 {
+        if explicit != 0 {
+            explicit
+        } else if idx > 0 {
+            item_at_slot_and_gender(slot, gender, usize::from(idx) - 1).map_or(0, |it| it.hash)
+        } else {
+            0
+        }
+    };
+    let hashes = [
+        resolve_slot(app.hair_item_hash, app.hair_style, WardrobeSlot::Hair),
+        resolve_slot(
+            app.hair_color_item_hash,
+            u16::from(app.hair_color),
+            WardrobeSlot::HairColor,
+        ),
+        resolve_slot(
+            app.beard_item_hash,
+            app.beard_style,
+            WardrobeSlot::FacialHair,
+        ),
+        resolve_slot(
+            app.eyebrows_item_hash,
+            u16::from(app.top_texture),
+            WardrobeSlot::Eyebrows,
+        ),
+        resolve_slot(app.top_item_hash, app.top_drawable, WardrobeSlot::Top),
+        resolve_slot(app.pants_item_hash, app.pants_drawable, WardrobeSlot::Pants),
+        resolve_slot(app.shoes_item_hash, app.shoes_drawable, WardrobeSlot::Shoes),
+        resolve_slot(
+            app.accessory_item_hash,
+            app.accessories_drawable,
+            WardrobeSlot::Accessory,
+        ),
+    ];
+    let items: Vec<u32> = hashes.into_iter().filter(|&h| h != 0).collect();
+    let muscle = app
+        .body_muscle
+        .or_else(|| crate::metaped_wardrobe::decode_body_slider_u8(app.pants_texture));
+    let chest = app
+        .body_chest
+        .or_else(|| crate::metaped_wardrobe::decode_body_slider_u8(app.shoes_texture));
+    let belly = app
+        .body_belly
+        .or_else(|| crate::metaped_wardrobe::decode_body_slider_u8(app.accessories_texture));
+    WardrobeRequest {
+        items,
+        remove_items: Vec::new(),
+        remove_categories: Vec::new(),
+        body_shape: BodyShapeSliders {
+            chest,
+            belly,
+            muscle,
+            hip: app.body_hip,
+            shoulder: app.body_shoulder,
+        },
+    }
 }
 
 /// Client-side tracked replicated `WorldProp` decoded from `BagTarget::Entity(id)` `"prop:meta"`.
@@ -409,6 +599,245 @@ pub fn is_metaped_variation_comp_valid(comp07_ptr: usize) -> bool {
     true
 }
 
+/// MetaPed customization slot category mapped from RAGE9's live `g_metaped_item_tables` JOAAT hashes.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum MetapedSlotKind {
+    Hair,
+    Beard,
+    Top,
+    Bottom,
+    Shoes,
+    Accessories,
+}
+
+/// Classifies a RAGE9 MetaPed `category_hash` (`[item_entry + 0x18]`) into a Character Studio slot.
+pub const fn classify_metaped_category(cat_hash: u32) -> Option<MetapedSlotKind> {
+    match cat_hash {
+        // `hair`
+        0x864b_03ae => Some(MetapedSlotKind::Hair),
+        // `beard`, `brows`
+        0x44d2_709f | 0x7c50_ad43 => Some(MetapedSlotKind::Beard),
+        // `top`, `upper`, `torso`, `coat`, `tank`
+        0x4c5d_d09a | 0x3294_3af2 | 0x7ea8_c1d8 | 0xa13f_4d28 | 0x0404_4647 => {
+            Some(MetapedSlotKind::Top)
+        }
+        // `bottom`, `lower`, `short`, `skirt`, `legs`
+        0xeee0_a2b6 | 0x43ca_ca9b | 0x9d43_fee8 | 0x4856_abeb | 0x8650_f673 => {
+            Some(MetapedSlotKind::Bottom)
+        }
+        // `shoes`, `shoe`, `boots`, `feet`
+        0xd7c6_badd | 0xb68e_74bd | 0x777e_c6ef | 0x1889_d3b0 => Some(MetapedSlotKind::Shoes),
+        // `hats`, `hat`, `headwear`, `glasses`, `eyewear`, `accessories`, `gloves`, `masks`, `mask`,
+        // `watches`, `watch`, `necklaces`, `chain`, `bracelets`, `bags`, `neckwear`, `socks`
+        0x9925_c067
+        | 0x973d_e809
+        | 0xf9ad_1a06
+        | 0x05cb_9f45
+        | 0x05e4_7ca6
+        | 0x79d7_df96
+        | 0xeabe_0032
+        | 0x7505_ef42
+        | 0xfaf8_f32f
+        | 0x7fe8_4e9e
+        | 0x446a_712a
+        | 0x284f_1925
+        | 0x238b_39d9
+        | 0xe42f_a6f7
+        | 0x6bc9_3976
+        | 0x5fc2_9285
+        | 0x7b42_0f92 => Some(MetapedSlotKind::Accessories),
+        _ => None,
+    }
+}
+
+/// Safely walks a RAGE9 MetaPed SwissTable (`g_metaped_item_tables[catalog_idx]`, stride `0x30`,
+/// group size `0xd0`: 16 control bytes + 16 × 12-byte slots) through [`ProcessMemory`] and returns
+/// sorted, deduplicated live `item_hash` values.
+pub fn scan_metaped_item_table_items<M: ProcessMemory>(
+    mem: &M,
+    table_addr: usize,
+    max_items: usize,
+) -> Vec<u32> {
+    if !is_plausible_user_ptr(table_addr) || max_items == 0 {
+        return Vec::new();
+    }
+    if mem.read_u8(table_addr + 0x28) != Some(1) {
+        return Vec::new();
+    }
+    let Some(num_groups) = mem
+        .read_u32(table_addr + 0x18)
+        .filter(|&n| n > 0 && n <= 4096)
+    else {
+        return Vec::new();
+    };
+    let Some(groups_raw) = mem.read_u64(table_addr + 0x20) else {
+        return Vec::new();
+    };
+    let groups_ptr = untag_ptr(groups_raw);
+    if !is_plausible_user_ptr(groups_ptr) {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    for g in 0..(num_groups as usize) {
+        let Some(group_addr) = groups_ptr.checked_add(g * 0xd0) else {
+            break;
+        };
+        let Some(ctrl) = mem.read_array::<16>(group_addr) else {
+            break;
+        };
+        for (slot_idx, &tag) in ctrl.iter().enumerate() {
+            if (tag & 0x80) != 0 {
+                continue;
+            }
+            if let Some(hash) = mem
+                .read_u32(group_addr + 0x10 + slot_idx * 12)
+                .filter(|&h| h != 0)
+            {
+                out.push(hash);
+                if out.len() >= max_items {
+                    break;
+                }
+            }
+        }
+        if out.len() >= max_items {
+            break;
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Cached live RAGE9 MetaPed item hashes bucketed by Character Studio category.
+#[derive(Clone, Debug, Default)]
+pub struct MetapedCatalogCache {
+    pub hair: Vec<u32>,
+    pub beard: Vec<u32>,
+    pub tops: Vec<u32>,
+    pub bottoms: Vec<u32>,
+    pub shoes: Vec<u32>,
+    pub accessories: Vec<u32>,
+    pub fallback_items: Vec<u32>,
+}
+
+impl MetapedCatalogCache {
+    /// Resolves a 1-based UI stepper index (`1..=N`) into a real live RAGE9 MetaPed `item_hash`.
+    /// Values `> 0xFFFF` are treated as raw 32-bit hashes directly; `0` means unset/default.
+    pub fn resolve_item_hash(&self, kind: MetapedSlotKind, raw_id: u32) -> Option<u32> {
+        if raw_id == 0 {
+            return None;
+        }
+        if raw_id > u32::from(u16::MAX) {
+            return Some(raw_id);
+        }
+        let bucket = match kind {
+            MetapedSlotKind::Hair => &self.hair,
+            MetapedSlotKind::Beard => &self.beard,
+            MetapedSlotKind::Top => &self.tops,
+            MetapedSlotKind::Bottom => &self.bottoms,
+            MetapedSlotKind::Shoes => &self.shoes,
+            MetapedSlotKind::Accessories => &self.accessories,
+        };
+        let list = if !bucket.is_empty() {
+            bucket
+        } else if !self.fallback_items.is_empty() {
+            &self.fallback_items
+        } else {
+            return None;
+        };
+        let idx = (raw_id as usize - 1) % list.len();
+        Some(list[idx])
+    }
+}
+
+static METAPED_CATALOG_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<MetapedCatalogCache>>> =
+    std::sync::OnceLock::new();
+
+unsafe fn ensure_metaped_catalog_loaded(
+    base: usize,
+    w3d: &ResolvedWorld3dSync,
+) -> Option<MetapedCatalogCache> {
+    let cell = METAPED_CATALOG_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = cell.try_lock()
+        && let Some(ref cached) = *guard
+    {
+        return Some(cached.clone());
+    }
+    let (Some(tables_rva), Some(find_rva)) = (w3d.g_metaped_item_tables, w3d.metaped_find_item)
+    else {
+        return None;
+    };
+    let mem = SelfProcessMemory::new();
+    let tables_base = untag_ptr(mem.read_u64(base + tables_rva)?);
+    if !is_plausible_user_ptr(tables_base) {
+        return None;
+    }
+    let all_hashes = scan_metaped_item_table_items(&mem, tables_base, 8192);
+    if all_hashes.is_empty() {
+        return None;
+    }
+
+    type FindItemFn = unsafe extern "C" fn(u8, u32) -> *const u8;
+    let find_item: FindItemFn = unsafe { std::mem::transmute(base + find_rva) };
+
+    let mut cache = MetapedCatalogCache::default();
+    for &item_hash in &all_hashes {
+        let mut cur_hash = item_hash;
+        let mut cat_hash = 0u32;
+        for _ in 0..4 {
+            let entry = untag_ptr(unsafe { find_item(0, cur_hash) } as u64);
+            if !is_plausible_user_ptr(entry) {
+                break;
+            }
+            if let Some(ch) = mem.read_u32(entry + 0x18).filter(|&v| v != 0) {
+                cat_hash = ch;
+                break;
+            }
+            let Some(parent) = mem.read_u32(entry + 0x04).filter(|&v| v != 0 && v != cur_hash)
+            else {
+                break;
+            };
+            cur_hash = parent;
+        }
+        if let Some(slot) = classify_metaped_category(cat_hash) {
+            match slot {
+                MetapedSlotKind::Hair => cache.hair.push(item_hash),
+                MetapedSlotKind::Beard => cache.beard.push(item_hash),
+                MetapedSlotKind::Top => cache.tops.push(item_hash),
+                MetapedSlotKind::Bottom => cache.bottoms.push(item_hash),
+                MetapedSlotKind::Shoes => cache.shoes.push(item_hash),
+                MetapedSlotKind::Accessories => cache.accessories.push(item_hash),
+            }
+        } else if cache.fallback_items.len() < 256 {
+            cache.fallback_items.push(item_hash);
+        }
+    }
+
+    crate::diag_log::log(
+        "metaped_catalog_loaded",
+        &format!(
+            "total={} hair={} beard={} tops={} bottoms={} shoes={} acc={} fallback={}",
+            all_hashes.len(),
+            cache.hair.len(),
+            cache.beard.len(),
+            cache.tops.len(),
+            cache.bottoms.len(),
+            cache.shoes.len(),
+            cache.accessories.len(),
+            cache.fallback_items.len()
+        ),
+    );
+
+    if let Ok(mut guard) = cell.lock() {
+        *guard = Some(cache.clone());
+    }
+    Some(cache)
+}
+
+#[repr(C, align(16))]
+struct Var12Aligned([u8; 16]);
+
 /// Applies synced `character:appearance` clothing & hair indices to a live ped using AOB-resolved
 /// MetaPed / component variation symbols with strict bounds checks.
 ///
@@ -468,6 +897,7 @@ pub unsafe fn engine_apply_ped_appearance(
     ) else {
         return false;
     };
+    let catalog = unsafe { ensure_metaped_catalog_loaded(base, w3d) };
     type BuildVar12Fn = unsafe extern "C" fn(*mut u8, u32, u8, u32);
     type StreamApplyVar12Fn =
         unsafe extern "C" fn(*mut u8, *mut u8, u8, *const u8, u8, *const [f32; 4]);
@@ -476,41 +906,47 @@ pub unsafe fn engine_apply_ped_appearance(
 
     let zero_vec = Vec4Aligned([0.0; 4]);
     let mut applied_any = false;
-    let pairs: [(u32, u32); 6] = [
-        (u32::from(app.hair_style), u32::from(app.hair_color)),
-        (u32::from(app.beard_style), u32::from(app.hair_color)),
-        (u32::from(app.top_drawable), u32::from(app.top_texture)),
-        (u32::from(app.pants_drawable), u32::from(app.pants_texture)),
-        (u32::from(app.shoes_drawable), u32::from(app.shoes_texture)),
+    let pairs: [(MetapedSlotKind, u32); 6] = [
+        (MetapedSlotKind::Hair, u32::from(app.hair_style)),
+        (MetapedSlotKind::Beard, u32::from(app.beard_style)),
+        (MetapedSlotKind::Top, u32::from(app.top_drawable)),
+        (MetapedSlotKind::Bottom, u32::from(app.pants_drawable)),
+        (MetapedSlotKind::Shoes, u32::from(app.shoes_drawable)),
         (
+            MetapedSlotKind::Accessories,
             u32::from(app.accessories_drawable),
-            u32::from(app.accessories_texture),
         ),
     ];
-    for (item_id, variant_id) in pairs {
-        if item_id == 0 {
+    for (slot_kind, raw_id) in pairs {
+        let Some(item_hash) = (if let Some(ref cat) = catalog {
+            cat.resolve_item_hash(slot_kind, raw_id)
+        } else if raw_id > u32::from(u16::MAX) {
+            Some(raw_id)
+        } else {
+            None
+        }) else {
             continue;
-        }
+        };
         if let Some(find_rva) = w3d.metaped_find_item {
             type FindItemFn = unsafe extern "C" fn(u8, u32) -> *const u8;
             let find_item: FindItemFn = unsafe { std::mem::transmute(base + find_rva) };
-            let entry = untag_ptr(unsafe { find_item(0, item_id) } as u64);
+            let entry = untag_ptr(unsafe { find_item(0, item_hash) } as u64);
             if !is_plausible_user_ptr(entry) {
                 continue;
             }
         } else {
             continue;
         }
-        let mut var12 = [0u8; 16];
-        let mut out_handle = [0u8; 16];
+        let mut var12 = Var12Aligned([0u8; 16]);
+        let mut out_handle = Var12Aligned([0u8; 16]);
         unsafe {
-            build_var12(var12.as_mut_ptr(), item_id, 0, variant_id);
-            var12[0x0a] = 0x0f;
+            build_var12(var12.0.as_mut_ptr(), item_hash, 0, 0);
+            var12.0[0x0a] = 0x0f;
             apply_var12(
-                out_handle.as_mut_ptr(),
+                out_handle.0.as_mut_ptr(),
                 ped_ptr as *mut u8,
                 1,
-                var12.as_ptr(),
+                var12.0.as_ptr(),
                 0,
                 &zero_vec.0,
             );
@@ -875,11 +1311,204 @@ struct RemoteAvatar {
     last_heading: f32,
     last_portal_pos: [f32; 3],
     loco: crate::locomotion::RemotePedLocoState,
+    anim_graph_loco: AnimGraphLocoState,
+    spawned_at: Instant,
+    ticks_since_spawn: u8,
     last_update: Instant,
     ai_configured: bool,
     equipped_weapon: u32,
     seated_veh: Option<(NetEntityId, i8)>,
     downed: bool,
+}
+
+/// ECS Component 51 (`0x33`) slot index holding the ped lethal death flag.
+pub const PED_COMP_DEATH_SLOT: usize = 51;
+
+/// Byte offset inside ECS Component 51 (`0x33`) for the lethal death state flag (`u8 != 0`).
+pub const PED_COMP_DEATH_FLAG_OFF: usize = 0xbf4;
+
+/// Number of initial ticks after remote ped spawn during which position overwrites are skipped
+/// so RAGE9 finishes initial visibility/draw registration cleanly.
+pub const REMOTE_PED_SPAWN_GRACE_TICKS: u8 = 2;
+
+/// Maximum wall-clock duration of the remote ped spawn-visibility grace window.
+pub const REMOTE_PED_SPAWN_GRACE_DURATION: Duration = Duration::from_millis(200);
+
+/// RAGE9 `CPedCreationParams` kind byte (`+0x08`) for MetaPed streamed variation spawns.
+pub const PED_CREATE_KIND_METAPED: u8 = 6;
+
+/// RAGE9 `CPedCreationParams` kind byte (`+0x08`) for default-dressed non-MetaPed spawns.
+pub const PED_CREATE_KIND_DRESSED: u8 = 0x22;
+
+/// Exponential smoothing rate (`s^-1`) for the direct animation-graph locomotion fallback.
+pub const ANIM_GRAPH_SPEED_FOLLOW: f32 = 4.0;
+
+/// Animation-graph locomotion state constant: standing idle.
+pub const ANIM_GRAPH_STATE_STANDING: u32 = 1;
+
+/// Animation-graph locomotion state constant: moving (walk/run/sprint).
+pub const ANIM_GRAPH_STATE_MOVING: u32 = 2;
+
+/// Minimum smoothed horizontal speed (`m/s`) to enter `ANIM_GRAPH_STATE_MOVING`.
+pub const ANIM_GRAPH_MOVING_THRESHOLD_MPS: f32 = 0.20;
+
+/// Number of entries in RAGE9's 16-slot animation-graph parameter hash table.
+pub const ANIM_GRAPH_HASH_SLOTS: usize = 16;
+
+/// Byte stride of each entry in the 16-slot animation-graph parameter hash table.
+pub const ANIM_GRAPH_SLOT_STRIDE: usize = 16;
+
+/// Exponentially smoothed animation-graph locomotion fallback state for remote peds.
+///
+/// Guarantees remote peds never T-pose or ice-skate after a hard teleport/snap or when
+/// native task pool allocation fails.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AnimGraphLocoState {
+    pub smoothed_speed: f32,
+    pub loco_state: u32,
+}
+
+impl Default for AnimGraphLocoState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AnimGraphLocoState {
+    /// Creates an idle standing animation-graph locomotion state.
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            smoothed_speed: 0.0,
+            loco_state: ANIM_GRAPH_STATE_STANDING,
+        }
+    }
+
+    /// Resets smoothed speed to zero and returns to standing idle.
+    #[inline]
+    pub fn reset(&mut self) {
+        self.smoothed_speed = 0.0;
+        self.loco_state = ANIM_GRAPH_STATE_STANDING;
+    }
+
+    /// Advances the exponential speed follower (`SPEED_FOLLOW = 4.0`) by `dt_s` seconds
+    /// toward `target_speed_mps` and returns `(smoothed_speed, loco_state)`.
+    pub fn step(&mut self, target_speed_mps: f32, dt_s: f32) -> (f32, u32) {
+        let target = if target_speed_mps.is_finite() {
+            target_speed_mps.clamp(0.0, 15.0)
+        } else {
+            0.0
+        };
+        let dt = if dt_s.is_finite() {
+            dt_s.clamp(0.0, 0.25)
+        } else {
+            0.0
+        };
+        let alpha = 1.0 - (-ANIM_GRAPH_SPEED_FOLLOW * dt).exp();
+        self.smoothed_speed += (target - self.smoothed_speed) * alpha;
+        if !self.smoothed_speed.is_finite() || self.smoothed_speed < 0.001 {
+            self.smoothed_speed = 0.0;
+        }
+        self.loco_state = if self.smoothed_speed >= ANIM_GRAPH_MOVING_THRESHOLD_MPS {
+            ANIM_GRAPH_STATE_MOVING
+        } else {
+            ANIM_GRAPH_STATE_STANDING
+        };
+        (self.smoothed_speed, self.loco_state)
+    }
+}
+
+/// Returns `true` while a freshly spawned remote ped is still inside its spawn-visibility
+/// grace window (avoiding frame-0 position overwrites before RAGE9 renders the ped).
+#[inline]
+pub fn is_in_spawn_visibility_grace(
+    spawned_at: Instant,
+    now: Instant,
+    ticks_since_spawn: u8,
+) -> bool {
+    ticks_since_spawn < REMOTE_PED_SPAWN_GRACE_TICKS
+        && now.saturating_duration_since(spawned_at) < REMOTE_PED_SPAWN_GRACE_DURATION
+}
+
+/// Selects the `CPedCreationParams` kind byte (`+0x08`):
+/// preserves our verified MetaPed pipeline (`6`) whenever `var12` carries variation data,
+/// and falls back to `KIND_DRESSED` (`0x22`) when `var12` is empty/all-zero.
+#[inline]
+pub fn select_ped_create_kind(var12: &[u8; 12]) -> u8 {
+    if var12.iter().any(|&b| b != 0) {
+        PED_CREATE_KIND_METAPED
+    } else {
+        PED_CREATE_KIND_DRESSED
+    }
+}
+
+/// Walks a RAGE9 16-slot animation-graph parameter hash table via [`crate::process_mem::ProcessMemory`]
+/// and returns the value address (`slot + 0x04`) for `key_hash` if present and readable.
+pub fn find_anim_graph_param_slot<M: crate::process_mem::ProcessMemory>(
+    mem: &M,
+    table_base: usize,
+    key_hash: u32,
+) -> Option<usize> {
+    if !is_plausible_user_ptr(table_base) || key_hash == 0 {
+        return None;
+    }
+    for slot in 0..ANIM_GRAPH_HASH_SLOTS {
+        let entry_addr = table_base.checked_add(slot * ANIM_GRAPH_SLOT_STRIDE)?;
+        let slot_key = mem.read_u32(entry_addr)?;
+        if slot_key == key_hash {
+            return entry_addr.checked_add(4);
+        }
+    }
+    None
+}
+
+/// Reads a ped's ECS Component 51 (`0x33`) lethal death flag (`+0xbf4`) through
+/// [`crate::process_mem::ProcessMemory`] using our AOB-resolved `ped_comp_stride`,
+/// `ped_comp_map`, and `ped_comp_pools` globals.
+///
+/// Crash-proof: returns `None` on missing AOBs, invalid ped handle, unmapped slot (`0xffff`),
+/// or any unreadable pointer/page.
+pub fn read_ped_ecs_death_flag<M: crate::process_mem::ProcessMemory>(
+    mem: &M,
+    base: usize,
+    ext: &ResolvedExtendedSync,
+    ped_handle: u32,
+) -> Option<bool> {
+    let (Some(stride_rva), Some(map_rva), Some(pools_rva)) =
+        (ext.ped_comp_stride, ext.ped_comp_map, ext.ped_comp_pools)
+    else {
+        return None;
+    };
+    if !is_plausible_user_ptr(base) || !is_valid_ped_handle(ped_handle) {
+        return None;
+    }
+    let ped_idx = (ped_handle & 0x1_ffff) as usize;
+    let stride = mem.read_u32(base.checked_add(stride_rva)?)? as usize;
+    if stride <= PED_COMP_DEATH_SLOT {
+        return None;
+    }
+    let map_ptr = untag_ptr(mem.read_u64(base.checked_add(map_rva)?)?);
+    let pools_ptr = untag_ptr(mem.read_u64(base.checked_add(pools_rva)?)?);
+    if !is_plausible_user_ptr(map_ptr) || !is_plausible_user_ptr(pools_ptr) {
+        return None;
+    }
+    let map_off = ped_idx
+        .checked_mul(stride)?
+        .checked_add(PED_COMP_DEATH_SLOT)?
+        .checked_mul(2)?;
+    let comp_idx = mem.read_u16(map_ptr.checked_add(map_off)?)?;
+    if comp_idx == 0xffff {
+        return None;
+    }
+    let pool_entry = pools_ptr.checked_add(PED_COMP_DEATH_SLOT * 16)?;
+    let pool_base = untag_ptr(mem.read_u64(pool_entry)?);
+    let elem_size = mem.read_u64(pool_entry.checked_add(8)?)? as usize;
+    if !is_plausible_user_ptr(pool_base) || elem_size <= PED_COMP_DEATH_FLAG_OFF {
+        return None;
+    }
+    let comp_ptr = pool_base.checked_add(usize::from(comp_idx).checked_mul(elem_size)?)?;
+    let flag = mem.read_u8(comp_ptr.checked_add(PED_COMP_DEATH_FLAG_OFF)?)?;
+    Some(flag != 0)
 }
 
 /// One timestamped 6-DOF vehicle snapshot stored in [`VehicleInterpBuffer`].
@@ -903,8 +1532,9 @@ pub struct VehicleSampledPose {
 }
 
 /// Fixed-size 100 ms ring buffer providing linear position interpolation, shortest-arc quaternion
-/// SLERP, bounded dead-reckoning (`<= 250 ms`), FiveM `0.08 rad` orientation deadzone, and smooth
-/// steering interpolation with zero heap allocations.
+/// SLERP, bounded ease-out dead-reckoning (`<= 250 ms`), smooth dead-reckoning recovery (zero
+/// backward snapback), FiveM `0.08 rad` orientation deadzone, and smooth steering interpolation
+/// with zero heap allocations.
 #[derive(Clone, Debug)]
 pub struct VehicleInterpBuffer {
     ring: [Option<VehicleInterpSample>; VEH_INTERP_RING_CAP],
@@ -916,6 +1546,9 @@ pub struct VehicleInterpBuffer {
     last_pushed_vel: [f32; 3],
     last_pushed_steer: f32,
     has_pushed: bool,
+    last_sampled_pos: Option<[f32; 3]>,
+    last_sample_at: Option<Instant>,
+    was_dead_reckoning: bool,
 }
 
 impl Default for VehicleInterpBuffer {
@@ -937,7 +1570,52 @@ impl VehicleInterpBuffer {
             last_pushed_vel: [0.0; 3],
             last_pushed_steer: 0.0,
             has_pushed: false,
+            last_sampled_pos: None,
+            last_sample_at: None,
+            was_dead_reckoning: false,
         }
+    }
+
+    /// Re-anchors the ring buffer at an authoritative live pose (e.g. when the local driver exits
+    /// a vehicle) so delayed 1-RTT server echoes never snap the vehicle backward.
+    pub fn reset_to(
+        &mut self,
+        now: Instant,
+        pos: [f32; 3],
+        rot_quat: [f32; 4],
+        vel: [f32; 3],
+        ang_vel: [f32; 3],
+        steer_angle: f32,
+    ) {
+        let clean_pos = [sanitize_f32(pos[0]), sanitize_f32(pos[1]), sanitize_f32(pos[2])];
+        let clean_quat = quat_normalize(rot_quat);
+        let clean_vel = [sanitize_f32(vel[0]), sanitize_f32(vel[1]), sanitize_f32(vel[2])];
+        let clean_ang = [
+            sanitize_f32(ang_vel[0]),
+            sanitize_f32(ang_vel[1]),
+            sanitize_f32(ang_vel[2]),
+        ];
+        let clean_steer = sanitize_f32(steer_angle).clamp(-1.2, 1.2);
+        self.ring = [None; VEH_INTERP_RING_CAP];
+        self.ring[0] = Some(VehicleInterpSample {
+            recv_at: now,
+            pos: clean_pos,
+            rot_quat: clean_quat,
+            vel: clean_vel,
+            ang_vel: clean_ang,
+            steer_angle: clean_steer,
+        });
+        self.head = 0;
+        self.len = 1;
+        self.last_applied_quat = clean_quat;
+        self.last_pushed_pos = clean_pos;
+        self.last_pushed_quat = clean_quat;
+        self.last_pushed_vel = clean_vel;
+        self.last_pushed_steer = clean_steer;
+        self.has_pushed = true;
+        self.last_sampled_pos = Some(clean_pos);
+        self.last_sample_at = Some(now);
+        self.was_dead_reckoning = false;
     }
 
     pub fn len(&self) -> usize {
@@ -1017,7 +1695,7 @@ impl VehicleInterpBuffer {
             .checked_sub(Duration::from_millis(VEH_INTERP_DELAY_MS))
             .unwrap_or(oldest.recv_at);
 
-        let (pos, raw_quat, steer_angle, dead_reckoned) = if self.len == 1 || render_at >= latest.recv_at {
+        let (raw_pos, raw_quat, steer_angle, dead_reckoned) = if self.len == 1 || render_at >= latest.recv_at {
             // Bounded dead-reckoning (`<= 250 ms`) forward from the latest snapshot.
             let dt = render_at
                 .saturating_duration_since(latest.recv_at)
@@ -1068,6 +1746,39 @@ impl VehicleInterpBuffer {
             (pos, rot, steer, false)
         };
 
+        // Smooth recovery from dead-reckoning back into bracketed interpolation so a braking or
+        // turning car never snaps backward instantaneously when the next snapshot arrives.
+        let dt_frame = self
+            .last_sample_at
+            .map_or(0.016, |prev| {
+                now.saturating_duration_since(prev).as_secs_f32()
+            })
+            .clamp(0.001, 0.12);
+        let pos = if !dead_reckoned
+            && self.was_dead_reckoning
+            && let Some(prev_pos) = self.last_sampled_pos
+        {
+            let err_sq = dist_sq_3d(prev_pos, raw_pos);
+            if err_sq > 0.02 * 0.02 && err_sq <= 10.0 * 10.0 {
+                let alpha = (1.0 - (-dt_frame / 0.12).exp()).clamp(0.0, 1.0);
+                [
+                    prev_pos[0] + (raw_pos[0] - prev_pos[0]) * alpha,
+                    prev_pos[1] + (raw_pos[1] - prev_pos[1]) * alpha,
+                    prev_pos[2] + (raw_pos[2] - prev_pos[2]) * alpha,
+                ]
+            } else {
+                self.was_dead_reckoning = false;
+                raw_pos
+            }
+        } else {
+            if dead_reckoned {
+                self.was_dead_reckoning = true;
+            }
+            raw_pos
+        };
+        self.last_sampled_pos = Some(pos);
+        self.last_sample_at = Some(now);
+
         // FiveM `netBlender.cpp` `0.08 rad` orientation correction deadzone.
         let filtered_quat =
             apply_orient_deadzone(self.last_applied_quat, raw_quat, VEH_ORIENT_DEADZONE_RAD);
@@ -1097,6 +1808,9 @@ struct RemoteVehicle {
     last_color_secondary: Option<(u8, u8, u8)>,
     last_body_hp: Option<f32>,
     last_engine_hp: Option<f32>,
+    spawned_at: Instant,
+    was_local_driver: bool,
+    driver_exit_grace_until: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -1118,6 +1832,16 @@ struct PendingLocalModelSwap {
 
 /// Standalone remote-ped, remote-vehicle 6-DOF, local teleport/model-swap, and clock/weather
 /// synchronizer for `americasm.asi`.
+/// Minimum cooldown (`1500 ms`) between consecutive local ped `engine_destroy_ped` +
+/// `CGame::CreatePlayer` swaps to prevent rapid back-to-back destroy/recreate crashes.
+pub const LOCAL_MODEL_SWAP_COOLDOWN: Duration = Duration::from_millis(1500);
+
+/// Returns `true` when `now` is still within [`LOCAL_MODEL_SWAP_COOLDOWN`] of `last_swap_at`.
+#[inline]
+pub fn is_local_model_swap_cooling_down(last_swap_at: Option<Instant>, now: Instant) -> bool {
+    last_swap_at.is_some_and(|t| now.saturating_duration_since(t) < LOCAL_MODEL_SWAP_COOLDOWN)
+}
+
 #[derive(Default)]
 pub struct StandaloneWorldSync {
     avatars: HashMap<PlayerId, RemoteAvatar>,
@@ -1127,7 +1851,11 @@ pub struct StandaloneWorldSync {
     pending_veh_models: HashMap<u64, Instant>,
     veh_spawn_cooldown: HashMap<NetEntityId, Instant>,
     promoted_local_vehs: HashMap<usize, Instant>,
+    /// Most recent local vehicle pointer + timestamp (protects newly-exited cars from ambient sweep).
+    last_local_veh_ptr: Option<(usize, Instant)>,
     pending_local_swap: Option<PendingLocalModelSwap>,
+    stale_local_reqs: Vec<PedModelRequestBuf>,
+    last_local_swap_at: Option<Instant>,
     env: EnvSyncState,
     pending_doors: Vec<DoorState>,
     applied_doors: HashMap<u32, DoorState>,
@@ -1135,6 +1863,7 @@ pub struct StandaloneWorldSync {
     active_anims: HashMap<PlayerId, AnimSync>,
     applied_appearances: HashMap<PlayerId, String>,
     local_appearance_ped_ptr: usize,
+    wardrobe_mgr: crate::metaped_wardrobe::MetaPedWardrobeManager,
     replicated_props: BTreeMap<NetEntityId, ReplicatedWorldProp>,
     replicated_peds: BTreeMap<NetEntityId, ReplicatedServerPed>,
     onesync_pop_mode: String,
@@ -1297,12 +2026,132 @@ impl StandaloneWorldSync {
         {
             return;
         }
+        if let Some(prev) = self.pending_local_swap.take()
+            && prev.fw_model_id != INVALID_MODEL_ID
+        {
+            self.stale_local_reqs.push(*prev.req);
+        }
         self.pending_local_swap = Some(PendingLocalModelSwap {
             model_hash,
             fw_model_id: INVALID_MODEL_ID,
             req: Box::new(PedModelRequestBuf::zeroed()),
             started: Instant::now(),
         });
+    }
+
+    /// Freezes or unfreezes the local player ped via AOB-resolved `CPhysical::FreezePhysics` /
+    /// `UnfreezePhysics`. Used while the standalone Character Creator is open so WASD/controller
+    /// cannot walk away during character customization.
+    ///
+    /// # Safety
+    /// Must run on the main script tick thread with a valid live `local_ped`.
+    pub unsafe fn set_local_ped_frozen(
+        title: DiscoveredTitle,
+        local_ped: usize,
+        frozen: bool,
+    ) -> bool {
+        if local_ped < MIN_USER_ADDR {
+            return false;
+        }
+        let rva = if frozen {
+            title.save_free_boot.physical_freeze_physics
+        } else {
+            title.save_free_boot.physical_unfreeze_physics
+        };
+        let Some(rva) = rva else {
+            return false;
+        };
+        type FreezeFn = unsafe extern "C" fn(*mut u8);
+        let f: FreezeFn = unsafe { std::mem::transmute(title.base + rva) };
+        unsafe { f(local_ped as *mut u8) };
+        true
+    }
+
+    /// Zeroes local ped horizontal/vertical velocity in `PED_COMP_PHYSICS` (`0x32`).
+    pub fn zero_local_ped_velocity(title: DiscoveredTitle, local_ped: usize) {
+        if local_ped < MIN_USER_ADDR {
+            return;
+        }
+        if let Some(handle) = read_u32_safe(local_ped + ENTITY_HANDLE_OFF).filter(|&h| h != 0) {
+            write_ped_velocity(title.base, &title.extended_sync, handle, [0.0; 3], true);
+        }
+    }
+
+    /// Rotates the local player ped in place using AOB-resolved `CPed::SetHeading`.
+    ///
+    /// # Safety
+    /// Must run on the main script tick thread with a valid live `local_ped`.
+    pub unsafe fn set_local_ped_heading(title: DiscoveredTitle, local_ped: usize, heading: f32) {
+        if local_ped < MIN_USER_ADDR || !heading.is_finite() {
+            return;
+        }
+        if let Some(ws) = title.world_sync {
+            unsafe { engine_set_ped_heading(title.base, &ws, local_ped, heading) };
+        }
+    }
+
+    /// Queues a live Character Creator [`ParsedAppearance`] preview onto `local_ped` using the
+    /// non-blocking RAGE9 MetaPed wardrobe & body-shape streaming manager.
+    ///
+    /// # Safety
+    /// Must run on the main script tick thread with a valid live `local_ped`.
+    pub unsafe fn apply_local_ped_preview_appearance(
+        &mut self,
+        title: DiscoveredTitle,
+        local_ped: usize,
+        local_pos: [f32; 3],
+        app: &ParsedAppearance,
+    ) -> bool {
+        if local_ped < MIN_USER_ADDR {
+            return false;
+        }
+        let req = parsed_appearance_to_wardrobe_request(app);
+        if !req.is_empty() && title.world_3d_sync.metaped_wardrobe.has_direct_equip_pipeline() {
+            self.wardrobe_mgr
+                .queue_ped_wardrobe(0, local_ped, local_pos, &req);
+            let stats = self
+                .wardrobe_mgr
+                .tick(title.base, &title.world_3d_sync.metaped_wardrobe);
+            crate::diag_log::log(
+                "metaped_wardrobe_queue",
+                &format!(
+                    "ped=local items={} body={} req={} eq={} body_ok={}",
+                    req.items.len(),
+                    req.body_shape.has_any(),
+                    stats.requested,
+                    stats.equipped,
+                    stats.body_applied
+                ),
+            );
+            return true;
+        }
+        let Some(handle) = read_u32_safe(local_ped + ENTITY_HANDLE_OFF).filter(|&h| h != 0) else {
+            return false;
+        };
+        unsafe {
+            engine_apply_ped_appearance(title.base, &title.world_3d_sync, local_ped, handle, app)
+        }
+    }
+
+    /// Advances all queued local and remote MetaPed wardrobe streaming/equip jobs by one tick.
+    pub fn tick_wardrobe(&mut self, title: DiscoveredTitle) -> crate::metaped_wardrobe::WardrobeTickStats {
+        let stats = self
+            .wardrobe_mgr
+            .tick(title.base, &title.world_3d_sync.metaped_wardrobe);
+        if stats.equipped > 0 || stats.body_applied > 0 || stats.expired > 0 {
+            crate::diag_log::log(
+                "metaped_wardrobe_tick",
+                &format!(
+                    "req={} eq={} body={} exp={} active={}",
+                    stats.requested,
+                    stats.equipped,
+                    stats.body_applied,
+                    stats.expired,
+                    stats.active_peds
+                ),
+            );
+        }
+        stats
     }
 
     /// Teleports the local player ped authoritatively using AOB-resolved `CPed::Teleport`
@@ -1352,8 +2201,13 @@ impl StandaloneWorldSync {
     ) -> bool {
         let Some(ws) = title.world_sync else {
             self.pending_local_swap = None;
+            self.stale_local_reqs.clear();
+            self.last_local_swap_at = None;
             return false;
         };
+        for mut stale in self.stale_local_reqs.drain(..) {
+            unsafe { engine_ped_model_release(title.base, &ws, &mut stale) };
+        }
         let Some(mut swap) = self.pending_local_swap.take() else {
             return false;
         };
@@ -1373,7 +2227,12 @@ impl StandaloneWorldSync {
                 return false;
             }
             swap.fw_model_id = fw_id;
-            let var12 = unsafe { engine_gen_default_ped_variation(title.base, &ws, fw_id) };
+            let mut var12 = unsafe { engine_gen_default_ped_variation(title.base, &ws, fw_id) };
+            if var12_needs_random_outfit(&var12)
+                && let Some(rand_rva) = title.extended_sync.ped_gen_random_variation
+            {
+                var12 = unsafe { engine_gen_random_ped_variation(title.base, rand_rva, fw_id) };
+            }
             unsafe {
                 engine_ped_model_request_async(title.base, &ws, &mut swap.req, fw_id, &var12);
             }
@@ -1407,6 +2266,12 @@ impl StandaloneWorldSync {
             return false;
         }
 
+        // Step 3b: Enforce 1500 ms minimum cooldown between consecutive destroy+recreate swaps.
+        if is_local_model_swap_cooling_down(self.last_local_swap_at, now) {
+            self.pending_local_swap = Some(swap);
+            return false;
+        }
+
         let local_player_addr = title.base + title.resolved.local_player;
         let old_player = read_usize_safe(local_player_addr)
             .map(|p| untag_ptr(p as u64))
@@ -1422,17 +2287,35 @@ impl StandaloneWorldSync {
             sanitize_f32(local_pos[2]),
             0.0,
         ]);
+        // Unfreeze physics right before destroying `old_player` so a frozen Character Creator
+        // ped never leaves dangling physics state during `engine_destroy_ped`.
+        let _ = unsafe { Self::set_local_ped_frozen(title, old_player, false) };
+        self.last_local_swap_at = Some(now);
         unsafe { engine_destroy_ped(title.base, &ws, old_player) };
         if read_usize_safe(local_player_addr).unwrap_or(1) != 0 {
             unsafe { engine_ped_model_release(title.base, &ws, &mut swap.req) };
             return true;
         }
 
+        let raw_var12 = unsafe { engine_ped_model_req_resolve_var12(title.base, &ws, &swap.req) };
+        let resolved_var12 = normalize_streamed_var12(raw_var12);
+        let outfit_hash = u32::from_le_bytes([
+            resolved_var12[0],
+            resolved_var12[1],
+            resolved_var12[2],
+            resolved_var12[3],
+        ]);
+
         type CreatePlayerFn = unsafe extern "C" fn(*mut Vec4Aligned, u64);
         let create_player: CreatePlayerFn =
             unsafe { std::mem::transmute(title.base + title.resolved.create_player) };
+        let bypass_guard = LocalSwapPreloadGuard::arm(swap.fw_model_id, resolved_var12);
         unsafe {
             create_player(&mut pos16, swap.model_hash);
+        }
+        let bypassed = bypass_guard.was_bypassed();
+        drop(bypass_guard);
+        unsafe {
             engine_ped_model_release(title.base, &ws, &mut swap.req);
         }
 
@@ -1444,9 +2327,13 @@ impl StandaloneWorldSync {
                 unsafe { engine_set_ped_heading(title.base, &ws, new_player, local_heading) };
             }
             self.last_friendly_attack_local_ped = 0;
+            self.local_appearance_ped_ptr = 0;
             crate::diag_log::log(
                 "local_swap_ok",
-                &format!("model=0x{:016x}", swap.model_hash),
+                &format!(
+                    "model=0x{:016x} outfit=0x{:08x} bypass={bypassed}",
+                    swap.model_hash, outfit_hash
+                ),
             );
         }
         true
@@ -1560,11 +2447,25 @@ impl StandaloneWorldSync {
                 .is_none_or(|prev| prev != json);
             if (ped_changed || json_changed)
                 && let Some(parsed) = parse_appearance_state_bag_json(json)
-                && let Some(handle) = read_u32_safe(local_ped + ENTITY_HANDLE_OFF)
             {
-                let _ = unsafe {
-                    engine_apply_ped_appearance(title.base, &w3d, local_ped, handle, &parsed)
-                };
+                let req = parsed_appearance_to_wardrobe_request(&parsed);
+                if !req.is_empty() && w3d.metaped_wardrobe.has_direct_equip_pipeline() {
+                    self.wardrobe_mgr
+                        .queue_ped_wardrobe(0, local_ped, local_pos, &req);
+                    crate::diag_log::log(
+                        "metaped_wardrobe_sync",
+                        &format!(
+                            "ped=local pid={} items={} body={}",
+                            lpid.raw(),
+                            req.items.len(),
+                            req.body_shape.has_any()
+                        ),
+                    );
+                } else if let Some(handle) = read_u32_safe(local_ped + ENTITY_HANDLE_OFF) {
+                    let _ = unsafe {
+                        engine_apply_ped_appearance(title.base, &w3d, local_ped, handle, &parsed)
+                    };
+                }
                 self.applied_appearances.insert(lpid, json.clone());
                 self.local_appearance_ped_ptr = local_ped;
             }
@@ -1583,15 +2484,58 @@ impl StandaloneWorldSync {
                 if json_changed
                     && let Some(parsed) = parse_appearance_state_bag_json(json)
                 {
-                    let _ = unsafe {
-                        engine_apply_ped_appearance(title.base, &w3d, av.ped_ptr, av.handle, &parsed)
-                    };
+                    let req = parsed_appearance_to_wardrobe_request(&parsed);
+                    if !req.is_empty() && w3d.metaped_wardrobe.has_direct_equip_pipeline() {
+                        self.wardrobe_mgr.queue_ped_wardrobe(
+                            u64::from(pid.raw()),
+                            av.ped_ptr,
+                            av.last_pos,
+                            &req,
+                        );
+                        crate::diag_log::log(
+                            "metaped_wardrobe_sync",
+                            &format!(
+                                "ped=remote pid={} items={} body={}",
+                                pid.raw(),
+                                req.items.len(),
+                                req.body_shape.has_any()
+                            ),
+                        );
+                    } else {
+                        let _ = unsafe {
+                            engine_apply_ped_appearance(
+                                title.base,
+                                &w3d,
+                                av.ped_ptr,
+                                av.handle,
+                                &parsed,
+                            )
+                        };
+                    }
                     self.applied_appearances.insert(pid, json.clone());
                 }
             }
         }
         self.applied_appearances
             .retain(|pid, _| Some(*pid) == local_player_id || self.avatars.contains_key(pid));
+        let wstats = self.tick_wardrobe(title);
+        if wstats.equipped > 0 {
+            // Re-wake RAGE9's standing locomotion graph on remote peds whenever MetaPed wardrobe
+            // equip rebuilds their skeleton, preventing post-equip T-pose/A-pose.
+            for av in self.avatars.values() {
+                if is_valid_ped_entity(av.ped_ptr, av.handle, av.vtable) {
+                    let _ = unsafe {
+                        crate::locomotion::issue_go_to_point_task(
+                            title.base,
+                            &ext,
+                            av.handle,
+                            av.last_pos,
+                            1.0,
+                        )
+                    };
+                }
+            }
+        }
 
         // 6. Apply queued synced emotes (`WorldSyncEvent::AnimSync`) on local & remote peds.
         if !self.pending_anims.is_empty() {
@@ -1656,6 +2600,19 @@ impl StandaloneWorldSync {
         if pool_entries.is_empty() {
             return;
         }
+        static LOGGED_AMBIENT_VEHS: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if !LOGGED_AMBIENT_VEHS.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            let sample: Vec<String> = pool_entries
+                .iter()
+                .take(8)
+                .map(|(_, m, p, _)| format!("0x{m:016x}@[{:.1},{:.1},{:.1}]", p[0], p[1], p[2]))
+                .collect();
+            crate::diag_log::log(
+                "ambient_veh_models",
+                &format!("count={} sample=[{}]", pool_entries.len(), sample.join(",")),
+            );
+        }
 
         if is_pop_owner {
             let mut candidates: Vec<(f32, usize, u64, [f32; 3], f32)> = Vec::new();
@@ -1703,12 +2660,18 @@ impl StandaloneWorldSync {
                 if destroyed >= 4 {
                     break;
                 }
-                if local_veh_ptr == Some(veh_ptr)
-                    || self.vehicles.values().any(|rv| rv.veh_ptr == veh_ptr)
-                {
-                    continue;
-                }
-                if dist_sq_3d(local_pos, pos) > 220.0 * 220.0 {
+                let is_tracked = self.vehicles.values().any(|rv| rv.veh_ptr == veh_ptr);
+                let is_promoted = self.promoted_local_vehs.contains_key(&veh_ptr);
+                let d2 = dist_sq_3d(local_pos, pos);
+                if !should_sweep_ambient_vehicle(
+                    veh_ptr,
+                    local_veh_ptr,
+                    self.last_local_veh_ptr,
+                    is_tracked,
+                    is_promoted,
+                    d2,
+                    now,
+                ) {
                     continue;
                 }
                 unsafe { engine_destroy_vehicle(title.base, &ws, veh_ptr) };
@@ -1745,16 +2708,21 @@ impl StandaloneWorldSync {
         {
             unsafe { engine_ped_model_release(title.base, &ws, &mut swap.req) };
         }
+        for mut stale in self.stale_local_reqs.drain(..) {
+            unsafe { engine_ped_model_release(title.base, &ws, &mut stale) };
+        }
         self.pending_veh_models.clear();
         self.ped_spawn_cooldown.clear();
         self.veh_spawn_cooldown.clear();
         self.promoted_local_vehs.clear();
+        self.last_local_veh_ptr = None;
         self.pending_doors.clear();
         self.applied_doors.clear();
         self.pending_anims.clear();
         self.active_anims.clear();
         self.applied_appearances.clear();
         self.local_appearance_ped_ptr = 0;
+        self.wardrobe_mgr.clear();
         self.replicated_props.clear();
         self.replicated_peds.clear();
         self.onesync_pop_mode.clear();
@@ -1771,13 +2739,17 @@ impl StandaloneWorldSync {
         self.pending_veh_models.clear();
         self.veh_spawn_cooldown.clear();
         self.promoted_local_vehs.clear();
+        self.last_local_veh_ptr = None;
         self.pending_local_swap = None;
+        self.stale_local_reqs.clear();
+        self.last_local_swap_at = None;
         self.pending_doors.clear();
         self.applied_doors.clear();
         self.pending_anims.clear();
         self.active_anims.clear();
         self.applied_appearances.clear();
         self.local_appearance_ped_ptr = 0;
+        self.wardrobe_mgr.clear();
         self.replicated_props.clear();
         self.replicated_peds.clear();
         self.onesync_pop_mode.clear();
@@ -1812,6 +2784,8 @@ impl StandaloneWorldSync {
         for i in 0..self.scratch_stale_peds.len() {
             let pid = self.scratch_stale_peds[i];
             self.ped_spawn_cooldown.remove(&pid);
+            self.wardrobe_mgr.cancel_ped(u64::from(pid.raw()));
+            self.applied_appearances.remove(&pid);
             if let Some(av) = self.avatars.remove(&pid) {
                 if is_valid_ped_entity(av.ped_ptr, av.handle, av.vtable) {
                     unsafe { engine_destroy_ped(base, ws, av.ped_ptr) };
@@ -1855,10 +2829,12 @@ impl StandaloneWorldSync {
                 None => true,
             };
             if need_respawn {
-                if let Some(old) = self.avatars.remove(&pid)
-                    && is_valid_ped_entity(old.ped_ptr, old.handle, old.vtable)
-                {
-                    unsafe { engine_destroy_ped(base, ws, old.ped_ptr) };
+                if let Some(old) = self.avatars.remove(&pid) {
+                    self.wardrobe_mgr.cancel_ped(u64::from(pid.raw()));
+                    self.applied_appearances.remove(&pid);
+                    if is_valid_ped_entity(old.ped_ptr, old.handle, old.vtable) {
+                        unsafe { engine_destroy_ped(base, ws, old.ped_ptr) };
+                    }
                 }
                 if st.ped_model == 0 || self.avatars.len() >= MAX_REMOTE_PEDS {
                     continue;
@@ -1877,6 +2853,11 @@ impl StandaloneWorldSync {
                     let ai_configured =
                         unsafe { configure_remote_ped_combat_ai(base, ext, handle) };
                     let loco_ready = crate::locomotion::is_locomotion_ready(ext);
+                    // Wake up RAGE9's locomotion/idle graph immediately on spawn so stationary
+                    // remote peds drop out of A-pose into natural standing idle.
+                    let _ = unsafe {
+                        crate::locomotion::issue_go_to_point_task(base, ext, handle, st.pos, 1.0)
+                    };
                     self.avatars.insert(
                         pid,
                         RemoteAvatar {
@@ -1890,6 +2871,9 @@ impl StandaloneWorldSync {
                             loco: crate::locomotion::RemotePedLocoState::with_initial_heading(
                                 st.heading,
                             ),
+                            anim_graph_loco: AnimGraphLocoState::new(),
+                            spawned_at: now,
+                            ticks_since_spawn: 0,
                             last_update: now,
                             ai_configured,
                             equipped_weapon: 0,
@@ -1984,6 +2968,14 @@ impl StandaloneWorldSync {
                 .clamp(0.004, 0.12);
             av.last_update = now;
 
+            // Spawn-visibility grace window: avoid overwriting a freshly spawned remote ped's
+            // position on frame 0/1 so RAGE9 finishes initial draw registration cleanly.
+            if is_in_spawn_visibility_grace(av.spawned_at, now, av.ticks_since_spawn) {
+                av.ticks_since_spawn = av.ticks_since_spawn.saturating_add(1);
+                continue;
+            }
+            av.ticks_since_spawn = av.ticks_since_spawn.saturating_add(1);
+
             // Ground-Z preservation: keep grounded Z within 2.5 m so feet stay planted.
             let engine_pos = read_entity_pos(av.ped_ptr).unwrap_or(av.last_pos);
             let (final_z, z_snapped) = resolve_on_foot_ground_z(engine_pos[2], st.pos[2]);
@@ -2030,8 +3022,22 @@ impl StandaloneWorldSync {
                     unsafe {
                         engine_set_ped_pos(base, ws, av.ped_ptr, pos, true, true);
                         engine_set_ped_heading(base, ws, av.ped_ptr, heading);
+                        let _ = crate::locomotion::issue_go_to_point_task(
+                            base, ext, av.handle, pos, 1.0,
+                        );
                     }
                     write_ped_velocity(base, ext, av.handle, [0.0, 0.0, 0.0], true);
+                    av.anim_graph_loco.reset();
+                    unsafe {
+                        apply_anim_graph_locomotion_fallback(
+                            base,
+                            ext,
+                            av.handle,
+                            &mut av.anim_graph_loco,
+                            st.vel,
+                            dt_s,
+                        );
+                    }
                     av.last_pos = pos;
                     av.last_heading = heading;
                     av.last_portal_pos = pos;
@@ -2118,6 +3124,16 @@ impl StandaloneWorldSync {
                                 av.handle,
                                 blended_net_vel,
                                 write_vel_z,
+                            );
+                        }
+                        unsafe {
+                            apply_anim_graph_locomotion_fallback(
+                                base,
+                                ext,
+                                av.handle,
+                                &mut av.anim_graph_loco,
+                                blended_net_vel,
+                                dt_s,
                             );
                         }
                         av.last_pos = fallback_pos;
@@ -2288,6 +3304,12 @@ impl StandaloneWorldSync {
             if let Some(rv) = self.vehicles.remove(&vid)
                 && is_valid_vehicle_entity(rv.veh_ptr, rv.handle, rv.vtable)
             {
+                // Never destroy the vehicle out from under the local driver during a transient
+                // snapshot gap or server eviction; untrack it so local driving stays seamless.
+                if local_is_driver && local_veh_ptr == Some(rv.veh_ptr) {
+                    self.last_local_veh_ptr = Some((rv.veh_ptr, now));
+                    continue;
+                }
                 forget_if_same(&mut local_veh_ptr, rv.veh_ptr);
                 unsafe { engine_destroy_vehicle(base, ws, rv.veh_ptr) };
             }
@@ -2308,11 +3330,19 @@ impl StandaloneWorldSync {
                 None => true,
             };
             if need_respawn {
-                if let Some(old) = self.vehicles.remove(&vid)
-                    && is_valid_vehicle_entity(old.veh_ptr, old.handle, old.vtable)
-                {
-                    forget_if_same(&mut local_veh_ptr, old.veh_ptr);
-                    unsafe { engine_destroy_vehicle(base, ws, old.veh_ptr) };
+                if let Some(old) = self.vehicles.remove(&vid) {
+                    let was_valid = is_valid_vehicle_entity(old.veh_ptr, old.handle, old.vtable);
+                    if was_valid {
+                        forget_if_same(&mut local_veh_ptr, old.veh_ptr);
+                        unsafe { engine_destroy_vehicle(base, ws, old.veh_ptr) };
+                    } else if now.saturating_duration_since(old.spawned_at)
+                        < Duration::from_secs(2)
+                    {
+                        // Guard against rapid overlap-eviction respawn storms in RAGE9's vehicle factory.
+                        self.veh_spawn_cooldown
+                            .insert(vid, now + SPAWN_FAIL_COOLDOWN);
+                        continue;
+                    }
                 }
                 if st.model == 0 || self.vehicles.len() >= MAX_REMOTE_VEHICLES {
                     continue;
@@ -2350,6 +3380,9 @@ impl StandaloneWorldSync {
                             last_color_secondary: None,
                             last_body_hp: None,
                             last_engine_hp: None,
+                            spawned_at: now,
+                            was_local_driver: false,
+                            driver_exit_grace_until: None,
                         },
                     );
                     if let Some(rv) = self.vehicles.get_mut(&vid) {
@@ -2360,9 +3393,21 @@ impl StandaloneWorldSync {
                 let Some((_, fw_model_id, model_type)) =
                     (unsafe { engine_get_model_info_from_hash(base, ws, st.model) })
                 else {
+                    crate::diag_log::log(
+                        "remote_veh_model_unknown",
+                        &format!("vid={} model=0x{:016x}", vid.raw(), st.model),
+                    );
+                    self.veh_spawn_cooldown
+                        .insert(vid, now + SPAWN_FAIL_COOLDOWN);
                     continue;
                 };
                 if model_type != MODEL_TYPE_VEHICLE {
+                    crate::diag_log::log(
+                        "remote_veh_model_wrong_type",
+                        &format!("vid={} model=0x{:016x} type={model_type}", vid.raw(), st.model),
+                    );
+                    self.veh_spawn_cooldown
+                        .insert(vid, now + SPAWN_FAIL_COOLDOWN);
                     continue;
                 }
                 if !unsafe { engine_have_assets_loaded(base, ws, fw_model_id) } {
@@ -2381,6 +3426,19 @@ impl StandaloneWorldSync {
                 if let Some((veh_ptr, handle, vtable)) =
                     unsafe { engine_spawn_vehicle(base, core, ws, fw_model_id, st.pos, heading) }
                 {
+                    crate::diag_log::log(
+                        "remote_veh_spawn",
+                        &format!(
+                            "vid={} handle=0x{:08x} model=0x{:016x} pos=[{:.1},{:.1},{:.1}] active={}",
+                            vid.raw(),
+                            handle,
+                            st.model,
+                            st.pos[0],
+                            st.pos[1],
+                            st.pos[2],
+                            self.vehicles.len() + 1
+                        ),
+                    );
                     self.veh_spawn_cooldown.remove(&vid);
                     let mut interp = VehicleInterpBuffer::new(st.rot_quat);
                     interp.push(now, st.pos, st.rot_quat, st.vel, st.ang_vel, st.steer_angle);
@@ -2401,6 +3459,9 @@ impl StandaloneWorldSync {
                             last_color_secondary: None,
                             last_body_hp: None,
                             last_engine_hp: None,
+                            spawned_at: now,
+                            was_local_driver: false,
+                            driver_exit_grace_until: None,
                         },
                     );
                     if let Some(rv) = self.vehicles.get_mut(&vid) {
@@ -2416,17 +3477,54 @@ impl StandaloneWorldSync {
             let Some(rv) = self.vehicles.get_mut(&vid) else {
                 continue;
             };
-            rv.interp
-                .push(now, st.pos, st.rot_quat, st.vel, st.ang_vel, st.steer_angle);
 
             // Never overwrite transform while the local player is the DRIVER (`seat_idx == 0`) of
             // this exact synced vehicle! Passengers (`seat_idx > 0`) MUST receive driver updates.
             if local_is_driver && local_veh_ptr == Some(rv.veh_ptr) {
                 unsafe { engine_apply_vehicle_visuals(base, cv, rv, st, state_bags) };
-                rv.last_pos = st.pos;
+                let live_pos = read_entity_pos(rv.veh_ptr).unwrap_or(st.pos);
+                rv.last_pos = live_pos;
                 rv.last_rot_quat = quat_normalize(st.rot_quat);
+                rv.was_local_driver = true;
+                rv.driver_exit_grace_until = None;
+                self.last_local_veh_ptr = Some((rv.veh_ptr, now));
                 continue;
             }
+
+            // On the exact tick the local driver exits, re-anchor the interpolation buffer at the
+            // vehicle's live engine pose and arm a 250 ms grace window so 1-RTT delayed server
+            // echoes never snap the just-parked car backward!
+            if rv.was_local_driver {
+                rv.was_local_driver = false;
+                let live_pos = read_entity_pos(rv.veh_ptr).unwrap_or(rv.last_pos);
+                rv.last_pos = live_pos;
+                rv.interp.reset_to(
+                    now,
+                    live_pos,
+                    rv.last_rot_quat,
+                    [0.0; 3],
+                    [0.0; 3],
+                    st.steer_angle,
+                );
+                rv.driver_exit_grace_until = Some(now + Duration::from_millis(250));
+                self.last_local_veh_ptr = Some((rv.veh_ptr, now));
+                unsafe { engine_apply_vehicle_visuals(base, cv, rv, st, state_bags) };
+                continue;
+            }
+            if let Some(until) = rv.driver_exit_grace_until {
+                if now < until {
+                    let live_pos = read_entity_pos(rv.veh_ptr).unwrap_or(rv.last_pos);
+                    if dist_sq_3d(live_pos, st.pos) <= 10.0 * 10.0 {
+                        rv.last_pos = live_pos;
+                        unsafe { engine_apply_vehicle_visuals(base, cv, rv, st, state_bags) };
+                        continue;
+                    }
+                }
+                rv.driver_exit_grace_until = None;
+            }
+
+            rv.interp
+                .push(now, st.pos, st.rot_quat, st.vel, st.ang_vel, st.steer_angle);
 
             // Sample smooth 100 ms ring-buffered position + shortest-arc quaternion SLERP +
             // bounded `<= 250 ms` dead-reckoning + FiveM `0.08 rad` orientation deadzone.
@@ -2563,6 +3661,31 @@ fn scan_veh_pool_live(veh_pool_global: usize) -> Vec<(usize, u64, [f32; 3], f32)
     out
 }
 // ---------------------------------------------------------------------------
+
+/// Returns `true` when an untracked local vehicle in `VEH_POOL` is safe to sweep by OneSync
+/// non-population-owner cleanup. Protects the active local vehicle, recently-exited local cars
+/// (5 s grace), tracked server vehicles, and recently-promoted ambient cars.
+pub fn should_sweep_ambient_vehicle(
+    veh_ptr: usize,
+    local_veh_ptr: Option<usize>,
+    last_local_veh: Option<(usize, Instant)>,
+    is_tracked_remote: bool,
+    is_recently_promoted: bool,
+    dist_sq_to_local: f32,
+    now: Instant,
+) -> bool {
+    const LOCAL_EXIT_SWEEP_GRACE: Duration = Duration::from_secs(5);
+    if local_veh_ptr == Some(veh_ptr) || is_tracked_remote || is_recently_promoted {
+        return false;
+    }
+    if let Some((last_ptr, exited_at)) = last_local_veh
+        && last_ptr == veh_ptr
+        && now.saturating_duration_since(exited_at) < LOCAL_EXIT_SWEEP_GRACE
+    {
+        return false;
+    }
+    dist_sq_to_local <= 220.0 * 220.0
+}
 
 /// Validates that a world coordinate triplet is finite and within `±MAX_WORLD_COORD_ABS`.
 #[inline]
@@ -3142,6 +4265,14 @@ unsafe fn engine_gen_default_ped_variation(
     var12
 }
 
+unsafe fn engine_gen_random_ped_variation(base: usize, rva: usize, fw_model_id: u32) -> [u8; 12] {
+    type FnType = unsafe extern "C" fn(*mut u8, u32, *const u8);
+    let f: FnType = unsafe { std::mem::transmute(base + rva) };
+    let mut var12 = [0u8; 12];
+    unsafe { f(var12.as_mut_ptr(), fw_model_id, std::ptr::null()) };
+    var12
+}
+
 unsafe fn engine_ped_model_request_async(
     base: usize,
     ws: &ResolvedWorldSync,
@@ -3245,7 +4376,7 @@ unsafe fn engine_spawn_ped(
 
     params.write_u16(0x00, 1); // popType = POPTYPE_MISSION
     params.write_u32(0x04, 7); // ownedBy = script/mission
-    params.write_u8(0x08, 6);
+    params.write_u8(0x08, select_ped_create_kind(var12));
     params.write_u8(0x09, 0);
     params.write_bytes(0x54, var12);
     params.write_u8(0x60, 1);
@@ -4108,6 +5239,45 @@ pub unsafe fn engine_read_ped_dead_threshold(
     if v.is_finite() { v } else { 100.0 }
 }
 
+/// Applies a safe, `ProcessMemory`-guarded animation-graph locomotion speed fallback
+/// via AOB-resolved `ped_comp_motion_data` when task allocation fails or after a hard snap,
+/// preventing remote peds from T-posing or ice-skating.
+unsafe fn apply_anim_graph_locomotion_fallback(
+    base: usize,
+    ext: &ResolvedExtendedSync,
+    ped_handle: u32,
+    anim_state: &mut AnimGraphLocoState,
+    target_vel: [f32; 3],
+    dt_s: f32,
+) {
+    let speed_mps = target_vel[0].hypot(target_vel[1]);
+    let (smoothed_speed, _loco_state) = anim_state.step(speed_mps, dt_s);
+    let (blend_ratio, _) = crate::locomotion::speed_to_move_blend_ratio(smoothed_speed);
+    let Some(motion_rva) = ext.ped_comp_motion_data else {
+        return;
+    };
+    if !is_plausible_user_ptr(base) || !is_valid_ped_handle(ped_handle) {
+        return;
+    }
+    type GetMotionDataFn = unsafe extern "C" fn(u32) -> usize;
+    let get_motion: GetMotionDataFn = unsafe { std::mem::transmute(base + motion_rva) };
+    let motion_ptr = untag_ptr(unsafe { get_motion(ped_handle) } as u64);
+    if !is_plausible_user_ptr(motion_ptr) {
+        return;
+    }
+    // Verify `motion_ptr` is readable through `SelfProcessMemory` and writable before
+    // updating the desired move-blend ratio (`+0x18` in `CPedMotionData`).
+    use crate::process_mem::ProcessMemory as _;
+    let mem = crate::process_mem::SelfProcessMemory::new();
+    let desired_blend_addr = motion_ptr.wrapping_add(0x18);
+    if mem.read_f32(desired_blend_addr).is_some()
+        && crate::discovery::is_writable_range(desired_blend_addr, 4)
+    {
+        // SAFETY: verified readable via `ReadProcessMemory` and writable via `VirtualQuery`.
+        unsafe { (desired_blend_addr as *mut f32).write_unaligned(blend_ratio.clamp(0.0, 3.0)) };
+    }
+}
+
 /// Returns `true` when AOB-resolved `entity_is_dead_or_fatal` reports `ped` as dead/fatal.
 ///
 /// # Safety
@@ -4126,6 +5296,27 @@ pub unsafe fn engine_is_ped_dead_or_fatal(
     type IsDeadFn = unsafe extern "C" fn(*const u8) -> u8;
     let f: IsDeadFn = unsafe { std::mem::transmute(base + rva) };
     unsafe { f(ped as *const u8) != 0 }
+}
+
+/// Enhanced death check combining read-only ECS Component 51 (`0x33`, `+0xbf4`) detection
+/// with the AOB-resolved `entity_is_dead_or_fatal` fallback.
+///
+/// # Safety
+/// Must run on the main script tick thread with a valid `ped` pointer.
+pub unsafe fn engine_is_ped_dead_or_fatal_with_ecs(
+    base: usize,
+    ext: &ResolvedExtendedSync,
+    cv: &ResolvedCombatVehicleSync,
+    ped: usize,
+    ped_handle: Option<u32>,
+) -> bool {
+    if let Some(handle) = ped_handle
+        && read_ped_ecs_death_flag(&crate::process_mem::SelfProcessMemory::new(), base, ext, handle)
+            == Some(true)
+    {
+        return true;
+    }
+    unsafe { engine_is_ped_dead_or_fatal(base, cv, ped) }
 }
 
 /// Applies authoritative server health to `ped` via AOB-resolved `ped_set_health` using the
@@ -4284,25 +5475,38 @@ unsafe fn engine_apply_vehicle_visuals(
     if flags_diff != 0 {
         let lights_mask =
             vehicle_flags::HEADLIGHTS | vehicle_flags::HIGHBEAMS | vehicle_flags::BRAKE_LIGHTS;
-        if (flags_diff & lights_mask) != 0
-            && let Some(rva) = cv.veh_set_lights_state
-        {
-            type SetLightsFn = unsafe extern "C" fn(*mut u8, u16);
-            let f: SetLightsFn = unsafe { std::mem::transmute(base + rva) };
-            unsafe { f(rv.veh_ptr as *mut u8, st.flags & lights_mask) };
+        if (flags_diff & lights_mask) != 0 {
+            if let Some(rva) = cv.veh_set_lights_state {
+                type SetLightsFn = unsafe extern "C" fn(*mut u8, u16);
+                let f: SetLightsFn = unsafe { std::mem::transmute(base + rva) };
+                unsafe { f(rv.veh_ptr as *mut u8, st.flags & lights_mask) };
+            } else {
+                let _ = unsafe {
+                    apply_vehicle_lights_comp(base, cv, rv.veh_ptr, st.flags & lights_mask)
+                };
+            }
         }
         let siren_mask = vehicle_flags::SIREN_LIGHTS | vehicle_flags::SIREN_AUDIO;
-        if (flags_diff & siren_mask) != 0
-            && let Some(rva) = cv.veh_set_siren_state
-        {
-            type SetSirenFn = unsafe extern "C" fn(*mut u8, u8, u8);
-            let f: SetSirenFn = unsafe { std::mem::transmute(base + rva) };
-            unsafe {
-                f(
-                    rv.veh_ptr as *mut u8,
-                    u8::from((st.flags & vehicle_flags::SIREN_LIGHTS) != 0),
-                    u8::from((st.flags & vehicle_flags::SIREN_AUDIO) != 0),
-                );
+        if (flags_diff & siren_mask) != 0 {
+            if let Some(rva) = cv.veh_set_siren_state {
+                type SetSirenFn = unsafe extern "C" fn(*mut u8, u8, u8);
+                let f: SetSirenFn = unsafe { std::mem::transmute(base + rva) };
+                unsafe {
+                    f(
+                        rv.veh_ptr as *mut u8,
+                        u8::from((st.flags & vehicle_flags::SIREN_LIGHTS) != 0),
+                        u8::from((st.flags & vehicle_flags::SIREN_AUDIO) != 0),
+                    );
+                }
+            } else {
+                let _ = unsafe {
+                    apply_vehicle_siren_active(
+                        base,
+                        cv,
+                        rv.veh_ptr,
+                        (st.flags & vehicle_flags::SIREN_LIGHTS) != 0,
+                    )
+                };
             }
         }
         if (flags_diff & vehicle_flags::LOCKED) != 0
@@ -4440,6 +5644,611 @@ fn write_u32_safe(addr: usize, val: u32) -> bool {
     true
 }
 
+// ---- V3.2 Entity Attachment Graph & Vehicle Physics V2 Delta Tracker ----
+
+/// Maximum allowed attachment hierarchy depth (root -> level 1 -> level 2 -> level 3 -> level 4).
+pub const MAX_ATTACHMENT_DEPTH: usize = 4;
+
+/// World-space 3D rigid transform (`position` + unit `[x, y, z, w]` quaternion).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct EntityTransform {
+    pub pos: [f32; 3],
+    pub quat: [f32; 4],
+}
+
+impl Default for EntityTransform {
+    fn default() -> Self {
+        Self {
+            pos: [0.0; 3],
+            quat: [0.0, 0.0, 0.0, 1.0],
+        }
+    }
+}
+
+/// Hamilton quaternion multiplication `a * b` for `[x, y, z, w]` quaternions.
+#[inline]
+pub fn quat_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    let [ax, ay, az, aw] = a;
+    let [bx, by, bz, bw] = b;
+    quat_normalize([
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+        aw * bw - ax * bx - ay * by - az * bz,
+    ])
+}
+
+/// Rotates a 3D vector `v` by unit quaternion `q = [x, y, z, w]`.
+#[inline]
+pub fn quat_rotate_vec3(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
+    let [qx, qy, qz, qw] = quat_normalize(q);
+    let vx = sanitize_f32(v[0]);
+    let vy = sanitize_f32(v[1]);
+    let vz = sanitize_f32(v[2]);
+
+    // t = 2 * cross(q.xyz, v)
+    let tx = 2.0 * (qy * vz - qz * vy);
+    let ty = 2.0 * (qz * vx - qx * vz);
+    let tz = 2.0 * (qx * vy - qy * vx);
+
+    // v' = v + qw * t + cross(q.xyz, t)
+    [
+        vx + qw * tx + (qy * tz - qz * ty),
+        vy + qw * ty + (qz * tx - qx * tz),
+        vz + qw * tz + (qx * ty - qy * tx),
+    ]
+}
+
+/// Composes a parent world transform with a child's local offset and local rotation.
+#[inline]
+pub fn compose_transform(
+    parent: EntityTransform,
+    local_offset: [f32; 3],
+    local_quat: [f32; 4],
+) -> EntityTransform {
+    let p_quat = quat_normalize(parent.quat);
+    let rotated_offset = quat_rotate_vec3(p_quat, local_offset);
+    EntityTransform {
+        pos: [
+            sanitize_f32(parent.pos[0]) + rotated_offset[0],
+            sanitize_f32(parent.pos[1]) + rotated_offset[1],
+            sanitize_f32(parent.pos[2]) + rotated_offset[2],
+        ],
+        quat: quat_mul(p_quat, local_quat),
+    }
+}
+
+/// Errors returned by [`AttachmentGraph::attach`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum AttachmentError {
+    InvalidEntityId,
+    SelfAttachment,
+    CycleDetected,
+    MaxDepthExceeded,
+    InvalidEdge,
+}
+
+/// Client-side entity attachment hierarchy with strict cycle detection, max-depth cap
+/// (`MAX_ATTACHMENT_DEPTH = 4`), orphan pruning, and multi-level world transform resolution.
+#[derive(Clone, Debug, Default)]
+pub struct AttachmentGraph {
+    edges: HashMap<NetEntityId, EntityAttachmentEdge>,
+}
+
+impl AttachmentGraph {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.edges.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.edges.is_empty()
+    }
+
+    #[inline]
+    pub fn get(&self, child: NetEntityId) -> Option<&EntityAttachmentEdge> {
+        self.edges.get(&child)
+    }
+
+    /// Inserts or updates a child->parent attachment edge after validating bounds,
+    /// rejecting cycles (`A -> B -> A`), and enforcing [`MAX_ATTACHMENT_DEPTH`].
+    pub fn attach(&mut self, edge: EntityAttachmentEdge) -> Result<(), AttachmentError> {
+        if let Err(err) = edge.validate() {
+            return Err(match err {
+                ActionSyncError::InvalidEntityId { .. } => AttachmentError::InvalidEntityId,
+                ActionSyncError::SelfAttachment(_) => AttachmentError::SelfAttachment,
+                _ => AttachmentError::InvalidEdge,
+            });
+        }
+
+        // 1. Cycle check + ancestor depth of `edge.parent_net_id`.
+        let mut cursor = edge.parent_net_id;
+        let mut parent_depth: usize = 0;
+        let mut guard: usize = 0;
+        while let Some(parent_edge) = self.edges.get(&cursor) {
+            if parent_edge.parent_net_id == edge.child_net_id {
+                return Err(AttachmentError::CycleDetected);
+            }
+            parent_depth += 1;
+            guard += 1;
+            if guard > MAX_ATTACHMENT_DEPTH + 1 {
+                return Err(AttachmentError::CycleDetected);
+            }
+            cursor = parent_edge.parent_net_id;
+        }
+
+        // 2. Compute maximum descendant height rooted at `edge.child_net_id`.
+        let subtree_height = self.subtree_height(edge.child_net_id, 0);
+        if parent_depth + 1 + subtree_height > MAX_ATTACHMENT_DEPTH {
+            return Err(AttachmentError::MaxDepthExceeded);
+        }
+
+        self.edges.insert(edge.child_net_id, edge);
+        Ok(())
+    }
+
+    /// Detaches a single child entity from its parent.
+    pub fn detach(&mut self, child: NetEntityId) -> bool {
+        self.edges.remove(&child).is_some()
+    }
+
+    /// Removes `entity` and gracefully drops any orphaned descendants whose ancestor chain
+    /// depended on `entity`. Returns the number of removed edges.
+    pub fn remove_entity(&mut self, entity: NetEntityId) -> usize {
+        let mut to_remove = HashSet::new();
+        if self.edges.contains_key(&entity) {
+            to_remove.insert(entity);
+        }
+        for &child in self.edges.keys() {
+            let mut cur = child;
+            for _ in 0..=MAX_ATTACHMENT_DEPTH {
+                let Some(e) = self.edges.get(&cur) else {
+                    break;
+                };
+                if e.parent_net_id == entity {
+                    to_remove.insert(child);
+                    break;
+                }
+                cur = e.parent_net_id;
+            }
+        }
+        let count = to_remove.len();
+        for id in to_remove {
+            self.edges.remove(&id);
+        }
+        count
+    }
+
+    /// Drops any edge whose child or any ancestor is absent from `live_entities`.
+    /// Returns the number of pruned edges.
+    pub fn prune_orphans(&mut self, live_entities: &HashSet<NetEntityId>) -> usize {
+        let mut orphans = Vec::new();
+        for &child in self.edges.keys() {
+            if !live_entities.contains(&child) {
+                orphans.push(child);
+                continue;
+            }
+            let mut cur = child;
+            let mut steps = 0usize;
+            while let Some(edge) = self.edges.get(&cur) {
+                steps += 1;
+                if steps > MAX_ATTACHMENT_DEPTH || !live_entities.contains(&edge.parent_net_id) {
+                    orphans.push(child);
+                    break;
+                }
+                cur = edge.parent_net_id;
+            }
+        }
+        let count = orphans.len();
+        for id in orphans {
+            self.edges.remove(&id);
+        }
+        count
+    }
+
+    /// Resolves the world-space [`EntityTransform`] of `entity` by composing parent transforms
+    /// from the unattached root down to `entity`. Returns `None` if the root is missing
+    /// (orphaned) or if a cycle/depth violation is encountered.
+    pub fn resolve_world_transform(
+        &self,
+        entity: NetEntityId,
+        base_transforms: &HashMap<NetEntityId, EntityTransform>,
+    ) -> Option<EntityTransform> {
+        if !self.edges.contains_key(&entity) {
+            return base_transforms.get(&entity).copied();
+        }
+
+        // Collect chain from `entity` up to root (at most `MAX_ATTACHMENT_DEPTH` edges).
+        let mut chain = Vec::with_capacity(MAX_ATTACHMENT_DEPTH);
+        let mut visited = [NetEntityId::NONE; MAX_ATTACHMENT_DEPTH + 1];
+        let mut visited_len = 0usize;
+        let mut cur = entity;
+
+        while let Some(edge) = self.edges.get(&cur) {
+            if chain.len() >= MAX_ATTACHMENT_DEPTH
+                || visited[..visited_len].contains(&cur)
+            {
+                return None;
+            }
+            visited[visited_len] = cur;
+            visited_len += 1;
+            chain.push(*edge);
+            cur = edge.parent_net_id;
+        }
+
+        let mut world = *base_transforms.get(&cur)?;
+        for edge in chain.iter().rev() {
+            world = compose_transform(world, edge.local_offset, edge.local_quat());
+        }
+        Some(world)
+    }
+
+    fn subtree_height(&self, root: NetEntityId, depth: usize) -> usize {
+        if depth >= MAX_ATTACHMENT_DEPTH {
+            return 0;
+        }
+        let mut max_h = 0usize;
+        for edge in self.edges.values() {
+            if edge.parent_net_id == root {
+                let h = 1 + self.subtree_height(edge.child_net_id, depth + 1);
+                if h > max_h {
+                    max_h = h;
+                }
+            }
+        }
+        max_h
+    }
+}
+
+/// Diff emitted by [`VehicleStateV2Tracker::update`] so native vehicle mutations fire
+/// only when a physical/visual property genuinely changes.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct VehiclePhysicsV2Delta {
+    pub is_initial: bool,
+    pub newly_burst_tires: u8,
+    pub repaired_tires: u8,
+    pub newly_broken_windows: u8,
+    pub newly_opened_doors: u8,
+    pub newly_closed_doors: u8,
+    pub newly_detached_doors: u8,
+    pub light_flags_changed: u8,
+    pub siren_stage_changed: Option<u8>,
+    pub roof_state_changed: Option<u8>,
+    pub landing_gear_changed: Option<u8>,
+    pub paint_changed: bool,
+    pub dirt_changed: bool,
+    pub engine_health_changed: bool,
+    pub body_health_changed: bool,
+    pub fuel_changed: bool,
+    pub rotor_rpm_changed: bool,
+}
+
+impl VehiclePhysicsV2Delta {
+    /// Returns `true` if any tracked field changed (or if this is the initial observation).
+    #[inline]
+    pub const fn has_any_change(&self) -> bool {
+        self.is_initial
+            || self.newly_burst_tires != 0
+            || self.repaired_tires != 0
+            || self.newly_broken_windows != 0
+            || self.newly_opened_doors != 0
+            || self.newly_closed_doors != 0
+            || self.newly_detached_doors != 0
+            || self.light_flags_changed != 0
+            || self.siren_stage_changed.is_some()
+            || self.roof_state_changed.is_some()
+            || self.landing_gear_changed.is_some()
+            || self.paint_changed
+            || self.dirt_changed
+            || self.engine_health_changed
+            || self.body_health_changed
+            || self.fuel_changed
+            || self.rotor_rpm_changed
+    }
+}
+
+/// Per-vehicle [`VehiclePhysicsStateV2`] delta tracker suppressing redundant native updates.
+#[derive(Clone, Debug, Default)]
+pub struct VehicleStateV2Tracker {
+    states: HashMap<NetEntityId, VehiclePhysicsStateV2>,
+}
+
+impl VehicleStateV2Tracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.states.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.states.is_empty()
+    }
+
+    #[inline]
+    pub fn get(&self, net_id: NetEntityId) -> Option<&VehiclePhysicsStateV2> {
+        self.states.get(&net_id)
+    }
+
+    pub fn remove(&mut self, net_id: NetEntityId) -> bool {
+        self.states.remove(&net_id).is_some()
+    }
+
+    pub fn clear(&mut self) {
+        self.states.clear();
+    }
+
+    /// Updates tracked state for `net_id` and returns the exact [`VehiclePhysicsV2Delta`].
+    pub fn update(
+        &mut self,
+        net_id: NetEntityId,
+        next: VehiclePhysicsStateV2,
+    ) -> VehiclePhysicsV2Delta {
+        let Some(prev) = self.states.insert(net_id, next) else {
+            return VehiclePhysicsV2Delta {
+                is_initial: true,
+                newly_burst_tires: next.tire_burst_mask,
+                repaired_tires: 0,
+                newly_broken_windows: next.broken_window_mask,
+                newly_opened_doors: next.door_open_mask,
+                newly_closed_doors: 0,
+                newly_detached_doors: next.door_detached_mask,
+                light_flags_changed: next.light_flags,
+                siren_stage_changed: (next.siren_stage != 0).then_some(next.siren_stage),
+                roof_state_changed: (next.roof_state != 0).then_some(next.roof_state),
+                landing_gear_changed: (next.landing_gear_state != 0)
+                    .then_some(next.landing_gear_state),
+                paint_changed: next.paint_primary != 0
+                    || next.paint_secondary != 0
+                    || next.paint_pearlescent != 0,
+                dirt_changed: next.dirt_level != 0,
+                engine_health_changed: true,
+                body_health_changed: true,
+                fuel_changed: true,
+                rotor_rpm_changed: next.rotor_rpm_q8 != 0,
+            };
+        };
+
+        VehiclePhysicsV2Delta {
+            is_initial: false,
+            newly_burst_tires: next.tire_burst_mask & !prev.tire_burst_mask,
+            repaired_tires: prev.tire_burst_mask & !next.tire_burst_mask,
+            newly_broken_windows: next.broken_window_mask & !prev.broken_window_mask,
+            newly_opened_doors: next.door_open_mask & !prev.door_open_mask,
+            newly_closed_doors: prev.door_open_mask & !next.door_open_mask,
+            newly_detached_doors: next.door_detached_mask & !prev.door_detached_mask,
+            light_flags_changed: prev.light_flags ^ next.light_flags,
+            siren_stage_changed: (next.siren_stage != prev.siren_stage)
+                .then_some(next.siren_stage),
+            roof_state_changed: (next.roof_state != prev.roof_state).then_some(next.roof_state),
+            landing_gear_changed: (next.landing_gear_state != prev.landing_gear_state)
+                .then_some(next.landing_gear_state),
+            paint_changed: next.paint_primary != prev.paint_primary
+                || next.paint_secondary != prev.paint_secondary
+                || next.paint_pearlescent != prev.paint_pearlescent,
+            dirt_changed: next.dirt_level != prev.dirt_level,
+            engine_health_changed: next.engine_health_q8 != prev.engine_health_q8,
+            body_health_changed: next.body_health_q8 != prev.body_health_q8,
+            fuel_changed: next.fuel_q8 != prev.fuel_q8,
+            rotor_rpm_changed: next.rotor_rpm_q8 != prev.rotor_rpm_q8,
+        }
+    }
+}
+
+/// Offset of `u32` ECS entity ID inside `CEntity` / `CVehicle` (`[rcx + 0x9C]`).
+const VEH_ECS_ENTITY_ID_OFF: usize = 0x9c;
+/// Offset of atomic light-state bitmask inside `CVehicleLightsComponent` (`veh_comp` slot `0x06`).
+const VEH_LIGHTS_FLAGS_OFF: usize = 0x10;
+
+/// Applies replicated vehicle headlights/highbeams/brake lights directly to RAGE9's
+/// `CVehicleLightsComponent` (`veh_comp_lights_get` -> atomic bitflags `0x100`/`0x800`/`0x1000`
+/// at `[comp + 0x10]`), with full pointer/readable/writable safety guards and graceful fallback.
+///
+/// # Safety
+/// Must run on the main script tick thread with a valid live `veh_ptr`.
+pub unsafe fn apply_vehicle_lights_comp(
+    base: usize,
+    cv: &ResolvedCombatVehicleSync,
+    veh_ptr: usize,
+    light_flags: u16,
+) -> bool {
+    let Some(rva) = cv.veh_comp_lights_get else {
+        return false;
+    };
+    if !is_plausible_user_ptr(base)
+        || !is_plausible_user_ptr(veh_ptr)
+        || (veh_ptr & 0x07) != 0
+        || !crate::discovery::is_readable_range(veh_ptr + VEH_ECS_ENTITY_ID_OFF, 4)
+    {
+        return false;
+    }
+    let entity_id = unsafe { ((veh_ptr + VEH_ECS_ENTITY_ID_OFF) as *const u32).read_unaligned() };
+    if entity_id == 0 {
+        return false;
+    }
+    type GetLightsCompFn = unsafe extern "C" fn(u32) -> *mut u8;
+    let get_comp: GetLightsCompFn = unsafe { std::mem::transmute(base + rva) };
+    let comp_ptr = untag_ptr(unsafe { get_comp(entity_id) } as u64);
+    if !is_plausible_user_ptr(comp_ptr)
+        || !crate::discovery::is_writable_range(comp_ptr + VEH_LIGHTS_FLAGS_OFF, 4)
+    {
+        return false;
+    }
+    let flags_ptr = (comp_ptr + VEH_LIGHTS_FLAGS_OFF) as *const std::sync::atomic::AtomicU32;
+    let flags = unsafe { &*flags_ptr };
+    if (light_flags & vehicle_flags::HEADLIGHTS) != 0 {
+        flags.fetch_or(0x100, std::sync::atomic::Ordering::AcqRel);
+    } else {
+        flags.fetch_and(!0x100, std::sync::atomic::Ordering::AcqRel);
+    }
+    if (light_flags & vehicle_flags::HIGHBEAMS) != 0 {
+        flags.fetch_or(0x800, std::sync::atomic::Ordering::AcqRel);
+    } else {
+        flags.fetch_and(!0x800, std::sync::atomic::Ordering::AcqRel);
+    }
+    if (light_flags & vehicle_flags::BRAKE_LIGHTS) != 0 {
+        flags.fetch_or(0x1000, std::sync::atomic::Ordering::AcqRel);
+    } else {
+        flags.fetch_and(!0x1000, std::sync::atomic::Ordering::AcqRel);
+    }
+    true
+}
+
+/// Applies replicated vehicle emergency siren state via PE-verified `veh_set_siren_active`
+/// (`fn(u32 entity_id, u8 active)`), with full null/bounds/alignment guards and graceful fallback.
+///
+/// # Safety
+/// Must run on the main script tick thread with a valid live `veh_ptr`.
+pub unsafe fn apply_vehicle_siren_active(
+    base: usize,
+    cv: &ResolvedCombatVehicleSync,
+    veh_ptr: usize,
+    active: bool,
+) -> bool {
+    let Some(rva) = cv.veh_set_siren_active else {
+        return false;
+    };
+    if !is_plausible_user_ptr(base)
+        || !is_plausible_user_ptr(veh_ptr)
+        || (veh_ptr & 0x07) != 0
+        || !crate::discovery::is_readable_range(veh_ptr + VEH_ECS_ENTITY_ID_OFF, 4)
+    {
+        return false;
+    }
+    let entity_id = unsafe { ((veh_ptr + VEH_ECS_ENTITY_ID_OFF) as *const u32).read_unaligned() };
+    if entity_id == 0 {
+        return false;
+    }
+    type SetSirenActiveFn = unsafe extern "C" fn(u32, u8);
+    let f: SetSirenActiveFn = unsafe { std::mem::transmute(base + rva) };
+    unsafe { f(entity_id, u8::from(active)) };
+    true
+}
+
+/// Opens or shuts a vehicle door (`door_id` in `0..=7`) via PE-verified `veh_set_door_open` /
+/// `veh_set_door_shut` with full pointer/bounds/alignment guards and graceful fallback.
+///
+/// # Safety
+/// Must run on the main script tick thread with a valid live `veh_ptr`.
+pub unsafe fn apply_vehicle_door_state(
+    base: usize,
+    cv: &ResolvedCombatVehicleSync,
+    veh_ptr: usize,
+    door_id: u8,
+    open: bool,
+    instant: bool,
+) -> bool {
+    if door_id > 7
+        || !is_plausible_user_ptr(base)
+        || !is_plausible_user_ptr(veh_ptr)
+        || (veh_ptr & 0x07) != 0
+        || !crate::discovery::is_readable_range(veh_ptr + VEH_ECS_ENTITY_ID_OFF, 4)
+    {
+        return false;
+    }
+    if open {
+        let Some(rva) = cv.veh_set_door_open else {
+            return false;
+        };
+        type SetDoorOpenFn = unsafe extern "C" fn(*mut u8, i32, u8, u8);
+        let f: SetDoorOpenFn = unsafe { std::mem::transmute(base + rva) };
+        unsafe { f(veh_ptr as *mut u8, i32::from(door_id), 0, u8::from(instant)) };
+        true
+    } else {
+        let Some(rva) = cv.veh_set_door_shut else {
+            return false;
+        };
+        type SetDoorShutFn = unsafe extern "C" fn(*mut u8, i32, u8);
+        let f: SetDoorShutFn = unsafe { std::mem::transmute(base + rva) };
+        unsafe { f(veh_ptr as *mut u8, i32::from(door_id), u8::from(instant)) };
+        true
+    }
+}
+
+/// Bursts a vehicle tire (`wheel_id` in `0..=7`) via PE-verified `veh_set_tyre_burst` with full
+/// pointer/bounds/alignment guards and graceful fallback when absent.
+///
+/// # Safety
+/// Must run on the main script tick thread with a valid live `veh_ptr`.
+pub unsafe fn apply_vehicle_tyre_burst(
+    base: usize,
+    cv: &ResolvedCombatVehicleSync,
+    veh_ptr: usize,
+    wheel_id: u8,
+    on_rim: bool,
+    burst: bool,
+) -> bool {
+    let Some(rva) = cv.veh_set_tyre_burst else {
+        return false;
+    };
+    if wheel_id > 7
+        || !is_plausible_user_ptr(base)
+        || !is_plausible_user_ptr(veh_ptr)
+        || (veh_ptr & 0x07) != 0
+        || !crate::discovery::is_readable_range(veh_ptr + VEH_ECS_ENTITY_ID_OFF, 4)
+    {
+        return false;
+    }
+    type SetTyreBurstFn = unsafe extern "C" fn(*mut u8, i32, u8, u8, u32, u32);
+    let f: SetTyreBurstFn = unsafe { std::mem::transmute(base + rva) };
+    unsafe {
+        f(
+            veh_ptr as *mut u8,
+            i32::from(wheel_id),
+            u8::from(on_rim),
+            u8::from(burst),
+            0,
+            0,
+        );
+    }
+    true
+}
+
+/// Rolls a vehicle window up or down (`window_id` in `0..=7`) via PE-verified
+/// `veh_set_window_state` with full pointer/bounds/alignment guards and graceful fallback.
+///
+/// # Safety
+/// Must run on the main script tick thread with a valid live `veh_ptr`.
+pub unsafe fn apply_vehicle_window_state(
+    base: usize,
+    cv: &ResolvedCombatVehicleSync,
+    veh_ptr: usize,
+    window_id: u8,
+    roll_down: bool,
+    instant: bool,
+) -> bool {
+    let Some(rva) = cv.veh_set_window_state else {
+        return false;
+    };
+    if window_id > 7
+        || !is_plausible_user_ptr(base)
+        || !is_plausible_user_ptr(veh_ptr)
+        || (veh_ptr & 0x07) != 0
+        || !crate::discovery::is_readable_range(veh_ptr + VEH_ECS_ENTITY_ID_OFF, 4)
+    {
+        return false;
+    }
+    type SetWindowStateFn = unsafe extern "C" fn(*mut u8, u8, i32, u8);
+    let f: SetWindowStateFn = unsafe { std::mem::transmute(base + rva) };
+    unsafe {
+        f(
+            veh_ptr as *mut u8,
+            u8::from(roll_down),
+            i32::from(window_id),
+            u8::from(instant),
+        );
+    }
+    true
+}
+
 #[cfg(test)]
 mod layout_tests {
     use super::*;
@@ -4495,5 +6304,223 @@ mod layout_tests {
         assert_eq!(std::mem::align_of::<SectorMat34V>(), 16);
         assert_eq!(std::mem::size_of::<Vec4Aligned>(), 0x10);
         assert_eq!(std::mem::align_of::<Vec4Aligned>(), 16);
+    }
+
+    #[test]
+    fn v32_vehicle_helpers_resolve_and_guard_null_or_oob_gracefully() {
+        let mut map = HashMap::new();
+        map.insert("veh_set_door_shut".to_owned(), 0x04a9_da10);
+        map.insert("veh_set_tyre_burst".to_owned(), 0x04aa_1570);
+        map.insert("veh_set_window_state".to_owned(), 0x05aa_c780);
+        map.insert("veh_comp_lights_get".to_owned(), 0x04da_0df0);
+        map.insert("veh_comp_siren_get".to_owned(), 0x04ec_2d10);
+        map.insert("veh_set_light_flags_by_handle".to_owned(), 0x04aa_5710);
+        map.insert("veh_set_siren_active".to_owned(), 0x04aa_56d0);
+        let cv = ResolvedCombatVehicleSync::from_symbol_map(&map);
+        assert_eq!(cv.veh_set_door_shut, Some(0x04a9_da10));
+        assert_eq!(cv.veh_set_tyre_burst, Some(0x04aa_1570));
+        assert_eq!(cv.veh_set_window_state, Some(0x05aa_c780));
+        assert_eq!(cv.veh_comp_lights_get, Some(0x04da_0df0));
+        assert_eq!(cv.veh_comp_siren_get, Some(0x04ec_2d10));
+        assert_eq!(cv.veh_set_light_flags_by_handle, Some(0x04aa_5710));
+        assert_eq!(cv.veh_set_siren_active, Some(0x04aa_56d0));
+        assert_eq!(cv.resolved_count(), 7);
+
+        // Null base, null veh_ptr, unaligned ptr, and OOB door/wheel/window indices must all
+        // gracefully return `false` without dereferencing invalid memory.
+        let empty = ResolvedCombatVehicleSync::default();
+        unsafe {
+            assert!(!apply_vehicle_lights_comp(0, &cv, 0, vehicle_flags::HEADLIGHTS));
+            assert!(!apply_vehicle_lights_comp(0x1000_0000, &empty, 0x2000_0000, 0xFF));
+            assert!(!apply_vehicle_siren_active(0, &cv, 0, true));
+            assert!(!apply_vehicle_siren_active(0x1000_0000, &cv, 0x2000_0003, true));
+            assert!(!apply_vehicle_door_state(0x1000_0000, &cv, 0x2000_0000, 9, false, true));
+            assert!(!apply_vehicle_tyre_burst(0x1000_0000, &cv, 0x2000_0000, 9, true, true));
+            assert!(!apply_vehicle_window_state(0x1000_0000, &cv, 0x2000_0000, 9, true, true));
+        }
+    }
+
+    #[test]
+    fn v3_local_swap_preload_bypass_injects_var12_zeroes_req_and_skips_sync_flush() {
+        assert!(var12_needs_random_outfit(&[0u8; 12]));
+        assert!(!var12_needs_random_outfit(&[
+            0x78, 0x56, 0x34, 0x12, 0, 0, 0, 0, 0x14, 0, 1, 0xff
+        ]));
+
+        let expected_var12 = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x14, 0x00, 0x01, 0xff];
+        let mut out_req = PedModelRequestBuf([0xAAu8; 0x18]);
+        let mut target_var12 = [0xBBu8; 12];
+
+        // 1. Disarmed: callback must pass through without touching memory or skip_call.
+        let mut regs = americasm_hook::HookRegs {
+            rcx: (&mut out_req as *mut PedModelRequestBuf) as u64,
+            rdx: 0x0000_1234,
+            r8: target_var12.as_mut_ptr() as u64,
+            ..Default::default()
+        };
+        on_create_player_sync_req_before(&mut regs as *mut _, 0);
+        assert_eq!(regs.skip_call, 0);
+        assert_eq!(out_req.0, [0xAAu8; 0x18]);
+        assert_eq!(target_var12, [0xBBu8; 12]);
+
+        // 2. Armed with mismatched fw_model_id: must NOT bypass.
+        let guard = LocalSwapPreloadGuard::arm(0x0000_5678, expected_var12);
+        on_create_player_sync_req_before(&mut regs as *mut _, 0);
+        assert_eq!(regs.skip_call, 0);
+        assert!(!guard.was_bypassed());
+        drop(guard);
+
+        // 3. Armed with matching fw_model_id: zeroes out_req, copies var12, sets rax=rcx & skip_call=1.
+        let guard = LocalSwapPreloadGuard::arm(0x0000_1234, expected_var12);
+        on_create_player_sync_req_before(&mut regs as *mut _, 0);
+        assert_eq!(regs.skip_call, 1);
+        assert_eq!(regs.rax, regs.rcx);
+        assert_eq!(out_req.0, [0u8; 0x18]);
+        assert_eq!(target_var12, expected_var12);
+        assert!(guard.was_bypassed());
+        drop(guard);
+
+        // 4. Dropped RAII guard disarms cleanly.
+        assert!(!LOCAL_SWAP_PRELOAD_ARMED.load(Ordering::Acquire));
+        let mut regs2 = americasm_hook::HookRegs {
+            rcx: (&mut out_req as *mut PedModelRequestBuf) as u64,
+            rdx: 0x0000_1234,
+            r8: target_var12.as_mut_ptr() as u64,
+            ..Default::default()
+        };
+        on_create_player_sync_req_before(&mut regs2 as *mut _, 0);
+        assert_eq!(regs2.skip_call, 0);
+
+        // 5. Invalid low pointers must never dereference or bypass even when armed.
+        let guard = LocalSwapPreloadGuard::arm(0x0000_1234, expected_var12);
+        let mut bad_regs = americasm_hook::HookRegs {
+            rcx: 0x100,
+            rdx: 0x0000_1234,
+            r8: 0x200,
+            ..Default::default()
+        };
+        on_create_player_sync_req_before(&mut bad_regs as *mut _, 0);
+        assert_eq!(bad_regs.skip_call, 0);
+        assert!(!guard.was_bypassed());
+        drop(guard);
+
+        // 6. Both new signatures resolve via `ResolvedExtendedSync::from_symbol_map`.
+        let mut sym_map = HashMap::new();
+        sym_map.insert("world_create_player_sync_req_site".to_owned(), 0x0267_399c);
+        sym_map.insert("ped_gen_random_variation".to_owned(), 0x0075_f0e0);
+        let ext = ResolvedExtendedSync::from_symbol_map(&sym_map);
+        assert_eq!(ext.world_create_player_sync_req_site, Some(0x0267_399c));
+        assert_eq!(ext.ped_gen_random_variation, Some(0x0075_f0e0));
+    }
+
+    #[test]
+    fn audit_vehicle_interp_dead_reckoning_recovery_has_zero_backward_snap() {
+        let t0 = Instant::now();
+        let mut buf = VehicleInterpBuffer::new([0.0, 0.0, 0.0, 1.0]);
+        // Car driving at 30 m/s along +X.
+        buf.push(t0, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], [30.0, 0.0, 0.0], [0.0; 3], 0.0);
+        buf.push(
+            t0 + Duration::from_millis(40),
+            [1.2, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [30.0, 0.0, 0.0],
+            [0.0; 3],
+            0.0,
+        );
+
+        // Network stalls for 240 ms; sample enters bounded dead-reckoning past t0 + 40 ms.
+        let dr = buf
+            .sample(t0 + Duration::from_millis(280))
+            .expect("dead reckon sample");
+        assert!(dr.dead_reckoned);
+        assert!(dr.pos[0] > 4.0, "dr.pos={:?}", dr.pos);
+
+        // Next snapshot arrives showing the driver braked hard (only at x = 2.0 m).
+        buf.push(
+            t0 + Duration::from_millis(296),
+            [2.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [0.0, 0.0, 0.0],
+            [0.0; 3],
+            0.0,
+        );
+        let recovered = buf
+            .sample(t0 + Duration::from_millis(296))
+            .expect("post-stall sample");
+        assert!(!recovered.dead_reckoned);
+        // Smooth recovery: single 16 ms frame step must NOT snap backward > 0.6 m!
+        let step_back = (dr.pos[0] - recovered.pos[0]).abs();
+        assert!(
+            step_back < 0.6,
+            "backward snap after dead-reckoning must be smoothed (dr={}, rec={}, step={})",
+            dr.pos[0],
+            recovered.pos[0],
+            step_back
+        );
+    }
+
+    #[test]
+    fn audit_vehicle_interp_reset_to_prevents_driver_exit_snapback() {
+        let t0 = Instant::now();
+        let mut buf = VehicleInterpBuffer::new([0.0, 0.0, 0.0, 1.0]);
+        buf.push(t0, [10.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], [20.0, 0.0, 0.0], [0.0; 3], 0.0);
+        buf.push(
+            t0 + Duration::from_millis(50),
+            [11.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [20.0, 0.0, 0.0],
+            [0.0; 3],
+            0.0,
+        );
+
+        // Driver parks at x = 15.0 m and exits -> reset_to live engine pose.
+        let t_exit = t0 + Duration::from_millis(120);
+        buf.reset_to(
+            t_exit,
+            [15.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [0.0; 3],
+            [0.0; 3],
+            0.0,
+        );
+        let pose = buf.sample(t_exit).expect("sample after reset");
+        assert_eq!(pose.pos, [15.0, 0.0, 0.0]);
+        assert!(!pose.dead_reckoned);
+    }
+
+    #[test]
+    fn audit_ambient_sweep_protects_promoted_and_recently_exited_vehicles() {
+        let t0 = Instant::now();
+        let veh_ptr = 0x1000_0000usize;
+        // Recently promoted car must never be swept when pop_owner flips to false.
+        assert!(!should_sweep_ambient_vehicle(
+            veh_ptr,
+            None,
+            None,
+            false,
+            true,
+            100.0,
+            t0,
+        ));
+        // Recently exited local car must be protected for 5 seconds.
+        assert!(!should_sweep_ambient_vehicle(
+            veh_ptr,
+            None,
+            Some((veh_ptr, t0)),
+            false,
+            false,
+            100.0,
+            t0 + Duration::from_secs(3),
+        ));
+        // After 5 s grace expires, untracked local ambient car can be swept.
+        assert!(should_sweep_ambient_vehicle(
+            veh_ptr,
+            None,
+            Some((veh_ptr, t0)),
+            false,
+            false,
+            100.0,
+            t0 + Duration::from_secs(6),
+        ));
     }
 }

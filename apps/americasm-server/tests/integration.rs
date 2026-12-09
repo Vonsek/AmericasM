@@ -7474,6 +7474,208 @@ fn audit_spoofed_same_ip_flood_does_not_starve_authenticated_session() {
 }
 
 #[test]
+fn js_player_connecting_deferrals_and_server_info_and_orphan_mode() {
+    use americasm_server::EntityOrphanMode;
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "larp_js_deferrals_meta_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let res_dir = tmp_dir.join("resources");
+    let js_dir = res_dir.join("js_gate");
+    std::fs::create_dir_all(&js_dir).unwrap();
+    std::fs::write(
+        js_dir.join("resource.toml"),
+        "[resource]\nname = \"js_gate\"\nversion = \"1.0.0\"\nruntime = \"js\"\n[scripts]\nserver = [\"server.js\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        js_dir.join("server.js"),
+        r#"
+SetGameType("Roleplay");
+SetMapName("Vice City");
+
+let pendingVip = null;
+
+AddEventHandler("playerConnecting", (playerName, setKickReason, deferrals, ctaId) => {
+    if (playerName == "JsBlocked") {
+        deferrals.defer();
+        deferrals.done("js allowlist denied");
+        return;
+    }
+    if (playerName == "JsVip") {
+        deferrals.defer();
+        deferrals.update("Checking JS VIP queue...");
+        pendingVip = deferrals;
+        return;
+    }
+    if (playerName == "JsStalled") {
+        deferrals.defer();
+        deferrals.update("Stalled in JS queue...");
+        return;
+    }
+    // Backward-compatible handler: "JsDirect" does not call defer() -> immediate join!
+});
+
+RegisterNetEvent("js_gate:admitVip", () => {
+    if (pendingVip != null) {
+        pendingVip.done();
+        pendingVip = null;
+    }
+});
+
+RegisterNetEvent("js_gate:markOrphanKeep", (netId) => {
+    SetEntityOrphanMode(netId, 2);
+});
+"#,
+    )
+    .unwrap();
+
+    // Companion Lua resource to spawn an authoritative server vehicle for orphan-mode testing.
+    let lua_dir = res_dir.join("lua_veh");
+    std::fs::create_dir_all(&lua_dir).unwrap();
+    std::fs::write(
+        lua_dir.join("resource.toml"),
+        "[resource]\nname = \"lua_veh\"\nversion = \"1.0.0\"\n[scripts]\nserver = [\"server.lua\"]\n[capabilities]\nentity_spawn = true\n",
+    )
+    .unwrap();
+    std::fs::write(
+        lua_dir.join("server.lua"),
+        r#"
+local nid = SpawnServerVehicle(0xCAFE, 10.0, 20.0, 5.0, 0.0)
+SetStateBag("global", "test:veh_net_id", nid, true)
+"#,
+    )
+    .unwrap();
+
+    let mut cfg = ServerConfig {
+        bind: "127.0.0.1:0".to_owned(),
+        tick_rate_hz: 50,
+        connecting_timeout_ms: 800,
+        resources_dir: res_dir,
+        ensured_resources: vec!["js_gate".to_owned(), "lua_veh".to_owned()],
+        ..ServerConfig::default()
+    };
+    cfg.sanitize();
+    let mut server = Server::bind(cfg).unwrap();
+    let addr = server.local_addr().to_string();
+    server.step(Instant::now());
+
+    // 1. SetGameType / SetMapName reflected in ServerInfo ConVars & Masterlist heartbeats.
+    assert_eq!(server.gametype().as_deref(), Some("Roleplay"));
+    assert_eq!(server.mapname().as_deref(), Some("Vice City"));
+    let info_convars = server.server_info_convars();
+    assert!(info_convars.contains(&("gametype".to_owned(), "Roleplay".to_owned())));
+    assert!(info_convars.contains(&("mapname".to_owned(), "Vice City".to_owned())));
+    let hb1 = server.build_signed_heartbeat();
+    assert!(hb1.tags.contains(&"gametype:Roleplay".to_owned()));
+    assert!(hb1.tags.contains(&"mapname:Vice City".to_owned()));
+    let hb2 = server.build_signed_heartbeat_v2().unwrap();
+    assert!(hb2.payload.tags.contains(&"gametype:Roleplay".to_owned()));
+    assert!(hb2.payload.tags.contains(&"mapname:Vice City".to_owned()));
+
+    // 2. Backward-compatible immediate join ("JsDirect" never calls defer()).
+    let mut direct = ClientTransport::new();
+    direct.connect(&addr, "JsDirect", 0x10).unwrap();
+    let mut logs_direct = vec![Vec::new()];
+    assert!(pump_until(
+        &mut server,
+        &mut [&mut direct],
+        &mut logs_direct,
+        Duration::from_secs(2),
+        |_, cls, _| cls[0].status() == ConnectionStatus::Connected,
+    ));
+
+    // 3. JS deferred reject ("JsBlocked").
+    let mut blocked = ClientTransport::new();
+    blocked.connect(&addr, "JsBlocked", 0x11).unwrap();
+    let mut logs_blocked = vec![Vec::new()];
+    assert!(pump_until(
+        &mut server,
+        &mut [&mut blocked],
+        &mut logs_blocked,
+        Duration::from_secs(2),
+        |_, _, lg| lg[0].iter().any(|e| matches!(
+            e,
+            ClientEvent::Disconnected { reason } if reason.contains("js allowlist denied")
+        )),
+    ));
+
+    // 4. JS defer -> update -> async done() allow ("JsVip").
+    let mut vip = ClientTransport::new();
+    vip.connect(&addr, "JsVip", 0x12).unwrap();
+    let mut logs_vip = vec![Vec::new(), Vec::new()];
+    assert!(pump_until(
+        &mut server,
+        &mut [&mut direct, &mut vip],
+        &mut logs_vip,
+        Duration::from_secs(2),
+        |srv, _, _| srv.connecting_queue_len() == 1,
+    ));
+    direct
+        .send_net_event("js_gate:admitVip", &[])
+        .unwrap();
+    assert!(pump_until(
+        &mut server,
+        &mut [&mut direct, &mut vip],
+        &mut logs_vip,
+        Duration::from_secs(2),
+        |_, cls, _| cls[1].status() == ConnectionStatus::Connected,
+    ));
+    assert_eq!(server.connecting_queue_len(), 0);
+
+    // 5. JS stalled deferral times out cleanly (bounded timeout auto-release, never softlocks!).
+    let mut stalled = ClientTransport::new();
+    stalled.connect(&addr, "JsStalled", 0x13).unwrap();
+    let mut logs_stalled = vec![Vec::new()];
+    assert!(pump_until(
+        &mut server,
+        &mut [&mut stalled],
+        &mut logs_stalled,
+        Duration::from_secs(3),
+        |_, _, lg| lg[0].iter().any(|e| matches!(
+            e,
+            ClientEvent::Disconnected { reason } if reason.contains("timed out")
+        )),
+    ));
+    assert_eq!(server.connecting_queue_len(), 0);
+
+    // 6. JS SetEntityOrphanMode updates server EntityAuthority cleanly.
+    let veh_id = match direct
+        .state_bags()
+        .get(BagTarget::Global, "test:veh_net_id")
+    {
+        Some(BagValue::Int(n)) => americasm_proto::NetEntityId(*n as u32),
+        other => panic!("expected test:veh_net_id int bag, got {other:?}"),
+    };
+    assert_eq!(
+        server.entity_authority().orphan_mode_of(veh_id),
+        EntityOrphanMode::DeleteWhenNotRelevant
+    );
+    let payload = americasm_scripting::encode_script_args(&[
+        americasm_scripting::ScriptValue::Int(i64::from(veh_id.raw())),
+    ])
+    .unwrap();
+    direct
+        .send_net_event("js_gate:markOrphanKeep", &payload)
+        .unwrap();
+    let mut logs_orphan = vec![Vec::new()];
+    assert!(pump_until(
+        &mut server,
+        &mut [&mut direct],
+        &mut logs_orphan,
+        Duration::from_secs(2),
+        |srv, _, _| srv.entity_authority().orphan_mode_of(veh_id) == EntityOrphanMode::KeepEntity,
+    ));
+
+    direct.disconnect("done");
+    vip.disconnect("done");
+    server.shutdown();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
 fn db_namespace_collision_is_refused_even_when_owner_is_stopped() {
     use americasm_script_lua::sandbox::LuaSandboxConfig;
     use americasm_server::ResourceManager;
@@ -7568,4 +7770,68 @@ fn oversized_udp_datagrams_do_not_stall_receive_loop() {
         "datagrams behind oversized ones must be drained in the same step (got {drained})"
     );
     assert_eq!(server.client_count(), 0);
+}
+
+/// grace-01: a crash-grace reconnect is admitted when the server is full.
+#[test]
+fn audit_crash_grace_reconnect_admitted_when_server_full() {
+    let cfg = ServerConfig {
+        bind: "127.0.0.1:0".to_owned(),
+        max_players: 1,
+        tick_rate_hz: 50,
+        enable_anticheat: false,
+        ..ServerConfig::default()
+    };
+    let mut server = Server::bind(cfg).expect("bind server");
+    let addr = server.local_addr().to_string();
+    let alice_identity = PlayerIdentity::generate().unwrap();
+    let mut logs = vec![Vec::new(), Vec::new()];
+
+    let mut alice = ClientTransport::new();
+    alice.set_identity(alice_identity.clone());
+    alice.connect(&addr, "Alice", 0).unwrap();
+    assert!(pump_until(
+        &mut server,
+        &mut [&mut alice],
+        &mut logs[..1],
+        Duration::from_secs(3),
+        |_, cls, _| cls[0].status() == ConnectionStatus::Connected,
+    ));
+
+    // Non-kick disconnect records a crash-grace hold for Alice's identity.
+    alice.disconnect("game crashed");
+    for _ in 0..100 {
+        server.step(Instant::now());
+        if server.client_count() == 0 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(server.client_count(), 0);
+
+    let mut bob = ClientTransport::new();
+    bob.connect(&addr, "Bob", 0).unwrap();
+    assert!(pump_until(
+        &mut server,
+        &mut [&mut bob],
+        &mut logs[..1],
+        Duration::from_secs(3),
+        |_, cls, _| cls[0].status() == ConnectionStatus::Connected,
+    ));
+
+    let mut alice2 = ClientTransport::new();
+    alice2.set_identity(alice_identity);
+    alice2.connect(&addr, "Alice", 0).unwrap();
+    let admitted = pump_until(
+        &mut server,
+        &mut [&mut bob, &mut alice2],
+        &mut logs,
+        Duration::from_secs(3),
+        |_, cls, _| cls[1].status() == ConnectionStatus::Connected,
+    );
+    assert!(
+        admitted,
+        "crash-grace reconnect must be admitted at max_players (reason: {:?})",
+        alice2.last_disconnect_reason()
+    );
 }

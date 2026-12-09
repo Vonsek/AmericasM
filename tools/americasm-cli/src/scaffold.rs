@@ -1,4 +1,4 @@
-//! Resource scaffolding (`americasm-cli new <name> --template basic|nui|rp-job`).
+//! Resource scaffolding (`americasm-cli new <name> --template basic|nui|rp-job|ts`).
 //!
 //! Generates strict `api_version = 2` resources with Design #2 Flat Industrial strict-CSP NUI
 //! assets (zero gradients, zero neon glow, zero inline `<script>` / `on*=`) and a starter
@@ -18,6 +18,7 @@ pub enum TemplateKind {
     Basic,
     Nui,
     RpJob,
+    Ts,
 }
 
 impl TemplateKind {
@@ -26,6 +27,7 @@ impl TemplateKind {
             Self::Basic => "basic",
             Self::Nui => "nui",
             Self::RpJob => "rp-job",
+            Self::Ts => "ts",
         }
     }
 }
@@ -82,6 +84,18 @@ pub fn scaffold_resource(
             files.push(("ui/style.css", flat_industrial_css()));
             files.push(("ui/app.js", flat_industrial_js(name)));
             files.push(("tests/smoke.test.lua", rp_job_test(name)));
+        }
+        TemplateKind::Ts => {
+            files.push(("resource.toml", ts_manifest(name)));
+            files.push(("tsconfig.json", ts_config_json()));
+            files.push(("package.json", ts_package_json(name)));
+            files.push(("src/shared/config.ts", ts_shared_config(name)));
+            files.push(("src/server/main.ts", ts_server_main(name)));
+            files.push(("src/client/main.ts", ts_client_main(name)));
+            files.push(("shared/config.lua", basic_config(name)));
+            files.push(("server/main.lua", basic_server(name)));
+            files.push(("client/main.lua", basic_client(name)));
+            files.push(("tests/smoke.test.lua", basic_test(name)));
         }
     }
 
@@ -620,6 +634,128 @@ fn flat_industrial_js(name: &str) -> String {
     }}
   }});
 }})();
+"#
+    )
+}
+
+fn ts_manifest(name: &str) -> String {
+    format!(
+        r#"[resource]
+api_version = 2
+name = "{name}"
+version = "0.1.0"
+author = "AmericasM Developer"
+description = "V3 TypeScript resource scaffolded by americasm-cli"
+dependencies = ["americasm-lib >=2.0.0"]
+
+[capabilities]
+db = false
+http = false
+nui = false
+stream = false
+entity_spawn = false
+routing_buckets = false
+ace_mutate = false
+
+[imports]
+shared = ["@americasm-lib/init.lua"]
+
+[scripts]
+shared = ["shared/config.lua"]
+server = ["server/main.lua"]
+client = ["client/main.lua"]
+
+[exports]
+server = [
+  {{ name = "ping", params = ["value: string"], returns = "string", description = "Echoes a greeting from this TypeScript resource." }}
+]
+"#
+    )
+}
+
+fn ts_config_json() -> String {
+    r#"{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "rootDir": "src",
+    "outDir": ".",
+    "types": []
+  },
+  "include": [
+    "src/**/*.ts",
+    "../../sdk/americasm.d.ts"
+  ]
+}
+"#
+    .to_owned()
+}
+
+fn ts_package_json(name: &str) -> String {
+    format!(
+        r#"{{
+  "name": "{name}",
+  "version": "0.1.0",
+  "private": true,
+  "description": "AmericasM V3 TypeScript resource",
+  "scripts": {{
+    "typecheck": "tsc --noEmit",
+    "build": "tstl -p tsconfig.json"
+  }}
+}}
+"#
+    )
+}
+
+fn ts_shared_config(name: &str) -> String {
+    format!(
+        r#"/// <reference path="../../../sdk/americasm.d.ts" />
+
+const Config = {{
+  resourceName: "{name}",
+  greeting: "ready",
+}};
+"#
+    )
+}
+
+fn ts_server_main(name: &str) -> String {
+    format!(
+        r#"/// <reference path="../../../sdk/americasm.d.ts" />
+
+lib.callback.register("{name}:ping", (src: number, payload?: string) => {{
+  return {{
+    ok: true,
+    resource: GetCurrentResourceName(),
+    player: src,
+    echo: payload ?? "ready",
+  }};
+}});
+
+exports("ping", (value?: string): string => {{
+  return String(value ?? "ready");
+}});
+"#
+    )
+}
+
+fn ts_client_main(name: &str) -> String {
+    format!(
+        r#"/// <reference path="../../../sdk/americasm.d.ts" />
+
+let lastEcho: string | null = null;
+
+RegisterNetEvent("{name}:sync", (msg: string) => {{
+  lastEcho = msg;
+}});
+
+exports("getLastEcho", (): string | null => {{
+  return lastEcho;
+}});
 "#
     )
 }

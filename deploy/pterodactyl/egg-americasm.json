@@ -1,0 +1,92 @@
+{
+    "_comment": "AmericasM V3 Dedicated Server Egg for Pterodactyl Panel (PTDL_v2)",
+    "meta": {
+        "version": "PTDL_v2",
+        "update_url": null
+    },
+    "exported_at": "2026-12-09T00:00:00+00:00",
+    "name": "AmericasM Dedicated Server (V3)",
+    "author": "ops@americasm.tech",
+    "description": "Dedicated N-player UDP multiplayer server for AmericasM with Lua 5.4 resource runtime, SQLite WAL persistence, BLAKE3 asset delivery, and built-in Web Admin Panel.",
+    "features": [],
+    "docker_images": {
+        "AmericasM V3 (Debian Bookworm)": "ghcr.io/americasm/server:v3"
+    },
+    "file_denylist": [],
+    "startup": "/usr/local/bin/americasm-server --config /home/container/server.toml --bind 0.0.0.0:{{SERVER_PORT}} --name \"{{SERVER_NAME}}\" --max-players {{MAX_PLAYERS}} --tick-rate {{TICK_RATE}} --asset-http-bind 0.0.0.0:{{ASSET_PORT}} --web-panel-bind {{WEBPANEL_BIND}}:{{WEBPANEL_PORT}} --resources-dir /home/container/resources --non-interactive",
+    "config": {
+        "files": "{\r\n    \"server.toml\": {\r\n        \"parser\": \"file\",\r\n        \"find\": {\r\n            \"name =\": \"name = \\\"{{server.build.env.SERVER_NAME}}\\\"\",\r\n            \"max_players =\": \"max_players = {{server.build.env.MAX_PLAYERS}}\",\r\n            \"tick_rate_hz =\": \"tick_rate_hz = {{server.build.env.TICK_RATE}}\"\r\n        }\r\n    }\r\n}",
+        "startup": "{\r\n    \"done\": \"listening\"\r\n}",
+        "logs": "{}",
+        "stop": "^C"
+    },
+    "scripts": {
+        "installation": {
+            "script": "#!/bin/bash\nset -euo pipefail\nmkdir -p /mnt/server/resources /mnt/server/data\nif [ -d /opt/americasm/resources ] && [ -z \"$(ls -A /mnt/server/resources)\" ]; then\n    cp -r /opt/americasm/resources/. /mnt/server/resources/\nfi\nif [ ! -f /mnt/server/server.toml ] && [ -f /opt/americasm/server.example.toml ]; then\n    cp /opt/americasm/server.example.toml /mnt/server/server.toml\nfi\necho \"AmericasM V3 server files initialized.\"\n",
+            "container": "ghcr.io/americasm/server:v3",
+            "entrypoint": "bash"
+        }
+    },
+    "variables": [
+        {
+            "name": "Server Name",
+            "description": "Display name advertised in the AmericasM server browser and welcome banner.",
+            "env_variable": "SERVER_NAME",
+            "default_value": "AmericasM Dedicated Server",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|max:80",
+            "field_type": "text"
+        },
+        {
+            "name": "Max Players",
+            "description": "Maximum concurrent players allowed on this server (1-1024).",
+            "env_variable": "MAX_PLAYERS",
+            "default_value": "64",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|integer|between:1,1024",
+            "field_type": "text"
+        },
+        {
+            "name": "Tick Rate (Hz)",
+            "description": "Authoritative snapshot simulation broadcast tick rate in Hz (5-120; 25-30 recommended).",
+            "env_variable": "TICK_RATE",
+            "default_value": "25",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|integer|between:5,120",
+            "field_type": "text"
+        },
+        {
+            "name": "Asset HTTP Port",
+            "description": "TCP port for BLAKE3 client Lua/NUI resource asset delivery.",
+            "env_variable": "ASSET_PORT",
+            "default_value": "30122",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|integer|between:1024,65535",
+            "field_type": "text"
+        },
+        {
+            "name": "Web Admin Panel Port",
+            "description": "TCP port for the built-in AmericasM Web Admin Panel and setup wizard.",
+            "env_variable": "WEBPANEL_PORT",
+            "default_value": "40120",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|integer|between:1024,65535",
+            "field_type": "text"
+        },
+        {
+            "name": "Web Admin Panel Bind Address",
+            "description": "Interface for the built-in Web Admin Panel. 127.0.0.1 keeps it off the network (default); 0.0.0.0 exposes it on the allocation.",
+            "env_variable": "WEBPANEL_BIND",
+            "default_value": "127.0.0.1",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|in:127.0.0.1,0.0.0.0",
+            "field_type": "text"
+        }
+    ]
+}

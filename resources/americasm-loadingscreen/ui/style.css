@@ -1,0 +1,213 @@
+/* AmericasM Customizable Loading Screen — Flat Industrial Design #2 (0 CSS gradients) */
+
+:root {
+  --ls-bg: #171A21;
+  --ls-surface: #1B222C;
+  --ls-inset: #232C39;
+  --ls-border: #2E394A;
+  --ls-accent: #5B8E1C;
+  --ls-blue: #4CA3E8;
+  --ls-text: #E6ECF5;
+  --ls-muted: #8B99AD;
+}
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html,
+body {
+  width: 100%;
+  height: 100%;
+  background-color: var(--ls-bg);
+  color: var(--ls-text);
+  font-family: "Outfit", "Segoe UI", system-ui, sans-serif;
+  font-size: 14px;
+  line-height: 1.45;
+  overflow: hidden;
+}
+
+.ls-root {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background-color: var(--ls-bg);
+}
+
+.ls-root.hidden {
+  display: none;
+}
+
+.ls-card {
+  width: 100%;
+  max-width: 780px;
+  background-color: var(--ls-surface);
+  border: 1px solid var(--ls-border);
+  border-radius: 4px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.ls-accent-bar {
+  width: 100%;
+  height: 4px;
+  background-color: var(--ls-accent);
+}
+
+.ls-head {
+  padding: 22px 24px 16px;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  border-bottom: 1px solid var(--ls-border);
+}
+
+.ls-eyebrow {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: var(--ls-muted);
+  margin-bottom: 4px;
+}
+
+.ls-title {
+  font-size: 24px;
+  font-weight: 700;
+  color: var(--ls-text);
+  letter-spacing: -0.01em;
+}
+
+.ls-subtitle {
+  margin-top: 4px;
+  font-size: 13px;
+  color: var(--ls-muted);
+}
+
+.ls-elapsed {
+  font-family: "Consolas", ui-monospace, monospace;
+  font-variant-numeric: tabular-nums;
+  font-size: 13px;
+  color: var(--ls-muted);
+  white-space: nowrap;
+}
+
+.ls-progress-block {
+  padding: 18px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ls-stage-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.ls-stage {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--ls-blue);
+}
+
+.ls-pct {
+  font-family: "Consolas", ui-monospace, monospace;
+  font-variant-numeric: tabular-nums;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--ls-text);
+}
+
+.ls-bar-track {
+  width: 100%;
+  height: 14px;
+  background-color: var(--ls-inset);
+  border: 1px solid var(--ls-border);
+  border-radius: 2px;
+  overflow: hidden;
+}
+
+.ls-bar-fill {
+  width: 18%;
+  height: 100%;
+  background-color: var(--ls-accent);
+  transition: width 160ms linear;
+}
+
+.ls-body-grid {
+  padding: 0 24px 18px;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 14px;
+}
+
+.ls-panel {
+  background-color: var(--ls-inset);
+  border: 1px solid var(--ls-border);
+  border-radius: 4px;
+  padding: 12px 14px;
+}
+
+.ls-panel-title {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: var(--ls-accent);
+  margin-bottom: 8px;
+}
+
+.ls-rules-list {
+  list-style-position: inside;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 13px;
+  color: var(--ls-text);
+}
+
+.ls-tip-text {
+  font-size: 13px;
+  color: var(--ls-text);
+}
+
+.ls-foot {
+  padding: 12px 24px;
+  border-top: 1px solid var(--ls-border);
+  background-color: #161C24;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.ls-links {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ls-badge {
+  font-family: "Consolas", ui-monospace, monospace;
+  font-size: 11px;
+  padding: 3px 8px;
+  background-color: #1C2B3F;
+  color: #9FC5E8;
+  border: 1px solid var(--ls-border);
+  border-radius: 3px;
+}
+
+.ls-proto-badge {
+  font-family: "Consolas", ui-monospace, monospace;
+  font-size: 11px;
+  color: var(--ls-muted);
+}

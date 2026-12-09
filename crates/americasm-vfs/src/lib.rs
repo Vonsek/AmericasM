@@ -10,12 +10,22 @@
 
 #![forbid(unsafe_code)]
 
+pub mod asset_validator;
 pub mod cache;
 pub mod mount;
 pub mod reader;
+pub mod stream_cache;
 
 use americasm_proto::ServerProfile;
 use thiserror::Error;
+
+pub use asset_validator::{
+    AssetBudgetConfig, AssetValidationError, AudioHeaderInfo, DEFAULT_MAX_STREAM_VRAM_MB,
+    DdsFormat, DdsHeaderInfo, FORBIDDEN_ASSET_EXTENSIONS, MAX_DIFFUSE_TEXTURE_DIM,
+    MAX_NORMAL_TEXTURE_DIM, ResourceVramBudgetTracker, TextureUsage, ValidatedAssetReport,
+    estimate_dds_vram_bytes, reject_forbidden_magic, validate_asset_path, validate_dds_header,
+    validate_ogg_header, validate_stream_asset, validate_wav_header,
+};
 
 pub use cache::{
     HIGH_VFS_BUDGET_BYTES, ResourceCacheStore, STANDARD_VFS_BUDGET_BYTES,
@@ -28,6 +38,10 @@ pub use mount::{
 pub use reader::{
     AsyncBulkQueue, BulkHandle, BulkReadToken, MAX_ASYNC_BULK_QUEUE_DEPTH, MAX_READ_BULK_BYTES,
     read_bulk,
+};
+pub use stream_cache::{
+    DEFAULT_STREAM_CACHE_MAX_BYTES, STREAM_CACHE_SUBDIR, StreamCacheStats, StreamLruCache,
+    default_stream_cache_dir,
 };
 
 /// Errors produced by VFS mounting, caching, asset classification, or bulk reads.

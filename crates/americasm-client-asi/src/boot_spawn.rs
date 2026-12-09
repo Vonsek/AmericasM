@@ -27,7 +27,7 @@
 //!
 //! Zero hardcoded RVAs: every symbol is AOB-resolved via [`ResolvedSaveFreeBoot`].
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use americasm_hook::{CallSiteHook, HookRegs, ffi_guard};
@@ -36,13 +36,14 @@ use crate::discovery::{
     DiscoveredTitle, ResolvedSaveFreeBoot, is_readable_range, is_writable_range,
 };
 use crate::overlay_ui::DEFAULT_RP_PED_MODEL;
+use crate::process_mem::{ProcessMemory, SelfProcessMemory};
 use crate::runtime::untag_ptr;
 
 const MIN_USER_ADDR: usize = 0x1_0000;
 const MAX_USER_ADDR: usize = 0x0000_7fff_ffff_ffff;
 
-/// Default Leonida freeroam spawn coordinates (matches `americasm-spawnmanager` Harbor Plaza).
-pub const DEFAULT_SAVEFREE_SPAWN_POS: [f32; 3] = [-5361.0, 3481.0, 66.8];
+/// Default Leonida freeroam spawn coordinates (open sunlit Starlet Motel parking lot center).
+pub const DEFAULT_SAVEFREE_SPAWN_POS: [f32; 3] = [-5351.0, 3492.5, 66.8];
 
 /// Maximum bounded time spent waiting for world collision streaming before proceeding.
 pub const STREAM_WORLD_TIMEOUT: Duration = Duration::from_secs(5);
@@ -125,6 +126,9 @@ static JUST_NO_SCRIPT_SUPPRESSED_COUNT: AtomicU64 = AtomicU64::new(0);
 static STARTUP_SCRIPT_SKIPPED_COUNT: AtomicU64 = AtomicU64::new(0);
 static BOOT_FASTSKIP_HITS: AtomicU64 = AtomicU64::new(0);
 static BOOT_LEGAL_SKIP_HITS: AtomicU64 = AtomicU64::new(0);
+static BOOT_PAIR_PAD_FN_ADDR: AtomicUsize = AtomicUsize::new(0);
+static BOOT_ACTIVE_PAD_IDX_ADDR: AtomicUsize = AtomicUsize::new(0);
+static BOOT_PAD_AUTOPAIR_HITS: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
 fn is_plausible_user_ptr(addr: usize) -> bool {
@@ -150,6 +154,27 @@ pub fn suppressed_script_count() -> u64 {
 /// Total `CTheScripts::StartStartupScript` calls skipped by `JustNoScript` in this session.
 pub fn skipped_startup_script_count() -> u64 {
     STARTUP_SCRIPT_SKIPPED_COUNT.load(Ordering::Relaxed)
+}
+
+/// Total times slot-0 boot pad auto-pairing fired in this session.
+pub fn boot_pad_autopair_count() -> u64 {
+    BOOT_PAD_AUTOPAIR_HITS.load(Ordering::Relaxed)
+}
+
+/// Pure, [`ProcessMemory`]-guarded decision helper for save-free MP boot pad auto-pairing.
+///
+/// Returns `true` ONLY when `mp_enabled == true` and the engine's `g_active_pad_index`
+/// (`i32`) is readable and currently negative (`< 0`, i.e., unpaired `-1`).
+/// Returns `false` in Singleplayer, when already paired (`>= 0`), or when unreadable.
+pub fn should_auto_pair_pad_slot0<M: ProcessMemory>(
+    mem: &M,
+    active_pad_idx_addr: usize,
+    mp_enabled: bool,
+) -> bool {
+    if !mp_enabled || !is_plausible_user_ptr(active_pad_idx_addr) {
+        return false;
+    }
+    mem.read_i32(active_pad_idx_addr).is_some_and(|idx| idx < 0)
 }
 
 /// Pure, memory-guarded core of the `scr_thread_run_call_site` `JustNoScript` handler.
@@ -208,6 +233,7 @@ pub struct JustNoScriptHooks {
     _boot_profile_fastskip_hook: Option<CallSiteHook>,
     _boot_legal_check_a_hook: Option<CallSiteHook>,
     _boot_legal_check_b_hook: Option<CallSiteHook>,
+    _boot_pair_pads_hook: Option<CallSiteHook>,
     installed_count: usize,
 }
 
@@ -226,12 +252,15 @@ impl JustNoScriptHooks {
             JUST_NO_SCRIPT_ACTIVE.store(false, Ordering::Release);
             JUST_NO_SCRIPT_OBSERVE_ONLY.store(false, Ordering::Release);
             EMPTY_BOOT_BYPASS_ACTIVE.store(false, Ordering::Release);
+            BOOT_PAIR_PAD_FN_ADDR.store(0, Ordering::Release);
+            BOOT_ACTIVE_PAD_IDX_ADDR.store(0, Ordering::Release);
             return Self {
                 _scr_thread_run_hook: None,
                 _start_startup_script_hook: None,
                 _boot_profile_fastskip_hook: None,
                 _boot_legal_check_a_hook: None,
                 _boot_legal_check_b_hook: None,
+                _boot_pair_pads_hook: None,
                 installed_count: 0,
             };
         }
@@ -271,13 +300,38 @@ impl JustNoScriptHooks {
                 .ok()
                 .inspect(|_| installed += 1)
         });
+        // Boot pad auto-pairing (slot 0): hooks the per-frame `pair_pads` call site so save-free
+        // MP boot pairs pad slot 0 immediately without waiting for a gamepad button press.
+        BOOT_PAD_AUTOPAIR_HITS.store(0, Ordering::Relaxed);
+        let boot_pair_pads_hook = match (
+            sfb.boot_pair_pads_site,
+            sfb.fn_pair_pad_slot,
+            sfb.g_active_pad_index,
+        ) {
+            (Some(site_rva), Some(pair_fn_rva), Some(idx_rva)) => {
+                let site = title_base.wrapping_add(site_rva);
+                let pair_fn = title_base.wrapping_add(pair_fn_rva);
+                let idx_addr = title_base.wrapping_add(idx_rva);
+                BOOT_PAIR_PAD_FN_ADDR.store(pair_fn, Ordering::Release);
+                BOOT_ACTIVE_PAD_IDX_ADDR.store(idx_addr, Ordering::Release);
+                unsafe { CallSiteHook::install_before(site, on_boot_pair_pads_before, 0) }
+                    .ok()
+                    .inspect(|_| installed += 1)
+            }
+            _ => {
+                BOOT_PAIR_PAD_FN_ADDR.store(0, Ordering::Release);
+                BOOT_ACTIVE_PAD_IDX_ADDR.store(0, Ordering::Release);
+                None
+            }
+        };
         crate::diag_log::log(
             "empty_boot_bypass",
             &format!(
-                "profile_fastskip={} legal_a={} legal_b={} storage_alert={}",
+                "profile_fastskip={} legal_a={} legal_b={} pair_pads={} storage_alert={}",
                 boot_profile_fastskip_hook.is_some(),
                 boot_legal_check_a_hook.is_some(),
                 boot_legal_check_b_hook.is_some(),
+                boot_pair_pads_hook.is_some(),
                 storage_alert_ok
             ),
         );
@@ -292,6 +346,7 @@ impl JustNoScriptHooks {
                 _boot_profile_fastskip_hook: boot_profile_fastskip_hook,
                 _boot_legal_check_a_hook: boot_legal_check_a_hook,
                 _boot_legal_check_b_hook: boot_legal_check_b_hook,
+                _boot_pair_pads_hook: boot_pair_pads_hook,
                 installed_count: installed,
             };
         }
@@ -343,6 +398,7 @@ impl JustNoScriptHooks {
             _boot_profile_fastskip_hook: boot_profile_fastskip_hook,
             _boot_legal_check_a_hook: boot_legal_check_a_hook,
             _boot_legal_check_b_hook: boot_legal_check_b_hook,
+            _boot_pair_pads_hook: boot_pair_pads_hook,
             installed_count: installed,
         }
     }
@@ -362,6 +418,37 @@ impl Drop for JustNoScriptHooks {
 pub fn deactivate_just_no_script() {
     JUST_NO_SCRIPT_ACTIVE.store(false, Ordering::SeqCst);
     EMPTY_BOOT_BYPASS_ACTIVE.store(false, Ordering::SeqCst);
+    BOOT_PAIR_PAD_FN_ADDR.store(0, Ordering::SeqCst);
+    BOOT_ACTIVE_PAD_IDX_ADDR.store(0, Ordering::SeqCst);
+}
+
+extern "C" fn on_boot_pair_pads_before(_regs: *mut HookRegs, _user: usize) {
+    ffi_guard("asi::boot_pair_pads", (), || {
+        if !EMPTY_BOOT_BYPASS_ACTIVE.load(Ordering::Acquire) {
+            return;
+        }
+        let idx_addr = BOOT_ACTIVE_PAD_IDX_ADDR.load(Ordering::Acquire);
+        let pair_fn_addr = BOOT_PAIR_PAD_FN_ADDR.load(Ordering::Acquire);
+        if !is_plausible_user_ptr(pair_fn_addr) {
+            return;
+        }
+        let mem = SelfProcessMemory::new();
+        if !should_auto_pair_pad_slot0(&mem, idx_addr, true) {
+            return;
+        }
+        type PairPadSlotFn = unsafe extern "C" fn(u32);
+        // SAFETY: `pair_fn_addr` is the AOB-verified `fn_pair_pad_slot(pad_idx)` helper,
+        // invoked on the engine's own per-frame user/pad update thread with `pad_idx = 0`.
+        let pair_fn: PairPadSlotFn = unsafe { std::mem::transmute(pair_fn_addr) };
+        unsafe { pair_fn(0) };
+        let count = BOOT_PAD_AUTOPAIR_HITS.fetch_add(1, Ordering::Relaxed) + 1;
+        if count <= 3 {
+            crate::diag_log::log(
+                "boot_pair_pads",
+                &format!("auto-paired slot 0 count={count}"),
+            );
+        }
+    });
 }
 
 extern "C" fn on_boot_profile_fastskip_before(regs: *mut HookRegs, _user: usize) {

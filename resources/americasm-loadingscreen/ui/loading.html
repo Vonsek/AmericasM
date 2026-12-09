@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AmericasM Loading Screen</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main id="ls-root" class="ls-root">
+    <section id="ls-card" class="ls-card" aria-label="Server Loading Progress">
+      <div id="ls-accent-bar" class="ls-accent-bar"></div>
+      <header class="ls-head">
+        <div>
+          <div class="ls-eyebrow">CONNECTING TO SERVER</div>
+          <h1 id="ls-title" class="ls-title">AmericasM Dedicated Server</h1>
+          <p id="ls-subtitle" class="ls-subtitle">LMP2 ChaCha20-Poly1305 AEAD · Dedicated Multiplayer</p>
+        </div>
+        <div id="ls-elapsed" class="ls-elapsed">Elapsed 00:00</div>
+      </header>
+
+      <div class="ls-progress-block">
+        <div class="ls-stage-row">
+          <span id="ls-stage" class="ls-stage">Syncing Resources</span>
+          <span id="ls-pct" class="ls-pct">0%</span>
+        </div>
+        <div class="ls-bar-track">
+          <div id="ls-bar-fill" class="ls-bar-fill"></div>
+        </div>
+      </div>
+
+      <div class="ls-body-grid">
+        <div class="ls-panel">
+          <div class="ls-panel-title">SERVER RULES</div>
+          <ol id="ls-rules-list" class="ls-rules-list">
+            <li>Respect all players and staff members.</li>
+            <li>No exploiting, cheating, or unauthorized automation.</li>
+            <li>Stay in character during active roleplay scenes.</li>
+          </ol>
+        </div>
+        <div class="ls-panel">
+          <div class="ls-panel-title">SERVER TIP</div>
+          <p id="ls-tip-text" class="ls-tip-text">Press F8 at any time to open the developer console.</p>
+        </div>
+      </div>
+
+      <footer class="ls-foot">
+        <div id="ls-links" class="ls-links">
+          <span class="ls-badge">WEB: americasm.tech</span>
+        </div>
+        <span class="ls-proto-badge">LMP2 AEAD · ED25519</span>
+      </footer>
+    </section>
+  </main>
+  <script src="app.js"></script>
+</body>
+</html>

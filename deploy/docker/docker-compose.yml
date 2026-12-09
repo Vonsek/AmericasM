@@ -1,0 +1,74 @@
+# AmericasM V3 Production Docker Compose Stack
+# Usage:
+#   Default (SQLite WAL): docker compose up -d
+#   With PostgreSQL 16:   docker compose --profile postgres up -d
+
+services:
+  americasm-server:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
+    image: americasm/server:v3
+    container_name: americasm-server
+    restart: unless-stopped
+    user: "10001:10001"
+    command:
+      - "--config"
+      - "/data/server.toml"
+      - "--bind"
+      - "0.0.0.0:30120"
+      - "--name"
+      - "${SERVER_NAME:-AmericasM Dedicated Server}"
+      - "--max-players"
+      - "${MAX_PLAYERS:-64}"
+      - "--tick-rate"
+      - "${TICK_RATE:-25}"
+      - "--asset-http-bind"
+      - "0.0.0.0:${ASSET_PORT:-30122}"
+      - "--web-panel-bind"
+      - "0.0.0.0:${WEBPANEL_PORT:-40120}"
+      - "--resources-dir"
+      - "/opt/americasm/resources"
+      - "--non-interactive"
+    environment:
+      RUST_LOG: "${RUST_LOG:-info}"
+      WEBPANEL_PORT: "${WEBPANEL_PORT:-40120}"
+      LARP_ADMIN_API_TOKEN: "${LARP_ADMIN_API_TOKEN:-}"
+      LARP_RCON_PASSWORD: "${LARP_RCON_PASSWORD:-}"
+      AMERICASM_DATABASE_URL: "${AMERICASM_DATABASE_URL:-}"
+    ports:
+      - "${GAME_PORT:-30120}:30120/udp"
+      - "${ASSET_PORT:-30122}:${ASSET_PORT:-30122}/tcp"
+      - "127.0.0.1:${WEBPANEL_PORT:-40120}:${WEBPANEL_PORT:-40120}/tcp"
+    volumes:
+      - ./resources:/opt/americasm/resources:ro
+      - ./data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: americasm-postgres
+    profiles:
+      - postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: "${POSTGRES_DB:-americasm}"
+      POSTGRES_USER: "${POSTGRES_USER:-americasm}"
+      # No default: set POSTGRES_PASSWORD in deploy/docker/.env. Empty makes postgres refuse to init.
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-}"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-americasm} -d ${POSTGRES_DB:-americasm}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  postgres_data:

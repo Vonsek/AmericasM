@@ -8,10 +8,49 @@
 
 #![deny(unsafe_code)]
 
+pub mod appdata;
+pub mod crash_bundle;
+pub mod deeplink;
+pub mod delta_patch;
+pub mod hub;
 pub mod locator;
 pub mod updater;
 pub mod winhttp;
 pub mod wizard;
+
+pub use appdata::{
+    AMERICASM_APPDATA_DIR_ENV, AMERICASM_PORTABLE_ENV, APP_SUBDIR, APPDATA_ROOT_SUBDIR,
+    ASI_CRASH_LOG_FILENAME, AppDataBootstrapReport, AppDataLauncherConfig, AppDataLayout,
+    AppDataStatus, DIAG_LOG_FILENAME, IDENTITY_KEY_FILENAME, KEYBINDS_FILENAME, KVP_SUBDIR,
+    LAUNCHER_CONFIG_JSON_FILENAME, LOGS_SUBDIR, NETDUMPS_SUBDIR, NUI_CACHE_SUBDIR,
+    PLAY_LOG_FILENAME, RESOURCE_CACHE_SUBDIR, SETTINGS_INI_FILENAME, SINGLE_EXE_FILENAME,
+    STREAM_CACHE_SUBDIR, TITLE_PROFILE_SUBDIR, bootstrap_single_exe_appdata,
+    bootstrap_single_exe_appdata_with_registration, build_appdata_shortcut_specs,
+    inspect_appdata_status, is_portable_mode_enabled, read_appdata_launcher_config,
+    resolve_active_appdata_for_target, write_appdata_launcher_config,
+};
+pub use crash_bundle::{
+    CrashBundleReport, export_redacted_crash_bundle,
+    export_redacted_crash_bundle_with_localappdata, redact_sensitive_line,
+};
+pub use deeplink::{
+    AMERICASM_SERVER_ENV, ConnectTarget, DEFAULT_AMERICASM_PORT, HKCU_PROTOCOL_KEY,
+    ProtocolRegistrationSpec, build_hkcu_protocol_spec, parse_americasm_deep_link,
+    register_americasm_url_protocol_hkcu,
+};
+pub use delta_patch::{
+    AMDPATCH_HEADER_LEN, AMDPATCH_MAGIC, AMDPATCH_SIG_LEN, AMDPATCH_VERSION, DeltaPatchError,
+    DeltaPatchReport, apply_verified_delta_patch_file, create_delta_patch,
+    verify_and_apply_delta_patch,
+};
+pub use hub::{
+    AMERICASM_SERIES_S_ENV, HubPingResult, HubServerEntry, HubTab, KNOWN_SERVERS_FILENAME,
+    LARP_SERIES_S_ENV, apply_ping_result, filter_hub_servers, guard_installer_mp_write_path,
+    guard_installer_safe_output_path,
+    known_servers_path_for_target, load_hub_servers, make_known_server_meta, mark_ping_offline,
+    probe_server_udp, record_hub_recent_connection, sanitize_direct_connect_addr,
+    set_hub_server_favorite,
+};
 
 pub use locator::{
     LAUNCHER_CMD_FILENAME, OFFICIAL_RELEASE_PUBKEY_HEX, SAVED_PATH_DIR, SAVED_PATH_FILENAME,
@@ -34,11 +73,14 @@ pub use winhttp::{
     validate_allowed_https_url,
 };
 pub use wizard::{
-    FolderValidation, GameLaunchSpec, InstallOptions, LAUNCHER_CONFIG_REL, LauncherConfig,
-    PLAY_SHORTCUT_FILENAME, START_MENU_SUBDIR, ShortcutSpec, WizardAction, WizardMode,
-    WizardOutcome, WizardPage, WizardState, build_game_launch_spec, build_shortcut_specs,
-    ensure_setup_exe_in_target, format_launch_shortcut_args, prepare_isolated_launch_dirs,
-    read_launcher_config, validate_install_folder, write_launcher_config,
+    FolderValidation, GameLaunchSpec, HUB_SHORTCUT_FILENAME, InstallOptions, LAUNCHER_CONFIG_REL,
+    LauncherConfig, PLAY_SHORTCUT_FILENAME, START_MENU_SUBDIR, ShortcutSpec, WizardAction,
+    WizardMode, WizardOutcome, WizardPage, WizardState, build_game_launch_spec,
+    build_game_launch_spec_with_appdata, build_game_launch_spec_with_options,
+    build_game_launch_spec_with_server, build_shortcut_specs, ensure_setup_exe_in_target,
+    format_hub_shortcut_args, format_launch_shortcut_args, prepare_isolated_launch_dirs,
+    prepare_isolated_launch_dirs_with_appdata, read_launcher_config, validate_install_folder,
+    write_launcher_config,
 };
 
 use std::cmp::Ordering;
@@ -952,7 +994,7 @@ fn fetch_http_get(url: &str) -> Result<String, InstallerError> {
         .map_err(|_| InstallerError::Manifest("manifest body is not valid UTF-8".to_owned()))
 }
 
-fn parse_flat_json_strings(raw: &str) -> Result<BTreeMap<String, String>, InstallerError> {
+pub(crate) fn parse_flat_json_strings(raw: &str) -> Result<BTreeMap<String, String>, InstallerError> {
     let bytes = raw.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;

@@ -78,6 +78,10 @@ jobs:
           -p americasm-diag
           -p americasm-api-docgen
           -p americasm-cli
+          -p americasm-script-js
+          -p americasm-script-wasm
+          -p americasm-pcap
+          -p americasm-bench
           -- -D warnings
       - name: Test (cross-platform server, CLI & shared crates)
         run: >-
@@ -95,5 +99,9 @@ jobs:
           -p americasm-diag
           -p americasm-api-docgen
           -p americasm-cli
+          -p americasm-script-js
+          -p americasm-script-wasm
+          -p americasm-pcap
+          -p americasm-bench
       - name: Validate bundled 19-resource V2 RP pack
         run: cargo run --locked --target ${{ matrix.target }} -p americasm-cli -- validate resources

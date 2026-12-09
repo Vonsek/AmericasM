@@ -12,4 +12,5 @@ workspace = true
 
 [dependencies]
 americasm-proto.workspace = true
+ed25519-dalek.workspace = true
 thiserror.workspace = true

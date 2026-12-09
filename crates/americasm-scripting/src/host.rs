@@ -12,9 +12,9 @@ use americasm_proto::{
 use americasm_resources::{CapabilitiesManifest, ResourceCapability};
 
 use crate::{
-    AceEngine, ConvarStore, DbBridge, DisposalReport, EconomyBridge, HttpBridge, OwnedHandle,
-    OwnedKind, ResourceOwnershipRegistry, ScriptError, ScriptHostApi, ScriptValue,
-    validate_script_args,
+    AceEngine, ConVarScope, ConVarStore, DbBridge, DisposalReport, EconomyBridge, HttpBridge,
+    InMemoryKvpStore, KvpBridge, KvpFindHandleTable, KvpValue, OwnedHandle, OwnedKind,
+    ResourceOwnershipRegistry, ScriptError, ScriptHostApi, ScriptValue, validate_script_args,
 };
 
 /// Maximum buffered script log entries retained per tick in [`InMemoryHostApi`].
@@ -261,6 +261,46 @@ pub enum RoutingBucketOp {
     Entity(NetEntityId, u32),
 }
 
+/// Server-authoritative entity orphan retention policy (`SetEntityOrphanMode(netId, mode)`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub enum EntityOrphanMode {
+    /// `0` (default): Delete entity when no player is within relevancy / idle TTL.
+    #[default]
+    DeleteWhenNotRelevant = 0,
+    /// `1`: Delete entity immediately when its owning player disconnects.
+    DeleteOnOwnerDisconnect = 1,
+    /// `2`: Keep entity alive indefinitely (exempt from idle GC and disconnect deletion).
+    KeepEntity = 2,
+}
+
+impl EntityOrphanMode {
+    /// Parses a numeric orphan mode (`0`, `1`, or `2`).
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::DeleteWhenNotRelevant),
+            1 => Some(Self::DeleteOnOwnerDisconnect),
+            2 => Some(Self::KeepEntity),
+            _ => None,
+        }
+    }
+
+    /// Parses a signed integer orphan mode (`0`, `1`, or `2`).
+    pub const fn from_i64(raw: i64) -> Option<Self> {
+        match raw {
+            0 => Some(Self::DeleteWhenNotRelevant),
+            1 => Some(Self::DeleteOnOwnerDisconnect),
+            2 => Some(Self::KeepEntity),
+            _ => None,
+        }
+    }
+
+    /// Returns the canonical numeric code (`0`, `1`, or `2`).
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+}
+
 /// Optional metadata supplied to server Lua `SpawnServerVehicle(modelHash, x, y, z, heading, opts)`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SpawnVehicleOpts {
@@ -357,7 +397,15 @@ pub enum ServerWorldOp {
     DeleteServerPed {
         net_id: NetEntityId,
     },
+    SetEntityOrphanMode {
+        net_id: NetEntityId,
+        mode: EntityOrphanMode,
+    },
 }
+
+/// Default bounded timeout (30 seconds) for `playerConnecting` deferrals so buggy scripts can
+/// never softlock client logins.
+pub const DEFAULT_DEFERRAL_TIMEOUT_MS: u64 = 30_000;
 
 /// Lifecycle action emitted by a `playerConnecting` deferral handler.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -557,6 +605,7 @@ struct HostState {
     dirty_bags: CoalescedBagQueue,
     players: BTreeMap<PlayerId, [f32; 3]>,
     player_identifiers: BTreeMap<PlayerId, String>,
+    player_federated_identities: BTreeMap<PlayerId, Vec<String>>,
     player_headings: BTreeMap<PlayerId, f32>,
     player_healths: BTreeMap<PlayerId, f32>,
     player_in_vehicle: BTreeMap<PlayerId, bool>,
@@ -581,7 +630,9 @@ struct HostState {
     db_bridge: Option<Arc<dyn DbBridge>>,
     http_bridge: Option<Arc<dyn HttpBridge>>,
     economy_bridge: Option<Arc<dyn EconomyBridge>>,
-    convars: ConvarStore,
+    kvp_bridge: Arc<dyn KvpBridge>,
+    kvp_find_handles: KvpFindHandleTable,
+    convars: ConVarStore,
     logs: Vec<(String, String)>,
     ownership: ResourceOwnershipRegistry,
     ace: Arc<Mutex<AceEngine>>,
@@ -620,6 +671,7 @@ impl InMemoryHostApi {
                 dirty_bags: CoalescedBagQueue::new(),
                 players: BTreeMap::new(),
                 player_identifiers: BTreeMap::new(),
+                player_federated_identities: BTreeMap::new(),
                 player_headings: BTreeMap::new(),
                 player_healths: BTreeMap::new(),
                 player_in_vehicle: BTreeMap::new(),
@@ -644,7 +696,9 @@ impl InMemoryHostApi {
                 db_bridge: None,
                 http_bridge: None,
                 economy_bridge: None,
-                convars: ConvarStore::new(),
+                kvp_bridge: Arc::new(InMemoryKvpStore::default()),
+                kvp_find_handles: KvpFindHandleTable::new(),
+                convars: ConVarStore::new(),
                 logs: Vec::new(),
                 ownership: ResourceOwnershipRegistry::new(),
                 ace: Arc::new(Mutex::new(AceEngine::new())),
@@ -808,6 +862,26 @@ impl InMemoryHostApi {
         self.inner.lock().expect("host lock").economy_bridge = bridge;
     }
 
+    /// Attaches a persistent per-resource [`KvpBridge`] (or resets to [`InMemoryKvpStore`] when `None`).
+    pub fn set_kvp_bridge(&self, bridge: Option<Arc<dyn KvpBridge>>) {
+        self.inner.lock().expect("host lock").kvp_bridge =
+            bridge.unwrap_or_else(|| Arc::new(InMemoryKvpStore::default()));
+    }
+
+    /// Sets a ConVar directly on the host store with an explicit [`ConVarScope`].
+    pub fn set_convar_scoped_value(
+        &self,
+        name: &str,
+        value: &str,
+        scope: ConVarScope,
+    ) -> Result<(), ScriptError> {
+        self.inner
+            .lock()
+            .expect("host lock")
+            .convars
+            .set_scoped(name, value, scope)
+    }
+
     /// Sets a ConVar directly on the host store (useful for server config & tests).
     pub fn set_convar_value(
         &self,
@@ -841,6 +915,15 @@ impl InMemoryHostApi {
             .replicated_snapshot()
     }
 
+    /// Returns all `(name, value, scope)` ConVars from the host store.
+    pub fn scoped_convars(&self) -> Vec<(String, String, ConVarScope)> {
+        self.inner
+            .lock()
+            .expect("host lock")
+            .convars
+            .snapshot_scoped()
+    }
+
     /// Drains queued `playerConnecting` deferral actions emitted during the last event/tick.
     pub fn drain_deferral_actions(&self) -> Vec<DeferralAction> {
         std::mem::take(&mut self.inner.lock().expect("host lock").deferral_actions)
@@ -862,6 +945,33 @@ impl InMemoryHostApi {
             .expect("host lock")
             .player_identifiers
             .insert(player_id, cta_id);
+    }
+
+    /// Replaces the connected `PlayerId -> Vec<federated_token>` map exposed to server Lua `GetPlayerIdentifiers`.
+    pub fn set_player_federated_identities(&self, federated: BTreeMap<PlayerId, Vec<String>>) {
+        self.inner
+            .lock()
+            .expect("host lock")
+            .player_federated_identities = federated;
+    }
+
+    /// Returns all verified identifiers for `player_id`: primary `cta:<hex>` plus any federated tokens.
+    pub fn player_identifiers_for(&self, player_id: PlayerId) -> Vec<String> {
+        let st = self.inner.lock().expect("host lock");
+        let mut out = Vec::new();
+        if let Some(cta) = st.player_identifiers.get(&player_id)
+            && !cta.is_empty()
+        {
+            out.push(cta.clone());
+        }
+        if let Some(extra) = st.player_federated_identities.get(&player_id) {
+            for tok in extra {
+                if !tok.is_empty() && !out.contains(tok) {
+                    out.push(tok.clone());
+                }
+            }
+        }
+        out
     }
 
     pub fn set_player_routing_buckets(&self, buckets: BTreeMap<PlayerId, u32>) {
@@ -2040,6 +2150,23 @@ impl ScriptHostApi for InMemoryHostApi {
         Ok(true)
     }
 
+    fn set_entity_orphan_mode(
+        &self,
+        _resource: &str,
+        net_id: NetEntityId,
+        mode: EntityOrphanMode,
+    ) -> Result<(), ScriptError> {
+        if !net_id.is_valid() {
+            return Ok(());
+        }
+        let mut st = self.inner.lock().expect("host lock");
+        if st.world_ops.len() < 512 {
+            st.world_ops
+                .push(ServerWorldOp::SetEntityOrphanMode { net_id, mode });
+        }
+        Ok(())
+    }
+
     fn shop_zones(&self) -> Vec<ShopZone> {
         self.inner.lock().expect("host lock").shop_zones.clone()
     }
@@ -2090,8 +2217,86 @@ impl ScriptHostApi for InMemoryHostApi {
             .set(name, value, replicated)
     }
 
+    fn set_convar_scoped(
+        &self,
+        _resource: &str,
+        name: &str,
+        value: &str,
+        scope: ConVarScope,
+    ) -> Result<(), ScriptError> {
+        self.inner
+            .lock()
+            .expect("host lock")
+            .convars
+            .set_scoped(name, value, scope)
+    }
+
     fn convars_snapshot(&self) -> Vec<(String, String, bool)> {
         self.inner.lock().expect("host lock").convars.snapshot()
+    }
+
+    fn convars_scoped_snapshot(&self) -> Vec<(String, String, ConVarScope)> {
+        self.inner
+            .lock()
+            .expect("host lock")
+            .convars
+            .snapshot_scoped()
+    }
+
+    fn kvp_bridge(&self) -> Option<Arc<dyn KvpBridge>> {
+        Some(self.inner.lock().expect("host lock").kvp_bridge.clone())
+    }
+
+    fn get_resource_kvp(
+        &self,
+        resource: &str,
+        key: &str,
+    ) -> Result<Option<KvpValue>, ScriptError> {
+        let bridge = self.inner.lock().expect("host lock").kvp_bridge.clone();
+        bridge.get_kvp(resource, key)
+    }
+
+    fn set_resource_kvp(
+        &self,
+        resource: &str,
+        key: &str,
+        value: KvpValue,
+    ) -> Result<(), ScriptError> {
+        let bridge = self.inner.lock().expect("host lock").kvp_bridge.clone();
+        bridge.set_kvp(resource, key, value)
+    }
+
+    fn delete_resource_kvp(&self, resource: &str, key: &str) -> Result<bool, ScriptError> {
+        let bridge = self.inner.lock().expect("host lock").kvp_bridge.clone();
+        bridge.delete_kvp(resource, key)
+    }
+
+    fn start_find_kvp(&self, resource: &str, prefix: &str) -> Result<i64, ScriptError> {
+        let bridge = self.inner.lock().expect("host lock").kvp_bridge.clone();
+        let keys = bridge.list_kvp_keys(resource, prefix)?;
+        self.inner
+            .lock()
+            .expect("host lock")
+            .kvp_find_handles
+            .start_find(resource, keys)
+    }
+
+    fn find_kvp(&self, resource: &str, handle: i64) -> Result<Option<String>, ScriptError> {
+        Ok(self
+            .inner
+            .lock()
+            .expect("host lock")
+            .kvp_find_handles
+            .next_key(resource, handle))
+    }
+
+    fn end_find_kvp(&self, resource: &str, handle: i64) -> Result<bool, ScriptError> {
+        Ok(self
+            .inner
+            .lock()
+            .expect("host lock")
+            .kvp_find_handles
+            .end_find(resource, handle))
     }
 
     fn synced_state_bags_snapshot(&self) -> Option<Vec<(BagTarget, String, BagValue, bool)>> {
@@ -2450,6 +2655,7 @@ impl ScriptHostApi for InMemoryHostApi {
         st.server_callbacks.retain(|_, owner| owner != resource);
         st.nui_callbacks.retain(|_, owner| owner != resource);
         st.state_bag_watchers.retain(|_, owner| owner != resource);
+        st.kvp_find_handles.clear_resource(resource);
         st.resource_capabilities.remove(resource);
         let _ = st.ace.lock().expect("ace lock").revoke_resource(resource);
         for (_, kind) in &report.disposed {

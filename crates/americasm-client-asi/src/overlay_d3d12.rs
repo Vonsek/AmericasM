@@ -11,9 +11,12 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use americasm_hook::{EntryDetour, HookRegs};
+use americasm_nui::{
+    FallbackRenderMode, NotificationSeverity, ProtonFallbackBridge, detect_host_runtime_env,
+};
 
 use crate::discovery::{ResolvedWorld3dSync, is_readable_range};
 use crate::host_abi::is_host_ui_active;
@@ -22,8 +25,8 @@ use crate::overlay_input::{
     read_clipboard_text, sync_cursor_visibility, uninstall_wndproc_hook,
 };
 use crate::overlay_ui::{
-    CameraProjectionSnapshot, InWorldHudSnapshot, LoadingStage, OverlayCanvas, OverlayCommand,
-    StandaloneOverlayUi,
+    CameraProjectionSnapshot, InWorldHudSnapshot, LoadingScreenTheme, LoadingStage, OverlayCanvas,
+    OverlayCommand, StandaloneOverlayUi,
 };
 
 /// Embedded HLSL shader compositing the RGBA8 Design #2 overlay texture over the D3D12 backbuffer.
@@ -52,6 +55,7 @@ float4 PSMain(VsOut i) : SV_Target {
 
 static OVERLAY_HOOKS_INSTALLED: AtomicBool = AtomicBool::new(false);
 static OVERLAY_CAPTURES_INPUT: AtomicBool = AtomicBool::new(false);
+static OVERLAY_CREATOR_OPEN: AtomicBool = AtomicBool::new(false);
 static NUI_HAS_FOCUS: AtomicBool = AtomicBool::new(false);
 static NUI_HAS_CURSOR: AtomicBool = AtomicBool::new(false);
 static NUI_KEEP_INPUT: AtomicBool = AtomicBool::new(false);
@@ -256,11 +260,6 @@ fn read_grc_viewport_at(vp_addr: usize) -> Option<CameraProjectionSnapshot> {
     }
 }
 
-#[inline]
-fn sync_overlay_ui_flags(ui: &StandaloneOverlayUi) {
-    OVERLAY_CAPTURES_INPUT.store(ui.captures_input(), Ordering::Release);
-}
-
 /// Returns `true` when gameplay controls (such as Lua `IsControlJustPressed` or weapon fire)
 /// must be suppressed because chat, `F8` console, character creator, startup browser, pause menu,
 /// or focused NUI is active.
@@ -271,8 +270,32 @@ pub fn is_gameplay_input_suppressed() -> bool {
     if NUI_HAS_FOCUS.load(Ordering::Acquire) && !NUI_KEEP_INPUT.load(Ordering::Acquire) {
         return true;
     }
+    is_overlay_capturing_input()
+}
+
+#[inline]
+fn sync_overlay_ui_flags(ui: &StandaloneOverlayUi) {
+    OVERLAY_CAPTURES_INPUT.store(ui.captures_input(), Ordering::Release);
+    OVERLAY_CREATOR_OPEN.store(ui.creator_open, Ordering::Release);
+}
+
+/// Returns `true` when the standalone D3D12 overlay itself is capturing mouse/keyboard input
+/// (Startup Browser, Loading, Chat, F8 Console, or Character Creator).
+///
+/// Lock-free atomic mirror so D3D12 `Present()` lock contention never leaks gameplay input
+/// or causes false negatives during rasterization.
+pub fn is_overlay_capturing_input() -> bool {
     let _ = overlay_state_lock();
     OVERLAY_CAPTURES_INPUT.load(Ordering::Acquire)
+}
+
+/// Returns `true` while the standalone RP Character Creator modal is open.
+///
+/// Lock-free atomic mirror so D3D12 `Present()` lock contention never causes the script tick
+/// to see false `creator_closed` / `creator_opened` flaps or unfreeze the player mid-creation.
+pub fn is_creator_open() -> bool {
+    let _ = overlay_state_lock();
+    OVERLAY_CREATOR_OPEN.load(Ordering::Acquire)
 }
 
 /// Updates whether the game's native frontend / pause menu is currently active.
@@ -323,12 +346,15 @@ struct SharedOverlayState {
     canvas: OverlayCanvas,
     hud: InWorldHudSnapshot,
     pending_commands: Vec<OverlayCommand>,
+    proton_bridge: ProtonFallbackBridge,
 }
 
 static OVERLAY_STATE: OnceLock<Mutex<SharedOverlayState>> = OnceLock::new();
 
 fn overlay_state_lock() -> &'static Mutex<SharedOverlayState> {
     OVERLAY_STATE.get_or_init(|| {
+        let host_env = detect_host_runtime_env();
+        let bridge = ProtonFallbackBridge::new(host_env, false);
         let ui = StandaloneOverlayUi::new(crate::discovery::default_masterlist_url());
         sync_overlay_ui_flags(&ui);
         Mutex::new(SharedOverlayState {
@@ -337,14 +363,71 @@ fn overlay_state_lock() -> &'static Mutex<SharedOverlayState> {
             canvas: OverlayCanvas::new(1280, 720),
             hud: InWorldHudSnapshot::default(),
             pending_commands: Vec::new(),
+            proton_bridge: bridge,
         })
     })
 }
 
-/// Updates the in-world HUD snapshot pushed from the script tick thread.
-pub fn update_hud_snapshot(snapshot: InWorldHudSnapshot) {
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis().min(u128::from(u64::MAX)) as u64)
+}
+
+/// Updates the `ProtonFallbackBridge` WebView2 availability flag so that under Wine/Proton
+/// when WebView2 is absent (`mode=ProtonNativeDx12Fallback`), NUI banners/chat/toasts/focus
+/// render automatically through the native DX12 overlay.
+pub fn sync_proton_fallback_webview2(webview2_available: bool) {
     if let Ok(mut st) = overlay_state_lock().try_lock() {
+        let host_env = detect_host_runtime_env();
+        let desired = americasm_nui::select_fallback_render_mode(host_env, webview2_available);
+        if st.proton_bridge.mode() != desired {
+            st.proton_bridge = ProtonFallbackBridge::new(host_env, webview2_available);
+            if st.proton_bridge.is_proton_dx12_fallback() {
+                st.proton_bridge.set_banner(
+                    "proton_mode",
+                    "Proton Native DX12 NUI Fallback",
+                    "WebView2 absent — rendering NUI overlays via DX12",
+                    0x2F80_EDFF,
+                );
+            }
+            crate::diag_log::log(
+                "nui_proton_fallback",
+                &format!("env={host_env} webview2={webview2_available} mode={desired}"),
+            );
+        }
+    }
+}
+
+/// Returns the active [`FallbackRenderMode`] tracked by the DX12 overlay's [`ProtonFallbackBridge`].
+pub fn proton_fallback_mode() -> FallbackRenderMode {
+    overlay_state_lock()
+        .try_lock()
+        .map_or(FallbackRenderMode::HeadlessFallback, |st| {
+            st.proton_bridge.mode()
+        })
+}
+
+/// Updates the in-world HUD snapshot pushed from the script tick thread, automatically attaching
+/// native DX12 [`ProtonFallbackBridge::build_render_commands`] when `ProtonNativeDx12Fallback`
+/// is active.
+pub fn update_hud_snapshot(mut snapshot: InWorldHudSnapshot) {
+    if let Ok(mut st) = overlay_state_lock().try_lock() {
+        if st.proton_bridge.is_proton_dx12_fallback() && snapshot.proton_fallback_commands.is_empty()
+        {
+            snapshot.proton_fallback_commands =
+                st.proton_bridge.build_render_commands(now_unix_ms());
+        }
         st.hud = snapshot;
+    }
+}
+
+/// Transitions the standalone overlay into Loading state for `endpoint` / `server_name`
+/// (used by Quick-Play Hub / `AMERICASM_SERVER` auto-connect and programmatic connects).
+pub fn notify_begin_loading(endpoint: &str, server_name: &str) {
+    if let Ok(mut st) = overlay_state_lock().lock() {
+        st.ui.begin_loading(endpoint, server_name);
+        sync_overlay_ui_flags(&st.ui);
     }
 }
 
@@ -360,6 +443,15 @@ pub fn notify_loading_stage(stage: LoadingStage) {
 pub fn notify_loading_resource_progress(synced: usize, total: usize) {
     if let Ok(mut st) = overlay_state_lock().try_lock() {
         st.ui.set_loading_resource_progress(synced, total);
+    }
+}
+
+/// Applies a parsed server-authoritative [`LoadingScreenTheme`] from `GlobalState["americasm:loading_screen"]`.
+pub fn notify_loading_theme(theme: Option<LoadingScreenTheme>) {
+    if let Ok(mut st) = overlay_state_lock().lock()
+        && st.ui.loading_theme != theme
+    {
+        st.ui.set_loading_theme(theme);
     }
 }
 
@@ -404,6 +496,13 @@ pub fn push_console_log(line: String) {
 /// Appends a chat line received from the server into the standalone overlay chat box.
 pub fn push_incoming_chat(line: String) {
     if let Ok(mut st) = overlay_state_lock().try_lock() {
+        if st.proton_bridge.is_proton_dx12_fallback() {
+            let (sender, msg) = line
+                .split_once(':')
+                .map_or(("Server", line.as_str()), |(s, m)| (s.trim(), m.trim()));
+            st.proton_bridge
+                .push_chat(sender, "global", msg, now_unix_ms());
+        }
         st.ui.push_chat_line(line);
     }
 }
@@ -412,7 +511,11 @@ pub fn push_incoming_chat(line: String) {
 pub fn notify_character_required(default_name: &str) {
     if let Ok(mut st) = overlay_state_lock().lock() {
         st.ui.open_character_creator(default_name);
+        st.ui.apply_default_starter_outfit();
         sync_overlay_ui_flags(&st.ui);
+        let draft = st.ui.creator_appearance;
+        st.pending_commands
+            .push(OverlayCommand::PreviewCharacterAppearance(draft));
     }
 }
 
@@ -434,6 +537,15 @@ pub fn notify_character_error(msg: String) {
 /// Pushes a client Lua `ShowNotification` toast to the in-world HUD.
 pub fn push_toast(text: String) {
     if let Ok(mut st) = overlay_state_lock().try_lock() {
+        if st.proton_bridge.is_proton_dx12_fallback() {
+            st.proton_bridge.push_toast(
+                NotificationSeverity::Info,
+                "Notification",
+                &text,
+                now_unix_ms(),
+                5_000,
+            );
+        }
         st.ui.push_toast(text);
     }
 }
@@ -473,6 +585,25 @@ pub fn drain_pending_commands() -> Vec<OverlayCommand> {
     out
 }
 
+/// Computes the capped logical software-canvas resolution for the D3D12 overlay.
+///
+/// Layouts and fonts in `overlay_ui.rs` are designed for 1080p logical coordinates. On 1440p/4K
+/// displays (`physical_h > 1080`), capping logical height to `1080` while preserving exact aspect
+/// ratio makes the UI scale cleanly (2.0x at 4K `3840x2160` -> `1920x1080`) and cuts CPU software
+/// rasterization + GPU upload bandwidth by 4x while the D3D12 hardware sampler stretches crisply
+/// to the full swapchain viewport.
+#[inline]
+pub fn logical_overlay_size(physical_w: u32, physical_h: u32) -> (u32, u32) {
+    let pw = physical_w.max(1);
+    let ph = physical_h.max(1);
+    if ph <= 1080 {
+        return (pw, ph);
+    }
+    let log_h = 1080u32;
+    let log_w = ((pw as f64 * 1080.0 / ph as f64).round() as u32).clamp(640, 2560);
+    (log_w, log_h)
+}
+
 /// Invoked from [`crate::overlay_input`]'s Win32 `WndProc` hook. Returns `true` if consumed.
 pub fn handle_live_wndproc_message(
     msg: u32,
@@ -488,7 +619,9 @@ pub fn handle_live_wndproc_message(
         0x0100 | 0x0101 | 0x0102 | 0x0201 | 0x0202 | 0x0204 | 0x0205 | 0x020A
     );
     let mut guard = overlay_state_lock().try_lock();
-    if guard.is_err() && is_discrete_input && OVERLAY_CAPTURES_INPUT.load(Ordering::Acquire) {
+    if guard.is_err() && is_discrete_input {
+        // Bounded 4 ms retry so discrete hotkeys (T/F8/Z/N) and clicks/typing in Browser/Creator/Chat
+        // are never dropped when D3D12 `Present()` is briefly rasterizing a dirty overlay frame.
         for _ in 0..16 {
             std::thread::sleep(std::time::Duration::from_micros(250));
             guard = overlay_state_lock().try_lock();
@@ -498,12 +631,13 @@ pub fn handle_live_wndproc_message(
         }
     }
     let Ok(mut st) = guard else {
-        // The Present thread holds the lock while rasterizing: never drop the escape hatch.
+        // The Present thread holds the lock while rasterizing: never drop the escape hatch,
+        // and never leak discrete gameplay keys/clicks into the game while the overlay captures input.
         if msg == crate::overlay_input::WM_APP_NUI_SHIFT_ESC {
             request_emergency_nui_release();
             return true;
         }
-        return is_discrete_input && OVERLAY_CAPTURES_INPUT.load(Ordering::Acquire);
+        return is_discrete_input && is_overlay_capturing_input();
     };
     let canvas_size = (st.canvas.width, st.canvas.height);
     let nui_gate = NuiInputGate {
@@ -574,14 +708,15 @@ mod d3d12_backend {
         D3D12_DESCRIPTOR_RANGE, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, D3D12_FENCE_FLAG_NONE,
         D3D12_FILL_MODE_SOLID, D3D12_FILTER_MIN_MAG_MIP_POINT, D3D12_GRAPHICS_PIPELINE_STATE_DESC,
         D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT,
-        D3D12_HEAP_TYPE_UPLOAD, D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+        D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_UPLOAD, D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
         D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, D3D12_RASTERIZER_DESC,
         D3D12_RENDER_TARGET_BLEND_DESC, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0,
         D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_BARRIER_FLAG_NONE,
         D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_DESC,
         D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
         D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST,
-        D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+        D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_GENERIC_READ,
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
         D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATES,
         D3D12_RESOURCE_TRANSITION_BARRIER, D3D12_ROOT_DESCRIPTOR_TABLE, D3D12_ROOT_PARAMETER,
         D3D12_ROOT_PARAMETER_0, D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
@@ -598,7 +733,9 @@ mod d3d12_backend {
         ID3D12GraphicsCommandList, ID3D12PipelineState, ID3D12Resource, ID3D12RootSignature,
     };
     use windows::Win32::Graphics::Dxgi::Common::{
-        DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+        DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
+        DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+        DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_SAMPLE_DESC,
     };
     use windows::Win32::Graphics::Dxgi::{
         CreateDXGIFactory1, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
@@ -706,7 +843,9 @@ mod d3d12_backend {
     struct GpuCompositor {
         device_raw: usize,
         device: ID3D12Device,
-        cmd_alloc: ID3D12CommandAllocator,
+        cmd_allocs: Vec<ID3D12CommandAllocator>,
+        frame_fence_values: Vec<u64>,
+        last_upload_fence_value: u64,
         cmd_list: ID3D12GraphicsCommandList,
         fence: ID3D12Fence,
         fence_value: u64,
@@ -732,6 +871,12 @@ mod d3d12_backend {
 
     impl Drop for GpuCompositor {
         fn drop(&mut self) {
+            if self.fence_value != 0 {
+                // SAFETY: wait for any in-flight GPU work before unmapping/releasing resources.
+                unsafe {
+                    wait_for_fence_value(&self.fence, self.fence_event, self.fence_value);
+                }
+            }
             if let Some(ref up) = self.upload_buf
                 && !self.upload_mapped.is_null()
             {
@@ -810,7 +955,15 @@ mod d3d12_backend {
         if let Ok(mut slot) = renderer_lock().lock()
             && let Some(ref mut comp) = slot.compositor
         {
+            if comp.fence_value != 0 {
+                // SAFETY: drain in-flight overlay command lists before releasing swapchain backbuffers.
+                unsafe {
+                    wait_for_fence_value(&comp.fence, comp.fence_event, comp.fence_value);
+                }
+            }
             comp.backbuffers.clear();
+            comp.frame_fence_values.fill(0);
+            comp.last_upload_fence_value = 0;
         }
     }
 
@@ -874,36 +1027,8 @@ mod d3d12_backend {
                 }
             }
 
-            // Render Design #2 software canvas & update cursor visibility.
-            let live_cam = super::LIVE_CAMERA_SOURCE
-                .get()
-                .and_then(|m| m.try_lock().ok().and_then(|g| *g))
-                .and_then(|(base, w3d)| super::read_live_camera_snapshot(base, &w3d, true));
-            let (width, height, pixels_ptr, pixels_len, want_cursor) = {
-                let Ok(mut st) = overlay_state_lock().try_lock() else {
-                    return;
-                };
-                st.ui.poll_directory_results();
-                let mut hud = st.hud.clone();
-                hud.fps = super::MEASURED_FPS.load(std::sync::atomic::Ordering::Relaxed);
-                if let Some(cam) = live_cam {
-                    hud.camera = Some(cam);
-                }
-                let SharedOverlayState { ui, canvas, .. } = &mut *st;
-                canvas.resize(desc.Width, desc.Height);
-                ui.render(canvas, &hud);
-                (
-                    canvas.width,
-                    canvas.height,
-                    canvas.pixels.as_ptr(),
-                    canvas.pixels.len(),
-                    ui.captures_input(),
-                )
-            };
-            sync_cursor_visibility(
-                want_cursor || super::NUI_HAS_CURSOR.load(std::sync::atomic::Ordering::Acquire),
-            );
-
+            // Ensure compositor, backbuffer RTVs, and overlay texture are initialized first so we
+            // know whether an initial GPU upload is required before checking the UI fingerprint.
             let need_init = slot
                 .compositor
                 .as_ref()
@@ -920,30 +1045,101 @@ mod d3d12_backend {
             {
                 return;
             }
-            if (comp.tex_width != width || comp.tex_height != height || comp.overlay_tex.is_none())
-                && !rebuild_overlay_texture(comp, width, height)
+            if (comp.tex_width != desc.Width
+                || comp.tex_height != desc.Height
+                || comp.overlay_tex.is_none())
+                && !rebuild_overlay_texture(comp, desc.Width, desc.Height)
             {
                 return;
             }
-
-            // Copy RGBA8 canvas rows into mapped D3D12 upload buffer (256B-aligned row pitch).
-            if comp.upload_mapped.is_null() || pixels_len < (width as usize * height as usize * 4) {
+            if comp.upload_mapped.is_null() {
                 return;
             }
-            let src_stride = (width as usize) * 4;
-            let dst_stride = comp.upload_row_pitch as usize;
-            for row in 0..(height as usize) {
-                ptr::copy_nonoverlapping(
-                    pixels_ptr.add(row * src_stride),
-                    comp.upload_mapped.add(row * dst_stride),
-                    src_stride,
-                );
-            }
+
+            let need_initial_upload = !comp.tex_in_srv_state;
+            let live_cam = super::LIVE_CAMERA_SOURCE
+                .get()
+                .and_then(|m| m.try_lock().ok().and_then(|g| *g))
+                .and_then(|(base, w3d)| super::read_live_camera_snapshot(base, &w3d, true));
+
+            // Render Design #2 software canvas ONLY when the UI dirty-fingerprint changed
+            // (or on initial/post-resize upload), skipping BOTH CPU rasterization AND the
+            // multi-MB GPU upload completely on idle frames!
+            let (width, height, want_cursor, do_gpu_upload) = {
+                let Ok(mut st) = overlay_state_lock().try_lock() else {
+                    return;
+                };
+                st.ui.poll_directory_results();
+                let mut hud = st.hud.clone();
+                hud.fps = super::MEASURED_FPS.load(std::sync::atomic::Ordering::Relaxed);
+                if let Some(cam) = live_cam {
+                    hud.camera = Some(cam);
+                }
+                let SharedOverlayState { ui, canvas, .. } = &mut *st;
+                let prev_phys = (canvas.phys_width, canvas.phys_height);
+                canvas.resize_physical(desc.Width, desc.Height);
+                if prev_phys != (canvas.phys_width, canvas.phys_height) {
+                    crate::diag_log::log(
+                        "swapchain_ready",
+                        &format!(
+                            "physical={}x{} logical={}x{} dpi_scale={:.2}",
+                            canvas.phys_width,
+                            canvas.phys_height,
+                            canvas.width,
+                            canvas.height,
+                            canvas.dpi_scale
+                        ),
+                    );
+                }
+                let dirty = ui.render_if_dirty(canvas, &hud, need_initial_upload);
+                let mut uploaded = false;
+                if dirty {
+                    // Ensure any prior CopyTextureRegion reading from `upload_buf` has completed
+                    // before overwriting the mapped upload buffer.
+                    if comp.last_upload_fence_value != 0 {
+                        wait_for_fence_value(
+                            &comp.fence,
+                            comp.fence_event,
+                            comp.last_upload_fence_value,
+                        );
+                    }
+                    let w = canvas.phys_width as usize;
+                    let h = canvas.phys_height as usize;
+                    let src_stride = w * 4;
+                    let dst_stride = comp.upload_row_pitch as usize;
+                    if canvas.pixels.len() >= w * h * 4 && dst_stride >= src_stride {
+                        for row in 0..h {
+                            ptr::copy_nonoverlapping(
+                                canvas.pixels.as_ptr().add(row * src_stride),
+                                comp.upload_mapped.add(row * dst_stride),
+                                src_stride,
+                            );
+                        }
+                        uploaded = true;
+                    }
+                }
+                super::sync_overlay_ui_flags(ui);
+                (canvas.phys_width, canvas.phys_height, ui.captures_input(), uploaded)
+            };
+            sync_cursor_visibility(
+                want_cursor || super::NUI_HAS_CURSOR.load(std::sync::atomic::Ordering::Acquire),
+            );
 
             let bb_idx = sc3.GetCurrentBackBufferIndex() as usize;
-            let Some(bb) = comp.backbuffers.get(bb_idx) else {
+            if bb_idx >= comp.backbuffers.len()
+                || bb_idx >= comp.cmd_allocs.len()
+                || bb_idx >= comp.frame_fence_values.len()
+            {
                 return;
-            };
+            }
+            // Wait ONLY if this specific backbuffer's command allocator is still in flight on the GPU.
+            let pending_fence = comp.frame_fence_values[bb_idx];
+            if pending_fence != 0 {
+                wait_for_fence_value(&comp.fence, comp.fence_event, pending_fence);
+            }
+
+            let bb = &comp.backbuffers[bb_idx];
+            let cmd_alloc = &comp.cmd_allocs[bb_idx];
             let Some(ref tex) = comp.overlay_tex else {
                 return;
             };
@@ -951,66 +1147,73 @@ mod d3d12_backend {
                 return;
             };
 
-            if comp.cmd_alloc.Reset().is_err() {
+            if cmd_alloc.Reset().is_err() {
                 return;
             }
-            if comp
-                .cmd_list
-                .Reset(&comp.cmd_alloc, Some(&comp.pso))
-                .is_err()
-            {
+            if comp.cmd_list.Reset(cmd_alloc, Some(&comp.pso)).is_err() {
                 return;
             }
 
-            let tex_before = if comp.tex_in_srv_state {
-                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
-            } else {
-                D3D12_RESOURCE_STATE_COMMON
-            };
-            let b_tex_copy = transition_barrier(tex, tex_before, D3D12_RESOURCE_STATE_COPY_DEST);
-            comp.cmd_list.ResourceBarrier(&[b_tex_copy]);
+            if do_gpu_upload {
+                let tex_before = if comp.tex_in_srv_state {
+                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+                } else {
+                    D3D12_RESOURCE_STATE_COMMON
+                };
+                let b_tex_copy = transition_barrier(tex, tex_before, D3D12_RESOURCE_STATE_COPY_DEST);
+                record_transition_barriers(&comp.cmd_list, [b_tex_copy]);
 
-            let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::ManuallyDrop::new(Some(tex.clone())),
-                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                    SubresourceIndex: 0,
-                },
-            };
-            let src_loc = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::ManuallyDrop::new(Some(upload.clone())),
-                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                        Offset: 0,
-                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-                            Width: width,
-                            Height: height,
-                            Depth: 1,
-                            RowPitch: comp.upload_row_pitch,
+                let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::ManuallyDrop::new(Some(tex.clone())),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        SubresourceIndex: 0,
+                    },
+                };
+                let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::ManuallyDrop::new(Some(upload.clone())),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                                Width: width,
+                                Height: height,
+                                Depth: 1,
+                                RowPitch: comp.upload_row_pitch,
+                            },
                         },
                     },
-                },
-            };
-            comp.cmd_list
-                .CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None);
-            // Release ManuallyDrop clones after CopyTextureRegion.
-            let _ = std::mem::ManuallyDrop::into_inner(dst_loc.pResource);
-            let _ = std::mem::ManuallyDrop::into_inner(src_loc.pResource);
+                };
+                comp.cmd_list
+                    .CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None);
+                // Release ManuallyDrop clones after CopyTextureRegion.
+                let _ = std::mem::ManuallyDrop::into_inner(dst_loc.pResource);
+                let _ = std::mem::ManuallyDrop::into_inner(src_loc.pResource);
 
-            let b_tex_srv = transition_barrier(
-                tex,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-            );
-            let b_bb_rtv = transition_barrier(
-                bb,
-                D3D12_RESOURCE_STATE_PRESENT,
-                D3D12_RESOURCE_STATE_RENDER_TARGET,
-            );
-            comp.cmd_list.ResourceBarrier(&[b_tex_srv, b_bb_rtv]);
-            comp.tex_in_srv_state = true;
+                let b_tex_srv = transition_barrier(
+                    tex,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                );
+                let b_bb_rtv = transition_barrier(
+                    bb,
+                    D3D12_RESOURCE_STATE_PRESENT,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                );
+                record_transition_barriers(&comp.cmd_list, [b_tex_srv, b_bb_rtv]);
+                comp.tex_in_srv_state = true;
+            } else {
+                // Idle frame fast-path: `overlay_tex` is already in PIXEL_SHADER_RESOURCE with
+                // identical pixels — skip CPU raster, memcpy, and CopyTextureRegion completely!
+                let b_bb_rtv = transition_barrier(
+                    bb,
+                    D3D12_RESOURCE_STATE_PRESENT,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                );
+                record_transition_barriers(&comp.cmd_list, [b_bb_rtv]);
+            }
 
             let rtv_start = comp.rtv_heap.GetCPUDescriptorHandleForHeapStart();
             let rtv = D3D12_CPU_DESCRIPTOR_HANDLE {
@@ -1021,16 +1224,16 @@ mod d3d12_backend {
             let vp = D3D12_VIEWPORT {
                 TopLeftX: 0.0,
                 TopLeftY: 0.0,
-                Width: width as f32,
-                Height: height as f32,
+                Width: desc.Width as f32,
+                Height: desc.Height as f32,
                 MinDepth: 0.0,
                 MaxDepth: 1.0,
             };
             let sc_rect = RECT {
                 left: 0,
                 top: 0,
-                right: width as i32,
-                bottom: height as i32,
+                right: desc.Width as i32,
+                bottom: desc.Height as i32,
             };
             comp.cmd_list.RSSetViewports(&[vp]);
             comp.cmd_list.RSSetScissorRects(&[sc_rect]);
@@ -1045,12 +1248,69 @@ mod d3d12_backend {
                 .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             comp.cmd_list.DrawInstanced(3, 1, 0, 0);
 
-            let b_bb_pres = transition_barrier(
-                bb,
-                D3D12_RESOURCE_STATE_RENDER_TARGET,
-                D3D12_RESOURCE_STATE_PRESENT,
-            );
-            comp.cmd_list.ResourceBarrier(&[b_bb_pres]);
+            let qa_capture_req = poll_qa_capture_request();
+            let mut qa_readback: Option<(ID3D12Resource, u32, u32, u32, DXGI_FORMAT, std::path::PathBuf)> =
+                None;
+            if let Some(out_path) = qa_capture_req {
+                let row_pitch = (desc.Width * 4).div_ceil(256) * 256;
+                let total_bytes = u64::from(row_pitch) * u64::from(desc.Height);
+                if let Ok(rb) = create_readback_buffer(&comp.device, total_bytes) {
+                    let b_bb_src = transition_barrier(
+                        bb,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    );
+                    record_transition_barriers(&comp.cmd_list, [b_bb_src]);
+                    let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::ManuallyDrop::new(Some(rb.clone())),
+                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                            PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                                Offset: 0,
+                                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                    Format: desc.Format,
+                                    Width: desc.Width,
+                                    Height: desc.Height,
+                                    Depth: 1,
+                                    RowPitch: row_pitch,
+                                },
+                            },
+                        },
+                    };
+                    let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::ManuallyDrop::new(Some(bb.clone())),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                            SubresourceIndex: 0,
+                        },
+                    };
+                    comp.cmd_list
+                        .CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None);
+                    let _ = std::mem::ManuallyDrop::into_inner(dst_loc.pResource);
+                    let _ = std::mem::ManuallyDrop::into_inner(src_loc.pResource);
+                    let b_bb_pres = transition_barrier(
+                        bb,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_PRESENT,
+                    );
+                    record_transition_barriers(&comp.cmd_list, [b_bb_pres]);
+                    qa_readback = Some((rb, desc.Width, desc.Height, row_pitch, desc.Format, out_path));
+                } else {
+                    let b_bb_pres = transition_barrier(
+                        bb,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        D3D12_RESOURCE_STATE_PRESENT,
+                    );
+                    record_transition_barriers(&comp.cmd_list, [b_bb_pres]);
+                }
+            } else {
+                let b_bb_pres = transition_barrier(
+                    bb,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    D3D12_RESOURCE_STATE_PRESENT,
+                );
+                record_transition_barriers(&comp.cmd_list, [b_bb_pres]);
+            }
             if comp.cmd_list.Close().is_err() {
                 return;
             }
@@ -1058,16 +1318,211 @@ mod d3d12_backend {
             let list_base: ID3D12CommandList = comp.cmd_list.clone().into();
             queue.ExecuteCommandLists(&[Some(list_base)]);
 
+            // Signal per-backbuffer fence asynchronously (zero synchronous pipeline drain!).
             comp.fence_value = comp.fence_value.wrapping_add(1);
-            if queue.Signal(&comp.fence, comp.fence_value).is_ok()
-                && comp.fence.GetCompletedValue() < comp.fence_value
-                && comp
-                    .fence
-                    .SetEventOnCompletion(comp.fence_value, comp.fence_event)
-                    .is_ok()
-            {
-                let _ = WaitForSingleObject(comp.fence_event, INFINITE);
+            if comp.fence_value == 0 {
+                comp.fence_value = 1;
             }
+            if queue.Signal(&comp.fence, comp.fence_value).is_ok() {
+                comp.frame_fence_values[bb_idx] = comp.fence_value;
+                if do_gpu_upload {
+                    comp.last_upload_fence_value = comp.fence_value;
+                }
+                if let Some((rb, rw, rh, pitch, fmt, out_path)) = qa_readback {
+                    wait_for_fence_value(&comp.fence, comp.fence_event, comp.fence_value);
+                    save_readback_bmp(&rb, rw, rh, pitch, fmt, &out_path);
+                }
+            }
+        }
+    }
+
+    unsafe fn wait_for_fence_value(fence: &ID3D12Fence, fence_event: HANDLE, target_value: u64) {
+        if target_value == 0 {
+            return;
+        }
+        // SAFETY: `fence` and `fence_event` are valid D3D12/Win32 handles owned by `GpuCompositor`.
+        unsafe {
+            if fence.GetCompletedValue() < target_value
+                && fence.SetEventOnCompletion(target_value, fence_event).is_ok()
+            {
+                let _ = WaitForSingleObject(fence_event, INFINITE);
+            }
+        }
+    }
+
+    fn qa_capture_dir() -> Option<&'static std::path::PathBuf> {
+        static DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+        DIR.get_or_init(|| {
+            let raw = std::env::var_os("AMERICASM_QA_CAPTURE_DIR")?;
+            if raw.is_empty() {
+                return None;
+            }
+            let p = std::path::PathBuf::from(raw);
+            let safe = crate::sp_isolation::guard_mp_write_path(&p.join("probe.bmp")).ok()?;
+            safe.parent().map(std::path::Path::to_path_buf)
+        })
+        .as_ref()
+    }
+
+    fn poll_qa_capture_request() -> Option<std::path::PathBuf> {
+        let dir = qa_capture_dir()?;
+        static LAST_POLL: OnceLock<Mutex<std::time::Instant>> = OnceLock::new();
+        let now = std::time::Instant::now();
+        let mut last = LAST_POLL
+            .get_or_init(|| Mutex::new(now - std::time::Duration::from_secs(1)))
+            .try_lock()
+            .ok()?;
+        if now.duration_since(*last) < std::time::Duration::from_millis(150) {
+            return None;
+        }
+        *last = now;
+        drop(last);
+
+        let req_path = dir.join("capture.req");
+        let raw_label = std::fs::read_to_string(&req_path).ok()?;
+        let _ = std::fs::remove_file(&req_path);
+        let label: String = raw_label
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .take(64)
+            .collect();
+        if label.is_empty() {
+            return None;
+        }
+        let out = dir.join(format!("{label}.bmp"));
+        crate::sp_isolation::guard_mp_write_path(&out).ok()
+    }
+
+    unsafe fn create_readback_buffer(
+        device: &ID3D12Device,
+        byte_size: u64,
+    ) -> windows::core::Result<ID3D12Resource> {
+        let heap_props = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_READBACK,
+            ..Default::default()
+        };
+        let buf_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: byte_size,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut out: Option<ID3D12Resource> = None;
+        // SAFETY: `device` is a valid D3D12 device and `buf_desc` describes a linear readback buffer.
+        unsafe {
+            device.CreateCommittedResource(
+                &heap_props,
+                D3D12_HEAP_FLAG_NONE,
+                &buf_desc,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                None,
+                &mut out,
+            )?;
+        }
+        out.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))
+    }
+
+    unsafe fn save_readback_bmp(
+        rb: &ID3D12Resource,
+        width: u32,
+        height: u32,
+        row_pitch: u32,
+        fmt: DXGI_FORMAT,
+        out_path: &std::path::Path,
+    ) {
+        let mut mapped: *mut c_void = ptr::null_mut();
+        // SAFETY: `rb` is a committed READBACK buffer whose GPU copy fence has completed.
+        if unsafe { rb.Map(0, None, Some(&mut mapped)) }.is_err() || mapped.is_null() {
+            return;
+        }
+        let w = width as usize;
+        let h = height as usize;
+        let pitch = row_pitch as usize;
+        let bmp_row_stride = (w * 3).div_ceil(4) * 4;
+        let img_bytes = bmp_row_stride * h;
+        let file_size = 54 + img_bytes;
+        let mut bmp = Vec::with_capacity(file_size);
+        // 14-byte BITMAPFILEHEADER
+        bmp.extend_from_slice(b"BM");
+        bmp.extend_from_slice(&(file_size as u32).to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&54u32.to_le_bytes());
+        // 40-byte BITMAPINFOHEADER (negative height = top-down scanlines)
+        bmp.extend_from_slice(&40u32.to_le_bytes());
+        bmp.extend_from_slice(&(width as i32).to_le_bytes());
+        bmp.extend_from_slice(&(-(height as i32)).to_le_bytes());
+        bmp.extend_from_slice(&1u16.to_le_bytes()); // planes
+        bmp.extend_from_slice(&24u16.to_le_bytes()); // 24bpp BGR
+        bmp.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+        bmp.extend_from_slice(&(img_bytes as u32).to_le_bytes());
+        bmp.extend_from_slice(&2835i32.to_le_bytes());
+        bmp.extend_from_slice(&2835i32.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+
+        let is_bgra = fmt == DXGI_FORMAT_B8G8R8A8_UNORM || fmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+        let is_r10g10b10a2 = fmt == DXGI_FORMAT_R10G10B10A2_UNORM;
+        let _is_rgba = fmt == DXGI_FORMAT_R8G8B8A8_UNORM || fmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+        let pad = bmp_row_stride - w * 3;
+        let src_base = mapped.cast::<u8>();
+        for y in 0..h {
+            // SAFETY: `y * pitch + w * 4 <= total_bytes` of mapped readback buffer.
+            let row = unsafe { std::slice::from_raw_parts(src_base.add(y * pitch), w * 4) };
+            for x in 0..w {
+                let p = x * 4;
+                let (b, g, r) = if is_bgra {
+                    (row[p], row[p + 1], row[p + 2])
+                } else if is_r10g10b10a2 {
+                    let v = u32::from_le_bytes([row[p], row[p + 1], row[p + 2], row[p + 3]]);
+                    let r10 = ((v & 0x3FF) * 255 / 1023) as u8;
+                    let g10 = (((v >> 10) & 0x3FF) * 255 / 1023) as u8;
+                    let b10 = (((v >> 20) & 0x3FF) * 255 / 1023) as u8;
+                    (b10, g10, r10)
+                } else {
+                    (row[p + 2], row[p + 1], row[p])
+                };
+                bmp.push(b);
+                bmp.push(g);
+                bmp.push(r);
+            }
+            if pad > 0 {
+                bmp.resize(bmp.len() + pad, 0);
+            }
+        }
+        unsafe { rb.Unmap(0, None) };
+        if let Some(parent) = out_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let ok = std::fs::write(out_path, &bmp).is_ok();
+        crate::diag_log::log(
+            "qa_capture",
+            &format!("ok={ok} path={} size={width}x{height} fmt={}", out_path.display(), fmt.0),
+        );
+    }
+
+    unsafe fn release_transition_barrier(barrier: D3D12_RESOURCE_BARRIER) {
+        debug_assert_eq!(barrier.Type, D3D12_RESOURCE_BARRIER_TYPE_TRANSITION);
+        // SAFETY: `barrier` was created by `transition_barrier` with the `Transition` union variant.
+        let trans = std::mem::ManuallyDrop::into_inner(unsafe { barrier.Anonymous.Transition });
+        let _ = std::mem::ManuallyDrop::into_inner(trans.pResource);
+    }
+
+    unsafe fn record_transition_barriers<const N: usize>(
+        cmd_list: &ID3D12GraphicsCommandList,
+        barriers: [D3D12_RESOURCE_BARRIER; N],
+    ) {
+        // SAFETY: `cmd_list` is open and every barrier was created by `transition_barrier`.
+        unsafe { cmd_list.ResourceBarrier(&barriers) };
+        for barrier in barriers {
+            unsafe { release_transition_barrier(barrier) };
         }
     }
 
@@ -1119,14 +1574,19 @@ mod d3d12_backend {
         rtv_format: DXGI_FORMAT,
         buffer_count: u32,
     ) -> Option<GpuCompositor> {
-        let cmd_alloc: ID3D12CommandAllocator = unsafe {
-            device
-                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
-                .ok()?
-        };
+        let alloc_count = buffer_count.max(2) as usize;
+        let mut cmd_allocs = Vec::with_capacity(alloc_count);
+        for _ in 0..alloc_count {
+            let alloc: ID3D12CommandAllocator = unsafe {
+                device
+                    .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                    .ok()?
+            };
+            cmd_allocs.push(alloc);
+        }
         let cmd_list: ID3D12GraphicsCommandList = unsafe {
             device
-                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &cmd_alloc, None)
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &cmd_allocs[0], None)
                 .ok()?
         };
         unsafe {
@@ -1276,7 +1736,9 @@ mod d3d12_backend {
         Some(GpuCompositor {
             device_raw,
             device: device.clone(),
-            cmd_alloc,
+            cmd_allocs,
+            frame_fence_values: vec![0; alloc_count],
+            last_upload_fence_value: 0,
             cmd_list,
             fence,
             fence_value: 0,
@@ -1304,6 +1766,16 @@ mod d3d12_backend {
         buffer_count: u32,
     ) -> bool {
         comp.backbuffers.clear();
+        let needed = buffer_count as usize;
+        while comp.cmd_allocs.len() < needed {
+            let Ok(alloc): Result<ID3D12CommandAllocator, _> =
+                (unsafe { comp.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) })
+            else {
+                return false;
+            };
+            comp.cmd_allocs.push(alloc);
+            comp.frame_fence_values.push(0);
+        }
         // The heap was sized for the swapchain seen at creation; grow it before writing past it
         // (d3d12-01). RTV heaps are CPU-only, so dropping the old one is safe once recorded.
         if unsafe { comp.rtv_heap.GetDesc() }.NumDescriptors < buffer_count {
@@ -1336,6 +1808,13 @@ mod d3d12_backend {
     }
 
     unsafe fn rebuild_overlay_texture(comp: &mut GpuCompositor, width: u32, height: u32) -> bool {
+        if comp.fence_value != 0 {
+            // SAFETY: ensure GPU is no longer reading the previous overlay texture or upload buffer.
+            unsafe {
+                wait_for_fence_value(&comp.fence, comp.fence_event, comp.fence_value);
+            }
+            comp.last_upload_fence_value = 0;
+        }
         if let Some(ref up) = comp.upload_buf
             && !comp.upload_mapped.is_null()
         {
@@ -1459,6 +1938,82 @@ mod d3d12_backend {
         comp.upload_row_pitch = row_pitch;
         true
     }
+
+    #[cfg(test)]
+    pub fn assert_transition_barrier_zero_com_leak() {
+        // SAFETY: creates a temporary D3D12 device and 256-byte upload buffer solely to verify
+        // that `transition_barrier` + `release_transition_barrier` preserves exact COM refcount.
+        unsafe {
+            let mut device: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut device).is_err() {
+                return;
+            }
+            let Some(device) = device else {
+                return;
+            };
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_UPLOAD,
+                ..Default::default()
+            };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 256,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: D3D12_RESOURCE_FLAG_NONE,
+                ..Default::default()
+            };
+            let mut res: Option<ID3D12Resource> = None;
+            if device
+                .CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                    None,
+                    &mut res,
+                )
+                .is_err()
+            {
+                return;
+            }
+            let Some(res) = res else {
+                return;
+            };
+
+            let measure_refcount = |r: &ID3D12Resource| -> u32 {
+                let raw = r.as_raw();
+                let vtbl = *(raw as *const *const usize);
+                let add_ref: unsafe extern "system" fn(*mut c_void) -> u32 =
+                    std::mem::transmute(*vtbl.add(1));
+                let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+                    std::mem::transmute(*vtbl.add(2));
+                let _ = add_ref(raw);
+                release(raw)
+            };
+
+            let rc_before = measure_refcount(&res);
+            for _ in 0..64 {
+                let b = transition_barrier(
+                    &res,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                );
+                release_transition_barrier(b);
+            }
+            let rc_after = measure_refcount(&res);
+            assert_eq!(
+                rc_after, rc_before,
+                "transition_barrier leaked COM refcounts: before={rc_before}, after={rc_after}"
+            );
+        }
+    }
 }
 
 fn on_present_detour(regs: &mut HookRegs, _user: usize) {
@@ -1573,6 +2128,16 @@ pub fn uninstall_overlay_hooks() {
     d3d12_backend::shutdown_gpu_resources();
 }
 
+#[cfg(all(test, windows, target_arch = "x86_64"))]
+mod d3d12_regression_tests {
+    use super::d3d12_backend;
+
+    #[test]
+    fn transition_barrier_release_does_not_leak_com_refcount() {
+        d3d12_backend::assert_transition_barrier_zero_com_leak();
+    }
+}
+
 #[cfg(test)]
 mod nui_emergency_release_tests {
     use std::sync::atomic::Ordering;
@@ -1595,5 +2160,28 @@ mod nui_emergency_release_tests {
         assert!(cmds.contains(&OverlayCommand::EmergencyReleaseNuiFocus));
         // Delivered exactly once.
         assert!(!drain_pending_commands().contains(&OverlayCommand::EmergencyReleaseNuiFocus));
+    }
+
+    #[test]
+    fn creator_open_and_input_capture_flags_never_flap_under_present_lock_contention() {
+        super::notify_entered_world();
+        super::notify_character_required("TestChar");
+        assert!(super::is_creator_open());
+        assert!(super::is_overlay_capturing_input());
+
+        // Hold `overlay_state_lock()` like the D3D12 Present thread rasterizing a dirty frame.
+        let held = overlay_state_lock().lock().expect("overlay lock");
+        assert!(
+            super::is_creator_open(),
+            "is_creator_open must stay true under Present lock contention"
+        );
+        assert!(
+            super::is_overlay_capturing_input(),
+            "is_overlay_capturing_input must stay true under Present lock contention"
+        );
+        drop(held);
+
+        super::notify_character_ready();
+        assert!(!super::is_creator_open());
     }
 }

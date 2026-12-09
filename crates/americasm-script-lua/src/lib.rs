@@ -25,16 +25,16 @@ use americasm_proto::{
 };
 use americasm_resources::ResourceBundle;
 use americasm_scripting::{
-    AceEngine, CapabilitiesManifest, CapabilityPolicy, ClientWorldOp, ConvarStore,
-    DEFAULT_RPC_TIMEOUT_MS, DbBridge, DbRow, DbValue, DeferralAction, DeferralKind, DisposalReport,
-    EVENT_RPC_REQUEST, EVENT_RPC_RESPONSE, EconomyBridge, HttpBridge, LocalPlayerSnapshot,
-    MAX_BLIPS_PER_RESOURCE, MAX_DB_CELL_BYTES, MAX_DB_PARAMS, MAX_MARKERS_PER_RESOURCE,
-    MAX_RPC_TIMEOUT_MS, MAX_WORLD_TEXTS_PER_RESOURCE, OutboundEvent, RESERVED_SYSTEM_EVENT_PREFIX,
-    ResourceCapability, ResourceMetrics, RoutingBucketOp, ScriptError, ScriptEvent, ScriptHostApi,
-    ScriptRuntime, ScriptSide, ScriptValue, ServerWorldOp, SpawnServerPedOpts, SpawnVehicleOpts,
-    SpawnWorldPropOpts,
-    normalize_control_name, resource_db_table_prefix, validate_convar_key,
-    validate_economy_account_name, validate_resource_sql,
+    AceEngine, CONVAR_GAMETYPE, CONVAR_MAPNAME, CapabilitiesManifest, CapabilityPolicy,
+    ClientWorldOp, ConVarScope, ConVarStore, DEFAULT_RPC_TIMEOUT_MS, DbBridge, DbRow, DbValue,
+    DeferralAction, DeferralKind, DisposalReport, EVENT_RPC_REQUEST, EVENT_RPC_RESPONSE,
+    EconomyBridge, EntityOrphanMode, HttpBridge, InMemoryKvpStore, KvpBridge, KvpFindHandleTable,
+    KvpValue, LocalPlayerSnapshot, MAX_BLIPS_PER_RESOURCE, MAX_DB_CELL_BYTES, MAX_DB_PARAMS,
+    MAX_MARKERS_PER_RESOURCE, MAX_RPC_TIMEOUT_MS, MAX_WORLD_TEXTS_PER_RESOURCE, OutboundEvent,
+    RESERVED_SYSTEM_EVENT_PREFIX, ResourceCapability, ResourceMetrics, RoutingBucketOp,
+    ScriptError, ScriptEvent, ScriptHostApi, ScriptRuntime, ScriptSide, ScriptValue, ServerWorldOp,
+    SpawnServerPedOpts, SpawnVehicleOpts, SpawnWorldPropOpts, normalize_control_name,
+    resource_db_table_prefix, validate_convar_key, validate_economy_account_name, validate_resource_sql,
 };
 use mlua::{Function, Lua, MultiValue, RegistryKey, Table, Thread, ThreadStatus, Value};
 
@@ -249,6 +249,7 @@ struct BridgeState {
     player_count: usize,
     player_positions: HashMap<PlayerId, [f32; 3]>,
     player_identifiers: HashMap<PlayerId, String>,
+    player_federated_identities: HashMap<PlayerId, Vec<String>>,
     player_headings: HashMap<PlayerId, f32>,
     player_healths: HashMap<PlayerId, f32>,
     player_in_vehicle: HashSet<PlayerId>,
@@ -257,7 +258,7 @@ struct BridgeState {
     shop_zones: Arc<[ShopZone]>,
     shop_zones_version: Option<u64>,
     bag_cache: BTreeMap<BagTarget, HashMap<String, (BagValue, bool)>>,
-    convars: ConvarStore,
+    convars: ConVarStore,
     blips: BTreeMap<u32, Arc<str>>,
     next_blip_id: u32,
     world_markers: BTreeMap<u32, Arc<str>>,
@@ -270,6 +271,8 @@ struct BridgeState {
     db_bridge: Option<Arc<dyn DbBridge>>,
     http_bridge: Option<Arc<dyn HttpBridge>>,
     economy_bridge: Option<Arc<dyn EconomyBridge>>,
+    kvp_bridge: Arc<dyn KvpBridge>,
+    kvp_find_handles: KvpFindHandleTable,
     ace_engine: Arc<Mutex<AceEngine>>,
     capability_policy: CapabilityPolicy,
     resource_caps: HashMap<String, (u32, CapabilitiesManifest)>,
@@ -281,7 +284,7 @@ struct BridgeState {
     outbound_events: Vec<OutboundEvent>,
     bag_writes: Vec<(Arc<str>, BagTarget, String, BagValue, bool)>,
     pending_bag_changes: Vec<(BagTarget, String, BagValue, bool)>,
-    convar_writes: Vec<(Arc<str>, String, String, bool)>,
+    convar_writes: Vec<(Arc<str>, String, String, ConVarScope)>,
     commands: Vec<(Arc<str>, String, bool)>,
     key_mappings: Vec<(Arc<str>, String, String, String, String)>,
     blip_ops: Vec<BlipOp>,
@@ -308,6 +311,7 @@ impl Default for BridgeState {
             player_count: 0,
             player_positions: HashMap::new(),
             player_identifiers: HashMap::new(),
+            player_federated_identities: HashMap::new(),
             player_headings: HashMap::new(),
             player_healths: HashMap::new(),
             player_in_vehicle: HashSet::new(),
@@ -316,7 +320,7 @@ impl Default for BridgeState {
             shop_zones: Arc::from([]),
             shop_zones_version: None,
             bag_cache: BTreeMap::new(),
-            convars: ConvarStore::new(),
+            convars: ConVarStore::new(),
             blips: BTreeMap::new(),
             next_blip_id: 1,
             world_markers: BTreeMap::new(),
@@ -329,6 +333,8 @@ impl Default for BridgeState {
             db_bridge: None,
             http_bridge: None,
             economy_bridge: None,
+            kvp_bridge: Arc::new(InMemoryKvpStore::default()),
+            kvp_find_handles: KvpFindHandleTable::new(),
             ace_engine: Arc::new(Mutex::new(AceEngine::new())),
             capability_policy: CapabilityPolicy::default(),
             resource_caps: HashMap::new(),
@@ -433,6 +439,9 @@ impl BridgeState {
         if let Some(db) = host.db_bridge() {
             self.db_bridge = Some(db);
         }
+        if let Some(kvp) = host.kvp_bridge() {
+            self.kvp_bridge = kvp;
+        }
         if let Some(http) = host.http_bridge() {
             self.http_bridge = Some(http);
         }
@@ -496,8 +505,8 @@ impl BridgeState {
                 self.record_bag_change(target, &k, BagValue::Null, rep);
             }
         }
-        for (key, val, replicated) in host.convars_snapshot() {
-            let _ = self.convars.set(&key, &val, replicated);
+        for (key, val, scope) in host.convars_scoped_snapshot() {
+            let _ = self.convars.set_scoped(&key, &val, scope);
         }
         let ids = host.player_identifiers_snapshot();
         if !ids.is_empty() {
@@ -513,10 +522,10 @@ impl BridgeState {
         res: &Arc<str>,
         name: &str,
         value: &str,
-        replicated: bool,
+        scope: ConVarScope,
     ) -> Result<(), ScriptError> {
         let norm_key = validate_convar_key(name)?;
-        self.convars.set(&norm_key, value, replicated)?;
+        self.convars.set_scoped(&norm_key, value, scope)?;
         if let Some(existing) = self
             .convar_writes
             .iter_mut()
@@ -524,10 +533,10 @@ impl BridgeState {
         {
             existing.0 = Arc::clone(res);
             existing.2 = value.to_owned();
-            existing.3 = replicated;
+            existing.3 = scope;
         } else {
             self.convar_writes
-                .push((Arc::clone(res), norm_key, value.to_owned(), replicated));
+                .push((Arc::clone(res), norm_key, value.to_owned(), scope));
         }
         Ok(())
     }
@@ -656,8 +665,8 @@ impl BridgeState {
         for (res, target, key, val, rep) in self.bag_writes.drain(..) {
             host.set_state_bag(&res, target, &key, val, rep)?;
         }
-        for (res, key, val, rep) in self.convar_writes.drain(..) {
-            host.set_convar(&res, &key, &val, rep)?;
+        for (res, key, val, scope) in self.convar_writes.drain(..) {
+            host.set_convar_scoped(&res, &key, &val, scope)?;
         }
         for op in self.blip_ops.drain(..) {
             match op {
@@ -827,6 +836,9 @@ impl BridgeState {
                 }
                 ServerWorldOp::DeleteServerPed { net_id } => {
                     let _ = host.delete_server_ped(&res, net_id)?;
+                }
+                ServerWorldOp::SetEntityOrphanMode { net_id, mode } => {
+                    host.set_entity_orphan_mode(&res, net_id, mode)?;
                 }
             }
         }
@@ -1056,6 +1068,12 @@ impl LuaScriptRuntime {
         self.bridge.lock().expect("bridge lock").db_bridge = bridge;
     }
 
+    /// Attaches a persistent per-resource [`KvpBridge`] (or resets to [`InMemoryKvpStore`]).
+    pub fn set_kvp_bridge(&self, bridge: Option<Arc<dyn KvpBridge>>) {
+        self.bridge.lock().expect("bridge lock").kvp_bridge =
+            bridge.unwrap_or_else(|| Arc::new(InMemoryKvpStore::default()));
+    }
+
     /// Attaches (or clears) an SSRF-safe outbound [`HttpBridge`] for server-side `PerformHttpRequest`.
     pub fn set_http_bridge(&self, bridge: Option<Arc<dyn HttpBridge>>) {
         self.bridge.lock().expect("bridge lock").http_bridge = bridge;
@@ -1091,6 +1109,7 @@ impl LuaScriptRuntime {
             br.blips.retain(|_, owner| owner.as_ref() != name);
             br.world_markers.retain(|_, owner| owner.as_ref() != name);
             br.world_texts.retain(|_, owner| owner.as_ref() != name);
+            br.kvp_find_handles.clear_resource(name);
             br.resource_caps.remove(name);
             br.commands.retain(|(res, _, _)| res.as_ref() != name);
             br.key_mappings
@@ -1152,6 +1171,7 @@ impl LuaScriptRuntime {
             br.blips.retain(|_, owner| owner.as_ref() != name);
             br.world_markers.retain(|_, owner| owner.as_ref() != name);
             br.world_texts.retain(|_, owner| owner.as_ref() != name);
+            br.kvp_find_handles.clear_resource(name);
             br.resource_caps.remove(name);
             let _ = br.ace_engine.lock().expect("ace lock").revoke_resource(name);
         }
@@ -1195,6 +1215,19 @@ impl LuaScriptRuntime {
         self.scratch_vms.clear();
         let guard = self.vms.lock().expect("vms lock");
         self.scratch_vms.extend(guard.values().cloned());
+    }
+
+    /// Returns `true` if any loaded resource VM has a handler registered for `name`.
+    pub fn has_event_handler(&self, name: &str) -> bool {
+        let vms: Vec<Arc<Mutex<ResourceVm>>> =
+            self.vms.lock().expect("vms lock").values().cloned().collect();
+        vms.iter().any(|vm_arc| {
+            let vm = vm_arc.lock().expect("vm lock");
+            let reg = vm.regs.lock().expect("local reg lock");
+            reg.event_handlers
+                .get(name)
+                .is_some_and(|keys| !keys.is_empty())
+        })
     }
 
     /// Pre-populates cached player positions & State Bag entries for synchronous Lua reads.
@@ -1286,6 +1319,14 @@ impl LuaScriptRuntime {
     /// Updates cached connected player cryptographic `cta:<hex>` identities for `GetPlayerIdentifier`.
     pub fn sync_player_identifiers(&self, identifiers: HashMap<PlayerId, String>) {
         self.bridge.lock().expect("bridge lock").player_identifiers = identifiers;
+    }
+
+    /// Updates cached connected player verified federated identity tokens for `GetPlayerIdentifiers`.
+    pub fn sync_player_federated_identities(&self, federated: HashMap<PlayerId, Vec<String>>) {
+        self.bridge
+            .lock()
+            .expect("bridge lock")
+            .player_federated_identities = federated;
     }
 
     /// Pre-populates cached ConVars for synchronous `GetConvar` / `GetConvarInt` reads.
@@ -1775,7 +1816,7 @@ impl LuaScriptRuntime {
 
         // 9c. ConVars API:
         //     `GetConvar(name, default)` & `GetConvarInt(name, default)` (shared)
-        //     `SetConvar(name, value)` & `SetConvarReplicated(name, value)` (server-only; nil on client!)
+        //     `SetConvar`, `SetConvarReplicated`, `SetConvarServerInfo` (server-only; nil on client!)
         {
             let bridge = self.bridge.clone();
             globals.set(
@@ -1809,7 +1850,7 @@ impl LuaScriptRuntime {
                         bridge
                             .lock()
                             .expect("bridge lock")
-                            .write_convar(&res, &name, &val_str, false)
+                            .write_convar(&res, &name, &val_str, ConVarScope::ServerOnly)
                             .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
                         Ok(())
                     })?,
@@ -1825,12 +1866,205 @@ impl LuaScriptRuntime {
                         bridge
                             .lock()
                             .expect("bridge lock")
-                            .write_convar(&res, &name, &val_str, true)
+                            .write_convar(&res, &name, &val_str, ConVarScope::Replicated)
                             .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
                         Ok(())
                     })?,
                 )?;
             }
+            {
+                let res = Arc::clone(&res_arc);
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "SetConvarServerInfo",
+                    lua.create_function(move |_, (name, raw_val): (String, Value)| {
+                        let val_str = parse_lua_convar_value(raw_val)?;
+                        bridge
+                            .lock()
+                            .expect("bridge lock")
+                            .write_convar(&res, &name, &val_str, ConVarScope::ServerInfo)
+                            .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                        Ok(())
+                    })?,
+                )?;
+            }
+            {
+                let res = Arc::clone(&res_arc);
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "SetGameType",
+                    lua.create_function(move |_, raw_name: Value| {
+                        let val_str = parse_lua_convar_value(raw_name)?;
+                        bridge
+                            .lock()
+                            .expect("bridge lock")
+                            .write_convar(&res, CONVAR_GAMETYPE, &val_str, ConVarScope::ServerInfo)
+                            .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                        Ok(())
+                    })?,
+                )?;
+            }
+            {
+                let res = Arc::clone(&res_arc);
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "SetMapName",
+                    lua.create_function(move |_, raw_name: Value| {
+                        let val_str = parse_lua_convar_value(raw_name)?;
+                        bridge
+                            .lock()
+                            .expect("bridge lock")
+                            .write_convar(&res, CONVAR_MAPNAME, &val_str, ConVarScope::ServerInfo)
+                            .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                        Ok(())
+                    })?,
+                )?;
+            }
+        }
+
+        // 9d. Per-Resource Persistent KVP API (Server SQLite WAL + Client Isolated JSON):
+        //     Strictly namespaced by `res_arc` (Resource A can NEVER access Resource B's KVP!).
+        {
+            let res = Arc::clone(&res_arc);
+            let bridge = self.bridge.clone();
+            globals.set(
+                "GetResourceKvpString",
+                lua.create_function(move |_, key: String| {
+                    let kvp = bridge.lock().expect("bridge lock").kvp_bridge.clone();
+                    let val = kvp
+                        .get_kvp(&res, &key)
+                        .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                    Ok(val.map(|v| v.as_string()))
+                })?,
+            )?;
+        }
+        {
+            let res = Arc::clone(&res_arc);
+            let bridge = self.bridge.clone();
+            globals.set(
+                "GetResourceKvpInt",
+                lua.create_function(move |_, key: String| {
+                    let kvp = bridge.lock().expect("bridge lock").kvp_bridge.clone();
+                    let val = kvp
+                        .get_kvp(&res, &key)
+                        .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                    Ok(val.map_or(0_i64, |v| v.as_int()))
+                })?,
+            )?;
+        }
+        {
+            let res = Arc::clone(&res_arc);
+            let bridge = self.bridge.clone();
+            globals.set(
+                "GetResourceKvpFloat",
+                lua.create_function(move |_, key: String| {
+                    let kvp = bridge.lock().expect("bridge lock").kvp_bridge.clone();
+                    let val = kvp
+                        .get_kvp(&res, &key)
+                        .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                    Ok(val.map_or(0.0_f64, |v| v.as_float()))
+                })?,
+            )?;
+        }
+        {
+            let res = Arc::clone(&res_arc);
+            let bridge = self.bridge.clone();
+            globals.set(
+                "SetResourceKvp",
+                lua.create_function(move |_, (key, raw_val): (String, Value)| {
+                    let val_str = parse_lua_convar_value(raw_val)?;
+                    let kvp = bridge.lock().expect("bridge lock").kvp_bridge.clone();
+                    kvp.set_kvp(&res, &key, KvpValue::String(val_str))
+                        .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                    Ok(())
+                })?,
+            )?;
+        }
+        {
+            let res = Arc::clone(&res_arc);
+            let bridge = self.bridge.clone();
+            globals.set(
+                "SetResourceKvpInt",
+                lua.create_function(move |_, (key, raw_val): (String, i64)| {
+                    let kvp = bridge.lock().expect("bridge lock").kvp_bridge.clone();
+                    kvp.set_kvp(&res, &key, KvpValue::Int(raw_val))
+                        .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                    Ok(())
+                })?,
+            )?;
+        }
+        {
+            let res = Arc::clone(&res_arc);
+            let bridge = self.bridge.clone();
+            globals.set(
+                "SetResourceKvpFloat",
+                lua.create_function(move |_, (key, raw_val): (String, f64)| {
+                    let kvp = bridge.lock().expect("bridge lock").kvp_bridge.clone();
+                    kvp.set_kvp(&res, &key, KvpValue::Float(raw_val))
+                        .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                    Ok(())
+                })?,
+            )?;
+        }
+        {
+            let res = Arc::clone(&res_arc);
+            let bridge = self.bridge.clone();
+            globals.set(
+                "DeleteResourceKvp",
+                lua.create_function(move |_, key: String| {
+                    let kvp = bridge.lock().expect("bridge lock").kvp_bridge.clone();
+                    kvp.delete_kvp(&res, &key)
+                        .map_err(|e| mlua::Error::RuntimeError(e.to_string()))
+                })?,
+            )?;
+        }
+        {
+            let res = Arc::clone(&res_arc);
+            let bridge = self.bridge.clone();
+            globals.set(
+                "StartFindKvp",
+                lua.create_function(move |_, prefix: Option<String>| {
+                    let pref = prefix.unwrap_or_default();
+                    let kvp = bridge.lock().expect("bridge lock").kvp_bridge.clone();
+                    let keys = kvp
+                        .list_kvp_keys(&res, &pref)
+                        .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                    bridge
+                        .lock()
+                        .expect("bridge lock")
+                        .kvp_find_handles
+                        .start_find(&res, keys)
+                        .map_err(|e| mlua::Error::RuntimeError(e.to_string()))
+                })?,
+            )?;
+        }
+        {
+            let res = Arc::clone(&res_arc);
+            let bridge = self.bridge.clone();
+            globals.set(
+                "FindKvp",
+                lua.create_function(move |_, handle: i64| {
+                    Ok(bridge
+                        .lock()
+                        .expect("bridge lock")
+                        .kvp_find_handles
+                        .next_key(&res, handle))
+                })?,
+            )?;
+        }
+        {
+            let res = Arc::clone(&res_arc);
+            let bridge = self.bridge.clone();
+            globals.set(
+                "EndFindKvp",
+                lua.create_function(move |_, handle: i64| {
+                    Ok(bridge
+                        .lock()
+                        .expect("bridge lock")
+                        .kvp_find_handles
+                        .end_find(&res, handle))
+                })?,
+            )?;
         }
 
         // 10. `GetStateBag(bagName, key)` & `SetStateBag(bagName, key, val, [replicated])` + `GlobalState` proxy
@@ -2336,6 +2570,35 @@ impl LuaScriptRuntime {
                 )?;
             }
             {
+                let res = Arc::clone(&res_arc);
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "SetEntityOrphanMode",
+                    lua.create_function(move |_, (raw_nid, raw_mode): (i64, i64)| {
+                        let Ok(nid) = u32::try_from(raw_nid) else {
+                            return Ok(());
+                        };
+                        let Some(mode) = EntityOrphanMode::from_i64(raw_mode) else {
+                            return Err(mlua::Error::RuntimeError(format!(
+                                "SetEntityOrphanMode: invalid orphan mode {raw_mode} (expected 0, 1, or 2)"
+                            )));
+                        };
+                        let net_id = NetEntityId(nid);
+                        if !net_id.is_valid() {
+                            return Ok(());
+                        }
+                        let mut br = bridge.lock().expect("bridge lock");
+                        if br.world_ops.len() < MAX_PENDING_OPS {
+                            br.world_ops.push((
+                                Arc::clone(&res),
+                                ServerWorldOp::SetEntityOrphanMode { net_id, mode },
+                            ));
+                        }
+                        Ok(())
+                    })?,
+                )?;
+            }
+            {
                 let bridge = self.bridge.clone();
                 globals.set(
                     "GetPlayerIdentifier",
@@ -2353,6 +2616,39 @@ impl LuaScriptRuntime {
                             Some(id) if !id.is_empty() => Ok(Value::String(lua.create_string(id)?)),
                             _ => Ok(Value::Nil),
                         }
+                    })?,
+                )?;
+            }
+            {
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "GetPlayerIdentifiers",
+                    lua.create_function(move |lua, raw_pid: Value| {
+                        let tbl = lua.create_table()?;
+                        let Ok(pid) = parse_lua_player_id(raw_pid) else {
+                            return Ok(tbl);
+                        };
+                        let ids: Vec<String> = {
+                            let br = bridge.lock().expect("bridge lock");
+                            let mut out = Vec::new();
+                            if let Some(primary) = br.player_identifiers.get(&pid)
+                                && !primary.is_empty()
+                            {
+                                out.push(primary.clone());
+                            }
+                            if let Some(extra) = br.player_federated_identities.get(&pid) {
+                                for tok in extra {
+                                    if !tok.is_empty() && !out.contains(tok) {
+                                        out.push(tok.clone());
+                                    }
+                                }
+                            }
+                            out
+                        };
+                        for (idx, id) in ids.into_iter().enumerate() {
+                            tbl.set(idx + 1, id)?;
+                        }
+                        Ok(tbl)
                     })?,
                 )?;
             }
@@ -4849,6 +5145,45 @@ fn resume_hooked(
     res
 }
 
+impl LuaScriptRuntime {
+    /// Like [`ScriptRuntime::call_export`], but records `invoker` as the caller so the export
+    /// sees it through `GetInvokingResource()`. The JS/WASM export bridges use this so a
+    /// non-Lua resource is never mistaken for the host.
+    pub fn call_export_from(
+        &mut self,
+        invoker: Option<&str>,
+        resource: &str,
+        export: &str,
+        args: Vec<ScriptValue>,
+        host: &dyn ScriptHostApi,
+    ) -> Result<ScriptValue, ScriptError> {
+        self.bridge
+            .lock()
+            .expect("bridge lock")
+            .sync_from_host(host);
+        let vm_arc = self
+            .vms
+            .lock()
+            .expect("vms lock")
+            .get(resource)
+            .cloned()
+            .ok_or_else(|| ScriptError::ResourceNotLoaded(resource.to_owned()))?;
+        let res = {
+            let mut vm = vm_arc.lock().expect("vm lock");
+            vm.regs.lock().expect("local reg lock").db_calls_remaining = MAX_DB_CALLS_PER_TURN;
+            vm.call_registered_export(invoker, export, &args)
+        };
+        if matches!(res, Err(ScriptError::WatchdogTimeout { .. })) {
+            self.quarantine_resource_with_host(resource, Some(host));
+        }
+        self.bridge
+            .lock()
+            .expect("bridge lock")
+            .flush_to_host(host)?;
+        res
+    }
+}
+
 /// OnTick soft-budget overruns allowed in a row before quarantine.
 const WATCHDOG_QUARANTINE_STRIKES: u32 = 3;
 /// Score added per overrun; one clean tick removes 1 (audit lua-03). A resource that overruns on
@@ -4866,7 +5201,6 @@ fn next_watchdog_strike_score(score: u32, overran: bool) -> u32 {
 fn watchdog_strikes_exhausted(score: u32) -> bool {
     score >= WATCHDOG_QUARANTINE_STRIKES * WATCHDOG_STRIKE_WEIGHT
 }
-
 impl ScriptRuntime for LuaScriptRuntime {
     fn language(&self) -> &'static str {
         "lua"
@@ -5009,6 +5343,7 @@ impl ScriptRuntime for LuaScriptRuntime {
         br.blips.retain(|_, owner| owner.as_ref() != name);
         br.world_markers.retain(|_, owner| owner.as_ref() != name);
         br.world_texts.retain(|_, owner| owner.as_ref() != name);
+        br.kvp_find_handles.clear_resource(name);
         br.resource_caps.remove(name);
         let _ = br.ace_engine.lock().expect("ace lock").revoke_resource(name);
         Ok(())
@@ -5049,30 +5384,7 @@ impl ScriptRuntime for LuaScriptRuntime {
         args: Vec<ScriptValue>,
         host: &dyn ScriptHostApi,
     ) -> Result<ScriptValue, ScriptError> {
-        self.bridge
-            .lock()
-            .expect("bridge lock")
-            .sync_from_host(host);
-        let vm_arc = self
-            .vms
-            .lock()
-            .expect("vms lock")
-            .get(resource)
-            .cloned()
-            .ok_or_else(|| ScriptError::ResourceNotLoaded(resource.to_owned()))?;
-        let res = {
-            let mut vm = vm_arc.lock().expect("vm lock");
-            vm.regs.lock().expect("local reg lock").db_calls_remaining = MAX_DB_CALLS_PER_TURN;
-            vm.call_registered_export(None, export, &args)
-        };
-        if matches!(res, Err(ScriptError::WatchdogTimeout { .. })) {
-            self.quarantine_resource_with_host(resource, Some(host));
-        }
-        self.bridge
-            .lock()
-            .expect("bridge lock")
-            .flush_to_host(host)?;
-        res
+        self.call_export_from(None, resource, export, args, host)
     }
 
     fn tick(&mut self, dt_ms: u32, host: &dyn ScriptHostApi) -> Result<(), ScriptError> {
@@ -5843,11 +6155,19 @@ fn extract_rpc_await(yielded: &MultiValue) -> Option<(u32, u64)> {
     Some((req_id, timeout_ms))
 }
 
+/// Engine LMP3 negotiation events keep their historic `__americasm:` names for wire
+/// compatibility but are reserved like `__am:*` (wire-07).
+const RESERVED_LMP3_EVENT_PREFIX: &str = "__americasm:lmp3:";
+
 fn is_reserved_system_event(name: &str) -> bool {
     let trimmed = name.trim();
-    trimmed.len() >= RESERVED_SYSTEM_EVENT_PREFIX.len()
-        && trimmed[..RESERVED_SYSTEM_EVENT_PREFIX.len()]
-            .eq_ignore_ascii_case(RESERVED_SYSTEM_EVENT_PREFIX)
+    [RESERVED_SYSTEM_EVENT_PREFIX, RESERVED_LMP3_EVENT_PREFIX]
+        .iter()
+        .any(|prefix| {
+            trimmed
+                .get(..prefix.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+        })
 }
 
 fn map_lua_error(resource: &str, err: mlua::Error) -> ScriptError {
@@ -5959,6 +6279,102 @@ fn parse_lua_hash_u32(v: Value) -> Option<u32> {
     }
 }
 
+/// Computes RAGE9's 64-bit model key: the low 64 bits (`h1 + h2` after finalization) of
+/// `MurmurHash3_x64_128(name.to_ascii_lowercase(), seed = 0)`.
+pub fn rage9_model_key_u64(name: &str) -> u64 {
+    const C1: u64 = 0x87c3_7b91_1142_53d5;
+    const C2: u64 = 0x4cf5_ad43_2745_937f;
+
+    #[inline]
+    fn fmix64(mut k: u64) -> u64 {
+        k ^= k >> 33;
+        k = k.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        k ^= k >> 33;
+        k = k.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+        k ^ (k >> 33)
+    }
+
+    let bytes = name.as_bytes();
+    let len = bytes.len();
+    let nblocks = len / 16;
+    let mut h1: u64 = 0;
+    let mut h2: u64 = 0;
+
+    for i in 0..nblocks {
+        let base = i * 16;
+        let mut b1 = [0u8; 8];
+        let mut b2 = [0u8; 8];
+        for j in 0..8 {
+            b1[j] = bytes[base + j].to_ascii_lowercase();
+            b2[j] = bytes[base + 8 + j].to_ascii_lowercase();
+        }
+        let mut k1 = u64::from_le_bytes(b1);
+        let mut k2 = u64::from_le_bytes(b2);
+
+        k1 = k1.wrapping_mul(C1).rotate_left(31).wrapping_mul(C2);
+        h1 ^= k1;
+        h1 = h1
+            .rotate_left(27)
+            .wrapping_add(h2)
+            .wrapping_mul(5)
+            .wrapping_add(0x52dc_e729);
+
+        k2 = k2.wrapping_mul(C2).rotate_left(33).wrapping_mul(C1);
+        h2 ^= k2;
+        h2 = h2
+            .rotate_left(31)
+            .wrapping_add(h1)
+            .wrapping_mul(5)
+            .wrapping_add(0x3849_5ab5);
+    }
+
+    let tail = &bytes[nblocks * 16..];
+    let mut k1: u64 = 0;
+    let mut k2: u64 = 0;
+    let rem = tail.len();
+    if rem > 8 {
+        for idx in (8..rem).rev() {
+            k2 = (k2 << 8) | u64::from(tail[idx].to_ascii_lowercase());
+        }
+        k2 = k2.wrapping_mul(C2).rotate_left(33).wrapping_mul(C1);
+        h2 ^= k2;
+    }
+    if rem > 0 {
+        for idx in (0..rem.min(8)).rev() {
+            k1 = (k1 << 8) | u64::from(tail[idx].to_ascii_lowercase());
+        }
+        k1 = k1.wrapping_mul(C1).rotate_left(31).wrapping_mul(C2);
+        h1 ^= k1;
+    }
+
+    h1 ^= len as u64;
+    h2 ^= len as u64;
+    h1 = h1.wrapping_add(h2);
+    h2 = h2.wrapping_add(h1);
+    h1 = fmix64(h1);
+    h2 = fmix64(h2);
+    h1.wrapping_add(h2)
+}
+
+/// Maps friendly/resource vehicle names (e.g. `police`, `patrol_cruiser`, `delivery_van`,
+/// `ambulance_unit`, `cheetah`, `granger`) to canonical RAGE9 64-bit vehicle model names so
+/// `/veh`, `/car`, `/garage`, and `/jobveh` all spawn real verified GTA VI vehicles.
+pub fn resolve_rage9_model_alias(name: &str) -> &str {
+    match name {
+        "police" | "patrol_cruiser" | "police_cruiser" => "stanierg2",
+        "cruiser" | "police2" | "interceptor" => "buffalo6",
+        "delivery_van" | "delivery" => "bison",
+        "ambulance_unit" | "ems" => "ambulance",
+        "cheetah" => "cheetah2",
+        "infernus" => "infernus2",
+        "granger" => "granger3600lx",
+        "comet" => "comet7",
+        "dominator" => "dominator9",
+        "coquette" => "coquette4",
+        other => other,
+    }
+}
+
 fn parse_lua_hash_u64(v: Value) -> Option<u64> {
     match v {
         Value::Integer(i) => Some(i as u64),
@@ -5977,7 +6393,9 @@ fn parse_lua_hash_u64(v: Value) -> Option<u64> {
             } else if let Ok(num) = trimmed.parse::<u64>() {
                 Some(num)
             } else {
-                Some(u64::from(joaat_hash_u32(trimmed)))
+                let lower = trimmed.to_ascii_lowercase();
+                let canonical = resolve_rage9_model_alias(&lower);
+                Some(rage9_model_key_u64(canonical))
             }
         }
         _ => None,
@@ -6225,5 +6643,35 @@ mod watchdog_strike_tests {
             score = next_watchdog_strike_score(score, tick % 8 == 0);
             assert!(!watchdog_strikes_exhausted(score), "tick {tick}");
         }
+    }
+
+    #[test]
+    fn rage9_model_key_u64_matches_verified_anchors() {
+        let anchors = [
+            ("coquette4", 0x96F7_9E5E_3405_B7E9u64),
+            ("COQUETTE4", 0x96F7_9E5E_3405_B7E9u64),
+            ("tempesta", 0xC5DF_EB18_0225_A12Au64),
+            ("buffalo", 0x4A10_7770_FE63_D53Au64),
+            ("granger3600lx", 0xEAA6_3C6E_490A_96D5u64),
+            ("stockade", 0xBD61_21AD_5672_9DC4u64),
+            ("stanierg2", 0xBF0A_70C5_2349_C98Fu64),
+            ("buffalo6", 0x006F_B871_5D52_8CAEu64),
+            ("player_story000_00", 0x6B13_B6B4_3F95_9856u64),
+            ("cheetah2", 0xA7F6_AF9F_0637_077Cu64),
+            ("sultan", 0x17E4_7FD6_41C9_4862u64),
+        ];
+        for (name, expected) in anchors {
+            assert_eq!(
+                rage9_model_key_u64(name),
+                expected,
+                "mismatch for model name {name}"
+            );
+        }
+        assert_eq!(resolve_rage9_model_alias("police"), "stanierg2");
+        assert_eq!(resolve_rage9_model_alias("patrol_cruiser"), "stanierg2");
+        assert_eq!(resolve_rage9_model_alias("delivery_van"), "bison");
+        assert_eq!(resolve_rage9_model_alias("ambulance_unit"), "ambulance");
+        assert_eq!(resolve_rage9_model_alias("cheetah"), "cheetah2");
+        assert_eq!(resolve_rage9_model_alias("granger"), "granger3600lx");
     }
 }

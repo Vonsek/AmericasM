@@ -442,10 +442,12 @@ pub struct ScriptsManifest {
     pub client: Vec<String>,
 }
 
-/// `[nui]` UI page, layer, cursor policy, and static web asset declarations.
+/// `[nui]` UI page, loading screen, layer, cursor policy, and static web asset declarations.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct NuiManifest {
     pub page: Option<String>,
+    pub loadscreen: Option<String>,
+    pub loadscreen_manual_shutdown: bool,
     pub layer: NuiLayer,
     pub cursor_allowed: bool,
     pub files: Vec<String>,
@@ -525,6 +527,12 @@ impl ResourceManifest {
             *page = validate_relative_path(page)?;
             if !self.nui.files.contains(page) {
                 self.nui.files.push(page.clone());
+            }
+        }
+        if let Some(loadscreen) = &mut self.nui.loadscreen {
+            *loadscreen = validate_relative_path(loadscreen)?;
+            if !self.nui.files.contains(loadscreen) {
+                self.nui.files.push(loadscreen.clone());
             }
         }
 
@@ -806,6 +814,13 @@ pub fn parse_resource_toml(text: &str) -> Result<ResourceManifest, ResourceError
             ("nui", "page") => {
                 let s = parse_toml_string(val)?;
                 manifest.nui.page = if s.is_empty() { None } else { Some(s) };
+            }
+            ("nui" | "resource" | "", "loadscreen") => {
+                let s = parse_toml_string(val)?;
+                manifest.nui.loadscreen = if s.is_empty() { None } else { Some(s) };
+            }
+            ("nui" | "resource" | "", "loadscreen_manual_shutdown") => {
+                manifest.nui.loadscreen_manual_shutdown = parse_toml_bool(val)?;
             }
             ("nui", "layer") => {
                 let s = parse_toml_string(val)?;
@@ -1108,4 +1123,101 @@ fn parse_toml_export_array(val: &str) -> Result<Vec<ExportSignatureDoc>, Resourc
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loadscreen_defaults_to_none_and_auto_shutdown() {
+        let toml = r#"
+[resource]
+api_version = 2
+name = "sample-res"
+version = "1.0.0"
+"#;
+        let m = parse_resource_toml(toml).expect("valid manifest");
+        assert_eq!(m.nui.loadscreen, None);
+        assert!(!m.nui.loadscreen_manual_shutdown);
+    }
+
+    #[test]
+    fn loadscreen_valid_relative_path_and_manual_shutdown() {
+        let toml = r#"
+[resource]
+api_version = 2
+name = "custom-load"
+version = "1.0.0"
+
+[capabilities]
+nui = true
+
+[nui]
+loadscreen = "ui\\loading.html"
+loadscreen_manual_shutdown = true
+layer = "loading"
+files = ["ui/style.css", "ui/app.js"]
+"#;
+        let m = parse_resource_toml(toml).expect("valid loadscreen manifest");
+        assert_eq!(m.nui.loadscreen.as_deref(), Some("ui/loading.html"));
+        assert!(m.nui.loadscreen_manual_shutdown);
+        assert_eq!(m.nui.layer, NuiLayer::Loading);
+        assert!(m.nui.files.contains(&"ui/loading.html".to_owned()));
+    }
+
+    #[test]
+    fn loadscreen_also_accepted_under_resource_section() {
+        let toml = r#"
+[resource]
+api_version = 2
+name = "custom-load-top"
+version = "1.0.0"
+loadscreen = "ui/loading.html"
+loadscreen_manual_shutdown = false
+"#;
+        let m = parse_resource_toml(toml).expect("valid resource-section loadscreen");
+        assert_eq!(m.nui.loadscreen.as_deref(), Some("ui/loading.html"));
+        assert!(!m.nui.loadscreen_manual_shutdown);
+        assert!(m.nui.files.contains(&"ui/loading.html".to_owned()));
+    }
+
+    #[test]
+    fn loadscreen_rejects_path_traversal_and_unsafe_paths() {
+        for bad in [
+            "../outside.html",
+            "ui/../../secret.html",
+            "/etc/passwd",
+            "C:\\Windows\\win.ini",
+            "ui/CON.html",
+        ] {
+            let toml = format!(
+                "[resource]\napi_version = 2\nname = \"bad-load\"\nversion = \"1.0.0\"\n[nui]\nloadscreen = \"{}\"\n",
+                bad.replace('\\', "\\\\")
+            );
+            let err = parse_resource_toml(&toml).expect_err("must reject unsafe loadscreen path");
+            assert!(
+                matches!(err, ResourceError::UnsafePath(_)),
+                "expected UnsafePath for '{bad}', got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn loadscreen_rejects_server_script_overlap() {
+        let toml = r#"
+[resource]
+api_version = 2
+name = "conflict-load"
+version = "1.0.0"
+
+[scripts]
+server = ["ui/loading.html"]
+
+[nui]
+loadscreen = "ui/loading.html"
+"#;
+        let err = parse_resource_toml(toml).expect_err("must reject conflict with server script");
+        assert!(matches!(err, ResourceError::InvalidManifest(_)));
+    }
 }

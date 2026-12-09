@@ -34,6 +34,8 @@
     consoleHistory: [],
     consoleHistoryIdx: -1,
     pollTimer: null,
+    enterAppShellDone: false,
+    loadingScreen: null,
     pendingModal: null,
   };
 
@@ -278,6 +280,7 @@
       byId("info-api-url").textContent = String(sessionInfo.api_url);
     }
     refreshAll();
+    loadLoadingScreen();
     if (!state.pollTimer) {
       state.pollTimer = window.setInterval(refreshLive, 2500);
     }
@@ -1753,6 +1756,160 @@
   });
 
   appendConsoleLine("AmericasM Live Server Console ready. Type 'help' or click a quick command.", "sys");
+
+  function normalizeHexColor(raw, fallback) {
+    const clean = String(raw || "").trim().replace(/^#/, "");
+    if (/^[0-9a-fA-F]{6}$/.test(clean)) {
+      return "#" + clean.toUpperCase();
+    }
+    return fallback;
+  }
+
+  function splitLinesBounded(raw, maxItems) {
+    return String(raw || "")
+      .split(/\r?\n/)
+      .map(function (s) { return s.trim(); })
+      .filter(function (s) { return s.length > 0; })
+      .slice(0, maxItems);
+  }
+
+  function updateLoadingScreenPreview() {
+    const titleEl = byId("ls-title");
+    const subEl = byId("ls-subtitle");
+    const accEl = byId("ls-accent-hex");
+    const bgEl = byId("ls-bg-hex");
+    const discEl = byId("ls-discord-url");
+    const webEl = byId("ls-website-url");
+    const tipsEl = byId("ls-tips");
+    const preview = byId("ls-preview");
+    if (!titleEl || !preview) {
+      return;
+    }
+    const accent = normalizeHexColor(accEl.value, "#5B8E1C");
+    const bg = normalizeHexColor(bgEl.value, "#171A21");
+    preview.style.backgroundColor = bg;
+    preview.style.borderLeftColor = accent;
+    const barFill = byId("ls-preview-bar-fill");
+    if (barFill) {
+      barFill.style.backgroundColor = accent;
+    }
+    byId("ls-preview-title").textContent = titleEl.value.trim() || "AmericasM Dedicated Server";
+    byId("ls-preview-subtitle").textContent =
+      subEl.value.trim() || "LMP2 ChaCha20-Poly1305 AEAD · Dedicated Multiplayer";
+    const links = [];
+    if (discEl.value.trim()) {
+      links.push(discEl.value.trim());
+    }
+    if (webEl.value.trim()) {
+      links.push(webEl.value.trim());
+    }
+    byId("ls-preview-links").textContent = links.join("  ·  ") || "No community links set";
+    const tips = splitLinesBounded(tipsEl.value, 8);
+    byId("ls-preview-tip").textContent =
+      tips.length > 0 ? "Tip: " + tips[0] : "Tip: Add rotating tips above (1 per line).";
+  }
+
+  function applyLoadingScreenToForm(cfg) {
+    if (!cfg || typeof cfg !== "object") {
+      return;
+    }
+    state.loadingScreen = cfg;
+    const enabledEl = byId("ls-enabled");
+    if (!enabledEl) {
+      return;
+    }
+    enabledEl.checked = cfg.enabled !== false;
+    byId("ls-title").value = String(cfg.title || "");
+    byId("ls-subtitle").value = String(cfg.subtitle || "");
+    const accent = normalizeHexColor(cfg.accent_hex, "#5B8E1C");
+    const bg = normalizeHexColor(cfg.bg_hex, "#171A21");
+    byId("ls-accent-hex").value = accent;
+    byId("ls-accent-picker").value = accent;
+    byId("ls-bg-hex").value = bg;
+    byId("ls-bg-picker").value = bg;
+    byId("ls-discord-url").value = String(cfg.discord_url || "");
+    byId("ls-website-url").value = String(cfg.website_url || "");
+    byId("ls-tips").value = Array.isArray(cfg.tips) ? cfg.tips.join("\n") : "";
+    byId("ls-rules").value = Array.isArray(cfg.rules) ? cfg.rules.join("\n") : "";
+    updateLoadingScreenPreview();
+  }
+
+  async function fetchLoadingScreenEndpoint(options) {
+    let res = await apiFetch("/api/loading-screen", options);
+    if (res.status === 404) {
+      res = await apiFetch("/v1/loading-screen", options);
+    }
+    return res;
+  }
+
+  async function loadLoadingScreen() {
+    if (!byId("ls-form")) {
+      return;
+    }
+    try {
+      const res = await fetchLoadingScreenEndpoint();
+      if (res.ok && res.data) {
+        applyLoadingScreenToForm(res.data);
+      }
+    } catch (_) {
+      updateLoadingScreenPreview();
+    }
+  }
+
+  if (byId("ls-form")) {
+    ["ls-title", "ls-subtitle", "ls-accent-hex", "ls-bg-hex", "ls-discord-url", "ls-website-url", "ls-tips", "ls-rules"].forEach(function (id) {
+      const el = byId(id);
+      if (el) {
+        el.addEventListener("input", updateLoadingScreenPreview);
+      }
+    });
+    byId("ls-accent-picker").addEventListener("input", function (ev) {
+      byId("ls-accent-hex").value = String(ev.target.value || "#5B8E1C").toUpperCase();
+      updateLoadingScreenPreview();
+    });
+    byId("ls-bg-picker").addEventListener("input", function (ev) {
+      byId("ls-bg-hex").value = String(ev.target.value || "#171A21").toUpperCase();
+      updateLoadingScreenPreview();
+    });
+    byId("ls-reload-btn").addEventListener("click", function () {
+      loadLoadingScreen();
+      showToast("Reloaded loading screen branding.", false);
+    });
+    byId("ls-form").addEventListener("submit", async function (ev) {
+      ev.preventDefault();
+      const payload = {
+        enabled: Boolean(byId("ls-enabled").checked),
+        title: byId("ls-title").value.trim(),
+        subtitle: byId("ls-subtitle").value.trim(),
+        accent_hex: normalizeHexColor(byId("ls-accent-hex").value, "#5B8E1C"),
+        bg_hex: normalizeHexColor(byId("ls-bg-hex").value, "#171A21"),
+        discord_url: byId("ls-discord-url").value.trim(),
+        website_url: byId("ls-website-url").value.trim(),
+        tips: splitLinesBounded(byId("ls-tips").value, 8),
+        rules: splitLinesBounded(byId("ls-rules").value, 8),
+      };
+      try {
+        const res = await fetchLoadingScreenEndpoint({
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        if (res.ok) {
+          const updated = (res.data && res.data.loading_screen) || payload;
+          applyLoadingScreenToForm(updated);
+          const savedNote = res.data && res.data.saved_file ? " (saved to server.toml)" : " (live in GlobalState)";
+          showToast("Loading screen branding updated" + savedNote, false);
+        } else {
+          showToast("Save failed: " + String((res.data && res.data.error) || res.status), true);
+        }
+      } catch (e) {
+        if (e.message !== "unauthorized") {
+          showToast("Loading screen save error: " + e.message, true);
+        }
+      }
+    });
+    updateLoadingScreenPreview();
+  }
 
   byId("announce-form").addEventListener("submit", async function (ev) {
     ev.preventDefault();
