@@ -9,6 +9,7 @@
 
 pub mod host;
 pub mod platform;
+pub mod proton_fallback;
 pub mod security;
 pub mod webview2;
 
@@ -26,6 +27,13 @@ pub use host::{
 };
 pub use platform::{
     NuiBackendMode, OverlaySurface, detect_webview2_runtime, probe_system32_dll_datafile,
+};
+pub use proton_fallback::{
+    FallbackChatMessage, FallbackFocusLease, FallbackRenderCommand, FallbackRenderMode,
+    FallbackServerEntry, FallbackToast, HostEnvSnapshot, HostRuntimeEnv, HudBanner,
+    MAX_FALLBACK_BANNERS, MAX_FALLBACK_CHAT_MESSAGES, MAX_FALLBACK_SERVERS, MAX_FALLBACK_TOASTS,
+    NotificationSeverity, ProtonFallbackBridge, detect_host_runtime_env,
+    probe_ntdll_wine_get_version, select_fallback_render_mode,
 };
 pub use security::{
     MAX_NUI_MESSAGE_BYTES, NUI_REFERRER_POLICY, NUI_X_CONTENT_TYPE_OPTIONS, STRICT_NUI_CSP,

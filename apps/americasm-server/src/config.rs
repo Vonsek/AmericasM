@@ -14,8 +14,10 @@ use americasm_proto::{
 use americasm_scripting::{parse_ace_principal_spec, parse_ace_rule_spec};
 
 use crate::admin_http::{DEFAULT_ADMIN_API_BIND, VALID_WORLD_WEATHERS};
+use crate::asset_http::{AssetCdnUrlError, validate_asset_cdn_url};
 use crate::rcon::DEFAULT_RCON_BIND;
 use crate::security::RateLimitPolicy;
+use crate::storage_pg::{StorageDsn, StorageDsnError};
 
 /// Default public masterlist URL used when `visibility` is `"public"` or `"public-whitelisted"`.
 pub const DEFAULT_PUBLIC_MASTERLIST_URL: &str = "https://americasm.tech";
@@ -531,6 +533,14 @@ pub fn render_server_toml_from_config(cfg: &ServerConfig) -> String {
     let allow_ace_mutate_resources = format_toml_string_list(&cfg.allow_ace_mutate_resources);
     let weather = escape_toml_str(&cfg.weather);
 
+    let mut server_extras = String::new();
+    if let Some(cdn) = &cfg.asset_cdn_url {
+        server_extras.push_str(&format!("asset_cdn_url = \"{}\"\n", escape_toml_str(cdn)));
+    }
+    if let Some(db_url) = &cfg.database_url {
+        server_extras.push_str(&format!("database_url = \"{}\"\n", escape_toml_str(db_url)));
+    }
+
     let mut visibility_extras = String::new();
     if let Some(url) = &cfg.masterlist_url {
         visibility_extras.push_str(&format!("masterlist_url = \"{}\"\n", escape_toml_str(url)));
@@ -549,7 +559,7 @@ pub fn render_server_toml_from_config(cfg: &ServerConfig) -> String {
 name = "{name}"
 bind = "{bind}"
 asset_http_bind = "{asset_http_bind}"
-profile = "{profile}"
+{server_extras}profile = "{profile}"
 max_players = {max_players}
 tick_rate_hz = {tick_rate_hz}
 tags = {tags}
@@ -850,6 +860,9 @@ pub struct ServerConfig {
     /// Optional path to crash-safe off-tick SQLite WAL database (default `Some("cta_server.db")`
     /// in CLI binary; auto-imports legacy `characters.json`/`economy.json`/`bans.json` on first boot).
     pub db_path: Option<PathBuf>,
+    /// Optional database DSN (`sqlite://...` or `postgres://...` / `postgresql://...`).
+    /// Defaults to `None` -> zero-config SQLite WAL (`americasm.db`).
+    pub database_url: Option<String>,
     /// Optional path to persistent `bans.json` (default `Some("bans.json")` in CLI binary).
     pub bans_path: Option<PathBuf>,
     /// Optional path to persistent RP `characters.json` (default `Some("characters.json")` in CLI binary).
@@ -900,6 +913,10 @@ pub struct ServerConfig {
     pub rcon_bind: String,
     /// Optional TCP bind address for HTTP/1.1 BLAKE3 client asset server (disabled unless set).
     pub asset_http_bind: Option<String>,
+    /// Optional external CDN base URL (`https://...` or `http://127.0.0.1[:port]` for local tests)
+    /// advertised in `/manifest` and used for `302 Found` stream asset redirects while preserving
+    /// authoritative BLAKE3 hashes on `/manifest`.
+    pub asset_cdn_url: Option<String>,
     /// Optional bearer token enabling the loopback-default Admin REST API (disabled unless set).
     pub admin_api_token: Option<String>,
     /// TCP bind address for the Admin REST API when `admin_api_token` is configured.
@@ -985,6 +1002,7 @@ impl Default for ServerConfig {
             admin_identities: Vec::new(),
             allow_loopback_admin: false,
             db_path: None,
+            database_url: None,
             bans_path: None,
             characters_path: None,
             economy_path: None,
@@ -1011,6 +1029,7 @@ impl Default for ServerConfig {
             rcon_password: None,
             rcon_bind: DEFAULT_RCON_BIND.to_owned(),
             asset_http_bind: Some(DEFAULT_ASSET_HTTP_BIND.to_owned()),
+            asset_cdn_url: None,
             admin_api_token: None,
             admin_api_bind: DEFAULT_ADMIN_API_BIND.to_owned(),
             web_panel_bind: None,
@@ -1115,6 +1134,17 @@ impl ServerConfig {
                 }
                 "db_file" | "db_path" if !unquoted.is_empty() => {
                     cfg.db_path = Some(PathBuf::from(unquoted));
+                }
+                "database_url" | "sv_database_url" => {
+                    let trimmed = unquoted.trim();
+                    if trimmed.is_empty()
+                        || trimmed.eq_ignore_ascii_case("off")
+                        || trimmed.eq_ignore_ascii_case("disabled")
+                    {
+                        cfg.database_url = None;
+                    } else if StorageDsn::parse(trimmed).is_ok() {
+                        cfg.database_url = Some(trimmed.to_owned());
+                    }
                 }
                 "bans_file" | "bans_path" if !unquoted.is_empty() => {
                     cfg.bans_path = Some(PathBuf::from(unquoted));
@@ -1222,6 +1252,17 @@ impl ServerConfig {
                         cfg.asset_http_bind = None;
                     } else {
                         cfg.asset_http_bind = Some(trimmed.to_owned());
+                    }
+                }
+                "asset_cdn_url" | "sv_asset_cdn_url" => {
+                    let trimmed = unquoted.trim();
+                    if trimmed.is_empty()
+                        || trimmed.eq_ignore_ascii_case("off")
+                        || trimmed.eq_ignore_ascii_case("disabled")
+                    {
+                        cfg.asset_cdn_url = None;
+                    } else if let Ok(valid) = validate_asset_cdn_url(trimmed) {
+                        cfg.asset_cdn_url = Some(valid);
                     }
                 }
                 "masterlist_url" | "sv_masterlist" => {
@@ -1470,6 +1511,16 @@ impl ServerConfig {
                 "sv_asset_http_bind" if tokens.len() >= 2 && !tokens[1].is_empty() => {
                     cfg.asset_http_bind = Some(tokens[1].clone());
                 }
+                "sv_asset_cdn_url" if tokens.len() >= 2 && !tokens[1].is_empty() => {
+                    if let Ok(valid) = validate_asset_cdn_url(&tokens[1]) {
+                        cfg.asset_cdn_url = Some(valid);
+                    }
+                }
+                "sv_database_url" if tokens.len() >= 2 && !tokens[1].is_empty() => {
+                    if StorageDsn::parse(&tokens[1]).is_ok() {
+                        cfg.database_url = Some(tokens[1].clone());
+                    }
+                }
                 "sv_masterlist" if tokens.len() >= 2 && !tokens[1].is_empty() => {
                     cfg.masterlist_url = Some(tokens[1].clone());
                 }
@@ -1663,6 +1714,30 @@ impl ServerConfig {
         if !self.disabled_resources.is_empty() {
             let disabled = &self.disabled_resources;
             self.ensured_resources.retain(|r| !disabled.contains(r));
+        }
+        if let Some(raw_cdn) = self.asset_cdn_url.as_deref() {
+            self.asset_cdn_url = validate_asset_cdn_url(raw_cdn).ok();
+        }
+        if let Some(raw_db) = self.database_url.as_deref()
+            && StorageDsn::parse(raw_db).is_err()
+        {
+            self.database_url = None;
+        }
+    }
+
+    /// Parses and returns the configured [`StorageDsn`] when `database_url` is set.
+    pub fn validated_storage_dsn(&self) -> Result<Option<StorageDsn>, StorageDsnError> {
+        match self.database_url.as_deref() {
+            Some(url) => StorageDsn::parse(url).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Validates and returns the normalized `asset_cdn_url` when configured.
+    pub fn validated_asset_cdn_url(&self) -> Result<Option<String>, AssetCdnUrlError> {
+        match self.asset_cdn_url.as_deref() {
+            Some(url) => validate_asset_cdn_url(url).map(Some),
+            None => Ok(None),
         }
     }
 

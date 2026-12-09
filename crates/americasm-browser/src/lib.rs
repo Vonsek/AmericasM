@@ -9,6 +9,7 @@
 pub mod direct;
 pub mod lan;
 pub mod masterlist;
+pub mod masterlist_v2;
 pub mod store;
 
 use std::collections::HashSet;
@@ -21,6 +22,14 @@ pub use lan::{CTA_LAN_PING_PORT, LanDiscoveryEntry, LanScanner, MAX_LAN_SERVERS}
 pub use masterlist::{
     MAX_MASTERLIST_RESPONSE_BYTES, MasterlistEndpoint, fetch_masterlist_servers,
     format_winhttp_error, parse_masterlist_base_url,
+};
+pub use masterlist_v2::{
+    DEFAULT_MAX_PLAYER_SPIKE_DELTA, FederatedIdentity, HEARTBEAT_REPLAY_WINDOW_SECS,
+    HEARTBEAT_SIGNING_DOMAIN, HeartbeatAntiSpoofGuard, MAX_ENDPOINT_LEN, MAX_FEDERATED_ID_LEN,
+    MAX_HEARTBEAT_PLAYERS, MAX_HEARTBEAT_TAG_LEN, MAX_HEARTBEAT_TAGS, MAX_REGION_LANG_LEN,
+    MAX_SERVER_NAME_LEN, MAX_SSO_PROVIDER_LEN, MAX_SSO_SUBJECT_LEN, MasterlistV2Error,
+    ServerHeartbeatPayload, ServerHeartbeatState, SignedServerHeartbeat, sanitize_tag,
+    sanitize_tags,
 };
 pub use store::{SavedServer, ServerBrowserStore};
 

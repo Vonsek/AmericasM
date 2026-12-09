@@ -64,6 +64,7 @@ name = "americasm-browser"
 version = "2.0.0"
 dependencies = [
  "americasm-proto",
+ "ed25519-dalek",
  "thiserror",
 ]
 

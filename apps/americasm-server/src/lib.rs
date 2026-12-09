@@ -19,6 +19,7 @@ pub mod rcon;
 pub mod resource_mgr;
 pub mod security;
 pub mod server;
+pub mod storage_pg;
 pub mod voice_router;
 pub mod webhook;
 pub mod world_state;
@@ -36,7 +37,9 @@ pub use anticheat::{
     PhysicsEnvelope, QueueGraceTable, SaltedBanMatcher, SaltedBanRecord,
 };
 pub use asset_http::{
-    AssetHttpServer, DEFAULT_ASSET_HTTP_BIND, download_and_verify_asset, fetch_manifest, http_get,
+    AssetCdnUrlError, AssetHttpServer, ByteRange, DEFAULT_ASSET_HTTP_BIND, RangeParseError,
+    download_and_verify_asset, fetch_manifest, http_get, http_get_with_headers, parse_byte_range,
+    validate_asset_cdn_url,
 };
 pub use bans::{BanEntry, BanList};
 pub use character_store::{CHARACTER_BAG_KEY, CharacterRecord, CharacterStore, default_shop_zones};
@@ -99,6 +102,11 @@ pub use server::{
     EVENT_SERVER_POLICY, PlayerListEntry, Server, ServerCommand, ServerStats,
     is_allowed_client_relay_event, is_client_writable_entity_bag_key,
     is_client_writable_player_bag_key,
+};
+pub use storage_pg::{
+    DEFAULT_POSTGRES_PORT, KeyValueStore, POSTGRES_MIGRATIONS_V7, POSTGRES_REQUIRED_TABLES,
+    PostgresMigration, SqliteKeyValueStore, StorageBackendInfo, StorageBackendKind, StorageDsn,
+    StorageDsnError, StorageError, render_postgres_schema_v7_ddl, resolve_storage_backend,
 };
 pub use voice_router::{
     DEFAULT_MAX_VOICE_BYTES_PER_SEC, DEFAULT_VOICE_BURST_BYTES, VoiceDropReason, VoiceRouter,
