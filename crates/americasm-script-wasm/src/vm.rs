@@ -371,6 +371,12 @@ impl WasmInstance {
                 let pptr = args.get(2).copied().unwrap_or(WasmVal::I32(0)).as_i32(&self.resource)?;
                 let plen = args.get(3).copied().unwrap_or(WasmVal::I32(0)).as_i32(&self.resource)?;
                 let name = self.read_mem_str(nptr, nlen)?;
+                if is_reserved_system_event(&name) {
+                    return Err(ScriptError::SandboxViolation(format!(
+                        "WASM '{}': cannot emit reserved system event '{name}'",
+                        self.resource
+                    )));
+                }
                 let ev_args = if plen > 0 {
                     vec![ScriptValue::Str(self.read_mem_str(pptr, plen)?)]
                 } else {
@@ -420,7 +426,7 @@ impl WasmInstance {
                 let ptr = args.first().copied().unwrap_or(WasmVal::I32(0)).as_i32(&self.resource)?;
                 let len = args.get(1).copied().unwrap_or(WasmVal::I32(0)).as_i32(&self.resource)?;
                 let name = self.read_mem_str(ptr, len)?;
-                if name.starts_with(RESERVED_SYSTEM_EVENT_PREFIX) {
+                if is_reserved_system_event(&name) {
                     return Err(ScriptError::SandboxViolation(format!(
                         "WASM '{}': cannot register reserved system NetEvent '{name}'",
                         self.resource
@@ -965,4 +971,19 @@ fn branch_to(labels: &mut Vec<Label>, stack: &mut Vec<WasmVal>, depth: u32, end_
         labels.truncate(target_idx);
         target.end_pc + 1
     }
+}
+
+/// Engine LMP3 negotiation events keep their historic `__americasm:` names for wire
+/// compatibility but are reserved like `__am:*` (wire-07 / open note).
+const RESERVED_LMP3_EVENT_PREFIX: &str = "__americasm:lmp3:";
+
+fn is_reserved_system_event(name: &str) -> bool {
+    let trimmed = name.trim();
+    [RESERVED_SYSTEM_EVENT_PREFIX, RESERVED_LMP3_EVENT_PREFIX]
+        .iter()
+        .any(|prefix| {
+            trimmed
+                .get(..prefix.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+        })
 }

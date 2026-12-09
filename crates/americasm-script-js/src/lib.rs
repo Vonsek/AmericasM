@@ -1019,4 +1019,30 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn js_runtime_blocks_reserved_system_and_lmp3_event_prefixes() {
+        for (tag, script) in [
+            ("tce_am", r#"TriggerClientEvent("__am:spoof", -1, 1);"#),
+            (
+                "tce_lmp3",
+                r#"TriggerClientEvent("__americasm:lmp3:scope", -1, 1);"#,
+            ),
+            ("tse_am", r#"TriggerServerEvent("__AM:spoof", 1);"#),
+            (
+                "reg_lmp3",
+                r#"RegisterNetEvent("__americasm:lmp3:voice", function() {});"#,
+            ),
+        ] {
+            let (root, bundle) = make_temp_js_resource(&format!("js_reserved_{tag}"), script);
+            let host = InMemoryHostApi::new();
+            let mut rt = JsScriptRuntime::new(ScriptSide::Server, JsSandboxConfig::default());
+            let err = rt.load_resource(&bundle, &host).unwrap_err();
+            assert!(
+                matches!(err, ScriptError::SandboxViolation(_)),
+                "expected SandboxViolation for {tag}, got {err:?}"
+            );
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
 }

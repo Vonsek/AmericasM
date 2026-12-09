@@ -194,23 +194,34 @@ fn check_sp_isolation_segments(path: &Path) -> Result<Vec<String>, InstallerErro
 
 /// Resolves the deepest existing ancestor of `path` via `fs::canonicalize` so NTFS junctions
 /// and symlinks pointing into Singleplayer `data\` or `<game_dir>` cannot bypass lexical checks.
-fn resolve_existing_junction_target(path: &Path) -> Option<PathBuf> {
+/// An existing path that cannot be resolved (dangling junction / symlink) fails closed.
+fn resolve_existing_junction_target(path: &Path) -> Result<Option<PathBuf>, InstallerError> {
     let mut suffix_parts: Vec<std::ffi::OsString> = Vec::new();
     let mut cur = path;
     loop {
         if std::fs::symlink_metadata(cur).is_ok() {
-            let canon = std::fs::canonicalize(cur).ok()?;
+            let canon = std::fs::canonicalize(cur).map_err(|e| {
+                InstallerError::UnsafePath(format!(
+                    "cannot resolve existing path '{}' ({e}); refusing write",
+                    cur.display()
+                ))
+            })?;
             let mut resolved = canon;
             for part in suffix_parts.into_iter().rev() {
                 resolved.push(part);
             }
-            return Some(resolved);
+            return Ok(Some(resolved));
         }
-        let name = cur.file_name()?.to_os_string();
-        suffix_parts.push(name);
-        cur = cur.parent()?;
+        let Some(name) = cur.file_name() else {
+            return Ok(None);
+        };
+        suffix_parts.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            return Ok(None);
+        };
+        cur = parent;
         if cur.as_os_str().is_empty() {
-            return None;
+            return Ok(None);
         }
     }
 }
@@ -239,7 +250,7 @@ pub fn guard_installer_safe_output_path(path: &Path) -> Result<(), InstallerErro
         }
     }
     let _ = check_sp_isolation_segments(path)?;
-    if let Some(resolved) = resolve_existing_junction_target(path) {
+    if let Some(resolved) = resolve_existing_junction_target(path)? {
         let _ = check_sp_isolation_segments(&resolved)?;
     }
     Ok(())
@@ -269,7 +280,7 @@ pub fn guard_installer_mp_write_path(path: &Path) -> Result<(), InstallerError> 
     }
 
     let segments = check_sp_isolation_segments(path)?;
-    if let Some(resolved) = resolve_existing_junction_target(path) {
+    if let Some(resolved) = resolve_existing_junction_target(path)? {
         let _ = check_sp_isolation_segments(&resolved)?;
     }
 

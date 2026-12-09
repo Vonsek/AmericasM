@@ -69,7 +69,8 @@ pub fn parse_masterlist_base_url(url: &str) -> Result<MasterlistEndpoint, Browse
             "unsupported masterlist scheme (expected https:// or http://): '{url}'"
         )));
     } else {
-        (false, trimmed)
+        // No scheme: default to TLS. Plain HTTP must be asked for explicitly with `http://`.
+        (true, trimmed)
     };
 
     let (authority, path) = match rest.find('/') {
@@ -456,7 +457,13 @@ fn fetch_https_body(
 
         let mut body = Vec::new();
         let mut chunk = [0u8; 8192];
+        // Total wall-clock cap, as on the plain-HTTP path: per-read timeouts alone let a
+        // trickling server hold this thread for up to 2 MiB of reads.
+        let deadline = Instant::now() + timeout.saturating_mul(4);
         loop {
+            if Instant::now() >= deadline {
+                return Err(BrowserError::Io(std::io::ErrorKind::TimedOut.into()));
+            }
             let mut bytes_read: u32 = 0;
             if WinHttpReadData(
                 request.0,

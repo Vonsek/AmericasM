@@ -1361,9 +1361,9 @@ impl JsResourceVm {
                 message: "RegisterNetEvent/AddEventHandler requires event name string".to_owned(),
             });
         };
-        if is_net && event_name.starts_with(RESERVED_SYSTEM_EVENT_PREFIX) {
+        if is_reserved_system_event(event_name) {
             return Err(ScriptError::SandboxViolation(format!(
-                "cannot register reserved system NetEvent '{event_name}'"
+                "cannot register reserved system event '{event_name}'"
             )));
         }
         let total: usize = self.net_events.values().map(Vec::len).sum::<usize>()
@@ -1435,6 +1435,11 @@ impl JsResourceVm {
                 message: "TriggerClientEvent requires event name string".to_owned(),
             });
         };
+        if is_reserved_system_event(name) {
+            return Err(ScriptError::SandboxViolation(format!(
+                "cannot TriggerClientEvent on reserved system prefix '{name}'"
+            )));
+        }
         let target = match args.get(1) {
             Some(JsValue::Int(n)) if *n < 0 => EventTarget::Broadcast,
             Some(JsValue::Int(n)) if *n > 0 && *n <= u16::MAX as i64 => {
@@ -1468,6 +1473,11 @@ impl JsResourceVm {
                 message: "TriggerServerEvent requires event name string".to_owned(),
             });
         };
+        if is_reserved_system_event(name) {
+            return Err(ScriptError::SandboxViolation(format!(
+                "cannot TriggerServerEvent on reserved system prefix '{name}'"
+            )));
+        }
         let mut sv_args = Vec::with_capacity(args.len().saturating_sub(1));
         for a in args.iter().skip(1) {
             self.charge_copy(a)?;
@@ -2270,4 +2280,19 @@ impl<'a> JsonParser<'a> {
             }
         }
     }
+}
+
+/// Engine LMP3 negotiation events keep their historic `__americasm:` names for wire
+/// compatibility but are reserved like `__am:*` (wire-07 / open note).
+const RESERVED_LMP3_EVENT_PREFIX: &str = "__americasm:lmp3:";
+
+fn is_reserved_system_event(name: &str) -> bool {
+    let trimmed = name.trim();
+    [RESERVED_SYSTEM_EVENT_PREFIX, RESERVED_LMP3_EVENT_PREFIX]
+        .iter()
+        .any(|prefix| {
+            trimmed
+                .get(..prefix.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+        })
 }

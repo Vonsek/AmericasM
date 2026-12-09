@@ -226,6 +226,39 @@ pub fn validate_asset_path(raw_path: &str) -> Result<String, AssetValidationErro
     Ok(normalized)
 }
 
+/// Size of the fixed DXBC container header: magic, 16-byte checksum, version, total size,
+/// chunk count.
+const DXBC_HEADER_LEN: usize = 32;
+
+/// True when `bytes[idx..]` starts a structurally plausible DXBC container: version 1, a total
+/// size that fits in the buffer and covers the header plus its chunk offset table, and at least
+/// one chunk. A bare `DXBC` byte run inside pixel or audio data does not qualify.
+fn is_embedded_dxbc_container(bytes: &[u8], idx: usize) -> bool {
+    let Some(header) = idx
+        .checked_add(DXBC_HEADER_LEN)
+        .and_then(|end| bytes.get(idx..end))
+    else {
+        return false;
+    };
+    if &header[0..4] != DXBC_MAGIC {
+        return false;
+    }
+    let read_u32 = |off: usize| {
+        u32::from_le_bytes([header[off], header[off + 1], header[off + 2], header[off + 3]])
+            as usize
+    };
+    let version = read_u32(20);
+    let total_size = read_u32(24);
+    let chunk_count = read_u32(28);
+    version == 1
+        && chunk_count >= 1
+        && chunk_count
+            .checked_mul(4)
+            .and_then(|table| table.checked_add(DXBC_HEADER_LEN))
+            .is_some_and(|min| total_size >= min)
+        && idx.checked_add(total_size).is_some_and(|end| end <= bytes.len())
+}
+
 /// Inspects raw asset bytes and rejects smuggled PE/MZ executables, DXBC/DXIL shader containers,
 /// SPIR-V shaders, ELF, or Mach-O binaries even when renamed to benign extensions (e.g. `.dds`).
 pub fn reject_forbidden_magic(path: &str, bytes: &[u8]) -> Result<(), AssetValidationError> {
@@ -270,11 +303,14 @@ pub fn reject_forbidden_magic(path: &str, bytes: &[u8]) -> Result<(), AssetValid
         }
     }
 
-    // Also scan for embedded DXBC shader containers or PE headers smuggled past a fake prefix
-    // (capped to first 256 KiB for O(1) bounded validation latency).
-    let scan_len = bytes.len().min(256 * 1024);
-    let window = &bytes[..scan_len];
-    if window.windows(4).any(|w| w == DXBC_MAGIC) {
+    // Also scan the whole file for embedded DXBC shader containers or PE images smuggled past a
+    // fake prefix. Callers bound `bytes` (`MAX_ASSET_BYTES`), so the cost is bounded too.
+    let window = bytes;
+    if window
+        .windows(4)
+        .enumerate()
+        .any(|(idx, w)| w == DXBC_MAGIC && is_embedded_dxbc_container(window, idx))
+    {
         return Err(AssetValidationError::ForbiddenMagicBytes {
             path: path.to_owned(),
             magic: "DXBC/DXIL",

@@ -211,6 +211,55 @@ impl SignedServerHeartbeat {
     }
 }
 
+/// Domain-separation prefix for a Masterlist v2 endpoint-ownership proof (mlv2-02).
+pub const ENDPOINT_PROOF_DOMAIN: &[u8] = b"AMERICASM-MASTERLIST-V2-EP\0";
+
+/// Bytes a server signs to prove that the key in its heartbeats is the key answering at
+/// `endpoint`. The masterlist sends a fresh random `nonce` to `endpoint` and expects this
+/// signature back; a heartbeat key that cannot answer there is not listed for that endpoint.
+pub fn endpoint_proof_bytes(
+    public_key: &[u8; 32],
+    endpoint: &str,
+    name: &str,
+    nonce: &[u8; 32],
+) -> Vec<u8> {
+    let mut buf =
+        Vec::with_capacity(ENDPOINT_PROOF_DOMAIN.len() + 64 + 8 + endpoint.len() + name.len());
+    buf.extend_from_slice(ENDPOINT_PROOF_DOMAIN);
+    buf.extend_from_slice(public_key);
+    buf.extend_from_slice(nonce);
+    push_len_prefixed(&mut buf, endpoint.as_bytes());
+    push_len_prefixed(&mut buf, name.as_bytes());
+    buf
+}
+
+/// Server side: answers an endpoint-ownership challenge with the heartbeat signing key.
+pub fn sign_endpoint_proof(
+    signing_key: &SigningKey,
+    endpoint: &str,
+    name: &str,
+    nonce: &[u8; 32],
+) -> [u8; 64] {
+    let public_key = signing_key.verifying_key().to_bytes();
+    signing_key
+        .sign(&endpoint_proof_bytes(&public_key, endpoint, name, nonce))
+        .to_bytes()
+}
+
+/// Masterlist side: verifies that the key of `hb` answered challenge `nonce` for the endpoint
+/// and name carried in `hb`.
+pub fn verify_endpoint_proof(
+    hb: &SignedServerHeartbeat,
+    nonce: &[u8; 32],
+    signature: &[u8; 64],
+) -> Result<(), MasterlistV2Error> {
+    let vk = VerifyingKey::from_bytes(&hb.public_key)
+        .map_err(|_| MasterlistV2Error::InvalidPublicKey)?;
+    let msg = endpoint_proof_bytes(&hb.public_key, &hb.payload.endpoint, &hb.payload.name, nonce);
+    vk.verify_strict(&msg, &Signature::from_bytes(signature))
+        .map_err(|_| MasterlistV2Error::InvalidSignature)
+}
+
 /// Per-server last-seen state maintained by [`HeartbeatAntiSpoofGuard`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct ServerHeartbeatState {

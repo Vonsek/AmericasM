@@ -148,7 +148,12 @@ fn rejects_smuggled_pe_and_dxbc_binaries_renamed_to_dds() {
 
     // 3. DXBC shader embedded after a valid-looking DDS header
     let mut embedded_dxbc = build_dds_fourcc(512, 512, 1, b"DXT1");
-    embedded_dxbc.extend_from_slice(b"DXBC\x01\x02\x03\x04");
+    embedded_dxbc.extend_from_slice(b"DXBC");
+    embedded_dxbc.extend_from_slice(&[0u8; 16]); // checksum
+    embedded_dxbc.extend_from_slice(&1u32.to_le_bytes()); // version
+    embedded_dxbc.extend_from_slice(&36u32.to_le_bytes()); // total size: header + 1 offset
+    embedded_dxbc.extend_from_slice(&1u32.to_le_bytes()); // chunk count
+    embedded_dxbc.extend_from_slice(&36u32.to_le_bytes()); // chunk offset table
     assert!(matches!(
         validate_stream_asset("mod", "stream/livery.dds", &embedded_dxbc, &cfg),
         Err(AssetValidationError::ForbiddenMagicBytes {
@@ -329,4 +334,30 @@ fn dds_estimate_counts_array_cubemap_volume_and_requires_full_payload() {
 
     // Plain 4096x4096 header with no payload at all is truncated.
     assert!(est("stream/t.dds", &build_dds_fourcc(4096, 4096, 1, b"DXT1")).is_err());
+}
+
+#[test]
+fn magic_scan_covers_whole_file_and_ignores_bare_dxbc_bytes() {
+    let cfg = AssetBudgetConfig::default();
+
+    // A bare "DXBC" byte run inside model data is not a shader container.
+    let mut model = vec![0x11u8; 4096];
+    model[1000..1004].copy_from_slice(b"DXBC");
+    assert!(validate_stream_asset("mod", "stream/car.yft", &model, &cfg).is_ok());
+
+    // A real container header placed after the old 256 KiB window is still found.
+    let mut smuggled = vec![0x11u8; 300 * 1024];
+    smuggled.extend_from_slice(b"DXBC");
+    smuggled.extend_from_slice(&[0u8; 16]);
+    smuggled.extend_from_slice(&1u32.to_le_bytes());
+    smuggled.extend_from_slice(&36u32.to_le_bytes());
+    smuggled.extend_from_slice(&1u32.to_le_bytes());
+    smuggled.extend_from_slice(&36u32.to_le_bytes());
+    assert!(matches!(
+        validate_stream_asset("mod", "stream/car.yft", &smuggled, &cfg),
+        Err(AssetValidationError::ForbiddenMagicBytes {
+            magic: "DXBC/DXIL",
+            ..
+        })
+    ));
 }

@@ -4320,3 +4320,35 @@ GlobalState.lmp3_register_blocked = (not ok_register)
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn compat_is_ace_allowed_never_treats_zero_like_ids_as_console() {
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+    load_real_server_resources(&mut rt, &host, &["americasm-compat-fivem"]);
+    for src in [
+        ScriptValue::Int(0),
+        ScriptValue::Float(0.0),
+        ScriptValue::Float(-0.0),
+        ScriptValue::Float(0.5),
+        ScriptValue::Float(f64::NAN),
+        ScriptValue::Str("0".to_owned()),
+        ScriptValue::Str("0.5".to_owned()),
+        ScriptValue::Int(-1),
+        ScriptValue::Null,
+    ] {
+        let got = rt
+            .call_export(
+                "americasm-compat-fivem",
+                "IsAceAllowed",
+                vec![src.clone(), ScriptValue::Str("admin.anything".to_owned())],
+                &host,
+            )
+            .unwrap();
+        assert_eq!(
+            got,
+            ScriptValue::Bool(false),
+            "IsAceAllowed({src:?}, \"admin.anything\")"
+        );
+    }
+}

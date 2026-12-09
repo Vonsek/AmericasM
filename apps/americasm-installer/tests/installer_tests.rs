@@ -1164,3 +1164,175 @@ fn install_uninstall_update_reject_game_install_and_sp_data_as_target_dir() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn signed_update_refuses_downgrade_but_allows_same_version_repair() {
+    let root = fresh_temp_dir("no_downgrade");
+    let staging = root.join("release");
+    let target = root.join("runtime");
+    fs::create_dir_all(&staging).unwrap();
+    fs::create_dir_all(&target).unwrap();
+    let signer = PlayerIdentity::generate().unwrap();
+    let pubkey_hex = encode_ed25519_pubkey_hex(&signer.verifying_key_bytes());
+
+    let v11 = b"MZ\x90\x00AMERICASM-V1-1-0-CURRENT";
+    let asi_src = staging.join(ASI_FILENAME);
+    let sig_src = staging.join(ASI_SIDECAR_FILENAME);
+    fs::write(&asi_src, v11).unwrap();
+    sign_asi_bytes(v11, ASI_FILENAME, "1.1.0", &signer)
+        .unwrap()
+        .save_json(&sig_src)
+        .unwrap();
+    install_verified(&InstallRequest {
+        target_dir: target.clone(),
+        asi_path: asi_src,
+        sig_path: sig_src,
+        expected_pubkey_hex: pubkey_hex.clone(),
+        expected_version: Some("1.1.0".to_owned()),
+    })
+    .expect("install v1.1.0");
+
+    // A validly signed but older build is refused and nothing changes.
+    let v10 = b"MZ\x90\x00AMERICASM-V1-0-0-OLD";
+    let err = apply_verified_staged_update(
+        &target,
+        &StagedUpdatePayload {
+            version: "1.0.0".to_owned(),
+            asi_asset_name: ASI_FILENAME.to_owned(),
+            asi_bytes: v10.to_vec(),
+            asi_sig_json: sign_asi_bytes(v10, ASI_FILENAME, "1.0.0", &signer)
+                .unwrap()
+                .to_json(),
+            signatures_toml: None,
+            setup_exe: None,
+        },
+        &pubkey_hex,
+    )
+    .expect_err("signed downgrade must be refused");
+    assert!(matches!(err, InstallerError::Manifest(_)), "{err:?}");
+    assert_eq!(
+        fs::read(target.join(MODS_SUBDIR).join(ASI_FILENAME)).unwrap(),
+        v11
+    );
+    assert_eq!(read_installed_version(&target), "1.1.0");
+
+    // Re-applying the same signed version (repair / --force) still works.
+    let report = apply_verified_staged_update(
+        &target,
+        &StagedUpdatePayload {
+            version: "1.1.0".to_owned(),
+            asi_asset_name: ASI_FILENAME.to_owned(),
+            asi_bytes: v11.to_vec(),
+            asi_sig_json: sign_asi_bytes(v11, ASI_FILENAME, "1.1.0", &signer)
+                .unwrap()
+                .to_json(),
+            signatures_toml: None,
+            setup_exe: None,
+        },
+        &pubkey_hex,
+    )
+    .expect("same-version repair must succeed");
+    assert_eq!(report.installed_version, "1.1.0");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn manifest_check_without_pinned_key_rejects_self_signed_manifest() {
+    let dir = fresh_temp_dir("lib01_self_signed");
+    let rogue = PlayerIdentity::generate().unwrap();
+    let sig = sign_asi_bytes(b"ROGUE-RELEASE", ASI_FILENAME, "99.0.0", &rogue).unwrap();
+    let manifest = dir.join("latest.json");
+    fs::write(
+        &manifest,
+        format!(
+            r#"{{"version":"{}","filename":"{}","blake3_hex":"{}","signer_pubkey_hex":"{}","signature_hex":"{}","download_url":"http://evil.invalid/americasm.asi"}}"#,
+            sig.version, sig.filename, sig.blake3_hex, sig.signer_pubkey_hex, sig.signature_hex
+        ),
+    )
+    .unwrap();
+
+    // Self-consistent signature, but no pin: must not be reported as a verified update.
+    let err = americasm_installer::check_update_from_local_file(&manifest, "1.0.0", None)
+        .expect_err("self-signed manifest must be rejected without a pinned key");
+    assert!(matches!(err, InstallerError::Manifest(_)), "{err:?}");
+
+    // An explicit pin of that key is still honoured (operator opt-in).
+    let pinned = encode_ed25519_pubkey_hex(&rogue.verifying_key_bytes());
+    let res =
+        americasm_installer::check_update_from_local_file(&manifest, "1.0.0", Some(&pinned))
+            .expect("explicitly pinned key verifies");
+    assert!(res.update_available);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn install_never_writes_an_mp_opt_in_marker_beside_the_asi() {
+    let root = fresh_temp_dir("no_mods_marker");
+    let staging = root.join("release");
+    let target = root.join("runtime");
+    fs::create_dir_all(&staging).unwrap();
+    fs::create_dir_all(&target).unwrap();
+    let signer = PlayerIdentity::generate().unwrap();
+    let pubkey_hex = encode_ed25519_pubkey_hex(&signer.verifying_key_bytes());
+    let asi = b"MZ\x90\x00AMERICASM-NO-MODS-MARKER";
+    let asi_src = staging.join(ASI_FILENAME);
+    let sig_src = staging.join(ASI_SIDECAR_FILENAME);
+    fs::write(&asi_src, asi).unwrap();
+    sign_asi_bytes(asi, ASI_FILENAME, "1.0.0", &signer)
+        .unwrap()
+        .save_json(&sig_src)
+        .unwrap();
+    install_verified(&InstallRequest {
+        target_dir: target.clone(),
+        asi_path: asi_src,
+        sig_path: sig_src,
+        expected_pubkey_hex: pubkey_hex,
+        expected_version: Some("1.0.0".to_owned()),
+    })
+    .expect("install");
+    // The install marker lives in the target root, where the ASI does not look...
+    assert!(target.join(ENABLED_MARKER_FILENAME).is_file());
+    // ...and nothing beside the ASI may opt it into MP without AMERICASM_MP=1.
+    for name in ["americasm-mp.enabled", "cta-mp.enabled"] {
+        assert!(
+            !target.join(MODS_SUBDIR).join(name).exists(),
+            "{name} must never be written beside the ASI"
+        );
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(windows)]
+#[test]
+fn hub_write_guards_fail_closed_on_dangling_junction() {
+    let base = fresh_temp_dir("hub_dangling_junction");
+    let dest = base.join("gone");
+    let link = base.join(DATA_MP_SUBDIR);
+    fs::create_dir_all(&dest).unwrap();
+    let made = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&link)
+        .arg(&dest)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !made {
+        eprintln!("mklink /J unavailable; dangling-junction test skipped");
+        let _ = fs::remove_dir_all(&base);
+        return;
+    }
+    fs::remove_dir(&dest).unwrap();
+    assert!(link.symlink_metadata().is_ok() && fs::canonicalize(&link).is_err());
+    assert!(matches!(
+        americasm_installer::guard_installer_mp_write_path(&link.join("known_servers.json")),
+        Err(InstallerError::UnsafePath(_))
+    ));
+    assert!(matches!(
+        americasm_installer::guard_installer_safe_output_path(&link),
+        Err(InstallerError::UnsafePath(_))
+    ));
+    let _ = fs::remove_dir(&link);
+    let _ = fs::remove_dir_all(&base);
+}

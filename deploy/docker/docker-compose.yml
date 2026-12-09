@@ -43,6 +43,9 @@ services:
     volumes:
       - ./resources:/opt/americasm/resources:ro
       - ./data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -57,7 +60,8 @@ services:
     environment:
       POSTGRES_DB: "${POSTGRES_DB:-americasm}"
       POSTGRES_USER: "${POSTGRES_USER:-americasm}"
-      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-change_me_in_env}"
+      # No default: set POSTGRES_PASSWORD in deploy/docker/.env. Empty makes postgres refuse to init.
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-}"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:

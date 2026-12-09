@@ -335,3 +335,42 @@ fn guard_fresh_key_flood_does_not_evict_established_replay_state() {
         Err(MasterlistV2Error::NonMonotonicSequence { .. })
     ));
 }
+
+#[test]
+fn endpoint_proof_binds_key_endpoint_name_and_nonce() {
+    use americasm_browser::masterlist_v2::{sign_endpoint_proof, verify_endpoint_proof};
+    let owner = sample_key(0x81);
+    let impostor = sample_key(0x82);
+    let now = 1_750_007_000;
+    let nonce = [0x5Au8; 32];
+    let owner_hb = SignedServerHeartbeat::sign(sample_payload(now, 1, 10), &owner).expect("sign");
+    // A fresh key advertising the same endpoint and name produces a valid heartbeat...
+    let impostor_hb =
+        SignedServerHeartbeat::sign(sample_payload(now, 1, 10), &impostor).expect("sign");
+    assert_eq!(impostor_hb.verify(now), Ok(()));
+    // ...but only the real server answers the challenge sent to the endpoint.
+    let answer =
+        sign_endpoint_proof(&owner, &owner_hb.payload.endpoint, &owner_hb.payload.name, &nonce);
+    assert_eq!(verify_endpoint_proof(&owner_hb, &nonce, &answer), Ok(()));
+    assert_eq!(
+        verify_endpoint_proof(&impostor_hb, &nonce, &answer),
+        Err(MasterlistV2Error::InvalidSignature)
+    );
+    // Bound to the nonce, the endpoint and the name.
+    assert_eq!(
+        verify_endpoint_proof(&owner_hb, &[0u8; 32], &answer),
+        Err(MasterlistV2Error::InvalidSignature)
+    );
+    let mut moved = owner_hb.clone();
+    moved.payload.endpoint = "198.51.100.9:30120".to_owned();
+    assert_eq!(
+        verify_endpoint_proof(&moved, &nonce, &answer),
+        Err(MasterlistV2Error::InvalidSignature)
+    );
+    let mut renamed = owner_hb.clone();
+    renamed.payload.name = "Other Server".to_owned();
+    assert_eq!(
+        verify_endpoint_proof(&renamed, &nonce, &answer),
+        Err(MasterlistV2Error::InvalidSignature)
+    );
+}

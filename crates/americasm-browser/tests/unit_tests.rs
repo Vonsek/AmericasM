@@ -377,3 +377,16 @@ fn masterlist_url_parser_does_not_panic_on_non_ascii() {
     }
     assert!(parse_masterlist_base_url("http://example.org:30125").is_ok());
 }
+
+#[test]
+fn scheme_less_masterlist_url_defaults_to_https() {
+    let ep = parse_masterlist_base_url("americasm.tech").unwrap();
+    assert!(ep.https);
+    assert_eq!(ep.port, 443);
+    let ep = parse_masterlist_base_url("127.0.0.1:30130").unwrap();
+    assert!(ep.https);
+    assert_eq!(ep.port, 30130);
+    // Explicit http:// is still honoured.
+    let ep = parse_masterlist_base_url("http://127.0.0.1:30130").unwrap();
+    assert!(!ep.https);
+}

@@ -709,4 +709,30 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn wasm_runtime_blocks_reserved_system_and_lmp3_event_prefixes() {
+        let wasm = build_event_logger_module(Some("__americasm:lmp3:scope"));
+        let (root, bundle) = make_temp_wasm_resource("wasm_reserved_lmp3", &wasm);
+        let host = InMemoryHostApi::new();
+        let mut rt = WasmScriptRuntime::new(ScriptSide::Server, WasmSandboxConfig::default());
+        rt.load_resource(&bundle, &host).unwrap();
+        let err = rt
+            .dispatch_event(
+                &ScriptEvent {
+                    name: "onResourceStart".to_owned(),
+                    source: None,
+                    args: vec![ScriptValue::Str("wasm_reserved_lmp3".to_owned())],
+                },
+                &host,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, ScriptError::SandboxViolation(_)),
+            "expected SandboxViolation for reserved LMP3 NetEvent, got {err:?}"
+        );
+        dispatch(&mut rt, &host, "__americasm:lmp3:scope", true, "");
+        assert!(host.drain_logs().is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
 }

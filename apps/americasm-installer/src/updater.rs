@@ -498,6 +498,19 @@ pub fn apply_verified_staged_update(
         None
     };
 
+    // updater-01: refuse a signed downgrade. The installed version comes from the installed
+    // signed sidecar, not the unsigned americasm_version.txt. Re-applying the same version
+    // (repair / --force) stays allowed; rolling back needs an explicit `install`.
+    let installed_sidecar = target_dir.join(MODS_SUBDIR).join(ASI_SIDECAR_FILENAME);
+    if let Ok(installed_sig) = AsiReleaseSignature::load_json(&installed_sidecar)
+        && compare_semver(&asi_sig.version, &installed_sig.version) == Ordering::Less
+    {
+        return Err(InstallerError::Manifest(format!(
+            "refusing signed downgrade from v{} to v{}; use `install` to roll back explicitly",
+            installed_sig.version, asi_sig.version
+        )));
+    }
+
     let previous_version = read_installed_version(target_dir);
 
     // 4. Validate ALL destination paths stay strictly outside singleplayer `<target>/data/`.
