@@ -585,3 +585,65 @@ fn ownership_registry_zero_leak_and_nui_focus_release() {
         );
     }
 }
+
+#[test]
+fn capability_policy_allowlists_apply_to_api_v1_resources() {
+    use americasm_scripting::{CapabilitiesManifest, CapabilityPolicy, ResourceCapability};
+    use std::collections::BTreeSet;
+
+    let none = CapabilitiesManifest::default();
+    let list = |names: &[&str]| Some(names.iter().map(|s| (*s).to_owned()).collect::<BTreeSet<_>>());
+    let policy = CapabilityPolicy {
+        allow_http_resources: list(&["v1-webhook"]),
+        allow_ace_mutate_resources: list(&["americasm-permissions"]),
+    };
+    // V1 not on the list: denied for the two allowlisted capabilities ...
+    for cap in [ResourceCapability::Http, ResourceCapability::AceMutate] {
+        assert!(policy.check("v1-evil", 1, &none, cap).is_err(), "{cap:?}");
+    }
+    // ... but every other capability stays permissive for V1 (no [capabilities] needed).
+    for cap in [
+        ResourceCapability::Db,
+        ResourceCapability::Nui,
+        ResourceCapability::Stream,
+        ResourceCapability::EntitySpawn,
+        ResourceCapability::RoutingBuckets,
+    ] {
+        assert!(policy.check("v1-evil", 1, &none, cap).is_ok(), "{cap:?}");
+    }
+    // V1 named on the list: allowed without declaring anything.
+    assert!(policy.check("v1-webhook", 1, &none, ResourceCapability::Http).is_ok());
+    assert!(policy.check("americasm-permissions", 1, &none, ResourceCapability::AceMutate).is_ok());
+    // "*" allows everyone.
+    let star = CapabilityPolicy {
+        allow_http_resources: list(&["*"]),
+        allow_ace_mutate_resources: list(&["*"]),
+    };
+    assert!(star.check("v1-any", 1, &none, ResourceCapability::Http).is_ok());
+    assert!(star.check("v1-any", 1, &none, ResourceCapability::AceMutate).is_ok());
+    // No policy configured: V1 keeps today's fully permissive behaviour.
+    let unset = CapabilityPolicy::default();
+    assert!(unset.check("v1-any", 1, &none, ResourceCapability::Http).is_ok());
+    assert!(unset.check("v1-any", 1, &none, ResourceCapability::AceMutate).is_ok());
+    // V2 still needs the manifest declaration on top of the list.
+    assert!(policy.check("v1-webhook", 2, &none, ResourceCapability::Http).is_err());
+}
+
+#[test]
+fn ace_bfs_cap_fails_closed_instead_of_dropping_inherited_denies() {
+    use americasm_scripting::AceEngine;
+
+    let mut ace = AceEngine::new();
+    ace.add_principal("identifier.cta:abc", "group.trial", None).unwrap();
+    ace.add_principal("group.trial", "group.no_admin", None).unwrap();
+    ace.add_ace("group.no_admin", "admin.*", false, None).unwrap();
+    ace.add_ace("group.admin", "admin.*", true, None).unwrap();
+    ace.add_principal("identifier.cta:abc", "group.admin", Some("evil")).unwrap();
+    assert!(!ace.is_identity_allowed("cta:abc", "admin.kick"), "deny must win");
+    // Flood the BFS so the persistent deny parent is never expanded.
+    for i in 0..252 {
+        ace.add_principal("identifier.cta:abc", &format!("f{i}"), Some("evil")).unwrap();
+    }
+    assert!(!ace.is_identity_allowed("cta:abc", "admin.kick"), "truncated BFS must fail closed");
+    assert!(!ace.is_principal_allowed("identifier.cta:abc", "admin.kick"));
+}

@@ -809,6 +809,15 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         example: "local res = GetCurrentResourceName()",
     },
     ApiDocEntry {
+        name: "GetInvokingResource",
+        category: "Resources",
+        side: "shared",
+        summary: "Returns the name of the resource that called the currently running export, or nil when no other resource invoked it (engine/host calls, events, ticks).",
+        params: &[],
+        returns: "string?",
+        example: "if GetInvokingResource() ~= nil then return false end",
+    },
+    ApiDocEntry {
         name: "IsPlayerAceAllowed",
         category: "Permissions",
         side: "server",

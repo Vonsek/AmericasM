@@ -635,6 +635,14 @@ Returns the canonical name of the currently executing resource VM.
 local res = GetCurrentResourceName()
 ```
 
+### `GetInvokingResource() -> string?` (`shared`)
+
+Returns the name of the resource that called the currently running export, or nil when no other resource invoked it (engine/host calls, events, ticks).
+
+```lua
+if GetInvokingResource() ~= nil then return false end
+```
+
 ## RoutingBuckets
 
 ### `SetPlayerRoutingBucket(playerId: integer, bucket: integer) -> nil` (`server`)

@@ -338,11 +338,33 @@ AddEventHandler("playerDropped", function(playerId)
     end
 end)
 
+-- Mutating exports refuse calls from other resources unless the operator listed the caller
+-- in PermissionsConfig.trustedExportCallers (stops any resource granting itself 'owner').
+local function isTrustedExportCaller(exportName)
+    local invoker = type(GetInvokingResource) == "function" and GetInvokingResource() or nil
+    if invoker == nil or invoker == GetCurrentResourceName() then
+        return true
+    end
+    local trusted = PermissionsConfig.trustedExportCallers
+    if type(trusted) == "table" then
+        for i = 1, #trusted do
+            if trusted[i] == invoker then
+                return true
+            end
+        end
+    end
+    print("[americasm-permissions] refused " .. exportName .. " from untrusted resource '" .. tostring(invoker) .. "'")
+    return false
+end
+
 exports("IsAllowed", function(src, perm)
     return isAllowed(src, perm)
 end)
 
 exports("SetGroup", function(src, groupName)
+    if not isTrustedExportCaller("SetGroup") then
+        return false
+    end
     return setGroup(src, groupName)
 end)
 
@@ -351,14 +373,23 @@ exports("GetGroup", function(src)
 end)
 
 exports("AddPrincipal", function(src, principal)
+    if not isTrustedExportCaller("AddPrincipal") then
+        return false
+    end
     return addPrincipal(src, principal)
 end)
 
 exports("RemovePrincipal", function(src, principal)
+    if not isTrustedExportCaller("RemovePrincipal") then
+        return false
+    end
     return removePrincipal(src, principal)
 end)
 
 exports("GrantPermission", function(principal, perm)
+    if not isTrustedExportCaller("GrantPermission") then
+        return false
+    end
     if type(principal) ~= "string" or type(perm) ~= "string" or principal == "" or perm == "" then
         return false
     end
@@ -376,6 +407,9 @@ exports("GrantPermission", function(principal, perm)
 end)
 
 exports("DenyPermission", function(principal, perm)
+    if not isTrustedExportCaller("DenyPermission") then
+        return false
+    end
     if type(principal) ~= "string" or type(perm) ~= "string" or principal == "" or perm == "" then
         return false
     end

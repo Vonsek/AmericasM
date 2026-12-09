@@ -41,6 +41,14 @@ pub const MAX_STRING_PATTERN_TOTAL_QUANTIFIERS: usize = 4;
 /// Maximum wildcard repetition quantifiers (`.*`, `.+`, `.-`) allowed per Lua pattern.
 pub const MAX_STRING_WILDCARD_QUANTIFIERS: usize = 1;
 
+/// Upper bound on Lua matcher steps for one non-plain pattern call: `starts * (n+1)^k * 2^q`,
+/// where `k` counts unbounded quantifiers, `%b` and back-references (each can scan/backtrack over
+/// the whole input) and `q` counts `?`. The budget is one unbounded item over the largest
+/// allowed input (`(4096+1)^2`), so `%s+$` on 4 KiB stays legal but `a*.a*b` is only allowed on
+/// inputs below ~256 bytes. The C matcher never hits `LUA_MASKCOUNT`, so this is its only bound.
+pub const MAX_STRING_PATTERN_STEPS: u64 =
+    (MAX_STRING_PATTERN_INPUT_LEN as u64 + 1) * (MAX_STRING_PATTERN_INPUT_LEN as u64 + 1);
+
 /// Maximum capture groups `(...)` allowed per Lua pattern.
 pub const MAX_STRING_PATTERN_CAPTURES: usize = 4;
 
@@ -521,6 +529,8 @@ fn validate_pattern_call(
     let mut total_quantifiers = 0usize;
     let mut wildcard_quantifiers = 0usize;
     let mut captures = 0usize;
+    // `%bxy` and back-references `%1`..`%9` scan up to the whole input per attempt.
+    let mut linear_items = 0u32;
     let mut in_char_class = false;
     let mut prev_was_quantified = false;
     let mut prev_was_optional = false;
@@ -560,6 +570,19 @@ fn validate_pattern_call(
             prev_was_optional = false;
             prev_atom_can_quantify = true;
             prev_atom_is_wildcard = false;
+            match pattern.get(i + 1) {
+                Some(b'b') => {
+                    linear_items += 1;
+                    prev_atom_can_quantify = false;
+                    i = i.saturating_add(4);
+                    continue;
+                }
+                Some(b'1'..=b'9') => {
+                    linear_items += 1;
+                    prev_atom_can_quantify = false;
+                }
+                _ => {}
+            }
             i = i.saturating_add(2);
             continue;
         }
@@ -668,6 +691,21 @@ fn validate_pattern_call(
         prev_atom_is_wildcard = b == b'.';
         i += 1;
     }
+
+    // Worst-case backtracking bound (`gmatch` ignores `^`, so it always tries every start).
+    let n = haystack_len as u64 + 1;
+    let anchored = pattern.first() == Some(&b'^') && op_name != "string.gmatch";
+    let heavy = (unbounded_quantifiers as u32).saturating_add(linear_items);
+    let optional = (total_quantifiers - unbounded_quantifiers) as u32;
+    let steps = n
+        .saturating_pow(heavy)
+        .saturating_mul(if anchored { 1 } else { n })
+        .saturating_mul(1u64.checked_shl(optional).unwrap_or(u64::MAX));
+    if steps > MAX_STRING_PATTERN_STEPS {
+        return Err(mlua::Error::RuntimeError(format!(
+            "{op_name} pattern is too expensive for a {haystack_len}-byte input (worst case {steps} steps > sandbox limit {MAX_STRING_PATTERN_STEPS}); shorten the input or simplify the pattern"
+        )));
+    }
     Ok(())
 }
 
@@ -688,7 +726,7 @@ fn install_bounded_string_pattern_guards(
         string_tbl.set(
             "find",
             lua.create_function(move |_, args: MultiValue| {
-                check_watchdog_not_tripped(&wd)?;
+                wd.check_budget()?;
                 let mut iter = args.iter();
                 let s_len = match iter.next() {
                     Some(Value::String(s)) => s.as_bytes().len(),
@@ -714,7 +752,7 @@ fn install_bounded_string_pattern_guards(
         string_tbl.set(
             "match",
             lua.create_function(move |_, args: MultiValue| {
-                check_watchdog_not_tripped(&wd)?;
+                wd.check_budget()?;
                 let mut iter = args.iter();
                 let s_len = match iter.next() {
                     Some(Value::String(s)) => s.as_bytes().len(),
@@ -738,7 +776,7 @@ fn install_bounded_string_pattern_guards(
         string_tbl.set(
             "gmatch",
             lua.create_function(move |_, args: MultiValue| {
-                check_watchdog_not_tripped(&wd)?;
+                wd.check_budget()?;
                 let mut iter = args.iter();
                 let s_len = match iter.next() {
                     Some(Value::String(s)) => s.as_bytes().len(),
@@ -762,7 +800,7 @@ fn install_bounded_string_pattern_guards(
         string_tbl.set(
             "gsub",
             lua.create_function(move |lua, mut args: MultiValue| {
-                check_watchdog_not_tripped(&wd)?;
+                wd.check_budget()?;
                 let Some(s_val) = args.pop_front() else {
                     return orig.call::<MultiValue>(args);
                 };

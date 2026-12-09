@@ -233,7 +233,7 @@ impl AceEngine {
         if norm_child == norm_parent {
             return true;
         }
-        let ancestors_of_parent = self.collect_principals_for(&[norm_parent]);
+        let (ancestors_of_parent, _) = self.collect_principals_for(&[norm_parent]);
         ancestors_of_parent.contains(&norm_child)
     }
 
@@ -333,8 +333,9 @@ impl AceEngine {
         let Ok(norm_object) = normalize_ace_token(object) else {
             return false;
         };
-        let reachable = self.collect_principals_for(&[norm_principal]);
-        self.evaluate_reachable(&reachable, &norm_object)
+        let (reachable, truncated) = self.collect_principals_for(&[norm_principal]);
+        // A truncated graph may hide an inherited deny: fail closed.
+        !truncated && self.evaluate_reachable(&reachable, &norm_object)
     }
 
     /// Evaluates whether a verified Ed25519 `cta:<hex>` identity is allowed `object`.
@@ -353,8 +354,9 @@ impl AceEngine {
         } else {
             vec![format!("identifier.{norm_id}"), norm_id]
         };
-        let reachable = self.collect_principals_for(&seeds);
-        self.evaluate_reachable(&reachable, &norm_object)
+        let (reachable, truncated) = self.collect_principals_for(&seeds);
+        // A truncated graph may hide an inherited deny: fail closed.
+        !truncated && self.evaluate_reachable(&reachable, &norm_object)
     }
 
     /// Returns a deterministic snapshot of all persistent `(child, parent)` principal links
@@ -384,7 +386,9 @@ impl AceEngine {
             + self.ephemeral_rules.get(resource).map_or(0, Vec::len)
     }
 
-    fn collect_principals_for(&self, seeds: &[String]) -> HashSet<String> {
+    /// Returns every principal reachable from `seeds`, and `true` if the BFS hit
+    /// [`MAX_PRINCIPAL_BFS_VISITS`] and left some reachable principal out.
+    fn collect_principals_for(&self, seeds: &[String]) -> (HashSet<String>, bool) {
         let mut visited: HashSet<String> = HashSet::new();
         let mut queue: VecDeque<String> = VecDeque::new();
 
@@ -398,28 +402,25 @@ impl AceEngine {
         }
 
         while let Some(cur) = queue.pop_front() {
-            if visited.len() >= MAX_PRINCIPAL_BFS_VISITS {
-                break;
-            }
-            if let Some(parents) = self.persistent_principals.get(&cur) {
-                for parent in parents {
-                    if visited.len() < MAX_PRINCIPAL_BFS_VISITS && visited.insert(parent.clone()) {
-                        queue.push_back(parent.clone());
-                    }
+            let persistent = self.persistent_principals.get(&cur).into_iter().flatten();
+            let ephemeral = self
+                .ephemeral_principals
+                .values()
+                .flatten()
+                .filter(|(child, _)| child == &cur)
+                .map(|(_, parent)| parent);
+            for parent in persistent.chain(ephemeral) {
+                if visited.contains(parent) {
+                    continue;
                 }
-            }
-            for links in self.ephemeral_principals.values() {
-                for (child, parent) in links {
-                    if child == &cur
-                        && visited.len() < MAX_PRINCIPAL_BFS_VISITS
-                        && visited.insert(parent.clone())
-                    {
-                        queue.push_back(parent.clone());
-                    }
+                if visited.len() >= MAX_PRINCIPAL_BFS_VISITS {
+                    return (visited, true);
                 }
+                visited.insert(parent.clone());
+                queue.push_back(parent.clone());
             }
         }
-        visited
+        (visited, false)
     }
 
     fn evaluate_reachable(&self, reachable: &HashSet<String>, norm_object: &str) -> bool {

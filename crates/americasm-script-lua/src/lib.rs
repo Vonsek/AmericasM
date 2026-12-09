@@ -33,8 +33,8 @@ use americasm_scripting::{
     ResourceCapability, ResourceMetrics, RoutingBucketOp, ScriptError, ScriptEvent, ScriptHostApi,
     ScriptRuntime, ScriptSide, ScriptValue, ServerWorldOp, SpawnServerPedOpts, SpawnVehicleOpts,
     SpawnWorldPropOpts,
-    normalize_control_name, validate_convar_key, validate_economy_account_name,
-    validate_resource_sql,
+    normalize_control_name, resource_db_table_prefix, validate_convar_key,
+    validate_economy_account_name, validate_resource_sql,
 };
 use mlua::{Function, Lua, MultiValue, RegistryKey, Table, Thread, ThreadStatus, Value};
 
@@ -967,8 +967,11 @@ impl ResourceVm {
         self.metrics.clone()
     }
 
+    /// `invoker` is the calling resource for cross-resource export calls (`None` when
+    /// the host calls the export directly); it backs `GetInvokingResource()`.
     fn call_registered_export(
         &mut self,
+        invoker: Option<&str>,
         export_name: &str,
         args: &[ScriptValue],
     ) -> Result<ScriptValue, ScriptError> {
@@ -998,6 +1001,7 @@ impl ResourceVm {
         }
 
         let res = {
+            let _invoker = InvokingResourceGuard::enter(&self.regs, invoker);
             let _guard = self.watchdog.arm(None);
             func.call::<Value>(lua_args)
         };
@@ -1456,6 +1460,18 @@ impl LuaScriptRuntime {
             globals.set(
                 "GetCurrentResourceName",
                 lua.create_function(move |_, ()| Ok(res.clone()))?,
+            )?;
+        }
+
+        // 0b. `GetInvokingResource()` -> name of the resource whose export call is running
+        //     in this VM, or `nil` outside a cross-resource export call.
+        {
+            let regs = local_handlers.clone();
+            globals.set(
+                "GetInvokingResource",
+                lua.create_function(move |_, ()| {
+                    Ok(regs.lock().expect("local reg lock").invoking_resource.clone())
+                })?,
             )?;
         }
 
@@ -4027,7 +4043,7 @@ impl LuaScriptRuntime {
                                     ))
                                 })?;
                                 let result = locked
-                                    .call_registered_export(&export_name, &sv_args)
+                                    .call_registered_export(Some(&self_res), &export_name, &sv_args)
                                     .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
                                 drop(locked);
                                 wd_call.check_budget()?;
@@ -4088,6 +4104,41 @@ struct LocalReg {
     next_thread_seq: u64,
     in_flight_threads: usize,
     db_calls_remaining: usize,
+    /// Resource whose cross-resource export call is currently running in this VM
+    /// (`GetInvokingResource()`); host-side only, so Lua code can never forge it.
+    invoking_resource: Option<String>,
+}
+
+/// Sets `LocalReg::invoking_resource` for one export call and restores the previous
+/// value on drop, so Lua errors and Rust unwinds can never leave a stale caller behind.
+struct InvokingResourceGuard {
+    regs: Arc<Mutex<LocalReg>>,
+    prev: Option<String>,
+}
+
+impl InvokingResourceGuard {
+    fn enter(regs: &Arc<Mutex<LocalReg>>, invoker: Option<&str>) -> Self {
+        let prev = std::mem::replace(
+            &mut regs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .invoking_resource,
+            invoker.map(str::to_owned),
+        );
+        Self {
+            regs: Arc::clone(regs),
+            prev,
+        }
+    }
+}
+
+impl Drop for InvokingResourceGuard {
+    fn drop(&mut self) {
+        self.regs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .invoking_resource = self.prev.take();
+    }
 }
 
 impl LocalReg {
@@ -4797,6 +4848,20 @@ impl ScriptRuntime for LuaScriptRuntime {
         host: &dyn ScriptHostApi,
     ) -> Result<(), ScriptError> {
         let name = res.name().to_owned();
+        // Two names that normalise to the same `res_<clean>__` DB prefix (e.g. `a-b`, `a_b`,
+        // `A--B`) would share each other's SQL tables; the first one loaded keeps the namespace.
+        let db_prefix = resource_db_table_prefix(&name);
+        if let Some(owner) = self
+            .vms
+            .lock()
+            .expect("vms lock")
+            .keys()
+            .find(|k| **k != name && resource_db_table_prefix(k) == db_prefix)
+        {
+            return Err(ScriptError::PermissionDenied(format!(
+                "resource '{name}' shares DB table namespace '{db_prefix}' with loaded resource '{owner}'; rename one of them"
+            )));
+        }
         let sources = match self.side {
             ScriptSide::Server => res.load_server_script_sources()?,
             ScriptSide::Client => res.load_client_script_sources()?,
@@ -4966,7 +5031,7 @@ impl ScriptRuntime for LuaScriptRuntime {
         let res = {
             let mut vm = vm_arc.lock().expect("vm lock");
             vm.regs.lock().expect("local reg lock").db_calls_remaining = MAX_DB_CALLS_PER_TURN;
-            vm.call_registered_export(export, &args)
+            vm.call_registered_export(None, export, &args)
         };
         if matches!(res, Err(ScriptError::WatchdogTimeout { .. })) {
             self.quarantine_resource_with_host(resource, Some(host));
