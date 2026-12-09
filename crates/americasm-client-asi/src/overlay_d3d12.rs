@@ -516,6 +516,25 @@ pub fn drain_pending_commands() -> Vec<OverlayCommand> {
     std::mem::take(&mut st.pending_commands)
 }
 
+/// Computes the capped logical software-canvas resolution for the D3D12 overlay.
+///
+/// Layouts and fonts in `overlay_ui.rs` are designed for 1080p logical coordinates. On 1440p/4K
+/// displays (`physical_h > 1080`), capping logical height to `1080` while preserving exact aspect
+/// ratio makes the UI scale cleanly (2.0x at 4K `3840x2160` -> `1920x1080`) and cuts CPU software
+/// rasterization + GPU upload bandwidth by 4x while the D3D12 hardware sampler stretches crisply
+/// to the full swapchain viewport.
+#[inline]
+pub fn logical_overlay_size(physical_w: u32, physical_h: u32) -> (u32, u32) {
+    let pw = physical_w.max(1);
+    let ph = physical_h.max(1);
+    if ph <= 1080 {
+        return (pw, ph);
+    }
+    let log_h = 1080u32;
+    let log_w = ((pw as f64 * 1080.0 / ph as f64).round() as u32).clamp(640, 2560);
+    (log_w, log_h)
+}
+
 /// Invoked from [`crate::overlay_input`]'s Win32 `WndProc` hook. Returns `true` if consumed.
 pub fn handle_live_wndproc_message(
     msg: u32,
@@ -931,10 +950,11 @@ mod d3d12_backend {
             {
                 return;
             }
-            if (comp.tex_width != desc.Width
-                || comp.tex_height != desc.Height
+            let (log_w, log_h) = super::logical_overlay_size(desc.Width, desc.Height);
+            if (comp.tex_width != log_w
+                || comp.tex_height != log_h
                 || comp.overlay_tex.is_none())
-                && !rebuild_overlay_texture(comp, desc.Width, desc.Height)
+                && !rebuild_overlay_texture(comp, log_w, log_h)
             {
                 return;
             }
@@ -962,7 +982,7 @@ mod d3d12_backend {
                     hud.camera = Some(cam);
                 }
                 let SharedOverlayState { ui, canvas, .. } = &mut *st;
-                canvas.resize(desc.Width, desc.Height);
+                canvas.resize(log_w, log_h);
                 let dirty = ui.render_if_dirty(canvas, &hud, need_initial_upload);
                 let mut uploaded = false;
                 if dirty {
@@ -1095,16 +1115,16 @@ mod d3d12_backend {
             let vp = D3D12_VIEWPORT {
                 TopLeftX: 0.0,
                 TopLeftY: 0.0,
-                Width: width as f32,
-                Height: height as f32,
+                Width: desc.Width as f32,
+                Height: desc.Height as f32,
                 MinDepth: 0.0,
                 MaxDepth: 1.0,
             };
             let sc_rect = RECT {
                 left: 0,
                 top: 0,
-                right: width as i32,
-                bottom: height as i32,
+                right: desc.Width as i32,
+                bottom: desc.Height as i32,
             };
             comp.cmd_list.RSSetViewports(&[vp]);
             comp.cmd_list.RSSetScissorRects(&[sc_rect]);

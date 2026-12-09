@@ -893,6 +893,7 @@ pub struct StandaloneOverlayUi {
     pub servers: Vec<ServerListing>,
     pub server_pings: HashMap<String, u32>,
     pub browser_store: ServerBrowserStore,
+    known_servers_path: Option<std::path::PathBuf>,
     pub loading_server_name: String,
     pub loading_endpoint: String,
     pub loading_stage: LoadingStage,
@@ -957,6 +958,7 @@ impl StandaloneOverlayUi {
             servers: Vec::new(),
             server_pings: HashMap::new(),
             browser_store: ServerBrowserStore::new(),
+            known_servers_path: None,
             loading_server_name: String::new(),
             loading_endpoint: String::new(),
             loading_stage: LoadingStage::Resolving,
@@ -1012,8 +1014,30 @@ impl StandaloneOverlayUi {
         let Ok(safe_path) = crate::sp_isolation::guard_mp_write_path(path) else {
             return;
         };
+        self.known_servers_path = Some(safe_path.clone());
         self.browser_store = ServerBrowserStore::load_or_empty(&safe_path);
         self.favorites = self.browser_store.favorite_endpoints();
+    }
+
+    /// Clears a stale TOFU Ed25519 key pin for `endpoint` on explicit user confirmation
+    /// ("Trust New Key"), preserving favorites/recents metadata and SP isolation.
+    fn clear_tofu_pin_for_endpoint(&mut self, endpoint: &str) {
+        let Some(ref path) = self.known_servers_path else {
+            return;
+        };
+        let Ok(safe_path) = crate::sp_isolation::guard_mp_write_path(path) else {
+            return;
+        };
+        let norm = normalize_server_endpoint(endpoint);
+        if let Ok(mut store) = americasm_proto::KnownServersStore::load(&safe_path) {
+            let mut changed = store.clear_pin(endpoint);
+            if !norm.is_empty() && store.clear_pin(&norm) {
+                changed = true;
+            }
+            if changed {
+                let _ = store.save(&safe_path);
+            }
+        }
     }
 
     /// Records a server connection in `<data-mp>\known_servers.json` recent history.
@@ -1704,6 +1728,13 @@ impl StandaloneOverlayUi {
             }
             HitAction::ClickReconnectLast => {
                 let card = self.disconnect_card.take()?;
+                let lower = card.reason.to_ascii_lowercase();
+                let is_key_mismatch = lower.contains("key mismatch")
+                    || lower.contains("key changed")
+                    || lower.contains("mitm");
+                if is_key_mismatch {
+                    self.clear_tofu_pin_for_endpoint(&card.endpoint);
+                }
                 self.record_recent_server(&card.endpoint, &card.server_name, ServerProfile::default());
                 self.begin_loading(&card.endpoint, &card.server_name);
                 Some(OverlayCommand::Connect {
@@ -3004,22 +3035,30 @@ impl StandaloneOverlayUi {
             },
         );
 
-        // Unexpected disconnect / server restart recovery card (Reconnect / Back to Browser).
+        // Unexpected disconnect / server restart recovery card (Reconnect / Trust New Key / Back to Browser).
         if let Some(card) = self.disconnect_card.clone() {
-            let cw = 480.min(w - 40).max(320);
-            let ch = 210;
+            let lower = card.reason.to_ascii_lowercase();
+            let is_key_mismatch = lower.contains("key mismatch")
+                || lower.contains("key changed")
+                || lower.contains("mitm");
+            let cw = 560.min(w - 40).max(340);
+            let ch = if is_key_mismatch { 236 } else { 216 };
             let cx = (w - cw) / 2;
             let cy = (h - ch) / 2;
 
             canvas.fill_rect(cx, cy, cw, ch, COL_BG_APP);
-            canvas.fill_rect(cx, cy, cw, 40, COL_BG_SURFACE);
+            canvas.fill_rect(cx, cy, cw, 42, COL_BG_SURFACE);
             canvas.stroke_rect(cx, cy, cw, ch, 2, COL_BORDER);
             canvas.fill_rect(cx, cy, cw, 3, COL_STATUS_WARN);
 
             canvas.draw_text_styled(
                 cx + 20,
                 cy + 12,
-                "Disconnected from Server",
+                if is_key_mismatch {
+                    "Server Identity Key Changed"
+                } else {
+                    "Disconnected from Server"
+                },
                 OverlayFont::Outfit,
                 17,
                 700,
@@ -3027,7 +3066,7 @@ impl StandaloneOverlayUi {
             );
             canvas.draw_text_clipped(
                 cx + 20,
-                cy + 56,
+                cy + 58,
                 cw - 40,
                 &card.server_name,
                 OverlayFont::Outfit,
@@ -3035,20 +3074,48 @@ impl StandaloneOverlayUi {
                 600,
                 COL_TEXT_PRIMARY,
             );
-            canvas.draw_text_clipped(
-                cx + 20,
-                cy + 88,
-                cw - 40,
-                &card.reason,
-                OverlayFont::Outfit,
-                14,
-                500,
-                COL_TEXT_MUTED,
-            );
+            if is_key_mismatch {
+                canvas.draw_text_clipped(
+                    cx + 20,
+                    cy + 90,
+                    cw - 40,
+                    "This server's Ed25519 security key changed since your last visit.",
+                    OverlayFont::Outfit,
+                    14,
+                    500,
+                    COL_TEXT_PRIMARY,
+                );
+                canvas.draw_text_clipped(
+                    cx + 20,
+                    cy + 114,
+                    cw - 40,
+                    "Click 'Trust New Key' if this server was reinstalled or restarted cleanly.",
+                    OverlayFont::Outfit,
+                    13,
+                    500,
+                    COL_TEXT_MUTED,
+                );
+            } else {
+                canvas.draw_text_clipped(
+                    cx + 20,
+                    cy + 90,
+                    cw - 40,
+                    &card.reason,
+                    OverlayFont::Outfit,
+                    14,
+                    500,
+                    COL_TEXT_MUTED,
+                );
+            }
 
             let btn_y = cy + ch - 54;
             let btn_h = 36;
-            let recon_rect = HitRect::new(cx + 20, btn_y, 170, btn_h);
+            let primary_label = if is_key_mismatch {
+                "Trust New Key"
+            } else {
+                "Reconnect"
+            };
+            let recon_rect = HitRect::new(cx + 20, btn_y, 190, btn_h);
             let recon_bg = if recon_rect.contains(self.cursor_x, self.cursor_y) {
                 COL_ACCENT_GREEN_HOVER
             } else {
@@ -3061,18 +3128,18 @@ impl StandaloneOverlayUi {
                 recon_rect.h,
                 recon_bg,
             );
-            let (rw, rh) = OverlayCanvas::measure_text("Reconnect", OverlayFont::Outfit, 15, 600);
+            let (rw, rh) = OverlayCanvas::measure_text(primary_label, OverlayFont::Outfit, 15, 600);
             canvas.draw_text_styled(
                 recon_rect.x + (recon_rect.w - rw) / 2,
                 recon_rect.y + (recon_rect.h - rh) / 2,
-                "Reconnect",
+                primary_label,
                 OverlayFont::Outfit,
                 15,
                 600,
                 COL_TEXT_PRIMARY,
             );
 
-            let back_rect = HitRect::new(cx + cw - 190, btn_y, 170, btn_h);
+            let back_rect = HitRect::new(cx + cw - 200, btn_y, 180, btn_h);
             let back_bg = if back_rect.contains(self.cursor_x, self.cursor_y) {
                 COL_BG_HOVER
             } else {
