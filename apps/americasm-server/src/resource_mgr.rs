@@ -868,6 +868,20 @@ impl ResourceManager {
         Ok(cancelled)
     }
 
+    /// Returns `true` if any running Lua or JS resource handles the server hook `name`, so hot
+    /// paths can skip building and dispatching hooks nobody listens to.
+    pub fn has_server_hook_handler(&self, name: &str) -> bool {
+        if self.catalog.running().is_empty() {
+            return false;
+        }
+        self.runtime.has_event_handler(name)
+            || (self
+                .resource_runtimes
+                .values()
+                .any(|&k| k == ResourceRuntimeKind::Js)
+                && self.js_runtime.has_event_handler(name))
+    }
+
     /// Returns all `ServerInfo` (`sets` / `SetConvarServerInfo` / `SetGameType` / `SetMapName`)
     /// ConVars sorted by key.
     pub fn server_info_convars(&self) -> Vec<(String, String)> {

@@ -56,6 +56,14 @@ impl JsScriptRuntime {
         self.vms.contains_key(name)
     }
 
+    /// Returns `true` if any loaded JS resource has a local or net handler for `name`.
+    pub fn has_event_handler(&self, name: &str) -> bool {
+        self.vms.values().any(|vm| {
+            vm.local_events.get(name).is_some_and(|h| !h.is_empty())
+                || vm.net_events.get(name).is_some_and(|h| !h.is_empty())
+        })
+    }
+
     /// Loads a JS resource bundle with an optional cross-runtime export bridge.
     pub fn load_resource_with_bridge(
         &mut self,

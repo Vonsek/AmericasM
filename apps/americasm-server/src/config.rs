@@ -289,7 +289,7 @@ disabled_resources = []
 
 [admin]
 # Enable server-authoritative movement & combat anticheat checks.
-enable_anticheat = false
+enable_anticheat = true
 
 # Grant automatic admin privileges to local loopback UDP clients (keep false in production).
 allow_loopback_admin = false
@@ -445,7 +445,7 @@ enabled_resources = {res_list}
 disabled_resources = []
 
 [admin]
-enable_anticheat = false
+enable_anticheat = true
 allow_loopback_admin = false
 admin_identities = []
 admin_api_bind = "{admin_api}"
@@ -1041,7 +1041,8 @@ pub struct ServerConfig {
     pub client_relay_event_allowlist: Vec<String>,
     /// Optional path to persistent server Ed25519 identity key.
     pub server_key_path: Option<PathBuf>,
-    /// Enable server-authoritative anticheat sanity checks on `PlayerState` (default `true`).
+    /// Enable server-authoritative anticheat sanity checks on `PlayerState` (code default `false`;
+    /// the generated `server.toml` turns it on).
     pub enable_anticheat: bool,
     /// Allow unauthenticated LMP2 `Discover` responses to WAN (non-loopback, non-private LAN) IPs.
     /// Loopback and private RFC 1918 LAN discovery are always allowed (rate-limited).
@@ -2674,5 +2675,15 @@ allowed_client_builds = [
         for secret in ["DSN_SECRET_1", "RCON_SECRET_2", "TOKEN_SECRET_3"] {
             assert!(!dbg.contains(secret), "Debug leaked {secret}: {dbg}");
         }
+    }
+
+    /// defaults-01: generated configs turn the movement guard on; the code default stays off.
+    #[test]
+    fn default_server_toml_enables_movement_guard() {
+        assert!(ServerConfig::parse_toml(DEFAULT_SERVER_TOML).enable_anticheat);
+        assert!(
+            !ServerConfig::default().enable_anticheat,
+            "configs without the key keep the previous behaviour"
+        );
     }
 }

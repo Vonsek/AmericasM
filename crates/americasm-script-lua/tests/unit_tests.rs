@@ -4272,3 +4272,51 @@ assert(SetMapName == nil, "SetMapName must be nil on client")
     let _ = fs::remove_dir_all(&srv_dir);
     let _ = fs::remove_dir_all(&cli_dir);
 }
+
+#[test]
+fn has_event_handler_reports_only_registered_events() {
+    let (dir, bundle) = make_resource(
+        "has_handler",
+        "scope-listener",
+        r#"
+AddEventHandler("entityEnteredScope", function(observer, entity) end)
+"#,
+    );
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+    assert!(!rt.has_event_handler("entityEnteredScope"));
+    rt.load_resource(&bundle, &host).unwrap();
+    assert!(rt.has_event_handler("entityEnteredScope"));
+    assert!(!rt.has_event_handler("entityLeftScope"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn lmp3_engine_events_are_reserved_for_scripts() {
+    let (dir, bundle) = make_resource(
+        "lmp3_reserved",
+        "lmp3-spoof",
+        r#"
+local ok_trigger = pcall(function()
+    TriggerClientEvent("__americasm:lmp3:ack", 1, "0xffffffffffffffff")
+end)
+local ok_register = pcall(function()
+    RegisterNetEvent("__americasm:lmp3:scope", function() end)
+end)
+GlobalState.lmp3_trigger_blocked = (not ok_trigger)
+GlobalState.lmp3_register_blocked = (not ok_register)
+"#,
+    );
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+    rt.load_resource(&bundle, &host).unwrap();
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "lmp3_trigger_blocked"),
+        Some(BagValue::Bool(true))
+    );
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "lmp3_register_blocked"),
+        Some(BagValue::Bool(true))
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

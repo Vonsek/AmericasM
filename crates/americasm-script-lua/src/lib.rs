@@ -1217,6 +1217,19 @@ impl LuaScriptRuntime {
         self.scratch_vms.extend(guard.values().cloned());
     }
 
+    /// Returns `true` if any loaded resource VM has a handler registered for `name`.
+    pub fn has_event_handler(&self, name: &str) -> bool {
+        let vms: Vec<Arc<Mutex<ResourceVm>>> =
+            self.vms.lock().expect("vms lock").values().cloned().collect();
+        vms.iter().any(|vm_arc| {
+            let vm = vm_arc.lock().expect("vm lock");
+            let reg = vm.regs.lock().expect("local reg lock");
+            reg.event_handlers
+                .get(name)
+                .is_some_and(|keys| !keys.is_empty())
+        })
+    }
+
     /// Pre-populates cached player positions & State Bag entries for synchronous Lua reads.
     ///
     /// Applies incremental upserts and explicitly deletes any key mapped to [`BagValue::Null`],
@@ -6142,11 +6155,19 @@ fn extract_rpc_await(yielded: &MultiValue) -> Option<(u32, u64)> {
     Some((req_id, timeout_ms))
 }
 
+/// Engine LMP3 negotiation events keep their historic `__americasm:` names for wire
+/// compatibility but are reserved like `__am:*` (wire-07).
+const RESERVED_LMP3_EVENT_PREFIX: &str = "__americasm:lmp3:";
+
 fn is_reserved_system_event(name: &str) -> bool {
     let trimmed = name.trim();
-    trimmed.len() >= RESERVED_SYSTEM_EVENT_PREFIX.len()
-        && trimmed[..RESERVED_SYSTEM_EVENT_PREFIX.len()]
-            .eq_ignore_ascii_case(RESERVED_SYSTEM_EVENT_PREFIX)
+    [RESERVED_SYSTEM_EVENT_PREFIX, RESERVED_LMP3_EVENT_PREFIX]
+        .iter()
+        .any(|prefix| {
+            trimmed
+                .get(..prefix.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+        })
 }
 
 fn map_lua_error(resource: &str, err: mlua::Error) -> ScriptError {

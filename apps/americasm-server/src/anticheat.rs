@@ -12,7 +12,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
-use americasm_proto::PlayerId;
+use americasm_proto::{NetEntityId, PlayerId};
 
 /// Default queue crash-grace hold window (3 minutes = 180 seconds).
 pub const DEFAULT_QUEUE_GRACE_DURATION: Duration = Duration::from_secs(180);
@@ -22,6 +22,11 @@ pub const DEFAULT_TELEPORT_GRACE: Duration = Duration::from_millis(1_500);
 
 /// Default ragdoll / explosion knockback grace window (2.5 s).
 pub const DEFAULT_RAGDOLL_GRACE: Duration = Duration::from_millis(2_500);
+
+/// After a server-tracked seat change the movement envelope keeps its previous mode this long:
+/// a new seat does not grant the vehicle envelope at once, and leaving a vehicle at speed is not
+/// judged by the on-foot envelope (ac2-02).
+pub const SEAT_ENVELOPE_GRACE: Duration = Duration::from_secs(2);
 
 /// Action enforced when an Anti-Cheat v2 rule triggers.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -184,6 +189,12 @@ struct PlayerTrack {
     /// Lowest client-reported health observed since the last server-authorized heal/respawn.
     min_observed_health_since_heal: Option<u16>,
     entity_spawns: VecDeque<Instant>,
+    /// Server-reserved vehicle seat last seen for this player.
+    seat_vehicle: Option<NetEntityId>,
+    /// When `seat_vehicle` last changed.
+    seat_changed_at: Option<Instant>,
+    /// Envelope mode in effect before the last seat change.
+    mode_before_seat_change: MovementMode,
 }
 
 impl Default for PlayerTrack {
@@ -202,6 +213,9 @@ impl Default for PlayerTrack {
             last_observed_health: None,
             min_observed_health_since_heal: None,
             entity_spawns: VecDeque::new(),
+            seat_vehicle: None,
+            seat_changed_at: None,
+            mode_before_seat_change: MovementMode::OnFoot,
         }
     }
 }
@@ -285,6 +299,42 @@ impl AntiCheatEngine {
     ) {
         let track = self.players.entry(player_id).or_default();
         track.ragdoll_grace_until = Some(now + duration);
+    }
+
+    /// Picks the movement envelope from the server-reserved seat (`None` = on foot). A seat change
+    /// takes effect only after [`SEAT_ENVELOPE_GRACE`]; until then the previous mode is kept, so
+    /// claiming or toggling a seat never grants the vehicle envelope immediately (ac2-02).
+    pub fn movement_mode_for_seat(
+        &mut self,
+        player_id: PlayerId,
+        seat_vehicle: Option<NetEntityId>,
+        now: Instant,
+    ) -> MovementMode {
+        fn mode_for(seat: Option<NetEntityId>) -> MovementMode {
+            if seat.is_some() {
+                MovementMode::GroundVehicle
+            } else {
+                MovementMode::OnFoot
+            }
+        }
+        let in_grace = |changed_at: Option<Instant>| {
+            changed_at.is_some_and(|at| now.saturating_duration_since(at) < SEAT_ENVELOPE_GRACE)
+        };
+        let track = self.players.entry(player_id).or_default();
+        if track.seat_vehicle != seat_vehicle {
+            track.mode_before_seat_change = if in_grace(track.seat_changed_at) {
+                track.mode_before_seat_change
+            } else {
+                mode_for(track.seat_vehicle)
+            };
+            track.seat_vehicle = seat_vehicle;
+            track.seat_changed_at = Some(now);
+        }
+        if in_grace(track.seat_changed_at) {
+            track.mode_before_seat_change
+        } else {
+            mode_for(seat_vehicle)
+        }
     }
 
     /// Validates a player's movement sample against the mode's speed & acceleration envelope,
@@ -846,6 +896,51 @@ mod tests {
                 .is_err()
         });
         assert!(flagged, "3x on-foot speed via packet flooding must be flagged");
+    }
+
+    /// ac2-02: a new or toggled seat does not grant the vehicle envelope at once, a held seat
+    /// does, and leaving a vehicle keeps the vehicle envelope for the grace window only.
+    #[test]
+    fn audit_vehicle_envelope_needs_held_seat() {
+        let mut ac = AntiCheatEngine::default();
+        let pid = PlayerId(7);
+        let car = NetEntityId(42);
+        let t0 = Instant::now();
+
+        assert_eq!(ac.movement_mode_for_seat(pid, None, t0), MovementMode::OnFoot);
+        assert_eq!(
+            ac.movement_mode_for_seat(pid, Some(car), t0 + Duration::from_millis(10)),
+            MovementMode::OnFoot,
+            "a freshly claimed seat must not grant the vehicle envelope"
+        );
+        for i in 1..40u64 {
+            let seat = (i % 2 == 0).then_some(car);
+            assert_eq!(
+                ac.movement_mode_for_seat(pid, seat, t0 + Duration::from_millis(10 + i * 100)),
+                MovementMode::OnFoot,
+                "seat toggle {i} must never reach the vehicle envelope"
+            );
+        }
+
+        let t1 = t0 + Duration::from_secs(5);
+        assert_eq!(ac.movement_mode_for_seat(pid, Some(car), t1), MovementMode::OnFoot);
+        let t2 = t1 + SEAT_ENVELOPE_GRACE + Duration::from_millis(1);
+        assert_eq!(
+            ac.movement_mode_for_seat(pid, Some(car), t2),
+            MovementMode::GroundVehicle,
+            "a seat held for the grace window grants the vehicle envelope"
+        );
+
+        let t3 = t2 + Duration::from_secs(1);
+        assert_eq!(
+            ac.movement_mode_for_seat(pid, None, t3),
+            MovementMode::GroundVehicle,
+            "leaving a vehicle keeps the vehicle envelope during the grace window"
+        );
+        assert_eq!(
+            ac.movement_mode_for_seat(pid, None, t3 + SEAT_ENVELOPE_GRACE + Duration::from_millis(1)),
+            MovementMode::OnFoot
+        );
     }
 
     #[test]

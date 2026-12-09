@@ -52,7 +52,6 @@ use crate::admin_http::{
 };
 use crate::anticheat::{
     AntiCheatAction, AntiCheatEngine, AntiCheatFinding, AntiCheatRule, DEFAULT_TELEPORT_GRACE,
-    MovementMode,
     QueueGraceTable, SaltedBanMatcher,
 };
 use crate::asset_http::AssetHttpServer;
@@ -112,6 +111,9 @@ pub const EVENT_LMP3_ACK: &str = "__americasm:lmp3:ack";
 pub const EVENT_LMP3_TELEMETRY: &str = "__americasm:lmp3:telemetry";
 /// Compact LMP3 OneSync Infinity scope delta event sent to negotiated V3 peers (`server -> client`).
 pub const EVENT_LMP3_SCOPE: &str = "__americasm:lmp3:scope";
+/// Prefix of all engine LMP3 events. The historic names stay on the wire for V2/V3 compatibility,
+/// but clients and resources may not use the prefix (wire-07).
+const LMP3_EVENT_PREFIX: &str = "__americasm:lmp3:";
 
 /// Max entity ids per `__americasm:lmp3:scope` event. An id is at most 10 digits plus a comma,
 /// so 64 ids stay well under the 900-byte `MAX_EVENT_PAYLOAD_LEN`; a bigger delta is split
@@ -1306,6 +1308,38 @@ fn seq_is_stale(last: u32, seq: u32) -> bool {
     (seq.wrapping_sub(last) as i32) <= 0
 }
 
+/// Windows reports a UDP datagram larger than the receive buffer as WSAEMSGSIZE (10040) after it
+/// has been consumed; other platforms truncate it and return `Ok`.
+fn is_oversized_datagram_error(e: &io::Error) -> bool {
+    cfg!(windows) && e.raw_os_error() == Some(10040)
+}
+
+/// Deletes `ac-clip-*` files in `dir` last modified more than `max_age` ago and returns how many
+/// `ac-clip-*` entries remain (`usize::MAX` if `dir` cannot be read, so no clip is written).
+fn prune_ac_clips(dir: &std::path::Path, max_age: Duration) -> usize {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return usize::MAX;
+    };
+    let now = std::time::SystemTime::now();
+    let mut kept = 0usize;
+    for entry in rd.filter_map(Result::ok) {
+        if !entry.file_name().to_string_lossy().starts_with("ac-clip-") {
+            continue;
+        }
+        let expired = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| now.duration_since(t).ok())
+            .is_some_and(|age| age > max_age);
+        if expired && std::fs::remove_file(entry.path()).is_ok() {
+            continue;
+        }
+        kept += 1;
+    }
+    kept
+}
+
 struct ClientSlot {
     player_id: PlayerId,
     addr: SocketAddr,
@@ -1747,6 +1781,9 @@ pub struct Server {
     rx_packets: u64,
     tx_packets: u64,
     rx_dropped_packets: u64,
+    /// Last time a UDP receive error was logged, and how many were suppressed since (rate limit).
+    udp_recv_err_logged_at: Option<Instant>,
+    udp_recv_err_suppressed: u64,
     tx_buf: Vec<u8>,
     wire_tx_buf: Vec<u8>,
     plain_rx_buf: Vec<u8>,
@@ -2264,6 +2301,8 @@ impl Server {
             rx_packets: 0,
             tx_packets: 0,
             rx_dropped_packets: 0,
+            udp_recv_err_logged_at: None,
+            udp_recv_err_suppressed: 0,
             tx_buf: Vec::with_capacity(MAX_PACKET_SIZE),
             wire_tx_buf: Vec::with_capacity(MAX_WIRE_PACKET_SIZE),
             plain_rx_buf: Vec::with_capacity(MAX_PACKET_SIZE),
@@ -2319,6 +2358,25 @@ impl Server {
                     tracing::warn!(resource = %res_name, %err, "failed to auto-ensure configured resource");
                 }
             }
+        }
+
+        // defaults-01: warn when nothing enforces movement (legacy guard off and Anti-Cheat v2 off
+        // or only logging speed/teleport findings).
+        let ac = &server.config.anticheat;
+        let v2_enforces_movement = ac.enabled
+            && [AntiCheatRule::MovementSpeed, AntiCheatRule::Teleport]
+                .into_iter()
+                .any(|r| {
+                    !matches!(
+                        ac.policy.action_for(r),
+                        AntiCheatAction::Log | AntiCheatAction::Warn
+                    )
+                });
+        if !server.config.enable_anticheat && !v2_enforces_movement {
+            tracing::warn!(
+                "no movement enforcement: enable_anticheat = false and Anti-Cheat v2 speed/teleport \
+                 actions are log/warn only; modified clients can teleport freely"
+            );
         }
 
         Ok(server)
@@ -5314,6 +5372,22 @@ impl Server {
         }
     }
 
+    /// Logs a UDP receive error at most once per second, with the count suppressed since the last
+    /// line, so a datagram flood cannot become a log flood.
+    fn note_udp_recv_error(&mut self, e: &io::Error, now: Instant) {
+        const UDP_RECV_ERR_LOG_INTERVAL: Duration = Duration::from_secs(1);
+        if self
+            .udp_recv_err_logged_at
+            .is_some_and(|t| now.saturating_duration_since(t) < UDP_RECV_ERR_LOG_INTERVAL)
+        {
+            self.udp_recv_err_suppressed = self.udp_recv_err_suppressed.saturating_add(1);
+            return;
+        }
+        let suppressed = std::mem::take(&mut self.udp_recv_err_suppressed);
+        self.udp_recv_err_logged_at = Some(now);
+        tracing::warn!(%e, suppressed, "server UDP recv error");
+    }
+
     /// Runs one non-blocking server iteration: drains UDP, validates LMP2 handshakes & AEAD,
     /// enforces rate limits & anticheat, ticks bots & snapshot broadcasts, and evicts timed-out clients.
     pub fn step(&mut self, now: Instant) {
@@ -5336,8 +5410,15 @@ impl Server {
                 Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {
                     continue;
                 }
+                Err(e) if is_oversized_datagram_error(&e) => {
+                    // The oversized datagram is already consumed: drop it, count it, keep draining.
+                    received += 1;
+                    self.rx_dropped_packets = self.rx_dropped_packets.saturating_add(1);
+                    self.note_udp_recv_error(&e, now);
+                    continue;
+                }
                 Err(e) => {
-                    tracing::warn!(%e, "server UDP recv error");
+                    self.note_udp_recv_error(&e, now);
                     break;
                 }
             }
@@ -5370,6 +5451,7 @@ impl Server {
             }
             for net_id in evicted {
                 self.vehicles.remove(&net_id);
+                self.ephemeral_vehicles.remove(&net_id);
                 self.state_bags.remove_entity(net_id);
                 let raw_vid = net_id.raw();
                 for c in self.clients.values_mut() {
@@ -6042,9 +6124,14 @@ impl Server {
                     return;
                 }
 
-                // Check server capacity (unless reconnecting from same socket).
+                // Check server capacity (unless reconnecting from same socket or holding a crash-grace slot).
                 let is_existing = self.addr_to_id.contains_key(&src);
-                if !is_existing && self.total_player_count() >= usize::from(self.config.max_players)
+                let has_crash_grace = self
+                    .queue_grace
+                    .has_active_grace(res.identity_id.as_str(), now);
+                if !is_existing
+                    && !has_crash_grace
+                    && self.total_player_count() >= usize::from(self.config.max_players)
                 {
                     let reject = encode_handshake_reject(client_random, "server full");
                     self.send_wire_bytes(src, &reject);
@@ -6189,9 +6276,10 @@ impl Server {
             return;
         }
 
+        // Peek only: `finalize_client_join` consumes the hold and re-checks capacity (grace-01).
         let has_crash_grace = self
             .queue_grace
-            .consume_grace(pending.identity_id.as_str(), now);
+            .has_active_grace(pending.identity_id.as_str(), now);
         if self.total_player_count() >= usize::from(self.config.max_players) && !has_crash_grace {
             let mut ch = ReliableChannel::new();
             let disc = ch.queue_reliable(
@@ -6202,12 +6290,6 @@ impl Server {
             );
             self.send_encrypted_raw(src, &mut pending.cipher, &disc);
             return;
-        }
-        if has_crash_grace {
-            tracing::info!(
-                identity = %pending.identity_id,
-                "honored 3-minute crash-grace slot hold on reconnect"
-            );
         }
 
         // Dispatch `playerConnecting` deferral hook before finalizing join!
@@ -7088,11 +7170,12 @@ impl Server {
         if self.config.anticheat.enabled {
             let rtt_ms = self.clients.get(&client_id).map_or(0, |c| c.rtt_ms);
             // Strictly server-authoritative mode & ragdoll state (NEVER trust client seat_idx or DEAD flag!).
-            let mode = if authoritative_seat.is_some() {
-                MovementMode::GroundVehicle
-            } else {
-                MovementMode::OnFoot
-            };
+            // A seat change only switches the envelope after SEAT_ENVELOPE_GRACE (ac2-02).
+            let mode = self.anticheat_v2.movement_mode_for_seat(
+                client_id,
+                authoritative_seat.map(|(vid, _)| vid),
+                now,
+            );
             let is_ragdoll = self.lag_comp.is_dead(client_id);
             if let Err(finding) = self
                 .anticheat_v2
@@ -7194,7 +7277,15 @@ impl Server {
             } else if state.veh_model != 0 {
                 let net_id = self.ensure_owner_vehicle(client_id, state.veh_model);
                 state.veh_net_id = net_id;
-                let _ = self.entity_authority.try_reserve_seat(client_id, net_id, 0);
+                // Checked: a seat (and with it the vehicle envelope) only for a vehicle the server
+                // tracks, in this bucket, near the player. The legacy fallback id gets no seat.
+                let _ = self.entity_authority.try_reserve_seat_checked(
+                    client_id,
+                    client_bucket,
+                    seat_check_pos,
+                    net_id,
+                    0,
+                );
             }
         } else if state.seat_idx > 0 && state.veh_net_id.is_valid() {
             let claim = if self.vehicle_seat_locked_out(client_id, state.veh_net_id) {
@@ -7367,12 +7458,12 @@ impl Server {
             if !near_sender {
                 return;
             }
-            if self
+            if let Some(net_id) = self
                 .entity_authority
                 .promote_ambient_vehicle(sender_bucket, state, &mut self.next_vehicle_id)
-                .is_some()
             {
-                self.world_vehicles_dirty = true;
+                // Ambient street traffic is not a parked car: keep it out of the DB (onesync-01).
+                self.ephemeral_vehicles.insert(net_id);
             }
             return;
         }
@@ -8506,6 +8597,11 @@ impl Server {
 
         // Handle reserved internal `__am:*` system events exclusively in Rust before Lua dispatch!
         let name_lc = name.to_ascii_lowercase();
+        // LMP3 `ack`/`scope`/`telemetry` only travel server -> client; drop client copies before
+        // relay or Lua (no strike: older clients must keep working).
+        if name_lc.starts_with(LMP3_EVENT_PREFIX) {
+            return;
+        }
         if name_lc.starts_with(RESERVED_SYSTEM_EVENT_PREFIX) {
             if target == EventTarget::Server && name == EVENT_RPC_REQUEST {
                 self.handle_rpc_request(sender_id, &payload, now);
@@ -9321,7 +9417,14 @@ impl Server {
         let mut near_total = 0usize;
         let mut mid_total = 0usize;
         let mut far_total = 0usize;
-        let has_lua = !self.resource_mgr.catalog().running().is_empty();
+        // Each hook dispatch locks the bridge and every VM; only dispatch scope hooks a resource
+        // actually handles (scope-01).
+        let has_enter_hook = self
+            .resource_mgr
+            .has_server_hook_handler(EVENT_ENTITY_ENTERED_SCOPE);
+        let has_leave_hook = self
+            .resource_mgr
+            .has_server_hook_handler(EVENT_ENTITY_LEFT_SCOPE);
         let mut lua_dispatched = false;
 
         for (observer, obs_pos, obs_vel, obs_bucket, lmp3_caps) in observers {
@@ -9349,7 +9452,7 @@ impl Server {
                     .onesync_scope_leaves_total
                     .saturating_add(delta.left.len() as u64);
 
-                if has_lua {
+                if has_enter_hook {
                     for &ent_id in &delta.entered {
                         let raw_id = ent_id & !PLAYER_SCOPE_TAG;
                         let _ = self.resource_mgr.dispatch_server_hook(
@@ -9362,6 +9465,8 @@ impl Server {
                         );
                         lua_dispatched = true;
                     }
+                }
+                if has_leave_hook {
                     for &ent_id in &delta.left {
                         let raw_id = ent_id & !PLAYER_SCOPE_TAG;
                         let _ = self.resource_mgr.dispatch_server_hook(
@@ -9438,6 +9543,8 @@ impl Server {
     }
 
     /// Applies a vehicle update guarded by monotonic `owner_epoch`, rejecting stale epochs cleanly.
+    /// Not on the live packet path: the LMP2 wire carries no epoch, so live updates are guarded by
+    /// owner-id equality only and `stale_epoch_rejects_total` stays 0 in production (epoch-01).
     pub fn apply_vehicle_update_with_epoch(
         &mut self,
         sender: PlayerId,
@@ -9466,6 +9573,7 @@ impl Server {
     }
 
     /// Applies a `ServerPed` transform update guarded by monotonic `owner_epoch`.
+    /// Not on the live packet path (no epoch on the wire); see `apply_vehicle_update_with_epoch`.
     pub fn apply_ped_state_with_epoch(
         &mut self,
         net_id: NetEntityId,
@@ -9559,8 +9667,10 @@ impl Server {
     }
 
     fn emit_anticheat_finding(&mut self, finding: &AntiCheatFinding) {
-        /// Max auto clips kept in `pcap_dir`; further clips are skipped (operator prunes).
+        /// Max auto clips kept in `pcap_dir`; further clips are skipped until old ones age out.
         const MAX_AC_CLIPS: usize = 500;
+        /// Auto clips older than this are deleted before a new clip is written.
+        const AC_CLIP_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
         let unix_secs = BanList::now_unix_secs();
 
         // Auto-capture anonymized .ampcap clip metadata (never fails or blocks tick).
@@ -9585,11 +9695,7 @@ impl Server {
                     if std::fs::create_dir_all(&pcap_dir).is_err() {
                         return;
                     }
-                    let kept = std::fs::read_dir(&pcap_dir).map_or(usize::MAX, |rd| {
-                        rd.filter_map(Result::ok)
-                            .filter(|e| e.file_name().to_string_lossy().starts_with("ac-clip-"))
-                            .count()
-                    });
+                    let kept = prune_ac_clips(&pcap_dir, AC_CLIP_MAX_AGE);
                     if kept < MAX_AC_CLIPS {
                         let _ = std::fs::write(&full_path, &bytes);
                     }
@@ -12067,5 +12173,42 @@ mod tests {
             scope_event_payloads(7, &[1, 0x8000_0002], &[3]),
             vec![br#"{"tick":7,"entered":[1,2],"left":[3]}"#.to_vec()]
         );
+    }
+
+    #[test]
+    fn prune_ac_clips_removes_only_expired_auto_clips() {
+        use super::prune_ac_clips;
+        use std::time::{Duration, SystemTime};
+
+        let dir = std::env::temp_dir().join(format!(
+            "americasm_ac_clip_prune_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("ac-clip-slot1-Teleport-1.ampcap");
+        let fresh = dir.join("ac-clip-slot1-Teleport-2.ampcap");
+        let manual = dir.join("capture-1.ampcap");
+        for p in [&old, &fresh, &manual] {
+            std::fs::write(p, b"AMPCAP01").unwrap();
+        }
+        let eight_days_ago = SystemTime::now() - Duration::from_secs(8 * 24 * 60 * 60);
+        for p in [&old, &manual] {
+            std::fs::File::options()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_modified(eight_days_ago)
+                .unwrap();
+        }
+
+        assert_eq!(prune_ac_clips(&dir, Duration::from_secs(7 * 24 * 60 * 60)), 1);
+        assert!(!old.exists(), "expired auto clip must be deleted");
+        assert!(fresh.exists(), "recent auto clip must be kept");
+        assert!(manual.exists(), "manual captures are never pruned");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
