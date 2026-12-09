@@ -56,6 +56,9 @@ end
 local function clearDownedState(pid)
     downedPlayers[pid] = nil
     SetStateBag("player:" .. tostring(pid), "player:downed", false, true)
+    -- Revived/respawned players are alive again; americasm-spawnmanager gates client respawn
+    -- requests on this flag (it is only set to false by playerDied).
+    SetStateBag("player:" .. tostring(pid), "spawn:alive", true, true)
 end
 
 local function respawnPlayerAtHospital(playerId, forceInstant)
@@ -264,7 +267,28 @@ exports("MarkDowned", function(src, x, y, z)
     return { ok = ok, result = res }
 end)
 
+-- medicSrc == 0 is the trusted console; over an export only operator-listed callers may use it.
+local function isConsoleCallerTrusted()
+    local invoker = type(GetInvokingResource) == "function" and GetInvokingResource() or nil
+    if invoker == nil or invoker == GetCurrentResourceName() then
+        return true
+    end
+    local trusted = DeathRespawnConfig.trustedExportCallers
+    if type(trusted) == "table" then
+        for i = 1, #trusted do
+            if trusted[i] == invoker then
+                return true
+            end
+        end
+    end
+    print("[americasm-death-respawn] refused console RevivePlayer from untrusted resource '" .. tostring(invoker) .. "'")
+    return false
+end
+
 exports("RevivePlayer", function(medicSrc, targetSrc)
+    if medicSrc == 0 and not isConsoleCallerTrusted() then
+        return { ok = false, message = "console revive cannot be invoked by this resource" }
+    end
     local ok, msg = revivePlayer(medicSrc, targetSrc)
     return { ok = ok, message = msg }
 end)

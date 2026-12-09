@@ -2,6 +2,10 @@
 
 PermissionsConfig = {
     defaultGroup = "user",
+    -- Other resources allowed to call the MUTATING server exports (SetGroup, AddPrincipal,
+    -- RemovePrincipal, GrantPermission, DenyPermission), e.g. { "my-admin-panel" }.
+    -- Read-only exports (IsAllowed, GetGroup) are open to every resource.
+    trustedExportCallers = {},
     groups = {
         owner = {
             inherits = { "admin" },

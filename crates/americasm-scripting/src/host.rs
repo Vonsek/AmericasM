@@ -23,7 +23,8 @@ pub const MAX_LOGS_PER_TICK: usize = 256;
 /// Maximum byte length of a single script log line in [`InMemoryHostApi`].
 pub const MAX_LOG_LINE_BYTES: usize = 512;
 
-/// Server-level allowlist policy applied on top of `[capabilities]` in `api_version >= 2` manifests.
+/// Server-level allowlist policy applied on top of `[capabilities]` in `api_version >= 2`
+/// manifests; the Http and AceMutate allowlists also apply to `api_version == 1` resources.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CapabilityPolicy {
     /// When `Some`, only listed resources (or `"*"`) may use `PerformHttpRequest` even if their
@@ -37,7 +38,9 @@ pub struct CapabilityPolicy {
 impl CapabilityPolicy {
     /// Evaluates whether `resource` (at `api_version` with declared `caps`) may use `cap`.
     ///
-    /// `api_version == 1` resources remain permissive for 100% V1 backward compatibility.
+    /// `api_version == 1` resources need no `[capabilities]` declaration (V1 backward
+    /// compatibility), but the operator allowlists for Http and AceMutate apply to every
+    /// `api_version`.
     pub fn check(
         &self,
         resource: &str,
@@ -45,10 +48,7 @@ impl CapabilityPolicy {
         caps: &CapabilitiesManifest,
         cap: ResourceCapability,
     ) -> Result<(), ScriptError> {
-        if api_version < 2 {
-            return Ok(());
-        }
-        if !caps.is_declared(cap) {
+        if api_version >= 2 && !caps.is_declared(cap) {
             return Err(ScriptError::PermissionDenied(format!(
                 "resource '{resource}' (api_version = {api_version}) does not declare capability '{}' in resource.toml",
                 cap.as_str()
@@ -673,7 +673,8 @@ impl InMemoryHostApi {
         self.inner.lock().expect("host lock").ace = ace;
     }
 
-    /// Sets the server-level [`CapabilityPolicy`] enforced on `api_version >= 2` resources.
+    /// Sets the server-level [`CapabilityPolicy`] (Http/AceMutate allowlists apply to every
+    /// `api_version`; declarations are required only for `api_version >= 2`).
     pub fn set_capability_policy(&self, policy: CapabilityPolicy) {
         self.inner.lock().expect("host lock").capability_policy = policy;
     }

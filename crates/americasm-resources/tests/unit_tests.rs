@@ -564,3 +564,38 @@ client = ["@americasm-lib/server/secret.lua"]
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn validate_relative_path_does_not_panic_on_non_ascii_four_byte_stems() {
+    // 4-byte stems whose byte 3 falls inside a multi-byte char used to panic on `&stem[..3]`.
+    for s in [
+        "\u{f1}\u{f1}.lua",
+        "a\u{20ac}.lua",
+        "ab\u{a9}.lua",
+        "\u{1F600}.dds",
+        "stream/\u{1F600}.dds",
+    ] {
+        assert!(validate_relative_path(s).is_ok(), "{s}");
+    }
+    assert!(validate_relative_path("com1.lua").is_err());
+    assert!(validate_relative_path("LPT9").is_err());
+}
+
+#[test]
+fn parse_resource_toml_large_multiline_array_is_linear_time() {
+    // ~60k continuation lines inside one array: rescanning the accumulated value per line
+    // was O(n^2) (tens of seconds); incremental bracket tracking is milliseconds.
+    let mut text = String::from("[resource]\nname = \"big\"\n[scripts]\nclient = [\n");
+    for i in 0..60_000 {
+        text.push_str(&format!("\"c{i}.lua\",\n"));
+    }
+    text.push_str("]\n");
+    let start = std::time::Instant::now();
+    let m = parse_resource_toml(&text).unwrap();
+    assert_eq!(m.scripts.client.len(), 60_000);
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(5),
+        "parse took {:?}",
+        start.elapsed()
+    );
+}

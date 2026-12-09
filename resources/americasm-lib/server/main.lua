@@ -49,6 +49,11 @@ RegisterNetEvent("cta:lib:callbackRequest", function(reqId, name, args)
     end
     local id = tonumber(reqId) or 0
     local ok, result = invokeCallback(name, src, args)
+    if not ok then
+        -- Keep Lua error text (file/line) server-side; the client only gets a generic message.
+        print("[americasm-lib] callback request from #" .. tostring(src) .. " failed: " .. tostring(result))
+        result = "callback failed"
+    end
     TriggerClientEvent("cta:lib:callbackResponse", src, id, ok, result)
 end)
 

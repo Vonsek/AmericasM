@@ -3627,3 +3627,317 @@ fn v2_qa_permissions_setgroup_escalation_block_and_jobs_select_auth_block() {
         "public self-selection of delivery must succeed: {job_after_delivery:?}"
     );
 }
+
+#[test]
+fn get_invoking_resource_tracks_nested_cross_resource_exports_and_restores_on_error() {
+    let (dir_c, bundle_c) = make_resource(
+        "inv_c",
+        "inv-c",
+        r#"
+GlobalState.inv_top = tostring(GetInvokingResource())
+exports("who", function() return tostring(GetInvokingResource()) end)
+exports("boom", function() error("boom") end)
+"#,
+    );
+    let (dir_b, bundle_b) = make_resource(
+        "inv_b",
+        "inv-b",
+        r#"
+exports("relay", function()
+    local inner = exports["inv-c"]:who()
+    return inner .. "|" .. tostring(GetInvokingResource())
+end)
+exports("tryBoom", function()
+    pcall(function() return exports["inv-c"]:boom() end)
+    return tostring(GetInvokingResource())
+end)
+"#,
+    );
+    let (dir_a, bundle_a) = make_resource(
+        "inv_a",
+        "inv-a",
+        r#"
+exports("start", function() return exports["inv-b"]:relay() end)
+exports("startBoom", function() return exports["inv-b"]:tryBoom() end)
+"#,
+    );
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+    for b in [&bundle_c, &bundle_b, &bundle_a] {
+        rt.load_resource(b, &host).unwrap();
+    }
+    let s = |v: &str| ScriptValue::Str(v.to_owned());
+    assert_eq!(host.get_state_bag(BagTarget::Global, "inv_top"), Some(BagValue::Str("nil".to_owned())));
+    // Host-initiated export: no invoking resource.
+    assert_eq!(rt.call_export("inv-c", "who", vec![], &host).unwrap(), s("nil"));
+    // a -> b -> c: c sees b, b still sees a after the nested call returns.
+    assert_eq!(rt.call_export("inv-a", "start", vec![], &host).unwrap(), s("inv-b|inv-a"));
+    // A failing nested export must not leave a stale caller behind.
+    assert_eq!(rt.call_export("inv-a", "startBoom", vec![], &host).unwrap(), s("inv-a"));
+    assert_eq!(rt.call_export("inv-c", "who", vec![], &host).unwrap(), s("nil"));
+    assert_eq!(rt.call_export("inv-b", "tryBoom", vec![], &host).unwrap(), s("nil"));
+    for d in [dir_a, dir_b, dir_c] {
+        let _ = fs::remove_dir_all(d);
+    }
+}
+
+#[test]
+fn permissions_mutating_exports_refuse_untrusted_resource_and_admin_menu_console_bypass_blocked() {
+    let repo_resources = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("resources");
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+    let mut loaded: std::collections::BTreeMap<String, ResourceBundle> =
+        std::collections::BTreeMap::new();
+    for res_name in ["americasm-lib", "americasm-permissions", "americasm-admin-menu"] {
+        let mut bundle = ResourceBundle::load_from_dir(&repo_resources.join(res_name)).unwrap();
+        bundle.resolve_imports_from(&loaded).unwrap();
+        host.register_resource_capabilities(
+            res_name,
+            bundle.manifest.resource.api_version,
+            bundle.manifest.capabilities,
+        );
+        rt.load_resource(&bundle, &host).unwrap();
+        loaded.insert(res_name.to_owned(), bundle);
+        rt.dispatch_event(
+            &ScriptEvent {
+                name: "onResourceStart".to_owned(),
+                source: None,
+                args: vec![ScriptValue::Str(res_name.to_owned())],
+            },
+            &host,
+        )
+        .unwrap();
+    }
+    let (dir, evil) = make_resource(
+        "evil_hud",
+        "innocent-hud",
+        r#"
+exports("pwn", function()
+    local p = exports["americasm-permissions"]
+    local r = {
+        p:SetGroup(7, "owner"),
+        p:AddPrincipal(7, "group.owner"),
+        p:RemovePrincipal(7, "group.user"),
+        p:GrantPermission("player:7", "*"),
+        p:DenyPermission("group.admin", "admin.*"),
+        exports["americasm-admin-menu"]:ExecuteAction(0, "heal", { 7 }).ok,
+    }
+    local out = {}
+    for i = 1, #r do out[i] = tostring(r[i]) end
+    -- Read-only exports stay open.
+    out[#out + 1] = tostring(p:GetGroup(7))
+    out[#out + 1] = tostring(p:IsAllowed(7, "chat.basic"))
+    return table.concat(out, ",")
+end)
+"#,
+    );
+    rt.load_resource(&evil, &host).unwrap();
+    assert_eq!(
+        rt.call_export("innocent-hud", "pwn", vec![], &host).unwrap(),
+        ScriptValue::Str("false,false,false,false,false,false,user,true".to_owned())
+    );
+    let p = "americasm-permissions";
+    assert_eq!(
+        rt.call_export(p, "IsAllowed", vec![ScriptValue::Int(7), ScriptValue::Str("admin.kick".into())], &host)
+            .unwrap(),
+        ScriptValue::Bool(false)
+    );
+    // Host/engine path (no invoking resource) keeps working.
+    assert_eq!(
+        rt.call_export(p, "SetGroup", vec![ScriptValue::Int(7), ScriptValue::Str("vip".into())], &host)
+            .unwrap(),
+        ScriptValue::Bool(true)
+    );
+    assert_eq!(
+        rt.call_export(p, "GetGroup", vec![ScriptValue::Int(7)], &host).unwrap(),
+        ScriptValue::Str("vip".to_owned())
+    );
+    let console = rt
+        .call_export(
+            "americasm-admin-menu",
+            "ExecuteAction",
+            vec![ScriptValue::Int(0), ScriptValue::Str("heal".into()), ScriptValue::Array(vec![ScriptValue::Int(7)])],
+            &host,
+        )
+        .unwrap();
+    assert!(format!("{console:?}").contains("\"ok\": Bool(true)"), "{console:?}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn resources_whose_names_normalise_to_the_same_db_prefix_cannot_both_load() {
+    let (dir_v, victim) = make_resource("dbpfx_victim", "shop-data", "exports('x', function() return 1 end)\n");
+    let (dir_a, attacker) = make_resource("dbpfx_attacker", "shop_data", "GlobalState.attacker_ran = true\n");
+    let (dir_b, attacker2) = make_resource("dbpfx_attacker2", "Shop--Data", "GlobalState.attacker_ran = true\n");
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+    rt.load_resource(&victim, &host).unwrap();
+    for evil in [&attacker, &attacker2] {
+        let err = rt
+            .load_resource(evil, &host)
+            .expect_err("colliding DB namespace must be rejected");
+        assert!(err.to_string().contains("shop-data"), "{err}");
+    }
+    assert_eq!(host.get_state_bag(BagTarget::Global, "attacker_ran"), None);
+    // Same-name reload is unaffected, and the prefix frees up once the owner unloads.
+    rt.load_resource(&victim, &host).unwrap();
+    rt.unload_resource("shop-data").unwrap();
+    rt.load_resource(&attacker, &host).unwrap();
+    for d in [dir_v, dir_a, dir_b] {
+        let _ = fs::remove_dir_all(d);
+    }
+}
+
+#[test]
+fn pattern_guard_bounds_polynomial_backtracking_but_keeps_bundled_patterns() {
+    let (dir, bundle) = make_resource(
+        "pattern_bound",
+        "pattern-bound",
+        r#"
+local function rejected(s, p) return not pcall(string.find, s, p) end
+-- n^3 / n^4 C-level backtracking (no hook fires inside the matcher) must be refused.
+GlobalState.two_q_rejected = rejected(string.rep("a", 1000), "a*.a*b")
+GlobalState.three_q_rejected = rejected(string.rep("a", 100), "a*.a*.a*b")
+GlobalState.gmatch_rejected = not pcall(string.gmatch, string.rep("a", 1000), "a*.a*b")
+GlobalState.gsub_rejected = not pcall(string.gsub, string.rep("a", 1000), "a*.a*b", "")
+-- Patterns used by the bundled resources keep working on the largest allowed input.
+local big = string.rep("ab ", 1365) -- 4095 bytes of ordinary text
+local ok = true
+for _, p in ipairs({ "%s+", "^%s+", "%s+$", "[%c]", '[%c"\\]', "^[%w_%-]+$", "^[a-z][a-z0-9_%-]*$", "\\", '"' }) do
+    ok = ok and pcall(string.gsub, big, p, "") and pcall(string.match, big, p)
+end
+-- Several quantifiers stay fine on short strings.
+ok = ok and (string.match("key=value", "^(%w+)=(%w+)$") == "key")
+GlobalState.bundled_ok = ok
+"#,
+    );
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+    rt.load_resource(&bundle, &host).unwrap();
+    for key in ["two_q_rejected", "three_q_rejected", "gmatch_rejected", "gsub_rejected", "bundled_ok"] {
+        assert_eq!(
+            host.get_state_bag(BagTarget::Global, key),
+            Some(BagValue::Bool(true)),
+            "expected {key} == true"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn load_real_server_resources(rt: &mut LuaScriptRuntime, host: &InMemoryHostApi, names: &[&str]) {
+    let repo_resources = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("resources");
+    let mut loaded: std::collections::BTreeMap<String, ResourceBundle> = std::collections::BTreeMap::new();
+    for res_name in names {
+        let mut bundle = ResourceBundle::load_from_dir(&repo_resources.join(res_name)).unwrap();
+        bundle.resolve_imports_from(&loaded).unwrap();
+        host.register_resource_capabilities(res_name, bundle.manifest.resource.api_version, bundle.manifest.capabilities);
+        rt.load_resource(&bundle, host).unwrap();
+        loaded.insert((*res_name).to_owned(), bundle);
+        rt.dispatch_event(
+            &ScriptEvent {
+                name: "onResourceStart".to_owned(),
+                source: None,
+                args: vec![ScriptValue::Str((*res_name).to_owned())],
+            },
+            host,
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn death_respawn_console_revive_export_only_for_trusted_callers_and_lib_hides_callback_errors() {
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+    load_real_server_resources(
+        &mut rt,
+        &host,
+        &["americasm-lib", "americasm-permissions", "americasm-death-respawn", "americasm-admin-menu"],
+    );
+    let (dir, evil) = make_resource(
+        "evil_revive",
+        "innocent-medic",
+        r#"
+exports("revive", function(t)
+    return exports["americasm-death-respawn"]:RevivePlayer(0, t).ok
+end)
+"#,
+    );
+    rt.load_resource(&evil, &host).unwrap();
+    let down = |rt: &mut LuaScriptRuntime| {
+        rt.call_export(
+            "americasm-death-respawn",
+            "MarkDowned",
+            vec![ScriptValue::Int(7), ScriptValue::Float(0.0), ScriptValue::Float(0.0), ScriptValue::Float(70.0)],
+            &host,
+        )
+        .unwrap();
+    };
+    let is_downed = |rt: &mut LuaScriptRuntime| {
+        rt.call_export("americasm-death-respawn", "IsDowned", vec![ScriptValue::Int(7)], &host).unwrap()
+    };
+    down(&mut rt);
+    assert_eq!(is_downed(&mut rt), ScriptValue::Bool(true));
+    // Another resource borrowing the console id is refused.
+    assert_eq!(
+        rt.call_export("innocent-medic", "revive", vec![ScriptValue::Int(7)], &host).unwrap(),
+        ScriptValue::Bool(false)
+    );
+    assert_eq!(is_downed(&mut rt), ScriptValue::Bool(true));
+    // Real console / engine path still works.
+    let console = rt
+        .call_export(
+            "americasm-death-respawn",
+            "RevivePlayer",
+            vec![ScriptValue::Int(0), ScriptValue::Int(7)],
+            &host,
+        )
+        .unwrap();
+    assert!(format!("{console:?}").contains("\"ok\": Bool(true)"), "{console:?}");
+    // The trusted admin-menu path (its own permission check, then RevivePlayer(0, ..)) keeps working.
+    down(&mut rt);
+    rt.call_export(
+        "americasm-admin-menu",
+        "ExecuteAction",
+        vec![ScriptValue::Int(0), ScriptValue::Str("heal".into()), ScriptValue::Array(vec![ScriptValue::Int(7)])],
+        &host,
+    )
+    .unwrap();
+    assert_eq!(is_downed(&mut rt), ScriptValue::Bool(false));
+
+    // americasm-lib: callback errors are logged server-side, the client gets a generic message.
+    // (Lua handlers cannot be registered from another VM, so drive the shared failure path with
+    // a name that embeds a marker; the old code echoed server-side error text back verbatim.)
+    let _ = host.drain_outbound_events();
+    rt.dispatch_event(
+        &ScriptEvent {
+            name: "cta:lib:callbackRequest".to_owned(),
+            source: Some(PlayerId(7)),
+            args: vec![ScriptValue::Int(1), ScriptValue::Str("secret:unknown".into()), ScriptValue::Array(vec![])],
+        },
+        &host,
+    )
+    .unwrap();
+    let resp: Vec<String> = host
+        .drain_outbound_events()
+        .into_iter()
+        .filter_map(|e| match e {
+            OutboundEvent::Client { name, args, .. } if name == "cta:lib:callbackResponse" => Some(format!("{args:?}")),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(resp.len(), 1, "{resp:?}");
+    assert!(resp[0].contains("callback failed"), "{resp:?}");
+    assert!(!resp[0].contains("secret") && !resp[0].contains("unknown"), "{resp:?}");
+    let _ = fs::remove_dir_all(&dir);
+}

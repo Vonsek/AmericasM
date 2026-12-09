@@ -143,8 +143,8 @@ principals = []
 rules = []
 
 [capabilities]
-# Resources (api_version >= 2) permitted to make outbound PerformHttpRequest calls (in addition to webhook_allowed_hosts).
+# Resources (any api_version) permitted to make outbound PerformHttpRequest calls (in addition to webhook_allowed_hosts).
 allow_http_resources = []
 
-# Resources (api_version >= 2) permitted to mutate runtime ACE rules via AddAce / AddPrincipal.
+# Resources (any api_version) permitted to mutate runtime ACE rules via AddAce / AddPrincipal.
 allow_ace_mutate_resources = ["americasm-permissions"]

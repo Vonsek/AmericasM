@@ -313,10 +313,10 @@ principals = []
 rules = []
 
 [capabilities]
-# Resources (api_version >= 2) permitted to make outbound PerformHttpRequest calls (in addition to webhook_allowed_hosts).
+# Resources (any api_version) permitted to make outbound PerformHttpRequest calls (in addition to webhook_allowed_hosts).
 allow_http_resources = []
 
-# Resources (api_version >= 2) permitted to mutate runtime ACE rules via AddAce / AddPrincipal.
+# Resources (any api_version) permitted to mutate runtime ACE rules via AddAce / AddPrincipal.
 allow_ace_mutate_resources = ["americasm-permissions"]
 "#;
 
@@ -1020,9 +1020,9 @@ pub struct ServerConfig {
     pub ace_principals: Vec<(String, String)>,
     /// Persistent ACE rules (`(principal, object, allow)`) from `[ace].rules` / `add_ace`.
     pub ace_rules: Vec<(String, String, bool)>,
-    /// Server-level allowlist of `api_version >= 2` resources permitted to call `PerformHttpRequest`.
+    /// Server-level allowlist of resources (any `api_version`) permitted to call `PerformHttpRequest`.
     pub allow_http_resources: Vec<String>,
-    /// Server-level allowlist of `api_version >= 2` resources permitted to call `AddAce` / `AddPrincipal`.
+    /// Server-level allowlist of resources (any `api_version`) permitted to call `AddAce` / `AddPrincipal`.
     pub allow_ace_mutate_resources: Vec<String>,
     /// Set when `[capabilities]` allowlist keys were explicitly configured in `server.toml`.
     pub has_capabilities_section: bool,

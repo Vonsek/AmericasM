@@ -46,6 +46,44 @@ local function requireAdminPermission(src, cmdName)
     return false
 end
 
+-- Rank hierarchy (same ladder as americasm-permissions /setgroup): staff may only act on
+-- strictly lower-ranked players, or on themselves. The real console (src == 0) is unrestricted,
+-- and groups outside this ladder (operator-defined) are not ranked.
+local GROUP_RANK = {
+    user = 10,
+    vip = 20,
+    police = 30,
+    ems = 30,
+    mod = 50,
+    admin = 80,
+    owner = 100,
+}
+
+local function groupRankOf(pid)
+    local ok, group = pcall(function()
+        return exports["americasm-permissions"]:GetGroup(pid)
+    end)
+    if not ok then
+        return nil
+    end
+    return GROUP_RANK[group]
+end
+
+local function canActOnTarget(src, tid)
+    if src == 0 or src == tid or exports["americasm-permissions"] == nil then
+        return true
+    end
+    local actor = parsePlayerId(src)
+    local actorRank = actor ~= nil and groupRankOf(actor) or nil
+    local targetRank = groupRankOf(tid)
+    -- Operator-defined groups are outside the ladder: the permission check alone decides.
+    if actorRank == nil or targetRank == nil or actorRank > targetRank then
+        return true
+    end
+    replyAdmin(src, "[DENIED] Target #" .. tostring(tid) .. " has an equal or higher rank.")
+    return false
+end
+
 local function recordAdminAction(adminSrc, action, target, detail)
     actionCount = actionCount + 1
     GlobalState.admin_last_action = tostring(action) .. ":" .. tostring(target) .. ":" .. tostring(detail)
@@ -76,6 +114,9 @@ RegisterCommand("tp", function(src, args)
         replyAdmin(src, "Usage: /tp <player_id> <x> <y> <z> (finite world coordinates)")
         return
     end
+    if not canActOnTarget(src, tid) then
+        return
+    end
     TriggerClientEvent("admin:tp", tid, { x = x, y = y, z = z })
     recordAdminAction(src, "tp", "#" .. tostring(tid), string.format("%.1f,%.1f,%.1f", x, y, z))
     replyAdmin(src, string.format("Teleported #%d to (%.1f, %.1f, %.1f).", tid, x, y, z))
@@ -89,6 +130,9 @@ RegisterCommand("bring", function(src, args)
     local tid = parsePlayerId(args and args[1])
     if tid == nil then
         replyAdmin(src, "Usage: /bring <player_id> [dest_player_id]")
+        return
+    end
+    if not canActOnTarget(src, tid) then
         return
     end
     local destId = (args and args[2] ~= nil) and parsePlayerId(args[2]) or parsePlayerId(src)
@@ -114,6 +158,9 @@ RegisterCommand("freeze", function(src, args)
     local tid = parsePlayerId(args and args[1])
     if tid == nil then
         replyAdmin(src, "Usage: /freeze <player_id> [on|off]")
+        return
+    end
+    if not canActOnTarget(src, tid) then
         return
     end
     local bag = "player:" .. tostring(tid)
@@ -142,6 +189,9 @@ RegisterCommand("kick", function(src, args)
         replyAdmin(src, "Usage: /kick <player_id> [reason]")
         return
     end
+    if not canActOnTarget(src, tid) then
+        return
+    end
     local reason = joinTail(args, 2)
     if reason == "" then
         reason = "Kicked by administrator"
@@ -162,6 +212,9 @@ RegisterCommand("ban", function(src, args)
     local tid = parsePlayerId(args and args[1])
     if tid == nil then
         replyAdmin(src, "Usage: /ban <player_id> [reason]")
+        return
+    end
+    if not canActOnTarget(src, tid) then
         return
     end
     local reason = joinTail(args, 2)
@@ -185,6 +238,9 @@ RegisterCommand("givecash", function(src, args)
     local amount = tonumber(args and args[2])
     if tid == nil or not isFiniteInRange(amount, AdminConfig.minGiveCash, AdminConfig.maxGiveCash) or math.floor(amount) ~= amount then
         replyAdmin(src, "Usage: /givecash <player_id> <integer amount in " .. tostring(AdminConfig.minGiveCash) .. ".." .. tostring(AdminConfig.maxGiveCash) .. ">")
+        return
+    end
+    if not canActOnTarget(src, tid) then
         return
     end
     local amt = math.floor(amount)

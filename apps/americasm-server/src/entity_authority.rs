@@ -145,6 +145,11 @@ pub const ONESYNC_ZONE_RADIUS_M: f32 = 160.0;
 /// authoritative vehicle in the same routing bucket (eliminates duplicate overlap spawns).
 const AMBIENT_PROMOTE_DEDUP_DIST_M: f32 = 5.5;
 
+/// Ambient promotions stop once the vehicle table holds this many entries, so promoted street
+/// cars can never take the last quarter of [`MAX_AUTHORITATIVE_VEHICLES`] from player-created
+/// and server-spawned vehicles.
+pub const MAX_AMBIENT_PROMOTE_TABLE_FILL: usize = MAX_AUTHORITATIVE_VEHICLES * 3 / 4;
+
 /// Maximum authoritative vehicles a single player may simultaneously create/own.
 pub const MAX_VEHICLES_PER_PLAYER: usize = 4;
 
@@ -679,7 +684,10 @@ impl EntityAuthority {
         mut state: VehicleState,
         next_vehicle_id: &mut u32,
     ) -> Option<NetEntityId> {
-        if state.model == 0 || self.vehicles.len() >= MAX_AUTHORITATIVE_VEHICLES {
+        if state.model == 0
+            || !state.pos.iter().all(|c| c.is_finite())
+            || self.vehicles.len() >= MAX_AMBIENT_PROMOTE_TABLE_FILL
+        {
             return None;
         }
         let dedup_sq = AMBIENT_PROMOTE_DEDUP_DIST_M * AMBIENT_PROMOTE_DEDUP_DIST_M;
@@ -1058,6 +1066,13 @@ impl EntityAuthority {
                 if !d_sq.is_finite() || d_sq > MAX_SEAT_INTERACT_DIST_M * MAX_SEAT_INTERACT_DIST_M {
                     return Err(VehicleAuthError::NotOwner(PlayerId::NONE));
                 }
+                // Adoption counts against the per-player quota like a new spawn (the seated
+                // driver of this vehicle is exempt). Silent drop, not a strike.
+                if self.seat_occupant(net_id, DRIVER_SEAT_IDX) != Some(sender)
+                    && self.owned_count(sender) >= MAX_VEHICLES_PER_PLAYER
+                {
+                    return Err(VehicleAuthError::NotOwner(PlayerId::NONE));
+                }
             }
 
             // Delta-speed / teleport check on existing tracked vehicle.
@@ -1288,6 +1303,14 @@ impl EntityAuthority {
                 .find(|&&(id, _, b)| id == old_owner && b == veh_bucket);
             let owner_dist_sq =
                 owner_in_bucket.map_or(f32::INFINITY, |&(_, pos, _)| dist_3d_sq(pos, veh.pos));
+
+            // An in-bucket owner seated as driver keeps the vehicle: migrating away from him
+            // only flips back on his next update and re-broadcasts a transfer every tick.
+            if owner_in_bucket.is_some()
+                && self.seat_occupants.get(&(veh.net_id, DRIVER_SEAT_IDX)) == Some(&old_owner)
+            {
+                continue;
+            }
 
             if owner_dist_sq <= OWNERSHIP_MIGRATION_DISTANCE_SQ {
                 continue;
@@ -2257,5 +2280,145 @@ mod tests {
         assert!(disc.iter().any(|t| t.net_id == prop.net_id
             && t.new_owner == PlayerId(2)
             && t.owner_epoch == prop_ep + 2));
+    }
+
+    /// veh-auth-01: adopting an unowned vehicle counts against `MAX_VEHICLES_PER_PLAYER`.
+    #[test]
+    fn audit_unowned_adoption_respects_per_player_quota() {
+        let mut auth = EntityAuthority::new();
+        let mut next_id = 1u32;
+        for i in 0..MAX_VEHICLES_PER_PLAYER {
+            let v = VehicleState {
+                model: 0x1111,
+                pos: [i as f32 * 20.0, 0.0, 0.0],
+                ..VehicleState::default()
+            };
+            auth.register_or_update_in_bucket(PlayerId(1), 0, v, &mut next_id)
+                .expect("own vehicle");
+        }
+        let parked = auth
+            .spawn_server_vehicle(
+                NetEntityId::NONE,
+                0x2222,
+                [500.0, 0.0, 0.0],
+                0.0,
+                0,
+                0,
+                &mut next_id,
+            )
+            .expect("unowned parked vehicle");
+        let adopt = VehicleState {
+            net_id: parked,
+            model: 0x2222,
+            pos: [500.5, 0.0, 0.0],
+            ..VehicleState::default()
+        };
+        assert_eq!(
+            auth.register_or_update_checked(
+                PlayerId(1),
+                0,
+                Some([501.0, 0.0, 0.0]),
+                adopt.clone(),
+                0.2,
+                &mut next_id
+            ),
+            Err(VehicleAuthError::NotOwner(PlayerId::NONE)),
+            "a player at quota must not adopt a fifth vehicle"
+        );
+        assert_eq!(auth.owner_of(parked), Some(PlayerId::NONE));
+        // A player under quota still adopts normally.
+        assert_eq!(
+            auth.register_or_update_checked(
+                PlayerId(2),
+                0,
+                Some([501.0, 0.0, 0.0]),
+                adopt,
+                0.2,
+                &mut next_id
+            ),
+            Ok((parked, false))
+        );
+    }
+
+    /// onesync-01: promotion rejects non-finite positions and never fills the last quarter of
+    /// the vehicle table.
+    #[test]
+    fn audit_ambient_promote_rejects_nan_and_keeps_table_headroom() {
+        let mut auth = EntityAuthority::new();
+        let mut next_id = 1u32;
+        let nan = VehicleState {
+            model: 0x3333,
+            pos: [f32::NAN, 0.0, 0.0],
+            ..VehicleState::default()
+        };
+        assert_eq!(auth.promote_ambient_vehicle(0, nan, &mut next_id), None);
+        assert!(auth.is_empty());
+
+        let mut promoted = 0usize;
+        for i in 0..MAX_AUTHORITATIVE_VEHICLES {
+            let v = VehicleState {
+                model: 0x3333,
+                pos: [i as f32 * 400.0 - 50_000.0, 0.0, 0.0],
+                ..VehicleState::default()
+            };
+            if auth.promote_ambient_vehicle(0, v, &mut next_id).is_some() {
+                promoted += 1;
+            }
+        }
+        assert!(
+            promoted < MAX_AUTHORITATIVE_VEHICLES,
+            "ambient promotions alone must not exhaust the vehicle table (promoted {promoted})"
+        );
+        let mut player_next = next_id;
+        assert!(
+            auth.register_or_update_in_bucket(
+                PlayerId(7),
+                0,
+                VehicleState {
+                    model: 0x4444,
+                    ..VehicleState::default()
+                },
+                &mut player_next
+            )
+            .is_ok(),
+            "players must still be able to register a vehicle after an ambient flood"
+        );
+    }
+
+    /// own-01: distance migration never moves a vehicle away from its seated driver.
+    #[test]
+    fn audit_seated_driver_blocks_distance_migration() {
+        let mut auth = EntityAuthority::new();
+        let mut next_id = 1u32;
+        let (net_id, _) = auth
+            .register_or_update(
+                PlayerId(1),
+                VehicleState {
+                    model: 0x1111,
+                    pos: [0.0, 0.0, 0.0],
+                    ..VehicleState::default()
+                },
+                &mut next_id,
+            )
+            .expect("register");
+        assert_eq!(auth.try_reserve_seat(PlayerId(1), net_id, 0), Ok(None));
+        // Driver reports the vehicle 300 m from his own position, next to player 2.
+        auth.register_or_update(
+            PlayerId(1),
+            VehicleState {
+                net_id,
+                model: 0x1111,
+                pos: [300.0, 0.0, 0.0],
+                ..VehicleState::default()
+            },
+            &mut next_id,
+        )
+        .expect("driver update");
+        let transfers = auth.check_distance_migrations(&[
+            (PlayerId(1), [0.0, 0.0, 0.0]),
+            (PlayerId(2), [301.0, 0.0, 0.0]),
+        ]);
+        assert!(transfers.is_empty(), "unexpected transfers {transfers:?}");
+        assert_eq!(auth.owner_of(net_id), Some(PlayerId(1)));
     }
 }

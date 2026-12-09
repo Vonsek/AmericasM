@@ -233,6 +233,8 @@ struct PendingAdminConn {
 struct TrackedAdminBucket {
     bucket: TokenBucket,
     last_seen: Instant,
+    /// Last time this bucket denied a request (such entries are evicted last).
+    throttled_at: Option<Instant>,
 }
 
 struct AdminAuthFailureWindow {
@@ -464,14 +466,27 @@ impl AdminHttpServer {
     }
 
     fn allow_ip(&mut self, ip: IpAddr, now: Instant) -> bool {
-        let ip = crate::bans::canonicalize_ip(ip);
+        let ip = crate::asset_http::limiter_key(ip);
         if self.ip_buckets.len() >= MAX_TRACKED_ADMIN_IPS && !self.ip_buckets.contains_key(&ip) {
             self.ip_buckets.retain(|_, b| {
                 now.saturating_duration_since(b.last_seen) < Duration::from_secs(60)
             });
             if self.ip_buckets.len() >= MAX_TRACKED_ADMIN_IPS {
-                // Fail closed: never clear active/throttled buckets on IP rotation flood!
-                return false;
+                // Admit the new source by evicting the least-recently-seen entry, sparing
+                // recently throttled ones so an IP rotation flood cannot reset active limits.
+                let victim = self
+                    .ip_buckets
+                    .iter()
+                    .min_by_key(|(_, b)| {
+                        let throttled = b.throttled_at.is_some_and(|t| {
+                            now.saturating_duration_since(t) < Duration::from_secs(60)
+                        });
+                        (throttled, b.last_seen)
+                    })
+                    .map(|(k, _)| *k);
+                if let Some(k) = victim {
+                    self.ip_buckets.remove(&k);
+                }
             }
         }
         let tracked = self
@@ -480,33 +495,26 @@ impl AdminHttpServer {
             .or_insert_with(|| TrackedAdminBucket {
                 bucket: TokenBucket::new(30.0, 15.0, now),
                 last_seen: now,
+                throttled_at: None,
             });
         tracked.last_seen = now;
-        tracked.bucket.allow(1.0, now)
+        let ok = tracked.bucket.allow(1.0, now);
+        if !ok {
+            tracked.throttled_at = Some(now);
+        }
+        ok
     }
 
     fn is_auth_locked_out(&mut self, ip: IpAddr, now: Instant) -> bool {
-        let ip = crate::bans::canonicalize_ip(ip);
-        if let Some(w) = self.auth_failures.get(&ip) {
-            if w.locked_until.is_some_and(|until| now < until) {
-                return true;
-            }
-            return false;
-        }
-        if self.auth_failures.len() >= MAX_TRACKED_ADMIN_IPS {
-            self.auth_failures.retain(|_, w| {
-                w.locked_until.is_some_and(|until| now < until)
-                    || now.saturating_duration_since(w.window_start) < ADMIN_AUTH_LOCKOUT
-            });
-            if self.auth_failures.len() >= MAX_TRACKED_ADMIN_IPS {
-                return true;
-            }
-        }
-        false
+        let ip = crate::asset_http::limiter_key(ip);
+        // An untracked source (including when the table is full) has no recorded failures.
+        self.auth_failures
+            .get(&ip)
+            .is_some_and(|w| w.locked_until.is_some_and(|until| now < until))
     }
 
     fn record_auth_failure(&mut self, ip: IpAddr, now: Instant) -> bool {
-        let ip = crate::bans::canonicalize_ip(ip);
+        let ip = crate::asset_http::limiter_key(ip);
         if self.auth_failures.len() >= MAX_TRACKED_ADMIN_IPS
             && !self.auth_failures.contains_key(&ip)
         {
@@ -515,7 +523,21 @@ impl AdminHttpServer {
                     || now.saturating_duration_since(w.window_start) < ADMIN_AUTH_LOCKOUT
             });
             if self.auth_failures.len() >= MAX_TRACKED_ADMIN_IPS {
-                return true;
+                // Evict an unlocked entry first (oldest window); only if every entry is an
+                // active lockout drop the one expiring soonest. Never refuse a new source.
+                let victim = self
+                    .auth_failures
+                    .iter()
+                    .min_by_key(|(_, w)| {
+                        (
+                            w.locked_until.is_some(),
+                            w.locked_until.unwrap_or(w.window_start),
+                        )
+                    })
+                    .map(|(k, _)| *k);
+                if let Some(k) = victim {
+                    self.auth_failures.remove(&k);
+                }
             }
         }
         let w = self
@@ -1960,5 +1982,46 @@ mod tests {
         let _ = s.read_to_string(&mut out);
         assert!(out.starts_with("HTTP/1.1 200 OK"), "got: {out}");
         assert!(out.contains(r#"{"ok":true}"#), "got: {out}");
+    }
+
+    #[test]
+    fn auth_lockout_is_keyed_on_ipv6_slash64() {
+        let mut srv = AdminHttpServer::bind("127.0.0.1:0", "tok").expect("bind admin http");
+        let now = Instant::now();
+        let a: IpAddr = "2001:db8:1:2::1".parse().unwrap();
+        let b: IpAddr = "2001:db8:1:2:dead:beef::7".parse().unwrap();
+        for _ in 0..MAX_ADMIN_AUTH_FAILURES {
+            let _ = srv.record_auth_failure(a, now);
+        }
+        // Rotating the interface id inside the same /64 must not escape the lockout.
+        assert!(srv.is_auth_locked_out(b, now));
+        assert!(!srv.is_auth_locked_out("2001:db8:1:3::1".parse().unwrap(), now));
+    }
+
+    #[test]
+    fn full_limiter_tables_admit_new_sources_and_keep_active_lockouts() {
+        let mut srv = AdminHttpServer::bind("127.0.0.1:0", "tok").expect("bind admin http");
+        let now = Instant::now();
+        let locked = IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 9));
+        for _ in 0..MAX_ADMIN_AUTH_FAILURES {
+            let _ = srv.record_auth_failure(locked, now);
+        }
+        assert!(srv.is_auth_locked_out(locked, now));
+        let t1 = now + Duration::from_millis(1);
+        for i in 0..(MAX_TRACKED_ADMIN_IPS + 200) {
+            let decoy = IpAddr::V4(std::net::Ipv4Addr::new(10, 0, (i >> 8) as u8, i as u8));
+            let _ = srv.record_auth_failure(decoy, t1);
+            let _ = srv.allow_ip(decoy, t1);
+        }
+        assert!(srv.auth_failures.len() <= MAX_TRACKED_ADMIN_IPS);
+        assert!(srv.ip_buckets.len() <= MAX_TRACKED_ADMIN_IPS);
+        // The real lockout survives the flood (idle decoys are evicted first).
+        let t2 = now + Duration::from_millis(2);
+        assert!(srv.is_auth_locked_out(locked, t2));
+        // A brand-new legitimate source is neither locked out nor throttled.
+        let fresh = IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 99));
+        assert!(!srv.is_auth_locked_out(fresh, t2));
+        assert!(srv.allow_ip(fresh, t2));
+        assert!(!srv.record_auth_failure(fresh, t2));
     }
 }

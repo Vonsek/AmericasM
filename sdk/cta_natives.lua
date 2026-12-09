@@ -468,6 +468,10 @@ function TransferPlayerMoney(from, to, account, amount) end
 ---@return string
 function GetCurrentResourceName() end
 
+--- [shared] Returns the name of the resource that called the currently running export, or nil when no other resource invoked it (engine/host calls, events, ticks).
+---@return string?
+function GetInvokingResource() end
+
 --- [server] Evaluates whether a connected player's verified Ed25519 identity is permitted for an ACE object (supports principal DAG inheritance, wildcards, and explicit-deny precedence).
 ---@param playerId integer Connected player ID (`0` for server console, or `1..=65535`).
 ---@param object string ACE permission object (e.g. `'command.kick'`, `'admin.menu'`).
@@ -556,6 +560,18 @@ function RegisterNUICallback(name, handler) end
 ---@param health? number Optional restored health (default 100.0, clamped 1..=200).
 ---@return boolean
 function RevivePlayer(targetId, health) end
+
+--- [server] Authoritatively disconnects a connected player from the server with a kick reason.
+---@param targetId integer Connected target PlayerId (> 0).
+---@param reason? string Optional human-readable kick reason (max 160 chars).
+---@return boolean
+function DropPlayer(targetId, reason) end
+
+--- [server] Authoritatively bans (persisted to ban list) and disconnects a connected player with a reason.
+---@param targetId integer Connected target PlayerId (> 0).
+---@param reason? string Optional human-readable ban reason (max 160 chars).
+---@return boolean
+function BanPlayer(targetId, reason) end
 
 --- [server] Sets a player's server-authoritative health (clamped 0..=200) and notifies interested clients.
 ---@param targetId integer Connected target PlayerId (> 0).

@@ -482,6 +482,10 @@ function TransferPlayerMoney(from, to, account, amount) end
 ---@return string
 function GetCurrentResourceName() end
 
+--- [shared] Returns the name of the resource that called the currently running export, or nil when no other resource invoked it (engine/host calls, events, ticks).
+---@return string?
+function GetInvokingResource() end
+
 --- [server] Evaluates whether a connected player's verified Ed25519 identity is permitted for an ACE object (supports principal DAG inheritance, wildcards, and explicit-deny precedence).
 ---@param playerId integer Connected player ID (`0` for server console, or `1..=65535`).
 ---@param object string ACE permission object (e.g. `'command.kick'`, `'admin.menu'`).

@@ -31,17 +31,19 @@ fn check_confined_disk_path(
 
 fn check_no_hash_collision(
     by_path: &HashMap<String, MountEntry>,
+    by_hash: &HashMap<u64, String>,
     lc_path: &str,
     path_hash: u64,
 ) -> Result<(), VfsError> {
-    for (existing_lc, existing_entry) in by_path {
-        if existing_entry.path_hash == path_hash && existing_lc != lc_path {
-            return Err(VfsError::HashCollision {
-                existing: existing_entry.virtual_path.clone(),
-                incoming: lc_path.to_owned(),
-                hash: path_hash,
-            });
-        }
+    if let Some(existing_lc) = by_hash.get(&path_hash)
+        && existing_lc != lc_path
+        && let Some(existing_entry) = by_path.get(existing_lc)
+    {
+        return Err(VfsError::HashCollision {
+            existing: existing_entry.virtual_path.clone(),
+            incoming: lc_path.to_owned(),
+            hash: path_hash,
+        });
     }
     Ok(())
 }
@@ -232,7 +234,7 @@ const EMPTY_SLOT: u32 = u32::MAX;
 
 /// Open-addressed power-of-2 linear-probing FNV-1a index with zero SipHash overhead and
 /// zero heap allocations on lookups (both hits and misses).
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct MountSnapshot {
     entries: Vec<MountEntry>,
     lower_paths: Vec<String>,
@@ -241,6 +243,8 @@ struct MountSnapshot {
     mask: usize,
     /// Authoritative map kept for rebuild on infrequent mount/unmount mutations.
     by_path: HashMap<String, MountEntry>,
+    /// `path_hash -> lowercase path` (at most one path per hash) for O(1) collision checks.
+    by_hash: HashMap<u64, String>,
 }
 
 impl MountSnapshot {
@@ -269,13 +273,60 @@ impl MountSnapshot {
             slots[slot] = (hash, idx);
         }
 
+        let by_hash = by_path
+            .iter()
+            .map(|(lc, e)| (e.path_hash, lc.clone()))
+            .collect();
         Self {
             entries,
             lower_paths,
             slots,
             mask,
             by_path,
+            by_hash,
         }
+    }
+
+    /// Inserts or replaces one entry in place (amortized O(1)); returns the replaced entry.
+    fn insert(&mut self, lc_path: String, entry: MountEntry) -> Option<MountEntry> {
+        let hash = entry.path_hash;
+        self.by_hash.insert(hash, lc_path.clone());
+        if let Some(prev) = self.by_path.insert(lc_path.clone(), entry.clone()) {
+            // Same lowercase path implies the same hash, so the slot index is unchanged.
+            let mut slot = (hash as usize) & self.mask;
+            while self.slots[slot].1 != EMPTY_SLOT {
+                let idx = self.slots[slot].1 as usize;
+                if self.slots[slot].0 == hash && self.lower_paths[idx] == lc_path {
+                    self.entries[idx] = entry;
+                    break;
+                }
+                slot = (slot + 1) & self.mask;
+            }
+            return Some(prev);
+        }
+        let idx = self.entries.len() as u32;
+        self.entries.push(entry);
+        self.lower_paths.push(lc_path);
+        if self.entries.len() * 2 > self.slots.len() {
+            // Keep load factor <= 0.5; capacity at least doubles, so rebuilds are amortized.
+            let cap = (self.entries.len() * 2).next_power_of_two().max(8);
+            self.mask = cap - 1;
+            self.slots = vec![(0u64, EMPTY_SLOT); cap];
+            for (i, e) in self.entries.iter().enumerate() {
+                let mut slot = (e.path_hash as usize) & self.mask;
+                while self.slots[slot].1 != EMPTY_SLOT {
+                    slot = (slot + 1) & self.mask;
+                }
+                self.slots[slot] = (e.path_hash, i as u32);
+            }
+        } else {
+            let mut slot = (hash as usize) & self.mask;
+            while self.slots[slot].1 != EMPTY_SLOT {
+                slot = (slot + 1) & self.mask;
+            }
+            self.slots[slot] = (hash, idx);
+        }
+        None
     }
 
     #[inline(always)]
@@ -405,10 +456,9 @@ impl MountTable {
         };
 
         let mut guard = self.snapshot.write().expect("vfs lock");
-        check_no_hash_collision(&guard.by_path, &lc_path, path_hash)?;
-        let mut by_path = guard.by_path.clone();
-        by_path.insert(lc_path, entry.clone());
-        *guard = Arc::new(MountSnapshot::from_map(by_path));
+        check_no_hash_collision(&guard.by_path, &guard.by_hash, &lc_path, path_hash)?;
+        // Mutates in place when no reader holds a snapshot; otherwise copies once (readers stay immutable).
+        Arc::make_mut(&mut guard).insert(lc_path, entry.clone());
         Ok(entry)
     }
 
@@ -462,13 +512,11 @@ impl MountTable {
         };
 
         let mut guard = self.snapshot.write().expect("vfs lock");
-        check_no_hash_collision(&guard.by_path, &lc_path, path_hash)?;
-        let mut by_path = guard.by_path.clone();
+        check_no_hash_collision(&guard.by_path, &guard.by_hash, &lc_path, path_hash)?;
         cache.pin(blake3_hex);
-        if let Some(prev) = by_path.insert(lc_path, entry.clone()) {
+        if let Some(prev) = Arc::make_mut(&mut guard).insert(lc_path, entry.clone()) {
             cache.unpin(&prev.blake3_hex);
         }
-        *guard = Arc::new(MountSnapshot::from_map(by_path));
         Ok(entry)
     }
 
@@ -511,10 +559,12 @@ impl MountTable {
 
         let mut guard = self.snapshot.write().expect("vfs lock");
         let mut by_path = guard.by_path.clone();
+        let mut by_hash = guard.by_hash.clone();
         let mut mounted = Vec::with_capacity(pending.len());
         for (lc_path, entry) in pending {
-            check_no_hash_collision(&by_path, &lc_path, entry.path_hash)?;
+            check_no_hash_collision(&by_path, &by_hash, &lc_path, entry.path_hash)?;
             cache.pin(&entry.blake3_hex);
+            by_hash.insert(entry.path_hash, lc_path.clone());
             if let Some(prev) = by_path.insert(lc_path, entry.clone()) {
                 cache.unpin(&prev.blake3_hex);
             }

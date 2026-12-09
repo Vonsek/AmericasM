@@ -492,15 +492,17 @@ local function pickupWorldDrop(playerId, rawDropId)
     if drop == nil then
         return false, "pickup no longer exists"
     end
-    if type(GetPlayerCoords) == "function" then
-        local px, py, pz = GetPlayerCoords(pid)
-        if isFiniteNumber(px) and isFiniteNumber(py) and isFiniteNumber(pz) then
-            local dx, dy, dz = px - drop.x, py - drop.y, pz - drop.z
-            local dist = math.sqrt(dx * dx + dy * dy + dz * dz)
-            if not isFiniteNumber(dist) or dist > DROP_PICKUP_RADIUS then
-                return false, "too far from dropped item"
-            end
-        end
+    if type(GetPlayerCoords) ~= "function" then
+        return false, "player coordinates unavailable"
+    end
+    local px, py, pz = GetPlayerCoords(pid)
+    if not (isFiniteNumber(px) and isFiniteNumber(py) and isFiniteNumber(pz)) then
+        return false, "player coordinates unavailable"
+    end
+    local dx, dy, dz = px - drop.x, py - drop.y, pz - drop.z
+    local dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+    if not isFiniteNumber(dist) or dist > DROP_PICKUP_RADIUS then
+        return false, "too far from dropped item"
     end
     local okAdd, addOrErr = addItem(pid, drop.itemId, drop.qty)
     if not okAdd then

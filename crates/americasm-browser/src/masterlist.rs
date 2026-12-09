@@ -3,7 +3,7 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use americasm_proto::{DEFAULT_MASTERLIST_PORT, ServerListing, parse_server_listings_json};
 
@@ -54,9 +54,15 @@ pub fn parse_masterlist_base_url(url: &str) -> Result<MasterlistEndpoint, Browse
         return Err(BrowserError::InvalidMasterlistUrl(url.to_owned()));
     }
 
-    let (https, rest) = if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+    let (https, rest) = if trimmed
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
         (true, &trimmed[8..])
-    } else if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+    } else if trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+    {
         (false, &trimmed[7..])
     } else if trimmed.contains("://") {
         return Err(BrowserError::InvalidMasterlistUrl(format!(
@@ -186,7 +192,12 @@ fn fetch_http_body(
 
     let mut raw = Vec::new();
     let mut chunk = [0u8; 4096];
+    // Total wall-clock cap so a trickling server cannot hold the thread via per-read timeouts.
+    let deadline = Instant::now() + timeout.saturating_mul(4);
     loop {
+        if Instant::now() >= deadline {
+            return Err(BrowserError::Io(std::io::ErrorKind::TimedOut.into()));
+        }
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {

@@ -2824,3 +2824,81 @@ fn w4_sec17_sec25_sec33_nui_origin_nan_queue_lib_resmon_and_zero_command_collisi
         .unwrap();
     assert_purchase_ok(&far_spawn, false);
 }
+
+#[test]
+fn rp_resource_audit_jobs_spawn_admin_inventory_regressions() {
+    let (mut rt, host) = boot_all_server_resources(None);
+    let (p1, p2, p3) = (PlayerId(1), PlayerId(2), PlayerId(3));
+    let s = |v: &str| ScriptValue::Str(v.to_owned());
+    let set_coords = |rt: &mut LuaScriptRuntime, pts: &[(PlayerId, [f32; 3])]| {
+        let m: BTreeMap<PlayerId, [f32; 3]> = pts.iter().copied().collect();
+        host.set_player_snapshot(m.clone());
+        rt.sync_host_cache(m.into_iter().collect(), std::iter::empty());
+    };
+    set_coords(&mut rt, &[(p1, [-5340.0, 3495.0, 66.8]), (p2, [0.0, 0.0, 70.0]), (p3, [0.0, 0.0, 70.0])]);
+
+    // jobs-01: toggling duty must not reset route progress; /duty has a cooldown.
+    rt.call_export("americasm-jobs-starter", "SetPlayerJob", vec![ScriptValue::Int(1), s("delivery")], &host).unwrap();
+    rt.dispatch_command_checked(p1, false, "duty", &[], "/duty", &host).unwrap();
+    let r = rt.call_export("americasm-jobs-starter", "AdvanceCheckpoint", vec![ScriptValue::Int(1)], &host).unwrap();
+    assert_purchase_ok(&r, true);
+    let job = |rt: &mut LuaScriptRuntime| {
+        format!("{:?}", rt.call_export("americasm-jobs-starter", "GetPlayerJob", vec![ScriptValue::Int(1)], &host).unwrap())
+    };
+    for on in [false, true] {
+        rt.call_export("americasm-jobs-starter", "SetOnDuty", vec![ScriptValue::Int(1), ScriptValue::Bool(on)], &host).unwrap();
+    }
+    assert!(job(&mut rt).contains("\"routeIndex\": Int(2)"), "duty toggle reset route: {}", job(&mut rt));
+    // Immediate /duty again is refused by the cooldown (player stays on duty).
+    rt.dispatch_command_checked(p1, false, "duty", &[], "/duty", &host).unwrap();
+    assert!(job(&mut rt).contains("\"onDuty\": Bool(true)"), "{}", job(&mut rt));
+
+    // spawn-01: after a revive the player is alive again, so requestRespawn cannot be used as a heal.
+    rt.dispatch_event(
+        &ScriptEvent { name: "playerDied".to_owned(), source: None, args: vec![ScriptValue::Int(1)] },
+        &host,
+    )
+    .unwrap();
+    let last_alive = || {
+        host.drain_dirty_state_bags()
+            .into_iter()
+            .rfind(|(_, k, _, _)| k == "spawn:alive")
+            .map(|(_, _, v, _)| v)
+    };
+    assert_eq!(last_alive(), Some(BagValue::Bool(false)));
+    rt.call_export("americasm-death-respawn", "RevivePlayer", vec![ScriptValue::Int(0), ScriptValue::Int(1)], &host).unwrap();
+    assert_eq!(last_alive(), Some(BagValue::Bool(true)));
+
+    // admin-01: a mod cannot kick/freeze/ban an owner or an equal-rank mod; owner can act on a mod.
+    let perm = "americasm-permissions";
+    for (pid, grp) in [(1, "owner"), (2, "mod"), (3, "mod")] {
+        rt.call_export(perm, "SetGroup", vec![ScriptValue::Int(pid), s(grp)], &host).unwrap();
+    }
+    let actions = |rt: &mut LuaScriptRuntime| {
+        rt.call_export("americasm-admin", "getAdminActionCount", vec![], &host).unwrap()
+    };
+    let base = actions(&mut rt);
+    let ScriptValue::Int(base_n) = base else { panic!("count: {base:?}") };
+    for (cmd, args) in [("kick", vec!["1", "x"]), ("freeze", vec!["1", "on"]), ("ban", vec!["1", "x"]), ("kick", vec!["3", "x"]), ("freeze", vec!["3", "on"])] {
+        let owned: Vec<String> = args.into_iter().map(str::to_owned).collect();
+        rt.dispatch_command_checked(p2, true, cmd, &owned, cmd, &host).unwrap();
+    }
+    assert_eq!(actions(&mut rt), base, "mod must not act on owner or equal rank");
+    rt.dispatch_command_checked(p2, true, "freeze", &["2".to_owned(), "on".to_owned()], "freeze", &host).unwrap();
+    rt.dispatch_command_checked(p1, true, "freeze", &["2".to_owned(), "on".to_owned()], "freeze", &host).unwrap();
+    assert_eq!(actions(&mut rt), ScriptValue::Int(2 + base_n), "self and higher-rank actions must still work");
+
+    // inv-01: world-drop pickup fails closed when the caller's coordinates are unavailable.
+    host.set_player_identifier(p1, "cta:dddd0000000000000000000000000001".to_owned());
+    set_coords(&mut rt, &[(p1, [-5340.0, 3495.0, 66.8])]);
+    rt.call_export("americasm-inventory", "AddItem", vec![ScriptValue::Int(1), s("water_bottle"), ScriptValue::Int(2)], &host).unwrap();
+    let drop = rt
+        .call_export("americasm-inventory", "DropItem", vec![ScriptValue::Int(1), s("water_bottle"), ScriptValue::Int(1)], &host)
+        .unwrap();
+    assert!(format!("{drop:?}").contains("\"ok\": Bool(true)"), "{drop:?}");
+    set_coords(&mut rt, &[]);
+    let pick = rt
+        .call_export("americasm-inventory", "PickupDrop", vec![ScriptValue::Int(1), ScriptValue::Int(1)], &host)
+        .unwrap();
+    assert!(format!("{pick:?}").contains("coordinates unavailable"), "{pick:?}");
+}

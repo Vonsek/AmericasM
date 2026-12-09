@@ -233,6 +233,12 @@ AddEventHandler("playerDropped", function(playerId)
 end)
 
 exports("ExecuteAction", function(src, action, args)
+    -- src == 0 means the trusted server console, but only on the real console/engine path:
+    -- another resource calling this export must not borrow console rights.
+    local invoker = type(GetInvokingResource) == "function" and GetInvokingResource() or nil
+    if src == 0 and invoker ~= nil and invoker ~= GetCurrentResourceName() then
+        return { ok = false, message = "console actions cannot be invoked by another resource" }
+    end
     local ok, msg = executeAdminAction(src, action, args)
     return { ok = ok, message = msg }
 end)

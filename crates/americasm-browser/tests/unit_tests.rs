@@ -364,3 +364,16 @@ fn known_servers_json_persists_favorites_recents_and_preserves_tofu_keys() {
 
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn masterlist_url_parser_does_not_panic_on_non_ascii() {
+    // multi-byte char straddles byte 7 / 8: used to panic on `trimmed[..8]`.
+    for u in [
+        "a\u{e5}\u{e5}\u{e5}\u{e5}",
+        "http\u{e5}\u{e5}\u{e5}\u{e5}",
+        "https://\u{e5}.example",
+    ] {
+        let _ = parse_masterlist_base_url(u);
+    }
+    assert!(parse_masterlist_base_url("http://example.org:30125").is_ok());
+}

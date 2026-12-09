@@ -3,6 +3,9 @@
 DeathRespawnConfig = {
     enabled = true,
     rpDownedStateEnabled = true,
+    -- Other resources allowed to call the RevivePlayer export with src = 0 (trusted console),
+    -- i.e. resources that do their own permission check first.
+    trustedExportCallers = { "americasm-admin-menu" },
     respawnTimerSecs = 60,
     bleedoutTimerSecs = 300,
     hospitals = {

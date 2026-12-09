@@ -3464,17 +3464,21 @@ impl Server {
                         );
                     }
                     EventTarget::Player(dest_id) => {
-                        let pkt = self.clients.get_mut(&dest_id).map(|c| {
-                            c.reliable.queue_reliable(
-                                ReliableMsg::NetEvent {
-                                    target: EventTarget::Player(dest_id),
-                                    sender_id: PlayerId::SERVER,
-                                    name,
-                                    payload,
-                                },
-                                now,
-                            )
-                        });
+                        let msg = ReliableMsg::NetEvent {
+                            target: EventTarget::Player(dest_id),
+                            sender_id: PlayerId::SERVER,
+                            name,
+                            payload,
+                        };
+                        if !self.clients.contains_key(&dest_id)
+                            || !self.reliable_msg_encodes(dest_id, &msg)
+                        {
+                            continue;
+                        }
+                        let pkt = self
+                            .clients
+                            .get_mut(&dest_id)
+                            .map(|c| c.reliable.queue_reliable(msg, now));
                         if let Some(pkt) = pkt {
                             self.send_to_client_id(dest_id, &pkt);
                         }
@@ -5240,7 +5244,25 @@ impl Server {
         let ip = src.ip();
 
         // 1. Per-IP packet flood check (drop excess ONLY — NEVER IP-ban or kick NAT peers!).
-        match self.ip_guard.allow_packet(ip, now) {
+        //    Datagrams whose (src, session_id) match a live client skip this shared pre-auth
+        //    bucket: the hot path below AEAD-verifies them and charges the session's own budget
+        //    (or this bucket, if AEAD fails), so forged packets from a player's IP cannot starve
+        //    that player's real traffic.
+        let live_session = matches!(
+            parse_lmp2_frame(raw),
+            Ok(Lmp2Frame::EncryptedData { session_id, .. })
+                if self
+                    .addr_to_id
+                    .get(&src)
+                    .and_then(|id| self.clients.get(id))
+                    .is_some_and(|c| c.cipher.session_id() == session_id)
+        );
+        let ip_verdict = if live_session {
+            StrikeAction::Allow
+        } else {
+            self.ip_guard.allow_packet(ip, now)
+        };
+        match ip_verdict {
             StrikeAction::Allow => {}
             StrikeAction::Warn => {
                 tracing::debug!(security_event = "ip_packet_rate_warn", %src, "dropping excess UDP packet");
@@ -5293,6 +5315,17 @@ impl Server {
                             %err,
                             "silently dropped tampered or replayed LMP2 packet"
                         );
+                        if live_session {
+                            let _ = self.ip_guard.allow_packet(ip, now);
+                        }
+                        return;
+                    }
+                    if live_session
+                        && !self
+                            .clients
+                            .get_mut(&client_id)
+                            .is_some_and(|c| c.guard.allow_session_packet(now))
+                    {
                         return;
                     }
                     match decode_packet(&self.plain_rx_buf) {
@@ -6784,13 +6817,18 @@ impl Server {
                         .seat_occupant(state.veh_net_id, 0)
                         .is_some());
             if existing_tracked {
-                match self.entity_authority.try_reserve_seat_checked(
-                    client_id,
-                    client_bucket,
-                    seat_check_pos,
-                    state.veh_net_id,
-                    0,
-                ) {
+                let claim = if self.vehicle_seat_locked_out(client_id, state.veh_net_id) {
+                    Err(PlayerId::NONE)
+                } else {
+                    self.entity_authority.try_reserve_seat_checked(
+                        client_id,
+                        client_bucket,
+                        seat_check_pos,
+                        state.veh_net_id,
+                        0,
+                    )
+                };
+                match claim {
                     Ok(maybe_transfer) => {
                         if let Some(transfer) = maybe_transfer {
                             if self.owner_vehicle.get(&transfer.old_owner) == Some(&transfer.net_id)
@@ -6828,13 +6866,18 @@ impl Server {
                 let _ = self.entity_authority.try_reserve_seat(client_id, net_id, 0);
             }
         } else if state.seat_idx > 0 && state.veh_net_id.is_valid() {
-            if let Err(existing_occupant) = self.entity_authority.try_reserve_seat_checked(
-                client_id,
-                client_bucket,
-                seat_check_pos,
-                state.veh_net_id,
-                state.seat_idx,
-            ) {
+            let claim = if self.vehicle_seat_locked_out(client_id, state.veh_net_id) {
+                Err(PlayerId::NONE)
+            } else {
+                self.entity_authority.try_reserve_seat_checked(
+                    client_id,
+                    client_bucket,
+                    seat_check_pos,
+                    state.veh_net_id,
+                    state.seat_idx,
+                )
+            };
+            if let Err(existing_occupant) = claim {
                 tracing::warn!(
                     security_event = "seat_collision_rejected",
                     %client_id,
@@ -6903,10 +6946,44 @@ impl Server {
         self.lag_comp.record_sample(client_id, now_ms, pos);
     }
 
+    /// `veh:locked` when a script set it, otherwise the server-held `LOCKED` flag.
+    fn vehicle_is_locked(&self, net_id: NetEntityId) -> bool {
+        match self.state_bags.get(BagTarget::Entity(net_id), "veh:locked") {
+            Some(BagValue::Bool(locked)) => *locked,
+            _ => self
+                .entity_authority
+                .vehicle(net_id)
+                .is_some_and(|v| v.flags & vehicle_flags::LOCKED != 0),
+        }
+    }
+
+    /// True when `client_id`'s identity equals the vehicle's recorded `veh:owner_identity`.
+    fn is_vehicle_owner_identity(&self, client_id: PlayerId, net_id: NetEntityId) -> bool {
+        match (
+            self.state_bags
+                .get(BagTarget::Entity(net_id), "veh:owner_identity"),
+            self.clients.get(&client_id),
+        ) {
+            (Some(BagValue::Str(owner)), Some(c)) => {
+                !owner.is_empty() && owner.as_str() == c.identity_id.as_str()
+            }
+            _ => false,
+        }
+    }
+
+    /// A locked vehicle only seats its owner identity (and players already seated in it).
+    fn vehicle_seat_locked_out(&self, client_id: PlayerId, net_id: NetEntityId) -> bool {
+        self.entity_authority
+            .player_seat(client_id)
+            .is_none_or(|(vid, _)| vid != net_id)
+            && self.vehicle_is_locked(net_id)
+            && !self.is_vehicle_owner_identity(client_id, net_id)
+    }
+
     fn handle_local_vehicle_state(
         &mut self,
         client_id: PlayerId,
-        state: VehicleState,
+        mut state: VehicleState,
         pkt_seq: u32,
         now: Instant,
     ) {
@@ -6940,10 +7017,25 @@ impl Server {
             if !is_pop_owner {
                 return;
             }
-            let sender_bucket = match self.clients.get(&client_id) {
-                Some(c) => c.routing_bucket,
-                None => return,
+            // Promotions are rate limited per client and must lie inside the population owner's
+            // own zone (its server-known position), never anywhere on the map.
+            let Some(c) = self.clients.get_mut(&client_id) else {
+                return;
             };
+            if !c.guard.allow_ambient_promote(now) {
+                return;
+            }
+            let (sender_bucket, sender_pos) =
+                (c.routing_bucket, c.has_state.then_some(c.latest_state.pos));
+            let near_sender = sender_pos.is_some_and(|p| {
+                let d_sq = (p[0] - state.pos[0]).powi(2)
+                    + (p[1] - state.pos[1]).powi(2)
+                    + (p[2] - state.pos[2]).powi(2);
+                d_sq <= ONESYNC_ZONE_RADIUS_M * ONESYNC_ZONE_RADIUS_M
+            });
+            if !near_sender {
+                return;
+            }
             if self
                 .entity_authority
                 .promote_ambient_vehicle(sender_bucket, state, &mut self.next_vehicle_id)
@@ -6952,6 +7044,24 @@ impl Server {
                 self.world_vehicles_dirty = true;
             }
             return;
+        }
+
+        // Vehicle locks are enforced server-side: a player whose identity is not the recorded
+        // `veh:owner_identity` can neither adopt a locked vehicle nor set/clear its LOCKED flag.
+        if let Some(existing_owner) = self.entity_authority.owner_of(state.net_id)
+            && !self.is_vehicle_owner_identity(client_id, state.net_id)
+        {
+            let locked = self.vehicle_is_locked(state.net_id);
+            if locked
+                && existing_owner != client_id
+                && self.entity_authority.seat_occupant(state.net_id, 0) != Some(client_id)
+            {
+                return;
+            }
+            state.flags &= !vehicle_flags::LOCKED;
+            if locked {
+                state.flags |= vehicle_flags::LOCKED;
+            }
         }
 
         // Rate-limit NEW vehicle entity registrations to prevent entity-table DoS floods.
@@ -7015,7 +7125,13 @@ impl Server {
             }
             None => return,
         };
-        let res = if self.config.enable_anticheat {
+        // With anticheat off only the seated driver keeps the unchecked fast path. Adopting an
+        // existing vehicle (or moving one obtained through a distance-migration claim) always
+        // gets the proximity, quota and teleport checks.
+        let res = if self.config.enable_anticheat
+            || (self.entity_authority.vehicle(state.net_id).is_some()
+                && self.entity_authority.seat_occupant(state.net_id, 0) != Some(client_id))
+        {
             self.entity_authority.register_or_update_checked(
                 client_id,
                 sender_bucket,
@@ -7910,15 +8026,15 @@ impl Server {
             ScriptValue::Bool(ok),
             payload,
         ]) {
-            Ok(bytes) => bytes,
-            Err(_) => {
-                encode_script_args(&[
-                    ScriptValue::Int(i64::from(req_id)),
-                    ScriptValue::Bool(false),
-                    ScriptValue::Str("rpc response payload exceeded wire limit".to_owned()),
-                ])
-                .unwrap_or_default()
-            }
+            // Larger than one NetEvent can carry: answer with the error instead of a reply
+            // the reliable channel would have to drop.
+            Ok(bytes) if bytes.len() <= americasm_proto::MAX_EVENT_PAYLOAD_LEN => bytes,
+            _ => encode_script_args(&[
+                ScriptValue::Int(i64::from(req_id)),
+                ScriptValue::Bool(false),
+                ScriptValue::Str("rpc response payload exceeded wire limit".to_owned()),
+            ])
+            .unwrap_or_default(),
         };
         let _ = self.queue_client_reliable(
             dest_id,
@@ -9499,15 +9615,26 @@ impl Server {
     fn evict_timed_out(&mut self, now: Instant) {
         self.scratch_timed_out.clear();
         let mut overflowed: Vec<PlayerId> = Vec::new();
-        for c in self.clients.values() {
+        let mut reorder_stalled: Vec<PlayerId> = Vec::new();
+        for c in self.clients.values_mut() {
             if c.reliable.is_overflowed() {
                 overflowed.push(c.player_id);
             } else if now.saturating_duration_since(c.last_heard) >= self.client_timeout {
                 self.scratch_timed_out.push(c.player_id);
+            } else if c
+                .reliable
+                .reorder_gap_expired(now, americasm_proto::reliability::REORDER_GAP_TIMEOUT)
+            {
+                // A peer that never sends the missing reliable sequence must not keep its
+                // out-of-order buffer for the whole session.
+                reorder_stalled.push(c.player_id);
             }
         }
         for id in overflowed {
             self.remove_client(id, "reliable queue overflow", now);
+        }
+        for id in reorder_stalled {
+            self.remove_client(id, "reliable reorder gap timeout", now);
         }
         if !self.scratch_timed_out.is_empty() {
             let mut timed_out = std::mem::take(&mut self.scratch_timed_out);
@@ -9545,6 +9672,9 @@ impl Server {
         msg: ReliableMsg,
         now: Instant,
     ) -> bool {
+        if !self.clients.contains_key(&client_id) || !self.reliable_msg_encodes(client_id, &msg) {
+            return false;
+        }
         let res = match self.clients.get_mut(&client_id) {
             Some(c) => c.reliable.try_queue_reliable_on_lane(lane, msg, now),
             None => return false,
@@ -9562,6 +9692,30 @@ impl Server {
                     "disconnecting stalled peer after reliable queue overflow"
                 );
                 self.remove_client(client_id, "reliable queue overflow", now);
+                false
+            }
+        }
+    }
+
+    /// Encodes `msg` into `tx_buf` before a reliable sequence is consumed for it. A message that
+    /// cannot be encoded (e.g. a script payload over the wire limit) would sit in `in_flight`
+    /// forever and block every later message on its lane, so it is dropped with a log line.
+    fn reliable_msg_encodes(&mut self, client_id: PlayerId, msg: &ReliableMsg) -> bool {
+        let placeholder = PacketHeader {
+            version: PROTOCOL_VERSION,
+            flags: header_flags::RELIABLE,
+            seq: 0,
+            ack: 0,
+            ack_bits: 0,
+        };
+        match encode_reliable_msg_into(placeholder, msg, &mut self.tx_buf) {
+            Ok(()) => true,
+            Err(err) => {
+                tracing::warn!(
+                    %client_id,
+                    %err,
+                    "dropped unicast reliable message that does not fit the wire format"
+                );
                 false
             }
         }
@@ -11334,8 +11488,9 @@ mod tests {
         );
 
         // 2. Unacked reliable flood: queuing beyond MAX_IN_FLIGHT_BYTES disconnects stalled peer!
-        let big = vec![0xEEu8; 4096];
-        for i in 0..256 {
+        // Largest encodable NetEvent payload (oversized ones are dropped before queueing).
+        let big = vec![0xEEu8; americasm_proto::MAX_EVENT_PAYLOAD_LEN];
+        for i in 0..1024 {
             if !server.clients.contains_key(&pid) {
                 break;
             }
