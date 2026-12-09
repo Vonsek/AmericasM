@@ -36,6 +36,9 @@ const MAX_ACCEPT_PER_POLL: usize = 16;
 /// Maximum concurrent in-flight non-blocking HTTP connections (Slowloris memory bound).
 pub const MAX_PENDING_HTTP_CONNS: usize = 32;
 
+/// Maximum concurrently open connections per client IP (IPv6: per /64) in the pending table.
+pub const MAX_PENDING_HTTP_CONNS_PER_IP: usize = 8;
+
 /// Maximum lifetime of an incomplete non-blocking HTTP header read before eviction.
 const CONN_DEADLINE: Duration = Duration::from_secs(2);
 
@@ -88,6 +91,16 @@ enum ConnPhase {
 struct TrackedHttpBucket {
     bucket: TokenBucket,
     last_seen: Instant,
+    /// Last time this bucket denied a request (such entries are evicted last).
+    throttled_at: Option<Instant>,
+}
+
+/// Limiter / lockout table key: IPv4 as-is, IPv6 aggregated to its /64 prefix.
+pub(crate) fn limiter_key(ip: IpAddr) -> IpAddr {
+    match crate::bans::canonicalize_ip(ip) {
+        IpAddr::V6(v6) => IpAddr::V6(std::net::Ipv6Addr::from((u128::from(v6) >> 64) << 64)),
+        v4 => v4,
+    }
 }
 
 struct PendingHttpConn {
@@ -98,6 +111,8 @@ struct PendingHttpConn {
     resp_written: usize,
     phase: ConnPhase,
     deadline: Instant,
+    /// Token already denied when the connection was accepted (answered with 429 once read).
+    rate_limited: bool,
 }
 
 /// Strictly non-blocking pure-Rust HTTP/1.1 BLAKE3 asset delivery server with off-tick chunked I/O.
@@ -194,6 +209,18 @@ impl AssetHttpServer {
                     if stream.set_nonblocking(true).is_err() {
                         continue;
                     }
+                    // Per-IP (IPv6: /64) concurrent connection cap; excess sockets are closed.
+                    let key = limiter_key(peer.ip());
+                    let open = self
+                        .pending
+                        .iter()
+                        .filter(|c| limiter_key(c.ip) == key)
+                        .count();
+                    if open >= MAX_PENDING_HTTP_CONNS_PER_IP {
+                        continue;
+                    }
+                    // Charge the rate limiter at accept time, before any request bytes are read.
+                    let rate_limited = !self.allow_ip(peer.ip(), now);
                     self.pending.push(PendingHttpConn {
                         stream,
                         ip: peer.ip(),
@@ -202,6 +229,7 @@ impl AssetHttpServer {
                         resp_written: 0,
                         phase: ConnPhase::ReadingHeaders,
                         deadline: now + CONN_DEADLINE,
+                        rate_limited,
                     });
                 }
                 Err(e)
@@ -270,8 +298,7 @@ impl AssetHttpServer {
             }
 
             if !done && ready_to_build {
-                let ip = self.pending[idx].ip;
-                let allowed = self.allow_ip(ip, now);
+                let allowed = !self.pending[idx].rate_limited;
                 if !allowed {
                     self.pending[idx].resp_buf = build_http_response(
                         "429 Too Many Requests",
@@ -445,14 +472,27 @@ impl AssetHttpServer {
     }
 
     fn allow_ip(&mut self, ip: IpAddr, now: Instant) -> bool {
-        let ip = crate::bans::canonicalize_ip(ip);
+        let ip = limiter_key(ip);
         if self.ip_buckets.len() >= MAX_TRACKED_HTTP_IPS && !self.ip_buckets.contains_key(&ip) {
             self.ip_buckets.retain(|_, b| {
                 now.saturating_duration_since(b.last_seen) < Duration::from_secs(60)
             });
             if self.ip_buckets.len() >= MAX_TRACKED_HTTP_IPS {
-                // Fail closed: never clear active/throttled buckets on IP rotation flood!
-                return false;
+                // Admit the new source by evicting the least-recently-seen entry, sparing
+                // recently throttled ones so an IP rotation flood cannot reset active limits.
+                let victim = self
+                    .ip_buckets
+                    .iter()
+                    .min_by_key(|(_, b)| {
+                        let throttled = b.throttled_at.is_some_and(|t| {
+                            now.saturating_duration_since(t) < Duration::from_secs(60)
+                        });
+                        (throttled, b.last_seen)
+                    })
+                    .map(|(k, _)| *k);
+                if let Some(k) = victim {
+                    self.ip_buckets.remove(&k);
+                }
             }
         }
         let tracked = self
@@ -461,9 +501,14 @@ impl AssetHttpServer {
             .or_insert_with(|| TrackedHttpBucket {
                 bucket: TokenBucket::new(60.0, 30.0, now),
                 last_seen: now,
+                throttled_at: None,
             });
         tracked.last_seen = now;
-        tracked.bucket.allow(1.0, now)
+        let ok = tracked.bucket.allow(1.0, now);
+        if !ok {
+            tracked.throttled_at = Some(now);
+        }
+        ok
     }
 }
 
@@ -720,7 +765,7 @@ mod tests {
     use std::net::Ipv4Addr;
 
     #[test]
-    fn ip_bucket_table_full_fails_closed_without_clearing_active_limits() {
+    fn ip_bucket_table_full_admits_new_ips_without_clearing_active_limits() {
         let mut srv = AssetHttpServer::bind("127.0.0.1:0").expect("bind asset http");
         let now = Instant::now();
         let throttled_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9));
@@ -747,13 +792,67 @@ mod tests {
             !srv.allow_ip(throttled_ip, now + Duration::from_millis(2)),
             "active rate limit must survive IP flood"
         );
-        // Brand-new IP beyond MAX_TRACKED_HTTP_IPS fails closed (false -> 429).
+        // Brand-new IP beyond MAX_TRACKED_HTTP_IPS is admitted (an idle entry is evicted), so a
+        // source flood cannot lock legitimate new clients out.
         assert!(
-            !srv.allow_ip(
+            srv.allow_ip(
                 IpAddr::V4(Ipv4Addr::new(203, 0, 113, 99)),
                 now + Duration::from_millis(2)
             ),
-            "full bucket table must fail closed"
+            "full bucket table must still admit a new source"
         );
+        assert!(srv.ip_buckets.len() <= MAX_TRACKED_HTTP_IPS);
+    }
+
+    #[test]
+    fn ipv6_sources_in_one_slash64_share_a_bucket() {
+        let mut srv = AssetHttpServer::bind("127.0.0.1:0").expect("bind asset http");
+        let now = Instant::now();
+        let a: IpAddr = "2001:db8:1:2::1".parse().unwrap();
+        for _ in 0..60 {
+            assert!(srv.allow_ip(a, now));
+        }
+        // Different interface id, same /64: must hit the same exhausted bucket.
+        assert!(!srv.allow_ip("2001:db8:1:2:ffff::9".parse().unwrap(), now));
+        // A different /64 is independent.
+        assert!(srv.allow_ip("2001:db8:1:3::1".parse().unwrap(), now));
+        // IPv4-mapped addresses still collapse onto the IPv4 key.
+        assert_eq!(
+            limiter_key("::ffff:192.0.2.7".parse().unwrap()),
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7))
+        );
+    }
+
+    #[test]
+    fn per_ip_open_connection_cap_and_accept_time_charge_and_read_deadline() {
+        let cat_dir = std::env::temp_dir().join(format!("asset_http_cap_{}", std::process::id()));
+        std::fs::create_dir_all(&cat_dir).unwrap();
+        let catalog = ResourceCatalog::new(&cat_dir);
+        let mut srv = AssetHttpServer::bind("127.0.0.1:0").expect("bind asset http");
+        let addr = srv.local_addr();
+        let now = Instant::now();
+
+        // 20 idle sockets from one IP: only MAX_PENDING_HTTP_CONNS_PER_IP may hold slots.
+        let socks: Vec<TcpStream> = (0..20).map(|_| TcpStream::connect(addr).unwrap()).collect();
+        for _ in 0..5 {
+            srv.poll(&catalog, now);
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(srv.pending_count(), MAX_PENDING_HTTP_CONNS_PER_IP);
+
+        // Each accepted connection was charged one token before any request byte was read
+        // (burst is 60): exactly 60 - MAX tokens remain for this IP.
+        let loopback = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        let mut left = 0;
+        while srv.allow_ip(loopback, now) {
+            left += 1;
+        }
+        assert_eq!(left, 60 - MAX_PENDING_HTTP_CONNS_PER_IP);
+
+        // Idle sockets never hold a slot past the read deadline.
+        srv.poll(&catalog, now + CONN_DEADLINE + Duration::from_millis(1));
+        assert_eq!(srv.pending_count(), 0);
+        drop(socks);
+        let _ = std::fs::remove_dir_all(&cat_dir);
     }
 }

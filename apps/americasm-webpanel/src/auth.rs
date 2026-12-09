@@ -338,7 +338,10 @@ pub fn extract_bearer_token(headers: &str) -> Option<&str> {
             && k.trim().eq_ignore_ascii_case("authorization")
         {
             let val = v.trim();
-            if val.len() >= 7 && val[..7].eq_ignore_ascii_case("bearer ") {
+            if val
+                .get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case("bearer "))
+            {
                 return Some(val[7..].trim());
             }
         }
@@ -440,5 +443,14 @@ mod tests {
             !auth.can_attempt_auth(attacker, t_attack + Duration::from_millis(10)),
             "flooding decoy IPs must NEVER flush active throttled attacker bucket"
         );
+    }
+
+    #[test]
+    fn bearer_extraction_does_not_panic_on_non_ascii_header_value() {
+        // 8 bytes, byte 7 is mid-character: used to panic on `val[..7]`.
+        let hdrs = "GET /api/status HTTP/1.1\r\nAuthorization: \u{e5}\u{e5}\u{e5}\u{e5}\r\n\r\n";
+        assert_eq!(extract_bearer_token(hdrs), None);
+        let ok = "GET / HTTP/1.1\r\nAuthorization: bEaReR tok\r\n\r\n";
+        assert_eq!(extract_bearer_token(ok), Some("tok"));
     }
 }

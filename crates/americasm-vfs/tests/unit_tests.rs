@@ -407,3 +407,43 @@ fn v2_4_safe_stream_audio_meta_allowlist_and_hard_pso_blocklist() {
         );
     }
 }
+
+#[test]
+fn mounting_many_stream_entries_one_by_one_is_not_quadratic() {
+    // 6000 single mounts used to clone + rebuild the whole table each time (O(n^2), tens of seconds).
+    let dir = temp_cache_dir("mount_many");
+    let mut cache = ResourceCacheStore::open(&dir, 1024 * 1024).unwrap();
+    let payload = b"tiny".to_vec();
+    let hex = blake3::hash(&payload).to_hex().to_string();
+    let disk_path = cache.put_verified(&hex, &payload).unwrap();
+
+    let mount = MountTable::new();
+    let held = mount.snapshot();
+    let start = Instant::now();
+    for i in 0..6000 {
+        mount
+            .mount_file_pinned(
+                "rp",
+                &format!("stream/a/{i:05}.ytd"),
+                &hex,
+                4,
+                disk_path.clone(),
+                &mut cache,
+            )
+            .unwrap();
+        if i == 0 {
+            // A snapshot taken earlier must stay immutable while the table keeps growing.
+            assert!(held.is_empty());
+        }
+    }
+    assert_eq!(mount.len(), 6000);
+    assert!(mount.contains("stream/a/05999.ytd"));
+    assert!(mount.contains("STREAM\\A\\00000.YTD"));
+    assert!(held.is_empty());
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "mounting took {:?}",
+        start.elapsed()
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -134,13 +134,19 @@ pub fn parse_http_url(url: &str, default_port: u16) -> io::Result<(String, Strin
             "invalid characters in upstream URL",
         ));
     }
-    if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+    if trimmed
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "TLS upstream (https://) is not supported; bind admin_http on loopback http:// or terminate TLS via reverse proxy",
         ));
     }
-    let stripped = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+    let stripped = if trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+    {
         &trimmed[7..]
     } else if trimmed.contains("://") {
         return Err(io::Error::new(
@@ -535,5 +541,13 @@ mod tests {
             Some(true)
         );
         assert_eq!(parse_json_bool(switches, "disable_sp_economy"), None);
+    }
+
+    #[test]
+    fn parse_http_url_does_not_panic_on_non_ascii() {
+        // multi-byte char straddles byte 7 / 8
+        assert!(parse_http_url("http://\u{e5}\u{e5}\u{e5}", 80).is_ok());
+        assert!(parse_http_url("a\u{e5}\u{e5}\u{e5}\u{e5}", 80).is_ok());
+        assert!(parse_http_url("https://x", 80).is_err());
     }
 }

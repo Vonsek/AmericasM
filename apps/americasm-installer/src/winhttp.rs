@@ -53,7 +53,10 @@ pub fn validate_allowed_https_url(
             "URL contains forbidden control or whitespace character".to_owned(),
         ));
     }
-    if trimmed.len() < 8 || !trimmed[..8].eq_ignore_ascii_case("https://") {
+    if !trimmed
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
         return Err(InstallerError::Manifest(format!(
             "refusing non-HTTPS URL '{trimmed}'"
         )));

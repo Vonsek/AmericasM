@@ -1056,3 +1056,11 @@ fn zero_save_seeding_isolation_v2_save_free_native_boot() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn validate_allowed_https_url_does_not_panic_on_non_ascii() {
+    // 'e-acute' occupies bytes 7..9, so byte 8 is mid-character.
+    for u in ["https:/\u{e9}.example/x", "a\u{e5}\u{e5}\u{e5}\u{e5}", "https://\u{e9}.example/x"] {
+        assert!(validate_allowed_https_url(u, &["github.com"]).is_err(), "{u}");
+    }
+}

@@ -716,9 +716,9 @@ fn is_windows_reserved_device_name(segment: &str) -> bool {
     }
     let bytes = stem.as_bytes();
     if bytes.len() == 4 {
-        let prefix = &stem[..3];
+        let prefix = &bytes[..3];
         let digit = bytes[3];
-        if (prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT"))
+        if (prefix.eq_ignore_ascii_case(b"COM") || prefix.eq_ignore_ascii_case(b"LPT"))
             && (b'1'..=b'9').contains(&digit)
         {
             return true;
@@ -757,6 +757,7 @@ pub fn parse_resource_toml(text: &str) -> Result<ResourceManifest, ResourceError
     let mut section = String::new();
     let mut pending_key: Option<String> = None;
     let mut pending_val = String::new();
+    let mut pending_scan = BracketScan::default();
 
     let flush_kv = |sec: &str,
                     key: &str,
@@ -834,7 +835,10 @@ pub fn parse_resource_toml(text: &str) -> Result<ResourceManifest, ResourceError
         if let Some(key) = pending_key.as_ref() {
             pending_val.push(' ');
             pending_val.push_str(line);
-            if brackets_balanced(&pending_val) {
+            // Scan only the new text; the scan state carries over (rescanning was O(n^2)).
+            pending_scan.feed(" ");
+            pending_scan.feed(line);
+            if pending_scan.balanced() {
                 let k = key.clone();
                 let v = std::mem::take(&mut pending_val);
                 pending_key = None;
@@ -854,9 +858,12 @@ pub fn parse_resource_toml(text: &str) -> Result<ResourceManifest, ResourceError
             )));
         };
         let v = v.trim();
-        if (v.starts_with('[') || v.starts_with('{')) && !brackets_balanced(v) {
+        let mut scan = BracketScan::default();
+        scan.feed(v);
+        if (v.starts_with('[') || v.starts_with('{')) && !scan.balanced() {
             pending_key = Some(k.trim().to_owned());
             pending_val = v.to_owned();
+            pending_scan = scan;
         } else {
             flush_kv(&section, k, v, &mut manifest)?;
         }
@@ -877,9 +884,10 @@ pub fn parse_resource_toml(text: &str) -> Result<ResourceManifest, ResourceError
 
 fn normalize_list(list: &mut Vec<String>) -> Result<(), ResourceError> {
     let mut out = Vec::with_capacity(list.len());
+    let mut seen = std::collections::HashSet::with_capacity(list.len());
     for item in list.iter() {
         let norm = validate_relative_path(item)?;
-        if !out.contains(&norm) {
+        if seen.insert(norm.clone()) {
             out.push(norm);
         }
     }
@@ -907,29 +915,39 @@ fn strip_toml_comment(line: &str) -> &str {
     line
 }
 
-fn brackets_balanced(s: &str) -> bool {
-    let mut sq_depth = 0i32;
-    let mut curly_depth = 0i32;
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    for ch in s.chars() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match ch {
-            '\\' if in_double => escaped = true,
-            '"' if !in_single => in_double = !in_double,
-            '\'' if !in_double => in_single = !in_single,
-            '[' if !in_double && !in_single => sq_depth += 1,
-            ']' if !in_double && !in_single => sq_depth -= 1,
-            '{' if !in_double && !in_single => curly_depth += 1,
-            '}' if !in_double && !in_single => curly_depth -= 1,
-            _ => {}
+#[derive(Default)]
+struct BracketScan {
+    sq_depth: i32,
+    curly_depth: i32,
+    in_double: bool,
+    in_single: bool,
+    escaped: bool,
+}
+
+impl BracketScan {
+    fn feed(&mut self, s: &str) {
+        for ch in s.chars() {
+            if self.escaped {
+                self.escaped = false;
+                continue;
+            }
+            let plain = !self.in_double && !self.in_single;
+            match ch {
+                '\\' if self.in_double => self.escaped = true,
+                '"' if !self.in_single => self.in_double = !self.in_double,
+                '\'' if !self.in_double => self.in_single = !self.in_single,
+                '[' if plain => self.sq_depth += 1,
+                ']' if plain => self.sq_depth -= 1,
+                '{' if plain => self.curly_depth += 1,
+                '}' if plain => self.curly_depth -= 1,
+                _ => {}
+            }
         }
     }
-    sq_depth == 0 && curly_depth == 0
+
+    fn balanced(&self) -> bool {
+        self.sq_depth == 0 && self.curly_depth == 0
+    }
 }
 
 fn parse_toml_bool(val: &str) -> Result<bool, ResourceError> {
