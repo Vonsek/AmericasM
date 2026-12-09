@@ -10,3 +10,6 @@ economy.json
 admin_audit.jsonl
 data-mp/
 *.log
+
+netdumps/
+*.ampcap
