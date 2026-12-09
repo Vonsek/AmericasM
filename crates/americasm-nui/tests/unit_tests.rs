@@ -942,3 +942,104 @@ fn nui_01_native_side_accepts_only_host_shell_shaped_callbacks() {
         );
     }
 }
+
+#[test]
+fn raw_input_snapshot_and_restore_preserves_game_devices_and_handles_growth() {
+    use americasm_nui::{
+        RawInputApi, RawInputDeviceRecord, RawInputQueryResult, restore_raw_input_with,
+        snapshot_raw_input_with,
+    };
+
+    struct MockRawInput {
+        current: Vec<RawInputDeviceRecord>,
+        grow_once: Option<RawInputDeviceRecord>,
+        register_calls: Vec<Vec<RawInputDeviceRecord>>,
+        fail_register: Option<u32>,
+    }
+
+    impl RawInputApi for MockRawInput {
+        fn query_registered(
+            &mut self,
+            buf: Option<&mut [RawInputDeviceRecord]>,
+        ) -> RawInputQueryResult {
+            match buf {
+                None => RawInputQueryResult::Count(self.current.len() as u32),
+                Some(slice) => {
+                    if let Some(extra) = self.grow_once.take() {
+                        self.current.push(extra);
+                    }
+                    if slice.len() < self.current.len() {
+                        return RawInputQueryResult::InsufficientBuffer {
+                            required: self.current.len() as u32,
+                        };
+                    }
+                    let n = self.current.len();
+                    slice[..n].copy_from_slice(&self.current);
+                    RawInputQueryResult::Count(n as u32)
+                }
+            }
+        }
+
+        fn register_devices(&mut self, devices: &[RawInputDeviceRecord]) -> Result<(), u32> {
+            if let Some(code) = self.fail_register {
+                return Err(code);
+            }
+            self.register_calls.push(devices.to_vec());
+            self.current = devices.to_vec();
+            Ok(())
+        }
+    }
+
+    let mouse = RawInputDeviceRecord {
+        usage_page: 0x01,
+        usage: 0x02,
+        flags: 0x0000_0100,
+        target_hwnd: 0x1000,
+    };
+    let keyboard = RawInputDeviceRecord {
+        usage_page: 0x01,
+        usage: 0x06,
+        flags: 0x0000_0000,
+        target_hwnd: 0x1000,
+    };
+
+    // 1. Empty snapshot is a clean no-op on restore.
+    let mut empty_api = MockRawInput {
+        current: Vec::new(),
+        grow_once: None,
+        register_calls: Vec::new(),
+        fail_register: None,
+    };
+    let empty_snap = snapshot_raw_input_with(&mut empty_api).expect("empty snapshot");
+    assert!(empty_snap.is_empty());
+    assert_eq!(restore_raw_input_with(&mut empty_api, &empty_snap), Ok(0));
+    assert!(empty_api.register_calls.is_empty());
+
+    // 2. Snapshot retries cleanly when a second device registers between size & data calls,
+    //    then restores the exact original registrations after WebView2 clobbers them.
+    let mut api = MockRawInput {
+        current: vec![mouse],
+        grow_once: Some(keyboard),
+        register_calls: Vec::new(),
+        fail_register: None,
+    };
+    let snap = snapshot_raw_input_with(&mut api).expect("snapshot with concurrent growth");
+    assert_eq!(snap.len(), 2);
+    assert_eq!(snap.devices(), &[mouse, keyboard]);
+
+    // Simulate WebView2 hijacking raw mouse input to its own child HWND.
+    api.current = vec![RawInputDeviceRecord {
+        usage_page: 0x01,
+        usage: 0x02,
+        flags: 0,
+        target_hwnd: 0xDEAD,
+    }];
+
+    assert_eq!(restore_raw_input_with(&mut api, &snap), Ok(2));
+    assert_eq!(api.register_calls.len(), 1);
+    assert_eq!(api.current, vec![mouse, keyboard]);
+
+    // 3. Register failure propagates OS error code cleanly.
+    api.fail_register = Some(87);
+    assert_eq!(restore_raw_input_with(&mut api, &snap), Err(87));
+}

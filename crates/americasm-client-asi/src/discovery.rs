@@ -236,6 +236,8 @@ pub struct ResolvedExtendedSync {
     pub task_achieve_heading_ctor: Option<usize>,
     pub build_heading_packet: Option<usize>,
     pub motion_set_desired_heading: Option<usize>,
+    // RAGE9 Script-VM native dispatch call site (AOB-resolved, panic-safe NativeInvoker).
+    pub script_vm_native_dispatch_site: Option<usize>,
 }
 
 impl ResolvedExtendedSync {
@@ -297,6 +299,7 @@ impl ResolvedExtendedSync {
             task_achieve_heading_ctor: get(&["task_achieve_heading_ctor"]),
             build_heading_packet: get(&["build_heading_packet"]),
             motion_set_desired_heading: get(&["motion_set_desired_heading"]),
+            script_vm_native_dispatch_site: get(&["script_vm_native_dispatch_site"]),
         }
     }
 
@@ -511,6 +514,7 @@ pub struct ResolvedWorld3dSync {
     pub ped_stream_and_apply_var12: Option<usize>,
     pub metaped_get_variants: Option<usize>,
     pub metaped_find_item: Option<usize>,
+    pub g_metaped_item_tables: Option<usize>,
     pub metaped_find_outfit: Option<usize>,
     pub metaped_get_item_category: Option<usize>,
     pub metaped_remove_category: Option<usize>,
@@ -564,6 +568,7 @@ impl ResolvedWorld3dSync {
             ped_stream_and_apply_var12: get(&["ped_stream_and_apply_var12"]),
             metaped_get_variants: get(&["metaped_get_variants"]),
             metaped_find_item: get(&["metaped_find_item"]),
+            g_metaped_item_tables: get(&["g_metaped_item_tables"]),
             metaped_find_outfit: get(&["metaped_find_outfit"]),
             metaped_get_item_category: get(&["metaped_get_item_category"]),
             metaped_remove_category: get(&["metaped_remove_category"]),
@@ -603,7 +608,7 @@ impl ResolvedWorld3dSync {
 
     /// Counts how many Group 1 & Group 4 symbols resolved cleanly.
     pub const fn resolved_count(&self) -> usize {
-        let opts: [Option<usize>; 42] = [
+        let opts: [Option<usize>; 43] = [
             self.primary_game_viewport,
             self.render_thread_viewports,
             self.render_thread_buf_idx,
@@ -618,6 +623,7 @@ impl ResolvedWorld3dSync {
             self.ped_stream_and_apply_var12,
             self.metaped_get_variants,
             self.metaped_find_item,
+            self.g_metaped_item_tables,
             self.metaped_find_outfit,
             self.metaped_get_item_category,
             self.metaped_remove_category,
@@ -737,6 +743,10 @@ pub struct ResolvedSaveFreeBoot {
     pub g_world_event_mgr: Option<usize>,
     pub g_streaming_disabled: Option<usize>,
     pub g_render_phase_gbuf: Option<usize>,
+    // Target 8: Boot Pad Auto-Pairing (slot-0 auto-pair on save-free MP boot, 3/3 PE-verified 1/1).
+    pub boot_pair_pads_site: Option<usize>,
+    pub fn_pair_pad_slot: Option<usize>,
+    pub g_active_pad_index: Option<usize>,
 }
 
 impl ResolvedSaveFreeBoot {
@@ -807,6 +817,9 @@ impl ResolvedSaveFreeBoot {
             g_world_event_mgr: get("g_world_event_mgr"),
             g_streaming_disabled: get("g_streaming_disabled"),
             g_render_phase_gbuf: get("g_render_phase_gbuf"),
+            boot_pair_pads_site: get("boot_pair_pads_site"),
+            fn_pair_pad_slot: get("fn_pair_pad_slot"),
+            g_active_pad_index: get("g_active_pad_index"),
         }
     }
 
@@ -816,9 +829,9 @@ impl ResolvedSaveFreeBoot {
         Self::from_symbol_map(&map)
     }
 
-    /// Counts how many of the 63 Save-Free Boot symbols resolved cleanly.
+    /// Counts how many of the 66 Save-Free Boot symbols resolved cleanly.
     pub const fn resolved_count(&self) -> usize {
-        let opts: [Option<usize>; 63] = [
+        let opts: [Option<usize>; 66] = [
             self.scr_thread_run_call_site,
             self.scr_thread_run,
             self.scr_vm_context_run_vt17,
@@ -882,6 +895,9 @@ impl ResolvedSaveFreeBoot {
             self.g_world_event_mgr,
             self.g_streaming_disabled,
             self.g_render_phase_gbuf,
+            self.boot_pair_pads_site,
+            self.fn_pair_pad_slot,
+            self.g_active_pad_index,
         ];
         let mut n = 0usize;
         let mut i = 0usize;

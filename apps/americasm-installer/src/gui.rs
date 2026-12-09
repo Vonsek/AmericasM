@@ -15,17 +15,20 @@ use std::ptr::{null, null_mut};
 use std::thread;
 
 use americasm_installer::{
-    ConnectTarget, FolderValidation, HubPingResult, HubServerEntry, HubTab, LauncherConfig,
-    PLAY_SHORTCUT_FILENAME, START_MENU_SUBDIR, ShortcutSpec, WizardAction, WizardMode,
-    WizardOutcome, WizardPage, WizardState, apply_ping_result, auto_detect_install_dirs,
-    build_game_launch_spec_with_options, build_shortcut_specs, cleanup_stale_old_files,
-    default_saved_path_file, ensure_setup_exe_in_target, export_redacted_crash_bundle,
-    filter_hub_servers, inspect_install, known_servers_path_for_target, load_hub_servers,
+    AppDataLayout, ConnectTarget, FolderValidation, HubPingResult, HubServerEntry, HubTab,
+    LauncherConfig, PLAY_SHORTCUT_FILENAME, START_MENU_SUBDIR, ShortcutSpec, WizardAction,
+    WizardMode, WizardOutcome, WizardPage, WizardState, apply_ping_result,
+    auto_detect_install_dirs, build_game_launch_spec_with_appdata, build_shortcut_specs,
+    cleanup_stale_old_files, default_saved_path_file, ensure_setup_exe_in_target,
+    export_redacted_crash_bundle, filter_hub_servers, guard_installer_mp_write_path,
+    inspect_install, is_portable_mode_enabled, known_servers_path_for_target, load_hub_servers,
     load_saved_install_path, mark_ping_offline, perform_signed_github_update_with_progress,
-    prepare_isolated_launch_dirs, probe_server_udp, read_installed_version, read_launcher_config,
-    record_hub_recent_connection, register_americasm_url_protocol_hkcu, resolve_release_pubkey,
-    sanitize_direct_connect_addr, save_install_path, set_hub_server_favorite, uninstall,
-    write_launcher_config, write_launcher_script,
+    prepare_isolated_launch_dirs_with_appdata, probe_server_udp, read_appdata_launcher_config,
+    read_installed_version, read_launcher_config, record_hub_recent_connection,
+    register_americasm_url_protocol_hkcu, resolve_active_appdata_for_target,
+    resolve_release_pubkey, sanitize_direct_connect_addr, save_install_path,
+    set_hub_server_favorite, uninstall, write_appdata_launcher_config, write_launcher_config,
+    write_launcher_script,
 };
 use anyhow::{Context, Result};
 use windows::Win32::Foundation::HWND as WinHwnd;
@@ -286,9 +289,28 @@ pub fn spawn_game_silent_with_options(
     connect_target: Option<&ConnectTarget>,
     series_s_mode: bool,
 ) -> Result<()> {
-    let spec = build_game_launch_spec_with_options(target_dir, connect_target, series_s_mode)
-        .context("prepare isolated MP launch spec")?;
-    prepare_isolated_launch_dirs(target_dir).context("prepare isolated data-mp directories")?;
+    let appdata = resolve_active_appdata_for_target(target_dir, connect_target.is_some());
+    spawn_game_silent_with_appdata(target_dir, connect_target, series_s_mode, appdata.as_ref())
+}
+
+/// Spawns `larp.exe` silently with an explicit optional [`AppDataLayout`] (used by Quick-Play Hub
+/// and deep-link launches so `LARP_DATA_DIR`, `AMERICASM_DATA_DIR`, and `americasm-play.log`
+/// strictly follow AppData mode when active).
+pub fn spawn_game_silent_with_appdata(
+    target_dir: &Path,
+    connect_target: Option<&ConnectTarget>,
+    series_s_mode: bool,
+    appdata_layout: Option<&AppDataLayout>,
+) -> Result<()> {
+    let spec = build_game_launch_spec_with_appdata(
+        target_dir,
+        connect_target,
+        series_s_mode,
+        appdata_layout,
+    )
+    .context("prepare isolated MP launch spec")?;
+    prepare_isolated_launch_dirs_with_appdata(target_dir, appdata_layout)
+        .context("prepare isolated data-mp directories")?;
 
     let log_out = OpenOptions::new()
         .create(true)
@@ -2540,6 +2562,13 @@ fn resolve_launch_target(target_override: Option<PathBuf>) -> Result<PathBuf> {
     if let Some(dir) = target_override {
         return Ok(dir);
     }
+    if let Some(layout) = AppDataLayout::resolve()
+        && let Ok(cfg) = read_appdata_launcher_config(&layout)
+        && let Some(dir) = cfg.target_runtime_dir
+        && dir.is_dir()
+    {
+        return Ok(dir);
+    }
     if let Some(saved) = default_saved_path_file()
         .as_deref()
         .and_then(load_saved_install_path)
@@ -2950,7 +2979,13 @@ impl HubWindowState {
             );
         }
 
-        match spawn_game_silent_with_options(&target_dir, Some(&target), self.series_s_mode) {
+        let appdata = resolve_active_appdata_for_target(&target_dir, true);
+        match spawn_game_silent_with_appdata(
+            &target_dir,
+            Some(&target),
+            self.series_s_mode,
+            appdata.as_ref(),
+        ) {
             Ok(()) => {
                 unsafe { DestroyWindow(self.hwnd) };
             }
@@ -2970,7 +3005,13 @@ impl HubWindowState {
             self.invalidate();
             return;
         };
-        match spawn_game_silent_with_options(target_dir, None, self.series_s_mode) {
+        let appdata = resolve_active_appdata_for_target(target_dir, true);
+        match spawn_game_silent_with_appdata(
+            target_dir,
+            None,
+            self.series_s_mode,
+            appdata.as_ref(),
+        ) {
             Ok(()) => {
                 unsafe { DestroyWindow(self.hwnd) };
             }
@@ -3052,9 +3093,18 @@ impl HubWindowState {
             HubControlId::CheckSeriesS => {
                 self.series_s_mode = !self.series_s_mode;
                 if let Some(ref target_dir) = self.target_dir {
-                    let mut cfg = read_launcher_config(target_dir).unwrap_or_default();
-                    cfg.series_s_mode = self.series_s_mode;
-                    let _ = write_launcher_config(target_dir, &cfg);
+                    if let Some(layout) = resolve_active_appdata_for_target(target_dir, true) {
+                        let mut cfg = read_appdata_launcher_config(&layout).unwrap_or_default();
+                        cfg.series_s_mode = self.series_s_mode;
+                        if cfg.target_runtime_dir.is_none() {
+                            cfg.target_runtime_dir = Some(target_dir.clone());
+                        }
+                        let _ = write_appdata_launcher_config(&layout, &cfg);
+                    } else {
+                        let mut cfg = read_launcher_config(target_dir).unwrap_or_default();
+                        cfg.series_s_mode = self.series_s_mode;
+                        let _ = write_launcher_config(target_dir, &cfg);
+                    }
                 }
                 self.invalidate();
             }
@@ -3433,21 +3483,46 @@ impl HubWindowState {
 
 /// Launches the ultra-lightweight native Win32 Flat Industrial Quick-Play Server Hub (`680x480` DPI-scaled).
 pub fn run_quick_play_hub(target_override: Option<PathBuf>) -> Result<()> {
+    let appdata_from_env = AppDataLayout::resolve();
     let target_dir = target_override
+        .or_else(|| {
+            appdata_from_env
+                .as_ref()
+                .and_then(|layout| read_appdata_launcher_config(layout).ok())
+                .and_then(|c| c.target_runtime_dir)
+                .filter(|d| d.is_dir())
+        })
         .or_else(|| default_saved_path_file().as_deref().and_then(load_saved_install_path))
         .or_else(|| auto_detect_install_dirs().into_iter().next());
 
-    let known_servers_path = target_dir
-        .as_deref()
-        .and_then(|d| known_servers_path_for_target(d).ok());
+    let active_appdata = match target_dir.as_deref() {
+        Some(d) => resolve_active_appdata_for_target(d, true),
+        None if !is_portable_mode_enabled() => appdata_from_env,
+        None => None,
+    };
+
+    let known_servers_path = if let Some(ref layout) = active_appdata {
+        let p = layout.known_servers_path();
+        guard_installer_mp_write_path(&p).ok().map(|()| p)
+    } else {
+        target_dir
+            .as_deref()
+            .and_then(|d| known_servers_path_for_target(d).ok())
+    };
     let all_entries = known_servers_path
         .as_deref()
         .and_then(|p| load_hub_servers(p).ok())
         .unwrap_or_default();
-    let series_s_mode = target_dir
-        .as_deref()
-        .and_then(|d| read_launcher_config(d).ok())
+    let series_s_mode = active_appdata
+        .as_ref()
+        .and_then(|layout| read_appdata_launcher_config(layout).ok())
         .map(|c| c.series_s_mode)
+        .or_else(|| {
+            target_dir
+                .as_deref()
+                .and_then(|d| read_launcher_config(d).ok())
+                .map(|c| c.series_s_mode)
+        })
         .unwrap_or(false);
 
     unsafe {

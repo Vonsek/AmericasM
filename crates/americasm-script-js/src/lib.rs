@@ -26,7 +26,9 @@ use americasm_scripting::{
     ScriptValue,
 };
 
-pub use eval::{ExportBridge, JsSandboxConfig, JsValue, js_to_script_value, script_to_js_value};
+pub use eval::{
+    ExportBridge, JsHostFunc, JsSandboxConfig, JsValue, js_to_script_value, script_to_js_value,
+};
 
 use eval::JsResourceVm;
 use parser::parse_program;
@@ -61,7 +63,7 @@ impl JsScriptRuntime {
         mut bridge: Option<&mut dyn ExportBridge>,
     ) -> Result<(), ScriptError> {
         let name = res.name().to_owned();
-        let mut vm = JsResourceVm::new(name.clone(), self.config.clone());
+        let mut vm = JsResourceVm::new_for_side(name.clone(), self.side, self.config.clone());
         let scripts: Vec<&str> = match self.side {
             ScriptSide::Server => res
                 .manifest
@@ -119,7 +121,23 @@ impl JsScriptRuntime {
         host: &dyn ScriptHostApi,
         mut bridge: Option<&mut dyn ExportBridge>,
     ) -> Result<(), ScriptError> {
-        let js_args: Vec<JsValue> = ev.args.iter().map(script_to_js_value).collect();
+        // Only local server-originated (`ev.source.is_none()`) `playerConnecting` events receive
+        // deferral callbacks so untrusted remote clients can NEVER spoof `playerConnecting` (`SEC-25`).
+        let js_args: Vec<JsValue> = if self.side == ScriptSide::Server
+            && ev.source.is_none()
+            && ev.name == "playerConnecting"
+            && ev.args.len() == 3
+            && let (
+                ScriptValue::Str(player_name),
+                ScriptValue::Str(cta_id),
+                ScriptValue::Int(token_i64),
+            ) = (&ev.args[0], &ev.args[1], &ev.args[2])
+            && let Ok(token) = u64::try_from(*token_i64)
+        {
+            build_connecting_deferral_js_args(player_name, cta_id, token)
+        } else {
+            ev.args.iter().map(script_to_js_value).collect()
+        };
         let res_names: Vec<String> = self.vms.keys().cloned().collect();
         // A failing VM must not stop delivery to the remaining VMs; report the first error.
         let mut first_err: Option<ScriptError> = None;
@@ -225,6 +243,23 @@ impl ScriptRuntime for JsScriptRuntime {
     fn metrics(&self, resource: &str) -> Option<ResourceMetrics> {
         self.metrics.get(resource).cloned()
     }
+}
+
+fn build_connecting_deferral_js_args(player_name: &str, cta_id: &str, token: u64) -> Vec<JsValue> {
+    let mut deferrals = BTreeMap::new();
+    deferrals.insert("defer".to_owned(), JsValue::HostFunc(JsHostFunc::DeferralDefer(token)));
+    deferrals.insert(
+        "update".to_owned(),
+        JsValue::HostFunc(JsHostFunc::DeferralUpdate(token)),
+    );
+    deferrals.insert("done".to_owned(), JsValue::HostFunc(JsHostFunc::DeferralDone(token)));
+
+    vec![
+        JsValue::Str(player_name.into()),
+        JsValue::HostFunc(JsHostFunc::DeferralKick(token)),
+        JsValue::Object(std::sync::Arc::new(deferrals)),
+        JsValue::Str(cta_id.into()),
+    ]
 }
 
 #[cfg(test)]
@@ -674,6 +709,304 @@ mod tests {
             .call_export("js_reclaim", "getCount", vec![], &host)
             .unwrap();
         assert_eq!(count, ScriptValue::Int(5_000));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn js_convars_and_kvp_parity_isolation_and_client_gating() {
+        let host = InMemoryHostApi::new();
+        host.set_convar_scoped_value(
+            "sv_seed",
+            "42",
+            americasm_scripting::ConVarScope::Replicated,
+        )
+        .unwrap();
+
+        let script_a = r#"
+            SetConvar("js_priv_secret", "hidden");
+            SetConvarReplicated("js_rep_mode", "strict");
+            SetConvarServerInfo("js_info_name", "AmericasM JS");
+
+            SetResourceKvp("p:name", "Alice");
+            SetResourceKvpInt("p:level", 77);
+            SetResourceKvpFloat("p:rate", 1.25);
+
+            exports.register("check", () => {
+                let h = StartFindKvp("p:");
+                let keys = [];
+                while (true) {
+                    let k = FindKvp(h);
+                    if (k == null) { break; }
+                    keys.push(k);
+                }
+                EndFindKvp(h);
+                return {
+                    seed: GetConvarInt("sv_seed", 0),
+                    mode: GetConvar("js_rep_mode", "none"),
+                    info: GetConvar("js_info_name", "none"),
+                    name: GetResourceKvpString("p:name"),
+                    level: GetResourceKvpInt("p:level"),
+                    rate: GetResourceKvpFloat("p:rate"),
+                    keys: keys.join(","),
+                    deleted: DeleteResourceKvp("p:rate"),
+                };
+            });
+        "#;
+        let script_b = r#"
+            exports.register("probe", () => {
+                return {
+                    seesA: GetResourceKvpString("p:name") != null,
+                    delA: DeleteResourceKvp("p:name"),
+                };
+            });
+        "#;
+
+        let (root_a, bundle_a) = make_temp_js_resource("js_kvp_a", script_a);
+        let (root_b, bundle_b) = make_temp_js_resource("js_kvp_b", script_b);
+        let mut rt = JsScriptRuntime::new(ScriptSide::Server, JsSandboxConfig::default());
+        rt.load_resource(&bundle_a, &host).unwrap();
+        rt.load_resource(&bundle_b, &host).unwrap();
+
+        let out_a = rt.call_export("js_kvp_a", "check", vec![], &host).unwrap();
+        let dbg_a = format!("{out_a:?}");
+        assert!(dbg_a.contains("Int(42)"), "expected seed 42: {dbg_a}");
+        assert!(dbg_a.contains("\"strict\""), "expected strict: {dbg_a}");
+        assert!(dbg_a.contains("\"AmericasM JS\""), "expected info: {dbg_a}");
+        assert!(dbg_a.contains("\"Alice\""), "expected Alice: {dbg_a}");
+        assert!(dbg_a.contains("Int(77)"), "expected 77: {dbg_a}");
+        assert!(
+            dbg_a.contains("\"p:level,p:name,p:rate\""),
+            "expected sorted prefix keys: {dbg_a}"
+        );
+
+        // Resource B cannot see or delete Resource A's KVP!
+        let out_b = rt.call_export("js_kvp_b", "probe", vec![], &host).unwrap();
+        let dbg_b = format!("{out_b:?}");
+        assert!(dbg_b.contains("\"seesA\": Bool(false)"), "{dbg_b}");
+        assert!(dbg_b.contains("\"delA\": Bool(false)"), "{dbg_b}");
+
+        // ServerOnly convar NEVER replicated
+        let rep = host.replicated_convars();
+        assert!(rep.contains(&("js_rep_mode".to_owned(), "strict".to_owned())));
+        assert!(!rep.iter().any(|(k, _)| k == "js_priv_secret"));
+
+        // Client JS runtime MUST reject SetConvar* with PermissionDenied
+        let root_c = std::env::temp_dir().join(format!(
+            "americasm_js_cli_cv_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let res_c_dir = root_c.join("js_cli_cv");
+        fs::create_dir_all(&res_c_dir).unwrap();
+        fs::write(
+            res_c_dir.join("resource.toml"),
+            "[resource]\nname = \"js_cli_cv\"\nversion = \"1.0.0\"\nruntime = \"js\"\n[scripts]\nclient = [\"client.js\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            res_c_dir.join("client.js"),
+            r#"SetConvarReplicated("evil", "1");"#,
+        )
+        .unwrap();
+        let bundle_c = ResourceBundle::load_from_dir(&res_c_dir).unwrap();
+        let mut cli_rt = JsScriptRuntime::new(ScriptSide::Client, JsSandboxConfig::default());
+        let err = cli_rt.load_resource(&bundle_c, &host).unwrap_err();
+        assert!(
+            matches!(err, ScriptError::PermissionDenied(_)),
+            "client JS SetConvar* must be PermissionDenied, got {err:?}"
+        );
+
+        let _ = fs::remove_dir_all(&root_a);
+        let _ = fs::remove_dir_all(&root_b);
+        let _ = fs::remove_dir_all(&root_c);
+    }
+
+    #[test]
+    fn js_player_connecting_deferrals_and_orphan_mode_and_server_info_aliases() {
+        use americasm_proto::NetEntityId;
+        use americasm_scripting::{
+            CONVAR_GAMETYPE, CONVAR_MAPNAME, ConVarScope, DeferralAction, DeferralKind,
+            EntityOrphanMode, ServerWorldOp,
+        };
+
+        let host = InMemoryHostApi::new();
+        let script = r#"
+            let savedDeferral = null;
+            let netHadDeferrals = false;
+
+            SetGameType("Roleplay");
+            SetMapName("Vice City");
+            SetEntityOrphanMode(42, 2);
+            SetEntityOrphanMode(43, 1);
+            SetEntityOrphanMode(0, 2);
+
+            RegisterNetEvent("playerConnecting", (name, setKick, deferrals, ctaId) => {
+                if (typeof deferrals == "object" && deferrals != null && typeof deferrals.defer == "function") {
+                    if (name == "Queued") {
+                        deferrals.defer();
+                        deferrals.update("Checking allowlist...");
+                        savedDeferral = deferrals;
+                    } else if (name == "Denied") {
+                        deferrals.defer();
+                        deferrals.done("banned");
+                    } else if (name == "Kicked") {
+                        setKick("maintenance");
+                    }
+                } else {
+                    netHadDeferrals = false;
+                }
+            });
+
+            exports.register("release", () => {
+                if (savedDeferral != null) {
+                    savedDeferral.done();
+                    savedDeferral = null;
+                    return true;
+                }
+                return false;
+            });
+        "#;
+        let (root, bundle) = make_temp_js_resource("js_compat_parity", script);
+        let mut rt = JsScriptRuntime::new(ScriptSide::Server, JsSandboxConfig::default());
+        rt.load_resource(&bundle, &host).unwrap();
+
+        // 1. Verify SetGameType / SetMapName wrote ServerInfo ConVars.
+        assert_eq!(host.get_convar(CONVAR_GAMETYPE).as_deref(), Some("Roleplay"));
+        assert_eq!(host.get_convar(CONVAR_MAPNAME).as_deref(), Some("Vice City"));
+        let scoped = host.convars_scoped_snapshot();
+        assert!(scoped.contains(&(
+            CONVAR_GAMETYPE.to_owned(),
+            "Roleplay".to_owned(),
+            ConVarScope::ServerInfo
+        )));
+        assert!(scoped.contains(&(
+            CONVAR_MAPNAME.to_owned(),
+            "Vice City".to_owned(),
+            ConVarScope::ServerInfo
+        )));
+
+        // 2. Verify SetEntityOrphanMode emitted ServerWorldOps (ignoring invalid netId 0).
+        let ops = host.drain_world_ops();
+        assert_eq!(
+            ops,
+            vec![
+                ServerWorldOp::SetEntityOrphanMode {
+                    net_id: NetEntityId(42),
+                    mode: EntityOrphanMode::KeepEntity,
+                },
+                ServerWorldOp::SetEntityOrphanMode {
+                    net_id: NetEntityId(43),
+                    mode: EntityOrphanMode::DeleteOnOwnerDisconnect,
+                },
+            ]
+        );
+
+        // 3. Deferred allow flow: defer -> update -> async done()
+        rt.dispatch_event(
+            &ScriptEvent {
+                name: "playerConnecting".to_owned(),
+                source: None,
+                args: vec![
+                    ScriptValue::Str("Queued".to_owned()),
+                    ScriptValue::Str("cta:aaaa".to_owned()),
+                    ScriptValue::Int(101),
+                ],
+            },
+            &host,
+        )
+        .unwrap();
+        assert_eq!(
+            host.drain_deferral_actions(),
+            vec![
+                DeferralAction {
+                    token: 101,
+                    kind: DeferralKind::Defer,
+                },
+                DeferralAction {
+                    token: 101,
+                    kind: DeferralKind::Update("Checking allowlist...".to_owned()),
+                },
+            ]
+        );
+        let released = rt.call_export("js_compat_parity", "release", vec![], &host).unwrap();
+        assert_eq!(released, ScriptValue::Bool(true));
+        assert_eq!(
+            host.drain_deferral_actions(),
+            vec![DeferralAction {
+                token: 101,
+                kind: DeferralKind::Done(None),
+            }]
+        );
+
+        // 4. Deferred reject flow: defer -> done("banned")
+        rt.dispatch_event(
+            &ScriptEvent {
+                name: "playerConnecting".to_owned(),
+                source: None,
+                args: vec![
+                    ScriptValue::Str("Denied".to_owned()),
+                    ScriptValue::Str("cta:bbbb".to_owned()),
+                    ScriptValue::Int(102),
+                ],
+            },
+            &host,
+        )
+        .unwrap();
+        assert_eq!(
+            host.drain_deferral_actions(),
+            vec![
+                DeferralAction {
+                    token: 102,
+                    kind: DeferralKind::Defer,
+                },
+                DeferralAction {
+                    token: 102,
+                    kind: DeferralKind::Done(Some("banned".to_owned())),
+                },
+            ]
+        );
+
+        // 5. setKickReason flow
+        rt.dispatch_event(
+            &ScriptEvent {
+                name: "playerConnecting".to_owned(),
+                source: None,
+                args: vec![
+                    ScriptValue::Str("Kicked".to_owned()),
+                    ScriptValue::Str("cta:cccc".to_owned()),
+                    ScriptValue::Int(103),
+                ],
+            },
+            &host,
+        )
+        .unwrap();
+        assert_eq!(
+            host.drain_deferral_actions(),
+            vec![DeferralAction {
+                token: 103,
+                kind: DeferralKind::Done(Some("maintenance".to_owned())),
+            }]
+        );
+
+        // 6. SEC-25: Network-originated `playerConnecting` MUST NOT receive deferral callbacks!
+        rt.dispatch_event(
+            &ScriptEvent {
+                name: "playerConnecting".to_owned(),
+                source: Some(PlayerId(7)),
+                args: vec![
+                    ScriptValue::Str("Queued".to_owned()),
+                    ScriptValue::Str("cta:spoof".to_owned()),
+                    ScriptValue::Int(104),
+                ],
+            },
+            &host,
+        )
+        .unwrap();
+        assert!(host.drain_deferral_actions().is_empty());
+
         let _ = fs::remove_dir_all(&root);
     }
 }

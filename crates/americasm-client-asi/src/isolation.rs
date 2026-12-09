@@ -54,23 +54,61 @@ pub fn is_mp_enabled_with_env(
     })
 }
 
-/// Resolves an isolated MP data directory (`identity.key`, `multiplayer.ini`),
+/// Resolves an isolated MP data directory (`identity.key`, `multiplayer.ini`, `kvp\`, caches),
 /// strictly separated from singleplayer `data\`.
 ///
-/// Honors `AMERICASM_DATA_DIR`, `CTA_MP_DATA_DIR`, then `LARP_DATA_DIR`,
-/// then `<dll_dir>/data-mp` if present, else `<dll_dir>/americasm-data`.
+/// Precedence:
+/// 1. `AMERICASM_DATA_DIR` / `CTA_MP_DATA_DIR`
+/// 2. `LARP_DATA_DIR`
+/// 3. `%AMERICASM_APPDATA_DIR%\data-mp` or `%LOCALAPPDATA%\AmericasM\data-mp` (unless `AMERICASM_PORTABLE=1`)
+/// 4. `<dll_parent>\data-mp` (or `<dll_dir>\data-mp`), else `<dll_dir>\americasm-data`.
 pub fn resolve_data_dir(dll_dir: Option<&Path>) -> PathBuf {
     let primary = env::var("AMERICASM_DATA_DIR")
         .ok()
         .or_else(|| env::var("CTA_MP_DATA_DIR").ok());
-    resolve_data_dir_with_env(
+    resolve_data_dir_with_appdata_env(
         primary.as_deref(),
         env::var("LARP_DATA_DIR").ok().as_deref(),
+        env::var("AMERICASM_APPDATA_DIR").ok().as_deref(),
+        env::var("LOCALAPPDATA").ok().as_deref(),
+        env::var("AMERICASM_PORTABLE").ok().as_deref(),
         dll_dir,
     )
 }
 
-/// Deterministic testable core of [`resolve_data_dir`].
+/// Deterministic testable core of [`resolve_data_dir`] supporting `%LOCALAPPDATA%\AmericasM\data-mp`
+/// and `AMERICASM_APPDATA_DIR` / `AMERICASM_PORTABLE`.
+pub fn resolve_data_dir_with_appdata_env(
+    cta_mp_data_dir: Option<&str>,
+    larp_data_dir: Option<&str>,
+    appdata_dir_override: Option<&str>,
+    local_appdata: Option<&str>,
+    portable_env: Option<&str>,
+    dll_dir: Option<&Path>,
+) -> PathBuf {
+    if let Some(p) = cta_mp_data_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(p);
+    }
+    if let Some(p) = larp_data_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        let base = PathBuf::from(p);
+        let title_dir = base.join(DEFAULT_TITLE_ID_DIR);
+        if title_dir.is_dir() {
+            return title_dir;
+        }
+        return base;
+    }
+    if !portable_env.is_some_and(is_truthy) {
+        if let Some(root) = appdata_dir_override.map(str::trim).filter(|s| !s.is_empty()) {
+            return PathBuf::from(root).join("data-mp");
+        }
+        if let Some(lad) = local_appdata.map(str::trim).filter(|s| !s.is_empty()) {
+            return PathBuf::from(lad).join("AmericasM").join("data-mp");
+        }
+    }
+    resolve_data_dir_from_dll_dir(dll_dir)
+}
+
+/// Deterministic testable core of [`resolve_data_dir`] (legacy 3-argument signature, portable fallback).
 pub fn resolve_data_dir_with_env(
     cta_mp_data_dir: Option<&str>,
     larp_data_dir: Option<&str>,
@@ -87,14 +125,33 @@ pub fn resolve_data_dir_with_env(
         }
         return base;
     }
+    resolve_data_dir_from_dll_dir(dll_dir)
+}
+
+fn resolve_data_dir_from_dll_dir(dll_dir: Option<&Path>) -> PathBuf {
     if let Some(dir) = dll_dir {
-        let data_mp = dir.join("data-mp");
-        if data_mp.is_dir() {
-            let title_dir = data_mp.join(DEFAULT_TITLE_ID_DIR);
+        let direct_data_mp = dir.join("data-mp");
+        if direct_data_mp.is_dir() {
+            let title_dir = direct_data_mp.join(DEFAULT_TITLE_ID_DIR);
             if title_dir.is_dir() {
                 return title_dir;
             }
-            return data_mp;
+            return direct_data_mp;
+        }
+        let is_mods_subdir = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("mods") || n.eq_ignore_ascii_case("plugins"));
+        if is_mods_subdir
+            && let Some(parent) = dir.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let parent_data_mp = parent.join("data-mp");
+            let title_dir = parent_data_mp.join(DEFAULT_TITLE_ID_DIR);
+            if title_dir.is_dir() {
+                return title_dir;
+            }
+            return parent_data_mp;
         }
         return dir.join("americasm-data");
     }
@@ -106,16 +163,18 @@ pub fn resolve_config_path(dll_dir: Option<&Path>) -> PathBuf {
     let ini = env::var("AMERICASM_MP_INI")
         .ok()
         .or_else(|| env::var("CTA_MP_INI").ok());
-    let data = env::var("AMERICASM_DATA_DIR")
+    if let Some(p) = ini.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(p);
+    }
+    if let Some(p) = env::var("LARP_MP_INI")
         .ok()
-        .or_else(|| env::var("CTA_MP_DATA_DIR").ok());
-    resolve_config_path_with_env(
-        ini.as_deref(),
-        env::var("LARP_MP_INI").ok().as_deref(),
-        data.as_deref(),
-        env::var("LARP_DATA_DIR").ok().as_deref(),
-        dll_dir,
-    )
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return PathBuf::from(p);
+    }
+    resolve_data_dir(dll_dir).join(CONFIG_FILENAME)
 }
 
 /// Deterministic testable core of [`resolve_config_path`].

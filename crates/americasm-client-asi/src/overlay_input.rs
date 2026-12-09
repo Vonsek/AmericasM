@@ -20,7 +20,9 @@ pub const MAX_CLIPBOARD_PASTE_LEN: usize = 256;
 pub const WM_MOVE: u32 = 0x0003;
 pub const WM_SIZE: u32 = 0x0005;
 pub const WM_KILLFOCUS: u32 = 0x0008;
+pub const WM_SETTEXT: u32 = 0x000C;
 pub const WM_SETCURSOR: u32 = 0x0020;
+pub const WM_INPUT: u32 = 0x00FF;
 pub const WM_KEYDOWN: u32 = 0x0100;
 pub const WM_KEYUP: u32 = 0x0101;
 pub const WM_CHAR: u32 = 0x0102;
@@ -37,6 +39,7 @@ pub const WM_MOUSEWHEEL: u32 = 0x020A;
 pub const WM_APP_NUI_F8_TOGGLE: u32 = 0x8041;
 pub const WM_APP_NUI_SHIFT_ESC: u32 = 0x8042;
 pub const WM_APP_SYNC_CURSOR: u32 = 0x8043;
+pub const WM_APP_SYNC_TITLE: u32 = 0x8044;
 
 pub const VK_BACK: u32 = 0x08;
 pub const VK_RETURN: u32 = 0x0D;
@@ -363,7 +366,12 @@ where
                 command: None,
             }
         }
+        WM_INPUT => InputDispatchResult {
+            consumed: capturing || nui_key_blocks_game || nui_mouse_blocks_game,
+            command: None,
+        },
         WM_KEYDOWN => {
+            tracker.skip_next_char = false;
             let vk = (wparam & 0xFFFF) as u32;
             if matches!(vk, VK_SHIFT | VK_LSHIFT | VK_RSHIFT) {
                 tracker.shift_held = true;
@@ -666,33 +674,109 @@ pub fn write_clipboard_text(_text: &str) -> bool {
 }
 
 static DESIRED_CURSOR_VISIBLE: AtomicBool = AtomicBool::new(false);
+static DESIRED_WINDOW_TITLE: std::sync::OnceLock<std::sync::Mutex<String>> =
+    std::sync::OnceLock::new();
 
-/// Applies `ShowCursor` strictly on the subclassed HWND's UI thread so Win32 per-thread
-/// cursor display counters never desync with the D3D12 `Present()` render thread.
+/// Formats the branded MP window title (`"AmericasM"` or `"AmericasM - <server>"`),
+/// replacing `larp.exe`'s `"Americas | LarpCity..."` titlebar in MP mode.
+pub fn format_americasm_window_title(server_name: Option<&str>) -> String {
+    let clean = server_name
+        .map(|s| {
+            s.chars()
+                .filter(|c| !c.is_control())
+                .take(80)
+                .collect::<String>()
+        })
+        .unwrap_or_default();
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        "AmericasM".to_owned()
+    } else {
+        format!("AmericasM - {trimmed}")
+    }
+}
+
+/// Updates the hooked game window titlebar and taskbar caption to `"AmericasM"` or
+/// `"AmericasM - <server_name>"` asynchronously on the HWND UI thread (100% SP-dormant).
+pub fn set_window_title_brand(server_name: Option<&str>) {
+    let title = format_americasm_window_title(server_name);
+    let cell = DESIRED_WINDOW_TITLE.get_or_init(|| std::sync::Mutex::new("AmericasM".to_owned()));
+    if let Ok(mut guard) = cell.lock() {
+        if *guard == title {
+            return;
+        }
+        *guard = title.clone();
+    }
+    crate::diag_log::log("window_title", &format!("title='{title}'"));
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
+        let hwnd = SUBCLASSED_HWND.load(Ordering::Acquire);
+        if hwnd != 0 {
+            // SAFETY: posting custom `WM_APP_SYNC_TITLE` asynchronously to subclassed HWND.
+            unsafe {
+                let _ = PostMessageW(hwnd as *mut core::ffi::c_void, WM_APP_SYNC_TITLE, 0, 0);
+            }
+        }
+    }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn current_branded_title_utf16() -> Vec<u16> {
+    let title = DESIRED_WINDOW_TITLE
+        .get()
+        .and_then(|m| m.try_lock().ok().map(|g| g.clone()))
+        .unwrap_or_else(|| "AmericasM".to_owned());
+    title.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn force_unclip_and_show_arrow_cursor() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CURSORINFO, GetCursorInfo, IDC_ARROW, LoadCursorW, SetCursor, ShowCursor,
+    };
+    // SAFETY: standard Win32 cursor visibility + unclip calls on the HWND UI thread.
+    unsafe {
+        let _ = ClipCursor(core::ptr::null());
+        let mut ci: CURSORINFO = core::mem::zeroed();
+        ci.cbSize = core::mem::size_of::<CURSORINFO>() as u32;
+        if GetCursorInfo(&mut ci) != 0 && (ci.flags & 1) == 0 {
+            let mut added = 0i32;
+            let mut count = ShowCursor(1);
+            added += 1;
+            while count < 0 && added < 16 {
+                count = ShowCursor(1);
+                added += 1;
+            }
+            CURSOR_SHOW_BALANCE.fetch_add(added, Ordering::AcqRel);
+        }
+        let arrow = LoadCursorW(core::ptr::null_mut(), IDC_ARROW);
+        if !arrow.is_null() {
+            let _ = SetCursor(arrow);
+        }
+    }
+}
+
+/// Applies `ShowCursor` + `ClipCursor(NULL)` strictly on the subclassed HWND's UI thread so
+/// Win32 per-thread cursor display counters never desync with the D3D12 `Present()` render thread.
 #[cfg(all(windows, target_arch = "x86_64"))]
 fn apply_cursor_visibility_on_ui_thread(want_visible: bool) {
     use windows_sys::Win32::UI::WindowsAndMessaging::ShowCursor;
     let prev = CURSOR_FORCED_VISIBLE.swap(want_visible, Ordering::AcqRel);
+    if want_visible {
+        // Always unclip and ensure visible even if `prev == true` (host game may have re-hidden/clipped).
+        force_unclip_and_show_arrow_cursor();
+        return;
+    }
     if prev == want_visible {
         return;
     }
     // SAFETY: balanced Win32 ShowCursor call on the HWND UI thread.
     unsafe {
-        if want_visible {
-            let mut added = 0i32;
-            let mut count = ShowCursor(1);
-            added += 1;
-            while count < 0 && added < 8 {
-                count = ShowCursor(1);
-                added += 1;
-            }
-            CURSOR_SHOW_BALANCE.fetch_add(added, Ordering::AcqRel);
-        } else {
-            let balance = CURSOR_SHOW_BALANCE.swap(0, Ordering::AcqRel);
-            let to_hide = balance.max(1);
-            for _ in 0..to_hide {
-                let _ = ShowCursor(0);
-            }
+        let balance = CURSOR_SHOW_BALANCE.swap(0, Ordering::AcqRel);
+        let to_hide = balance.max(1);
+        for _ in 0..to_hide {
+            let _ = ShowCursor(0);
         }
     }
 }
@@ -707,6 +791,7 @@ pub fn sync_cursor_visibility(want_visible: bool) {
     if prev == want_visible {
         return;
     }
+    crate::diag_log::log("cursor_sync", &format!("want_visible={want_visible}"));
     let hwnd = SUBCLASSED_HWND.load(Ordering::Acquire);
     if hwnd != 0 {
         // SAFETY: posting a custom `WM_APP` message to the live subclassed window handle.
@@ -757,6 +842,13 @@ pub unsafe fn ensure_wndproc_hooked(hwnd: isize) -> bool {
     ORIGINAL_WNDPROC.store(prev, Ordering::Release);
     SUBCLASSED_HWND.store(hwnd, Ordering::Release);
     apply_americasm_window_icon(hwnd as *mut core::ffi::c_void);
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
+        // SAFETY: asynchronously apply initial `"AmericasM"` branded title on HWND UI thread.
+        unsafe {
+            let _ = PostMessageW(hwnd as *mut core::ffi::c_void, WM_APP_SYNC_TITLE, 0, 0);
+        }
+    }
     crate::diag_log::log("wndproc", &format!("hooked=true hwnd=0x{hwnd:x}"));
     true
 }
@@ -861,6 +953,103 @@ pub fn uninstall_wndproc_hook() {
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn ClipCursor(lp_rect: *const core::ffi::c_void) -> i32;
+    fn GetFocus() -> *mut core::ffi::c_void;
+    fn SetFocus(hwnd: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+    fn GetKeyboardState(lp_key_state: *mut u8) -> i32;
+    fn ToUnicode(
+        w_virt_key: u32,
+        w_scan_code: u32,
+        lp_key_state: *const u8,
+        pwsz_buff: *mut u16,
+        cch_buff: i32,
+        w_flags: u32,
+    ) -> i32;
+}
+
+/// Translates a `WM_KEYDOWN` directly to Unicode characters when the host game's Win32 message
+/// loop does not call `TranslateMessage` (so no `WM_CHAR` is queued after `WM_KEYDOWN`).
+#[cfg(all(windows, target_arch = "x86_64"))]
+unsafe fn synthesize_wm_char_if_untranslated(
+    hwnd: *mut core::ffi::c_void,
+    wparam: usize,
+    lparam: isize,
+    client_size: Option<(i32, i32)>,
+) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MSG, PM_NOREMOVE, PeekMessageW};
+
+    let vk = (wparam & 0xFFFF) as u32;
+    if matches!(
+        vk,
+        VK_BACK
+            | VK_RETURN
+            | VK_ESCAPE
+            | VK_SHIFT
+            | VK_LSHIFT
+            | VK_RSHIFT
+            | VK_CONTROL
+            | VK_UP
+            | VK_DOWN
+            | VK_F4
+            | VK_F8
+    ) {
+        return;
+    }
+
+    // If `TranslateMessage` already ran in the host pump, `WM_CHAR` is already queued right now;
+    // do not synthesize a duplicate character.
+    let mut queued = MSG {
+        hwnd: core::ptr::null_mut(),
+        message: 0,
+        wParam: 0,
+        lParam: 0,
+        time: 0,
+        pt: windows_sys::Win32::Foundation::POINT { x: 0, y: 0 },
+    };
+    // SAFETY: valid stack `MSG` struct and live `hwnd`.
+    if unsafe { PeekMessageW(&mut queued, hwnd, WM_CHAR, WM_CHAR, PM_NOREMOVE) } != 0 {
+        return;
+    }
+
+    let mut kb = [0u8; 256];
+    // SAFETY: 256-byte Win32 keyboard state buffer.
+    if unsafe { GetKeyboardState(kb.as_mut_ptr()) } == 0 {
+        return;
+    }
+    if (kb[VK_CONTROL as usize] & 0x80) != 0 {
+        return;
+    }
+    let scan_code = ((lparam >> 16) & 0xFF) as u32;
+    let mut buf = [0u16; 8];
+    // SAFETY: valid keyboard state + output buffer (`w_flags = 4` preserves dead-key state on Win10+).
+    let count = unsafe {
+        ToUnicode(
+            vk,
+            scan_code,
+            kb.as_ptr(),
+            buf.as_mut_ptr(),
+            buf.len() as i32,
+            4,
+        )
+    };
+    if count > 0 {
+        let len = (count as usize).min(buf.len());
+        for ch in char::decode_utf16(buf[..len].iter().copied()).flatten() {
+            if !ch.is_control() {
+                let _ = crate::overlay_d3d12::handle_live_wndproc_message(
+                    WM_CHAR,
+                    ch as usize,
+                    lparam,
+                    client_size,
+                );
+            }
+        }
+    }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
 unsafe extern "system" fn overlay_wndproc(
     hwnd: *mut core::ffi::c_void,
     msg: u32,
@@ -868,26 +1057,56 @@ unsafe extern "system" fn overlay_wndproc(
     lparam: isize,
 ) -> isize {
     use windows_sys::Win32::Foundation::RECT;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallWindowProcW, GetClientRect, IDC_ARROW, LoadCursorW, SetCursor,
-    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{CallWindowProcW, GetClientRect};
 
     if msg == WM_APP_SYNC_CURSOR {
         apply_cursor_visibility_on_ui_thread(DESIRED_CURSOR_VISIBLE.load(Ordering::Acquire));
         return 0;
     }
+    if msg == WM_APP_SYNC_TITLE {
+        let orig = ORIGINAL_WNDPROC.load(Ordering::Acquire);
+        if orig != 0 {
+            let wide = current_branded_title_utf16();
+            // SAFETY: forwarding `WM_SETTEXT` with null-terminated UTF-16 branded title to original WndProc.
+            let proc_fn: unsafe extern "system" fn(
+                *mut core::ffi::c_void,
+                u32,
+                usize,
+                isize,
+            ) -> isize = unsafe { std::mem::transmute(orig as usize) };
+            return unsafe {
+                CallWindowProcW(Some(proc_fn), hwnd, WM_SETTEXT, 0, wide.as_ptr() as isize)
+            };
+        }
+        return 0;
+    }
+    if msg == WM_SETTEXT && crate::overlay_d3d12::is_overlay_active() {
+        let orig = ORIGINAL_WNDPROC.load(Ordering::Acquire);
+        if orig != 0 {
+            let wide = current_branded_title_utf16();
+            // SAFETY: intercept host emulator's `"Americas | LarpCity..."` title updates and
+            // substitute `"AmericasM"` / `"AmericasM - <server>"` in MP mode.
+            let proc_fn: unsafe extern "system" fn(
+                *mut core::ffi::c_void,
+                u32,
+                usize,
+                isize,
+            ) -> isize = unsafe { std::mem::transmute(orig as usize) };
+            return unsafe {
+                CallWindowProcW(Some(proc_fn), hwnd, WM_SETTEXT, 0, wide.as_ptr() as isize)
+            };
+        }
+    }
     if msg == WM_SETCURSOR && DESIRED_CURSOR_VISIBLE.load(Ordering::Acquire) {
         let hit_test = (lparam & 0xFFFF) as u16;
         if hit_test == 1 {
-            // HTCLIENT: ensure the standard arrow cursor stays visible while overlay/NUI wants it.
-            unsafe {
-                let arrow = LoadCursorW(core::ptr::null_mut(), IDC_ARROW);
-                if !arrow.is_null() {
-                    let _ = SetCursor(arrow);
-                }
-            }
+            // HTCLIENT: ensure the standard arrow cursor stays visible and unclipped while overlay/NUI wants it.
+            force_unclip_and_show_arrow_cursor();
             return 1;
         }
+    }
+    if msg == WM_MOUSEMOVE && DESIRED_CURSOR_VISIBLE.load(Ordering::Acquire) {
+        force_unclip_and_show_arrow_cursor();
     }
 
     let orig = ORIGINAL_WNDPROC.load(Ordering::Acquire);
@@ -906,7 +1125,23 @@ unsafe extern "system" fn overlay_wndproc(
         } else {
             None
         };
-        crate::overlay_d3d12::handle_live_wndproc_message(msg, wparam, lparam, client_size)
+        let was_capturing = crate::overlay_d3d12::is_overlay_capturing_input();
+        let handled =
+            crate::overlay_d3d12::handle_live_wndproc_message(msg, wparam, lparam, client_size);
+        if handled && !hwnd.is_null() {
+            if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK)
+                && unsafe { GetFocus() } != hwnd
+            {
+                unsafe {
+                    let _ = SetFocus(hwnd);
+                }
+            } else if msg == WM_KEYDOWN && was_capturing {
+                unsafe {
+                    synthesize_wm_char_if_untranslated(hwnd, wparam, lparam, client_size);
+                }
+            }
+        }
+        handled
     });
     if consumed {
         return 0;

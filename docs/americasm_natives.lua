@@ -100,7 +100,14 @@ lib = {}
 ---@field GetPlayerPed fun(playerId?: integer): integer Returns a clean-room ped handle for the local player (-1 or omitted) or specified player ID.
 ---@field GetPlayers fun(): integer[] Returns an ordered list of currently connected player IDs tracked by the compat adapter.
 ---@field IsAceAllowed fun(src: integer, object: string): boolean Evaluates native AmericasM ACE permission for a player ID and permission object.
+---@field IsEntityDead fun(entity: integer): boolean Returns true if the specified entity handle is dead.
+---@field IsPedDeadOrDying fun(ped: integer, checkMelee?: boolean): boolean Returns true if the specified ped handle is dead or dying.
+---@field IsPlayerDead fun(playerId?: integer): boolean Returns true if the specified player (-1 or omitted for local player) is dead.
+---@field OnPlayerConnecting fun(handler: function): boolean Registers a playerConnecting handler with normalized deferrals (defer/update/done).
 ---@field SafeExport fun(resourceName: string, exportName: string, ...: any): boolean, any Invokes another resource's export inside pcall and returns (ok, resultOrError).
+---@field SetEntityOrphanMode fun(netId: integer, mode: integer): boolean Sets the server-authoritative orphan mode (0/1/2) for a replicated entity.
+---@field SetGameType fun(name: string): boolean Sets the server gametype ServerInfo ConVar.
+---@field SetMapName fun(name: string): boolean Sets the server mapname ServerInfo ConVar.
 
 ---@class AmericasmExports_americasm_death_respawn
 ---@field GetLastHospital fun(): table? Returns the most recent hospital respawn location.
@@ -378,28 +385,89 @@ function Wait(ms) end
 function SetTimeout(delayMs, fn) end
 
 --- [shared] Reads a string ConVar value by name, returning defaultValue if unset.
----@param name string ConVar key (1..=64 ASCII [A-Za-z0-9_.:-]).
+---@param name string ConVar key (1..=128 ASCII [A-Za-z0-9_.:-]).
 ---@param defaultValue string Fallback string returned when the ConVar is not set.
 ---@return string
 function GetConvar(name, defaultValue) end
 
 --- [shared] Reads an integer ConVar value by name, returning defaultValue if unset or non-numeric.
----@param name string ConVar key (1..=64 ASCII [A-Za-z0-9_.:-]).
+---@param name string ConVar key (1..=128 ASCII [A-Za-z0-9_.:-]).
 ---@param defaultValue integer Fallback integer returned when the ConVar is unset or unparseable.
 ---@return integer
 function GetConvarInt(name, defaultValue) end
 
---- [server] Sets a server-only ConVar (max 64 B key, 512 B value, 256 ConVars total). Returns nil on client VMs.
----@param name string ConVar key (1..=64 ASCII [A-Za-z0-9_.:-]).
----@param value string ConVar string value (<= 512 bytes).
----@return boolean
+--- [server] Sets a server-only ConVar (max 128 B key, 4096 B value, no NUL/CRLF, 512 ConVars total). Never replicated to clients; nil on client VMs.
+---@param name string ConVar key (1..=128 ASCII [A-Za-z0-9_.:-]).
+---@param value string ConVar string value (<= 4096 bytes, no NUL/CRLF).
 function SetConvar(name, value) end
 
---- [server] Sets a server-authoritative ConVar marked for replication to clients (max 64 B key, 512 B value). Returns nil on client VMs.
----@param name string ConVar key (1..=64 ASCII [A-Za-z0-9_.:-]).
----@param value string Replicated string value (<= 512 bytes).
----@return boolean
+--- [server] Sets a server-authoritative ConVar replicated to clients via GlobalState['__convar:<key>'] (max 128 B key, 4096 B value). Nil on client VMs.
+---@param name string ConVar key (1..=128 ASCII [A-Za-z0-9_.:-]).
+---@param value string Replicated string value (<= 4096 bytes, no NUL/CRLF).
 function SetConvarReplicated(name, value) end
+
+--- [server] Sets a server-info metadata ConVar (`sets`, max 128 B key, 4096 B value). Nil on client VMs.
+---@param name string ConVar key (1..=128 ASCII [A-Za-z0-9_.:-]).
+---@param value string Server info string value (<= 4096 bytes, no NUL/CRLF).
+function SetConvarServerInfo(name, value) end
+
+--- [server] Sets the server `gametype` ServerInfo ConVar reflected in server info and masterlist heartbeats. Nil on client VMs.
+---@param name string Game mode / gametype label (<= 4096 bytes, no NUL/CRLF).
+function SetGameType(name) end
+
+--- [server] Sets the server `mapname` ServerInfo ConVar reflected in server info and masterlist heartbeats. Nil on client VMs.
+---@param name string Map name label (<= 4096 bytes, no NUL/CRLF).
+function SetMapName(name) end
+
+--- [shared] Reads a persistent string KVP value owned strictly by the calling resource, or nil if unset.
+---@param key string KVP key (1..=128 bytes, no NUL).
+---@return string|nil
+function GetResourceKvpString(key) end
+
+--- [shared] Reads a persistent integer KVP value owned strictly by the calling resource (returns 0 if unset).
+---@param key string KVP key (1..=128 bytes, no NUL).
+---@return integer
+function GetResourceKvpInt(key) end
+
+--- [shared] Reads a persistent floating-point KVP value owned strictly by the calling resource (returns 0.0 if unset).
+---@param key string KVP key (1..=128 bytes, no NUL).
+---@return number
+function GetResourceKvpFloat(key) end
+
+--- [shared] Stores a persistent string KVP entry strictly namespaced to the calling resource (max 128 B key, 64 KiB value; server SQLite WAL / client isolated <data-mp>\kvp\).
+---@param key string KVP key (1..=128 bytes, no NUL).
+---@param value string String value (<= 64 KiB, no NUL).
+function SetResourceKvp(key, value) end
+
+--- [shared] Stores a persistent 64-bit integer KVP entry strictly namespaced to the calling resource.
+---@param key string KVP key (1..=128 bytes, no NUL).
+---@param value integer Signed 64-bit integer value.
+function SetResourceKvpInt(key, value) end
+
+--- [shared] Stores a persistent finite floating-point KVP entry strictly namespaced to the calling resource.
+---@param key string KVP key (1..=128 bytes, no NUL).
+---@param value number Finite floating-point number.
+function SetResourceKvpFloat(key, value) end
+
+--- [shared] Deletes a persistent KVP entry owned by the calling resource. Returns true if the key existed.
+---@param key string KVP key (1..=128 bytes, no NUL).
+---@return boolean
+function DeleteResourceKvp(key) end
+
+--- [shared] Starts a per-resource KVP prefix scan and returns a handle (>= 1). Capped at 32 active handles per resource.
+---@param prefix string Key prefix filter (empty string matches all keys in the calling resource).
+---@return integer
+function StartFindKvp(prefix) end
+
+--- [shared] Advances a per-resource KVP find handle and returns the next matching key, or nil when exhausted.
+---@param handle integer Iterator handle returned by StartFindKvp.
+---@return string|nil
+function FindKvp(handle) end
+
+--- [shared] Closes a per-resource KVP find handle and releases its slot.
+---@param handle integer Iterator handle returned by StartFindKvp.
+---@return boolean
+function EndFindKvp(handle) end
 
 --- [server] Assigns a player to an instanced routing bucket (dimension ID; default 0). Players only sync snapshots, vehicles, proximity voice, and entity ownership with peers in the same bucket.
 ---@param playerId integer Target PlayerId.
@@ -415,6 +483,11 @@ function GetPlayerRoutingBucket(playerId) end
 ---@param netId integer Network entity ID (`NetEntityId`).
 ---@param bucket integer Routing bucket / dimension ID (0 = default shared world).
 function SetEntityRoutingBucket(netId, bucket) end
+
+--- [server] Configures the server-authoritative orphan retention policy for a replicated entity (`0` = DeleteWhenNotRelevant, `1` = DeleteOnOwnerDisconnect, `2` = KeepEntity). Nil on client VMs.
+---@param netId integer Network entity ID (`NetEntityId`).
+---@param mode integer Orphan mode (`0` = DeleteWhenNotRelevant, `1` = DeleteOnOwnerDisconnect, `2` = KeepEntity).
+function SetEntityOrphanMode(netId, mode) end
 
 --- [server] Executes a read-only parameterized SQL SELECT confined to this resource's `res_<name>__*` table namespace (positional `?` params, max 256 rows).
 ---@param sql string Parameterized SELECT statement targeting `res_<resource>__*` tables.

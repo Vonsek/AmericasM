@@ -139,7 +139,7 @@ fn check_sp_isolation_segments(path: &Path) -> Result<Vec<String>, InstallerErro
     // is not a LARP runtime root on disk.
     let isolated_pos = segments
         .iter()
-        .rposition(|s| s == DATA_MP_SUBDIR || s == "americasm-data");
+        .rposition(|s| s == DATA_MP_SUBDIR || s == "americasm-data" || s == "americasm.app");
     for (idx, seg) in segments.iter().enumerate() {
         if seg == "data" {
             let isolated_after = isolated_pos.is_some_and(|iso| iso > idx + 1);
@@ -273,12 +273,15 @@ pub fn guard_installer_mp_write_path(path: &Path) -> Result<(), InstallerError> 
         let _ = check_sp_isolation_segments(&resolved)?;
     }
 
-    // Require every guarded MP write to live strictly inside `data-mp`.
-    let data_mp_pos = segments.iter().position(|seg| seg == DATA_MP_SUBDIR);
-    match data_mp_pos {
+    // Require every guarded MP write to live strictly inside an isolated MP root:
+    // `data-mp\**` (including `kvp\*.json`), `AmericasM.app\**`, or `logs\**`.
+    let allowed_root_pos = segments
+        .iter()
+        .position(|seg| seg == DATA_MP_SUBDIR || seg == "americasm.app" || seg == "logs");
+    match allowed_root_pos {
         Some(idx) if idx + 1 < segments.len() => Ok(()),
         _ => Err(InstallerError::UnsafePath(format!(
-            "refusing MP write outside isolated data-mp\\ directory: {}",
+            "refusing MP write outside isolated data-mp\\, AmericasM.app\\, or logs\\ directory: {}",
             path.display()
         ))),
     }

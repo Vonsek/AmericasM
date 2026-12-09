@@ -172,13 +172,27 @@ fn validate_normalized_mp_path(normalized: &Path) -> Result<(), String> {
         }
     }
 
+    // 0. Hard-block any path targeting `Leonardo\game` (never touch SP game installation!).
+    for window in normal_segments.windows(2) {
+        if window[0].1.eq_ignore_ascii_case("leonardo")
+            && window[1].1.eq_ignore_ascii_case("game")
+        {
+            return Err(format!(
+                "SP isolation violation: refused write inside protected game directory ('{}')",
+                normalized.display()
+            ));
+        }
+    }
+
     // 1. Narrowed Singleplayer `data` segment check:
     //    Permit an ancestor directory named `Data` (e.g. `D:\Data\Larp Game\data-mp\known_servers.json`)
-    //    ONLY when an explicit isolated `data-mp` or `americasm-data` segment appears strictly
-    //    later (at least 2 segments after `data`, never `data\data-mp`) AND the `data` segment's
+    //    ONLY when an explicit isolated `data-mp`, `americasm-data`, or `americasm.app` segment appears
+    //    strictly later (at least 2 segments after `data`, never `data\data-mp`) AND the `data` segment's
     //    parent directory on disk is not a LARP runtime root.
     let isolated_pos = normal_segments.iter().rposition(|(_, seg)| {
-        seg.eq_ignore_ascii_case("data-mp") || seg.eq_ignore_ascii_case("americasm-data")
+        seg.eq_ignore_ascii_case("data-mp")
+            || seg.eq_ignore_ascii_case("americasm-data")
+            || seg.eq_ignore_ascii_case("americasm.app")
     });
     for (idx, (parent_dir, seg)) in normal_segments.iter().enumerate() {
         if seg.eq_ignore_ascii_case("data") {

@@ -14,7 +14,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use americasm_proto::CharacterAppearance;
 use americasm_scripting::{
-    DbBridge, DbRow, DbValue, MAX_DB_CELL_BYTES, MAX_DB_QUERY_ROWS, validate_resource_sql,
+    DbBridge, DbRow, DbValue, KvpBridge, KvpValue, MAX_DB_CELL_BYTES, MAX_DB_QUERY_ROWS,
+    MAX_SERVER_KVP_KEYS_PER_RESOURCE, ScriptError, validate_kvp_key, validate_kvp_prefix,
+    validate_kvp_resource, validate_kvp_value, validate_resource_sql,
 };
 use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{Connection, InterruptHandle, TransactionBehavior, params, params_from_iter};
@@ -42,7 +44,7 @@ pub const LUA_DB_TIMEOUT: Duration = Duration::from_millis(25);
 const FLUSH_DB_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Latest schema migration version applied by [`ServerDb`].
-pub const CURRENT_SCHEMA_VERSION: i64 = 7;
+pub const CURRENT_SCHEMA_VERSION: i64 = 8;
 
 /// Default SQLite WAL database filename used by fresh V2.4+ servers.
 pub const DEFAULT_DB_FILENAME: &str = "americasm.db";
@@ -241,6 +243,31 @@ enum LuaDbCommand {
         reply: mpsc::SyncSender<Result<u64, String>>,
         deadline: Instant,
     },
+    KvpGet {
+        resource: String,
+        key: String,
+        reply: mpsc::SyncSender<Result<Option<KvpValue>, ScriptError>>,
+        deadline: Instant,
+    },
+    KvpSet {
+        resource: String,
+        key: String,
+        value: KvpValue,
+        reply: mpsc::SyncSender<Result<(), ScriptError>>,
+        deadline: Instant,
+    },
+    KvpDelete {
+        resource: String,
+        key: String,
+        reply: mpsc::SyncSender<Result<bool, ScriptError>>,
+        deadline: Instant,
+    },
+    KvpList {
+        resource: String,
+        prefix: String,
+        reply: mpsc::SyncSender<Result<Vec<String>, ScriptError>>,
+        deadline: Instant,
+    },
     Shutdown,
 }
 
@@ -428,6 +455,146 @@ impl DbBridge for ServerDbHandle {
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 Err("DbExecute failed: Lua SQLite WAL worker disconnected".to_owned())
             }
+        }
+    }
+}
+
+impl KvpBridge for ServerDbHandle {
+    fn get_kvp(&self, resource: &str, key: &str) -> Result<Option<KvpValue>, ScriptError> {
+        let res = validate_kvp_resource(resource)?;
+        let k = validate_kvp_key(key)?;
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        {
+            let guard = self.inner.lua_tx.lock().expect("lua db tx lock");
+            guard
+                .try_send(LuaDbCommand::KvpGet {
+                    resource: res,
+                    key: k,
+                    reply: reply_tx,
+                    deadline: Instant::now() + LUA_DB_TIMEOUT,
+                })
+                .map_err(|_| ScriptError::Runtime {
+                    resource: resource.to_owned(),
+                    message: "KVP SQLite worker queue is full or disconnected".to_owned(),
+                })?;
+        }
+        match reply_rx.recv_timeout(LUA_DB_TIMEOUT) {
+            Ok(r) => r,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.inner.lua_interrupt.interrupt();
+                Err(ScriptError::Runtime {
+                    resource: resource.to_owned(),
+                    message: "KVP get exceeded tick budget".to_owned(),
+                })
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(ScriptError::Runtime {
+                resource: resource.to_owned(),
+                message: "KVP SQLite worker disconnected".to_owned(),
+            }),
+        }
+    }
+
+    fn set_kvp(&self, resource: &str, key: &str, value: KvpValue) -> Result<(), ScriptError> {
+        let res = validate_kvp_resource(resource)?;
+        let k = validate_kvp_key(key)?;
+        validate_kvp_value(&value)?;
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        {
+            let guard = self.inner.lua_tx.lock().expect("lua db tx lock");
+            guard
+                .try_send(LuaDbCommand::KvpSet {
+                    resource: res,
+                    key: k,
+                    value,
+                    reply: reply_tx,
+                    deadline: Instant::now() + LUA_DB_TIMEOUT,
+                })
+                .map_err(|_| ScriptError::Runtime {
+                    resource: resource.to_owned(),
+                    message: "KVP SQLite worker queue is full or disconnected".to_owned(),
+                })?;
+        }
+        match reply_rx.recv_timeout(LUA_DB_TIMEOUT) {
+            Ok(r) => r,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.inner.lua_interrupt.interrupt();
+                Err(ScriptError::Runtime {
+                    resource: resource.to_owned(),
+                    message: "KVP set exceeded tick budget".to_owned(),
+                })
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(ScriptError::Runtime {
+                resource: resource.to_owned(),
+                message: "KVP SQLite worker disconnected".to_owned(),
+            }),
+        }
+    }
+
+    fn delete_kvp(&self, resource: &str, key: &str) -> Result<bool, ScriptError> {
+        let res = validate_kvp_resource(resource)?;
+        let k = validate_kvp_key(key)?;
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        {
+            let guard = self.inner.lua_tx.lock().expect("lua db tx lock");
+            guard
+                .try_send(LuaDbCommand::KvpDelete {
+                    resource: res,
+                    key: k,
+                    reply: reply_tx,
+                    deadline: Instant::now() + LUA_DB_TIMEOUT,
+                })
+                .map_err(|_| ScriptError::Runtime {
+                    resource: resource.to_owned(),
+                    message: "KVP SQLite worker queue is full or disconnected".to_owned(),
+                })?;
+        }
+        match reply_rx.recv_timeout(LUA_DB_TIMEOUT) {
+            Ok(r) => r,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.inner.lua_interrupt.interrupt();
+                Err(ScriptError::Runtime {
+                    resource: resource.to_owned(),
+                    message: "KVP delete exceeded tick budget".to_owned(),
+                })
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(ScriptError::Runtime {
+                resource: resource.to_owned(),
+                message: "KVP SQLite worker disconnected".to_owned(),
+            }),
+        }
+    }
+
+    fn list_kvp_keys(&self, resource: &str, prefix: &str) -> Result<Vec<String>, ScriptError> {
+        let res = validate_kvp_resource(resource)?;
+        let pref = validate_kvp_prefix(prefix)?;
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        {
+            let guard = self.inner.lua_tx.lock().expect("lua db tx lock");
+            guard
+                .try_send(LuaDbCommand::KvpList {
+                    resource: res,
+                    prefix: pref,
+                    reply: reply_tx,
+                    deadline: Instant::now() + LUA_DB_TIMEOUT,
+                })
+                .map_err(|_| ScriptError::Runtime {
+                    resource: resource.to_owned(),
+                    message: "KVP SQLite worker queue is full or disconnected".to_owned(),
+                })?;
+        }
+        match reply_rx.recv_timeout(LUA_DB_TIMEOUT) {
+            Ok(r) => r,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.inner.lua_interrupt.interrupt();
+                Err(ScriptError::Runtime {
+                    resource: resource.to_owned(),
+                    message: "KVP list exceeded tick budget".to_owned(),
+                })
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(ScriptError::Runtime {
+                resource: resource.to_owned(),
+                message: "KVP SQLite worker disconnected".to_owned(),
+            }),
         }
     }
 }
@@ -873,6 +1040,31 @@ fn run_migrations(conn: &mut Connection) -> Result<i64, String> {
             .map_err(|e| format!("migration v7 commit failed: {e}"))?;
     }
 
+    if current < 8 {
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| format!("migration v8 begin failed: {e}"))?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS resource_kvp (
+                 resource TEXT NOT NULL,
+                 k TEXT NOT NULL,
+                 kind TEXT NOT NULL,
+                 val TEXT NOT NULL,
+                 updated_at INTEGER NOT NULL,
+                 PRIMARY KEY (resource, k)
+             );
+             CREATE INDEX IF NOT EXISTS idx_resource_kvp_resource ON resource_kvp(resource);",
+        )
+        .map_err(|e| format!("migration v8 DDL failed: {e}"))?;
+        tx.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, name, applied_unix_secs) VALUES (?1, ?2, ?3)",
+            params![8i64, "008_resource_kvp", now_unix_i64()],
+        )
+        .map_err(|e| format!("migration v8 record failed: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("migration v8 commit failed: {e}"))?;
+    }
+
     Ok(CURRENT_SCHEMA_VERSION)
 }
 
@@ -971,9 +1163,187 @@ fn lua_worker_loop(conn: Connection, rx: mpsc::Receiver<LuaDbCommand>) {
                 let res = exec_lua_execute(&conn, &resource, &sql, &params);
                 let _ = reply.send(res);
             }
+            LuaDbCommand::KvpGet {
+                resource,
+                key,
+                reply,
+                deadline,
+            } => {
+                if Instant::now() >= deadline {
+                    let _ = reply.send(Err(ScriptError::Runtime {
+                        resource,
+                        message: "KVP get expired in queue".to_owned(),
+                    }));
+                    continue;
+                }
+                let _ = reply.send(exec_kvp_get(&conn, &resource, &key));
+            }
+            LuaDbCommand::KvpSet {
+                resource,
+                key,
+                value,
+                reply,
+                deadline,
+            } => {
+                if Instant::now() >= deadline {
+                    let _ = reply.send(Err(ScriptError::Runtime {
+                        resource,
+                        message: "KVP set expired in queue".to_owned(),
+                    }));
+                    continue;
+                }
+                let _ = reply.send(exec_kvp_set(&conn, &resource, &key, &value));
+            }
+            LuaDbCommand::KvpDelete {
+                resource,
+                key,
+                reply,
+                deadline,
+            } => {
+                if Instant::now() >= deadline {
+                    let _ = reply.send(Err(ScriptError::Runtime {
+                        resource,
+                        message: "KVP delete expired in queue".to_owned(),
+                    }));
+                    continue;
+                }
+                let _ = reply.send(exec_kvp_delete(&conn, &resource, &key));
+            }
+            LuaDbCommand::KvpList {
+                resource,
+                prefix,
+                reply,
+                deadline,
+            } => {
+                if Instant::now() >= deadline {
+                    let _ = reply.send(Err(ScriptError::Runtime {
+                        resource,
+                        message: "KVP list expired in queue".to_owned(),
+                    }));
+                    continue;
+                }
+                let _ = reply.send(exec_kvp_list(&conn, &resource, &prefix));
+            }
             LuaDbCommand::Shutdown => break,
         }
     }
+}
+
+fn exec_kvp_get(
+    conn: &Connection,
+    resource: &str,
+    key: &str,
+) -> Result<Option<KvpValue>, ScriptError> {
+    let mut stmt = conn
+        .prepare_cached("SELECT kind, val FROM resource_kvp WHERE resource = ?1 AND k = ?2")
+        .map_err(|e| ScriptError::Runtime {
+            resource: resource.to_owned(),
+            message: format!("KVP select prepare failed: {e}"),
+        })?;
+    let row: Option<(String, String)> = match stmt.query_row(params![resource, key], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    }) {
+        Ok(pair) => Some(pair),
+        Err(rusqlite::Error::QueryReturnedNoRows) => None,
+        Err(e) => {
+            return Err(ScriptError::Runtime {
+                resource: resource.to_owned(),
+                message: format!("KVP select failed: {e}"),
+            });
+        }
+    };
+    Ok(row.and_then(|(kind, val)| KvpValue::from_storage(&kind, &val)))
+}
+
+fn exec_kvp_set(
+    conn: &Connection,
+    resource: &str,
+    key: &str,
+    value: &KvpValue,
+) -> Result<(), ScriptError> {
+    let exists: bool = conn
+        .query_row(
+            "SELECT 1 FROM resource_kvp WHERE resource = ?1 AND k = ?2",
+            params![resource, key],
+            |_| Ok(true),
+        )
+        .unwrap_or(false);
+    if !exists {
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM resource_kvp WHERE resource = ?1",
+                params![resource],
+                |r| r.get(0),
+            )
+            .map_err(|e| ScriptError::Runtime {
+                resource: resource.to_owned(),
+                message: format!("KVP count failed: {e}"),
+            })?;
+        if count >= MAX_SERVER_KVP_KEYS_PER_RESOURCE as i64 {
+            return Err(ScriptError::SandboxViolation(format!(
+                "kvp key capacity limit ({MAX_SERVER_KVP_KEYS_PER_RESOURCE}) reached for resource '{resource}'"
+            )));
+        }
+    }
+    let kind = value.kind().as_str();
+    let val_str = value.to_storage_string();
+    conn.execute(
+        "INSERT INTO resource_kvp (resource, k, kind, val, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(resource, k) DO UPDATE SET
+             kind = excluded.kind,
+             val = excluded.val,
+             updated_at = excluded.updated_at",
+        params![resource, key, kind, val_str, now_unix_i64()],
+    )
+    .map_err(|e| ScriptError::Runtime {
+        resource: resource.to_owned(),
+        message: format!("KVP upsert failed: {e}"),
+    })?;
+    Ok(())
+}
+
+fn exec_kvp_delete(conn: &Connection, resource: &str, key: &str) -> Result<bool, ScriptError> {
+    let affected = conn
+        .execute(
+            "DELETE FROM resource_kvp WHERE resource = ?1 AND k = ?2",
+            params![resource, key],
+        )
+        .map_err(|e| ScriptError::Runtime {
+            resource: resource.to_owned(),
+            message: format!("KVP delete failed: {e}"),
+        })?;
+    Ok(affected > 0)
+}
+
+fn exec_kvp_list(
+    conn: &Connection,
+    resource: &str,
+    prefix: &str,
+) -> Result<Vec<String>, ScriptError> {
+    let mut stmt = conn
+        .prepare_cached("SELECT k FROM resource_kvp WHERE resource = ?1 ORDER BY k ASC")
+        .map_err(|e| ScriptError::Runtime {
+            resource: resource.to_owned(),
+            message: format!("KVP list prepare failed: {e}"),
+        })?;
+    let rows = stmt
+        .query_map(params![resource], |r| r.get::<_, String>(0))
+        .map_err(|e| ScriptError::Runtime {
+            resource: resource.to_owned(),
+            message: format!("KVP list query failed: {e}"),
+        })?;
+    let mut keys = Vec::new();
+    for r in rows {
+        let k = r.map_err(|e| ScriptError::Runtime {
+            resource: resource.to_owned(),
+            message: format!("KVP list row failed: {e}"),
+        })?;
+        if k.starts_with(prefix) {
+            keys.push(k);
+        }
+    }
+    Ok(keys)
 }
 
 fn apply_write_batch(conn: &mut Connection, batch: Vec<DbCommand>) -> Result<(), String> {
@@ -1783,7 +2153,7 @@ mod tests {
         let _ = fs::remove_file(&tmp);
         let (mut db, snap) = ServerDb::open(&tmp, None, None, None).expect("open v5 db");
         assert_eq!(snap.schema_version, CURRENT_SCHEMA_VERSION);
-        assert_eq!(CURRENT_SCHEMA_VERSION, 7);
+        assert_eq!(CURRENT_SCHEMA_VERSION, 8);
 
         let handle = db.handle();
         assert!(
@@ -1933,13 +2303,13 @@ mod tests {
                  CREATE TABLE ace_rules (principal TEXT NOT NULL, object TEXT NOT NULL, allow INTEGER NOT NULL, created_unix_secs INTEGER NOT NULL, PRIMARY KEY (principal, object));",
             )
             .expect("seed v6 schema");
-            let ver = run_migrations(&mut conn).expect("upgrade v6 -> v7");
-            assert_eq!(ver, 7);
+            let ver = run_migrations(&mut conn).expect("upgrade v6 -> current");
+            assert_eq!(ver, CURRENT_SCHEMA_VERSION);
         }
 
         // 2. Open with ServerDb and persist world_props off-tick, then reopen and assert exact roundtrip.
-        let (mut db, snap) = ServerDb::open(&tmp, None, None, None).expect("open upgraded v7 db");
-        assert_eq!(snap.schema_version, 7);
+        let (mut db, snap) = ServerDb::open(&tmp, None, None, None).expect("open upgraded db");
+        assert_eq!(snap.schema_version, CURRENT_SCHEMA_VERSION);
         assert!(snap.world_props.is_empty());
 
         db.enqueue_replace_world_props(vec![PersistedWorldProp {
@@ -1956,7 +2326,7 @@ mod tests {
         db.shutdown().expect("shutdown");
 
         let (mut db2, snap2) = ServerDb::open(&tmp, None, None, None).expect("reopen v7 db");
-        assert_eq!(snap2.schema_version, 7);
+        assert_eq!(snap2.schema_version, CURRENT_SCHEMA_VERSION);
         assert_eq!(snap2.world_props.len(), 1);
         let p = &snap2.world_props[0];
         assert_eq!(p.net_id, 901);

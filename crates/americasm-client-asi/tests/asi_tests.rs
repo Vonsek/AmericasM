@@ -2115,9 +2115,35 @@ fn v1_1_4_economy_json_character_creator_and_story_purge_signatures() {
         OverlayCommand::CreateCharacter {
             name: "Karp Test".to_owned(),
             ped_model: DEFAULT_RP_PED_MODEL,
+            appearance: americasm::overlay_ui::CreatorAppearanceDraft {
+                ped_model: DEFAULT_RP_PED_MODEL,
+                ..americasm::overlay_ui::CreatorAppearanceDraft::default()
+            },
         }
     );
     assert!(!RP_PED_PRESETS.is_empty());
+
+    // Verify WM_INPUT Raw Input is consumed while creator is open and studio camera faces the ped.
+    let mut tracker = americasm::overlay_input::InputTracker::default();
+    let raw_res = americasm::overlay_input::process_window_message(
+        &mut ui,
+        &mut tracker,
+        americasm::overlay_input::WM_INPUT,
+        0,
+        0,
+        std::time::Instant::now(),
+        || None,
+    );
+    assert!(raw_res.consumed, "WM_INPUT must be consumed while Character Creator is open");
+    let cam = americasm::runtime::build_creator_camera_frame(
+        [-5361.0, 3481.0, 66.8],
+        0.0,
+        false,
+    );
+    assert_eq!(cam[3][3], 0.0, "camFrame w must be 0.0 for exact world coordinates");
+    assert!(cam[3][1] > 3482.5, "studio camera must stand in front of ped facing +Y");
+    assert!(cam[1][1] < -0.9, "studio camera forward vector must face back toward ped");
+
     ui.close_character_creator();
     assert!(!ui.captures_input());
 

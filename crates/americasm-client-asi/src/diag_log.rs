@@ -16,7 +16,7 @@ use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -41,8 +41,12 @@ pub fn active_protocol_version() -> u8 {
     ACTIVE_PROTOCOL_VERSION.load(Ordering::Acquire)
 }
 
-/// Diagnostic log filename written into `%LOCALAPPDATA%\AmericasM\` and `<install_dir>\logs\`.
+/// Diagnostic log filename written into `%LOCALAPPDATA%\AmericasM\logs\` and `<install_dir>\logs\`.
 pub const DIAGNOSTIC_LOG_FILENAME: &str = "americasm.log";
+
+/// Previous-session rotated diagnostic log filename kept beside [`DIAGNOSTIC_LOG_FILENAME`] so
+/// restarting the game never wipes a crash session's log.
+pub const DIAGNOSTIC_PREV_LOG_FILENAME: &str = "americasm.prev.log";
 
 /// Maximum file size per log sink (`256 KiB`) before further appends are suppressed.
 pub const MAX_LOG_BYTES: u64 = 256 * 1024;
@@ -50,11 +54,81 @@ pub const MAX_LOG_BYTES: u64 = 256 * 1024;
 /// Maximum sanitized message length per log line.
 const MAX_LINE_DETAIL_CHARS: usize = 512;
 
-/// Current crate SemVer stamped on every diagnostic line (e.g. `1.1.1`).
+/// Current crate SemVer stamped on every diagnostic line (e.g. `2.0.0`).
 pub const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Short Git commit SHA stamped into `[session_start]` and VEH crash reports.
+pub const BUILD_GIT_SHA: &str = env!("AMERICASM_GIT_SHA");
+
+/// Cargo build profile (`release` / `debug`) stamped into `[session_start]`.
+pub const BUILD_PROFILE: &str = env!("AMERICASM_BUILD_PROFILE");
 
 /// Maximum recent formatted log lines retained in memory for one-click `F8 diag` export.
 const MAX_RECENT_RING_LINES: usize = 160;
+
+/// Fixed lock-free crash breadcrumb ring buffer (`16` entries × `160` ASCII bytes) readable from
+/// the VEH handler with zero heap allocations and zero mutex locks.
+const CRASH_BREADCRUMB_SLOTS: usize = 16;
+const CRASH_BREADCRUMB_LEN: usize = 160;
+
+static CRASH_BREADCRUMB_BUF: [[AtomicU8; CRASH_BREADCRUMB_LEN]; CRASH_BREADCRUMB_SLOTS] =
+    [const { [const { AtomicU8::new(0) }; CRASH_BREADCRUMB_LEN] }; CRASH_BREADCRUMB_SLOTS];
+static CRASH_BREADCRUMB_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+/// Records a sanitized diagnostic line into the lock-free crash breadcrumb ring.
+pub fn record_crash_breadcrumb(line: &str) {
+    let idx = CRASH_BREADCRUMB_SEQ.fetch_add(1, Ordering::AcqRel) % CRASH_BREADCRUMB_SLOTS;
+    let slot = &CRASH_BREADCRUMB_BUF[idx];
+    let bytes = line.as_bytes();
+    let max_copy = CRASH_BREADCRUMB_LEN - 1;
+    let n = bytes.len().min(max_copy);
+    for (i, &b) in bytes[..n].iter().enumerate() {
+        let safe = if b == b'\r' || b == b'\n' || b == 0 {
+            b' '
+        } else {
+            b
+        };
+        slot[i].store(safe, Ordering::Relaxed);
+    }
+    slot[n].store(0, Ordering::Release);
+}
+
+/// Copies up to the last 16 recorded breadcrumb lines into `dst` (oldest -> newest) with zero
+/// heap allocations and zero mutex locks, suitable for calling inside a Windows VEH crash handler.
+pub fn copy_crash_breadcrumbs_lockfree(dst: &mut [u8]) -> usize {
+    let total = CRASH_BREADCRUMB_SEQ.load(Ordering::Acquire);
+    if total == 0 || dst.is_empty() {
+        return 0;
+    }
+    let count = total.min(CRASH_BREADCRUMB_SLOTS);
+    let start = total - count;
+    let mut pos = 0usize;
+    for seq in start..total {
+        let slot = &CRASH_BREADCRUMB_BUF[seq % CRASH_BREADCRUMB_SLOTS];
+        let prefix = b"  ";
+        if pos + prefix.len() >= dst.len() {
+            break;
+        }
+        dst[pos..pos + prefix.len()].copy_from_slice(prefix);
+        pos += prefix.len();
+        for cell in slot {
+            let b = cell.load(Ordering::Relaxed);
+            if b == 0 {
+                break;
+            }
+            if pos + 1 >= dst.len() {
+                break;
+            }
+            dst[pos] = b;
+            pos += 1;
+        }
+        if pos < dst.len() {
+            dst[pos] = b'\n';
+            pos += 1;
+        }
+    }
+    pos
+}
 
 #[derive(Default)]
 struct DiagLogState {
@@ -83,6 +157,41 @@ pub fn derive_install_dir(dll_dir: &Path) -> PathBuf {
         return parent.to_path_buf();
     }
     dll_dir.to_path_buf()
+}
+
+/// Computes the canonical AppData-aware `americasm.log` paths:
+/// - `<AMERICASM_APPDATA_DIR>\logs\americasm.log` or `%LOCALAPPDATA%\AmericasM\logs\americasm.log`
+/// - `<install_dir>\logs\americasm.log` (second, best-effort when `dll_dir` is known and distinct)
+pub fn resolve_log_paths_with_appdata(
+    appdata_override: Option<&Path>,
+    local_app_data: Option<&Path>,
+    dll_dir: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut paths = Vec::with_capacity(2);
+    if let Some(root) = appdata_override
+        && !root.as_os_str().is_empty()
+    {
+        paths.push(root.join("logs").join(DIAGNOSTIC_LOG_FILENAME));
+    } else if let Some(lad) = local_app_data
+        && !lad.as_os_str().is_empty()
+    {
+        paths.push(
+            lad.join("AmericasM")
+                .join("logs")
+                .join(DIAGNOSTIC_LOG_FILENAME),
+        );
+    }
+    if let Some(dir) = dll_dir
+        && !dir.as_os_str().is_empty()
+    {
+        let install_log = derive_install_dir(dir)
+            .join("logs")
+            .join(DIAGNOSTIC_LOG_FILENAME);
+        if !paths.iter().any(|p| p == &install_log) {
+            paths.push(install_log);
+        }
+    }
+    paths
 }
 
 /// Computes the target `americasm.log` paths for `(local_app_data, dll_dir)`:
@@ -214,7 +323,8 @@ pub fn append_line_bounded(path: &Path, line: &str) -> bool {
     writeln!(f, "{line}").is_ok()
 }
 
-/// Truncates `path` cleanly for a fresh session and writes the opening line.
+/// Rotates an existing `americasm.log` to `americasm.prev.log` (best-effort, SP-guarded),
+/// then truncates `path` cleanly for a fresh session and writes the opening line.
 pub fn reset_file_with_line(path: &Path, line: &str) -> bool {
     let Ok(safe_path) = crate::sp_isolation::guard_mp_write_path(path) else {
         return false;
@@ -224,6 +334,14 @@ pub fn reset_file_with_line(path: &Path, line: &str) -> bool {
         && fs::create_dir_all(parent).is_err()
     {
         return false;
+    }
+    if safe_path.is_file()
+        && let Some(parent) = safe_path.parent()
+    {
+        let prev_path = parent.join(DIAGNOSTIC_PREV_LOG_FILENAME);
+        if let Ok(safe_prev) = crate::sp_isolation::guard_mp_write_path(&prev_path) {
+            let _ = fs::copy(&safe_path, &safe_prev);
+        }
     }
     let Ok(mut f) = OpenOptions::new()
         .create(true)
@@ -236,12 +354,36 @@ pub fn reset_file_with_line(path: &Path, line: &str) -> bool {
     writeln!(f, "{line}").is_ok()
 }
 
-/// Initializes the active session diagnostic log sinks (`%LOCALAPPDATA%\AmericasM\americasm.log`
-/// and best-effort `<install_dir>\logs\americasm.log`), truncating cleanly on first call for this
-/// session and stamping version, protocol, `host_ui_active`, and masterlist URL.
+/// Detects when running inside a Cargo unit/integration test binary so `init_session` does not
+/// overwrite the user's real `%LOCALAPPDATA%\AmericasM\logs\americasm.log` unless
+/// `AMERICASM_APPDATA_DIR` is explicitly overridden by the test.
+fn is_cargo_test_process() -> bool {
+    if cfg!(test) {
+        return true;
+    }
+    std::env::current_exe().ok().is_some_and(|p| {
+        let lower = p.to_string_lossy().to_ascii_lowercase();
+        lower.contains("\\target\\debug\\deps\\")
+            || lower.contains("\\target\\debug\\build\\americasm-")
+            || lower.contains("/target/debug/deps/")
+    })
+}
+
+/// Initializes the active session diagnostic log sinks (`%LOCALAPPDATA%\AmericasM\logs\americasm.log`
+/// and best-effort `<install_dir>\logs\americasm.log`), rotating any prior log to
+/// `americasm.prev.log` on first call for this session and stamping version, git SHA, profile,
+/// protocol, `host_ui_active`, and masterlist URL.
 pub fn init_session(dll_dir: Option<&Path>, host_ui_active: bool, masterlist_url: &str) {
-    let lad = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-    let paths = resolve_log_paths(lad.as_deref(), dll_dir);
+    let appdata_override = std::env::var_os("AMERICASM_APPDATA_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    // Never clobber the user's real `%LOCALAPPDATA%\AmericasM\logs\americasm.log` during `cargo test`.
+    let lad = if appdata_override.is_none() && is_cargo_test_process() {
+        None
+    } else {
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+    };
+    let paths = resolve_log_paths_with_appdata(appdata_override.as_deref(), lad.as_deref(), dll_dir);
     let first_init = {
         let Ok(mut st) = state_lock().lock() else {
             return;
@@ -263,9 +405,10 @@ pub fn init_session(dll_dir: Option<&Path>, host_ui_active: bool, masterlist_url
     let header = format_log_line(
         "session_start",
         &format!(
-            "version=v{CLIENT_VERSION} protocol={PROTOCOL_VERSION} host_ui_active={host_ui_active} masterlist_url={masterlist_url}"
+            "version=v{CLIENT_VERSION} sha={BUILD_GIT_SHA} profile={BUILD_PROFILE} protocol={PROTOCOL_VERSION} host_ui_active={host_ui_active} masterlist_url={masterlist_url}"
         ),
     );
+    record_crash_breadcrumb(&header);
     let Ok(mut st) = state_lock().lock() else {
         return;
     };
@@ -282,8 +425,8 @@ pub fn init_session(dll_dir: Option<&Path>, host_ui_active: bool, masterlist_url
     }
 }
 
-/// Appends a timestamped diagnostic event to all active `americasm.log` sinks.
-/// No-op when MP session logging has not been initialized (100% SP dormant).
+/// Appends a timestamped diagnostic event to all active `americasm.log` sinks and records it in
+/// the lock-free crash breadcrumb ring. No-op when MP session logging has not been initialized.
 pub fn log(category: &str, detail: &str) {
     let line = format_log_line(category, detail);
     let paths: Vec<PathBuf> = {
@@ -293,6 +436,7 @@ pub fn log(category: &str, detail: &str) {
         if !st.enabled || st.sinks.is_empty() {
             return;
         }
+        record_crash_breadcrumb(&line);
         if st.recent_lines.len() >= MAX_RECENT_RING_LINES {
             st.recent_lines.pop_front();
         }

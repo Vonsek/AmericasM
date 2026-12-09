@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use americasm_proto::{NetEntityId, OwnershipTransfer, PlayerId, VehicleState, vehicle_flags};
+pub use americasm_scripting::EntityOrphanMode;
 
 use crate::interest::DEFAULT_ROUTING_BUCKET;
 
@@ -205,6 +206,8 @@ pub struct EntityAuthority {
     peds: BTreeMap<NetEntityId, ServerPed>,
     /// Per-entity routing bucket (absent entries default to `DEFAULT_ROUTING_BUCKET = 0`).
     buckets: HashMap<NetEntityId, u32>,
+    /// Per-entity orphan retention policy (absent entries default to `DeleteWhenNotRelevant`).
+    orphan_modes: HashMap<NetEntityId, EntityOrphanMode>,
     /// Monotonic `owner_epoch` lease table covering vehicles, `ServerPed`s, and dynamic `WorldProp`s.
     leases: HashMap<NetEntityId, EntityOwnershipLease>,
     /// Exclusive authoritative seat occupancy map: `(vehicle_net_id, seat_idx) -> occupant`.
@@ -238,6 +241,7 @@ impl EntityAuthority {
         self.props.clear();
         self.peds.clear();
         self.buckets.clear();
+        self.orphan_modes.clear();
         self.leases.clear();
         self.seat_occupants.clear();
         self.player_seat.clear();
@@ -304,6 +308,82 @@ impl EntityAuthority {
             return Err(VehicleAuthError::NotOwner(lease.owner));
         }
         Ok(lease.owner_epoch)
+    }
+
+    /// Returns the configured [`EntityOrphanMode`] for `net_id` (defaults to `DeleteWhenNotRelevant`).
+    #[inline]
+    pub fn orphan_mode_of(&self, net_id: NetEntityId) -> EntityOrphanMode {
+        self.orphan_modes.get(&net_id).copied().unwrap_or_default()
+    }
+
+    /// Sets the [`EntityOrphanMode`] for any tracked vehicle, `ServerPed`, or `WorldProp`.
+    /// Returns `true` if `net_id` exists in the authority registry, `false` otherwise.
+    pub fn set_entity_orphan_mode(&mut self, net_id: NetEntityId, mode: EntityOrphanMode) -> bool {
+        let tracked = self.find_idx(net_id).is_ok()
+            || self.peds.contains_key(&net_id)
+            || self.props.contains_key(&net_id);
+        if !tracked {
+            return false;
+        }
+        if mode == EntityOrphanMode::DeleteWhenNotRelevant {
+            self.orphan_modes.remove(&net_id);
+        } else {
+            self.orphan_modes.insert(net_id, mode);
+        }
+        true
+    }
+
+    /// Deletes any vehicles, `ServerPed`s, or `WorldProp`s owned by `disconnected` whose
+    /// orphan mode is [`EntityOrphanMode::DeleteOnOwnerDisconnect`]. Returns the deleted IDs.
+    pub fn prune_orphaned_on_disconnect(&mut self, disconnected: PlayerId) -> Vec<NetEntityId> {
+        let mut deleted = Vec::new();
+
+        let veh_ids: Vec<NetEntityId> = self
+            .vehicles
+            .iter()
+            .filter(|v| {
+                v.owner == disconnected
+                    && self.orphan_mode_of(v.net_id) == EntityOrphanMode::DeleteOnOwnerDisconnect
+            })
+            .map(|v| v.net_id)
+            .collect();
+        for net_id in veh_ids {
+            if self.delete_vehicle(net_id) {
+                deleted.push(net_id);
+            }
+        }
+
+        let ped_ids: Vec<NetEntityId> = self
+            .peds
+            .keys()
+            .copied()
+            .filter(|id| {
+                self.leases.get(id).is_some_and(|l| l.owner == disconnected)
+                    && self.orphan_mode_of(*id) == EntityOrphanMode::DeleteOnOwnerDisconnect
+            })
+            .collect();
+        for net_id in ped_ids {
+            if self.delete_server_ped(net_id).is_some() {
+                deleted.push(net_id);
+            }
+        }
+
+        let prop_ids: Vec<NetEntityId> = self
+            .props
+            .keys()
+            .copied()
+            .filter(|id| {
+                self.leases.get(id).is_some_and(|l| l.owner == disconnected)
+                    && self.orphan_mode_of(*id) == EntityOrphanMode::DeleteOnOwnerDisconnect
+            })
+            .collect();
+        for net_id in prop_ids {
+            if self.delete_world_prop(net_id).is_some() {
+                deleted.push(net_id);
+            }
+        }
+
+        deleted
     }
 
     /// Returns the number of active server-authoritative `WorldProp`s.
@@ -445,6 +525,7 @@ impl EntityAuthority {
     pub fn delete_world_prop(&mut self, net_id: NetEntityId) -> Option<WorldProp> {
         let removed = self.props.remove(&net_id)?;
         self.buckets.remove(&net_id);
+        self.orphan_modes.remove(&net_id);
         self.leases.remove(&net_id);
         Some(removed)
     }
@@ -544,6 +625,7 @@ impl EntityAuthority {
     pub fn delete_server_ped(&mut self, net_id: NetEntityId) -> Option<ServerPed> {
         let removed = self.peds.remove(&net_id)?;
         self.buckets.remove(&net_id);
+        self.orphan_modes.remove(&net_id);
         self.leases.remove(&net_id);
         Some(removed)
     }
@@ -650,6 +732,7 @@ impl EntityAuthority {
         };
         self.vehicles.remove(idx);
         self.buckets.remove(&net_id);
+        self.orphan_modes.remove(&net_id);
         self.leases.remove(&net_id);
         self.last_active_tick.remove(&net_id);
         let seated: Vec<(i8, PlayerId)> = self
@@ -734,9 +817,11 @@ impl EntityAuthority {
             let occupied = !self.vehicles[idx].seat_occupants.is_empty()
                 || self.seat_occupants.keys().any(|&(vid, _)| vid == net_id);
             let last_tick = self.last_active_tick.get(&net_id).copied().unwrap_or(0);
-            if !occupied && now_tick.saturating_sub(last_tick) >= idle_ttl_ticks {
+            let keep = self.orphan_mode_of(net_id) == EntityOrphanMode::KeepEntity;
+            if !occupied && !keep && now_tick.saturating_sub(last_tick) >= idle_ttl_ticks {
                 self.vehicles.remove(idx);
                 self.buckets.remove(&net_id);
+                self.orphan_modes.remove(&net_id);
                 self.leases.remove(&net_id);
                 self.last_active_tick.remove(&net_id);
                 evicted.push(net_id);
@@ -1219,6 +1304,7 @@ impl EntityAuthority {
         candidates: &[(PlayerId, [f32; 3], u32)],
     ) -> Vec<OwnershipTransfer> {
         let _ = self.release_player_seat(disconnected);
+        let _ = self.prune_orphaned_on_disconnect(disconnected);
         let mut transfers = Vec::new();
         for veh in &mut self.vehicles {
             veh.seat_occupants.retain(|&(_, pid)| pid != disconnected);
@@ -2420,5 +2506,59 @@ mod tests {
         ]);
         assert!(transfers.is_empty(), "unexpected transfers {transfers:?}");
         assert_eq!(auth.owner_of(net_id), Some(PlayerId(1)));
+    }
+
+    #[test]
+    fn entity_orphan_modes_govern_idle_gc_and_owner_disconnect() {
+        let mut auth = EntityAuthority::new();
+        let mut next_id = 1;
+        auth.set_current_tick(10);
+
+        let mk = |pos: [f32; 3]| VehicleState {
+            net_id: NetEntityId::NONE,
+            owner: PlayerId::NONE,
+            model: 0x1111,
+            pos,
+            rot_quat: [0.0, 0.0, 0.0, 1.0],
+            vel: [0.0; 3],
+            ang_vel: [0.0; 3],
+            steer_angle: 0.0,
+            flags: 0,
+            seat_occupants: Vec::new(),
+        };
+
+        let (v_default, _) = auth
+            .register_or_update(PlayerId(1), mk([0.0, 0.0, 0.0]), &mut next_id)
+            .unwrap();
+        let (v_delete_disc, _) = auth
+            .register_or_update(PlayerId(1), mk([10.0, 0.0, 0.0]), &mut next_id)
+            .unwrap();
+        let (v_keep, _) = auth
+            .register_or_update(PlayerId(1), mk([20.0, 0.0, 0.0]), &mut next_id)
+            .unwrap();
+
+        assert_eq!(
+            auth.orphan_mode_of(v_default),
+            EntityOrphanMode::DeleteWhenNotRelevant
+        );
+        assert!(auth.set_entity_orphan_mode(
+            v_delete_disc,
+            EntityOrphanMode::DeleteOnOwnerDisconnect
+        ));
+        assert!(auth.set_entity_orphan_mode(v_keep, EntityOrphanMode::KeepEntity));
+        assert!(!auth.set_entity_orphan_mode(NetEntityId(9999), EntityOrphanMode::KeepEntity));
+
+        // 1. Owner disconnects: `v_delete_disc` is deleted immediately; `v_default` & `v_keep` migrate.
+        let pruned = auth.prune_orphaned_on_disconnect(PlayerId(1));
+        assert_eq!(pruned, vec![v_delete_disc]);
+        assert!(auth.vehicle(v_delete_disc).is_none());
+        assert!(auth.vehicle(v_default).is_some());
+        assert!(auth.vehicle(v_keep).is_some());
+
+        // 2. Idle GC: `v_default` is evicted after TTL, while `v_keep` survives indefinitely!
+        let evicted = auth.gc_idle_unoccupied(500, 100);
+        assert_eq!(evicted, vec![v_default]);
+        assert!(auth.vehicle(v_default).is_none());
+        assert!(auth.vehicle(v_keep).is_some());
     }
 }
