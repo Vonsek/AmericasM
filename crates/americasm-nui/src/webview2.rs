@@ -1732,7 +1732,6 @@ mod win_impl {
 
         let (cmd_tx, cmd_rx) = mpsc::channel::<NuiHostCmd>();
         let (cb_tx, cb_rx) = mpsc::channel::<NuiCallbackRequest>();
-        let (ready_tx, ready_rx) = mpsc::channel::<Result<(isize, String), String>>();
         let sta_hwnd_slot = Arc::new(AtomicIsize::new(0));
         let sta_hwnd_bg = Arc::clone(&sta_hwnd_slot);
 
@@ -1744,8 +1743,7 @@ mod win_impl {
 
                 let loaded = match load_webview2_backend(config.loader_search_dir.as_deref()) {
                     Ok(b) => b,
-                    Err(err) => {
-                        let _ = ready_tx.send(Err(err));
+                    Err(_err) => {
                         if com_inited {
                             unsafe { CoUninitialize() };
                         }
@@ -1753,7 +1751,7 @@ mod win_impl {
                     }
                 };
                 let loader_mod = loaded.hmod;
-                let loaded_desc = loaded.description;
+                let _loaded_desc = loaded.description;
 
                 let _ = std::fs::create_dir_all(&config.user_data_folder);
                 let class_name = to_wide("AmericasmNuiHostWnd");
@@ -1804,7 +1802,6 @@ mod win_impl {
                     )
                 };
                 if child_hwnd.is_null() {
-                    let _ = ready_tx.send(Err("CreateWindowExW failed for NUI child HWND".to_owned()));
                     unsafe {
                         FreeLibrary(loader_mod);
                         if com_inited {
@@ -1884,9 +1881,6 @@ mod win_impl {
                     com_release(env_handler);
                 }
                 if hr_env != S_OK {
-                    let _ = ready_tx.send(Err(format!(
-                        "{loaded_desc} environment creation failed (hr=0x{hr_env:08x})"
-                    )));
                     TLS_STA.with(|cell| {
                         *cell.borrow_mut() = None;
                     });
@@ -1900,7 +1894,10 @@ mod win_impl {
                     return;
                 }
 
-                let _ = ready_tx.send(Ok((child_hwnd as isize, loaded_desc)));
+                // Flush any NUI commands queued while the STA thread was creating the child HWND.
+                unsafe {
+                    PostMessageW(child_hwnd, WM_APP_NUI_CMD, 0, 0);
+                }
 
                 let mut msg = MSG {
                     hwnd: ptr::null_mut(),
@@ -1931,26 +1928,15 @@ mod win_impl {
             })
             .map_err(|e| format!("failed to spawn americasm-nui-sta thread: {e}"))?;
 
-        match ready_rx.recv() {
-            Ok(Ok((_, desc))) => Ok(WebView2Bridge {
-                cmd_tx,
-                cb_rx,
-                backend_description: if desc.is_empty() {
-                    backend_description
-                } else {
-                    desc
-                },
-                sta_hwnd: sta_hwnd_slot,
-                thread: Some(handle),
-            }),
-            Ok(Err(reason)) => {
-                let _ = handle.join();
-                Err(reason)
-            }
-            Err(_) => {
-                let _ = handle.join();
-                Err("americasm-nui-sta exited before initialization".to_owned())
-            }
-        }
+        // Non-blocking return (0ms on Game Main Thread): avoids the cross-thread Win32
+        // `CreateWindowExW(WS_CHILD, parent_hwnd)` <-> `tick()` deadlock on late post-world_ready
+        // connects while queued commands drain automatically once `americasm-nui-sta` is ready.
+        Ok(WebView2Bridge {
+            cmd_tx,
+            cb_rx,
+            backend_description,
+            sta_hwnd: sta_hwnd_slot,
+            thread: Some(handle),
+        })
     }
 }
