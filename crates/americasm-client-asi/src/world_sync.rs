@@ -4251,25 +4251,38 @@ unsafe fn engine_apply_vehicle_visuals(
     if flags_diff != 0 {
         let lights_mask =
             vehicle_flags::HEADLIGHTS | vehicle_flags::HIGHBEAMS | vehicle_flags::BRAKE_LIGHTS;
-        if (flags_diff & lights_mask) != 0
-            && let Some(rva) = cv.veh_set_lights_state
-        {
-            type SetLightsFn = unsafe extern "C" fn(*mut u8, u16);
-            let f: SetLightsFn = unsafe { std::mem::transmute(base + rva) };
-            unsafe { f(rv.veh_ptr as *mut u8, st.flags & lights_mask) };
+        if (flags_diff & lights_mask) != 0 {
+            if let Some(rva) = cv.veh_set_lights_state {
+                type SetLightsFn = unsafe extern "C" fn(*mut u8, u16);
+                let f: SetLightsFn = unsafe { std::mem::transmute(base + rva) };
+                unsafe { f(rv.veh_ptr as *mut u8, st.flags & lights_mask) };
+            } else {
+                let _ = unsafe {
+                    apply_vehicle_lights_comp(base, cv, rv.veh_ptr, st.flags & lights_mask)
+                };
+            }
         }
         let siren_mask = vehicle_flags::SIREN_LIGHTS | vehicle_flags::SIREN_AUDIO;
-        if (flags_diff & siren_mask) != 0
-            && let Some(rva) = cv.veh_set_siren_state
-        {
-            type SetSirenFn = unsafe extern "C" fn(*mut u8, u8, u8);
-            let f: SetSirenFn = unsafe { std::mem::transmute(base + rva) };
-            unsafe {
-                f(
-                    rv.veh_ptr as *mut u8,
-                    u8::from((st.flags & vehicle_flags::SIREN_LIGHTS) != 0),
-                    u8::from((st.flags & vehicle_flags::SIREN_AUDIO) != 0),
-                );
+        if (flags_diff & siren_mask) != 0 {
+            if let Some(rva) = cv.veh_set_siren_state {
+                type SetSirenFn = unsafe extern "C" fn(*mut u8, u8, u8);
+                let f: SetSirenFn = unsafe { std::mem::transmute(base + rva) };
+                unsafe {
+                    f(
+                        rv.veh_ptr as *mut u8,
+                        u8::from((st.flags & vehicle_flags::SIREN_LIGHTS) != 0),
+                        u8::from((st.flags & vehicle_flags::SIREN_AUDIO) != 0),
+                    );
+                }
+            } else {
+                let _ = unsafe {
+                    apply_vehicle_siren_active(
+                        base,
+                        cv,
+                        rv.veh_ptr,
+                        (st.flags & vehicle_flags::SIREN_LIGHTS) != 0,
+                    )
+                };
             }
         }
         if (flags_diff & vehicle_flags::LOCKED) != 0
@@ -4806,6 +4819,212 @@ impl VehicleStateV2Tracker {
     }
 }
 
+/// Offset of `u32` ECS entity ID inside `CEntity` / `CVehicle` (`[rcx + 0x9C]`).
+const VEH_ECS_ENTITY_ID_OFF: usize = 0x9c;
+/// Offset of atomic light-state bitmask inside `CVehicleLightsComponent` (`veh_comp` slot `0x06`).
+const VEH_LIGHTS_FLAGS_OFF: usize = 0x10;
+
+/// Applies replicated vehicle headlights/highbeams/brake lights directly to RAGE9's
+/// `CVehicleLightsComponent` (`veh_comp_lights_get` -> atomic bitflags `0x100`/`0x800`/`0x1000`
+/// at `[comp + 0x10]`), with full pointer/readable/writable safety guards and graceful fallback.
+///
+/// # Safety
+/// Must run on the main script tick thread with a valid live `veh_ptr`.
+pub unsafe fn apply_vehicle_lights_comp(
+    base: usize,
+    cv: &ResolvedCombatVehicleSync,
+    veh_ptr: usize,
+    light_flags: u16,
+) -> bool {
+    let Some(rva) = cv.veh_comp_lights_get else {
+        return false;
+    };
+    if !is_plausible_user_ptr(base)
+        || !is_plausible_user_ptr(veh_ptr)
+        || (veh_ptr & 0x07) != 0
+        || !crate::discovery::is_readable_range(veh_ptr + VEH_ECS_ENTITY_ID_OFF, 4)
+    {
+        return false;
+    }
+    let entity_id = unsafe { ((veh_ptr + VEH_ECS_ENTITY_ID_OFF) as *const u32).read_unaligned() };
+    if entity_id == 0 {
+        return false;
+    }
+    type GetLightsCompFn = unsafe extern "C" fn(u32) -> *mut u8;
+    let get_comp: GetLightsCompFn = unsafe { std::mem::transmute(base + rva) };
+    let comp_ptr = untag_ptr(unsafe { get_comp(entity_id) } as u64);
+    if !is_plausible_user_ptr(comp_ptr)
+        || !crate::discovery::is_writable_range(comp_ptr + VEH_LIGHTS_FLAGS_OFF, 4)
+    {
+        return false;
+    }
+    let flags_ptr = (comp_ptr + VEH_LIGHTS_FLAGS_OFF) as *const std::sync::atomic::AtomicU32;
+    let flags = unsafe { &*flags_ptr };
+    if (light_flags & vehicle_flags::HEADLIGHTS) != 0 {
+        flags.fetch_or(0x100, std::sync::atomic::Ordering::AcqRel);
+    } else {
+        flags.fetch_and(!0x100, std::sync::atomic::Ordering::AcqRel);
+    }
+    if (light_flags & vehicle_flags::HIGHBEAMS) != 0 {
+        flags.fetch_or(0x800, std::sync::atomic::Ordering::AcqRel);
+    } else {
+        flags.fetch_and(!0x800, std::sync::atomic::Ordering::AcqRel);
+    }
+    if (light_flags & vehicle_flags::BRAKE_LIGHTS) != 0 {
+        flags.fetch_or(0x1000, std::sync::atomic::Ordering::AcqRel);
+    } else {
+        flags.fetch_and(!0x1000, std::sync::atomic::Ordering::AcqRel);
+    }
+    true
+}
+
+/// Applies replicated vehicle emergency siren state via PE-verified `veh_set_siren_active`
+/// (`fn(u32 entity_id, u8 active)`), with full null/bounds/alignment guards and graceful fallback.
+///
+/// # Safety
+/// Must run on the main script tick thread with a valid live `veh_ptr`.
+pub unsafe fn apply_vehicle_siren_active(
+    base: usize,
+    cv: &ResolvedCombatVehicleSync,
+    veh_ptr: usize,
+    active: bool,
+) -> bool {
+    let Some(rva) = cv.veh_set_siren_active else {
+        return false;
+    };
+    if !is_plausible_user_ptr(base)
+        || !is_plausible_user_ptr(veh_ptr)
+        || (veh_ptr & 0x07) != 0
+        || !crate::discovery::is_readable_range(veh_ptr + VEH_ECS_ENTITY_ID_OFF, 4)
+    {
+        return false;
+    }
+    let entity_id = unsafe { ((veh_ptr + VEH_ECS_ENTITY_ID_OFF) as *const u32).read_unaligned() };
+    if entity_id == 0 {
+        return false;
+    }
+    type SetSirenActiveFn = unsafe extern "C" fn(u32, u8);
+    let f: SetSirenActiveFn = unsafe { std::mem::transmute(base + rva) };
+    unsafe { f(entity_id, u8::from(active)) };
+    true
+}
+
+/// Opens or shuts a vehicle door (`door_id` in `0..=7`) via PE-verified `veh_set_door_open` /
+/// `veh_set_door_shut` with full pointer/bounds/alignment guards and graceful fallback.
+///
+/// # Safety
+/// Must run on the main script tick thread with a valid live `veh_ptr`.
+pub unsafe fn apply_vehicle_door_state(
+    base: usize,
+    cv: &ResolvedCombatVehicleSync,
+    veh_ptr: usize,
+    door_id: u8,
+    open: bool,
+    instant: bool,
+) -> bool {
+    if door_id > 7
+        || !is_plausible_user_ptr(base)
+        || !is_plausible_user_ptr(veh_ptr)
+        || (veh_ptr & 0x07) != 0
+        || !crate::discovery::is_readable_range(veh_ptr + VEH_ECS_ENTITY_ID_OFF, 4)
+    {
+        return false;
+    }
+    if open {
+        let Some(rva) = cv.veh_set_door_open else {
+            return false;
+        };
+        type SetDoorOpenFn = unsafe extern "C" fn(*mut u8, i32, u8, u8);
+        let f: SetDoorOpenFn = unsafe { std::mem::transmute(base + rva) };
+        unsafe { f(veh_ptr as *mut u8, i32::from(door_id), 0, u8::from(instant)) };
+        true
+    } else {
+        let Some(rva) = cv.veh_set_door_shut else {
+            return false;
+        };
+        type SetDoorShutFn = unsafe extern "C" fn(*mut u8, i32, u8);
+        let f: SetDoorShutFn = unsafe { std::mem::transmute(base + rva) };
+        unsafe { f(veh_ptr as *mut u8, i32::from(door_id), u8::from(instant)) };
+        true
+    }
+}
+
+/// Bursts a vehicle tire (`wheel_id` in `0..=7`) via PE-verified `veh_set_tyre_burst` with full
+/// pointer/bounds/alignment guards and graceful fallback when absent.
+///
+/// # Safety
+/// Must run on the main script tick thread with a valid live `veh_ptr`.
+pub unsafe fn apply_vehicle_tyre_burst(
+    base: usize,
+    cv: &ResolvedCombatVehicleSync,
+    veh_ptr: usize,
+    wheel_id: u8,
+    on_rim: bool,
+    burst: bool,
+) -> bool {
+    let Some(rva) = cv.veh_set_tyre_burst else {
+        return false;
+    };
+    if wheel_id > 7
+        || !is_plausible_user_ptr(base)
+        || !is_plausible_user_ptr(veh_ptr)
+        || (veh_ptr & 0x07) != 0
+        || !crate::discovery::is_readable_range(veh_ptr + VEH_ECS_ENTITY_ID_OFF, 4)
+    {
+        return false;
+    }
+    type SetTyreBurstFn = unsafe extern "C" fn(*mut u8, i32, u8, u8, u32, u32);
+    let f: SetTyreBurstFn = unsafe { std::mem::transmute(base + rva) };
+    unsafe {
+        f(
+            veh_ptr as *mut u8,
+            i32::from(wheel_id),
+            u8::from(on_rim),
+            u8::from(burst),
+            0,
+            0,
+        );
+    }
+    true
+}
+
+/// Rolls a vehicle window up or down (`window_id` in `0..=7`) via PE-verified
+/// `veh_set_window_state` with full pointer/bounds/alignment guards and graceful fallback.
+///
+/// # Safety
+/// Must run on the main script tick thread with a valid live `veh_ptr`.
+pub unsafe fn apply_vehicle_window_state(
+    base: usize,
+    cv: &ResolvedCombatVehicleSync,
+    veh_ptr: usize,
+    window_id: u8,
+    roll_down: bool,
+    instant: bool,
+) -> bool {
+    let Some(rva) = cv.veh_set_window_state else {
+        return false;
+    };
+    if window_id > 7
+        || !is_plausible_user_ptr(base)
+        || !is_plausible_user_ptr(veh_ptr)
+        || (veh_ptr & 0x07) != 0
+        || !crate::discovery::is_readable_range(veh_ptr + VEH_ECS_ENTITY_ID_OFF, 4)
+    {
+        return false;
+    }
+    type SetWindowStateFn = unsafe extern "C" fn(*mut u8, u8, i32, u8);
+    let f: SetWindowStateFn = unsafe { std::mem::transmute(base + rva) };
+    unsafe {
+        f(
+            veh_ptr as *mut u8,
+            u8::from(roll_down),
+            i32::from(window_id),
+            u8::from(instant),
+        );
+    }
+    true
+}
+
 #[cfg(test)]
 mod layout_tests {
     use super::*;
@@ -4822,5 +5041,39 @@ mod layout_tests {
         assert_eq!(std::mem::align_of::<SectorMat34V>(), 16);
         assert_eq!(std::mem::size_of::<Vec4Aligned>(), 0x10);
         assert_eq!(std::mem::align_of::<Vec4Aligned>(), 16);
+    }
+
+    #[test]
+    fn v32_vehicle_helpers_resolve_and_guard_null_or_oob_gracefully() {
+        let mut map = HashMap::new();
+        map.insert("veh_set_door_shut".to_owned(), 0x04a9_da10);
+        map.insert("veh_set_tyre_burst".to_owned(), 0x04aa_1570);
+        map.insert("veh_set_window_state".to_owned(), 0x05aa_c780);
+        map.insert("veh_comp_lights_get".to_owned(), 0x04da_0df0);
+        map.insert("veh_comp_siren_get".to_owned(), 0x04ec_2d10);
+        map.insert("veh_set_light_flags_by_handle".to_owned(), 0x04aa_5710);
+        map.insert("veh_set_siren_active".to_owned(), 0x04aa_56d0);
+        let cv = ResolvedCombatVehicleSync::from_symbol_map(&map);
+        assert_eq!(cv.veh_set_door_shut, Some(0x04a9_da10));
+        assert_eq!(cv.veh_set_tyre_burst, Some(0x04aa_1570));
+        assert_eq!(cv.veh_set_window_state, Some(0x05aa_c780));
+        assert_eq!(cv.veh_comp_lights_get, Some(0x04da_0df0));
+        assert_eq!(cv.veh_comp_siren_get, Some(0x04ec_2d10));
+        assert_eq!(cv.veh_set_light_flags_by_handle, Some(0x04aa_5710));
+        assert_eq!(cv.veh_set_siren_active, Some(0x04aa_56d0));
+        assert_eq!(cv.resolved_count(), 7);
+
+        // Null base, null veh_ptr, unaligned ptr, and OOB door/wheel/window indices must all
+        // gracefully return `false` without dereferencing invalid memory.
+        let empty = ResolvedCombatVehicleSync::default();
+        unsafe {
+            assert!(!apply_vehicle_lights_comp(0, &cv, 0, vehicle_flags::HEADLIGHTS));
+            assert!(!apply_vehicle_lights_comp(0x1000_0000, &empty, 0x2000_0000, 0xFF));
+            assert!(!apply_vehicle_siren_active(0, &cv, 0, true));
+            assert!(!apply_vehicle_siren_active(0x1000_0000, &cv, 0x2000_0003, true));
+            assert!(!apply_vehicle_door_state(0x1000_0000, &cv, 0x2000_0000, 9, false, true));
+            assert!(!apply_vehicle_tyre_burst(0x1000_0000, &cv, 0x2000_0000, 9, true, true));
+            assert!(!apply_vehicle_window_state(0x1000_0000, &cv, 0x2000_0000, 9, true, true));
+        }
     }
 }

@@ -175,6 +175,7 @@ pub struct StabilityHooks {
     _sys_pause_bit1_hook: Option<CallSiteHook>,
     _focus_loss_pause_hook: Option<CallSiteHook>,
     _script_user_pause_hook: Option<CallSiteHook>,
+    _controller_disconnected_hook: Option<CallSiteHook>,
     installed_count: usize,
 }
 
@@ -201,6 +202,7 @@ impl StabilityHooks {
                 _sys_pause_bit1_hook: None,
                 _focus_loss_pause_hook: None,
                 _script_user_pause_hook: None,
+                _controller_disconnected_hook: None,
                 installed_count: 0,
             };
         }
@@ -308,6 +310,19 @@ impl StabilityHooks {
                 .inspect(|_| installed += 1)
         });
 
+        let controller_disconnected_hook = stab.controller_disconnected_check_site.and_then(|rva| {
+            let site = title_base.wrapping_add(rva);
+            unsafe {
+                CallSiteHook::install_before_skippable(
+                    site,
+                    on_before_controller_disconnected_check,
+                    0,
+                )
+            }
+            .ok()
+            .inspect(|_| installed += 1)
+        });
+
         // Clear any latched menu/user pause requests on MP attach so `fwTimer` runs live immediately.
         if let Some(rva) = stab.fn_fwtimer_end_menu_pause {
             type EndPauseFn = unsafe extern "C" fn();
@@ -324,7 +339,7 @@ impl StabilityHooks {
         crate::diag_log::log(
             "stability_hooks",
             &format!(
-                "installed={installed} ped_prune={} ent2_prune={} fwtimer_lock={} pause_live={} sys_pause_live={} focus_live={} script_pause_live={}",
+                "installed={installed} ped_prune={} ent2_prune={} fwtimer_lock={} pause_live={} sys_pause_live={} focus_live={} script_pause_live={} ctrl_popup_kill={}",
                 prune_ped_hook.is_some(),
                 prune_ent2_hook.is_some(),
                 fwtimer_lock_hook.is_some(),
@@ -332,6 +347,7 @@ impl StabilityHooks {
                 sys_pause_bit1_hook.is_some(),
                 focus_loss_pause_hook.is_some(),
                 script_user_pause_hook.is_some(),
+                controller_disconnected_hook.is_some(),
             ),
         );
 
@@ -343,6 +359,7 @@ impl StabilityHooks {
             _sys_pause_bit1_hook: sys_pause_bit1_hook,
             _focus_loss_pause_hook: focus_loss_pause_hook,
             _script_user_pause_hook: script_user_pause_hook,
+            _controller_disconnected_hook: controller_disconnected_hook,
             installed_count: installed,
         }
     }
@@ -435,4 +452,63 @@ extern "C" fn on_before_skip_mp_pause(regs: *mut HookRegs, _user: usize) {
         let r = unsafe { &mut *regs };
         r.skip_call = 1;
     });
+}
+
+/// Skippable call-site callback for `controller_disconnected_check_site` inside
+/// `GetControllerDisconnectedWarningHash(u32* out_hash)`:
+/// returning `rax = 0` + `skip_call = 1` tells ALL 4 engine callers (warning popup, Pause Menu
+/// gameplay-input lockout, and UI audio transitions) that no controller-disconnected warning is
+/// active — auto-dismissing any existing Xbox Scarlett "Controller Disconnected" popup and
+/// preventing keyboard/mouse players in MP mode from ever being interrupted, while leaving
+/// Pause Menu and real KBM/gamepad input 100% intact.
+extern "C" fn on_before_controller_disconnected_check(regs: *mut HookRegs, _user: usize) {
+    ffi_guard("asi::on_before_controller_disconnected_check", (), || {
+        if !STABILITY_MP_ACTIVE.load(Ordering::Relaxed) || regs.is_null() {
+            return;
+        }
+        // SAFETY: `regs` is our valid 16-byte aligned `HookRegs` frame.
+        let r = unsafe { &mut *regs };
+        r.rax = 0;
+        r.skip_call = 1;
+    });
+}
+
+#[cfg(test)]
+mod controller_popup_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn resolved_stability_hooks_parses_controller_disconnected_check_site() {
+        let mut map = HashMap::new();
+        map.insert("controller_disconnected_check_site".to_owned(), 0x0223_480e);
+        map.insert("pause_menu_freeze_check_site".to_owned(), 0x0087_8897);
+        let stab = ResolvedStabilityHooks::from_symbol_map(&map);
+        assert_eq!(stab.controller_disconnected_check_site, Some(0x0223_480e));
+        assert_eq!(stab.pause_menu_freeze_check_site, Some(0x0087_8897));
+        assert_eq!(stab.resolved_count(), 2);
+    }
+
+    #[test]
+    fn controller_disconnected_callback_is_sp_dormant_and_skips_in_mp() {
+        let mut regs = HookRegs {
+            rax: 1,
+            skip_call: 0,
+            ..Default::default()
+        };
+
+        // SP dormant (`STABILITY_MP_ACTIVE == false`): must leave regs untouched.
+        STABILITY_MP_ACTIVE.store(false, Ordering::SeqCst);
+        on_before_controller_disconnected_check(&raw mut regs, 0);
+        assert_eq!(regs.rax, 1);
+        assert_eq!(regs.skip_call, 0);
+
+        // MP active (`STABILITY_MP_ACTIVE == true`): must return rax = 0 & skip_call = 1.
+        STABILITY_MP_ACTIVE.store(true, Ordering::SeqCst);
+        on_before_controller_disconnected_check(&raw mut regs, 0);
+        assert_eq!(regs.rax, 0);
+        assert_eq!(regs.skip_call, 1);
+
+        STABILITY_MP_ACTIVE.store(false, Ordering::SeqCst);
+    }
 }

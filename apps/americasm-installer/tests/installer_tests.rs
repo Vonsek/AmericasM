@@ -995,6 +995,7 @@ fn shortcut_formatting_and_silent_launcher_spec_enforce_larp_mp_zero_and_isolati
         &runtime,
         &LauncherConfig {
             auto_update_on_launch: false,
+            series_s_mode: false,
         },
     )
     .unwrap();

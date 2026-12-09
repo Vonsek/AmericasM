@@ -18,6 +18,8 @@ use crate::{
 
 /// Shortcut filename placed on Desktop, Start Menu, and `<target>\Play AmericasM.lnk`.
 pub const PLAY_SHORTCUT_FILENAME: &str = "Play AmericasM.lnk";
+/// Optional Quick-Play Server Hub shortcut filename.
+pub const HUB_SHORTCUT_FILENAME: &str = "AmericasM Quick-Play Hub.lnk";
 /// Start Menu subfolder under `%APPDATA%\Microsoft\Windows\Start Menu\Programs`.
 pub const START_MENU_SUBDIR: &str = "AmericasM";
 /// Launcher preferences stored inside `<target>\data-mp\config\launcher.ini`.
@@ -496,6 +498,20 @@ pub fn format_launch_shortcut_args(target_dir: &Path) -> String {
     format!("--launch --target \"{sanitized}\"")
 }
 
+/// Formats command-line arguments for a Quick-Play Server Hub shortcut:
+/// `--hub --target "<target_dir>"`.
+pub fn format_hub_shortcut_args(target_dir: &Path) -> String {
+    let raw = target_dir.to_string_lossy();
+    let trimmed = raw.trim();
+    let safe = if trimmed.len() > 3 {
+        trimmed.trim_end_matches(['\\', '/'])
+    } else {
+        trimmed
+    };
+    let sanitized = safe.replace('"', "");
+    format!("--hub --target \"{sanitized}\"")
+}
+
 /// Builds the list of `.lnk` shortcuts to create for `target_dir` given user options and known
 /// Desktop / Start Menu roots.
 pub fn build_shortcut_specs(
@@ -540,12 +556,14 @@ pub fn build_shortcut_specs(
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LauncherConfig {
     pub auto_update_on_launch: bool,
+    pub series_s_mode: bool,
 }
 
 impl Default for LauncherConfig {
     fn default() -> Self {
         Self {
             auto_update_on_launch: true,
+            series_s_mode: false,
         }
     }
 }
@@ -563,14 +581,18 @@ pub fn read_launcher_config(target_dir: &Path) -> Result<LauncherConfig, Install
     let mut cfg = LauncherConfig::default();
     for line in text.lines() {
         let stripped = line.split(['#', ';']).next().unwrap_or("").trim();
-        if let Some((k, v)) = stripped.split_once('=')
-            && k.trim().eq_ignore_ascii_case("auto_update_on_launch")
-        {
+        if let Some((k, v)) = stripped.split_once('=') {
+            let key = k.trim();
             let val = v.trim();
-            cfg.auto_update_on_launch = matches!(
+            let truthy = matches!(
                 val.to_ascii_lowercase().as_str(),
                 "1" | "true" | "yes" | "on"
             );
+            if key.eq_ignore_ascii_case("auto_update_on_launch") {
+                cfg.auto_update_on_launch = truthy;
+            } else if key.eq_ignore_ascii_case("series_s_mode") {
+                cfg.series_s_mode = truthy;
+            }
         }
     }
     Ok(cfg)
@@ -584,12 +606,14 @@ pub fn write_launcher_config(
     validate_target_dir(target_dir)?;
     let path = target_dir.join(DATA_MP_SUBDIR).join(LAUNCHER_CONFIG_REL);
     ensure_outside_sp_data(target_dir, &path)?;
+    crate::guard_installer_mp_write_path(&path)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     let content = format!(
-        "# AmericasM Launcher Preferences (isolated in data-mp/)\r\nauto_update_on_launch={}\r\n",
-        if cfg.auto_update_on_launch { "1" } else { "0" }
+        "# AmericasM Launcher Preferences (isolated in data-mp/)\r\nauto_update_on_launch={}\r\nseries_s_mode={}\r\n",
+        if cfg.auto_update_on_launch { "1" } else { "0" },
+        if cfg.series_s_mode { "1" } else { "0" }
     );
     atomic_write(&path, content.as_bytes())?;
     Ok(path)
@@ -738,12 +762,28 @@ pub fn build_game_launch_spec_with_server(
     target_dir: &Path,
     connect_target: Option<&crate::ConnectTarget>,
 ) -> Result<GameLaunchSpec, InstallerError> {
+    build_game_launch_spec_with_options(target_dir, connect_target, false)
+}
+
+/// Builds a [`GameLaunchSpec`] with optional `AMERICASM_SERVER` direct-connect target and
+/// optional **Series S Mode** (`LARP_SERIES_S=1`, `AMERICASM_SERIES_S=1`), never touching SP `data\`.
+pub fn build_game_launch_spec_with_options(
+    target_dir: &Path,
+    connect_target: Option<&crate::ConnectTarget>,
+    series_s_mode: bool,
+) -> Result<GameLaunchSpec, InstallerError> {
     let mut spec = build_game_launch_spec(target_dir)?;
     if let Some(target) = connect_target {
         spec.env.insert(
             crate::AMERICASM_SERVER_ENV.to_owned(),
             target.to_server_addr(),
         );
+    }
+    if series_s_mode {
+        spec.env
+            .insert(crate::LARP_SERIES_S_ENV.to_owned(), "1".to_owned());
+        spec.env
+            .insert(crate::AMERICASM_SERIES_S_ENV.to_owned(), "1".to_owned());
     }
     Ok(spec)
 }

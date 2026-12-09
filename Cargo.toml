@@ -8,6 +8,8 @@ members = [
     "crates/americasm-resources",
     "crates/americasm-scripting",
     "crates/americasm-script-lua",
+    "crates/americasm-script-js",
+    "crates/americasm-script-wasm",
     "crates/americasm-vfs",
     "crates/americasm-voice",
     "crates/americasm-nui",
@@ -40,6 +42,8 @@ americasm-nui = { path = "crates/americasm-nui" }
 americasm-resources = { path = "crates/americasm-resources" }
 americasm-scripting = { path = "crates/americasm-scripting" }
 americasm-script-lua = { path = "crates/americasm-script-lua" }
+americasm-script-js = { path = "crates/americasm-script-js" }
+americasm-script-wasm = { path = "crates/americasm-script-wasm" }
 americasm-vfs = { path = "crates/americasm-vfs" }
 americasm-voice = { path = "crates/americasm-voice" }
 

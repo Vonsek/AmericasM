@@ -1161,22 +1161,30 @@ fn run_sync_job(
     if auth_manifests.is_empty() || auth_manifests.len() > MAX_SYNC_RESOURCES {
         return result;
     }
-    let mut cache = match ResourceCacheStore::open(&cache_dir, vfs_budget_bytes(profile)) {
+    let safe_cache_dir = match crate::sp_isolation::guard_mp_write_path(&cache_dir) {
+        Ok(p) => p,
+        Err(e) => {
+            result.errors.push(format!("cache path rejected: {e}"));
+            return result;
+        }
+    };
+    let mut cache = match ResourceCacheStore::open(&safe_cache_dir, vfs_budget_bytes(profile)) {
         Ok(c) => c,
         Err(e) => {
             result.errors.push(format!("cache open failed: {e}"));
             return result;
         }
     };
-    let stream_cache_dir = cache_dir
+    let raw_stream_cache_dir = safe_cache_dir
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .map_or_else(
-            || cache_dir.join("stream-cache"),
+            || safe_cache_dir.join("stream-cache"),
             default_stream_cache_dir,
         );
-    let mut stream_cache =
-        StreamLruCache::open(&stream_cache_dir, DEFAULT_STREAM_CACHE_MAX_BYTES).ok();
+    let mut stream_cache = crate::sp_isolation::guard_mp_write_path(&raw_stream_cache_dir)
+        .ok()
+        .and_then(|safe_dir| StreamLruCache::open(&safe_dir, DEFAULT_STREAM_CACHE_MAX_BYTES).ok());
     let mut cumulative_bytes: u64 = 0;
 
     for (res_name, auth_files) in &auth_manifests {

@@ -1577,3 +1577,59 @@ pattern = "E8 ?? ?? ?? ?? E8 ?? ?? ?? ?? 4C 8B 25 ?? ?? ?? ?? 4D 85 E4 0F 84 ?? 
 resolve = "rip_rel32"
 disp_offset = 13
 instr_end_offset = 17
+
+# ---------------------------------------------------------------------------
+# Xbox Scarlett "Controller Disconnected" Popup Suppression — 1/1 PE-verified
+# ---------------------------------------------------------------------------
+
+[[signatures]]
+name = "controller_disconnected_check_site"
+pattern = "56 48 83 EC 20 48 89 CE 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 84 C0 74 28 E8 ?? ?? ?? ?? 84 C0 75 1F E8 ?? ?? ?? ?? 84 C0 74 16 8B 15 ?? ?? ?? ?? 48 8D 0D ?? ?? ?? ??"
+resolve = "direct"
+offset = 14
+
+# ---------------------------------------------------------------------------
+# V3.2 Live RAGE9 Vehicle Sync Helpers (Door Shut, Tyre Burst, Windows, Lights, Siren) — 7/7 PE-verified 1/1
+# ---------------------------------------------------------------------------
+
+[[signatures]]
+name = "veh_set_door_shut"
+pattern = "41 56 56 57 53 48 83 EC 38 8B B9 9C 00 00 00 49 89 CE 44 89 C3 89 D6 89 F9 E8 ?? ?? ?? ?? 84 C0 75 17 41 0F B6 86 FA 00 00 00 83 F8 0E"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "veh_set_tyre_burst"
+pattern = "41 56 56 57 55 53 48 81 EC 10 01 00 00 89 54 24 3C 44 89 CB 44 89 C7 89 D6 8B 89 9C 00 00 00 E8 ?? ?? ?? ?? 48 85 C0 0F 84 ?? ?? ?? ??"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "veh_set_window_state"
+pattern = "56 57 53 48 83 EC 20 48 85 C9 74 4C 8B 89 9C 00 00 00 44 89 CE 44 89 C7 89 D3 E8 ?? ?? ?? ?? 48 85 C0 74 34 48 63 CF 48 8D 15 ?? ?? ?? ??"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "veh_comp_lights_get"
+pattern = "89 C8 25 00 00 3E 00 3D 00 00 04 00 75 34 81 E1 FF FF 01 00 0F AF 0D ?? ?? ?? ?? 48 8B 05 ?? ?? ?? ?? 83 C1 06 0F B7 04 48 48 3D FF FF 00 00"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "veh_comp_siren_get"
+pattern = "89 C8 25 00 00 3E 00 3D 00 00 04 00 75 3A 81 E1 FF FF 01 00 0F AF 0D ?? ?? ?? ?? 48 8B 05 ?? ?? ?? ?? 83 C1 0C 0F B7 04 48 48 3D FF FF 00 00"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "veh_set_light_flags_by_handle"
+pattern = "56 48 83 EC 30 48 8B 01 48 8B 49 08 48 89 44 24 20 48 89 4C 24 28 48 85 C0 74 69 48 8D 4C 24 20 89 D6 E8 ?? ?? ?? ?? 48 85 C0 74 58 8B 88 9C 00 00 00 E8 ?? ?? ?? ?? 48 85 C0"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "veh_set_siren_active"
+pattern = "B2 01 E8 ?? ?? ?? ?? 0F B7 5F 10 48 85 DB 74 46 4C 8B 77 08 C1 E3 03 45 31 FF 43 0F B6 44 3E 04 83 F8 02 74 19 83 F8 01 75 23 43 8B 14 3E"
+resolve = "call_rel32"
+call_offset = 2

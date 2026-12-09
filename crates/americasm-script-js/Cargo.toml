@@ -1,0 +1,16 @@
+[package]
+name = "americasm-script-js"
+description = "Sandboxed, deterministic JS-subset scripting runtime for AmericasM resources."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+americasm-proto.workspace = true
+americasm-resources.workspace = true
+americasm-scripting.workspace = true
+
+[lints]
+workspace = true

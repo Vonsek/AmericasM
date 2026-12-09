@@ -12,9 +12,11 @@ use americasm_proto::{
     BagTarget, BagValue, PlayerId, ShopZone, StateBagStore, decode_ed25519_pubkey_hex,
     verify_asi_file_with_sidecar,
 };
-use americasm_resources::{ManifestDiff, ResourceCatalog, ResourceError};
+use americasm_resources::{ManifestDiff, ResourceBundle, ResourceCatalog, ResourceError};
+use americasm_script_js::{JsSandboxConfig, JsScriptRuntime};
 use americasm_script_lua::LuaScriptRuntime;
 use americasm_script_lua::sandbox::LuaSandboxConfig;
+use americasm_script_wasm::{WasmSandboxConfig, WasmScriptRuntime};
 use americasm_scripting::{
     AceEngine, CapabilityPolicy, DbBridge, DeferralAction, EconomyBridge, HttpBridge,
     InMemoryHostApi, OutboundEvent, ResourceMetrics, RoutingBucketOp, ScriptError, ScriptEvent,
@@ -40,10 +42,55 @@ pub struct ScriptFlush {
     pub logs: Vec<(String, String)>,
 }
 
-/// Manages discovered/running server resources and their sandboxed Lua 5.4 VMs.
+/// Script engine runtime selected by `[resource].runtime` in `resource.toml` (defaults to Lua).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum ResourceRuntimeKind {
+    Lua,
+    Js,
+    Wasm,
+}
+
+fn detect_resource_runtime(bundle: &ResourceBundle) -> Result<ResourceRuntimeKind, ScriptError> {
+    let manifest_path = bundle.root_dir.join("resource.toml");
+    let Ok(text) = std::fs::read_to_string(&manifest_path) else {
+        return Ok(ResourceRuntimeKind::Lua);
+    };
+    let mut in_resource_section = false;
+    for raw in text.trim_start_matches('\u{FEFF}').lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_resource_section = line[1..line.len() - 1].trim().eq_ignore_ascii_case("resource");
+            continue;
+        }
+        if in_resource_section
+            && let Some((k, v)) = line.split_once('=')
+            && k.trim().eq_ignore_ascii_case("runtime")
+        {
+            let cleaned = v.trim().trim_matches('"').trim_matches('\'').to_ascii_lowercase();
+            return match cleaned.as_str() {
+                "" | "lua" => Ok(ResourceRuntimeKind::Lua),
+                "js" | "javascript" => Ok(ResourceRuntimeKind::Js),
+                "wasm" | "webassembly" => Ok(ResourceRuntimeKind::Wasm),
+                other => Err(ScriptError::Runtime {
+                    resource: bundle.name().to_owned(),
+                    message: format!("unsupported resource runtime '{other}' (expected lua, js, or wasm)"),
+                }),
+            };
+        }
+    }
+    Ok(ResourceRuntimeKind::Lua)
+}
+
+/// Manages discovered/running server resources and their sandboxed Lua 5.4, JS, and WASM VMs.
 pub struct ResourceManager {
     catalog: ResourceCatalog,
     runtime: LuaScriptRuntime,
+    js_runtime: JsScriptRuntime,
+    wasm_runtime: WasmScriptRuntime,
+    resource_runtimes: HashMap<String, ResourceRuntimeKind>,
     host: InMemoryHostApi,
     require_signed_resources: bool,
     trusted_signing_pubkeys: Vec<[u8; 32]>,
@@ -54,9 +101,138 @@ impl ResourceManager {
         Self {
             catalog: ResourceCatalog::new(resources_dir),
             runtime: LuaScriptRuntime::new(ScriptSide::Server, sandbox),
+            js_runtime: JsScriptRuntime::new(ScriptSide::Server, JsSandboxConfig::default()),
+            wasm_runtime: WasmScriptRuntime::new(ScriptSide::Server, WasmSandboxConfig::default()),
+            resource_runtimes: HashMap::new(),
             host: InMemoryHostApi::new(),
             require_signed_resources: false,
             trusted_signing_pubkeys: Vec::new(),
+        }
+    }
+
+    /// Returns the runtime language backing a currently loaded resource, if any.
+    pub fn resource_runtime_kind(&self, name: &str) -> Option<ResourceRuntimeKind> {
+        self.resource_runtimes.get(name).copied()
+    }
+
+    fn dispatch_event_all(&mut self, ev: &ScriptEvent) -> Result<(), ScriptError> {
+        let mut first_err: Option<ScriptError> = None;
+        if let Err(e) = self.runtime.dispatch_event(ev, &self.host) {
+            first_err = Some(e);
+        }
+
+        {
+            let lua_rt = &mut self.runtime;
+            let wasm_rt = &mut self.wasm_runtime;
+            let host = &self.host;
+            let runtimes = &self.resource_runtimes;
+            let mut bridge = |target_res: &str, export_name: &str, args: Vec<ScriptValue>| {
+                match runtimes.get(target_res).copied().unwrap_or(ResourceRuntimeKind::Lua) {
+                    ResourceRuntimeKind::Lua => lua_rt.call_export(target_res, export_name, args, host),
+                    ResourceRuntimeKind::Wasm => {
+                        wasm_rt.call_export(target_res, export_name, args, host)
+                    }
+                    ResourceRuntimeKind::Js => Err(ScriptError::ExportNotFound {
+                        resource: target_res.to_owned(),
+                        export: export_name.to_owned(),
+                    }),
+                }
+            };
+            if let Err(e) =
+                self.js_runtime
+                    .dispatch_event_with_bridge(ev, host, Some(&mut bridge))
+                && first_err.is_none()
+            {
+                first_err = Some(e);
+            }
+        }
+
+        {
+            let lua_rt = &mut self.runtime;
+            let js_rt = &mut self.js_runtime;
+            let host = &self.host;
+            let runtimes = &self.resource_runtimes;
+            let mut bridge = |target_res: &str, export_name: &str, args: Vec<ScriptValue>| {
+                match runtimes.get(target_res).copied().unwrap_or(ResourceRuntimeKind::Lua) {
+                    ResourceRuntimeKind::Lua => lua_rt.call_export(target_res, export_name, args, host),
+                    ResourceRuntimeKind::Js => {
+                        js_rt.call_export(target_res, export_name, args, host)
+                    }
+                    ResourceRuntimeKind::Wasm => Err(ScriptError::ExportNotFound {
+                        resource: target_res.to_owned(),
+                        export: export_name.to_owned(),
+                    }),
+                }
+            };
+            if let Err(e) =
+                self.wasm_runtime
+                    .dispatch_event_with_bridge(ev, host, Some(&mut bridge))
+                && first_err.is_none()
+            {
+                first_err = Some(e);
+            }
+        }
+
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    fn load_into_runtime(&mut self, bundle: &ResourceBundle) -> Result<ResourceRuntimeKind, ScriptError> {
+        let kind = detect_resource_runtime(bundle)?;
+        match kind {
+            ResourceRuntimeKind::Lua => self.runtime.load_resource(bundle, &self.host)?,
+            ResourceRuntimeKind::Js => {
+                let lua_rt = &mut self.runtime;
+                let wasm_rt = &mut self.wasm_runtime;
+                let host = &self.host;
+                let runtimes = &self.resource_runtimes;
+                let mut bridge = |target_res: &str, export_name: &str, args: Vec<ScriptValue>| {
+                    match runtimes.get(target_res).copied().unwrap_or(ResourceRuntimeKind::Lua) {
+                        ResourceRuntimeKind::Lua => {
+                            lua_rt.call_export(target_res, export_name, args, host)
+                        }
+                        ResourceRuntimeKind::Wasm => {
+                            wasm_rt.call_export(target_res, export_name, args, host)
+                        }
+                        ResourceRuntimeKind::Js => Err(ScriptError::ExportNotFound {
+                            resource: target_res.to_owned(),
+                            export: export_name.to_owned(),
+                        }),
+                    }
+                };
+                self.js_runtime
+                    .load_resource_with_bridge(bundle, host, Some(&mut bridge))?;
+            }
+            ResourceRuntimeKind::Wasm => {
+                self.wasm_runtime
+                    .load_resource_with_bridge(bundle, &self.host, None)?;
+            }
+        }
+        self.resource_runtimes.insert(bundle.name().to_owned(), kind);
+        Ok(kind)
+    }
+
+    fn unload_from_runtime(&mut self, name: &str) {
+        let kind = self
+            .resource_runtimes
+            .remove(name)
+            .unwrap_or(ResourceRuntimeKind::Lua);
+        match kind {
+            ResourceRuntimeKind::Lua => {
+                if self.runtime.unload_resource_with_host(name, &self.host).is_err() {
+                    let _ = self.host.dispose_resource(name);
+                }
+            }
+            ResourceRuntimeKind::Js => {
+                let _ = self.js_runtime.unload_resource(name);
+                let _ = self.host.dispose_resource(name);
+            }
+            ResourceRuntimeKind::Wasm => {
+                let _ = self.wasm_runtime.unload_resource(name);
+                let _ = self.host.dispose_resource(name);
+            }
         }
     }
 
@@ -188,21 +364,22 @@ impl ResourceManager {
         if self.catalog.running().is_empty() {
             return;
         }
-        let _ = self.runtime.dispatch_event(
-            &ScriptEvent {
-                name: "playerDropped".to_owned(),
-                source: None,
-                args: vec![
-                    ScriptValue::Int(i64::from(player_id.raw())),
-                    ScriptValue::Str(reason.to_owned()),
-                ],
-            },
-            &self.host,
-        );
+        let _ = self.dispatch_event_all(&ScriptEvent {
+            name: "playerDropped".to_owned(),
+            source: None,
+            args: vec![
+                ScriptValue::Int(i64::from(player_id.raw())),
+                ScriptValue::Str(reason.to_owned()),
+            ],
+        });
     }
 
     pub fn metrics(&self, resource: &str) -> Option<ResourceMetrics> {
-        self.runtime.metrics(resource)
+        match self.resource_runtimes.get(resource).copied() {
+            Some(ResourceRuntimeKind::Js) => self.js_runtime.metrics(resource),
+            Some(ResourceRuntimeKind::Wasm) => self.wasm_runtime.metrics(resource),
+            _ => self.runtime.metrics(resource),
+        }
     }
 
     /// Scans `resources_dir` for valid `resource.toml` directories.
@@ -228,19 +405,16 @@ impl ResourceManager {
                 bundle.manifest.resource.api_version,
                 bundle.manifest.capabilities,
             );
-            if let Err(err) = self.runtime.load_resource(&bundle, &self.host) {
+            if let Err(err) = self.load_into_runtime(&bundle) {
                 let _ = self.host.dispose_resource(&rname);
                 self.catalog.stop(&rname);
                 return Err(err);
             }
-            let _ = self.runtime.dispatch_event(
-                &ScriptEvent {
-                    name: "onResourceStart".to_owned(),
-                    source: None,
-                    args: vec![ScriptValue::Str(rname.clone())],
-                },
-                &self.host,
-            );
+            let _ = self.dispatch_event_all(&ScriptEvent {
+                name: "onResourceStart".to_owned(),
+                source: None,
+                args: vec![ScriptValue::Str(rname.clone())],
+            });
             started_names.push(rname);
         }
         Ok(started_names)
@@ -259,17 +433,12 @@ impl ResourceManager {
         if !self.catalog.is_running(name) {
             return Ok(false);
         }
-        let _ = self.runtime.dispatch_event(
-            &ScriptEvent {
-                name: "onResourceStop".to_owned(),
-                source: None,
-                args: vec![ScriptValue::Str(name.to_owned())],
-            },
-            &self.host,
-        );
-        if self.runtime.unload_resource_with_host(name, &self.host).is_err() {
-            let _ = self.host.dispose_resource(name);
-        }
+        let _ = self.dispatch_event_all(&ScriptEvent {
+            name: "onResourceStop".to_owned(),
+            source: None,
+            args: vec![ScriptValue::Str(name.to_owned())],
+        });
+        self.unload_from_runtime(name);
         self.catalog.stop(name);
         Ok(true)
     }
@@ -281,17 +450,12 @@ impl ResourceManager {
             let _ = self.catalog.refresh();
         }
         if self.catalog.is_running(name) {
-            let _ = self.runtime.dispatch_event(
-                &ScriptEvent {
-                    name: "onResourceStop".to_owned(),
-                    source: None,
-                    args: vec![ScriptValue::Str(name.to_owned())],
-                },
-                &self.host,
-            );
-            if self.runtime.unload_resource_with_host(name, &self.host).is_err() {
-                let _ = self.host.dispose_resource(name);
-            }
+            let _ = self.dispatch_event_all(&ScriptEvent {
+                name: "onResourceStop".to_owned(),
+                source: None,
+                args: vec![ScriptValue::Str(name.to_owned())],
+            });
+            self.unload_from_runtime(name);
         }
         let (bundle, diff) = self.catalog.reload_resource(name)?;
         self.host.register_resource_capabilities(
@@ -299,19 +463,16 @@ impl ResourceManager {
             bundle.manifest.resource.api_version,
             bundle.manifest.capabilities,
         );
-        if let Err(err) = self.runtime.load_resource(&bundle, &self.host) {
+        if let Err(err) = self.load_into_runtime(&bundle) {
             let _ = self.host.dispose_resource(name);
             self.catalog.stop(name);
             return Err(err);
         }
-        let _ = self.runtime.dispatch_event(
-            &ScriptEvent {
-                name: "onResourceStart".to_owned(),
-                source: None,
-                args: vec![ScriptValue::Str(name.to_owned())],
-            },
-            &self.host,
-        );
+        let _ = self.dispatch_event_all(&ScriptEvent {
+            name: "onResourceStart".to_owned(),
+            source: None,
+            args: vec![ScriptValue::Str(name.to_owned())],
+        });
         Ok(diff)
     }
 
@@ -407,14 +568,11 @@ impl ResourceManager {
                 }
             }
         };
-        self.runtime.dispatch_event(
-            &ScriptEvent {
-                name: name.to_owned(),
-                source: Some(sender_id),
-                args,
-            },
-            &self.host,
-        )
+        self.dispatch_event_all(&ScriptEvent {
+            name: name.to_owned(),
+            source: Some(sender_id),
+            args,
+        })
     }
 
     /// Dispatches a server-side hook event (such as `OnSuspiciousAction`, `OnEntityCreating`,
@@ -447,39 +605,97 @@ impl ResourceManager {
         self.runtime.tick(dt_ms, &self.host)
     }
 
-    /// Calls an exported Lua function directly (useful for integration tests & server hooks).
+    /// Calls an exported Lua, JS, or WASM function directly (enabling cross-language calls).
     pub fn call_export(
         &mut self,
         resource: &str,
         export: &str,
         args: Vec<ScriptValue>,
     ) -> Result<ScriptValue, ScriptError> {
-        self.runtime.call_export(resource, export, args, &self.host)
+        let kind = self
+            .resource_runtimes
+            .get(resource)
+            .copied()
+            .unwrap_or(ResourceRuntimeKind::Lua);
+        match kind {
+            ResourceRuntimeKind::Lua => self.runtime.call_export(resource, export, args, &self.host),
+            ResourceRuntimeKind::Js => {
+                let lua_rt = &mut self.runtime;
+                let wasm_rt = &mut self.wasm_runtime;
+                let host = &self.host;
+                let runtimes = &self.resource_runtimes;
+                let mut bridge = |target_res: &str, export_name: &str, cb_args: Vec<ScriptValue>| {
+                    match runtimes.get(target_res).copied().unwrap_or(ResourceRuntimeKind::Lua) {
+                        ResourceRuntimeKind::Lua => {
+                            lua_rt.call_export(target_res, export_name, cb_args, host)
+                        }
+                        ResourceRuntimeKind::Wasm => {
+                            wasm_rt.call_export(target_res, export_name, cb_args, host)
+                        }
+                        ResourceRuntimeKind::Js => Err(ScriptError::ExportNotFound {
+                            resource: target_res.to_owned(),
+                            export: export_name.to_owned(),
+                        }),
+                    }
+                };
+                self.js_runtime
+                    .call_export_with_bridge(resource, export, args, host, Some(&mut bridge))
+            }
+            ResourceRuntimeKind::Wasm => {
+                let lua_rt = &mut self.runtime;
+                let js_rt = &mut self.js_runtime;
+                let host = &self.host;
+                let runtimes = &self.resource_runtimes;
+                let mut bridge = |target_res: &str, export_name: &str, cb_args: Vec<ScriptValue>| {
+                    match runtimes.get(target_res).copied().unwrap_or(ResourceRuntimeKind::Lua) {
+                        ResourceRuntimeKind::Lua => {
+                            lua_rt.call_export(target_res, export_name, cb_args, host)
+                        }
+                        ResourceRuntimeKind::Js => {
+                            js_rt.call_export(target_res, export_name, cb_args, host)
+                        }
+                        ResourceRuntimeKind::Wasm => Err(ScriptError::ExportNotFound {
+                            resource: target_res.to_owned(),
+                            export: export_name.to_owned(),
+                        }),
+                    }
+                };
+                self.wasm_runtime
+                    .call_export_with_bridge(resource, export, args, host, Some(&mut bridge))
+            }
+        }
     }
 
     /// Drains queued script logs, outbound events, and coalesced dirty State Bag writes.
     pub fn drain_flush(&mut self) -> ScriptFlush {
         let logs = self.host.drain_logs();
         let mut outbound_events = self.host.drain_outbound_events();
-        // Dispatch any queued Local events immediately across loaded resources (single hop).
+        // Dispatch queued Local events across all loaded runtimes (up to 4 bounded hops so
+        // cross-language event chains like WASM -> JS -> Lua complete deterministically without cycles).
         let mut remaining_outbound = Vec::new();
-        for ev in outbound_events.drain(..) {
-            if let OutboundEvent::Local { name, args, .. } = ev {
-                let _ = self.runtime.dispatch_event(
-                    &ScriptEvent {
-                        name,
-                        source: None,
-                        args,
-                    },
-                    &self.host,
-                );
-            } else {
-                remaining_outbound.push(ev);
+        for _hop in 0..4 {
+            let mut local_hop = Vec::new();
+            for ev in outbound_events.drain(..) {
+                if let OutboundEvent::Local { name, args, .. } = ev {
+                    local_hop.push((name, args));
+                } else {
+                    remaining_outbound.push(ev);
+                }
             }
+            if local_hop.is_empty() {
+                break;
+            }
+            for (name, args) in local_hop {
+                let _ = self.dispatch_event_all(&ScriptEvent {
+                    name,
+                    source: None,
+                    args,
+                });
+            }
+            outbound_events = self.host.drain_outbound_events();
         }
         remaining_outbound.extend(
-            self.host
-                .drain_outbound_events()
+            outbound_events
                 .into_iter()
                 .filter(|e| !matches!(e, OutboundEvent::Local { .. })),
         );

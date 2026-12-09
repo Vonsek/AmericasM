@@ -206,20 +206,22 @@ impl KeybindRegistry {
 
     /// Atomically writes `<data-mp>\keybinds.json` when a storage path is configured.
     pub fn save(&self) -> io::Result<()> {
-        let Some(path) = self.storage_path.as_deref() else {
+        let Some(raw_path) = self.storage_path.as_deref() else {
             return Ok(());
         };
+        let path = crate::sp_isolation::guard_mp_write_path_io(raw_path)?;
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
             fs::create_dir_all(parent)?;
         }
         let tmp = path.with_extension("json.tmp");
+        let tmp = crate::sp_isolation::guard_mp_write_path_io(&tmp)?;
         fs::write(&tmp, self.to_json())?;
         if path.exists() {
-            let _ = fs::remove_file(path);
+            let _ = fs::remove_file(&path);
         }
-        fs::rename(&tmp, path)
+        fs::rename(&tmp, &path)
     }
 
     /// Merges saved keybinds from JSON text, ignoring malformed or reserved entries cleanly.

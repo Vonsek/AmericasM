@@ -19,6 +19,7 @@ pub mod overlay_input;
 pub mod overlay_ui;
 pub mod pause_ui;
 pub mod runtime;
+pub mod sp_isolation;
 pub mod stability_hooks;
 pub mod story_purge;
 pub mod world_sync;

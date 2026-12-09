@@ -167,15 +167,19 @@ impl ClientNetdumpRecorder {
     /// Returns `(written_path, record_count)`.
     pub fn stop_and_write(&mut self, data_mp_dir: &Path) -> io::Result<(PathBuf, usize)> {
         self.active = false;
-        let dir = data_mp_dir.join(NETDUMPS_SUBDIR);
+        let dir = crate::sp_isolation::guard_mp_write_path_io(&data_mp_dir.join(NETDUMPS_SUBDIR))?;
         fs::create_dir_all(&dir)?;
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        let path = dir.join(format!("capture-{ts}.ampcap"));
+        let path = crate::sp_isolation::guard_mp_write_path_io(
+            &dir.join(format!("capture-{ts}.ampcap")),
+        )?;
         let bytes = self.encode_ampcap();
         let count = self.ring.len();
-        let tmp = dir.join(format!("capture-{ts}.ampcap.tmp"));
+        let tmp = crate::sp_isolation::guard_mp_write_path_io(
+            &dir.join(format!("capture-{ts}.ampcap.tmp")),
+        )?;
         fs::write(&tmp, &bytes)?;
         if path.exists() {
             let _ = fs::remove_file(&path);

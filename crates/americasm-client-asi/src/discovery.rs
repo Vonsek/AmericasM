@@ -343,7 +343,14 @@ pub struct ResolvedCombatVehicleSync {
     pub veh_comp_doors_get: Option<usize>,
     pub veh_door_find_by_id: Option<usize>,
     pub veh_set_door_open: Option<usize>,
+    pub veh_set_door_shut: Option<usize>,
     pub veh_door_set_open_ratio: Option<usize>,
+    pub veh_set_tyre_burst: Option<usize>,
+    pub veh_set_window_state: Option<usize>,
+    pub veh_comp_lights_get: Option<usize>,
+    pub veh_comp_siren_get: Option<usize>,
+    pub veh_set_light_flags_by_handle: Option<usize>,
+    pub veh_set_siren_active: Option<usize>,
     pub veh_comp_damage_get: Option<usize>,
     pub veh_get_part_damage: Option<usize>,
     pub veh_part_get_health: Option<usize>,
@@ -390,7 +397,14 @@ impl ResolvedCombatVehicleSync {
             veh_comp_doors_get: get(&["veh_comp_doors_get"]),
             veh_door_find_by_id: get(&["veh_door_find_by_id"]),
             veh_set_door_open: get(&["veh_set_door_open"]),
+            veh_set_door_shut: get(&["veh_set_door_shut"]),
             veh_door_set_open_ratio: get(&["veh_door_set_open_ratio"]),
+            veh_set_tyre_burst: get(&["veh_set_tyre_burst"]),
+            veh_set_window_state: get(&["veh_set_window_state"]),
+            veh_comp_lights_get: get(&["veh_comp_lights_get"]),
+            veh_comp_siren_get: get(&["veh_comp_siren_get"]),
+            veh_set_light_flags_by_handle: get(&["veh_set_light_flags_by_handle"]),
+            veh_set_siren_active: get(&["veh_set_siren_active"]),
             veh_comp_damage_get: get(&["veh_comp_damage_get"]),
             veh_get_part_damage: get(&["veh_get_part_damage"]),
             veh_part_get_health: get(&["veh_part_get_health"]),
@@ -412,9 +426,9 @@ impl ResolvedCombatVehicleSync {
         Self::from_symbol_map(&map)
     }
 
-    /// Counts how many Group 2 & Group 3 symbols resolved cleanly.
+    /// Counts how many Group 2 & Group 3 + V3.2 vehicle symbols resolved cleanly.
     pub const fn resolved_count(&self) -> usize {
-        let opts: [Option<usize>; 39] = [
+        let opts: [Option<usize>; 46] = [
             self.ped_comp_weapon_get,
             self.ped_get_equipped_weapon_in_slot,
             self.weapon_info_get,
@@ -441,7 +455,14 @@ impl ResolvedCombatVehicleSync {
             self.veh_comp_doors_get,
             self.veh_door_find_by_id,
             self.veh_set_door_open,
+            self.veh_set_door_shut,
             self.veh_door_set_open_ratio,
+            self.veh_set_tyre_burst,
+            self.veh_set_window_state,
+            self.veh_comp_lights_get,
+            self.veh_comp_siren_get,
+            self.veh_set_light_flags_by_handle,
+            self.veh_set_siren_active,
             self.veh_comp_damage_get,
             self.veh_get_part_damage,
             self.veh_part_get_health,
@@ -895,6 +916,8 @@ pub struct ResolvedStabilityHooks {
     pub fn_fwtimer_end_menu_pause: Option<usize>,
     pub fn_fwtimer_end_user_pause: Option<usize>,
     pub g_fwtimer_req_menu_pause: Option<usize>,
+    // Xbox Scarlett "Controller Disconnected" popup & gameplay-input lockout suppression.
+    pub controller_disconnected_check_site: Option<usize>,
 }
 
 impl ResolvedStabilityHooks {
@@ -916,6 +939,7 @@ impl ResolvedStabilityHooks {
             fn_fwtimer_end_menu_pause: get("fn_fwtimer_end_menu_pause"),
             fn_fwtimer_end_user_pause: get("fn_fwtimer_end_user_pause"),
             g_fwtimer_req_menu_pause: get("g_fwtimer_req_menu_pause"),
+            controller_disconnected_check_site: get("controller_disconnected_check_site"),
         }
     }
 
@@ -925,9 +949,9 @@ impl ResolvedStabilityHooks {
         Self::from_symbol_map(&map)
     }
 
-    /// Counts how many of the 14 stability & non-freezing MP pause symbols resolved cleanly.
+    /// Counts how many of the 15 stability, non-freezing MP pause, & controller-popup symbols resolved cleanly.
     pub const fn resolved_count(&self) -> usize {
-        let opts: [Option<usize>; 14] = [
+        let opts: [Option<usize>; 15] = [
             self.prune_ped_slots_site,
             self.prune_ent2_slots_site,
             self.fwtimer_update_lock_site,
@@ -942,6 +966,7 @@ impl ResolvedStabilityHooks {
             self.fn_fwtimer_end_menu_pause,
             self.fn_fwtimer_end_user_pause,
             self.g_fwtimer_req_menu_pause,
+            self.controller_disconnected_check_site,
         ];
         let mut n = 0usize;
         let mut i = 0usize;

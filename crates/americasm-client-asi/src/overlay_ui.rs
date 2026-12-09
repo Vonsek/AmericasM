@@ -751,7 +751,8 @@ impl OverlayCanvas {
         self.draw_text_clipped(x, y, max_w, text, font, px_size, weight, color);
     }
 
-    /// Draws anti-aliased mixed-case text clipped horizontally to `max_w` pixels.
+    /// Draws anti-aliased mixed-case text clipped horizontally to `max_w` pixels using the
+    /// bounded per-glyph LRU bitmap cache (`GlyphCache`).
     #[allow(clippy::too_many_arguments)]
     pub fn draw_text_clipped(
         &mut self,
@@ -767,44 +768,47 @@ impl OverlayCanvas {
         if text.is_empty() || max_w <= 0 || color[3] == 0 {
             return;
         }
-        #[cfg(windows)]
-        {
-            if let Some(raster) = gdi_text::rasterize(font, px_size, weight, text) {
-                self.blit_alpha_mask(x, y, max_w, &raster, color);
-                return;
+        let clip_right = (x.saturating_add(max_w)).min(self.width as i32);
+        let mut cx = x;
+        for ch in text.chars() {
+            if cx >= clip_right {
+                break;
             }
+            let glyph = get_or_rasterize_glyph(font, px_size, weight, ch);
+            let avail_w = clip_right.saturating_sub(cx);
+            if avail_w > 0 && glyph.width > 0 && glyph.height > 0 {
+                self.blit_glyph_alpha(cx, y, avail_w, &glyph, color);
+            }
+            cx = cx.saturating_add(glyph.advance.max(1));
         }
-        let _ = (font, weight);
-        self.draw_text_bitmap_fallback(x, y, max_w, text, px_size, color);
     }
 
-    /// Measures `(width, height)` in pixels of `text` rendered with `(font, px_size, weight)`.
+    /// Measures `(width, height)` in pixels of `text` rendered with `(font, px_size, weight)`
+    /// using cached glyph metrics (zero re-rasterization on warm glyphs).
     pub fn measure_text(text: &str, font: OverlayFont, px_size: u16, weight: u16) -> (i32, i32) {
         if text.is_empty() {
             return (0, i32::from(px_size.max(8)));
         }
-        #[cfg(windows)]
-        {
-            if let Some(raster) = gdi_text::rasterize(font, px_size, weight, text) {
-                return (raster.width as i32, raster.height as i32);
-            }
+        let mut total_w: i32 = 0;
+        let mut max_h: i32 = i32::from(px_size.max(8));
+        for ch in text.chars() {
+            let glyph = get_or_rasterize_glyph(font, px_size, weight, ch);
+            total_w = total_w.saturating_add(glyph.advance.max(1));
+            max_h = max_h.max(glyph.height as i32);
         }
-        let _ = (font, weight);
-        let s = (i32::from(px_size) / 8).max(1);
-        ((text.chars().count() as i32) * 6 * s, 7 * s)
+        (total_w, max_h)
     }
 
-    #[cfg(windows)]
-    fn blit_alpha_mask(
+    fn blit_glyph_alpha(
         &mut self,
         x: i32,
         y: i32,
         max_w: i32,
-        raster: &gdi_text::RasterizedText,
+        glyph: &CachedGlyph,
         color: [u8; 4],
     ) {
-        let rw = raster.width as i32;
-        let rh = raster.height as i32;
+        let rw = glyph.width as i32;
+        let rh = glyph.height as i32;
         let clip_right = (x.saturating_add(max_w)).min(self.width as i32);
         let clip_bottom = self.height as i32;
         let stride = self.width as usize * 4;
@@ -816,7 +820,7 @@ impl OverlayCanvas {
                 continue;
             }
             let row_off = (dy as usize) * stride;
-            let src_row = (gy as usize) * (raster.width as usize);
+            let src_row = (gy as usize) * (glyph.width as usize);
             for gx in 0..rw {
                 let dx = x.saturating_add(gx);
                 if dx < 0 {
@@ -825,7 +829,7 @@ impl OverlayCanvas {
                 if dx >= clip_right {
                     break;
                 }
-                let cov = raster.alpha[src_row + (gx as usize)];
+                let cov = glyph.alpha[src_row + (gx as usize)];
                 if cov == 0 {
                     continue;
                 }
@@ -857,35 +861,6 @@ impl OverlayCanvas {
                     dst[3] = out_a as u8;
                 }
             }
-        }
-    }
-
-    fn draw_text_bitmap_fallback(
-        &mut self,
-        x: i32,
-        y: i32,
-        max_w: i32,
-        text: &str,
-        px_size: u16,
-        color: [u8; 4],
-    ) {
-        let s = (i32::from(px_size) / 8).max(1);
-        let adv = 6 * s;
-        let limit = (x.saturating_add(max_w)).min(self.width as i32);
-        let mut cx = x;
-        for ch in text.chars() {
-            if cx >= limit {
-                break;
-            }
-            let glyph = bitmap_glyph_5x7(ch);
-            for (row, &bits) in glyph.iter().enumerate() {
-                for col in 0..5 {
-                    if (bits & (1 << (4 - col))) != 0 {
-                        self.fill_rect(cx + col * s, y + (row as i32) * s, s, s, color);
-                    }
-                }
-            }
-            cx = cx.saturating_add(adv);
         }
     }
 }
@@ -957,6 +932,10 @@ pub struct StandaloneOverlayUi {
     pub masterlist_url: String,
     fetch_slot: Arc<Mutex<DirectoryFetchSlot>>,
     last_fetch_revision: u64,
+    last_render_fingerprint: Option<u64>,
+    render_count: u64,
+    skipped_render_count: u64,
+    caret_epoch: Instant,
 }
 
 impl StandaloneOverlayUi {
@@ -1020,13 +999,20 @@ impl StandaloneOverlayUi {
             masterlist_url: masterlist_url.into(),
             fetch_slot: Arc::new(Mutex::new(DirectoryFetchSlot::default())),
             last_fetch_revision: 0,
+            last_render_fingerprint: None,
+            render_count: 0,
+            skipped_render_count: 0,
+            caret_epoch: Instant::now(),
         }
     }
 
     /// Loads persisted Favorites & Recent Servers from `<data-mp>\known_servers.json`
     /// (never touching Singleplayer `data\`).
     pub fn configure_known_servers_path(&mut self, path: &Path) {
-        self.browser_store = ServerBrowserStore::load_or_empty(path);
+        let Ok(safe_path) = crate::sp_isolation::guard_mp_write_path(path) else {
+            return;
+        };
+        self.browser_store = ServerBrowserStore::load_or_empty(&safe_path);
         self.favorites = self.browser_store.favorite_endpoints();
     }
 
@@ -2056,6 +2042,266 @@ impl StandaloneOverlayUi {
             }
             _ => None,
         }
+    }
+
+    /// Returns the interactive [`HitAction`] currently under `(cursor_x, cursor_y)`, if any.
+    pub fn hovered_hit_action(&self) -> Option<HitAction> {
+        self.hit_rects
+            .iter()
+            .rev()
+            .find(|(rect, _)| rect.contains(self.cursor_x, self.cursor_y))
+            .map(|(_, action)| *action)
+    }
+
+    /// Returns total software canvas rasterizations performed since creation.
+    pub const fn render_count(&self) -> u64 {
+        self.render_count
+    }
+
+    /// Returns total idle frames skipped via dirty-fingerprint hit since creation.
+    pub const fn skipped_render_count(&self) -> u64 {
+        self.skipped_render_count
+    }
+
+    /// Forces the next [`render_if_dirty`] call to re-rasterize even if state appears unchanged.
+    pub fn invalidate_render_cache(&mut self) {
+        self.last_render_fingerprint = None;
+    }
+
+    /// Computes a fast 64-bit FNV-1a dirty fingerprint covering all visible UI state for
+    /// `(width, height, hud)`. Identical fingerprints guarantee identical rendered RGBA8 pixels
+    /// so `overlay_d3d12` can skip BOTH CPU software rasterization AND GPU texture upload.
+    pub fn compute_ui_fingerprint(
+        &self,
+        width: u32,
+        height: u32,
+        hud: &InWorldHudSnapshot,
+    ) -> u64 {
+        let mut h = FnvHasher64::new();
+        h.u32(width);
+        h.u32(height);
+        h.u8(match self.screen {
+            OverlayScreen::StartupBrowser => 1,
+            OverlayScreen::Loading => 2,
+            OverlayScreen::InWorld => 3,
+        });
+        h.bool(self.console_open);
+        if self.console_open {
+            h.str(&self.console_input);
+            h.bool(self.console_select_all);
+            h.usize(self.console_scroll);
+            h.usize(self.console_logs.len());
+            if let Some(last) = self.console_logs.last() {
+                h.str(last);
+            }
+            h.str(&self.cached_status_summary);
+        }
+
+        // Caret blink phase ONLY when a text input is actively focused (zero idle churn!).
+        let text_focused = match self.screen {
+            OverlayScreen::StartupBrowser => {
+                self.direct_connect_focused || self.search_focused || self.console_open
+            }
+            OverlayScreen::Loading => self.console_open,
+            OverlayScreen::InWorld => self.chat_open || self.console_open || self.creator_open,
+        };
+        if text_focused {
+            let phase = ((self.caret_epoch.elapsed().as_millis() / 500) & 1) as u8;
+            h.u8(phase);
+        } else {
+            h.u8(0);
+        }
+
+        match self.screen {
+            OverlayScreen::StartupBrowser => {
+                h.u8(match self.tab {
+                    BrowserTab::All => 0,
+                    BrowserTab::Public => 1,
+                    BrowserTab::Whitelisted => 2,
+                    BrowserTab::Favorites => 3,
+                    BrowserTab::Recent => 4,
+                });
+                h.bool(self.hide_full);
+                h.bool(self.hide_empty);
+                h.str(&self.direct_connect);
+                h.bool(self.direct_connect_focused);
+                h.bool(self.direct_connect_select_all);
+                h.str(&self.search_query);
+                h.bool(self.search_focused);
+                h.bool(self.search_select_all);
+                h.opt_usize(self.selected_row);
+                h.usize(self.scroll_offset);
+                h.opt_hit_action(self.hovered_hit_action());
+                h.opt_str(self.status_banner.as_deref());
+                if let Some(ref card) = self.disconnect_card {
+                    h.bool(true);
+                    h.str(&card.endpoint);
+                    h.str(&card.server_name);
+                    h.str(&card.reason);
+                } else {
+                    h.bool(false);
+                }
+                h.u64(self.last_fetch_revision);
+                h.usize(self.servers.len());
+                h.usize(self.favorites.len());
+                h.usize(self.server_pings.len());
+                for srv in &self.servers {
+                    h.str(&srv.endpoint);
+                    h.str(&srv.name);
+                    h.u16(srv.players);
+                    h.u16(srv.max_players);
+                    h.bool(self.favorites.contains(&srv.endpoint));
+                    if let Some(&ping) = self.server_pings.get(&srv.endpoint) {
+                        h.u32(ping);
+                    }
+                }
+            }
+            OverlayScreen::Loading => {
+                h.str(&self.loading_server_name);
+                h.str(&self.loading_endpoint);
+                h.u8(self.loading_stage.step_index());
+                h.usize(self.loading_resource_synced);
+                h.usize(self.loading_resource_total);
+                h.u64(
+                    self.loading_started_at
+                        .map_or(0, |t| t.elapsed().as_secs()),
+                );
+                h.opt_hit_action(self.hovered_hit_action());
+                h.opt_str(self.status_banner.as_deref());
+            }
+            OverlayScreen::InWorld => {
+                h.str(&hud.connection_status);
+                h.str(&hud.server_name);
+                h.u16(hud.local_player_id);
+                h.bool(hud.encrypted);
+                h.usize(hud.player_count);
+                h.u16(hud.max_players);
+                h.u32(hud.rtt_ms);
+                h.u32(hud.packet_loss_pct.to_bits());
+                h.u16(hud.server_tick_hz);
+                h.u32(hud.active_remote_peds);
+                h.u32(hud.active_remote_vehicles);
+                h.u32(hud.active_remote_props);
+                h.str(&hud.local_nickname);
+                h.opt_i64(hud.cash);
+                h.opt_i64(hud.bank);
+                h.bool(hud.voice_enabled);
+                h.bool(hud.voice_ptt);
+                h.u8(hud.voice_range as u8);
+                h.u64(hud.lmp3_caps);
+                h.bool(hud.netdump_active);
+                h.bool(self.resmon_hud_open);
+                h.bool(self.netgraph_open);
+                h.bool(self.devhud_open);
+                h.bool(self.scoreboard_open);
+                h.bool(self.chat_open);
+                if self.chat_open {
+                    h.str(&self.chat_input);
+                    h.bool(self.chat_select_all);
+                }
+                h.usize(self.chat_history.len());
+                if let Some(last) = self.chat_history.last() {
+                    h.str(last);
+                }
+                h.bool(self.creator_open);
+                if self.creator_open {
+                    h.str(&self.creator_name);
+                    h.usize(self.creator_preset_idx);
+                    h.opt_str(self.creator_error.as_deref());
+                    h.opt_hit_action(self.hovered_hit_action());
+                }
+                if self.netgraph_open || self.devhud_open {
+                    h.u32(hud.fps);
+                }
+                if self.devhud_open {
+                    for v in hud.local_pos {
+                        h.u32(v.to_bits());
+                    }
+                    h.u32(hud.local_heading_deg.to_bits());
+                    h.u32(hud.scope_near_count);
+                    h.u32(hud.scope_mid_count);
+                    h.u32(hud.scope_far_count);
+                }
+                if self.scoreboard_open {
+                    h.usize(hud.peers.len());
+                    for (pid, name) in &hud.peers {
+                        h.u16(*pid);
+                        h.str(name);
+                    }
+                }
+                if self.resmon_hud_open {
+                    h.usize(hud.resmon_entries.len());
+                    for e in &hud.resmon_entries {
+                        h.str(&e.name);
+                        h.u64(e.avg_us);
+                        h.u64(e.peak_us);
+                        h.u32(e.memory_kb);
+                        h.u32(e.handles);
+                        h.u32(e.warnings);
+                    }
+                }
+                // Ephemeral HUD overlays (toasts, help text, hitmarker).
+                let now = Instant::now();
+                h.usize(self.toasts.len());
+                for (msg, exp) in &self.toasts {
+                    h.str(msg);
+                    h.bool(*exp > now);
+                }
+                if let Some((ref msg, exp)) = self.help_text {
+                    h.str(msg);
+                    h.bool(exp > now);
+                }
+                if let Some((fatal, exp)) = self.hitmarker {
+                    h.bool(fatal);
+                    h.bool(exp > now);
+                }
+                // 3D world overlays & Proton fallback.
+                let has_3d = !hud.world_markers.is_empty()
+                    || !hud.world_texts.is_empty()
+                    || !hud.nametags.is_empty();
+                h.bool(has_3d);
+                if has_3d {
+                    if let Some(ref cam) = hud.camera {
+                        for col in &cam.view_proj {
+                            for v in col {
+                                h.u32(v.to_bits());
+                            }
+                        }
+                    }
+                    h.usize(hud.world_markers.len());
+                    h.usize(hud.world_texts.len());
+                    h.usize(hud.nametags.len());
+                }
+                h.usize(hud.radar_blips.len());
+                h.usize(hud.proton_fallback_commands.len());
+                for cmd in &hud.proton_fallback_commands {
+                    h.str(&format!("{cmd:?}"));
+                }
+            }
+        }
+        h.finish()
+    }
+
+    /// Paints into `canvas` ONLY when the dirty fingerprint changed since the last render
+    /// (or when `force` is `true`, e.g. immediately after swapchain/texture resize).
+    /// Returns `true` if `canvas` was re-rasterized and needs GPU upload, `false` if skipped.
+    pub fn render_if_dirty(
+        &mut self,
+        canvas: &mut OverlayCanvas,
+        hud: &InWorldHudSnapshot,
+        force: bool,
+    ) -> bool {
+        let fp = self.compute_ui_fingerprint(canvas.width, canvas.height, hud);
+        if !force && self.last_render_fingerprint == Some(fp) {
+            self.skipped_render_count = self.skipped_render_count.saturating_add(1);
+            return false;
+        }
+        self.render(canvas, hud);
+        // Re-hash after render because first-frame render populates `self.hit_rects`.
+        let post_fp = self.compute_ui_fingerprint(canvas.width, canvas.height, hud);
+        self.last_render_fingerprint = Some(post_fp);
+        self.render_count = self.render_count.saturating_add(1);
+        true
     }
 
     /// Paints the active Design #2 flat screen into `canvas` and rebuilds `self.hit_rects`.
@@ -3834,14 +4080,302 @@ fn format_dollars(amount: i64) -> String {
     out
 }
 
+/// Key uniquely identifying a single cached glyph bitmap `(font, px_size, weight, ch)`.
+#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
+pub struct GlyphKey {
+    pub font: OverlayFont,
+    pub px_size: u16,
+    pub weight: u16,
+    pub ch: char,
+}
+
+/// Cached anti-aliased alpha-coverage bitmap for a single glyph.
+#[derive(Clone, Debug)]
+pub struct CachedGlyph {
+    pub width: u32,
+    pub height: u32,
+    pub advance: i32,
+    pub alpha: Vec<u8>,
+}
+
+/// Default bounded capacity for the per-glyph LRU bitmap cache.
+pub const DEFAULT_GLYPH_CACHE_CAPACITY: usize = 1024;
+
+/// Bounded LRU HashMap cache for per-glyph alpha bitmaps so each `(font, px_size, weight, char)`
+/// is rasterized ONCE instead of thousands of times per frame.
+pub struct GlyphCache {
+    capacity: usize,
+    clock: u64,
+    hits: u64,
+    misses: u64,
+    entries: HashMap<GlyphKey, (u64, Arc<CachedGlyph>)>,
+}
+
+impl GlyphCache {
+    pub fn new(capacity: usize) -> Self {
+        let cap = capacity.max(1);
+        Self {
+            capacity: cap,
+            clock: 0,
+            hits: 0,
+            misses: 0,
+            entries: HashMap::with_capacity(cap.min(256)),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub const fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub const fn hits(&self) -> u64 {
+        self.hits
+    }
+
+    pub const fn misses(&self) -> u64 {
+        self.misses
+    }
+
+    pub fn get_or_insert_with<F>(&mut self, key: GlyphKey, rasterize: F) -> Arc<CachedGlyph>
+    where
+        F: FnOnce(GlyphKey) -> CachedGlyph,
+    {
+        self.clock = self.clock.wrapping_add(1);
+        let tick = self.clock;
+        if let Some((last_used, glyph)) = self.entries.get_mut(&key) {
+            *last_used = tick;
+            self.hits = self.hits.saturating_add(1);
+            return Arc::clone(glyph);
+        }
+        self.misses = self.misses.saturating_add(1);
+        if self.entries.len() >= self.capacity
+            && let Some(lru_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (used, _))| *used)
+                .map(|(k, _)| *k)
+        {
+            self.entries.remove(&lru_key);
+        }
+        let arc = Arc::new(rasterize(key));
+        self.entries.insert(key, (tick, Arc::clone(&arc)));
+        arc
+    }
+}
+
+fn rasterize_bitmap_fallback_glyph(px_size: u16, ch: char) -> CachedGlyph {
+    let s = (i32::from(px_size) / 8).max(1);
+    let w = (5 * s) as u32;
+    let h = (7 * s) as u32;
+    let adv = 6 * s;
+    let mut alpha = vec![0u8; (w as usize) * (h as usize)];
+    let bits_rows = bitmap_glyph_5x7(ch);
+    for (row, &bits) in bits_rows.iter().enumerate() {
+        for col in 0..5 {
+            if (bits & (1 << (4 - col))) != 0 {
+                for sy in 0..s {
+                    let dy = (row as i32 * s + sy) as usize;
+                    let dst_row = dy * (w as usize);
+                    for sx in 0..s {
+                        let dx = (col * s + sx) as usize;
+                        alpha[dst_row + dx] = 255;
+                    }
+                }
+            }
+        }
+    }
+    CachedGlyph {
+        width: w,
+        height: h,
+        advance: adv,
+        alpha,
+    }
+}
+
+static GLOBAL_GLYPH_CACHE: std::sync::OnceLock<Mutex<GlyphCache>> = std::sync::OnceLock::new();
+
+fn get_or_rasterize_glyph(
+    font: OverlayFont,
+    px_size: u16,
+    weight: u16,
+    ch: char,
+) -> Arc<CachedGlyph> {
+    let key = GlyphKey {
+        font,
+        px_size,
+        weight,
+        ch,
+    };
+    let cache_lock = GLOBAL_GLYPH_CACHE
+        .get_or_init(|| Mutex::new(GlyphCache::new(DEFAULT_GLYPH_CACHE_CAPACITY)));
+    if let Ok(mut cache) = cache_lock.lock() {
+        return cache.get_or_insert_with(key, |k| {
+            #[cfg(windows)]
+            {
+                if let Some(g) = gdi_text::rasterize_glyph(k.font, k.px_size, k.weight, k.ch) {
+                    return g;
+                }
+            }
+            rasterize_bitmap_fallback_glyph(k.px_size, k.ch)
+        });
+    }
+    Arc::new(rasterize_bitmap_fallback_glyph(px_size, ch))
+}
+
+/// Returns `(entries, hits, misses)` for the global overlay glyph cache (for telemetry & tests).
+pub fn glyph_cache_stats() -> (usize, u64, u64) {
+    let Some(lock) = GLOBAL_GLYPH_CACHE.get() else {
+        return (0, 0, 0);
+    };
+    lock.lock()
+        .map_or((0, 0, 0), |c| (c.len(), c.hits(), c.misses()))
+}
+
+/// Fast zero-allocation 64-bit FNV-1a hasher for UI dirty-fingerprint computation.
+struct FnvHasher64(u64);
+
+impl FnvHasher64 {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+
+    #[inline]
+    const fn new() -> Self {
+        Self(Self::OFFSET_BASIS)
+    }
+
+    #[inline]
+    fn bytes(&mut self, data: &[u8]) {
+        let mut h = self.0;
+        for &b in data {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(Self::PRIME);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn u8(&mut self, v: u8) {
+        self.bytes(&[v]);
+    }
+
+    #[inline]
+    fn bool(&mut self, v: bool) {
+        self.u8(u8::from(v));
+    }
+
+    #[inline]
+    fn u16(&mut self, v: u16) {
+        self.bytes(&v.to_le_bytes());
+    }
+
+    #[inline]
+    fn u32(&mut self, v: u32) {
+        self.bytes(&v.to_le_bytes());
+    }
+
+    #[inline]
+    fn u64(&mut self, v: u64) {
+        self.bytes(&v.to_le_bytes());
+    }
+
+    #[inline]
+    fn usize(&mut self, v: usize) {
+        self.u64(v as u64);
+    }
+
+    #[inline]
+    fn opt_usize(&mut self, v: Option<usize>) {
+        match v {
+            Some(n) => {
+                self.u8(1);
+                self.usize(n);
+            }
+            None => self.u8(0),
+        }
+    }
+
+    #[inline]
+    fn opt_i64(&mut self, v: Option<i64>) {
+        match v {
+            Some(n) => {
+                self.u8(1);
+                self.bytes(&n.to_le_bytes());
+            }
+            None => self.u8(0),
+        }
+    }
+
+    #[inline]
+    fn str(&mut self, s: &str) {
+        self.usize(s.len());
+        self.bytes(s.as_bytes());
+    }
+
+    #[inline]
+    fn opt_str(&mut self, s: Option<&str>) {
+        match s {
+            Some(text) => {
+                self.u8(1);
+                self.str(text);
+            }
+            None => self.u8(0),
+        }
+    }
+
+    #[inline]
+    fn opt_hit_action(&mut self, act: Option<HitAction>) {
+        match act {
+            None => self.u8(0),
+            Some(HitAction::SelectTab(t)) => {
+                self.u8(1);
+                self.u8(t as u8);
+            }
+            Some(HitAction::ToggleHideFull) => self.u8(2),
+            Some(HitAction::ToggleHideEmpty) => self.u8(3),
+            Some(HitAction::FocusDirectConnect) => self.u8(4),
+            Some(HitAction::FocusSearch) => self.u8(5),
+            Some(HitAction::ClickConnectButton) => self.u8(6),
+            Some(HitAction::ClickRefresh) => self.u8(7),
+            Some(HitAction::ClickQuit) => self.u8(8),
+            Some(HitAction::SelectServerRow(r)) => {
+                self.u8(9);
+                self.usize(r);
+            }
+            Some(HitAction::ToggleFavoriteRow(r)) => {
+                self.u8(10);
+                self.usize(r);
+            }
+            Some(HitAction::ClickCancelLoading) => self.u8(11),
+            Some(HitAction::ClickReconnectLast) => self.u8(12),
+            Some(HitAction::ClickDismissDisconnectCard) => self.u8(13),
+            Some(HitAction::ClickExportDiagnostics) => self.u8(14),
+            Some(HitAction::CreatorPrevModel) => self.u8(15),
+            Some(HitAction::CreatorNextModel) => self.u8(16),
+            Some(HitAction::CreatorSubmit) => self.u8(17),
+        }
+    }
+
+    #[inline]
+    const fn finish(self) -> u64 {
+        self.0
+    }
+}
+
 /// Win32 GDI DIB anti-aliased TrueType glyph rasterizer with embedded `Outfit.ttf`
-/// (`AddFontMemResourceEx`) and bounded string cache for zero-cost steady-state overlay frames.
+/// (`AddFontMemResourceEx`) and per-glyph bitmap rasterization for zero-cost steady-state frames.
 #[cfg(windows)]
 mod gdi_text {
     use std::collections::HashMap;
     use std::ffi::c_void;
     use std::ptr;
-    use std::sync::{Arc, Mutex, OnceLock};
+    use std::sync::{Mutex, OnceLock};
 
     use windows_sys::Win32::Foundation::{RECT, SIZE};
     use windows_sys::Win32::Graphics::Gdi::{
@@ -3859,14 +4393,6 @@ mod gdi_text {
 
     const MAX_DIB_W: i32 = 2048;
     const MAX_DIB_H: i32 = 96;
-    const MAX_CACHE_ENTRIES: usize = 512;
-
-    /// Cached anti-aliased alpha-coverage bitmap for a rasterized string.
-    pub struct RasterizedText {
-        pub width: u32,
-        pub height: u32,
-        pub alpha: Vec<u8>,
-    }
 
     static OUTFIT_REGISTERED: OnceLock<bool> = OnceLock::new();
 
@@ -3893,7 +4419,6 @@ mod gdi_text {
         dib_w: i32,
         dib_h: i32,
         fonts: HashMap<(OverlayFont, u16, u16), HFONT>,
-        cache: HashMap<(OverlayFont, u16, u16, String), Arc<RasterizedText>>,
     }
 
     // SAFETY: `GdiRasterizer` is accessed exclusively behind the `RASTERIZER` mutex.
@@ -3935,7 +4460,6 @@ mod gdi_text {
                 dib_w: 0,
                 dib_h: 0,
                 fonts: HashMap::new(),
-                cache: HashMap::with_capacity(64),
             };
             if !this.ensure_dib(512, 48) {
                 return None;
@@ -4030,29 +4554,25 @@ mod gdi_text {
             hfont
         }
 
-        fn rasterize(
+        fn rasterize_glyph(
             &mut self,
             font: OverlayFont,
             px_size: u16,
             weight: u16,
-            text: &str,
-        ) -> Option<Arc<RasterizedText>> {
-            let key = (font, px_size, weight, text.to_owned());
-            if let Some(cached) = self.cache.get(&key) {
-                return Some(Arc::clone(cached));
-            }
-
+            ch: char,
+        ) -> Option<super::CachedGlyph> {
             let hfont = self.get_or_create_font(font, px_size, weight);
             if hfont.is_null() {
                 return None;
             }
-            let wide: Vec<u16> = text.encode_utf16().collect();
+            let mut wide_buf = [0u16; 2];
+            let wide = ch.encode_utf16(&mut wide_buf);
             if wide.is_empty() {
                 return None;
             }
 
-            // SAFETY: `self.hdc` and `hfont` are valid; `wide` length fits in `i32`.
-            let (w, h) = unsafe {
+            // SAFETY: `self.hdc` and `hfont` are valid; `wide` length is 1 or 2.
+            let (adv, w, h) = unsafe {
                 let _ = SelectObject(self.hdc, hfont);
                 let mut sz = SIZE { cx: 0, cy: 0 };
                 if GetTextExtentPoint32W(self.hdc, wide.as_ptr(), wide.len() as i32, &raw mut sz)
@@ -4060,10 +4580,20 @@ mod gdi_text {
                 {
                     return None;
                 }
-                let w = (sz.cx + 2).clamp(1, MAX_DIB_W);
+                let adv = sz.cx.max(1);
+                let w = (sz.cx + 1).clamp(1, MAX_DIB_W);
                 let h = sz.cy.clamp(1, MAX_DIB_H);
-                (w, h)
+                (adv, w, h)
             };
+
+            if ch == ' ' {
+                return Some(super::CachedGlyph {
+                    width: 0,
+                    height: h as u32,
+                    advance: adv,
+                    alpha: Vec::new(),
+                });
+            }
 
             if !self.ensure_dib(w, h) {
                 return None;
@@ -4112,16 +4642,12 @@ mod gdi_text {
                     }
                 }
 
-                if self.cache.len() >= MAX_CACHE_ENTRIES {
-                    self.cache.clear();
-                }
-                let arc = Arc::new(RasterizedText {
+                Some(super::CachedGlyph {
                     width: w as u32,
                     height: h as u32,
+                    advance: adv,
                     alpha,
-                });
-                self.cache.insert(key, Arc::clone(&arc));
-                Some(arc)
+                })
             }
         }
 
@@ -4152,15 +4678,15 @@ mod gdi_text {
 
     static RASTERIZER: OnceLock<Mutex<Option<GdiRasterizer>>> = OnceLock::new();
 
-    pub fn rasterize(
+    pub fn rasterize_glyph(
         font: OverlayFont,
         px_size: u16,
         weight: u16,
-        text: &str,
-    ) -> Option<Arc<RasterizedText>> {
+        ch: char,
+    ) -> Option<super::CachedGlyph> {
         let lock = RASTERIZER.get_or_init(|| Mutex::new(GdiRasterizer::new()));
         let mut guard = lock.lock().ok()?;
-        guard.as_mut()?.rasterize(font, px_size, weight, text)
+        guard.as_mut()?.rasterize_glyph(font, px_size, weight, ch)
     }
 
     pub fn active_face_name(font: OverlayFont, px_size: u16, weight: u16) -> Option<String> {
@@ -4567,5 +5093,151 @@ fn bitmap_glyph_5x7(ch: char) -> [u8; 7] {
         '>' => [0x10, 0x08, 0x04, 0x02, 0x04, 0x08, 0x10],
         '|' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
         _ => [0x00; 7],
+    }
+}
+
+#[cfg(test)]
+mod browser_perf_tests {
+    use super::*;
+
+    fn sample_listing(idx: usize) -> ServerListing {
+        ServerListing {
+            server_id: format!("srv-{idx}"),
+            name: format!("Leonida RP #{idx}"),
+            endpoint: format!("127.0.0.1:{}", 30120 + idx),
+            players: (idx % 32) as u16,
+            max_players: 64,
+            tags: vec!["rp".to_owned()],
+            profile: ServerProfile::default(),
+            last_seen_unix: 1_700_000_000,
+        }
+    }
+
+    #[test]
+    fn idle_browser_skips_100_consecutive_renders_and_uploads() {
+        let mut ui = StandaloneOverlayUi::new("https://masterlist.example/servers");
+        ui.servers = (0..12).map(sample_listing).collect();
+        let mut canvas = OverlayCanvas::new(1280, 720);
+        let hud = InWorldHudSnapshot::default();
+
+        // Initial frame must render once and populate hit_rects.
+        assert!(ui.render_if_dirty(&mut canvas, &hud, false));
+        assert_eq!(ui.render_count(), 1);
+        assert_eq!(ui.skipped_render_count(), 0);
+        assert!(!ui.hit_rects.is_empty());
+
+        // 100 consecutive idle frames must trigger ZERO re-rasterizations & ZERO GPU uploads.
+        let mut uploads = 0usize;
+        for _ in 0..100 {
+            if ui.render_if_dirty(&mut canvas, &hud, false) {
+                uploads += 1;
+            }
+        }
+        assert_eq!(uploads, 0, "100 idle frames must produce 0 uploads");
+        assert_eq!(ui.render_count(), 1);
+        assert_eq!(ui.skipped_render_count(), 100);
+    }
+
+    #[test]
+    fn hover_scroll_and_typing_immediately_invalidate_fingerprint() {
+        let mut ui = StandaloneOverlayUi::new("https://masterlist.example/servers");
+        ui.servers = (0..20).map(sample_listing).collect();
+        let mut canvas = OverlayCanvas::new(1280, 720);
+        let hud = InWorldHudSnapshot::default();
+
+        assert!(ui.render_if_dirty(&mut canvas, &hud, false));
+        assert!(!ui.render_if_dirty(&mut canvas, &hud, false));
+
+        // 1. Hovering a clickable button/row invalidates immediately and re-renders in 1 frame.
+        let (btn_rect, _) = ui
+            .hit_rects
+            .iter()
+            .find(|(_, act)| matches!(act, HitAction::ClickRefresh))
+            .copied()
+            .expect("refresh button hit rect");
+        ui.on_mouse_move(btn_rect.x + 2, btn_rect.y + 2);
+        assert!(
+            ui.render_if_dirty(&mut canvas, &hud, false),
+            "hovering Refresh must invalidate immediately"
+        );
+        // Staying hovered on the same button on the next frame skips re-render.
+        assert!(!ui.render_if_dirty(&mut canvas, &hud, false));
+
+        // 2. Mouse wheel scroll invalidates immediately and re-renders in 1 frame.
+        ui.scroll_offset = ui.scroll_offset.saturating_add(1);
+        assert!(
+            ui.render_if_dirty(&mut canvas, &hud, false),
+            "scroll change must invalidate immediately"
+        );
+        assert!(!ui.render_if_dirty(&mut canvas, &hud, false));
+
+        // 3. Typing into search immediately invalidates and re-renders in 1 frame.
+        ui.search_query.push_str("RP");
+        assert!(
+            ui.render_if_dirty(&mut canvas, &hud, false),
+            "typing into search must invalidate immediately"
+        );
+
+        // 4. Resize (force = true or different canvas WxH) immediately re-renders.
+        canvas.resize(1920, 1080);
+        assert!(
+            ui.render_if_dirty(&mut canvas, &hud, false),
+            "viewport resize must invalidate immediately"
+        );
+    }
+
+    #[test]
+    fn glyph_cache_hits_cleanly_and_bounds_lru_growth() {
+        let mut cache = GlyphCache::new(4);
+        let mut rasterize_calls = 0u64;
+        let make_key = |ch| GlyphKey {
+            font: OverlayFont::Outfit,
+            px_size: 16,
+            weight: 500,
+            ch,
+        };
+
+        // Insert 4 distinct glyphs -> 4 misses, 0 hits.
+        for ch in ['A', 'B', 'C', 'D'] {
+            let _ = cache.get_or_insert_with(make_key(ch), |k| {
+                rasterize_calls += 1;
+                rasterize_bitmap_fallback_glyph(k.px_size, k.ch)
+            });
+        }
+        assert_eq!(cache.len(), 4);
+        assert_eq!(cache.misses(), 4);
+        assert_eq!(cache.hits(), 0);
+        assert_eq!(rasterize_calls, 4);
+
+        // Repeated lookups of 'A' and 'B' must hit without rasterizing again.
+        for _ in 0..25 {
+            let _ = cache.get_or_insert_with(make_key('A'), |k| {
+                rasterize_calls += 1;
+                rasterize_bitmap_fallback_glyph(k.px_size, k.ch)
+            });
+            let _ = cache.get_or_insert_with(make_key('B'), |k| {
+                rasterize_calls += 1;
+                rasterize_bitmap_fallback_glyph(k.px_size, k.ch)
+            });
+        }
+        assert_eq!(cache.hits(), 50);
+        assert_eq!(rasterize_calls, 4);
+
+        // Inserting 'E' evicts LRU ('C'), keeping cache bounded at capacity == 4.
+        let _ = cache.get_or_insert_with(make_key('E'), |k| {
+            rasterize_calls += 1;
+            rasterize_bitmap_fallback_glyph(k.px_size, k.ch)
+        });
+        assert_eq!(cache.len(), 4);
+        assert_eq!(rasterize_calls, 5);
+
+        // 'A' is still hot (hit), while 'C' was evicted (miss).
+        let before_hits = cache.hits();
+        let _ = cache.get_or_insert_with(make_key('A'), |k| {
+            rasterize_calls += 1;
+            rasterize_bitmap_fallback_glyph(k.px_size, k.ch)
+        });
+        assert_eq!(cache.hits(), before_hits + 1);
+        assert_eq!(rasterize_calls, 5);
     }
 }

@@ -11,6 +11,7 @@
 pub mod crash_bundle;
 pub mod deeplink;
 pub mod delta_patch;
+pub mod hub;
 pub mod locator;
 pub mod updater;
 pub mod winhttp;
@@ -26,6 +27,13 @@ pub use delta_patch::{
     AMDPATCH_HEADER_LEN, AMDPATCH_MAGIC, AMDPATCH_SIG_LEN, AMDPATCH_VERSION, DeltaPatchError,
     DeltaPatchReport, apply_verified_delta_patch_file, create_delta_patch,
     verify_and_apply_delta_patch,
+};
+pub use hub::{
+    AMERICASM_SERIES_S_ENV, HubPingResult, HubServerEntry, HubTab, KNOWN_SERVERS_FILENAME,
+    LARP_SERIES_S_ENV, apply_ping_result, filter_hub_servers, guard_installer_mp_write_path,
+    known_servers_path_for_target, load_hub_servers, make_known_server_meta, mark_ping_offline,
+    probe_server_udp, record_hub_recent_connection, sanitize_direct_connect_addr,
+    set_hub_server_favorite,
 };
 
 pub use locator::{
@@ -49,12 +57,13 @@ pub use winhttp::{
     validate_allowed_https_url,
 };
 pub use wizard::{
-    FolderValidation, GameLaunchSpec, InstallOptions, LAUNCHER_CONFIG_REL, LauncherConfig,
-    PLAY_SHORTCUT_FILENAME, START_MENU_SUBDIR, ShortcutSpec, WizardAction, WizardMode,
-    WizardOutcome, WizardPage, WizardState, build_game_launch_spec,
-    build_game_launch_spec_with_server, build_shortcut_specs, ensure_setup_exe_in_target,
-    format_launch_shortcut_args, prepare_isolated_launch_dirs, read_launcher_config,
-    validate_install_folder, write_launcher_config,
+    FolderValidation, GameLaunchSpec, HUB_SHORTCUT_FILENAME, InstallOptions, LAUNCHER_CONFIG_REL,
+    LauncherConfig, PLAY_SHORTCUT_FILENAME, START_MENU_SUBDIR, ShortcutSpec, WizardAction,
+    WizardMode, WizardOutcome, WizardPage, WizardState, build_game_launch_spec,
+    build_game_launch_spec_with_options, build_game_launch_spec_with_server, build_shortcut_specs,
+    ensure_setup_exe_in_target, format_hub_shortcut_args, format_launch_shortcut_args,
+    prepare_isolated_launch_dirs, read_launcher_config, validate_install_folder,
+    write_launcher_config,
 };
 
 use std::cmp::Ordering;

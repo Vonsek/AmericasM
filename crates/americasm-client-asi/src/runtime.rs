@@ -139,24 +139,34 @@ static TRANSPORT_POLL_STARTED: AtomicBool = AtomicBool::new(false);
 
 /// Appends a single timestamped milestone line to `<data-mp>/americasm_asi.log` (bounded, zero secrets).
 pub fn append_diag_log(path: &Path, milestone: &str, detail: &str) {
-    if let Some(parent) = path.parent()
+    let Ok(safe_path) = crate::sp_isolation::guard_mp_write_path(path) else {
+        return;
+    };
+    if let Some(parent) = safe_path.parent()
         && !parent.as_os_str().is_empty()
     {
         let _ = fs::create_dir_all(parent);
     }
-    if let Ok(meta) = fs::metadata(path)
+    if let Ok(meta) = fs::metadata(&safe_path)
         && meta.len() >= MAX_DIAG_LOG_BYTES
     {
         return;
     }
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+    if let Ok(mut f) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&safe_path)
+    {
         let _ = writeln!(f, "[americasm.asi] {milestone}: {detail}");
     }
 }
 
 /// Truncates `<data-mp>/americasm_asi.log` cleanly on attach and writes the opening milestone.
 pub fn reset_diag_log(path: &Path, detail: &str) {
-    if let Some(parent) = path.parent()
+    let Ok(safe_path) = crate::sp_isolation::guard_mp_write_path(path) else {
+        return;
+    };
+    if let Some(parent) = safe_path.parent()
         && !parent.as_os_str().is_empty()
     {
         let _ = fs::create_dir_all(parent);
@@ -165,7 +175,7 @@ pub fn reset_diag_log(path: &Path, detail: &str) {
         .create(true)
         .write(true)
         .truncate(true)
-        .open(path)
+        .open(&safe_path)
     {
         let _ = writeln!(f, "[americasm.asi] attach_begin: {detail}");
     }
@@ -832,7 +842,14 @@ impl AsiRuntime {
         if self.transport.identity_id().is_some() {
             return;
         }
-        let key_path = self.resolved_identity_path();
+        let raw_key_path = self.resolved_identity_path();
+        let key_path = match crate::sp_isolation::guard_mp_write_path(&raw_key_path) {
+            Ok(p) => p,
+            Err(err) => {
+                self.last_error = Some(format!("identity path rejected: {err}"));
+                return;
+            }
+        };
         if let Err(err) = self.transport.load_or_create_identity(&key_path) {
             self.last_error = Some(format!("identity load failed: {err}"));
         }
@@ -848,16 +865,18 @@ pub fn connect_transport_unlocked(
     nickname: &str,
     ped_model: u64,
 ) -> Result<ClientTransport, String> {
+    let safe_key_path = crate::sp_isolation::guard_mp_write_path(key_path)?;
     let normalized = normalize_server_endpoint(server_addr);
     let mut transport = ClientTransport::new();
-    if let Err(err) = transport.load_or_create_identity(key_path) {
-        tracing::error!(%err, path = %key_path.display(), "asi: aborting connect after identity.key load failure");
+    if let Err(err) = transport.load_or_create_identity(&safe_key_path) {
+        tracing::error!(%err, path = %safe_key_path.display(), "asi: aborting connect after identity.key load failure");
         return Err(format!(
             "failed to load or create persistent identity at '{}': {err}",
-            key_path.display()
+            safe_key_path.display()
         ));
     }
-    let known_path = key_path.with_file_name("known_servers.json");
+    let known_path =
+        crate::sp_isolation::guard_mp_write_path(&safe_key_path.with_file_name("known_servers.json"))?;
     transport.set_known_servers_path(&known_path);
     let pinned = KnownServersStore::load(&known_path)
         .ok()

@@ -43,6 +43,10 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     launch: bool,
 
+    /// Open the ultra-lightweight native Win32 Quick-Play Server Hub (zero console window).
+    #[arg(long, default_value_t = false)]
+    hub: bool,
+
     /// Handle an `americasm://connect/<host>[:<port>]` deep link and launch isolated MP with AMERICASM_SERVER.
     #[arg(long)]
     connect_uri: Option<String>,
@@ -159,10 +163,12 @@ fn is_explicit_cli_invocation(args: &[String]) -> bool {
     if args.is_empty() {
         return false;
     }
-    if args
-        .iter()
-        .any(|a| a == "--launch" || a == "--connect-uri" || a.starts_with("--connect-uri="))
-    {
+    if args.iter().any(|a| {
+        a == "--launch"
+            || a == "--hub"
+            || a == "--connect-uri"
+            || a.starts_with("--connect-uri=")
+    }) {
         return false;
     }
     args.iter().any(|a| {
@@ -216,6 +222,17 @@ fn main() -> Result<()> {
         {
             let _ = connect_target;
             anyhow::bail!("americasm:// deep link launcher (--connect-uri) requires Windows");
+        }
+    }
+
+    if cli.hub && cli.command.is_none() {
+        #[cfg(windows)]
+        {
+            return gui::run_quick_play_hub(cli.target);
+        }
+        #[cfg(not(windows))]
+        {
+            anyhow::bail!("Quick-Play Server Hub (--hub) requires Windows");
         }
     }
 
@@ -647,12 +664,19 @@ fn prompt_required<R: BufRead, W: Write>(
 
 #[cfg(test)]
 mod tests {
-    use super::is_explicit_cli_invocation;
+    use super::{Cli, is_explicit_cli_invocation};
+    use clap::Parser;
 
     #[test]
     fn cli_console_attachment_classification() {
         assert!(!is_explicit_cli_invocation(&[]));
         assert!(!is_explicit_cli_invocation(&["--launch".to_owned()]));
+        assert!(!is_explicit_cli_invocation(&["--hub".to_owned()]));
+        assert!(!is_explicit_cli_invocation(&[
+            "--hub".to_owned(),
+            "--target".to_owned(),
+            r"K:\Larp Game".to_owned()
+        ]));
         assert!(!is_explicit_cli_invocation(&[
             "--launch".to_owned(),
             "--target".to_owned(),
@@ -665,5 +689,33 @@ mod tests {
         assert!(is_explicit_cli_invocation(&["status".to_owned()]));
         assert!(is_explicit_cli_invocation(&["install".to_owned()]));
         assert!(is_explicit_cli_invocation(&["uninstall".to_owned()]));
+    }
+
+    #[test]
+    fn cli_parses_hub_launch_and_connect_uri_flags() {
+        let hub_cli = Cli::try_parse_from(["AmericasM-Setup", "--hub", "--target", r"K:\Larp Game"])
+            .expect("parse --hub");
+        assert!(hub_cli.hub);
+        assert!(!hub_cli.launch);
+        assert_eq!(
+            hub_cli.target.as_deref(),
+            Some(std::path::Path::new(r"K:\Larp Game"))
+        );
+
+        let launch_cli = Cli::try_parse_from(["AmericasM-Setup", "--launch"]).expect("parse --launch");
+        assert!(launch_cli.launch);
+        assert!(!launch_cli.hub);
+
+        let uri_cli = Cli::try_parse_from([
+            "AmericasM-Setup",
+            "--connect-uri",
+            "americasm://connect/127.0.0.1:30120",
+        ])
+        .expect("parse --connect-uri");
+        assert_eq!(
+            uri_cli.connect_uri.as_deref(),
+            Some("americasm://connect/127.0.0.1:30120")
+        );
+        assert!(!uri_cli.hub);
     }
 }

@@ -897,36 +897,8 @@ mod d3d12_backend {
                 }
             }
 
-            // Render Design #2 software canvas & update cursor visibility.
-            let live_cam = super::LIVE_CAMERA_SOURCE
-                .get()
-                .and_then(|m| m.try_lock().ok().and_then(|g| *g))
-                .and_then(|(base, w3d)| super::read_live_camera_snapshot(base, &w3d, true));
-            let (width, height, pixels_ptr, pixels_len, want_cursor) = {
-                let Ok(mut st) = overlay_state_lock().try_lock() else {
-                    return;
-                };
-                st.ui.poll_directory_results();
-                let mut hud = st.hud.clone();
-                hud.fps = super::MEASURED_FPS.load(std::sync::atomic::Ordering::Relaxed);
-                if let Some(cam) = live_cam {
-                    hud.camera = Some(cam);
-                }
-                let SharedOverlayState { ui, canvas, .. } = &mut *st;
-                canvas.resize(desc.Width, desc.Height);
-                ui.render(canvas, &hud);
-                (
-                    canvas.width,
-                    canvas.height,
-                    canvas.pixels.as_ptr(),
-                    canvas.pixels.len(),
-                    ui.captures_input(),
-                )
-            };
-            sync_cursor_visibility(
-                want_cursor || super::NUI_HAS_CURSOR.load(std::sync::atomic::Ordering::Acquire),
-            );
-
+            // Ensure compositor, backbuffer RTVs, and overlay texture are initialized first so we
+            // know whether an initial GPU upload is required before checking the UI fingerprint.
             let need_init = slot
                 .compositor
                 .as_ref()
@@ -943,25 +915,61 @@ mod d3d12_backend {
             {
                 return;
             }
-            if (comp.tex_width != width || comp.tex_height != height || comp.overlay_tex.is_none())
-                && !rebuild_overlay_texture(comp, width, height)
+            if (comp.tex_width != desc.Width
+                || comp.tex_height != desc.Height
+                || comp.overlay_tex.is_none())
+                && !rebuild_overlay_texture(comp, desc.Width, desc.Height)
             {
                 return;
             }
-
-            // Copy RGBA8 canvas rows into mapped D3D12 upload buffer (256B-aligned row pitch).
-            if comp.upload_mapped.is_null() || pixels_len < (width as usize * height as usize * 4) {
+            if comp.upload_mapped.is_null() {
                 return;
             }
-            let src_stride = (width as usize) * 4;
-            let dst_stride = comp.upload_row_pitch as usize;
-            for row in 0..(height as usize) {
-                ptr::copy_nonoverlapping(
-                    pixels_ptr.add(row * src_stride),
-                    comp.upload_mapped.add(row * dst_stride),
-                    src_stride,
-                );
-            }
+
+            let need_initial_upload = !comp.tex_in_srv_state;
+            let live_cam = super::LIVE_CAMERA_SOURCE
+                .get()
+                .and_then(|m| m.try_lock().ok().and_then(|g| *g))
+                .and_then(|(base, w3d)| super::read_live_camera_snapshot(base, &w3d, true));
+
+            // Render Design #2 software canvas ONLY when the UI dirty-fingerprint changed
+            // (or on initial/post-resize upload), skipping BOTH CPU rasterization AND the
+            // multi-MB GPU upload completely on idle frames!
+            let (width, height, want_cursor, do_gpu_upload) = {
+                let Ok(mut st) = overlay_state_lock().try_lock() else {
+                    return;
+                };
+                st.ui.poll_directory_results();
+                let mut hud = st.hud.clone();
+                hud.fps = super::MEASURED_FPS.load(std::sync::atomic::Ordering::Relaxed);
+                if let Some(cam) = live_cam {
+                    hud.camera = Some(cam);
+                }
+                let SharedOverlayState { ui, canvas, .. } = &mut *st;
+                canvas.resize(desc.Width, desc.Height);
+                let dirty = ui.render_if_dirty(canvas, &hud, need_initial_upload);
+                let mut uploaded = false;
+                if dirty {
+                    let w = canvas.width as usize;
+                    let h = canvas.height as usize;
+                    let src_stride = w * 4;
+                    let dst_stride = comp.upload_row_pitch as usize;
+                    if canvas.pixels.len() >= w * h * 4 && dst_stride >= src_stride {
+                        for row in 0..h {
+                            ptr::copy_nonoverlapping(
+                                canvas.pixels.as_ptr().add(row * src_stride),
+                                comp.upload_mapped.add(row * dst_stride),
+                                src_stride,
+                            );
+                        }
+                        uploaded = true;
+                    }
+                }
+                (canvas.width, canvas.height, ui.captures_input(), uploaded)
+            };
+            sync_cursor_visibility(
+                want_cursor || super::NUI_HAS_CURSOR.load(std::sync::atomic::Ordering::Acquire),
+            );
 
             let bb_idx = sc3.GetCurrentBackBufferIndex() as usize;
             let Some(bb) = comp.backbuffers.get(bb_idx) else {
@@ -985,55 +993,66 @@ mod d3d12_backend {
                 return;
             }
 
-            let tex_before = if comp.tex_in_srv_state {
-                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
-            } else {
-                D3D12_RESOURCE_STATE_COMMON
-            };
-            let b_tex_copy = transition_barrier(tex, tex_before, D3D12_RESOURCE_STATE_COPY_DEST);
-            comp.cmd_list.ResourceBarrier(&[b_tex_copy]);
+            if do_gpu_upload {
+                let tex_before = if comp.tex_in_srv_state {
+                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+                } else {
+                    D3D12_RESOURCE_STATE_COMMON
+                };
+                let b_tex_copy = transition_barrier(tex, tex_before, D3D12_RESOURCE_STATE_COPY_DEST);
+                comp.cmd_list.ResourceBarrier(&[b_tex_copy]);
 
-            let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::ManuallyDrop::new(Some(tex.clone())),
-                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                    SubresourceIndex: 0,
-                },
-            };
-            let src_loc = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::ManuallyDrop::new(Some(upload.clone())),
-                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                        Offset: 0,
-                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-                            Width: width,
-                            Height: height,
-                            Depth: 1,
-                            RowPitch: comp.upload_row_pitch,
+                let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::ManuallyDrop::new(Some(tex.clone())),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        SubresourceIndex: 0,
+                    },
+                };
+                let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::ManuallyDrop::new(Some(upload.clone())),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                                Width: width,
+                                Height: height,
+                                Depth: 1,
+                                RowPitch: comp.upload_row_pitch,
+                            },
                         },
                     },
-                },
-            };
-            comp.cmd_list
-                .CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None);
-            // Release ManuallyDrop clones after CopyTextureRegion.
-            let _ = std::mem::ManuallyDrop::into_inner(dst_loc.pResource);
-            let _ = std::mem::ManuallyDrop::into_inner(src_loc.pResource);
+                };
+                comp.cmd_list
+                    .CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None);
+                // Release ManuallyDrop clones after CopyTextureRegion.
+                let _ = std::mem::ManuallyDrop::into_inner(dst_loc.pResource);
+                let _ = std::mem::ManuallyDrop::into_inner(src_loc.pResource);
 
-            let b_tex_srv = transition_barrier(
-                tex,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-            );
-            let b_bb_rtv = transition_barrier(
-                bb,
-                D3D12_RESOURCE_STATE_PRESENT,
-                D3D12_RESOURCE_STATE_RENDER_TARGET,
-            );
-            comp.cmd_list.ResourceBarrier(&[b_tex_srv, b_bb_rtv]);
-            comp.tex_in_srv_state = true;
+                let b_tex_srv = transition_barrier(
+                    tex,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                );
+                let b_bb_rtv = transition_barrier(
+                    bb,
+                    D3D12_RESOURCE_STATE_PRESENT,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                );
+                comp.cmd_list.ResourceBarrier(&[b_tex_srv, b_bb_rtv]);
+                comp.tex_in_srv_state = true;
+            } else {
+                // Idle frame fast-path: `overlay_tex` is already in PIXEL_SHADER_RESOURCE with
+                // identical pixels — skip CPU raster, memcpy, and CopyTextureRegion completely!
+                let b_bb_rtv = transition_barrier(
+                    bb,
+                    D3D12_RESOURCE_STATE_PRESENT,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                );
+                comp.cmd_list.ResourceBarrier(&[b_bb_rtv]);
+            }
 
             let rtv_start = comp.rtv_heap.GetCPUDescriptorHandleForHeapStart();
             let rtv = D3D12_CPU_DESCRIPTOR_HANDLE {
