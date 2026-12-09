@@ -5,6 +5,9 @@ local playerJobs = {} -- [playerId] = { job = "unemployed", onDuty = false, rout
 local lastPaycheckUnix = os.time()
 local CHECKPOINT_MAX_DISTANCE = 25.0
 local MAX_TRAVEL_SPEED_MPS = 45.0
+local MIN_CHECKPOINT_SEPARATION = 10.0 -- consecutive rewards must be at different places
+local DUTY_TOGGLE_COOLDOWN_SECS = 10
+local lastDutyToggleAt = {} -- [playerId] = unixSeconds
 
 local function isFiniteNumber(n)
     return type(n) == "number" and n == n and n ~= math.huge and n ~= -math.huge
@@ -146,18 +149,9 @@ local function setOnDuty(playerId, desired)
         syncJobState(pid)
         return false, "current job cannot go on duty"
     end
+    -- Toggling duty must not reset route progress or the last rewarded position, otherwise
+    -- /duty off,on re-arms checkpoint 1 at zero travel distance (reward farming).
     st.onDuty = (desired == true)
-    if st.onDuty then
-        st.routeIndex = 1
-        if type(GetPlayerCoords) == "function" then
-            local px, py, pz = GetPlayerCoords(pid)
-            if isFiniteNumber(px) and isFiniteNumber(py) and isFiniteNumber(pz) then
-                st.lastPos = { x = px, y = py, z = pz }
-            end
-        end
-    else
-        st.lastPos = nil
-    end
     syncJobState(pid)
     return true, st.onDuty
 end
@@ -200,6 +194,9 @@ local function advanceCheckpoint(playerId)
         local requiredSecs = minCooldown
         if st.lastPos ~= nil then
             local travelDist = distance3D(st.lastPos.x, st.lastPos.y, st.lastPos.z, px, py, pz)
+            if isFiniteNumber(travelDist) and travelDist < MIN_CHECKPOINT_SEPARATION then
+                return false, "checkpoint travel time too short"
+            end
             if isFiniteNumber(travelDist) then
                 local travelSecs = math.floor(travelDist / MAX_TRAVEL_SPEED_MPS)
                 if travelSecs > requiredSecs then
@@ -309,6 +306,18 @@ RegisterCommand("duty", function(src, _args)
     if pid == nil then
         return
     end
+    local nowToggle = os.time()
+    local sinceToggle = nowToggle - (lastDutyToggleAt[pid] or 0)
+    if sinceToggle < DUTY_TOGGLE_COOLDOWN_SECS then
+        TriggerClientEvent(
+            "cta:ui:chatMessage",
+            pid,
+            "Jobs",
+            "[DENIED] Wait " .. tostring(DUTY_TOGGLE_COOLDOWN_SECS - sinceToggle) .. "s before toggling duty again."
+        )
+        return
+    end
+    lastDutyToggleAt[pid] = nowToggle
     local st = ensureJobState(pid)
     local ok, res = setOnDuty(pid, not st.onDuty)
     if ok then
@@ -406,6 +415,7 @@ AddEventHandler("playerDropped", function(playerId)
     if pid ~= nil then
         playerJobs[pid] = nil
         lastJobVehSpawnAt[pid] = nil
+        lastDutyToggleAt[pid] = nil
         local prevNetId = activeJobVehNetIds[pid]
         if prevNetId ~= nil and type(DeleteServerVehicle) == "function" then
             pcall(DeleteServerVehicle, prevNetId)

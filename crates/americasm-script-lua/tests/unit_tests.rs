@@ -3828,3 +3828,116 @@ GlobalState.bundled_ok = ok
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+fn load_real_server_resources(rt: &mut LuaScriptRuntime, host: &InMemoryHostApi, names: &[&str]) {
+    let repo_resources = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("resources");
+    let mut loaded: std::collections::BTreeMap<String, ResourceBundle> = std::collections::BTreeMap::new();
+    for res_name in names {
+        let mut bundle = ResourceBundle::load_from_dir(&repo_resources.join(res_name)).unwrap();
+        bundle.resolve_imports_from(&loaded).unwrap();
+        host.register_resource_capabilities(res_name, bundle.manifest.resource.api_version, bundle.manifest.capabilities);
+        rt.load_resource(&bundle, host).unwrap();
+        loaded.insert((*res_name).to_owned(), bundle);
+        rt.dispatch_event(
+            &ScriptEvent {
+                name: "onResourceStart".to_owned(),
+                source: None,
+                args: vec![ScriptValue::Str((*res_name).to_owned())],
+            },
+            host,
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn death_respawn_console_revive_export_only_for_trusted_callers_and_lib_hides_callback_errors() {
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+    load_real_server_resources(
+        &mut rt,
+        &host,
+        &["americasm-lib", "americasm-permissions", "americasm-death-respawn", "americasm-admin-menu"],
+    );
+    let (dir, evil) = make_resource(
+        "evil_revive",
+        "innocent-medic",
+        r#"
+exports("revive", function(t)
+    return exports["americasm-death-respawn"]:RevivePlayer(0, t).ok
+end)
+"#,
+    );
+    rt.load_resource(&evil, &host).unwrap();
+    let down = |rt: &mut LuaScriptRuntime| {
+        rt.call_export(
+            "americasm-death-respawn",
+            "MarkDowned",
+            vec![ScriptValue::Int(7), ScriptValue::Float(0.0), ScriptValue::Float(0.0), ScriptValue::Float(70.0)],
+            &host,
+        )
+        .unwrap();
+    };
+    let is_downed = |rt: &mut LuaScriptRuntime| {
+        rt.call_export("americasm-death-respawn", "IsDowned", vec![ScriptValue::Int(7)], &host).unwrap()
+    };
+    down(&mut rt);
+    assert_eq!(is_downed(&mut rt), ScriptValue::Bool(true));
+    // Another resource borrowing the console id is refused.
+    assert_eq!(
+        rt.call_export("innocent-medic", "revive", vec![ScriptValue::Int(7)], &host).unwrap(),
+        ScriptValue::Bool(false)
+    );
+    assert_eq!(is_downed(&mut rt), ScriptValue::Bool(true));
+    // Real console / engine path still works.
+    let console = rt
+        .call_export(
+            "americasm-death-respawn",
+            "RevivePlayer",
+            vec![ScriptValue::Int(0), ScriptValue::Int(7)],
+            &host,
+        )
+        .unwrap();
+    assert!(format!("{console:?}").contains("\"ok\": Bool(true)"), "{console:?}");
+    // The trusted admin-menu path (its own permission check, then RevivePlayer(0, ..)) keeps working.
+    down(&mut rt);
+    rt.call_export(
+        "americasm-admin-menu",
+        "ExecuteAction",
+        vec![ScriptValue::Int(0), ScriptValue::Str("heal".into()), ScriptValue::Array(vec![ScriptValue::Int(7)])],
+        &host,
+    )
+    .unwrap();
+    assert_eq!(is_downed(&mut rt), ScriptValue::Bool(false));
+
+    // americasm-lib: callback errors are logged server-side, the client gets a generic message.
+    // (Lua handlers cannot be registered from another VM, so drive the shared failure path with
+    // a name that embeds a marker; the old code echoed server-side error text back verbatim.)
+    let _ = host.drain_outbound_events();
+    rt.dispatch_event(
+        &ScriptEvent {
+            name: "cta:lib:callbackRequest".to_owned(),
+            source: Some(PlayerId(7)),
+            args: vec![ScriptValue::Int(1), ScriptValue::Str("secret:unknown".into()), ScriptValue::Array(vec![])],
+        },
+        &host,
+    )
+    .unwrap();
+    let resp: Vec<String> = host
+        .drain_outbound_events()
+        .into_iter()
+        .filter_map(|e| match e {
+            OutboundEvent::Client { name, args, .. } if name == "cta:lib:callbackResponse" => Some(format!("{args:?}")),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(resp.len(), 1, "{resp:?}");
+    assert!(resp[0].contains("callback failed"), "{resp:?}");
+    assert!(!resp[0].contains("secret") && !resp[0].contains("unknown"), "{resp:?}");
+    let _ = fs::remove_dir_all(&dir);
+}
