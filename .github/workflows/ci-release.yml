@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -27,13 +27,13 @@ jobs:
           key: release-win-x86_64
       - name: Clippy & Test full workspace
         run: |
-          cargo clippy --workspace --all-targets -- -D warnings
-          cargo test --workspace
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace
       - name: Validate 19-resource V2 RP pack
-        run: cargo run -p americasm-cli -- validate resources
+        run: cargo run --locked -p americasm-cli -- validate resources
       - name: Build Windows release binaries (client ASI, AmericasM-Setup.exe, server, webpanel, cli, diag)
         run: >-
-          cargo build --release --target x86_64-pc-windows-msvc
+          cargo build --locked --release --target x86_64-pc-windows-msvc
           -p americasm-client-asi
           -p americasm-installer
           -p americasm-server
@@ -105,24 +105,24 @@ jobs:
       - name: Clippy & Test native targets
         if: matrix.cross == false
         run: |
-          cargo clippy --target ${{ matrix.target }} --all-targets \
+          cargo clippy --locked --target ${{ matrix.target }} --all-targets \
             -p americasm-proto -p americasm-aob -p americasm-resources \
             -p americasm-scripting -p americasm-script-lua -p americasm-vfs \
             -p americasm-nui -p americasm-server -p americasm-webpanel \
             -p americasm-diag -p americasm-api-docgen -p americasm-cli -- -D warnings
-          cargo test --target ${{ matrix.target }} \
+          cargo test --locked --target ${{ matrix.target }} \
             -p americasm-proto -p americasm-aob -p americasm-resources \
             -p americasm-scripting -p americasm-script-lua -p americasm-vfs \
             -p americasm-nui -p americasm-server -p americasm-webpanel \
             -p americasm-diag -p americasm-api-docgen -p americasm-cli
-          cargo run --target ${{ matrix.target }} -p americasm-cli -- validate resources
+          cargo run --locked --target ${{ matrix.target }} -p americasm-cli -- validate resources
       - name: Build release server, webpanel, CLI & diag
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
           CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
           AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
         run: >-
-          cargo build --release --target ${{ matrix.target }}
+          cargo build --locked --release --target ${{ matrix.target }}
           -p americasm-server
           -p americasm-webpanel
           -p americasm-cli
