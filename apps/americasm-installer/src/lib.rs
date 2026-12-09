@@ -695,6 +695,34 @@ pub(crate) fn validate_target_dir(dir: &Path) -> Result<(), InstallerError> {
     if !dir.is_dir() {
         return Err(InstallerError::InvalidTargetDir(dir.to_path_buf()));
     }
+    // SP isolation: the target must never be (or sit inside) the original game install
+    // (`game_scarlett_master.exe` / `Leonardo\game`) nor be the Singleplayer `data\` folder.
+    // Checked on both the given and the canonical path so junctions cannot bypass it.
+    let canon = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    for path in [dir, canon.as_path()] {
+        let segs: Vec<String> = path
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(s) => Some(
+                    s.to_string_lossy()
+                        .trim_end_matches(['.', ' '])
+                        .to_ascii_lowercase(),
+                ),
+                _ => None,
+            })
+            .collect();
+        let in_game_install = segs.windows(2).any(|w| w[0] == "leonardo" && w[1] == "game")
+            || path
+                .ancestors()
+                .filter(|a| !a.as_os_str().is_empty())
+                .any(|a| a.join("game_scarlett_master.exe").is_file());
+        if in_game_install || segs.last().is_some_and(|s| s == SP_DATA_SUBDIR) {
+            return Err(InstallerError::UnsafePath(format!(
+                "refusing Singleplayer game install or data\\ folder as target: {}",
+                dir.display()
+            )));
+        }
+    }
     Ok(())
 }
 

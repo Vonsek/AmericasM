@@ -1515,7 +1515,8 @@ impl StandaloneWorldSync {
         // 3. Reconcile remote vehicles FIRST so multi-passenger seat warping finds newly spawned
         //    vehicles immediately on the same tick.
         let local_is_driver = local_seat_idx == 0;
-        unsafe {
+        // `None` if this pass destroyed the local player's vehicle (wsync-02).
+        let local_veh_ptr = unsafe {
             self.sync_remote_vehicles(
                 title.base,
                 &title.resolved,
@@ -1526,8 +1527,8 @@ impl StandaloneWorldSync {
                 remote_vehicles,
                 state_bags,
                 now,
-            );
-        }
+            )
+        };
 
         // 4. Reconcile remote player avatars (SmoothDamp, bUpdatePhysics=1, punchable physics,
         //    weapon equip, downed state, multi-passenger seat warp, despawn).
@@ -2264,12 +2265,12 @@ impl StandaloneWorldSync {
         core: &ResolvedHostCore,
         ws: &ResolvedWorldSync,
         cv: &ResolvedCombatVehicleSync,
-        local_veh_ptr: Option<usize>,
+        mut local_veh_ptr: Option<usize>,
         local_is_driver: bool,
         remote_vehicles: &[(NetEntityId, VehicleState)],
         state_bags: &StateBagStore,
         now: Instant,
-    ) {
+    ) -> Option<usize> {
         self.scratch_live_vehs.clear();
         for &(id, _) in remote_vehicles {
             self.scratch_live_vehs.insert(id);
@@ -2286,6 +2287,7 @@ impl StandaloneWorldSync {
             if let Some(rv) = self.vehicles.remove(&vid)
                 && is_valid_vehicle_entity(rv.veh_ptr, rv.handle, rv.vtable)
             {
+                forget_if_same(&mut local_veh_ptr, rv.veh_ptr);
                 unsafe { engine_destroy_vehicle(base, ws, rv.veh_ptr) };
             }
         }
@@ -2308,6 +2310,7 @@ impl StandaloneWorldSync {
                 if let Some(old) = self.vehicles.remove(&vid)
                     && is_valid_vehicle_entity(old.veh_ptr, old.handle, old.vtable)
                 {
+                    forget_if_same(&mut local_veh_ptr, old.veh_ptr);
                     unsafe { engine_destroy_vehicle(base, ws, old.veh_ptr) };
                 }
                 if st.model == 0 || self.vehicles.len() >= MAX_REMOTE_VEHICLES {
@@ -2462,6 +2465,7 @@ impl StandaloneWorldSync {
             rv.last_pos = sampled.pos;
             rv.last_rot_quat = sampled.rot_quat;
         }
+        local_veh_ptr
     }
 
     fn try_adopt_matching_local_vehicle(
@@ -3042,6 +3046,14 @@ pub fn is_valid_ped_entity(ped_ptr: usize, expected_handle: u32, expected_vtable
         && read_usize_safe(ped_ptr) == Some(expected_vtable)
         && read_u8_safe(ped_ptr + ENTITY_TYPE_OFF) == Some(ENTITY_TYPE_PED)
         && read_u32_safe(ped_ptr + ENTITY_HANDLE_OFF) == Some(expected_handle)
+}
+
+/// Drops the cached local vehicle pointer when that exact vehicle is about to be destroyed, so
+/// nothing later in the same tick dereferences or warps into the freed `CVehicle`.
+fn forget_if_same(local_veh_ptr: &mut Option<usize>, destroyed: usize) {
+    if *local_veh_ptr == Some(destroyed) {
+        *local_veh_ptr = None;
+    }
 }
 
 /// Validates that `veh_ptr` still points to the exact live `CVehicle` entity (`type == 3`,
@@ -5028,6 +5040,15 @@ pub unsafe fn apply_vehicle_window_state(
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+
+    #[test]
+    fn wsync_02_destroying_local_vehicle_forgets_its_pointer() {
+        let mut local = Some(0x1000usize);
+        forget_if_same(&mut local, 0x2000);
+        assert_eq!(local, Some(0x1000));
+        forget_if_same(&mut local, 0x1000);
+        assert_eq!(local, None);
+    }
 
     #[test]
     fn p0_03_host_creation_param_and_matrix_abi_sizes_and_alignment() {

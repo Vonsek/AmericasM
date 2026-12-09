@@ -952,7 +952,9 @@ fn p0_18_p1_14_p2_05_p2_06_untag_model_info_writecopy_stack_veh_and_page_cache()
         "repeated reads on same 4 KiB page must hit PageCache"
     );
 
-    // 6. P2-06: `HostAbi::near_alloc` is forwarded to `americasm-hook` when provided.
+    // 6. P2-06 / hook-07: `HostAbi::near_alloc` is forwarded to `americasm-hook` ONLY when MP is
+    //    enabled; this test binary runs SP-dormant, so it must NOT be wired (the MP-enabled path
+    //    is covered by `runtime::tests::init_host_abi_registers_tick_and_near_alloc_only_when_mp_enabled`).
     static ASI_NEAR_ALLOC_CALLS: std::sync::atomic::AtomicUsize =
         std::sync::atomic::AtomicUsize::new(0);
     unsafe extern "C" fn test_near_alloc(_near: usize, _size: usize) -> *mut u8 {
@@ -974,9 +976,10 @@ fn p0_18_p1_14_p2_05_p2_06_untag_model_info_writecopy_stack_veh_and_page_cache()
         .unwrap_or_else(|e| e.into_inner());
     assert!(unsafe { americasm::cta_mp_init_host_abi(&abi_with_alloc) });
     let _ = americasm_hook::TrampolineMem::allocate_and_seal(sample_addr, &[0xC3]);
-    assert!(
-        ASI_NEAR_ALLOC_CALLS.load(std::sync::atomic::Ordering::Relaxed) >= 1,
-        "HostAbi::near_alloc callback must be invoked by americasm-hook"
+    assert_eq!(
+        ASI_NEAR_ALLOC_CALLS.load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "HostAbi::near_alloc must NOT be wired into americasm-hook while SP-dormant"
     );
     americasm_hook::register_near_allocator(None);
 }

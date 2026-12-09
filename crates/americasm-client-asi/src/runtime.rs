@@ -904,7 +904,7 @@ pub fn init_isolation(dll_dir: Option<PathBuf>) -> bool {
 }
 
 /// Applies a validated [`ValidatedHostAbi`] handoff from an emulator fork:
-/// - Records optional `data_mp_dir`, `near_alloc`, and `register_tick_cb`.
+/// - Records optional `data_mp_dir`; wires `near_alloc` and `register_tick_cb` only when MP is enabled.
 /// - Installs the MP-only VEH crash handler into `<data_mp_dir>/asi-crash.log` when MP is enabled.
 /// - If `module_base` & `module_size` were provided, attaches immediately via Layer 1; otherwise
 ///   leaves PEB/VAD discovery active as fallback and returns `true`.
@@ -912,9 +912,8 @@ pub fn init_host_abi(abi: ValidatedHostAbi) -> bool {
     ensure_initialized_from_hinst();
     let module_span = abi.module_base;
     let register_tick = abi.register_tick_cb;
-    // Wire `HostAbi::near_alloc` directly into `cta-hook`'s ±2 GiB trampoline allocator!
-    americasm_hook::register_near_allocator(abi.near_alloc);
-    let crash_dir = {
+    let near_alloc = abi.near_alloc;
+    let (enabled, crash_dir) = {
         let Ok(mut rt) = runtime_lock().lock() else {
             return false;
         };
@@ -927,16 +926,21 @@ pub fn init_host_abi(abi: ValidatedHostAbi) -> bool {
         rt.host_abi = Some(abi);
         if rt.enabled {
             let cfg_path = rt.effective_config_path();
-            cfg_path.parent().map(Path::to_path_buf)
+            (true, cfg_path.parent().map(Path::to_path_buf))
         } else {
-            None
+            (false, None)
         }
     };
 
+    // SP dormancy: never wire the near-allocator or a host tick callback unless MP is enabled.
+    if enabled {
+        // Wire `HostAbi::near_alloc` directly into `cta-hook`'s ±2 GiB trampoline allocator!
+        americasm_hook::register_near_allocator(near_alloc);
+    }
     if let Some(dir) = crash_dir {
         let _ = crate::crash::install_veh_crash_handler(&dir);
     }
-    if let Some(reg_fn) = register_tick {
+    if enabled && let Some(reg_fn) = register_tick {
         // SAFETY: host supplied a valid C-ABI `register_tick_cb` in `HostAbi`.
         let ok = unsafe { reg_fn(on_host_tick, 0) };
         if ok && let Ok(mut rt) = runtime_lock().lock() {
@@ -2048,7 +2052,8 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
                         &payload,
                     );
                 }
-                if name == "cta:spawn:ServerRespawn"
+                if sender_id == PlayerId::SERVER
+                    && name == "cta:spawn:ServerRespawn"
                     && let Some(respawn) = parse_lua_server_respawn(&payload)
                 {
                     crate::diag_log::log(
@@ -2320,6 +2325,8 @@ fn run_script_tick_inner(paused: bool) {
         return;
     }
 
+    // Cached `VirtualQuery` answers live at most one tick (see `bump_page_cache_epoch`).
+    crate::discovery::bump_page_cache_epoch();
     drain_overlay_commands();
 
     let Ok(mut rt) = runtime_lock().try_lock() else {
@@ -3913,10 +3920,73 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
     }
 
+    /// Serializes tests that flip the global `RUNTIME.enabled` flag.
+    static GLOBAL_RUNTIME_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn init_host_abi_registers_tick_and_near_alloc_only_when_mp_enabled() {
+        static TICK_REGS: AtomicUsize = AtomicUsize::new(0);
+        static NEAR_ALLOCS: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn count_reg(_cb: extern "C" fn(usize), _user: usize) -> bool {
+            TICK_REGS.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+        unsafe extern "C" fn count_alloc(_near: usize, _size: usize) -> *mut u8 {
+            NEAR_ALLOCS.fetch_add(1, Ordering::Relaxed);
+            std::ptr::null_mut()
+        }
+        let abi = |data_mp_dir: Option<PathBuf>| ValidatedHostAbi {
+            module_base: None,
+            register_tick_cb: Some(count_reg),
+            near_alloc: Some(count_alloc),
+            data_mp_dir,
+        };
+        let near_target = count_alloc as *const () as usize;
+        let _lock = GLOBAL_RUNTIME_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let reset = || {
+            if let Ok(mut rt) = runtime_lock().lock() {
+                rt.enabled = false;
+                rt.host_abi = None;
+                rt.host_tick_registered = false;
+                rt.config_path = None;
+            }
+        };
+
+        // 1. SP dormant (no env opt-in, no marker): ZERO host tick callback, ZERO near-allocator.
+        reset();
+        assert!(!is_mp_enabled(None), "test requires AMERICASM_MP/CTA_MP/LARP_MP unset");
+        assert!(init_host_abi(abi(None)));
+        let _ = americasm_hook::TrampolineMem::allocate_and_seal(near_target, &[0xC3]);
+        assert_eq!(TICK_REGS.load(Ordering::Relaxed), 0, "tick cb registered in SP");
+        assert_eq!(NEAR_ALLOCS.load(Ordering::Relaxed), 0, "near_alloc wired in SP");
+        assert!(!runtime_lock().lock().unwrap().host_tick_registered);
+
+        // 2. MP enabled: both are wired.
+        let tmp = std::env::temp_dir().join(format!("cta_asi_host_abi_mp_{}", std::process::id()));
+        if let Ok(mut rt) = runtime_lock().lock() {
+            rt.enabled = true;
+        }
+        assert!(init_host_abi(abi(Some(tmp.join("data-mp")))));
+        let _ = americasm_hook::TrampolineMem::allocate_and_seal(near_target, &[0xC3]);
+        assert_eq!(TICK_REGS.load(Ordering::Relaxed), 1);
+        assert!(NEAR_ALLOCS.load(Ordering::Relaxed) >= 1);
+        assert!(runtime_lock().lock().unwrap().host_tick_registered);
+
+        americasm_hook::register_near_allocator(None);
+        crate::crash::uninstall_veh_crash_handler();
+        reset();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
     #[test]
     fn attach_discovered_yields_all_hooks_when_host_ui_is_active() {
         use crate::discovery::{ResolvedExtendedSync, ResolvedHostCore};
 
+        let _lock = GLOBAL_RUNTIME_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         struct HostUiResetGuard;
         impl Drop for HostUiResetGuard {
             fn drop(&mut self) {

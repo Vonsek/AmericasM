@@ -197,6 +197,18 @@ pub const HOST_SHELL_JS: &str = r#""use strict";
     });
   }
 
+  // Resource payloads arrive as a JSON string so they can never alter the envelope itself.
+  function parseDataJson(raw) {
+    if (typeof raw !== "string") {
+      return { ok: false, value: null };
+    }
+    try {
+      return { ok: true, value: JSON.parse(raw) };
+    } catch (_err) {
+      return { ok: false, value: null };
+    }
+  }
+
   function handleNativeMessage(msg) {
     if (!msg || typeof msg !== "object") {
       return;
@@ -211,17 +223,23 @@ pub const HOST_SHELL_JS: &str = r#""use strict";
       case "__host:reloadFrame":
         reloadFrame(msg.resource, msg.rev);
         break;
-      case "__host:postMessage":
-        forwardToFrame(msg.resource, msg.data);
+      case "__host:postMessage": {
+        const parsed = parseDataJson(msg.dataJson);
+        if (parsed.ok) {
+          forwardToFrame(msg.resource, parsed.value);
+        }
         break;
-      case "__host:reply":
+      }
+      case "__host:reply": {
+        const parsed = parseDataJson(msg.dataJson);
         forwardToFrame(msg.resource, {
           __nuiReply: true,
           reqId: msg.reqId,
-          ok: Boolean(msg.ok),
-          data: msg.data,
+          ok: Boolean(msg.ok) && parsed.ok,
+          data: parsed.ok ? parsed.value : null,
         });
         break;
+      }
       case "__host:setFocus":
         applyFocusState(Boolean(msg.hasFocus), Boolean(msg.hasCursor), msg.focusOwner || "");
         break;

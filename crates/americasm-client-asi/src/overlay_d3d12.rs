@@ -1447,6 +1447,22 @@ mod d3d12_backend {
             comp.cmd_allocs.push(alloc);
             comp.frame_fence_values.push(0);
         }
+        // The heap was sized for the swapchain seen at creation; grow it before writing past it
+        // (d3d12-01). RTV heaps are CPU-only, so dropping the old one is safe once recorded.
+        if unsafe { comp.rtv_heap.GetDesc() }.NumDescriptors < buffer_count {
+            let Ok(heap) = (unsafe {
+                comp.device
+                    .CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                        NumDescriptors: buffer_count,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                        NodeMask: 0,
+                    })
+            }) else {
+                return false;
+            };
+            comp.rtv_heap = heap;
+        }
         let start = unsafe { comp.rtv_heap.GetCPUDescriptorHandleForHeapStart() };
         for i in 0..buffer_count {
             let Ok(bb): Result<ID3D12Resource, _> = (unsafe { sc3.GetBuffer(i) }) else {

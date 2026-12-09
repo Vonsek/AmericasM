@@ -430,6 +430,10 @@
     if (event.origin !== window.location.origin && event.origin !== "https://americasm-nui.local") {
       return;
     }
+    // Only the host shell (our parent) may drive this UI; sibling frames share our origin.
+    if (event.source !== window.parent) {
+      return;
+    }
     handleHostMessage(event.data);
   });
   if (window.chrome && window.chrome.webview) {
