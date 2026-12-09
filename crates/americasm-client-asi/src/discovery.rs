@@ -238,6 +238,10 @@ pub struct ResolvedExtendedSync {
     pub motion_set_desired_heading: Option<usize>,
     // RAGE9 Script-VM native dispatch call site (AOB-resolved, panic-safe NativeInvoker).
     pub script_vm_native_dispatch_site: Option<usize>,
+    // Local player model-swap sync-streaming bypass (`world_create_player` -> `0x05bafa20` call site
+    // and random outfit fallback `0x0075f0e0` for generic citizens without a fixed default outfit).
+    pub world_create_player_sync_req_site: Option<usize>,
+    pub ped_gen_random_variation: Option<usize>,
 }
 
 impl ResolvedExtendedSync {
@@ -300,6 +304,8 @@ impl ResolvedExtendedSync {
             build_heading_packet: get(&["build_heading_packet"]),
             motion_set_desired_heading: get(&["motion_set_desired_heading"]),
             script_vm_native_dispatch_site: get(&["script_vm_native_dispatch_site"]),
+            world_create_player_sync_req_site: get(&["world_create_player_sync_req_site"]),
+            ped_gen_random_variation: get(&["ped_gen_random_variation"]),
         }
     }
 

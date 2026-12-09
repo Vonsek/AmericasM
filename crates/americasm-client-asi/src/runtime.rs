@@ -726,6 +726,7 @@ pub struct AsiRuntime {
     veh_spawn_gate_hook: Option<CallSiteHook>,
     weapon_fire_hook: Option<CallSiteHook>,
     cam_commit_hook: Option<CallSiteHook>,
+    create_player_sync_req_hook: Option<CallSiteHook>,
     pause_ui_hooks: Option<PauseUiHooks>,
     story_purge_hooks: Option<StoryPurgeHooks>,
     just_no_script_hooks: Option<JustNoScriptHooks>,
@@ -809,6 +810,7 @@ impl AsiRuntime {
             veh_spawn_gate_hook: None,
             weapon_fire_hook: None,
             cam_commit_hook: None,
+            create_player_sync_req_hook: None,
             pause_ui_hooks: None,
             story_purge_hooks: None,
             just_no_script_hooks: None,
@@ -1343,6 +1345,36 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
             None
         };
 
+        // Install optional AOB-resolved `world_create_player_sync_req_site` hook so local player
+        // model swaps reuse our asynchronously pre-streamed `(fw_id, var12)` and bypass `0x05bafa20`'s
+        // synchronous `LoadAllRequestedObjects` flush (which triggers `int3` inside `on_script_tick`).
+        let create_player_sync_req_hook =
+            if let Some(site_rva) = title.extended_sync.world_create_player_sync_req_site
+                && read_u8_safe(title.base + site_rva) == Some(0xE8)
+            {
+                match unsafe {
+                    CallSiteHook::install_before_skippable(
+                        title.base + site_rva,
+                        crate::world_sync::on_create_player_sync_req_before,
+                        0,
+                    )
+                } {
+                    Ok(h) => {
+                        crate::diag_log::log("create_player_sync_req_hook", "installed");
+                        Some(h)
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            %err,
+                            "optional world_create_player_sync_req_site hook failed; continuing"
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+
         crate::discovery::bump_page_cache_epoch();
         BLOCK_STORY_SCRIPTS.store(false, Ordering::Relaxed);
         PENDING_LOCAL_SHOTS.store(0, Ordering::Relaxed);
@@ -1354,6 +1386,7 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
         rt.veh_spawn_gate_hook = veh_spawn_gate_hook;
         rt.weapon_fire_hook = weapon_fire_hook;
         rt.cam_commit_hook = cam_commit_hook;
+        rt.create_player_sync_req_hook = create_player_sync_req_hook;
         rt.pause_ui_hooks = pause_ui_hooks;
         rt.story_purge_hooks = Some(story_purge_hooks);
         rt.just_no_script_hooks = Some(just_no_script_hooks);
@@ -1609,6 +1642,7 @@ pub fn detach() {
         rt.just_no_script_hooks = None;
         rt.story_purge_hooks = None;
         rt.pause_ui_hooks = None;
+        rt.create_player_sync_req_hook = None;
         rt.cam_commit_hook = None;
         rt.weapon_fire_hook = None;
         rt.veh_spawn_gate_hook = None;

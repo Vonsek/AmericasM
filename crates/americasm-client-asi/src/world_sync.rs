@@ -46,6 +46,111 @@ impl Drop for MpVehSpawnGuard {
     }
 }
 
+/// Pre-streamed `(fw_model_id, var12)` payload armed strictly for the duration of
+/// `step_local_model_swap`'s `CGame::CreatePlayer` call so `world_create_player_sync_req_site`
+/// (`0x0267399c` -> `0x05bafa20`) bypasses RAGE9's synchronous `LoadAllRequestedObjects` flush
+/// (which triggers an `int3` assertion at `title+0x009d9c1f` when invoked from `on_script_tick`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct PreloadedLocalSwapPayload {
+    fw_model_id: u32,
+    var12: [u8; 12],
+    bypassed: bool,
+}
+
+static LOCAL_SWAP_PRELOAD_ARMED: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    static PRELOADED_LOCAL_SWAP: Cell<Option<PreloadedLocalSwapPayload>> = const { Cell::new(None) };
+}
+
+struct LocalSwapPreloadGuard;
+
+impl LocalSwapPreloadGuard {
+    fn arm(fw_model_id: u32, var12: [u8; 12]) -> Self {
+        PRELOADED_LOCAL_SWAP.with(|c| {
+            c.set(Some(PreloadedLocalSwapPayload {
+                fw_model_id,
+                var12,
+                bypassed: false,
+            }));
+        });
+        LOCAL_SWAP_PRELOAD_ARMED.store(true, Ordering::Release);
+        Self
+    }
+
+    fn was_bypassed(&self) -> bool {
+        PRELOADED_LOCAL_SWAP.with(|c| c.get().is_some_and(|p| p.bypassed))
+    }
+}
+
+impl Drop for LocalSwapPreloadGuard {
+    fn drop(&mut self) {
+        LOCAL_SWAP_PRELOAD_ARMED.store(false, Ordering::Release);
+        PRELOADED_LOCAL_SWAP.with(|c| c.set(None));
+    }
+}
+
+/// Returns `true` when a `PedVariation12` has no concrete outfit hash (`var12[0..4] == 0`),
+/// meaning `0x05bafa20` would otherwise invoke the PRNG outfit picker (`0x0075f0e0`) and
+/// force a synchronous `LoadAllRequestedObjects` flush.
+#[inline]
+pub fn var12_needs_random_outfit(var12: &[u8; 12]) -> bool {
+    u32::from_le_bytes([var12[0], var12[1], var12[2], var12[3]]) == 0
+}
+
+/// Applies the preloaded local-swap bypass to the `world_create_player_sync_req_site` register
+/// snapshot (`RCX = out_req`, `EDX = fw_model_id`, `R8 = var12_ptr`).
+///
+/// # Safety
+/// When armed with a matching `fw_model_id`, `regs.rcx` must point to at least `0x18` writable
+/// bytes (`PedModelRequestBuf`) and `regs.r8` must point to at least `12` writable bytes (`var12`).
+unsafe fn apply_create_player_sync_req_bypass(regs: &mut americasm_hook::HookRegs) -> bool {
+    let Some(mut payload) = PRELOADED_LOCAL_SWAP.with(Cell::get) else {
+        return false;
+    };
+    if (regs.rdx as u32) != payload.fw_model_id {
+        return false;
+    }
+    let out_req = regs.rcx as usize;
+    let var12_ptr = regs.r8 as usize;
+    if out_req < MIN_USER_ADDR || var12_ptr < MIN_USER_ADDR {
+        return false;
+    }
+    // Zero `out_req` so `world_create_player`'s epilogue (`0x5da07d0` -> `0x52d56f0`) sees
+    // `slot == 0` and safely no-ops while `step_local_model_swap`'s own `swap.req` pins the
+    // streamed assets across `CreatePedWithVar`.
+    // SAFETY: Caller (`world_create_player`) passes stack-allocated `[rsp+0x68]` (0x18B) and
+    // `[rsp+0x58]` (12B), both verified above `MIN_USER_ADDR`.
+    unsafe {
+        std::ptr::write_bytes(out_req as *mut u8, 0, std::mem::size_of::<PedModelRequestBuf>());
+        std::ptr::copy_nonoverlapping(payload.var12.as_ptr(), var12_ptr as *mut u8, 12);
+    }
+    regs.rax = regs.rcx;
+    regs.skip_call = 1;
+    payload.bypassed = true;
+    PRELOADED_LOCAL_SWAP.with(|c| c.set(Some(payload)));
+    true
+}
+
+/// Skippable call-site hook installed at `world_create_player_sync_req_site` (`0x0267399c` ->
+/// `0x05bafa20`). Passes through untouched for native game boot; during `step_local_model_swap`,
+/// injects our already-streamed `(fw_model_id, var12)` and skips `0x05bafa20` so RAGE9 never
+/// invokes synchronous `CStreaming::LoadAllRequestedObjects` (`0x01c82b20`) mid-script-tick.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn on_create_player_sync_req_before(
+    regs: *mut americasm_hook::HookRegs,
+    _user_data: usize,
+) {
+    if !LOCAL_SWAP_PRELOAD_ARMED.load(Ordering::Acquire) || regs.is_null() {
+        return;
+    }
+    americasm_hook::ffi_guard("world_create_player_sync_req", (), || {
+        // SAFETY: `regs` is a valid non-null 16-byte aligned `HookRegs` frame from `americasm-hook`.
+        let r = unsafe { &mut *regs };
+        let _ = unsafe { apply_create_player_sync_req_bypass(r) };
+    });
+}
+
 use americasm_proto::{
     ActionSyncError, AnimSync, BagTarget, BagValue, DoorState, EntityAttachmentEdge, NetEntityId,
     PlayerId, PlayerState, StateBagStore, VehiclePhysicsStateV2, VehicleState, WorldEnvState,
@@ -1580,6 +1685,7 @@ pub struct StandaloneWorldSync {
     veh_spawn_cooldown: HashMap<NetEntityId, Instant>,
     promoted_local_vehs: HashMap<usize, Instant>,
     pending_local_swap: Option<PendingLocalModelSwap>,
+    stale_local_reqs: Vec<PedModelRequestBuf>,
     last_local_swap_at: Option<Instant>,
     env: EnvSyncState,
     pending_doors: Vec<DoorState>,
@@ -1750,6 +1856,11 @@ impl StandaloneWorldSync {
         {
             return;
         }
+        if let Some(prev) = self.pending_local_swap.take()
+            && prev.fw_model_id != INVALID_MODEL_ID
+        {
+            self.stale_local_reqs.push(*prev.req);
+        }
         self.pending_local_swap = Some(PendingLocalModelSwap {
             model_hash,
             fw_model_id: INVALID_MODEL_ID,
@@ -1877,9 +1988,13 @@ impl StandaloneWorldSync {
     ) -> bool {
         let Some(ws) = title.world_sync else {
             self.pending_local_swap = None;
-        self.last_local_swap_at = None;
+            self.stale_local_reqs.clear();
+            self.last_local_swap_at = None;
             return false;
         };
+        for mut stale in self.stale_local_reqs.drain(..) {
+            unsafe { engine_ped_model_release(title.base, &ws, &mut stale) };
+        }
         let Some(mut swap) = self.pending_local_swap.take() else {
             return false;
         };
@@ -1899,7 +2014,12 @@ impl StandaloneWorldSync {
                 return false;
             }
             swap.fw_model_id = fw_id;
-            let var12 = unsafe { engine_gen_default_ped_variation(title.base, &ws, fw_id) };
+            let mut var12 = unsafe { engine_gen_default_ped_variation(title.base, &ws, fw_id) };
+            if var12_needs_random_outfit(&var12)
+                && let Some(rand_rva) = title.extended_sync.ped_gen_random_variation
+            {
+                var12 = unsafe { engine_gen_random_ped_variation(title.base, rand_rva, fw_id) };
+            }
             unsafe {
                 engine_ped_model_request_async(title.base, &ws, &mut swap.req, fw_id, &var12);
             }
@@ -1964,11 +2084,25 @@ impl StandaloneWorldSync {
             return true;
         }
 
+        let raw_var12 = unsafe { engine_ped_model_req_resolve_var12(title.base, &ws, &swap.req) };
+        let resolved_var12 = normalize_streamed_var12(raw_var12);
+        let outfit_hash = u32::from_le_bytes([
+            resolved_var12[0],
+            resolved_var12[1],
+            resolved_var12[2],
+            resolved_var12[3],
+        ]);
+
         type CreatePlayerFn = unsafe extern "C" fn(*mut Vec4Aligned, u64);
         let create_player: CreatePlayerFn =
             unsafe { std::mem::transmute(title.base + title.resolved.create_player) };
+        let bypass_guard = LocalSwapPreloadGuard::arm(swap.fw_model_id, resolved_var12);
         unsafe {
             create_player(&mut pos16, swap.model_hash);
+        }
+        let bypassed = bypass_guard.was_bypassed();
+        drop(bypass_guard);
+        unsafe {
             engine_ped_model_release(title.base, &ws, &mut swap.req);
         }
 
@@ -1983,7 +2117,10 @@ impl StandaloneWorldSync {
             self.local_appearance_ped_ptr = 0;
             crate::diag_log::log(
                 "local_swap_ok",
-                &format!("model=0x{:016x}", swap.model_hash),
+                &format!(
+                    "model=0x{:016x} outfit=0x{:08x} bypass={bypassed}",
+                    swap.model_hash, outfit_hash
+                ),
             );
         }
         true
@@ -2280,6 +2417,9 @@ impl StandaloneWorldSync {
         {
             unsafe { engine_ped_model_release(title.base, &ws, &mut swap.req) };
         }
+        for mut stale in self.stale_local_reqs.drain(..) {
+            unsafe { engine_ped_model_release(title.base, &ws, &mut stale) };
+        }
         self.pending_veh_models.clear();
         self.ped_spawn_cooldown.clear();
         self.veh_spawn_cooldown.clear();
@@ -2307,6 +2447,7 @@ impl StandaloneWorldSync {
         self.veh_spawn_cooldown.clear();
         self.promoted_local_vehs.clear();
         self.pending_local_swap = None;
+        self.stale_local_reqs.clear();
         self.last_local_swap_at = None;
         self.pending_doors.clear();
         self.applied_doors.clear();
@@ -3673,6 +3814,14 @@ unsafe fn engine_gen_default_ped_variation(
 ) -> [u8; 12] {
     type FnType = unsafe extern "C" fn(*mut u8, u32, *const u8);
     let f: FnType = unsafe { std::mem::transmute(base + ws.gen_default_ped_variation) };
+    let mut var12 = [0u8; 12];
+    unsafe { f(var12.as_mut_ptr(), fw_model_id, std::ptr::null()) };
+    var12
+}
+
+unsafe fn engine_gen_random_ped_variation(base: usize, rva: usize, fw_model_id: u32) -> [u8; 12] {
+    type FnType = unsafe extern "C" fn(*mut u8, u32, *const u8);
+    let f: FnType = unsafe { std::mem::transmute(base + rva) };
     let mut var12 = [0u8; 12];
     unsafe { f(var12.as_mut_ptr(), fw_model_id, std::ptr::null()) };
     var12
@@ -5704,5 +5853,78 @@ mod layout_tests {
             assert!(!apply_vehicle_tyre_burst(0x1000_0000, &cv, 0x2000_0000, 9, true, true));
             assert!(!apply_vehicle_window_state(0x1000_0000, &cv, 0x2000_0000, 9, true, true));
         }
+    }
+
+    #[test]
+    fn v3_local_swap_preload_bypass_injects_var12_zeroes_req_and_skips_sync_flush() {
+        assert!(var12_needs_random_outfit(&[0u8; 12]));
+        assert!(!var12_needs_random_outfit(&[
+            0x78, 0x56, 0x34, 0x12, 0, 0, 0, 0, 0x14, 0, 1, 0xff
+        ]));
+
+        let expected_var12 = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x14, 0x00, 0x01, 0xff];
+        let mut out_req = PedModelRequestBuf([0xAAu8; 0x18]);
+        let mut target_var12 = [0xBBu8; 12];
+
+        // 1. Disarmed: callback must pass through without touching memory or skip_call.
+        let mut regs = americasm_hook::HookRegs {
+            rcx: (&mut out_req as *mut PedModelRequestBuf) as u64,
+            rdx: 0x0000_1234,
+            r8: target_var12.as_mut_ptr() as u64,
+            ..Default::default()
+        };
+        on_create_player_sync_req_before(&mut regs as *mut _, 0);
+        assert_eq!(regs.skip_call, 0);
+        assert_eq!(out_req.0, [0xAAu8; 0x18]);
+        assert_eq!(target_var12, [0xBBu8; 12]);
+
+        // 2. Armed with mismatched fw_model_id: must NOT bypass.
+        let guard = LocalSwapPreloadGuard::arm(0x0000_5678, expected_var12);
+        on_create_player_sync_req_before(&mut regs as *mut _, 0);
+        assert_eq!(regs.skip_call, 0);
+        assert!(!guard.was_bypassed());
+        drop(guard);
+
+        // 3. Armed with matching fw_model_id: zeroes out_req, copies var12, sets rax=rcx & skip_call=1.
+        let guard = LocalSwapPreloadGuard::arm(0x0000_1234, expected_var12);
+        on_create_player_sync_req_before(&mut regs as *mut _, 0);
+        assert_eq!(regs.skip_call, 1);
+        assert_eq!(regs.rax, regs.rcx);
+        assert_eq!(out_req.0, [0u8; 0x18]);
+        assert_eq!(target_var12, expected_var12);
+        assert!(guard.was_bypassed());
+        drop(guard);
+
+        // 4. Dropped RAII guard disarms cleanly.
+        assert!(!LOCAL_SWAP_PRELOAD_ARMED.load(Ordering::Acquire));
+        let mut regs2 = americasm_hook::HookRegs {
+            rcx: (&mut out_req as *mut PedModelRequestBuf) as u64,
+            rdx: 0x0000_1234,
+            r8: target_var12.as_mut_ptr() as u64,
+            ..Default::default()
+        };
+        on_create_player_sync_req_before(&mut regs2 as *mut _, 0);
+        assert_eq!(regs2.skip_call, 0);
+
+        // 5. Invalid low pointers must never dereference or bypass even when armed.
+        let guard = LocalSwapPreloadGuard::arm(0x0000_1234, expected_var12);
+        let mut bad_regs = americasm_hook::HookRegs {
+            rcx: 0x100,
+            rdx: 0x0000_1234,
+            r8: 0x200,
+            ..Default::default()
+        };
+        on_create_player_sync_req_before(&mut bad_regs as *mut _, 0);
+        assert_eq!(bad_regs.skip_call, 0);
+        assert!(!guard.was_bypassed());
+        drop(guard);
+
+        // 6. Both new signatures resolve via `ResolvedExtendedSync::from_symbol_map`.
+        let mut sym_map = HashMap::new();
+        sym_map.insert("world_create_player_sync_req_site".to_owned(), 0x0267_399c);
+        sym_map.insert("ped_gen_random_variation".to_owned(), 0x0075_f0e0);
+        let ext = ResolvedExtendedSync::from_symbol_map(&sym_map);
+        assert_eq!(ext.world_create_player_sync_req_site, Some(0x0267_399c));
+        assert_eq!(ext.ped_gen_random_variation, Some(0x0075_f0e0));
     }
 }
