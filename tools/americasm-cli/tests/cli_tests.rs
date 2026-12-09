@@ -240,6 +240,14 @@ fn build_minimal_dds(width: u32, height: u32, mip_count: u32, fourcc: Option<&[u
         buf[80..84].copy_from_slice(&0x40u32.to_le_bytes()); // DDPF_RGB
         buf[88..92].copy_from_slice(&32u32.to_le_bytes()); // 32 bpp RGBA
     }
+    // The validator checks that the pixel payload is really there (audit vfs-dds-vram-01), so
+    // append it for every mip level: 8-byte 4x4 blocks for DXT1, 4 bytes per pixel for RGBA.
+    let (mut w, mut h, mut payload) = (width as usize, height as usize, 0usize);
+    for _ in 0..mip_count.max(1) {
+        payload += if fourcc.is_some() { w.div_ceil(4) * h.div_ceil(4) * 8 } else { w * h * 4 };
+        (w, h) = ((w / 2).max(1), (h / 2).max(1));
+    }
+    buf.resize(128 + payload, 0);
     buf
 }
 
