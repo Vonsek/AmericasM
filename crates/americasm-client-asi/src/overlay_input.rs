@@ -705,8 +705,9 @@ pub fn set_window_title_brand(server_name: Option<&str>) {
         if *guard == title {
             return;
         }
-        *guard = title;
+        *guard = title.clone();
     }
+    crate::diag_log::log("window_title", &format!("title='{title}'"));
     #[cfg(all(windows, target_arch = "x86_64"))]
     {
         use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
@@ -790,6 +791,7 @@ pub fn sync_cursor_visibility(want_visible: bool) {
     if prev == want_visible {
         return;
     }
+    crate::diag_log::log("cursor_sync", &format!("want_visible={want_visible}"));
     let hwnd = SUBCLASSED_HWND.load(Ordering::Acquire);
     if hwnd != 0 {
         // SAFETY: posting a custom `WM_APP` message to the live subclassed window handle.

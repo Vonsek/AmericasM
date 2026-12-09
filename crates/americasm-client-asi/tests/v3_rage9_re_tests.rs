@@ -468,3 +468,42 @@ fn metaped_swisstable_scanner_and_window_title_branding() {
         Some(0x2222_0001)
     );
 }
+
+#[test]
+fn diag_log_rotates_prev_session_and_records_lockfree_crash_breadcrumbs() {
+    use americasm::crash::exception_code_name;
+    use americasm::diag_log::{
+        BUILD_GIT_SHA, DIAGNOSTIC_PREV_LOG_FILENAME, copy_crash_breadcrumbs_lockfree,
+        record_crash_breadcrumb, reset_file_with_line,
+    };
+
+    assert!(!BUILD_GIT_SHA.is_empty());
+    assert_eq!(exception_code_name(0xC000_0005), "ACCESS_VIOLATION");
+    assert_eq!(exception_code_name(0x8000_0003), "BREAKPOINT_ASSERT");
+
+    let dir = std::env::temp_dir().join(format!(
+        "americasm_diag_rot_{}",
+        std::process::id()
+    ));
+    let mp_logs = dir.join("data-mp").join("logs");
+    let _ = std::fs::remove_dir_all(&dir);
+    let log_path = mp_logs.join("americasm.log");
+
+    assert!(reset_file_with_line(&log_path, "session-one-line"));
+    assert!(reset_file_with_line(&log_path, "session-two-line"));
+
+    let cur = std::fs::read_to_string(&log_path).expect("read current log");
+    let prev = std::fs::read_to_string(mp_logs.join(DIAGNOSTIC_PREV_LOG_FILENAME))
+        .expect("read rotated prev log");
+    assert!(cur.contains("session-two-line"));
+    assert!(prev.contains("session-one-line"));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    record_crash_breadcrumb("bc_marker_alpha");
+    record_crash_breadcrumb("bc_marker_beta");
+    let mut buf = [0u8; 2048];
+    let n = copy_crash_breadcrumbs_lockfree(&mut buf);
+    let text = String::from_utf8_lossy(&buf[..n]);
+    assert!(text.contains("bc_marker_alpha"));
+    assert!(text.contains("bc_marker_beta"));
+}

@@ -21,10 +21,29 @@ static CRASH_LOG_PATH: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
 static CRASH_LOG_UTF16: [AtomicU16; MAX_CRASH_PATH_U16] =
     [const { AtomicU16::new(0) }; MAX_CRASH_PATH_U16];
 static CRASH_LOG_UTF16_READY: AtomicBool = AtomicBool::new(false);
+static CRASH_LOG_APPDATA_UTF16: [AtomicU16; MAX_CRASH_PATH_U16] =
+    [const { AtomicU16::new(0) }; MAX_CRASH_PATH_U16];
+static CRASH_LOG_APPDATA_UTF16_READY: AtomicBool = AtomicBool::new(false);
 static TITLE_BASE_FOR_CRASH: AtomicUsize = AtomicUsize::new(0);
 static TITLE_SIZE_FOR_CRASH: AtomicUsize = AtomicUsize::new(0);
 static VEH_HANDLE: AtomicUsize = AtomicUsize::new(0);
 static CRASH_ALREADY_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// Returns a short human-readable label for a fatal NTSTATUS exception code.
+pub const fn exception_code_name(code: u32) -> &'static str {
+    match code {
+        0xC000_0005 => "ACCESS_VIOLATION",
+        0xC000_00FD => "STACK_OVERFLOW",
+        0xC000_001D => "ILLEGAL_INSTRUCTION",
+        0xC000_0096 => "PRIVILEGED_INSTRUCTION",
+        0xC000_0006 => "IN_PAGE_ERROR",
+        0xC000_0094 => "INT_DIVIDE_BY_ZERO",
+        0xC000_008C => "ARRAY_BOUNDS_EXCEEDED",
+        0xC000_0409 => "STACK_BUFFER_OVERRUN",
+        0x8000_0003 => "BREAKPOINT_ASSERT",
+        _ => "UNKNOWN",
+    }
+}
 
 /// Returns `true` ONLY for genuinely fatal hardware/memory exceptions that should be recorded
 /// in `data-mp/asi-crash.log` (filters out C++ EH `0xE06D7363`, thread-naming `0x406D1388`, etc.).
@@ -160,22 +179,32 @@ pub fn set_title_span(base: usize, size: usize) {
 }
 
 #[cfg(windows)]
-fn store_utf16_crash_path(log_path: &Path) {
+fn store_utf16_path_slot(
+    slot: &[AtomicU16; MAX_CRASH_PATH_U16],
+    ready: &AtomicBool,
+    log_path: &Path,
+) {
     use std::os::windows::ffi::OsStrExt;
-    CRASH_LOG_UTF16_READY.store(false, Ordering::Release);
+    ready.store(false, Ordering::Release);
     let mut idx = 0usize;
     for unit in log_path.as_os_str().encode_wide() {
         if idx + 1 >= MAX_CRASH_PATH_U16 {
             return;
         }
-        CRASH_LOG_UTF16[idx].store(unit, Ordering::Relaxed);
+        slot[idx].store(unit, Ordering::Relaxed);
         idx += 1;
     }
-    CRASH_LOG_UTF16[idx].store(0, Ordering::Relaxed);
-    CRASH_LOG_UTF16_READY.store(idx > 0, Ordering::Release);
+    slot[idx].store(0, Ordering::Relaxed);
+    ready.store(idx > 0, Ordering::Release);
 }
 
-/// Installs the Windows VEH crash-log handler targeting `<data_mp_dir>/asi-crash.log`.
+#[cfg(windows)]
+fn store_utf16_crash_path(log_path: &Path) {
+    store_utf16_path_slot(&CRASH_LOG_UTF16, &CRASH_LOG_UTF16_READY, log_path);
+}
+
+/// Installs the Windows VEH crash-log handler targeting `<data_mp_dir>/asi-crash.log` AND
+/// best-effort `%LOCALAPPDATA%\AmericasM\logs\asi-crash.log` right beside `americasm.log`.
 /// Safe to call multiple times (updates target path without registering duplicate VEH handlers).
 pub fn install_veh_crash_handler(data_mp_dir: &Path) -> PathBuf {
     let raw_log_path = data_mp_dir.join(CRASH_LOG_FILENAME);
@@ -192,7 +221,36 @@ pub fn install_veh_crash_handler(data_mp_dir: &Path) -> PathBuf {
         *guard = Some(log_path.clone());
     }
     #[cfg(windows)]
-    store_utf16_crash_path(&log_path);
+    {
+        store_utf16_crash_path(&log_path);
+        let appdata_override = std::env::var_os("AMERICASM_APPDATA_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let secondary = appdata_override
+            .or_else(|| {
+                if cfg!(test) {
+                    None
+                } else {
+                    std::env::var_os("LOCALAPPDATA")
+                        .filter(|v| !v.is_empty())
+                        .map(|lad| PathBuf::from(lad).join("AmericasM"))
+                }
+            })
+            .map(|root| root.join("logs").join(CRASH_LOG_FILENAME));
+        if let Some(sec) = secondary
+            && sec != log_path
+            && let Ok(safe_sec) = crate::sp_isolation::guard_mp_write_path(&sec)
+        {
+            if let Some(p) = safe_sec.parent() {
+                let _ = std::fs::create_dir_all(p);
+            }
+            store_utf16_path_slot(
+                &CRASH_LOG_APPDATA_UTF16,
+                &CRASH_LOG_APPDATA_UTF16_READY,
+                &safe_sec,
+            );
+        }
+    }
     CRASH_ALREADY_LOGGED.store(false, Ordering::Release);
 
     #[cfg(all(windows, target_arch = "x86_64"))]
@@ -239,15 +297,17 @@ pub fn uninstall_veh_crash_handler() {
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
-unsafe fn write_crash_report_raw_win32(bytes: &[u8]) {
+unsafe fn append_crash_bytes_to_slot(
+    slot: &[AtomicU16; MAX_CRASH_PATH_U16],
+    ready: &AtomicBool,
+    bytes: &[u8],
+) {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-
     const FILE_APPEND_DATA: u32 = 0x0004;
     const FILE_SHARE_READ: u32 = 0x0001;
     const FILE_SHARE_WRITE: u32 = 0x0002;
     const OPEN_ALWAYS: u32 = 4;
     const FILE_ATTRIBUTE_NORMAL: u32 = 0x0080;
-    const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -267,43 +327,70 @@ unsafe fn write_crash_report_raw_win32(bytes: &[u8]) {
             lp_number_of_bytes_written: *mut u32,
             lp_overlapped: *mut core::ffi::c_void,
         ) -> i32;
+    }
+
+    if !ready.load(Ordering::Acquire) {
+        return;
+    }
+    let mut path_buf = [0u16; MAX_CRASH_PATH_U16];
+    for (dst, src) in path_buf.iter_mut().zip(slot.iter()) {
+        let v = src.load(Ordering::Relaxed);
+        *dst = v;
+        if v == 0 {
+            break;
+        }
+    }
+    path_buf[MAX_CRASH_PATH_U16 - 1] = 0;
+    let h = unsafe {
+        CreateFileW(
+            path_buf.as_ptr(),
+            FILE_APPEND_DATA,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            core::ptr::null(),
+            OPEN_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            core::ptr::null_mut(),
+        )
+    };
+    if !h.is_null() && h != INVALID_HANDLE_VALUE {
+        let mut written = 0u32;
+        unsafe {
+            let _ = WriteFile(
+                h,
+                bytes.as_ptr(),
+                bytes.len() as u32,
+                &mut written,
+                core::ptr::null_mut(),
+            );
+            let _ = CloseHandle(h);
+        }
+    }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+unsafe fn write_crash_report_raw_win32(bytes: &[u8]) {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn WriteFile(
+            h_file: *mut core::ffi::c_void,
+            lp_buffer: *const u8,
+            n_number_of_bytes_to_write: u32,
+            lp_number_of_bytes_written: *mut u32,
+            lp_overlapped: *mut core::ffi::c_void,
+        ) -> i32;
         fn GetStdHandle(n_std_handle: u32) -> *mut core::ffi::c_void;
     }
 
-    if CRASH_LOG_UTF16_READY.load(Ordering::Acquire) {
-        let mut path_buf = [0u16; MAX_CRASH_PATH_U16];
-        for (dst, src) in path_buf.iter_mut().zip(CRASH_LOG_UTF16.iter()) {
-            let v = src.load(Ordering::Relaxed);
-            *dst = v;
-            if v == 0 {
-                break;
-            }
-        }
-        path_buf[MAX_CRASH_PATH_U16 - 1] = 0;
-        let h = unsafe {
-            CreateFileW(
-                path_buf.as_ptr(),
-                FILE_APPEND_DATA,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                core::ptr::null(),
-                OPEN_ALWAYS,
-                FILE_ATTRIBUTE_NORMAL,
-                core::ptr::null_mut(),
-            )
-        };
-        if !h.is_null() && h != INVALID_HANDLE_VALUE {
-            let mut written = 0u32;
-            unsafe {
-                let _ = WriteFile(
-                    h,
-                    bytes.as_ptr(),
-                    bytes.len() as u32,
-                    &mut written,
-                    core::ptr::null_mut(),
-                );
-                let _ = CloseHandle(h);
-            }
-        }
+    unsafe {
+        append_crash_bytes_to_slot(&CRASH_LOG_UTF16, &CRASH_LOG_UTF16_READY, bytes);
+        append_crash_bytes_to_slot(
+            &CRASH_LOG_APPDATA_UTF16,
+            &CRASH_LOG_APPDATA_UTF16_READY,
+            bytes,
+        );
     }
 
     // Best-effort lock-free write to raw Win32 STD_ERROR_HANDLE (bypasses Rust stderr Mutex).
@@ -322,11 +409,91 @@ unsafe fn write_crash_report_raw_win32(bytes: &[u8]) {
     }
 }
 
+/// Resolves an instruction address to `<basename>+0x<rva>` (zero heap, basename-only to avoid
+/// leaking local usernames in paths). Falls back to `title+0x...` or `trampoline-or-jit`.
+#[cfg(all(windows, target_arch = "x86_64"))]
+unsafe fn write_addr_module_label(
+    w: &mut StackBufWriter<'_>,
+    addr: u64,
+    title_base: usize,
+    title_size: usize,
+) {
+    const GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: u32 = 0x0000_0002;
+    const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x0000_0004;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleExW(
+            dw_flags: u32,
+            lp_module_name: *const u16,
+            ph_module: *mut *mut core::ffi::c_void,
+        ) -> i32;
+        fn GetModuleFileNameW(
+            h_module: *mut core::ffi::c_void,
+            lp_filename: *mut u16,
+            n_size: u32,
+        ) -> u32;
+    }
+
+    let addr_usize = addr as usize;
+    if title_base != 0
+        && addr_usize >= title_base
+        && addr_usize < title_base.saturating_add(title_size)
+    {
+        w.push_bytes(b"title+0x");
+        w.push_hex((addr_usize - title_base) as u64, 8);
+        return;
+    }
+
+    let mut hmod: *mut core::ffi::c_void = core::ptr::null_mut();
+    let ok = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            addr_usize as *const u16,
+            &mut hmod,
+        )
+    };
+    if ok != 0 && !hmod.is_null() {
+        let mod_base = hmod as usize;
+        let mut name_w = [0u16; 260];
+        let len = unsafe { GetModuleFileNameW(hmod, name_w.as_mut_ptr(), name_w.len() as u32) }
+            as usize;
+        let slice = &name_w[..len.min(name_w.len())];
+        let start = slice
+            .iter()
+            .rposition(|&c| c == b'\\' as u16 || c == b'/' as u16)
+            .map_or(0, |i| i + 1);
+        for &u in &slice[start..] {
+            let b = if (0x20..=0x7e).contains(&u) {
+                u as u8
+            } else {
+                b'?'
+            };
+            w.push_bytes(&[b]);
+        }
+        w.push_bytes(b"+0x");
+        w.push_hex(addr_usize.saturating_sub(mod_base) as u64, 8);
+    } else {
+        w.push_bytes(b"trampoline-or-jit");
+    }
+}
+
 #[cfg(all(windows, target_arch = "x86_64"))]
 unsafe extern "system" fn veh_handler(
     info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
 ) -> i32 {
     const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn IsDebuggerPresent() -> i32;
+        fn RtlCaptureStackBackTrace(
+            frames_to_skip: u32,
+            frames_to_capture: u32,
+            back_trace: *mut *mut core::ffi::c_void,
+            back_trace_hash: *mut u32,
+        ) -> u16;
+    }
 
     if info.is_null() {
         return EXCEPTION_CONTINUE_SEARCH;
@@ -339,7 +506,8 @@ unsafe extern "system" fn veh_handler(
         return EXCEPTION_CONTINUE_SEARCH;
     }
     let code = unsafe { (*rec_ptr).ExceptionCode as u32 };
-    if !is_fatal_exception_code(code) {
+    let is_unhandled_assert = code == 0x8000_0003 && unsafe { IsDebuggerPresent() } == 0;
+    if !is_fatal_exception_code(code) && !is_unhandled_assert {
         return EXCEPTION_CONTINUE_SEARCH;
     }
     // Guard against recursive exception logging.
@@ -366,8 +534,88 @@ unsafe extern "system" fn veh_handler(
 
     let base = TITLE_BASE_FOR_CRASH.load(Ordering::Acquire);
     let size = TITLE_SIZE_FOR_CRASH.load(Ordering::Acquire);
-    let mut stack_buf = [0u8; 256];
-    let n = format_crash_report_buf(&mut stack_buf, code, rip, rsp, fault_addr, base, size);
+    let mut stack_buf = [0u8; 4096];
+    let mut w = StackBufWriter::new(&mut stack_buf);
+
+    w.push_bytes(b"[americasm-veh] FATAL exception=0x");
+    w.push_hex(u64::from(code), 8);
+    w.push_bytes(b" (");
+    w.push_bytes(exception_code_name(code).as_bytes());
+    w.push_bytes(b") sha=");
+    w.push_bytes(crate::diag_log::BUILD_GIT_SHA.as_bytes());
+    w.push_bytes(b" rip=0x");
+    w.push_hex(rip, 16);
+    w.push_bytes(b" (");
+    unsafe { write_addr_module_label(&mut w, rip, base, size) };
+    w.push_bytes(b") rsp=0x");
+    w.push_hex(rsp, 16);
+    w.push_bytes(b" fault_addr=");
+    match fault_addr {
+        Some(a) => {
+            w.push_bytes(b"0x");
+            w.push_hex(a, 16);
+        }
+        None => w.push_bytes(b"n/a"),
+    }
+    w.push_bytes(b" title_base=0x");
+    w.push_hex(base as u64, 16);
+    w.push_bytes(b"\n");
+
+    if !ctx_ptr.is_null() {
+        let c = unsafe { &*ctx_ptr };
+        let regs: [(&[u8], u64); 16] = [
+            (b"RAX=", c.Rax),
+            (b" RBX=", c.Rbx),
+            (b" RCX=", c.Rcx),
+            (b" RDX=", c.Rdx),
+            (b"\n  RSI=", c.Rsi),
+            (b" RDI=", c.Rdi),
+            (b" RBP=", c.Rbp),
+            (b" RSP=", c.Rsp),
+            (b"\n  R8 =", c.R8),
+            (b" R9 =", c.R9),
+            (b" R10=", c.R10),
+            (b" R11=", c.R11),
+            (b"\n  R12=", c.R12),
+            (b" R13=", c.R13),
+            (b" R14=", c.R14),
+            (b" R15=", c.R15),
+        ];
+        w.push_bytes(b"  ");
+        for (lbl, val) in regs {
+            w.push_bytes(lbl);
+            w.push_bytes(b"0x");
+            w.push_hex(val, 16);
+        }
+        w.push_bytes(b"\n");
+    }
+
+    let mut frames = [core::ptr::null_mut::<core::ffi::c_void>(); 8];
+    let captured = unsafe {
+        RtlCaptureStackBackTrace(1, frames.len() as u32, frames.as_mut_ptr(), core::ptr::null_mut())
+    } as usize;
+    if captured > 0 {
+        w.push_bytes(b"  stack:\n");
+        for (idx, &f_ptr) in frames[..captured.min(frames.len())].iter().enumerate() {
+            let f_addr = f_ptr as u64;
+            w.push_bytes(b"    #");
+            w.push_hex(idx as u64, 1);
+            w.push_bytes(b" 0x");
+            w.push_hex(f_addr, 16);
+            w.push_bytes(b" (");
+            unsafe { write_addr_module_label(&mut w, f_addr, base, size) };
+            w.push_bytes(b")\n");
+        }
+    }
+
+    let mut bc_buf = [0u8; 2048];
+    let bc_len = crate::diag_log::copy_crash_breadcrumbs_lockfree(&mut bc_buf);
+    if bc_len > 0 {
+        w.push_bytes(b"  breadcrumbs:\n");
+        w.push_bytes(&bc_buf[..bc_len]);
+    }
+
+    let n = w.pos;
     unsafe { write_crash_report_raw_win32(&stack_buf[..n]) };
     EXCEPTION_CONTINUE_SEARCH
 }

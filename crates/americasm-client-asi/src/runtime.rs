@@ -736,6 +736,7 @@ pub struct AsiRuntime {
     last_voice_mix: Instant,
     last_blip_sweep: Instant,
     last_veh_pop_sync: Instant,
+    last_health_log: Instant,
     last_script_tick: Option<Instant>,
     connected_at: Option<Instant>,
     last_connected_endpoint: String,
@@ -818,6 +819,7 @@ impl AsiRuntime {
             last_voice_mix: now,
             last_blip_sweep: now,
             last_veh_pop_sync: now,
+            last_health_log: now,
             last_script_tick: None,
             connected_at: None,
             last_connected_endpoint: String::new(),
@@ -2786,6 +2788,13 @@ fn run_script_tick_inner(paused: bool) {
                         let a = (lp.pos, lp.heading);
                         rt.creator_anchor = Some(a);
                         rt.creator_ped_yaw = lp.heading;
+                        crate::diag_log::log(
+                            "creator_opened",
+                            &format!(
+                                "pos=[{:.1},{:.1},{:.1}] hdg={:.2} model=0x{:016x}",
+                                lp.pos[0], lp.pos[1], lp.pos[2], lp.heading, lp.ped_model
+                            ),
+                        );
                         a
                     }
                 };
@@ -2820,13 +2829,25 @@ fn run_script_tick_inner(paused: bool) {
                 if rt.creator_preview_dirty
                     && let Some(ref preview_app) = rt.creator_preview_appearance
                 {
-                    let _ = unsafe {
+                    let ok = unsafe {
                         StandaloneWorldSync::apply_local_ped_preview_appearance(
                             title,
                             local_ped,
                             preview_app,
                         )
                     };
+                    crate::diag_log::log(
+                        "metaped_apply",
+                        &format!(
+                            "ok={ok} hair={} beard={} top={} pants={} shoes={} acc={}",
+                            preview_app.hair_style,
+                            preview_app.beard_style,
+                            preview_app.top_drawable,
+                            preview_app.pants_drawable,
+                            preview_app.shoes_drawable,
+                            preview_app.accessories_drawable
+                        ),
+                    );
                     rt.creator_preview_dirty = false;
                 }
                 let frame =
@@ -2843,10 +2864,28 @@ fn run_script_tick_inner(paused: bool) {
                     rt.creator_anchor = None;
                     rt.creator_face_zoom = false;
                     set_creator_camera_override(None);
+                    crate::diag_log::log("creator_closed", "unfrozen=true cam_released=true");
                 }
             }
         } else {
             set_creator_camera_override(None);
+        }
+
+        if now.saturating_duration_since(rt.last_health_log) >= Duration::from_secs(30) {
+            rt.last_health_log = now;
+            crate::diag_log::log(
+                "health_30s",
+                &format!(
+                    "fps={} ping_ms={} peers={} vehs={} proto={} world_ready={} creator={}",
+                    crate::overlay_d3d12::current_fps(),
+                    rt.transport.rtt_ms(),
+                    rt.transport.remote_players().len(),
+                    rt.transport.vehicles().len(),
+                    rt.protocol_mode_label(),
+                    rt.world_ready,
+                    crate::overlay_d3d12::is_creator_open(),
+                ),
+            );
         }
     }
 

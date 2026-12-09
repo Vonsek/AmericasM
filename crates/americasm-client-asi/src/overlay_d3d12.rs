@@ -991,7 +991,21 @@ mod d3d12_backend {
                     hud.camera = Some(cam);
                 }
                 let SharedOverlayState { ui, canvas, .. } = &mut *st;
+                let prev_phys = (canvas.phys_width, canvas.phys_height);
                 canvas.resize_physical(desc.Width, desc.Height);
+                if prev_phys != (canvas.phys_width, canvas.phys_height) {
+                    crate::diag_log::log(
+                        "swapchain_ready",
+                        &format!(
+                            "physical={}x{} logical={}x{} dpi_scale={:.2}",
+                            canvas.phys_width,
+                            canvas.phys_height,
+                            canvas.width,
+                            canvas.height,
+                            canvas.dpi_scale
+                        ),
+                    );
+                }
                 let dirty = ui.render_if_dirty(canvas, &hud, need_initial_upload);
                 let mut uploaded = false;
                 if dirty {
