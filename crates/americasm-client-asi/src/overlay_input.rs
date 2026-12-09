@@ -518,9 +518,6 @@ where
             if vk == VK_CONTROL {
                 tracker.ctrl_held = false;
             }
-            if vk == BOUND_VK_CHAT.load(Ordering::Relaxed) {
-                tracker.skip_next_char = false;
-            }
             // Always consume F8 / console keyup so closing the console never leaks to the host game.
             if vk == VK_F8 || vk == console_vk {
                 return InputDispatchResult {
@@ -546,10 +543,16 @@ where
         WM_CHAR => {
             if tracker.skip_next_char {
                 tracker.skip_next_char = false;
-                return InputDispatchResult {
-                    consumed: true,
-                    command: None,
-                };
+                let chat_vk = BOUND_VK_CHAT.load(Ordering::Relaxed);
+                if let Some(ch) = char::from_u32(wparam as u32)
+                    && (0x30..=0x5A).contains(&chat_vk)
+                    && ch.to_ascii_uppercase() as u32 == chat_vk
+                {
+                    return InputDispatchResult {
+                        consumed: true,
+                        command: None,
+                    };
+                }
             }
             if !capturing {
                 return InputDispatchResult {
@@ -1352,5 +1355,46 @@ mod qa_fix_tests {
         );
         assert!(r_app_esc.consumed);
         assert_eq!(r_app_esc.command, Some(OverlayCommand::EmergencyReleaseNuiFocus));
+    }
+
+    #[test]
+    fn chat_hotkey_suppresses_delayed_t_without_eating_slash() {
+        let mut ui = StandaloneOverlayUi::new("https://masterlist.example/servers");
+        ui.enter_world();
+        let mut tracker = InputTracker::default();
+        let now = Instant::now();
+
+        // Case A: delayed WM_CHAR('t') arrives AFTER WM_KEYUP(T) (low FPS race) — must be suppressed!
+        let _ = process_window_message_with_nui(
+            &mut ui, &mut tracker, NuiInputGate::default(),
+            WM_KEYDOWN, VK_T as usize, 1, None, (1920, 1080), now, || None,
+        );
+        assert!(ui.chat_open);
+        let _ = process_window_message_with_nui(
+            &mut ui, &mut tracker, NuiInputGate::default(),
+            WM_KEYUP, VK_T as usize, 0, None, (1920, 1080), now, || None,
+        );
+        let _ = process_window_message_with_nui(
+            &mut ui, &mut tracker, NuiInputGate::default(),
+            WM_CHAR, 't' as usize, 1, None, (1920, 1080), now, || None,
+        );
+        let _ = process_window_message_with_nui(
+            &mut ui, &mut tracker, NuiInputGate::default(),
+            WM_CHAR, '/' as usize, 1, None, (1920, 1080), now, || None,
+        );
+        assert_eq!(ui.chat_input, "/");
+
+        // Case B: synthetic/remapped chat open with NO WM_CHAR('t') — first '/' must NOT be eaten!
+        ui.chat_open = false;
+        ui.chat_input.clear();
+        let _ = process_window_message_with_nui(
+            &mut ui, &mut tracker, NuiInputGate::default(),
+            WM_KEYDOWN, VK_T as usize, 1, None, (1920, 1080), now, || None,
+        );
+        let _ = process_window_message_with_nui(
+            &mut ui, &mut tracker, NuiInputGate::default(),
+            WM_CHAR, '/' as usize, 1, None, (1920, 1080), now, || None,
+        );
+        assert_eq!(ui.chat_input, "/");
     }
 }

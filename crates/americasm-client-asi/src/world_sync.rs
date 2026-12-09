@@ -250,7 +250,7 @@ pub struct ReplicatedServerPed {
 }
 
 /// Parsed clothing & appearance descriptor decoded from `character:appearance` state bag JSON.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ParsedAppearance {
     pub ped_model: u64,
     pub hair_style: u16,
@@ -264,6 +264,79 @@ pub struct ParsedAppearance {
     pub shoes_texture: u8,
     pub accessories_drawable: u16,
     pub accessories_texture: u8,
+    pub hair_item_hash: u32,
+    pub hair_color_item_hash: u32,
+    pub beard_item_hash: u32,
+    pub eyebrows_item_hash: u32,
+    pub top_item_hash: u32,
+    pub pants_item_hash: u32,
+    pub shoes_item_hash: u32,
+    pub accessory_item_hash: u32,
+    pub body_chest: Option<f32>,
+    pub body_belly: Option<f32>,
+    pub body_muscle: Option<f32>,
+    pub body_hip: Option<f32>,
+    pub body_shoulder: Option<f32>,
+}
+
+/// Converts a [`ParsedAppearance`] (from Character Creator preview or synced `character:appearance`
+/// state bag JSON) into a deterministic [`crate::metaped_wardrobe::WardrobeRequest`] with exact
+/// 32-bit RAGE9 wardrobe hashes and optional body-shape sliders.
+pub fn parsed_appearance_to_wardrobe_request(
+    app: &ParsedAppearance,
+) -> crate::metaped_wardrobe::WardrobeRequest {
+    use crate::metaped_wardrobe::{
+        BodyShapeSliders, WardrobeRequest, WardrobeSlot, item_at_slot_and_gender, model_gender,
+    };
+    let gender = model_gender(app.ped_model);
+    let resolve_slot = |explicit: u32, idx: u16, slot: WardrobeSlot| -> u32 {
+        if explicit != 0 {
+            explicit
+        } else if idx > 0 {
+            item_at_slot_and_gender(slot, gender, usize::from(idx) - 1).map_or(0, |it| it.hash)
+        } else {
+            0
+        }
+    };
+    let hashes = [
+        resolve_slot(app.hair_item_hash, app.hair_style, WardrobeSlot::Hair),
+        resolve_slot(
+            app.hair_color_item_hash,
+            u16::from(app.hair_color),
+            WardrobeSlot::HairColor,
+        ),
+        resolve_slot(
+            app.beard_item_hash,
+            app.beard_style,
+            WardrobeSlot::FacialHair,
+        ),
+        resolve_slot(
+            app.eyebrows_item_hash,
+            u16::from(app.top_texture),
+            WardrobeSlot::Eyebrows,
+        ),
+        resolve_slot(app.top_item_hash, app.top_drawable, WardrobeSlot::Top),
+        resolve_slot(app.pants_item_hash, app.pants_drawable, WardrobeSlot::Pants),
+        resolve_slot(app.shoes_item_hash, app.shoes_drawable, WardrobeSlot::Shoes),
+        resolve_slot(
+            app.accessory_item_hash,
+            app.accessories_drawable,
+            WardrobeSlot::Accessory,
+        ),
+    ];
+    let items: Vec<u32> = hashes.into_iter().filter(|&h| h != 0).collect();
+    WardrobeRequest {
+        items,
+        remove_items: Vec::new(),
+        remove_categories: Vec::new(),
+        body_shape: BodyShapeSliders {
+            chest: app.body_chest,
+            belly: app.body_belly,
+            muscle: app.body_muscle,
+            hip: app.body_hip,
+            shoulder: app.body_shoulder,
+        },
+    }
 }
 
 /// Client-side tracked replicated `WorldProp` decoded from `BagTarget::Entity(id)` `"prop:meta"`.
@@ -1450,8 +1523,9 @@ pub struct VehicleSampledPose {
 }
 
 /// Fixed-size 100 ms ring buffer providing linear position interpolation, shortest-arc quaternion
-/// SLERP, bounded dead-reckoning (`<= 250 ms`), FiveM `0.08 rad` orientation deadzone, and smooth
-/// steering interpolation with zero heap allocations.
+/// SLERP, bounded ease-out dead-reckoning (`<= 250 ms`), smooth dead-reckoning recovery (zero
+/// backward snapback), FiveM `0.08 rad` orientation deadzone, and smooth steering interpolation
+/// with zero heap allocations.
 #[derive(Clone, Debug)]
 pub struct VehicleInterpBuffer {
     ring: [Option<VehicleInterpSample>; VEH_INTERP_RING_CAP],
@@ -1463,6 +1537,9 @@ pub struct VehicleInterpBuffer {
     last_pushed_vel: [f32; 3],
     last_pushed_steer: f32,
     has_pushed: bool,
+    last_sampled_pos: Option<[f32; 3]>,
+    last_sample_at: Option<Instant>,
+    was_dead_reckoning: bool,
 }
 
 impl Default for VehicleInterpBuffer {
@@ -1484,7 +1561,52 @@ impl VehicleInterpBuffer {
             last_pushed_vel: [0.0; 3],
             last_pushed_steer: 0.0,
             has_pushed: false,
+            last_sampled_pos: None,
+            last_sample_at: None,
+            was_dead_reckoning: false,
         }
+    }
+
+    /// Re-anchors the ring buffer at an authoritative live pose (e.g. when the local driver exits
+    /// a vehicle) so delayed 1-RTT server echoes never snap the vehicle backward.
+    pub fn reset_to(
+        &mut self,
+        now: Instant,
+        pos: [f32; 3],
+        rot_quat: [f32; 4],
+        vel: [f32; 3],
+        ang_vel: [f32; 3],
+        steer_angle: f32,
+    ) {
+        let clean_pos = [sanitize_f32(pos[0]), sanitize_f32(pos[1]), sanitize_f32(pos[2])];
+        let clean_quat = quat_normalize(rot_quat);
+        let clean_vel = [sanitize_f32(vel[0]), sanitize_f32(vel[1]), sanitize_f32(vel[2])];
+        let clean_ang = [
+            sanitize_f32(ang_vel[0]),
+            sanitize_f32(ang_vel[1]),
+            sanitize_f32(ang_vel[2]),
+        ];
+        let clean_steer = sanitize_f32(steer_angle).clamp(-1.2, 1.2);
+        self.ring = [None; VEH_INTERP_RING_CAP];
+        self.ring[0] = Some(VehicleInterpSample {
+            recv_at: now,
+            pos: clean_pos,
+            rot_quat: clean_quat,
+            vel: clean_vel,
+            ang_vel: clean_ang,
+            steer_angle: clean_steer,
+        });
+        self.head = 0;
+        self.len = 1;
+        self.last_applied_quat = clean_quat;
+        self.last_pushed_pos = clean_pos;
+        self.last_pushed_quat = clean_quat;
+        self.last_pushed_vel = clean_vel;
+        self.last_pushed_steer = clean_steer;
+        self.has_pushed = true;
+        self.last_sampled_pos = Some(clean_pos);
+        self.last_sample_at = Some(now);
+        self.was_dead_reckoning = false;
     }
 
     pub fn len(&self) -> usize {
@@ -1564,7 +1686,7 @@ impl VehicleInterpBuffer {
             .checked_sub(Duration::from_millis(VEH_INTERP_DELAY_MS))
             .unwrap_or(oldest.recv_at);
 
-        let (pos, raw_quat, steer_angle, dead_reckoned) = if self.len == 1 || render_at >= latest.recv_at {
+        let (raw_pos, raw_quat, steer_angle, dead_reckoned) = if self.len == 1 || render_at >= latest.recv_at {
             // Bounded dead-reckoning (`<= 250 ms`) forward from the latest snapshot.
             let dt = render_at
                 .saturating_duration_since(latest.recv_at)
@@ -1615,6 +1737,39 @@ impl VehicleInterpBuffer {
             (pos, rot, steer, false)
         };
 
+        // Smooth recovery from dead-reckoning back into bracketed interpolation so a braking or
+        // turning car never snaps backward instantaneously when the next snapshot arrives.
+        let dt_frame = self
+            .last_sample_at
+            .map_or(0.016, |prev| {
+                now.saturating_duration_since(prev).as_secs_f32()
+            })
+            .clamp(0.001, 0.12);
+        let pos = if !dead_reckoned
+            && self.was_dead_reckoning
+            && let Some(prev_pos) = self.last_sampled_pos
+        {
+            let err_sq = dist_sq_3d(prev_pos, raw_pos);
+            if err_sq > 0.02 * 0.02 && err_sq <= 10.0 * 10.0 {
+                let alpha = (1.0 - (-dt_frame / 0.12).exp()).clamp(0.0, 1.0);
+                [
+                    prev_pos[0] + (raw_pos[0] - prev_pos[0]) * alpha,
+                    prev_pos[1] + (raw_pos[1] - prev_pos[1]) * alpha,
+                    prev_pos[2] + (raw_pos[2] - prev_pos[2]) * alpha,
+                ]
+            } else {
+                self.was_dead_reckoning = false;
+                raw_pos
+            }
+        } else {
+            if dead_reckoned {
+                self.was_dead_reckoning = true;
+            }
+            raw_pos
+        };
+        self.last_sampled_pos = Some(pos);
+        self.last_sample_at = Some(now);
+
         // FiveM `netBlender.cpp` `0.08 rad` orientation correction deadzone.
         let filtered_quat =
             apply_orient_deadzone(self.last_applied_quat, raw_quat, VEH_ORIENT_DEADZONE_RAD);
@@ -1645,6 +1800,8 @@ struct RemoteVehicle {
     last_body_hp: Option<f32>,
     last_engine_hp: Option<f32>,
     spawned_at: Instant,
+    was_local_driver: bool,
+    driver_exit_grace_until: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -1685,6 +1842,8 @@ pub struct StandaloneWorldSync {
     pending_veh_models: HashMap<u64, Instant>,
     veh_spawn_cooldown: HashMap<NetEntityId, Instant>,
     promoted_local_vehs: HashMap<usize, Instant>,
+    /// Most recent local vehicle pointer + timestamp (protects newly-exited cars from ambient sweep).
+    last_local_veh_ptr: Option<(usize, Instant)>,
     pending_local_swap: Option<PendingLocalModelSwap>,
     stale_local_reqs: Vec<PedModelRequestBuf>,
     last_local_swap_at: Option<Instant>,
@@ -1695,6 +1854,7 @@ pub struct StandaloneWorldSync {
     active_anims: HashMap<PlayerId, AnimSync>,
     applied_appearances: HashMap<PlayerId, String>,
     local_appearance_ped_ptr: usize,
+    wardrobe_mgr: crate::metaped_wardrobe::MetaPedWardrobeManager,
     replicated_props: BTreeMap<NetEntityId, ReplicatedWorldProp>,
     replicated_peds: BTreeMap<NetEntityId, ReplicatedServerPed>,
     onesync_pop_mode: String,
@@ -1921,18 +2081,40 @@ impl StandaloneWorldSync {
         }
     }
 
-    /// Applies a live Character Creator [`ParsedAppearance`] preview directly onto `local_ped`
-    /// using our PE-verified MetaPed variation pipeline.
+    /// Queues a live Character Creator [`ParsedAppearance`] preview onto `local_ped` using the
+    /// non-blocking RAGE9 MetaPed wardrobe & body-shape streaming manager.
     ///
     /// # Safety
     /// Must run on the main script tick thread with a valid live `local_ped`.
     pub unsafe fn apply_local_ped_preview_appearance(
+        &mut self,
         title: DiscoveredTitle,
         local_ped: usize,
+        local_pos: [f32; 3],
         app: &ParsedAppearance,
     ) -> bool {
         if local_ped < MIN_USER_ADDR {
             return false;
+        }
+        let req = parsed_appearance_to_wardrobe_request(app);
+        if !req.is_empty() && title.world_3d_sync.metaped_wardrobe.has_direct_equip_pipeline() {
+            self.wardrobe_mgr
+                .queue_ped_wardrobe(0, local_ped, local_pos, &req);
+            let stats = self
+                .wardrobe_mgr
+                .tick(title.base, &title.world_3d_sync.metaped_wardrobe);
+            crate::diag_log::log(
+                "metaped_wardrobe_queue",
+                &format!(
+                    "ped=local items={} body={} req={} eq={} body_ok={}",
+                    req.items.len(),
+                    req.body_shape.has_any(),
+                    stats.requested,
+                    stats.equipped,
+                    stats.body_applied
+                ),
+            );
+            return true;
         }
         let Some(handle) = read_u32_safe(local_ped + ENTITY_HANDLE_OFF).filter(|&h| h != 0) else {
             return false;
@@ -1940,6 +2122,27 @@ impl StandaloneWorldSync {
         unsafe {
             engine_apply_ped_appearance(title.base, &title.world_3d_sync, local_ped, handle, app)
         }
+    }
+
+    /// Advances all queued local and remote MetaPed wardrobe streaming/equip jobs by one tick.
+    pub fn tick_wardrobe(&mut self, title: DiscoveredTitle) -> crate::metaped_wardrobe::WardrobeTickStats {
+        let stats = self
+            .wardrobe_mgr
+            .tick(title.base, &title.world_3d_sync.metaped_wardrobe);
+        if stats.equipped > 0 || stats.body_applied > 0 || stats.expired > 0 {
+            crate::diag_log::log(
+                "metaped_wardrobe_tick",
+                &format!(
+                    "req={} eq={} body={} exp={} active={}",
+                    stats.requested,
+                    stats.equipped,
+                    stats.body_applied,
+                    stats.expired,
+                    stats.active_peds
+                ),
+            );
+        }
+        stats
     }
 
     /// Teleports the local player ped authoritatively using AOB-resolved `CPed::Teleport`
@@ -2235,11 +2438,25 @@ impl StandaloneWorldSync {
                 .is_none_or(|prev| prev != json);
             if (ped_changed || json_changed)
                 && let Some(parsed) = parse_appearance_state_bag_json(json)
-                && let Some(handle) = read_u32_safe(local_ped + ENTITY_HANDLE_OFF)
             {
-                let _ = unsafe {
-                    engine_apply_ped_appearance(title.base, &w3d, local_ped, handle, &parsed)
-                };
+                let req = parsed_appearance_to_wardrobe_request(&parsed);
+                if !req.is_empty() && w3d.metaped_wardrobe.has_direct_equip_pipeline() {
+                    self.wardrobe_mgr
+                        .queue_ped_wardrobe(0, local_ped, local_pos, &req);
+                    crate::diag_log::log(
+                        "metaped_wardrobe_sync",
+                        &format!(
+                            "ped=local pid={} items={} body={}",
+                            lpid.raw(),
+                            req.items.len(),
+                            req.body_shape.has_any()
+                        ),
+                    );
+                } else if let Some(handle) = read_u32_safe(local_ped + ENTITY_HANDLE_OFF) {
+                    let _ = unsafe {
+                        engine_apply_ped_appearance(title.base, &w3d, local_ped, handle, &parsed)
+                    };
+                }
                 self.applied_appearances.insert(lpid, json.clone());
                 self.local_appearance_ped_ptr = local_ped;
             }
@@ -2258,15 +2475,58 @@ impl StandaloneWorldSync {
                 if json_changed
                     && let Some(parsed) = parse_appearance_state_bag_json(json)
                 {
-                    let _ = unsafe {
-                        engine_apply_ped_appearance(title.base, &w3d, av.ped_ptr, av.handle, &parsed)
-                    };
+                    let req = parsed_appearance_to_wardrobe_request(&parsed);
+                    if !req.is_empty() && w3d.metaped_wardrobe.has_direct_equip_pipeline() {
+                        self.wardrobe_mgr.queue_ped_wardrobe(
+                            u64::from(pid.raw()),
+                            av.ped_ptr,
+                            av.last_pos,
+                            &req,
+                        );
+                        crate::diag_log::log(
+                            "metaped_wardrobe_sync",
+                            &format!(
+                                "ped=remote pid={} items={} body={}",
+                                pid.raw(),
+                                req.items.len(),
+                                req.body_shape.has_any()
+                            ),
+                        );
+                    } else {
+                        let _ = unsafe {
+                            engine_apply_ped_appearance(
+                                title.base,
+                                &w3d,
+                                av.ped_ptr,
+                                av.handle,
+                                &parsed,
+                            )
+                        };
+                    }
                     self.applied_appearances.insert(pid, json.clone());
                 }
             }
         }
         self.applied_appearances
             .retain(|pid, _| Some(*pid) == local_player_id || self.avatars.contains_key(pid));
+        let wstats = self.tick_wardrobe(title);
+        if wstats.equipped > 0 {
+            // Re-wake RAGE9's standing locomotion graph on remote peds whenever MetaPed wardrobe
+            // equip rebuilds their skeleton, preventing post-equip T-pose/A-pose.
+            for av in self.avatars.values() {
+                if is_valid_ped_entity(av.ped_ptr, av.handle, av.vtable) {
+                    let _ = unsafe {
+                        crate::locomotion::issue_go_to_point_task(
+                            title.base,
+                            &ext,
+                            av.handle,
+                            av.last_pos,
+                            1.0,
+                        )
+                    };
+                }
+            }
+        }
 
         // 6. Apply queued synced emotes (`WorldSyncEvent::AnimSync`) on local & remote peds.
         if !self.pending_anims.is_empty() {
@@ -2391,12 +2651,18 @@ impl StandaloneWorldSync {
                 if destroyed >= 4 {
                     break;
                 }
-                if local_veh_ptr == Some(veh_ptr)
-                    || self.vehicles.values().any(|rv| rv.veh_ptr == veh_ptr)
-                {
-                    continue;
-                }
-                if dist_sq_3d(local_pos, pos) > 220.0 * 220.0 {
+                let is_tracked = self.vehicles.values().any(|rv| rv.veh_ptr == veh_ptr);
+                let is_promoted = self.promoted_local_vehs.contains_key(&veh_ptr);
+                let d2 = dist_sq_3d(local_pos, pos);
+                if !should_sweep_ambient_vehicle(
+                    veh_ptr,
+                    local_veh_ptr,
+                    self.last_local_veh_ptr,
+                    is_tracked,
+                    is_promoted,
+                    d2,
+                    now,
+                ) {
                     continue;
                 }
                 unsafe { engine_destroy_vehicle(title.base, &ws, veh_ptr) };
@@ -2440,12 +2706,14 @@ impl StandaloneWorldSync {
         self.ped_spawn_cooldown.clear();
         self.veh_spawn_cooldown.clear();
         self.promoted_local_vehs.clear();
+        self.last_local_veh_ptr = None;
         self.pending_doors.clear();
         self.applied_doors.clear();
         self.pending_anims.clear();
         self.active_anims.clear();
         self.applied_appearances.clear();
         self.local_appearance_ped_ptr = 0;
+        self.wardrobe_mgr.clear();
         self.replicated_props.clear();
         self.replicated_peds.clear();
         self.onesync_pop_mode.clear();
@@ -2462,6 +2730,7 @@ impl StandaloneWorldSync {
         self.pending_veh_models.clear();
         self.veh_spawn_cooldown.clear();
         self.promoted_local_vehs.clear();
+        self.last_local_veh_ptr = None;
         self.pending_local_swap = None;
         self.stale_local_reqs.clear();
         self.last_local_swap_at = None;
@@ -2471,6 +2740,7 @@ impl StandaloneWorldSync {
         self.active_anims.clear();
         self.applied_appearances.clear();
         self.local_appearance_ped_ptr = 0;
+        self.wardrobe_mgr.clear();
         self.replicated_props.clear();
         self.replicated_peds.clear();
         self.onesync_pop_mode.clear();
@@ -2505,6 +2775,8 @@ impl StandaloneWorldSync {
         for i in 0..self.scratch_stale_peds.len() {
             let pid = self.scratch_stale_peds[i];
             self.ped_spawn_cooldown.remove(&pid);
+            self.wardrobe_mgr.cancel_ped(u64::from(pid.raw()));
+            self.applied_appearances.remove(&pid);
             if let Some(av) = self.avatars.remove(&pid) {
                 if is_valid_ped_entity(av.ped_ptr, av.handle, av.vtable) {
                     unsafe { engine_destroy_ped(base, ws, av.ped_ptr) };
@@ -2548,10 +2820,12 @@ impl StandaloneWorldSync {
                 None => true,
             };
             if need_respawn {
-                if let Some(old) = self.avatars.remove(&pid)
-                    && is_valid_ped_entity(old.ped_ptr, old.handle, old.vtable)
-                {
-                    unsafe { engine_destroy_ped(base, ws, old.ped_ptr) };
+                if let Some(old) = self.avatars.remove(&pid) {
+                    self.wardrobe_mgr.cancel_ped(u64::from(pid.raw()));
+                    self.applied_appearances.remove(&pid);
+                    if is_valid_ped_entity(old.ped_ptr, old.handle, old.vtable) {
+                        unsafe { engine_destroy_ped(base, ws, old.ped_ptr) };
+                    }
                 }
                 if st.ped_model == 0 || self.avatars.len() >= MAX_REMOTE_PEDS {
                     continue;
@@ -3021,6 +3295,12 @@ impl StandaloneWorldSync {
             if let Some(rv) = self.vehicles.remove(&vid)
                 && is_valid_vehicle_entity(rv.veh_ptr, rv.handle, rv.vtable)
             {
+                // Never destroy the vehicle out from under the local driver during a transient
+                // snapshot gap or server eviction; untrack it so local driving stays seamless.
+                if local_is_driver && local_veh_ptr == Some(rv.veh_ptr) {
+                    self.last_local_veh_ptr = Some((rv.veh_ptr, now));
+                    continue;
+                }
                 forget_if_same(&mut local_veh_ptr, rv.veh_ptr);
                 unsafe { engine_destroy_vehicle(base, ws, rv.veh_ptr) };
             }
@@ -3092,6 +3372,8 @@ impl StandaloneWorldSync {
                             last_body_hp: None,
                             last_engine_hp: None,
                             spawned_at: now,
+                            was_local_driver: false,
+                            driver_exit_grace_until: None,
                         },
                     );
                     if let Some(rv) = self.vehicles.get_mut(&vid) {
@@ -3169,6 +3451,8 @@ impl StandaloneWorldSync {
                             last_body_hp: None,
                             last_engine_hp: None,
                             spawned_at: now,
+                            was_local_driver: false,
+                            driver_exit_grace_until: None,
                         },
                     );
                     if let Some(rv) = self.vehicles.get_mut(&vid) {
@@ -3184,17 +3468,54 @@ impl StandaloneWorldSync {
             let Some(rv) = self.vehicles.get_mut(&vid) else {
                 continue;
             };
-            rv.interp
-                .push(now, st.pos, st.rot_quat, st.vel, st.ang_vel, st.steer_angle);
 
             // Never overwrite transform while the local player is the DRIVER (`seat_idx == 0`) of
             // this exact synced vehicle! Passengers (`seat_idx > 0`) MUST receive driver updates.
             if local_is_driver && local_veh_ptr == Some(rv.veh_ptr) {
                 unsafe { engine_apply_vehicle_visuals(base, cv, rv, st, state_bags) };
-                rv.last_pos = st.pos;
+                let live_pos = read_entity_pos(rv.veh_ptr).unwrap_or(st.pos);
+                rv.last_pos = live_pos;
                 rv.last_rot_quat = quat_normalize(st.rot_quat);
+                rv.was_local_driver = true;
+                rv.driver_exit_grace_until = None;
+                self.last_local_veh_ptr = Some((rv.veh_ptr, now));
                 continue;
             }
+
+            // On the exact tick the local driver exits, re-anchor the interpolation buffer at the
+            // vehicle's live engine pose and arm a 250 ms grace window so 1-RTT delayed server
+            // echoes never snap the just-parked car backward!
+            if rv.was_local_driver {
+                rv.was_local_driver = false;
+                let live_pos = read_entity_pos(rv.veh_ptr).unwrap_or(rv.last_pos);
+                rv.last_pos = live_pos;
+                rv.interp.reset_to(
+                    now,
+                    live_pos,
+                    rv.last_rot_quat,
+                    [0.0; 3],
+                    [0.0; 3],
+                    st.steer_angle,
+                );
+                rv.driver_exit_grace_until = Some(now + Duration::from_millis(250));
+                self.last_local_veh_ptr = Some((rv.veh_ptr, now));
+                unsafe { engine_apply_vehicle_visuals(base, cv, rv, st, state_bags) };
+                continue;
+            }
+            if let Some(until) = rv.driver_exit_grace_until {
+                if now < until {
+                    let live_pos = read_entity_pos(rv.veh_ptr).unwrap_or(rv.last_pos);
+                    if dist_sq_3d(live_pos, st.pos) <= 10.0 * 10.0 {
+                        rv.last_pos = live_pos;
+                        unsafe { engine_apply_vehicle_visuals(base, cv, rv, st, state_bags) };
+                        continue;
+                    }
+                }
+                rv.driver_exit_grace_until = None;
+            }
+
+            rv.interp
+                .push(now, st.pos, st.rot_quat, st.vel, st.ang_vel, st.steer_angle);
 
             // Sample smooth 100 ms ring-buffered position + shortest-arc quaternion SLERP +
             // bounded `<= 250 ms` dead-reckoning + FiveM `0.08 rad` orientation deadzone.
@@ -3331,6 +3652,31 @@ fn scan_veh_pool_live(veh_pool_global: usize) -> Vec<(usize, u64, [f32; 3], f32)
     out
 }
 // ---------------------------------------------------------------------------
+
+/// Returns `true` when an untracked local vehicle in `VEH_POOL` is safe to sweep by OneSync
+/// non-population-owner cleanup. Protects the active local vehicle, recently-exited local cars
+/// (5 s grace), tracked server vehicles, and recently-promoted ambient cars.
+pub fn should_sweep_ambient_vehicle(
+    veh_ptr: usize,
+    local_veh_ptr: Option<usize>,
+    last_local_veh: Option<(usize, Instant)>,
+    is_tracked_remote: bool,
+    is_recently_promoted: bool,
+    dist_sq_to_local: f32,
+    now: Instant,
+) -> bool {
+    const LOCAL_EXIT_SWEEP_GRACE: Duration = Duration::from_secs(5);
+    if local_veh_ptr == Some(veh_ptr) || is_tracked_remote || is_recently_promoted {
+        return false;
+    }
+    if let Some((last_ptr, exited_at)) = last_local_veh
+        && last_ptr == veh_ptr
+        && now.saturating_duration_since(exited_at) < LOCAL_EXIT_SWEEP_GRACE
+    {
+        return false;
+    }
+    dist_sq_to_local <= 220.0 * 220.0
+}
 
 /// Validates that a world coordinate triplet is finite and within `±MAX_WORLD_COORD_ABS`.
 #[inline]
@@ -6056,5 +6402,116 @@ mod layout_tests {
         let ext = ResolvedExtendedSync::from_symbol_map(&sym_map);
         assert_eq!(ext.world_create_player_sync_req_site, Some(0x0267_399c));
         assert_eq!(ext.ped_gen_random_variation, Some(0x0075_f0e0));
+    }
+
+    #[test]
+    fn audit_vehicle_interp_dead_reckoning_recovery_has_zero_backward_snap() {
+        let t0 = Instant::now();
+        let mut buf = VehicleInterpBuffer::new([0.0, 0.0, 0.0, 1.0]);
+        // Car driving at 30 m/s along +X.
+        buf.push(t0, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], [30.0, 0.0, 0.0], [0.0; 3], 0.0);
+        buf.push(
+            t0 + Duration::from_millis(40),
+            [1.2, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [30.0, 0.0, 0.0],
+            [0.0; 3],
+            0.0,
+        );
+
+        // Network stalls for 240 ms; sample enters bounded dead-reckoning past t0 + 40 ms.
+        let dr = buf
+            .sample(t0 + Duration::from_millis(280))
+            .expect("dead reckon sample");
+        assert!(dr.dead_reckoned);
+        assert!(dr.pos[0] > 4.0, "dr.pos={:?}", dr.pos);
+
+        // Next snapshot arrives showing the driver braked hard (only at x = 2.0 m).
+        buf.push(
+            t0 + Duration::from_millis(296),
+            [2.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [0.0, 0.0, 0.0],
+            [0.0; 3],
+            0.0,
+        );
+        let recovered = buf
+            .sample(t0 + Duration::from_millis(296))
+            .expect("post-stall sample");
+        assert!(!recovered.dead_reckoned);
+        // Smooth recovery: single 16 ms frame step must NOT snap backward > 0.6 m!
+        let step_back = (dr.pos[0] - recovered.pos[0]).abs();
+        assert!(
+            step_back < 0.6,
+            "backward snap after dead-reckoning must be smoothed (dr={}, rec={}, step={})",
+            dr.pos[0],
+            recovered.pos[0],
+            step_back
+        );
+    }
+
+    #[test]
+    fn audit_vehicle_interp_reset_to_prevents_driver_exit_snapback() {
+        let t0 = Instant::now();
+        let mut buf = VehicleInterpBuffer::new([0.0, 0.0, 0.0, 1.0]);
+        buf.push(t0, [10.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], [20.0, 0.0, 0.0], [0.0; 3], 0.0);
+        buf.push(
+            t0 + Duration::from_millis(50),
+            [11.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [20.0, 0.0, 0.0],
+            [0.0; 3],
+            0.0,
+        );
+
+        // Driver parks at x = 15.0 m and exits -> reset_to live engine pose.
+        let t_exit = t0 + Duration::from_millis(120);
+        buf.reset_to(
+            t_exit,
+            [15.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [0.0; 3],
+            [0.0; 3],
+            0.0,
+        );
+        let pose = buf.sample(t_exit).expect("sample after reset");
+        assert_eq!(pose.pos, [15.0, 0.0, 0.0]);
+        assert!(!pose.dead_reckoned);
+    }
+
+    #[test]
+    fn audit_ambient_sweep_protects_promoted_and_recently_exited_vehicles() {
+        let t0 = Instant::now();
+        let veh_ptr = 0x1000_0000usize;
+        // Recently promoted car must never be swept when pop_owner flips to false.
+        assert!(!should_sweep_ambient_vehicle(
+            veh_ptr,
+            None,
+            None,
+            false,
+            true,
+            100.0,
+            t0,
+        ));
+        // Recently exited local car must be protected for 5 seconds.
+        assert!(!should_sweep_ambient_vehicle(
+            veh_ptr,
+            None,
+            Some((veh_ptr, t0)),
+            false,
+            false,
+            100.0,
+            t0 + Duration::from_secs(3),
+        ));
+        // After 5 s grace expires, untracked local ambient car can be swept.
+        assert!(should_sweep_ambient_vehicle(
+            veh_ptr,
+            None,
+            Some((veh_ptr, t0)),
+            false,
+            false,
+            100.0,
+            t0 + Duration::from_secs(6),
+        ));
     }
 }

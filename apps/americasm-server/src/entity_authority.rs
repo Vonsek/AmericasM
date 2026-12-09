@@ -809,7 +809,25 @@ impl EntityAuthority {
     /// Evicts unoccupied vehicles whose last activity is older than `idle_ttl_ticks` ticks,
     /// freeing slots so cumulative spawns never permanently exhaust `MAX_AUTHORITATIVE_VEHICLES`.
     pub fn gc_idle_unoccupied(&mut self, now_tick: u64, idle_ttl_ticks: u64) -> Vec<NetEntityId> {
+        self.gc_idle_unoccupied_with_observers(now_tick, idle_ttl_ticks, &[], 0.0)
+    }
+
+    /// Observer-aware idle vehicle GC: evicts unoccupied vehicles older than `idle_ttl_ticks`
+    /// ONLY when no same-bucket player is within `protect_radius_m` (preventing parked cars from
+    /// despawning in front of active players). Observed vehicles refresh `last_active_tick`.
+    pub fn gc_idle_unoccupied_with_observers(
+        &mut self,
+        now_tick: u64,
+        idle_ttl_ticks: u64,
+        observers: &[(PlayerId, [f32; 3], u32)],
+        protect_radius_m: f32,
+    ) -> Vec<NetEntityId> {
         self.current_tick = now_tick;
+        let protect_r_sq = if protect_radius_m > 0.0 && protect_radius_m.is_finite() {
+            protect_radius_m * protect_radius_m
+        } else {
+            0.0
+        };
         let mut evicted = Vec::new();
         let mut idx = 0usize;
         while idx < self.vehicles.len() {
@@ -819,6 +837,20 @@ impl EntityAuthority {
             let last_tick = self.last_active_tick.get(&net_id).copied().unwrap_or(0);
             let keep = self.orphan_mode_of(net_id) == EntityOrphanMode::KeepEntity;
             if !occupied && !keep && now_tick.saturating_sub(last_tick) >= idle_ttl_ticks {
+                if protect_r_sq > 0.0 {
+                    let veh_pos = self.vehicles[idx].pos;
+                    let veh_bucket = self.bucket_of(net_id);
+                    let observer_nearby = observers.iter().any(|&(pid, ppos, pbucket)| {
+                        pid.is_valid()
+                            && pbucket == veh_bucket
+                            && dist_3d_sq(ppos, veh_pos) <= protect_r_sq
+                    });
+                    if observer_nearby {
+                        self.last_active_tick.insert(net_id, now_tick);
+                        idx += 1;
+                        continue;
+                    }
+                }
                 self.vehicles.remove(idx);
                 self.buckets.remove(&net_id);
                 self.orphan_modes.remove(&net_id);
@@ -1008,6 +1040,11 @@ impl EntityAuthority {
         let (net_id, seat_idx) = self.player_seat.remove(&player_id)?;
         if self.seat_occupants.get(&(net_id, seat_idx)) == Some(&player_id) {
             self.seat_occupants.remove(&(net_id, seat_idx));
+        }
+        // Refresh idle-GC timestamp on exit so a vehicle occupied for a long stretch is never
+        // evicted immediately when the occupant steps out.
+        if self.find_idx(net_id).is_ok() {
+            self.last_active_tick.insert(net_id, self.current_tick);
         }
         self.sync_vehicle_seat_list(net_id);
         Some((net_id, seat_idx))
@@ -1375,13 +1412,17 @@ impl EntityAuthority {
                 .unwrap_or(DEFAULT_ROUTING_BUCKET);
             let old_owner = veh.owner;
             if !old_owner.is_valid() {
-                if let Some((best_id, best_dist_sq)) =
-                    nearest_player_in_bucket(veh.pos, veh_bucket, PlayerId::NONE, players)
-                    && best_dist_sq <= OWNERSHIP_MIGRATION_DISTANCE_SQ
-                    && owned_counts.get(&best_id).copied().unwrap_or(0) < MAX_VEHICLES_PER_PLAYER
+                if let Some((best_id, best_dist_sq)) = nearest_eligible_player_in_bucket(
+                    veh.pos,
+                    veh_bucket,
+                    PlayerId::NONE,
+                    players,
+                    &owned_counts,
+                ) && best_dist_sq <= OWNERSHIP_MIGRATION_DISTANCE_SQ
                 {
                     *owned_counts.entry(best_id).or_insert(0) += 1;
                     veh.owner = best_id;
+                    self.last_active_tick.insert(veh.net_id, self.current_tick);
                     let next_epoch = self
                         .leases
                         .get(&veh.net_id)
@@ -1702,16 +1743,59 @@ impl EntityAuthority {
     ) -> Vec<EpochOwnershipTransfer> {
         let mut out = Vec::new();
 
-        // 1. Vehicles
+        // 1. Vehicles (respect seated-driver lock and per-player vehicle quota on unowned claims).
+        let mut owned_counts: HashMap<PlayerId, usize> = HashMap::new();
+        if self.vehicles.iter().any(|v| !v.owner.is_valid()) {
+            for v in &self.vehicles {
+                if v.owner.is_valid() {
+                    *owned_counts.entry(v.owner).or_insert(0) += 1;
+                }
+            }
+        }
         for i in 0..self.vehicles.len() {
             let net_id = self.vehicles[i].net_id;
             let pos = self.vehicles[i].pos;
             let old_owner = self.vehicles[i].owner;
             let bucket = self.bucket_of(net_id);
+            if !old_owner.is_valid() {
+                if let Some((best_id, best_dist_sq)) = nearest_eligible_player_in_bucket(
+                    pos,
+                    bucket,
+                    PlayerId::NONE,
+                    players,
+                    &owned_counts,
+                ) && best_dist_sq <= INFINITY_MIGRATION_DISTANCE_SQ
+                {
+                    *owned_counts.entry(best_id).or_insert(0) += 1;
+                    self.vehicles[i].owner = best_id;
+                    self.last_active_tick.insert(net_id, self.current_tick);
+                    let owner_epoch = self.bump_lease(net_id, best_id);
+                    out.push(EpochOwnershipTransfer {
+                        net_id,
+                        old_owner,
+                        new_owner: best_id,
+                        owner_epoch,
+                        reason: "claimed_unowned".to_owned(),
+                    });
+                }
+                continue;
+            }
+            let owner_in_bucket = players
+                .iter()
+                .any(|&(id, _, b)| id == old_owner && b == bucket);
+            // Never rip ownership away from an in-bucket seated driver mid-drive (own-01).
+            if owner_in_bucket
+                && self.seat_occupants.get(&(net_id, DRIVER_SEAT_IDX)) == Some(&old_owner)
+            {
+                continue;
+            }
             if let Some((new_owner, reason)) =
                 pick_infinity_owner(pos, bucket, old_owner, players)
             {
                 self.vehicles[i].owner = new_owner;
+                if new_owner.is_valid() {
+                    self.last_active_tick.insert(net_id, self.current_tick);
+                }
                 let owner_epoch = self.bump_lease(net_id, new_owner);
                 out.push(EpochOwnershipTransfer {
                     net_id,
@@ -1836,6 +1920,33 @@ fn alloc_id(next_id: &mut u32, existing: &[VehicleState]) -> NetEntityId {
             return candidate;
         }
     }
+}
+
+fn nearest_eligible_player_in_bucket(
+    origin: [f32; 3],
+    bucket: u32,
+    exclude: PlayerId,
+    players: &[(PlayerId, [f32; 3], u32)],
+    owned_counts: &HashMap<PlayerId, usize>,
+) -> Option<(PlayerId, f32)> {
+    let mut best: Option<(PlayerId, f32)> = None;
+    for &(id, pos, p_bucket) in players {
+        if id == exclude
+            || !id.is_valid()
+            || p_bucket != bucket
+            || owned_counts.get(&id).copied().unwrap_or(0) >= MAX_VEHICLES_PER_PLAYER
+        {
+            continue;
+        }
+        let d_sq = dist_3d_sq(pos, origin);
+        if !d_sq.is_finite() {
+            continue;
+        }
+        if best.is_none_or(|(_, best_d_sq)| d_sq < best_d_sq) {
+            best = Some((id, d_sq));
+        }
+    }
+    best
 }
 
 fn nearest_player_in_bucket(
@@ -2678,5 +2789,151 @@ mod tests {
             auth.register_or_update(PlayerId(1), moved, &mut next_id),
             Ok((net_id, false))
         );
+    }
+
+    #[test]
+    fn audit_release_seat_refreshes_idle_gc_tick_and_nearby_observer_protects_parked_car() {
+        let mut auth = EntityAuthority::new();
+        let mut next_id = 1u32;
+        auth.set_current_tick(10);
+        let (net_id, _) = auth
+            .register_or_update(
+                PlayerId(1),
+                VehicleState {
+                    model: 0x1111,
+                    pos: [100.0, 100.0, 5.0],
+                    ..VehicleState::default()
+                },
+                &mut next_id,
+            )
+            .expect("register");
+        assert_eq!(auth.try_reserve_seat(PlayerId(1), net_id, 0), Ok(None));
+
+        // Player sits parked for 500 ticks (> idle_ttl_ticks = 100) then steps out.
+        auth.set_current_tick(510);
+        assert_eq!(auth.release_player_seat(PlayerId(1)), Some((net_id, 0)));
+
+        // Immediate GC sweep right after exit must NOT evict the vehicle!
+        let evicted = auth.gc_idle_unoccupied_with_observers(511, 100, &[], 0.0);
+        assert!(evicted.is_empty(), "car must not despawn immediately on exit");
+        assert!(auth.vehicle(net_id).is_some());
+
+        // Even past TTL, a same-bucket observer within 160 m protects the parked vehicle.
+        let evicted = auth.gc_idle_unoccupied_with_observers(
+            700,
+            100,
+            &[(PlayerId(2), [110.0, 100.0, 5.0], DEFAULT_ROUTING_BUCKET)],
+            ONESYNC_ZONE_RADIUS_M,
+        );
+        assert!(evicted.is_empty(), "nearby observer must prevent parked car despawn");
+        assert!(auth.vehicle(net_id).is_some());
+
+        // Once all observers leave and TTL elapses again, GC reclaims it cleanly.
+        let evicted = auth.gc_idle_unoccupied_with_observers(
+            805,
+            100,
+            &[(PlayerId(2), [500.0, 500.0, 5.0], DEFAULT_ROUTING_BUCKET)],
+            ONESYNC_ZONE_RADIUS_M,
+        );
+        assert_eq!(evicted, vec![net_id]);
+        assert!(auth.vehicle(net_id).is_none());
+    }
+
+    #[test]
+    fn audit_unowned_claim_falls_back_to_second_nearest_under_quota() {
+        let mut auth = EntityAuthority::new();
+        let mut next_id = 1u32;
+        for i in 0..MAX_VEHICLES_PER_PLAYER {
+            let v = VehicleState {
+                model: 0x1111,
+                pos: [i as f32 * 20.0, 0.0, 0.0],
+                ..VehicleState::default()
+            };
+            auth.register_or_update_in_bucket(PlayerId(1), 0, v, &mut next_id)
+                .expect("own vehicle");
+        }
+        let parked = auth
+            .spawn_server_vehicle(
+                NetEntityId::NONE,
+                0x2222,
+                [10.0, 0.0, 0.0],
+                0.0,
+                0,
+                0,
+                &mut next_id,
+            )
+            .expect("unowned parked vehicle");
+
+        // Player 1 is closer (1 m away) but at quota; Player 2 is 8 m away and under quota.
+        let xfers = auth.check_distance_migrations(&[
+            (PlayerId(1), [11.0, 0.0, 0.0]),
+            (PlayerId(2), [18.0, 0.0, 0.0]),
+        ]);
+        assert!(
+            xfers
+                .iter()
+                .any(|t| t.net_id == parked && t.new_owner == PlayerId(2)),
+            "second-nearest under-quota player must claim unowned vehicle"
+        );
+        assert_eq!(auth.owner_of(parked), Some(PlayerId(2)));
+    }
+
+    #[test]
+    fn audit_infinity_migration_protects_seated_driver_and_respects_quota() {
+        let mut auth = EntityAuthority::new();
+        let mut next_id = 1u32;
+        let (driven_id, _) = auth
+            .register_or_update(
+                PlayerId(1),
+                VehicleState {
+                    model: 0x1111,
+                    pos: [300.0, 0.0, 0.0],
+                    ..VehicleState::default()
+                },
+                &mut next_id,
+            )
+            .expect("register");
+        assert_eq!(auth.try_reserve_seat(PlayerId(1), driven_id, 0), Ok(None));
+
+        // Fill Player 1's remaining quota to MAX_VEHICLES_PER_PLAYER.
+        for i in 1..MAX_VEHICLES_PER_PLAYER {
+            let _ = auth
+                .register_or_update(
+                    PlayerId(1),
+                    VehicleState {
+                        model: 0x1111,
+                        pos: [i as f32 * 5.0, 0.0, 0.0],
+                        ..VehicleState::default()
+                    },
+                    &mut next_id,
+                )
+                .expect("quota fill");
+        }
+        let unowned = auth
+            .spawn_server_vehicle(
+                NetEntityId::NONE,
+                0x2222,
+                [1.0, 0.0, 0.0],
+                0.0,
+                0,
+                0,
+                &mut next_id,
+            )
+            .expect("unowned");
+
+        let xfers = auth.check_infinity_migrations_with_epoch(&[
+            (PlayerId(1), [0.0, 0.0, 0.0], 0),
+            (PlayerId(2), [301.0, 0.0, 0.0], 0),
+        ]);
+        assert!(
+            xfers.iter().all(|t| t.net_id != driven_id),
+            "Infinity migration must not rip ownership from a seated driver"
+        );
+        assert_eq!(auth.owner_of(driven_id), Some(PlayerId(1)));
+        assert!(
+            xfers.iter().all(|t| t.net_id != unowned),
+            "Infinity unowned claim must not push Player 1 over MAX_VEHICLES_PER_PLAYER"
+        );
+        assert_eq!(auth.owner_of(unowned), Some(PlayerId::NONE));
     }
 }

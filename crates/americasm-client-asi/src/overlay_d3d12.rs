@@ -493,7 +493,11 @@ pub fn push_incoming_chat(line: String) {
 pub fn notify_character_required(default_name: &str) {
     if let Ok(mut st) = overlay_state_lock().lock() {
         st.ui.open_character_creator(default_name);
+        st.ui.apply_default_starter_outfit();
         sync_overlay_ui_flags(&st.ui);
+        let draft = st.ui.creator_appearance;
+        st.pending_commands
+            .push(OverlayCommand::PreviewCharacterAppearance(draft));
     }
 }
 

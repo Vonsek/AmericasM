@@ -13,6 +13,7 @@ pub mod host_abi;
 pub mod isolation;
 pub mod keybinds;
 pub mod locomotion;
+pub mod metaped_wardrobe;
 pub mod native_invoker;
 pub mod netdump;
 pub mod overlay_d3d12;

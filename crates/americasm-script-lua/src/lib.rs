@@ -6279,6 +6279,83 @@ fn parse_lua_hash_u32(v: Value) -> Option<u32> {
     }
 }
 
+/// Computes RAGE9's 64-bit model key: the low 64 bits (`h1 + h2` after finalization) of
+/// `MurmurHash3_x64_128(name.to_ascii_lowercase(), seed = 0)`.
+pub fn rage9_model_key_u64(name: &str) -> u64 {
+    const C1: u64 = 0x87c3_7b91_1142_53d5;
+    const C2: u64 = 0x4cf5_ad43_2745_937f;
+
+    #[inline]
+    fn fmix64(mut k: u64) -> u64 {
+        k ^= k >> 33;
+        k = k.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        k ^= k >> 33;
+        k = k.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+        k ^ (k >> 33)
+    }
+
+    let bytes = name.as_bytes();
+    let len = bytes.len();
+    let nblocks = len / 16;
+    let mut h1: u64 = 0;
+    let mut h2: u64 = 0;
+
+    for i in 0..nblocks {
+        let base = i * 16;
+        let mut b1 = [0u8; 8];
+        let mut b2 = [0u8; 8];
+        for j in 0..8 {
+            b1[j] = bytes[base + j].to_ascii_lowercase();
+            b2[j] = bytes[base + 8 + j].to_ascii_lowercase();
+        }
+        let mut k1 = u64::from_le_bytes(b1);
+        let mut k2 = u64::from_le_bytes(b2);
+
+        k1 = k1.wrapping_mul(C1).rotate_left(31).wrapping_mul(C2);
+        h1 ^= k1;
+        h1 = h1
+            .rotate_left(27)
+            .wrapping_add(h2)
+            .wrapping_mul(5)
+            .wrapping_add(0x52dc_e729);
+
+        k2 = k2.wrapping_mul(C2).rotate_left(33).wrapping_mul(C1);
+        h2 ^= k2;
+        h2 = h2
+            .rotate_left(31)
+            .wrapping_add(h1)
+            .wrapping_mul(5)
+            .wrapping_add(0x3849_5ab5);
+    }
+
+    let tail = &bytes[nblocks * 16..];
+    let mut k1: u64 = 0;
+    let mut k2: u64 = 0;
+    let rem = tail.len();
+    if rem > 8 {
+        for idx in (8..rem).rev() {
+            k2 = (k2 << 8) | u64::from(tail[idx].to_ascii_lowercase());
+        }
+        k2 = k2.wrapping_mul(C2).rotate_left(33).wrapping_mul(C1);
+        h2 ^= k2;
+    }
+    if rem > 0 {
+        for idx in (0..rem.min(8)).rev() {
+            k1 = (k1 << 8) | u64::from(tail[idx].to_ascii_lowercase());
+        }
+        k1 = k1.wrapping_mul(C1).rotate_left(31).wrapping_mul(C2);
+        h1 ^= k1;
+    }
+
+    h1 ^= len as u64;
+    h2 ^= len as u64;
+    h1 = h1.wrapping_add(h2);
+    h2 = h2.wrapping_add(h1);
+    h1 = fmix64(h1);
+    h2 = fmix64(h2);
+    h1.wrapping_add(h2)
+}
+
 fn parse_lua_hash_u64(v: Value) -> Option<u64> {
     match v {
         Value::Integer(i) => Some(i as u64),
@@ -6297,7 +6374,7 @@ fn parse_lua_hash_u64(v: Value) -> Option<u64> {
             } else if let Ok(num) = trimmed.parse::<u64>() {
                 Some(num)
             } else {
-                Some(u64::from(joaat_hash_u32(trimmed)))
+                Some(rage9_model_key_u64(trimmed))
             }
         }
         _ => None,
@@ -6544,6 +6621,30 @@ mod watchdog_strike_tests {
         for tick in 0..1_000u32 {
             score = next_watchdog_strike_score(score, tick % 8 == 0);
             assert!(!watchdog_strikes_exhausted(score), "tick {tick}");
+        }
+    }
+
+    #[test]
+    fn rage9_model_key_u64_matches_verified_anchors() {
+        let anchors = [
+            ("coquette4", 0x96F7_9E5E_3405_B7E9u64),
+            ("COQUETTE4", 0x96F7_9E5E_3405_B7E9u64),
+            ("tempesta", 0xC5DF_EB18_0225_A12Au64),
+            ("buffalo", 0x4A10_7770_FE63_D53Au64),
+            ("granger3600lx", 0xEAA6_3C6E_490A_96D5u64),
+            ("stockade", 0xBD61_21AD_5672_9DC4u64),
+            ("stanierg2", 0xBF0A_70C5_2349_C98Fu64),
+            ("buffalo6", 0x006F_B871_5D52_8CAEu64),
+            ("player_story000_00", 0x6B13_B6B4_3F95_9856u64),
+            ("cheetah2", 0xA7F6_AF9F_0637_077Cu64),
+            ("sultan", 0x17E4_7FD6_41C9_4862u64),
+        ];
+        for (name, expected) in anchors {
+            assert_eq!(
+                rage9_model_key_u64(name),
+                expected,
+                "mismatch for model name {name}"
+            );
         }
     }
 }

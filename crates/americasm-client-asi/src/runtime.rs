@@ -144,6 +144,19 @@ fn draft_to_parsed_appearance(d: CreatorAppearanceDraft) -> ParsedAppearance {
         shoes_texture: d.shoes_texture,
         accessories_drawable: d.accessories_drawable,
         accessories_texture: d.accessories_texture,
+        hair_item_hash: d.hair_item_hash,
+        hair_color_item_hash: d.hair_color_item_hash,
+        beard_item_hash: d.beard_item_hash,
+        eyebrows_item_hash: d.eyebrows_item_hash,
+        top_item_hash: d.top_item_hash,
+        pants_item_hash: d.pants_item_hash,
+        shoes_item_hash: d.shoes_item_hash,
+        accessory_item_hash: d.accessory_item_hash,
+        body_chest: d.body_chest,
+        body_belly: d.body_belly,
+        body_muscle: d.body_muscle,
+        body_hip: d.body_hip,
+        body_shoulder: d.body_shoulder,
     }
 }
 
@@ -1278,13 +1291,22 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
         };
 
         // Initialize the bounded non-blocking Save-Free Boot state machine when save-free AOBs resolved.
-        // Apply a small deterministic ring offset per client process so simultaneous local players
-        // never spawn stacked on the exact same centimeter on frame 1.
-        let spawn_slot = (std::process::id() as usize) % 8;
-        let spawn_angle = (spawn_slot as f32) * std::f32::consts::FRAC_PI_4;
+        // Derive a deterministic non-colliding ring slot from nickname (falling back to PID) so
+        // simultaneous local players (PlayerOne, PlayerTwo, PlayerThree) never stack on frame 1.
+        let mut nick_hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in rt.config.nickname.as_bytes() {
+            nick_hash ^= u64::from(*b);
+            nick_hash = nick_hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        let spawn_slot = if rt.config.nickname.is_empty() || rt.config.nickname == "Player" {
+            (std::process::id() as usize) % 12
+        } else {
+            (nick_hash as usize) % 12
+        };
+        let spawn_angle = (spawn_slot as f32) * (std::f32::consts::TAU / 12.0);
         let initial_spawn_pos = [
-            DEFAULT_SAVEFREE_SPAWN_POS[0] + spawn_angle.cos() * 1.6,
-            DEFAULT_SAVEFREE_SPAWN_POS[1] + spawn_angle.sin() * 1.6,
+            DEFAULT_SAVEFREE_SPAWN_POS[0] + spawn_angle.cos() * 2.0,
+            DEFAULT_SAVEFREE_SPAWN_POS[1] + spawn_angle.sin() * 2.0,
             DEFAULT_SAVEFREE_SPAWN_POS[2],
         ];
         let boot_machine = if title.save_free_boot.resolved_count() > 0 {
@@ -2917,6 +2939,10 @@ fn run_script_tick_inner(paused: bool) {
                         StandaloneWorldSync::set_local_ped_frozen(title, local_ped, true)
                     };
                     rt.creator_frozen_ped = local_ped;
+                    // Re-apply active wardrobe draft immediately whenever the local ped swaps!
+                    if rt.creator_preview_appearance.is_some() {
+                        rt.creator_preview_dirty = true;
+                    }
                 }
                 StandaloneWorldSync::zero_local_ped_velocity(title, local_ped);
                 let dx = lp.pos[0] - anchor_pos[0];
@@ -2941,13 +2967,14 @@ fn run_script_tick_inner(paused: bool) {
                     }
                 }
                 if rt.creator_preview_dirty
-                    && let Some(ref preview_app) = rt.creator_preview_appearance
+                    && let Some(preview_app) = rt.creator_preview_appearance.clone()
                 {
                     let ok = unsafe {
-                        StandaloneWorldSync::apply_local_ped_preview_appearance(
+                        rt.world_sync.apply_local_ped_preview_appearance(
                             title,
                             local_ped,
-                            preview_app,
+                            anchor_pos,
+                            &preview_app,
                         )
                     };
                     crate::diag_log::log(
@@ -2964,6 +2991,7 @@ fn run_script_tick_inner(paused: bool) {
                     );
                     rt.creator_preview_dirty = false;
                 }
+                let _ = rt.world_sync.tick_wardrobe(title);
                 let frame =
                     build_creator_camera_frame(anchor_pos, cam_heading, rt.creator_face_zoom);
                 set_creator_camera_override(Some(frame));

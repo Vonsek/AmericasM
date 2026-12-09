@@ -1158,11 +1158,19 @@ impl CompactActorBuffers {
     }
 }
 
+/// Maximum reliable join-burst packets sent synchronously inside `finalize_client_join`
+/// (keeps initial burst well below `ReplayWindow::WINDOW_SIZE = 256` and OS `SO_RCVBUF`).
+const JOIN_INITIAL_BURST_PACKETS: usize = 48;
+
+/// Number of queued post-join reliable messages (overflow peers / state bags / doors) drained
+/// per client per server broadcast tick (~600 pkt/s at 25 Hz).
+const JOIN_DRAIN_PER_TICK: usize = 24;
+
 /// Pre-encoded per-tick compact quantized vehicle snapshot tables (encoded ONCE per vehicle).
 #[derive(Default)]
 struct CompactVehicleBuffers {
-    /// `(net_id_raw, pos, routing_bucket)`
-    meta: Vec<(u32, [f32; 3], u32)>,
+    /// `(net_id_raw, pos, is_dirty, routing_bucket)`
+    meta: Vec<(u32, [f32; 3], bool, u32)>,
     near_steady: Vec<u8>,
     near_steady_spans: Vec<(u32, u32)>,
     far_steady: Vec<u8>,
@@ -1182,7 +1190,7 @@ impl CompactVehicleBuffers {
         self.near_first_spans.clear();
     }
 
-    fn push_vehicle(&mut self, veh: &VehicleState, routing_bucket: u32) {
+    fn push_vehicle(&mut self, veh: &VehicleState, dirty: bool, routing_bucket: u32) {
         let ns_start = self.near_steady.len() as u32;
         if append_compact_vehicle_state_wire(veh, true, false, &mut self.near_steady).is_err() {
             self.near_steady.truncate(ns_start as usize);
@@ -1207,11 +1215,40 @@ impl CompactVehicleBuffers {
         }
         let nf_end = self.near_first.len() as u32;
 
-        self.meta.push((veh.net_id.raw(), veh.pos, routing_bucket));
+        self.meta
+            .push((veh.net_id.raw(), veh.pos, dirty, routing_bucket));
         self.near_steady_spans.push((ns_start, ns_end));
         self.far_steady_spans.push((fs_start, fs_end));
         self.near_first_spans.push((nf_start, nf_end));
     }
+}
+
+/// Checks whether a `VehicleState` meaningfully changed compared to its last broadcast pose.
+#[inline]
+fn vehicle_state_changed(
+    prev: &([f32; 3], [f32; 4], [f32; 3], u16),
+    cur: &VehicleState,
+) -> bool {
+    let dx = cur.pos[0] - prev.0[0];
+    let dy = cur.pos[1] - prev.0[1];
+    let dz = cur.pos[2] - prev.0[2];
+    if dx * dx + dy * dy + dz * dz > 2.5e-5 {
+        return true;
+    }
+    let dq = (cur.rot_quat[0] - prev.1[0]).abs()
+        + (cur.rot_quat[1] - prev.1[1]).abs()
+        + (cur.rot_quat[2] - prev.1[2]).abs()
+        + (cur.rot_quat[3] - prev.1[3]).abs();
+    if dq > 2e-3 {
+        return true;
+    }
+    let dvx = cur.vel[0] - prev.2[0];
+    let dvy = cur.vel[1] - prev.2[1];
+    let dvz = cur.vel[2] - prev.2[2];
+    if dvx * dvx + dvy * dvy + dvz * dvz > 1e-3 {
+        return true;
+    }
+    cur.flags != prev.3
 }
 
 /// Checks whether `PlayerState` meaningfully changed compared to its last broadcast snapshot.
@@ -1377,9 +1414,13 @@ struct ClientSlot {
     nat_rebinds_in_window: u32,
     last_nat_rebind: Option<Instant>,
     pending_cross_ip_rebind: Option<(SocketAddr, u32, Instant)>,
-    last_vehicle_state_at: Option<Instant>,
+    /// Per-vehicle last accepted update timestamp so owning multiple vehicles never cross-contaminates `dt_s`.
+    last_vehicle_update_at: HashMap<NetEntityId, Instant>,
     /// Last accepted unreliable header seq per vehicle; drops reordered/duplicate states.
     vehicle_rx_seq: HashMap<NetEntityId, u32>,
+    /// Paced post-join reliable messages (overflow peers / state bags / doors) drained smoothly
+    /// across ticks so large 64-player servers never overflow `ReplayWindow` (256) on join.
+    pending_join_msgs: VecDeque<ReliableMsg>,
     last_self_death_report: Option<Instant>,
     seen_peers: SeenIdBitset,
     seen_vehicles: SeenIdBitset,
@@ -1787,6 +1828,7 @@ pub struct Server {
     vehicles: HashMap<NetEntityId, VehicleRecord>,
     owner_vehicle: HashMap<PlayerId, NetEntityId>,
     ephemeral_vehicles: BTreeSet<NetEntityId>,
+    last_broadcast_vehicles: HashMap<NetEntityId, ([f32; 3], [f32; 4], [f32; 3], u16)>,
 
     rx_packets: u64,
     tx_packets: u64,
@@ -2308,6 +2350,7 @@ impl Server {
             vehicles: HashMap::new(),
             owner_vehicle: HashMap::new(),
             ephemeral_vehicles: BTreeSet::new(),
+            last_broadcast_vehicles: HashMap::new(),
             rx_packets: 0,
             tx_packets: 0,
             rx_dropped_packets: 0,
@@ -5448,20 +5491,30 @@ impl Server {
                 self.persist_bans();
             }
             let _ = self.queue_grace.prune_expired(now);
-            // GC unoccupied vehicles idle > 60 minutes so parked cars persist cleanly across relogs
-            // without permanently exhausting the 256-vehicle server cap.
+            // GC unoccupied vehicles idle > 60 minutes ONLY when no same-bucket player is within
+            // 160 m so parked cars never despawn in front of active players.
             let idle_ttl_ticks = u64::from(self.config.tick_rate_hz)
                 .saturating_mul(3600)
                 .max(3600);
-            let evicted = self
-                .entity_authority
-                .gc_idle_unoccupied(u64::from(self.server_tick), idle_ttl_ticks);
+            let gc_observers: Vec<(PlayerId, [f32; 3], u32)> = self
+                .clients
+                .values()
+                .filter(|c| c.has_state)
+                .map(|c| (c.player_id, c.latest_state.pos, c.routing_bucket))
+                .collect();
+            let evicted = self.entity_authority.gc_idle_unoccupied_with_observers(
+                u64::from(self.server_tick),
+                idle_ttl_ticks,
+                &gc_observers,
+                ONESYNC_ZONE_RADIUS_M,
+            );
             if !evicted.is_empty() {
                 self.world_vehicles_dirty = true;
             }
             for net_id in evicted {
                 self.vehicles.remove(&net_id);
                 self.ephemeral_vehicles.remove(&net_id);
+                self.last_broadcast_vehicles.remove(&net_id);
                 self.state_bags.remove_entity(net_id);
                 let raw_vid = net_id.raw();
                 for c in self.clients.values_mut() {
@@ -5494,6 +5547,7 @@ impl Server {
                 .set_current_tick(u64::from(self.server_tick));
             self.update_bots(now);
             self.step_world_sync(now);
+            self.drain_pending_join_msgs(now);
             self.flush_pending_state_bags(now);
             self.broadcast_snapshots_and_vehicles(now);
             let elapsed_us = tick_started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
@@ -6725,15 +6779,13 @@ impl Server {
             now,
         );
 
-        let mut extra_packets = Vec::with_capacity(overflow_peers.len() + 8);
+        let mut extra_msgs: Vec<ReliableMsg> = Vec::with_capacity(overflow_peers.len() + 16);
         for peer in overflow_peers {
-            extra_packets
-                .push(reliable.queue_reliable(ReliableMsg::PlayerJoin { player: peer }, now));
+            extra_msgs.push(ReliableMsg::PlayerJoin { player: peer });
         }
         // Authenticate all running client resource file BLAKE3 hashes INSIDE LMP2 AEAD right after Welcome!
         for manifest_pkt in self.build_resource_manifest_packets(None) {
-            extra_packets
-                .push(reliable.queue_reliable(ReliableMsg::ResourceManifest(manifest_pkt), now));
+            extra_msgs.push(ReliableMsg::ResourceManifest(manifest_pkt));
         }
         // Full-sync all replicated State Bags in MTU-safe `StateBagBatch` chunks so large servers
         // never overflow the client's ReplayWindow or MAX_IN_FLIGHT on join (`P1-03`).
@@ -6768,7 +6820,7 @@ impl Server {
                     } else {
                         ReliableMsg::StateBagBatch(to_send)
                     };
-                    extra_packets.push(reliable.queue_reliable(msg, now));
+                    extra_msgs.push(msg);
                 }
                 batch_bytes += item_bytes;
                 batch.push(delta);
@@ -6779,27 +6831,34 @@ impl Server {
                 } else {
                     ReliableMsg::StateBagBatch(batch)
                 };
-                extra_packets.push(reliable.queue_reliable(msg, now));
+                extra_msgs.push(msg);
             }
         }
-        extra_packets.push(reliable.queue_reliable(
-            ReliableMsg::WorldEnvState(self.world_state.env().clone()),
-            now,
-        ));
+        extra_msgs.push(ReliableMsg::WorldEnvState(self.world_state.env().clone()));
         for door in self.world_state.doors() {
-            extra_packets.push(reliable.queue_reliable(ReliableMsg::DoorState(door.clone()), now));
+            extra_msgs.push(ReliableMsg::DoorState(door.clone()));
         }
 
         if let Some(app) = &persisted_char {
-            extra_packets.push(reliable.queue_reliable(
-                ReliableMsg::CharacterResult(CharacterResult {
-                    accepted: true,
-                    locked: true,
-                    appearance: Some(app.clone()),
-                    reason: "loaded persisted character".to_owned(),
-                }),
-                now,
-            ));
+            extra_msgs.push(ReliableMsg::CharacterResult(CharacterResult {
+                accepted: true,
+                locked: true,
+                appearance: Some(app.clone()),
+                reason: "loaded persisted character".to_owned(),
+            }));
+        }
+
+        // Send only the first `JOIN_INITIAL_BURST_PACKETS` (48) synchronously on join so
+        // 64-player servers with hundreds of state bags never overflow `ReplayWindow` (256)
+        // or OS UDP receive buffers; drain the tail smoothly over subsequent ticks.
+        let mut extra_packets = Vec::with_capacity(extra_msgs.len().min(JOIN_INITIAL_BURST_PACKETS));
+        let mut pending_join_msgs = VecDeque::new();
+        for (i, msg) in extra_msgs.into_iter().enumerate() {
+            if i < JOIN_INITIAL_BURST_PACKETS {
+                extra_packets.push(reliable.queue_reliable(msg, now));
+            } else {
+                pending_join_msgs.push_back(msg);
+            }
         }
 
         let initial_state = PlayerState {
@@ -6851,8 +6910,9 @@ impl Server {
                 nat_rebinds_in_window: 0,
                 last_nat_rebind: None,
                 pending_cross_ip_rebind: None,
-                last_vehicle_state_at: None,
+                last_vehicle_update_at: HashMap::new(),
                 vehicle_rx_seq: HashMap::new(),
+                pending_join_msgs,
                 last_self_death_report: None,
                 seen_peers: SeenIdBitset::default(),
                 seen_vehicles: SeenIdBitset::default(),
@@ -7141,6 +7201,12 @@ impl Server {
                         now + Duration::from_secs(3),
                     );
                     c.guard.reset_accepted_pos(snap_pos, now);
+                    self.anticheat_v2.grant_teleport_grace(
+                        client_id,
+                        snap_pos,
+                        now,
+                        DEFAULT_TELEPORT_GRACE,
+                    );
                     let _ = self.queue_client_reliable(
                         client_id,
                         ReliableLane::Events,
@@ -7556,12 +7622,17 @@ impl Server {
                 }
             }
         }
-        let (sender_bucket, sender_pos, dt_s) = match self.clients.get_mut(&client_id) {
+        let req_net_id = state.net_id;
+        let rejected_pos = state.pos;
+        let (sender_bucket, sender_pos, dt_s) = match self.clients.get(&client_id) {
             Some(c) => {
-                let dt = c.last_vehicle_state_at.map_or(1.0, |prev| {
-                    now.saturating_duration_since(prev).as_secs_f32()
-                });
-                c.last_vehicle_state_at = Some(now);
+                let dt = if req_net_id.is_valid() {
+                    c.last_vehicle_update_at.get(&req_net_id).map_or(1.0, |prev| {
+                        now.saturating_duration_since(*prev).as_secs_f32()
+                    })
+                } else {
+                    1.0
+                };
                 (
                     c.routing_bucket,
                     c.has_state.then_some(c.latest_state.pos),
@@ -7596,13 +7667,20 @@ impl Server {
         match res {
             Ok((net_id, created)) => {
                 self.world_vehicles_dirty = true;
-                if pkt_seq != 0 {
+                {
                     let authority = &self.entity_authority;
                     if let Some(c) = self.clients.get_mut(&client_id) {
-                        c.vehicle_rx_seq.insert(net_id, pkt_seq);
-                        if c.vehicle_rx_seq.len() > 16 {
-                            c.vehicle_rx_seq
+                        c.last_vehicle_update_at.insert(net_id, now);
+                        if c.last_vehicle_update_at.len() > 16 {
+                            c.last_vehicle_update_at
                                 .retain(|id, _| authority.owner_of(*id) == Some(client_id));
+                        }
+                        if pkt_seq != 0 {
+                            c.vehicle_rx_seq.insert(net_id, pkt_seq);
+                            if c.vehicle_rx_seq.len() > 16 {
+                                c.vehicle_rx_seq
+                                    .retain(|id, _| authority.owner_of(*id) == Some(client_id));
+                            }
                         }
                     }
                 }
@@ -7671,10 +7749,20 @@ impl Server {
                     .get(&client_id)
                     .map_or(0.0, |c| c.latest_state.heading);
                 if let Some(c) = self.clients.get_mut(&client_id) {
-                    c.guard
-                        .set_snap_back_target(prev_pos, now + Duration::from_secs(3));
+                    c.guard.set_snap_back_target_with_origin(
+                        prev_pos,
+                        Some(rejected_pos),
+                        now,
+                        now + Duration::from_secs(3),
+                    );
                     c.guard.reset_accepted_pos(prev_pos, now);
                 }
+                self.anticheat_v2.grant_teleport_grace(
+                    client_id,
+                    prev_pos,
+                    now,
+                    DEFAULT_TELEPORT_GRACE,
+                );
                 let _ = self.queue_client_reliable(
                     client_id,
                     ReliableLane::Events,
@@ -9952,6 +10040,26 @@ impl Server {
         )
     }
 
+    /// Drains up to [`JOIN_DRAIN_PER_TICK`] queued post-join reliable messages per client per tick
+    /// so 64-player servers with large state-bag tables never overflow `ReplayWindow` (256) on join.
+    fn drain_pending_join_msgs(&mut self, now: Instant) {
+        let mut to_send: Vec<(PlayerId, ReliableMsg)> = Vec::new();
+        for c in self.clients.values_mut() {
+            if c.pending_join_msgs.is_empty() {
+                continue;
+            }
+            for _ in 0..JOIN_DRAIN_PER_TICK {
+                let Some(msg) = c.pending_join_msgs.pop_front() else {
+                    break;
+                };
+                to_send.push((c.player_id, msg));
+            }
+        }
+        for (pid, msg) in to_send {
+            let _ = self.queue_client_reliable(pid, ReliableLane::Events, msg, now);
+        }
+    }
+
     fn broadcast_snapshots_and_vehicles(&mut self, now: Instant) {
         if self.clients.is_empty() {
             return;
@@ -9959,13 +10067,31 @@ impl Server {
         let server_time_ms = self.elapsed_ms_u32(now);
         let server_tick = self.server_tick;
 
-        // 1. Pre-encode every active vehicle ONCE per tick into compact quantized tables.
+        // 1. Pre-encode every active vehicle ONCE per tick into compact quantized tables,
+        //    tracking per-vehicle dirty state so stationary parked cars use idle heartbeat cadence.
         self.compact_vehicles.clear();
         if !self.entity_authority.is_empty() {
             for veh in self.entity_authority.vehicles_slice() {
                 let bucket = self.entity_authority.bucket_of(veh.net_id);
-                self.compact_vehicles.push_vehicle(veh, bucket);
+                let dirty = self
+                    .last_broadcast_vehicles
+                    .get(&veh.net_id)
+                    .is_none_or(|prev| vehicle_state_changed(prev, veh));
+                if dirty {
+                    self.last_broadcast_vehicles.insert(
+                        veh.net_id,
+                        (veh.pos, veh.rot_quat, veh.vel, veh.flags),
+                    );
+                }
+                self.compact_vehicles.push_vehicle(veh, dirty, bucket);
             }
+            if self.last_broadcast_vehicles.len() > self.entity_authority.len() {
+                let auth = &self.entity_authority;
+                self.last_broadcast_vehicles
+                    .retain(|id, _| auth.vehicle(*id).is_some());
+            }
+        } else if !self.last_broadcast_vehicles.is_empty() {
+            self.last_broadcast_vehicles.clear();
         }
 
         // 2. Pre-encode every active actor's compact quantized wire representations ONCE per tick
@@ -10051,6 +10177,7 @@ impl Server {
                                     client,
                                     compact_vehicles,
                                     server_tick,
+                                    max_egress_bps,
                                     socket,
                                     &mut scratch.tx_buf,
                                     &mut scratch.wire_tx_buf,
@@ -10099,6 +10226,7 @@ impl Server {
                         client,
                         compact_vehicles,
                         server_tick,
+                        max_egress_bps,
                         socket,
                         tx_buf,
                         wire_tx_buf,
@@ -11511,11 +11639,15 @@ fn send_compact_snapshots_for_client(
 
 /// Packs and transmits MTU-safe compact quantized vehicle snapshots for a single `client`
 /// from the pre-encoded per-tick `CompactVehicleBuffers` (zero heap allocations).
+///
+/// Stationary parked vehicles use [`IDLE_HEARTBEAT_DIVISOR`] (15 ticks ~ 0.6 s << 10 s client TTL),
+/// cutting parked-car egress by ~93% at 32–64 players while enforcing `max_egress_bps`.
 #[allow(clippy::too_many_arguments)]
 fn send_compact_vehicles_for_client(
     client: &mut ClientSlot,
     vehicles: &CompactVehicleBuffers,
     server_tick: u32,
+    max_egress_bps: u32,
     socket: &UdpSocket,
     tx_buf: &mut Vec<u8>,
     wire_tx_buf: &mut Vec<u8>,
@@ -11527,12 +11659,14 @@ fn send_compact_vehicles_for_client(
     let mid_sq = crate::interest::MID_RADIUS_M * crate::interest::MID_RADIUS_M;
 
     let recipient_bucket = client.routing_bucket;
+    let overhead = (LMP2_DATA_HEADER_SIZE + LMP2_TAG_SIZE) as f64;
     let mut count_offset = 0usize;
     let mut pkt_count = 0usize;
+    let mut budget_exhausted = false;
     let mut pkt_vehs: [(u32, bool); MAX_COMPACT_VEHICLES_PER_PACKET] =
         [(0, false); MAX_COMPACT_VEHICLES_PER_PACKET];
 
-    for (idx, &(raw_vid, vpos, veh_bucket)) in vehicles.meta.iter().enumerate() {
+    for (idx, &(raw_vid, vpos, is_dirty, veh_bucket)) in vehicles.meta.iter().enumerate() {
         if veh_bucket != recipient_bucket {
             continue;
         }
@@ -11543,17 +11677,23 @@ fn send_compact_vehicles_for_client(
         let dist_sq = dx * dx + dy * dy;
         let is_near = dist_sq <= near_sq;
 
-        if !first_sync && !is_near {
-            if dist_sq <= mid_sq {
-                if (phase & 1) != 0 {
+        if !first_sync {
+            if !is_dirty {
+                if phase % IDLE_HEARTBEAT_DIVISOR != 0 {
                     continue;
                 }
-            } else if (phase % 5) != 0 {
-                continue;
+            } else if !is_near {
+                if dist_sq <= mid_sq {
+                    if (phase & 1) != 0 {
+                        continue;
+                    }
+                } else if (phase % 5) != 0 {
+                    continue;
+                }
             }
         }
 
-        // Phase-aligned 2 s model refresh (`60` is a multiple of 1, 2, 5) guarantees recovery
+        // Phase-aligned 2 s model refresh (`60` is a multiple of 1, 2, 5, 15) guarantees recovery
         // of non-zero `vehicle.model` even if the initial unreliable `VehicleSnapshot` was dropped.
         let send_model = first_sync || (phase % VEHICLE_MODEL_REFRESH_DIVISOR == 0);
         let record: &[u8] = if send_model {
@@ -11571,6 +11711,11 @@ fn send_compact_vehicles_for_client(
             && (pkt_count >= MAX_COMPACT_VEHICLES_PER_PACKET
                 || tx_buf.len() + record.len() > MAX_PACKET_SIZE)
         {
+            let wire_cost = tx_buf.len() as f64 + overhead;
+            if max_egress_bps > 0 && client.egress_budget_bytes < wire_cost {
+                budget_exhausted = true;
+                break;
+            }
             finish_compact_snapshot_packet(tx_buf, count_offset, pkt_count as u8);
             send_tx_buf_encrypted(
                 socket,
@@ -11585,31 +11730,70 @@ fn send_compact_vehicles_for_client(
                     client.seen_vehicles.insert(vid);
                 }
             }
+            client.egress_bytes_sent = client.egress_bytes_sent.saturating_add(wire_cost as u64);
+            if max_egress_bps > 0 {
+                client.egress_budget_bytes = (client.egress_budget_bytes - wire_cost).max(0.0);
+            }
             pkt_count = 0;
         }
 
         if pkt_count == 0 {
+            let min_pkt_cost = (PACKET_HEADER_SIZE + 6 + record.len()) as f64 + overhead;
+            if max_egress_bps > 0 && client.egress_budget_bytes < min_pkt_cost {
+                budget_exhausted = true;
+                break;
+            }
             let hdr = client.reliable.next_unreliable_header();
             count_offset = begin_compact_vehicle_snapshot(hdr, server_tick, tx_buf);
+        } else if max_egress_bps > 0
+            && client.egress_budget_bytes < (tx_buf.len() + record.len()) as f64 + overhead
+        {
+            let wire_cost = tx_buf.len() as f64 + overhead;
+            finish_compact_snapshot_packet(tx_buf, count_offset, pkt_count as u8);
+            send_tx_buf_encrypted(
+                socket,
+                tx_buf,
+                wire_tx_buf,
+                tx_packets,
+                client.addr,
+                &mut client.cipher,
+            );
+            for &(vid, was_first) in &pkt_vehs[..pkt_count] {
+                if was_first {
+                    client.seen_vehicles.insert(vid);
+                }
+            }
+            client.egress_bytes_sent = client.egress_bytes_sent.saturating_add(wire_cost as u64);
+            client.egress_budget_bytes = (client.egress_budget_bytes - wire_cost).max(0.0);
+            pkt_count = 0;
+            budget_exhausted = true;
+            break;
         }
         pkt_vehs[pkt_count] = (raw_vid, first_sync);
         tx_buf.extend_from_slice(record);
         pkt_count += 1;
     }
 
-    if pkt_count > 0 {
-        finish_compact_snapshot_packet(tx_buf, count_offset, pkt_count as u8);
-        send_tx_buf_encrypted(
-            socket,
-            tx_buf,
-            wire_tx_buf,
-            tx_packets,
-            client.addr,
-            &mut client.cipher,
-        );
-        for &(vid, was_first) in &pkt_vehs[..pkt_count] {
-            if was_first {
-                client.seen_vehicles.insert(vid);
+    if pkt_count > 0 && !budget_exhausted {
+        let wire_cost = tx_buf.len() as f64 + overhead;
+        if max_egress_bps == 0 || client.egress_budget_bytes >= wire_cost {
+            finish_compact_snapshot_packet(tx_buf, count_offset, pkt_count as u8);
+            send_tx_buf_encrypted(
+                socket,
+                tx_buf,
+                wire_tx_buf,
+                tx_packets,
+                client.addr,
+                &mut client.cipher,
+            );
+            for &(vid, was_first) in &pkt_vehs[..pkt_count] {
+                if was_first {
+                    client.seen_vehicles.insert(vid);
+                }
+            }
+            client.egress_bytes_sent = client.egress_bytes_sent.saturating_add(wire_cost as u64);
+            if max_egress_bps > 0 {
+                client.egress_budget_bytes = (client.egress_budget_bytes - wire_cost).max(0.0);
             }
         }
     }
@@ -12279,5 +12463,57 @@ mod tests {
         assert_eq!(relayed_weapon_hash(0x1b06_d571, |_| true), 0x1b06_d571);
         assert_eq!(relayed_weapon_hash(0x1b06_d571, |_| false), 0);
         assert_eq!(relayed_weapon_hash(0, |_| false), 0);
+    }
+
+    #[test]
+    fn audit_vehicle_state_changed_throttles_stationary_parked_cars() {
+        use super::{IDLE_HEARTBEAT_DIVISOR, VEHICLE_MODEL_REFRESH_DIVISOR, vehicle_state_changed};
+        let v = americasm_proto::VehicleState {
+            pos: [100.0, 200.0, 10.0],
+            rot_quat: [0.0, 0.0, 0.0, 1.0],
+            vel: [0.0, 0.0, 0.0],
+            flags: 0,
+            ..americasm_proto::VehicleState::default()
+        };
+        let prev = (v.pos, v.rot_quat, v.vel, v.flags);
+        assert!(
+            !vehicle_state_changed(&prev, &v),
+            "identical parked vehicle must not be marked dirty"
+        );
+        let mut moved = v.clone();
+        moved.pos[0] += 0.05;
+        assert!(
+            vehicle_state_changed(&prev, &moved),
+            "5 cm displacement must mark vehicle dirty"
+        );
+        let mut locked = v;
+        locked.flags |= americasm_proto::vehicle_flags::LOCKED;
+        assert!(
+            vehicle_state_changed(&prev, &locked),
+            "flag change must mark vehicle dirty"
+        );
+        assert_eq!(
+            VEHICLE_MODEL_REFRESH_DIVISOR % IDLE_HEARTBEAT_DIVISOR,
+            0,
+            "model refresh divisor must stay phase-aligned with idle heartbeat"
+        );
+    }
+
+    #[test]
+    fn audit_join_burst_pacing_caps_initial_burst_below_replay_window() {
+        use super::{JOIN_DRAIN_PER_TICK, JOIN_INITIAL_BURST_PACKETS};
+        const {
+            assert!(JOIN_INITIAL_BURST_PACKETS < 128);
+            assert!(JOIN_DRAIN_PER_TICK >= 16 && JOIN_DRAIN_PER_TICK <= 64);
+        }
+        // Verify runtime pacing math: 200 join messages split into 48 immediate + 152 queued
+        // (drained in 7 ticks = 280 ms at 25 Hz).
+        let total = 200usize;
+        let immediate = total.min(JOIN_INITIAL_BURST_PACKETS);
+        let queued = total.saturating_sub(immediate);
+        let ticks_to_drain = queued.div_ceil(JOIN_DRAIN_PER_TICK);
+        assert_eq!(immediate, 48);
+        assert_eq!(queued, 152);
+        assert_eq!(ticks_to_drain, 7);
     }
 }

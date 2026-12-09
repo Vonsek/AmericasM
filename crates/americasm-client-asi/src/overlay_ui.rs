@@ -435,27 +435,29 @@ impl HitRect {
     }
 }
 
-/// Live-verified non-protagonist human RP citizen ped presets (zero Jason/Lucia/inmate/animals).
+/// Verified customizable Male & Female MetaPed base models (starting with `ag_beu_player01_m_00`
+/// and `ag_beu_player02_f_00` + story/ambient MetaPeds supporting full wardrobe attachment).
 pub const RP_PED_PRESETS: &[(&str, u64)] = &[
-    ("Leonida Citizen 01", 0x4e15_8a88_df16_bff4),
-    ("Leonida Citizen 02", 0x905a_7874_6780_8668),
-    ("Leonida Citizen 03", 0x16f6_88dd_327a_b1af),
-    ("Leonida Citizen 04", 0x4059_bdcf_e769_db69),
-    ("Leonida Citizen 05", 0x1474_05eb_1bd0_1145),
-    ("Leonida Citizen 06", 0x939e_9a80_fe07_01d5),
-    ("Leonida Citizen 07", 0xd80e_285d_1861_b2da),
-    ("Leonida Citizen 08", 0x3586_da97_eccb_1157),
-    ("Leonida Citizen 09", 0x78b2_6fde_4636_0cd8),
-    ("Leonida Citizen 10", 0x83f6_7ab7_9345_8094),
-    ("Leonida Citizen 11", 0x96c4_6ff5_b2df_4d34),
-    ("Leonida Citizen 12", 0xfd6f_2540_6770_0879),
+    ("MP Male 01 (ag_beu_player01_m_00)", 0x682F_7549_0EDA_43FB),
+    ("MP Female 02 (ag_beu_player02_f_00)", 0xFAAF_CB17_DB44_46FE),
+    ("MP Male 03 (ag_beu_player03_m_00)", 0x0439_4769_D393_0D70),
+    ("TSS Male 01 (ag_tss_player01_m_00)", 0x16B3_17AF_C9C8_EF3E),
+    ("TSS Female 02 (ag_tss_player02_f_00)", 0x7993_ED5C_A897_8529),
+    ("Story Base (player_story000_00)", 0x6B13_B6B4_3F95_9856),
+    ("Corporate Male (MetaPed)", 0x37E4_6824_DE00_01A9),
+    ("Beach Casual Male (MetaPed)", 0x32ED_CFD0_1740_03E8),
+    ("Corporate Female (MetaPed)", 0x05FE_32FB_3876_D61D),
+    ("Casual Female (MetaPed)", 0x7CA6_31FE_DD1F_9B70),
 ];
 
-/// Default clean RP citizen model used when replacing SP protagonist on join.
+/// Default clean RP citizen model used when replacing SP protagonist on join (`ag_beu_player01_m_00`).
 pub const DEFAULT_RP_PED_MODEL: u64 = RP_PED_PRESETS[0].1;
 
 /// Live appearance draft edited in the standalone Character Creator and synced to the server.
-#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+///
+/// Carries both legacy slot indices (`hair_style`, `top_drawable`, etc.) for wire compatibility
+/// and the exact 32-bit RAGE9 MetaPed wardrobe item hashes + optional body morph floats.
+#[derive(Copy, Clone, Debug, Default)]
 pub struct CreatorAppearanceDraft {
     pub ped_model: u64,
     pub hair_style: u16,
@@ -469,7 +471,70 @@ pub struct CreatorAppearanceDraft {
     pub shoes_texture: u8,
     pub accessories_drawable: u16,
     pub accessories_texture: u8,
+    // Real 32-bit RAGE9 MetaPed wardrobe item hashes (0 = default / unchanged).
+    pub hair_item_hash: u32,
+    pub hair_color_item_hash: u32,
+    pub beard_item_hash: u32,
+    pub eyebrows_item_hash: u32,
+    pub top_item_hash: u32,
+    pub pants_item_hash: u32,
+    pub shoes_item_hash: u32,
+    pub accessory_item_hash: u32,
+    // Optional body-shape morph sliders (`[-0.5, 1.5]`, `None` = default).
+    pub body_chest: Option<f32>,
+    pub body_belly: Option<f32>,
+    pub body_muscle: Option<f32>,
+    pub body_hip: Option<f32>,
+    pub body_shoulder: Option<f32>,
 }
+
+/// Alias for [`CreatorAppearanceDraft`].
+pub type CharacterAppearanceDraft = CreatorAppearanceDraft;
+
+#[inline]
+fn opt_f32_eq(a: Option<f32>, b: Option<f32>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => {
+            let bx = if x == 0.0 { 0.0f32.to_bits() } else { x.to_bits() };
+            let by = if y == 0.0 { 0.0f32.to_bits() } else { y.to_bits() };
+            bx == by
+        }
+        _ => false,
+    }
+}
+
+impl PartialEq for CreatorAppearanceDraft {
+    fn eq(&self, other: &Self) -> bool {
+        self.ped_model == other.ped_model
+            && self.hair_style == other.hair_style
+            && self.hair_color == other.hair_color
+            && self.beard_style == other.beard_style
+            && self.top_drawable == other.top_drawable
+            && self.top_texture == other.top_texture
+            && self.pants_drawable == other.pants_drawable
+            && self.pants_texture == other.pants_texture
+            && self.shoes_drawable == other.shoes_drawable
+            && self.shoes_texture == other.shoes_texture
+            && self.accessories_drawable == other.accessories_drawable
+            && self.accessories_texture == other.accessories_texture
+            && self.hair_item_hash == other.hair_item_hash
+            && self.hair_color_item_hash == other.hair_color_item_hash
+            && self.beard_item_hash == other.beard_item_hash
+            && self.eyebrows_item_hash == other.eyebrows_item_hash
+            && self.top_item_hash == other.top_item_hash
+            && self.pants_item_hash == other.pants_item_hash
+            && self.shoes_item_hash == other.shoes_item_hash
+            && self.accessory_item_hash == other.accessory_item_hash
+            && opt_f32_eq(self.body_chest, other.body_chest)
+            && opt_f32_eq(self.body_belly, other.body_belly)
+            && opt_f32_eq(self.body_muscle, other.body_muscle)
+            && opt_f32_eq(self.body_hip, other.body_hip)
+            && opt_f32_eq(self.body_shoulder, other.body_shoulder)
+    }
+}
+
+impl Eq for CreatorAppearanceDraft {}
 
 /// Customizable MetaPed appearance attribute steppers in the Character Creator.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -477,6 +542,7 @@ pub enum CreatorField {
     HairStyle,
     HairColor,
     BeardStyle,
+    EyebrowsStyle,
     TopStyle,
     TopVar,
     PantsStyle,
@@ -485,6 +551,11 @@ pub enum CreatorField {
     ShoesVar,
     AccStyle,
     AccVar,
+    BodyChest,
+    BodyBelly,
+    BodyMuscle,
+    BodyHip,
+    BodyShoulder,
 }
 
 /// Semantic action triggered when a [`HitRect`] is clicked.
@@ -1383,6 +1454,19 @@ impl StandaloneOverlayUi {
         }
     }
 
+    /// Applies a clean dressed starter outfit when all clothing slots are still at bare default `0`.
+    pub fn apply_default_starter_outfit(&mut self) {
+        if self.creator_appearance.top_drawable == 0
+            && self.creator_appearance.pants_drawable == 0
+            && self.creator_appearance.shoes_drawable == 0
+        {
+            self.creator_appearance.top_drawable = 3;
+            self.creator_appearance.pants_drawable = 3;
+            self.creator_appearance.shoes_drawable = 1;
+            self.sync_creator_wardrobe_hashes();
+        }
+    }
+
     pub fn close_character_creator(&mut self) {
         self.creator_open = false;
         self.creator_error = None;
@@ -2177,12 +2261,14 @@ impl StandaloneOverlayUi {
                 };
                 let model = RP_PED_PRESETS[self.creator_preset_idx].1;
                 self.creator_appearance.ped_model = model;
+                self.sync_creator_wardrobe_hashes();
                 Some(OverlayCommand::PreviewCharacterModel(model))
             }
             HitAction::CreatorNextModel => {
                 self.creator_preset_idx = (self.creator_preset_idx + 1) % RP_PED_PRESETS.len();
                 let model = RP_PED_PRESETS[self.creator_preset_idx].1;
                 self.creator_appearance.ped_model = model;
+                self.sync_creator_wardrobe_hashes();
                 Some(OverlayCommand::PreviewCharacterModel(model))
             }
             HitAction::CreatorAdjust(field, delta) => {
@@ -2203,26 +2289,41 @@ impl StandaloneOverlayUi {
                 })
             }
             HitAction::CreatorRandomize => {
+                use crate::metaped_wardrobe::{
+                    WardrobeSlot, count_for_slot_and_gender, model_gender,
+                };
                 self.creator_rand_seed = self
                     .creator_rand_seed
                     .wrapping_mul(6_364_136_223_846_793_005)
                     .wrapping_add(1_442_695_040_888_963_407);
                 let s = self.creator_rand_seed;
                 self.creator_preset_idx = ((s >> 32) as usize) % RP_PED_PRESETS.len();
-                self.creator_appearance = CreatorAppearanceDraft {
-                    ped_model: RP_PED_PRESETS[self.creator_preset_idx].1,
-                    hair_style: ((s >> 4) % 25) as u16,
-                    hair_color: ((s >> 10) % 16) as u8,
-                    beard_style: ((s >> 14) % 13) as u16,
-                    top_drawable: ((s >> 18) % 33) as u16,
-                    top_texture: ((s >> 24) % 8) as u8,
-                    pants_drawable: ((s >> 27) % 25) as u16,
-                    pants_texture: ((s >> 33) % 8) as u8,
-                    shoes_drawable: ((s >> 36) % 21) as u16,
-                    shoes_texture: ((s >> 42) % 8) as u8,
-                    accessories_drawable: ((s >> 45) % 17) as u16,
-                    accessories_texture: ((s >> 51) % 8) as u8,
+                let model = RP_PED_PRESETS[self.creator_preset_idx].1;
+                let gender = model_gender(model);
+                let pick = |shift: u32, slot: WardrobeSlot| -> u16 {
+                    let count = count_for_slot_and_gender(slot, gender);
+                    if count == 0 {
+                        0
+                    } else {
+                        (((s >> shift) as usize) % count + 1) as u16
+                    }
                 };
+                self.creator_appearance = CreatorAppearanceDraft {
+                    ped_model: model,
+                    hair_style: pick(4, WardrobeSlot::Hair),
+                    hair_color: pick(10, WardrobeSlot::HairColor) as u8,
+                    beard_style: pick(14, WardrobeSlot::FacialHair),
+                    top_drawable: pick(18, WardrobeSlot::Top),
+                    top_texture: pick(24, WardrobeSlot::Eyebrows) as u8,
+                    pants_drawable: pick(27, WardrobeSlot::Pants),
+                    pants_texture: ((s >> 33) % 8) as u8,
+                    shoes_drawable: pick(36, WardrobeSlot::Shoes),
+                    shoes_texture: ((s >> 42) % 8) as u8,
+                    accessories_drawable: pick(45, WardrobeSlot::Accessory),
+                    accessories_texture: ((s >> 51) % 8) as u8,
+                    ..CreatorAppearanceDraft::default()
+                };
+                self.sync_creator_wardrobe_hashes();
                 Some(OverlayCommand::PreviewCharacterAppearance(
                     self.creator_appearance,
                 ))
@@ -2231,7 +2332,61 @@ impl StandaloneOverlayUi {
         }
     }
 
+    fn sync_creator_wardrobe_hashes(&mut self) {
+        use crate::metaped_wardrobe::{
+            WardrobeSlot, count_for_slot_and_gender, item_at_slot_and_gender, model_gender,
+        };
+        let app = &mut self.creator_appearance;
+        let gender = model_gender(app.ped_model);
+
+        let resolve_u16 = |idx: &mut u16, slot: WardrobeSlot| -> u32 {
+            let count = count_for_slot_and_gender(slot, gender);
+            if count == 0 {
+                *idx = 0;
+                return 0;
+            }
+            if usize::from(*idx) > count {
+                *idx = count as u16;
+            }
+            if *idx == 0 {
+                0
+            } else {
+                item_at_slot_and_gender(slot, gender, usize::from(*idx) - 1)
+                    .map_or(0, |item| item.hash)
+            }
+        };
+        let resolve_u8 = |idx: &mut u8, slot: WardrobeSlot| -> u32 {
+            let count = count_for_slot_and_gender(slot, gender);
+            if count == 0 {
+                *idx = 0;
+                return 0;
+            }
+            if usize::from(*idx) > count {
+                *idx = count as u8;
+            }
+            if *idx == 0 {
+                0
+            } else {
+                item_at_slot_and_gender(slot, gender, usize::from(*idx) - 1)
+                    .map_or(0, |item| item.hash)
+            }
+        };
+
+        app.hair_item_hash = resolve_u16(&mut app.hair_style, WardrobeSlot::Hair);
+        app.hair_color_item_hash = resolve_u8(&mut app.hair_color, WardrobeSlot::HairColor);
+        app.beard_item_hash = resolve_u16(&mut app.beard_style, WardrobeSlot::FacialHair);
+        app.eyebrows_item_hash = resolve_u8(&mut app.top_texture, WardrobeSlot::Eyebrows);
+        app.top_item_hash = resolve_u16(&mut app.top_drawable, WardrobeSlot::Top);
+        app.pants_item_hash = resolve_u16(&mut app.pants_drawable, WardrobeSlot::Pants);
+        app.shoes_item_hash = resolve_u16(&mut app.shoes_drawable, WardrobeSlot::Shoes);
+        app.accessory_item_hash = resolve_u16(&mut app.accessories_drawable, WardrobeSlot::Accessory);
+    }
+
     fn step_creator_field(&mut self, field: CreatorField, delta: i8) {
+        use crate::metaped_wardrobe::{
+            BODY_SLIDER_MAX, BODY_SLIDER_MIN, WardrobeSlot, count_for_slot_and_gender,
+            model_gender,
+        };
         fn wrap_u16(cur: u16, delta: i8, max_inclusive: u16) -> u16 {
             let span = i32::from(max_inclusive) + 1;
             let next = (i32::from(cur) + i32::from(delta)).rem_euclid(span);
@@ -2242,24 +2397,65 @@ impl StandaloneOverlayUi {
             let next = (i32::from(cur) + i32::from(delta)).rem_euclid(span);
             next as u8
         }
-        let app = &mut self.creator_appearance;
-        match field {
-            CreatorField::HairStyle => app.hair_style = wrap_u16(app.hair_style, delta, 24),
-            CreatorField::HairColor => app.hair_color = wrap_u8(app.hair_color, delta, 15),
-            CreatorField::BeardStyle => app.beard_style = wrap_u16(app.beard_style, delta, 12),
-            CreatorField::TopStyle => app.top_drawable = wrap_u16(app.top_drawable, delta, 32),
-            CreatorField::TopVar => app.top_texture = wrap_u8(app.top_texture, delta, 7),
-            CreatorField::PantsStyle => app.pants_drawable = wrap_u16(app.pants_drawable, delta, 24),
-            CreatorField::PantsVar => app.pants_texture = wrap_u8(app.pants_texture, delta, 7),
-            CreatorField::ShoesStyle => app.shoes_drawable = wrap_u16(app.shoes_drawable, delta, 20),
-            CreatorField::ShoesVar => app.shoes_texture = wrap_u8(app.shoes_texture, delta, 7),
-            CreatorField::AccStyle => {
-                app.accessories_drawable = wrap_u16(app.accessories_drawable, delta, 16)
-            }
-            CreatorField::AccVar => {
-                app.accessories_texture = wrap_u8(app.accessories_texture, delta, 7)
+        fn step_morph(cur: Option<f32>, delta: i8) -> Option<f32> {
+            let base = cur.unwrap_or(0.0);
+            let stepped = ((base + f32::from(delta) * 0.1) * 10.0).round() / 10.0;
+            let clamped = stepped.clamp(BODY_SLIDER_MIN, BODY_SLIDER_MAX);
+            if clamped.abs() < 0.01 {
+                None
+            } else {
+                Some(clamped)
             }
         }
+        let gender = model_gender(self.creator_appearance.ped_model);
+        let max_for = |slot: WardrobeSlot| count_for_slot_and_gender(slot, gender) as u16;
+        let app = &mut self.creator_appearance;
+        match field {
+            CreatorField::HairStyle => {
+                app.hair_style = wrap_u16(app.hair_style, delta, max_for(WardrobeSlot::Hair));
+            }
+            CreatorField::HairColor => {
+                app.hair_color =
+                    wrap_u8(app.hair_color, delta, max_for(WardrobeSlot::HairColor) as u8);
+            }
+            CreatorField::BeardStyle => {
+                app.beard_style =
+                    wrap_u16(app.beard_style, delta, max_for(WardrobeSlot::FacialHair));
+            }
+            CreatorField::EyebrowsStyle | CreatorField::TopVar => {
+                app.top_texture =
+                    wrap_u8(app.top_texture, delta, max_for(WardrobeSlot::Eyebrows) as u8);
+            }
+            CreatorField::TopStyle => {
+                app.top_drawable = wrap_u16(app.top_drawable, delta, max_for(WardrobeSlot::Top));
+            }
+            CreatorField::PantsStyle => {
+                app.pants_drawable =
+                    wrap_u16(app.pants_drawable, delta, max_for(WardrobeSlot::Pants));
+            }
+            CreatorField::PantsVar => app.pants_texture = wrap_u8(app.pants_texture, delta, 7),
+            CreatorField::ShoesStyle => {
+                app.shoes_drawable =
+                    wrap_u16(app.shoes_drawable, delta, max_for(WardrobeSlot::Shoes));
+            }
+            CreatorField::ShoesVar => app.shoes_texture = wrap_u8(app.shoes_texture, delta, 7),
+            CreatorField::AccStyle => {
+                app.accessories_drawable = wrap_u16(
+                    app.accessories_drawable,
+                    delta,
+                    max_for(WardrobeSlot::Accessory),
+                );
+            }
+            CreatorField::AccVar => {
+                app.accessories_texture = wrap_u8(app.accessories_texture, delta, 7);
+            }
+            CreatorField::BodyChest => app.body_chest = step_morph(app.body_chest, delta),
+            CreatorField::BodyBelly => app.body_belly = step_morph(app.body_belly, delta),
+            CreatorField::BodyMuscle => app.body_muscle = step_morph(app.body_muscle, delta),
+            CreatorField::BodyHip => app.body_hip = step_morph(app.body_hip, delta),
+            CreatorField::BodyShoulder => app.body_shoulder = step_morph(app.body_shoulder, delta),
+        }
+        self.sync_creator_wardrobe_hashes();
     }
 
     fn submit_character_creator(&mut self) -> Option<OverlayCommand> {
@@ -2743,6 +2939,19 @@ impl StandaloneOverlayUi {
                     h.u8(self.creator_appearance.shoes_texture);
                     h.u32(u32::from(self.creator_appearance.accessories_drawable));
                     h.u8(self.creator_appearance.accessories_texture);
+                    h.u32(self.creator_appearance.hair_item_hash);
+                    h.u32(self.creator_appearance.hair_color_item_hash);
+                    h.u32(self.creator_appearance.beard_item_hash);
+                    h.u32(self.creator_appearance.eyebrows_item_hash);
+                    h.u32(self.creator_appearance.top_item_hash);
+                    h.u32(self.creator_appearance.pants_item_hash);
+                    h.u32(self.creator_appearance.shoes_item_hash);
+                    h.u32(self.creator_appearance.accessory_item_hash);
+                    h.u32(self.creator_appearance.body_chest.map_or(0, f32::to_bits));
+                    h.u32(self.creator_appearance.body_belly.map_or(0, f32::to_bits));
+                    h.u32(self.creator_appearance.body_muscle.map_or(0, f32::to_bits));
+                    h.u32(self.creator_appearance.body_hip.map_or(0, f32::to_bits));
+                    h.u32(self.creator_appearance.body_shoulder.map_or(0, f32::to_bits));
                     h.opt_str(self.creator_error.as_deref());
                     h.opt_hit_action(self.hovered_hit_action());
                 }
@@ -5671,7 +5880,7 @@ impl StandaloneOverlayUi {
         // 7. Standalone Design #2 Custom RP Character Studio (first login on server).
         if self.creator_open {
             let mw = 460;
-            let mh = 656.min(h - 32);
+            let mh = 708.min(h - 32);
             let mx = 36;
             let my = ((h - mh) / 2).max(16);
             canvas.fill_rect(mx, my, mw, mh, COL_BG_APP);
@@ -5849,69 +6058,83 @@ impl StandaloneOverlayUi {
             );
             cy += 42;
 
-            // Hair, Beard & Layered Clothing Customization Grid
+            // Hair, Beard, Eyebrows, Layered Clothing & Body Morph Customization Grid
             let app = self.creator_appearance;
+            let ped_gender = crate::metaped_wardrobe::model_gender(app.ped_model);
+            let slot_label = |hash: u32, fallback: &str| -> String {
+                crate::metaped_wardrobe::find_item_by_hash(hash)
+                    .map_or_else(|| fallback.to_owned(), |item| item.display_name.to_owned())
+            };
+            let morph_label = |v: Option<f32>| -> String {
+                match v {
+                    None => "Default (0.0)".to_owned(),
+                    Some(x) => format!("{x:+.1}"),
+                }
+            };
+            let beard_label = if crate::metaped_wardrobe::count_for_slot_and_gender(
+                crate::metaped_wardrobe::WardrobeSlot::FacialHair,
+                ped_gender,
+            ) == 0
+            {
+                "N/A (Female)".to_owned()
+            } else {
+                slot_label(app.beard_item_hash, "None")
+            };
             let half_gap = 12;
             let col_w = (mw - 32 - half_gap) / 2;
             let rows: &[(&str, String, CreatorField, Option<(&str, String, CreatorField)>)] = &[
                 (
                     "HAIR STYLE",
-                    format!("Style #{}", app.hair_style),
+                    slot_label(app.hair_item_hash, "Default Hair"),
                     CreatorField::HairStyle,
                     Some((
-                        "HAIR COLOR",
-                        format!("Color #{}", app.hair_color),
+                        "HAIR / BROW COLOR",
+                        slot_label(app.hair_color_item_hash, "Default Color"),
                         CreatorField::HairColor,
                     )),
                 ),
                 (
                     "FACIAL HAIR",
-                    if app.beard_style == 0 {
-                        "None".to_owned()
-                    } else {
-                        format!("Style #{}", app.beard_style)
-                    },
+                    beard_label,
                     CreatorField::BeardStyle,
-                    None,
+                    Some((
+                        "EYEBROWS",
+                        slot_label(app.eyebrows_item_hash, "Default Brows"),
+                        CreatorField::EyebrowsStyle,
+                    )),
                 ),
                 (
                     "TOP / JACKET",
-                    format!("Style #{}", app.top_drawable),
+                    slot_label(app.top_item_hash, "Default Top"),
                     CreatorField::TopStyle,
-                    Some((
-                        "TOP VARIANT",
-                        format!("Var #{}", app.top_texture),
-                        CreatorField::TopVar,
-                    )),
+                    None,
                 ),
                 (
                     "PANTS",
-                    format!("Style #{}", app.pants_drawable),
+                    slot_label(app.pants_item_hash, "Default Pants"),
                     CreatorField::PantsStyle,
-                    Some((
-                        "PANTS VARIANT",
-                        format!("Var #{}", app.pants_texture),
-                        CreatorField::PantsVar,
-                    )),
+                    None,
                 ),
                 (
                     "SHOES",
-                    format!("Style #{}", app.shoes_drawable),
+                    slot_label(app.shoes_item_hash, "Default Shoes"),
                     CreatorField::ShoesStyle,
-                    Some((
-                        "SHOES VARIANT",
-                        format!("Var #{}", app.shoes_texture),
-                        CreatorField::ShoesVar,
-                    )),
+                    None,
                 ),
                 (
                     "ACCESSORIES",
-                    format!("Style #{}", app.accessories_drawable),
+                    slot_label(app.accessory_item_hash, "None"),
                     CreatorField::AccStyle,
+                    None,
+                ),
+                (
+                    "BODY MUSCLE",
+                    morph_label(app.body_muscle),
+                    CreatorField::BodyMuscle,
                     Some((
-                        "ACC VARIANT",
-                        format!("Var #{}", app.accessories_texture),
-                        CreatorField::AccVar,
+                        "BODY CHEST",
+                        morph_label(app.body_chest),
+                        CreatorField::BodyChest,
                     )),
                 ),
             ];

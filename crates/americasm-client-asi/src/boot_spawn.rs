@@ -42,8 +42,8 @@ use crate::runtime::untag_ptr;
 const MIN_USER_ADDR: usize = 0x1_0000;
 const MAX_USER_ADDR: usize = 0x0000_7fff_ffff_ffff;
 
-/// Default Leonida freeroam spawn coordinates (matches `americasm-spawnmanager` Harbor Plaza).
-pub const DEFAULT_SAVEFREE_SPAWN_POS: [f32; 3] = [-5354.0, 3489.0, 66.8];
+/// Default Leonida freeroam spawn coordinates (open sunlit Starlet Motel parking lot center).
+pub const DEFAULT_SAVEFREE_SPAWN_POS: [f32; 3] = [-5351.0, 3492.5, 66.8];
 
 /// Maximum bounded time spent waiting for world collision streaming before proceeding.
 pub const STREAM_WORLD_TIMEOUT: Duration = Duration::from_secs(5);

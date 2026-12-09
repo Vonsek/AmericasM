@@ -552,6 +552,163 @@ pub struct ResolvedWorld3dSync {
     pub ped_set_component_variation: Option<usize>,
     pub ped_play_anim_clip: Option<usize>,
     pub ped_stop_anim: Option<usize>,
+    /// MetaPed wardrobe direct-equip, look, body-shape, and face-morph RVAs.
+    pub metaped_wardrobe: ResolvedMetaPedWardrobe,
+}
+
+/// All 29 MetaPed wardrobe direct-equip, removal, look-inventory, body-shape, and skeleton
+/// face-morph RVAs resolved dynamically from `americasm-signatures.toml` (4 reused core/metaped
+/// symbols + 25 dedicated wardrobe/body/skeleton symbols; zero hardcoded RVAs).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct ResolvedMetaPedWardrobe {
+    // Reused core / MetaPed symbols (4).
+    pub model_info_from_hash: Option<usize>,
+    pub ped_pool: Option<usize>,
+    pub ped_comp_variation_get: Option<usize>,
+    pub metaped_build_var12_item: Option<usize>,
+    // MetaPed equip / remove / clear / look symbols (9).
+    pub resolve_ped_from_ref: Option<usize>,
+    pub metaped_remove_categories: Option<usize>,
+    pub metaped_remove_item: Option<usize>,
+    pub metaped_is_asset_resident: Option<usize>,
+    pub metaped_request_asset: Option<usize>,
+    pub metaped_direct_equip_item: Option<usize>,
+    pub metaped_stream_and_equip_item: Option<usize>,
+    pub metaped_outfit_record: Option<usize>,
+    pub metaped_default_look: Option<usize>,
+    // Story-character look inventory rebuild symbols (6).
+    pub look_inv_new: Option<usize>,
+    pub look_inv_attach: Option<usize>,
+    pub look_inv_fill: Option<usize>,
+    pub look_inv_build_async: Option<usize>,
+    pub look_inv_on_built: Option<usize>,
+    pub look_inv_on_failed: Option<usize>,
+    // Body-shape parameter store symbols (5).
+    pub body_entity_from_ecs_id: Option<usize>,
+    pub body_set_control_param: Option<usize>,
+    pub g_body_comp_type1: Option<usize>,
+    pub g_body_comp_type2: Option<usize>,
+    pub g_body_comp_type3: Option<usize>,
+    // Skeleton face-morph symbols (5).
+    pub skel_get_bone_index: Option<usize>,
+    pub skel_update_object_matrices: Option<usize>,
+    pub skel_pose_from_anim_frame: Option<usize>,
+    pub skel_get_bone_world_pos: Option<usize>,
+    pub skel_get_bone_world_rot: Option<usize>,
+}
+
+impl ResolvedMetaPedWardrobe {
+    /// Populates MetaPed wardrobe, look, body-shape, and skeleton RVAs from a resolved
+    /// `americasm-signatures.toml` symbol map.
+    pub fn from_symbol_map(map: &HashMap<String, usize>) -> Self {
+        let get = |name: &str| map.get(name).copied();
+        Self {
+            model_info_from_hash: get("model_info_from_hash"),
+            ped_pool: get("ped_pool"),
+            ped_comp_variation_get: get("ped_comp_variation_get"),
+            metaped_build_var12_item: get("metaped_build_var12_item"),
+            resolve_ped_from_ref: get("resolve_ped_from_ref"),
+            metaped_remove_categories: get("metaped_remove_categories"),
+            metaped_remove_item: get("metaped_remove_item"),
+            metaped_is_asset_resident: get("metaped_is_asset_resident"),
+            metaped_request_asset: get("metaped_request_asset"),
+            metaped_direct_equip_item: get("metaped_direct_equip_item"),
+            metaped_stream_and_equip_item: get("metaped_stream_and_equip_item"),
+            metaped_outfit_record: get("metaped_outfit_record"),
+            metaped_default_look: get("metaped_default_look"),
+            look_inv_new: get("look_inv_new"),
+            look_inv_attach: get("look_inv_attach"),
+            look_inv_fill: get("look_inv_fill"),
+            look_inv_build_async: get("look_inv_build_async"),
+            look_inv_on_built: get("look_inv_on_built"),
+            look_inv_on_failed: get("look_inv_on_failed"),
+            body_entity_from_ecs_id: get("body_entity_from_ecs_id"),
+            body_set_control_param: get("body_set_control_param"),
+            g_body_comp_type1: get("g_body_comp_type1"),
+            g_body_comp_type2: get("g_body_comp_type2"),
+            g_body_comp_type3: get("g_body_comp_type3"),
+            skel_get_bone_index: get("skel_get_bone_index"),
+            skel_update_object_matrices: get("skel_update_object_matrices"),
+            skel_pose_from_anim_frame: get("skel_pose_from_anim_frame"),
+            skel_get_bone_world_pos: get("skel_get_bone_world_pos"),
+            skel_get_bone_world_rot: get("skel_get_bone_world_rot"),
+        }
+    }
+
+    /// Resolves MetaPed wardrobe symbols from a `americasm-signatures.toml` document against `text`.
+    pub fn resolve_from_toml(toml_text: &str, text: &[u8], text_rva: usize) -> Self {
+        let map = resolve_symbol_map_from_toml(toml_text, text, text_rva);
+        Self::from_symbol_map(&map)
+    }
+
+    /// Returns `true` when the non-blocking async streaming & direct-equip pipeline has all
+    /// required AOB-resolved entry points.
+    pub const fn has_direct_equip_pipeline(&self) -> bool {
+        self.metaped_build_var12_item.is_some()
+            && self.metaped_is_asset_resident.is_some()
+            && self.metaped_request_asset.is_some()
+            && self.metaped_direct_equip_item.is_some()
+    }
+
+    /// Returns `true` when safe body-layer-guarded removal/clearing has all required symbols.
+    pub const fn has_remove_pipeline(&self) -> bool {
+        self.ped_comp_variation_get.is_some()
+            && self.metaped_remove_item.is_some()
+            && self.metaped_remove_categories.is_some()
+    }
+
+    /// Returns `true` when the body-shape parameter store pipeline has all required symbols.
+    pub const fn has_body_shape_pipeline(&self) -> bool {
+        self.body_entity_from_ecs_id.is_some()
+            && self.body_set_control_param.is_some()
+            && self.g_body_comp_type1.is_some()
+            && self.g_body_comp_type2.is_some()
+            && self.g_body_comp_type3.is_some()
+    }
+
+    /// Counts how many of the 29 MetaPed wardrobe, look, body-shape, and skeleton symbols resolved.
+    pub const fn resolved_count(&self) -> usize {
+        let opts: [Option<usize>; 29] = [
+            self.model_info_from_hash,
+            self.ped_pool,
+            self.ped_comp_variation_get,
+            self.metaped_build_var12_item,
+            self.resolve_ped_from_ref,
+            self.metaped_remove_categories,
+            self.metaped_remove_item,
+            self.metaped_is_asset_resident,
+            self.metaped_request_asset,
+            self.metaped_direct_equip_item,
+            self.metaped_stream_and_equip_item,
+            self.metaped_outfit_record,
+            self.metaped_default_look,
+            self.look_inv_new,
+            self.look_inv_attach,
+            self.look_inv_fill,
+            self.look_inv_build_async,
+            self.look_inv_on_built,
+            self.look_inv_on_failed,
+            self.body_entity_from_ecs_id,
+            self.body_set_control_param,
+            self.g_body_comp_type1,
+            self.g_body_comp_type2,
+            self.g_body_comp_type3,
+            self.skel_get_bone_index,
+            self.skel_update_object_matrices,
+            self.skel_pose_from_anim_frame,
+            self.skel_get_bone_world_pos,
+            self.skel_get_bone_world_rot,
+        ];
+        let mut n = 0usize;
+        let mut i = 0usize;
+        while i < opts.len() {
+            if opts[i].is_some() {
+                n += 1;
+            }
+            i += 1;
+        }
+        n
+    }
 }
 
 impl ResolvedWorld3dSync {
@@ -603,6 +760,7 @@ impl ResolvedWorld3dSync {
             ped_set_component_variation: get(&["ped_set_component_variation"]),
             ped_play_anim_clip: get(&["ped_play_anim_clip"]),
             ped_stop_anim: get(&["ped_stop_anim"]),
+            metaped_wardrobe: ResolvedMetaPedWardrobe::from_symbol_map(map),
         }
     }
 

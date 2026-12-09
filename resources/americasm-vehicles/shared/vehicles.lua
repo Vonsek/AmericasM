@@ -3,14 +3,20 @@
 VehicleCatalog = {
     maxPerPlayer = 1,
     models = {
-        cheetah = { model = "cheetah", hash = "0xc5d7b9cd1ca9d5de", label = "Grotti Cheetah Classic", seats = 2, class = "sports" },
-        infernus = { model = "infernus", hash = "0xa2d98d0bff75babb", label = "Pegassi Infernus", seats = 2, class = "super" },
-        sultan = { model = "sultan", hash = "0xdb4399e43a1c19de", label = "Karin Sultan", seats = 4, class = "sedan" },
-        buffalo = { model = "buffalo", hash = "0x1a57dbc37e9f7092", label = "Bravado Buffalo STX", seats = 4, class = "muscle" },
-        granger = { model = "granger", hash = "0x96ced66c211414ed", label = "Declasse Granger 3600LX", seats = 4, class = "suv" },
-        police = { model = "police", hash = "0xefa16c1fc306c197", label = "Harbor Cruiser", seats = 4, class = "emergency" },
-        sanchez = { model = "sanchez", hash = "0x4baa0f622bbab2ad", label = "Maibatsu Sanchez", seats = 2, class = "motorcycle" },
-        comet = { model = "comet", hash = "0xbf0a70c52349c98f", label = "Pfister Comet S2", seats = 2, class = "sports" },
+        cheetah = { model = "cheetah", hash = "0xA7F6AF9F0637077C", label = "Grotti Cheetah Classic", seats = 2, class = "sports" },
+        infernus = { model = "infernus", hash = "0x541613F9417C82BA", label = "Pegassi Infernus Classic", seats = 2, class = "super" },
+        sultan = { model = "sultan", hash = "0x17E47FD641C94862", label = "Karin Sultan", seats = 4, class = "sedan" },
+        buffalo = { model = "buffalo", hash = "0x4A107770FE63D53A", label = "Bravado Buffalo", seats = 4, class = "muscle" },
+        granger = { model = "granger", hash = "0xEAA63C6E490A96D5", label = "Declasse Granger 3600LX", seats = 4, class = "suv" },
+        police = { model = "police", hash = "0xBF0A70C52349C98F", label = "Harbor Cruiser (Stanier G2)", seats = 4, class = "emergency" },
+        cruiser = { model = "cruiser", hash = "0x006FB8715D528CAE", label = "Harbor Interceptor (Buffalo 6)", seats = 4, class = "emergency" },
+        ambulance = { model = "ambulance", hash = "0x3B0670BEA7102573", label = "Leonida EMS Ambulance", seats = 4, class = "emergency" },
+        sanchez = { model = "sanchez", hash = "0x10D323D555AC74DB", label = "Maibatsu Sanchez", seats = 2, class = "motorcycle" },
+        comet = { model = "comet", hash = "0xF061C09618DF81F2", label = "Pfister Comet S2", seats = 2, class = "sports" },
+        coquette = { model = "coquette", hash = "0x96F79E5E3405B7E9", label = "Invetero Coquette D10", seats = 2, class = "super" },
+        tempesta = { model = "tempesta", hash = "0xC5DFEB180225A12A", label = "Pegassi Tempesta", seats = 2, class = "super" },
+        dominator = { model = "dominator", hash = "0x72D7BF7ED381CA0C", label = "Vapid Dominator GT", seats = 2, class = "muscle" },
+        stockade = { model = "stockade", hash = "0xBD6121AD56729DC4", label = "Brute Stockade", seats = 4, class = "emergency" },
     },
 }
 

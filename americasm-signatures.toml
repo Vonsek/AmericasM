@@ -1685,3 +1685,160 @@ name = "ped_gen_random_variation"
 pattern = "56 57 48 83 EC 28 48 89 CE 89 D1 4C 89 C7 E8 ?? ?? ?? ?? 48 85 C0 74 24 8A 88 99 00 00 00"
 resolve = "direct"
 offset = 0
+
+# ---------------------------------------------------------------------------
+# MetaPed Wardrobe Equip/Remove/Clear, Looks & Body-Shape/Face-Morph (25/25 PE-verified 1/1)
+# ---------------------------------------------------------------------------
+
+[[signatures]]
+name = "resolve_ped_from_ref"
+pattern = "56 48 83 EC 20 E8 ?? ?? ?? ?? 48 85 C0 74 1E 48 89 C6 48 8B 00 BA 59 16 82 94 48 89 F1 FF 50 08 84 C0 74 09"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "metaped_remove_categories"
+pattern = "41 56 56 57 55 53 48 83 EC 30 48 85 C9 74 48 83 7A 08 00 48 89 D7 74 3F 8B A9 9C 00 00 00 44 89 CB 4C 89 C6"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "metaped_remove_item"
+pattern = "56 57 55 53 48 83 EC 28 44 89 C3 89 D6 89 CD E8 ?? ?? ?? ?? 48 85 C0 74 23 89 E9 48 89 C7 E8 ?? ?? ?? ?? 44"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "metaped_is_asset_resident"
+pattern = "56 57 48 83 EC 28 48 89 CE 48 8D 7C 24 20 48 89 F9 48 89 F2 E8 ?? ?? ?? ?? 8A 56 0A 48 89 F9 E8 ?? ?? ?? ??"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "metaped_request_asset"
+pattern = "56 57 48 83 EC 78 4C 89 C8 4C 8B 8C 24 B8 00 00 00 48 89 CF 48 8B 8C 24 B0 00 00 00 48 89 D6 48 8D 54 24 50"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "metaped_direct_equip_item"
+pattern = "56 57 53 48 81 EC 90 00 00 00 48 8B B4 24 D8 00 00 00 48 8B 84 24 D0 00 00 00 4C 8D 54 24 70 4C 8D 5C 24 50"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "metaped_stream_and_equip_item"
+pattern = "41 57 41 56 56 57 55 53 48 81 EC 58 01 00 00 48 8B 41 20 48 89 CF 4C 89 CE 44 89 C3 89 D5 44 8B B0 64 02 00 00"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "metaped_outfit_record"
+pattern = "56 57 53 48 83 EC 30 48 8D 74 24 28 48 89 CA 48 89 F1 E8 ?? ?? ?? ?? 8B 3E 85 FF 0F 84 D4 00 00 00 48 8D 0D"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "metaped_default_look"
+pattern = "56 57 55 53 48 83 EC 28 48 89 CE C7 41 08 00 00 03 FF 48 C7 01 00 00 00 00 C6 41 08 04 89 D1 44 89 C3 89 D5"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "look_inv_new"
+pattern = "56 57 53 48 83 EC 20 48 89 CE 48 8D 0D ?? ?? ?? ?? 44 89 C3 48 89 D7 E8 ?? ?? ?? ?? C6 07 00 83 3D ?? ?? ?? ??"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "look_inv_attach"
+pattern = "41 B0 02 E9 ?? ?? ?? ?? CC CC CC CC CC CC CC CC 56 48 83 EC 20 89 CE 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 89 F1 E8 ?? ?? ?? ?? 48 85 C0 74 07 89"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "look_inv_fill"
+pattern = "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC A8 00 00 00 48 8D AC 24 80 00 00 00 41 89 CC 4C 89 4D A0 66 41"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "look_inv_build_async"
+pattern = "41 56 56 57 53 48 81 EC 98 00 00 00 89 CE 48 8D 0D ?? ?? ?? ?? 4D 89 CE 4C 89 C7 89 D3 E8 ?? ?? ?? ?? 89 F1"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "look_inv_on_built"
+pattern = "56 57 48 83 EC 78 44 8B 01 49 81 F8 FF FF 01 00 0F 84 DA 00 00 00 48 8B 15 ?? ?? ?? ?? 44 89 C0 25 FF FF 01"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "look_inv_on_failed"
+pattern = "8B 09 E9 ?? ?? ?? ?? CC CC CC CC CC CC CC CC CC 56 48 83 EC 60 8B 01 48 3D FF FF 01 00 74 6C 4C 8B 05 ?? ?? ?? ?? 89 C2 81 E2 FF FF 01 00 4D 8B"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "body_entity_from_ecs_id"
+pattern = "48 83 EC 28 E8 17 00 00 00 48 85 C0 74 09 48 8B 40 30 48 83 C4 28 C3 31 C0 EB F7 CC CC CC CC CC B8 11 05 00"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "body_set_control_param"
+pattern = "41 57 41 56 41 55 41 54 56 57 55 53 48 83 EC 58 C5 F8 29 7C 24 40 C5 F8 29 74 24 30 80 B9 E8 00 00 00 01 75"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "g_body_comp_type1"
+pattern = "0F B6 05 ?? ?? ?? ?? B9 00 00 00 FF 01 C0 48 8D 44 40 01 41 89 C8 81 C1 00 00 00 01 41 C1 F8 18"
+resolve = "rip_rel32"
+disp_offset = 3
+instr_end_offset = 7
+
+[[signatures]]
+name = "g_body_comp_type2"
+pattern = "0F B6 0D ?? ?? ?? ?? 48 8B 87 98 00 00 00 0F B6 8C 08 C0 00 00 00 48 81 F9 FF 00 00 00 74 07 48"
+resolve = "rip_rel32"
+disp_offset = 3
+instr_end_offset = 7
+
+[[signatures]]
+name = "g_body_comp_type3"
+pattern = "0F B6 0D ?? ?? ?? ?? 48 89 FA 01 C9 48 8D 0C 49 44 8A 44 08 18 41 80 F8 1E 75 3E 41 89 C8 46 8A"
+resolve = "rip_rel32"
+disp_offset = 3
+instr_end_offset = 7
+
+[[signatures]]
+name = "skel_get_bone_index"
+pattern = "41 57 41 56 41 55 41 54 56 57 55 53 48 83 EC 38 4C 63 69 14 45 31 E4 4D 85 ED 7E 6F 4C 8B 71 18 4C 89 C6 48"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "skel_update_object_matrices"
+pattern = "56 57 48 83 EC 28 8B 81 D4 01 00 00 85 C0 7E 4A 48 89 CE 48 8B 09 31 FF EB 11 66 0F 1F 44 00 00 48 FF C7 48"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "skel_pose_from_anim_frame"
+pattern = "41 57 41 56 41 55 41 54 56 57 55 53 48 81 EC 28 01 00 00 C5 78 29 9C 24 10 01 00 00 C5 78 29 94 24 00 01 00 00 C5 78 29 8C 24 F0 00 00 00 C5 78 29 84 24 E0 00 00 00 C5 F8 29 BC 24 D0 00 00 00 C5 F8 29 B4 24 C0 00 00 00 8B 41 14 4C 89 44 24"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "skel_get_bone_world_pos"
+pattern = "56 57 48 83 EC 68 C5 F8 29 74 24 50 41 83 F8 FF 0F 84 4D 01 00 00 4C 63 89 D8 01 00 00 48 8B 01 4D 63 D8 4F"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "skel_get_bone_world_rot"
+pattern = "56 57 48 81 EC 98 00 00 00 C5 78 29 8C 24 80 00 00 00 C5 78 29 44 24 70 C5 F8 29 7C 24 60 C5 F8 29 74 24 50 48 89 D6 48 89 CF 41 83 F8 FF 0F 84 27 02 00 00 48 63 8F D8 01 00 00"
+resolve = "direct"
+offset = 0
