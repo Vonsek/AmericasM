@@ -43,11 +43,15 @@ pub fn is_mp_enabled_with_env(
     larp_mp_env: Option<&str>,
     dll_dir: Option<&Path>,
 ) -> bool {
-    if cta_mp_env.is_some_and(is_truthy) || larp_mp_env.is_some_and(is_truthy) {
-        return true;
-    }
-    if cta_mp_env.is_some_and(is_falsy) || larp_mp_env.is_some_and(is_falsy) {
-        return false;
+    // An explicit AMERICASM_MP / CTA_MP value decides on its own, so `AMERICASM_MP=0` cannot be
+    // overridden by a stray `LARP_MP=1` (the launcher sets AMERICASM_MP=1 next to LARP_MP=0).
+    for val in [cta_mp_env, larp_mp_env].into_iter().flatten() {
+        if is_truthy(val) {
+            return true;
+        }
+        if is_falsy(val) {
+            return false;
+        }
     }
     dll_dir.is_some_and(|dir| {
         dir.join(MARKER_FILENAME).is_file() || dir.join(LEGACY_MARKER_FILENAME).is_file()

@@ -81,7 +81,9 @@ pub const ASI_FILENAME: &str = "americasm.asi";
 pub const ASI_SIDECAR_FILENAME: &str = "americasm.asi.sig.json";
 /// Subdirectory under `<target>` where runtime modules are installed.
 pub const MODS_SUBDIR: &str = "mods";
-/// Enablement marker file written at `<target>/cta-mp.enabled`.
+/// Install marker written at `<target>/cta-mp.enabled` (install state for status/uninstall).
+/// The ASI only honours a marker placed beside `americasm.asi` (`<target>/mods/`), and the
+/// installer never writes one there: MP stays opt-in through the launcher's `AMERICASM_MP=1`.
 pub const ENABLED_MARKER_FILENAME: &str = "cta-mp.enabled";
 /// Isolated multiplayer data directory created at `<target>/data-mp/`.
 pub const DATA_MP_SUBDIR: &str = "data-mp";
@@ -480,20 +482,18 @@ fn verify_and_compare_update_manifest(
     }
     let declared_pk = decode_ed25519_pubkey_hex(&manifest.signer_pubkey_hex)
         .ok_or_else(|| InstallerError::Manifest("invalid signer_pubkey_hex".to_owned()))?;
-    let verify_pk = if let Some(pk_hex) = expected_pubkey_hex {
-        let expected_pk =
-            decode_ed25519_pubkey_hex(pk_hex.trim()).ok_or(InstallerError::InvalidPublicKeyHex)?;
-        if blake3::Hash::from_bytes(expected_pk) != blake3::Hash::from_bytes(declared_pk) {
-            return Err(InstallerError::Manifest(format!(
-                "manifest signer public key mismatch: expected {}, got {}",
-                encode_ed25519_pubkey_hex(&expected_pk),
-                manifest.signer_pubkey_hex
-            )));
-        }
-        expected_pk
-    } else {
-        declared_pk
-    };
+    // lib-01: never verify against the key the manifest declares for itself. Without an
+    // explicit pin, fall back to the built-in official release key.
+    let pk_hex = expected_pubkey_hex.unwrap_or(OFFICIAL_RELEASE_PUBKEY_HEX);
+    let verify_pk =
+        decode_ed25519_pubkey_hex(pk_hex.trim()).ok_or(InstallerError::InvalidPublicKeyHex)?;
+    if blake3::Hash::from_bytes(verify_pk) != blake3::Hash::from_bytes(declared_pk) {
+        return Err(InstallerError::Manifest(format!(
+            "manifest signer public key mismatch: expected {}, got {}",
+            encode_ed25519_pubkey_hex(&verify_pk),
+            manifest.signer_pubkey_hex
+        )));
+    }
 
     // Cryptographically verify Ed25519 signature over the canonical domain-separated release transcript!
     let digest_bytes = decode_hex_fixed::<32>(&manifest.blake3_hex)

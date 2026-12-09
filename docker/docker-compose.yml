@@ -23,15 +23,21 @@ services:
       - "0.0.0.0:30122"
       - "--admin-api-bind"
       - "0.0.0.0:30123"
-      - "--admin-api-token"
-      - "${CTA_ADMIN_API_TOKEN:?set CTA_ADMIN_API_TOKEN before starting}"
     environment:
       RUST_LOG: "${RUST_LOG:-info}"
+      # Read by americasm-server at startup; kept out of the process command line.
+      CTA_ADMIN_API_TOKEN: "${CTA_ADMIN_API_TOKEN:?set CTA_ADMIN_API_TOKEN before starting}"
     ports:
       - "30120:30120/udp"
       - "30122:30122/tcp"
     volumes:
       - server_data:/var/lib/americasm/data
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/30122"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
     read_only: true
     security_opt:
       - no-new-privileges:true
@@ -60,6 +66,12 @@ services:
       - "127.0.0.1:30140:30140/tcp"
     volumes:
       - server_data:/var/lib/americasm/data:ro
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/30140"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
     depends_on:
       - americasm-server
     read_only: true

@@ -4253,3 +4253,23 @@ MIIBVQIBADANBgkqhkiG9w0BAQEFAASCAT8wggE7
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn explicit_americasm_mp_value_wins_over_larp_mp() {
+    // Explicit opt-out cannot be overridden by LARP_MP.
+    assert!(!is_mp_enabled_with_env(Some("0"), Some("1"), None));
+    assert!(!is_mp_enabled_with_env(Some("false"), Some("yes"), None));
+    // Launcher combination keeps working.
+    assert!(is_mp_enabled_with_env(Some("1"), Some("0"), None));
+    // Unchanged: nothing set means dormant; LARP_MP alone still decides; a falsy LARP_MP
+    // still beats a marker.
+    assert!(!is_mp_enabled_with_env(None, None, None));
+    assert!(is_mp_enabled_with_env(None, Some("1"), None));
+    let dir = std::env::temp_dir().join(format!("americasm-asi-precedence-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(MARKER_FILENAME), "enabled\n").unwrap();
+    assert!(!is_mp_enabled_with_env(None, Some("0"), Some(&dir)));
+    assert!(!is_mp_enabled_with_env(Some("0"), Some("1"), Some(&dir)));
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -3,7 +3,7 @@
 # - americasm-server  (UDP game server + SQLite WAL + Lua 5.4 + Admin REST API)
 # - americasm-webpanel (Admin Control Web Panel)
 
-FROM rust:1.88-slim-bookworm AS builder
+FROM rust:1.88-slim-bookworm@sha256:38bc5a86d998772d4aec2348656ed21438d20fcdce2795b56ca434cf21430d89 AS builder
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends build-essential pkg-config ca-certificates \
@@ -16,7 +16,7 @@ RUN cargo build --release --locked \
     -p americasm-server \
     -p americasm-webpanel
 
-FROM debian:bookworm-slim AS runtime
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \

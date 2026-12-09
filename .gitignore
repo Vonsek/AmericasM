@@ -10,3 +10,7 @@ economy.json
 admin_audit.jsonl
 data-mp/
 *.log
+.env
+server.toml
+admin_token.txt
+*.token
