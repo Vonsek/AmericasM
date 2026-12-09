@@ -282,7 +282,18 @@ fn main() -> Result<()> {
     if cli.dev_loopback_admin {
         cfg.allow_loopback_admin = true;
     }
-    cfg.config_path = Some(cli.config.clone());
+    // Audit setup-01: if the server.cfg fallback was loaded, point the setup wizard at it (it
+    // refuses to write .cfg files) instead of creating a server.toml that would shadow it.
+    cfg.config_path = Some(
+        if !cli.config.exists()
+            && cli.config == Path::new("server.toml")
+            && Path::new("server.cfg").exists()
+        {
+            PathBuf::from("server.cfg")
+        } else {
+            cli.config.clone()
+        },
+    );
     if cfg.db_path.is_none() {
         cfg.db_path = Some(resolve_default_db_path(Path::new(".")));
     }

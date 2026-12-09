@@ -421,8 +421,9 @@ fn validate_table_token(raw_opt: Option<&String>, kw: &str, prefix: &str) -> Res
         return Err(format!("invalid SQL table identifier '{raw_table}'"));
     }
     if !is_table_in_resource_namespace(&table_lc, prefix) {
+        let legacy = prefix.strip_suffix('_').unwrap_or(prefix);
         return Err(format!(
-            "table '{raw_table}' is outside resource namespace '{prefix}*'"
+            "table '{raw_table}' is outside resource namespace '{prefix}*' (or legacy '{legacy}<word>' with no further '_')"
         ));
     }
     Ok(())

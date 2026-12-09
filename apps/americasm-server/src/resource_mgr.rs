@@ -16,6 +16,7 @@ use americasm_scripting::{
     AceEngine, CapabilityPolicy, DbBridge, DeferralAction, EconomyBridge, HttpBridge,
     InMemoryHostApi, OutboundEvent, ResourceMetrics, RoutingBucketOp, ScriptError, ScriptEvent,
     ScriptHostApi, ScriptRuntime, ScriptSide, ScriptValue, ServerWorldOp, decode_script_args,
+    resource_db_table_prefix,
 };
 
 /// Built-in reliable NetEvent name broadcast on resource hot-reload with BLAKE3 delta JSON.
@@ -51,6 +52,24 @@ impl ResourceManager {
             runtime: LuaScriptRuntime::new(ScriptSide::Server, sandbox),
             host: InMemoryHostApi::new(),
         }
+    }
+
+    /// Refuses `name` when another installed resource maps to the same `res_<clean>__` DB
+    /// namespace (audit db-01). Every discovered resource counts, running or not, so a
+    /// colliding resource cannot claim the namespace while its owner is stopped.
+    fn check_db_namespace_unique(&self, name: &str) -> Result<(), ScriptError> {
+        let prefix = resource_db_table_prefix(name);
+        if let Some(other) = self
+            .catalog
+            .discovered()
+            .keys()
+            .find(|k| k.as_str() != name && resource_db_table_prefix(k) == prefix)
+        {
+            return Err(ScriptError::PermissionDenied(format!(
+                "resource '{name}' shares DB table namespace '{prefix}' with installed resource '{other}'; rename or remove one of them"
+            )));
+        }
+        Ok(())
     }
 
     pub fn catalog(&self) -> &ResourceCatalog {
@@ -168,6 +187,10 @@ impl ResourceManager {
         let mut started_names = Vec::with_capacity(bundles.len());
         for bundle in bundles {
             let rname = bundle.name().to_owned();
+            if let Err(err) = self.check_db_namespace_unique(&rname) {
+                self.catalog.stop(&rname);
+                return Err(err);
+            }
             self.host.register_resource_capabilities(
                 &rname,
                 bundle.manifest.resource.api_version,
@@ -239,6 +262,10 @@ impl ResourceManager {
             }
         }
         let (bundle, diff) = self.catalog.reload_resource(name)?;
+        if let Err(err) = self.check_db_namespace_unique(name) {
+            self.catalog.stop(name);
+            return Err(err);
+        }
         self.host.register_resource_capabilities(
             name,
             bundle.manifest.resource.api_version,

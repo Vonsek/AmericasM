@@ -7475,3 +7475,70 @@ fn audit_spoofed_same_ip_flood_does_not_starve_authenticated_session() {
     bob.disconnect("done");
     server.shutdown();
 }
+
+#[test]
+fn db_namespace_collision_is_refused_even_when_owner_is_stopped() {
+    use americasm_script_lua::sandbox::LuaSandboxConfig;
+    use americasm_server::ResourceManager;
+
+    let root = std::env::temp_dir().join(format!(
+        "americasm_dbns_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    for name in ["shop-core", "shop_core"] {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("resource.toml"),
+            format!(
+                "[resource]\napi_version = 2\nname = \"{name}\"\nversion = \"1.0.0\"\n\n[scripts]\nserver = [\"main.lua\"]\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(dir.join("main.lua"), "print('loaded')\n").unwrap();
+    }
+
+    let mut rm = ResourceManager::new(&root, LuaSandboxConfig::default());
+    let (discovered, errs) = rm.refresh();
+    assert_eq!(discovered, 2, "manifest errors: {errs:?}");
+    // The owner `shop-core` is installed but not running.
+    let err = rm
+        .start("shop_core")
+        .expect_err("a colliding resource must not start while the owner is stopped");
+    assert!(err.to_string().contains("namespace"), "got {err}");
+    assert!(!rm.catalog().is_running("shop_core"));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn rcon_refuses_non_loopback_bind_unless_opted_in() {
+    let password = "rcon-loopback-guard-test-pass-0123".to_owned();
+    let err = match Server::bind(ServerConfig {
+        bind: "127.0.0.1:0".to_owned(),
+        rcon_password: Some(password.clone()),
+        rcon_bind: "0.0.0.0:0".to_owned(),
+        ..ServerConfig::default()
+    }) {
+        Ok(_) => panic!("non-loopback rcon_bind must be refused without rcon_allow_remote"),
+        Err(err) => err,
+    };
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{err}");
+    assert!(err.to_string().contains("rcon_allow_remote"), "{err}");
+
+    // Loopback keeps working with no new key.
+    let mut server = Server::bind(ServerConfig {
+        bind: "127.0.0.1:0".to_owned(),
+        rcon_password: Some(password),
+        rcon_bind: "127.0.0.1:0".to_owned(),
+        ..ServerConfig::default()
+    })
+    .expect("loopback rcon_bind must still start");
+    server.shutdown();
+
+    assert!(ServerConfig::parse_toml("[admin]\nrcon_allow_remote = true\n").rcon_allow_remote);
+    assert!(!ServerConfig::default().rcon_allow_remote);
+}

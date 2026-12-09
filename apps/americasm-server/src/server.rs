@@ -48,8 +48,8 @@ use crate::asset_http::AssetHttpServer;
 use crate::bans::{BanEntry, BanList, canonicalize_ip};
 use crate::character_store::{CHARACTER_BAG_KEY, CharacterStore};
 use crate::config::{
-    OneSyncPopulationMode, ServerConfig, ServerVisibility, WorldPreset,
-    render_server_toml_from_config, resolve_client_build_hash,
+    OneSyncPopulationMode, ServerConfig, ServerVisibility, WorldPreset, is_setup_toml_string_safe,
+    patch_server_toml_keys, resolve_client_build_hash, write_config_atomically,
 };
 use crate::db::{PersistedWorldProp, PersistedWorldVehicle, ServerDb, ServerDbHandle};
 use crate::economy::{ECONOMY_BAG_KEY, EconomyStore, PlayerAccount};
@@ -61,7 +61,7 @@ use crate::entity_authority::{
 use crate::interest::{CREATOR_ROUTING_BUCKET_BASE, DEFAULT_ROUTING_BUCKET};
 use crate::lag_comp::LagCompensator;
 use crate::log_buffer::LogRingBuffer;
-use crate::rcon::RconServer;
+use crate::rcon::{RconServer, rcon_bind_is_loopback};
 use crate::resource_mgr::{EVENT_RESOURCE_HOT_RELOAD, EVENT_RESOURCE_STOPPED, ResourceManager};
 use crate::security::{
     AnticheatViolation, ClientGuard, IpGuard, MAX_WORLD_XY, MAX_WORLD_Z, MIN_WORLD_Z, StrikeAction,
@@ -1630,7 +1630,27 @@ impl Server {
         }
 
         let rcon = match &config.rcon_password {
-            Some(pw) if !pw.is_empty() => Some(RconServer::bind(&config.rcon_bind, pw)?),
+            Some(pw) if !pw.is_empty() => {
+                // Audit rcon-01: one captured RCON session is enough to test password guesses
+                // offline, and command output is not encrypted, so RCON stays on loopback unless
+                // the operator opts in.
+                if !rcon_bind_is_loopback(&config.rcon_bind) {
+                    if !config.rcon_allow_remote {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!(
+                                "rcon_bind '{}' is not a loopback address. RCON traffic is not encrypted and its password can be attacked offline from a captured session. Bind it to 127.0.0.1 and use an SSH tunnel, or set rcon_allow_remote = true to accept the risk",
+                                config.rcon_bind
+                            ),
+                        ));
+                    }
+                    tracing::warn!(
+                        rcon_bind = %config.rcon_bind,
+                        "RCON listens on a non-loopback address (rcon_allow_remote = true): traffic is not encrypted and the password can be attacked offline from a captured session"
+                    );
+                }
+                Some(RconServer::bind(&config.rcon_bind, pw)?)
+            }
             _ => None,
         };
         let asset_http = match &config.asset_http_bind {
@@ -2800,37 +2820,86 @@ impl Server {
                     escape_json_str(self.config.web_panel_bind.as_deref().unwrap_or("")),
                 ),
             ),
+            AdminApiRequest::SaveSetup { patch }
+                if patch
+                    .name
+                    .as_deref()
+                    .is_some_and(|v| !is_setup_toml_string_safe(v))
+                    || patch
+                        .bind
+                        .as_deref()
+                        .is_some_and(|v| !is_setup_toml_string_safe(v)) =>
+            {
+                (
+                    400,
+                    r#"{"ok":false,"error":"name and bind must not contain quotes, backslashes or control characters"}"#
+                        .to_owned(),
+                )
+            }
             AdminApiRequest::SaveSetup { patch } => {
+                // Audit setup-01: write back only the keys the wizard changed. Every other line of
+                // server.toml (security keys, comments) is kept, and CLI/env overrides held in
+                // self.config are never persisted.
+                let mut toml_updates: Vec<(&str, &[&str], String)> = Vec::new();
                 if let Some(name) = patch.name {
+                    toml_updates.push(("server", &["name"][..], format!("\"{name}\"")));
                     self.config.name = name;
                 }
                 if let Some(preset_str) = patch.preset
                     && let Ok(p) = preset_str.parse::<WorldPreset>()
                 {
+                    toml_updates.push(("world", &["preset", "world_preset"][..], format!("\"{p}\"")));
                     self.config.preset = p;
                 }
                 if let Some(mp) = patch.max_players {
                     self.config.max_players = mp.clamp(1, americasm_proto::MAX_ALLOWED_PLAYERS);
+                    toml_updates.push((
+                        "server",
+                        &["max_players"][..],
+                        self.config.max_players.to_string(),
+                    ));
                 }
                 if let Some(vis_str) = patch.visibility
                     && let Ok(v) = vis_str.parse::<ServerVisibility>()
                 {
                     self.config.visibility = v;
                     self.config.whitelist_only = v == ServerVisibility::PublicWhitelisted;
+                    toml_updates.push(("visibility", &["visibility"][..], format!("\"{v}\"")));
+                    toml_updates.push((
+                        "visibility",
+                        &["whitelist_enabled", "whitelist_only", "whitelisted"][..],
+                        self.config.whitelist_only.to_string(),
+                    ));
                 }
                 if let Some(bind) = patch.bind {
+                    toml_updates.push(("server", &["bind"][..], format!("\"{bind}\"")));
                     self.config.bind = bind;
                 }
                 if let Some(mode_str) = patch.onesync_population_mode
                     && let Ok(mode) = mode_str.parse::<OneSyncPopulationMode>()
                 {
+                    toml_updates.push((
+                        "world",
+                        &["onesync_population_mode"][..],
+                        format!("\"{mode}\""),
+                    ));
                     self.config.onesync_population_mode = mode;
                 }
                 let mut saved_file = false;
                 if let Some(cfg_path) = &self.config.config_path {
-                    let toml_text = render_server_toml_from_config(&self.config);
-                    if std::fs::write(cfg_path, toml_text).is_ok() {
-                        saved_file = true;
+                    // A server.cfg is never rewritten as TOML.
+                    let is_cfg = cfg_path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("cfg"));
+                    let existing = match std::fs::read_to_string(cfg_path) {
+                        Ok(text) => Some(text),
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => Some(String::new()),
+                        Err(_) => None,
+                    };
+                    if !is_cfg && let Some(existing) = existing {
+                        let toml_text = patch_server_toml_keys(&existing, &toml_updates);
+                        saved_file = write_config_atomically(cfg_path, &toml_text).is_ok();
                     }
                 }
                 self.audit_log.record(

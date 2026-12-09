@@ -477,9 +477,10 @@ fn format_toml_string_list(items: &[String]) -> String {
     format!("[\n{}\n]", rendered.join("\n"))
 }
 
-/// Non-destructively renders a complete `server.toml` preserving all fields of [`ServerConfig`]
-/// (custom binds, `asset_http_bind`, `admin_identities`, `whitelist_ids`, `[ace]`, `[capabilities]`,
-/// `resources_dir`, world weather/density/clock, etc.) when saving from `POST /v1/setup`.
+/// Renders a `server.toml` from the subset of [`ServerConfig`] fields in its template. Lossy: keys
+/// outside the template (resource signing, client-build allowlist, RCON password, anticheat, ...)
+/// are not written, so never write the result over an operator's file. `POST /v1/setup` uses
+/// [`patch_server_toml_keys`] instead.
 pub fn render_server_toml_from_config(cfg: &ServerConfig) -> String {
     let name = escape_toml_str(if cfg.name.trim().is_empty() {
         "AmericasM Dedicated Server"
@@ -614,6 +615,105 @@ allow_ace_mutate_resources = {allow_ace_mutate_resources}
         enable_anticheat = cfg.enable_anticheat,
         allow_loopback_admin = cfg.allow_loopback_admin,
     )
+}
+
+/// Config sections whose keys are free-form convars, not server settings.
+const SETUP_PATCH_SKIP_SECTIONS: [&str; 3] =
+    ["convars", "replicated_convars", "server_info_convars"];
+
+/// Returns true when `value` can sit inside a double-quoted `server.toml` string and be read back
+/// unchanged. The config parser does not unescape, so quotes, backslashes and control characters
+/// are refused rather than escaped (audit setup-01).
+pub fn is_setup_toml_string_safe(value: &str) -> bool {
+    !value.chars().any(|c| c == '"' || c == '\\' || c.is_control())
+}
+
+/// Rewrites only the given keys of an existing `server.toml` and keeps every other line as it is
+/// (audit setup-01). Each update is `(section, keys, value)`: `keys[0]` is the name written, the
+/// rest are aliases the parser also accepts, and `value` must already be valid TOML. The parser
+/// ignores sections for these keys, so every matching line outside the convar sections and
+/// outside multi-line arrays is replaced. A missing key is inserted after the first `[section]`
+/// header, or in a new `[section]` block at the end.
+pub fn patch_server_toml_keys(existing: &str, updates: &[(&str, &[&str], String)]) -> String {
+    let mut lines: Vec<String> = existing
+        .trim_start_matches('\u{FEFF}')
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    for (section, keys, value) in updates {
+        let Some(canonical) = keys.first() else {
+            continue;
+        };
+        let new_line = format!("{canonical} = {value}");
+        let mut current_section = String::new();
+        let mut in_array = false;
+        let mut header_idx: Option<usize> = None;
+        let mut replaced = false;
+        for (idx, line) in lines.iter_mut().enumerate() {
+            let cleaned = strip_comment(line.as_str()).trim().to_owned();
+            if in_array {
+                in_array = !has_unquoted_close_bracket(&cleaned);
+                continue;
+            }
+            if cleaned.is_empty() || cleaned.starts_with(';') {
+                continue;
+            }
+            if let Some(rest) = cleaned.strip_prefix('[') {
+                if let Some(header) = rest.strip_suffix(']') {
+                    current_section = header.trim().to_ascii_lowercase();
+                    if header_idx.is_none() && current_section == *section {
+                        header_idx = Some(idx);
+                    }
+                }
+                continue;
+            }
+            let Some((key, val)) = cleaned.split_once('=') else {
+                continue;
+            };
+            let val = val.trim();
+            in_array = val.starts_with('[') && !has_unquoted_close_bracket(val);
+            if SETUP_PATCH_SKIP_SECTIONS.contains(&current_section.as_str()) {
+                continue;
+            }
+            let key = key.trim().to_ascii_lowercase();
+            if keys.iter().any(|k| *k == key) {
+                *line = new_line.clone();
+                replaced = true;
+            }
+        }
+        if !replaced {
+            match header_idx {
+                Some(idx) => lines.insert(idx + 1, new_line),
+                None => {
+                    if lines.last().is_some_and(|l| !l.trim().is_empty()) {
+                        lines.push(String::new());
+                    }
+                    lines.push(format!("[{section}]"));
+                    lines.push(new_line);
+                }
+            }
+        }
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
+/// Writes `text` to a temporary file next to `path` and renames it into place, so an
+/// interrupted save never leaves a truncated config (audit setup-01).
+pub fn write_config_atomically(path: &Path, text: &str) -> io::Result<()> {
+    let mut tmp_name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    tmp_name.push(".tmp");
+    let tmp_path = path.with_file_name(tmp_name);
+    fs::write(&tmp_path, text)?;
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// Generates a cryptographically strong 64-char lowercase hex Bearer token (256 bits OS CSPRNG).
@@ -826,7 +926,7 @@ pub fn resolve_client_build_hash(spec: &str) -> [u8; 32] {
 pub const DEFAULT_MAX_EGRESS_BYTES_PER_SEC: u32 = 131_072;
 
 /// Runtime configuration for [`crate::Server`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ServerConfig {
     pub bind: String,
     pub profile: ServerProfile,
@@ -893,6 +993,10 @@ pub struct ServerConfig {
     pub rcon_password: Option<String>,
     /// TCP bind address for RCON when `rcon_password` is configured.
     pub rcon_bind: String,
+    /// Allows a non-loopback `rcon_bind` (audit rcon-01). RCON is not encrypted and its password
+    /// can be attacked offline from a captured session, so by default RCON refuses to start on
+    /// anything but loopback.
+    pub rcon_allow_remote: bool,
     /// Optional TCP bind address for HTTP/1.1 BLAKE3 client asset server (disabled unless set).
     pub asset_http_bind: Option<String>,
     /// Optional bearer token enabling the loopback-default Admin REST API (disabled unless set).
@@ -965,6 +1069,22 @@ pub struct ServerConfig {
     pub has_capabilities_section: bool,
 }
 
+/// Hand-written so `{:?}` never prints `rcon_password` or `admin_api_token`
+/// (audit info-01). Add a field here only if it holds no secret.
+impl fmt::Debug for ServerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServerConfig")
+            .field("bind", &self.bind)
+            .field("name", &self.name)
+            .field("profile", &self.profile)
+            .field("max_players", &self.max_players)
+            .field("config_path", &self.config_path)
+            .field("rcon_password", &self.rcon_password.as_ref().map(|_| "***"))
+            .field("admin_api_token", &self.admin_api_token.as_ref().map(|_| "***"))
+            .finish_non_exhaustive()
+    }
+}
+
 impl Default for ServerConfig {
     fn default() -> Self {
         let profile = ServerProfile::default();
@@ -1005,6 +1125,7 @@ impl Default for ServerConfig {
             rate_limit: RateLimitPolicy::default(),
             rcon_password: None,
             rcon_bind: DEFAULT_RCON_BIND.to_owned(),
+            rcon_allow_remote: false,
             asset_http_bind: Some(DEFAULT_ASSET_HTTP_BIND.to_owned()),
             admin_api_token: None,
             admin_api_bind: DEFAULT_ADMIN_API_BIND.to_owned(),
@@ -1207,6 +1328,11 @@ impl ServerConfig {
                 }
                 "rcon_bind" if !unquoted.is_empty() => {
                     cfg.rcon_bind = unquoted.to_owned();
+                }
+                "rcon_allow_remote" => {
+                    if let Some(b) = parse_bool(unquoted) {
+                        cfg.rcon_allow_remote = b;
+                    }
                 }
                 "asset_http_bind" | "sv_asset_http_bind" => {
                     let trimmed = unquoted.trim();
@@ -1461,6 +1587,11 @@ impl ServerConfig {
                 }
                 "rcon_bind" if tokens.len() >= 2 => {
                     cfg.rcon_bind = tokens[1].clone();
+                }
+                "rcon_allow_remote" if tokens.len() >= 2 => {
+                    if let Some(b) = parse_bool(&tokens[1]) {
+                        cfg.rcon_allow_remote = b;
+                    }
                 }
                 "sv_asset_http_bind" if tokens.len() >= 2 && !tokens[1].is_empty() => {
                     cfg.asset_http_bind = Some(tokens[1].clone());
@@ -2145,5 +2276,64 @@ disabled_resources = ["americasm-economy"]
         assert_eq!(reloaded.resources_dir, PathBuf::from("custom_resources"));
         assert_eq!(reloaded.weather, "RAIN");
         assert!((reloaded.traffic_density - 0.45).abs() < 1e-4);
+    }
+
+    #[test]
+    fn setup_patch_keeps_unrelated_keys_and_never_writes_overrides() {
+        let existing = "\
+[server]
+name = \"Old Name\"   # inline comment
+bind = \"0.0.0.0:30120\"
+max_players = 32
+
+[visibility]
+visibility = \"private\"
+
+[admin]
+allow_loopback_admin = false
+rcon_password = \"keep-this-rcon-password-123\"
+allowed_client_builds = [
+    \"abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789\",
+]
+";
+        let patched = patch_server_toml_keys(
+            existing,
+            &[
+                ("server", &["name"][..], "\"New Name\"".to_owned()),
+                ("server", &["max_players"][..], "48".to_owned()),
+                (
+                    "world",
+                    &["onesync_population_mode"][..],
+                    "\"full\"".to_owned(),
+                ),
+            ],
+        );
+        let before = ServerConfig::parse_toml(existing);
+        let after = ServerConfig::parse_toml(&patched);
+        assert_eq!(after.name, "New Name");
+        assert_eq!(after.max_players, 48);
+        assert_eq!(after.onesync_population_mode, OneSyncPopulationMode::Full);
+        assert_eq!(after.bind, before.bind);
+        assert_eq!(after.rcon_password, before.rcon_password);
+        assert_eq!(after.allowed_client_builds, before.allowed_client_builds);
+        assert!(!after.allow_loopback_admin);
+        assert!(patched.contains("rcon_password = \"keep-this-rcon-password-123\""));
+        assert!(is_setup_toml_string_safe("Harbor City RP"));
+        assert!(!is_setup_toml_string_safe("x\" #"));
+        assert!(!is_setup_toml_string_safe("a\\b"));
+        assert!(!is_setup_toml_string_safe("a\nb"));
+    }
+
+    #[test]
+    fn server_config_debug_never_prints_secrets() {
+        let cfg = ServerConfig {
+            rcon_password: Some("RCON_SECRET_2".to_owned()),
+            admin_api_token: Some("TOKEN_SECRET_3".to_owned()),
+            ..ServerConfig::default()
+        };
+        let dbg = format!("{cfg:?}");
+        for secret in ["RCON_SECRET_2", "TOKEN_SECRET_3"] {
+            assert!(!dbg.contains(secret), "Debug leaked {secret}: {dbg}");
+        }
     }
 }
