@@ -51,6 +51,7 @@ float4 PSMain(VsOut i) : SV_Target {
 "#;
 
 static OVERLAY_HOOKS_INSTALLED: AtomicBool = AtomicBool::new(false);
+static OVERLAY_CAPTURES_INPUT: AtomicBool = AtomicBool::new(false);
 static NUI_HAS_FOCUS: AtomicBool = AtomicBool::new(false);
 static NUI_HAS_CURSOR: AtomicBool = AtomicBool::new(false);
 static NUI_KEEP_INPUT: AtomicBool = AtomicBool::new(false);
@@ -255,6 +256,11 @@ fn read_grc_viewport_at(vp_addr: usize) -> Option<CameraProjectionSnapshot> {
     }
 }
 
+#[inline]
+fn sync_overlay_ui_flags(ui: &StandaloneOverlayUi) {
+    OVERLAY_CAPTURES_INPUT.store(ui.captures_input(), Ordering::Release);
+}
+
 /// Returns `true` when gameplay controls (such as Lua `IsControlJustPressed` or weapon fire)
 /// must be suppressed because chat, `F8` console, character creator, startup browser, pause menu,
 /// or focused NUI is active.
@@ -265,12 +271,8 @@ pub fn is_gameplay_input_suppressed() -> bool {
     if NUI_HAS_FOCUS.load(Ordering::Acquire) && !NUI_KEEP_INPUT.load(Ordering::Acquire) {
         return true;
     }
-    if let Ok(st) = overlay_state_lock().try_lock()
-        && st.ui.captures_input()
-    {
-        return true;
-    }
-    false
+    let _ = overlay_state_lock();
+    OVERLAY_CAPTURES_INPUT.load(Ordering::Acquire)
 }
 
 /// Updates whether the game's native frontend / pause menu is currently active.
@@ -327,8 +329,10 @@ static OVERLAY_STATE: OnceLock<Mutex<SharedOverlayState>> = OnceLock::new();
 
 fn overlay_state_lock() -> &'static Mutex<SharedOverlayState> {
     OVERLAY_STATE.get_or_init(|| {
+        let ui = StandaloneOverlayUi::new(crate::discovery::default_masterlist_url());
+        sync_overlay_ui_flags(&ui);
         Mutex::new(SharedOverlayState {
-            ui: StandaloneOverlayUi::new(crate::discovery::default_masterlist_url()),
+            ui,
             input: InputTracker::default(),
             canvas: OverlayCanvas::new(1280, 720),
             hud: InWorldHudSnapshot::default(),
@@ -348,6 +352,7 @@ pub fn update_hud_snapshot(snapshot: InWorldHudSnapshot) {
 pub fn notify_loading_stage(stage: LoadingStage) {
     if let Ok(mut st) = overlay_state_lock().lock() {
         st.ui.set_loading_stage(stage);
+        sync_overlay_ui_flags(&st.ui);
     }
 }
 
@@ -362,6 +367,7 @@ pub fn notify_loading_resource_progress(synced: usize, total: usize) {
 pub fn notify_entered_world() {
     if let Ok(mut st) = overlay_state_lock().lock() {
         st.ui.enter_world();
+        sync_overlay_ui_flags(&st.ui);
     }
 }
 
@@ -369,6 +375,7 @@ pub fn notify_entered_world() {
 pub fn notify_disconnected(reason: Option<String>) {
     if let Ok(mut st) = overlay_state_lock().lock() {
         st.ui.return_to_browser(reason);
+        sync_overlay_ui_flags(&st.ui);
     }
 }
 
@@ -376,6 +383,7 @@ pub fn notify_disconnected(reason: Option<String>) {
 pub fn notify_unexpected_disconnect(endpoint: String, server_name: String, reason: String) {
     if let Ok(mut st) = overlay_state_lock().lock() {
         st.ui.show_disconnect_card(endpoint, server_name, reason);
+        sync_overlay_ui_flags(&st.ui);
     }
 }
 
@@ -404,6 +412,7 @@ pub fn push_incoming_chat(line: String) {
 pub fn notify_character_required(default_name: &str) {
     if let Ok(mut st) = overlay_state_lock().lock() {
         st.ui.open_character_creator(default_name);
+        sync_overlay_ui_flags(&st.ui);
     }
 }
 
@@ -411,6 +420,7 @@ pub fn notify_character_required(default_name: &str) {
 pub fn notify_character_ready() {
     if let Ok(mut st) = overlay_state_lock().lock() {
         st.ui.close_character_creator();
+        sync_overlay_ui_flags(&st.ui);
     }
 }
 
@@ -473,13 +483,27 @@ pub fn handle_live_wndproc_message(
     if !is_overlay_active() || is_host_ui_active() || crate::runtime::is_detaching() {
         return false;
     }
-    let Ok(mut st) = overlay_state_lock().try_lock() else {
+    let is_discrete_input = matches!(
+        msg,
+        0x0100 | 0x0101 | 0x0102 | 0x0201 | 0x0202 | 0x0204 | 0x0205 | 0x020A
+    );
+    let mut guard = overlay_state_lock().try_lock();
+    if guard.is_err() && is_discrete_input && OVERLAY_CAPTURES_INPUT.load(Ordering::Acquire) {
+        for _ in 0..16 {
+            std::thread::sleep(std::time::Duration::from_micros(250));
+            guard = overlay_state_lock().try_lock();
+            if guard.is_ok() {
+                break;
+            }
+        }
+    }
+    let Ok(mut st) = guard else {
         // The Present thread holds the lock while rasterizing: never drop the escape hatch.
         if msg == crate::overlay_input::WM_APP_NUI_SHIFT_ESC {
             request_emergency_nui_release();
             return true;
         }
-        return false;
+        return is_discrete_input && OVERLAY_CAPTURES_INPUT.load(Ordering::Acquire);
     };
     let canvas_size = (st.canvas.width, st.canvas.height);
     let nui_gate = NuiInputGate {
@@ -506,6 +530,7 @@ pub fn handle_live_wndproc_message(
         Instant::now(),
         read_clipboard_text,
     );
+    sync_overlay_ui_flags(ui);
     if let Some(cmd) = res.command {
         if matches!(cmd, OverlayCommand::EmergencyReleaseNuiFocus) {
             set_nui_focus_state(false, false, false);
