@@ -1699,7 +1699,8 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
                 name,
                 payload,
             } => {
-                if name == "cta:spawn:ServerRespawn"
+                if sender_id == PlayerId::SERVER
+                    && name == "cta:spawn:ServerRespawn"
                     && let Some(respawn) = parse_lua_server_respawn(&payload)
                 {
                     crate::diag_log::log(
@@ -1969,6 +1970,8 @@ fn run_script_tick_inner(paused: bool) {
         return;
     }
 
+    // Cached `VirtualQuery` answers live at most one tick (see `bump_page_cache_epoch`).
+    crate::discovery::bump_page_cache_epoch();
     drain_overlay_commands();
 
     let Ok(mut rt) = runtime_lock().try_lock() else {

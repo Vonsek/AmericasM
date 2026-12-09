@@ -224,7 +224,7 @@ pub(crate) fn json_quote(s: &str) -> String {
 }
 
 /// Serializes a [`NuiHostCmd`] into the `__host__` JSON envelope delivered via `PostWebMessageAsJson`.
-pub(crate) fn encode_host_cmd_json(cmd: &NuiHostCmd) -> Option<String> {
+pub fn encode_host_cmd_json(cmd: &NuiHostCmd) -> Option<String> {
     match cmd {
         NuiHostCmd::MountFrame {
             resource,
@@ -247,10 +247,12 @@ pub(crate) fn encode_host_cmd_json(cmd: &NuiHostCmd) -> Option<String> {
             json_quote(resource),
             rev
         )),
+        // Resource-supplied JSON is embedded only as a JSON *string* (`dataJson`) that the host
+        // shell parses, so it can never add or override envelope keys.
         NuiHostCmd::PostResourceMessage { resource, json } => Some(format!(
-            r#"{{"type":"__host:postMessage","resource":{},"data":{}}}"#,
+            r#"{{"type":"__host:postMessage","resource":{},"dataJson":{}}}"#,
             json_quote(resource),
-            json
+            json_quote(json)
         )),
         NuiHostCmd::CallbackReply {
             resource,
@@ -258,11 +260,11 @@ pub(crate) fn encode_host_cmd_json(cmd: &NuiHostCmd) -> Option<String> {
             ok,
             payload_json,
         } => Some(format!(
-            r#"{{"type":"__host:reply","resource":{},"reqId":{},"ok":{},"data":{}}}"#,
+            r#"{{"type":"__host:reply","resource":{},"reqId":{},"ok":{},"dataJson":{}}}"#,
             json_quote(resource),
             req_id,
             if *ok { "true" } else { "false" },
-            payload_json
+            json_quote(payload_json)
         )),
         NuiHostCmd::SetFocus {
             has_focus,
@@ -276,6 +278,19 @@ pub(crate) fn encode_host_cmd_json(cmd: &NuiHostCmd) -> Option<String> {
             json_quote(focus_owner.as_deref().unwrap_or(""))
         )),
         NuiHostCmd::Resize { .. } | NuiHostCmd::Shutdown => None,
+    }
+}
+
+/// Maps a `WebMessageReceived` source document URI to the origin checked by
+/// [`parse_inbound_web_message`].
+/// Only the embedded host shell document itself maps to the trusted origin; any other
+/// source (a resource page, a look-alike host) yields `""`, which the origin check rejects.
+pub fn inbound_message_origin(source_uri: &str) -> &'static str {
+    match source_uri.strip_prefix(crate::security::VIRTUAL_HOST_SHELL_URL) {
+        Some(rest) if rest.is_empty() || rest.starts_with(['?', '#']) => {
+            crate::security::VIRTUAL_HOST_ORIGIN
+        }
+        _ => "",
     }
 }
 
@@ -295,13 +310,22 @@ pub fn parse_inbound_web_message(
         ));
     }
 
+    // The host shell is the only legitimate sender and always emits this exact prefix
+    // (`JSON.stringify` keeps insertion order) plus the frame-derived resource name.
+    if !raw_json.trim_start().starts_with(r#"{"__nuiCallback":true,"#) {
+        return Err(NuiError::InvalidPayload(
+            "WebView2 message was not produced by the host shell".to_owned(),
+        ));
+    }
+
     let callback = extract_json_string_field(raw_json, "callback")
         .ok_or_else(|| NuiError::InvalidPayload("missing 'callback' string field".to_owned()))?;
     validate_callback_name(&callback)?;
 
     let resource = extract_json_string_field(raw_json, "resource").unwrap_or_default();
-    if !resource.is_empty()
-        && (resource.len() > 64
+    // An empty resource would dispatch to every resource's callbacks.
+    if resource.is_empty()
+        || (resource.len() > 64
             || !resource
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
@@ -1642,10 +1666,7 @@ mod win_impl {
                 } else {
                     String::new()
                 };
-                let origin_only = origin
-                    .strip_prefix("https://americasm-nui.local")
-                    .map(|_| "https://americasm-nui.local")
-                    .unwrap_or(&origin);
+                let origin_only = super::inbound_message_origin(&origin);
                 let mut msg_ptr: *mut u16 = ptr::null_mut();
                 let raw = if ((*args_vtbl).try_get_web_message_as_string)(args, &mut msg_ptr) == S_OK
                     || ((*args_vtbl).get_web_message_as_json)(args, &mut msg_ptr) == S_OK

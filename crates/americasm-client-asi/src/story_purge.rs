@@ -204,6 +204,11 @@ pub fn sync_switches(world_ready: bool, switches: &SpDisableSwitches) {
         ANIM_SCENE_PURGE_ARMED.store(false, Ordering::Release);
     }
     PURGE_ACTIVE.store(world_ready, Ordering::Release);
+    if !world_ready
+        && let Ok(mut list) = CAPTURED_CURRENCY_OBJS.try_lock()
+    {
+        list.clear();
+    }
     if world_ready && switches.disable_sp_story_hud {
         assert_player_switch_disabled();
     }
@@ -400,7 +405,11 @@ extern "C" fn on_anim_scene_before(regs: *mut HookRegs, _user: usize) {
 
 extern "C" fn on_set_prop_from_binding(regs: *mut HookRegs, _user: usize) {
     ffi_guard("asi::on_set_prop_from_binding", (), || {
-        if regs.is_null() {
+        // Only capture while a hide pass can consume the pointer soon; never keep it otherwise.
+        if !PURGE_ACTIVE.load(Ordering::Relaxed)
+            || !DISABLE_STORY_HUD.load(Ordering::Relaxed)
+            || regs.is_null()
+        {
             return;
         }
         let base = TITLE_BASE.load(Ordering::Acquire);
@@ -466,8 +475,10 @@ unsafe fn hide_captured_currency_widgets() {
     if base < MIN_USER_ADDR || set_vis_rva == 0 {
         return;
     }
+    // Take (not clone) the list: a pointer is used only in the first pass after its binding
+    // fired, never again in a later frame when the widget may already be freed (hook-01).
     let objs: Vec<usize> = match CAPTURED_CURRENCY_OBJS.try_lock() {
-        Ok(list) => list.clone(),
+        Ok(mut list) => std::mem::take(&mut *list),
         Err(_) => return,
     };
     type SetVisFn = unsafe extern "C" fn(*mut u8, u8);
