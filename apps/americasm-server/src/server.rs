@@ -112,6 +112,32 @@ pub const EVENT_LMP3_TELEMETRY: &str = "__americasm:lmp3:telemetry";
 /// Compact LMP3 OneSync Infinity scope delta event sent to negotiated V3 peers (`server -> client`).
 pub const EVENT_LMP3_SCOPE: &str = "__americasm:lmp3:scope";
 
+/// Max entity ids per `__americasm:lmp3:scope` event. An id is at most 10 digits plus a comma,
+/// so 64 ids stay well under the 900-byte `MAX_EVENT_PAYLOAD_LEN`; a bigger delta is split
+/// across several events instead of producing one that can never be encoded.
+const SCOPE_EVENT_MAX_IDS: usize = 64;
+
+fn scope_event_payloads(tick: u32, entered: &[u32], left: &[u32]) -> Vec<Vec<u8>> {
+    const PLAYER_SCOPE_TAG: u32 = 0x8000_0000;
+    let join = |ids: &[u32]| {
+        ids.iter()
+            .map(|id| (id & !PLAYER_SCOPE_TAG).to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let one = |e: &[u32], l: &[u32]| {
+        format!(r#"{{"tick":{tick},"entered":[{}],"left":[{}]}}"#, join(e), join(l)).into_bytes()
+    };
+    if entered.len() + left.len() <= SCOPE_EVENT_MAX_IDS {
+        return vec![one(entered, left)];
+    }
+    entered
+        .chunks(SCOPE_EVENT_MAX_IDS)
+        .map(|c| one(c, &[]))
+        .chain(left.chunks(SCOPE_EVENT_MAX_IDS).map(|c| one(&[], c)))
+        .collect()
+}
+
 /// Parses an LMP3 capability bitmask from `"__americasm:lmp3:hello"` / `"__americasm:lmp3:ack"` payloads.
 ///
 /// Supports:
@@ -9047,34 +9073,19 @@ impl Server {
 
                 // V3 peers advertising `SCOPE_EVENTS` receive compact scope transition notifications.
                 if lmp3_caps.contains(Lmp3Capabilities::SCOPE_EVENTS) {
-                    let entered_str: Vec<String> = delta
-                        .entered
-                        .iter()
-                        .map(|id| (id & !PLAYER_SCOPE_TAG).to_string())
-                        .collect();
-                    let left_str: Vec<String> = delta
-                        .left
-                        .iter()
-                        .map(|id| (id & !PLAYER_SCOPE_TAG).to_string())
-                        .collect();
-                    let payload = format!(
-                        r#"{{"tick":{},"entered":[{}],"left":[{}]}}"#,
-                        self.server_tick,
-                        entered_str.join(","),
-                        left_str.join(","),
-                    )
-                    .into_bytes();
-                    let _ = self.queue_client_reliable(
-                        observer,
-                        ReliableLane::Events,
-                        ReliableMsg::NetEvent {
-                            sender_id: PlayerId::NONE,
-                            target: EventTarget::Player(observer),
-                            name: EVENT_LMP3_SCOPE.to_owned(),
-                            payload,
-                        },
-                        now,
-                    );
+                    for payload in scope_event_payloads(self.server_tick, &delta.entered, &delta.left) {
+                        let _ = self.queue_client_reliable(
+                            observer,
+                            ReliableLane::Events,
+                            ReliableMsg::NetEvent {
+                                sender_id: PlayerId::NONE,
+                                target: EventTarget::Player(observer),
+                                name: EVENT_LMP3_SCOPE.to_owned(),
+                                payload,
+                            },
+                            now,
+                        );
+                    }
                 }
             }
 
@@ -11701,5 +11712,22 @@ mod tests {
         assert!(body.contains("# TYPE americasm_lua_resource_cpu_us gauge"));
 
         server.shutdown();
+    }
+
+    #[test]
+    fn scope_event_payloads_always_fit_the_wire_limit() {
+        // Audit wire-01: 512 ids in one event could never be encoded and blocked the lane.
+        let entered: Vec<u32> = (0..256).map(|i| u32::MAX - i).collect();
+        let left: Vec<u32> = (0..256).map(|i| 0x7FFF_FFFF - i).collect();
+        let payloads = scope_event_payloads(u32::MAX, &entered, &left);
+        assert_eq!(payloads.len(), 8);
+        for p in &payloads {
+            assert!(p.len() <= americasm_proto::MAX_EVENT_PAYLOAD_LEN, "{} bytes", p.len());
+        }
+        // Small deltas keep the single-event shape.
+        assert_eq!(
+            scope_event_payloads(7, &[1, 0x8000_0002], &[3]),
+            vec![br#"{"tick":7,"entered":[1,2],"left":[3]}"#.to_vec()]
+        );
     }
 }

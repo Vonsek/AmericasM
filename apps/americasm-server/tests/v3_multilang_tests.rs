@@ -393,3 +393,52 @@ server = ["calc.wasm"]
 
     let _ = fs::remove_dir_all(&root);
 }
+
+/// Audit ace-01 (V3 part): a JS resource calling a Lua export must not look like the host
+/// (`GetInvokingResource() == nil`), or it would pass caller gates such as the one in
+/// americasm-permissions.
+#[test]
+fn js_caller_of_lua_export_is_not_seen_as_host() {
+    let root = temp_resources_root("invoker");
+    let lua_dir = root.join("lua_gate");
+    fs::create_dir_all(&lua_dir).unwrap();
+    fs::write(
+        lua_dir.join("resource.toml"),
+        "[resource]\napi_version = 2\nname = \"lua_gate\"\nversion = \"1.0.0\"\n\n[scripts]\nserver = [\"main.lua\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        lua_dir.join("main.lua"),
+        "exports('whoCalled', function() return tostring(GetInvokingResource()) end)\n",
+    )
+    .unwrap();
+    let js_dir = root.join("js_caller");
+    fs::create_dir_all(&js_dir).unwrap();
+    fs::write(
+        js_dir.join("resource.toml"),
+        "[resource]\napi_version = 2\nname = \"js_caller\"\nversion = \"1.0.0\"\nruntime = \"js\"\n\n[scripts]\nserver = [\"main.js\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        js_dir.join("main.js"),
+        "exports.register(\"ask\", () => exports.call(\"lua_gate\", \"whoCalled\"));\n",
+    )
+    .unwrap();
+
+    let mut rm = ResourceManager::new(&root, LuaSandboxConfig::default());
+    let (discovered, errs) = rm.refresh();
+    assert_eq!(discovered, 2, "manifest errors: {errs:?}");
+    rm.start("lua_gate").unwrap();
+    rm.start("js_caller").unwrap();
+
+    assert_eq!(
+        rm.call_export("lua_gate", "whoCalled", vec![]).unwrap(),
+        ScriptValue::Str("nil".to_owned()),
+        "a direct host call has no invoking resource"
+    );
+    assert_eq!(
+        rm.call_export("js_caller", "ask", vec![]).unwrap(),
+        ScriptValue::Str("@js".to_owned())
+    );
+    let _ = fs::remove_dir_all(&root);
+}

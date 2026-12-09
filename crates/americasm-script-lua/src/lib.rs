@@ -4880,6 +4880,45 @@ impl LuaScriptRuntime {
     }
 }
 
+impl LuaScriptRuntime {
+    /// Like [`ScriptRuntime::call_export`], but records `invoker` as the caller so the export
+    /// sees it through `GetInvokingResource()`. The JS/WASM export bridges use this so a
+    /// non-Lua resource is never mistaken for the host.
+    pub fn call_export_from(
+        &mut self,
+        invoker: Option<&str>,
+        resource: &str,
+        export: &str,
+        args: Vec<ScriptValue>,
+        host: &dyn ScriptHostApi,
+    ) -> Result<ScriptValue, ScriptError> {
+        self.bridge
+            .lock()
+            .expect("bridge lock")
+            .sync_from_host(host);
+        let vm_arc = self
+            .vms
+            .lock()
+            .expect("vms lock")
+            .get(resource)
+            .cloned()
+            .ok_or_else(|| ScriptError::ResourceNotLoaded(resource.to_owned()))?;
+        let res = {
+            let mut vm = vm_arc.lock().expect("vm lock");
+            vm.regs.lock().expect("local reg lock").db_calls_remaining = MAX_DB_CALLS_PER_TURN;
+            vm.call_registered_export(invoker, export, &args)
+        };
+        if matches!(res, Err(ScriptError::WatchdogTimeout { .. })) {
+            self.quarantine_resource_with_host(resource, Some(host));
+        }
+        self.bridge
+            .lock()
+            .expect("bridge lock")
+            .flush_to_host(host)?;
+        res
+    }
+}
+
 impl ScriptRuntime for LuaScriptRuntime {
     fn language(&self) -> &'static str {
         "lua"
@@ -5060,30 +5099,7 @@ impl ScriptRuntime for LuaScriptRuntime {
         args: Vec<ScriptValue>,
         host: &dyn ScriptHostApi,
     ) -> Result<ScriptValue, ScriptError> {
-        self.bridge
-            .lock()
-            .expect("bridge lock")
-            .sync_from_host(host);
-        let vm_arc = self
-            .vms
-            .lock()
-            .expect("vms lock")
-            .get(resource)
-            .cloned()
-            .ok_or_else(|| ScriptError::ResourceNotLoaded(resource.to_owned()))?;
-        let res = {
-            let mut vm = vm_arc.lock().expect("vm lock");
-            vm.regs.lock().expect("local reg lock").db_calls_remaining = MAX_DB_CALLS_PER_TURN;
-            vm.call_registered_export(None, export, &args)
-        };
-        if matches!(res, Err(ScriptError::WatchdogTimeout { .. })) {
-            self.quarantine_resource_with_host(resource, Some(host));
-        }
-        self.bridge
-            .lock()
-            .expect("bridge lock")
-            .flush_to_host(host)?;
-        res
+        self.call_export_from(None, resource, export, args, host)
     }
 
     fn tick(&mut self, dt_ms: u32, host: &dyn ScriptHostApi) -> Result<(), ScriptError> {

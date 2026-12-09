@@ -208,7 +208,7 @@ impl ResourceManager {
             let runtimes = &self.resource_runtimes;
             let mut bridge = |target_res: &str, export_name: &str, args: Vec<ScriptValue>| {
                 match runtimes.get(target_res).copied().unwrap_or(ResourceRuntimeKind::Lua) {
-                    ResourceRuntimeKind::Lua => lua_rt.call_export(target_res, export_name, args, host),
+                    ResourceRuntimeKind::Lua => lua_rt.call_export_from(Some("@js"), target_res, export_name, args, host),
                     ResourceRuntimeKind::Wasm => {
                         wasm_rt.call_export(target_res, export_name, args, host)
                     }
@@ -234,7 +234,7 @@ impl ResourceManager {
             let runtimes = &self.resource_runtimes;
             let mut bridge = |target_res: &str, export_name: &str, args: Vec<ScriptValue>| {
                 match runtimes.get(target_res).copied().unwrap_or(ResourceRuntimeKind::Lua) {
-                    ResourceRuntimeKind::Lua => lua_rt.call_export(target_res, export_name, args, host),
+                    ResourceRuntimeKind::Lua => lua_rt.call_export_from(Some("@wasm"), target_res, export_name, args, host),
                     ResourceRuntimeKind::Js => {
                         js_rt.call_export(target_res, export_name, args, host)
                     }
@@ -271,7 +271,7 @@ impl ResourceManager {
                 let mut bridge = |target_res: &str, export_name: &str, args: Vec<ScriptValue>| {
                     match runtimes.get(target_res).copied().unwrap_or(ResourceRuntimeKind::Lua) {
                         ResourceRuntimeKind::Lua => {
-                            lua_rt.call_export(target_res, export_name, args, host)
+                            lua_rt.call_export_from(Some("@js"), target_res, export_name, args, host)
                         }
                         ResourceRuntimeKind::Wasm => {
                             wasm_rt.call_export(target_res, export_name, args, host)
@@ -548,6 +548,11 @@ impl ResourceManager {
             self.unload_from_runtime(name);
         }
         let (bundle, diff) = self.catalog.reload_resource(name)?;
+        // Same gate as `start()`: a hot-reload must not load tampered or never-signed code.
+        if let Err(err) = self.verify_bundle_signature(&bundle.root_dir, name) {
+            self.catalog.stop(name);
+            return Err(err);
+        }
         self.host.register_resource_capabilities(
             name,
             bundle.manifest.resource.api_version,
@@ -717,7 +722,7 @@ impl ResourceManager {
                 let mut bridge = |target_res: &str, export_name: &str, cb_args: Vec<ScriptValue>| {
                     match runtimes.get(target_res).copied().unwrap_or(ResourceRuntimeKind::Lua) {
                         ResourceRuntimeKind::Lua => {
-                            lua_rt.call_export(target_res, export_name, cb_args, host)
+                            lua_rt.call_export_from(Some("@js"), target_res, export_name, cb_args, host)
                         }
                         ResourceRuntimeKind::Wasm => {
                             wasm_rt.call_export(target_res, export_name, cb_args, host)
@@ -739,7 +744,7 @@ impl ResourceManager {
                 let mut bridge = |target_res: &str, export_name: &str, cb_args: Vec<ScriptValue>| {
                     match runtimes.get(target_res).copied().unwrap_or(ResourceRuntimeKind::Lua) {
                         ResourceRuntimeKind::Lua => {
-                            lua_rt.call_export(target_res, export_name, cb_args, host)
+                            lua_rt.call_export_from(Some("@wasm"), target_res, export_name, cb_args, host)
                         }
                         ResourceRuntimeKind::Js => {
                             js_rt.call_export(target_res, export_name, cb_args, host)
@@ -882,6 +887,40 @@ mod tests {
             err3.to_string().contains(".sig.json") || err3.to_string().contains("verification"),
             "expected signature verification error, got {err3}"
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn restart_enforces_bundle_signature_like_start() {
+        let root = make_temp_bundle_root("restart");
+        let res_dir = root.join("signed_demo");
+        let signer = PlayerIdentity::generate().unwrap();
+        let pubkey_hex = encode_ed25519_pubkey_hex(&signer.verifying_key_bytes());
+        sign_resource_bundle(&res_dir, "1.0.0", &signer).unwrap();
+        let mut mgr = ResourceManager::new(&root, LuaSandboxConfig::default());
+        mgr.set_signed_resource_policy(true, std::slice::from_ref(&pubkey_hex));
+        let _ = mgr.refresh();
+        mgr.start("signed_demo").expect("valid signed bundle must start");
+        mgr.restart("signed_demo").expect("untouched signed bundle must restart");
+
+        // Tampered script + restart (audit sig-01) must be refused and leave it stopped.
+        std::fs::write(res_dir.join("server/main.lua"), "print('pwned')\n").unwrap();
+        let err = mgr.restart("signed_demo").expect_err("tampered bundle must not hot-reload");
+        assert!(err.to_string().contains("verification"), "got {err}");
+        assert!(!mgr.catalog().is_running("signed_demo"));
+
+        // A never-started unsigned resource must not load through restart either.
+        let evil = root.join("evil");
+        std::fs::create_dir_all(evil.join("server")).unwrap();
+        std::fs::write(
+            evil.join("resource.toml"),
+            "[resource]\nname = \"evil\"\nversion = \"1.0.0\"\n[scripts]\nserver = [\"server/main.lua\"]\n",
+        )
+        .unwrap();
+        std::fs::write(evil.join("server/main.lua"), "print('evil')\n").unwrap();
+        assert!(mgr.restart("evil").is_err());
+        assert!(!mgr.catalog().is_running("evil"));
 
         let _ = std::fs::remove_dir_all(&root);
     }
