@@ -1633,3 +1633,32 @@ name = "veh_set_siren_active"
 pattern = "B2 01 E8 ?? ?? ?? ?? 0F B7 5F 10 48 85 DB 74 46 4C 8B 77 08 C1 E3 03 45 31 FF 43 0F B6 44 3E 04 83 F8 02 74 19 83 F8 01 75 23 43 8B 14 3E"
 resolve = "call_rel32"
 call_offset = 2
+
+# ---------------------------------------------------------------------------
+# V3 RAGE9 Script-VM Native Dispatch & Boot Pad Auto-Pairing — 4/4 PE-verified 1/1
+# ---------------------------------------------------------------------------
+
+[[signatures]]
+name = "script_vm_native_dispatch_site"
+pattern = "65 4C 8B 2C 25 58 00 00 00 49 8B 45 00 48 63 88 30 0F 00 00 44 89 A4 C8 2C 0B 00 00 48 8D 8C 24 A8 00 00 00 C5 F8 77 41 FF D7"
+resolve = "direct"
+offset = 28
+
+[[signatures]]
+name = "boot_pair_pads_site"
+pattern = "48 8B 05 ?? ?? ?? ?? 48 8D 0D ?? ?? ?? ?? FF 50 18 E8 ?? ?? ?? ?? E8 ?? ?? ?? ?? E8 ?? ?? ?? ?? 80 3D ?? ?? ?? ?? 00 75 0C"
+resolve = "direct"
+offset = 22
+
+[[signatures]]
+name = "fn_pair_pad_slot"
+pattern = "56 57 48 83 EC 28 48 8D 3D ?? ?? ?? ?? 89 CE 48 89 F9 E8 ?? ?? ?? ?? 89 F1 89 35 ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 89 F9 48 83 C4 28 5F 5E E9"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "g_active_pad_index"
+pattern = "56 57 48 83 EC 28 48 8D 3D ?? ?? ?? ?? 89 CE 48 89 F9 E8 ?? ?? ?? ?? 89 F1 89 35 ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 89 F9 48 83 C4 28 5F 5E E9"
+resolve = "rip_rel32"
+disp_offset = 27
+instr_end_offset = 31

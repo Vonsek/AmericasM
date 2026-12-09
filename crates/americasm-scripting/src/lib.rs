@@ -31,9 +31,10 @@ pub use ace::{
 };
 pub use americasm_resources::{CapabilitiesManifest, ResourceCapability};
 pub use convars::{
-    CONVAR_STATE_BAG_PREFIX, ConVarEntry, ConVarScope, ConVarStore, ConvarEntry, ConvarStore,
-    MAX_CONVAR_KEY_LEN, MAX_CONVAR_VAL_LEN, MAX_CONVARS, SENSITIVE_CONVAR_SUBSTRINGS,
-    is_sensitive_convar_key, should_redact_convar, validate_convar_key, validate_convar_value,
+    CONVAR_GAMETYPE, CONVAR_MAPNAME, CONVAR_STATE_BAG_PREFIX, ConVarEntry, ConVarScope,
+    ConVarStore, ConvarEntry, ConvarStore, MAX_CONVAR_KEY_LEN, MAX_CONVAR_VAL_LEN, MAX_CONVARS,
+    SENSITIVE_CONVAR_SUBSTRINGS, is_sensitive_convar_key, should_redact_convar,
+    validate_convar_key, validate_convar_value,
 };
 pub use kvp::{
     InMemoryKvpStore, KvpBridge, KvpFindHandleTable, KvpKind, KvpValue,
@@ -48,13 +49,13 @@ pub use db::{
 };
 pub use docs::{ApiDocEntry, ApiParamDoc, BUILTIN_API_DOCS};
 pub use host::{
-    CapabilityPolicy, ClientWorldOp, CoalescedBagQueue, DeferralAction, DeferralKind,
-    InMemoryHostApi, LocalPlayerSnapshot, MAX_BLIPS_PER_RESOURCE, MAX_HUD_TEXT_BYTES,
-    MAX_MARKERS_PER_RESOURCE, MAX_NUI_CALLBACKS_PER_TICK, MAX_NUI_JSON_BYTES,
-    MAX_WORLD_TEXTS_PER_RESOURCE, NuiFocusKeepInputUpdate, NuiFocusUpdate, NuiOutboundMessage,
-    OutboundEvent, RoutingBucketOp, ScriptBlip, ScriptCommand, ScriptHudNotice, ScriptKeyMapping,
-    ScriptWorldMarker, ScriptWorldText, ServerWorldOp, SpawnServerPedOpts, SpawnVehicleOpts,
-    SpawnWorldPropOpts,
+    CapabilityPolicy, ClientWorldOp, CoalescedBagQueue, DEFAULT_DEFERRAL_TIMEOUT_MS,
+    DeferralAction, DeferralKind, EntityOrphanMode, InMemoryHostApi, LocalPlayerSnapshot,
+    MAX_BLIPS_PER_RESOURCE, MAX_HUD_TEXT_BYTES, MAX_MARKERS_PER_RESOURCE,
+    MAX_NUI_CALLBACKS_PER_TICK, MAX_NUI_JSON_BYTES, MAX_WORLD_TEXTS_PER_RESOURCE,
+    NuiFocusKeepInputUpdate, NuiFocusUpdate, NuiOutboundMessage, OutboundEvent, RoutingBucketOp,
+    ScriptBlip, ScriptCommand, ScriptHudNotice, ScriptKeyMapping, ScriptWorldMarker,
+    ScriptWorldText, ServerWorldOp, SpawnServerPedOpts, SpawnVehicleOpts, SpawnWorldPropOpts,
     normalize_control_name,
 };
 pub use ownership::{DisposalReport, OwnedHandle, OwnedKind, ResourceOwnershipRegistry};
@@ -647,6 +648,16 @@ pub trait ScriptHostApi: Send + Sync {
 
     /// Enqueues a `playerConnecting` deferral lifecycle action (`defer`/`update`/`done`).
     fn push_deferral_action(&self, _action: DeferralAction) {}
+
+    /// Sets the server-authoritative [`EntityOrphanMode`] for a replicated entity (`SetEntityOrphanMode`).
+    fn set_entity_orphan_mode(
+        &self,
+        _resource: &str,
+        _net_id: NetEntityId,
+        _mode: EntityOrphanMode,
+    ) -> Result<(), ScriptError> {
+        Ok(())
+    }
 
     /// Returns a complete `(target, key, value, replicated)` snapshot when the host has been
     /// synchronized from a canonical [`americasm_proto::StateBagStore`], allowing runtimes to prune

@@ -100,7 +100,14 @@ lib = {}
 ---@field GetPlayerPed fun(playerId?: integer): integer Returns a clean-room ped handle for the local player (-1 or omitted) or specified player ID.
 ---@field GetPlayers fun(): integer[] Returns an ordered list of currently connected player IDs tracked by the compat adapter.
 ---@field IsAceAllowed fun(src: integer, object: string): boolean Evaluates native AmericasM ACE permission for a player ID and permission object.
+---@field IsEntityDead fun(entity: integer): boolean Returns true if the specified entity handle is dead.
+---@field IsPedDeadOrDying fun(ped: integer, checkMelee?: boolean): boolean Returns true if the specified ped handle is dead or dying.
+---@field IsPlayerDead fun(playerId?: integer): boolean Returns true if the specified player (-1 or omitted for local player) is dead.
+---@field OnPlayerConnecting fun(handler: function): boolean Registers a playerConnecting handler with normalized deferrals (defer/update/done).
 ---@field SafeExport fun(resourceName: string, exportName: string, ...: any): boolean, any Invokes another resource's export inside pcall and returns (ok, resultOrError).
+---@field SetEntityOrphanMode fun(netId: integer, mode: integer): boolean Sets the server-authoritative orphan mode (0/1/2) for a replicated entity.
+---@field SetGameType fun(name: string): boolean Sets the server gametype ServerInfo ConVar.
+---@field SetMapName fun(name: string): boolean Sets the server mapname ServerInfo ConVar.
 
 ---@class AmericasmExports_americasm_death_respawn
 ---@field GetLastHospital fun(): table? Returns the most recent hospital respawn location.
@@ -404,6 +411,14 @@ function SetConvarReplicated(name, value) end
 ---@param value string Server info string value (<= 4096 bytes, no NUL/CRLF).
 function SetConvarServerInfo(name, value) end
 
+--- [server] Sets the server `gametype` ServerInfo ConVar reflected in server info and masterlist heartbeats. Nil on client VMs.
+---@param name string Game mode / gametype label (<= 4096 bytes, no NUL/CRLF).
+function SetGameType(name) end
+
+--- [server] Sets the server `mapname` ServerInfo ConVar reflected in server info and masterlist heartbeats. Nil on client VMs.
+---@param name string Map name label (<= 4096 bytes, no NUL/CRLF).
+function SetMapName(name) end
+
 --- [shared] Reads a persistent string KVP value owned strictly by the calling resource, or nil if unset.
 ---@param key string KVP key (1..=128 bytes, no NUL).
 ---@return string|nil
@@ -468,6 +483,11 @@ function GetPlayerRoutingBucket(playerId) end
 ---@param netId integer Network entity ID (`NetEntityId`).
 ---@param bucket integer Routing bucket / dimension ID (0 = default shared world).
 function SetEntityRoutingBucket(netId, bucket) end
+
+--- [server] Configures the server-authoritative orphan retention policy for a replicated entity (`0` = DeleteWhenNotRelevant, `1` = DeleteOnOwnerDisconnect, `2` = KeepEntity). Nil on client VMs.
+---@param netId integer Network entity ID (`NetEntityId`).
+---@param mode integer Orphan mode (`0` = DeleteWhenNotRelevant, `1` = DeleteOnOwnerDisconnect, `2` = KeepEntity).
+function SetEntityOrphanMode(netId, mode) end
 
 --- [server] Executes a read-only parameterized SQL SELECT confined to this resource's `res_<name>__*` table namespace (positional `?` params, max 256 rows).
 ---@param sql string Parameterized SELECT statement targeting `res_<resource>__*` tables.

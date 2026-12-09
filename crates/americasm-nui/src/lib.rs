@@ -44,10 +44,11 @@ pub use security::{
     validate_nui_json_payload, validate_nui_origin, validate_nui_url,
 };
 pub use webview2::{
-    AssetResolver, EdgeWebViewRuntime, NuiCallbackRequest, NuiHostCmd, WebView2Bridge,
+    AssetResolver, EdgeWebViewRuntime, MAX_RAW_INPUT_DEVICES, NuiCallbackRequest, NuiHostCmd,
+    RawInputApi, RawInputDeviceRecord, RawInputQueryResult, RawInputSnapshot, WebView2Bridge,
     WebView2Config, discover_edge_webview_runtime, is_verified_absolute_dll_path,
     is_verified_existing_dll, parse_edge_webview_semver, parse_inbound_web_message,
-    select_best_edge_webview_runtime_in_roots,
+    restore_raw_input_with, select_best_edge_webview_runtime_in_roots, snapshot_raw_input_with,
 };
 
 /// Maximum queued outbound NUI messages before dropping oldest stale frames.

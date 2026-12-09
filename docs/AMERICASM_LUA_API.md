@@ -155,6 +155,30 @@ Sets a server-info metadata ConVar (`sets`, max 128 B key, 4096 B value). Nil on
 SetConvarServerInfo('sv_project_name', 'AmericasM RP')
 ```
 
+### `SetGameType(name: string) -> nil` (`server`)
+
+Sets the server `gametype` ServerInfo ConVar reflected in server info and masterlist heartbeats. Nil on client VMs.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `name` | `string` | Game mode / gametype label (<= 4096 bytes, no NUL/CRLF). |
+
+```lua
+SetGameType('Roleplay')
+```
+
+### `SetMapName(name: string) -> nil` (`server`)
+
+Sets the server `mapname` ServerInfo ConVar reflected in server info and masterlist heartbeats. Nil on client VMs.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `name` | `string` | Map name label (<= 4096 bytes, no NUL/CRLF). |
+
+```lua
+SetMapName('Vice City')
+```
+
 ## Database
 
 ### `DbQuery(sql: string, params?: any[]) -> table[]` (`server`)
@@ -253,6 +277,21 @@ Atomically transfers a positive integer amount between two connected players on 
 
 ```lua
 local ok, fromBal, toBal = TransferPlayerMoney(src, target, 'bank', 1500)
+```
+
+## EntityAuthority
+
+### `SetEntityOrphanMode(netId: integer, mode: integer) -> nil` (`server`)
+
+Configures the server-authoritative orphan retention policy for a replicated entity (`0` = DeleteWhenNotRelevant, `1` = DeleteOnOwnerDisconnect, `2` = KeepEntity). Nil on client VMs.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `netId` | `integer` | Network entity ID (`NetEntityId`). |
+| `mode` | `integer` | Orphan mode (`0` = DeleteWhenNotRelevant, `1` = DeleteOnOwnerDisconnect, `2` = KeepEntity). |
+
+```lua
+SetEntityOrphanMode(vehNetId, 2)
 ```
 
 ## Events
@@ -1276,6 +1315,10 @@ Opt-in clean-room Lua 5.4 compatibility adapter providing ergonomic shims and no
 | `exports["americasm-compat-fivem"].GetPlayerIdentifier` | `(src: integer)` | `string?` | Returns the verified Ed25519 cta:<hex> identity for a connected player. |
 | `exports["americasm-compat-fivem"].GetPlayerIdentifiers` | `(src: integer)` | `string[]` | Returns a list containing the player's verified cta:<hex> identity (empty if offline). |
 | `exports["americasm-compat-fivem"].IsAceAllowed` | `(src: integer, object: string)` | `boolean` | Evaluates native AmericasM ACE permission for a player ID and permission object. |
+| `exports["americasm-compat-fivem"].SetEntityOrphanMode` | `(netId: integer, mode: integer)` | `boolean` | Sets the server-authoritative orphan mode (0/1/2) for a replicated entity. |
+| `exports["americasm-compat-fivem"].SetGameType` | `(name: string)` | `boolean` | Sets the server gametype ServerInfo ConVar. |
+| `exports["americasm-compat-fivem"].SetMapName` | `(name: string)` | `boolean` | Sets the server mapname ServerInfo ConVar. |
+| `exports["americasm-compat-fivem"].OnPlayerConnecting` | `(handler: function)` | `boolean` | Registers a playerConnecting handler with normalized deferrals (defer/update/done). |
 | `exports["americasm-compat-fivem"].SafeExport` | `(resourceName: string, exportName: string, ...: any)` | `boolean, any` | Invokes another resource's export inside pcall and returns (ok, resultOrError). |
 
 #### Client Exports
@@ -1283,6 +1326,9 @@ Opt-in clean-room Lua 5.4 compatibility adapter providing ergonomic shims and no
 | Export | Signature | Returns | Description |
 |---|---|---|---|
 | `exports["americasm-compat-fivem"].GetPlayerPed` | `(playerId?: integer)` | `integer` | Returns a clean-room ped handle for the local player (-1 or omitted) or specified player ID. |
+| `exports["americasm-compat-fivem"].IsEntityDead` | `(entity: integer)` | `boolean` | Returns true if the specified entity handle is dead. |
+| `exports["americasm-compat-fivem"].IsPedDeadOrDying` | `(ped: integer, checkMelee?: boolean)` | `boolean` | Returns true if the specified ped handle is dead or dying. |
+| `exports["americasm-compat-fivem"].IsPlayerDead` | `(playerId?: integer)` | `boolean` | Returns true if the specified player (-1 or omitted for local player) is dead. |
 | `exports["americasm-compat-fivem"].SafeExport` | `(resourceName: string, exportName: string, ...: any)` | `boolean, any` | Invokes another resource's client export inside pcall and returns (ok, resultOrError). |
 
 ### `americasm-death-respawn` (`v2.0.0`)

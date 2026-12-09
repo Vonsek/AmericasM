@@ -30,6 +30,118 @@ use crate::security::{
 /// Callback function resolving verified `https://americasm-nui.local/*` virtual-host assets.
 pub type AssetResolver = Arc<dyn Fn(&str) -> Result<VirtualAssetResponse, NuiError> + Send + Sync>;
 
+/// Maximum Win32 Raw Input device registrations captured in a single snapshot (anti-DoS cap).
+pub const MAX_RAW_INPUT_DEVICES: usize = 1024;
+
+/// Win32 `RAWINPUTDEVICE` ABI-compatible record (`usUsagePage`, `usUsage`, `dwFlags`, `hwndTarget`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct RawInputDeviceRecord {
+    pub usage_page: u16,
+    pub usage: u16,
+    pub flags: u32,
+    pub target_hwnd: usize,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<RawInputDeviceRecord>() == 8 + std::mem::size_of::<usize>());
+    assert!(std::mem::offset_of!(RawInputDeviceRecord, usage_page) == 0);
+    assert!(std::mem::offset_of!(RawInputDeviceRecord, usage) == 2);
+    assert!(std::mem::offset_of!(RawInputDeviceRecord, flags) == 4);
+    assert!(std::mem::offset_of!(RawInputDeviceRecord, target_hwnd) == 8);
+};
+
+/// Snapshot of process-wide Win32 Raw Input registrations captured before WebView2 initialization.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RawInputSnapshot {
+    devices: Vec<RawInputDeviceRecord>,
+}
+
+impl RawInputSnapshot {
+    pub fn new(devices: Vec<RawInputDeviceRecord>) -> Self {
+        Self { devices }
+    }
+
+    pub fn devices(&self) -> &[RawInputDeviceRecord] {
+        &self.devices
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.devices.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.devices.len()
+    }
+}
+
+/// Outcome of querying process Raw Input registrations via [`RawInputApi`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RawInputQueryResult {
+    /// Query succeeded and wrote `count` entries (or reported required `count` for a size query).
+    Count(u32),
+    /// Provided buffer was too small (`ERROR_INSUFFICIENT_BUFFER`); `required` holds the new count.
+    InsufficientBuffer { required: u32 },
+    /// Underlying OS call failed with Win32 error code.
+    Error(u32),
+}
+
+/// Abstraction over Win32 `GetRegisteredRawInputDevices` / `RegisterRawInputDevices`
+/// so snapshot/restore retry, clamping, and empty-snapshot semantics are 100% unit-testable.
+pub trait RawInputApi {
+    fn query_registered(&mut self, buf: Option<&mut [RawInputDeviceRecord]>)
+        -> RawInputQueryResult;
+    fn register_devices(&mut self, devices: &[RawInputDeviceRecord]) -> Result<(), u32>;
+}
+
+/// Snapshots all active process Raw Input registrations using the two-step size/data query pattern
+/// with bounded retries if devices are registered concurrently between calls.
+pub fn snapshot_raw_input_with<A: RawInputApi>(api: &mut A) -> Result<RawInputSnapshot, u32> {
+    let mut expected = match api.query_registered(None) {
+        RawInputQueryResult::Count(0) => return Ok(RawInputSnapshot::default()),
+        RawInputQueryResult::Count(n) | RawInputQueryResult::InsufficientBuffer { required: n } => {
+            n
+        }
+        RawInputQueryResult::Error(code) => return Err(code),
+    };
+
+    const MAX_ATTEMPTS: usize = 4;
+    for _ in 0..MAX_ATTEMPTS {
+        if expected == 0 {
+            return Ok(RawInputSnapshot::default());
+        }
+        let cap = (expected as usize).min(MAX_RAW_INPUT_DEVICES);
+        let mut buf = vec![RawInputDeviceRecord::default(); cap];
+        match api.query_registered(Some(&mut buf)) {
+            RawInputQueryResult::Count(written) => {
+                buf.truncate((written as usize).min(buf.len()));
+                return Ok(RawInputSnapshot::new(buf));
+            }
+            RawInputQueryResult::InsufficientBuffer { required } => {
+                if cap >= MAX_RAW_INPUT_DEVICES && (required as usize) > MAX_RAW_INPUT_DEVICES {
+                    return Err(122); // ERROR_INSUFFICIENT_BUFFER
+                }
+                expected = required;
+            }
+            RawInputQueryResult::Error(code) => return Err(code),
+        }
+    }
+    Err(122)
+}
+
+/// Restores a previously captured [`RawInputSnapshot`] via [`RawInputApi::register_devices`].
+/// An empty snapshot is a strict no-op (never clobbers anything).
+pub fn restore_raw_input_with<A: RawInputApi>(
+    api: &mut A,
+    snapshot: &RawInputSnapshot,
+) -> Result<usize, u32> {
+    if snapshot.is_empty() {
+        return Ok(0);
+    }
+    api.register_devices(snapshot.devices())?;
+    Ok(snapshot.len())
+}
+
 /// Configuration for launching a live Windows WebView2 NUI compositor host.
 #[derive(Clone, Debug)]
 pub struct WebView2Config {
@@ -623,7 +735,8 @@ mod win_impl {
     use std::thread;
 
     use windows_sys::Win32::Foundation::{
-        E_NOINTERFACE, FreeLibrary, HMODULE, HWND, LPARAM, LRESULT, RECT, S_OK, WPARAM,
+        E_NOINTERFACE, ERROR_INSUFFICIENT_BUFFER, FreeLibrary, GetLastError, HMODULE, HWND,
+        LPARAM, LRESULT, RECT, S_OK, WPARAM,
     };
     use windows_sys::Win32::System::Com::{
         COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -646,6 +759,111 @@ mod win_impl {
     unsafe extern "system" {
         fn GetKeyState(n_virt_key: i32) -> i16;
         fn EnableWindow(hwnd: HWND, enable: BOOL) -> BOOL;
+        fn GetRegisteredRawInputDevices(
+            p_raw_input_devices: *mut super::RawInputDeviceRecord,
+            pui_num_devices: *mut u32,
+            cb_size: u32,
+        ) -> u32;
+        fn RegisterRawInputDevices(
+            p_raw_input_devices: *const super::RawInputDeviceRecord,
+            ui_num_devices: u32,
+            cb_size: u32,
+        ) -> BOOL;
+    }
+
+    struct Win32RawInputApi;
+
+    impl super::RawInputApi for Win32RawInputApi {
+        fn query_registered(
+            &mut self,
+            buf: Option<&mut [super::RawInputDeviceRecord]>,
+        ) -> super::RawInputQueryResult {
+            let cb_size = std::mem::size_of::<super::RawInputDeviceRecord>() as u32;
+            match buf {
+                None => {
+                    let mut count: u32 = 0;
+                    let ret =
+                        unsafe { GetRegisteredRawInputDevices(ptr::null_mut(), &mut count, cb_size) };
+                    if ret == u32::MAX {
+                        let err = unsafe { GetLastError() };
+                        if err == ERROR_INSUFFICIENT_BUFFER {
+                            super::RawInputQueryResult::InsufficientBuffer { required: count }
+                        } else {
+                            super::RawInputQueryResult::Error(err)
+                        }
+                    } else {
+                        super::RawInputQueryResult::Count(count)
+                    }
+                }
+                Some(slice) => {
+                    let mut count = slice.len() as u32;
+                    let ret = unsafe {
+                        GetRegisteredRawInputDevices(slice.as_mut_ptr(), &mut count, cb_size)
+                    };
+                    if ret == u32::MAX {
+                        let err = unsafe { GetLastError() };
+                        if err == ERROR_INSUFFICIENT_BUFFER {
+                            super::RawInputQueryResult::InsufficientBuffer { required: count }
+                        } else {
+                            super::RawInputQueryResult::Error(err)
+                        }
+                    } else {
+                        super::RawInputQueryResult::Count(ret)
+                    }
+                }
+            }
+        }
+
+        fn register_devices(&mut self, devices: &[super::RawInputDeviceRecord]) -> Result<(), u32> {
+            let cb_size = std::mem::size_of::<super::RawInputDeviceRecord>() as u32;
+            let ok = unsafe {
+                RegisterRawInputDevices(devices.as_ptr(), devices.len() as u32, cb_size)
+            };
+            if ok != 0 {
+                Ok(())
+            } else {
+                Err(unsafe { GetLastError() })
+            }
+        }
+    }
+
+    fn capture_process_raw_input() -> super::RawInputSnapshot {
+        let mut api = Win32RawInputApi;
+        match super::snapshot_raw_input_with(&mut api) {
+            Ok(snap) => snap,
+            Err(err) => {
+                tracing::warn!(
+                    target: "americasm::nui",
+                    win32_err = err,
+                    "GetRegisteredRawInputDevices snapshot failed; continuing without raw-input backup"
+                );
+                super::RawInputSnapshot::default()
+            }
+        }
+    }
+
+    fn restore_process_raw_input(snapshot: &super::RawInputSnapshot) {
+        if snapshot.is_empty() {
+            return;
+        }
+        let mut api = Win32RawInputApi;
+        match super::restore_raw_input_with(&mut api, snapshot) {
+            Ok(count) => {
+                tracing::debug!(
+                    target: "americasm::nui",
+                    restored_devices = count,
+                    "Restored process Raw Input registrations after WebView2 setup"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    target: "americasm::nui",
+                    win32_err = err,
+                    devices = snapshot.len(),
+                    "RegisterRawInputDevices restore failed after WebView2 setup"
+                );
+            }
+        }
     }
 
     /// Custom `WM_APP` messages posted to the parent game `HWND` when WebView2 intercepts
@@ -1238,6 +1456,7 @@ mod win_impl {
         pending_cmds: Vec<NuiHostCmd>,
         cmd_rx: Receiver<NuiHostCmd>,
         focused: bool,
+        raw_input_snapshot: super::RawInputSnapshot,
     }
 
     impl Drop for StaRuntime {
@@ -1718,6 +1937,8 @@ mod win_impl {
             let _ = ((*wv_vtbl).navigate)(webview, shell_url.as_ptr());
 
             rt_rc.borrow_mut().flush_pending_after_ready();
+            let raw_input_snapshot = rt_rc.borrow().raw_input_snapshot.clone();
+            restore_process_raw_input(&raw_input_snapshot);
         }
     }
 
@@ -1790,6 +2011,10 @@ mod win_impl {
                 let w = (rc.right - rc.left).max(1);
                 let h = (rc.bottom - rc.top).max(1);
 
+                // Snapshot process Raw Input registrations right before creating the WebView2
+                // child HWND / controller so NUI never steals raw mouse camera look from the game.
+                let raw_input_snapshot = capture_process_raw_input();
+
                 let child_hwnd = unsafe {
                     CreateWindowExW(
                         WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
@@ -1807,6 +2032,7 @@ mod win_impl {
                     )
                 };
                 if child_hwnd.is_null() {
+                    restore_process_raw_input(&raw_input_snapshot);
                     unsafe {
                         FreeLibrary(loader_mod);
                         if com_inited {
@@ -1815,6 +2041,7 @@ mod win_impl {
                     }
                     return;
                 }
+                restore_process_raw_input(&raw_input_snapshot);
 
                 sta_hwnd_bg.store(child_hwnd as isize, Ordering::Release);
                 let rt_rc = Rc::new(RefCell::new(StaRuntime {
@@ -1829,6 +2056,7 @@ mod win_impl {
                     pending_cmds: Vec::new(),
                     cmd_rx,
                     focused: false,
+                    raw_input_snapshot,
                 }));
                 TLS_STA.with(|cell| {
                     *cell.borrow_mut() = Some(Rc::clone(&rt_rc));

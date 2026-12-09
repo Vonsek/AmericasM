@@ -18,6 +18,12 @@ pub const MAX_CONVAR_VAL_LEN: usize = 4_096;
 /// Canonical `BagTarget::Global` key prefix used to replicate `Replicated` (`setr`) ConVars.
 pub const CONVAR_STATE_BAG_PREFIX: &str = "__convar:";
 
+/// Canonical `ServerInfo` ConVar key updated by `SetGameType(name)`.
+pub const CONVAR_GAMETYPE: &str = "gametype";
+
+/// Canonical `ServerInfo` ConVar key updated by `SetMapName(name)`.
+pub const CONVAR_MAPNAME: &str = "mapname";
+
 /// Visibility and replication scope of a ConVar.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum ConVarScope {

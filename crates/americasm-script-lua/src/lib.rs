@@ -25,16 +25,16 @@ use americasm_proto::{
 };
 use americasm_resources::ResourceBundle;
 use americasm_scripting::{
-    AceEngine, CapabilitiesManifest, CapabilityPolicy, ClientWorldOp, ConVarScope, ConVarStore,
-    DEFAULT_RPC_TIMEOUT_MS, DbBridge, DbRow, DbValue, DeferralAction, DeferralKind, DisposalReport,
-    EVENT_RPC_REQUEST, EVENT_RPC_RESPONSE, EconomyBridge, HttpBridge, InMemoryKvpStore, KvpBridge,
-    KvpFindHandleTable, KvpValue, LocalPlayerSnapshot, MAX_BLIPS_PER_RESOURCE, MAX_DB_CELL_BYTES,
-    MAX_DB_PARAMS, MAX_MARKERS_PER_RESOURCE, MAX_RPC_TIMEOUT_MS, MAX_WORLD_TEXTS_PER_RESOURCE,
-    OutboundEvent, RESERVED_SYSTEM_EVENT_PREFIX, ResourceCapability, ResourceMetrics,
-    RoutingBucketOp, ScriptError, ScriptEvent, ScriptHostApi, ScriptRuntime, ScriptSide,
-    ScriptValue, ServerWorldOp, SpawnServerPedOpts, SpawnVehicleOpts, SpawnWorldPropOpts,
-    normalize_control_name, validate_convar_key, validate_economy_account_name,
-    validate_resource_sql,
+    AceEngine, CONVAR_GAMETYPE, CONVAR_MAPNAME, CapabilitiesManifest, CapabilityPolicy,
+    ClientWorldOp, ConVarScope, ConVarStore, DEFAULT_RPC_TIMEOUT_MS, DbBridge, DbRow, DbValue,
+    DeferralAction, DeferralKind, DisposalReport, EVENT_RPC_REQUEST, EVENT_RPC_RESPONSE,
+    EconomyBridge, EntityOrphanMode, HttpBridge, InMemoryKvpStore, KvpBridge, KvpFindHandleTable,
+    KvpValue, LocalPlayerSnapshot, MAX_BLIPS_PER_RESOURCE, MAX_DB_CELL_BYTES, MAX_DB_PARAMS,
+    MAX_MARKERS_PER_RESOURCE, MAX_RPC_TIMEOUT_MS, MAX_WORLD_TEXTS_PER_RESOURCE, OutboundEvent,
+    RESERVED_SYSTEM_EVENT_PREFIX, ResourceCapability, ResourceMetrics, RoutingBucketOp,
+    ScriptError, ScriptEvent, ScriptHostApi, ScriptRuntime, ScriptSide, ScriptValue, ServerWorldOp,
+    SpawnServerPedOpts, SpawnVehicleOpts, SpawnWorldPropOpts, normalize_control_name,
+    validate_convar_key, validate_economy_account_name, validate_resource_sql,
 };
 use mlua::{Function, Lua, MultiValue, RegistryKey, Table, Thread, ThreadStatus, Value};
 
@@ -836,6 +836,9 @@ impl BridgeState {
                 }
                 ServerWorldOp::DeleteServerPed { net_id } => {
                     let _ = host.delete_server_ped(&res, net_id)?;
+                }
+                ServerWorldOp::SetEntityOrphanMode { net_id, mode } => {
+                    host.set_entity_orphan_mode(&res, net_id, mode)?;
                 }
             }
         }
@@ -1858,6 +1861,38 @@ impl LuaScriptRuntime {
                     })?,
                 )?;
             }
+            {
+                let res = Arc::clone(&res_arc);
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "SetGameType",
+                    lua.create_function(move |_, raw_name: Value| {
+                        let val_str = parse_lua_convar_value(raw_name)?;
+                        bridge
+                            .lock()
+                            .expect("bridge lock")
+                            .write_convar(&res, CONVAR_GAMETYPE, &val_str, ConVarScope::ServerInfo)
+                            .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                        Ok(())
+                    })?,
+                )?;
+            }
+            {
+                let res = Arc::clone(&res_arc);
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "SetMapName",
+                    lua.create_function(move |_, raw_name: Value| {
+                        let val_str = parse_lua_convar_value(raw_name)?;
+                        bridge
+                            .lock()
+                            .expect("bridge lock")
+                            .write_convar(&res, CONVAR_MAPNAME, &val_str, ConVarScope::ServerInfo)
+                            .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                        Ok(())
+                    })?,
+                )?;
+            }
         }
 
         // 9d. Per-Resource Persistent KVP API (Server SQLite WAL + Client Isolated JSON):
@@ -2502,6 +2537,35 @@ impl LuaScriptRuntime {
                         if br.routing_bucket_ops.len() < MAX_PENDING_OPS {
                             br.routing_bucket_ops
                                 .push((Arc::clone(&res), RoutingBucketOp::Entity(net_id, bucket)));
+                        }
+                        Ok(())
+                    })?,
+                )?;
+            }
+            {
+                let res = Arc::clone(&res_arc);
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "SetEntityOrphanMode",
+                    lua.create_function(move |_, (raw_nid, raw_mode): (i64, i64)| {
+                        let Ok(nid) = u32::try_from(raw_nid) else {
+                            return Ok(());
+                        };
+                        let Some(mode) = EntityOrphanMode::from_i64(raw_mode) else {
+                            return Err(mlua::Error::RuntimeError(format!(
+                                "SetEntityOrphanMode: invalid orphan mode {raw_mode} (expected 0, 1, or 2)"
+                            )));
+                        };
+                        let net_id = NetEntityId(nid);
+                        if !net_id.is_valid() {
+                            return Ok(());
+                        }
+                        let mut br = bridge.lock().expect("bridge lock");
+                        if br.world_ops.len() < MAX_PENDING_OPS {
+                            br.world_ops.push((
+                                Arc::clone(&res),
+                                ServerWorldOp::SetEntityOrphanMode { net_id, mode },
+                            ));
                         }
                         Ok(())
                     })?,

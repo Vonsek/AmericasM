@@ -261,6 +261,46 @@ pub enum RoutingBucketOp {
     Entity(NetEntityId, u32),
 }
 
+/// Server-authoritative entity orphan retention policy (`SetEntityOrphanMode(netId, mode)`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub enum EntityOrphanMode {
+    /// `0` (default): Delete entity when no player is within relevancy / idle TTL.
+    #[default]
+    DeleteWhenNotRelevant = 0,
+    /// `1`: Delete entity immediately when its owning player disconnects.
+    DeleteOnOwnerDisconnect = 1,
+    /// `2`: Keep entity alive indefinitely (exempt from idle GC and disconnect deletion).
+    KeepEntity = 2,
+}
+
+impl EntityOrphanMode {
+    /// Parses a numeric orphan mode (`0`, `1`, or `2`).
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::DeleteWhenNotRelevant),
+            1 => Some(Self::DeleteOnOwnerDisconnect),
+            2 => Some(Self::KeepEntity),
+            _ => None,
+        }
+    }
+
+    /// Parses a signed integer orphan mode (`0`, `1`, or `2`).
+    pub const fn from_i64(raw: i64) -> Option<Self> {
+        match raw {
+            0 => Some(Self::DeleteWhenNotRelevant),
+            1 => Some(Self::DeleteOnOwnerDisconnect),
+            2 => Some(Self::KeepEntity),
+            _ => None,
+        }
+    }
+
+    /// Returns the canonical numeric code (`0`, `1`, or `2`).
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+}
+
 /// Optional metadata supplied to server Lua `SpawnServerVehicle(modelHash, x, y, z, heading, opts)`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SpawnVehicleOpts {
@@ -357,7 +397,15 @@ pub enum ServerWorldOp {
     DeleteServerPed {
         net_id: NetEntityId,
     },
+    SetEntityOrphanMode {
+        net_id: NetEntityId,
+        mode: EntityOrphanMode,
+    },
 }
+
+/// Default bounded timeout (30 seconds) for `playerConnecting` deferrals so buggy scripts can
+/// never softlock client logins.
+pub const DEFAULT_DEFERRAL_TIMEOUT_MS: u64 = 30_000;
 
 /// Lifecycle action emitted by a `playerConnecting` deferral handler.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -2099,6 +2147,23 @@ impl ScriptHostApi for InMemoryHostApi {
             st.world_ops.push(ServerWorldOp::DeleteServerPed { net_id });
         }
         Ok(true)
+    }
+
+    fn set_entity_orphan_mode(
+        &self,
+        _resource: &str,
+        net_id: NetEntityId,
+        mode: EntityOrphanMode,
+    ) -> Result<(), ScriptError> {
+        if !net_id.is_valid() {
+            return Ok(());
+        }
+        let mut st = self.inner.lock().expect("host lock");
+        if st.world_ops.len() < 512 {
+            st.world_ops
+                .push(ServerWorldOp::SetEntityOrphanMode { net_id, mode });
+        }
+        Ok(())
     }
 
     fn shop_zones(&self) -> Vec<ShopZone> {

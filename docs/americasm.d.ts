@@ -137,8 +137,22 @@ interface AmericasmExports_americasm_compat_fivem {
   GetPlayers(): number[];
   /** Evaluates native AmericasM ACE permission for a player ID and permission object. */
   IsAceAllowed(src: number, object: string): boolean;
+  /** Returns true if the specified entity handle is dead. */
+  IsEntityDead(entity: number): boolean;
+  /** Returns true if the specified ped handle is dead or dying. */
+  IsPedDeadOrDying(ped: number, checkMelee?: boolean): boolean;
+  /** Returns true if the specified player (-1 or omitted for local player) is dead. */
+  IsPlayerDead(playerId?: number): boolean;
+  /** Registers a playerConnecting handler with normalized deferrals (defer/update/done). */
+  OnPlayerConnecting(handler: function): boolean;
   /** Invokes another resource's export inside pcall and returns (ok, resultOrError). */
   SafeExport(resourceName: string, exportName: string, ...args: any[]): [boolean, any];
+  /** Sets the server-authoritative orphan mode (0/1/2) for a replicated entity. */
+  SetEntityOrphanMode(netId: number, mode: number): boolean;
+  /** Sets the server gametype ServerInfo ConVar. */
+  SetGameType(name: string): boolean;
+  /** Sets the server mapname ServerInfo ConVar. */
+  SetMapName(name: string): boolean;
 }
 
 /** Server-authoritative RP downed state, bleedout HUD, EMS distress pings, in-place RevivePlayer CPR & hospital respawn (v2.0.0) */
@@ -613,6 +627,18 @@ declare function SetConvarReplicated(name: string, value: string): void;
 declare function SetConvarServerInfo(name: string, value: string): void;
 
 /**
+ * [server] Sets the server `gametype` ServerInfo ConVar reflected in server info and masterlist heartbeats. Nil on client VMs.
+ * @param name Game mode / gametype label (<= 4096 bytes, no NUL/CRLF).
+ */
+declare function SetGameType(name: string): void;
+
+/**
+ * [server] Sets the server `mapname` ServerInfo ConVar reflected in server info and masterlist heartbeats. Nil on client VMs.
+ * @param name Map name label (<= 4096 bytes, no NUL/CRLF).
+ */
+declare function SetMapName(name: string): void;
+
+/**
  * [shared] Reads a persistent string KVP value owned strictly by the calling resource, or nil if unset.
  * @param key KVP key (1..=128 bytes, no NUL).
  */
@@ -694,6 +720,13 @@ declare function GetPlayerRoutingBucket(playerId: number): number;
  * @param bucket Routing bucket / dimension ID (0 = default shared world).
  */
 declare function SetEntityRoutingBucket(netId: number, bucket: number): void;
+
+/**
+ * [server] Configures the server-authoritative orphan retention policy for a replicated entity (`0` = DeleteWhenNotRelevant, `1` = DeleteOnOwnerDisconnect, `2` = KeepEntity). Nil on client VMs.
+ * @param netId Network entity ID (`NetEntityId`).
+ * @param mode Orphan mode (`0` = DeleteWhenNotRelevant, `1` = DeleteOnOwnerDisconnect, `2` = KeepEntity).
+ */
+declare function SetEntityOrphanMode(netId: number, mode: number): void;
 
 /**
  * [server] Executes a read-only parameterized SQL SELECT confined to this resource's `res_<name>__*` table namespace (positional `?` params, max 256 rows).

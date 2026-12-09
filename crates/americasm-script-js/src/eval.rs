@@ -6,10 +6,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use americasm_proto::{EventTarget, PlayerId};
+use americasm_proto::{EventTarget, NetEntityId, PlayerId};
 use americasm_scripting::{
-    ConVarScope, KvpValue, RESERVED_SYSTEM_EVENT_PREFIX, ScriptError, ScriptHostApi, ScriptSide,
-    ScriptValue,
+    CONVAR_GAMETYPE, CONVAR_MAPNAME, ConVarScope, DeferralAction, DeferralKind, EntityOrphanMode,
+    KvpValue, RESERVED_SYSTEM_EVENT_PREFIX, ScriptError, ScriptHostApi, ScriptSide, ScriptValue,
 };
 
 use crate::parser::{AssignOp, BinaryOp, Expr, Stmt, UnaryOp};
@@ -92,6 +92,15 @@ pub struct JsFunc {
 }
 
 /// Strings, arrays and objects share their heap data, so copying a value is O(1); arrays and
+/// Host-provided callback handle callable from sandboxed JS (e.g. `playerConnecting` deferrals).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum JsHostFunc {
+    DeferralKick(u64),
+    DeferralDefer(u64),
+    DeferralUpdate(u64),
+    DeferralDone(u64),
+}
+
 /// objects are copied on write (`Arc::make_mut`) only while another value still shares them.
 #[derive(Clone, Debug)]
 pub enum JsValue {
@@ -103,6 +112,7 @@ pub enum JsValue {
     Array(Arc<Vec<JsValue>>),
     Object(Arc<BTreeMap<String, JsValue>>),
     Func(JsFunc),
+    HostFunc(JsHostFunc),
 }
 
 impl JsValue {
@@ -113,7 +123,10 @@ impl JsValue {
             JsValue::Int(n) => *n != 0,
             JsValue::Float(f) => *f != 0.0 && !f.is_nan(),
             JsValue::Str(s) => !s.is_empty(),
-            JsValue::Array(_) | JsValue::Object(_) | JsValue::Func(_) => true,
+            JsValue::Array(_)
+            | JsValue::Object(_)
+            | JsValue::Func(_)
+            | JsValue::HostFunc(_) => true,
         }
     }
 
@@ -124,7 +137,7 @@ impl JsValue {
             JsValue::Int(_) | JsValue::Float(_) => "number",
             JsValue::Str(_) => "string",
             JsValue::Array(_) | JsValue::Object(_) => "object",
-            JsValue::Func(_) => "function",
+            JsValue::Func(_) | JsValue::HostFunc(_) => "function",
         }
     }
 
@@ -136,7 +149,7 @@ impl JsValue {
             JsValue::Float(f) => f.to_string(),
             JsValue::Str(s) => s.to_string(),
             JsValue::Array(_) | JsValue::Object(_) => json_stringify(self, 0).unwrap_or_else(|_| "[object]".to_owned()),
-            JsValue::Func(_) => "[Function]".to_owned(),
+            JsValue::Func(_) | JsValue::HostFunc(_) => "[Function]".to_owned(),
         }
     }
 
@@ -158,7 +171,7 @@ impl JsValue {
                 let (vb, vd) = v.approx_size(nodes, depth + 1);
                 (b.saturating_add(k.len()).saturating_add(vb), d.max(vd))
             }),
-            JsValue::Func(_) => (64, depth),
+            JsValue::Func(_) | JsValue::HostFunc(_) => (64, depth),
         }
     }
 
@@ -174,7 +187,7 @@ impl JsValue {
 
 pub fn js_to_script_value(val: &JsValue) -> Result<ScriptValue, ScriptError> {
     match val {
-        JsValue::Null | JsValue::Func(_) => Ok(ScriptValue::Null),
+        JsValue::Null | JsValue::Func(_) | JsValue::HostFunc(_) => Ok(ScriptValue::Null),
         JsValue::Bool(b) => Ok(ScriptValue::Bool(*b)),
         JsValue::Int(n) => Ok(ScriptValue::Int(*n)),
         JsValue::Float(f) => Ok(ScriptValue::Float(*f)),
@@ -1263,6 +1276,15 @@ impl JsResourceVm {
                 "SetConvarServerInfo" => {
                     return self.builtin_set_convar(args, host, ConVarScope::ServerInfo);
                 }
+                "SetGameType" => {
+                    return self.builtin_set_server_info_alias(CONVAR_GAMETYPE, "SetGameType", args, host);
+                }
+                "SetMapName" => {
+                    return self.builtin_set_server_info_alias(CONVAR_MAPNAME, "SetMapName", args, host);
+                }
+                "SetEntityOrphanMode" => {
+                    return self.builtin_set_entity_orphan_mode(args, host);
+                }
                 // Per-Resource Persistent KVP API
                 "GetResourceKvpString" => return self.builtin_get_kvp_string(args, host),
                 "GetResourceKvpInt" => return self.builtin_get_kvp_int(args, host),
@@ -1275,8 +1297,14 @@ impl JsResourceVm {
                 "FindKvp" => return self.builtin_find_kvp(args, host),
                 "EndFindKvp" => return self.builtin_end_find_kvp(args, host),
                 _ => {
-                    if let Some(JsValue::Func(func)) = self.get_var(name) {
-                        return self.invoke_func(&func, args, host, bridge);
+                    match self.get_var(name) {
+                        Some(JsValue::Func(func)) => {
+                            return self.invoke_func(&func, args, host, bridge);
+                        }
+                        Some(JsValue::HostFunc(hf)) => {
+                            return self.invoke_host_func(hf, args, host);
+                        }
+                        _ => {}
                     }
                     return Err(ScriptError::Runtime {
                         resource: self.resource.clone(),
@@ -1294,6 +1322,7 @@ impl JsResourceVm {
         }
         match func_val {
             JsValue::Func(func) => self.invoke_func(&func, args, host, bridge),
+            JsValue::HostFunc(hf) => self.invoke_host_func(hf, args, host),
             _ => Err(ScriptError::Runtime {
                 resource: self.resource.clone(),
                 message: "attempted to call a non-function value".to_owned(),
@@ -1550,6 +1579,142 @@ impl JsResourceVm {
         };
         host.set_convar_scoped(&self.resource, key, &val, scope)?;
         Ok(JsValue::Null)
+    }
+
+    fn builtin_set_server_info_alias(
+        &mut self,
+        convar_key: &str,
+        fn_name: &str,
+        args: Vec<JsValue>,
+        host: &dyn ScriptHostApi,
+    ) -> Result<JsValue, ScriptError> {
+        if self.side != ScriptSide::Server {
+            return Err(ScriptError::PermissionDenied(format!(
+                "{fn_name} is restricted to server-side scripts"
+            )));
+        }
+        let Some(JsValue::Str(val)) = args.first() else {
+            return Err(ScriptError::Runtime {
+                resource: self.resource.clone(),
+                message: format!("{fn_name}(name) requires a string argument"),
+            });
+        };
+        host.set_convar_scoped(&self.resource, convar_key, val, ConVarScope::ServerInfo)?;
+        Ok(JsValue::Null)
+    }
+
+    fn builtin_set_entity_orphan_mode(
+        &mut self,
+        args: Vec<JsValue>,
+        host: &dyn ScriptHostApi,
+    ) -> Result<JsValue, ScriptError> {
+        if self.side != ScriptSide::Server {
+            return Err(ScriptError::PermissionDenied(
+                "SetEntityOrphanMode is restricted to server-side scripts".to_owned(),
+            ));
+        }
+        let raw_nid = match args.first() {
+            Some(JsValue::Int(n)) => *n,
+            Some(JsValue::Float(f)) if f.is_finite() => *f as i64,
+            _ => return Ok(JsValue::Null),
+        };
+        let raw_mode = match args.get(1) {
+            Some(JsValue::Int(m)) => *m,
+            Some(JsValue::Float(f)) if f.is_finite() => *f as i64,
+            _ => {
+                return Err(ScriptError::Runtime {
+                    resource: self.resource.clone(),
+                    message: "SetEntityOrphanMode(netId, mode) requires an integer mode (0, 1, or 2)"
+                        .to_owned(),
+                });
+            }
+        };
+        let Some(mode) = EntityOrphanMode::from_i64(raw_mode) else {
+            return Err(ScriptError::Runtime {
+                resource: self.resource.clone(),
+                message: format!(
+                    "SetEntityOrphanMode: invalid orphan mode {raw_mode} (expected 0, 1, or 2)"
+                ),
+            });
+        };
+        if let Ok(nid) = u32::try_from(raw_nid) {
+            let net_id = NetEntityId(nid);
+            if net_id.is_valid() {
+                host.set_entity_orphan_mode(&self.resource, net_id, mode)?;
+            }
+        }
+        Ok(JsValue::Null)
+    }
+
+    fn invoke_host_func(
+        &mut self,
+        hf: JsHostFunc,
+        args: Vec<JsValue>,
+        host: &dyn ScriptHostApi,
+    ) -> Result<JsValue, ScriptError> {
+        fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+            if s.len() <= max_bytes {
+                return s;
+            }
+            let mut end = max_bytes;
+            while end > 0 && !s.is_char_boundary(end) {
+                end -= 1;
+            }
+            &s[..end]
+        }
+
+        match hf {
+            JsHostFunc::DeferralKick(token) => {
+                let raw = args
+                    .first()
+                    .map(JsValue::to_display_string)
+                    .unwrap_or_default();
+                let trimmed = truncate_utf8_bytes(&raw, 512).to_owned();
+                host.push_deferral_action(DeferralAction {
+                    token,
+                    kind: DeferralKind::Done(Some(trimmed)),
+                });
+                Ok(JsValue::Null)
+            }
+            JsHostFunc::DeferralDefer(token) => {
+                host.push_deferral_action(DeferralAction {
+                    token,
+                    kind: DeferralKind::Defer,
+                });
+                Ok(JsValue::Null)
+            }
+            JsHostFunc::DeferralUpdate(token) => {
+                let raw = args
+                    .first()
+                    .map(JsValue::to_display_string)
+                    .unwrap_or_default();
+                let trimmed = truncate_utf8_bytes(&raw, 512).to_owned();
+                host.push_deferral_action(DeferralAction {
+                    token,
+                    kind: DeferralKind::Update(trimmed),
+                });
+                Ok(JsValue::Null)
+            }
+            JsHostFunc::DeferralDone(token) => {
+                let reason = match args.first() {
+                    None | Some(JsValue::Null) => None,
+                    Some(val) => {
+                        let s = val.to_display_string();
+                        let clean = truncate_utf8_bytes(s.trim(), 512).to_owned();
+                        if clean.is_empty() {
+                            None
+                        } else {
+                            Some(clean)
+                        }
+                    }
+                };
+                host.push_deferral_action(DeferralAction {
+                    token,
+                    kind: DeferralKind::Done(reason),
+                });
+                Ok(JsValue::Null)
+            }
+        }
     }
 
     fn builtin_get_kvp_string(
@@ -1859,7 +2024,9 @@ fn json_stringify_bounded(
         return Err("JSON nesting depth exceeded".to_owned());
     }
     match val {
-        JsValue::Null | JsValue::Func(_) => push_json_bounded(out, "null", max_bytes),
+        JsValue::Null | JsValue::Func(_) | JsValue::HostFunc(_) => {
+            push_json_bounded(out, "null", max_bytes)
+        }
         JsValue::Bool(b) => push_json_bounded(out, if *b { "true" } else { "false" }, max_bytes),
         JsValue::Int(n) => push_json_bounded(out, &n.to_string(), max_bytes),
         JsValue::Float(f) => {

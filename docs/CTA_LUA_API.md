@@ -96,7 +96,7 @@ Reads a string ConVar value by name, returning defaultValue if unset.
 
 | Parameter | Type | Description |
 |---|---|---|
-| `name` | `string` | ConVar key (1..=64 ASCII [A-Za-z0-9_.:-]). |
+| `name` | `string` | ConVar key (1..=128 ASCII [A-Za-z0-9_.:-]). |
 | `defaultValue` | `string` | Fallback string returned when the ConVar is not set. |
 
 ```lua
@@ -109,37 +109,74 @@ Reads an integer ConVar value by name, returning defaultValue if unset or non-nu
 
 | Parameter | Type | Description |
 |---|---|---|
-| `name` | `string` | ConVar key (1..=64 ASCII [A-Za-z0-9_.:-]). |
+| `name` | `string` | ConVar key (1..=128 ASCII [A-Za-z0-9_.:-]). |
 | `defaultValue` | `integer` | Fallback integer returned when the ConVar is unset or unparseable. |
 
 ```lua
 local maxPlayers = GetConvarInt('sv_maxclients', 64)
 ```
 
-### `SetConvar(name: string, value: string) -> boolean` (`server`)
+### `SetConvar(name: string, value: string) -> nil` (`server`)
 
-Sets a server-only ConVar (max 64 B key, 512 B value, 256 ConVars total). Returns nil on client VMs.
+Sets a server-only ConVar (max 128 B key, 4096 B value, no NUL/CRLF, 512 ConVars total). Never replicated to clients; nil on client VMs.
 
 | Parameter | Type | Description |
 |---|---|---|
-| `name` | `string` | ConVar key (1..=64 ASCII [A-Za-z0-9_.:-]). |
-| `value` | `string` | ConVar string value (<= 512 bytes). |
+| `name` | `string` | ConVar key (1..=128 ASCII [A-Za-z0-9_.:-]). |
+| `value` | `string` | ConVar string value (<= 4096 bytes, no NUL/CRLF). |
 
 ```lua
 SetConvar('sv_economy_tax', '5')
 ```
 
-### `SetConvarReplicated(name: string, value: string) -> boolean` (`server`)
+### `SetConvarReplicated(name: string, value: string) -> nil` (`server`)
 
-Sets a server-authoritative ConVar marked for replication to clients (max 64 B key, 512 B value). Returns nil on client VMs.
+Sets a server-authoritative ConVar replicated to clients via GlobalState['__convar:<key>'] (max 128 B key, 4096 B value). Nil on client VMs.
 
 | Parameter | Type | Description |
 |---|---|---|
-| `name` | `string` | ConVar key (1..=64 ASCII [A-Za-z0-9_.:-]). |
-| `value` | `string` | Replicated string value (<= 512 bytes). |
+| `name` | `string` | ConVar key (1..=128 ASCII [A-Za-z0-9_.:-]). |
+| `value` | `string` | Replicated string value (<= 4096 bytes, no NUL/CRLF). |
 
 ```lua
 SetConvarReplicated('sv_rp_mode', 'strict')
+```
+
+### `SetConvarServerInfo(name: string, value: string) -> nil` (`server`)
+
+Sets a server-info metadata ConVar (`sets`, max 128 B key, 4096 B value). Nil on client VMs.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `name` | `string` | ConVar key (1..=128 ASCII [A-Za-z0-9_.:-]). |
+| `value` | `string` | Server info string value (<= 4096 bytes, no NUL/CRLF). |
+
+```lua
+SetConvarServerInfo('sv_project_name', 'AmericasM RP')
+```
+
+### `SetGameType(name: string) -> nil` (`server`)
+
+Sets the server `gametype` ServerInfo ConVar reflected in server info and masterlist heartbeats. Nil on client VMs.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `name` | `string` | Game mode / gametype label (<= 4096 bytes, no NUL/CRLF). |
+
+```lua
+SetGameType('Roleplay')
+```
+
+### `SetMapName(name: string) -> nil` (`server`)
+
+Sets the server `mapname` ServerInfo ConVar reflected in server info and masterlist heartbeats. Nil on client VMs.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `name` | `string` | Map name label (<= 4096 bytes, no NUL/CRLF). |
+
+```lua
+SetMapName('Vice City')
 ```
 
 ## Database
@@ -240,6 +277,21 @@ Atomically transfers a positive integer amount between two connected players on 
 
 ```lua
 local ok, fromBal, toBal = TransferPlayerMoney(src, target, 'bank', 1500)
+```
+
+## EntityAuthority
+
+### `SetEntityOrphanMode(netId: integer, mode: integer) -> nil` (`server`)
+
+Configures the server-authoritative orphan retention policy for a replicated entity (`0` = DeleteWhenNotRelevant, `1` = DeleteOnOwnerDisconnect, `2` = KeepEntity). Nil on client VMs.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `netId` | `integer` | Network entity ID (`NetEntityId`). |
+| `mode` | `integer` | Orphan mode (`0` = DeleteWhenNotRelevant, `1` = DeleteOnOwnerDisconnect, `2` = KeepEntity). |
+
+```lua
+SetEntityOrphanMode(vehNetId, 2)
 ```
 
 ## Events
@@ -364,6 +416,131 @@ Returns true on the tick an edge-triggered gameplay control (`E`, `G`, `L`, `Tab
 
 ```lua
 if IsControlJustPressed('E') then TriggerServerEvent('garage:open') end
+```
+
+## KVP
+
+### `GetResourceKvpString(key: string) -> string|nil` (`shared`)
+
+Reads a persistent string KVP value owned strictly by the calling resource, or nil if unset.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `key` | `string` | KVP key (1..=128 bytes, no NUL). |
+
+```lua
+local theme = GetResourceKvpString('ui:theme')
+```
+
+### `GetResourceKvpInt(key: string) -> integer` (`shared`)
+
+Reads a persistent integer KVP value owned strictly by the calling resource (returns 0 if unset).
+
+| Parameter | Type | Description |
+|---|---|---|
+| `key` | `string` | KVP key (1..=128 bytes, no NUL). |
+
+```lua
+local visits = GetResourceKvpInt('stats:visits')
+```
+
+### `GetResourceKvpFloat(key: string) -> number` (`shared`)
+
+Reads a persistent floating-point KVP value owned strictly by the calling resource (returns 0.0 if unset).
+
+| Parameter | Type | Description |
+|---|---|---|
+| `key` | `string` | KVP key (1..=128 bytes, no NUL). |
+
+```lua
+local vol = GetResourceKvpFloat('audio:volume')
+```
+
+### `SetResourceKvp(key: string, value: string) -> nil` (`shared`)
+
+Stores a persistent string KVP entry strictly namespaced to the calling resource (max 128 B key, 64 KiB value; server SQLite WAL / client isolated <data-mp>\kvp\).
+
+| Parameter | Type | Description |
+|---|---|---|
+| `key` | `string` | KVP key (1..=128 bytes, no NUL). |
+| `value` | `string` | String value (<= 64 KiB, no NUL). |
+
+```lua
+SetResourceKvp('ui:theme', 'dark')
+```
+
+### `SetResourceKvpInt(key: string, value: integer) -> nil` (`shared`)
+
+Stores a persistent 64-bit integer KVP entry strictly namespaced to the calling resource.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `key` | `string` | KVP key (1..=128 bytes, no NUL). |
+| `value` | `integer` | Signed 64-bit integer value. |
+
+```lua
+SetResourceKvpInt('stats:visits', 42)
+```
+
+### `SetResourceKvpFloat(key: string, value: number) -> nil` (`shared`)
+
+Stores a persistent finite floating-point KVP entry strictly namespaced to the calling resource.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `key` | `string` | KVP key (1..=128 bytes, no NUL). |
+| `value` | `number` | Finite floating-point number. |
+
+```lua
+SetResourceKvpFloat('audio:volume', 0.75)
+```
+
+### `DeleteResourceKvp(key: string) -> boolean` (`shared`)
+
+Deletes a persistent KVP entry owned by the calling resource. Returns true if the key existed.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `key` | `string` | KVP key (1..=128 bytes, no NUL). |
+
+```lua
+DeleteResourceKvp('ui:theme')
+```
+
+### `StartFindKvp(prefix: string) -> integer` (`shared`)
+
+Starts a per-resource KVP prefix scan and returns a handle (>= 1). Capped at 32 active handles per resource.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `prefix` | `string` | Key prefix filter (empty string matches all keys in the calling resource). |
+
+```lua
+local h = StartFindKvp('ui:')
+```
+
+### `FindKvp(handle: integer) -> string|nil` (`shared`)
+
+Advances a per-resource KVP find handle and returns the next matching key, or nil when exhausted.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `handle` | `integer` | Iterator handle returned by StartFindKvp. |
+
+```lua
+local key = FindKvp(h)
+```
+
+### `EndFindKvp(handle: integer) -> boolean` (`shared`)
+
+Closes a per-resource KVP find handle and releases its slot.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `handle` | `integer` | Iterator handle returned by StartFindKvp. |
+
+```lua
+EndFindKvp(h)
 ```
 
 ## NUI
@@ -506,6 +683,18 @@ Returns the verified persistent Ed25519 `cta:<hex>` identity string for a connec
 
 ```lua
 local ctaId = GetPlayerIdentifier(source)
+```
+
+### `GetPlayerIdentifiers(playerId: integer) -> string[]` (`server`)
+
+Returns an array of all verified identifiers for a connected player: the primary `cta:<hex>` Ed25519 identity followed by any verified federated identity tokens (`discord:...`, `steam:...`, `github:...`, `sso:...`).
+
+| Parameter | Type | Description |
+|---|---|---|
+| `playerId` | `integer` | Connected player ID (`1..=65535`). |
+
+```lua
+local ids = GetPlayerIdentifiers(source)
 ```
 
 ### `GetPlayerCoords(playerId?: integer) -> number?, number?, number?` (`shared`)
@@ -1113,6 +1302,34 @@ RP proximity chat (/me, /do, /ooc, /players, /id, /pos) & synced emotes (/e, /st
 | Export | Signature | Returns | Description |
 |---|---|---|---|
 | `exports["americasm-chat"].getChatHistoryCount` | `()` | `integer` | Returns number of cached client chat/RP messages. |
+
+### `americasm-compat-fivem` (`v3.0.0`)
+
+Opt-in clean-room Lua 5.4 compatibility adapter providing ergonomic shims and non-destructive aliases for RP scripts migrating to AmericasM
+
+#### Server Exports
+
+| Export | Signature | Returns | Description |
+|---|---|---|---|
+| `exports["americasm-compat-fivem"].GetPlayers` | `()` | `integer[]` | Returns an ordered list of currently connected player IDs tracked by the compat adapter. |
+| `exports["americasm-compat-fivem"].GetPlayerIdentifier` | `(src: integer)` | `string?` | Returns the verified Ed25519 cta:<hex> identity for a connected player. |
+| `exports["americasm-compat-fivem"].GetPlayerIdentifiers` | `(src: integer)` | `string[]` | Returns a list containing the player's verified cta:<hex> identity (empty if offline). |
+| `exports["americasm-compat-fivem"].IsAceAllowed` | `(src: integer, object: string)` | `boolean` | Evaluates native AmericasM ACE permission for a player ID and permission object. |
+| `exports["americasm-compat-fivem"].SetEntityOrphanMode` | `(netId: integer, mode: integer)` | `boolean` | Sets the server-authoritative orphan mode (0/1/2) for a replicated entity. |
+| `exports["americasm-compat-fivem"].SetGameType` | `(name: string)` | `boolean` | Sets the server gametype ServerInfo ConVar. |
+| `exports["americasm-compat-fivem"].SetMapName` | `(name: string)` | `boolean` | Sets the server mapname ServerInfo ConVar. |
+| `exports["americasm-compat-fivem"].OnPlayerConnecting` | `(handler: function)` | `boolean` | Registers a playerConnecting handler with normalized deferrals (defer/update/done). |
+| `exports["americasm-compat-fivem"].SafeExport` | `(resourceName: string, exportName: string, ...: any)` | `boolean, any` | Invokes another resource's export inside pcall and returns (ok, resultOrError). |
+
+#### Client Exports
+
+| Export | Signature | Returns | Description |
+|---|---|---|---|
+| `exports["americasm-compat-fivem"].GetPlayerPed` | `(playerId?: integer)` | `integer` | Returns a clean-room ped handle for the local player (-1 or omitted) or specified player ID. |
+| `exports["americasm-compat-fivem"].IsEntityDead` | `(entity: integer)` | `boolean` | Returns true if the specified entity handle is dead. |
+| `exports["americasm-compat-fivem"].IsPedDeadOrDying` | `(ped: integer, checkMelee?: boolean)` | `boolean` | Returns true if the specified ped handle is dead or dying. |
+| `exports["americasm-compat-fivem"].IsPlayerDead` | `(playerId?: integer)` | `boolean` | Returns true if the specified player (-1 or omitted for local player) is dead. |
+| `exports["americasm-compat-fivem"].SafeExport` | `(resourceName: string, exportName: string, ...: any)` | `boolean, any` | Invokes another resource's client export inside pcall and returns (ok, resultOrError). |
 
 ### `americasm-death-respawn` (`v2.0.0`)
 

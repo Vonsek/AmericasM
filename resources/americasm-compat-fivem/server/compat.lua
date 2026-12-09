@@ -132,6 +132,70 @@ function Compat.SetConvarServerInfo(key, value)
     return true
 end
 
+--- Sets the server-authoritative orphan retention mode (0/1/2) for a replicated entity.
+function Compat.SetEntityOrphanMode(netId, mode)
+    local nid = tonumber(netId)
+    local m = tonumber(mode)
+    if not nid or nid <= 0 or not m then
+        return false
+    end
+    m = math.floor(m)
+    if m < 0 or m > 2 then
+        return false
+    end
+    if type(SetEntityOrphanMode) == "function" then
+        SetEntityOrphanMode(math.floor(nid), m)
+        return true
+    end
+    return false
+end
+
+--- Sets the server `gametype` ServerInfo metadata ConVar.
+function Compat.SetGameType(name)
+    if type(name) ~= "string" then
+        return false
+    end
+    if type(SetGameType) == "function" then
+        SetGameType(name)
+        return true
+    end
+    return Compat.SetConvarServerInfo("gametype", name)
+end
+
+--- Sets the server `mapname` ServerInfo metadata ConVar.
+function Compat.SetMapName(name)
+    if type(name) ~= "string" then
+        return false
+    end
+    if type(SetMapName) == "function" then
+        SetMapName(name)
+        return true
+    end
+    return Compat.SetConvarServerInfo("mapname", name)
+end
+
+--- Registers a `playerConnecting` handler with guaranteed `deferrals` (`defer`, `update`, `done`)
+--- normalization while preserving backward compatibility for handlers that never call `defer()`.
+function Compat.OnPlayerConnecting(handler)
+    if type(handler) ~= "function" or type(AddEventHandler) ~= "function" then
+        return false
+    end
+    AddEventHandler("playerConnecting", function(playerName, setKickReason, deferrals, ctaId)
+        local kickFn = type(setKickReason) == "function" and setKickReason or function(_reason) end
+        local def = type(deferrals) == "table" and deferrals or {
+            defer = function() end,
+            update = function(_msg) end,
+            done = function(reason)
+                if type(reason) == "string" and reason ~= "" then
+                    kickFn(reason)
+                end
+            end,
+        }
+        handler(playerName, kickFn, def, ctaId)
+    end)
+    return true
+end
+
 -- Register non-destructive server global aliases for Compat.InstallGlobals()
 Compat._registerSideInstaller(function(installIfMissing)
     local added = {}
@@ -153,6 +217,15 @@ Compat._registerSideInstaller(function(installIfMissing)
     if installIfMissing("SetConvarServerInfo", Compat.SetConvarServerInfo) then
         added[#added + 1] = "SetConvarServerInfo"
     end
+    if installIfMissing("SetEntityOrphanMode", Compat.SetEntityOrphanMode) then
+        added[#added + 1] = "SetEntityOrphanMode"
+    end
+    if installIfMissing("SetGameType", Compat.SetGameType) then
+        added[#added + 1] = "SetGameType"
+    end
+    if installIfMissing("SetMapName", Compat.SetMapName) then
+        added[#added + 1] = "SetMapName"
+    end
     return added
 end)
 
@@ -162,5 +235,9 @@ if type(exports) == "function" or type(exports) == "table" then
     exports("GetPlayerIdentifier", Compat.GetPlayerIdentifier)
     exports("GetPlayerIdentifiers", Compat.GetPlayerIdentifiers)
     exports("IsAceAllowed", Compat.IsAceAllowed)
+    exports("SetEntityOrphanMode", Compat.SetEntityOrphanMode)
+    exports("SetGameType", Compat.SetGameType)
+    exports("SetMapName", Compat.SetMapName)
+    exports("OnPlayerConnecting", Compat.OnPlayerConnecting)
     exports("SafeExport", Compat.SafeExport)
 end

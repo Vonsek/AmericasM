@@ -876,11 +876,204 @@ struct RemoteAvatar {
     last_heading: f32,
     last_portal_pos: [f32; 3],
     loco: crate::locomotion::RemotePedLocoState,
+    anim_graph_loco: AnimGraphLocoState,
+    spawned_at: Instant,
+    ticks_since_spawn: u8,
     last_update: Instant,
     ai_configured: bool,
     equipped_weapon: u32,
     seated_veh: Option<(NetEntityId, i8)>,
     downed: bool,
+}
+
+/// ECS Component 51 (`0x33`) slot index holding the ped lethal death flag.
+pub const PED_COMP_DEATH_SLOT: usize = 51;
+
+/// Byte offset inside ECS Component 51 (`0x33`) for the lethal death state flag (`u8 != 0`).
+pub const PED_COMP_DEATH_FLAG_OFF: usize = 0xbf4;
+
+/// Number of initial ticks after remote ped spawn during which position overwrites are skipped
+/// so RAGE9 finishes initial visibility/draw registration cleanly.
+pub const REMOTE_PED_SPAWN_GRACE_TICKS: u8 = 2;
+
+/// Maximum wall-clock duration of the remote ped spawn-visibility grace window.
+pub const REMOTE_PED_SPAWN_GRACE_DURATION: Duration = Duration::from_millis(200);
+
+/// RAGE9 `CPedCreationParams` kind byte (`+0x08`) for MetaPed streamed variation spawns.
+pub const PED_CREATE_KIND_METAPED: u8 = 6;
+
+/// RAGE9 `CPedCreationParams` kind byte (`+0x08`) for default-dressed non-MetaPed spawns.
+pub const PED_CREATE_KIND_DRESSED: u8 = 0x22;
+
+/// Exponential smoothing rate (`s^-1`) for the direct animation-graph locomotion fallback.
+pub const ANIM_GRAPH_SPEED_FOLLOW: f32 = 4.0;
+
+/// Animation-graph locomotion state constant: standing idle.
+pub const ANIM_GRAPH_STATE_STANDING: u32 = 1;
+
+/// Animation-graph locomotion state constant: moving (walk/run/sprint).
+pub const ANIM_GRAPH_STATE_MOVING: u32 = 2;
+
+/// Minimum smoothed horizontal speed (`m/s`) to enter `ANIM_GRAPH_STATE_MOVING`.
+pub const ANIM_GRAPH_MOVING_THRESHOLD_MPS: f32 = 0.20;
+
+/// Number of entries in RAGE9's 16-slot animation-graph parameter hash table.
+pub const ANIM_GRAPH_HASH_SLOTS: usize = 16;
+
+/// Byte stride of each entry in the 16-slot animation-graph parameter hash table.
+pub const ANIM_GRAPH_SLOT_STRIDE: usize = 16;
+
+/// Exponentially smoothed animation-graph locomotion fallback state for remote peds.
+///
+/// Guarantees remote peds never T-pose or ice-skate after a hard teleport/snap or when
+/// native task pool allocation fails.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AnimGraphLocoState {
+    pub smoothed_speed: f32,
+    pub loco_state: u32,
+}
+
+impl Default for AnimGraphLocoState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AnimGraphLocoState {
+    /// Creates an idle standing animation-graph locomotion state.
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            smoothed_speed: 0.0,
+            loco_state: ANIM_GRAPH_STATE_STANDING,
+        }
+    }
+
+    /// Resets smoothed speed to zero and returns to standing idle.
+    #[inline]
+    pub fn reset(&mut self) {
+        self.smoothed_speed = 0.0;
+        self.loco_state = ANIM_GRAPH_STATE_STANDING;
+    }
+
+    /// Advances the exponential speed follower (`SPEED_FOLLOW = 4.0`) by `dt_s` seconds
+    /// toward `target_speed_mps` and returns `(smoothed_speed, loco_state)`.
+    pub fn step(&mut self, target_speed_mps: f32, dt_s: f32) -> (f32, u32) {
+        let target = if target_speed_mps.is_finite() {
+            target_speed_mps.clamp(0.0, 15.0)
+        } else {
+            0.0
+        };
+        let dt = if dt_s.is_finite() {
+            dt_s.clamp(0.0, 0.25)
+        } else {
+            0.0
+        };
+        let alpha = 1.0 - (-ANIM_GRAPH_SPEED_FOLLOW * dt).exp();
+        self.smoothed_speed += (target - self.smoothed_speed) * alpha;
+        if !self.smoothed_speed.is_finite() || self.smoothed_speed < 0.001 {
+            self.smoothed_speed = 0.0;
+        }
+        self.loco_state = if self.smoothed_speed >= ANIM_GRAPH_MOVING_THRESHOLD_MPS {
+            ANIM_GRAPH_STATE_MOVING
+        } else {
+            ANIM_GRAPH_STATE_STANDING
+        };
+        (self.smoothed_speed, self.loco_state)
+    }
+}
+
+/// Returns `true` while a freshly spawned remote ped is still inside its spawn-visibility
+/// grace window (avoiding frame-0 position overwrites before RAGE9 renders the ped).
+#[inline]
+pub fn is_in_spawn_visibility_grace(
+    spawned_at: Instant,
+    now: Instant,
+    ticks_since_spawn: u8,
+) -> bool {
+    ticks_since_spawn < REMOTE_PED_SPAWN_GRACE_TICKS
+        && now.saturating_duration_since(spawned_at) < REMOTE_PED_SPAWN_GRACE_DURATION
+}
+
+/// Selects the `CPedCreationParams` kind byte (`+0x08`):
+/// preserves our verified MetaPed pipeline (`6`) whenever `var12` carries variation data,
+/// and falls back to `KIND_DRESSED` (`0x22`) when `var12` is empty/all-zero.
+#[inline]
+pub fn select_ped_create_kind(var12: &[u8; 12]) -> u8 {
+    if var12.iter().any(|&b| b != 0) {
+        PED_CREATE_KIND_METAPED
+    } else {
+        PED_CREATE_KIND_DRESSED
+    }
+}
+
+/// Walks a RAGE9 16-slot animation-graph parameter hash table via [`crate::process_mem::ProcessMemory`]
+/// and returns the value address (`slot + 0x04`) for `key_hash` if present and readable.
+pub fn find_anim_graph_param_slot<M: crate::process_mem::ProcessMemory>(
+    mem: &M,
+    table_base: usize,
+    key_hash: u32,
+) -> Option<usize> {
+    if !is_plausible_user_ptr(table_base) || key_hash == 0 {
+        return None;
+    }
+    for slot in 0..ANIM_GRAPH_HASH_SLOTS {
+        let entry_addr = table_base.checked_add(slot * ANIM_GRAPH_SLOT_STRIDE)?;
+        let slot_key = mem.read_u32(entry_addr)?;
+        if slot_key == key_hash {
+            return entry_addr.checked_add(4);
+        }
+    }
+    None
+}
+
+/// Reads a ped's ECS Component 51 (`0x33`) lethal death flag (`+0xbf4`) through
+/// [`crate::process_mem::ProcessMemory`] using our AOB-resolved `ped_comp_stride`,
+/// `ped_comp_map`, and `ped_comp_pools` globals.
+///
+/// Crash-proof: returns `None` on missing AOBs, invalid ped handle, unmapped slot (`0xffff`),
+/// or any unreadable pointer/page.
+pub fn read_ped_ecs_death_flag<M: crate::process_mem::ProcessMemory>(
+    mem: &M,
+    base: usize,
+    ext: &ResolvedExtendedSync,
+    ped_handle: u32,
+) -> Option<bool> {
+    let (Some(stride_rva), Some(map_rva), Some(pools_rva)) =
+        (ext.ped_comp_stride, ext.ped_comp_map, ext.ped_comp_pools)
+    else {
+        return None;
+    };
+    if !is_plausible_user_ptr(base) || !is_valid_ped_handle(ped_handle) {
+        return None;
+    }
+    let ped_idx = (ped_handle & 0x1_ffff) as usize;
+    let stride = mem.read_u32(base.checked_add(stride_rva)?)? as usize;
+    if stride <= PED_COMP_DEATH_SLOT {
+        return None;
+    }
+    let map_ptr = untag_ptr(mem.read_u64(base.checked_add(map_rva)?)?);
+    let pools_ptr = untag_ptr(mem.read_u64(base.checked_add(pools_rva)?)?);
+    if !is_plausible_user_ptr(map_ptr) || !is_plausible_user_ptr(pools_ptr) {
+        return None;
+    }
+    let map_off = ped_idx
+        .checked_mul(stride)?
+        .checked_add(PED_COMP_DEATH_SLOT)?
+        .checked_mul(2)?;
+    let comp_idx = mem.read_u16(map_ptr.checked_add(map_off)?)?;
+    if comp_idx == 0xffff {
+        return None;
+    }
+    let pool_entry = pools_ptr.checked_add(PED_COMP_DEATH_SLOT * 16)?;
+    let pool_base = untag_ptr(mem.read_u64(pool_entry)?);
+    let elem_size = mem.read_u64(pool_entry.checked_add(8)?)? as usize;
+    if !is_plausible_user_ptr(pool_base) || elem_size <= PED_COMP_DEATH_FLAG_OFF {
+        return None;
+    }
+    let comp_ptr = pool_base.checked_add(usize::from(comp_idx).checked_mul(elem_size)?)?;
+    let flag = mem.read_u8(comp_ptr.checked_add(PED_COMP_DEATH_FLAG_OFF)?)?;
+    Some(flag != 0)
 }
 
 /// One timestamped 6-DOF vehicle snapshot stored in [`VehicleInterpBuffer`].
@@ -1119,6 +1312,16 @@ struct PendingLocalModelSwap {
 
 /// Standalone remote-ped, remote-vehicle 6-DOF, local teleport/model-swap, and clock/weather
 /// synchronizer for `americasm.asi`.
+/// Minimum cooldown (`1500 ms`) between consecutive local ped `engine_destroy_ped` +
+/// `CGame::CreatePlayer` swaps to prevent rapid back-to-back destroy/recreate crashes.
+pub const LOCAL_MODEL_SWAP_COOLDOWN: Duration = Duration::from_millis(1500);
+
+/// Returns `true` when `now` is still within [`LOCAL_MODEL_SWAP_COOLDOWN`] of `last_swap_at`.
+#[inline]
+pub fn is_local_model_swap_cooling_down(last_swap_at: Option<Instant>, now: Instant) -> bool {
+    last_swap_at.is_some_and(|t| now.saturating_duration_since(t) < LOCAL_MODEL_SWAP_COOLDOWN)
+}
+
 #[derive(Default)]
 pub struct StandaloneWorldSync {
     avatars: HashMap<PlayerId, RemoteAvatar>,
@@ -1129,6 +1332,7 @@ pub struct StandaloneWorldSync {
     veh_spawn_cooldown: HashMap<NetEntityId, Instant>,
     promoted_local_vehs: HashMap<usize, Instant>,
     pending_local_swap: Option<PendingLocalModelSwap>,
+    last_local_swap_at: Option<Instant>,
     env: EnvSyncState,
     pending_doors: Vec<DoorState>,
     applied_doors: HashMap<u32, DoorState>,
@@ -1425,6 +1629,7 @@ impl StandaloneWorldSync {
     ) -> bool {
         let Some(ws) = title.world_sync else {
             self.pending_local_swap = None;
+        self.last_local_swap_at = None;
             return false;
         };
         let Some(mut swap) = self.pending_local_swap.take() else {
@@ -1480,6 +1685,12 @@ impl StandaloneWorldSync {
             return false;
         }
 
+        // Step 3b: Enforce 1500 ms minimum cooldown between consecutive destroy+recreate swaps.
+        if is_local_model_swap_cooling_down(self.last_local_swap_at, now) {
+            self.pending_local_swap = Some(swap);
+            return false;
+        }
+
         let local_player_addr = title.base + title.resolved.local_player;
         let old_player = read_usize_safe(local_player_addr)
             .map(|p| untag_ptr(p as u64))
@@ -1495,6 +1706,10 @@ impl StandaloneWorldSync {
             sanitize_f32(local_pos[2]),
             0.0,
         ]);
+        // Unfreeze physics right before destroying `old_player` so a frozen Character Creator
+        // ped never leaves dangling physics state during `engine_destroy_ped`.
+        let _ = unsafe { Self::set_local_ped_frozen(title, old_player, false) };
+        self.last_local_swap_at = Some(now);
         unsafe { engine_destroy_ped(title.base, &ws, old_player) };
         if read_usize_safe(local_player_addr).unwrap_or(1) != 0 {
             unsafe { engine_ped_model_release(title.base, &ws, &mut swap.req) };
@@ -1844,6 +2059,7 @@ impl StandaloneWorldSync {
         self.veh_spawn_cooldown.clear();
         self.promoted_local_vehs.clear();
         self.pending_local_swap = None;
+        self.last_local_swap_at = None;
         self.pending_doors.clear();
         self.applied_doors.clear();
         self.pending_anims.clear();
@@ -1962,6 +2178,9 @@ impl StandaloneWorldSync {
                             loco: crate::locomotion::RemotePedLocoState::with_initial_heading(
                                 st.heading,
                             ),
+                            anim_graph_loco: AnimGraphLocoState::new(),
+                            spawned_at: now,
+                            ticks_since_spawn: 0,
                             last_update: now,
                             ai_configured,
                             equipped_weapon: 0,
@@ -2056,6 +2275,14 @@ impl StandaloneWorldSync {
                 .clamp(0.004, 0.12);
             av.last_update = now;
 
+            // Spawn-visibility grace window: avoid overwriting a freshly spawned remote ped's
+            // position on frame 0/1 so RAGE9 finishes initial draw registration cleanly.
+            if is_in_spawn_visibility_grace(av.spawned_at, now, av.ticks_since_spawn) {
+                av.ticks_since_spawn = av.ticks_since_spawn.saturating_add(1);
+                continue;
+            }
+            av.ticks_since_spawn = av.ticks_since_spawn.saturating_add(1);
+
             // Ground-Z preservation: keep grounded Z within 2.5 m so feet stay planted.
             let engine_pos = read_entity_pos(av.ped_ptr).unwrap_or(av.last_pos);
             let (final_z, z_snapped) = resolve_on_foot_ground_z(engine_pos[2], st.pos[2]);
@@ -2104,6 +2331,17 @@ impl StandaloneWorldSync {
                         engine_set_ped_heading(base, ws, av.ped_ptr, heading);
                     }
                     write_ped_velocity(base, ext, av.handle, [0.0, 0.0, 0.0], true);
+                    av.anim_graph_loco.reset();
+                    unsafe {
+                        apply_anim_graph_locomotion_fallback(
+                            base,
+                            ext,
+                            av.handle,
+                            &mut av.anim_graph_loco,
+                            st.vel,
+                            dt_s,
+                        );
+                    }
                     av.last_pos = pos;
                     av.last_heading = heading;
                     av.last_portal_pos = pos;
@@ -2190,6 +2428,16 @@ impl StandaloneWorldSync {
                                 av.handle,
                                 blended_net_vel,
                                 write_vel_z,
+                            );
+                        }
+                        unsafe {
+                            apply_anim_graph_locomotion_fallback(
+                                base,
+                                ext,
+                                av.handle,
+                                &mut av.anim_graph_loco,
+                                blended_net_vel,
+                                dt_s,
                             );
                         }
                         av.last_pos = fallback_pos;
@@ -3285,7 +3533,7 @@ unsafe fn engine_spawn_ped(
 
     params.write_u16(0x00, 1); // popType = POPTYPE_MISSION
     params.write_u32(0x04, 7); // ownedBy = script/mission
-    params.write_u8(0x08, 6);
+    params.write_u8(0x08, select_ped_create_kind(var12));
     params.write_u8(0x09, 0);
     params.write_bytes(0x54, var12);
     params.write_u8(0x60, 1);
@@ -4148,6 +4396,45 @@ pub unsafe fn engine_read_ped_dead_threshold(
     if v.is_finite() { v } else { 100.0 }
 }
 
+/// Applies a safe, `ProcessMemory`-guarded animation-graph locomotion speed fallback
+/// via AOB-resolved `ped_comp_motion_data` when task allocation fails or after a hard snap,
+/// preventing remote peds from T-posing or ice-skating.
+unsafe fn apply_anim_graph_locomotion_fallback(
+    base: usize,
+    ext: &ResolvedExtendedSync,
+    ped_handle: u32,
+    anim_state: &mut AnimGraphLocoState,
+    target_vel: [f32; 3],
+    dt_s: f32,
+) {
+    let speed_mps = target_vel[0].hypot(target_vel[1]);
+    let (smoothed_speed, _loco_state) = anim_state.step(speed_mps, dt_s);
+    let (blend_ratio, _) = crate::locomotion::speed_to_move_blend_ratio(smoothed_speed);
+    let Some(motion_rva) = ext.ped_comp_motion_data else {
+        return;
+    };
+    if !is_plausible_user_ptr(base) || !is_valid_ped_handle(ped_handle) {
+        return;
+    }
+    type GetMotionDataFn = unsafe extern "C" fn(u32) -> usize;
+    let get_motion: GetMotionDataFn = unsafe { std::mem::transmute(base + motion_rva) };
+    let motion_ptr = untag_ptr(unsafe { get_motion(ped_handle) } as u64);
+    if !is_plausible_user_ptr(motion_ptr) {
+        return;
+    }
+    // Verify `motion_ptr` is readable through `SelfProcessMemory` and writable before
+    // updating the desired move-blend ratio (`+0x18` in `CPedMotionData`).
+    use crate::process_mem::ProcessMemory as _;
+    let mem = crate::process_mem::SelfProcessMemory::new();
+    let desired_blend_addr = motion_ptr.wrapping_add(0x18);
+    if mem.read_f32(desired_blend_addr).is_some()
+        && crate::discovery::is_writable_range(desired_blend_addr, 4)
+    {
+        // SAFETY: verified readable via `ReadProcessMemory` and writable via `VirtualQuery`.
+        unsafe { (desired_blend_addr as *mut f32).write_unaligned(blend_ratio.clamp(0.0, 3.0)) };
+    }
+}
+
 /// Returns `true` when AOB-resolved `entity_is_dead_or_fatal` reports `ped` as dead/fatal.
 ///
 /// # Safety
@@ -4166,6 +4453,27 @@ pub unsafe fn engine_is_ped_dead_or_fatal(
     type IsDeadFn = unsafe extern "C" fn(*const u8) -> u8;
     let f: IsDeadFn = unsafe { std::mem::transmute(base + rva) };
     unsafe { f(ped as *const u8) != 0 }
+}
+
+/// Enhanced death check combining read-only ECS Component 51 (`0x33`, `+0xbf4`) detection
+/// with the AOB-resolved `entity_is_dead_or_fatal` fallback.
+///
+/// # Safety
+/// Must run on the main script tick thread with a valid `ped` pointer.
+pub unsafe fn engine_is_ped_dead_or_fatal_with_ecs(
+    base: usize,
+    ext: &ResolvedExtendedSync,
+    cv: &ResolvedCombatVehicleSync,
+    ped: usize,
+    ped_handle: Option<u32>,
+) -> bool {
+    if let Some(handle) = ped_handle
+        && read_ped_ecs_death_flag(&crate::process_mem::SelfProcessMemory::new(), base, ext, handle)
+            == Some(true)
+    {
+        return true;
+    }
+    unsafe { engine_is_ped_dead_or_fatal(base, cv, ped) }
 }
 
 /// Applies authoritative server health to `ped` via AOB-resolved `ped_set_health` using the

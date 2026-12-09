@@ -14,6 +14,11 @@ Compat = {
     version = "3.0.0",
     resource = currentResource,
     _sideInstallers = {},
+    EntityOrphanMode = {
+        DeleteWhenNotRelevant = 0,
+        DeleteOnOwnerDisconnect = 1,
+        KeepEntity = 2,
+    },
 }
 
 -- ============================================================================

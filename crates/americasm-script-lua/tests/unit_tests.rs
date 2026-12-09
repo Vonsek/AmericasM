@@ -3795,3 +3795,86 @@ GlobalState.b_keys_csv = table.concat(bkeys, ",")
     let _ = fs::remove_dir_all(&dir_a);
     let _ = fs::remove_dir_all(&dir_b);
 }
+
+#[test]
+fn lua_set_entity_orphan_mode_gametype_mapname_and_client_isolation() {
+    use americasm_proto::NetEntityId;
+    use americasm_scripting::{
+        CONVAR_GAMETYPE, CONVAR_MAPNAME, ConVarScope, EntityOrphanMode, ServerWorldOp,
+    };
+
+    let host = InMemoryHostApi::new();
+    let (srv_dir, srv_bundle) = make_resource(
+        "compat_meta_srv",
+        "lua_compat_meta_srv",
+        r#"
+SetGameType("Freeroam")
+SetMapName("Leonida")
+SetEntityOrphanMode(77, 2)
+SetEntityOrphanMode(78, 1)
+SetEntityOrphanMode(0, 2)
+"#,
+    );
+    let mut srv_rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+    srv_rt.load_resource(&srv_bundle, &host).unwrap();
+
+    assert_eq!(host.get_convar(CONVAR_GAMETYPE).as_deref(), Some("Freeroam"));
+    assert_eq!(host.get_convar(CONVAR_MAPNAME).as_deref(), Some("Leonida"));
+    let scoped = host.convars_scoped_snapshot();
+    assert!(scoped.contains(&(
+        CONVAR_GAMETYPE.to_owned(),
+        "Freeroam".to_owned(),
+        ConVarScope::ServerInfo
+    )));
+    assert!(scoped.contains(&(
+        CONVAR_MAPNAME.to_owned(),
+        "Leonida".to_owned(),
+        ConVarScope::ServerInfo
+    )));
+
+    let ops = host.drain_world_ops();
+    assert_eq!(
+        ops,
+        vec![
+            ServerWorldOp::SetEntityOrphanMode {
+                net_id: NetEntityId(77),
+                mode: EntityOrphanMode::KeepEntity,
+            },
+            ServerWorldOp::SetEntityOrphanMode {
+                net_id: NetEntityId(78),
+                mode: EntityOrphanMode::DeleteOnOwnerDisconnect,
+            },
+        ]
+    );
+
+    // Client VM MUST NOT expose SetEntityOrphanMode, SetGameType, or SetMapName!
+    let cli_dir = std::env::temp_dir().join(format!(
+        "cta_lua_test_compat_meta_cli_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(cli_dir.join("client")).unwrap();
+    fs::write(
+        cli_dir.join("resource.toml"),
+        "[resource]\nname = \"lua_compat_meta_cli\"\nversion = \"1.0.0\"\n[scripts]\nclient = [\"client/main.lua\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        cli_dir.join("client/main.lua"),
+        r#"
+assert(SetEntityOrphanMode == nil, "SetEntityOrphanMode must be nil on client")
+assert(SetGameType == nil, "SetGameType must be nil on client")
+assert(SetMapName == nil, "SetMapName must be nil on client")
+"#,
+    )
+    .unwrap();
+    let cli_bundle = ResourceBundle::load_from_dir(&cli_dir).unwrap();
+    let mut cli_rt = LuaScriptRuntime::new(ScriptSide::Client, LuaSandboxConfig::default());
+    cli_rt.load_resource(&cli_bundle, &host).unwrap();
+
+    let _ = fs::remove_dir_all(&srv_dir);
+    let _ = fs::remove_dir_all(&cli_dir);
+}

@@ -687,8 +687,9 @@ impl ResourceManager {
     }
 
     /// Dispatches a server-side hook event (such as `OnSuspiciousAction`, `OnEntityCreating`,
-    /// `OnWeaponDamage`, or `playerConnecting`) and returns `true` if any Lua handler called
-    /// `CancelEvent()`. Fast-paths cleanly with zero allocations if no resources are running.
+    /// `OnWeaponDamage`, or `playerConnecting`) to running Lua and JS resources and returns `true`
+    /// if any Lua handler called `CancelEvent()`. Fast-paths cleanly with zero allocations if no
+    /// resources are running.
     pub fn dispatch_server_hook(
         &mut self,
         name: &str,
@@ -698,14 +699,32 @@ impl ResourceManager {
         if self.catalog.running().is_empty() {
             return Ok(false);
         }
-        self.runtime.dispatch_event_cancellable(
-            &ScriptEvent {
-                name: name.to_owned(),
-                source,
-                args,
-            },
-            &self.host,
-        )
+        let ev = ScriptEvent {
+            name: name.to_owned(),
+            source,
+            args,
+        };
+        let cancelled = self.runtime.dispatch_event_cancellable(&ev, &self.host)?;
+        if self
+            .resource_runtimes
+            .values()
+            .any(|&k| k == ResourceRuntimeKind::Js)
+        {
+            let _ = self.js_runtime.dispatch_event(&ev, &self.host);
+        }
+        Ok(cancelled)
+    }
+
+    /// Returns all `ServerInfo` (`sets` / `SetConvarServerInfo` / `SetGameType` / `SetMapName`)
+    /// ConVars sorted by key.
+    pub fn server_info_convars(&self) -> Vec<(String, String)> {
+        self.host
+            .convars_scoped_snapshot()
+            .into_iter()
+            .filter_map(|(k, v, scope)| {
+                (scope == americasm_scripting::ConVarScope::ServerInfo).then_some((k, v))
+            })
+            .collect()
     }
 
     /// Ticks all running Lua resources (with watchdog isolation & bounded incremental GC).

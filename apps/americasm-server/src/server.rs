@@ -3976,6 +3976,9 @@ impl Server {
                             .insert((delta.target, delta.key.clone()), delta);
                     }
                 }
+                ServerWorldOp::SetEntityOrphanMode { net_id, mode } => {
+                    let _ = self.entity_authority.set_entity_orphan_mode(net_id, mode);
+                }
             }
         }
     }
@@ -4001,13 +4004,46 @@ impl Server {
         delta
     }
 
-    /// Builds an Ed25519-signed masterlist heartbeat reflecting current server state.
+    /// Returns all `ServerInfo` ConVars (`sets` / `SetConvarServerInfo` / `SetGameType` / `SetMapName`).
+    pub fn server_info_convars(&self) -> Vec<(String, String)> {
+        self.resource_mgr.server_info_convars()
+    }
+
+    /// Returns the active `gametype` `ServerInfo` ConVar value, if configured via `SetGameType`.
+    pub fn gametype(&self) -> Option<String> {
+        self.resource_mgr
+            .get_convar(americasm_scripting::CONVAR_GAMETYPE)
+            .filter(|v| !v.trim().is_empty())
+    }
+
+    /// Returns the active `mapname` `ServerInfo` ConVar value, if configured via `SetMapName`.
+    pub fn mapname(&self) -> Option<String> {
+        self.resource_mgr
+            .get_convar(americasm_scripting::CONVAR_MAPNAME)
+            .filter(|v| !v.trim().is_empty())
+    }
+
+    /// Builds an Ed25519-signed masterlist heartbeat reflecting current server state
+    /// (including `gametype` and `mapname` `ServerInfo` metadata when set).
     pub fn build_signed_heartbeat(&self) -> SignedHeartbeat {
         let endpoint = self
             .config
             .public_endpoint
             .clone()
             .unwrap_or_else(|| self.local_addr.to_string());
+        let mut tags = self.config.tags.clone();
+        if let Some(gt) = self.gametype() {
+            let entry = format!("gametype:{gt}");
+            if !tags.contains(&entry) {
+                tags.push(entry);
+            }
+        }
+        if let Some(mn) = self.mapname() {
+            let entry = format!("mapname:{mn}");
+            if !tags.contains(&entry) {
+                tags.push(entry);
+            }
+        }
         SignedHeartbeat::sign_with_whitelist(
             &self.server_identity,
             self.config.name.clone(),
@@ -4015,13 +4051,14 @@ impl Server {
             self.config.profile,
             self.total_player_count().min(usize::from(u16::MAX)) as u16,
             self.config.max_players,
-            self.config.tags.clone(),
+            tags,
             self.config.whitelist_only,
             BanList::now_unix_secs(),
         )
     }
 
-    /// Builds an Ed25519-signed Masterlist v2 [`SignedServerHeartbeat`] reflecting current server state.
+    /// Builds an Ed25519-signed Masterlist v2 [`SignedServerHeartbeat`] reflecting current server state
+    /// (including `gametype` and `mapname` `ServerInfo` metadata when set).
     pub fn build_signed_heartbeat_v2(
         &mut self,
     ) -> Result<SignedServerHeartbeat, MasterlistV2Error> {
@@ -4038,11 +4075,27 @@ impl Server {
         } else {
             &self.config.tags
         };
-        let tags: Vec<String> = raw_tags
+        let mut tags: Vec<String> = raw_tags
             .iter()
             .filter_map(|t| sanitize_tag(t).ok())
             .take(MAX_HEARTBEAT_TAGS)
             .collect();
+        for meta in [
+            self.gametype().map(|v| format!("gametype:{v}")),
+            self.mapname().map(|v| format!("mapname:{v}")),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if tags.len() >= MAX_HEARTBEAT_TAGS {
+                break;
+            }
+            if let Ok(clean) = sanitize_tag(&meta)
+                && !tags.contains(&clean)
+            {
+                tags.push(clean);
+            }
+        }
         let payload = ServerHeartbeatPayload {
             name: self.config.name.clone(),
             endpoint,
@@ -9847,6 +9900,10 @@ impl Server {
             .values()
             .map(|c| (c.player_id, c.latest_state.pos, c.routing_bucket))
             .collect();
+        let pruned_orphans = self.entity_authority.prune_orphaned_on_disconnect(client_id);
+        for net_id in pruned_orphans {
+            self.vehicles.remove(&net_id);
+        }
         let ownership_transfers = self
             .entity_authority
             .migrate_all_on_disconnect_with_epoch(client_id, &remaining_players);

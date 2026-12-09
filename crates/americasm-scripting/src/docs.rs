@@ -567,6 +567,32 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         example: "SetConvarServerInfo('sv_project_name', 'AmericasM RP')",
     },
     ApiDocEntry {
+        name: "SetGameType",
+        category: "ConVars",
+        side: "server",
+        summary: "Sets the server `gametype` ServerInfo ConVar reflected in server info and masterlist heartbeats. Nil on client VMs.",
+        params: &[ApiParamDoc {
+            name: "name",
+            lua_type: "string",
+            description: "Game mode / gametype label (<= 4096 bytes, no NUL/CRLF).",
+        }],
+        returns: "nil",
+        example: "SetGameType('Roleplay')",
+    },
+    ApiDocEntry {
+        name: "SetMapName",
+        category: "ConVars",
+        side: "server",
+        summary: "Sets the server `mapname` ServerInfo ConVar reflected in server info and masterlist heartbeats. Nil on client VMs.",
+        params: &[ApiParamDoc {
+            name: "name",
+            lua_type: "string",
+            description: "Map name label (<= 4096 bytes, no NUL/CRLF).",
+        }],
+        returns: "nil",
+        example: "SetMapName('Vice City')",
+    },
+    ApiDocEntry {
         name: "GetResourceKvpString",
         category: "KVP",
         side: "shared",
@@ -769,6 +795,26 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         ],
         returns: "nil",
         example: "SetEntityRoutingBucket(vehNetId, 42)",
+    },
+    ApiDocEntry {
+        name: "SetEntityOrphanMode",
+        category: "EntityAuthority",
+        side: "server",
+        summary: "Configures the server-authoritative orphan retention policy for a replicated entity (`0` = DeleteWhenNotRelevant, `1` = DeleteOnOwnerDisconnect, `2` = KeepEntity). Nil on client VMs.",
+        params: &[
+            ApiParamDoc {
+                name: "netId",
+                lua_type: "integer",
+                description: "Network entity ID (`NetEntityId`).",
+            },
+            ApiParamDoc {
+                name: "mode",
+                lua_type: "integer",
+                description: "Orphan mode (`0` = DeleteWhenNotRelevant, `1` = DeleteOnOwnerDisconnect, `2` = KeepEntity).",
+            },
+        ],
+        returns: "nil",
+        example: "SetEntityOrphanMode(vehNetId, 2)",
     },
     ApiDocEntry {
         name: "DbQuery",

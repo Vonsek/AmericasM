@@ -673,32 +673,53 @@ pub fn write_clipboard_text(_text: &str) -> bool {
 
 static DESIRED_CURSOR_VISIBLE: AtomicBool = AtomicBool::new(false);
 
-/// Applies `ShowCursor` strictly on the subclassed HWND's UI thread so Win32 per-thread
-/// cursor display counters never desync with the D3D12 `Present()` render thread.
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn force_unclip_and_show_arrow_cursor() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CURSORINFO, GetCursorInfo, IDC_ARROW, LoadCursorW, SetCursor, ShowCursor,
+    };
+    // SAFETY: standard Win32 cursor visibility + unclip calls on the HWND UI thread.
+    unsafe {
+        let _ = ClipCursor(core::ptr::null());
+        let mut ci: CURSORINFO = core::mem::zeroed();
+        ci.cbSize = core::mem::size_of::<CURSORINFO>() as u32;
+        if GetCursorInfo(&mut ci) != 0 && (ci.flags & 1) == 0 {
+            let mut added = 0i32;
+            let mut count = ShowCursor(1);
+            added += 1;
+            while count < 0 && added < 16 {
+                count = ShowCursor(1);
+                added += 1;
+            }
+            CURSOR_SHOW_BALANCE.fetch_add(added, Ordering::AcqRel);
+        }
+        let arrow = LoadCursorW(core::ptr::null_mut(), IDC_ARROW);
+        if !arrow.is_null() {
+            let _ = SetCursor(arrow);
+        }
+    }
+}
+
+/// Applies `ShowCursor` + `ClipCursor(NULL)` strictly on the subclassed HWND's UI thread so
+/// Win32 per-thread cursor display counters never desync with the D3D12 `Present()` render thread.
 #[cfg(all(windows, target_arch = "x86_64"))]
 fn apply_cursor_visibility_on_ui_thread(want_visible: bool) {
     use windows_sys::Win32::UI::WindowsAndMessaging::ShowCursor;
     let prev = CURSOR_FORCED_VISIBLE.swap(want_visible, Ordering::AcqRel);
+    if want_visible {
+        // Always unclip and ensure visible even if `prev == true` (host game may have re-hidden/clipped).
+        force_unclip_and_show_arrow_cursor();
+        return;
+    }
     if prev == want_visible {
         return;
     }
     // SAFETY: balanced Win32 ShowCursor call on the HWND UI thread.
     unsafe {
-        if want_visible {
-            let mut added = 0i32;
-            let mut count = ShowCursor(1);
-            added += 1;
-            while count < 0 && added < 8 {
-                count = ShowCursor(1);
-                added += 1;
-            }
-            CURSOR_SHOW_BALANCE.fetch_add(added, Ordering::AcqRel);
-        } else {
-            let balance = CURSOR_SHOW_BALANCE.swap(0, Ordering::AcqRel);
-            let to_hide = balance.max(1);
-            for _ in 0..to_hide {
-                let _ = ShowCursor(0);
-            }
+        let balance = CURSOR_SHOW_BALANCE.swap(0, Ordering::AcqRel);
+        let to_hide = balance.max(1);
+        for _ in 0..to_hide {
+            let _ = ShowCursor(0);
         }
     }
 }
@@ -869,6 +890,7 @@ pub fn uninstall_wndproc_hook() {
 #[cfg(all(windows, target_arch = "x86_64"))]
 #[link(name = "user32")]
 unsafe extern "system" {
+    fn ClipCursor(lp_rect: *const core::ffi::c_void) -> i32;
     fn GetFocus() -> *mut core::ffi::c_void;
     fn SetFocus(hwnd: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
     fn GetKeyboardState(lp_key_state: *mut u8) -> i32;
@@ -970,9 +992,7 @@ unsafe extern "system" fn overlay_wndproc(
     lparam: isize,
 ) -> isize {
     use windows_sys::Win32::Foundation::RECT;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallWindowProcW, GetClientRect, IDC_ARROW, LoadCursorW, SetCursor,
-    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{CallWindowProcW, GetClientRect};
 
     if msg == WM_APP_SYNC_CURSOR {
         apply_cursor_visibility_on_ui_thread(DESIRED_CURSOR_VISIBLE.load(Ordering::Acquire));
@@ -981,15 +1001,13 @@ unsafe extern "system" fn overlay_wndproc(
     if msg == WM_SETCURSOR && DESIRED_CURSOR_VISIBLE.load(Ordering::Acquire) {
         let hit_test = (lparam & 0xFFFF) as u16;
         if hit_test == 1 {
-            // HTCLIENT: ensure the standard arrow cursor stays visible while overlay/NUI wants it.
-            unsafe {
-                let arrow = LoadCursorW(core::ptr::null_mut(), IDC_ARROW);
-                if !arrow.is_null() {
-                    let _ = SetCursor(arrow);
-                }
-            }
+            // HTCLIENT: ensure the standard arrow cursor stays visible and unclipped while overlay/NUI wants it.
+            force_unclip_and_show_arrow_cursor();
             return 1;
         }
+    }
+    if msg == WM_MOUSEMOVE && DESIRED_CURSOR_VISIBLE.load(Ordering::Acquire) {
+        force_unclip_and_show_arrow_cursor();
     }
 
     let orig = ORIGINAL_WNDPROC.load(Ordering::Acquire);

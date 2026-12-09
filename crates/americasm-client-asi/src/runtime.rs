@@ -55,7 +55,7 @@ use crate::world_sync::{
     PED_COMP_VEHICLE_SLOT, PED_IN_VEHICLE_BIT, PED_PHYSICS_VEL_OFF, PED_VEHICLE_FLAGS_OFF,
     PED_VEHICLE_PTR_OFF, ParsedAppearance, StandaloneWorldSync, build_vehicle_seat_occupants,
     compute_local_player_flags, engine_create_coord_blip, engine_detect_local_vehicle_seat,
-    engine_equip_ped_weapon, engine_is_ped_dead_or_fatal, engine_read_ped_health,
+    engine_equip_ped_weapon, engine_is_ped_dead_or_fatal_with_ecs, engine_read_ped_health,
     engine_read_ped_weapon_hash, engine_remove_native_blip, engine_set_ped_downed,
     engine_set_ped_health, find_shot_target_hit, is_valid_world_pos, normalize_weapon_hash,
 };
@@ -730,6 +730,7 @@ pub struct AsiRuntime {
     story_purge_hooks: Option<StoryPurgeHooks>,
     just_no_script_hooks: Option<JustNoScriptHooks>,
     stability_hooks: Option<StabilityHooks>,
+    native_invoker: Option<crate::native_invoker::NativeInvoker>,
     boot_machine: Option<SaveFreeBootMachine>,
     last_state_send: Instant,
     last_voice_mix: Instant,
@@ -811,6 +812,7 @@ impl AsiRuntime {
             story_purge_hooks: None,
             just_no_script_hooks: None,
             stability_hooks: None,
+            native_invoker: None,
             boot_machine: None,
             last_state_send: now,
             last_voice_mix: now,
@@ -1255,6 +1257,15 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
             )
         };
 
+        // Install panic-safe, SP-dormant RAGE9 script-VM native invoker hook (non-fatal if absent).
+        let native_invoker = unsafe {
+            crate::native_invoker::NativeInvoker::install(
+                title.base,
+                title.extended_sync.script_vm_native_dispatch_site,
+                rt.enabled,
+            )
+        };
+
         // Initialize the bounded non-blocking Save-Free Boot state machine when save-free AOBs resolved.
         let boot_machine = if title.save_free_boot.resolved_count() > 0 {
             let mut bm = SaveFreeBootMachine::new(
@@ -1345,6 +1356,7 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
         rt.story_purge_hooks = Some(story_purge_hooks);
         rt.just_no_script_hooks = Some(just_no_script_hooks);
         rt.stability_hooks = Some(stability_hooks);
+        rt.native_invoker = native_invoker;
         rt.boot_machine = boot_machine;
         rt.pending_despawn_all = false;
         rt.pending_local_health = None;
@@ -1567,6 +1579,7 @@ pub fn mark_detaching() {
     crate::story_purge::deactivate();
     crate::boot_spawn::deactivate_just_no_script();
     crate::stability_hooks::deactivate();
+    crate::native_invoker::deactivate_lockfree();
 }
 
 /// Cleanly disconnects and unhooks all `americasm_hook` trampolines (called ONLY on explicit
@@ -1587,6 +1600,9 @@ pub fn detach() {
         rt.active_speakers.clear();
         rt.prev_control_keys_down = 0;
         rt.boot_machine = None;
+        if let Some(mut inv) = rt.native_invoker.take() {
+            inv.uninstall();
+        }
         rt.stability_hooks = None;
         rt.just_no_script_hooks = None;
         rt.story_purge_hooks = None;
@@ -3703,7 +3719,8 @@ fn read_local_player_state_with_vehicle(
     }
 
     let in_vehicle = veh_ptr_out.is_some();
-    let engine_dead = unsafe { engine_is_ped_dead_or_fatal(base, cv, ped) };
+    let engine_dead =
+        unsafe { engine_is_ped_dead_or_fatal_with_ecs(base, ext, cv, ped, ped_handle) };
     let (is_aiming, is_crouching) = if crate::overlay_d3d12::is_gameplay_input_suppressed() {
         (false, false)
     } else {
