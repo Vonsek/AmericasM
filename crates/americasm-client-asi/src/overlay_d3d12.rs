@@ -54,6 +54,8 @@ float4 PSMain(VsOut i) : SV_Target {
 "#;
 
 static OVERLAY_HOOKS_INSTALLED: AtomicBool = AtomicBool::new(false);
+static OVERLAY_CAPTURES_INPUT: AtomicBool = AtomicBool::new(false);
+static OVERLAY_CREATOR_OPEN: AtomicBool = AtomicBool::new(false);
 static NUI_HAS_FOCUS: AtomicBool = AtomicBool::new(false);
 static NUI_HAS_CURSOR: AtomicBool = AtomicBool::new(false);
 static NUI_KEEP_INPUT: AtomicBool = AtomicBool::new(false);
@@ -271,19 +273,29 @@ pub fn is_gameplay_input_suppressed() -> bool {
     is_overlay_capturing_input()
 }
 
+#[inline]
+fn sync_overlay_ui_flags(ui: &StandaloneOverlayUi) {
+    OVERLAY_CAPTURES_INPUT.store(ui.captures_input(), Ordering::Release);
+    OVERLAY_CREATOR_OPEN.store(ui.creator_open, Ordering::Release);
+}
+
 /// Returns `true` when the standalone D3D12 overlay itself is capturing mouse/keyboard input
 /// (Startup Browser, Loading, Chat, F8 Console, or Character Creator).
+///
+/// Lock-free atomic mirror so D3D12 `Present()` lock contention never leaks gameplay input
+/// or causes false negatives during rasterization.
 pub fn is_overlay_capturing_input() -> bool {
-    overlay_state_lock()
-        .try_lock()
-        .is_ok_and(|st| st.ui.captures_input())
+    let _ = overlay_state_lock();
+    OVERLAY_CAPTURES_INPUT.load(Ordering::Acquire)
 }
 
 /// Returns `true` while the standalone RP Character Creator modal is open.
+///
+/// Lock-free atomic mirror so D3D12 `Present()` lock contention never causes the script tick
+/// to see false `creator_closed` / `creator_opened` flaps or unfreeze the player mid-creation.
 pub fn is_creator_open() -> bool {
-    overlay_state_lock()
-        .try_lock()
-        .is_ok_and(|st| st.ui.creator_open)
+    let _ = overlay_state_lock();
+    OVERLAY_CREATOR_OPEN.load(Ordering::Acquire)
 }
 
 /// Updates whether the game's native frontend / pause menu is currently active.
@@ -343,8 +355,10 @@ fn overlay_state_lock() -> &'static Mutex<SharedOverlayState> {
     OVERLAY_STATE.get_or_init(|| {
         let host_env = detect_host_runtime_env();
         let bridge = ProtonFallbackBridge::new(host_env, false);
+        let ui = StandaloneOverlayUi::new(crate::discovery::default_masterlist_url());
+        sync_overlay_ui_flags(&ui);
         Mutex::new(SharedOverlayState {
-            ui: StandaloneOverlayUi::new(crate::discovery::default_masterlist_url()),
+            ui,
             input: InputTracker::default(),
             canvas: OverlayCanvas::new(1280, 720),
             hud: InWorldHudSnapshot::default(),
@@ -412,6 +426,7 @@ pub fn update_hud_snapshot(mut snapshot: InWorldHudSnapshot) {
 pub fn notify_loading_stage(stage: LoadingStage) {
     if let Ok(mut st) = overlay_state_lock().lock() {
         st.ui.set_loading_stage(stage);
+        sync_overlay_ui_flags(&st.ui);
     }
 }
 
@@ -426,6 +441,7 @@ pub fn notify_loading_resource_progress(synced: usize, total: usize) {
 pub fn notify_entered_world() {
     if let Ok(mut st) = overlay_state_lock().lock() {
         st.ui.enter_world();
+        sync_overlay_ui_flags(&st.ui);
     }
 }
 
@@ -433,6 +449,7 @@ pub fn notify_entered_world() {
 pub fn notify_disconnected(reason: Option<String>) {
     if let Ok(mut st) = overlay_state_lock().lock() {
         st.ui.return_to_browser(reason);
+        sync_overlay_ui_flags(&st.ui);
     }
 }
 
@@ -440,6 +457,7 @@ pub fn notify_disconnected(reason: Option<String>) {
 pub fn notify_unexpected_disconnect(endpoint: String, server_name: String, reason: String) {
     if let Ok(mut st) = overlay_state_lock().lock() {
         st.ui.show_disconnect_card(endpoint, server_name, reason);
+        sync_overlay_ui_flags(&st.ui);
     }
 }
 
@@ -475,6 +493,7 @@ pub fn push_incoming_chat(line: String) {
 pub fn notify_character_required(default_name: &str) {
     if let Ok(mut st) = overlay_state_lock().lock() {
         st.ui.open_character_creator(default_name);
+        sync_overlay_ui_flags(&st.ui);
     }
 }
 
@@ -482,6 +501,7 @@ pub fn notify_character_required(default_name: &str) {
 pub fn notify_character_ready() {
     if let Ok(mut st) = overlay_state_lock().lock() {
         st.ui.close_character_creator();
+        sync_overlay_ui_flags(&st.ui);
     }
 }
 
@@ -572,13 +592,30 @@ pub fn handle_live_wndproc_message(
     if !is_overlay_active() || is_host_ui_active() || crate::runtime::is_detaching() {
         return false;
     }
-    let Ok(mut st) = overlay_state_lock().try_lock() else {
-        // The Present thread holds the lock while rasterizing: never drop the escape hatch.
+    let is_discrete_input = matches!(
+        msg,
+        0x0100 | 0x0101 | 0x0102 | 0x0201 | 0x0202 | 0x0204 | 0x0205 | 0x020A
+    );
+    let mut guard = overlay_state_lock().try_lock();
+    if guard.is_err() && is_discrete_input && is_overlay_capturing_input() {
+        // Bounded 4 ms retry so discrete clicks/typing in Browser/Creator/Chat are not dropped
+        // when D3D12 `Present()` is briefly rasterizing a dirty overlay frame.
+        for _ in 0..16 {
+            std::thread::sleep(std::time::Duration::from_micros(250));
+            guard = overlay_state_lock().try_lock();
+            if guard.is_ok() {
+                break;
+            }
+        }
+    }
+    let Ok(mut st) = guard else {
+        // The Present thread holds the lock while rasterizing: never drop the escape hatch,
+        // and never leak discrete gameplay keys/clicks into the game while the overlay captures input.
         if msg == crate::overlay_input::WM_APP_NUI_SHIFT_ESC {
             request_emergency_nui_release();
             return true;
         }
-        return false;
+        return is_discrete_input && is_overlay_capturing_input();
     };
     let canvas_size = (st.canvas.width, st.canvas.height);
     let nui_gate = NuiInputGate {
@@ -605,6 +642,7 @@ pub fn handle_live_wndproc_message(
         Instant::now(),
         read_clipboard_text,
     );
+    sync_overlay_ui_flags(ui);
     if let Some(cmd) = res.command {
         if matches!(cmd, OverlayCommand::EmergencyReleaseNuiFocus) {
             set_nui_focus_state(false, false, false);
@@ -1055,6 +1093,7 @@ mod d3d12_backend {
                         uploaded = true;
                     }
                 }
+                super::sync_overlay_ui_flags(ui);
                 (canvas.phys_width, canvas.phys_height, ui.captures_input(), uploaded)
             };
             sync_cursor_visibility(
@@ -1877,5 +1916,28 @@ mod nui_emergency_release_tests {
         assert!(cmds.contains(&OverlayCommand::EmergencyReleaseNuiFocus));
         // Delivered exactly once.
         assert!(!drain_pending_commands().contains(&OverlayCommand::EmergencyReleaseNuiFocus));
+    }
+
+    #[test]
+    fn creator_open_and_input_capture_flags_never_flap_under_present_lock_contention() {
+        super::notify_entered_world();
+        super::notify_character_required("TestChar");
+        assert!(super::is_creator_open());
+        assert!(super::is_overlay_capturing_input());
+
+        // Hold `overlay_state_lock()` like the D3D12 Present thread rasterizing a dirty frame.
+        let held = overlay_state_lock().lock().expect("overlay lock");
+        assert!(
+            super::is_creator_open(),
+            "is_creator_open must stay true under Present lock contention"
+        );
+        assert!(
+            super::is_overlay_capturing_input(),
+            "is_overlay_capturing_input must stay true under Present lock contention"
+        );
+        drop(held);
+
+        super::notify_character_ready();
+        assert!(!super::is_creator_open());
     }
 }
