@@ -85,6 +85,41 @@ pub fn derive_install_dir(dll_dir: &Path) -> PathBuf {
     dll_dir.to_path_buf()
 }
 
+/// Computes the canonical AppData-aware `americasm.log` paths:
+/// - `<AMERICASM_APPDATA_DIR>\logs\americasm.log` or `%LOCALAPPDATA%\AmericasM\logs\americasm.log`
+/// - `<install_dir>\logs\americasm.log` (second, best-effort when `dll_dir` is known and distinct)
+pub fn resolve_log_paths_with_appdata(
+    appdata_override: Option<&Path>,
+    local_app_data: Option<&Path>,
+    dll_dir: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut paths = Vec::with_capacity(2);
+    if let Some(root) = appdata_override
+        && !root.as_os_str().is_empty()
+    {
+        paths.push(root.join("logs").join(DIAGNOSTIC_LOG_FILENAME));
+    } else if let Some(lad) = local_app_data
+        && !lad.as_os_str().is_empty()
+    {
+        paths.push(
+            lad.join("AmericasM")
+                .join("logs")
+                .join(DIAGNOSTIC_LOG_FILENAME),
+        );
+    }
+    if let Some(dir) = dll_dir
+        && !dir.as_os_str().is_empty()
+    {
+        let install_log = derive_install_dir(dir)
+            .join("logs")
+            .join(DIAGNOSTIC_LOG_FILENAME);
+        if !paths.iter().any(|p| p == &install_log) {
+            paths.push(install_log);
+        }
+    }
+    paths
+}
+
 /// Computes the target `americasm.log` paths for `(local_app_data, dll_dir)`:
 /// - `%LOCALAPPDATA%\AmericasM\americasm.log` (first, always when `local_app_data` is available)
 /// - `<install_dir>\logs\americasm.log` (second, best-effort when `dll_dir` is known and distinct)
@@ -240,8 +275,11 @@ pub fn reset_file_with_line(path: &Path, line: &str) -> bool {
 /// and best-effort `<install_dir>\logs\americasm.log`), truncating cleanly on first call for this
 /// session and stamping version, protocol, `host_ui_active`, and masterlist URL.
 pub fn init_session(dll_dir: Option<&Path>, host_ui_active: bool, masterlist_url: &str) {
+    let appdata_override = std::env::var_os("AMERICASM_APPDATA_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
     let lad = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-    let paths = resolve_log_paths(lad.as_deref(), dll_dir);
+    let paths = resolve_log_paths_with_appdata(appdata_override.as_deref(), lad.as_deref(), dll_dir);
     let first_init = {
         let Ok(mut st) = state_lock().lock() else {
             return;

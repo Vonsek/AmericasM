@@ -248,6 +248,13 @@ pub enum ServerCommand {
     PcapStart(Option<PlayerId>),
     PcapStop,
     Backup,
+    SetConvar {
+        key: String,
+        value: String,
+        scope: americasm_scripting::ConVarScope,
+    },
+    GetConvar(String),
+    ListConvars,
     Help,
     Quit,
 }
@@ -650,6 +657,39 @@ impl ServerCommand {
                 }
             }
             "backup" => Ok(Some(Self::Backup)),
+            "set" | "setr" | "sets" => {
+                let scope = match cmd.as_str() {
+                    "setr" => americasm_scripting::ConVarScope::Replicated,
+                    "sets" => americasm_scripting::ConVarScope::ServerInfo,
+                    _ => americasm_scripting::ConVarScope::ServerOnly,
+                };
+                let Some(key) = parts.next() else {
+                    return Err(format!("usage: {cmd} <key> <value>"));
+                };
+                let rest: Vec<&str> = parts.collect();
+                if rest.is_empty() {
+                    return Err(format!("usage: {cmd} <key> <value>"));
+                }
+                let raw_val = rest.join(" ");
+                let val = raw_val
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .or_else(|| raw_val.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                    .unwrap_or(&raw_val)
+                    .to_owned();
+                Ok(Some(Self::SetConvar {
+                    key: key.to_owned(),
+                    value: val,
+                    scope,
+                }))
+            }
+            "get" => {
+                let Some(key) = parts.next() else {
+                    return Err("usage: get <key>".to_owned());
+                };
+                Ok(Some(Self::GetConvar(key.to_owned())))
+            }
+            "convars" => Ok(Some(Self::ListConvars)),
             "quit" | "exit" => Ok(Some(Self::Quit)),
             other => Err(format!("unknown command '{other}' (type 'help')")),
         }
@@ -1865,6 +1905,12 @@ impl Server {
             if !norm.is_empty() {
                 state_bags.apply_authoritative(
                     BagTarget::Global,
+                    format!("{}{norm}", americasm_scripting::CONVAR_STATE_BAG_PREFIX),
+                    BagValue::Str(v.clone()),
+                    true,
+                );
+                state_bags.apply_authoritative(
+                    BagTarget::Global,
                     format!("convar:{norm}"),
                     BagValue::Str(v.clone()),
                     true,
@@ -1916,7 +1962,9 @@ impl Server {
             &config.resource_signing_pubkeys,
         );
         if let Some(server_db) = &db {
-            resource_mgr.set_db_bridge(Some(Arc::new(server_db.handle())));
+            let db_handle = Arc::new(server_db.handle());
+            resource_mgr.set_db_bridge(Some(db_handle.clone()));
+            resource_mgr.set_kvp_bridge(Some(db_handle));
         }
         resource_mgr.set_http_bridge(Some(Arc::new(webhook.handle())));
         resource_mgr.set_economy_bridge(Some(economy_bridge.clone()));
@@ -1950,10 +1998,16 @@ impl Server {
             });
         }
         for (k, v) in &config.convars {
-            let _ = resource_mgr.set_convar(k, v, false);
+            let _ =
+                resource_mgr.set_convar_scoped(k, v, americasm_scripting::ConVarScope::ServerOnly);
         }
         for (k, v) in &config.replicated_convars {
-            let _ = resource_mgr.set_convar(k, v, true);
+            let _ =
+                resource_mgr.set_convar_scoped(k, v, americasm_scripting::ConVarScope::Replicated);
+        }
+        for (k, v) in &config.server_info_convars {
+            let _ =
+                resource_mgr.set_convar_scoped(k, v, americasm_scripting::ConVarScope::ServerInfo);
         }
         let (_discovered_count, discover_errs) = resource_mgr.refresh();
         for (dir, err) in discover_errs {
@@ -2540,24 +2594,88 @@ impl Server {
         self.resource_mgr.get_convar(name)
     }
 
-    /// Sets a server ConVar and, when `replicated == true`, replicates it to `GlobalState["convar:<name>"]`.
-    pub fn set_convar(&mut self, name: &str, value: &str, replicated: bool) -> Result<(), String> {
+    /// Sets a server ConVar with an explicit [`americasm_scripting::ConVarScope`].
+    ///
+    /// When `scope == ConVarScope::Replicated`, replicates it to `GlobalState["__convar:<name>"]`
+    /// (and V2 compat `"convar:<name>"`). `ServerOnly` ConVars are NEVER replicated!
+    pub fn set_convar_scoped(
+        &mut self,
+        name: &str,
+        value: &str,
+        scope: americasm_scripting::ConVarScope,
+    ) -> Result<(), String> {
         self.resource_mgr
-            .set_convar(name, value, replicated)
+            .set_convar_scoped(name, value, scope)
             .map_err(|e| e.to_string())?;
-        if replicated {
-            let norm = name.trim().to_ascii_lowercase();
-            let now = Instant::now();
-            if let Some(delta) = self.state_bags.apply_authoritative_if_changed(
-                BagTarget::Global,
+        let norm = name.trim().to_ascii_lowercase();
+        let now = Instant::now();
+        if scope == americasm_scripting::ConVarScope::Replicated {
+            for bag_key in [
+                format!("{}{norm}", americasm_scripting::CONVAR_STATE_BAG_PREFIX),
                 format!("convar:{norm}"),
-                BagValue::Str(value.to_owned()),
-                true,
-            ) {
-                self.broadcast_reliable(ReliableMsg::StateBagDelta(delta), None, now);
+            ] {
+                if let Some(delta) = self.state_bags.apply_authoritative_if_changed(
+                    BagTarget::Global,
+                    bag_key,
+                    BagValue::Str(value.to_owned()),
+                    true,
+                ) {
+                    self.broadcast_reliable(ReliableMsg::StateBagDelta(delta), None, now);
+                }
+            }
+        } else {
+            // Ensure downgrading a previously replicated ConVar to ServerOnly/ServerInfo
+            // removes it from GlobalState so it can never remain replicated.
+            for bag_key in [
+                format!("{}{norm}", americasm_scripting::CONVAR_STATE_BAG_PREFIX),
+                format!("convar:{norm}"),
+            ] {
+                if let Some(delta) = self.state_bags.apply_authoritative_if_changed(
+                    BagTarget::Global,
+                    bag_key,
+                    BagValue::Null,
+                    true,
+                ) {
+                    self.broadcast_reliable(ReliableMsg::StateBagDelta(delta), None, now);
+                }
             }
         }
         Ok(())
+    }
+
+    /// Sets a server ConVar and, when `replicated == true`, replicates it to `GlobalState["__convar:<name>"]`.
+    pub fn set_convar(&mut self, name: &str, value: &str, replicated: bool) -> Result<(), String> {
+        let scope = if replicated {
+            americasm_scripting::ConVarScope::Replicated
+        } else {
+            americasm_scripting::ConVarScope::ServerOnly
+        };
+        self.set_convar_scoped(name, value, scope)
+    }
+
+    /// Serializes all ConVars for `GET /v1/convars`, automatically redacting sensitive `ServerOnly` values.
+    pub fn convars_json(&self) -> String {
+        let entries = self.resource_mgr.convars_scoped_snapshot();
+        let items: Vec<String> = entries
+            .iter()
+            .map(|(k, v, scope)| {
+                let redacted = americasm_scripting::should_redact_convar(k, *scope);
+                let display_val = if redacted { "[REDACTED]" } else { v.as_str() };
+                format!(
+                    r#"{{"key":"{}","value":"{}","scope":"{}","replicated":{},"redacted":{}}}"#,
+                    escape_json_str(k),
+                    escape_json_str(display_val),
+                    scope.as_str(),
+                    *scope == americasm_scripting::ConVarScope::Replicated,
+                    redacted,
+                )
+            })
+            .collect();
+        format!(
+            r#"{{"count":{},"convars":[{}]}}"#,
+            items.len(),
+            items.join(",")
+        )
     }
 
     /// Returns a networked vehicle's current routing bucket, if tracked.
@@ -3063,6 +3181,7 @@ impl Server {
             }
             AdminApiRequest::Metrics => (200, self.prometheus_metrics_text()),
             AdminApiRequest::Resmon => (200, self.resmon_json()),
+            AdminApiRequest::Convars => (200, self.convars_json()),
             AdminApiRequest::AntiCheat => (200, self.anticheat_status_json()),
             AdminApiRequest::OneSync => (200, self.onesync_stats_json()),
             AdminApiRequest::Backup => match self.trigger_backup() {
@@ -3431,14 +3550,19 @@ impl Server {
             }
         }
         for (convar_key, convar_val) in flush.replicated_convars {
-            if let Some(delta) = self.state_bags.apply_authoritative_if_changed(
-                BagTarget::Global,
+            for bag_key in [
+                format!("{}{convar_key}", americasm_scripting::CONVAR_STATE_BAG_PREFIX),
                 format!("convar:{convar_key}"),
-                BagValue::Str(convar_val),
-                true,
-            ) {
-                self.pending_state_bag_deltas
-                    .insert((delta.target, delta.key.clone()), delta);
+            ] {
+                if let Some(delta) = self.state_bags.apply_authoritative_if_changed(
+                    BagTarget::Global,
+                    bag_key,
+                    BagValue::Str(convar_val.clone()),
+                    true,
+                ) {
+                    self.pending_state_bag_deltas
+                        .insert((delta.target, delta.key.clone()), delta);
+                }
             }
         }
         self.flush_pending_state_bags(now);
@@ -4975,8 +5099,53 @@ impl Server {
                 }
                 Err(e) => (format!("SQLite backup failed: {e}"), false),
             },
+            ServerCommand::SetConvar { key, value, scope } => {
+                match self.set_convar_scoped(&key, &value, scope) {
+                    Ok(()) => {
+                        let redacted = americasm_scripting::should_redact_convar(&key, scope);
+                        let shown = if redacted { "[REDACTED]" } else { value.as_str() };
+                        self.audit_log.record(
+                            "console",
+                            scope.directive(),
+                            &key,
+                            shown,
+                        );
+                        (
+                            format!("{} {} = {}", scope.directive(), key.to_ascii_lowercase(), shown),
+                            false,
+                        )
+                    }
+                    Err(e) => (format!("Failed to set convar '{key}': {e}"), false),
+                }
+            }
+            ServerCommand::GetConvar(key) => match self.get_convar(&key) {
+                Some(val) => (format!("{} = {}", key.to_ascii_lowercase(), val), false),
+                None => (format!("ConVar '{}' is not set.", key.to_ascii_lowercase()), false),
+            },
+            ServerCommand::ListConvars => {
+                let entries = self.resource_mgr.convars_scoped_snapshot();
+                if entries.is_empty() {
+                    ("No ConVars set.".to_owned(), false)
+                } else {
+                    let lines: Vec<String> = entries
+                        .iter()
+                        .map(|(k, v, scope)| {
+                            let shown = if americasm_scripting::should_redact_convar(k, *scope) {
+                                "[REDACTED]"
+                            } else {
+                                v.as_str()
+                            };
+                            format!("[{}] {} = {}", scope.directive(), k, shown)
+                        })
+                        .collect();
+                    (
+                        format!("{} ConVar(s):\n{}", lines.len(), lines.join("\n")),
+                        false,
+                    )
+                }
+            }
             ServerCommand::Help => (
-                "Commands: status | players | say <msg> | announce <msg> | kick <id> | ban <id> [reason] | unban <cta_id|ip> | bans | whitelist <on|off|add|remove|list> | add_ace/remove_ace/add_principal/remove_principal | mute/unmute <id> | bucket <id> <bucket> | tp <id> <x> <y> <z> | bring <id> [dest] | freeze <id> <on|off> | spectate <admin_id> <target|off> | givecash <id> <amt> | giveweapon <id> <hash> | start/stop/restart/ensure <res> | refresh | resources | pcap <start [player_id]|stop> | backup | bot add/stress/clear | quit"
+                "Commands: status | players | say <msg> | announce <msg> | kick <id> | ban <id> [reason] | unban <cta_id|ip> | bans | whitelist <on|off|add|remove|list> | add_ace/remove_ace/add_principal/remove_principal | set/setr/sets <k> <v> | get <k> | convars | mute/unmute <id> | bucket <id> <bucket> | tp <id> <x> <y> <z> | bring <id> [dest] | freeze <id> <on|off> | spectate <admin_id> <target|off> | givecash <id> <amt> | giveweapon <id> <hash> | start/stop/restart/ensure <res> | refresh | resources | pcap <start [player_id]|stop> | backup | bot add/stress/clear | quit"
                     .to_owned(),
                 false,
             ),
@@ -5903,14 +6072,19 @@ impl Server {
             }
         }
         for (convar_key, convar_val) in flush.replicated_convars {
-            if let Some(delta) = self.state_bags.apply_authoritative_if_changed(
-                BagTarget::Global,
+            for bag_key in [
+                format!("{}{convar_key}", americasm_scripting::CONVAR_STATE_BAG_PREFIX),
                 format!("convar:{convar_key}"),
-                BagValue::Str(convar_val),
-                true,
-            ) {
-                self.pending_state_bag_deltas
-                    .insert((delta.target, delta.key.clone()), delta);
+            ] {
+                if let Some(delta) = self.state_bags.apply_authoritative_if_changed(
+                    BagTarget::Global,
+                    bag_key,
+                    BagValue::Str(convar_val.clone()),
+                    true,
+                ) {
+                    self.pending_state_bag_deltas
+                        .insert((delta.target, delta.key.clone()), delta);
+                }
             }
         }
         self.flush_pending_state_bags(now);

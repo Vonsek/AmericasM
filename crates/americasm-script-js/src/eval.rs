@@ -3,15 +3,24 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Instant;
 
 use americasm_proto::{EventTarget, PlayerId};
-use americasm_scripting::{RESERVED_SYSTEM_EVENT_PREFIX, ScriptError, ScriptHostApi, ScriptValue};
+use americasm_scripting::{
+    ConVarScope, KvpValue, RESERVED_SYSTEM_EVENT_PREFIX, ScriptError, ScriptHostApi, ScriptSide,
+    ScriptValue,
+};
 
 use crate::parser::{AssignOp, BinaryOp, Expr, Stmt, UnaryOp};
 
 /// Maximum nested JS function call depth.
 pub const MAX_JS_CALL_DEPTH: usize = 32;
+
+/// Maximum nested statement + expression evaluation depth across all active calls, so the
+/// recursive evaluator cannot overflow the native stack (call depth x AST depth). About
+/// 1.5 KiB of stack per level in release builds (much more in unoptimized builds).
+const MAX_EVAL_DEPTH: usize = 256;
 
 /// Maximum event handlers registered per JS resource VM.
 pub const MAX_JS_EVENT_HANDLERS: usize = 128;
@@ -21,6 +30,15 @@ pub const MAX_JS_EXPORTS: usize = 64;
 
 /// Maximum JSON / value nesting depth.
 const MAX_JSON_DEPTH: usize = 16;
+
+/// Maximum nesting depth of a stored array/object value, so recursive walks and drops stay shallow.
+const MAX_VALUE_DEPTH: usize = 64;
+
+/// Bytes copied or scanned per extra interpreter step, so a step costs bounded CPU.
+const BYTES_PER_STEP: usize = 1024;
+
+/// Value nodes walked per extra interpreter step.
+const NODES_PER_STEP: usize = 32;
 
 /// Sandbox configuration for a JS resource VM.
 #[derive(Clone, Debug)]
@@ -69,19 +87,21 @@ where
 
 #[derive(Clone, Debug)]
 pub struct JsFunc {
-    pub params: Vec<String>,
-    pub body: Vec<Stmt>,
+    pub params: Arc<[String]>,
+    pub body: Arc<[Stmt]>,
 }
 
+/// Strings, arrays and objects share their heap data, so copying a value is O(1); arrays and
+/// objects are copied on write (`Arc::make_mut`) only while another value still shares them.
 #[derive(Clone, Debug)]
 pub enum JsValue {
     Null,
     Bool(bool),
     Int(i64),
     Float(f64),
-    Str(String),
-    Array(Vec<JsValue>),
-    Object(BTreeMap<String, JsValue>),
+    Str(Arc<str>),
+    Array(Arc<Vec<JsValue>>),
+    Object(Arc<BTreeMap<String, JsValue>>),
     Func(JsFunc),
 }
 
@@ -114,24 +134,31 @@ impl JsValue {
             JsValue::Bool(b) => b.to_string(),
             JsValue::Int(n) => n.to_string(),
             JsValue::Float(f) => f.to_string(),
-            JsValue::Str(s) => s.clone(),
+            JsValue::Str(s) => s.to_string(),
             JsValue::Array(_) | JsValue::Object(_) => json_stringify(self, 0).unwrap_or_else(|_| "[object]".to_owned()),
             JsValue::Func(_) => "[Function]".to_owned(),
         }
     }
 
     pub fn approx_bytes(&self) -> usize {
+        self.approx_size(&mut 0, 0).0
+    }
+
+    /// Returns `(approx_bytes, nesting depth)` and adds the number of nodes walked to `nodes`.
+    fn approx_size(&self, nodes: &mut usize, depth: usize) -> (usize, usize) {
+        *nodes += 1;
         match self {
-            JsValue::Null | JsValue::Bool(_) | JsValue::Int(_) | JsValue::Float(_) => 16,
-            JsValue::Str(s) => 24 + s.len(),
-            JsValue::Array(items) => 24 + items.iter().map(Self::approx_bytes).sum::<usize>(),
-            JsValue::Object(map) => {
-                32 + map
-                    .iter()
-                    .map(|(k, v)| k.len() + v.approx_bytes())
-                    .sum::<usize>()
-            }
-            JsValue::Func(_) => 64,
+            JsValue::Null | JsValue::Bool(_) | JsValue::Int(_) | JsValue::Float(_) => (16, depth),
+            JsValue::Str(s) => (24 + s.len(), depth),
+            JsValue::Array(items) => items.iter().fold((24, depth), |(b, d), v| {
+                let (vb, vd) = v.approx_size(nodes, depth + 1);
+                (b.saturating_add(vb), d.max(vd))
+            }),
+            JsValue::Object(map) => map.iter().fold((32, depth), |(b, d), (k, v)| {
+                let (vb, vd) = v.approx_size(nodes, depth + 1);
+                (b.saturating_add(k.len()).saturating_add(vb), d.max(vd))
+            }),
+            JsValue::Func(_) => (64, depth),
         }
     }
 
@@ -151,17 +178,17 @@ pub fn js_to_script_value(val: &JsValue) -> Result<ScriptValue, ScriptError> {
         JsValue::Bool(b) => Ok(ScriptValue::Bool(*b)),
         JsValue::Int(n) => Ok(ScriptValue::Int(*n)),
         JsValue::Float(f) => Ok(ScriptValue::Float(*f)),
-        JsValue::Str(s) => Ok(ScriptValue::Str(s.clone())),
+        JsValue::Str(s) => Ok(ScriptValue::Str(s.to_string())),
         JsValue::Array(items) => {
             let mut out = Vec::with_capacity(items.len());
-            for item in items {
+            for item in items.iter() {
                 out.push(js_to_script_value(item)?);
             }
             Ok(ScriptValue::Array(out))
         }
         JsValue::Object(map) => {
             let mut out = BTreeMap::new();
-            for (k, v) in map {
+            for (k, v) in map.iter() {
                 out.insert(k.clone(), js_to_script_value(v)?);
             }
             Ok(ScriptValue::Map(out))
@@ -175,14 +202,16 @@ pub fn script_to_js_value(val: &ScriptValue) -> JsValue {
         ScriptValue::Bool(b) => JsValue::Bool(*b),
         ScriptValue::Int(n) => JsValue::Int(*n),
         ScriptValue::Float(f) => JsValue::Float(*f),
-        ScriptValue::Str(s) => JsValue::Str(s.clone()),
-        ScriptValue::Bytes(b) => JsValue::Str(String::from_utf8_lossy(b).into_owned()),
-        ScriptValue::Array(items) => JsValue::Array(items.iter().map(script_to_js_value).collect()),
-        ScriptValue::Map(map) => JsValue::Object(
+        ScriptValue::Str(s) => JsValue::Str(s.as_str().into()),
+        ScriptValue::Bytes(b) => JsValue::Str(String::from_utf8_lossy(b).into()),
+        ScriptValue::Array(items) => {
+            JsValue::Array(Arc::new(items.iter().map(script_to_js_value).collect()))
+        }
+        ScriptValue::Map(map) => JsValue::Object(Arc::new(
             map.iter()
                 .map(|(k, v)| (k.clone(), script_to_js_value(v)))
                 .collect(),
-        ),
+        )),
     }
 }
 
@@ -190,6 +219,8 @@ pub fn script_to_js_value(val: &ScriptValue) -> JsValue {
 struct VarBinding {
     value: JsValue,
     is_const: bool,
+    /// Cached `value.approx_bytes()`, so live-memory accounting never rewalks values.
+    bytes: usize,
 }
 
 enum Flow {
@@ -202,6 +233,7 @@ enum Flow {
 /// Isolated per-resource sandboxed JS VM.
 pub struct JsResourceVm {
     pub resource: String,
+    pub side: ScriptSide,
     pub config: JsSandboxConfig,
     scopes: Vec<BTreeMap<String, VarBinding>>,
     pub net_events: BTreeMap<String, Vec<JsFunc>>,
@@ -210,13 +242,19 @@ pub struct JsResourceVm {
     steps_used: u64,
     turn_start: Instant,
     call_depth: usize,
+    eval_depth: usize,
     estimated_memory: usize,
 }
 
 impl JsResourceVm {
     pub fn new(resource: String, config: JsSandboxConfig) -> Self {
+        Self::new_for_side(resource, ScriptSide::Server, config)
+    }
+
+    pub fn new_for_side(resource: String, side: ScriptSide, config: JsSandboxConfig) -> Self {
         Self {
             resource,
+            side,
             config,
             scopes: vec![BTreeMap::new()],
             net_events: BTreeMap::new(),
@@ -225,6 +263,7 @@ impl JsResourceVm {
             steps_used: 0,
             turn_start: Instant::now(),
             call_depth: 0,
+            eval_depth: 0,
             estimated_memory: 0,
         }
     }
@@ -237,6 +276,7 @@ impl JsResourceVm {
         self.steps_used = 0;
         self.turn_start = Instant::now();
         self.call_depth = 0;
+        self.eval_depth = 0;
         self.recompute_live_memory();
     }
 
@@ -244,9 +284,7 @@ impl JsResourceVm {
         let mut live: usize = 0;
         for scope in &self.scopes {
             for (k, binding) in scope {
-                live = live
-                    .saturating_add(k.len())
-                    .saturating_add(binding.value.approx_bytes());
+                live = live.saturating_add(k.len()).saturating_add(binding.bytes);
             }
         }
         self.estimated_memory = live;
@@ -258,7 +296,12 @@ impl JsResourceVm {
     }
 
     fn tick_step(&mut self) -> Result<(), ScriptError> {
-        self.steps_used += 1;
+        self.charge_steps(1)
+    }
+
+    /// Charges `n` interpreter steps (work proportional to data size costs proportional steps).
+    fn charge_steps(&mut self, n: usize) -> Result<(), ScriptError> {
+        self.steps_used = self.steps_used.saturating_add(n as u64);
         if self.steps_used > self.config.step_budget {
             let elapsed_us = self.turn_start.elapsed().as_micros() as u64;
             return Err(ScriptError::WatchdogTimeout {
@@ -268,6 +311,33 @@ impl JsResourceVm {
             });
         }
         Ok(())
+    }
+
+    /// Returns `value.approx_bytes()`, charging steps for the nodes walked and rejecting values
+    /// nested deeper than [`MAX_VALUE_DEPTH`].
+    fn measure(&mut self, value: &JsValue) -> Result<usize, ScriptError> {
+        let mut nodes = 0;
+        let (bytes, depth) = value.approx_size(&mut nodes, 0);
+        self.charge_steps(nodes / NODES_PER_STEP)?;
+        if depth > MAX_VALUE_DEPTH {
+            return Err(ScriptError::SandboxViolation(format!(
+                "JS VM '{}' exceeded max value nesting depth ({MAX_VALUE_DEPTH})",
+                self.resource
+            )));
+        }
+        Ok(bytes)
+    }
+
+    /// Charges steps for copying `value` out to the host.
+    fn charge_copy(&mut self, value: &JsValue) -> Result<(), ScriptError> {
+        let bytes = self.measure(value)?;
+        self.charge_steps(bytes / BYTES_PER_STEP)
+    }
+
+    /// Charges memory and steps for a freshly allocated `bytes`-sized string.
+    fn charge_alloc(&mut self, bytes: usize) -> Result<(), ScriptError> {
+        self.charge_steps(bytes / BYTES_PER_STEP)?;
+        self.charge_memory(bytes)
     }
 
     fn charge_memory(&mut self, bytes: usize) -> Result<(), ScriptError> {
@@ -335,11 +405,19 @@ impl JsResourceVm {
         let mut frame = BTreeMap::new();
         for (idx, param) in func.params.iter().enumerate() {
             let val = args.get(idx).cloned().unwrap_or(JsValue::Null);
+            let bytes = match self.measure(&val) {
+                Ok(b) => b,
+                Err(e) => {
+                    self.call_depth -= 1;
+                    return Err(e);
+                }
+            };
             frame.insert(
                 param.clone(),
                 VarBinding {
                     value: val,
                     is_const: false,
+                    bytes,
                 },
             );
         }
@@ -370,7 +448,31 @@ impl JsResourceVm {
         Ok(Flow::None)
     }
 
+    fn enter_eval(&mut self) -> Result<(), ScriptError> {
+        self.eval_depth += 1;
+        if self.eval_depth > MAX_EVAL_DEPTH {
+            self.eval_depth -= 1;
+            return Err(ScriptError::Runtime {
+                resource: self.resource.clone(),
+                message: format!("maximum evaluation depth ({MAX_EVAL_DEPTH}) exceeded"),
+            });
+        }
+        Ok(())
+    }
+
     fn exec_stmt(
+        &mut self,
+        stmt: &Stmt,
+        host: &dyn ScriptHostApi,
+        bridge: &mut Option<&mut dyn ExportBridge>,
+    ) -> Result<Flow, ScriptError> {
+        self.enter_eval()?;
+        let res = self.exec_stmt_inner(stmt, host, bridge);
+        self.eval_depth -= 1;
+        res
+    }
+
+    fn exec_stmt_inner(
         &mut self,
         stmt: &Stmt,
         host: &dyn ScriptHostApi,
@@ -386,13 +488,15 @@ impl JsResourceVm {
                     Some(e) => self.eval_expr(e, host, bridge)?,
                     None => JsValue::Null,
                 };
-                self.charge_memory(val.approx_bytes())?;
+                let bytes = self.measure(&val)?;
+                self.charge_memory(bytes)?;
                 if let Some(scope) = self.scopes.last_mut() {
                     scope.insert(
                         name.clone(),
                         VarBinding {
                             value: val,
                             is_const: *is_const,
+                            bytes,
                         },
                     );
                 }
@@ -403,12 +507,14 @@ impl JsResourceVm {
                     params: params.clone(),
                     body: body.clone(),
                 });
+                let bytes = func.approx_bytes();
                 if let Some(scope) = self.scopes.last_mut() {
                     scope.insert(
                         name.clone(),
                         VarBinding {
                             value: func,
                             is_const: false,
+                            bytes,
                         },
                     );
                 }
@@ -499,19 +605,30 @@ impl JsResourceVm {
                 body,
             } => {
                 let iter_val = self.eval_expr(iterable, host, bridge)?;
-                let items = match iter_val {
-                    JsValue::Array(arr) => arr,
-                    JsValue::Str(s) => s.chars().map(|c| JsValue::Str(c.to_string())).collect(),
-                    _ => Vec::new(),
-                };
-                for item in items {
+                // Walk the shared value one item per step instead of copying it up front.
+                let mut pos = 0usize;
+                loop {
+                    let item = match &iter_val {
+                        JsValue::Array(arr) => arr.get(pos).cloned(),
+                        JsValue::Str(s) => s[pos..].chars().next().map(|c| {
+                            pos += c.len_utf8() - 1;
+                            JsValue::Str(c.to_string().into())
+                        }),
+                        _ => None,
+                    };
+                    let Some(item) = item else {
+                        break;
+                    };
+                    pos += 1;
                     self.tick_step()?;
+                    let bytes = self.measure(&item)?;
                     let mut frame = BTreeMap::new();
                     frame.insert(
                         var_name.clone(),
                         VarBinding {
                             value: item,
                             is_const: false,
+                            bytes,
                         },
                     );
                     self.scopes.push(frame);
@@ -550,12 +667,12 @@ impl JsResourceVm {
     }
 
     fn set_var(&mut self, name: &str, value: JsValue) -> Result<(), ScriptError> {
-        let new_bytes = value.approx_bytes();
+        let new_bytes = self.measure(&value)?;
         let old_bytes = self
             .scopes
             .iter()
             .rev()
-            .find_map(|s| s.get(name).map(|b| b.value.approx_bytes()))
+            .find_map(|s| s.get(name).map(|b| b.bytes))
             .unwrap_or(0);
         if new_bytes > old_bytes {
             self.charge_memory(new_bytes - old_bytes)?;
@@ -571,6 +688,7 @@ impl JsResourceVm {
                     });
                 }
                 b.value = value;
+                b.bytes = new_bytes;
                 return Ok(());
             }
         }
@@ -580,13 +698,92 @@ impl JsResourceVm {
                 VarBinding {
                     value,
                     is_const: false,
+                    bytes: new_bytes,
                 },
             );
         }
         Ok(())
     }
 
+    /// Stores `val` at `key` (array index or object key) of the array/object held by variable
+    /// `name`, mutating it in place so a uniquely held value is never copied. Returns `Ok(false)`
+    /// if no such variable exists. `not_container` is the error message for other targets.
+    fn set_in_var(
+        &mut self,
+        name: &str,
+        key: JsValue,
+        val: JsValue,
+        not_container: &str,
+    ) -> Result<bool, ScriptError> {
+        if let JsValue::Str(k) = &key {
+            self.check_safe_prop(k)?;
+        }
+        let val_bytes = self.measure(&val)?;
+        let mut nodes = 0;
+        let Some(b) = self.scopes.iter_mut().rev().find_map(|s| s.get_mut(name)) else {
+            return Ok(false);
+        };
+        if b.is_const {
+            return Err(ScriptError::Runtime {
+                resource: self.resource.clone(),
+                message: format!("cannot reassign const variable '{name}'"),
+            });
+        }
+        let old_bytes = b.bytes;
+        // (bytes added besides `val`, bytes of the replaced element)
+        let (added, removed) = match (&mut b.value, key) {
+            (JsValue::Array(arr), JsValue::Int(i)) if i >= 0 => {
+                let u = i as usize;
+                if u < arr.len() {
+                    let old = std::mem::replace(&mut Arc::make_mut(arr)[u], val);
+                    (0, old.approx_size(&mut nodes, 0).0)
+                } else if u == arr.len() {
+                    Arc::make_mut(arr).push(val);
+                    (0, 0)
+                } else {
+                    return Ok(true);
+                }
+            }
+            (JsValue::Object(map), JsValue::Str(k)) => {
+                match Arc::make_mut(map).insert(k.to_string(), val) {
+                    Some(old) => (0, old.approx_size(&mut nodes, 0).0),
+                    None => (k.len(), 0),
+                }
+            }
+            _ => {
+                return Err(ScriptError::Runtime {
+                    resource: self.resource.clone(),
+                    message: not_container.to_owned(),
+                });
+            }
+        };
+        let new_bytes = old_bytes
+            .saturating_add(val_bytes)
+            .saturating_add(added)
+            .saturating_sub(removed);
+        b.bytes = new_bytes;
+        self.charge_steps(nodes / NODES_PER_STEP)?;
+        if new_bytes > old_bytes {
+            self.charge_memory(new_bytes - old_bytes)?;
+        } else {
+            self.estimated_memory = self.estimated_memory.saturating_sub(old_bytes - new_bytes);
+        }
+        Ok(true)
+    }
+
     fn eval_expr(
+        &mut self,
+        expr: &Expr,
+        host: &dyn ScriptHostApi,
+        bridge: &mut Option<&mut dyn ExportBridge>,
+    ) -> Result<JsValue, ScriptError> {
+        self.enter_eval()?;
+        let res = self.eval_expr_inner(expr, host, bridge);
+        self.eval_depth -= 1;
+        res
+    }
+
+    fn eval_expr_inner(
         &mut self,
         expr: &Expr,
         host: &dyn ScriptHostApi,
@@ -612,8 +809,9 @@ impl JsResourceVm {
                 for e in elems {
                     out.push(self.eval_expr(e, host, bridge)?);
                 }
-                let val = JsValue::Array(out);
-                self.charge_memory(val.approx_bytes())?;
+                let val = JsValue::Array(Arc::new(out));
+                let bytes = self.measure(&val)?;
+                self.charge_memory(bytes)?;
                 Ok(val)
             }
             Expr::Object(props) => {
@@ -623,8 +821,9 @@ impl JsResourceVm {
                     let val = self.eval_expr(v, host, bridge)?;
                     map.insert(k.clone(), val);
                 }
-                let val = JsValue::Object(map);
-                self.charge_memory(val.approx_bytes())?;
+                let val = JsValue::Object(Arc::new(map));
+                let bytes = self.measure(&val)?;
+                self.charge_memory(bytes)?;
                 Ok(val)
             }
             Expr::Function { params, body } => Ok(JsValue::Func(JsFunc {
@@ -635,7 +834,7 @@ impl JsResourceVm {
                 let v = self.eval_expr(expr, host, bridge)?;
                 match op {
                     UnaryOp::Not => Ok(JsValue::Bool(!v.is_truthy())),
-                    UnaryOp::Typeof => Ok(JsValue::Str(v.type_name().to_owned())),
+                    UnaryOp::Typeof => Ok(JsValue::Str(v.type_name().into())),
                     UnaryOp::Neg => match v {
                         JsValue::Int(n) => Ok(JsValue::Int(n.wrapping_neg())),
                         JsValue::Float(f) => Ok(JsValue::Float(-f)),
@@ -697,6 +896,7 @@ impl JsResourceVm {
                         Ok(JsValue::Int(arr.len() as i64))
                     }
                     JsValue::Str(s) if property == "length" => {
+                        self.charge_steps(s.len() / BYTES_PER_STEP)?;
                         Ok(JsValue::Int(s.chars().count() as i64))
                     }
                     _ => Ok(JsValue::Null),
@@ -711,13 +911,15 @@ impl JsResourceVm {
                     }
                     (JsValue::Object(map), JsValue::Str(k)) => {
                         self.check_safe_prop(&k)?;
-                        Ok(map.get(&k).cloned().unwrap_or(JsValue::Null))
+                        Ok(map.get(&*k).cloned().unwrap_or(JsValue::Null))
                     }
-                    (JsValue::Str(s), JsValue::Int(i)) if i >= 0 => Ok(s
-                        .chars()
-                        .nth(i as usize)
-                        .map(|c| JsValue::Str(c.to_string()))
-                        .unwrap_or(JsValue::Null)),
+                    (JsValue::Str(s), JsValue::Int(i)) if i >= 0 => {
+                        self.charge_steps(s.len() / BYTES_PER_STEP)?;
+                        Ok(s.chars()
+                            .nth(i as usize)
+                            .map(|c| JsValue::Str(c.to_string().into()))
+                            .unwrap_or(JsValue::Null))
+                    }
                     _ => Ok(JsValue::Null),
                 }
             }
@@ -736,39 +938,26 @@ impl JsResourceVm {
             Expr::Ident(name) => self.set_var(name, val),
             Expr::Member { object, property } => {
                 self.check_safe_prop(property)?;
-                if let Expr::Ident(obj_name) = object.as_ref() {
-                    let mut current = self.get_var(obj_name).unwrap_or_else(|| JsValue::Object(BTreeMap::new()));
-                    if let JsValue::Object(ref mut map) = current {
-                        map.insert(property.clone(), val);
-                        return self.set_var(obj_name, current);
-                    }
+                let Expr::Ident(obj_name) = object.as_ref() else {
+                    return Err(ScriptError::Runtime {
+                        resource: self.resource.clone(),
+                        message: format!("cannot assign property '{property}' on non-object"),
+                    });
+                };
+                let key = JsValue::Str(property.as_str().into());
+                let msg = format!("cannot assign property '{property}' on non-object");
+                if self.set_in_var(obj_name, key, val.clone(), &msg)? {
+                    return Ok(());
                 }
-                Err(ScriptError::Runtime {
-                    resource: self.resource.clone(),
-                    message: format!("cannot assign property '{property}' on non-object"),
-                })
+                let obj = BTreeMap::from([(property.clone(), val)]);
+                self.set_var(obj_name, JsValue::Object(Arc::new(obj)))
             }
             Expr::Index { object, index } => {
                 let idx = self.eval_expr(index, host, bridge)?;
-                if let Expr::Ident(obj_name) = object.as_ref() {
-                    let mut current = self.get_var(obj_name).unwrap_or(JsValue::Null);
-                    match (&mut current, idx) {
-                        (JsValue::Array(arr), JsValue::Int(i)) if i >= 0 => {
-                            let u = i as usize;
-                            if u < arr.len() {
-                                arr[u] = val;
-                            } else if u == arr.len() {
-                                arr.push(val);
-                            }
-                            return self.set_var(obj_name, current);
-                        }
-                        (JsValue::Object(map), JsValue::Str(k)) => {
-                            self.check_safe_prop(&k)?;
-                            map.insert(k, val);
-                            return self.set_var(obj_name, current);
-                        }
-                        _ => {}
-                    }
+                if let Expr::Ident(obj_name) = object.as_ref()
+                    && self.set_in_var(obj_name, idx, val, "invalid index assignment target")?
+                {
+                    return Ok(());
                 }
                 Err(ScriptError::Runtime {
                     resource: self.resource.clone(),
@@ -819,34 +1008,38 @@ impl JsResourceVm {
         l: JsValue,
         r: JsValue,
     ) -> Result<JsValue, ScriptError> {
+        if let (JsValue::Str(a), JsValue::Str(b)) = (&l, &r) {
+            // Comparing strings scans them.
+            self.charge_steps(a.len().min(b.len()) / BYTES_PER_STEP)?;
+        }
         match op {
             BinaryOp::Add => match (l, r) {
                 (JsValue::Int(a), JsValue::Int(b)) => Ok(JsValue::Int(a.saturating_add(b))),
                 (JsValue::Str(a), JsValue::Str(b)) => {
                     let total = a.len().saturating_add(b.len());
-                    self.charge_memory(total)?;
+                    self.charge_alloc(total)?;
                     let mut s = String::with_capacity(total);
                     s.push_str(&a);
                     s.push_str(&b);
-                    Ok(JsValue::Str(s))
+                    Ok(JsValue::Str(s.into()))
                 }
                 (JsValue::Str(a), b) => {
                     let b_str = b.to_display_string();
                     let total = a.len().saturating_add(b_str.len());
-                    self.charge_memory(total)?;
+                    self.charge_alloc(total)?;
                     let mut s = String::with_capacity(total);
                     s.push_str(&a);
                     s.push_str(&b_str);
-                    Ok(JsValue::Str(s))
+                    Ok(JsValue::Str(s.into()))
                 }
                 (a, JsValue::Str(b)) => {
                     let a_str = a.to_display_string();
                     let total = a_str.len().saturating_add(b.len());
-                    self.charge_memory(total)?;
+                    self.charge_alloc(total)?;
                     let mut s = String::with_capacity(total);
                     s.push_str(&a_str);
                     s.push_str(&b);
-                    Ok(JsValue::Str(s))
+                    Ok(JsValue::Str(s.into()))
                 }
                 (a, b) => Ok(JsValue::Float(
                     a.as_f64().unwrap_or(f64::NAN) + b.as_f64().unwrap_or(f64::NAN),
@@ -930,19 +1123,21 @@ impl JsResourceVm {
                                 }
                             }
                         })?;
-                        self.charge_memory(out.len())?;
-                        return Ok(JsValue::Str(out));
+                        self.charge_alloc(out.len())?;
+                        return Ok(JsValue::Str(out.into()));
                     }
                     ("JSON", "parse") => {
                         let s = args
                             .first()
                             .map(JsValue::to_display_string)
                             .unwrap_or_default();
+                        self.charge_steps(s.len() / BYTES_PER_STEP)?;
                         let parsed = json_parse(&s).map_err(|m| ScriptError::Runtime {
                             resource: self.resource.clone(),
                             message: m,
                         })?;
-                        self.charge_memory(parsed.approx_bytes())?;
+                        let bytes = self.measure(&parsed)?;
+                        self.charge_memory(bytes)?;
                         return Ok(parsed);
                     }
                     ("Math", "floor") => {
@@ -962,20 +1157,22 @@ impl JsResourceVm {
                 // Array/String methods on an identifier variable (e.g. `arr.push(x)`, `s.toUpperCase()`)
                 if let Some(target_val) = self.get_var(ns) {
                     match (target_val, property.as_str()) {
-                        (JsValue::Array(mut arr), "push") => {
+                        (JsValue::Array(arr), "push") => {
+                            let mut len = arr.len();
+                            // Release this copy so the variable's array is appended in place.
+                            drop(arr);
                             for item in args {
-                                self.charge_memory(item.approx_bytes())?;
-                                arr.push(item);
+                                self.set_in_var(ns, JsValue::Int(len as i64), item, "push on non-array")?;
+                                len += 1;
                             }
-                            let len = arr.len() as i64;
-                            self.set_var(ns, JsValue::Array(arr))?;
-                            return Ok(JsValue::Int(len));
+                            return Ok(JsValue::Int(len as i64));
                         }
                         (JsValue::Array(arr), "join") => {
                             let sep = args
                                 .first()
                                 .map(JsValue::to_display_string)
                                 .unwrap_or_else(|| ",".to_owned());
+                            self.charge_steps(arr.len() / NODES_PER_STEP)?;
                             let remaining = self
                                 .config
                                 .max_memory_bytes
@@ -996,7 +1193,7 @@ impl JsResourceVm {
                                 }
                                 parts.push(piece);
                             }
-                            self.charge_memory(total_len)?;
+                            self.charge_alloc(total_len)?;
                             let mut joined = String::with_capacity(total_len);
                             for (i, piece) in parts.iter().enumerate() {
                                 if i > 0 {
@@ -1004,22 +1201,26 @@ impl JsResourceVm {
                                 }
                                 joined.push_str(piece);
                             }
-                            return Ok(JsValue::Str(joined));
+                            return Ok(JsValue::Str(joined.into()));
                         }
                         (JsValue::Str(s), "toUpperCase") => {
-                            return Ok(JsValue::Str(s.to_uppercase()));
+                            self.charge_steps(s.len() / BYTES_PER_STEP)?;
+                            return Ok(JsValue::Str(s.to_uppercase().into()));
                         }
                         (JsValue::Str(s), "toLowerCase") => {
-                            return Ok(JsValue::Str(s.to_lowercase()));
+                            self.charge_steps(s.len() / BYTES_PER_STEP)?;
+                            return Ok(JsValue::Str(s.to_lowercase().into()));
                         }
                         (JsValue::Str(s), "trim") => {
-                            return Ok(JsValue::Str(s.trim().to_owned()));
+                            self.charge_steps(s.len() / BYTES_PER_STEP)?;
+                            return Ok(JsValue::Str(s.trim().into()));
                         }
                         (JsValue::Str(s), "includes") => {
                             let needle = args
                                 .first()
                                 .map(JsValue::to_display_string)
                                 .unwrap_or_default();
+                            self.charge_steps((s.len() + needle.len()) / BYTES_PER_STEP)?;
                             return Ok(JsValue::Bool(s.contains(&needle)));
                         }
                         _ => {}
@@ -1041,7 +1242,7 @@ impl JsResourceVm {
             }
             match name.as_str() {
                 "print" => return self.builtin_print(args, host),
-                "GetCurrentResourceName" => return Ok(JsValue::Str(self.resource.clone())),
+                "GetCurrentResourceName" => return Ok(JsValue::Str(self.resource.as_str().into())),
                 "RegisterNetEvent" => return self.builtin_register_event(args, true),
                 "AddEventHandler" => return self.builtin_register_event(args, false),
                 "onResourceStart" => return self.builtin_lifecycle_hook("onResourceStart", args),
@@ -1050,6 +1251,29 @@ impl JsResourceVm {
                 "TriggerClientEvent" => return self.builtin_trigger_client_event(args, host),
                 "TriggerServerEvent" => return self.builtin_trigger_server_event(args, host),
                 "exports" => return self.builtin_register_export(args),
+                // ConVars API
+                "GetConvar" => return self.builtin_get_convar(args, host),
+                "GetConvarInt" => return self.builtin_get_convar_int(args, host),
+                "SetConvar" => {
+                    return self.builtin_set_convar(args, host, ConVarScope::ServerOnly);
+                }
+                "SetConvarReplicated" => {
+                    return self.builtin_set_convar(args, host, ConVarScope::Replicated);
+                }
+                "SetConvarServerInfo" => {
+                    return self.builtin_set_convar(args, host, ConVarScope::ServerInfo);
+                }
+                // Per-Resource Persistent KVP API
+                "GetResourceKvpString" => return self.builtin_get_kvp_string(args, host),
+                "GetResourceKvpInt" => return self.builtin_get_kvp_int(args, host),
+                "GetResourceKvpFloat" => return self.builtin_get_kvp_float(args, host),
+                "SetResourceKvp" => return self.builtin_set_kvp_string(args, host),
+                "SetResourceKvpInt" => return self.builtin_set_kvp_int(args, host),
+                "SetResourceKvpFloat" => return self.builtin_set_kvp_float(args, host),
+                "DeleteResourceKvp" => return self.builtin_delete_kvp(args, host),
+                "StartFindKvp" => return self.builtin_start_find_kvp(args, host),
+                "FindKvp" => return self.builtin_find_kvp(args, host),
+                "EndFindKvp" => return self.builtin_end_find_kvp(args, host),
                 _ => {
                     if let Some(JsValue::Func(func)) = self.get_var(name) {
                         return self.invoke_func(&func, args, host, bridge);
@@ -1078,7 +1302,7 @@ impl JsResourceVm {
     }
 
     fn builtin_print(
-        &self,
+        &mut self,
         args: Vec<JsValue>,
         host: &dyn ScriptHostApi,
     ) -> Result<JsValue, ScriptError> {
@@ -1087,6 +1311,7 @@ impl JsResourceVm {
             .map(JsValue::to_display_string)
             .collect::<Vec<_>>()
             .join(" ");
+        self.charge_steps(msg.len() / BYTES_PER_STEP)?;
         host.log(&self.resource, &msg);
         Ok(JsValue::Null)
     }
@@ -1120,9 +1345,9 @@ impl JsResourceVm {
             } else {
                 &mut self.local_events
             };
-            map.entry(event_name.clone()).or_default().push(func.clone());
+            map.entry(event_name.to_string()).or_default().push(func.clone());
         } else if is_net {
-            self.net_events.entry(event_name.clone()).or_default();
+            self.net_events.entry(event_name.to_string()).or_default();
         }
         Ok(JsValue::Null)
     }
@@ -1146,7 +1371,7 @@ impl JsResourceVm {
     }
 
     fn builtin_trigger_local_event(
-        &self,
+        &mut self,
         args: Vec<JsValue>,
         host: &dyn ScriptHostApi,
     ) -> Result<JsValue, ScriptError> {
@@ -1158,6 +1383,7 @@ impl JsResourceVm {
         };
         let mut sv_args = Vec::with_capacity(args.len().saturating_sub(1));
         for a in args.iter().skip(1) {
+            self.charge_copy(a)?;
             sv_args.push(js_to_script_value(a)?);
         }
         host.trigger_local_event(&self.resource, name, sv_args)?;
@@ -1165,7 +1391,7 @@ impl JsResourceVm {
     }
 
     fn builtin_trigger_client_event(
-        &self,
+        &mut self,
         args: Vec<JsValue>,
         host: &dyn ScriptHostApi,
     ) -> Result<JsValue, ScriptError> {
@@ -1190,6 +1416,7 @@ impl JsResourceVm {
         };
         let mut sv_args = Vec::with_capacity(args.len().saturating_sub(2));
         for a in args.iter().skip(2) {
+            self.charge_copy(a)?;
             sv_args.push(js_to_script_value(a)?);
         }
         host.trigger_client_event(&self.resource, name, target, sv_args)?;
@@ -1197,7 +1424,7 @@ impl JsResourceVm {
     }
 
     fn builtin_trigger_server_event(
-        &self,
+        &mut self,
         args: Vec<JsValue>,
         host: &dyn ScriptHostApi,
     ) -> Result<JsValue, ScriptError> {
@@ -1209,6 +1436,7 @@ impl JsResourceVm {
         };
         let mut sv_args = Vec::with_capacity(args.len().saturating_sub(1));
         for a in args.iter().skip(1) {
+            self.charge_copy(a)?;
             sv_args.push(js_to_script_value(a)?);
         }
         host.trigger_server_event(&self.resource, name, sv_args)?;
@@ -1224,13 +1452,314 @@ impl JsResourceVm {
                     .to_owned(),
             });
         };
-        if self.exports.len() >= MAX_JS_EXPORTS && !self.exports.contains_key(name) {
+        if self.exports.len() >= MAX_JS_EXPORTS && !self.exports.contains_key(&**name) {
             return Err(ScriptError::SandboxViolation(format!(
                 "exceeded max exports ({MAX_JS_EXPORTS})"
             )));
         }
-        self.exports.insert(name.clone(), func.clone());
+        self.exports.insert(name.to_string(), func.clone());
         Ok(JsValue::Null)
+    }
+
+    fn builtin_get_convar(
+        &mut self,
+        args: Vec<JsValue>,
+        host: &dyn ScriptHostApi,
+    ) -> Result<JsValue, ScriptError> {
+        let Some(JsValue::Str(key)) = args.first() else {
+            return Err(ScriptError::Runtime {
+                resource: self.resource.clone(),
+                message: "GetConvar(key, default) requires a string key".to_owned(),
+            });
+        };
+        let default = match args.get(1) {
+            Some(JsValue::Null) | None => String::new(),
+            Some(v) => v.to_display_string(),
+        };
+        let out = host.get_convar(key).unwrap_or(default);
+        self.charge_alloc(out.len())?;
+        Ok(JsValue::Str(out.into()))
+    }
+
+    fn builtin_get_convar_int(
+        &mut self,
+        args: Vec<JsValue>,
+        host: &dyn ScriptHostApi,
+    ) -> Result<JsValue, ScriptError> {
+        let Some(JsValue::Str(key)) = args.first() else {
+            return Err(ScriptError::Runtime {
+                resource: self.resource.clone(),
+                message: "GetConvarInt(key, default) requires a string key".to_owned(),
+            });
+        };
+        let default = match args.get(1) {
+            Some(JsValue::Int(i)) => *i,
+            Some(JsValue::Float(f)) if f.is_finite() => f.trunc() as i64,
+            Some(JsValue::Str(s)) => s.trim().parse::<i64>().unwrap_or(0),
+            _ => 0,
+        };
+        let val = host
+            .get_convar(key)
+            .and_then(|raw| {
+                let t = raw.trim();
+                if let Ok(i) = t.parse::<i64>() {
+                    Some(i)
+                } else if let Ok(f) = t.parse::<f64>()
+                    && f.is_finite()
+                    && f >= (i64::MIN as f64)
+                    && f <= (i64::MAX as f64)
+                {
+                    Some(f.trunc() as i64)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(default);
+        Ok(JsValue::Int(val))
+    }
+
+    fn builtin_set_convar(
+        &mut self,
+        args: Vec<JsValue>,
+        host: &dyn ScriptHostApi,
+        scope: ConVarScope,
+    ) -> Result<JsValue, ScriptError> {
+        if self.side != ScriptSide::Server {
+            return Err(ScriptError::PermissionDenied(
+                "SetConvar* is restricted to server-side scripts".to_owned(),
+            ));
+        }
+        let Some(JsValue::Str(key)) = args.first() else {
+            return Err(ScriptError::Runtime {
+                resource: self.resource.clone(),
+                message: "SetConvar*(key, value) requires a string key".to_owned(),
+            });
+        };
+        let val = match args.get(1) {
+            Some(JsValue::Str(s)) => s.to_string(),
+            Some(JsValue::Int(i)) => i.to_string(),
+            Some(JsValue::Float(f)) if f.is_finite() => f.to_string(),
+            Some(JsValue::Bool(b)) => b.to_string(),
+            _ => {
+                return Err(ScriptError::Runtime {
+                    resource: self.resource.clone(),
+                    message: "SetConvar*(key, value) requires a string, number, or boolean value"
+                        .to_owned(),
+                });
+            }
+        };
+        host.set_convar_scoped(&self.resource, key, &val, scope)?;
+        Ok(JsValue::Null)
+    }
+
+    fn builtin_get_kvp_string(
+        &mut self,
+        args: Vec<JsValue>,
+        host: &dyn ScriptHostApi,
+    ) -> Result<JsValue, ScriptError> {
+        let Some(JsValue::Str(key)) = args.first() else {
+            return Err(ScriptError::Runtime {
+                resource: self.resource.clone(),
+                message: "GetResourceKvpString(key) requires a string key".to_owned(),
+            });
+        };
+        match host.get_resource_kvp(&self.resource, key)? {
+            Some(v) => {
+                let s = v.as_string();
+                self.charge_alloc(s.len())?;
+                Ok(JsValue::Str(s.into()))
+            }
+            None => Ok(JsValue::Null),
+        }
+    }
+
+    fn builtin_get_kvp_int(
+        &mut self,
+        args: Vec<JsValue>,
+        host: &dyn ScriptHostApi,
+    ) -> Result<JsValue, ScriptError> {
+        let Some(JsValue::Str(key)) = args.first() else {
+            return Err(ScriptError::Runtime {
+                resource: self.resource.clone(),
+                message: "GetResourceKvpInt(key) requires a string key".to_owned(),
+            });
+        };
+        let val = host
+            .get_resource_kvp(&self.resource, key)?
+            .map_or(0_i64, |v| v.as_int());
+        Ok(JsValue::Int(val))
+    }
+
+    fn builtin_get_kvp_float(
+        &mut self,
+        args: Vec<JsValue>,
+        host: &dyn ScriptHostApi,
+    ) -> Result<JsValue, ScriptError> {
+        let Some(JsValue::Str(key)) = args.first() else {
+            return Err(ScriptError::Runtime {
+                resource: self.resource.clone(),
+                message: "GetResourceKvpFloat(key) requires a string key".to_owned(),
+            });
+        };
+        let val = host
+            .get_resource_kvp(&self.resource, key)?
+            .map_or(0.0_f64, |v| v.as_float());
+        Ok(JsValue::Float(val))
+    }
+
+    fn builtin_set_kvp_string(
+        &mut self,
+        args: Vec<JsValue>,
+        host: &dyn ScriptHostApi,
+    ) -> Result<JsValue, ScriptError> {
+        let Some(JsValue::Str(key)) = args.first() else {
+            return Err(ScriptError::Runtime {
+                resource: self.resource.clone(),
+                message: "SetResourceKvp(key, value) requires a string key".to_owned(),
+            });
+        };
+        let val = match args.get(1) {
+            Some(JsValue::Str(s)) => s.to_string(),
+            Some(JsValue::Int(i)) => i.to_string(),
+            Some(JsValue::Float(f)) if f.is_finite() => f.to_string(),
+            Some(JsValue::Bool(b)) => b.to_string(),
+            _ => {
+                return Err(ScriptError::Runtime {
+                    resource: self.resource.clone(),
+                    message: "SetResourceKvp(key, value) requires a string, number, or boolean value"
+                        .to_owned(),
+                });
+            }
+        };
+        host.set_resource_kvp(&self.resource, key, KvpValue::String(val))?;
+        Ok(JsValue::Null)
+    }
+
+    fn builtin_set_kvp_int(
+        &mut self,
+        args: Vec<JsValue>,
+        host: &dyn ScriptHostApi,
+    ) -> Result<JsValue, ScriptError> {
+        let Some(JsValue::Str(key)) = args.first() else {
+            return Err(ScriptError::Runtime {
+                resource: self.resource.clone(),
+                message: "SetResourceKvpInt(key, value) requires a string key".to_owned(),
+            });
+        };
+        let val = match args.get(1) {
+            Some(JsValue::Int(i)) => *i,
+            Some(JsValue::Float(f)) if f.is_finite() => f.trunc() as i64,
+            _ => {
+                return Err(ScriptError::Runtime {
+                    resource: self.resource.clone(),
+                    message: "SetResourceKvpInt(key, value) requires an integer value".to_owned(),
+                });
+            }
+        };
+        host.set_resource_kvp(&self.resource, key, KvpValue::Int(val))?;
+        Ok(JsValue::Null)
+    }
+
+    fn builtin_set_kvp_float(
+        &mut self,
+        args: Vec<JsValue>,
+        host: &dyn ScriptHostApi,
+    ) -> Result<JsValue, ScriptError> {
+        let Some(JsValue::Str(key)) = args.first() else {
+            return Err(ScriptError::Runtime {
+                resource: self.resource.clone(),
+                message: "SetResourceKvpFloat(key, value) requires a string key".to_owned(),
+            });
+        };
+        let val = match args.get(1) {
+            Some(JsValue::Float(f)) => *f,
+            Some(JsValue::Int(i)) => *i as f64,
+            _ => {
+                return Err(ScriptError::Runtime {
+                    resource: self.resource.clone(),
+                    message: "SetResourceKvpFloat(key, value) requires a numeric value".to_owned(),
+                });
+            }
+        };
+        host.set_resource_kvp(&self.resource, key, KvpValue::Float(val))?;
+        Ok(JsValue::Null)
+    }
+
+    fn builtin_delete_kvp(
+        &mut self,
+        args: Vec<JsValue>,
+        host: &dyn ScriptHostApi,
+    ) -> Result<JsValue, ScriptError> {
+        let Some(JsValue::Str(key)) = args.first() else {
+            return Err(ScriptError::Runtime {
+                resource: self.resource.clone(),
+                message: "DeleteResourceKvp(key) requires a string key".to_owned(),
+            });
+        };
+        let deleted = host.delete_resource_kvp(&self.resource, key)?;
+        Ok(JsValue::Bool(deleted))
+    }
+
+    fn builtin_start_find_kvp(
+        &mut self,
+        args: Vec<JsValue>,
+        host: &dyn ScriptHostApi,
+    ) -> Result<JsValue, ScriptError> {
+        let prefix = match args.first() {
+            Some(JsValue::Str(s)) => s.as_ref(),
+            Some(JsValue::Null) | None => "",
+            _ => {
+                return Err(ScriptError::Runtime {
+                    resource: self.resource.clone(),
+                    message: "StartFindKvp(prefix) requires a string prefix".to_owned(),
+                });
+            }
+        };
+        let handle = host.start_find_kvp(&self.resource, prefix)?;
+        Ok(JsValue::Int(handle))
+    }
+
+    fn builtin_find_kvp(
+        &mut self,
+        args: Vec<JsValue>,
+        host: &dyn ScriptHostApi,
+    ) -> Result<JsValue, ScriptError> {
+        let handle = match args.first() {
+            Some(JsValue::Int(h)) => *h,
+            Some(JsValue::Float(f)) if f.is_finite() => f.trunc() as i64,
+            _ => {
+                return Err(ScriptError::Runtime {
+                    resource: self.resource.clone(),
+                    message: "FindKvp(handle) requires an integer handle".to_owned(),
+                });
+            }
+        };
+        match host.find_kvp(&self.resource, handle)? {
+            Some(k) => {
+                self.charge_alloc(k.len())?;
+                Ok(JsValue::Str(k.into()))
+            }
+            None => Ok(JsValue::Null),
+        }
+    }
+
+    fn builtin_end_find_kvp(
+        &mut self,
+        args: Vec<JsValue>,
+        host: &dyn ScriptHostApi,
+    ) -> Result<JsValue, ScriptError> {
+        let handle = match args.first() {
+            Some(JsValue::Int(h)) => *h,
+            Some(JsValue::Float(f)) if f.is_finite() => f.trunc() as i64,
+            _ => {
+                return Err(ScriptError::Runtime {
+                    resource: self.resource.clone(),
+                    message: "EndFindKvp(handle) requires an integer handle".to_owned(),
+                });
+            }
+        };
+        let closed = host.end_find_kvp(&self.resource, handle)?;
+        Ok(JsValue::Bool(closed))
     }
 
     fn builtin_call_export(
@@ -1240,7 +1769,7 @@ impl JsResourceVm {
         bridge: &mut Option<&mut dyn ExportBridge>,
     ) -> Result<JsValue, ScriptError> {
         let (target_res, export_name) = match (args.first(), args.get(1)) {
-            (Some(JsValue::Str(r)), Some(JsValue::Str(e))) => (r.clone(), e.clone()),
+            (Some(JsValue::Str(r)), Some(JsValue::Str(e))) => (r.to_string(), e.to_string()),
             _ => {
                 return Err(ScriptError::Runtime {
                     resource: self.resource.clone(),
@@ -1265,6 +1794,7 @@ impl JsResourceVm {
 
         let mut sv_args = Vec::with_capacity(call_args.len());
         for a in &call_args {
+            self.charge_copy(a)?;
             sv_args.push(js_to_script_value(a)?);
         }
 
@@ -1442,7 +1972,7 @@ impl<'a> JsonParser<'a> {
                 self.pos += 5;
                 Ok(JsValue::Bool(false))
             }
-            Some(b'"') => self.parse_string().map(JsValue::Str),
+            Some(b'"') => self.parse_string().map(|s| JsValue::Str(s.into())),
             Some(b'[') => self.parse_array(),
             Some(b'{') => self.parse_object(),
             Some(b'-' | b'0'..=b'9') => self.parse_number(),
@@ -1518,7 +2048,7 @@ impl<'a> JsonParser<'a> {
             self.skip_ws();
             if self.bytes.get(self.pos) == Some(&b']') {
                 self.pos += 1;
-                return Ok(JsValue::Array(items));
+                return Ok(JsValue::Array(Arc::new(items)));
             }
             items.push(self.parse_value()?);
             self.skip_ws();
@@ -1526,7 +2056,7 @@ impl<'a> JsonParser<'a> {
                 Some(b',') => self.pos += 1,
                 Some(b']') => {
                     self.pos += 1;
-                    return Ok(JsValue::Array(items));
+                    return Ok(JsValue::Array(Arc::new(items)));
                 }
                 _ => return Err("expected ',' or ']' in JSON array".to_owned()),
             }
@@ -1540,7 +2070,7 @@ impl<'a> JsonParser<'a> {
             self.skip_ws();
             if self.bytes.get(self.pos) == Some(&b'}') {
                 self.pos += 1;
-                return Ok(JsValue::Object(map));
+                return Ok(JsValue::Object(Arc::new(map)));
             }
             if self.bytes.get(self.pos) != Some(&b'"') {
                 return Err("expected string key in JSON object".to_owned());
@@ -1561,7 +2091,7 @@ impl<'a> JsonParser<'a> {
                 Some(b',') => self.pos += 1,
                 Some(b'}') => {
                     self.pos += 1;
-                    return Ok(JsValue::Object(map));
+                    return Ok(JsValue::Object(Arc::new(map)));
                 }
                 _ => return Err("expected ',' or '}' in JSON object".to_owned()),
             }

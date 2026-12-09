@@ -1306,6 +1306,78 @@ impl StandaloneWorldSync {
         });
     }
 
+    /// Freezes or unfreezes the local player ped via AOB-resolved `CPhysical::FreezePhysics` /
+    /// `UnfreezePhysics`. Used while the standalone Character Creator is open so WASD/controller
+    /// cannot walk away during character customization.
+    ///
+    /// # Safety
+    /// Must run on the main script tick thread with a valid live `local_ped`.
+    pub unsafe fn set_local_ped_frozen(
+        title: DiscoveredTitle,
+        local_ped: usize,
+        frozen: bool,
+    ) -> bool {
+        if local_ped < MIN_USER_ADDR {
+            return false;
+        }
+        let rva = if frozen {
+            title.save_free_boot.physical_freeze_physics
+        } else {
+            title.save_free_boot.physical_unfreeze_physics
+        };
+        let Some(rva) = rva else {
+            return false;
+        };
+        type FreezeFn = unsafe extern "C" fn(*mut u8);
+        let f: FreezeFn = unsafe { std::mem::transmute(title.base + rva) };
+        unsafe { f(local_ped as *mut u8) };
+        true
+    }
+
+    /// Zeroes local ped horizontal/vertical velocity in `PED_COMP_PHYSICS` (`0x32`).
+    pub fn zero_local_ped_velocity(title: DiscoveredTitle, local_ped: usize) {
+        if local_ped < MIN_USER_ADDR {
+            return;
+        }
+        if let Some(handle) = read_u32_safe(local_ped + ENTITY_HANDLE_OFF).filter(|&h| h != 0) {
+            write_ped_velocity(title.base, &title.extended_sync, handle, [0.0; 3], true);
+        }
+    }
+
+    /// Rotates the local player ped in place using AOB-resolved `CPed::SetHeading`.
+    ///
+    /// # Safety
+    /// Must run on the main script tick thread with a valid live `local_ped`.
+    pub unsafe fn set_local_ped_heading(title: DiscoveredTitle, local_ped: usize, heading: f32) {
+        if local_ped < MIN_USER_ADDR || !heading.is_finite() {
+            return;
+        }
+        if let Some(ws) = title.world_sync {
+            unsafe { engine_set_ped_heading(title.base, &ws, local_ped, heading) };
+        }
+    }
+
+    /// Applies a live Character Creator [`ParsedAppearance`] preview directly onto `local_ped`
+    /// using our PE-verified MetaPed variation pipeline.
+    ///
+    /// # Safety
+    /// Must run on the main script tick thread with a valid live `local_ped`.
+    pub unsafe fn apply_local_ped_preview_appearance(
+        title: DiscoveredTitle,
+        local_ped: usize,
+        app: &ParsedAppearance,
+    ) -> bool {
+        if local_ped < MIN_USER_ADDR {
+            return false;
+        }
+        let Some(handle) = read_u32_safe(local_ped + ENTITY_HANDLE_OFF).filter(|&h| h != 0) else {
+            return false;
+        };
+        unsafe {
+            engine_apply_ped_appearance(title.base, &title.world_3d_sync, local_ped, handle, app)
+        }
+    }
+
     /// Teleports the local player ped authoritatively using AOB-resolved `CPed::Teleport`
     /// (and sets heading when finite).
     ///
@@ -1445,6 +1517,7 @@ impl StandaloneWorldSync {
                 unsafe { engine_set_ped_heading(title.base, &ws, new_player, local_heading) };
             }
             self.last_friendly_attack_local_ped = 0;
+            self.local_appearance_ped_ptr = 0;
             crate::diag_log::log(
                 "local_swap_ok",
                 &format!("model=0x{:016x}", swap.model_hash),

@@ -265,12 +265,22 @@ pub fn is_gameplay_input_suppressed() -> bool {
     if NUI_HAS_FOCUS.load(Ordering::Acquire) && !NUI_KEEP_INPUT.load(Ordering::Acquire) {
         return true;
     }
-    if let Ok(st) = overlay_state_lock().try_lock()
-        && st.ui.captures_input()
-    {
-        return true;
-    }
-    false
+    is_overlay_capturing_input()
+}
+
+/// Returns `true` when the standalone D3D12 overlay itself is capturing mouse/keyboard input
+/// (Startup Browser, Loading, Chat, F8 Console, or Character Creator).
+pub fn is_overlay_capturing_input() -> bool {
+    overlay_state_lock()
+        .try_lock()
+        .is_ok_and(|st| st.ui.captures_input())
+}
+
+/// Returns `true` while the standalone RP Character Creator modal is open.
+pub fn is_creator_open() -> bool {
+    overlay_state_lock()
+        .try_lock()
+        .is_ok_and(|st| st.ui.creator_open)
 }
 
 /// Updates whether the game's native frontend / pause menu is currently active.

@@ -96,7 +96,7 @@ Reads a string ConVar value by name, returning defaultValue if unset.
 
 | Parameter | Type | Description |
 |---|---|---|
-| `name` | `string` | ConVar key (1..=64 ASCII [A-Za-z0-9_.:-]). |
+| `name` | `string` | ConVar key (1..=128 ASCII [A-Za-z0-9_.:-]). |
 | `defaultValue` | `string` | Fallback string returned when the ConVar is not set. |
 
 ```lua
@@ -109,37 +109,50 @@ Reads an integer ConVar value by name, returning defaultValue if unset or non-nu
 
 | Parameter | Type | Description |
 |---|---|---|
-| `name` | `string` | ConVar key (1..=64 ASCII [A-Za-z0-9_.:-]). |
+| `name` | `string` | ConVar key (1..=128 ASCII [A-Za-z0-9_.:-]). |
 | `defaultValue` | `integer` | Fallback integer returned when the ConVar is unset or unparseable. |
 
 ```lua
 local maxPlayers = GetConvarInt('sv_maxclients', 64)
 ```
 
-### `SetConvar(name: string, value: string) -> boolean` (`server`)
+### `SetConvar(name: string, value: string) -> nil` (`server`)
 
-Sets a server-only ConVar (max 64 B key, 512 B value, 256 ConVars total). Returns nil on client VMs.
+Sets a server-only ConVar (max 128 B key, 4096 B value, no NUL/CRLF, 512 ConVars total). Never replicated to clients; nil on client VMs.
 
 | Parameter | Type | Description |
 |---|---|---|
-| `name` | `string` | ConVar key (1..=64 ASCII [A-Za-z0-9_.:-]). |
-| `value` | `string` | ConVar string value (<= 512 bytes). |
+| `name` | `string` | ConVar key (1..=128 ASCII [A-Za-z0-9_.:-]). |
+| `value` | `string` | ConVar string value (<= 4096 bytes, no NUL/CRLF). |
 
 ```lua
 SetConvar('sv_economy_tax', '5')
 ```
 
-### `SetConvarReplicated(name: string, value: string) -> boolean` (`server`)
+### `SetConvarReplicated(name: string, value: string) -> nil` (`server`)
 
-Sets a server-authoritative ConVar marked for replication to clients (max 64 B key, 512 B value). Returns nil on client VMs.
+Sets a server-authoritative ConVar replicated to clients via GlobalState['__convar:<key>'] (max 128 B key, 4096 B value). Nil on client VMs.
 
 | Parameter | Type | Description |
 |---|---|---|
-| `name` | `string` | ConVar key (1..=64 ASCII [A-Za-z0-9_.:-]). |
-| `value` | `string` | Replicated string value (<= 512 bytes). |
+| `name` | `string` | ConVar key (1..=128 ASCII [A-Za-z0-9_.:-]). |
+| `value` | `string` | Replicated string value (<= 4096 bytes, no NUL/CRLF). |
 
 ```lua
 SetConvarReplicated('sv_rp_mode', 'strict')
+```
+
+### `SetConvarServerInfo(name: string, value: string) -> nil` (`server`)
+
+Sets a server-info metadata ConVar (`sets`, max 128 B key, 4096 B value). Nil on client VMs.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `name` | `string` | ConVar key (1..=128 ASCII [A-Za-z0-9_.:-]). |
+| `value` | `string` | Server info string value (<= 4096 bytes, no NUL/CRLF). |
+
+```lua
+SetConvarServerInfo('sv_project_name', 'AmericasM RP')
 ```
 
 ## Database
@@ -364,6 +377,131 @@ Returns true on the tick an edge-triggered gameplay control (`E`, `G`, `L`, `Tab
 
 ```lua
 if IsControlJustPressed('E') then TriggerServerEvent('garage:open') end
+```
+
+## KVP
+
+### `GetResourceKvpString(key: string) -> string|nil` (`shared`)
+
+Reads a persistent string KVP value owned strictly by the calling resource, or nil if unset.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `key` | `string` | KVP key (1..=128 bytes, no NUL). |
+
+```lua
+local theme = GetResourceKvpString('ui:theme')
+```
+
+### `GetResourceKvpInt(key: string) -> integer` (`shared`)
+
+Reads a persistent integer KVP value owned strictly by the calling resource (returns 0 if unset).
+
+| Parameter | Type | Description |
+|---|---|---|
+| `key` | `string` | KVP key (1..=128 bytes, no NUL). |
+
+```lua
+local visits = GetResourceKvpInt('stats:visits')
+```
+
+### `GetResourceKvpFloat(key: string) -> number` (`shared`)
+
+Reads a persistent floating-point KVP value owned strictly by the calling resource (returns 0.0 if unset).
+
+| Parameter | Type | Description |
+|---|---|---|
+| `key` | `string` | KVP key (1..=128 bytes, no NUL). |
+
+```lua
+local vol = GetResourceKvpFloat('audio:volume')
+```
+
+### `SetResourceKvp(key: string, value: string) -> nil` (`shared`)
+
+Stores a persistent string KVP entry strictly namespaced to the calling resource (max 128 B key, 64 KiB value; server SQLite WAL / client isolated <data-mp>\kvp\).
+
+| Parameter | Type | Description |
+|---|---|---|
+| `key` | `string` | KVP key (1..=128 bytes, no NUL). |
+| `value` | `string` | String value (<= 64 KiB, no NUL). |
+
+```lua
+SetResourceKvp('ui:theme', 'dark')
+```
+
+### `SetResourceKvpInt(key: string, value: integer) -> nil` (`shared`)
+
+Stores a persistent 64-bit integer KVP entry strictly namespaced to the calling resource.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `key` | `string` | KVP key (1..=128 bytes, no NUL). |
+| `value` | `integer` | Signed 64-bit integer value. |
+
+```lua
+SetResourceKvpInt('stats:visits', 42)
+```
+
+### `SetResourceKvpFloat(key: string, value: number) -> nil` (`shared`)
+
+Stores a persistent finite floating-point KVP entry strictly namespaced to the calling resource.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `key` | `string` | KVP key (1..=128 bytes, no NUL). |
+| `value` | `number` | Finite floating-point number. |
+
+```lua
+SetResourceKvpFloat('audio:volume', 0.75)
+```
+
+### `DeleteResourceKvp(key: string) -> boolean` (`shared`)
+
+Deletes a persistent KVP entry owned by the calling resource. Returns true if the key existed.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `key` | `string` | KVP key (1..=128 bytes, no NUL). |
+
+```lua
+DeleteResourceKvp('ui:theme')
+```
+
+### `StartFindKvp(prefix: string) -> integer` (`shared`)
+
+Starts a per-resource KVP prefix scan and returns a handle (>= 1). Capped at 32 active handles per resource.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `prefix` | `string` | Key prefix filter (empty string matches all keys in the calling resource). |
+
+```lua
+local h = StartFindKvp('ui:')
+```
+
+### `FindKvp(handle: integer) -> string|nil` (`shared`)
+
+Advances a per-resource KVP find handle and returns the next matching key, or nil when exhausted.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `handle` | `integer` | Iterator handle returned by StartFindKvp. |
+
+```lua
+local key = FindKvp(h)
+```
+
+### `EndFindKvp(handle: integer) -> boolean` (`shared`)
+
+Closes a per-resource KVP find handle and releases its slot.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `handle` | `integer` | Iterator handle returned by StartFindKvp. |
+
+```lua
+EndFindKvp(h)
 ```
 
 ## NUI

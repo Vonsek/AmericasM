@@ -195,6 +195,104 @@ function Compat.SafeExport(resourceName, exportName, ...)
 end
 
 -- ============================================================================
+-- ConVars & Per-Resource Persistent KVP Shims (Shared)
+-- ============================================================================
+
+function Compat.GetConvar(key, defaultValue)
+    if type(key) ~= "string" or key == "" then
+        return defaultValue or ""
+    end
+    if type(GetConvar) == "function" then
+        return GetConvar(key, defaultValue or "")
+    end
+    return defaultValue or ""
+end
+
+function Compat.GetConvarInt(key, defaultValue)
+    local fallback = math.floor(tonumber(defaultValue) or 0)
+    if type(key) ~= "string" or key == "" then
+        return fallback
+    end
+    if type(GetConvarInt) == "function" then
+        return GetConvarInt(key, fallback)
+    end
+    return fallback
+end
+
+function Compat.GetResourceKvpString(key)
+    if type(key) ~= "string" or key == "" or type(GetResourceKvpString) ~= "function" then
+        return nil
+    end
+    return GetResourceKvpString(key)
+end
+
+function Compat.GetResourceKvpInt(key)
+    if type(key) ~= "string" or key == "" or type(GetResourceKvpInt) ~= "function" then
+        return 0
+    end
+    return GetResourceKvpInt(key)
+end
+
+function Compat.GetResourceKvpFloat(key)
+    if type(key) ~= "string" or key == "" or type(GetResourceKvpFloat) ~= "function" then
+        return 0.0
+    end
+    return GetResourceKvpFloat(key)
+end
+
+function Compat.SetResourceKvp(key, value)
+    if type(key) ~= "string" or key == "" or type(SetResourceKvp) ~= "function" then
+        return false
+    end
+    SetResourceKvp(key, tostring(value))
+    return true
+end
+
+function Compat.SetResourceKvpInt(key, value)
+    if type(key) ~= "string" or key == "" or type(SetResourceKvpInt) ~= "function" then
+        return false
+    end
+    SetResourceKvpInt(key, math.floor(tonumber(value) or 0))
+    return true
+end
+
+function Compat.SetResourceKvpFloat(key, value)
+    if type(key) ~= "string" or key == "" or type(SetResourceKvpFloat) ~= "function" then
+        return false
+    end
+    SetResourceKvpFloat(key, tonumber(value) or 0.0)
+    return true
+end
+
+function Compat.DeleteResourceKvp(key)
+    if type(key) ~= "string" or key == "" or type(DeleteResourceKvp) ~= "function" then
+        return false
+    end
+    return DeleteResourceKvp(key) == true
+end
+
+function Compat.StartFindKvp(prefix)
+    if type(StartFindKvp) ~= "function" then
+        return -1
+    end
+    return StartFindKvp(tostring(prefix or ""))
+end
+
+function Compat.FindKvp(handle)
+    if type(FindKvp) ~= "function" then
+        return nil
+    end
+    return FindKvp(math.floor(tonumber(handle) or -1))
+end
+
+function Compat.EndFindKvp(handle)
+    if type(EndFindKvp) ~= "function" then
+        return false
+    end
+    return EndFindKvp(math.floor(tonumber(handle) or -1)) == true
+end
+
+-- ============================================================================
 -- Callback Namespace (populated by server/compat.lua and client/compat.lua)
 -- ============================================================================
 
@@ -243,6 +341,27 @@ function Compat.InstallGlobals()
 
     if installIfMissing("GlobalState", Compat.GlobalState) then
         installed[#installed + 1] = "GlobalState"
+    end
+
+    local sharedGlobals = {
+        { "GetConvar", Compat.GetConvar },
+        { "GetConvarInt", Compat.GetConvarInt },
+        { "GetResourceKvpString", Compat.GetResourceKvpString },
+        { "GetResourceKvpInt", Compat.GetResourceKvpInt },
+        { "GetResourceKvpFloat", Compat.GetResourceKvpFloat },
+        { "SetResourceKvp", Compat.SetResourceKvp },
+        { "SetResourceKvpInt", Compat.SetResourceKvpInt },
+        { "SetResourceKvpFloat", Compat.SetResourceKvpFloat },
+        { "DeleteResourceKvp", Compat.DeleteResourceKvp },
+        { "StartFindKvp", Compat.StartFindKvp },
+        { "FindKvp", Compat.FindKvp },
+        { "EndFindKvp", Compat.EndFindKvp },
+    }
+    for i = 1, #sharedGlobals do
+        local entry = sharedGlobals[i]
+        if installIfMissing(entry[1], entry[2]) then
+            installed[#installed + 1] = entry[1]
+        end
     end
 
     for i = 1, #Compat._sideInstallers do

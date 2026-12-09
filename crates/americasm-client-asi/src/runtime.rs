@@ -43,9 +43,9 @@ use crate::isolation::{is_mp_enabled, resolve_config_path, resolve_identity_key_
 use crate::keybinds::KeybindRegistry;
 use crate::netdump::{ClientNetdumpRecorder, NetdumpDirection};
 use crate::overlay_ui::{
-    COL_ACCENT_BLUE, CameraProjectionSnapshot, DEFAULT_RP_PED_MODEL, InWorldHudSnapshot,
-    LoadingStage, NametagRender, OverlayCommand, RadarBlipRender, ResmonEntryRender,
-    WorldMarkerRender, WorldTextRender,
+    COL_ACCENT_BLUE, CameraProjectionSnapshot, CreatorAppearanceDraft, DEFAULT_RP_PED_MODEL,
+    InWorldHudSnapshot, LoadingStage, NametagRender, OverlayCommand, RadarBlipRender,
+    ResmonEntryRender, WorldMarkerRender, WorldTextRender,
 };
 use crate::pause_ui::{PauseUiHooks, pause_ui_hooks_enabled};
 use crate::stability_hooks::StabilityHooks;
@@ -53,7 +53,7 @@ use crate::story_purge::StoryPurgeHooks;
 use crate::world_sync::{
     ENTITY_HANDLE_OFF, ENTITY_TYPE_OFF, ENTITY_TYPE_VEHICLE, PED_COMP_PHYSICS_SLOT,
     PED_COMP_VEHICLE_SLOT, PED_IN_VEHICLE_BIT, PED_PHYSICS_VEL_OFF, PED_VEHICLE_FLAGS_OFF,
-    PED_VEHICLE_PTR_OFF, StandaloneWorldSync, build_vehicle_seat_occupants,
+    PED_VEHICLE_PTR_OFF, ParsedAppearance, StandaloneWorldSync, build_vehicle_seat_occupants,
     compute_local_player_flags, engine_create_coord_blip, engine_detect_local_vehicle_seat,
     engine_equip_ped_weapon, engine_is_ped_dead_or_fatal, engine_read_ped_health,
     engine_read_ped_weapon_hash, engine_remove_native_blip, engine_set_ped_downed,
@@ -107,7 +107,9 @@ static BLOCK_STORY_SCRIPTS: AtomicBool = AtomicBool::new(false);
 /// callee-clobbered volatile `rcx` register!
 static ACTIVE_SCRIPT_TICK: AtomicBool = AtomicBool::new(true);
 
+#[allow(dead_code)]
 const PROTAGONIST_JASON_HASH: u64 = 0xfbf1_dae4_1545_b75d;
+#[allow(dead_code)]
 const PROTAGONIST_LUCIA_HASH: u64 = 0x6b13_b6b4_3f95_9856;
 const PED_COMP_VEH_ALT_SLOT: usize = 0x46;
 const PED_VEH_ALT_PTR_OFF: usize = 0xda0;
@@ -115,6 +117,113 @@ const PED_VEH_ALT_FLAG_OFF: usize = 0xdb2;
 
 /// Lock-free counter bumped by the optional AOB-resolved `weapon_fire_event_site` hook.
 static PENDING_LOCAL_SHOTS: AtomicU32 = AtomicU32::new(0);
+
+/// Fast-path gate for the Character Creator front-facing studio camera override in `cam_commit_site`.
+static CREATOR_CAM_ACTIVE: AtomicBool = AtomicBool::new(false);
+static CREATOR_CAM_FRAME: OnceLock<Mutex<Option<[[f32; 4]; 4]>>> = OnceLock::new();
+
+fn set_creator_camera_override(frame: Option<[[f32; 4]; 4]>) {
+    let cell = CREATOR_CAM_FRAME.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = cell.lock() {
+        *guard = frame;
+    }
+    CREATOR_CAM_ACTIVE.store(frame.is_some(), Ordering::Release);
+}
+
+fn draft_to_parsed_appearance(d: CreatorAppearanceDraft) -> ParsedAppearance {
+    ParsedAppearance {
+        ped_model: d.ped_model,
+        hair_style: d.hair_style,
+        hair_color: d.hair_color,
+        beard_style: d.beard_style,
+        top_drawable: d.top_drawable,
+        top_texture: d.top_texture,
+        pants_drawable: d.pants_drawable,
+        pants_texture: d.pants_texture,
+        shoes_drawable: d.shoes_drawable,
+        shoes_texture: d.shoes_texture,
+        accessories_drawable: d.accessories_drawable,
+        accessories_texture: d.accessories_texture,
+    }
+}
+
+/// Computes a RAGE9 `camFrame` (`[Right, Forward, Up, Pos(w=0)]`) positioned directly in front
+/// of the standing Character Creator ped and offset slightly left in camera space so the character
+/// stands cleanly framed on the right two-thirds of the viewport (clear of the left creator panel).
+pub fn build_creator_camera_frame(
+    ped_pos: [f32; 3],
+    cam_heading: f32,
+    face_zoom: bool,
+) -> [[f32; 4]; 4] {
+    let h = if cam_heading.is_finite() {
+        cam_heading
+    } else {
+        0.0
+    };
+    let (s, c) = h.sin_cos();
+    // Ped faces `[-sin(h), cos(h), 0]` in RAGE9 (`Mat34V::from_pos_heading`).
+    let ped_fwd = [-s, c, 0.0f32];
+    // Camera faces opposite `ped_fwd` (looking straight at the character's front).
+    let cam_fwd_xy = [-ped_fwd[0], -ped_fwd[1], 0.0f32];
+    // `cam_right = normalize(cross(cam_fwd_xy, world_up))`.
+    let cam_right = [cam_fwd_xy[1], -cam_fwd_xy[0], 0.0f32];
+
+    let (dist, cam_z, look_z, side_shift) = if face_zoom {
+        (0.90f32, 0.64f32, 0.62f32, -0.14f32)
+    } else {
+        (2.30f32, 0.30f32, 0.12f32, -0.38f32)
+    };
+
+    let cam_pos = [
+        ped_pos[0] + ped_fwd[0] * dist + cam_right[0] * side_shift,
+        ped_pos[1] + ped_fwd[1] * dist + cam_right[1] * side_shift,
+        ped_pos[2] + cam_z,
+    ];
+    let target = [
+        ped_pos[0] + cam_right[0] * side_shift,
+        ped_pos[1] + cam_right[1] * side_shift,
+        ped_pos[2] + look_z,
+    ];
+
+    let mut fwd = [
+        target[0] - cam_pos[0],
+        target[1] - cam_pos[1],
+        target[2] - cam_pos[2],
+    ];
+    let flen = (fwd[0] * fwd[0] + fwd[1] * fwd[1] + fwd[2] * fwd[2]).sqrt();
+    if flen > 1e-4 && flen.is_finite() {
+        fwd[0] /= flen;
+        fwd[1] /= flen;
+        fwd[2] /= flen;
+    } else {
+        fwd = [0.0, -1.0, 0.0];
+    }
+
+    // `right = normalize(cross(fwd, [0, 0, 1]))`
+    let mut right = [fwd[1], -fwd[0], 0.0f32];
+    let rlen = (right[0] * right[0] + right[1] * right[1]).sqrt();
+    if rlen > 1e-4 && rlen.is_finite() {
+        right[0] /= rlen;
+        right[1] /= rlen;
+    } else {
+        right = [1.0, 0.0, 0.0];
+    }
+
+    // `up = cross(right, fwd)`
+    let up = [
+        right[1] * fwd[2] - right[2] * fwd[1],
+        right[2] * fwd[0] - right[0] * fwd[2],
+        right[0] * fwd[1] - right[1] * fwd[0],
+    ];
+
+    [
+        [right[0], right[1], right[2], 0.0],
+        [fwd[0], fwd[1], fwd[2], 0.0],
+        [up[0], up[1], up[2], 0.0],
+        // `w = 0.0` sets RAGE9 high-precision cell sector `(0, 0)` so world pos equals `[x, y, z]`.
+        [cam_pos[0], cam_pos[1], cam_pos[2], 0.0],
+    ]
+}
 
 /// Fast-path lock-free stop signal for the background discovery thread.
 static DETACHING: AtomicBool = AtomicBool::new(false);
@@ -600,6 +709,12 @@ pub struct AsiRuntime {
     pending_local_weapon: Option<u32>,
     pending_open_creator: bool,
     creator_auto_swapped: bool,
+    creator_anchor: Option<([f32; 3], f32)>,
+    creator_ped_yaw: f32,
+    creator_face_zoom: bool,
+    creator_frozen_ped: usize,
+    creator_preview_appearance: Option<ParsedAppearance>,
+    creator_preview_dirty: bool,
     local_driven_veh: Option<(u64, NetEntityId, Instant, usize)>,
     local_health: f32,
     local_downed: bool,
@@ -610,6 +725,7 @@ pub struct AsiRuntime {
     script_hook: Option<EntryDetour>,
     veh_spawn_gate_hook: Option<CallSiteHook>,
     weapon_fire_hook: Option<CallSiteHook>,
+    cam_commit_hook: Option<CallSiteHook>,
     pause_ui_hooks: Option<PauseUiHooks>,
     story_purge_hooks: Option<StoryPurgeHooks>,
     just_no_script_hooks: Option<JustNoScriptHooks>,
@@ -674,6 +790,12 @@ impl AsiRuntime {
             pending_local_weapon: None,
             pending_open_creator: false,
             creator_auto_swapped: false,
+            creator_anchor: None,
+            creator_ped_yaw: 0.0,
+            creator_face_zoom: false,
+            creator_frozen_ped: 0,
+            creator_preview_appearance: None,
+            creator_preview_dirty: false,
             local_driven_veh: None,
             local_health: 100.0,
             local_downed: false,
@@ -684,6 +806,7 @@ impl AsiRuntime {
             script_hook: None,
             veh_spawn_gate_hook: None,
             weapon_fire_hook: None,
+            cam_commit_hook: None,
             pause_ui_hooks: None,
             story_purge_hooks: None,
             just_no_script_hooks: None,
@@ -1187,15 +1310,37 @@ pub fn attach_discovered(title: DiscoveredTitle) -> bool {
             None
         };
 
+        // Install optional AOB-resolved `cam_commit_site` hook for the Character Creator front studio camera.
+        let cam_commit_hook = if let Some(cam_rva) = title.world_3d_sync.cam_commit_site
+            && read_u8_safe(title.base + cam_rva) == Some(0xE8)
+        {
+            match unsafe {
+                CallSiteHook::install_before(title.base + cam_rva, on_cam_commit_before, 0)
+            } {
+                Ok(h) => {
+                    crate::diag_log::log("cam_commit_hook", "installed");
+                    Some(h)
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "optional cam_commit_site hook failed; continuing");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         crate::discovery::bump_page_cache_epoch();
         BLOCK_STORY_SCRIPTS.store(false, Ordering::Relaxed);
         PENDING_LOCAL_SHOTS.store(0, Ordering::Relaxed);
+        set_creator_camera_override(None);
         crate::world_sync::set_block_ambient_vehicles(false);
         rt.title = Some(title);
         rt.tick_hook = tick_hook;
         rt.script_hook = script_hook;
         rt.veh_spawn_gate_hook = veh_spawn_gate_hook;
         rt.weapon_fire_hook = weapon_fire_hook;
+        rt.cam_commit_hook = cam_commit_hook;
         rt.pause_ui_hooks = pause_ui_hooks;
         rt.story_purge_hooks = Some(story_purge_hooks);
         rt.just_no_script_hooks = Some(just_no_script_hooks);
@@ -1416,6 +1561,7 @@ pub fn disconnect(reason: &str) -> bool {
 pub fn mark_detaching() {
     DETACHING.store(true, Ordering::SeqCst);
     BLOCK_STORY_SCRIPTS.store(false, Ordering::SeqCst);
+    set_creator_camera_override(None);
     crate::world_sync::set_block_ambient_vehicles(false);
     crate::pause_ui::deactivate();
     crate::story_purge::deactivate();
@@ -1445,6 +1591,7 @@ pub fn detach() {
         rt.just_no_script_hooks = None;
         rt.story_purge_hooks = None;
         rt.pause_ui_hooks = None;
+        rt.cam_commit_hook = None;
         rt.weapon_fire_hook = None;
         rt.veh_spawn_gate_hook = None;
         rt.tick_hook = None;
@@ -1459,6 +1606,10 @@ pub fn detach() {
         rt.pending_local_weapon = None;
         rt.pending_open_creator = false;
         rt.creator_auto_swapped = false;
+        rt.creator_anchor = None;
+        rt.creator_frozen_ped = 0;
+        rt.creator_preview_appearance = None;
+        rt.creator_preview_dirty = false;
         rt.local_driven_veh = None;
         rt.local_health = 100.0;
         rt.local_downed = false;
@@ -1591,10 +1742,41 @@ fn drain_overlay_commands() {
             }
             OverlayCommand::PreviewCharacterModel(model_hash) => {
                 if let Ok(mut rt) = runtime_lock().try_lock() {
+                    if let Some(ref mut app) = rt.creator_preview_appearance {
+                        app.ped_model = model_hash;
+                    }
+                    rt.creator_preview_dirty = true;
                     rt.world_sync.queue_local_model_swap(model_hash);
                 }
             }
-            OverlayCommand::CreateCharacter { name, ped_model } => {
+            OverlayCommand::PreviewCharacterAppearance(draft) => {
+                if let Ok(mut rt) = runtime_lock().try_lock() {
+                    let prev_model = rt
+                        .creator_preview_appearance
+                        .as_ref()
+                        .map_or(0, |a| a.ped_model);
+                    let parsed = draft_to_parsed_appearance(draft);
+                    rt.creator_preview_appearance = Some(parsed);
+                    rt.creator_preview_dirty = true;
+                    if draft.ped_model != 0 && draft.ped_model != prev_model {
+                        rt.world_sync.queue_local_model_swap(draft.ped_model);
+                    }
+                }
+            }
+            OverlayCommand::CreatorCameraControl {
+                rotate_delta_deg,
+                face_zoom,
+            } => {
+                if let Ok(mut rt) = runtime_lock().try_lock() {
+                    rt.creator_ped_yaw += (f32::from(rotate_delta_deg)).to_radians();
+                    rt.creator_face_zoom = face_zoom;
+                }
+            }
+            OverlayCommand::CreateCharacter {
+                name,
+                ped_model,
+                appearance,
+            } => {
                 if let Ok(mut rt) = runtime_lock().try_lock() {
                     let (first_name, last_name) = split_character_name(&name);
                     let req = CharacterCreateRequest {
@@ -1602,7 +1784,17 @@ fn drain_overlay_commands() {
                             first_name,
                             last_name,
                             ped_model,
-                            ..CharacterAppearance::default()
+                            hair_style: appearance.hair_style,
+                            hair_color: appearance.hair_color,
+                            beard_style: appearance.beard_style,
+                            top_drawable: appearance.top_drawable,
+                            top_texture: appearance.top_texture,
+                            pants_drawable: appearance.pants_drawable,
+                            pants_texture: appearance.pants_texture,
+                            shoes_drawable: appearance.shoes_drawable,
+                            shoes_texture: appearance.shoes_texture,
+                            accessories_drawable: appearance.accessories_drawable,
+                            accessories_texture: appearance.accessories_texture,
                         },
                     };
                     if let Err(err) = rt.transport.send_character_create(&req) {
@@ -1611,6 +1803,8 @@ fn drain_overlay_commands() {
                         ));
                     } else {
                         rt.config.nickname = name;
+                        rt.creator_preview_appearance = Some(draft_to_parsed_appearance(appearance));
+                        rt.creator_preview_dirty = true;
                         rt.world_sync.queue_local_model_swap(ped_model);
                     }
                 }
@@ -2538,23 +2732,99 @@ fn run_script_tick_inner(paused: bool) {
             } else if rt.pending_open_creator {
                 rt.pending_open_creator = false;
                 crate::overlay_d3d12::notify_character_required(&rt.config.nickname);
-                if !rt.creator_auto_swapped
-                    && (lp.ped_model == PROTAGONIST_JASON_HASH
-                        || lp.ped_model == PROTAGONIST_LUCIA_HASH)
-                {
+                if !rt.creator_auto_swapped {
                     rt.creator_auto_swapped = true;
+                    // Always run an async streamed local model swap on creator open so even a
+                    // save-free boot ped whose model wasn't resident yet streams in visibly!
                     rt.world_sync.queue_local_model_swap(DEFAULT_RP_PED_MODEL);
                 }
             }
 
+            let creator_open = crate::overlay_d3d12::is_creator_open();
             let in_veh = (lp.flags & player_flags::IN_VEHICLE) != 0;
+            let swap_heading = if creator_open {
+                rt.creator_ped_yaw
+            } else {
+                lp.heading
+            };
             if unsafe {
                 rt.world_sync
-                    .step_local_model_swap(title, lp.pos, lp.heading, in_veh, now)
+                    .step_local_model_swap(title, lp.pos, swap_heading, in_veh, now)
             } {
-                // `LOCAL_PLAYER` was recreated this tick; let the next tick read the fresh pointer.
+                // `LOCAL_PLAYER` was recreated this tick; re-freeze & re-apply preview next tick.
+                rt.creator_frozen_ped = 0;
+                rt.creator_preview_dirty = true;
                 return;
             }
+
+            if creator_open {
+                let (anchor_pos, cam_heading) = match rt.creator_anchor {
+                    Some(a) => a,
+                    None => {
+                        let a = (lp.pos, lp.heading);
+                        rt.creator_anchor = Some(a);
+                        rt.creator_ped_yaw = lp.heading;
+                        a
+                    }
+                };
+                if rt.creator_frozen_ped != local_ped {
+                    let _ = unsafe {
+                        StandaloneWorldSync::set_local_ped_frozen(title, local_ped, true)
+                    };
+                    rt.creator_frozen_ped = local_ped;
+                }
+                StandaloneWorldSync::zero_local_ped_velocity(title, local_ped);
+                let dx = lp.pos[0] - anchor_pos[0];
+                let dy = lp.pos[1] - anchor_pos[1];
+                let dz = lp.pos[2] - anchor_pos[2];
+                if dx * dx + dy * dy + dz * dz > 0.0004 {
+                    let _ = unsafe {
+                        StandaloneWorldSync::teleport_local_ped(
+                            title,
+                            local_ped,
+                            anchor_pos,
+                            rt.creator_ped_yaw,
+                        )
+                    };
+                } else {
+                    unsafe {
+                        StandaloneWorldSync::set_local_ped_heading(
+                            title,
+                            local_ped,
+                            rt.creator_ped_yaw,
+                        );
+                    }
+                }
+                if rt.creator_preview_dirty
+                    && let Some(ref preview_app) = rt.creator_preview_appearance
+                {
+                    let _ = unsafe {
+                        StandaloneWorldSync::apply_local_ped_preview_appearance(
+                            title,
+                            local_ped,
+                            preview_app,
+                        )
+                    };
+                    rt.creator_preview_dirty = false;
+                }
+                let frame =
+                    build_creator_camera_frame(anchor_pos, cam_heading, rt.creator_face_zoom);
+                set_creator_camera_override(Some(frame));
+            } else {
+                if rt.creator_frozen_ped != 0 {
+                    let _ = unsafe {
+                        StandaloneWorldSync::set_local_ped_frozen(title, local_ped, false)
+                    };
+                    rt.creator_frozen_ped = 0;
+                }
+                if rt.creator_anchor.is_some() {
+                    rt.creator_anchor = None;
+                    rt.creator_face_zoom = false;
+                    set_creator_camera_override(None);
+                }
+            }
+        } else {
+            set_creator_camera_override(None);
         }
     }
 
@@ -3149,6 +3419,35 @@ fn run_script_tick_inner(paused: bool) {
             BLIPS_SWEPT.fetch_add(swept as u64, Ordering::Relaxed);
         }
     }
+}
+
+/// Optional `cam_commit_site` before-hook: overrides `camFrame` (`RCX`) with our front-facing
+/// Character Creator studio camera ONLY while the Character Creator modal is open.
+extern "C" fn on_cam_commit_before(regs: *mut HookRegs, _user: usize) {
+    if !CREATOR_CAM_ACTIVE.load(Ordering::Acquire) || regs.is_null() {
+        return;
+    }
+    ffi_guard("asi::on_cam_commit_before", (), || {
+        let Some(cell) = CREATOR_CAM_FRAME.get() else {
+            return;
+        };
+        let Ok(guard) = cell.try_lock() else {
+            return;
+        };
+        let Some(frame) = *guard else {
+            return;
+        };
+        drop(guard);
+        let cam_frame_ptr = unsafe { (*regs).rcx as usize };
+        if cam_frame_ptr < 0x1_0000 || !is_writable_range(cam_frame_ptr, 0x40) {
+            return;
+        }
+        // SAFETY: `cam_frame_ptr` is RAGE9's live `camFrame*` (`[Right, Forward, Up, Pos(w=0)]`)
+        // verified writable for `[+0x00..+0x40]` right before `cam_commit_rendered_frame`.
+        unsafe {
+            std::ptr::write_unaligned(cam_frame_ptr as *mut [[f32; 4]; 4], frame);
+        }
+    });
 }
 
 /// Optional `weapon_fire_event_site` after-hook: atomically records a local weapon discharge

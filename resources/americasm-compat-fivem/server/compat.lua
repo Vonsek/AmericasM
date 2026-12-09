@@ -105,6 +105,33 @@ function Compat.Callback.register(name, handler)
     return false
 end
 
+--- Thin wrapper around `SetConvar` (server-only ConVar).
+function Compat.SetConvar(key, value)
+    if type(key) ~= "string" or key == "" or type(SetConvar) ~= "function" then
+        return false
+    end
+    SetConvar(key, tostring(value))
+    return true
+end
+
+--- Thin wrapper around `SetConvarReplicated` (replicated to clients via `__convar:<key>`).
+function Compat.SetConvarReplicated(key, value)
+    if type(key) ~= "string" or key == "" or type(SetConvarReplicated) ~= "function" then
+        return false
+    end
+    SetConvarReplicated(key, tostring(value))
+    return true
+end
+
+--- Thin wrapper around `SetConvarServerInfo` (server metadata ConVar).
+function Compat.SetConvarServerInfo(key, value)
+    if type(key) ~= "string" or key == "" or type(SetConvarServerInfo) ~= "function" then
+        return false
+    end
+    SetConvarServerInfo(key, tostring(value))
+    return true
+end
+
 -- Register non-destructive server global aliases for Compat.InstallGlobals()
 Compat._registerSideInstaller(function(installIfMissing)
     local added = {}
@@ -116,6 +143,15 @@ Compat._registerSideInstaller(function(installIfMissing)
     end
     if installIfMissing("IsAceAllowed", Compat.IsAceAllowed) then
         added[#added + 1] = "IsAceAllowed"
+    end
+    if installIfMissing("SetConvar", Compat.SetConvar) then
+        added[#added + 1] = "SetConvar"
+    end
+    if installIfMissing("SetConvarReplicated", Compat.SetConvarReplicated) then
+        added[#added + 1] = "SetConvarReplicated"
+    end
+    if installIfMissing("SetConvarServerInfo", Compat.SetConvarServerInfo) then
+        added[#added + 1] = "SetConvarServerInfo"
     end
     return added
 end)

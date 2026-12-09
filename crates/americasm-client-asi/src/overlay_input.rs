@@ -21,6 +21,7 @@ pub const WM_MOVE: u32 = 0x0003;
 pub const WM_SIZE: u32 = 0x0005;
 pub const WM_KILLFOCUS: u32 = 0x0008;
 pub const WM_SETCURSOR: u32 = 0x0020;
+pub const WM_INPUT: u32 = 0x00FF;
 pub const WM_KEYDOWN: u32 = 0x0100;
 pub const WM_KEYUP: u32 = 0x0101;
 pub const WM_CHAR: u32 = 0x0102;
@@ -363,7 +364,12 @@ where
                 command: None,
             }
         }
+        WM_INPUT => InputDispatchResult {
+            consumed: capturing || nui_key_blocks_game || nui_mouse_blocks_game,
+            command: None,
+        },
         WM_KEYDOWN => {
+            tracker.skip_next_char = false;
             let vk = (wparam & 0xFFFF) as u32;
             if matches!(vk, VK_SHIFT | VK_LSHIFT | VK_RSHIFT) {
                 tracker.shift_held = true;
@@ -861,6 +867,102 @@ pub fn uninstall_wndproc_hook() {
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn GetFocus() -> *mut core::ffi::c_void;
+    fn SetFocus(hwnd: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+    fn GetKeyboardState(lp_key_state: *mut u8) -> i32;
+    fn ToUnicode(
+        w_virt_key: u32,
+        w_scan_code: u32,
+        lp_key_state: *const u8,
+        pwsz_buff: *mut u16,
+        cch_buff: i32,
+        w_flags: u32,
+    ) -> i32;
+}
+
+/// Translates a `WM_KEYDOWN` directly to Unicode characters when the host game's Win32 message
+/// loop does not call `TranslateMessage` (so no `WM_CHAR` is queued after `WM_KEYDOWN`).
+#[cfg(all(windows, target_arch = "x86_64"))]
+unsafe fn synthesize_wm_char_if_untranslated(
+    hwnd: *mut core::ffi::c_void,
+    wparam: usize,
+    lparam: isize,
+    client_size: Option<(i32, i32)>,
+) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MSG, PM_NOREMOVE, PeekMessageW};
+
+    let vk = (wparam & 0xFFFF) as u32;
+    if matches!(
+        vk,
+        VK_BACK
+            | VK_RETURN
+            | VK_ESCAPE
+            | VK_SHIFT
+            | VK_LSHIFT
+            | VK_RSHIFT
+            | VK_CONTROL
+            | VK_UP
+            | VK_DOWN
+            | VK_F4
+            | VK_F8
+    ) {
+        return;
+    }
+
+    // If `TranslateMessage` already ran in the host pump, `WM_CHAR` is already queued right now;
+    // do not synthesize a duplicate character.
+    let mut queued = MSG {
+        hwnd: core::ptr::null_mut(),
+        message: 0,
+        wParam: 0,
+        lParam: 0,
+        time: 0,
+        pt: windows_sys::Win32::Foundation::POINT { x: 0, y: 0 },
+    };
+    // SAFETY: valid stack `MSG` struct and live `hwnd`.
+    if unsafe { PeekMessageW(&mut queued, hwnd, WM_CHAR, WM_CHAR, PM_NOREMOVE) } != 0 {
+        return;
+    }
+
+    let mut kb = [0u8; 256];
+    // SAFETY: 256-byte Win32 keyboard state buffer.
+    if unsafe { GetKeyboardState(kb.as_mut_ptr()) } == 0 {
+        return;
+    }
+    if (kb[VK_CONTROL as usize] & 0x80) != 0 {
+        return;
+    }
+    let scan_code = ((lparam >> 16) & 0xFF) as u32;
+    let mut buf = [0u16; 8];
+    // SAFETY: valid keyboard state + output buffer (`w_flags = 4` preserves dead-key state on Win10+).
+    let count = unsafe {
+        ToUnicode(
+            vk,
+            scan_code,
+            kb.as_ptr(),
+            buf.as_mut_ptr(),
+            buf.len() as i32,
+            4,
+        )
+    };
+    if count > 0 {
+        let len = (count as usize).min(buf.len());
+        for ch in char::decode_utf16(buf[..len].iter().copied()).flatten() {
+            if !ch.is_control() {
+                let _ = crate::overlay_d3d12::handle_live_wndproc_message(
+                    WM_CHAR,
+                    ch as usize,
+                    lparam,
+                    client_size,
+                );
+            }
+        }
+    }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
 unsafe extern "system" fn overlay_wndproc(
     hwnd: *mut core::ffi::c_void,
     msg: u32,
@@ -906,7 +1008,23 @@ unsafe extern "system" fn overlay_wndproc(
         } else {
             None
         };
-        crate::overlay_d3d12::handle_live_wndproc_message(msg, wparam, lparam, client_size)
+        let was_capturing = crate::overlay_d3d12::is_overlay_capturing_input();
+        let handled =
+            crate::overlay_d3d12::handle_live_wndproc_message(msg, wparam, lparam, client_size);
+        if handled && !hwnd.is_null() {
+            if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK)
+                && unsafe { GetFocus() } != hwnd
+            {
+                unsafe {
+                    let _ = SetFocus(hwnd);
+                }
+            } else if msg == WM_KEYDOWN && was_capturing {
+                unsafe {
+                    synthesize_wm_char_if_untranslated(hwnd, wparam, lparam, client_size);
+                }
+            }
+        }
+        handled
     });
     if consumed {
         return 0;

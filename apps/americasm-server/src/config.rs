@@ -975,10 +975,12 @@ pub struct ServerConfig {
     pub tags: Vec<String>,
     /// Explicit resources listed via `ensure <name>` in `server.cfg`.
     pub ensured_resources: Vec<String>,
-    /// Server-only (non-replicated) ConVars loaded from `server.cfg` `set <key> <val>`.
+    /// Server-only (non-replicated) ConVars loaded from `server.toml` `[convars]` or `server.cfg` `set <key> <val>`.
     pub convars: BTreeMap<String, String>,
-    /// Replicated global convars seeded via `setr <key> <val>` into `BagTarget::Global` State Bags.
+    /// Replicated global convars loaded from `server.toml` `[replicated_convars]` or `server.cfg` `setr <key> <val>`.
     pub replicated_convars: BTreeMap<String, String>,
+    /// Server-info metadata convars loaded from `server.toml` `[server_info_convars]` or `server.cfg` `sets <key> <val>`.
+    pub server_info_convars: BTreeMap<String, String>,
     /// Server directory visibility mode (`private` | `public` | `public-whitelisted`).
     pub visibility: ServerVisibility,
     /// World gameplay preset (`rp-starter` | `freeroam` | `blank-sandbox` | `custom`).
@@ -1099,6 +1101,7 @@ impl Default for ServerConfig {
             ensured_resources: Vec::new(),
             convars: BTreeMap::new(),
             replicated_convars: BTreeMap::new(),
+            server_info_convars: BTreeMap::new(),
             visibility: ServerVisibility::Private,
             preset: WorldPreset::Freeroam,
             enable_police: true,
@@ -1150,10 +1153,35 @@ impl ServerConfig {
         let mut saw_enabled_resources = false;
 
         let logical_lines = collect_toml_kv_lines(text);
-        for (raw_key, raw_val) in logical_lines {
+        for (section, raw_key, raw_val) in logical_lines {
             let key = raw_key.trim().to_ascii_lowercase();
             let val = raw_val.trim();
             let unquoted = unquote(val);
+
+            match section.as_str() {
+                "convars" => {
+                    let k = unquote(raw_key.trim()).trim().to_owned();
+                    if !k.is_empty() {
+                        cfg.convars.insert(k, unquoted.to_owned());
+                    }
+                    continue;
+                }
+                "replicated_convars" => {
+                    let k = unquote(raw_key.trim()).trim().to_owned();
+                    if !k.is_empty() {
+                        cfg.replicated_convars.insert(k, unquoted.to_owned());
+                    }
+                    continue;
+                }
+                "server_info_convars" => {
+                    let k = unquote(raw_key.trim()).trim().to_owned();
+                    if !k.is_empty() {
+                        cfg.server_info_convars.insert(k, unquoted.to_owned());
+                    }
+                    continue;
+                }
+                _ => {}
+            }
 
             match key.as_str() {
                 "bind" if !unquoted.is_empty() => cfg.bind = unquoted.to_owned(),
@@ -1704,6 +1732,10 @@ impl ServerConfig {
                     cfg.replicated_convars
                         .insert(tokens[1].clone(), tokens[2..].join(" "));
                 }
+                "sets" if tokens.len() >= 3 => {
+                    cfg.server_info_convars
+                        .insert(tokens[1].clone(), tokens[2..].join(" "));
+                }
                 "add_admin" if tokens.len() >= 2 => {
                     cfg.admin_identities.push(tokens[1].clone());
                 }
@@ -1954,13 +1986,14 @@ impl ServerConfig {
     }
 }
 
-fn collect_toml_kv_lines(text: &str) -> Vec<(String, String)> {
+fn collect_toml_kv_lines(text: &str) -> Vec<(String, String, String)> {
     let mut out = Vec::new();
-    let mut pending: Option<(String, String)> = None;
+    let mut current_section = String::new();
+    let mut pending: Option<(String, String, String)> = None;
 
     for raw in text.trim_start_matches('\u{FEFF}').lines() {
         let cleaned = strip_comment(raw).trim();
-        if let Some((key, mut acc)) = pending.take() {
+        if let Some((sec, key, mut acc)) = pending.take() {
             if !cleaned.is_empty() {
                 if !acc.ends_with('[') && !cleaned.starts_with(']') {
                     acc.push(' ');
@@ -1968,14 +2001,20 @@ fn collect_toml_kv_lines(text: &str) -> Vec<(String, String)> {
                 acc.push_str(cleaned);
             }
             if has_unquoted_close_bracket(&acc) {
-                out.push((key, acc));
+                out.push((sec, key, acc));
             } else {
-                pending = Some((key, acc));
+                pending = Some((sec, key, acc));
             }
             continue;
         }
 
-        if cleaned.is_empty() || cleaned.starts_with([';', '[']) {
+        if cleaned.is_empty() || cleaned.starts_with(';') {
+            continue;
+        }
+        if let Some(rest) = cleaned.strip_prefix('[') {
+            if let Some(header) = rest.strip_suffix(']') {
+                current_section = header.trim().to_ascii_lowercase();
+            }
             continue;
         }
         let Some((key, val)) = cleaned.split_once('=') else {
@@ -1983,13 +2022,21 @@ fn collect_toml_kv_lines(text: &str) -> Vec<(String, String)> {
         };
         let val = val.trim();
         if val.starts_with('[') && !has_unquoted_close_bracket(val) {
-            pending = Some((key.trim().to_owned(), val.to_owned()));
+            pending = Some((
+                current_section.clone(),
+                key.trim().to_owned(),
+                val.to_owned(),
+            ));
         } else {
-            out.push((key.trim().to_owned(), val.to_owned()));
+            out.push((
+                current_section.clone(),
+                key.trim().to_owned(),
+                val.to_owned(),
+            ));
         }
     }
-    if let Some((key, acc)) = pending {
-        out.push((key, acc));
+    if let Some((sec, key, acc)) = pending {
+        out.push((sec, key, acc));
     }
     out
 }

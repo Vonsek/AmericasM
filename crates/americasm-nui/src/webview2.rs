@@ -638,12 +638,14 @@ mod win_impl {
         GetClientRect, GetMessageW, GetWindowLongPtrW, MSG, PostMessageW, PostQuitMessage,
         RegisterClassW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
         SetWindowLongPtrW, SetWindowPos, TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY,
-        WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT, WS_VISIBLE,
+        WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS, WS_DISABLED, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
+        WS_VISIBLE,
     };
 
     #[link(name = "user32")]
     unsafe extern "system" {
         fn GetKeyState(n_virt_key: i32) -> i16;
+        fn EnableWindow(hwnd: HWND, enable: BOOL) -> BOOL;
     }
 
     /// Custom `WM_APP` messages posted to the parent game `HWND` when WebView2 intercepts
@@ -1289,6 +1291,9 @@ mod win_impl {
                         SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
                     );
                 }
+                // Keep the WebView2 child window disabled whenever unfocused so its internal
+                // Chromium child HWND can never steal Win32 keyboard focus from the game/overlay.
+                let _ = EnableWindow(self.child_hwnd, BOOL::from(focused));
             }
         }
 
@@ -1790,7 +1795,7 @@ mod win_impl {
                         WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
                         class_name.as_ptr(),
                         ptr::null(),
-                        WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
+                        WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_DISABLED,
                         0,
                         0,
                         w,

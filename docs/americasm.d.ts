@@ -579,31 +579,101 @@ declare function SetTimeout(delayMs: number, fn: () => void): void;
 
 /**
  * [shared] Reads a string ConVar value by name, returning defaultValue if unset.
- * @param name ConVar key (1..=64 ASCII [A-Za-z0-9_.:-]).
+ * @param name ConVar key (1..=128 ASCII [A-Za-z0-9_.:-]).
  * @param defaultValue Fallback string returned when the ConVar is not set.
  */
 declare function GetConvar(name: string, defaultValue: string): string;
 
 /**
  * [shared] Reads an integer ConVar value by name, returning defaultValue if unset or non-numeric.
- * @param name ConVar key (1..=64 ASCII [A-Za-z0-9_.:-]).
+ * @param name ConVar key (1..=128 ASCII [A-Za-z0-9_.:-]).
  * @param defaultValue Fallback integer returned when the ConVar is unset or unparseable.
  */
 declare function GetConvarInt(name: string, defaultValue: number): number;
 
 /**
- * [server] Sets a server-only ConVar (max 64 B key, 512 B value, 256 ConVars total). Returns nil on client VMs.
- * @param name ConVar key (1..=64 ASCII [A-Za-z0-9_.:-]).
- * @param value ConVar string value (<= 512 bytes).
+ * [server] Sets a server-only ConVar (max 128 B key, 4096 B value, no NUL/CRLF, 512 ConVars total). Never replicated to clients; nil on client VMs.
+ * @param name ConVar key (1..=128 ASCII [A-Za-z0-9_.:-]).
+ * @param value ConVar string value (<= 4096 bytes, no NUL/CRLF).
  */
-declare function SetConvar(name: string, value: string): boolean;
+declare function SetConvar(name: string, value: string): void;
 
 /**
- * [server] Sets a server-authoritative ConVar marked for replication to clients (max 64 B key, 512 B value). Returns nil on client VMs.
- * @param name ConVar key (1..=64 ASCII [A-Za-z0-9_.:-]).
- * @param value Replicated string value (<= 512 bytes).
+ * [server] Sets a server-authoritative ConVar replicated to clients via GlobalState['__convar:<key>'] (max 128 B key, 4096 B value). Nil on client VMs.
+ * @param name ConVar key (1..=128 ASCII [A-Za-z0-9_.:-]).
+ * @param value Replicated string value (<= 4096 bytes, no NUL/CRLF).
  */
-declare function SetConvarReplicated(name: string, value: string): boolean;
+declare function SetConvarReplicated(name: string, value: string): void;
+
+/**
+ * [server] Sets a server-info metadata ConVar (`sets`, max 128 B key, 4096 B value). Nil on client VMs.
+ * @param name ConVar key (1..=128 ASCII [A-Za-z0-9_.:-]).
+ * @param value Server info string value (<= 4096 bytes, no NUL/CRLF).
+ */
+declare function SetConvarServerInfo(name: string, value: string): void;
+
+/**
+ * [shared] Reads a persistent string KVP value owned strictly by the calling resource, or nil if unset.
+ * @param key KVP key (1..=128 bytes, no NUL).
+ */
+declare function GetResourceKvpString(key: string): string | null;
+
+/**
+ * [shared] Reads a persistent integer KVP value owned strictly by the calling resource (returns 0 if unset).
+ * @param key KVP key (1..=128 bytes, no NUL).
+ */
+declare function GetResourceKvpInt(key: string): number;
+
+/**
+ * [shared] Reads a persistent floating-point KVP value owned strictly by the calling resource (returns 0.0 if unset).
+ * @param key KVP key (1..=128 bytes, no NUL).
+ */
+declare function GetResourceKvpFloat(key: string): number;
+
+/**
+ * [shared] Stores a persistent string KVP entry strictly namespaced to the calling resource (max 128 B key, 64 KiB value; server SQLite WAL / client isolated <data-mp>\kvp\).
+ * @param key KVP key (1..=128 bytes, no NUL).
+ * @param value String value (<= 64 KiB, no NUL).
+ */
+declare function SetResourceKvp(key: string, value: string): void;
+
+/**
+ * [shared] Stores a persistent 64-bit integer KVP entry strictly namespaced to the calling resource.
+ * @param key KVP key (1..=128 bytes, no NUL).
+ * @param value Signed 64-bit integer value.
+ */
+declare function SetResourceKvpInt(key: string, value: number): void;
+
+/**
+ * [shared] Stores a persistent finite floating-point KVP entry strictly namespaced to the calling resource.
+ * @param key KVP key (1..=128 bytes, no NUL).
+ * @param value Finite floating-point number.
+ */
+declare function SetResourceKvpFloat(key: string, value: number): void;
+
+/**
+ * [shared] Deletes a persistent KVP entry owned by the calling resource. Returns true if the key existed.
+ * @param key KVP key (1..=128 bytes, no NUL).
+ */
+declare function DeleteResourceKvp(key: string): boolean;
+
+/**
+ * [shared] Starts a per-resource KVP prefix scan and returns a handle (>= 1). Capped at 32 active handles per resource.
+ * @param prefix Key prefix filter (empty string matches all keys in the calling resource).
+ */
+declare function StartFindKvp(prefix: string): number;
+
+/**
+ * [shared] Advances a per-resource KVP find handle and returns the next matching key, or nil when exhausted.
+ * @param handle Iterator handle returned by StartFindKvp.
+ */
+declare function FindKvp(handle: number): string | null;
+
+/**
+ * [shared] Closes a per-resource KVP find handle and releases its slot.
+ * @param handle Iterator handle returned by StartFindKvp.
+ */
+declare function EndFindKvp(handle: number): boolean;
 
 /**
  * [server] Assigns a player to an instanced routing bucket (dimension ID; default 0). Players only sync snapshots, vehicles, proximity voice, and entity ownership with peers in the same bucket.

@@ -12,9 +12,9 @@ use americasm_proto::{
 use americasm_resources::{CapabilitiesManifest, ResourceCapability};
 
 use crate::{
-    AceEngine, ConvarStore, DbBridge, DisposalReport, EconomyBridge, HttpBridge, OwnedHandle,
-    OwnedKind, ResourceOwnershipRegistry, ScriptError, ScriptHostApi, ScriptValue,
-    validate_script_args,
+    AceEngine, ConVarScope, ConVarStore, DbBridge, DisposalReport, EconomyBridge, HttpBridge,
+    InMemoryKvpStore, KvpBridge, KvpFindHandleTable, KvpValue, OwnedHandle, OwnedKind,
+    ResourceOwnershipRegistry, ScriptError, ScriptHostApi, ScriptValue, validate_script_args,
 };
 
 /// Maximum buffered script log entries retained per tick in [`InMemoryHostApi`].
@@ -582,7 +582,9 @@ struct HostState {
     db_bridge: Option<Arc<dyn DbBridge>>,
     http_bridge: Option<Arc<dyn HttpBridge>>,
     economy_bridge: Option<Arc<dyn EconomyBridge>>,
-    convars: ConvarStore,
+    kvp_bridge: Arc<dyn KvpBridge>,
+    kvp_find_handles: KvpFindHandleTable,
+    convars: ConVarStore,
     logs: Vec<(String, String)>,
     ownership: ResourceOwnershipRegistry,
     ace: Arc<Mutex<AceEngine>>,
@@ -646,7 +648,9 @@ impl InMemoryHostApi {
                 db_bridge: None,
                 http_bridge: None,
                 economy_bridge: None,
-                convars: ConvarStore::new(),
+                kvp_bridge: Arc::new(InMemoryKvpStore::default()),
+                kvp_find_handles: KvpFindHandleTable::new(),
+                convars: ConVarStore::new(),
                 logs: Vec::new(),
                 ownership: ResourceOwnershipRegistry::new(),
                 ace: Arc::new(Mutex::new(AceEngine::new())),
@@ -809,6 +813,26 @@ impl InMemoryHostApi {
         self.inner.lock().expect("host lock").economy_bridge = bridge;
     }
 
+    /// Attaches a persistent per-resource [`KvpBridge`] (or resets to [`InMemoryKvpStore`] when `None`).
+    pub fn set_kvp_bridge(&self, bridge: Option<Arc<dyn KvpBridge>>) {
+        self.inner.lock().expect("host lock").kvp_bridge =
+            bridge.unwrap_or_else(|| Arc::new(InMemoryKvpStore::default()));
+    }
+
+    /// Sets a ConVar directly on the host store with an explicit [`ConVarScope`].
+    pub fn set_convar_scoped_value(
+        &self,
+        name: &str,
+        value: &str,
+        scope: ConVarScope,
+    ) -> Result<(), ScriptError> {
+        self.inner
+            .lock()
+            .expect("host lock")
+            .convars
+            .set_scoped(name, value, scope)
+    }
+
     /// Sets a ConVar directly on the host store (useful for server config & tests).
     pub fn set_convar_value(
         &self,
@@ -840,6 +864,15 @@ impl InMemoryHostApi {
             .expect("host lock")
             .convars
             .replicated_snapshot()
+    }
+
+    /// Returns all `(name, value, scope)` ConVars from the host store.
+    pub fn scoped_convars(&self) -> Vec<(String, String, ConVarScope)> {
+        self.inner
+            .lock()
+            .expect("host lock")
+            .convars
+            .snapshot_scoped()
     }
 
     /// Drains queued `playerConnecting` deferral actions emitted during the last event/tick.
@@ -2118,8 +2151,86 @@ impl ScriptHostApi for InMemoryHostApi {
             .set(name, value, replicated)
     }
 
+    fn set_convar_scoped(
+        &self,
+        _resource: &str,
+        name: &str,
+        value: &str,
+        scope: ConVarScope,
+    ) -> Result<(), ScriptError> {
+        self.inner
+            .lock()
+            .expect("host lock")
+            .convars
+            .set_scoped(name, value, scope)
+    }
+
     fn convars_snapshot(&self) -> Vec<(String, String, bool)> {
         self.inner.lock().expect("host lock").convars.snapshot()
+    }
+
+    fn convars_scoped_snapshot(&self) -> Vec<(String, String, ConVarScope)> {
+        self.inner
+            .lock()
+            .expect("host lock")
+            .convars
+            .snapshot_scoped()
+    }
+
+    fn kvp_bridge(&self) -> Option<Arc<dyn KvpBridge>> {
+        Some(self.inner.lock().expect("host lock").kvp_bridge.clone())
+    }
+
+    fn get_resource_kvp(
+        &self,
+        resource: &str,
+        key: &str,
+    ) -> Result<Option<KvpValue>, ScriptError> {
+        let bridge = self.inner.lock().expect("host lock").kvp_bridge.clone();
+        bridge.get_kvp(resource, key)
+    }
+
+    fn set_resource_kvp(
+        &self,
+        resource: &str,
+        key: &str,
+        value: KvpValue,
+    ) -> Result<(), ScriptError> {
+        let bridge = self.inner.lock().expect("host lock").kvp_bridge.clone();
+        bridge.set_kvp(resource, key, value)
+    }
+
+    fn delete_resource_kvp(&self, resource: &str, key: &str) -> Result<bool, ScriptError> {
+        let bridge = self.inner.lock().expect("host lock").kvp_bridge.clone();
+        bridge.delete_kvp(resource, key)
+    }
+
+    fn start_find_kvp(&self, resource: &str, prefix: &str) -> Result<i64, ScriptError> {
+        let bridge = self.inner.lock().expect("host lock").kvp_bridge.clone();
+        let keys = bridge.list_kvp_keys(resource, prefix)?;
+        self.inner
+            .lock()
+            .expect("host lock")
+            .kvp_find_handles
+            .start_find(resource, keys)
+    }
+
+    fn find_kvp(&self, resource: &str, handle: i64) -> Result<Option<String>, ScriptError> {
+        Ok(self
+            .inner
+            .lock()
+            .expect("host lock")
+            .kvp_find_handles
+            .next_key(resource, handle))
+    }
+
+    fn end_find_kvp(&self, resource: &str, handle: i64) -> Result<bool, ScriptError> {
+        Ok(self
+            .inner
+            .lock()
+            .expect("host lock")
+            .kvp_find_handles
+            .end_find(resource, handle))
     }
 
     fn synced_state_bags_snapshot(&self) -> Option<Vec<(BagTarget, String, BagValue, bool)>> {
@@ -2478,6 +2589,7 @@ impl ScriptHostApi for InMemoryHostApi {
         st.server_callbacks.retain(|_, owner| owner != resource);
         st.nui_callbacks.retain(|_, owner| owner != resource);
         st.state_bag_watchers.retain(|_, owner| owner != resource);
+        st.kvp_find_handles.clear_resource(resource);
         st.resource_capabilities.remove(resource);
         let _ = st.ace.lock().expect("ace lock").revoke_resource(resource);
         for (_, kind) in &report.disposed {

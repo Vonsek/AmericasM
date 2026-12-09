@@ -433,12 +433,28 @@ impl ResourceManager {
         self.runtime.set_economy_bridge(bridge);
     }
 
-    /// Seeds or updates a ConVar in the shared host [`americasm_scripting::ConvarStore`].
+    /// Attaches (or clears) a persistent per-resource [`americasm_scripting::KvpBridge`] (SQLite WAL).
+    pub fn set_kvp_bridge(&self, bridge: Option<Arc<dyn americasm_scripting::KvpBridge>>) {
+        self.host.set_kvp_bridge(bridge.clone());
+        self.runtime.set_kvp_bridge(bridge);
+    }
+
+    /// Seeds or updates a ConVar in the shared host [`americasm_scripting::ConVarStore`].
     pub fn set_convar(&self, name: &str, value: &str, replicated: bool) -> Result<(), ScriptError> {
         self.host.set_convar("server", name, value, replicated)
     }
 
-    /// Reads a ConVar string value from the shared host [`americasm_scripting::ConvarStore`].
+    /// Seeds or updates a ConVar with an explicit [`americasm_scripting::ConVarScope`].
+    pub fn set_convar_scoped(
+        &self,
+        name: &str,
+        value: &str,
+        scope: americasm_scripting::ConVarScope,
+    ) -> Result<(), ScriptError> {
+        self.host.set_convar_scoped("server", name, value, scope)
+    }
+
+    /// Reads a ConVar string value from the shared host [`americasm_scripting::ConVarStore`].
     pub fn get_convar(&self, name: &str) -> Option<String> {
         self.host.get_convar(name)
     }
@@ -446,6 +462,11 @@ impl ResourceManager {
     /// Returns a snapshot of all `(key, value, replicated)` ConVars.
     pub fn convars_snapshot(&self) -> Vec<(String, String, bool)> {
         self.host.convars_snapshot()
+    }
+
+    /// Returns a snapshot of all `(key, value, scope)` ConVars.
+    pub fn convars_scoped_snapshot(&self) -> Vec<(String, String, americasm_scripting::ConVarScope)> {
+        self.host.convars_scoped_snapshot()
     }
 
     /// Dispatches the server-originated `playerDropped(src, reason)` event to all running server Lua VMs

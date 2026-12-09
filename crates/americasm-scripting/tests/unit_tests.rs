@@ -585,3 +585,140 @@ fn ownership_registry_zero_leak_and_nui_focus_release() {
         );
     }
 }
+
+
+#[test]
+fn v3_convars_scope_crlf_redaction_and_kvp_isolation() {
+    use americasm_scripting::{
+        ConVarScope, ConVarStore, InMemoryKvpStore, KvpBridge, KvpFindHandleTable, KvpValue,
+        MAX_KVP_FIND_HANDLES_PER_RESOURCE, should_redact_convar,
+    };
+
+    // 1. ConVarScope + CRLF rejection + redaction rules
+    let mut store = ConVarStore::new();
+    store
+        .set_scoped("sv_db_password", "super-secret", ConVarScope::ServerOnly)
+        .unwrap();
+    store
+        .set_scoped("sv_api_token", "tok_123", ConVarScope::ServerOnly)
+        .unwrap();
+    store
+        .set_scoped("sv_rp_mode", "hardcore", ConVarScope::Replicated)
+        .unwrap();
+    store
+        .set_scoped("sv_project_name", "AmericasM RP", ConVarScope::ServerInfo)
+        .unwrap();
+    store
+        .set_scoped("sv_public_key_info", "visible", ConVarScope::Replicated)
+        .unwrap();
+
+    // CRLF rejected
+    assert!(matches!(
+        store.set_scoped("sv_bad", "line1\nline2", ConVarScope::ServerOnly),
+        Err(ScriptError::InvalidPayload(_))
+    ));
+    assert!(matches!(
+        store.set_scoped("sv_bad", "line1\rline2", ConVarScope::Replicated),
+        Err(ScriptError::InvalidPayload(_))
+    ));
+
+    // Only Replicated appears in replicated_snapshot — ServerOnly & ServerInfo NEVER leak!
+    let rep = store.replicated_snapshot();
+    assert_eq!(
+        rep,
+        vec![
+            ("sv_public_key_info".to_owned(), "visible".to_owned()),
+            ("sv_rp_mode".to_owned(), "hardcore".to_owned()),
+        ]
+    );
+    assert_eq!(
+        store.server_info_snapshot(),
+        vec![("sv_project_name".to_owned(), "AmericasM RP".to_owned())]
+    );
+
+    // Redaction: ServerOnly + sensitive substring -> true; Replicated/ServerInfo -> false
+    for sensitive in [
+        "sv_secret",
+        "api_token",
+        "db_password",
+        "rcon_passwd",
+        "signing_key",
+        "postgres_dsn",
+        "oauth_auth_header",
+    ] {
+        assert!(should_redact_convar(sensitive, ConVarScope::ServerOnly));
+        assert!(!should_redact_convar(sensitive, ConVarScope::Replicated));
+        assert!(!should_redact_convar(sensitive, ConVarScope::ServerInfo));
+    }
+    assert!(!should_redact_convar("sv_hostname", ConVarScope::ServerOnly));
+
+    // 2. Per-resource KVP strict isolation & prefix iteration + 32-handle cap
+    let kvp = InMemoryKvpStore::default();
+    kvp.set_kvp("res_a", "cfg:theme", KvpValue::String("dark".to_owned()))
+        .unwrap();
+    kvp.set_kvp("res_a", "cfg:limit", KvpValue::Int(42))
+        .unwrap();
+    kvp.set_kvp("res_a", "other:pi", KvpValue::Float(3.5))
+        .unwrap();
+    kvp.set_kvp("res_b", "cfg:theme", KvpValue::String("light".to_owned()))
+        .unwrap();
+
+    // Resource A vs Resource B isolation
+    assert_eq!(
+        kvp.get_kvp("res_a", "cfg:theme").unwrap(),
+        Some(KvpValue::String("dark".to_owned()))
+    );
+    assert_eq!(
+        kvp.get_kvp("res_b", "cfg:theme").unwrap(),
+        Some(KvpValue::String("light".to_owned()))
+    );
+    assert_eq!(kvp.get_kvp("res_b", "cfg:limit").unwrap(), None);
+    assert!(!kvp.delete_kvp("res_b", "cfg:limit").unwrap());
+    assert_eq!(kvp.get_kvp("res_a", "cfg:limit").unwrap(), Some(KvpValue::Int(42)));
+
+    // Find handles: cross-resource handle access blocked + 32 handle cap enforced
+    let mut handles = KvpFindHandleTable::new();
+    let keys_a = kvp.list_kvp_keys("res_a", "cfg:").unwrap();
+    assert_eq!(keys_a, vec!["cfg:limit".to_owned(), "cfg:theme".to_owned()]);
+    let h_a = handles.start_find("res_a", keys_a).unwrap();
+    assert_eq!(handles.next_key("res_b", h_a), None); // res_b cannot read res_a handle!
+    assert!(!handles.end_find("res_b", h_a)); // res_b cannot close res_a handle!
+    assert_eq!(handles.next_key("res_a", h_a), Some("cfg:limit".to_owned()));
+    assert_eq!(handles.next_key("res_a", h_a), Some("cfg:theme".to_owned()));
+    assert_eq!(handles.next_key("res_a", h_a), None);
+    assert!(handles.end_find("res_a", h_a));
+
+    let mut open = Vec::new();
+    for _ in 0..MAX_KVP_FIND_HANDLES_PER_RESOURCE {
+        open.push(handles.start_find("res_a", vec![]).unwrap());
+    }
+    assert!(matches!(
+        handles.start_find("res_a", vec![]),
+        Err(ScriptError::SandboxViolation(_))
+    ));
+    // Independent resource res_b still gets its own 32 handles!
+    assert!(handles.start_find("res_b", vec![]).is_ok());
+    // Closing one frees a slot for res_a
+    assert!(handles.end_find("res_a", open[0]));
+    assert!(handles.start_find("res_a", vec![]).is_ok());
+
+    // Verify all V3 KVP & ConVar API docs are registered
+    for expected in [
+        "SetConvarServerInfo",
+        "GetResourceKvpString",
+        "GetResourceKvpInt",
+        "GetResourceKvpFloat",
+        "SetResourceKvp",
+        "SetResourceKvpInt",
+        "SetResourceKvpFloat",
+        "DeleteResourceKvp",
+        "StartFindKvp",
+        "FindKvp",
+        "EndFindKvp",
+    ] {
+        assert!(
+            BUILTIN_API_DOCS.iter().any(|d| d.name == expected),
+            "missing V3 API doc entry for {expected}"
+        );
+    }
+}

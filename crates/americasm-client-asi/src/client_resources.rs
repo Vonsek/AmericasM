@@ -31,10 +31,13 @@ use americasm_resources::{
 use americasm_script_lua::LuaScriptRuntime;
 use americasm_script_lua::sandbox::{DEFAULT_MEMORY_LIMIT_BYTES, LuaSandboxConfig};
 use americasm_scripting::{
-    ClientWorldOp, EVENT_RPC_RESPONSE, InMemoryHostApi, LocalPlayerSnapshot,
-    MAX_NUI_CALLBACKS_PER_TICK, OutboundEvent, OwnedKind, ResourceMetrics, ScriptBlip, ScriptEvent,
-    ScriptHostApi, ScriptRuntime, ScriptSide, ScriptValue, ScriptWorldMarker, ScriptWorldText,
-    decode_script_args, encode_script_args,
+    CONVAR_STATE_BAG_PREFIX, ClientWorldOp, ConVarScope, EVENT_RPC_RESPONSE, InMemoryHostApi,
+    KvpBridge, KvpValue, LocalPlayerSnapshot, MAX_CLIENT_KVP_BYTES_PER_RESOURCE,
+    MAX_CLIENT_KVP_KEYS_PER_RESOURCE, MAX_NUI_CALLBACKS_PER_TICK, OutboundEvent, OwnedKind,
+    ResourceMetrics, ScriptBlip, ScriptError, ScriptEvent, ScriptHostApi, ScriptRuntime,
+    ScriptSide, ScriptValue, ScriptWorldMarker, ScriptWorldText, decode_script_args,
+    encode_script_args, validate_kvp_key, validate_kvp_prefix, validate_kvp_resource,
+    validate_kvp_value,
 };
 use americasm_vfs::{
     DEFAULT_STREAM_CACHE_MAX_BYTES, MountTable, ResourceCacheStore, StreamLruCache,
@@ -481,11 +484,26 @@ impl ClientResourceManager {
         let asset_addr = resolve_asset_http_addr(server_udp_addr);
         self.asset_http_addr = Some(asset_addr);
         self.vfs_cache = ResourceCacheStore::open(&cache_dir, vfs_budget_bytes(profile)).ok();
+        let kvp_dir = cache_dir
+            .parent()
+            .map(|p| p.join("kvp"))
+            .unwrap_or_else(|| cache_dir.join("kvp"));
+        self.configure_kvp_dir(kvp_dir);
         self.cache_dir = cache_dir;
         self.profile = profile;
         self.last_auth_manifest.clear();
         self.generation = self.generation.wrapping_add(1);
         crate::diag_log::log("resource_sync_arm", &format!("asset_http={asset_addr}"));
+    }
+
+    /// Configures the isolated per-resource client KVP directory (`<data-mp>\kvp\`).
+    ///
+    /// Every write is strictly validated through `crate::sp_isolation::guard_mp_write_path`
+    /// so SP `data\` can NEVER be touched.
+    pub fn configure_kvp_dir(&mut self, kvp_dir: PathBuf) {
+        let store: Arc<dyn KvpBridge> = Arc::new(ClientJsonKvpStore::new(kvp_dir));
+        self.host.set_kvp_bridge(Some(store.clone()));
+        self.runtime.set_kvp_bridge(Some(store));
     }
 
     pub fn sync_from_authenticated_manifests(&mut self, auth_manifests: &AuthenticatedManifestMap) {
@@ -977,6 +995,26 @@ impl ClientResourceManager {
         self.host.set_player_snapshot(players);
         self.host.set_shop_zones(shop_zones.to_vec());
         self.host.sync_state_bags_from(state_bags);
+
+        // Sync replicated ConVars from GlobalState (`__convar:<key>`, with V2 `convar:<key>` fallback)
+        // into the read-only client ConVar cache so client Lua `GetConvar` / `GetConvarInt` stays live.
+        for delta in state_bags.all_entries_snapshot() {
+            if delta.target != BagTarget::Global {
+                continue;
+            }
+            let BagValue::Str(val) = delta.value else {
+                continue;
+            };
+            if let Some(cv_key) = delta.key.strip_prefix(CONVAR_STATE_BAG_PREFIX) {
+                let _ = self
+                    .host
+                    .set_convar_scoped_value(cv_key, &val, ConVarScope::Replicated);
+            } else if let Some(cv_key) = delta.key.strip_prefix("convar:") {
+                let _ = self
+                    .host
+                    .set_convar_scoped_value(cv_key, &val, ConVarScope::Replicated);
+            }
+        }
 
         if let Some(lp) = local_native {
             let snap = LocalPlayerSnapshot {
@@ -1601,4 +1639,421 @@ pub fn http_get_with_range_resume(
         }
     }
     Ok((status, body))
+}
+
+
+// ============================================================================
+// Client-Side Isolated Per-Resource Persistent KVP Store (<data-mp>\kvp\<res>.json)
+// ============================================================================
+
+/// Sanitizes a resource name into a flat, traversal-proof `<name>.json` filename.
+pub fn sanitize_client_kvp_filename(resource: &str) -> Result<String, ScriptError> {
+    let valid = validate_kvp_resource(resource)?;
+    let mut out = String::with_capacity(valid.len().min(64) + 5);
+    for ch in valid.chars().take(64) {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() || out.chars().all(|c| c == '_') {
+        return Err(ScriptError::InvalidPayload(format!(
+            "invalid resource name for client KVP filename: '{resource}'"
+        )));
+    }
+    out.push_str(".json");
+    Ok(out)
+}
+
+/// Persistent per-resource client KVP store backed by `<data-mp>\kvp\<sanitized_resource>.json`.
+///
+/// - Every write is validated through `crate::sp_isolation::guard_mp_write_path` (NEVER touches SP `data\`).
+/// - Strictly bounded to [`MAX_CLIENT_KVP_KEYS_PER_RESOURCE`] (512) keys and
+///   [`MAX_CLIENT_KVP_BYTES_PER_RESOURCE`] (512 KiB) serialized JSON per resource.
+/// - Writes atomically via temp file + rename.
+pub struct ClientJsonKvpStore {
+    kvp_dir: PathBuf,
+    cache: std::sync::Mutex<HashMap<String, BTreeMap<String, KvpValue>>>,
+}
+
+impl ClientJsonKvpStore {
+    pub fn new(kvp_dir: PathBuf) -> Self {
+        Self {
+            kvp_dir,
+            cache: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn resource_path(&self, resource: &str) -> Result<PathBuf, ScriptError> {
+        let fname = sanitize_client_kvp_filename(resource)?;
+        Ok(self.kvp_dir.join(fname))
+    }
+
+    fn load_resource_from_disk(&self, resource: &str) -> Result<BTreeMap<String, KvpValue>, ScriptError> {
+        let path = self.resource_path(resource)?;
+        if !path.is_file() {
+            return Ok(BTreeMap::new());
+        }
+        let meta = std::fs::symlink_metadata(&path).map_err(|e| ScriptError::Runtime {
+            resource: resource.to_owned(),
+            message: format!("failed to stat client KVP file: {e}"),
+        })?;
+        if is_symlink_or_reparse_point(&meta) {
+            return Err(ScriptError::SandboxViolation(
+                "refusing to read client KVP through symlink/reparse point".to_owned(),
+            ));
+        }
+        if meta.len() as usize > MAX_CLIENT_KVP_BYTES_PER_RESOURCE {
+            return Err(ScriptError::PayloadTooLarge {
+                got: meta.len() as usize,
+                max: MAX_CLIENT_KVP_BYTES_PER_RESOURCE,
+            });
+        }
+        let text = std::fs::read_to_string(&path).map_err(|e| ScriptError::Runtime {
+            resource: resource.to_owned(),
+            message: format!("failed to read client KVP file: {e}"),
+        })?;
+        Ok(parse_client_kvp_json(&text))
+    }
+
+    fn save_resource_to_disk(
+        &self,
+        resource: &str,
+        entries: &BTreeMap<String, KvpValue>,
+    ) -> Result<(), ScriptError> {
+        if entries.len() > MAX_CLIENT_KVP_KEYS_PER_RESOURCE {
+            return Err(ScriptError::SandboxViolation(format!(
+                "client KVP key limit ({MAX_CLIENT_KVP_KEYS_PER_RESOURCE}) reached for '{resource}'"
+            )));
+        }
+        let json = serialize_client_kvp_json(entries);
+        if json.len() > MAX_CLIENT_KVP_BYTES_PER_RESOURCE {
+            return Err(ScriptError::PayloadTooLarge {
+                got: json.len(),
+                max: MAX_CLIENT_KVP_BYTES_PER_RESOURCE,
+            });
+        }
+
+        let safe_dir = crate::sp_isolation::guard_mp_write_path(&self.kvp_dir)
+            .map_err(ScriptError::PermissionDenied)?;
+        std::fs::create_dir_all(&safe_dir).map_err(|e| ScriptError::Runtime {
+            resource: resource.to_owned(),
+            message: format!("failed to create client KVP directory: {e}"),
+        })?;
+
+        let raw_target = self.resource_path(resource)?;
+        let safe_target = crate::sp_isolation::guard_mp_write_path(&raw_target)
+            .map_err(ScriptError::PermissionDenied)?;
+        let raw_tmp = safe_target.with_extension("json.tmp");
+        let safe_tmp = crate::sp_isolation::guard_mp_write_path(&raw_tmp)
+            .map_err(ScriptError::PermissionDenied)?;
+
+        {
+            let mut f = std::fs::File::create(&safe_tmp).map_err(|e| ScriptError::Runtime {
+                resource: resource.to_owned(),
+                message: format!("failed to create client KVP temp file: {e}"),
+            })?;
+            f.write_all(json.as_bytes()).map_err(|e| ScriptError::Runtime {
+                resource: resource.to_owned(),
+                message: format!("failed to write client KVP temp file: {e}"),
+            })?;
+            f.sync_all().map_err(|e| ScriptError::Runtime {
+                resource: resource.to_owned(),
+                message: format!("failed to sync client KVP temp file: {e}"),
+            })?;
+        }
+        // Atomic temp + rename (on Windows, remove existing target only if rename fails with AlreadyExists).
+        if let Err(err) = std::fs::rename(&safe_tmp, &safe_target) {
+            if safe_target.exists() {
+                let _ = std::fs::remove_file(&safe_target);
+                std::fs::rename(&safe_tmp, &safe_target).map_err(|e| ScriptError::Runtime {
+                    resource: resource.to_owned(),
+                    message: format!("failed to atomically replace client KVP file: {e}"),
+                })?;
+            } else {
+                return Err(ScriptError::Runtime {
+                    resource: resource.to_owned(),
+                    message: format!("failed to rename client KVP temp file: {err}"),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn with_resource_map<T>(
+        &self,
+        resource: &str,
+        f: impl FnOnce(&mut BTreeMap<String, KvpValue>) -> Result<T, ScriptError>,
+    ) -> Result<T, ScriptError> {
+        let res = validate_kvp_resource(resource)?;
+        let mut guard = self.cache.lock().expect("client kvp lock");
+        if !guard.contains_key(&res) {
+            let loaded = self.load_resource_from_disk(&res)?;
+            guard.insert(res.clone(), loaded);
+        }
+        let map = guard.get_mut(&res).expect("resource map inserted");
+        f(map)
+    }
+}
+
+impl KvpBridge for ClientJsonKvpStore {
+    fn get_kvp(&self, resource: &str, key: &str) -> Result<Option<KvpValue>, ScriptError> {
+        let k = validate_kvp_key(key)?;
+        self.with_resource_map(resource, |map| Ok(map.get(&k).cloned()))
+    }
+
+    fn set_kvp(&self, resource: &str, key: &str, value: KvpValue) -> Result<(), ScriptError> {
+        let k = validate_kvp_key(key)?;
+        validate_kvp_value(&value)?;
+        self.with_resource_map(resource, |map| {
+            if !map.contains_key(&k) && map.len() >= MAX_CLIENT_KVP_KEYS_PER_RESOURCE {
+                return Err(ScriptError::SandboxViolation(format!(
+                    "client KVP key limit ({MAX_CLIENT_KVP_KEYS_PER_RESOURCE}) reached for '{resource}'"
+                )));
+            }
+            let prev = map.insert(k.clone(), value);
+            if let Err(err) = self.save_resource_to_disk(resource, map) {
+                match prev {
+                    Some(old) => {
+                        map.insert(k, old);
+                    }
+                    None => {
+                        map.remove(&k);
+                    }
+                }
+                return Err(err);
+            }
+            Ok(())
+        })
+    }
+
+    fn delete_kvp(&self, resource: &str, key: &str) -> Result<bool, ScriptError> {
+        let k = validate_kvp_key(key)?;
+        self.with_resource_map(resource, |map| {
+            let Some(prev) = map.remove(&k) else {
+                return Ok(false);
+            };
+            if let Err(err) = self.save_resource_to_disk(resource, map) {
+                map.insert(k, prev);
+                return Err(err);
+            }
+            Ok(true)
+        })
+    }
+
+    fn list_kvp_keys(&self, resource: &str, prefix: &str) -> Result<Vec<String>, ScriptError> {
+        let pref = validate_kvp_prefix(prefix)?;
+        self.with_resource_map(resource, |map| {
+            Ok(map
+                .keys()
+                .filter(|k| k.starts_with(pref.as_str()))
+                .cloned()
+                .collect())
+        })
+    }
+}
+
+fn escape_kvp_json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn serialize_client_kvp_json(entries: &BTreeMap<String, KvpValue>) -> String {
+    let mut out = String::from("{\"entries\":[");
+    for (idx, (k, v)) in entries.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"k\":\"");
+        out.push_str(&escape_kvp_json_str(k));
+        out.push_str("\",\"kind\":\"");
+        out.push_str(v.kind().as_str());
+        out.push_str("\",\"v\":\"");
+        out.push_str(&escape_kvp_json_str(&v.to_storage_string()));
+        out.push_str("\"}");
+    }
+    out.push_str("]}");
+    out
+}
+
+fn parse_json_string_at(bytes: &[u8], start: usize) -> Option<(String, usize)> {
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut i = start + 1;
+    let mut out = String::new();
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => return Some((out, i + 1)),
+            b'\\' => {
+                i += 1;
+                if i >= bytes.len() {
+                    return None;
+                }
+                match bytes[i] {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000C}'),
+                    b'u' if i + 4 < bytes.len() => {
+                        let hex = std::str::from_utf8(&bytes[i + 1..i + 5]).ok()?;
+                        let code = u32::from_str_radix(hex, 16).ok()?;
+                        if let Some(ch) = char::from_u32(code) {
+                            out.push(ch);
+                        }
+                        i += 4;
+                    }
+                    other => out.push(other as char),
+                }
+                i += 1;
+            }
+            _ => {
+                let rest = std::str::from_utf8(&bytes[i..]).ok()?;
+                let ch = rest.chars().next()?;
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    None
+}
+
+fn parse_client_kvp_json(text: &str) -> BTreeMap<String, KvpValue> {
+    let mut map = BTreeMap::new();
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            let mut k: Option<String> = None;
+            let mut kind: Option<String> = None;
+            let mut v: Option<String> = None;
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'}' {
+                if bytes[i] == b'"' {
+                    let Some((field, next_i)) = parse_json_string_at(bytes, i) else {
+                        break;
+                    };
+                    i = next_i;
+                    while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b':') {
+                        i += 1;
+                    }
+                    if bytes.get(i) == Some(&b'"') {
+                        let Some((val, after_val)) = parse_json_string_at(bytes, i) else {
+                            break;
+                        };
+                        i = after_val;
+                        match field.as_str() {
+                            "k" => k = Some(val),
+                            "kind" => kind = Some(val),
+                            "v" => v = Some(val),
+                            _ => {}
+                        }
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+            if let (Some(key), Some(kind_s), Some(raw_v)) = (k, kind, v)
+                && let Some(parsed) = KvpValue::from_storage(&kind_s, &raw_v)
+                && map.len() < MAX_CLIENT_KVP_KEYS_PER_RESOURCE
+            {
+                map.insert(key, parsed);
+            }
+        }
+        i += 1;
+    }
+    map
+}
+
+#[cfg(test)]
+mod kvp_tests {
+    use super::*;
+
+    #[test]
+    fn client_json_kvp_persists_isolates_and_rejects_sp_data() {
+        let tmp = std::env::temp_dir().join(format!(
+            "americasm_client_kvp_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let kvp_dir = tmp.join("data-mp").join("kvp");
+
+        {
+            let store = ClientJsonKvpStore::new(kvp_dir.clone());
+            store
+                .set_kvp("hud_res", "theme", KvpValue::String("dark\n\"pro\"".to_owned()))
+                .unwrap();
+            store
+                .set_kvp("hud_res", "scale_int", KvpValue::Int(125))
+                .unwrap();
+            store
+                .set_kvp("hud_res", "alpha", KvpValue::Float(0.85))
+                .unwrap();
+            store
+                .set_kvp("other_res", "theme", KvpValue::String("light".to_owned()))
+                .unwrap();
+
+            // Resource A vs Resource B isolation
+            assert_eq!(
+                store.get_kvp("hud_res", "theme").unwrap(),
+                Some(KvpValue::String("dark\n\"pro\"".to_owned()))
+            );
+            assert_eq!(
+                store.get_kvp("other_res", "theme").unwrap(),
+                Some(KvpValue::String("light".to_owned()))
+            );
+            assert_eq!(store.get_kvp("other_res", "scale_int").unwrap(), None);
+        }
+
+        // Re-open from disk to verify persistence across restarts
+        {
+            let reopened = ClientJsonKvpStore::new(kvp_dir.clone());
+            assert_eq!(
+                reopened.get_kvp("hud_res", "theme").unwrap(),
+                Some(KvpValue::String("dark\n\"pro\"".to_owned()))
+            );
+            assert_eq!(
+                reopened.get_kvp("hud_res", "scale_int").unwrap(),
+                Some(KvpValue::Int(125))
+            );
+            assert_eq!(
+                reopened.get_kvp("hud_res", "alpha").unwrap(),
+                Some(KvpValue::Float(0.85))
+            );
+            assert_eq!(
+                reopened.list_kvp_keys("hud_res", "s").unwrap(),
+                vec!["scale_int".to_owned()]
+            );
+            assert!(reopened.delete_kvp("hud_res", "scale_int").unwrap());
+            assert_eq!(reopened.get_kvp("hud_res", "scale_int").unwrap(), None);
+        }
+
+        // SP `data\` path MUST be rejected by guard_mp_write_path!
+        let sp_bad_dir = tmp.join("Larp Game").join("data").join("kvp");
+        let bad_store = ClientJsonKvpStore::new(sp_bad_dir);
+        let err = bad_store
+            .set_kvp("hud_res", "x", KvpValue::Int(1))
+            .unwrap_err();
+        assert!(matches!(err, ScriptError::PermissionDenied(_)));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

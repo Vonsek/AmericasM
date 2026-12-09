@@ -61,7 +61,7 @@ impl JsScriptRuntime {
         mut bridge: Option<&mut dyn ExportBridge>,
     ) -> Result<(), ScriptError> {
         let name = res.name().to_owned();
-        let mut vm = JsResourceVm::new(name.clone(), self.config.clone());
+        let mut vm = JsResourceVm::new_for_side(name.clone(), self.side, self.config.clone());
         let scripts: Vec<&str> = match self.side {
             ScriptSide::Server => res
                 .manifest
@@ -121,6 +121,8 @@ impl JsScriptRuntime {
     ) -> Result<(), ScriptError> {
         let js_args: Vec<JsValue> = ev.args.iter().map(script_to_js_value).collect();
         let res_names: Vec<String> = self.vms.keys().cloned().collect();
+        // A failing VM must not stop delivery to the remaining VMs; report the first error.
+        let mut first_err: Option<ScriptError> = None;
 
         for rname in res_names {
             let Some(vm) = self.vms.get_mut(&rname) else {
@@ -138,7 +140,10 @@ impl JsScriptRuntime {
 
             let start = Instant::now();
             for func in handlers {
-                vm.call_func(&func, js_args.clone(), host, &mut bridge)?;
+                if let Err(e) = vm.call_func(&func, js_args.clone(), host, &mut bridge) {
+                    first_err.get_or_insert(e);
+                    break;
+                }
             }
             let elapsed_us = start.elapsed().as_micros() as u64;
             if let Some(m) = self.metrics.get_mut(&rname) {
@@ -146,7 +151,7 @@ impl JsScriptRuntime {
                 m.memory_bytes = vm.estimated_memory_bytes();
             }
         }
-        Ok(())
+        first_err.map_or(Ok(()), Err)
     }
 
     /// Calls an export on a loaded JS resource, allowing cross-runtime export chaining.
@@ -410,6 +415,196 @@ mod tests {
     }
 
     #[test]
+    fn js_long_left_associative_chains_are_depth_bounded() {
+        // Each loop-built left-nested chain must hit the depth cap instead of building a
+        // 200k-deep AST that overflows the native stack on eval or drop.
+        let n = 200_000;
+        let chains = [
+            format!("var x = 1{};", "+1".repeat(n)),
+            format!("var x = a{};", "*a".repeat(n)),
+            format!("var x = a{};", "||a".repeat(n)),
+            format!("var x = a{};", "&&a".repeat(n)),
+            format!("var x = a{};", "==a".repeat(n)),
+            format!("var x = a{};", "<a".repeat(n)),
+            format!("var x = a{};", ".b".repeat(n)),
+            format!("var x = a{};", "[0]".repeat(n)),
+            format!("var x = f{};", "()".repeat(n)),
+            format!("var x = a{};", "++".repeat(n)),
+            format!("var x = {}a;", "-".repeat(n)),
+        ];
+        for src in &chains {
+            assert!(
+                parser::parse_program(src).is_err(),
+                "chain starting {:?} must be rejected",
+                &src[..12]
+            );
+        }
+        // Short chains still parse.
+        assert!(parser::parse_program(&format!("var x = 1{};", "+1".repeat(40))).is_ok());
+        assert!(parser::parse_program("var x = a.b.c.d(1)(2)[3].e;").is_ok());
+    }
+
+    #[test]
+    fn js_step_budget_bounds_cpu_for_large_live_values() {
+        // A 4 MiB string and a ~160k-node nested array stay live. Reading them, scanning them
+        // and popping scopes next to them must not cost O(size) per interpreter step.
+        let script = r#"
+            var s = "x";
+            while (s.length < 4000000) { s = s + s; }
+            var a = [0, 0, 0, 0, 0, 0, 0, 0];
+            for (let i = 0; i < 14; i++) { a = [a, a]; }
+            AddEventHandler("spin:read", function() { for (;;) { let t = s; let u = a; } });
+            AddEventHandler("spin:len", function() { for (;;) { s.length; } });
+            AddEventHandler("spin:scope", function() { for (;;) {} });
+        "#;
+        let (root, bundle) = make_temp_js_resource("js_cpu_bound", script);
+        let host = InMemoryHostApi::new();
+        let mut rt = JsScriptRuntime::new(ScriptSide::Server, JsSandboxConfig::default());
+        rt.load_resource(&bundle, &host).unwrap();
+        for name in ["spin:read", "spin:len", "spin:scope"] {
+            let start = Instant::now();
+            let err = rt
+                .dispatch_event(
+                    &ScriptEvent {
+                        name: name.to_owned(),
+                        source: None,
+                        args: vec![],
+                    },
+                    &host,
+                )
+                .unwrap_err();
+            let elapsed = start.elapsed();
+            assert!(
+                matches!(err, ScriptError::WatchdogTimeout { .. }),
+                "{name}: expected WatchdogTimeout, got {err:?}"
+            );
+            assert!(
+                elapsed.as_millis() < 1_500,
+                "{name}: one turn took {elapsed:?}; the step budget does not bound CPU"
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn js_shared_values_keep_copy_semantics_and_memory_accounting() {
+        let script = r#"
+            let a = [1, 2];
+            let b = a;
+            b.push(3);
+            b[0] = 9;
+            let o = { k: "v" };
+            let p = o;
+            p.k = "w";
+            p["n"] = a;
+            let grow = [];
+            exports.register("snapshot", () => JSON.stringify({ a: a, b: b, o: o, p: p }));
+            exports.register("grow", () => {
+                for (;;) { grow.push("0123456789abcdef0123456789abcdef"); }
+            });
+            let nest = [];
+            exports.register("nest", () => {
+                for (;;) { nest = [nest]; }
+            });
+        "#;
+        let (root, bundle) = make_temp_js_resource("js_cow", script);
+        let host = InMemoryHostApi::new();
+        let mut rt = JsScriptRuntime::new(
+            ScriptSide::Server,
+            JsSandboxConfig {
+                step_budget: 1_000_000,
+                hard_budget_us: 100_000,
+                max_memory_bytes: 256 * 1024,
+            },
+        );
+        rt.load_resource(&bundle, &host).unwrap();
+        assert_eq!(
+            rt.call_export("js_cow", "snapshot", vec![], &host).unwrap(),
+            ScriptValue::Str(
+                r#"{"a":[1,2],"b":[9,2,3],"o":{"k":"v"},"p":{"k":"w","n":[1,2]}}"#.to_owned()
+            )
+        );
+        let err = rt.call_export("js_cow", "grow", vec![], &host).unwrap_err();
+        assert!(
+            matches!(err, ScriptError::SandboxViolation(_)),
+            "in-place push must still be charged against the memory cap, got {err:?}"
+        );
+        let err = rt.call_export("js_cow", "nest", vec![], &host).unwrap_err();
+        assert!(
+            matches!(err, ScriptError::SandboxViolation(_)),
+            "value nesting must be capped, got {err:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn js_failing_resource_does_not_block_later_resources() {
+        let (root_a, bundle_a) = make_temp_js_resource(
+            "aaa_bad",
+            r#"AddEventHandler("ping", () => { undefinedFn(); });"#,
+        );
+        let (root_b, bundle_b) = make_temp_js_resource(
+            "bbb_good",
+            r#"
+                let pings = 0;
+                AddEventHandler("ping", () => { pings += 1; });
+                exports.register("pings", () => pings);
+            "#,
+        );
+        let host = InMemoryHostApi::new();
+        let mut rt = JsScriptRuntime::new(ScriptSide::Server, JsSandboxConfig::default());
+        rt.load_resource(&bundle_a, &host).unwrap();
+        rt.load_resource(&bundle_b, &host).unwrap();
+        let res = rt.dispatch_event(
+            &ScriptEvent {
+                name: "ping".to_owned(),
+                source: None,
+                args: vec![],
+            },
+            &host,
+        );
+        assert!(res.is_err(), "the failing handler's error is still reported");
+        assert_eq!(
+            rt.call_export("bbb_good", "pings", vec![], &host).unwrap(),
+            ScriptValue::Int(1)
+        );
+        let _ = fs::remove_dir_all(&root_a);
+        let _ = fs::remove_dir_all(&root_b);
+    }
+
+    #[test]
+    fn js_deep_recursion_through_nested_expressions_errors_without_stack_overflow() {
+        // 32 nested calls x ~29 nested parentheses each: every level is within the parser
+        // and call-depth caps, but together they used to overflow the native stack.
+        let mut expr = "f(n - 1)".to_owned();
+        for _ in 0..29 {
+            expr = format!("1 + ({expr})");
+        }
+        let script = format!(
+            "function f(n) {{ if (n < 1) {{ return 0; }} return {expr}; }}\n\
+             exports.register(\"go\", () => f(40));"
+        );
+        let (root, bundle) = make_temp_js_resource("js_deep_eval", &script);
+        // Unoptimized frames are ~10x larger than release ones; give the capped depth room.
+        let err = std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(move || {
+                let host = InMemoryHostApi::new();
+                let mut rt = JsScriptRuntime::new(ScriptSide::Server, JsSandboxConfig::default());
+                rt.load_resource(&bundle, &host).unwrap();
+                rt.call_export("js_deep_eval", "go", vec![], &host).unwrap_err()
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(
+            matches!(&err, ScriptError::Runtime { message, .. } if message.contains("evaluation depth")),
+            "got {err:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn js_array_join_oom_bomb_is_blocked_before_allocation() {
         let script = r#"
             let s = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -480,5 +675,117 @@ mod tests {
             .unwrap();
         assert_eq!(count, ScriptValue::Int(5_000));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn js_convars_and_kvp_parity_isolation_and_client_gating() {
+        let host = InMemoryHostApi::new();
+        host.set_convar_scoped_value(
+            "sv_seed",
+            "42",
+            americasm_scripting::ConVarScope::Replicated,
+        )
+        .unwrap();
+
+        let script_a = r#"
+            SetConvar("js_priv_secret", "hidden");
+            SetConvarReplicated("js_rep_mode", "strict");
+            SetConvarServerInfo("js_info_name", "AmericasM JS");
+
+            SetResourceKvp("p:name", "Alice");
+            SetResourceKvpInt("p:level", 77);
+            SetResourceKvpFloat("p:rate", 1.25);
+
+            exports.register("check", () => {
+                let h = StartFindKvp("p:");
+                let keys = [];
+                while (true) {
+                    let k = FindKvp(h);
+                    if (k == null) { break; }
+                    keys.push(k);
+                }
+                EndFindKvp(h);
+                return {
+                    seed: GetConvarInt("sv_seed", 0),
+                    mode: GetConvar("js_rep_mode", "none"),
+                    info: GetConvar("js_info_name", "none"),
+                    name: GetResourceKvpString("p:name"),
+                    level: GetResourceKvpInt("p:level"),
+                    rate: GetResourceKvpFloat("p:rate"),
+                    keys: keys.join(","),
+                    deleted: DeleteResourceKvp("p:rate"),
+                };
+            });
+        "#;
+        let script_b = r#"
+            exports.register("probe", () => {
+                return {
+                    seesA: GetResourceKvpString("p:name") != null,
+                    delA: DeleteResourceKvp("p:name"),
+                };
+            });
+        "#;
+
+        let (root_a, bundle_a) = make_temp_js_resource("js_kvp_a", script_a);
+        let (root_b, bundle_b) = make_temp_js_resource("js_kvp_b", script_b);
+        let mut rt = JsScriptRuntime::new(ScriptSide::Server, JsSandboxConfig::default());
+        rt.load_resource(&bundle_a, &host).unwrap();
+        rt.load_resource(&bundle_b, &host).unwrap();
+
+        let out_a = rt.call_export("js_kvp_a", "check", vec![], &host).unwrap();
+        let dbg_a = format!("{out_a:?}");
+        assert!(dbg_a.contains("Int(42)"), "expected seed 42: {dbg_a}");
+        assert!(dbg_a.contains("\"strict\""), "expected strict: {dbg_a}");
+        assert!(dbg_a.contains("\"AmericasM JS\""), "expected info: {dbg_a}");
+        assert!(dbg_a.contains("\"Alice\""), "expected Alice: {dbg_a}");
+        assert!(dbg_a.contains("Int(77)"), "expected 77: {dbg_a}");
+        assert!(
+            dbg_a.contains("\"p:level,p:name,p:rate\""),
+            "expected sorted prefix keys: {dbg_a}"
+        );
+
+        // Resource B cannot see or delete Resource A's KVP!
+        let out_b = rt.call_export("js_kvp_b", "probe", vec![], &host).unwrap();
+        let dbg_b = format!("{out_b:?}");
+        assert!(dbg_b.contains("\"seesA\": Bool(false)"), "{dbg_b}");
+        assert!(dbg_b.contains("\"delA\": Bool(false)"), "{dbg_b}");
+
+        // ServerOnly convar NEVER replicated
+        let rep = host.replicated_convars();
+        assert!(rep.contains(&("js_rep_mode".to_owned(), "strict".to_owned())));
+        assert!(!rep.iter().any(|(k, _)| k == "js_priv_secret"));
+
+        // Client JS runtime MUST reject SetConvar* with PermissionDenied
+        let root_c = std::env::temp_dir().join(format!(
+            "americasm_js_cli_cv_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let res_c_dir = root_c.join("js_cli_cv");
+        fs::create_dir_all(&res_c_dir).unwrap();
+        fs::write(
+            res_c_dir.join("resource.toml"),
+            "[resource]\nname = \"js_cli_cv\"\nversion = \"1.0.0\"\nruntime = \"js\"\n[scripts]\nclient = [\"client.js\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            res_c_dir.join("client.js"),
+            r#"SetConvarReplicated("evil", "1");"#,
+        )
+        .unwrap();
+        let bundle_c = ResourceBundle::load_from_dir(&res_c_dir).unwrap();
+        let mut cli_rt = JsScriptRuntime::new(ScriptSide::Client, JsSandboxConfig::default());
+        let err = cli_rt.load_resource(&bundle_c, &host).unwrap_err();
+        assert!(
+            matches!(err, ScriptError::PermissionDenied(_)),
+            "client JS SetConvar* must be PermissionDenied, got {err:?}"
+        );
+
+        let _ = fs::remove_dir_all(&root_a);
+        let _ = fs::remove_dir_all(&root_b);
+        let _ = fs::remove_dir_all(&root_c);
     }
 }

@@ -5,9 +5,11 @@
 //! - Strictly monotonic standard section ordering (`1..=12`)
 //! - Strict linear-memory page ceiling (`max_memory_pages`)
 //! - Allowlisted AmericasM host imports ONLY (`env.am_log`, `env.am_emit_event`,
-//!   `env.am_call_export`, `env.am_set_return`)
+//!   `env.am_call_export`, `env.am_set_return`, `env.am_register_net_event`)
 
 #![forbid(unsafe_code)]
+
+use std::sync::Arc;
 
 use americasm_scripting::ScriptError;
 
@@ -46,6 +48,7 @@ pub enum HostImportKind {
     AmEmitEvent,
     AmCallExport,
     AmSetReturn,
+    AmRegisterNetEvent,
 }
 
 #[derive(Clone, Debug)]
@@ -179,7 +182,8 @@ pub struct WasmModule {
     pub max_memory_pages: u32,
     pub globals: Vec<GlobalDef>,
     pub exports: Vec<ExportEntry>,
-    pub bodies: Vec<CodeBody>,
+    /// Shared so a call borrows the body instead of copying its instructions.
+    pub bodies: Vec<Arc<CodeBody>>,
     pub data_segments: Vec<DataSegment>,
 }
 
@@ -303,6 +307,7 @@ impl WasmModule {
                             ("env", "am_emit_event") => HostImportKind::AmEmitEvent,
                             ("env", "am_call_export") => HostImportKind::AmCallExport,
                             ("env", "am_set_return") => HostImportKind::AmSetReturn,
+                            ("env", "am_register_net_event") => HostImportKind::AmRegisterNetEvent,
                             _ => {
                                 return Err(ScriptError::SandboxViolation(format!(
                                     "WASM module '{resource}': unknown/forbidden host import '{mod_name}.{field_name}'"
@@ -416,7 +421,7 @@ impl WasmModule {
                         let body_size = sr.read_u32_leb()? as usize;
                         let body_bytes = sr.read_slice(body_size)?;
                         let body = decode_code_body(body_bytes, resource)?;
-                        module.bodies.push(body);
+                        module.bodies.push(Arc::new(body));
                     }
                     sr.expect_eof()?;
                 }

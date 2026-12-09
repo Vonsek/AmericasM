@@ -9,9 +9,11 @@
 
 pub mod ace;
 pub mod convar;
+pub mod convars;
 pub mod db;
 pub mod docs;
 pub mod host;
+pub mod kvp;
 pub mod ownership;
 pub mod value;
 
@@ -28,9 +30,17 @@ pub use ace::{
     normalize_ace_token, parse_ace_principal_spec, parse_ace_rule_spec,
 };
 pub use americasm_resources::{CapabilitiesManifest, ResourceCapability};
-pub use convar::{
-    ConvarEntry, ConvarStore, MAX_CONVAR_KEY_LEN, MAX_CONVAR_VAL_LEN, MAX_CONVARS,
-    validate_convar_key, validate_convar_value,
+pub use convars::{
+    CONVAR_STATE_BAG_PREFIX, ConVarEntry, ConVarScope, ConVarStore, ConvarEntry, ConvarStore,
+    MAX_CONVAR_KEY_LEN, MAX_CONVAR_VAL_LEN, MAX_CONVARS, SENSITIVE_CONVAR_SUBSTRINGS,
+    is_sensitive_convar_key, should_redact_convar, validate_convar_key, validate_convar_value,
+};
+pub use kvp::{
+    InMemoryKvpStore, KvpBridge, KvpFindHandleTable, KvpKind, KvpValue,
+    MAX_CLIENT_KVP_BYTES_PER_RESOURCE, MAX_CLIENT_KVP_KEYS_PER_RESOURCE,
+    MAX_KVP_FIND_HANDLES_PER_RESOURCE, MAX_KVP_KEY_LEN, MAX_KVP_VAL_BYTES,
+    MAX_SERVER_KVP_KEYS_PER_RESOURCE, validate_kvp_key, validate_kvp_prefix,
+    validate_kvp_resource, validate_kvp_value,
 };
 pub use db::{
     DbBridge, DbRow, DbValue, MAX_DB_CELL_BYTES, MAX_DB_PARAMS, MAX_DB_QUERY_ROWS, MAX_DB_SQL_LEN,
@@ -671,9 +681,84 @@ pub trait ScriptHostApi: Send + Sync {
         Ok(())
     }
 
+    /// Sets a server-side ConVar with an explicit [`ConVarScope`] (`SetConvar` /
+    /// `SetConvarReplicated` / `SetConvarServerInfo`).
+    fn set_convar_scoped(
+        &self,
+        resource: &str,
+        name: &str,
+        value: &str,
+        scope: ConVarScope,
+    ) -> Result<(), ScriptError> {
+        self.set_convar(resource, name, value, scope == ConVarScope::Replicated)
+    }
+
     /// Returns a snapshot of `(name, value, replicated)` ConVars visible to this runtime.
     fn convars_snapshot(&self) -> Vec<(String, String, bool)> {
         Vec::new()
+    }
+
+    /// Returns a snapshot of `(name, value, scope)` ConVars visible to this runtime.
+    fn convars_scoped_snapshot(&self) -> Vec<(String, String, ConVarScope)> {
+        self.convars_snapshot()
+            .into_iter()
+            .map(|(k, v, rep)| {
+                (
+                    k,
+                    v,
+                    if rep {
+                        ConVarScope::Replicated
+                    } else {
+                        ConVarScope::ServerOnly
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// Optional host-supplied persistent per-resource [`KvpBridge`] (SQLite WAL on server,
+    /// isolated `<data-mp>\kvp\` JSON on client).
+    fn kvp_bridge(&self) -> Option<Arc<dyn KvpBridge>> {
+        None
+    }
+
+    /// Reads a per-resource KVP value owned strictly by `resource`.
+    fn get_resource_kvp(
+        &self,
+        _resource: &str,
+        _key: &str,
+    ) -> Result<Option<KvpValue>, ScriptError> {
+        Ok(None)
+    }
+
+    /// Writes a per-resource KVP value owned strictly by `resource`.
+    fn set_resource_kvp(
+        &self,
+        _resource: &str,
+        _key: &str,
+        _value: KvpValue,
+    ) -> Result<(), ScriptError> {
+        Ok(())
+    }
+
+    /// Deletes a per-resource KVP value owned strictly by `resource`.
+    fn delete_resource_kvp(&self, _resource: &str, _key: &str) -> Result<bool, ScriptError> {
+        Ok(false)
+    }
+
+    /// Starts a per-resource KVP prefix scan (`StartFindKvp`), returning a handle ID `>= 1`.
+    fn start_find_kvp(&self, _resource: &str, _prefix: &str) -> Result<i64, ScriptError> {
+        Ok(-1)
+    }
+
+    /// Advances a per-resource KVP prefix scan (`FindKvp`), returning the next key or `None`.
+    fn find_kvp(&self, _resource: &str, _handle: i64) -> Result<Option<String>, ScriptError> {
+        Ok(None)
+    }
+
+    /// Closes a per-resource KVP prefix scan handle (`EndFindKvp`).
+    fn end_find_kvp(&self, _resource: &str, _handle: i64) -> Result<bool, ScriptError> {
+        Ok(false)
     }
 
     /// Verifies that `resource` is permitted to invoke capability `cap` under its manifest

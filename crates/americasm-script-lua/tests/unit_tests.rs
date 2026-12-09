@@ -1477,8 +1477,8 @@ GlobalState.same_tick_mode = GetConvar("sv_rp_mode", "")
 GlobalState.same_tick_tax = GetConvarInt("sv_tax_pct", 0)
 
 -- Bounds enforcement: >64B key and >512B value MUST error cleanly!
-local long_key_ok = pcall(function() SetConvar(string.rep("k", 65), "1") end)
-local long_val_ok = pcall(function() SetConvar("sv_ok", string.rep("v", 513)) end)
+local long_key_ok = pcall(function() SetConvar(string.rep("k", 129), "1") end)
+local long_val_ok = pcall(function() SetConvar("sv_ok", string.rep("v", 4097)) end)
 GlobalState.bounds_enforced = (not long_key_ok and not long_val_ok)
 "#,
     );
@@ -3626,4 +3626,172 @@ fn v2_qa_permissions_setgroup_escalation_block_and_jobs_select_auth_block() {
         format!("{job_after_delivery:?}").contains("\"delivery\""),
         "public self-selection of delivery must succeed: {job_after_delivery:?}"
     );
+}
+
+
+#[test]
+fn lua_v3_kvp_isolation_find_handle_cap_and_server_info_convar() {
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+
+    let (dir_a, bundle_a) = make_resource(
+        "kvp_lua_a",
+        "kvp-res-a",
+        r#"
+SetConvarServerInfo("sv_project_name", "AmericasM V3")
+SetConvar("sv_private_secret", "top-secret")
+SetConvarReplicated("sv_public_tag", "rp")
+
+SetResourceKvp("user:name", "Alice")
+SetResourceKvpInt("user:score", 9001)
+SetResourceKvpFloat("user:ratio", 2.5)
+SetResourceKvp("misc:flag", "yes")
+
+GlobalState.a_name = GetResourceKvpString("user:name")
+GlobalState.a_score = GetResourceKvpInt("user:score")
+GlobalState.a_ratio = GetResourceKvpFloat("user:ratio")
+GlobalState.a_missing_str = (GetResourceKvpString("missing") == nil)
+GlobalState.a_missing_int = GetResourceKvpInt("missing")
+
+local h = StartFindKvp("user:")
+local found = {}
+while true do
+    local k = FindKvp(h)
+    if k == nil then break end
+    found[#found + 1] = k
+end
+GlobalState.a_end_ok = EndFindKvp(h)
+GlobalState.a_found_csv = table.concat(found, ",")
+GlobalState.a_del_ok = DeleteResourceKvp("misc:flag")
+GlobalState.a_del_again = DeleteResourceKvp("misc:flag")
+
+-- Verify 32-handle cap per resource
+local handles = {}
+for i = 1, 32 do
+    handles[i] = StartFindKvp("user:")
+end
+local cap_ok = pcall(function() StartFindKvp("user:") end)
+GlobalState.a_cap_blocked = (not cap_ok)
+for i = 1, 32 do
+    EndFindKvp(handles[i])
+end
+local after_close_h = StartFindKvp("user:")
+GlobalState.a_reopen_ok = (after_close_h > 0)
+EndFindKvp(after_close_h)
+"#,
+    );
+
+    let (dir_b, bundle_b) = make_resource(
+        "kvp_lua_b",
+        "kvp-res-b",
+        r#"
+-- Resource B MUST NOT see, overwrite, or delete Resource A's KVP!
+GlobalState.b_sees_a = (GetResourceKvpString("user:name") ~= nil)
+GlobalState.b_del_a = DeleteResourceKvp("user:name")
+SetResourceKvp("user:name", "Bob")
+GlobalState.b_own_name = GetResourceKvpString("user:name")
+local hb = StartFindKvp("user:")
+local bkeys = {}
+while true do
+    local k = FindKvp(hb)
+    if k == nil then break end
+    bkeys[#bkeys + 1] = k
+end
+EndFindKvp(hb)
+GlobalState.b_keys_csv = table.concat(bkeys, ",")
+"#,
+    );
+
+    rt.load_resource(&bundle_a, &host).unwrap();
+    rt.load_resource(&bundle_b, &host).unwrap();
+
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "a_name"),
+        Some(BagValue::Str("Alice".to_owned()))
+    );
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "a_score"),
+        Some(BagValue::Int(9001))
+    );
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "a_ratio"),
+        Some(BagValue::Float(2.5))
+    );
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "a_missing_str"),
+        Some(BagValue::Bool(true))
+    );
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "a_missing_int"),
+        Some(BagValue::Int(0))
+    );
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "a_end_ok"),
+        Some(BagValue::Bool(true))
+    );
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "a_found_csv"),
+        Some(BagValue::Str("user:name,user:ratio,user:score".to_owned()))
+    );
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "a_del_ok"),
+        Some(BagValue::Bool(true))
+    );
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "a_del_again"),
+        Some(BagValue::Bool(false))
+    );
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "a_cap_blocked"),
+        Some(BagValue::Bool(true))
+    );
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "a_reopen_ok"),
+        Some(BagValue::Bool(true))
+    );
+
+    // Resource B isolation verified
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "b_sees_a"),
+        Some(BagValue::Bool(false))
+    );
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "b_del_a"),
+        Some(BagValue::Bool(false))
+    );
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "b_own_name"),
+        Some(BagValue::Str("Bob".to_owned()))
+    );
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "b_keys_csv"),
+        Some(BagValue::Str("user:name".to_owned()))
+    );
+    // Resource A's key is still untouched!
+    assert_eq!(
+        host.get_resource_kvp("kvp-res-a", "user:name")
+            .unwrap()
+            .map(|v| v.as_string()),
+        Some("Alice".to_owned())
+    );
+
+    // ConVar scopes verified
+    let scoped = host.scoped_convars();
+    assert!(scoped.contains(&(
+        "sv_project_name".to_owned(),
+        "AmericasM V3".to_owned(),
+        americasm_scripting::ConVarScope::ServerInfo
+    )));
+    assert!(scoped.contains(&(
+        "sv_private_secret".to_owned(),
+        "top-secret".to_owned(),
+        americasm_scripting::ConVarScope::ServerOnly
+    )));
+    assert_eq!(
+        host.replicated_convars(),
+        vec![("sv_public_tag".to_owned(), "rp".to_owned())]
+    );
+
+    let _ = fs::remove_dir_all(&dir_a);
+    let _ = fs::remove_dir_all(&dir_b);
 }

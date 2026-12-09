@@ -454,6 +454,39 @@ pub const RP_PED_PRESETS: &[(&str, u64)] = &[
 /// Default clean RP citizen model used when replacing SP protagonist on join.
 pub const DEFAULT_RP_PED_MODEL: u64 = RP_PED_PRESETS[0].1;
 
+/// Live appearance draft edited in the standalone Character Creator and synced to the server.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct CreatorAppearanceDraft {
+    pub ped_model: u64,
+    pub hair_style: u16,
+    pub hair_color: u8,
+    pub beard_style: u16,
+    pub top_drawable: u16,
+    pub top_texture: u8,
+    pub pants_drawable: u16,
+    pub pants_texture: u8,
+    pub shoes_drawable: u16,
+    pub shoes_texture: u8,
+    pub accessories_drawable: u16,
+    pub accessories_texture: u8,
+}
+
+/// Customizable MetaPed appearance attribute steppers in the Character Creator.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum CreatorField {
+    HairStyle,
+    HairColor,
+    BeardStyle,
+    TopStyle,
+    TopVar,
+    PantsStyle,
+    PantsVar,
+    ShoesStyle,
+    ShoesVar,
+    AccStyle,
+    AccVar,
+}
+
 /// Semantic action triggered when a [`HitRect`] is clicked.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum HitAction {
@@ -478,6 +511,10 @@ pub enum HitAction {
     ClickExportDiagnostics,
     CreatorPrevModel,
     CreatorNextModel,
+    CreatorAdjust(CreatorField, i8),
+    CreatorRotate(i8),
+    CreatorToggleZoom,
+    CreatorRandomize,
     CreatorSubmit,
 }
 
@@ -495,9 +532,15 @@ pub enum OverlayCommand {
     RefreshDirectory,
     SetPtt(bool),
     PreviewCharacterModel(u64),
+    PreviewCharacterAppearance(CreatorAppearanceDraft),
+    CreatorCameraControl {
+        rotate_delta_deg: i16,
+        face_zoom: bool,
+    },
     CreateCharacter {
         name: String,
         ped_model: u64,
+        appearance: CreatorAppearanceDraft,
     },
     /// Exports a redacted `americasm-diag-<timestamp>.txt` into `<data-mp>\` and copies its path.
     ExportDiagnostics,
@@ -1171,7 +1214,11 @@ pub struct StandaloneOverlayUi {
     pub scoreboard_open: bool,
     pub creator_open: bool,
     pub creator_name: String,
+    pub creator_name_select_all: bool,
     pub creator_preset_idx: usize,
+    pub creator_appearance: CreatorAppearanceDraft,
+    pub creator_face_zoom: bool,
+    pub creator_rand_seed: u64,
     pub creator_error: Option<String>,
     pub toasts: Vec<(String, Instant)>,
     pub help_text: Option<(String, Instant)>,
@@ -1241,7 +1288,14 @@ impl StandaloneOverlayUi {
             scoreboard_open: false,
             creator_open: false,
             creator_name: String::new(),
+            creator_name_select_all: false,
             creator_preset_idx: 0,
+            creator_appearance: CreatorAppearanceDraft {
+                ped_model: DEFAULT_RP_PED_MODEL,
+                ..CreatorAppearanceDraft::default()
+            },
+            creator_face_zoom: false,
+            creator_rand_seed: 0x9E37_79B9_7F4A_7C15,
             creator_error: None,
             toasts: Vec::new(),
             help_text: None,
@@ -2118,17 +2172,90 @@ impl StandaloneOverlayUi {
                 } else {
                     self.creator_preset_idx - 1
                 };
-                Some(OverlayCommand::PreviewCharacterModel(
-                    RP_PED_PRESETS[self.creator_preset_idx].1,
-                ))
+                let model = RP_PED_PRESETS[self.creator_preset_idx].1;
+                self.creator_appearance.ped_model = model;
+                Some(OverlayCommand::PreviewCharacterModel(model))
             }
             HitAction::CreatorNextModel => {
                 self.creator_preset_idx = (self.creator_preset_idx + 1) % RP_PED_PRESETS.len();
-                Some(OverlayCommand::PreviewCharacterModel(
-                    RP_PED_PRESETS[self.creator_preset_idx].1,
+                let model = RP_PED_PRESETS[self.creator_preset_idx].1;
+                self.creator_appearance.ped_model = model;
+                Some(OverlayCommand::PreviewCharacterModel(model))
+            }
+            HitAction::CreatorAdjust(field, delta) => {
+                self.step_creator_field(field, delta);
+                Some(OverlayCommand::PreviewCharacterAppearance(
+                    self.creator_appearance,
+                ))
+            }
+            HitAction::CreatorRotate(dir) => Some(OverlayCommand::CreatorCameraControl {
+                rotate_delta_deg: i16::from(dir) * 25,
+                face_zoom: self.creator_face_zoom,
+            }),
+            HitAction::CreatorToggleZoom => {
+                self.creator_face_zoom = !self.creator_face_zoom;
+                Some(OverlayCommand::CreatorCameraControl {
+                    rotate_delta_deg: 0,
+                    face_zoom: self.creator_face_zoom,
+                })
+            }
+            HitAction::CreatorRandomize => {
+                self.creator_rand_seed = self
+                    .creator_rand_seed
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let s = self.creator_rand_seed;
+                self.creator_preset_idx = ((s >> 32) as usize) % RP_PED_PRESETS.len();
+                self.creator_appearance = CreatorAppearanceDraft {
+                    ped_model: RP_PED_PRESETS[self.creator_preset_idx].1,
+                    hair_style: ((s >> 4) % 25) as u16,
+                    hair_color: ((s >> 10) % 16) as u8,
+                    beard_style: ((s >> 14) % 13) as u16,
+                    top_drawable: ((s >> 18) % 33) as u16,
+                    top_texture: ((s >> 24) % 8) as u8,
+                    pants_drawable: ((s >> 27) % 25) as u16,
+                    pants_texture: ((s >> 33) % 8) as u8,
+                    shoes_drawable: ((s >> 36) % 21) as u16,
+                    shoes_texture: ((s >> 42) % 8) as u8,
+                    accessories_drawable: ((s >> 45) % 17) as u16,
+                    accessories_texture: ((s >> 51) % 8) as u8,
+                };
+                Some(OverlayCommand::PreviewCharacterAppearance(
+                    self.creator_appearance,
                 ))
             }
             HitAction::CreatorSubmit => self.submit_character_creator(),
+        }
+    }
+
+    fn step_creator_field(&mut self, field: CreatorField, delta: i8) {
+        fn wrap_u16(cur: u16, delta: i8, max_inclusive: u16) -> u16 {
+            let span = i32::from(max_inclusive) + 1;
+            let next = (i32::from(cur) + i32::from(delta)).rem_euclid(span);
+            next as u16
+        }
+        fn wrap_u8(cur: u8, delta: i8, max_inclusive: u8) -> u8 {
+            let span = i32::from(max_inclusive) + 1;
+            let next = (i32::from(cur) + i32::from(delta)).rem_euclid(span);
+            next as u8
+        }
+        let app = &mut self.creator_appearance;
+        match field {
+            CreatorField::HairStyle => app.hair_style = wrap_u16(app.hair_style, delta, 24),
+            CreatorField::HairColor => app.hair_color = wrap_u8(app.hair_color, delta, 15),
+            CreatorField::BeardStyle => app.beard_style = wrap_u16(app.beard_style, delta, 12),
+            CreatorField::TopStyle => app.top_drawable = wrap_u16(app.top_drawable, delta, 32),
+            CreatorField::TopVar => app.top_texture = wrap_u8(app.top_texture, delta, 7),
+            CreatorField::PantsStyle => app.pants_drawable = wrap_u16(app.pants_drawable, delta, 24),
+            CreatorField::PantsVar => app.pants_texture = wrap_u8(app.pants_texture, delta, 7),
+            CreatorField::ShoesStyle => app.shoes_drawable = wrap_u16(app.shoes_drawable, delta, 20),
+            CreatorField::ShoesVar => app.shoes_texture = wrap_u8(app.shoes_texture, delta, 7),
+            CreatorField::AccStyle => {
+                app.accessories_drawable = wrap_u16(app.accessories_drawable, delta, 16)
+            }
+            CreatorField::AccVar => {
+                app.accessories_texture = wrap_u8(app.accessories_texture, delta, 7)
+            }
         }
     }
 
@@ -2140,7 +2267,13 @@ impl StandaloneOverlayUi {
         }
         self.creator_error = None;
         let ped_model = RP_PED_PRESETS[self.creator_preset_idx % RP_PED_PRESETS.len()].1;
-        Some(OverlayCommand::CreateCharacter { name, ped_model })
+        let mut appearance = self.creator_appearance;
+        appearance.ped_model = ped_model;
+        Some(OverlayCommand::CreateCharacter {
+            name,
+            ped_model,
+            appearance,
+        })
     }
 
     /// Submits the currently focused Direct Connect endpoint (or selected server row) using
@@ -2220,6 +2353,10 @@ impl StandaloneOverlayUi {
                 self.direct_connect.push(ch);
             }
         } else if self.screen == OverlayScreen::InWorld && self.creator_open {
+            if self.creator_name_select_all {
+                self.creator_name.clear();
+                self.creator_name_select_all = false;
+            }
             if self.creator_name.len() < 28 {
                 self.creator_name.push(ch);
             }
@@ -2275,6 +2412,17 @@ impl StandaloneOverlayUi {
                 }
                 self.direct_connect.push(ch);
             }
+        } else if self.screen == OverlayScreen::InWorld && self.creator_open {
+            if self.creator_name_select_all {
+                self.creator_name.clear();
+                self.creator_name_select_all = false;
+            }
+            for ch in sanitized.chars() {
+                if self.creator_name.len() >= 28 {
+                    break;
+                }
+                self.creator_name.push(ch);
+            }
         } else if self.screen == OverlayScreen::InWorld && self.chat_open {
             if self.chat_select_all {
                 self.chat_input.clear();
@@ -2299,6 +2447,8 @@ impl StandaloneOverlayUi {
             self.search_select_all = true;
         } else if self.screen == OverlayScreen::StartupBrowser && self.direct_connect_focused {
             self.direct_connect_select_all = true;
+        } else if self.screen == OverlayScreen::InWorld && self.creator_open {
+            self.creator_name_select_all = true;
         } else if self.screen == OverlayScreen::InWorld && self.chat_open {
             self.chat_select_all = true;
         }
@@ -2331,7 +2481,12 @@ impl StandaloneOverlayUi {
                 self.direct_connect.pop();
             }
         } else if self.screen == OverlayScreen::InWorld && self.creator_open {
-            self.creator_name.pop();
+            if self.creator_name_select_all {
+                self.creator_name.clear();
+                self.creator_name_select_all = false;
+            } else {
+                self.creator_name.pop();
+            }
         } else if self.screen == OverlayScreen::InWorld && self.chat_open {
             if self.chat_select_all {
                 self.chat_input.clear();
@@ -2571,7 +2726,20 @@ impl StandaloneOverlayUi {
                 h.bool(self.creator_open);
                 if self.creator_open {
                     h.str(&self.creator_name);
+                    h.bool(self.creator_name_select_all);
                     h.usize(self.creator_preset_idx);
+                    h.bool(self.creator_face_zoom);
+                    h.u32(u32::from(self.creator_appearance.hair_style));
+                    h.u8(self.creator_appearance.hair_color);
+                    h.u32(u32::from(self.creator_appearance.beard_style));
+                    h.u32(u32::from(self.creator_appearance.top_drawable));
+                    h.u8(self.creator_appearance.top_texture);
+                    h.u32(u32::from(self.creator_appearance.pants_drawable));
+                    h.u8(self.creator_appearance.pants_texture);
+                    h.u32(u32::from(self.creator_appearance.shoes_drawable));
+                    h.u8(self.creator_appearance.shoes_texture);
+                    h.u32(u32::from(self.creator_appearance.accessories_drawable));
+                    h.u8(self.creator_appearance.accessories_texture);
                     h.opt_str(self.creator_error.as_deref());
                     h.opt_hit_action(self.hovered_hit_action());
                 }
@@ -5492,42 +5660,67 @@ impl StandaloneOverlayUi {
             }
         }
 
-        // 7. Standalone Design #2 RP Character Creator Modal (first login on server).
+        // 7. Standalone Design #2 Custom RP Character Studio (first login on server).
         if self.creator_open {
-            let mw = 420;
-            let mh = 290;
+            let mw = 460;
+            let mh = 656.min(h - 32);
             let mx = 36;
-            let my = (h - mh) / 2;
+            let my = ((h - mh) / 2).max(16);
             canvas.fill_rect(mx, my, mw, mh, COL_BG_APP);
-            canvas.fill_rect(mx, my, mw, 42, COL_BG_SURFACE);
+            canvas.fill_rect(mx, my, mw, 44, COL_BG_SURFACE);
             canvas.stroke_rect(mx, my, mw, mh, 1, COL_BORDER);
-            canvas.fill_rect(mx, my + 42, mw, 1, COL_BORDER);
+            canvas.fill_rect(mx, my + 44, mw, 1, COL_BORDER);
             canvas.draw_text_styled(
                 mx + 16,
-                my + 11,
+                my + 12,
                 "CREATE CHARACTER",
                 OverlayFont::Outfit,
                 18,
                 700,
                 COL_TEXT_PRIMARY,
             );
-
+            let rand_btn = HitRect::new(mx + mw - 108, my + 8, 92, 28);
+            let rand_col = if rand_btn.contains(self.cursor_x, self.cursor_y) {
+                COL_BG_HOVER
+            } else {
+                COL_BG_ROW_ALT
+            };
+            canvas.fill_rect(rand_btn.x, rand_btn.y, rand_btn.w, rand_btn.h, rand_col);
+            canvas.stroke_rect(rand_btn.x, rand_btn.y, rand_btn.w, rand_btn.h, 1, COL_BORDER);
             canvas.draw_text_styled(
-                mx + 16,
-                my + 58,
-                "CHARACTER NAME",
+                rand_btn.x + 12,
+                rand_btn.y + 6,
+                "Randomize",
                 OverlayFont::SegoeUi,
                 13,
                 600,
+                COL_TEXT_PRIMARY,
+            );
+            self.hit_rects.push((rand_btn, HitAction::CreatorRandomize));
+
+            let mut cy = my + 56;
+            // Character Name
+            canvas.draw_text_styled(
+                mx + 16,
+                cy,
+                "CHARACTER NAME",
+                OverlayFont::SegoeUi,
+                12,
+                600,
                 COL_TEXT_MUTED,
             );
-            let name_box = HitRect::new(mx + 16, my + 78, mw - 32, 34);
+            cy += 18;
+            let name_box = HitRect::new(mx + 16, cy, mw - 32, 34);
             canvas.fill_rect(
                 name_box.x,
                 name_box.y,
                 name_box.w,
                 name_box.h,
-                COL_BG_ROW_ALT,
+                if self.creator_name_select_all {
+                    COL_BG_HOVER
+                } else {
+                    COL_BG_ROW_ALT
+                },
             );
             canvas.stroke_rect(
                 name_box.x,
@@ -5548,77 +5741,240 @@ impl StandaloneOverlayUi {
                 600,
                 COL_TEXT_PRIMARY,
             );
+            cy += 44;
 
+            // Camera / Preview Controls
+            let cam_gap = 8;
+            let cam_w = (mw - 32 - cam_gap * 2) / 3;
+            let rot_l = HitRect::new(mx + 16, cy, cam_w, 30);
+            let zoom_b = HitRect::new(rot_l.x + cam_w + cam_gap, cy, cam_w, 30);
+            let rot_r = HitRect::new(
+                zoom_b.x + cam_w + cam_gap,
+                cy,
+                mw - 32 - cam_w * 2 - cam_gap * 2,
+                30,
+            );
+            for (rect, label, act) in [
+                (rot_l, "< Rotate", HitAction::CreatorRotate(-1)),
+                (
+                    zoom_b,
+                    if self.creator_face_zoom {
+                        "View: Face"
+                    } else {
+                        "View: Body"
+                    },
+                    HitAction::CreatorToggleZoom,
+                ),
+                (rot_r, "Rotate >", HitAction::CreatorRotate(1)),
+            ] {
+                let col = if rect.contains(self.cursor_x, self.cursor_y) {
+                    COL_BG_HOVER
+                } else {
+                    COL_BG_SURFACE
+                };
+                canvas.fill_rect(rect.x, rect.y, rect.w, rect.h, col);
+                canvas.stroke_rect(rect.x, rect.y, rect.w, rect.h, 1, COL_BORDER);
+                let (tw, th) = OverlayCanvas::measure_text(label, OverlayFont::SegoeUi, 13, 600);
+                canvas.draw_text_styled(
+                    rect.x + (rect.w - tw) / 2,
+                    rect.y + (rect.h - th) / 2,
+                    label,
+                    OverlayFont::SegoeUi,
+                    13,
+                    600,
+                    COL_TEXT_PRIMARY,
+                );
+                self.hit_rects.push((rect, act));
+            }
+            cy += 40;
+
+            // Base Ped Model Preset
             canvas.draw_text_styled(
                 mx + 16,
-                my + 128,
-                "APPEARANCE MODEL",
+                cy,
+                "BASE BODY MODEL",
                 OverlayFont::SegoeUi,
-                13,
+                12,
                 600,
                 COL_TEXT_MUTED,
             );
-            let prev_btn = HitRect::new(mx + 16, my + 148, 72, 34);
-            let next_btn = HitRect::new(mx + mw - 16 - 72, my + 148, 72, 34);
+            cy += 18;
+            let prev_btn = HitRect::new(mx + 16, cy, 56, 30);
+            let next_btn = HitRect::new(mx + mw - 16 - 56, cy, 56, 30);
             let mid_x = prev_btn.x + prev_btn.w + 8;
             let mid_w = next_btn.x - mid_x - 8;
-            let prev_col = if prev_btn.contains(self.cursor_x, self.cursor_y) {
-                COL_BG_HOVER
-            } else {
-                COL_BG_SURFACE
-            };
-            let next_col = if next_btn.contains(self.cursor_x, self.cursor_y) {
-                COL_BG_HOVER
-            } else {
-                COL_BG_SURFACE
-            };
-            canvas.fill_rect(prev_btn.x, prev_btn.y, prev_btn.w, prev_btn.h, prev_col);
-            canvas.stroke_rect(
-                prev_btn.x, prev_btn.y, prev_btn.w, prev_btn.h, 1, COL_BORDER,
-            );
-            canvas.draw_text_styled(
-                prev_btn.x + 16,
-                prev_btn.y + 9,
-                "< Prev",
-                OverlayFont::SegoeUi,
-                14,
-                600,
-                COL_TEXT_PRIMARY,
-            );
-            canvas.fill_rect(next_btn.x, next_btn.y, next_btn.w, next_btn.h, next_col);
-            canvas.stroke_rect(
-                next_btn.x, next_btn.y, next_btn.w, next_btn.h, 1, COL_BORDER,
-            );
-            canvas.draw_text_styled(
-                next_btn.x + 16,
-                next_btn.y + 9,
-                "Next >",
-                OverlayFont::SegoeUi,
-                14,
-                600,
-                COL_TEXT_PRIMARY,
-            );
-
-            canvas.fill_rect(mid_x, my + 148, mid_w, 34, COL_BG_ROW_ALT);
-            canvas.stroke_rect(mid_x, my + 148, mid_w, 34, 1, COL_BORDER);
+            for (rect, label, act) in [
+                (prev_btn, "<", HitAction::CreatorPrevModel),
+                (next_btn, ">", HitAction::CreatorNextModel),
+            ] {
+                let col = if rect.contains(self.cursor_x, self.cursor_y) {
+                    COL_BG_HOVER
+                } else {
+                    COL_BG_SURFACE
+                };
+                canvas.fill_rect(rect.x, rect.y, rect.w, rect.h, col);
+                canvas.stroke_rect(rect.x, rect.y, rect.w, rect.h, 1, COL_BORDER);
+                let (tw, th) = OverlayCanvas::measure_text(label, OverlayFont::SegoeUi, 14, 700);
+                canvas.draw_text_styled(
+                    rect.x + (rect.w - tw) / 2,
+                    rect.y + (rect.h - th) / 2,
+                    label,
+                    OverlayFont::SegoeUi,
+                    14,
+                    700,
+                    COL_TEXT_PRIMARY,
+                );
+                self.hit_rects.push((rect, act));
+            }
+            canvas.fill_rect(mid_x, cy, mid_w, 30, COL_BG_ROW_ALT);
+            canvas.stroke_rect(mid_x, cy, mid_w, 30, 1, COL_BORDER);
             let preset_label = RP_PED_PRESETS[self.creator_preset_idx % RP_PED_PRESETS.len()].0;
             canvas.draw_text_clipped(
                 mid_x + 10,
-                my + 156,
+                cy + 7,
                 mid_w - 20,
                 preset_label,
                 OverlayFont::SegoeUi,
-                14,
+                13,
                 600,
                 COL_TEXT_PRIMARY,
             );
-            self.hit_rects.push((prev_btn, HitAction::CreatorPrevModel));
-            self.hit_rects.push((next_btn, HitAction::CreatorNextModel));
+            cy += 42;
+
+            // Hair, Beard & Layered Clothing Customization Grid
+            let app = self.creator_appearance;
+            let half_gap = 12;
+            let col_w = (mw - 32 - half_gap) / 2;
+            let rows: &[(&str, String, CreatorField, Option<(&str, String, CreatorField)>)] = &[
+                (
+                    "HAIR STYLE",
+                    format!("Style #{}", app.hair_style),
+                    CreatorField::HairStyle,
+                    Some((
+                        "HAIR COLOR",
+                        format!("Color #{}", app.hair_color),
+                        CreatorField::HairColor,
+                    )),
+                ),
+                (
+                    "FACIAL HAIR",
+                    if app.beard_style == 0 {
+                        "None".to_owned()
+                    } else {
+                        format!("Style #{}", app.beard_style)
+                    },
+                    CreatorField::BeardStyle,
+                    None,
+                ),
+                (
+                    "TOP / JACKET",
+                    format!("Style #{}", app.top_drawable),
+                    CreatorField::TopStyle,
+                    Some((
+                        "TOP VARIANT",
+                        format!("Var #{}", app.top_texture),
+                        CreatorField::TopVar,
+                    )),
+                ),
+                (
+                    "PANTS",
+                    format!("Style #{}", app.pants_drawable),
+                    CreatorField::PantsStyle,
+                    Some((
+                        "PANTS VARIANT",
+                        format!("Var #{}", app.pants_texture),
+                        CreatorField::PantsVar,
+                    )),
+                ),
+                (
+                    "SHOES",
+                    format!("Style #{}", app.shoes_drawable),
+                    CreatorField::ShoesStyle,
+                    Some((
+                        "SHOES VARIANT",
+                        format!("Var #{}", app.shoes_texture),
+                        CreatorField::ShoesVar,
+                    )),
+                ),
+                (
+                    "ACCESSORIES",
+                    format!("Style #{}", app.accessories_drawable),
+                    CreatorField::AccStyle,
+                    Some((
+                        "ACC VARIANT",
+                        format!("Var #{}", app.accessories_texture),
+                        CreatorField::AccVar,
+                    )),
+                ),
+            ];
+            let mut draw_stepper = |x: i32,
+                                    y: i32,
+                                    w_box: i32,
+                                    title: &str,
+                                    val: &str,
+                                    field: CreatorField| {
+                canvas.draw_text_styled(
+                    x,
+                    y,
+                    title,
+                    OverlayFont::SegoeUi,
+                    11,
+                    600,
+                    COL_TEXT_MUTED,
+                );
+                let sy = y + 16;
+                let bw = 28;
+                let lb = HitRect::new(x, sy, bw, 28);
+                let rb = HitRect::new(x + w_box - bw, sy, bw, 28);
+                let mx2 = lb.x + bw + 4;
+                let mw2 = rb.x - mx2 - 4;
+                for (rect, sym, delta) in [(lb, "<", -1i8), (rb, ">", 1i8)] {
+                    let c = if rect.contains(self.cursor_x, self.cursor_y) {
+                        COL_BG_HOVER
+                    } else {
+                        COL_BG_SURFACE
+                    };
+                    canvas.fill_rect(rect.x, rect.y, rect.w, rect.h, c);
+                    canvas.stroke_rect(rect.x, rect.y, rect.w, rect.h, 1, COL_BORDER);
+                    let (tw, th) = OverlayCanvas::measure_text(sym, OverlayFont::SegoeUi, 13, 700);
+                    canvas.draw_text_styled(
+                        rect.x + (rect.w - tw) / 2,
+                        rect.y + (rect.h - th) / 2,
+                        sym,
+                        OverlayFont::SegoeUi,
+                        13,
+                        700,
+                        COL_TEXT_PRIMARY,
+                    );
+                    self.hit_rects.push((rect, HitAction::CreatorAdjust(field, delta)));
+                }
+                canvas.fill_rect(mx2, sy, mw2, 28, COL_BG_ROW_ALT);
+                canvas.stroke_rect(mx2, sy, mw2, 28, 1, COL_BORDER);
+                canvas.draw_text_clipped(
+                    mx2 + 8,
+                    sy + 6,
+                    mw2 - 16,
+                    val,
+                    OverlayFont::SegoeUi,
+                    13,
+                    600,
+                    COL_TEXT_PRIMARY,
+                );
+            };
+            for (l_title, l_val, l_field, right_opt) in rows {
+                if let Some((r_title, r_val, r_field)) = right_opt {
+                    draw_stepper(mx + 16, cy, col_w, l_title, l_val, *l_field);
+                    draw_stepper(mx + 16 + col_w + half_gap, cy, col_w, r_title, r_val, *r_field);
+                } else {
+                    draw_stepper(mx + 16, cy, mw - 32, l_title, l_val, *l_field);
+                }
+                cy += 52;
+            }
 
             if let Some(ref err) = self.creator_error {
                 canvas.draw_text_clipped(
                     mx + 16,
-                    my + 194,
+                    my + mh - 74,
                     mw - 32,
                     err,
                     OverlayFont::SegoeUi,
@@ -6060,6 +6416,7 @@ impl FnvHasher64 {
             Some(HitAction::ClickExportDiagnostics) => self.u8(14),
             Some(HitAction::CreatorPrevModel) => self.u8(15),
             Some(HitAction::CreatorNextModel) => self.u8(16),
+            Some(HitAction::CreatorSubmit) => self.u8(17),
             Some(HitAction::SelectHome) => self.u8(18),
             Some(HitAction::ToggleDirectConnect) => self.u8(19),
             Some(HitAction::ConnectServerRow(r)) => {
@@ -6068,7 +6425,17 @@ impl FnvHasher64 {
             }
             Some(HitAction::ConnectLastRecent) => self.u8(21),
             Some(HitAction::ToggleFavoriteLastRecent) => self.u8(22),
-            Some(HitAction::CreatorSubmit) => self.u8(17),
+            Some(HitAction::CreatorAdjust(f, d)) => {
+                self.u8(23);
+                self.u8(f as u8);
+                self.u8(d as u8);
+            }
+            Some(HitAction::CreatorRotate(d)) => {
+                self.u8(24);
+                self.u8(d as u8);
+            }
+            Some(HitAction::CreatorToggleZoom) => self.u8(25),
+            Some(HitAction::CreatorRandomize) => self.u8(26),
         }
     }
 

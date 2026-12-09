@@ -8,6 +8,7 @@
 
 #![deny(unsafe_code)]
 
+pub mod appdata;
 pub mod crash_bundle;
 pub mod deeplink;
 pub mod delta_patch;
@@ -17,6 +18,17 @@ pub mod updater;
 pub mod winhttp;
 pub mod wizard;
 
+pub use appdata::{
+    AMERICASM_APPDATA_DIR_ENV, AMERICASM_PORTABLE_ENV, APP_SUBDIR, APPDATA_ROOT_SUBDIR,
+    ASI_CRASH_LOG_FILENAME, AppDataBootstrapReport, AppDataLauncherConfig, AppDataLayout,
+    AppDataStatus, DIAG_LOG_FILENAME, IDENTITY_KEY_FILENAME, KEYBINDS_FILENAME, KVP_SUBDIR,
+    LAUNCHER_CONFIG_JSON_FILENAME, LOGS_SUBDIR, NETDUMPS_SUBDIR, NUI_CACHE_SUBDIR,
+    PLAY_LOG_FILENAME, RESOURCE_CACHE_SUBDIR, SETTINGS_INI_FILENAME, SINGLE_EXE_FILENAME,
+    STREAM_CACHE_SUBDIR, TITLE_PROFILE_SUBDIR, bootstrap_single_exe_appdata,
+    bootstrap_single_exe_appdata_with_registration, build_appdata_shortcut_specs,
+    inspect_appdata_status, is_portable_mode_enabled, read_appdata_launcher_config,
+    resolve_active_appdata_for_target, write_appdata_launcher_config,
+};
 pub use crash_bundle::{
     CrashBundleReport, export_redacted_crash_bundle,
     export_redacted_crash_bundle_with_localappdata, redact_sensitive_line,
@@ -64,9 +76,10 @@ pub use wizard::{
     FolderValidation, GameLaunchSpec, HUB_SHORTCUT_FILENAME, InstallOptions, LAUNCHER_CONFIG_REL,
     LauncherConfig, PLAY_SHORTCUT_FILENAME, START_MENU_SUBDIR, ShortcutSpec, WizardAction,
     WizardMode, WizardOutcome, WizardPage, WizardState, build_game_launch_spec,
-    build_game_launch_spec_with_options, build_game_launch_spec_with_server, build_shortcut_specs,
-    ensure_setup_exe_in_target, format_hub_shortcut_args, format_launch_shortcut_args,
-    prepare_isolated_launch_dirs, read_launcher_config, validate_install_folder,
+    build_game_launch_spec_with_appdata, build_game_launch_spec_with_options,
+    build_game_launch_spec_with_server, build_shortcut_specs, ensure_setup_exe_in_target,
+    format_hub_shortcut_args, format_launch_shortcut_args, prepare_isolated_launch_dirs,
+    prepare_isolated_launch_dirs_with_appdata, read_launcher_config, validate_install_folder,
     write_launcher_config,
 };
 
@@ -953,7 +966,7 @@ fn fetch_http_get(url: &str) -> Result<String, InstallerError> {
         .map_err(|_| InstallerError::Manifest("manifest body is not valid UTF-8".to_owned()))
 }
 
-fn parse_flat_json_strings(raw: &str) -> Result<BTreeMap<String, String>, InstallerError> {
+pub(crate) fn parse_flat_json_strings(raw: &str) -> Result<BTreeMap<String, String>, InstallerError> {
     let bytes = raw.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
