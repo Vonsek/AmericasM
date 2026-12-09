@@ -639,9 +639,10 @@ pub fn build_game_launch_spec(target_dir: &Path) -> Result<GameLaunchSpec, Insta
     }
     let game_dir_text = read_bounded_utf8(&game_dir_file, MAX_TEXT_CONFIG_BYTES)?;
     let game_dir_line = game_dir_text
+        .trim_start_matches('\u{FEFF}')
         .lines()
         .next()
-        .map(str::trim)
+        .map(|s| s.trim().trim_start_matches('\u{FEFF}'))
         .filter(|s| !s.is_empty())
         .ok_or_else(|| InstallerError::Manifest("game-dir.txt is empty".to_owned()))?;
     let game_exe = PathBuf::from(game_dir_line).join("game_scarlett_master.exe");
