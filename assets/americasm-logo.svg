@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <!-- AmericasM Official Logo Mark (A1 Folded-Ribbon A — Transparent) -->
+  <!-- Green peak fold shadow sliver (gives crisp origami fold depth) -->
+  <polygon points="148,44 126,96 138,122 148,44" fill="#436C12"/>
+  <!-- Industrial Green peak fold -->
+  <polygon points="148,44 182,122 138,122 126,96" fill="#5B8E1C"/>
+  <!-- Lower-left folded crossbar underside (cool architectural silver) -->
+  <polygon points="82,212 104,158 144,136 156,168" fill="#DCE2E8"/>
+  <!-- Subtle fold shadow near bottom-left crease -->
+  <polygon points="82,212 104,158 112,174" fill="#B5C0CC"/>
+  <!-- Front lower-right white ribbon leg -->
+  <polygon points="144,136 196,154 218,212 174,212 156,168" fill="#FFFFFF"/>
+  <!-- Main left-to-apex bold white ribbon leg -->
+  <polygon points="38,212 108,44 148,44 82,212" fill="#FFFFFF"/>
+</svg>
