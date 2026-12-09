@@ -298,6 +298,14 @@ pub enum ServerWorldOp {
         target_id: PlayerId,
         health: f32,
     },
+    DropPlayer {
+        target_id: PlayerId,
+        reason: String,
+    },
+    BanPlayer {
+        target_id: PlayerId,
+        reason: String,
+    },
     SetPlayerHealth {
         target_id: PlayerId,
         health: f32,
@@ -1637,6 +1645,64 @@ impl ScriptHostApi for InMemoryHostApi {
             st.world_ops.push(ServerWorldOp::RevivePlayer {
                 target_id,
                 health: clamped,
+            });
+        }
+        Ok(true)
+    }
+
+    fn drop_player(
+        &self,
+        _resource: &str,
+        target_id: PlayerId,
+        reason: &str,
+    ) -> Result<bool, ScriptError> {
+        if !target_id.is_valid() {
+            return Ok(false);
+        }
+        let clean: String = reason
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(160)
+            .collect();
+        let final_reason = if clean.trim().is_empty() {
+            "Disconnected by server".to_owned()
+        } else {
+            clean.trim().to_owned()
+        };
+        let mut st = self.inner.lock().expect("host lock");
+        if st.world_ops.len() < 512 {
+            st.world_ops.push(ServerWorldOp::DropPlayer {
+                target_id,
+                reason: final_reason,
+            });
+        }
+        Ok(true)
+    }
+
+    fn ban_player(
+        &self,
+        _resource: &str,
+        target_id: PlayerId,
+        reason: &str,
+    ) -> Result<bool, ScriptError> {
+        if !target_id.is_valid() {
+            return Ok(false);
+        }
+        let clean: String = reason
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(160)
+            .collect();
+        let final_reason = if clean.trim().is_empty() {
+            "Banned by administrator".to_owned()
+        } else {
+            clean.trim().to_owned()
+        };
+        let mut st = self.inner.lock().expect("host lock");
+        if st.world_ops.len() < 512 {
+            st.world_ops.push(ServerWorldOp::BanPlayer {
+                target_id,
+                reason: final_reason,
             });
         }
         Ok(true)

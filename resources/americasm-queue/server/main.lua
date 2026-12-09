@@ -263,6 +263,18 @@ AddEventHandler("playerConnecting", function(playerName, _setKickReason, deferra
     end
 end)
 
+local lastQueueProcessAt = 0
+
+local function admitAvailableSlots()
+    if #queueEntries == 0 then
+        return
+    end
+    local activePlayers = tonumber(GetStateBag("global", "net:player_count")) or 0
+    if QueueIsFiniteNumber(activePlayers) and activePlayers < QueueConfig.maxServerSlots then
+        processQueue(QueueConfig.maxServerSlots - math.floor(activePlayers))
+    end
+end
+
 AddEventHandler("playerDropped", function(playerId)
     local pid = parsePlayerId(playerId) or parsePlayerId(source)
     if pid ~= nil then
@@ -276,12 +288,17 @@ AddEventHandler("playerDropped", function(playerId)
             graceExpiresAt[ident] = os.time() + QueueConfig.graceReconnectSecs
         end
     end
+    admitAvailableSlots()
 end)
 
 OnTick(function(_dtMs)
     local now = os.time()
     if now - lastGracePruneAt >= 30 then
         pruneExpiredGrace(now)
+    end
+    if now - lastQueueProcessAt >= 2 then
+        lastQueueProcessAt = now
+        admitAvailableSlots()
     end
 end)
 

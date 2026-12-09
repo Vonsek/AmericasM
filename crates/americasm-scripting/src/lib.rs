@@ -438,6 +438,26 @@ pub trait ScriptHostApi: Send + Sync {
         Ok(false)
     }
 
+    /// Disconnects a connected player with an authoritative kick reason.
+    fn drop_player(
+        &self,
+        _resource: &str,
+        _target_id: PlayerId,
+        _reason: &str,
+    ) -> Result<bool, ScriptError> {
+        Ok(false)
+    }
+
+    /// Persistently bans and disconnects a connected player with an authoritative reason.
+    fn ban_player(
+        &self,
+        _resource: &str,
+        _target_id: PlayerId,
+        _reason: &str,
+    ) -> Result<bool, ScriptError> {
+        Ok(false)
+    }
+
     /// Sets a player's server-authoritative health (`0.0..=200.0`).
     fn set_player_health(
         &self,

@@ -10,9 +10,10 @@ use std::time::{Duration, Instant};
 use americasm_proto::{BotMode, ServerProfile};
 use americasm_server::{
     DEFAULT_ADMIN_TOKEN_FILE, LogRingLayer, OneSyncPopulationMode, Server, ServerCommand,
-    ServerConfig, ServerVisibility, SetupWizardConfig, WorldPreset, ensure_admin_token_file,
-    format_port_forwarding_hint, format_startup_summary_card_with_asset_port, global_log_buffer,
-    parse_bind_port, render_server_toml, resolve_default_db_path,
+    ServerConfig, ServerVisibility, SetupWizardConfig, WorldPreset, derive_asset_http_bind,
+    ensure_admin_token_file, format_port_forwarding_hint,
+    format_startup_summary_card_with_asset_port, global_log_buffer, parse_bind_port,
+    render_server_toml, resolve_default_db_path,
 };
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -158,7 +159,15 @@ fn main() -> Result<()> {
     };
 
     if let Some(bind) = cli.bind {
+        let old_derived = derive_asset_http_bind(&cfg.bind);
+        let was_default_asset = cfg
+            .asset_http_bind
+            .as_deref()
+            .is_some_and(|a| a == old_derived || a == "0.0.0.0:30122");
         cfg.bind = bind;
+        if cli.asset_http_bind.is_none() && was_default_asset {
+            cfg.asset_http_bind = Some(derive_asset_http_bind(&cfg.bind));
+        }
     }
     if let Some(profile) = cli.profile {
         cfg.profile = profile;
@@ -202,7 +211,15 @@ fn main() -> Result<()> {
         cfg.rcon_bind = rcon_bind;
     }
     if let Some(asset_bind) = cli.asset_http_bind {
-        cfg.asset_http_bind = Some(asset_bind);
+        let trimmed = asset_bind.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("off")
+            || trimmed.eq_ignore_ascii_case("disabled")
+        {
+            cfg.asset_http_bind = None;
+        } else {
+            cfg.asset_http_bind = Some(trimmed.to_owned());
+        }
     }
     if let Some(ref path) = cli.admin_api_token_file {
         cfg.admin_api_token = Some(read_secret_file(path).with_context(|| {
@@ -292,10 +309,7 @@ fn main() -> Result<()> {
     let panel_url = server
         .web_panel_addr()
         .map(|addr| format!("http://{addr}"));
-    let asset_port = server
-        .asset_http_addr()
-        .map(|a| a.port())
-        .unwrap_or_else(|| server.local_addr().port().saturating_add(2));
+    let asset_port = server.asset_http_addr().map(|a| a.port());
     let summary_card = format_startup_summary_card_with_asset_port(
         &server.config().name,
         &server.local_addr().to_string(),
@@ -571,4 +585,23 @@ fn install_ctrlc_handler() {
 }
 
 #[cfg(not(windows))]
-fn install_ctrlc_handler() {}
+fn install_ctrlc_handler() {
+    const SIGINT: i32 = 2;
+    const SIGTERM: i32 = 15;
+
+    type SigHandler = extern "C" fn(i32);
+
+    unsafe extern "C" {
+        fn signal(sig: i32, handler: SigHandler) -> usize;
+    }
+
+    extern "C" fn handler(_sig: i32) {
+        SHUTDOWN.store(true, Ordering::Relaxed);
+    }
+
+    // SAFETY: `handler` is async-signal-safe (only performs an atomic store to `SHUTDOWN`).
+    unsafe {
+        let _ = signal(SIGINT, handler);
+        let _ = signal(SIGTERM, handler);
+    }
+}

@@ -1048,7 +1048,7 @@ impl WizardWindowState {
                 ("mods\\americasm.asi", "Verified standalone multiplayer client runtime"),
                 (
                     "mods\\americasm-signatures.toml",
-                    "Zero-RVA AOB signature catalog",
+                    "Game compatibility signatures",
                 ),
                 (
                     "data-mp\\",

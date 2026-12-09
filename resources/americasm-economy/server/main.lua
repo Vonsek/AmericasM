@@ -511,6 +511,22 @@ exports("RunPaychecks", function()
     return runPaychecks()
 end)
 
+AddEventHandler("playerJoining", function(playerId)
+    local pid = parsePlayerId(playerId) or parsePlayerId(source)
+    if pid ~= nil then
+        activePlayers[pid] = true
+        ensureLedger(pid)
+    end
+end)
+
+AddEventHandler("playerSpawned", function(playerId)
+    local pid = parsePlayerId(playerId) or parsePlayerId(source)
+    if pid ~= nil then
+        activePlayers[pid] = true
+        ensureLedger(pid)
+    end
+end)
+
 AddEventHandler("onResourceStart", function(resName)
     if resName == "americasm-economy" then
         GlobalState.economy_addon_enabled = EconomyConfig.enabled

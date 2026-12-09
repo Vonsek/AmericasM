@@ -88,7 +88,7 @@ pub fn format_crash_report_buf(
     title_size: usize,
 ) -> usize {
     let mut w = StackBufWriter::new(buf);
-    w.push_bytes(b"[cta-mp-veh] FATAL exception=0x");
+    w.push_bytes(b"[americasm-veh] FATAL exception=0x");
     w.push_hex(u64::from(exception_code), 8);
     w.push_bytes(b" rip=0x");
     w.push_hex(rip, 16);

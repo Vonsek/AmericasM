@@ -2403,6 +2403,7 @@ fn v2_1_unblockable_f8_shift_esc_wm_size_and_capped_nui_callback_drain() {
         has_focus: true,
         has_cursor: true,
         keep_input: false,
+        game_paused: false,
     };
 
     // Focused NUI consumes ordinary game hotkeys (T) and mouse clicks.

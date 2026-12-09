@@ -577,6 +577,14 @@ impl AdminHttpServer {
             None => (raw_target, None),
         };
 
+        // Defense-in-depth CSRF protection: reject non-loopback Origin headers on POST /v1/*
+        if method == "POST"
+            && path.starts_with("/v1/")
+            && !is_allowed_admin_origin(extract_header(header_str, "origin"), self.local_addr)
+        {
+            return build_json_response(403, r#"{"error":"forbidden origin"}"#);
+        }
+
         // Public static UI assets when serving the built-in localhost Web Admin Panel / /setup wizard.
         // Every `/v1/*` API route STILL requires constant-time BLAKE3 Bearer token verification below!
         if self.serve_web_ui {
@@ -943,6 +951,45 @@ fn is_allowed_admin_host(host_header: Option<&str>, local_addr: SocketAddr) -> b
         None if local_addr.port() == 80 => {}
         None => return false,
     }
+    let ip_str = crate::bans::canonicalize_ip(local_addr.ip()).to_string();
+    let host_lc = host.to_ascii_lowercase();
+    host_lc == "localhost"
+        || host_lc == "127.0.0.1"
+        || host_lc == "[::1]"
+        || host_lc == ip_str
+        || host_lc == format!("[{ip_str}]")
+}
+
+fn is_allowed_admin_origin(origin_header: Option<&str>, local_addr: SocketAddr) -> bool {
+    let Some(raw) = origin_header.map(str::trim).filter(|s| !s.is_empty()) else {
+        // Non-browser clients (curl, CLI, server-to-server) omit Origin.
+        return true;
+    };
+    if raw.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+        return false;
+    }
+    let rest = if let Some(r) = raw.strip_prefix("http://") {
+        r
+    } else if let Some(r) = raw.strip_prefix("https://") {
+        r
+    } else {
+        return false;
+    };
+    if rest.is_empty() || rest.contains('/') || rest.contains('@') {
+        return false;
+    }
+    let host = if let Some(after_open) = rest.strip_prefix('[') {
+        match after_open.find(']') {
+            Some(end) => &rest[..=end + 1],
+            None => return false,
+        }
+    } else if let Some((h, _p)) = rest.rsplit_once(':')
+        && !h.contains(':')
+    {
+        h
+    } else {
+        rest
+    };
     let ip_str = crate::bans::canonicalize_ip(local_addr.ip()).to_string();
     let host_lc = host.to_ascii_lowercase();
     host_lc == "localhost"
@@ -1700,5 +1747,43 @@ mod tests {
             ),
             200
         );
+    }
+
+    #[test]
+    fn post_v1_rejects_non_loopback_origin_with_403_and_allows_loopback() {
+        let mut srv = AdminHttpServer::bind("127.0.0.1:0", "origin-test-token").unwrap();
+        let addr = srv.local_addr();
+        let t0 = Instant::now();
+
+        let post_with_origin = |srv: &mut AdminHttpServer, origin: Option<&str>| -> u16 {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let body = r#"{"command":"status"}"#;
+            let origin_hdr = origin
+                .map(|o| format!("Origin: {o}\r\n"))
+                .unwrap_or_default();
+            let req = format!(
+                "POST /v1/console HTTP/1.1\r\nHost: {addr}\r\n{origin_hdr}Authorization: Bearer origin-test-token\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            s.write_all(req.as_bytes()).unwrap();
+            for _ in 0..40 {
+                srv.poll(t0, |_| (200, r#"{"ok":true}"#.to_owned()));
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let mut out = String::new();
+            let _ = s.read_to_string(&mut out);
+            out.lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|c| c.parse().ok())
+                .unwrap_or(0)
+        };
+
+        assert_eq!(post_with_origin(&mut srv, Some("https://evil.attacker.com")), 403);
+        assert_eq!(post_with_origin(&mut srv, Some("null")), 403);
+        assert_eq!(post_with_origin(&mut srv, Some(&format!("http://{addr}"))), 200);
+        assert_eq!(post_with_origin(&mut srv, Some("http://localhost:40120")), 200);
+        assert_eq!(post_with_origin(&mut srv, None), 200);
     }
 }

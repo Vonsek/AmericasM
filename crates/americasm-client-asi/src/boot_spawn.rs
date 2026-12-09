@@ -313,7 +313,7 @@ impl JustNoScriptHooks {
                 Err(err) => {
                     crate::diag_log::log(
                         "just_no_script",
-                        &format!("[just_no_script] scr_thread_run_call_site hook failed: {err}"),
+                        &format!("scr_thread_run_call_site hook failed: {err}"),
                     );
                     None
                 }
@@ -331,7 +331,7 @@ impl JustNoScriptHooks {
         crate::diag_log::log(
             "just_no_script",
             &format!(
-                "[just_no_script] hooks_installed={installed} scr_run={} startup_gate={}",
+                "hooks_installed={installed} scr_run={} startup_gate={}",
                 scr_thread_run_hook.is_some(),
                 start_startup_script_hook.is_some()
             ),
@@ -419,7 +419,7 @@ extern "C" fn on_scr_thread_run_before(regs: *mut HookRegs, _user: usize) {
                     if count <= 32 || count.is_multiple_of(256) {
                         crate::diag_log::log(
                             "just_no_script",
-                            &format!("[just_no_script] observe prog_hash=0x{prog_hash:08x} total={count}"),
+                            &format!("observe prog_hash=0x{prog_hash:08x} total={count}"),
                         );
                     }
                 }
@@ -433,7 +433,7 @@ extern "C" fn on_scr_thread_run_before(regs: *mut HookRegs, _user: usize) {
                 crate::diag_log::log(
                     "just_no_script",
                     &format!(
-                        "[just_no_script] suppressed prog_hash=0x{prog_hash:08x} total={count}"
+                        "suppressed prog_hash=0x{prog_hash:08x} total={count}"
                     ),
                 );
             }
@@ -453,7 +453,7 @@ extern "C" fn on_start_startup_script_before(regs: *mut HookRegs, _user: usize) 
             let count = STARTUP_SCRIPT_SKIPPED_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
             crate::diag_log::log(
                 "just_no_script",
-                &format!("[just_no_script] observe CTheScripts::StartStartupScript count={count}"),
+                &format!("observe CTheScripts::StartStartupScript count={count}"),
             );
             return;
         }
@@ -461,7 +461,7 @@ extern "C" fn on_start_startup_script_before(regs: *mut HookRegs, _user: usize) 
         let count = STARTUP_SCRIPT_SKIPPED_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
         crate::diag_log::log(
             "just_no_script",
-            &format!("[just_no_script] skipped CTheScripts::StartStartupScript count={count}"),
+            &format!("skipped CTheScripts::StartStartupScript count={count}"),
         );
     });
 }
@@ -599,7 +599,7 @@ impl SaveFreeBootMachine {
         crate::diag_log::log(
             "savefree_boot",
             &format!(
-                "[savefree_boot] {} -> {} ({detail})",
+                "{} -> {} ({detail})",
                 prev.as_str(),
                 next.as_str()
             ),
@@ -617,7 +617,7 @@ impl SaveFreeBootMachine {
                         crate::diag_log::log(
                             "savefree_boot",
                             &format!(
-                                "[savefree_boot] wrote g_DefaultSpawnPos=[{:.1},{:.1},{:.1}]",
+                                "wrote g_DefaultSpawnPos=[{:.1},{:.1},{:.1}]",
                                 self.spawn_pos[0], self.spawn_pos[1], self.spawn_pos[2]
                             ),
                         );
@@ -719,7 +719,7 @@ impl SaveFreeBootMachine {
                     crate::diag_log::log(
                         "loading_screen_dismissed",
                         &format!(
-                            "[loading_screen_dismissed] ctx=0 ticks={} forced={}",
+                            "ctx=0 ticks={} forced={}",
                             self.dismiss_ticks, self.dismiss_forced
                         ),
                     );
@@ -735,7 +735,7 @@ impl SaveFreeBootMachine {
                         crate::diag_log::log(
                             "loading_screen_dismissed",
                             &format!(
-                                "[loading_screen_dismissed] ctx={ctx} forced=true ticks={}",
+                                "ctx={ctx} forced=true ticks={}",
                                 self.dismiss_ticks
                             ),
                         );
@@ -746,7 +746,7 @@ impl SaveFreeBootMachine {
                         crate::diag_log::log(
                             "loading_screen_dismissed",
                             &format!(
-                                "[loading_screen_dismissed] post_ctx={post_ctx} ticks={} forced={}",
+                                "post_ctx={post_ctx} ticks={} forced={}",
                                 self.dismiss_ticks, self.dismiss_forced
                             ),
                         );
@@ -770,7 +770,7 @@ impl SaveFreeBootMachine {
                 crate::diag_log::log(
                     "cam_fade_in",
                     &format!(
-                        "[cam_fade_in] layer0_ok={l0} layer2_ok={l2} render_unlocked={render_unlocked} duration_ms={CAM_FADE_IN_DURATION_MS} cleared_pause_flags={cleared_pause}"
+                        "layer0_ok={l0} layer2_ok={l2} render_unlocked={render_unlocked} duration_ms={CAM_FADE_IN_DURATION_MS} cleared_pause_flags={cleared_pause}"
                     ),
                 );
                 let total_ms = now.saturating_duration_since(self.started_at).as_millis();

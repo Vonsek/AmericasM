@@ -40,7 +40,6 @@ jobs:
           -p americasm-webpanel
           -p americasm-cli
           -p americasm-diag
-          -p americasm-api-docgen
       - name: Package Windows release artifacts
         shell: pwsh
         run: |
@@ -121,13 +120,13 @@ jobs:
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
           CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
         run: >-
           cargo build --release --target ${{ matrix.target }}
           -p americasm-server
           -p americasm-webpanel
           -p americasm-cli
           -p americasm-diag
-          -p americasm-api-docgen
       - name: Package Unix release archive
         run: |
           DIST="dist/${{ matrix.artifact }}"

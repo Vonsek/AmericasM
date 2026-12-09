@@ -48,8 +48,8 @@ use crate::asset_http::AssetHttpServer;
 use crate::bans::{BanEntry, BanList, canonicalize_ip};
 use crate::character_store::{CHARACTER_BAG_KEY, CharacterStore};
 use crate::config::{
-    OneSyncPopulationMode, ServerConfig, ServerVisibility, SetupWizardConfig, WorldPreset,
-    render_server_toml, resolve_client_build_hash,
+    OneSyncPopulationMode, ServerConfig, ServerVisibility, WorldPreset,
+    render_server_toml_from_config, resolve_client_build_hash,
 };
 use crate::db::{PersistedWorldProp, PersistedWorldVehicle, ServerDb, ServerDbHandle};
 use crate::economy::{ECONOMY_BAG_KEY, EconomyStore, PlayerAccount};
@@ -1634,7 +1634,19 @@ impl Server {
             _ => None,
         };
         let asset_http = match &config.asset_http_bind {
-            Some(bind) if !bind.trim().is_empty() => Some(AssetHttpServer::bind(bind)?),
+            Some(bind) if !bind.trim().is_empty() => {
+                // When tests bind an ephemeral UDP port (`*:0`) with the untouched default
+                // `asset_http_bind`, bind an ephemeral loopback TCP port so parallel tests never
+                // collide on `:30122`.
+                let effective_bind = if config.bind.trim().ends_with(":0")
+                    && bind.trim() == crate::config::DEFAULT_ASSET_HTTP_BIND
+                {
+                    "127.0.0.1:0"
+                } else {
+                    bind.trim()
+                };
+                Some(AssetHttpServer::bind(effective_bind)?)
+            }
             _ => None,
         };
         let admin_http = match &config.admin_api_token {
@@ -1908,9 +1920,17 @@ impl Server {
         }
 
         let ensured = server.config.ensured_resources.clone();
-        for res_name in ensured {
-            if let Err(err) = server.ensure_resource(&res_name) {
-                tracing::warn!(resource = %res_name, %err, "failed to auto-ensure configured resource");
+        if !ensured.is_empty() && !server.config.resources_dir.is_dir() {
+            tracing::warn!(
+                resources_dir = %server.config.resources_dir.display(),
+                count = ensured.len(),
+                "resources directory not found; skipping auto-ensure of configured resources"
+            );
+        } else {
+            for res_name in ensured {
+                if let Err(err) = server.ensure_resource(&res_name) {
+                    tracing::warn!(resource = %res_name, %err, "failed to auto-ensure configured resource");
+                }
             }
         }
 
@@ -2808,20 +2828,7 @@ impl Server {
                 }
                 let mut saved_file = false;
                 if let Some(cfg_path) = &self.config.config_path {
-                    let setup = SetupWizardConfig {
-                        name: self.config.name.clone(),
-                        preset: self.config.preset,
-                        max_players: self.config.max_players,
-                        visibility: self.config.visibility,
-                        bind: self.config.bind.clone(),
-                        onesync_population_mode: self.config.onesync_population_mode,
-                        web_panel_bind: self
-                            .config
-                            .web_panel_bind
-                            .clone()
-                            .unwrap_or_default(),
-                    };
-                    let toml_text = render_server_toml(&setup);
+                    let toml_text = render_server_toml_from_config(&self.config);
                     if std::fs::write(cfg_path, toml_text).is_ok() {
                         saved_file = true;
                     }
@@ -3224,6 +3231,18 @@ impl Server {
                         None,
                         now,
                     );
+                }
+                ServerWorldOp::DropPlayer { target_id, reason } => {
+                    if self.kick(target_id, &reason) {
+                        self.audit_log
+                            .record("lua", "kick", format!("#{target_id}"), &reason);
+                    }
+                }
+                ServerWorldOp::BanPlayer { target_id, reason } => {
+                    if self.ban_player(target_id, &reason, None) {
+                        self.audit_log
+                            .record("lua", "ban", format!("#{target_id}"), &reason);
+                    }
                 }
                 ServerWorldOp::SetPlayerHealth { target_id, health } => {
                     let Some((pos, bucket)) = self

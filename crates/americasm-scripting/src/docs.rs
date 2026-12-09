@@ -1108,6 +1108,46 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         example: "RevivePlayer(targetSrc, 100.0)",
     },
     ApiDocEntry {
+        name: "DropPlayer",
+        category: "Players",
+        side: "server",
+        summary: "Authoritatively disconnects a connected player from the server with a kick reason.",
+        params: &[
+            ApiParamDoc {
+                name: "targetId",
+                lua_type: "integer",
+                description: "Connected target PlayerId (> 0).",
+            },
+            ApiParamDoc {
+                name: "reason?",
+                lua_type: "string",
+                description: "Optional human-readable kick reason (max 160 chars).",
+            },
+        ],
+        returns: "boolean",
+        example: "DropPlayer(targetSrc, 'Kicked by administrator')",
+    },
+    ApiDocEntry {
+        name: "BanPlayer",
+        category: "Players",
+        side: "server",
+        summary: "Authoritatively bans (persisted to ban list) and disconnects a connected player with a reason.",
+        params: &[
+            ApiParamDoc {
+                name: "targetId",
+                lua_type: "integer",
+                description: "Connected target PlayerId (> 0).",
+            },
+            ApiParamDoc {
+                name: "reason?",
+                lua_type: "string",
+                description: "Optional human-readable ban reason (max 160 chars).",
+            },
+        ],
+        returns: "boolean",
+        example: "BanPlayer(targetSrc, 'Banned by administrator')",
+    },
+    ApiDocEntry {
         name: "SetPlayerHealth",
         category: "Combat",
         side: "server",

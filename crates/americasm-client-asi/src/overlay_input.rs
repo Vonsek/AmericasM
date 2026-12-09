@@ -17,6 +17,7 @@ pub const MAX_CLIPBOARD_PASTE_LEN: usize = 256;
 pub const WM_MOVE: u32 = 0x0003;
 pub const WM_SIZE: u32 = 0x0005;
 pub const WM_KILLFOCUS: u32 = 0x0008;
+pub const WM_SETCURSOR: u32 = 0x0020;
 pub const WM_KEYDOWN: u32 = 0x0100;
 pub const WM_KEYUP: u32 = 0x0101;
 pub const WM_CHAR: u32 = 0x0102;
@@ -29,6 +30,10 @@ pub const WM_LBUTTONDBLCLK: u32 = 0x0203;
 pub const WM_RBUTTONDOWN: u32 = 0x0204;
 pub const WM_RBUTTONUP: u32 = 0x0205;
 pub const WM_MOUSEWHEEL: u32 = 0x020A;
+/// Custom `WM_APP` messages posted from WebView2 `AcceleratorKeyPressed` and render-thread cursor sync.
+pub const WM_APP_NUI_F8_TOGGLE: u32 = 0x8041;
+pub const WM_APP_NUI_SHIFT_ESC: u32 = 0x8042;
+pub const WM_APP_SYNC_CURSOR: u32 = 0x8043;
 
 pub const VK_BACK: u32 = 0x08;
 pub const VK_RETURN: u32 = 0x0D;
@@ -42,16 +47,18 @@ pub const VK_N: u32 = 0x4E;
 pub const VK_T: u32 = 0x54;
 pub const VK_V: u32 = 0x56;
 pub const VK_Z: u32 = 0x5A;
+pub const VK_F4: u32 = 0x73;
 pub const VK_F8: u32 = 0x77;
 pub const VK_LSHIFT: u32 = 0xA0;
 pub const VK_RSHIFT: u32 = 0xA1;
 
-/// Live WebView2 NUI focus gate consulted by [`process_window_message_with_nui`].
+/// Live WebView2 NUI focus & game pause gate consulted by [`process_window_message_with_nui`].
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct NuiInputGate {
     pub has_focus: bool,
     pub has_cursor: bool,
     pub keep_input: bool,
+    pub game_paused: bool,
 }
 
 /// Sanitizes pasted clipboard text by stripping ASCII/Unicode control characters (including CR/LF)
@@ -224,11 +231,40 @@ where
     match msg {
         WM_KILLFOCUS => {
             tracker.reset_modifiers();
-            InputDispatchResult::default()
+            ui.scoreboard_open = false;
+            InputDispatchResult {
+                consumed: false,
+                command: Some(OverlayCommand::SetPtt(false)),
+            }
+        }
+        WM_APP_NUI_F8_TOGGLE => {
+            ui.toggle_console();
+            if !ui.console_open {
+                tracker.reset_modifiers();
+            }
+            InputDispatchResult {
+                consumed: true,
+                command: None,
+            }
+        }
+        WM_APP_NUI_SHIFT_ESC => {
+            tracker.reset_modifiers();
+            InputDispatchResult {
+                consumed: true,
+                command: Some(OverlayCommand::EmergencyReleaseNuiFocus),
+            }
         }
         WM_SYSKEYDOWN | WM_SYSKEYUP => {
+            let vk = (wparam & 0xFFFF) as u32;
             if msg == WM_SYSKEYUP {
                 tracker.reset_modifiers();
+            }
+            // Never swallow Alt+F4 (window close) or Alt+Enter (fullscreen toggle).
+            if matches!(vk, VK_F4 | VK_RETURN) {
+                return InputDispatchResult {
+                    consumed: false,
+                    command: None,
+                };
             }
             InputDispatchResult {
                 consumed: capturing || nui_key_blocks_game,
@@ -402,8 +438,8 @@ where
                 };
             }
 
-            // In-world hotkeys (Browser/Loading/Chat/NUI focus closed).
-            if ui.screen == OverlayScreen::InWorld {
+            // In-world hotkeys (Browser/Loading/Chat/NUI focus/Pause Menu closed).
+            if ui.screen == OverlayScreen::InWorld && !nui.game_paused {
                 if vk == VK_T {
                     ui.chat_open = true;
                     ui.chat_input.clear();
@@ -438,16 +474,22 @@ where
             if vk == VK_CONTROL {
                 tracker.ctrl_held = false;
             }
-            if ui.screen == OverlayScreen::InWorld && !capturing && !nui.has_focus {
-                if vk == VK_Z {
-                    ui.scoreboard_open = false;
-                }
-                if vk == VK_N {
-                    return InputDispatchResult {
-                        consumed: false,
-                        command: Some(OverlayCommand::SetPtt(false)),
-                    };
-                }
+            // Always consume F8 keyup so closing the console never leaks F8 to the host game.
+            if vk == VK_F8 {
+                return InputDispatchResult {
+                    consumed: true,
+                    command: None,
+                };
+            }
+            // Always release hold-to-view scoreboard (Z) and PTT (N) regardless of capturing/NUI focus.
+            if vk == VK_Z {
+                ui.scoreboard_open = false;
+            }
+            if vk == VK_N {
+                return InputDispatchResult {
+                    consumed: capturing || nui_key_blocks_game,
+                    command: Some(OverlayCommand::SetPtt(false)),
+                };
             }
             InputDispatchResult {
                 consumed: capturing || nui_key_blocks_game,
@@ -587,17 +629,18 @@ pub fn write_clipboard_text(_text: &str) -> bool {
     false
 }
 
-/// Keeps the Windows cursor visible when the standalone overlay needs pointer interaction
-/// and restores the exact balanced `ShowCursor` display count when closed or detaching
-/// (preventing stuck visible cursors).
+static DESIRED_CURSOR_VISIBLE: AtomicBool = AtomicBool::new(false);
+
+/// Applies `ShowCursor` strictly on the subclassed HWND's UI thread so Win32 per-thread
+/// cursor display counters never desync with the D3D12 `Present()` render thread.
 #[cfg(all(windows, target_arch = "x86_64"))]
-pub fn sync_cursor_visibility(want_visible: bool) {
+fn apply_cursor_visibility_on_ui_thread(want_visible: bool) {
     use windows_sys::Win32::UI::WindowsAndMessaging::ShowCursor;
     let prev = CURSOR_FORCED_VISIBLE.swap(want_visible, Ordering::AcqRel);
     if prev == want_visible {
         return;
     }
-    // SAFETY: balanced Win32 ShowCursor call on the UI/render thread.
+    // SAFETY: balanced Win32 ShowCursor call on the HWND UI thread.
     unsafe {
         if want_visible {
             let mut added = 0i32;
@@ -614,6 +657,30 @@ pub fn sync_cursor_visibility(want_visible: bool) {
             for _ in 0..to_hide {
                 let _ = ShowCursor(0);
             }
+        }
+    }
+}
+
+/// Requests cursor visibility changes from any thread (e.g., D3D12 `Present()`).
+/// Dispatches `WM_APP_SYNC_CURSOR` to the subclassed HWND UI thread instead of calling
+/// `ShowCursor` directly from the render thread.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub fn sync_cursor_visibility(want_visible: bool) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
+    let prev = DESIRED_CURSOR_VISIBLE.swap(want_visible, Ordering::AcqRel);
+    if prev == want_visible {
+        return;
+    }
+    let hwnd = SUBCLASSED_HWND.load(Ordering::Acquire);
+    if hwnd != 0 {
+        // SAFETY: posting a custom `WM_APP` message to the live subclassed window handle.
+        unsafe {
+            let _ = PostMessageW(
+                hwnd as *mut core::ffi::c_void,
+                WM_APP_SYNC_CURSOR,
+                usize::from(want_visible),
+                0,
+            );
         }
     }
 }
@@ -688,7 +755,27 @@ unsafe extern "system" fn overlay_wndproc(
     lparam: isize,
 ) -> isize {
     use windows_sys::Win32::Foundation::RECT;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{CallWindowProcW, GetClientRect};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CallWindowProcW, GetClientRect, IDC_ARROW, LoadCursorW, SetCursor,
+    };
+
+    if msg == WM_APP_SYNC_CURSOR {
+        apply_cursor_visibility_on_ui_thread(DESIRED_CURSOR_VISIBLE.load(Ordering::Acquire));
+        return 0;
+    }
+    if msg == WM_SETCURSOR && DESIRED_CURSOR_VISIBLE.load(Ordering::Acquire) {
+        let hit_test = (lparam & 0xFFFF) as u16;
+        if hit_test == 1 {
+            // HTCLIENT: ensure the standard arrow cursor stays visible while overlay/NUI wants it.
+            unsafe {
+                let arrow = LoadCursorW(core::ptr::null_mut(), IDC_ARROW);
+                if !arrow.is_null() {
+                    let _ = SetCursor(arrow);
+                }
+            }
+            return 1;
+        }
+    }
 
     let orig = ORIGINAL_WNDPROC.load(Ordering::Acquire);
     let consumed = americasm_hook::ffi_guard("asi::overlay_wndproc", false, || {
@@ -718,5 +805,201 @@ unsafe extern "system" fn overlay_wndproc(
         unsafe { CallWindowProcW(Some(proc_fn), hwnd, msg, wparam, lparam) }
     } else {
         0
+    }
+}
+
+#[cfg(test)]
+mod qa_fix_tests {
+    use super::*;
+    use crate::overlay_ui::{HitAction, InWorldHudSnapshot, OverlayCanvas};
+
+    #[test]
+    fn alt_f4_and_alt_enter_never_swallowed_and_quit_button_emits_quit() {
+        let mut ui = StandaloneOverlayUi::new("https://americasm.tech");
+        assert_eq!(ui.screen, OverlayScreen::StartupBrowser);
+        let mut tracker = InputTracker::default();
+        let now = Instant::now();
+
+        // Alt+F4 and Alt+Enter must NOT be consumed even on StartupBrowser.
+        let r_f4 = process_window_message_with_nui(
+            &mut ui,
+            &mut tracker,
+            NuiInputGate::default(),
+            WM_SYSKEYDOWN,
+            VK_F4 as usize,
+            0,
+            Some((1280, 720)),
+            (1280, 720),
+            now,
+            || None,
+        );
+        assert!(!r_f4.consumed, "Alt+F4 must never be swallowed");
+
+        let r_enter = process_window_message_with_nui(
+            &mut ui,
+            &mut tracker,
+            NuiInputGate::default(),
+            WM_SYSKEYDOWN,
+            VK_RETURN as usize,
+            0,
+            Some((1280, 720)),
+            (1280, 720),
+            now,
+            || None,
+        );
+        assert!(!r_enter.consumed, "Alt+Enter must never be swallowed");
+
+        // Render Startup Browser and verify Exit button (HitAction::ClickQuit) emits OverlayCommand::Quit.
+        let mut canvas = OverlayCanvas::new(1280, 720);
+        ui.render(&mut canvas, &InWorldHudSnapshot::default());
+        let quit_rect = ui
+            .hit_rects
+            .iter()
+            .find_map(|(rect, act)| (*act == HitAction::ClickQuit).then_some(*rect))
+            .expect("Startup Browser must render Exit button (HitAction::ClickQuit)");
+        let cx = quit_rect.x + quit_rect.w / 2;
+        let cy = quit_rect.y + quit_rect.h / 2;
+        assert_eq!(ui.on_left_click(cx, cy, now), Some(OverlayCommand::Quit));
+    }
+
+    #[test]
+    fn keyup_releases_scoreboard_ptt_f8_and_killfocus_and_pause_gate() {
+        let mut ui = StandaloneOverlayUi::new("https://americasm.tech");
+        ui.screen = OverlayScreen::InWorld;
+        let mut tracker = InputTracker::default();
+        let now = Instant::now();
+
+        // 1. Pause menu gates T / Z / N.
+        let paused = NuiInputGate {
+            game_paused: true,
+            ..NuiInputGate::default()
+        };
+        let r_t = process_window_message_with_nui(
+            &mut ui,
+            &mut tracker,
+            paused,
+            WM_KEYDOWN,
+            VK_T as usize,
+            0,
+            None,
+            (1280, 720),
+            now,
+            || None,
+        );
+        assert!(!r_t.consumed && !ui.chat_open, "T must not open chat when game is paused");
+
+        // 2. Open scoreboard (Z) and press N, then open F8 console (capturing = true).
+        let _ = process_window_message_with_nui(
+            &mut ui,
+            &mut tracker,
+            NuiInputGate::default(),
+            WM_KEYDOWN,
+            VK_Z as usize,
+            0,
+            None,
+            (1280, 720),
+            now,
+            || None,
+        );
+        assert!(ui.scoreboard_open);
+        ui.console_open = true;
+
+        // WM_KEYUP for Z and N must STILL clear scoreboard and emit SetPtt(false) while capturing!
+        let _ = process_window_message_with_nui(
+            &mut ui,
+            &mut tracker,
+            NuiInputGate::default(),
+            WM_KEYUP,
+            VK_Z as usize,
+            0,
+            None,
+            (1280, 720),
+            now,
+            || None,
+        );
+        assert!(!ui.scoreboard_open, "VK_Z release must clear scoreboard even while capturing");
+
+        let r_n_up = process_window_message_with_nui(
+            &mut ui,
+            &mut tracker,
+            NuiInputGate::default(),
+            WM_KEYUP,
+            VK_N as usize,
+            0,
+            None,
+            (1280, 720),
+            now,
+            || None,
+        );
+        assert_eq!(r_n_up.command, Some(OverlayCommand::SetPtt(false)));
+
+        // 3. WM_KEYUP for VK_F8 must ALWAYS be consumed even when console just closed.
+        ui.console_open = false;
+        let r_f8_up = process_window_message_with_nui(
+            &mut ui,
+            &mut tracker,
+            NuiInputGate::default(),
+            WM_KEYUP,
+            VK_F8 as usize,
+            0,
+            None,
+            (1280, 720),
+            now,
+            || None,
+        );
+        assert!(r_f8_up.consumed, "WM_KEYUP(VK_F8) must always be consumed");
+
+        // 4. WM_KILLFOCUS clears scoreboard and emits SetPtt(false).
+        ui.scoreboard_open = true;
+        let r_kf = process_window_message_with_nui(
+            &mut ui,
+            &mut tracker,
+            NuiInputGate::default(),
+            WM_KILLFOCUS,
+            0,
+            0,
+            None,
+            (1280, 720),
+            now,
+            || None,
+        );
+        assert!(!ui.scoreboard_open);
+        assert_eq!(r_kf.command, Some(OverlayCommand::SetPtt(false)));
+
+        // 5. WebView2 AcceleratorKeyPressed forwarded messages toggle F8 and release NUI focus.
+        let r_app_f8 = process_window_message_with_nui(
+            &mut ui,
+            &mut tracker,
+            NuiInputGate {
+                has_focus: true,
+                ..NuiInputGate::default()
+            },
+            WM_APP_NUI_F8_TOGGLE,
+            0,
+            0,
+            None,
+            (1280, 720),
+            now,
+            || None,
+        );
+        assert!(r_app_f8.consumed && ui.console_open);
+
+        let r_app_esc = process_window_message_with_nui(
+            &mut ui,
+            &mut tracker,
+            NuiInputGate {
+                has_focus: true,
+                ..NuiInputGate::default()
+            },
+            WM_APP_NUI_SHIFT_ESC,
+            0,
+            0,
+            None,
+            (1280, 720),
+            now,
+            || None,
+        );
+        assert!(r_app_esc.consumed);
+        assert_eq!(r_app_esc.command, Some(OverlayCommand::EmergencyReleaseNuiFocus));
     }
 }

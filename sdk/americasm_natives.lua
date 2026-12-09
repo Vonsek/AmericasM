@@ -557,6 +557,18 @@ function RegisterNUICallback(name, handler) end
 ---@return boolean
 function RevivePlayer(targetId, health) end
 
+--- [server] Authoritatively disconnects a connected player from the server with a kick reason.
+---@param targetId integer Connected target PlayerId (> 0).
+---@param reason? string Optional human-readable kick reason (max 160 chars).
+---@return boolean
+function DropPlayer(targetId, reason) end
+
+--- [server] Authoritatively bans (persisted to ban list) and disconnects a connected player with a reason.
+---@param targetId integer Connected target PlayerId (> 0).
+---@param reason? string Optional human-readable ban reason (max 160 chars).
+---@return boolean
+function BanPlayer(targetId, reason) end
+
 --- [server] Sets a player's server-authoritative health (clamped 0..=200) and notifies interested clients.
 ---@param targetId integer Connected target PlayerId (> 0).
 ---@param health number Target health in [0, 200].

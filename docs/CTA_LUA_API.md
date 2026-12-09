@@ -556,6 +556,32 @@ Returns true if the specified player (or local player when omitted on client) is
 if IsPlayerInVehicle() then print('Driving') end
 ```
 
+### `DropPlayer(targetId: integer, reason?: string) -> boolean` (`server`)
+
+Authoritatively disconnects a connected player from the server with a kick reason.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `targetId` | `integer` | Connected target PlayerId (> 0). |
+| `reason?` | `string` | Optional human-readable kick reason (max 160 chars). |
+
+```lua
+DropPlayer(targetSrc, 'Kicked by administrator')
+```
+
+### `BanPlayer(targetId: integer, reason?: string) -> boolean` (`server`)
+
+Authoritatively bans (persisted to ban list) and disconnects a connected player with a reason.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `targetId` | `integer` | Connected target PlayerId (> 0). |
+| `reason?` | `string` | Optional human-readable ban reason (max 160 chars). |
+
+```lua
+BanPlayer(targetSrc, 'Banned by administrator')
+```
+
 ## RPC
 
 ### `RegisterServerCallback(name: string, handler: fun(source: integer, ...: any): any) -> boolean` (`server`)

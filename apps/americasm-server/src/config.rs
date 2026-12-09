@@ -23,6 +23,9 @@ pub const DEFAULT_PUBLIC_MASTERLIST_URL: &str = "https://americasm.tech";
 /// Default loopback bind address for the built-in localhost Web Admin Panel & `/setup` wizard.
 pub const DEFAULT_WEB_PANEL_BIND: &str = "127.0.0.1:40120";
 
+/// Default bind address for the TCP Resource Asset HTTP server (`udp_port + 2`).
+pub const DEFAULT_ASSET_HTTP_BIND: &str = "0.0.0.0:30122";
+
 /// Default filename storing the auto-generated Bearer admin token for localhost Web Admin Panel.
 pub const DEFAULT_ADMIN_TOKEN_FILE: &str = "admin_token.txt";
 
@@ -170,6 +173,9 @@ name = "AmericasM Dedicated Server"
 
 # UDP socket address to bind on (0.0.0.0:30120 listens on all interfaces).
 bind = "0.0.0.0:30120"
+
+# TCP Resource Asset HTTP bind address (serves client Lua/NUI manifests; set "" or "off" to disable).
+asset_http_bind = "0.0.0.0:30122"
 
 # Hardware tier profile: "high" (64 default slots) or "standard" (32 default slots).
 profile = "high"
@@ -332,6 +338,32 @@ impl Default for SetupWizardConfig {
     }
 }
 
+/// Derives the default TCP Resource Asset HTTP bind address (`<host>:<udp_port + 2>`)
+/// from a UDP `bind` address string (falling back to [`DEFAULT_ASSET_HTTP_BIND`]).
+pub fn derive_asset_http_bind(udp_bind: &str) -> String {
+    let trimmed = udp_bind.trim();
+    if let Ok(addr) = trimmed.parse::<std::net::SocketAddr>() {
+        let port = if addr.port() == 0 {
+            0
+        } else {
+            addr.port().saturating_add(2)
+        };
+        return std::net::SocketAddr::new(addr.ip(), port).to_string();
+    }
+    if let Some((host, port_str)) = trimmed.rsplit_once(':')
+        && let Ok(port) = port_str.parse::<u16>()
+        && !host.is_empty()
+    {
+        let next_port = if port == 0 {
+            0
+        } else {
+            port.saturating_add(2)
+        };
+        return format!("{host}:{next_port}");
+    }
+    DEFAULT_ASSET_HTTP_BIND.to_owned()
+}
+
 /// Renders a clean, valid `server.toml` from a [`SetupWizardConfig`].
 pub fn render_server_toml(setup: &SetupWizardConfig) -> String {
     let clean_name = setup.name.replace(['"', '\\', '\r', '\n'], "").trim().to_owned();
@@ -343,21 +375,9 @@ pub fn render_server_toml(setup: &SetupWizardConfig) -> String {
     let max_players = setup.max_players.clamp(1, MAX_ALLOWED_PLAYERS);
     let profile = if max_players <= 32 { "standard" } else { "high" };
     let enabled_resources: &[&str] = match setup.preset {
-        WorldPreset::RpStarter | WorldPreset::Custom => ALL_BUNDLED_RESOURCES,
-        WorldPreset::Freeroam => &[
-            "americasm-lib",
-            "americasm-permissions",
-            "americasm-core-ui",
-            "americasm-freeroam-template",
-            "americasm-spawnmanager",
-            "americasm-chat",
-            "americasm-admin",
-            "americasm-admin-menu",
-            "americasm-vehicles",
-            "americasm-voice-ui",
-            "americasm-resmon",
-            "americasm-queue",
-        ],
+        WorldPreset::RpStarter | WorldPreset::Freeroam | WorldPreset::Custom => {
+            ALL_BUNDLED_RESOURCES
+        }
         WorldPreset::BlankSandbox => &[],
     };
     let whitelist_enabled = setup.visibility == ServerVisibility::PublicWhitelisted;
@@ -372,6 +392,7 @@ pub fn render_server_toml(setup: &SetupWizardConfig) -> String {
     };
     let wanted_police = matches!(setup.preset, WorldPreset::Freeroam);
     let clean_bind = setup.bind.replace(['"', '\\', '\r', '\n'], "");
+    let asset_http_bind = derive_asset_http_bind(&clean_bind);
     let clean_panel = setup.web_panel_bind.replace(['"', '\\', '\r', '\n'], "");
     format!(
         r#"# ==============================================================================
@@ -382,6 +403,7 @@ pub fn render_server_toml(setup: &SetupWizardConfig) -> String {
 [server]
 name = "{name}"
 bind = "{clean_bind}"
+asset_http_bind = "{asset_http_bind}"
 profile = "{profile}"
 max_players = {max_players}
 tick_rate_hz = 25
@@ -435,6 +457,162 @@ allow_ace_mutate_resources = ["americasm-permissions"]
         onesync = setup.onesync_population_mode,
         admin_api = DEFAULT_ADMIN_API_BIND,
         rcon = DEFAULT_RCON_BIND,
+    )
+}
+
+fn escape_toml_str(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace(['\r', '\n'], "")
+}
+
+fn format_toml_string_list(items: &[String]) -> String {
+    if items.is_empty() {
+        return "[]".to_owned();
+    }
+    let rendered: Vec<String> = items
+        .iter()
+        .map(|s| format!("    \"{}\",", escape_toml_str(s)))
+        .collect();
+    format!("[\n{}\n]", rendered.join("\n"))
+}
+
+/// Non-destructively renders a complete `server.toml` preserving all fields of [`ServerConfig`]
+/// (custom binds, `asset_http_bind`, `admin_identities`, `whitelist_ids`, `[ace]`, `[capabilities]`,
+/// `resources_dir`, world weather/density/clock, etc.) when saving from `POST /v1/setup`.
+pub fn render_server_toml_from_config(cfg: &ServerConfig) -> String {
+    let name = escape_toml_str(if cfg.name.trim().is_empty() {
+        "AmericasM Dedicated Server"
+    } else {
+        cfg.name.trim()
+    });
+    let bind = escape_toml_str(&cfg.bind);
+    let asset_http_bind = cfg
+        .asset_http_bind
+        .as_deref()
+        .map(escape_toml_str)
+        .unwrap_or_default();
+    let tags = format_toml_string_list(&cfg.tags);
+    let whitelist_ids = format_toml_string_list(&cfg.whitelist_ids);
+    let resources_dir = escape_toml_str(&cfg.resources_dir.to_string_lossy());
+    let enabled_resources = format_toml_string_list(&cfg.enabled_resources);
+    let disabled_resources = format_toml_string_list(&cfg.disabled_resources);
+    let admin_identities = format_toml_string_list(&cfg.admin_identities);
+    let admin_api_bind = escape_toml_str(&cfg.admin_api_bind);
+    let rcon_bind = escape_toml_str(&cfg.rcon_bind);
+    let web_panel_bind = cfg
+        .web_panel_bind
+        .as_deref()
+        .map(escape_toml_str)
+        .unwrap_or_default();
+    let ace_principals_vec: Vec<String> = cfg
+        .ace_principals
+        .iter()
+        .map(|(child, parent)| format!("{child} -> {parent}"))
+        .collect();
+    let ace_principals = format_toml_string_list(&ace_principals_vec);
+    let ace_rules_vec: Vec<String> = cfg
+        .ace_rules
+        .iter()
+        .map(|(principal, object, allow)| {
+            format!(
+                "{principal} {object} {}",
+                if *allow { "allow" } else { "deny" }
+            )
+        })
+        .collect();
+    let ace_rules = format_toml_string_list(&ace_rules_vec);
+    let allow_http_resources = format_toml_string_list(&cfg.allow_http_resources);
+    let allow_ace_mutate_resources = format_toml_string_list(&cfg.allow_ace_mutate_resources);
+    let weather = escape_toml_str(&cfg.weather);
+
+    let mut visibility_extras = String::new();
+    if let Some(url) = &cfg.masterlist_url {
+        visibility_extras.push_str(&format!("masterlist_url = \"{}\"\n", escape_toml_str(url)));
+    }
+    if let Some(ep) = &cfg.public_endpoint {
+        visibility_extras.push_str(&format!("public_endpoint = \"{}\"\n", escape_toml_str(ep)));
+    }
+
+    format!(
+        r#"# ==============================================================================
+# AmericasM Dedicated Server Configuration (server.toml)
+# Saved by AmericasM Setup Wizard (non-destructive)
+# ==============================================================================
+
+[server]
+name = "{name}"
+bind = "{bind}"
+asset_http_bind = "{asset_http_bind}"
+profile = "{profile}"
+max_players = {max_players}
+tick_rate_hz = {tick_rate_hz}
+tags = {tags}
+
+[visibility]
+visibility = "{visibility}"
+{visibility_extras}whitelist_enabled = {whitelist_enabled}
+whitelist_ids = {whitelist_ids}
+
+[world]
+preset = "{preset}"
+enable_police = {enable_police}
+enable_wanted_police = {enable_wanted_police}
+enable_npc_encounters = {enable_npc_encounters}
+traffic_density = {traffic_density}
+ped_density = {ped_density}
+onesync_population_mode = "{onesync}"
+enable_pvp = {enable_pvp}
+purge_story_hud = {purge_story_hud}
+weather = "{weather}"
+time_hour = {time_hour}
+time_minute = {time_minute}
+freeze_clock = {freeze_clock}
+enable_economy = {enable_economy}
+enable_voice = {enable_voice}
+
+[resources]
+resources_dir = "{resources_dir}"
+enabled_resources = {enabled_resources}
+disabled_resources = {disabled_resources}
+
+[admin]
+enable_anticheat = {enable_anticheat}
+allow_loopback_admin = {allow_loopback_admin}
+admin_identities = {admin_identities}
+admin_api_bind = "{admin_api_bind}"
+rcon_bind = "{rcon_bind}"
+web_panel_bind = "{web_panel_bind}"
+
+[ace]
+principals = {ace_principals}
+rules = {ace_rules}
+
+[capabilities]
+allow_http_resources = {allow_http_resources}
+allow_ace_mutate_resources = {allow_ace_mutate_resources}
+"#,
+        profile = cfg.profile,
+        max_players = cfg.max_players.clamp(1, MAX_ALLOWED_PLAYERS),
+        tick_rate_hz = cfg.tick_rate_hz,
+        visibility = cfg.visibility,
+        whitelist_enabled = cfg.whitelist_only,
+        preset = cfg.preset,
+        enable_police = cfg.enable_police,
+        enable_wanted_police = cfg.enable_wanted_police,
+        enable_npc_encounters = cfg.enable_npc_encounters,
+        traffic_density = cfg.traffic_density,
+        ped_density = cfg.ped_density,
+        onesync = cfg.onesync_population_mode,
+        enable_pvp = cfg.enable_pvp,
+        purge_story_hud = cfg.purge_story_hud,
+        time_hour = cfg.time_hour,
+        time_minute = cfg.time_minute,
+        freeze_clock = cfg.freeze_clock,
+        enable_economy = cfg.enable_economy,
+        enable_voice = cfg.enable_voice,
+        enable_anticheat = cfg.enable_anticheat,
+        allow_loopback_admin = cfg.allow_loopback_admin,
     )
 }
 
@@ -525,7 +703,7 @@ pub fn format_startup_summary_card(
     format_startup_summary_card_with_asset_port(
         server_name,
         join_addr,
-        udp_port.saturating_add(2),
+        Some(udp_port.saturating_add(2)),
         web_panel_url,
         token_path,
         db_path,
@@ -536,12 +714,13 @@ pub fn format_startup_summary_card(
     )
 }
 
-/// Formats the startup summary card with an explicit TCP resource asset port.
+/// Formats the startup summary card with an optional bound TCP resource asset port.
+/// Only advertises `+ TCP <port> (resource assets)` when `asset_port` is `Some(...)`.
 #[allow(clippy::too_many_arguments)]
 pub fn format_startup_summary_card_with_asset_port(
     server_name: &str,
     join_addr: &str,
-    asset_port: u16,
+    asset_port: Option<u16>,
     web_panel_url: Option<&str>,
     token_path: Option<&Path>,
     db_path: Option<&Path>,
@@ -551,7 +730,14 @@ pub fn format_startup_summary_card_with_asset_port(
     onesync_mode: OneSyncPopulationMode,
 ) -> String {
     let udp_port = parse_bind_port(join_addr, DEFAULT_PORT);
-    let port_hint = format_port_forwarding_hint(udp_port, asset_port);
+    let hosting_lines = match asset_port {
+        Some(port) => {
+            format!("|  Public Hosting   : Open UDP {udp_port} + TCP {port} (resource assets)")
+        }
+        None => format!(
+            "|  Asset HTTP       : disabled\n|  Public Hosting   : Open UDP {udp_port} (gameplay)"
+        ),
+    };
     let panel_line = match web_panel_url {
         Some(url) => format!("{url}  (Setup Wizard: {url}/setup)"),
         None => "disabled (set web_panel_bind = \"127.0.0.1:40120\")".to_owned(),
@@ -569,7 +755,7 @@ pub fn format_startup_summary_card_with_asset_port(
 +----------------------------------------------------------------------+
 |  Server Name      : {server_name}
 |  Join Address     : {join_addr} (UDP)
-|  {port_hint}
+{hosting_lines}
 |  Web Admin Panel  : {panel_line}
 |  Admin Token File : {token_line}
 |  Database         : {db_line}
@@ -819,7 +1005,7 @@ impl Default for ServerConfig {
             rate_limit: RateLimitPolicy::default(),
             rcon_password: None,
             rcon_bind: DEFAULT_RCON_BIND.to_owned(),
-            asset_http_bind: None,
+            asset_http_bind: Some(DEFAULT_ASSET_HTTP_BIND.to_owned()),
             admin_api_token: None,
             admin_api_bind: DEFAULT_ADMIN_API_BIND.to_owned(),
             web_panel_bind: None,
@@ -1022,8 +1208,16 @@ impl ServerConfig {
                 "rcon_bind" if !unquoted.is_empty() => {
                     cfg.rcon_bind = unquoted.to_owned();
                 }
-                "asset_http_bind" | "sv_asset_http_bind" if !unquoted.is_empty() => {
-                    cfg.asset_http_bind = Some(unquoted.to_owned());
+                "asset_http_bind" | "sv_asset_http_bind" => {
+                    let trimmed = unquoted.trim();
+                    if trimmed.is_empty()
+                        || trimmed.eq_ignore_ascii_case("off")
+                        || trimmed.eq_ignore_ascii_case("disabled")
+                    {
+                        cfg.asset_http_bind = None;
+                    } else {
+                        cfg.asset_http_bind = Some(trimmed.to_owned());
+                    }
                 }
                 "masterlist_url" | "sv_masterlist" => {
                     saw_masterlist_url = true;
@@ -1838,9 +2032,26 @@ disabled_resources = ["americasm-economy"]
         );
         assert!(
             card.contains(
-                "Public Hosting: Open UDP 30120 (gameplay) + TCP 30122 (resource assets)"
+                "|  Public Hosting   : Open UDP 30120 + TCP 30122 (resource assets)"
             ),
-            "Startup summary card must display port-forwarding clarity:\n{card}"
+            "Startup summary card must display aligned port-forwarding clarity:\n{card}"
+        );
+        let disabled_card = format_startup_summary_card_with_asset_port(
+            "Leonida RP",
+            "0.0.0.0:30120",
+            None,
+            Some("http://127.0.0.1:40120"),
+            None,
+            None,
+            19,
+            64,
+            ServerProfile::High,
+            OneSyncPopulationMode::Vehicles,
+        );
+        assert!(
+            disabled_card.contains("|  Asset HTTP       : disabled")
+                && !disabled_card.contains("+ TCP"),
+            "Disabled Asset HTTP card must not falsely advertise TCP port:\n{disabled_card}"
         );
         assert!(
             crate::admin_http::BUILTIN_SETUP_HTML.contains(
@@ -1871,5 +2082,68 @@ disabled_resources = ["americasm-economy"]
             example_cfg.enable_wanted_police,
             "server.example.toml / DEFAULT_SERVER_TOML must opt-in enable_wanted_police = true"
         );
+    }
+
+    #[test]
+    fn v2_qa_p0_1_default_asset_http_bind_and_non_destructive_setup_render() {
+        // 1. Default ServerConfig, DEFAULT_SERVER_TOML, and render_server_toml enable asset_http_bind.
+        assert_eq!(
+            ServerConfig::default().asset_http_bind.as_deref(),
+            Some(DEFAULT_ASSET_HTTP_BIND)
+        );
+        let parsed_default = ServerConfig::parse_toml(DEFAULT_SERVER_TOML);
+        assert_eq!(
+            parsed_default.asset_http_bind.as_deref(),
+            Some("0.0.0.0:30122")
+        );
+        let setup = SetupWizardConfig {
+            bind: "127.0.0.1:30220".to_owned(),
+            ..SetupWizardConfig::default()
+        };
+        let rendered = render_server_toml(&setup);
+        let parsed_setup = ServerConfig::parse_toml(&rendered);
+        assert_eq!(
+            parsed_setup.asset_http_bind.as_deref(),
+            Some("127.0.0.1:30222")
+        );
+        // Explicit "off" or "" disables asset_http_bind cleanly.
+        assert_eq!(
+            ServerConfig::parse_toml("asset_http_bind = \"off\"\n").asset_http_bind,
+            None
+        );
+        assert_eq!(
+            ServerConfig::parse_toml("asset_http_bind = \"\"\n").asset_http_bind,
+            None
+        );
+
+        // 2. Non-destructive render_server_toml_from_config preserves custom binds, ACE, identities, whitelist, etc.
+        let mut custom = ServerConfig::parse_toml(DEFAULT_SERVER_TOML);
+        custom.name = "Updated Server Name".to_owned();
+        custom.admin_api_bind = "127.0.0.1:30223".to_owned();
+        custom.rcon_bind = "127.0.0.1:30221".to_owned();
+        custom.asset_http_bind = Some("127.0.0.1:30222".to_owned());
+        custom.admin_identities = vec!["cta:deadbeef".to_owned()];
+        custom.whitelist_ids = vec!["cta:cafebabe".to_owned()];
+        custom.ace_principals = vec![("identifier.cta:deadbeef".to_owned(), "group.admin".to_owned())];
+        custom.ace_rules = vec![("group.mod".to_owned(), "command.kick".to_owned(), true)];
+        custom.allow_http_resources = vec!["my-webhook".to_owned()];
+        custom.resources_dir = PathBuf::from("custom_resources");
+        custom.weather = "RAIN".to_owned();
+        custom.traffic_density = 0.45;
+
+        let saved = render_server_toml_from_config(&custom);
+        let reloaded = ServerConfig::parse_toml(&saved);
+        assert_eq!(reloaded.name, "Updated Server Name");
+        assert_eq!(reloaded.admin_api_bind, "127.0.0.1:30223");
+        assert_eq!(reloaded.rcon_bind, "127.0.0.1:30221");
+        assert_eq!(reloaded.asset_http_bind.as_deref(), Some("127.0.0.1:30222"));
+        assert_eq!(reloaded.admin_identities, vec!["cta:deadbeef".to_owned()]);
+        assert_eq!(reloaded.whitelist_ids, vec!["cta:cafebabe".to_owned()]);
+        assert_eq!(reloaded.ace_principals, custom.ace_principals);
+        assert_eq!(reloaded.ace_rules, custom.ace_rules);
+        assert_eq!(reloaded.allow_http_resources, vec!["my-webhook".to_owned()]);
+        assert_eq!(reloaded.resources_dir, PathBuf::from("custom_resources"));
+        assert_eq!(reloaded.weather, "RAIN");
+        assert!((reloaded.traffic_density - 0.45).abs() < 1e-4);
     }
 }

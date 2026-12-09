@@ -70,21 +70,23 @@ end
 
 local function persistItemRow(ownerCtaId, itemId, qty)
     if not dbReady or type(ownerCtaId) ~= "string" or ownerCtaId == "" then
-        return
+        return true
     end
+    local ok, res
     if qty <= 0 then
-        pcall(
+        ok, res = pcall(
             DbExecute,
             "DELETE FROM res_americasm_inventory_items WHERE owner_cta_id = ? AND item_id = ?",
             { ownerCtaId, itemId }
         )
     else
-        pcall(
+        ok, res = pcall(
             DbExecute,
             "INSERT OR REPLACE INTO res_americasm_inventory_items (owner_cta_id, item_id, qty) VALUES (?, ?, ?)",
             { ownerCtaId, itemId, qty }
         )
     end
+    return ok == true and res ~= false
 end
 
 local function loadInventoryFromDb(ownerCtaId)
@@ -222,8 +224,10 @@ local function addItem(playerId, rawItemId, rawQty)
     if not isFiniteNumber(addWeight) or (curWeight + addWeight) > InventoryConfig.maxWeightGrams then
         return false, "inventory weight capacity exceeded"
     end
+    if not persistItemRow(ctaId, itemId, nextCount) then
+        return false, "inventory database write failed"
+    end
     inv[itemId] = nextCount
-    persistItemRow(ctaId, itemId, nextCount)
     syncInventoryState(pid)
     return true, nextCount
 end
@@ -244,12 +248,16 @@ local function removeItem(playerId, rawItemId, rawQty)
     end
     local remaining = cur - qty
     if remaining <= 0 then
-        inv[itemId] = nil
         remaining = 0
+    end
+    if not persistItemRow(ctaId, itemId, remaining) then
+        return false, "inventory database write failed"
+    end
+    if remaining <= 0 then
+        inv[itemId] = nil
     else
         inv[itemId] = remaining
     end
-    persistItemRow(ctaId, itemId, remaining)
     syncInventoryState(pid)
     return true, remaining
 end
@@ -423,16 +431,16 @@ local function dropItemToWorld(playerId, rawItemId, rawQty)
     if pid == nil or itemId == nil or qty == nil then
         return false, "invalid player, item id, or quantity"
     end
-    local okRem, remOrErr = removeItem(pid, itemId, qty)
-    if not okRem then
-        return false, remOrErr
-    end
     local px, py, pz
     if type(GetPlayerCoords) == "function" then
         px, py, pz = GetPlayerCoords(pid)
     end
     if not (isFiniteNumber(px) and isFiniteNumber(py) and isFiniteNumber(pz)) then
-        return true, { remaining = remOrErr, dropId = nil }
+        return false, "player coordinates unavailable"
+    end
+    local okRem, remOrErr = removeItem(pid, itemId, qty)
+    if not okRem then
+        return false, remOrErr
     end
     if countWorldDrops() >= MAX_WORLD_DROPS then
         evictOldestWorldDrop()

@@ -756,6 +756,12 @@ impl BridgeState {
                 ServerWorldOp::RevivePlayer { target_id, health } => {
                     let _ = host.revive_player(&res, target_id, health)?;
                 }
+                ServerWorldOp::DropPlayer { target_id, reason } => {
+                    let _ = host.drop_player(&res, target_id, &reason)?;
+                }
+                ServerWorldOp::BanPlayer { target_id, reason } => {
+                    let _ = host.ban_player(&res, target_id, &reason)?;
+                }
                 ServerWorldOp::SetPlayerHealth { target_id, health } => {
                     let _ = host.set_player_health(&res, target_id, health)?;
                 }
@@ -920,6 +926,7 @@ struct ResourceVm {
     last_source: Option<i64>,
     last_gc_mem: usize,
     ticks_since_gc: u32,
+    consecutive_watchdog_strikes: u32,
     metrics: ResourceMetrics,
 }
 
@@ -2926,6 +2933,72 @@ impl LuaScriptRuntime {
                 let res = Arc::clone(&res_arc);
                 let bridge = self.bridge.clone();
                 globals.set(
+                    "DropPlayer",
+                    lua.create_function(
+                        move |_, (raw_target, raw_reason): (Value, Option<String>)| {
+                            let Ok(target_id) = parse_lua_player_id(raw_target) else {
+                                return Ok(false);
+                            };
+                            let clean: String = raw_reason
+                                .unwrap_or_default()
+                                .chars()
+                                .filter(|c| !c.is_control())
+                                .take(160)
+                                .collect();
+                            let reason = if clean.trim().is_empty() {
+                                "Disconnected by server".to_owned()
+                            } else {
+                                clean.trim().to_owned()
+                            };
+                            let mut br = bridge.lock().expect("bridge lock");
+                            if br.world_ops.len() < MAX_PENDING_OPS {
+                                br.world_ops.push((
+                                    Arc::clone(&res),
+                                    ServerWorldOp::DropPlayer { target_id, reason },
+                                ));
+                            }
+                            Ok(true)
+                        },
+                    )?,
+                )?;
+            }
+            {
+                let res = Arc::clone(&res_arc);
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "BanPlayer",
+                    lua.create_function(
+                        move |_, (raw_target, raw_reason): (Value, Option<String>)| {
+                            let Ok(target_id) = parse_lua_player_id(raw_target) else {
+                                return Ok(false);
+                            };
+                            let clean: String = raw_reason
+                                .unwrap_or_default()
+                                .chars()
+                                .filter(|c| !c.is_control())
+                                .take(160)
+                                .collect();
+                            let reason = if clean.trim().is_empty() {
+                                "Banned by administrator".to_owned()
+                            } else {
+                                clean.trim().to_owned()
+                            };
+                            let mut br = bridge.lock().expect("bridge lock");
+                            if br.world_ops.len() < MAX_PENDING_OPS {
+                                br.world_ops.push((
+                                    Arc::clone(&res),
+                                    ServerWorldOp::BanPlayer { target_id, reason },
+                                ));
+                            }
+                            Ok(true)
+                        },
+                    )?,
+                )?;
+            }
+            {
+                let res = Arc::clone(&res_arc);
+                let bridge = self.bridge.clone();
+                globals.set(
                     "SetPlayerHealth",
                     lua.create_function(move |_, (raw_target, raw_health): (Value, f64)| {
                         let Ok(target_id) = parse_lua_player_id(raw_target) else {
@@ -4807,6 +4880,7 @@ impl ScriptRuntime for LuaScriptRuntime {
             last_source: None,
             last_gc_mem: memory_bytes,
             ticks_since_gc: 0,
+            consecutive_watchdog_strikes: 0,
             metrics: ResourceMetrics {
                 memory_bytes,
                 ..ResourceMetrics::default()
@@ -4967,7 +5041,11 @@ impl ScriptRuntime for LuaScriptRuntime {
                 let elapsed = vm.watchdog.last_elapsed_us();
                 *spent = spent.saturating_add(elapsed);
                 let warned = vm.watchdog.warned();
-                let tripped = vm.watchdog.tripped() || *spent >= hard_budget_us;
+                const WATCHDOG_QUARANTINE_STRIKES: u32 = 3;
+                const WATCHDOG_HARD_RUNAWAY_US: u64 = 15_000;
+                let hook_tripped = vm.watchdog.tripped();
+                let budget_exceeded = *spent >= hard_budget_us;
+                let tripped = hook_tripped || budget_exceeded;
                 vm.record_sample(elapsed, warned, tripped);
                 if warned {
                     tracing::warn!(
@@ -4994,13 +5072,35 @@ impl ScriptRuntime for LuaScriptRuntime {
                     return Some(err);
                 }
                 if tripped {
-                    let err = ScriptError::WatchdogTimeout {
-                        resource: vm.name.clone(),
-                        elapsed_us: *spent,
-                        budget_us: hard_budget_us,
-                    };
-                    tracing::warn!(resource = %vm.name, %err, "isolated Lua cumulative tick watchdog abort");
-                    return Some(err);
+                    vm.consecutive_watchdog_strikes =
+                        vm.consecutive_watchdog_strikes.saturating_add(1);
+                    let should_quarantine = hook_tripped
+                        || *spent >= WATCHDOG_HARD_RUNAWAY_US
+                        || vm.consecutive_watchdog_strikes >= WATCHDOG_QUARANTINE_STRIKES;
+                    if should_quarantine {
+                        let err = ScriptError::WatchdogTimeout {
+                            resource: vm.name.clone(),
+                            elapsed_us: *spent,
+                            budget_us: hard_budget_us,
+                        };
+                        tracing::warn!(
+                            resource = %vm.name,
+                            strikes = vm.consecutive_watchdog_strikes,
+                            %err,
+                            "isolated Lua cumulative tick watchdog abort"
+                        );
+                        return Some(err);
+                    }
+                    tracing::warn!(
+                        resource = %vm.name,
+                        elapsed_us = *spent,
+                        budget_us = hard_budget_us,
+                        strike = vm.consecutive_watchdog_strikes,
+                        max_strikes = WATCHDOG_QUARANTINE_STRIKES,
+                        "Lua tick exceeded soft budget (transient spike; not quarantining yet)"
+                    );
+                } else {
+                    vm.consecutive_watchdog_strikes = 0;
                 }
                 None
             };

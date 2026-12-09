@@ -250,9 +250,20 @@ local function removePrincipal(playerId, principal)
     return true
 end
 
+local GROUP_RANK = {
+    user = 10,
+    vip = 20,
+    police = 30,
+    ems = 30,
+    mod = 50,
+    admin = 80,
+    owner = 100,
+}
+
 RegisterCommand("setgroup", function(src, args)
+    local actorPid = nil
     if src ~= 0 then
-        local actorPid = parsePlayerId(src)
+        actorPid = parsePlayerId(src)
         if actorPid == nil or not isAllowed(actorPid, "command.setgroup") then
             if actorPid ~= nil then
                 TriggerClientEvent("cta:ui:chatMessage", actorPid, "Permissions", "[DENIED] Missing permission: command.setgroup")
@@ -268,9 +279,35 @@ RegisterCommand("setgroup", function(src, args)
         end
         return
     end
-    if setGroup(target, groupName) then
+    local desiredGroup = NormalizeGroupName(groupName)
+    if desiredGroup == nil then
         if src and src > 0 then
-            TriggerClientEvent("cta:ui:chatMessage", src, "Permissions", "Assigned #" .. tostring(target) .. " to group '" .. tostring(groupName) .. "'.")
+            TriggerClientEvent("cta:ui:chatMessage", src, "Permissions", "Invalid group name.")
+        end
+        return
+    end
+    -- Enforce strict rank hierarchy for non-console callers to prevent privilege escalation
+    -- (e.g., an admin promoting themselves to owner or demoting an owner).
+    if src ~= 0 then
+        local actorGroup = getPrimaryGroup(actorPid)
+        local targetGroup = getPrimaryGroup(target)
+        local actorRank = GROUP_RANK[actorGroup] or 0
+        local targetRank = GROUP_RANK[targetGroup] or 0
+        local desiredRank = GROUP_RANK[desiredGroup] or 0
+        local allowed = false
+        if actorGroup == "owner" then
+            allowed = (targetGroup ~= "owner") or (target == actorPid and desiredGroup == "owner")
+        else
+            allowed = (actorRank > targetRank) and (actorRank > desiredRank)
+        end
+        if not allowed then
+            TriggerClientEvent("cta:ui:chatMessage", actorPid, "Permissions", "[DENIED] Insufficient rank to assign '" .. desiredGroup .. "' to #" .. tostring(target) .. ".")
+            return
+        end
+    end
+    if setGroup(target, desiredGroup) then
+        if src and src > 0 then
+            TriggerClientEvent("cta:ui:chatMessage", src, "Permissions", "Assigned #" .. tostring(target) .. " to group '" .. tostring(desiredGroup) .. "'.")
         end
     elseif src and src > 0 then
         TriggerClientEvent("cta:ui:chatMessage", src, "Permissions", "Invalid group name.")

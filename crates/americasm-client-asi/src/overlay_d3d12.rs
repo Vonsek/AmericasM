@@ -464,6 +464,7 @@ pub fn handle_live_wndproc_message(
         has_focus: NUI_HAS_FOCUS.load(Ordering::Acquire),
         has_cursor: NUI_HAS_CURSOR.load(Ordering::Acquire),
         keep_input: NUI_KEEP_INPUT.load(Ordering::Acquire),
+        game_paused: GAME_PAUSED.load(Ordering::Acquire),
     };
     let SharedOverlayState {
         ui,

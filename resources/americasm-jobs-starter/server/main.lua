@@ -230,6 +230,10 @@ local function advanceCheckpoint(playerId)
     return true, reward
 end
 
+local JOB_VEH_COOLDOWN_SECS = 10
+local lastJobVehSpawnAt = {} -- [playerId] = unixSeconds
+local activeJobVehNetIds = {} -- [playerId] = netId
+
 local function requestJobVehicle(playerId)
     local pid = parsePlayerId(playerId)
     if pid == nil then
@@ -239,6 +243,17 @@ local function requestJobVehicle(playerId)
     local def = JobsConfig.jobs[st.job]
     if def == nil or not st.onDuty or def.vehicleModel == nil then
         return false, "you must be on duty in a job with an assigned vehicle"
+    end
+    local now = os.time()
+    local prevAt = lastJobVehSpawnAt[pid] or 0
+    if now - prevAt < JOB_VEH_COOLDOWN_SECS then
+        return false, "please wait " .. tostring(JOB_VEH_COOLDOWN_SECS - (now - prevAt)) .. "s before spawning another job vehicle"
+    end
+    -- Despawn any prior job vehicle owned by this player before spawning a new one.
+    local prevNetId = activeJobVehNetIds[pid]
+    if prevNetId ~= nil and type(DeleteServerVehicle) == "function" then
+        pcall(DeleteServerVehicle, prevNetId)
+        activeJobVehNetIds[pid] = nil
     end
     -- Server selects the authorized job vehicle model strictly from JobsConfig (never from client args).
     local spawnedNetId = nil
@@ -251,9 +266,11 @@ local function requestJobVehicle(playerId)
             })
             if okSpawn and type(netId) == "number" and netId > 0 then
                 spawnedNetId = netId
+                activeJobVehNetIds[pid] = netId
             end
         end
     end
+    lastJobVehSpawnAt[pid] = now
     TriggerEvent("cta:jobs:vehicleRequested", pid, st.job, def.vehicleModel)
     TriggerClientEvent("cta:jobs:vehicleApproved", pid, {
         job = st.job,
@@ -374,6 +391,10 @@ OnTick(function(_dtMs)
     if not JobsConfig.enabled then
         return
     end
+    -- Avoid double paychecks when americasm-economy's paycheck loop is active.
+    if GlobalState.economy_addon_enabled == true then
+        return
+    end
     local now = os.time()
     if now - lastPaycheckUnix >= JobsConfig.paycheckIntervalSecs then
         payJobPaychecks()
@@ -384,6 +405,12 @@ AddEventHandler("playerDropped", function(playerId)
     local pid = parsePlayerId(playerId) or parsePlayerId(source)
     if pid ~= nil then
         playerJobs[pid] = nil
+        lastJobVehSpawnAt[pid] = nil
+        local prevNetId = activeJobVehNetIds[pid]
+        if prevNetId ~= nil and type(DeleteServerVehicle) == "function" then
+            pcall(DeleteServerVehicle, prevNetId)
+        end
+        activeJobVehNetIds[pid] = nil
     end
 end)
 
@@ -425,11 +452,52 @@ exports("PayJobPaychecks", function()
     return payJobPaychecks()
 end)
 
+local PUBLIC_SELF_SELECT_JOBS = {
+    unemployed = true,
+    delivery = true,
+}
+
+local function canSelfSelectJob(src, jobId)
+    local clean = type(jobId) == "string" and string.lower(jobId) or ""
+    if PUBLIC_SELF_SELECT_JOBS[clean] then
+        return true
+    end
+    if src == 0 then
+        return true
+    end
+    local pid = math.floor(tonumber(src) or 0)
+    if pid <= 0 then
+        return false
+    end
+    if type(IsPlayerAceAllowed) == "function" then
+        if IsPlayerAceAllowed(pid, "admin.jobs") or IsPlayerAceAllowed(pid, "job." .. clean) then
+            return true
+        end
+    end
+    if type(exports) == "table" and exports["americasm-permissions"] ~= nil then
+        local perms = exports["americasm-permissions"]
+        if type(perms.IsAllowed) == "function" then
+            local ok1, allow1 = pcall(perms.IsAllowed, perms, pid, "admin.jobs")
+            if ok1 and allow1 == true then
+                return true
+            end
+            local ok2, allow2 = pcall(perms.IsAllowed, perms, pid, "job." .. clean)
+            if ok2 and allow2 == true then
+                return true
+            end
+        end
+    end
+    return false
+end
+
 AddEventHandler("onResourceStart", function(resName)
     if resName == "americasm-jobs-starter" then
         GlobalState.jobs_addon_enabled = JobsConfig.enabled
         if type(lib) == "table" and type(lib.callback) == "table" and type(lib.callback.register) == "function" then
             lib.callback.register("americasm:jobs:select", function(src, jobId)
+                if not canSelfSelectJob(src, jobId) then
+                    return { ok = false, job = nil, error = "restricted job requires admin.jobs or job permission" }
+                end
                 local ok, res = setPlayerJob(src, jobId)
                 return { ok = ok, job = ok and res or nil, error = (not ok) and res or nil }
             end)

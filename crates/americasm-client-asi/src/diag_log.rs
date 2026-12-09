@@ -229,6 +229,10 @@ pub fn init_session(dll_dir: Option<&Path>, host_ui_active: bool, masterlist_url
         !was_enabled
     };
 
+    if !first_init {
+        return;
+    }
+
     let header = format_log_line(
         "session_start",
         &format!(

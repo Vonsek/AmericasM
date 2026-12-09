@@ -12,6 +12,9 @@ name = "AmericasM Dedicated Server"
 # UDP socket address to bind on (0.0.0.0:30120 listens on all interfaces).
 bind = "0.0.0.0:30120"
 
+# TCP Resource Asset HTTP bind address (serves client Lua/NUI manifests; set "" or "off" to disable).
+asset_http_bind = "0.0.0.0:30122"
+
 # Hardware tier profile: "high" (64 default slots) or "standard" (32 default slots).
 profile = "high"
 

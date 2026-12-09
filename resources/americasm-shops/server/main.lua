@@ -191,15 +191,20 @@ local function processPurchase(playerId, itemId, rawQty)
         end
     end
 
-    -- 3. Authoritatively debit player cash via native economy bridge or americasm-economy.
+    -- 3. Verify inventory service is available for inventory-backed items BEFORE debiting cash.
+    local invItemId = INVENTORY_ITEM_MAP[item.id]
+    if invItemId ~= nil and exports["americasm-inventory"] == nil then
+        return false, "Inventory service is currently unavailable; purchase cancelled."
+    end
+
+    -- 4. Authoritatively debit player cash via native economy bridge or americasm-economy.
     local debited, remainingOrErr = debitAuthoritativeCash(pid, totalCost)
     if not debited then
         return false, string.format("Payment declined ($%d): %s", totalCost, tostring(remainingOrErr))
     end
 
-    -- 4. Grant inventory item when applicable; refund debit on inventory failure.
-    local invItemId = INVENTORY_ITEM_MAP[item.id]
-    if invItemId ~= nil and exports["americasm-inventory"] ~= nil then
+    -- 5. Grant inventory item when applicable; refund debit on inventory failure.
+    if invItemId ~= nil then
         local okInv, invRes = pcall(function()
             return exports["americasm-inventory"]:AddItem(pid, invItemId, qty)
         end)
@@ -210,9 +215,13 @@ local function processPurchase(playerId, itemId, rawQty)
         end
     end
 
-    -- 4b. Grant authoritative weapon loadout if weaponHash is configured.
+    -- 5b. Grant authoritative weapon loadout if weaponHash is configured; refund on failure.
     if item.kind == "weapon" and item.weaponHash ~= nil and type(GivePlayerWeapon) == "function" then
-        pcall(GivePlayerWeapon, pid, item.weaponHash, 60 * qty)
+        local okWep, wepRes = pcall(GivePlayerWeapon, pid, item.weaponHash, 60 * qty)
+        if not okWep or wepRes == false then
+            refundAuthoritativeCash(pid, totalCost)
+            return false, "Weapon grant failed; payment refunded."
+        end
     end
 
     recordPurchase({

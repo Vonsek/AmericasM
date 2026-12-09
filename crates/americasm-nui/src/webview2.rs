@@ -635,11 +635,21 @@ mod win_impl {
     use windows_sys::Win32::UI::Shell::SHCreateMemStream;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_EXSTYLE,
-        GetClientRect, GetMessageW, GetWindowLongPtrW, MSG, PostQuitMessage, RegisterClassW,
-        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW,
-        SetWindowPos, TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY, WNDCLASSW, WS_CHILD,
-        WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT, WS_VISIBLE,
+        GetClientRect, GetMessageW, GetWindowLongPtrW, MSG, PostMessageW, PostQuitMessage,
+        RegisterClassW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+        SetWindowLongPtrW, SetWindowPos, TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY,
+        WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT, WS_VISIBLE,
     };
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetKeyState(n_virt_key: i32) -> i16;
+    }
+
+    /// Custom `WM_APP` messages posted to the parent game `HWND` when WebView2 intercepts
+    /// unblockable escape keys (`F8` console toggle / `Shift+Esc` emergency NUI focus release).
+    pub const WM_APP_NUI_F8_TOGGLE: u32 = 0x8041;
+    pub const WM_APP_NUI_SHIFT_ESC: u32 = 0x8042;
     use windows_sys::core::BOOL;
 
     use super::{
@@ -764,7 +774,11 @@ mod win_impl {
         remove_got_focus: *const c_void,
         add_lost_focus: *const c_void,
         remove_lost_focus: *const c_void,
-        add_accelerator_key_pressed: *const c_void,
+        add_accelerator_key_pressed: unsafe extern "system" fn(
+            *mut c_void,
+            *mut c_void,
+            *mut EventRegistrationToken,
+        ) -> HResult,
         remove_accelerator_key_pressed: *const c_void,
         get_parent_window: *const c_void,
         put_parent_window: *const c_void,
@@ -885,9 +899,40 @@ mod win_impl {
         assert!(std::mem::offset_of!(ICoreWebView2Vtbl, add_new_window_requested) == 44 * PTR);
         assert!(std::mem::offset_of!(ICoreWebView2Vtbl, add_web_resource_requested) == 55 * PTR);
         assert!(std::mem::offset_of!(ICoreWebView2Vtbl, add_web_resource_requested_filter) == 57 * PTR);
+        assert!(
+            std::mem::offset_of!(ICoreWebView2ControllerVtbl, add_accelerator_key_pressed)
+                == 19 * PTR
+        );
         assert!(std::mem::offset_of!(ICoreWebView2ControllerVtbl, get_core_webview2) == 25 * PTR);
         assert!(std::mem::offset_of!(ICoreWebView2Controller2Vtbl, put_default_background_color) == 27 * PTR);
+        assert!(
+            std::mem::offset_of!(
+                ICoreWebView2AcceleratorKeyPressedEventArgsVtbl,
+                get_key_event_kind
+            ) == 3 * PTR
+        );
+        assert!(
+            std::mem::offset_of!(
+                ICoreWebView2AcceleratorKeyPressedEventArgsVtbl,
+                get_virtual_key
+            ) == 4 * PTR
+        );
+        assert!(
+            std::mem::offset_of!(ICoreWebView2AcceleratorKeyPressedEventArgsVtbl, put_handled)
+                == 8 * PTR
+        );
     };
+
+    #[repr(C)]
+    struct ICoreWebView2AcceleratorKeyPressedEventArgsVtbl {
+        base: IUnknownVtbl,
+        get_key_event_kind: unsafe extern "system" fn(*mut c_void, *mut i32) -> HResult,
+        get_virtual_key: unsafe extern "system" fn(*mut c_void, *mut u32) -> HResult,
+        get_key_event_lparam: *const c_void,
+        get_physical_key_status: *const c_void,
+        get_handled: *const c_void,
+        put_handled: unsafe extern "system" fn(*mut c_void, BOOL) -> HResult,
+    }
 
     #[repr(C)]
     struct ICoreWebView2WebResourceRequestVtbl {
@@ -1616,6 +1661,52 @@ mod win_impl {
             });
             let _ = ((*wv_vtbl).add_web_message_received)(webview, msg_handler, &mut tok);
             com_release(msg_handler);
+
+            // AcceleratorKeyPressed handler: intercept unblockable F8 (console toggle) and
+            // Shift+Esc (emergency NUI focus release) even when WebView2 child HWND holds focus!
+            let parent_hwnd_for_keys = rt_rc.borrow().parent_hwnd;
+            let accel_handler =
+                CallbackHandler::<*mut c_void, *mut c_void>::into_com_ptr(move |_sender, args| {
+                    if args.is_null() {
+                        return S_OK;
+                    }
+                    let args_vtbl = *(args
+                        as *const *const ICoreWebView2AcceleratorKeyPressedEventArgsVtbl);
+                    let mut kind: i32 = -1;
+                    let mut vk: u32 = 0;
+                    if ((*args_vtbl).get_key_event_kind)(args, &mut kind) == S_OK
+                        && ((*args_vtbl).get_virtual_key)(args, &mut vk) == S_OK
+                        && (kind == 0 || kind == 2)
+                    {
+                        const VK_F8: u32 = 0x77;
+                        const VK_ESCAPE: u32 = 0x1B;
+                        const VK_SHIFT: i32 = 0x10;
+                        if vk == VK_F8 {
+                            let _ = ((*args_vtbl).put_handled)(args, 1);
+                            if !parent_hwnd_for_keys.is_null() {
+                                let _ = PostMessageW(
+                                    parent_hwnd_for_keys,
+                                    WM_APP_NUI_F8_TOGGLE,
+                                    0,
+                                    0,
+                                );
+                            }
+                        } else if vk == VK_ESCAPE && (GetKeyState(VK_SHIFT) as u16 & 0x8000) != 0 {
+                            let _ = ((*args_vtbl).put_handled)(args, 1);
+                            if !parent_hwnd_for_keys.is_null() {
+                                let _ = PostMessageW(
+                                    parent_hwnd_for_keys,
+                                    WM_APP_NUI_SHIFT_ESC,
+                                    0,
+                                    0,
+                                );
+                            }
+                        }
+                    }
+                    S_OK
+                });
+            let _ = ((*ctrl_vtbl).add_accelerator_key_pressed)(controller, accel_handler, &mut tok);
+            com_release(accel_handler);
 
             let _ = ((*ctrl_vtbl).put_is_visible)(controller, 1);
             let shell_url = to_wide(VIRTUAL_HOST_SHELL_URL);

@@ -16,11 +16,11 @@ RegisterCommand("me", function(src, args)
         return
     end
     local x, y, z = GetPlayerCoords(src)
-    local tag = "RP #" .. tostring(src)
     if x ~= nil then
         TriggerClientEvent("cta:chat:proximity", -1, src, "me", "* Player #" .. tostring(src) .. " " .. msg, x, y, z, ChatConfig.proximityRadius)
+    elseif src and src > 0 then
+        TriggerClientEvent("cta:ui:chatMessage", src, "RP #" .. tostring(src), "* " .. msg)
     end
-    broadcastChat(tag, "* " .. msg)
 end, false)
 
 RegisterCommand("do", function(src, args)
@@ -30,11 +30,11 @@ RegisterCommand("do", function(src, args)
         return
     end
     local x, y, z = GetPlayerCoords(src)
-    local tag = "DO #" .. tostring(src)
     if x ~= nil then
         TriggerClientEvent("cta:chat:proximity", -1, src, "do", "** " .. msg .. " (( #" .. tostring(src) .. " ))", x, y, z, ChatConfig.proximityRadius)
+    elseif src and src > 0 then
+        TriggerClientEvent("cta:ui:chatMessage", src, "DO #" .. tostring(src), "** " .. msg)
     end
-    broadcastChat(tag, "** " .. msg)
 end, false)
 
 RegisterCommand("ooc", function(src, args)

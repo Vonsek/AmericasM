@@ -76,6 +76,9 @@ local function respawnPlayerAtHospital(playerId, forceInstant)
     end
     local hospital = (entry and entry.hospital) or DeathRespawnConfig.hospitals[1]
     clearDownedState(pid)
+    if type(RevivePlayer) == "function" then
+        RevivePlayer(pid, 100.0)
+    end
     TriggerClientEvent("cta:death:respawnAt", pid, {
         hospitalId = hospital.id,
         label = hospital.label,
@@ -116,15 +119,33 @@ local function markPlayerDowned(playerId, x, y, z)
         bleedoutTimerSecs = DeathRespawnConfig.bleedoutTimerSecs,
         hospitalLabel = hospital.label,
     })
-    -- Broadcast EMS distress ping with coordinates so on-duty paramedics can respond.
+    -- Send EMS distress ping with coordinates ONLY to EMS/admin responders and the downed patient (never -1).
     if IsFiniteDeathCoord(x) and IsFiniteDeathCoord(y) and IsFiniteDeathCoord(z) then
-        TriggerClientEvent("cta:death:emsDistress", -1, {
+        local distress = {
             patientId = pid,
             x = x,
             y = y,
             z = z,
             hospitalLabel = hospital.label,
-        })
+        }
+        local sentToPatient = false
+        if type(GetPlayers) == "function" then
+            local okP, list = pcall(GetPlayers)
+            if okP and type(list) == "table" then
+                for _, rawTarget in ipairs(list) do
+                    local targetPid = parsePlayerId(rawTarget)
+                    if targetPid ~= nil and (targetPid == pid or hasMedicalPermission(targetPid)) then
+                        TriggerClientEvent("cta:death:emsDistress", targetPid, distress)
+                        if targetPid == pid then
+                            sentToPatient = true
+                        end
+                    end
+                end
+            end
+        end
+        if not sentToPatient then
+            TriggerClientEvent("cta:death:emsDistress", pid, distress)
+        end
     end
     TriggerClientEvent(
         "cta:ui:chatMessage",

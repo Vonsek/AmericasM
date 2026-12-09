@@ -308,9 +308,6 @@ local function spawnVehicle(playerId, rawPlate, rawGarageId)
     if not veh.stored then
         return false, "vehicle is already spawned outside"
     end
-    veh.stored = false
-    veh.garageId = garageId
-    persistVehicleState(veh)
     local spot = GarageConfig.garages[garageId]
     local serverNetId = nil
     if type(SpawnServerVehicle) == "function" then
@@ -320,11 +317,15 @@ local function spawnVehicle(playerId, rawPlate, rawGarageId)
             owner_identity = ctaId,
             persist = true,
         })
-        if okSpawn and type(netId) == "number" and netId > 0 then
-            serverNetId = netId
-            spawnedNetIds[veh.plate] = netId
+        if not okSpawn or type(netId) ~= "number" or netId <= 0 then
+            return false, "failed to spawn server vehicle"
         end
+        serverNetId = netId
+        spawnedNetIds[veh.plate] = netId
     end
+    veh.stored = false
+    veh.garageId = garageId
+    persistVehicleState(veh)
     syncGarageSummary(pid, ctaId)
     TriggerClientEvent("cta:garage:spawned", pid, {
         plate = veh.plate,
@@ -359,8 +360,12 @@ local function toggleLock(playerId, rawPlate)
     end
     veh.locked = not veh.locked
     persistVehicleState(veh)
+    local netId = spawnedNetIds[plate]
+    if netId ~= nil then
+        SetStateBag("entity:" .. tostring(netId), "vehicle:locked", veh.locked, true)
+    end
     syncGarageSummary(pid, ctaId)
-    TriggerClientEvent("cta:garage:lockChanged", pid, { plate = plate, locked = veh.locked })
+    TriggerClientEvent("cta:garage:lockChanged", pid, { plate = plate, locked = veh.locked, net_id = netId })
     return true, veh.locked
 end
 
@@ -511,6 +516,10 @@ end)
 AddEventHandler("onResourceStart", function(resName)
     if resName == "americasm-garage" then
         local persisted = initGarageDb()
+        if persisted and type(DbExecute) == "function" then
+            -- Reset any orphaned stored=false vehicles from a prior server run/restart.
+            pcall(DbExecute, "UPDATE res_americasm_garage_vehicles SET stored = 1 WHERE stored = 0", {})
+        end
         GlobalState.garage_addon_enabled = GarageConfig.enabled
         if type(lib) == "table" and type(lib.callback) == "table" and type(lib.callback.register) == "function" then
             lib.callback.register("americasm:garage:list", function(src)

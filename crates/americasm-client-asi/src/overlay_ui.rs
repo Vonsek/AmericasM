@@ -449,6 +449,7 @@ pub enum HitAction {
     FocusDirectConnect,
     ClickConnectButton,
     ClickRefresh,
+    ClickQuit,
     SelectServerRow(usize),
     ToggleFavoriteRow(usize),
     ClickCancelLoading,
@@ -1227,7 +1228,7 @@ impl StandaloneOverlayUi {
         let url = self.masterlist_url.clone();
         let slot_arc = Arc::clone(&self.fetch_slot);
         let _ = std::thread::Builder::new()
-            .name("cta-asi-browser-fetch".to_owned())
+            .name("americasm-browser-fetch".to_owned())
             .spawn(move || {
                 let mut combined = Vec::new();
                 let mut pings_ms: HashMap<String, u32> = HashMap::new();
@@ -1313,7 +1314,9 @@ impl StandaloneOverlayUi {
             self.servers = slot.listings.clone();
             self.server_pings = slot.pings_ms.clone();
             if self.servers.is_empty() {
-                self.status_banner = slot.last_error.clone();
+                self.status_banner = slot.last_error.as_ref().map(|_| {
+                    "Server directory offline — use Direct Connect or LAN".to_owned()
+                });
             } else {
                 self.status_banner = None;
             }
@@ -1562,6 +1565,7 @@ impl StandaloneOverlayUi {
                 None
             }
             HitAction::ClickRefresh => Some(OverlayCommand::RefreshDirectory),
+            HitAction::ClickQuit => Some(OverlayCommand::Quit),
             HitAction::ClickCancelLoading => {
                 self.return_to_browser(Some("Connection cancelled.".to_owned()));
                 Some(OverlayCommand::CancelConnect)
@@ -2256,6 +2260,34 @@ impl StandaloneOverlayUi {
             COL_TEXT_PRIMARY,
         );
         self.hit_rects.push((he_rect, HitAction::ToggleHideEmpty));
+
+        // Sidebar footer: Flat Industrial Exit button.
+        let quit_rect = HitRect::new(pad, (h - 54).max(top_h + 270), inner_w, 38);
+        let quit_bg = if quit_rect.contains(self.cursor_x, self.cursor_y) {
+            COL_DANGER
+        } else {
+            COL_BG_SURFACE
+        };
+        canvas.fill_rect(quit_rect.x, quit_rect.y, quit_rect.w, quit_rect.h, quit_bg);
+        canvas.stroke_rect(
+            quit_rect.x,
+            quit_rect.y,
+            quit_rect.w,
+            quit_rect.h,
+            1,
+            COL_DANGER,
+        );
+        let (q_w, q_h) = OverlayCanvas::measure_text("Exit", OverlayFont::Outfit, 15, 600);
+        canvas.draw_text_styled(
+            quit_rect.x + (quit_rect.w - q_w) / 2,
+            quit_rect.y + (quit_rect.h - q_h) / 2,
+            "Exit",
+            OverlayFont::Outfit,
+            15,
+            600,
+            COL_TEXT_PRIMARY,
+        );
+        self.hit_rects.push((quit_rect, HitAction::ClickQuit));
 
         // Main server catalog table.
         let list_x = sidebar_w + 20;

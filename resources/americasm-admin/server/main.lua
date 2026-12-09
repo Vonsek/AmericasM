@@ -146,6 +146,9 @@ RegisterCommand("kick", function(src, args)
     if reason == "" then
         reason = "Kicked by administrator"
     end
+    if type(DropPlayer) == "function" then
+        DropPlayer(tid, reason)
+    end
     TriggerEvent("cta:admin:kickRequest", tid, reason, src)
     TriggerClientEvent("cta:ui:chatMessage", -1, "Admin", "Player #" .. tostring(tid) .. " kicked: " .. reason)
     recordAdminAction(src, "kick", "#" .. tostring(tid), reason)
@@ -164,6 +167,9 @@ RegisterCommand("ban", function(src, args)
     local reason = joinTail(args, 2)
     if reason == "" then
         reason = "Banned by administrator"
+    end
+    if type(BanPlayer) == "function" then
+        BanPlayer(tid, reason)
     end
     TriggerEvent("cta:admin:banRequest", tid, reason, src)
     TriggerClientEvent("cta:ui:chatMessage", -1, "Admin", "Player #" .. tostring(tid) .. " banned: " .. reason)
@@ -184,6 +190,34 @@ RegisterCommand("givecash", function(src, args)
     local amt = math.floor(amount)
     if amt == 0 then
         replyAdmin(src, "Amount must be non-zero.")
+        return
+    end
+    local adjusted = false
+    local errMsg = nil
+    if amt > 0 and type(AddPlayerMoney) == "function" then
+        local ok, res = pcall(AddPlayerMoney, tid, "cash", amt)
+        adjusted = ok and res == true
+        if not adjusted then
+            errMsg = tostring(res)
+        end
+    elseif amt < 0 and type(RemovePlayerMoney) == "function" then
+        local ok, res = pcall(RemovePlayerMoney, tid, "cash", -amt)
+        adjusted = ok and res == true
+        if not adjusted then
+            errMsg = tostring(res)
+        end
+    elseif type(exports) == "table" and exports["americasm-economy"] ~= nil then
+        local econ = exports["americasm-economy"]
+        if amt > 0 and type(econ.AddMoney) == "function" then
+            local ok, res = pcall(econ.AddMoney, econ, tid, "cash", amt)
+            adjusted = ok and res == true
+        elseif amt < 0 and type(econ.RemoveMoney) == "function" then
+            local ok, res = pcall(econ.RemoveMoney, econ, tid, "cash", -amt)
+            adjusted = ok and res == true
+        end
+    end
+    if not adjusted then
+        replyAdmin(src, "Failed to adjust cash for #" .. tostring(tid) .. (errMsg and (": " .. errMsg) or "."))
         return
     end
     TriggerEvent("cta:admin:giveCashRequest", tid, amt, src)

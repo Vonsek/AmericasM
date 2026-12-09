@@ -3415,3 +3415,215 @@ GlobalState.del_ped_ok = DeleteServerPed(GlobalState.temp_ped)
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn v2_qa_drop_player_ban_player_and_consecutive_watchdog_strikes() {
+    use americasm_scripting::ServerWorldOp;
+
+    let root = std::env::temp_dir().join(format!(
+        "americasm_lua_qa_fixes_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let admin_dir = root.join("qa-admin-ops");
+    fs::create_dir_all(admin_dir.join("server")).unwrap();
+    fs::write(
+        admin_dir.join("resource.toml"),
+        r#"
+[resource]
+api_version = 2
+name = "qa-admin-ops"
+version = "1.0.0"
+
+[scripts]
+server = ["server/main.lua"]
+"#,
+    )
+    .unwrap();
+    fs::write(
+        admin_dir.join("server/main.lua"),
+        r#"
+assert(DropPlayer(7, "Rule violation") == true)
+assert(BanPlayer(9, "Cheating") == true)
+assert(DropPlayer(0, "invalid") == false)
+"#,
+    )
+    .unwrap();
+
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+    let bundle = ResourceBundle::load_from_dir(&admin_dir).unwrap();
+    rt.load_resource(&bundle, &host).unwrap();
+    let ops = host.drain_world_ops();
+    assert!(ops.iter().any(|op| matches!(
+        op,
+        ServerWorldOp::DropPlayer { target_id, reason }
+            if *target_id == PlayerId(7) && reason == "Rule violation"
+    )));
+    assert!(ops.iter().any(|op| matches!(
+        op,
+        ServerWorldOp::BanPlayer { target_id, reason }
+            if *target_id == PlayerId(9) && reason == "Cheating"
+    )));
+
+    // Watchdog consecutive-strike quarantine test:
+    // Use a very small soft budget (1 us) so a tiny finite loop finishes cleanly (no Lua hook abort)
+    // while exceeding `hard_budget_us`. Ticks 1 & 2 MUST NOT quarantine; tick 3 MUST quarantine!
+    let spike_dir = root.join("qa-spike");
+    fs::create_dir_all(spike_dir.join("server")).unwrap();
+    fs::write(
+        spike_dir.join("resource.toml"),
+        r#"
+[resource]
+api_version = 2
+name = "qa-spike"
+version = "1.0.0"
+
+[scripts]
+server = ["server/main.lua"]
+"#,
+    )
+    .unwrap();
+    fs::write(
+        spike_dir.join("server/main.lua"),
+        r#"
+local total = 0
+OnTick(function()
+    -- Short finite loop (~10-40 us): completes cleanly without hitting the 10k-instruction hook!
+    for i = 1, 200 do
+        total = total + i
+    end
+end)
+"#,
+    )
+    .unwrap();
+    let spike_cfg = LuaSandboxConfig {
+        hard_budget_us: 1,
+        ..LuaSandboxConfig::default()
+    };
+    let mut spike_rt = LuaScriptRuntime::new(ScriptSide::Server, spike_cfg);
+    let spike_bundle = ResourceBundle::load_from_dir(&spike_dir).unwrap();
+    spike_rt.load_resource(&spike_bundle, &host).unwrap();
+
+    // Strike 1: warning only, NOT quarantined.
+    assert!(spike_rt.tick(33, &host).is_ok());
+    assert!(!spike_rt.is_quarantined("qa-spike"), "single transient spike must not quarantine");
+    // Strike 2: warning only, NOT quarantined.
+    assert!(spike_rt.tick(33, &host).is_ok());
+    assert!(!spike_rt.is_quarantined("qa-spike"), "2nd strike must not quarantine yet");
+    // Strike 3: consecutive strikes reached -> quarantined!
+    let err3 = spike_rt.tick(33, &host);
+    assert!(matches!(err3, Err(ScriptError::WatchdogTimeout { .. })));
+    assert!(spike_rt.is_quarantined("qa-spike"), "3rd consecutive strike must quarantine");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn v2_qa_permissions_setgroup_escalation_block_and_jobs_select_auth_block() {
+    let repo_resources = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("resources");
+
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+    let mut loaded_bundles: std::collections::BTreeMap<String, ResourceBundle> =
+        std::collections::BTreeMap::new();
+
+    for res_name in ["americasm-lib", "americasm-permissions", "americasm-jobs-starter"] {
+        let mut bundle = ResourceBundle::load_from_dir(&repo_resources.join(res_name)).unwrap();
+        bundle.resolve_imports_from(&loaded_bundles).unwrap();
+        host.register_resource_capabilities(
+            res_name,
+            bundle.manifest.resource.api_version,
+            bundle.manifest.capabilities,
+        );
+        rt.load_resource(&bundle, &host).unwrap();
+        loaded_bundles.insert(res_name.to_owned(), bundle);
+        rt.dispatch_event(
+            &ScriptEvent {
+                name: "onResourceStart".to_owned(),
+                source: None,
+                args: vec![ScriptValue::Str(res_name.to_owned())],
+            },
+            &host,
+        )
+        .unwrap();
+    }
+
+    // 1. Console (src = 0) assigns player #1 = owner, player #2 = admin, player #3 = user.
+    rt.dispatch_command_checked(PlayerId::NONE, true, "setgroup", &["1".into(), "owner".into()], "/setgroup 1 owner", &host).unwrap();
+    rt.dispatch_command_checked(PlayerId::NONE, true, "setgroup", &["2".into(), "admin".into()], "/setgroup 2 admin", &host).unwrap();
+    rt.dispatch_command_checked(PlayerId::NONE, true, "setgroup", &["3".into(), "user".into()], "/setgroup 3 user", &host).unwrap();
+
+    // Admin (#2) MUST NOT be able to promote self to owner or demote owner (#1).
+    rt.dispatch_command_checked(PlayerId(2), true, "setgroup", &["2".into(), "owner".into()], "/setgroup 2 owner", &host).unwrap();
+    rt.dispatch_command_checked(PlayerId(2), true, "setgroup", &["1".into(), "user".into()], "/setgroup 1 user", &host).unwrap();
+    assert_eq!(
+        rt.call_export("americasm-permissions", "GetGroup", vec![ScriptValue::Int(2)], &host).unwrap(),
+        ScriptValue::Str("admin".to_owned()),
+        "admin must never self-escalate to owner"
+    );
+    assert_eq!(
+        rt.call_export("americasm-permissions", "GetGroup", vec![ScriptValue::Int(1)], &host).unwrap(),
+        ScriptValue::Str("owner".to_owned()),
+        "admin must never demote owner"
+    );
+    // Admin (#2) CAN promote user (#3) to mod (rank 80 > 10 and 80 > 50).
+    rt.dispatch_command_checked(PlayerId(2), true, "setgroup", &["3".into(), "mod".into()], "/setgroup 3 mod", &host).unwrap();
+    assert_eq!(
+        rt.call_export("americasm-permissions", "GetGroup", vec![ScriptValue::Int(3)], &host).unwrap(),
+        ScriptValue::Str("mod".to_owned())
+    );
+
+    // 2. Jobs select RPC auth: unprivileged user (#4) can self-select "delivery", NOT "police".
+    let (rpc_ok_police, police_res) = rt
+        .dispatch_server_callback(
+            PlayerId(4),
+            101,
+            "americasm:jobs:select",
+            vec![ScriptValue::Str("police".to_owned())],
+            &host,
+        )
+        .unwrap();
+    assert!(rpc_ok_police);
+    assert!(
+        format!("{police_res:?}").contains("\"ok\": Bool(false)"),
+        "unprivileged police selection must return ok=false: {police_res:?}"
+    );
+    let job_after_police = rt
+        .call_export("americasm-jobs-starter", "GetPlayerJob", vec![ScriptValue::Int(4)], &host)
+        .unwrap();
+    assert!(
+        !format!("{job_after_police:?}").contains("\"police\""),
+        "unprivileged player must not self-assign police via americasm:jobs:select: {job_after_police:?}"
+    );
+
+    let (rpc_ok_delivery, delivery_res) = rt
+        .dispatch_server_callback(
+            PlayerId(4),
+            102,
+            "americasm:jobs:select",
+            vec![ScriptValue::Str("delivery".to_owned())],
+            &host,
+        )
+        .unwrap();
+    assert!(rpc_ok_delivery);
+    assert!(
+        format!("{delivery_res:?}").contains("\"ok\": Bool(true)"),
+        "public delivery selection must return ok=true: {delivery_res:?}"
+    );
+    let job_after_delivery = rt
+        .call_export("americasm-jobs-starter", "GetPlayerJob", vec![ScriptValue::Int(4)], &host)
+        .unwrap();
+    assert!(
+        format!("{job_after_delivery:?}").contains("\"delivery\""),
+        "public self-selection of delivery must succeed: {job_after_delivery:?}"
+    );
+}
