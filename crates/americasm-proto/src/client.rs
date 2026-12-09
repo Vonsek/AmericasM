@@ -829,6 +829,58 @@ impl ClientTransport {
         self.server_info.server_profile
     }
 
+    /// Periodic unblocked keepalive & RTT probe interval.
+    pub fn send_keepalive_heartbeat(&mut self, now: Instant) -> bool {
+        if self.status != ConnectionStatus::Connected || !self.is_encrypted() {
+            return false;
+        }
+        if now.saturating_duration_since(self.last_ping_sent) < KEEPALIVE_INTERVAL {
+            return false;
+        }
+        self.last_ping_sent = now;
+        let nonce = self.next_ping_nonce;
+        self.next_ping_nonce = self.next_ping_nonce.wrapping_add(1).max(1);
+        let pkt = self.reliable.build_unreliable(UnreliableMsg::Keepalive {
+            nonce,
+            client_time_ms: self.elapsed_ms_u32(now),
+        });
+        let sent = self.send_packet(&pkt).is_ok();
+        if self.reliable.needs_ack() {
+            for ack_pkt in self.reliable.build_all_pending_acks() {
+                let _ = self.send_packet(&ack_pkt);
+            }
+        }
+        sent
+    }
+
+    /// Returns `true` when the LMP2 handshake has verified `ServerChallenge` and sent `ClientAuth`.
+    pub fn is_authenticating(&self) -> bool {
+        matches!(self.handshake, HandshakeState::SentAuth { .. })
+    }
+
+    /// Returns the server's advertised tick rate in Hz (e.g. `25`).
+    pub fn server_tick_hz(&self) -> u16 {
+        self.server_info.tick_rate_hz
+    }
+
+    /// Estimates recent downlink packet loss percentage (`0.0..=100.0`) from the 64-tick
+    /// snapshot receive window (`rx_tick_bits`). Returns `0.0` when disconnected or before
+    /// enough snapshots have arrived.
+    pub fn packet_loss_pct(&self) -> f32 {
+        if self.status != ConnectionStatus::Connected || self.last_rx_snapshot_tick < 4 {
+            return 0.0;
+        }
+        let window = (self.last_rx_snapshot_tick as usize).min(64);
+        let mask: u64 = if window >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << window) - 1
+        };
+        let received = (self.rx_tick_bits & mask).count_ones() as usize;
+        let lost = window.saturating_sub(received);
+        ((lost as f32) * 100.0 / (window as f32)).clamp(0.0, 100.0)
+    }
+
     pub fn rx_packets_per_sec(&self) -> u32 {
         self.rx_packets_per_sec
     }

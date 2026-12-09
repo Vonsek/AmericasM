@@ -12,12 +12,16 @@
 //! - `#4CA3E8` focus / active tab highlight
 //! - `#38B261` online / active voice status indicator
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use americasm_browser::{LanScanner, ServerFilter, fetch_masterlist_servers, filter_listings};
-use americasm_proto::{ServerListing, VoiceRange, normalize_server_endpoint};
+use americasm_browser::{
+    LanScanner, ServerBrowserStore, ServerFilter, fetch_masterlist_servers, filter_listings,
+    ping_server_udp,
+};
+use americasm_proto::{ServerListing, ServerProfile, VoiceRange, normalize_server_endpoint};
 
 /// Logical font family used by the standalone Design #2 overlay renderer.
 #[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
@@ -93,6 +97,7 @@ pub enum BrowserTab {
     Public,
     Whitelisted,
     Favorites,
+    Recent,
 }
 
 impl BrowserTab {
@@ -102,37 +107,297 @@ impl BrowserTab {
             Self::Public => "Public",
             Self::Whitelisted => "Whitelisted",
             Self::Favorites => "Favorites",
+            Self::Recent => "Recent",
         }
     }
 }
 
-/// 4-stage Custom Loading Screen progress model.
+/// 5-stage Flat Industrial connection progress model:
+/// `Resolving -> Connecting -> Authenticating -> Syncing Resources (X/Y) -> Entering Leonida`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum LoadingStage {
-    SecuringSession = 1,
-    VerifyingIdentity = 2,
-    SyncingWorld = 3,
-    EnteringWorld = 4,
+    Resolving = 1,
+    Connecting = 2,
+    Authenticating = 3,
+    SyncingResources = 4,
+    EnteringLeonida = 5,
 }
 
 impl LoadingStage {
+    pub const fn step_index(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Resolving => "Resolving",
+            Self::Connecting => "Connecting",
+            Self::Authenticating => "Authenticating",
+            Self::SyncingResources => "Syncing Resources",
+            Self::EnteringLeonida => "Entering Leonida",
+        }
+    }
+
     pub const fn label(self) -> &'static str {
         match self {
-            Self::SecuringSession => "1/4  Securing LMP2 AEAD Session",
-            Self::VerifyingIdentity => "2/4  Verifying Identity & Resources",
-            Self::SyncingWorld => "3/4  Synchronizing World State",
-            Self::EnteringWorld => "4/4  Entering World",
+            Self::Resolving => "1/5  Resolving Server Address",
+            Self::Connecting => "2/5  Connecting via LMP2 UDP",
+            Self::Authenticating => "3/5  Authenticating Session",
+            Self::SyncingResources => "4/5  Syncing Resources",
+            Self::EnteringLeonida => "5/5  Entering Leonida",
+        }
+    }
+
+    pub fn label_with_progress(self, synced: usize, total: usize) -> String {
+        match self {
+            Self::SyncingResources if total > 0 => {
+                format!("4/5  Syncing Resources ({}/{})", synced.min(total), total)
+            }
+            _ => self.label().to_owned(),
         }
     }
 
     pub const fn progress_pct(self) -> u8 {
         match self {
-            Self::SecuringSession => 25,
-            Self::VerifyingIdentity => 55,
-            Self::SyncingWorld => 82,
-            Self::EnteringWorld => 100,
+            Self::Resolving => 16,
+            Self::Connecting => 36,
+            Self::Authenticating => 58,
+            Self::SyncingResources => 82,
+            Self::EnteringLeonida => 100,
         }
     }
+
+    pub fn progress_pct_with_resources(self, synced: usize, total: usize) -> u8 {
+        match self {
+            Self::SyncingResources if total > 0 => {
+                let frac = (synced.min(total) * 24) / total;
+                (68 + frac).min(94) as u8
+            }
+            _ => self.progress_pct(),
+        }
+    }
+}
+
+/// Unexpected disconnect / server-restart recovery card shown over the Startup Browser.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DisconnectCard {
+    pub endpoint: String,
+    pub server_name: String,
+    pub reason: String,
+}
+
+/// Pure, unit-tested Direct-Connect & F8 `connect` address sanitizer.
+///
+/// - Trims whitespace and surrounding quotes.
+/// - Strips `connect `, `join `, `americasm://`, `http://`, `https://`, and trailing `/`.
+/// - Detects & fixes accidental double-paste (e.g.
+///   `"136.148.214.244connect 136.148.214.244"` -> `"136.148.214.244"`,
+///   `"136.148.214.244136.148.214.244"` -> `"136.148.214.244"`).
+/// - Validates IPv4 / IPv6 / hostname + optional `:port` (`1..=65535`) and returns crisp
+///   human-readable errors on malformed input.
+pub fn sanitize_connect_address(raw: &str) -> Result<String, String> {
+    let mut s = strip_connect_prefixes(raw);
+    if s.is_empty() {
+        return Err("Enter a server address (e.g. play.americasm.tech or 127.0.0.1:30120).".to_owned());
+    }
+
+    // 1. Detect accidental double-paste separated by `connect`, scheme, or whitespace
+    //    (e.g. "136.148.214.244connect 136.148.214.244" or "136.148.214.244 136.148.214.244").
+    s = collapse_double_paste(&s);
+
+    // Strip any trailing slash after collapse (e.g. "http://play.americasm.tech/").
+    while let Some(stripped) = s.strip_suffix('/') {
+        s = stripped.trim().to_owned();
+    }
+    if s.is_empty() {
+        return Err("Enter a server address (e.g. play.americasm.tech or 127.0.0.1:30120).".to_owned());
+    }
+    if s.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!(
+            "Invalid server address '{s}': unexpected spaces or control characters."
+        ));
+    }
+
+    validate_host_and_optional_port(&s)?;
+    Ok(s)
+}
+
+fn strip_connect_prefixes(raw: &str) -> String {
+    let mut s = raw
+        .trim()
+        .trim_matches(|c| matches!(c, '"' | '\'' | '`'))
+        .trim()
+        .to_owned();
+    loop {
+        let lower = s.to_ascii_lowercase();
+        let next = if lower.starts_with("connect ") || lower.starts_with("connect\t") {
+            s[7..].trim()
+        } else if lower.starts_with("join ") || lower.starts_with("join\t") {
+            s[4..].trim()
+        } else if lower.starts_with("americasm://") {
+            s[12..].trim()
+        } else if lower.starts_with("https://") {
+            s[8..].trim()
+        } else if lower.starts_with("http://") {
+            s[7..].trim()
+        } else {
+            break;
+        };
+        s = next
+            .trim_matches(|c| matches!(c, '"' | '\'' | '`'))
+            .trim()
+            .to_owned();
+    }
+    while let Some(stripped) = s.strip_suffix('/') {
+        s = stripped.trim().to_owned();
+    }
+    s
+}
+
+fn collapse_double_paste(input: &str) -> String {
+    let mut cur = input.to_owned();
+    for _ in 0..3 {
+        let lower = cur.to_ascii_lowercase();
+        // Check embedded duplicate command/scheme markers inside the string.
+        let mut collapsed = None;
+        for marker in ["connect ", "join ", "americasm://", "https://", "http://"] {
+            if let Some(pos) = lower.find(marker)
+                && pos > 0
+            {
+                let left = strip_connect_prefixes(&cur[..pos]);
+                let right = strip_connect_prefixes(&cur[pos..]);
+                if !left.is_empty() && left.eq_ignore_ascii_case(&right) {
+                    collapsed = Some(left);
+                    break;
+                }
+            }
+        }
+        if let Some(next) = collapsed {
+            cur = next;
+            continue;
+        }
+
+        // Check whitespace-separated duplicate paste (e.g. "1.2.3.4 1.2.3.4").
+        if let Some((a, b)) = cur.split_once(char::is_whitespace) {
+            let left = strip_connect_prefixes(a);
+            let right = strip_connect_prefixes(b);
+            if !left.is_empty() && left.eq_ignore_ascii_case(&right) {
+                cur = left;
+                continue;
+            }
+        }
+
+        // Check exact adjacent concatenation (e.g. "136.148.214.244136.148.214.244").
+        if cur.len() >= 6 && cur.len().is_multiple_of(2) {
+            let half = cur.len() / 2;
+            if cur.is_char_boundary(half) {
+                let left = &cur[..half];
+                let right = &cur[half..];
+                if left.eq_ignore_ascii_case(right)
+                    && validate_host_and_optional_port(left).is_ok()
+                {
+                    cur = left.to_owned();
+                    continue;
+                }
+            }
+        }
+        break;
+    }
+    cur
+}
+
+fn validate_host_and_optional_port(s: &str) -> Result<(), String> {
+    if s.len() > 253 {
+        return Err("Server address is too long (maximum 253 characters).".to_owned());
+    }
+    if s.contains('/') || s.contains('?') || s.contains('#') || s.contains('@') {
+        return Err(format!(
+            "Invalid server address '{s}': remove any URL path, query, or credentials."
+        ));
+    }
+
+    let (host, port_opt) = if let Some(rest) = s.strip_prefix('[') {
+        let Some(end) = rest.find(']') else {
+            return Err(format!(
+                "Invalid IPv6 address '{s}': missing closing ']'."
+            ));
+        };
+        let ipv6_host = &rest[..end];
+        if ipv6_host.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(format!("Invalid IPv6 address '[{ipv6_host}]'."));
+        }
+        let after = &rest[end + 1..];
+        let port = if after.is_empty() {
+            None
+        } else if let Some(p) = after.strip_prefix(':') {
+            Some(p)
+        } else {
+            return Err(format!("Invalid server address '{s}': expected ':port' after ']'."));
+        };
+        (ipv6_host, port)
+    } else if let Some((h, p)) = s.rsplit_once(':') {
+        if h.contains(':') {
+            return Err(format!(
+                "Wrap IPv6 addresses in brackets, e.g. '[{s}]:30120'."
+            ));
+        }
+        (h, Some(p))
+    } else {
+        (s, None)
+    };
+
+    if let Some(port_str) = port_opt {
+        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!(
+                "Invalid port '{port_str}' (expected a number between 1 and 65535)."
+            ));
+        }
+        let port: u16 = port_str.parse().map_err(|_| {
+            format!("Invalid port '{port_str}' (expected a number between 1 and 65535).")
+        })?;
+        if port == 0 {
+            return Err("Invalid port '0' (expected a number between 1 and 65535).".to_owned());
+        }
+    }
+
+    if host.is_empty() {
+        return Err("Server hostname or IP cannot be empty.".to_owned());
+    }
+
+    // Bracketed IPv6 already validated above.
+    if s.starts_with('[') {
+        return Ok(());
+    }
+
+    // If every character is a digit or '.', enforce strict IPv4 format (`a.b.c.d`, 0..=255).
+    if host.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        if host.parse::<std::net::Ipv4Addr>().is_err() {
+            return Err(format!(
+                "Invalid IPv4 address '{host}' (expected four 0-255 octets, e.g. 127.0.0.1)."
+            ));
+        }
+        return Ok(());
+    }
+
+    // DNS hostname validation: labels of `[a-zA-Z0-9-]`, no empty labels, no leading/trailing `-`.
+    if host.starts_with('.') || host.ends_with('.') || host.contains("..") {
+        return Err(format!("Invalid server hostname '{host}'."));
+    }
+    for label in host.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(format!(
+                "Invalid server hostname '{host}': contains unsupported characters."
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Clickable UI bounding box in canvas pixel coordinates.
@@ -187,6 +452,9 @@ pub enum HitAction {
     SelectServerRow(usize),
     ToggleFavoriteRow(usize),
     ClickCancelLoading,
+    ClickReconnectLast,
+    ClickDismissDisconnectCard,
+    ClickExportDiagnostics,
     CreatorPrevModel,
     CreatorNextModel,
     CreatorSubmit,
@@ -210,6 +478,8 @@ pub enum OverlayCommand {
         name: String,
         ped_model: u64,
     },
+    /// Exports a redacted `americasm-diag-<timestamp>.txt` into `<data-mp>\` and copies its path.
+    ExportDiagnostics,
     /// Unblockable `Shift+Esc` emergency escape hatch releasing WebView2 NUI focus & cursor.
     EmergencyReleaseNuiFocus,
     /// Game client window moved or resized (`WM_SIZE` / `WM_MOVE`) -> resize WebView2 child HWND.
@@ -291,6 +561,12 @@ pub struct InWorldHudSnapshot {
     pub player_count: usize,
     pub max_players: u16,
     pub rtt_ms: u32,
+    pub packet_loss_pct: f32,
+    pub server_tick_hz: u16,
+    pub active_remote_peds: u32,
+    pub active_remote_vehicles: u32,
+    pub active_remote_props: u32,
+    pub fps: u32,
     pub local_nickname: String,
     pub cash: Option<i64>,
     pub bank: Option<i64>,
@@ -564,10 +840,11 @@ impl OverlayCanvas {
     }
 }
 
-/// Shared background directory fetch state (masterlist HTTPS/HTTP + LAN UDP).
+/// Shared background directory fetch state (masterlist HTTPS/HTTP + LAN UDP + Ping probes).
 #[derive(Default)]
 struct DirectoryFetchSlot {
     listings: Vec<ServerListing>,
+    pings_ms: HashMap<String, u32>,
     fetching: bool,
     last_error: Option<String>,
     revision: u64,
@@ -586,9 +863,15 @@ pub struct StandaloneOverlayUi {
     pub scroll_offset: usize,
     pub favorites: HashSet<String>,
     pub servers: Vec<ServerListing>,
+    pub server_pings: HashMap<String, u32>,
+    pub browser_store: ServerBrowserStore,
     pub loading_server_name: String,
     pub loading_endpoint: String,
     pub loading_stage: LoadingStage,
+    pub loading_started_at: Option<Instant>,
+    pub loading_resource_synced: usize,
+    pub loading_resource_total: usize,
+    pub disconnect_card: Option<DisconnectCard>,
     pub chat_open: bool,
     pub chat_input: String,
     pub chat_select_all: bool,
@@ -602,6 +885,7 @@ pub struct StandaloneOverlayUi {
     pub console_scroll: usize,
     pub cached_status_summary: String,
     pub resmon_hud_open: bool,
+    pub netgraph_open: bool,
     pub cached_resmon_entries: Vec<ResmonEntryRender>,
     pub scoreboard_open: bool,
     pub creator_open: bool,
@@ -635,9 +919,15 @@ impl StandaloneOverlayUi {
             scroll_offset: 0,
             favorites: HashSet::new(),
             servers: Vec::new(),
+            server_pings: HashMap::new(),
+            browser_store: ServerBrowserStore::new(),
             loading_server_name: String::new(),
             loading_endpoint: String::new(),
-            loading_stage: LoadingStage::SecuringSession,
+            loading_stage: LoadingStage::Resolving,
+            loading_started_at: None,
+            loading_resource_synced: 0,
+            loading_resource_total: 0,
+            disconnect_card: None,
             chat_open: false,
             chat_input: String::new(),
             chat_select_all: false,
@@ -654,6 +944,7 @@ impl StandaloneOverlayUi {
             cached_status_summary: "STATUS: DISCONNECTED | PING: 0 MS | ID: 0 | VOICE: OFF"
                 .to_owned(),
             resmon_hud_open: false,
+            netgraph_open: false,
             cached_resmon_entries: Vec::new(),
             scoreboard_open: false,
             creator_open: false,
@@ -672,6 +963,28 @@ impl StandaloneOverlayUi {
             fetch_slot: Arc::new(Mutex::new(DirectoryFetchSlot::default())),
             last_fetch_revision: 0,
         }
+    }
+
+    /// Loads persisted Favorites & Recent Servers from `<data-mp>\known_servers.json`
+    /// (never touching Singleplayer `data\`).
+    pub fn configure_known_servers_path(&mut self, path: &Path) {
+        self.browser_store = ServerBrowserStore::load_or_empty(path);
+        self.favorites = self.browser_store.favorite_endpoints();
+    }
+
+    /// Records a server connection in `<data-mp>\known_servers.json` recent history.
+    pub fn record_recent_server(&mut self, endpoint: &str, name: &str, profile: ServerProfile) {
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs())
+            .max(1);
+        let norm = normalize_server_endpoint(endpoint);
+        if norm.is_empty() {
+            return;
+        }
+        self.browser_store
+            .record_connect(&norm, name, profile, now_unix);
+        self.favorites = self.browser_store.favorite_endpoints();
     }
 
     /// Returns `true` when mouse cursor should be shown and game input consumed.
@@ -802,13 +1115,17 @@ impl StandaloneOverlayUi {
         };
         match verb.to_ascii_lowercase().as_str() {
             "connect" | "join" => {
-                let endpoint = normalize_server_endpoint(rest);
-                if endpoint.is_empty() {
-                    self.push_console_log("USAGE: CONNECT <HOST[:PORT]>");
-                    return None;
-                }
+                let sanitized = match sanitize_connect_address(rest) {
+                    Ok(addr) => addr,
+                    Err(err) => {
+                        self.push_console_log(format!("CONNECT ERROR: {err}"));
+                        return None;
+                    }
+                };
+                let endpoint = normalize_server_endpoint(&sanitized);
                 self.push_console_log(format!("CONNECTING TO {endpoint}..."));
                 self.console_open = false;
+                self.record_recent_server(&endpoint, &endpoint, ServerProfile::default());
                 self.begin_loading(&endpoint, &endpoint);
                 Some(OverlayCommand::Connect {
                     server_name: endpoint.clone(),
@@ -828,6 +1145,20 @@ impl StandaloneOverlayUi {
                 let line = self.cached_status_summary.clone();
                 self.push_console_log(line);
                 None
+            }
+            "netgraph" => {
+                match rest.to_ascii_lowercase().as_str() {
+                    "on" | "1" | "show" => self.netgraph_open = true,
+                    "off" | "0" | "hide" => self.netgraph_open = false,
+                    _ => self.netgraph_open = !self.netgraph_open,
+                }
+                let state_str = if self.netgraph_open { "ON" } else { "OFF" };
+                self.push_console_log(format!("NETGRAPH TELEMETRY: {state_str}"));
+                None
+            }
+            "diag" | "diagnostics" => {
+                self.push_console_log("EXPORTING REDACTED DIAGNOSTICS REPORT...");
+                Some(OverlayCommand::ExportDiagnostics)
             }
             "resmon" => {
                 match rest.to_ascii_lowercase().as_str() {
@@ -868,7 +1199,7 @@ impl StandaloneOverlayUi {
             }
             "help" => {
                 self.push_console_log(
-                    "COMMANDS: CONNECT <HOST> | JOIN <HOST> | DISCONNECT | STATUS | RESMON [ON|OFF] | SAY <MSG> | CLEAR | QUIT",
+                    "COMMANDS: CONNECT <HOST> | DISCONNECT | STATUS | NETGRAPH [ON|OFF] | RESMON [ON|OFF] | DIAG | SAY <MSG> | CLEAR | QUIT",
                 );
                 None
             }
@@ -899,6 +1230,7 @@ impl StandaloneOverlayUi {
             .name("cta-asi-browser-fetch".to_owned())
             .spawn(move || {
                 let mut combined = Vec::new();
+                let mut pings_ms: HashMap<String, u32> = HashMap::new();
                 let mut err_msg = None;
                 let mut masterlist_count = 0usize;
                 match fetch_masterlist_servers(&url, Duration::from_secs(3)) {
@@ -922,6 +1254,7 @@ impl StandaloneOverlayUi {
                     }
                     for entry in lan.entries() {
                         let ep = entry.addr.to_string();
+                        pings_ms.insert(normalize_server_endpoint(&ep).to_ascii_lowercase(), entry.rtt_ms);
                         if !combined
                             .iter()
                             .any(|s| s.endpoint.eq_ignore_ascii_case(&ep))
@@ -940,6 +1273,16 @@ impl StandaloneOverlayUi {
                         }
                     }
                 }
+                // Probe UDP ping for up to 16 non-LAN servers with a short 220 ms timeout each.
+                for srv in combined.iter().take(16) {
+                    let key = normalize_server_endpoint(&srv.endpoint).to_ascii_lowercase();
+                    if pings_ms.contains_key(&key) {
+                        continue;
+                    }
+                    if let Ok(res) = ping_server_udp(&srv.endpoint, Duration::from_millis(220)) {
+                        pings_ms.insert(key, res.rtt_ms);
+                    }
+                }
                 match &err_msg {
                     Some(err) => crate::diag_log::log(
                         "masterlist",
@@ -952,6 +1295,7 @@ impl StandaloneOverlayUi {
                 }
                 if let Ok(mut slot) = slot_arc.lock() {
                     slot.listings = combined;
+                    slot.pings_ms = pings_ms;
                     slot.last_error = err_msg;
                     slot.fetching = false;
                     slot.revision = slot.revision.wrapping_add(1);
@@ -967,6 +1311,7 @@ impl StandaloneOverlayUi {
         if slot.revision != self.last_fetch_revision {
             self.last_fetch_revision = slot.revision;
             self.servers = slot.listings.clone();
+            self.server_pings = slot.pings_ms.clone();
             if self.servers.is_empty() {
                 self.status_banner = slot.last_error.clone();
             } else {
@@ -987,6 +1332,68 @@ impl StandaloneOverlayUi {
     }
 
     pub fn visible_servers(&self) -> Vec<ServerListing> {
+        if self.tab == BrowserTab::Recent {
+            let mut recent_out = Vec::new();
+            for saved in self.browser_store.recent_history(32) {
+                let norm_ep = normalize_server_endpoint(&saved.endpoint).to_ascii_lowercase();
+                if let Some(live) = self.servers.iter().find(|s| {
+                    normalize_server_endpoint(&s.endpoint).eq_ignore_ascii_case(&norm_ep)
+                }) {
+                    recent_out.push(live.clone());
+                } else {
+                    recent_out.push(ServerListing {
+                        server_id: format!("recent:{norm_ep}"),
+                        name: if saved.name.trim().is_empty() {
+                            saved.endpoint.clone()
+                        } else {
+                            saved.name.clone()
+                        },
+                        endpoint: saved.endpoint.clone(),
+                        profile: saved.profile,
+                        players: 0,
+                        max_players: saved.profile.default_max_players(),
+                        tags: vec!["recent".to_owned()],
+                        last_seen_unix: saved.last_connected_unix,
+                    });
+                }
+            }
+            if self.hide_full {
+                recent_out.retain(|s| s.players < s.max_players);
+            }
+            if self.hide_empty {
+                recent_out.retain(|s| s.players > 0);
+            }
+            return recent_out;
+        }
+
+        let mut merged = self.servers.clone();
+        if self.tab == BrowserTab::Favorites {
+            for saved in self.browser_store.favorites() {
+                let norm_ep = normalize_server_endpoint(&saved.endpoint).to_ascii_lowercase();
+                if !merged.iter().any(|s| {
+                    normalize_server_endpoint(&s.endpoint).eq_ignore_ascii_case(&norm_ep)
+                }) {
+                    merged.push(ServerListing {
+                        server_id: format!("fav:{norm_ep}"),
+                        name: if saved.name.trim().is_empty() {
+                            saved.endpoint.clone()
+                        } else {
+                            saved.name.clone()
+                        },
+                        endpoint: saved.endpoint.clone(),
+                        profile: saved.profile,
+                        players: 0,
+                        max_players: saved.profile.default_max_players(),
+                        tags: vec!["favorite".to_owned()],
+                        last_seen_unix: saved.last_connected_unix,
+                    });
+                }
+            }
+        }
+        let mut fav_keys = self.favorites.clone();
+        for f in &self.favorites {
+            fav_keys.insert(normalize_server_endpoint(f).to_ascii_lowercase());
+        }
         let filter = ServerFilter {
             query: String::new(),
             profile: None,
@@ -994,11 +1401,11 @@ impl StandaloneOverlayUi {
             hide_full: self.hide_full,
             hide_empty: self.hide_empty,
         };
-        let mut list = filter_listings(&self.servers, &filter, &self.favorites);
+        let mut list = filter_listings(&merged, &filter, &fav_keys);
         match self.tab {
             BrowserTab::Public => list.retain(|s| !s.is_whitelisted()),
             BrowserTab::Whitelisted => list.retain(ServerListing::is_whitelisted),
-            BrowserTab::All | BrowserTab::Favorites => {}
+            BrowserTab::All | BrowserTab::Favorites | BrowserTab::Recent => {}
         }
         list
     }
@@ -1011,7 +1418,11 @@ impl StandaloneOverlayUi {
         } else {
             name.trim().to_owned()
         };
-        self.loading_stage = LoadingStage::SecuringSession;
+        self.loading_stage = LoadingStage::Resolving;
+        self.loading_started_at = Some(Instant::now());
+        self.loading_resource_synced = 0;
+        self.loading_resource_total = 0;
+        self.disconnect_card = None;
         self.direct_connect_focused = false;
         self.chat_open = false;
     }
@@ -1022,17 +1433,66 @@ impl StandaloneOverlayUi {
         }
     }
 
+    pub fn set_loading_resource_progress(&mut self, synced: usize, total: usize) {
+        self.loading_resource_synced = synced;
+        self.loading_resource_total = total;
+        if self.screen == OverlayScreen::Loading && total > 0 {
+            self.loading_stage = LoadingStage::SyncingResources;
+        }
+    }
+
     pub fn enter_world(&mut self) {
         self.screen = OverlayScreen::InWorld;
+        self.loading_started_at = None;
+        self.disconnect_card = None;
         self.direct_connect_focused = false;
         self.chat_open = false;
     }
 
     pub fn return_to_browser(&mut self, reason: Option<String>) {
         self.screen = OverlayScreen::StartupBrowser;
+        self.loading_started_at = None;
+        self.disconnect_card = None;
         self.chat_open = false;
         self.scoreboard_open = false;
+        self.creator_open = false;
         self.status_banner = reason;
+    }
+
+    /// Shows the Flat Industrial Reconnect / Back to Browser recovery card on unexpected disconnect.
+    pub fn show_disconnect_card(
+        &mut self,
+        endpoint: String,
+        server_name: String,
+        reason: String,
+    ) {
+        self.screen = OverlayScreen::StartupBrowser;
+        self.loading_started_at = None;
+        self.chat_open = false;
+        self.scoreboard_open = false;
+        self.creator_open = false;
+        self.status_banner = Some(reason.clone());
+        let ep = if endpoint.trim().is_empty() {
+            self.loading_endpoint.clone()
+        } else {
+            normalize_server_endpoint(&endpoint)
+        };
+        let name = if server_name.trim().is_empty() {
+            if self.loading_server_name.is_empty() {
+                ep.clone()
+            } else {
+                self.loading_server_name.clone()
+            }
+        } else {
+            server_name
+        };
+        if !ep.is_empty() {
+            self.disconnect_card = Some(DisconnectCard {
+                endpoint: ep,
+                server_name: name,
+                reason,
+            });
+        }
     }
 
     /// Handles mouse move for crisp hover highlighting.
@@ -1106,12 +1566,37 @@ impl StandaloneOverlayUi {
                 self.return_to_browser(Some("Connection cancelled.".to_owned()));
                 Some(OverlayCommand::CancelConnect)
             }
+            HitAction::ClickReconnectLast => {
+                let card = self.disconnect_card.take()?;
+                self.record_recent_server(&card.endpoint, &card.server_name, ServerProfile::default());
+                self.begin_loading(&card.endpoint, &card.server_name);
+                Some(OverlayCommand::Connect {
+                    endpoint: card.endpoint,
+                    server_name: card.server_name,
+                })
+            }
+            HitAction::ClickDismissDisconnectCard => {
+                self.disconnect_card = None;
+                None
+            }
+            HitAction::ClickExportDiagnostics => {
+                self.push_console_log("EXPORTING REDACTED DIAGNOSTICS REPORT...");
+                Some(OverlayCommand::ExportDiagnostics)
+            }
             HitAction::ToggleFavoriteRow(row_idx) => {
                 let visible = self.visible_servers();
                 if let Some(srv) = visible.get(row_idx) {
-                    let key = srv.endpoint.to_ascii_lowercase();
-                    if !self.favorites.remove(&key) {
+                    let norm = normalize_server_endpoint(&srv.endpoint);
+                    let key = norm.to_ascii_lowercase();
+                    let now_fav = self
+                        .browser_store
+                        .toggle_favorite(&norm, &srv.name, srv.profile);
+                    if now_fav {
                         self.favorites.insert(key);
+                        self.favorites.insert(srv.endpoint.to_ascii_lowercase());
+                    } else {
+                        self.favorites.remove(&key);
+                        self.favorites.remove(&srv.endpoint.to_ascii_lowercase());
                     }
                 }
                 None
@@ -1128,6 +1613,8 @@ impl StandaloneOverlayUi {
                 if is_double {
                     let endpoint = normalize_server_endpoint(&srv.endpoint);
                     let name = srv.name.clone();
+                    let profile = srv.profile;
+                    self.record_recent_server(&endpoint, &name, profile);
                     self.begin_loading(&endpoint, &name);
                     return Some(OverlayCommand::Connect {
                         endpoint,
@@ -1169,30 +1656,42 @@ impl StandaloneOverlayUi {
     }
 
     /// Submits the currently focused Direct Connect endpoint (or selected server row) using
-    /// portless [`normalize_server_endpoint`].
+    /// [`sanitize_connect_address`] and portless [`normalize_server_endpoint`].
     pub fn submit_connect(&mut self) -> Option<OverlayCommand> {
         let raw = self.direct_connect.trim();
-        let (endpoint, name) = if !raw.is_empty() {
-            let norm = normalize_server_endpoint(raw);
-            if norm.is_empty() {
-                self.status_banner = Some("Enter a valid server address.".to_owned());
-                return None;
-            }
-            let display = self
+        let (endpoint, name, profile) = if !raw.is_empty() {
+            let clean = match sanitize_connect_address(raw) {
+                Ok(c) => c,
+                Err(err) => {
+                    self.status_banner = Some(err);
+                    return None;
+                }
+            };
+            self.direct_connect = clean.clone();
+            let norm = normalize_server_endpoint(&clean);
+            let (display, prof) = self
                 .servers
                 .iter()
                 .find(|s| normalize_server_endpoint(&s.endpoint).eq_ignore_ascii_case(&norm))
-                .map_or_else(|| norm.clone(), |s| s.name.clone());
-            (norm, display)
+                .map_or_else(
+                    || (norm.clone(), ServerProfile::default()),
+                    |s| (s.name.clone(), s.profile),
+                );
+            (norm, display, prof)
         } else if let Some(idx) = self.selected_row {
             let visible = self.visible_servers();
             let srv = visible.get(idx)?;
-            (normalize_server_endpoint(&srv.endpoint), srv.name.clone())
+            (
+                normalize_server_endpoint(&srv.endpoint),
+                srv.name.clone(),
+                srv.profile,
+            )
         } else {
             self.status_banner = Some("Select a server or enter an address.".to_owned());
             return None;
         };
 
+        self.record_recent_server(&endpoint, &name, profile);
         self.begin_loading(&endpoint, &name);
         Some(OverlayCommand::Connect {
             endpoint,
@@ -1416,7 +1915,7 @@ impl StandaloneOverlayUi {
         }
     }
 
-    fn render_console_overlay(&self, canvas: &mut OverlayCanvas) {
+    fn render_console_overlay(&mut self, canvas: &mut OverlayCanvas) {
         let w = canvas.width as i32;
         let h = canvas.height as i32;
         let panel_h = (h / 2).clamp(220, 480).min(h);
@@ -1449,7 +1948,10 @@ impl StandaloneOverlayUi {
         for (i, line) in self.console_logs[start..end].iter().enumerate() {
             let color = if line.starts_with("> ") {
                 COL_ACCENT_BLUE
-            } else if line.starts_with("UNKNOWN") || line.starts_with("USAGE:") {
+            } else if line.starts_with("UNKNOWN")
+                || line.starts_with("USAGE:")
+                || line.starts_with("CONNECT ERROR:")
+            {
                 COL_STATUS_WARN
             } else {
                 COL_TEXT_PRIMARY
@@ -1466,16 +1968,47 @@ impl StandaloneOverlayUi {
             );
         }
 
-        // Bottom prompt bar (`#171A21`) + `#2E3A4B` 2px bottom border.
+        // Bottom prompt bar (`#171A21`) + clickable Export Diagnostics footer button + `#2E3A4B` border.
         let prompt_y = panel_h - prompt_h;
         canvas.fill_rect(0, prompt_y, w, prompt_h, COL_CONSOLE_PROMPT_BG);
         canvas.fill_rect(0, prompt_y, w, 1, COL_CONSOLE_BORDER);
         canvas.fill_rect(0, panel_h - 2, w, 2, COL_CONSOLE_BORDER);
+
+        let diag_btn_w = 166;
+        let diag_btn_h = 24;
+        let diag_btn = HitRect::new(w - diag_btn_w - 12, prompt_y + 5, diag_btn_w, diag_btn_h);
+        let diag_bg = if diag_btn.contains(self.cursor_x, self.cursor_y) {
+            COL_BG_HOVER
+        } else {
+            COL_BG_ROW_ALT
+        };
+        canvas.fill_rect(diag_btn.x, diag_btn.y, diag_btn.w, diag_btn.h, diag_bg);
+        canvas.stroke_rect(
+            diag_btn.x,
+            diag_btn.y,
+            diag_btn.w,
+            diag_btn.h,
+            1,
+            COL_CONSOLE_BORDER,
+        );
+        let (dw, dh) = OverlayCanvas::measure_text("Export Diagnostics", OverlayFont::Consolas, 12, 600);
+        canvas.draw_text_styled(
+            diag_btn.x + (diag_btn.w - dw) / 2,
+            diag_btn.y + (diag_btn.h - dh) / 2,
+            "Export Diagnostics",
+            OverlayFont::Consolas,
+            12,
+            600,
+            COL_TEXT_PRIMARY,
+        );
+        self.hit_rects
+            .push((diag_btn, HitAction::ClickExportDiagnostics));
+
         let prompt = format!("> {}_", self.console_input);
         canvas.draw_text_clipped(
             14,
             prompt_y + 9,
-            (w - 28).max(0),
+            (w - diag_btn_w - 36).max(40),
             &prompt,
             OverlayFont::Consolas,
             14,
@@ -1507,13 +2040,14 @@ impl StandaloneOverlayUi {
             COL_TEXT_PRIMARY,
         );
 
-        // Top clickable tabs (`All` / `Public` / `Whitelisted` / `Favorites`).
+        // Top clickable tabs (`All` / `Public` / `Whitelisted` / `Favorites` / `Recent`).
         let mut tab_x = 188;
         for tab in [
             BrowserTab::All,
             BrowserTab::Public,
             BrowserTab::Whitelisted,
             BrowserTab::Favorites,
+            BrowserTab::Recent,
         ] {
             let label = tab.label();
             let (tw, th) = OverlayCanvas::measure_text(label, OverlayFont::Outfit, 16, 600);
@@ -1743,7 +2277,16 @@ impl StandaloneOverlayUi {
             COL_TEXT_MUTED,
         );
         canvas.draw_text_styled(
-            list_x + list_w - 220,
+            list_x + list_w - 332,
+            hdr_ty,
+            "Ping",
+            OverlayFont::Outfit,
+            14,
+            600,
+            COL_TEXT_MUTED,
+        );
+        canvas.draw_text_styled(
+            list_x + list_w - 238,
             hdr_ty,
             "Players",
             OverlayFont::Outfit,
@@ -1752,9 +2295,18 @@ impl StandaloneOverlayUi {
             COL_TEXT_MUTED,
         );
         canvas.draw_text_styled(
-            list_x + list_w - 100,
+            list_x + list_w - 134,
             hdr_ty,
             "Access",
+            OverlayFont::Outfit,
+            14,
+            600,
+            COL_TEXT_MUTED,
+        );
+        canvas.draw_text_styled(
+            list_x + list_w - 42,
+            hdr_ty,
+            "Fav",
             OverlayFont::Outfit,
             14,
             600,
@@ -1816,7 +2368,7 @@ impl StandaloneOverlayUi {
                 canvas.draw_text_clipped(
                     row_rect.x + 28,
                     row_ty,
-                    (list_w - 260).max(40),
+                    (list_w - 372).max(40),
                     display_name,
                     OverlayFont::Outfit,
                     16,
@@ -1824,9 +2376,28 @@ impl StandaloneOverlayUi {
                     COL_TEXT_PRIMARY,
                 );
 
+                // Ping badge (`XX ms` or `--`)
+                let norm_key = normalize_server_endpoint(&srv.endpoint).to_ascii_lowercase();
+                let ping_opt = self.server_pings.get(&norm_key).copied();
+                let (ping_str, ping_col) = match ping_opt {
+                    Some(ms) if ms <= 80 => (format!("{ms} ms"), COL_STATUS_ONLINE),
+                    Some(ms) if ms <= 160 => (format!("{ms} ms"), COL_HEALTH_MID),
+                    Some(ms) => (format!("{ms} ms"), COL_DANGER),
+                    None => ("-- ms".to_owned(), COL_TEXT_MUTED),
+                };
+                canvas.draw_text_styled(
+                    row_rect.x + list_w - 332,
+                    row_ty,
+                    &ping_str,
+                    OverlayFont::Outfit,
+                    14,
+                    600,
+                    ping_col,
+                );
+
                 let players_str = format!("{}/{}", srv.players, srv.max_players);
                 canvas.draw_text_styled(
-                    row_rect.x + list_w - 220,
+                    row_rect.x + list_w - 238,
                     row_ty,
                     &players_str,
                     OverlayFont::Outfit,
@@ -1834,18 +2405,16 @@ impl StandaloneOverlayUi {
                     500,
                     COL_TEXT_PRIMARY,
                 );
-                let access = if srv.is_whitelisted() {
-                    "Whitelist"
+                let is_lan = srv.tags.iter().any(|t| t.eq_ignore_ascii_case("lan"));
+                let (access, access_col) = if is_lan {
+                    ("LAN", COL_ACCENT_BLUE)
+                } else if srv.is_whitelisted() {
+                    ("Whitelist", COL_STATUS_WARN)
                 } else {
-                    "Public"
-                };
-                let access_col = if srv.is_whitelisted() {
-                    COL_STATUS_WARN
-                } else {
-                    COL_STATUS_ONLINE
+                    ("Public", COL_STATUS_ONLINE)
                 };
                 canvas.draw_text_styled(
-                    row_rect.x + list_w - 100,
+                    row_rect.x + list_w - 134,
                     row_ty,
                     access,
                     OverlayFont::Outfit,
@@ -1854,18 +2423,44 @@ impl StandaloneOverlayUi {
                     access_col,
                 );
 
+                // Clickable Favorite toggle (`[*]` gold when favorited, `[ ]` muted otherwise).
+                let is_fav = self.favorites.contains(&norm_key)
+                    || self.favorites.contains(&srv.endpoint.to_ascii_lowercase());
+                let fav_rect = HitRect::new(row_rect.x + list_w - 44, row_rect.y + 7, 32, 26);
+                let fav_bg = if fav_rect.contains(self.cursor_x, self.cursor_y) {
+                    COL_BG_ROW_ALT
+                } else {
+                    bg
+                };
+                canvas.fill_rect(fav_rect.x, fav_rect.y, fav_rect.w, fav_rect.h, fav_bg);
+                canvas.draw_text_styled(
+                    fav_rect.x + 5,
+                    fav_rect.y + 5,
+                    if is_fav { "[*]" } else { "[ ]" },
+                    OverlayFont::Consolas,
+                    12,
+                    700,
+                    if is_fav { COL_HEALTH_MID } else { COL_TEXT_MUTED },
+                );
+
                 self.hit_rects
                     .push((row_rect, HitAction::SelectServerRow(slot)));
+                self.hit_rects
+                    .push((fav_rect, HitAction::ToggleFavoriteRow(slot)));
             }
         }
 
         // Bottom status strip.
         let foot_y = h - 30;
         canvas.fill_rect(sidebar_w, foot_y, w - sidebar_w, 30, COL_BG_SURFACE);
-        let footer = format!(
-            "Directory: {}   |   LMP2 AEAD Encrypted",
-            self.masterlist_url
-        );
+        let footer = if let Some(ref banner) = self.status_banner {
+            format!("{banner}   |   LMP2 AEAD Encrypted")
+        } else {
+            format!(
+                "Directory: {}   |   LMP2 AEAD Encrypted",
+                self.masterlist_url
+            )
+        };
         let (_, foot_h) = OverlayCanvas::measure_text(&footer, OverlayFont::Outfit, 14, 500);
         canvas.draw_text_clipped(
             sidebar_w + 16,
@@ -1875,8 +2470,121 @@ impl StandaloneOverlayUi {
             OverlayFont::Outfit,
             14,
             500,
-            COL_TEXT_MUTED,
+            if self.status_banner.is_some() {
+                COL_STATUS_WARN
+            } else {
+                COL_TEXT_MUTED
+            },
         );
+
+        // Unexpected disconnect / server restart recovery card (Reconnect / Back to Browser).
+        if let Some(card) = self.disconnect_card.clone() {
+            let cw = 480.min(w - 40).max(320);
+            let ch = 210;
+            let cx = (w - cw) / 2;
+            let cy = (h - ch) / 2;
+
+            canvas.fill_rect(cx, cy, cw, ch, COL_BG_APP);
+            canvas.fill_rect(cx, cy, cw, 40, COL_BG_SURFACE);
+            canvas.stroke_rect(cx, cy, cw, ch, 2, COL_BORDER);
+            canvas.fill_rect(cx, cy, cw, 3, COL_STATUS_WARN);
+
+            canvas.draw_text_styled(
+                cx + 20,
+                cy + 12,
+                "Disconnected from Server",
+                OverlayFont::Outfit,
+                17,
+                700,
+                COL_TEXT_PRIMARY,
+            );
+            canvas.draw_text_clipped(
+                cx + 20,
+                cy + 56,
+                cw - 40,
+                &card.server_name,
+                OverlayFont::Outfit,
+                18,
+                600,
+                COL_TEXT_PRIMARY,
+            );
+            canvas.draw_text_clipped(
+                cx + 20,
+                cy + 88,
+                cw - 40,
+                &card.reason,
+                OverlayFont::Outfit,
+                14,
+                500,
+                COL_TEXT_MUTED,
+            );
+
+            let btn_y = cy + ch - 54;
+            let btn_h = 36;
+            let recon_rect = HitRect::new(cx + 20, btn_y, 170, btn_h);
+            let recon_bg = if recon_rect.contains(self.cursor_x, self.cursor_y) {
+                COL_ACCENT_GREEN_HOVER
+            } else {
+                COL_ACCENT_GREEN
+            };
+            canvas.fill_rect(
+                recon_rect.x,
+                recon_rect.y,
+                recon_rect.w,
+                recon_rect.h,
+                recon_bg,
+            );
+            let (rw, rh) = OverlayCanvas::measure_text("Reconnect", OverlayFont::Outfit, 15, 600);
+            canvas.draw_text_styled(
+                recon_rect.x + (recon_rect.w - rw) / 2,
+                recon_rect.y + (recon_rect.h - rh) / 2,
+                "Reconnect",
+                OverlayFont::Outfit,
+                15,
+                600,
+                COL_TEXT_PRIMARY,
+            );
+
+            let back_rect = HitRect::new(cx + cw - 190, btn_y, 170, btn_h);
+            let back_bg = if back_rect.contains(self.cursor_x, self.cursor_y) {
+                COL_BG_HOVER
+            } else {
+                COL_BG_ROW_ALT
+            };
+            canvas.fill_rect(
+                back_rect.x,
+                back_rect.y,
+                back_rect.w,
+                back_rect.h,
+                back_bg,
+            );
+            canvas.stroke_rect(
+                back_rect.x,
+                back_rect.y,
+                back_rect.w,
+                back_rect.h,
+                1,
+                COL_BORDER,
+            );
+            let (bw, bh) =
+                OverlayCanvas::measure_text("Back to Browser", OverlayFont::Outfit, 15, 600);
+            canvas.draw_text_styled(
+                back_rect.x + (back_rect.w - bw) / 2,
+                back_rect.y + (back_rect.h - bh) / 2,
+                "Back to Browser",
+                OverlayFont::Outfit,
+                15,
+                600,
+                COL_TEXT_PRIMARY,
+            );
+
+            // Replace hit_rects so modal captures all clicks cleanly until dismissed.
+            self.hit_rects.clear();
+            self.hit_rects
+                .push((recon_rect, HitAction::ClickReconnectLast));
+            self.hit_rects
+                .push((back_rect, HitAction::ClickDismissDisconnectCard));
+        }
     }
 
     fn render_loading_screen(&mut self, canvas: &mut OverlayCanvas) {
@@ -1885,8 +2593,8 @@ impl StandaloneOverlayUi {
 
         let w = canvas.width as i32;
         let h = canvas.height as i32;
-        let card_w = (w / 2).clamp(420, 620);
-        let card_h = 250;
+        let card_w = (w / 2).clamp(480, 680);
+        let card_h = 330;
         let cx = (w - card_w) / 2;
         let cy = (h - card_h) / 2;
 
@@ -1895,16 +2603,33 @@ impl StandaloneOverlayUi {
 
         canvas.draw_text_styled(
             cx + 24,
-            cy + 24,
+            cy + 22,
             "Connecting to Server",
             OverlayFont::Outfit,
             14,
             600,
             COL_TEXT_MUTED,
         );
+
+        // Live elapsed timer on top-right of the connection card.
+        let elapsed_secs = self
+            .loading_started_at
+            .map_or(0, |t| t.elapsed().as_secs());
+        let elapsed_str = format!("Elapsed {:02}:{:02}", elapsed_secs / 60, elapsed_secs % 60);
+        let (ew, _) = OverlayCanvas::measure_text(&elapsed_str, OverlayFont::Consolas, 13, 600);
+        canvas.draw_text_styled(
+            cx + card_w - ew - 24,
+            cy + 23,
+            &elapsed_str,
+            OverlayFont::Consolas,
+            13,
+            600,
+            COL_TEXT_MUTED,
+        );
+
         canvas.draw_text_clipped(
             cx + 24,
-            cy + 50,
+            cy + 46,
             (card_w - 48).max(0),
             &self.loading_server_name,
             OverlayFont::Outfit,
@@ -1912,28 +2637,77 @@ impl StandaloneOverlayUi {
             700,
             COL_TEXT_PRIMARY,
         );
+
+        let stage_label = self
+            .loading_stage
+            .label_with_progress(self.loading_resource_synced, self.loading_resource_total);
         canvas.draw_text_clipped(
             cx + 24,
-            cy + 94,
+            cy + 86,
             (card_w - 48).max(0),
-            self.loading_stage.label(),
+            &stage_label,
             OverlayFont::Outfit,
             16,
-            500,
+            600,
             COL_ACCENT_BLUE,
         );
 
         // Flat `#5B8E1C` progress bar (0 gradients!).
         let bar_x = cx + 24;
-        let bar_y = cy + 132;
+        let bar_y = cy + 118;
         let bar_w = card_w - 48;
-        let bar_h = 18;
+        let bar_h = 16;
         canvas.fill_rect(bar_x, bar_y, bar_w, bar_h, COL_BG_ROW_ALT);
-        let fill_w = (bar_w * i32::from(self.loading_stage.progress_pct())) / 100;
+        let pct = self.loading_stage.progress_pct_with_resources(
+            self.loading_resource_synced,
+            self.loading_resource_total,
+        );
+        let fill_w = (bar_w * i32::from(pct)) / 100;
         canvas.fill_rect(bar_x, bar_y, fill_w, bar_h, COL_ACCENT_GREEN);
 
+        // Step-by-step Flat Industrial stage list.
+        let steps = [
+            LoadingStage::Resolving,
+            LoadingStage::Connecting,
+            LoadingStage::Authenticating,
+            LoadingStage::SyncingResources,
+            LoadingStage::EnteringLeonida,
+        ];
+        let cur_idx = self.loading_stage.step_index();
+        for (i, st) in steps.iter().enumerate() {
+            let sy = cy + 148 + (i as i32) * 23;
+            let idx = st.step_index();
+            let (tag, col) = if idx < cur_idx {
+                ("[OK]", COL_STATUS_ONLINE)
+            } else if idx == cur_idx {
+                ("[>>]", COL_ACCENT_BLUE)
+            } else {
+                ("[  ]", COL_TEXT_MUTED)
+            };
+            let text = if *st == LoadingStage::SyncingResources && self.loading_resource_total > 0 {
+                format!(
+                    "{tag}  {} ({}/{})",
+                    st.short_label(),
+                    self.loading_resource_synced.min(self.loading_resource_total),
+                    self.loading_resource_total
+                )
+            } else {
+                format!("{tag}  {}", st.short_label())
+            };
+            canvas.draw_text_clipped(
+                cx + 24,
+                sy,
+                (card_w - 48).max(0),
+                &text,
+                OverlayFont::Consolas,
+                13,
+                if idx == cur_idx { 700 } else { 400 },
+                col,
+            );
+        }
+
         // Clickable Cancel button.
-        let cancel_rect = HitRect::new(cx + card_w - 144, cy + card_h - 56, 120, 36);
+        let cancel_rect = HitRect::new(cx + card_w - 144, cy + card_h - 52, 120, 34);
         let cancel_bg = if cancel_rect.contains(self.cursor_x, self.cursor_y) {
             COL_BG_HOVER
         } else {
@@ -1966,6 +2740,54 @@ impl StandaloneOverlayUi {
         );
         self.hit_rects
             .push((cancel_rect, HitAction::ClickCancelLoading));
+    }
+
+    /// Renders a compact Flat Industrial `netgraph` corner strip in the bottom-right corner
+    /// (zero gradients), showing Ping, Packet Loss %, Server Tick Hz, Active Remote Entities, and FPS.
+    fn render_netgraph_strip(&self, canvas: &mut OverlayCanvas, hud: &InWorldHudSnapshot) {
+        let w = canvas.width as i32;
+        let h = canvas.height as i32;
+        let loss = if hud.packet_loss_pct.is_finite() {
+            hud.packet_loss_pct.clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        let line = format!(
+            "NET  PING {}ms | LOSS {:.1}% | TICK {}Hz | P:{} V:{} O:{} | FPS {}",
+            hud.rtt_ms,
+            loss,
+            hud.server_tick_hz,
+            hud.active_remote_peds,
+            hud.active_remote_vehicles,
+            hud.active_remote_props,
+            hud.fps,
+        );
+        let (tw, th) = OverlayCanvas::measure_text(&line, OverlayFont::Consolas, 12, 600);
+        let strip_w = (tw + 24).clamp(320, (w - 40).max(320));
+        let strip_h = 28;
+        let sx = (w - strip_w - 20).max(20);
+        let sy = (h - strip_h - 20).max(20);
+
+        canvas.fill_rect(sx, sy, strip_w, strip_h, COL_BG_APP);
+        canvas.stroke_rect(sx, sy, strip_w, strip_h, 1, COL_CONSOLE_BORDER);
+        let indicator_col = if hud.rtt_ms > 180 || loss >= 5.0 {
+            COL_DANGER
+        } else if hud.rtt_ms > 90 || loss >= 1.0 {
+            COL_STATUS_WARN
+        } else {
+            COL_STATUS_ONLINE
+        };
+        canvas.fill_rect(sx, sy, 3, strip_h, indicator_col);
+        canvas.draw_text_clipped(
+            sx + 10,
+            sy + (strip_h - th) / 2,
+            (strip_w - 18).max(20),
+            &line,
+            OverlayFont::Consolas,
+            12,
+            600,
+            COL_TEXT_PRIMARY,
+        );
     }
 
     /// Renders a crisp Flat Industrial resmon HUD strip in the top-left corner (zero gradients).
@@ -2072,6 +2894,11 @@ impl StandaloneOverlayUi {
         // 0b. Flat Industrial Resmon HUD Strip (toggled via F8 `resmon` command, zero gradients).
         if self.resmon_hud_open {
             self.render_resmon_hud_strip(canvas, hud);
+        }
+
+        // 0c. Flat Industrial Netgraph Telemetry Strip (toggled via F8 `netgraph` command, zero gradients).
+        if self.netgraph_open {
+            self.render_netgraph_strip(canvas, hud);
         }
 
         // 1. Top-Right Cash / Bank Money HUD (state-bag driven; hidden if economy off).

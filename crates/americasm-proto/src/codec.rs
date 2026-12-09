@@ -1019,6 +1019,7 @@ fn encode_reliable(w: &mut Writer<'_>, msg: &ReliableMsg) -> Result<(), CodecErr
             w.u8(u8::from(env.freeze_clock));
             w.f32(env.population_density)?;
             w.u8(u8::from(env.server_controls_population));
+            w.u8(u8::from(env.enable_wanted_police));
         }
         ReliableMsg::CharacterCreate(req) => {
             w.u8(TAG_CHARACTER_CREATE);
@@ -1276,6 +1277,11 @@ fn decode_reliable(r: &mut Reader<'_>) -> Result<ReliableMsg, CodecError> {
             freeze_clock: r.u8()? != 0,
             population_density: r.f32()?,
             server_controls_population: r.u8()? != 0,
+            enable_wanted_police: if r.remaining() > 0 {
+                r.u8()? != 0
+            } else {
+                false
+            },
         })),
         TAG_CHARACTER_CREATE => Ok(ReliableMsg::CharacterCreate(CharacterCreateRequest {
             appearance: decode_character_appearance(r)?,

@@ -633,3 +633,50 @@ fn v2_4_resmon_live_logs_db_fallback_and_builtin_localhost_webpanel_setup() {
     server.shutdown();
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn v2_polish_step7_wanted_police_replicates_via_world_env_and_global_state_bag() {
+    use americasm_proto::{BagTarget, BagValue, ClientTransport, ConnectionStatus, PlayerIdentity};
+    use americasm_server::{Server, ServerConfig};
+
+    for expected in [false, true] {
+        let mut server = Server::bind(ServerConfig {
+            bind: "127.0.0.1:0".to_owned(),
+            enable_wanted_police: expected,
+            ..ServerConfig::default()
+        })
+        .expect("bind server");
+        let addr = server.local_addr().to_string();
+
+        let mut client = ClientTransport::new();
+        client.set_identity(PlayerIdentity::generate().unwrap());
+        client.connect(&addr, "Tester", 0x1234).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            server.step(Instant::now());
+            let _ = client.poll();
+            if client.status() == ConnectionStatus::Connected
+                && client
+                    .get_state_bag(BagTarget::Global, "world:wanted_police")
+                    .is_some()
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(client.status(), ConnectionStatus::Connected);
+        assert_eq!(
+            client.world_env().enable_wanted_police,
+            expected,
+            "WorldEnvState.enable_wanted_police must replicate {expected}"
+        );
+        assert_eq!(
+            client.get_state_bag(BagTarget::Global, "world:wanted_police"),
+            Some(&BagValue::Bool(expected)),
+            "GlobalState['world:wanted_police'] must replicate {expected}"
+        );
+        client.disconnect("done");
+        server.shutdown();
+    }
+}

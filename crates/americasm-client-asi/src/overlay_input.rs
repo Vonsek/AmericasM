@@ -5,7 +5,7 @@
 //! - All FFI callbacks wrapped inside [`americasm_hook::ffi_guard`].
 //! - Restores original `WndProc` and cursor visibility cleanly on [`uninstall_wndproc_hook`].
 
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
 use std::time::Instant;
 
 use crate::overlay_ui::{OverlayCommand, OverlayScreen, StandaloneOverlayUi};
@@ -16,9 +16,12 @@ pub const MAX_CLIPBOARD_PASTE_LEN: usize = 256;
 /// Win32 message & virtual-key constants shared between live `WndProc` and unit tests.
 pub const WM_MOVE: u32 = 0x0003;
 pub const WM_SIZE: u32 = 0x0005;
+pub const WM_KILLFOCUS: u32 = 0x0008;
 pub const WM_KEYDOWN: u32 = 0x0100;
 pub const WM_KEYUP: u32 = 0x0101;
 pub const WM_CHAR: u32 = 0x0102;
+pub const WM_SYSKEYDOWN: u32 = 0x0104;
+pub const WM_SYSKEYUP: u32 = 0x0105;
 pub const WM_MOUSEMOVE: u32 = 0x0200;
 pub const WM_LBUTTONDOWN: u32 = 0x0201;
 pub const WM_LBUTTONUP: u32 = 0x0202;
@@ -68,6 +71,17 @@ pub fn sanitize_clipboard_text(raw: &str, max_len: usize) -> String {
 pub struct InputTracker {
     pub ctrl_held: bool,
     pub shift_held: bool,
+    /// Suppresses the trailing `WM_CHAR('t')` emitted right after pressing `T` to open chat.
+    pub skip_next_char: bool,
+}
+
+impl InputTracker {
+    /// Clears all tracked modifier flags so Alt+Tab or overlay close can never leave stuck keys.
+    pub fn reset_modifiers(&mut self) {
+        self.ctrl_held = false;
+        self.shift_held = false;
+        self.skip_next_char = false;
+    }
 }
 
 /// Result of dispatching a Win32 window message into the standalone overlay UI.
@@ -208,6 +222,19 @@ where
     let nui_mouse_blocks_game = !capturing && nui.has_focus && nui.has_cursor && !nui.keep_input;
     let nui_key_blocks_game = !capturing && nui.has_focus && !nui.keep_input;
     match msg {
+        WM_KILLFOCUS => {
+            tracker.reset_modifiers();
+            InputDispatchResult::default()
+        }
+        WM_SYSKEYDOWN | WM_SYSKEYUP => {
+            if msg == WM_SYSKEYUP {
+                tracker.reset_modifiers();
+            }
+            InputDispatchResult {
+                consumed: capturing || nui_key_blocks_game,
+                command: None,
+            }
+        }
         WM_SIZE => {
             let lw = (lparam & 0xFFFF) as u32;
             let lh = ((lparam >> 16) & 0xFFFF) as u32;
@@ -283,6 +310,9 @@ where
             // UNBLOCKABLE ESCAPE HATCH #1: F8 console ALWAYS fires before WebView2 focus gating!
             if vk == VK_F8 {
                 ui.toggle_console();
+                if !ui.console_open {
+                    tracker.reset_modifiers();
+                }
                 return InputDispatchResult {
                     consumed: true,
                     command: None,
@@ -290,6 +320,7 @@ where
             }
             // UNBLOCKABLE ESCAPE HATCH #2: Shift+Esc ALWAYS releases NUI focus before WebView2 gating!
             if tracker.shift_held && vk == VK_ESCAPE {
+                tracker.reset_modifiers();
                 return InputDispatchResult {
                     consumed: true,
                     command: Some(OverlayCommand::EmergencyReleaseNuiFocus),
@@ -350,6 +381,9 @@ where
                 }
                 if vk == VK_ESCAPE {
                     let command = ui.on_escape();
+                    if !ui.captures_input() {
+                        tracker.reset_modifiers();
+                    }
                     return InputDispatchResult {
                         consumed: true,
                         command,
@@ -374,6 +408,7 @@ where
                     ui.chat_open = true;
                     ui.chat_input.clear();
                     ui.chat_select_all = false;
+                    tracker.skip_next_char = true;
                     return InputDispatchResult {
                         consumed: true,
                         command: None,
@@ -420,6 +455,13 @@ where
             }
         }
         WM_CHAR => {
+            if tracker.skip_next_char {
+                tracker.skip_next_char = false;
+                return InputDispatchResult {
+                    consumed: true,
+                    command: None,
+                };
+            }
             if !capturing {
                 return InputDispatchResult {
                     consumed: nui_key_blocks_game,
@@ -448,6 +490,7 @@ where
 static SUBCLASSED_HWND: AtomicIsize = AtomicIsize::new(0);
 static ORIGINAL_WNDPROC: AtomicIsize = AtomicIsize::new(0);
 static CURSOR_FORCED_VISIBLE: AtomicBool = AtomicBool::new(false);
+static CURSOR_SHOW_BALANCE: AtomicI32 = AtomicI32::new(0);
 
 /// Returns `true` if a Win32 `WndProc` subclass is currently installed.
 pub fn is_wndproc_hooked() -> bool {
@@ -498,8 +541,55 @@ pub fn read_clipboard_text() -> Option<String> {
     None
 }
 
+/// Copies UTF-16 text into the Windows clipboard (`CF_UNICODETEXT`), returning `true` on success.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub fn write_clipboard_text(text: &str) -> bool {
+    use windows_sys::Win32::Foundation::GlobalFree;
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+
+    const CF_UNICODETEXT: u32 = 13;
+
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let bytes_len = wide.len().saturating_mul(std::mem::size_of::<u16>());
+    // SAFETY: standard Win32 clipboard ownership transfer via GlobalAlloc(GMEM_MOVEABLE).
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return false;
+        }
+        let _ = EmptyClipboard();
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes_len);
+        if hmem.is_null() {
+            let _ = CloseClipboard();
+            return false;
+        }
+        let dst = GlobalLock(hmem) as *mut u16;
+        if dst.is_null() {
+            let _ = GlobalFree(hmem);
+            let _ = CloseClipboard();
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+        let _ = GlobalUnlock(hmem);
+        let ok = !SetClipboardData(CF_UNICODETEXT, hmem).is_null();
+        if !ok {
+            let _ = GlobalFree(hmem);
+        }
+        let _ = CloseClipboard();
+        ok
+    }
+}
+
+#[cfg(not(all(windows, target_arch = "x86_64")))]
+pub fn write_clipboard_text(_text: &str) -> bool {
+    false
+}
+
 /// Keeps the Windows cursor visible when the standalone overlay needs pointer interaction
-/// and restores balanced `ShowCursor` state when closed or detaching.
+/// and restores the exact balanced `ShowCursor` display count when closed or detaching
+/// (preventing stuck visible cursors).
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub fn sync_cursor_visibility(want_visible: bool) {
     use windows_sys::Win32::UI::WindowsAndMessaging::ShowCursor;
@@ -510,14 +600,20 @@ pub fn sync_cursor_visibility(want_visible: bool) {
     // SAFETY: balanced Win32 ShowCursor call on the UI/render thread.
     unsafe {
         if want_visible {
+            let mut added = 0i32;
             let mut count = ShowCursor(1);
-            let mut guard = 0;
-            while count < 0 && guard < 8 {
+            added += 1;
+            while count < 0 && added < 8 {
                 count = ShowCursor(1);
-                guard += 1;
+                added += 1;
             }
+            CURSOR_SHOW_BALANCE.fetch_add(added, Ordering::AcqRel);
         } else {
-            let _ = ShowCursor(0);
+            let balance = CURSOR_SHOW_BALANCE.swap(0, Ordering::AcqRel);
+            let to_hide = balance.max(1);
+            for _ in 0..to_hide {
+                let _ = ShowCursor(0);
+            }
         }
     }
 }

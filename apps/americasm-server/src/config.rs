@@ -207,6 +207,10 @@ preset = "freeroam"
 # Enable or suppress AI police response and wanted levels.
 enable_police = true
 
+# Opt-in wanted/police replication (`false` by default in ServerConfig for RP servers;
+# set `true` here for freeroam/sandbox servers that want local SP police active).
+enable_wanted_police = true
+
 # Enable or suppress ambient story/world NPC encounters.
 enable_npc_encounters = true
 
@@ -366,6 +370,7 @@ pub fn render_server_toml(setup: &SetupWizardConfig) -> String {
             .collect();
         format!("[\n{}\n]", items.join("\n"))
     };
+    let wanted_police = matches!(setup.preset, WorldPreset::Freeroam);
     let clean_bind = setup.bind.replace(['"', '\\', '\r', '\n'], "");
     let clean_panel = setup.web_panel_bind.replace(['"', '\\', '\r', '\n'], "");
     format!(
@@ -390,6 +395,7 @@ whitelist_ids = []
 [world]
 preset = "{preset}"
 enable_police = true
+enable_wanted_police = {wanted_police}
 enable_npc_encounters = true
 traffic_density = 1.0
 ped_density = 1.0
@@ -482,6 +488,26 @@ pub fn ensure_admin_token_file(path: &Path) -> io::Result<(String, bool)> {
     Ok((token, true))
 }
 
+/// Parses the numeric port from a `host:port` / `[::]:port` bind string, returning `fallback` on failure.
+pub fn parse_bind_port(bind: &str, fallback: u16) -> u16 {
+    let trimmed = bind.trim();
+    if let Ok(addr) = trimmed.parse::<std::net::SocketAddr>() {
+        return addr.port();
+    }
+    trimmed
+        .rsplit_once(':')
+        .and_then(|(_, p)| p.parse::<u16>().ok())
+        .filter(|&p| p > 0)
+        .unwrap_or(fallback)
+}
+
+/// Formats the clear public-hosting port-forwarding hint shown on startup, `--init`, and `/setup`.
+pub fn format_port_forwarding_hint(udp_port: u16, asset_port: u16) -> String {
+    format!(
+        "Public Hosting: Open UDP {udp_port} (gameplay) + TCP {asset_port} (resource assets)"
+    )
+}
+
 /// Formats a crisp Flat Industrial startup summary card printed cleanly when the server boots.
 #[allow(clippy::too_many_arguments)]
 pub fn format_startup_summary_card(
@@ -495,6 +521,37 @@ pub fn format_startup_summary_card(
     profile: ServerProfile,
     onesync_mode: OneSyncPopulationMode,
 ) -> String {
+    let udp_port = parse_bind_port(join_addr, DEFAULT_PORT);
+    format_startup_summary_card_with_asset_port(
+        server_name,
+        join_addr,
+        udp_port.saturating_add(2),
+        web_panel_url,
+        token_path,
+        db_path,
+        resources_loaded,
+        max_players,
+        profile,
+        onesync_mode,
+    )
+}
+
+/// Formats the startup summary card with an explicit TCP resource asset port.
+#[allow(clippy::too_many_arguments)]
+pub fn format_startup_summary_card_with_asset_port(
+    server_name: &str,
+    join_addr: &str,
+    asset_port: u16,
+    web_panel_url: Option<&str>,
+    token_path: Option<&Path>,
+    db_path: Option<&Path>,
+    resources_loaded: usize,
+    max_players: u16,
+    profile: ServerProfile,
+    onesync_mode: OneSyncPopulationMode,
+) -> String {
+    let udp_port = parse_bind_port(join_addr, DEFAULT_PORT);
+    let port_hint = format_port_forwarding_hint(udp_port, asset_port);
     let panel_line = match web_panel_url {
         Some(url) => format!("{url}  (Setup Wizard: {url}/setup)"),
         None => "disabled (set web_panel_bind = \"127.0.0.1:40120\")".to_owned(),
@@ -512,6 +569,7 @@ pub fn format_startup_summary_card(
 +----------------------------------------------------------------------+
 |  Server Name      : {server_name}
 |  Join Address     : {join_addr} (UDP)
+|  {port_hint}
 |  Web Admin Panel  : {panel_line}
 |  Admin Token File : {token_line}
 |  Database         : {db_line}
@@ -678,6 +736,9 @@ pub struct ServerConfig {
     pub preset: WorldPreset,
     /// Enable AI police response and wanted levels (`true` by default).
     pub enable_police: bool,
+    /// Opt-in local SP wanted/police toggle replicated via `WorldEnvState` & Global `"world:wanted_police"`
+    /// (`false` by default in `ServerConfig` so RP servers suppress local SP police unless opted in).
+    pub enable_wanted_police: bool,
     /// Enable ambient story/world NPC encounters (`true` by default).
     pub enable_npc_encounters: bool,
     /// Ambient vehicle traffic density (`0.0..=1.0`, default `1.0`).
@@ -772,6 +833,7 @@ impl Default for ServerConfig {
             visibility: ServerVisibility::Private,
             preset: WorldPreset::Freeroam,
             enable_police: true,
+            enable_wanted_police: false,
             enable_npc_encounters: true,
             traffic_density: 1.0,
             ped_density: 1.0,
@@ -990,6 +1052,13 @@ impl ServerConfig {
                         cfg.enable_police = b;
                         cfg.replicated_convars
                             .insert("world_enable_police".to_owned(), b.to_string());
+                    }
+                }
+                "enable_wanted_police" => {
+                    if let Some(b) = parse_bool(unquoted) {
+                        cfg.enable_wanted_police = b;
+                        cfg.replicated_convars
+                            .insert("world_enable_wanted_police".to_owned(), b.to_string());
                     }
                 }
                 "enable_npc_encounters" => {
@@ -1745,5 +1814,62 @@ disabled_resources = ["americasm-economy"]
 
         let _ = fs::remove_file(&cfg_path);
         let _ = fs::remove_dir(&tmp_dir);
+    }
+
+    #[test]
+    fn v2_polish_step7_port_forwarding_card_and_wanted_police_defaults() {
+        // 1. Port-forwarding clarity in Startup Summary Card & helper & /setup wizard.
+        assert_eq!(parse_bind_port("0.0.0.0:30120", 30120), 30120);
+        assert_eq!(parse_bind_port("[::]:30500", 30120), 30500);
+        assert_eq!(
+            format_port_forwarding_hint(30120, 30122),
+            "Public Hosting: Open UDP 30120 (gameplay) + TCP 30122 (resource assets)"
+        );
+        let card = format_startup_summary_card(
+            "Leonida RP",
+            "0.0.0.0:30120",
+            Some("http://127.0.0.1:40120"),
+            None,
+            None,
+            19,
+            64,
+            ServerProfile::High,
+            OneSyncPopulationMode::Vehicles,
+        );
+        assert!(
+            card.contains(
+                "Public Hosting: Open UDP 30120 (gameplay) + TCP 30122 (resource assets)"
+            ),
+            "Startup summary card must display port-forwarding clarity:\n{card}"
+        );
+        assert!(
+            crate::admin_http::BUILTIN_SETUP_HTML.contains(
+                "Public Hosting: Open UDP 30120 (gameplay) + TCP 30122 (resource assets)"
+            ),
+            "/setup Web Setup Wizard must include port-forwarding hint"
+        );
+        assert!(
+            !crate::admin_http::BUILTIN_PANEL_CSS
+                .to_ascii_lowercase()
+                .contains("gradient("),
+            "Built-in Web Setup Wizard CSS must have ZERO gradients"
+        );
+
+        // 2. `enable_wanted_police` defaults `false` in ServerConfig & legacy server.toml,
+        //    and is opt-in `true` in `server.example.toml` / `DEFAULT_SERVER_TOML`.
+        assert!(
+            !ServerConfig::default().enable_wanted_police,
+            "ServerConfig::default().enable_wanted_police must default to false"
+        );
+        let legacy = ServerConfig::parse_toml("[server]\nname = \"Legacy RP\"\n");
+        assert!(
+            !legacy.enable_wanted_police,
+            "existing server.toml without enable_wanted_police must default cleanly to false"
+        );
+        let example_cfg = ServerConfig::parse_toml(DEFAULT_SERVER_TOML);
+        assert!(
+            example_cfg.enable_wanted_police,
+            "server.example.toml / DEFAULT_SERVER_TOML must opt-in enable_wanted_police = true"
+        );
     }
 }

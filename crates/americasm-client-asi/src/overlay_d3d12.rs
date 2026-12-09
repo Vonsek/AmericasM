@@ -8,9 +8,10 @@
 //! - Composites the flat Design #2 RGBA8 [`OverlayCanvas`] onto the live swapchain backbuffer
 //!   right before `Present` with resize-safe RTV teardown and zero-leak cleanup on detach.
 
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use americasm_hook::{EntryDetour, HookRegs};
 
@@ -53,6 +54,8 @@ static OVERLAY_HOOKS_INSTALLED: AtomicBool = AtomicBool::new(false);
 static NUI_HAS_FOCUS: AtomicBool = AtomicBool::new(false);
 static NUI_HAS_CURSOR: AtomicBool = AtomicBool::new(false);
 static NUI_KEEP_INPUT: AtomicBool = AtomicBool::new(false);
+static GAME_PAUSED: AtomicBool = AtomicBool::new(false);
+static MEASURED_FPS: AtomicU32 = AtomicU32::new(0);
 static CAPTURED_GAME_HWND: AtomicIsize = AtomicIsize::new(0);
 static LIVE_CAMERA_SOURCE: OnceLock<Mutex<Option<(usize, ResolvedWorld3dSync)>>> = OnceLock::new();
 
@@ -249,10 +252,14 @@ fn read_grc_viewport_at(vp_addr: usize) -> Option<CameraProjectionSnapshot> {
     }
 }
 
-/// Returns `true` when gameplay controls (such as Lua `IsControlJustPressed`) must be suppressed
-/// because chat, `F8` console, character creator, startup browser, or focused NUI is active.
+/// Returns `true` when gameplay controls (such as Lua `IsControlJustPressed` or weapon fire)
+/// must be suppressed because chat, `F8` console, character creator, startup browser, pause menu,
+/// or focused NUI is active.
 pub fn is_gameplay_input_suppressed() -> bool {
-    if NUI_HAS_FOCUS.load(Ordering::Acquire) {
+    if GAME_PAUSED.load(Ordering::Acquire) {
+        return true;
+    }
+    if NUI_HAS_FOCUS.load(Ordering::Acquire) && !NUI_KEEP_INPUT.load(Ordering::Acquire) {
         return true;
     }
     if let Ok(st) = overlay_state_lock().try_lock()
@@ -261,6 +268,16 @@ pub fn is_gameplay_input_suppressed() -> bool {
         return true;
     }
     false
+}
+
+/// Updates whether the game's native frontend / pause menu is currently active.
+pub fn set_game_paused(paused: bool) {
+    GAME_PAUSED.store(paused, Ordering::Release);
+}
+
+/// Returns the latest measured D3D12 `Present()` FPS (0 before hooks run).
+pub fn current_fps() -> u32 {
+    MEASURED_FPS.load(Ordering::Relaxed)
 }
 
 /// Synchronizes live WebView2 NUI focus/cursor/keep-input flags consulted by `WndProc` and cursor visibility.
@@ -323,6 +340,13 @@ pub fn notify_loading_stage(stage: LoadingStage) {
     }
 }
 
+/// Updates resource sync `(synced, total)` counters displayed on the Loading screen.
+pub fn notify_loading_resource_progress(synced: usize, total: usize) {
+    if let Ok(mut st) = overlay_state_lock().try_lock() {
+        st.ui.set_loading_resource_progress(synced, total);
+    }
+}
+
 /// Transitions the standalone overlay into InWorld HUD mode.
 pub fn notify_entered_world() {
     if let Ok(mut st) = overlay_state_lock().lock() {
@@ -334,6 +358,27 @@ pub fn notify_entered_world() {
 pub fn notify_disconnected(reason: Option<String>) {
     if let Ok(mut st) = overlay_state_lock().lock() {
         st.ui.return_to_browser(reason);
+    }
+}
+
+/// Shows the Flat Industrial **Reconnect / Back to Browser** card after an unexpected disconnect or server restart.
+pub fn notify_unexpected_disconnect(endpoint: String, server_name: String, reason: String) {
+    if let Ok(mut st) = overlay_state_lock().lock() {
+        st.ui.show_disconnect_card(endpoint, server_name, reason);
+    }
+}
+
+/// Configures the isolated `<data-mp>\known_servers.json` persistence path for browser favorites & recents.
+pub fn configure_known_servers_path(path: &Path) {
+    if let Ok(mut st) = overlay_state_lock().lock() {
+        st.ui.configure_known_servers_path(path);
+    }
+}
+
+/// Appends a line to the `F8` client console log buffer.
+pub fn push_console_log(line: String) {
+    if let Ok(mut st) = overlay_state_lock().try_lock() {
+        st.ui.push_console_log(line);
     }
 }
 
@@ -663,6 +708,8 @@ mod d3d12_backend {
     struct RendererSlot {
         captured_queue: Option<(usize, ID3D12CommandQueue)>,
         compositor: Option<GpuCompositor>,
+        fps_window_start: Option<std::time::Instant>,
+        fps_frames: u32,
     }
 
     // SAFETY: `RendererSlot` is synchronized strictly behind `RENDERER` mutex.
@@ -761,6 +808,24 @@ mod d3d12_backend {
                 return;
             }
 
+            // Measure smoothed D3D12 Present() FPS for `F8 netgraph`.
+            let now_frame = std::time::Instant::now();
+            slot.fps_frames = slot.fps_frames.saturating_add(1);
+            match slot.fps_window_start {
+                None => slot.fps_window_start = Some(now_frame),
+                Some(start) => {
+                    let elapsed = now_frame.saturating_duration_since(start);
+                    if elapsed >= super::Duration::from_millis(500) {
+                        let fps = ((slot.fps_frames as f64) / elapsed.as_secs_f64())
+                            .round()
+                            .clamp(0.0, 9999.0) as u32;
+                        super::MEASURED_FPS.store(fps, std::sync::atomic::Ordering::Relaxed);
+                        slot.fps_frames = 0;
+                        slot.fps_window_start = Some(now_frame);
+                    }
+                }
+            }
+
             // Render Design #2 software canvas & update cursor visibility.
             let live_cam = super::LIVE_CAMERA_SOURCE
                 .get()
@@ -772,6 +837,7 @@ mod d3d12_backend {
                 };
                 st.ui.poll_directory_results();
                 let mut hud = st.hud.clone();
+                hud.fps = super::MEASURED_FPS.load(std::sync::atomic::Ordering::Relaxed);
                 if let Some(cam) = live_cam {
                     hud.camera = Some(cam);
                 }

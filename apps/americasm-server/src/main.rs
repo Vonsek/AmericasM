@@ -11,7 +11,8 @@ use americasm_proto::{BotMode, ServerProfile};
 use americasm_server::{
     DEFAULT_ADMIN_TOKEN_FILE, LogRingLayer, OneSyncPopulationMode, Server, ServerCommand,
     ServerConfig, ServerVisibility, SetupWizardConfig, WorldPreset, ensure_admin_token_file,
-    format_startup_summary_card, global_log_buffer, render_server_toml, resolve_default_db_path,
+    format_port_forwarding_hint, format_startup_summary_card_with_asset_port, global_log_buffer,
+    parse_bind_port, render_server_toml, resolve_default_db_path,
 };
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -291,9 +292,14 @@ fn main() -> Result<()> {
     let panel_url = server
         .web_panel_addr()
         .map(|addr| format!("http://{addr}"));
-    let summary_card = format_startup_summary_card(
+    let asset_port = server
+        .asset_http_addr()
+        .map(|a| a.port())
+        .unwrap_or_else(|| server.local_addr().port().saturating_add(2));
+    let summary_card = format_startup_summary_card_with_asset_port(
         &server.config().name,
         &server.local_addr().to_string(),
+        asset_port,
         panel_url.as_deref(),
         token_file_used.as_deref(),
         server.config().db_path.as_deref(),
@@ -513,9 +519,17 @@ fn run_init_setup(cli: &Cli) -> Result<()> {
     let (_token, created) = ensure_admin_token_file(&token_path)
         .with_context(|| format!("failed to write {}", token_path.display()))?;
 
+    let udp_port = parse_bind_port(&setup.bind, americasm_proto::DEFAULT_PORT);
+    let asset_port = cli
+        .asset_http_bind
+        .as_deref()
+        .map(|b| parse_bind_port(b, udp_port.saturating_add(2)))
+        .unwrap_or_else(|| udp_port.saturating_add(2));
+    let port_hint = format_port_forwarding_hint(udp_port, asset_port);
+
     let _ = writeln!(
         io::stdout(),
-        "AmericasM setup complete:\n  Config : {}\n  Token  : {} ({})\n  Panel  : http://{}\nRun `americasm-server` to start.",
+        "AmericasM setup complete:\n  Config : {}\n  Token  : {} ({})\n  Panel  : http://{}\n  {}\nRun `americasm-server` to start.",
         cli.config.display(),
         token_path.display(),
         if created { "generated" } else { "existing" },
@@ -524,6 +538,7 @@ fn run_init_setup(cli: &Cli) -> Result<()> {
         } else {
             &setup.web_panel_bind
         },
+        port_hint,
     );
     Ok(())
 }

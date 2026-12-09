@@ -14,7 +14,7 @@
 
 #![allow(unsafe_code)]
 
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
 
@@ -36,6 +36,121 @@ pub struct WebView2Config {
     pub parent_hwnd: usize,
     pub user_data_folder: PathBuf,
     pub allow_devtools: bool,
+    /// Optional directory containing `americasm.asi` to check for a bundled `WebView2Loader.dll`.
+    pub loader_search_dir: Option<PathBuf>,
+}
+
+/// Discovered installed Microsoft Edge WebView2 Runtime DLL and parsed version.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EdgeWebViewRuntime {
+    pub version: String,
+    pub semver: (u32, u32, u32, u32),
+    pub dll_path: PathBuf,
+}
+
+/// Parses an Edge WebView2 version directory name (e.g. `"134.0.3124.93"`) into a sortable
+/// 4-part semver tuple. Rejects empty, non-numeric, or malformed directory names.
+pub fn parse_edge_webview_semver(dir_name: &str) -> Option<(u32, u32, u32, u32)> {
+    if dir_name.is_empty() || dir_name.len() > 48 || dir_name.trim() != dir_name {
+        return None;
+    }
+    let mut parts = dir_name.split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next()?.parse::<u32>().ok()?;
+    let build = parts.next()?.parse::<u32>().ok()?;
+    let patch = match parts.next() {
+        Some(p) => p.parse::<u32>().ok()?,
+        None => 0,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, build, patch))
+}
+
+/// Strictly validates that `path` is an absolute `.dll` path with zero `..` traversal or NUL bytes
+/// (prevents CWD/PATH DLL planting).
+pub fn is_verified_absolute_dll_path(path: &Path) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
+    let raw = path.to_string_lossy();
+    if raw.is_empty() || raw.contains('\0') {
+        return false;
+    }
+    for comp in path.components() {
+        if matches!(comp, Component::ParentDir) {
+            return false;
+        }
+    }
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"))
+}
+
+/// Strictly validates that `path` is a verified absolute `.dll` path pointing to an existing file.
+pub fn is_verified_existing_dll(path: &Path) -> bool {
+    is_verified_absolute_dll_path(path) && path.is_file()
+}
+
+/// Scans the given Edge WebView2 `Application` root directories and returns the highest-semver
+/// version directory containing a verified `EBWebView\x64\EmbeddedBrowserWebView.dll`.
+pub fn select_best_edge_webview_runtime_in_roots(roots: &[PathBuf]) -> Option<EdgeWebViewRuntime> {
+    let mut best: Option<EdgeWebViewRuntime> = None;
+    for root in roots {
+        if !root.is_absolute() || root.components().any(|c| matches!(c, Component::ParentDir)) {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let Some(name_str) = file_name.to_str() else {
+                continue;
+            };
+            let Some(semver) = parse_edge_webview_semver(name_str) else {
+                continue;
+            };
+            let dll_path = entry
+                .path()
+                .join("EBWebView")
+                .join("x64")
+                .join("EmbeddedBrowserWebView.dll");
+            if !is_verified_existing_dll(&dll_path) {
+                continue;
+            }
+            let replace = best
+                .as_ref()
+                .is_none_or(|cur| semver > cur.semver);
+            if replace {
+                best = Some(EdgeWebViewRuntime {
+                    version: name_str.to_owned(),
+                    semver,
+                    dll_path,
+                });
+            }
+        }
+    }
+    best
+}
+
+/// Discovers the highest-version installed Microsoft Edge WebView2 Runtime across standard
+/// Windows system and per-user roots (`ProgramFiles(x86)`, `ProgramFiles`, `LOCALAPPDATA`).
+pub fn discover_edge_webview_runtime() -> Option<EdgeWebViewRuntime> {
+    let mut roots = Vec::with_capacity(3);
+    for var in ["ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"] {
+        if let Some(base) = std::env::var_os(var) {
+            let candidate = PathBuf::from(base)
+                .join("Microsoft")
+                .join("EdgeWebView")
+                .join("Application");
+            if candidate.is_absolute() && !roots.iter().any(|r| r == &candidate) {
+                roots.push(candidate);
+            }
+        }
+    }
+    select_best_edge_webview_runtime_in_roots(&roots)
 }
 
 /// Lock-free command sent from Rust/Lua to the dedicated `americasm-nui-sta` thread.
@@ -398,6 +513,7 @@ pub fn is_valid_window(hwnd: usize) -> bool {
 pub struct WebView2Bridge {
     cmd_tx: Sender<NuiHostCmd>,
     cb_rx: Receiver<NuiCallbackRequest>,
+    backend_description: String,
     #[cfg(windows)]
     sta_hwnd: Arc<std::sync::atomic::AtomicIsize>,
     #[cfg(windows)]
@@ -406,11 +522,17 @@ pub struct WebView2Bridge {
 
 impl std::fmt::Debug for WebView2Bridge {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("WebView2Bridge").finish_non_exhaustive()
+        f.debug_struct("WebView2Bridge")
+            .field("backend", &self.backend_description)
+            .finish_non_exhaustive()
     }
 }
 
 impl WebView2Bridge {
+    /// Returns a human-readable description of the loaded WebView2 backend/version.
+    pub fn backend_description(&self) -> &str {
+        &self.backend_description
+    }
     /// Spawns the dedicated `americasm-nui-sta` WebView2 host attached to `config.parent_hwnd`.
     ///
     /// Returns `Err` cleanly when WebView2Loader.dll / runtime is unavailable, when `parent_hwnd`
@@ -884,6 +1006,25 @@ mod win_impl {
         environment_created_handler: *mut c_void,
     ) -> HResult;
 
+    type CreateEnvWithOptionsInternalFn = unsafe extern "system" fn(
+        check_running_instance: bool,
+        runtime_type: u32,
+        user_data_folder: *const u16,
+        environment_options: *mut c_void,
+        environment_created_handler: *mut c_void,
+    ) -> HResult;
+
+    enum WebView2CreateFn {
+        Loader(CreateEnvWithOptionsFn),
+        DirectRuntime(CreateEnvWithOptionsInternalFn),
+    }
+
+    struct LoadedWebView2Backend {
+        hmod: HMODULE,
+        create_fn: WebView2CreateFn,
+        description: String,
+    }
+
     fn to_wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
@@ -904,27 +1045,12 @@ mod win_impl {
         Some(s)
     }
 
-    fn load_webview2_loader() -> Option<(HMODULE, CreateEnvWithOptionsFn)> {
-        // 1. Try System32 explicitly (zero CWD/PATH DLL planting).
-        let sys_wide = to_wide("WebView2Loader.dll");
-        let mut hmod =
-            unsafe { LoadLibraryExW(sys_wide.as_ptr(), ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
-
-        // 2. Fallback: explicitly check alongside current executable (if bundled by installer).
-        if hmod.is_null()
-            && let Ok(exe) = std::env::current_exe()
-            && let Some(dir) = exe.parent()
-        {
-            let candidate = dir.join("WebView2Loader.dll");
-            if candidate.is_file() {
-                let w = to_wide(&candidate.to_string_lossy());
-                hmod = unsafe {
-                    LoadLibraryExW(w.as_ptr(), ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH)
-                };
-            }
-        }
+    fn try_load_loader_dll(
+        hmod: HMODULE,
+        label: &str,
+    ) -> Result<LoadedWebView2Backend, String> {
         if hmod.is_null() {
-            return None;
+            return Err(format!("{label}: LoadLibraryExW returned null"));
         }
         let sym = b"CreateCoreWebView2EnvironmentWithOptions\0";
         let proc_addr = unsafe { GetProcAddress(hmod, sym.as_ptr()) };
@@ -932,10 +1058,109 @@ mod win_impl {
             unsafe {
                 FreeLibrary(hmod);
             }
-            return None;
+            return Err(format!(
+                "{label}: missing export CreateCoreWebView2EnvironmentWithOptions"
+            ));
         };
         let func: CreateEnvWithOptionsFn = unsafe { std::mem::transmute(f) };
-        Some((hmod, func))
+        Ok(LoadedWebView2Backend {
+            hmod,
+            create_fn: WebView2CreateFn::Loader(func),
+            description: format!("WebView2Loader({label})"),
+        })
+    }
+
+    fn load_webview2_backend(
+        loader_search_dir: Option<&std::path::Path>,
+    ) -> Result<LoadedWebView2Backend, String> {
+        let mut reasons: Vec<String> = Vec::new();
+
+        // 1. Try System32 explicitly (zero CWD/PATH DLL planting).
+        let sys_wide = to_wide("WebView2Loader.dll");
+        let sys_mod = unsafe {
+            LoadLibraryExW(
+                sys_wide.as_ptr(),
+                ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
+        if !sys_mod.is_null() {
+            match try_load_loader_dll(sys_mod, "System32") {
+                Ok(b) => return Ok(b),
+                Err(e) => reasons.push(e),
+            }
+        }
+
+        // 2. Try alongside `americasm.asi` (strictly verified absolute path).
+        if let Some(asi_dir) = loader_search_dir {
+            let candidate = asi_dir.join("WebView2Loader.dll");
+            if super::is_verified_existing_dll(&candidate) {
+                let w = to_wide(&candidate.to_string_lossy());
+                let hmod = unsafe {
+                    LoadLibraryExW(w.as_ptr(), ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH)
+                };
+                match try_load_loader_dll(hmod, "asi_dir") {
+                    Ok(b) => return Ok(b),
+                    Err(e) => reasons.push(e),
+                }
+            }
+        }
+
+        // 3. Try alongside current executable (strictly verified absolute path).
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            let candidate = dir.join("WebView2Loader.dll");
+            if super::is_verified_existing_dll(&candidate) {
+                let w = to_wide(&candidate.to_string_lossy());
+                let hmod = unsafe {
+                    LoadLibraryExW(w.as_ptr(), ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH)
+                };
+                match try_load_loader_dll(hmod, "exe_dir") {
+                    Ok(b) => return Ok(b),
+                    Err(e) => reasons.push(e),
+                }
+            }
+        }
+
+        // 4. Direct Edge WebView2 Runtime discovery (`EmbeddedBrowserWebView.dll`).
+        if let Some(rt) = super::discover_edge_webview_runtime() {
+            let w = to_wide(&rt.dll_path.to_string_lossy());
+            let hmod = unsafe {
+                LoadLibraryExW(w.as_ptr(), ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH)
+            };
+            if hmod.is_null() {
+                reasons.push(format!(
+                    "EmbeddedBrowserWebView({}): LoadLibraryExW failed",
+                    rt.version
+                ));
+            } else {
+                let sym = b"CreateWebViewEnvironmentWithOptionsInternal\0";
+                let proc_addr = unsafe { GetProcAddress(hmod, sym.as_ptr()) };
+                if let Some(f) = proc_addr {
+                    let func: CreateEnvWithOptionsInternalFn = unsafe { std::mem::transmute(f) };
+                    return Ok(LoadedWebView2Backend {
+                        hmod,
+                        create_fn: WebView2CreateFn::DirectRuntime(func),
+                        description: format!("EmbeddedBrowserWebView({})", rt.version),
+                    });
+                }
+                unsafe {
+                    FreeLibrary(hmod);
+                }
+                reasons.push(format!(
+                    "EmbeddedBrowserWebView({}): missing export CreateWebViewEnvironmentWithOptionsInternal",
+                    rt.version
+                ));
+            }
+        } else {
+            reasons.push("EdgeWebView runtime not found in ProgramFiles/LocalAppData".to_owned());
+        }
+
+        Err(format!(
+            "WebView2 backend unavailable ({})",
+            reasons.join("; ")
+        ))
     }
 
     struct StaRuntime {
@@ -1391,17 +1616,16 @@ mod win_impl {
         if !super::is_valid_window(config.parent_hwnd) {
             return Err("invalid parent HWND for WebView2".to_owned());
         }
-        // Fail fast before spawning a thread if WebView2Loader.dll is unavailable.
-        let Some((probe_mod, _)) = load_webview2_loader() else {
-            return Err("WebView2Loader.dll not available; falling back to headless".to_owned());
-        };
+        // Fail fast before spawning a thread if neither WebView2Loader.dll nor EdgeWebView runtime is available.
+        let probe = load_webview2_backend(config.loader_search_dir.as_deref())?;
+        let backend_description = probe.description.clone();
         unsafe {
-            FreeLibrary(probe_mod);
+            FreeLibrary(probe.hmod);
         }
 
         let (cmd_tx, cmd_rx) = mpsc::channel::<NuiHostCmd>();
         let (cb_tx, cb_rx) = mpsc::channel::<NuiCallbackRequest>();
-        let (ready_tx, ready_rx) = mpsc::channel::<Result<isize, String>>();
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<(isize, String), String>>();
         let sta_hwnd_slot = Arc::new(AtomicIsize::new(0));
         let sta_hwnd_bg = Arc::clone(&sta_hwnd_slot);
 
@@ -1411,13 +1635,18 @@ mod win_impl {
                 let hr_com = unsafe { CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32) };
                 let com_inited = hr_com >= 0;
 
-                let Some((loader_mod, create_env)) = load_webview2_loader() else {
-                    let _ = ready_tx.send(Err("WebView2Loader.dll load failed".to_owned()));
-                    if com_inited {
-                        unsafe { CoUninitialize() };
+                let loaded = match load_webview2_backend(config.loader_search_dir.as_deref()) {
+                    Ok(b) => b,
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(err));
+                        if com_inited {
+                            unsafe { CoUninitialize() };
+                        }
+                        return;
                     }
-                    return;
                 };
+                let loader_mod = loaded.hmod;
+                let loaded_desc = loaded.description;
 
                 let _ = std::fs::create_dir_all(&config.user_data_folder);
                 let class_name = to_wide("AmericasmNuiHostWnd");
@@ -1525,20 +1754,31 @@ mod win_impl {
                     S_OK
                 });
 
-                let hr_env = unsafe {
-                    create_env(
-                        ptr::null(),
-                        user_data_w.as_ptr(),
-                        ptr::null_mut(),
-                        env_handler,
-                    )
+                let hr_env = match loaded.create_fn {
+                    WebView2CreateFn::Loader(create_env) => unsafe {
+                        create_env(
+                            ptr::null(),
+                            user_data_w.as_ptr(),
+                            ptr::null_mut(),
+                            env_handler,
+                        )
+                    },
+                    WebView2CreateFn::DirectRuntime(create_env_internal) => unsafe {
+                        create_env_internal(
+                            true,
+                            0, // Installed Edge WebView2 Runtime
+                            user_data_w.as_ptr(),
+                            ptr::null_mut(),
+                            env_handler,
+                        )
+                    },
                 };
                 unsafe {
                     com_release(env_handler);
                 }
                 if hr_env != S_OK {
                     let _ = ready_tx.send(Err(format!(
-                        "CreateCoreWebView2EnvironmentWithOptions failed (0x{hr_env:08x})"
+                        "{loaded_desc} environment creation failed (hr=0x{hr_env:08x})"
                     )));
                     TLS_STA.with(|cell| {
                         *cell.borrow_mut() = None;
@@ -1553,7 +1793,7 @@ mod win_impl {
                     return;
                 }
 
-                let _ = ready_tx.send(Ok(child_hwnd as isize));
+                let _ = ready_tx.send(Ok((child_hwnd as isize, loaded_desc)));
 
                 let mut msg = MSG {
                     hwnd: ptr::null_mut(),
@@ -1585,9 +1825,14 @@ mod win_impl {
             .map_err(|e| format!("failed to spawn americasm-nui-sta thread: {e}"))?;
 
         match ready_rx.recv() {
-            Ok(Ok(_)) => Ok(WebView2Bridge {
+            Ok(Ok((_, desc))) => Ok(WebView2Bridge {
                 cmd_tx,
                 cb_rx,
+                backend_description: if desc.is_empty() {
+                    backend_description
+                } else {
+                    desc
+                },
                 sta_hwnd: sta_hwnd_slot,
                 thread: Some(handle),
             }),

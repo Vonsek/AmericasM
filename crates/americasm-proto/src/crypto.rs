@@ -1049,10 +1049,33 @@ pub enum TofuError {
 /// Maximum number of endpoints stored in `known_servers.json` (prevents unbounded file growth).
 const MAX_KNOWN_SERVERS: usize = 1024;
 
-/// Persistent Trust-On-First-Use (TOFU) store mapping `host:port` endpoints to server Ed25519 keys.
+/// Optional browser metadata persisted alongside TOFU Ed25519 keys inside `known_servers.json`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct KnownServerMeta {
+    pub name: String,
+    pub favorite: bool,
+    pub last_connected_unix: u64,
+    pub profile: String,
+}
+
+impl KnownServerMeta {
+    pub fn is_empty(&self) -> bool {
+        !self.favorite
+            && self.last_connected_unix == 0
+            && self.name.is_empty()
+            && self.profile.is_empty()
+    }
+}
+
+/// Persistent Trust-On-First-Use (TOFU) & Server Browser metadata store (`known_servers.json`).
+///
+/// Supports both classic `{ "endpoint": "<64-hex-ed25519-pub>" }` entries and extended
+/// `{ "endpoint": { "pubkey": "<64-hex>", "name": "...", "favorite": true, "last_connected_unix": 123, "profile": "high" } }`
+/// entries while failing closed on any corrupt JSON or malformed Ed25519 public key.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct KnownServersStore {
     entries: BTreeMap<String, [u8; 32]>,
+    meta: BTreeMap<String, KnownServerMeta>,
 }
 
 impl KnownServersStore {
@@ -1079,14 +1102,16 @@ impl KnownServersStore {
         Self::parse_json(&content)
     }
 
-    /// Parses a flat JSON object `{ "endpoint": "<64-hex-ed25519-pub>", ... }` strictly.
+    /// Parses a JSON object mapping endpoints either to `"<64-hex-ed25519-pub>"` or to an extended
+    /// browser metadata object `{ "pubkey": "...", "name": "...", "favorite": bool, "last_connected_unix": u64 }`.
     ///
     /// Fails closed on any syntax error, trailing garbage, or malformed public key hex.
     pub fn parse_json(text: &str) -> io::Result<Self> {
         let mut entries = BTreeMap::new();
+        let mut meta = BTreeMap::new();
         let trimmed = text.trim();
         if trimmed.is_empty() {
-            return Ok(Self { entries });
+            return Ok(Self { entries, meta });
         }
         let Some(inner) = trimmed.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
             return Err(io::Error::new(
@@ -1122,7 +1147,7 @@ impl KnownServersStore {
                     ));
                 }
             }
-            if entries.len() >= MAX_KNOWN_SERVERS {
+            if entries.len().max(meta.len()) >= MAX_KNOWN_SERVERS {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "known_servers.json exceeds maximum entry limit",
@@ -1148,13 +1173,6 @@ impl KnownServersStore {
             while i < bytes.len() && bytes[i].is_ascii_whitespace() {
                 i += 1;
             }
-            let Some((val, next_i)) = parse_json_str(inner, i) else {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "malformed pubkey value in known_servers.json",
-                ));
-            };
-            i = next_i;
             let key = Self::canonical_endpoint(&raw_key);
             if key.is_empty() || key.len() > 256 {
                 return Err(io::Error::new(
@@ -1162,41 +1180,129 @@ impl KnownServersStore {
                     "invalid endpoint key length in known_servers.json",
                 ));
             }
-            let Some(pk) = decode_ed25519_pubkey_hex(&val) else {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "invalid Ed25519 hex public key in known_servers.json",
-                ));
-            };
-            entries.insert(key, pk);
+            if i < bytes.len() && bytes[i] == b'{' {
+                let (opt_pk, entry_meta, next_i) = parse_known_server_meta_obj(inner, i)?;
+                i = next_i;
+                if let Some(pk) = opt_pk {
+                    entries.insert(key.clone(), pk);
+                }
+                if !entry_meta.is_empty() {
+                    meta.insert(key, entry_meta);
+                }
+            } else {
+                let Some((val, next_i)) = parse_json_str(inner, i) else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "malformed pubkey value in known_servers.json",
+                    ));
+                };
+                i = next_i;
+                let Some(pk) = decode_ed25519_pubkey_hex(&val) else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid Ed25519 hex public key in known_servers.json",
+                    ));
+                };
+                entries.insert(key, pk);
+            }
             expect_comma = true;
         }
-        Ok(Self { entries })
+        Ok(Self { entries, meta })
     }
 
-    /// Serializes the TOFU store as formatted JSON.
+    /// Serializes the TOFU + browser metadata store as formatted JSON.
     pub fn to_json(&self) -> String {
+        let mut all_keys: BTreeMap<&str, (Option<&[u8; 32]>, Option<&KnownServerMeta>)> =
+            BTreeMap::new();
+        for (k, pk) in &self.entries {
+            all_keys.entry(k.as_str()).or_default().0 = Some(pk);
+        }
+        for (k, m) in &self.meta {
+            if !m.is_empty() {
+                all_keys.entry(k.as_str()).or_default().1 = Some(m);
+            }
+        }
         let mut out = String::from("{\n");
-        for (idx, (endpoint, pk)) in self.entries.iter().enumerate() {
+        let total = all_keys.len();
+        for (idx, (endpoint, (opt_pk, opt_meta))) in all_keys.into_iter().enumerate() {
             out.push_str("  \"");
-            for ch in endpoint.chars() {
-                match ch {
-                    '"' => out.push_str("\\\""),
-                    '\\' => out.push_str("\\\\"),
-                    c if !c.is_control() => out.push(c),
-                    _ => {}
+            push_json_escaped(&mut out, endpoint);
+            out.push_str("\": ");
+            match (opt_pk, opt_meta) {
+                (Some(pk), None) => {
+                    out.push('"');
+                    out.push_str(&encode_ed25519_pubkey_hex(pk));
+                    out.push('"');
+                }
+                (pk_opt, Some(m)) => {
+                    out.push('{');
+                    let mut first = true;
+                    if let Some(pk) = pk_opt {
+                        out.push_str("\"pubkey\":\"");
+                        out.push_str(&encode_ed25519_pubkey_hex(pk));
+                        out.push('"');
+                        first = false;
+                    }
+                    if !m.name.is_empty() {
+                        if !first {
+                            out.push(',');
+                        }
+                        out.push_str("\"name\":\"");
+                        push_json_escaped(&mut out, &m.name);
+                        out.push('"');
+                        first = false;
+                    }
+                    if !first {
+                        out.push(',');
+                    }
+                    out.push_str("\"favorite\":");
+                    out.push_str(if m.favorite { "true" } else { "false" });
+                    if m.last_connected_unix > 0 {
+                        out.push_str(",\"last_connected_unix\":");
+                        out.push_str(&m.last_connected_unix.to_string());
+                    }
+                    if !m.profile.is_empty() {
+                        out.push_str(",\"profile\":\"");
+                        push_json_escaped(&mut out, &m.profile);
+                        out.push('"');
+                    }
+                    out.push('}');
+                }
+                (None, None) => {
+                    out.push_str("{}");
                 }
             }
-            out.push_str("\": \"");
-            out.push_str(&encode_ed25519_pubkey_hex(pk));
-            out.push('"');
-            if idx + 1 < self.entries.len() {
+            if idx + 1 < total {
                 out.push(',');
             }
             out.push('\n');
         }
         out.push_str("}\n");
         out
+    }
+
+    /// Returns stored browser metadata for `endpoint`, if present.
+    pub fn meta(&self, endpoint: &str) -> Option<&KnownServerMeta> {
+        let key = Self::canonical_endpoint(endpoint);
+        self.meta.get(key.as_str())
+    }
+
+    /// Returns all endpoints with browser metadata (favorites / recent connections).
+    pub fn all_meta(&self) -> &BTreeMap<String, KnownServerMeta> {
+        &self.meta
+    }
+
+    /// Updates browser metadata for `endpoint` without disturbing any pinned TOFU public key.
+    pub fn set_meta(&mut self, endpoint: &str, entry_meta: KnownServerMeta) {
+        let key = Self::canonical_endpoint(endpoint);
+        if key.is_empty() || key.len() > 256 {
+            return;
+        }
+        if entry_meta.is_empty() {
+            self.meta.remove(&key);
+        } else if self.meta.len() < MAX_KNOWN_SERVERS || self.meta.contains_key(&key) {
+            self.meta.insert(key, entry_meta);
+        }
     }
 
     /// Atomically writes the TOFU store to `path`.
@@ -1261,6 +1367,167 @@ impl KnownServersStore {
         }
         Ok(TofuOutcome::TrustedNew)
     }
+}
+
+fn push_json_escaped(out: &mut String, s: &str) {
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if !c.is_control() => out.push(c),
+            _ => {}
+        }
+    }
+}
+
+fn parse_known_server_meta_obj(
+    s: &str,
+    start: usize,
+) -> io::Result<(Option<[u8; 32]>, KnownServerMeta, usize)> {
+    let bytes = s.as_bytes();
+    if bytes.get(start).copied() != Some(b'{') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected '{' for known_servers metadata object",
+        ));
+    }
+    let mut i = start + 1;
+    let mut pubkey: Option<[u8; 32]> = None;
+    let mut meta = KnownServerMeta::default();
+    let mut expect_comma = false;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unterminated metadata object in known_servers.json",
+            ));
+        }
+        if bytes[i] == b'}' {
+            return Ok((pubkey, meta, i + 1));
+        }
+        if expect_comma {
+            if bytes[i] != b',' {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "expected ',' in known_servers metadata object",
+                ));
+            }
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len() || bytes[i] == b'}' {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "trailing comma in known_servers metadata object",
+                ));
+            }
+        }
+        let Some((field, next_i)) = parse_json_str(s, i) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "malformed field name in known_servers metadata object",
+            ));
+        };
+        i = next_i;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b':' {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "expected ':' in known_servers metadata object",
+            ));
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        match field.as_str() {
+            "pubkey" => {
+                let Some((val, next_i)) = parse_json_str(s, i) else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "malformed pubkey in known_servers metadata object",
+                    ));
+                };
+                let Some(pk) = decode_ed25519_pubkey_hex(&val) else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid Ed25519 hex public key in known_servers.json",
+                    ));
+                };
+                pubkey = Some(pk);
+                i = next_i;
+            }
+            "name" => {
+                let Some((val, next_i)) = parse_json_str(s, i) else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "malformed name in known_servers metadata object",
+                    ));
+                };
+                meta.name = val.chars().take(128).collect();
+                i = next_i;
+            }
+            "profile" => {
+                let Some((val, next_i)) = parse_json_str(s, i) else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "malformed profile in known_servers metadata object",
+                    ));
+                };
+                meta.profile = val.chars().take(32).collect();
+                i = next_i;
+            }
+            "favorite" => {
+                if s[i..].starts_with("true") {
+                    meta.favorite = true;
+                    i += 4;
+                } else if s[i..].starts_with("false") {
+                    meta.favorite = false;
+                    i += 5;
+                } else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid favorite boolean in known_servers.json",
+                    ));
+                }
+            }
+            "last_connected_unix" => {
+                let num_start = i;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if i == num_start {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid last_connected_unix in known_servers.json",
+                    ));
+                }
+                meta.last_connected_unix = s[num_start..i].parse::<u64>().map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid last_connected_unix u64 in known_servers.json",
+                    )
+                })?;
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unknown field in known_servers metadata object",
+                ));
+            }
+        }
+        expect_comma = true;
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "unterminated metadata object in known_servers.json",
+    ))
 }
 
 fn parse_json_str(s: &str, start: usize) -> Option<(String, usize)> {

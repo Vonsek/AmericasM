@@ -1349,6 +1349,7 @@ pub const BUILTIN_SETUP_HTML: &str = r#"<!DOCTYPE html>
             </select>
           </label>
         </div>
+        <div class="card" id="setup-port-hint">Public Hosting: Open UDP 30120 (gameplay) + TCP 30122 (resource assets)</div>
         <button type="submit" class="btn btn-primary">Save Configuration</button>
         <div id="setup-msg" class="muted"></div>
       </form>
@@ -1423,6 +1424,18 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
   if (page === "setup") {
     const tokIn = el("setup-token");
     if (token) { tokIn.value = token; }
+    function updatePortHint() {
+      const bindVal = (el("s-bind").value || "").trim();
+      const parts = bindVal.split(":");
+      const parsed = Number(parts[parts.length - 1]);
+      const udpPort = Number.isInteger(parsed) && parsed > 0 && parsed <= 65535 ? parsed : 30120;
+      const assetPort = Math.min(65535, udpPort + 2);
+      const hint = el("setup-port-hint");
+      if (hint) {
+        hint.textContent = "Public Hosting: Open UDP " + udpPort + " (gameplay) + TCP " + assetPort + " (resource assets)";
+      }
+    }
+    el("s-bind").addEventListener("input", updatePortHint);
     async function loadSetup() {
       token = tokIn.value.trim();
       if (token) { sessionStorage.setItem(KEY, token); }
@@ -1436,8 +1449,10 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
       if (d.bind) { el("s-bind").value = d.bind; }
       if (d.visibility) { el("s-vis").value = d.visibility; }
       if (d.onesync_population_mode) { el("s-onesync").value = d.onesync_population_mode; }
+      updatePortHint();
       msg.textContent = "Loaded current configuration.";
     }
+    updatePortHint();
     el("setup-load-btn").addEventListener("click", loadSetup);
     el("setup-form").addEventListener("submit", async function (ev) {
       ev.preventDefault();

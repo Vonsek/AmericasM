@@ -6,7 +6,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use americasm_proto::ServerProfile;
+use americasm_proto::{KnownServerMeta, KnownServersStore, ServerProfile};
 
 static SAVE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -40,12 +40,33 @@ impl ServerBrowserStore {
         }
     }
 
-    /// Loads `servers.toml` from `path` or starts empty if it does not yet exist.
+    /// Loads `known_servers.json` or legacy `servers.toml` from `path`, starting empty if absent.
     pub fn load_or_empty(path: &Path) -> Self {
         let mut store = Self {
             entries: BTreeMap::new(),
             path: Some(path.to_path_buf()),
         };
+        if is_json_path(path) {
+            if let Ok(known) = KnownServersStore::load(path) {
+                for (endpoint, meta) in known.all_meta() {
+                    let profile = meta
+                        .profile
+                        .parse::<ServerProfile>()
+                        .unwrap_or_default();
+                    store.entries.insert(
+                        endpoint.to_ascii_lowercase(),
+                        SavedServer {
+                            endpoint: endpoint.clone(),
+                            name: meta.name.clone(),
+                            profile,
+                            favorite: meta.favorite,
+                            last_connected_unix: meta.last_connected_unix,
+                        },
+                    );
+                }
+            }
+            return store;
+        }
         if let Ok(text) = fs::read_to_string(path) {
             for entry in parse_servers_toml(&text) {
                 store
@@ -54,6 +75,12 @@ impl ServerBrowserStore {
             }
         }
         store
+    }
+
+    /// Returns `true` if `endpoint` is currently marked as a favorite.
+    pub fn is_favorite(&self, endpoint: &str) -> bool {
+        let key = endpoint.trim().to_ascii_lowercase();
+        self.entries.get(&key).is_some_and(|e| e.favorite)
     }
 
     pub fn len(&self) -> usize {
@@ -162,11 +189,37 @@ impl ServerBrowserStore {
         out
     }
 
-    /// Saves atomically via unique `create_new` temp file + Windows-safe replacement.
+    /// Saves atomically via unique `create_new` temp file + Windows-safe replacement
+    /// (preserving any TOFU Ed25519 keys when writing `known_servers.json`).
     pub fn save(&self) -> io::Result<()> {
         let Some(path) = &self.path else {
             return Ok(());
         };
+        if is_json_path(path) {
+            let mut known = KnownServersStore::load(path).unwrap_or_default();
+            let existing_keys: Vec<String> = known.all_meta().keys().cloned().collect();
+            for k in existing_keys {
+                if !self.entries.contains_key(&k) {
+                    known.set_meta(&k, KnownServerMeta::default());
+                }
+            }
+            for e in self.entries.values() {
+                if !e.favorite && e.last_connected_unix == 0 {
+                    known.set_meta(&e.endpoint, KnownServerMeta::default());
+                } else {
+                    known.set_meta(
+                        &e.endpoint,
+                        KnownServerMeta {
+                            name: e.name.clone(),
+                            favorite: e.favorite,
+                            last_connected_unix: e.last_connected_unix,
+                            profile: e.profile.to_string(),
+                        },
+                    );
+                }
+            }
+            return known.save(path);
+        }
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -198,6 +251,12 @@ impl ServerBrowserStore {
         }
         Ok(())
     }
+}
+
+fn is_json_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
 }
 
 fn parse_servers_toml(text: &str) -> Vec<SavedServer> {

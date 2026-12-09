@@ -147,6 +147,8 @@ pub struct WorldEnvState {
     pub freeze_clock: bool,
     pub population_density: f32,
     pub server_controls_population: bool,
+    /// Opt-in local SP wanted/police enable flag (`false` by default for RP servers).
+    pub enable_wanted_police: bool,
 }
 
 impl Default for WorldEnvState {
@@ -161,6 +163,7 @@ impl Default for WorldEnvState {
             freeze_clock: false,
             population_density: 1.0,
             server_controls_population: false,
+            enable_wanted_police: false,
         }
     }
 }

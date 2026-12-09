@@ -12,6 +12,7 @@
 //! - Bounded to [`MAX_LOG_BYTES`] (`256 KiB`) per file.
 //! - Strips control characters / newlines (prevents log forging) and redacts tokens/keys/passwords.
 
+use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -32,10 +33,14 @@ const MAX_LINE_DETAIL_CHARS: usize = 512;
 /// Current crate SemVer stamped on every diagnostic line (e.g. `1.1.1`).
 pub const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Maximum recent formatted log lines retained in memory for one-click `F8 diag` export.
+const MAX_RECENT_RING_LINES: usize = 160;
+
 #[derive(Default)]
 struct DiagLogState {
     enabled: bool,
     sinks: Vec<PathBuf>,
+    recent_lines: VecDeque<String>,
 }
 
 static DIAG_LOG_STATE: OnceLock<Mutex<DiagLogState>> = OnceLock::new();
@@ -230,9 +235,13 @@ pub fn init_session(dll_dir: Option<&Path>, host_ui_active: bool, masterlist_url
             "version=v{CLIENT_VERSION} protocol={PROTOCOL_VERSION} host_ui_active={host_ui_active} masterlist_url={masterlist_url}"
         ),
     );
-    let Ok(st) = state_lock().lock() else {
+    let Ok(mut st) = state_lock().lock() else {
         return;
     };
+    if st.recent_lines.len() >= MAX_RECENT_RING_LINES {
+        st.recent_lines.pop_front();
+    }
+    st.recent_lines.push_back(header.clone());
     for path in &st.sinks {
         if first_init {
             let _ = reset_file_with_line(path, &header);
@@ -245,17 +254,267 @@ pub fn init_session(dll_dir: Option<&Path>, host_ui_active: bool, masterlist_url
 /// Appends a timestamped diagnostic event to all active `americasm.log` sinks.
 /// No-op when MP session logging has not been initialized (100% SP dormant).
 pub fn log(category: &str, detail: &str) {
+    let line = format_log_line(category, detail);
     let paths: Vec<PathBuf> = {
-        let Ok(st) = state_lock().lock() else {
+        let Ok(mut st) = state_lock().lock() else {
             return;
         };
         if !st.enabled || st.sinks.is_empty() {
             return;
         }
+        if st.recent_lines.len() >= MAX_RECENT_RING_LINES {
+            st.recent_lines.pop_front();
+        }
+        st.recent_lines.push_back(line.clone());
         st.sinks.clone()
     };
-    let line = format_log_line(category, detail);
     for path in paths {
         let _ = append_line_bounded(&path, &line);
     }
+}
+
+/// Returns up to `limit` most recent in-memory diagnostic log lines.
+pub fn recent_log_lines(limit: usize) -> Vec<String> {
+    let Ok(st) = state_lock().lock() else {
+        return Vec::new();
+    };
+    let skip = st.recent_lines.len().saturating_sub(limit);
+    st.recent_lines.iter().skip(skip).cloned().collect()
+}
+
+/// Formats `unix_secs` as a compact filename-safe UTC timestamp (`YYYYMMDD-HHMMSS`).
+pub fn format_filename_utc_timestamp(unix_secs: u64) -> String {
+    let iso = format_utc_timestamp(u128::from(unix_secs) * 1000);
+    // `YYYY-MM-DDTHH:MM:SS.mmmZ` -> `YYYYMMDD-HHMMSS`
+    if iso.len() >= 19 {
+        format!(
+            "{}{}{}-{}{}{}",
+            &iso[0..4],
+            &iso[5..7],
+            &iso[8..10],
+            &iso[11..13],
+            &iso[14..16],
+            &iso[17..19],
+        )
+    } else {
+        unix_secs.to_string()
+    }
+}
+
+fn is_private_or_loopback_ipv4(a: u8, b: u8) -> bool {
+    a == 127 || a == 10 || (a == 192 && b == 168) || (a == 172 && (16..=31).contains(&b)) || a == 0
+}
+
+/// Redacts any public IPv4 addresses (preserving `127.0.0.1` and private RFC1918 LAN ranges),
+/// Bearer tokens, RCON passwords, and private keys / PEM blocks from diagnostic output.
+pub fn redact_diagnostics_text(raw: &str) -> String {
+    let mut out_lines = Vec::new();
+    let mut in_pem_private_key = false;
+
+    for raw_line in raw.lines() {
+        let upper = raw_line.to_ascii_uppercase();
+        if upper.contains("BEGIN") && upper.contains("PRIVATE KEY") {
+            in_pem_private_key = true;
+            out_lines.push("[REDACTED_PRIVATE_KEY]".to_owned());
+            continue;
+        }
+        if in_pem_private_key {
+            if upper.contains("END") && upper.contains("PRIVATE KEY") {
+                in_pem_private_key = false;
+            }
+            continue;
+        }
+
+        let mut words = Vec::new();
+        let mut redact_next = false;
+        for token in raw_line.split_whitespace() {
+            if redact_next {
+                let lower_tok = token.to_ascii_lowercase();
+                if matches!(lower_tok.as_str(), "bearer" | "basic" | "token") {
+                    words.push(token.to_owned());
+                    // Keep `redact_next = true` so the credential immediately following
+                    // `Authorization: Bearer <secret>` is redacted!
+                    continue;
+                }
+                words.push("[REDACTED]".to_owned());
+                redact_next = false;
+                continue;
+            }
+            let lower = token.to_ascii_lowercase();
+            let stripped_colon = lower.trim_end_matches(':');
+            if matches!(
+                stripped_colon,
+                "bearer"
+                    | "token"
+                    | "password"
+                    | "rcon_password"
+                    | "secret"
+                    | "authorization"
+                    | "private_key"
+                    | "privkey"
+            ) {
+                words.push(token.to_owned());
+                redact_next = true;
+                continue;
+            }
+            if let Some((lhs, _rhs)) = token.split_once('=') {
+                let key = lhs.to_ascii_lowercase();
+                if key.contains("token")
+                    || key.contains("secret")
+                    || key.contains("password")
+                    || key.contains("privkey")
+                    || key.contains("private_key")
+                    || key.ends_with("_key")
+                {
+                    words.push(format!("{lhs}=[REDACTED]"));
+                    continue;
+                }
+            }
+            words.push(redact_public_ipv4_in_token(token));
+        }
+        out_lines.push(words.join(" "));
+    }
+    out_lines.join("\n")
+}
+
+fn redact_public_ipv4_in_token(token: &str) -> String {
+    let bytes = token.as_bytes();
+    let mut out = String::with_capacity(token.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit()
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+            && let Some((end, a, b)) = parse_ipv4_at(token, i)
+            && (end == bytes.len() || !bytes[end].is_ascii_alphanumeric())
+        {
+            if is_private_or_loopback_ipv4(a, b) {
+                out.push_str(&token[i..end]);
+            } else {
+                out.push_str("[REDACTED_IP]");
+            }
+            i = end;
+            continue;
+        }
+        let ch = token[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn parse_ipv4_at(s: &str, start: usize) -> Option<(usize, u8, u8)> {
+    let bytes = s.as_bytes();
+    let mut i = start;
+    let mut octets = [0u8; 4];
+    for (idx, slot) in octets.iter_mut().enumerate() {
+        let num_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() && i - num_start < 3 {
+            i += 1;
+        }
+        if i == num_start {
+            return None;
+        }
+        *slot = s[num_start..i].parse::<u8>().ok()?;
+        if idx < 3 {
+            if bytes.get(i) != Some(&b'.') {
+                return None;
+            }
+            i += 1;
+        }
+    }
+    // Reject `1.2.3.4.5` (e.g. version strings with extra numeric dot segments).
+    if bytes.get(i) == Some(&b'.') && bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
+        return None;
+    }
+    Some((i, octets[0], octets[1]))
+}
+
+/// Self-contained diagnostics report snapshot exported by `F8 diag` / `Export Diagnostics`.
+#[derive(Clone, Debug, Default)]
+pub struct DiagnosticsExportInput {
+    pub aob_summary: String,
+    pub nui_summary: String,
+    pub network_summary: String,
+    pub resmon_lines: Vec<String>,
+    pub extra_log_lines: Vec<String>,
+}
+
+/// Writes a self-contained, redacted `americasm-diag-<timestamp>.txt` into `data_mp_dir`
+/// (strictly `<data-mp>\`, never SP `data\`).
+pub fn export_redacted_diagnostics(
+    data_mp_dir: &Path,
+    input: &DiagnosticsExportInput,
+) -> Result<PathBuf, String> {
+    if data_mp_dir.as_os_str().is_empty() {
+        return Err("data-mp directory is not configured".to_owned());
+    }
+    fs::create_dir_all(data_mp_dir)
+        .map_err(|e| format!("failed to create diagnostics dir: {e}"))?;
+
+    let unix_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let ts_tag = format_filename_utc_timestamp(unix_secs);
+    let ts_iso = format_utc_timestamp(u128::from(unix_secs) * 1000);
+    let path = data_mp_dir.join(format!("americasm-diag-{ts_tag}.txt"));
+
+    let mut raw = String::with_capacity(4096);
+    raw.push_str("=== AmericasM Redacted Diagnostics Report ===\n");
+    raw.push_str(&format!(
+        "Build Version : v{CLIENT_VERSION} (protocol={PROTOCOL_VERSION})\n"
+    ));
+    raw.push_str(&format!("Generated UTC : {ts_iso}\n\n"));
+
+    raw.push_str("[AOB & Runtime Summary]\n");
+    raw.push_str(if input.aob_summary.is_empty() {
+        "Not attached"
+    } else {
+        &input.aob_summary
+    });
+    raw.push('\n');
+    if !input.nui_summary.is_empty() {
+        raw.push_str(&format!("NUI Backend   : {}\n", input.nui_summary));
+    }
+
+    raw.push_str("\n[Network & Telemetry]\n");
+    raw.push_str(if input.network_summary.is_empty() {
+        "Disconnected"
+    } else {
+        &input.network_summary
+    });
+    raw.push('\n');
+
+    raw.push_str("\n[Client Resmon]\n");
+    if input.resmon_lines.is_empty() {
+        raw.push_str("No active client Lua resources\n");
+    } else {
+        for line in &input.resmon_lines {
+            raw.push_str(line);
+            raw.push('\n');
+        }
+    }
+
+    raw.push_str("\n[Recent Log Lines]\n");
+    let mut log_lines = recent_log_lines(100);
+    if log_lines.is_empty() && !input.extra_log_lines.is_empty() {
+        log_lines = input.extra_log_lines.clone();
+    } else if !input.extra_log_lines.is_empty() {
+        for l in &input.extra_log_lines {
+            if !log_lines.contains(l) {
+                log_lines.push(l.clone());
+            }
+        }
+    }
+    if log_lines.is_empty() {
+        raw.push_str("(no recent diagnostic log lines)\n");
+    } else {
+        for line in log_lines {
+            raw.push_str(&line);
+            raw.push('\n');
+        }
+    }
+
+    let redacted = redact_diagnostics_text(&raw);
+    fs::write(&path, redacted).map_err(|e| format!("failed to write diagnostics file: {e}"))?;
+    Ok(path)
 }

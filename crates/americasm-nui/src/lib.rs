@@ -36,8 +36,10 @@ pub use security::{
     validate_nui_json_payload, validate_nui_origin, validate_nui_url,
 };
 pub use webview2::{
-    AssetResolver, NuiCallbackRequest, NuiHostCmd, WebView2Bridge, WebView2Config,
-    parse_inbound_web_message,
+    AssetResolver, EdgeWebViewRuntime, NuiCallbackRequest, NuiHostCmd, WebView2Bridge,
+    WebView2Config, discover_edge_webview_runtime, is_verified_absolute_dll_path,
+    is_verified_existing_dll, parse_edge_webview_semver, parse_inbound_web_message,
+    select_best_edge_webview_runtime_in_roots,
 };
 
 /// Maximum queued outbound NUI messages before dropping oldest stale frames.
@@ -147,6 +149,7 @@ pub type NuiCallbackFn = Arc<dyn Fn(&str) -> Result<String, NuiError> + Send + S
 pub struct NuiManager {
     surface: OverlaySurface,
     bridge: Option<WebView2Bridge>,
+    last_attach_detail: String,
     focus: NuiFocusState,
     focus_owner: Option<String>,
     rp_policy: RpUiPolicyState,
@@ -192,12 +195,16 @@ impl NuiManager {
             parent_hwnd,
             user_data_folder,
             allow_devtools,
+            loader_search_dir: None,
         };
         match WebView2Bridge::spawn(config, resolver) {
             Ok(bridge) => {
                 let mut surface = OverlaySurface::attach_to_hwnd(parent_hwnd);
                 surface.backend = NuiBackendMode::WebView2DirectComposition;
-                Self::with_surface(surface, Some(bridge))
+                let detail = bridge.backend_description().to_owned();
+                let mut mgr = Self::with_surface(surface, Some(bridge));
+                mgr.last_attach_detail = detail;
+                mgr
             }
             Err(reason) => {
                 tracing::info!(
@@ -205,7 +212,9 @@ impl NuiManager {
                     reason = %reason,
                     "WebView2 live backend unavailable; using HeadlessFallback"
                 );
-                Self::with_surface(OverlaySurface::headless(), None)
+                let mut mgr = Self::with_surface(OverlaySurface::headless(), None);
+                mgr.last_attach_detail = reason;
+                mgr
             }
         }
     }
@@ -214,6 +223,7 @@ impl NuiManager {
         Self {
             surface,
             bridge,
+            last_attach_detail: "headless".to_owned(),
             focus: NuiFocusState::default(),
             focus_owner: None,
             rp_policy: RpUiPolicyState::default(),
@@ -234,6 +244,18 @@ impl NuiManager {
         user_data_folder: PathBuf,
         resolver: AssetResolver,
     ) -> bool {
+        self.try_attach_live_webview2_with_dir(parent_hwnd, user_data_folder, None, resolver)
+    }
+
+    /// Attaches a live WebView2 STA backend, optionally also checking `loader_search_dir` (e.g.
+    /// `<asi_dll_dir>`) for `WebView2Loader.dll` before falling back to direct EdgeWebView Runtime.
+    pub fn try_attach_live_webview2_with_dir(
+        &mut self,
+        parent_hwnd: usize,
+        user_data_folder: PathBuf,
+        loader_search_dir: Option<PathBuf>,
+        resolver: AssetResolver,
+    ) -> bool {
         if self.bridge.is_some() || parent_hwnd == 0 {
             return self.bridge.is_some();
         }
@@ -244,11 +266,13 @@ impl NuiManager {
             parent_hwnd,
             user_data_folder,
             allow_devtools,
+            loader_search_dir,
         };
         match WebView2Bridge::spawn(config, resolver) {
             Ok(bridge) => {
                 self.surface.backend = NuiBackendMode::WebView2DirectComposition;
                 self.surface.parent_hwnd = parent_hwnd;
+                self.last_attach_detail = bridge.backend_description().to_owned();
                 for frame in self.mounted_frames() {
                     bridge.send(NuiHostCmd::MountFrame {
                         resource: frame.resource,
@@ -272,11 +296,17 @@ impl NuiManager {
                 self.bridge = Some(bridge);
                 true
             }
-            Err(_) => {
+            Err(reason) => {
                 self.surface.backend = NuiBackendMode::HeadlessFallback;
+                self.last_attach_detail = reason;
                 false
             }
         }
+    }
+
+    /// Returns the loaded WebView2 backend/version string or the exact fallback failure reason.
+    pub fn last_attach_detail(&self) -> &str {
+        &self.last_attach_detail
     }
 
     pub fn backend_mode(&self) -> NuiBackendMode {

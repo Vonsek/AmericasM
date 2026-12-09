@@ -1803,6 +1803,17 @@ impl Server {
             );
         }
 
+        let mut world_state = WorldStateManager::new();
+        let mut initial_env = world_state.env().clone();
+        initial_env.enable_wanted_police = config.enable_wanted_police;
+        world_state.set_env(initial_env);
+        let _ = state_bags.apply_authoritative(
+            BagTarget::Global,
+            "world:wanted_police",
+            BagValue::Bool(config.enable_wanted_police),
+            true,
+        );
+
         let mut server = Self {
             config,
             socket,
@@ -1820,7 +1831,7 @@ impl Server {
             state_bags,
             entity_authority,
             lag_comp: LagCompensator::new(),
-            world_state: WorldStateManager::new(),
+            world_state,
             sp_switches,
             traffic_density: 100,
             ped_density: 100,
@@ -9020,6 +9031,16 @@ impl Server {
         let mut env = self.world_state.env().clone();
         env.server_controls_population = self.sp_switches.server_controls_population;
         env.population_density = f32::from(self.traffic_density.max(self.ped_density)) / 100.0;
+        if let Some(police) = patch.enable_police {
+            env.enable_wanted_police = police;
+            let wanted_delta = self.state_bags.apply_authoritative(
+                BagTarget::Global,
+                "world:wanted_police",
+                BagValue::Bool(police),
+                true,
+            );
+            self.broadcast_reliable(ReliableMsg::StateBagDelta(wanted_delta), None, now);
+        }
         if let Some(frozen) = patch.clock_frozen {
             env.freeze_clock = frozen;
         }

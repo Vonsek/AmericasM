@@ -228,6 +228,16 @@ impl ClientResourceManager {
         self.active_bundles.len()
     }
 
+    /// Returns `(synced_resources, total_authenticated_resources)` for the loading progress screen.
+    pub fn sync_progress(&self) -> (usize, usize) {
+        (self.active_bundles.len(), self.last_auth_manifest.len())
+    }
+
+    /// Returns `true` while a background BLAKE3 resource sync batch is actively downloading.
+    pub fn is_syncing(&self) -> bool {
+        self.syncing
+    }
+
     pub fn loaded_resources(&self) -> Vec<String> {
         self.runtime.loaded_resources()
     }
@@ -317,6 +327,17 @@ impl ClientResourceManager {
     /// `<data-mp>\nui-cache\` (never touching Singleplayer `data\`). Automatically degrades to
     /// `HeadlessFallback` if WebView2 runtime is absent.
     pub fn attach_nui_hwnd(&mut self, parent_hwnd: usize, nui_cache_dir: PathBuf) -> bool {
+        self.attach_nui_hwnd_with_dir(parent_hwnd, nui_cache_dir, None)
+    }
+
+    /// Attaches the live WebView2 NUI compositor to `parent_hwnd`, also checking `asi_dll_dir`
+    /// for a bundled `WebView2Loader.dll` before direct Edge WebView2 Runtime discovery.
+    pub fn attach_nui_hwnd_with_dir(
+        &mut self,
+        parent_hwnd: usize,
+        nui_cache_dir: PathBuf,
+        asi_dll_dir: Option<PathBuf>,
+    ) -> bool {
         if parent_hwnd == 0 || self.nui_attached_hwnd == parent_hwnd {
             return self.nui_attached_hwnd != 0;
         }
@@ -328,12 +349,19 @@ impl ClientResourceManager {
                 .map_err(|_| NuiError::AssetNotFound(url.to_owned()))?;
             VirtualHostMapper::resolve_bundle_map(&guard, url)
         });
-        let attached = self
-            .nui
-            .try_attach_live_webview2(parent_hwnd, nui_cache_dir, resolver);
+        let attached = self.nui.try_attach_live_webview2_with_dir(
+            parent_hwnd,
+            nui_cache_dir,
+            asi_dll_dir,
+            resolver,
+        );
         crate::diag_log::log(
             "nui_attach",
-            &format!("hwnd=0x{parent_hwnd:x} live={attached} mode={:?}", self.nui.backend_mode()),
+            &format!(
+                "hwnd=0x{parent_hwnd:x} live={attached} mode={:?} detail={}",
+                self.nui.backend_mode(),
+                self.nui.last_attach_detail(),
+            ),
         );
         attached
     }

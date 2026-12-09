@@ -18,19 +18,8 @@ pub enum NuiBackendMode {
 pub fn detect_webview2_runtime() -> bool {
     #[cfg(windows)]
     {
-        // Check standard system-wide & per-user Edge WebView2 runtime directories without spawning processes.
-        let candidates = [
-            std::env::var_os("ProgramFiles(x86)")
-                .map(|p| std::path::PathBuf::from(p).join(r"Microsoft\EdgeWebView\Application")),
-            std::env::var_os("ProgramFiles")
-                .map(|p| std::path::PathBuf::from(p).join(r"Microsoft\EdgeWebView\Application")),
-            std::env::var_os("LOCALAPPDATA")
-                .map(|p| std::path::PathBuf::from(p).join(r"Microsoft\EdgeWebView\Application")),
-        ];
-        for dir in candidates.into_iter().flatten() {
-            if dir.is_dir() {
-                return true;
-            }
+        if webview2::discover_edge_webview_runtime().is_some() {
+            return true;
         }
         // Probe `WebView2Loader.dll` strictly from System32 as a datafile (zero CWD/PATH DLL
         // planting and zero `DllMain` execution).

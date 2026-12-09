@@ -298,3 +298,69 @@ fn masterlist_url_parser_accepts_https_and_http_and_rejects_invalid_schemes() {
     assert_eq!(format_winhttp_error(12175), "TLS security error");
     assert_eq!(format_winhttp_error(12345), "WinHTTP error 12345");
 }
+
+#[test]
+fn known_servers_json_persists_favorites_recents_and_preserves_tofu_keys() {
+    use americasm_proto::KnownServersStore;
+
+    let path = std::env::temp_dir().join(format!(
+        "americasm_known_servers_browser_{}_{}.json",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_file(&path);
+
+    // 1. Seed a TOFU Ed25519 pinned server key in `known_servers.json`.
+    let pubkey = [0xABu8; 32];
+    let mut tofu = KnownServersStore::new();
+    tofu.verify_or_trust("play.americasm.tech:30120", &pubkey)
+        .unwrap();
+    tofu.save(&path).unwrap();
+
+    // 2. Persist favorite + recent connection via ServerBrowserStore on the SAME `known_servers.json`.
+    let mut browser = ServerBrowserStore::load_or_empty(&path);
+    assert!(browser.toggle_favorite(
+        "play.americasm.tech:30120",
+        "Leonida RP",
+        ServerProfile::High
+    ));
+    browser.record_connect(
+        "play.americasm.tech:30120",
+        "Leonida RP",
+        ServerProfile::High,
+        1_700_000_500,
+    );
+    browser.record_connect(
+        "198.51.100.7:30120",
+        "Vice Freeroam",
+        ServerProfile::Standard,
+        1_700_000_900,
+    );
+
+    // 3. Reloading TOFU store MUST preserve pinned key AND reject a MITM key change!
+    let reloaded_tofu = KnownServersStore::load(&path).expect("valid known_servers.json");
+    assert_eq!(
+        reloaded_tofu.get("play.americasm.tech:30120"),
+        Some(&pubkey)
+    );
+    assert!(
+        reloaded_tofu
+            .verify_existing("play.americasm.tech:30120", &[0xCDu8; 32])
+            .is_err()
+    );
+
+    // 4. Reloading ServerBrowserStore MUST preserve favorites and recents sorted newest-first.
+    let reloaded_browser = ServerBrowserStore::load_or_empty(&path);
+    assert!(reloaded_browser.is_favorite("play.americasm.tech:30120"));
+    assert!(!reloaded_browser.is_favorite("198.51.100.7:30120"));
+    let recents = reloaded_browser.recent_history(10);
+    assert_eq!(recents.len(), 2);
+    assert_eq!(recents[0].endpoint, "198.51.100.7:30120");
+    assert_eq!(recents[1].endpoint, "play.americasm.tech:30120");
+    assert_eq!(recents[1].name, "Leonida RP");
+
+    let _ = std::fs::remove_file(&path);
+}

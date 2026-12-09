@@ -629,4 +629,101 @@ fn v2_1_multiframe_z_order_cap_16_focus_lease_and_inbound_parsing() {
         std::sync::Arc::new(|u| Err(NuiError::AssetNotFound(u.to_owned()))),
     );
     assert_eq!(fallback.backend_mode(), NuiBackendMode::HeadlessFallback);
+    assert!(
+        fallback.last_attach_detail().contains("invalid parent HWND"),
+        "fallback should expose exact attach failure reason, got '{}'",
+        fallback.last_attach_detail()
+    );
+}
+
+#[test]
+fn edge_webview_semver_selection_picks_highest_valid_version() {
+    use americasm_nui::{parse_edge_webview_semver, select_best_edge_webview_runtime_in_roots};
+
+    assert_eq!(parse_edge_webview_semver("134.0.3124.93"), Some((134, 0, 3124, 93)));
+    assert_eq!(parse_edge_webview_semver("135.1.10"), Some((135, 1, 10, 0)));
+    assert_eq!(parse_edge_webview_semver("SetupMetrics"), None);
+    assert_eq!(parse_edge_webview_semver("134.0.3124.93.1"), None);
+    assert_eq!(parse_edge_webview_semver(""), None);
+    assert_eq!(parse_edge_webview_semver(" 134.0.1.0"), None);
+
+    let base = std::env::temp_dir().join(format!(
+        "americasm_edgewv_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let root_a = base.join("root_a");
+    let root_b = base.join("root_b");
+
+    // Older valid version in root_a
+    let v_old = root_a.join("131.0.2903.86").join("EBWebView").join("x64");
+    std::fs::create_dir_all(&v_old).unwrap();
+    std::fs::write(v_old.join("EmbeddedBrowserWebView.dll"), b"stub").unwrap();
+
+    // Higher version directory WITHOUT the x64 DLL (must be skipped!)
+    let v_incomplete = root_a.join("199.0.0.1").join("EBWebView").join("x64");
+    std::fs::create_dir_all(&v_incomplete).unwrap();
+
+    // Non-semver directory (must be skipped!)
+    std::fs::create_dir_all(root_a.join("SetupMetrics")).unwrap();
+
+    // Newer valid version in root_b
+    let v_new = root_b.join("134.0.3124.93").join("EBWebView").join("x64");
+    std::fs::create_dir_all(&v_new).unwrap();
+    std::fs::write(v_new.join("EmbeddedBrowserWebView.dll"), b"stub").unwrap();
+
+    let selected = select_best_edge_webview_runtime_in_roots(&[root_a, root_b])
+        .expect("should select highest valid EdgeWebView runtime");
+    assert_eq!(selected.version, "134.0.3124.93");
+    assert_eq!(selected.semver, (134, 0, 3124, 93));
+    assert!(selected.dll_path.is_absolute());
+    assert!(selected.dll_path.ends_with("EmbeddedBrowserWebView.dll"));
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn verified_dll_path_rejects_relative_and_traversal() {
+    use std::path::Path;
+
+    use americasm_nui::{is_verified_absolute_dll_path, is_verified_existing_dll};
+
+    assert!(!is_verified_absolute_dll_path(Path::new("WebView2Loader.dll")));
+    assert!(!is_verified_absolute_dll_path(Path::new("./WebView2Loader.dll")));
+    assert!(!is_verified_absolute_dll_path(Path::new("..\\WebView2Loader.dll")));
+
+    let base = std::env::temp_dir().join(format!("americasm_dllval_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+
+    let traversal = base.join("..").join("WebView2Loader.dll");
+    assert!(!is_verified_absolute_dll_path(&traversal));
+
+    let not_dll = base.join("EmbeddedBrowserWebView.exe");
+    std::fs::write(&not_dll, b"stub").unwrap();
+    assert!(!is_verified_absolute_dll_path(&not_dll));
+    assert!(!is_verified_existing_dll(&not_dll));
+
+    let valid_dll = base.join("WebView2Loader.dll");
+    assert!(is_verified_absolute_dll_path(&valid_dll));
+    assert!(!is_verified_existing_dll(&valid_dll));
+    std::fs::write(&valid_dll, b"stub").unwrap();
+    assert!(is_verified_existing_dll(&valid_dll));
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[cfg(windows)]
+#[test]
+fn live_windows_edge_webview_runtime_discovery() {
+    use americasm_nui::{
+        detect_webview2_runtime, discover_edge_webview_runtime, is_verified_existing_dll,
+    };
+
+    if let Some(rt) = discover_edge_webview_runtime() {
+        assert!(!rt.version.is_empty());
+        assert!(rt.semver.0 > 0);
+        assert!(is_verified_existing_dll(&rt.dll_path));
+        assert!(detect_webview2_runtime());
+    }
 }

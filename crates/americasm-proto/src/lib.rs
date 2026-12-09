@@ -47,7 +47,7 @@ pub use codec::{
 };
 pub use config::{DEFAULT_PUBLIC_MASTERLIST_URL, MpConfig, parse_u64_hex_or_dec};
 pub use crypto::{
-    COOKIE_EPOCH_SECS, CryptoError, DEFAULT_GAME_BUILD_HASH, KnownServersStore,
+    COOKIE_EPOCH_SECS, CryptoError, DEFAULT_GAME_BUILD_HASH, KnownServerMeta, KnownServersStore,
     LMP2_DATA_HEADER_SIZE, LMP2_MAGIC, LMP2_TAG_SIZE, LMP2_VERSION, Lmp2Frame,
     MAX_WIRE_PACKET_SIZE, MIN_DISCOVER_FRAME_BYTES, RELEASE_VERSION, ReplayWindow,
     ServerHandshakeContext, ServerHandshakeResult, SessionCipher, TofuError, TofuOutcome,

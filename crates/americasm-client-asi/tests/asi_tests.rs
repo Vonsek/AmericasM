@@ -3963,3 +3963,289 @@ fn v2_4_client_hot_reload_vfs_blocklist_server_ped_mirror_and_f8_resmon() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn v2_polish_step3_sanitize_connect_address_and_focus_input_guards() {
+    use americasm::overlay_input::{
+        InputTracker, VK_CONTROL, VK_T, WM_CHAR, WM_KEYDOWN, WM_KILLFOCUS,
+        process_window_message,
+    };
+    use americasm::overlay_ui::{OverlayCommand, StandaloneOverlayUi, sanitize_connect_address};
+    use std::time::Instant;
+
+    // Double-paste & prefix sanitization cases.
+    assert_eq!(
+        sanitize_connect_address("  136.148.214.244  ").unwrap(),
+        "136.148.214.244"
+    );
+    assert_eq!(
+        sanitize_connect_address("connect 136.148.214.244").unwrap(),
+        "136.148.214.244"
+    );
+    assert_eq!(
+        sanitize_connect_address("americasm://play.americasm.tech:30120/").unwrap(),
+        "play.americasm.tech:30120"
+    );
+    assert_eq!(
+        sanitize_connect_address("https://play.americasm.tech/").unwrap(),
+        "play.americasm.tech"
+    );
+    assert_eq!(
+        sanitize_connect_address("http://127.0.0.1:30120").unwrap(),
+        "127.0.0.1:30120"
+    );
+    assert_eq!(
+        sanitize_connect_address("136.148.214.244connect 136.148.214.244").unwrap(),
+        "136.148.214.244"
+    );
+    assert_eq!(
+        sanitize_connect_address("136.148.214.244136.148.214.244").unwrap(),
+        "136.148.214.244"
+    );
+    assert_eq!(
+        sanitize_connect_address("136.148.214.244:30120136.148.214.244:30120").unwrap(),
+        "136.148.214.244:30120"
+    );
+    assert_eq!(
+        sanitize_connect_address("play.americasm.techplay.americasm.tech").unwrap(),
+        "play.americasm.tech"
+    );
+    assert_eq!(
+        sanitize_connect_address("americasm://136.148.214.244americasm://136.148.214.244").unwrap(),
+        "136.148.214.244"
+    );
+
+    // Crisp errors on empty or malformed input.
+    assert!(sanitize_connect_address("   ").is_err());
+    assert!(sanitize_connect_address("136.148.214.999").is_err());
+    assert!(sanitize_connect_address("play.americasm.tech:0").is_err());
+    assert!(sanitize_connect_address("play.americasm.tech:99999").is_err());
+    assert!(sanitize_connect_address("not a valid host").is_err());
+
+    // Both F8 console and overlay Direct Connect use `sanitize_connect_address`.
+    let mut ui = StandaloneOverlayUi::new("https://americasm.tech");
+    ui.direct_connect = "136.148.214.244connect 136.148.214.244".to_owned();
+    let cmd = ui.submit_connect().expect("sanitized connect command");
+    assert_eq!(
+        cmd,
+        OverlayCommand::Connect {
+            endpoint: "136.148.214.244:30120".to_owned(),
+            server_name: "136.148.214.244:30120".to_owned(),
+        }
+    );
+
+    let mut ui2 = StandaloneOverlayUi::new("https://americasm.tech");
+    let cmd2 = ui2
+        .execute_console_command("connect 136.148.214.244136.148.214.244")
+        .expect("F8 sanitized connect command");
+    assert_eq!(
+        cmd2,
+        OverlayCommand::Connect {
+            endpoint: "136.148.214.244:30120".to_owned(),
+            server_name: "136.148.214.244:30120".to_owned(),
+        }
+    );
+
+    // Pressing `T` opens chat without injecting a stray `'t'`, and `WM_KILLFOCUS` clears stuck modifiers.
+    let mut ui3 = StandaloneOverlayUi::new("https://americasm.tech");
+    ui3.enter_world();
+    let mut tracker = InputTracker::default();
+    let now = Instant::now();
+    let r_t = process_window_message(&mut ui3, &mut tracker, WM_KEYDOWN, VK_T as usize, 0, now, || None);
+    assert!(r_t.consumed && ui3.chat_open);
+    let r_char_t = process_window_message(&mut ui3, &mut tracker, WM_CHAR, 't' as usize, 0, now, || None);
+    assert!(r_char_t.consumed);
+    assert!(ui3.chat_input.is_empty(), "opening chat with T must not type a stray 't'");
+    let _ = process_window_message(&mut ui3, &mut tracker, WM_CHAR, 'h' as usize, 0, now, || None);
+    assert_eq!(ui3.chat_input, "h");
+
+    // Hold Ctrl then lose window focus -> Ctrl must NOT stay stuck!
+    let _ = process_window_message(&mut ui3, &mut tracker, WM_KEYDOWN, VK_CONTROL as usize, 0, now, || None);
+    assert!(tracker.ctrl_held);
+    let _ = process_window_message(&mut ui3, &mut tracker, WM_KILLFOCUS, 0, 0, now, || None);
+    assert!(!tracker.ctrl_held);
+}
+
+#[test]
+fn v2_polish_steps_2_4_5_6_loading_reconnect_netgraph_browser_and_redacted_diag() {
+    use americasm::diag_log::{
+        DiagnosticsExportInput, export_redacted_diagnostics, redact_diagnostics_text,
+    };
+    use americasm::overlay_ui::{
+        BrowserTab, HitAction, InWorldHudSnapshot, LoadingStage, OverlayCanvas, OverlayCommand,
+        OverlayScreen, StandaloneOverlayUi,
+    };
+    use americasm_proto::{ServerListing, ServerProfile};
+    use std::time::Instant;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "americasm_v2_polish_2456_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // 1. Step 2: 5-stage loading progress + Syncing Resources (X/Y) + Reconnect / Back to Browser card.
+    let mut ui = StandaloneOverlayUi::new("https://americasm.tech");
+    let known_path = tmp.join("known_servers.json");
+    ui.configure_known_servers_path(&known_path);
+    ui.begin_loading("136.148.214.244:30120", "Leonida RP");
+    assert_eq!(ui.screen, OverlayScreen::Loading);
+    assert_eq!(ui.loading_stage, LoadingStage::Resolving);
+    assert!(ui.loading_started_at.is_some());
+    ui.set_loading_stage(LoadingStage::Connecting);
+    ui.set_loading_stage(LoadingStage::Authenticating);
+    ui.set_loading_resource_progress(3, 10);
+    assert_eq!(ui.loading_stage, LoadingStage::SyncingResources);
+    assert_eq!(
+        ui.loading_stage.label_with_progress(3, 10),
+        "4/5  Syncing Resources (3/10)"
+    );
+    let mut canvas = OverlayCanvas::new(1280, 720);
+    ui.render(&mut canvas, &InWorldHudSnapshot::default());
+    assert!(
+        ui.hit_rects
+            .iter()
+            .any(|(_, a)| *a == HitAction::ClickCancelLoading)
+    );
+
+    // Unexpected disconnect shows Reconnect + Back to Browser card.
+    ui.show_disconnect_card(
+        "136.148.214.244:30120".to_owned(),
+        "Leonida RP".to_owned(),
+        "Server restarting".to_owned(),
+    );
+    assert_eq!(ui.screen, OverlayScreen::StartupBrowser);
+    ui.render(&mut canvas, &InWorldHudSnapshot::default());
+    let recon_rect = ui
+        .hit_rects
+        .iter()
+        .find_map(|&(r, a)| (a == HitAction::ClickReconnectLast).then_some(r))
+        .expect("Reconnect button must exist on unexpected disconnect card");
+    assert!(
+        ui.hit_rects
+            .iter()
+            .any(|(_, a)| *a == HitAction::ClickDismissDisconnectCard)
+    );
+    let cmd = ui.on_left_click(recon_rect.x + 5, recon_rect.y + 5, Instant::now());
+    assert_eq!(
+        cmd,
+        Some(OverlayCommand::Connect {
+            endpoint: "136.148.214.244:30120".to_owned(),
+            server_name: "Leonida RP".to_owned(),
+        })
+    );
+
+    // 2. Step 4: Live `F8 netgraph [on|off]` telemetry strip.
+    ui.enter_world();
+    let hud = InWorldHudSnapshot {
+        connection_status: "Connected".to_owned(),
+        server_name: "Leonida RP".to_owned(),
+        rtt_ms: 28,
+        packet_loss_pct: 0.4,
+        server_tick_hz: 25,
+        active_remote_peds: 12,
+        active_remote_vehicles: 5,
+        active_remote_props: 3,
+        fps: 118,
+        ..InWorldHudSnapshot::default()
+    };
+    assert!(!ui.netgraph_open);
+    assert_eq!(ui.execute_console_command("netgraph on"), None);
+    assert!(ui.netgraph_open);
+    ui.render(&mut canvas, &hud);
+    // Bottom-right corner strip must paint opaque Flat Industrial pixels.
+    let ng_idx = (((720 - 30) * 1280) + (1280 - 40)) * 4;
+    assert_eq!(canvas.pixels[ng_idx + 3], 0xFF);
+    assert_eq!(ui.execute_console_command("netgraph off"), None);
+    assert!(!ui.netgraph_open);
+
+    // 3. Step 5: Browser Favorites toggle, Recents tab, Ping badge, LAN tag & `known_servers.json` persistence.
+    ui.return_to_browser(None);
+    ui.servers = vec![ServerListing {
+        server_id: "lan:192.168.1.50:30120".to_owned(),
+        name: "[LAN] Studio Dev".to_owned(),
+        endpoint: "192.168.1.50:30120".to_owned(),
+        profile: ServerProfile::High,
+        players: 4,
+        max_players: 64,
+        tags: vec!["lan".to_owned()],
+        last_seen_unix: 0,
+    }];
+    ui.server_pings
+        .insert("192.168.1.50:30120".to_owned(), 7);
+    ui.render(&mut canvas, &hud);
+    let fav_rect = ui
+        .hit_rects
+        .iter()
+        .find_map(|&(r, a)| (a == HitAction::ToggleFavoriteRow(0)).then_some(r))
+        .expect("favorite toggle hit rect must be rendered on server row");
+    let _ = ui.on_left_click(fav_rect.x + 2, fav_rect.y + 2, Instant::now());
+    assert!(ui.favorites.contains("192.168.1.50:30120"));
+
+    // Reload into a fresh UI instance from `<data-mp>\known_servers.json` -> favorites & recents survive!
+    let mut ui_reloaded = StandaloneOverlayUi::new("https://americasm.tech");
+    ui_reloaded.configure_known_servers_path(&known_path);
+    assert!(ui_reloaded.favorites.contains("192.168.1.50:30120"));
+    ui_reloaded.tab = BrowserTab::Recent;
+    let recents = ui_reloaded.visible_servers();
+    assert!(
+        recents
+            .iter()
+            .any(|s| s.endpoint.eq_ignore_ascii_case("136.148.214.244:30120")),
+        "Recent tab must display persisted recent connections"
+    );
+
+    // 4. Step 6: F8 `diag` + clickable Export Diagnostics footer button + redacted export.
+    ui.console_open = true;
+    ui.render(&mut canvas, &hud);
+    let diag_btn = ui
+        .hit_rects
+        .iter()
+        .find_map(|&(r, a)| (a == HitAction::ClickExportDiagnostics).then_some(r))
+        .expect("Export Diagnostics footer button must be rendered in F8 console");
+    assert_eq!(
+        ui.on_left_click(diag_btn.x + 4, diag_btn.y + 4, Instant::now()),
+        Some(OverlayCommand::ExportDiagnostics)
+    );
+    assert_eq!(
+        ui.execute_console_command("diag"),
+        Some(OverlayCommand::ExportDiagnostics)
+    );
+
+    let raw_sensitive = "\
+endpoint=136.148.214.244:30120 loopback=127.0.0.1:30120
+Authorization: Bearer super_secret_token_999
+rcon_password=hunter2_rcon_pw
+private_key=deadbeefcafebabe
+-----BEGIN PRIVATE KEY-----
+MIIBVQIBADANBgkqhkiG9w0BAQEFAASCAT8wggE7
+-----END PRIVATE KEY-----";
+    let redacted = redact_diagnostics_text(raw_sensitive);
+    assert!(!redacted.contains("136.148.214.244"));
+    assert!(redacted.contains("[REDACTED_IP]:30120"));
+    assert!(redacted.contains("127.0.0.1:30120"));
+    assert!(!redacted.contains("super_secret_token_999"));
+    assert!(!redacted.contains("hunter2_rcon_pw"));
+    assert!(!redacted.contains("deadbeefcafebabe"));
+    assert!(!redacted.contains("MIIBVQIBADANBgkqhkiG9w0BAQEFAASCAT8wggE7"));
+
+    let exported = export_redacted_diagnostics(
+        &tmp,
+        &DiagnosticsExportInput {
+            aob_summary: "attached=true world_sync=true".to_owned(),
+            nui_summary: "mode=WebView2DirectComposition".to_owned(),
+            network_summary: "endpoint=136.148.214.244:30120 rtt_ms=28".to_owned(),
+            resmon_lines: vec!["americasm-core-ui avg=12us".to_owned()],
+            extra_log_lines: vec!["token=secret_abc_123".to_owned()],
+        },
+    )
+    .expect("export redacted diagnostics");
+    let body = std::fs::read_to_string(&exported).unwrap();
+    assert!(body.contains("AmericasM Redacted Diagnostics Report"));
+    assert!(body.contains("[REDACTED_IP]:30120"));
+    assert!(!body.contains("136.148.214.244"));
+    assert!(!body.contains("secret_abc_123"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

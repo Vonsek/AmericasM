@@ -48,6 +48,10 @@ preset = "freeroam"
 # Enable or suppress AI police response and wanted levels.
 enable_police = true
 
+# Opt-in wanted/police replication (`false` by default in ServerConfig for RP servers;
+# set `true` here for freeroam/sandbox servers that want local SP police active).
+enable_wanted_police = true
+
 # Enable or suppress ambient story/world NPC encounters.
 enable_npc_encounters = true
 
