@@ -20,6 +20,7 @@ pub const MAX_CLIPBOARD_PASTE_LEN: usize = 256;
 pub const WM_MOVE: u32 = 0x0003;
 pub const WM_SIZE: u32 = 0x0005;
 pub const WM_KILLFOCUS: u32 = 0x0008;
+pub const WM_SETTEXT: u32 = 0x000C;
 pub const WM_SETCURSOR: u32 = 0x0020;
 pub const WM_INPUT: u32 = 0x00FF;
 pub const WM_KEYDOWN: u32 = 0x0100;
@@ -38,6 +39,7 @@ pub const WM_MOUSEWHEEL: u32 = 0x020A;
 pub const WM_APP_NUI_F8_TOGGLE: u32 = 0x8041;
 pub const WM_APP_NUI_SHIFT_ESC: u32 = 0x8042;
 pub const WM_APP_SYNC_CURSOR: u32 = 0x8043;
+pub const WM_APP_SYNC_TITLE: u32 = 0x8044;
 
 pub const VK_BACK: u32 = 0x08;
 pub const VK_RETURN: u32 = 0x0D;
@@ -672,6 +674,60 @@ pub fn write_clipboard_text(_text: &str) -> bool {
 }
 
 static DESIRED_CURSOR_VISIBLE: AtomicBool = AtomicBool::new(false);
+static DESIRED_WINDOW_TITLE: std::sync::OnceLock<std::sync::Mutex<String>> =
+    std::sync::OnceLock::new();
+
+/// Formats the branded MP window title (`"AmericasM"` or `"AmericasM - <server>"`),
+/// replacing `larp.exe`'s `"Americas | LarpCity..."` titlebar in MP mode.
+pub fn format_americasm_window_title(server_name: Option<&str>) -> String {
+    let clean = server_name
+        .map(|s| {
+            s.chars()
+                .filter(|c| !c.is_control())
+                .take(80)
+                .collect::<String>()
+        })
+        .unwrap_or_default();
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        "AmericasM".to_owned()
+    } else {
+        format!("AmericasM - {trimmed}")
+    }
+}
+
+/// Updates the hooked game window titlebar and taskbar caption to `"AmericasM"` or
+/// `"AmericasM - <server_name>"` asynchronously on the HWND UI thread (100% SP-dormant).
+pub fn set_window_title_brand(server_name: Option<&str>) {
+    let title = format_americasm_window_title(server_name);
+    let cell = DESIRED_WINDOW_TITLE.get_or_init(|| std::sync::Mutex::new("AmericasM".to_owned()));
+    if let Ok(mut guard) = cell.lock() {
+        if *guard == title {
+            return;
+        }
+        *guard = title;
+    }
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
+        let hwnd = SUBCLASSED_HWND.load(Ordering::Acquire);
+        if hwnd != 0 {
+            // SAFETY: posting custom `WM_APP_SYNC_TITLE` asynchronously to subclassed HWND.
+            unsafe {
+                let _ = PostMessageW(hwnd as *mut core::ffi::c_void, WM_APP_SYNC_TITLE, 0, 0);
+            }
+        }
+    }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn current_branded_title_utf16() -> Vec<u16> {
+    let title = DESIRED_WINDOW_TITLE
+        .get()
+        .and_then(|m| m.try_lock().ok().map(|g| g.clone()))
+        .unwrap_or_else(|| "AmericasM".to_owned());
+    title.encode_utf16().chain(std::iter::once(0)).collect()
+}
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 fn force_unclip_and_show_arrow_cursor() {
@@ -784,6 +840,13 @@ pub unsafe fn ensure_wndproc_hooked(hwnd: isize) -> bool {
     ORIGINAL_WNDPROC.store(prev, Ordering::Release);
     SUBCLASSED_HWND.store(hwnd, Ordering::Release);
     apply_americasm_window_icon(hwnd as *mut core::ffi::c_void);
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
+        // SAFETY: asynchronously apply initial `"AmericasM"` branded title on HWND UI thread.
+        unsafe {
+            let _ = PostMessageW(hwnd as *mut core::ffi::c_void, WM_APP_SYNC_TITLE, 0, 0);
+        }
+    }
     crate::diag_log::log("wndproc", &format!("hooked=true hwnd=0x{hwnd:x}"));
     true
 }
@@ -997,6 +1060,40 @@ unsafe extern "system" fn overlay_wndproc(
     if msg == WM_APP_SYNC_CURSOR {
         apply_cursor_visibility_on_ui_thread(DESIRED_CURSOR_VISIBLE.load(Ordering::Acquire));
         return 0;
+    }
+    if msg == WM_APP_SYNC_TITLE {
+        let orig = ORIGINAL_WNDPROC.load(Ordering::Acquire);
+        if orig != 0 {
+            let wide = current_branded_title_utf16();
+            // SAFETY: forwarding `WM_SETTEXT` with null-terminated UTF-16 branded title to original WndProc.
+            let proc_fn: unsafe extern "system" fn(
+                *mut core::ffi::c_void,
+                u32,
+                usize,
+                isize,
+            ) -> isize = unsafe { std::mem::transmute(orig as usize) };
+            return unsafe {
+                CallWindowProcW(Some(proc_fn), hwnd, WM_SETTEXT, 0, wide.as_ptr() as isize)
+            };
+        }
+        return 0;
+    }
+    if msg == WM_SETTEXT && crate::overlay_d3d12::is_overlay_active() {
+        let orig = ORIGINAL_WNDPROC.load(Ordering::Acquire);
+        if orig != 0 {
+            let wide = current_branded_title_utf16();
+            // SAFETY: intercept host emulator's `"Americas | LarpCity..."` title updates and
+            // substitute `"AmericasM"` / `"AmericasM - <server>"` in MP mode.
+            let proc_fn: unsafe extern "system" fn(
+                *mut core::ffi::c_void,
+                u32,
+                usize,
+                isize,
+            ) -> isize = unsafe { std::mem::transmute(orig as usize) };
+            return unsafe {
+                CallWindowProcW(Some(proc_fn), hwnd, WM_SETTEXT, 0, wide.as_ptr() as isize)
+            };
+        }
     }
     if msg == WM_SETCURSOR && DESIRED_CURSOR_VISIBLE.load(Ordering::Acquire) {
         let hit_test = (lparam & 0xFFFF) as u16;

@@ -405,3 +405,66 @@ fn spawn_visibility_grace_kind_dressed_and_local_swap_cooldown() {
         t0 + LOCAL_MODEL_SWAP_COOLDOWN
     ));
 }
+
+// ---------------------------------------------------------------------------
+// 7. Live MetaPed SwissTable Scanner & Branded Window Title
+// ---------------------------------------------------------------------------
+
+#[test]
+fn metaped_swisstable_scanner_and_window_title_branding() {
+    use americasm::overlay_input::format_americasm_window_title;
+    use americasm::world_sync::{
+        MetapedCatalogCache, MetapedSlotKind, classify_metaped_category,
+        scan_metaped_item_table_items,
+    };
+
+    assert_eq!(format_americasm_window_title(None), "AmericasM");
+    assert_eq!(format_americasm_window_title(Some("   ")), "AmericasM");
+    assert_eq!(
+        format_americasm_window_title(Some("Leonida RP\r\n")),
+        "AmericasM - Leonida RP"
+    );
+
+    assert_eq!(classify_metaped_category(0x864b_03ae), Some(MetapedSlotKind::Hair));
+    assert_eq!(classify_metaped_category(0x4c5d_d09a), Some(MetapedSlotKind::Top));
+    assert_eq!(classify_metaped_category(0xeee0_a2b6), Some(MetapedSlotKind::Bottom));
+    assert_eq!(classify_metaped_category(0xd7c6_badd), Some(MetapedSlotKind::Shoes));
+    assert_eq!(classify_metaped_category(0x9925_c067), Some(MetapedSlotKind::Accessories));
+
+    let mut mem = FakeMemory::new();
+    let table_addr = 0x0000_0004_0000_1000usize;
+    let groups_addr = 0x0000_0004_0000_2000usize;
+    mem.write_u8(table_addr + 0x28, 1);
+    mem.write_u32(table_addr + 0x18, 1);
+    mem.write_u64(table_addr + 0x20, (groups_addr as u64) | 0x03); // tagged pointer
+
+    // Group 0: 16 control bytes (empty = 0x80, occupied slots 2 and 9).
+    let mut ctrl = [0x80u8; 16];
+    ctrl[2] = 0x1A;
+    ctrl[9] = 0x7F;
+    mem.write_bytes(groups_addr, &ctrl);
+    mem.write_u32(groups_addr + 0x10 + 2 * 12, 0xBEEF_0002);
+    mem.write_u32(groups_addr + 0x10 + 9 * 12, 0xCAFE_0009);
+
+    let items = scan_metaped_item_table_items(&mem, table_addr, 64);
+    assert_eq!(items, vec![0xBEEF_0002, 0xCAFE_0009]);
+
+    let cache = MetapedCatalogCache {
+        hair: vec![0x1111_0001, 0x1111_0002],
+        tops: vec![0x2222_0001],
+        ..MetapedCatalogCache::default()
+    };
+    assert_eq!(cache.resolve_item_hash(MetapedSlotKind::Hair, 0), None);
+    assert_eq!(
+        cache.resolve_item_hash(MetapedSlotKind::Hair, 1),
+        Some(0x1111_0001)
+    );
+    assert_eq!(
+        cache.resolve_item_hash(MetapedSlotKind::Hair, 3),
+        Some(0x1111_0001)
+    );
+    assert_eq!(
+        cache.resolve_item_hash(MetapedSlotKind::Top, 1),
+        Some(0x2222_0001)
+    );
+}

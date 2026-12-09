@@ -1676,6 +1676,10 @@ extern "C" fn on_script_tick_before(regs: *mut HookRegs, _user: usize) {
 extern "C" fn on_script_tick_after(_regs: *mut HookRegs, _user: usize) {
     ffi_guard("asi::on_script_tick_after", (), || {
         let paused = !ACTIVE_SCRIPT_TICK.load(Ordering::Relaxed);
+        if !paused {
+            // SAFETY: running on the live RAGE9 main script thread; 1 ns fast-path when queue empty.
+            let _ = unsafe { crate::native_invoker::drain_on_script_thread() };
+        }
         run_script_tick_inner(paused);
     });
 }
@@ -2206,6 +2210,7 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
                     );
                 }
                 crate::overlay_d3d12::notify_loading_stage(LoadingStage::SyncingResources);
+                crate::overlay_input::set_window_title_brand(Some(&server_info.name));
                 let log_path = rt.diag_log_path();
                 let conn_detail = format!(
                     "pid={} server='{}' encrypted={}",
@@ -2297,6 +2302,7 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
                 apply_client_script_flush(rt, flush);
             }
             ClientEvent::Disconnected { reason } => {
+                crate::overlay_input::set_window_title_brand(None);
                 let log_path = rt.diag_log_path();
                 append_diag_log(&log_path, "disconnected", &reason);
                 crate::diag_log::log("disconnected", &format!("reason={reason}"));

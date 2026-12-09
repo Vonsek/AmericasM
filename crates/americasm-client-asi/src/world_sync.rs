@@ -11,6 +11,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::process_mem::{ProcessMemory, SelfProcessMemory};
+
 /// Wire flag bit requesting server-side OneSync ambient street vehicle promotion (`owner = NONE`).
 pub const VEHICLE_FLAG_AMBIENT_PROMOTE: u16 = 0x8000;
 
@@ -410,6 +412,245 @@ pub fn is_metaped_variation_comp_valid(comp07_ptr: usize) -> bool {
     true
 }
 
+/// MetaPed customization slot category mapped from RAGE9's live `g_metaped_item_tables` JOAAT hashes.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum MetapedSlotKind {
+    Hair,
+    Beard,
+    Top,
+    Bottom,
+    Shoes,
+    Accessories,
+}
+
+/// Classifies a RAGE9 MetaPed `category_hash` (`[item_entry + 0x18]`) into a Character Studio slot.
+pub const fn classify_metaped_category(cat_hash: u32) -> Option<MetapedSlotKind> {
+    match cat_hash {
+        // `hair`
+        0x864b_03ae => Some(MetapedSlotKind::Hair),
+        // `beard`, `brows`
+        0x44d2_709f | 0x7c50_ad43 => Some(MetapedSlotKind::Beard),
+        // `top`, `upper`, `torso`, `coat`, `tank`
+        0x4c5d_d09a | 0x3294_3af2 | 0x7ea8_c1d8 | 0xa13f_4d28 | 0x0404_4647 => {
+            Some(MetapedSlotKind::Top)
+        }
+        // `bottom`, `lower`, `short`, `skirt`, `legs`
+        0xeee0_a2b6 | 0x43ca_ca9b | 0x9d43_fee8 | 0x4856_abeb | 0x8650_f673 => {
+            Some(MetapedSlotKind::Bottom)
+        }
+        // `shoes`, `shoe`, `boots`, `feet`
+        0xd7c6_badd | 0xb68e_74bd | 0x777e_c6ef | 0x1889_d3b0 => Some(MetapedSlotKind::Shoes),
+        // `hats`, `hat`, `headwear`, `glasses`, `eyewear`, `accessories`, `gloves`, `masks`, `mask`,
+        // `watches`, `watch`, `necklaces`, `chain`, `bracelets`, `bags`, `neckwear`, `socks`
+        0x9925_c067
+        | 0x973d_e809
+        | 0xf9ad_1a06
+        | 0x05cb_9f45
+        | 0x05e4_7ca6
+        | 0x79d7_df96
+        | 0xeabe_0032
+        | 0x7505_ef42
+        | 0xfaf8_f32f
+        | 0x7fe8_4e9e
+        | 0x446a_712a
+        | 0x284f_1925
+        | 0x238b_39d9
+        | 0xe42f_a6f7
+        | 0x6bc9_3976
+        | 0x5fc2_9285
+        | 0x7b42_0f92 => Some(MetapedSlotKind::Accessories),
+        _ => None,
+    }
+}
+
+/// Safely walks a RAGE9 MetaPed SwissTable (`g_metaped_item_tables[catalog_idx]`, stride `0x30`,
+/// group size `0xd0`: 16 control bytes + 16 × 12-byte slots) through [`ProcessMemory`] and returns
+/// sorted, deduplicated live `item_hash` values.
+pub fn scan_metaped_item_table_items<M: ProcessMemory>(
+    mem: &M,
+    table_addr: usize,
+    max_items: usize,
+) -> Vec<u32> {
+    if !is_plausible_user_ptr(table_addr) || max_items == 0 {
+        return Vec::new();
+    }
+    if mem.read_u8(table_addr + 0x28) != Some(1) {
+        return Vec::new();
+    }
+    let Some(num_groups) = mem
+        .read_u32(table_addr + 0x18)
+        .filter(|&n| n > 0 && n <= 4096)
+    else {
+        return Vec::new();
+    };
+    let Some(groups_raw) = mem.read_u64(table_addr + 0x20) else {
+        return Vec::new();
+    };
+    let groups_ptr = untag_ptr(groups_raw);
+    if !is_plausible_user_ptr(groups_ptr) {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    for g in 0..(num_groups as usize) {
+        let Some(group_addr) = groups_ptr.checked_add(g * 0xd0) else {
+            break;
+        };
+        let Some(ctrl) = mem.read_array::<16>(group_addr) else {
+            break;
+        };
+        for (slot_idx, &tag) in ctrl.iter().enumerate() {
+            if (tag & 0x80) != 0 {
+                continue;
+            }
+            if let Some(hash) = mem
+                .read_u32(group_addr + 0x10 + slot_idx * 12)
+                .filter(|&h| h != 0)
+            {
+                out.push(hash);
+                if out.len() >= max_items {
+                    break;
+                }
+            }
+        }
+        if out.len() >= max_items {
+            break;
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Cached live RAGE9 MetaPed item hashes bucketed by Character Studio category.
+#[derive(Clone, Debug, Default)]
+pub struct MetapedCatalogCache {
+    pub hair: Vec<u32>,
+    pub beard: Vec<u32>,
+    pub tops: Vec<u32>,
+    pub bottoms: Vec<u32>,
+    pub shoes: Vec<u32>,
+    pub accessories: Vec<u32>,
+    pub fallback_items: Vec<u32>,
+}
+
+impl MetapedCatalogCache {
+    /// Resolves a 1-based UI stepper index (`1..=N`) into a real live RAGE9 MetaPed `item_hash`.
+    /// Values `> 0xFFFF` are treated as raw 32-bit hashes directly; `0` means unset/default.
+    pub fn resolve_item_hash(&self, kind: MetapedSlotKind, raw_id: u32) -> Option<u32> {
+        if raw_id == 0 {
+            return None;
+        }
+        if raw_id > u32::from(u16::MAX) {
+            return Some(raw_id);
+        }
+        let bucket = match kind {
+            MetapedSlotKind::Hair => &self.hair,
+            MetapedSlotKind::Beard => &self.beard,
+            MetapedSlotKind::Top => &self.tops,
+            MetapedSlotKind::Bottom => &self.bottoms,
+            MetapedSlotKind::Shoes => &self.shoes,
+            MetapedSlotKind::Accessories => &self.accessories,
+        };
+        let list = if !bucket.is_empty() {
+            bucket
+        } else if !self.fallback_items.is_empty() {
+            &self.fallback_items
+        } else {
+            return None;
+        };
+        let idx = (raw_id as usize - 1) % list.len();
+        Some(list[idx])
+    }
+}
+
+static METAPED_CATALOG_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<MetapedCatalogCache>>> =
+    std::sync::OnceLock::new();
+
+unsafe fn ensure_metaped_catalog_loaded(
+    base: usize,
+    w3d: &ResolvedWorld3dSync,
+) -> Option<MetapedCatalogCache> {
+    let cell = METAPED_CATALOG_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = cell.try_lock()
+        && let Some(ref cached) = *guard
+    {
+        return Some(cached.clone());
+    }
+    let (Some(tables_rva), Some(find_rva)) = (w3d.g_metaped_item_tables, w3d.metaped_find_item)
+    else {
+        return None;
+    };
+    let mem = SelfProcessMemory::new();
+    let tables_base = untag_ptr(mem.read_u64(base + tables_rva)?);
+    if !is_plausible_user_ptr(tables_base) {
+        return None;
+    }
+    let all_hashes = scan_metaped_item_table_items(&mem, tables_base, 8192);
+    if all_hashes.is_empty() {
+        return None;
+    }
+
+    type FindItemFn = unsafe extern "C" fn(u8, u32) -> *const u8;
+    let find_item: FindItemFn = unsafe { std::mem::transmute(base + find_rva) };
+
+    let mut cache = MetapedCatalogCache::default();
+    for &item_hash in &all_hashes {
+        let mut cur_hash = item_hash;
+        let mut cat_hash = 0u32;
+        for _ in 0..4 {
+            let entry = untag_ptr(unsafe { find_item(0, cur_hash) } as u64);
+            if !is_plausible_user_ptr(entry) {
+                break;
+            }
+            if let Some(ch) = mem.read_u32(entry + 0x18).filter(|&v| v != 0) {
+                cat_hash = ch;
+                break;
+            }
+            let Some(parent) = mem.read_u32(entry + 0x04).filter(|&v| v != 0 && v != cur_hash)
+            else {
+                break;
+            };
+            cur_hash = parent;
+        }
+        if let Some(slot) = classify_metaped_category(cat_hash) {
+            match slot {
+                MetapedSlotKind::Hair => cache.hair.push(item_hash),
+                MetapedSlotKind::Beard => cache.beard.push(item_hash),
+                MetapedSlotKind::Top => cache.tops.push(item_hash),
+                MetapedSlotKind::Bottom => cache.bottoms.push(item_hash),
+                MetapedSlotKind::Shoes => cache.shoes.push(item_hash),
+                MetapedSlotKind::Accessories => cache.accessories.push(item_hash),
+            }
+        } else if cache.fallback_items.len() < 256 {
+            cache.fallback_items.push(item_hash);
+        }
+    }
+
+    crate::diag_log::log(
+        "metaped_catalog_loaded",
+        &format!(
+            "total={} hair={} beard={} tops={} bottoms={} shoes={} acc={} fallback={}",
+            all_hashes.len(),
+            cache.hair.len(),
+            cache.beard.len(),
+            cache.tops.len(),
+            cache.bottoms.len(),
+            cache.shoes.len(),
+            cache.accessories.len(),
+            cache.fallback_items.len()
+        ),
+    );
+
+    if let Ok(mut guard) = cell.lock() {
+        *guard = Some(cache.clone());
+    }
+    Some(cache)
+}
+
+#[repr(C, align(16))]
+struct Var12Aligned([u8; 16]);
+
 /// Applies synced `character:appearance` clothing & hair indices to a live ped using AOB-resolved
 /// MetaPed / component variation symbols with strict bounds checks.
 ///
@@ -469,6 +710,7 @@ pub unsafe fn engine_apply_ped_appearance(
     ) else {
         return false;
     };
+    let catalog = unsafe { ensure_metaped_catalog_loaded(base, w3d) };
     type BuildVar12Fn = unsafe extern "C" fn(*mut u8, u32, u8, u32);
     type StreamApplyVar12Fn =
         unsafe extern "C" fn(*mut u8, *mut u8, u8, *const u8, u8, *const [f32; 4]);
@@ -477,41 +719,47 @@ pub unsafe fn engine_apply_ped_appearance(
 
     let zero_vec = Vec4Aligned([0.0; 4]);
     let mut applied_any = false;
-    let pairs: [(u32, u32); 6] = [
-        (u32::from(app.hair_style), u32::from(app.hair_color)),
-        (u32::from(app.beard_style), u32::from(app.hair_color)),
-        (u32::from(app.top_drawable), u32::from(app.top_texture)),
-        (u32::from(app.pants_drawable), u32::from(app.pants_texture)),
-        (u32::from(app.shoes_drawable), u32::from(app.shoes_texture)),
+    let pairs: [(MetapedSlotKind, u32); 6] = [
+        (MetapedSlotKind::Hair, u32::from(app.hair_style)),
+        (MetapedSlotKind::Beard, u32::from(app.beard_style)),
+        (MetapedSlotKind::Top, u32::from(app.top_drawable)),
+        (MetapedSlotKind::Bottom, u32::from(app.pants_drawable)),
+        (MetapedSlotKind::Shoes, u32::from(app.shoes_drawable)),
         (
+            MetapedSlotKind::Accessories,
             u32::from(app.accessories_drawable),
-            u32::from(app.accessories_texture),
         ),
     ];
-    for (item_id, variant_id) in pairs {
-        if item_id == 0 {
+    for (slot_kind, raw_id) in pairs {
+        let Some(item_hash) = (if let Some(ref cat) = catalog {
+            cat.resolve_item_hash(slot_kind, raw_id)
+        } else if raw_id > u32::from(u16::MAX) {
+            Some(raw_id)
+        } else {
+            None
+        }) else {
             continue;
-        }
+        };
         if let Some(find_rva) = w3d.metaped_find_item {
             type FindItemFn = unsafe extern "C" fn(u8, u32) -> *const u8;
             let find_item: FindItemFn = unsafe { std::mem::transmute(base + find_rva) };
-            let entry = untag_ptr(unsafe { find_item(0, item_id) } as u64);
+            let entry = untag_ptr(unsafe { find_item(0, item_hash) } as u64);
             if !is_plausible_user_ptr(entry) {
                 continue;
             }
         } else {
             continue;
         }
-        let mut var12 = [0u8; 16];
-        let mut out_handle = [0u8; 16];
+        let mut var12 = Var12Aligned([0u8; 16]);
+        let mut out_handle = Var12Aligned([0u8; 16]);
         unsafe {
-            build_var12(var12.as_mut_ptr(), item_id, 0, variant_id);
-            var12[0x0a] = 0x0f;
+            build_var12(var12.0.as_mut_ptr(), item_hash, 0, 0);
+            var12.0[0x0a] = 0x0f;
             apply_var12(
-                out_handle.as_mut_ptr(),
+                out_handle.0.as_mut_ptr(),
                 ped_ptr as *mut u8,
                 1,
-                var12.as_ptr(),
+                var12.0.as_ptr(),
                 0,
                 &zero_vec.0,
             );

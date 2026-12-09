@@ -10,10 +10,8 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-
-use americasm_hook::{EntryDetour, HookRegs, ffi_guard};
 
 use crate::process_mem::{MAX_USER_ADDR, MIN_USER_ADDR, ProcessMemory, SelfProcessMemory};
 
@@ -262,6 +260,7 @@ impl NativeCallQueue {
 }
 
 static NATIVE_INVOKER_ACTIVE: AtomicBool = AtomicBool::new(false);
+static NATIVE_QUEUE_PENDING: AtomicUsize = AtomicUsize::new(0);
 static NATIVE_DISPATCH_HITS: AtomicU64 = AtomicU64::new(0);
 static NATIVE_EXECUTED_COUNT: AtomicU64 = AtomicU64::new(0);
 static GLOBAL_NATIVE_QUEUE: OnceLock<Mutex<NativeCallQueue>> = OnceLock::new();
@@ -270,7 +269,7 @@ fn global_queue() -> &'static Mutex<NativeCallQueue> {
     GLOBAL_NATIVE_QUEUE.get_or_init(|| Mutex::new(NativeCallQueue::new()))
 }
 
-/// Returns `true` when the MP script-VM native invoker hook is actively installed.
+/// Returns `true` when the MP script-thread native invoker is actively armed.
 #[inline]
 pub fn is_active() -> bool {
     NATIVE_INVOKER_ACTIVE.load(Ordering::Acquire)
@@ -279,9 +278,10 @@ pub fn is_active() -> bool {
 /// Lock-free deactivation signal safe to call from `DllMain(DLL_PROCESS_DETACH)`.
 pub fn deactivate_lockfree() {
     NATIVE_INVOKER_ACTIVE.store(false, Ordering::Release);
+    NATIVE_QUEUE_PENDING.store(0, Ordering::Release);
 }
 
-/// Total times the hooked RAGE9 script-VM native dispatch site has fired in this session.
+/// Total times the script-thread native drain callback has fired in this session.
 pub fn dispatched_count() -> u64 {
     NATIVE_DISPATCH_HITS.load(Ordering::Relaxed)
 }
@@ -305,65 +305,62 @@ pub fn enqueue_native(
     let Ok(mut q) = global_queue().lock() else {
         return Err(NativeCallOutcome::Inactive);
     };
-    q.enqueue_native(is_active(), handler_addr, expected_hash, args)
+    let res = q.enqueue_native(is_active(), handler_addr, expected_hash, args);
+    if res.is_ok() {
+        NATIVE_QUEUE_PENDING.store(q.len(), Ordering::Release);
+    }
+    res
 }
 
 /// Drains up to [`MAX_DRAIN_PER_TICK`] queued native calls on the current (script) thread.
 ///
+/// Fast-paths in ~1 ns (zero mutex contention) whenever no native calls are queued.
+///
 /// # Safety
-/// Must only be invoked on a live RAGE9 script VM thread (e.g., from the native dispatch hook)
+/// Must only be invoked on the live RAGE9 main script thread (e.g., from `on_script_tick_after`)
 /// where queued `handler_addr` pointers are valid Win64 `extern "C" fn(*mut NativeCallContext)`
 /// entry points.
 pub unsafe fn drain_on_script_thread() -> usize {
-    if !is_active() {
+    if !is_active() || NATIVE_QUEUE_PENDING.load(Ordering::Acquire) == 0 {
         return 0;
     }
-    // Use `try_lock` so we NEVER block the game's script VM thread if another thread holds the queue.
+    NATIVE_DISPATCH_HITS.fetch_add(1, Ordering::Relaxed);
+    // Use `try_lock` so we NEVER block the game's script thread if another thread holds the queue.
     let Ok(mut q) = global_queue().try_lock() else {
         return 0;
     };
     if q.is_empty() {
+        NATIVE_QUEUE_PENDING.store(0, Ordering::Release);
         return 0;
     }
     let mem = SelfProcessMemory::new();
     let count = q.drain_with(true, MAX_DRAIN_PER_TICK, &mem, |handler_addr, ctx| {
         type NativeHandlerFn = unsafe extern "C" fn(*mut NativeCallContext);
         // SAFETY: caller guarantees `handler_addr` is a verified RAGE9 native handler entry point
-        // and we are executing on the live RAGE9 script VM thread.
+        // and we are executing on the live RAGE9 script thread.
         let handler: NativeHandlerFn = unsafe { std::mem::transmute(handler_addr) };
         unsafe { handler(ctx as *mut NativeCallContext) };
     });
+    NATIVE_QUEUE_PENDING.store(q.len(), Ordering::Release);
     if count > 0 {
         NATIVE_EXECUTED_COUNT.fetch_add(count as u64, Ordering::Relaxed);
     }
     count
 }
 
-fn native_dispatch_hook_cb(_regs: &mut HookRegs, _user_data: usize) {
-    ffi_guard("asi::script_vm_native_dispatch", (), || {
-        if !NATIVE_INVOKER_ACTIVE.load(Ordering::Acquire) {
-            return;
-        }
-        NATIVE_DISPATCH_HITS.fetch_add(1, Ordering::Relaxed);
-        // SAFETY: invoked directly inside the RAGE9 script VM native dispatch loop on the script thread.
-        let _ = unsafe { drain_on_script_thread() };
-    });
-}
-
-/// Owned handle to the AOB-resolved RAGE9 script-VM native dispatch hook.
+/// Owned handle to the AOB-verified RAGE9 script-thread native invoker.
 ///
-/// Automatically restores original bytes and deactivates on [`Self::uninstall`] or [`Drop`].
+/// Drains queued native calls safely from `on_script_tick_after` on the game's main script thread
+/// (avoiding mid-function `EntryDetour` stack misalignment on `RSP % 16 == 0` VM sites).
 pub struct NativeInvoker {
-    detour: Option<EntryDetour>,
     dispatch_site: usize,
 }
 
 impl NativeInvoker {
-    /// Installs the panic-safe, W^X `EntryDetour` on `script_vm_native_dispatch_site`
-    /// when `mp_enabled == true`.
+    /// Arms the SP-dormant script-thread native invoker when `mp_enabled == true` and
+    /// `script_vm_native_dispatch_site` resolved via AOB.
     ///
-    /// Strictly SP-dormant (`mp_enabled == false` installs zero hooks and returns `None`).
-    /// Non-fatal when `dispatch_site_rva` is absent or hooking fails.
+    /// Strictly SP-dormant (`mp_enabled == false` returns `None`).
     ///
     /// # Safety
     /// `title_base` and `dispatch_site_rva` must refer to a verified mapped RAGE9 title image.
@@ -374,6 +371,7 @@ impl NativeInvoker {
     ) -> Option<Self> {
         if !mp_enabled {
             NATIVE_INVOKER_ACTIVE.store(false, Ordering::Release);
+            NATIVE_QUEUE_PENDING.store(0, Ordering::Release);
             return None;
         }
         let rva = dispatch_site_rva?;
@@ -384,51 +382,27 @@ impl NativeInvoker {
 
         NATIVE_DISPATCH_HITS.store(0, Ordering::Relaxed);
         NATIVE_EXECUTED_COUNT.store(0, Ordering::Relaxed);
+        NATIVE_QUEUE_PENDING.store(0, Ordering::Release);
         NATIVE_INVOKER_ACTIVE.store(true, Ordering::Release);
 
-        // SAFETY: `site` is the AOB-verified `lea rcx, [rsp+0xa8]` (8-byte position-independent
-        // instruction) immediately preceding `vzeroupper; call r15` in the RAGE9 script VM.
-        match unsafe {
-            EntryDetour::install_safe(
-                site,
-                "asi::script_vm_native_dispatch",
-                native_dispatch_hook_cb,
-                0,
-            )
-        } {
-            Ok(detour) => {
-                crate::diag_log::log(
-                    "native_invoker",
-                    &format!("installed=true site=0x{site:x} rva=0x{rva:x}"),
-                );
-                Some(Self {
-                    detour: Some(detour),
-                    dispatch_site: site,
-                })
-            }
-            Err(err) => {
-                NATIVE_INVOKER_ACTIVE.store(false, Ordering::Release);
-                crate::diag_log::log(
-                    "native_invoker",
-                    &format!("installed=false site=0x{site:x} err={err:?}"),
-                );
-                None
-            }
-        }
+        crate::diag_log::log(
+            "native_invoker",
+            &format!("armed=true mode=script_tick_drain site=0x{site:x} rva=0x{rva:x}"),
+        );
+        Some(Self {
+            dispatch_site: site,
+        })
     }
 
-    /// Returns the absolute address of the hooked native dispatch site.
+    /// Returns the absolute address of the AOB-verified native dispatch site.
     pub fn dispatch_site(&self) -> usize {
         self.dispatch_site
     }
 
-    /// Cleanly disables the invoker, unhooks the detour (restoring original bytes),
-    /// and flushes any pending queued calls with [`NativeCallOutcome::Inactive`].
+    /// Cleanly disables the invoker and flushes any pending queued calls with [`NativeCallOutcome::Inactive`].
     pub fn uninstall(&mut self) {
         NATIVE_INVOKER_ACTIVE.store(false, Ordering::Release);
-        if let Some(mut detour) = self.detour.take() {
-            let _ = detour.unhook();
-        }
+        NATIVE_QUEUE_PENDING.store(0, Ordering::Release);
         if let Ok(mut q) = global_queue().lock() {
             q.clear_with_inactive();
         }

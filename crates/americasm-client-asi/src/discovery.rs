@@ -514,6 +514,7 @@ pub struct ResolvedWorld3dSync {
     pub ped_stream_and_apply_var12: Option<usize>,
     pub metaped_get_variants: Option<usize>,
     pub metaped_find_item: Option<usize>,
+    pub g_metaped_item_tables: Option<usize>,
     pub metaped_find_outfit: Option<usize>,
     pub metaped_get_item_category: Option<usize>,
     pub metaped_remove_category: Option<usize>,
@@ -567,6 +568,7 @@ impl ResolvedWorld3dSync {
             ped_stream_and_apply_var12: get(&["ped_stream_and_apply_var12"]),
             metaped_get_variants: get(&["metaped_get_variants"]),
             metaped_find_item: get(&["metaped_find_item"]),
+            g_metaped_item_tables: get(&["g_metaped_item_tables"]),
             metaped_find_outfit: get(&["metaped_find_outfit"]),
             metaped_get_item_category: get(&["metaped_get_item_category"]),
             metaped_remove_category: get(&["metaped_remove_category"]),
@@ -606,7 +608,7 @@ impl ResolvedWorld3dSync {
 
     /// Counts how many Group 1 & Group 4 symbols resolved cleanly.
     pub const fn resolved_count(&self) -> usize {
-        let opts: [Option<usize>; 42] = [
+        let opts: [Option<usize>; 43] = [
             self.primary_game_viewport,
             self.render_thread_viewports,
             self.render_thread_buf_idx,
@@ -621,6 +623,7 @@ impl ResolvedWorld3dSync {
             self.ped_stream_and_apply_var12,
             self.metaped_get_variants,
             self.metaped_find_item,
+            self.g_metaped_item_tables,
             self.metaped_find_outfit,
             self.metaped_get_item_category,
             self.metaped_remove_category,
