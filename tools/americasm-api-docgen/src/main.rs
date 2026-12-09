@@ -10,7 +10,7 @@ use clap::Parser;
 #[derive(Debug, Parser)]
 #[command(
     name = "americasm-api-docgen",
-    about = "Generate Markdown docs (AMERICASM_LUA_API.md) and LuaLS ---@meta stubs (americasm_natives.lua)"
+    about = "Generate Markdown docs (AMERICASM_LUA_API.md), LuaLS stubs (americasm_natives.lua), and TypeScript declarations (americasm.d.ts)"
 )]
 struct Cli {
     /// Output directory where generated docs and stubs will be written.
@@ -33,7 +33,7 @@ fn main() -> io::Result<()> {
 
     let report = americasm_api_docgen::generate_docs(&cli.out_dir, resources_dir)?;
     println!(
-        "Generated AMERICASM_LUA_API.md, americasm_natives.lua (+ legacy CTA aliases): {} bindings, {} resources ({} exports) in {}",
+        "Generated AMERICASM_LUA_API.md, americasm_natives.lua, americasm.d.ts (+ legacy CTA aliases): {} bindings, {} resources ({} exports) in {}",
         report.binding_count,
         report.resource_count,
         report.export_count,

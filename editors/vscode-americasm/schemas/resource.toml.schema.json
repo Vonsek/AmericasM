@@ -1,0 +1,257 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://americasm.dev/schemas/resource.toml.schema.json",
+  "title": "AmericasM resource.toml Manifest",
+  "description": "Schema for AmericasM api_version = 1 and api_version = 2 resource manifests.",
+  "type": "object",
+  "required": [
+    "resource"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "resource": {
+      "type": "object",
+      "description": "Core resource identity, version, and dependency metadata.",
+      "required": [
+        "name",
+        "version"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "api_version": {
+          "type": "integer",
+          "enum": [
+            1,
+            2
+          ],
+          "default": 2,
+          "description": "Manifest schema version (2 enables fail-closed capabilities, semver deps, and static imports)."
+        },
+        "name": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+          "description": "Canonical resource identifier matching its directory name."
+        },
+        "version": {
+          "type": "string",
+          "pattern": "^v?[0-9]+\\.[0-9]+(\\.[0-9]+)?([-+].+)?$",
+          "description": "Semantic version string (e.g. 2.0.0)."
+        },
+        "author": {
+          "type": "string",
+          "description": "Author or organization name."
+        },
+        "description": {
+          "type": "string",
+          "description": "Short summary of the resource."
+        },
+        "dependencies": {
+          "type": "array",
+          "description": "Declared resource dependencies with optional semver ranges (e.g. 'americasm-lib >=2.0.0').",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "capabilities": {
+      "type": "object",
+      "description": "Fail-closed runtime capability grants for api_version = 2 resources.",
+      "additionalProperties": false,
+      "properties": {
+        "db": {
+          "type": "boolean",
+          "default": false,
+          "description": "Allow SQLite database access."
+        },
+        "http": {
+          "type": "boolean",
+          "default": false,
+          "description": "Allow outbound HTTP requests."
+        },
+        "nui": {
+          "type": "boolean",
+          "default": false,
+          "description": "Allow WebView2 NUI frame mounting and messaging."
+        },
+        "stream": {
+          "type": "boolean",
+          "default": false,
+          "description": "Allow custom streamable assets via VFS v2."
+        },
+        "entity_spawn": {
+          "type": "boolean",
+          "default": false,
+          "description": "Allow spawning networked vehicles, peds, or props."
+        },
+        "routing_buckets": {
+          "type": "boolean",
+          "default": false,
+          "description": "Allow mutating player or entity routing buckets."
+        },
+        "ace_mutate": {
+          "type": "boolean",
+          "default": false,
+          "description": "Allow runtime ACE permission and principal mutations."
+        }
+      }
+    },
+    "imports": {
+      "type": "object",
+      "description": "Static cross-resource module imports (@<declared_dep>/<rel_path>).",
+      "additionalProperties": false,
+      "properties": {
+        "shared": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^@[a-z0-9][a-z0-9_-]*/.+$"
+          }
+        },
+        "server": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^@[a-z0-9][a-z0-9_-]*/.+$"
+          }
+        },
+        "client": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^@[a-z0-9][a-z0-9_-]*/.+$"
+          }
+        }
+      }
+    },
+    "scripts": {
+      "type": "object",
+      "description": "Lua 5.4 script files loaded on shared, server, and client runtimes.",
+      "additionalProperties": false,
+      "properties": {
+        "shared": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "server": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "client": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "nui": {
+      "type": "object",
+      "description": "Strict-CSP WebView2 NUI frame declaration.",
+      "additionalProperties": false,
+      "properties": {
+        "page": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Entry HTML page path relative to resource root (e.g. ui/index.html)."
+        },
+        "layer": {
+          "type": "string",
+          "enum": [
+            "hud",
+            "chat",
+            "modal",
+            "loading"
+          ],
+          "default": "modal",
+          "description": "Deterministic z-order NUI layer."
+        },
+        "cursor_allowed": {
+          "type": "boolean",
+          "default": false,
+          "description": "Whether this NUI frame may request mouse cursor focus."
+        },
+        "files": {
+          "type": "array",
+          "description": "Allowlisted static web assets served to the NUI frame.",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "stream": {
+      "type": "object",
+      "description": "Custom streamable asset declarations validated by VFS v2.",
+      "additionalProperties": false,
+      "properties": {
+        "assets": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "exports": {
+      "type": "object",
+      "description": "Typed export signatures consumed by americasm-api-docgen for LuaLS and TypeScript .d.ts generation.",
+      "additionalProperties": false,
+      "properties": {
+        "server": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/exportSignature"
+          }
+        },
+        "client": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/exportSignature"
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "exportSignature": {
+      "type": "object",
+      "required": [
+        "name"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Exported function name."
+        },
+        "params": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Typed parameter list (e.g. ['playerId: integer', 'amount?: number'])."
+        },
+        "returns": {
+          "type": "string",
+          "description": "Lua return type annotation (e.g. 'boolean', 'table?', 'integer')."
+        },
+        "description": {
+          "type": "string",
+          "description": "Human-readable documentation summary."
+        }
+      }
+    }
+  }
+}

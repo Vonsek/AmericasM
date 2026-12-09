@@ -9,6 +9,8 @@
 
 use std::time::{Duration, Instant};
 
+use americasm_proto::{HitReaction, MAX_ACTION_COORD_ABS, PedActionFlags, PedActionStateV2};
+
 use crate::discovery::{ResolvedExtendedSync, is_readable_range};
 use crate::world_sync::{
     LOCO_DAMP_DEADBAND_M, LOCO_DAMP_MAX_SPEED_MPS, LOCO_HARD_SNAP_DIST_M,
@@ -754,4 +756,143 @@ pub unsafe fn set_ped_desired_heading(
         set_desired(motion, &pkt);
     }
     true
+}
+
+// ---- V3.2 Ped Action Transition & Aim-Target Blender ----
+
+/// Duration (`0.65 s`) over which ragdoll weight smoothly blends back to standing locomotion.
+pub const RAGDOLL_RECOVERY_DURATION_SECS: f32 = 0.65;
+
+/// Exponential smoothing rate (`14 Hz`) for remote ped aim-target interpolation.
+pub const AIM_INTERP_RATE_HZ: f32 = 14.0;
+
+/// Single-tick aim-target jump distance (`250 m`) above which outlier spikes are rejected.
+pub const AIM_MAX_JUMP_DIST_M: f32 = 250.0;
+
+/// Per-tick action transition summary produced by [`PedActionTransitionState::update`].
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct PedActionTransition {
+    pub active_flags: PedActionFlags,
+    pub entered_flags: PedActionFlags,
+    pub exited_flags: PedActionFlags,
+    /// `1.0` during active ragdoll, decaying smoothly to `0.0` during stand-up recovery.
+    pub ragdoll_blend: f32,
+    /// `true` while ragdoll is active or blending back to standing locomotion.
+    pub ragdoll_or_recovering: bool,
+    /// `true` when ground-Z clamping should yield (jump, vault, parachute, swim, or ladder).
+    pub suppress_ground_z: bool,
+    /// Smoothly interpolated remote aim target (NaN/Inf/extreme-jump filtered).
+    pub smoothed_aim_target: Option<[f32; 3]>,
+    pub weapon_hash: u32,
+    pub hit_reaction: Option<HitReaction>,
+}
+
+/// Per-ped V3.2 action state tracker handling smooth ragdoll -> stand-up recovery blending,
+/// vault/jump/swim/ladder state transitions, and NaN/jump-filtered aim-target interpolation.
+#[derive(Clone, Debug, Default)]
+pub struct PedActionTransitionState {
+    pub current_flags: PedActionFlags,
+    pub ragdoll_blend: f32,
+    pub smoothed_aim_target: Option<[f32; 3]>,
+    pub last_weapon_hash: u32,
+    pub rejected_aim_jumps: u32,
+}
+
+impl PedActionTransitionState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Returns `true` when the ped has exited `RAGDOLL` and is smoothly blending back to standing.
+    #[inline]
+    pub fn is_recovering_from_ragdoll(&self) -> bool {
+        !self.current_flags.contains(PedActionFlags::RAGDOLL) && self.ragdoll_blend > 0.0
+    }
+
+    /// Returns the locomotion blend weight in `[0.0, 1.0]` (`0.0` = full ragdoll, `1.0` = standing).
+    #[inline]
+    pub fn locomotion_blend_weight(&self) -> f32 {
+        (1.0 - self.ragdoll_blend).clamp(0.0, 1.0)
+    }
+
+    /// Advances the action state machine by `dt_s` seconds with an incoming [`PedActionStateV2`].
+    pub fn update(&mut self, incoming: &PedActionStateV2, dt_s: f32) -> PedActionTransition {
+        let dt = sanitize_f32(dt_s).clamp(0.0, 0.25);
+        let next_flags = PedActionFlags::from_bits_truncate(incoming.flags.bits());
+        let entered_flags = next_flags.difference(self.current_flags);
+        let exited_flags = self.current_flags.difference(next_flags);
+        self.current_flags = next_flags;
+
+        if next_flags.contains(PedActionFlags::RAGDOLL) {
+            self.ragdoll_blend = 1.0;
+        } else if self.ragdoll_blend > 0.0 {
+            self.ragdoll_blend = (self.ragdoll_blend - dt / RAGDOLL_RECOVERY_DURATION_SECS).max(0.0);
+        }
+
+        let suppress_ground_z = next_flags.intersects(
+            PedActionFlags::JUMPING
+                | PedActionFlags::VAULTING
+                | PedActionFlags::PARACHUTING
+                | PedActionFlags::SWIMMING
+                | PedActionFlags::LADDER,
+        );
+
+        match incoming.aim_target {
+            None => {
+                self.smoothed_aim_target = None;
+            }
+            Some(raw) => {
+                let valid = raw
+                    .iter()
+                    .all(|v| v.is_finite() && v.abs() <= MAX_ACTION_COORD_ABS);
+                if valid {
+                    match self.smoothed_aim_target {
+                        None => {
+                            self.smoothed_aim_target = Some(raw);
+                        }
+                        Some(cur) => {
+                            let dx = raw[0] - cur[0];
+                            let dy = raw[1] - cur[1];
+                            let dz = raw[2] - cur[2];
+                            let dist_sq = dx * dx + dy * dy + dz * dz;
+                            if !dist_sq.is_finite()
+                                || dist_sq > AIM_MAX_JUMP_DIST_M * AIM_MAX_JUMP_DIST_M
+                            {
+                                self.rejected_aim_jumps = self.rejected_aim_jumps.saturating_add(1);
+                            } else {
+                                let alpha = 1.0 - (-AIM_INTERP_RATE_HZ * dt).exp();
+                                self.smoothed_aim_target = Some([
+                                    cur[0] + dx * alpha,
+                                    cur[1] + dy * alpha,
+                                    cur[2] + dz * alpha,
+                                ]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let hit_reaction = incoming
+            .hit_reaction
+            .filter(|hr| hr.impulse.iter().all(|v| v.is_finite()));
+
+        self.last_weapon_hash = incoming.weapon_hash;
+
+        PedActionTransition {
+            active_flags: next_flags,
+            entered_flags,
+            exited_flags,
+            ragdoll_blend: self.ragdoll_blend,
+            ragdoll_or_recovering: self.ragdoll_blend > 0.0,
+            suppress_ground_z,
+            smoothed_aim_target: self.smoothed_aim_target,
+            weapon_hash: incoming.weapon_hash,
+            hit_reaction,
+        }
+    }
 }

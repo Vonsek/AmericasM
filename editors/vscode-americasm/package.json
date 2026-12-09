@@ -1,0 +1,79 @@
+{
+  "name": "vscode-americasm",
+  "displayName": "AmericasM Developer Tools",
+  "description": "Schema validation for resource.toml, Lua 5.4 & TypeScript snippets, and IntelliSense bindings for AmericasM (americasm_natives.lua + americasm.d.ts).",
+  "version": "0.1.0",
+  "publisher": "americasm",
+  "license": "AGPL-3.0-or-later",
+  "engines": {
+    "vscode": "^1.88.0"
+  },
+  "categories": [
+    "Snippets",
+    "Linters",
+    "Programming Languages"
+  ],
+  "keywords": [
+    "americasm",
+    "lua",
+    "typescript",
+    "resource.toml",
+    "modding"
+  ],
+  "contributes": {
+    "jsonValidation": [
+      {
+        "fileMatch": "resource.toml",
+        "url": "./schemas/resource.toml.schema.json"
+      }
+    ],
+    "tomlValidation": [
+      {
+        "fileMatch": "resource.toml",
+        "url": "./schemas/resource.toml.schema.json"
+      }
+    ],
+    "snippets": [
+      {
+        "language": "lua",
+        "path": "./snippets/americasm-lua.json"
+      },
+      {
+        "language": "typescript",
+        "path": "./snippets/americasm-ts.json"
+      }
+    ],
+    "configuration": {
+      "title": "AmericasM",
+      "properties": {
+        "americasm.sdk.luaStubPath": {
+          "type": "string",
+          "default": "${workspaceFolder}/sdk/americasm_natives.lua",
+          "description": "Path to the generated LuaLS ---@meta stub file (sdk/americasm_natives.lua)."
+        },
+        "americasm.sdk.typescriptDtsPath": {
+          "type": "string",
+          "default": "${workspaceFolder}/sdk/americasm.d.ts",
+          "description": "Path to the generated TypeScript ambient declarations file (sdk/americasm.d.ts)."
+        },
+        "americasm.dev.serverUrl": {
+          "type": "string",
+          "default": "http://127.0.0.1:40120",
+          "description": "Default Admin REST URL used by americasm-cli dev for zero-reconnect hot reload."
+        }
+      }
+    },
+    "configurationDefaults": {
+      "Lua.runtime.version": "Lua 5.4",
+      "Lua.workspace.library": [
+        "${workspaceFolder}/sdk"
+      ],
+      "Lua.diagnostics.globals": [
+        "lib",
+        "exports",
+        "GlobalState",
+        "source"
+      ]
+    }
+  }
+}

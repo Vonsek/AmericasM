@@ -45,8 +45,9 @@ impl Drop for MpVehSpawnGuard {
 }
 
 use americasm_proto::{
-    AnimSync, BagTarget, BagValue, DoorState, NetEntityId, PlayerId, PlayerState, StateBagStore,
-    VehicleState, WorldEnvState, player_flags, vehicle_flags,
+    ActionSyncError, AnimSync, BagTarget, BagValue, DoorState, EntityAttachmentEdge, NetEntityId,
+    PlayerId, PlayerState, StateBagStore, VehiclePhysicsStateV2, VehicleState, WorldEnvState,
+    player_flags, vehicle_flags,
 };
 
 use crate::discovery::{
@@ -4404,6 +4405,405 @@ fn write_u32_safe(addr: usize, val: u32) -> bool {
     }
     unsafe { (addr as *mut u32).write_unaligned(val) };
     true
+}
+
+// ---- V3.2 Entity Attachment Graph & Vehicle Physics V2 Delta Tracker ----
+
+/// Maximum allowed attachment hierarchy depth (root -> level 1 -> level 2 -> level 3 -> level 4).
+pub const MAX_ATTACHMENT_DEPTH: usize = 4;
+
+/// World-space 3D rigid transform (`position` + unit `[x, y, z, w]` quaternion).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct EntityTransform {
+    pub pos: [f32; 3],
+    pub quat: [f32; 4],
+}
+
+impl Default for EntityTransform {
+    fn default() -> Self {
+        Self {
+            pos: [0.0; 3],
+            quat: [0.0, 0.0, 0.0, 1.0],
+        }
+    }
+}
+
+/// Hamilton quaternion multiplication `a * b` for `[x, y, z, w]` quaternions.
+#[inline]
+pub fn quat_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    let [ax, ay, az, aw] = a;
+    let [bx, by, bz, bw] = b;
+    quat_normalize([
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+        aw * bw - ax * bx - ay * by - az * bz,
+    ])
+}
+
+/// Rotates a 3D vector `v` by unit quaternion `q = [x, y, z, w]`.
+#[inline]
+pub fn quat_rotate_vec3(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
+    let [qx, qy, qz, qw] = quat_normalize(q);
+    let vx = sanitize_f32(v[0]);
+    let vy = sanitize_f32(v[1]);
+    let vz = sanitize_f32(v[2]);
+
+    // t = 2 * cross(q.xyz, v)
+    let tx = 2.0 * (qy * vz - qz * vy);
+    let ty = 2.0 * (qz * vx - qx * vz);
+    let tz = 2.0 * (qx * vy - qy * vx);
+
+    // v' = v + qw * t + cross(q.xyz, t)
+    [
+        vx + qw * tx + (qy * tz - qz * ty),
+        vy + qw * ty + (qz * tx - qx * tz),
+        vz + qw * tz + (qx * ty - qy * tx),
+    ]
+}
+
+/// Composes a parent world transform with a child's local offset and local rotation.
+#[inline]
+pub fn compose_transform(
+    parent: EntityTransform,
+    local_offset: [f32; 3],
+    local_quat: [f32; 4],
+) -> EntityTransform {
+    let p_quat = quat_normalize(parent.quat);
+    let rotated_offset = quat_rotate_vec3(p_quat, local_offset);
+    EntityTransform {
+        pos: [
+            sanitize_f32(parent.pos[0]) + rotated_offset[0],
+            sanitize_f32(parent.pos[1]) + rotated_offset[1],
+            sanitize_f32(parent.pos[2]) + rotated_offset[2],
+        ],
+        quat: quat_mul(p_quat, local_quat),
+    }
+}
+
+/// Errors returned by [`AttachmentGraph::attach`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum AttachmentError {
+    InvalidEntityId,
+    SelfAttachment,
+    CycleDetected,
+    MaxDepthExceeded,
+    InvalidEdge,
+}
+
+/// Client-side entity attachment hierarchy with strict cycle detection, max-depth cap
+/// (`MAX_ATTACHMENT_DEPTH = 4`), orphan pruning, and multi-level world transform resolution.
+#[derive(Clone, Debug, Default)]
+pub struct AttachmentGraph {
+    edges: HashMap<NetEntityId, EntityAttachmentEdge>,
+}
+
+impl AttachmentGraph {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.edges.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.edges.is_empty()
+    }
+
+    #[inline]
+    pub fn get(&self, child: NetEntityId) -> Option<&EntityAttachmentEdge> {
+        self.edges.get(&child)
+    }
+
+    /// Inserts or updates a child->parent attachment edge after validating bounds,
+    /// rejecting cycles (`A -> B -> A`), and enforcing [`MAX_ATTACHMENT_DEPTH`].
+    pub fn attach(&mut self, edge: EntityAttachmentEdge) -> Result<(), AttachmentError> {
+        if let Err(err) = edge.validate() {
+            return Err(match err {
+                ActionSyncError::InvalidEntityId { .. } => AttachmentError::InvalidEntityId,
+                ActionSyncError::SelfAttachment(_) => AttachmentError::SelfAttachment,
+                _ => AttachmentError::InvalidEdge,
+            });
+        }
+
+        // 1. Cycle check + ancestor depth of `edge.parent_net_id`.
+        let mut cursor = edge.parent_net_id;
+        let mut parent_depth: usize = 0;
+        let mut guard: usize = 0;
+        while let Some(parent_edge) = self.edges.get(&cursor) {
+            if parent_edge.parent_net_id == edge.child_net_id {
+                return Err(AttachmentError::CycleDetected);
+            }
+            parent_depth += 1;
+            guard += 1;
+            if guard > MAX_ATTACHMENT_DEPTH + 1 {
+                return Err(AttachmentError::CycleDetected);
+            }
+            cursor = parent_edge.parent_net_id;
+        }
+
+        // 2. Compute maximum descendant height rooted at `edge.child_net_id`.
+        let subtree_height = self.subtree_height(edge.child_net_id, 0);
+        if parent_depth + 1 + subtree_height > MAX_ATTACHMENT_DEPTH {
+            return Err(AttachmentError::MaxDepthExceeded);
+        }
+
+        self.edges.insert(edge.child_net_id, edge);
+        Ok(())
+    }
+
+    /// Detaches a single child entity from its parent.
+    pub fn detach(&mut self, child: NetEntityId) -> bool {
+        self.edges.remove(&child).is_some()
+    }
+
+    /// Removes `entity` and gracefully drops any orphaned descendants whose ancestor chain
+    /// depended on `entity`. Returns the number of removed edges.
+    pub fn remove_entity(&mut self, entity: NetEntityId) -> usize {
+        let mut to_remove = HashSet::new();
+        if self.edges.contains_key(&entity) {
+            to_remove.insert(entity);
+        }
+        for &child in self.edges.keys() {
+            let mut cur = child;
+            for _ in 0..=MAX_ATTACHMENT_DEPTH {
+                let Some(e) = self.edges.get(&cur) else {
+                    break;
+                };
+                if e.parent_net_id == entity {
+                    to_remove.insert(child);
+                    break;
+                }
+                cur = e.parent_net_id;
+            }
+        }
+        let count = to_remove.len();
+        for id in to_remove {
+            self.edges.remove(&id);
+        }
+        count
+    }
+
+    /// Drops any edge whose child or any ancestor is absent from `live_entities`.
+    /// Returns the number of pruned edges.
+    pub fn prune_orphans(&mut self, live_entities: &HashSet<NetEntityId>) -> usize {
+        let mut orphans = Vec::new();
+        for &child in self.edges.keys() {
+            if !live_entities.contains(&child) {
+                orphans.push(child);
+                continue;
+            }
+            let mut cur = child;
+            let mut steps = 0usize;
+            while let Some(edge) = self.edges.get(&cur) {
+                steps += 1;
+                if steps > MAX_ATTACHMENT_DEPTH || !live_entities.contains(&edge.parent_net_id) {
+                    orphans.push(child);
+                    break;
+                }
+                cur = edge.parent_net_id;
+            }
+        }
+        let count = orphans.len();
+        for id in orphans {
+            self.edges.remove(&id);
+        }
+        count
+    }
+
+    /// Resolves the world-space [`EntityTransform`] of `entity` by composing parent transforms
+    /// from the unattached root down to `entity`. Returns `None` if the root is missing
+    /// (orphaned) or if a cycle/depth violation is encountered.
+    pub fn resolve_world_transform(
+        &self,
+        entity: NetEntityId,
+        base_transforms: &HashMap<NetEntityId, EntityTransform>,
+    ) -> Option<EntityTransform> {
+        if !self.edges.contains_key(&entity) {
+            return base_transforms.get(&entity).copied();
+        }
+
+        // Collect chain from `entity` up to root (at most `MAX_ATTACHMENT_DEPTH` edges).
+        let mut chain = Vec::with_capacity(MAX_ATTACHMENT_DEPTH);
+        let mut visited = [NetEntityId::NONE; MAX_ATTACHMENT_DEPTH + 1];
+        let mut visited_len = 0usize;
+        let mut cur = entity;
+
+        while let Some(edge) = self.edges.get(&cur) {
+            if chain.len() >= MAX_ATTACHMENT_DEPTH
+                || visited[..visited_len].contains(&cur)
+            {
+                return None;
+            }
+            visited[visited_len] = cur;
+            visited_len += 1;
+            chain.push(*edge);
+            cur = edge.parent_net_id;
+        }
+
+        let mut world = *base_transforms.get(&cur)?;
+        for edge in chain.iter().rev() {
+            world = compose_transform(world, edge.local_offset, edge.local_quat());
+        }
+        Some(world)
+    }
+
+    fn subtree_height(&self, root: NetEntityId, depth: usize) -> usize {
+        if depth >= MAX_ATTACHMENT_DEPTH {
+            return 0;
+        }
+        let mut max_h = 0usize;
+        for edge in self.edges.values() {
+            if edge.parent_net_id == root {
+                let h = 1 + self.subtree_height(edge.child_net_id, depth + 1);
+                if h > max_h {
+                    max_h = h;
+                }
+            }
+        }
+        max_h
+    }
+}
+
+/// Diff emitted by [`VehicleStateV2Tracker::update`] so native vehicle mutations fire
+/// only when a physical/visual property genuinely changes.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct VehiclePhysicsV2Delta {
+    pub is_initial: bool,
+    pub newly_burst_tires: u8,
+    pub repaired_tires: u8,
+    pub newly_broken_windows: u8,
+    pub newly_opened_doors: u8,
+    pub newly_closed_doors: u8,
+    pub newly_detached_doors: u8,
+    pub light_flags_changed: u8,
+    pub siren_stage_changed: Option<u8>,
+    pub roof_state_changed: Option<u8>,
+    pub landing_gear_changed: Option<u8>,
+    pub paint_changed: bool,
+    pub dirt_changed: bool,
+    pub engine_health_changed: bool,
+    pub body_health_changed: bool,
+    pub fuel_changed: bool,
+    pub rotor_rpm_changed: bool,
+}
+
+impl VehiclePhysicsV2Delta {
+    /// Returns `true` if any tracked field changed (or if this is the initial observation).
+    #[inline]
+    pub const fn has_any_change(&self) -> bool {
+        self.is_initial
+            || self.newly_burst_tires != 0
+            || self.repaired_tires != 0
+            || self.newly_broken_windows != 0
+            || self.newly_opened_doors != 0
+            || self.newly_closed_doors != 0
+            || self.newly_detached_doors != 0
+            || self.light_flags_changed != 0
+            || self.siren_stage_changed.is_some()
+            || self.roof_state_changed.is_some()
+            || self.landing_gear_changed.is_some()
+            || self.paint_changed
+            || self.dirt_changed
+            || self.engine_health_changed
+            || self.body_health_changed
+            || self.fuel_changed
+            || self.rotor_rpm_changed
+    }
+}
+
+/// Per-vehicle [`VehiclePhysicsStateV2`] delta tracker suppressing redundant native updates.
+#[derive(Clone, Debug, Default)]
+pub struct VehicleStateV2Tracker {
+    states: HashMap<NetEntityId, VehiclePhysicsStateV2>,
+}
+
+impl VehicleStateV2Tracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.states.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.states.is_empty()
+    }
+
+    #[inline]
+    pub fn get(&self, net_id: NetEntityId) -> Option<&VehiclePhysicsStateV2> {
+        self.states.get(&net_id)
+    }
+
+    pub fn remove(&mut self, net_id: NetEntityId) -> bool {
+        self.states.remove(&net_id).is_some()
+    }
+
+    pub fn clear(&mut self) {
+        self.states.clear();
+    }
+
+    /// Updates tracked state for `net_id` and returns the exact [`VehiclePhysicsV2Delta`].
+    pub fn update(
+        &mut self,
+        net_id: NetEntityId,
+        next: VehiclePhysicsStateV2,
+    ) -> VehiclePhysicsV2Delta {
+        let Some(prev) = self.states.insert(net_id, next) else {
+            return VehiclePhysicsV2Delta {
+                is_initial: true,
+                newly_burst_tires: next.tire_burst_mask,
+                repaired_tires: 0,
+                newly_broken_windows: next.broken_window_mask,
+                newly_opened_doors: next.door_open_mask,
+                newly_closed_doors: 0,
+                newly_detached_doors: next.door_detached_mask,
+                light_flags_changed: next.light_flags,
+                siren_stage_changed: (next.siren_stage != 0).then_some(next.siren_stage),
+                roof_state_changed: (next.roof_state != 0).then_some(next.roof_state),
+                landing_gear_changed: (next.landing_gear_state != 0)
+                    .then_some(next.landing_gear_state),
+                paint_changed: next.paint_primary != 0
+                    || next.paint_secondary != 0
+                    || next.paint_pearlescent != 0,
+                dirt_changed: next.dirt_level != 0,
+                engine_health_changed: true,
+                body_health_changed: true,
+                fuel_changed: true,
+                rotor_rpm_changed: next.rotor_rpm_q8 != 0,
+            };
+        };
+
+        VehiclePhysicsV2Delta {
+            is_initial: false,
+            newly_burst_tires: next.tire_burst_mask & !prev.tire_burst_mask,
+            repaired_tires: prev.tire_burst_mask & !next.tire_burst_mask,
+            newly_broken_windows: next.broken_window_mask & !prev.broken_window_mask,
+            newly_opened_doors: next.door_open_mask & !prev.door_open_mask,
+            newly_closed_doors: prev.door_open_mask & !next.door_open_mask,
+            newly_detached_doors: next.door_detached_mask & !prev.door_detached_mask,
+            light_flags_changed: prev.light_flags ^ next.light_flags,
+            siren_stage_changed: (next.siren_stage != prev.siren_stage)
+                .then_some(next.siren_stage),
+            roof_state_changed: (next.roof_state != prev.roof_state).then_some(next.roof_state),
+            landing_gear_changed: (next.landing_gear_state != prev.landing_gear_state)
+                .then_some(next.landing_gear_state),
+            paint_changed: next.paint_primary != prev.paint_primary
+                || next.paint_secondary != prev.paint_secondary
+                || next.paint_pearlescent != prev.paint_pearlescent,
+            dirt_changed: next.dirt_level != prev.dirt_level,
+            engine_health_changed: next.engine_health_q8 != prev.engine_health_q8,
+            body_health_changed: next.body_health_q8 != prev.body_health_q8,
+            fuel_changed: next.fuel_q8 != prev.fuel_q8,
+            rotor_rpm_changed: next.rotor_rpm_q8 != prev.rotor_rpm_q8,
+        }
+    }
 }
 
 #[cfg(test)]
