@@ -31,9 +31,16 @@ pub const STRICT_NUI_HOST_CSP: &str = "default-src 'none'; script-src https://am
 
 /// Strict Content-Security-Policy injected on every sandboxed resource child-frame NUI response.
 ///
-/// Zero external network access, zero `unsafe-inline`, zero `unsafe-eval`, and frameable ONLY by
-/// the local `https://americasm-nui.local` host shell (`frame-ancestors https://americasm-nui.local`).
-pub const STRICT_NUI_FRAME_CSP: &str = "default-src 'none'; script-src https://americasm-nui.local; style-src https://americasm-nui.local; img-src https://americasm-nui.local data:; font-src https://americasm-nui.local; connect-src https://americasm-nui.local; base-uri 'none'; form-action 'none'; frame-ancestors https://americasm-nui.local; object-src 'none';";
+/// Every CSP-governed load (scripts, styles, images, fonts, `fetch`/XHR/WebSocket) is limited to
+/// the virtual host; zero `unsafe-inline`, zero `unsafe-eval`, and frameable ONLY by the local
+/// `https://americasm-nui.local` host shell (`frame-ancestors https://americasm-nui.local`).
+///
+/// This is NOT zero network access: CSP and `WebResourceRequested` do not cover WebRTC, so
+/// `RTCPeerConnection` ICE/STUN/TURN traffic can still reach any host. Closing that needs
+/// `--force-webrtc-ip-handling-policy=disable_non_proxied_udp` passed through
+/// `ICoreWebView2EnvironmentOptions::put_AdditionalBrowserArguments`, which this crate does not
+/// bind (environment options are passed as null).
+pub const STRICT_NUI_FRAME_CSP: &str = "default-src 'none'; script-src https://americasm-nui.local; style-src https://americasm-nui.local; img-src https://americasm-nui.local data:; font-src https://americasm-nui.local; connect-src https://americasm-nui.local; base-uri 'none'; form-action 'none'; frame-ancestors https://americasm-nui.local; object-src 'none'; sandbox allow-scripts allow-forms;";
 
 /// Backward-compatible alias for [`STRICT_NUI_FRAME_CSP`].
 pub const STRICT_NUI_CSP: &str = STRICT_NUI_FRAME_CSP;

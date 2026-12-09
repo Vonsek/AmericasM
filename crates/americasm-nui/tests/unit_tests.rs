@@ -942,3 +942,122 @@ fn nui_01_native_side_accepts_only_host_shell_shaped_callbacks() {
         );
     }
 }
+
+#[test]
+fn nui_01_resource_frames_are_sandboxed_with_an_opaque_origin() {
+    use americasm_nui::{HOST_SHELL_JS, STRICT_NUI_FRAME_CSP};
+
+    // Every resource iframe gets an opaque origin: never allow-same-origin.
+    assert!(HOST_SHELL_JS.contains(r#"iframe.setAttribute("sandbox", "allow-scripts allow-forms");"#));
+    assert!(!HOST_SHELL_JS.contains("allow-same-origin"));
+    assert!(STRICT_NUI_FRAME_CSP.contains("sandbox allow-scripts allow-forms;"));
+    assert!(!STRICT_NUI_FRAME_CSP.contains("allow-same-origin"));
+
+    // The sandbox is set before the frame's first navigation.
+    let sandbox_at = HOST_SHELL_JS
+        .find(r#"setAttribute("sandbox""#)
+        .expect("sandbox attribute");
+    let first_src_at = HOST_SHELL_JS
+        .find("\n    iframe.src = url;")
+        .expect("new-frame src assignment");
+    assert!(sandbox_at < first_src_at);
+
+    // Opaque frames are only reachable with "*" and only ever post from "null".
+    assert!(HOST_SHELL_JS.contains(r#"entry.iframe.contentWindow.postMessage(data, "*");"#));
+    assert!(!HOST_SHELL_JS.contains("postMessage(data, ORIGIN)"));
+    assert!(HOST_SHELL_JS.contains(r#"if (event.origin !== "null") {"#));
+    assert!(HOST_SHELL_JS.contains("entry.iframe.contentWindow === event.source"));
+
+    audit_nui_asset_csp("__host__.js", HOST_SHELL_JS).expect("host js still passes the CSP audit");
+}
+
+#[test]
+fn nui_03_machine_wide_runtime_beats_a_higher_per_user_version() {
+    use americasm_nui::webview2::select_edge_webview_runtime_preferring_machine;
+
+    let base = std::env::temp_dir().join(format!("americasm_nui03_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let machine = base.join("ProgramFiles").join("Application");
+    let user = base.join("LocalAppData").join("Application");
+    for (root, version) in [(&machine, "131.0.2903.86"), (&user, "999.0.0.0")] {
+        let dir = root.join(version).join("EBWebView").join("x64");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("EmbeddedBrowserWebView.dll"), b"stub").unwrap();
+    }
+
+    // A planted higher version in the user-writable root must not override the machine install.
+    let rt = select_edge_webview_runtime_preferring_machine(
+        std::slice::from_ref(&machine),
+        std::slice::from_ref(&user),
+    )
+    .expect("machine-wide runtime");
+    assert_eq!(rt.version, "131.0.2903.86");
+    assert!(rt.dll_path.starts_with(&machine));
+
+    // The per-user runtime is still used when no machine-wide runtime exists.
+    let rt = select_edge_webview_runtime_preferring_machine(
+        &[base.join("NoMachine")],
+        std::slice::from_ref(&user),
+    )
+    .expect("per-user runtime");
+    assert_eq!(rt.version, "999.0.0.0");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn nui_05_user_shift_esc_blocks_focus_regrab_until_the_lockout_ends() {
+    use std::time::{Duration, Instant};
+
+    use americasm_nui::EMERGENCY_FOCUS_LOCKOUT;
+
+    let mut nui = NuiManager::new_headless();
+    let t0 = Instant::now();
+    nui.set_nui_focus_for_at("evil-ui", true, true, t0);
+    assert_eq!(nui.focus_owner(), Some("evil-ui"));
+
+    nui.user_emergency_release_focus_at(t0);
+    assert!(!nui.focus().has_focus);
+    assert_eq!(nui.focus_owner(), None);
+
+    // The next 20 Hz tick asks for focus again: ignored, from any resource.
+    let next_tick = t0 + Duration::from_millis(50);
+    nui.set_nui_focus_for_at("evil-ui", true, true, next_tick);
+    nui.set_nui_focus_for_at("evil-helper", true, false, next_tick);
+    assert!(!nui.focus().has_focus);
+    assert!(!nui.focus().has_cursor);
+    assert_eq!(nui.focus_owner(), None);
+    assert!(nui.surface().input_transparent);
+
+    // Once the lockout has run out, focus can be granted again.
+    nui.set_nui_focus_for_at("evil-ui", true, true, t0 + EMERGENCY_FOCUS_LOCKOUT);
+    assert_eq!(nui.focus_owner(), Some("evil-ui"));
+    assert!(nui.focus().has_focus);
+
+    // The disconnect path (`unload_all`) clears a lockout instead of setting one.
+    nui.user_emergency_release_focus_at(t0 + EMERGENCY_FOCUS_LOCKOUT);
+    nui.emergency_release_focus();
+    nui.set_nui_focus_for("americasm-core-ui", true, true);
+    assert_eq!(nui.focus_owner(), Some("americasm-core-ui"));
+}
+
+#[test]
+fn nui_06_each_server_gets_its_own_webview2_profile_dir() {
+    use americasm_nui::nui_profile_dir_for_server;
+
+    let root = std::env::temp_dir().join("data-mp").join("nui-cache");
+    let a = nui_profile_dir_for_server(&root, "203.0.113.7:30120");
+    let a_again = nui_profile_dir_for_server(&root, " 203.0.113.7:30120 ");
+    let b = nui_profile_dir_for_server(&root, "198.51.100.9:30120");
+    assert_eq!(a, a_again);
+    assert_ne!(a, b);
+    assert_eq!(a.parent(), Some(root.as_path()));
+    let name = a.file_name().and_then(|n| n.to_str()).expect("utf-8 dir name");
+    assert!(name.starts_with("srv-") && name.len() == 4 + 16, "{name}");
+    assert!(name[4..].bytes().all(|c| c.is_ascii_hexdigit()));
+
+    // Detaching the live backend (server switch) degrades cleanly to headless.
+    let mut nui = NuiManager::new_headless();
+    nui.detach_live_webview2();
+    assert_eq!(nui.backend_mode(), NuiBackendMode::HeadlessFallback);
+}

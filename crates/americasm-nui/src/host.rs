@@ -147,6 +147,8 @@ pub const HOST_SHELL_JS: &str = r#""use strict";
     iframe.style.zIndex = String(Number(zIndex || 300));
     iframe.setAttribute("referrerpolicy", "no-referrer");
     iframe.setAttribute("allow", "");
+    // Opaque origin per frame: no access to this shell, chrome.webview, sibling frames or storage.
+    iframe.setAttribute("sandbox", "allow-scripts allow-forms");
     iframe.src = url;
     root.appendChild(iframe);
     frames.set(resource, {
@@ -182,17 +184,19 @@ pub const HOST_SHELL_JS: &str = r#""use strict";
     entry.iframe.src = base + "?rev=" + String(entry.rev);
   }
 
+  // Resource frames are sandboxed (opaque origin), so "*" is the only target origin that reaches
+  // them. The recipient is pinned by the mounted iframe's contentWindow, not by origin.
   function forwardToFrame(resource, data) {
     if (resource && frames.has(resource)) {
       const entry = frames.get(resource);
       if (entry && entry.iframe && entry.iframe.contentWindow) {
-        entry.iframe.contentWindow.postMessage(data, ORIGIN);
+        entry.iframe.contentWindow.postMessage(data, "*");
       }
       return;
     }
     frames.forEach(function (entry) {
       if (entry && entry.iframe && entry.iframe.contentWindow) {
-        entry.iframe.contentWindow.postMessage(data, ORIGIN);
+        entry.iframe.contentWindow.postMessage(data, "*");
       }
     });
   }
@@ -264,7 +268,9 @@ pub const HOST_SHELL_JS: &str = r#""use strict";
   }
 
   window.addEventListener("message", function (event) {
-    if (event.origin !== ORIGIN) {
+    // Sandboxed resource frames always post from the opaque origin "null"; the sender is then
+    // identified only by which mounted iframe window posted the message.
+    if (event.origin !== "null") {
       return;
     }
     let senderResource = "";

@@ -168,6 +168,7 @@ pub struct ClientResourceManager {
     vfs_cache: Option<ResourceCacheStore>,
     nui: NuiManager,
     nui_attached_hwnd: usize,
+    nui_attached_dir: Option<PathBuf>,
     shared_bundles: Arc<RwLock<BTreeMap<String, ResourceBundle>>>,
     active_bundles: BTreeMap<String, ResourceBundle>,
     last_auth_manifest: AuthenticatedManifestMap,
@@ -206,6 +207,7 @@ impl ClientResourceManager {
             vfs_cache: None,
             nui: NuiManager::new_headless(),
             nui_attached_hwnd: 0,
+            nui_attached_dir: None,
             shared_bundles: Arc::new(RwLock::new(BTreeMap::new())),
             active_bundles: BTreeMap::new(),
             last_auth_manifest: BTreeMap::new(),
@@ -338,10 +340,20 @@ impl ClientResourceManager {
         nui_cache_dir: PathBuf,
         asi_dll_dir: Option<PathBuf>,
     ) -> bool {
-        if parent_hwnd == 0 || self.nui_attached_hwnd == parent_hwnd {
+        if parent_hwnd == 0
+            || (self.nui_attached_hwnd == parent_hwnd
+                && self.nui_attached_dir.as_deref() == Some(nui_cache_dir.as_path()))
+        {
             return self.nui_attached_hwnd != 0;
         }
+        if self.nui_attached_hwnd != 0
+            && self.nui_attached_dir.as_deref() != Some(nui_cache_dir.as_path())
+        {
+            // Another server's profile: close the old browser before opening the new one.
+            self.nui.detach_live_webview2();
+        }
         self.nui_attached_hwnd = parent_hwnd;
+        self.nui_attached_dir = Some(nui_cache_dir.clone());
         // The WebView2 user-data folder receives a full browser profile: SP-isolation guard it.
         let nui_cache_dir = match crate::sp_isolation::guard_mp_write_path(&nui_cache_dir) {
             Ok(p) => p,
@@ -384,7 +396,7 @@ impl ClientResourceManager {
         if let Some(owner) = self.host.nui_focus_owner() {
             let _ = self.host.release_nui_focus(&owner);
         }
-        self.nui.emergency_release_focus();
+        self.nui.user_emergency_release_focus_at(Instant::now());
     }
 
     /// Unloads a single client resource cleanly: fires `onClientResourceStop`, disposes all
