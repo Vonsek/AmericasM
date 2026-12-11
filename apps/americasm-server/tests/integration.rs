@@ -32,6 +32,13 @@ fn pump_until<F>(
 where
     F: FnMut(&Server, &[&mut ClientTransport], &[Vec<ClientEvent>]) -> bool,
 {
+    // The timeout is a bound, not a wait: on the slower shared CI runners (`CI` is set there)
+    // it gets four times the room, and a passing check still returns at once.
+    let timeout = if std::env::var_os("CI").is_some() {
+        timeout * 4
+    } else {
+        timeout
+    };
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         server.step(Instant::now());
@@ -1725,7 +1732,9 @@ fn fas_c_lag_comp_combat_validation_and_server_respawn() {
     let mut saw_died = false;
     let mut saw_respawn = false;
 
-    let deadline = Instant::now() + Duration::from_secs(2);
+    // A bound, not a wait: the loop ends as soon as every event arrived. Slow CI runners
+    // (macOS) need more than 2 s for the shots, the death and the respawn.
+    let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline
         && !(saw_origin_spoof_reject
             && saw_miss
