@@ -801,7 +801,15 @@ end)
     );
     let host = InMemoryHostApi::new();
     host.set_db_bridge(Some(db.clone()));
-    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+    let mut rt = LuaScriptRuntime::new(
+        ScriptSide::Server,
+        // These tests check queue and database behaviour, not timing: a slow CI machine
+        // must not trip the 2 ms default watchdog.
+        LuaSandboxConfig {
+            hard_budget_us: 200_000,
+            ..LuaSandboxConfig::default()
+        },
+    );
     rt.load_resource(&bundle, &host).unwrap();
     rt.dispatch_event(
         &ScriptEvent {
@@ -2958,7 +2966,15 @@ GlobalState.spawn_when_full = SpawnServerVehicle(0x412894d2, 1.0, 2.0, 3.0, 0.0)
     )
     .unwrap();
     let host = InMemoryHostApi::new();
-    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+    let mut rt = LuaScriptRuntime::new(
+        ScriptSide::Server,
+        // These tests check queue and database behaviour, not timing: a slow CI machine
+        // must not trip the 2 ms default watchdog.
+        LuaSandboxConfig {
+            hard_budget_us: 200_000,
+            ..LuaSandboxConfig::default()
+        },
+    );
     let bundle = ResourceBundle::load_from_dir(&dir).unwrap();
     host.register_resource_capabilities(
         "full-queue",
