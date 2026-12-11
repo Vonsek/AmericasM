@@ -15285,7 +15285,10 @@ mod tests {
         let mut server = review_server();
         let (pid, _client) = review_connect(&mut server);
         let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
-        rx.set_nonblocking(true).unwrap();
+        // A read waits briefly instead of returning at once: on some systems (macOS) a
+        // loopback datagram is not readable the instant `send_to` returns, so a non-blocking
+        // drain right after the send would book it to the next tick.
+        rx.set_read_timeout(Some(Duration::from_millis(5))).unwrap();
         let c = server.clients.get_mut(&pid).unwrap();
         c.addr = rx.local_addr().unwrap();
         c.cipher = SessionCipher::from_keys(0x5e77, [7u8; 32], [9u8; 32]);
