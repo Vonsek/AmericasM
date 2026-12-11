@@ -1692,6 +1692,17 @@ fn fas_c_lag_comp_combat_validation_and_server_respawn() {
         bob.poll();
         thread::sleep(Duration::from_millis(5));
     }
+    // The server rewinds a shot by the shooter's ping plus interpolation, up to 250 ms. On a
+    // fast machine loopback ping is < 10 ms (rewind rtt/2); on a slow runner it is not, and a
+    // shot fired right away is judged against Bob before his move. Let the whole rewind window
+    // pass so every shot below sees Bob at [25, 10, 0].
+    let rewind_window_over = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < rewind_window_over {
+        server.step(Instant::now());
+        alice.poll();
+        bob.poll();
+        thread::sleep(Duration::from_millis(5));
+    }
 
     // 1. Magic-bullet spoofed origin (> 8 m from Alice's server-known pos) -> REJECTED!
     alice
