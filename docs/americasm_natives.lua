@@ -95,6 +95,11 @@ lib = {}
 ---@field sendSystemMessage fun(target: integer, message: string): boolean Sends a sanitized system chat message to a player or -1 (broadcast).
 
 ---@class AmericasmExports_americasm_compat_fivem
+---@field ClientAppearanceAllowed fun(src: integer): boolean Returns true if the player may change their own look from client scripts (convar amcompat_client_appearance, ACE americasm.appearance).
+---@field DrawMarker fun(markerType: integer, x: number, y: number, z: number, ...: any): nil FiveM-style per-frame DrawMarker: shows a world marker while it keeps being drawn.
+---@field DrawnMarkerCount fun(): integer Number of markers DrawMarker is currently showing for this resource.
+---@field FindDataVehicle fun(model: string): table? The declared vehicle with this model name, or nil.
+---@field GetDataVehicles fun(): table[] Vehicles converted resources declared in vehicles.meta: { model, name, make, type, class, resource }, sorted by model.
 ---@field GetPlayerIdentifier fun(src: integer): string? Returns the verified Ed25519 cta:<hex> identity for a connected player.
 ---@field GetPlayerIdentifiers fun(src: integer): string[] Returns a list containing the player's verified cta:<hex> identity (empty if offline).
 ---@field GetPlayerPed fun(playerId?: integer): integer Returns a clean-room ped handle for the local player (-1 or omitted) or specified player ID.
@@ -104,10 +109,32 @@ lib = {}
 ---@field IsPedDeadOrDying fun(ped: integer, checkMelee?: boolean): boolean Returns true if the specified ped handle is dead or dying.
 ---@field IsPlayerDead fun(playerId?: integer): boolean Returns true if the specified player (-1 or omitted for local player) is dead.
 ---@field OnPlayerConnecting fun(handler: function): boolean Registers a playerConnecting handler with normalized deferrals (defer/update/done).
+---@field RegisterDataVehicles fun(resource: string, vehicles: table[]): integer Records the vehicles a converted resource's vehicles.meta declares (called by its generated americasm_data_files.lua).
 ---@field SafeExport fun(resourceName: string, exportName: string, ...: any): boolean, any Invokes another resource's export inside pcall and returns (ok, resultOrError).
+---@field SelfTest fun(): table Runs the json/vector/promise/helper self-checks and returns { ok, checks, failures }.
 ---@field SetEntityOrphanMode fun(netId: integer, mode: integer): boolean Sets the server-authoritative orphan mode (0/1/2) for a replicated entity.
 ---@field SetGameType fun(name: string): boolean Sets the server gametype ServerInfo ConVar.
 ---@field SetMapName fun(name: string): boolean Sets the server mapname ServerInfo ConVar.
+
+---@class AmericasmExports_americasm_compat_framework
+---@field AddItem fun(src: integer, item: string, count?: integer): boolean Gives items (through americasm-inventory when it runs).
+---@field AddMoney fun(src: integer, account: string, amount: integer): boolean Credits an account (through americasm-economy when it runs).
+---@field GetItemCount fun(src: integer, item: string): integer How many of an item the player has.
+---@field GetMetadata fun(src: integer, key: string): any Reads a metadata value.
+---@field GetMoney fun(src: integer, account?: string): integer Balance of cash (alias money), bank, black_money or a custom account.
+---@field GetPlayerByIdentifier fun(identifier: string): integer? Online player id for a persistent identifier.
+---@field GetPlayerData fun(src: integer): table? Plain player data: source, identifier, name, money {cash, bank, black_money}, job, items, metadata.
+---@field GetPlayers fun(): integer[] Sorted ids of players the bridge has loaded.
+---@field IsPlayerLoaded fun(src: integer): boolean True once the bridge holds data for the player.
+---@field Notify fun(src: integer, message: string, kind?: string): boolean Shows a notification to the player.
+---@field RemoveItem fun(src: integer, item: string, count?: integer): boolean Takes items; refuses when the player has too few.
+---@field RemoveMoney fun(src: integer, account: string, amount: integer): boolean Debits an account; refuses overdrafts.
+---@field SelfTest fun(src: integer): table Exercises the ESX-style and QBCore-style objects for a loaded player; returns { ok, checks, failures }.
+---@field SetDuty fun(src: integer, onDuty: boolean): boolean Sets the job duty flag.
+---@field SetJob fun(src: integer, name: string, grade?: integer, label?: string, gradeLabel?: string): boolean Sets the player's job and grade; raises esx:setJob / QBCore:Server:OnJobUpdate.
+---@field SetMetadata fun(src: integer, key: string, value: any): boolean Stores a metadata value on the player.
+---@field SetMoney fun(src: integer, account: string, amount: integer): boolean Sets an account balance.
+---@field UseItem fun(src: integer, item: string): boolean Runs the usable-item handler a resource registered for the item.
 
 ---@class AmericasmExports_americasm_death_respawn
 ---@field GetLastHospital fun(): table? Returns the most recent hospital respawn location.
@@ -129,6 +156,12 @@ lib = {}
 ---@field RunPaychecks fun(): integer Distributes periodic paychecks to active players.
 ---@field SetMoney fun(src: integer, account: string, amount: integer): table Sets a player's account balance with bounds checks.
 ---@field TransferMoney fun(fromSrc: integer, toSrc: integer, account: string, amount: integer): table Atomically transfers funds between two online players.
+
+---@class AmericasmExports_americasm_emotes
+---@field CloseWheel fun(): boolean Closes the emote wheel.
+---@field GetEmotes fun(): table[] The emotes on the wheel: { id, label, dict, clip, flags }.
+---@field OpenWheel fun(): boolean Opens the emote wheel.
+---@field PlayEmoteById fun(id: string): boolean Plays a wheel emote by id (synced to nearby players).
 
 ---@class AmericasmExports_americasm_freeroam_template
 ---@field getWelcomeMessage fun(): string Returns the configured freeroam welcome message.
@@ -173,6 +206,10 @@ lib = {}
 ---@field RegisterInteractZone fun(id: string, x: number, y: number, z: number, radius?: number, prompt?: string, eventName?: string): boolean Registers a legacy V1 [E] interact zone.
 ---@field RemoveInteractZone fun(id: string): boolean Removes a legacy V1 interact zone.
 ---@field TriggerCallback fun(name: string, ...: any): integer Legacy V1 client callback trigger (use lib.callback.await in V2).
+
+---@class AmericasmExports_americasm_mysql
+---@field SelfTest fun(): boolean Starts a round trip through a scratch table with every call shape; false while one is running. The console command mysqltest does the same.
+---@field SelfTestResult fun(): table? Result of the last self-test: { ok, checks, failures }.
 
 ---@class AmericasmExports_americasm_permissions
 ---@field AddPrincipal fun(src: integer, principal: string): boolean Adds an extra permission principal to a player.
@@ -228,19 +265,28 @@ lib = {}
 ---@field SetPlayerRadio fun(src: integer, freq: integer): table Tunes a player to a radio channel (0 = off).
 ---@field SetPlayerRange fun(src: integer, rangeId: string): table Sets a player's proximity voice range (whisper, normal, shout).
 
+---@class AmericasmExports_americasm_welcome
+---@field GetContent fun(): table The card content: title, message, rules, link, keys.
+---@field IsOpen fun(): boolean True while the welcome card is on screen.
+---@field ResetSeen fun(src: integer): boolean Forgets that the player saw the card, so it shows on their next join.
+---@field ShowWelcome fun(src: integer): boolean Shows the welcome card to a player now.
+
 ---@class AmericasmExportsTable
 ---@field ["americasm-admin"] AmericasmExports_americasm_admin
 ---@field ["americasm-admin-menu"] AmericasmExports_americasm_admin_menu
 ---@field ["americasm-character-creator"] AmericasmExports_americasm_character_creator
 ---@field ["americasm-chat"] AmericasmExports_americasm_chat
 ---@field ["americasm-compat-fivem"] AmericasmExports_americasm_compat_fivem
+---@field ["americasm-compat-framework"] AmericasmExports_americasm_compat_framework
 ---@field ["americasm-death-respawn"] AmericasmExports_americasm_death_respawn
 ---@field ["americasm-economy"] AmericasmExports_americasm_economy
+---@field ["americasm-emotes"] AmericasmExports_americasm_emotes
 ---@field ["americasm-freeroam-template"] AmericasmExports_americasm_freeroam_template
 ---@field ["americasm-garage"] AmericasmExports_americasm_garage
 ---@field ["americasm-inventory"] AmericasmExports_americasm_inventory
 ---@field ["americasm-jobs-starter"] AmericasmExports_americasm_jobs_starter
 ---@field ["americasm-lib"] AmericasmExports_americasm_lib
+---@field ["americasm-mysql"] AmericasmExports_americasm_mysql
 ---@field ["americasm-permissions"] AmericasmExports_americasm_permissions
 ---@field ["americasm-queue"] AmericasmExports_americasm_queue
 ---@field ["americasm-resmon"] AmericasmExports_americasm_resmon
@@ -248,6 +294,7 @@ lib = {}
 ---@field ["americasm-spawnmanager"] AmericasmExports_americasm_spawnmanager
 ---@field ["americasm-vehicles"] AmericasmExports_americasm_vehicles
 ---@field ["americasm-voice-ui"] AmericasmExports_americasm_voice_ui
+---@field ["americasm-welcome"] AmericasmExports_americasm_welcome
 ---@field [string] table<string, fun(...: any): any>
 ---@type AmericasmExportsTable | fun(name: string, fn: fun(...: any): any)
 exports = {}
@@ -307,6 +354,25 @@ function SetStateBag(bagName, key, value, replicated) end
 --- [shared] Returns the number of currently connected players in the session.
 ---@return integer
 function GetPlayersCount() end
+
+--- [shared] Returns the connected player IDs as an ascending array of strings (FiveM-style; use tonumber on each).
+---@return string[]
+function GetPlayers() end
+
+--- [client] Returns this client's server player ID, or nil before the join completes.
+---@return integer?
+function GetLocalPlayerServerId() end
+
+--- [client] Returns the z of the topmost ground surface at (x, y), or nil where the world is not loaded. Indoors this is the roof, so a value well above a position means it is under cover.
+---@param x number World X.
+---@param y number World Y.
+---@return number?
+function GetGroundZAt(x, y) end
+
+--- [shared] Returns "started" when the named resource is loaded on this side, otherwise "missing".
+---@param resourceName string Resource folder name.
+---@return string
+function GetResourceState(resourceName) end
 
 --- [server] Returns the verified persistent Ed25519 `cta:<hex>` identity string for a connected player ID, or nil if unknown.
 ---@param playerId integer Connected player ID (`1..=65535`).
@@ -501,6 +567,29 @@ function DbQuery(sql, params) end
 ---@return integer
 function DbExecute(sql, params) end
 
+--- [server] Runs one MySQL-dialect statement (as FiveM resources write them) on the server database in the shared `res_mysql__*` tables. Used by `@americasm-mysql/lib/MySQL.lua`, which gives converted resources `MySQL.query` / `MySQL.Async` / `exports.oxmysql`. Needs the `db` capability.
+---@param sql string SELECT, INSERT (IGNORE, ... SET, ON DUPLICATE KEY UPDATE), REPLACE, UPDATE, DELETE, TRUNCATE, CREATE TABLE or DROP TABLE; backtick names and MySQL table options are accepted.
+---@param params? any[] | table<string, any> A list for `?`, or named values for `@name` / `:name` (keys with or without the sigil).
+---@return table, string[]?
+function MySqlExecute(sql, params) end
+
+--- [server] True when an ACE principal (such as `group.admin` or `identifier.cta:abc`) is allowed an ace, following inherited principals.
+---@param principal string Principal name.
+---@param ace string Ace to check, such as `command.kick`.
+---@return boolean
+function IsPrincipalAceAllowed(principal, ace) end
+
+--- [server] Player id that simulates a networked entity (a player's own ped returns that player), or -1 when the server owns it or the entity is unknown.
+---@param entity integer Network entity id or player ped handle.
+---@return integer
+function NetworkGetEntityOwner(entity) end
+
+--- [server] Changes a player's model and wardrobe slots, saves them to the character and syncs them to everyone. Slot values count from 1 (0 removes the item).
+---@param src integer Player id.
+---@param patch table Any of model, hair, hairColor, beard, eyebrows, top, pants, shoes, accessories.
+---@return boolean
+function SetPlayerAppearance(src, patch) end
+
 --- [shared] Cancels the currently dispatching cancellable hook (such as OnEntityCreating or OnWeaponDamage).
 function CancelEvent() end
 
@@ -647,6 +736,15 @@ function RegisterNUICallback(name, handler) end
 ---@param health? number Optional restored health (default 100.0, clamped 1..=200).
 ---@return boolean
 function RevivePlayer(targetId, health) end
+
+--- [server] Server-authoritative teleport: moves the player to the given world coordinates (anticheat grace included).
+---@param targetId integer Connected target PlayerId (> 0).
+---@param x number World X (|x| <= 50000).
+---@param y number World Y (|y| <= 50000).
+---@param z number World Z (-2000..=10000).
+---@param heading? number Optional heading in degrees; keeps the current heading when omitted.
+---@return boolean
+function SetPlayerCoords(targetId, x, y, z, heading) end
 
 --- [server] Authoritatively disconnects a connected player from the server with a kick reason.
 ---@param targetId integer Connected target PlayerId (> 0).

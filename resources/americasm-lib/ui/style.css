@@ -16,8 +16,12 @@
   --text-primary: #F0F4F8;
   --text-secondary: #9AB0C4;
   --text-muted: #6B7E91;
-  --accent-play: #5B8E1C;
-  --accent-play-hover: #6BA322;
+  /* Button fill: #F0F4F8 text on it is 4.6:1. Hover and pressed go darker so the text stays readable. */
+  --accent-play: #4C7A17;
+  --accent-play-hover: #3F6513;
+  --accent-play-pressed: #375811;
+  /* Logo and progress green. Never put text on it (3.6:1). */
+  --accent-brand: #5B8E1C;
   --accent-blue: #4CA3E8;
   --status-ok: #38B261;
   --status-warn: #E0A326;
@@ -131,6 +135,11 @@ body {
   border-color: var(--accent-play-hover);
 }
 
+.btn-primary:active {
+  background-color: var(--accent-play-pressed);
+  border-color: var(--accent-play-pressed);
+}
+
 .btn-ghost {
   background-color: var(--bg-inset);
   border-color: var(--border);
@@ -157,8 +166,7 @@ body {
 
 .notify-item {
   background-color: var(--bg-topbar);
-  border: 1px solid var(--border);
-  border-left: 3px solid var(--accent-blue);
+  border: 1px solid var(--accent-blue);
   border-radius: var(--radius-sm);
   padding: 10px 12px;
   box-shadow: none;
@@ -166,15 +174,15 @@ body {
 }
 
 .notify-item.type-success {
-  border-left-color: var(--status-ok);
+  border-color: var(--status-ok);
 }
 
 .notify-item.type-warning {
-  border-left-color: var(--status-warn);
+  border-color: var(--status-warn);
 }
 
 .notify-item.type-error {
-  border-left-color: var(--status-danger);
+  border-color: var(--status-danger);
 }
 
 .notify-title {
@@ -205,7 +213,6 @@ body {
   gap: 10px;
   background-color: var(--bg-topbar);
   border: 1px solid var(--border);
-  border-left: 3px solid var(--accent-blue);
   border-radius: var(--radius-sm);
   padding: 8px 14px;
   box-shadow: none;
@@ -350,7 +357,7 @@ body {
 .progress-fill {
   height: 100%;
   width: 0%;
-  background-color: var(--accent-play);
+  background-color: var(--accent-brand);
 }
 
 .progress-hint {

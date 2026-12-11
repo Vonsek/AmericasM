@@ -333,7 +333,8 @@ pub mod vehicle_light_flags {
     pub const INDICATOR_RIGHT: u8 = 1 << 3;
     pub const BRAKE: u8 = 1 << 4;
     pub const REVERSE: u8 = 1 << 5;
-    pub const ALL_KNOWN: u8 = HEADLIGHT | HIGHBEAM | INDICATOR_LEFT | INDICATOR_RIGHT | BRAKE | REVERSE;
+    pub const ALL_KNOWN: u8 =
+        HEADLIGHT | HIGHBEAM | INDICATOR_LEFT | INDICATOR_RIGHT | BRAKE | REVERSE;
 }
 
 /// Bitmask constants for [`VehiclePhysicsStateV2::siren_stage`].
@@ -1182,7 +1183,12 @@ mod tests {
 
     #[test]
     fn entity_attachment_edge_roundtrip_and_guards() {
-        let q = [0.0, 0.0, std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::FRAC_1_SQRT_2];
+        let q = [
+            0.0,
+            0.0,
+            std::f32::consts::FRAC_1_SQRT_2,
+            std::f32::consts::FRAC_1_SQRT_2,
+        ];
         let edge = EntityAttachmentEdge::from_quat(
             NetEntityId(101),
             NetEntityId(55),

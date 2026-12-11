@@ -8,9 +8,9 @@ use std::process::ExitCode;
 use americasm_cli::{
     DEFAULT_DEV_POLL_INTERVAL_MS, DEFAULT_DISCONTINUITY_THRESHOLD_M, DEFAULT_SNAPBACK_THRESHOLD_M,
     DEFAULT_STRESS_ADDR, DEFAULT_STRESS_CLIENTS, DEFAULT_STRESS_DURATION_SECS,
-    DEFAULT_STRESS_RAMP_MS, DEFAULT_STRESS_TICK_HZ, DevWatchConfig, StressConfig, TemplateKind,
-    check_assets, generate_docs, run_dev_watch, run_resource_tests, run_stress_test,
-    scaffold_resource, validate_path, verify_signatures,
+    DEFAULT_STRESS_RAMP_MS, DEFAULT_STRESS_TICK_HZ, DevWatchConfig, ImportOutcome, StressConfig,
+    TemplateKind, check_assets, generate_docs, import_fivem, run_dev_watch, run_resource_tests,
+    run_stress_test, scaffold_resource, validate_path, verify_signatures,
 };
 use clap::{Parser, Subcommand};
 
@@ -44,6 +44,29 @@ enum Commands {
         /// Optional additional resources directory used to resolve external dependencies & @dep imports.
         #[arg(long)]
         resources_dir: Option<PathBuf>,
+    },
+    /// Convert FiveM-style fxmanifest.lua / __resource.lua resources into resource.toml.
+    ImportFivem {
+        /// A resource folder, or a resources folder (`[category]` folders are scanned too).
+        path: PathBuf,
+        /// Regenerate resource.toml files that this command generated earlier.
+        #[arg(long, default_value_t = false)]
+        force: bool,
+        /// Print the generated resource.toml files instead of writing them.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+    },
+    /// Sign a resource folder for servers with `require_signed_resources = true`
+    /// (writes resource.toml.sig.json covering every file in the folder).
+    SignResource {
+        /// The resource folder to sign (the one holding resource.toml).
+        path: PathBuf,
+        /// Ed25519 key file from `americasm-sign keygen --out <file>`.
+        #[arg(long)]
+        key: PathBuf,
+        /// Version recorded in the signature; defaults to [resource] version.
+        #[arg(long)]
+        version: Option<String>,
     },
     /// Run headless Server + Client Lua resource tests checking budgets and zero handle leaks.
     Test {
@@ -150,6 +173,9 @@ fn main() -> ExitCode {
             resources_dir,
         } => match validate_path(&path, resources_dir.as_deref()) {
             Ok(report) => {
+                for warning in &report.warnings {
+                    eprintln!("WARN: {warning}");
+                }
                 if report.is_ok() {
                     println!(
                         "PASS: validated {} resource(s), {} Lua file(s), {} NUI file(s) with 0 errors",
@@ -167,6 +193,58 @@ fn main() -> ExitCode {
                     }
                     ExitCode::FAILURE
                 }
+            }
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Commands::ImportFivem {
+            path,
+            force,
+            dry_run,
+        } => match import_fivem(&path, force, dry_run) {
+            Ok(report) => {
+                for res in &report.resources {
+                    match &res.outcome {
+                        ImportOutcome::Converted { notes } => {
+                            println!("CONVERTED {} ({})", res.name, res.dir.display());
+                            for note in notes {
+                                println!("  note: {note}");
+                            }
+                            if dry_run && let Some(text) = &res.toml {
+                                println!("----- {}/resource.toml -----\n{text}", res.name);
+                            }
+                        }
+                        ImportOutcome::Skipped { reason } => {
+                            println!("SKIPPED   {} ({reason})", res.name);
+                        }
+                        ImportOutcome::Failed { error } => {
+                            eprintln!("FAILED    {}: {error}", res.name);
+                        }
+                    }
+                }
+                println!(
+                    "{} converted, {} failed, {} total",
+                    report.converted(),
+                    report.failed(),
+                    report.resources.len()
+                );
+                if report.failed() == 0 {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                }
+            }
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Commands::SignResource { path, key, version } => match sign_resource(&path, &key, version) {
+            Ok(msg) => {
+                println!("{msg}");
+                ExitCode::SUCCESS
             }
             Err(err) => {
                 eprintln!("error: {err}");
@@ -348,4 +426,31 @@ fn main() -> ExitCode {
             }
         }
     }
+}
+
+fn sign_resource(
+    dir: &std::path::Path,
+    key: &std::path::Path,
+    version: Option<String>,
+) -> Result<String, String> {
+    let manifest_text = std::fs::read_to_string(dir.join("resource.toml"))
+        .map_err(|e| format!("cannot read {}: {e}", dir.join("resource.toml").display()))?;
+    let manifest = americasm_resources::parse_resource_toml(&manifest_text)
+        .map_err(|e| format!("invalid resource.toml: {e}"))?;
+    let version = version.unwrap_or_else(|| manifest.resource.version.to_string());
+    let signer = americasm_proto::PlayerIdentity::load(key)
+        .map_err(|e| format!("cannot load key file {}: {e}", key.display()))?;
+    let tree = americasm_resources::bundle_tree::compute_bundle_tree_manifest_bytes(dir)
+        .map_err(|e| format!("cannot hash the resource folder: {e}"))?;
+    let sig = americasm_proto::sign_asi_bytes(&tree, "resource.toml", &version, &signer)
+        .map_err(|e| format!("signing failed: {e}"))?;
+    let out = dir.join("resource.toml.sig.json");
+    sig.save_json(&out)
+        .map_err(|e| format!("cannot write {}: {e}", out.display()))?;
+    Ok(format!(
+        "SIGNED {} v{version} -> {}\npublic_key_hex={} (add it to resource_signing_pubkeys)",
+        manifest.resource.name,
+        out.display(),
+        americasm_proto::encode_ed25519_pubkey_hex(&signer.verifying_key_bytes())
+    ))
 }

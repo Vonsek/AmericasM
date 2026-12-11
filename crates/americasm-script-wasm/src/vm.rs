@@ -788,6 +788,12 @@ impl WasmInstance {
                             message: "WASM trap: integer divide by zero".to_owned(),
                         });
                     }
+                    if b == -1 && a == i32::MIN {
+                        return Err(ScriptError::Runtime {
+                            resource: self.resource.clone(),
+                            message: "WASM trap: integer overflow".to_owned(),
+                        });
+                    }
                     stack.push(WasmVal::I32(a.wrapping_div(b)));
                     pc += 1;
                 }
@@ -843,6 +849,12 @@ impl WasmInstance {
                         return Err(ScriptError::Runtime {
                             resource: self.resource.clone(),
                             message: "WASM trap: i64 divide by zero".to_owned(),
+                        });
+                    }
+                    if b == -1 && a == i64::MIN {
+                        return Err(ScriptError::Runtime {
+                            resource: self.resource.clone(),
+                            message: "WASM trap: i64 integer overflow".to_owned(),
                         });
                     }
                     stack.push(WasmVal::I64(a.wrapping_div(b)));

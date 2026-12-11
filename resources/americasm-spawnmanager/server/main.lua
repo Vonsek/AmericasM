@@ -1,4 +1,5 @@
--- Authoritative server-side spawn & ServerRespawn manager for Harbor / Westside.
+-- Authoritative server-side spawn & ServerRespawn manager: join spawn, respawn points,
+-- and /setdefaultspawn.
 
 local nextSpawnIndex = 1
 local playerSpawnHistory = {}
@@ -41,25 +42,62 @@ local function pickSpawnPoint(requestedId)
     return SpawnConfig.locations[idx]
 end
 
-local function issueRespawn(playerId, requestedSpawnId, reason)
-    local pid = tonumber(playerId)
-    if not pid or pid <= 0 then
+-- Join spawn ---------------------------------------------------------------------------
+
+local KVP_DEFAULT_SPAWN = "default_spawn"
+local MAX_SPAWN_COORD = 50000.0
+
+-- Parses "x, y, z[, headingDegrees]" into a spawn point (heading converted to radians).
+local function parseSpawnSpec(raw)
+    if type(raw) ~= "string" or raw == "" or #raw > 128 then
         return nil
     end
-    local sp = pickSpawnPoint(requestedSpawnId)
+    local nums = {}
+    for part in string.gmatch(raw, "[^,%s]+") do
+        nums[#nums + 1] = tonumber(part)
+    end
+    local x, y, z, hdg = nums[1], nums[2], nums[3], nums[4] or 0.0
+    if not (isFiniteNumber(x) and isFiniteNumber(y) and isFiniteNumber(z) and isFiniteNumber(hdg)) then
+        return nil
+    end
+    if math.abs(x) > MAX_SPAWN_COORD or math.abs(y) > MAX_SPAWN_COORD or math.abs(z) > MAX_SPAWN_COORD then
+        return nil
+    end
+    return {
+        id = "default",
+        label = "Default spawn",
+        region = "default",
+        x = x,
+        y = y,
+        z = z,
+        heading = math.rad(hdg % 360.0),
+    }
+end
+
+local function formatSpawnSpec(x, y, z, headingDeg)
+    return string.format("%.2f, %.2f, %.2f, %.1f", x, y, z, headingDeg)
+end
+
+local function getJoinSpawn()
+    local saved = nil
+    if type(GetResourceKvpString) == "function" then
+        saved = GetResourceKvpString(KVP_DEFAULT_SPAWN)
+    end
+    return parseSpawnSpec(saved) or parseSpawnSpec(GetConvar("amspawn_default", "")) or SpawnConfig.joinSpawn
+end
+
+local function sendSpawnDirective(pid, sp, reason)
     playerSpawnHistory[pid] = {
         spawnId = sp.id,
         label = sp.label,
         ts = os.time(),
     }
-
-    local bag = "player:" .. tostring(math.floor(pid))
+    local bag = "player:" .. tostring(pid)
     SetStateBag(bag, "spawn:location", sp.id, true)
     SetStateBag(bag, "spawn:alive", true, true)
     SetStateBag(bag, "spawn:health", SpawnConfig.defaultHealth, true)
-
-    -- Emit structured ServerRespawn directive matching americasm-server's ServerRespawn contract.
-    TriggerClientEvent("cta:spawn:ServerRespawn", math.floor(pid), {
+    -- Structured ServerRespawn directive matching americasm-server's ServerRespawn contract.
+    TriggerClientEvent("cta:spawn:ServerRespawn", pid, {
         spawn_id = sp.id,
         label = sp.label,
         region = sp.region,
@@ -70,6 +108,15 @@ local function issueRespawn(playerId, requestedSpawnId, reason)
         health = SpawnConfig.defaultHealth,
         reason = tostring(reason or "respawn"),
     })
+end
+
+local function issueRespawn(playerId, requestedSpawnId, reason)
+    local pid = tonumber(playerId)
+    if not pid or pid <= 0 then
+        return nil
+    end
+    local sp = pickSpawnPoint(requestedSpawnId)
+    sendSpawnDirective(math.floor(pid), sp, reason)
     return sp
 end
 
@@ -103,15 +150,99 @@ RegisterNetEvent("cta:spawn:requestRespawn", function(requestedSpawnId)
     end
 end)
 
+-- `true` when americasm-death-respawn runs with its downed state off: it respawns the player at
+-- once inside its own playerDied handler, so marking the player dead here (handlers run in
+-- resource order) would leave a respawned player flagged dead.
+local function deathResourceRespawnsInstantly()
+    if exports["americasm-death-respawn"] == nil then
+        return false
+    end
+    local ok, downedOn = pcall(function()
+        return exports["americasm-death-respawn"]:IsDownedStateEnabled()
+    end)
+    return ok and downedOn == false
+end
+
 AddEventHandler("playerDied", function(playerId, _killerId)
     local pid = parsePlayerId(playerId) or parsePlayerId(source)
     if pid == nil then
+        return
+    end
+    if deathResourceRespawnsInstantly() then
         return
     end
     local bag = "player:" .. tostring(pid)
     -- Mark player dead; americasm-death-respawn owns the death countdown timer and hospital respawn.
     SetStateBag(bag, "spawn:alive", false, true)
 end)
+
+AddEventHandler("playerJoining", function(playerId)
+    local pid = parsePlayerId(playerId) or parsePlayerId(source)
+    if pid == nil then
+        return
+    end
+    local sp = getJoinSpawn()
+    if sp ~= nil then
+        sendSpawnDirective(pid, sp, "join")
+    end
+end)
+
+local function replySpawn(src, msg)
+    if src == 0 then
+        print("[spawnmanager] " .. msg)
+    else
+        TriggerClientEvent("cta:ui:chatMessage", src, "SpawnManager", msg)
+    end
+end
+
+-- /setdefaultspawn               saves where you stand (in-game, admins)
+-- /setdefaultspawn x y z [deg]   saves explicit coordinates (console or admins)
+-- /setdefaultspawn clear         back to the client's boot spawn
+RegisterCommand("setdefaultspawn", function(src, args)
+    local caller = tonumber(src) or 0
+    if caller ~= 0 then
+        local pid = parsePlayerId(caller)
+        if pid == nil then
+            return
+        end
+        if not (type(lib) == "table" and type(lib.isAllowed) == "function" and lib.isAllowed(pid, "command.setdefaultspawn")) then
+            replySpawn(pid, "[DENIED] Missing permission: command.setdefaultspawn")
+            return
+        end
+    end
+    args = args or {}
+    if args[1] == "clear" then
+        if type(DeleteResourceKvp) == "function" then
+            DeleteResourceKvp(KVP_DEFAULT_SPAWN)
+        end
+        replySpawn(caller, "Default spawn cleared; players join at the client boot spawn.")
+        return
+    end
+    local spec
+    if args[1] ~= nil then
+        spec = table.concat(args, " ", 1, math.min(#args, 4))
+    elseif caller ~= 0 then
+        local x, y, z = GetPlayerCoords(caller)
+        local hdg = tonumber(GetPlayerHeading(caller)) or 0.0
+        if not (isFiniteNumber(x) and isFiniteNumber(y) and isFiniteNumber(z)) then
+            replySpawn(caller, "Your position is not known yet; try again in a moment.")
+            return
+        end
+        spec = formatSpawnSpec(x, y, z, math.deg(hdg) % 360.0)
+    else
+        replySpawn(caller, "Usage: setdefaultspawn <x> <y> <z> [headingDegrees] | clear")
+        return
+    end
+    local sp = parseSpawnSpec(spec)
+    if sp == nil then
+        replySpawn(caller, "Invalid spawn: " .. spec)
+        return
+    end
+    SetResourceKvp(KVP_DEFAULT_SPAWN, formatSpawnSpec(sp.x, sp.y, sp.z, math.deg(sp.heading)))
+    GlobalState.default_spawn_id = sp.id
+    replySpawn(caller, "Default spawn set to " .. formatSpawnSpec(sp.x, sp.y, sp.z, math.deg(sp.heading)) .. ". New joins spawn here.")
+    print("[spawnmanager] default spawn -> " .. formatSpawnSpec(sp.x, sp.y, sp.z, math.deg(sp.heading)))
+end, false)
 
 AddEventHandler("ServerRespawn", function(playerId, requestedSpawnId)
     local pid = parsePlayerId(playerId) or parsePlayerId(source)
@@ -140,15 +271,20 @@ exports("requestRespawn", function(playerId, requestedSpawnId)
     return issueRespawn(playerId, requestedSpawnId, "export")
 end)
 
+exports("getDefaultSpawn", function()
+    return getJoinSpawn()
+end)
+
 AddEventHandler("onResourceStart", function(resName)
     if resName == "americasm-spawnmanager" then
         GlobalState.spawn_point_count = #SpawnConfig.locations
-        GlobalState.default_spawn_id = SpawnConfig.locations[1].id
+        local join = getJoinSpawn()
+        GlobalState.default_spawn_id = join and join.id or SpawnConfig.locations[1].id
         if type(lib) == "table" and type(lib.callback) == "table" and type(lib.callback.register) == "function" then
             lib.callback.register("americasm:spawn:list", function(_src)
                 return SpawnConfig.locations
             end)
         end
-        print("americasm-spawnmanager v2 ready (" .. tostring(#SpawnConfig.locations) .. " Harbor/Westside spawns)")
+        print("americasm-spawnmanager v2 ready (" .. tostring(#SpawnConfig.locations) .. " respawn points, join spawn " .. (join and formatSpawnSpec(join.x, join.y, join.z, math.deg(join.heading)) or "client default") .. ")")
     end
 end)

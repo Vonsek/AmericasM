@@ -86,6 +86,8 @@ local function registerShopWorldMarkers()
                 label = name,
                 drawMarker = true,
                 prompt = "[E] " .. name,
+                markerCoords = type(z.marker) == "table" and z.marker or nil,
+                markerRadius = type(z.marker) == "table" and tonumber(z.marker.radius) or nil,
                 options = {
                     {
                         name = "open_shop",
@@ -134,14 +136,17 @@ RegisterNetEvent("cta:shops:purchaseResult", function(res)
     if type(res) ~= "table" then
         return
     end
-    if res.ok then
-        local msg = "Purchased " .. tostring(res.label) .. " ($" .. tostring(res.price) .. ", cash left $" .. tostring(res.cash_remaining) .. ")"
-        print("[Shops] " .. msg)
-        notify(msg, "success")
+    if res.ok and res.pending then
+        -- Payment is held until the server confirms the new look; the success notice follows.
+        notify("Applying " .. tostring(res.label) .. "...", "info")
         local patch = APPEARANCE_PATCHES[tostring(res.item_id or "")]
         if patch ~= nil and (res.kind == "clothing" or res.kind == "barber") and type(SubmitShopAppearance) == "function" then
             pcall(SubmitShopAppearance, tostring(res.zone_id or ""), tostring(res.kind), patch)
         end
+    elseif res.ok then
+        local msg = "Purchased " .. tostring(res.label) .. " ($" .. tostring(res.price) .. ", cash left $" .. tostring(res.cash_remaining) .. ")"
+        print("[Shops] " .. msg)
+        notify(msg, "success")
     else
         local msg = "Purchase rejected: " .. tostring(res.error or "denied")
         print("[Shops] " .. msg)

@@ -196,7 +196,7 @@ impl ServerBrowserStore {
             return Ok(());
         };
         if is_json_path(path) {
-            let mut known = KnownServersStore::load(path).unwrap_or_default();
+            let mut known = KnownServersStore::load(path)?;
             let existing_keys: Vec<String> = known.all_meta().keys().cloned().collect();
             for k in existing_keys {
                 if !self.entries.contains_key(&k) {

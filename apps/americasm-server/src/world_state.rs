@@ -10,21 +10,32 @@ use americasm_proto::{DoorState, PlayerId, ServerRespawn, WorldEnvState};
 
 use crate::lag_comp::DEFAULT_MAX_HEALTH;
 
-/// Default Harbor / Midtown / Westside respawn points `(pos, heading_rad)`.
+/// Default Leonida respawn points `(pos, heading_rad)`, used when no resource handles a death:
+/// the client boot spawn (Starlet Motel lot) and the two hospitals of `americasm-death-respawn`.
+/// (These replaced GTA V coordinates that lie outside the Leonida map.)
 pub const DEFAULT_RESPAWN_POINTS: &[([f32; 3], f32)] = &[
-    ([298.5, -584.2, 43.3], 1.22),
-    ([-449.7, -340.8, 34.5], 0.45),
-    ([356.1, -1396.4, 32.5], 2.10),
-    ([-1154.0, -1520.5, 4.4], 0.0),
+    ([-5351.0, 3492.5, 66.8], std::f32::consts::PI),
+    ([-5310.0, 3420.0, 67.0], 0.0),
+    ([-4920.0, 3810.0, 69.5], std::f32::consts::FRAC_PI_2),
 ];
 
 /// Maximum 3D distance (meters) a non-admin player may be from a door to mutate its state.
 pub const MAX_DOOR_INTERACT_DIST_M: f32 = 12.0;
 
+/// Most door states held at once, global and per routing bucket each.
+const MAX_DOORS: usize = 2048;
+
 /// Manages synchronized world environment, doors, and authoritative respawns.
+///
+/// Doors have two layers. A script or console write ([`Self::set_door`]) is global: it applies
+/// to every routing bucket and replaces any bucket's own state for that door. A player's door
+/// interaction ([`Self::validate_and_set_door`]) is instanced: it is stored for the player's
+/// routing bucket only, so a parallel instance at the same location keeps its own door.
 pub struct WorldStateManager {
     env: WorldEnvState,
     doors: BTreeMap<u32, DoorState>,
+    /// Per-bucket door states from player interactions, keyed `(routing_bucket, door_hash)`.
+    bucket_doors: BTreeMap<(u32, u32), DoorState>,
     door_positions: BTreeMap<u32, [f32; 3]>,
     respawn_points: Vec<([f32; 3], f32)>,
     next_respawn_idx: usize,
@@ -42,6 +53,7 @@ impl WorldStateManager {
         Self {
             env: WorldEnvState::default(),
             doors: BTreeMap::new(),
+            bucket_doors: BTreeMap::new(),
             door_positions: BTreeMap::new(),
             respawn_points: DEFAULT_RESPAWN_POINTS.to_vec(),
             next_respawn_idx: 0,
@@ -100,17 +112,66 @@ impl WorldStateManager {
         minute_changed
     }
 
+    /// Global door states (script and console writes).
     pub fn doors(&self) -> impl Iterator<Item = &DoorState> {
         self.doors.values()
     }
 
+    /// The global state of one door.
     pub fn door(&self, door_hash: u32) -> Option<&DoorState> {
         self.doors.get(&door_hash)
     }
 
+    /// The state players in `bucket` see for one door: the bucket's own, else the global one.
+    pub fn door_in_bucket(&self, bucket: u32, door_hash: u32) -> Option<&DoorState> {
+        self.bucket_doors
+            .get(&(bucket, door_hash))
+            .or_else(|| self.doors.get(&door_hash))
+    }
+
+    /// Every door state players in `bucket` see, for a join or a bucket change.
+    pub fn doors_in_bucket(&self, bucket: u32) -> Vec<DoorState> {
+        let mut out: BTreeMap<u32, DoorState> = self
+            .doors
+            .iter()
+            .map(|(hash, d)| (*hash, d.clone()))
+            .collect();
+        for ((_, hash), d) in self.bucket_doors.range((bucket, 0)..=(bucket, u32::MAX)) {
+            out.insert(*hash, d.clone());
+        }
+        out.into_values().collect()
+    }
+
+    /// What a player moving from bucket `from` to bucket `to` must be told: the state in `to` of
+    /// every door whose state differs between the two (the default closed, unlocked state for a
+    /// door that has a state only in `from`).
+    pub fn door_changes_between(&self, from: u32, to: u32) -> Vec<DoorState> {
+        let mut hashes: Vec<u32> = self
+            .bucket_doors
+            .range((from, 0)..=(from, u32::MAX))
+            .chain(self.bucket_doors.range((to, 0)..=(to, u32::MAX)))
+            .map(|((_, hash), _)| *hash)
+            .collect();
+        hashes.sort_unstable();
+        hashes.dedup();
+        hashes
+            .into_iter()
+            .filter_map(|hash| {
+                let old = self.door_in_bucket(from, hash);
+                let new = self.door_in_bucket(to, hash);
+                (old != new).then(|| {
+                    new.cloned().unwrap_or(DoorState {
+                        door_hash: hash,
+                        locked: false,
+                        open_ratio: 0.0,
+                    })
+                })
+            })
+            .collect()
+    }
+
     /// Registers a canonical world coordinate for `door_hash` (used for 12 m proximity validation).
     pub fn register_door_position(&mut self, door_hash: u32, pos: [f32; 3]) {
-        const MAX_DOORS: usize = 2048;
         if pos.iter().all(|v| v.is_finite())
             && (self.door_positions.len() < MAX_DOORS
                 || self.door_positions.contains_key(&door_hash))
@@ -130,11 +191,14 @@ impl WorldStateManager {
     /// - Non-admins must have a known world position (`actor_pos = Some(pos)`) AND `door_hash`
     ///   MUST already be registered/anchored by the server (preventing unanchored door hijacking),
     ///   with Euclidean distance `<= 12 m`.
+    ///
+    /// The accepted state is stored for the actor's routing `bucket` only.
     pub fn validate_and_set_door(
         &mut self,
         door: DoorState,
         actor_pos: Option<[f32; 3]>,
         is_admin: bool,
+        bucket: u32,
     ) -> Result<DoorState, f32> {
         if !is_admin {
             let Some(pos) = actor_pos else {
@@ -151,19 +215,22 @@ impl WorldStateManager {
                 return Err(dist_sq.sqrt());
             }
         }
-        Ok(self.set_door(door))
+        let door = clamp_door(door);
+        let key = (bucket, door.door_hash);
+        if self.bucket_doors.len() < MAX_DOORS || self.bucket_doors.contains_key(&key) {
+            self.bucket_doors.insert(key, door.clone());
+        }
+        Ok(door)
     }
 
-    /// Updates or inserts a door state, clamping `open_ratio` to `0.0..=1.0`.
-    pub fn set_door(&mut self, mut door: DoorState) -> DoorState {
-        const MAX_DOORS: usize = 2048;
-        door.open_ratio = if door.open_ratio.is_finite() {
-            door.open_ratio.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
+    /// Sets a door's global state (every routing bucket), clamping `open_ratio` to `0.0..=1.0`.
+    /// Any bucket's own state for this door is replaced.
+    pub fn set_door(&mut self, door: DoorState) -> DoorState {
+        let door = clamp_door(door);
         if self.doors.len() < MAX_DOORS || self.doors.contains_key(&door.door_hash) {
             self.doors.insert(door.door_hash, door.clone());
+            self.bucket_doors
+                .retain(|(_, hash), _| *hash != door.door_hash);
         }
         door
     }
@@ -185,6 +252,15 @@ impl WorldStateManager {
             health: DEFAULT_MAX_HEALTH,
         }
     }
+}
+
+fn clamp_door(mut door: DoorState) -> DoorState {
+    door.open_ratio = if door.open_ratio.is_finite() {
+        door.open_ratio.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    door
 }
 
 #[cfg(test)]
@@ -220,21 +296,60 @@ mod tests {
         };
         // Non-admin cannot anchor or mutate an unregistered door hash.
         assert!(
-            ws.validate_and_set_door(door.clone(), Some([100.0, 200.0, 10.0]), false)
+            ws.validate_and_set_door(door.clone(), Some([100.0, 200.0, 10.0]), false, 0)
                 .is_err()
         );
         assert!(ws.door_position(0x9999_aaaa).is_none());
-        assert!(ws.door(0x9999_aaaa).is_none());
+        assert!(ws.door_in_bucket(0, 0x9999_aaaa).is_none());
 
         // Once server anchors the door, nearby non-admin succeeds and far non-admin fails.
         ws.register_door_position(0x9999_aaaa, [10.0, 20.0, 5.0]);
         assert!(
-            ws.validate_and_set_door(door.clone(), Some([12.0, 20.0, 5.0]), false)
+            ws.validate_and_set_door(door.clone(), Some([12.0, 20.0, 5.0]), false, 0)
                 .is_ok()
         );
         assert!(
-            ws.validate_and_set_door(door, Some([100.0, 20.0, 5.0]), false)
+            ws.validate_and_set_door(door, Some([100.0, 20.0, 5.0]), false, 0)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn player_doors_stay_in_their_bucket_and_global_doors_reach_all() {
+        // R59: before, a door opened in one instance opened in every instance.
+        let mut ws = WorldStateManager::new();
+        let hash = 0x1111_2222;
+        ws.register_door_position(hash, [0.0, 0.0, 0.0]);
+        let open = DoorState {
+            door_hash: hash,
+            locked: false,
+            open_ratio: 1.0,
+        };
+        assert!(
+            ws.validate_and_set_door(open.clone(), Some([1.0, 0.0, 0.0]), false, 7)
+                .is_ok()
+        );
+        assert_eq!(ws.door_in_bucket(7, hash), Some(&open));
+        assert!(ws.door_in_bucket(0, hash).is_none());
+        assert!(ws.doors_in_bucket(0).is_empty());
+        assert_eq!(ws.doors_in_bucket(7), vec![open.clone()]);
+        // Leaving bucket 7 for bucket 0 resets the door; entering 7 opens it.
+        let closed = DoorState {
+            door_hash: hash,
+            locked: false,
+            open_ratio: 0.0,
+        };
+        assert_eq!(ws.door_changes_between(7, 0), vec![closed]);
+        assert_eq!(ws.door_changes_between(0, 7), vec![open]);
+        assert!(ws.door_changes_between(0, 3).is_empty());
+        // A global (script) lock replaces the instance state everywhere.
+        let locked = ws.set_door(DoorState {
+            door_hash: hash,
+            locked: true,
+            open_ratio: 0.0,
+        });
+        assert_eq!(ws.door_in_bucket(7, hash), Some(&locked));
+        assert_eq!(ws.door_in_bucket(0, hash), Some(&locked));
+        assert!(ws.door_changes_between(7, 0).is_empty());
     }
 }

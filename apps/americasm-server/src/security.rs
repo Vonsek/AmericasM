@@ -246,6 +246,9 @@ pub struct ClientGuard {
     strikes: u32,
     last_strike_decay: Instant,
     last_pos: Option<[f32; 3]>,
+    /// The last accepted on-foot position where the player was not falling: where a player
+    /// who fell out of the world is put back.
+    last_grounded_pos: Option<[f32; 3]>,
     last_state_at: Option<Instant>,
     sustained_speed_strikes: u32,
     teleport_grace_until: Option<Instant>,
@@ -255,7 +258,32 @@ pub struct ClientGuard {
     session_packet_bucket: TokenBucket,
     /// OneSync ambient promotions (a legit population owner sends at most 6 per second).
     ambient_promote_bucket: TokenBucket,
+    /// Messages dropped for going over a rate limit in the current [`FLOOD_WINDOW`].
+    flood_drops: u32,
+    flood_window_start: Instant,
+    /// A packet that was not near the snap-back target arrived during the current snap window.
+    snap_noncompliant: bool,
+    /// Snap-back windows in a row that ended with the client still reporting elsewhere.
+    snaps_ignored: u32,
 }
+
+/// Window over which rate-limit drops are counted for [`FLOOD_KICK_DROPS`].
+pub const FLOOD_WINDOW: Duration = Duration::from_secs(10);
+
+/// Over-limit messages in one [`FLOOD_WINDOW`] before a client is kicked for flooding. Going a bit
+/// over a limit (chat mashing, a chatty resource, a burst flushed after a lag spike) only drops
+/// the extra messages; only a sustained flood of about 40 extra messages a second for 10 s, which
+/// no unmodified client sends, kicks.
+pub const FLOOD_KICK_DROPS: u32 = 400;
+
+/// How long a client gets to apply a movement snap-back (`ForceTeleport`, sent reliably) before
+/// the window counts as ignored. Covers a second of ping plus resends and a hitching frame.
+pub const SNAP_BACK_WINDOW: Duration = Duration::from_secs(4);
+
+/// Snap-back windows ignored in a row before the client is kicked. An unmodified client always
+/// applies a snap-back; three in a row (at least 12 s of reporting a refused position) only
+/// happen when the client drops them on purpose.
+pub const SNAPS_IGNORED_KICK: u32 = 3;
 
 impl ClientGuard {
     pub fn new(policy: &RateLimitPolicy, now: Instant) -> Self {
@@ -265,6 +293,7 @@ impl ClientGuard {
             strikes: 0,
             last_strike_decay: now,
             last_pos: None,
+            last_grounded_pos: None,
             last_state_at: None,
             sustained_speed_strikes: 0,
             teleport_grace_until: None,
@@ -276,7 +305,42 @@ impl ClientGuard {
                 now,
             ),
             ambient_promote_bucket: TokenBucket::new(12.0, 6.0, now),
+            flood_drops: 0,
+            flood_window_start: now,
+            snap_noncompliant: false,
+            snaps_ignored: 0,
         }
+    }
+
+    /// Counts one message dropped for going over a rate limit: `Drop`, or `Kick` once a client
+    /// floods past [`FLOOD_KICK_DROPS`] in one [`FLOOD_WINDOW`].
+    pub fn record_flood(&mut self, now: Instant) -> StrikeAction {
+        if now.saturating_duration_since(self.flood_window_start) >= FLOOD_WINDOW {
+            self.flood_window_start = now;
+            self.flood_drops = 0;
+        }
+        self.flood_drops = self.flood_drops.saturating_add(1);
+        if self.flood_drops >= FLOOD_KICK_DROPS {
+            StrikeAction::Kick
+        } else {
+            StrikeAction::Drop
+        }
+    }
+
+    /// Verdict for a refused movement packet (impossible speed, teleport, out of the world): the
+    /// packet is always dropped and the client snapped back; it is kicked only after ignoring
+    /// [`SNAPS_IGNORED_KICK`] snap-backs in a row.
+    pub fn movement_verdict(&self) -> StrikeAction {
+        if self.snaps_ignored >= SNAPS_IGNORED_KICK {
+            StrikeAction::Kick
+        } else {
+            StrikeAction::Drop
+        }
+    }
+
+    /// Snap-back windows the client has ignored in a row.
+    pub fn snaps_ignored(&self) -> u32 {
+        self.snaps_ignored
     }
 
     /// Per-session budget for authenticated datagrams (same rate as the per-IP packet budget).
@@ -298,21 +362,23 @@ impl ClientGuard {
         self.strikes
     }
 
-    pub fn allow_event(&mut self, policy: &RateLimitPolicy, now: Instant) -> StrikeAction {
-        self.decay_strikes(now);
+    /// Event rate limit. Over the limit the event is dropped; only a sustained flood kicks
+    /// (see [`Self::record_flood`]). Never a strike: resources, not players, decide how many
+    /// events a client sends.
+    pub fn allow_event(&mut self, _policy: &RateLimitPolicy, now: Instant) -> StrikeAction {
         if self.event_bucket.allow(1.0, now) {
             StrikeAction::Allow
         } else {
-            escalate_strikes(&mut self.strikes, 2, policy)
+            self.record_flood(now)
         }
     }
 
-    pub fn allow_chat(&mut self, policy: &RateLimitPolicy, now: Instant) -> StrikeAction {
-        self.decay_strikes(now);
+    /// Chat rate limit; same rules as [`Self::allow_event`].
+    pub fn allow_chat(&mut self, _policy: &RateLimitPolicy, now: Instant) -> StrikeAction {
         if self.chat_bucket.allow(1.0, now) {
             StrikeAction::Allow
         } else {
-            escalate_strikes(&mut self.strikes, 2, policy)
+            self.record_flood(now)
         }
     }
 
@@ -353,11 +419,17 @@ impl ClientGuard {
     ) {
         let rtt_drop_until = (now + Duration::from_millis(500)).min(until);
         self.expected_snap = Some((snap_pos, rejected_pos, rtt_drop_until, until));
+        self.snap_noncompliant = false;
     }
 
     /// Returns the last server-accepted position for this client (used for anticheat snap-back).
     pub fn last_accepted_pos(&self) -> Option<[f32; 3]> {
         self.last_pos
+    }
+
+    /// The last accepted on-foot position where the player was not falling.
+    pub fn last_grounded_pos(&self) -> Option<[f32; 3]> {
+        self.last_grounded_pos
     }
 
     /// Resets the anticheat anchor to an authoritative server-assigned position (e.g. `Tp`/`Respawn`).
@@ -408,6 +480,27 @@ impl ClientGuard {
     ///   of the server-issued `snap_pos`, blocking arbitrary relocation during snap-back.
     /// - Rejects overspeed packets immediately on strike 1 (never broadcasting invalid states).
     pub fn validate_state_authoritative(
+        &mut self,
+        expected_id: PlayerId,
+        state: &PlayerState,
+        server_in_veh: bool,
+        tracked_vehicle_pos: Option<[f32; 3]>,
+        now: Instant,
+    ) -> Result<(), AnticheatViolation> {
+        let res =
+            self.validate_state_inner(expected_id, state, server_in_veh, tracked_vehicle_pos, now);
+        if res.is_ok()
+            && !server_in_veh
+            && state.veh_model == 0
+            && state.vel[2].abs() < GROUNDED_MAX_VERTICAL_SPEED_MPS
+            && state.pos[2] > MIN_WORLD_Z + 300.0
+        {
+            self.last_grounded_pos = Some(state.pos);
+        }
+        res
+    }
+
+    fn validate_state_inner(
         &mut self,
         expected_id: PlayerId,
         state: &PlayerState,
@@ -487,43 +580,31 @@ impl ClientGuard {
 
         // Bounded snap-back convergence window: ONLY accept positions converging within 12 m of
         // the server-issued `snap_pos` — reject any attempt to warp to an unrelated coordinate!
-        if let Some((snap_pos, rejected_pos, rtt_drop_until, until)) = self.expected_snap {
-            if now <= until {
-                let sdx = state.pos[0] - snap_pos[0];
-                let sdy = state.pos[1] - snap_pos[1];
-                let sdz = state.pos[2] - snap_pos[2];
-                let snap_dist_sq = sdx * sdx + sdy * sdy + sdz * sdz;
-                if snap_dist_sq <= SNAP_BACK_ACCEPT_RADIUS_M * SNAP_BACK_ACCEPT_RADIUS_M {
-                    self.expected_snap = None;
-                    self.last_pos = Some(state.pos);
-                    self.last_state_at = Some(now);
-                    self.sustained_speed_strikes = 0;
-                    return Ok(());
-                }
-                if now <= rtt_drop_until
-                    && let Some(rpos) = rejected_pos
-                {
-                    let rdx = state.pos[0] - rpos[0];
-                    let rdy = state.pos[1] - rpos[1];
-                    let rdz = state.pos[2] - rpos[2];
-                    let r_dist_sq = rdx * rdx + rdy * rdy + rdz * rdz;
-                    if r_dist_sq <= 15.0 * 15.0 {
-                        return Err(AnticheatViolation::PendingSnapBack);
-                    }
-                }
-                let dist = snap_dist_sq.sqrt();
-                return Err(AnticheatViolation::ImpossibleSpeed {
-                    speed_mps: dist,
-                    max_mps: if in_veh {
-                        MAX_VEHICLE_SPEED_MPS
-                    } else {
-                        MAX_FOOT_SPEED_MPS
-                    },
-                    distance_m: dist,
-                    dt_s: 0.1,
-                });
-            } else {
+        if let Some((snap_pos, _rejected_pos, _rtt_drop_until, until)) = self.expected_snap {
+            let sdx = state.pos[0] - snap_pos[0];
+            let sdy = state.pos[1] - snap_pos[1];
+            let sdz = state.pos[2] - snap_pos[2];
+            let snap_dist_sq = sdx * sdx + sdy * sdy + sdz * sdz;
+            if snap_dist_sq <= SNAP_BACK_ACCEPT_RADIUS_M * SNAP_BACK_ACCEPT_RADIUS_M {
                 self.expected_snap = None;
+                self.snap_noncompliant = false;
+                self.snaps_ignored = 0;
+                self.last_pos = Some(state.pos);
+                self.last_state_at = Some(now);
+                self.sustained_speed_strikes = 0;
+                return Ok(());
+            }
+            if now <= until {
+                // Still inside the window: packets sent before the client saw the snap-back
+                // (lag, resends, a hitch flushing queued states) are dropped, never counted.
+                self.snap_noncompliant = true;
+                return Err(AnticheatViolation::PendingSnapBack);
+            }
+            // Window over and the client still reports elsewhere: one ignored snap-back. The
+            // packet is then judged against the snap target, which issues a fresh snap-back.
+            self.expected_snap = None;
+            if std::mem::take(&mut self.snap_noncompliant) {
+                self.snaps_ignored = self.snaps_ignored.saturating_add(1);
             }
         }
 
@@ -611,6 +692,15 @@ pub fn is_authorized_admin(
         .any(|allowed| allowed.trim().eq_ignore_ascii_case(identity_id.as_str()))
 }
 
+/// A player moving up or down slower than this on foot is standing on something.
+const GROUNDED_MAX_VERTICAL_SPEED_MPS: f32 = 1.0;
+
+/// Under the world inside its area: the player fell through it (ground not streamed in yet),
+/// which is no cheat; a cheater gains nothing down there.
+pub fn fell_out_of_world(pos: [f32; 3]) -> bool {
+    pos[2] < MIN_WORLD_Z && pos[0].abs() <= MAX_WORLD_XY && pos[1].abs() <= MAX_WORLD_XY
+}
+
 #[inline]
 fn in_world_bounds(pos: [f32; 3]) -> bool {
     pos[0].abs() <= MAX_WORLD_XY
@@ -657,7 +747,8 @@ mod tests {
         // Trigger bounded snap-back to A (valid for 3 s).
         guard.set_snap_back_target(pos_a, t0 + Duration::from_secs(3));
 
-        // Client attempts to jump to unrelated C (500 m away) during snap-back window -> MUST reject!
+        // Client attempts to jump to unrelated C (500 m away) during snap-back window -> MUST be
+        // refused (dropped while the snap-back is pending, never accepted).
         let st_c = PlayerState {
             player_id: PlayerId(1),
             pos: [510.0, 20.0, 5.0],
@@ -671,8 +762,9 @@ mod tests {
                 None,
                 t0 + Duration::from_millis(500)
             ),
-            Err(AnticheatViolation::ImpossibleSpeed { .. })
+            Err(AnticheatViolation::PendingSnapBack)
         ));
+        assert_eq!(guard.last_accepted_pos(), Some(pos_a), "C was not accepted");
 
         // Returning within 12 m of snap target A is accepted cleanly!
         let st_snap = PlayerState {
@@ -691,6 +783,43 @@ mod tests {
                 )
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn a_fall_out_of_the_world_goes_back_to_the_last_ground() {
+        let policy = RateLimitPolicy::default();
+        let t0 = Instant::now();
+        let mut guard = ClientGuard::new(&policy, t0);
+        let standing = PlayerState {
+            player_id: PlayerId(1),
+            pos: [-5329.7, 3437.0, 66.7],
+            ..PlayerState::default()
+        };
+        assert!(
+            guard
+                .validate_state_authoritative(PlayerId(1), &standing, false, None, t0)
+                .is_ok()
+        );
+        let falling = PlayerState {
+            pos: [-5329.7, 3437.0, 40.0],
+            vel: [0.0, 0.0, -25.0],
+            ..standing.clone()
+        };
+        assert!(
+            guard
+                .validate_state_authoritative(
+                    PlayerId(1),
+                    &falling,
+                    false,
+                    None,
+                    t0 + Duration::from_millis(1500)
+                )
+                .is_ok()
+        );
+        assert_eq!(guard.last_grounded_pos(), Some(standing.pos));
+        assert!(fell_out_of_world([-5329.2, 3435.8, -520.0]));
+        assert!(!fell_out_of_world([-5329.2, 3435.8, 20.0]));
+        assert!(!fell_out_of_world([MAX_WORLD_XY + 10.0, 0.0, -520.0]));
     }
 
     #[test]

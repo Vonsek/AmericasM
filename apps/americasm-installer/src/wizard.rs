@@ -11,9 +11,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::{
-    DATA_MP_SUBDIR, InstallerError, SETUP_EXE_FILENAME, SP_DATA_SUBDIR, atomic_write,
-    ensure_outside_sp_data, inspect_install, is_likely_host_runtime_dir,
-    is_symlink_or_reparse_point, validate_target_dir,
+    DATA_MP_SUBDIR, InstallerError, SP_DATA_SUBDIR, atomic_write, ensure_outside_sp_data,
+    inspect_install, is_likely_host_runtime_dir, is_symlink_or_reparse_point, validate_target_dir,
 };
 
 /// Shortcut filename placed on Desktop, Start Menu, and `<target>\Play AmericasM.lnk`.
@@ -49,19 +48,19 @@ pub enum WizardAction {
 impl WizardAction {
     pub fn primary_verb(self) -> &'static str {
         match self {
-            Self::Install => "Install AmericasM",
-            Self::Update => "Update AmericasM",
-            Self::Repair => "Repair AmericasM",
-            Self::Uninstall => "Uninstall AmericasM",
+            Self::Install => "Install",
+            Self::Update => "Update",
+            Self::Repair => "Repair",
+            Self::Uninstall => "Uninstall",
         }
     }
 
     pub fn progress_heading(self) -> &'static str {
         match self {
-            Self::Install => "Installing AmericasM...",
-            Self::Update => "Updating AmericasM...",
-            Self::Repair => "Repairing AmericasM...",
-            Self::Uninstall => "Uninstalling AmericasM...",
+            Self::Install => "Installing AmericasM",
+            Self::Update => "Updating AmericasM",
+            Self::Repair => "Repairing AmericasM",
+            Self::Uninstall => "Removing AmericasM",
         }
     }
 
@@ -203,7 +202,7 @@ impl WizardState {
             target_dir: PathBuf::new(),
             detected_candidates,
             validation: FolderValidation::Invalid {
-                summary: "Select your host runtime folder (containing bin\\larp.exe).".to_owned(),
+                summary: NO_FOLDER_SUMMARY.to_owned(),
             },
             options: InstallOptions::default(),
             progress_pct: 0,
@@ -372,13 +371,171 @@ impl WizardState {
         self.outcome = None;
         self.operation_running = false;
     }
+
+    /// One-click path: starts the selected action straight from the first page when the folder
+    /// is usable (options are shown on that page). Returns `true` when the operation started, so
+    /// the caller kicks off the worker.
+    pub fn start_now(&mut self) -> bool {
+        if self.operation_running
+            || !matches!(self.page, WizardPage::Welcome | WizardPage::Options)
+            || !self.validation.can_proceed()
+        {
+            return false;
+        }
+        self.begin_operation();
+        true
+    }
+
+    /// Opens the folder page from the first page ("Change folder").
+    pub fn open_folder_page(&mut self) {
+        if !self.operation_running {
+            self.page = WizardPage::InstallFolder;
+        }
+    }
+
+    /// Returns from the folder page to the first page, keeping the chosen folder. Returns `false`
+    /// when the folder cannot be used.
+    pub fn confirm_folder(&mut self) -> bool {
+        if self.page != WizardPage::InstallFolder || !self.validation.can_proceed() {
+            return false;
+        }
+        self.page = WizardPage::Welcome;
+        true
+    }
+
+    /// Runs the same action again after a failure ("Try again"). Returns `true` when started.
+    pub fn retry(&mut self) -> bool {
+        if self.page != WizardPage::Complete
+            || !matches!(self.outcome, Some(WizardOutcome::Failed { .. }))
+            || !self.validation.can_proceed()
+        {
+            return false;
+        }
+        self.begin_operation();
+        true
+    }
+}
+
+/// A failure explained for players: what happened and what to do. The raw error stays available
+/// as details.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FriendlyError {
+    pub title: &'static str,
+    pub hint: &'static str,
+}
+
+/// Turns an installer or launcher error message into a short explanation with a next step.
+/// Matching is on the error text, so it works for every error source (I/O, WinHTTP, signature
+/// checks, host detection).
+pub fn friendly_error(message: &str) -> FriendlyError {
+    let m = message.to_ascii_lowercase();
+    let has = |needles: &[&str]| needles.iter().any(|n| m.contains(n));
+    if has(&[
+        "missing required americasm.asi",
+        "missing detached signature",
+        "contains unsigned",
+    ]) {
+        FriendlyError {
+            title: "The download isn't ready yet",
+            hint: "The newest AmericasM release is missing files Setup needs. Try again later. Nothing on your PC was changed.",
+        }
+    } else if has(&["refusing signed downgrade"]) {
+        FriendlyError {
+            title: "You already have a newer version",
+            hint: "This folder has a newer AmericasM than the one available to download. Nothing was changed.",
+        }
+    } else if has(&[
+        "signature verification",
+        "blake3",
+        "signature mismatch",
+        "invalid ed25519",
+    ]) {
+        FriendlyError {
+            title: "The download failed the security check",
+            hint: "Setup only installs files signed by AmericasM, so nothing was changed. Try again; if it keeps failing, download Setup again from the official page.",
+        }
+    } else if has(&[
+        "os error 32",
+        "being used by another process",
+        "sharing violation",
+    ]) {
+        FriendlyError {
+            title: "A file is in use",
+            hint: "Close the game and any other AmericasM window, then try again.",
+        }
+    } else if has(&["os error 5", "access is denied", "permission denied"]) {
+        FriendlyError {
+            title: "Windows blocked the change",
+            hint: "Close the game, then try again. If the game folder is inside Program Files, move it to another folder or run Setup as administrator.",
+        }
+    } else if has(&["os error 112", "not enough space", "disk full"]) {
+        FriendlyError {
+            title: "Your disk is full",
+            hint: "Free up some space on the drive with the game folder, then try again.",
+        }
+    } else if has(&["game executable not found"]) {
+        FriendlyError {
+            title: "The game wasn't found",
+            hint: "game-dir.txt points to a folder without the game. Run configure.cmd in the game folder to set the location again, then try again.",
+        }
+    } else if has(&["game-dir.txt"]) {
+        FriendlyError {
+            title: "The game location isn't set",
+            hint: "Run configure.cmd in the game folder once to point it at the game, then try again.",
+        }
+    } else if has(&["no host runtime", "no host program"]) {
+        FriendlyError {
+            title: "The game wasn't found",
+            hint: "Pick the folder that contains bin\\larp.exe (or your game host) and game-dir.txt.",
+        }
+    } else if has(&[
+        "winhttp",
+        "https request failed",
+        "https response failed",
+        "https endpoint returned http",
+        "body read failed",
+        "timed out",
+        "connection",
+        "network",
+    ]) {
+        FriendlyError {
+            title: "Couldn't reach the download server",
+            hint: "Check your internet connection, then try again. If you're offline, your installed version still works.",
+        }
+    } else if has(&[
+        "does not exist or is not a directory",
+        "refusing unsafe path",
+        "symlink",
+    ]) {
+        FriendlyError {
+            title: "That folder can't be used",
+            hint: "Pick a normal folder on your PC (not a shortcut or a link), then try again.",
+        }
+    } else {
+        FriendlyError {
+            title: "Something went wrong",
+            hint: "Nothing in your singleplayer saves was changed. Try again, or copy the details below when asking for help.",
+        }
+    }
+}
+
+const NO_FOLDER_SUMMARY: &str = "Choose the folder where your game is installed.";
+
+/// How a detected host is named to players.
+pub fn host_display_name(name: &str) -> String {
+    match name.to_ascii_lowercase().as_str() {
+        "larp" => "larp".to_owned(),
+        "vodka" => "VODKA".to_owned(),
+        "oceandrive" => "OceanDrive".to_owned(),
+        _ => name.to_owned(),
+    }
 }
 
 /// Validates a candidate installation directory for the Install Folder wizard page.
 pub fn validate_install_folder(dir: &Path) -> FolderValidation {
     if dir.as_os_str().is_empty() {
         return FolderValidation::Invalid {
-            summary: "Select your host runtime folder (containing bin\\larp.exe).".to_owned(),
+            summary: NO_FOLDER_SUMMARY.to_owned(),
         };
     }
 
@@ -389,30 +546,34 @@ pub fn validate_install_folder(dir: &Path) -> FolderValidation {
         && is_likely_host_runtime_dir(parent)
     {
         return FolderValidation::Invalid {
-            summary:
-                "Refusing singleplayer data\\ folder — select the parent host runtime folder instead."
-                    .to_owned(),
+            summary: "This is your singleplayer save folder. Choose the game folder one level up."
+                .to_owned(),
         };
     }
 
     let Ok(meta) = fs::symlink_metadata(dir) else {
         return FolderValidation::Invalid {
-            summary: "Folder does not exist. Click Browse... to choose an existing folder."
-                .to_owned(),
+            summary: "This folder doesn't exist. Choose another one.".to_owned(),
         };
     };
     if is_symlink_or_reparse_point(&meta) {
         return FolderValidation::Invalid {
-            summary: "Refusing symlink or junction folder for security.".to_owned(),
+            summary: "This is a link to another folder. Choose the real folder instead.".to_owned(),
         };
     }
     if !meta.is_dir() {
         return FolderValidation::Invalid {
-            summary: "Selected path is not a directory.".to_owned(),
+            summary: "This is a file, not a folder.".to_owned(),
         };
     }
 
-    let has_larp_exe = dir.join("bin").join("larp.exe").is_file() || dir.join("larp.exe").is_file();
+    // Any host runtime counts: profile file, built-in, or recognised by content (`host.rs`).
+    let host = crate::host::detect_host(dir);
+    let host_label = host
+        .as_ref()
+        .map(|h| format!("Found your game ({})", host_display_name(&h.name)))
+        .unwrap_or_else(|| "Found your game".to_owned());
+    let has_larp_exe = host.is_some();
     let has_game_dir_txt = dir.join("game-dir.txt").is_file();
     let existing_status = inspect_install(dir, None).ok();
     let existing_version = existing_status
@@ -428,13 +589,8 @@ pub fn validate_install_folder(dir: &Path) -> FolderValidation {
 
     if has_larp_exe && has_game_dir_txt {
         let summary = match &existing_version {
-            Some(v) => format!(
-                "Host runtime verified (larp.exe + game-dir.txt). AmericasM v{v} is installed."
-            ),
-            None => {
-                "Host runtime verified (bin\\larp.exe and game-dir.txt found). Ready to install."
-                    .to_owned()
-            }
+            Some(v) => format!("{host_label}. AmericasM {v} is installed here."),
+            None => format!("{host_label}. Ready to install."),
         };
         return FolderValidation::Valid {
             has_larp_exe,
@@ -446,11 +602,11 @@ pub fn validate_install_folder(dir: &Path) -> FolderValidation {
 
     if has_larp_exe || is_likely_host_runtime_dir(dir) {
         let summary = if let Some(v) = &existing_version {
-            format!("Existing AmericasM v{v} installation found.")
+            format!("AmericasM {v} is installed here.")
         } else if has_larp_exe {
-            "Host runtime found (larp.exe detected; game-dir.txt not configured yet).".to_owned()
+            format!("{host_label}. Ready to install.")
         } else {
-            "Compatible host runtime directory detected.".to_owned()
+            "This looks like a game folder. Ready to install.".to_owned()
         };
         return FolderValidation::Valid {
             has_larp_exe,
@@ -461,7 +617,7 @@ pub fn validate_install_folder(dir: &Path) -> FolderValidation {
     }
 
     FolderValidation::NeedsAttention {
-        summary: "bin\\larp.exe or game-dir.txt not found here — click Browse... or proceed if installing to a custom folder."
+        summary: "No game was found in this folder. You can still install here, but multiplayer may not start."
             .to_owned(),
     }
 }
@@ -512,27 +668,69 @@ pub fn format_hub_shortcut_args(target_dir: &Path) -> String {
     format!("--hub --target \"{sanitized}\"")
 }
 
-/// Builds the list of `.lnk` shortcuts to create for `target_dir` given user options and known
-/// Desktop / Start Menu roots.
+/// `true` when the shortcut file at `link` launches AmericasM for `target_dir`: its target or
+/// arguments name that folder. A `.lnk` stores both as UTF-16 text, so the file is searched for
+/// the folder path (ignoring case). Missing or unreadable files answer `false`.
+///
+/// Setup uses this so that updating, repairing or uninstalling one game folder never rewrites
+/// or deletes the Desktop / Start menu shortcut of another AmericasM install.
+pub fn shortcut_belongs_to(link: &Path, target_dir: &Path) -> bool {
+    const MAX_LNK_BYTES: u64 = 64 * 1024;
+    let Ok(meta) = fs::metadata(link) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() > MAX_LNK_BYTES {
+        return false;
+    }
+    let Ok(bytes) = fs::read(link) else {
+        return false;
+    };
+    let needle = target_dir
+        .to_string_lossy()
+        .trim_end_matches(['\\', '/'])
+        .to_lowercase();
+    if needle.is_empty() {
+        return false;
+    }
+    // Strings may start at an odd offset, so both alignments are decoded.
+    (0..2).any(|start| {
+        let units: Vec<u16> = bytes[start.min(bytes.len())..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let text = String::from_utf16_lossy(&units).to_lowercase();
+        text.match_indices(&needle).any(|(at, _)| {
+            // The folder itself, not a longer folder name that starts the same way.
+            text[at + needle.len()..]
+                .chars()
+                .next()
+                .is_none_or(|c| matches!(c, '\\' | '/' | '"' | '\0'))
+        })
+    })
+}
+
+/// Builds the Desktop and Start menu shortcuts to create for `target_dir` given user options
+/// and known Desktop / Start Menu roots. Each starts `<target>\AmericasM.exe`, the program in
+/// the game folder (no shortcut is made inside the folder: the program sits there).
 pub fn build_shortcut_specs(
     target_dir: &Path,
     options: &InstallOptions,
     desktop_dir: Option<&Path>,
     start_menu_programs_dir: Option<&Path>,
 ) -> Vec<ShortcutSpec> {
-    let setup_exe = target_dir.join(SETUP_EXE_FILENAME);
+    let program_exe = target_dir.join(crate::program::PROGRAM_EXE_FILENAME);
     let arguments = format_launch_shortcut_args(target_dir);
     let make_spec = |link_path: PathBuf| ShortcutSpec {
         link_path,
-        target_exe: setup_exe.clone(),
+        target_exe: program_exe.clone(),
         arguments: arguments.clone(),
         working_dir: target_dir.to_path_buf(),
-        icon_path: setup_exe.clone(),
+        icon_path: program_exe.clone(),
         icon_index: 0,
-        description: "Launch AmericasM Multiplayer".to_owned(),
+        description: "Play AmericasM multiplayer".to_owned(),
     };
 
-    let mut specs = vec![make_spec(target_dir.join(PLAY_SHORTCUT_FILENAME))];
+    let mut specs = Vec::new();
     if options.create_desktop_shortcut
         && let Some(desktop) = desktop_dir
     {
@@ -542,7 +740,9 @@ pub fn build_shortcut_specs(
         && let Some(programs) = start_menu_programs_dir
     {
         specs.push(make_spec(
-            programs.join(START_MENU_SUBDIR).join(PLAY_SHORTCUT_FILENAME),
+            programs
+                .join(START_MENU_SUBDIR)
+                .join(PLAY_SHORTCUT_FILENAME),
         ));
     }
     specs
@@ -630,6 +830,17 @@ pub struct GameLaunchSpec {
     pub log_file: PathBuf,
 }
 
+/// Set by a host build that runs its own multiplayer (the old CTA build of larp): AmericasM then
+/// switches every hook off. AmericasM's own launches must never pass it on.
+pub const HOST_UI_ACTIVE_ENV: &str = "CTA_MP_HOST_UI_ACTIVE";
+
+/// Whether an inherited environment variable is dropped before a multiplayer launch: the shell's
+/// `LARP_*` settings (singleplayer settings never leak into multiplayer) and
+/// [`HOST_UI_ACTIVE_ENV`], which would leave the game with no multiplayer at all.
+pub fn is_inherited_env_to_strip(name: &str) -> bool {
+    name.to_ascii_uppercase().starts_with("LARP_") || name.eq_ignore_ascii_case(HOST_UI_ACTIVE_ENV)
+}
+
 /// Builds the exact command line and isolated MP environment for launching AmericasM standalone
 /// (`americasm.asi`) through `larp.exe` with ZERO console window.
 ///
@@ -638,21 +849,28 @@ pub struct GameLaunchSpec {
 /// - `AMERICASM_MP=1`, `CTA_MP=1`
 /// - `LARP_DATA_DIR=<target>\data-mp`, `AMERICASM_DATA_DIR=<target>\data-mp`
 /// - Never writes into `<target>\data\`.
+/// - A host that takes it gets `--console series-x` (the Series S switch is off here).
 pub fn build_game_launch_spec(target_dir: &Path) -> Result<GameLaunchSpec, InstallerError> {
+    build_game_launch_spec_for_console(target_dir, false)
+}
+
+/// [`build_game_launch_spec`] with the console the title should see: `--console series-s` when
+/// `series_s_mode`, else `--console series-x`, for hosts that take the flag.
+fn build_game_launch_spec_for_console(
+    target_dir: &Path,
+    series_s_mode: bool,
+) -> Result<GameLaunchSpec, InstallerError> {
     validate_target_dir(target_dir)?;
 
     let bin_dir = target_dir.join("bin");
-    let larp_exe = if bin_dir.join("larp.exe").is_file() {
-        bin_dir.join("larp.exe")
-    } else if target_dir.join("larp.exe").is_file() {
-        target_dir.join("larp.exe")
-    } else {
+    let Some(host) = crate::host::detect_host(target_dir) else {
         return Err(InstallerError::Manifest(format!(
-            "larp.exe not found in '{}' or '{}'",
+            "no host runtime found in '{}' or '{}': describe it in americasm-hosts.toml",
             bin_dir.display(),
             target_dir.display()
         )));
     };
+    let larp_exe = host.exe.clone();
 
     let game_dir_file = target_dir.join("game-dir.txt");
     if !game_dir_file.is_file() {
@@ -714,6 +932,9 @@ pub fn build_game_launch_spec(target_dir: &Path) -> Result<GameLaunchSpec, Insta
 
     let data_mp_str = data_mp_dir.to_string_lossy().into_owned();
     let mut env = BTreeMap::new();
+    // Each host reads its own variable names (`LARP_*` or `VICTORY_*`): see `host.rs`. The
+    // `LARP_*` entries below stay for the larp family and are ignored by other hosts.
+    host.apply_launch_env(&mut env, target_dir, &data_mp_dir, &cache_dir, &frame_rate);
     env.insert("LARP_MP".to_owned(), "0".to_owned());
     env.insert("AMERICASM_MP".to_owned(), "1".to_owned());
     env.insert("CTA_MP".to_owned(), "1".to_owned());
@@ -734,18 +955,37 @@ pub fn build_game_launch_spec(target_dir: &Path) -> Result<GameLaunchSpec, Insta
     );
     env.insert("LARP_DS_TRIGGERS".to_owned(), "1".to_owned());
     env.insert("LARP_PROMPTS".to_owned(), "auto".to_owned());
+    // Unarmed on foot, left click punches (the emulator default leaves melee unbound).
+    env.insert("LARP_LMB_MELEE".to_owned(), "1".to_owned());
 
     let mut args = vec![
         "run".to_owned(),
         game_exe.to_string_lossy().into_owned(),
         "--execute".to_owned(),
     ];
+    // larp reads the console only from its command line (or its own settings menu), so the
+    // Series S switch has to travel here; Series X is the default when it is off.
+    if crate::host::accepts_console_flag(&larp_exe) {
+        args.push("--console".to_owned());
+        args.push(
+            if series_s_mode {
+                "series-s"
+            } else {
+                "series-x"
+            }
+            .to_owned(),
+        );
+    }
     if stream_budget != "default" {
         args.push("--stream-budget".to_owned());
         args.push(stream_budget);
     }
     args.push("--".to_owned());
     args.push("-skipToIIS".to_owned());
+    // A profile file may give a host that is not of the larp line its own command line.
+    if let Some(custom) = host.custom_launch_args(&game_exe, target_dir) {
+        args = custom;
+    }
 
     Ok(GameLaunchSpec {
         larp_exe,
@@ -767,8 +1007,8 @@ pub fn build_game_launch_spec_with_server(
 }
 
 /// Builds a [`GameLaunchSpec`] with optional `AMERICASM_SERVER` direct-connect target,
-/// optional **Series S Mode** (`LARP_SERIES_S=1`, `AMERICASM_SERIES_S=1`), and optional
-/// `%LOCALAPPDATA%\AmericasM\` AppData isolation (still sharing `<target>\cache\` for pre-warmed
+/// optional **Series S Mode** (`--console series-s`, else `--console series-x`, plus
+/// `AMERICASM_SERIES_S=1`), and optional `%LOCALAPPDATA%\AmericasM\` AppData isolation (still sharing `<target>\cache\` for pre-warmed
 /// shaders and never touching SP `data\`).
 pub fn build_game_launch_spec_with_appdata(
     target_dir: &Path,
@@ -776,7 +1016,7 @@ pub fn build_game_launch_spec_with_appdata(
     series_s_mode: bool,
     appdata_layout: Option<&crate::AppDataLayout>,
 ) -> Result<GameLaunchSpec, InstallerError> {
-    let mut spec = build_game_launch_spec(target_dir)?;
+    let mut spec = build_game_launch_spec_for_console(target_dir, series_s_mode)?;
     if let Some(layout) = appdata_layout {
         let data_mp_probe = layout.data_mp_dir.join(".probe");
         let play_log = layout.play_log_path();
@@ -784,8 +1024,16 @@ pub fn build_game_launch_spec_with_appdata(
         crate::guard_installer_mp_write_path(&play_log)?;
 
         let data_mp_str = layout.data_mp_dir.to_string_lossy().into_owned();
-        spec.env.insert("LARP_DATA_DIR".to_owned(), data_mp_str.clone());
-        spec.env.insert("AMERICASM_DATA_DIR".to_owned(), data_mp_str);
+        // Keep the host's own data-dir variable (`VICTORY_DATA_DIR`, ...) in step.
+        for (key, value) in spec.env.iter_mut() {
+            if key.ends_with("_DATA_DIR") {
+                value.clone_from(&data_mp_str);
+            }
+        }
+        spec.env
+            .insert("LARP_DATA_DIR".to_owned(), data_mp_str.clone());
+        spec.env
+            .insert("AMERICASM_DATA_DIR".to_owned(), data_mp_str);
         spec.log_file = play_log;
     }
     if let Some(target) = connect_target {
@@ -804,7 +1052,7 @@ pub fn build_game_launch_spec_with_appdata(
 }
 
 /// Builds a [`GameLaunchSpec`] with optional `AMERICASM_SERVER` direct-connect target and
-/// optional **Series S Mode** (`LARP_SERIES_S=1`, `AMERICASM_SERIES_S=1`), automatically using
+/// optional **Series S Mode** (`--console series-s` on the host's command line), automatically using
 /// `%LOCALAPPDATA%\AmericasM\` when AppData mode is active and never touching SP `data\`.
 pub fn build_game_launch_spec_with_options(
     target_dir: &Path,
@@ -812,12 +1060,7 @@ pub fn build_game_launch_spec_with_options(
     series_s_mode: bool,
 ) -> Result<GameLaunchSpec, InstallerError> {
     let appdata = crate::resolve_active_appdata_for_target(target_dir, connect_target.is_some());
-    build_game_launch_spec_with_appdata(
-        target_dir,
-        connect_target,
-        series_s_mode,
-        appdata.as_ref(),
-    )
+    build_game_launch_spec_with_appdata(target_dir, connect_target, series_s_mode, appdata.as_ref())
 }
 
 /// Ensures isolated `data-mp/`, `cache/`, and `logs/` directories exist before launch (using
@@ -847,7 +1090,11 @@ pub fn prepare_isolated_launch_dirs_with_appdata(
         fs::create_dir_all(layout.kvp_dir())?;
         fs::create_dir_all(&layout.logs_dir)?;
         fs::create_dir_all(&cache_dir)?;
-        (layout.data_mp_dir.clone(), layout.logs_dir.clone(), settings_path)
+        (
+            layout.data_mp_dir.clone(),
+            layout.logs_dir.clone(),
+            settings_path,
+        )
     } else {
         let data_mp = target_dir.join(DATA_MP_SUBDIR);
         let logs_dir = target_dir.join("logs");
@@ -890,27 +1137,6 @@ pub fn prepare_isolated_launch_dirs(target_dir: &Path) -> Result<(), InstallerEr
     prepare_isolated_launch_dirs_with_appdata(target_dir, appdata.as_ref())
 }
 
-/// Ensures `<target>\AmericasM-Setup.exe` exists so shortcuts & `Play-AmericasM.cmd` can invoke
-/// `--launch` directly from the install folder (skips copy if already running from the same path).
-pub fn ensure_setup_exe_in_target(target_dir: &Path) -> Result<PathBuf, InstallerError> {
-    validate_target_dir(target_dir)?;
-    let dest = target_dir.join(SETUP_EXE_FILENAME);
-    ensure_outside_sp_data(target_dir, &dest)?;
-
-    let current_exe = std::env::current_exe()?;
-    let same_file = match (fs::canonicalize(&current_exe), fs::canonicalize(&dest)) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    };
-    if same_file || dest.is_file() {
-        return Ok(dest);
-    }
-
-    let bytes = fs::read(&current_exe)?;
-    atomic_write(&dest, &bytes)?;
-    Ok(dest)
-}
-
 fn is_valid_stream_budget(val: &str) -> bool {
     if val == "default" {
         return true;
@@ -931,6 +1157,7 @@ fn read_bounded_utf8(path: &Path, max_bytes: u64) -> Result<String, InstallerErr
             path.display()
         )));
     }
-    String::from_utf8(buf)
-        .map_err(|_| InstallerError::Manifest(format!("file '{}' is not valid UTF-8", path.display())))
+    String::from_utf8(buf).map_err(|_| {
+        InstallerError::Manifest(format!("file '{}' is not valid UTF-8", path.display()))
+    })
 }

@@ -20,6 +20,9 @@ const TELEPORT_SNAP_ON_FOOT_SQ: f32 = 25.0;
 /// Squared displacement threshold (30.0 m) above which in-vehicle interpolation snaps.
 const TELEPORT_SNAP_VEHICLE_SQ: f32 = 900.0;
 
+/// Default spacing of server snapshots (ms, 25 Hz).
+pub const DEFAULT_SNAPSHOT_INTERVAL_MS: u64 = 40;
+
 #[derive(Clone, Debug)]
 struct TimedSnapshot {
     recv_ms: u64,
@@ -73,6 +76,7 @@ pub struct RemotePlayer {
     pub last_recv_ms: u64,
     last_server_time_ms: u64,
     interp_delay_ms: u64,
+    snapshot_interval_ms: u64,
     snapshots: VecDeque<TimedSnapshot>,
 }
 
@@ -86,6 +90,7 @@ impl RemotePlayer {
             last_recv_ms: 0,
             last_server_time_ms: 0,
             interp_delay_ms: DEFAULT_INTERP_DELAY_MS,
+            snapshot_interval_ms: DEFAULT_SNAPSHOT_INTERVAL_MS,
             snapshots: VecDeque::with_capacity(MAX_SNAPSHOT_HISTORY),
         }
     }
@@ -101,6 +106,17 @@ impl RemotePlayer {
     /// Configures the interpolation delay in milliseconds.
     pub fn set_interp_delay_ms(&mut self, delay_ms: u64) {
         self.interp_delay_ms = delay_ms;
+    }
+
+    /// Sets the expected spacing of server snapshots (ms), used to anchor movement that starts
+    /// after an idle heartbeat gap.
+    pub fn set_snapshot_interval_ms(&mut self, interval_ms: u64) {
+        self.snapshot_interval_ms = interval_ms.clamp(5, 200);
+    }
+
+    /// Server timeline stamp (ms) of the newest buffered snapshot, if any.
+    pub fn newest_server_time_ms(&self) -> Option<u64> {
+        self.snapshots.back().map(|s| s.server_time_ms)
     }
 
     /// Returns the most recently received raw [`PlayerState`], if any.
@@ -173,6 +189,28 @@ impl RemotePlayer {
             }
             None => (recv_ms, server_time_ms),
         };
+
+        // A stationary peer is only refreshed by slow idle heartbeats. When it starts moving, the
+        // previous sample can be up to ~600 ms old, and interpolating across that whole gap makes
+        // the avatar creep forward before the real motion. Anchor a copy of the resting pose one
+        // snapshot interval before the first moving sample so motion starts when it really did.
+        let interval = self.snapshot_interval_ms;
+        let hold = self.snapshots.back().and_then(|prev| {
+            let gap = ts_server.saturating_sub(prev.server_time_ms);
+            let resting = vel_sq(prev.state.vel) < 0.05 * 0.05;
+            let moved = dist_sq(prev.state.pos, state.pos) > 1e-6;
+            (gap > interval.saturating_mul(2) && resting && moved).then(|| TimedSnapshot {
+                recv_ms: ts_recv.saturating_sub(interval).max(prev.recv_ms),
+                server_time_ms: ts_server - interval,
+                state: prev.state.clone(),
+            })
+        });
+        if let Some(hold) = hold {
+            if self.snapshots.len() >= MAX_SNAPSHOT_HISTORY {
+                self.snapshots.pop_front();
+            }
+            self.snapshots.push_back(hold);
+        }
 
         if self.snapshots.len() >= MAX_SNAPSHOT_HISTORY {
             self.snapshots.pop_front();
@@ -302,6 +340,17 @@ fn extrapolate(s: &PlayerState, snap_ms: u64, target_ms: u64) -> InterpolatedSta
         }
     }
     out
+}
+
+#[inline]
+fn vel_sq(v: [f32; 3]) -> f32 {
+    v[0] * v[0] + v[1] * v[1] + v[2] * v[2]
+}
+
+#[inline]
+fn dist_sq(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    d[0] * d[0] + d[1] * d[1] + d[2] * d[2]
 }
 
 #[inline]

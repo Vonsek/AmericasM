@@ -78,11 +78,34 @@ impl Default for LuaSandboxConfig {
     }
 }
 
+/// Most blocking host I/O (database) time one call may take off the CPU watchdog. Calls are already
+/// limited per tick, so a script cannot loop on I/O to escape the watchdog.
+pub const MAX_NATIVE_IO_CREDIT_PER_CALL_US: u64 = 100_000;
+
+thread_local! {
+    /// Blocking host I/O time on this thread (monotonic), excluded from every armed watchdog.
+    static NATIVE_IO_US: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn native_io_total_us() -> u64 {
+    NATIVE_IO_US.with(std::cell::Cell::get)
+}
+
+/// Excludes a blocking host I/O call that began at `started` (e.g. a synchronous SQLite write)
+/// from the CPU watchdogs armed on this thread, including those of cross-resource export callers.
+/// The watchdog bounds Lua CPU, and a slow disk must not abort a script mid-transaction.
+pub(crate) fn credit_native_io(started: Instant) {
+    let us = (started.elapsed().as_micros() as u64).min(MAX_NATIVE_IO_CREDIT_PER_CALL_US);
+    NATIVE_IO_US.with(|c| c.set(c.get().saturating_add(us)));
+}
+
 /// Lock-free atomic watchdog shared between the VM owner and the `LUA_MASKCOUNT` hook.
 pub struct WatchdogState {
     epoch: Instant,
     active: AtomicBool,
     start_us: AtomicU64,
+    /// [`native_io_total_us`] when armed; I/O credited since then is not counted.
+    io_at_arm_us: AtomicU64,
     warn_us: AtomicU64,
     hard_us: AtomicU64,
     warned: AtomicBool,
@@ -96,6 +119,7 @@ impl WatchdogState {
             epoch: Instant::now(),
             active: AtomicBool::new(false),
             start_us: AtomicU64::new(0),
+            io_at_arm_us: AtomicU64::new(0),
             warn_us: AtomicU64::new(warn_us),
             hard_us: AtomicU64::new(hard_us),
             warned: AtomicBool::new(false),
@@ -111,6 +135,8 @@ impl WatchdogState {
         }
         let now_us = self.epoch.elapsed().as_micros() as u64;
         self.start_us.store(now_us, Ordering::Relaxed);
+        self.io_at_arm_us
+            .store(native_io_total_us(), Ordering::Relaxed);
         self.warned.store(false, Ordering::Relaxed);
         self.tripped.store(false, Ordering::Relaxed);
         self.last_elapsed_us.store(0, Ordering::Relaxed);
@@ -123,7 +149,10 @@ impl WatchdogState {
 
     pub fn elapsed_us(&self) -> u64 {
         let now_us = self.epoch.elapsed().as_micros() as u64;
-        now_us.saturating_sub(self.start_us.load(Ordering::Relaxed))
+        let io_us = native_io_total_us().saturating_sub(self.io_at_arm_us.load(Ordering::Relaxed));
+        now_us
+            .saturating_sub(self.start_us.load(Ordering::Relaxed))
+            .saturating_sub(io_us)
     }
 
     pub fn warned(&self) -> bool {
@@ -325,7 +354,10 @@ pub(crate) fn reject_to_be_closed_syntax(src: &str) -> Result<(), String> {
         } else if c == b'-' && b.get(i + 1) == Some(&b'-') {
             i = match long_open(b, i + 2) {
                 Some(eqs) => long_end(b, i + 4 + eqs, eqs),
-                None => b[i..].iter().position(|&c| c == b'\n').map_or(b.len(), |n| i + n),
+                None => b[i..]
+                    .iter()
+                    .position(|&c| c == b'\n')
+                    .map_or(b.len(), |n| i + n),
             };
             continue;
         } else if let Some(eqs) = long_open(b, i) {
@@ -343,7 +375,11 @@ pub(crate) fn reject_to_be_closed_syntax(src: &str) -> Result<(), String> {
             while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
                 i += 1;
             }
-            if &b[start..i] == b"close" { Tok::Close } else { Tok::Other }
+            if &b[start..i] == b"close" {
+                Tok::Close
+            } else {
+                Tok::Other
+            }
         } else if c == b'<' && !matches!(b.get(i + 1), Some(b'<' | b'=')) {
             i += 1;
             Tok::Lt
@@ -1068,4 +1104,26 @@ fn install_bounded_string_pattern_guards(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod io_credit_tests {
+    use super::*;
+
+    #[test]
+    fn blocking_db_time_does_not_count_against_the_cpu_watchdog() {
+        let wd = WatchdogState::new(500, 2_000);
+        let _guard = wd.arm(None);
+        // A 5 ms synchronous database write (slow disk) inside a 2 ms budget.
+        let started = Instant::now();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        credit_native_io(started);
+        assert!(wd.check_budget().is_ok(), "I/O time tripped the watchdog");
+        // Uncredited time still counts.
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        assert!(
+            wd.check_budget().is_err(),
+            "CPU time must still trip the watchdog"
+        );
+    }
 }

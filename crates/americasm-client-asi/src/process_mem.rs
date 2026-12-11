@@ -61,7 +61,8 @@ pub trait ProcessMemory {
     /// Reads a native-width little-endian `usize` from `addr`.
     #[inline]
     fn read_usize(&self, addr: usize) -> Option<usize> {
-        self.read_array::<{ std::mem::size_of::<usize>() }>(addr).map(usize::from_le_bytes)
+        self.read_array::<{ std::mem::size_of::<usize>() }>(addr)
+            .map(usize::from_le_bytes)
     }
 
     /// Reads a little-endian IEEE-754 `f32` from `addr`.

@@ -227,6 +227,9 @@ pub struct ResolvedExtendedSync {
     pub g_skip_to_iis: Option<usize>,
     // Native RAGE9 ped locomotion tasks & motion-data heading control (all AOB-resolved).
     pub ped_comp_motion_data: Option<usize>,
+    /// Ped locomotion archetype component getter and group lookup (Jason / Lucia movement).
+    pub ped_comp_loco_archetype_get: Option<usize>,
+    pub loco_archetype_group_find: Option<usize>,
     pub task_operator_new: Option<usize>,
     pub event_operator_new: Option<usize>,
     pub event_give_ped_task_ctor: Option<usize>,
@@ -234,6 +237,13 @@ pub struct ResolvedExtendedSync {
     pub task_goto_point_ctor: Option<usize>,
     pub task_control_movement_ctor: Option<usize>,
     pub task_achieve_heading_ctor: Option<usize>,
+    /// Standalone clip helper and clip-set streaming (emotes, see `emote_clip`).
+    pub clip_helper_ctor: Option<usize>,
+    pub clip_helper_start: Option<usize>,
+    pub clip_helper_update: Option<usize>,
+    pub clip_helper_stop: Option<usize>,
+    pub clip_set_request: Option<usize>,
+    pub clip_set_request_ready: Option<usize>,
     pub build_heading_packet: Option<usize>,
     pub motion_set_desired_heading: Option<usize>,
     // RAGE9 Script-VM native dispatch call site (AOB-resolved, panic-safe NativeInvoker).
@@ -294,6 +304,8 @@ impl ResolvedExtendedSync {
             fn_get_default_pad_index: get(&["fn_get_default_pad_index"]),
             g_skip_to_iis: get(&["g_skip_to_iis"]),
             ped_comp_motion_data: get(&["ped_comp_motion_data", "GetPedMotionData"]),
+            ped_comp_loco_archetype_get: get(&["ped_comp_loco_archetype_get"]),
+            loco_archetype_group_find: get(&["loco_archetype_group_find"]),
             task_operator_new: get(&["task_operator_new"]),
             event_operator_new: get(&["event_operator_new"]),
             event_give_ped_task_ctor: get(&["event_give_ped_task_ctor"]),
@@ -301,6 +313,12 @@ impl ResolvedExtendedSync {
             task_goto_point_ctor: get(&["task_goto_point_ctor"]),
             task_control_movement_ctor: get(&["task_control_movement_ctor"]),
             task_achieve_heading_ctor: get(&["task_achieve_heading_ctor"]),
+            clip_helper_ctor: get(&["clip_helper_ctor"]),
+            clip_helper_start: get(&["clip_helper_start"]),
+            clip_helper_update: get(&["clip_helper_update"]),
+            clip_helper_stop: get(&["clip_helper_stop"]),
+            clip_set_request: get(&["clip_set_request"]),
+            clip_set_request_ready: get(&["clip_set_request_ready"]),
             build_heading_packet: get(&["build_heading_packet"]),
             motion_set_desired_heading: get(&["motion_set_desired_heading"]),
             script_vm_native_dispatch_site: get(&["script_vm_native_dispatch_site"]),
@@ -340,11 +358,127 @@ pub struct ResolvedCombatVehicleSync {
     pub entity_is_dead_or_fatal: Option<usize>,
     // Optional extended combat hooks (gracefully degraded when absent from TOML).
     pub weapon_fire_event_site: Option<usize>,
+    /// `fn(ped, req: *const {hash: u32, variant: u32, flags: u8, flags2: u8, pad: u16})`: gives
+    /// a ped a weapon and puts it in its hand (v10.3; optional, not in [`Self::resolved_count`]).
+    pub ped_equip_weapon_request: Option<usize>,
+    /// `fn(ped_handle: u32) -> *mut WeaponManager` (v10.3; optional).
+    pub ped_weapon_manager_get: Option<usize>,
+    /// `fn(ped, create: bool) -> *mut PoolSet`: the ped's health pools (v10.3; optional).
+    pub ped_health_pools_get: Option<usize>,
+    /// `fn(pools, delta: f32, overfill: u32)`: the engine's own damage and heal (v10.3; optional).
+    pub health_pools_add: Option<usize>,
+    /// `fn(ped)`: every health pool to capacity (v10.3; optional).
+    pub ped_health_refill: Option<usize>,
+    /// `fn(weapon, params: *const [u8; 0x110], out: *mut u64, fire_type: u32) -> bool`: the
+    /// engine's general fire call (v10.4; optional).
+    pub weapon_fire: Option<usize>,
+    /// `fn(manager + 5136, hand: u32) -> *mut CWeapon` (v10.4; optional).
+    pub weapon_manager_get_weapon: Option<usize>,
+    /// `fn(weapon, amount: i32, clip: i32)`, capped at the clip size (v10.4; optional).
+    pub weapon_set_clip_ammo: Option<usize>,
+    /// `fn(ped_handle: u32) -> *mut Comp`: health-and-armor component (v10.4; optional).
+    pub ped_comp_armor_get: Option<usize>,
+    /// `fn(ped_handle: u32) -> *mut Comp`: facial requests component (v10.4; optional).
+    pub ped_comp_facial_requests_get: Option<usize>,
+    /// `fn(comp, mood: u32, priority: i32, owner_tag: u32, restart: u8) -> u8` (v10.4; optional).
+    pub ped_facial_mood_request_owned: Option<usize>,
+    /// `fn(comp, owner_tag: u32)` (v10.4; optional).
+    pub ped_facial_mood_release_owner: Option<usize>,
+    /// `fn(comp, enable: u8)` (v10.4; optional).
+    pub ped_facial_set_enabled: Option<usize>,
+    /// `fn(ped) -> *mut WeaponManager`, creating the manager when missing (v10.6; optional).
+    pub ped_ensure_weapon_manager: Option<usize>,
+    /// `fn(component_manager, ped) -> *mut Comp`: the inventory component, created when missing.
+    /// Its first call (`+18`) is the inventory getter `fn(ped_handle) -> *mut Comp` (v10.6).
+    pub ped_ensure_inventory_component: Option<usize>,
+    /// `fn(ped, default_loadout: u8, a3: u32, a4: u32)`: creates and sets up the inventory (v10.6).
+    pub ped_inventory_setup: Option<usize>,
+    /// `fn(pools, mult: f32, pool_id: u32)`: one health pool's capacity multiplier (v10.8).
+    pub health_pool_set_multiplier: Option<usize>,
+    /// `fn(flag_index: i32, on: u8)`: one audio flag counter; index 7 is `PoliceScannerDisabled`.
+    pub audio_set_flag: Option<usize>,
+    /// `fn(level: i32)`: the most wanted stars a player can get. The engine sets 6 on each start.
+    pub set_max_wanted_level: Option<usize>,
+    /// `fn(ped, level: i32, u8, u8, u8)`: a ped's wanted level; level 0 clears it.
+    pub ped_set_wanted_level: Option<usize>,
+    /// Global `camGameplayDirector*`; its u32 at `+0xA7C` counts ms without input before the idle zoom.
+    pub g_gameplay_camera_director: Option<usize>,
+    /// `fn(ped_handle: u32) -> *mut AnimComp`; the animation network is at `+0x40`.
+    pub ped_get_anim_comp: Option<usize>,
+    /// `fn(net, param_hash: u32, value: *const u32, flags: u16)`.
+    pub anim_net_set_hash_param: Option<usize>,
+    /// `fn(net, out: *mut u32, param_hash: u32) -> u8`.
+    pub anim_net_get_hash_param: Option<usize>,
     pub ped_set_ragdoll: Option<usize>,
+    /// Engine revive: `fn(this_unused, ped) -> *mut Task` (full health, dead bits cleared,
+    /// returns a get-up task the caller must give or delete).
+    pub ped_revive_response: Option<usize>,
+    /// `fn(ped_handle: u32, min_ms: i32, max_ms: i32, flags: u8) -> *mut u8` (queues a ragdoll).
+    pub ped_ragdoll_request: Option<usize>,
+    /// `fn(entity_id: u32) -> *mut PhysicalComp`: an entity's physical component by its id (`+0x9C`).
+    pub physical_comp_by_id: Option<usize>,
+    /// `fn(comp, vel: *const [f32; 4] /*16-aligned*/)`: the engine's set-velocity (v10.15 probe).
+    pub physical_set_velocity: Option<usize>,
+    /// `fn(comp, spin: *const [f32; 4] /*16-aligned*/)`: the engine's set-angular-velocity.
+    pub physical_set_angular_velocity: Option<usize>,
+    /// `fn(body, reason) -> collider`: wakes a physics body, null when refused or queued.
+    pub phys_activate_get_collider: Option<usize>,
+    /// Static reason block passed with that wake.
+    pub phys_activate_reason_default: Option<usize>,
+    /// Game script loading and starting (`hud_script_probe`): start a loaded program, its
+    /// streaming index and request, the program hash map and the thread array.
+    pub script_start_by_hash: Option<usize>,
+    pub script_stream_index: Option<usize>,
+    pub script_stream_request: Option<usize>,
+    pub script_program_map: Option<usize>,
+    pub script_thread_array: Option<usize>,
+    /// UI app launch (the weapon wheel probe).
+    pub ui_app_launch: Option<usize>,
+    /// `fn(ped_handle, item_hash) -> *mut Entry`: the ped's inventory entry for an item, null when
+    /// it is not owned (script RE, give-item answer).
+    pub ped_inventory_find_weapon: Option<usize>,
+    /// The game's give-item request (`engine_give_item`): script lock object, enter and leave,
+    /// an entity's script reference, request build and submit, and the "failed" request id.
+    pub script_lock_object: Option<usize>,
+    pub script_lock_enter: Option<usize>,
+    pub script_lock_leave: Option<usize>,
+    pub entity_get_script_ref: Option<usize>,
+    pub give_req_build: Option<usize>,
+    pub give_req_submit: Option<usize>,
+    pub give_request_failed_id: Option<usize>,
+    /// Core of SET_CURRENT_PED_WEAPON: draws an owned item into the hand.
+    pub set_current_ped_weapon_core: Option<usize>,
+    /// A ped's hands component (what is attached to each hand).
+    pub ped_hands_get: Option<usize>,
+    /// A ped's owned inventory item (by ped pointer), for the item's info flags.
+    pub inventory_find_owned_item: Option<usize>,
+    /// A ped's flags component, whose allow bits let non-player peds hold player-only items.
+    pub ped_flags_comp_get: Option<usize>,
+    /// Game settings global (minimap setting; see `minimap.rs`).
+    pub game_settings_global: Option<usize>,
+    /// HUD component manager global (the native HUD parts; see `hud_parts.rs`).
+    pub hud_component_manager: Option<usize>,
+    /// Hand-attach checks (`AMERICASM_HAND_CHECKS=1` only; see `world_sync::HandChecks`).
+    pub ped_inventory_comp_get: Option<usize>,
+    pub hand_check_item_class: Option<usize>,
+    pub hand_check_inventory_block: Option<usize>,
+    pub hand_check_ped: Option<usize>,
+    pub hands_attach_item: Option<usize>,
+    pub weapon_manager_get: Option<usize>,
+    pub set_current_ped_item_core: Option<usize>,
+    pub ui_app_send_transition: Option<usize>,
     // Group 3: Multi-passenger seats, vehicle doors, damage, and RGB colors.
     pub global_comp_registry: Option<usize>,
     pub veh_comp_seats_get: Option<usize>,
     pub ped_warp_into_vehicle_seat: Option<usize>,
+    /// `fn(ped_vehicle_comp, flags: u64)`: the game's `SetPedOutOfVehicle` (v9; optional, not in
+    /// [`Self::resolved_count`]).
+    pub ped_set_out_of_vehicle: Option<usize>,
+    /// `fn(entity, pop_type: u32)`: the game's population-type setter.
+    pub entity_set_pop_type: Option<usize>,
+    /// Global holding the world entity manager pointer; its new-vehicle table sits at `+0x3290`
+    /// (v10.16, read only).
+    pub world_entity_mgr: Option<usize>,
     pub veh_set_heading: Option<usize>,
     pub veh_comp_stride: Option<usize>,
     pub veh_comp_map: Option<usize>,
@@ -395,10 +529,72 @@ impl ResolvedCombatVehicleSync {
             entity_add_armor: get(&["entity_add_armor"]),
             entity_is_dead_or_fatal: get(&["entity_is_dead_or_fatal"]),
             weapon_fire_event_site: get(&["weapon_fire_event_site"]),
+            ped_equip_weapon_request: get(&["ped_equip_weapon_request"]),
+            ped_weapon_manager_get: get(&["ped_weapon_manager_get"]),
+            ped_health_pools_get: get(&["ped_health_pools_get"]),
+            health_pools_add: get(&["health_pools_add"]),
+            ped_health_refill: get(&["ped_health_refill"]),
+            weapon_fire: get(&["weapon_fire"]),
+            weapon_manager_get_weapon: get(&["weapon_manager_get_weapon"]),
+            weapon_set_clip_ammo: get(&["weapon_set_clip_ammo"]),
+            ped_comp_armor_get: get(&["ped_comp_armor_get"]),
+            ped_comp_facial_requests_get: get(&["ped_comp_facial_requests_get"]),
+            ped_facial_mood_request_owned: get(&["ped_facial_mood_request_owned"]),
+            ped_facial_mood_release_owner: get(&["ped_facial_mood_release_owner"]),
+            ped_facial_set_enabled: get(&["ped_facial_set_enabled"]),
+            ped_ensure_weapon_manager: get(&["ped_ensure_weapon_manager"]),
+            ped_ensure_inventory_component: get(&["ped_ensure_inventory_component"]),
+            ped_inventory_setup: get(&["ped_inventory_setup"]),
+            health_pool_set_multiplier: get(&["health_pool_set_multiplier"]),
+            audio_set_flag: get(&["audio_set_flag"]),
+            set_max_wanted_level: get(&["set_max_wanted_level"]),
+            ped_set_wanted_level: get(&["ped_set_wanted_level"]),
+            g_gameplay_camera_director: get(&["g_gameplay_camera_director"]),
+            ped_get_anim_comp: get(&["ped_get_anim_comp"]),
+            anim_net_set_hash_param: get(&["anim_net_set_hash_param"]),
+            anim_net_get_hash_param: get(&["anim_net_get_hash_param"]),
             ped_set_ragdoll: get(&["ped_set_ragdoll"]),
+            ped_revive_response: get(&["ped_revive_response"]),
+            ped_ragdoll_request: get(&["ped_ragdoll_request"]),
+            physical_comp_by_id: get(&["physical_comp_by_id"]),
+            physical_set_velocity: get(&["physical_set_velocity"]),
+            physical_set_angular_velocity: get(&["physical_set_angular_velocity"]),
+            phys_activate_get_collider: get(&["phys_activate_get_collider"]),
+            phys_activate_reason_default: get(&["phys_activate_reason_default"]),
+            script_start_by_hash: get(&["script_start_by_hash"]),
+            script_stream_index: get(&["script_stream_index"]),
+            script_stream_request: get(&["script_stream_request"]),
+            script_program_map: get(&["script_program_map"]),
+            script_thread_array: get(&["script_thread_array"]),
+            ui_app_launch: get(&["ui_app_launch"]),
+            ped_inventory_find_weapon: get(&["ped_inventory_find_weapon"]),
+            script_lock_object: get(&["script_lock_object"]),
+            script_lock_enter: get(&["script_lock_enter"]),
+            script_lock_leave: get(&["script_lock_leave"]),
+            entity_get_script_ref: get(&["entity_get_script_ref"]),
+            give_req_build: get(&["give_req_build"]),
+            give_req_submit: get(&["give_req_submit"]),
+            give_request_failed_id: get(&["give_request_failed_id"]),
+            set_current_ped_weapon_core: get(&["set_current_ped_weapon_core"]),
+            ped_hands_get: get(&["ped_hands_get"]),
+            inventory_find_owned_item: get(&["inventory_find_owned_item"]),
+            ped_flags_comp_get: get(&["ped_flags_comp_get"]),
+            game_settings_global: get(&["game_settings_global"]),
+            hud_component_manager: get(&["hud_component_manager"]),
+            ped_inventory_comp_get: get(&["ped_inventory_comp_get"]),
+            hand_check_item_class: get(&["hand_check_item_class"]),
+            hand_check_inventory_block: get(&["hand_check_inventory_block"]),
+            hand_check_ped: get(&["hand_check_ped"]),
+            hands_attach_item: get(&["hands_attach_item"]),
+            weapon_manager_get: get(&["weapon_manager_get"]),
+            set_current_ped_item_core: get(&["set_current_ped_item_core"]),
+            ui_app_send_transition: get(&["ui_app_send_transition"]),
             global_comp_registry: get(&["global_comp_registry"]),
             veh_comp_seats_get: get(&["veh_comp_seats_get", "veh_seat_mgr"]),
             ped_warp_into_vehicle_seat: get(&["ped_warp_into_vehicle_seat"]),
+            ped_set_out_of_vehicle: get(&["ped_set_out_of_vehicle"]),
+            entity_set_pop_type: get(&["entity_set_pop_type"]),
+            world_entity_mgr: get(&["world_entity_mgr"]),
             veh_set_heading: get(&["veh_set_heading"]),
             veh_comp_stride: get(&["veh_comp_stride"]),
             veh_comp_map: get(&["veh_comp_map"]),
@@ -511,12 +707,22 @@ pub struct ResolvedWorld3dSync {
     pub rendered_cam_frame: Option<usize>,
     pub active_rendered_camera: Option<usize>,
     pub cam_commit_site: Option<usize>,
+    /// Call in the camera manager update that publishes the final `camFrame*` (`rcx`) to the
+    /// global rendered frame. Overriding here moves the camera for the whole game, not only the
+    /// viewport copy, so hair and cloth see the same camera as the picture.
+    pub cam_publish_frame_site: Option<usize>,
     pub cam_commit_rendered_frame: Option<usize>,
     pub viewport_get_grc: Option<usize>,
     pub viewport_regenerate_matrices: Option<usize>,
+    /// The engine's line probe (world markers behind walls): set up in place, run, release.
+    pub shape_probe_init_line: Option<usize>,
+    pub shape_probe_run: Option<usize>,
+    pub shape_probe_release: Option<usize>,
     // Group 4.1: MetaPed Clothing & Variations.
     pub metaped_build_var12_item: Option<usize>,
     pub metaped_build_var12_outfit: Option<usize>,
+    /// `fn(model_key: u64) -> *const OutfitList` (engine outfit presets of a ped model).
+    pub metaped_model_outfit_list: Option<usize>,
     pub ped_stream_and_apply_var12: Option<usize>,
     pub metaped_get_variants: Option<usize>,
     pub metaped_find_item: Option<usize>,
@@ -583,6 +789,16 @@ pub struct ResolvedMetaPedWardrobe {
     pub look_inv_build_async: Option<usize>,
     pub look_inv_on_built: Option<usize>,
     pub look_inv_on_failed: Option<usize>,
+    // Outfit collection (beards rebound to the head, 3.0.0).
+    pub outfit_coll_is_valid: Option<usize>,
+    pub outfit_coll_insert_item: Option<usize>,
+    pub outfit_coll_try_release: Option<usize>,
+    pub outfit_coll_destroy: Option<usize>,
+    /// Global holding the game's clothing-asset entry list (capacity and live count), checked
+    /// before each new piece is loaded so the list never runs full.
+    pub metaped_asset_entry_pool: Option<usize>,
+    /// Drops one request made through `metaped_request_asset`, so the entry can be freed.
+    pub metaped_release_asset: Option<usize>,
     // Body-shape parameter store symbols (5).
     pub body_entity_from_ecs_id: Option<usize>,
     pub body_set_control_param: Option<usize>,
@@ -622,6 +838,12 @@ impl ResolvedMetaPedWardrobe {
             look_inv_build_async: get("look_inv_build_async"),
             look_inv_on_built: get("look_inv_on_built"),
             look_inv_on_failed: get("look_inv_on_failed"),
+            outfit_coll_is_valid: get("outfit_coll_is_valid"),
+            outfit_coll_insert_item: get("outfit_coll_insert_item"),
+            outfit_coll_try_release: get("outfit_coll_try_release"),
+            outfit_coll_destroy: get("outfit_coll_destroy"),
+            metaped_asset_entry_pool: get("metaped_asset_entry_pool"),
+            metaped_release_asset: get("metaped_release_asset"),
             body_entity_from_ecs_id: get("body_entity_from_ecs_id"),
             body_set_control_param: get("body_set_control_param"),
             g_body_comp_type1: get("g_body_comp_type1"),
@@ -723,11 +945,16 @@ impl ResolvedWorld3dSync {
             rendered_cam_frame: get(&["rendered_cam_frame"]),
             active_rendered_camera: get(&["active_rendered_camera"]),
             cam_commit_site: get(&["cam_commit_site"]),
+            cam_publish_frame_site: get(&["cam_publish_frame_site"]),
             cam_commit_rendered_frame: get(&["cam_commit_rendered_frame"]),
             viewport_get_grc: get(&["viewport_get_grc"]),
             viewport_regenerate_matrices: get(&["viewport_regenerate_matrices"]),
+            shape_probe_init_line: get(&["shape_probe_init_line"]),
+            shape_probe_run: get(&["shape_probe_run"]),
+            shape_probe_release: get(&["shape_probe_release"]),
             metaped_build_var12_item: get(&["metaped_build_var12_item"]),
             metaped_build_var12_outfit: get(&["metaped_build_var12_outfit"]),
+            metaped_model_outfit_list: get(&["metaped_model_outfit_list"]),
             ped_stream_and_apply_var12: get(&["ped_stream_and_apply_var12"]),
             metaped_get_variants: get(&["metaped_get_variants"]),
             metaped_find_item: get(&["metaped_find_item"]),
@@ -911,6 +1138,13 @@ pub struct ResolvedSaveFreeBoot {
     pub boot_pair_pads_site: Option<usize>,
     pub fn_pair_pad_slot: Option<usize>,
     pub g_active_pad_index: Option<usize>,
+    /// Title input device manager (per-user device lists); see `boot_engage`.
+    pub g_input_device_mgr: Option<usize>,
+    pub fn_input_device_entry_copy: Option<usize>,
+    pub fn_input_mgr_detach_device: Option<usize>,
+    pub fn_input_user_attach_device: Option<usize>,
+    pub fn_input_mgr_lock: Option<usize>,
+    pub fn_input_mgr_unlock: Option<usize>,
 }
 
 impl ResolvedSaveFreeBoot {
@@ -984,6 +1218,12 @@ impl ResolvedSaveFreeBoot {
             boot_pair_pads_site: get("boot_pair_pads_site"),
             fn_pair_pad_slot: get("fn_pair_pad_slot"),
             g_active_pad_index: get("g_active_pad_index"),
+            g_input_device_mgr: get("g_input_device_mgr"),
+            fn_input_device_entry_copy: get("fn_input_device_entry_copy"),
+            fn_input_mgr_detach_device: get("fn_input_mgr_detach_device"),
+            fn_input_user_attach_device: get("fn_input_user_attach_device"),
+            fn_input_mgr_lock: get("fn_input_mgr_lock"),
+            fn_input_mgr_unlock: get("fn_input_mgr_unlock"),
         }
     }
 
@@ -993,9 +1233,9 @@ impl ResolvedSaveFreeBoot {
         Self::from_symbol_map(&map)
     }
 
-    /// Counts how many of the 66 Save-Free Boot symbols resolved cleanly.
+    /// Counts how many of the 72 Save-Free Boot symbols resolved cleanly.
     pub const fn resolved_count(&self) -> usize {
-        let opts: [Option<usize>; 66] = [
+        let opts: [Option<usize>; 72] = [
             self.scr_thread_run_call_site,
             self.scr_thread_run,
             self.scr_vm_context_run_vt17,
@@ -1062,6 +1302,12 @@ impl ResolvedSaveFreeBoot {
             self.boot_pair_pads_site,
             self.fn_pair_pad_slot,
             self.g_active_pad_index,
+            self.g_input_device_mgr,
+            self.fn_input_device_entry_copy,
+            self.fn_input_mgr_detach_device,
+            self.fn_input_user_attach_device,
+            self.fn_input_mgr_lock,
+            self.fn_input_mgr_unlock,
         ];
         let mut n = 0usize;
         let mut i = 0usize;
@@ -1160,6 +1406,63 @@ impl ResolvedStabilityHooks {
     }
 }
 
+/// Custom content entry points: the `fiDevice` mount layer and the loose-file streaming
+/// registrar (resource `stream/` folders). All optional; the feature stays off when any is missing.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct ResolvedStreamContent {
+    pub fi_device_get_device: Option<usize>,
+    pub fi_device_relative_ctor: Option<usize>,
+    pub fi_device_relative_init: Option<usize>,
+    pub fi_device_relative_mount_as: Option<usize>,
+    pub g_fi_mount_table_data: Option<usize>,
+    pub str_register_individual_file: Option<usize>,
+    /// Reused `rage new(size)` thunk.
+    pub rage_alloc: Option<usize>,
+}
+
+impl ResolvedStreamContent {
+    pub fn from_symbol_map(map: &HashMap<String, usize>) -> Self {
+        let get = |name: &str| map.get(name).copied();
+        Self {
+            fi_device_get_device: get("fi_device_get_device"),
+            fi_device_relative_ctor: get("fi_device_relative_ctor"),
+            fi_device_relative_init: get("fi_device_relative_init"),
+            fi_device_relative_mount_as: get("fi_device_relative_mount_as"),
+            g_fi_mount_table_data: get("g_fi_mount_table_data"),
+            str_register_individual_file: get("str_register_individual_file"),
+            rage_alloc: get("rage_alloc"),
+        }
+    }
+
+    /// `true` when a folder can be mounted and its files registered.
+    pub const fn has_mount_and_register(&self) -> bool {
+        self.fi_device_relative_ctor.is_some()
+            && self.fi_device_relative_init.is_some()
+            && self.fi_device_relative_mount_as.is_some()
+            && self.str_register_individual_file.is_some()
+            && self.rage_alloc.is_some()
+    }
+
+    /// `(name, rva)` pairs for startup logging.
+    pub fn entries(&self) -> [(&'static str, Option<usize>); 7] {
+        [
+            ("fi_device_get_device", self.fi_device_get_device),
+            ("fi_device_relative_ctor", self.fi_device_relative_ctor),
+            ("fi_device_relative_init", self.fi_device_relative_init),
+            (
+                "fi_device_relative_mount_as",
+                self.fi_device_relative_mount_as,
+            ),
+            ("g_fi_mount_table_data", self.g_fi_mount_table_data),
+            (
+                "str_register_individual_file",
+                self.str_register_individual_file,
+            ),
+            ("rage_alloc", self.rage_alloc),
+        ]
+    }
+}
+
 /// Confirmed host title module located in the current process.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct DiscoveredTitle {
@@ -1174,6 +1477,7 @@ pub struct DiscoveredTitle {
     pub world_3d_sync: ResolvedWorld3dSync,
     pub save_free_boot: ResolvedSaveFreeBoot,
     pub stability_hooks: ResolvedStabilityHooks,
+    pub stream_content: ResolvedStreamContent,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1312,6 +1616,23 @@ pub fn resolve_symbol_map_from_toml(
         }
     }
     resolved
+}
+
+/// Drops resolved symbols whose RVA falls outside the mapped image. A unique pattern match in
+/// a patched or different build can still decode a RIP-relative target past the image end; such
+/// a symbol must leave its feature unresolved rather than hand out a wild pointer.
+/// Returns the dropped names, sorted.
+pub fn retain_symbols_in_image(map: &mut HashMap<String, usize>, image_size: usize) -> Vec<String> {
+    let mut dropped: Vec<String> = map
+        .iter()
+        .filter(|(_, rva)| **rva >= image_size)
+        .map(|(name, _)| name.clone())
+        .collect();
+    for name in &dropped {
+        map.remove(name);
+    }
+    dropped.sort();
+    dropped
 }
 
 impl ResolvedHostCore {
@@ -1552,7 +1873,15 @@ pub unsafe fn validate_mapped_candidate(
     // SAFETY: verified first 4 KiB page is committed & readable.
     let header = unsafe { std::slice::from_raw_parts(base as *const u8, 0x1000) };
     let pe = parse_mapped_pe_info(header)?;
-    let image_size = pe.size_of_image.min(reported_size.max(pe.size_of_image));
+    // The PE header is the authority on the image span. A different region size from the
+    // loader or VirtualQuery is only worth a note: it must not widen or shrink the span.
+    let image_size = pe.size_of_image;
+    if reported_size != image_size {
+        crate::diag_log::log(
+            "discovery_size_mismatch",
+            &format!("header={image_size:#x} reported={reported_size:#x}"),
+        );
+    }
     let text_addr = base.checked_add(pe.text_rva)?;
     if !is_readable_range(text_addr, pe.text_virtual_size) {
         return None;
@@ -1562,7 +1891,11 @@ pub unsafe fn validate_mapped_candidate(
         unsafe { std::slice::from_raw_parts(text_addr as *const u8, pe.text_virtual_size) };
     let dll_dir = current_asi_dll_dir();
     let toml_text = load_external_signatures_toml(dll_dir.as_deref())?;
-    let toml_map = resolve_symbol_map_from_toml(&toml_text, text_slice, pe.text_rva);
+    let mut toml_map = resolve_symbol_map_from_toml(&toml_text, text_slice, pe.text_rva);
+    let dropped = retain_symbols_in_image(&mut toml_map, image_size);
+    if !dropped.is_empty() {
+        crate::diag_log::log("discovery_symbols_outside_image", &dropped.join(","));
+    }
     let resolved = ResolvedHostCore::from_symbol_map(&toml_map)?;
     let pause_ui = ResolvedPauseUi::from_symbol_map(&toml_map);
     let world_sync = ResolvedWorldSync::from_symbol_map(&toml_map);
@@ -1571,6 +1904,7 @@ pub unsafe fn validate_mapped_candidate(
     let world_3d_sync = ResolvedWorld3dSync::from_symbol_map(&toml_map);
     let save_free_boot = ResolvedSaveFreeBoot::from_symbol_map(&toml_map);
     let stability_hooks = ResolvedStabilityHooks::from_symbol_map(&toml_map);
+    let stream_content = ResolvedStreamContent::from_symbol_map(&toml_map);
     Some(DiscoveredTitle {
         base,
         size: image_size,
@@ -1583,6 +1917,7 @@ pub unsafe fn validate_mapped_candidate(
         world_3d_sync,
         save_free_boot,
         stability_hooks,
+        stream_content,
     })
 }
 
@@ -1807,6 +2142,24 @@ mod page_cache {
         static CACHE: RefCell<[CachedRegion; CACHE_SLOTS]> =
             const { RefCell::new([CachedRegion::EMPTY; CACHE_SLOTS]) };
         static LAST_HIT_SLOT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static COUNTERS: std::cell::Cell<super::PageQueryCounters> =
+            const { std::cell::Cell::new(super::PageQueryCounters {
+                working_set: 0,
+                virtual_query: 0,
+                virtual_query_ns: 0,
+            }) };
+    }
+
+    pub fn thread_counters() -> super::PageQueryCounters {
+        COUNTERS.with(std::cell::Cell::get)
+    }
+
+    fn count(update: impl FnOnce(&mut super::PageQueryCounters)) {
+        COUNTERS.with(|c| {
+            let mut v = c.get();
+            update(&mut v);
+            c.set(v);
+        });
     }
 
     #[inline]
@@ -1827,10 +2180,79 @@ mod page_cache {
         CACHE_MISSES.load(Ordering::Relaxed)
     }
 
+    /// Pages asked about in one working-set query: the missed page and its neighbours, so one
+    /// call covers a whole entity or a run of pool slots (64 KiB).
+    const WS_WINDOW_PAGES: usize = 16;
+    const WS_PAGE: usize = 1 << PAGE_SHIFT;
+    /// Only checks of at most this many bytes from the cursor are answered from the working set.
+    /// A run found there ends at the 16-page window, so a long range would need one step per
+    /// window and could run out of steps (the boot check of the game's ~180 MB code section did);
+    /// long ranges keep `VirtualQuery`, which returns the whole run in one step.
+    const WS_MAX_SPAN: usize = 4 * WS_PAGE;
+
+    /// Answers a cache miss from the working set: `(run_base, run_end, protect)` of the resident
+    /// pages around `cursor` that share its protection. `None` when the page is not resident
+    /// (paged out or never touched); the caller then falls back to `VirtualQuery`.
+    ///
+    /// `VirtualQuery` reports the size of the whole run of same-attribute pages from the queried
+    /// page on, and finding its end walks every page table entry in it. Timed against the running
+    /// game that is 0.05-0.7 ms per call on its 66-718 MB pools, paid again each tick because the
+    /// cache is cleared every tick. `QueryWorkingSetEx` answers per page in about 2 us, and a
+    /// resident page with a readable protection is exactly as readable as `VirtualQuery` would say.
+    fn working_set_run(cursor: usize) -> Option<(usize, usize, u32)> {
+        use windows_sys::Win32::System::ProcessStatus::{
+            K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        let page = cursor & !(WS_PAGE - 1);
+        let before = (page / WS_PAGE).min(WS_WINDOW_PAGES / 2);
+        let first = page - before * WS_PAGE;
+        let mut info = [PSAPI_WORKING_SET_EX_INFORMATION::default(); WS_WINDOW_PAGES];
+        for (i, entry) in info.iter_mut().enumerate() {
+            entry.VirtualAddress = first.checked_add(i * WS_PAGE)? as *mut core::ffi::c_void;
+        }
+        // SAFETY: `info` is a valid, writable array of `WS_WINDOW_PAGES` entries and the size
+        // passed matches it; the call only reads page-table state for our own process.
+        let ok = unsafe {
+            K32QueryWorkingSetEx(
+                GetCurrentProcess(),
+                info.as_mut_ptr().cast(),
+                std::mem::size_of_val(&info) as u32,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        // SAFETY: `Flags` is the plain-integer view of the attribute bitfield union.
+        let attrs: [usize; WS_WINDOW_PAGES] =
+            std::array::from_fn(|i| unsafe { info[i].VirtualAttributes.Flags });
+        let resident = |a: usize| (a & 1) != 0;
+        // `PSAPI_WORKING_SET_EX_BLOCK`: Valid:1, ShareCount:3, Win32Protection:11 (`PAGE_*`).
+        let protect = |a: usize| ((a >> 4) & 0x7ff) as u32;
+        let at = before;
+        if !resident(attrs[at]) {
+            return None;
+        }
+        let prot = protect(attrs[at]);
+        let same = |i: usize| resident(attrs[i]) && protect(attrs[i]) == prot;
+        let mut lo = at;
+        while lo > 0 && same(lo - 1) {
+            lo -= 1;
+        }
+        let mut hi = at + 1;
+        while hi < WS_WINDOW_PAGES && same(hi) {
+            hi += 1;
+        }
+        Some((first + lo * WS_PAGE, first + hi * WS_PAGE, prot))
+    }
+
     /// Queries the committed region `(region_end, protect)` covering `cursor`, consulting the
     /// per-thread 512-entry `PageCache` (MRU fast-path + 512-slot hash table with 5 s / 600 s TTL)
-    /// to eliminate redundant `VirtualQuery` syscalls on hot entity-sync paths.
-    pub fn query_committed_region(cursor: usize) -> Option<(usize, u32)> {
+    /// to eliminate redundant `VirtualQuery` syscalls on hot entity-sync paths. Misses are
+    /// answered from the working set when the page is resident and the check needs at most
+    /// [`WS_MAX_SPAN`] more bytes (`span`, counted from `cursor`; see [`working_set_run`]).
+    pub fn query_committed_region(cursor: usize, span: usize) -> Option<(usize, u32)> {
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery,
         };
@@ -1872,7 +2294,25 @@ mod page_cache {
         }
 
         CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+        if span <= WS_MAX_SPAN
+            && let Some((run_base, run_end, protect)) = working_set_run(cursor)
+        {
+            count(|c| c.working_set += 1);
+            CACHE.with(|c| {
+                c.borrow_mut()[slot] = CachedRegion {
+                    epoch,
+                    page_key,
+                    region_base: run_base,
+                    region_end: run_end,
+                    protect,
+                    expires_at: Some(now + PAGE_CACHE_SMALL_TTL),
+                };
+            });
+            LAST_HIT_SLOT.with(|cell| cell.set(slot));
+            return Some((run_end, protect));
+        }
         let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let vq_started = Instant::now();
         // SAFETY: `VirtualQuery` never faults on arbitrary user addresses.
         let ret = unsafe {
             VirtualQuery(
@@ -1881,6 +2321,11 @@ mod page_cache {
                 std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
             )
         };
+        let vq_ns = u64::try_from(vq_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        count(|c| {
+            c.virtual_query += 1;
+            c.virtual_query_ns = c.virtual_query_ns.saturating_add(vq_ns);
+        });
         if ret == 0 || mbi.State != MEM_COMMIT {
             return None;
         }
@@ -1908,6 +2353,41 @@ mod page_cache {
         });
         LAST_HIT_SLOT.with(|cell| cell.set(slot));
         Some((region_end, protect))
+    }
+}
+
+/// How the calling thread's page-cache misses were answered (cumulative).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PageQueryCounters {
+    /// Misses answered by one `QueryWorkingSetEx` call (about 2 us each).
+    pub working_set: u64,
+    /// Misses that fell back to `VirtualQuery`, and the time spent in it (ns).
+    pub virtual_query: u64,
+    pub virtual_query_ns: u64,
+}
+
+impl PageQueryCounters {
+    /// Counts since `earlier` (saturating).
+    pub fn since(self, earlier: Self) -> Self {
+        Self {
+            working_set: self.working_set.saturating_sub(earlier.working_set),
+            virtual_query: self.virtual_query.saturating_sub(earlier.virtual_query),
+            virtual_query_ns: self
+                .virtual_query_ns
+                .saturating_sub(earlier.virtual_query_ns),
+        }
+    }
+}
+
+/// The calling thread's page-cache miss counters (zero off Windows x64).
+pub fn thread_page_query_counters() -> PageQueryCounters {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        page_cache::thread_counters()
+    }
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    {
+        PageQueryCounters::default()
     }
 }
 
@@ -1955,7 +2435,8 @@ pub fn is_readable_range(addr: usize, len: usize) -> bool {
     let mut hops = 0usize;
     while cursor < end && hops < 1024 {
         hops += 1;
-        let Some((region_end, prot)) = page_cache::query_committed_region(cursor) else {
+        let Some((region_end, prot)) = page_cache::query_committed_region(cursor, end - cursor)
+        else {
             return false;
         };
         if !is_readable_protect(prot) {
@@ -1984,7 +2465,8 @@ pub fn is_writable_range(addr: usize, len: usize) -> bool {
     let mut hops = 0usize;
     while cursor < end && hops < 1024 {
         hops += 1;
-        let Some((region_end, prot)) = page_cache::query_committed_region(cursor) else {
+        let Some((region_end, prot)) = page_cache::query_committed_region(cursor, end - cursor)
+        else {
             return false;
         };
         if !is_writable_protect(prot) {

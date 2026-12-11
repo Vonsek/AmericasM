@@ -1,0 +1,33 @@
+LIBRARY
+EXPORTS
+    XInputGetState @2
+    XInputSetState @3
+    XInputGetCapabilities @4
+    XInputEnable @5
+    XInputGetBatteryInformation @7
+    XInputGetKeystroke @8
+    XInputGetAudioDeviceIds @10
+    AmericasmXInputOrd100 @100 NONAME
+    AmericasmXInputOrd101 @101 NONAME
+    AmericasmXInputOrd102 @102 NONAME
+    AmericasmXInputOrd103 @103 NONAME
+    AmericasmXInputOrd104 @104 NONAME
+    AmericasmXInputOrd108 @108 NONAME
+    AmericasmXInputOrd109 @109 NONAME
+    GetFileVersionInfoA @20
+    GetFileVersionInfoByHandle @21
+    GetFileVersionInfoExA @22
+    GetFileVersionInfoExW @23
+    GetFileVersionInfoSizeA @24
+    GetFileVersionInfoSizeExA @25
+    GetFileVersionInfoSizeExW @26
+    GetFileVersionInfoSizeW @27
+    GetFileVersionInfoW @28
+    VerFindFileA @29
+    VerFindFileW @30
+    VerInstallFileA @31
+    VerInstallFileW @32
+    VerLanguageNameA @33
+    VerLanguageNameW @34
+    VerQueryValueA @35
+    VerQueryValueW @36

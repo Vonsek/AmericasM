@@ -208,3 +208,56 @@ fn zero_alloc_codec_and_fixed_ring_jitter_overflow_and_f32_bus_match_legacy() {
     }
     assert_eq!(jb.pop_next_frame(), JitterPlayout::Buffering);
 }
+
+fn jb_frame(seq: u32) -> VoiceFrame {
+    VoiceFrame {
+        speaker_id: PlayerId(9),
+        seq,
+        codec_id: americasm_voice::CODEC_OPUS,
+        sample_rate: 48_000,
+        channels: 1,
+        range: VoiceRange::Normal,
+        radio_freq: 0,
+        data: vec![1, 2, 3],
+    }
+}
+
+#[test]
+fn jitter_late_frame_does_not_reset_active_playout() {
+    let mut jb = JitterBuffer::new(3);
+    for s in 100..=102 {
+        jb.push(jb_frame(s));
+    }
+    assert_eq!(jb.pop_next_frame(), JitterPlayout::Frame(jb_frame(100)));
+    assert!(!jb.push(jb_frame(60)), "badly late frame must be dropped");
+    assert_eq!(jb.buffered_frames(), 2);
+    assert_eq!(jb.pop_next_frame(), JitterPlayout::Frame(jb_frame(101)));
+    assert_eq!(jb.pop_next_frame(), JitterPlayout::Frame(jb_frame(102)));
+}
+
+#[test]
+fn jitter_stray_far_forward_frame_does_not_reset_and_restart_needs_confirmation() {
+    let mut jb = JitterBuffer::new(3);
+    for s in 100..=102 {
+        jb.push(jb_frame(s));
+    }
+    assert!(!jb.push(jb_frame(900)));
+    assert_eq!(jb.buffered_frames(), 3);
+    jb.push(jb_frame(103)); // in-window frame clears the stray candidate
+    assert!(!jb.push(jb_frame(901)));
+    assert!(!jb.push(jb_frame(902)));
+    assert_eq!(jb.buffered_frames(), 4);
+}
+
+#[test]
+fn jitter_orders_across_u32_wrap() {
+    let mut jb = JitterBuffer::new(3);
+    jb.push(jb_frame(u32::MAX));
+    jb.push(jb_frame(1));
+    jb.push(jb_frame(0));
+    assert_eq!(jb.pop_next_frame(), JitterPlayout::Frame(jb_frame(u32::MAX)));
+    assert_eq!(jb.pop_next_frame(), JitterPlayout::Frame(jb_frame(0)));
+    assert_eq!(jb.pop_next_frame(), JitterPlayout::Frame(jb_frame(1)));
+    // A frame just behind the wrap point is late, not a restart.
+    assert!(!jb.push(jb_frame(u32::MAX - 3)));
+}

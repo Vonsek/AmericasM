@@ -55,6 +55,10 @@ enable_police = true
 # set `true` here for freeroam/sandbox servers that want local SP police active).
 enable_wanted_police = true
 
+# Police scanner and dispatch chatter for players. Off unless you turn it on
+# (server.cfg: `setr police_chatter true`).
+police_chatter = false
+
 # Enable or suppress ambient story/world NPC encounters.
 enable_npc_encounters = true
 
@@ -90,7 +94,7 @@ enable_voice = true
 # Directory containing modular Lua 5.4 resource packages.
 resources_dir = "resources"
 
-# Toggle any of the 20 bundled Lua 5.4 scripts by adding/removing names below
+# Toggle any of the 21 bundled Lua 5.4 scripts by adding/removing names below
 # (or list scripts to skip inside disabled_resources).
 enabled_resources = [
     "americasm-lib",
@@ -113,6 +117,9 @@ enabled_resources = [
     "americasm-death-respawn",
     "americasm-resmon",
     "americasm-queue",
+    "americasm-emotes",
+    "americasm-weaponwheel",
+    "americasm-welcome",
 ]
 
 # Resources listed here are skipped even if present in resources_dir or enabled_resources.
@@ -121,6 +128,10 @@ disabled_resources = []
 [admin]
 # Enable server-authoritative movement & combat anticheat checks.
 enable_anticheat = true
+# Anti-Cheat v2 (log | warn | snapback | kick | ban): impossible speed and teleports are put
+# back (snapback); a player is kicked only after ignoring 3 snapbacks in a row.
+ac_movement_speed = "snapback"
+ac_teleport = "snapback"
 
 # Grant automatic admin privileges to local loopback UDP clients (keep false in production).
 allow_loopback_admin = false
@@ -149,3 +160,20 @@ allow_http_resources = []
 
 # Resources (any api_version) permitted to mutate runtime ACE rules via AddAce / AddPrincipal.
 allow_ace_mutate_resources = ["americasm-permissions"]
+
+# Game characters: in the Creator a player can be any of the game's 2,000+ tested characters
+# (story characters, police, gangs, locals, workers) as well as the four player bodies.
+# false = the four player bodies only.
+[characters]
+game_characters = true
+# Groups only some players may pick: player, story, police, gangs, men, women, workers, other.
+# A locked group needs the permission character.group.<name>, for example with the [ace] rule
+# "group.police character.group.police allow". Empty = every group is open.
+locked_groups = []
+
+# Clothing stores and barbers: the only places a locked character can change clothes, hair or
+# beard. One line per shop: id = "clothing|barber | Name | x, y, z | radius". Both spots below
+# were stood on in-game near Harbor Plaza.
+[shop_zones]
+harbor_clothing_1 = "clothing | Harbor Outfitters | -5284.2, 3466.2, 65.9 | 8"
+harbor_barber_1 = "barber | Back Alley Barber | -5364.0, 3456.1, 66.8 | 8"

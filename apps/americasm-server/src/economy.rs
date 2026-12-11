@@ -88,11 +88,17 @@ pub enum EconomyError {
     InsufficientFunds,
     Overflow,
     InvalidItem(String),
-    StackLimitExceeded { max: u32 },
+    StackLimitExceeded {
+        max: u32,
+    },
     WeightLimitExceeded,
     SelfTransfer,
     InvalidAccount(String),
-    TooManyAccounts { max: usize },
+    TooManyAccounts {
+        max: usize,
+    },
+    /// The change could not be written to `economy.json`; it was undone.
+    Persistence(String),
 }
 
 impl std::fmt::Display for EconomyError {
@@ -107,6 +113,7 @@ impl std::fmt::Display for EconomyError {
             Self::SelfTransfer => write!(f, "cannot transfer funds to yourself"),
             Self::InvalidAccount(name) => write!(f, "invalid account name '{name}'"),
             Self::TooManyAccounts { max } => write!(f, "custom account limit exceeded ({max})"),
+            Self::Persistence(err) => write!(f, "the change could not be saved: {err}"),
         }
     }
 }
@@ -115,7 +122,13 @@ impl std::fmt::Display for EconomyError {
 pub struct EconomyStore {
     accounts: BTreeMap<String, PlayerAccount>,
     path: Option<PathBuf>,
+    /// Set when the file at `path` was damaged at load: saving would replace it with a store
+    /// that is missing its accounts, so every save fails with this message instead.
+    save_blocked: Option<String>,
 }
+
+/// Accounts as they were before a mutation (`None`: did not exist), restored if saving fails.
+type Undo = Option<Vec<(String, Option<PlayerAccount>)>>;
 
 impl Default for EconomyStore {
     fn default() -> Self {
@@ -128,21 +141,87 @@ impl EconomyStore {
         Self {
             accounts: BTreeMap::new(),
             path: None,
+            save_blocked: None,
         }
     }
 
-    /// Loads `economy.json` from `path` (or initializes empty store if file does not exist).
-    pub fn load_or_empty(path: &Path) -> Self {
+    /// Loads `economy.json` from `path`. A missing file is a first run (empty store); an
+    /// unreadable, truncated or otherwise damaged file is an error, never an empty store.
+    pub fn load(path: &Path) -> io::Result<Self> {
         let mut store = Self {
             accounts: BTreeMap::new(),
             path: Some(path.to_path_buf()),
+            save_blocked: None,
         };
-        if let Ok(text) = fs::read_to_string(path) {
-            for acc in parse_economy_json(&text) {
-                store.accounts.insert(acc.cta_id.clone(), acc);
+        let text = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(store),
+            Err(e) => return Err(e),
+        };
+        let accounts =
+            parse_economy_json(&text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        for acc in accounts {
+            store.accounts.insert(acc.cta_id.clone(), acc);
+        }
+        Ok(store)
+    }
+
+    /// Like [`Self::load`], but a damaged file does not stop the caller: it is copied aside,
+    /// logged as an error, and the returned (empty) store refuses every save, so the damaged
+    /// file is never overwritten by an empty or partial one (and every change reports
+    /// [`EconomyError::Persistence`]). Prefer [`Self::load`] at startup.
+    pub fn load_or_empty(path: &Path) -> Self {
+        match Self::load(path) {
+            Ok(store) => store,
+            Err(err) => {
+                let copy = crate::character_store::preserve_damaged_file(path);
+                let msg = format!(
+                    "{} could not be loaded ({err}); saving is disabled so it is not \
+                     overwritten (copy kept at {})",
+                    path.display(),
+                    copy.as_deref()
+                        .map_or_else(|| "<copy failed>".to_owned(), |p| p.display().to_string())
+                );
+                tracing::error!("{msg}");
+                Self {
+                    accounts: BTreeMap::new(),
+                    path: Some(path.to_path_buf()),
+                    save_blocked: Some(msg),
+                }
             }
         }
-        store
+    }
+
+    /// Remembers `keys`' accounts before a mutation (only when changes are saved to a file).
+    fn undo_point(&self, keys: &[&str]) -> Undo {
+        self.path.as_ref()?;
+        Some(
+            keys.iter()
+                .map(|k| ((*k).to_owned(), self.accounts.get(*k).cloned()))
+                .collect(),
+        )
+    }
+
+    /// Saves a mutation. If that fails the mutation is undone and reported, so a change is
+    /// never acknowledged unless it is on disk.
+    fn commit(&mut self, undo: Undo) -> Result<(), EconomyError> {
+        let Some(undo) = undo else {
+            return Ok(());
+        };
+        self.save().map_err(|err| {
+            for (key, acc) in undo {
+                match acc {
+                    Some(acc) => {
+                        self.accounts.insert(key, acc);
+                    }
+                    None => {
+                        self.accounts.remove(&key);
+                    }
+                }
+            }
+            tracing::error!(%err, "economy.json save failed; the change was undone");
+            EconomyError::Persistence(err.to_string())
+        })
     }
 
     /// Initializes a store from pre-loaded accounts (e.g. from SQLite WAL) without sync JSON writes.
@@ -154,6 +233,7 @@ impl EconomyStore {
         Self {
             accounts: map,
             path: None,
+            save_blocked: None,
         }
     }
 
@@ -257,6 +337,7 @@ impl EconomyStore {
         let acct = americasm_scripting::validate_economy_account_name(account)
             .map_err(|_| EconomyError::InvalidAccount(account.to_owned()))?;
         let key = normalize_id(cta_id);
+        let undo = self.undo_point(&[&key]);
         let acc = self
             .accounts
             .entry(key.clone())
@@ -275,7 +356,7 @@ impl EconomyStore {
                 acc.custom_accounts.insert(other.to_owned(), amount);
             }
         }
-        let _ = self.save();
+        self.commit(undo)?;
         Ok(amount)
     }
 
@@ -292,6 +373,7 @@ impl EconomyStore {
         let acct = americasm_scripting::validate_economy_account_name(account)
             .map_err(|_| EconomyError::InvalidAccount(account.to_owned()))?;
         let key = normalize_id(cta_id);
+        let undo = self.undo_point(&[&key]);
         let acc = self
             .accounts
             .entry(key.clone())
@@ -319,7 +401,7 @@ impl EconomyStore {
                 acc.custom_accounts.insert(other.to_owned(), next);
             }
         }
-        let _ = self.save();
+        self.commit(undo)?;
         Ok(next)
     }
 
@@ -336,6 +418,7 @@ impl EconomyStore {
         let acct = americasm_scripting::validate_economy_account_name(account)
             .map_err(|_| EconomyError::InvalidAccount(account.to_owned()))?;
         let key = normalize_id(cta_id);
+        let undo = self.undo_point(&[&key]);
         let acc = self
             .accounts
             .entry(key.clone())
@@ -358,7 +441,7 @@ impl EconomyStore {
                 }
             }
         }
-        let _ = self.save();
+        self.commit(undo)?;
         Ok(next)
     }
 
@@ -380,6 +463,7 @@ impl EconomyStore {
         if from_key == to_key {
             return Err(EconomyError::SelfTransfer);
         }
+        let undo = self.undo_point(&[&from_key, &to_key]);
 
         let from_cur = {
             let acc = self
@@ -440,7 +524,7 @@ impl EconomyStore {
                 }
             }
         }
-        let _ = self.save();
+        self.commit(undo)?;
         Ok((next_from, next_to))
     }
 
@@ -494,7 +578,10 @@ impl EconomyStore {
         if !self.accounts.contains_key(&key) {
             self.accounts
                 .insert(key.clone(), PlayerAccount::new(key.clone()));
-            let _ = self.save();
+            // A fresh default account holds no progress; it is saved with the next change.
+            if let Err(err) = self.save() {
+                tracing::warn!(%err, "economy.json save failed after creating an account");
+            }
         }
         self.accounts
             .entry(key.clone())
@@ -504,6 +591,7 @@ impl EconomyStore {
     /// Adjusts cash by `delta` (positive or negative), enforcing `[0, MAX_BALANCE]`.
     pub fn give_cash(&mut self, cta_id: &str, delta: i64) -> Result<i64, EconomyError> {
         let key = normalize_id(cta_id);
+        let undo = self.undo_point(&[&key]);
         let acc = self
             .accounts
             .entry(key.clone())
@@ -516,7 +604,7 @@ impl EconomyStore {
             return Err(EconomyError::Overflow);
         }
         acc.cash = next;
-        let _ = self.save();
+        self.commit(undo)?;
         Ok(next)
     }
 
@@ -535,6 +623,7 @@ impl EconomyStore {
         if from_key == to_key {
             return Err(EconomyError::SelfTransfer);
         }
+        let undo = self.undo_point(&[&from_key, &to_key]);
 
         let from_cash = self
             .accounts
@@ -561,7 +650,7 @@ impl EconomyStore {
         if let Some(acc) = self.accounts.get_mut(&to_key) {
             acc.cash = next_to;
         }
-        let _ = self.save();
+        self.commit(undo)?;
         Ok((next_from, next_to))
     }
 
@@ -579,6 +668,7 @@ impl EconomyStore {
         }
         let clean_item = validate_item_id(item_id)?;
         let key = normalize_id(cta_id);
+        let undo = self.undo_point(&[&key]);
         let acc = self
             .accounts
             .entry(key.clone())
@@ -608,7 +698,7 @@ impl EconomyStore {
             },
         );
         let remaining = acc.cash;
-        let _ = self.save();
+        self.commit(undo)?;
         Ok(remaining)
     }
 
@@ -618,38 +708,42 @@ impl EconomyStore {
             return false;
         }
         let key = normalize_id(cta_id);
+        let undo = self.undo_point(&[&key]);
         let acc = self
             .accounts
             .entry(key.clone())
             .or_insert_with(|| PlayerAccount::new(key));
         let inserted = acc.weapons.insert(weapon_hash);
-        if inserted {
-            let _ = self.save();
-        }
-        inserted
+        // `false` when the grant could not be saved (it was undone).
+        inserted && self.commit(undo).is_ok()
     }
 
     /// Revokes a weapon hash from `cta_id`'s loadout.
     pub fn revoke_weapon(&mut self, cta_id: &str, weapon_hash: u32) -> bool {
         let key = normalize_id(cta_id);
+        let undo = self.undo_point(&[&key]);
         let removed = self
             .accounts
             .get_mut(&key)
             .is_some_and(|a| a.weapons.remove(&weapon_hash));
-        if removed {
-            let _ = self.save();
-        }
-        removed
+        // `false` when the removal could not be saved (it was undone).
+        removed && self.commit(undo).is_ok()
     }
 
     /// Checks whether `cta_id` is authorized to fire `weapon_hash` (`0` = unarmed always allowed).
+    /// A FiveM weapon hash that was granted covers the game item clients equip for it
+    /// ([`americasm_proto::game_weapons::game_item_for`]), and the other way round.
     pub fn owns_weapon(&self, cta_id: &str, weapon_hash: u32) -> bool {
+        use americasm_proto::game_weapons::game_item_for;
         if weapon_hash == 0 {
             return true;
         }
-        self.accounts
-            .get(&normalize_id(cta_id))
-            .is_some_and(|a| a.weapons.contains(&weapon_hash))
+        let item = game_item_for(weapon_hash);
+        self.accounts.get(&normalize_id(cta_id)).is_some_and(|a| {
+            a.weapons
+                .iter()
+                .any(|&w| w == weapon_hash || game_item_for(w) == item)
+        })
     }
 
     /// Persists all economy accounts atomically to `economy.json`.
@@ -657,14 +751,10 @@ impl EconomyStore {
         let Some(path) = &self.path else {
             return Ok(());
         };
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
+        if let Some(msg) = &self.save_blocked {
+            return Err(io::Error::other(msg.clone()));
         }
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, self.to_json())?;
-        atomic_replace_file(&tmp, path)
+        crate::character_store::atomic_write_file(path, self.to_json().as_bytes())
     }
 
     /// Pure-Rust human-readable JSON serializer (zero external JSON crate).
@@ -713,17 +803,6 @@ impl EconomyStore {
     }
 }
 
-fn atomic_replace_file(tmp: &Path, dest: &Path) -> io::Result<()> {
-    match fs::rename(tmp, dest) {
-        Ok(()) => Ok(()),
-        Err(err) if cfg!(windows) && dest.exists() => {
-            fs::remove_file(dest).map_err(|_| err)?;
-            fs::rename(tmp, dest)
-        }
-        Err(err) => Err(err),
-    }
-}
-
 fn normalize_id(cta_id: &str) -> String {
     cta_id.trim().to_ascii_lowercase()
 }
@@ -763,7 +842,12 @@ fn unquote_json(s: &str) -> String {
     }
 }
 
-fn parse_economy_json(text: &str) -> Vec<PlayerAccount> {
+/// Parses the `economy.json` layout this module writes. The whole document must be valid,
+/// every object must become an account and every known value must parse; anything else is an
+/// error rather than a silently smaller store.
+fn parse_economy_json(text: &str) -> Result<Vec<PlayerAccount>, String> {
+    let objects = crate::character_store::json_object_array_len(text)?;
+    let bad = |key: &str, val: &str| format!("bad value for {key}: {val}");
     let mut out = Vec::new();
     let mut in_obj = false;
     let mut cur = PlayerAccount::new(String::new());
@@ -776,7 +860,10 @@ fn parse_economy_json(text: &str) -> Vec<PlayerAccount> {
             continue;
         }
         if line.starts_with('}') {
-            if in_obj && !cur.cta_id.is_empty() {
+            if in_obj && cur.cta_id.is_empty() {
+                return Err(format!("economy account {} has no cta_id", out.len() + 1));
+            }
+            if in_obj {
                 out.push(cur.clone());
             }
             in_obj = false;
@@ -794,29 +881,24 @@ fn parse_economy_json(text: &str) -> Vec<PlayerAccount> {
         match key.as_str() {
             "cta_id" => cur.cta_id = normalize_id(&unquote_json(val)),
             "cash" => {
-                if let Ok(n) = val.parse::<i64>() {
-                    cur.cash = n.clamp(0, MAX_BALANCE);
-                }
+                let n = val.parse::<i64>().map_err(|_| bad(&key, val))?;
+                cur.cash = n.clamp(0, MAX_BALANCE);
             }
             "bank" => {
-                if let Ok(n) = val.parse::<i64>() {
-                    cur.bank = n.clamp(0, MAX_BALANCE);
-                }
+                let n = val.parse::<i64>().map_err(|_| bad(&key, val))?;
+                cur.bank = n.clamp(0, MAX_BALANCE);
             }
             "max_weight" => {
-                if let Ok(w) = val.parse::<f32>()
-                    && w.is_finite()
-                    && w > 0.0
-                {
+                let w = val.parse::<f32>().map_err(|_| bad(&key, val))?;
+                if w.is_finite() && w > 0.0 {
                     cur.max_weight = w;
                 }
             }
             "weapons" => {
                 let s = unquote_json(val);
                 for tok in s.split(',').filter(|t| !t.is_empty()) {
-                    if let Ok(h) = tok.parse::<u32>()
-                        && h != 0
-                    {
+                    let h = tok.parse::<u32>().map_err(|_| bad(&key, val))?;
+                    if h != 0 {
                         cur.weapons.insert(h);
                     }
                 }
@@ -842,6 +924,8 @@ fn parse_economy_json(text: &str) -> Vec<PlayerAccount> {
                                 unit_weight: wt,
                             },
                         );
+                    } else {
+                        return Err(bad(&key, entry));
                     }
                 }
             }
@@ -852,7 +936,13 @@ fn parse_economy_json(text: &str) -> Vec<PlayerAccount> {
             _ => {}
         }
     }
-    out
+    if out.len() != objects {
+        return Err(format!(
+            "read {} of {objects} economy accounts (unexpected layout)",
+            out.len()
+        ));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -890,10 +980,13 @@ mod tests {
         assert!(!store.owns_weapon(alice, 0x1b06_d571));
         assert!(store.grant_weapon(alice, 0x1b06_d571));
         assert!(store.owns_weapon(alice, 0x1b06_d571));
+        // Clients equip and report the game's pistol item for `WEAPON_PISTOL`.
+        assert!(store.owns_weapon(alice, 0x29eb_8ae0));
+        assert!(!store.owns_weapon(alice, 0x6370_1876));
         assert!(store.owns_weapon(alice, 0)); // unarmed always allowed
 
         // JSON persistence roundtrip.
-        let parsed = parse_economy_json(&store.to_json());
+        let parsed = parse_economy_json(&store.to_json()).unwrap();
         assert_eq!(parsed.len(), 2);
         let a_parsed = parsed.iter().find(|a| a.cta_id == alice).unwrap();
         assert_eq!(a_parsed.cash, 1_000);
@@ -918,5 +1011,88 @@ mod tests {
         let reloaded = EconomyStore::load_or_empty(&tmp);
         assert_eq!(reloaded.get_money(cta, "crypto"), Ok(1_000));
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn failed_save_is_reported_and_undone() {
+        let dir = std::env::temp_dir().join(format!("larp_econ_fail_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("economy.json");
+        let mut store = EconomyStore::load(&path).unwrap();
+        let (alice, bob) = ("cta:alice", "cta:bob");
+        assert_eq!(store.set_money(alice, "bank", 1_000), Ok(1_000));
+        let saved = fs::read_to_string(&path).unwrap();
+
+        // The temporary file cannot be created (a directory is in the way): saves fail.
+        fs::create_dir_all(dir.join("economy.json.tmp")).unwrap();
+        assert!(matches!(
+            store.transfer_money(alice, bob, "bank", 400),
+            Err(EconomyError::Persistence(_))
+        ));
+        assert_eq!(store.get_money(alice, "bank"), Ok(1_000), "debit undone");
+        assert!(store.get(bob).is_none(), "credit undone");
+        assert!(matches!(
+            store.purchase_item(alice, 0, "medkit", 1, 0.5),
+            Err(EconomyError::Persistence(_))
+        ));
+        assert!(store.get(alice).unwrap().items.is_empty());
+        assert!(!store.grant_weapon(alice, 0x1b06_d571));
+        assert!(!store.owns_weapon(alice, 0x1b06_d571));
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            saved,
+            "old file untouched"
+        );
+
+        fs::remove_dir_all(dir.join("economy.json.tmp")).unwrap();
+        assert_eq!(
+            store.transfer_money(alice, bob, "bank", 400),
+            Ok((600, 5_400))
+        );
+        let reloaded = EconomyStore::load(&path).unwrap();
+        assert_eq!(reloaded.get_money(bob, "bank"), Ok(5_400));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn damaged_file_is_never_loaded_as_empty_or_overwritten() {
+        let dir = std::env::temp_dir().join(format!("larp_econ_damaged_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("economy.json");
+        let mut store = EconomyStore::load(&path).unwrap();
+        assert_eq!(store.set_money("cta:a", "cash", 10), Ok(10));
+        assert_eq!(store.set_money("cta:b", "cash", 20), Ok(20));
+        let full = fs::read_to_string(&path).unwrap();
+
+        let cut = &full[..full.len() * 3 / 4];
+        fs::write(&path, cut).unwrap();
+        assert!(EconomyStore::load(&path).is_err(), "strict load refuses it");
+        let mut fallback = EconomyStore::load_or_empty(&path);
+        assert!(fallback.is_empty());
+        assert!(matches!(
+            fallback.set_money("cta:c", "cash", 5),
+            Err(EconomyError::Persistence(_))
+        ));
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            cut,
+            "damaged file kept as is"
+        );
+        assert!(
+            fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .any(|e| e.file_name().to_string_lossy().contains(".damaged-")),
+            "a copy of the damaged file is kept for recovery"
+        );
+
+        fs::write(&path, full.replacen("\"cash\": 10", "\"cash\": ten", 1)).unwrap();
+        assert!(
+            EconomyStore::load(&path).is_err(),
+            "a bad value is damage, not a default"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

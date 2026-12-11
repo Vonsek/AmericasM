@@ -158,7 +158,15 @@ fn attachment_graph_drops_orphans_cleanly() {
 
 #[test]
 fn traffic_light_phase_cross_client_determinism() {
-    let epochs = [0u64, 5_432, 12_000, 14_999, 15_000, 27_500, 1_712_345_678_901];
+    let epochs = [
+        0u64,
+        5_432,
+        12_000,
+        14_999,
+        15_000,
+        27_500,
+        1_712_345_678_901,
+    ];
     for epoch in epochs {
         for group in 0u8..16 {
             let client_a = TrafficLightPhase::from_server_epoch_ms(epoch, group);

@@ -5,7 +5,6 @@
 //! outbound script NetEvents and coalesced State Bag writes.
 
 use std::collections::{BTreeMap, HashMap};
-use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -27,72 +26,8 @@ use americasm_scripting::{
     resource_db_table_prefix,
 };
 
-/// Domain separator for canonical sorted BLAKE3 resource bundle tree digests.
-const RESOURCE_BUNDLE_TREE_DOMAIN: &[u8] = b"AMERICASM-RESOURCE-BUNDLE-TREE-V1\0";
-
-fn collect_bundle_tree_hashes(
-    root: &Path,
-    dir: &Path,
-    out: &mut BTreeMap<String, [u8; 32]>,
-) -> io::Result<()> {
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        let meta = std::fs::symlink_metadata(&path)?;
-        if meta.file_type().is_symlink() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("symlink forbidden inside signed resource bundle: {}", path.display()),
-            ));
-        }
-        let rel = path
-            .strip_prefix(root)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let rel_posix = rel
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy())
-            .collect::<Vec<_>>()
-            .join("/");
-        if rel_posix == "resource.toml.sig.json" || rel_posix == "resource.toml.sig.json.tmp" {
-            continue;
-        }
-        if meta.is_dir() {
-            collect_bundle_tree_hashes(root, &path, out)?;
-        } else if meta.is_file() {
-            let bytes = std::fs::read(&path)?;
-            let digest = blake3::hash(&bytes);
-            out.insert(rel_posix, *digest.as_bytes());
-        }
-    }
-    Ok(())
-}
-
-/// Computes a canonical, domain-separated, sorted byte representation of every file's
-/// relative POSIX path and BLAKE3 digest in `root_dir` (excluding `resource.toml.sig.json`).
-pub fn compute_bundle_tree_manifest_bytes(root_dir: &Path) -> io::Result<Vec<u8>> {
-    let mut entries = BTreeMap::new();
-    collect_bundle_tree_hashes(root_dir, root_dir, &mut entries)?;
-    encode_bundle_tree_entries(&entries)
-}
-
-/// Encodes collected `(relative POSIX path, BLAKE3 digest)` entries in the signed tree format.
-fn encode_bundle_tree_entries(entries: &BTreeMap<String, [u8; 32]>) -> io::Result<Vec<u8>> {
-    if !entries.contains_key("resource.toml") {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "resource.toml missing from resource bundle",
-        ));
-    }
-    let mut out = Vec::with_capacity(RESOURCE_BUNDLE_TREE_DOMAIN.len() + 4 + entries.len() * 64);
-    out.extend_from_slice(RESOURCE_BUNDLE_TREE_DOMAIN);
-    out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
-    for (rel_path, hash) in entries {
-        out.extend_from_slice(&(rel_path.len() as u32).to_le_bytes());
-        out.extend_from_slice(rel_path.as_bytes());
-        out.extend_from_slice(hash);
-    }
-    Ok(out)
-}
+pub use americasm_resources::bundle_tree::compute_bundle_tree_manifest_bytes;
+use americasm_resources::bundle_tree::{collect_bundle_tree_hashes, encode_bundle_tree_entries};
 
 /// Signs the full resource bundle tree in `root_dir` and writes `resource.toml.sig.json`.
 #[cfg_attr(not(test), allow(dead_code))]
@@ -101,8 +36,8 @@ pub fn sign_resource_bundle(
     version: &str,
     signer: &PlayerIdentity,
 ) -> Result<AsiReleaseSignature, String> {
-    let tree_bytes =
-        compute_bundle_tree_manifest_bytes(root_dir).map_err(|e| format!("bundle hash failed: {e}"))?;
+    let tree_bytes = compute_bundle_tree_manifest_bytes(root_dir)
+        .map_err(|e| format!("bundle hash failed: {e}"))?;
     let sig = sign_asi_bytes(&tree_bytes, "resource.toml", version, signer)
         .map_err(|e| format!("bundle sign failed: {e}"))?;
     let sidecar_path = root_dir.join("resource.toml.sig.json");
@@ -150,21 +85,29 @@ fn detect_resource_runtime(bundle: &ResourceBundle) -> Result<ResourceRuntimeKin
             continue;
         }
         if line.starts_with('[') && line.ends_with(']') {
-            in_resource_section = line[1..line.len() - 1].trim().eq_ignore_ascii_case("resource");
+            in_resource_section = line[1..line.len() - 1]
+                .trim()
+                .eq_ignore_ascii_case("resource");
             continue;
         }
         if in_resource_section
             && let Some((k, v)) = line.split_once('=')
             && k.trim().eq_ignore_ascii_case("runtime")
         {
-            let cleaned = v.trim().trim_matches('"').trim_matches('\'').to_ascii_lowercase();
+            let cleaned = v
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .to_ascii_lowercase();
             return match cleaned.as_str() {
                 "" | "lua" => Ok(ResourceRuntimeKind::Lua),
                 "js" | "javascript" => Ok(ResourceRuntimeKind::Js),
                 "wasm" | "webassembly" => Ok(ResourceRuntimeKind::Wasm),
                 other => Err(ScriptError::Runtime {
                     resource: bundle.name().to_owned(),
-                    message: format!("unsupported resource runtime '{other}' (expected lua, js, or wasm)"),
+                    message: format!(
+                        "unsupported resource runtime '{other}' (expected lua, js, or wasm)"
+                    ),
                 }),
             };
         }
@@ -175,7 +118,11 @@ fn detect_resource_runtime(bundle: &ResourceBundle) -> Result<ResourceRuntimeKin
 /// Name a Lua export sees as `GetInvokingResource()` for a cross-runtime call: the calling
 /// JS/WASM resource, or the runtime tag (`@js` / `@wasm`) if the runtime did not name one.
 fn bridge_invoker<'a>(caller: &'a str, runtime_tag: &'a str) -> &'a str {
-    if caller.is_empty() { runtime_tag } else { caller }
+    if caller.is_empty() {
+        runtime_tag
+    } else {
+        caller
+    }
 }
 
 /// Manages discovered/running server resources and their sandboxed Lua 5.4, JS, and WASM VMs.
@@ -226,70 +173,13 @@ impl ResourceManager {
             let wasm_rt = &mut self.wasm_runtime;
             let host = &self.host;
             let runtimes = &self.resource_runtimes;
-            let mut bridge = |caller: &str, target_res: &str, export_name: &str, args: Vec<ScriptValue>| {
-                match runtimes.get(target_res).copied().unwrap_or(ResourceRuntimeKind::Lua) {
-                    ResourceRuntimeKind::Lua => lua_rt.call_export_from(Some(bridge_invoker(caller, "@js")), target_res, export_name, args, host),
-                    ResourceRuntimeKind::Wasm => {
-                        wasm_rt.call_export(target_res, export_name, args, host)
-                    }
-                    ResourceRuntimeKind::Js => Err(ScriptError::ExportNotFound {
-                        resource: target_res.to_owned(),
-                        export: export_name.to_owned(),
-                    }),
-                }
-            };
-            if let Err(e) =
-                self.js_runtime
-                    .dispatch_event_with_bridge(ev, host, Some(&mut bridge))
-                && first_err.is_none()
-            {
-                first_err = Some(e);
-            }
-        }
-
-        {
-            let lua_rt = &mut self.runtime;
-            let js_rt = &mut self.js_runtime;
-            let host = &self.host;
-            let runtimes = &self.resource_runtimes;
-            let mut bridge = |caller: &str, target_res: &str, export_name: &str, args: Vec<ScriptValue>| {
-                match runtimes.get(target_res).copied().unwrap_or(ResourceRuntimeKind::Lua) {
-                    ResourceRuntimeKind::Lua => lua_rt.call_export_from(Some(bridge_invoker(caller, "@wasm")), target_res, export_name, args, host),
-                    ResourceRuntimeKind::Js => {
-                        js_rt.call_export(target_res, export_name, args, host)
-                    }
-                    ResourceRuntimeKind::Wasm => Err(ScriptError::ExportNotFound {
-                        resource: target_res.to_owned(),
-                        export: export_name.to_owned(),
-                    }),
-                }
-            };
-            if let Err(e) =
-                self.wasm_runtime
-                    .dispatch_event_with_bridge(ev, host, Some(&mut bridge))
-                && first_err.is_none()
-            {
-                first_err = Some(e);
-            }
-        }
-
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
-    }
-
-    fn load_into_runtime(&mut self, bundle: &ResourceBundle) -> Result<ResourceRuntimeKind, ScriptError> {
-        let kind = detect_resource_runtime(bundle)?;
-        match kind {
-            ResourceRuntimeKind::Lua => self.runtime.load_resource(bundle, &self.host)?,
-            ResourceRuntimeKind::Js => {
-                let lua_rt = &mut self.runtime;
-                let wasm_rt = &mut self.wasm_runtime;
-                let host = &self.host;
-                let runtimes = &self.resource_runtimes;
-                let mut bridge = |caller: &str, target_res: &str, export_name: &str, args: Vec<ScriptValue>| {
-                    match runtimes.get(target_res).copied().unwrap_or(ResourceRuntimeKind::Lua) {
+            let mut bridge =
+                |caller: &str, target_res: &str, export_name: &str, args: Vec<ScriptValue>| {
+                    match runtimes
+                        .get(target_res)
+                        .copied()
+                        .unwrap_or(ResourceRuntimeKind::Lua)
+                    {
                         ResourceRuntimeKind::Lua => lua_rt.call_export_from(
                             Some(bridge_invoker(caller, "@js")),
                             target_res,
@@ -306,6 +196,93 @@ impl ResourceManager {
                         }),
                     }
                 };
+            if let Err(e) = self
+                .js_runtime
+                .dispatch_event_with_bridge(ev, host, Some(&mut bridge))
+                && first_err.is_none()
+            {
+                first_err = Some(e);
+            }
+        }
+
+        {
+            let lua_rt = &mut self.runtime;
+            let js_rt = &mut self.js_runtime;
+            let host = &self.host;
+            let runtimes = &self.resource_runtimes;
+            let mut bridge =
+                |caller: &str, target_res: &str, export_name: &str, args: Vec<ScriptValue>| {
+                    match runtimes
+                        .get(target_res)
+                        .copied()
+                        .unwrap_or(ResourceRuntimeKind::Lua)
+                    {
+                        ResourceRuntimeKind::Lua => lua_rt.call_export_from(
+                            Some(bridge_invoker(caller, "@wasm")),
+                            target_res,
+                            export_name,
+                            args,
+                            host,
+                        ),
+                        ResourceRuntimeKind::Js => {
+                            js_rt.call_export(target_res, export_name, args, host)
+                        }
+                        ResourceRuntimeKind::Wasm => Err(ScriptError::ExportNotFound {
+                            resource: target_res.to_owned(),
+                            export: export_name.to_owned(),
+                        }),
+                    }
+                };
+            if let Err(e) =
+                self.wasm_runtime
+                    .dispatch_event_with_bridge(ev, host, Some(&mut bridge))
+                && first_err.is_none()
+            {
+                first_err = Some(e);
+            }
+        }
+
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    fn load_into_runtime(
+        &mut self,
+        bundle: &ResourceBundle,
+    ) -> Result<ResourceRuntimeKind, ScriptError> {
+        let kind = detect_resource_runtime(bundle)?;
+        match kind {
+            ResourceRuntimeKind::Lua => self.runtime.load_resource(bundle, &self.host)?,
+            ResourceRuntimeKind::Js => {
+                let lua_rt = &mut self.runtime;
+                let wasm_rt = &mut self.wasm_runtime;
+                let host = &self.host;
+                let runtimes = &self.resource_runtimes;
+                let mut bridge =
+                    |caller: &str, target_res: &str, export_name: &str, args: Vec<ScriptValue>| {
+                        match runtimes
+                            .get(target_res)
+                            .copied()
+                            .unwrap_or(ResourceRuntimeKind::Lua)
+                        {
+                            ResourceRuntimeKind::Lua => lua_rt.call_export_from(
+                                Some(bridge_invoker(caller, "@js")),
+                                target_res,
+                                export_name,
+                                args,
+                                host,
+                            ),
+                            ResourceRuntimeKind::Wasm => {
+                                wasm_rt.call_export(target_res, export_name, args, host)
+                            }
+                            ResourceRuntimeKind::Js => Err(ScriptError::ExportNotFound {
+                                resource: target_res.to_owned(),
+                                export: export_name.to_owned(),
+                            }),
+                        }
+                    };
                 self.js_runtime
                     .load_resource_with_bridge(bundle, host, Some(&mut bridge))?;
             }
@@ -314,7 +291,8 @@ impl ResourceManager {
                     .load_resource_with_bridge(bundle, &self.host, None)?;
             }
         }
-        self.resource_runtimes.insert(bundle.name().to_owned(), kind);
+        self.resource_runtimes
+            .insert(bundle.name().to_owned(), kind);
         Ok(kind)
     }
 
@@ -325,7 +303,11 @@ impl ResourceManager {
             .unwrap_or(ResourceRuntimeKind::Lua);
         match kind {
             ResourceRuntimeKind::Lua => {
-                if self.runtime.unload_resource_with_host(name, &self.host).is_err() {
+                if self
+                    .runtime
+                    .unload_resource_with_host(name, &self.host)
+                    .is_err()
+                {
                     let _ = self.host.dispose_resource(name);
                 }
             }
@@ -380,10 +362,16 @@ impl ResourceManager {
         let sig = AsiReleaseSignature::load_json(&sidecar_path)
             .map_err(|e| fail(format!("failed to load resource.toml.sig.json: {e}")))?;
         let mut entries = BTreeMap::new();
-        collect_bundle_tree_hashes(root_dir, root_dir, &mut entries)
-            .map_err(|e| fail(format!("failed to compute resource bundle tree digest: {e}")))?;
-        let tree_bytes = encode_bundle_tree_entries(&entries)
-            .map_err(|e| fail(format!("failed to compute resource bundle tree digest: {e}")))?;
+        collect_bundle_tree_hashes(root_dir, root_dir, &mut entries).map_err(|e| {
+            fail(format!(
+                "failed to compute resource bundle tree digest: {e}"
+            ))
+        })?;
+        let tree_bytes = encode_bundle_tree_entries(&entries).map_err(|e| {
+            fail(format!(
+                "failed to compute resource bundle tree digest: {e}"
+            ))
+        })?;
         let mut last_err = String::new();
         let mut verified = false;
         for pk in &self.trusted_signing_pubkeys {
@@ -594,7 +582,9 @@ impl ResourceManager {
     }
 
     /// Returns a snapshot of all `(key, value, scope)` ConVars.
-    pub fn convars_scoped_snapshot(&self) -> Vec<(String, String, americasm_scripting::ConVarScope)> {
+    pub fn convars_scoped_snapshot(
+        &self,
+    ) -> Vec<(String, String, americasm_scripting::ConVarScope)> {
         self.host.convars_scoped_snapshot()
     }
 
@@ -610,6 +600,24 @@ impl ResourceManager {
             args: vec![
                 ScriptValue::Int(i64::from(player_id.raw())),
                 ScriptValue::Str(reason.to_owned()),
+            ],
+        });
+    }
+
+    /// Dispatches the server-originated `playerJoining(src, name)` event to all running server
+    /// VMs once a player has fully joined. Like `playerDropped` it uses `source: None`, so clients
+    /// cannot spoof it; the Lua host still sets the `source` global to the player for FiveM-style
+    /// handlers.
+    pub fn dispatch_player_joining(&mut self, player_id: PlayerId, name: &str) {
+        if self.catalog.running().is_empty() {
+            return;
+        }
+        let _ = self.dispatch_event_all(&ScriptEvent {
+            name: "playerJoining".to_owned(),
+            source: None,
+            args: vec![
+                ScriptValue::Int(i64::from(player_id.raw())),
+                ScriptValue::Str(name.to_owned()),
             ],
         });
     }
@@ -717,7 +725,8 @@ impl ResourceManager {
             self.catalog.stop(name);
             return Err(err);
         }
-        if let Err(err) = self.check_and_raise_version_floor(name, &bundle.manifest.resource.version)
+        if let Err(err) =
+            self.check_and_raise_version_floor(name, &bundle.manifest.resource.version)
         {
             self.catalog.stop(name);
             return Err(err);
@@ -766,6 +775,11 @@ impl ResourceManager {
             .collect();
         self.runtime.sync_host_cache(player_map, bag_entries);
         self.runtime.sync_routing_buckets(bucket_map);
+    }
+
+    /// Synchronizes entity owners (net ID -> player) for script `NetworkGetEntityOwner`.
+    pub fn sync_entity_owners(&self, owners: HashMap<u32, PlayerId>) {
+        self.runtime.sync_entity_owners(owners);
     }
 
     /// Synchronizes the monotonic next entity ID hint into the scripting host so `SpawnServerVehicle`
@@ -915,14 +929,23 @@ impl ResourceManager {
             .copied()
             .unwrap_or(ResourceRuntimeKind::Lua);
         match kind {
-            ResourceRuntimeKind::Lua => self.runtime.call_export(resource, export, args, &self.host),
+            ResourceRuntimeKind::Lua => {
+                self.runtime.call_export(resource, export, args, &self.host)
+            }
             ResourceRuntimeKind::Js => {
                 let lua_rt = &mut self.runtime;
                 let wasm_rt = &mut self.wasm_runtime;
                 let host = &self.host;
                 let runtimes = &self.resource_runtimes;
-                let mut bridge = |caller: &str, target_res: &str, export_name: &str, cb_args: Vec<ScriptValue>| {
-                    match runtimes.get(target_res).copied().unwrap_or(ResourceRuntimeKind::Lua) {
+                let mut bridge = |caller: &str,
+                                  target_res: &str,
+                                  export_name: &str,
+                                  cb_args: Vec<ScriptValue>| {
+                    match runtimes
+                        .get(target_res)
+                        .copied()
+                        .unwrap_or(ResourceRuntimeKind::Lua)
+                    {
                         ResourceRuntimeKind::Lua => lua_rt.call_export_from(
                             Some(bridge_invoker(caller, "@js")),
                             target_res,
@@ -939,16 +962,28 @@ impl ResourceManager {
                         }),
                     }
                 };
-                self.js_runtime
-                    .call_export_with_bridge(resource, export, args, host, Some(&mut bridge))
+                self.js_runtime.call_export_with_bridge(
+                    resource,
+                    export,
+                    args,
+                    host,
+                    Some(&mut bridge),
+                )
             }
             ResourceRuntimeKind::Wasm => {
                 let lua_rt = &mut self.runtime;
                 let js_rt = &mut self.js_runtime;
                 let host = &self.host;
                 let runtimes = &self.resource_runtimes;
-                let mut bridge = |caller: &str, target_res: &str, export_name: &str, cb_args: Vec<ScriptValue>| {
-                    match runtimes.get(target_res).copied().unwrap_or(ResourceRuntimeKind::Lua) {
+                let mut bridge = |caller: &str,
+                                  target_res: &str,
+                                  export_name: &str,
+                                  cb_args: Vec<ScriptValue>| {
+                    match runtimes
+                        .get(target_res)
+                        .copied()
+                        .unwrap_or(ResourceRuntimeKind::Lua)
+                    {
                         ResourceRuntimeKind::Lua => lua_rt.call_export_from(
                             Some(bridge_invoker(caller, "@wasm")),
                             target_res,
@@ -965,8 +1000,13 @@ impl ResourceManager {
                         }),
                     }
                 };
-                self.wasm_runtime
-                    .call_export_with_bridge(resource, export, args, host, Some(&mut bridge))
+                self.wasm_runtime.call_export_with_bridge(
+                    resource,
+                    export,
+                    args,
+                    host,
+                    Some(&mut bridge),
+                )
             }
         }
     }
@@ -1066,7 +1106,9 @@ mod tests {
         let mut mgr = ResourceManager::new(&root, LuaSandboxConfig::default());
         mgr.set_signed_resource_policy(true, std::slice::from_ref(&pubkey_hex));
         let _ = mgr.refresh();
-        let started = mgr.start("signed_demo").expect("valid signed bundle must start");
+        let started = mgr
+            .start("signed_demo")
+            .expect("valid signed bundle must start");
         assert_eq!(started, vec!["signed_demo".to_owned()]);
 
         // 2. Tamper with server/main.lua while keeping resource.toml + resource.toml.sig.json intact -> REJECTED!
@@ -1083,7 +1125,8 @@ mod tests {
         );
 
         // 3. Old bypass: signing only resource.toml directly (not the bundle tree) -> REJECTED!
-        let manifest_only = sign_asi_file(&res_dir.join("resource.toml"), "1.0.0", &signer).unwrap();
+        let manifest_only =
+            sign_asi_file(&res_dir.join("resource.toml"), "1.0.0", &signer).unwrap();
         manifest_only
             .save_json(&res_dir.join("resource.toml.sig.json"))
             .unwrap();
@@ -1111,12 +1154,16 @@ mod tests {
         let mut mgr = ResourceManager::new(&root, LuaSandboxConfig::default());
         mgr.set_signed_resource_policy(true, std::slice::from_ref(&pubkey_hex));
         let _ = mgr.refresh();
-        mgr.start("signed_demo").expect("valid signed bundle must start");
-        mgr.restart("signed_demo").expect("untouched signed bundle must restart");
+        mgr.start("signed_demo")
+            .expect("valid signed bundle must start");
+        mgr.restart("signed_demo")
+            .expect("untouched signed bundle must restart");
 
         // Tampered script + restart (audit sig-01) must be refused and leave it stopped.
         std::fs::write(res_dir.join("server/main.lua"), "print('pwned')\n").unwrap();
-        let err = mgr.restart("signed_demo").expect_err("tampered bundle must not hot-reload");
+        let err = mgr
+            .restart("signed_demo")
+            .expect_err("tampered bundle must not hot-reload");
         assert!(err.to_string().contains("verification"), "got {err}");
         assert!(!mgr.catalog().is_running("signed_demo"));
 

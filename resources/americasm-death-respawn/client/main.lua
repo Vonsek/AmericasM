@@ -42,15 +42,54 @@ RegisterCommand("emsrevive", function(_src, args)
     end
 end, false)
 
-RegisterNetEvent("cta:death:downed", function(info)
-    localDowned = true
-    local secs = (type(info) == "table" and tonumber(info.respawnTimerSecs)) or DeathRespawnConfig.respawnTimerSecs
-    local text = "Incapacitated — wait for EMS or type /respawn in " .. tostring(math.floor(secs)) .. "s"
+local respawnAt = nil -- os.time() at which /respawn unlocks while downed
+local shownSecsLeft = nil
+
+local function showDownedText(text)
     if type(lib) == "table" and type(lib.showTextUI) == "function" then
         lib.showTextUI(text, { key = "EMS" })
     elseif ShowHelpText then
         ShowHelpText(text)
     end
+end
+
+-- Redraws the downed prompt only when the whole-second countdown changes.
+local function refreshDownedCountdown()
+    if not localDowned or respawnAt == nil then
+        return
+    end
+    local left = math.max(0, respawnAt - os.time())
+    if left == shownSecsLeft then
+        return
+    end
+    shownSecsLeft = left
+    if left > 0 then
+        showDownedText(string.format(
+            "Incapacitated — wait for EMS or /respawn in %d:%02d",
+            math.floor(left / 60),
+            left % 60
+        ))
+    else
+        showDownedText("Incapacitated — type /respawn to go to the hospital")
+    end
+end
+
+local function clearDownedCountdown()
+    localDowned = false
+    respawnAt = nil
+    shownSecsLeft = nil
+end
+
+RegisterNetEvent("cta:death:downed", function(info)
+    localDowned = true
+    local secs = (type(info) == "table" and tonumber(info.respawnTimerSecs)) or DeathRespawnConfig.respawnTimerSecs
+    respawnAt = os.time() + math.max(0, math.floor(tonumber(secs) or 0))
+    shownSecsLeft = nil
+    refreshDownedCountdown()
+end)
+
+OnTick(function(_dtMs)
+    refreshDownedCountdown()
 end)
 
 RegisterNetEvent("cta:death:emsDistress", function(info)
@@ -75,7 +114,7 @@ RegisterNetEvent("cta:death:emsDistress", function(info)
 end)
 
 RegisterNetEvent("cta:death:revived", function(_info)
-    localDowned = false
+    clearDownedCountdown()
     if type(lib) == "table" and type(lib.hideTextUI) == "function" then
         lib.hideTextUI()
     end
@@ -83,7 +122,7 @@ RegisterNetEvent("cta:death:revived", function(_info)
 end)
 
 RegisterNetEvent("cta:death:respawnAt", function(hosp)
-    localDowned = false
+    clearDownedCountdown()
     if type(lib) == "table" and type(lib.hideTextUI) == "function" then
         lib.hideTextUI()
     end

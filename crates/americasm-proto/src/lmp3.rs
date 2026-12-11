@@ -39,6 +39,10 @@ impl Lmp3Capabilities {
     pub const SCOPE_EVENTS: Self = Self(1 << 4);
     /// Optional zstd frame compression for large reliable bursts.
     pub const ZSTD_FRAMES: Self = Self(1 << 5);
+    /// Combat sync: the server relays every shot to nearby players
+    /// ([`crate::combat_sync::EVENT_REMOTE_SHOT`]) and accepts the client's own health reports
+    /// ([`crate::combat_sync::EVENT_VITALS`]).
+    pub const COMBAT_SYNC: Self = Self(1 << 6);
 
     /// Bitwise union of all capabilities known to this build.
     pub const ALL_KNOWN: Self = Self(
@@ -47,8 +51,18 @@ impl Lmp3Capabilities {
             | Self::OWNERSHIP_EPOCH.0
             | Self::VOICE_DSP_META.0
             | Self::SCOPE_EVENTS.0
-            | Self::ZSTD_FRAMES.0,
+            | Self::ZSTD_FRAMES.0
+            | Self::COMBAT_SYNC.0,
     );
+
+    /// Capabilities this build actually acts on.
+    ///
+    /// 2.0.0 peers advertise [`Self::ALL_KNOWN`] in `__americasm:lmp3:hello` / `ack` although
+    /// only these two change behaviour. The other four bits are therefore burned: a later
+    /// build that implements quantized quaternions, ownership epochs, voice DSP metadata or
+    /// zstd frames must claim a **new** bit, or it will wrongly assume 2.0.0 peers support it.
+    pub const IMPLEMENTED: Self =
+        Self(Self::DELTA_BITPACK.0 | Self::SCOPE_EVENTS.0 | Self::COMBAT_SYNC.0);
 
     /// Constructs capabilities from raw bits, preserving unknown future bits for diagnostics.
     #[inline]
@@ -175,6 +189,7 @@ impl fmt::Display for Lmp3Capabilities {
             (Self::VOICE_DSP_META, "VOICE_DSP_META"),
             (Self::SCOPE_EVENTS, "SCOPE_EVENTS"),
             (Self::ZSTD_FRAMES, "ZSTD_FRAMES"),
+            (Self::COMBAT_SYNC, "COMBAT_SYNC"),
         ];
         let mut first = true;
         for (flag, name) in known {

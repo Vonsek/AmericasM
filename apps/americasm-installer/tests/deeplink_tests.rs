@@ -121,7 +121,11 @@ fn hkcu_protocol_spec_and_isolated_launch_env_forwarding() {
     fs::create_dir_all(&sp_data).unwrap();
     fs::write(bin_dir.join("larp.exe"), b"MZ-stub").unwrap();
     fs::write(game_dir.join("game_scarlett_master.exe"), b"MZ-game").unwrap();
-    fs::write(root.join("game-dir.txt"), game_dir.to_string_lossy().as_bytes()).unwrap();
+    fs::write(
+        root.join("game-dir.txt"),
+        game_dir.to_string_lossy().as_bytes(),
+    )
+    .unwrap();
     fs::write(sp_data.join("sp_save.bin"), b"SP-UNTOUCHED").unwrap();
 
     let sp_hash_before = hash_directory_tree_blake3(&sp_data).unwrap();
@@ -133,7 +137,10 @@ fn hkcu_protocol_spec_and_isolated_launch_env_forwarding() {
         Some("play.americasm.gg:30120")
     );
     assert_eq!(launch.env.get("LARP_MP").map(String::as_str), Some("0"));
-    assert_eq!(launch.env.get("AMERICASM_MP").map(String::as_str), Some("1"));
+    assert_eq!(
+        launch.env.get("AMERICASM_MP").map(String::as_str),
+        Some("1")
+    );
     assert_eq!(launch.env.get("CTA_MP").map(String::as_str), Some("1"));
 
     let sp_hash_after = hash_directory_tree_blake3(&sp_data).unwrap();
@@ -151,12 +158,24 @@ fn protocol_handler_accepts_exactly_one_connect_uri_argument() {
     // What Windows produces when `%1` carries a raw quote: extra flags ride along.
     assert!(
         exact(&v(&[
-            "--connect-uri", "americasm://connect/1.2.3.4",
-            "--target", r"\\evil\share\g", "--pubkey", "aa",
+            "--connect-uri",
+            "americasm://connect/1.2.3.4",
+            "--target",
+            r"\\evil\share\g",
+            "--pubkey",
+            "aa",
         ]))
         .is_err()
     );
-    assert!(exact(&v(&["--target", "x", "--connect-uri", "americasm://connect/1.2.3.4"])).is_err());
+    assert!(
+        exact(&v(&[
+            "--target",
+            "x",
+            "--connect-uri",
+            "americasm://connect/1.2.3.4"
+        ]))
+        .is_err()
+    );
     assert!(exact(&v(&["--connect-uri"])).is_err());
     assert!(exact(&v(&[])).is_err());
     // The URI itself may not carry quotes, whitespace, controls or percent escapes.

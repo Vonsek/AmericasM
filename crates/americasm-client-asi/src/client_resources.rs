@@ -14,8 +14,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -34,8 +35,8 @@ use americasm_scripting::{
     CONVAR_STATE_BAG_PREFIX, ClientWorldOp, ConVarScope, EVENT_RPC_RESPONSE, InMemoryHostApi,
     KvpBridge, KvpValue, LocalPlayerSnapshot, MAX_CLIENT_KVP_BYTES_PER_RESOURCE,
     MAX_CLIENT_KVP_KEYS_PER_RESOURCE, MAX_NUI_CALLBACKS_PER_TICK, OutboundEvent, OwnedKind,
-    ResourceMetrics, ScriptBlip, ScriptError, ScriptEvent, ScriptHostApi, ScriptRuntime,
-    ScriptSide, ScriptValue, ScriptWorldMarker, ScriptWorldText, decode_script_args,
+    OwnedWeapon, ResourceMetrics, ScriptBlip, ScriptError, ScriptEvent, ScriptHostApi,
+    ScriptRuntime, ScriptSide, ScriptValue, ScriptWorldMarker, ScriptWorldText, decode_script_args,
     encode_script_args, validate_kvp_key, validate_kvp_prefix, validate_kvp_resource,
     validate_kvp_value,
 };
@@ -55,6 +56,10 @@ pub struct LocalPlayerNativeState {
     pub health: f32,
     pub in_vehicle: bool,
     pub current_shop: Option<ShopZone>,
+    /// What the weapon wheel lists (`GetOwnedWeapons`).
+    pub weapons: Vec<OwnedWeapon>,
+    /// The item in the hands (0 = empty hands).
+    pub held_weapon: u32,
 }
 
 impl Default for LocalPlayerNativeState {
@@ -65,6 +70,8 @@ impl Default for LocalPlayerNativeState {
             health: 200.0,
             in_vehicle: false,
             current_shop: None,
+            weapons: Vec::new(),
+            held_weapon: 0,
         }
     }
 }
@@ -81,6 +88,100 @@ const MAX_TOTAL_SYNC_BYTES: u64 = 256 * 1024 * 1024;
 const CLIENT_LUA_TICK_INTERVAL: Duration = Duration::from_millis(50);
 const CLIENT_LUA_HARD_BUDGET_US: u64 = 480;
 const CLIENT_LUA_WARN_BUDGET_US: u64 = 250;
+
+// ---------------------------------------------------------------------------
+// Live download progress (for the loading screen)
+// ---------------------------------------------------------------------------
+
+/// What the running download batch is doing, so a long download shows movement on the loading
+/// screen instead of a frozen bar. Written by the resource-sync thread at each file and read by
+/// the game thread through [`live_sync_progress`].
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SyncLiveProgress {
+    /// Files and bytes in the batch; files already in the cache count as done at once.
+    pub files_total: usize,
+    pub files_done: usize,
+    pub bytes_total: u64,
+    pub bytes_done: u64,
+    /// `resource/file` being fetched now and its size; empty between files.
+    pub current: String,
+    pub current_bytes: u64,
+    /// Bytes received from the network in this batch (cached files add nothing), for the speed.
+    pub net_bytes: u64,
+}
+
+static LIVE_SYNC: Mutex<Option<SyncLiveProgress>> = Mutex::new(None);
+/// Generation of the last batch the sync worker finished; `u64::MAX` before the first.
+static SYNC_DONE_GENERATION: AtomicU64 = AtomicU64::new(u64::MAX);
+/// Bytes of the current file received so far, bumped by the HTTP read loops.
+static LIVE_FILE_RECEIVED: AtomicU64 = AtomicU64::new(0);
+
+/// The running batch's progress, with the part of the current file received so far counted in
+/// `bytes_done`. `None` before the first batch.
+pub fn live_sync_progress() -> Option<SyncLiveProgress> {
+    let mut p = LIVE_SYNC.lock().ok()?.clone()?;
+    let got = LIVE_FILE_RECEIVED.load(Ordering::Relaxed);
+    p.net_bytes = p.net_bytes.saturating_add(got);
+    if !p.current.is_empty() {
+        p.bytes_done = p
+            .bytes_done
+            .saturating_add(got.min(p.current_bytes))
+            .min(p.bytes_total);
+    }
+    Some(p)
+}
+
+fn live_update(f: impl FnOnce(&mut SyncLiveProgress)) {
+    if let Ok(mut guard) = LIVE_SYNC.lock() {
+        f(guard.get_or_insert_with(SyncLiveProgress::default));
+    }
+}
+
+fn live_close_file(p: &mut SyncLiveProgress) {
+    if !p.current.is_empty() {
+        p.files_done = (p.files_done + 1).min(p.files_total);
+        p.bytes_done = p
+            .bytes_done
+            .saturating_add(p.current_bytes)
+            .min(p.bytes_total);
+        p.current.clear();
+        p.current_bytes = 0;
+    }
+}
+
+/// Starts a batch of `files` files holding `bytes` bytes.
+fn live_begin_batch(files: usize, bytes: u64) {
+    LIVE_FILE_RECEIVED.store(0, Ordering::Relaxed);
+    live_update(|p| {
+        *p = SyncLiveProgress {
+            files_total: files,
+            bytes_total: bytes,
+            ..SyncLiveProgress::default()
+        };
+    });
+}
+
+/// Moves on to the next file; the previous one counts as done.
+fn live_begin_file(resource: &str, path: &str, bytes: u64) {
+    let got = LIVE_FILE_RECEIVED.swap(0, Ordering::Relaxed);
+    live_update(|p| {
+        p.net_bytes = p.net_bytes.saturating_add(got);
+        live_close_file(p);
+        p.current = format!("{resource}/{path}");
+        p.current_bytes = bytes;
+    });
+}
+
+/// Ends the batch: every file counts as handled (failures are reported per resource).
+fn live_end_batch() {
+    let got = LIVE_FILE_RECEIVED.swap(0, Ordering::Relaxed);
+    live_update(|p| {
+        p.net_bytes = p.net_bytes.saturating_add(got);
+        live_close_file(p);
+        p.files_done = p.files_total;
+        p.bytes_done = p.bytes_total;
+    });
+}
 
 pub fn verify_authenticated_asset_bytes(
     auth_manifests: &AuthenticatedManifestMap,
@@ -174,15 +275,22 @@ pub struct ClientScriptFlush {
 pub struct ClientResourceManager {
     runtime: LuaScriptRuntime,
     host: InMemoryHostApi,
+    /// Which engine ground probe `GetGroundZAt` uses (see `ensure_ground_probe`).
+    ground_probe_key: Option<(usize, usize)>,
     vfs: MountTable,
     vfs_cache: Option<ResourceCacheStore>,
     nui: NuiManager,
     nui_attached_hwnd: usize,
     nui_attached_dir: Option<PathBuf>,
+    /// The last failed attach (window, profile dir, when to try again, failures so far). Only a
+    /// live attachment is cached in `nui_attached_*`; a failure is retried with backoff.
+    nui_attach_retry: Option<(usize, PathBuf, Instant, u32)>,
     shared_bundles: Arc<RwLock<BTreeMap<String, ResourceBundle>>>,
     active_bundles: BTreeMap<String, ResourceBundle>,
     last_auth_manifest: AuthenticatedManifestMap,
     asset_http_addr: Option<SocketAddr>,
+    /// The game server this session's resources come from (for the advertised asset port).
+    server_udp_addr: Option<SocketAddr>,
     cache_dir: PathBuf,
     profile: ServerProfile,
     generation: u64,
@@ -194,6 +302,14 @@ pub struct ClientResourceManager {
     cached_hit_count: usize,
     pending_notifications: Vec<String>,
     pending_help_text: Option<String>,
+    /// A stopped resource took the NUI focus with it: the next flush tells the overlay.
+    nui_focus_released: bool,
+    /// Server events a resource sent from its start handlers, sent with the next flush.
+    pending_server_events: Vec<(String, Vec<u8>)>,
+    /// Engine-loadable stream files of loaded resources, for [`crate::engine_stream`].
+    pending_stream_plans: Vec<crate::engine_stream::StreamPlan>,
+    /// Resources of this connection that did not download or start, with the first reason.
+    failed_resources: BTreeMap<String, String>,
 }
 
 impl Default for ClientResourceManager {
@@ -213,15 +329,18 @@ impl ClientResourceManager {
         Self {
             runtime: LuaScriptRuntime::new(ScriptSide::Client, sandbox),
             host: InMemoryHostApi::new(),
+            ground_probe_key: None,
             vfs: MountTable::new(),
             vfs_cache: None,
             nui: NuiManager::new_headless(),
             nui_attached_hwnd: 0,
             nui_attached_dir: None,
+            nui_attach_retry: None,
             shared_bundles: Arc::new(RwLock::new(BTreeMap::new())),
             active_bundles: BTreeMap::new(),
             last_auth_manifest: BTreeMap::new(),
             asset_http_addr: None,
+            server_udp_addr: None,
             cache_dir: PathBuf::new(),
             profile: ServerProfile::default(),
             generation: 0,
@@ -233,7 +352,17 @@ impl ClientResourceManager {
             cached_hit_count: 0,
             pending_notifications: Vec::new(),
             pending_help_text: None,
+            nui_focus_released: false,
+            pending_server_events: Vec::new(),
+            pending_stream_plans: Vec::new(),
+            failed_resources: BTreeMap::new(),
         }
+    }
+
+    /// Stream files of resources loaded since the last call (engine registration happens on the
+    /// main thread once the world is up; see [`crate::engine_stream`]).
+    pub fn take_stream_plans(&mut self) -> Vec<crate::engine_stream::StreamPlan> {
+        std::mem::take(&mut self.pending_stream_plans)
     }
 
     pub fn loaded_count(&self) -> usize {
@@ -248,6 +377,54 @@ impl ClientResourceManager {
     /// Returns `true` while a background BLAKE3 resource sync batch is actively downloading.
     pub fn is_syncing(&self) -> bool {
         self.syncing
+    }
+
+    /// The running batch has finished downloading and waits to be applied: that happens on the
+    /// next in-world tick (`poll_and_tick`), which does not run on the loading screen.
+    pub fn sync_downloaded(&self) -> bool {
+        self.syncing && SYNC_DONE_GENERATION.load(Ordering::Acquire) == self.generation
+    }
+
+    /// Files across the server's resource list (with the resource count, a change means the list
+    /// is still arriving).
+    pub fn manifest_file_count(&self) -> usize {
+        self.last_auth_manifest.values().map(BTreeMap::len).sum()
+    }
+
+    /// Resources in the server's list that are not running, with why (`"did not start"` when no
+    /// download error was seen). Only meaningful while nothing is downloading.
+    pub fn failed_resources(&self) -> Vec<(String, String)> {
+        self.last_auth_manifest
+            .keys()
+            .filter(|name| !self.active_bundles.contains_key(*name))
+            .map(|name| {
+                let why = self
+                    .failed_resources
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_else(|| "did not start".to_owned());
+                (name.clone(), why)
+            })
+            .collect()
+    }
+
+    /// Fetches every resource that is not running again on the next sync (the loading screen's
+    /// Retry). Running resources are left alone.
+    pub fn retry_failed(&mut self) {
+        let missing: Vec<String> = self
+            .last_auth_manifest
+            .keys()
+            .filter(|name| !self.active_bundles.contains_key(*name))
+            .cloned()
+            .collect();
+        for name in &missing {
+            self.last_auth_manifest.remove(name);
+        }
+        self.failed_resources.clear();
+        crate::diag_log::log(
+            "resource_sync_retry",
+            &format!("resources={}", missing.join(",")),
+        );
     }
 
     pub fn loaded_resources(&self) -> Vec<String> {
@@ -303,10 +480,16 @@ impl ClientResourceManager {
         self.host.world_texts()
     }
 
+    /// Returns the `RegisterKeyMapping` entries of the loaded client resources.
+    pub fn script_key_mappings(&self) -> Vec<americasm_scripting::ScriptKeyMapping> {
+        self.host.key_mappings()
+    }
+
     /// Updates the current tick's edge-triggered gameplay control state and focus suppression flag
     /// consulted by client Lua `IsControlJustPressed(controlName)`.
     pub fn set_control_input_state(&self, pressed: BTreeSet<String>, suppressed: bool) {
-        self.host.set_control_input_state(pressed.clone(), suppressed);
+        self.host
+            .set_control_input_state(pressed.clone(), suppressed);
         self.runtime.sync_control_input_state(pressed, suppressed);
     }
 
@@ -356,19 +539,29 @@ impl ClientResourceManager {
         {
             return self.nui_attached_hwnd != 0;
         }
+        let now = Instant::now();
+        if let Some((hwnd, dir, retry_at, _)) = &self.nui_attach_retry
+            && *hwnd == parent_hwnd
+            && *dir == nui_cache_dir
+            && now < *retry_at
+        {
+            return false;
+        }
         if self.nui_attached_hwnd != 0
             && self.nui_attached_dir.as_deref() != Some(nui_cache_dir.as_path())
         {
             // Another server's profile: close the old browser before opening the new one.
             self.nui.detach_live_webview2();
+            self.nui_attached_hwnd = 0;
+            self.nui_attached_dir = None;
         }
-        self.nui_attached_hwnd = parent_hwnd;
-        self.nui_attached_dir = Some(nui_cache_dir.clone());
+        let requested_dir = nui_cache_dir.clone();
         // The WebView2 user-data folder receives a full browser profile: SP-isolation guard it.
         let nui_cache_dir = match crate::sp_isolation::guard_mp_write_path(&nui_cache_dir) {
             Ok(p) => p,
             Err(e) => {
                 crate::diag_log::log("nui_attach", &format!("nui-cache path rejected: {e}"));
+                self.note_nui_attach_failure(parent_hwnd, requested_dir, now);
                 return false;
             }
         };
@@ -393,7 +586,27 @@ impl ClientResourceManager {
                 self.nui.last_attach_detail(),
             ),
         );
+        if attached {
+            self.nui_attached_hwnd = parent_hwnd;
+            self.nui_attached_dir = Some(requested_dir);
+            self.nui_attach_retry = None;
+        } else {
+            self.note_nui_attach_failure(parent_hwnd, requested_dir, now);
+        }
         attached
+    }
+
+    /// Schedules the next attach attempt for a window and profile that just failed: 2 s, then
+    /// doubling up to a minute, so a transient WebView2 fault heals without retrying every tick.
+    fn note_nui_attach_failure(&mut self, hwnd: usize, dir: PathBuf, now: Instant) {
+        let failures = match &self.nui_attach_retry {
+            Some((h, d, _, n)) if *h == hwnd && *d == dir => n.saturating_add(1),
+            _ => 1,
+        };
+        let backoff = Duration::from_secs(2)
+            .saturating_mul(1 << failures.saturating_sub(1).min(5))
+            .min(Duration::from_secs(60));
+        self.nui_attach_retry = Some((hwnd, dir, now + backoff, failures));
     }
 
     /// Forwards `WM_SIZE` / `WM_MOVE` dimensions to [`NuiManager::resize`].
@@ -427,7 +640,7 @@ impl ClientResourceManager {
         {
             let _ = self.host.dispose_resource(name);
         }
-        let _ = self.nui.unregister_resource(name);
+        let focus_released = self.nui.unregister_resource(name);
         if let Some(cache) = &mut self.vfs_cache {
             self.vfs.unmount_resource_with_cache(name, cache);
         } else {
@@ -438,6 +651,7 @@ impl ClientResourceManager {
             guard.remove(name);
         }
         let _ = self.drain_flush();
+        self.nui_focus_released |= focus_released;
     }
 
     /// Handles a server-originated `cta:resource_stopped` event by deterministically stopping and
@@ -445,7 +659,11 @@ impl ClientResourceManager {
     pub fn handle_resource_stopped(&mut self, resource: &str) -> bool {
         let was_tracked = self.last_auth_manifest.remove(resource).is_some()
             || self.active_bundles.contains_key(resource)
-            || self.runtime.loaded_resources().iter().any(|r| r == resource);
+            || self
+                .runtime
+                .loaded_resources()
+                .iter()
+                .any(|r| r == resource);
         if was_tracked {
             self.unload_resource(resource);
             crate::diag_log::log("resource_stopped_live", &format!("resource={resource}"));
@@ -508,6 +726,7 @@ impl ClientResourceManager {
         self.unload_all();
         let asset_addr = resolve_asset_http_addr(server_udp_addr);
         self.asset_http_addr = Some(asset_addr);
+        self.server_udp_addr = Some(server_udp_addr);
         // SP-isolation guard: a rejected path leaves `cache_dir` empty, which disables resource
         // sync and every later `ResourceCacheStore::open` on it.
         let cache_dir = match crate::sp_isolation::guard_mp_write_path(&cache_dir) {
@@ -532,6 +751,7 @@ impl ClientResourceManager {
         self.cache_dir = cache_dir;
         self.profile = profile;
         self.last_auth_manifest.clear();
+        self.failed_resources.clear();
         self.generation = self.generation.wrapping_add(1);
         crate::diag_log::log("resource_sync_arm", &format!("asset_http={asset_addr}"));
     }
@@ -540,10 +760,42 @@ impl ClientResourceManager {
     ///
     /// Every write is strictly validated through `crate::sp_isolation::guard_mp_write_path`
     /// so SP `data\` can NEVER be touched.
+    /// Attaches the engine's ground probe behind client `GetGroundZAt` once (`key` identifies it:
+    /// the game base and the probe's address).
+    pub fn ensure_ground_probe(
+        &mut self,
+        key: (usize, usize),
+        probe: impl Fn(f32, f32) -> Option<f32> + Send + Sync + 'static,
+    ) {
+        if self.ground_probe_key == Some(key) {
+            return;
+        }
+        self.ground_probe_key = Some(key);
+        self.runtime.set_ground_probe(Some(Arc::new(probe)));
+    }
+
     pub fn configure_kvp_dir(&mut self, kvp_dir: PathBuf) {
         let store: Arc<dyn KvpBridge> = Arc::new(ClientJsonKvpStore::new(kvp_dir));
         self.host.set_kvp_bridge(Some(store.clone()));
         self.runtime.set_kvp_bridge(Some(store));
+    }
+
+    /// Uses the resource HTTP port the server advertised (custom `asset_http_bind`) instead of
+    /// the UDP port + 2 guess. The `AMERICASM_ASSET_HTTP` override still wins.
+    pub fn note_advertised_asset_port(&mut self, advertised: Option<&BagValue>) {
+        let Some(server) = self.server_udp_addr else {
+            return;
+        };
+        if asset_http_env_override().is_some() {
+            return;
+        }
+        let Some(addr) = advertised_asset_http_addr(server, advertised) else {
+            return;
+        };
+        if self.asset_http_addr != Some(addr) {
+            crate::diag_log::log("resource_sync_arm", &format!("asset_http={addr} (advertised)"));
+            self.asset_http_addr = Some(addr);
+        }
     }
 
     pub fn sync_from_authenticated_manifests(&mut self, auth_manifests: &AuthenticatedManifestMap) {
@@ -622,6 +874,7 @@ impl ClientResourceManager {
                     while let Ok(newer) = job_rx.try_recv() {
                         job = newer;
                     }
+                    let generation = job.generation;
                     let res = run_sync_job(
                         job.asset_addr,
                         job.cache_dir,
@@ -630,6 +883,7 @@ impl ClientResourceManager {
                         job.auth_manifests,
                         job.keep_hashes,
                     );
+                    SYNC_DONE_GENERATION.store(generation, Ordering::Release);
                     if res_tx.send(res).is_err() {
                         break;
                     }
@@ -660,6 +914,7 @@ impl ClientResourceManager {
             guard.clear();
         }
         self.last_auth_manifest.clear();
+        self.failed_resources.clear();
         self.last_lua_tick = None;
     }
 
@@ -736,7 +991,10 @@ impl ClientResourceManager {
                 &self.host,
             ) {
                 Ok((ok, json)) => (ok, json),
-                Err(_) => (false, r#"{"ok":false,"error":"dispatch_failed"}"#.to_owned()),
+                Err(_) => (
+                    false,
+                    r#"{"ok":false,"error":"dispatch_failed"}"#.to_owned(),
+                ),
             };
             let _ = self
                 .nui
@@ -747,6 +1005,25 @@ impl ClientResourceManager {
         let mut flush = self.drain_flush();
         flush.nui_callbacks_processed = nui_callbacks_processed;
         flush
+    }
+
+    /// Fires a client-local event (no source player) at every loaded client resource, for
+    /// built-in client state changes such as `americasm:photoMode`.
+    pub fn dispatch_local_event(
+        &mut self,
+        name: &str,
+        args: Vec<ScriptValue>,
+    ) -> ClientScriptFlush {
+        if self.active_bundles.is_empty() {
+            return ClientScriptFlush::default();
+        }
+        let ev = ScriptEvent {
+            name: name.to_owned(),
+            source: None,
+            args,
+        };
+        let _ = self.runtime.dispatch_event(&ev, &self.host);
+        self.drain_flush()
     }
 
     pub fn dispatch_server_net_event(
@@ -782,12 +1059,9 @@ impl ClientResourceManager {
                 && let Ok(req_id) = u32::try_from(*req_i64)
             {
                 let res_val = args.get(2).cloned().unwrap_or(ScriptValue::Null);
-                let _ = self.runtime.dispatch_server_callback_response(
-                    req_id,
-                    *ok,
-                    res_val,
-                    &self.host,
-                );
+                let _ = self
+                    .runtime
+                    .dispatch_server_callback_response(req_id, *ok, res_val, &self.host);
             }
             return self.drain_flush();
         }
@@ -824,8 +1098,23 @@ impl ClientResourceManager {
     fn apply_sync_batch(&mut self, batch: SyncBatchResult) {
         self.downloaded_count = self.downloaded_count.saturating_add(batch.downloaded_files);
         self.cached_hit_count = self.cached_hit_count.saturating_add(batch.cached_hits);
+        // Why each resource of the batch failed, for the loading screen ("res: why"; an error
+        // without a resource name applies to all of them).
+        let mut failed: BTreeMap<String, String> = BTreeMap::new();
         for err in &batch.errors {
             crate::diag_log::log("resource_sync_warn", err);
+            match err.split_once(": ") {
+                Some((res, why)) if batch.verified_auth.contains_key(res) => {
+                    failed
+                        .entry(res.to_owned())
+                        .or_insert_with(|| why.to_owned());
+                }
+                _ => {
+                    for res in batch.verified_auth.keys() {
+                        failed.entry(res.clone()).or_insert_with(|| err.clone());
+                    }
+                }
+            }
         }
         let mut loaded_names = Vec::new();
         for bundle in batch.bundles {
@@ -854,17 +1143,28 @@ impl ClientResourceManager {
             if !valid {
                 continue;
             }
-            if self.load_verified_bundle(bundle).is_ok() {
-                loaded_names.push(name);
+            match self.load_verified_bundle(bundle) {
+                Ok(()) => loaded_names.push(name),
+                Err(e) => {
+                    failed.entry(name).or_insert(e);
+                }
+            }
+        }
+        for name in batch.verified_auth.keys() {
+            if self.active_bundles.contains_key(name) {
+                self.failed_resources.remove(name);
+            } else if let Some(why) = failed.remove(name) {
+                self.failed_resources.insert(name.clone(), why);
             }
         }
         crate::diag_log::log(
             "resource_sync_ready",
             &format!(
-                "loaded={} downloaded={} cached={} names=[{}]",
+                "loaded={} downloaded={} cached={} nui_frames={} names=[{}]",
                 self.active_bundles.len(),
                 batch.downloaded_files,
                 batch.cached_hits,
+                self.nui.mounted_frames().len(),
                 loaded_names.join(",")
             ),
         );
@@ -941,6 +1241,31 @@ impl ClientResourceManager {
                     }
                 }
             }
+            let mut engine_files: Vec<crate::engine_stream::StreamFile> = bundle
+                .files
+                .values()
+                .filter(|f| f.kind == FileKind::StreamAsset)
+                .filter(|f| {
+                    let base = f.rel_path.rsplit('/').next().unwrap_or(&f.rel_path);
+                    crate::engine_stream::is_engine_stream_file(base)
+                        || crate::engine_stream::is_gta5_stream_file(base)
+                })
+                .map(|f| crate::engine_stream::StreamFile {
+                    rel_path: f.rel_path.clone(),
+                    source: f.disk_path.clone(),
+                    blake3_hex: f.blake3_hex.clone(),
+                    size_bytes: f.size_bytes,
+                })
+                .collect();
+            if !engine_files.is_empty() {
+                engine_files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+                self.pending_stream_plans.retain(|p| p.resource != name);
+                self.pending_stream_plans
+                    .push(crate::engine_stream::StreamPlan {
+                        resource: name.clone(),
+                        files: engine_files,
+                    });
+            }
         }
 
         let has_scripts = !bundle.manifest.scripts.shared.is_empty()
@@ -979,19 +1304,6 @@ impl ClientResourceManager {
                     let _ = self.host.dispose_resource(&name);
                     e.to_string()
                 })?;
-            let _ = self.runtime.dispatch_event(
-                &ScriptEvent {
-                    name: "onClientResourceStart".to_owned(),
-                    source: None,
-                    args: vec![ScriptValue::Str(name.clone())],
-                },
-                &self.host,
-            );
-            let startup = self.drain_flush();
-            self.pending_notifications.extend(startup.notifications);
-            if let Some(h) = startup.help_text {
-                self.pending_help_text = Some(h);
-            }
         }
         let nui_allowed =
             bundle.manifest.resource.api_version < 2 || bundle.manifest.capabilities.nui;
@@ -1015,7 +1327,34 @@ impl ClientResourceManager {
             let _ = self
                 .host
                 .register_owned_handle(&name, OwnedKind::NuiFrame(name.clone()));
-            let _ = self.nui.mount_frame(&name, &url, layer);
+            if let Err(e) = self.nui.mount_frame(&name, &url, layer) {
+                crate::diag_log::log(
+                    "nui_mount_err",
+                    &format!("resource={name} url={url} err={e}"),
+                );
+            }
+        }
+
+        // Start events run after the resource's NUI frame exists so start-time `SendNUIMessage`
+        // calls reach it. Bundled client scripts listen for the shared `onResourceStart` name
+        // (same as the server side); `onClientResourceStart` is kept for FiveM-style scripts.
+        if has_scripts {
+            for event in ["onClientResourceStart", "onResourceStart"] {
+                let _ = self.runtime.dispatch_event(
+                    &ScriptEvent {
+                        name: event.to_owned(),
+                        source: None,
+                        args: vec![ScriptValue::Str(name.clone())],
+                    },
+                    &self.host,
+                );
+            }
+            let startup = self.drain_flush();
+            self.pending_notifications.extend(startup.notifications);
+            self.pending_server_events.extend(startup.server_events);
+            if let Some(h) = startup.help_text {
+                self.pending_help_text = Some(h);
+            }
         }
         Ok(())
     }
@@ -1027,11 +1366,7 @@ impl ClientResourceManager {
         shop_zones: &[ShopZone],
         local_native: Option<&LocalPlayerNativeState>,
     ) {
-        let local_pid = players
-            .keys()
-            .next()
-            .copied()
-            .unwrap_or(PlayerId::SERVER);
+        let local_pid = players.keys().next().copied().unwrap_or(PlayerId::SERVER);
         let player_map: HashMap<PlayerId, [f32; 3]> =
             players.iter().map(|(&id, &p)| (id, p)).collect();
         self.host.set_player_snapshot(players);
@@ -1066,6 +1401,8 @@ impl ClientResourceManager {
                 health: lp.health,
                 in_vehicle: lp.in_vehicle,
                 current_shop_zone: lp.current_shop.clone(),
+                weapons: lp.weapons.clone(),
+                held_weapon: lp.held_weapon,
             };
             self.host.set_local_player_snapshot(snap.clone());
             self.runtime.sync_local_player_snapshot(snap);
@@ -1084,6 +1421,7 @@ impl ClientResourceManager {
             logs: self.host.drain_logs(),
             notifications: std::mem::take(&mut self.pending_notifications),
             help_text: self.pending_help_text.take(),
+            server_events: std::mem::take(&mut self.pending_server_events),
             ..Default::default()
         };
         for notice in self.host.drain_hud_notices() {
@@ -1153,7 +1491,7 @@ impl ClientResourceManager {
                 .nui
                 .send_nui_message_to(&msg.resource, &msg.payload_json);
         }
-        let mut focus_changed = false;
+        let mut focus_changed = std::mem::take(&mut self.nui_focus_released);
         for upd in self.host.drain_nui_focus_updates() {
             self.nui
                 .set_nui_focus_for(&upd.resource, upd.has_focus, upd.has_cursor);
@@ -1211,16 +1549,37 @@ pub fn sanitize_hud_text(raw: &str, max_chars: usize) -> String {
 }
 
 pub fn resolve_asset_http_addr(server_udp_addr: SocketAddr) -> SocketAddr {
-    if let Ok(raw) =
-        std::env::var("AMERICASM_ASSET_HTTP").or_else(|_| std::env::var("LARP_MP_ASSET_HTTP"))
-        && let Ok(parsed) = raw.trim().parse::<SocketAddr>()
-    {
-        return parsed;
+    asset_http_env_override().unwrap_or_else(|| {
+        SocketAddr::new(
+            server_udp_addr.ip(),
+            server_udp_addr.port().saturating_add(2),
+        )
+    })
+}
+
+/// Global bag in which the server advertises the port its resource HTTP server is bound to.
+pub const ASSET_HTTP_PORT_BAG: &str = "__americasm:asset_http_port";
+
+fn asset_http_env_override() -> Option<SocketAddr> {
+    let raw = std::env::var("AMERICASM_ASSET_HTTP")
+        .or_else(|_| std::env::var("LARP_MP_ASSET_HTTP"))
+        .ok()?;
+    raw.trim().parse::<SocketAddr>().ok()
+}
+
+/// The resource HTTP address a server advertises in [`ASSET_HTTP_PORT_BAG`]: its own address
+/// with the advertised port. `None` (keep the default, UDP port + 2) when the bag is missing,
+/// malformed or 0 (the server runs no resource HTTP server).
+pub fn advertised_asset_http_addr(
+    server_udp_addr: SocketAddr,
+    advertised: Option<&BagValue>,
+) -> Option<SocketAddr> {
+    match advertised {
+        Some(BagValue::Int(p)) if (1..=65_535).contains(p) => {
+            Some(SocketAddr::new(server_udp_addr.ip(), *p as u16))
+        }
+        _ => None,
     }
-    SocketAddr::new(
-        server_udp_addr.ip(),
-        server_udp_addr.port().saturating_add(2),
-    )
 }
 
 /// BLAKE3 hashes of every file (own files and resolved imports) of `bundles`.
@@ -1279,6 +1638,13 @@ fn run_sync_job(
     }
     let mut cumulative_bytes: u64 = 0;
     let mut vram_budget = ResourceVramBudgetTracker::default();
+    live_begin_batch(
+        auth_manifests.values().map(BTreeMap::len).sum(),
+        auth_manifests
+            .values()
+            .flat_map(BTreeMap::values)
+            .fold(0u64, |acc, &(_, size)| acc.saturating_add(size)),
+    );
 
     for (res_name, auth_files) in &auth_manifests {
         if auth_files.len() > MAX_FILES_PER_RESOURCE {
@@ -1299,16 +1665,28 @@ fn run_sync_job(
         let mut res_ok = true;
 
         for (raw_path, &(expected_blake3, expected_size)) in auth_files {
+            live_begin_file(res_name, raw_path, expected_size);
             if cumulative_bytes.saturating_add(expected_size) > MAX_TOTAL_SYNC_BYTES {
+                result.errors.push(format!(
+                    "{res_name}: over the {} MB download limit",
+                    MAX_TOTAL_SYNC_BYTES / (1024 * 1024)
+                ));
                 res_ok = false;
                 break;
             }
             cumulative_bytes = cumulative_bytes.saturating_add(expected_size);
             let Ok(norm_path) = validate_relative_path(raw_path) else {
+                result
+                    .errors
+                    .push(format!("{res_name}: file path not allowed: {raw_path}"));
                 res_ok = false;
                 continue;
             };
             if expected_size as usize > MAX_ASSET_BYTES {
+                result.errors.push(format!(
+                    "{res_name}: {norm_path} is over the {} MB file limit",
+                    MAX_ASSET_BYTES / (1024 * 1024)
+                ));
                 res_ok = false;
                 continue;
             }
@@ -1336,16 +1714,21 @@ fn run_sync_job(
                 (p, bytes)
             } else {
                 let url_path = format!("/asset/{expected_hex}");
-                let fetch = if is_stream_asset {
-                    http_get_with_range_resume(
-                        asset_addr,
-                        &url_path,
-                        expected_size as usize,
-                        MAX_ASSET_BYTES,
-                    )
-                } else {
-                    http_get_bounded(asset_addr, &url_path, MAX_ASSET_BYTES)
-                };
+                let fetch = fetch_with_throttle_retry(
+                    || {
+                        if is_stream_asset {
+                            http_get_with_range_resume(
+                                asset_addr,
+                                &url_path,
+                                expected_size as usize,
+                                MAX_ASSET_BYTES,
+                            )
+                        } else {
+                            http_get_bounded(asset_addr, &url_path, MAX_ASSET_BYTES)
+                        }
+                    },
+                    std::thread::sleep,
+                );
                 match fetch {
                     Ok((200 | 206, bytes))
                         if verify_authenticated_asset_bytes(
@@ -1372,6 +1755,13 @@ fn run_sync_job(
                             }
                         }
                     }
+                    Ok((200 | 206, _)) => {
+                        result.errors.push(format!(
+                            "{res_name}: {norm_path} did not match the server's checksum"
+                        ));
+                        res_ok = false;
+                        continue;
+                    }
                     Ok((status, _)) => {
                         result
                             .errors
@@ -1395,9 +1785,9 @@ fn run_sync_job(
                 && let Err(e) =
                     vram_budget.validate_and_reserve(res_name, &norm_path, &verified_bytes)
             {
-                result
-                    .errors
-                    .push(format!("{res_name}: stream asset {norm_path} rejected: {e}"));
+                result.errors.push(format!(
+                    "{res_name}: stream asset {norm_path} rejected: {e}"
+                ));
                 res_ok = false;
                 continue;
             }
@@ -1432,7 +1822,7 @@ fn run_sync_job(
                 FileKind::ClientScript => client.push(norm_path.clone()),
                 FileKind::NuiFile => nui_files.push(norm_path.clone()),
                 FileKind::StreamAsset => stream_assets.push(norm_path.clone()),
-                FileKind::ServerScript => continue,
+                FileKind::ServerScript | FileKind::Manifest => continue,
             }
             files.insert(
                 norm_path.clone(),
@@ -1467,9 +1857,7 @@ fn run_sync_job(
                 };
                 let mut ordered_import_shared = decl.imports.shared.clone();
                 for imp in &import_shared {
-                    if !ordered_import_shared.contains(imp)
-                        && !decl.imports.client.contains(imp)
-                    {
+                    if !ordered_import_shared.contains(imp) && !decl.imports.client.contains(imp) {
                         ordered_import_shared.push(imp.clone());
                     }
                 }
@@ -1503,6 +1891,7 @@ fn run_sync_job(
                     },
                     stream: StreamManifest {
                         assets: stream_assets,
+                        dirs: Vec::new(),
                     },
                     exports: decl.exports,
                 }
@@ -1537,6 +1926,7 @@ fn run_sync_job(
                     },
                     stream: StreamManifest {
                         assets: stream_assets,
+                        dirs: Vec::new(),
                     },
                     exports: ExportsManifest::default(),
                 }
@@ -1577,7 +1967,30 @@ fn run_sync_job(
             remaining = next_round;
         }
     }
+    live_end_batch();
     result
+}
+
+/// Waits between retries of an asset fetch the server throttled. A first join asks for every
+/// file of every resource at once, past the asset server's per-IP burst (60 requests, 30 a
+/// second after that), and a file given up on leaves its resource half-loaded: the NUI pages
+/// then show as raw, unstyled HTML over the game.
+const THROTTLE_RETRY_DELAYS_MS: [u64; 6] = [250, 500, 1000, 1500, 2000, 3000];
+
+/// Runs `fetch`, again after a short wait while the server answers `429` (throttled) or `503`
+/// (busy), up to [`THROTTLE_RETRY_DELAYS_MS`]. Runs on the resource-sync thread, never the game's.
+fn fetch_with_throttle_retry(
+    mut fetch: impl FnMut() -> io::Result<(u16, Vec<u8>)>,
+    mut sleep: impl FnMut(Duration),
+) -> io::Result<(u16, Vec<u8>)> {
+    let mut delays = THROTTLE_RETRY_DELAYS_MS.iter();
+    loop {
+        let answer = fetch();
+        match (&answer, delays.next()) {
+            (Ok((429 | 503, _)), Some(ms)) => sleep(Duration::from_millis(*ms)),
+            _ => return answer,
+        }
+    }
 }
 
 fn http_get_bounded(
@@ -1606,6 +2019,7 @@ fn http_get_bounded(
                     ));
                 }
                 resp.extend_from_slice(&chunk[..n]);
+                LIVE_FILE_RECEIVED.fetch_add(n as u64, Ordering::Relaxed);
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
@@ -1657,7 +2071,9 @@ pub fn http_get_with_range_resume(
         stream.write_all(req.as_bytes())?;
         stream.flush()?;
 
-        let max_total = max_body_bytes.saturating_sub(offset).saturating_add(16 * 1024);
+        let max_total = max_body_bytes
+            .saturating_sub(offset)
+            .saturating_add(16 * 1024);
         let mut resp = Vec::new();
         let mut chunk = [0u8; 8192];
         loop {
@@ -1671,6 +2087,7 @@ pub fn http_get_with_range_resume(
                         ));
                     }
                     resp.extend_from_slice(&chunk[..n]);
+                    LIVE_FILE_RECEIVED.fetch_add(n as u64, Ordering::Relaxed);
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e),
@@ -1704,7 +2121,6 @@ pub fn http_get_with_range_resume(
     }
     Ok((status, body))
 }
-
 
 // ============================================================================
 // Client-Side Isolated Per-Resource Persistent KVP Store (<data-mp>\kvp\<res>.json)
@@ -1754,7 +2170,10 @@ impl ClientJsonKvpStore {
         Ok(self.kvp_dir.join(fname))
     }
 
-    fn load_resource_from_disk(&self, resource: &str) -> Result<BTreeMap<String, KvpValue>, ScriptError> {
+    fn load_resource_from_disk(
+        &self,
+        resource: &str,
+    ) -> Result<BTreeMap<String, KvpValue>, ScriptError> {
         let path = self.resource_path(resource)?;
         if !path.is_file() {
             return Ok(BTreeMap::new());
@@ -1818,10 +2237,11 @@ impl ClientJsonKvpStore {
                 resource: resource.to_owned(),
                 message: format!("failed to create client KVP temp file: {e}"),
             })?;
-            f.write_all(json.as_bytes()).map_err(|e| ScriptError::Runtime {
-                resource: resource.to_owned(),
-                message: format!("failed to write client KVP temp file: {e}"),
-            })?;
+            f.write_all(json.as_bytes())
+                .map_err(|e| ScriptError::Runtime {
+                    resource: resource.to_owned(),
+                    message: format!("failed to write client KVP temp file: {e}"),
+                })?;
             f.sync_all().map_err(|e| ScriptError::Runtime {
                 resource: resource.to_owned(),
                 message: format!("failed to sync client KVP temp file: {e}"),
@@ -2048,22 +2468,73 @@ fn parse_client_kvp_json(text: &str) -> BTreeMap<String, KvpValue> {
 }
 
 #[cfg(test)]
+mod asset_port_tests {
+    use super::*;
+
+    #[test]
+    fn the_advertised_resource_port_replaces_the_guess() {
+        let server: SocketAddr = "10.0.0.5:30120".parse().unwrap();
+        assert_eq!(
+            advertised_asset_http_addr(server, Some(&BagValue::Int(8080))),
+            Some("10.0.0.5:8080".parse().unwrap())
+        );
+        // No resource HTTP server, a missing bag or junk: keep the default (UDP port + 2).
+        assert_eq!(advertised_asset_http_addr(server, Some(&BagValue::Int(0))), None);
+        assert_eq!(advertised_asset_http_addr(server, Some(&BagValue::Int(70_000))), None);
+        assert_eq!(advertised_asset_http_addr(server, None), None);
+        assert_eq!(
+            advertised_asset_http_addr(server, Some(&BagValue::Str("8080".into()))),
+            None
+        );
+    }
+}
+
+#[cfg(test)]
+mod nui_attach_tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_nui_attach_is_not_reported_as_attached_and_backs_off() {
+        let mut mgr = ClientResourceManager::new();
+        // The isolation guard rejects the singleplayer data folder before any WebView2 work.
+        let sp_dir = PathBuf::from(r"K:\Larp Game\data\nui-cache");
+        assert!(!mgr.attach_nui_hwnd(0x1234, sp_dir.clone()));
+        // Before the fix the second call found the window cached and answered "attached".
+        assert!(!mgr.attach_nui_hwnd(0x1234, sp_dir.clone()));
+        let (hwnd, dir, retry_at, failures) = mgr.nui_attach_retry.clone().unwrap();
+        assert_eq!((hwnd, dir.as_path(), failures), (0x1234, sp_dir.as_path(), 1));
+        assert!(retry_at > Instant::now());
+        assert_eq!(mgr.nui_attached_hwnd, 0);
+        // Backoff doubles per failure and stops at a minute.
+        let now = Instant::now();
+        for _ in 0..10 {
+            mgr.note_nui_attach_failure(0x1234, sp_dir.clone(), now);
+        }
+        let (_, _, retry_at, failures) = mgr.nui_attach_retry.clone().unwrap();
+        assert_eq!(failures, 11);
+        assert_eq!(retry_at - now, Duration::from_secs(60));
+    }
+}
+
+#[cfg(test)]
 mod kvp_tests {
     use super::*;
 
     #[test]
     fn client_json_kvp_persists_isolates_and_rejects_sp_data() {
-        let tmp = std::env::temp_dir().join(format!(
-            "americasm_client_kvp_test_{}",
-            std::process::id()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("americasm_client_kvp_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         let kvp_dir = tmp.join("data-mp").join("kvp");
 
         {
             let store = ClientJsonKvpStore::new(kvp_dir.clone());
             store
-                .set_kvp("hud_res", "theme", KvpValue::String("dark\n\"pro\"".to_owned()))
+                .set_kvp(
+                    "hud_res",
+                    "theme",
+                    KvpValue::String("dark\n\"pro\"".to_owned()),
+                )
                 .unwrap();
             store
                 .set_kvp("hud_res", "scale_int", KvpValue::Int(125))
@@ -2159,9 +2630,14 @@ mod kvp_tests {
         );
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(res.cached_hits, 1, "errors: {:?}", res.errors);
-        assert!(res.bundles.is_empty(), "invalid stream asset must fail the resource");
         assert!(
-            res.errors.iter().any(|e| e.contains("stream/evil.dds rejected")),
+            res.bundles.is_empty(),
+            "invalid stream asset must fail the resource"
+        );
+        assert!(
+            res.errors
+                .iter()
+                .any(|e| e.contains("stream/evil.dds rejected")),
             "errors: {:?}",
             res.errors
         );
@@ -2226,7 +2702,9 @@ mod audit_sync_tests {
         let _ = std::fs::remove_dir_all(&root);
         assert!(res.bundles.is_empty());
         assert!(
-            res.errors.iter().any(|e| e.contains("bigres: too many files")),
+            res.errors
+                .iter()
+                .any(|e| e.contains("bigres: too many files")),
             "errors: {:?}",
             res.errors
         );
@@ -2236,18 +2714,20 @@ mod audit_sync_tests {
     fn sync_job_keeps_files_of_active_bundles() {
         let dir = unique_dir("keep_hashes");
         std::fs::create_dir_all(dir.join("client")).unwrap();
-        std::fs::write(
-            dir.join("resource.toml"),
-            "[resource]\nname = \"keep-test\"\nversion = \"1.0.0\"\n\n[scripts]\nclient = [\"client/main.lua\"]\n",
-        )
-        .unwrap();
+        let manifest = "[resource]\nname = \"keep-test\"\nversion = \"1.0.0\"\n\n[scripts]\nclient = [\"client/main.lua\"]\n";
+        std::fs::write(dir.join("resource.toml"), manifest).unwrap();
         std::fs::write(dir.join("client/main.lua"), "print('keep')\n").unwrap();
         let bundle = ResourceBundle::load_from_dir(&dir).unwrap();
         let hashes = bundle_file_hashes([&bundle]);
         let _ = std::fs::remove_dir_all(&dir);
+        // The client downloads the resource's own manifest too (for its NUI page, script order
+        // and capabilities), so it is kept alongside the script.
         assert_eq!(
             hashes,
-            vec![blake3::hash(b"print('keep')\n").to_hex().to_string()]
+            vec![
+                blake3::hash(b"print('keep')\n").to_hex().to_string(),
+                blake3::hash(manifest.as_bytes()).to_hex().to_string(),
+            ]
         );
     }
 
@@ -2297,5 +2777,50 @@ mod audit_sync_tests {
         let _ = std::fs::remove_dir_all(&root);
         assert!(mounted.is_ok(), "mount failed: {:?}", mounted.err());
         assert!(pinned);
+    }
+}
+
+#[cfg(test)]
+mod throttle_retry_tests {
+    use super::*;
+
+    #[test]
+    fn throttled_asset_fetches_are_retried_then_given_up() {
+        let mut calls = 0;
+        let mut waited = Vec::new();
+        let got = fetch_with_throttle_retry(
+            || {
+                calls += 1;
+                Ok(if calls < 3 {
+                    (429, Vec::new())
+                } else {
+                    (200, b"ok".to_vec())
+                })
+            },
+            |d| waited.push(d.as_millis()),
+        );
+        assert_eq!(got.unwrap(), (200, b"ok".to_vec()));
+        assert_eq!(waited, vec![250, 500]);
+
+        let mut calls = 0;
+        let got = fetch_with_throttle_retry(
+            || {
+                calls += 1;
+                Ok((429, Vec::new()))
+            },
+            |_| {},
+        );
+        assert_eq!(got.unwrap().0, 429);
+        assert_eq!(calls, THROTTLE_RETRY_DELAYS_MS.len() + 1);
+
+        let mut calls = 0;
+        let got = fetch_with_throttle_retry(
+            || {
+                calls += 1;
+                Ok((404, Vec::new()))
+            },
+            |_| panic!("no wait for a final answer"),
+        );
+        assert_eq!((got.unwrap().0, calls), (404, 1));
     }
 }

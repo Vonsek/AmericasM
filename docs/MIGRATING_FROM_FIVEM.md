@@ -1,8 +1,10 @@
-# Migrating RP Scripts from FiveM to AmericasM
+# Migrating from FiveM to AmericasM
 
 AmericasM runs an isolated **Lua 5.4** sandbox per resource with declarative TOML manifests (`resource.toml`), Ed25519 cryptographic player identities (`cta:<hex>`), built-in coroutine RPC, SQLite WAL persistence, and strict Flat Industrial NUI security.
 
-This guide maps common FiveM RP patterns directly to AmericasM V2/V3 primitives and shows how to enable the opt-in [`americasm-compat-fivem`](../resources/americasm-compat-fivem/README.md) adapter.
+This guide maps common FiveM patterns (for any game mode: freeroam, racing, minigames or roleplay) to AmericasM primitives and shows how to enable the opt-in [`americasm-compat-fivem`](../resources/americasm-compat-fivem/README.md) adapter.
+
+Most resources need no manual conversion: drop the folder into `resources/` and the server reads its `fxmanifest.lua` on start. [FIVEM_READINESS.md](FIVEM_READINESS.md) lists what works, what is partial and what is missing, and [examples/fivem-style-resource](examples/fivem-style-resource/) is a small resource written the FiveM way that runs unchanged.
 
 ---
 
@@ -104,7 +106,11 @@ RemoveStateBagChangeHandler(cookie)
 
 ## 4. SQLite WAL Persistence & Capabilities
 
-AmericasM bundles a zero-config, off-tick **SQLite WAL** engine. Instead of external MySQL drivers (`oxmysql`), `api_version = 2` resources declare `[capabilities] db = true` and query their own isolated `res_<resource_name>__*` table namespace using positional `?` parameters:
+AmericasM bundles a zero-config, off-tick **SQLite WAL** engine. There is no MySQL server to set up.
+
+**Existing MySQL code:** resources written for `oxmysql`, `mysql-async` or `ghmattimysql` keep working. The converter loads `@americasm-mysql/lib/MySQL.lua` into them, turns on `db = true` and imports the `.sql` files they ship on the first start. Their tables are shared between all such resources, as on FiveM. See [MySQL in FIVEM_READINESS.md](FIVEM_READINESS.md#mysql) for what is covered.
+
+**New code:** `api_version = 2` resources can also declare `[capabilities] db = true` and query their own isolated `res_<resource_name>__*` table namespace using positional `?` parameters:
 
 ```lua
 -- server/main.lua (inside resource "my-rp-shop")
@@ -123,7 +129,7 @@ Key `api_version = 2` capabilities in `resource.toml`:
 | Capability | Gates |
 |---|---|
 | `nui = true` | `SendNUIMessage`, `SetNuiFocus`, `RegisterNUICallback`, `[nui]` mounting |
-| `db = true` | `DbQuery`, `DbExecute` (auto-scoped to `res_<name>__*`) |
+| `db = true` | `DbQuery`, `DbExecute` (auto-scoped to `res_<name>__*`), and the MySQL-style API of `americasm-mysql` (shared `res_mysql__*` tables) |
 | `entity_spawn = true` | `SpawnWorldProp`, `DeleteWorldProp`, `SpawnServerPed`, `DeleteServerPed` |
 | `http = true` | `PerformHttpRequest` (also requires server `allow_http_resources` + `webhook_allowed_hosts`) |
 | `ace_mutate = true` | `AddAce`, `RemoveAce`, `AddPrincipal`, `RemovePrincipal` (also requires `allow_ace_mutate_resources`) |
@@ -159,15 +165,14 @@ Explicit `deny` rules always take precedence over `allow`, and ephemeral rules a
 
 ---
 
-## 6. Flat Industrial NUI & Strict CSP Rules
+## 6. NUI Security Rules and Styling
 
-Every `api_version = 2` NUI bundle is statically audited by `americasm-cli validate` and enforced at runtime inside WebView2:
+Every `api_version = 2` NUI bundle is statically audited by `americasm-cli validate` and enforced at runtime inside WebView2. The security rules apply to every resource; the styling rule applies only to AmericasM's own `americasm-*` resources:
 
 1. **Strict Content Security Policy:** No inline `<script>` blocks, no inline event handlers (`onclick=...`), no `eval()` / `new Function()`, and no external CDN loads (`script-src 'self'`).
-2. **Flat Industrial Aesthetic (Design #2):**
-   - Solid architectural dark surfaces (`#171A21`, `#1F242D`) with crisp `1px` borders (`#2E3A4B`).
-   - **Zero CSS gradients** and **zero neon glow halos** (`box-shadow` / `text-shadow` glow effects are rejected by the validator).
+2. **Styling:** your resources may use any style, gradients and glows included, and the validator says nothing about it. AmericasM's own resources (`americasm-*`) keep the flat house style (solid surfaces, `1px` borders, no gradients or glow halos), and the validator fails them otherwise.
 3. **Focus Safety:** `SetNuiFocus(true, true)` is automatically released if the resource stops or crashes, and `Shift+Esc` always releases focus unconditionally.
+4. **FiveM-style callbacks:** ``fetch(`https://${GetParentResourceName()}/cb`)``, `"https://" + GetParentResourceName()` and `https://<your-resource>/cb` are allowed. Add `<script src="https://americasm-nui.local/americasm-compat-fivem/nui/fivem-nui.js"></script>` as the first script on the page so they reach `RegisterNUICallback`. Requests to any other host are refused.
 
 Run the validator before deploying:
 
@@ -216,4 +221,10 @@ Citizen.CreateThread(function()
 end)
 ```
 
-Available `Compat` helpers include `Compat.RegisterCommand`, `Compat.CreateThread`, `Compat.Wait`, `Compat.SetTimeout`, `Compat.GetPlayers`, `Compat.GetPlayerIdentifier`, `Compat.GetPlayerPed`, `Compat.IsAceAllowed`, `Compat.GlobalState`, `Compat.PlayerState`, `Compat.LocalPlayerState`, `Compat.SafeExport`, and `Compat.Callback`.
+Available `Compat` helpers include `Compat.RegisterCommand`, `Compat.CreateThread`, `Compat.Wait`, `Compat.SetTimeout`, `Compat.GetPlayers`, `Compat.GetPlayerIdentifier`, `Compat.GetPlayerPed`, `Compat.IsAceAllowed`, `Compat.GlobalState`, `Compat.PlayerState`, `Compat.LocalPlayerState`, `Compat.SafeExport`, `Compat.GetHashKey`, `Compat.TaskPlayAnim`, `Compat.ClearPedTasks`, `Compat.TriggerLatentClientEvent` / `Compat.TriggerLatentServerEvent`, and `Compat.Callback`.
+
+`RequestModel`, `HasModelLoaded`, `RequestAnimDict` and `HasAnimDictLoaded` are installed as ready-at-once: models and animations stream in when they are used, so loops that wait on them carry on immediately.
+
+## 8. ESX and QBCore scripts
+
+Enable `americasm-compat-framework` in `server.toml`. Resources whose manifests depend on `es_extended` or `qb-core`, or whose scripts call `exports['es_extended']:getSharedObject()` / `exports['qb-core']:GetCoreObject()`, import the bridge automatically. See the ESX and QBCore section of [FIVEM_READINESS.md](FIVEM_READINESS.md#esx-and-qbcore) for what it covers.

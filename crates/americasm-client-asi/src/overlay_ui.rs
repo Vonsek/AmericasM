@@ -8,7 +8,8 @@
 //! - `#1B222C` surface cards / headers
 //! - `#232C39` alternating table rows / inputs
 //! - `#2A3545` hover highlight
-//! - `#5B8E1C` primary connect / progress accent
+//! - `#4C7A17` primary connect / play button fill (hover `#3F6513`)
+//! - `#5B8E1C` logo, accent strips and loading-screen default accent (no text on it)
 //! - `#4CA3E8` focus / active tab highlight
 //! - `#38B261` online / active voice status indicator
 
@@ -20,6 +21,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use americasm_browser::{
     LanScanner, ServerBrowserStore, ServerFilter, fetch_masterlist_servers, filter_listings,
     ping_server_udp,
+};
+use americasm_proto::ped_catalog::{
+    PED_MODELS, PedGroup, PedModelInfo, is_creator_body, ped_model_info,
 };
 use americasm_proto::{ServerListing, ServerProfile, VoiceRange, normalize_server_endpoint};
 
@@ -53,9 +57,14 @@ pub const COL_BG_SURFACE: [u8; 4] = [0x1B, 0x22, 0x2C, 0xFF];
 pub const COL_BG_ROW_ALT: [u8; 4] = [0x23, 0x2C, 0x39, 0xFF];
 pub const COL_BG_HOVER: [u8; 4] = [0x2A, 0x35, 0x45, 0xFF];
 pub const COL_BORDER: [u8; 4] = [0x2E, 0x39, 0x4A, 0xFF];
-pub const COL_ACCENT_GREEN: [u8; 4] = [0x5B, 0x8E, 0x1C, 0xFF];
-pub const COL_ACCENT_GREEN_HOVER: [u8; 4] = [0x6E, 0xAA, 0x24, 0xFF];
+/// Button fill. `COL_TEXT_CRISP` on it is 4.7:1; hover goes darker so the label stays above 4.5:1.
+pub const COL_ACCENT_GREEN: [u8; 4] = [0x4C, 0x7A, 0x17, 0xFF];
+pub const COL_ACCENT_GREEN_HOVER: [u8; 4] = [0x3F, 0x65, 0x13, 0xFF];
+/// Brand green for the logo, accent strips and the default loading-screen accent. Never behind text.
+pub const COL_ACCENT_BRAND: [u8; 4] = [0x5B, 0x8E, 0x1C, 0xFF];
 pub const COL_ACCENT_BLUE: [u8; 4] = [0x4C, 0xA3, 0xE8, 0xFF];
+/// Own-HUD armor bar fill.
+pub const COL_ARMOR: [u8; 4] = COL_ACCENT_BLUE;
 pub const COL_STATUS_ONLINE: [u8; 4] = [0x38, 0xB2, 0x61, 0xFF];
 pub const COL_HEALTH_MID: [u8; 4] = [0xE0, 0xA3, 0x26, 0xFF];
 pub const COL_STATUS_WARN: [u8; 4] = [0xD9, 0x77, 0x06, 0xFF];
@@ -126,46 +135,63 @@ impl BrowserTab {
     }
 }
 
-/// 5-stage Flat Industrial connection progress model:
-/// `Resolving -> Connecting -> Authenticating -> Syncing Resources (X/Y) -> Entering Leonida`.
+/// The six steps of joining a server, as the loading screen lists them:
+/// `Resolving -> Connecting -> Authenticating -> Loading resources (X of Y) -> Loading the world
+/// -> Entering Leonida`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum LoadingStage {
     Resolving = 1,
     Connecting = 2,
     Authenticating = 3,
     SyncingResources = 4,
-    EnteringLeonida = 5,
+    LoadingWorld = 5,
+    EnteringLeonida = 6,
 }
 
 impl LoadingStage {
+    pub const ALL: [Self; 6] = [
+        Self::Resolving,
+        Self::Connecting,
+        Self::Authenticating,
+        Self::SyncingResources,
+        Self::LoadingWorld,
+        Self::EnteringLeonida,
+    ];
+
     pub const fn step_index(self) -> u8 {
         self as u8
     }
 
     pub const fn short_label(self) -> &'static str {
         match self {
-            Self::Resolving => "Resolving",
+            Self::Resolving => "Finding the server",
             Self::Connecting => "Connecting",
-            Self::Authenticating => "Authenticating",
-            Self::SyncingResources => "Syncing Resources",
+            Self::Authenticating => "Signing in",
+            Self::SyncingResources => "Loading resources",
+            Self::LoadingWorld => "Loading the world",
             Self::EnteringLeonida => "Entering Leonida",
         }
     }
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Resolving => "1/5  Resolving Server Address",
-            Self::Connecting => "2/5  Connecting via LMP2 UDP",
-            Self::Authenticating => "3/5  Authenticating Session",
-            Self::SyncingResources => "4/5  Syncing Resources",
-            Self::EnteringLeonida => "5/5  Entering Leonida",
+            Self::Resolving => "1/6  Finding the server",
+            Self::Connecting => "2/6  Connecting",
+            Self::Authenticating => "3/6  Signing in",
+            Self::SyncingResources => "4/6  Loading resources",
+            Self::LoadingWorld => "5/6  Loading the world",
+            Self::EnteringLeonida => "6/6  Entering Leonida",
         }
     }
 
     pub fn label_with_progress(self, synced: usize, total: usize) -> String {
         match self {
             Self::SyncingResources if total > 0 => {
-                format!("4/5  Syncing Resources ({}/{})", synced.min(total), total)
+                format!(
+                    "4/6  Loading resources ({} of {})",
+                    synced.min(total),
+                    total
+                )
             }
             _ => self.label().to_owned(),
         }
@@ -173,10 +199,11 @@ impl LoadingStage {
 
     pub const fn progress_pct(self) -> u8 {
         match self {
-            Self::Resolving => 16,
-            Self::Connecting => 36,
-            Self::Authenticating => 58,
-            Self::SyncingResources => 82,
+            Self::Resolving => 6,
+            Self::Connecting => 14,
+            Self::Authenticating => 22,
+            Self::SyncingResources => 26,
+            Self::LoadingWorld => 82,
             Self::EnteringLeonida => 100,
         }
     }
@@ -184,8 +211,7 @@ impl LoadingStage {
     pub fn progress_pct_with_resources(self, synced: usize, total: usize) -> u8 {
         match self {
             Self::SyncingResources if total > 0 => {
-                let frac = (synced.min(total) * 24) / total;
-                (68 + frac).min(94) as u8
+                (26 + (synced.min(total) * 54) / total).min(80) as u8
             }
             _ => self.progress_pct(),
         }
@@ -216,7 +242,7 @@ impl Default for LoadingScreenTheme {
             enabled: true,
             title: String::new(),
             subtitle: String::new(),
-            accent_rgba: COL_ACCENT_GREEN,
+            accent_rgba: COL_ACCENT_BRAND,
             bg_rgba: COL_BG_APP,
             discord_url: String::new(),
             website_url: String::new(),
@@ -349,7 +375,7 @@ impl LoadingScreenTheme {
         let title = parse_theme_json_str(trimmed, "title").unwrap_or_default();
         let subtitle = parse_theme_json_str(trimmed, "subtitle").unwrap_or_default();
         let accent_rgba = parse_theme_json_str(trimmed, "accent_hex")
-            .map_or(COL_ACCENT_GREEN, |s| parse_hex_rgba(&s, COL_ACCENT_GREEN));
+            .map_or(COL_ACCENT_BRAND, |s| parse_hex_rgba(&s, COL_ACCENT_BRAND));
         let bg_rgba = parse_theme_json_str(trimmed, "bg_hex")
             .map_or(COL_BG_APP, |s| parse_hex_rgba(&s, COL_BG_APP));
         let discord_url = parse_theme_json_str(trimmed, "discord_url").unwrap_or_default();
@@ -446,7 +472,9 @@ pub struct DisconnectCard {
 pub fn sanitize_connect_address(raw: &str) -> Result<String, String> {
     let mut s = strip_connect_prefixes(raw);
     if s.is_empty() {
-        return Err("Enter a server address (e.g. play.americasm.tech or 127.0.0.1:30120).".to_owned());
+        return Err(
+            "Enter a server address (e.g. play.americasm.tech or 127.0.0.1:30120).".to_owned(),
+        );
     }
 
     // 1. Detect accidental double-paste separated by `connect`, scheme, or whitespace
@@ -458,7 +486,9 @@ pub fn sanitize_connect_address(raw: &str) -> Result<String, String> {
         s = stripped.trim().to_owned();
     }
     if s.is_empty() {
-        return Err("Enter a server address (e.g. play.americasm.tech or 127.0.0.1:30120).".to_owned());
+        return Err(
+            "Enter a server address (e.g. play.americasm.tech or 127.0.0.1:30120).".to_owned(),
+        );
     }
     if s.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(format!(
@@ -541,8 +571,7 @@ fn collapse_double_paste(input: &str) -> String {
             if cur.is_char_boundary(half) {
                 let left = &cur[..half];
                 let right = &cur[half..];
-                if left.eq_ignore_ascii_case(right)
-                    && validate_host_and_optional_port(left).is_ok()
+                if left.eq_ignore_ascii_case(right) && validate_host_and_optional_port(left).is_ok()
                 {
                     cur = left.to_owned();
                     continue;
@@ -566,9 +595,7 @@ fn validate_host_and_optional_port(s: &str) -> Result<(), String> {
 
     let (host, port_opt) = if let Some(rest) = s.strip_prefix('[') {
         let Some(end) = rest.find(']') else {
-            return Err(format!(
-                "Invalid IPv6 address '{s}': missing closing ']'."
-            ));
+            return Err(format!("Invalid IPv6 address '{s}': missing closing ']'."));
         };
         let ipv6_host = &rest[..end];
         if ipv6_host.parse::<std::net::Ipv6Addr>().is_err() {
@@ -580,7 +607,9 @@ fn validate_host_and_optional_port(s: &str) -> Result<(), String> {
         } else if let Some(p) = after.strip_prefix(':') {
             Some(p)
         } else {
-            return Err(format!("Invalid server address '{s}': expected ':port' after ']'."));
+            return Err(format!(
+                "Invalid server address '{s}': expected ':port' after ']'."
+            ));
         };
         (ipv6_host, port)
     } else if let Some((h, p)) = s.rsplit_once(':') {
@@ -669,22 +698,21 @@ impl HitRect {
     }
 }
 
-/// Verified customizable Male & Female MetaPed base models (starting with `ag_beu_player01_m_00`
-/// and `ag_beu_player02_f_00` + story/ambient MetaPeds supporting full wardrobe attachment).
+/// The Creator's base bodies: one Male (the default) and one Female MetaPed player base.
 pub const RP_PED_PRESETS: &[(&str, u64)] = &[
-    ("MP Male 01 (ag_beu_player01_m_00)", 0x682F_7549_0EDA_43FB),
-    ("MP Female 02 (ag_beu_player02_f_00)", 0xFAAF_CB17_DB44_46FE),
-    ("MP Male 03 (ag_beu_player03_m_00)", 0x0439_4769_D393_0D70),
-    ("TSS Male 01 (ag_tss_player01_m_00)", 0x16B3_17AF_C9C8_EF3E),
-    ("TSS Female 02 (ag_tss_player02_f_00)", 0x7993_ED5C_A897_8529),
-    ("Story Base (player_story000_00)", 0x6B13_B6B4_3F95_9856),
-    ("Corporate Male (MetaPed)", 0x37E4_6824_DE00_01A9),
-    ("Beach Casual Male (MetaPed)", 0x32ED_CFD0_1740_03E8),
-    ("Corporate Female (MetaPed)", 0x05FE_32FB_3876_D61D),
-    ("Casual Female (MetaPed)", 0x7CA6_31FE_DD1F_9B70),
+    // One male and one female base, both verified in game to take the Creator's clothing.
+    // Other bases were removed: ambient MetaPeds never equip player items (their random
+    // outfit replaced the Creator's), several showed bare body layers, the story base is
+    // the female protagonist body, and `ag_beu_player02_f_00` failed to swap in.
+    ("Male 1", 0x682F_7549_0EDA_43FB), // ag_beu_player01_m_00
+    // Two more male player bodies, each with its own face (the game has no face items):
+    // both wore every sampled top, pants, shoes, hair and accessory in the 2026-12-11 sweep.
+    ("Male 2", 0x0439_4769_D393_0D70), // ag_beu_player03_m_00
+    ("Male 3", 0x16B3_17AF_C9C8_EF3E), // ag_tss_player01_m_00
+    ("Female", 0x7993_ED5C_A897_8529), // ag_tss_player02_f_00
 ];
 
-/// Default clean RP citizen model used when replacing SP protagonist on join (`ag_beu_player01_m_00`).
+/// Default starting model for every new character (Male, `ag_beu_player01_m_00`).
 pub const DEFAULT_RP_PED_MODEL: u64 = RP_PED_PRESETS[0].1;
 
 /// Live appearance draft edited in the standalone Character Creator and synced to the server.
@@ -705,6 +733,12 @@ pub struct CreatorAppearanceDraft {
     pub shoes_texture: u8,
     pub accessories_drawable: u16,
     pub accessories_texture: u8,
+    /// Hat and glasses slots (1-based within the gender's hats / glasses, 0 = none), worn
+    /// together with the accessory.
+    pub hat: u16,
+    pub glasses: u16,
+    /// T-shirt under an open top (1-based within the gender's undershirts, 0 = plain T-shirt).
+    pub undershirt: u16,
     // Real 32-bit RAGE9 MetaPed wardrobe item hashes (0 = default / unchanged).
     pub hair_item_hash: u32,
     pub hair_color_item_hash: u32,
@@ -714,12 +748,17 @@ pub struct CreatorAppearanceDraft {
     pub pants_item_hash: u32,
     pub shoes_item_hash: u32,
     pub accessory_item_hash: u32,
+    pub hat_item_hash: u32,
+    pub glasses_item_hash: u32,
+    pub undershirt_item_hash: u32,
     // Optional body-shape morph sliders (`[-0.5, 1.5]`, `None` = default).
     pub body_chest: Option<f32>,
     pub body_belly: Option<f32>,
     pub body_muscle: Option<f32>,
     pub body_hip: Option<f32>,
     pub body_shoulder: Option<f32>,
+    /// A game character's outfit hash (0 = its default outfit).
+    pub outfit: u32,
 }
 
 /// Alias for [`CreatorAppearanceDraft`].
@@ -730,8 +769,16 @@ fn opt_f32_eq(a: Option<f32>, b: Option<f32>) -> bool {
     match (a, b) {
         (None, None) => true,
         (Some(x), Some(y)) => {
-            let bx = if x == 0.0 { 0.0f32.to_bits() } else { x.to_bits() };
-            let by = if y == 0.0 { 0.0f32.to_bits() } else { y.to_bits() };
+            let bx = if x == 0.0 {
+                0.0f32.to_bits()
+            } else {
+                x.to_bits()
+            };
+            let by = if y == 0.0 {
+                0.0f32.to_bits()
+            } else {
+                y.to_bits()
+            };
             bx == by
         }
         _ => false,
@@ -760,11 +807,18 @@ impl PartialEq for CreatorAppearanceDraft {
             && self.pants_item_hash == other.pants_item_hash
             && self.shoes_item_hash == other.shoes_item_hash
             && self.accessory_item_hash == other.accessory_item_hash
+            && self.hat == other.hat
+            && self.glasses == other.glasses
+            && self.hat_item_hash == other.hat_item_hash
+            && self.glasses_item_hash == other.glasses_item_hash
+            && self.undershirt == other.undershirt
+            && self.undershirt_item_hash == other.undershirt_item_hash
             && opt_f32_eq(self.body_chest, other.body_chest)
             && opt_f32_eq(self.body_belly, other.body_belly)
             && opt_f32_eq(self.body_muscle, other.body_muscle)
             && opt_f32_eq(self.body_hip, other.body_hip)
             && opt_f32_eq(self.body_shoulder, other.body_shoulder)
+            && self.outfit == other.outfit
     }
 }
 
@@ -785,11 +839,16 @@ pub enum CreatorField {
     ShoesVar,
     AccStyle,
     AccVar,
+    HatStyle,
+    GlassesStyle,
+    UnderStyle,
     BodyChest,
     BodyBelly,
     BodyMuscle,
     BodyHip,
     BodyShoulder,
+    /// A game character's outfit (presets, or random looks).
+    Outfit,
 }
 
 /// Semantic action triggered when a [`HitRect`] is clicked.
@@ -811,6 +870,10 @@ pub enum HitAction {
     ConnectLastRecent,
     ToggleFavoriteLastRecent,
     ClickCancelLoading,
+    /// Loading screen failure panel: fetch the resources that did not load again.
+    ClickRetryResources,
+    /// Loading screen failure panel: enter without the resources that did not load.
+    ClickJoinAnyway,
     ClickReconnectLast,
     ClickDismissDisconnectCard,
     ClickExportDiagnostics,
@@ -821,6 +884,13 @@ pub enum HitAction {
     CreatorToggleZoom,
     CreatorRandomize,
     CreatorSubmit,
+    /// Opens or closes the Creator's character browser.
+    CreatorBrowseToggle,
+    /// Browser group tab (`None` = every group).
+    CreatorBrowseGroup(Option<PedGroup>),
+    /// Browser row: the model at this position of `PED_MODELS`.
+    CreatorBrowsePick(u16),
+    CreatorBrowseFocusSearch,
 }
 
 /// High-level action emitted by UI interactions for [`crate::runtime`] to execute.
@@ -831,6 +901,10 @@ pub enum OverlayCommand {
         server_name: String,
     },
     CancelConnect,
+    /// Fetch the server resources that did not load again (loading screen Retry).
+    RetryResources,
+    /// Enter the server without the resources that did not load (loading screen Join anyway).
+    JoinWithoutResources,
     Disconnect,
     Quit,
     SendChat(String),
@@ -838,6 +912,13 @@ pub enum OverlayCommand {
     SetPtt(bool),
     PreviewCharacterModel(u64),
     PreviewCharacterAppearance(CreatorAppearanceDraft),
+    /// Becomes `model` again in another outfit: the outfit hash `outfit` (0 = the model's own
+    /// pick, a new random look for a model without presets) or the model's outfit `preset`.
+    PreviewCharacterOutfit {
+        model: u64,
+        outfit: u32,
+        preset: Option<u16>,
+    },
     CreatorCameraControl {
         rotate_delta_deg: i16,
         face_zoom: bool,
@@ -860,6 +941,16 @@ pub enum OverlayCommand {
     NetdumpControl(Option<bool>),
     /// List registered `RegisterKeyMapping` actions (`F8 binds`).
     ListKeybinds,
+    /// Run the custom-content mount/register proof on the next in-world tick
+    /// (`F8 streamproof [engine-folder]`).
+    StreamProof(Option<String>),
+    /// F8 `photo`: toggles photo mode.
+    PhotoMode,
+    /// F8 `capture`: logs every nearby player and car this client holds (also F9 when free).
+    NetCapture,
+    /// F8 `gadget <rod|binoculars|flashlight|off>` (chat `/gadget`): puts a handheld item in the
+    /// hand, `0` puts away what the hand holds.
+    Gadget(u32),
     /// Remap a keybind action (`F8 bind <action> <key>`).
     BindKey {
         action: String,
@@ -898,6 +989,11 @@ pub struct WorldMarkerRender {
     pub scale: [f32; 3],
     pub color: [u8; 4],
     pub draw_dist: f32,
+    /// The ground under the marker, probed by the game thread (`None` until found; rings then
+    /// lie at `pos[2]`).
+    pub ground: Option<crate::marker_ground::GroundPlane>,
+    /// 0 = hidden behind a wall or the ground, 1 = in plain view (fades between).
+    pub visible: f32,
 }
 
 /// Declarative floating 3D world prompt / `DrawText3D` entry registered via `RegisterWorldText`.
@@ -909,14 +1005,13 @@ pub struct WorldTextRender {
     pub max_dist: f32,
 }
 
-/// Overhead player nametag snapshot rendered within [`NAMETAG_MAX_DIST`] (25 m).
+/// Overhead player nametag snapshot rendered within [`NAMETAG_MAX_DIST`] (25 m). It carries no
+/// health: a player's health is shown only to that player (their own HUD bar).
 #[derive(Clone, Debug)]
 pub struct NametagRender {
     pub player_id: u16,
     pub name: String,
     pub world_pos: [f32; 3],
-    /// Normalized health ratio in `[0.0, 1.0]`.
-    pub health_ratio: f32,
     pub downed: bool,
     pub speaking: bool,
 }
@@ -964,6 +1059,11 @@ pub struct InWorldHudSnapshot {
     pub voice_enabled: bool,
     pub voice_ptt: bool,
     pub voice_range: VoiceRange,
+    /// The local player's own health on the server's scale (`100` = full), drawn as the HUD
+    /// health bar; `None` hides it (not in the world).
+    pub local_health: Option<f32>,
+    /// The local player's own armor (`0..=100`); `None` or `0` draws no armor bar.
+    pub local_armor: Option<f32>,
     pub peers: Vec<(u16, String)>,
     pub camera: Option<CameraProjectionSnapshot>,
     pub world_markers: Vec<WorldMarkerRender>,
@@ -991,11 +1091,7 @@ impl InWorldHudSnapshot {
     /// Returns `"LMP3"` when LMP3 capabilities were negotiated, or `"LMP2"` in fallback mode.
     #[inline]
     pub const fn protocol_mode_label(&self) -> &'static str {
-        if self.lmp3_caps != 0 {
-            "LMP3"
-        } else {
-            "LMP2"
-        }
+        if self.lmp3_caps != 0 { "LMP3" } else { "LMP2" }
     }
 }
 
@@ -1005,6 +1101,10 @@ impl InWorldHudSnapshot {
 /// keeps `width × height` in logical 1080p coordinates while allocating the full native
 /// `phys_width × phys_height` pixel buffer and rasterizing TTF fonts at native `px_size * dpi_scale`
 /// (e.g. crisp 30px native 4K glyphs instead of blurry 1080p bilinear upscaling).
+///
+/// The canvas also tracks which pixels it touched, so an in-world frame clears, copies and
+/// uploads only the area that changed (a nametag or a marker) instead of all 33 MB of a 4K
+/// buffer, and the GPU blends only the area that holds something.
 pub struct OverlayCanvas {
     pub width: u32,
     pub height: u32,
@@ -1012,6 +1112,184 @@ pub struct OverlayCanvas {
     pub phys_height: u32,
     pub dpi_scale: f32,
     pub pixels: Vec<u8>,
+    /// Boxes around everything drawn since the last clear: the area that holds visible pixels.
+    drawn: RectSet,
+    /// Pixels changed since the GPU copy of the canvas was last updated.
+    pending_upload: RectSet,
+    /// The buffer was just allocated or re-laid out: the next clear wipes all of it.
+    needs_full_clear: bool,
+    /// Fallback (`AMERICASM_OVERLAY_FULL_UPLOAD=1`): every transparent clear wipes everything.
+    always_full_clear: bool,
+}
+
+/// A physical-pixel rectangle `[x0, x1) × [y0, y1)` of the overlay canvas.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PixelRect {
+    pub x0: u32,
+    pub y0: u32,
+    pub x1: u32,
+    pub y1: u32,
+}
+
+impl PixelRect {
+    /// `None` when the rectangle holds no pixel.
+    pub fn new(x0: u32, y0: u32, x1: u32, y1: u32) -> Option<Self> {
+        (x0 < x1 && y0 < y1).then_some(Self { x0, y0, x1, y1 })
+    }
+
+    #[must_use]
+    pub fn union(self, other: Self) -> Self {
+        Self {
+            x0: self.x0.min(other.x0),
+            y0: self.y0.min(other.y0),
+            x1: self.x1.max(other.x1),
+            y1: self.y1.max(other.y1),
+        }
+    }
+
+    pub fn width(&self) -> u32 {
+        self.x1 - self.x0
+    }
+
+    pub fn height(&self) -> u32 {
+        self.y1 - self.y0
+    }
+
+    pub fn area(&self) -> u64 {
+        u64::from(self.width()) * u64::from(self.height())
+    }
+
+    /// `true` when the two boxes share a pixel or are at most `gap` pixels apart.
+    fn near(&self, other: &Self, gap: u32) -> bool {
+        self.x0 <= other.x1.saturating_add(gap)
+            && other.x0 <= self.x1.saturating_add(gap)
+            && self.y0 <= other.y1.saturating_add(gap)
+            && other.y0 <= self.y1.saturating_add(gap)
+    }
+
+    /// This box clipped to `[0, w) × [0, h)`, `None` when nothing is left.
+    pub fn clipped(self, w: u32, h: u32) -> Option<Self> {
+        Self::new(self.x0, self.y0, self.x1.min(w), self.y1.min(h))
+    }
+}
+
+/// Most boxes a [`RectSet`] keeps apart.
+pub const RECT_SET_CAPACITY: usize = 8;
+/// Boxes closer than this many pixels merge (the glyphs of one label, a bar and its text).
+const RECT_MERGE_GAP: u32 = 24;
+
+/// Up to [`RECT_SET_CAPACITY`] boxes that never share a pixel.
+///
+/// A box that touches or nearly touches another merges with it. Past capacity, the two boxes
+/// whose union adds the least area merge. Nametags over three players at different places on
+/// the screen therefore stay three small boxes instead of one box over most of a 4K screen,
+/// which every frame would copy, upload and blend in full.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RectSet {
+    rects: [PixelRect; RECT_SET_CAPACITY],
+    len: usize,
+}
+
+impl RectSet {
+    /// A set holding just `r`.
+    pub fn single(r: PixelRect) -> Self {
+        let mut set = Self::default();
+        set.insert(r);
+        set
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn as_slice(&self) -> &[PixelRect] {
+        &self.rects[..self.len]
+    }
+
+    /// Pixels covered (the boxes never overlap).
+    pub fn area(&self) -> u64 {
+        self.as_slice().iter().map(PixelRect::area).sum()
+    }
+
+    /// One box around all of them.
+    pub fn bounds(&self) -> Option<PixelRect> {
+        self.as_slice().iter().copied().reduce(PixelRect::union)
+    }
+
+    pub fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    /// Every box clipped to `[0, w) × [0, h)`; boxes left empty are dropped.
+    #[must_use]
+    pub fn clipped(&self, w: u32, h: u32) -> Self {
+        let mut out = Self::default();
+        for r in self.as_slice().iter().filter_map(|r| r.clipped(w, h)) {
+            out.rects[out.len] = r;
+            out.len += 1;
+        }
+        out
+    }
+
+    fn remove(&mut self, i: usize) {
+        self.rects.copy_within(i + 1..self.len, i);
+        self.len -= 1;
+    }
+
+    pub fn insert(&mut self, r: PixelRect) {
+        let mut r = r;
+        // Absorb every box near `r`; repeat, because each absorption grows `r`.
+        while let Some(i) = self
+            .as_slice()
+            .iter()
+            .position(|e| e.near(&r, RECT_MERGE_GAP))
+        {
+            r = r.union(self.rects[i]);
+            self.remove(i);
+        }
+        if self.len < RECT_SET_CAPACITY {
+            self.rects[self.len] = r;
+            self.len += 1;
+            return;
+        }
+        // Full: merge `r` into one box, or two boxes together, whichever adds the least area.
+        let growth =
+            |a: PixelRect, b: PixelRect| a.union(b).area().saturating_sub(a.area() + b.area());
+        let mut best = (u64::MAX, usize::MAX, 0);
+        for i in 0..self.len {
+            let g = growth(r, self.rects[i]);
+            if g < best.0 {
+                best = (g, usize::MAX, i);
+            }
+            for j in i + 1..self.len {
+                let g = growth(self.rects[i], self.rects[j]);
+                if g < best.0 {
+                    best = (g, i, j);
+                }
+            }
+        }
+        let (_, i, j) = best;
+        if i == usize::MAX {
+            let merged = r.union(self.rects[j]);
+            self.remove(j);
+            self.insert(merged);
+        } else {
+            let merged = self.rects[i].union(self.rects[j]);
+            self.remove(j);
+            self.remove(i);
+            self.rects[self.len] = r;
+            self.len += 1;
+            // The merged box may now overlap others: inserting it absorbs them.
+            self.insert(merged);
+        }
+    }
+
+    /// Adds every box of `other`.
+    pub fn extend(&mut self, other: &Self) {
+        for &r in other.as_slice() {
+            self.insert(r);
+        }
+    }
 }
 
 impl OverlayCanvas {
@@ -1025,7 +1303,73 @@ impl OverlayCanvas {
             phys_height: h,
             dpi_scale: 1.0,
             pixels: vec![0u8; (w as usize) * (h as usize) * 4],
+            drawn: RectSet::default(),
+            pending_upload: RectSet::default(),
+            needs_full_clear: true,
+            always_full_clear: false,
         }
+    }
+
+    /// Fallback to the old whole-canvas behaviour (`AMERICASM_OVERLAY_FULL_UPLOAD=1`).
+    pub fn set_always_full_clear(&mut self, on: bool) {
+        self.always_full_clear = on;
+    }
+
+    /// The whole physical canvas.
+    pub fn full_rect(&self) -> PixelRect {
+        PixelRect {
+            x0: 0,
+            y0: 0,
+            x1: self.phys_width.max(1),
+            y1: self.phys_height.max(1),
+        }
+    }
+
+    /// Bounds of the visible content (everything drawn since the last clear), `None` when the
+    /// canvas is fully transparent.
+    pub fn content_bounds(&self) -> Option<PixelRect> {
+        self.drawn.bounds()
+    }
+
+    /// Boxes holding the visible content: the only pixels the GPU needs to blend.
+    pub fn content_rects(&self) -> RectSet {
+        self.drawn
+    }
+
+    /// Bounds of the pixels changed since the GPU copy was last updated ([`Self::ack_upload`]).
+    pub fn pending_upload(&self) -> Option<PixelRect> {
+        self.pending_upload.bounds()
+    }
+
+    /// Boxes changed since the GPU copy was last updated: the only pixels to upload.
+    pub fn pending_upload_rects(&self) -> RectSet {
+        self.pending_upload
+    }
+
+    /// The GPU copy now matches the canvas.
+    pub fn ack_upload(&mut self) {
+        self.pending_upload.clear();
+    }
+
+    /// The GPU copy is new or lost: the next upload must carry the whole canvas.
+    pub fn mark_all_pending(&mut self) {
+        self.pending_upload = RectSet::single(self.full_rect());
+    }
+
+    /// Records that `[x0, x1) × [y0, y1)` (already clipped to the canvas) was written.
+    #[inline]
+    fn mark_drawn(&mut self, x0: u32, y0: u32, x1: u32, y1: u32) {
+        if let Some(r) = PixelRect::new(x0, y0, x1, y1) {
+            self.drawn.insert(r);
+            self.pending_upload.insert(r);
+        }
+    }
+
+    /// Re-laid-out buffer: forget what was drawn, wipe everything at the next clear.
+    fn reset_tracking(&mut self) {
+        self.drawn.clear();
+        self.needs_full_clear = true;
+        self.mark_all_pending();
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -1041,6 +1385,7 @@ impl OverlayCanvas {
         self.phys_height = h;
         self.dpi_scale = 1.0;
         self.pixels.resize((w as usize) * (h as usize) * 4, 0);
+        self.reset_tracking();
     }
 
     /// Resizes the canvas to native physical swapchain dimensions (`phys_w × phys_h`) while
@@ -1055,10 +1400,7 @@ impl OverlayCanvas {
         };
         let lw = ((pw as f32 / scale).round() as u32).max(1);
         let lh = ((ph as f32 / scale).round() as u32).max(1);
-        if self.phys_width == pw
-            && self.phys_height == ph
-            && self.width == lw
-            && self.height == lh
+        if self.phys_width == pw && self.phys_height == ph && self.width == lw && self.height == lh
         {
             self.dpi_scale = scale;
             return;
@@ -1069,6 +1411,7 @@ impl OverlayCanvas {
         self.phys_height = ph;
         self.dpi_scale = scale;
         self.pixels.resize((pw as usize) * (ph as usize) * 4, 0);
+        self.reset_tracking();
     }
 
     #[inline]
@@ -1081,9 +1424,38 @@ impl OverlayCanvas {
     }
 
     pub fn clear(&mut self, color: [u8; 4]) {
+        if color == [0; 4] {
+            if self.needs_full_clear || self.always_full_clear {
+                // Fresh or re-laid-out buffer: wipe all of it once.
+                self.pixels.fill(0);
+                self.mark_all_pending();
+            } else {
+                // Transparent in-world clear: only the boxes the last frame drew on hold pixels,
+                // so a frame with nametags clears those boxes instead of the whole 33 MB 4K canvas.
+                let stride = self.phys_width as usize * 4;
+                for r in self.drawn.as_slice() {
+                    let (c0, c1) = (r.x0 as usize * 4, r.x1 as usize * 4);
+                    for row in r.y0..r.y1 {
+                        let start = row as usize * stride;
+                        if let Some(span) = self.pixels.get_mut(start + c0..start + c1) {
+                            span.fill(0);
+                        }
+                    }
+                }
+                let drawn = self.drawn;
+                self.pending_upload.extend(&drawn);
+            }
+            self.drawn.clear();
+            self.needs_full_clear = false;
+            return;
+        }
         for px in self.pixels.chunks_exact_mut(4) {
             px.copy_from_slice(&color);
         }
+        self.needs_full_clear = false;
+        let full = self.full_rect();
+        self.drawn = RectSet::single(full);
+        self.pending_upload = RectSet::single(full);
     }
 
     pub fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: [u8; 4]) {
@@ -1101,12 +1473,13 @@ impl OverlayCanvas {
         if x0 >= x1 || y0 >= y1 {
             return;
         }
+        self.mark_drawn(x0, y0, x1, y1);
         let stride = self.phys_width as usize * 4;
+        let (c0, c1) = (x0 as usize * 4, x1 as usize * 4);
         for row in y0..y1 {
             let row_start = row as usize * stride;
-            for col in x0..x1 {
-                let off = row_start + col as usize * 4;
-                self.pixels[off..off + 4].copy_from_slice(&color);
+            for px in self.pixels[row_start + c0..row_start + c1].chunks_exact_mut(4) {
+                px.copy_from_slice(&color);
             }
         }
     }
@@ -1183,6 +1556,7 @@ impl OverlayCanvas {
         if x0 >= x1 || y0 >= y1 {
             return;
         }
+        self.mark_drawn(x0 as u32, y0 as u32, x1 as u32, y1 as u32);
 
         let n = phys_pts.len();
         let stride = self.phys_width as usize * 4;
@@ -1306,7 +1680,7 @@ impl OverlayCanvas {
                 pt(0.75, 0.50),
                 pt(0.56, 0.50),
             ],
-            COL_ACCENT_GREEN,
+            COL_ACCENT_BRAND,
         );
         // 4. Crisp white right descending ribbon leg (#F2F5F8).
         self.fill_polygon(
@@ -1360,7 +1734,9 @@ impl OverlayCanvas {
         }
         let phys_x = self.to_phys(x);
         let phys_y = self.to_phys(y);
-        let phys_clip_right = self.to_phys(x.saturating_add(max_w)).min(self.phys_width as i32);
+        let phys_clip_right = self
+            .to_phys(x.saturating_add(max_w))
+            .min(self.phys_width as i32);
         let phys_px = if (self.dpi_scale - 1.0).abs() < 0.001 {
             px_size
         } else {
@@ -1410,6 +1786,19 @@ impl OverlayCanvas {
         let clip_bottom = self.phys_height as i32;
         let stride = self.phys_width as usize * 4;
         let ca = u32::from(color[3]);
+        {
+            // Conservative bounds of what this glyph can touch.
+            let bx0 = x.clamp(0, self.phys_width as i32) as u32;
+            let bx1 = x
+                .saturating_add(rw)
+                .min(clip_right)
+                .clamp(0, self.phys_width as i32) as u32;
+            let by0 = y.clamp(0, clip_bottom) as u32;
+            let by1 = y.saturating_add(rh).clamp(0, clip_bottom) as u32;
+            if ca != 0 {
+                self.mark_drawn(bx0, by0, bx1, by1);
+            }
+        }
 
         for gy in 0..rh {
             let dy = y.saturating_add(gy);
@@ -1499,6 +1888,12 @@ pub struct StandaloneOverlayUi {
     pub loading_started_at: Option<Instant>,
     pub loading_resource_synced: usize,
     pub loading_resource_total: usize,
+    /// The running resource download, while one runs.
+    pub loading_download: Option<crate::join_gate::LoadingDownload>,
+    /// Resources that did not load, with why: shows the Retry / Join anyway panel.
+    pub loading_failures: Vec<(String, String)>,
+    /// When the current step began, for "taking longer than usual".
+    pub loading_stage_since: Option<Instant>,
     pub loading_theme: Option<LoadingScreenTheme>,
     pub disconnect_card: Option<DisconnectCard>,
     pub chat_open: bool,
@@ -1526,6 +1921,22 @@ pub struct StandaloneOverlayUi {
     pub creator_face_zoom: bool,
     pub creator_rand_seed: u64,
     pub creator_error: Option<String>,
+    /// Character browser beside the Creator: open, group tab, search text and focus, first row.
+    pub creator_browse_open: bool,
+    pub creator_browse_group: Option<PedGroup>,
+    pub creator_browse_query: String,
+    pub creator_browse_focused: bool,
+    pub creator_browse_scroll: usize,
+    /// Rows the browser list showed last frame (for the mouse wheel).
+    pub creator_browse_visible: usize,
+    /// Outfit preset worn by a game character that has presets.
+    pub creator_outfit_idx: u16,
+    /// Looks a game character without presets wore in this visit, and the one it wears.
+    pub creator_looks: Vec<u32>,
+    pub creator_look_pos: usize,
+    /// The server's `[characters]` rules: game characters allowed, and groups it locks.
+    pub creator_game_characters: bool,
+    pub creator_locked_groups: Vec<PedGroup>,
     pub toasts: Vec<(String, Instant)>,
     pub help_text: Option<(String, Instant)>,
     pub hitmarker: Option<(bool, Instant)>,
@@ -1538,6 +1949,7 @@ pub struct StandaloneOverlayUi {
     fetch_slot: Arc<Mutex<DirectoryFetchSlot>>,
     last_fetch_revision: u64,
     last_render_fingerprint: Option<u64>,
+    last_marker_camera: Option<CameraProjectionSnapshot>,
     render_count: u64,
     skipped_render_count: u64,
     caret_epoch: Instant,
@@ -1571,6 +1983,9 @@ impl StandaloneOverlayUi {
             loading_started_at: None,
             loading_resource_synced: 0,
             loading_resource_total: 0,
+            loading_download: None,
+            loading_failures: Vec::new(),
+            loading_stage_since: None,
             loading_theme: None,
             disconnect_card: None,
             chat_open: false,
@@ -1604,6 +2019,17 @@ impl StandaloneOverlayUi {
             creator_face_zoom: false,
             creator_rand_seed: 0x9E37_79B9_7F4A_7C15,
             creator_error: None,
+            creator_browse_open: false,
+            creator_browse_group: None,
+            creator_browse_query: String::new(),
+            creator_browse_focused: false,
+            creator_browse_scroll: 0,
+            creator_browse_visible: 12,
+            creator_outfit_idx: 0,
+            creator_looks: Vec::new(),
+            creator_look_pos: 0,
+            creator_game_characters: true,
+            creator_locked_groups: Vec::new(),
             toasts: Vec::new(),
             help_text: None,
             hitmarker: None,
@@ -1616,6 +2042,7 @@ impl StandaloneOverlayUi {
             fetch_slot: Arc::new(Mutex::new(DirectoryFetchSlot::default())),
             last_fetch_revision: 0,
             last_render_fingerprint: None,
+            last_marker_camera: None,
             render_count: 0,
             skipped_render_count: 0,
             caret_epoch: Instant::now(),
@@ -1690,15 +2117,18 @@ impl StandaloneOverlayUi {
         }
     }
 
-    /// Applies a clean dressed starter outfit when all clothing slots are still at bare default `0`.
+    /// Applies a uniform, plain starter outfit when all clothing slots are still at bare default `0`
+    /// (Plain White Tee + Plain Black Joggers + Plain Low-Top Sneakers, zero random accessories)
+    /// so every player begins from the exact same clean canvas.
     pub fn apply_default_starter_outfit(&mut self) {
         if self.creator_appearance.top_drawable == 0
             && self.creator_appearance.pants_drawable == 0
             && self.creator_appearance.shoes_drawable == 0
         {
-            self.creator_appearance.top_drawable = 3;
-            self.creator_appearance.pants_drawable = 3;
-            self.creator_appearance.shoes_drawable = 1;
+            self.creator_appearance.top_drawable = 2; // White T-Shirt (both Male & Female)
+            self.creator_appearance.pants_drawable = 3; // Plain Black Joggers / Cargos
+            self.creator_appearance.shoes_drawable = 5; // Plain Low-Top Sneakers
+            self.creator_appearance.accessories_drawable = 0;
             self.sync_creator_wardrobe_hashes();
         }
     }
@@ -1874,6 +2304,39 @@ impl StandaloneOverlayUi {
                 Some(OverlayCommand::NetdumpControl(mode))
             }
             "binds" => Some(OverlayCommand::ListKeybinds),
+            "photo" | "photomode" => Some(OverlayCommand::PhotoMode),
+            "capture" | "netcapture" => Some(OverlayCommand::NetCapture),
+            "hudhide" => {
+                match crate::hud_parts::parse_mask(rest) {
+                    Some(mask) => {
+                        crate::hud_parts::set_mask(mask);
+                        self.push_console_log(format!("HUDHIDE: MASK {mask:#018x}"));
+                    }
+                    None => self.push_console_log("USAGE: HUDHIDE <WHEEL|OFF|ID,ID,...>"),
+                }
+                None
+            }
+            "hudshow" => {
+                match crate::hud_parts::parse_force_show(rest) {
+                    Some(id) => {
+                        crate::hud_parts::set_force_show(id);
+                        let what = id.map_or_else(|| "OFF".to_owned(), |i| format!("PART {i}"));
+                        self.push_console_log(format!("HUDSHOW: {what}"));
+                    }
+                    None => self.push_console_log("USAGE: HUDSHOW <PART ID|OFF>"),
+                }
+                None
+            }
+            "gadget" => match parse_gadget_arg(rest) {
+                Some(item) => Some(OverlayCommand::Gadget(item)),
+                None => {
+                    self.push_console_log("USAGE: GADGET <ROD|BINOCULARS|FLASHLIGHT|OFF>");
+                    None
+                }
+            },
+            "streamproof" => Some(OverlayCommand::StreamProof(
+                (!rest.trim().is_empty()).then(|| rest.trim().to_owned()),
+            )),
             "bind" => {
                 let mut parts = rest.split_whitespace();
                 let (Some(action), Some(key)) = (parts.next(), parts.next()) else {
@@ -1961,6 +2424,13 @@ impl StandaloneOverlayUi {
                 self.console_scroll = 0;
                 None
             }
+            // Debug only: crashes on purpose to check the crash reports (needs AMERICASM_CRASH_TEST=1).
+            "crashtest" => {
+                if let Err(msg) = crate::crash::run_crash_test(rest) {
+                    self.push_console_log(msg);
+                }
+                None
+            }
             "say" => {
                 if rest.is_empty() {
                     self.push_console_log("USAGE: SAY <MESSAGE>");
@@ -1972,16 +2442,23 @@ impl StandaloneOverlayUi {
             }
             "help" => {
                 self.push_console_log(
-                    "COMMANDS: CONNECT <HOST> | DISCONNECT | STATUS | NETGRAPH | DEVHUD | NETDUMP [START|STOP] | RESMON | DIAG | BINDS | BIND <ACT> <KEY> | VOICE_VOL <PID> <0..2> | VOICE_MUTE <PID> | VOICE_VAD [ON|OFF] | VOICE_TEST | SAY <MSG> | CLEAR | QUIT",
+                    "COMMANDS: CONNECT <HOST> | DISCONNECT | STATUS | NETGRAPH | DEVHUD | NETDUMP [START|STOP] | RESMON | DIAG | BINDS | BIND <ACT> <KEY> | PHOTO | CAPTURE | GADGET <ROD|BINOCULARS|FLASHLIGHT|OFF> | VOICE_VOL <PID> <0..2> | VOICE_MUTE <PID> | VOICE_VAD [ON|OFF] | VOICE_TEST | SAY <MSG> | CLEAR | QUIT",
+                );
+                self.push_console_log(
+                    "ANY OTHER LINE GOES TO RESOURCES AND THE SERVER AS /<LINE> (HELD WHILE JOINING)",
                 );
                 None
             }
-            other => {
-                self.push_console_log(format!(
-                    "UNKNOWN COMMAND '{}' - TYPE 'HELP'",
-                    other.to_ascii_uppercase()
-                ));
-                None
+            _ => {
+                // Not a client console command: pass it on as a slash command. The runtime tries
+                // client resource commands first, then the server (held while a join is in progress).
+                let line = if trimmed.starts_with('/') {
+                    trimmed.to_owned()
+                } else {
+                    format!("/{trimmed}")
+                };
+                self.push_console_log(format!("-> {line}"));
+                Some(OverlayCommand::SendChat(line))
             }
         }
     }
@@ -2027,7 +2504,10 @@ impl StandaloneOverlayUi {
                     }
                     for entry in lan.entries() {
                         let ep = entry.addr.to_string();
-                        pings_ms.insert(normalize_server_endpoint(&ep).to_ascii_lowercase(), entry.rtt_ms);
+                        pings_ms.insert(
+                            normalize_server_endpoint(&ep).to_ascii_lowercase(),
+                            entry.rtt_ms,
+                        );
                         if !combined
                             .iter()
                             .any(|s| s.endpoint.eq_ignore_ascii_case(&ep))
@@ -2086,9 +2566,10 @@ impl StandaloneOverlayUi {
             self.servers = slot.listings.clone();
             self.server_pings = slot.pings_ms.clone();
             if self.servers.is_empty() {
-                self.status_banner = slot.last_error.as_ref().map(|_| {
-                    "Server directory offline — use Direct Connect or LAN".to_owned()
-                });
+                self.status_banner = slot
+                    .last_error
+                    .as_ref()
+                    .map(|_| "Server directory offline — use Direct Connect or LAN".to_owned());
             } else {
                 self.status_banner = None;
             }
@@ -2111,9 +2592,11 @@ impl StandaloneOverlayUi {
             let mut recent_out = Vec::new();
             for saved in self.browser_store.recent_history(32) {
                 let norm_ep = normalize_server_endpoint(&saved.endpoint).to_ascii_lowercase();
-                if let Some(live) = self.servers.iter().find(|s| {
-                    normalize_server_endpoint(&s.endpoint).eq_ignore_ascii_case(&norm_ep)
-                }) {
+                if let Some(live) = self
+                    .servers
+                    .iter()
+                    .find(|s| normalize_server_endpoint(&s.endpoint).eq_ignore_ascii_case(&norm_ep))
+                {
                     recent_out.push(live.clone());
                 } else {
                     recent_out.push(ServerListing {
@@ -2145,9 +2628,10 @@ impl StandaloneOverlayUi {
         if self.tab == BrowserTab::Favorites {
             for saved in self.browser_store.favorites() {
                 let norm_ep = normalize_server_endpoint(&saved.endpoint).to_ascii_lowercase();
-                if !merged.iter().any(|s| {
-                    normalize_server_endpoint(&s.endpoint).eq_ignore_ascii_case(&norm_ep)
-                }) {
+                if !merged
+                    .iter()
+                    .any(|s| normalize_server_endpoint(&s.endpoint).eq_ignore_ascii_case(&norm_ep))
+                {
                     merged.push(ServerListing {
                         server_id: format!("fav:{norm_ep}"),
                         name: if saved.name.trim().is_empty() {
@@ -2200,8 +2684,11 @@ impl StandaloneOverlayUi {
         if !same_loading {
             self.loading_stage = LoadingStage::Resolving;
             self.loading_started_at = Some(Instant::now());
+            self.loading_stage_since = self.loading_started_at;
             self.loading_resource_synced = 0;
             self.loading_resource_total = 0;
+            self.loading_download = None;
+            self.loading_failures.clear();
             self.loading_theme = None;
         }
         self.disconnect_card = None;
@@ -2213,15 +2700,70 @@ impl StandaloneOverlayUi {
 
     pub fn set_loading_stage(&mut self, stage: LoadingStage) {
         if self.screen == OverlayScreen::Loading {
+            if self.loading_stage != stage {
+                self.loading_stage_since = Some(Instant::now());
+            }
             self.loading_stage = stage;
+            if stage != LoadingStage::SyncingResources {
+                self.loading_download = None;
+                self.loading_failures.clear();
+            }
         }
     }
 
     pub fn set_loading_resource_progress(&mut self, synced: usize, total: usize) {
         self.loading_resource_synced = synced;
         self.loading_resource_total = total;
-        if self.screen == OverlayScreen::Loading && total > 0 {
-            self.loading_stage = LoadingStage::SyncingResources;
+        // Resource counts arrive every tick: they move the screen on to the resources step, never
+        // back from a later one.
+        if self.screen == OverlayScreen::Loading
+            && total > 0
+            && self.loading_stage.step_index() < LoadingStage::SyncingResources.step_index()
+        {
+            self.set_loading_stage(LoadingStage::SyncingResources);
+        }
+    }
+
+    /// The running resource download (`None` when none runs).
+    pub fn set_loading_download(&mut self, download: Option<crate::join_gate::LoadingDownload>) {
+        self.loading_download = download;
+    }
+
+    /// Resources that did not load; a non-empty list shows Retry / Join anyway.
+    pub fn set_loading_failures(&mut self, failures: Vec<(String, String)>) {
+        self.loading_failures = failures;
+    }
+
+    /// Seconds the current step has lasted.
+    fn loading_stage_secs(&self) -> u64 {
+        self.loading_stage_since
+            .or(self.loading_started_at)
+            .map_or(0, |t| t.elapsed().as_secs())
+    }
+
+    /// How full the loading bar is: by bytes while downloading, by time while the world loads.
+    pub fn loading_progress_pct(&self) -> u8 {
+        match self.loading_stage {
+            LoadingStage::SyncingResources => {
+                let frac = match &self.loading_download {
+                    Some(d) if d.bytes_total > 0 => {
+                        Some((d.bytes_done.min(d.bytes_total) * 54 / d.bytes_total) as u8)
+                    }
+                    Some(d) if d.files_total > 0 => {
+                        Some((d.files_done.min(d.files_total) * 54 / d.files_total) as u8)
+                    }
+                    _ => None,
+                };
+                match frac {
+                    Some(f) => (26 + f).min(80),
+                    None => self.loading_stage.progress_pct_with_resources(
+                        self.loading_resource_synced,
+                        self.loading_resource_total,
+                    ),
+                }
+            }
+            LoadingStage::LoadingWorld => 82 + (self.loading_stage_secs().min(60) * 12 / 60) as u8,
+            st => st.progress_pct(),
         }
     }
 
@@ -2255,12 +2797,7 @@ impl StandaloneOverlayUi {
     }
 
     /// Shows the Flat Industrial Reconnect / Back to Browser recovery card on unexpected disconnect.
-    pub fn show_disconnect_card(
-        &mut self,
-        endpoint: String,
-        server_name: String,
-        reason: String,
-    ) {
+    pub fn show_disconnect_card(&mut self, endpoint: String, server_name: String, reason: String) {
         self.screen = OverlayScreen::StartupBrowser;
         self.loading_started_at = None;
         self.chat_open = false;
@@ -2298,6 +2835,20 @@ impl StandaloneOverlayUi {
 
     /// Handles mouse wheel scrolling inside the `F8` console or Startup Server Browser.
     pub fn on_mouse_wheel(&mut self, delta: i32) {
+        if !self.console_open
+            && self.screen == OverlayScreen::InWorld
+            && self.creator_open
+            && self.creator_browse_open
+        {
+            let len = self.creator_model_list().len();
+            let max_scroll = len.saturating_sub(self.creator_browse_visible.max(1));
+            if delta < 0 {
+                self.creator_browse_scroll = (self.creator_browse_scroll + 3).min(max_scroll);
+            } else if delta > 0 {
+                self.creator_browse_scroll = self.creator_browse_scroll.saturating_sub(3);
+            }
+            return;
+        }
         if self.console_open {
             let max_scroll = self.console_logs.len().saturating_sub(1);
             if delta > 0 {
@@ -2335,6 +2886,9 @@ impl StandaloneOverlayUi {
         ) {
             self.direct_connect_focused = false;
             self.direct_connect_select_all = false;
+        }
+        if !matches!(hit, Some(HitAction::CreatorBrowseFocusSearch)) {
+            self.creator_browse_focused = false;
         }
         if !matches!(hit, Some(HitAction::FocusSearch)) {
             self.search_focused = false;
@@ -2392,6 +2946,15 @@ impl StandaloneOverlayUi {
                 self.return_to_browser(Some("Connection cancelled.".to_owned()));
                 Some(OverlayCommand::CancelConnect)
             }
+            HitAction::ClickRetryResources => {
+                self.loading_failures.clear();
+                self.loading_download = None;
+                Some(OverlayCommand::RetryResources)
+            }
+            HitAction::ClickJoinAnyway => {
+                self.loading_failures.clear();
+                Some(OverlayCommand::JoinWithoutResources)
+            }
             HitAction::ClickReconnectLast => {
                 let card = self.disconnect_card.take()?;
                 let lower = card.reason.to_ascii_lowercase();
@@ -2401,7 +2964,11 @@ impl StandaloneOverlayUi {
                 if is_key_mismatch {
                     self.clear_tofu_pin_for_endpoint(&card.endpoint);
                 }
-                self.record_recent_server(&card.endpoint, &card.server_name, ServerProfile::default());
+                self.record_recent_server(
+                    &card.endpoint,
+                    &card.server_name,
+                    ServerProfile::default(),
+                );
                 self.begin_loading(&card.endpoint, &card.server_name);
                 Some(OverlayCommand::Connect {
                     endpoint: card.endpoint,
@@ -2488,9 +3055,9 @@ impl StandaloneOverlayUi {
                 if let Some(saved) = self.browser_store.recent_history(1).into_iter().next() {
                     let norm = normalize_server_endpoint(&saved.endpoint);
                     let key = norm.to_ascii_lowercase();
-                    let now_fav = self
-                        .browser_store
-                        .toggle_favorite(&norm, &saved.name, saved.profile);
+                    let now_fav =
+                        self.browser_store
+                            .toggle_favorite(&norm, &saved.name, saved.profile);
                     if now_fav {
                         self.favorites.insert(key);
                         self.favorites.insert(saved.endpoint.to_ascii_lowercase());
@@ -2502,23 +3069,31 @@ impl StandaloneOverlayUi {
                 None
             }
             HitAction::ClickConnectButton => self.submit_connect(),
-            HitAction::CreatorPrevModel => {
-                self.creator_preset_idx = if self.creator_preset_idx == 0 {
-                    RP_PED_PRESETS.len() - 1
-                } else {
-                    self.creator_preset_idx - 1
-                };
-                let model = RP_PED_PRESETS[self.creator_preset_idx].1;
-                self.creator_appearance.ped_model = model;
-                self.sync_creator_wardrobe_hashes();
-                Some(OverlayCommand::PreviewCharacterModel(model))
+            HitAction::CreatorPrevModel => self.step_creator_model(-1),
+            HitAction::CreatorNextModel => self.step_creator_model(1),
+            HitAction::CreatorBrowseToggle => {
+                self.creator_browse_open = !self.creator_browse_open;
+                self.creator_browse_focused = self.creator_browse_open;
+                if self.creator_browse_open {
+                    self.scroll_browser_to_current();
+                }
+                None
             }
-            HitAction::CreatorNextModel => {
-                self.creator_preset_idx = (self.creator_preset_idx + 1) % RP_PED_PRESETS.len();
-                let model = RP_PED_PRESETS[self.creator_preset_idx].1;
-                self.creator_appearance.ped_model = model;
-                self.sync_creator_wardrobe_hashes();
-                Some(OverlayCommand::PreviewCharacterModel(model))
+            HitAction::CreatorBrowseGroup(group) => {
+                self.creator_browse_group = group;
+                self.creator_browse_scroll = 0;
+                self.scroll_browser_to_current();
+                None
+            }
+            HitAction::CreatorBrowsePick(pos) => PED_MODELS
+                .get(usize::from(pos))
+                .and_then(|m| self.set_creator_model(m.key)),
+            HitAction::CreatorBrowseFocusSearch => {
+                self.creator_browse_focused = true;
+                None
+            }
+            HitAction::CreatorAdjust(CreatorField::Outfit, delta) => {
+                self.step_creator_outfit(delta)
             }
             HitAction::CreatorAdjust(field, delta) => {
                 self.step_creator_field(field, delta);
@@ -2546,6 +3121,15 @@ impl StandaloneOverlayUi {
                     .wrapping_mul(6_364_136_223_846_793_005)
                     .wrapping_add(1_442_695_040_888_963_407);
                 let s = self.creator_rand_seed;
+                // A game character: Randomize picks another character from the browser's list.
+                if !is_creator_body(self.creator_appearance.ped_model) {
+                    let list = self.creator_model_list();
+                    if list.is_empty() {
+                        return None;
+                    }
+                    let key = list[((s >> 20) as usize) % list.len()].key;
+                    return self.set_creator_model(key);
+                }
                 self.creator_preset_idx = ((s >> 32) as usize) % RP_PED_PRESETS.len();
                 let model = RP_PED_PRESETS[self.creator_preset_idx].1;
                 let gender = model_gender(model);
@@ -2572,6 +3156,19 @@ impl StandaloneOverlayUi {
                     accessories_texture: ((s >> 51) % 8) as u8,
                     ..CreatorAppearanceDraft::default()
                 };
+                // A hat or glasses one time in three each.
+                let pick_group = |shift: u32, group: crate::metaped_wardrobe::AccessoryGroup| {
+                    let count = crate::metaped_wardrobe::count_for_group_and_gender(group, gender);
+                    if count == 0 || !(s >> shift).is_multiple_of(3) {
+                        0
+                    } else {
+                        (((s >> (shift + 2)) as usize) % count + 1) as u16
+                    }
+                };
+                self.creator_appearance.hat =
+                    pick_group(54, crate::metaped_wardrobe::AccessoryGroup::Hat);
+                self.creator_appearance.glasses =
+                    pick_group(58, crate::metaped_wardrobe::AccessoryGroup::Glasses);
                 self.sync_creator_wardrobe_hashes();
                 Some(OverlayCommand::PreviewCharacterAppearance(
                     self.creator_appearance,
@@ -2628,7 +3225,46 @@ impl StandaloneOverlayUi {
         app.top_item_hash = resolve_u16(&mut app.top_drawable, WardrobeSlot::Top);
         app.pants_item_hash = resolve_u16(&mut app.pants_drawable, WardrobeSlot::Pants);
         app.shoes_item_hash = resolve_u16(&mut app.shoes_drawable, WardrobeSlot::Shoes);
-        app.accessory_item_hash = resolve_u16(&mut app.accessories_drawable, WardrobeSlot::Accessory);
+        app.accessory_item_hash =
+            resolve_u16(&mut app.accessories_drawable, WardrobeSlot::Accessory);
+        // Hats and glasses have their own slots: the plain accessory never holds one (after a
+        // body change the same index can land on a hat).
+        if crate::metaped_wardrobe::find_item_by_hash(app.accessory_item_hash)
+            .is_some_and(crate::metaped_wardrobe::is_grouped_accessory)
+        {
+            app.accessories_drawable =
+                crate::metaped_wardrobe::step_plain_accessory(app.accessories_drawable, 1, gender);
+            app.accessory_item_hash =
+                resolve_u16(&mut app.accessories_drawable, WardrobeSlot::Accessory);
+        }
+        let resolve_group =
+            |idx: &mut u16, group: crate::metaped_wardrobe::AccessoryGroup| -> u32 {
+                let count = crate::metaped_wardrobe::count_for_group_and_gender(group, gender);
+                if usize::from(*idx) > count {
+                    *idx = count as u16;
+                }
+                if *idx == 0 {
+                    0
+                } else {
+                    crate::metaped_wardrobe::item_at_group_and_gender(
+                        group,
+                        gender,
+                        usize::from(*idx) - 1,
+                    )
+                    .map_or(0, |item| item.hash)
+                }
+            };
+        app.hat_item_hash =
+            resolve_group(&mut app.hat, crate::metaped_wardrobe::AccessoryGroup::Hat);
+        app.glasses_item_hash = resolve_group(
+            &mut app.glasses,
+            crate::metaped_wardrobe::AccessoryGroup::Glasses,
+        );
+        let under_count = crate::metaped_wardrobe::undershirt_count(gender);
+        if usize::from(app.undershirt) > under_count {
+            app.undershirt = under_count as u16;
+        }
+        app.undershirt_item_hash = crate::metaped_wardrobe::undershirt_at(gender, app.undershirt);
         // Pack Body Muscle / Chest / Belly into unused texture bytes for zero-breakage MP & SQLite sync.
         app.pants_texture = crate::metaped_wardrobe::encode_body_slider_u8(app.body_muscle);
         app.shoes_texture = crate::metaped_wardrobe::encode_body_slider_u8(app.body_chest);
@@ -2638,7 +3274,7 @@ impl StandaloneOverlayUi {
     fn step_creator_field(&mut self, field: CreatorField, delta: i8) {
         use crate::metaped_wardrobe::{
             BODY_SLIDER_MAX, BODY_SLIDER_MIN, WardrobeSlot, count_for_slot_and_gender,
-            model_gender,
+            model_gender, step_skipping_never_shows,
         };
         fn wrap_u16(cur: u16, delta: i8, max_inclusive: u16) -> u16 {
             let span = i32::from(max_inclusive) + 1;
@@ -2665,22 +3301,42 @@ impl StandaloneOverlayUi {
         let app = &mut self.creator_appearance;
         match field {
             CreatorField::HairStyle => {
-                app.hair_style = wrap_u16(app.hair_style, delta, max_for(WardrobeSlot::Hair));
+                app.hair_style = step_skipping_never_shows(
+                    WardrobeSlot::Hair,
+                    gender,
+                    app.hair_style,
+                    delta,
+                    max_for(WardrobeSlot::Hair),
+                );
             }
             CreatorField::HairColor => {
-                app.hair_color =
-                    wrap_u8(app.hair_color, delta, max_for(WardrobeSlot::HairColor) as u8);
+                app.hair_color = wrap_u8(
+                    app.hair_color,
+                    delta,
+                    max_for(WardrobeSlot::HairColor) as u8,
+                );
             }
             CreatorField::BeardStyle => {
                 app.beard_style =
                     wrap_u16(app.beard_style, delta, max_for(WardrobeSlot::FacialHair));
             }
             CreatorField::EyebrowsStyle | CreatorField::TopVar => {
-                app.top_texture =
-                    wrap_u8(app.top_texture, delta, max_for(WardrobeSlot::Eyebrows) as u8);
+                app.top_texture = step_skipping_never_shows(
+                    WardrobeSlot::Eyebrows,
+                    gender,
+                    u16::from(app.top_texture),
+                    delta,
+                    max_for(WardrobeSlot::Eyebrows),
+                ) as u8;
             }
             CreatorField::TopStyle => {
-                app.top_drawable = wrap_u16(app.top_drawable, delta, max_for(WardrobeSlot::Top));
+                app.top_drawable = step_skipping_never_shows(
+                    WardrobeSlot::Top,
+                    gender,
+                    app.top_drawable,
+                    delta,
+                    max_for(WardrobeSlot::Top),
+                );
             }
             CreatorField::PantsStyle => {
                 app.pants_drawable =
@@ -2693,11 +3349,29 @@ impl StandaloneOverlayUi {
             }
             CreatorField::ShoesVar => app.shoes_texture = wrap_u8(app.shoes_texture, delta, 7),
             CreatorField::AccStyle => {
-                app.accessories_drawable = wrap_u16(
+                app.accessories_drawable = crate::metaped_wardrobe::step_plain_accessory(
                     app.accessories_drawable,
                     delta,
-                    max_for(WardrobeSlot::Accessory),
+                    gender,
                 );
+            }
+            CreatorField::UnderStyle => {
+                let max = crate::metaped_wardrobe::undershirt_count(gender) as u16;
+                app.undershirt = wrap_u16(app.undershirt, delta, max);
+            }
+            CreatorField::HatStyle => {
+                let max = crate::metaped_wardrobe::count_for_group_and_gender(
+                    crate::metaped_wardrobe::AccessoryGroup::Hat,
+                    gender,
+                ) as u16;
+                app.hat = wrap_u16(app.hat, delta, max);
+            }
+            CreatorField::GlassesStyle => {
+                let max = crate::metaped_wardrobe::count_for_group_and_gender(
+                    crate::metaped_wardrobe::AccessoryGroup::Glasses,
+                    gender,
+                ) as u16;
+                app.glasses = wrap_u16(app.glasses, delta, max);
             }
             CreatorField::AccVar => {
                 app.accessories_texture = wrap_u8(app.accessories_texture, delta, 7);
@@ -2707,8 +3381,155 @@ impl StandaloneOverlayUi {
             CreatorField::BodyMuscle => app.body_muscle = step_morph(app.body_muscle, delta),
             CreatorField::BodyHip => app.body_hip = step_morph(app.body_hip, delta),
             CreatorField::BodyShoulder => app.body_shoulder = step_morph(app.body_shoulder, delta),
+            // Outfits re-create the ped: see `step_creator_outfit`.
+            CreatorField::Outfit => {}
         }
         self.sync_creator_wardrobe_hashes();
+    }
+
+    /// Characters the Creator offers on this server, filtered by the browser's group and
+    /// search text (only the player bodies when the server allows no game characters).
+    pub fn creator_model_list(&self) -> Vec<&'static PedModelInfo> {
+        if !self.creator_game_characters {
+            return PED_MODELS
+                .iter()
+                .filter(|m| is_creator_body(m.key))
+                .collect();
+        }
+        americasm_proto::ped_catalog::search(self.creator_browse_group, &self.creator_browse_query)
+    }
+
+    /// Scrolls the browser so the Creator's character is in view (or to the top).
+    fn scroll_browser_to_current(&mut self) {
+        let key = self.creator_appearance.ped_model;
+        self.creator_browse_scroll = self
+            .creator_model_list()
+            .iter()
+            .position(|m| m.key == key)
+            .map_or(0, |i| i.saturating_sub(3));
+    }
+
+    /// Makes `key` the Creator's character. A game character starts in its own clothes and
+    /// outfit (every clothing row on "own"), a player body in the starter outfit; switching
+    /// between player bodies keeps the clothes.
+    pub fn set_creator_model(&mut self, key: u64) -> Option<OverlayCommand> {
+        if key == 0 || key == self.creator_appearance.ped_model {
+            return None;
+        }
+        let was_body = is_creator_body(self.creator_appearance.ped_model);
+        let body = is_creator_body(key);
+        if let Some(i) = RP_PED_PRESETS.iter().position(|&(_, m)| m == key) {
+            self.creator_preset_idx = i;
+        }
+        if body && was_body {
+            self.creator_appearance.ped_model = key;
+        } else {
+            self.creator_appearance = CreatorAppearanceDraft {
+                ped_model: key,
+                ..CreatorAppearanceDraft::default()
+            };
+            if body {
+                self.apply_default_starter_outfit();
+            }
+        }
+        self.creator_appearance.outfit = 0;
+        self.creator_outfit_idx = 0;
+        self.creator_looks.clear();
+        self.creator_look_pos = 0;
+        self.creator_error = None;
+        self.sync_creator_wardrobe_hashes();
+        // The whole draft, not just the model: the new body must get its own gender's clothes
+        // (sending the model alone kept the male T-shirt on the female body).
+        Some(OverlayCommand::PreviewCharacterAppearance(
+            self.creator_appearance,
+        ))
+    }
+
+    /// `<` / `>` on the character row: the previous or next character of the browser's list.
+    fn step_creator_model(&mut self, delta: i32) -> Option<OverlayCommand> {
+        let list = self.creator_model_list();
+        if list.is_empty() {
+            return None;
+        }
+        let n = list.len() as i32;
+        let cur = list
+            .iter()
+            .position(|m| m.key == self.creator_appearance.ped_model);
+        let next = match cur {
+            Some(i) => (i as i32 + delta).rem_euclid(n),
+            None if delta > 0 => 0,
+            None => n - 1,
+        } as usize;
+        let key = list[next].key;
+        let visible = self.creator_browse_visible.max(1);
+        if next < self.creator_browse_scroll || next >= self.creator_browse_scroll + visible {
+            self.creator_browse_scroll = next.saturating_sub(visible / 2);
+        }
+        self.set_creator_model(key)
+    }
+
+    /// `<` / `>` on the outfit row of a game character. With presets it steps through them;
+    /// without, `>` asks for a new random look and `<` goes back to the looks seen before.
+    fn step_creator_outfit(&mut self, delta: i8) -> Option<OverlayCommand> {
+        let model = self.creator_appearance.ped_model;
+        if is_creator_body(model) {
+            return None;
+        }
+        let presets = ped_model_info(model).map_or(0, |i| u16::from(i.outfits));
+        if presets > 0 {
+            let next = (i32::from(self.creator_outfit_idx) + i32::from(delta))
+                .rem_euclid(i32::from(presets));
+            self.creator_outfit_idx = next as u16;
+            return Some(OverlayCommand::PreviewCharacterOutfit {
+                model,
+                outfit: 0,
+                preset: Some(self.creator_outfit_idx),
+            });
+        }
+        if delta < 0 {
+            if self.creator_look_pos == 0 || self.creator_looks.is_empty() {
+                return None;
+            }
+            self.creator_look_pos -= 1;
+        } else if self.creator_look_pos + 1 < self.creator_looks.len() {
+            self.creator_look_pos += 1;
+        } else {
+            // A new random look: its outfit arrives with `note_creator_outfit`.
+            self.creator_look_pos = self.creator_looks.len();
+            return Some(OverlayCommand::PreviewCharacterOutfit {
+                model,
+                outfit: 0,
+                preset: None,
+            });
+        }
+        Some(OverlayCommand::PreviewCharacterOutfit {
+            model,
+            outfit: self.creator_looks[self.creator_look_pos],
+            preset: None,
+        })
+    }
+
+    /// The outfit the Creator's new ped wears (read back from the game after each swap).
+    pub fn note_creator_outfit(&mut self, model: u64, outfit: u32) {
+        if model != self.creator_appearance.ped_model || is_creator_body(model) || outfit == 0 {
+            return;
+        }
+        self.creator_appearance.outfit = outfit;
+        if ped_model_info(model).is_some_and(|i| i.outfits == 0) {
+            match self.creator_looks.iter().position(|&h| h == outfit) {
+                Some(p) => self.creator_look_pos = p,
+                None => {
+                    self.creator_looks.push(outfit);
+                    self.creator_look_pos = self.creator_looks.len() - 1;
+                }
+            }
+        }
+    }
+
+    /// The server's `[characters]` rules (GlobalState `americasm:characters`).
+    pub fn set_creator_character_rules(&mut self, game_characters: bool, locked: Vec<PedGroup>) {
+        self.creator_game_characters = game_characters;
+        self.creator_locked_groups = locked;
     }
 
     fn submit_character_creator(&mut self) -> Option<OverlayCommand> {
@@ -2718,7 +3539,11 @@ impl StandaloneOverlayUi {
             return None;
         }
         self.creator_error = None;
-        let ped_model = RP_PED_PRESETS[self.creator_preset_idx % RP_PED_PRESETS.len()].1;
+        let ped_model = if self.creator_appearance.ped_model != 0 {
+            self.creator_appearance.ped_model
+        } else {
+            RP_PED_PRESETS[self.creator_preset_idx % RP_PED_PRESETS.len()].1
+        };
         let mut appearance = self.creator_appearance;
         appearance.ped_model = ped_model;
         Some(OverlayCommand::CreateCharacter {
@@ -2804,6 +3629,14 @@ impl StandaloneOverlayUi {
             if self.direct_connect.len() < MAX_DIRECT_CONNECT_LEN {
                 self.direct_connect.push(ch);
             }
+        } else if self.screen == OverlayScreen::InWorld
+            && self.creator_open
+            && self.creator_browse_focused
+        {
+            if self.creator_browse_query.len() < 40 {
+                self.creator_browse_query.push(ch);
+                self.creator_browse_scroll = 0;
+            }
         } else if self.screen == OverlayScreen::InWorld && self.creator_open {
             if self.creator_name_select_all {
                 self.creator_name.clear();
@@ -2864,6 +3697,17 @@ impl StandaloneOverlayUi {
                 }
                 self.direct_connect.push(ch);
             }
+        } else if self.screen == OverlayScreen::InWorld
+            && self.creator_open
+            && self.creator_browse_focused
+        {
+            for ch in sanitized.chars() {
+                if self.creator_browse_query.len() >= 40 {
+                    break;
+                }
+                self.creator_browse_query.push(ch);
+            }
+            self.creator_browse_scroll = 0;
         } else if self.screen == OverlayScreen::InWorld && self.creator_open {
             if self.creator_name_select_all {
                 self.creator_name.clear();
@@ -2899,6 +3743,12 @@ impl StandaloneOverlayUi {
             self.search_select_all = true;
         } else if self.screen == OverlayScreen::StartupBrowser && self.direct_connect_focused {
             self.direct_connect_select_all = true;
+        } else if self.screen == OverlayScreen::InWorld
+            && self.creator_open
+            && self.creator_browse_focused
+        {
+            self.creator_browse_query.clear();
+            self.creator_browse_scroll = 0;
         } else if self.screen == OverlayScreen::InWorld && self.creator_open {
             self.creator_name_select_all = true;
         } else if self.screen == OverlayScreen::InWorld && self.chat_open {
@@ -2932,6 +3782,12 @@ impl StandaloneOverlayUi {
             } else {
                 self.direct_connect.pop();
             }
+        } else if self.screen == OverlayScreen::InWorld
+            && self.creator_open
+            && self.creator_browse_focused
+        {
+            self.creator_browse_query.pop();
+            self.creator_browse_scroll = 0;
         } else if self.screen == OverlayScreen::InWorld && self.creator_open {
             if self.creator_name_select_all {
                 self.creator_name.clear();
@@ -2992,6 +3848,11 @@ impl StandaloneOverlayUi {
                 self.chat_select_all = false;
                 None
             }
+            OverlayScreen::InWorld if self.creator_open && self.creator_browse_open => {
+                self.creator_browse_open = false;
+                self.creator_browse_focused = false;
+                None
+            }
             OverlayScreen::StartupBrowser => {
                 self.direct_connect_open = false;
                 self.direct_connect_focused = false;
@@ -3031,12 +3892,7 @@ impl StandaloneOverlayUi {
     /// Computes a fast 64-bit FNV-1a dirty fingerprint covering all visible UI state for
     /// `(width, height, hud)`. Identical fingerprints guarantee identical rendered RGBA8 pixels
     /// so `overlay_d3d12` can skip BOTH CPU software rasterization AND GPU texture upload.
-    pub fn compute_ui_fingerprint(
-        &self,
-        width: u32,
-        height: u32,
-        hud: &InWorldHudSnapshot,
-    ) -> u64 {
+    pub fn compute_ui_fingerprint(&self, width: u32, height: u32, hud: &InWorldHudSnapshot) -> u64 {
         let mut h = FnvHasher64::new();
         h.u32(width);
         h.u32(height);
@@ -3134,9 +3990,22 @@ impl StandaloneOverlayUi {
                 h.u8(self.loading_stage.step_index());
                 h.usize(self.loading_resource_synced);
                 h.usize(self.loading_resource_total);
-                let elapsed_secs = self
-                    .loading_started_at
-                    .map_or(0, |t| t.elapsed().as_secs());
+                h.u8(self.loading_progress_pct());
+                h.u64(self.loading_stage_secs());
+                if let Some(d) = &self.loading_download {
+                    h.usize(d.files_done);
+                    h.usize(d.files_total);
+                    h.u64(d.bytes_done >> 16);
+                    h.u64(d.bytes_per_sec.unwrap_or(0) >> 14);
+                    h.u64(d.stalled_secs);
+                    h.str(&d.current);
+                }
+                h.usize(self.loading_failures.len());
+                for (name, why) in &self.loading_failures {
+                    h.str(name);
+                    h.str(why);
+                }
+                let elapsed_secs = self.loading_started_at.map_or(0, |t| t.elapsed().as_secs());
                 h.u64(elapsed_secs);
                 h.u64(elapsed_secs / 4);
                 if let Some(theme) = &self.loading_theme {
@@ -3185,6 +4054,14 @@ impl StandaloneOverlayUi {
                 h.bool(hud.voice_enabled);
                 h.bool(hud.voice_ptt);
                 h.u8(hud.voice_range as u8);
+                h.u32(
+                    hud.local_health
+                        .map_or(u32::MAX, |v| v.max(0.0).round() as u32),
+                );
+                h.u32(
+                    hud.local_armor
+                        .map_or(u32::MAX, |v| v.max(0.0).round() as u32),
+                );
                 h.u64(hud.lmp3_caps);
                 h.bool(hud.netdump_active);
                 h.bool(self.resmon_hud_open);
@@ -3217,6 +4094,9 @@ impl StandaloneOverlayUi {
                     h.u8(self.creator_appearance.shoes_texture);
                     h.u32(u32::from(self.creator_appearance.accessories_drawable));
                     h.u8(self.creator_appearance.accessories_texture);
+                    h.u32(u32::from(self.creator_appearance.hat));
+                    h.u32(u32::from(self.creator_appearance.glasses));
+                    h.u32(u32::from(self.creator_appearance.undershirt));
                     h.u32(self.creator_appearance.hair_item_hash);
                     h.u32(self.creator_appearance.hair_color_item_hash);
                     h.u32(self.creator_appearance.beard_item_hash);
@@ -3229,8 +4109,23 @@ impl StandaloneOverlayUi {
                     h.u32(self.creator_appearance.body_belly.map_or(0, f32::to_bits));
                     h.u32(self.creator_appearance.body_muscle.map_or(0, f32::to_bits));
                     h.u32(self.creator_appearance.body_hip.map_or(0, f32::to_bits));
-                    h.u32(self.creator_appearance.body_shoulder.map_or(0, f32::to_bits));
+                    h.u32(
+                        self.creator_appearance
+                            .body_shoulder
+                            .map_or(0, f32::to_bits),
+                    );
                     h.opt_str(self.creator_error.as_deref());
+                    h.u32(self.creator_appearance.outfit);
+                    h.bool(self.creator_browse_open);
+                    h.u8(self.creator_browse_group.map_or(255, |g| g as u8));
+                    h.str(&self.creator_browse_query);
+                    h.bool(self.creator_browse_focused);
+                    h.usize(self.creator_browse_scroll);
+                    h.u32(u32::from(self.creator_outfit_idx));
+                    h.usize(self.creator_looks.len());
+                    h.usize(self.creator_look_pos);
+                    h.bool(self.creator_game_characters);
+                    h.usize(self.creator_locked_groups.len());
                     h.opt_hit_action(self.hovered_hit_action());
                 }
                 if self.netgraph_open || self.devhud_open {
@@ -3266,34 +4161,31 @@ impl StandaloneOverlayUi {
                 // Ephemeral HUD overlays (toasts, help text, hitmarker).
                 let now = Instant::now();
                 h.usize(self.toasts.len());
-                for (msg, exp) in &self.toasts {
+                // Each entry stores its creation time; hash "still on screen" with the same
+                // lifetimes `render_in_world_hud` uses so an expiry re-rasterizes and the
+                // toast / prompt / hitmarker actually disappears on an otherwise idle HUD.
+                for (msg, created) in &self.toasts {
                     h.str(msg);
-                    h.bool(*exp > now);
+                    h.bool(now.saturating_duration_since(*created) < TOAST_LIFETIME);
                 }
-                if let Some((ref msg, exp)) = self.help_text {
+                if let Some((ref msg, created)) = self.help_text {
                     h.str(msg);
-                    h.bool(exp > now);
+                    h.bool(now.saturating_duration_since(created) < HELP_TEXT_LIFETIME);
                 }
-                if let Some((fatal, exp)) = self.hitmarker {
+                if let Some((fatal, created)) = self.hitmarker {
                     h.bool(fatal);
-                    h.bool(exp > now);
+                    h.bool(now.saturating_duration_since(created) < HITMARKER_LIFETIME);
                 }
-                // 3D world overlays & Proton fallback.
-                let has_3d = !hud.world_markers.is_empty()
-                    || !hud.world_texts.is_empty()
-                    || !hud.nametags.is_empty();
-                h.bool(has_3d);
-                if has_3d {
-                    if let Some(ref cam) = hud.camera {
-                        for col in &cam.view_proj {
-                            for v in col {
-                                h.u32(v.to_bits());
-                            }
-                        }
-                    }
-                    h.usize(hud.world_markers.len());
-                    h.usize(hud.world_texts.len());
-                    h.usize(hud.nametags.len());
+                // 3D world overlays & Proton fallback (hidden while the Creator is open).
+                h.bool(self.creator_open);
+                if !self.creator_open {
+                    hash_visible_world_3d(
+                        &mut h,
+                        hud,
+                        width as f32,
+                        height as f32,
+                        self.last_marker_camera.as_ref(),
+                    );
                 }
                 h.usize(hud.radar_blips.len());
                 if !hud.radar_blips.is_empty() {
@@ -3345,6 +4237,7 @@ impl StandaloneOverlayUi {
         }
         self.render(canvas, hud);
         // Re-hash after render because first-frame render populates `self.hit_rects`.
+        self.last_marker_camera = hud.camera;
         let post_fp = self.compute_ui_fingerprint(canvas.width, canvas.height, hud);
         self.last_render_fingerprint = Some(post_fp);
         self.render_count = self.render_count.saturating_add(1);
@@ -3467,7 +4360,8 @@ impl StandaloneOverlayUi {
             1,
             COL_CONSOLE_BORDER,
         );
-        let (dw, dh) = OverlayCanvas::measure_text("Export Diagnostics", OverlayFont::Consolas, 12, 600);
+        let (dw, dh) =
+            OverlayCanvas::measure_text("Export Diagnostics", OverlayFont::Consolas, 12, 600);
         canvas.draw_text_styled(
             diag_btn.x + (diag_btn.w - dw) / 2,
             diag_btn.y + (diag_btn.h - dh) / 2,
@@ -3536,7 +4430,11 @@ impl StandaloneOverlayUi {
         let right_footer = if self.browser_view == BrowserView::ServerList {
             "Double-click server or press Enter to connect  |  LMP3 AEAD"
         } else {
-            "AmericasM v2.0.0  |  LMP3 AEAD Encrypted"
+            concat!(
+                "AmericasM v",
+                env!("CARGO_PKG_VERSION"),
+                "  |  LMP3 AEAD Encrypted"
+            )
         };
         let (rf_w, rf_h) = OverlayCanvas::measure_text(right_footer, OverlayFont::Outfit, 13, 500);
         let (_, lf_h) = OverlayCanvas::measure_text(&left_footer, OverlayFont::Outfit, 13, 500);
@@ -3714,7 +4612,11 @@ impl StandaloneOverlayUi {
             refresh_rect.y,
             refresh_rect.w,
             refresh_rect.h,
-            if ref_hov { COL_BG_HOVER } else { COL_BG_ROW_ALT },
+            if ref_hov {
+                COL_BG_HOVER
+            } else {
+                COL_BG_ROW_ALT
+            },
         );
         canvas.stroke_rect(
             refresh_rect.x,
@@ -3837,8 +4739,8 @@ impl StandaloneOverlayUi {
                         COL_CONSOLE_BORDER
                     },
                 );
-                let caret_on =
-                    self.search_focused && ((self.caret_epoch.elapsed().as_millis() / 500) & 1) == 0;
+                let caret_on = self.search_focused
+                    && ((self.caret_epoch.elapsed().as_millis() / 500) & 1) == 0;
                 let search_display = if self.search_query.is_empty() && !self.search_focused {
                     "Search servers by name, tags, or IP...".to_owned()
                 } else if caret_on {
@@ -3944,13 +4846,7 @@ impl StandaloneOverlayUi {
         } else {
             COL_ACCENT_GREEN
         };
-        canvas.fill_rect(
-            conn_rect.x,
-            conn_rect.y,
-            conn_rect.w,
-            conn_rect.h,
-            conn_bg,
-        );
+        canvas.fill_rect(conn_rect.x, conn_rect.y, conn_rect.w, conn_rect.h, conn_bg);
         let (cw, ch) = OverlayCanvas::measure_text("Connect", OverlayFont::Outfit, 14, 600);
         canvas.draw_text_styled(
             conn_rect.x + (conn_rect.w - cw) / 2,
@@ -4045,12 +4941,12 @@ impl StandaloneOverlayUi {
             play_rect.h,
             1,
             if play_hov {
-                COL_ACCENT_GREEN
+                COL_ACCENT_BRAND
             } else {
                 COL_CONSOLE_BORDER
             },
         );
-        canvas.fill_rect(play_rect.x, play_rect.y, 4, play_rect.h, COL_ACCENT_GREEN);
+        canvas.fill_rect(play_rect.x, play_rect.y, 4, play_rect.h, COL_ACCENT_BRAND);
         canvas.draw_text_styled(
             play_rect.x + 18,
             play_rect.y + 18,
@@ -4107,7 +5003,8 @@ impl StandaloneOverlayUi {
                 COL_ACCENT_GREEN
             },
         );
-        let (pcw, pch) = OverlayCanvas::measure_text("Browse Servers", OverlayFont::Outfit, 14, 600);
+        let (pcw, pch) =
+            OverlayCanvas::measure_text("Browse Servers", OverlayFont::Outfit, 14, 600);
         canvas.draw_text_styled(
             play_cta_rect.x + (play_cta_rect.w - pcw) / 2,
             play_cta_rect.y + (play_cta_rect.h - pch) / 2,
@@ -4151,9 +5048,10 @@ impl StandaloneOverlayUi {
         let last_recent = self.browser_store.recent_history(1).into_iter().next();
         if let Some(saved) = last_recent {
             let norm_ep = normalize_server_endpoint(&saved.endpoint).to_ascii_lowercase();
-            let live_match = self.servers.iter().find(|s| {
-                normalize_server_endpoint(&s.endpoint).eq_ignore_ascii_case(&norm_ep)
-            });
+            let live_match = self
+                .servers
+                .iter()
+                .find(|s| normalize_server_endpoint(&s.endpoint).eq_ignore_ascii_case(&norm_ep));
             let display_name = live_match
                 .map(|s| s.name.as_str())
                 .filter(|n| !n.trim().is_empty())
@@ -4216,14 +5114,20 @@ impl StandaloneOverlayUi {
             let btn_y = last_rect.y + last_rect.h - 46;
             let fav_rect = HitRect::new(last_rect.x + 16, btn_y, 38, 32);
             let is_fav = self.favorites.contains(&norm_ep)
-                || self.favorites.contains(&saved.endpoint.to_ascii_lowercase());
+                || self
+                    .favorites
+                    .contains(&saved.endpoint.to_ascii_lowercase());
             let fav_hov = fav_rect.contains(self.cursor_x, self.cursor_y);
             canvas.fill_rect(
                 fav_rect.x,
                 fav_rect.y,
                 fav_rect.w,
                 fav_rect.h,
-                if fav_hov { COL_BG_HOVER } else { COL_BG_ROW_ALT },
+                if fav_hov {
+                    COL_BG_HOVER
+                } else {
+                    COL_BG_ROW_ALT
+                },
             );
             canvas.stroke_rect(
                 fav_rect.x,
@@ -4240,7 +5144,11 @@ impl StandaloneOverlayUi {
                 OverlayFont::Consolas,
                 12,
                 700,
-                if is_fav { COL_HEALTH_MID } else { COL_TEXT_MUTED },
+                if is_fav {
+                    COL_HEALTH_MID
+                } else {
+                    COL_TEXT_MUTED
+                },
             );
             self.hit_rects
                 .push((fav_rect, HitAction::ToggleFavoriteLastRecent));
@@ -4395,7 +5303,11 @@ impl StandaloneOverlayUi {
             COL_TEXT_MUTED,
         );
 
-        let fav_count = self.browser_store.favorites().len().max(self.favorites.len());
+        let fav_count = self
+            .browser_store
+            .favorites()
+            .len()
+            .max(self.favorites.len());
         let recent_count = self.browser_store.recent_history(32).len();
         let wl_count = self.servers.iter().filter(|s| s.is_whitelisted()).count();
         let quick_rows: [(String, HitAction); 4] = [
@@ -4618,7 +5530,11 @@ impl StandaloneOverlayUi {
                 fav_rect.y,
                 fav_rect.w,
                 fav_rect.h,
-                if fav_hov { COL_BG_HOVER } else { COL_BG_ROW_ALT },
+                if fav_hov {
+                    COL_BG_HOVER
+                } else {
+                    COL_BG_ROW_ALT
+                },
             );
             canvas.stroke_rect(
                 fav_rect.x,
@@ -4635,7 +5551,11 @@ impl StandaloneOverlayUi {
                 OverlayFont::Consolas,
                 12,
                 700,
-                if is_fav { COL_HEALTH_MID } else { COL_TEXT_MUTED },
+                if is_fav {
+                    COL_HEALTH_MID
+                } else {
+                    COL_TEXT_MUTED
+                },
             );
             self.hit_rects
                 .push((fav_rect, HitAction::ToggleFavoriteRow(featured_idx)));
@@ -4739,10 +5659,14 @@ impl StandaloneOverlayUi {
 
         let updates: [(&str, &str, &str, [u8; 4]); 3] = [
             (
-                "AmericasM v2.0.0 - OneSync & LMP3",
+                concat!(
+                    "AmericasM v",
+                    env!("CARGO_PKG_VERSION"),
+                    " - OneSync & LMP3"
+                ),
                 "Encrypted LMP3 AEAD transport, spatial Voice v2 DSP, and smooth entity sync.",
                 "PLATFORM",
-                COL_ACCENT_GREEN,
+                COL_ACCENT_BRAND,
             ),
             (
                 "Save-Free Isolated Multiplayer",
@@ -4796,7 +5720,7 @@ impl StandaloneOverlayUi {
         }
 
         // Version badge at bottom-right of rail.
-        let ver_label = "v2.0.0 · LMP3 AEAD";
+        let ver_label = concat!("v", env!("CARGO_PKG_VERSION"), " · LMP3 AEAD");
         let (vw, vh) = OverlayCanvas::measure_text(ver_label, OverlayFont::Consolas, 12, 600);
         let badge_w = vw + 20;
         let badge_x = right_x + right_w - badge_w;
@@ -5187,7 +6111,11 @@ impl StandaloneOverlayUi {
                 OverlayFont::Consolas,
                 12,
                 700,
-                if is_fav { COL_HEALTH_MID } else { COL_TEXT_MUTED },
+                if is_fav {
+                    COL_HEALTH_MID
+                } else {
+                    COL_TEXT_MUTED
+                },
             );
 
             self.hit_rects
@@ -5307,13 +6235,7 @@ impl StandaloneOverlayUi {
             } else {
                 COL_BG_ROW_ALT
             };
-            canvas.fill_rect(
-                back_rect.x,
-                back_rect.y,
-                back_rect.w,
-                back_rect.h,
-                back_bg,
-            );
+            canvas.fill_rect(back_rect.x, back_rect.y, back_rect.w, back_rect.h, back_bg);
             canvas.stroke_rect(
                 back_rect.x,
                 back_rect.y,
@@ -5344,40 +6266,50 @@ impl StandaloneOverlayUi {
     }
 
     fn render_loading_screen(&mut self, canvas: &mut OverlayCanvas) {
-        let active_theme = self.loading_theme.as_ref().filter(|t| t.enabled);
+        let active_theme = self.loading_theme.clone().filter(|t| t.enabled);
+        let active_theme = active_theme.as_ref();
         let bg_col = active_theme.map_or(COL_BG_APP, |t| t.bg_rgba);
-        let accent_col = active_theme.map_or(COL_ACCENT_GREEN, |t| t.accent_rgba);
+        let accent_col = active_theme.map_or(COL_ACCENT_BRAND, |t| t.accent_rgba);
 
         // 100% opaque loading cover (`alpha = 255` on every pixel, 0 gradients!).
         canvas.clear([bg_col[0], bg_col[1], bg_col[2], 0xFF]);
 
         let w = canvas.width as i32;
         let h = canvas.height as i32;
-        let has_rules = active_theme.is_some_and(|t| !t.rules.is_empty());
+        let failing = !self.loading_failures.is_empty();
+        let has_rules = !failing && active_theme.is_some_and(|t| !t.rules.is_empty());
         let has_tips = active_theme.is_some_and(|t| !t.tips.is_empty());
         let has_subtitle = active_theme.is_some_and(|t| !t.subtitle.is_empty());
         let card_w = if has_rules {
             (w * 2 / 3).clamp(640, 880).min((w - 32).max(420))
         } else {
-            (w / 2).clamp(480, 680).min((w - 32).max(420))
+            (w / 2).clamp(520, 700).min((w - 32).max(420))
         };
-        let card_h = if has_tips || has_subtitle {
-            396.min((h - 32).max(320))
-        } else {
-            344.min((h - 32).max(300))
-        };
+        // Top to bottom: header, title, (subtitle), step label, bar, two detail lines, the step
+        // list (or the failure panel), (tip), buttons.
+        let content_top = if has_subtitle { 98 } else { 80 };
+        let steps_top_rel = content_top + 100;
+        let steps_h = LoadingStage::ALL.len() as i32 * 22;
+        let tip_h = if has_tips { 40 } else { 0 };
+        let card_h = (steps_top_rel + steps_h + 12 + tip_h + 34 + 18).min((h - 32).max(320));
         let cx = (w - card_w) / 2;
         let cy = (h - card_h) / 2;
 
         canvas.fill_rect(cx, cy, card_w, card_h, COL_BG_SURFACE);
         canvas.stroke_rect(cx, cy, card_w, card_h, 1, COL_BORDER);
-        // Flat Industrial 4px top accent bar (0 gradients!).
-        canvas.fill_rect(cx, cy, card_w, 4, accent_col);
+        // Flat 4px top accent bar (0 gradients!).
+        canvas.fill_rect(
+            cx,
+            cy,
+            card_w,
+            4,
+            if failing { COL_DANGER } else { accent_col },
+        );
 
         canvas.draw_text_styled(
             cx + 24,
             cy + 20,
-            "Connecting to Server",
+            "Joining server",
             OverlayFont::Outfit,
             14,
             600,
@@ -5385,9 +6317,7 @@ impl StandaloneOverlayUi {
         );
 
         // Live elapsed timer on top-right of the connection card.
-        let elapsed_secs = self
-            .loading_started_at
-            .map_or(0, |t| t.elapsed().as_secs());
+        let elapsed_secs = self.loading_started_at.map_or(0, |t| t.elapsed().as_secs());
         let elapsed_str = format!("Elapsed {:02}:{:02}", elapsed_secs / 60, elapsed_secs % 60);
         let (ew, _) = OverlayCanvas::measure_text(&elapsed_str, OverlayFont::Consolas, 13, 600);
         canvas.draw_text_styled(
@@ -5402,20 +6332,22 @@ impl StandaloneOverlayUi {
 
         let display_title = active_theme
             .filter(|t| !t.title.is_empty())
-            .map_or(self.loading_server_name.as_str(), |t| t.title.as_str());
+            .map_or(self.loading_server_name.as_str(), |t| t.title.as_str())
+            .to_owned();
         canvas.draw_text_clipped(
             cx + 24,
             cy + 44,
             (card_w - 48).max(0),
-            display_title,
+            &display_title,
             OverlayFont::Outfit,
             24,
             700,
             COL_TEXT_PRIMARY,
         );
-
-        let mut content_y = cy + 80;
-        if let Some(sub) = active_theme.filter(|t| !t.subtitle.is_empty()).map(|t| t.subtitle.as_str()) {
+        if let Some(sub) = active_theme
+            .filter(|t| !t.subtitle.is_empty())
+            .map(|t| t.subtitle.as_str())
+        {
             canvas.draw_text_clipped(
                 cx + 24,
                 cy + 74,
@@ -5426,9 +6358,10 @@ impl StandaloneOverlayUi {
                 500,
                 COL_TEXT_MUTED,
             );
-            content_y = cy + 98;
         }
 
+        // Current step, in words, with its count while resources load.
+        let content_y = cy + content_top;
         let stage_label = self
             .loading_stage
             .label_with_progress(self.loading_resource_synced, self.loading_resource_total);
@@ -5440,74 +6373,115 @@ impl StandaloneOverlayUi {
             OverlayFont::Outfit,
             16,
             600,
-            COL_ACCENT_BLUE,
+            if failing { COL_DANGER } else { COL_ACCENT_BLUE },
         );
 
-        // Flat solid accent progress bar (0 gradients!).
+        // Flat solid progress bar (0 gradients!).
         let bar_x = cx + 24;
         let bar_y = content_y + 28;
         let bar_w = card_w - 48;
         let bar_h = 16;
         canvas.fill_rect(bar_x, bar_y, bar_w, bar_h, COL_BG_ROW_ALT);
-        let pct = self.loading_stage.progress_pct_with_resources(
-            self.loading_resource_synced,
-            self.loading_resource_total,
-        );
+        let pct = self.loading_progress_pct();
         let fill_w = (bar_w * i32::from(pct)) / 100;
-        canvas.fill_rect(bar_x, bar_y, fill_w, bar_h, accent_col);
+        canvas.fill_rect(
+            bar_x,
+            bar_y,
+            fill_w,
+            bar_h,
+            if failing { COL_DANGER } else { accent_col },
+        );
 
-        // Left column: Step-by-step Flat Industrial stage list.
+        // What is happening right now, so a long step never looks stuck.
+        let (line1, line2) = self.loading_detail_lines();
+        if let Some((text, col)) = line1 {
+            canvas.draw_text_clipped(
+                cx + 24,
+                bar_y + 25,
+                (card_w - 48).max(0),
+                &text,
+                OverlayFont::Outfit,
+                14,
+                600,
+                col,
+            );
+        }
+        if let Some((text, col)) = line2 {
+            canvas.draw_text_clipped(
+                cx + 24,
+                bar_y + 46,
+                (card_w - 48).max(0),
+                &text,
+                OverlayFont::Consolas,
+                12,
+                400,
+                col,
+            );
+        }
+
+        let steps_top_y = cy + steps_top_rel;
         let left_w = if has_rules {
             (card_w - 64) / 2
         } else {
             card_w - 48
         };
-        let steps_top_y = bar_y + 28;
-        let steps = [
-            LoadingStage::Resolving,
-            LoadingStage::Connecting,
-            LoadingStage::Authenticating,
-            LoadingStage::SyncingResources,
-            LoadingStage::EnteringLeonida,
-        ];
-        let cur_idx = self.loading_stage.step_index();
-        for (i, st) in steps.iter().enumerate() {
-            let sy = steps_top_y + (i as i32) * 22;
-            let idx = st.step_index();
-            let (tag, col) = if idx < cur_idx {
-                ("[OK]", COL_STATUS_ONLINE)
-            } else if idx == cur_idx {
-                ("[>>]", COL_ACCENT_BLUE)
-            } else {
-                ("[  ]", COL_TEXT_MUTED)
-            };
-            let text = if *st == LoadingStage::SyncingResources && self.loading_resource_total > 0 {
-                format!(
-                    "{tag}  {} ({}/{})",
-                    st.short_label(),
-                    self.loading_resource_synced.min(self.loading_resource_total),
-                    self.loading_resource_total
-                )
-            } else {
-                format!("{tag}  {}", st.short_label())
-            };
-            canvas.draw_text_clipped(
+        if failing {
+            self.render_loading_failures(
+                canvas,
                 cx + 24,
-                sy,
-                left_w.max(0),
-                &text,
-                OverlayFont::Consolas,
-                13,
-                if idx == cur_idx { 700 } else { 400 },
-                col,
+                steps_top_y - 4,
+                card_w - 48,
+                steps_h + 4,
             );
+        } else {
+            // Step list: done, current, still to come.
+            let cur_idx = self.loading_stage.step_index();
+            for (i, st) in LoadingStage::ALL.iter().enumerate() {
+                let sy = steps_top_y + (i as i32) * 22;
+                let idx = st.step_index();
+                let (tag, col) = if idx < cur_idx {
+                    ("[OK]", COL_STATUS_ONLINE)
+                } else if idx == cur_idx {
+                    ("[>>]", COL_ACCENT_BLUE)
+                } else {
+                    ("[  ]", COL_TEXT_MUTED)
+                };
+                let text =
+                    if *st == LoadingStage::SyncingResources && self.loading_resource_total > 0 {
+                        // Done means every resource is downloaded: they start once the world is
+                        // in, so the started count would still read 0 here.
+                        let shown = if idx < cur_idx {
+                            self.loading_resource_total
+                        } else {
+                            self.loading_resource_synced
+                                .min(self.loading_resource_total)
+                        };
+                        format!(
+                            "{tag}  {} ({shown} of {})",
+                            st.short_label(),
+                            self.loading_resource_total
+                        )
+                    } else {
+                        format!("{tag}  {}", st.short_label())
+                    };
+                canvas.draw_text_clipped(
+                    cx + 24,
+                    sy,
+                    left_w.max(0),
+                    &text,
+                    OverlayFont::Consolas,
+                    13,
+                    if idx == cur_idx { 700 } else { 400 },
+                    col,
+                );
+            }
         }
 
         // Right column (optional): Server Rules panel.
-        if let Some(theme) = active_theme.filter(|t| !t.rules.is_empty()) {
+        if let Some(theme) = active_theme.filter(|t| has_rules && !t.rules.is_empty()) {
             let rx = cx + 24 + left_w + 16;
             let rw = (card_w - 48 - left_w - 16).max(120);
-            let rh = 114;
+            let rh = steps_h + 4;
             canvas.fill_rect(rx, steps_top_y - 4, rw, rh, COL_BG_ROW_ALT);
             canvas.stroke_rect(rx, steps_top_y - 4, rw, rh, 1, COL_BORDER);
             canvas.draw_text_styled(
@@ -5519,12 +6493,9 @@ impl StandaloneOverlayUi {
                 700,
                 accent_col,
             );
-            for (idx, rule) in theme.rules.iter().take(4).enumerate() {
-                let already_numbered = rule
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_ascii_digit())
-                    && rule.contains(". ");
+            for (idx, rule) in theme.rules.iter().take(5).enumerate() {
+                let already_numbered =
+                    rule.chars().next().is_some_and(|c| c.is_ascii_digit()) && rule.contains(". ");
                 let line = if already_numbered {
                     rule.clone()
                 } else {
@@ -5561,6 +6532,37 @@ impl StandaloneOverlayUi {
             );
         }
 
+        // Buttons: Cancel always; Retry and Join anyway while resources failed.
+        let btn_y = cy + card_h - 52;
+        let cancel_rect = HitRect::new(cx + card_w - 144, btn_y, 120, 34);
+        let mut left_edge = cancel_rect.x;
+        if failing {
+            let join_rect = HitRect::new(cancel_rect.x - 8 - 132, btn_y, 132, 34);
+            let retry_rect = HitRect::new(join_rect.x - 8 - 104, btn_y, 104, 34);
+            self.loading_button(
+                canvas,
+                retry_rect,
+                "Retry",
+                true,
+                HitAction::ClickRetryResources,
+            );
+            self.loading_button(
+                canvas,
+                join_rect,
+                "Join anyway",
+                false,
+                HitAction::ClickJoinAnyway,
+            );
+            left_edge = retry_rect.x;
+        }
+        self.loading_button(
+            canvas,
+            cancel_rect,
+            "Cancel",
+            false,
+            HitAction::ClickCancelLoading,
+        );
+
         // Discord / Website footer badge strip on the bottom-left.
         if let Some(theme) = active_theme {
             let mut badges = Vec::new();
@@ -5570,9 +6572,9 @@ impl StandaloneOverlayUi {
             if !theme.website_url.is_empty() {
                 badges.push(format!("WEB: {}", theme.website_url));
             }
-            if !badges.is_empty() {
+            let badge_max_w = (left_edge - 16 - (cx + 24)).max(0);
+            if !badges.is_empty() && badge_max_w > 80 {
                 let badge_text = badges.join("   |   ");
-                let badge_max_w = (card_w - 184).max(0);
                 canvas.draw_text_clipped(
                     cx + 24,
                     cy + card_h - 42,
@@ -5585,41 +6587,192 @@ impl StandaloneOverlayUi {
                 );
             }
         }
+    }
 
-        // Clickable Cancel button.
-        let cancel_rect = HitRect::new(cx + card_w - 144, cy + card_h - 52, 120, 34);
-        let cancel_bg = if cancel_rect.contains(self.cursor_x, self.cursor_y) {
-            COL_BG_HOVER
+    /// The two lines under the loading bar: what is happening now, and either a detail or a
+    /// "still trying" notice once a step takes long.
+    #[allow(clippy::type_complexity)]
+    fn loading_detail_lines(&self) -> (Option<(String, [u8; 4])>, Option<(String, [u8; 4])>) {
+        let secs = self.loading_stage_secs();
+        let slow =
+            |after: u64, text: &str| (secs >= after).then(|| (text.to_owned(), COL_STATUS_WARN));
+        match self.loading_stage {
+            LoadingStage::Resolving => (
+                Some((
+                    format!("Looking up {}", self.loading_endpoint),
+                    COL_TEXT_PRIMARY,
+                )),
+                slow(8, "The address is slow to answer. Still trying..."),
+            ),
+            LoadingStage::Connecting => (
+                Some((
+                    format!("Reaching {}", self.loading_endpoint),
+                    COL_TEXT_PRIMARY,
+                )),
+                slow(8, "The server is slow to answer. Still trying..."),
+            ),
+            LoadingStage::Authenticating => (
+                Some((
+                    "Signing in with your AmericasM identity".to_owned(),
+                    COL_TEXT_PRIMARY,
+                )),
+                slow(8, "The server is slow to answer. Still trying..."),
+            ),
+            LoadingStage::SyncingResources => {
+                let n = self.loading_failures.len();
+                if n > 0 {
+                    return (
+                        Some((
+                            "Loading stopped. Choose Retry, Join anyway or Cancel below."
+                                .to_owned(),
+                            COL_DANGER,
+                        )),
+                        None,
+                    );
+                }
+                match &self.loading_download {
+                    Some(d) => (
+                        Some((d.summary_line(), COL_TEXT_PRIMARY)),
+                        d.stall_line()
+                            .map(|t| (t, COL_STATUS_WARN))
+                            .or_else(|| d.current_line().map(|t| (t, COL_TEXT_MUTED))),
+                    ),
+                    None if self.loading_resource_total == 0 => (
+                        Some((
+                            "Getting the server's resource list...".to_owned(),
+                            COL_TEXT_PRIMARY,
+                        )),
+                        slow(
+                            10,
+                            "The server is slow to send its resource list. Still trying...",
+                        ),
+                    ),
+                    None => (
+                        Some((
+                            format!(
+                                "Starting resources: {} of {} running",
+                                self.loading_resource_synced
+                                    .min(self.loading_resource_total),
+                                self.loading_resource_total
+                            ),
+                            COL_TEXT_PRIMARY,
+                        )),
+                        None,
+                    ),
+                }
+            }
+            LoadingStage::LoadingWorld => (
+                Some((
+                    "Streaming the area around you. You go in as soon as it's ready.".to_owned(),
+                    COL_TEXT_PRIMARY,
+                )),
+                (secs >= 12).then(|| {
+                    (
+                        "The first join to a server can take up to a minute here.".to_owned(),
+                        COL_TEXT_MUTED,
+                    )
+                }),
+            ),
+            LoadingStage::EnteringLeonida => (
+                Some(("Placing your character".to_owned(), COL_TEXT_PRIMARY)),
+                None,
+            ),
+        }
+    }
+
+    /// The failure panel: which resources did not load and why, in place of the step list.
+    fn render_loading_failures(&self, canvas: &mut OverlayCanvas, x: i32, y: i32, w: i32, h: i32) {
+        canvas.fill_rect(x, y, w, h, COL_BG_ROW_ALT);
+        canvas.stroke_rect(x, y, w, h, 1, COL_BORDER);
+        canvas.fill_rect(x, y, 3, h, COL_DANGER);
+        let n = self.loading_failures.len();
+        let title = if n == 1 {
+            "1 resource did not load".to_owned()
         } else {
-            COL_BG_ROW_ALT
+            format!("{n} resources did not load")
         };
-        canvas.fill_rect(
-            cancel_rect.x,
-            cancel_rect.y,
-            cancel_rect.w,
-            cancel_rect.h,
-            cancel_bg,
+        canvas.draw_text_clipped(
+            x + 14,
+            y + 10,
+            (w - 28).max(0),
+            &title,
+            OverlayFont::Outfit,
+            15,
+            700,
+            COL_TEXT_PRIMARY,
         );
-        canvas.stroke_rect(
-            cancel_rect.x,
-            cancel_rect.y,
-            cancel_rect.w,
-            cancel_rect.h,
-            1,
-            COL_BORDER,
+        let shown = 3;
+        for (i, (name, why)) in self.loading_failures.iter().take(shown).enumerate() {
+            canvas.draw_text_clipped(
+                x + 14,
+                y + 36 + (i as i32) * 19,
+                (w - 28).max(0),
+                &format!("{name}: {why}"),
+                OverlayFont::Consolas,
+                12,
+                400,
+                COL_TEXT_PRIMARY,
+            );
+        }
+        if n > shown {
+            canvas.draw_text_clipped(
+                x + 14,
+                y + 36 + (shown as i32) * 19,
+                (w - 28).max(0),
+                &format!("and {} more", n - shown),
+                OverlayFont::Consolas,
+                12,
+                400,
+                COL_TEXT_MUTED,
+            );
+        }
+        canvas.draw_text_clipped(
+            x + 14,
+            y + h - 26,
+            (w - 28).max(0),
+            "Retry fetches them again. Join anyway goes in without them, so parts of the server may not work.",
+            OverlayFont::Outfit,
+            13,
+            400,
+            COL_TEXT_MUTED,
         );
-        let (can_w, can_h) = OverlayCanvas::measure_text("Cancel", OverlayFont::Outfit, 15, 600);
+    }
+
+    /// A loading screen button: green for the main action, flat grey otherwise.
+    fn loading_button(
+        &mut self,
+        canvas: &mut OverlayCanvas,
+        rect: HitRect,
+        label: &str,
+        primary: bool,
+        action: HitAction,
+    ) {
+        let hovered = rect.contains(self.cursor_x, self.cursor_y);
+        let bg = match (primary, hovered) {
+            (true, false) => COL_ACCENT_GREEN,
+            (true, true) => COL_ACCENT_GREEN_HOVER,
+            (false, false) => COL_BG_ROW_ALT,
+            (false, true) => COL_BG_HOVER,
+        };
+        canvas.fill_rect(rect.x, rect.y, rect.w, rect.h, bg);
+        if !primary {
+            canvas.stroke_rect(rect.x, rect.y, rect.w, rect.h, 1, COL_BORDER);
+        }
+        let (tw, th) = OverlayCanvas::measure_text(label, OverlayFont::Outfit, 15, 600);
         canvas.draw_text_styled(
-            cancel_rect.x + (cancel_rect.w - can_w) / 2,
-            cancel_rect.y + (cancel_rect.h - can_h) / 2,
-            "Cancel",
+            rect.x + (rect.w - tw) / 2,
+            rect.y + (rect.h - th) / 2,
+            label,
             OverlayFont::Outfit,
             15,
             600,
-            COL_TEXT_PRIMARY,
+            if primary {
+                COL_TEXT_CRISP
+            } else {
+                COL_TEXT_PRIMARY
+            },
         );
-        self.hit_rects
-            .push((cancel_rect, HitAction::ClickCancelLoading));
+        self.hit_rects.push((rect, action));
     }
 
     /// Renders a compact Flat Industrial `netgraph` corner strip in the bottom-right corner
@@ -6003,11 +7156,47 @@ impl StandaloneOverlayUi {
         // Transparent background so the live 3D game world shows cleanly underneath.
         canvas.clear(COL_TRANSPARENT);
 
+        // Photo mode: nothing of ours on screen except a short key legend after it opens.
+        let (photo_active, photo_hint) = crate::overlay_d3d12::photo_mode_state();
+        if photo_active && !self.chat_open {
+            if photo_hint {
+                let h = canvas.height as i32;
+                let (bx, bw, bh) = (24, 640, 34);
+                let by = h - bh - 24;
+                canvas.fill_rect(bx, by, bw, bh, COL_BG_SURFACE);
+                canvas.stroke_rect(bx, by, bw, bh, 1, COL_BORDER);
+                canvas.draw_text_styled(
+                    bx + 12,
+                    by + 9,
+                    "PHOTO MODE",
+                    OverlayFont::SegoeUi,
+                    13,
+                    700,
+                    COL_TEXT_PRIMARY,
+                );
+                canvas.draw_text_styled(
+                    bx + 112,
+                    by + 9,
+                    "WASD move   Q/E down/up   Arrows look   Shift fast   Ctrl slow   F6 exit",
+                    OverlayFont::SegoeUi,
+                    13,
+                    500,
+                    COL_TEXT_MUTED,
+                );
+            }
+            return;
+        }
+
         let w = canvas.width as i32;
         let h = canvas.height as i32;
 
         // 0. Native-framerate 3D World Overlays (ground markers, floating prompts, overhead nametags).
-        render_world_3d_overlay(canvas, hud);
+        // The overlay has no depth test, so in the Creator's close-up a far ring or prompt would
+        // be painted across the character: leave them out until the Creator closes. The same
+        // goes for the game's pause menu, which covers the world they belong to.
+        if !self.creator_open && !crate::overlay_d3d12::is_game_paused() {
+            render_world_3d_overlay(canvas, hud);
+        }
 
         // 0b. Flat Industrial Resmon HUD Strip (toggled via F8 `resmon` command, zero gradients).
         if self.resmon_hud_open {
@@ -6029,8 +7218,9 @@ impl StandaloneOverlayUi {
             self.render_proton_fallback_commands(canvas, &hud.proton_fallback_commands);
         }
 
-        // 1. Top-Right Cash / Bank Money HUD (state-bag driven; hidden if economy off).
-        if hud.cash.is_some() || hud.bank.is_some() {
+        // 1. Top-Right Cash / Bank Money HUD (state-bag driven; hidden if economy off). Shown only
+        //    in the Esc / pause menu so it stays off the gameplay screen.
+        if (hud.cash.is_some() || hud.bank.is_some()) && crate::overlay_d3d12::is_game_paused() {
             let box_w = 230;
             let box_h = 62;
             let bx = w - box_w - 20;
@@ -6077,17 +7267,17 @@ impl StandaloneOverlayUi {
             );
         }
 
-        // 2. Top-Right 3D Proximity Voice Indicator (`N` PTT), stacked cleanly under CASH/BANK
-        //    so it never overlaps native bottom-left street/zone name popups.
-        if hud.voice_enabled {
+        // The voice and health boxes sit over the pause menu's bottom-right buttons (Restore
+        // Defaults in Settings): leave them out while it is open.
+        let paused = crate::overlay_d3d12::is_game_paused();
+
+        // 2. Bottom-Right 3D Proximity Voice Indicator (`N` PTT), clear of the native bottom-left
+        //    street/zone name popups.
+        if hud.voice_enabled && !paused {
             let vw = 230;
             let vh = 28;
             let vx = w - vw - 20;
-            let vy = if hud.cash.is_some() || hud.bank.is_some() {
-                90
-            } else {
-                20
-            };
+            let vy = h - vh - 20;
             canvas.fill_rect(vx, vy, vw, vh, COL_BG_SURFACE);
             canvas.stroke_rect(vx, vy, vw, vh, 1, COL_BORDER);
             let dot_col = if hud.voice_ptt {
@@ -6118,8 +7308,63 @@ impl StandaloneOverlayUi {
             );
         }
 
-        // 3. Top-Left Chat (`T`) history + input box.
-        if !self.chat_history.is_empty() || self.chat_open {
+        // 2b. Bottom-Right own health (and armor) bar, above the voice indicator. Only the
+        //     local player's own: nobody sees another player's health.
+        if let Some(hp) = hud.local_health.filter(|v| v.is_finite() && !paused) {
+            let armor = hud.local_armor.filter(|a| a.is_finite() && *a > 0.0);
+            let hw = 230;
+            let hh = if armor.is_some() { 30 } else { 22 };
+            let hx = w - hw - 20;
+            let hy = h - 20 - if hud.voice_enabled { 28 + 6 } else { 0 } - hh;
+            canvas.fill_rect(hx, hy, hw, hh, COL_BG_SURFACE);
+            canvas.stroke_rect(hx, hy, hw, hh, 1, COL_BORDER);
+            let value = format!("{:.0}", hp.max(0.0));
+            let (lw, lh) = OverlayCanvas::measure_text("HP", OverlayFont::SegoeUi, 12, 700);
+            canvas.draw_text_styled(
+                hx + 10,
+                hy + (22 - lh) / 2,
+                "HP",
+                OverlayFont::SegoeUi,
+                12,
+                700,
+                COL_TEXT_MUTED,
+            );
+            let (vw, _) = OverlayCanvas::measure_text(&value, OverlayFont::SegoeUi, 12, 700);
+            canvas.draw_text_styled(
+                hx + hw - 10 - vw,
+                hy + (22 - lh) / 2,
+                &value,
+                OverlayFont::SegoeUi,
+                12,
+                700,
+                COL_TEXT_PRIMARY,
+            );
+            let track_x = hx + 10 + lw + 8;
+            let track_w = (hw - (track_x - hx) - vw - 18).max(16);
+            let ratio = (hp / 100.0).clamp(0.0, 1.0);
+            let fill_w = ((track_w as f32) * ratio).round() as i32;
+            canvas.fill_rect(track_x, hy + 8, track_w, 6, COL_BG_ROW_ALT);
+            if fill_w > 0 {
+                canvas.fill_rect(
+                    track_x,
+                    hy + 8,
+                    fill_w.min(track_w),
+                    6,
+                    health_bar_color(ratio),
+                );
+            }
+            if let Some(ap) = armor {
+                let afill = ((track_w as f32) * (ap / 100.0).clamp(0.0, 1.0)).round() as i32;
+                canvas.fill_rect(track_x, hy + 20, track_w, 4, COL_BG_ROW_ALT);
+                if afill > 0 {
+                    canvas.fill_rect(track_x, hy + 20, afill.min(track_w), 4, COL_ARMOR);
+                }
+            }
+        }
+
+        // 3. Top-Left Chat (`T`) history + input box. The history waits while the pause menu is
+        //    open (it covers the menu's title); an open chat box still shows.
+        if (!self.chat_history.is_empty() && !paused) || self.chat_open {
             let cx = 20;
             let cy = 20;
             let cw = 440;
@@ -6212,10 +7457,10 @@ impl StandaloneOverlayUi {
         }
         // 5. Client Lua Toasts (`ShowNotification`) stacked above bottom-left voice indicator.
         let now = Instant::now();
-        self.toasts.retain(|(_, created)| {
-            now.saturating_duration_since(*created) < Duration::from_secs(6)
-        });
-        for (idx, (msg, _)) in self.toasts.iter().rev().take(4).enumerate() {
+        self.toasts
+            .retain(|(_, created)| now.saturating_duration_since(*created) < TOAST_LIFETIME);
+        let shown = if paused { 0 } else { 4 };
+        for (idx, (msg, _)) in self.toasts.iter().rev().take(shown).enumerate() {
             let tw = 420;
             let th = 30;
             let tx = 20;
@@ -6237,7 +7482,7 @@ impl StandaloneOverlayUi {
 
         // 6. Client Lua Help Prompt (`ShowHelpText`) top-center.
         if let Some((ref help, created)) = self.help_text {
-            if now.saturating_duration_since(created) < Duration::from_millis(2600) {
+            if now.saturating_duration_since(created) < HELP_TEXT_LIFETIME {
                 let hw = 460;
                 let hh = 32;
                 let hx = (w - hw) / 2;
@@ -6261,7 +7506,7 @@ impl StandaloneOverlayUi {
 
         // 6b. Flat Industrial combat hitmarker flash (`180 ms`, crisp 2px crosshair ticks).
         if let Some((lethal, created)) = self.hitmarker {
-            if now.saturating_duration_since(created) < Duration::from_millis(180) {
+            if now.saturating_duration_since(created) < HITMARKER_LIFETIME {
                 let cx = w / 2;
                 let cy = h / 2;
                 let col = if lethal { COL_DANGER } else { COL_TEXT_PRIMARY };
@@ -6305,7 +7550,9 @@ impl StandaloneOverlayUi {
                 COL_BG_ROW_ALT
             };
             canvas.fill_rect(rand_btn.x, rand_btn.y, rand_btn.w, rand_btn.h, rand_col);
-            canvas.stroke_rect(rand_btn.x, rand_btn.y, rand_btn.w, rand_btn.h, 1, COL_BORDER);
+            canvas.stroke_rect(
+                rand_btn.x, rand_btn.y, rand_btn.w, rand_btn.h, 1, COL_BORDER,
+            );
             canvas.draw_text_styled(
                 rand_btn.x + 12,
                 rand_btn.y + 6,
@@ -6407,39 +7654,89 @@ impl StandaloneOverlayUi {
             }
             cy += 40;
 
-            // Base Ped Model Preset
+            // Character: the game character or player body, stepped through the browser's list.
+            let cur_model = self.creator_appearance.ped_model;
+            let cur_info = ped_model_info(cur_model);
             canvas.draw_text_styled(
                 mx + 16,
                 cy,
-                "BASE BODY MODEL",
+                "CHARACTER",
                 OverlayFont::SegoeUi,
                 12,
                 600,
                 COL_TEXT_MUTED,
             );
+            if let Some(info) = cur_info {
+                let locked = self.creator_locked_groups.contains(&info.group);
+                let tag = if locked {
+                    format!("{} (locked)", info.group.label())
+                } else {
+                    info.group.label().to_owned()
+                };
+                let (tw, _) = OverlayCanvas::measure_text(&tag, OverlayFont::SegoeUi, 12, 600);
+                canvas.draw_text_styled(
+                    mx + mw - 16 - tw,
+                    cy,
+                    &tag,
+                    OverlayFont::SegoeUi,
+                    12,
+                    600,
+                    if locked {
+                        COL_STATUS_WARN
+                    } else {
+                        COL_TEXT_MUTED
+                    },
+                );
+            }
             cy += 18;
-            let prev_btn = HitRect::new(mx + 16, cy, 56, 30);
-            let next_btn = HitRect::new(mx + mw - 16 - 56, cy, 56, 30);
-            let mid_x = prev_btn.x + prev_btn.w + 8;
-            let mid_w = next_btn.x - mid_x - 8;
+            let browse_w = 112;
+            let prev_btn = HitRect::new(mx + 16, cy, 40, 30);
+            let browse_btn = HitRect::new(mx + mw - 16 - browse_w, cy, browse_w, 30);
+            let next_btn = HitRect::new(browse_btn.x - 8 - 40, cy, 40, 30);
+            let mid_x = prev_btn.x + prev_btn.w + 6;
+            let mid_w = next_btn.x - mid_x - 6;
+            let browse_label = if self.creator_browse_open {
+                "Close list"
+            } else {
+                "All characters"
+            };
             for (rect, label, act) in [
                 (prev_btn, "<", HitAction::CreatorPrevModel),
                 (next_btn, ">", HitAction::CreatorNextModel),
+                (browse_btn, browse_label, HitAction::CreatorBrowseToggle),
             ] {
                 let col = if rect.contains(self.cursor_x, self.cursor_y) {
                     COL_BG_HOVER
+                } else if act == HitAction::CreatorBrowseToggle && self.creator_browse_open {
+                    COL_BG_ROW_ALT
                 } else {
                     COL_BG_SURFACE
                 };
                 canvas.fill_rect(rect.x, rect.y, rect.w, rect.h, col);
-                canvas.stroke_rect(rect.x, rect.y, rect.w, rect.h, 1, COL_BORDER);
-                let (tw, th) = OverlayCanvas::measure_text(label, OverlayFont::SegoeUi, 14, 700);
+                canvas.stroke_rect(
+                    rect.x,
+                    rect.y,
+                    rect.w,
+                    rect.h,
+                    1,
+                    if act == HitAction::CreatorBrowseToggle {
+                        COL_ACCENT_BLUE
+                    } else {
+                        COL_BORDER
+                    },
+                );
+                let size = if act == HitAction::CreatorBrowseToggle {
+                    13
+                } else {
+                    14
+                };
+                let (tw, th) = OverlayCanvas::measure_text(label, OverlayFont::SegoeUi, size, 700);
                 canvas.draw_text_styled(
                     rect.x + (rect.w - tw) / 2,
                     rect.y + (rect.h - th) / 2,
                     label,
                     OverlayFont::SegoeUi,
-                    14,
+                    size,
                     700,
                     COL_TEXT_PRIMARY,
                 );
@@ -6447,7 +7744,10 @@ impl StandaloneOverlayUi {
             }
             canvas.fill_rect(mid_x, cy, mid_w, 30, COL_BG_ROW_ALT);
             canvas.stroke_rect(mid_x, cy, mid_w, 30, 1, COL_BORDER);
-            let preset_label = RP_PED_PRESETS[self.creator_preset_idx % RP_PED_PRESETS.len()].0;
+            let preset_label = cur_info.map_or_else(
+                || RP_PED_PRESETS[self.creator_preset_idx % RP_PED_PRESETS.len()].0,
+                |info| info.name,
+            );
             canvas.draw_text_clipped(
                 mid_x + 10,
                 cy + 7,
@@ -6463,9 +7763,19 @@ impl StandaloneOverlayUi {
             // Hair, Beard, Eyebrows, Layered Clothing & Body Morph Customization Grid
             let app = self.creator_appearance;
             let ped_gender = crate::metaped_wardrobe::model_gender(app.ped_model);
+            // A game character keeps its own piece where no item is picked.
+            let own = !is_creator_body(app.ped_model);
             let slot_label = |hash: u32, fallback: &str| -> String {
-                crate::metaped_wardrobe::find_item_by_hash(hash)
-                    .map_or_else(|| fallback.to_owned(), |item| item.display_name.to_owned())
+                crate::metaped_wardrobe::find_item_by_hash(hash).map_or_else(
+                    || {
+                        if own {
+                            "Character's own".to_owned()
+                        } else {
+                            fallback.to_owned()
+                        }
+                    },
+                    |item| item.display_name.to_owned(),
+                )
             };
             let morph_label = |v: Option<f32>| -> String {
                 match v {
@@ -6484,13 +7794,38 @@ impl StandaloneOverlayUi {
             };
             let half_gap = 12;
             let col_w = (mw - 32 - half_gap) / 2;
-            let rows: &[(&str, String, CreatorField, Option<(&str, String, CreatorField)>)] = &[
+            let outfit_label = if own {
+                let presets = cur_info.map_or(0, |i| u16::from(i.outfits));
+                if presets > 0 {
+                    format!("Outfit {} of {presets}", self.creator_outfit_idx + 1)
+                } else if self.creator_look_pos + 1 >= self.creator_looks.len() {
+                    format!("Look {}   (> for a new one)", self.creator_look_pos + 1)
+                } else {
+                    format!(
+                        "Look {} of {}",
+                        self.creator_look_pos + 1,
+                        self.creator_looks.len()
+                    )
+                }
+            } else {
+                String::new()
+            };
+            let mut rows: Vec<(
+                &str,
+                String,
+                CreatorField,
+                Option<(&str, String, CreatorField)>,
+            )> = Vec::with_capacity(10);
+            if own {
+                rows.push(("OUTFIT", outfit_label, CreatorField::Outfit, None));
+            }
+            rows.extend([
                 (
                     "HAIR STYLE",
                     slot_label(app.hair_item_hash, "Default Hair"),
                     CreatorField::HairStyle,
                     Some((
-                        "HAIR / BROW COLOR",
+                        "HAIR COLOR",
                         slot_label(app.hair_color_item_hash, "Default Color"),
                         CreatorField::HairColor,
                     )),
@@ -6512,24 +7847,48 @@ impl StandaloneOverlayUi {
                     None,
                 ),
                 (
+                    "T-SHIRT UNDER",
+                    {
+                        let name = slot_label(app.undershirt_item_hash, "Plain T-Shirt");
+                        if crate::metaped_wardrobe::top_shows_undershirt(app.top_item_hash) {
+                            name
+                        } else {
+                            format!("{name} (hidden by top)")
+                        }
+                    },
+                    CreatorField::UnderStyle,
+                    None,
+                ),
+                (
                     "PANTS",
                     slot_label(app.pants_item_hash, "Default Pants"),
                     CreatorField::PantsStyle,
-                    None,
+                    Some((
+                        "SHOES",
+                        slot_label(app.shoes_item_hash, "Default Shoes"),
+                        CreatorField::ShoesStyle,
+                    )),
                 ),
                 (
-                    "SHOES",
-                    slot_label(app.shoes_item_hash, "Default Shoes"),
-                    CreatorField::ShoesStyle,
-                    None,
+                    "HAT",
+                    slot_label(app.hat_item_hash, "None"),
+                    CreatorField::HatStyle,
+                    Some((
+                        "GLASSES",
+                        slot_label(app.glasses_item_hash, "None"),
+                        CreatorField::GlassesStyle,
+                    )),
                 ),
                 (
-                    "ACCESSORIES",
+                    "ACCESSORY",
                     slot_label(app.accessory_item_hash, "None"),
                     CreatorField::AccStyle,
                     None,
                 ),
-                (
+            ]);
+            // Body sliders shape only the player bodies.
+            if !own {
+                rows.push((
                     "BODY MUSCLE",
                     morph_label(app.body_muscle),
                     CreatorField::BodyMuscle,
@@ -6538,33 +7897,21 @@ impl StandaloneOverlayUi {
                         morph_label(app.body_chest),
                         CreatorField::BodyChest,
                     )),
-                ),
-                (
+                ));
+                rows.push((
                     "BODY BELLY",
                     morph_label(app.body_belly),
                     CreatorField::BodyBelly,
-                    Some((
-                        "BODY HIP",
-                        morph_label(app.body_hip),
-                        CreatorField::BodyHip,
-                    )),
-                ),
-            ];
+                    Some(("BODY HIP", morph_label(app.body_hip), CreatorField::BodyHip)),
+                ));
+            }
             let mut draw_stepper = |x: i32,
                                     y: i32,
                                     w_box: i32,
                                     title: &str,
                                     val: &str,
                                     field: CreatorField| {
-                canvas.draw_text_styled(
-                    x,
-                    y,
-                    title,
-                    OverlayFont::SegoeUi,
-                    11,
-                    600,
-                    COL_TEXT_MUTED,
-                );
+                canvas.draw_text_styled(x, y, title, OverlayFont::SegoeUi, 11, 600, COL_TEXT_MUTED);
                 let sy = y + 16;
                 let bw = 28;
                 let lb = HitRect::new(x, sy, bw, 28);
@@ -6589,7 +7936,8 @@ impl StandaloneOverlayUi {
                         700,
                         COL_TEXT_PRIMARY,
                     );
-                    self.hit_rects.push((rect, HitAction::CreatorAdjust(field, delta)));
+                    self.hit_rects
+                        .push((rect, HitAction::CreatorAdjust(field, delta)));
                 }
                 canvas.fill_rect(mx2, sy, mw2, 28, COL_BG_ROW_ALT);
                 canvas.stroke_rect(mx2, sy, mw2, 28, 1, COL_BORDER);
@@ -6604,10 +7952,17 @@ impl StandaloneOverlayUi {
                     COL_TEXT_PRIMARY,
                 );
             };
-            for (l_title, l_val, l_field, right_opt) in rows {
+            for (l_title, l_val, l_field, right_opt) in &rows {
                 if let Some((r_title, r_val, r_field)) = right_opt {
                     draw_stepper(mx + 16, cy, col_w, l_title, l_val, *l_field);
-                    draw_stepper(mx + 16 + col_w + half_gap, cy, col_w, r_title, r_val, *r_field);
+                    draw_stepper(
+                        mx + 16 + col_w + half_gap,
+                        cy,
+                        col_w,
+                        r_title,
+                        r_val,
+                        *r_field,
+                    );
                 } else {
                     draw_stepper(mx + 16, cy, mw - 32, l_title, l_val, *l_field);
                 }
@@ -6649,9 +8004,289 @@ impl StandaloneOverlayUi {
                 OverlayFont::Outfit,
                 15,
                 700,
-                COL_TEXT_PRIMARY,
+                COL_TEXT_CRISP,
             );
             self.hit_rects.push((submit_btn, HitAction::CreatorSubmit));
+
+            if self.creator_browse_open {
+                self.draw_creator_browser(canvas, mx + mw + 12, my, w, mh);
+            }
+        }
+    }
+
+    /// The Creator's character browser: group tabs, a search box and the list of characters
+    /// (click one to become it), drawn to the right of the Creator panel.
+    fn draw_creator_browser(
+        &mut self,
+        canvas: &mut OverlayCanvas,
+        bx: i32,
+        by: i32,
+        w: i32,
+        bh: i32,
+    ) {
+        let bw = 400.min(w - bx - 16);
+        if bw < 240 {
+            return;
+        }
+        canvas.fill_rect(bx, by, bw, bh, COL_BG_APP);
+        canvas.fill_rect(bx, by, bw, 44, COL_BG_SURFACE);
+        canvas.stroke_rect(bx, by, bw, bh, 1, COL_BORDER);
+        canvas.fill_rect(bx, by + 44, bw, 1, COL_BORDER);
+        let list = self.creator_model_list();
+        canvas.draw_text_styled(
+            bx + 16,
+            by + 12,
+            "ALL CHARACTERS",
+            OverlayFont::Outfit,
+            18,
+            700,
+            COL_TEXT_PRIMARY,
+        );
+        let close_btn = HitRect::new(bx + bw - 84, by + 8, 68, 28);
+        canvas.fill_rect(
+            close_btn.x,
+            close_btn.y,
+            close_btn.w,
+            close_btn.h,
+            if close_btn.contains(self.cursor_x, self.cursor_y) {
+                COL_BG_HOVER
+            } else {
+                COL_BG_ROW_ALT
+            },
+        );
+        canvas.stroke_rect(
+            close_btn.x,
+            close_btn.y,
+            close_btn.w,
+            close_btn.h,
+            1,
+            COL_BORDER,
+        );
+        let (tw, th) = OverlayCanvas::measure_text("Close", OverlayFont::SegoeUi, 13, 600);
+        canvas.draw_text_styled(
+            close_btn.x + (close_btn.w - tw) / 2,
+            close_btn.y + (close_btn.h - th) / 2,
+            "Close",
+            OverlayFont::SegoeUi,
+            13,
+            600,
+            COL_TEXT_PRIMARY,
+        );
+        self.hit_rects
+            .push((close_btn, HitAction::CreatorBrowseToggle));
+
+        let mut cy = by + 56;
+        // Search box.
+        let search = HitRect::new(bx + 16, cy, bw - 32, 32);
+        canvas.fill_rect(search.x, search.y, search.w, search.h, COL_BG_ROW_ALT);
+        canvas.stroke_rect(
+            search.x,
+            search.y,
+            search.w,
+            search.h,
+            1,
+            if self.creator_browse_focused {
+                COL_ACCENT_BLUE
+            } else {
+                COL_BORDER
+            },
+        );
+        let (text, col) = if self.creator_browse_query.is_empty() && !self.creator_browse_focused {
+            ("Search by name".to_owned(), COL_TEXT_MUTED)
+        } else if self.creator_browse_focused {
+            (format!("{}_", self.creator_browse_query), COL_TEXT_PRIMARY)
+        } else {
+            (self.creator_browse_query.clone(), COL_TEXT_PRIMARY)
+        };
+        canvas.draw_text_clipped(
+            search.x + 10,
+            search.y + 7,
+            search.w - 20,
+            &text,
+            OverlayFont::SegoeUi,
+            14,
+            600,
+            col,
+        );
+        self.hit_rects
+            .push((search, HitAction::CreatorBrowseFocusSearch));
+        cy += 42;
+
+        // Group tabs, wrapped over as many lines as they need.
+        let mut tabs: Vec<(Option<PedGroup>, String)> = vec![(None, "All".to_owned())];
+        if self.creator_game_characters {
+            for g in PedGroup::ALL {
+                let short = match g {
+                    PedGroup::Player => "Player",
+                    PedGroup::Story => "Story",
+                    PedGroup::Police => "Police",
+                    _ => g.label(),
+                };
+                let lock = if self.creator_locked_groups.contains(&g) {
+                    " (locked)"
+                } else {
+                    ""
+                };
+                tabs.push((Some(g), format!("{short}{lock}")));
+            }
+        }
+        let mut tx = bx + 16;
+        for (group, label) in &tabs {
+            let (lw, lh) = OverlayCanvas::measure_text(label, OverlayFont::SegoeUi, 13, 600);
+            let tab_w = lw + 20;
+            if tx + tab_w > bx + bw - 16 {
+                tx = bx + 16;
+                cy += 32;
+            }
+            let rect = HitRect::new(tx, cy, tab_w, 26);
+            let selected = self.creator_browse_group == *group;
+            let bg = if selected {
+                COL_ACCENT_BLUE
+            } else if rect.contains(self.cursor_x, self.cursor_y) {
+                COL_BG_HOVER
+            } else {
+                COL_BG_SURFACE
+            };
+            canvas.fill_rect(rect.x, rect.y, rect.w, rect.h, bg);
+            canvas.stroke_rect(rect.x, rect.y, rect.w, rect.h, 1, COL_BORDER);
+            canvas.draw_text_styled(
+                rect.x + 10,
+                rect.y + (rect.h - lh) / 2,
+                label,
+                OverlayFont::SegoeUi,
+                13,
+                600,
+                if selected {
+                    COL_TEXT_CRISP
+                } else {
+                    COL_TEXT_PRIMARY
+                },
+            );
+            self.hit_rects
+                .push((rect, HitAction::CreatorBrowseGroup(*group)));
+            tx += tab_w + 6;
+        }
+        cy += 36;
+
+        // What the list shows, and what a locked group needs.
+        let count_line = if self.creator_game_characters {
+            format!("{} characters", list.len())
+        } else {
+            "This server only allows the player bodies".to_owned()
+        };
+        canvas.draw_text_styled(
+            bx + 16,
+            cy,
+            &count_line,
+            OverlayFont::SegoeUi,
+            12,
+            600,
+            COL_TEXT_MUTED,
+        );
+        cy += 18;
+        if let Some(g) = self.creator_browse_group
+            && self.creator_locked_groups.contains(&g)
+        {
+            canvas.draw_text_clipped(
+                bx + 16,
+                cy,
+                bw - 32,
+                "Locked here: needs the server's permission",
+                OverlayFont::SegoeUi,
+                12,
+                600,
+                COL_STATUS_WARN,
+            );
+            cy += 18;
+        }
+        cy += 4;
+
+        // The list.
+        let row_h = 30;
+        let list_bottom = by + bh - 12;
+        let visible = usize::try_from(((list_bottom - cy) / row_h).max(1)).unwrap_or(1);
+        self.creator_browse_visible = visible;
+        let max_scroll = list.len().saturating_sub(visible);
+        if self.creator_browse_scroll > max_scroll {
+            self.creator_browse_scroll = max_scroll;
+        }
+        let first = self.creator_browse_scroll;
+        let current = self.creator_appearance.ped_model;
+        let show_group = self.creator_browse_group.is_none();
+        let rows_w = bw - 32 - 8;
+        for (i, info) in list.iter().enumerate().skip(first).take(visible) {
+            let ry = cy + (i - first) as i32 * row_h;
+            let rect = HitRect::new(bx + 16, ry, rows_w, row_h - 2);
+            let selected = info.key == current;
+            let bg = if rect.contains(self.cursor_x, self.cursor_y) {
+                COL_BG_HOVER
+            } else if selected {
+                COL_BG_ROW_ALT
+            } else {
+                COL_BG_SURFACE
+            };
+            canvas.fill_rect(rect.x, rect.y, rect.w, rect.h, bg);
+            if selected {
+                canvas.fill_rect(rect.x, rect.y, 3, rect.h, COL_ACCENT_BLUE);
+            }
+            let right = if show_group {
+                match info.group {
+                    PedGroup::Player => "Player",
+                    PedGroup::Story => "Story",
+                    PedGroup::Police => "Police",
+                    g => g.label(),
+                }
+            } else {
+                ""
+            };
+            let (rw, _) = OverlayCanvas::measure_text(right, OverlayFont::SegoeUi, 12, 600);
+            canvas.draw_text_clipped(
+                rect.x + 12,
+                rect.y + 6,
+                rect.w - 24 - rw - 8,
+                info.name,
+                OverlayFont::SegoeUi,
+                14,
+                600,
+                COL_TEXT_PRIMARY,
+            );
+            if !right.is_empty() {
+                canvas.draw_text_styled(
+                    rect.x + rect.w - 12 - rw,
+                    rect.y + 7,
+                    right,
+                    OverlayFont::SegoeUi,
+                    12,
+                    600,
+                    COL_TEXT_MUTED,
+                );
+            }
+            if let Some(pos) = americasm_proto::ped_catalog::ped_model_position(info.key)
+                .and_then(|p| u16::try_from(p).ok())
+            {
+                self.hit_rects
+                    .push((rect, HitAction::CreatorBrowsePick(pos)));
+            }
+        }
+        // Scrollbar.
+        if list.len() > visible {
+            let track_x = bx + bw - 16 - 4;
+            let track_h = visible as i32 * row_h - 2;
+            canvas.fill_rect(track_x, cy, 4, track_h, COL_BG_SURFACE);
+            let thumb_h = ((track_h as usize * visible) / list.len()).max(24) as i32;
+            let thumb_y = cy + ((track_h - thumb_h) as usize * first / max_scroll.max(1)) as i32;
+            canvas.fill_rect(track_x, thumb_y, 4, thumb_h, COL_TEXT_MUTED);
+        }
+        if list.is_empty() {
+            canvas.draw_text_styled(
+                bx + 16,
+                cy + 8,
+                "No character matches that search",
+                OverlayFont::SegoeUi,
+                14,
+                600,
+                COL_TEXT_MUTED,
+            );
         }
     }
 }
@@ -6734,7 +8369,8 @@ fn draw_wrapped_two_lines(
             } else {
                 format!("{line1} {word}")
             };
-            let (cw, _) = OverlayCanvas::measure_text(&candidate, OverlayFont::Outfit, px_size, 400);
+            let (cw, _) =
+                OverlayCanvas::measure_text(&candidate, OverlayFont::Outfit, px_size, 400);
             if cw <= max_w || line1.is_empty() {
                 line1 = candidate;
             } else {
@@ -6748,7 +8384,16 @@ fn draw_wrapped_two_lines(
             line2.push_str(word);
         }
     }
-    canvas.draw_text_clipped(x, y, max_w, &line1, OverlayFont::Outfit, px_size, 400, color);
+    canvas.draw_text_clipped(
+        x,
+        y,
+        max_w,
+        &line1,
+        OverlayFont::Outfit,
+        px_size,
+        400,
+        color,
+    );
     if !line2.is_empty() {
         canvas.draw_text_clipped(
             x,
@@ -7079,6 +8724,18 @@ impl FnvHasher64 {
             }
             Some(HitAction::CreatorToggleZoom) => self.u8(25),
             Some(HitAction::CreatorRandomize) => self.u8(26),
+            Some(HitAction::ClickRetryResources) => self.u8(27),
+            Some(HitAction::ClickJoinAnyway) => self.u8(28),
+            Some(HitAction::CreatorBrowseToggle) => self.u8(29),
+            Some(HitAction::CreatorBrowseGroup(g)) => {
+                self.u8(30);
+                self.u8(g.map_or(255, |g| g as u8));
+            }
+            Some(HitAction::CreatorBrowsePick(i)) => {
+                self.u8(31);
+                self.u32(u32::from(i));
+            }
+            Some(HitAction::CreatorBrowseFocusSearch) => self.u8(32),
         }
     }
 
@@ -7465,28 +9122,839 @@ fn dist_3d(a: [f32; 3], b: [f32; 3]) -> f32 {
     (dx * dx + dy * dy + dz * dz).sqrt()
 }
 
+/// On-screen lifetimes of the ephemeral in-world HUD elements (shared by the dirty fingerprint
+/// and `render_in_world_hud` so both always agree on when an element expires).
+const TOAST_LIFETIME: Duration = Duration::from_secs(6);
+const HELP_TEXT_LIFETIME: Duration = Duration::from_millis(2600);
+const HITMARKER_LIFETIME: Duration = Duration::from_millis(180);
+
+// Geometry is part of the dirty key. Reprojecting it with the last painted camera
+// recovers the previous screen positions without allocating a per-marker cache.
+// Compare against the paint, not the last poll, so slow pans accumulate.
+fn marker_moved(
+    m: &WorldMarkerRender,
+    cam: &CameraProjectionSnapshot,
+    painted: &CameraProjectionSnapshot,
+    w: f32,
+    h: f32,
+) -> bool {
+    if cam.view_proj == painted.view_proj {
+        return false;
+    }
+    let moved = |point| {
+        let project = |c: &CameraProjectionSnapshot| {
+            crate::overlay_d3d12::world_to_screen(point, &c.view_proj, w, h)
+        };
+        match (project(cam), project(painted)) {
+            (Some((x, y, _)), Some((u, v, _))) => (x - u) * (x - u) + (y - v) * (y - v) > 1.5 * 1.5,
+            (None, None) => false,
+            _ => true,
+        }
+    };
+    let [x, y, z] = m.pos;
+    let [rx, ry, rz] = m.scale.map(|r| r.clamp(0.15, 25.0));
+    if m.kind == 1 {
+        return moved([x, y, z + 1.4 * rz])
+            || moved([x, y, z + 0.4 * rz])
+            || moved([x - 0.5 * rx, y, z + 0.9 * rz])
+            || moved([x + 0.5 * rx, y, z + 0.9 * rz]);
+    }
+    let plane = m
+        .ground
+        .unwrap_or(crate::marker_ground::GroundPlane::level(z));
+    [(0., 0.), (rx, 0.), (-rx, 0.), (0., ry), (0., -ry)]
+        .into_iter()
+        .any(|(dx, dy)| {
+            let z = plane.z_at(dx, dy);
+            moved([x + dx, y + dy, z + RING_LIFT_M])
+                || (m.kind == 2 && moved([x + dx, y + dy, z + rz]))
+        })
+}
+
+/// Hashes exactly what [`render_world_3d_overlay`] would draw: markers in draw range and
+/// world texts / nametags that are in range and on screen, at their projected pixel position.
+///
+/// Registered-but-distant markers and off-screen players therefore never force a full-canvas
+/// re-raster on camera motion, while a remote player walking under a still camera still
+/// refreshes their nametag (position, health, downed and speaking state are all hashed).
+fn hash_visible_world_3d(
+    h: &mut FnvHasher64,
+    hud: &InWorldHudSnapshot,
+    vp_w: f32,
+    vp_h: f32,
+    painted: Option<&CameraProjectionSnapshot>,
+) {
+    let Some(cam) = hud.camera else {
+        h.bool(false);
+        return;
+    };
+    h.bool(true);
+
+    let mut has_marker = false;
+    for m in &hud.world_markers {
+        let dist = dist_3d(cam.cam_pos, m.pos);
+        if !dist.is_finite() || dist > m.draw_dist.clamp(1.0, 500.0) {
+            continue;
+        }
+        // Rings reach up to 25 m from their centre, so only skip markers whose centre is both
+        // farther than that and well outside the view.
+        let centre_near_view =
+            crate::overlay_d3d12::world_to_screen(m.pos, &cam.view_proj, vp_w, vp_h).is_some_and(
+                |(sx, sy, _)| {
+                    sx >= -vp_w * 0.5 && sx <= vp_w * 1.5 && sy >= -vp_h * 0.5 && sy <= vp_h * 1.5
+                },
+            );
+        if dist > 30.0 && !centre_near_view {
+            continue;
+        }
+        has_marker = true;
+        h.bool(painted.is_some_and(|prev| marker_moved(m, &cam, prev, vp_w, vp_h)));
+        h.u32(m.handle);
+        h.u8(m.kind);
+        h.u8((m.visible.clamp(0.0, 1.0) * 16.0).round() as u8);
+        for v in m.pos.iter().chain(&m.scale) {
+            h.u32(v.to_bits());
+        }
+        for c in m.color {
+            h.u8(c);
+        }
+        if let Some(g) = m.ground {
+            for v in [g.z, g.slope_x, g.slope_y] {
+                h.u32(v.to_bits());
+            }
+        }
+    }
+    if has_marker {
+        // A player standing in a ring hides part of it: their position (to 2 cm) matters.
+        for v in hud.local_pos {
+            h.u32(((v * 50.0).round() as i32) as u32);
+        }
+    }
+
+    for wt in &hud.world_texts {
+        if wt.text.is_empty() {
+            continue;
+        }
+        let dist = dist_3d(cam.cam_pos, wt.pos);
+        if !dist.is_finite() || dist > wt.max_dist.clamp(1.0, 250.0) {
+            continue;
+        }
+        if let Some((sx, sy, _)) =
+            crate::overlay_d3d12::world_to_screen(wt.pos, &cam.view_proj, vp_w, vp_h)
+            && !(sx < -200.0 || sx > vp_w + 200.0 || sy < -64.0 || sy > vp_h + 64.0)
+        {
+            h.u32(wt.handle);
+            h.u32(sx.round() as i32 as u32);
+            h.u32(sy.round() as i32 as u32);
+            h.str(&wt.text);
+        }
+    }
+
+    for tag in &hud.nametags {
+        let dist = dist_3d(cam.cam_pos, tag.world_pos);
+        if !dist.is_finite() || dist > NAMETAG_MAX_DIST {
+            continue;
+        }
+        if let Some((sx, sy, _)) =
+            crate::overlay_d3d12::world_to_screen(tag.world_pos, &cam.view_proj, vp_w, vp_h)
+            && !(sx < -180.0 || sx > vp_w + 180.0 || sy < -80.0 || sy > vp_h + 80.0)
+        {
+            h.u16(tag.player_id);
+            h.u32(sx.round() as i32 as u32);
+            h.u32(sy.round() as i32 as u32);
+            h.str(&tag.name);
+            h.bool(tag.downed);
+            h.bool(tag.speaking);
+        }
+    }
+}
+
 /// Renders native-framerate 3D ground markers, floating world prompts (`DrawText3D`),
 /// overhead player nametags (within 25 m), and fallback radar blips in crisp Flat Industrial
 /// Design #2 style (zero gradients).
+/// `true` when a world-anchored marker, prompt or nametag is within its draw distance. These
+/// must re-project every frame or they visibly trail the camera.
+pub fn world_3d_overlay_in_range(hud: &InWorldHudSnapshot) -> bool {
+    let Some(cam) = hud.camera else {
+        return false;
+    };
+    !hud.nametags.is_empty()
+        || hud
+            .world_markers
+            .iter()
+            .any(|m| dist_3d(cam.cam_pos, m.pos) <= m.draw_dist.clamp(1.0, 500.0))
+        || hud.world_texts.iter().any(|t| {
+            !t.text.is_empty() && dist_3d(cam.cam_pos, t.pos) <= t.max_dist.clamp(1.0, 250.0)
+        })
+}
+
+/// Ground rings are not drawn beyond this distance (no ring shows through a block of houses).
+pub const RING_MAX_DIST_M: f32 = 45.0;
+/// Corners of a ring's outline.
+const RING_SEGMENTS: usize = 48;
+/// Rings sit this far above the ground they lie on.
+const RING_LIFT_M: f32 = 0.02;
+/// Dark edge outside the band that keeps it readable on pale pavement.
+const RING_RIM_M: f32 = 0.015;
+/// A ped, for hiding the part of a ring behind it: an upright cylinder.
+const PED_RADIUS_M: f32 = 0.25;
+/// A ped origin stands this high above the ground.
+const PED_ORIGIN_ABOVE_GROUND_M: f32 = 1.0;
+/// Peds this far outside a ring can still stand between the camera and it.
+const PED_OCCLUDE_RANGE_M: f32 = 15.0;
+
+/// Width of a ring's solid band for radius `r` (metres).
+pub fn ring_band_width(r: f32) -> f32 {
+    (0.09 * r + 0.04).clamp(0.07, 0.16)
+}
+
+/// Flat colours of a ring: the area inside the band, the band, and the edge outside it.
+#[derive(Clone, Copy, Debug)]
+struct RingStyle {
+    disc: [u8; 4],
+    band: [u8; 4],
+    rim: [u8; 4],
+}
+
+/// Clip-space `(x, y, z, w)` of a world point (same layout as `world_to_screen`).
+fn clip_of(vp: &[[f32; 4]; 4], p: [f32; 3]) -> [f32; 4] {
+    let mut c = [0.0f32; 4];
+    for (i, ci) in c.iter_mut().enumerate() {
+        *ci = vp[0][i] * p[0] + vp[1][i] * p[1] + vp[2][i] * p[2] + vp[3][i];
+    }
+    c
+}
+
+/// Projects a closed world-space polygon to physical canvas pixels, keeping only the part in
+/// front of the camera. A convex polygon stays convex. Empty when all of it is behind.
+fn project_closed(
+    vp: &[[f32; 4]; 4],
+    pts: &[[f32; 3]],
+    vp_w: f32,
+    vp_h: f32,
+    scale: f32,
+    out: &mut Vec<(f32, f32)>,
+) {
+    const NEAR_W: f32 = 0.05;
+    out.clear();
+    let clips: Vec<[f32; 4]> = pts.iter().map(|&p| clip_of(vp, p)).collect();
+    let to_px = |c: [f32; 4]| {
+        (
+            (c[0] / c[3] * 0.5 + 0.5) * vp_w * scale,
+            (0.5 - c[1] / c[3] * 0.5) * vp_h * scale,
+        )
+    };
+    let n = clips.len();
+    for i in 0..n {
+        let (a, b) = (clips[i], clips[(i + 1) % n]);
+        let (a_in, b_in) = (a[3] >= NEAR_W, b[3] >= NEAR_W);
+        if a_in {
+            out.push(to_px(a));
+        }
+        if a_in != b_in {
+            let t = (NEAR_W - a[3]) / (b[3] - a[3]);
+            let mut c = [0.0f32; 4];
+            for k in 0..4 {
+                c[k] = a[k] + (b[k] - a[k]) * t;
+            }
+            out.push(to_px(c));
+        }
+    }
+    if out.iter().any(|&(x, y)| !x.is_finite() || !y.is_finite()) {
+        out.clear();
+    }
+}
+
+/// Straight-alpha "over" of `rgb` at alpha `a` onto one canvas pixel.
+#[inline]
+fn blend_over(dst: &mut [u8], rgb: [u8; 3], a: u32) {
+    if a == 0 {
+        return;
+    }
+    if dst[3] == 0 {
+        dst.copy_from_slice(&[rgb[0], rgb[1], rgb[2], a as u8]);
+        return;
+    }
+    let inv = 255 - a;
+    let dst_w = (u32::from(dst[3]) * inv + 127) / 255;
+    let out_a = (a + dst_w).clamp(1, 255);
+    for k in 0..3 {
+        dst[k] = ((u32::from(rgb[k]) * a + u32::from(dst[k]) * dst_w + out_a / 2) / out_a) as u8;
+    }
+    dst[3] = out_a as u8;
+}
+
+/// Per quarter-row `(left, right)` of a convex outline for rows `y0..y0 + rows` (physical
+/// pixels); sub-row `k` samples `y = y0 + (k + 0.5) / 4`. Empty sub-rows are `(INF, -INF)`.
+fn edge_table(poly: &[(f32, f32)], y0: i32, rows: usize) -> Vec<(f32, f32)> {
+    let n_sub = rows * 4;
+    let mut t = vec![(f32::INFINITY, f32::NEG_INFINITY); n_sub];
+    let n = poly.len();
+    if n < 3 {
+        return t;
+    }
+    let top = y0 as f32;
+    for i in 0..n {
+        let (xa, ya) = poly[i];
+        let (xb, yb) = poly[(i + 1) % n];
+        if ya == yb {
+            continue;
+        }
+        let (ylo, yhi) = if ya < yb { (ya, yb) } else { (yb, ya) };
+        let k0 = (((ylo - top) * 4.0 - 0.5).ceil().max(0.0) as usize).min(n_sub);
+        let k1 = (((yhi - top) * 4.0 - 0.5).ceil().max(0.0) as usize).min(n_sub);
+        let slope = (xb - xa) / (yb - ya);
+        for (k, e) in t.iter_mut().enumerate().take(k1).skip(k0) {
+            let y = top + (k as f32 + 0.5) * 0.25;
+            let x = xa + (y - ya) * slope;
+            e.0 = e.0.min(x);
+            e.1 = e.1.max(x);
+        }
+    }
+    t
+}
+
+/// Fills nested convex outlines `rim ⊇ outer ⊇ inner` (physical pixels): inside `inner` with
+/// `style.disc`, between `outer` and `inner` with `style.band`, between `rim` and `outer` with
+/// `style.rim`. Flat colours; only the edges are worked out per pixel (four sub-rows, exact
+/// horizontal coverage), the rest are runs of one colour. Returns the pixel box written.
+fn raster_ring(
+    canvas: &mut OverlayCanvas,
+    rim: &[(f32, f32)],
+    outer: &[(f32, f32)],
+    inner: &[(f32, f32)],
+    style: RingStyle,
+) -> Option<PixelRect> {
+    if rim.len() < 3 {
+        return None;
+    }
+    let (w, h) = (canvas.phys_width as i32, canvas.phys_height as i32);
+    let (mut min_x, mut max_x, mut min_y, mut max_y) = (
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+    );
+    for &(x, y) in rim {
+        min_x = min_x.min(x);
+        max_x = max_x.max(x);
+        min_y = min_y.min(y);
+        max_y = max_y.max(y);
+    }
+    let y0 = (min_y.floor() as i32).clamp(0, h);
+    let y1 = (max_y.ceil() as i32).clamp(0, h);
+    let bx0 = (min_x.floor() as i32).clamp(0, w);
+    let bx1 = (max_x.ceil() as i32).clamp(0, w);
+    if y0 >= y1 || bx0 >= bx1 {
+        return None;
+    }
+    // Nothing drawn under this ring yet (the usual case): pixels are written, not blended.
+    let fresh = PixelRect::new(bx0 as u32, y0 as u32, bx1 as u32, y1 as u32).is_some_and(|b| {
+        !canvas
+            .drawn
+            .as_slice()
+            .iter()
+            .any(|r| r.x0 < b.x1 && b.x0 < r.x1 && r.y0 < b.y1 && b.y0 < r.y1)
+    });
+    let rows = (y1 - y0) as usize;
+    let (t_rim, t_out, t_in) = (
+        edge_table(rim, y0, rows),
+        edge_table(outer, y0, rows),
+        edge_table(inner, y0, rows),
+    );
+    let stride = canvas.phys_width as usize * 4;
+    let put = |px: &mut [u8], c: [u8; 4]| {
+        if fresh || px[3] == 0 {
+            px.copy_from_slice(&c);
+        } else {
+            blend_over(px, [c[0], c[1], c[2]], u32::from(c[3]));
+        }
+    };
+    let cov = |(lo, hi): (f32, f32), x: f32| (hi.min(x + 1.0) - lo.max(x)).clamp(0.0, 1.0);
+    let mut written: Option<PixelRect> = None;
+    for r in 0..rows {
+        let py = y0 + r as i32;
+        let ks = r * 4..r * 4 + 4;
+        let any = |t: &[(f32, f32)]| {
+            t[ks.clone()]
+                .iter()
+                .fold((f32::INFINITY, f32::NEG_INFINITY), |a, e| {
+                    (a.0.min(e.0), a.1.max(e.1))
+                })
+        };
+        let full = |t: &[(f32, f32)]| {
+            t[ks.clone()]
+                .iter()
+                .fold((f32::NEG_INFINITY, f32::INFINITY), |a, e| {
+                    (a.0.max(e.0), a.1.min(e.1))
+                })
+        };
+        let rim_any = any(&t_rim);
+        if rim_any.0 >= rim_any.1 {
+            continue;
+        }
+        let x0 = (rim_any.0.floor() as i32).clamp(0, w);
+        let x1 = (rim_any.1.ceil() as i32).clamp(0, w);
+        if x0 >= x1 {
+            continue;
+        }
+        // Runs of one colour: pixels wholly in the band (inside `outer`, clear of `inner`) and
+        // wholly in the disc (inside `inner`), on all four sub-rows.
+        let (of, ia, inf) = (full(&t_out), any(&t_in), full(&t_in));
+        let px_in =
+            |(lo, hi): (f32, f32)| ((lo.ceil() as i32).max(x0), (hi.floor() as i32).min(x1));
+        let (o_lo, o_hi) = px_in(of);
+        let mut runs: [(i32, i32, [u8; 4]); 3] = [(0, 0, style.band); 3];
+        if ia.0 < ia.1 {
+            let (ia_lo, ia_hi) = ((ia.0.floor() as i32).max(x0), (ia.1.ceil() as i32).min(x1));
+            runs[0] = (o_lo, o_hi.min(ia_lo), style.band);
+            let (d_lo, d_hi) = px_in(inf);
+            runs[1] = (d_lo, d_hi, style.disc);
+            runs[2] = (o_lo.max(ia_hi), o_hi, style.band);
+        } else {
+            runs[0] = (o_lo, o_hi, style.band);
+        }
+        let row = py as usize * stride;
+        let edge_px = |canvas: &mut OverlayCanvas, from: i32, to: i32| {
+            for px in from.max(x0)..to.min(x1) {
+                let x = px as f32;
+                let (mut cr, mut co, mut ci) = (0.0f32, 0.0f32, 0.0f32);
+                for k in ks.clone() {
+                    cr += cov(t_rim[k], x);
+                    co += cov(t_out[k], x);
+                    ci += cov(t_in[k], x);
+                }
+                let cr = cr * 0.25;
+                let co = (co * 0.25).min(cr);
+                let ci = (ci * 0.25).min(co);
+                let parts = [
+                    (style.disc, ci),
+                    (style.band, co - ci),
+                    (style.rim, cr - co),
+                ];
+                let a: f32 = parts.iter().map(|(c, f)| f32::from(c[3]) * f).sum();
+                if a < 0.5 {
+                    continue;
+                }
+                let mut rgb = [0.0f32; 3];
+                for (c, f) in parts {
+                    let wgt = f32::from(c[3]) * f;
+                    for (k, v) in rgb.iter_mut().enumerate() {
+                        *v += f32::from(c[k]) * wgt;
+                    }
+                }
+                let c = rgb.map(|v| (v / a + 0.5) as u8); // saturating, rounds without libm
+                let off = row + px as usize * 4;
+                put(
+                    &mut canvas.pixels[off..off + 4],
+                    [c[0], c[1], c[2], (a + 0.5) as u8],
+                );
+            }
+        };
+        let mut at = x0;
+        for (lo, hi, c) in runs {
+            if lo >= hi {
+                continue;
+            }
+            edge_px(canvas, at, lo);
+            if c[3] > 0 {
+                let span = &mut canvas.pixels[row + lo as usize * 4..row + hi as usize * 4];
+                if fresh {
+                    for px in span.chunks_exact_mut(4) {
+                        px.copy_from_slice(&c);
+                    }
+                } else {
+                    for px in span.chunks_exact_mut(4) {
+                        put(px, c);
+                    }
+                }
+            }
+            at = hi;
+        }
+        edge_px(canvas, at, x1);
+        written = union_opt(
+            written,
+            PixelRect::new(x0 as u32, py as u32, x1 as u32, py as u32 + 1),
+        );
+    }
+    if let Some(r) = written {
+        canvas.mark_drawn(r.x0, r.y0, r.x1, r.y1);
+    }
+    written
+}
+
+fn union_opt(a: Option<PixelRect>, b: Option<PixelRect>) -> Option<PixelRect> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.union(b)),
+        (a, None) => a,
+        (None, b) => b,
+    }
+}
+
+/// Points of an ellipse with radii `(rx, ry)` around `(cx, cy)` lying on `plane`, `lift`
+/// above it.
+fn ellipse_on_plane(
+    cx: f32,
+    cy: f32,
+    rx: f32,
+    ry: f32,
+    plane: crate::marker_ground::GroundPlane,
+    lift: f32,
+) -> [[f32; 3]; RING_SEGMENTS] {
+    std::array::from_fn(|i| {
+        let a = i as f32 * std::f32::consts::TAU / RING_SEGMENTS as f32;
+        let (dx, dy) = (rx * a.cos(), ry * a.sin());
+        [cx + dx, cy + dy, plane.z_at(dx, dy) + lift]
+    })
+}
+
+/// A standing ped as upright capsules above its ground: `(bottom, top, radius)` in metres.
+/// Legs, torso with the upper arms, neck and head; tight on purpose, because a cut-out wider
+/// than the body shows as a hole in the ring.
+const PED_SHAPE: [(f32, f32, f32); 4] = [
+    (0.14, 0.86, 0.14),
+    (0.86, 1.38, 0.2),
+    (1.38, 1.56, 0.075),
+    (1.65, 1.65, 0.12),
+];
+
+/// One of [`PED_SHAPE`]'s capsules on screen (physical pixels): the axis from `a` to `b`, the
+/// radius at each end and the width of its soft edge.
+#[derive(Clone, Copy)]
+struct ScreenCapsule {
+    a: (f32, f32),
+    b: (f32, f32),
+    ra: f32,
+    rb: f32,
+    soft: f32,
+    inv_soft: f32,
+    /// `1 / |b - a|²`, or 0 for a sphere.
+    inv_len2: f32,
+    /// Screen box the capsule and its soft edge stay within: `(x0, y0, x1, y1)`.
+    bounds: (f32, f32, f32, f32),
+}
+
+impl ScreenCapsule {
+    fn new(a: (f32, f32), b: (f32, f32), ra: f32, rb: f32) -> Self {
+        // Soft edge: a quarter of the radius, at least about a pixel.
+        let soft = (ra.min(rb) * 0.25).max(1.25);
+        let (ea, eb) = (ra + soft, rb + soft);
+        let bounds = (
+            (a.0 - ea).min(b.0 - eb),
+            (a.1 - ea).min(b.1 - eb),
+            (a.0 + ea).max(b.0 + eb),
+            (a.1 + ea).max(b.1 + eb),
+        );
+        let len2 = (b.0 - a.0).powi(2) + (b.1 - a.1).powi(2);
+        let inv_len2 = if len2 > 1e-6 { len2.recip() } else { 0.0 };
+        Self {
+            a,
+            b,
+            ra,
+            rb,
+            soft,
+            inv_soft: soft.recip(),
+            inv_len2,
+            bounds,
+        }
+    }
+
+    /// Where row `y` can touch the capsule or its soft edge: an `(x0, x1)` that contains every
+    /// such pixel centre (a little more near slanted ends).
+    fn row_span(&self, y: f32) -> Option<(f32, f32)> {
+        let (bx0, by0, bx1, by1) = self.bounds;
+        if y < by0 || y > by1 {
+            return None;
+        }
+        let (ea, eb) = (self.ra + self.soft, self.rb + self.soft);
+        let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+        for (c, r) in [(self.a, ea), (self.b, eb)] {
+            let dy = y - c.1;
+            if dy.abs() < r {
+                let h = (r * r - dy * dy).sqrt();
+                lo = lo.min(c.0 - h);
+                hi = hi.max(c.0 + h);
+            }
+        }
+        // The sides: a point at distance r from the axis lies at most r / cos(slant) beside
+        // the axis on its row, also just past either end.
+        let (dx, dy) = (self.b.0 - self.a.0, self.b.1 - self.a.1);
+        let len = (dx * dx + dy * dy).sqrt();
+        if len > 1e-3 {
+            let t = if dy.abs() > 1e-6 {
+                ((y - self.a.1) / dy).clamp(0.0, 1.0)
+            } else {
+                0.5
+            };
+            let x = self.a.0 + t * dx;
+            let half = if dy.abs() > 1e-3 * len {
+                ea.max(eb) * len / dy.abs()
+            } else {
+                f32::INFINITY
+            };
+            lo = lo.min(x - half);
+            hi = hi.max(x + half);
+        }
+        let (lo, hi) = (lo.max(bx0), hi.min(bx1));
+        (lo < hi).then_some((lo, hi))
+    }
+
+    /// Part of row `y` the capsule covers fully (past its soft edge), if any: every pixel centre
+    /// in it has a cover of 1 (a little less than all such pixels).
+    fn row_core(&self, y: f32) -> Option<(f32, f32)> {
+        let (dx, dy) = (self.b.0 - self.a.0, self.b.1 - self.a.1);
+        let len = (dx * dx + dy * dy).sqrt();
+        // Fully covered within `r - soft / 2` of the axis (the smaller end's r).
+        let r_in = self.ra.min(self.rb) - 0.5 * self.soft;
+        if len < 1e-3 || dy.abs() < 1e-3 * len || r_in <= 0.0 {
+            return None;
+        }
+        let t = (y - self.a.1) / dy;
+        // A point h beside the axis on this row is h * |dy| / len from it, and its nearest axis
+        // point is h * |dx| / len further along: keep that within the segment.
+        let h = r_in * len / dy.abs();
+        let slack = h * dx.abs() / (len * len);
+        if t < slack || t > 1.0 - slack {
+            return None;
+        }
+        let x = self.a.0 + t * dx;
+        Some((x - h, x + h))
+    }
+
+    /// How much of pixel centre `(x, y)` the capsule covers, 0 to 1, soft at its edge.
+    fn cover(&self, x: f32, y: f32) -> f32 {
+        let (x0, y0, x1, y1) = self.bounds;
+        if x < x0 || x > x1 || y < y0 || y > y1 {
+            return 0.0;
+        }
+        let (dx, dy) = (self.b.0 - self.a.0, self.b.1 - self.a.1);
+        let t = (((x - self.a.0) * dx + (y - self.a.1) * dy) * self.inv_len2).clamp(0.0, 1.0);
+        let (ex, ey) = (x - (self.a.0 + t * dx), y - (self.a.1 + t * dy));
+        let d = (ex * ex + ey * ey).sqrt();
+        let r = self.ra + t * (self.rb - self.ra);
+        ((r - d) * self.inv_soft + 0.5).clamp(0.0, 1.0)
+    }
+}
+
+/// Removes ring pixels that a ped standing at the ring's level hides, in it or between it and
+/// the camera. Ground behind a ped lands on screen inside the ped's outline, ground in front
+/// of it below the feet; so the ring fades out inside a body-shaped outline (capsules for the
+/// legs, torso, neck and head), with soft edges that hide the small mismatch between that
+/// shape and the real pose.
+#[allow(clippy::too_many_arguments)]
+fn hide_ring_behind_peds(
+    canvas: &mut OverlayCanvas,
+    cam: &CameraProjectionSnapshot,
+    vp_w: f32,
+    vp_h: f32,
+    center: [f32; 2],
+    plane: crate::marker_ground::GroundPlane,
+    reach: [f32; 2],
+    peds: &[[f32; 3]],
+    drawn: PixelRect,
+) {
+    let c = cam.cam_pos;
+    let scale = canvas.dpi_scale;
+    let stride = canvas.phys_width as usize * 4;
+    let to_screen = |wp: [f32; 3]| {
+        crate::overlay_d3d12::world_to_screen(wp, &cam.view_proj, vp_w, vp_h)
+            .map(|(x, y, _)| (x * scale, y * scale))
+    };
+    'peds: for p in peds {
+        let (pdx, pdy) = (p[0] - center[0], p[1] - center[1]);
+        // The ring's ground under the ped, or at the ring's edge nearest a ped outside it.
+        let outside = (pdx / reach[0]).powi(2) + (pdy / reach[1]).powi(2);
+        let k = if outside > 1.0 {
+            outside.sqrt().recip()
+        } else {
+            1.0
+        };
+        let ground = plane.z_at(pdx * k, pdy * k);
+        let near_ring = pdx.hypot(pdy) <= reach[0].max(reach[1]) + PED_OCCLUDE_RANGE_M;
+        let standing_here = (p[2] - PED_ORIGIN_ABOVE_GROUND_M - ground).abs() < 0.8;
+        let (tx, ty) = (p[0] - c[0], p[1] - c[1]);
+        let away = tx.hypot(ty);
+        if !near_ring || !standing_here || away <= PED_RADIUS_M {
+            continue;
+        }
+        // Sideways as seen from the camera, to measure each capsule's radius on screen.
+        let side = (ty / away, -tx / away);
+        let mut caps = [ScreenCapsule::new((0.0, 0.0), (0.0, 0.0), 0.0, 0.0); PED_SHAPE.len()];
+        for (cap, &(lo, hi, r)) in caps.iter_mut().zip(PED_SHAPE.iter()) {
+            let end = |z: f32| [p[0], p[1], ground + z];
+            let off = |z: f32| [p[0] + side.0 * r, p[1] + side.1 * r, ground + z];
+            let (Some(a), Some(b), Some(ae), Some(be)) = (
+                to_screen(end(lo)),
+                to_screen(end(hi)),
+                to_screen(off(lo)),
+                to_screen(off(hi)),
+            ) else {
+                continue 'peds;
+            };
+            let ra = (ae.0 - a.0).hypot(ae.1 - a.1);
+            let rb = (be.0 - b.0).hypot(be.1 - b.1);
+            *cap = ScreenCapsule::new(a, b, ra, rb);
+        }
+        // Capsule by capsule, row by row over just its span; where capsules overlap their
+        // fades multiply, which only matters in the soft edges.
+        let clamp_x = |v: f32| (v.max(drawn.x0 as f32) as u32).min(drawn.x1);
+        let clamp_y = |v: f32| (v.max(drawn.y0 as f32) as u32).min(drawn.y1);
+        for cap in &caps {
+            let (by0, by1) = (clamp_y(cap.bounds.1.floor()), clamp_y(cap.bounds.3.ceil()));
+            for py in by0..by1 {
+                let fy = py as f32 + 0.5;
+                let Some((lo, hi)) = cap.row_span(fy) else {
+                    continue;
+                };
+                let row = py as usize * stride;
+                // Pixels whose centres are in the core are cleared outright.
+                let (core_lo, core_hi) = cap.row_core(fy).map_or((u32::MAX, 0), |(l, h)| {
+                    (clamp_x((l - 0.5).ceil()), clamp_x((h - 0.5).floor() + 1.0))
+                });
+                for px in clamp_x((lo - 0.5).floor())..clamp_x((hi - 0.5).ceil() + 1.0) {
+                    let off = row + px as usize * 4;
+                    if canvas.pixels[off + 3] == 0 {
+                        continue;
+                    }
+                    if px >= core_lo && px < core_hi {
+                        canvas.pixels[off..off + 4].copy_from_slice(&[0; 4]);
+                        continue;
+                    }
+                    let covered = cap.cover(px as f32 + 0.5, fy);
+                    if covered <= 0.0 {
+                        continue;
+                    }
+                    // `+ 0.5` then truncate: rounds without a libm call.
+                    let a = &mut canvas.pixels[off + 3];
+                    *a = (f32::from(*a) * (1.0 - covered) + 0.5) as u8;
+                    if *a == 0 {
+                        canvas.pixels[off..off + 3].copy_from_slice(&[0; 3]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Draws a marker's ring lying on the ground: a soft flat fill inside a solid band with a thin
+/// dark edge, perspective-correct, following the fitted ground plane, faded out towards its
+/// draw distance and hidden behind players standing in it. Kind `2` adds a thinner ring at
+/// the marker's height.
+fn draw_ground_ring(
+    canvas: &mut OverlayCanvas,
+    cam: &CameraProjectionSnapshot,
+    vp_w: f32,
+    vp_h: f32,
+    m: &WorldMarkerRender,
+    peds: &[[f32; 3]],
+    col: [u8; 4],
+) {
+    let rx = m.scale[0].clamp(0.15, 25.0);
+    let ry = m.scale[1].clamp(0.15, 25.0);
+    let rz = m.scale[2].clamp(0.15, 25.0);
+    let plane = m
+        .ground
+        .unwrap_or(crate::marker_ground::GroundPlane::level(m.pos[2]));
+    let center = [m.pos[0], m.pos[1], plane.z];
+    let max_d = m.draw_dist.clamp(1.0, RING_MAX_DIST_M);
+    let dist = dist_3d(cam.cam_pos, center);
+    // Distance fade, times the colour's alpha (lowered for a ring behind a wall).
+    let fade = ((max_d - dist) / (0.25 * max_d)).clamp(0.0, 1.0) * (f32::from(col[3]) / 255.0);
+    if !dist.is_finite() || fade <= 0.0 {
+        return;
+    }
+    let alpha = |a: f32| (a * fade).round() as u8;
+    let band_w = ring_band_width(rx.min(ry));
+    let rgb = [col[0], col[1], col[2]];
+    let scale = canvas.dpi_scale;
+    let vp = &cam.view_proj;
+    let (mut rim, mut outer, mut inner) = (Vec::new(), Vec::new(), Vec::new());
+    let mut ring_at =
+        |canvas: &mut OverlayCanvas, lift: f32, width: f32, rim_w: f32, style: RingStyle| {
+            let e = |d: f32| ellipse_on_plane(center[0], center[1], rx + d, ry + d, plane, lift);
+            project_closed(vp, &e(rim_w), vp_w, vp_h, scale, &mut rim);
+            project_closed(vp, &e(0.0), vp_w, vp_h, scale, &mut outer);
+            project_closed(vp, &e(-width), vp_w, vp_h, scale, &mut inner);
+            raster_ring(canvas, &rim, &outer, &inner, style)
+        };
+    let drawn = ring_at(
+        canvas,
+        RING_LIFT_M,
+        band_w,
+        RING_RIM_M,
+        RingStyle {
+            disc: [rgb[0], rgb[1], rgb[2], alpha(46.0)],
+            band: [rgb[0], rgb[1], rgb[2], alpha(215.0)],
+            rim: [12, 16, 22, alpha(70.0)],
+        },
+    );
+    if let Some(drawn) = drawn {
+        hide_ring_behind_peds(
+            canvas,
+            cam,
+            vp_w,
+            vp_h,
+            [center[0], center[1]],
+            plane,
+            [rx + RING_RIM_M, ry + RING_RIM_M],
+            peds,
+            drawn,
+        );
+    }
+    if m.kind == 2 {
+        ring_at(
+            canvas,
+            rz,
+            band_w * 0.6,
+            0.0,
+            RingStyle {
+                disc: [0; 4],
+                band: [rgb[0], rgb[1], rgb[2], alpha(110.0)],
+                rim: [0; 4],
+            },
+        );
+    }
+}
+
 pub fn render_world_3d_overlay(canvas: &mut OverlayCanvas, hud: &InWorldHudSnapshot) {
     let vp_w = canvas.width as f32;
     let vp_h = canvas.height as f32;
 
     if let Some(cam) = hud.camera {
-        // 1. 3D Ground Markers (projected world-space rings / chevrons / pillars).
+        // Players standing in a ring hide the part of it behind them: the local player and
+        // every remote player with a nametag (`world_pos` is 1.15 m above the ped's origin).
+        let peds: Vec<[f32; 3]> = std::iter::once(hud.local_pos)
+            .chain(
+                hud.nametags
+                    .iter()
+                    .map(|t| [t.world_pos[0], t.world_pos[1], t.world_pos[2] - 1.15]),
+            )
+            .filter(|p| p.iter().all(|v| v.is_finite()) && *p != [0.0; 3])
+            .collect();
+        // 1. 3D Ground Markers (rings on the ground, chevrons).
         for m in &hud.world_markers {
             let max_d = m.draw_dist.clamp(1.0, 500.0);
             let dist = dist_3d(cam.cam_pos, m.pos);
             if !dist.is_finite() || dist > max_d {
                 continue;
             }
+            // Behind a wall: faded by the game thread's line probe.
+            let visible = m.visible.clamp(0.0, 1.0);
+            if visible <= 0.02 {
+                continue;
+            }
             let rx = m.scale[0].clamp(0.15, 25.0);
-            let ry = m.scale[1].clamp(0.15, 25.0);
             let rz = m.scale[2].clamp(0.15, 25.0);
+            let alpha = (visible * 255.0).round() as u8;
             let col = if m.color[3] == 0 {
-                COL_ACCENT_BLUE
+                [
+                    COL_ACCENT_BLUE[0],
+                    COL_ACCENT_BLUE[1],
+                    COL_ACCENT_BLUE[2],
+                    alpha,
+                ]
             } else {
-                [m.color[0], m.color[1], m.color[2], 0xFF]
+                [m.color[0], m.color[1], m.color[2], alpha]
             };
 
             match m.kind {
@@ -7499,12 +9967,8 @@ pub fn render_world_3d_overlay(canvas: &mut OverlayCanvas, hud: &InWorldHudSnaps
                     let pts = [top, right, bot, left];
                     let mut proj = [None; 4];
                     for (i, p) in pts.iter().enumerate() {
-                        proj[i] = crate::overlay_d3d12::world_to_screen(
-                            *p,
-                            &cam.view_proj,
-                            vp_w,
-                            vp_h,
-                        );
+                        proj[i] =
+                            crate::overlay_d3d12::world_to_screen(*p, &cam.view_proj, vp_w, vp_h);
                     }
                     for i in 0..4 {
                         if let (Some((x0, y0, _)), Some((x1, y1, _))) = (proj[i], proj[(i + 1) % 4])
@@ -7520,73 +9984,9 @@ pub fn render_world_3d_overlay(canvas: &mut OverlayCanvas, hud: &InWorldHudSnaps
                         }
                     }
                 }
-                // Ground ring / cylinder (0 = ground ring, 2 = double-ring pillar).
+                // Ground ring (0) or tall zone ring (2): lies on the ground under the marker.
                 _ => {
-                    const SEGMENTS: usize = 16;
-                    let mut base_ring: [Option<(f32, f32, f32)>; SEGMENTS] = [None; SEGMENTS];
-                    let mut top_ring: [Option<(f32, f32, f32)>; SEGMENTS] = [None; SEGMENTS];
-                    let draw_top = m.kind == 2;
-                    for i in 0..SEGMENTS {
-                        let angle = (i as f32) * std::f32::consts::TAU / (SEGMENTS as f32);
-                        let wx = m.pos[0] + rx * angle.cos();
-                        let wy = m.pos[1] + ry * angle.sin();
-                        base_ring[i] = crate::overlay_d3d12::world_to_screen(
-                            [wx, wy, m.pos[2] + 0.05],
-                            &cam.view_proj,
-                            vp_w,
-                            vp_h,
-                        );
-                        if draw_top {
-                            top_ring[i] = crate::overlay_d3d12::world_to_screen(
-                                [wx, wy, m.pos[2] + rz],
-                                &cam.view_proj,
-                                vp_w,
-                                vp_h,
-                            );
-                        }
-                    }
-                    for i in 0..SEGMENTS {
-                        let next = (i + 1) % SEGMENTS;
-                        if let (Some((x0, y0, _)), Some((x1, y1, _))) =
-                            (base_ring[i], base_ring[next])
-                        {
-                            canvas.draw_line(
-                                x0.round() as i32,
-                                y0.round() as i32,
-                                x1.round() as i32,
-                                y1.round() as i32,
-                                2,
-                                col,
-                            );
-                        }
-                        if draw_top {
-                            if let (Some((x0, y0, _)), Some((x1, y1, _))) =
-                                (top_ring[i], top_ring[next])
-                            {
-                                canvas.draw_line(
-                                    x0.round() as i32,
-                                    y0.round() as i32,
-                                    x1.round() as i32,
-                                    y1.round() as i32,
-                                    1,
-                                    col,
-                                );
-                            }
-                            if i % 4 == 0
-                                && let (Some((x0, y0, _)), Some((x1, y1, _))) =
-                                    (base_ring[i], top_ring[i])
-                            {
-                                canvas.draw_line(
-                                    x0.round() as i32,
-                                    y0.round() as i32,
-                                    x1.round() as i32,
-                                    y1.round() as i32,
-                                    1,
-                                    col,
-                                );
-                            }
-                        }
-                    }
+                    draw_ground_ring(canvas, &cam, vp_w, vp_h, m, &peds, col);
                 }
             }
         }
@@ -7608,7 +10008,12 @@ pub fn render_world_3d_overlay(canvas: &mut OverlayCanvas, hud: &InWorldHudSnaps
                 if sx < -200.0 || sx > vp_w + 200.0 || sy < -64.0 || sy > vp_h + 64.0 {
                     continue;
                 }
-                projected_texts.push((dist, sx.round() as i32, sy.round() as i32, wt.text.as_str()));
+                projected_texts.push((
+                    dist,
+                    sx.round() as i32,
+                    sy.round() as i32,
+                    wt.text.as_str(),
+                ));
             }
         }
         // Back-to-front ordering so nearer prompts draw over farther ones cleanly.
@@ -7635,7 +10040,7 @@ pub fn render_world_3d_overlay(canvas: &mut OverlayCanvas, hud: &InWorldHudSnaps
             );
         }
 
-        // 3. Overhead Player Nametags (within 25 m: `Name (#ID)`, flat health bar, downed, voice).
+        // 3. Overhead Player Nametags (within 25 m: `Name (#ID)`, downed, voice; no health).
         let mut projected_tags: Vec<(f32, i32, i32, &NametagRender)> = Vec::new();
         for tag in &hud.nametags {
             let dist = dist_3d(cam.cam_pos, tag.world_pos);
@@ -7659,8 +10064,7 @@ pub fn render_world_3d_overlay(canvas: &mut OverlayCanvas, hud: &InWorldHudSnaps
             let downed_extra = if tag.downed { 64 } else { 0 };
             let pad_x = 8;
             let bw = (tw + pad_x * 2 + voice_extra + downed_extra).clamp(96, 300);
-            let bar_h = 4;
-            let bh = th + 14 + bar_h;
+            let bh = th + 12;
             let bx = sx - bw / 2;
             let by = sy - bh;
 
@@ -7702,23 +10106,6 @@ pub fn render_world_3d_overlay(canvas: &mut OverlayCanvas, hud: &InWorldHudSnaps
                     11,
                     700,
                     COL_TEXT_PRIMARY,
-                );
-            }
-
-            // Flat health bar track + fill (`#38B261` / `#E0A326` / `#D94444`).
-            let track_x = bx + 6;
-            let track_y = by + bh - bar_h - 4;
-            let track_w = (bw - 12).max(16);
-            let ratio = tag.health_ratio.clamp(0.0, 1.0);
-            let fill_w = ((track_w as f32) * ratio).round() as i32;
-            canvas.fill_rect(track_x, track_y, track_w, bar_h, COL_BG_ROW_ALT);
-            if fill_w > 0 {
-                canvas.fill_rect(
-                    track_x,
-                    track_y,
-                    fill_w.min(track_w),
-                    bar_h,
-                    health_bar_color(ratio),
                 );
             }
         }
@@ -7813,6 +10200,29 @@ fn bitmap_glyph_5x7(ch: char) -> [u8; 7] {
         '>' => [0x10, 0x08, 0x04, 0x02, 0x04, 0x08, 0x10],
         '|' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
         _ => [0x00; 7],
+    }
+}
+
+/// `gadget` argument: a handheld item's name, or `off` / `none` / `away` (or nothing) for empty
+/// hands (`Some(0)`); `None` for anything else.
+pub fn parse_gadget_arg(arg: &str) -> Option<u32> {
+    match arg.trim().to_ascii_lowercase().as_str() {
+        "" | "off" | "none" | "away" => Some(0),
+        name => americasm_proto::game_weapons::handheld_item_named(name),
+    }
+}
+
+#[cfg(test)]
+mod gadget_command_tests {
+    use super::parse_gadget_arg;
+
+    #[test]
+    fn gadget_names_and_off() {
+        assert_eq!(parse_gadget_arg(" binoculars"), Some(0xA120_AF7B));
+        assert_eq!(parse_gadget_arg("ROD"), Some(0xCCCA_787D));
+        assert_eq!(parse_gadget_arg("off"), Some(0));
+        assert_eq!(parse_gadget_arg(""), Some(0));
+        assert_eq!(parse_gadget_arg("rpg"), None);
     }
 }
 
@@ -8044,7 +10454,11 @@ mod browser_perf_tests {
         ];
         ui.server_pings.insert("10.0.0.10:30120".to_owned(), 32);
         ui.server_pings.insert("10.0.0.20:30120".to_owned(), 95);
-        ui.record_recent_server("10.0.0.10:30120", "Leonida Metro RP", ServerProfile::default());
+        ui.record_recent_server(
+            "10.0.0.10:30120",
+            "Leonida Metro RP",
+            ServerProfile::default(),
+        );
 
         let mut canvas = OverlayCanvas::new(1920, 1080);
         let hud = InWorldHudSnapshot::default();
@@ -8193,15 +10607,24 @@ mod browser_perf_tests {
             for px in canvas.pixels.chunks_exact(4) {
                 if px == COL_TEXT_CRISP {
                     has_white = true;
-                } else if px == COL_ACCENT_GREEN {
+                } else if px == COL_ACCENT_BRAND {
                     has_green = true;
                 } else if px == COL_LOGO_SILVER {
                     has_silver = true;
                 }
             }
-            assert!(has_white, "A1 logo mark at {pw}x{ph} must rasterize white legs");
-            assert!(has_green, "A1 logo mark at {pw}x{ph} must rasterize green peak fold");
-            assert!(has_silver, "A1 logo mark at {pw}x{ph} must rasterize silver lower fold");
+            assert!(
+                has_white,
+                "A1 logo mark at {pw}x{ph} must rasterize white legs"
+            );
+            assert!(
+                has_green,
+                "A1 logo mark at {pw}x{ph} must rasterize green peak fold"
+            );
+            assert!(
+                has_silver,
+                "A1 logo mark at {pw}x{ph} must rasterize silver lower fold"
+            );
         }
     }
 
@@ -8233,6 +10656,109 @@ mod browser_perf_tests {
         // 4. Closing Direct Connect immediately invalidates dirty fingerprint.
         ui.direct_connect_open = false;
         assert!(ui.render_if_dirty(&mut canvas, &hud, false));
+        assert!(!ui.render_if_dirty(&mut canvas, &hud, false));
+    }
+
+    #[test]
+    fn in_world_fingerprint_tracks_visible_3d_items_and_ignores_distant_ones() {
+        let identity = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let mut ui = StandaloneOverlayUi::new("https://masterlist.example/servers");
+        ui.enter_world();
+        let mut canvas = OverlayCanvas::new(1920, 1080);
+        let mut hud = InWorldHudSnapshot {
+            camera: Some(CameraProjectionSnapshot {
+                view_proj: identity,
+                cam_pos: [0.0; 3],
+                cam_fwd: [0.0, 1.0, 0.0],
+            }),
+            nametags: vec![NametagRender {
+                player_id: 7,
+                name: "Remote".to_owned(),
+                world_pos: [0.1, 0.0, 0.5],
+                downed: false,
+                speaking: false,
+            }],
+            ..InWorldHudSnapshot::default()
+        };
+        assert!(ui.render_if_dirty(&mut canvas, &hud, false));
+        assert!(!ui.render_if_dirty(&mut canvas, &hud, false));
+
+        // A remote player walking under a perfectly still camera must refresh their nametag.
+        hud.nametags[0].world_pos = [0.3, 0.0, 0.5];
+        assert!(ui.render_if_dirty(&mut canvas, &hud, false));
+        assert!(!ui.render_if_dirty(&mut canvas, &hud, false));
+        hud.nametags[0].speaking = true;
+        assert!(ui.render_if_dirty(&mut canvas, &hud, false));
+        hud.local_health = Some(50.0);
+        assert!(ui.render_if_dirty(&mut canvas, &hud, false));
+        assert!(!ui.render_if_dirty(&mut canvas, &hud, false));
+
+        // A marker registered far outside its draw distance draws nothing, so camera motion
+        // with only that marker present must not re-rasterize the (up to 4K) canvas.
+        hud.nametags.clear();
+        hud.world_markers.push(WorldMarkerRender {
+            handle: 1,
+            kind: 0,
+            pos: [900.0, 900.0, 0.0],
+            scale: [1.0; 3],
+            color: [255, 255, 255, 255],
+            draw_dist: 50.0,
+            ground: None,
+            visible: 1.0,
+        });
+        assert!(ui.render_if_dirty(&mut canvas, &hud, false));
+        let mut moved = identity;
+        moved[3][0] = 0.25;
+        hud.camera = Some(CameraProjectionSnapshot {
+            view_proj: moved,
+            cam_pos: [1.0, 0.0, 0.0],
+            cam_fwd: [0.0, 1.0, 0.0],
+        });
+        assert!(!ui.render_if_dirty(&mut canvas, &hud, false));
+
+        // Once inside draw range the same camera motion is visible again.
+        hud.world_markers[0].pos = [2.0, 2.0, 0.0];
+        assert!(ui.render_if_dirty(&mut canvas, &hud, false));
+        hud.camera = Some(CameraProjectionSnapshot {
+            view_proj: identity,
+            cam_pos: [0.0; 3],
+            cam_fwd: [0.0, 1.0, 0.0],
+        });
+        assert!(ui.render_if_dirty(&mut canvas, &hud, false));
+    }
+
+    #[test]
+    fn expired_toast_help_text_and_hitmarker_dirty_the_fingerprint() {
+        let mut ui = StandaloneOverlayUi::new("https://masterlist.example/servers");
+        ui.enter_world();
+        let mut canvas = OverlayCanvas::new(1280, 720);
+        let hud = InWorldHudSnapshot::default();
+        let long_ago = Instant::now()
+            .checked_sub(Duration::from_secs(60))
+            .expect("monotonic clock is more than a minute old");
+
+        ui.hitmarker = Some((false, Instant::now()));
+        assert!(ui.render_if_dirty(&mut canvas, &hud, false));
+        assert!(!ui.render_if_dirty(&mut canvas, &hud, false));
+        // Expiry alone (no other HUD change) must trigger the re-raster that removes it.
+        ui.hitmarker = Some((false, long_ago));
+        assert!(ui.render_if_dirty(&mut canvas, &hud, false));
+        assert!(ui.hitmarker.is_none());
+        assert!(!ui.render_if_dirty(&mut canvas, &hud, false));
+
+        ui.help_text = Some(("Press E".to_owned(), Instant::now()));
+        ui.toasts.push(("Saved".to_owned(), Instant::now()));
+        assert!(ui.render_if_dirty(&mut canvas, &hud, false));
+        assert!(!ui.render_if_dirty(&mut canvas, &hud, false));
+        ui.help_text = Some(("Press E".to_owned(), long_ago));
+        ui.toasts[0].1 = long_ago;
+        assert!(ui.render_if_dirty(&mut canvas, &hud, false));
+        assert!(ui.help_text.is_none() && ui.toasts.is_empty());
         assert!(!ui.render_if_dirty(&mut canvas, &hud, false));
     }
 
@@ -8284,5 +10810,558 @@ mod browser_perf_tests {
         assert!(!ui.render_if_dirty(&mut canvas, &hud, false));
         // Top-left corner pixel uses custom opaque bg `#12161E` (`alpha = 255`).
         assert_eq!(&canvas.pixels[0..4], &[0x12, 0x16, 0x1E, 0xFF]);
+    }
+
+    /// Replays the GPU side of the overlay: the texture only ever receives the pending boxes.
+    /// Returns their bounds.
+    fn upload_into(tex: &mut [u8], canvas: &mut OverlayCanvas) -> Option<PixelRect> {
+        let rects = canvas.pending_upload_rects();
+        let stride = canvas.phys_width as usize * 4;
+        for r in rects.as_slice() {
+            for row in r.y0 as usize..r.y1 as usize {
+                let a = row * stride + r.x0 as usize * 4;
+                let b = row * stride + r.x1 as usize * 4;
+                tex[a..b].copy_from_slice(&canvas.pixels[a..b]);
+            }
+        }
+        canvas.ack_upload();
+        rects.bounds()
+    }
+
+    #[test]
+    fn canvas_partial_clear_and_upload_keep_gpu_copy_identical() {
+        let mut canvas = OverlayCanvas::new(320, 200);
+        let mut tex = vec![0xAAu8; 320 * 200 * 4];
+        // Fresh canvas: the first clear covers (and uploads) everything.
+        canvas.clear([0; 4]);
+        assert_eq!(canvas.pending_upload(), Some(canvas.full_rect()));
+        assert_eq!(canvas.content_bounds(), None);
+        upload_into(&mut tex, &mut canvas);
+        assert_eq!(tex, canvas.pixels);
+
+        // A "nametag" moving across frames, plus text: each frame uploads only the box
+        // around the old and the new position, and the GPU copy always equals the canvas.
+        let frames: [(i32, i32); 5] = [(10, 10), (40, 30), (41, 30), (200, 150), (300, 190)];
+        for &(x, y) in &frames {
+            canvas.clear([0; 4]);
+            canvas.fill_rect(x, y, 30, 12, [255, 0, 0, 200]);
+            canvas.draw_text(x, y + 14, "Lucas", 1, [255, 255, 255, 255]);
+            let content = canvas.content_bounds().expect("drew something");
+            let up = upload_into(&mut tex, &mut canvas).expect("changed");
+            assert!(up.area() < canvas.full_rect().area());
+            assert_eq!(up.union(content), up, "upload covers the content");
+            assert_eq!(tex, canvas.pixels, "gpu copy diverged at {x},{y}");
+        }
+
+        // A fresh canvas that drew only the last frame holds the same pixels: no stale trails.
+        let mut fresh = OverlayCanvas::new(320, 200);
+        fresh.clear([0; 4]);
+        let (x, y) = frames[frames.len() - 1];
+        fresh.fill_rect(x, y, 30, 12, [255, 0, 0, 200]);
+        fresh.draw_text(x, y + 14, "Lucas", 1, [255, 255, 255, 255]);
+        assert_eq!(fresh.pixels, canvas.pixels);
+
+        // An empty frame after content clears it and leaves nothing to blend.
+        canvas.clear([0; 4]);
+        assert_eq!(canvas.content_bounds(), None);
+        assert!(upload_into(&mut tex, &mut canvas).is_some());
+        assert!(canvas.pixels.iter().all(|&b| b == 0));
+        assert_eq!(tex, canvas.pixels);
+        // And an empty frame after an empty frame has nothing at all to do.
+        canvas.clear([0; 4]);
+        assert_eq!(canvas.pending_upload(), None);
+    }
+
+    #[test]
+    fn canvas_skipped_upload_accumulates_until_taken() {
+        let mut canvas = OverlayCanvas::new(200, 100);
+        let mut tex = vec![0u8; 200 * 100 * 4];
+        canvas.clear([0; 4]);
+        upload_into(&mut tex, &mut canvas);
+        canvas.clear([0; 4]);
+        canvas.fill_rect(5, 5, 10, 10, [1, 2, 3, 255]);
+        // The upload of this frame is skipped (busy GPU slot): the next one must carry both.
+        canvas.clear([0; 4]);
+        canvas.fill_rect(150, 60, 10, 10, [4, 5, 6, 255]);
+        // Two far-apart boxes stay two boxes.
+        let rects = canvas.pending_upload_rects();
+        assert_eq!(
+            rects.as_slice(),
+            [
+                PixelRect::new(5, 5, 15, 15).unwrap(),
+                PixelRect::new(150, 60, 160, 70).unwrap()
+            ]
+        );
+        let up = upload_into(&mut tex, &mut canvas).unwrap();
+        assert_eq!((up.x0, up.y0, up.x1, up.y1), (5, 5, 160, 70));
+        assert_eq!(tex, canvas.pixels);
+    }
+
+    #[test]
+    fn rect_set_keeps_far_boxes_apart_and_never_overlaps() {
+        let r = |x0, y0, x1, y1| PixelRect::new(x0, y0, x1, y1).unwrap();
+        let mut set = RectSet::default();
+        // Glyphs of one label merge into one box.
+        for i in 0..10 {
+            set.insert(r(100 + i * 12, 100, 110 + i * 12, 116));
+        }
+        assert_eq!(set.as_slice(), [r(100, 100, 218, 116)]);
+        // Three nametags at different places on a 4K screen stay three boxes.
+        set.insert(r(3000, 200, 3200, 260));
+        set.insert(r(1800, 1500, 2000, 1560));
+        assert_eq!(set.as_slice().len(), 3);
+        assert_eq!(set.area(), 118 * 16 + 200 * 60 + 200 * 60);
+
+        // Any sequence of inserts: never more than the capacity, never two boxes sharing a
+        // pixel, and every inserted box covered.
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = |m: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % u64::from(m)) as u32
+        };
+        for _ in 0..200 {
+            let mut set = RectSet::default();
+            let mut inserted = Vec::new();
+            for _ in 0..40 {
+                let (x, y) = (next(3800), next(2100));
+                let b = r(x, y, x + 1 + next(300), y + 1 + next(120));
+                set.insert(b);
+                inserted.push(b);
+            }
+            let boxes = set.as_slice();
+            assert!(boxes.len() <= RECT_SET_CAPACITY);
+            for (i, a) in boxes.iter().enumerate() {
+                for b in &boxes[i + 1..] {
+                    let overlap = a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1;
+                    assert!(!overlap, "{a:?} overlaps {b:?}");
+                }
+            }
+            for b in &inserted {
+                assert!(boxes.iter().any(|c| c.union(*b) == *c), "{b:?} lost");
+            }
+        }
+    }
+
+    #[test]
+    fn three_nametags_upload_their_own_boxes_not_the_screen() {
+        let mut canvas = OverlayCanvas::new(1, 1);
+        canvas.resize_physical(3840, 2160);
+        let mut tex = vec![0u8; 3840 * 2160 * 4];
+        canvas.clear([0; 4]);
+        upload_into(&mut tex, &mut canvas);
+        let tags = |canvas: &mut OverlayCanvas, dx: i32| {
+            canvas.clear([0; 4]);
+            for (x, y) in [(200, 150), (1500, 300), (900, 900)] {
+                canvas.fill_rect(x + dx, y, 90, 6, [40, 200, 90, 230]);
+                canvas.draw_text(x + dx, y + 8, "AuditBot", 1, [255, 255, 255, 255]);
+            }
+        };
+        tags(&mut canvas, 0);
+        upload_into(&mut tex, &mut canvas);
+        // The players walk: last frame's and this frame's boxes, far less than the screen.
+        tags(&mut canvas, 3);
+        let up = canvas.pending_upload_rects();
+        let blend = canvas.content_rects();
+        assert!(up.area() * 50 < canvas.full_rect().area(), "upload {up:?}");
+        assert!(
+            blend.area() * 50 < canvas.full_rect().area(),
+            "blend {blend:?}"
+        );
+        upload_into(&mut tex, &mut canvas);
+        assert_eq!(tex, canvas.pixels);
+    }
+
+    #[test]
+    fn canvas_resize_and_opaque_clear_mark_everything() {
+        let mut canvas = OverlayCanvas::new(64, 64);
+        canvas.clear([0; 4]);
+        canvas.ack_upload();
+        canvas.resize_physical(3840, 2160);
+        assert_eq!(canvas.pending_upload(), Some(canvas.full_rect()));
+        canvas.clear([0; 4]);
+        canvas.ack_upload();
+        canvas.clear([0x12, 0x16, 0x1E, 0xFF]);
+        assert_eq!(canvas.content_bounds(), Some(canvas.full_rect()));
+        assert_eq!(canvas.pending_upload(), Some(canvas.full_rect()));
+        // Back to a transparent HUD: the whole opaque screen is cleared away.
+        canvas.ack_upload();
+        canvas.clear([0; 4]);
+        assert!(canvas.pixels.iter().all(|&b| b == 0));
+        assert_eq!(canvas.pending_upload(), Some(canvas.full_rect()));
+    }
+
+    #[test]
+    fn in_world_4k_hud_frame_uploads_a_small_fraction() {
+        let mut ui = StandaloneOverlayUi::new("https://example.invalid");
+        ui.screen = OverlayScreen::InWorld;
+        let mut canvas = OverlayCanvas::new(1, 1);
+        canvas.resize_physical(3840, 2160);
+        let hud = InWorldHudSnapshot::default();
+        assert!(ui.render_if_dirty(&mut canvas, &hud, true));
+        canvas.ack_upload();
+        // Content of an idle in-world HUD is far smaller than the 4K screen.
+        if let Some(c) = canvas.content_bounds() {
+            assert!(c.area() < canvas.full_rect().area(), "{c:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod ground_ring_tests {
+    use super::*;
+    use crate::marker_ground::GroundPlane;
+
+    fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+        [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+    }
+    fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+        a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+    }
+    fn norm(a: [f32; 3]) -> [f32; 3] {
+        let l = dot(a, a).sqrt();
+        [a[0] / l, a[1] / l, a[2] / l]
+    }
+    fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    }
+
+    /// A z-up perspective camera at `eye` looking at `target`, in `world_to_screen`'s layout.
+    fn camera(eye: [f32; 3], target: [f32; 3], aspect: f32) -> CameraProjectionSnapshot {
+        let f = norm(sub(target, eye));
+        let r = norm(cross(f, [0.0, 0.0, 1.0]));
+        let u = cross(r, f);
+        let sy = 1.0 / (50f32.to_radians() * 0.5).tan();
+        let sx = sy / aspect;
+        let rows = [
+            [r[0] * sx, r[1] * sx, r[2] * sx, -dot(r, eye) * sx],
+            [u[0] * sy, u[1] * sy, u[2] * sy, -dot(u, eye) * sy],
+            [f[0], f[1], f[2], -dot(f, eye) - 0.1],
+            [f[0], f[1], f[2], -dot(f, eye)],
+        ];
+        let mut view_proj = [[0.0f32; 4]; 4];
+        for (c, col) in view_proj.iter_mut().enumerate() {
+            for (row, v) in col.iter_mut().enumerate() {
+                *v = rows[row][c];
+            }
+        }
+        CameraProjectionSnapshot {
+            view_proj,
+            cam_pos: eye,
+            cam_fwd: f,
+        }
+    }
+
+    fn hud_with(
+        cam: CameraProjectionSnapshot,
+        ground: Option<GroundPlane>,
+        me: [f32; 3],
+    ) -> InWorldHudSnapshot {
+        let mut hud = InWorldHudSnapshot {
+            camera: Some(cam),
+            local_pos: me,
+            ..InWorldHudSnapshot::default()
+        };
+        hud.world_markers.push(WorldMarkerRender {
+            handle: 7,
+            kind: 0,
+            pos: [0.0, 0.0, 1.0],
+            scale: [1.5, 1.5, 1.0],
+            color: [0x4C, 0xA3, 0xE8, 0xFF],
+            draw_dist: 20.0,
+            ground,
+            visible: 1.0,
+        });
+        hud
+    }
+
+    #[test]
+    fn review_marker_motion_uses_last_painted_pixels() {
+        let mut ui = StandaloneOverlayUi::new("");
+        ui.enter_world();
+        let mut canvas = OverlayCanvas::new(960, 540);
+        let base = camera([0., -5., 3.], [0., 0., 1.], 960. / 540.);
+        let mut hud = hud_with(base, None, [0.; 3]);
+        assert!(ui.render_if_dirty(&mut canvas, &hud, false));
+        let mut moved = |px: f32| {
+            let mut cam = base;
+            for col in &mut cam.view_proj {
+                col[0] += 2. * px / 960. * col[3];
+            }
+            hud.camera = Some(cam);
+            ui.render_if_dirty(&mut canvas, &hud, false)
+        };
+        let redraws = (0..60)
+            .filter(|i| moved(if i % 2 == 0 { 0.5 } else { -0.5 }))
+            .count();
+        eprintln!("idle marker redraws: {redraws}/60");
+        assert_eq!(redraws, 0);
+        assert!(!moved(1.4));
+        assert!(moved(1.7));
+        assert!(!moved(2.2));
+        hud.world_markers[0].color[0] ^= 1;
+        assert!(ui.render_if_dirty(&mut canvas, &hud, false));
+        assert!(!ui.render_if_dirty(&mut canvas, &hud, false));
+    }
+
+    fn pixel_at(canvas: &OverlayCanvas, cam: &CameraProjectionSnapshot, p: [f32; 3]) -> [u8; 4] {
+        let (x, y, _) = crate::overlay_d3d12::world_to_screen(
+            p,
+            &cam.view_proj,
+            canvas.width as f32,
+            canvas.height as f32,
+        )
+        .expect("on screen");
+        let (px, py) = (
+            (x * canvas.dpi_scale) as usize,
+            (y * canvas.dpi_scale) as usize,
+        );
+        let off = (py * canvas.phys_width as usize + px) * 4;
+        canvas.pixels[off..off + 4].try_into().unwrap()
+    }
+
+    /// The most opaque pixel within `r` pixels of where `p` lands (thin, foreshortened bands
+    /// cover only part of a pixel).
+    fn most_opaque_near(
+        canvas: &OverlayCanvas,
+        cam: &CameraProjectionSnapshot,
+        p: [f32; 3],
+        r: i32,
+    ) -> [u8; 4] {
+        let (x, y, _) = crate::overlay_d3d12::world_to_screen(
+            p,
+            &cam.view_proj,
+            canvas.width as f32,
+            canvas.height as f32,
+        )
+        .expect("on screen");
+        let mut best = [0u8; 4];
+        for dy in -r..=r {
+            for dx in -r..=r {
+                let (px, py) = (x as i32 + dx, y as i32 + dy);
+                if px < 0
+                    || py < 0
+                    || px >= canvas.phys_width as i32
+                    || py >= canvas.phys_height as i32
+                {
+                    continue;
+                }
+                let off = (py as usize * canvas.phys_width as usize + px as usize) * 4;
+                if canvas.pixels[off + 3] > best[3] {
+                    best = canvas.pixels[off..off + 4].try_into().unwrap();
+                }
+            }
+        }
+        best
+    }
+
+    fn render(hud: &InWorldHudSnapshot, w: u32, h: u32) -> OverlayCanvas {
+        let mut canvas = OverlayCanvas::new(w, h);
+        canvas.clear([0; 4]);
+        render_world_3d_overlay(&mut canvas, hud);
+        canvas
+    }
+
+    const FAR_AWAY: [f32; 3] = [60.0, 60.0, 1.0];
+
+    #[test]
+    fn ring_lies_on_the_ground_with_band_fill_and_edge() {
+        let cam = camera([0.0, -6.0, 2.6], [0.0, 0.0, 0.0], 16.0 / 9.0);
+        let hud = hud_with(cam, Some(GroundPlane::level(0.0)), FAR_AWAY);
+        let canvas = render(&hud, 1920, 1080);
+        let band_mid = 1.5 - ring_band_width(1.5) * 0.5;
+        for a in [0.0f32, 1.3, 2.6, 4.0, 5.2] {
+            let p = [band_mid * a.cos(), band_mid * a.sin(), 0.0];
+            let px = most_opaque_near(&canvas, &cam, p, 1);
+            assert!(px[3] >= 200, "band at angle {a}: {px:?}");
+            assert_eq!(&px[..3], &[0x4C, 0xA3, 0xE8]);
+        }
+        // A soft flat fill inside, nothing outside, and nothing where the old ring floated.
+        let centre = pixel_at(&canvas, &cam, [0.0, 0.0, 0.0]);
+        assert!((40..=52).contains(&centre[3]), "fill {centre:?}");
+        assert_eq!(pixel_at(&canvas, &cam, [2.2, 0.0, 0.0])[3], 0);
+        assert_eq!(pixel_at(&canvas, &cam, [0.0, 2.0, 1.05])[3], 0);
+        // The same flat fill everywhere inside (no gradient).
+        let a = pixel_at(&canvas, &cam, [0.5, 0.3, 0.0]);
+        let b = pixel_at(&canvas, &cam, [-0.6, -0.4, 0.0]);
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn ring_without_ground_lies_at_the_marker_height() {
+        let cam = camera([0.0, -6.0, 3.6], [0.0, 0.0, 1.0], 16.0 / 9.0);
+        let canvas = render(&hud_with(cam, None, FAR_AWAY), 640, 360);
+        let band_mid = 1.5 - ring_band_width(1.5) * 0.5;
+        assert!(pixel_at(&canvas, &cam, [band_mid, 0.0, 1.0])[3] >= 200);
+    }
+
+    #[test]
+    fn player_standing_in_the_ring_hides_the_part_behind_them() {
+        let cam = camera([0.0, -6.0, 2.6], [0.0, 0.0, 0.8], 16.0 / 9.0);
+        // The local player's origin stands 1 m above the ground at the ring's centre.
+        let hud = hud_with(cam, Some(GroundPlane::level(0.0)), [0.0, 0.0, 1.0]);
+        let canvas = render(&hud, 960, 540);
+        let band_mid = 1.5 - ring_band_width(1.5) * 0.5;
+        assert_eq!(
+            pixel_at(&canvas, &cam, [0.0, band_mid, 0.0])[3],
+            0,
+            "far side hidden"
+        );
+        assert_eq!(
+            pixel_at(&canvas, &cam, [0.0, 0.25, 0.0])[3],
+            0,
+            "behind the heels hidden"
+        );
+        assert!(
+            pixel_at(&canvas, &cam, [0.0, -band_mid, 0.0])[3] >= 200,
+            "near side kept"
+        );
+        assert!(
+            pixel_at(&canvas, &cam, [band_mid, 0.0, 0.0])[3] >= 200,
+            "sides kept"
+        );
+        assert!(
+            pixel_at(&canvas, &cam, [-band_mid, 0.0, 0.0])[3] >= 200,
+            "sides kept"
+        );
+    }
+
+    #[test]
+    fn player_just_outside_the_ring_hides_the_edge_behind_their_legs() {
+        let cam = camera([0.0, -6.0, 2.6], [0.0, 0.0, 0.8], 16.0 / 9.0);
+        // Standing 0.5 m outside the near edge, between the camera and the ring.
+        let hud = hud_with(cam, Some(GroundPlane::level(0.0)), [0.0, -2.0, 1.0]);
+        let canvas = render(&hud, 960, 540);
+        let band_mid = 1.5 - ring_band_width(1.5) * 0.5;
+        assert_eq!(
+            pixel_at(&canvas, &cam, [0.0, -band_mid, 0.0])[3],
+            0,
+            "edge behind the legs"
+        );
+        assert!(
+            pixel_at(&canvas, &cam, [0.0, band_mid, 0.0])[3] < 200,
+            "far edge behind them too"
+        );
+        assert!(
+            pixel_at(&canvas, &cam, [band_mid, 0.0, 0.0])[3] >= 200,
+            "sides kept"
+        );
+        assert!(
+            pixel_at(&canvas, &cam, [-1.0, -1.0, 0.0])[3] >= 200,
+            "near band beside the legs kept"
+        );
+
+        // On a balcony 3 m up they hide nothing.
+        let hud = hud_with(cam, Some(GroundPlane::level(0.0)), [0.0, -2.0, 4.0]);
+        let canvas = render(&hud, 960, 540);
+        assert!(pixel_at(&canvas, &cam, [0.0, -band_mid, 0.0])[3] >= 200);
+    }
+
+    #[test]
+    fn from_a_high_camera_only_the_body_is_cut_out_with_soft_edges() {
+        // Looking steeply down at a player standing in the ring's middle (Lucas's view).
+        let cam = camera([0.0, -2.0, 6.0], [0.0, 0.0, 0.0], 16.0 / 9.0);
+        let hud = hud_with(cam, Some(GroundPlane::level(0.0)), [0.0, 0.0, 1.0]);
+        let canvas = render(&hud, 1920, 1080);
+        // Ground whose line of sight passes the player's head: hidden.
+        assert!(
+            pixel_at(&canvas, &cam, [0.0, 0.76, 0.0])[3] <= 4,
+            "behind the head"
+        );
+        // 20 cm beside the head (inside the old 50 cm wide box): the fill stays.
+        let beside_head = pixel_at(&canvas, &cam, [0.28, 0.76, 0.0]);
+        assert!(beside_head[3] >= 35, "{beside_head:?}");
+        // Beside the legs too.
+        let beside_legs = pixel_at(&canvas, &cam, [0.35, 0.1, 0.0]);
+        assert!(beside_legs[3] >= 35, "{beside_legs:?}");
+        // The edge is soft: some pixel between the head and its side is partly faded.
+        let partial = (0..=40).map(|i| pixel_at(&canvas, &cam, [0.006 * i as f32, 0.76, 0.0])[3]);
+        assert!(
+            partial.clone().any(|a| a > 2 && a < 44),
+            "{:?}",
+            partial.collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn far_rings_fade_and_rings_behind_the_camera_draw_nothing() {
+        let away = camera([0.0, -6.0, 2.6], [0.0, -20.0, 0.0], 16.0 / 9.0);
+        let canvas = render(
+            &hud_with(away, Some(GroundPlane::level(0.0)), FAR_AWAY),
+            320,
+            180,
+        );
+        assert!(canvas.pixels.iter().all(|&b| b == 0));
+
+        let far = camera([0.0, -21.0, 2.6], [0.0, 0.0, 0.0], 16.0 / 9.0);
+        let canvas = render(
+            &hud_with(far, Some(GroundPlane::level(0.0)), FAR_AWAY),
+            320,
+            180,
+        );
+        assert!(
+            canvas.pixels.iter().all(|&b| b == 0),
+            "beyond the draw distance"
+        );
+
+        let fading = camera([0.0, -18.0, 2.6], [0.0, 0.0, 0.0], 16.0 / 9.0);
+        let canvas = render(
+            &hud_with(fading, Some(GroundPlane::level(0.0)), FAR_AWAY),
+            1280,
+            720,
+        );
+        let max_a = canvas.pixels.chunks_exact(4).map(|p| p[3]).max().unwrap();
+        assert!(max_a > 0 && max_a < 200, "fading out: {max_a}");
+    }
+
+    #[test]
+    fn camera_inside_a_large_ring_is_clipped_cleanly() {
+        let cam = camera([0.0, 0.0, 1.7], [4.0, 0.0, 0.0], 16.0 / 9.0);
+        let mut hud = hud_with(cam, Some(GroundPlane::level(0.0)), FAR_AWAY);
+        hud.world_markers[0].scale = [6.0, 6.0, 1.0];
+        let canvas = render(&hud, 1280, 720);
+        let inside = pixel_at(&canvas, &cam, [3.0, 0.0, 0.0]);
+        assert!((40..=52).contains(&inside[3]), "{inside:?}");
+        let band = most_opaque_near(
+            &canvas,
+            &cam,
+            [6.0 - ring_band_width(6.0) * 0.5, 0.0, 0.0],
+            1,
+        );
+        assert!(band[3] >= 200, "{band:?}");
+    }
+
+    #[test]
+    fn sloped_ground_tilts_the_ring() {
+        let cam = camera([0.0, -6.0, 3.0], [0.0, 0.0, 0.3], 16.0 / 9.0);
+        let slope = GroundPlane {
+            z: 0.0,
+            slope_x: 0.3,
+            slope_y: 0.0,
+        };
+        let canvas = render(&hud_with(cam, Some(slope), FAR_AWAY), 960, 540);
+        let r = 1.5 - ring_band_width(1.5) * 0.5;
+        assert!(pixel_at(&canvas, &cam, [r, 0.0, 0.3 * r])[3] >= 200);
+        assert!(pixel_at(&canvas, &cam, [-r, 0.0, -0.3 * r])[3] >= 200);
+    }
+
+    #[test]
+    fn ring_on_a_4k_canvas_stays_within_its_own_box() {
+        let cam = camera([0.0, -6.0, 2.6], [0.0, 0.0, 0.0], 16.0 / 9.0);
+        let hud = hud_with(cam, Some(GroundPlane::level(0.0)), FAR_AWAY);
+        let mut canvas = OverlayCanvas::new(1, 1);
+        canvas.resize_physical(3840, 2160);
+        canvas.clear([0; 4]);
+        canvas.ack_upload();
+        render_world_3d_overlay(&mut canvas, &hud);
+        let drawn = canvas.content_rects();
+        assert!(drawn.area() * 6 < canvas.full_rect().area(), "{drawn:?}");
+        let px = pixel_at(&canvas, &cam, [1.5 - ring_band_width(1.5) * 0.5, 0.0, 0.0]);
+        assert!(px[3] >= 200);
     }
 }

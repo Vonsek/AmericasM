@@ -64,10 +64,7 @@ fn amdpatch1_ed25519_delta_roundtrip_and_tamper_rejection() {
     ));
 
     // 5. Atomic file application outside SP `data/` succeeds; SP `data/` target is rejected.
-    let root = std::env::temp_dir().join(format!(
-        "americasm_w5_delta_test_{}",
-        std::process::id()
-    ));
+    let root = std::env::temp_dir().join(format!("americasm_w5_delta_test_{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(root.join("mods")).expect("create mods dir");
     fs::create_dir_all(root.join("data")).expect("create data dir");

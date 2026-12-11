@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Emote wheel</title>
+  <link rel="stylesheet" href="https://americasm-nui.local/americasm-emotes/ui/style.css">
+</head>
+<body>
+  <div id="emote-backdrop" class="backdrop hidden" role="dialog" aria-modal="true" aria-label="Emote wheel">
+    <div id="emote-wheel" class="wheel" role="menu">
+      <div class="wheel-ring" aria-hidden="true"></div>
+      <button id="emote-stop" class="hub" type="button" aria-label="Stop emote">
+        <span class="hub-label" id="emote-hub-label">Stop</span>
+        <span class="hub-hint">emote</span>
+      </button>
+    </div>
+    <div class="footer">
+      <span class="keycap">Click</span> play
+      <span class="sep"></span>
+      <span class="keycap">Esc</span> close
+    </div>
+  </div>
+  <script src="https://americasm-nui.local/americasm-emotes/ui/app.js"></script>
+</body>
+</html>

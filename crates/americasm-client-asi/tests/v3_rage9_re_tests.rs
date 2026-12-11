@@ -115,7 +115,10 @@ fn native_prologue_hash_extraction_supports_canonical_and_fallback() {
     assert_eq!(extract_handler_prologue_hash(&mem, handler_b), Some(hash_b));
 
     // Unmapped handler returns None cleanly.
-    assert_eq!(extract_handler_prologue_hash(&mem, 0x0000_0001_4999_0000), None);
+    assert_eq!(
+        extract_handler_prologue_hash(&mem, 0x0000_0001_4999_0000),
+        None
+    );
 }
 
 #[test]
@@ -147,15 +150,20 @@ fn native_call_queue_enforces_sp_dormancy_bounds_and_hash_verification() {
         .enqueue_native(true, handler_addr, Some(good_hash), &[10, 20])
         .expect("enqueue ok");
 
-    let executed = q.drain_with(true, MAX_DRAIN_PER_TICK, &mem, |_addr, ctx: &mut NativeCallContext| {
-        // SAFETY: `ctx.args` and `ctx.return_value` point to valid stack buffers created by `drain_with`.
-        let a0 = unsafe { *ctx.args };
-        let a1 = unsafe { *ctx.args.add(1) };
-        unsafe {
-            *ctx.return_value = a0 + a1;
-            *ctx.return_value.add(1) = u64::from(ctx.arg_count);
-        }
-    });
+    let executed = q.drain_with(
+        true,
+        MAX_DRAIN_PER_TICK,
+        &mem,
+        |_addr, ctx: &mut NativeCallContext| {
+            // SAFETY: `ctx.args` and `ctx.return_value` point to valid stack buffers created by `drain_with`.
+            let a0 = unsafe { *ctx.args };
+            let a1 = unsafe { *ctx.args.add(1) };
+            unsafe {
+                *ctx.return_value = a0 + a1;
+                *ctx.return_value.add(1) = u64::from(ctx.arg_count);
+            }
+        },
+    );
     assert_eq!(executed, 1);
     assert_eq!(
         *mismatch_handle.lock().unwrap(),
@@ -171,10 +179,14 @@ fn native_call_queue_enforces_sp_dormancy_bounds_and_hash_verification() {
 
     // 3. Queue capacity bound (`MAX_QUEUED_NATIVES`) and per-tick drain bound (`MAX_DRAIN_PER_TICK`).
     for i in 0..MAX_QUEUED_NATIVES {
-        assert!(q.enqueue_native(true, handler_addr, None, &[i as u64]).is_ok());
+        assert!(
+            q.enqueue_native(true, handler_addr, None, &[i as u64])
+                .is_ok()
+        );
     }
     assert_eq!(
-        q.enqueue_native(true, handler_addr, None, &[999]).unwrap_err(),
+        q.enqueue_native(true, handler_addr, None, &[999])
+            .unwrap_err(),
         NativeCallOutcome::QueueFull
     );
     let drained = q.drain_with(true, MAX_QUEUED_NATIVES, &mem, |_addr, _ctx| {});
@@ -282,17 +294,20 @@ fn ecs_component_51_death_flag_reader_walks_fake_memory_safely() {
 
     // Alive (`0`) -> Some(false).
     mem.write_u8(flag_addr, 0);
-    assert_eq!(read_ped_ecs_death_flag(&mem, base, &ext, ped_handle), Some(false));
+    assert_eq!(
+        read_ped_ecs_death_flag(&mem, base, &ext, ped_handle),
+        Some(false)
+    );
 
     // Dead (`1`) -> Some(true).
     mem.write_u8(flag_addr, 1);
-    assert_eq!(read_ped_ecs_death_flag(&mem, base, &ext, ped_handle), Some(true));
+    assert_eq!(
+        read_ped_ecs_death_flag(&mem, base, &ext, ped_handle),
+        Some(true)
+    );
 
     // Non-ped handle (vehicle type `0x0004_0000`) -> None.
-    assert_eq!(
-        read_ped_ecs_death_flag(&mem, base, &ext, 0x0004_0007),
-        None
-    );
+    assert_eq!(read_ped_ecs_death_flag(&mem, base, &ext, 0x0004_0007), None);
 
     // Missing AOBs -> None.
     assert_eq!(
@@ -347,14 +362,21 @@ fn anim_graph_hash_table_reader_finds_keys_via_fake_memory() {
     // Populate all 16 slots so the linear scan can safely read each slot key.
     for slot in 0..16usize {
         let entry = table + slot * ANIM_GRAPH_SLOT_STRIDE;
-        let key = if slot == 11 { target_key } else { 0x1000 + slot as u32 };
+        let key = if slot == 11 {
+            target_key
+        } else {
+            0x1000 + slot as u32
+        };
         mem.write_u32(entry, key);
         mem.write_u32(entry + 4, ANIM_GRAPH_STATE_MOVING);
     }
 
     let val_addr = find_anim_graph_param_slot(&mem, table, target_key);
     assert_eq!(val_addr, Some(table + 11 * ANIM_GRAPH_SLOT_STRIDE + 4));
-    assert_eq!(mem.read_u32(val_addr.unwrap()), Some(ANIM_GRAPH_STATE_MOVING));
+    assert_eq!(
+        mem.read_u32(val_addr.unwrap()),
+        Some(ANIM_GRAPH_STATE_MOVING)
+    );
 
     // Unknown key or zero key -> None.
     assert_eq!(find_anim_graph_param_slot(&mem, table, 0xFFFF_EEEE), None);
@@ -392,7 +414,10 @@ fn spawn_visibility_grace_kind_dressed_and_local_swap_cooldown() {
     assert_eq!(select_ped_create_kind(&[0u8; 12]), PED_CREATE_KIND_DRESSED);
     let mut metaped_var12 = [0u8; 12];
     metaped_var12[0x0a] = 1;
-    assert_eq!(select_ped_create_kind(&metaped_var12), PED_CREATE_KIND_METAPED);
+    assert_eq!(
+        select_ped_create_kind(&metaped_var12),
+        PED_CREATE_KIND_METAPED
+    );
 
     // Local model swap 1500 ms minimum cooldown (#690 playtest fix).
     assert!(!is_local_model_swap_cooling_down(None, t0));
@@ -425,11 +450,26 @@ fn metaped_swisstable_scanner_and_window_title_branding() {
         "AmericasM - Leonida RP"
     );
 
-    assert_eq!(classify_metaped_category(0x864b_03ae), Some(MetapedSlotKind::Hair));
-    assert_eq!(classify_metaped_category(0x4c5d_d09a), Some(MetapedSlotKind::Top));
-    assert_eq!(classify_metaped_category(0xeee0_a2b6), Some(MetapedSlotKind::Bottom));
-    assert_eq!(classify_metaped_category(0xd7c6_badd), Some(MetapedSlotKind::Shoes));
-    assert_eq!(classify_metaped_category(0x9925_c067), Some(MetapedSlotKind::Accessories));
+    assert_eq!(
+        classify_metaped_category(0x864b_03ae),
+        Some(MetapedSlotKind::Hair)
+    );
+    assert_eq!(
+        classify_metaped_category(0x4c5d_d09a),
+        Some(MetapedSlotKind::Top)
+    );
+    assert_eq!(
+        classify_metaped_category(0xeee0_a2b6),
+        Some(MetapedSlotKind::Bottom)
+    );
+    assert_eq!(
+        classify_metaped_category(0xd7c6_badd),
+        Some(MetapedSlotKind::Shoes)
+    );
+    assert_eq!(
+        classify_metaped_category(0x9925_c067),
+        Some(MetapedSlotKind::Accessories)
+    );
 
     let mut mem = FakeMemory::new();
     let table_addr = 0x0000_0004_0000_1000usize;
@@ -481,10 +521,7 @@ fn diag_log_rotates_prev_session_and_records_lockfree_crash_breadcrumbs() {
     assert_eq!(exception_code_name(0xC000_0005), "ACCESS_VIOLATION");
     assert_eq!(exception_code_name(0x8000_0003), "BREAKPOINT_ASSERT");
 
-    let dir = std::env::temp_dir().join(format!(
-        "americasm_diag_rot_{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("americasm_diag_rot_{}", std::process::id()));
     let mp_logs = dir.join("data-mp").join("logs");
     let _ = std::fs::remove_dir_all(&dir);
     let log_path = mp_logs.join("americasm.log");

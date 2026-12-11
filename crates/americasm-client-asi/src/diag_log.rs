@@ -317,10 +317,63 @@ pub fn append_line_bounded(path: &Path, line: &str) -> bool {
     {
         return false;
     }
-    let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&safe_path) else {
+    let Ok(mut f) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&safe_path)
+    else {
         return false;
     };
     writeln!(f, "{line}").is_ok()
+}
+
+/// The file that takes a session's lines once `path` is full: `americasm.log` →
+/// `americasm.tail.log`. `americasm.log` keeps the session's start (its header, the attach and
+/// hook lines); the tail keeps the latest lines, which matter most after a long session.
+pub fn tail_log_path(path: &Path) -> PathBuf {
+    let stem = path.file_stem().map_or_else(
+        || std::ffi::OsString::from("americasm"),
+        std::ffi::OsStr::to_os_string,
+    );
+    let mut name = stem;
+    name.push(".tail.log");
+    path.with_file_name(name)
+}
+
+/// [`append_line_bounded`] that never goes quiet: once `path` is full the line goes to
+/// [`tail_log_path`], and a full tail is moved to `<stem>.tail.prev.log` (replacing the older
+/// one) and started again. A session keeps its first 256 KiB and its last 256 to 512 KiB.
+/// Seen on 2026-12-11: a 30-minute test session stopped logging after 256 KiB.
+pub fn append_line_rolling(path: &Path, line: &str) -> bool {
+    if append_line_bounded(path, line) {
+        return true;
+    }
+    if crate::sp_isolation::guard_mp_write_path(path).is_err() {
+        return false;
+    }
+    let tail = tail_log_path(path);
+    if append_line_bounded(&tail, line) {
+        return true;
+    }
+    static ROLL: Mutex<()> = Mutex::new(());
+    let Ok(_held) = ROLL.lock() else {
+        return false;
+    };
+    // Another thread may have rolled the tail while this one waited.
+    if append_line_bounded(&tail, line) {
+        return true;
+    }
+    let mut prev_name = tail.file_stem().unwrap_or_default().to_os_string();
+    prev_name.push(".prev.log");
+    let prev = tail.with_file_name(prev_name);
+    if crate::sp_isolation::guard_mp_write_path(&prev).is_err() {
+        return false;
+    }
+    let _ = fs::remove_file(&prev);
+    if fs::rename(&tail, &prev).is_err() {
+        return false;
+    }
+    append_line_bounded(&tail, line)
 }
 
 /// Rotates an existing `americasm.log` to `americasm.prev.log` (best-effort, SP-guarded),
@@ -341,6 +394,19 @@ pub fn reset_file_with_line(path: &Path, line: &str) -> bool {
         let prev_path = parent.join(DIAGNOSTIC_PREV_LOG_FILENAME);
         if let Ok(safe_prev) = crate::sp_isolation::guard_mp_write_path(&prev_path) {
             let _ = fs::copy(&safe_path, &safe_prev);
+            // The last session's latest lines go with it (`americasm.prev.tail.log`), or are
+            // dropped when it never filled its log, so no tail is mistaken for this session's.
+            let tail = tail_log_path(&safe_path);
+            let prev_tail = tail_log_path(&safe_prev);
+            if crate::sp_isolation::guard_mp_write_path(&prev_tail).is_ok() {
+                let _ = fs::remove_file(&prev_tail);
+                if tail.is_file() {
+                    let _ = fs::rename(&tail, &prev_tail);
+                }
+            }
+            let mut tail_prev_name = tail.file_stem().unwrap_or_default().to_os_string();
+            tail_prev_name.push(".prev.log");
+            let _ = fs::remove_file(tail.with_file_name(tail_prev_name));
         }
     }
     let Ok(mut f) = OpenOptions::new()
@@ -383,7 +449,8 @@ pub fn init_session(dll_dir: Option<&Path>, host_ui_active: bool, masterlist_url
     } else {
         std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
     };
-    let paths = resolve_log_paths_with_appdata(appdata_override.as_deref(), lad.as_deref(), dll_dir);
+    let paths =
+        resolve_log_paths_with_appdata(appdata_override.as_deref(), lad.as_deref(), dll_dir);
     let first_init = {
         let Ok(mut st) = state_lock().lock() else {
             return;
@@ -420,7 +487,7 @@ pub fn init_session(dll_dir: Option<&Path>, host_ui_active: bool, masterlist_url
         if first_init {
             let _ = reset_file_with_line(path, &header);
         } else {
-            let _ = append_line_bounded(path, &header);
+            let _ = append_line_rolling(path, &header);
         }
     }
 }
@@ -444,7 +511,7 @@ pub fn log(category: &str, detail: &str) {
         st.sinks.clone()
     };
     for path in paths {
-        let _ = append_line_bounded(&path, &line);
+        let _ = append_line_rolling(&path, &line);
     }
 }
 
@@ -624,16 +691,16 @@ pub fn export_redacted_diagnostics(
         return Err("data-mp directory is not configured".to_owned());
     }
     let safe_dir = crate::sp_isolation::guard_mp_write_path(data_mp_dir)?;
-    fs::create_dir_all(&safe_dir)
-        .map_err(|e| format!("failed to create diagnostics dir: {e}"))?;
+    fs::create_dir_all(&safe_dir).map_err(|e| format!("failed to create diagnostics dir: {e}"))?;
 
     let unix_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let ts_tag = format_filename_utc_timestamp(unix_secs);
     let ts_iso = format_utc_timestamp(u128::from(unix_secs) * 1000);
-    let path =
-        crate::sp_isolation::guard_mp_write_path(&safe_dir.join(format!("americasm-diag-{ts_tag}.txt")))?;
+    let path = crate::sp_isolation::guard_mp_write_path(
+        &safe_dir.join(format!("americasm-diag-{ts_tag}.txt")),
+    )?;
 
     let mut raw = String::with_capacity(4096);
     raw.push_str("=== AmericasM Redacted Diagnostics Report ===\n");

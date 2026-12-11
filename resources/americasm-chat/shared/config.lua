@@ -5,13 +5,15 @@ ChatConfig = {
     proximityRadius = 25.0,
     rpLockAppearanceMessage = "Character appearance is RP-locked after first login. Visit a Clothing Store or Barber Shop zone to change clothes or hair.",
     emotes = {
-        wave = { dict = "friends@frj@ig_1", clip = "wave_a", flags = 1, label = "Wave" },
-        cheer = { dict = "amb@world_human_cheering@male_a", clip = "base", flags = 1, label = "Cheer" },
-        sit = { dict = "anim@heists@prison_heistunfinished_biztarget_idle", clip = "target_idle", flags = 1, label = "Sit" },
-        salute = { dict = "anim@mp_player_intuppersalute", clip = "idle_a", flags = 1, label = "Salute" },
-        crossarms = { dict = "amb@world_human_hang_out_street@female_arms_crossed@base", clip = "base", flags = 1, label = "Cross Arms" },
-        dance = { dict = "anim@amb@nightclub@dancers@solomun_entourage@", clip = "mi_dance_facedj_17_v1_female^1", flags = 1, label = "Dance" },
-        medic = { dict = "mini@cpr@char_a@cpr_str", clip = "cpr_pumpchest", flags = 1, label = "CPR / Medic" },
+        -- dict = engine clip set key, clip = clip hash; flags 0 = play once and hold, 0x8000 = play once then blend out, 0x20 = loop, 0x200000 = upper body only (gestures from seated clip sets).
+        wave = { dict = "0xD90B970A", clip = "0xC6E5A1DB", flags = 0x208000, label = "Wave" },
+        cheer = { dict = "0x5A344185", clip = "0xAB96B1DD", flags = 0x208000, label = "Cheer" },
+        sit = { dict = "0x3E9DFD22", clip = "0xF3AB09F8", flags = 0, label = "Sit" },
+        salute = { dict = "0x2268B225", clip = "0xE9A64B46", flags = 0x208000, label = "Salute" },
+        crossarms = { dict = "0x4DD6436A", clip = "0xCD26EAEC", flags = 0, label = "Cross Arms" },
+        dance = { dict = "0xB2946A75", clip = "0xFB769F36", flags = 0x8000, label = "Dance" },
+        thumbsup = { dict = "0x612F7A50", clip = "0xE6D1046F", flags = 0x8000, label = "Thumbs Up" },
+        facepalm = { dict = "0xD90B970A", clip = "0xD5E6C3FD", flags = 0x208000, label = "Facepalm" },
     },
 }
 

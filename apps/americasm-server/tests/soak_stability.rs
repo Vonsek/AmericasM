@@ -130,7 +130,10 @@ fn make_character_appearance(idx: usize) -> CharacterAppearance {
     CharacterAppearance {
         first_name: format!("Player{idx:02}"),
         last_name: "Harbor".to_owned(),
-        ped_model: PED_MODEL_BASE + (idx as u64),
+        // A listed character (the server refuses others), a different one per player.
+        ped_model: americasm_proto::ped_catalog::PED_MODELS
+            [idx % americasm_proto::ped_catalog::PED_MODELS.len()]
+        .key,
         hair_style: (idx % 12) as u16,
         hair_color: (idx % 8) as u8,
         beard_style: 0,
@@ -142,6 +145,10 @@ fn make_character_appearance(idx: usize) -> CharacterAppearance {
         shoes_texture: 0,
         accessories_drawable: 0,
         accessories_texture: 0,
+        hat: 0,
+        glasses: 0,
+        undershirt: 0,
+        outfit: 0,
     }
 }
 
@@ -322,6 +329,10 @@ fn soak_24_clients_chaos_and_stability() {
             shoes_texture: None,
             accessories_drawable: None,
             accessories_texture: None,
+            hat: None,
+            glasses: None,
+            undershirt: None,
+            outfit: None,
         })
         .expect("send out-of-range shop req");
 
@@ -372,7 +383,8 @@ fn soak_24_clients_chaos_and_stability() {
         .find(|p| p.player_id == p0_id)
         .expect("p0 in snapshot");
     assert_eq!(
-        p0_snap.ped_model, PED_MODEL_BASE,
+        p0_snap.ped_model,
+        make_character_appearance(0).ped_model,
         "spoofed SetModel must be blocked"
     );
 
@@ -433,6 +445,10 @@ fn soak_24_clients_chaos_and_stability() {
             shoes_texture: None,
             accessories_drawable: None,
             accessories_texture: None,
+            hat: None,
+            glasses: None,
+            undershirt: None,
+            outfit: None,
         })
         .expect("send valid shop req");
     step_all(
@@ -2617,7 +2633,11 @@ fn soak_32_clients_wan_3pct_loss_100ms_rtt_jitter_reordering_and_nat_rebind() {
     let mut rebind_done = false;
     let mut expected_rebound_addrs: Vec<(PlayerId, SocketAddr)> = Vec::new();
 
-    while soak_start.elapsed() < soak_duration {
+    // The bags go out every 8th send tick. A slow machine (the macOS CI runner) fits fewer
+    // ticks into the 3 s, so the soak also runs, bounded, until all of them were pushed.
+    while soak_start.elapsed() < soak_duration
+        || (bags_pushed < BAGS_8 && soak_start.elapsed() < Duration::from_secs(15))
+    {
         let now = Instant::now();
 
         // At ~900ms into the soak, live-rebind 8 clients' upstream NAT ports AND launch a forged spoof attempt!
@@ -2701,6 +2721,33 @@ fn soak_32_clients_wan_3pct_loss_100ms_rtt_jitter_reordering_and_nat_rebind() {
     // Drain in-flight jittered/retransmitted datagrams for 700 ms (still under 3% loss + 100ms RTT!).
     let drain_end = Instant::now() + Duration::from_millis(700);
     while Instant::now() < drain_end {
+        let now = Instant::now();
+        proxy.pump(now);
+        server.step(now);
+        proxy.pump(Instant::now());
+        for c in &mut clients {
+            let _ = c.poll();
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    // Under 3% loss a reliable update sent near the end can need several retransmits, and a
+    // slow CI machine runs fewer pump rounds in the fixed window. Keep pumping, bounded, until
+    // every client has what the checks below expect: they test delivery, not machine speed.
+    let settle_end = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < settle_end
+        && !clients.iter().all(|c| {
+            c.remote_players().len() == CLIENTS_32 - 1
+                && (0..VEHICLES_4).all(|v_idx| {
+                    let model = 0x56c8_b000 + v_idx as u64;
+                    c.vehicles().values().any(|v| v.model == model)
+                })
+                && (0..BAGS_8).all(|b| {
+                    c.state_bags()
+                        .get(BagTarget::Global, &format!("wan32_bag_{b}"))
+                        == Some(&BagValue::Int(2000 + b as i64))
+                })
+        })
+    {
         let now = Instant::now();
         proxy.pump(now);
         server.step(now);

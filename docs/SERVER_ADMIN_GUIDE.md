@@ -40,6 +40,8 @@ add_admin cta:0123456789abcdef0123456789abcdef
 sv_allow_loopback_admin false
 ensure americasm-freeroam-template
 setr map "Harbor City"
+# Police scanner and dispatch chatter for players (off unless you turn it on)
+setr police_chatter false
 ```
 
 ---
@@ -87,3 +89,58 @@ When `disable_sp_economy = true`, accounts persist in `economy.json` (keyed by `
   - `GET /v1/status`, `GET /v1/players`, `GET /v1/resources`
   - `POST /v1/kick` (`{"player_id":1,"reason":"..."}`), `POST /v1/ban`, `POST /v1/resource/restart` (`{"resource":"..."}`)
 - **Masterlist:** Servers periodically send Ed25519-signed heartbeats (`SignedHeartbeat`) to `sv_masterlist`, preventing endpoint/player-count spoofing.
+
+## 6. Signed Resources
+
+Set `require_signed_resources = true` and list trusted keys in `resource_signing_pubkeys` (under `[resources]` in `server.toml`) to refuse any resource that is not signed by one of them. The signature covers every file in the resource folder, so an edited script is refused too.
+
+```powershell
+americasm-sign keygen --out resource-signing.key        # once; keep the key file private
+americasm-cli sign-resource resources\my-script --key resource-signing.key
+```
+
+`sign-resource` writes `resource.toml.sig.json` next to `resource.toml` and prints the `public_key_hex` to add to `resource_signing_pubkeys`. Sign again after every change. With signing on, the bundled `americasm-*` resources need a signature as well.
+
+## 7. Discord and Other Webhooks
+
+`PerformHttpRequest` stays off until the server owner allows it twice: the resource in `allow_http_resources` (`server.toml`) or `sv_allow_http_resources "my-logs"` (`server.cfg`), and the host in `webhook_allowed_hosts` / `sv_webhook_allowed_hosts "discord.com"`. Private, loopback and cloud-metadata addresses are always refused. HTTPS requests (every Discord webhook) are sent through the system `curl`, which Windows 10 and later and every Linux image include.
+
+## 8. Uploading Resources from the Web Panel
+
+The built-in web panel (Dashboard tab, **Upload Resource Pack**) installs a resource folder without
+touching the server's files by hand. Pick the folder that has `resource.toml` or `fxmanifest.lua` at
+its top; the name is filled in from the folder name.
+
+- Up to 64 MiB and 4096 files per upload. Hidden files and folders (such as `.git`) are skipped.
+- Programs, libraries and shell scripts (`.exe`, `.dll`, `.asi`, `.bat`, `.ps1`, `.sh`, ... and any
+  file that starts with a Windows or Linux executable header) are refused, as are paths with `..`,
+  drive letters, absolute paths or backslashes.
+- Bundled `americasm-*` resources can't be replaced by an upload. An existing resource is only
+  replaced when **Replace existing** is ticked.
+- The upload is checked by starting it. If it does not load or start (syntax error, bad signature
+  on a server with `require_signed_resources`, missing dependency...), nothing changes: a new
+  resource is removed again and a replaced one gets its previous files back and is restarted.
+- Every upload, and every refused one, is written to the admin audit log.
+- API: `POST /v1/resources/upload` with the Bearer token and an `AMPACK1` body (see
+  `parse_upload_pack` in `admin_http.rs`). The larger body limit is granted only after the token,
+  Host and Origin were checked, and only one upload runs at a time.
+
+## 9. PostgreSQL
+
+Set `database_url = "postgres://user:password@host:5432/database"` (or the
+`AMERICASM_DATABASE_URL` environment variable) to keep the server's core data in PostgreSQL:
+characters, economy accounts, bans, whitelist, saved world vehicles and props, and ACE rules.
+Resource data (KVP and the MySQL compatibility tables) stays in the local SQLite file.
+
+- At start the server creates its tables (`americasm_*`) if needed. If the database is new, the
+  server's existing local data is uploaded once, so switching an existing server keeps everything.
+  After that PostgreSQL is the store of record: its rows replace the local copy at every start.
+- Changes are saved to PostgreSQL in the background; the game never waits for it. If PostgreSQL
+  goes away, changes are kept and saved when it is back (one warning in the log per outage).
+- If PostgreSQL can't be reached at start, or `database_url` is not valid, the server does not
+  start, so it never runs on old data by mistake.
+- Logins use SCRAM-SHA-256 (the PostgreSQL default). Plain-text passwords are only accepted from
+  PostgreSQL on the same machine, and MD5 is not supported. Special characters in the password
+  must be %-encoded (`@` is `%40`).
+- The built-in client has no TLS: `sslmode=require` is refused. Run PostgreSQL on the same machine
+  or a private network, or reach it through an SSH tunnel.

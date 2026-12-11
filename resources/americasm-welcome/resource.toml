@@ -1,0 +1,35 @@
+[resource]
+api_version = 2
+name = "americasm-welcome"
+version = "1.0.0"
+author = "AmericasM Core"
+description = "First-join welcome card: server name, a short message, the keys that matter and optional rules. Shown once per player (again when amwelcome_version changes); /welcome reopens it."
+dependencies = []
+
+[capabilities]
+nui = true
+
+[scripts]
+shared = ["shared/config.lua"]
+server = ["server/main.lua"]
+client = ["client/main.lua"]
+
+[nui]
+page = "ui/index.html"
+layer = "modal"
+cursor_allowed = true
+files = [
+    "ui/index.html",
+    "ui/style.css",
+    "ui/app.js",
+]
+
+[exports]
+server = [
+    { name = "ShowWelcome", params = ["src: integer"], returns = "boolean", description = "Shows the welcome card to a player now." },
+    { name = "ResetSeen", params = ["src: integer"], returns = "boolean", description = "Forgets that the player saw the card, so it shows on their next join." },
+    { name = "GetContent", params = [], returns = "table", description = "The card content: title, message, rules, link, keys." },
+]
+client = [
+    { name = "IsOpen", params = [], returns = "boolean", description = "True while the welcome card is on screen." },
+]

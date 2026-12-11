@@ -75,7 +75,9 @@ struct LaneState {
     /// Next reliable sequence number to deliver in-order on this lane (starts at 1).
     next_deliver_seq: u32,
     /// Out-of-order received reliable messages awaiting earlier sequences on this lane.
-    reorder_buf: BTreeMap<u32, ReliableMsg>,
+    /// `None` marks a sequence that carried a message this build could not decode: it is
+    /// acknowledged and consumed in order, but nothing is delivered for it.
+    reorder_buf: BTreeMap<u32, Option<ReliableMsg>>,
     /// Estimated bytes held in `reorder_buf`.
     reorder_bytes: usize,
     /// `(next_deliver_seq, first seen)` while `reorder_buf` waits on the same missing sequence.
@@ -497,7 +499,27 @@ impl ReliableChannel {
             return;
         }
         state.reorder_bytes = state.reorder_bytes.saturating_add(bytes);
-        state.reorder_buf.insert(seq, msg);
+        state.reorder_buf.insert(seq, Some(msg));
+    }
+
+    /// Consumes reliable sequence `seq` on `lane` without delivering a message.
+    ///
+    /// Used for a reliable packet whose tag this build does not know (sent by a newer peer).
+    /// Not acknowledging it would make the sender retransmit the same bytes forever and block
+    /// every later message on the lane, so the sequence is acknowledged and skipped instead.
+    pub fn on_receive_skipped_on_lane(&mut self, lane: ReliableLane, seq: u32) {
+        if seq == 0 {
+            return;
+        }
+        let state = &mut self.lanes[lane.as_index()];
+        state.ack_dirty = true;
+        if seq < state.next_deliver_seq || state.reorder_buf.contains_key(&seq) {
+            return;
+        }
+        if seq.saturating_sub(state.next_deliver_seq) as usize >= MAX_REORDER_BUFFER {
+            return;
+        }
+        state.reorder_buf.insert(seq, None);
     }
 
     /// True when some lane has held out-of-order messages for at least `timeout` while still
@@ -530,11 +552,13 @@ impl ReliableChannel {
     pub fn drain_ordered_into(&mut self, out: &mut Vec<ReliableMsg>) {
         out.clear();
         for state in &mut self.lanes {
-            while let Some(msg) = state.reorder_buf.remove(&state.next_deliver_seq) {
-                state.reorder_bytes = state
-                    .reorder_bytes
-                    .saturating_sub(estimate_reliable_msg_bytes(&msg));
-                out.push(msg);
+            while let Some(slot) = state.reorder_buf.remove(&state.next_deliver_seq) {
+                if let Some(msg) = slot {
+                    state.reorder_bytes = state
+                        .reorder_bytes
+                        .saturating_sub(estimate_reliable_msg_bytes(&msg));
+                    out.push(msg);
+                }
                 state.next_deliver_seq = state.next_deliver_seq.wrapping_add(1).max(1);
             }
         }
@@ -835,7 +859,7 @@ mod tests {
     fn reorder_bytes_of(ch: &ReliableChannel) -> usize {
         ch.lanes
             .iter()
-            .flat_map(|l| l.reorder_buf.values())
+            .flat_map(|l| l.reorder_buf.values().flatten())
             .map(estimate_reliable_msg_bytes)
             .sum()
     }

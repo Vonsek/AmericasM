@@ -1473,11 +1473,22 @@ local function registerTargetZone(kind, opts)
     local label = tostring(opts.label or opts.name or "Target")
     local markerHandle = nil
     if opts.drawMarker and isClientSide then
+        -- Zone coords are player-position style (about 1 m above the ground), so the ground
+        -- ring goes 1 m lower; it floated at waist height otherwise. `markerCoords` and
+        -- `markerRadius` put the ring somewhere a player can stand when the zone's point is at
+        -- a wall or inside a building (the ring would cross the wall otherwise).
+        local mx, my, mz = x, y, z
+        if type(opts.markerCoords) == "table" then
+            mx, my, mz = extractXYZ(opts.markerCoords)
+            if opts.markerCoords.z == nil and opts.markerCoords[3] == nil then
+                mz = z
+            end
+        end
         markerHandle = lib.markers.add({
-            x = x,
-            y = y,
-            z = z,
-            radius = min(radius, 1.5),
+            x = mx,
+            y = my,
+            z = mz - (tonumber(opts.markerZOffset) or 1.0),
+            radius = min(tonumber(opts.markerRadius) or radius, 1.5),
             kind = opts.markerKind or "ring",
             drawDist = max(distance * 3.0, 20.0),
         })

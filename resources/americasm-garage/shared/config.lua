@@ -6,8 +6,8 @@ GarageConfig = {
     maxVehiclesPerPlayer = 12,
     garages = {
         harbor_central = { label = "Harbor Central Garage", x = -5365.0, y = 3468.0, z = 66.8, heading = 180.0 },
-        east_pier = { label = "East Pier Parking", x = -5160.0, y = 3540.0, z = 67.0, heading = 90.0 },
-        north_plaza = { label = "North Plaza Garage", x = -5015.0, y = 3745.0, z = 68.5, heading = 270.0 },
+        roadside_lot = { label = "Harbor Roadside Parking", x = -5284.2, y = 3466.2, z = 65.9, heading = 90.0 },
+        truck_route = { label = "Truck Route Parking", x = -5311.0, y = 3414.9, z = 65.4, heading = 270.0 },
     },
 }
 

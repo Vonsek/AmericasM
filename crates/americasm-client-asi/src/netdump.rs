@@ -122,9 +122,9 @@ impl ClientNetdumpRecorder {
         if !self.active {
             return;
         }
-        let timestamp_us = self
-            .started_at
-            .map_or(0, |t| t.elapsed().as_micros().min(u128::from(u64::MAX)) as u64);
+        let timestamp_us = self.started_at.map_or(0, |t| {
+            t.elapsed().as_micros().min(u128::from(u64::MAX)) as u64
+        });
         let bounded_len = payload.len().min(MAX_NETDUMP_RECORD_PAYLOAD);
         if self.ring.len() >= self.capacity {
             self.ring.pop_front();
@@ -172,9 +172,8 @@ impl ClientNetdumpRecorder {
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        let path = crate::sp_isolation::guard_mp_write_path_io(
-            &dir.join(format!("capture-{ts}.ampcap")),
-        )?;
+        let path =
+            crate::sp_isolation::guard_mp_write_path_io(&dir.join(format!("capture-{ts}.ampcap")))?;
         let bytes = self.encode_ampcap();
         let count = self.ring.len();
         let tmp = crate::sp_isolation::guard_mp_write_path_io(
@@ -195,10 +194,8 @@ mod tests {
 
     #[test]
     fn netdump_writes_valid_anonymized_ampcap01_file() {
-        let dir = std::env::temp_dir().join(format!(
-            "americasm_netdump_test_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("americasm_netdump_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create temp dir");
 
@@ -233,10 +230,7 @@ mod tests {
         assert_eq!(&raw[0..8], b"AMPCAP01");
         assert_eq!(u16::from_le_bytes([raw[8], raw[9]]), 1);
         assert_eq!(u16::from_le_bytes([raw[10], raw[11]]), 30);
-        assert_eq!(
-            u32::from_le_bytes([raw[20], raw[21], raw[22], raw[23]]),
-            4
-        );
+        assert_eq!(u32::from_le_bytes([raw[20], raw[21], raw[22], raw[23]]), 4);
 
         let _ = fs::remove_dir_all(&dir);
     }

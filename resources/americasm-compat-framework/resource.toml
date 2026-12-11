@@ -1,0 +1,38 @@
+[resource]
+api_version = 2
+name = "americasm-compat-framework"
+version = "1.0.0"
+author = "AmericasM Core"
+description = "Opt-in ESX-style and QBCore-style bridge for converted FiveM resources: getSharedObject / GetCoreObject, xPlayer / Player money, accounts, jobs, items, metadata, server callbacks, usable items, commands, notifications, player events and locales. Uses americasm-economy and americasm-inventory when they run; works on its own otherwise. Converted resources that depend on es_extended or qb-core import it automatically."
+dependencies = []
+
+[scripts]
+shared = ["shared/framework.lua", "shared/locale.lua"]
+server = ["server/main.lua", "server/selftest.lua"]
+client = ["client/main.lua"]
+
+[exports]
+server = [
+    { name = "IsPlayerLoaded", params = ["src: integer"], returns = "boolean", description = "True once the bridge holds data for the player." },
+    { name = "GetPlayerData", params = ["src: integer"], returns = "table?", description = "Plain player data: source, identifier, name, money {cash, bank, black_money}, job, items, metadata." },
+    { name = "GetPlayers", params = [], returns = "integer[]", description = "Sorted ids of players the bridge has loaded." },
+    { name = "GetPlayerByIdentifier", params = ["identifier: string"], returns = "integer?", description = "Online player id for a persistent identifier." },
+    { name = "GetMoney", params = ["src: integer", "account?: string"], returns = "integer", description = "Balance of cash (alias money), bank, black_money or a custom account." },
+    { name = "AddMoney", params = ["src: integer", "account: string", "amount: integer"], returns = "boolean", description = "Credits an account (through americasm-economy when it runs)." },
+    { name = "RemoveMoney", params = ["src: integer", "account: string", "amount: integer"], returns = "boolean", description = "Debits an account; refuses overdrafts." },
+    { name = "SetMoney", params = ["src: integer", "account: string", "amount: integer"], returns = "boolean", description = "Sets an account balance." },
+    { name = "SetJob", params = ["src: integer", "name: string", "grade?: integer", "label?: string", "gradeLabel?: string"], returns = "boolean", description = "Sets the player's job and grade; raises esx:setJob / QBCore:Server:OnJobUpdate." },
+    { name = "SetDuty", params = ["src: integer", "onDuty: boolean"], returns = "boolean", description = "Sets the job duty flag." },
+    { name = "GetItemCount", params = ["src: integer", "item: string"], returns = "integer", description = "How many of an item the player has." },
+    { name = "AddItem", params = ["src: integer", "item: string", "count?: integer"], returns = "boolean", description = "Gives items (through americasm-inventory when it runs)." },
+    { name = "RemoveItem", params = ["src: integer", "item: string", "count?: integer"], returns = "boolean", description = "Takes items; refuses when the player has too few." },
+    { name = "SetMetadata", params = ["src: integer", "key: string", "value: any"], returns = "boolean", description = "Stores a metadata value on the player." },
+    { name = "GetMetadata", params = ["src: integer", "key: string"], returns = "any", description = "Reads a metadata value." },
+    { name = "UseItem", params = ["src: integer", "item: string"], returns = "boolean", description = "Runs the usable-item handler a resource registered for the item." },
+    { name = "Notify", params = ["src: integer", "message: string", "kind?: string"], returns = "boolean", description = "Shows a notification to the player." },
+    { name = "SelfTest", params = ["src: integer"], returns = "table", description = "Exercises the ESX-style and QBCore-style objects for a loaded player; returns { ok, checks, failures }." },
+]
+client = [
+    { name = "GetPlayerData", params = [], returns = "table?", description = "The local player's plain data as last sent by the server." },
+    { name = "IsPlayerLoaded", params = [], returns = "boolean", description = "True once the local player's data arrived." },
+]

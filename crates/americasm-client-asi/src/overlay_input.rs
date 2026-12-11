@@ -17,10 +17,12 @@ use crate::overlay_ui::{OverlayCommand, OverlayScreen, StandaloneOverlayUi};
 pub const MAX_CLIPBOARD_PASTE_LEN: usize = 256;
 
 /// Win32 message & virtual-key constants shared between live `WndProc` and unit tests.
+pub const WM_DESTROY: u32 = 0x0002;
 pub const WM_MOVE: u32 = 0x0003;
 pub const WM_SIZE: u32 = 0x0005;
 pub const WM_KILLFOCUS: u32 = 0x0008;
 pub const WM_SETTEXT: u32 = 0x000C;
+pub const WM_ENDSESSION: u32 = 0x0016;
 pub const WM_SETCURSOR: u32 = 0x0020;
 pub const WM_INPUT: u32 = 0x00FF;
 pub const WM_KEYDOWN: u32 = 0x0100;
@@ -112,6 +114,9 @@ pub struct InputTracker {
     pub shift_held: bool,
     /// Suppresses the trailing `WM_CHAR('t')` emitted right after pressing `T` to open chat.
     pub skip_next_char: bool,
+    /// Key whose press closed a text input (Enter sends chat, Escape cancels it). Its release
+    /// is swallowed too, or the game sees a lone key-up and opens its map or pause menu.
+    pub swallow_keyup_vk: Option<u32>,
 }
 
 impl InputTracker {
@@ -448,6 +453,9 @@ where
                 }
                 if vk == VK_RETURN {
                     let command = ui.on_enter();
+                    if !ui.captures_input() {
+                        tracker.swallow_keyup_vk = Some(VK_RETURN);
+                    }
                     return InputDispatchResult {
                         consumed: true,
                         command,
@@ -457,6 +465,7 @@ where
                     let command = ui.on_escape();
                     if !ui.captures_input() {
                         tracker.reset_modifiers();
+                        tracker.swallow_keyup_vk = Some(VK_ESCAPE);
                     }
                     return InputDispatchResult {
                         consumed: true,
@@ -518,8 +527,10 @@ where
             if vk == VK_CONTROL {
                 tracker.ctrl_held = false;
             }
-            // Always consume F8 / console keyup so closing the console never leaks to the host game.
-            if vk == VK_F8 || vk == console_vk {
+            // Always consume F8 / console keyup so closing the console never leaks to the host game,
+            // and the release of the Enter/Escape that just closed a text input.
+            let closed_input = tracker.swallow_keyup_vk.take_if(|v| *v == vk).is_some();
+            if vk == VK_F8 || vk == console_vk || closed_input {
                 return InputDispatchResult {
                     consumed: true,
                     command: None,
@@ -640,7 +651,9 @@ pub fn write_clipboard_text(text: &str) -> bool {
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
     };
-    use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+    use windows_sys::Win32::System::Memory::{
+        GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
+    };
 
     const CF_UNICODETEXT: u32 = 13;
 
@@ -878,8 +891,8 @@ fn extract_ico_frame(ico: &[u8], target_size: u32) -> Option<&[u8]> {
             break;
         }
         let w = if ico[off] == 0 { 256 } else { ico[off] as u32 };
-        let size = u32::from_le_bytes([ico[off + 8], ico[off + 9], ico[off + 10], ico[off + 11]])
-            as usize;
+        let size =
+            u32::from_le_bytes([ico[off + 8], ico[off + 9], ico[off + 10], ico[off + 11]]) as usize;
         let data_off =
             u32::from_le_bytes([ico[off + 12], ico[off + 13], ico[off + 14], ico[off + 15]])
                 as usize;
@@ -1055,6 +1068,11 @@ unsafe fn synthesize_wm_char_if_untranslated(
     }
 }
 
+/// The game window is going away (closed, or Windows is logging off or shutting down).
+pub fn is_game_closing(msg: u32, wparam: usize) -> bool {
+    msg == WM_DESTROY || (msg == WM_ENDSESSION && wparam != 0)
+}
+
 #[cfg(all(windows, target_arch = "x86_64"))]
 unsafe extern "system" fn overlay_wndproc(
     hwnd: *mut core::ffi::c_void,
@@ -1068,6 +1086,9 @@ unsafe extern "system" fn overlay_wndproc(
     if msg == WM_APP_SYNC_CURSOR {
         apply_cursor_visibility_on_ui_thread(DESIRED_CURSOR_VISIBLE.load(Ordering::Acquire));
         return 0;
+    }
+    if is_game_closing(msg, wparam) {
+        crate::runtime::leave_on_window_close();
     }
     if msg == WM_APP_SYNC_TITLE {
         let orig = ORIGINAL_WNDPROC.load(Ordering::Acquire);
@@ -1116,39 +1137,52 @@ unsafe extern "system" fn overlay_wndproc(
     }
 
     let orig = ORIGINAL_WNDPROC.load(Ordering::Acquire);
-    let consumed = americasm_hook::ffi_guard("asi::overlay_wndproc", false, || {
-        let mut rc = RECT {
-            left: 0,
-            top: 0,
-            right: 0,
-            bottom: 0,
-        };
-        // SAFETY: `hwnd` is the live subclassed window handle passed by Windows.
-        let client_size = if !hwnd.is_null() && unsafe { GetClientRect(hwnd, &mut rc) } != 0 {
-            let cw = rc.right - rc.left;
-            let ch = rc.bottom - rc.top;
-            (cw > 0 && ch > 0).then_some((cw, ch))
-        } else {
-            None
-        };
-        let was_capturing = crate::overlay_d3d12::is_overlay_capturing_input();
-        let handled =
-            crate::overlay_d3d12::handle_live_wndproc_message(msg, wparam, lparam, client_size);
-        if handled && !hwnd.is_null() {
-            if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK)
-                && unsafe { GetFocus() } != hwnd
-            {
-                unsafe {
-                    let _ = SetFocus(hwnd);
-                }
-            } else if msg == WM_KEYDOWN && was_capturing {
-                unsafe {
-                    synthesize_wm_char_if_untranslated(hwnd, wparam, lparam, client_size);
+    // Hold-to-run taps go straight to the game: they must not type into chat or count as real.
+    let injected_sprint_tap = matches!(msg, WM_KEYDOWN | WM_KEYUP)
+        && crate::sprint_assist::is_injected(unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::GetMessageExtraInfo()
+        } as usize);
+    if !injected_sprint_tap {
+        match msg {
+            WM_KEYDOWN => crate::sprint_assist::on_real_key_message(true, wparam),
+            WM_KEYUP => crate::sprint_assist::on_real_key_message(false, wparam),
+            WM_KILLFOCUS => crate::sprint_assist::on_focus_lost(),
+            _ => {}
+        }
+    }
+    let consumed = !injected_sprint_tap
+        && americasm_hook::ffi_guard("asi::overlay_wndproc", false, || {
+            let mut rc = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            // SAFETY: `hwnd` is the live subclassed window handle passed by Windows.
+            let client_size = if !hwnd.is_null() && unsafe { GetClientRect(hwnd, &mut rc) } != 0 {
+                let cw = rc.right - rc.left;
+                let ch = rc.bottom - rc.top;
+                (cw > 0 && ch > 0).then_some((cw, ch))
+            } else {
+                None
+            };
+            let was_capturing = crate::overlay_d3d12::is_overlay_capturing_input();
+            let handled =
+                crate::overlay_d3d12::handle_live_wndproc_message(msg, wparam, lparam, client_size);
+            if handled && !hwnd.is_null() {
+                if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) && unsafe { GetFocus() } != hwnd
+                {
+                    unsafe {
+                        let _ = SetFocus(hwnd);
+                    }
+                } else if msg == WM_KEYDOWN && was_capturing {
+                    unsafe {
+                        synthesize_wm_char_if_untranslated(hwnd, wparam, lparam, client_size);
+                    }
                 }
             }
-        }
-        handled
-    });
+            handled
+        });
     if consumed {
         return 0;
     }
@@ -1166,6 +1200,16 @@ unsafe extern "system" fn overlay_wndproc(
 mod qa_fix_tests {
     use super::*;
     use crate::overlay_ui::{HitAction, InWorldHudSnapshot, OverlayCanvas};
+
+    #[test]
+    fn the_server_is_told_only_when_the_window_really_goes_away() {
+        assert!(is_game_closing(WM_DESTROY, 0));
+        assert!(is_game_closing(WM_ENDSESSION, 1));
+        // Logoff cancelled, or a window that is only losing focus or moving: stay connected.
+        assert!(!is_game_closing(WM_ENDSESSION, 0));
+        assert!(!is_game_closing(WM_KILLFOCUS, 0));
+        assert!(!is_game_closing(WM_MOVE, 0));
+    }
 
     #[test]
     fn alt_f4_and_alt_enter_never_swallowed_and_quit_button_emits_quit() {
@@ -1240,7 +1284,10 @@ mod qa_fix_tests {
             now,
             || None,
         );
-        assert!(!r_t.consumed && !ui.chat_open, "T must not open chat when game is paused");
+        assert!(
+            !r_t.consumed && !ui.chat_open,
+            "T must not open chat when game is paused"
+        );
 
         // 2. Open scoreboard (Z) and press N, then open F8 console (capturing = true).
         let _ = process_window_message_with_nui(
@@ -1271,7 +1318,10 @@ mod qa_fix_tests {
             now,
             || None,
         );
-        assert!(!ui.scoreboard_open, "VK_Z release must clear scoreboard even while capturing");
+        assert!(
+            !ui.scoreboard_open,
+            "VK_Z release must clear scoreboard even while capturing"
+        );
 
         let r_n_up = process_window_message_with_nui(
             &mut ui,
@@ -1354,7 +1404,10 @@ mod qa_fix_tests {
             || None,
         );
         assert!(r_app_esc.consumed);
-        assert_eq!(r_app_esc.command, Some(OverlayCommand::EmergencyReleaseNuiFocus));
+        assert_eq!(
+            r_app_esc.command,
+            Some(OverlayCommand::EmergencyReleaseNuiFocus)
+        );
     }
 
     #[test]
@@ -1366,21 +1419,53 @@ mod qa_fix_tests {
 
         // Case A: delayed WM_CHAR('t') arrives AFTER WM_KEYUP(T) (low FPS race) — must be suppressed!
         let _ = process_window_message_with_nui(
-            &mut ui, &mut tracker, NuiInputGate::default(),
-            WM_KEYDOWN, VK_T as usize, 1, None, (1920, 1080), now, || None,
+            &mut ui,
+            &mut tracker,
+            NuiInputGate::default(),
+            WM_KEYDOWN,
+            VK_T as usize,
+            1,
+            None,
+            (1920, 1080),
+            now,
+            || None,
         );
         assert!(ui.chat_open);
         let _ = process_window_message_with_nui(
-            &mut ui, &mut tracker, NuiInputGate::default(),
-            WM_KEYUP, VK_T as usize, 0, None, (1920, 1080), now, || None,
+            &mut ui,
+            &mut tracker,
+            NuiInputGate::default(),
+            WM_KEYUP,
+            VK_T as usize,
+            0,
+            None,
+            (1920, 1080),
+            now,
+            || None,
         );
         let _ = process_window_message_with_nui(
-            &mut ui, &mut tracker, NuiInputGate::default(),
-            WM_CHAR, 't' as usize, 1, None, (1920, 1080), now, || None,
+            &mut ui,
+            &mut tracker,
+            NuiInputGate::default(),
+            WM_CHAR,
+            't' as usize,
+            1,
+            None,
+            (1920, 1080),
+            now,
+            || None,
         );
         let _ = process_window_message_with_nui(
-            &mut ui, &mut tracker, NuiInputGate::default(),
-            WM_CHAR, '/' as usize, 1, None, (1920, 1080), now, || None,
+            &mut ui,
+            &mut tracker,
+            NuiInputGate::default(),
+            WM_CHAR,
+            '/' as usize,
+            1,
+            None,
+            (1920, 1080),
+            now,
+            || None,
         );
         assert_eq!(ui.chat_input, "/");
 
@@ -1388,13 +1473,60 @@ mod qa_fix_tests {
         ui.chat_open = false;
         ui.chat_input.clear();
         let _ = process_window_message_with_nui(
-            &mut ui, &mut tracker, NuiInputGate::default(),
-            WM_KEYDOWN, VK_T as usize, 1, None, (1920, 1080), now, || None,
+            &mut ui,
+            &mut tracker,
+            NuiInputGate::default(),
+            WM_KEYDOWN,
+            VK_T as usize,
+            1,
+            None,
+            (1920, 1080),
+            now,
+            || None,
         );
         let _ = process_window_message_with_nui(
-            &mut ui, &mut tracker, NuiInputGate::default(),
-            WM_CHAR, '/' as usize, 1, None, (1920, 1080), now, || None,
+            &mut ui,
+            &mut tracker,
+            NuiInputGate::default(),
+            WM_CHAR,
+            '/' as usize,
+            1,
+            None,
+            (1920, 1080),
+            now,
+            || None,
         );
         assert_eq!(ui.chat_input, "/");
+    }
+
+    #[test]
+    fn enter_that_sends_chat_swallows_its_key_up() {
+        let mut ui = StandaloneOverlayUi::new("https://masterlist.example/servers");
+        ui.enter_world();
+        let mut tracker = InputTracker::default();
+        let now = Instant::now();
+        let mut send = |ui: &mut StandaloneOverlayUi, msg: u32, wparam: usize| {
+            process_window_message_with_nui(
+                ui,
+                &mut tracker,
+                NuiInputGate::default(),
+                msg,
+                wparam,
+                1,
+                None,
+                (1920, 1080),
+                now,
+                || None,
+            )
+        };
+        let _ = send(&mut ui, WM_KEYDOWN, VK_T as usize);
+        let _ = send(&mut ui, WM_CHAR, 'h' as usize);
+        let _ = send(&mut ui, WM_CHAR, 'i' as usize);
+        let _ = send(&mut ui, WM_KEYDOWN, VK_RETURN as usize);
+        assert!(!ui.chat_open);
+        // The game must not see the release of the Enter that sent the message.
+        assert!(send(&mut ui, WM_KEYUP, VK_RETURN as usize).consumed);
+        // Later Enter releases reach the game again.
+        assert!(!send(&mut ui, WM_KEYUP, VK_RETURN as usize).consumed);
     }
 }

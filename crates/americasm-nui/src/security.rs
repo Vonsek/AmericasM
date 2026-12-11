@@ -361,11 +361,60 @@ fn contains_protocol_relative_url(lower: &str) -> bool {
     false
 }
 
+/// FiveM-style NUI callback URL (`http(s)://` already consumed): the host is computed in script
+/// (`` `https://${GetParentResourceName()}/cb` ``, `"https://" + GetParentResourceName()`) or is
+/// the page's own resource (`https://<resource>/cb`, `https://cfx-nui-<resource>/cb`).
+///
+/// These never reach a network: the frame CSP header allows `connect-src` only to the virtual
+/// host, and the compat NUI script routes such requests to the resource's `RegisterNUICallback`.
+fn is_resource_callback_url(after_scheme: &str, resource: Option<&str>) -> bool {
+    let bytes = after_scheme.as_bytes();
+    match bytes.first().copied() {
+        // The string literal ends right after the scheme: the host is appended in script.
+        Some(b'"' | b'\'' | b'`') => return true,
+        // Template literal host: `https://${...}`.
+        Some(b'$') if bytes.get(1) == Some(&b'{') => return true,
+        _ => {}
+    }
+    let Some(resource) = resource else {
+        return false;
+    };
+    let own = resource.to_ascii_lowercase();
+    if own.is_empty() {
+        return false;
+    }
+    let prefixed = format!("cfx-nui-{own}");
+    [own.as_str(), prefixed.as_str()].iter().any(|host| {
+        after_scheme.strip_prefix(host).is_some_and(|tail| {
+            matches!(
+                tail.as_bytes().first().copied(),
+                Some(b'/' | b'"' | b'\'' | b'`')
+            )
+        })
+    })
+}
+
 /// Audits an HTML/SVG/CSS/JS NUI bundle asset to confirm it obeys [`STRICT_NUI_FRAME_CSP`]
 /// and Design #2 Flat Industrial policy (zero CSS `gradient(`, zero inline `<script>` blocks,
 /// zero inline `on*=` handlers, zero `srcdoc=`, zero `eval(`/`new Function`/string-arg timers,
 /// zero external `http(s)://`/`ws(s)://`/protocol-relative `//` URLs).
 pub fn audit_nui_asset_csp(rel_path: &str, content: &str) -> Result<(), NuiError> {
+    audit_nui_asset_csp_for(None, rel_path, content)
+}
+
+/// `true` for resources that ship with AmericasM (`americasm-*`). Their UI must follow the flat
+/// design rules (no CSS gradients); other resources may use any style, with no style findings.
+pub fn is_first_party_resource(name: &str) -> bool {
+    name.starts_with("americasm-")
+}
+
+/// [`audit_nui_asset_csp`] for an asset of `resource`, which also accepts FiveM-style callback
+/// URLs whose host is that resource (`https://<resource>/cb`, `https://cfx-nui-<resource>/cb`).
+pub fn audit_nui_asset_csp_for(
+    resource: Option<&str>,
+    rel_path: &str,
+    content: &str,
+) -> Result<(), NuiError> {
     let lower = content.to_ascii_lowercase();
     if contains_dynamic_code_eval(&lower) {
         return Err(NuiError::CspViolation {
@@ -379,13 +428,21 @@ pub fn audit_nui_asset_csp(rel_path: &str, content: &str) -> Result<(), NuiError
         let mut rest = lower.as_str();
         while let Some(idx) = rest.find(scheme) {
             let after = &rest[idx..];
-            if scheme != "https://" || !is_strict_virtual_host_url(after) {
-                return Err(NuiError::CspViolation {
-                    file: rel_path.to_owned(),
-                    reason: format!("external network URL forbidden by strict CSP near '{scheme}'"),
-                });
+            if scheme == "https://" && is_strict_virtual_host_url(after) {
+                rest = &after[VIRTUAL_HOST_ORIGIN.len()..];
+                continue;
             }
-            rest = &after[VIRTUAL_HOST_ORIGIN.len()..];
+            let after_scheme = &after[scheme.len()..];
+            if matches!(scheme, "http://" | "https://")
+                && is_resource_callback_url(after_scheme, resource)
+            {
+                rest = after_scheme;
+                continue;
+            }
+            return Err(NuiError::CspViolation {
+                file: rel_path.to_owned(),
+                reason: format!("external network URL forbidden by strict CSP near '{scheme}'"),
+            });
         }
     }
     if contains_protocol_relative_url(&lower) {
@@ -402,8 +459,13 @@ pub fn audit_nui_asset_csp(rel_path: &str, content: &str) -> Result<(), NuiError
         || path_lower.ends_with(".htm")
         || path_lower.ends_with(".xhtml");
 
-    // Design #2 Flat Industrial rule: fail closed on any CSS gradient() function.
-    if (is_css || is_html) && contains_css_gradient(&lower) {
+    // Design #2 Flat Industrial rule: fail closed on any CSS gradient() function in AmericasM's
+    // own UI. Third-party (FiveM-style) resources keep their look; this is a design rule, not a
+    // security one, and the security checks above and below apply to every resource.
+    if (is_css || is_html)
+        && resource.is_none_or(is_first_party_resource)
+        && contains_css_gradient(&lower)
+    {
         return Err(NuiError::CspViolation {
             file: rel_path.to_owned(),
             reason: "CSS gradient(...) is forbidden by Design #2 Flat Industrial policy".to_owned(),

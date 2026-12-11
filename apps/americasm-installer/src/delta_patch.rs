@@ -17,9 +17,7 @@ use std::path::{Path, PathBuf};
 use americasm_proto::{PlayerIdentity, decode_ed25519_pubkey_hex, verify_ed25519_strict};
 use thiserror::Error;
 
-use crate::{
-    MAX_ASI_BYTES, atomic_write, ensure_outside_sp_data, is_symlink_or_reparse_point,
-};
+use crate::{MAX_ASI_BYTES, atomic_write, ensure_outside_sp_data, is_symlink_or_reparse_point};
 
 /// 9-byte binary magic prefix for verified AmericasM delta patches.
 pub const AMDPATCH_MAGIC: [u8; 9] = *b"AMDPATCH1";
@@ -302,13 +300,13 @@ pub fn verify_and_apply_delta_patch(
                     body[cursor + 11],
                 ]);
                 cursor += 12;
-                let end = src_offset
-                    .checked_add(u64::from(len))
-                    .ok_or(DeltaPatchError::CopyOutOfBounds {
+                let end = src_offset.checked_add(u64::from(len)).ok_or(
+                    DeltaPatchError::CopyOutOfBounds {
                         offset: src_offset,
                         len,
                         src_len: old_bytes.len(),
-                    })?;
+                    },
+                )?;
                 if end > old_bytes.len() as u64 {
                     return Err(DeltaPatchError::CopyOutOfBounds {
                         offset: src_offset,
@@ -410,6 +408,39 @@ pub fn apply_verified_delta_patch_file(
         patch_bytes: patch_bytes.len(),
         op_count,
     })
+}
+
+/// Release tooling: makes the signed patch from an earlier release's `americasm.asi` to the new
+/// one and writes it as `<out_dir>/americasm.asi.<old hash prefix>.amdpatch`, the name Setup
+/// looks for. The patch is verified before it is written. Returns `Ok(None)` (nothing written)
+/// when the patch would not be much smaller than the full file.
+pub fn write_release_delta_patch(
+    old_asi: &Path,
+    new_asi: &Path,
+    signing_key: &Path,
+    out_dir: &Path,
+) -> Result<Option<(PathBuf, usize)>, String> {
+    let old_bytes =
+        fs::read(old_asi).map_err(|e| format!("cannot read {}: {e}", old_asi.display()))?;
+    let new_bytes =
+        fs::read(new_asi).map_err(|e| format!("cannot read {}: {e}", new_asi.display()))?;
+    let signer = PlayerIdentity::load(signing_key)
+        .map_err(|e| format!("cannot load key file {}: {e}", signing_key.display()))?;
+    let patch = create_delta_patch(&old_bytes, &new_bytes, &signer).map_err(|e| e.to_string())?;
+    let (check, _) =
+        verify_and_apply_delta_patch(&old_bytes, &patch, &signer.verifying_key_bytes())
+            .map_err(|e| format!("the new patch does not verify: {e}"))?;
+    if check != new_bytes {
+        return Err("the new patch does not rebuild the new file".to_owned());
+    }
+    if patch.len() > new_bytes.len() / 10 * 7 {
+        return Ok(None);
+    }
+    fs::create_dir_all(out_dir).map_err(|e| format!("cannot create {}: {e}", out_dir.display()))?;
+    let pre = blake3::hash(&old_bytes).to_hex().to_string();
+    let out = out_dir.join(crate::updater::delta_patch_asset_name(&pre));
+    fs::write(&out, &patch).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
+    Ok(Some((out, patch.len())))
 }
 
 fn hex_32(bytes: &[u8]) -> String {

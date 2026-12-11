@@ -65,6 +65,33 @@ pub const PED_HEAD_MIN_Z: f32 = 0.45;
 /// Maximum allowed discrepancy between the rewound ray hit and client's `claimed_hit_pos`.
 const CLAIMED_HIT_TOLERANCE_M: f32 = 2.5;
 
+/// Fastest a client's own health report may raise its server health (natural regeneration).
+/// Healing beyond this (items, revives) comes from the server itself.
+pub const CLIENT_HEALTH_REGEN_PER_SEC: f32 = 2.0;
+
+/// After a server-applied hit a client report never raises health for this long: the report
+/// may have been read before the client applied the hit.
+pub const CLIENT_HEALTH_RAISE_HOLDOFF_MS: u32 = 2_000;
+
+/// A shot may reach the server this much sooner than its weapon's cadence allows: shots sent a
+/// cadence apart arrive bunched up after network jitter. Over any run of shots the cadence holds.
+pub const FIRE_RATE_JITTER_MS: u32 = 60;
+
+/// More shots than this in one second is a flood that no weapon or client makes (the fastest gun
+/// fires about 13 a second, clicking is capped at about 12): only a flood counts against a player.
+pub const SHOT_FLOOD_PER_SEC: u16 = 30;
+
+/// What the fire-rate check says about one shot.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum FireRateVerdict {
+    /// Within the weapon's cadence.
+    Allowed,
+    /// Sooner than the weapon fires (fast clicking): the shot is dropped, nothing more.
+    TooSoon,
+    /// More shots in a second than any weapon or client makes.
+    Flood,
+}
+
 /// Server-authoritative weapon ballistic & fire-rate profile.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct WeaponProfile {
@@ -119,6 +146,28 @@ pub fn weapon_profile(weapon_hash: u32) -> WeaponProfile {
             min_fire_interval_ms: 700,
             max_range_m: MAX_SHOT_RANGE_M,
         },
+        other => group_profile(other),
+    }
+}
+
+/// Profiles for this game's own weapon items (clients send those since they give real items),
+/// by weapon group, matching the FiveM weapons above.
+fn group_profile(weapon_hash: u32) -> WeaponProfile {
+    use americasm_proto::game_weapons::{WeaponGroup, weapon_group};
+    match weapon_group(weapon_hash) {
+        Some(WeaponGroup::Unarmed) => weapon_profile(0),
+        Some(WeaponGroup::Melee) => WeaponProfile {
+            body_damage: 20.0,
+            headshot_damage: 25.0,
+            min_fire_interval_ms: 600,
+            max_range_m: 3.0,
+        },
+        Some(WeaponGroup::Pistol | WeaponGroup::Revolver) => weapon_profile(0x1b06_d571),
+        Some(WeaponGroup::Smg | WeaponGroup::Rifle | WeaponGroup::Heavy) => {
+            weapon_profile(0x83bf_0278)
+        }
+        Some(WeaponGroup::Shotgun) => weapon_profile(0x1d07_3a89),
+        Some(WeaponGroup::Sniper) => weapon_profile(0x05fc_3c11),
         _ => WeaponProfile {
             body_damage: BASE_SHOT_DAMAGE,
             headshot_damage: HEADSHOT_DAMAGE,
@@ -150,7 +199,13 @@ pub struct LagCompensator {
     health: HashMap<PlayerId, f32>,
     dead: HashSet<PlayerId>,
     next_allowed_fire_ms: HashMap<PlayerId, u32>,
+    /// Shots received per player in the current one-second window: `(window start, count)`.
+    shot_window: HashMap<PlayerId, (u32, u16)>,
     interp_delay_ms: u32,
+    /// Server time of the last hit the server applied to each player.
+    last_damage_ms: HashMap<PlayerId, u32>,
+    /// Server time of each player's last own-health report.
+    last_vitals_ms: HashMap<PlayerId, u32>,
 }
 
 impl Default for LagCompensator {
@@ -166,7 +221,10 @@ impl LagCompensator {
             health: HashMap::new(),
             dead: HashSet::new(),
             next_allowed_fire_ms: HashMap::new(),
+            shot_window: HashMap::new(),
             interp_delay_ms: DEFAULT_INTERP_DELAY_MS,
+            last_damage_ms: HashMap::new(),
+            last_vitals_ms: HashMap::new(),
         }
     }
 
@@ -183,6 +241,9 @@ impl LagCompensator {
         self.health.clear();
         self.dead.clear();
         self.next_allowed_fire_ms.clear();
+        self.shot_window.clear();
+        self.last_damage_ms.clear();
+        self.last_vitals_ms.clear();
     }
 
     /// Removes all history, health, & fire-rate state when a player leaves.
@@ -191,22 +252,92 @@ impl LagCompensator {
         self.health.remove(&player_id);
         self.dead.remove(&player_id);
         self.next_allowed_fire_ms.remove(&player_id);
+        self.shot_window.remove(&player_id);
+        self.last_damage_ms.remove(&player_id);
+        self.last_vitals_ms.remove(&player_id);
+    }
+
+    /// Notes that the server applied a hit to `player_id` at `now_ms`.
+    pub fn note_damage(&mut self, player_id: PlayerId, now_ms: u32) {
+        self.last_damage_ms.insert(player_id, now_ms);
+    }
+
+    /// Applies a client's report of its own health (falls, crashes, NPC hits the server never
+    /// saw). A lower value is taken at once (never below 1: a death arrives as `PlayerDied`); a
+    /// higher one only at [`CLIENT_HEALTH_REGEN_PER_SEC`] since the previous report, and not within
+    /// [`CLIENT_HEALTH_RAISE_HOLDOFF_MS`] of a server hit. Returns the new health when it changed.
+    pub fn apply_client_health_report(
+        &mut self,
+        player_id: PlayerId,
+        reported: f32,
+        now_ms: u32,
+    ) -> Option<f32> {
+        let prev_report = self.last_vitals_ms.insert(player_id, now_ms);
+        if !reported.is_finite() || self.is_dead(player_id) {
+            return None;
+        }
+        let cur = self.health(player_id);
+        let reported = reported.clamp(1.0, DEFAULT_MAX_HEALTH * 2.0);
+        let next = if reported < cur {
+            reported
+        } else {
+            let recently_hit = self
+                .last_damage_ms
+                .get(&player_id)
+                .is_some_and(|&t| now_ms.wrapping_sub(t) < CLIENT_HEALTH_RAISE_HOLDOFF_MS);
+            let prev = prev_report?;
+            if recently_hit {
+                return None;
+            }
+            let secs = now_ms.wrapping_sub(prev).min(10_000) as f32 / 1000.0;
+            // Slow regen, and never past full health.
+            reported
+                .min(cur + CLIENT_HEALTH_REGEN_PER_SEC * secs)
+                .min(DEFAULT_MAX_HEALTH.max(cur))
+        };
+        if (next - cur).abs() < 0.01 {
+            return None;
+        }
+        self.health.insert(player_id, next);
+        Some(next)
     }
 
     /// Enforces server-authoritative fire cooldown based on the PREVIOUSLY fired weapon's
     /// `min_fire_interval_ms` so switching from a slow weapon (e.g. sniper) to a fast weapon
     /// (e.g. SMG) cannot bypass the sniper's cooldown.
-    pub fn check_fire_rate(&mut self, shooter_id: PlayerId, weapon_hash: u32, now_ms: u32) -> bool {
-        if let Some(&next_ok) = self.next_allowed_fire_ms.get(&shooter_id) {
-            let remaining = next_ok.wrapping_sub(now_ms) as i32;
-            if remaining > 0 && remaining < 60_000 {
-                return false;
-            }
+    ///
+    /// Each allowed shot books the next one a cadence after the later of now and its own slot,
+    /// so a shot up to [`FIRE_RATE_JITTER_MS`] early still counts, yet no run of shots beats the
+    /// cadence. A shot sooner than that is only dropped: a player clicking faster than the
+    /// weapon fires is not cheating. Only [`SHOT_FLOOD_PER_SEC`] is.
+    pub fn check_fire_rate(
+        &mut self,
+        shooter_id: PlayerId,
+        weapon_hash: u32,
+        now_ms: u32,
+    ) -> FireRateVerdict {
+        let window = self.shot_window.entry(shooter_id).or_insert((now_ms, 0));
+        if now_ms.wrapping_sub(window.0) >= 1_000 {
+            *window = (now_ms, 0);
+        }
+        window.1 = window.1.saturating_add(1);
+        if window.1 > SHOT_FLOOD_PER_SEC {
+            return FireRateVerdict::Flood;
+        }
+        let booked = self
+            .next_allowed_fire_ms
+            .get(&shooter_id)
+            .copied()
+            .filter(|&t| (1..60_000).contains(&(t.wrapping_sub(now_ms) as i32)));
+        if booked.is_some_and(|t| t.wrapping_sub(now_ms) > FIRE_RATE_JITTER_MS) {
+            return FireRateVerdict::TooSoon;
         }
         let min_interval = weapon_profile(weapon_hash).min_fire_interval_ms;
-        self.next_allowed_fire_ms
-            .insert(shooter_id, now_ms.wrapping_add(min_interval));
-        true
+        self.next_allowed_fire_ms.insert(
+            shooter_id,
+            booked.unwrap_or(now_ms).wrapping_add(min_interval),
+        );
+        FireRateVerdict::Allowed
     }
 
     /// Returns a player's current authoritative health (defaults to [`DEFAULT_MAX_HEALTH`]).
@@ -594,7 +725,48 @@ fn dist_3d(a: [f32; 3], b: [f32; 3]) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_games_own_weapon_items_get_the_profile_of_their_kind() {
+        use super::weapon_profile;
+        assert_eq!(weapon_profile(0x29eb_8ae0), weapon_profile(0x1b06_d571));
+        assert_eq!(weapon_profile(0x6370_1876), weapon_profile(0x1b06_d571));
+        assert_eq!(weapon_profile(0x01b4_2dd9), weapon_profile(0x83bf_0278));
+        assert_eq!(weapon_profile(0x218c_bd7d), weapon_profile(0x1d07_3a89));
+        assert_eq!(weapon_profile(0x0567_1924), weapon_profile(0));
+        assert_eq!(
+            weapon_profile(0x0208_ac5f).max_range_m,
+            3.0,
+            "melee stays close"
+        );
+    }
+
     use super::*;
+
+    #[test]
+    fn client_health_reports_lower_at_once_and_raise_only_slowly() {
+        let mut lc = LagCompensator::new();
+        let p = PlayerId(5);
+        // A fall: taken at once.
+        assert_eq!(lc.apply_client_health_report(p, 62.0, 1_000), Some(62.0));
+        assert_eq!(lc.health(p), 62.0);
+        // A claim of full health one second later only regenerates 2 points.
+        assert_eq!(lc.apply_client_health_report(p, 100.0, 2_000), Some(64.0));
+        // A report read before a server hit was applied does not undo the hit.
+        lc.note_damage(p, 2_500);
+        lc.set_player_health(p, 39.0);
+        assert_eq!(lc.apply_client_health_report(p, 64.0, 3_000), None);
+        assert_eq!(lc.health(p), 39.0);
+        // Two seconds after the hit regeneration resumes.
+        assert_eq!(lc.apply_client_health_report(p, 64.0, 5_000), Some(43.0));
+        // Never below 1 from a report (a death arrives as PlayerDied) and never for the dead.
+        assert_eq!(lc.apply_client_health_report(p, 0.0, 5_100), Some(1.0));
+        lc.set_player_health(p, 0.0);
+        assert_eq!(lc.apply_client_health_report(p, 50.0, 9_000), None);
+        // Garbage is ignored.
+        let q = PlayerId(6);
+        assert_eq!(lc.apply_client_health_report(q, f32::NAN, 1_000), None);
+        assert_eq!(lc.health(q), DEFAULT_MAX_HEALTH);
+    }
 
     #[test]
     fn rewinds_and_validates_hit_and_miss() {
@@ -742,13 +914,16 @@ mod tests {
         assert_eq!(hs_ack.remaining_health, 25.0);
 
         // Minimum fire-interval enforcement blocks rapid-fire and allows after weapon cadence!
-        assert!(lc.check_fire_rate(PlayerId(1), 0x1b06_d571, 1000));
-        assert!(
-            !lc.check_fire_rate(PlayerId(1), 0x1b06_d571, 1050),
+        let allowed = FireRateVerdict::Allowed;
+        assert_eq!(lc.check_fire_rate(PlayerId(1), 0x1b06_d571, 1000), allowed);
+        assert_eq!(
+            lc.check_fire_rate(PlayerId(1), 0x1b06_d571, 1050),
+            FireRateVerdict::TooSoon,
             "50 ms < 150 ms pistol cadence must be rejected"
         );
-        assert!(
+        assert_eq!(
             lc.check_fire_rate(PlayerId(1), 0x1b06_d571, 1150),
+            allowed,
             "150 ms elapsed must be allowed"
         );
     }
@@ -790,13 +965,62 @@ mod tests {
         let mut lc = LagCompensator::new();
         let sniper_hash = 0x05fc_3c11; // 700 ms cooldown
         let smg_hash = 0x1353_2244; // 75 ms cooldown
-        assert!(lc.check_fire_rate(PlayerId(1), sniper_hash, 1000));
+        let allowed = FireRateVerdict::Allowed;
+        assert_eq!(lc.check_fire_rate(PlayerId(1), sniper_hash, 1000), allowed);
         // Switching to SMG 100 ms after sniper shot MUST still be blocked by sniper's 700 ms cooldown!
-        assert!(
-            !lc.check_fire_rate(PlayerId(1), smg_hash, 1100),
+        assert_eq!(
+            lc.check_fire_rate(PlayerId(1), smg_hash, 1100),
+            FireRateVerdict::TooSoon,
             "SMG follow-up 100 ms after sniper must be rejected"
         );
         // Allowed once 700 ms have elapsed!
-        assert!(lc.check_fire_rate(PlayerId(1), smg_hash, 1700));
+        assert_eq!(lc.check_fire_rate(PlayerId(1), smg_hash, 1700), allowed);
+    }
+
+    #[test]
+    fn fast_clicking_and_full_auto_are_never_a_flood() {
+        // Fists clicked every 85 ms (the client's own cap) for 10 s: about one punch in five
+        // counts, the rest are dropped, and none of it is a flood (12:48Z kick).
+        let mut lc = LagCompensator::new();
+        let p = PlayerId(1);
+        let mut counted = 0;
+        for i in 0..118u32 {
+            match lc.check_fire_rate(p, 0, 1_000 + i * 85) {
+                FireRateVerdict::Allowed => counted += 1,
+                FireRateVerdict::TooSoon => {}
+                FireRateVerdict::Flood => panic!("clicking at shot {i} called a flood"),
+            }
+        }
+        assert!((24..=27).contains(&counted), "{counted} punches in 10 s");
+
+        // A rifle at its 75 ms cadence with packets arriving 35 ms early and late in turn:
+        // every round counts.
+        let rifle = 0x83bf_0278;
+        let q = PlayerId(2);
+        let mut t = 50_000u32;
+        for i in 0..40u32 {
+            assert_eq!(
+                lc.check_fire_rate(q, rifle, t),
+                FireRateVerdict::Allowed,
+                "round {i} at {t}"
+            );
+            t += if i % 2 == 0 { 40 } else { 110 };
+        }
+    }
+
+    #[test]
+    fn only_a_shot_flood_is_flagged() {
+        let mut lc = LagCompensator::new();
+        let p = PlayerId(3);
+        let verdicts: Vec<_> = (0..40u32)
+            .map(|i| lc.check_fire_rate(p, 0x83bf_0278, 1_000 + i * 20))
+            .collect();
+        assert!(!verdicts[..30].contains(&FireRateVerdict::Flood));
+        assert!(verdicts[30..].iter().all(|&v| v == FireRateVerdict::Flood));
+        // The next second starts clean.
+        assert_eq!(
+            lc.check_fire_rate(p, 0x83bf_0278, 3_000),
+            FireRateVerdict::Allowed
+        );
     }
 }

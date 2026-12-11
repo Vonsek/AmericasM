@@ -14,6 +14,7 @@ pub mod db;
 pub mod docs;
 pub mod host;
 pub mod kvp;
+pub mod mysql_compat;
 pub mod ownership;
 pub mod value;
 
@@ -36,27 +37,27 @@ pub use convars::{
     SENSITIVE_CONVAR_SUBSTRINGS, is_sensitive_convar_key, should_redact_convar,
     validate_convar_key, validate_convar_value,
 };
-pub use kvp::{
-    InMemoryKvpStore, KvpBridge, KvpFindHandleTable, KvpKind, KvpValue,
-    MAX_CLIENT_KVP_BYTES_PER_RESOURCE, MAX_CLIENT_KVP_KEYS_PER_RESOURCE,
-    MAX_KVP_FIND_HANDLES_PER_RESOURCE, MAX_KVP_KEY_LEN, MAX_KVP_VAL_BYTES,
-    MAX_SERVER_KVP_KEYS_PER_RESOURCE, validate_kvp_key, validate_kvp_prefix,
-    validate_kvp_resource, validate_kvp_value,
-};
 pub use db::{
     DbBridge, DbRow, DbValue, MAX_DB_CELL_BYTES, MAX_DB_PARAMS, MAX_DB_QUERY_ROWS, MAX_DB_SQL_LEN,
     resource_db_table_prefix, validate_resource_sql,
 };
 pub use docs::{ApiDocEntry, ApiParamDoc, BUILTIN_API_DOCS};
 pub use host::{
-    CapabilityPolicy, ClientWorldOp, CoalescedBagQueue, DEFAULT_DEFERRAL_TIMEOUT_MS,
-    DeferralAction, DeferralKind, EntityOrphanMode, InMemoryHostApi, LocalPlayerSnapshot,
-    MAX_BLIPS_PER_RESOURCE, MAX_HUD_TEXT_BYTES, MAX_MARKERS_PER_RESOURCE,
+    AppearancePatch, CapabilityPolicy, ClientWorldOp, CoalescedBagQueue,
+    DEFAULT_DEFERRAL_TIMEOUT_MS, DeferralAction, DeferralKind, EntityOrphanMode, InMemoryHostApi,
+    LocalPlayerSnapshot, MAX_BLIPS_PER_RESOURCE, MAX_HUD_TEXT_BYTES, MAX_MARKERS_PER_RESOURCE,
     MAX_NUI_CALLBACKS_PER_TICK, MAX_NUI_JSON_BYTES, MAX_WORLD_TEXTS_PER_RESOURCE,
-    NuiFocusKeepInputUpdate, NuiFocusUpdate, NuiOutboundMessage, OutboundEvent, RoutingBucketOp,
-    ScriptBlip, ScriptCommand, ScriptHudNotice, ScriptKeyMapping, ScriptWorldMarker,
-    ScriptWorldText, ServerWorldOp, SpawnServerPedOpts, SpawnVehicleOpts, SpawnWorldPropOpts,
-    normalize_control_name,
+    NuiFocusKeepInputUpdate, NuiFocusUpdate, NuiOutboundMessage, OutboundEvent, OwnedWeapon,
+    RoutingBucketOp, ScriptBlip, ScriptCommand, ScriptHudNotice, ScriptKeyMapping,
+    ScriptWorldMarker, ScriptWorldText, ServerWorldOp, SpawnServerPedOpts, SpawnVehicleOpts,
+    SpawnWorldPropOpts, normalize_control_name,
+};
+pub use kvp::{
+    InMemoryKvpStore, KvpBridge, KvpFindHandleTable, KvpKind, KvpValue,
+    MAX_CLIENT_KVP_BYTES_PER_RESOURCE, MAX_CLIENT_KVP_KEYS_PER_RESOURCE,
+    MAX_KVP_FIND_HANDLES_PER_RESOURCE, MAX_KVP_KEY_LEN, MAX_KVP_VAL_BYTES,
+    MAX_SERVER_KVP_KEYS_PER_RESOURCE, validate_kvp_key, validate_kvp_prefix, validate_kvp_resource,
+    validate_kvp_value,
 };
 pub use ownership::{DisposalReport, OwnedHandle, OwnedKind, ResourceOwnershipRegistry};
 pub use value::{
@@ -85,6 +86,16 @@ pub const MAX_RPC_INFLIGHT_PER_PLAYER: usize = 16;
 
 /// Sustained per-player server RPC token-bucket refill rate (requests per second).
 pub const MAX_RPC_REQUESTS_PER_SEC: f64 = 20.0;
+
+/// `true` for a teleport target inside the world bounds the admin `/tp` command accepts
+/// (`|x|,|y| <= 50 000`, `-2 000 <= z <= 10 000`) with a finite heading, if one is given.
+pub fn valid_teleport_target(pos: [f32; 3], heading: Option<f32>) -> bool {
+    pos.iter().all(|v| v.is_finite())
+        && pos[0].abs() <= 50_000.0
+        && pos[1].abs() <= 50_000.0
+        && (-2_000.0..=10_000.0).contains(&pos[2])
+        && heading.is_none_or(f32::is_finite)
+}
 
 /// Execution side of a script runtime (Server vs Client).
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -379,6 +390,11 @@ pub trait ScriptHostApi: Send + Sync {
         Ok(false)
     }
 
+    /// Draws one of the local player's own weapons or handheld items (0 = empty hands).
+    fn select_weapon(&self, _resource: &str, _item: u32) -> Result<bool, ScriptError> {
+        Ok(false)
+    }
+
     /// Submits a shop-gated clothing/barber appearance update (`ReliableMsg::ShopAppearance`).
     fn submit_shop_appearance(
         &self,
@@ -445,6 +461,18 @@ pub trait ScriptHostApi: Send + Sync {
         _resource: &str,
         _target_id: PlayerId,
         _health: f32,
+    ) -> Result<bool, ScriptError> {
+        Ok(false)
+    }
+
+    /// Moves a player to `pos` (server-authoritative teleport). `heading` is in radians;
+    /// `None` keeps the player's current heading.
+    fn teleport_player(
+        &self,
+        _resource: &str,
+        _target_id: PlayerId,
+        _pos: [f32; 3],
+        _heading: Option<f32>,
     ) -> Result<bool, ScriptError> {
         Ok(false)
     }
@@ -657,6 +685,17 @@ pub trait ScriptHostApi: Send + Sync {
         _mode: EntityOrphanMode,
     ) -> Result<(), ScriptError> {
         Ok(())
+    }
+
+    /// Sets fields of a player's saved character appearance (`SetPlayerAppearance`). Returns true
+    /// when the change was queued.
+    fn set_player_appearance(
+        &self,
+        _resource: &str,
+        _target_id: PlayerId,
+        _patch: AppearancePatch,
+    ) -> Result<bool, ScriptError> {
+        Ok(false)
     }
 
     /// Returns a complete `(target, key, value, replicated)` snapshot when the host has been

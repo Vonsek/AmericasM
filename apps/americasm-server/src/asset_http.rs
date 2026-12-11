@@ -48,6 +48,13 @@ const ASSET_IO_DEADLINE: Duration = Duration::from_secs(10);
 /// Chunk size used by the off-tick asset reader when streaming & hashing files (64 KiB).
 const ASSET_READ_CHUNK_BYTES: usize = 64 * 1024;
 
+/// Most asset body bytes one connection may stream in a single `poll`. The poll runs on the
+/// simulation thread, so a fast local downloader must not hold it for a whole large file.
+const ASSET_STREAM_SLICE_BYTES: usize = 4 * ASSET_READ_CHUNK_BYTES;
+
+/// Wall time after which a `poll` stops streaming further asset bytes (all connections).
+const ASSET_POLL_TIME_SLICE: Duration = Duration::from_millis(2);
+
 /// Maximum single asset file size served over HTTP (64 MiB).
 pub const MAX_ASSET_FILE_BYTES: usize = 64 * 1024 * 1024;
 
@@ -84,9 +91,7 @@ impl std::fmt::Display for AssetCdnUrlError {
             Self::InsecureHttpHost => {
                 f.write_str("http:// asset_cdn_url is only permitted for 127.0.0.1 loopback")
             }
-            Self::UserInfoForbidden => {
-                f.write_str("asset_cdn_url must not contain userinfo ('@')")
-            }
+            Self::UserInfoForbidden => f.write_str("asset_cdn_url must not contain userinfo ('@')"),
             Self::InvalidHost => f.write_str("asset_cdn_url has an invalid host"),
             Self::InvalidPort => f.write_str("asset_cdn_url has an invalid port"),
             Self::QueryOrFragmentForbidden => {
@@ -466,7 +471,10 @@ impl AssetHttpServer {
     }
 
     /// Updates the optional CDN base URL after strictly validating it.
-    pub fn set_asset_cdn_url(&mut self, asset_cdn_url: Option<&str>) -> Result<(), AssetCdnUrlError> {
+    pub fn set_asset_cdn_url(
+        &mut self,
+        asset_cdn_url: Option<&str>,
+    ) -> Result<(), AssetCdnUrlError> {
         self.asset_cdn_url = match asset_cdn_url {
             Some(raw) => Some(validate_asset_cdn_url(raw)?),
             None => None,
@@ -480,6 +488,7 @@ impl AssetHttpServer {
 
     /// Accepts and advances pending non-blocking HTTP/1.1 connections without ever blocking!
     pub fn poll(&mut self, catalog: &ResourceCatalog, now: Instant) {
+        let poll_started = Instant::now();
         // 0. Drain completed off-tick BLAKE3 asset verifications into matching waiting connections.
         while let Ok((job_id, res)) = self.io_rx.try_recv() {
             if let Some(conn) = self
@@ -699,7 +708,14 @@ impl AssetHttpServer {
             }
 
             if !done && matches!(self.pending[idx].phase, ConnPhase::StreamingAsset { .. }) {
+                let mut slice_bytes = 0usize;
                 loop {
+                    // The rest of the file goes out on later polls.
+                    if slice_bytes >= ASSET_STREAM_SLICE_BYTES
+                        || poll_started.elapsed() >= ASSET_POLL_TIME_SLICE
+                    {
+                        break;
+                    }
                     let conn = &mut self.pending[idx];
                     // First flush HTTP headers in resp_buf.
                     if conn.resp_written < conn.resp_buf.len() {
@@ -742,6 +758,7 @@ impl AssetHttpServer {
                             }
                             Ok(n) => {
                                 *chunk_pos += n;
+                                slice_bytes += n;
                                 continue;
                             }
                             Err(e)
@@ -1087,10 +1104,7 @@ fn verify_asset_streaming_job(job: &AssetReadJob) -> AssetWorkerResult {
                 return AssetWorkerResult::Immediate(build_http_response(
                     "416 Range Not Satisfiable",
                     "text/plain",
-                    &[
-                        ("Accept-Ranges", "bytes"),
-                        ("Content-Range", cr.as_str()),
-                    ],
+                    &[("Accept-Ranges", "bytes"), ("Content-Range", cr.as_str())],
                     b"range not satisfiable",
                 ));
             }
@@ -1337,5 +1351,74 @@ mod tests {
         assert_eq!(srv.pending_count(), 0);
         drop(socks);
         let _ = std::fs::remove_dir_all(&cat_dir);
+    }
+
+    #[test]
+    fn one_poll_streams_at_most_one_slice_of_a_large_asset() {
+        // R64: before, one poll streamed the whole file while the socket accepted it, holding
+        // the simulation thread for the entire download.
+        let dir = std::env::temp_dir().join(format!("asset_http_slice_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("big.bin");
+        let size = 8 * 1024 * 1024u64;
+        std::fs::write(&path, vec![7u8; size as usize]).unwrap();
+        let catalog = ResourceCatalog::new(&dir);
+        let mut srv = AssetHttpServer::bind("127.0.0.1:0").expect("bind asset http");
+        let reader = TcpStream::connect(srv.local_addr()).unwrap();
+        let mut accepted = None;
+        for _ in 0..50 {
+            if let Ok((s, _)) = srv.listener.accept() {
+                accepted = Some(s);
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let stream = accepted.expect("accept");
+        stream.set_nonblocking(true).unwrap();
+        srv.pending.push(PendingHttpConn {
+            stream,
+            ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            req_buf: Vec::new(),
+            resp_buf: Vec::new(),
+            resp_written: 0,
+            phase: ConnPhase::StreamingAsset {
+                file: File::open(&path).unwrap(),
+                remaining: size,
+                chunk_buf: vec![0u8; ASSET_READ_CHUNK_BYTES],
+                chunk_pos: 0,
+                chunk_len: 0,
+            },
+            deadline: Instant::now() + ASSET_IO_DEADLINE,
+            rate_limited: false,
+        });
+        // A reader that drains as fast as it can, so only the slice limits the poll.
+        let drain = thread::spawn(move || {
+            let mut r = reader;
+            let mut total = 0u64;
+            let mut buf = vec![0u8; 256 * 1024];
+            while let Ok(n) = r.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                total += n as u64;
+            }
+            total
+        });
+        srv.poll(&catalog, Instant::now());
+        let ConnPhase::StreamingAsset { remaining, .. } = &srv.pending[0].phase else {
+            panic!("connection must still be streaming after one poll");
+        };
+        let sent = size - *remaining;
+        assert!(
+            sent <= (ASSET_STREAM_SLICE_BYTES + ASSET_READ_CHUNK_BYTES) as u64,
+            "one poll read {sent} bytes"
+        );
+        // Later polls finish the file.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while srv.pending_count() > 0 && Instant::now() < deadline {
+            srv.poll(&catalog, Instant::now());
+        }
+        assert_eq!(drain.join().unwrap(), size);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

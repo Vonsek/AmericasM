@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<CVehicleModelInfo__InitDataList>
+  <InitDatas>
+    <Item>
+      <modelName>bison</modelName>
+      <txdName>bison</txdName>
+      <handlingId>BISON</handlingId>
+      <gameName>BISONCHECK</gameName>
+      <vehicleMakeName>BRAVADO</vehicleMakeName>
+      <type>VEHICLE_TYPE_CAR</type>
+      <vehicleClass>VC_VAN</vehicleClass>
+    </Item>
+  </InitDatas>
+</CVehicleModelInfo__InitDataList>

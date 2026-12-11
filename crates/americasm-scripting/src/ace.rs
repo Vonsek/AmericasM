@@ -33,10 +33,7 @@ pub fn normalize_ace_token(raw: &str) -> Result<String, ScriptError> {
             "ACE token '{raw}' must be 1..={MAX_ACE_TOKEN_LEN} bytes"
         )));
     }
-    if trimmed
-        .chars()
-        .any(|c| c.is_control() || c.is_whitespace())
-    {
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err(ScriptError::InvalidPayload(format!(
             "ACE token '{raw}' cannot contain whitespace or control characters"
         )));
@@ -313,10 +310,7 @@ impl AceEngine {
             .ephemeral_principals
             .remove(resource)
             .map_or(0, |v| v.len());
-        let r_removed = self
-            .ephemeral_rules
-            .remove(resource)
-            .map_or(0, |v| v.len());
+        let r_removed = self.ephemeral_rules.remove(resource).map_or(0, |v| v.len());
         p_removed.saturating_add(r_removed)
     }
 

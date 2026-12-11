@@ -335,7 +335,13 @@ fn codec_rejects_malformed_and_adversarial_packets_without_panicking() {
 
 #[test]
 fn admin_bot_add_payload_codec_roundtrips() {
-    for mode in [BotMode::Mirror, BotMode::Orbit, BotMode::Crowd] {
+    for mode in [
+        BotMode::Mirror,
+        BotMode::Orbit,
+        BotMode::Crowd,
+        BotMode::Drive,
+        BotMode::Hop,
+    ] {
         let encoded = encode_admin_bot_add(mode, 256);
         assert_eq!(decode_admin_bot_add(&encoded), Some((mode, 256)));
     }
@@ -1071,6 +1077,10 @@ fn fas_c_sync_and_rp_character_codec_roundtrip_and_validation() {
         shoes_texture: 0,
         accessories_drawable: 2,
         accessories_texture: 1,
+        hat: 0,
+        glasses: 0,
+        undershirt: 0,
+        outfit: 0,
     };
 
     let mut cloth_req = ShopAppearanceRequest::clothing("midtown_clothing_1");
@@ -2377,5 +2387,121 @@ fn p1_02_state_bag_cap_tombstones_and_all_entries_snapshot() {
     assert!(
         full.try_apply_authoritative(BagTarget::Global, "k0", BagValue::Int(999), true)
             .is_some()
+    );
+}
+
+#[test]
+fn hat_and_glasses_slots_roundtrip_and_keep_old_bytes_when_unset() {
+    let roundtrip = |msg: ReliableMsg| -> ReliableMsg {
+        let pkt = Packet {
+            header: PacketHeader {
+                version: PROTOCOL_VERSION,
+                flags: header_flags::RELIABLE,
+                seq: 1,
+                ack: 0,
+                ack_bits: 0,
+            },
+            payload: PacketPayload::Reliable(msg),
+        };
+        let bytes = encode_packet(&pkt).expect("encode");
+        match decode_packet(&bytes).expect("decode").payload {
+            PacketPayload::Reliable(m) => m,
+            other => panic!("unexpected payload {other:?}"),
+        }
+    };
+    let encoded_len = |msg: ReliableMsg| -> usize {
+        encode_packet(&Packet {
+            header: PacketHeader {
+                version: PROTOCOL_VERSION,
+                flags: header_flags::RELIABLE,
+                seq: 1,
+                ack: 0,
+                ack_bits: 0,
+            },
+            payload: PacketPayload::Reliable(msg),
+        })
+        .expect("encode")
+        .len()
+    };
+    let mut app = CharacterAppearance {
+        first_name: "Alex".to_owned(),
+        last_name: "Rivera".to_owned(),
+        ped_model: 0x682F_7549_0EDA_43FB,
+        hat: 12,
+        glasses: 3,
+        undershirt: 7,
+        outfit: 0,
+        ..CharacterAppearance::default()
+    };
+    let create = ReliableMsg::CharacterCreate(CharacterCreateRequest {
+        appearance: app.clone(),
+    });
+    assert_eq!(roundtrip(create.clone()), create);
+    let result = ReliableMsg::CharacterResult(CharacterResult {
+        accepted: true,
+        locked: true,
+        appearance: Some(app.clone()),
+        reason: "ok".to_owned(),
+    });
+    assert_eq!(roundtrip(result.clone()), result);
+    assert!(
+        app.to_state_bag_json()
+            .ends_with(r#""hat":12,"glasses":3,"under":7,"outfit":0}"#)
+    );
+
+    // Without a hat or glasses the message is byte-for-byte the older one.
+    let with = encoded_len(create);
+    app.hat = 0;
+    app.glasses = 0;
+    app.undershirt = 0;
+    let without = encoded_len(ReliableMsg::CharacterCreate(CharacterCreateRequest {
+        appearance: app,
+    }));
+    assert_eq!(with, without + 6);
+
+    let mut shop = ShopAppearanceRequest::clothing("harbor_clothing");
+    shop.hat = Some(5);
+    let msg = ReliableMsg::ShopAppearance(shop.clone());
+    assert_eq!(roundtrip(msg), ReliableMsg::ShopAppearance(shop));
+    let plain = ShopAppearanceRequest::clothing("harbor_clothing");
+    let mut glasses_only = plain.clone();
+    glasses_only.glasses = Some(2);
+    glasses_only.undershirt = Some(9);
+    assert_eq!(
+        roundtrip(ReliableMsg::ShopAppearance(glasses_only.clone())),
+        ReliableMsg::ShopAppearance(glasses_only)
+    );
+    assert_eq!(
+        roundtrip(ReliableMsg::ShopAppearance(plain.clone())),
+        ReliableMsg::ShopAppearance(plain)
+    );
+
+    // A game character's outfit: alone, and after the three extras.
+    let mut npc = CharacterAppearance {
+        first_name: "Abe".to_owned(),
+        last_name: "Gonzales".to_owned(),
+        ped_model: 0x7D5C_1964_D94F_2D9D,
+        outfit: 0xF1A3_2C07,
+        ..CharacterAppearance::default()
+    };
+    let create = ReliableMsg::CharacterCreate(CharacterCreateRequest {
+        appearance: npc.clone(),
+    });
+    assert_eq!(roundtrip(create.clone()), create);
+    npc.hat = 4;
+    npc.undershirt = 2;
+    let result = ReliableMsg::CharacterResult(CharacterResult {
+        accepted: true,
+        locked: true,
+        appearance: Some(npc.clone()),
+        reason: String::new(),
+    });
+    assert_eq!(roundtrip(result.clone()), result);
+    assert!(npc.to_state_bag_json().ends_with(r#""outfit":4054002695}"#));
+    let mut shop_outfit = ShopAppearanceRequest::clothing("harbor_clothing");
+    shop_outfit.outfit = Some(0xF1A3_2C07);
+    assert_eq!(
+        roundtrip(ReliableMsg::ShopAppearance(shop_outfit.clone())),
+        ReliableMsg::ShopAppearance(shop_outfit)
     );
 }

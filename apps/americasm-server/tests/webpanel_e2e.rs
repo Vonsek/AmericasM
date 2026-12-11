@@ -549,7 +549,9 @@ fn v2_4_resmon_live_logs_db_fallback_and_builtin_localhost_webpanel_setup() {
         server.step(Instant::now());
         thread::sleep(Duration::from_millis(25));
     }
-    server.log_buffer().push("WARN", "test", "v24 custom warning line");
+    server
+        .log_buffer()
+        .push("WARN", "test", "v24 custom warning line");
 
     let api_addr = server.admin_http_addr().expect("admin_http bound");
     let panel_addr = server.web_panel_addr().expect("web_panel bound");
@@ -557,9 +559,11 @@ fn v2_4_resmon_live_logs_db_fallback_and_builtin_localhost_webpanel_setup() {
 
     let worker = thread::spawn(move || {
         // 5a. Unauthenticated GET /v1/resmon and GET /v1/logs MUST return 401!
-        let (st_unauth_rm, _) = admin_http_request(api_addr, "GET", "/v1/resmon", None, None).unwrap();
+        let (st_unauth_rm, _) =
+            admin_http_request(api_addr, "GET", "/v1/resmon", None, None).unwrap();
         assert_eq!(st_unauth_rm, 401);
-        let (st_unauth_lg, _) = admin_http_request(api_addr, "GET", "/v1/logs", None, None).unwrap();
+        let (st_unauth_lg, _) =
+            admin_http_request(api_addr, "GET", "/v1/logs", None, None).unwrap();
         assert_eq!(st_unauth_lg, 401);
 
         // 5b. Authenticated GET /v1/resmon returns tick health + v24-demo metrics + handles!
@@ -568,7 +572,10 @@ fn v2_4_resmon_live_logs_db_fallback_and_builtin_localhost_webpanel_setup() {
         assert_eq!(st_rm, 200, "rm_body={rm_body}");
         assert!(rm_body.contains(r#""tick_ema_us":"#));
         assert!(rm_body.contains(r#""name":"v24-demo""#));
-        assert!(rm_body.contains(r#""handles":1"#), "expected 1 command handle: {rm_body}");
+        assert!(
+            rm_body.contains(r#""handles":1"#),
+            "expected 1 command handle: {rm_body}"
+        );
 
         // 5c. Authenticated GET /v1/logs cursor tailing!
         let (st_lg, lg_body) = admin_http_request(
@@ -580,8 +587,14 @@ fn v2_4_resmon_live_logs_db_fallback_and_builtin_localhost_webpanel_setup() {
         )
         .unwrap();
         assert_eq!(st_lg, 200, "lg_body={lg_body}");
-        assert!(lg_body.contains("v24 resmon demo boot"), "lg_body={lg_body}");
-        assert!(lg_body.contains("v24 custom warning line"), "lg_body={lg_body}");
+        assert!(
+            lg_body.contains("v24 resmon demo boot"),
+            "lg_body={lg_body}"
+        );
+        assert!(
+            lg_body.contains("v24 custom warning line"),
+            "lg_body={lg_body}"
+        );
 
         // 5d. Built-in localhost Web Admin Panel serves `/`, `/setup`, `/panel.css`, `/panel.js`, `/health`!
         let (st_idx, idx_html) = admin_http_request(panel_addr, "GET", "/", None, None).unwrap();
@@ -604,7 +617,8 @@ fn v2_4_resmon_live_logs_db_fallback_and_builtin_localhost_webpanel_setup() {
         assert!(js_body.contains("/v1/resmon"));
 
         // 5e. Built-in `/v1/setup` requires Bearer auth and persists `server.toml`!
-        let (st_su_401, _) = admin_http_request(panel_addr, "GET", "/v1/setup", None, None).unwrap();
+        let (st_su_401, _) =
+            admin_http_request(panel_addr, "GET", "/v1/setup", None, None).unwrap();
         assert_eq!(st_su_401, 401);
         let (st_su_post, su_body) = admin_http_request(
             panel_addr,
@@ -624,9 +638,12 @@ fn v2_4_resmon_live_logs_db_fallback_and_builtin_localhost_webpanel_setup() {
         server.step(Instant::now());
         thread::sleep(Duration::from_millis(5));
     }
-    worker.join().expect("v24 webpanel & resmon HTTP worker passed");
+    worker
+        .join()
+        .expect("v24 webpanel & resmon HTTP worker passed");
 
-    let written_toml = fs::read_to_string(&cfg_file).expect("POST /v1/setup must write server.toml");
+    let written_toml =
+        fs::read_to_string(&cfg_file).expect("POST /v1/setup must write server.toml");
     assert!(written_toml.contains(r#"name = "Wizard City""#));
     assert!(written_toml.contains(r#"onesync_population_mode = "full""#));
 

@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use americasm_hook::asm::{build_after_stub, build_before_stub, build_detour_stub};
-use americasm_hook::{CallSiteHook, EntryDetour, HookRegs, TrampolineMem, rel32};
+use americasm_hook::{CallSiteHook, EntryDetour, HookError, HookRegs, TrampolineMem, rel32};
 use iced_x86::{Decoder, DecoderOptions};
 
 extern "C" fn dummy_cb(_regs: *mut HookRegs, _user: usize) {}
@@ -410,10 +410,23 @@ fn p0_18_concurrent_hook_unhook_stress_and_p2_06_near_allocator_callback() {
     let cb_hits = AtomicUsize::new(0);
     let cb_ptr = (&cb_hits as *const AtomicUsize) as usize;
 
+    // Installing refuses (`PeerThreadInPatchWindow`) while a worker is inside the bytes being
+    // patched; the workers loop on this code, so on a busy CI machine that is routine. Retry
+    // that one error, as a caller would.
+    fn retry_busy<T>(mut install: impl FnMut() -> Result<T, HookError>) -> T {
+        for _ in 0..10_000 {
+            match install() {
+                Ok(v) => return v,
+                Err(HookError::PeerThreadInPatchWindow { .. }) => thread::yield_now(),
+                Err(e) => panic!("hook install failed: {e:?}"),
+            }
+        }
+        panic!("a worker stayed inside the patch window for 10,000 attempts");
+    }
     for _ in 0..8 {
-        let detour = unsafe { EntryDetour::install(fn_addr, noop_cb, cb_ptr).unwrap() };
+        let detour = retry_busy(|| unsafe { EntryDetour::install(fn_addr, noop_cb, cb_ptr) });
         let call_hook =
-            unsafe { CallSiteHook::install_before(call_site, noop_cb, cb_ptr).unwrap() };
+            retry_busy(|| unsafe { CallSiteHook::install_before(call_site, noop_cb, cb_ptr) });
         thread::yield_now();
         drop(call_hook);
         drop(detour);

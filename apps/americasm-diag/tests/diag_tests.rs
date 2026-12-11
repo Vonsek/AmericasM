@@ -477,3 +477,26 @@ fn sec19_redacts_webhooks_url_auth_cli_flags_inline_colons_multiline_pem_logs_an
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn redaction_never_panics_on_multibyte_input() {
+    use americasm_diag::redact_line;
+    let samples = [
+        "abcdefå",
+        "ååååååååå",
+        "日本語のログ Bearer 日本語",
+        "C:\\Users\\Zoë\\AppData é",
+        "/home/josé/x \u{1F600}\u{1F600}",
+        "token=ñandú; basic ü",
+    ];
+    for s in samples {
+        // Every prefix that lands on a char boundary, plus a trailing multi-byte char.
+        for (i, _) in s.char_indices().chain(std::iter::once((s.len(), ' '))) {
+            let p = &s[..i];
+            let _ = redact_line(p);
+            let _ = redact_line(&format!("{p}å"));
+            let _ = redact_text(&format!("{p}å\n{p}"));
+        }
+    }
+    assert!(redact_line("C:\\Users\\Zoë\\x").contains(REDACTED_MARKER));
+}

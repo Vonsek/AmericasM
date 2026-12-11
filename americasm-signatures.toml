@@ -666,6 +666,352 @@ pattern = "56 48 83 EC 30 48 8B 01 48 89 CE 8B 88 9C 00 00 00 E8 ?? ?? ?? ?? 48 
 resolve = "direct"
 offset = 0
 
+# E8 call to weapon_fire_dispatch(weapon, full_params, out, fire_type) inside weapon_fire (RVA
+# 0xE0A0D1), once per fired round, for every armed ped and vehicle in the world. Hooked before
+# and after: firer = [rdx + 0x50] before the call, al = fired after it.
+[[signatures]]
+name = "weapon_fire_event_site"
+pattern = "48 89 D9 4C 89 F2 49 89 F8 41 89 F1 E8 ?? ?? ?? ?? 49 8B 8E B8 00 00 00"
+resolve = "direct"
+offset = 12
+
+# fn(ped, req): gives a ped a weapon and puts it in its hand (2026-12-10 weapon RE, rva 0x37B3AD0).
+# req = { u32 hash, u32 variant, u8 flags, u8 flags2, u16 pad }; flags 0xD0 = draw (the engine's
+# own call), 0x08 with hash 0 = put away. Adds a weapon the ped does not own to its inventory.
+[[signatures]]
+name = "ped_equip_weapon_request"
+pattern = "41 57 41 56 41 55 41 54 56 57 55 53 48 81 EC C8 01 00 00 8B 99 9C 00 00 00"
+resolve = "direct"
+offset = 0
+
+# fn(ped_handle: u32) -> *mut WeaponManager; the equip slots are at +5136 (rva 0x51CADA0).
+[[signatures]]
+name = "ped_weapon_manager_get"
+pattern = "89 C8 25 00 00 3E 00 3D 00 00 06 00 75 23 81 E1 FF FF 01 00 0F AF 0D ?? ?? ?? ?? 48 8B 05 ?? ?? ?? ?? 83 C1 4B"
+resolve = "direct"
+offset = 0
+
+# fn(ped, create: bool) -> *mut PoolSet: the ped's health pools, +56 full health, +64 health
+# (rva 0x1A596C0). Returns 0 when the ped has no health component and create is false.
+[[signatures]]
+name = "ped_health_pools_get"
+pattern = "56 53 48 83 EC 28 48 89 CE 8B 89 9C 00 00 00 89 D3 80 F3 01"
+resolve = "direct"
+offset = 0
+
+# fn(pools, delta: f32, overfill: u32): the engine's own damage (delta < 0) and heal (rva 0x8DC3E0).
+[[signatures]]
+name = "health_pools_add"
+pattern = "56 57 53 48 83 EC 50 C5 78 29 44 24 40 C5 F8 29 7C 24 30 C5 F8 29 74 24 20 C5 FA 10 71 38 C5 FA 10 79 40 44 89 C3 C5 78 28 C1 48 89 CE E8 ?? ?? ?? ?? 48 85 C0 74 51"
+resolve = "direct"
+offset = 0
+
+# fn(ped): every health pool to capacity, a no-op without a health component (rva 0x2B83C90).
+# The pattern runs into the next function's first bytes to be unique.
+[[signatures]]
+name = "ped_health_refill"
+pattern = "48 83 EC 28 31 D2 E8 ?? ?? ?? ?? 48 85 C0 74 0C 48 89 C1 48 83 C4 28 E9 ?? ?? ?? ?? 90 48 83 C4 28 C3 CC CC CC CC CC CC CC CC CC CC CC CC CC CC 56 48 83 EC 30"
+resolve = "direct"
+offset = 0
+
+# bool weapon_fire(CWeapon*, FireParams* /*0x110*/, u64* out /*nullable*/, u32 fire_type /*0*/):
+# the engine's general fire call; plays another player's shot on their avatar (v10.4, rva 0xE0A0A0).
+[[signatures]]
+name = "weapon_fire"
+pattern = "41 56 56 57 53 48 81 EC 38 02 00 00 4C 8D 74 24 20 4C 89 C7"
+resolve = "direct"
+offset = 0
+
+# CWeapon* fn(manager + 5136, u32 hand): a 5-byte jmp thunk (rva 0x52CE3C0, body 0x50975B0); the
+# pattern runs into the next function to be unique.
+[[signatures]]
+name = "weapon_manager_get_weapon"
+pattern = "E9 ?? ?? ?? ?? CC CC CC CC CC CC CC CC CC CC CC 56 48 83 EC 20 48 8B 41 48 48 89 CE 66 81 48 1E 00 02"
+resolve = "direct"
+offset = 0
+
+# void fn(CWeapon*, i32 amount, i32 clip /*-1 = current*/), capped at the clip size (rva 0xDFA360).
+[[signatures]]
+name = "weapon_set_clip_ammo"
+pattern = "41 57 41 56 56 57 55 53 48 83 EC 28 F6 81 CB 11 00 00 02"
+resolve = "direct"
+offset = 0
+
+# Comp* fn(u32 ped_handle): the ped's health-and-armor component; armor pieces at
+# *(comp + 0x20) + 0x188 + 0x18 * i (rva 0x5049640).
+[[signatures]]
+name = "ped_comp_armor_get"
+pattern = "B8 11 05 00 00 48 8D 15 ?? ?? ?? ?? C4 E2 78 F7 C1 4C 69 C0 38 02 00 00 41 8B 44 10 14 85 C0 74 41 4C 01 C2 44 0F B6 42 4D"
+resolve = "direct"
+offset = 0
+
+# Comp* fn(u32 ped_handle): facial requests component, slot 27 (2026-12-10 lip-sync RE, rva 0x50BCCA0).
+[[signatures]]
+name = "ped_comp_facial_requests_get"
+pattern = "89 C8 25 00 00 3E 00 3D 00 00 06 00 75 3A 81 E1 FF FF 01 00 0F AF 0D ?? ?? ?? ?? 48 8B 05 ?? ?? ?? ?? 83 C1 1B"
+resolve = "direct"
+offset = 0
+
+# u8 fn(comp, u32 mood, i32 priority, u32 owner_tag, u8 restart): holds a facial mood until the
+# owner tag is released (rva 0x863610). Used for MoodTalking while a player talks in voice chat.
+[[signatures]]
+name = "ped_facial_mood_request_owned"
+pattern = "56 57 55 53 48 83 EC 28 80 7C 24 70 00"
+resolve = "direct"
+offset = 0
+
+# void fn(comp, u32 owner_tag): releases a held facial mood (rva 0x4F2EF0).
+[[signatures]]
+name = "ped_facial_mood_release_owner"
+pattern = "39 91 A0 00 00 00 75 0A C7 81 A0 00 00 00 00 00 00 00"
+resolve = "direct"
+offset = 0
+
+# void fn(comp, u8 enable): turns a ped's face animation on (rva 0x4DE750).
+[[signatures]]
+name = "ped_facial_set_enabled"
+pattern = "41 57 41 56 41 55 41 54 56 57 55 53 48 83 EC 48 8A 81 88 05 00 00"
+resolve = "direct"
+offset = 0
+
+# WeaponMgr* fn(CPed*): the ped's weapon manager, created when missing (2026-12-10 weapon RE
+# follow-up 4, rva 0x166AA10). Remote-player avatars have none, so equips and fire did nothing.
+[[signatures]]
+name = "ped_ensure_weapon_manager"
+pattern = "56 48 83 EC 50 48 89 CE 8B 89 9C 00 00 00 E8 ?? ?? ?? ?? 48 85 C0 74 06 48 83 C4 50 5E C3 44 0F B7 86 C0 00 00 00 48 8B 0D ?? ?? ?? ?? B0 01 48 89 F2 41 B9 4B 00 02 00"
+resolve = "direct"
+offset = 0
+
+# void* fn(component_manager, CPed*): the inventory component, created when missing (rva
+# 0x5D26230). Its call at +18 is the inventory getter fn(ped_handle).
+[[signatures]]
+name = "ped_ensure_inventory_component"
+pattern = "56 57 48 83 EC 48 48 89 CF 8B 8A 9C 00 00 00 48 89 D6 E8 ?? ?? ?? ?? 48 85 C0 74 07 48 83 C4 48 5F 5E C3 44 0F B7 86 C0 00 00 00 B0 01 48 89 F9 48 89 F2 41 B9 26 00 02 00"
+resolve = "direct"
+offset = 0
+
+# void fn(CPed*, u8 default_loadout, u32, u32): creates and sets up a ped's inventory (rva 0xD30540).
+[[signatures]]
+name = "ped_inventory_setup"
+pattern = "41 57 41 56 56 57 55 53 48 81 EC 58 02 00 00 48 89 CF"
+resolve = "direct"
+offset = 0
+
+# void* fn(u32 ped_handle, u32 item_hash): the ped's inventory entry for an item, null when the
+# ped does not own it or has no inventory (rva 0x6D91A0; script RE, give-item answer).
+[[signatures]]
+name = "ped_inventory_find_weapon"
+pattern = "56 48 83 EC 20 89 D6 E8 ?? ?? ?? ?? 48 85 C0 74 15 48 05 90 01 00 00 89 F2 48 89 C1 48 83 C4 20 5E E9"
+resolve = "direct"
+offset = 0
+
+# The game's give-item request, called the way its own give native does it (script RE answers
+# 2026-12-10, atlas section 16.5/16.5b). All three are resolved from that native's handler
+# (rva 0x4A87F20): the script lock object (rva 0xAAD44E0), lock enter (0x4B40) and leave
+# (0x4D9DAB0). Everything below runs between enter and leave.
+[[signatures]]
+name = "script_lock_object"
+pattern = "56 57 48 83 EC 68 83 79 10 00 48 89 CE 78 5C 48 8D 3D ?? ?? ?? ?? 48 89 F9 E8 ?? ?? ?? ?? 48 8B 06 48 8D 54 24 30 48 8D 4C 24 20 C5 FC 10 40 10 C5 FC 10 48 20 44 8B 48 48 4C 8B 40 40 C5 FC 11 4A 10 C5 FC 11 02 C5 F8 10 00 C5 F8 29 01 C5 F8 77 E8 ?? ?? ?? ?? 48 8B 4E 08 48 89 01 48 89 F9 48 83 C4 68 5F 5E E9 ?? ?? ?? ??"
+resolve = "rip_rel32"
+disp_offset = 18
+instr_end_offset = 22
+
+[[signatures]]
+name = "script_lock_enter"
+pattern = "56 57 48 83 EC 68 83 79 10 00 48 89 CE 78 5C 48 8D 3D ?? ?? ?? ?? 48 89 F9 E8 ?? ?? ?? ?? 48 8B 06 48 8D 54 24 30 48 8D 4C 24 20 C5 FC 10 40 10 C5 FC 10 48 20 44 8B 48 48 4C 8B 40 40 C5 FC 11 4A 10 C5 FC 11 02 C5 F8 10 00 C5 F8 29 01 C5 F8 77 E8 ?? ?? ?? ?? 48 8B 4E 08 48 89 01 48 89 F9 48 83 C4 68 5F 5E E9 ?? ?? ?? ??"
+resolve = "rip_rel32"
+disp_offset = 26
+instr_end_offset = 30
+
+[[signatures]]
+name = "script_lock_leave"
+pattern = "56 57 48 83 EC 68 83 79 10 00 48 89 CE 78 5C 48 8D 3D ?? ?? ?? ?? 48 89 F9 E8 ?? ?? ?? ?? 48 8B 06 48 8D 54 24 30 48 8D 4C 24 20 C5 FC 10 40 10 C5 FC 10 48 20 44 8B 48 48 4C 8B 40 40 C5 FC 11 4A 10 C5 FC 11 02 C5 F8 10 00 C5 F8 29 01 C5 F8 77 E8 ?? ?? ?? ?? 48 8B 4E 08 48 89 01 48 89 F9 48 83 C4 68 5F 5E E9 ?? ?? ?? ??"
+resolve = "rip_rel32"
+disp_offset = 103
+instr_end_offset = 107
+
+# void fn(CEntity*, GameRef* out16): the entity's 16-byte script reference, made on the first call
+# and kept until the entity is destroyed (one pool entry per entity, no release; rva 0x445690).
+[[signatures]]
+name = "entity_get_script_ref"
+pattern = "56 57 48 83 EC 28 48 89 D6 48 89 CF E8 ?? ?? ?? ?? 8B 15 ?? ?? ?? ??"
+resolve = "direct"
+offset = 0
+
+# bool fn(const GameRef* ped, const GiveReq48* req, InvRequest* out): fills the inventory request;
+# false when the ped, its inventory or the item is unknown (rva 0x192DA80).
+[[signatures]]
+name = "give_req_build"
+pattern = "41 57 41 56 41 55 41 54 56 57 55 53 48 81 EC 28 02 00 00 48 89 D7"
+resolve = "direct"
+offset = 0
+
+# void fn(u32* out_req_id, const GameRef* ped, u32* out_owner, InvRequest* req): starts the async
+# inventory add (rva 0x192D2A0). *out_req_id == [give_request_failed_id] means it was refused.
+[[signatures]]
+name = "give_req_submit"
+pattern = "41 56 56 57 53 48 81 EC A8 01 00 00 48 89 CB"
+resolve = "direct"
+offset = 0
+
+# u32 global: the request id that means "failed" (rva 0xAB3CD80), read at the top of the give core.
+[[signatures]]
+name = "give_request_failed_id"
+pattern = "41 57 41 56 56 57 55 53 48 81 EC C8 01 00 00 8B 2D ?? ?? ?? ??"
+resolve = "rip_rel32"
+disp_offset = 17
+instr_end_offset = 21
+
+# void fn(CPed* ped, u32 item, bool now, u32 attach_point, bool via_slots, bool skip_check, i32 a7):
+# the core of SET_CURRENT_PED_WEAPON (native 0xAB6883F352096D4D, rva 0x4AA2E50). Draws an owned
+# item into the hand; called inside the script lock. The game's scripts pass (ped, item, 1, 0, 0, 0, 4).
+[[signatures]]
+name = "set_current_ped_weapon_core"
+pattern = "41 57 41 56 56 57 55 53 48 83 EC 28 48 85 C9 0F 84 ?? ?? ?? ?? 48 89 CF"
+resolve = "direct"
+offset = 0
+
+# Hands* fn(u32 entity_index): a ped's hands component (slot 25, rva 0x50E1520), from the u32 at
+# ped+0x9C. Entries at +136, 40 bytes each (attach points 0,1,2,3,9,10): +0 attached object,
+# +8 pointer to the held item's 16-byte key.
+[[signatures]]
+name = "ped_hands_get"
+pattern = "89 C8 25 00 00 3E 00 3D 00 00 06 00 75 3A 81 E1 FF FF 01 00 0F AF 0D ?? ?? ?? ?? 48 8B 05 ?? ?? ?? ?? 83 C1 19"
+resolve = "direct"
+offset = 0
+
+# Item* fn(CPed* ped, u32 item): the ped's owned inventory item (rva 0x1AEEA70); its info is at
+# +120, and the info's flags at +0x8C (bit 3 = flag 195: only player peds may hold it in a hand).
+[[signatures]]
+name = "inventory_find_owned_item"
+pattern = "56 57 48 83 EC 38 8B 89 9C 00 00 00"
+resolve = "direct"
+offset = 0
+
+# PedFlags* fn(u32 entity_index): a ped's flags component (slot 64, rva 0x4EF6280). +0x4C or
+# +0xD8 value 2 lets a non-player ped hold flag-195 items (the hand attach check, rva 0x2532380).
+[[signatures]]
+name = "ped_flags_comp_get"
+pattern = "89 C8 25 00 00 3E 00 3D 00 00 06 00 75 3A 81 E1 FF FF 01 00 0F AF 0D ?? ?? ?? ?? 48 8B 05 ?? ?? ?? ?? 83 C1 40"
+resolve = "direct"
+offset = 0
+
+# Game settings global (the settings object is at +8; its vtable slot 9 returns the settings
+# block, which holds the minimap setting at +0x330). From a tiny getter that reads block+0x36E.
+# Weapon manager component (comp 75) getter: (u32 ped id = ped+0x9C) -> manager or 0.
+[[signatures]]
+name = "weapon_manager_get"
+pattern = "89 C8 25 00 00 3E 00 3D 00 00 06 00 75 23 81 E1 FF FF 01 00 0F AF 0D ?? ?? ?? ?? 48 8B 05 ?? ?? ?? ?? 83 C1 4B"
+resolve = "direct"
+offset = 0
+
+# set_current_ped_item_core(ped, owned item, 1, 0, 0, 1, 0): draws an item found in the inventory
+# and makes sure the ped has a weapon manager first.
+[[signatures]]
+name = "set_current_ped_item_core"
+pattern = "41 57 41 56 41 55 41 54 56 57 55 53 48 81 EC 98 00 00 00 44 88 44 24 4F"
+resolve = "direct"
+offset = 0
+
+# ui_app_send_transition(u32 app hash, u32 target screen hash) -> bool.
+[[signatures]]
+name = "ui_app_send_transition"
+pattern = "56 57 53 48 83 EC 40 89 D6 89 CF E8 ?? ?? ?? ?? 48 85 C0 75 0A 31 C0 48 83 C4 40 5B 5F 5E C3 48 8D 5C 24 28"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "game_settings_global"
+pattern = "48 83 EC 28 48 8B 05 ?? ?? ?? ?? 48 8B 48 08 48 8B 01 FF 50 48 8A 80 6E 03 00 00 48 83 C4 28 C3"
+resolve = "rip_rel32"
+disp_offset = 7
+instr_end_offset = 11
+
+# HUD component manager global (rva 0x78AEED0): the native HUD parts, part = [mgr+0x20+8*id],
+# default state at +0x8 and reveal rule count (u16) at +0x18. Read by a small "is this part in
+# state X" helper (rva 0x512AF40).
+[[signatures]]
+name = "hud_component_manager"
+pattern = "48 8B 05 ?? ?? ?? ?? 48 85 C0 74 0A 39 88 08 04 00 00 0F 95 C0 C3 31 C0 C3"
+resolve = "rip_rel32"
+disp_offset = 3
+instr_end_offset = 7
+
+# Hand-attach checks (script RE, atlas 16.5f): remote avatars get handheld items (binoculars,
+# rod, flashlight) through these and the attach below. Ped inventory component (comp 38) getter by handle;
+# the function right after it starts "56 57 48 83 EC 48", which tells it apart from its twin.
+[[signatures]]
+name = "ped_inventory_comp_get"
+pattern = "89 C8 25 00 00 3E 00 3D 00 00 06 00 75 3A 81 E1 FF FF 01 00 0F AF 0D ?? ?? ?? ?? 48 8B 05 ?? ?? ?? ?? 83 C1 26 0F B7 04 48 48 3D FF FF 00 00 74 17 48 8B 0D ?? ?? ?? ?? 48 0F AF 81 68 02 00 00 48 03 81 60 02 00 00 C3 31 C0 C3 CC CC CC CC CC 56 57 48 83 EC 48"
+resolve = "direct"
+offset = 0
+
+# r1 = fn(u32 class, u64 info, item key*): 0 = the item's class refuses (rva 0xC59A70).
+[[signatures]]
+name = "hand_check_item_class"
+pattern = "56 48 83 EC 20 E8 ?? ?? ?? ?? 48 85 C0 74 1D 48 89 C6 48 8B 00 BA D3 07 D3 4D"
+resolve = "direct"
+offset = 0
+
+# r2 = fn(inventory + 400, item key*): nonzero = the inventory blocks it (rva 0x4FA9560).
+[[signatures]]
+name = "hand_check_inventory_block"
+pattern = "56 57 48 83 EC 28 48 89 CE 48 8B 49 08 4C 8D 05 ?? ?? ?? ??"
+resolve = "direct"
+offset = 0
+
+# r3 = fn(ped, item key*, item+120, 0, 0, opts*): the ped-side check (rva 0x2532380).
+[[signatures]]
+name = "hand_check_ped"
+pattern = "41 57 41 56 41 55 41 54 56 57 55 53 48 81 EC 58 01 00 00 4D 85 C0"
+resolve = "direct"
+offset = 0
+
+# r0 = fn(hands + 16, item key*, 0, opts*): attaches the item to the hand (rva 0x532B80).
+[[signatures]]
+name = "hands_attach_item"
+pattern = "48 83 EC 68 C4 C1 7C 10 01 48 8D 44 24 30 C5 FC 11 00 45 8B 51 20 44 89 50 20 45 8B 51 2C 44 89 50 2C 4D 8B 49 24 4C 89 48 24 49 89 C1"
+resolve = "direct"
+offset = 0
+
+# void fn(PoolSet*, f32 mult, u32 pool_id): one health pool's capacity multiplier (rva 0x1A78BD0,
+# weapon RE follow-up 6). The player's stat callback applies a 0.65 factor that gives pool 1 all
+# of it (x2.6) and pools 2 and 3 nothing, so no health is left above the dead line.
+[[signatures]]
+name = "health_pool_set_multiplier"
+pattern = "41 57 41 56 56 57 53 48 83 EC 60 C5 78 29 44 24 50 C5 F8 29 7C 24 40 C5 F8 29 74 24 30 C5 FA 10 71 38"
+resolve = "direct"
+offset = 0
+
+# fn(ped_vehicle_comp, flags: u64): the game's SetPedOutOfVehicle. With flags 0x4_0004_0038 (the
+# game's own instant warp-out) the exit finishes inside the call. Used before a seated remote ped
+# or its vehicle is deleted.
+[[signatures]]
+name = "ped_set_out_of_vehicle"
+pattern = "41 57 41 56 56 57 53 48 83 EC 40 48 8B 79 08 48 89 CE 49 89 D6 48 83 E7 F0 8B 8F 9C 00 00 00 E8 ?? ?? ?? ?? 48 85 C0 0F 84"
+resolve = "direct"
+offset = 0
+
+# fn(entity, pop_type: u32): the game's own population-type setter (a virtual on every vehicle
+# class). It also keeps the game's per-type counters and mission-entity sets in step. Used to turn
+# an engine car that becomes a server car into a mission car, so the game stops deleting it.
+# Global holding the world entity manager. The manager lists each vehicle made from creation
+# parameters in a fixed table (u32 capacity 100, u32 count, u32 ids[100] at +0x3290) until its
+# post-create step ran; the 101st entry deadlocks the game (found by ReVIved-MP, used by vimp).
+# Site: the vehicle teardown passes it to the table's remove: mov rcx,[rip+mgr]; mov rdx,rsi; call.
+[[signatures]]
+name = "world_entity_mgr"
+pattern = "48 89 F9 E8 ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ?? 48 89 F2 E8 ?? ?? ?? ?? 90 48 81 C4 00 01 00 00"
+resolve = "rip_rel32"
+disp_offset = 11
+instr_end_offset = 15
+
+[[signatures]]
+name = "entity_set_pop_type"
+pattern = "56 57 53 48 83 EC 20 8B 81 E8 00 00 00 41 B8 12 04 00 00 C4 62 38 F7 C0 41 39 D0 0F 84 ?? ?? ?? ?? 25 00 00 38 00 4C 8D 15"
+resolve = "direct"
+offset = 0
+
 [[signatures]]
 name = "veh_set_heading"
 pattern = "56 57 48 83 EC 28 48 89 CE E8 ?? ?? ?? ?? 8B BE 9C 00 00 00 89 F9 E8 ?? ?? ?? ?? 48 85 C0"
@@ -1068,6 +1414,48 @@ name = "task_achieve_heading_ctor"
 pattern = "56 57 53 48 83 EC 40 C5 F8 29 7C 24 30 C5 F8 29 74 24 20 C5 F8 28 F1 48 89 CE 48 BF 00 00 00 00 00 20 00 00 E8 ?? ?? ?? ?? 48 8D 05 ?? ?? ?? ?? 48 8D 8E 18 01 00 00"
 resolve = "direct"
 offset = 0
+
+[[signatures]]
+name = "clip_helper_ctor"
+# standalone ped clip helper: (helper) -> helper
+pattern = "56 48 83 EC 20 48 89 CE E8 ?? ?? ?? ?? 48 8D 05 ?? ?? ?? ?? C5 F8 57 C0 48 89 06 48 C7 46 60 00 00 00 00 C5 FC 11 46 70 80 A6 90 00 00 00 FE 80 A6 94 00 00 00 FC"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "clip_helper_start"
+# (helper, ped, *set, *clip, blend_in, blend_out, flags, filter, auto_insert) -> u8
+pattern = "41 57 41 56 41 55 41 54 56 57 55 53 48 83 EC 68 C5 F8 29 7C 24 50 C5 F8 29 74 24 40 C5 FA 10 BC 24 D8 00 00 00 41 8B 00 85 C0"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "clip_helper_update"
+# (helper), once per tick while a clip is set
+pattern = "56 57 53 48 83 EC 20 48 8B 79 50 48 85 FF 0F 84 ?? ?? ?? ?? F6 87 2C 02 00 00 08 48 8B 71 60 75"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "clip_helper_stop"
+# (helper)
+pattern = "41 56 56 57 55 53 48 83 EC 30 C5 F8 29 74 24 20 48 8B 59 50 48 89 CE 48 8B 49 60 48 85 DB 0F 94 C0"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "clip_set_request"
+# (req, set, 7, 1, 0xFFFF); anchored on its one unique call site
+pattern = "48 8D 8E E8 02 00 00 41 B8 07 00 00 00 41 B1 01 66 C7 44 24 20 FF FF E8 ?? ?? ?? ?? 48 8B 8E E8 02 00 00 E8 ?? ?? ?? ?? 84 C0"
+resolve = "call_rel32"
+call_offset = 23
+
+[[signatures]]
+name = "clip_set_request_ready"
+# (req.handle) -> u8; same call site, second call
+pattern = "48 8D 8E E8 02 00 00 41 B8 07 00 00 00 41 B1 01 66 C7 44 24 20 FF FF E8 ?? ?? ?? ?? 48 8B 8E E8 02 00 00 E8 ?? ?? ?? ?? 84 C0"
+resolve = "call_rel32"
+call_offset = 35
 
 [[signatures]]
 name = "build_heading_packet"
@@ -1670,6 +2058,50 @@ resolve = "rip_rel32"
 disp_offset = 27
 instr_end_offset = 31
 
+[[signatures]]
+name = "g_input_device_mgr"
+# pad update: mov edx,[rcx+2Ch] ; lea rcx,[g_input_device_mgr] ; call get_user_devices
+pattern = "8B 51 2C 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? C4 41 30 57 C9"
+resolve = "rip_rel32"
+disp_offset = 6
+instr_end_offset = 10
+
+[[signatures]]
+name = "fn_input_device_entry_copy"
+# (dst_entry, src_entry): copy + AddRef
+pattern = "56 48 83 EC 20 C5 FC 10 02 48 89 CE C5 FC 11 01 48 8B 4A 20 48 89 4E 20 48 85 C9 74 09 48 8B 01 C5 F8 77 FF 50 08"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "fn_input_mgr_detach_device"
+# (mgr, entry)
+pattern = "41 56 56 57 53 48 83 EC 28 48 89 CF 48 83 C1 28 48 89 D6 E8 ?? ?? ?? ?? 48 8D 8F C8 00 00 00 48 89 F2 E8"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "fn_input_user_attach_device"
+# (user_slot, entry)
+pattern = "56 57 48 83 EC 28 48 89 D7 48 89 CE E8 ?? ?? ?? ?? 84 C0 75 1F C5 F8 57 C0 48 8D 4E 20 48 89 FA C5 FC 11 46 78"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "fn_input_mgr_lock"
+# called with mgr+0x5d0
+pattern = "48 8D B1 D0 05 00 00 48 89 CF 89 D3 48 89 F1 E8 ?? ?? ?? ?? 83 FB 03 77"
+resolve = "rip_rel32"
+disp_offset = 16
+instr_end_offset = 20
+
+[[signatures]]
+name = "fn_input_mgr_unlock"
+# called with mgr+0x5d0
+pattern = "83 7F 24 00 75 02 31 FF 48 89 F1 E8 ?? ?? ?? ?? 48 89 F8 48 83 C4 20 5B 5F 5E C3"
+resolve = "rip_rel32"
+disp_offset = 12
+instr_end_offset = 16
 # ---------------------------------------------------------------------------
 # V3 Local Player Model Swap Async Streaming Bypass — 2/2 PE-verified 1/1
 # ---------------------------------------------------------------------------
@@ -1711,6 +2143,27 @@ offset = 0
 [[signatures]]
 name = "metaped_is_asset_resident"
 pattern = "56 57 48 83 EC 28 48 89 CE 48 8D 7C 24 20 48 89 F9 48 89 F2 E8 ?? ?? ?? ?? 8A 56 0A 48 89 F9 E8 ?? ?? ?? ??"
+resolve = "direct"
+offset = 0
+
+# Global pointer to the game's MetaPed asset entry list (rva 0x78A94E8; 1,300 entries of 1,152
+# bytes). Read from the find-or-create in the asset request (rva 0xB46C63). The game never gives
+# entries back during a session and asserts (closes) when the list is full, so the wardrobe stops
+# loading new pieces just before that. Layout: +0x0C capacity (u32), +0x10 live count (i32).
+[[signatures]]
+name = "metaped_asset_entry_pool"
+pattern = "79 D7 D1 45 85 D2 0F 84 ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ?? 49 B8 00 00 00 00 FF FF FF FF 48 8B 41 20"
+resolve = "rip_rel32"
+disp_offset = 15
+instr_end_offset = 19
+
+# Drops one asset request made through metaped_request_asset (rva 0xC3C670, 45 game callers).
+# Takes the same 16-byte key; byte 10 picks the requester list, as in the request. The game
+# requests, waits until resident, applies and then releases at once (rva 0xCFB250). Without the
+# release the entry is never freed and the entry list above runs full.
+[[signatures]]
+name = "metaped_release_asset"
+pattern = "56 57 53 48 83 EC 30 83 39 00 0F 84 ?? ?? ?? ?? 48 89 CE 48 8D 4C 24 28 48 89 F2 E8 ?? ?? ?? ?? 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 8B 15 ?? ?? ?? ?? 85 D2 0F 84"
 resolve = "direct"
 offset = 0
 
@@ -1781,6 +2234,30 @@ resolve = "direct"
 offset = 0
 
 [[signatures]]
+name = "outfit_coll_insert_item"
+pattern = "41 57 41 56 41 55 41 54 56 57 55 53 48 83 EC 28 48 89 CE 48 8D 0D ?? ?? ?? ?? 44 89 CB 44 89 C5"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "outfit_coll_is_valid"
+pattern = "56 48 83 EC 30 89 CE 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 89 F1 E8 ?? ?? ?? ?? 48 85 C0 74 48 80 78 7C 00"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "outfit_coll_try_release"
+pattern = "41 57 41 56 56 57 55 53 31 C0 66 83 F9 FF 0F 84 ?? ?? ?? ?? 66 83 3D ?? ?? ?? ?? ?? 0F 84"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "outfit_coll_destroy"
+pattern = "56 48 83 EC 20 89 CE 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 89 F1 E8 ?? ?? ?? ?? 48 85 C0 74 07 89 F1"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
 name = "body_entity_from_ecs_id"
 pattern = "48 83 EC 28 E8 17 00 00 00 48 85 C0 74 09 48 8B 40 30 48 83 C4 28 C3 31 C0 EB F7 CC CC CC CC CC B8 11 05 00"
 resolve = "direct"
@@ -1840,5 +2317,265 @@ offset = 0
 [[signatures]]
 name = "skel_get_bone_world_rot"
 pattern = "56 57 48 81 EC 98 00 00 00 C5 78 29 8C 24 80 00 00 00 C5 78 29 44 24 70 C5 F8 29 7C 24 60 C5 F8 29 74 24 50 48 89 D6 48 89 CF 41 83 F8 FF 0F 84 27 02 00 00 48 63 8F D8 01 00 00"
+resolve = "direct"
+offset = 0
+# ---------------------------------------------------------------------------
+# Locomotion archetype group (Jason / Lucia movement for MP peds) (PE-verified 1/1)
+# ---------------------------------------------------------------------------
+
+[[signatures]]
+name = "ped_comp_loco_archetype_get"
+pattern = "89 C8 25 00 00 3E 00 3D 00 00 06 00 75 23 81 E1 FF FF 01 00 0F AF 0D ?? ?? ?? ?? 48 8B 05 ?? ?? ?? ?? 83 C1 21 0F B7 04 48 48 3D FF FF 00 00 75 03 31 C0 C3"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "loco_archetype_group_find"
+pattern = "8B B8 10 01 00 00 85 FF 74 15 89 F9 E8 ?? ?? ?? ?? 48 85 C0 74 09 48 85 F6 74 06 89 3E"
+resolve = "call_rel32"
+call_offset = 12
+
+# ---------------------------------------------------------------------------
+# MetaPed model outfit preset list (pins the starting look instead of a random preset)
+# fn(model_key: u64) -> *const OutfitList (+0x04 u32 count, +0x08 ptr entries of 0x20 bytes)
+# ---------------------------------------------------------------------------
+[[signatures]]
+name = "metaped_model_outfit_list"
+pattern = "56 57 53 48 83 EC 20 48 8B 3D ?? ?? ?? ?? 48 85 FF 0F 94 C0 48 85 C9 0F 94 C2 08 C2 0F 85 ?? ?? ?? ?? 31 D2 45 31 C0 31 F6 E8"
+resolve = "direct"
+offset = 0
+# ---------------------------------------------------------------------------
+# Engine revive (downed players get up cleanly after being engine-dead)
+# fn(this_unused, ped) -> *mut Task (get-up task, caller gives or deletes)
+# ---------------------------------------------------------------------------
+[[signatures]]
+name = "ped_revive_response"
+pattern = "56 57 53 48 83 EC 20 8B BA 9C 00 00 00 48 89 D6 89 F9 E8 ?? ?? ?? ?? 89 F9 48 89 C3 E8 ?? ?? ?? ??"
+resolve = "direct"
+offset = 0
+# ---------------------------------------------------------------------------
+# Ragdoll request (keeps a downed player lying on the floor)
+# fn(ped_handle: u32, min_ms: i32, max_ms: i32, flags: u8) -> *mut u8
+# ---------------------------------------------------------------------------
+[[signatures]]
+name = "ped_ragdoll_request"
+pattern = "56 57 53 48 83 EC 30 44 89 CB 44 89 C6 89 D7 E8 ?? ?? ?? ?? 48 85 C0 74 19 C5 FA 10 1D ?? ?? ?? ??"
+resolve = "direct"
+offset = 0
+
+# ---------------------------------------------------------------------------
+# Custom content (resource stream/ folders): fiDevice mount + loose-file streaming registrar.
+# From the custom-content RE handover (2026-11-23 build); the remaining handover signatures
+# (extra content packs, data files, archetypes, RPF signature check) are for later phases.
+# ---------------------------------------------------------------------------
+[[signatures]]
+# fiDevice* GetDevice(const char* path, bool allowRoot)
+name = "fi_device_get_device"
+pattern = "56 57 53 48 83 EC 30 89 D3 48 89 CE E8 ?? ?? ?? ?? 8A 0E"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+# fiDeviceRelative* ctor(void* mem /*0x118 bytes*/)
+name = "fi_device_relative_ctor"
+# Four functions share this body; the next function's prologue (sub rsp, 0x140) picks ours.
+pattern = "56 48 83 EC 20 48 89 CE E8 ?? ?? ?? ?? 48 8D 05 ?? ?? ?? ?? 48 89 06 48 C7 46 08 00 00 00 00 48 89 F0 48 83 C4 20 5E C3 CC CC CC CC CC CC CC CC 48 89 C8 48 8D 15 ?? ?? ?? ?? 48 89 10 C3 CC CC 56 57 53 48 81 EC 40 01"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+# void Init(this, const char* path, bool readOnly, fiDevice* parentOrNull)
+name = "fi_device_relative_init"
+pattern = "41 56 56 57 53 48 81 EC 38 01 00 00 4C 89 CF 44 89 C3"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+# bool MountAs(this, const char* prefix)
+name = "fi_device_relative_mount_as"
+pattern = "56 57 53 48 83 EC 20 44 8A 81 14 01 00 00"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+# &table.data; table { u32 cap; u32 count; Entry* data; }
+name = "g_fi_mount_table_data"
+pattern = "4C 8B 3D ?? ?? ?? ?? 44 89 F5 49 89 F5"
+resolve = "rip_rel32"
+disp_offset = 3
+instr_end_offset = 7
+
+[[signatures]]
+# void (u32* outStrIndex, const char* fullPath)
+name = "str_register_individual_file"
+pattern = "56 57 53 48 83 EC 20 48 89 CE 48 89 D7 48 89 D1 B2 01 E8 ?? ?? ?? ?? 48 85 C0"
+resolve = "direct"
+offset = 0
+
+# fn(flag_index: i32, on: u8): one audio flag counter (on adds one, off removes one). Index 7 is
+# PoliceScannerDisabled: call (7, 1) once to mute the police scanner and dispatch reports.
+[[signatures]]
+name = "audio_set_flag"
+pattern = "48 63 C1 4C 8D 05 ?? ?? ?? ?? 45 8B 8C 80 3C 6E 00 00"
+resolve = "direct"
+offset = 0
+
+# fn(level: i32): the most wanted stars a player can get. The engine sets 6 again on each start.
+[[signatures]]
+name = "set_max_wanted_level"
+pattern = "56 57 48 83 EC 28 89 0D ?? ?? ?? ?? 83 F9 06 7C ?? 8B 0D"
+resolve = "direct"
+offset = 0
+
+# fn(ped, level: i32, u8, u8, u8): a ped's wanted level; level 0 clears it.
+[[signatures]]
+name = "ped_set_wanted_level"
+pattern = "41 57 41 56 41 55 41 54 56 57 55 53 48 81 EC D8 01 00 00 48 89 CE 85 D2"
+resolve = "direct"
+offset = 0
+
+# Global camGameplayDirector*. Its u32 at +0xA7C counts milliseconds without input; past the limit the
+# game cuts to the idle cinematic zoom (blurred close-up). Written to 0 every frame.
+[[signatures]]
+name = "g_gameplay_camera_director"
+pattern = "48 8B 0D ?? ?? ?? ?? 48 85 C9 74 0C 48 8D 15 A1 2D C2 05"
+resolve = "rip_rel32"
+disp_offset = 3
+instr_end_offset = 7
+
+# fn(ped_handle: u32) -> *mut AnimComp (0 when none). The animation network is at +0x40.
+[[signatures]]
+name = "ped_get_anim_comp"
+pattern = "89 C8 25 00 00 3E 00 3D 00 00 06 00 75 3A 81 E1 FF FF 01 00 0F AF 0D ?? ?? ?? ?? 48 8B 05 ?? ?? ?? ?? 83 C1 0C"
+resolve = "direct"
+offset = 0
+
+# fn(net, param_hash: u32, value: *const u32, flags: u16): sets a hash parameter on an animation
+# network. Reached through its unique call site in the engine's movement-context setter.
+[[signatures]]
+name = "anim_net_set_hash_param"
+pattern = "BA DE A4 CE EA 48 89 D9 66 41 B9 00 80 41 89 28 E8 ?? ?? ?? ??"
+resolve = "call_rel32"
+call_offset = 16
+
+# fn(net, out: *mut u32, param_hash: u32) -> u8: reads a hash parameter of an animation network.
+[[signatures]]
+name = "anim_net_get_hash_param"
+pattern = "41 57 41 56 41 55 41 54 56 57 55 53 48 83 EC 38 48 89 54 24 28 4C 89 C3 49 89 CE 48 BD 00 00 00 00 FF FF FF FF 48 8D B9 70 40 00 00"
+resolve = "direct"
+offset = 0
+
+# fn(entity_id: u32) -> *mut PhysicalComp: an entity's physical component by its id (+0x9C); the
+# lookup the velocity natives use.
+[[signatures]]
+name = "physical_comp_by_id"
+pattern = "B8 11 05 00 00 48 8D 15 ?? ?? ?? ?? C4 E2 78 F7 C1 4C 69 C0 38 02 00 00 41 8B 44 10 14 85 C0 74 ?? 4C 01 C2 44 0F B6 42 66"
+resolve = "direct"
+offset = 0
+
+# fn(comp, vel: *const [f32; 4]): sets a physical's velocity (body when simulated, then vtable +0x148).
+[[signatures]]
+name = "physical_set_velocity"
+pattern = "56 57 48 83 EC 48 48 8B 41 08 48 89 CE 48 89 D7 48 83 E0 F0 48 8B 48 38 48 85 C9 74 ?? 83 79 10 00 74 ?? C5 F8 28 07 48 8D 54 24 30 C5 F8 29 02 E8 ?? ?? ?? ?? C5 F8 28 07 48 8D 54 24 20 48 89 F1 C5 F8 29 02 48 8B 06 FF 90 48 01 00 00"
+resolve = "direct"
+offset = 0
+
+# fn(comp, spin: *const [f32; 4]): sets a physical's angular velocity (vtable +0x150).
+[[signatures]]
+name = "physical_set_angular_velocity"
+pattern = "56 57 48 83 EC 48 48 8B 41 08 48 89 CE 48 89 D7 48 83 E0 F0 48 8B 48 38 48 85 C9 74 ?? 83 79 10 00 74 ?? C5 F8 28 07 48 8D 54 24 30 C5 F8 29 02 E8 ?? ?? ?? ?? C5 F8 28 07 48 8D 54 24 20 48 89 F1 C5 F8 29 02 48 8B 06 FF 90 50 01 00 00"
+resolve = "direct"
+offset = 0
+
+# fn(body, reason) -> collider: wakes a physics body (the engine's own wake before a velocity
+# change) and returns its collider, null when the wake was refused or only queued.
+[[signatures]]
+name = "phys_activate_get_collider"
+pattern = "56 48 83 EC 20 48 89 CE E8 ?? ?? ?? ?? 48 8B 46 20 48 83 C4 20"
+resolve = "direct"
+offset = 0
+
+# fn(hash: u32, info: *mut [u8; 0x20]) -> u32: starts a loaded script program as a thread; the
+# thread id, 0 when the program is not loaded or its thread reset failed.
+[[signatures]]
+name = "script_start_by_hash"
+pattern = "56 48 83 EC 20 4C 8B 05 ?? ?? ?? ?? 48 89 D6"
+resolve = "direct"
+offset = 0
+
+# fn(stream_base: u32, out: *mut u32, module_index: u32): a script program's streaming index
+# (from the engine's own script request path).
+[[signatures]]
+name = "script_stream_index"
+pattern = "48 8D 74 24 2C 48 89 F2 E8 ?? ?? ?? ?? 8B 0E 66 BA 28 00 41 B8 01 00 00 00 E8 ?? ?? ?? ??"
+resolve = "call_rel32"
+call_offset = 8
+
+# fn(stream_index: u32, flags: u32 /*0x28*/, 1): requests a streamed file (the same call site).
+[[signatures]]
+name = "script_stream_request"
+pattern = "48 8D 74 24 2C 48 89 F2 E8 ?? ?? ?? ?? 8B 0E 66 BA 28 00 41 B8 01 00 00 00 E8 ?? ?? ?? ??"
+resolve = "call_rel32"
+call_offset = 25
+
+# fn(app_hash: u32, entry_hash: u32) -> u32: launches a UI app through the app manager; 0 on
+# success. Used by the weapon wheel probe (`hud_quick_select`, 0x2C790E9C; AMERICASM_WHEEL_LAUNCH).
+[[signatures]]
+name = "ui_app_launch"
+pattern = "41 56 56 57 53 48 83 EC 48 89 D3 89 CE"
+resolve = "direct"
+offset = 0
+
+# Script program hash map: entries pointer {hash, index, next} (12 bytes); buckets pointer at
+# +0x10, bucket count (u32) at +0x18; the script module object starts 0x80 before it.
+[[signatures]]
+name = "script_program_map"
+pattern = "4C 8B 2D ?? ?? ?? ?? 49 01 C6 31 F6"
+resolve = "rip_rel32"
+disp_offset = 3
+instr_end_offset = 7
+
+# Script thread array: pointer to thread* slots, u16 count at +8. Thread: +0x2B8 program hash,
+# +0x344 state, +0x348 id.
+[[signatures]]
+name = "script_thread_array"
+pattern = "48 8B 05 ?? ?? ?? ?? 48 8B 0C F0 83 B9 48 03 00 00 00"
+resolve = "rip_rel32"
+disp_offset = 3
+instr_end_offset = 7
+
+# The static reason block the engine passes with that wake for a velocity change.
+[[signatures]]
+name = "phys_activate_reason_default"
+pattern = "48 8D 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8B 8B 9C 00 00 00"
+resolve = "rip_rel32"
+disp_offset = 3
+instr_end_offset = 7
+
+# Call in the camera manager update that publishes the final camFrame* (rcx) to the global
+# rendered frame. The Creator camera is written here so the whole game agrees on the camera.
+[[signatures]]
+name = "cam_publish_frame_site"
+pattern = "C5 FA 10 47 5C C5 F8 2E 05 ?? ?? ?? ?? 0F 82 ?? ?? ?? ?? 48 8D 8C 24 ?? ?? ?? ?? E8 ?? ?? ?? ??"
+resolve = "direct"
+offset = 27
+
+# Engine line probe, for world markers behind walls (script RE thread, 2026-12-11).
+[[signatures]]
+name = "shape_probe_init_line"
+# The call at +0x78 inside the game's own clear-line check (rva 0x24A7CA0).
+pattern = "56 57 53 48 81 EC E0 0D 00 00 C5 F8 29 BC 24 D0 0D 00 00 C5 F8 29 B4 24 C0 0D 00 00 C5 F8 28 02"
+resolve = "call_rel32"
+call_offset = 120
+
+[[signatures]]
+name = "shape_probe_run"
+pattern = "55 56 57 53 48 81 EC 28 06 00 00 48 8D AC 24 80 00 00 00"
+resolve = "direct"
+offset = 0
+
+[[signatures]]
+name = "shape_probe_release"
+pattern = "56 48 83 EC 20 48 8B 01 0F B6 40 1E"
 resolve = "direct"
 offset = 0

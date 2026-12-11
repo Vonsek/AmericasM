@@ -17,6 +17,8 @@ americasm-script-lua.workspace = true
 americasm-script-wasm.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
+getrandom.workspace = true
+sha2 = "0.10"
 clap.workspace = true
 rusqlite = { version = "0.32", features = ["bundled"] }
 tracing.workspace = true

@@ -322,7 +322,10 @@ exports.register("double", (x) => x * 10);
     )
     .unwrap();
     let js_diff = rm.restart("js_logic").unwrap();
-    assert!(!js_diff.modified.is_empty(), "expected BLAKE3 diff on JS hot-reload");
+    assert!(
+        !js_diff.modified.is_empty(),
+        "expected BLAKE3 diff on JS hot-reload"
+    );
     assert_eq!(
         rm.call_export("wasm_calc", "call_js_double", vec![ScriptValue::Int(9)])
             .unwrap(),
@@ -332,7 +335,10 @@ exports.register("double", (x) => x * 10);
     // Hot-reload WASM independently (change bonus from 0 -> 5)!
     fs::write(wasm_dir.join("calc.wasm"), build_wasm_calc_module(5)).unwrap();
     let wasm_diff = rm.restart("wasm_calc").unwrap();
-    assert!(!wasm_diff.modified.is_empty(), "expected BLAKE3 diff on WASM hot-reload");
+    assert!(
+        !wasm_diff.modified.is_empty(),
+        "expected BLAKE3 diff on WASM hot-reload"
+    );
     assert_eq!(
         rm.call_export(
             "wasm_calc",
@@ -379,11 +385,19 @@ server = ["calc.wasm"]
     assert_eq!(discovered, 1, "manifest errors: {errs:?}");
     rm.start("wasm_calc").unwrap();
     let boot = rm.drain_flush();
-    assert!(boot.logs.iter().any(|(r, m)| r == "wasm_calc" && m == "wasm_started"));
+    assert!(
+        boot.logs
+            .iter()
+            .any(|(r, m)| r == "wasm_calc" && m == "wasm_started")
+    );
 
     // A player spoofing the lifecycle event must not re-run `on_resource_start`.
-    rm.dispatch_client_net_event(americasm_proto::PlayerId(1), "onResourceStart", b"wasm_calc")
-        .unwrap();
+    rm.dispatch_client_net_event(
+        americasm_proto::PlayerId(1),
+        "onResourceStart",
+        b"wasm_calc",
+    )
+    .unwrap();
     let after = rm.drain_flush();
     assert!(
         !after.logs.iter().any(|(_, m)| m == "wasm_started"),

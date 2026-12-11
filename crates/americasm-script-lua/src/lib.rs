@@ -24,17 +24,19 @@ use americasm_proto::{
     ShopZone,
 };
 use americasm_resources::ResourceBundle;
+use americasm_scripting::mysql_compat::{self, MYSQL_SHARED_RESOURCE, MySqlParams, MySqlVerb};
 use americasm_scripting::{
-    AceEngine, CONVAR_GAMETYPE, CONVAR_MAPNAME, CapabilitiesManifest, CapabilityPolicy,
-    ClientWorldOp, ConVarScope, ConVarStore, DEFAULT_RPC_TIMEOUT_MS, DbBridge, DbRow, DbValue,
-    DeferralAction, DeferralKind, DisposalReport, EVENT_RPC_REQUEST, EVENT_RPC_RESPONSE,
-    EconomyBridge, EntityOrphanMode, HttpBridge, InMemoryKvpStore, KvpBridge, KvpFindHandleTable,
-    KvpValue, LocalPlayerSnapshot, MAX_BLIPS_PER_RESOURCE, MAX_DB_CELL_BYTES, MAX_DB_PARAMS,
-    MAX_MARKERS_PER_RESOURCE, MAX_RPC_TIMEOUT_MS, MAX_WORLD_TEXTS_PER_RESOURCE, OutboundEvent,
-    RESERVED_SYSTEM_EVENT_PREFIX, ResourceCapability, ResourceMetrics, RoutingBucketOp,
-    ScriptError, ScriptEvent, ScriptHostApi, ScriptRuntime, ScriptSide, ScriptValue, ServerWorldOp,
-    SpawnServerPedOpts, SpawnVehicleOpts, SpawnWorldPropOpts, normalize_control_name,
-    resource_db_table_prefix, validate_convar_key, validate_economy_account_name, validate_resource_sql,
+    AceEngine, AppearancePatch, CONVAR_GAMETYPE, CONVAR_MAPNAME, CapabilitiesManifest,
+    CapabilityPolicy, ClientWorldOp, ConVarScope, ConVarStore, DEFAULT_RPC_TIMEOUT_MS, DbBridge,
+    DbRow, DbValue, DeferralAction, DeferralKind, DisposalReport, EVENT_RPC_REQUEST,
+    EVENT_RPC_RESPONSE, EconomyBridge, EntityOrphanMode, HttpBridge, InMemoryKvpStore, KvpBridge,
+    KvpFindHandleTable, KvpValue, LocalPlayerSnapshot, MAX_BLIPS_PER_RESOURCE, MAX_DB_CELL_BYTES,
+    MAX_DB_PARAMS, MAX_MARKERS_PER_RESOURCE, MAX_RPC_TIMEOUT_MS, MAX_WORLD_TEXTS_PER_RESOURCE,
+    OutboundEvent, RESERVED_SYSTEM_EVENT_PREFIX, ResourceCapability, ResourceMetrics,
+    RoutingBucketOp, ScriptError, ScriptEvent, ScriptHostApi, ScriptRuntime, ScriptSide,
+    ScriptValue, ServerWorldOp, SpawnServerPedOpts, SpawnVehicleOpts, SpawnWorldPropOpts,
+    normalize_control_name, resource_db_table_prefix, validate_convar_key,
+    validate_economy_account_name, validate_resource_sql,
 };
 use mlua::{Function, Lua, MultiValue, RegistryKey, Table, Thread, ThreadStatus, Value};
 
@@ -244,6 +246,10 @@ impl Drop for ExportDepthGuard {
     }
 }
 
+/// Host probe for the topmost ground surface at `(x, y)` (client `GetGroundZAt`), called on the
+/// thread that runs the VM.
+pub type GroundProbe = Arc<dyn Fn(f32, f32) -> Option<f32> + Send + Sync>;
+
 struct BridgeState {
     // Snapshot of host state refreshed before every VM entry:
     player_count: usize,
@@ -254,6 +260,8 @@ struct BridgeState {
     player_healths: HashMap<PlayerId, f32>,
     player_in_vehicle: HashSet<PlayerId>,
     player_buckets: HashMap<PlayerId, u32>,
+    /// Current owner of each server-tracked entity (net ID -> player), for `NetworkGetEntityOwner`.
+    entity_owners: HashMap<u32, PlayerId>,
     local_player: Option<LocalPlayerSnapshot>,
     shop_zones: Arc<[ShopZone]>,
     shop_zones_version: Option<u64>,
@@ -272,6 +280,7 @@ struct BridgeState {
     http_bridge: Option<Arc<dyn HttpBridge>>,
     economy_bridge: Option<Arc<dyn EconomyBridge>>,
     kvp_bridge: Arc<dyn KvpBridge>,
+    ground_probe: Option<GroundProbe>,
     kvp_find_handles: KvpFindHandleTable,
     ace_engine: Arc<Mutex<AceEngine>>,
     capability_policy: CapabilityPolicy,
@@ -316,6 +325,7 @@ impl Default for BridgeState {
             player_healths: HashMap::new(),
             player_in_vehicle: HashSet::new(),
             player_buckets: HashMap::new(),
+            entity_owners: HashMap::new(),
             local_player: None,
             shop_zones: Arc::from([]),
             shop_zones_version: None,
@@ -334,6 +344,7 @@ impl Default for BridgeState {
             http_bridge: None,
             economy_bridge: None,
             kvp_bridge: Arc::new(InMemoryKvpStore::default()),
+            ground_probe: None,
             kvp_find_handles: KvpFindHandleTable::new(),
             ace_engine: Arc::new(Mutex::new(AceEngine::new())),
             capability_policy: CapabilityPolicy::default(),
@@ -716,9 +727,8 @@ impl BridgeState {
                     text,
                     max_dist,
                 } => {
-                    let _ = host.register_world_text_with_id(
-                        &resource, id, pos, &text, max_dist,
-                    )?;
+                    let _ =
+                        host.register_world_text_with_id(&resource, id, pos, &text, max_dist)?;
                 }
                 WorldTextOp::Remove { resource, id } => {
                     let _ = host.remove_world_text(&resource, id);
@@ -740,6 +750,9 @@ impl BridgeState {
                 }
                 ClientWorldOp::SubmitShopAppearance(req) => {
                     let _ = host.submit_shop_appearance(&res, req)?;
+                }
+                ClientWorldOp::SelectWeapon { item } => {
+                    let _ = host.select_weapon(&res, item)?;
                 }
             }
         }
@@ -764,6 +777,13 @@ impl BridgeState {
             match op {
                 ServerWorldOp::RevivePlayer { target_id, health } => {
                     let _ = host.revive_player(&res, target_id, health)?;
+                }
+                ServerWorldOp::TeleportPlayer {
+                    target_id,
+                    pos,
+                    heading,
+                } => {
+                    let _ = host.teleport_player(&res, target_id, pos, heading)?;
                 }
                 ServerWorldOp::DropPlayer { target_id, reason } => {
                     let _ = host.drop_player(&res, target_id, &reason)?;
@@ -839,6 +859,9 @@ impl BridgeState {
                 }
                 ServerWorldOp::SetEntityOrphanMode { net_id, mode } => {
                     host.set_entity_orphan_mode(&res, net_id, mode)?;
+                }
+                ServerWorldOp::SetPlayerAppearance { target_id, patch } => {
+                    let _ = host.set_player_appearance(&res, target_id, patch)?;
                 }
             }
         }
@@ -1074,6 +1097,11 @@ impl LuaScriptRuntime {
             bridge.unwrap_or_else(|| Arc::new(InMemoryKvpStore::default()));
     }
 
+    /// Attaches (or clears) the host's ground probe behind client `GetGroundZAt`.
+    pub fn set_ground_probe(&self, probe: Option<GroundProbe>) {
+        self.bridge.lock().expect("bridge lock").ground_probe = probe;
+    }
+
     /// Attaches (or clears) an SSRF-safe outbound [`HttpBridge`] for server-side `PerformHttpRequest`.
     pub fn set_http_bridge(&self, bridge: Option<Arc<dyn HttpBridge>>) {
         self.bridge.lock().expect("bridge lock").http_bridge = bridge;
@@ -1143,7 +1171,11 @@ impl LuaScriptRuntime {
                     resource.as_ref() != name
                 }
             });
-            let _ = br.ace_engine.lock().expect("ace lock").revoke_resource(name);
+            let _ = br
+                .ace_engine
+                .lock()
+                .expect("ace lock")
+                .revoke_resource(name);
         }
         if let Some(h) = host {
             let _ = h.dispose_resource(name);
@@ -1173,7 +1205,11 @@ impl LuaScriptRuntime {
             br.world_texts.retain(|_, owner| owner.as_ref() != name);
             br.kvp_find_handles.clear_resource(name);
             br.resource_caps.remove(name);
-            let _ = br.ace_engine.lock().expect("ace lock").revoke_resource(name);
+            let _ = br
+                .ace_engine
+                .lock()
+                .expect("ace lock")
+                .revoke_resource(name);
         }
         Ok(host.dispose_resource(name))
     }
@@ -1219,8 +1255,13 @@ impl LuaScriptRuntime {
 
     /// Returns `true` if any loaded resource VM has a handler registered for `name`.
     pub fn has_event_handler(&self, name: &str) -> bool {
-        let vms: Vec<Arc<Mutex<ResourceVm>>> =
-            self.vms.lock().expect("vms lock").values().cloned().collect();
+        let vms: Vec<Arc<Mutex<ResourceVm>>> = self
+            .vms
+            .lock()
+            .expect("vms lock")
+            .values()
+            .cloned()
+            .collect();
         vms.iter().any(|vm_arc| {
             let vm = vm_arc.lock().expect("vm lock");
             let reg = vm.regs.lock().expect("local reg lock");
@@ -1298,12 +1339,7 @@ impl LuaScriptRuntime {
         }
         for (target, old_map) in &old_cache {
             for (k, (_, was_rep)) in old_map {
-                if *was_rep
-                    && !br
-                        .bag_cache
-                        .get(target)
-                        .is_some_and(|m| m.contains_key(k))
-                {
+                if *was_rep && !br.bag_cache.get(target).is_some_and(|m| m.contains_key(k)) {
                     br.record_bag_change(*target, k, BagValue::Null, true);
                 }
             }
@@ -1314,6 +1350,11 @@ impl LuaScriptRuntime {
     /// Updates cached player routing buckets for synchronous `GetPlayerRoutingBucket` reads.
     pub fn sync_routing_buckets(&self, buckets: HashMap<PlayerId, u32>) {
         self.bridge.lock().expect("bridge lock").player_buckets = buckets;
+    }
+
+    /// Updates the cached entity owners (net ID -> player) read by `NetworkGetEntityOwner`.
+    pub fn sync_entity_owners(&self, owners: HashMap<u32, PlayerId>) {
+        self.bridge.lock().expect("bridge lock").entity_owners = owners;
     }
 
     /// Updates cached connected player cryptographic `cta:<hex>` identities for `GetPlayerIdentifier`.
@@ -1511,7 +1552,11 @@ impl LuaScriptRuntime {
             globals.set(
                 "GetInvokingResource",
                 lua.create_function(move |_, ()| {
-                    Ok(regs.lock().expect("local reg lock").invoking_resource.clone())
+                    Ok(regs
+                        .lock()
+                        .expect("local reg lock")
+                        .invoking_resource
+                        .clone())
                 })?,
             )?;
         }
@@ -2253,6 +2298,75 @@ impl LuaScriptRuntime {
                 })?,
             )?;
         }
+        // `GetPlayers()` -> FiveM-style array of player id strings, ascending.
+        {
+            let bridge = self.bridge.clone();
+            globals.set(
+                "GetPlayers",
+                lua.create_function(move |lua, ()| {
+                    let mut ids: Vec<u16> = {
+                        let br = bridge.lock().expect("bridge lock");
+                        let mut ids: Vec<u16> = br.player_positions.keys().map(|p| p.0).collect();
+                        if let Some(local) = &br.local_player
+                            && !ids.contains(&local.player_id.0)
+                        {
+                            ids.push(local.player_id.0);
+                        }
+                        ids
+                    };
+                    ids.retain(|&id| PlayerId(id).is_valid());
+                    ids.sort_unstable();
+                    let tbl = lua.create_table_with_capacity(ids.len(), 0)?;
+                    for (idx, id) in ids.iter().enumerate() {
+                        tbl.set(idx + 1, id.to_string())?;
+                    }
+                    Ok(tbl)
+                })?,
+            )?;
+        }
+        // `GetLocalPlayerServerId()` -> this client's server player id (nil before join).
+        {
+            let bridge = self.bridge.clone();
+            globals.set(
+                "GetLocalPlayerServerId",
+                lua.create_function(move |_, ()| {
+                    Ok(bridge
+                        .lock()
+                        .expect("bridge lock")
+                        .local_player
+                        .as_ref()
+                        .map(|l| i64::from(l.player_id.0)))
+                })?,
+            )?;
+        }
+        // `GetResourceState(name)` -> "started" for loaded resources, else "missing".
+        {
+            let vms = self.vms.clone();
+            let own = resource_name.to_owned();
+            globals.set(
+                "GetResourceState",
+                lua.create_function(move |_, name: String| {
+                    let loaded = name == own || vms.lock().expect("vms lock").contains_key(&name);
+                    Ok(if loaded { "started" } else { "missing" })
+                })?,
+            )?;
+        }
+        // `GetGroundZAt(x, y)` -> the topmost ground surface's z (indoors: the roof), or nil
+        // where the world is not loaded or no probe is attached (server side).
+        {
+            let bridge = self.bridge.clone();
+            globals.set(
+                "GetGroundZAt",
+                lua.create_function(move |_, (x, y): (f64, f64)| {
+                    let probe = bridge.lock().expect("bridge lock").ground_probe.clone();
+                    let (x, y) = (x as f32, y as f32);
+                    if !x.is_finite() || !y.is_finite() {
+                        return Ok(None);
+                    }
+                    Ok(probe.and_then(|f| f(x, y)).map(f64::from))
+                })?,
+            )?;
+        }
         {
             let bridge = self.bridge.clone();
             globals.set(
@@ -2365,6 +2479,76 @@ impl LuaScriptRuntime {
                         tbl.set(idx + 1, entry)?;
                     }
                     Ok(tbl)
+                })?,
+            )?;
+        }
+        {
+            let bridge = self.bridge.clone();
+            globals.set(
+                "GetOwnedWeapons",
+                lua.create_function(move |lua, ()| {
+                    let (weapons, held) = bridge
+                        .lock()
+                        .expect("bridge lock")
+                        .local_player
+                        .as_ref()
+                        .map(|l| (l.weapons.clone(), l.held_weapon))
+                        .unwrap_or_default();
+                    let tbl = lua.create_table_with_capacity(weapons.len(), 0)?;
+                    for (idx, w) in weapons.iter().enumerate() {
+                        let entry = lua.create_table_with_capacity(0, 4)?;
+                        entry.set("hash", i64::from(w.hash))?;
+                        entry.set("group", w.group.as_str())?;
+                        entry.set("label", w.label.as_str())?;
+                        entry.set("held", held != 0 && w.hash == held)?;
+                        tbl.set(idx + 1, entry)?;
+                    }
+                    Ok(tbl)
+                })?,
+            )?;
+        }
+        {
+            let bridge = self.bridge.clone();
+            globals.set(
+                "GetSelectedWeapon",
+                lua.create_function(move |_, ()| {
+                    Ok(i64::from(
+                        bridge
+                            .lock()
+                            .expect("bridge lock")
+                            .local_player
+                            .as_ref()
+                            .map_or(0, |l| l.held_weapon),
+                    ))
+                })?,
+            )?;
+        }
+        {
+            let res = Arc::clone(&res_arc);
+            let bridge = self.bridge.clone();
+            globals.set(
+                "SelectWeapon",
+                lua.create_function(move |_, raw: Value| {
+                    let item = match raw {
+                        Value::Nil => 0,
+                        other => match parse_lua_hash_u32(other) {
+                            Some(h) => h,
+                            None => return Ok(false),
+                        },
+                    };
+                    let mut br = bridge.lock().expect("bridge lock");
+                    // Only what the snapshot lists (or 0, empty hands) can be drawn.
+                    let listed = item == 0
+                        || br
+                            .local_player
+                            .as_ref()
+                            .is_some_and(|l| l.weapons.iter().any(|w| w.hash == item));
+                    if !listed || br.client_world_ops.len() >= MAX_PENDING_OPS {
+                        return Ok(false);
+                    }
+                    br.client_world_ops
+                        .push((Arc::clone(&res), ClientWorldOp::SelectWeapon { item }));
+                    Ok(true)
                 })?,
             )?;
         }
@@ -2687,9 +2871,10 @@ impl LuaScriptRuntime {
                                     "database bridge is not available on this server".to_owned(),
                                 )
                             })?;
-                        let rows = db
-                            .query(&res, &sql, &bound)
-                            .map_err(mlua::Error::RuntimeError)?;
+                        let io_started = std::time::Instant::now();
+                        let rows = db.query(&res, &sql, &bound);
+                        crate::sandbox::credit_native_io(io_started);
+                        let rows = rows.map_err(mlua::Error::RuntimeError)?;
                         wd.check_budget()?;
                         db_rows_to_lua_table(lua, rows)
                     })?,
@@ -2730,11 +2915,185 @@ impl LuaScriptRuntime {
                                     "database bridge is not available on this server".to_owned(),
                                 )
                             })?;
-                        let affected = db
-                            .execute(&res, &sql, &bound)
-                            .map_err(mlua::Error::RuntimeError)?;
+                        let io_started = std::time::Instant::now();
+                        let affected = db.execute(&res, &sql, &bound);
+                        crate::sandbox::credit_native_io(io_started);
+                        let affected = affected.map_err(mlua::Error::RuntimeError)?;
                         wd.check_budget()?;
                         Ok(i64::try_from(affected).unwrap_or(i64::MAX))
+                    })?,
+                )?;
+            }
+            {
+                // FiveM-style MySQL calls (oxmysql / mysql-async / ghmattimysql shapes, used by
+                // `@americasm-mysql/lib/MySQL.lua`): MySQL dialect in, shared `res_mysql__*`
+                // tables, the same validation, budget and capability as DbQuery / DbExecute.
+                let res = Arc::clone(&res_arc);
+                let bridge = self.bridge.clone();
+                let regs = local_handlers.clone();
+                let wd = Arc::clone(watchdog);
+                globals.set(
+                    "MySqlExecute",
+                    lua.create_function(move |lua, (sql, params): (String, Option<Table>)| {
+                        wd.check_budget()?;
+                        {
+                            let br = bridge.lock().expect("bridge lock");
+                            br.check_capability(&res, ResourceCapability::Db)?;
+                        }
+                        {
+                            let mut r = regs.lock().expect("local reg lock");
+                            if r.db_calls_remaining == 0 {
+                                return Err(mlua::Error::RuntimeError(format!(
+                                    "maximum DB calls per tick ({MAX_DB_CALLS_PER_TURN}) exceeded"
+                                )));
+                            }
+                            r.db_calls_remaining -= 1;
+                        }
+                        let params = lua_table_to_mysql_params(params)?;
+                        let t = mysql_compat::translate_mysql(&sql, &params)
+                            .map_err(|e| mlua::Error::RuntimeError(format!("MySQL: {e}")))?;
+                        validate_resource_sql(
+                            MYSQL_SHARED_RESOURCE,
+                            &t.sql,
+                            t.params.len(),
+                            t.verb.is_query(),
+                        )
+                        .map_err(|e| mlua::Error::RuntimeError(format!("MySQL: {e}")))?;
+                        let db = bridge
+                            .lock()
+                            .expect("bridge lock")
+                            .db_bridge
+                            .clone()
+                            .ok_or_else(|| {
+                                mlua::Error::RuntimeError(
+                                    "database bridge is not available on this server".to_owned(),
+                                )
+                            })?;
+                        let io_started = std::time::Instant::now();
+                        let outcome = match t.verb {
+                            MySqlVerb::Select => db
+                                .query(MYSQL_SHARED_RESOURCE, &t.sql, &t.params)
+                                .map(MySqlOutcome::Rows),
+                            MySqlVerb::Insert => db
+                                .execute_insert(
+                                    MYSQL_SHARED_RESOURCE,
+                                    &t.sql,
+                                    &t.params,
+                                    t.main_table.as_deref().unwrap_or_default(),
+                                )
+                                .map(|(affected, id)| MySqlOutcome::Inserted(affected, id)),
+                            _ => db
+                                .execute(MYSQL_SHARED_RESOURCE, &t.sql, &t.params)
+                                .map(MySqlOutcome::Changed),
+                        };
+                        crate::sandbox::credit_native_io(io_started);
+                        let outcome = outcome
+                            .map_err(|e| mlua::Error::RuntimeError(format!("MySQL: {e}")))?;
+                        wd.check_budget()?;
+                        mysql_outcome_to_lua(lua, outcome)
+                    })?,
+                )?;
+            }
+            {
+                // `MySQL.transaction`: every statement commits or none does. One DB call per
+                // transaction, translated and validated whole before the first statement runs.
+                let res = Arc::clone(&res_arc);
+                let bridge = self.bridge.clone();
+                let regs = local_handlers.clone();
+                let wd = Arc::clone(watchdog);
+                globals.set(
+                    "MySqlTransaction",
+                    lua.create_function(move |_, list: Table| {
+                        const MAX_TRANSACTION_STATEMENTS: usize = 64;
+                        wd.check_budget()?;
+                        {
+                            let br = bridge.lock().expect("bridge lock");
+                            br.check_capability(&res, ResourceCapability::Db)?;
+                        }
+                        {
+                            let mut r = regs.lock().expect("local reg lock");
+                            if r.db_calls_remaining == 0 {
+                                return Err(mlua::Error::RuntimeError(format!(
+                                    "maximum DB calls per tick ({MAX_DB_CALLS_PER_TURN}) exceeded"
+                                )));
+                            }
+                            r.db_calls_remaining -= 1;
+                        }
+                        let mut steps = Vec::new();
+                        for entry in list.sequence_values::<Table>() {
+                            let entry = entry?;
+                            if steps.len() >= MAX_TRANSACTION_STATEMENTS {
+                                return Err(mlua::Error::RuntimeError(format!(
+                                    "MySQL: a transaction holds at most {MAX_TRANSACTION_STATEMENTS} statements"
+                                )));
+                            }
+                            let sql: String = entry.raw_get(1)?;
+                            let params = lua_table_to_mysql_params(entry.raw_get::<Option<Table>>(2)?)?;
+                            steps.push((sql, params));
+                        }
+                        if steps.is_empty() {
+                            return Ok(true);
+                        }
+                        let translated = mysql_compat::translate_mysql_transaction(&steps)
+                            .map_err(|e| mlua::Error::RuntimeError(format!("MySQL: {e}")))?;
+                        for t in &translated {
+                            validate_resource_sql(
+                                MYSQL_SHARED_RESOURCE,
+                                &t.sql,
+                                t.params.len(),
+                                t.verb.is_query(),
+                            )
+                            .map_err(|e| mlua::Error::RuntimeError(format!("MySQL: {e}")))?;
+                        }
+                        let db = bridge
+                            .lock()
+                            .expect("bridge lock")
+                            .db_bridge
+                            .clone()
+                            .ok_or_else(|| {
+                                mlua::Error::RuntimeError(
+                                    "database bridge is not available on this server".to_owned(),
+                                )
+                            })?;
+                        let io_started = std::time::Instant::now();
+                        let outcome = db.execute_transaction(
+                            MYSQL_SHARED_RESOURCE,
+                            translated
+                                .into_iter()
+                                .map(|t| {
+                                    let query = t.verb.is_query();
+                                    (t.sql, t.params, query)
+                                })
+                                .collect(),
+                        );
+                        crate::sandbox::credit_native_io(io_started);
+                        outcome.map_err(|e| mlua::Error::RuntimeError(format!("MySQL: {e}")))?;
+                        wd.check_budget()?;
+                        Ok(true)
+                    })?,
+                )?;
+            }
+            {
+                // `.sql` files shipped by FiveM resources, split and made safe to run again.
+                let wd = Arc::clone(watchdog);
+                globals.set(
+                    "MySqlPrepareDump",
+                    lua.create_function(move |lua, text: mlua::String| {
+                        wd.check_budget()?;
+                        let bytes = text.as_bytes();
+                        let dump =
+                            mysql_compat::prepare_mysql_dump(&String::from_utf8_lossy(&bytes));
+                        wd.check_budget()?;
+                        let statements =
+                            lua.create_table_with_capacity(dump.statements.len(), 0)?;
+                        for (idx, s) in dump.statements.into_iter().enumerate() {
+                            statements.raw_set(idx + 1, s)?;
+                        }
+                        let notes = lua.create_table_with_capacity(dump.notes.len(), 0)?;
+                        for (idx, n) in dump.notes.into_iter().enumerate() {
+                            notes.raw_set(idx + 1, n)?;
+                        }
+                        Ok((statements, notes))
                     })?,
                 )?;
             }
@@ -3038,6 +3397,90 @@ impl LuaScriptRuntime {
                     )?,
                 )?;
             }
+            // `IsPrincipalAceAllowed(principal, object)`: the ACE check for a principal such as
+            // `group.admin` or `identifier.cta:<hex>` instead of a connected player.
+            {
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "IsPrincipalAceAllowed",
+                    lua.create_function(move |_, (principal, object): (String, String)| {
+                        let principal = principal.trim();
+                        let object = object.trim();
+                        if principal.is_empty()
+                            || object.is_empty()
+                            || principal.len() > 256
+                            || object.len() > 256
+                        {
+                            return Ok(false);
+                        }
+                        let ace_arc = bridge.lock().expect("bridge lock").ace_engine.clone();
+                        Ok(ace_arc
+                            .lock()
+                            .expect("ace lock")
+                            .is_principal_allowed(principal, object))
+                    })?,
+                )?;
+            }
+            // `NetworkGetEntityOwner(entity)`: the player whose client simulates the entity (a
+            // vehicle's driver, the spawner of a prop), the player for a player ped handle, else -1.
+            {
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "NetworkGetEntityOwner",
+                    lua.create_function(move |_, raw: Value| {
+                        let id = match raw {
+                            Value::Integer(i) => i,
+                            Value::Number(f) if f.is_finite() => f as i64,
+                            _ => return Ok(-1i64),
+                        };
+                        let Ok(id32) = u32::try_from(id) else {
+                            return Ok(-1i64);
+                        };
+                        let br = bridge.lock().expect("bridge lock");
+                        if let Some(owner) = br.entity_owners.get(&id32) {
+                            return Ok(if owner.is_valid() {
+                                i64::from(owner.0)
+                            } else {
+                                -1
+                            });
+                        }
+                        if let Ok(pid16) = u16::try_from(id32)
+                            && br.player_positions.contains_key(&PlayerId(pid16))
+                        {
+                            return Ok(i64::from(pid16));
+                        }
+                        Ok(-1i64)
+                    })?,
+                )?;
+            }
+            // `SetPlayerAppearance(playerId, { model, hair, hairColor, beard, eyebrows, top, pants,
+            // shoes, accessories })`: changes a player's saved character. Fields left out keep
+            // their value; `model` takes a model name or hash.
+            {
+                let res = Arc::clone(&res_arc);
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "SetPlayerAppearance",
+                    lua.create_function(move |_, (raw_pid, patch): (Value, Table)| {
+                        let Ok(target_id) = parse_lua_player_id(raw_pid) else {
+                            return Ok(false);
+                        };
+                        let patch = parse_lua_appearance_patch(&patch);
+                        if !target_id.is_valid() || patch.is_empty() {
+                            return Ok(false);
+                        }
+                        let mut br = bridge.lock().expect("bridge lock");
+                        if br.world_ops.len() >= MAX_PENDING_OPS {
+                            return Ok(false);
+                        }
+                        br.world_ops.push((
+                            Arc::clone(&res),
+                            ServerWorldOp::SetPlayerAppearance { target_id, patch },
+                        ));
+                        Ok(true)
+                    })?,
+                )?;
+            }
             // Server-only V2.0 Native ACE bindings (`IsPlayerAceAllowed`, `AddAce`, `RemoveAce`,
             // `AddPrincipal`, `RemovePrincipal`) and `RegisterServerCallback`.
             {
@@ -3108,11 +3551,11 @@ impl LuaScriptRuntime {
                     lua.create_function(move |_, (principal, object): (String, String)| {
                         let mut br = bridge.lock().expect("bridge lock");
                         br.check_capability(&res, ResourceCapability::AceMutate)?;
-                        let removed = br
-                            .ace_engine
-                            .lock()
-                            .expect("ace lock")
-                            .remove_ace(&principal, &object, Some(&res));
+                        let removed = br.ace_engine.lock().expect("ace lock").remove_ace(
+                            &principal,
+                            &object,
+                            Some(&res),
+                        );
                         if br.ace_ops.len() < MAX_PENDING_OPS {
                             br.ace_ops.push(AceOp::RemoveAce {
                                 resource: Arc::clone(&res),
@@ -3157,11 +3600,11 @@ impl LuaScriptRuntime {
                     lua.create_function(move |_, (child, parent): (String, String)| {
                         let mut br = bridge.lock().expect("bridge lock");
                         br.check_capability(&res, ResourceCapability::AceMutate)?;
-                        let removed = br
-                            .ace_engine
-                            .lock()
-                            .expect("ace lock")
-                            .remove_principal(&child, &parent, Some(&res));
+                        let removed = br.ace_engine.lock().expect("ace lock").remove_principal(
+                            &child,
+                            &parent,
+                            Some(&res),
+                        );
                         if br.ace_ops.len() < MAX_PENDING_OPS {
                             br.ace_ops.push(AceOp::RemovePrincipal {
                                 resource: Arc::clone(&res),
@@ -3218,25 +3661,66 @@ impl LuaScriptRuntime {
                 let bridge = self.bridge.clone();
                 globals.set(
                     "RevivePlayer",
-                    lua.create_function(move |_, (raw_target, raw_health): (Value, Option<f64>)| {
-                        let Ok(target_id) = parse_lua_player_id(raw_target) else {
-                            return Ok(false);
-                        };
-                        let health = match raw_health {
-                            Some(h) if h.is_finite() => (h as f32).clamp(1.0, 200.0),
-                            Some(_) => return Ok(false),
-                            None => 100.0,
-                        };
-                        let mut br = bridge.lock().expect("bridge lock");
-                        br.player_healths.insert(target_id, health);
-                        if br.world_ops.len() < MAX_PENDING_OPS {
-                            br.world_ops.push((
-                                Arc::clone(&res),
-                                ServerWorldOp::RevivePlayer { target_id, health },
-                            ));
-                        }
-                        Ok(true)
-                    })?,
+                    lua.create_function(
+                        move |_, (raw_target, raw_health): (Value, Option<f64>)| {
+                            let Ok(target_id) = parse_lua_player_id(raw_target) else {
+                                return Ok(false);
+                            };
+                            let health = match raw_health {
+                                Some(h) if h.is_finite() => (h as f32).clamp(1.0, 200.0),
+                                Some(_) => return Ok(false),
+                                None => 100.0,
+                            };
+                            let mut br = bridge.lock().expect("bridge lock");
+                            br.player_healths.insert(target_id, health);
+                            if br.world_ops.len() < MAX_PENDING_OPS {
+                                br.world_ops.push((
+                                    Arc::clone(&res),
+                                    ServerWorldOp::RevivePlayer { target_id, health },
+                                ));
+                            }
+                            Ok(true)
+                        },
+                    )?,
+                )?;
+            }
+            // `SetPlayerCoords(playerId, x, y, z[, headingDegrees])`: server-authoritative teleport.
+            {
+                let res = Arc::clone(&res_arc);
+                let bridge = self.bridge.clone();
+                globals.set(
+                    "SetPlayerCoords",
+                    lua.create_function(
+                        move |_,
+                              (raw_target, x, y, z, heading_deg): (
+                            Value,
+                            f64,
+                            f64,
+                            f64,
+                            Option<f64>,
+                        )| {
+                            let Ok(target_id) = parse_lua_player_id(raw_target) else {
+                                return Ok(false);
+                            };
+                            let pos = [x as f32, y as f32, z as f32];
+                            let heading = heading_deg.map(|d| (d as f32).to_radians());
+                            if !americasm_scripting::valid_teleport_target(pos, heading) {
+                                return Ok(false);
+                            }
+                            let mut br = bridge.lock().expect("bridge lock");
+                            if br.world_ops.len() < MAX_PENDING_OPS {
+                                br.world_ops.push((
+                                    Arc::clone(&res),
+                                    ServerWorldOp::TeleportPlayer {
+                                        target_id,
+                                        pos,
+                                        heading,
+                                    },
+                                ));
+                            }
+                            Ok(true)
+                        },
+                    )?,
                 )?;
             }
             {
@@ -3433,19 +3917,22 @@ impl LuaScriptRuntime {
                             let raw_id = br.next_entity_id.max(1);
                             br.next_entity_id = raw_id.wrapping_add(1).max(1);
                             let net_id = NetEntityId(raw_id);
-                            if br.world_ops.len() < MAX_PENDING_OPS {
-                                br.world_ops.push((
-                                    Arc::clone(&res),
-                                    ServerWorldOp::SpawnServerVehicle {
-                                        resource: res.to_string(),
-                                        net_id,
-                                        model_hash,
-                                        pos: [x as f32, y as f32, z as f32],
-                                        heading: hdg as f32,
-                                        opts,
-                                    },
-                                ));
+                            // A full queue drops the spawn: say so (0) instead of handing out an
+                            // id for a car that will never exist (a garage would mark it "out").
+                            if br.world_ops.len() >= MAX_PENDING_OPS {
+                                return Ok(0);
                             }
+                            br.world_ops.push((
+                                Arc::clone(&res),
+                                ServerWorldOp::SpawnServerVehicle {
+                                    resource: res.to_string(),
+                                    net_id,
+                                    model_hash,
+                                    pos: [x as f32, y as f32, z as f32],
+                                    heading: hdg as f32,
+                                    opts,
+                                },
+                            ));
                             Ok(i64::from(raw_id))
                         },
                     )?,
@@ -3468,14 +3955,16 @@ impl LuaScriptRuntime {
                         }
                         let mut br = bridge.lock().expect("bridge lock");
                         br.check_capability(&res, ResourceCapability::EntitySpawn)?;
-                        if br.world_ops.len() < MAX_PENDING_OPS {
-                            br.world_ops.push((
-                                Arc::clone(&res),
-                                ServerWorldOp::DeleteServerVehicle {
-                                    net_id: NetEntityId(id_u32),
-                                },
-                            ));
+                        // Only a queued delete is a delete: callers mark the car stored on true.
+                        if br.world_ops.len() >= MAX_PENDING_OPS {
+                            return Ok(false);
                         }
+                        br.world_ops.push((
+                            Arc::clone(&res),
+                            ServerWorldOp::DeleteServerVehicle {
+                                net_id: NetEntityId(id_u32),
+                            },
+                        ));
                         Ok(true)
                     })?,
                 )?;
@@ -3752,10 +4241,7 @@ impl LuaScriptRuntime {
                             return Ok(false);
                         };
                         let mut br = bridge.lock().expect("bridge lock");
-                        let owned = br
-                            .world_markers
-                            .get(&id)
-                            .is_some_and(|owner| *owner == res);
+                        let owned = br.world_markers.get(&id).is_some_and(|owner| *owner == res);
                         if !owned {
                             return Ok(false);
                         }
@@ -4535,7 +5021,10 @@ impl LuaScriptRuntime {
                 },
                 Err(_) if tripped => {
                     to_quarantine = Some(vm.name.clone());
-                    (false, ScriptValue::Str("server callback watchdog timeout".to_owned()))
+                    (
+                        false,
+                        ScriptValue::Str("server callback watchdog timeout".to_owned()),
+                    )
                 }
                 Err(e) => (false, ScriptValue::Str(e.to_string())),
             }
@@ -4590,7 +5079,10 @@ impl LuaScriptRuntime {
         self.scratch_vms.clear();
 
         let Some(vm_arc) = target_vm else {
-            return Ok((false, r#"{"ok":false,"error":"unknown_nui_callback"}"#.to_owned()));
+            return Ok((
+                false,
+                r#"{"ok":false,"error":"unknown_nui_callback"}"#.to_owned(),
+            ));
         };
 
         let mut to_quarantine: Option<String> = None;
@@ -4603,12 +5095,20 @@ impl LuaScriptRuntime {
                     .and_then(|k| vm.lua.registry_value::<Function>(k).ok())
             };
             let Some(func) = func_opt else {
-                return Ok((false, r#"{"ok":false,"error":"unknown_nui_callback"}"#.to_owned()));
+                return Ok((
+                    false,
+                    r#"{"ok":false,"error":"unknown_nui_callback"}"#.to_owned(),
+                ));
             };
 
             let data_lua = match script_to_lua_value(&vm.lua, &payload_val) {
                 Ok(v) => v,
-                Err(_) => return Ok((false, r#"{"ok":false,"error":"invalid_payload"}"#.to_owned())),
+                Err(_) => {
+                    return Ok((
+                        false,
+                        r#"{"ok":false,"error":"invalid_payload"}"#.to_owned(),
+                    ));
+                }
             };
 
             let reply_slot: Arc<Mutex<Option<ScriptValue>>> = Arc::new(Mutex::new(None));
@@ -4622,7 +5122,12 @@ impl LuaScriptRuntime {
                 Ok(())
             }) {
                 Ok(f) => f,
-                Err(_) => return Ok((false, r#"{"ok":false,"error":"callback_setup_failed"}"#.to_owned())),
+                Err(_) => {
+                    return Ok((
+                        false,
+                        r#"{"ok":false,"error":"callback_setup_failed"}"#.to_owned(),
+                    ));
+                }
             };
 
             let res = {
@@ -4645,9 +5150,9 @@ impl LuaScriptRuntime {
                         ScriptValue::Map(BTreeMap::new())
                     };
                     let json = match final_sv {
-                        ScriptValue::Map(_) | ScriptValue::Array(_) => final_sv
-                            .to_json()
-                            .unwrap_or_else(|_| "{}".to_owned()),
+                        ScriptValue::Map(_) | ScriptValue::Array(_) => {
+                            final_sv.to_json().unwrap_or_else(|_| "{}".to_owned())
+                        }
                         ScriptValue::Null => "{}".to_owned(),
                         other => {
                             let mut map = BTreeMap::new();
@@ -4891,10 +5396,7 @@ impl LuaScriptRuntime {
                     for (target, key, val, rep) in &changes {
                         let bag_name = format_bag_target(*target);
                         for w in &reg.bag_watchers {
-                            let key_ok = w
-                                .key_filter
-                                .as_deref()
-                                .is_none_or(|f| f == key.as_str());
+                            let key_ok = w.key_filter.as_deref().is_none_or(|f| f == key.as_str());
                             let bag_ok = bag_filter_matches(w.bag_filter.as_deref(), &bag_name);
                             if key_ok
                                 && bag_ok
@@ -4982,7 +5484,20 @@ impl LuaScriptRuntime {
         self.collect_vms_into_scratch();
 
         let is_network = ev.source.is_some();
-        let source_int = ev.source.map_or(0i64, |p| i64::from(p.0));
+        let source_int = match ev.source {
+            Some(p) => i64::from(p.0),
+            // FiveM-style handlers read the subject player from `source` in these local server
+            // hooks; the event itself stays local (`is_network == false`).
+            None if self.side == ScriptSide::Server
+                && matches!(ev.name.as_str(), "playerJoining" | "playerDropped") =>
+            {
+                match ev.args.first() {
+                    Some(ScriptValue::Int(id)) => *id,
+                    _ => 0,
+                }
+            }
+            None => 0,
+        };
         // Only local server-originated (`!is_network`) `playerConnecting` events receive deferral
         // callbacks so untrusted remote clients can NEVER spoof `playerConnecting` (`SEC-25`).
         let connecting_deferral = if self.side == ScriptSide::Server
@@ -5262,7 +5777,9 @@ impl ScriptRuntime for LuaScriptRuntime {
 
         for (rel_path, src) in sources {
             let exec_res = if let Err(message) = crate::sandbox::reject_to_be_closed_syntax(&src) {
-                Err(mlua::Error::RuntimeError(format!("{name}/{rel_path}: {message}")))
+                Err(mlua::Error::RuntimeError(format!(
+                    "{name}/{rel_path}: {message}"
+                )))
             } else {
                 let _guard = watchdog.arm(Some(load_budget));
                 // Force text-only mode (`set_mode(ChunkMode::Text)`) so compiled binary Lua
@@ -5292,7 +5809,11 @@ impl ScriptRuntime for LuaScriptRuntime {
                         .retain(|_, owner| owner.as_ref() != name.as_str());
                     br.world_texts
                         .retain(|_, owner| owner.as_ref() != name.as_str());
-                    let _ = br.ace_engine.lock().expect("ace lock").revoke_resource(&name);
+                    let _ = br
+                        .ace_engine
+                        .lock()
+                        .expect("ace lock")
+                        .revoke_resource(&name);
                 }
                 let _ = host.dispose_resource(&name);
                 return Err(map_lua_error(&name, e));
@@ -5345,7 +5866,11 @@ impl ScriptRuntime for LuaScriptRuntime {
         br.world_texts.retain(|_, owner| owner.as_ref() != name);
         br.kvp_find_handles.clear_resource(name);
         br.resource_caps.remove(name);
-        let _ = br.ace_engine.lock().expect("ace lock").revoke_resource(name);
+        let _ = br
+            .ace_engine
+            .lock()
+            .expect("ace lock")
+            .revoke_resource(name);
         Ok(())
     }
 
@@ -5431,85 +5956,83 @@ impl ScriptRuntime for LuaScriptRuntime {
             let hard_budget_us = vm.watchdog.hard_us();
             let mut spent_us: u64 = 0;
 
-            let run_one = |vm: &mut ResourceVm,
-                           func: Function,
-                           spent: &mut u64|
-             -> Option<ScriptError> {
-                if *spent >= hard_budget_us {
-                    return Some(ScriptError::WatchdogTimeout {
-                        resource: vm.name.clone(),
-                        elapsed_us: *spent,
-                        budget_us: hard_budget_us,
-                    });
-                }
-                let remaining = hard_budget_us.saturating_sub(*spent).max(1);
-                let res = {
-                    let _guard = vm.watchdog.arm(Some(remaining));
-                    func.call::<()>(i64::from(dt_ms))
-                };
-                let elapsed = vm.watchdog.last_elapsed_us();
-                *spent = spent.saturating_add(elapsed);
-                let warned = vm.watchdog.warned();
-                const WATCHDOG_HARD_RUNAWAY_US: u64 = 15_000;
-                let hook_tripped = vm.watchdog.tripped();
-                let budget_exceeded = *spent >= hard_budget_us;
-                let tripped = hook_tripped || budget_exceeded;
-                vm.record_sample(elapsed, warned, tripped);
-                if warned {
-                    tracing::warn!(
-                        resource = %vm.name,
-                        elapsed_us = elapsed,
-                        cumulative_us = *spent,
-                        "Lua resource exceeded 0.5 ms tick warning budget"
-                    );
-                }
-                if let Err(e) = res {
-                    let err = if tripped {
-                        ScriptError::WatchdogTimeout {
+            let run_one =
+                |vm: &mut ResourceVm, func: Function, spent: &mut u64| -> Option<ScriptError> {
+                    if *spent >= hard_budget_us {
+                        return Some(ScriptError::WatchdogTimeout {
                             resource: vm.name.clone(),
                             elapsed_us: *spent,
                             budget_us: hard_budget_us,
-                        }
-                    } else {
-                        ScriptError::Runtime {
-                            resource: vm.name.clone(),
-                            message: e.to_string(),
-                        }
+                        });
+                    }
+                    let remaining = hard_budget_us.saturating_sub(*spent).max(1);
+                    let res = {
+                        let _guard = vm.watchdog.arm(Some(remaining));
+                        func.call::<()>(i64::from(dt_ms))
                     };
-                    tracing::warn!(resource = %vm.name, %err, "isolated Lua tick error");
-                    return Some(err);
-                }
-                if tripped {
-                    vm.consecutive_watchdog_strikes =
-                        next_watchdog_strike_score(vm.consecutive_watchdog_strikes, true);
-                    let should_quarantine = hook_tripped
-                        || *spent >= WATCHDOG_HARD_RUNAWAY_US
-                        || watchdog_strikes_exhausted(vm.consecutive_watchdog_strikes);
-                    if should_quarantine {
-                        let err = ScriptError::WatchdogTimeout {
-                            resource: vm.name.clone(),
-                            elapsed_us: *spent,
-                            budget_us: hard_budget_us,
-                        };
+                    let elapsed = vm.watchdog.last_elapsed_us();
+                    *spent = spent.saturating_add(elapsed);
+                    let warned = vm.watchdog.warned();
+                    const WATCHDOG_HARD_RUNAWAY_US: u64 = 15_000;
+                    let hook_tripped = vm.watchdog.tripped();
+                    let budget_exceeded = *spent >= hard_budget_us;
+                    let tripped = hook_tripped || budget_exceeded;
+                    vm.record_sample(elapsed, warned, tripped);
+                    if warned {
                         tracing::warn!(
                             resource = %vm.name,
-                            strikes = vm.consecutive_watchdog_strikes,
-                            %err,
-                            "isolated Lua cumulative tick watchdog abort"
+                            elapsed_us = elapsed,
+                            cumulative_us = *spent,
+                            "Lua resource exceeded 0.5 ms tick warning budget"
                         );
+                    }
+                    if let Err(e) = res {
+                        let err = if tripped {
+                            ScriptError::WatchdogTimeout {
+                                resource: vm.name.clone(),
+                                elapsed_us: *spent,
+                                budget_us: hard_budget_us,
+                            }
+                        } else {
+                            ScriptError::Runtime {
+                                resource: vm.name.clone(),
+                                message: e.to_string(),
+                            }
+                        };
+                        tracing::warn!(resource = %vm.name, %err, "isolated Lua tick error");
                         return Some(err);
                     }
-                    tracing::warn!(
-                        resource = %vm.name,
-                        elapsed_us = *spent,
-                        budget_us = hard_budget_us,
-                        strike_score = vm.consecutive_watchdog_strikes,
-                        quarantine_score = WATCHDOG_QUARANTINE_STRIKES * WATCHDOG_STRIKE_WEIGHT,
-                        "Lua tick exceeded soft budget (transient spike; not quarantining yet)"
-                    );
-                }
-                None
-            };
+                    if tripped {
+                        vm.consecutive_watchdog_strikes =
+                            next_watchdog_strike_score(vm.consecutive_watchdog_strikes, true);
+                        let should_quarantine = hook_tripped
+                            || *spent >= WATCHDOG_HARD_RUNAWAY_US
+                            || watchdog_strikes_exhausted(vm.consecutive_watchdog_strikes);
+                        if should_quarantine {
+                            let err = ScriptError::WatchdogTimeout {
+                                resource: vm.name.clone(),
+                                elapsed_us: *spent,
+                                budget_us: hard_budget_us,
+                            };
+                            tracing::warn!(
+                                resource = %vm.name,
+                                strikes = vm.consecutive_watchdog_strikes,
+                                %err,
+                                "isolated Lua cumulative tick watchdog abort"
+                            );
+                            return Some(err);
+                        }
+                        tracing::warn!(
+                            resource = %vm.name,
+                            elapsed_us = *spent,
+                            budget_us = hard_budget_us,
+                            strike_score = vm.consecutive_watchdog_strikes,
+                            quarantine_score = WATCHDOG_QUARANTINE_STRIKES * WATCHDOG_STRIKE_WEIGHT,
+                            "Lua tick exceeded soft budget (transient spike; not quarantining yet)"
+                        );
+                    }
+                    None
+                };
 
             let mut vm_quarantined = false;
             match funcs {
@@ -5691,8 +6214,7 @@ impl ScriptRuntime for LuaScriptRuntime {
                                 Err(e) => {
                                     let _ = vm.lua.remove_registry_value(pending.key);
                                     let mut reg = vm.regs.lock().expect("local reg lock");
-                                    reg.in_flight_threads =
-                                        reg.in_flight_threads.saturating_sub(1);
+                                    reg.in_flight_threads = reg.in_flight_threads.saturating_sub(1);
                                     if first_err.is_none() {
                                         first_err = Some(map_lua_error(&vm.name, e));
                                     }
@@ -5878,6 +6400,42 @@ fn format_lua_val(v: Value) -> String {
     }
 }
 
+/// One Lua value as an SQL parameter.
+fn lua_value_to_db_value(v: Value) -> mlua::Result<DbValue> {
+    let db_v = match v {
+        Value::Nil => DbValue::Null,
+        Value::Boolean(b) => DbValue::Int(i64::from(b)),
+        Value::Integer(n) => DbValue::Int(n),
+        Value::Number(f) => {
+            if !f.is_finite() {
+                return Err(mlua::Error::RuntimeError(
+                    "non-finite float SQL parameter is forbidden".to_owned(),
+                ));
+            }
+            DbValue::Float(f)
+        }
+        Value::String(s) => {
+            let bytes = s.as_bytes();
+            if bytes.len() > MAX_DB_CELL_BYTES {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "SQL parameter byte length {} exceeds limit {MAX_DB_CELL_BYTES}",
+                    bytes.len()
+                )));
+            }
+            match std::str::from_utf8(&bytes) {
+                Ok(text) => DbValue::Text(text.to_owned()),
+                Err(_) => DbValue::Blob(bytes.to_vec()),
+            }
+        }
+        _ => {
+            return Err(mlua::Error::RuntimeError(
+                "unsupported Lua value type in SQL params".to_owned(),
+            ));
+        }
+    };
+    Ok(db_v)
+}
+
 fn lua_table_to_db_params(params: Option<Table>) -> mlua::Result<Vec<DbValue>> {
     let Some(tbl) = params else {
         return Ok(Vec::new());
@@ -5910,42 +6468,98 @@ fn lua_table_to_db_params(params: Option<Table>) -> mlua::Result<Vec<DbValue>> {
     let mut out = Vec::with_capacity(max_idx);
     for i in 1..=max_idx {
         let v: Value = tbl.raw_get(i)?;
-        let db_v = match v {
-            Value::Nil => DbValue::Null,
-            Value::Boolean(b) => DbValue::Int(i64::from(b)),
-            Value::Integer(n) => DbValue::Int(n),
-            Value::Number(f) => {
-                if !f.is_finite() {
-                    return Err(mlua::Error::RuntimeError(
-                        "non-finite float SQL parameter is forbidden".to_owned(),
-                    ));
-                }
-                DbValue::Float(f)
-            }
-            Value::String(s) => {
-                let bytes = s.as_bytes();
-                if bytes.len() > MAX_DB_CELL_BYTES {
-                    return Err(mlua::Error::RuntimeError(format!(
-                        "SQL parameter byte length {} exceeds limit {MAX_DB_CELL_BYTES}",
-                        bytes.len()
-                    )));
-                }
-                match std::str::from_utf8(&bytes) {
-                    Ok(text) => DbValue::Text(text.to_owned()),
-                    Err(_) => DbValue::Blob(bytes.to_vec()),
-                }
-            }
-            _ => {
-                return Err(mlua::Error::RuntimeError(
-                    "unsupported Lua value type in SQL params".to_owned(),
-                ));
-            }
-        };
+        let db_v = lua_value_to_db_value(v)?;
         out.push(db_v);
     }
     Ok(out)
 }
 
+/// Result of one `MySqlExecute` call.
+enum MySqlOutcome {
+    Rows(Vec<DbRow>),
+    Inserted(u64, i64),
+    Changed(u64),
+}
+
+/// Rows as an array of tables (column names as the script wrote them) plus the column names in
+/// order, or a result table with `affectedRows` / `insertId` / `changedRows` like a MySQL driver
+/// returns for writes (and `nil` for the columns).
+fn mysql_outcome_to_lua(lua: &Lua, outcome: MySqlOutcome) -> mlua::Result<(Value, Value)> {
+    let count = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
+    match outcome {
+        MySqlOutcome::Rows(rows) => {
+            let columns = lua.create_table()?;
+            if let Some(first) = rows.first() {
+                for (idx, (col, _)) in first.iter().enumerate() {
+                    columns.raw_set(idx + 1, mysql_compat::restore_column_name(col))?;
+                }
+            }
+            let rows = rows
+                .into_iter()
+                .map(|row| {
+                    row.into_iter()
+                        .map(|(col, v)| (mysql_compat::restore_column_name(&col).to_owned(), v))
+                        .collect()
+                })
+                .collect();
+            Ok((
+                Value::Table(db_rows_to_lua_table(lua, rows)?),
+                Value::Table(columns),
+            ))
+        }
+        MySqlOutcome::Inserted(affected, id) => {
+            let t = lua.create_table_with_capacity(0, 3)?;
+            t.raw_set("affectedRows", count(affected))?;
+            t.raw_set("insertId", id)?;
+            t.raw_set("changedRows", 0)?;
+            Ok((Value::Table(t), Value::Nil))
+        }
+        MySqlOutcome::Changed(affected) => {
+            let t = lua.create_table_with_capacity(0, 3)?;
+            t.raw_set("affectedRows", count(affected))?;
+            t.raw_set("changedRows", count(affected))?;
+            t.raw_set("insertId", 0)?;
+            Ok((Value::Table(t), Value::Nil))
+        }
+    }
+}
+
+/// MySQL-style parameters: an array for `?`, or a map for `@name` / `:name` (keys with or
+/// without the sigil).
+fn lua_table_to_mysql_params(params: Option<Table>) -> mlua::Result<MySqlParams> {
+    let Some(tbl) = params else {
+        return Ok(MySqlParams::None);
+    };
+    let mut named = HashMap::new();
+    let mut has_index = false;
+    for pair in tbl.clone().pairs::<Value, Value>() {
+        let (k, v) = pair?;
+        match k {
+            Value::String(key) => {
+                if named.len() >= MAX_DB_PARAMS {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "too many SQL parameters (more than {MAX_DB_PARAMS})"
+                    )));
+                }
+                let key = key.to_str()?.to_owned();
+                named.insert(key, lua_value_to_db_value(v)?);
+            }
+            Value::Integer(_) => has_index = true,
+            _ => {
+                return Err(mlua::Error::RuntimeError(
+                    "MySQL parameters must be a list or a table of named values".to_owned(),
+                ));
+            }
+        }
+    }
+    match (has_index, named.is_empty()) {
+        (true, false) => Err(mlua::Error::RuntimeError(
+            "MySQL parameters mix a list with named values; use one or the other".to_owned(),
+        )),
+        (false, false) => Ok(MySqlParams::Named(named)),
+        _ => Ok(MySqlParams::Positional(lua_table_to_db_params(Some(tbl))?)),
+    }
+}
 fn db_rows_to_lua_table(lua: &Lua, rows: Vec<DbRow>) -> mlua::Result<Table> {
     let out = lua.create_table_with_capacity(rows.len(), 0)?;
     for (idx, row) in rows.into_iter().enumerate() {
@@ -6371,7 +6985,41 @@ pub fn resolve_rage9_model_alias(name: &str) -> &str {
         "comet" => "comet7",
         "dominator" => "dominator9",
         "coquette" => "coquette4",
+        // FiveM's freemode player peds map to the two player bases the Creator uses.
+        "mp_m_freemode_01" => "ag_beu_player01_m_00",
+        "mp_f_freemode_01" => "ag_tss_player02_f_00",
         other => other,
+    }
+}
+
+/// Parses a `SetPlayerAppearance` table. Wardrobe values are slot indices (`0` = none); negative,
+/// NaN and non-number values are ignored.
+fn parse_lua_appearance_patch(t: &Table) -> AppearancePatch {
+    let num = |key: &str| -> Option<f64> {
+        t.get::<Option<f64>>(key)
+            .ok()
+            .flatten()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+    };
+    let slot16 = |key: &str| num(key).map(|v| v.min(f64::from(u16::MAX)) as u16);
+    let slot8 = |key: &str| num(key).map(|v| v.min(f64::from(u8::MAX)) as u8);
+    AppearancePatch {
+        ped_model: t
+            .get::<Value>("model")
+            .ok()
+            .and_then(parse_lua_hash_u64)
+            .filter(|h| *h != 0),
+        hair_style: slot16("hair"),
+        hair_color: slot8("hairColor"),
+        beard_style: slot16("beard"),
+        eyebrows: slot8("eyebrows"),
+        top: slot16("top"),
+        pants: slot16("pants"),
+        shoes: slot16("shoes"),
+        accessories: slot16("accessories"),
+        hat: slot16("hat"),
+        glasses: slot16("glasses"),
+        undershirt: slot16("undershirt"),
     }
 }
 
@@ -6443,7 +7091,9 @@ fn parse_lua_spawn_vehicle_opts(opts: Option<Table>) -> mlua::Result<SpawnVehicl
     if let Ok(v) = tbl.get::<Value>("routing_bucket")
         && !matches!(v, Value::Nil)
     {
-        out.routing_bucket = parse_lua_default_int(Some(v)).max(0).min(i64::from(u32::MAX)) as u32;
+        out.routing_bucket = parse_lua_default_int(Some(v))
+            .max(0)
+            .min(i64::from(u32::MAX)) as u32;
     }
     if let Ok(Value::Boolean(b)) = tbl.get::<Value>("persist") {
         out.persist = b;
@@ -6462,7 +7112,9 @@ fn parse_lua_spawn_world_prop_opts(opts: Option<Table>) -> mlua::Result<SpawnWor
     if let Ok(v) = tbl.get::<Value>("routing_bucket")
         && !matches!(v, Value::Nil)
     {
-        out.routing_bucket = parse_lua_default_int(Some(v)).max(0).min(i64::from(u32::MAX)) as u32;
+        out.routing_bucket = parse_lua_default_int(Some(v))
+            .max(0)
+            .min(i64::from(u32::MAX)) as u32;
     }
     if let Ok(Value::Boolean(b)) = tbl.get::<Value>("persist") {
         out.persist = b;
@@ -6483,7 +7135,9 @@ fn parse_lua_spawn_server_ped_opts(opts: Option<Table>) -> mlua::Result<SpawnSer
     if let Ok(v) = tbl.get::<Value>("routing_bucket")
         && !matches!(v, Value::Nil)
     {
-        out.routing_bucket = parse_lua_default_int(Some(v)).max(0).min(i64::from(u32::MAX)) as u32;
+        out.routing_bucket = parse_lua_default_int(Some(v))
+            .max(0)
+            .min(i64::from(u32::MAX)) as u32;
     }
     if let Ok(Value::Boolean(b)) = tbl.get::<Value>("frozen") {
         out.frozen = b;
@@ -6607,6 +7261,15 @@ fn parse_lua_shop_appearance_patch(
     req.shoes_texture = get_u8("shoes_texture");
     req.accessories_drawable = get_u16("accessories_drawable");
     req.accessories_texture = get_u8("accessories_texture");
+    req.hat = get_u16("hat");
+    req.glasses = get_u16("glasses");
+    req.undershirt = get_u16("undershirt");
+    // A game character's outfit hash (see `CharacterAppearance::outfit`).
+    req.outfit = patch
+        .get::<Option<i64>>("outfit")
+        .ok()
+        .flatten()
+        .and_then(|v| u32::try_from(v).ok());
     req
 }
 
@@ -6625,7 +7288,10 @@ mod watchdog_strike_tests {
                 break;
             }
         }
-        assert!(quarantined, "a resource that stalls every other tick must be quarantined");
+        assert!(
+            quarantined,
+            "a resource that stalls every other tick must be quarantined"
+        );
     }
 
     #[test]

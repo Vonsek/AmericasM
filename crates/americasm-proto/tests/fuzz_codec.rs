@@ -198,6 +198,10 @@ fn build_seed_corpus() -> Vec<Vec<u8>> {
         shoes_texture: 2,
         accessories_drawable: 1,
         accessories_texture: 0,
+        hat: 0,
+        glasses: 0,
+        undershirt: 0,
+        outfit: 0,
     };
 
     let packets = vec![
@@ -384,6 +388,10 @@ fn build_seed_corpus() -> Vec<Vec<u8>> {
                 shoes_texture: None,
                 accessories_drawable: None,
                 accessories_texture: None,
+                hat: None,
+                glasses: None,
+                undershirt: None,
+                outfit: None,
             })),
         },
         Packet {
@@ -558,7 +566,28 @@ fn fuzz_decode_packet_30000_deterministic_inputs() {
                 let old_len = buf.len();
                 buf.resize(old_len + extra, 0);
                 rng.fill_bytes(&mut buf[old_len..]);
-                assert!(decode_packet(&buf).is_err());
+                // Messages with optional trailing fields read exactly those fields:
+                // `WorldEnvState::enable_wanted_police` (1 byte), the appearance's hat, glasses
+                // and undershirt (6 bytes) plus its game-character outfit (4 more, or the 4 alone
+                // after a message that already had the 6), and the store
+                // request's optional hat, glasses and undershirt (1 to 9 bytes) plus its optional
+                // outfit (5 more). Everything else is rejected by the strict decoder.
+                match decode_packet(&buf) {
+                    Err(_) => {}
+                    Ok(pkt) => {
+                        let allowed = match &pkt.payload {
+                            PacketPayload::Reliable(ReliableMsg::WorldEnvState(_)) => extra == 1,
+                            PacketPayload::Reliable(
+                                ReliableMsg::CharacterCreate(_) | ReliableMsg::CharacterResult(_),
+                            ) => matches!(extra, 4 | 6 | 10),
+                            PacketPayload::Reliable(ReliableMsg::ShopAppearance(_)) => {
+                                (1..=14).contains(&extra)
+                            }
+                            _ => false,
+                        };
+                        assert!(allowed, "strict decode accepted {extra} trailing byte(s)");
+                    }
+                }
                 continue;
             }
             3 => {

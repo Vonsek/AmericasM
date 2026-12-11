@@ -3,7 +3,7 @@ api_version = 2
 name = "americasm-permissions"
 version = "2.0.0"
 author = "AmericasM Core"
-description = "RP group hierarchy, SQLite persistence, and native Rust ACE Engine bridge (/setgroup, /mygroup)"
+description = "Permission groups (user, mod, admin, owner) with SQLite persistence and the native ACE engine bridge (/setgroup, /mygroup)"
 dependencies = []
 
 [capabilities]

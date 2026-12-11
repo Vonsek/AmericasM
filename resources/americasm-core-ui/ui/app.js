@@ -135,7 +135,11 @@
       const favBtn = document.createElement("button");
       favBtn.type = "button";
       favBtn.className = "btn btn-ghost";
-      favBtn.textContent = state.favorites.has(srv.endpoint) ? "★" : "☆";
+      const isFav = state.favorites.has(srv.endpoint);
+      favBtn.textContent = isFav ? "★" : "☆";
+      favBtn.setAttribute("aria-pressed", isFav ? "true" : "false");
+      favBtn.setAttribute("aria-label", (isFav ? "Remove from favorites: " : "Add to favorites: ") + String(srv.name || srv.endpoint));
+      favBtn.title = isFav ? "Remove from favorites" : "Add to favorites";
       favBtn.addEventListener("click", function () {
         if (state.favorites.has(srv.endpoint)) {
           state.favorites.delete(srv.endpoint);

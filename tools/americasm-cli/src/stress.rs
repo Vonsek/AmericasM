@@ -229,6 +229,16 @@ impl SnapshotMotionTracker {
     }
 }
 
+/// Minimum fresh (post warm-up) motion samples required per expected peer for a PASS.
+pub const MIN_FRESH_SAMPLES_PER_PEER: u64 = 3;
+
+/// Whether a remote player is one of this run's stress clients (`stress-NNN`).
+fn is_stress_peer(nickname: &str) -> bool {
+    nickname
+        .strip_prefix("stress-")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Complete report produced by [`run_stress_test`].
 #[derive(Clone, Debug)]
 pub struct StressReport {
@@ -244,6 +254,9 @@ pub struct StressReport {
     pub total_state_updates_sent: u64,
     pub total_snapshots_received: u64,
     pub total_remote_samples_checked: u64,
+    /// Fewest fresh motion samples observed for any expected (client, peer) pair; 0 when a
+    /// client never tracked one of its expected peers.
+    pub min_peer_samples: u64,
     pub chat_sent: u64,
     pub chat_received: u64,
     pub state_bags_sent: u64,
@@ -271,6 +284,7 @@ impl StressReport {
             && self.unexpected_disconnects == 0
             && self.rubberband_snapbacks == 0
             && self.force_teleports_received == 0
+            && (self.clients_requested < 2 || self.min_peer_samples >= MIN_FRESH_SAMPLES_PER_PEER)
     }
 
     /// Formats a concise human-readable table summary.
@@ -719,6 +733,8 @@ pub fn run_stress_test(config: &StressConfig) -> Result<StressReport, String> {
     let mut max_snapback_m = 0.0f32;
     let mut position_discontinuities = 0u64;
     let mut max_step_m = 0.0f32;
+    let mut min_peer_samples = u64::MAX;
+    let expected_peers = config.clients.saturating_sub(1);
 
     for c in &mut clients {
         if c.ever_connected {
@@ -741,6 +757,14 @@ pub fn run_stress_test(config: &StressConfig) -> Result<StressReport, String> {
         state_bag_deltas_received += c.state_bag_deltas_received;
         force_teleports_received += c.force_teleports_received;
 
+        if expected_peers > 0 {
+            if c.trackers.len() < expected_peers {
+                min_peer_samples = 0;
+            }
+            for tracker in c.trackers.values() {
+                min_peer_samples = min_peer_samples.min(tracker.samples_processed);
+            }
+        }
         for tracker in c.trackers.values() {
             total_remote_samples_checked += tracker.samples_processed;
             rubberband_snapbacks += tracker.rubberband_snapbacks;
@@ -787,6 +811,7 @@ pub fn run_stress_test(config: &StressConfig) -> Result<StressReport, String> {
         total_state_updates_sent,
         total_snapshots_received,
         total_remote_samples_checked,
+        min_peer_samples: if min_peer_samples == u64::MAX { 0 } else { min_peer_samples },
         chat_sent,
         chat_received,
         state_bags_sent,
@@ -892,8 +917,13 @@ fn poll_and_drive_clients(
             }
         }
 
-        // Inspect every received remote player snapshot for rubber-banding and discontinuities.
+        // Inspect every other stress client's snapshots for rubber-banding and discontinuities.
+        // Only those: their path is a known smooth circle. A server bot or a real player turns
+        // sharply on purpose, which the backward-motion check would count as a snapback.
         for (&pid, rp) in c.transport.remote_players() {
+            if !is_stress_peer(&rp.nickname) {
+                continue;
+            }
             let tracker = c.trackers.entry(pid).or_insert_with(|| {
                 SnapshotMotionTracker::new(
                     config.snapback_threshold_m,
@@ -959,6 +989,15 @@ fn poll_and_drive_clients(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_stress_clients_are_scored() {
+        assert!(is_stress_peer("stress-007"));
+        assert!(!is_stress_peer("stress-"));
+        assert!(!is_stress_peer("crowd bot 3"));
+        assert!(!is_stress_peer("FreshMan"));
+        assert!(!is_stress_peer("stress-7a"));
+    }
 
     #[test]
     fn smooth_circular_motion_has_zero_snapbacks_and_discontinuities() {
@@ -1049,6 +1088,7 @@ mod tests {
             total_state_updates_sent: 6000,
             total_snapshots_received: 6000,
             total_remote_samples_checked: 90000,
+            min_peer_samples: 5000,
             chat_sent: 80,
             chat_received: 1200,
             state_bags_sent: 112,
@@ -1079,5 +1119,41 @@ mod tests {
         report.rubberband_snapbacks = 1;
         assert!(!report.passed());
         assert!(report.to_json().contains("\"verdict\":\"FAIL\""));
+    }
+
+    #[test]
+    fn connected_but_motionless_run_fails() {
+        let mut report = StressReport {
+            addr: "127.0.0.1:30129".to_owned(),
+            clients_requested: 4,
+            clients_connected: 4,
+            clients_encrypted: 4,
+            handshake_failures: 0,
+            unexpected_disconnects: 0,
+            ramp_duration_ms: 0,
+            steady_duration_ms: 0,
+            tick_hz: 25,
+            total_state_updates_sent: 0,
+            total_snapshots_received: 0,
+            total_remote_samples_checked: 0,
+            min_peer_samples: 0,
+            chat_sent: 0,
+            chat_received: 0,
+            state_bags_sent: 0,
+            state_bag_deltas_received: 0,
+            rubberband_snapbacks: 0,
+            force_teleports_received: 0,
+            max_snapback_m: 0.0,
+            position_discontinuities: 0,
+            max_step_m: 0.0,
+            avg_packet_loss_pct: 0.0,
+            max_packet_loss_pct: 0.0,
+            avg_rx_pps: 0.0,
+            rtt: compute_rtt_percentiles(&[]),
+            errors: Vec::new(),
+        };
+        assert!(!report.passed());
+        report.min_peer_samples = MIN_FRESH_SAMPLES_PER_PEER;
+        assert!(report.passed());
     }
 }

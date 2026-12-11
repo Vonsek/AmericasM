@@ -5,12 +5,18 @@
 
 #![forbid(unsafe_code)]
 
+pub mod bundle_tree;
+pub mod fxmanifest;
 pub mod graph;
 pub mod index;
 pub mod manifest;
 
 use thiserror::Error;
 
+pub use fxmanifest::{
+    FxConversion, FxManifest, convert_fxmanifest_dir, has_fxmanifest, import_fxmanifest_dir,
+    parse_fxmanifest, render_resource_toml,
+};
 pub use graph::resolve_start_order;
 pub use index::{FileKind, IndexedFile, ManifestDiff, ResourceBundle, ResourceCatalog};
 pub use manifest::{

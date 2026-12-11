@@ -17,7 +17,8 @@
 | `--text-primary` | `#F0F4F8` | `(240, 244, 248)` | Headings, server titles, active nav text |
 | `--text-secondary` | `#9AB0C4` | `(154, 176, 196)` | Metadata, descriptions, inactive tabs |
 | `--text-muted` | `#6B7E91` | `(107, 126, 145)` | Placeholders, timestamps, secondary labels |
-| `--accent-play` | `#5B8E1C` | `(91, 142, 28)` | Primary launch / connect / save CTA (`hover: #6BA322`) |
+| `--accent-play` | `#4C7A17` | `(76, 122, 23)` | Primary launch / connect / save CTA fill, always with `--text-primary` text (4.6:1, WCAG AA). `hover: #3F6513`, `pressed: #375811`: both go darker so the label stays above 4.5:1 |
+| `--accent-brand` | `#5B8E1C` | `(91, 142, 28)` | Logo peak fold, progress fills, loading-screen default accent. Graphics only: text on it is 3.6:1 |
 | `--accent-blue` | `#4CA3E8` | `(76, 163, 232)` | Active tab underline, checkboxes, featured label, focus ring |
 | `--status-ok` | `#38B261` | `(56, 178, 97)` | Online dot, low ping, healthy capacity bar, Cash HUD |
 | `--status-warn` | `#E0A326` | `(224, 163, 38)` | High capacity, Whitelist badge, warning status |

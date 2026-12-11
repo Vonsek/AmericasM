@@ -40,7 +40,7 @@ pub use security::{
     MAX_NUI_MESSAGE_BYTES, NUI_REFERRER_POLICY, NUI_X_CONTENT_TYPE_OPTIONS, STRICT_NUI_CSP,
     STRICT_NUI_FRAME_CSP, STRICT_NUI_HOST_CSP, STRICT_SVG_NUI_CSP, VIRTUAL_HOST_ORIGIN,
     VIRTUAL_HOST_PREFIX, VIRTUAL_HOST_SHELL_CSS_URL, VIRTUAL_HOST_SHELL_JS_URL,
-    VIRTUAL_HOST_SHELL_URL, audit_nui_asset_csp, contains_css_gradient,
+    VIRTUAL_HOST_SHELL_URL, audit_nui_asset_csp, audit_nui_asset_csp_for, contains_css_gradient, is_first_party_resource,
     contains_xss_or_unsafe_script, mime_type_for_path, validate_callback_name,
     validate_nui_json_payload, validate_nui_origin, validate_nui_url,
 };

@@ -107,7 +107,9 @@ impl KvpValue {
     pub fn as_int(&self) -> i64 {
         match self {
             Self::Int(i) => *i,
-            Self::Float(f) if f.is_finite() && *f >= (i64::MIN as f64) && *f <= (i64::MAX as f64) => {
+            Self::Float(f)
+                if f.is_finite() && *f >= (i64::MIN as f64) && *f <= (i64::MAX as f64) =>
+            {
                 f.trunc() as i64
             }
             Self::Float(_) => 0,

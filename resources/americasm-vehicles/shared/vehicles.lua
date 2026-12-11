@@ -25,5 +25,22 @@ function LookupVehicleModel(raw)
         return nil
     end
     local key = string.lower(string.gsub(raw, "%s+", ""))
-    return VehicleCatalog.models[key]
+    local spec = VehicleCatalog.models[key]
+    if spec ~= nil then
+        return spec
+    end
+    -- Vehicles a converted FiveM resource declared in its vehicles.meta (server side).
+    local ok, found = pcall(function()
+        return exports["americasm-compat-fivem"]:FindDataVehicle(key)
+    end)
+    if ok and type(found) == "table" and type(found.model) == "string" then
+        local twoSeats = found.type == "VEHICLE_TYPE_BIKE" or found.type == "VEHICLE_TYPE_BICYCLE"
+        return {
+            model = found.model,
+            label = found.name or found.model,
+            seats = twoSeats and 2 or 4,
+            class = found.class or "custom",
+        }
+    end
+    return nil
 end

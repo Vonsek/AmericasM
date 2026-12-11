@@ -20,8 +20,8 @@ JobsConfig = {
             canToggleDuty = true,
             routes = {
                 { label = "Harbor Depot Dropoff", x = -5340.0, y = 3495.0, z = 66.8, radius = 6.0, reward = 125 },
-                { label = "East Pier Warehouse", x = -5180.0, y = 3560.0, z = 67.2, radius = 6.0, reward = 140 },
-                { label = "North Market Loading Bay", x = -5045.0, y = 3710.0, z = 68.5, radius = 6.0, reward = 160 },
+                { label = "Back Alley Loading Bay", x = -5364.0, y = 3456.1, z = 66.8, radius = 6.0, reward = 140 },
+                { label = "Roadside Lot Dropoff", x = -5284.2, y = 3466.2, z = 65.7, radius = 6.0, reward = 160 },
             },
         },
         police = {
@@ -31,7 +31,7 @@ JobsConfig = {
             canToggleDuty = true,
             routes = {
                 { label = "Downtown Patrol Point", x = -5290.0, y = 3510.0, z = 67.0, radius = 8.0, reward = 90 },
-                { label = "Waterfront Checkpoint", x = -5420.0, y = 3390.0, z = 66.2, radius = 8.0, reward = 95 },
+                { label = "Roadworks Checkpoint", x = -5281.5, y = 3433.3, z = 65.8, radius = 8.0, reward = 95 },
             },
         },
         ems = {
@@ -40,8 +40,8 @@ JobsConfig = {
             vehicleModel = "ambulance_unit",
             canToggleDuty = true,
             routes = {
-                { label = "Harbor Medical Standby", x = -5310.0, y = 3420.0, z = 67.0, radius = 8.0, reward = 100 },
-                { label = "Northside Clinic Standby", x = -4920.0, y = 3810.0, z = 69.5, radius = 8.0, reward = 110 },
+                { label = "Harbor Medical Standby", x = -5329.7, y = 3437.0, z = 66.8, radius = 8.0, reward = 100 },
+                { label = "Truck Route Standby", x = -5311.0, y = 3414.9, z = 65.2, radius = 8.0, reward = 110 },
             },
         },
     },

@@ -13,7 +13,10 @@ use std::time::{Duration, Instant};
 
 use thiserror::Error;
 
-use crate::codec::{CodecError, decode_packet, encode_packet_into};
+use crate::codec::{
+    CodecError, DecodedPacket, SkippedPacket, decode_packet_compat, encode_packet_into,
+};
+use crate::compat::{BuildInfo, CompatReport, EVENT_COMPAT_BUILD};
 use crate::crypto::{
     CryptoError, DEFAULT_GAME_BUILD_HASH, KnownServersStore, Lmp2Frame, MAX_WIRE_PACKET_SIZE,
     SessionCipher, TofuOutcome, client_finish_handshake, encode_client_auth, encode_client_hello,
@@ -23,6 +26,7 @@ use crate::crypto::{
 use crate::identity::{IdentityError, PlayerIdentity, PlayerIdentityId};
 use crate::impair::{ImpairedUdpSocket, ImpairmentStats, NetImpairmentConfig};
 use crate::interp::{InterpolatedState, RemotePlayer};
+use crate::net_timeline::RenderClock;
 use crate::reliability::{DEFAULT_RESEND_INTERVAL, ReliableChannel};
 use crate::state_bag::{BagTarget, BagValue, StateBagDelta, StateBagStore};
 use crate::sync::{
@@ -31,9 +35,9 @@ use crate::sync::{
     WeaponFireEvent, WorldEnvState,
 };
 use crate::types::{
-    DEFAULT_PORT, EventTarget, ForceTeleport, MAX_PACKET_SIZE, NetEntityId, PROTOCOL_VERSION,
-    Packet, PacketPayload, PeerInfo, PlayerId, PlayerState, ReliableLane, ReliableMsg, ServerInfo,
-    ServerProfile, UnreliableMsg,
+    DEFAULT_PORT, EVENT_VEHICLE_REMOVED, EventTarget, ForceTeleport, MAX_PACKET_SIZE, NetEntityId,
+    PROTOCOL_VERSION, Packet, PacketPayload, PeerInfo, PlayerId, PlayerState, ReliableLane,
+    ReliableMsg, ServerInfo, ServerProfile, UnreliableMsg, decode_vehicle_removed,
 };
 
 /// Normalizes a user-supplied server endpoint string into a `host:port` form ready for
@@ -145,6 +149,36 @@ struct ManifestAssemblyMeta {
 const MAX_CLIENT_VEHICLES: usize = 512;
 const CLIENT_VEHICLE_STALE_TTL: Duration = Duration::from_secs(10);
 const MAX_RECENTLY_LEFT: usize = 1024;
+
+/// `(server_tick, server_time_ms)` pairs kept to stamp vehicle snapshots on the server timeline.
+const TICK_TIME_RING: usize = 16;
+
+/// Remote-player interpolation counters accumulated by
+/// [`ClientTransport::sample_remote_players`] (read and reset with `take_interp_stats`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InterpStats {
+    /// Peer samples taken.
+    pub samples: u64,
+    /// Samples of a moving peer that had to extrapolate past the newest snapshot (buffer ran
+    /// dry). A standing peer is only refreshed by slow idle heartbeats and simply holds its pose
+    /// between them, so it is not counted (see [`dead_reckoned_ms`]).
+    pub extrapolated: u64,
+    /// Sum of buffered snapshot counts over all samples (`depth_sum / samples` = mean depth).
+    pub depth_sum: u64,
+    /// Largest extrapolation past the newest snapshot (ms).
+    pub max_extrapolation_ms: u32,
+}
+
+/// Speed (m/s) below which a peer counts as standing for [`InterpStats`].
+const STANDING_SPEED_MPS: f32 = 0.2;
+
+/// How far (ms) a sample at `render_ms` dead-reckons past the newest snapshot, or `None` when it
+/// interpolates or the peer stands still in that snapshot (nothing is guessed then).
+pub fn dead_reckoned_ms(render_ms: u64, newest_ms: u64, newest_vel: [f32; 3]) -> Option<u32> {
+    let speed_sq = newest_vel.iter().map(|v| v * v).sum::<f32>();
+    (render_ms > newest_ms && speed_sq > STANDING_SPEED_MPS * STANDING_SPEED_MPS)
+        .then(|| (render_ms - newest_ms).min(u64::from(u32::MAX)) as u32)
+}
 
 #[inline]
 fn push_bounded_vec<T>(buf: &mut Vec<T>, item: T, limit: usize) {
@@ -355,6 +389,8 @@ pub struct ClientTransport {
     nickname: String,
     ped_model: u64,
     server_info: ServerInfo,
+    server_build_info: Option<BuildInfo>,
+    skipped_unknown_packets: u64,
     last_error: Option<String>,
 
     identity: Option<PlayerIdentity>,
@@ -371,6 +407,9 @@ pub struct ClientTransport {
     pending_bag_deltas: Vec<StateBagDelta>,
     vehicles: BTreeMap<NetEntityId, VehicleState>,
     vehicle_last_seen: BTreeMap<NetEntityId, Instant>,
+    /// Vehicles the server deleted: server tick of the deletion and when we heard. A reordered
+    /// snapshot from before the deletion cannot bring them back while the entry lasts.
+    removed_vehicles: BTreeMap<NetEntityId, (u32, Instant)>,
     doors: BTreeMap<u32, DoorState>,
     world_env: WorldEnvState,
     character: Option<CharacterAppearance>,
@@ -390,6 +429,14 @@ pub struct ClientTransport {
     last_rx_snapshot_tick: u32,
     /// Bit `n` set: snapshot tick `last_rx_snapshot_tick - n` was received.
     rx_tick_bits: u64,
+    /// The first and the newest numbered unreliable packet the server sent us, and a 64-packet
+    /// window (bit `n`: packet `seen_unreliable_seq - n` arrived) for
+    /// [`packet_loss_pct`](Self::packet_loss_pct). The server numbers only packets it sends, so
+    /// a gap is a lost packet: ticks it skips for an idle peer do not count, and a reordered
+    /// packet still does.
+    first_unreliable_seq: u32,
+    seen_unreliable_seq: u32,
+    seen_unreliable_bits: u64,
     last_rx_vehicle_tick: u32,
     last_rx_unreliable_seq: u32,
     pending_snapshot_tick: Option<u32>,
@@ -399,6 +446,18 @@ pub struct ClientTransport {
     server_time_epoch_ms: u64,
     latest_server_time_ms: Option<u64>,
     server_time_offset_ms: Option<i64>,
+    /// Smooth monotonic render clock on the server timeline (remote peds and vehicles).
+    render_clock: RenderClock,
+    /// Local time of the previous [`poll`](Self::poll), and the gap before the current one:
+    /// packets are read only when the game polls, so each waited up to that long in the socket.
+    last_poll_ms: Option<u64>,
+    poll_gap_ms: u64,
+    /// Server time (ms) of the newest snapshot each vehicle came from.
+    vehicle_server_ms: BTreeMap<NetEntityId, u64>,
+    /// Recent `(server_tick, server_time_ms)` pairs from player snapshots, for stamping vehicles.
+    tick_times: [(u32, u64); TICK_TIME_RING],
+    tick_times_head: usize,
+    interp_stats: InterpStats,
     rtt_ms: u32,
 
     connect_timeout: Duration,
@@ -434,6 +493,8 @@ impl ClientTransport {
             nickname: String::new(),
             ped_model: 0,
             server_info: ServerInfo::default(),
+            server_build_info: None,
+            skipped_unknown_packets: 0,
             last_error: None,
             identity: None,
             pinned_server_ed_pub: None,
@@ -449,6 +510,7 @@ impl ClientTransport {
             pending_bag_deltas: Vec::new(),
             vehicles: BTreeMap::new(),
             vehicle_last_seen: BTreeMap::new(),
+            removed_vehicles: BTreeMap::new(),
             doors: BTreeMap::new(),
             world_env: WorldEnvState::default(),
             character: None,
@@ -466,6 +528,9 @@ impl ClientTransport {
             local_state_seq: 1,
             last_rx_snapshot_tick: 0,
             rx_tick_bits: 0,
+            first_unreliable_seq: 0,
+            seen_unreliable_seq: 0,
+            seen_unreliable_bits: 0,
             last_rx_vehicle_tick: 0,
             last_rx_unreliable_seq: 0,
             pending_snapshot_tick: None,
@@ -475,6 +540,13 @@ impl ClientTransport {
             server_time_epoch_ms: 0,
             latest_server_time_ms: None,
             server_time_offset_ms: None,
+            render_clock: RenderClock::default(),
+            last_poll_ms: None,
+            poll_gap_ms: 0,
+            vehicle_server_ms: BTreeMap::new(),
+            tick_times: [(0, 0); TICK_TIME_RING],
+            tick_times_head: 0,
+            interp_stats: InterpStats::default(),
             rtt_ms: 0,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
@@ -727,6 +799,7 @@ impl ClientTransport {
         self.pending_bag_deltas.clear();
         self.vehicles.clear();
         self.vehicle_last_seen.clear();
+        self.removed_vehicles.clear();
         self.doors.clear();
         self.world_env = WorldEnvState::default();
         self.character = None;
@@ -743,6 +816,9 @@ impl ClientTransport {
         self.local_state_seq = 1;
         self.last_rx_snapshot_tick = 0;
         self.rx_tick_bits = 0;
+        self.first_unreliable_seq = 0;
+        self.seen_unreliable_seq = 0;
+        self.seen_unreliable_bits = 0;
         self.last_rx_vehicle_tick = 0;
         self.last_rx_unreliable_seq = 0;
         self.pending_snapshot_tick = None;
@@ -752,6 +828,7 @@ impl ClientTransport {
         self.server_time_epoch_ms = 0;
         self.latest_server_time_ms = None;
         self.server_time_offset_ms = None;
+        self.reset_net_timelines();
         self.rtt_ms = 0;
         self.rx_window_start = now;
         self.rx_window_packets = 0;
@@ -825,6 +902,27 @@ impl ClientTransport {
         }
     }
 
+    /// Build descriptor the server sent after `Welcome`, or `None` for a server that predates
+    /// the exchange (treat it as [`BuildInfo::legacy`]).
+    pub fn server_build_info(&self) -> Option<&BuildInfo> {
+        self.server_build_info.as_ref()
+    }
+
+    /// What this build and the connected server can do together.
+    pub fn server_compat(&self) -> CompatReport {
+        let local = BuildInfo::local();
+        match &self.server_build_info {
+            Some(server) => local.negotiate(server),
+            None => local.negotiate(&BuildInfo::legacy()),
+        }
+    }
+
+    /// Packets skipped this process lifetime because a newer server sent a message tag this
+    /// build does not know.
+    pub fn skipped_unknown_packets(&self) -> u64 {
+        self.skipped_unknown_packets
+    }
+
     pub fn server_profile(&self) -> ServerProfile {
         self.server_info.server_profile
     }
@@ -863,22 +961,34 @@ impl ClientTransport {
         self.server_info.tick_rate_hz
     }
 
-    /// Estimates recent downlink packet loss percentage (`0.0..=100.0`) from the 64-tick
-    /// snapshot receive window (`rx_tick_bits`). Returns `0.0` when disconnected or before
-    /// enough snapshots have arrived.
+    /// Recent downlink packet loss (`0.0..=100.0`): the share of the last 64 numbered
+    /// unreliable packets the server sent that never arrived. `0.0` when disconnected or before
+    /// 4 packets.
     pub fn packet_loss_pct(&self) -> f32 {
-        if self.status != ConnectionStatus::Connected || self.last_rx_snapshot_tick < 4 {
+        if self.status != ConnectionStatus::Connected {
             return 0.0;
         }
-        let window = (self.last_rx_snapshot_tick as usize).min(64);
-        let mask: u64 = if window >= 64 {
-            u64::MAX
-        } else {
-            (1u64 << window) - 1
-        };
-        let received = (self.rx_tick_bits & mask).count_ones() as usize;
-        let lost = window.saturating_sub(received);
-        ((lost as f32) * 100.0 / (window as f32)).clamp(0.0, 100.0)
+        unreliable_loss_pct(
+            self.first_unreliable_seq,
+            self.seen_unreliable_seq,
+            self.seen_unreliable_bits,
+        )
+    }
+
+    /// Records a numbered unreliable packet in the [`packet_loss_pct`](Self::packet_loss_pct)
+    /// window.
+    fn note_unreliable_rx(&mut self, seq: u32) {
+        if seq == 0 {
+            return;
+        }
+        if self.first_unreliable_seq == 0 {
+            self.first_unreliable_seq = seq;
+        }
+        note_tick_in_window(
+            &mut self.seen_unreliable_seq,
+            &mut self.seen_unreliable_bits,
+            seq,
+        );
     }
 
     pub fn rx_packets_per_sec(&self) -> u32 {
@@ -967,14 +1077,28 @@ impl ClientTransport {
         self.send_packet(&pkt)
     }
 
-    /// Samples smoothly interpolated transforms for all remote players at the current instant.
-    pub fn sample_remote_players(&self) -> Vec<(PlayerId, InterpolatedState)> {
-        if let Some(server_now_ms) = self.estimated_server_time_ms() {
-            return self
-                .remote_players
-                .iter()
-                .filter_map(|(&id, rp)| rp.sample_server_timeline(server_now_ms).map(|st| (id, st)))
-                .collect();
+    /// Samples smoothly interpolated transforms for all remote players at the current instant,
+    /// on the smooth render clock (jitter-sized buffer, never steps backward).
+    pub fn sample_remote_players(&mut self) -> Vec<(PlayerId, InterpolatedState)> {
+        if let Some(render_ms) = self.render_server_time_ms() {
+            let mut out = Vec::with_capacity(self.remote_players.len());
+            for (&id, rp) in &self.remote_players {
+                let Some(st) = rp.sample_at_server_time(render_ms) else {
+                    continue;
+                };
+                let stats = &mut self.interp_stats;
+                stats.samples = stats.samples.saturating_add(1);
+                stats.depth_sum = stats.depth_sum.saturating_add(rp.snapshot_count() as u64);
+                if let (Some(newest), Some(latest)) =
+                    (rp.newest_server_time_ms(), rp.latest_state())
+                    && let Some(ahead) = dead_reckoned_ms(render_ms, newest, latest.vel)
+                {
+                    stats.extrapolated = stats.extrapolated.saturating_add(1);
+                    stats.max_extrapolation_ms = stats.max_extrapolation_ms.max(ahead);
+                }
+                out.push((id, st));
+            }
+            return out;
         }
         let now_ms = self.elapsed_ms_u64(Instant::now());
         self.remote_players
@@ -1205,6 +1329,10 @@ impl ClientTransport {
 
         let now = Instant::now();
         let now_ms = self.elapsed_ms_u64(now);
+        self.poll_gap_ms = self
+            .last_poll_ms
+            .map_or(0, |prev| now_ms.saturating_sub(prev));
+        self.last_poll_ms = Some(now_ms);
 
         // 1. Drain pending datagrams from our non-blocking UDP socket.
         let mut raw_datagrams: Vec<Vec<u8>> = Vec::new();
@@ -1267,7 +1395,7 @@ impl ClientTransport {
             ConnectionStatus::Connecting => {
                 if now.saturating_duration_since(self.connect_started) >= self.connect_timeout {
                     let reason =
-                        "Handshake failed or timed out (client may be outdated) — run Play-AmericasM.cmd (or AmericasM-Setup.exe) to update to the latest AmericasM release."
+                        "No answer from the server. It may be offline or unreachable, or your AmericasM may be out of date: start AmericasM from its shortcut, which updates it."
                             .to_owned();
                     self.reset_disconnected(Some(reason.clone()));
                     events.push(ClientEvent::Disconnected { reason });
@@ -1364,15 +1492,21 @@ impl ClientTransport {
         // 7. Evict stale vehicles that have not received a snapshot within TTL.
         if self.status == ConnectionStatus::Connected && !self.vehicles.is_empty() {
             let last_seen = &mut self.vehicle_last_seen;
+            let stamps = &mut self.vehicle_server_ms;
             self.vehicles.retain(|net_id, _| {
                 let keep = last_seen.get(net_id).is_some_and(|&ts| {
                     now.saturating_duration_since(ts) < CLIENT_VEHICLE_STALE_TTL
                 });
                 if !keep {
                     last_seen.remove(net_id);
+                    stamps.remove(net_id);
                 }
                 keep
             });
+        }
+        if !self.removed_vehicles.is_empty() {
+            self.removed_vehicles
+                .retain(|_, (_, at)| now.saturating_duration_since(*at) < CLIENT_VEHICLE_STALE_TTL);
         }
 
         // 8. Flush pending ACKs across ALL dirty reliable lanes promptly.
@@ -1612,7 +1746,7 @@ impl ClientTransport {
                     Err(err) => {
                         tracing::warn!(%err, "LMP2 ServerHello verification failed");
                         let reason = format!(
-                            "Handshake failed or client outdated ({err}) — run Play-AmericasM.cmd (or AmericasM-Setup.exe) to update to the latest AmericasM release."
+                            "The server refused the connection ({err}). Your AmericasM may be out of date: start AmericasM from its shortcut, which updates it."
                         );
                         self.reset_disconnected(Some(reason.clone()));
                         events.push(ClientEvent::Disconnected { reason });
@@ -1627,8 +1761,13 @@ impl ClientTransport {
                     tracing::debug!(%err, "dropping tampered/replayed LMP2 packet");
                     return;
                 }
-                match decode_packet(&self.plain_rx_buf) {
-                    Ok(pkt) => self.handle_packet(pkt, now, now_ms, events),
+                match decode_packet_compat(&self.plain_rx_buf) {
+                    Ok(DecodedPacket::Known { packet, .. }) => {
+                        self.handle_packet(packet, now, now_ms, events);
+                    }
+                    Ok(DecodedPacket::Skipped(skipped)) => {
+                        self.handle_skipped_packet(skipped, now, now_ms, events);
+                    }
                     Err(err) => {
                         tracing::debug!(%err, "dropping malformed inner server packet");
                     }
@@ -1638,6 +1777,44 @@ impl ClientTransport {
             | Lmp2Frame::ClientAuth { .. }
             | Lmp2Frame::Discover { .. }
             | Lmp2Frame::DiscoverResponse { .. } => {}
+        }
+    }
+
+    /// Handles a packet whose message tag this build does not know (a newer server).
+    ///
+    /// The header ACK is still processed, and a reliable sequence is acknowledged and consumed
+    /// so the messages queued behind it on the same lane keep flowing.
+    fn handle_skipped_packet(
+        &mut self,
+        skipped: SkippedPacket,
+        now: Instant,
+        now_ms: u64,
+        events: &mut Vec<ClientEvent>,
+    ) {
+        let header = skipped.header;
+        self.last_heard = now;
+        self.skipped_unknown_packets = self.skipped_unknown_packets.saturating_add(1);
+        if let Some(rtt) =
+            self.reliable
+                .process_ack_for_flags(header.flags, header.ack, header.ack_bits, now)
+        {
+            self.record_rtt_ms(rtt.as_millis().min(u128::from(u32::MAX)) as u32);
+        }
+        tracing::debug!(
+            tag = skipped.tag,
+            reliable = skipped.reliable,
+            "skipping message tag unknown to this build"
+        );
+        if !skipped.reliable {
+            return;
+        }
+        let lane = ReliableLane::from_flag_bits(header.flags);
+        self.reliable.on_receive_skipped_on_lane(lane, header.seq);
+        for msg in self.reliable.drain_ordered() {
+            self.handle_reliable(msg, now, now_ms, events);
+            if self.status == ConnectionStatus::Disconnected {
+                return;
+            }
         }
     }
 
@@ -1661,6 +1838,7 @@ impl ClientTransport {
         // Track unreliable packet sequence continuity to detect dropped chunks in multi-packet ticks.
         let mut unreliable_seq_gap = false;
         if matches!(pkt.payload, PacketPayload::Unreliable(_)) && pkt.header.seq != 0 {
+            self.note_unreliable_rx(pkt.header.seq);
             if self.last_rx_unreliable_seq != 0 {
                 let delta = pkt.header.seq.wrapping_sub(self.last_rx_unreliable_seq) as i32;
                 if delta > 1 {
@@ -1678,6 +1856,12 @@ impl ClientTransport {
         }
 
         match pkt.payload {
+            // A Disconnect (already AEAD-authenticated) ends the session at once, even when it
+            // arrives ahead of a lost reliable message: held in the reorder buffer, a kick was
+            // never applied and the kicked game kept playing until its own timeout.
+            PacketPayload::Reliable(ReliableMsg::Disconnect { reason }) => {
+                self.handle_reliable(ReliableMsg::Disconnect { reason }, now, now_ms, events);
+            }
             PacketPayload::Reliable(msg) => {
                 let lane = ReliableLane::from_flag_bits(pkt.header.flags);
                 self.reliable
@@ -1699,6 +1883,8 @@ impl ClientTransport {
                     return;
                 }
                 let wire_server_ms = self.unwrap_server_time_ms(server_time_ms, now_ms);
+                self.record_tick_time(server_tick, wire_server_ms);
+                let snapshot_interval = self.snapshot_interval_ms();
 
                 // Chunked snapshot ACK fence: if a newer tick arrives after a previous pending tick,
                 // only promote the previous pending tick when NO unreliable packet gap occurred
@@ -1740,6 +1926,7 @@ impl ClientTransport {
                     if self.pending_snapshot_tick == Some(server_tick) {
                         self.pending_snapshot_seen.insert(id);
                     }
+                    peer.set_snapshot_interval_ms(snapshot_interval);
                     peer.push_snapshot_with_server_time(state, now_ms, wire_server_ms);
                 }
 
@@ -1802,9 +1989,18 @@ impl ClientTransport {
                 {
                     self.last_rx_vehicle_tick = server_tick;
                 }
+                let fallback_ms = self.render_clock.server_now_ms(now_ms).unwrap_or(0);
+                let vehicle_ms = self.server_ms_for_tick(server_tick, fallback_ms);
                 let count = vehicles.len();
                 for mut vehicle in vehicles {
                     if !vehicle.net_id.is_valid() {
+                        continue;
+                    }
+                    let deleted = self
+                        .removed_vehicles
+                        .get(&vehicle.net_id)
+                        .is_some_and(|&(gone, _)| (server_tick.wrapping_sub(gone) as i32) <= 0);
+                    if deleted {
                         continue;
                     }
                     let exists = self.vehicles.contains_key(&vehicle.net_id);
@@ -1817,6 +2013,8 @@ impl ClientTransport {
                         vehicle.model = prev.model;
                     }
                     self.vehicle_last_seen.insert(vehicle.net_id, now);
+                    let stamp = self.vehicle_server_ms.entry(vehicle.net_id).or_insert(0);
+                    *stamp = (*stamp).max(vehicle_ms);
                     self.vehicles.insert(vehicle.net_id, vehicle);
                 }
                 push_bounded_vec(
@@ -1847,6 +2045,23 @@ impl ClientTransport {
         }
     }
 
+    /// Forgets vehicles the server deleted (so the world drops them now, not after the stale
+    /// timeout) and remembers them briefly against reordered older snapshots.
+    fn drop_removed_vehicles(&mut self, server_tick: u32, ids: &[NetEntityId], now: Instant) {
+        self.removed_vehicles
+            .retain(|_, (_, at)| now.saturating_duration_since(*at) < CLIENT_VEHICLE_STALE_TTL);
+        for &id in ids {
+            self.vehicles.remove(&id);
+            self.vehicle_last_seen.remove(&id);
+            self.vehicle_server_ms.remove(&id);
+            if self.removed_vehicles.len() < MAX_CLIENT_VEHICLES
+                || self.removed_vehicles.contains_key(&id)
+            {
+                self.removed_vehicles.insert(id, (server_tick, now));
+            }
+        }
+    }
+
     fn handle_reliable(
         &mut self,
         msg: ReliableMsg,
@@ -1863,9 +2078,22 @@ impl ClientTransport {
                 self.status = ConnectionStatus::Connected;
                 self.local_player_id = Some(player_id);
                 self.server_info = server_info.clone();
+                self.render_clock
+                    .set_nominal_interval_ms(self.snapshot_interval_ms() as f32);
                 self.last_error = None;
                 self.last_ping_sent = now;
                 self.recently_left.clear();
+                // Tell the server which build this is. Servers that predate the event ignore it.
+                let build = self.reliable.queue_reliable(
+                    ReliableMsg::NetEvent {
+                        target: EventTarget::Server,
+                        sender_id: player_id,
+                        name: EVENT_COMPAT_BUILD.to_owned(),
+                        payload: BuildInfo::local().encode(),
+                    },
+                    now,
+                );
+                let _ = self.send_packet(&build);
                 for peer in existing_players {
                     if peer.player_id != player_id
                         && peer.player_id.is_valid()
@@ -1909,7 +2137,11 @@ impl ClientTransport {
             }
             ReliableMsg::PlayerLeave { player_id, reason } => {
                 self.remote_players.remove(&player_id);
-                self.state_bags.remove_player(player_id);
+                // A routing-bucket hop is not a disconnect: the server never replays player bags
+                // on return, so keep appearance/health/downed instead of wiping them.
+                if reason != "routing_bucket" {
+                    self.state_bags.remove_player(player_id);
+                }
                 for veh in self.vehicles.values_mut() {
                     veh.seat_occupants.retain(|&(_, pid)| pid != player_id);
                     if veh.owner == player_id {
@@ -1975,6 +2207,30 @@ impl ClientTransport {
                 payload,
                 ..
             } => {
+                if name == EVENT_COMPAT_BUILD {
+                    // Engine-internal: only the server may describe itself.
+                    if sender_id == PlayerId::SERVER {
+                        match BuildInfo::decode(&payload) {
+                            Ok(info) => {
+                                tracing::info!(server_build = %info, "server build descriptor");
+                                self.server_build_info = Some(info);
+                            }
+                            Err(err) => {
+                                tracing::debug!(%err, "ignoring malformed server build descriptor");
+                            }
+                        }
+                    }
+                    return;
+                }
+                if name == EVENT_VEHICLE_REMOVED {
+                    // Engine-internal: only the server deletes vehicles.
+                    if sender_id == PlayerId::SERVER
+                        && let Some((tick, ids)) = decode_vehicle_removed(&payload)
+                    {
+                        self.drop_removed_vehicles(tick, &ids, now);
+                    }
+                    return;
+                }
                 events.push(ClientEvent::NetEvent {
                     sender_id,
                     name,
@@ -2188,21 +2444,11 @@ impl ClientTransport {
     }
 
     fn promote_acked_snapshot_tick(&mut self, tick: u32) {
-        if tick == 0 {
-            return;
-        }
-        if self.last_rx_snapshot_tick == 0 {
-            self.last_rx_snapshot_tick = tick;
-            self.rx_tick_bits = 1;
-            return;
-        }
-        let d = tick.wrapping_sub(self.last_rx_snapshot_tick) as i32;
-        if d > 0 {
-            self.rx_tick_bits = if d >= 64 { 0 } else { self.rx_tick_bits << d } | 1;
-            self.last_rx_snapshot_tick = tick;
-        } else if d > -64 {
-            self.rx_tick_bits |= 1u64 << d.unsigned_abs();
-        }
+        note_tick_in_window(
+            &mut self.last_rx_snapshot_tick,
+            &mut self.rx_tick_bits,
+            tick,
+        );
     }
 
     fn unwrap_server_time_ms(&mut self, wire_ms: u32, local_now_ms: u64) -> u64 {
@@ -2243,7 +2489,82 @@ impl ClientTransport {
             Some(prev) if sample_offset.abs_diff(prev) > 2000 => sample_offset,
             Some(prev) => prev.saturating_add(sample_offset.saturating_sub(prev) / 8),
         });
+        self.render_clock
+            .observe_polled(local_now_ms, unwrapped, self.poll_gap_ms);
         unwrapped
+    }
+
+    fn reset_net_timelines(&mut self) {
+        self.render_clock.reset();
+        self.vehicle_server_ms.clear();
+        self.tick_times = [(0, 0); TICK_TIME_RING];
+        self.tick_times_head = 0;
+        self.interp_stats = InterpStats::default();
+    }
+
+    /// Server snapshot spacing in ms derived from the advertised tick rate (40 ms at 25 Hz).
+    pub fn snapshot_interval_ms(&self) -> u64 {
+        match self.server_info.tick_rate_hz {
+            0 => crate::interp::DEFAULT_SNAPSHOT_INTERVAL_MS,
+            hz => (1000 / u64::from(hz)).clamp(5, 200),
+        }
+    }
+
+    fn record_tick_time(&mut self, tick: u32, server_ms: u64) {
+        if tick == 0 {
+            return;
+        }
+        let newest = self.tick_times[(self.tick_times_head + TICK_TIME_RING - 1) % TICK_TIME_RING];
+        if newest.0 == tick {
+            return;
+        }
+        self.tick_times[self.tick_times_head] = (tick, server_ms);
+        self.tick_times_head = (self.tick_times_head + 1) % TICK_TIME_RING;
+    }
+
+    /// Server time (ms) at which `tick` was broadcast: exact when a player snapshot of the same
+    /// tick arrived, otherwise projected from the nearest known tick at the nominal rate.
+    fn server_ms_for_tick(&self, tick: u32, fallback_ms: u64) -> u64 {
+        let interval = self.snapshot_interval_ms() as i64;
+        let mut best: Option<(i64, u64)> = None;
+        for &(t, ms) in &self.tick_times {
+            if t == 0 {
+                continue;
+            }
+            let d = tick.wrapping_sub(t) as i32 as i64;
+            if d == 0 {
+                return ms;
+            }
+            if best.is_none_or(|(bd, _)| d.abs() < bd.abs()) {
+                best = Some((d, ms));
+            }
+        }
+        match best {
+            Some((d, ms)) if d.abs() <= 250 => (ms as i64 + d * interval).max(0) as u64,
+            _ => fallback_ms,
+        }
+    }
+
+    /// Server time to render remote entities at this instant (smooth and monotonic). `None`
+    /// until the first server-stamped packet arrived.
+    pub fn render_server_time_ms(&mut self) -> Option<u64> {
+        let local_ms = self.elapsed_ms_u64(Instant::now());
+        self.render_clock.render_ms(local_ms)
+    }
+
+    /// The render clock (delay, jitter and snap counters).
+    pub fn render_clock(&self) -> &RenderClock {
+        &self.render_clock
+    }
+
+    /// Server time (ms) of the snapshot the latest state of vehicle `id` came from.
+    pub fn vehicle_server_time_ms(&self, id: NetEntityId) -> Option<u64> {
+        self.vehicle_server_ms.get(&id).copied()
+    }
+
+    /// Interpolation statistics since the last call (extrapolation share, buffer depth).
+    pub fn take_interp_stats(&mut self) -> InterpStats {
+        std::mem::take(&mut self.interp_stats)
     }
 
     fn tofu_endpoint_key(&self) -> String {
@@ -2262,6 +2583,7 @@ impl ClientTransport {
         self.status = ConnectionStatus::Disconnected;
         self.local_player_id = None;
         self.server_info = ServerInfo::default();
+        self.server_build_info = None;
         self.authenticated_server_ed_pub = None;
         self.pinned_server_ed_pub = None;
         self.server_endpoint_label.clear();
@@ -2273,6 +2595,7 @@ impl ClientTransport {
         self.pending_bag_deltas.clear();
         self.vehicles.clear();
         self.vehicle_last_seen.clear();
+        self.removed_vehicles.clear();
         self.doors.clear();
         self.world_env = WorldEnvState::default();
         self.character = None;
@@ -2284,6 +2607,9 @@ impl ClientTransport {
         self.pending_force_teleports.clear();
         self.last_rx_snapshot_tick = 0;
         self.rx_tick_bits = 0;
+        self.first_unreliable_seq = 0;
+        self.seen_unreliable_seq = 0;
+        self.seen_unreliable_bits = 0;
         self.last_rx_vehicle_tick = 0;
         self.last_rx_unreliable_seq = 0;
         self.pending_snapshot_tick = None;
@@ -2293,6 +2619,7 @@ impl ClientTransport {
         self.server_time_epoch_ms = 0;
         self.latest_server_time_ms = None;
         self.server_time_offset_ms = None;
+        self.reset_net_timelines();
         self.rtt_ms = 0;
         self.rx_window_packets = 0;
         self.rx_packets_per_sec = 0;
@@ -2316,10 +2643,87 @@ impl ClientTransport {
     }
 }
 
+/// Marks `tick` in a 64-tick window whose bit `n` stands for tick `*newest - n`.
+/// Share (%) of the numbered packets from `first_seq` to `newest_seq` (at most the last 64) that
+/// are missing from `bits` (bit `n`: packet `newest_seq - n` arrived). `0.0` below 4 packets.
+fn unreliable_loss_pct(first_seq: u32, newest_seq: u32, bits: u64) -> f32 {
+    if first_seq == 0 || newest_seq == 0 {
+        return 0.0;
+    }
+    let span = newest_seq.wrapping_sub(first_seq).saturating_add(1);
+    if span < 4 {
+        return 0.0;
+    }
+    let window = (span as usize).min(64);
+    let mask = if window >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << window) - 1
+    };
+    let lost = window.saturating_sub((bits & mask).count_ones() as usize);
+    ((lost as f32) * 100.0 / (window as f32)).clamp(0.0, 100.0)
+}
+
+fn note_tick_in_window(newest: &mut u32, bits: &mut u64, tick: u32) {
+    if tick == 0 {
+        return;
+    }
+    if *newest == 0 {
+        *newest = tick;
+        *bits = 1;
+        return;
+    }
+    let d = tick.wrapping_sub(*newest) as i32;
+    if d > 0 {
+        *bits = if d >= 64 { 0 } else { *bits << d } | 1;
+        *newest = tick;
+    } else if d > -64 {
+        *bits |= 1u64 << d.unsigned_abs();
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn standing_peers_between_heartbeats_are_not_dead_reckoning() {
+        use super::dead_reckoned_ms;
+        // Walking peer, render 80 ms past its newest snapshot: dead reckoning.
+        assert_eq!(dead_reckoned_ms(1_080, 1_000, [1.4, 0.0, 0.0]), Some(80));
+        // Standing peer 500 ms after its last idle heartbeat: just holding still.
+        assert_eq!(dead_reckoned_ms(1_500, 1_000, [0.0, 0.05, 0.0]), None);
+        // Interpolating inside the buffer.
+        assert_eq!(dead_reckoned_ms(990, 1_000, [5.0, 0.0, 0.0]), None);
+    }
+
     use super::*;
     use crate::types::{PacketHeader, header_flags};
+
+    #[test]
+    fn loss_counts_missing_packets_not_ticks_the_server_skipped() {
+        let mut c = ClientTransport::new();
+        c.status = ConnectionStatus::Connected;
+        // An idle peer: the server sends one packet every ~15 ticks, numbered 1, 2, 3, ...
+        // Every one of them arrived, so nothing was lost however many ticks passed.
+        for seq in 1..=40 {
+            c.note_unreliable_rx(seq);
+        }
+        assert_eq!(c.packet_loss_pct(), 0.0);
+        // One packet of the next 24 never arrives, one arrives late (out of order).
+        for seq in (41..=64).filter(|&s| s != 50 && s != 60) {
+            c.note_unreliable_rx(seq);
+        }
+        c.note_unreliable_rx(60);
+        let loss = c.packet_loss_pct();
+        assert!((loss - 100.0 / 64.0).abs() < 1e-4, "{loss}");
+        // Too few packets yet, or disconnected: no figure.
+        let mut fresh = ClientTransport::new();
+        fresh.status = ConnectionStatus::Connected;
+        fresh.note_unreliable_rx(7);
+        fresh.note_unreliable_rx(9);
+        assert_eq!(fresh.packet_loss_pct(), 0.0);
+        c.status = ConnectionStatus::Disconnected;
+        assert_eq!(c.packet_loss_pct(), 0.0);
+    }
 
     #[test]
     fn rx_tick_bits_shift_and_set_on_promote() {
@@ -2621,6 +3025,89 @@ mod tests {
     }
 
     #[test]
+    fn v9_server_vehicle_removal_drops_the_car_now_and_blocks_older_snapshots() {
+        let mut client = connected_client_with_peers(&[2]);
+        let now = Instant::now();
+        let mut events = Vec::new();
+        let veh = |id: u32, x: f32| VehicleState {
+            net_id: NetEntityId(id),
+            owner: PlayerId(2),
+            model: 0xabcd,
+            pos: [x, 0.0, 5.0],
+            rot_quat: [0.0, 0.0, 0.0, 1.0],
+            vel: [0.0; 3],
+            ang_vel: [0.0; 3],
+            steer_angle: 0.0,
+            flags: 0,
+            seat_occupants: Vec::new(),
+        };
+        let snap = |seq: u32, server_tick: u32, vehicles: Vec<VehicleState>| Packet {
+            header: PacketHeader {
+                version: PROTOCOL_VERSION,
+                flags: header_flags::UNRELIABLE,
+                seq,
+                ack: 0,
+                ack_bits: 0,
+            },
+            payload: PacketPayload::Unreliable(UnreliableMsg::VehicleSnapshot {
+                server_tick,
+                vehicles,
+            }),
+        };
+        let removed = |sender_id: PlayerId, tick: u32| ReliableMsg::NetEvent {
+            target: EventTarget::Broadcast,
+            sender_id,
+            name: EVENT_VEHICLE_REMOVED.to_owned(),
+            payload: crate::types::encode_vehicle_removed(tick, &[NetEntityId(10)]),
+        };
+
+        client.handle_packet(
+            snap(1, 20, vec![veh(10, 1.0), veh(11, 2.0)]),
+            now,
+            100,
+            &mut events,
+        );
+        assert_eq!(client.vehicles().len(), 2);
+
+        // A player cannot delete vehicles for everyone, and engine events never reach scripts.
+        client.handle_reliable(removed(PlayerId(2), 21), now, 110, &mut events);
+        assert!(client.vehicles().contains_key(&NetEntityId(10)));
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, ClientEvent::NetEvent { .. }))
+        );
+
+        // The server's deletion drops the car at once; the other car stays.
+        client.handle_reliable(removed(PlayerId::SERVER, 21), now, 120, &mut events);
+        assert!(!client.vehicles().contains_key(&NetEntityId(10)));
+        assert!(client.vehicles().contains_key(&NetEntityId(11)));
+
+        // A snapshot from before the deletion arriving late cannot bring it back...
+        client.handle_packet(snap(2, 21, vec![veh(10, 3.0)]), now, 130, &mut events);
+        assert!(!client.vehicles().contains_key(&NetEntityId(10)));
+        // ...a newer one can (the id was reused for a new car).
+        client.handle_packet(snap(3, 22, vec![veh(10, 4.0)]), now, 140, &mut events);
+        assert_eq!(client.vehicles()[&NetEntityId(10)].pos[0], 4.0);
+
+        // Tombstones expire with the stale timeout.
+        let later = now + CLIENT_VEHICLE_STALE_TTL + Duration::from_millis(1);
+        let other = ReliableMsg::NetEvent {
+            target: EventTarget::Broadcast,
+            sender_id: PlayerId::SERVER,
+            name: EVENT_VEHICLE_REMOVED.to_owned(),
+            payload: crate::types::encode_vehicle_removed(23, &[NetEntityId(11)]),
+        };
+        client.handle_reliable(other, later, 150, &mut events);
+        assert_eq!(
+            client.removed_vehicles.keys().copied().collect::<Vec<_>>(),
+            vec![NetEntityId(11)]
+        );
+        assert!(client.vehicles().contains_key(&NetEntityId(10)));
+        assert!(!client.vehicles().contains_key(&NetEntityId(11)));
+    }
+
+    #[test]
     fn p1_06_and_p2_02_reset_disconnected_clears_all_session_fields_and_force_teleport_event() {
         let mut client = connected_client_with_peers(&[2]);
         let now = Instant::now();
@@ -2860,5 +3347,107 @@ mod tests {
             format!("127.0.0.1:{DEFAULT_PORT}")
         );
         live.disconnect("test cleanup");
+    }
+
+    fn chat_packet(seq: u32, message: &str) -> Packet {
+        Packet {
+            header: PacketHeader {
+                version: PROTOCOL_VERSION,
+                flags: header_flags::RELIABLE,
+                seq,
+                ack: 0,
+                ack_bits: 0,
+            },
+            payload: PacketPayload::Reliable(ReliableMsg::Chat {
+                sender_id: PlayerId(2),
+                sender_name: "Peer-2".to_owned(),
+                message: message.to_owned(),
+            }),
+        }
+    }
+
+    fn chat_messages(events: &[ClientEvent]) -> Vec<&str> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                ClientEvent::Chat { message, .. } => Some(message.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A newer server's unknown reliable message must not block the lane behind it.
+    #[test]
+    fn crossplay_unknown_reliable_tag_is_acked_and_lane_keeps_flowing() {
+        let mut client = connected_client_with_peers(&[2]);
+        let now = Instant::now();
+        let mut events = Vec::new();
+
+        // Seq 2 arrives first and waits for seq 1.
+        client.handle_packet(chat_packet(2, "after"), now, 100, &mut events);
+        assert!(chat_messages(&events).is_empty());
+
+        // Seq 1 carries a tag this build does not know.
+        let mut wire = crate::codec::encode_packet(&chat_packet(1, "x")).unwrap();
+        wire[crate::types::PACKET_HEADER_SIZE] = 200;
+        let DecodedPacket::Skipped(skipped) = decode_packet_compat(&wire).unwrap() else {
+            panic!("unknown tag must be skippable");
+        };
+        client.handle_skipped_packet(skipped, now, 110, &mut events);
+
+        assert_eq!(chat_messages(&events), ["after"]);
+        assert_eq!(client.skipped_unknown_packets(), 1);
+        // The skipped sequence is covered by the cumulative ACK sent back to the server.
+        assert_eq!(client.reliable.build_ack_only().header.ack, 2);
+    }
+
+    /// The server's build descriptor is consumed by the transport and never reaches scripts.
+    #[test]
+    fn crossplay_server_build_descriptor_is_stored_not_forwarded() {
+        let mut client = connected_client_with_peers(&[2]);
+        let now = Instant::now();
+        let mut events = Vec::new();
+        assert!(client.server_build_info().is_none());
+        assert!(!client.server_compat().tolerates_unknown());
+        assert!(client.server_compat().is_compatible());
+
+        let build_event = |sender_id: PlayerId, payload: Vec<u8>| ReliableMsg::NetEvent {
+            target: EventTarget::Player(PlayerId(1)),
+            sender_id,
+            name: EVENT_COMPAT_BUILD.to_owned(),
+            payload,
+        };
+        // A descriptor relayed from another player is ignored.
+        client.handle_reliable(
+            build_event(PlayerId(2), BuildInfo::local().encode()),
+            now,
+            100,
+            &mut events,
+        );
+        assert!(client.server_build_info().is_none());
+        // Garbage from the server is ignored too.
+        client.handle_reliable(
+            build_event(PlayerId::SERVER, vec![1, 2, 3]),
+            now,
+            100,
+            &mut events,
+        );
+        assert!(client.server_build_info().is_none());
+
+        client.handle_reliable(
+            build_event(PlayerId::SERVER, BuildInfo::local().encode()),
+            now,
+            100,
+            &mut events,
+        );
+        assert_eq!(client.server_build_info(), Some(&BuildInfo::local()));
+        assert!(client.server_compat().tolerates_unknown());
+        assert!(client.server_compat().same_release);
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, ClientEvent::NetEvent { .. })),
+            "build descriptor must not surface as a script NetEvent"
+        );
     }
 }

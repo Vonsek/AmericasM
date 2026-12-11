@@ -104,9 +104,9 @@ local function isCharacterRpLocked(playerId)
     return GetStateBag(bag, "character:rp_locked") == true
 end
 
-local function debitAuthoritativeCash(playerId, totalCost)
+local function debitAuthoritative(playerId, account, totalCost)
     if type(RemovePlayerMoney) == "function" then
-        local ok, res = RemovePlayerMoney(playerId, "cash", totalCost)
+        local ok, res = RemovePlayerMoney(playerId, account, totalCost)
         if ok then
             return true, res
         end
@@ -116,7 +116,7 @@ local function debitAuthoritativeCash(playerId, totalCost)
     end
     if exports["americasm-economy"] ~= nil then
         local okCall, res = pcall(function()
-            return exports["americasm-economy"]:RemoveMoney(playerId, "cash", totalCost)
+            return exports["americasm-economy"]:RemoveMoney(playerId, account, totalCost)
         end)
         if okCall and type(res) == "table" then
             if res.ok then
@@ -128,9 +128,53 @@ local function debitAuthoritativeCash(playerId, totalCost)
     return false, "authoritative economy service unavailable"
 end
 
-local function refundAuthoritativeCash(playerId, totalCost)
+-- Pays with cash first, then by card (bank) when the cash is short, like a real till.
+-- Returns ok, remaining balance or error, and the account that paid.
+local function debitAuthoritativeCash(playerId, totalCost)
+    local ok, res = debitAuthoritative(playerId, "cash", totalCost)
+    if ok then
+        return true, res, "cash"
+    end
+    if res == "authoritative economy service unavailable" then
+        return false, res, nil
+    end
+    local okBank, resBank = debitAuthoritative(playerId, "bank", totalCost)
+    if okBank then
+        return true, resBank, "bank"
+    end
+    return false, tostring(res), nil
+end
+
+local function playerCanAfford(playerId, totalCost)
+    for _, account in ipairs({ "cash", "bank" }) do
+        local cur = nil
+        if type(GetPlayerMoney) == "function" then
+            local value, err = GetPlayerMoney(playerId, account)
+            if value ~= nil then
+                cur = value
+            elseif not isBridgeUnavailable(err) then
+                cur = 0
+            end
+        end
+        if cur == nil and exports["americasm-economy"] ~= nil then
+            local okCall, value = pcall(function()
+                return exports["americasm-economy"]:GetMoney(playerId, account)
+            end)
+            if okCall and type(value) == "number" then
+                cur = value
+            end
+        end
+        if type(cur) == "number" and cur >= totalCost then
+            return true
+        end
+    end
+    return false
+end
+
+local function refundAuthoritativeCash(playerId, totalCost, account)
+    account = account or "cash"
     if type(AddPlayerMoney) == "function" then
-        local ok, res = AddPlayerMoney(playerId, "cash", totalCost)
+        local ok, res = AddPlayerMoney(playerId, account, totalCost)
         if ok then
             return true, res
         end
@@ -140,7 +184,7 @@ local function refundAuthoritativeCash(playerId, totalCost)
     end
     if exports["americasm-economy"] ~= nil then
         local okCall, res = pcall(function()
-            return exports["americasm-economy"]:AddMoney(playerId, "cash", totalCost)
+            return exports["americasm-economy"]:AddMoney(playerId, account, totalCost)
         end)
         if okCall and type(res) == "table" and res.ok then
             return true, res.balance
@@ -149,12 +193,95 @@ local function refundAuthoritativeCash(playerId, totalCost)
     return false, "refund failed"
 end
 
+-- Styling (clothing/barber) purchases are only charged once the server has applied the
+-- change: the order waits for the replicated `character:appearance` bag to change, the money
+-- is taken at that point, and the success event follows the charge. Nothing is held, so a
+-- timeout, a disconnect or a restart simply drops the order with no charge to undo.
+local STYLING_CONFIRM_TIMEOUT_MS = 15000
+local STYLING_POLL_MS = 500
+local pendingStyling = {} -- [playerId] = order
+
+local function isStylingKind(kind)
+    return kind == "clothing" or kind == "barber"
+end
+
+local function appearanceOf(pid)
+    return GetStateBag("player:" .. tostring(pid), "character:appearance")
+end
+
 local function recordPurchase(entry)
     purchaseHistoryHead = (purchaseHistoryHead % MAX_PURCHASE_HISTORY) + 1
     purchaseHistory[purchaseHistoryHead] = entry
     if purchaseHistoryCount < MAX_PURCHASE_HISTORY then
         purchaseHistoryCount = purchaseHistoryCount + 1
     end
+end
+
+local function finishStylingOrder(pid, order, applied, reason, notifyPlayer)
+    if pendingStyling[pid] ~= order then
+        return
+    end
+    pendingStyling[pid] = nil
+    local failure = reason
+    if applied then
+        local debited, remainingOrErr, paidFrom = debitAuthoritativeCash(pid, order.price)
+        if debited then
+            recordPurchase({
+                playerId = pid,
+                zoneId = order.zoneId,
+                itemId = order.item.id,
+                qty = 1,
+                price = order.price,
+                ts = os.time(),
+            })
+            SetStateBag(
+                "player:" .. tostring(pid),
+                "shop:last_purchase",
+                order.item.id .. "x1@" .. tostring(order.zoneId),
+                true
+            )
+            TriggerClientEvent("cta:shops:purchaseResult", pid, {
+                ok = true,
+                item_id = order.item.id,
+                label = order.item.label,
+                kind = order.item.kind,
+                slot = order.item.slot,
+                zone_id = order.zoneId,
+                qty = 1,
+                price = order.price,
+                cash_remaining = remainingOrErr,
+                paid_from = paidFrom,
+            })
+            return
+        end
+        failure = string.format("Payment declined ($%d): %s", order.price, tostring(remainingOrErr))
+        print("[americasm-shops] styling change applied but payment declined player=" .. tostring(pid) .. " item=" .. order.item.id .. ": " .. tostring(remainingOrErr))
+    end
+    if notifyPlayer then
+        TriggerClientEvent("cta:shops:purchaseResult", pid, {
+            ok = false,
+            item_id = order.item.id,
+            error = tostring(failure) .. "; you were not charged.",
+        })
+    end
+end
+
+local function pollStylingOrder(pid, order)
+    if pendingStyling[pid] ~= order then
+        return
+    end
+    if appearanceOf(pid) ~= order.baseline then
+        finishStylingOrder(pid, order, true, nil, true)
+        return
+    end
+    order.waitedMs = order.waitedMs + STYLING_POLL_MS
+    if order.waitedMs >= STYLING_CONFIRM_TIMEOUT_MS then
+        finishStylingOrder(pid, order, false, "The appearance change was not applied", true)
+        return
+    end
+    SetTimeout(STYLING_POLL_MS, function()
+        pollStylingOrder(pid, order)
+    end)
 end
 
 local function processPurchase(playerId, itemId, rawQty)
@@ -191,6 +318,16 @@ local function processPurchase(playerId, itemId, rawQty)
         end
     end
 
+    local styling = isStylingKind(item.kind)
+    if styling then
+        if qty ~= 1 then
+            return false, "Styling items are bought one at a time."
+        end
+        if pendingStyling[pid] ~= nil then
+            return false, "Your previous styling purchase is still being applied."
+        end
+    end
+
     -- 3. Verify inventory service is available for inventory-backed items BEFORE debiting cash.
     local invItemId = INVENTORY_ITEM_MAP[item.id]
     if invItemId ~= nil then
@@ -203,8 +340,38 @@ local function processPurchase(playerId, itemId, rawQty)
         end
     end
 
+    if styling then
+        -- Charged later, when the server has applied the change; only check the funds now.
+        if not playerCanAfford(pid, totalCost) then
+            return false, string.format("Payment declined ($%d): insufficient funds", totalCost)
+        end
+        local order = {
+            item = item,
+            zoneId = zone.id,
+            price = totalCost,
+            baseline = appearanceOf(pid),
+            waitedMs = 0,
+        }
+        pendingStyling[pid] = order
+        TriggerClientEvent("cta:shops:purchaseResult", pid, {
+            ok = true,
+            pending = true,
+            item_id = item.id,
+            label = item.label,
+            kind = item.kind,
+            slot = item.slot,
+            zone_id = zone.id,
+            qty = 1,
+            price = totalCost,
+        })
+        SetTimeout(STYLING_POLL_MS, function()
+            pollStylingOrder(pid, order)
+        end)
+        return true, string.format("Order for %s placed ($%d); you are charged when the change is applied.", item.label, totalCost)
+    end
+
     -- 4. Authoritatively debit player cash via native economy bridge or americasm-economy.
-    local debited, remainingOrErr = debitAuthoritativeCash(pid, totalCost)
+    local debited, remainingOrErr, paidFrom = debitAuthoritativeCash(pid, totalCost)
     if not debited then
         return false, string.format("Payment declined ($%d): %s", totalCost, tostring(remainingOrErr))
     end
@@ -215,8 +382,10 @@ local function processPurchase(playerId, itemId, rawQty)
             return exports["americasm-inventory"]:AddItem(pid, invItemId, qty)
         end)
         if not okInv or type(invRes) ~= "table" or not invRes.ok then
-            refundAuthoritativeCash(pid, totalCost)
-            local invErr = (type(invRes) == "table" and invRes.error) or "inventory grant failed"
+            refundAuthoritativeCash(pid, totalCost, paidFrom)
+            local invErr = (type(invRes) == "table" and invRes.error)
+                or (not okInv and tostring(invRes))
+                or "inventory grant failed"
             return false, "Inventory rejected item (" .. tostring(invErr) .. "); payment refunded."
         end
     end
@@ -225,7 +394,7 @@ local function processPurchase(playerId, itemId, rawQty)
     if item.kind == "weapon" and item.weaponHash ~= nil and type(GivePlayerWeapon) == "function" then
         local okWep, wepRes = pcall(GivePlayerWeapon, pid, item.weaponHash, 60 * qty)
         if not okWep or wepRes == false then
-            refundAuthoritativeCash(pid, totalCost)
+            refundAuthoritativeCash(pid, totalCost, paidFrom)
             return false, "Weapon grant failed; payment refunded."
         end
     end
@@ -252,8 +421,10 @@ local function processPurchase(playerId, itemId, rawQty)
         qty = qty,
         price = totalCost,
         cash_remaining = remainingOrErr,
+        paid_from = paidFrom,
     })
-    return true, string.format("Purchased %dx %s for $%d", qty, item.label, totalCost)
+    local via = (paidFrom == "bank") and " (card)" or ""
+    return true, string.format("Purchased %dx %s for $%d%s", qty, item.label, totalCost, via)
 end
 
 RegisterNetEvent("cta:shops:open", function()
@@ -290,6 +461,7 @@ RegisterNetEvent("cta:shops:buy", function(itemId, qty)
     end
     local ok, msg = processPurchase(src, itemId, qty)
     if not ok then
+        print("[americasm-shops] purchase rejected player=" .. tostring(src) .. " item=" .. tostring(itemId) .. ": " .. tostring(msg))
         TriggerClientEvent("cta:shops:purchaseResult", src, {
             ok = false,
             item_id = tostring(itemId or ""),
@@ -326,8 +498,18 @@ RegisterCommand("buy", function(src, args)
     local itemId = args and args[1] or ""
     local qty = args and args[2] or nil
     local ok, msg = processPurchase(src, itemId, qty)
+    if not ok then
+        print("[americasm-shops] purchase rejected player=" .. tostring(src) .. " item=" .. tostring(itemId) .. ": " .. tostring(msg))
+    end
     TriggerClientEvent("cta:ui:chatMessage", src, "Shops", (ok and "[OK] " or "[DENIED] ") .. tostring(msg))
 end, false)
+
+AddEventHandler("playerDropped", function(playerId)
+    local pid = parsePlayerId(playerId) or parsePlayerId(source)
+    if pid ~= nil then
+        pendingStyling[pid] = nil
+    end
+end)
 
 exports("findNearbyShop", function(playerId, requiredKind)
     local pid = parsePlayerId(playerId)

@@ -54,10 +54,7 @@ pub enum NativeCallOutcome {
     /// Native handler executed cleanly; contains the 3-slot (24-byte) return buffer.
     Ok([u64; 3]),
     /// Handler prologue hash did not match `expected_hash`; handler was NOT called.
-    HashMismatch {
-        expected: u64,
-        actual: Option<u64>,
-    },
+    HashMismatch { expected: u64, actual: Option<u64> },
     /// Handler address failed pointer sanity validation.
     InvalidHandler,
     /// Bounded queue was at capacity (`MAX_QUEUED_NATIVES`).
@@ -92,11 +89,7 @@ pub fn extract_handler_prologue_hash<M: ProcessMemory>(
 
     // Pass 1: exact `mov rcx, imm64; mov [rax], rcx` (`48 B9 <8B> 48 89 08`).
     for win in bytes.windows(13) {
-        if win[0] == 0x48
-            && win[1] == 0xB9
-            && win[10] == 0x48
-            && win[11] == 0x89
-            && win[12] == 0x08
+        if win[0] == 0x48 && win[1] == 0xB9 && win[10] == 0x48 && win[11] == 0x89 && win[12] == 0x08
         {
             let mut raw = [0u8; 8];
             raw.copy_from_slice(&win[2..10]);

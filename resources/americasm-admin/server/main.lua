@@ -107,6 +107,9 @@ RegisterCommand("tp", function(src, args)
     if not canActOnTarget(src, tid) then
         return
     end
+    if type(SetPlayerCoords) == "function" then
+        SetPlayerCoords(tid, x, y, z)
+    end
     TriggerClientEvent("admin:tp", tid, { x = x, y = y, z = z })
     recordAdminAction(src, "tp", "#" .. tostring(tid), string.format("%.1f,%.1f,%.1f", x, y, z))
     replyAdmin(src, string.format("Teleported #%d to (%.1f, %.1f, %.1f).", tid, x, y, z))
@@ -134,6 +137,9 @@ RegisterCommand("bring", function(src, args)
     if x == nil then
         replyAdmin(src, "Destination player #" .. tostring(destId) .. " coordinates unavailable.")
         return
+    end
+    if type(SetPlayerCoords) == "function" then
+        SetPlayerCoords(tid, x, y, z)
     end
     TriggerClientEvent("admin:tp", tid, { x = x, y = y, z = z })
     recordAdminAction(src, "bring", "#" .. tostring(tid), "to #" .. tostring(destId))

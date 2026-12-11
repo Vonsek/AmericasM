@@ -1,0 +1,173 @@
+/* Emote wheel. Flat surfaces, 1px borders, no gradients, no glow, no backdrop blur. */
+
+:root {
+  --font-sans: "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+  --bg-surface: #232C39;
+  --bg-surface-hover: #2F3B4D;
+  --bg-inset: #11161E;
+  --border: #2E3A4B;
+  --border-strong: #4A5B72;
+  --text-primary: #F0F4F8;
+  --text-secondary: #9AB0C4;
+  --text-muted: #6B7E91;
+  --accent: #4CA3E8;
+  --danger: #D94444;
+  --wheel-size: 420px;
+  --slot-size: 96px;
+}
+
+* {
+  box-sizing: border-box;
+  user-select: none;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 14px;
+}
+
+.hidden {
+  display: none !important;
+}
+
+.backdrop {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 20px;
+  background-color: rgba(10, 13, 18, 0.45);
+}
+
+.wheel {
+  position: relative;
+  width: var(--wheel-size);
+  height: var(--wheel-size);
+}
+
+.wheel-ring {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  border: 1px solid var(--border);
+  background-color: rgba(17, 22, 30, 0.82);
+}
+
+.slot {
+  position: absolute;
+  width: var(--slot-size);
+  height: var(--slot-size);
+  margin-left: calc(var(--slot-size) / -2);
+  margin-top: calc(var(--slot-size) / -2);
+  border-radius: 50%;
+  border: 1px solid var(--border);
+  background-color: var(--bg-surface);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 8px;
+  transition: background-color 80ms linear, border-color 80ms linear, transform 80ms linear;
+}
+
+.slot:hover,
+.slot:focus-visible {
+  outline: none;
+  background-color: var(--bg-surface-hover);
+  border-color: var(--accent);
+  transform: scale(1.06);
+}
+
+.slot .slot-index {
+  position: absolute;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
+.hub {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 120px;
+  height: 120px;
+  margin: -60px 0 0 -60px;
+  border-radius: 50%;
+  border: 1px solid var(--border-strong);
+  background-color: var(--bg-inset);
+  color: var(--text-primary);
+  font: inherit;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+}
+
+.hub:hover,
+.hub:focus-visible {
+  outline: none;
+  border-color: var(--danger);
+}
+
+.hub-label {
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.hub-hint {
+  font-size: 11px;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.footer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background-color: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.keycap {
+  display: inline-block;
+  min-width: 22px;
+  padding: 1px 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: 3px;
+  background-color: var(--bg-inset);
+  color: var(--text-primary);
+  font-size: 11px;
+  text-align: center;
+}
+
+.sep {
+  width: 1px;
+  height: 12px;
+  background-color: var(--border);
+  margin: 0 4px;
+}

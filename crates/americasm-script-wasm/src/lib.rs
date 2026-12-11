@@ -489,6 +489,38 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn wasm_signed_div_min_by_minus_one_traps() {
+        let mut b = WasmModuleBuilder::new();
+        let t32 = b.add_type(&[0x7F, 0x7F], &[0x7F]);
+        let t64 = b.add_type(&[0x7E, 0x7E], &[0x7E]);
+        let f32d = b.add_func(t32, vec![0x20, 0x00, 0x20, 0x01, 0x6D]);
+        b.export_func("div32", f32d);
+        let f64d = b.add_func(t64, vec![0x20, 0x00, 0x20, 0x01, 0x7F]);
+        b.export_func("div64", f64d);
+        let (root, bundle) = make_temp_wasm_resource("wasm_div_ovf", &b.finish());
+        let host = InMemoryHostApi::new();
+        let mut rt = WasmScriptRuntime::new(
+            ScriptSide::Server,
+            WasmSandboxConfig {
+                fuel_budget: 2_000,
+                hard_budget_us: 1_000_000,
+                max_memory_pages: 16,
+            },
+        );
+        rt.load_resource(&bundle, &host).unwrap();
+        let call = |rt: &mut WasmScriptRuntime, f: &str, a: i64, d: i64| {
+            rt.call_export("wasm_div_ovf", f, vec![ScriptValue::Int(a), ScriptValue::Int(d)], &host)
+        };
+        assert_eq!(call(&mut rt, "div32", -7, 2).unwrap(), ScriptValue::Int(-3));
+        assert_eq!(call(&mut rt, "div64", -7, 2).unwrap(), ScriptValue::Int(-3));
+        let e32 = call(&mut rt, "div32", i64::from(i32::MIN), -1).unwrap_err();
+        assert!(matches!(e32, ScriptError::Runtime { .. }), "{e32:?}");
+        let e64 = call(&mut rt, "div64", i64::MIN, -1).unwrap_err();
+        assert!(matches!(e64, ScriptError::Runtime { .. }), "{e64:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
     /// Module that logs "stopped" from `on_resource_stop` and "evt" from `on_event`.
     fn build_event_logger_module(register_net_event: Option<&str>) -> Vec<u8> {
         let mut b = WasmModuleBuilder::new();

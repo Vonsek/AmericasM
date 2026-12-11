@@ -3,7 +3,7 @@ api_version = 2
 name = "americasm-death-respawn"
 version = "2.0.0"
 author = "AmericasM Core"
-description = "Server-authoritative RP downed state, bleedout HUD, EMS distress pings, in-place RevivePlayer CPR & hospital respawn"
+description = "Server-authoritative death handling: hospital respawn for any game mode, plus an optional roleplay downed state (bleedout HUD, EMS pings, CPR revive) that follows the gameplay preset"
 dependencies = ["americasm-lib"]
 
 [imports]

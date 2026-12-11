@@ -86,6 +86,45 @@ pub enum RawInputQueryResult {
     Error(u32),
 }
 
+/// Chromium feature that moves sandboxed iframes into their own renderer process. Requests made
+/// from such an out-of-process frame do not raise `WebResourceRequested`, so every NUI frame's
+/// stylesheet and script went to the network and failed after ~5 s: on a fresh WebView2 profile
+/// (no variations seed yet) the first join showed raw unstyled HTML over the game.
+pub const ISOLATE_SANDBOXED_IFRAMES_FEATURE: &str = "IsolateSandboxedIframes";
+
+/// `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` value that keeps NUI frames in-process: `current`
+/// with [`ISOLATE_SANDBOXED_IFRAMES_FEATURE`] added to its `--disable-features` list (or a new
+/// switch). Returns `None` when `current` already disables it.
+pub fn browser_args_keeping_frames_in_process(current: &str) -> Option<String> {
+    const SWITCH: &str = "--disable-features=";
+    if current
+        .split_whitespace()
+        .filter_map(|arg| arg.strip_prefix(SWITCH))
+        .any(|list| list.split(',').any(|f| f == ISOLATE_SANDBOXED_IFRAMES_FEATURE))
+    {
+        return None;
+    }
+    let mut merged = false;
+    let mut args: Vec<String> = current
+        .split_whitespace()
+        .map(|arg| match arg.strip_prefix(SWITCH) {
+            Some(list) if !merged => {
+                merged = true;
+                if list.is_empty() {
+                    format!("{SWITCH}{ISOLATE_SANDBOXED_IFRAMES_FEATURE}")
+                } else {
+                    format!("{SWITCH}{list},{ISOLATE_SANDBOXED_IFRAMES_FEATURE}")
+                }
+            }
+            _ => arg.to_owned(),
+        })
+        .collect();
+    if !merged {
+        args.push(format!("{SWITCH}{ISOLATE_SANDBOXED_IFRAMES_FEATURE}"));
+    }
+    Some(args.join(" "))
+}
+
 /// Abstraction over Win32 `GetRegisteredRawInputDevices` / `RegisterRawInputDevices`
 /// so snapshot/restore retry, clamping, and empty-snapshot semantics are 100% unit-testable.
 pub trait RawInputApi {
@@ -798,6 +837,15 @@ mod win_impl {
     unsafe extern "system" {
         fn GetKeyState(n_virt_key: i32) -> i16;
         fn EnableWindow(hwnd: HWND, enable: BOOL) -> BOOL;
+        fn ClientToScreen(hwnd: HWND, point: *mut [i32; 2]) -> BOOL;
+        fn SetLayeredWindowAttributes(hwnd: HWND, key: u32, alpha: u8, flags: u32) -> BOOL;
+        fn SetParent(hwnd: HWND, new_parent: HWND) -> HWND;
+        fn IsWindow(hwnd: HWND) -> BOOL;
+        fn IsWindowVisible(hwnd: HWND) -> BOOL;
+        fn IsIconic(hwnd: HWND) -> BOOL;
+        fn GetForegroundWindow() -> HWND;
+        fn ShowWindow(hwnd: HWND, cmd: i32) -> BOOL;
+        fn SetTimer(hwnd: HWND, id: usize, elapse_ms: u32, func: *const c_void) -> usize;
         fn GetFocus() -> HWND;
         fn SetFocus(hwnd: HWND) -> HWND;
         fn IsChild(hwnd_parent: HWND, hwnd: HWND) -> BOOL;
@@ -811,6 +859,35 @@ mod win_impl {
             ui_num_devices: u32,
             cb_size: u32,
         ) -> BOOL;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetEnvironmentVariableW(name: *const u16, buffer: *mut u16, size: u32) -> u32;
+        fn SetEnvironmentVariableW(name: *const u16, value: *const u16) -> BOOL;
+    }
+
+    /// Keeps sandboxed NUI frames in the host's renderer so `WebResourceRequested` serves their
+    /// stylesheets and scripts (see [`super::browser_args_keeping_frames_in_process`]). The
+    /// WebView2 runtime reads this variable when the environment is created.
+    fn keep_nui_frames_in_process() {
+        let name = to_wide("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS");
+        let current = unsafe {
+            let len = GetEnvironmentVariableW(name.as_ptr(), ptr::null_mut(), 0);
+            if len == 0 {
+                String::new()
+            } else {
+                let mut buf = vec![0u16; len as usize];
+                let written = GetEnvironmentVariableW(name.as_ptr(), buf.as_mut_ptr(), len);
+                String::from_utf16_lossy(&buf[..(written as usize).min(buf.len())])
+            }
+        };
+        if let Some(args) = super::browser_args_keeping_frames_in_process(&current) {
+            let value = to_wide(&args);
+            unsafe {
+                SetEnvironmentVariableW(name.as_ptr(), value.as_ptr());
+            }
+        }
     }
 
     struct Win32RawInputApi;
@@ -991,6 +1068,14 @@ mod win_impl {
     };
 
     /// `ICoreWebView2WebMessageReceivedEventHandler` `{57213f19-00e6-49fa-8e07-898ea01ecbd2}`.
+    /// `ICoreWebView2NavigationCompletedEventHandler` `{d33a35bf-1c49-4f98-93ab-006e0533fe1c}`.
+    const IID_ICOREWEBVIEW2_NAVIGATION_COMPLETED_EVENT_HANDLER: Guid = Guid {
+        data1: 0xD33A_35BF,
+        data2: 0x1C49,
+        data3: 0x4F98,
+        data4: [0x93, 0xAB, 0x00, 0x6E, 0x05, 0x33, 0xFE, 0x1C],
+    };
+
     const IID_ICOREWEBVIEW2_WEB_MESSAGE_RECEIVED_EVENT_HANDLER: Guid = Guid {
         data1: 0x5721_3F19,
         data2: 0x00E6,
@@ -1104,7 +1189,7 @@ mod win_impl {
         add_zoom_factor_changed: *const c_void,
         remove_zoom_factor_changed: *const c_void,
         set_bounds_and_zoom_factor: *const c_void,
-        move_focus: *const c_void,
+        move_focus: unsafe extern "system" fn(*mut c_void, i32) -> HResult,
         add_move_focus_requested: *const c_void,
         remove_move_focus_requested: *const c_void,
         add_got_focus: *const c_void,
@@ -1175,7 +1260,8 @@ mod win_impl {
         remove_source_changed: *const c_void,
         add_history_changed: *const c_void,
         remove_history_changed: *const c_void,
-        add_navigation_completed: *const c_void,
+        add_navigation_completed:
+            unsafe extern "system" fn(*mut c_void, *mut c_void, *mut EventRegistrationToken) -> HResult,
         remove_navigation_completed: *const c_void,
         add_frame_navigation_starting: *const c_void,
         remove_frame_navigation_starting: *const c_void,
@@ -1232,6 +1318,7 @@ mod win_impl {
         assert!(std::mem::offset_of!(ICoreWebView2Vtbl, get_settings) == 3 * PTR);
         assert!(std::mem::offset_of!(ICoreWebView2Vtbl, navigate) == 5 * PTR);
         assert!(std::mem::offset_of!(ICoreWebView2Vtbl, add_navigation_starting) == 7 * PTR);
+        assert!(std::mem::offset_of!(ICoreWebView2Vtbl, add_navigation_completed) == 15 * PTR);
         assert!(std::mem::offset_of!(ICoreWebView2Vtbl, post_web_message_as_json) == 32 * PTR);
         assert!(std::mem::offset_of!(ICoreWebView2Vtbl, add_web_message_received) == 34 * PTR);
         assert!(std::mem::offset_of!(ICoreWebView2Vtbl, add_new_window_requested) == 44 * PTR);
@@ -1668,9 +1755,28 @@ mod win_impl {
         controller: *mut c_void,
         webview: *mut c_void,
         pending_cmds: Vec<NuiHostCmd>,
+        /// `__host__.html` finished loading. Messages posted before that are dropped by WebView2
+        /// (they reach the old blank document), so commands wait in `pending_cmds` until then.
+        shell_ready: bool,
         cmd_rx: Receiver<NuiHostCmd>,
         focused: bool,
         raw_input_snapshot: super::RawInputSnapshot,
+        /// The host floats over the game as a click-through top-level popup while the NUI is
+        /// unfocused (default; `AMERICASM_NUI_HOST=child` keeps the old always-child host).
+        ///
+        /// Why: a child window owned by another thread attaches its input queue to the game
+        /// window's thread, and WebView2 adds Edge's own cross-process windows under it, so the
+        /// game window shared one input queue with the Edge browser and GPU processes. Live, the
+        /// mouse camera then skipped 16% of frames and lost 3% of the mouse movement (4% and none
+        /// without the NUI). A focused NUI docks back as a child, where Win32 keyboard focus works
+        /// as before; mouse look does not run while it is focused.
+        toplevel: bool,
+        /// The host is currently the game window's child (always when `!toplevel`).
+        docked: bool,
+        /// Undocked host currently shown (it hides while the game is minimised or in the background).
+        shown: bool,
+        /// Last screen rect the undocked host was placed at: `[x, y, w, h]`.
+        last_place: Option<[i32; 4]>,
     }
 
     impl Drop for StaRuntime {
@@ -1700,6 +1806,156 @@ mod win_impl {
 
     impl StaRuntime {
         fn apply_window_focus_style(&mut self, focused: bool) {
+            if focused && self.toplevel {
+                self.set_docked(true);
+            }
+            self.apply_focus_style_inner(focused);
+            if !focused && self.toplevel {
+                self.set_docked(false);
+            }
+        }
+
+        /// Moves the host between "child of the game window" (focused NUI) and "click-through
+        /// top-level popup over it" (unfocused), see [`StaRuntime::toplevel`].
+        fn set_docked(&mut self, dock: bool) {
+            if self.docked == dock || self.child_hwnd.is_null() || self.parent_hwnd.is_null() {
+                return;
+            }
+            const WS_POPUP: u32 = 0x8000_0000;
+            const GWL_STYLE: i32 = -16;
+            // Layered child windows need a Windows 8 manifest the host exe may lack, so the
+            // layered bit is only set while the host is a top-level popup.
+            const WS_EX_LAYERED: isize = 0x0008_0000;
+            let host = self.child_hwnd;
+            unsafe {
+                if IsWindow(self.parent_hwnd) == 0 {
+                    return;
+                }
+                let style = GetWindowLongPtrW(host, GWL_STYLE) as u32;
+                if dock {
+                    let _ = SetWindowPos(
+                        host,
+                        HWND_NOTOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                    );
+                    let ex = GetWindowLongPtrW(host, GWL_EXSTYLE);
+                    SetWindowLongPtrW(host, GWL_EXSTYLE, ex & !WS_EX_LAYERED);
+                    // SetParent docs: set WS_CHILD before parenting a former top-level window.
+                    SetWindowLongPtrW(
+                        host,
+                        GWL_STYLE,
+                        ((style & !WS_POPUP) | WS_CHILD | WS_CLIPSIBLINGS) as i32 as isize,
+                    );
+                    let _ = SetParent(host, self.parent_hwnd);
+                } else {
+                    // ...and clear it after un-parenting.
+                    let _ = SetParent(host, ptr::null_mut());
+                    SetWindowLongPtrW(
+                        host,
+                        GWL_STYLE,
+                        ((style & !(WS_CHILD | WS_CLIPSIBLINGS)) | WS_POPUP) as i32 as isize,
+                    );
+                    let ex = GetWindowLongPtrW(host, GWL_EXSTYLE);
+                    SetWindowLongPtrW(host, GWL_EXSTYLE, ex | WS_EX_LAYERED);
+                    // LWA_ALPHA, fully opaque: per-pixel transparency comes from WebView2.
+                    SetLayeredWindowAttributes(host, 0, 255, 0x2);
+                }
+            }
+            self.docked = dock;
+            self.shown = true;
+            self.last_place = None;
+            unsafe {
+                let _ = ShowWindow(host, SW_SHOWNOACTIVATE);
+            }
+            self.apply_resize(0, 0);
+        }
+
+        /// Timer tick for the undocked host: follow the game window's client area, stay above
+        /// it, and hide while the game is minimised or another app is in front.
+        fn follow_game_window(&mut self) {
+            if !self.toplevel
+                || self.docked
+                || self.child_hwnd.is_null()
+                || self.parent_hwnd.is_null()
+            {
+                return;
+            }
+            let (host, game) = (self.child_hwnd, self.parent_hwnd);
+            unsafe {
+                if IsWindow(game) == 0 {
+                    return;
+                }
+                let fg = GetForegroundWindow();
+                let show =
+                    IsWindowVisible(game) != 0 && IsIconic(game) == 0 && (fg == game || fg == host);
+                if show != self.shown {
+                    self.shown = show;
+                    let _ = ShowWindow(host, if show { SW_SHOWNOACTIVATE } else { SW_HIDE });
+                    if show {
+                        let _ = SetWindowPos(
+                            host,
+                            HWND_TOPMOST,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                        );
+                    }
+                }
+                if !show {
+                    return;
+                }
+                let mut rc = RECT {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                };
+                if GetClientRect(game, &mut rc) == 0 {
+                    return;
+                }
+                let origin = toplevel_origin(game);
+                let place = [
+                    origin[0],
+                    origin[1],
+                    (rc.right - rc.left).max(1),
+                    (rc.bottom - rc.top).max(1),
+                ];
+                if self.last_place == Some(place) {
+                    return;
+                }
+                self.last_place = Some(place);
+                let _ = SetWindowPos(
+                    host,
+                    HWND_TOPMOST,
+                    place[0],
+                    place[1],
+                    place[2],
+                    place[3],
+                    SWP_NOACTIVATE,
+                );
+                if !self.controller.is_null() {
+                    let vtbl = *(self.controller as *const *const ICoreWebView2ControllerVtbl);
+                    let _ = ((*vtbl).put_bounds)(
+                        self.controller,
+                        RECT {
+                            left: 0,
+                            top: 0,
+                            right: place[2],
+                            bottom: place[3],
+                        },
+                    );
+                    let _ = ((*vtbl).notify_parent_window_position_changed)(self.controller);
+                }
+            }
+        }
+
+        fn apply_focus_style_inner(&mut self, focused: bool) {
             self.focused = focused;
             if self.child_hwnd.is_null() {
                 return;
@@ -1727,6 +1983,13 @@ mod win_impl {
                 // Keep the WebView2 child window disabled whenever unfocused so its internal
                 // Chromium child HWND can never steal Win32 keyboard focus from the game/overlay.
                 let _ = EnableWindow(self.child_hwnd, BOOL::from(focused));
+                // A focused NUI page needs Win32 keyboard focus too, or its own Enter / Esc
+                // handlers never fire (the welcome card stayed open on Enter).
+                if focused && !self.controller.is_null() {
+                    let vtbl = *(self.controller as *const *const ICoreWebView2ControllerVtbl);
+                    // COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC
+                    let _ = ((*vtbl).move_focus)(self.controller, 0);
+                }
                 // Hand Win32 keyboard focus back to the game, so a released NUI never keeps the
                 // keyboard.
                 if !focused && !self.parent_hwnd.is_null() {
@@ -1740,7 +2003,13 @@ mod win_impl {
             }
         }
 
-        fn apply_resize(&self, width: u32, height: u32) {
+        fn apply_resize(&mut self, width: u32, height: u32) {
+            if self.toplevel && !self.docked {
+                // The undocked host always covers the game window's client area.
+                self.last_place = None;
+                self.follow_game_window();
+                return;
+            }
             let (w, h) = if width > 0 && height > 0 {
                 (width as i32, height as i32)
             } else {
@@ -1817,8 +2086,8 @@ mod win_impl {
                 }
                 _ => {}
             }
-            if self.webview.is_null() {
-                if self.pending_cmds.len() < 128 {
+            if self.webview.is_null() || !self.shell_ready {
+                if self.pending_cmds.len() < 512 {
                     self.pending_cmds.push(cmd);
                 }
                 return true;
@@ -1854,6 +2123,24 @@ mod win_impl {
         static TLS_STA: RefCell<Option<Rc<RefCell<StaRuntime>>>> = const { RefCell::new(None) };
     }
 
+    const FOLLOW_TIMER_ID: usize = 0x4E55;
+    const WM_TIMER: u32 = 0x0113;
+    const SW_HIDE: i32 = 0;
+    const SW_SHOWNOACTIVATE: i32 = 4;
+    const HWND_TOPMOST: HWND = -1isize as HWND;
+    const HWND_NOTOPMOST: HWND = -2isize as HWND;
+
+    /// Screen position of `parent`'s client-area origin (where the undocked host goes).
+    fn toplevel_origin(parent: HWND) -> [i32; 2] {
+        let mut pt = [0i32; 2];
+        if !parent.is_null() {
+            unsafe {
+                ClientToScreen(parent, &mut pt);
+            }
+        }
+        pt
+    }
+
     unsafe extern "system" fn sta_wndproc(
         hwnd: HWND,
         msg: u32,
@@ -1865,6 +2152,16 @@ mod win_impl {
                 TLS_STA.with(|cell| {
                     if let Some(rt) = cell.borrow().as_ref() {
                         let _ = rt.borrow_mut().drain_commands();
+                    }
+                });
+                0
+            }
+            WM_TIMER if wparam == FOLLOW_TIMER_ID => {
+                TLS_STA.with(|cell| {
+                    if let Some(rt) = cell.borrow().as_ref()
+                        && let Ok(mut rt) = rt.try_borrow_mut()
+                    {
+                        rt.follow_game_window();
                     }
                 });
                 0
@@ -2195,11 +2492,28 @@ mod win_impl {
             let _ = ((*ctrl_vtbl).add_accelerator_key_pressed)(controller, accel_handler, &mut tok);
             com_release(accel_handler);
 
+            // Frame mounts, focus and resource messages queued so far (and any sent while the
+            // shell loads) are delivered once `__host__.html` has loaded and its script listens.
+            let nav_handler = CallbackHandler::<*mut c_void, *mut c_void>::into_com_ptr(
+                IID_ICOREWEBVIEW2_NAVIGATION_COMPLETED_EVENT_HANDLER,
+                move |_sender, _args| {
+                    TLS_STA.with(|cell| {
+                        if let Some(rt) = cell.borrow().as_ref()
+                            && let Ok(mut rt) = rt.try_borrow_mut()
+                        {
+                            rt.shell_ready = true;
+                            rt.flush_pending_after_ready();
+                        }
+                    });
+                    S_OK
+                },
+            );
+            let _ = ((*wv_vtbl).add_navigation_completed)(webview, nav_handler, &mut tok);
+            com_release(nav_handler);
+
             let _ = ((*ctrl_vtbl).put_is_visible)(controller, 1);
             let shell_url = to_wide(VIRTUAL_HOST_SHELL_URL);
             let _ = ((*wv_vtbl).navigate)(webview, shell_url.as_ptr());
-
-            rt_rc.borrow_mut().flush_pending_after_ready();
             let raw_input_snapshot = rt_rc.borrow().raw_input_snapshot.clone();
             restore_process_raw_input(&raw_input_snapshot);
         }
@@ -2278,21 +2592,57 @@ mod win_impl {
                 // child HWND / controller so NUI never steals raw mouse camera look from the game.
                 let raw_input_snapshot = capture_process_raw_input();
 
-                let child_hwnd = unsafe {
-                    CreateWindowExW(
-                        WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
-                        class_name.as_ptr(),
-                        ptr::null(),
-                        WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_DISABLED,
-                        0,
-                        0,
-                        w,
-                        h,
-                        parent_hwnd,
-                        ptr::null_mut(),
-                        hinstance,
-                        ptr::null(),
-                    )
+                // Default: start as the click-through top-level popup (see `StaRuntime::toplevel`).
+                let toplevel = std::env::var("AMERICASM_NUI_HOST").as_deref() != Ok("child");
+                let child_hwnd = if toplevel {
+                    // WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP
+                    // | WS_EX_NOPARENTNOTIFY
+                    const EX_TOPLEVEL: u32 =
+                        0x0008_0000 | 0x0000_0080 | 0x0000_0008 | 0x0020_0000 | 0x0000_0004;
+                    const WS_POPUP: u32 = 0x8000_0000;
+                    let origin = toplevel_origin(parent_hwnd);
+                    let hwnd = unsafe {
+                        CreateWindowExW(
+                            WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | EX_TOPLEVEL,
+                            class_name.as_ptr(),
+                            ptr::null(),
+                            WS_POPUP | WS_VISIBLE | WS_DISABLED,
+                            origin[0],
+                            origin[1],
+                            w,
+                            h,
+                            ptr::null_mut(),
+                            ptr::null_mut(),
+                            hinstance,
+                            ptr::null(),
+                        )
+                    };
+                    if !hwnd.is_null() {
+                        // LWA_ALPHA, fully opaque: per-pixel transparency comes from WebView2.
+                        // The timer keeps the popup on the game window (`follow_game_window`).
+                        unsafe {
+                            SetLayeredWindowAttributes(hwnd, 0, 255, 0x2);
+                            SetTimer(hwnd, FOLLOW_TIMER_ID, 100, ptr::null());
+                        }
+                    }
+                    hwnd
+                } else {
+                    unsafe {
+                        CreateWindowExW(
+                            WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
+                            class_name.as_ptr(),
+                            ptr::null(),
+                            WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_DISABLED,
+                            0,
+                            0,
+                            w,
+                            h,
+                            parent_hwnd,
+                            ptr::null_mut(),
+                            hinstance,
+                            ptr::null(),
+                        )
+                    }
                 };
                 if child_hwnd.is_null() {
                     restore_process_raw_input(&raw_input_snapshot);
@@ -2317,9 +2667,14 @@ mod win_impl {
                     controller: ptr::null_mut(),
                     webview: ptr::null_mut(),
                     pending_cmds: Vec::new(),
+                    shell_ready: false,
                     cmd_rx,
                     focused: false,
                     raw_input_snapshot,
+                    toplevel,
+                    docked: !toplevel,
+                    shown: true,
+                    last_place: None,
                 }));
                 TLS_STA.with(|cell| {
                     *cell.borrow_mut() = Some(Rc::clone(&rt_rc));
@@ -2355,6 +2710,7 @@ mod win_impl {
                     S_OK
                 });
 
+                keep_nui_frames_in_process();
                 let hr_env = match loaded.create_fn {
                     WebView2CreateFn::Loader(create_env) => unsafe {
                         create_env(

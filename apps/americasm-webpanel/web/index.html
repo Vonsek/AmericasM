@@ -23,10 +23,11 @@
         <span class="badge badge-purple">CSP default-src 'self'</span>
       </div>
       <form id="login-form" class="login-form" autocomplete="off">
-        <label for="login-token" class="field-label">Admin API Token</label>
-        <input id="login-token" name="token" type="password" class="input" placeholder="Enter CTA_ADMIN_API_TOKEN..." required>
-        <button id="login-submit" type="submit" class="btn btn-primary btn-full">Authenticate</button>
-        <p id="login-error" class="error-text hidden"></p>
+        <label for="login-token" class="field-label">Panel Token</label>
+        <input id="login-token" name="token" type="password" class="input" placeholder="Paste your panel token" aria-describedby="login-token-hint login-error" autofocus required>
+        <p id="login-token-hint" class="field-hint">The panel token from --panel-token-file, or the admin API token if no panel token is set.</p>
+        <button id="login-submit" type="submit" class="btn btn-primary btn-full">Sign In</button>
+        <p id="login-error" class="error-text hidden" role="alert"></p>
       </form>
       <p class="muted small-note">Protected by constant-time BLAKE3 digest auth &amp; HttpOnly SameSite=Strict sessions.</p>
     </div>
@@ -44,7 +45,7 @@
       </div>
 
       <nav class="nav" aria-label="Admin sections">
-        <button type="button" class="nav-btn active" data-view="dashboard">Live Dashboard</button>
+        <button type="button" class="nav-btn active" data-view="dashboard" aria-current="page">Live Dashboard</button>
         <button type="button" class="nav-btn" data-view="presets">
           <span>World &amp; Presets</span>
           <span id="nav-preset-pill" class="nav-pill">Custom</span>
@@ -102,7 +103,7 @@
         </div>
       </header>
 
-      <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+      <div id="toast" class="toast hidden" role="status" aria-live="polite" aria-atomic="true"></div>
 
       <!-- View 1: Live Dashboard -->
       <section id="view-dashboard" class="view">
@@ -151,10 +152,10 @@
             </div>
           </div>
           <div class="bot-controls-row">
-            <button type="button" class="btn btn-primary bot-cmd-btn" data-bot-cmd="bot stress 8 crowd">Spawn 8 Free-Roam Bots</button>
-            <button type="button" class="btn btn-primary bot-cmd-btn" data-bot-cmd="bot stress 16 crowd">Spawn 16 Free-Roam Bots</button>
-            <button type="button" class="btn btn-primary bot-cmd-btn" data-bot-cmd="bot stress 32 crowd">Spawn 32 Free-Roam Bots</button>
-            <button type="button" class="btn btn-primary bot-cmd-btn" data-bot-cmd="bot stress 64 crowd">Spawn 64 Free-Roam Bots</button>
+            <button type="button" class="btn bot-cmd-btn" data-bot-cmd="bot stress 8 crowd">Spawn 8 Free-Roam Bots</button>
+            <button type="button" class="btn bot-cmd-btn" data-bot-cmd="bot stress 16 crowd">Spawn 16 Free-Roam Bots</button>
+            <button type="button" class="btn bot-cmd-btn" data-bot-cmd="bot stress 32 crowd">Spawn 32 Free-Roam Bots</button>
+            <button type="button" class="btn bot-cmd-btn" data-bot-cmd="bot stress 64 crowd">Spawn 64 Free-Roam Bots</button>
             <button type="button" class="btn btn-danger bot-cmd-btn" data-bot-cmd="bot clear">Clear Bots</button>
           </div>
         </div>
@@ -717,7 +718,7 @@
   </div>
 
   <!-- Safe Action Modal (replaces browser prompt) -->
-  <div id="action-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+  <div id="action-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title" aria-describedby="modal-desc">
     <div class="modal-card">
       <h3 id="modal-title">Player Action</h3>
       <p id="modal-desc" class="muted"></p>

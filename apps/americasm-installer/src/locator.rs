@@ -22,9 +22,12 @@ use crate::{
 /// `AMERICASM_RELEASE_PUBKEY_HEX`, and users/self-hosters may override at runtime via `--pubkey`.
 pub const OFFICIAL_RELEASE_PUBKEY_HEX: &str = match option_env!("AMERICASM_RELEASE_PUBKEY_HEX") {
     Some(v) => v,
-    // Nothing-up-my-sleeve Ed25519 public key placeholder (overridden at release build time via
-    // `AMERICASM_RELEASE_PUBKEY_HEX` or at runtime via `--pubkey`).
-    None => "5e8c2f41a7d39b6012c4e89f3a71d0b5c8e24a961f3074d8b92c6a05e14f83d2",
+    // The public key that signs the published releases (it is public, so it lives in the
+    // source): every build, CI included, then verifies real releases without extra setup.
+    // Before, the default was a placeholder, and a build made without the variable rejected
+    // every signed release.
+    // New key for the 1.0.0 fresh start (2026-12-11): the key behind 017f1a59... was lost.
+    None => "dbcc7b2b3a2d5cda645c04c7f73132f406e714e7910f0a7185c89ea4bbc7ffea",
 };
 
 /// Subdirectory under `%LOCALAPPDATA%` where `AmericasM-Setup.exe` remembers the chosen folder.
@@ -177,17 +180,83 @@ pub fn is_likely_host_runtime_dir(dir: &Path) -> bool {
         return true;
     }
 
-    // 3. `bin/` folder containing a host emulator `.exe`.
-    if has_bin && dir_has_host_exe(&dir.join("bin")) {
+    // 3. `bin/` folder containing a known host program, or any program when the folder also has
+    //    the game path file (`game-dir.txt`). A `bin/` of programs alone is not enough: plenty
+    //    of unrelated tools (build agents, SDKs) are laid out that way.
+    if has_bin
+        && (dir_has_known_host_exe(&dir.join("bin"))
+            || (dir.join("game-dir.txt").is_file() && dir_has_host_exe(&dir.join("bin"))))
+    {
         return true;
     }
 
-    // 4. Direct host `.exe` alongside `data/` (single-folder emulator build layout).
-    if has_data && dir_has_host_exe(dir) {
+    // 4. Host `.exe` alongside `data/` (single-folder emulator build layout). Same rule as 3: a
+    //    known host program, or any program plus `game-dir.txt`. Any program next to a `data`
+    //    folder alone also matches ordinary tools (screen recorders, launchers).
+    if has_data
+        && (dir_has_known_host_exe(dir)
+            || (dir.join("game-dir.txt").is_file() && dir_has_host_exe(dir)))
+    {
         return true;
     }
 
     false
+}
+
+/// `true` when `dir` holds a program named like one of the built-in host profiles (`host.rs`).
+fn dir_has_known_host_exe(dir: &Path) -> bool {
+    crate::host::builtin_specs()
+        .iter()
+        .flat_map(|spec| spec.exe_names.iter())
+        .any(|name| dir.join(name).is_file())
+}
+
+/// Orders detected folders so the one most likely to be the player's game comes first: a host
+/// folder Setup was started from (`preferred`), then an existing AmericasM install, then a
+/// configured host (program + `game-dir.txt`), then the rest. The order within each group is
+/// kept.
+pub fn rank_install_candidates(mut found: Vec<PathBuf>, preferred: &[PathBuf]) -> Vec<PathBuf> {
+    let score = |dir: &Path| -> u8 {
+        let installed = dir.join(MODS_SUBDIR).join(crate::ASI_FILENAME).is_file()
+            || dir.join(VERSION_FILENAME).is_file();
+        let configured = dir.join("game-dir.txt").is_file();
+        let known_host = dir_has_known_host_exe(&dir.join("bin")) || dir_has_known_host_exe(dir);
+        let base = match (installed, configured, known_host) {
+            (true, _, _) => 3,
+            (false, true, true) => 2,
+            (false, _, true) | (false, true, false) => 1,
+            _ => 0,
+        };
+        if base > 0 && preferred.iter().any(|p| p == dir) {
+            4
+        } else {
+            base
+        }
+    };
+    found.sort_by_key(|dir| std::cmp::Reverse(score(dir)));
+    found
+}
+
+/// Per-user folders where people commonly unpack games (`Downloads`, `Desktop`, `Documents`,
+/// `Games`), searched one level deep like the drive roots.
+fn user_game_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(home) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+        let home = PathBuf::from(home);
+        for sub in [
+            "Downloads",
+            "Desktop",
+            "Documents",
+            "Games",
+            "OneDrive\\Desktop",
+        ] {
+            let dir = home.join(sub);
+            if dir.is_dir() {
+                roots.push(dir);
+            }
+        }
+    }
+    roots
 }
 
 fn dir_has_host_exe(dir: &Path) -> bool {
@@ -248,29 +317,41 @@ pub fn scan_shallow_candidates(roots: &[PathBuf]) -> Vec<PathBuf> {
 /// top-level folders on mounted drive roots (`C:\`..`Z:\`) in `< 100 ms`.
 pub fn auto_detect_install_dirs() -> Vec<PathBuf> {
     let mut roots = Vec::new();
+    let mut preferred = Vec::new();
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
         roots.push(dir.to_path_buf());
+        preferred.push(dir.to_path_buf());
         if let Some(parent) = dir.parent() {
             roots.push(parent.to_path_buf());
+            // Setup copied into `<game>\bin\` belongs to `<game>`.
+            if dir
+                .file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case("bin"))
+            {
+                preferred.push(parent.to_path_buf());
+            }
         }
     }
     if let Ok(cwd) = std::env::current_dir() {
+        preferred.push(cwd.clone());
         roots.push(cwd);
     }
+    roots.extend(user_game_roots());
 
     #[cfg(windows)]
     {
         for letter in b'C'..=b'Z' {
             let root = PathBuf::from(format!("{}:\\", letter as char));
             if root.is_dir() {
+                roots.push(root.join("Games"));
                 roots.push(root);
             }
         }
     }
 
-    scan_shallow_candidates(&roots)
+    rank_install_candidates(scan_shallow_candidates(&roots), &preferred)
 }
 
 /// Opens a native Windows Folder Picker dialog (`System.Windows.Forms.FolderBrowserDialog`)
@@ -371,6 +452,8 @@ pub fn write_launcher_script(target_dir: &Path) -> Result<PathBuf, InstallerErro
             "if ($opt['stream_budget'] -notmatch '^(default|[1-9][0-9]{0,6})$') { $opt['stream_budget'] = 'default' }\r\n",
             "\r\n",
             "Get-ChildItem env:LARP_* -ErrorAction SilentlyContinue | ForEach-Object { Remove-Item \"env:$($_.Name)\" }\r\n",
+            "# Set only for a larp build with its own multiplayer; here it would switch AmericasM off.\r\n",
+            "Remove-Item env:CTA_MP_HOST_UI_ACTIVE -ErrorAction SilentlyContinue\r\n",
             "$env:LARP_CACHE_DIR = Join-Path $here 'cache'\r\n",
             "$env:LARP_DATA_DIR = Join-Path $here 'data-mp'\r\n",
             "$env:AMERICASM_DATA_DIR = $env:LARP_DATA_DIR\r\n",
@@ -379,6 +462,7 @@ pub fn write_launcher_script(target_dir: &Path) -> Result<PathBuf, InstallerErro
             "$env:LARP_FSR_PATH = Join-Path $bin 'fsr'\r\n",
             "$env:LARP_DS_TRIGGERS = '1'\r\n",
             "$env:LARP_PROMPTS = 'auto'\r\n",
+            "$env:LARP_LMB_MELEE = '1'\r\n",
             "$env:AMERICASM_MP = '1'\r\n",
             "$env:CTA_MP = '1'\r\n",
             "$env:LARP_MP = '0'\r\n",
@@ -394,12 +478,23 @@ pub fn write_launcher_script(target_dir: &Path) -> Result<PathBuf, InstallerErro
             "$log = Join-Path $logs 'americasm-play.log'\r\n",
             "Set-Location $here\r\n",
             "$args_ = @('run', \"`\"$title`\"\", '--execute')\r\n",
-            "if ($SeriesS) { $args_ += @('--console', 'series-s') }\r\n",
             "if ($opt['stream_budget'] -ne 'default') { $args_ += @('--stream-budget', $opt['stream_budget']) }\r\n",
             "$args_ += '--'\r\n",
             "if (-not $Intro) { $args_ += '-skipToIIS' }\r\n",
             "Write-Host \"[AmericasM] Isolated MP data: $($env:LARP_DATA_DIR) (SP data\\ untouched)\"\r\n",
-            "$p = Start-Process -FilePath (Join-Path $bin 'larp.exe') -ArgumentList $args_ -NoNewWindow -PassThru `\r\n",
+            "$hostExe = 'larp.exe', 'vodka.exe', 'victory.exe' | ForEach-Object { Join-Path $bin $_ } | Where-Object { Test-Path $_ } | Select-Object -First 1\r\n",
+            "if (-not $hostExe) { throw \"no host runtime (larp.exe, vodka.exe or victory.exe) in $bin\" }\r\n",
+            "# Hosts that take --console pick Series X or Series S from it (Series X unless -SeriesS).\r\n",
+            "if ([Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($hostExe)).Contains('--console series-s')) {\r\n",
+            "    $console = if ($SeriesS) { 'series-s' } else { 'series-x' }\r\n",
+            "    $args_ = @($args_[0..2]) + @('--console', $console) + @($args_[3..($args_.Count - 1)])\r\n",
+            "}\r\n",
+            "if ((Split-Path -Leaf $hostExe) -eq 'victory.exe') {\r\n",
+            "    $env:VICTORY_DATA_DIR = $env:LARP_DATA_DIR\r\n",
+            "    $env:VICTORY_CACHE_DIR = $env:LARP_CACHE_DIR\r\n",
+            "    $env:VICTORY_FRAME_RATE = $env:LARP_FRAME_RATE\r\n",
+            "}\r\n",
+            "$p = Start-Process -FilePath $hostExe -ArgumentList $args_ -NoNewWindow -PassThru `\r\n",
             "    -RedirectStandardOutput $log -RedirectStandardError \"$log.err\"\r\n",
             "$null = $p.Handle\r\n",
             "$p.WaitForExit()\r\n",
@@ -419,9 +514,11 @@ if \"%TARGET_DIR:~-1%\"==\"\\\" set \"TARGET_DIR=%TARGET_DIR:~0,-1%\"\r\n\
 cd /d \"%TARGET_DIR%\"\r\n\
 set CTA_MP=1\r\n\
 set AMERICASM_MP=1\r\n\
+set \"CTA_MP_HOST_UI_ACTIVE=\"\r\n\
 set LARP_MP=0\r\n\
 set \"LARP_DATA_DIR=%TARGET_DIR%\\data-mp\"\r\n\
 set \"AMERICASM_DATA_DIR=%TARGET_DIR%\\data-mp\"\r\n\
+set \"VICTORY_DATA_DIR=%TARGET_DIR%\\data-mp\"\r\n\
 if exist \"%TARGET_DIR%\\AmericasM-Setup.exe\" (\r\n\
   start \"\" \"%TARGET_DIR%\\AmericasM-Setup.exe\" --launch --target \"%TARGET_DIR%\"\r\n\
   exit /b 0\r\n\
@@ -431,13 +528,15 @@ if exist \"%TARGET_DIR%\\bin\\launch-americasm.ps1\" (\r\n\
   if errorlevel 1 pause\r\n\
   exit /b %errorlevel%\r\n\
 )\r\n\
-if exist \"%TARGET_DIR%\\bin\\larp.exe\" (\r\n\
-  if exist \"%TARGET_DIR%\\game-dir.txt\" (\r\n\
-    set /p GAME_DIR=<\"%TARGET_DIR%\\game-dir.txt\"\r\n\
-    \"%TARGET_DIR%\\bin\\larp.exe\" run \"%GAME_DIR%\\game_scarlett_master.exe\" --execute -- -skipToIIS\r\n\
-    if errorlevel 1 pause\r\n\
-    exit /b %errorlevel%\r\n\
-  )\r\n\
+set \"HOST_EXE=\"\r\n\
+for %%H in (bin\\larp.exe bin\\vodka.exe bin\\victory.exe larp.exe vodka.exe victory.exe) do (\r\n\
+  if not defined HOST_EXE if exist \"%TARGET_DIR%\\%%H\" set \"HOST_EXE=%TARGET_DIR%\\%%H\"\r\n\
+)\r\n\
+if defined HOST_EXE if exist \"%TARGET_DIR%\\game-dir.txt\" (\r\n\
+  set /p GAME_DIR=<\"%TARGET_DIR%\\game-dir.txt\"\r\n\
+  call \"%%HOST_EXE%%\" run \"%%GAME_DIR%%\\game_scarlett_master.exe\" --execute -- -skipToIIS\r\n\
+  if errorlevel 1 pause\r\n\
+  exit /b %errorlevel%\r\n\
 )\r\n\
 echo Could not find host runtime launcher in \"%TARGET_DIR%\" or \"%TARGET_DIR%\\bin\\\".\r\n\
 pause\r\n\

@@ -17,6 +17,9 @@ pub enum FileKind {
     ClientScript,
     NuiFile,
     StreamAsset,
+    /// The resource's own `resource.toml`: clients need its `[nui]` page/layer, script order,
+    /// API version and capabilities to load the resource the same way the server does.
+    Manifest,
 }
 
 impl FileKind {
@@ -26,7 +29,11 @@ impl FileKind {
     pub const fn is_client_downloadable(self) -> bool {
         matches!(
             self,
-            Self::SharedScript | Self::ClientScript | Self::NuiFile | Self::StreamAsset
+            Self::SharedScript
+                | Self::ClientScript
+                | Self::NuiFile
+                | Self::StreamAsset
+                | Self::Manifest
         )
     }
 
@@ -37,6 +44,7 @@ impl FileKind {
             Self::ClientScript => "client_script",
             Self::NuiFile => "nui_file",
             Self::StreamAsset => "stream_asset",
+            Self::Manifest => "manifest",
         }
     }
 }
@@ -66,7 +74,8 @@ impl ResourceBundle {
     /// Loads `resource.toml` from `root_dir`, confines & hashes every declared file with BLAKE3.
     pub fn load_from_dir(root_dir: &Path) -> Result<Self, ResourceError> {
         let manifest_path = root_dir.join("resource.toml");
-        let manifest = ResourceManifest::load(&manifest_path)?;
+        let mut manifest = ResourceManifest::load(&manifest_path)?;
+        expand_stream_dirs(root_dir, &mut manifest)?;
         let mut files: BTreeMap<String, IndexedFile> = BTreeMap::new();
 
         let mut index_group = |paths: &[String], kind: FileKind| -> Result<(), ResourceError> {
@@ -105,6 +114,7 @@ impl ResourceBundle {
         index_group(&manifest.scripts.client, FileKind::ClientScript)?;
         index_group(&manifest.nui.files, FileKind::NuiFile)?;
         index_group(&manifest.stream.assets, FileKind::StreamAsset)?;
+        index_group(&["resource.toml".to_owned()], FileKind::Manifest)?;
 
         Ok(Self {
             root_dir: root_dir.to_path_buf(),
@@ -462,6 +472,121 @@ pub struct ResourceCatalog {
     discovered: BTreeMap<String, ResourceBundle>,
     running: BTreeMap<String, ResourceBundle>,
     client_asset_by_hash: HashMap<String, IndexedFile>,
+    import_fxmanifest: bool,
+}
+
+/// File extensions never streamed from a `[stream].dirs` folder (shaders, executables, scripts);
+/// clients reject these anyway, so skipping them keeps one stray file from failing the resource.
+const STREAM_DIR_SKIPPED_EXTENSIONS: &[&str] = &[
+    "pso", "cso", "dxil", "spv", "fxc", "hlsl", "glsl", "sps", "shaders", "exe", "dll", "asi",
+    "sys", "bat", "cmd", "ps1", "com", "scr", "msi", "so", "dylib", "sh", "vbs", "hta", "lnk",
+    "lua", "md", "txt",
+];
+/// Upper bound on files a resource may stream from `[stream].dirs`.
+const MAX_STREAM_DIR_FILES: usize = 8_192;
+const MAX_STREAM_DIR_DEPTH: usize = 16;
+
+/// Appends every eligible file under each `[stream].dirs` folder to `manifest.stream.assets`
+/// (sorted, de-duplicated, never following symlinks or reparse points).
+fn expand_stream_dirs(root_dir: &Path, manifest: &mut ResourceManifest) -> Result<(), ResourceError> {
+    if manifest.stream.dirs.is_empty() {
+        return Ok(());
+    }
+    let declared: std::collections::HashSet<String> = manifest
+        .scripts
+        .shared
+        .iter()
+        .chain(&manifest.scripts.server)
+        .chain(&manifest.scripts.client)
+        .chain(&manifest.nui.files)
+        .map(|p| p.to_ascii_lowercase())
+        .collect();
+    let mut found: Vec<String> = Vec::new();
+    for dir in manifest.stream.dirs.clone() {
+        let mut stack = vec![(root_dir.join(&dir), dir.clone(), 0usize)];
+        while let Some((abs, rel, depth)) = stack.pop() {
+            let Ok(entries) = fs::read_dir(&abs) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() || is_windows_reparse_point(&meta) {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with('.') {
+                    continue;
+                }
+                let child_rel = format!("{rel}/{name}");
+                if meta.is_dir() {
+                    if depth < MAX_STREAM_DIR_DEPTH {
+                        stack.push((entry.path(), child_rel, depth + 1));
+                    }
+                    continue;
+                }
+                let ext = name
+                    .rsplit_once('.')
+                    .map(|(_, e)| e.to_ascii_lowercase())
+                    .unwrap_or_default();
+                if STREAM_DIR_SKIPPED_EXTENSIONS.contains(&ext.as_str())
+                    || declared.contains(&child_rel.to_ascii_lowercase())
+                {
+                    continue;
+                }
+                found.push(child_rel);
+                if found.len() > MAX_STREAM_DIR_FILES {
+                    return Err(ResourceError::InvalidManifest(format!(
+                        "resource '{}' streams more than {MAX_STREAM_DIR_FILES} files from [stream].dirs",
+                        manifest.resource.name
+                    )));
+                }
+            }
+        }
+    }
+    found.sort();
+    for rel in found {
+        let norm = crate::manifest::validate_relative_path(&rel)?;
+        if !manifest.stream.assets.contains(&norm) {
+            manifest.stream.assets.push(norm);
+        }
+    }
+    Ok(())
+}
+
+/// Deepest `[category]` nesting followed while scanning (FiveM allows nested categories).
+const MAX_CATEGORY_DEPTH: usize = 4;
+
+fn is_category_dir_name(name: &str) -> bool {
+    name.len() > 2 && name.starts_with('[') && name.ends_with(']')
+}
+
+/// Collects candidate resource folders `(path, folder_name)` under `dir`, descending into
+/// FiveM-style `[category]` folders. Symlinks and reparse points are never followed.
+fn collect_resource_dirs(dir: &Path, depth: usize, out: &mut Vec<(PathBuf, String)>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut sorted: Vec<_> = entries.flatten().collect();
+    sorted.sort_by_key(|e| e.file_name());
+    for entry in sorted {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || is_windows_reparse_point(&meta) || !meta.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if is_category_dir_name(&name) {
+            if depth < MAX_CATEGORY_DEPTH {
+                collect_resource_dirs(&path, depth + 1, out);
+            }
+            continue;
+        }
+        out.push((path, name));
+    }
 }
 
 impl ResourceCatalog {
@@ -471,6 +596,7 @@ impl ResourceCatalog {
             discovered: BTreeMap::new(),
             running: BTreeMap::new(),
             client_asset_by_hash: HashMap::new(),
+            import_fxmanifest: true,
         }
     }
 
@@ -490,33 +616,43 @@ impl ResourceCatalog {
         self.running.contains_key(name)
     }
 
+    /// Turns automatic `fxmanifest.lua` -> `resource.toml` conversion during [`Self::refresh`]
+    /// on or off (on by default).
+    pub fn set_import_fxmanifest(&mut self, enabled: bool) {
+        self.import_fxmanifest = enabled;
+    }
+
     /// Scans `resources_dir` for subdirectories containing `resource.toml` and indexes them.
     /// Returns the number of valid discovered resources (invalid manifests are returned as warnings).
+    ///
+    /// FiveM layout conventions are honoured: folders named `[category]` are scanned one level
+    /// deeper (nested up to four levels), and a folder holding only `fxmanifest.lua` /
+    /// `__resource.lua` gets a generated `resource.toml` when fxmanifest import is enabled.
     pub fn refresh(&mut self) -> (usize, Vec<(String, ResourceError)>) {
         self.discovered.clear();
         let mut errors = Vec::new();
-        let Ok(entries) = fs::read_dir(&self.resources_dir) else {
-            return (0, errors);
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if meta.file_type().is_symlink() || is_windows_reparse_point(&meta) || !meta.is_dir() {
-                continue;
-            }
+        let mut dirs = Vec::new();
+        collect_resource_dirs(&self.resources_dir, 0, &mut dirs);
+        for (path, dir_name) in dirs {
             let manifest_path = path.join("resource.toml");
-            let Ok(manifest_meta) = fs::symlink_metadata(&manifest_path) else {
-                continue;
+            let has_toml = match fs::symlink_metadata(&manifest_path) {
+                Ok(m) => {
+                    if m.file_type().is_symlink() || is_windows_reparse_point(&m) || !m.is_file() {
+                        continue;
+                    }
+                    true
+                }
+                Err(_) => false,
             };
-            if manifest_meta.file_type().is_symlink()
-                || is_windows_reparse_point(&manifest_meta)
-                || !manifest_meta.is_file()
-            {
-                continue;
+            if !has_toml {
+                if !self.import_fxmanifest || !crate::fxmanifest::has_fxmanifest(&path) {
+                    continue;
+                }
+                if let Err(err) = crate::fxmanifest::import_fxmanifest_dir(&path, &dir_name) {
+                    errors.push((dir_name, err));
+                    continue;
+                }
             }
-            let dir_name = entry.file_name().to_string_lossy().to_string();
             match ResourceBundle::load_from_dir(&path) {
                 Ok(bundle) => {
                     self.discovered.insert(bundle.name().to_owned(), bundle);

@@ -43,6 +43,19 @@ fn pso_safe_asset_classification_and_traversal_rejection() {
         AssetCategory::classify_path("stream/siren.awc").unwrap(),
         AssetCategory::Audio
     );
+    // RAGE9 (`z`) resource formats.
+    for (path, want) in [
+        ("stream/cars/am_car.zft", AssetCategory::Vehicle),
+        ("stream/cars/am_car.ZTD", AssetCategory::Texture),
+        ("stream/cars/am_car_skin.ttpf", AssetCategory::Texture),
+        ("stream/clothes/hoodie.zdd", AssetCategory::Clothing),
+        ("stream/maps/plaza.zmap", AssetCategory::Map),
+        ("stream/maps/plaza.ztyp", AssetCategory::Map),
+        ("stream/maps/plaza_col.zbn", AssetCategory::Map),
+        ("stream/props/bench.zdr", AssetCategory::Map),
+    ] {
+        assert_eq!(AssetCategory::classify_path(path).unwrap(), want, "{path}");
+    }
 
     // Custom shaders & executables MUST be rejected to keep LARP's PSO cache 100% untouched!
     for evil in [

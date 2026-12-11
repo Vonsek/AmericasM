@@ -390,3 +390,14 @@ fn scheme_less_masterlist_url_defaults_to_https() {
     let ep = parse_masterlist_base_url("http://127.0.0.1:30130").unwrap();
     assert!(!ep.https);
 }
+
+#[test]
+fn review_favorites_preserve_unreadable_pins() {
+    let path = std::env::temp_dir().join(format!("pin-review-{}.json", std::process::id()));
+    std::fs::write(&path, b"{").unwrap();
+    let result = ServerBrowserStore::load_or_empty(&path).save();
+    let bytes = std::fs::read(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert!(result.is_err());
+    assert_eq!(bytes, b"{");
+}

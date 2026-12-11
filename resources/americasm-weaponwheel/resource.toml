@@ -1,0 +1,32 @@
+[resource]
+api_version = 2
+name = "americasm-weaponwheel"
+version = "1.0.0"
+author = "AmericasM Core"
+description = "Weapon wheel for any game mode: hold Tab, point at a weapon or gadget, let go to draw it (or tap Tab and click). The centre puts your hands away. Lists only what you own, plus binoculars, fishing rod and flashlight."
+dependencies = []
+
+[capabilities]
+nui = true
+
+[scripts]
+shared = ["shared/config.lua"]
+client = ["client/main.lua"]
+
+[nui]
+page = "ui/index.html"
+layer = "modal"
+cursor_allowed = true
+files = [
+    "ui/index.html",
+    "ui/style.css",
+    "ui/app.js",
+]
+
+[exports]
+client = [
+    { name = "OpenWheel", params = [], returns = "boolean", description = "Opens the weapon wheel." },
+    { name = "CloseWheel", params = [], returns = "boolean", description = "Closes the weapon wheel." },
+    { name = "GetEntries", params = [], returns = "table[]", description = "What the wheel shows now: { id, hash, label, group, held }." },
+    { name = "SelectById", params = ["id: string"], returns = "boolean", description = "Draws a wheel entry by id ('holster' puts the hands away)." },
+]

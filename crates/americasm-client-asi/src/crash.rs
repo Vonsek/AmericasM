@@ -1,15 +1,23 @@
-//! Windows Vectored Exception Handler (VEH) crash-log recorder for `americasm.asi`.
+//! Crash-log recorder for `americasm.asi`: a Windows Vectored Exception Handler (VEH), a final
+//! unhandled-exception filter and a Rust panic hook.
 //!
 //! - Installed ONLY when multiplayer is enabled (100% dormant in singleplayer — NEVER touches SP `data\`).
-//! - Writes fatal exception diagnostics exclusively to `<data_mp_dir>/asi-crash.log`.
-//! - Ignores benign C++ / debugger exceptions (`0xE06D7363`, `0x406D1388`, breakpoints).
+//! - Writes diagnostics exclusively to `<data_mp_dir>/asi-crash.log` (plus the copy beside
+//!   `americasm.log` under `%LOCALAPPDATA%\AmericasM\logs`).
+//! - The VEH sees first-chance exceptions. Each `(code, rip)` pair is reported once, and at most
+//!   [`MAX_VEH_REPORTS`] distinct pairs per install, so benign faults cannot hide the real crash.
+//! - The final filter reports the exception that ends the process, with no budget.
+//! - The panic hook reports every Rust panic, also those `ffi_guard` catches, with its source location.
+//! - Exception reports are formatted into a static buffer: no Rust heap allocation, no Rust lock,
+//!   and almost no stack, so a `STACK_OVERFLOW` report still fits.
+//! - Ignores benign C++ / debugger exceptions (`0xE06D7363`, `0x406D1388`, breakpoints) in the VEH.
 //! - Always returns `EXCEPTION_CONTINUE_SEARCH` so OS/emulator/debugger crash handling stays intact.
 
 use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, Once, OnceLock};
 
 /// Filename inside `<data_mp_dir>` where fatal VEH diagnostics are appended.
 pub const CRASH_LOG_FILENAME: &str = "asi-crash.log";
@@ -27,12 +35,64 @@ static CRASH_LOG_APPDATA_UTF16_READY: AtomicBool = AtomicBool::new(false);
 static TITLE_BASE_FOR_CRASH: AtomicUsize = AtomicUsize::new(0);
 static TITLE_SIZE_FOR_CRASH: AtomicUsize = AtomicUsize::new(0);
 static VEH_HANDLE: AtomicUsize = AtomicUsize::new(0);
-/// Reports one VEH install may write. The VEH sees first-chance exceptions, many of which a later
-/// `__try`/`catch` handles, so one benign event must not use up the log (hook-06).
-const MAX_VEH_REPORTS: u32 = 16;
+/// Distinct first-chance exception sites one VEH install may report. The VEH sees first-chance
+/// exceptions, many of which a later `__try`/`catch` handles, so one benign event must not use up
+/// the log (hook-06). A site already reported is skipped without using budget.
+pub const MAX_VEH_REPORTS: u32 = 16;
 static VEH_REPORTS_LOGGED: AtomicU32 = AtomicU32::new(0);
-/// Re-entrancy guard: an exception raised while formatting a report is not logged again.
+/// Re-entrancy guard for the shared report buffer: an exception raised while formatting a report
+/// is not logged again, and only one thread formats at a time.
 static VEH_IN_HANDLER: AtomicBool = AtomicBool::new(false);
+/// OS thread id that holds [`VEH_IN_HANDLER`] (0 when free), so the final filter never waits on
+/// its own thread after a fault inside the reporter.
+#[cfg(all(windows, target_arch = "x86_64"))]
+static REPORT_OWNER_TID: AtomicU32 = AtomicU32::new(0);
+
+/// Number of recent exception or panic sites remembered for de-duplication.
+pub const EXCEPTION_SITE_SLOTS: usize = 16;
+static VEH_SEEN_SITES: [AtomicU64; EXCEPTION_SITE_SLOTS] =
+    [const { AtomicU64::new(0) }; EXCEPTION_SITE_SLOTS];
+static VEH_SEEN_NEXT: AtomicUsize = AtomicUsize::new(0);
+
+/// Distinct panic sites one install may report (a hook that panics every frame logs once).
+const MAX_PANIC_REPORTS: u32 = 32;
+/// Longest panic message kept in a report, in bytes.
+const MAX_PANIC_MESSAGE_BYTES: usize = 480;
+static PANIC_REPORTS_LOGGED: AtomicU32 = AtomicU32::new(0);
+static PANIC_SEEN_SITES: [AtomicU64; EXCEPTION_SITE_SLOTS] =
+    [const { AtomicU64::new(0) }; EXCEPTION_SITE_SLOTS];
+static PANIC_SEEN_NEXT: AtomicUsize = AtomicUsize::new(0);
+static PANIC_HOOK_ONCE: Once = Once::new();
+
+/// `true` while our final unhandled-exception filter is registered.
+#[cfg(all(windows, target_arch = "x86_64"))]
+static UEF_INSTALLED: AtomicBool = AtomicBool::new(false);
+/// Filter that was registered before ours (0 = none); ours forwards to it.
+#[cfg(all(windows, target_arch = "x86_64"))]
+static UEF_PREVIOUS: AtomicUsize = AtomicUsize::new(0);
+
+/// Size of the static exception report buffer.
+#[cfg(all(windows, target_arch = "x86_64"))]
+const REPORT_BUF_LEN: usize = 16 * 1024;
+
+/// Report text and file-path scratch shared by the VEH and the final filter. Kept off the faulting
+/// thread's stack, so a `STACK_OVERFLOW` report fits in the little stack the OS leaves the handler.
+#[cfg(all(windows, target_arch = "x86_64"))]
+struct ReportScratch {
+    report: std::cell::UnsafeCell<[u8; REPORT_BUF_LEN]>,
+    path: std::cell::UnsafeCell<[u16; MAX_CRASH_PATH_U16]>,
+}
+
+// SAFETY: both buffers are only touched by the one thread that holds `VEH_IN_HANDLER`
+// (see `enter_report_section` / `leave_report_section`).
+#[cfg(all(windows, target_arch = "x86_64"))]
+unsafe impl Sync for ReportScratch {}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+static REPORT_SCRATCH: ReportScratch = ReportScratch {
+    report: std::cell::UnsafeCell::new([0; REPORT_BUF_LEN]),
+    path: std::cell::UnsafeCell::new([0; MAX_CRASH_PATH_U16]),
+};
 
 /// Returns a short human-readable label for a fatal NTSTATUS exception code.
 pub const fn exception_code_name(code: u32) -> &'static str {
@@ -45,6 +105,10 @@ pub const fn exception_code_name(code: u32) -> &'static str {
         0xC000_0094 => "INT_DIVIDE_BY_ZERO",
         0xC000_008C => "ARRAY_BOUNDS_EXCEEDED",
         0xC000_0409 => "STACK_BUFFER_OVERRUN",
+        0xC000_0374 => "HEAP_CORRUPTION",
+        0xC000_0025 => "NONCONTINUABLE_EXCEPTION",
+        0xC000_0602 => "FAIL_FAST",
+        0xE06D_7363 => "CPP_EXCEPTION",
         0x8000_0003 => "BREAKPOINT_ASSERT",
         _ => "UNKNOWN",
     }
@@ -78,7 +142,141 @@ pub fn claim_veh_report_slot(counter: &AtomicU32, max: u32) -> bool {
     false
 }
 
-/// Zero-allocation stack-buffer writer used inside the VEH handler so fatal crashes
+/// De-duplication key for a first-chance exception site. Never 0, because 0 marks an empty slot.
+pub const fn exception_site_key(code: u32, rip: u64) -> u64 {
+    let key = rip ^ (code as u64).rotate_left(40);
+    if key == 0 { 1 } else { key }
+}
+
+/// De-duplication key for a panic site (FNV-1a over file, line and column). Never 0.
+pub fn panic_site_key(file: &str, line: u32, column: u32) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = FNV_OFFSET;
+    let tail = [line.to_le_bytes(), column.to_le_bytes()];
+    for &b in file.as_bytes().iter().chain(tail.iter().flatten()) {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    if hash == 0 { 1 } else { hash }
+}
+
+/// Records `key` in a small ring of recent sites. Returns `false` when the site is already in the
+/// ring (the caller then skips the report and spends no budget). Lock-free and allocation-free.
+pub fn remember_exception_site(ring: &[AtomicU64], next: &AtomicUsize, key: u64) -> bool {
+    if ring.is_empty() {
+        return true;
+    }
+    if ring.iter().any(|slot| slot.load(Ordering::Acquire) == key) {
+        return false;
+    }
+    let idx = next.fetch_add(1, Ordering::AcqRel) % ring.len();
+    ring[idx].store(key, Ordering::Release);
+    true
+}
+
+/// Length in bytes of an `FF /2` (`call r/m64`) instruction for its ModRM and optional SIB byte.
+/// `None` when the SIB byte is needed but not given.
+const fn indirect_call_len(modrm: u8, sib: Option<u8>) -> Option<usize> {
+    let md = modrm >> 6;
+    let rm = modrm & 7;
+    match md {
+        3 => Some(2),
+        0 => {
+            if rm == 5 {
+                Some(6) // [rip + disp32]
+            } else if rm == 4 {
+                match sib {
+                    Some(s) if s & 7 == 5 => Some(7), // SIB with disp32 and no base
+                    Some(_) => Some(3),
+                    None => None,
+                }
+            } else {
+                Some(2)
+            }
+        }
+        1 => {
+            if rm == 4 {
+                Some(4)
+            } else {
+                Some(3)
+            }
+        }
+        _ => {
+            if rm == 4 {
+                Some(7)
+            } else {
+                Some(6)
+            }
+        }
+    }
+}
+
+/// Returns `true` when the 8 bytes before a candidate return address end with a `call`:
+/// `E8 rel32`, or `FF /2` (`call r/m64`) in any register or memory form, with or without a REX
+/// prefix. `before[7]` is the byte right before the candidate address.
+pub fn looks_like_return_address(before: &[u8; 8]) -> bool {
+    if before[3] == 0xE8 {
+        return true;
+    }
+    for len in [2usize, 3, 4, 6, 7] {
+        let at = 8 - len;
+        if before[at] != 0xFF {
+            continue;
+        }
+        let modrm = before[at + 1];
+        if (modrm >> 3) & 7 != 2 {
+            continue;
+        }
+        let sib = if at + 2 < before.len() {
+            Some(before[at + 2])
+        } else {
+            None
+        };
+        if indirect_call_len(modrm, sib) == Some(len) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` if a Win32 `MEMORY_BASIC_INFORMATION.Protect` mask permits executing.
+pub const fn is_executable_protect(prot: u32) -> bool {
+    const PAGE_NOACCESS: u32 = 0x01;
+    const PAGE_EXECUTE: u32 = 0x10;
+    const PAGE_EXECUTE_READ: u32 = 0x20;
+    const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+    const PAGE_EXECUTE_WRITECOPY: u32 = 0x80;
+    const PAGE_GUARD: u32 = 0x100;
+    if (prot & (PAGE_GUARD | PAGE_NOACCESS)) != 0 {
+        return false;
+    }
+    (prot & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))
+        != 0
+}
+
+/// Shortens an absolute source path to its last four components, so a dependency path under the
+/// user's profile (`C:\Users\<name>\.cargo\...`) never reaches the log. Relative paths are kept.
+pub fn trim_source_path(file: &str) -> &str {
+    let bytes = file.as_bytes();
+    let absolute = bytes.first().is_some_and(|&b| b == b'/' || b == b'\\')
+        || (bytes.len() >= 2 && bytes[1] == b':');
+    if !absolute {
+        return file;
+    }
+    let mut seps = 0usize;
+    for (idx, &b) in bytes.iter().enumerate().rev() {
+        if b == b'/' || b == b'\\' {
+            seps += 1;
+            if seps == 4 {
+                return &file[idx + 1..];
+            }
+        }
+    }
+    file
+}
+
+/// Zero-allocation buffer writer used inside the crash handlers so fatal crashes
 /// (including `STATUS_STACK_OVERFLOW` and heap-lock faults) never allocate or lock `stderr`.
 struct StackBufWriter<'a> {
     buf: &'a mut [u8],
@@ -108,6 +306,45 @@ impl<'a> StackBufWriter<'a> {
             tmp[i] = HEX[((val >> shift) & 0x0f) as usize];
         }
         self.push_bytes(&tmp[..d]);
+    }
+
+    fn push_dec(&mut self, mut val: u64) {
+        let mut tmp = [0u8; 20];
+        let mut start = tmp.len();
+        loop {
+            start -= 1;
+            tmp[start] = b'0' + (val % 10) as u8;
+            val /= 10;
+            if val == 0 {
+                break;
+            }
+        }
+        self.push_bytes(&tmp[start..]);
+    }
+
+    /// Pushes at most `max_bytes` of `s`, whole characters only, with control characters and
+    /// Unicode line separators turned into spaces (no line injection into the log). A cut string
+    /// ends in `...`.
+    fn push_sanitized_str(&mut self, s: &str, max_bytes: usize) {
+        let limit = self.pos.saturating_add(max_bytes).min(self.buf.len());
+        let mut truncated = false;
+        for ch in s.chars() {
+            let ch = if ch.is_control() || ch == '\u{2028}' || ch == '\u{2029}' {
+                ' '
+            } else {
+                ch
+            };
+            let mut tmp = [0u8; 4];
+            let enc = ch.encode_utf8(&mut tmp).as_bytes();
+            if self.pos + enc.len() > limit {
+                truncated = true;
+                break;
+            }
+            self.push_bytes(enc);
+        }
+        if truncated {
+            self.push_bytes(b"...");
+        }
     }
 }
 
@@ -176,6 +413,90 @@ pub fn format_crash_report(
     String::from_utf8_lossy(&buf[..n]).into_owned()
 }
 
+/// Environment switch that enables the `crashtest` F8 console command. Off unless set to `1`.
+pub const CRASH_TEST_ENV: &str = "AMERICASM_CRASH_TEST";
+
+/// Parsed `crashtest` argument.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CrashTestKind {
+    /// A Rust panic (checks the panic hook).
+    Panic,
+    /// A write through a null pointer (checks the VEH and the final filter; ends the process).
+    NullWrite,
+}
+
+impl CrashTestKind {
+    pub fn parse(arg: &str) -> Option<Self> {
+        match arg.trim().to_ascii_lowercase().as_str() {
+            "panic" => Some(Self::Panic),
+            "null" => Some(Self::NullWrite),
+            _ => None,
+        }
+    }
+}
+
+/// `true` when [`CRASH_TEST_ENV`] is `1`.
+pub fn crash_test_enabled() -> bool {
+    std::env::var(CRASH_TEST_ENV).is_ok_and(|v| v.trim() == "1")
+}
+
+/// Deliberately crashes, to read the crash reports in a live run. Refused (with the console line
+/// to show) unless [`crash_test_enabled`].
+pub fn run_crash_test(arg: &str) -> Result<(), &'static str> {
+    if !crash_test_enabled() {
+        return Err("CRASHTEST IS OFF (START THE GAME WITH AMERICASM_CRASH_TEST=1)");
+    }
+    match CrashTestKind::parse(arg) {
+        Some(CrashTestKind::Panic) => panic!("americasm crashtest: forced panic"),
+        Some(CrashTestKind::NullWrite) => {
+            let target = std::hint::black_box(0usize) as *mut u32;
+            // SAFETY: none. This faults on purpose; it only runs when the tester opted in.
+            unsafe { core::ptr::write_volatile(target, 0xDEAD) };
+            Ok(())
+        }
+        None => Err("USAGE: CRASHTEST PANIC|NULL"),
+    }
+}
+
+/// Formats the first line of a panic report into `buf`:
+/// `[americasm-panic] sha=<sha> thread=<thread> at <file>:<line>:<col>: <message>`.
+/// The line always ends in exactly one `\n` (when `buf` is not empty), the message is capped and
+/// cleaned of control characters, and a dependency path is shortened by [`trim_source_path`].
+/// Returns the number of bytes written. Zero heap allocations.
+pub fn format_panic_report_buf(
+    buf: &mut [u8],
+    thread: &str,
+    location: Option<(&str, u32, u32)>,
+    message: &str,
+) -> usize {
+    let Some(body_len) = buf.len().checked_sub(1) else {
+        return 0;
+    };
+    let n = {
+        let mut w = StackBufWriter::new(&mut buf[..body_len]);
+        w.push_bytes(b"[americasm-panic] sha=");
+        w.push_sanitized_str(crate::diag_log::BUILD_GIT_SHA, 40);
+        w.push_bytes(b" thread=");
+        w.push_sanitized_str(thread, 64);
+        w.push_bytes(b" at ");
+        match location {
+            Some((file, line, column)) => {
+                w.push_sanitized_str(trim_source_path(file), 192);
+                w.push_bytes(b":");
+                w.push_dec(u64::from(line));
+                w.push_bytes(b":");
+                w.push_dec(u64::from(column));
+            }
+            None => w.push_bytes(b"<unknown location>"),
+        }
+        w.push_bytes(b": ");
+        w.push_sanitized_str(message, MAX_PANIC_MESSAGE_BYTES);
+        w.pos
+    };
+    buf[n] = b'\n';
+    n + 1
+}
+
 /// Appends a formatted crash report cleanly into `path` (creating parent MP directory if needed).
 pub fn write_crash_log_to(path: &Path, report: &str) -> std::io::Result<()> {
     let safe_path = crate::sp_isolation::guard_mp_write_path_io(path)?;
@@ -184,7 +505,10 @@ pub fn write_crash_log_to(path: &Path, report: &str) -> std::io::Result<()> {
     {
         std::fs::create_dir_all(parent)?;
     }
-    let mut file = OpenOptions::new().create(true).append(true).open(&safe_path)?;
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&safe_path)?;
     file.write_all(report.as_bytes())?;
     file.flush()
 }
@@ -221,8 +545,9 @@ fn store_utf16_crash_path(log_path: &Path) {
 }
 
 /// Installs the Windows VEH crash-log handler targeting `<data_mp_dir>/asi-crash.log` AND
-/// best-effort `%LOCALAPPDATA%\AmericasM\logs\asi-crash.log` right beside `americasm.log`.
-/// Safe to call multiple times (updates target path without registering duplicate VEH handlers).
+/// best-effort `%LOCALAPPDATA%\AmericasM\logs\asi-crash.log` right beside `americasm.log`,
+/// plus the final unhandled-exception filter and the panic hook (both once per process).
+/// Safe to call multiple times (updates target path without registering duplicate handlers).
 pub fn install_veh_crash_handler(data_mp_dir: &Path) -> PathBuf {
     let raw_log_path = data_mp_dir.join(CRASH_LOG_FILENAME);
     let Ok(log_path) = crate::sp_isolation::guard_mp_write_path(&raw_log_path) else {
@@ -269,6 +594,10 @@ pub fn install_veh_crash_handler(data_mp_dir: &Path) -> PathBuf {
         }
     }
     VEH_REPORTS_LOGGED.store(0, Ordering::Release);
+    PANIC_REPORTS_LOGGED.store(0, Ordering::Release);
+    for slot in VEH_SEEN_SITES.iter().chain(PANIC_SEEN_SITES.iter()) {
+        slot.store(0, Ordering::Release);
+    }
 
     #[cfg(all(windows, target_arch = "x86_64"))]
     {
@@ -292,12 +621,15 @@ pub fn install_veh_crash_handler(data_mp_dir: &Path) -> PathBuf {
                 }
             }
         }
+        install_unhandled_filter();
     }
+    install_panic_hook();
 
     log_path
 }
 
-/// Removes the installed Windows VEH crash-log handler (called from `runtime::detach`).
+/// Removes the installed Windows VEH crash-log handler and the final filter (called from
+/// `runtime::detach`). The panic hook stays: it only writes while a crash log path is set.
 pub fn uninstall_veh_crash_handler() {
     #[cfg(all(windows, target_arch = "x86_64"))]
     {
@@ -310,6 +642,86 @@ pub fn uninstall_veh_crash_handler() {
                 );
             }
         }
+        uninstall_unhandled_filter();
+    }
+}
+
+/// Installs the panic hook once per process. It runs before unwinding, so it also records panics
+/// that `ffi_guard` catches at hook boundaries (those otherwise only reach the invisible `stderr`).
+fn install_panic_hook() {
+    if cfg!(test) {
+        return;
+    }
+    PANIC_HOOK_ONCE.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            record_panic(info);
+            previous(info);
+        }));
+    });
+}
+
+/// Writes `tid:<os thread id>` into `buf`. Never panics, unlike asking `std::thread` for a name
+/// while the thread may be tearing down.
+fn current_thread_label(buf: &mut [u8; 24]) -> &str {
+    #[cfg(windows)]
+    let tid = u64::from(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() });
+    #[cfg(not(windows))]
+    let tid = 0u64;
+    let n = {
+        let mut w = StackBufWriter::new(&mut buf[..]);
+        w.push_bytes(b"tid:");
+        w.push_dec(tid);
+        w.pos
+    };
+    std::str::from_utf8(&buf[..n]).unwrap_or("tid:?")
+}
+
+/// Panic hook body: one report per distinct panic site, budgeted. Never calls `diag_log::log`,
+/// because the panic may have happened while that mutex was held.
+fn record_panic(info: &std::panic::PanicHookInfo<'_>) {
+    let location = info.location().map(|l| (l.file(), l.line(), l.column()));
+    let (file, line, column) = location.unwrap_or(("<unknown>", 0, 0));
+    if !remember_exception_site(
+        &PANIC_SEEN_SITES,
+        &PANIC_SEEN_NEXT,
+        panic_site_key(file, line, column),
+    ) {
+        return;
+    }
+    if !claim_veh_report_slot(&PANIC_REPORTS_LOGGED, MAX_PANIC_REPORTS) {
+        return;
+    }
+    let payload = info.payload();
+    let message = payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("<non-string panic payload>");
+    let mut thread_buf = [0u8; 24];
+    let thread = current_thread_label(&mut thread_buf);
+    let mut buf = [0u8; 2048];
+    let header_len = format_panic_report_buf(&mut buf, thread, location, message);
+    if let Ok(header) = std::str::from_utf8(&buf[..header_len.saturating_sub(1)]) {
+        crate::diag_log::record_crash_breadcrumb(header);
+    }
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        let base = TITLE_BASE_FOR_CRASH.load(Ordering::Acquire);
+        let size = TITLE_SIZE_FOR_CRASH.load(Ordering::Acquire);
+        let n = {
+            let mut w = StackBufWriter {
+                buf: &mut buf,
+                pos: header_len,
+            };
+            // The first frames are the std panic machinery, so capture more than are useful.
+            // SAFETY: only queries module and stack information of the current thread.
+            unsafe { write_backtrace_frames(&mut w, b"  stack:\n", 1, 24, base, size) };
+            w.pos
+        };
+        let mut path_scratch = [0u16; MAX_CRASH_PATH_U16];
+        // SAFETY: plain Win32 file writes to the pre-validated MP crash log paths.
+        unsafe { write_crash_report_files(&buf[..n], &mut path_scratch) };
     }
 }
 
@@ -318,6 +730,7 @@ unsafe fn append_crash_bytes_to_slot(
     slot: &[AtomicU16; MAX_CRASH_PATH_U16],
     ready: &AtomicBool,
     bytes: &[u8],
+    path_buf: &mut [u16; MAX_CRASH_PATH_U16],
 ) {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     const FILE_APPEND_DATA: u32 = 0x0004;
@@ -349,7 +762,7 @@ unsafe fn append_crash_bytes_to_slot(
     if !ready.load(Ordering::Acquire) {
         return;
     }
-    let mut path_buf = [0u16; MAX_CRASH_PATH_U16];
+    path_buf.fill(0);
     for (dst, src) in path_buf.iter_mut().zip(slot.iter()) {
         let v = src.load(Ordering::Relaxed);
         *dst = v;
@@ -384,8 +797,27 @@ unsafe fn append_crash_bytes_to_slot(
     }
 }
 
+/// Appends `bytes` to both crash log files. `path_scratch` holds the UTF-16 path while opening.
 #[cfg(all(windows, target_arch = "x86_64"))]
-unsafe fn write_crash_report_raw_win32(bytes: &[u8]) {
+unsafe fn write_crash_report_files(bytes: &[u8], path_scratch: &mut [u16; MAX_CRASH_PATH_U16]) {
+    unsafe {
+        append_crash_bytes_to_slot(
+            &CRASH_LOG_UTF16,
+            &CRASH_LOG_UTF16_READY,
+            bytes,
+            path_scratch,
+        );
+        append_crash_bytes_to_slot(
+            &CRASH_LOG_APPDATA_UTF16,
+            &CRASH_LOG_APPDATA_UTF16_READY,
+            bytes,
+            path_scratch,
+        );
+    }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+unsafe fn write_crash_report_raw_win32(bytes: &[u8], path_scratch: &mut [u16; MAX_CRASH_PATH_U16]) {
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
 
@@ -401,14 +833,7 @@ unsafe fn write_crash_report_raw_win32(bytes: &[u8]) {
         fn GetStdHandle(n_std_handle: u32) -> *mut core::ffi::c_void;
     }
 
-    unsafe {
-        append_crash_bytes_to_slot(&CRASH_LOG_UTF16, &CRASH_LOG_UTF16_READY, bytes);
-        append_crash_bytes_to_slot(
-            &CRASH_LOG_APPDATA_UTF16,
-            &CRASH_LOG_APPDATA_UTF16_READY,
-            bytes,
-        );
-    }
+    unsafe { write_crash_report_files(bytes, path_scratch) };
 
     // Best-effort lock-free write to raw Win32 STD_ERROR_HANDLE (bypasses Rust stderr Mutex).
     let stderr_h = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
@@ -473,8 +898,8 @@ unsafe fn write_addr_module_label(
     if ok != 0 && !hmod.is_null() {
         let mod_base = hmod as usize;
         let mut name_w = [0u16; 260];
-        let len = unsafe { GetModuleFileNameW(hmod, name_w.as_mut_ptr(), name_w.len() as u32) }
-            as usize;
+        let len =
+            unsafe { GetModuleFileNameW(hmod, name_w.as_mut_ptr(), name_w.len() as u32) } as usize;
         let slice = &name_w[..len.min(name_w.len())];
         let start = slice
             .iter()
@@ -495,71 +920,294 @@ unsafe fn write_addr_module_label(
     }
 }
 
+/// Lowest and highest user-mode addresses worth a `VirtualQuery`.
 #[cfg(all(windows, target_arch = "x86_64"))]
-unsafe extern "system" fn veh_handler(
-    info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
-) -> i32 {
-    const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
+const fn is_candidate_user_addr(addr: usize) -> bool {
+    addr >= 0x1_0000 && addr < 0x7FFF_FFFF_0000
+}
 
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn IsDebuggerPresent() -> i32;
-        fn RtlCaptureStackBackTrace(
-            frames_to_skip: u32,
-            frames_to_capture: u32,
-            back_trace: *mut *mut core::ffi::c_void,
-            back_trace_hash: *mut u32,
-        ) -> u16;
-    }
+#[cfg(all(windows, target_arch = "x86_64"))]
+const fn in_span(addr: usize, base: usize, size: usize) -> bool {
+    base != 0 && addr >= base && addr < base.saturating_add(size)
+}
 
-    if info.is_null() {
-        return EXCEPTION_CONTINUE_SEARCH;
-    }
-    // SAFETY: Windows OS provides valid `EXCEPTION_POINTERS` to VEH callbacks. No Rust heap
-    // allocations or Rust locks run here; the Win32 calls below may still allocate internally.
-    let rec_ptr = unsafe { (*info).ExceptionRecord };
-    let ctx_ptr = unsafe { (*info).ContextRecord };
-    if rec_ptr.is_null() {
-        return EXCEPTION_CONTINUE_SEARCH;
-    }
-    let code = unsafe { (*rec_ptr).ExceptionCode as u32 };
-    let is_unhandled_assert = code == 0x8000_0003 && unsafe { IsDebuggerPresent() } == 0;
-    if !is_fatal_exception_code(code) && !is_unhandled_assert {
-        return EXCEPTION_CONTINUE_SEARCH;
-    }
-    // Re-entrancy guard plus a per-install report budget instead of a one-shot latch: this runs
-    // before frame-based handlers, so the exception may still be handled further down.
-    if VEH_IN_HANDLER.swap(true, Ordering::AcqRel) {
-        return EXCEPTION_CONTINUE_SEARCH;
-    }
-    if !claim_veh_report_slot(&VEH_REPORTS_LOGGED, MAX_VEH_REPORTS) {
-        VEH_IN_HANDLER.store(false, Ordering::Release);
-        return EXCEPTION_CONTINUE_SEARCH;
-    }
+/// One `VirtualQuery` answer.
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[derive(Clone, Copy)]
+struct RegionInfo {
+    base: usize,
+    end: usize,
+    protect: u32,
+    committed: bool,
+}
 
-    let rip = if !ctx_ptr.is_null() {
-        unsafe { (*ctx_ptr).Rip }
-    } else {
-        unsafe { (*rec_ptr).ExceptionAddress as u64 }
+/// `VirtualQuery` without the shared page cache (which is not safe to use inside a handler).
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn query_region(addr: usize) -> Option<RegionInfo> {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    let mut mbi = MEMORY_BASIC_INFORMATION::default();
+    // SAFETY: `VirtualQuery` never faults on any address; it only fills `mbi`.
+    let n = unsafe {
+        VirtualQuery(
+            addr as *const core::ffi::c_void,
+            &mut mbi,
+            core::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+        )
     };
-    let rsp = if !ctx_ptr.is_null() {
-        unsafe { (*ctx_ptr).Rsp }
-    } else {
-        0
+    if n == 0 {
+        return None;
+    }
+    let base = mbi.BaseAddress as usize;
+    let end = base.saturating_add(mbi.RegionSize);
+    if addr < base || addr >= end {
+        return None;
+    }
+    Some(RegionInfo {
+        base,
+        end,
+        protect: mbi.Protect,
+        committed: mbi.State == MEM_COMMIT,
+    })
+}
+
+/// Tiny round-robin cache of `VirtualQuery` answers: return addresses cluster in a few modules.
+#[cfg(all(windows, target_arch = "x86_64"))]
+struct RegionCache {
+    slots: [Option<RegionInfo>; 4],
+    next: usize,
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+impl RegionCache {
+    const fn new() -> Self {
+        Self {
+            slots: [None; 4],
+            next: 0,
+        }
+    }
+
+    fn lookup(&mut self, addr: usize) -> Option<RegionInfo> {
+        for r in self.slots.iter().flatten() {
+            if addr >= r.base && addr < r.end {
+                return Some(*r);
+            }
+        }
+        let r = query_region(addr)?;
+        self.slots[self.next % self.slots.len()] = Some(r);
+        self.next = self.next.wrapping_add(1);
+        Some(r)
+    }
+}
+
+/// Reads 8 bytes at `addr` when they lie in committed readable memory.
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn read_u64_checked(addr: usize) -> Option<u64> {
+    if !is_candidate_user_addr(addr) {
+        return None;
+    }
+    let r = query_region(addr)?;
+    if !r.committed
+        || !crate::discovery::is_readable_protect(r.protect)
+        || addr.checked_add(8)? > r.end
+    {
+        return None;
+    }
+    // SAFETY: `[addr, addr + 8)` lies inside one committed readable region.
+    Some(unsafe { core::ptr::read_unaligned(addr as *const u64) })
+}
+
+/// Executable memory whose preceding bytes decode as a `call` (see [`looks_like_return_address`]).
+/// When those bytes cannot be read (region start, execute-only page), executable alone is enough.
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn is_plausible_return_address(addr: usize, cache: &mut RegionCache) -> bool {
+    let Some(r) = cache.lookup(addr) else {
+        return false;
     };
-    let num_params = unsafe { (*rec_ptr).NumberParameters };
-    let fault_addr = if (code == 0xC000_0005 || code == 0xC000_0006) && num_params >= 2 {
-        Some(unsafe { (*rec_ptr).ExceptionInformation[1] as u64 })
+    if !r.committed || !is_executable_protect(r.protect) {
+        return false;
+    }
+    if addr - r.base < 8 || !crate::discovery::is_readable_protect(r.protect) {
+        return true;
+    }
+    let mut before = [0u8; 8];
+    for (i, b) in before.iter_mut().enumerate() {
+        // SAFETY: `[addr - 8, addr)` lies inside the committed readable region `r`.
+        *b = unsafe { core::ptr::read_volatile((addr - 8 + i) as *const u8) };
+    }
+    looks_like_return_address(&before)
+}
+
+/// Scans the faulting thread's stack from `rsp` upwards for return addresses. The OS unwinder
+/// stops at the manually mapped title image (no unwind data), this does not. The read is bounded by
+/// the committed readable region around `rsp` (not the TEB limits: guest threads may run on stacks
+/// the host allocated itself) and by 16 KiB.
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn write_stack_scan(w: &mut StackBufWriter<'_>, rsp: u64, title_base: usize, title_size: usize) {
+    const MAX_SCAN_BYTES: usize = 16 * 1024;
+    const MAX_RETURNS: usize = 24;
+    let rsp = rsp as usize;
+    let Some(start) = rsp.checked_add(7).map(|v| v & !7) else {
+        return;
+    };
+    if !is_candidate_user_addr(start) {
+        return;
+    }
+    let Some(stack) = query_region(start) else {
+        return;
+    };
+    if !stack.committed || !crate::discovery::is_readable_protect(stack.protect) {
+        return;
+    }
+    let end = stack.end.min(start.saturating_add(MAX_SCAN_BYTES));
+    let mut cache = RegionCache::new();
+    let mut found = 0usize;
+    let mut slot = start;
+    while slot + 8 <= end && found < MAX_RETURNS {
+        // SAFETY: `[slot, slot + 8)` lies inside the committed readable stack region.
+        let value = unsafe { core::ptr::read_volatile(slot as *const usize) };
+        if is_candidate_user_addr(value) && is_plausible_return_address(value, &mut cache) {
+            if found == 0 {
+                w.push_bytes(b"  stack scan from rsp (newest first):\n");
+            }
+            w.push_bytes(b"    ret [rsp+0x");
+            w.push_hex((slot - rsp) as u64, 4);
+            w.push_bytes(b"] 0x");
+            w.push_hex(value as u64, 16);
+            w.push_bytes(b" (");
+            // SAFETY: only module lookups by address.
+            unsafe { write_addr_module_label(w, value as u64, title_base, title_size) };
+            w.push_bytes(b")\n");
+            found += 1;
+        }
+        slot += 8;
+    }
+}
+
+/// One line naming what the general registers point at: `title+0x<rva>` for a value inside the
+/// title image, or `-> object vt=title+0x<rva>` for a pointer to memory whose first 8 bytes point
+/// into the title (a C++ object; the vtable names the class in the IDA database). Registers that
+/// match neither are left out; nothing is written when none match.
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn write_register_targets(
+    w: &mut StackBufWriter<'_>,
+    c: &windows_sys::Win32::System::Diagnostics::Debug::CONTEXT,
+    title_base: usize,
+    title_size: usize,
+) {
+    if title_base == 0 || title_size == 0 {
+        return;
+    }
+    let regs: [(&[u8], u64); 15] = [
+        (b"RAX", c.Rax),
+        (b"RBX", c.Rbx),
+        (b"RCX", c.Rcx),
+        (b"RDX", c.Rdx),
+        (b"RSI", c.Rsi),
+        (b"RDI", c.Rdi),
+        (b"RBP", c.Rbp),
+        (b"R8", c.R8),
+        (b"R9", c.R9),
+        (b"R10", c.R10),
+        (b"R11", c.R11),
+        (b"R12", c.R12),
+        (b"R13", c.R13),
+        (b"R14", c.R14),
+        (b"R15", c.R15),
+    ];
+    let mut any = false;
+    for (name, val) in regs {
+        let v = val as usize;
+        let (direct, target) = if in_span(v, title_base, title_size) {
+            (true, v)
+        } else if let Some(first) = read_u64_checked(v)
+            && in_span(first as usize, title_base, title_size)
+        {
+            (false, first as usize)
+        } else {
+            continue;
+        };
+        if !any {
+            w.push_bytes(b"  reg targets:");
+            any = true;
+        }
+        w.push_bytes(b" ");
+        w.push_bytes(name);
+        w.push_bytes(if direct {
+            b"=title+0x".as_slice()
+        } else {
+            b"-> object vt=title+0x".as_slice()
+        });
+        w.push_hex((target - title_base) as u64, 8);
+    }
+    if any {
+        w.push_bytes(b"\n");
+    }
+}
+
+/// `RtlCaptureStackBackTrace` of the calling thread, one labelled line per frame.
+#[cfg(all(windows, target_arch = "x86_64"))]
+unsafe fn write_backtrace_frames(
+    w: &mut StackBufWriter<'_>,
+    heading: &[u8],
+    skip: u32,
+    max_frames: usize,
+    title_base: usize,
+    title_size: usize,
+) {
+    use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+    let mut frames = [core::ptr::null_mut::<core::ffi::c_void>(); 32];
+    let want = max_frames.min(frames.len());
+    let captured = unsafe {
+        RtlCaptureStackBackTrace(
+            skip,
+            want as u32,
+            frames.as_mut_ptr(),
+            core::ptr::null_mut(),
+        )
+    } as usize;
+    if captured == 0 {
+        return;
+    }
+    w.push_bytes(heading);
+    for (idx, &f_ptr) in frames[..captured.min(want)].iter().enumerate() {
+        let f_addr = f_ptr as u64;
+        w.push_bytes(b"    #");
+        w.push_dec(idx as u64);
+        w.push_bytes(b" 0x");
+        w.push_hex(f_addr, 16);
+        w.push_bytes(b" (");
+        unsafe { write_addr_module_label(w, f_addr, title_base, title_size) };
+        w.push_bytes(b")\n");
+    }
+}
+
+/// Formats one full exception report. Shared by the VEH (`kind` = `first-chance`) and the final
+/// filter (`kind` = `UNHANDLED process terminating`).
+#[cfg(all(windows, target_arch = "x86_64"))]
+unsafe fn build_report(
+    w: &mut StackBufWriter<'_>,
+    rec: &windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD,
+    ctx: Option<&windows_sys::Win32::System::Diagnostics::Debug::CONTEXT>,
+    kind: &[u8],
+) {
+    let code = rec.ExceptionCode as u32;
+    let rip = ctx.map_or(rec.ExceptionAddress as u64, |c| c.Rip);
+    let rsp = ctx.map_or(0, |c| c.Rsp);
+    let is_memory_fault = code == 0xC000_0005 || code == 0xC000_0006;
+    let fault = if is_memory_fault && rec.NumberParameters >= 2 {
+        Some((
+            rec.ExceptionInformation[0],
+            rec.ExceptionInformation[1] as u64,
+        ))
     } else {
         None
     };
-
     let base = TITLE_BASE_FOR_CRASH.load(Ordering::Acquire);
     let size = TITLE_SIZE_FOR_CRASH.load(Ordering::Acquire);
-    let mut stack_buf = [0u8; 4096];
-    let mut w = StackBufWriter::new(&mut stack_buf);
 
-    w.push_bytes(b"[americasm-veh] first-chance exception=0x");
+    w.push_bytes(b"[americasm-veh] ");
+    w.push_bytes(kind);
+    w.push_bytes(b" exception=0x");
     w.push_hex(u64::from(code), 8);
     w.push_bytes(b" (");
     w.push_bytes(exception_code_name(code).as_bytes());
@@ -568,14 +1216,20 @@ unsafe extern "system" fn veh_handler(
     w.push_bytes(b" rip=0x");
     w.push_hex(rip, 16);
     w.push_bytes(b" (");
-    unsafe { write_addr_module_label(&mut w, rip, base, size) };
+    unsafe { write_addr_module_label(w, rip, base, size) };
     w.push_bytes(b") rsp=0x");
     w.push_hex(rsp, 16);
     w.push_bytes(b" fault_addr=");
-    match fault_addr {
-        Some(a) => {
+    match fault {
+        Some((access, addr)) => {
             w.push_bytes(b"0x");
-            w.push_hex(a, 16);
+            w.push_hex(addr, 16);
+            w.push_bytes(match access {
+                0 => b" access=read".as_slice(),
+                1 => b" access=write".as_slice(),
+                8 => b" access=execute".as_slice(),
+                _ => b" access=?".as_slice(),
+            });
         }
         None => w.push_bytes(b"n/a"),
     }
@@ -583,8 +1237,7 @@ unsafe extern "system" fn veh_handler(
     w.push_hex(base as u64, 16);
     w.push_bytes(b"\n");
 
-    if !ctx_ptr.is_null() {
-        let c = unsafe { &*ctx_ptr };
+    if let Some(c) = ctx {
         let regs: [(&[u8], u64); 16] = [
             (b"RAX=", c.Rax),
             (b" RBX=", c.Rbx),
@@ -610,37 +1263,190 @@ unsafe extern "system" fn veh_handler(
             w.push_hex(val, 16);
         }
         w.push_bytes(b"\n");
+        write_register_targets(w, c, base, size);
+        write_stack_scan(w, c.Rsp, base, size);
     }
 
-    let mut frames = [core::ptr::null_mut::<core::ffi::c_void>(); 8];
-    let captured = unsafe {
-        RtlCaptureStackBackTrace(1, frames.len() as u32, frames.as_mut_ptr(), core::ptr::null_mut())
-    } as usize;
-    if captured > 0 {
-        w.push_bytes(b"  stack:\n");
-        for (idx, &f_ptr) in frames[..captured.min(frames.len())].iter().enumerate() {
-            let f_addr = f_ptr as u64;
-            w.push_bytes(b"    #");
-            w.push_hex(idx as u64, 1);
-            w.push_bytes(b" 0x");
-            w.push_hex(f_addr, 16);
-            w.push_bytes(b" (");
-            unsafe { write_addr_module_label(&mut w, f_addr, base, size) };
-            w.push_bytes(b")\n");
+    // Frames of the reporting thread itself: handler and dispatcher, then the faulting code
+    // when the OS unwinder can walk it.
+    unsafe { write_backtrace_frames(w, b"  stack (handler):\n", 1, 12, base, size) };
+
+    let heading = b"  breadcrumbs:\n";
+    let mark = w.pos;
+    w.push_bytes(heading);
+    let spare_start = w.pos;
+    let n = crate::diag_log::copy_crash_breadcrumbs_lockfree(&mut w.buf[spare_start..]);
+    if n == 0 {
+        w.pos = mark;
+    } else {
+        w.pos = spare_start + n;
+    }
+}
+
+/// Takes the shared report buffer. Waits up to `wait_ms` for another thread, never for its own.
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn enter_report_section(wait_ms: u32) -> bool {
+    use windows_sys::Win32::System::Threading::{GetCurrentThreadId, Sleep};
+    // SAFETY: plain thread-id query.
+    let tid = unsafe { GetCurrentThreadId() };
+    let mut waited = 0u32;
+    loop {
+        if !VEH_IN_HANDLER.swap(true, Ordering::AcqRel) {
+            REPORT_OWNER_TID.store(tid, Ordering::Release);
+            return true;
+        }
+        if REPORT_OWNER_TID.load(Ordering::Acquire) == tid || waited >= wait_ms {
+            return false;
+        }
+        // SAFETY: plain sleep; only reached from the final filter, never from the VEH.
+        unsafe { Sleep(2) };
+        waited += 2;
+    }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn leave_report_section() {
+    REPORT_OWNER_TID.store(0, Ordering::Release);
+    VEH_IN_HANDLER.store(false, Ordering::Release);
+}
+
+/// Formats a full report into the static buffer and writes it. Caller holds the report section.
+#[cfg(all(windows, target_arch = "x86_64"))]
+unsafe fn write_full_report(
+    rec: &windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD,
+    ctx: Option<&windows_sys::Win32::System::Diagnostics::Debug::CONTEXT>,
+    kind: &[u8],
+) {
+    // SAFETY: the caller holds `VEH_IN_HANDLER`, so this thread has the scratch to itself.
+    let buf = unsafe { &mut *REPORT_SCRATCH.report.get() };
+    let path = unsafe { &mut *REPORT_SCRATCH.path.get() };
+    let n = {
+        let mut w = StackBufWriter::new(&mut buf[..]);
+        unsafe { build_report(&mut w, rec, ctx, kind) };
+        w.pos
+    };
+    unsafe { write_crash_report_raw_win32(&buf[..n], path) };
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+unsafe extern "system" fn veh_handler(
+    info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
+) -> i32 {
+    const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn IsDebuggerPresent() -> i32;
+    }
+
+    if info.is_null() {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    // SAFETY: Windows OS provides valid `EXCEPTION_POINTERS` to VEH callbacks. No Rust heap
+    // allocations or Rust locks run here; the Win32 calls below may still allocate internally.
+    let rec_ptr = unsafe { (*info).ExceptionRecord };
+    let ctx_ptr = unsafe { (*info).ContextRecord };
+    if rec_ptr.is_null() {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    let rec = unsafe { &*rec_ptr };
+    let ctx = unsafe { ctx_ptr.as_ref() };
+    let code = rec.ExceptionCode as u32;
+    let is_unhandled_assert = code == 0x8000_0003 && unsafe { IsDebuggerPresent() } == 0;
+    if !is_fatal_exception_code(code) && !is_unhandled_assert {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    // Re-entrancy guard plus a per-install report budget instead of a one-shot latch: this runs
+    // before frame-based handlers, so the exception may still be handled further down.
+    if !enter_report_section(0) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    let rip = ctx.map_or(rec.ExceptionAddress as u64, |c| c.Rip);
+    let new_site = remember_exception_site(
+        &VEH_SEEN_SITES,
+        &VEH_SEEN_NEXT,
+        exception_site_key(code, rip),
+    );
+    if new_site && claim_veh_report_slot(&VEH_REPORTS_LOGGED, MAX_VEH_REPORTS) {
+        unsafe { write_full_report(rec, ctx, b"first-chance") };
+    }
+    leave_report_section();
+    EXCEPTION_CONTINUE_SEARCH
+}
+
+/// ABI of a top-level (unhandled) exception filter.
+#[cfg(all(windows, target_arch = "x86_64"))]
+type TopLevelFilter = unsafe extern "system" fn(
+    *const windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
+) -> i32;
+
+/// Final unhandled-exception filter: the exception that reaches it ends the process, so it is
+/// always reported (no budget, no de-duplication, any exception code), then the previous filter
+/// runs.
+#[cfg(all(windows, target_arch = "x86_64"))]
+unsafe extern "system" fn unhandled_filter(
+    info: *const windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
+) -> i32 {
+    const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
+    if UEF_INSTALLED.load(Ordering::Acquire) && !info.is_null() {
+        // SAFETY: the OS passes valid `EXCEPTION_POINTERS` to the top-level filter.
+        let rec_ptr = unsafe { (*info).ExceptionRecord };
+        let ctx_ptr = unsafe { (*info).ContextRecord };
+        if !rec_ptr.is_null() && enter_report_section(250) {
+            let rec = unsafe { &*rec_ptr };
+            let ctx = unsafe { ctx_ptr.as_ref() };
+            unsafe { write_full_report(rec, ctx, b"UNHANDLED process terminating") };
+            leave_report_section();
         }
     }
-
-    let mut bc_buf = [0u8; 2048];
-    let bc_len = crate::diag_log::copy_crash_breadcrumbs_lockfree(&mut bc_buf);
-    if bc_len > 0 {
-        w.push_bytes(b"  breadcrumbs:\n");
-        w.push_bytes(&bc_buf[..bc_len]);
+    let prev = UEF_PREVIOUS.load(Ordering::Acquire);
+    if prev == 0 {
+        return EXCEPTION_CONTINUE_SEARCH;
     }
+    // SAFETY: `prev` is the non-null filter `SetUnhandledExceptionFilter` returned at install.
+    let prev_fn = unsafe { core::mem::transmute::<usize, TopLevelFilter>(prev) };
+    unsafe { prev_fn(info) }
+}
 
-    let n = w.pos;
-    unsafe { write_crash_report_raw_win32(&stack_buf[..n]) };
-    VEH_IN_HANDLER.store(false, Ordering::Release);
-    EXCEPTION_CONTINUE_SEARCH
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn install_unhandled_filter() {
+    use windows_sys::Win32::System::Diagnostics::Debug::SetUnhandledExceptionFilter;
+    if UEF_INSTALLED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    // SAFETY: `unhandled_filter` has the exact `LPTOP_LEVEL_EXCEPTION_FILTER` ABI and lives as long
+    // as the (pinned) module.
+    let prev = unsafe { SetUnhandledExceptionFilter(Some(unhandled_filter)) };
+    let ours = unhandled_filter as *const () as usize;
+    let prev = prev.map_or(0, |f| f as *const () as usize);
+    // Never chain to ourselves (a reinstall after another filter wrapped ours).
+    UEF_PREVIOUS.store(if prev == ours { 0 } else { prev }, Ordering::Release);
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn uninstall_unhandled_filter() {
+    use windows_sys::Win32::System::Diagnostics::Debug::SetUnhandledExceptionFilter;
+    if !UEF_INSTALLED.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let prev = UEF_PREVIOUS.load(Ordering::Acquire);
+    let prev_fn: Option<TopLevelFilter> = if prev == 0 {
+        None
+    } else {
+        // SAFETY: `prev` came from `SetUnhandledExceptionFilter` at install.
+        Some(unsafe { core::mem::transmute::<usize, TopLevelFilter>(prev) })
+    };
+    // SAFETY: restores the filter that was registered before ours.
+    let current = unsafe { SetUnhandledExceptionFilter(prev_fn) };
+    if current.map_or(0, |f| f as *const () as usize) != unhandled_filter as *const () as usize {
+        // Someone registered a filter after ours: put theirs back. Ours may stay in their chain,
+        // where it only forwards now that `UEF_INSTALLED` is false.
+        // SAFETY: re-registers the filter that was current a moment ago.
+        unsafe { SetUnhandledExceptionFilter(current) };
+    }
 }
 
 #[cfg(test)]
@@ -656,5 +1462,203 @@ mod veh_budget_tests {
         }
         assert!(!claim_veh_report_slot(&counter, 3));
         assert!(!claim_veh_report_slot(&counter, 3));
+    }
+}
+
+#[cfg(test)]
+mod report_format_tests {
+    use super::*;
+
+    fn panic_line(
+        buf_len: usize,
+        thread: &str,
+        loc: Option<(&str, u32, u32)>,
+        msg: &str,
+    ) -> String {
+        let mut buf = vec![0u8; buf_len];
+        let n = format_panic_report_buf(&mut buf, thread, loc, msg);
+        String::from_utf8(buf[..n].to_vec()).expect("panic report must stay valid UTF-8")
+    }
+
+    #[test]
+    fn panic_report_has_sha_thread_location_and_message() {
+        let line = panic_line(
+            1024,
+            "tid:4242",
+            Some(("crates/americasm-client-asi/src/runtime.rs", 120, 9)),
+            "index out of bounds",
+        );
+        assert!(line.starts_with("[americasm-panic] sha="));
+        assert!(line.contains(crate::diag_log::BUILD_GIT_SHA));
+        assert!(line.contains(
+            " thread=tid:4242 at crates/americasm-client-asi/src/runtime.rs:120:9: index out of bounds\n"
+        ));
+        assert!(line.ends_with('\n'));
+        assert_eq!(line.matches('\n').count(), 1);
+    }
+
+    #[test]
+    fn panic_report_message_cannot_inject_lines() {
+        let line = panic_line(
+            1024,
+            "tid:1\nfake",
+            Some(("a.rs", 1, 1)),
+            "bad\r\n[americasm-veh] UNHANDLED forged\u{2028}x\0y",
+        );
+        assert_eq!(line.matches('\n').count(), 1, "{line:?}");
+        assert!(line.ends_with('\n'));
+        assert!(!line.contains('\r') && !line.contains('\0') && !line.contains('\u{2028}'));
+        assert!(line.contains("bad  [americasm-veh] UNHANDLED forged x y"));
+        assert!(line.contains("thread=tid:1 fake"));
+    }
+
+    #[test]
+    fn panic_report_caps_long_messages_on_char_boundaries() {
+        let long = "é".repeat(2000); // 2 bytes per char
+        let line = panic_line(4096, "tid:7", None, &long);
+        assert!(line.contains("<unknown location>"));
+        assert!(line.ends_with("...\n"));
+        assert!(line.len() < 4096);
+        let msg_bytes = line.split(": ").last().unwrap().len();
+        assert!(msg_bytes <= MAX_PANIC_MESSAGE_BYTES + "...\n".len());
+
+        // A tiny buffer still ends in a newline and stays valid UTF-8.
+        let short = panic_line(48, "tid:7", None, &long);
+        assert_eq!(short.len(), 48);
+        assert!(short.ends_with('\n'));
+        assert!(panic_line(1, "t", None, "m") == "\n");
+        assert_eq!(format_panic_report_buf(&mut [], "t", None, "m"), 0);
+    }
+
+    #[test]
+    fn absolute_dependency_paths_lose_the_user_profile() {
+        assert_eq!(
+            trim_source_path(
+                r"C:\Users\someone\.cargo\registry\src\index.crates.io-1949\tokio-1.0\src\rt\mod.rs"
+            ),
+            r"tokio-1.0\src\rt\mod.rs"
+        );
+        assert_eq!(
+            trim_source_path("/home/someone/.cargo/registry/src/idx/serde-1/src/de/mod.rs"),
+            "serde-1/src/de/mod.rs"
+        );
+        assert_eq!(
+            trim_source_path("crates/americasm-client-asi/src/runtime.rs"),
+            "crates/americasm-client-asi/src/runtime.rs"
+        );
+        assert_eq!(trim_source_path(r"C:\a.rs"), r"C:\a.rs");
+    }
+
+    #[test]
+    fn return_address_decoder_accepts_call_forms() {
+        // call rel32: E8 xx xx xx xx
+        assert!(looks_like_return_address(&[
+            0x90, 0x90, 0x90, 0xE8, 1, 2, 3, 4
+        ]));
+        // call rax: FF D0
+        assert!(looks_like_return_address(&[0, 0, 0, 0, 0, 0, 0xFF, 0xD0]));
+        // call r11 with REX: 41 FF D3
+        assert!(looks_like_return_address(&[
+            0, 0, 0, 0, 0, 0x41, 0xFF, 0xD3
+        ]));
+        // call [rip+disp32]: FF 15 xx xx xx xx
+        assert!(looks_like_return_address(&[0, 0, 0xFF, 0x15, 1, 2, 3, 4]));
+        // call [rsp+disp8]: FF 54 24 08
+        assert!(looks_like_return_address(&[
+            0, 0, 0, 0, 0xFF, 0x54, 0x24, 0x08
+        ]));
+        // call [rax+disp8]: FF 50 08
+        assert!(looks_like_return_address(&[
+            0, 0, 0, 0, 0, 0xFF, 0x50, 0x08
+        ]));
+        // call [rsp+disp32]: FF 94 24 xx xx xx xx
+        assert!(looks_like_return_address(&[
+            0, 0xFF, 0x94, 0x24, 1, 2, 3, 4
+        ]));
+        // call [rax]: FF 10
+        assert!(looks_like_return_address(&[0, 0, 0, 0, 0, 0, 0xFF, 0x10]));
+    }
+
+    #[test]
+    fn return_address_decoder_rejects_data_and_other_opcodes() {
+        assert!(!looks_like_return_address(&[0; 8]));
+        assert!(!looks_like_return_address(&[0xFF; 8]));
+        assert!(!looks_like_return_address(&[0x41; 8]));
+        // jmp rax (FF /4) is not a call.
+        assert!(!looks_like_return_address(&[0, 0, 0, 0, 0, 0, 0xFF, 0xE0]));
+        // FF 15 needs six bytes; at the end of the window it is too short.
+        assert!(!looks_like_return_address(&[0, 0, 0, 0, 0, 0, 0xFF, 0x15]));
+        // FF 54 (needs SIB + disp8, 4 bytes) placed as a 3-byte instruction.
+        assert!(!looks_like_return_address(&[
+            0, 0, 0, 0, 0, 0xFF, 0x54, 0x24
+        ]));
+        // E8 at the wrong distance.
+        assert!(!looks_like_return_address(&[0xE8, 0, 0, 0, 0, 0, 0, 0]));
+    }
+
+    #[test]
+    fn executable_protect_masks() {
+        assert!(is_executable_protect(0x10));
+        assert!(is_executable_protect(0x20));
+        assert!(is_executable_protect(0x40));
+        assert!(is_executable_protect(0x80));
+        assert!(!is_executable_protect(0x04));
+        assert!(!is_executable_protect(0x02));
+        assert!(!is_executable_protect(0x100 | 0x20));
+        assert!(!is_executable_protect(0x01));
+    }
+
+    #[test]
+    fn exception_sites_are_reported_once() {
+        let ring = [const { AtomicU64::new(0) }; 4];
+        let next = AtomicUsize::new(0);
+        let a = exception_site_key(0xC000_0005, 0x1000);
+        let b = exception_site_key(0xC000_0005, 0x2000);
+        let c = exception_site_key(0xC000_0094, 0x1000);
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+        assert!(remember_exception_site(&ring, &next, a));
+        assert!(!remember_exception_site(&ring, &next, a));
+        assert!(remember_exception_site(&ring, &next, b));
+        assert!(remember_exception_site(&ring, &next, c));
+        assert!(!remember_exception_site(&ring, &next, b));
+        // The ring forgets the oldest site once full.
+        for rip in 0..4u64 {
+            assert!(remember_exception_site(
+                &ring,
+                &next,
+                exception_site_key(1, 0x9000 + rip)
+            ));
+        }
+        assert!(remember_exception_site(&ring, &next, a));
+        assert_ne!(exception_site_key(0, 0), 0);
+    }
+
+    #[test]
+    fn panic_site_keys_distinguish_location() {
+        let k = panic_site_key("src/a.rs", 10, 5);
+        assert_eq!(k, panic_site_key("src/a.rs", 10, 5));
+        assert_ne!(k, panic_site_key("src/a.rs", 11, 5));
+        assert_ne!(k, panic_site_key("src/a.rs", 10, 6));
+        assert_ne!(k, panic_site_key("src/b.rs", 10, 5));
+        assert_ne!(k, 0);
+    }
+
+    #[test]
+    fn crash_test_needs_opt_in_and_a_known_kind() {
+        assert_eq!(CrashTestKind::parse(" PANIC "), Some(CrashTestKind::Panic));
+        assert_eq!(CrashTestKind::parse("null"), Some(CrashTestKind::NullWrite));
+        assert_eq!(CrashTestKind::parse("segv"), None);
+        if !crash_test_enabled() {
+            assert!(run_crash_test("null").is_err());
+            assert!(run_crash_test("panic").is_err());
+        }
+    }
+
+    #[test]
+    fn new_exception_names() {
+        assert_eq!(exception_code_name(0xC000_0374), "HEAP_CORRUPTION");
+        assert_eq!(exception_code_name(0xE06D_7363), "CPP_EXCEPTION");
+        assert!(!is_fatal_exception_code(0xE06D_7363));
     }
 }

@@ -1104,6 +1104,25 @@ call_offset = 3
 }
 
 #[test]
+fn symbols_decoded_past_the_image_end_are_dropped() {
+    use americasm::discovery::retain_symbols_in_image;
+
+    let mut map: HashMap<String, usize> = [
+        ("inside".to_owned(), 0x1020usize),
+        ("last_byte".to_owned(), 0x3fff),
+        ("at_end".to_owned(), 0x4000),
+        ("wild".to_owned(), 0x7fff_0000),
+    ]
+    .into_iter()
+    .collect();
+    let dropped = retain_symbols_in_image(&mut map, 0x4000);
+    assert_eq!(dropped, ["at_end", "wild"]);
+    assert_eq!(map.len(), 2);
+    assert_eq!(map.get("inside"), Some(&0x1020));
+    assert_eq!(map.get("last_byte"), Some(&0x3fff));
+}
+
+#[test]
 fn milestone_b_smooth_damp_convergence_hit_reaction_yield_and_weather_clear_map() {
     use americasm::world_sync::{
         LOCO_DAMP_DEADBAND_M, LOCO_DAMP_MAX_SPEED_MPS, LOCO_HARD_SNAP_DIST_M,
@@ -1514,11 +1533,14 @@ fn milestone_b_phase2_design2_opacity_hit_testing_clipboard_and_sp_host_dormancy
         ..InWorldHudSnapshot::default()
     };
     ui.render(&mut canvas, &in_world_hud);
-    // Center pixel must stay transparent (alpha == 0), while Cash/Bank HUD corner is opaque!
+    // Center pixel must stay transparent (alpha == 0). During gameplay the Cash/Bank corner is
+    // empty (money shows only in the pause menu) and the Voice badge sits bottom-right.
     let center_off = ((360 * 1280) + 640) * 4;
     assert_eq!(canvas.pixels[center_off + 3], 0);
     let hud_off = ((25 * 1280) + (1280 - 40)) * 4;
-    assert_eq!(canvas.pixels[hud_off + 3], 255);
+    assert_eq!(canvas.pixels[hud_off + 3], 0);
+    let voice_off = (((canvas.height as usize - 34) * 1280) + (1280 - 40)) * 4;
+    assert_eq!(canvas.pixels[voice_off + 3], 255);
 
     // N keydown/keyup toggles PTT; Z keydown/keyup toggles Scoreboard; T opens Chat.
     let ptt_on = process_window_message(
@@ -2079,6 +2101,32 @@ fn v1_1_1_diagnostic_log_dual_paths_redaction_timestamp_and_256k_cap() {
     let final_len = std::fs::metadata(&log_file).unwrap().len();
     assert!(final_len <= MAX_LOG_BYTES);
     assert!(final_len > MAX_LOG_BYTES - 1024);
+
+    // 5. The session log keeps going past the cap: a tail file holds the latest lines and rolls
+    //    over into `americasm.tail.prev.log`; the head file keeps the session start.
+    use americasm::diag_log::{append_line_rolling, tail_log_path};
+    let tail = tail_log_path(&log_file);
+    assert_eq!(tail.file_name().unwrap(), "americasm.tail.log");
+    for i in 0..(appended * 3) {
+        let l = format_log_line("console_cmd", &format!("{i:06} {}", "b".repeat(480)));
+        assert!(
+            append_line_rolling(&log_file, &l),
+            "rolling append stopped at line {i}"
+        );
+    }
+    assert_eq!(std::fs::metadata(&log_file).unwrap().len(), final_len);
+    let tail_prev = log_file.with_file_name("americasm.tail.prev.log");
+    assert!(std::fs::metadata(&tail).unwrap().len() <= MAX_LOG_BYTES);
+    assert!(std::fs::metadata(&tail_prev).unwrap().len() <= MAX_LOG_BYTES);
+    let latest = std::fs::read_to_string(&tail).unwrap();
+    assert!(latest.contains(&format!("{:06} ", appended * 3 - 1)));
+
+    // 6. A new session moves the last tail beside the previous log and starts clean.
+    assert!(reset_file_with_line(&log_file, &line));
+    assert!(!tail.exists() && !tail_prev.exists());
+    let moved =
+        std::fs::read_to_string(log_file.with_file_name("americasm.prev.tail.log")).unwrap();
+    assert!(moved.contains(&format!("{:06} ", appended * 3 - 1)));
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
@@ -2134,15 +2182,36 @@ fn v1_1_4_economy_json_character_creator_and_story_purge_signatures() {
         std::time::Instant::now(),
         || None,
     );
-    assert!(raw_res.consumed, "WM_INPUT must be consumed while Character Creator is open");
-    let cam = americasm::runtime::build_creator_camera_frame(
-        [-5361.0, 3481.0, 66.8],
-        0.0,
-        false,
+    assert!(
+        raw_res.consumed,
+        "WM_INPUT must be consumed while Character Creator is open"
     );
-    assert_eq!(cam[3][3], 0.0, "camFrame w must be 0.0 for exact world coordinates");
-    assert!(cam[3][1] > 3482.5, "studio camera must stand in front of ped facing +Y");
-    assert!(cam[1][1] < -0.9, "studio camera forward vector must face back toward ped");
+    let cam = americasm::runtime::build_creator_camera_frame([-5361.0, 3481.0, 66.8], 0.0, false);
+    assert_eq!(
+        cam[3][3], 0.0,
+        "camFrame w must be 0.0 for exact world coordinates"
+    );
+    assert!(
+        cam[3][1] > 3482.5,
+        "studio camera must stand in front of ped facing +Y"
+    );
+    assert!(
+        cam[1][1] < -0.9,
+        "studio camera forward vector must face back toward ped"
+    );
+    // At the default spawn the Creator turns south so the camera is not behind the palm tree.
+    let near_spawn = americasm::runtime::creator_view_heading([-5349.3, 3493.5, 66.8], 0.0);
+    assert!((near_spawn - std::f32::consts::PI).abs() < 1e-6);
+    let south_cam =
+        americasm::runtime::build_creator_camera_frame([-5349.3, 3493.5, 66.8], near_spawn, false);
+    assert!(
+        south_cam[3][1] < 3491.5,
+        "camera must stand south of the ped at the default spawn"
+    );
+    assert_eq!(
+        americasm::runtime::creator_view_heading([-5361.0, 3451.0, 66.5], 1.5),
+        1.5
+    );
 
     ui.close_character_creator();
     assert!(!ui.captures_input());
@@ -2181,7 +2250,6 @@ fn v1_1_4_economy_json_character_creator_and_story_purge_signatures() {
         );
     }
 }
-
 
 #[test]
 fn v2_0_client_resources_local_snapshot_real_blips_static_imports_rpc_and_zero_leak() {
@@ -2295,6 +2363,7 @@ end)
         health: 87.0,
         in_vehicle: true,
         current_shop: None,
+        ..LocalPlayerNativeState::default()
     };
 
     let t0 = Instant::now();
@@ -2303,7 +2372,10 @@ end)
         bags.apply_authoritative(*target, key.clone(), val.clone(), *replicated);
     }
     assert!(
-        flush1.notifications.iter().any(|n| n.contains("V2 Client Ready")),
+        flush1
+            .notifications
+            .iter()
+            .any(|n| n.contains("V2 Client Ready")),
         "ShowNotification must drain through real host HUD notice queue"
     );
     assert_eq!(flush1.help_text.as_deref(), Some("Press E to order"));
@@ -2353,6 +2425,7 @@ end)
         health: 87.0,
         in_vehicle: true,
         current_shop: None,
+        ..LocalPlayerNativeState::default()
     };
     let flush3 = mgr.poll_and_tick(
         t0 + Duration::from_millis(120),
@@ -2449,7 +2522,10 @@ fn v2_1_unblockable_f8_shift_esc_wm_size_and_capped_nui_callback_drain() {
         || None,
     );
     assert!(res_t.consumed);
-    assert!(!ui.chat_open, "T must not open D3D12 chat while NUI holds focus");
+    assert!(
+        !ui.chat_open,
+        "T must not open D3D12 chat while NUI holds focus"
+    );
 
     let res_click = process_window_message_with_nui(
         &mut ui,
@@ -2479,7 +2555,10 @@ fn v2_1_unblockable_f8_shift_esc_wm_size_and_capped_nui_callback_drain() {
         || None,
     );
     assert!(res_f8.consumed);
-    assert!(ui.console_open, "F8 must toggle console even when NUI has focus");
+    assert!(
+        ui.console_open,
+        "F8 must toggle console even when NUI has focus"
+    );
     // Close console again.
     let _ = process_window_message_with_nui(
         &mut ui,
@@ -2818,6 +2897,8 @@ fn v2_2_resolved_combat_vehicle_sync_group2_and_group3_aobs_present_and_graceful
         "entity_clear_armor",
         "entity_add_armor",
         "entity_is_dead_or_fatal",
+        // The engine's per-round fire call (2026-12-10 weapon RE).
+        "weapon_fire_event_site",
         // Group 3: Multi-passenger seats, doors, damage, RGB
         "global_comp_registry",
         "veh_comp_seats_get",
@@ -2858,6 +2939,27 @@ fn v2_2_resolved_combat_vehicle_sync_group2_and_group3_aobs_present_and_graceful
     assert!(resolved.veh_comp_seats_get.is_some());
     assert!(resolved.ped_warp_into_vehicle_seat.is_some());
     assert!(resolved.veh_set_custom_rgb_color.is_some());
+    assert!(resolved.weapon_fire_event_site.is_some());
+    // v10.3 weapon and health calls (optional, outside the count).
+    assert!(resolved.ped_equip_weapon_request.is_some());
+    assert!(resolved.ped_weapon_manager_get.is_some());
+    assert!(resolved.ped_health_pools_get.is_some());
+    assert!(resolved.health_pools_add.is_some());
+    assert!(resolved.ped_health_refill.is_some());
+    // v10.4 remote fire, armor and talking-face calls (optional, outside the count).
+    assert!(resolved.weapon_fire.is_some());
+    assert!(resolved.weapon_manager_get_weapon.is_some());
+    assert!(resolved.weapon_set_clip_ammo.is_some());
+    assert!(resolved.ped_comp_armor_get.is_some());
+    assert!(resolved.ped_comp_facial_requests_get.is_some());
+    assert!(resolved.ped_facial_mood_request_owned.is_some());
+    assert!(resolved.ped_facial_mood_release_owner.is_some());
+    assert!(resolved.ped_facial_set_enabled.is_some());
+    // v10.6 avatar weapon components and the health max fix (optional, outside the count).
+    assert!(resolved.ped_ensure_weapon_manager.is_some());
+    assert!(resolved.ped_ensure_inventory_component.is_some());
+    assert!(resolved.ped_inventory_setup.is_some());
+    assert!(resolved.health_pool_set_multiplier.is_some());
 }
 
 #[test]
@@ -2900,28 +3002,54 @@ fn v2_2_rage9_entity_0x30_guard_and_combat_vehicle_helpers() {
     rage9_ped[0x30] = 3;
     rage9_ped[ENTITY_HANDLE_OFF..ENTITY_HANDLE_OFF + 4].copy_from_slice(&handle.to_le_bytes());
     assert!(is_valid_ped_entity(rage9_ped.as_ptr() as usize, handle, vt));
-    assert!(!is_valid_vehicle_entity(rage9_ped.as_ptr() as usize, handle, vt));
+    assert!(!is_valid_vehicle_entity(
+        rage9_ped.as_ptr() as usize,
+        handle,
+        vt
+    ));
 
     let mut rage9_veh = rage9_ped;
     rage9_veh[0x30] = 2;
-    assert!(is_valid_vehicle_entity(rage9_veh.as_ptr() as usize, handle, vt));
-    assert!(!is_valid_ped_entity(rage9_veh.as_ptr() as usize, handle, vt));
+    assert!(is_valid_vehicle_entity(
+        rage9_veh.as_ptr() as usize,
+        handle,
+        vt
+    ));
+    assert!(!is_valid_ped_entity(
+        rage9_veh.as_ptr() as usize,
+        handle,
+        vt
+    ));
 
     // 3. Weapon normalization & safe health clamp (never drops below dead_threshold + 1.0).
     assert_eq!(normalize_weapon_hash(WEAPON_UNARMED_HASH), 0);
-    assert_eq!(normalize_weapon_hash(0x1b06_d571), 0x1b06_d571);
-    assert_eq!(clamp_safe_ped_health(0.0, 100.0, true), 101.0);
+    // FiveM's WEAPON_PISTOL is no item in this game: it becomes the game's pistol item.
+    assert_eq!(normalize_weapon_hash(0x1b06_d571), 0x29eb_8ae0);
+    assert_eq!(normalize_weapon_hash(0x29eb_8ae0), 0x29eb_8ae0);
+    assert_eq!(
+        normalize_weapon_hash(0x0567_1924),
+        0,
+        "an unarmed item is empty hands"
+    );
+    // Downed: alive and out of the engine's dying band (no groaning while held down).
+    assert_eq!(clamp_safe_ped_health(0.0, 100.0, true), 150.0);
+    assert_eq!(clamp_safe_ped_health(0.0, 100.0, false), 101.0);
     assert_eq!(clamp_safe_ped_health(50.0, 100.0, false), 150.0);
     assert_eq!(clamp_safe_ped_health(100.0, 100.0, false), 200.0);
 
     // 4. Local combat flags (AIMING / DEAD / SPRINTING / CROUCHING / IN_VEHICLE).
-    let f_sprint = compute_local_player_flags(false, [6.0, 0.0, 0.0], 0x1b06_d571, true, false, false);
+    let f_sprint =
+        compute_local_player_flags(false, [6.0, 0.0, 0.0], 0x1b06_d571, true, false, false);
     assert_ne!(f_sprint & player_flags::SPRINTING, 0);
     assert_ne!(f_sprint & player_flags::AIMING, 0);
     assert_eq!(f_sprint & player_flags::DEAD, 0);
     let f_crouch = compute_local_player_flags(false, [1.0, 0.0, 0.0], 0, true, true, false);
     assert_ne!(f_crouch & player_flags::CROUCHING, 0);
-    assert_eq!(f_crouch & player_flags::AIMING, 0, "unarmed cannot set AIMING");
+    assert_eq!(
+        f_crouch & player_flags::AIMING,
+        0,
+        "unarmed cannot set AIMING"
+    );
     let f_dead = compute_local_player_flags(false, [6.0, 0.0, 0.0], 0x1b06_d571, true, true, true);
     assert_eq!(f_dead, player_flags::DEAD);
 
@@ -2929,7 +3057,10 @@ fn v2_2_rage9_entity_0x30_guard_and_combat_vehicle_helpers() {
     let target_ped = 0x0000_7ff0_1000_2000usize;
     let seats = [0x0000_7ff0_1000_1000usize, 0, target_ped | 0x3, 0];
     assert_eq!(detect_ped_seat_in_array(&seats, target_ped), Some(2));
-    assert_eq!(detect_ped_seat_in_array(&seats, 0x0000_7ff0_1000_9990), None);
+    assert_eq!(
+        detect_ped_seat_in_array(&seats, 0x0000_7ff0_1000_9990),
+        None
+    );
 
     let vid = NetEntityId(42);
     let remotes = vec![
@@ -2960,7 +3091,10 @@ fn v2_2_rage9_entity_0x30_guard_and_combat_vehicle_helpers() {
         build_vehicle_seat_occupants(vid, PlayerId(1), 0, &remotes),
         vec![(0, PlayerId(1)), (1, PlayerId(2)), (3, PlayerId(3))]
     );
-    assert_eq!(parse_rgb_color(&BagValue::Int(0x112233)), Some((0x11, 0x22, 0x33)));
+    assert_eq!(
+        parse_rgb_color(&BagValue::Int(0x112233)),
+        Some((0x11, 0x22, 0x33))
+    );
     assert_eq!(
         parse_rgb_color(&BagValue::Str("#5B8E1C".to_owned())),
         Some((0x5B, 0x8E, 0x1C))
@@ -2993,7 +3127,10 @@ fn v2_2_rage9_entity_0x30_guard_and_combat_vehicle_helpers() {
     let hit_body = find_shot_target_hit([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 100.0, &targets)
         .expect("body shot must hit");
     assert_eq!(hit_body.0, PlayerId(8));
-    assert!(!hit_body.2, "z=0.0 pelvis ray must not classify as headshot");
+    assert!(
+        !hit_body.2,
+        "z=0.0 pelvis ray must not classify as headshot"
+    );
     assert!(find_shot_target_hit([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], 100.0, &targets).is_none());
 }
 
@@ -3140,6 +3277,8 @@ fn v2_3_world_to_screen_projection_clip_ndc_and_overlay_render() {
             scale: [1.5, 1.5, 1.0],
             color: [0x4C, 0xA3, 0xE8, 0xFF],
             draw_dist: 40.0,
+            ground: None,
+            visible: 1.0,
         }],
         world_texts: vec![WorldTextRender {
             handle: 1,
@@ -3152,7 +3291,6 @@ fn v2_3_world_to_screen_projection_clip_ndc_and_overlay_render() {
                 player_id: 7,
                 name: "Elena".to_owned(),
                 world_pos: [2.0, 1.0, -10.0],
-                health_ratio: 0.80,
                 downed: false,
                 speaking: true,
             },
@@ -3160,7 +3298,6 @@ fn v2_3_world_to_screen_projection_clip_ndc_and_overlay_render() {
                 player_id: 9,
                 name: "TooFar".to_owned(),
                 world_pos: [0.0, 0.0, -40.0],
-                health_ratio: 1.0,
                 downed: true,
                 speaking: false,
             },
@@ -3168,20 +3305,17 @@ fn v2_3_world_to_screen_projection_clip_ndc_and_overlay_render() {
         ..InWorldHudSnapshot::default()
     };
     render_world_3d_overlay(&mut canvas, &hud);
-    let has_badge_bg = canvas
-        .pixels
-        .chunks_exact(4)
-        .any(|px| px == COL_BG_APP);
+    let has_badge_bg = canvas.pixels.chunks_exact(4).any(|px| px == COL_BG_APP);
     let has_green_bar = canvas
         .pixels
         .chunks_exact(4)
         .any(|px| px == COL_STATUS_ONLINE);
-    let has_danger_from_culled = canvas
-        .pixels
-        .chunks_exact(4)
-        .any(|px| px == COL_DANGER);
-    assert!(has_badge_bg, "3D world text / nametag must paint flat #171A21 badges");
-    assert!(has_green_bar, "nametag health bar & speaking indicator must paint #38B261");
+    let has_danger_from_culled = canvas.pixels.chunks_exact(4).any(|px| px == COL_DANGER);
+    assert!(
+        has_badge_bg,
+        "3D world text / nametag must paint flat #171A21 badges"
+    );
+    assert!(has_green_bar, "the speaking indicator must paint #38B261");
     assert!(
         !has_danger_from_culled,
         "player at 40 m (> 25 m NAMETAG_MAX_DIST) must be distance-culled"
@@ -3190,11 +3324,11 @@ fn v2_3_world_to_screen_projection_clip_ndc_and_overlay_render() {
 
 #[test]
 fn v2_3_mp_blip_allowlist_protects_mp_blips_during_story_sweep() {
-    use std::collections::HashSet;
     use americasm::runtime::{
         mp_blip_allowlist_clear, mp_blip_allowlist_contains, mp_blip_allowlist_insert,
         mp_blip_allowlist_remove, sweep_story_blips_with_allowlist,
     };
+    use std::collections::HashSet;
 
     // Synthetic fwPool<CBlip> with 2 occupied slots:
     // Slot 0: SP story blip (handle = 0x1001, NOT in allowlist) -> MUST be hidden.
@@ -3230,7 +3364,10 @@ fn v2_3_mp_blip_allowlist_protects_mp_blips_during_story_sweep() {
     allowlist.insert(0x2002u32);
 
     let swept = sweep_story_blips_with_allowlist(pool_global_addr, 0, 0, &allowlist);
-    assert_eq!(swept, 1, "only the non-allowlisted story blip should be hidden");
+    assert_eq!(
+        swept, 1,
+        "only the non-allowlisted story blip should be hidden"
+    );
     assert_eq!(storage[0xa9], 0, "story blip display mask must be cleared");
     assert_ne!(
         u16::from_le_bytes([storage[0x114], storage[0x115]]) & 0x20,
@@ -3281,10 +3418,15 @@ fn v2_3_appearance_json_metaped_guard_prop_meta_and_control_edge_suppression() {
         shoes_texture: 3,
         accessories_drawable: 5,
         accessories_texture: 1,
+        hat: 0,
+        glasses: 0,
+        undershirt: 0,
+        outfit: 0xF1A3_2C07,
     };
     let parsed = parse_appearance_state_bag_json(&app.to_state_bag_json())
         .expect("appearance JSON must parse cleanly");
     assert_eq!(parsed.ped_model, app.ped_model);
+    assert_eq!(parsed.outfit, 0xF1A3_2C07);
     assert_eq!(parsed.hair_style, 12);
     assert_eq!(parsed.hair_color, 4);
     assert_eq!(parsed.top_drawable, 25);
@@ -3341,7 +3483,10 @@ fn v2_3_appearance_json_metaped_guard_prop_meta_and_control_edge_suppression() {
     // Release, then press E while suppressed (chat/F8/NUI active) -> MUST return empty!
     let _ = compute_control_edges_from_mask(&mut prev, 0, false);
     let e3 = compute_control_edges_from_mask(&mut prev, 0b0000_0001, true);
-    assert!(e3.is_empty(), "suppressed UI/NUI focus must block IsControlJustPressed");
+    assert!(
+        e3.is_empty(),
+        "suppressed UI/NUI focus must block IsControlJustPressed"
+    );
 }
 
 #[test]
@@ -3514,7 +3659,10 @@ fn v2_savefree_boot_state_machine_timeouts_loading_fallback_and_dual_layer_fade(
 
     // DismissLoadingScreen: tick 0 calls native ShutdownLoadingScreen; tick 1 waits; tick 2 escalates to Shutdown(1)!
     let t_dismiss = t0 + Duration::from_millis(200) + STREAM_WORLD_TIMEOUT;
-    assert_eq!(bm.step(&mut ops, t_dismiss), BootPhase::DismissLoadingScreen);
+    assert_eq!(
+        bm.step(&mut ops, t_dismiss),
+        BootPhase::DismissLoadingScreen
+    );
     assert_eq!(ops.shutdown_native_calls, 1);
     assert!(ops.shutdown_force_calls.is_empty());
 
@@ -3556,7 +3704,7 @@ fn v2_savefree_boot_state_machine_timeouts_loading_fallback_and_dual_layer_fade(
     assert_eq!(bm2.step(&mut ops2, t0), BootPhase::EnsureLocalPlayer);
     assert_eq!(bm2.step(&mut ops2, t0), BootPhase::DismissLoadingScreen);
     assert!(ops2.created_players.is_empty());
-    assert_eq!(ops2.teleports, vec![(0x2000_2000, [10.0, 20.0, 33.75])]);
+    assert_eq!(ops2.teleports, vec![(0x2000_2000, [10.0, 20.0, 34.55])]);
     assert_eq!(ops2.unfrozen_peds, vec![0x2000_2000]);
     assert_eq!(bm2.step(&mut ops2, t0), BootPhase::FadeIn);
     assert_eq!(bm2.step(&mut ops2, t0), BootPhase::Ready);
@@ -3621,12 +3769,10 @@ fn v2_just_no_script_vm_context_and_thread_offset_guards() {
 
 #[test]
 fn v2_vehicle_interp_buffer_slerp_deadreckon_deadzone_and_netblender_vel() {
-    use americasm::locomotion::{
-        NET_BLENDER_Z_DIVERGENCE_THRESHOLD_M, blend_ped_network_velocity,
-    };
+    use americasm::locomotion::{NET_BLENDER_Z_DIVERGENCE_THRESHOLD_M, blend_ped_network_velocity};
     use americasm::world_sync::{
-        VEH_DEAD_RECKON_MAX_MS, VEH_INTERP_DELAY_MS, VEH_ORIENT_DEADZONE_RAD,
-        VehicleInterpBuffer, apply_orient_deadzone, quat_angle_between_rad, quat_slerp_shortest,
+        VEH_DEAD_RECKON_MAX_MS, VEH_INTERP_DELAY_MS, VEH_ORIENT_DEADZONE_RAD, VehicleInterpBuffer,
+        apply_orient_deadzone, quat_angle_between_rad, quat_slerp_shortest,
     };
     use std::time::{Duration, Instant};
 
@@ -3688,7 +3834,7 @@ fn v2_vehicle_interp_buffer_slerp_deadreckon_deadzone_and_netblender_vel() {
     // 4. FiveM `NetBlenderPedNetworkVelocity`: exact XY formula + Z preservation <= 1.5 m.
     let (vel_preserve, write_z_low) = blend_ped_network_velocity(
         [0.0, 0.0, 10.0],
-        [0.0, 0.0, -3.75], // live engine gravity / stair Z velocity
+        [0.0, 0.0, -3.75],   // live engine gravity / stair Z velocity
         [0.36, -0.18, 10.8], // |dz| = 0.8 <= 1.5 m
         [2.0, 1.0, 0.0],
         0.18,
@@ -3912,13 +4058,20 @@ fn v2_4_client_hot_reload_vfs_blocklist_server_ped_mirror_and_f8_resmon() {
     assert_eq!(mgr.active_blips().len(), 2);
     assert_eq!(mgr.active_world_markers().len(), 1);
     assert_eq!(mgr.active_world_texts().len(), 1);
-    assert_eq!(mgr.vfs_mounted_count(), 1, "only safe car.yft may mount; evil.pso must be rejected");
+    assert_eq!(
+        mgr.vfs_mounted_count(),
+        1,
+        "only safe car.yft may mount; evil.pso must be rejected"
+    );
     assert!(mgr.vfs().contains("stream/car.yft"));
     assert!(!mgr.vfs().contains("stream/evil.pso"));
 
     // Receiving `cta:resource_stopped` for `res-a` disposes ONLY `res-a` (blips/markers/texts/VFS) while `res-b` stays 100% live!
     let stop_payload = br#"{"resource":"res-a","revision":2}"#;
-    assert_eq!(parse_resource_event_name(stop_payload).as_deref(), Some("res-a"));
+    assert_eq!(
+        parse_resource_event_name(stop_payload).as_deref(),
+        Some("res-a")
+    );
     let _ = mgr.dispatch_server_net_event(PlayerId::SERVER, EVENT_RESOURCE_STOPPED, stop_payload);
     assert_eq!(mgr.loaded_count(), 1);
     assert_eq!(mgr.owned_handle_count("res-a"), 0);
@@ -3926,7 +4079,11 @@ fn v2_4_client_hot_reload_vfs_blocklist_server_ped_mirror_and_f8_resmon() {
     assert_eq!(mgr.active_blips()[0].label, "B");
     assert_eq!(mgr.active_world_markers().len(), 0);
     assert_eq!(mgr.active_world_texts().len(), 0);
-    assert_eq!(mgr.vfs_mounted_count(), 0, "res-a VFS mount must unmount cleanly");
+    assert_eq!(
+        mgr.vfs_mounted_count(),
+        0,
+        "res-a VFS mount must unmount cleanly"
+    );
 
     // Client resmon snapshot reports live loaded resource `res-b`.
     let snap = mgr.resource_metrics_snapshot();
@@ -3994,7 +4151,11 @@ fn v2_4_client_hot_reload_vfs_blocklist_server_ped_mirror_and_f8_resmon() {
     ui.render(&mut canvas, &hud);
     // Verify the top-left Flat Industrial resmon HUD strip actually drew non-transparent pixels!
     let idx = ((25 * 1280) + 25) * 4;
-    assert_eq!(canvas.pixels[idx + 3], 0xFF, "resmon HUD strip must render opaque Flat Industrial box");
+    assert_eq!(
+        canvas.pixels[idx + 3],
+        0xFF,
+        "resmon HUD strip must render opaque Flat Industrial box"
+    );
     assert_eq!(ui.execute_console_command("resmon off"), None);
     assert!(!ui.resmon_hud_open);
 
@@ -4004,8 +4165,7 @@ fn v2_4_client_hot_reload_vfs_blocklist_server_ped_mirror_and_f8_resmon() {
 #[test]
 fn v2_polish_step3_sanitize_connect_address_and_focus_input_guards() {
     use americasm::overlay_input::{
-        InputTracker, VK_CONTROL, VK_T, WM_CHAR, WM_KEYDOWN, WM_KILLFOCUS,
-        process_window_message,
+        InputTracker, VK_CONTROL, VK_T, WM_CHAR, WM_KEYDOWN, WM_KILLFOCUS, process_window_message,
     };
     use americasm::overlay_ui::{OverlayCommand, StandaloneOverlayUi, sanitize_connect_address};
     use std::time::Instant;
@@ -4088,16 +4248,51 @@ fn v2_polish_step3_sanitize_connect_address_and_focus_input_guards() {
     ui3.enter_world();
     let mut tracker = InputTracker::default();
     let now = Instant::now();
-    let r_t = process_window_message(&mut ui3, &mut tracker, WM_KEYDOWN, VK_T as usize, 0, now, || None);
+    let r_t = process_window_message(
+        &mut ui3,
+        &mut tracker,
+        WM_KEYDOWN,
+        VK_T as usize,
+        0,
+        now,
+        || None,
+    );
     assert!(r_t.consumed && ui3.chat_open);
-    let r_char_t = process_window_message(&mut ui3, &mut tracker, WM_CHAR, 't' as usize, 0, now, || None);
+    let r_char_t = process_window_message(
+        &mut ui3,
+        &mut tracker,
+        WM_CHAR,
+        't' as usize,
+        0,
+        now,
+        || None,
+    );
     assert!(r_char_t.consumed);
-    assert!(ui3.chat_input.is_empty(), "opening chat with T must not type a stray 't'");
-    let _ = process_window_message(&mut ui3, &mut tracker, WM_CHAR, 'h' as usize, 0, now, || None);
+    assert!(
+        ui3.chat_input.is_empty(),
+        "opening chat with T must not type a stray 't'"
+    );
+    let _ = process_window_message(
+        &mut ui3,
+        &mut tracker,
+        WM_CHAR,
+        'h' as usize,
+        0,
+        now,
+        || None,
+    );
     assert_eq!(ui3.chat_input, "h");
 
     // Hold Ctrl then lose window focus -> Ctrl must NOT stay stuck!
-    let _ = process_window_message(&mut ui3, &mut tracker, WM_KEYDOWN, VK_CONTROL as usize, 0, now, || None);
+    let _ = process_window_message(
+        &mut ui3,
+        &mut tracker,
+        WM_KEYDOWN,
+        VK_CONTROL as usize,
+        0,
+        now,
+        || None,
+    );
     assert!(tracker.ctrl_held);
     let _ = process_window_message(&mut ui3, &mut tracker, WM_KILLFOCUS, 0, 0, now, || None);
     assert!(!tracker.ctrl_held);
@@ -4115,10 +4310,7 @@ fn v2_polish_steps_2_4_5_6_loading_reconnect_netgraph_browser_and_redacted_diag(
     use americasm_proto::{ServerListing, ServerProfile};
     use std::time::Instant;
 
-    let tmp = std::env::temp_dir().join(format!(
-        "americasm_v2_polish_2456_{}",
-        std::process::id()
-    ));
+    let tmp = std::env::temp_dir().join(format!("americasm_v2_polish_2456_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
 
@@ -4136,7 +4328,7 @@ fn v2_polish_steps_2_4_5_6_loading_reconnect_netgraph_browser_and_redacted_diag(
     assert_eq!(ui.loading_stage, LoadingStage::SyncingResources);
     assert_eq!(
         ui.loading_stage.label_with_progress(3, 10),
-        "4/5  Syncing Resources (3/10)"
+        "4/6  Loading resources (3 of 10)"
     );
     let mut canvas = OverlayCanvas::new(1280, 720);
     ui.render(&mut canvas, &InWorldHudSnapshot::default());
@@ -4209,8 +4401,7 @@ fn v2_polish_steps_2_4_5_6_loading_reconnect_netgraph_browser_and_redacted_diag(
         tags: vec!["lan".to_owned()],
         last_seen_unix: 0,
     }];
-    ui.server_pings
-        .insert("192.168.1.50:30120".to_owned(), 7);
+    ui.server_pings.insert("192.168.1.50:30120".to_owned(), 7);
     ui.render(&mut canvas, &hud);
     let fav_rect = ui
         .hit_rects
@@ -4305,4 +4496,286 @@ fn explicit_americasm_mp_value_wins_over_larp_mp() {
     assert!(!is_mp_enabled_with_env(None, Some("0"), Some(&dir)));
     assert!(!is_mp_enabled_with_env(Some("0"), Some("1"), Some(&dir)));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Resident pages are answered by one cheap working-set query instead of `VirtualQuery` (which
+/// walks to the end of the game's multi-hundred-MB pools on every miss), with the same answers:
+/// read-write, read-only and no-access pages are told apart, and a range that runs into a
+/// no-access page is rejected.
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn page_checks_answer_resident_pages_from_the_working_set() {
+    use americasm::discovery::{
+        bump_page_cache_epoch, is_readable_range, is_writable_range, thread_page_query_counters,
+    };
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
+        VirtualAlloc, VirtualFree, VirtualProtect,
+    };
+    const PAGE: usize = 4096;
+    // SAFETY: fresh private allocation owned by this test; every page is touched before the
+    // protections change, and it is released at the end.
+    let base = unsafe {
+        VirtualAlloc(
+            std::ptr::null(),
+            8 * PAGE,
+            MEM_COMMIT | MEM_RESERVE,
+            PAGE_READWRITE,
+        )
+    } as usize;
+    assert_ne!(base, 0);
+    for page in 0..8 {
+        unsafe { ((base + page * PAGE) as *mut u8).write_volatile(1) };
+    }
+    let mut old = 0u32;
+    assert_ne!(
+        unsafe {
+            VirtualProtect(
+                (base + 4 * PAGE) as *const _,
+                2 * PAGE,
+                PAGE_READONLY,
+                &mut old,
+            )
+        },
+        0
+    );
+    assert_ne!(
+        unsafe {
+            VirtualProtect(
+                (base + 6 * PAGE) as *const _,
+                2 * PAGE,
+                PAGE_NOACCESS,
+                &mut old,
+            )
+        },
+        0
+    );
+
+    bump_page_cache_epoch();
+    let before = thread_page_query_counters();
+    assert!(is_readable_range(base, 4 * PAGE));
+    assert!(is_writable_range(base + 8, 4 * PAGE - 8));
+    assert!(is_readable_range(base + 4 * PAGE, 2 * PAGE));
+    assert!(!is_writable_range(base + 4 * PAGE, 16));
+    let resident = thread_page_query_counters().since(before);
+    assert!(resident.working_set >= 1, "{resident:?}");
+    assert_eq!(resident.virtual_query, 0, "{resident:?}");
+
+    assert!(!is_readable_range(base + 6 * PAGE, 16));
+    assert!(!is_readable_range(base + 3 * PAGE, 4 * PAGE));
+    assert!(!is_writable_range(base + 7 * PAGE, 16));
+
+    // SAFETY: releases the allocation made above.
+    assert_ne!(unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) }, 0);
+}
+
+/// Boot validates the game's whole code section (about 180 MB) in one range check. A range that
+/// large must still pass when every page is resident, not run out of steps 16 pages at a time.
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn large_resident_ranges_still_validate_in_one_check() {
+    use americasm::discovery::{bump_page_cache_epoch, is_readable_range, is_writable_range};
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+    const PAGE: usize = 4096;
+    const LEN: usize = 96 << 20;
+    // SAFETY: fresh private allocation owned by this test, released at the end.
+    let base = unsafe {
+        VirtualAlloc(
+            std::ptr::null(),
+            LEN,
+            MEM_COMMIT | MEM_RESERVE,
+            PAGE_READWRITE,
+        )
+    } as usize;
+    assert_ne!(base, 0);
+    for page in (0..LEN).step_by(PAGE) {
+        // SAFETY: inside the committed read-write allocation above.
+        unsafe { ((base + page) as *mut u8).write_volatile(1) };
+    }
+    bump_page_cache_epoch();
+    assert!(is_readable_range(base, LEN));
+    assert!(is_writable_range(base, LEN));
+    // Small checks inside it still work after the large ones.
+    assert!(is_readable_range(base + LEN / 2, 0x400));
+    // A large check still passes when small checks first filled the cache with short runs.
+    bump_page_cache_epoch();
+    for window in 0..1536 {
+        assert!(is_readable_range(base + window * 16 * PAGE, 16));
+    }
+    assert!(is_readable_range(base, LEN));
+    // SAFETY: releases the allocation made above.
+    assert_ne!(unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) }, 0);
+}
+
+#[test]
+fn remote_car_body_stuck_away_from_its_pose_is_teleported_back() {
+    use americasm::world_sync::{VehPoseWrite, plan_vehicle_pose_write};
+    let last = [100.0, 50.0, 66.8];
+    let plan = |target, engine| plan_vehicle_pose_write(last, target, 0.0, engine);
+    let next = [100.4, 50.0, 66.8];
+    // The engine left the body where we put it: a normal move, or nothing when nothing changed.
+    assert_eq!(plan(next, Some(last)), VehPoseWrite::Move);
+    // The ground pushing the car up a little is not a stuck body.
+    assert_eq!(plan(next, Some([100.0, 50.0, 67.2])), VehPoseWrite::Move);
+    assert_eq!(plan(last, Some(last)), VehPoseWrite::Skip);
+    assert_eq!(plan(next, None), VehPoseWrite::Move);
+    // The body got stuck on something only this client has: teleport it, even when parked.
+    let stuck = Some([97.0, 48.0, 67.5]);
+    assert_eq!(plan(next, stuck), VehPoseWrite::Resync);
+    assert_eq!(plan(last, stuck), VehPoseWrite::Resync);
+    // A jump of more than 4 m in one frame stays a warp, and a broken read never resyncs.
+    let far = [106.0, 50.0, 66.8];
+    assert_eq!(plan(far, Some(last)), VehPoseWrite::Warp);
+    assert_eq!(plan(far, stuck), VehPoseWrite::Warp);
+    assert_eq!(plan(next, Some([f32::NAN, 50.0, 66.8])), VehPoseWrite::Move);
+    // A parked car stored in the air settles 1.1 m onto its wheels and is left there (it used to
+    // be lifted back every 0.6 s); one still falling 4 m below, or pushed out of the ground 3.5 m
+    // above, is brought back. A moving car keeps the 1 m rule.
+    let settled = Some([100.0, 50.0, 65.7]);
+    assert_eq!(plan(last, settled), VehPoseWrite::Skip);
+    assert_eq!(plan(last, Some([100.3, 50.2, 65.7])), VehPoseWrite::Skip);
+    assert_eq!(plan(last, Some([100.0, 50.0, 62.8])), VehPoseWrite::Resync);
+    assert_eq!(plan(last, Some([100.0, 50.0, 70.3])), VehPoseWrite::Resync);
+    assert_eq!(plan(next, settled), VehPoseWrite::Resync);
+}
+
+/// The loading screen's failure panel: Retry and Join anyway turn into commands for the runtime,
+/// the panel goes away, and later resource counts never move the screen back from a later step.
+#[test]
+fn loading_screen_failure_panel_offers_retry_and_join_anyway() {
+    use americasm::overlay_ui::{
+        HitAction, InWorldHudSnapshot, LoadingStage, OverlayCanvas, OverlayCommand,
+        StandaloneOverlayUi,
+    };
+    use std::time::Instant;
+
+    let mut ui = StandaloneOverlayUi::new("https://masterlist.example/servers");
+    ui.begin_loading("203.0.113.10:30120", "Harbor City RP");
+    ui.set_loading_resource_progress(3, 5);
+    ui.set_loading_failures(vec![
+        (
+            "garage".to_owned(),
+            "HTTP 404 for stream/garage.ytd".to_owned(),
+        ),
+        ("phone".to_owned(), "did not start".to_owned()),
+    ]);
+    let hud = InWorldHudSnapshot::default();
+    let mut canvas = OverlayCanvas::new(1280, 720);
+    ui.render(&mut canvas, &hud);
+    let center = |ui: &StandaloneOverlayUi, want: HitAction| {
+        ui.hit_rects
+            .iter()
+            .find(|(_, a)| *a == want)
+            .map(|(r, _)| (r.x + r.w / 2, r.y + r.h / 2))
+            .expect("button drawn")
+    };
+    let (x, y) = center(&ui, HitAction::ClickRetryResources);
+    assert_eq!(
+        ui.on_left_click(x, y, Instant::now()),
+        Some(OverlayCommand::RetryResources)
+    );
+    assert!(ui.loading_failures.is_empty());
+
+    ui.set_loading_failures(vec![("phone".to_owned(), "did not start".to_owned())]);
+    ui.render(&mut canvas, &hud);
+    let (x, y) = center(&ui, HitAction::ClickJoinAnyway);
+    assert_eq!(
+        ui.on_left_click(x, y, Instant::now()),
+        Some(OverlayCommand::JoinWithoutResources)
+    );
+
+    // Without failures there is no Retry, only Cancel.
+    ui.render(&mut canvas, &hud);
+    assert!(
+        !ui.hit_rects
+            .iter()
+            .any(|(_, a)| *a == HitAction::ClickRetryResources)
+    );
+
+    ui.set_loading_stage(LoadingStage::LoadingWorld);
+    ui.set_loading_resource_progress(5, 5);
+    assert_eq!(ui.loading_stage, LoadingStage::LoadingWorld);
+    assert_eq!(LoadingStage::LoadingWorld.label(), "5/6  Loading the world");
+}
+
+/// The Creator's game characters: browser list (group, search, server rules), a game character
+/// starting in its own clothes and outfit, the outfit read back from the game, and typing into
+/// the browser's search box.
+#[test]
+fn creator_game_characters_browser_outfit_and_rules() {
+    use americasm::overlay_ui::{OverlayCommand, StandaloneOverlayUi};
+    use americasm_proto::ped_catalog::{CREATOR_BODIES, PED_MODELS, PedGroup};
+
+    let mut ui = StandaloneOverlayUi::new("https://americasm.tech");
+    ui.enter_world();
+    ui.open_character_creator("Karp");
+    ui.apply_default_starter_outfit();
+    assert_eq!(ui.creator_model_list().len(), PED_MODELS.len());
+
+    ui.creator_browse_group = Some(PedGroup::Story);
+    let story = ui.creator_model_list();
+    assert!(!story.is_empty());
+    assert!(story.iter().all(|m| m.group == PedGroup::Story));
+    let first = story[0];
+    ui.creator_browse_query = first.name.to_ascii_uppercase();
+    assert!(ui.creator_model_list().iter().any(|m| m.key == first.key));
+    ui.creator_browse_query.clear();
+
+    // A game character starts in its own clothes and outfit.
+    let Some(OverlayCommand::PreviewCharacterAppearance(draft)) = ui.set_creator_model(first.key)
+    else {
+        panic!("picking a character previews it");
+    };
+    assert_eq!(draft.ped_model, first.key);
+    assert_eq!(
+        (draft.top_drawable, draft.top_item_hash, draft.outfit),
+        (0, 0, 0)
+    );
+    assert!(
+        ui.set_creator_model(first.key).is_none(),
+        "same character: nothing to do"
+    );
+    // The outfit the game dressed it in is kept and submitted.
+    ui.note_creator_outfit(first.key, 0xF1A3_2C07);
+    ui.note_creator_outfit(0x1234, 0xDEAD_BEEF);
+    assert_eq!(ui.creator_appearance.outfit, 0xF1A3_2C07);
+    match ui.on_enter() {
+        Some(OverlayCommand::CreateCharacter {
+            ped_model,
+            appearance,
+            ..
+        }) => {
+            assert_eq!(ped_model, first.key);
+            assert_eq!(appearance.outfit, 0xF1A3_2C07);
+        }
+        other => panic!("submit: {other:?}"),
+    }
+
+    // Back to a player body: the starter outfit, no game-character outfit.
+    let _ = ui.set_creator_model(CREATOR_BODIES[3]);
+    assert_eq!(ui.creator_appearance.top_drawable, 2);
+    assert_eq!(ui.creator_appearance.outfit, 0);
+    ui.note_creator_outfit(CREATOR_BODIES[3], 0x1111_2222);
+    assert_eq!(
+        ui.creator_appearance.outfit, 0,
+        "player bodies wear the Creator's clothes"
+    );
+
+    // A server with player bodies only.
+    ui.set_creator_character_rules(false, vec![PedGroup::Police]);
+    let bodies: Vec<u64> = ui.creator_model_list().iter().map(|m| m.key).collect();
+    assert_eq!(bodies, CREATOR_BODIES.to_vec());
+
+    // Typing goes to the search box while it has focus, Escape closes the browser.
+    ui.creator_browse_open = true;
+    ui.creator_browse_focused = true;
+    ui.on_text_char('x');
+    assert_eq!(ui.creator_browse_query, "x");
+    assert_eq!(ui.creator_name, "Karp");
+    ui.on_backspace();
+    assert!(ui.creator_browse_query.is_empty());
+    let _ = ui.on_escape();
+    assert!(!ui.creator_browse_open);
 }

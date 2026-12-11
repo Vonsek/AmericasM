@@ -14,9 +14,9 @@ use americasm_proto::{
 use americasm_scripting::{parse_ace_principal_spec, parse_ace_rule_spec};
 
 use crate::admin_http::{DEFAULT_ADMIN_API_BIND, VALID_WORLD_WEATHERS};
+use crate::anticheat::{AntiCheatAction, AntiCheatPolicy};
 use crate::asset_http::{AssetCdnUrlError, validate_asset_cdn_url};
 use crate::rcon::DEFAULT_RCON_BIND;
-use crate::anticheat::{AntiCheatAction, AntiCheatPolicy};
 use crate::security::RateLimitPolicy;
 use crate::storage_pg::{StorageDsn, StorageDsnError};
 
@@ -32,7 +32,7 @@ pub const DEFAULT_ASSET_HTTP_BIND: &str = "0.0.0.0:30122";
 /// Default filename storing the auto-generated Bearer admin token for localhost Web Admin Panel.
 pub const DEFAULT_ADMIN_TOKEN_FILE: &str = "admin_token.txt";
 
-/// All 20 bundled modular Lua 5.4 server/client resources.
+/// All 21 bundled modular Lua 5.4 server/client resources.
 pub const ALL_BUNDLED_RESOURCES: &[&str] = &[
     "americasm-lib",
     "americasm-permissions",
@@ -54,6 +54,9 @@ pub const ALL_BUNDLED_RESOURCES: &[&str] = &[
     "americasm-death-respawn",
     "americasm-resmon",
     "americasm-queue",
+    "americasm-emotes",
+    "americasm-weaponwheel",
+    "americasm-welcome",
 ];
 
 /// Declarative directory visibility preset for `server.toml`.
@@ -226,6 +229,10 @@ enable_police = true
 # set `true` here for freeroam/sandbox servers that want local SP police active).
 enable_wanted_police = true
 
+# Police scanner and dispatch chatter for players. Off unless you turn it on
+# (server.cfg: `setr police_chatter true`).
+police_chatter = false
+
 # Enable or suppress ambient story/world NPC encounters.
 enable_npc_encounters = true
 
@@ -261,7 +268,7 @@ enable_voice = true
 # Directory containing modular Lua 5.4 resource packages.
 resources_dir = "resources"
 
-# Toggle any of the 20 bundled Lua 5.4 scripts by adding/removing names below
+# Toggle any of the 21 bundled Lua 5.4 scripts by adding/removing names below
 # (or list scripts to skip inside disabled_resources).
 enabled_resources = [
     "americasm-lib",
@@ -284,6 +291,9 @@ enabled_resources = [
     "americasm-death-respawn",
     "americasm-resmon",
     "americasm-queue",
+    "americasm-emotes",
+    "americasm-weaponwheel",
+    "americasm-welcome",
 ]
 
 # Resources listed here are skipped even if present in resources_dir or enabled_resources.
@@ -292,6 +302,10 @@ disabled_resources = []
 [admin]
 # Enable server-authoritative movement & combat anticheat checks.
 enable_anticheat = true
+# Anti-Cheat v2 (log | warn | snapback | kick | ban): impossible speed and teleports are put
+# back (snapback); a player is kicked only after ignoring 3 snapbacks in a row.
+ac_movement_speed = "snapback"
+ac_teleport = "snapback"
 
 # Grant automatic admin privileges to local loopback UDP clients (keep false in production).
 allow_loopback_admin = false
@@ -320,6 +334,23 @@ allow_http_resources = []
 
 # Resources (any api_version) permitted to mutate runtime ACE rules via AddAce / AddPrincipal.
 allow_ace_mutate_resources = ["americasm-permissions"]
+
+# Game characters: in the Creator a player can be any of the game's 2,000+ tested characters
+# (story characters, police, gangs, locals, workers) as well as the four player bodies.
+# false = the four player bodies only.
+[characters]
+game_characters = true
+# Groups only some players may pick: player, story, police, gangs, men, women, workers, other.
+# A locked group needs the permission character.group.<name>, for example with the [ace] rule
+# "group.police character.group.police allow". Empty = every group is open.
+locked_groups = []
+
+# Clothing stores and barbers: the only places a locked character can change clothes, hair or
+# beard. One line per shop: id = "clothing|barber | Name | x, y, z | radius". Both spots below
+# were stood on in-game near Harbor Plaza.
+[shop_zones]
+harbor_clothing_1 = "clothing | Harbor Outfitters | -5284.2, 3466.2, 65.9 | 8"
+harbor_barber_1 = "barber | Back Alley Barber | -5364.0, 3456.1, 66.8 | 8"
 "#;
 
 /// Guided first-run setup configuration produced by `americasm-server --init` or `POST /v1/setup`.
@@ -364,11 +395,7 @@ pub fn derive_asset_http_bind(udp_bind: &str) -> String {
         && let Ok(port) = port_str.parse::<u16>()
         && !host.is_empty()
     {
-        let next_port = if port == 0 {
-            0
-        } else {
-            port.saturating_add(2)
-        };
+        let next_port = if port == 0 { 0 } else { port.saturating_add(2) };
         return format!("{host}:{next_port}");
     }
     DEFAULT_ASSET_HTTP_BIND.to_owned()
@@ -376,14 +403,22 @@ pub fn derive_asset_http_bind(udp_bind: &str) -> String {
 
 /// Renders a clean, valid `server.toml` from a [`SetupWizardConfig`].
 pub fn render_server_toml(setup: &SetupWizardConfig) -> String {
-    let clean_name = setup.name.replace(['"', '\\', '\r', '\n'], "").trim().to_owned();
+    let clean_name = setup
+        .name
+        .replace(['"', '\\', '\r', '\n'], "")
+        .trim()
+        .to_owned();
     let name = if clean_name.is_empty() {
         "AmericasM Dedicated Server"
     } else {
         clean_name.as_str()
     };
     let max_players = setup.max_players.clamp(1, MAX_ALLOWED_PLAYERS);
-    let profile = if max_players <= 32 { "standard" } else { "high" };
+    let profile = if max_players <= 32 {
+        "standard"
+    } else {
+        "high"
+    };
     let enabled_resources: &[&str] = match setup.preset {
         WorldPreset::RpStarter | WorldPreset::Freeroam | WorldPreset::Custom => {
             ALL_BUNDLED_RESOURCES
@@ -448,6 +483,10 @@ disabled_resources = []
 
 [admin]
 enable_anticheat = true
+# Anti-Cheat v2 (log | warn | snapback | kick | ban): impossible speed and teleports are put
+# back (snapback); a player is kicked only after ignoring 3 snapbacks in a row.
+ac_movement_speed = "snapback"
+ac_teleport = "snapback"
 allow_loopback_admin = false
 admin_identities = []
 admin_api_bind = "{admin_api}"
@@ -461,6 +500,13 @@ rules = []
 [capabilities]
 allow_http_resources = []
 allow_ace_mutate_resources = ["americasm-permissions"]
+
+# Clothing stores and barbers: the only places a locked character can change clothes, hair or
+# beard. One line per shop: id = "clothing|barber | Name | x, y, z | radius". Both spots below
+# were stood on in-game near Harbor Plaza.
+[shop_zones]
+harbor_clothing_1 = "clothing | Harbor Outfitters | -5284.2, 3466.2, 65.9 | 8"
+harbor_barber_1 = "barber | Back Alley Barber | -5364.0, 3456.1, 66.8 | 8"
 "#,
         preset = setup.preset,
         visibility = setup.visibility,
@@ -535,6 +581,37 @@ pub fn render_server_toml_from_config(cfg: &ServerConfig) -> String {
     let ace_rules = format_toml_string_list(&ace_rules_vec);
     let allow_http_resources = format_toml_string_list(&cfg.allow_http_resources);
     let allow_ace_mutate_resources = format_toml_string_list(&cfg.allow_ace_mutate_resources);
+    let shop_zones = if cfg.shop_zones.is_empty() {
+        String::new()
+    } else {
+        let lines: Vec<String> = cfg
+            .shop_zones
+            .iter()
+            .map(|z| {
+                format!(
+                    "{} = \"{} | {} | {}, {}, {} | {}\"",
+                    z.id,
+                    z.kind.as_str(),
+                    escape_toml_str(&z.name).replace('|', "/"),
+                    z.pos[0],
+                    z.pos[1],
+                    z.pos[2],
+                    z.radius
+                )
+            })
+            .collect();
+        format!("\n[shop_zones]\n{}\n", lines.join("\n"))
+    };
+    let locked_groups: Vec<String> = cfg
+        .locked_character_groups
+        .iter()
+        .map(|g| g.slug().to_owned())
+        .collect();
+    let characters = format!(
+        "\n[characters]\ngame_characters = {}\nlocked_groups = {}\n",
+        cfg.game_characters,
+        format_toml_string_list(&locked_groups)
+    );
     let weather = escape_toml_str(&cfg.weather);
 
     let mut server_extras = String::new();
@@ -597,6 +674,10 @@ disabled_resources = {disabled_resources}
 
 [admin]
 enable_anticheat = {enable_anticheat}
+# Anti-Cheat v2 (log | warn | snapback | kick | ban): impossible speed and teleports are put
+# back (snapback); a player is kicked only after ignoring 3 snapbacks in a row.
+ac_movement_speed = "snapback"
+ac_teleport = "snapback"
 allow_loopback_admin = {allow_loopback_admin}
 admin_identities = {admin_identities}
 admin_api_bind = "{admin_api_bind}"
@@ -610,7 +691,7 @@ rules = {ace_rules}
 [capabilities]
 allow_http_resources = {allow_http_resources}
 allow_ace_mutate_resources = {allow_ace_mutate_resources}
-"#,
+{characters}{shop_zones}"#,
         profile = cfg.profile,
         max_players = cfg.max_players.clamp(1, MAX_ALLOWED_PLAYERS),
         tick_rate_hz = cfg.tick_rate_hz,
@@ -647,7 +728,9 @@ const SETUP_PATCH_SKIP_SECTIONS: [&str; 4] = [
 /// unchanged. The config parser does not unescape, so quotes, backslashes and control characters
 /// are refused rather than escaped (audit setup-01).
 pub fn is_setup_toml_string_safe(value: &str) -> bool {
-    !value.chars().any(|c| c == '"' || c == '\\' || c.is_control())
+    !value
+        .chars()
+        .any(|c| c == '"' || c == '\\' || c.is_control())
 }
 
 /// Rewrites only the given keys of an existing `server.toml` and keeps every other line as it is
@@ -831,9 +914,7 @@ pub fn parse_bind_port(bind: &str, fallback: u16) -> u16 {
 
 /// Formats the clear public-hosting port-forwarding hint shown on startup, `--init`, and `/setup`.
 pub fn format_port_forwarding_hint(udp_port: u16, asset_port: u16) -> String {
-    format!(
-        "Public Hosting: Open UDP {udp_port} (gameplay) + TCP {asset_port} (resource assets)"
-    )
+    format!("Public Hosting: Open UDP {udp_port} (gameplay) + TCP {asset_port} (resource assets)")
 }
 
 /// Formats a crisp Flat Industrial startup summary card printed cleanly when the server boots.
@@ -1063,7 +1144,7 @@ impl Default for LoadingScreenConfig {
             rules: vec![
                 "Respect all players and staff members.".to_owned(),
                 "No exploiting, cheating, or unauthorized automation.".to_owned(),
-                "Stay in character during active roleplay scenes.".to_owned(),
+                "Follow the rules of the game mode this server runs.".to_owned(),
             ],
         }
     }
@@ -1299,20 +1380,45 @@ impl LoadingScreenConfig {
                 .collect::<String>()
         };
         let fmt_list = |items: &[String]| {
-            let parts: Vec<String> = items
-                .iter()
-                .map(|s| format!("\"{}\"", safe(s)))
-                .collect();
+            let parts: Vec<String> = items.iter().map(|s| format!("\"{}\"", safe(s))).collect();
             format!("[{}]", parts.join(", "))
         };
         vec![
-            ("loading_screen", &["enabled"][..], clean.enabled.to_string()),
-            ("loading_screen", &["title"][..], format!("\"{}\"", safe(&clean.title))),
-            ("loading_screen", &["subtitle"][..], format!("\"{}\"", safe(&clean.subtitle))),
-            ("loading_screen", &["accent_hex"][..], format!("\"{}\"", safe(&clean.accent_hex))),
-            ("loading_screen", &["bg_hex"][..], format!("\"{}\"", safe(&clean.bg_hex))),
-            ("loading_screen", &["discord_url"][..], format!("\"{}\"", safe(&clean.discord_url))),
-            ("loading_screen", &["website_url"][..], format!("\"{}\"", safe(&clean.website_url))),
+            (
+                "loading_screen",
+                &["enabled"][..],
+                clean.enabled.to_string(),
+            ),
+            (
+                "loading_screen",
+                &["title"][..],
+                format!("\"{}\"", safe(&clean.title)),
+            ),
+            (
+                "loading_screen",
+                &["subtitle"][..],
+                format!("\"{}\"", safe(&clean.subtitle)),
+            ),
+            (
+                "loading_screen",
+                &["accent_hex"][..],
+                format!("\"{}\"", safe(&clean.accent_hex)),
+            ),
+            (
+                "loading_screen",
+                &["bg_hex"][..],
+                format!("\"{}\"", safe(&clean.bg_hex)),
+            ),
+            (
+                "loading_screen",
+                &["discord_url"][..],
+                format!("\"{}\"", safe(&clean.discord_url)),
+            ),
+            (
+                "loading_screen",
+                &["website_url"][..],
+                format!("\"{}\"", safe(&clean.website_url)),
+            ),
             ("loading_screen", &["tips"][..], fmt_list(&clean.tips)),
             ("loading_screen", &["rules"][..], fmt_list(&clean.rules)),
         ]
@@ -1491,10 +1597,64 @@ pub struct ServerConfig {
     pub backup_dir: PathBuf,
     /// Customizable `[loading_screen]` branding, theme colors, tips, and rules.
     pub loading_screen: LoadingScreenConfig,
+    /// Clothing stores and barbers from `[shop_zones]`: the only places a locked character can
+    /// change clothes, hair or beard. One line per shop:
+    /// `id = "clothing | Name | x, y, z | radius"`.
+    pub shop_zones: Vec<americasm_proto::ShopZone>,
+    /// `[characters] game_characters`: players may pick any listed game character in the
+    /// Creator, not only the four player bodies (default on).
+    pub game_characters: bool,
+    /// `[characters] locked_groups`: character groups that need the permission
+    /// `character.group.<name>` (default none).
+    pub locked_character_groups: Vec<americasm_proto::ped_catalog::PedGroup>,
 }
 
 /// Hand-written so `{:?}` never prints `rcon_password` or `admin_api_token`
 /// (audit info-01). Add a field here only if it holds no secret.
+/// `kind | name | x, y, z | radius` for a clothing store or barber (see [`ServerConfig::shop_zones`]).
+fn parse_shop_zone(id: &str, val: &str) -> Option<americasm_proto::ShopZone> {
+    use americasm_proto::{ShopKind, ShopZone};
+    if id.is_empty()
+        || id.len() > 64
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return None;
+    }
+    let mut parts = val.split('|').map(str::trim);
+    let kind = match parts.next()?.to_ascii_lowercase().as_str() {
+        "clothing" => ShopKind::Clothing,
+        "barber" => ShopKind::Barber,
+        _ => return None,
+    };
+    let name = parts.next()?.to_owned();
+    if name.is_empty() || name.len() > 64 || name.chars().any(char::is_control) {
+        return None;
+    }
+    let xyz: Vec<f32> = parts
+        .next()?
+        .split(',')
+        .map(|n| n.trim().parse::<f32>())
+        .collect::<Result<_, _>>()
+        .ok()?;
+    let radius = parts.next()?.parse::<f32>().ok()?;
+    if parts.next().is_some()
+        || xyz.len() != 3
+        || xyz.iter().any(|v| !v.is_finite() || v.abs() > 100_000.0)
+        || !(1.0..=100.0).contains(&radius)
+    {
+        return None;
+    }
+    Some(ShopZone {
+        id: id.to_owned(),
+        name,
+        kind,
+        pos: [xyz[0], xyz[1], xyz[2]],
+        radius,
+    })
+}
+
 impl fmt::Debug for ServerConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ServerConfig")
@@ -1505,7 +1665,10 @@ impl fmt::Debug for ServerConfig {
             .field("config_path", &self.config_path)
             .field("database_url", &self.database_url.as_ref().map(|_| "***"))
             .field("rcon_password", &self.rcon_password.as_ref().map(|_| "***"))
-            .field("admin_api_token", &self.admin_api_token.as_ref().map(|_| "***"))
+            .field(
+                "admin_api_token",
+                &self.admin_api_token.as_ref().map(|_| "***"),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -1598,6 +1761,9 @@ impl Default for ServerConfig {
             pcap_dir: PathBuf::from("netdumps"),
             backup_dir: PathBuf::from("backups"),
             loading_screen: LoadingScreenConfig::default(),
+            shop_zones: Vec::new(),
+            game_characters: true,
+            locked_character_groups: Vec::new(),
         }
     }
 }
@@ -1605,6 +1771,11 @@ impl Default for ServerConfig {
 impl ServerConfig {
     /// Parses a `server.toml` file (supports `[section]` headers, `#` comments,
     /// single- and multi-line `[...]` arrays, quoted strings, booleans, floats, and integers).
+    /// Reads one `[shop_zones]` line: `kind | name | x, y, z | radius`.
+    pub fn parse_shop_zone_line(id: &str, val: &str) -> Option<americasm_proto::ShopZone> {
+        parse_shop_zone(id, val)
+    }
+
     pub fn parse_toml(text: &str) -> Self {
         let mut cfg = Self::default();
         let mut saw_profile = false;
@@ -1641,6 +1812,44 @@ impl ServerConfig {
                     let k = unquote(raw_key.trim()).trim().to_owned();
                     if !k.is_empty() {
                         cfg.server_info_convars.insert(k, unquoted.to_owned());
+                    }
+                    continue;
+                }
+                "shop_zones" => {
+                    let id = unquote(raw_key.trim()).trim();
+                    match parse_shop_zone(id, unquoted) {
+                        Some(zone) => {
+                            cfg.shop_zones.retain(|z| z.id != zone.id);
+                            cfg.shop_zones.push(zone);
+                        }
+                        None => eprintln!(
+                            "[config] [shop_zones] {id}: expected \"clothing|barber | Name | x, y, z | radius\", ignored"
+                        ),
+                    }
+                    continue;
+                }
+                "characters" => {
+                    match key.as_str() {
+                        "game_characters" => {
+                            if let Some(b) = parse_bool(unquoted) {
+                                cfg.game_characters = b;
+                            }
+                        }
+                        "locked_groups" => {
+                            cfg.locked_character_groups.clear();
+                            for name in parse_string_list(val) {
+                                match americasm_proto::ped_catalog::PedGroup::parse(&name) {
+                                    Some(g) if !cfg.locked_character_groups.contains(&g) => {
+                                        cfg.locked_character_groups.push(g);
+                                    }
+                                    Some(_) => {}
+                                    None => eprintln!(
+                                        "[config] [characters] locked_groups: unknown group \"{name}\", ignored"
+                                    ),
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                     continue;
                 }
@@ -1918,6 +2127,14 @@ impl ServerConfig {
                             .insert("world_enable_wanted_police".to_owned(), b.to_string());
                     }
                 }
+                // Police scanner and dispatch chatter on clients. Off unless the owner turns it on;
+                // server.cfg sets the same switch with `setr police_chatter true`.
+                "police_chatter" => {
+                    if let Some(b) = parse_bool(unquoted) {
+                        cfg.replicated_convars
+                            .insert("police_chatter".to_owned(), b.to_string());
+                    }
+                }
                 "enable_npc_encounters" => {
                     if let Some(b) = parse_bool(unquoted) {
                         cfg.enable_npc_encounters = b;
@@ -2178,6 +2395,7 @@ impl ServerConfig {
         let mut cfg = Self::default();
         let mut saw_profile = false;
         let mut saw_max_players = false;
+        let mut saw_sv_tags = false;
         for raw in text.trim_start_matches('\u{FEFF}').lines() {
             let line = strip_cfg_comment(raw).trim();
             if line.is_empty() {
@@ -2189,7 +2407,8 @@ impl ServerConfig {
             }
             match tokens[0].to_ascii_lowercase().as_str() {
                 "sv_hostname" if tokens.len() >= 2 => {
-                    cfg.name = tokens[1..].join(" ");
+                    // FiveM-style hostnames carry `^1`..`^9` colour codes; the browser shows plain text.
+                    cfg.name = strip_cfg_color_codes(&tokens[1..].join(" "));
                 }
                 "sv_maxclients" if tokens.len() >= 2 => {
                     if let Ok(v) = tokens[1].parse::<u16>() {
@@ -2237,6 +2456,7 @@ impl ServerConfig {
                     cfg.public_endpoint = Some(tokens[1].clone());
                 }
                 "sv_tags" if tokens.len() >= 2 => {
+                    saw_sv_tags = true;
                     cfg.tags = tokens[1..]
                         .join(",")
                         .split(',')
@@ -2244,11 +2464,14 @@ impl ServerConfig {
                         .filter(|t| !t.is_empty())
                         .collect();
                 }
-                "ensure" | "start" if tokens.len() >= 2 => {
+                "ensure" | "start" | "restart" if tokens.len() >= 2 => {
                     let res = tokens[1].clone();
                     if !cfg.ensured_resources.contains(&res) {
                         cfg.ensured_resources.push(res);
                     }
+                }
+                "stop" if tokens.len() >= 2 => {
+                    cfg.ensured_resources.retain(|r| r != &tokens[1]);
                 }
                 "set" if tokens.len() >= 3 => {
                     cfg.convars.insert(tokens[1].clone(), tokens[2..].join(" "));
@@ -2258,8 +2481,17 @@ impl ServerConfig {
                         .insert(tokens[1].clone(), tokens[2..].join(" "));
                 }
                 "sets" if tokens.len() >= 3 => {
-                    cfg.server_info_convars
-                        .insert(tokens[1].clone(), tokens[2..].join(" "));
+                    let key = tokens[1].clone();
+                    let mut value = tokens[2..].join(" ");
+                    if key.eq_ignore_ascii_case("sv_projectName")
+                        || key.eq_ignore_ascii_case("sv_projectDesc")
+                    {
+                        value = strip_cfg_color_codes(&value);
+                    }
+                    if key.eq_ignore_ascii_case("locale") && !value.trim().is_empty() {
+                        cfg.masterlist_language = value.trim().to_owned();
+                    }
+                    cfg.server_info_convars.insert(key, value);
                 }
                 "add_admin" if tokens.len() >= 2 => {
                     cfg.admin_identities.push(tokens[1].clone());
@@ -2276,6 +2508,20 @@ impl ServerConfig {
                         parse_ace_rule_spec(&format!("{} {} {}", tokens[1], tokens[2], tokens[3]))
                     {
                         cfg.ace_rules.push(rule);
+                    }
+                }
+                "remove_ace" if tokens.len() >= 4 => {
+                    if let Some(rule) =
+                        parse_ace_rule_spec(&format!("{} {} {}", tokens[1], tokens[2], tokens[3]))
+                    {
+                        cfg.ace_rules.retain(|r| r != &rule);
+                    }
+                }
+                "remove_principal" if tokens.len() >= 3 => {
+                    if let Some(pair) =
+                        parse_ace_principal_spec(&format!("{} {}", tokens[1], tokens[2]))
+                    {
+                        cfg.ace_principals.retain(|p| p != &pair);
                     }
                 }
                 "sv_allow_loopback_admin" if tokens.len() >= 2 => {
@@ -2302,6 +2548,17 @@ impl ServerConfig {
                 }
                 "sv_webhook_allowed_hosts" if tokens.len() >= 2 => {
                     cfg.webhook_allowed_hosts = tokens[1..]
+                        .join(",")
+                        .split(',')
+                        .map(|t| t.trim().to_owned())
+                        .filter(|t| !t.is_empty())
+                        .take(64)
+                        .collect();
+                }
+                // server.cfg twin of `allow_http_resources`: resources allowed to call
+                // PerformHttpRequest (Discord logging scripts), still limited to the host allowlist.
+                "sv_allow_http_resources" if tokens.len() >= 2 => {
+                    cfg.allow_http_resources = tokens[1..]
                         .join(",")
                         .split(',')
                         .map(|t| t.trim().to_owned())
@@ -2363,7 +2620,33 @@ impl ServerConfig {
         if saw_profile && !saw_max_players {
             cfg.max_players = cfg.profile.default_max_players();
         }
+        // FiveM servers list their tags as `sets tags "a, b"`; `sv_tags` wins when both exist.
+        if !saw_sv_tags
+            && let Some(raw) = cfg
+                .server_info_convars
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("tags"))
+                .map(|(_, v)| v.clone())
+        {
+            cfg.tags = raw
+                .split(',')
+                .map(|t| t.trim().to_owned())
+                .filter(|t| !t.is_empty())
+                .take(32)
+                .collect();
+        }
         cfg
+    }
+
+    /// Reads a `server.cfg`, inlining `exec <file>` includes (resolved against the folder of the
+    /// top-level cfg, like a FiveM server resolves them against its data folder), then parses it.
+    pub fn parse_cfg_file(path: &Path) -> io::Result<Self> {
+        let text = fs::read_to_string(path)?;
+        let base = path.parent().unwrap_or_else(|| Path::new("."));
+        let mut out = String::with_capacity(text.len());
+        let mut stack = vec![path.canonicalize().unwrap_or_else(|_| path.to_path_buf())];
+        expand_cfg_execs(&text, base, &mut stack, &mut out);
+        Ok(Self::parse_cfg(&out))
     }
 
     /// Loads `server.toml` from `path`.
@@ -2380,7 +2663,8 @@ impl ServerConfig {
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("cfg"))
         {
-            Ok(Self::parse_cfg(&text))
+            drop(text);
+            Self::parse_cfg_file(path)
         } else {
             Ok(Self::parse_toml(&text))
         }
@@ -2586,8 +2870,30 @@ fn parse_string_list(val: &str) -> Vec<String> {
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(trimmed);
-    inner
-        .split(',')
+    // Split on commas outside quotes only: "No RDM, VDM, or metagaming" is one item.
+    let mut items = Vec::new();
+    let mut start = 0;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (idx, ch) in inner.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match (quote, ch) {
+            (Some('"'), '\\') => escaped = true,
+            (Some(q), c) if c == q => quote = None,
+            (None, '"' | '\'') => quote = Some(ch),
+            (None, ',') => {
+                items.push(&inner[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    items.push(&inner[start..]);
+    items
+        .into_iter()
         .map(|item| unquote(item.trim()).trim().to_owned())
         .filter(|s| !s.is_empty())
         .collect()
@@ -2603,6 +2909,68 @@ fn strip_comment(s: &str) -> &str {
         }
     }
     s
+}
+
+/// Deepest `exec` nesting followed; deeper includes are skipped.
+const MAX_CFG_EXEC_DEPTH: usize = 8;
+/// Upper bound on the inlined cfg text.
+const MAX_CFG_EXPANDED_BYTES: usize = 4 * 1024 * 1024;
+
+/// Inlines `exec <file>` lines. Resource-relative (`exec @res/file.cfg`), missing, cyclic, too
+/// deep or too large includes are skipped with a warning.
+fn expand_cfg_execs(text: &str, base: &Path, stack: &mut Vec<PathBuf>, out: &mut String) {
+    for raw in text.trim_start_matches('\u{FEFF}').lines() {
+        let tokens = tokenize_cfg_line(strip_cfg_comment(raw).trim());
+        let is_exec = tokens.len() >= 2 && tokens[0].eq_ignore_ascii_case("exec");
+        if !is_exec {
+            if out.len() + raw.len() < MAX_CFG_EXPANDED_BYTES {
+                out.push_str(raw);
+                out.push('\n');
+            }
+            continue;
+        }
+        let target = tokens[1].as_str();
+        if target.starts_with('@') {
+            tracing::warn!(
+                target,
+                "server.cfg: resource-relative exec is not supported; skipped"
+            );
+            continue;
+        }
+        if stack.len() > MAX_CFG_EXEC_DEPTH {
+            tracing::warn!(target, "server.cfg: exec nested too deep; skipped");
+            continue;
+        }
+        let path = base.join(target);
+        let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+        if stack.contains(&canonical) {
+            tracing::warn!(target, "server.cfg: exec cycle; skipped");
+            continue;
+        }
+        match fs::read_to_string(&path) {
+            Ok(inner) if out.len() + inner.len() < MAX_CFG_EXPANDED_BYTES => {
+                stack.push(canonical);
+                expand_cfg_execs(&inner, base, stack, out);
+                stack.pop();
+            }
+            Ok(_) => tracing::warn!(target, "server.cfg: exec file too large; skipped"),
+            Err(err) => tracing::warn!(target, %err, "server.cfg: exec file unreadable; skipped"),
+        }
+    }
+}
+
+/// Removes FiveM colour codes (`^0`..`^9`) from a display string.
+pub fn strip_cfg_color_codes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '^' && chars.peek().is_some_and(char::is_ascii_digit) {
+            chars.next();
+            continue;
+        }
+        out.push(c);
+    }
+    out.trim().to_owned()
 }
 
 fn strip_cfg_comment(s: &str) -> &str {
@@ -2665,6 +3033,60 @@ fn parse_bool(s: &str) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn characters_section_parses_and_saves() {
+        use americasm_proto::ped_catalog::PedGroup;
+        // Shipped open: game characters on, nothing locked.
+        let example = ServerConfig::parse_toml(include_str!("../../../server.example.toml"));
+        assert!(example.game_characters);
+        assert!(example.locked_character_groups.is_empty());
+        assert!(ServerConfig::default().game_characters);
+        let cfg = ServerConfig::parse_toml(
+            "[characters]\ngame_characters = false\nlocked_groups = [\"police\", \"Gangs\", \"aliens\", \"police\"]\n",
+        );
+        assert!(!cfg.game_characters);
+        assert_eq!(
+            cfg.locked_character_groups,
+            vec![PedGroup::Police, PedGroup::Gangs]
+        );
+        let again = ServerConfig::parse_toml(&render_server_toml_from_config(&cfg));
+        assert!(!again.game_characters);
+        assert_eq!(again.locked_character_groups, cfg.locked_character_groups);
+    }
+
+    #[test]
+    fn new_servers_get_a_clothing_store_and_a_barber() {
+        use americasm_proto::ShopKind;
+        let wizard = ServerConfig::parse_toml(&render_server_toml(&SetupWizardConfig::default()));
+        let example = ServerConfig::parse_toml(include_str!("../../../server.example.toml"));
+        for cfg in [&wizard, &example] {
+            let kinds: Vec<ShopKind> = cfg.shop_zones.iter().map(|z| z.kind).collect();
+            assert_eq!(kinds, vec![ShopKind::Clothing, ShopKind::Barber]);
+            assert_eq!(cfg.shop_zones[1].pos, [-5364.0, 3456.1, 66.8]);
+            assert!((cfg.shop_zones[0].radius - 8.0).abs() < f32::EPSILON);
+        }
+        // Saved back from the config, the shops stay.
+        let again = ServerConfig::parse_toml(&render_server_toml_from_config(&wizard));
+        assert_eq!(again.shop_zones, wizard.shop_zones);
+        // Bad lines are skipped, not half-read.
+        let bad = ServerConfig::parse_toml(
+            "[shop_zones]\na = \"gun | X | 1, 2, 3 | 8\"\nb = \"barber | Y | 1, 2 | 8\"\nc = \"barber | Z | 1, 2, 3 | 500\"\nd = \"clothing | Ok | 1, 2, 3 | 5\"\n",
+        );
+        assert_eq!(bad.shop_zones.len(), 1);
+        assert_eq!(bad.shop_zones[0].id, "d");
+        // The bare defaults (tests, no config file) keep core free of shops.
+        assert!(ServerConfig::default().shop_zones.is_empty());
+    }
+
+    #[test]
+    fn string_lists_keep_commas_inside_quotes() {
+        assert_eq!(
+            parse_string_list(r#"["1. Respect", "2. No RDM, VDM, or metagaming", 'a, b']"#),
+            vec!["1. Respect", "2. No RDM, VDM, or metagaming", "a, b"]
+        );
+        assert_eq!(parse_string_list("a, b"), vec!["a", "b"]);
+    }
 
     #[test]
     fn default_server_toml_parses_cleanly_and_matches_example_file() {
@@ -2865,9 +3287,7 @@ disabled_resources = ["americasm-economy"]
             OneSyncPopulationMode::Vehicles,
         );
         assert!(
-            card.contains(
-                "|  Public Hosting   : Open UDP 30120 + TCP 30122 (resource assets)"
-            ),
+            card.contains("|  Public Hosting   : Open UDP 30120 + TCP 30122 (resource assets)"),
             "Startup summary card must display aligned port-forwarding clarity:\n{card}"
         );
         let disabled_card = format_startup_summary_card_with_asset_port(
@@ -2919,6 +3339,29 @@ disabled_resources = ["americasm-economy"]
     }
 
     #[test]
+    fn police_chatter_is_off_unless_the_owner_turns_it_on() {
+        let example = ServerConfig::parse_toml(DEFAULT_SERVER_TOML);
+        assert_eq!(
+            example
+                .replicated_convars
+                .get("police_chatter")
+                .map(String::as_str),
+            Some("false")
+        );
+        let on = ServerConfig::parse_toml(
+            &DEFAULT_SERVER_TOML.replace("police_chatter = false", "police_chatter = true"),
+        );
+        assert_eq!(
+            on.replicated_convars
+                .get("police_chatter")
+                .map(String::as_str),
+            Some("true")
+        );
+        let legacy = ServerConfig::parse_toml("[server]\nname = \"Legacy RP\"\n");
+        assert!(!legacy.replicated_convars.contains_key("police_chatter"));
+    }
+
+    #[test]
     fn v2_qa_p0_1_default_asset_http_bind_and_non_destructive_setup_render() {
         // 1. Default ServerConfig, DEFAULT_SERVER_TOML, and render_server_toml enable asset_http_bind.
         assert_eq!(
@@ -2958,7 +3401,10 @@ disabled_resources = ["americasm-economy"]
         custom.asset_http_bind = Some("127.0.0.1:30222".to_owned());
         custom.admin_identities = vec!["cta:deadbeef".to_owned()];
         custom.whitelist_ids = vec!["cta:cafebabe".to_owned()];
-        custom.ace_principals = vec![("identifier.cta:deadbeef".to_owned(), "group.admin".to_owned())];
+        custom.ace_principals = vec![(
+            "identifier.cta:deadbeef".to_owned(),
+            "group.admin".to_owned(),
+        )];
         custom.ace_rules = vec![("group.mod".to_owned(), "command.kick".to_owned(), true)];
         custom.allow_http_resources = vec!["my-webhook".to_owned()];
         custom.resources_dir = PathBuf::from("custom_resources");
@@ -3107,13 +3553,20 @@ rules = ["No RDM", "No VDM"]
         assert_eq!(cfg.loading_screen.accent_hex, "#4CA3E8");
         assert_eq!(cfg.loading_screen.bg_hex, DEFAULT_LOADING_BG_HEX);
         assert_eq!(cfg.loading_screen.discord_url, "https://discord.gg/leonida");
-        assert!(cfg.loading_screen.website_url.is_empty(), "javascript: URL must be rejected");
+        assert!(
+            cfg.loading_screen.website_url.is_empty(),
+            "javascript: URL must be rejected"
+        );
         assert_eq!(cfg.loading_screen.tips, vec!["Tip 1", "Tip 2"]);
         assert_eq!(cfg.loading_screen.rules, vec!["No RDM", "No VDM"]);
 
         // State bag entries must always stay strictly within MAX_BAG_STR_LEN (256 B).
         let entries = cfg.loading_screen.to_state_bag_entries(&cfg.name);
-        assert!(entries.iter().any(|(k, v)| k == LOADING_SCREEN_STATE_BAG_KEY && v.is_some()));
+        assert!(
+            entries
+                .iter()
+                .any(|(k, v)| k == LOADING_SCREEN_STATE_BAG_KEY && v.is_some())
+        );
         for (k, v) in &entries {
             if let Some(s) = v {
                 assert!(

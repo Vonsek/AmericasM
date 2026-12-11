@@ -91,9 +91,9 @@ end
 
 local function persistVehicleState(record)
     if not dbReady or type(record.ownerCtaId) ~= "string" or record.ownerCtaId == "" then
-        return
+        return true
     end
-    pcall(
+    local ok, res = pcall(
         DbExecute,
         "UPDATE res_americasm_garage_vehicles SET stored = ?, locked = ?, garage_id = ? WHERE plate = ? AND owner_cta_id = ?",
         {
@@ -104,6 +104,7 @@ local function persistVehicleState(record)
             record.ownerCtaId,
         }
     )
+    return ok == true and res ~= false
 end
 
 local function lookupPlateOwner(plate)
@@ -271,13 +272,22 @@ local function storeVehicle(playerId, rawPlate, rawGarageId)
     if veh.stored then
         return false, "vehicle is already stored"
     end
+    -- Only mark the car stored once its entity is confirmed gone; a failed removal leaves the
+    -- logical state "out" so the player keeps access to the car that still exists.
+    local netId = spawnedNetIds[plate]
+    if netId ~= nil then
+        if type(DeleteServerVehicle) ~= "function" then
+            return false, "vehicle removal service unavailable"
+        end
+        local okDel, deleted = pcall(DeleteServerVehicle, netId)
+        if not okDel or deleted ~= true then
+            return false, "failed to remove the vehicle from the world"
+        end
+        spawnedNetIds[plate] = nil
+    end
     veh.stored = true
     veh.locked = true
     veh.garageId = garageId
-    if spawnedNetIds[plate] and type(DeleteServerVehicle) == "function" then
-        pcall(DeleteServerVehicle, spawnedNetIds[plate])
-        spawnedNetIds[plate] = nil
-    end
     persistVehicleState(veh)
     syncGarageSummary(pid, ctaId)
     TriggerClientEvent("cta:garage:stored", pid, { plate = plate, garageId = garageId })
@@ -310,7 +320,11 @@ local function spawnVehicle(playerId, rawPlate, rawGarageId)
     end
     local spot = GarageConfig.garages[garageId]
     local serverNetId = nil
-    if type(SpawnServerVehicle) == "function" then
+    if type(SpawnServerVehicle) ~= "function" then
+        -- Without the spawn binding no entity would exist: never mark the car "outside".
+        return false, "vehicle spawn service unavailable"
+    end
+    do
         -- Not persisted: the garage DB is the source of truth and resets stored = 1 on start, so a
         -- persisted entity would survive a restart next to a fresh spawn (garage-01).
         local okSpawn, netId = pcall(SpawnServerVehicle, veh.model, spot.x, spot.y, spot.z, math.rad(spot.heading or 0.0), {
@@ -325,9 +339,20 @@ local function spawnVehicle(playerId, rawPlate, rawGarageId)
         serverNetId = netId
         spawnedNetIds[veh.plate] = netId
     end
+    local prevGarageId = veh.garageId
     veh.stored = false
     veh.garageId = garageId
-    persistVehicleState(veh)
+    if not persistVehicleState(veh) then
+        -- Not confirmed durable: take the entity back out instead of leaving a car the record
+        -- still says is stored.
+        veh.stored = true
+        veh.garageId = prevGarageId
+        spawnedNetIds[veh.plate] = nil
+        if type(DeleteServerVehicle) == "function" then
+            pcall(DeleteServerVehicle, serverNetId)
+        end
+        return false, "garage database write failed"
+    end
     syncGarageSummary(pid, ctaId)
     TriggerClientEvent("cta:garage:spawned", pid, {
         plate = veh.plate,

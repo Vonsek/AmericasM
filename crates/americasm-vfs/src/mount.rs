@@ -96,11 +96,14 @@ impl AssetCategory {
         }
 
         let lower_path = rel_path.to_ascii_lowercase();
+        // RAGE9 resource formats use the platform letter `z` (`.zft`, `.zdr`, ...). The GTA V
+        // `y` formats are still classified so packaging works, but the client engine skips them.
         match ext {
-            "yft" | "yvr" => Ok(Self::Vehicle),
-            "ydd" | "ymt" | "yld" => Ok(Self::Clothing),
-            "ymap" | "ytyp" | "ybn" | "ynv" | "ydr" => Ok(Self::Map),
-            "ytd" | "dds" => Ok(Self::Texture),
+            "zft" | "zvr" | "yft" | "yvr" => Ok(Self::Vehicle),
+            "zdd" | "zmt" | "zld" | "ydd" | "ymt" | "yld" => Ok(Self::Clothing),
+            "zmap" | "ztyp" | "zbn" | "znv" | "zdr" | "zcd" | "zpt" | "ymap" | "ytyp"
+            | "ybn" | "ynv" | "ydr" => Ok(Self::Map),
+            "ztd" | "ttpf" | "ytd" | "dds" => Ok(Self::Texture),
             "awc" | "rel" | "oac" => Ok(Self::Audio),
             "ogg" | "wav" if lower_path.starts_with("stream/audio/") => Ok(Self::Audio),
             "json" if lower_path.starts_with("stream/meta/") => Ok(Self::Meta),

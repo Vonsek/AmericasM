@@ -85,13 +85,7 @@ pub type ConvarEntry = ConVarEntry;
 /// Sensitive key substrings that trigger automatic value redaction for `ServerOnly` ConVars
 /// in admin HTTP responses (`GET /v1/convars`).
 pub const SENSITIVE_CONVAR_SUBSTRINGS: &[&str] = &[
-    "secret",
-    "token",
-    "password",
-    "passwd",
-    "key",
-    "dsn",
-    "auth",
+    "secret", "token", "password", "passwd", "key", "dsn", "auth",
 ];
 
 /// Returns `true` if `key` contains any sensitive credential substring (case-insensitive).

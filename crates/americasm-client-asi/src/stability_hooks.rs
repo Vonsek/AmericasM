@@ -310,18 +310,19 @@ impl StabilityHooks {
                 .inspect(|_| installed += 1)
         });
 
-        let controller_disconnected_hook = stab.controller_disconnected_check_site.and_then(|rva| {
-            let site = title_base.wrapping_add(rva);
-            unsafe {
-                CallSiteHook::install_before_skippable(
-                    site,
-                    on_before_controller_disconnected_check,
-                    0,
-                )
-            }
-            .ok()
-            .inspect(|_| installed += 1)
-        });
+        let controller_disconnected_hook =
+            stab.controller_disconnected_check_site.and_then(|rva| {
+                let site = title_base.wrapping_add(rva);
+                unsafe {
+                    CallSiteHook::install_before_skippable(
+                        site,
+                        on_before_controller_disconnected_check,
+                        0,
+                    )
+                }
+                .ok()
+                .inspect(|_| installed += 1)
+            });
 
         // Clear any latched menu/user pause requests on MP attach so `fwTimer` runs live immediately.
         if let Some(rva) = stab.fn_fwtimer_end_menu_pause {

@@ -225,13 +225,25 @@ pub struct CharacterAppearance {
     pub shoes_texture: u8,
     pub accessories_drawable: u16,
     pub accessories_texture: u8,
+    /// Hat picked on its own, worn together with the accessory: 1-based index into the
+    /// gender's Hats & Caps items, 0 = none. Sent after the older fields, so it is optional.
+    pub hat: u16,
+    /// Glasses picked on their own: 1-based index into the gender's Glasses items, 0 = none.
+    pub glasses: u16,
+    /// T-shirt worn under an open top: 1-based index into the gender's T-Shirts & Tops items,
+    /// 0 = the plain white T-shirt.
+    pub undershirt: u16,
+    /// Outfit of a game character (any [`crate::ped_catalog`] model but the player bodies): the
+    /// engine outfit hash it wears under any chosen pieces, 0 = its default outfit. Every client
+    /// builds the same look from it. Sent after the older fields, so it is optional.
+    pub outfit: u32,
 }
 
 impl CharacterAppearance {
     /// Compact JSON representation replicated via State Bags (`character:appearance`).
     pub fn to_state_bag_json(&self) -> String {
         format!(
-            r#"{{"first":"{}","last":"{}","model":"0x{:016x}","hair":[{},{}],"beard":{},"top":[{},{}],"pants":[{},{}],"shoes":[{},{}],"acc":[{},{}]}}"#,
+            r#"{{"first":"{}","last":"{}","model":"0x{:016x}","hair":[{},{}],"beard":{},"top":[{},{}],"pants":[{},{}],"shoes":[{},{}],"acc":[{},{}],"hat":{},"glasses":{},"under":{},"outfit":{}}}"#,
             escape_json_inline(&self.first_name),
             escape_json_inline(&self.last_name),
             self.ped_model,
@@ -246,6 +258,10 @@ impl CharacterAppearance {
             self.shoes_texture,
             self.accessories_drawable,
             self.accessories_texture,
+            self.hat,
+            self.glasses,
+            self.undershirt,
+            self.outfit,
         )
     }
 }
@@ -272,6 +288,14 @@ pub struct ShopAppearanceRequest {
     pub shoes_texture: Option<u8>,
     pub accessories_drawable: Option<u16>,
     pub accessories_texture: Option<u8>,
+    /// See [`CharacterAppearance::hat`]; clothing stores only.
+    pub hat: Option<u16>,
+    /// See [`CharacterAppearance::glasses`]; clothing stores only.
+    pub glasses: Option<u16>,
+    /// See [`CharacterAppearance::undershirt`]; clothing stores only.
+    pub undershirt: Option<u16>,
+    /// See [`CharacterAppearance::outfit`]; clothing stores only.
+    pub outfit: Option<u32>,
 }
 
 impl ShopAppearanceRequest {
@@ -290,6 +314,10 @@ impl ShopAppearanceRequest {
             shoes_texture: None,
             accessories_drawable: None,
             accessories_texture: None,
+            hat: None,
+            glasses: None,
+            undershirt: None,
+            outfit: None,
         }
     }
 
@@ -308,6 +336,10 @@ impl ShopAppearanceRequest {
             shoes_texture: None,
             accessories_drawable: None,
             accessories_texture: None,
+            hat: None,
+            glasses: None,
+            undershirt: None,
+            outfit: None,
         }
     }
 }
