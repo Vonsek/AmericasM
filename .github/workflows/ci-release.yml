@@ -206,7 +206,8 @@ jobs:
             -p americasm-scripting -p americasm-script-lua -p americasm-vfs \
             -p americasm-nui -p americasm-server -p americasm-webpanel \
             -p americasm-diag -p americasm-api-docgen -p americasm-cli \
-            -p americasm-script-js -p americasm-script-wasm -p americasm-pcap -p americasm-bench
+            -p americasm-script-js -p americasm-script-wasm -p americasm-pcap -p americasm-bench \
+            -- --test-threads=1
           cargo run --locked --target ${{ matrix.target }} -p americasm-cli -- validate resources
       - name: Build release server, webpanel, CLI & diag
         env:
