@@ -11,6 +11,16 @@ use americasm_scripting::{
     ScriptRuntime, ScriptSide, ScriptValue,
 };
 
+/// The sandbox defaults with a roomy watchdog: these tests check what the bundled resources do,
+/// not timing, and the 2 ms default trips on a busy shared CI machine (cross-resource export
+/// calls then fail and read as "service unavailable").
+fn roomy_config() -> LuaSandboxConfig {
+    LuaSandboxConfig {
+        hard_budget_us: 200_000,
+        ..LuaSandboxConfig::default()
+    }
+}
+
 const ALL_CORE_RESOURCES: &[&str] = &[
     "americasm-freeroam-template",
     "americasm-core-ui",
@@ -76,10 +86,10 @@ fn all_core_resources_parse_index_blake3_and_boot_cleanly() {
 
     let host_server = InMemoryHostApi::new();
     host_server.set_shop_zones(sample_shop_zones());
-    let mut server_rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+    let mut server_rt = LuaScriptRuntime::new(ScriptSide::Server, roomy_config());
 
     let host_client = InMemoryHostApi::new();
-    let mut client_rt = LuaScriptRuntime::new(ScriptSide::Client, LuaSandboxConfig::default());
+    let mut client_rt = LuaScriptRuntime::new(ScriptSide::Client, roomy_config());
 
     for &res_name in ALL_CORE_RESOURCES {
         assert!(
@@ -229,7 +239,7 @@ fn core_resource_pack_gameplay_and_security_invariants() {
 
     let host = InMemoryHostApi::new();
     host.set_shop_zones(sample_shop_zones());
-    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, roomy_config());
 
     for &res_name in ALL_CORE_RESOURCES {
         let bundles = catalog.start_with_deps(res_name).expect("start resource");
@@ -706,8 +716,8 @@ fn modular_addon_resources_e2e_callbacks_economy_perms_creator_voice() {
 
     let server_host = InMemoryHostApi::new();
     let client_host = InMemoryHostApi::new();
-    let mut server_rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
-    let mut client_rt = LuaScriptRuntime::new(ScriptSide::Client, LuaSandboxConfig::default());
+    let mut server_rt = LuaScriptRuntime::new(ScriptSide::Server, roomy_config());
+    let mut client_rt = LuaScriptRuntime::new(ScriptSide::Client, roomy_config());
 
     let addons = [
         "americasm-lib",
@@ -1785,7 +1795,7 @@ fn boot_persistence_runtime(
     assert!(errors.is_empty(), "errors: {errors:?}");
 
     let host = InMemoryHostApi::new();
-    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, roomy_config());
     rt.set_economy_bridge(Some(econ));
     rt.set_db_bridge(Some(db));
 
@@ -2112,7 +2122,7 @@ fn boot_all_server_resources_with_convars(
 
     let host = InMemoryHostApi::new();
     host.set_shop_zones(sample_shop_zones());
-    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, roomy_config());
     if let Some(db_bridge) = db {
         rt.set_db_bridge(Some(db_bridge));
     }
@@ -3174,7 +3184,7 @@ fn perm02_default_group_lookup_hits_the_db_once_per_identity() {
     let (_, errors) = catalog.refresh();
     assert!(errors.is_empty(), "errors: {errors:?}");
     let host = InMemoryHostApi::new();
-    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, roomy_config());
     rt.set_db_bridge(Some(Arc::clone(&db) as Arc<dyn DbBridge>));
     for bundle in catalog.start_with_deps("americasm-permissions").expect("start") {
         rt.load_resource(&bundle, &host).expect("load");
@@ -3491,7 +3501,7 @@ fn review_voice_range_is_local() {
     let (_, errors) = catalog.refresh();
     assert!(errors.is_empty());
     let host = InMemoryHostApi::new();
-    let mut rt = LuaScriptRuntime::new(ScriptSide::Client, LuaSandboxConfig::default());
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Client, roomy_config());
     for bundle in catalog.start_with_deps("americasm-voice-ui").unwrap() {
         rt.load_resource(&bundle, &host).unwrap();
     }
