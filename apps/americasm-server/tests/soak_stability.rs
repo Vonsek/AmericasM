@@ -2633,7 +2633,11 @@ fn soak_32_clients_wan_3pct_loss_100ms_rtt_jitter_reordering_and_nat_rebind() {
     let mut rebind_done = false;
     let mut expected_rebound_addrs: Vec<(PlayerId, SocketAddr)> = Vec::new();
 
-    while soak_start.elapsed() < soak_duration {
+    // The bags go out every 8th send tick. A slow machine (the macOS CI runner) fits fewer
+    // ticks into the 3 s, so the soak also runs, bounded, until all of them were pushed.
+    while soak_start.elapsed() < soak_duration
+        || (bags_pushed < BAGS_8 && soak_start.elapsed() < Duration::from_secs(15))
+    {
         let now = Instant::now();
 
         // At ~900ms into the soak, live-rebind 8 clients' upstream NAT ports AND launch a forged spoof attempt!
