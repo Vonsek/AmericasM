@@ -3,8 +3,8 @@
 
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -50,7 +50,9 @@ assets = ["stream/custom_car.bin"]
     let mut catalog = ResourceCatalog::new(root);
     let (count, errs) = catalog.refresh();
     assert_eq!(count, 1, "expected 1 discovered resource, errs={errs:?}");
-    catalog.start_with_deps("demo-stream").expect("start demo-stream");
+    catalog
+        .start_with_deps("demo-stream")
+        .expect("start demo-stream");
 
     let hash = blake3::hash(payload).to_hex().to_string();
     (catalog, hash)
@@ -61,21 +63,27 @@ fn storage_dsn_parsing_redaction_config_roundtrip_and_pg_ddl_parity() {
     // 1. Default ServerConfig has database_url = None -> zero-config SQLite WAL fallback.
     let default_cfg = ServerConfig::default();
     assert_eq!(default_cfg.database_url, None);
-    let (fallback_dsn, fallback_info) =
-        resolve_storage_backend(default_cfg.database_url.as_deref(), std::path::Path::new("americasm.db"))
-            .expect("zero-config sqlite fallback");
+    let (fallback_dsn, fallback_info) = resolve_storage_backend(
+        default_cfg.database_url.as_deref(),
+        std::path::Path::new("americasm.db"),
+    )
+    .expect("zero-config sqlite fallback");
     assert_eq!(fallback_dsn.backend_kind(), StorageBackendKind::Sqlite);
     assert!(fallback_info.zero_config_default);
     assert_eq!(fallback_info.redacted_target, "sqlite://americasm.db");
 
     // 2. Postgres DSN parsing + strict password redaction in Display & Debug.
     let secret = "UltraSecretPgPass#99";
-    let pg_url = format!("postgres://srv_user:{secret}@pg.internal:5432/americasm?sslmode=verify-full");
+    let pg_url =
+        format!("postgres://srv_user:{secret}@pg.internal:5432/americasm?sslmode=verify-full");
     let dsn = StorageDsn::parse(&pg_url).expect("parse postgres url");
     assert_eq!(dsn.backend_kind(), StorageBackendKind::Postgres);
     assert!(!dsn.to_string().contains(secret));
     assert!(!format!("{dsn:?}").contains(secret));
-    assert!(dsn.to_string().contains("srv_user:***@pg.internal:5432/americasm"));
+    assert!(
+        dsn.to_string()
+            .contains("srv_user:***@pg.internal:5432/americasm")
+    );
 
     // 3. Rejects CRLF/control chars and unsupported schemes.
     assert_eq!(
@@ -114,7 +122,10 @@ fn storage_dsn_parsing_redaction_config_roundtrip_and_pg_ddl_parity() {
     // 6. KeyValueStore trait works cleanly on SQLite backend.
     let kv = SqliteKeyValueStore::open_in_memory().expect("open kv");
     kv.set("garage", "slot:1", "elegy").expect("set");
-    assert_eq!(kv.get("garage", "slot:1").unwrap().as_deref(), Some("elegy"));
+    assert_eq!(
+        kv.get("garage", "slot:1").unwrap().as_deref(),
+        Some("elegy")
+    );
     assert!(kv.delete("garage", "slot:1").unwrap());
     assert_eq!(kv.get("garage", "slot:1").unwrap(), None);
 }
@@ -174,7 +185,10 @@ fn live_loopback_asset_http_byte_range_resumption_206_and_416() {
     let asset_path = format!("/asset/{hash}");
     let (status, headers, body) = http_get_with_headers(addr, &asset_path, &[]).expect("full GET");
     assert_eq!(status, 200);
-    assert_eq!(headers.get("accept-ranges").map(String::as_str), Some("bytes"));
+    assert_eq!(
+        headers.get("accept-ranges").map(String::as_str),
+        Some("bytes")
+    );
     assert_eq!(body, payload);
 
     // 2. Resumable two-part Range download: bytes=0-39 then bytes=40-
@@ -214,7 +228,12 @@ fn live_loopback_asset_http_byte_range_resumption_206_and_416() {
     assert_eq!(tail, &payload[90..100]);
 
     // 4. Invalid / out-of-bounds ranges return 416 Range Not Satisfiable.
-    for bad_range in ["bytes=100-120", "bytes=50-10", "bytes=0-5, 10-15", "bytes=invalid"] {
+    for bad_range in [
+        "bytes=100-120",
+        "bytes=50-10",
+        "bytes=0-5, 10-15",
+        "bytes=invalid",
+    ] {
         let (st, hdrs, _body) =
             http_get_with_headers(addr, &asset_path, &[("Range", bad_range)]).expect("bad range");
         assert_eq!(st, 416, "expected 416 for Range: {bad_range}");

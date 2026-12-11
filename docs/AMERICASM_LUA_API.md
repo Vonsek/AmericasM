@@ -207,6 +207,19 @@ Executes a parameterized SQL write (`CREATE TABLE`/`INSERT`/`UPDATE`/`DELETE`/`D
 local changed = DbExecute('INSERT INTO res_shop__items (name, price) VALUES (?, ?)', { 'Jacket', 250 })
 ```
 
+### `MySqlExecute(sql: string, params?: any[] | table<string, any>) -> table, string[]?` (`server`)
+
+Runs one MySQL-dialect statement (as FiveM resources write them) on the server database in the shared `res_mysql__*` tables. Used by `@americasm-mysql/lib/MySQL.lua`, which gives converted resources `MySQL.query` / `MySQL.Async` / `exports.oxmysql`. Needs the `db` capability.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `sql` | `string` | SELECT, INSERT (IGNORE, ... SET, ON DUPLICATE KEY UPDATE), REPLACE, UPDATE, DELETE, TRUNCATE, CREATE TABLE or DROP TABLE; backtick names and MySQL table options are accepted. |
+| `params?` | `any[] | table<string, any>` | A list for `?`, or named values for `@name` / `:name` (keys with or without the sigil). |
+
+```lua
+local rows, columns = MySqlExecute('SELECT money FROM users WHERE identifier = @id', { ['@id'] = id })
+```
+
 ## Economy
 
 ### `GetPlayerMoney(src: integer, account: string) -> integer | nil, string?` (`server`)
@@ -277,6 +290,20 @@ Atomically transfers a positive integer amount between two connected players on 
 
 ```lua
 local ok, fromBal, toBal = TransferPlayerMoney(src, target, 'bank', 1500)
+```
+
+## Entities
+
+### `NetworkGetEntityOwner(entity: integer) -> integer` (`server`)
+
+Player id that simulates a networked entity (a player's own ped returns that player), or -1 when the server owns it or the entity is unknown.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `entity` | `integer` | Network entity id or player ped handle. |
+
+```lua
+local owner = NetworkGetEntityOwner(vehicle)
 ```
 
 ## EntityAuthority
@@ -597,6 +624,19 @@ RegisterNUICallback('ui:close', function(data, cb) SetNuiFocus(false, false); cb
 
 ## Permissions
 
+### `IsPrincipalAceAllowed(principal: string, ace: string) -> boolean` (`server`)
+
+True when an ACE principal (such as `group.admin` or `identifier.cta:abc`) is allowed an ace, following inherited principals.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `principal` | `string` | Principal name. |
+| `ace` | `string` | Ace to check, such as `command.kick`. |
+
+```lua
+if IsPrincipalAceAllowed('group.vip', 'americasm.appearance') then ... end
+```
+
 ### `IsPlayerAceAllowed(playerId: integer, object: string) -> boolean` (`server`)
 
 Evaluates whether a connected player's verified Ed25519 identity is permitted for an ACE object (supports principal DAG inheritance, wildcards, and explicit-deny precedence).
@@ -673,6 +713,22 @@ Returns the number of currently connected players in the session.
 local n = GetPlayersCount()
 ```
 
+### `GetPlayers() -> string[]` (`shared`)
+
+Returns the connected player IDs as an ascending array of strings (FiveM-style; use tonumber on each).
+
+```lua
+for _, id in ipairs(GetPlayers()) do print(tonumber(id)) end
+```
+
+### `GetLocalPlayerServerId() -> integer?` (`client`)
+
+Returns this client's server player ID, or nil before the join completes.
+
+```lua
+local me = GetLocalPlayerServerId()
+```
+
 ### `GetPlayerIdentifier(playerId: integer) -> string?` (`server`)
 
 Returns the verified persistent Ed25519 `cta:<hex>` identity string for a connected player ID, or nil if unknown.
@@ -745,6 +801,35 @@ Returns true if the specified player (or local player when omitted on client) is
 if IsPlayerInVehicle() then print('Driving') end
 ```
 
+### `SetPlayerAppearance(src: integer, patch: table) -> boolean` (`server`)
+
+Changes a player's model and wardrobe slots, saves them to the character and syncs them to everyone. Slot values count from 1 (0 removes the item).
+
+| Parameter | Type | Description |
+|---|---|---|
+| `src` | `integer` | Player id. |
+| `patch` | `table` | Any of model, hair, hairColor, beard, eyebrows, top, pants, shoes, accessories. |
+
+```lua
+SetPlayerAppearance(src, { top = 4, pants = 2 })
+```
+
+### `SetPlayerCoords(targetId: integer, x: number, y: number, z: number, heading?: number) -> boolean` (`server`)
+
+Server-authoritative teleport: moves the player to the given world coordinates (anticheat grace included).
+
+| Parameter | Type | Description |
+|---|---|---|
+| `targetId` | `integer` | Connected target PlayerId (> 0). |
+| `x` | `number` | World X (|x| <= 50000). |
+| `y` | `number` | World Y (|y| <= 50000). |
+| `z` | `number` | World Z (-2000..=10000). |
+| `heading?` | `number` | Optional heading in degrees; keeps the current heading when omitted. |
+
+```lua
+SetPlayerCoords(targetSrc, -5310.0, 3420.0, 67.0, 90.0)
+```
+
 ### `DropPlayer(targetId: integer, reason?: string) -> boolean` (`server`)
 
 Authoritatively disconnects a connected player from the server with a kick reason.
@@ -815,6 +900,18 @@ local ok, res = AwaitServerCallback('shop:price', 10000, 'espresso')
 ```
 
 ## Resources
+
+### `GetResourceState(resourceName: string) -> string` (`shared`)
+
+Returns "started" when the named resource is loaded on this side, otherwise "missing".
+
+| Parameter | Type | Description |
+|---|---|---|
+| `resourceName` | `string` | Resource folder name. |
+
+```lua
+if GetResourceState('americasm-inventory') == 'started' then ... end
+```
 
 ### `GetCurrentResourceName() -> string` (`shared`)
 
@@ -1028,6 +1125,19 @@ local ok, status = PerformHttpRequest('https://hooks.example.com/audit', 'POST',
 ```
 
 ## World
+
+### `GetGroundZAt(x: number, y: number) -> number?` (`client`)
+
+Returns the z of the topmost ground surface at (x, y), or nil where the world is not loaded. Indoors this is the roof, so a value well above a position means it is under cover.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `x` | `number` | World X. |
+| `y` | `number` | World Y. |
+
+```lua
+local gz = GetGroundZAt(x, y)
+```
 
 ### `GetShopZones() -> table[]` (`shared`)
 
@@ -1275,7 +1385,7 @@ Flat Industrial NUI Admin Panel & staff actions (/noclip, /spectate, /tpwp, /hea
 
 ### `americasm-character-creator` (`v2.0.0`)
 
-RP-locked Character Creator with solo routing-bucket isolation, SQLite one-time starter grants & Flat Industrial NUI dialog
+First-join character creator (name, ped, appearance) in a private routing bucket, with one-time starter grants and an appearance lock after creation
 
 #### Server Exports
 
@@ -1297,7 +1407,7 @@ RP-locked Character Creator with solo routing-bucket isolation, SQLite one-time 
 
 ### `americasm-chat` (`v2.0.0`)
 
-RP proximity chat (/me, /do, /ooc, /players, /id, /pos) & synced emotes (/e, /stopemote) with RP-lock enforcement
+Chat with local (proximity) and global messages, optional roleplay commands (/me, /do, /ooc), /players, /id, /pos and synced emotes (/e, /stopemote)
 
 #### Server Exports
 
@@ -1311,9 +1421,9 @@ RP proximity chat (/me, /do, /ooc, /players, /id, /pos) & synced emotes (/e, /st
 |---|---|---|---|
 | `exports["americasm-chat"].getChatHistoryCount` | `()` | `integer` | Returns number of cached client chat/RP messages. |
 
-### `americasm-compat-fivem` (`v3.0.0`)
+### `americasm-compat-fivem` (`v3.1.0`)
 
-Opt-in clean-room Lua 5.4 compatibility adapter providing ergonomic shims and non-destructive aliases for RP scripts migrating to AmericasM
+Opt-in clean-room FiveM-style compatibility layer: json, vector3, promise, Citizen.Await, player/entity natives, OneSync-style entity shims, ExecuteCommand ACE/convars, and a NUI fetch() bridge. Converted fxmanifest.lua resources import it automatically.
 
 #### Server Exports
 
@@ -1324,10 +1434,15 @@ Opt-in clean-room Lua 5.4 compatibility adapter providing ergonomic shims and no
 | `exports["americasm-compat-fivem"].GetPlayerIdentifiers` | `(src: integer)` | `string[]` | Returns a list containing the player's verified cta:<hex> identity (empty if offline). |
 | `exports["americasm-compat-fivem"].IsAceAllowed` | `(src: integer, object: string)` | `boolean` | Evaluates native AmericasM ACE permission for a player ID and permission object. |
 | `exports["americasm-compat-fivem"].SetEntityOrphanMode` | `(netId: integer, mode: integer)` | `boolean` | Sets the server-authoritative orphan mode (0/1/2) for a replicated entity. |
+| `exports["americasm-compat-fivem"].ClientAppearanceAllowed` | `(src: integer)` | `boolean` | Returns true if the player may change their own look from client scripts (convar amcompat_client_appearance, ACE americasm.appearance). |
+| `exports["americasm-compat-fivem"].RegisterDataVehicles` | `(resource: string, vehicles: table[])` | `integer` | Records the vehicles a converted resource's vehicles.meta declares (called by its generated americasm_data_files.lua). |
+| `exports["americasm-compat-fivem"].GetDataVehicles` | `()` | `table[]` | Vehicles converted resources declared in vehicles.meta: { model, name, make, type, class, resource }, sorted by model. |
+| `exports["americasm-compat-fivem"].FindDataVehicle` | `(model: string)` | `table?` | The declared vehicle with this model name, or nil. |
 | `exports["americasm-compat-fivem"].SetGameType` | `(name: string)` | `boolean` | Sets the server gametype ServerInfo ConVar. |
 | `exports["americasm-compat-fivem"].SetMapName` | `(name: string)` | `boolean` | Sets the server mapname ServerInfo ConVar. |
 | `exports["americasm-compat-fivem"].OnPlayerConnecting` | `(handler: function)` | `boolean` | Registers a playerConnecting handler with normalized deferrals (defer/update/done). |
 | `exports["americasm-compat-fivem"].SafeExport` | `(resourceName: string, exportName: string, ...: any)` | `boolean, any` | Invokes another resource's export inside pcall and returns (ok, resultOrError). |
+| `exports["americasm-compat-fivem"].SelfTest` | `()` | `table` | Runs the json/vector/promise/helper self-checks and returns { ok, checks, failures }. |
 
 #### Client Exports
 
@@ -1337,11 +1452,48 @@ Opt-in clean-room Lua 5.4 compatibility adapter providing ergonomic shims and no
 | `exports["americasm-compat-fivem"].IsEntityDead` | `(entity: integer)` | `boolean` | Returns true if the specified entity handle is dead. |
 | `exports["americasm-compat-fivem"].IsPedDeadOrDying` | `(ped: integer, checkMelee?: boolean)` | `boolean` | Returns true if the specified ped handle is dead or dying. |
 | `exports["americasm-compat-fivem"].IsPlayerDead` | `(playerId?: integer)` | `boolean` | Returns true if the specified player (-1 or omitted for local player) is dead. |
+| `exports["americasm-compat-fivem"].DrawMarker` | `(markerType: integer, x: number, y: number, z: number, ...: any)` | `nil` | FiveM-style per-frame DrawMarker: shows a world marker while it keeps being drawn. |
+| `exports["americasm-compat-fivem"].DrawnMarkerCount` | `()` | `integer` | Number of markers DrawMarker is currently showing for this resource. |
 | `exports["americasm-compat-fivem"].SafeExport` | `(resourceName: string, exportName: string, ...: any)` | `boolean, any` | Invokes another resource's client export inside pcall and returns (ok, resultOrError). |
+| `exports["americasm-compat-fivem"].SelfTest` | `()` | `table` | Runs the json/vector/promise/helper self-checks and returns { ok, checks, failures }. |
+
+### `americasm-compat-framework` (`v1.0.0`)
+
+Opt-in ESX-style and QBCore-style bridge for converted FiveM resources: getSharedObject / GetCoreObject, xPlayer / Player money, accounts, jobs, items, metadata, server callbacks, usable items, commands, notifications, player events and locales. Uses americasm-economy and americasm-inventory when they run; works on its own otherwise. Converted resources that depend on es_extended or qb-core import it automatically.
+
+#### Server Exports
+
+| Export | Signature | Returns | Description |
+|---|---|---|---|
+| `exports["americasm-compat-framework"].IsPlayerLoaded` | `(src: integer)` | `boolean` | True once the bridge holds data for the player. |
+| `exports["americasm-compat-framework"].GetPlayerData` | `(src: integer)` | `table?` | Plain player data: source, identifier, name, money {cash, bank, black_money}, job, items, metadata. |
+| `exports["americasm-compat-framework"].GetPlayers` | `()` | `integer[]` | Sorted ids of players the bridge has loaded. |
+| `exports["americasm-compat-framework"].GetPlayerByIdentifier` | `(identifier: string)` | `integer?` | Online player id for a persistent identifier. |
+| `exports["americasm-compat-framework"].GetMoney` | `(src: integer, account?: string)` | `integer` | Balance of cash (alias money), bank, black_money or a custom account. |
+| `exports["americasm-compat-framework"].AddMoney` | `(src: integer, account: string, amount: integer)` | `boolean` | Credits an account (through americasm-economy when it runs). |
+| `exports["americasm-compat-framework"].RemoveMoney` | `(src: integer, account: string, amount: integer)` | `boolean` | Debits an account; refuses overdrafts. |
+| `exports["americasm-compat-framework"].SetMoney` | `(src: integer, account: string, amount: integer)` | `boolean` | Sets an account balance. |
+| `exports["americasm-compat-framework"].SetJob` | `(src: integer, name: string, grade?: integer, label?: string, gradeLabel?: string)` | `boolean` | Sets the player's job and grade; raises esx:setJob / QBCore:Server:OnJobUpdate. |
+| `exports["americasm-compat-framework"].SetDuty` | `(src: integer, onDuty: boolean)` | `boolean` | Sets the job duty flag. |
+| `exports["americasm-compat-framework"].GetItemCount` | `(src: integer, item: string)` | `integer` | How many of an item the player has. |
+| `exports["americasm-compat-framework"].AddItem` | `(src: integer, item: string, count?: integer)` | `boolean` | Gives items (through americasm-inventory when it runs). |
+| `exports["americasm-compat-framework"].RemoveItem` | `(src: integer, item: string, count?: integer)` | `boolean` | Takes items; refuses when the player has too few. |
+| `exports["americasm-compat-framework"].SetMetadata` | `(src: integer, key: string, value: any)` | `boolean` | Stores a metadata value on the player. |
+| `exports["americasm-compat-framework"].GetMetadata` | `(src: integer, key: string)` | `any` | Reads a metadata value. |
+| `exports["americasm-compat-framework"].UseItem` | `(src: integer, item: string)` | `boolean` | Runs the usable-item handler a resource registered for the item. |
+| `exports["americasm-compat-framework"].Notify` | `(src: integer, message: string, kind?: string)` | `boolean` | Shows a notification to the player. |
+| `exports["americasm-compat-framework"].SelfTest` | `(src: integer)` | `table` | Exercises the ESX-style and QBCore-style objects for a loaded player; returns { ok, checks, failures }. |
+
+#### Client Exports
+
+| Export | Signature | Returns | Description |
+|---|---|---|---|
+| `exports["americasm-compat-framework"].GetPlayerData` | `()` | `table?` | The local player's plain data as last sent by the server. |
+| `exports["americasm-compat-framework"].IsPlayerLoaded` | `()` | `boolean` | True once the local player's data arrived. |
 
 ### `americasm-death-respawn` (`v2.0.0`)
 
-Server-authoritative RP downed state, bleedout HUD, EMS distress pings, in-place RevivePlayer CPR & hospital respawn
+Server-authoritative death handling: hospital respawn for any game mode, plus an optional roleplay downed state (bleedout HUD, EMS pings, CPR revive) that follows the gameplay preset
 
 #### Server Exports
 
@@ -1383,6 +1535,19 @@ Server-authoritative multi-account economy (SQLite WAL EconomyBridge, Bank/ATM l
 | Export | Signature | Returns | Description |
 |---|---|---|---|
 | `exports["americasm-economy"].GetClientBalance` | `(account?: string)` | `integer` | Returns locally synced client balance for cash, bank, or custom account. |
+
+### `americasm-emotes` (`v1.0.0`)
+
+Emote wheel for any game mode: press F5 (or /emotes), pick an emote with the mouse, everyone nearby sees it. Centre button stops the emote.
+
+#### Client Exports
+
+| Export | Signature | Returns | Description |
+|---|---|---|---|
+| `exports["americasm-emotes"].OpenWheel` | `()` | `boolean` | Opens the emote wheel. |
+| `exports["americasm-emotes"].CloseWheel` | `()` | `boolean` | Closes the emote wheel. |
+| `exports["americasm-emotes"].GetEmotes` | `()` | `table[]` | The emotes on the wheel: { id, label, dict, clip, flags }. |
+| `exports["americasm-emotes"].PlayEmoteById` | `(id: string)` | `boolean` | Plays a wheel emote by id (synced to nearby players). |
 
 ### `americasm-freeroam-template` (`v2.0.0`)
 
@@ -1439,7 +1604,7 @@ Weight & slot SQLite inventory with [I] Flat Industrial NUI menu and synced Worl
 
 ### `americasm-jobs-starter` (`v2.0.0`)
 
-Starter RP jobs (Delivery, Police, EMS) with Job Center blip/marker, Flat Industrial NUI selector, GPS route blips, lib.progressBar & economy payouts
+Optional roleplay pack: starter jobs (Delivery, Police, EMS) with Job Center blip/marker, Flat Industrial NUI selector, GPS route blips, lib.progressBar & economy payouts
 
 #### Server Exports
 
@@ -1484,9 +1649,20 @@ Standard AmericasM V2 framework developer kit (lib.callback, lib.zones, lib.math
 | `exports["americasm-lib"].Notify` | `(text: string)` | `boolean` | Shows a client toast notification. |
 | `exports["americasm-lib"].HelpText` | `(text: string)` | `boolean` | Shows a client contextual help prompt. |
 
+### `americasm-mysql` (`v1.0.0`)
+
+MySQL-style database API for converted FiveM resources: MySQL.query / single / scalar / insert / update / prepare / transaction (oxmysql style), MySQL.Async / MySQL.Sync (mysql-async style) and the oxmysql, mysql-async and ghmattimysql exports. MySQL-dialect statements run on the server's SQLite database in shared res_mysql__* tables. Converted resources that use MySQL import lib/MySQL.lua automatically.
+
+#### Server Exports
+
+| Export | Signature | Returns | Description |
+|---|---|---|---|
+| `exports["americasm-mysql"].SelfTest` | `()` | `boolean` | Starts a round trip through a scratch table with every call shape; false while one is running. The console command mysqltest does the same. |
+| `exports["americasm-mysql"].SelfTestResult` | `()` | `table?` | Result of the last self-test: { ok, checks, failures }. |
+
 ### `americasm-permissions` (`v2.0.0`)
 
-RP group hierarchy, SQLite persistence, and native Rust ACE Engine bridge (/setgroup, /mygroup)
+Permission groups (user, mod, admin, owner) with SQLite persistence and the native ACE engine bridge (/setgroup, /mygroup)
 
 #### Server Exports
 
@@ -1621,4 +1797,22 @@ Proximity (Whisper/Normal/Shout) & Radio Frequency Voice HUD synchronized via St
 | Export | Signature | Returns | Description |
 |---|---|---|---|
 | `exports["americasm-voice-ui"].GetVoiceHudState` | `()` | `table` | Returns local proximity range, radio frequency, and PTT talking state. |
+
+### `americasm-welcome` (`v1.0.0`)
+
+First-join welcome card: server name, a short message, the keys that matter and optional rules. Shown once per player (again when amwelcome_version changes); /welcome reopens it.
+
+#### Server Exports
+
+| Export | Signature | Returns | Description |
+|---|---|---|---|
+| `exports["americasm-welcome"].ShowWelcome` | `(src: integer)` | `boolean` | Shows the welcome card to a player now. |
+| `exports["americasm-welcome"].ResetSeen` | `(src: integer)` | `boolean` | Forgets that the player saw the card, so it shows on their next join. |
+| `exports["americasm-welcome"].GetContent` | `()` | `table` | The card content: title, message, rules, link, keys. |
+
+#### Client Exports
+
+| Export | Signature | Returns | Description |
+|---|---|---|---|
+| `exports["americasm-welcome"].IsOpen` | `()` | `boolean` | True while the welcome card is on screen. |
 

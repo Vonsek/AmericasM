@@ -1,5 +1,24 @@
--- Server-authoritative RP downed state, hospital respawn timer, and EMS /revive controller.
--- Set `rpDownedStateEnabled = false` (or stop resource) for instant-respawn freeroam mode.
+-- Server-authoritative death handling: hospital respawn, plus an optional downed state with a
+-- respawn timer and EMS /revive. The downed state is on for every preset by default (shorter
+-- timers outside rp-starter); see `rpDownedStateEnabled` in shared/config.lua.
+
+do
+    local mode = string.lower(tostring(GetConvar("amdeath_downed_state", tostring(DeathRespawnConfig.rpDownedStateEnabled))))
+    if mode == "true" or mode == "on" or mode == "yes" then
+        DeathRespawnConfig.rpDownedStateEnabled = true
+    elseif mode == "false" or mode == "off" or mode == "no" then
+        DeathRespawnConfig.rpDownedStateEnabled = false
+    else
+        DeathRespawnConfig.rpDownedStateEnabled = IsRoleplayPreset()
+    end
+    -- Roleplay waits for EMS; on the other presets the downed player is back in play quickly.
+    if not IsRoleplayPreset() then
+        DeathRespawnConfig.respawnTimerSecs =
+            DeathRespawnConfig.freeroamRespawnTimerSecs or DeathRespawnConfig.respawnTimerSecs
+        DeathRespawnConfig.bleedoutTimerSecs =
+            DeathRespawnConfig.freeroamBleedoutTimerSecs or DeathRespawnConfig.bleedoutTimerSecs
+    end
+end
 
 local downedPlayers = {} -- [playerId] = { downedAt, canRespawnAt, bleedoutAt, hospital }
 
@@ -35,6 +54,7 @@ end
 
 local function clearDownedState(pid)
     downedPlayers[pid] = nil
+    SetStateBag("player:" .. tostring(pid), "death:respawnPending", false, false)
     SetStateBag("player:" .. tostring(pid), "player:downed", false, true)
     -- Revived/respawned players are alive again; americasm-spawnmanager gates client respawn
     -- requests on this flag (it is only set to false by playerDied).
@@ -48,9 +68,12 @@ local function respawnPlayerAtHospital(playerId, forceInstant)
     end
     local entry = downedPlayers[pid]
     local now = os.time()
-    if not forceInstant and DeathRespawnConfig.rpDownedStateEnabled then
+    if not forceInstant then
         if entry == nil then
             return false, "you are not incapacitated"
+        end
+        if entry.canRespawnAt == nil then
+            return false, "hospital respawn pending"
         end
         if now < entry.canRespawnAt then
             local waitSecs = entry.canRespawnAt - now
@@ -59,6 +82,10 @@ local function respawnPlayerAtHospital(playerId, forceInstant)
     end
     local hospital = (entry and entry.hospital) or DeathRespawnConfig.hospitals[1]
     clearDownedState(pid)
+    -- Move first: the revive that follows respawns the player where the server last placed them.
+    if type(SetPlayerCoords) == "function" then
+        SetPlayerCoords(pid, hospital.x, hospital.y, hospital.z, hospital.heading)
+    end
     if type(RevivePlayer) == "function" then
         RevivePlayer(pid, 100.0)
     end
@@ -86,7 +113,18 @@ local function markPlayerDowned(playerId, x, y, z)
     end
     local hospital = PickNearestHospital(x, y, z)
     if not DeathRespawnConfig.enabled or not DeathRespawnConfig.rpDownedStateEnabled then
-        return respawnPlayerAtHospital(pid, true)
+        -- Respawn after the game has finished the death (a ped revived mid-fall dies again on
+        -- landing), at the hospital nearest to where the player died.
+        local pending = { hospital = hospital }
+        downedPlayers[pid] = pending
+        -- Claim this death without enabling the RP countdown or replicating a new key.
+        SetStateBag("player:" .. tostring(pid), "death:respawnPending", true, false)
+        SetTimeout(DeathRespawnConfig.freeroamRespawnDelayMs or 3000, function()
+            if downedPlayers[pid] == pending then
+                respawnPlayerAtHospital(pid, true)
+            end
+        end)
+        return true, hospital
     end
     local now = os.time()
     local entry = {
@@ -221,13 +259,25 @@ OnTick(function(_dtMs)
     local now = os.time()
     local expired = {}
     for pid, entry in pairs(downedPlayers) do
-        if now >= entry.bleedoutAt then
+        if entry.bleedoutAt and now >= entry.bleedoutAt then
             expired[#expired + 1] = pid
         end
     end
     for i = 1, #expired do
         respawnPlayerAtHospital(expired[i], true)
     end
+end)
+
+-- A restart during the freeroam delay drops its timer: release the server-only claim, or the
+-- Rust fallback would never respawn that player again.
+AddEventHandler("onResourceStop", function(resName)
+    if resName ~= "americasm-death-respawn" then
+        return
+    end
+    for pid in pairs(downedPlayers) do
+        SetStateBag("player:" .. tostring(pid), "death:respawnPending", false, false)
+    end
+    downedPlayers = {}
 end)
 
 AddEventHandler("playerDropped", function(playerId)
@@ -239,7 +289,9 @@ end)
 
 exports("IsDowned", function(src)
     local pid = parsePlayerId(src)
-    return pid ~= nil and downedPlayers[pid] ~= nil
+    -- A freeroam death only waits for its hospital respawn (no `downedAt`): not downed.
+    local entry = pid ~= nil and downedPlayers[pid] or nil
+    return entry ~= nil and entry.downedAt ~= nil
 end)
 
 exports("MarkDowned", function(src, x, y, z)
@@ -284,6 +336,10 @@ exports("SetRpDownedEnabled", function(enabled)
     return DeathRespawnConfig.rpDownedStateEnabled
 end)
 
+exports("IsDownedStateEnabled", function()
+    return DeathRespawnConfig.enabled == true and DeathRespawnConfig.rpDownedStateEnabled == true
+end)
+
 exports("SetEnabled", function(enabled)
     DeathRespawnConfig.enabled = (enabled == true)
     GlobalState.death_respawn_addon_enabled = DeathRespawnConfig.enabled
@@ -294,6 +350,6 @@ AddEventHandler("onResourceStart", function(resName)
     if resName == "americasm-death-respawn" then
         GlobalState.death_respawn_addon_enabled = DeathRespawnConfig.enabled
         GlobalState.rp_downed_state_enabled = DeathRespawnConfig.rpDownedStateEnabled
-        print("americasm-death-respawn v2 ready (RP downed state, EMS distress pings, native RevivePlayer, hospital respawn)")
+        print("americasm-death-respawn v2 ready (downed state " .. (DeathRespawnConfig.rpDownedStateEnabled and "on" or "off") .. ", hospital respawn)")
     end
 end)

@@ -377,11 +377,13 @@ impl LiveAudioEngine {
                 .speakers
                 .entry(frame.speaker_id)
                 .or_insert_with(|| RemoteSpeakerDecoder::new(now, target));
-            entry.last_heard = now;
-            entry.last_codec_id = frame.codec_id;
-            entry.last_range = frame.range;
-            entry.last_radio_freq = frame.radio_freq;
-            entry.jitter.push(frame);
+            let (codec_id, range, radio_freq) = (frame.codec_id, frame.range, frame.radio_freq);
+            if entry.jitter.push(frame) {
+                entry.last_heard = now;
+                entry.last_codec_id = codec_id;
+                entry.last_range = range;
+                entry.last_radio_freq = radio_freq;
+            }
         }
     }
 

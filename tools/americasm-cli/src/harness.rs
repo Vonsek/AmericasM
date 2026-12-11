@@ -89,8 +89,24 @@ impl DbBridge for MemorySqliteBridge {
             .map_err(|e| e.to_string())?;
         Ok(changed as u64)
     }
-}
 
+    fn execute_insert(
+        &self,
+        resource: &str,
+        sql: &str,
+        params: &[DbValue],
+        _table: &str,
+    ) -> Result<(u64, i64), String> {
+        validate_resource_sql(resource, sql, params.len(), false)?;
+        let conn = self.conn.lock().expect("sqlite lock");
+        let sql_params: Vec<rusqlite::types::Value> = params.iter().map(db_to_sql_value).collect();
+        let changed = conn
+            .execute(sql, rusqlite::params_from_iter(sql_params))
+            .map_err(|e| e.to_string())?;
+        let id = if changed == 0 { 0 } else { conn.last_insert_rowid() };
+        Ok((changed as u64, id))
+    }
+}
 fn db_to_sql_value(v: &DbValue) -> rusqlite::types::Value {
     match v {
         DbValue::Null => rusqlite::types::Value::Null,
@@ -235,6 +251,7 @@ impl DualVmState {
             health: 100.0,
             in_vehicle: false,
             current_shop_zone: None,
+            ..LocalPlayerSnapshot::default()
         };
         client_host.set_local_player_snapshot(snap.clone());
         client_rt.sync_local_player_snapshot(snap);
@@ -257,14 +274,23 @@ impl DualVmState {
         self.players.insert(id, [0.0, 0.0, 0.0]);
         self.server_host.set_player_snapshot(self.players.clone());
         self.server_host.set_player_identifier(id, cta_id);
+        // Like the server's per-tick sync: natives such as GetPlayers read this roster cache.
+        self.server_rt.sync_host_cache(
+            self.players.iter().map(|(&pid, &pos)| (pid, pos)).collect(),
+            Vec::new(),
+        );
         if self.players.len() == 1 {
             self.local_player_id = id;
             self.update_local_snapshot();
         }
+        // Same shape as the server: a local hook (`source: None`) with `(playerId, name)`.
         let ev = ScriptEvent {
             name: "playerJoining".to_owned(),
-            source: Some(id),
-            args: vec![ScriptValue::Str(name.to_owned())],
+            source: None,
+            args: vec![
+                ScriptValue::Int(i64::from(id.0)),
+                ScriptValue::Str(name.to_owned()),
+            ],
         };
         self.server_rt
             .dispatch_event(&ev, &self.server_host)
@@ -281,6 +307,7 @@ impl DualVmState {
             health: 100.0,
             in_vehicle: false,
             current_shop_zone: None,
+            ..LocalPlayerSnapshot::default()
         };
         self.client_host.set_local_player_snapshot(snap.clone());
         self.client_rt.sync_local_player_snapshot(snap);

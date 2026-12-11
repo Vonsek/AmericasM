@@ -312,14 +312,26 @@ fn main() -> Result<()> {
     if cfg.server_key_path.is_none() {
         cfg.server_key_path = Some(PathBuf::from("server_identity.key"));
     }
+    let configured_db_url = cfg.database_url.clone().or_else(|| {
+        std::env::var("AMERICASM_DATABASE_URL")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+    });
     cfg.sanitize();
+    if let Some(raw) = configured_db_url.as_deref()
+        && cfg.database_url.is_none()
+    {
+        // sanitize() drops an unparsable URL; never fall back to SQLite silently.
+        let reason = americasm_server::storage_pg::StorageDsn::parse(raw)
+            .err()
+            .map_or_else(|| "invalid".to_owned(), |e| e.to_string());
+        anyhow::bail!("database_url is not valid ({reason}); fix it or remove it to use SQLite");
+    }
 
-    let mut server = Server::bind(cfg).context("failed to bind UDP socket for americasm-server")?;
+    let mut server = Server::bind(cfg).context("americasm-server failed to start")?;
     server.attach_log_buffer(global_log_buffer());
 
-    let panel_url = server
-        .web_panel_addr()
-        .map(|addr| format!("http://{addr}"));
+    let panel_url = server.web_panel_addr().map(|addr| format!("http://{addr}"));
     let asset_port = server.asset_http_addr().map(|a| a.port());
     let summary_card = format_startup_summary_card_with_asset_port(
         &server.config().name,
@@ -369,15 +381,13 @@ fn main() -> Result<()> {
         })
         .context("failed to spawn stdin console thread")?;
 
-    // Hybrid coarse-sleep + fine yield/spin pacer eliminates Windows 15.6 ms timer quantization
-    // so 25–30 Hz broadcast ticks fire with sub-millisecond cadence while servicing UDP packets!
-    let tick_interval = server.tick_interval();
-    let sleep_margin = if cfg!(windows) {
-        Duration::from_millis(16)
-    } else {
-        Duration::from_millis(2)
-    };
-    let mut next_tick = Instant::now() + tick_interval;
+    // Hybrid coarse-sleep + fine yield/spin pacer: sleep in 1 ms steps, spin only for the last
+    // stretch before a tick so 25–30 Hz broadcast ticks keep sub-millisecond cadence.
+    let sleep_margin = measured_sleep_margin();
+    tracing::info!(
+        sleep_margin_ms = sleep_margin.as_millis() as u64,
+        "tick pacer ready"
+    );
     while !SHUTDOWN.load(Ordering::Relaxed) {
         let now = Instant::now();
         server.step(now);
@@ -399,33 +409,63 @@ fn main() -> Result<()> {
                     }
                 }
                 Ok(None) => {}
+                Err(_) if server.dispatch_console_script_command(&line) => {}
                 Err(err) => {
                     let _ = writeln!(io::stdout(), "Error: {err}");
                 }
             }
         }
 
-        let after = Instant::now();
-        if after >= next_tick {
-            next_tick += tick_interval;
-            if after.saturating_duration_since(next_tick) > tick_interval * 2 {
-                next_tick = after + tick_interval;
-            }
+        // Pace to the server's own broadcast deadline. Far from it, sleep 1 ms and step again
+        // (that step receives input). In the last `sleep_margin` before it, wait without
+        // stepping: a step per spin iteration re-ran the whole server loop (eviction scans,
+        // retransmit scans, HTTP and admin polls) thousands of times per tick while idle.
+        let deadline = server.next_broadcast_at();
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             continue;
         }
-
-        let remaining = next_tick.saturating_duration_since(after);
         if remaining > sleep_margin {
             thread::sleep(Duration::from_millis(1));
         } else {
-            thread::yield_now();
-            std::hint::spin_loop();
+            while Instant::now() < deadline && !SHUTDOWN.load(Ordering::Relaxed) {
+                thread::yield_now();
+                std::hint::spin_loop();
+            }
         }
     }
 
     tracing::info!("shutting down americasm-server...");
     server.shutdown();
     Ok(())
+}
+
+/// How long before a tick the main loop stops sleeping and spins. With the high-resolution
+/// timer (Windows 10 1803 and later, and every other OS) a 1 ms sleep takes about 1 ms; an older
+/// Windows timer rounds it up to 15.6 ms and needs the long margin. A fixed 16 ms margin spun for
+/// half of every 33 ms tick: 40% of a CPU core with one player (measured 2026-12-11).
+fn measured_sleep_margin() -> Duration {
+    let mut samples = [Duration::ZERO; 5];
+    for sample in &mut samples {
+        let started = Instant::now();
+        thread::sleep(Duration::from_millis(1));
+        *sample = started.elapsed();
+    }
+    sleep_margin_for(&mut samples)
+}
+
+/// The spin margin for these measured 1 ms sleeps (their median decides).
+fn sleep_margin_for(samples: &mut [Duration]) -> Duration {
+    samples.sort_unstable();
+    let median = samples
+        .get(samples.len() / 2)
+        .copied()
+        .unwrap_or(Duration::MAX);
+    if median <= Duration::from_millis(4) {
+        Duration::from_millis(2)
+    } else {
+        Duration::from_millis(16)
+    }
 }
 
 fn read_secret_file(path: &Path) -> io::Result<String> {
@@ -614,5 +654,22 @@ fn install_ctrlc_handler() {
     unsafe {
         let _ = signal(SIGINT, handler);
         let _ = signal(SIGTERM, handler);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pacer_spins_long_only_on_a_coarse_timer() {
+        let ms = Duration::from_millis;
+        // High-resolution timer: 1 ms sleeps take about 1 ms, one late outlier is ignored.
+        let mut fine = [ms(1), ms(1), ms(2), ms(1), ms(15)];
+        assert_eq!(sleep_margin_for(&mut fine), ms(2));
+        // Old 15.6 ms timer quantum: keep the long spin so ticks stay on time.
+        let mut coarse = [ms(15), ms(16), ms(15), ms(1), ms(16)];
+        assert_eq!(sleep_margin_for(&mut coarse), ms(16));
+        assert_eq!(sleep_margin_for(&mut []), ms(16));
     }
 }

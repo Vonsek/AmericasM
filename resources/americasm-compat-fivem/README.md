@@ -1,6 +1,6 @@
 # `americasm-compat-fivem`
 
-Opt-in, 100% clean-room Lua 5.4 compatibility adapter for RP scripts migrating to AmericasM V2/V3.
+Opt-in, clean-room Lua 5.4 compatibility adapter for FiveM-style scripts (any game mode) running on AmericasM. Resources converted from `fxmanifest.lua` import it automatically.
 
 This resource adds thin ergonomic shims over native AmericasM APIs without modifying core runtime semantics or overwriting existing native globals.
 
@@ -79,6 +79,11 @@ local allowed = exports["americasm-compat-fivem"].IsAceAllowed(source, "admin.me
 | `Compat.LocalPlayerState` | Client | State Bag proxy for the local player (`player:local`). |
 | `Compat.GetPlayerPed(playerId?)` | Client | Clean-room ped handle shim (`1` for local player, player ID otherwise). |
 | `Compat.Callback.trigger(name, cb, ...)` / `Compat.Callback.await(name, timeoutMs?, ...)` | Client | Delegates to `lib.callback` or native `TriggerServerCallback` / `AwaitServerCallback`. |
+| `Compat.GetHashKey(name)` | Shared | Signed 32-bit name hash (also installed as `GetHashKey` and `joaat`). Natives accept the plain name too. |
+| `Compat.TriggerLatentClientEvent(name, target, bps, ...)` | Server | Sends at once (payloads are bounded); the bandwidth cap is ignored. |
+| `Compat.TriggerLatentServerEvent(name, bps, ...)` | Client | Same, client to server. |
+| `Compat.TaskPlayAnim(ped, dict, clip, ..., flag)` / `Compat.ClearPedTasks(ped)` | Client | Local ped only; plays through the synced emote system so other players see it. |
+| `RequestModel`, `HasModelLoaded`, `RequestAnimDict`, `HasAnimDictLoaded` | Client | Installed as ready-at-once globals: assets stream in when used. |
 | `Compat.InstallGlobals()` | Shared | Opt-in installer for missing global aliases (`Citizen`, `Player`, `Entity`, `LocalPlayer`, `GetPlayers`, `GetPlayerPed`, `IsAceAllowed`). |
 
 See [`docs/MIGRATING_FROM_FIVEM.md`](../../docs/MIGRATING_FROM_FIVEM.md) for the full migration guide.

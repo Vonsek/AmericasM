@@ -23,7 +23,8 @@ pub const KNOWN_SERVERS_FILENAME: &str = "known_servers.json";
 /// Environment variable set when Series S Mode is enabled in the Quick-Play Hub.
 pub const AMERICASM_SERIES_S_ENV: &str = "AMERICASM_SERIES_S";
 
-/// Host emulator environment variable set when Series S Mode is enabled.
+/// Set with Series S Mode for older tools only: larp itself reads the console from
+/// `--console series-s` on its command line, which the launch adds.
 pub const LARP_SERIES_S_ENV: &str = "LARP_SERIES_S";
 
 /// Filter tab active in the Quick-Play Server Hub.
@@ -111,11 +112,8 @@ fn check_sp_isolation_segments(path: &Path) -> Result<Vec<String>, InstallerErro
     }
 
     // Hard-block protected SP filenames anywhere (even with trailing dots/spaces).
-    const PROTECTED_FILENAMES: &[&str] = &[
-        "options.ini",
-        "controls.ini",
-        "game_scarlett_master.exe",
-    ];
+    const PROTECTED_FILENAMES: &[&str] =
+        &["options.ini", "controls.ini", "game_scarlett_master.exe"];
     if let Some(last) = segments.last()
         && PROTECTED_FILENAMES.contains(&last.as_str())
     {
@@ -574,7 +572,11 @@ pub fn mark_ping_offline(entries: &mut [HubServerEntry], endpoint: &str) {
 }
 
 /// Helper to build a [`KnownServerMeta`] for tests or callers.
-pub fn make_known_server_meta(name: &str, favorite: bool, last_connected_unix: u64) -> KnownServerMeta {
+pub fn make_known_server_meta(
+    name: &str,
+    favorite: bool,
+    last_connected_unix: u64,
+) -> KnownServerMeta {
     KnownServerMeta {
         name: name.to_owned(),
         favorite,

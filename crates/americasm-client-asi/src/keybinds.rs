@@ -20,8 +20,7 @@ pub const ACTION_CONSOLE: &str = "console";
 pub const ACTION_VOICE_PTT: &str = "voice_ptt";
 pub const ACTION_SCOREBOARD: &str = "scoreboard";
 pub const ACTION_CHAT: &str = "chat";
-pub const ACTION_RADIO: &str = "radio";
-pub const ACTION_VOICE_RANGE: &str = "voice_range";
+pub const ACTION_PHOTO_MODE: &str = "photo_mode";
 
 /// Single registered key mapping entry.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -59,8 +58,7 @@ impl KeybindRegistry {
             (ACTION_VOICE_PTT, "Proximity Voice Push-to-Talk", "N"),
             (ACTION_SCOREBOARD, "Hold Player Scoreboard", "Z"),
             (ACTION_CHAT, "Open In-Game Chat", "T"),
-            (ACTION_RADIO, "Radio Push-to-Talk", "F11"),
-            (ACTION_VOICE_RANGE, "Cycle Voice Proximity Range", "F10"),
+            (ACTION_PHOTO_MODE, "Toggle Photo Mode", "F6"),
         ];
         for (action, desc, key) in defaults {
             let _ = reg.register_key_mapping("core", action, desc, key);
@@ -107,6 +105,11 @@ impl KeybindRegistry {
         let norm_action = normalize_action_name(action)?;
         let (canonical_key, vk) = parse_bindable_key(default_key)?;
         if let Some(existing) = self.entries.get_mut(&norm_action) {
+            // A player who never rebound the action follows the resource's new default key.
+            if existing.bound_key == existing.default_key && existing.default_key != canonical_key {
+                existing.bound_key = canonical_key.clone();
+                existing.vk_code = vk;
+            }
             existing.resource = sanitize_label(resource, 48);
             existing.description = sanitize_label(description, 96);
             existing.default_key = canonical_key;
@@ -173,6 +176,21 @@ impl KeybindRegistry {
         self.entries
             .get(&action.trim().to_ascii_lowercase())
             .map(|m| m.vk_code)
+    }
+
+    /// Another action bound to the same key as `action` (a resource `RegisterKeyMapping` on a
+    /// built-in key), if any. Built-in actions that can yield use this to step aside.
+    pub fn other_action_on_same_key(&self, action: &str) -> Option<&KeyMapping> {
+        let own = self.get(action)?;
+        self.entries
+            .values()
+            .find(|m| m.action != own.action && m.vk_code == own.vk_code)
+    }
+
+    /// Whether any action (a resource `RegisterKeyMapping` or a built-in) is bound to `vk`, so a
+    /// fixed debug key can step aside for it.
+    pub fn any_action_on_vk(&self, vk: u32) -> bool {
+        self.entries.values().any(|m| m.vk_code == vk)
     }
 
     /// Returns the key mapping for `action`, if registered.
@@ -455,11 +473,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_debug_key_steps_aside_for_any_resource_on_it() {
+        let mut reg = KeybindRegistry::new();
+        assert!(!reg.any_action_on_vk(0x78));
+        reg.register_key_mapping("jobs", "open_jobs", "Jobs menu", "F9")
+            .expect("F9 is bindable");
+        assert!(reg.any_action_on_vk(0x78));
+    }
+
+    #[test]
     fn keybinds_json_persists_remaps_and_rejects_reserved_or_colliding_keys() {
-        let dir = std::env::temp_dir().join(format!(
-            "americasm_keybinds_test_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("americasm_keybinds_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create temp dir");
 
@@ -481,16 +506,46 @@ mod tests {
         assert_eq!(updated.bound_key, "V");
         assert_eq!(updated.vk_code, b'V' as u32);
 
-        // Resource-registered key mapping also persists.
-        reg.register_key_mapping("police-mdt", "open_mdt", "Open Police MDT", "F6")
+        // Resource-registered key mapping also persists (F7: F6 is the built-in photo mode key).
+        reg.register_key_mapping("police-mdt", "open_mdt", "Open Police MDT", "F7")
             .expect("register custom resource bind");
         reg.save().expect("save keybinds.json");
 
         // Reload from disk and verify persistence.
         let reloaded = KeybindRegistry::load_or_default(&dir);
         assert_eq!(reloaded.vk_for_action(ACTION_VOICE_PTT), Some(b'V' as u32));
-        assert_eq!(reloaded.vk_for_action("open_mdt"), Some(0x75)); // F6
+        assert_eq!(reloaded.vk_for_action("open_mdt"), Some(0x76)); // F7
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_changed_default_key_moves_only_unbound_players() {
+        let mut reg = KeybindRegistry::new();
+        reg.register_key_mapping("emotes", "emotewheel", "Open emote wheel", "F7")
+            .expect("old default");
+        reg.register_key_mapping("emotes", "emotewheel", "Open emote wheel", "F5")
+            .expect("new default");
+        assert_eq!(reg.vk_for_action("emotewheel"), Some(0x74)); // F5
+
+        reg.register_key_mapping("jobs", "jobmenu", "Job menu", "F7")
+            .expect("old default");
+        reg.rebind("jobmenu", "K").expect("player rebinds");
+        reg.register_key_mapping("jobs", "jobmenu", "Job menu", "F5")
+            .expect("new default");
+        assert_eq!(reg.vk_for_action("jobmenu"), Some(b'K' as u32));
+    }
+
+    #[test]
+    fn a_resource_mapping_on_the_photo_key_is_reported_as_shared() {
+        let mut reg = KeybindRegistry::new();
+        assert!(reg.other_action_on_same_key(ACTION_PHOTO_MODE).is_none());
+        reg.register_key_mapping("job-menu", "open_job_menu", "Job menu", "F6")
+            .expect("resource mapping on F6");
+        let other = reg
+            .other_action_on_same_key(ACTION_PHOTO_MODE)
+            .expect("F6 is shared");
+        assert_eq!(other.action, "open_job_menu");
+        assert!(reg.other_action_on_same_key("no_such_action").is_none());
     }
 }

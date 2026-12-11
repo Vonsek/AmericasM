@@ -122,6 +122,26 @@ fn server_config_and_console_command_parsing() {
     );
     assert!(ServerCommand::parse("kick 0").is_err());
     assert!(ServerCommand::parse("say").is_err());
+    // Timed bans: `ban` stays permanent, `tempban` ends by itself.
+    assert_eq!(
+        ServerCommand::parse("ban 4 cheating").unwrap(),
+        Some(ServerCommand::Ban {
+            player_id: PlayerId(4),
+            reason: "cheating".to_owned(),
+            minutes: None,
+        })
+    );
+    assert_eq!(
+        ServerCommand::parse("tempban 4 30 spamming chat").unwrap(),
+        Some(ServerCommand::Ban {
+            player_id: PlayerId(4),
+            reason: "spamming chat".to_owned(),
+            minutes: Some(30),
+        })
+    );
+    assert!(ServerCommand::parse("tempban 4").is_err());
+    assert!(ServerCommand::parse("tempban 4 0").is_err());
+    assert!(ServerCommand::parse("tempban 4 600000").is_err());
 }
 
 #[test]
@@ -216,7 +236,10 @@ fn three_clients_connect_sync_state_model_chat_events_and_disconnect_timeout() {
                     .remote_player(alice_id)
                     .and_then(|p| p.latest_state())
                     .is_some_and(|st| {
-                        (st.pos[0] - 100.0).abs() < 1e-3 && st.veh_net_id != NetEntityId::NONE
+                        // Alice moves at 5 m/s, and the server relays her state as of each
+                        // broadcast instant (at most MAX_RELAY_EXTRAPOLATION_MS = 120 ms ahead).
+                        (100.0..=100.0 + 5.0 * 0.121).contains(&st.pos[0])
+                            && st.veh_net_id != NetEntityId::NONE
                     })
                 && cls[0]
                     .remote_player(bob_id)
@@ -967,8 +990,14 @@ fn rate_limiter_kicks_chat_flooder() {
         |_, cls, _| cls[0].status() == ConnectionStatus::Connected
     ));
 
-    for i in 0..10 {
+    // Going over the chat limit only drops lines; a scripted flood (FLOOD_KICK_DROPS over-limit
+    // lines in 10 s) kicks.
+    for i in 0..(americasm_server::security::FLOOD_KICK_DROPS + 20) {
         let _ = flooder.send_chat(&format!("spam {i}"));
+        if i % 100 == 99 {
+            server.step(Instant::now());
+            let _ = flooder.poll();
+        }
     }
 
     let kicked = pump_until(
@@ -1758,6 +1787,147 @@ fn fas_c_lag_comp_combat_validation_and_server_respawn() {
 }
 
 #[test]
+fn combat_sync_relays_shots_and_takes_client_health_reports() {
+    use americasm_proto::Lmp3Capabilities;
+    use americasm_proto::combat_sync::{EVENT_REMOTE_SHOT, EVENT_VITALS, RemoteShot, Vitals};
+
+    let mut server = Server::bind(ServerConfig {
+        bind: "127.0.0.1:0".to_owned(),
+        tick_rate_hz: 50,
+        enable_anticheat: false,
+        ..ServerConfig::default()
+    })
+    .expect("bind");
+    let addr = server.local_addr().to_string();
+    let mut alice = ClientTransport::new();
+    let mut bob = ClientTransport::new();
+    let mut carol = ClientTransport::new();
+    alice.connect(&addr, "Alice", 0).unwrap();
+    bob.connect(&addr, "Bob", 0).unwrap();
+    carol.connect(&addr, "Carol", 0).unwrap();
+    let mut logs = vec![Vec::new(), Vec::new(), Vec::new()];
+    assert!(pump_until(
+        &mut server,
+        &mut [&mut alice, &mut bob, &mut carol],
+        &mut logs,
+        Duration::from_secs(2),
+        |_, cls, _| cls
+            .iter()
+            .all(|c| c.status() == ConnectionStatus::Connected),
+    ));
+    let alice_id = alice.local_player_id().unwrap();
+    let bob_id = bob.local_player_id().unwrap();
+
+    // Alice and Bob run combat sync; Carol is an older client and must get no shot events.
+    let hello = format!("0x{:x}", Lmp3Capabilities::ALL_KNOWN.bits()).into_bytes();
+    alice
+        .send_net_event("__americasm:lmp3:hello", &hello)
+        .unwrap();
+    bob.send_net_event("__americasm:lmp3:hello", &hello)
+        .unwrap();
+    for (c, pos) in [
+        (&mut alice, [0.0, 0.0, 0.0]),
+        (&mut bob, [0.0, 10.0, 0.0]),
+        (&mut carol, [5.0, 5.0, 0.0]),
+    ] {
+        c.send_local_state(&PlayerState {
+            pos,
+            ..PlayerState::default()
+        })
+        .unwrap();
+    }
+    for _ in 0..8 {
+        server.step(Instant::now());
+        for (i, c) in [&mut alice, &mut bob, &mut carol].into_iter().enumerate() {
+            logs[i].extend(c.poll().events);
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    // A miss straight ahead: Bob (and nobody else) sees it, ending 100 m down the line.
+    alice
+        .send_weapon_fire(&WeaponFireEvent {
+            shooter_id: alice_id,
+            shot_seq: 1,
+            client_time_ms: 0,
+            weapon_hash: 0x1b06_d571,
+            origin: [0.0, 0.0, 0.6],
+            dir: [1.0, 0.0, 0.0],
+            claimed_target: None,
+            claimed_hit_pos: [0.0; 3],
+            headshot: false,
+        })
+        .unwrap();
+    let shot_for = |log: &[ClientEvent]| -> Option<RemoteShot> {
+        log.iter().find_map(|e| match e {
+            ClientEvent::NetEvent { name, payload, .. } if name == EVENT_REMOTE_SHOT => {
+                RemoteShot::decode(payload)
+            }
+            _ => None,
+        })
+    };
+    assert!(pump_until(
+        &mut server,
+        &mut [&mut alice, &mut bob, &mut carol],
+        &mut logs,
+        Duration::from_secs(2),
+        |_, _, logs| shot_for(&logs[1]).is_some(),
+    ));
+    let shot = shot_for(&logs[1]).unwrap();
+    assert_eq!(shot.shooter_id, alice_id);
+    assert_eq!(shot.weapon_hash, 0x1b06_d571);
+    assert!((shot.target[0] - 100.0).abs() < 0.5 && shot.target[1].abs() < 0.5);
+    assert!(
+        shot_for(&logs[0]).is_none(),
+        "the shooter does not get their own shot back"
+    );
+    assert!(
+        shot_for(&logs[2]).is_none(),
+        "a client without combat sync gets no shot"
+    );
+
+    // Bob reports he fell and lost 40 health: the server takes the lower value at once,
+    // but a report that heals him right back up is held to the slow regen rate.
+    let full = server.lag_comp().health(bob_id);
+    bob.send_net_event(
+        EVENT_VITALS,
+        &Vitals {
+            health: full - 40.0,
+            armor: None,
+        }
+        .encode(),
+    )
+    .unwrap();
+    assert!(pump_until(
+        &mut server,
+        &mut [&mut alice, &mut bob, &mut carol],
+        &mut logs,
+        Duration::from_secs(2),
+        |srv, _, _| (srv.lag_comp().health(bob_id) - (full - 40.0)).abs() < 0.01,
+    ));
+    bob.send_net_event(
+        EVENT_VITALS,
+        &Vitals {
+            health: full,
+            armor: None,
+        }
+        .encode(),
+    )
+    .unwrap();
+    for _ in 0..10 {
+        server.step(Instant::now());
+        for c in [&mut alice, &mut bob, &mut carol] {
+            let _ = c.poll();
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        server.lag_comp().health(bob_id) < full - 35.0,
+        "a client cannot heal itself back to full in one report"
+    );
+}
+
+#[test]
 fn fas_c_world_env_door_and_anim_sync() {
     let mut server = Server::bind(ServerConfig {
         bind: "127.0.0.1:0".to_owned(),
@@ -1907,7 +2077,8 @@ fn fas_c_rp_locked_character_persistence_and_shop_zone_gating() {
             appearance: CharacterAppearance {
                 first_name: "Alex".to_owned(),
                 last_name: "Rivera".to_owned(),
-                ped_model: 0x0000_0000_0000_1001,
+                // A Creator player body: the server only accepts listed characters.
+                ped_model: 0x682F_7549_0EDA_43FB,
                 hair_style: 2,
                 hair_color: 1,
                 beard_style: 0,
@@ -1919,6 +2090,10 @@ fn fas_c_rp_locked_character_persistence_and_shop_zone_gating() {
                 shoes_texture: 0,
                 accessories_drawable: 0,
                 accessories_texture: 0,
+                hat: 0,
+                glasses: 0,
+                undershirt: 0,
+                outfit: 0,
             },
         };
         alice.send_character_create(&create_req).unwrap();
@@ -2026,7 +2201,7 @@ fn fas_c_rp_locked_character_persistence_and_shop_zone_gating() {
             .find(|p| p.player_id == alice_id)
             .expect("alice in players_snapshot");
         assert_eq!(
-            alice_entry.ped_model, 0x0000_0000_0000_1001,
+            alice_entry.ped_model, 0x682F_7549_0EDA_43FB,
             "LocalState / SetModel must NOT bypass RP-locked character ped_model"
         );
 
@@ -2162,6 +2337,40 @@ fn fas_c_rp_locked_character_persistence_and_shop_zone_gating() {
             alice2
                 .get_state_bag(BagTarget::Player(alice2_id), CHARACTER_BAG_KEY)
                 .is_some()
+        );
+
+        // 3. Someone else joining under Alice's name (own key, no access to Alice's key file)
+        //    gets no character: saves follow the signed key, never the nickname.
+        let mut imposter = ClientTransport::new();
+        imposter.set_identity(PlayerIdentity::generate().unwrap());
+        imposter.connect(&addr2, "Alice", 0).unwrap();
+        let mut logs = vec![Vec::new(), Vec::new()];
+        assert!(pump_until(
+            &mut server2,
+            &mut [&mut alice2, &mut imposter],
+            &mut logs,
+            Duration::from_secs(2),
+            |_, cls, _| cls[1].status() == ConnectionStatus::Connected,
+        ));
+        let mut logs = vec![Vec::new(), Vec::new()];
+        let _ = pump_until(
+            &mut server2,
+            &mut [&mut alice2, &mut imposter],
+            &mut logs,
+            Duration::from_millis(400),
+            |_, _, _| false,
+        );
+        assert_ne!(imposter.local_player_id(), Some(alice2_id));
+        assert!(imposter.character().is_none() && !imposter.character_locked());
+        assert_eq!(alice2.status(), ConnectionStatus::Connected);
+        assert_eq!(alice2.character().unwrap().first_name, "Alex");
+        assert!(
+            imposter
+                .get_state_bag(
+                    BagTarget::Player(imposter.local_player_id().unwrap()),
+                    CHARACTER_BAG_KEY
+                )
+                .is_none()
         );
     }
 
@@ -3330,7 +3539,7 @@ fn security_audit_authority_snapback_quotas_doors_events_and_nat_immunity() {
         &mut [&mut alice, &mut bob],
         &mut logs,
         Duration::from_secs(2),
-        |srv, _, _| srv.world_state().door(0xD001).is_some_and(|d| d.locked)
+        |srv, _, _| srv.world_state().door_in_bucket(0, 0xD001).is_some_and(|d| d.locked)
     ));
     bob.send_door_state(&DoorState {
         door_hash: 0xD001,
@@ -3345,7 +3554,7 @@ fn security_audit_authority_snapback_quotas_doors_events_and_nat_immunity() {
         thread::sleep(Duration::from_millis(5));
     }
     assert!(
-        server.world_state().door(0xD001).unwrap().locked,
+        server.world_state().door_in_bucket(0, 0xD001).unwrap().locked,
         "Bob (>12m away) MUST NOT remotely unlock door 0xD001!"
     );
 
@@ -3598,7 +3807,7 @@ end)
             appearance: CharacterAppearance {
                 first_name: "Alice".to_owned(),
                 last_name: "Mercer".to_owned(),
-                ped_model: 0x00AA_BBCC_DDEE_FF11,
+                ped_model: 0x7993_ED5C_A897_8529,
                 hair_style: 9,
                 ..CharacterAppearance::default()
             },
@@ -3680,7 +3889,7 @@ end)
         .get(&alice_cta)
         .expect("Alice character persisted in SQLite WAL");
     assert_eq!(alice_reloaded.appearance.first_name, "Alice");
-    assert_eq!(alice_reloaded.appearance.ped_model, 0x00AA_BBCC_DDEE_FF11);
+    assert_eq!(alice_reloaded.appearance.ped_model, 0x7993_ED5C_A897_8529);
     assert_eq!(server2.character_store().len(), 202);
 
     let alice_econ = server2
@@ -4037,9 +4246,10 @@ end)
                 == Some(&BagValue::Str("spoofed_bag".to_owned()))
         },
     ));
+    // A refused write a resource could cause is reported to the hook but is no strike (1.0.0).
     assert!(matches!(
         server.state_bags().get(BagTarget::Global, "suspicious_strikes"),
-        Some(BagValue::Int(s)) if *s > 0
+        Some(BagValue::Int(s)) if *s >= 0
     ));
 
     alice.disconnect("done");
@@ -5214,6 +5424,15 @@ end)
     );
 
     // 4. P0-15 Server::kick() cleans up ALL subsystems + fires Lua `playerDropped`!
+    // Charlie stands next to his car first: a car whose owner has no position yet is handed to
+    // the nearest player on the next broadcast tick, so without this the owner check below
+    // races that tick.
+    charlie
+        .send_local_state(&PlayerState {
+            pos: [10.0, 11.0, 0.0],
+            ..PlayerState::default()
+        })
+        .unwrap();
     charlie
         .send_vehicle_state(&VehicleState {
             net_id: NetEntityId::NONE,
@@ -5864,10 +6083,7 @@ end, true)
             map.get("who"),
             Some(&ScriptValue::Int(i64::from(alice_id.raw())))
         );
-        assert_eq!(
-            map.get("item"),
-            Some(&ScriptValue::Str("latte".to_owned()))
-        );
+        assert_eq!(map.get("item"), Some(&ScriptValue::Str("latte".to_owned())));
         assert_eq!(
             map.get("res"),
             Some(&ScriptValue::Str("v2-int-test".to_owned()))
@@ -5892,9 +6108,9 @@ end, true)
             |_, _, _| false,
         );
         assert!(
-            !logs[0]
-                .iter()
-                .any(|e| matches!(e, ClientEvent::NetEvent { name, .. } if name == EVENT_RPC_RESPONSE)),
+            !logs[0].iter().any(
+                |e| matches!(e, ClientEvent::NetEvent { name, .. } if name == EVENT_RPC_RESPONSE)
+            ),
             "spoofed client __am:rpc:res must never be relayed"
         );
 
@@ -6135,7 +6351,9 @@ end, false)
             &mut [&mut alice, &mut bob],
             &mut logs,
             Duration::from_secs(3),
-            |_, cls, _| cls.iter().all(|c| c.status() == ConnectionStatus::Connected),
+            |_, cls, _| cls
+                .iter()
+                .all(|c| c.status() == ConnectionStatus::Connected),
         ));
         let alice_id = alice.local_player_id().unwrap();
         let bob_id = bob.local_player_id().unwrap();
@@ -6178,9 +6396,9 @@ end, false)
             &mut [&mut alice, &mut bob],
             &mut logs,
             Duration::from_secs(2),
-            |_, _, lg| lg[0]
-                .iter()
-                .any(|e| matches!(e, ClientEvent::NetEvent { name, .. } if name == "combat:give_weapon")),
+            |_, _, lg| lg[0].iter().any(
+                |e| matches!(e, ClientEvent::NetEvent { name, .. } if name == "combat:give_weapon")
+            ),
         ));
 
         // 2. Two pistol headshots (50 dmg each) kill Bob -> triggers DamageAck(lethal=true),
@@ -6224,11 +6442,15 @@ end, false)
             "lethal DamageAck must emit server-originated combat:kill_feed NetEvent"
         );
         assert_eq!(
-            server.state_bags().get(BagTarget::Global, "last_died_victim"),
+            server
+                .state_bags()
+                .get(BagTarget::Global, "last_died_victim"),
             Some(&BagValue::Int(i64::from(bob_id.raw())))
         );
         assert_eq!(
-            server.state_bags().get(BagTarget::Global, "last_died_killer"),
+            server
+                .state_bags()
+                .get(BagTarget::Global, "last_died_killer"),
             Some(&BagValue::Int(i64::from(alice_id.raw())))
         );
         assert_eq!(
@@ -6270,7 +6492,10 @@ end, false)
             }
             thread::sleep(Duration::from_millis(5));
         }
-        assert!(got_in_place_revive, "RevivePlayer must send in-place ServerRespawn");
+        assert!(
+            got_in_place_revive,
+            "RevivePlayer must send in-place ServerRespawn"
+        );
         assert!(!server.lag_comp().is_dead(bob_id));
         assert!((server.lag_comp().health(bob_id) - 95.0).abs() < 0.5);
         assert_eq!(
@@ -6557,10 +6782,7 @@ GlobalState.b5_prop_id = SpawnWorldProp(0x0000beef, 52.0, 60.0, 7.0, 0.0, {
             thread::sleep(Duration::from_millis(10));
         }
 
-        pers_prop_id = match server
-            .state_bags()
-            .get(BagTarget::Global, "pers_prop_id")
-        {
+        pers_prop_id = match server.state_bags().get(BagTarget::Global, "pers_prop_id") {
             Some(BagValue::Int(i)) => NetEntityId(*i as u32),
             other => panic!("expected pers_prop_id, got {other:?}"),
         };
@@ -7477,10 +7699,8 @@ fn audit_spoofed_same_ip_flood_does_not_starve_authenticated_session() {
 fn js_player_connecting_deferrals_and_server_info_and_orphan_mode() {
     use americasm_server::EntityOrphanMode;
 
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "larp_js_deferrals_meta_{}",
-        std::process::id()
-    ));
+    let tmp_dir =
+        std::env::temp_dir().join(format!("larp_js_deferrals_meta_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp_dir);
     let res_dir = tmp_dir.join("resources");
     let js_dir = res_dir.join("js_gate");
@@ -7613,9 +7833,7 @@ SetStateBag("global", "test:veh_net_id", nid, true)
         Duration::from_secs(2),
         |srv, _, _| srv.connecting_queue_len() == 1,
     ));
-    direct
-        .send_net_event("js_gate:admitVip", &[])
-        .unwrap();
+    direct.send_net_event("js_gate:admitVip", &[]).unwrap();
     assert!(pump_until(
         &mut server,
         &mut [&mut direct, &mut vip],
@@ -7653,10 +7871,11 @@ SetStateBag("global", "test:veh_net_id", nid, true)
         server.entity_authority().orphan_mode_of(veh_id),
         EntityOrphanMode::DeleteWhenNotRelevant
     );
-    let payload = americasm_scripting::encode_script_args(&[
-        americasm_scripting::ScriptValue::Int(i64::from(veh_id.raw())),
-    ])
-    .unwrap();
+    let payload =
+        americasm_scripting::encode_script_args(&[americasm_scripting::ScriptValue::Int(
+            i64::from(veh_id.raw()),
+        )])
+        .unwrap();
     direct
         .send_net_event("js_gate:markOrphanKeep", &payload)
         .unwrap();
@@ -7834,4 +8053,380 @@ fn audit_crash_grace_reconnect_admitted_when_server_full() {
         "crash-grace reconnect must be admitted at max_players (reason: {:?})",
         alice2.last_disconnect_reason()
     );
+}
+
+/// A client that sends at its own frame cadence (54 ms here, a 37 FPS game behind the 33 ms
+/// send gate) must not reach observers as a pulsing speed: the server relays its state as of
+/// each broadcast instant, so position over the snapshots' server time stays at the real speed.
+#[test]
+fn relay_resamples_sender_cadence_onto_server_snapshot_timeline() {
+    let cfg = ServerConfig {
+        bind: "127.0.0.1:0".to_owned(),
+        max_players: 8,
+        name: "Relay Timeline".to_owned(),
+        ..ServerConfig::default()
+    };
+    let mut server = Server::bind(cfg).expect("bind server");
+    let addr = server.local_addr().to_string();
+    let mut alice = ClientTransport::new();
+    let mut bob = ClientTransport::new();
+    alice
+        .connect(&addr, "Alice", 0x1111)
+        .expect("alice connect");
+    bob.connect(&addr, "Bob", 0x2222).expect("bob connect");
+    let mut logs = vec![Vec::new(), Vec::new()];
+    assert!(pump_until(
+        &mut server,
+        &mut [&mut alice, &mut bob],
+        &mut logs,
+        Duration::from_secs(3),
+        |srv, cls, _| srv.client_count() == 2
+            && cls
+                .iter()
+                .all(|c| c.status() == ConnectionStatus::Connected)
+    ));
+    let alice_id = alice.local_player_id().unwrap();
+
+    const SPEED: f32 = 5.0;
+    let start = Instant::now();
+    let mut next_send = start;
+    let mut seen: Vec<(u64, f32)> = Vec::new();
+    while start.elapsed() < Duration::from_millis(1600) {
+        let now = Instant::now();
+        if now >= next_send {
+            next_send += Duration::from_millis(54);
+            let t = now.saturating_duration_since(start).as_secs_f32();
+            let st = PlayerState {
+                pos: [SPEED * t, 0.0, 10.0],
+                vel: [SPEED, 0.0, 0.0],
+                heading: -std::f32::consts::FRAC_PI_2,
+                ped_model: 0x1111,
+                ..PlayerState::default()
+            };
+            alice.send_local_state(&st).unwrap();
+        }
+        server.step(Instant::now());
+        for c in [&mut alice, &mut bob] {
+            let _ = c.poll();
+        }
+        if let Some(rp) = bob.remote_player(alice_id)
+            && let (Some(ms), Some(st)) = (rp.newest_server_time_ms(), rp.latest_state())
+            && seen.last().is_none_or(|&(last_ms, _)| ms > last_ms)
+        {
+            seen.push((ms, st.pos[0]));
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    // Skip the first snapshots while the sender timeline settles.
+    let speeds: Vec<f32> = seen
+        .windows(2)
+        .skip(4)
+        .map(|w| (w[1].1 - w[0].1) / ((w[1].0 - w[0].0) as f32 / 1000.0))
+        .collect();
+    assert!(speeds.len() >= 15, "too few relayed snapshots: {seen:?}");
+    let mean = speeds.iter().sum::<f32>() / speeds.len() as f32;
+    let mean_abs_dev = speeds.iter().map(|s| (s - mean).abs()).sum::<f32>() / speeds.len() as f32;
+    // Relaying the latest state as-is alternates between ~3.4 and ~6.8 m/s here.
+    assert!(
+        (mean - SPEED).abs() < 0.5,
+        "mean relayed speed {mean} (speeds {speeds:?})"
+    );
+    assert!(
+        mean_abs_dev < 0.15 * SPEED,
+        "relayed speed pulses: mean abs dev {mean_abs_dev} m/s (speeds {speeds:?})"
+    );
+}
+
+/// `[characters]`: only listed characters are accepted, a locked group needs its permission,
+/// `game_characters = false` keeps the player bodies only, and clients get the rules.
+#[test]
+fn character_create_follows_the_characters_rules() {
+    use americasm_proto::ped_catalog::{
+        CHARACTER_RULES_BAG_KEY, PED_MODELS, PedGroup, decode_character_rules,
+    };
+    let story = PED_MODELS
+        .iter()
+        .find(|m| m.group == PedGroup::Story)
+        .expect("story characters listed")
+        .key;
+    let body = 0x682F_7549_0EDA_43FB_u64;
+
+    fn create(
+        server: &mut Server,
+        client: &mut ClientTransport,
+        model: u64,
+    ) -> americasm_proto::CharacterResult {
+        let _ = client.drain_world_events();
+        client
+            .send_character_create(&CharacterCreateRequest {
+                appearance: CharacterAppearance {
+                    first_name: "Rule".to_owned(),
+                    last_name: "Tester".to_owned(),
+                    ped_model: model,
+                    outfit: 0x1234_5678,
+                    ..CharacterAppearance::default()
+                },
+            })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            server.step(Instant::now());
+            client.poll();
+            for ev in client.drain_world_events() {
+                if let WorldSyncEvent::CharacterResult(res) = ev {
+                    return res;
+                }
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        panic!("no character result");
+    }
+    fn connect(server: &mut Server, name: &str) -> ClientTransport {
+        let addr = server.local_addr().to_string();
+        let mut c = ClientTransport::new();
+        c.connect(&addr, name, 0).unwrap();
+        let mut logs = vec![Vec::new()];
+        assert!(pump_until(
+            server,
+            &mut [&mut c],
+            &mut logs,
+            Duration::from_secs(2),
+            |_, cls, _| cls[0].status() == ConnectionStatus::Connected
+                && cls[0]
+                    .get_state_bag(BagTarget::Global, CHARACTER_RULES_BAG_KEY)
+                    .is_some(),
+        ));
+        c
+    }
+
+    // Story characters locked, game characters on.
+    let mut server = Server::bind(ServerConfig {
+        bind: "127.0.0.1:0".to_owned(),
+        enable_anticheat: false,
+        allow_loopback_admin: false,
+        locked_character_groups: vec![PedGroup::Story],
+        ..ServerConfig::default()
+    })
+    .expect("bind");
+    let mut alice = connect(&mut server, "Alice");
+    match alice.get_state_bag(BagTarget::Global, CHARACTER_RULES_BAG_KEY) {
+        Some(BagValue::Str(v)) => {
+            assert_eq!(decode_character_rules(v), (true, vec![PedGroup::Story]));
+        }
+        other => panic!("rules bag: {other:?}"),
+    }
+    let res = create(&mut server, &mut alice, 0x1234);
+    assert!(
+        !res.accepted && res.reason.contains("not available"),
+        "{res:?}"
+    );
+    let res = create(&mut server, &mut alice, story);
+    assert!(!res.accepted && res.reason.contains("locked"), "{res:?}");
+    let res = create(&mut server, &mut alice, body);
+    assert!(res.accepted, "{res:?}");
+    assert_eq!(alice.character().map(|c| c.outfit), Some(0x1234_5678));
+
+    // Player bodies only.
+    let mut server = Server::bind(ServerConfig {
+        bind: "127.0.0.1:0".to_owned(),
+        enable_anticheat: false,
+        allow_loopback_admin: false,
+        game_characters: false,
+        ..ServerConfig::default()
+    })
+    .expect("bind");
+    let mut bob = connect(&mut server, "Bob");
+    let res = create(&mut server, &mut bob, story);
+    assert!(
+        !res.accepted && res.reason.contains("player bodies"),
+        "{res:?}"
+    );
+    let res = create(&mut server, &mut bob, 0x7993_ED5C_A897_8529);
+    assert!(res.accepted, "{res:?}");
+}
+
+/// The Character Creator moves a new player to the Creator stage (thousands of metres from the
+/// spawn) and back. The anticheat must accept both moves with no snap-back; a player who already
+/// has a character must still be snapped back from the stage.
+#[test]
+fn creator_stage_moves_are_accepted_without_snap_back() {
+    let Some((stage, _)) = americasm_proto::CREATOR_STAGE else {
+        return;
+    };
+    let mut cfg = ServerConfig {
+        bind: "127.0.0.1:0".to_owned(),
+        tick_rate_hz: 50,
+        enable_anticheat: true,
+        allow_loopback_admin: false,
+        ..ServerConfig::default()
+    };
+    cfg.sanitize();
+    let mut server = Server::bind(cfg).unwrap();
+    let addr = server.local_addr().to_string();
+    let key = std::env::temp_dir().join(format!("larp_stage_{}.key", std::process::id()));
+    let _ = std::fs::remove_file(&key);
+    let mut alice = ClientTransport::new();
+    alice.load_or_create_identity(&key).unwrap();
+    alice.connect(&addr, "StageAlice", 0x51).unwrap();
+    let mut logs = vec![Vec::new()];
+    assert!(pump_until(
+        &mut server,
+        &mut [&mut alice],
+        &mut logs,
+        Duration::from_secs(2),
+        |_, cls, _| cls[0].status() == ConnectionStatus::Connected,
+    ));
+    let spawn = [stage[0] + 4000.0, stage[1] + 4000.0, 60.0];
+    let send = |c: &mut ClientTransport, pos: [f32; 3], seq: u32| {
+        c.send_local_state(&PlayerState {
+            pos,
+            seq,
+            ..PlayerState::default()
+        })
+        .unwrap();
+    };
+    let settle = |server: &mut Server, c: &mut ClientTransport| {
+        for _ in 0..10 {
+            server.step(Instant::now());
+            let _ = c.poll();
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    send(&mut alice, spawn, 1);
+    settle(&mut server, &mut alice);
+    thread::sleep(Duration::from_millis(120));
+    // The first position after the move still has the old height (seen live).
+    send(&mut alice, [stage[0], stage[1], spawn[2]], 2);
+    settle(&mut server, &mut alice);
+    assert!(
+        alice.drain_force_teleports().is_empty(),
+        "moving onto the Creator stage was snapped back"
+    );
+    thread::sleep(Duration::from_millis(120));
+    send(&mut alice, stage, 5);
+    settle(&mut server, &mut alice);
+    thread::sleep(Duration::from_millis(120));
+    send(&mut alice, [stage[0] + 0.2, stage[1], stage[2]], 6);
+    settle(&mut server, &mut alice);
+    thread::sleep(Duration::from_millis(120));
+    send(&mut alice, spawn, 7);
+    settle(&mut server, &mut alice);
+    assert!(
+        alice.drain_force_teleports().is_empty(),
+        "moving back off the Creator stage was snapped back"
+    );
+    let _ = std::fs::remove_file(&key);
+}
+
+/// After Create, the client moves the new character from the Creator stage to
+/// `NEW_CHARACTER_SPAWN` (outside the airport terminal). The anticheat must accept that move,
+/// including the first position that still carries the stage height, and the walk after it.
+#[test]
+fn new_character_lands_at_airport_without_snap_back() {
+    let (Some((stage, _)), Some((landing, _))) = (
+        americasm_proto::CREATOR_STAGE,
+        americasm_proto::NEW_CHARACTER_SPAWN,
+    ) else {
+        return;
+    };
+    assert!(
+        !americasm_proto::on_creator_stage(landing),
+        "the landing spot must be off the Creator stage"
+    );
+    let mut cfg = ServerConfig {
+        bind: "127.0.0.1:0".to_owned(),
+        tick_rate_hz: 50,
+        enable_anticheat: true,
+        allow_loopback_admin: false,
+        ..ServerConfig::default()
+    };
+    cfg.sanitize();
+    let mut server = Server::bind(cfg).unwrap();
+    let addr = server.local_addr().to_string();
+    let key = std::env::temp_dir().join(format!("larp_landing_{}.key", std::process::id()));
+    let _ = std::fs::remove_file(&key);
+    let mut alice = ClientTransport::new();
+    alice.load_or_create_identity(&key).unwrap();
+    alice.connect(&addr, "LandingAlice", 0x52).unwrap();
+    let mut logs = vec![Vec::new()];
+    assert!(pump_until(
+        &mut server,
+        &mut [&mut alice],
+        &mut logs,
+        Duration::from_secs(2),
+        |_, cls, _| cls[0].status() == ConnectionStatus::Connected,
+    ));
+    let spawn = [stage[0] + 4000.0, stage[1] + 4000.0, 60.0];
+    let send = |c: &mut ClientTransport, pos: [f32; 3], seq: u32| {
+        c.send_local_state(&PlayerState {
+            pos,
+            seq,
+            ..PlayerState::default()
+        })
+        .unwrap();
+    };
+    let settle = |server: &mut Server, c: &mut ClientTransport| {
+        for _ in 0..10 {
+            server.step(Instant::now());
+            let _ = c.poll();
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    send(&mut alice, spawn, 1);
+    settle(&mut server, &mut alice);
+    thread::sleep(Duration::from_millis(120));
+    send(&mut alice, stage, 2);
+    settle(&mut server, &mut alice);
+    let _ = alice.drain_world_events();
+    alice
+        .send_character_create(&CharacterCreateRequest {
+            appearance: CharacterAppearance {
+                first_name: "Landing".to_owned(),
+                last_name: "Tester".to_owned(),
+                ped_model: 0x7993_ED5C_A897_8529,
+                ..CharacterAppearance::default()
+            },
+        })
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut created = None;
+    while created.is_none() && Instant::now() < deadline {
+        server.step(Instant::now());
+        alice.poll();
+        for ev in alice.drain_world_events() {
+            if let WorldSyncEvent::CharacterResult(res) = ev {
+                created = Some(res);
+            }
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    let created = created.expect("no character result");
+    assert!(created.accepted, "{created:?}");
+    // The first position after the move still has the stage height (seen live on the stage).
+    send(&mut alice, [landing[0], landing[1], stage[2]], 3);
+    settle(&mut server, &mut alice);
+    thread::sleep(Duration::from_millis(120));
+    send(&mut alice, landing, 4);
+    settle(&mut server, &mut alice);
+    assert!(
+        alice.drain_force_teleports().is_empty(),
+        "landing at the airport after Create was snapped back"
+    );
+    // Walking away from the landing spot is normal movement.
+    thread::sleep(Duration::from_millis(6000));
+    for i in 0..5u8 {
+        thread::sleep(Duration::from_millis(200));
+        send(
+            &mut alice,
+            [landing[0] + f32::from(i + 1), landing[1], landing[2]],
+            5 + u32::from(i),
+        );
+        settle(&mut server, &mut alice);
+    }
+    assert!(
+        alice.drain_force_teleports().is_empty(),
+        "walking from the airport landing spot was snapped back"
+    );
+    let _ = std::fs::remove_file(&key);
 }

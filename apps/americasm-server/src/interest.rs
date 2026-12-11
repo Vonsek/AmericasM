@@ -472,7 +472,10 @@ impl SpatialHashGrid {
     /// Appends indices of all entities located in cells overlapping `radius_m` around `center`.
     pub fn query_radius(&self, center: [f32; 3], radius_m: f32, out: &mut Vec<usize>) {
         out.clear();
-        if !center[0].is_finite() || !center[1].is_finite() || !radius_m.is_finite() || radius_m < 0.0
+        if !center[0].is_finite()
+            || !center[1].is_finite()
+            || !radius_m.is_finite()
+            || radius_m < 0.0
         {
             return;
         }
@@ -749,7 +752,11 @@ mod tests {
         assert!(visible.iter().any(|e| e.entity_id == 140));
         assert!(visible.iter().any(|e| e.entity_id == 145));
         // Culled entities (>300m) MUST NOT be included.
-        assert!(!visible.iter().any(|e| e.entity_id >= 151 && e.entity_id <= 160));
+        assert!(
+            !visible
+                .iter()
+                .any(|e| e.entity_id >= 151 && e.entity_id <= 160)
+        );
         // First tick: every visible entity entered scope, none left.
         assert_eq!(delta1.entered.len(), 128);
         assert!(delta1.left.is_empty());
@@ -779,10 +786,19 @@ mod tests {
         ]);
 
         assert_eq!(election.zone_count(), 3);
-        assert_eq!(election.owner_for_pos([25.0, 25.0, 5.0], 0), Some(PlayerId(2)));
+        assert_eq!(
+            election.owner_for_pos([25.0, 25.0, 5.0], 0),
+            Some(PlayerId(2))
+        );
         assert!(election.is_zone_owner(PlayerId(2), [10.0, 20.0, 5.0], 0));
         assert!(!election.is_zone_owner(PlayerId(1), [10.0, 20.0, 5.0], 0));
-        assert_eq!(election.owner_for_pos([210.0, 15.0, 5.0], 0), Some(PlayerId(4)));
-        assert_eq!(election.owner_for_pos([10.0, 20.0, 5.0], 7), Some(PlayerId(5)));
+        assert_eq!(
+            election.owner_for_pos([210.0, 15.0, 5.0], 0),
+            Some(PlayerId(4))
+        );
+        assert_eq!(
+            election.owner_for_pos([10.0, 20.0, 5.0], 7),
+            Some(PlayerId(5))
+        );
     }
 }

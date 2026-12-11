@@ -1,0 +1,19 @@
+[resource]
+api_version = 2
+name = "americasm-mysql"
+version = "1.0.0"
+author = "AmericasM Core"
+description = "MySQL-style database API for converted FiveM resources: MySQL.query / single / scalar / insert / update / prepare / transaction (oxmysql style), MySQL.Async / MySQL.Sync (mysql-async style) and the oxmysql, mysql-async and ghmattimysql exports. MySQL-dialect statements run on the server's SQLite database in shared res_mysql__* tables. Converted resources that use MySQL import lib/MySQL.lua automatically."
+dependencies = []
+
+[capabilities]
+db = true
+
+[scripts]
+server = ["lib/MySQL.lua", "server/main.lua"]
+
+[exports]
+server = [
+    { name = "SelfTest", params = [], returns = "boolean", description = "Starts a round trip through a scratch table with every call shape; false while one is running. The console command mysqltest does the same." },
+    { name = "SelfTestResult", params = [], returns = "table?", description = "Result of the last self-test: { ok, checks, failures }." },
+]

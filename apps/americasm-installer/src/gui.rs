@@ -1,5 +1,10 @@
-//! Native Win32 Flat Industrial (Design #2) Setup Wizard, Silent GUI Launcher Splash,
-//! COM `IFileOpenDialog` / `IShellLinkW` wrappers, and parent console attachment for CLI mode.
+//! Native Win32 screens: Setup (install, update, repair, uninstall), the Play launcher window,
+//! Quick Play (saved servers and direct connect), COM `IFileOpenDialog` / `IShellLinkW` wrappers,
+//! and parent console attachment for CLI mode.
+//!
+//! Flat design: solid fills and 1px borders only, no gradients or glows. Every screen scales with
+//! the monitor's DPI, works with the keyboard (Tab, Enter, Esc, Space) and explains errors in
+//! plain words with a way to retry.
 //!
 //! All Win32/COM `unsafe` calls are strictly confined to this module behind safe Rust wrappers.
 
@@ -15,20 +20,20 @@ use std::ptr::{null, null_mut};
 use std::thread;
 
 use americasm_installer::{
-    AppDataLayout, ConnectTarget, FolderValidation, HubPingResult, HubServerEntry, HubTab,
-    LauncherConfig, PLAY_SHORTCUT_FILENAME, START_MENU_SUBDIR, ShortcutSpec, WizardAction,
+    AppDataLayout, ConnectTarget, FolderValidation, FriendlyError, HubPingResult, HubServerEntry,
+    HubTab, LauncherConfig, PLAY_SHORTCUT_FILENAME, START_MENU_SUBDIR, ShortcutSpec, WizardAction,
     WizardMode, WizardOutcome, WizardPage, WizardState, apply_ping_result,
-    auto_detect_install_dirs, build_game_launch_spec_with_appdata, build_shortcut_specs,
-    cleanup_stale_old_files, default_saved_path_file, ensure_setup_exe_in_target,
-    export_redacted_crash_bundle, filter_hub_servers, guard_installer_mp_write_path,
-    inspect_install, is_portable_mode_enabled, known_servers_path_for_target, load_hub_servers,
-    load_saved_install_path, mark_ping_offline, perform_signed_github_update_with_progress,
-    prepare_isolated_launch_dirs_with_appdata, probe_server_udp, read_appdata_launcher_config,
-    read_installed_version, read_launcher_config, record_hub_recent_connection,
-    register_americasm_url_protocol_hkcu, resolve_active_appdata_for_target,
-    resolve_release_pubkey, sanitize_direct_connect_addr, save_install_path,
-    set_hub_server_favorite, uninstall, write_appdata_launcher_config, write_launcher_config,
-    write_launcher_script,
+    auto_detect_install_dirs, backup_player_id, build_game_launch_spec_with_appdata,
+    build_shortcut_specs, cleanup_stale_old_files, default_saved_path_file,
+    export_redacted_crash_bundle, filter_hub_servers, friendly_error,
+    guard_installer_mp_write_path, inspect_install, is_portable_mode_enabled,
+    known_servers_path_for_target, launch_watch, load_hub_servers, load_saved_install_path,
+    mark_ping_offline, perform_signed_github_update_with_progress, player_id_key_path,
+    prepare_isolated_launch_dirs_with_appdata, probe_server_udp, program,
+    read_appdata_launcher_config, read_installed_version, read_launcher_config, read_player_id,
+    record_hub_recent_connection, resolve_active_appdata_for_target, resolve_release_pubkey,
+    restore_player_id, sanitize_direct_connect_addr, save_install_path, set_hub_server_favorite,
+    shortcut_belongs_to, uninstall, write_appdata_launcher_config, write_launcher_config,
 };
 use anyhow::{Context, Result};
 use windows::Win32::Foundation::HWND as WinHwnd;
@@ -43,41 +48,48 @@ use windows::Win32::UI::Shell::{
 };
 use windows::core::{HSTRING, Interface, PCWSTR};
 use windows_sys::Win32::Foundation::{
-    COLORREF, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    COLORREF, GlobalFree, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CLEARTYPE_QUALITY, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
-    CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, HBRUSH,
-    HFONT, InvalidateRect, LineTo, MoveToEx, PAINTSTRUCT, PS_SOLID, Polygon, Rectangle, SRCCOPY,
-    SelectObject, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
+    CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect,
+    GetTextExtentPoint32W, HBRUSH, HFONT, InvalidateRect, PAINTSTRUCT, PS_SOLID, Polygon,
+    Rectangle, SRCCOPY, ScreenToClient, SelectObject, SetBkColor, SetBkMode, SetTextColor,
+    TRANSPARENT,
 };
 use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_UNKNOWN, GetFileType};
 use windows_sys::Win32::System::Console::{
     ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
 };
+use windows_sys::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
-use windows_sys::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
+use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows_sys::Win32::UI::Controls::{EM_SETCUEBANNER, EM_SETSEL, WM_MOUSELEAVE};
+use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE,
-    VK_RETURN,
+    GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT,
+    TrackMouseEvent, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, DrawIconEx, EN_CHANGE,
-    GWLP_USERDATA, GetClientRect, GetMessageW, GetWindowLongPtrW, GetWindowTextLengthW,
-    GetWindowTextW, HICON, HMENU, IDC_ARROW, IDC_HAND, IMAGE_ICON, LR_SHARED, LoadCursorW,
-    LoadImageW, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SPI_GETWORKAREA, SW_HIDE,
-    SW_SHOW, SendMessageW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowTextW, ShowWindow,
-    SystemParametersInfoW, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE,
-    WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_NCCREATE, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_SETICON, WM_TIMER,
-    WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU,
-    WS_TABSTOP, WS_VISIBLE,
+    EN_KILLFOCUS, EN_SETFOCUS, GWLP_USERDATA, GetClientRect, GetMessageW, GetParent,
+    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, HICON, HMENU, HTCAPTION, HTCLIENT,
+    IDC_ARROW, IDC_HAND, IMAGE_ICON, KillTimer, LR_SHARED, LoadCursorW, LoadImageW, MSG,
+    MoveWindow, PostMessageW, PostQuitMessage, RegisterClassExW, SPI_GETWORKAREA, SW_HIDE, SW_SHOW,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageW, SetCursor, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW, TranslateMessage, WM_APP,
+    WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCCREATE, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_SETICON,
+    WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP,
+    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 
 // -----------------------------------------------------------------------------
-// Design #2: Flat Industrial Color Tokens (ZERO gradients, ZERO glow halos)
+// Color tokens (flat fills only: no gradients, no glow)
 // -----------------------------------------------------------------------------
 
 const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
@@ -94,9 +106,12 @@ const COL_BORDER_SUBTLE: COLORREF = rgb(35, 44, 58); // #232C3A
 const COL_TEXT_PRIMARY: COLORREF = rgb(240, 244, 248); // #F0F4F8
 const COL_TEXT_SECONDARY: COLORREF = rgb(154, 176, 196); // #9AB0C4
 const COL_TEXT_MUTED: COLORREF = rgb(107, 126, 145); // #6B7E91
-const COL_ACCENT_PLAY: COLORREF = rgb(91, 142, 28); // #5B8E1C
-const COL_ACCENT_PLAY_HOVER: COLORREF = rgb(107, 163, 34); // #6BA322
-const COL_ACCENT_PLAY_PRESS: COLORREF = rgb(75, 119, 22); // #4B7716
+// Button fill: #F0F4F8 text on it is 4.6:1. Hover and pressed go darker so the label stays readable.
+const COL_ACCENT_PLAY: COLORREF = rgb(76, 122, 23); // #4C7A17
+const COL_ACCENT_PLAY_HOVER: COLORREF = rgb(63, 101, 19); // #3F6513
+const COL_ACCENT_PLAY_PRESS: COLORREF = rgb(55, 88, 17); // #375811
+// Logo and accent-strip green; never behind text.
+const COL_ACCENT_BRAND: COLORREF = rgb(91, 142, 28); // #5B8E1C
 const COL_ACCENT_BLUE: COLORREF = rgb(76, 163, 232); // #4CA3E8
 const COL_STATUS_OK: COLORREF = rgb(56, 178, 97); // #38B261
 const COL_STATUS_WARN: COLORREF = rgb(224, 163, 38); // #E0A326
@@ -113,8 +128,21 @@ const DT_VCENTER: u32 = 0x0000_0004;
 const DT_WORDBREAK: u32 = 0x0000_0010;
 const DT_SINGLELINE: u32 = 0x0000_0020;
 const DT_NOPREFIX: u32 = 0x0000_0800;
+const DT_EDITCONTROL: u32 = 0x0000_2000;
+const DT_PATH_ELLIPSIS: u32 = 0x0000_4000;
 const DT_END_ELLIPSIS: u32 = 0x0000_8000;
 const ES_AUTOHSCROLL: u32 = 0x0080;
+const CF_UNICODETEXT_FORMAT: u32 = 13;
+const CS_DBLCLKS_STYLE: u32 = 0x0008;
+
+/// Windows' built-in icon font (Windows 10 and 11): crisp, anti-aliased glyphs at any DPI.
+const ICON_FONT_FACE: &str = "Segoe MDL2 Assets";
+const ICON_CHECK: &str = "\u{E73E}";
+const ICON_STAR: &str = "\u{E734}";
+const ICON_STAR_FILL: &str = "\u{E735}";
+const ICON_COMPLETED: &str = "\u{E930}";
+const ICON_ERROR: &str = "\u{E783}";
+const ICON_SEARCH: &str = "\u{E721}";
 
 const WM_APP_WORKER_EVENT: u32 = WM_APP + 1;
 const TIMER_SMOOTH_PROGRESS: usize = 1;
@@ -127,7 +155,9 @@ const EDIT_PATH_ID: i32 = 1001;
 /// Attaches to the parent console ONLY when standard output/error are NOT already redirected
 /// (e.g. piped by scripts or `Command::output()`) so interactive terminal CLI invocations print
 /// cleanly while double-clicking `AmericasM-Setup.exe` or `--launch` opens ZERO console window.
-pub fn attach_parent_console_if_needed() {
+/// Returns `true` when output reaches a console or a pipe: started from a terminal or a script,
+/// not from Explorer or Settings.
+pub fn attach_parent_console_if_needed() -> bool {
     unsafe {
         let out_h = GetStdHandle(STD_OUTPUT_HANDLE);
         let err_h = GetStdHandle(STD_ERROR_HANDLE);
@@ -138,8 +168,9 @@ pub fn attach_parent_console_if_needed() {
             && err_h != INVALID_HANDLE_VALUE
             && GetFileType(err_h) != FILE_TYPE_UNKNOWN;
         if !out_redirected && !err_redirected {
-            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+            return AttachConsole(ATTACH_PARENT_PROCESS) != 0;
         }
+        true
     }
 }
 
@@ -196,6 +227,35 @@ fn pick_folder_modern(owner: HWND, initial_dir: Option<&Path>) -> Option<PathBuf
     }
 }
 
+/// Asks for one file with the Windows file dialog.
+fn pick_file_modern(owner: HWND, title: &str) -> Option<PathBuf> {
+    let _com = ComGuard::init();
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let opts = dialog.GetOptions().ok()?;
+        dialog
+            .SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)
+            .ok()?;
+        let title = HSTRING::from(title);
+        let _ = dialog.SetTitle(PCWSTR(title.as_ptr()));
+        if let Some(desk) = known_desktop_dir() {
+            let dir_h = HSTRING::from(desk.as_os_str());
+            if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&dir_h, None) {
+                let _ = dialog.SetFolder(&item);
+            }
+        }
+        if dialog.Show(Some(WinHwnd(owner))).is_err() {
+            return None;
+        }
+        let result = dialog.GetResult().ok()?;
+        let pwstr = result.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let text = pwstr.to_string().ok();
+        CoTaskMemFree(Some(pwstr.as_ptr().cast()));
+        text.map(PathBuf::from).filter(|p| p.is_file())
+    }
+}
+
 fn known_desktop_dir() -> Option<PathBuf> {
     unsafe {
         let pwstr = SHGetKnownFolderPath(&FOLDERID_Desktop, KF_FLAG_DEFAULT, None).ok()?;
@@ -249,14 +309,44 @@ fn create_windows_shortcut(spec: &ShortcutSpec) -> Result<()> {
     Ok(())
 }
 
-fn remove_user_shortcuts() {
+/// Points the Desktop and Start menu shortcuts of the install in `target_dir` at
+/// `AmericasM.exe` (earlier versions started `AmericasM-Setup.exe`). Only shortcuts that already
+/// start this folder are rewritten; none are added. Returns how many were written.
+pub fn refresh_own_shortcuts(target_dir: &Path) -> usize {
+    let all = americasm_installer::InstallOptions {
+        create_desktop_shortcut: true,
+        create_start_menu_shortcut: true,
+        ..americasm_installer::InstallOptions::default()
+    };
+    build_shortcut_specs(
+        target_dir,
+        &all,
+        known_desktop_dir().as_deref(),
+        known_start_menu_programs_dir().as_deref(),
+    )
+    .iter()
+    .filter(|s| shortcut_belongs_to(&s.link_path, target_dir))
+    .filter(|s| create_windows_shortcut(s).is_ok())
+    .count()
+}
+
+/// Removes the Desktop and Start menu shortcuts of the install in `target_dir`. Shortcuts that
+/// start another AmericasM install are left alone.
+pub fn remove_user_shortcuts(target_dir: &Path) {
     if let Some(desktop) = known_desktop_dir() {
-        let _ = std::fs::remove_file(desktop.join(PLAY_SHORTCUT_FILENAME));
+        let link = desktop.join(PLAY_SHORTCUT_FILENAME);
+        if shortcut_belongs_to(&link, target_dir) {
+            let _ = std::fs::remove_file(link);
+        }
     }
     if let Some(programs) = known_start_menu_programs_dir() {
         let dir = programs.join(START_MENU_SUBDIR);
-        let _ = std::fs::remove_file(dir.join(PLAY_SHORTCUT_FILENAME));
-        let _ = std::fs::remove_dir(&dir);
+        let link = dir.join(PLAY_SHORTCUT_FILENAME);
+        if shortcut_belongs_to(&link, target_dir) {
+            let _ = std::fs::remove_file(link);
+            // Only removed when empty.
+            let _ = std::fs::remove_dir(&dir);
+        }
     }
 }
 
@@ -264,10 +354,105 @@ fn remove_user_shortcuts() {
 // Silent Game Spawner (Zero Console Flash, LARP_MP=0, Isolated data-mp\)
 // -----------------------------------------------------------------------------
 
-/// Spawns `larp.exe run <game_exe> --execute -- -skipToIIS` silently with `LARP_MP=0`,
-/// `AMERICASM_MP=1`, `CTA_MP=1`, and isolated `data-mp\` — zero terminal flash.
-pub fn spawn_game_silent(target_dir: &Path) -> Result<()> {
-    spawn_game_silent_with_server(target_dir, None)
+/// The game of this folder already runs: the launcher switched to its window instead of
+/// starting a second copy.
+#[derive(Debug)]
+pub struct GameAlreadyRunning;
+
+impl std::fmt::Display for GameAlreadyRunning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The game is already running.")
+    }
+}
+
+impl std::error::Error for GameAlreadyRunning {}
+
+/// `true` when two program paths name the same file (case and slashes ignored).
+fn same_program_path(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| {
+        std::fs::canonicalize(p)
+            .unwrap_or_else(|_| p.to_path_buf())
+            .to_string_lossy()
+            .trim_start_matches(r"\\?\")
+            .replace('/', "\\")
+            .to_lowercase()
+    };
+    norm(a) == norm(b)
+}
+
+/// A visible top-level window of a running `exe` (the same file), if there is one.
+fn running_program_window(exe: &Path) -> Option<HWND> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowThreadProcessId, IsWindowVisible,
+    };
+
+    struct Search<'a> {
+        exe: &'a Path,
+        own_pid: u32,
+        found: HWND,
+    }
+    unsafe extern "system" fn each(hwnd: HWND, lparam: LPARAM) -> windows_sys::core::BOOL {
+        let search = unsafe { &mut *(lparam as *mut Search) };
+        if unsafe { IsWindowVisible(hwnd) } == 0 {
+            return 1;
+        }
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, &raw mut pid) };
+        if pid == 0 || pid == search.own_pid {
+            return 1;
+        }
+        let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if process.is_null() {
+            return 1;
+        }
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = unsafe {
+            QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &raw mut len)
+        };
+        unsafe { CloseHandle(process) };
+        if ok != 0 {
+            let path = PathBuf::from(String::from_utf16_lossy(&buf[..len as usize]));
+            if same_program_path(&path, search.exe) {
+                search.found = hwnd;
+                return 0;
+            }
+        }
+        1
+    }
+
+    let mut search = Search {
+        exe,
+        own_pid: std::process::id(),
+        found: null_mut(),
+    };
+    unsafe { EnumWindows(Some(each), (&raw mut search) as LPARAM) };
+    (!search.found.is_null()).then_some(search.found)
+}
+
+/// Shows `hwnd` (restored if minimised) in front of other windows.
+fn bring_to_front(hwnd: HWND) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, SW_RESTORE, SetForegroundWindow};
+    unsafe {
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
+        SetForegroundWindow(hwnd);
+    }
+}
+
+/// A game the launcher started: its process, the multiplayer data folder where the mod reports
+/// how far the start got, and the log that gets the game's output.
+pub struct LaunchedGame {
+    pub child: std::process::Child,
+    pub data_dir: Option<PathBuf>,
+    pub log_file: PathBuf,
+    pub started: std::time::SystemTime,
 }
 
 /// Spawns `larp.exe` silently with optional `AMERICASM_SERVER` forwarded from a validated
@@ -275,7 +460,7 @@ pub fn spawn_game_silent(target_dir: &Path) -> Result<()> {
 pub fn spawn_game_silent_with_server(
     target_dir: &Path,
     connect_target: Option<&ConnectTarget>,
-) -> Result<()> {
+) -> Result<LaunchedGame> {
     let series_s = read_launcher_config(target_dir)
         .map(|c| c.series_s_mode)
         .unwrap_or(false);
@@ -283,14 +468,41 @@ pub fn spawn_game_silent_with_server(
 }
 
 /// Spawns `larp.exe` silently with optional `AMERICASM_SERVER` and optional Series S Mode
-/// (`LARP_SERIES_S=1`, `AMERICASM_SERIES_S=1`), strictly isolated in `data-mp\`.
+/// (`--console series-s`, else `--console series-x`), strictly isolated in `data-mp\`.
 pub fn spawn_game_silent_with_options(
     target_dir: &Path,
     connect_target: Option<&ConnectTarget>,
     series_s_mode: bool,
-) -> Result<()> {
+) -> Result<LaunchedGame> {
     let appdata = resolve_active_appdata_for_target(target_dir, connect_target.is_some());
     spawn_game_silent_with_appdata(target_dir, connect_target, series_s_mode, appdata.as_ref())
+}
+
+/// Release key given with `--pubkey` for this run, used by the check before every launch.
+static LAUNCH_PUBKEY_OVERRIDE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Records the `--pubkey` of this run for the launch check.
+pub fn set_launch_pubkey_override(pubkey: Option<&str>) {
+    if let Some(pk) = pubkey.map(str::trim).filter(|s| !s.is_empty()) {
+        let _ = LAUNCH_PUBKEY_OVERRIDE.set(pk.to_owned());
+    }
+}
+
+/// Before a launch: the files the game will load must match the installed release signatures
+/// (`verify_installed_release`). A mismatch refuses the launch and points to Repair, unless the
+/// developer switch `AMERICASM_ALLOW_UNVERIFIED_LAUNCH=1` is set.
+fn check_installed_files_before_launch(target_dir: &Path) -> Result<()> {
+    if americasm_installer::unverified_launch_allowed() {
+        return Ok(());
+    }
+    // An update cut short is finished or undone first; if that fails, the check below refuses.
+    let _ = americasm_installer::recover_interrupted_update(target_dir);
+    let pubkey = resolve_release_pubkey(LAUNCH_PUBKEY_OVERRIDE.get().map(String::as_str))
+        .context("invalid Ed25519 release public key")?;
+    americasm_installer::verify_installed_release(target_dir, &pubkey).map_err(|e| {
+        anyhow::anyhow!("{e}. Open Setup and choose Repair to download a fresh copy.")
+    })?;
+    Ok(())
 }
 
 /// Spawns `larp.exe` silently with an explicit optional [`AppDataLayout`] (used by Quick-Play Hub
@@ -301,7 +513,8 @@ pub fn spawn_game_silent_with_appdata(
     connect_target: Option<&ConnectTarget>,
     series_s_mode: bool,
     appdata_layout: Option<&AppDataLayout>,
-) -> Result<()> {
+) -> Result<LaunchedGame> {
+    check_installed_files_before_launch(target_dir)?;
     let spec = build_game_launch_spec_with_appdata(
         target_dir,
         connect_target,
@@ -309,6 +522,11 @@ pub fn spawn_game_silent_with_appdata(
         appdata_layout,
     )
     .context("prepare isolated MP launch spec")?;
+    // A second copy of the game would fight the first over its files: switch to the running one.
+    if let Some(window) = running_program_window(&spec.larp_exe) {
+        bring_to_front(window);
+        return Err(GameAlreadyRunning.into());
+    }
     prepare_isolated_launch_dirs_with_appdata(target_dir, appdata_layout)
         .context("prepare isolated data-mp directories")?;
 
@@ -323,9 +541,10 @@ pub fn spawn_game_silent_with_appdata(
     let mut cmd = Command::new(&spec.larp_exe);
     cmd.current_dir(&spec.working_dir);
     cmd.args(&spec.args);
-    // Strip any inherited LARP_* variables so SP settings never leak into MP.
+    // Strip inherited LARP_* variables (SP settings never leak into MP) and a stray host-UI flag
+    // (it would switch AmericasM off).
     for (k, _) in std::env::vars() {
-        if k.to_ascii_uppercase().starts_with("LARP_") {
+        if americasm_installer::wizard::is_inherited_env_to_strip(&k) {
             cmd.env_remove(&k);
         }
     }
@@ -337,9 +556,16 @@ pub fn spawn_game_silent_with_appdata(
     cmd.stderr(Stdio::from(log_err));
     cmd.creation_flags(CREATE_NO_WINDOW);
 
-    cmd.spawn()
+    let started = std::time::SystemTime::now();
+    let child = cmd
+        .spawn()
         .with_context(|| format!("launch '{}'", spec.larp_exe.display()))?;
-    Ok(())
+    Ok(LaunchedGame {
+        child,
+        data_dir: spec.env.get("AMERICASM_DATA_DIR").map(PathBuf::from),
+        log_file: spec.log_file,
+        started,
+    })
 }
 
 // -----------------------------------------------------------------------------
@@ -373,8 +599,24 @@ fn mk_rect(x: i32, y: i32, w: i32, h: i32) -> RECT {
     }
 }
 
+fn inflate(r: &RECT, d: i32) -> RECT {
+    RECT {
+        left: r.left - d,
+        top: r.top - d,
+        right: r.right + d,
+        bottom: r.bottom + d,
+    }
+}
+
 fn pt_in_rect(r: &RECT, x: i32, y: i32) -> bool {
     x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
+fn lparam_point(lparam: LPARAM) -> (i32, i32) {
+    (
+        (lparam & 0xFFFF) as i16 as i32,
+        ((lparam >> 16) & 0xFFFF) as i16 as i32,
+    )
 }
 
 unsafe fn apply_dark_titlebar(hwnd: HWND) {
@@ -413,13 +655,138 @@ unsafe fn load_app_icon(hinstance: *mut core::ffi::c_void, size: i32) -> HICON {
     unsafe { LoadImageW(hinstance, icon_id, IMAGE_ICON, size, size, LR_SHARED) as HICON }
 }
 
+/// Outer window size for a client area of `w`×`h` logical pixels at `dpi`.
+fn outer_window_size(w: i32, h: i32, style: u32, dpi: u32) -> (i32, i32) {
+    let mut r = mk_rect(0, 0, scale(w, dpi), scale(h, dpi));
+    unsafe {
+        AdjustWindowRectExForDpi(&raw mut r, style, 0, 0, dpi);
+    }
+    (r.right - r.left, r.bottom - r.top)
+}
+
+/// Top-left corner that centers a `w`×`h` window in the primary work area.
+fn centered_origin(w: i32, h: i32) -> (i32, i32) {
+    let mut work = mk_rect(0, 0, 1920, 1080);
+    unsafe {
+        let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut work).cast(), 0);
+    }
+    (
+        work.left + ((work.right - work.left) - w).max(0) / 2,
+        work.top + ((work.bottom - work.top) - h).max(0) / 2,
+    )
+}
+
+/// Moves a window to the rectangle Windows suggests in `WM_DPICHANGED`.
+unsafe fn apply_suggested_rect(hwnd: HWND, lparam: LPARAM) {
+    if lparam == 0 {
+        return;
+    }
+    let r = unsafe { &*(lparam as *const RECT) };
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            null_mut(),
+            r.left,
+            r.top,
+            r.right - r.left,
+            r.bottom - r.top,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// Resizes a freshly created window when it landed on a monitor whose DPI differs from the
+/// system DPI used to size it.
+unsafe fn fit_window_to_dpi(hwnd: HWND, client_w: i32, client_h: i32, style: u32, dpi: u32) {
+    let (w, h) = outer_window_size(client_w, client_h, style, dpi);
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            null_mut(),
+            0,
+            0,
+            w,
+            h,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE,
+        );
+    }
+}
+
+/// Runs the message loop for one top-level window. Tab, Enter and Escape typed into a child
+/// edit box go to the window itself, so the keyboard works the same everywhere; Ctrl+A selects
+/// all text in an edit box. `arrow_child` also forwards Up/Down from that edit box.
+unsafe fn run_window_loop(main: HWND, arrow_child: HWND) {
+    let mut msg: MSG = unsafe { std::mem::zeroed() };
+    unsafe {
+        while GetMessageW(&raw mut msg, null_mut(), 0, 0) > 0 {
+            if !msg.hwnd.is_null() && msg.hwnd != main && GetParent(msg.hwnd) == main {
+                if msg.message == WM_KEYDOWN
+                    && msg.wParam == usize::from(b'A')
+                    && GetKeyState(i32::from(VK_CONTROL)) < 0
+                {
+                    SendMessageW(msg.hwnd, EM_SETSEL, 0, -1);
+                    continue;
+                }
+                if msg.message == WM_CHAR && msg.wParam == 1 {
+                    // Ctrl+A character: already handled above; swallow it so the edit doesn't beep.
+                    continue;
+                }
+                let forward = match msg.message {
+                    WM_KEYDOWN => {
+                        let vk = msg.wParam as u16;
+                        matches!(vk, VK_TAB | VK_RETURN | VK_ESCAPE)
+                            || (msg.hwnd == arrow_child && matches!(vk, VK_UP | VK_DOWN))
+                    }
+                    WM_CHAR => matches!(msg.wParam, 9 | 13 | 27),
+                    _ => false,
+                };
+                if forward {
+                    msg.hwnd = main;
+                }
+            }
+            TranslateMessage(&raw const msg);
+            DispatchMessageW(&raw const msg);
+        }
+    }
+}
+
+/// Puts `text` on the clipboard. Returns `false` when the clipboard is busy.
+fn copy_text_to_clipboard(owner: HWND, text: &str) -> bool {
+    let wide = to_wide(text);
+    unsafe {
+        if OpenClipboard(owner) == 0 {
+            return false;
+        }
+        EmptyClipboard();
+        let mut ok = false;
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, wide.len() * std::mem::size_of::<u16>());
+        if !hmem.is_null() {
+            let dst = GlobalLock(hmem).cast::<u16>();
+            if !dst.is_null() {
+                std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+                GlobalUnlock(hmem);
+                ok = !SetClipboardData(CF_UNICODETEXT_FORMAT, hmem).is_null();
+            }
+            if !ok {
+                GlobalFree(hmem);
+            }
+        }
+        CloseClipboard();
+        ok
+    }
+}
+
 struct FontSet {
     title: HFONT,
     section: HFONT,
     body: HFONT,
     body_bold: HFONT,
+    small: HFONT,
     micro: HFONT,
     mono: HFONT,
+    icon_small: HFONT,
+    icon: HFONT,
+    icon_large: HFONT,
 }
 
 impl FontSet {
@@ -446,12 +813,16 @@ impl FontSet {
             }
         };
         Self {
-            title: make("Segoe UI", 19, 700),
-            section: make("Segoe UI", 14, 700),
+            title: make("Segoe UI", 21, 600),
+            section: make("Segoe UI", 15, 600),
             body: make("Segoe UI", 13, 400),
             body_bold: make("Segoe UI", 13, 600),
+            small: make("Segoe UI", 12, 400),
             micro: make("Segoe UI", 11, 700),
             mono: make("Consolas", 12, 400),
+            icon_small: make(ICON_FONT_FACE, 11, 400),
+            icon: make(ICON_FONT_FACE, 15, 400),
+            icon_large: make(ICON_FONT_FACE, 40, 400),
         }
     }
 }
@@ -463,8 +834,12 @@ impl Drop for FontSet {
             self.section,
             self.body,
             self.body_bold,
+            self.small,
             self.micro,
             self.mono,
+            self.icon_small,
+            self.icon,
+            self.icon_large,
         ] {
             if !f.is_null() {
                 unsafe { DeleteObject(f) };
@@ -481,12 +856,7 @@ unsafe fn fill_solid(hdc: *mut core::ffi::c_void, r: &RECT, col: COLORREF) {
     }
 }
 
-unsafe fn draw_flat_box(
-    hdc: *mut core::ffi::c_void,
-    r: &RECT,
-    fill: COLORREF,
-    border: COLORREF,
-) {
+unsafe fn draw_flat_box(hdc: *mut core::ffi::c_void, r: &RECT, fill: COLORREF, border: COLORREF) {
     unsafe {
         let br = CreateSolidBrush(fill);
         let pen = CreatePen(PS_SOLID, 1, border);
@@ -500,15 +870,22 @@ unsafe fn draw_flat_box(
     }
 }
 
-unsafe fn draw_hline(hdc: *mut core::ffi::c_void, x1: i32, x2: i32, y: i32, col: COLORREF) {
+/// Draws a `t`-pixel outline (no fill) inside `r`.
+unsafe fn draw_frame(hdc: *mut core::ffi::c_void, r: &RECT, col: COLORREF, t: i32) {
     unsafe {
-        let pen = CreatePen(PS_SOLID, 1, col);
-        let old = SelectObject(hdc, pen);
-        MoveToEx(hdc, x1, y, null_mut());
-        LineTo(hdc, x2, y);
-        SelectObject(hdc, old);
-        DeleteObject(pen);
+        fill_solid(hdc, &mk_rect(r.left, r.top, r.right - r.left, t), col);
+        fill_solid(
+            hdc,
+            &mk_rect(r.left, r.bottom - t, r.right - r.left, t),
+            col,
+        );
+        fill_solid(hdc, &mk_rect(r.left, r.top, t, r.bottom - r.top), col);
+        fill_solid(hdc, &mk_rect(r.right - t, r.top, t, r.bottom - r.top), col);
     }
+}
+
+unsafe fn draw_hline(hdc: *mut core::ffi::c_void, x1: i32, x2: i32, y: i32, col: COLORREF) {
+    unsafe { fill_solid(hdc, &mk_rect(x1, y, x2 - x1, 1), col) };
 }
 
 unsafe fn draw_text(
@@ -524,19 +901,30 @@ unsafe fn draw_text(
         SetBkMode(hdc, TRANSPARENT as i32);
         SetTextColor(hdc, color);
         let w = to_wide(text);
-        DrawTextW(hdc, w.as_ptr(), (w.len() - 1) as i32, &raw mut rect, flags | DT_NOPREFIX);
+        DrawTextW(
+            hdc,
+            w.as_ptr(),
+            (w.len() - 1) as i32,
+            &raw mut rect,
+            flags | DT_NOPREFIX,
+        );
         SelectObject(hdc, old_font);
     }
 }
 
-/// Draws the crisp Flat Industrial geometric "A" emblem directly if no icon handle is loaded.
-unsafe fn draw_brand_mark(
-    hdc: *mut core::ffi::c_void,
-    icon: HICON,
-    x: i32,
-    y: i32,
-    size: i32,
-) {
+unsafe fn measure_text(hdc: *mut core::ffi::c_void, font: HFONT, text: &str) -> i32 {
+    unsafe {
+        let old_font = SelectObject(hdc, font);
+        let w = to_wide(text);
+        let mut size = SIZE { cx: 0, cy: 0 };
+        GetTextExtentPoint32W(hdc, w.as_ptr(), (w.len() - 1) as i32, &raw mut size);
+        SelectObject(hdc, old_font);
+        size.cx
+    }
+}
+
+/// Draws the app icon, or a flat "A" emblem when no icon resource is available.
+unsafe fn draw_brand_mark(hdc: *mut core::ffi::c_void, icon: HICON, x: i32, y: i32, size: i32) {
     if !icon.is_null() {
         unsafe {
             DrawIconEx(hdc, x, y, icon, size, size, 0, null_mut(), 0x0003);
@@ -547,7 +935,7 @@ unsafe fn draw_brand_mark(
     unsafe {
         draw_flat_box(hdc, &box_r, COL_BG_INSET, COL_BORDER);
         let bar = mk_rect(x + 1, y + 1, size - 2, (size / 7).max(2));
-        fill_solid(hdc, &bar, COL_ACCENT_PLAY);
+        fill_solid(hdc, &bar, COL_ACCENT_BRAND);
         let pts = [
             POINT {
                 x: x + size / 2,
@@ -574,17 +962,277 @@ unsafe fn draw_brand_mark(
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BtnKind {
+    Primary,
+    Secondary,
+    Danger,
+    Ghost,
+}
+
+#[derive(Clone, Copy, Default)]
+struct BtnState {
+    hovered: bool,
+    pressed: bool,
+    focused: bool,
+    disabled: bool,
+}
+
+unsafe fn button_width(
+    hdc: *mut core::ffi::c_void,
+    fonts: &FontSet,
+    label: &str,
+    kind: BtnKind,
+    dpi: u32,
+) -> i32 {
+    let text_w = unsafe { measure_text(hdc, fonts.body_bold, label) };
+    if kind == BtnKind::Ghost {
+        text_w + scale(24, dpi)
+    } else {
+        (text_w + scale(36, dpi)).max(scale(96, dpi))
+    }
+}
+
+unsafe fn paint_button(
+    hdc: *mut core::ffi::c_void,
+    fonts: &FontSet,
+    dpi: u32,
+    r: &RECT,
+    label: &str,
+    kind: BtnKind,
+    st: BtnState,
+) {
+    let (fill, border, text) = if st.disabled {
+        (Some(COL_BG_INSET), COL_BORDER_SUBTLE, COL_TEXT_MUTED)
+    } else {
+        match kind {
+            BtnKind::Primary => {
+                let f = if st.pressed {
+                    COL_ACCENT_PLAY_PRESS
+                } else if st.hovered {
+                    COL_ACCENT_PLAY_HOVER
+                } else {
+                    COL_ACCENT_PLAY
+                };
+                (Some(f), f, COL_TEXT_PRIMARY)
+            }
+            BtnKind::Danger => {
+                let f = if st.hovered || st.pressed {
+                    COL_STATUS_DANGER_HOVER
+                } else {
+                    COL_STATUS_DANGER
+                };
+                (Some(f), f, COL_TEXT_PRIMARY)
+            }
+            BtnKind::Secondary => {
+                let f = if st.pressed {
+                    COL_BG_INSET
+                } else if st.hovered {
+                    COL_BG_SURFACE_HOVER
+                } else {
+                    COL_BG_SURFACE
+                };
+                let b = if st.hovered {
+                    COL_TEXT_MUTED
+                } else {
+                    COL_BORDER
+                };
+                (Some(f), b, COL_TEXT_PRIMARY)
+            }
+            BtnKind::Ghost => {
+                if st.hovered || st.pressed {
+                    (
+                        Some(COL_BG_SURFACE_HOVER),
+                        COL_BG_SURFACE_HOVER,
+                        COL_TEXT_PRIMARY,
+                    )
+                } else {
+                    (None, COL_BORDER, COL_ACCENT_BLUE)
+                }
+            }
+        }
+    };
+    unsafe {
+        if let Some(fill) = fill {
+            draw_flat_box(hdc, r, fill, border);
+        }
+        draw_text(
+            hdc,
+            fonts.body_bold,
+            text,
+            label,
+            *r,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
+        if st.focused {
+            draw_frame(hdc, &inflate(r, scale(3, dpi)), COL_ACCENT_BLUE, 1);
+        }
+    }
+}
+
+/// Square checkbox; returns its rectangle.
+unsafe fn paint_checkbox(
+    hdc: *mut core::ffi::c_void,
+    fonts: &FontSet,
+    dpi: u32,
+    x: i32,
+    cy: i32,
+    checked: bool,
+    hovered: bool,
+) -> RECT {
+    let sz = scale(18, dpi);
+    let r = mk_rect(x, cy - sz / 2, sz, sz);
+    unsafe {
+        if checked {
+            draw_flat_box(hdc, &r, COL_ACCENT_BLUE, COL_ACCENT_BLUE);
+            draw_text(
+                hdc,
+                fonts.icon_small,
+                COL_BG_INSET,
+                ICON_CHECK,
+                r,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+        } else {
+            draw_flat_box(
+                hdc,
+                &r,
+                COL_BG_INSET,
+                if hovered { COL_TEXT_MUTED } else { COL_BORDER },
+            );
+        }
+    }
+    r
+}
+
+/// Square radio marker (flat style): a filled inner square when selected.
+unsafe fn paint_radio(
+    hdc: *mut core::ffi::c_void,
+    dpi: u32,
+    x: i32,
+    cy: i32,
+    selected: bool,
+    accent: COLORREF,
+    hovered: bool,
+) {
+    let sz = scale(16, dpi);
+    let r = mk_rect(x, cy - sz / 2, sz, sz);
+    let border = if selected {
+        accent
+    } else if hovered {
+        COL_TEXT_MUTED
+    } else {
+        COL_BORDER
+    };
+    unsafe {
+        draw_flat_box(hdc, &r, COL_BG_INSET, border);
+        if selected {
+            let inset = scale(4, dpi);
+            fill_solid(
+                hdc,
+                &mk_rect(
+                    r.left + inset,
+                    r.top + inset,
+                    sz - inset * 2,
+                    sz - inset * 2,
+                ),
+                accent,
+            );
+        }
+    }
+}
+
+fn validation_color(v: &FolderValidation) -> COLORREF {
+    match v {
+        FolderValidation::Valid { .. } => COL_STATUS_OK,
+        FolderValidation::NeedsAttention { .. } => COL_STATUS_WARN,
+        FolderValidation::Invalid { .. } => COL_STATUS_DANGER,
+    }
+}
+
+/// Which "Play AmericasM" shortcuts exist right now, in words.
+fn shortcut_summary(target_dir: &Path) -> String {
+    let desktop = desktop_shortcut_exists(target_dir);
+    let start = known_start_menu_programs_dir().is_some_and(|d| {
+        shortcut_belongs_to(
+            &d.join(START_MENU_SUBDIR).join(PLAY_SHORTCUT_FILENAME),
+            target_dir,
+        )
+    });
+    match (desktop, start) {
+        (true, true) => "Desktop and Start menu",
+        (true, false) => "Desktop",
+        (false, true) => "Start menu",
+        (false, false) => "In the game folder only",
+    }
+    .to_owned()
+}
+
+fn desktop_shortcut_exists(target_dir: &Path) -> bool {
+    known_desktop_dir()
+        .is_some_and(|d| shortcut_belongs_to(&d.join(PLAY_SHORTCUT_FILENAME), target_dir))
+}
+
+/// A plain Windows message box with an information icon and OK.
+fn show_info_box(title: &str, text: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONINFORMATION, MB_OK, MessageBoxW};
+    let title = to_wide(title);
+    let text = to_wide(text);
+    unsafe {
+        MessageBoxW(
+            null_mut(),
+            text.as_ptr(),
+            title.as_ptr(),
+            MB_OK | MB_ICONINFORMATION,
+        );
+    }
+}
+
+/// A Windows Yes/No question; true on Yes.
+fn ask_yes_no(owner: HWND, title: &str, text: &str) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        IDYES, MB_DEFBUTTON2, MB_ICONQUESTION, MB_YESNO, MessageBoxW,
+    };
+    let title = to_wide(title);
+    let text = to_wide(text);
+    unsafe {
+        MessageBoxW(
+            owner,
+            text.as_ptr(),
+            title.as_ptr(),
+            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+        ) == IDYES
+    }
+}
+
+/// Starts this program again on its Setup window.
+fn open_setup_window() -> bool {
+    std::env::current_exe()
+        .ok()
+        .is_some_and(|exe| Command::new(exe).arg("--setup").spawn().is_ok())
+}
+
 // -----------------------------------------------------------------------------
-// Native 5-Page Flat Industrial Setup Wizard (`640x460` DPI-scaled)
+// Setup Wizard: one-click install, manage (update / repair / uninstall), progress, result
 // -----------------------------------------------------------------------------
+
+const WIZARD_CLIENT_W: i32 = 680;
+const WIZARD_CLIENT_H: i32 = 500;
+const WIZARD_HEADER_H: i32 = 64;
+const WIZARD_FOOTER_H: i32 = 68;
+const WIZARD_PAD: i32 = 28;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ControlId {
-    BtnBack,
     BtnPrimary,
-    BtnSecondary,
+    BtnClose,
+    BtnBack,
+    BtnPlay,
     BtnOpenHub,
+    BtnChangeFolder,
     BtnBrowse,
+    BtnManage,
+    BtnCopyDetails,
     ActionUpdate,
     ActionRepair,
     ActionUninstall,
@@ -593,6 +1241,13 @@ enum ControlId {
     OptAutoUpdate,
     OptPurgeDataMp,
     Candidate(usize),
+    EditPath,
+}
+
+impl ControlId {
+    fn shows_hand(self) -> bool {
+        self != ControlId::EditPath
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -620,41 +1275,89 @@ struct WizardWindowState {
     hits: Vec<HitRegion>,
     hovered: Option<ControlId>,
     pressed: Option<ControlId>,
+    focus: Option<ControlId>,
+    focus_visible: bool,
     tracking_mouse: bool,
     suppress_edit_change: bool,
     launch_after_close: bool,
+    launch_just_updated: bool,
     open_hub_after_close: bool,
+    candidate_tags: Vec<&'static str>,
+    details_copied: bool,
+    shortcut_summary: String,
 }
 
 impl WizardWindowState {
-    fn sync_edit_visibility(&mut self) {
+    fn s(&self, px: i32) -> i32 {
+        scale(px, self.dpi)
+    }
+
+    fn client_size(&self) -> (i32, i32) {
+        let mut rc = mk_rect(0, 0, 0, 0);
+        unsafe {
+            GetClientRect(self.hwnd, &raw mut rc);
+        }
+        (rc.right - rc.left, rc.bottom - rc.top)
+    }
+
+    fn edit_frame_rect(&self, w: i32) -> RECT {
+        let pad = self.s(WIZARD_PAD);
+        let top = self.s(WIZARD_HEADER_H);
+        let browse_w = self.s(116);
+        mk_rect(
+            pad,
+            top + self.s(96),
+            w - pad * 2 - browse_w - self.s(10),
+            self.s(38),
+        )
+    }
+
+    fn set_dpi(&mut self, dpi: u32) {
+        if dpi == self.dpi {
+            return;
+        }
+        self.dpi = dpi;
+        let old = std::mem::replace(&mut self.fonts, FontSet::create(dpi));
+        if !self.edit_hwnd.is_null() {
+            unsafe {
+                SendMessageW(self.edit_hwnd, WM_SETFONT, self.fonts.mono as WPARAM, 1);
+            }
+        }
+        drop(old);
+    }
+
+    /// Shows the folder edit box on the folder page (inside its painted frame) and hides it
+    /// everywhere else.
+    fn sync_edit(&mut self) {
         if self.edit_hwnd.is_null() {
             return;
         }
         unsafe {
             if self.wizard.page == WizardPage::InstallFolder {
-                let x = scale(24, self.dpi);
-                let y = scale(136, self.dpi);
-                let w = scale(486, self.dpi);
-                let h = scale(30, self.dpi);
-                windows_sys::Win32::UI::WindowsAndMessaging::MoveWindow(
+                let (w, _) = self.client_size();
+                let f = self.edit_frame_rect(w);
+                let eh = self.s(20);
+                let ex = f.left + self.s(12);
+                MoveWindow(
                     self.edit_hwnd,
-                    x + scale(8, self.dpi),
-                    y + scale(6, self.dpi),
-                    w - scale(16, self.dpi),
-                    h - scale(10, self.dpi),
+                    ex,
+                    f.top + (f.bottom - f.top - eh) / 2,
+                    f.right - ex - self.s(10),
+                    eh,
                     1,
                 );
-                let cur_text = self.read_edit_text();
-                let want_text = self.wizard.target_dir.to_string_lossy().into_owned();
-                if cur_text != want_text {
+                let cur = self.read_edit_text();
+                let want = self.wizard.target_dir.to_string_lossy().into_owned();
+                if cur != want {
                     self.suppress_edit_change = true;
-                    let w_str = to_wide(&want_text);
-                    SetWindowTextW(self.edit_hwnd, w_str.as_ptr());
+                    SetWindowTextW(self.edit_hwnd, to_wide(&want).as_ptr());
                     self.suppress_edit_change = false;
                 }
                 ShowWindow(self.edit_hwnd, SW_SHOW);
             } else {
+                if GetFocus() == self.edit_hwnd {
+                    SetFocus(self.hwnd);
+                }
                 ShowWindow(self.edit_hwnd, SW_HIDE);
             }
         }
@@ -675,25 +1378,47 @@ impl WizardWindowState {
         }
     }
 
+    fn focus_edit(&mut self) {
+        if self.edit_hwnd.is_null() || self.wizard.page != WizardPage::InstallFolder {
+            return;
+        }
+        self.focus = Some(ControlId::EditPath);
+        unsafe {
+            SetFocus(self.edit_hwnd);
+            SendMessageW(self.edit_hwnd, EM_SETSEL, 0, -1);
+        }
+        self.invalidate();
+    }
+
+    fn after_page_change(&mut self) {
+        self.focus = None;
+        self.hovered = None;
+        self.pressed = None;
+        self.details_copied = false;
+        self.sync_edit();
+        self.invalidate();
+    }
+
     fn trigger_worker(&mut self) {
         let hwnd_raw = self.hwnd as usize;
         let target_dir = self.wizard.target_dir.clone();
         let action = self.wizard.action;
         let options = self.wizard.options.clone();
         let pubkey_override = self.pubkey_override.clone();
-        let force = self.force_install
-            || matches!(action, WizardAction::Install | WizardAction::Repair);
+        let force =
+            self.force_install || matches!(action, WizardAction::Install | WizardAction::Repair);
 
-        self.display_progress = 5.0;
+        self.display_progress = 2.0;
         unsafe {
-            SetTimer(self.hwnd, TIMER_SMOOTH_PROGRESS, 50, None);
+            SetTimer(self.hwnd, TIMER_SMOOTH_PROGRESS, 30, None);
         }
 
         thread::spawn(move || {
             let send = |ev: WizardWorkerEvent| {
                 let boxed = Box::into_raw(Box::new(ev));
                 unsafe {
-                    let ok = PostMessageW(hwnd_raw as HWND, WM_APP_WORKER_EVENT, 0, boxed as LPARAM);
+                    let ok =
+                        PostMessageW(hwnd_raw as HWND, WM_APP_WORKER_EVENT, 0, boxed as LPARAM);
                     if ok == 0 {
                         drop(Box::from_raw(boxed));
                     }
@@ -702,20 +1427,42 @@ impl WizardWindowState {
 
             if action == WizardAction::Uninstall {
                 send(WizardWorkerEvent::Progress(
-                    25,
-                    "Removing AmericasM modules and markers (SP data\\ untouched)...".to_owned(),
+                    20,
+                    "Removing AmericasM files...".to_owned(),
                 ));
                 match uninstall(&target_dir, options.purge_data_mp_on_uninstall) {
+                    Ok(rep) if !rep.failed.is_empty() => {
+                        // Files of ours are still there (in use): the Installed apps entry and
+                        // the record stay, so Uninstall can be run again to finish.
+                        let _ = program::remove_after_exit(&rep.pending_after_exit);
+                        let list: Vec<String> =
+                            rep.failed.iter().map(|p| p.display().to_string()).collect();
+                        send(WizardWorkerEvent::Done(WizardOutcome::Failed {
+                            message: format!(
+                                "Uninstall could not remove {} file(s), probably because the game is still running. Close the game and run Uninstall again.\n{}",
+                                list.len(),
+                                list.join("\n")
+                            ),
+                        }));
+                    }
                     Ok(rep) => {
                         send(WizardWorkerEvent::Progress(
-                            75,
-                            "Cleaning up Desktop and Start Menu shortcuts...".to_owned(),
+                            70,
+                            "Removing shortcuts and the Installed apps entry...".to_owned(),
                         ));
-                        remove_user_shortcuts();
-                        send(WizardWorkerEvent::Progress(
-                            100,
-                            "Uninstall complete. Singleplayer data\\ untouched.".to_owned(),
-                        ));
+                        remove_user_shortcuts(&target_dir);
+                        let _ = program::remove_registry_entries(&target_dir);
+                        // The running AmericasM.exe goes once this window closes.
+                        let _ = program::remove_after_exit(&rep.pending_after_exit);
+                        let done = if rep.kept_modified.is_empty() {
+                            "AmericasM was removed.".to_owned()
+                        } else {
+                            format!(
+                                "AmericasM was removed. {} changed file(s) were kept.",
+                                rep.kept_modified.len()
+                            )
+                        };
+                        send(WizardWorkerEvent::Progress(100, done));
                         send(WizardWorkerEvent::Done(WizardOutcome::Uninstalled {
                             removed_asi: rep.removed_asi,
                             purged_data_mp: rep.removed_data_mp,
@@ -730,7 +1477,7 @@ impl WizardWindowState {
                 return;
             }
 
-            // Install / Update / Repair flow
+            // Install / Update / Repair
             let pubkey = match resolve_release_pubkey(pubkey_override.as_deref()) {
                 Ok(pk) => pk,
                 Err(err) => {
@@ -757,36 +1504,54 @@ impl WizardWindowState {
                 Ok(maybe_report) => {
                     send(WizardWorkerEvent::Progress(
                         94,
-                        "Saving launcher preferences & Play-AmericasM.cmd...".to_owned(),
+                        "Saving your settings...".to_owned(),
                     ));
                     let _ = write_launcher_config(
                         &target_dir,
                         &LauncherConfig {
                             auto_update_on_launch: options.auto_update_on_launch,
-                            series_s_mode: false,
+                            series_s_mode: read_launcher_config(&target_dir)
+                                .map(|c| c.series_s_mode)
+                                .unwrap_or(false),
                         },
                     );
-                    let _ = write_launcher_script(&target_dir);
-                    if let Ok(setup_exe) = ensure_setup_exe_in_target(&target_dir) {
-                        let _ = register_americasm_url_protocol_hkcu(&setup_exe);
+                    // AmericasM.exe in the game folder, files of earlier versions removed,
+                    // the record of installed files, then the protocol and Installed apps entry.
+                    let tidy = program::tidy_install(&target_dir, true);
+                    if let Some(exe) = &tidy.program_exe {
+                        program::register_program(&target_dir, exe);
                     }
 
                     send(WizardWorkerEvent::Progress(
                         97,
-                        "Creating silent Windows launcher shortcuts (.lnk)...".to_owned(),
+                        "Creating shortcuts...".to_owned(),
                     ));
-                    let specs = build_shortcut_specs(
+                    let mut specs = build_shortcut_specs(
                         &target_dir,
                         &options,
                         known_desktop_dir().as_deref(),
                         known_start_menu_programs_dir().as_deref(),
                     );
-                    let mut created = 0usize;
-                    for spec in &specs {
-                        if create_windows_shortcut(spec).is_ok() {
-                            created += 1;
-                        }
+                    if action == WizardAction::Install {
+                        // The player ticked these: replace a shortcut only if it is this
+                        // folder's own or nothing is there yet.
+                        specs.retain(|s| {
+                            s.link_path.starts_with(&target_dir)
+                                || !s.link_path.exists()
+                                || shortcut_belongs_to(&s.link_path, &target_dir)
+                        });
+                    } else {
+                        // Update and Repair refresh the shortcuts this folder already has. They
+                        // don't bring back deleted ones or take over another install's.
+                        specs.retain(|s| {
+                            s.link_path.starts_with(&target_dir)
+                                || shortcut_belongs_to(&s.link_path, &target_dir)
+                        });
                     }
+                    let created = specs
+                        .iter()
+                        .filter(|spec| create_windows_shortcut(spec).is_ok())
+                        .count();
 
                     let (version, blake3_short, already_up_to_date) = match maybe_report {
                         Some(rep) => {
@@ -806,7 +1571,7 @@ impl WizardWindowState {
 
                     send(WizardWorkerEvent::Progress(
                         100,
-                        format!("AmericasM v{version} ready ({created} shortcut(s) created)."),
+                        format!("AmericasM {version} is ready."),
                     ));
                     send(WizardWorkerEvent::Done(WizardOutcome::Installed {
                         version,
@@ -824,54 +1589,82 @@ impl WizardWindowState {
         });
     }
 
-    fn handle_click(&mut self, id: ControlId) {
-        match id {
-            ControlId::BtnBack => {
-                if self.wizard.back() {
-                    self.sync_edit_visibility();
-                    self.invalidate();
+    fn close(&self) {
+        if !self.wizard.operation_running {
+            unsafe { DestroyWindow(self.hwnd) };
+        }
+    }
+
+    /// The main button of each page (also what Enter does).
+    fn primary_action(&mut self) {
+        match self.wizard.page {
+            WizardPage::Welcome | WizardPage::Options => {
+                if self.wizard.start_now() {
+                    self.after_page_change();
+                    self.trigger_worker();
+                } else if !self.wizard.operation_running {
+                    self.wizard.open_folder_page();
+                    self.after_page_change();
+                    self.focus_edit();
                 }
             }
-            ControlId::BtnPrimary => match self.wizard.page {
-                WizardPage::Welcome | WizardPage::InstallFolder | WizardPage::Options => {
-                    let started = self.wizard.advance();
-                    self.sync_edit_visibility();
-                    if started {
+            WizardPage::InstallFolder => {
+                if self.wizard.confirm_folder() {
+                    self.after_page_change();
+                }
+            }
+            WizardPage::Progress => {}
+            WizardPage::Complete => match &self.wizard.outcome {
+                Some(WizardOutcome::Installed { .. }) => {
+                    self.launch_after_close = true;
+                    self.launch_just_updated = true;
+                    self.close();
+                }
+                Some(WizardOutcome::Failed { .. }) => {
+                    if self.wizard.retry() {
+                        self.after_page_change();
                         self.trigger_worker();
                     }
-                    self.invalidate();
                 }
-                WizardPage::Progress => {}
-                WizardPage::Complete => {
-                    if matches!(self.wizard.outcome, Some(WizardOutcome::Installed { .. })) {
-                        self.launch_after_close = true;
-                        unsafe { DestroyWindow(self.hwnd) };
-                    } else {
-                        unsafe { DestroyWindow(self.hwnd) };
-                    }
-                }
+                _ => self.close(),
             },
-            ControlId::BtnSecondary => match self.wizard.page {
-                WizardPage::Complete => {
-                    if matches!(self.wizard.outcome, Some(WizardOutcome::Installed { .. })) {
-                        // "Repair / Uninstall" returns cleanly to Welcome manage screen
-                        self.wizard.return_to_manage();
-                        self.sync_edit_visibility();
-                        self.invalidate();
-                    } else {
-                        unsafe { DestroyWindow(self.hwnd) };
-                    }
+        }
+    }
+
+    fn escape(&mut self) {
+        if self.wizard.operation_running {
+            return;
+        }
+        if self.wizard.page == WizardPage::InstallFolder {
+            if self.wizard.back() {
+                self.after_page_change();
+            }
+        } else {
+            self.close();
+        }
+    }
+
+    fn handle_click(&mut self, id: ControlId) {
+        match id {
+            ControlId::BtnPrimary => self.primary_action(),
+            ControlId::BtnClose => self.close(),
+            ControlId::BtnBack => {
+                if self.wizard.back() {
+                    self.after_page_change();
                 }
-                WizardPage::Progress => {}
-                _ => {
-                    unsafe { DestroyWindow(self.hwnd) };
-                }
-            },
+            }
+            ControlId::BtnPlay => {
+                self.launch_after_close = true;
+                self.close();
+            }
             ControlId::BtnOpenHub => {
-                if self.wizard.page == WizardPage::Complete {
-                    self.open_hub_after_close = true;
-                    unsafe { DestroyWindow(self.hwnd) };
-                }
+                self.open_hub_after_close = true;
+                self.close();
+            }
+            ControlId::BtnChangeFolder => {
+                self.wizard.open_folder_page();
+                self.after_page_change();
+                self.focus_edit();
             }
             ControlId::BtnBrowse => {
                 let init = self
@@ -881,7 +1674,23 @@ impl WizardWindowState {
                     .then_some(self.wizard.target_dir.as_path());
                 if let Some(chosen) = pick_folder_modern(self.hwnd, init) {
                     self.wizard.set_target_dir(chosen);
-                    self.sync_edit_visibility();
+                    self.sync_edit();
+                    self.invalidate();
+                }
+            }
+            ControlId::BtnManage => {
+                self.wizard.return_to_manage();
+                self.after_page_change();
+            }
+            ControlId::BtnCopyDetails => {
+                if let Some(WizardOutcome::Failed { message }) = &self.wizard.outcome {
+                    let text = format!(
+                        "AmericasM Setup {}\nFolder: {}\n{}",
+                        env!("CARGO_PKG_VERSION"),
+                        self.wizard.target_dir.display(),
+                        message
+                    );
+                    self.details_copied = copy_text_to_clipboard(self.hwnd, &text);
                     self.invalidate();
                 }
             }
@@ -920,11 +1729,55 @@ impl WizardWindowState {
             ControlId::Candidate(idx) => {
                 if let Some(path) = self.wizard.detected_candidates.get(idx).cloned() {
                     self.wizard.set_target_dir(path);
-                    self.sync_edit_visibility();
+                    self.sync_edit();
                     self.invalidate();
                 }
             }
+            ControlId::EditPath => self.focus_edit(),
         }
+    }
+
+    fn hit_test(&self, x: i32, y: i32) -> Option<ControlId> {
+        self.hits
+            .iter()
+            .rev()
+            .find(|h| pt_in_rect(&h.rect, x, y))
+            .map(|h| h.id)
+    }
+
+    /// Tab / Shift+Tab through everything clickable on the page, in reading order.
+    fn move_focus(&mut self, backwards: bool) {
+        let mut order: Vec<ControlId> = Vec::new();
+        for h in &self.hits {
+            if !order.contains(&h.id) {
+                order.push(h.id);
+            }
+        }
+        if order.is_empty() {
+            return;
+        }
+        let n = order.len();
+        let next = match self.focus.and_then(|f| order.iter().position(|x| *x == f)) {
+            Some(i) if backwards => (i + n - 1) % n,
+            Some(i) => (i + 1) % n,
+            None if backwards => n - 1,
+            None => 0,
+        };
+        let id = order[next];
+        self.focus_visible = true;
+        if id == ControlId::EditPath {
+            self.focus_edit();
+        } else {
+            self.focus = Some(id);
+            unsafe {
+                SetFocus(self.hwnd);
+            }
+        }
+        self.invalidate();
+    }
+
+    fn is_focused(&self, id: ControlId) -> bool {
+        self.focus_visible && self.focus == Some(id)
     }
 
     fn invalidate(&self) {
@@ -933,621 +1786,626 @@ impl WizardWindowState {
         }
     }
 
+    unsafe fn button(
+        &mut self,
+        hdc: *mut core::ffi::c_void,
+        id: ControlId,
+        r: RECT,
+        label: &str,
+        kind: BtnKind,
+        enabled: bool,
+    ) {
+        let st = BtnState {
+            hovered: enabled && self.hovered == Some(id),
+            pressed: enabled && self.pressed == Some(id),
+            focused: enabled && self.is_focused(id),
+            disabled: !enabled,
+        };
+        unsafe { paint_button(hdc, &self.fonts, self.dpi, &r, label, kind, st) };
+        if enabled {
+            self.hits.push(HitRegion { id, rect: r });
+        }
+    }
+
+    /// Checkbox plus label; the whole row is clickable.
+    unsafe fn check_row(
+        &mut self,
+        hdc: *mut core::ffi::c_void,
+        id: ControlId,
+        x: i32,
+        y: i32,
+        checked: bool,
+        label: &str,
+    ) {
+        let row_h = self.s(28);
+        let hovered = self.hovered == Some(id);
+        unsafe {
+            paint_checkbox(
+                hdc,
+                &self.fonts,
+                self.dpi,
+                x,
+                y + row_h / 2,
+                checked,
+                hovered,
+            );
+            let tx = x + self.s(30);
+            let tw = measure_text(hdc, self.fonts.body, label);
+            draw_text(
+                hdc,
+                self.fonts.body,
+                COL_TEXT_PRIMARY,
+                label,
+                mk_rect(tx, y, tw + self.s(4), row_h),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            );
+            let hit = mk_rect(x - self.s(6), y, tx - x + tw + self.s(14), row_h);
+            if self.is_focused(id) {
+                draw_frame(hdc, &hit, COL_ACCENT_BLUE, 1);
+            }
+            self.hits.push(HitRegion { id, rect: hit });
+        }
+    }
+
     fn paint(&mut self, hdc: *mut core::ffi::c_void, client: RECT) {
         self.hits.clear();
-        let dpi = self.dpi;
         let w = client.right - client.left;
         let h = client.bottom - client.top;
-
-        let header_h = scale(56, dpi);
-        let footer_h = scale(62, dpi);
-        let content_top = header_h;
+        let header_h = self.s(WIZARD_HEADER_H);
+        let footer_h = self.s(WIZARD_FOOTER_H);
         let content_bottom = h - footer_h;
 
         unsafe {
-            // 1. Canvas background
             fill_solid(hdc, &client, COL_BG_CANVAS);
 
-            // 2. Top header bar (#171A21) + 1px border (#2E3A4B)
-            let top_r = mk_rect(0, 0, w, header_h);
-            fill_solid(hdc, &top_r, COL_BG_TOPBAR);
+            // Header: brand, version, steps
+            fill_solid(hdc, &mk_rect(0, 0, w, header_h), COL_BG_TOPBAR);
             draw_hline(hdc, 0, w, header_h - 1, COL_BORDER);
-
-            // Brand logo + title
-            draw_brand_mark(
-                hdc,
-                self.icon_small,
-                scale(18, dpi),
-                scale(14, dpi),
-                scale(28, dpi),
-            );
+            let pad = self.s(WIZARD_PAD);
+            draw_brand_mark(hdc, self.icon_small, pad, self.s(18), self.s(28));
             draw_text(
                 hdc,
                 self.fonts.section,
                 COL_TEXT_PRIMARY,
                 "AmericasM Setup",
-                mk_rect(scale(54, dpi), scale(10, dpi), scale(160, dpi), scale(20, dpi)),
-                DT_LEFT | DT_SINGLELINE,
+                mk_rect(pad + self.s(40), self.s(13), self.s(220), self.s(22)),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
             );
             draw_text(
                 hdc,
-                self.fonts.micro,
-                COL_ACCENT_BLUE,
-                "V2.0 · FLAT INDUSTRIAL",
-                mk_rect(scale(54, dpi), scale(31, dpi), scale(170, dpi), scale(16, dpi)),
-                DT_LEFT | DT_SINGLELINE,
+                self.fonts.small,
+                COL_TEXT_MUTED,
+                &format!("Version {}", env!("CARGO_PKG_VERSION")),
+                mk_rect(pad + self.s(40), self.s(34), self.s(220), self.s(18)),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
             );
+            self.paint_steps(hdc, w, header_h);
 
-            // Stepper bar on right side of header
-            let step_start_x = scale(240, dpi);
-            let step_w = (w - step_start_x - scale(14, dpi)) / 5;
-            for (i, page) in WizardPage::ALL.iter().enumerate() {
-                let sx = step_start_x + (i as i32) * step_w;
-                let is_cur = *page == self.wizard.page;
-                let is_done = page.index() < self.wizard.page.index();
-                let col = if is_cur {
+            match self.wizard.page {
+                WizardPage::Welcome | WizardPage::Options => {
+                    self.paint_welcome(hdc, w, header_h);
+                }
+                WizardPage::InstallFolder => self.paint_folder(hdc, w, header_h, content_bottom),
+                WizardPage::Progress => self.paint_progress(hdc, w, header_h, content_bottom),
+                WizardPage::Complete => self.paint_complete(hdc, w, header_h, content_bottom),
+            }
+
+            fill_solid(hdc, &mk_rect(0, content_bottom, w, footer_h), COL_BG_TOPBAR);
+            draw_hline(hdc, 0, w, content_bottom, COL_BORDER);
+            self.paint_footer(hdc, w, content_bottom, footer_h);
+        }
+    }
+
+    unsafe fn paint_steps(&mut self, hdc: *mut core::ffi::c_void, w: i32, header_h: i32) {
+        let labels: [&str; 3] = if self.wizard.action.is_uninstall() {
+            ["Choose", "Remove", "Done"]
+        } else {
+            ["Set up", "Install", "Play"]
+        };
+        let (current, failed) = match self.wizard.page {
+            WizardPage::Welcome | WizardPage::InstallFolder | WizardPage::Options => {
+                (0usize, false)
+            }
+            WizardPage::Progress => (1, false),
+            WizardPage::Complete => match self.wizard.outcome {
+                Some(WizardOutcome::Failed { .. }) => (1, true),
+                _ => (3, false),
+            },
+        };
+        let tile = self.s(20);
+        let gap = self.s(8);
+        let conn = self.s(16);
+        let conn_margin = self.s(8);
+        let widths: Vec<i32> = labels
+            .iter()
+            .map(|l| unsafe { measure_text(hdc, self.fonts.small, l) })
+            .collect();
+        let total: i32 = widths.iter().map(|lw| tile + gap + lw).sum::<i32>()
+            + (labels.len() as i32 - 1) * (conn + conn_margin * 2);
+        let mut x = w - self.s(WIZARD_PAD) - total;
+        let cy = header_h / 2;
+        for (i, label) in labels.iter().enumerate() {
+            let r = mk_rect(x, cy - tile / 2, tile, tile);
+            let done = i < current;
+            let is_cur = i == current;
+            let center = DT_CENTER | DT_VCENTER | DT_SINGLELINE;
+            unsafe {
+                if done {
+                    draw_flat_box(hdc, &r, COL_STATUS_OK, COL_STATUS_OK);
+                    draw_text(
+                        hdc,
+                        self.fonts.icon_small,
+                        COL_BG_INSET,
+                        ICON_CHECK,
+                        r,
+                        center,
+                    );
+                } else if is_cur && failed {
+                    draw_flat_box(hdc, &r, COL_STATUS_DANGER, COL_STATUS_DANGER);
+                    draw_text(hdc, self.fonts.body_bold, COL_TEXT_PRIMARY, "!", r, center);
+                } else if is_cur {
+                    draw_flat_box(hdc, &r, COL_ACCENT_BLUE, COL_ACCENT_BLUE);
+                    draw_text(
+                        hdc,
+                        self.fonts.body_bold,
+                        COL_BG_INSET,
+                        &(i + 1).to_string(),
+                        r,
+                        center,
+                    );
+                } else {
+                    draw_flat_box(hdc, &r, COL_BG_INSET, COL_BORDER);
+                    draw_text(
+                        hdc,
+                        self.fonts.small,
+                        COL_TEXT_MUTED,
+                        &(i + 1).to_string(),
+                        r,
+                        center,
+                    );
+                }
+                let label_col = if is_cur {
                     COL_TEXT_PRIMARY
-                } else if is_done {
-                    COL_STATUS_OK
+                } else if done {
+                    COL_TEXT_SECONDARY
                 } else {
                     COL_TEXT_MUTED
                 };
                 draw_text(
                     hdc,
-                    self.fonts.micro,
-                    col,
-                    page.short_label(),
-                    mk_rect(sx, scale(18, dpi), step_w, scale(18, dpi)),
-                    DT_CENTER | DT_SINGLELINE,
+                    self.fonts.small,
+                    label_col,
+                    label,
+                    mk_rect(x + tile + gap, cy - self.s(10), widths[i] + 2, self.s(20)),
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE,
                 );
-                if is_cur {
-                    let underline = mk_rect(
-                        sx + scale(6, dpi),
-                        header_h - scale(3, dpi),
-                        step_w - scale(12, dpi),
-                        scale(2, dpi),
-                    );
-                    fill_solid(hdc, &underline, COL_ACCENT_BLUE);
-                }
             }
-
-            // 3. Page Content
-            match self.wizard.page {
-                WizardPage::Welcome => self.paint_welcome(hdc, w, content_top),
-                WizardPage::InstallFolder => self.paint_folder(hdc, w, content_top),
-                WizardPage::Options => self.paint_options(hdc, w, content_top),
-                WizardPage::Progress => self.paint_progress(hdc, w, content_top, content_bottom),
-                WizardPage::Complete => self.paint_complete(hdc, w, content_top),
+            x += tile + gap + widths[i];
+            if i + 1 < labels.len() {
+                let col = if done { COL_STATUS_OK } else { COL_BORDER };
+                unsafe { draw_hline(hdc, x + conn_margin, x + conn_margin + conn, cy, col) };
+                x += conn + conn_margin * 2;
             }
-
-            // 4. Bottom footer bar (#171A21) + 1px top border
-            let foot_r = mk_rect(0, content_bottom, w, footer_h);
-            fill_solid(hdc, &foot_r, COL_BG_TOPBAR);
-            draw_hline(hdc, 0, w, content_bottom, COL_BORDER);
-
-            draw_text(
-                hdc,
-                self.fonts.micro,
-                COL_TEXT_MUTED,
-                "AGPL-3.0 · SP data\\ UNTOUCHED",
-                mk_rect(
-                    scale(20, dpi),
-                    content_bottom + scale(23, dpi),
-                    scale(220, dpi),
-                    scale(18, dpi),
-                ),
-                DT_LEFT | DT_SINGLELINE,
-            );
-
-            self.paint_footer_buttons(hdc, w, content_bottom, footer_h);
         }
     }
 
-    unsafe fn paint_welcome(&mut self, hdc: *mut core::ffi::c_void, w: i32, top: i32) {
-        let dpi = self.dpi;
-        let pad = scale(24, dpi);
-        let cw = w - pad * 2;
-
-        let (headline, subtitle) = match &self.wizard.mode {
-            WizardMode::ExistingInstall {
-                installed_version, ..
-            } => {
-                let ver = installed_version
-                    .as_deref()
-                    .map(|v| format!(" (v{v} detected)"))
-                    .unwrap_or_default();
-                (
-                    format!("Manage AmericasM Installation{ver}"),
-                    "Existing installation detected. Choose Update, Repair, or Uninstall below.",
-                )
-            }
-            WizardMode::FreshInstall => (
-                "Install AmericasM Multiplayer".to_owned(),
-                "Standalone multiplayer client for Leonida — clean, verified, and isolated.",
-            ),
-        };
-
+    unsafe fn paint_title(
+        &self,
+        hdc: *mut core::ffi::c_void,
+        x: i32,
+        top: i32,
+        width: i32,
+        title: &str,
+        subtitle: &str,
+    ) {
         unsafe {
             draw_text(
                 hdc,
                 self.fonts.title,
                 COL_TEXT_PRIMARY,
-                &headline,
-                mk_rect(pad, top + scale(18, dpi), cw, scale(28, dpi)),
-                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+                title,
+                mk_rect(x, top + self.s(22), width, self.s(32)),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
             );
             draw_text(
                 hdc,
                 self.fonts.body,
                 COL_TEXT_SECONDARY,
                 subtitle,
-                mk_rect(pad, top + scale(48, dpi), cw, scale(20, dpi)),
-                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+                mk_rect(x, top + self.s(56), width, self.s(20)),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
             );
+        }
+    }
 
-            // What AmericasM installs card (#232C39)
-            let card_y = top + scale(76, dpi);
-            let card_h = scale(110, dpi);
-            let card_r = mk_rect(pad, card_y, cw, card_h);
-            draw_flat_box(hdc, &card_r, COL_BG_SURFACE, COL_BORDER);
+    unsafe fn paint_folder_card(&mut self, hdc: *mut core::ffi::c_void, r: RECT) {
+        let dpi = self.dpi;
+        unsafe {
+            draw_flat_box(hdc, &r, COL_BG_SURFACE, COL_BORDER);
+            let inner_l = r.left + self.s(16);
+            let label = "Change…";
+            let btn_w = button_width(hdc, &self.fonts, label, BtnKind::Secondary, dpi);
+            let btn_h = self.s(34);
+            let btn_r = mk_rect(
+                r.right - self.s(16) - btn_w,
+                r.top + (r.bottom - r.top - btn_h) / 2,
+                btn_w,
+                btn_h,
+            );
+            let text_w = btn_r.left - self.s(16) - inner_l;
             draw_text(
                 hdc,
                 self.fonts.micro,
-                COL_ACCENT_BLUE,
-                "FILES INSTALLED (STRICTLY ISOLATED)",
-                mk_rect(
-                    pad + scale(14, dpi),
-                    card_y + scale(10, dpi),
-                    cw - scale(28, dpi),
-                    scale(16, dpi),
-                ),
+                COL_TEXT_MUTED,
+                "GAME FOLDER",
+                mk_rect(inner_l, r.top + self.s(12), text_w, self.s(14)),
                 DT_LEFT | DT_SINGLELINE,
             );
-
-            let items = [
-                ("mods\\americasm.asi", "Verified standalone multiplayer client runtime"),
-                (
-                    "mods\\americasm-signatures.toml",
-                    "Game compatibility signatures",
-                ),
-                (
-                    "data-mp\\",
-                    "Isolated multiplayer cache, NUI profile & config",
-                ),
-            ];
-            for (idx, (path, desc)) in items.iter().enumerate() {
-                let ry = card_y + scale(32 + (idx as i32) * 24, dpi);
-                draw_text(
-                    hdc,
-                    self.fonts.mono,
-                    COL_TEXT_PRIMARY,
-                    path,
-                    mk_rect(pad + scale(14, dpi), ry, scale(236, dpi), scale(18, dpi)),
-                    DT_LEFT | DT_SINGLELINE,
-                );
+            let path = self.wizard.target_dir.to_string_lossy().into_owned();
+            let path_r = mk_rect(inner_l, r.top + self.s(29), text_w, self.s(22));
+            if path.is_empty() {
                 draw_text(
                     hdc,
                     self.fonts.body,
                     COL_TEXT_SECONDARY,
-                    desc,
-                    mk_rect(
-                        pad + scale(252, dpi),
-                        ry,
-                        cw - scale(266, dpi),
-                        scale(18, dpi),
-                    ),
-                    DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    "No game folder found yet",
+                    path_r,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                );
+            } else {
+                draw_text(
+                    hdc,
+                    self.fonts.mono,
+                    COL_TEXT_PRIMARY,
+                    &path,
+                    path_r,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_PATH_ELLIPSIS,
                 );
             }
-
-            // Two crisp guarantee cards side-by-side
-            let badge_y = card_y + card_h + scale(12, dpi);
-            let badge_h = scale(64, dpi);
-            let gap = scale(12, dpi);
-            let half_w = (cw - gap) / 2;
-
-            // Left: Singleplayer Isolation guarantee
-            let sp_r = mk_rect(pad, badge_y, half_w, badge_h);
-            draw_flat_box(hdc, &sp_r, COL_BG_SURFACE, COL_BORDER);
+            let line_y = r.top + self.s(54);
+            let dot = self.s(8);
             fill_solid(
                 hdc,
-                &mk_rect(sp_r.left + 1, sp_r.top + 1, scale(3, dpi), badge_h - 2),
-                COL_STATUS_OK,
+                &mk_rect(inner_l, line_y + (self.s(18) - dot) / 2, dot, dot),
+                validation_color(&self.wizard.validation),
             );
             draw_text(
                 hdc,
-                self.fonts.body_bold,
-                COL_STATUS_OK,
-                "Singleplayer Saves Protected",
-                mk_rect(
-                    sp_r.left + scale(14, dpi),
-                    sp_r.top + scale(10, dpi),
-                    half_w - scale(22, dpi),
-                    scale(18, dpi),
-                ),
-                DT_LEFT | DT_SINGLELINE,
-            );
-            draw_text(
-                hdc,
-                self.fonts.body,
+                self.fonts.small,
                 COL_TEXT_SECONDARY,
-                "Singleplayer saves (data\\) are NEVER modified.",
+                self.wizard.validation.summary(),
                 mk_rect(
-                    sp_r.left + scale(14, dpi),
-                    sp_r.top + scale(30, dpi),
-                    half_w - scale(22, dpi),
-                    scale(28, dpi),
+                    inner_l + self.s(16),
+                    line_y,
+                    text_w - self.s(16),
+                    self.s(18),
                 ),
-                DT_LEFT | DT_WORDBREAK,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
             );
+            self.button(
+                hdc,
+                ControlId::BtnChangeFolder,
+                btn_r,
+                label,
+                BtnKind::Secondary,
+                true,
+            );
+        }
+    }
 
-            // Right: Cryptographic verification guarantee
-            let sig_r = mk_rect(pad + half_w + gap, badge_y, cw - half_w - gap, badge_h);
-            draw_flat_box(hdc, &sig_r, COL_BG_SURFACE, COL_BORDER);
-            fill_solid(
-                hdc,
-                &mk_rect(sig_r.left + 1, sig_r.top + 1, scale(3, dpi), badge_h - 2),
-                COL_ACCENT_BLUE,
-            );
-            draw_text(
-                hdc,
-                self.fonts.body_bold,
-                COL_ACCENT_BLUE,
-                "Ed25519 + BLAKE3 Verified",
-                mk_rect(
-                    sig_r.left + scale(14, dpi),
-                    sig_r.top + scale(10, dpi),
-                    (cw - half_w - gap) - scale(22, dpi),
-                    scale(18, dpi),
-                ),
-                DT_LEFT | DT_SINGLELINE,
-            );
-            draw_text(
-                hdc,
-                self.fonts.body,
-                COL_TEXT_SECONDARY,
-                "Cryptographically verified releases before any write.",
-                mk_rect(
-                    sig_r.left + scale(14, dpi),
-                    sig_r.top + scale(30, dpi),
-                    (cw - half_w - gap) - scale(22, dpi),
-                    scale(28, dpi),
-                ),
-                DT_LEFT | DT_WORDBREAK,
-            );
+    unsafe fn paint_welcome(&mut self, hdc: *mut core::ffi::c_void, w: i32, top: i32) {
+        let dpi = self.dpi;
+        let pad = self.s(WIZARD_PAD);
+        let cw = w - pad * 2;
+        let existing = matches!(self.wizard.mode, WizardMode::ExistingInstall { .. });
 
-            // Existing install action switcher (Update / Repair / Uninstall)
-            if matches!(self.wizard.mode, WizardMode::ExistingInstall { .. }) {
-                let row_y = badge_y + badge_h + scale(14, dpi);
-                let btn_h = scale(34, dpi);
-                let bw = (cw - gap * 2) / 3;
-                let actions = [
-                    (ControlId::ActionUpdate, WizardAction::Update, "Update"),
-                    (ControlId::ActionRepair, WizardAction::Repair, "Repair"),
+        let title = match &self.wizard.mode {
+            WizardMode::ExistingInstall {
+                installed_version: Some(v),
+                ..
+            } => format!("AmericasM {v} is installed"),
+            WizardMode::ExistingInstall { .. } => "AmericasM is installed".to_owned(),
+            WizardMode::FreshInstall => "Install AmericasM".to_owned(),
+        };
+        let subtitle = if existing {
+            "Update to the newest version, repair a broken install, or remove it."
+        } else {
+            "Choose the game folder and options, then press Install."
+        };
+
+        unsafe {
+            self.paint_title(hdc, pad, top, cw, &title, subtitle);
+            self.paint_folder_card(hdc, mk_rect(pad, top + self.s(92), cw, self.s(80)));
+
+            let sec_y = top + self.s(194);
+            if existing {
+                draw_text(
+                    hdc,
+                    self.fonts.micro,
+                    COL_TEXT_MUTED,
+                    "WHAT DO YOU WANT TO DO?",
+                    mk_rect(pad, sec_y, cw, self.s(14)),
+                    DT_LEFT | DT_SINGLELINE,
+                );
+                let gap = self.s(12);
+                let tile_w = (cw - gap * 2) / 3;
+                let tile_y = sec_y + self.s(22);
+                let tile_h = self.s(78);
+                let tiles = [
+                    (
+                        ControlId::ActionUpdate,
+                        WizardAction::Update,
+                        "Update",
+                        "Get the newest version.",
+                    ),
+                    (
+                        ControlId::ActionRepair,
+                        WizardAction::Repair,
+                        "Repair",
+                        "Download and replace every AmericasM file.",
+                    ),
                     (
                         ControlId::ActionUninstall,
                         WizardAction::Uninstall,
                         "Uninstall",
+                        "Remove AmericasM from this game folder.",
                     ),
                 ];
-                for (i, (cid, act, label)) in actions.iter().enumerate() {
-                    let r = mk_rect(pad + (i as i32) * (bw + gap), row_y, bw, btn_h);
+                for (i, (id, act, name, desc)) in tiles.iter().enumerate() {
+                    let r = mk_rect(pad + (i as i32) * (tile_w + gap), tile_y, tile_w, tile_h);
                     let selected = self.wizard.action == *act;
-                    let hovered = self.hovered == Some(*cid);
+                    let hovered = self.hovered == Some(*id);
+                    let accent = if *act == WizardAction::Uninstall {
+                        COL_STATUS_DANGER
+                    } else {
+                        COL_ACCENT_BLUE
+                    };
                     let fill = if selected || hovered {
                         COL_BG_SURFACE_HOVER
                     } else {
-                        COL_BG_INSET
+                        COL_BG_SURFACE
                     };
                     let border = if selected {
-                        if *act == WizardAction::Uninstall {
-                            COL_STATUS_DANGER
-                        } else {
-                            COL_ACCENT_BLUE
-                        }
+                        accent
+                    } else if hovered {
+                        COL_TEXT_MUTED
                     } else {
                         COL_BORDER
                     };
-                    let text_col = if selected {
-                        COL_TEXT_PRIMARY
-                    } else {
-                        COL_TEXT_SECONDARY
-                    };
                     draw_flat_box(hdc, &r, fill, border);
+                    if selected {
+                        draw_frame(hdc, &inflate(&r, -1), accent, 1);
+                    }
+                    paint_radio(
+                        hdc,
+                        dpi,
+                        r.left + self.s(14),
+                        r.top + self.s(22),
+                        selected,
+                        accent,
+                        hovered,
+                    );
                     draw_text(
                         hdc,
                         self.fonts.body_bold,
-                        text_col,
-                        label,
-                        r,
-                        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                        COL_TEXT_PRIMARY,
+                        name,
+                        mk_rect(
+                            r.left + self.s(38),
+                            r.top + self.s(12),
+                            tile_w - self.s(50),
+                            self.s(20),
+                        ),
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
                     );
-                    self.hits.push(HitRegion { id: *cid, rect: r });
+                    draw_text(
+                        hdc,
+                        self.fonts.small,
+                        COL_TEXT_SECONDARY,
+                        desc,
+                        mk_rect(
+                            r.left + self.s(14),
+                            r.top + self.s(38),
+                            tile_w - self.s(28),
+                            self.s(34),
+                        ),
+                        DT_LEFT | DT_WORDBREAK,
+                    );
+                    if self.is_focused(*id) {
+                        draw_frame(hdc, &inflate(&r, self.s(3)), COL_ACCENT_BLUE, 1);
+                    }
+                    self.hits.push(HitRegion { id: *id, rect: r });
+                }
+                let opt_y = tile_y + tile_h + self.s(18);
+                if self.wizard.action.is_uninstall() {
+                    self.check_row(
+                        hdc,
+                        ControlId::OptPurgeDataMp,
+                        pad,
+                        opt_y,
+                        self.wizard.options.purge_data_mp_on_uninstall,
+                        "Also delete multiplayer settings and saved servers",
+                    );
+                } else {
+                    self.check_row(
+                        hdc,
+                        ControlId::OptAutoUpdate,
+                        pad,
+                        opt_y,
+                        self.wizard.options.auto_update_on_launch,
+                        "Keep AmericasM up to date automatically",
+                    );
+                }
+            } else {
+                draw_text(
+                    hdc,
+                    self.fonts.micro,
+                    COL_TEXT_MUTED,
+                    "OPTIONS",
+                    mk_rect(pad, sec_y, cw, self.s(14)),
+                    DT_LEFT | DT_SINGLELINE,
+                );
+                let rows = [
+                    (
+                        ControlId::OptDesktop,
+                        self.wizard.options.create_desktop_shortcut,
+                        "Create a desktop shortcut",
+                    ),
+                    (
+                        ControlId::OptStartMenu,
+                        self.wizard.options.create_start_menu_shortcut,
+                        "Add to the Start menu",
+                    ),
+                    (
+                        ControlId::OptAutoUpdate,
+                        self.wizard.options.auto_update_on_launch,
+                        "Keep AmericasM up to date automatically",
+                    ),
+                ];
+                for (i, (id, checked, label)) in rows.iter().enumerate() {
+                    let y = sec_y + self.s(22) + (i as i32) * self.s(34);
+                    self.check_row(hdc, *id, pad, y, *checked, label);
                 }
             }
         }
     }
 
-    unsafe fn paint_folder(&mut self, hdc: *mut core::ffi::c_void, w: i32, top: i32) {
-        let dpi = self.dpi;
-        let pad = scale(24, dpi);
+    unsafe fn paint_folder(&mut self, hdc: *mut core::ffi::c_void, w: i32, top: i32, bottom: i32) {
+        let pad = self.s(WIZARD_PAD);
         let cw = w - pad * 2;
-
         unsafe {
-            draw_text(
+            self.paint_title(
                 hdc,
-                self.fonts.title,
-                COL_TEXT_PRIMARY,
-                "Choose Install Folder",
-                mk_rect(pad, top + scale(18, dpi), cw, scale(28, dpi)),
-                DT_LEFT | DT_SINGLELINE,
-            );
-            draw_text(
-                hdc,
-                self.fonts.body,
-                COL_TEXT_SECONDARY,
-                "Select your host runtime directory (containing bin\\larp.exe and game-dir.txt).",
-                mk_rect(pad, top + scale(48, dpi), cw, scale(20, dpi)),
-                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+                pad,
+                top,
+                cw,
+                "Choose your game folder",
+                "Pick the folder your game runs from. It usually has a bin folder with larp.exe in it.",
             );
 
-            // Path input frame around the Win32 EDIT control + Browse button
-            let row_y = top + scale(80, dpi);
-            let row_h = scale(30, dpi);
-            let edit_w = scale(486, dpi);
-            let edit_frame = mk_rect(pad, row_y, edit_w, row_h);
-            draw_flat_box(hdc, &edit_frame, COL_BG_INSET, COL_BORDER);
-
-            let browse_x = pad + edit_w + scale(10, dpi);
-            let browse_w = cw - edit_w - scale(10, dpi);
-            let browse_r = mk_rect(browse_x, row_y, browse_w, row_h);
-            let b_fill = if self.hovered == Some(ControlId::BtnBrowse) {
-                COL_BG_SURFACE_HOVER
+            let f = self.edit_frame_rect(w);
+            let edit_focused = !self.edit_hwnd.is_null() && GetFocus() == self.edit_hwnd;
+            let frame_border = if edit_focused {
+                COL_ACCENT_BLUE
+            } else if self.hovered == Some(ControlId::EditPath) {
+                COL_TEXT_MUTED
             } else {
-                COL_BG_SURFACE
+                COL_BORDER
             };
-            draw_flat_box(hdc, &browse_r, b_fill, COL_BORDER);
-            draw_text(
-                hdc,
-                self.fonts.body_bold,
-                COL_TEXT_PRIMARY,
-                "Browse...",
-                browse_r,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-            );
+            draw_flat_box(hdc, &f, COL_BG_INSET, frame_border);
             self.hits.push(HitRegion {
-                id: ControlId::BtnBrowse,
-                rect: browse_r,
+                id: ControlId::EditPath,
+                rect: f,
             });
+            let browse_r = mk_rect(f.right + self.s(10), f.top, self.s(116), f.bottom - f.top);
+            self.button(
+                hdc,
+                ControlId::BtnBrowse,
+                browse_r,
+                "Browse…",
+                BtnKind::Secondary,
+                true,
+            );
 
-            // Live validation status card
-            let val_y = row_y + row_h + scale(16, dpi);
-            let val_h = scale(74, dpi);
-            let val_r = mk_rect(pad, val_y, cw, val_h);
-            let (accent, badge_title) = match &self.wizard.validation {
-                FolderValidation::Valid { .. } => (COL_STATUS_OK, "READY — VALID HOST RUNTIME"),
-                FolderValidation::NeedsAttention { .. } => {
-                    (COL_STATUS_WARN, "NEEDS ATTENTION — VERIFY FOLDER")
-                }
-                FolderValidation::Invalid { .. } => (COL_STATUS_DANGER, "INVALID FOLDER"),
-            };
-            draw_flat_box(hdc, &val_r, COL_BG_SURFACE, COL_BORDER);
+            let val_y = f.bottom + self.s(14);
+            let dot = self.s(8);
             fill_solid(
                 hdc,
-                &mk_rect(val_r.left + 1, val_r.top + 1, scale(4, dpi), val_h - 2),
-                accent,
-            );
-            draw_text(
-                hdc,
-                self.fonts.micro,
-                accent,
-                badge_title,
-                mk_rect(
-                    val_r.left + scale(16, dpi),
-                    val_r.top + scale(10, dpi),
-                    cw - scale(28, dpi),
-                    scale(16, dpi),
-                ),
-                DT_LEFT | DT_SINGLELINE,
+                &mk_rect(pad, val_y + (self.s(20) - dot) / 2, dot, dot),
+                validation_color(&self.wizard.validation),
             );
             draw_text(
                 hdc,
                 self.fonts.body,
                 COL_TEXT_PRIMARY,
                 self.wizard.validation.summary(),
-                mk_rect(
-                    val_r.left + scale(16, dpi),
-                    val_r.top + scale(29, dpi),
-                    cw - scale(28, dpi),
-                    scale(36, dpi),
-                ),
+                mk_rect(pad + self.s(16), val_y, cw - self.s(16), self.s(40)),
                 DT_LEFT | DT_WORDBREAK,
             );
 
-            // Auto-detected candidate quick-pick list (up to 3)
-            let cand_y = val_y + val_h + scale(16, dpi);
-            if !self.wizard.detected_candidates.is_empty() {
-                draw_text(
-                    hdc,
-                    self.fonts.micro,
-                    COL_TEXT_MUTED,
-                    "AUTO-DETECTED FOLDERS",
-                    mk_rect(pad, cand_y, cw, scale(16, dpi)),
-                    DT_LEFT | DT_SINGLELINE,
-                );
-                for (i, cand) in self.wizard.detected_candidates.iter().take(3).enumerate() {
-                    let cy = cand_y + scale(20 + (i as i32) * 28, dpi);
-                    let cr = mk_rect(pad, cy, cw, scale(24, dpi));
-                    let is_sel = *cand == self.wizard.target_dir;
-                    let is_hov = self.hovered == Some(ControlId::Candidate(i));
-                    let fill = if is_sel || is_hov {
-                        COL_BG_SURFACE_HOVER
-                    } else {
-                        COL_BG_INSET
-                    };
-                    let bdr = if is_sel { COL_ACCENT_BLUE } else { COL_BORDER_SUBTLE };
-                    draw_flat_box(hdc, &cr, fill, bdr);
-                    let label = cand.to_string_lossy();
-                    draw_text(
-                        hdc,
-                        self.fonts.mono,
-                        if is_sel {
-                            COL_TEXT_PRIMARY
-                        } else {
-                            COL_TEXT_SECONDARY
-                        },
-                        &label,
-                        mk_rect(
-                            cr.left + scale(10, dpi),
-                            cr.top + scale(4, dpi),
-                            cw - scale(20, dpi),
-                            scale(18, dpi),
-                        ),
-                        DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
-                    );
-                    self.hits.push(HitRegion {
-                        id: ControlId::Candidate(i),
-                        rect: cr,
-                    });
-                }
-            }
-        }
-    }
-
-    unsafe fn paint_options(&mut self, hdc: *mut core::ffi::c_void, w: i32, top: i32) {
-        let dpi = self.dpi;
-        let pad = scale(24, dpi);
-        let cw = w - pad * 2;
-        let is_uninstall = self.wizard.action.is_uninstall();
-
-        unsafe {
+            let label_y = top + self.s(196);
             draw_text(
                 hdc,
-                self.fonts.title,
-                COL_TEXT_PRIMARY,
-                if is_uninstall {
-                    "Uninstall Options"
-                } else {
-                    "Installation Options"
-                },
-                mk_rect(pad, top + scale(18, dpi), cw, scale(28, dpi)),
+                self.fonts.micro,
+                COL_TEXT_MUTED,
+                "FOUND ON THIS PC",
+                mk_rect(pad, label_y, cw, self.s(14)),
                 DT_LEFT | DT_SINGLELINE,
             );
-            draw_text(
-                hdc,
-                self.fonts.body,
-                COL_TEXT_SECONDARY,
-                if is_uninstall {
-                    "Choose whether to keep or remove isolated multiplayer cache in data-mp\\."
-                } else {
-                    "Configure shortcuts and silent signed auto-updates (all recommended enabled)."
-                },
-                mk_rect(pad, top + scale(48, dpi), cw, scale(20, dpi)),
-                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
-            );
-
-            if is_uninstall {
-                self.paint_checkbox_card(
+            let rows_top = label_y + self.s(22);
+            if self.wizard.detected_candidates.is_empty() {
+                draw_text(
                     hdc,
-                    ControlId::OptPurgeDataMp,
-                    mk_rect(pad, top + scale(84, dpi), cw, scale(64, dpi)),
-                    self.wizard.options.purge_data_mp_on_uninstall,
-                    "Also purge isolated data-mp\\ folder",
-                    "Deletes multiplayer cache, NUI profile, and config. Singleplayer data\\ is NEVER touched.",
+                    self.fonts.small,
+                    COL_TEXT_SECONDARY,
+                    "Setup didn't find a game on this PC. Use Browse… to pick the folder.",
+                    mk_rect(pad, rows_top, cw, self.s(20)),
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                 );
-            } else {
-                let opts = [
-                    (
-                        ControlId::OptDesktop,
-                        self.wizard.options.create_desktop_shortcut,
-                        "Create Desktop shortcut (\"Play AmericasM\")",
-                        "One-click silent launcher shortcut on your Windows Desktop.",
-                    ),
-                    (
-                        ControlId::OptStartMenu,
-                        self.wizard.options.create_start_menu_shortcut,
-                        "Create Start Menu shortcut",
-                        "Adds Play AmericasM to Start Menu \\ Programs \\ AmericasM.",
-                    ),
-                    (
-                        ControlId::OptAutoUpdate,
-                        self.wizard.options.auto_update_on_launch,
-                        "Automatic signed updates on launch",
-                        "Silently checks Ed25519 + BLAKE3 verified GitHub Releases before starting.",
-                    ),
-                ];
-                for (i, (cid, checked, title, desc)) in opts.iter().enumerate() {
-                    let cy = top + scale(82 + (i as i32) * 74, dpi);
-                    self.paint_checkbox_card(
-                        hdc,
-                        *cid,
-                        mk_rect(pad, cy, cw, scale(64, dpi)),
-                        *checked,
-                        title,
-                        desc,
-                    );
+                return;
+            }
+            let row_h = self.s(36);
+            let step = self.s(42);
+            let max_rows =
+                (((bottom - self.s(10)) - rows_top + (step - row_h)) / step).max(1) as usize;
+            let candidates = self.wizard.detected_candidates.clone();
+            for (i, cand) in candidates.iter().take(max_rows).enumerate() {
+                let id = ControlId::Candidate(i);
+                let r = mk_rect(pad, rows_top + (i as i32) * step, cw, row_h);
+                let selected = *cand == self.wizard.target_dir;
+                let hovered = self.hovered == Some(id);
+                let fill = if selected || hovered {
+                    COL_BG_SURFACE_HOVER
+                } else {
+                    COL_BG_SURFACE
+                };
+                let border = if selected {
+                    COL_ACCENT_BLUE
+                } else if hovered {
+                    COL_TEXT_MUTED
+                } else {
+                    COL_BORDER_SUBTLE
+                };
+                draw_flat_box(hdc, &r, fill, border);
+                let cy = r.top + row_h / 2;
+                paint_radio(
+                    hdc,
+                    self.dpi,
+                    r.left + self.s(14),
+                    cy,
+                    selected,
+                    COL_ACCENT_BLUE,
+                    hovered,
+                );
+                let tag = self.candidate_tags.get(i).copied().unwrap_or("");
+                let tag_w = measure_text(hdc, self.fonts.small, tag);
+                draw_text(
+                    hdc,
+                    self.fonts.small,
+                    COL_TEXT_MUTED,
+                    tag,
+                    mk_rect(r.right - self.s(14) - tag_w, r.top, tag_w + 2, row_h),
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                );
+                let text_l = r.left + self.s(40);
+                draw_text(
+                    hdc,
+                    self.fonts.mono,
+                    if selected {
+                        COL_TEXT_PRIMARY
+                    } else {
+                        COL_TEXT_SECONDARY
+                    },
+                    &cand.to_string_lossy(),
+                    mk_rect(text_l, r.top, r.right - self.s(28) - tag_w - text_l, row_h),
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_PATH_ELLIPSIS,
+                );
+                if self.is_focused(id) {
+                    draw_frame(hdc, &inflate(&r, self.s(3)), COL_ACCENT_BLUE, 1);
                 }
+                self.hits.push(HitRegion { id, rect: r });
             }
         }
-    }
-
-    unsafe fn paint_checkbox_card(
-        &mut self,
-        hdc: *mut core::ffi::c_void,
-        id: ControlId,
-        rect: RECT,
-        checked: bool,
-        title: &str,
-        desc: &str,
-    ) {
-        let dpi = self.dpi;
-        let fill = if self.hovered == Some(id) {
-            COL_BG_SURFACE_HOVER
-        } else {
-            COL_BG_SURFACE
-        };
-        let border = if checked { COL_ACCENT_BLUE } else { COL_BORDER };
-        unsafe {
-            draw_flat_box(hdc, &rect, fill, border);
-
-            // Crisp flat square checkbox
-            let cb_sz = scale(18, dpi);
-            let cb_x = rect.left + scale(16, dpi);
-            let cb_y = rect.top + (rect.bottom - rect.top - cb_sz) / 2;
-            let cb_r = mk_rect(cb_x, cb_y, cb_sz, cb_sz);
-            if checked {
-                draw_flat_box(hdc, &cb_r, COL_ACCENT_BLUE, COL_ACCENT_BLUE);
-                let pen = CreatePen(PS_SOLID, scale(2, dpi).max(2), COL_BG_INSET);
-                let old_p = SelectObject(hdc, pen);
-                MoveToEx(hdc, cb_x + scale(4, dpi), cb_y + scale(9, dpi), null_mut());
-                LineTo(hdc, cb_x + scale(7, dpi), cb_y + scale(13, dpi));
-                LineTo(hdc, cb_x + scale(14, dpi), cb_y + scale(5, dpi));
-                SelectObject(hdc, old_p);
-                DeleteObject(pen);
-            } else {
-                draw_flat_box(hdc, &cb_r, COL_BG_INSET, COL_BORDER);
-            }
-
-            let tx = cb_x + cb_sz + scale(14, dpi);
-            let tw = rect.right - tx - scale(14, dpi);
-            draw_text(
-                hdc,
-                self.fonts.body_bold,
-                COL_TEXT_PRIMARY,
-                title,
-                mk_rect(tx, rect.top + scale(11, dpi), tw, scale(18, dpi)),
-                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
-            );
-            draw_text(
-                hdc,
-                self.fonts.body,
-                COL_TEXT_SECONDARY,
-                desc,
-                mk_rect(tx, rect.top + scale(33, dpi), tw, scale(20, dpi)),
-                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
-            );
-        }
-        self.hits.push(HitRegion { id, rect });
     }
 
     unsafe fn paint_progress(
@@ -1557,308 +2415,336 @@ impl WizardWindowState {
         top: i32,
         bottom: i32,
     ) {
-        let dpi = self.dpi;
-        let pad = scale(24, dpi);
+        let pad = self.s(WIZARD_PAD);
         let cw = w - pad * 2;
-        let pct_int = self.display_progress.round().clamp(0.0, 100.0) as i32;
-
+        let pct = self.display_progress.round().clamp(0.0, 100.0) as i32;
         unsafe {
             draw_text(
                 hdc,
                 self.fonts.title,
                 COL_TEXT_PRIMARY,
                 self.wizard.action.progress_heading(),
-                mk_rect(pad, top + scale(18, dpi), cw - scale(64, dpi), scale(28, dpi)),
-                DT_LEFT | DT_SINGLELINE,
+                mk_rect(pad, top + self.s(22), cw - self.s(90), self.s(32)),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
             );
             draw_text(
                 hdc,
                 self.fonts.section,
                 COL_ACCENT_BLUE,
-                &format!("{pct_int}%"),
-                mk_rect(w - pad - scale(60, dpi), top + scale(21, dpi), scale(60, dpi), scale(22, dpi)),
-                DT_RIGHT | DT_SINGLELINE,
+                &format!("{pct}%"),
+                mk_rect(
+                    w - pad - self.s(90),
+                    top + self.s(22),
+                    self.s(90),
+                    self.s(32),
+                ),
+                DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
             );
             draw_text(
                 hdc,
                 self.fonts.body,
                 COL_TEXT_SECONDARY,
                 &self.wizard.status_headline,
-                mk_rect(pad, top + scale(49, dpi), cw, scale(20, dpi)),
-                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+                mk_rect(pad, top + self.s(56), cw, self.s(20)),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
             );
 
-            // Flat Industrial progress bar (#11161E well, 1px #2E3A4B border, solid #4CA3E8 fill)
-            let bar_y = top + scale(78, dpi);
-            let bar_h = scale(14, dpi);
-            let bar_r = mk_rect(pad, bar_y, cw, bar_h);
-            draw_flat_box(hdc, &bar_r, COL_BG_INSET, COL_BORDER);
-            let fill_w = ((cw - 2) * pct_int) / 100;
+            let bar = mk_rect(pad, top + self.s(92), cw, self.s(8));
+            draw_flat_box(hdc, &bar, COL_BG_INSET, COL_BORDER);
+            let fill_w = ((cw - 2) * pct) / 100;
             if fill_w > 0 {
-                let fill_r = mk_rect(pad + 1, bar_y + 1, fill_w, bar_h - 2);
-                fill_solid(hdc, &fill_r, COL_ACCENT_BLUE);
+                fill_solid(
+                    hdc,
+                    &mk_rect(bar.left + 1, bar.top + 1, fill_w, bar.bottom - bar.top - 2),
+                    COL_ACCENT_BLUE,
+                );
             }
 
-            // Step-by-step readable log panel (#11161E)
-            let log_y = bar_y + bar_h + scale(16, dpi);
-            let log_h = (bottom - log_y - scale(16, dpi)).max(scale(120, dpi));
-            let log_r = mk_rect(pad, log_y, cw, log_h);
-            draw_flat_box(hdc, &log_r, COL_BG_INSET, COL_BORDER);
-
-            let line_h = scale(19, dpi);
-            let max_lines = ((log_h - scale(16, dpi)) / line_h).max(1) as usize;
-            let total = self.wizard.log_lines.len();
-            let start = total.saturating_sub(max_lines);
-            for (i, line) in self.wizard.log_lines[start..].iter().enumerate() {
-                let ly = log_y + scale(8, dpi) + (i as i32) * line_h;
-                let is_last = start + i + 1 == total;
+            // What has happened so far: finished steps get a check, the current one a dot.
+            let mut steps: Vec<&str> = Vec::new();
+            for line in &self.wizard.log_lines {
+                if steps.last() != Some(&line.as_str()) {
+                    steps.push(line.as_str());
+                }
+            }
+            let list_top = top + self.s(124);
+            let row_h = self.s(28);
+            let max_rows = ((bottom - self.s(10) - list_top) / row_h).max(1) as usize;
+            let start = steps.len().saturating_sub(max_rows);
+            let running = self.wizard.operation_running;
+            for (i, line) in steps[start..].iter().enumerate() {
+                let y = list_top + (i as i32) * row_h;
+                let is_current = running && start + i + 1 == steps.len();
+                let icon_r = mk_rect(pad, y, self.s(20), row_h);
+                if is_current {
+                    let d = self.s(8);
+                    fill_solid(
+                        hdc,
+                        &mk_rect(
+                            icon_r.left + (self.s(20) - d) / 2,
+                            y + (row_h - d) / 2,
+                            d,
+                            d,
+                        ),
+                        COL_ACCENT_BLUE,
+                    );
+                } else {
+                    draw_text(
+                        hdc,
+                        self.fonts.icon_small,
+                        COL_STATUS_OK,
+                        ICON_CHECK,
+                        icon_r,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                    );
+                }
                 draw_text(
                     hdc,
-                    self.fonts.mono,
-                    if is_last {
+                    self.fonts.body,
+                    if is_current {
                         COL_TEXT_PRIMARY
                     } else {
                         COL_TEXT_SECONDARY
                     },
-                    &format!("> {line}"),
-                    mk_rect(pad + scale(12, dpi), ly, cw - scale(24, dpi), line_h),
-                    DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    line,
+                    mk_rect(pad + self.s(30), y, cw - self.s(30), row_h),
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                 );
             }
         }
     }
 
-    unsafe fn paint_complete(&mut self, hdc: *mut core::ffi::c_void, w: i32, top: i32) {
-        let dpi = self.dpi;
-        let pad = scale(24, dpi);
-        let cw = w - pad * 2;
-
+    unsafe fn paint_detail_rows(
+        &self,
+        hdc: *mut core::ffi::c_void,
+        x: i32,
+        y: i32,
+        width: i32,
+        rows: &[(&str, String, COLORREF)],
+    ) {
+        let row_h = self.s(30);
+        let pad_v = self.s(8);
+        let card = mk_rect(x, y, width, pad_v * 2 + row_h * rows.len() as i32);
         unsafe {
-            match &self.wizard.outcome {
+            draw_flat_box(hdc, &card, COL_BG_SURFACE, COL_BORDER);
+            for (i, (label, value, col)) in rows.iter().enumerate() {
+                let ry = y + pad_v + (i as i32) * row_h;
+                if i > 0 {
+                    draw_hline(
+                        hdc,
+                        x + self.s(16),
+                        x + width - self.s(16),
+                        ry,
+                        COL_BORDER_SUBTLE,
+                    );
+                }
+                draw_text(
+                    hdc,
+                    self.fonts.body,
+                    COL_TEXT_MUTED,
+                    label,
+                    mk_rect(x + self.s(16), ry, self.s(150), row_h),
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                );
+                draw_text(
+                    hdc,
+                    self.fonts.body,
+                    *col,
+                    value,
+                    mk_rect(x + self.s(170), ry, width - self.s(186), row_h),
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_PATH_ELLIPSIS,
+                );
+            }
+        }
+    }
+
+    unsafe fn paint_complete(
+        &mut self,
+        hdc: *mut core::ffi::c_void,
+        w: i32,
+        top: i32,
+        bottom: i32,
+    ) {
+        let pad = self.s(WIZARD_PAD);
+        let cw = w - pad * 2;
+        let text_x = pad + self.s(60);
+        let text_w = w - pad - text_x;
+        let icon_r = mk_rect(pad, top + self.s(24), self.s(44), self.s(44));
+        let center = DT_CENTER | DT_VCENTER | DT_SINGLELINE;
+        let outcome = self.wizard.outcome.clone();
+        unsafe {
+            match outcome {
                 Some(WizardOutcome::Installed {
                     version,
-                    blake3_short,
                     already_up_to_date,
-                    shortcuts_created,
+                    ..
                 }) => {
-                    let banner_r = mk_rect(pad, top + scale(18, dpi), cw, scale(66, dpi));
-                    draw_flat_box(hdc, &banner_r, COL_BG_SURFACE, COL_BORDER);
-                    fill_solid(
-                        hdc,
-                        &mk_rect(
-                            banner_r.left + 1,
-                            banner_r.top + 1,
-                            scale(4, dpi),
-                            scale(64, dpi),
-                        ),
-                        COL_STATUS_OK,
-                    );
                     draw_text(
                         hdc,
-                        self.fonts.title,
+                        self.fonts.icon_large,
                         COL_STATUS_OK,
-                        if *already_up_to_date {
-                            "AmericasM Is Up To Date"
-                        } else {
-                            "AmericasM Installed Successfully"
-                        },
-                        mk_rect(
-                            pad + scale(16, dpi),
-                            top + scale(26, dpi),
-                            cw - scale(28, dpi),
-                            scale(26, dpi),
-                        ),
-                        DT_LEFT | DT_SINGLELINE,
+                        ICON_COMPLETED,
+                        icon_r,
+                        center,
                     );
-                    draw_text(
-                        hdc,
-                        self.fonts.body,
-                        COL_TEXT_SECONDARY,
-                        "Ed25519 + BLAKE3 verification passed. Click Launch AmericasM to play.",
-                        mk_rect(
-                            pad + scale(16, dpi),
-                            top + scale(55, dpi),
-                            cw - scale(28, dpi),
-                            scale(20, dpi),
-                        ),
-                        DT_LEFT | DT_SINGLELINE,
-                    );
-
-                    let card_y = top + scale(100, dpi);
-                    let card_r = mk_rect(pad, card_y, cw, scale(152, dpi));
-                    draw_flat_box(hdc, &card_r, COL_BG_SURFACE, COL_BORDER);
-
-                    let folder_str = self.wizard.target_dir.to_string_lossy().into_owned();
+                    let title = if already_up_to_date {
+                        "AmericasM is up to date"
+                    } else {
+                        match self.wizard.action {
+                            WizardAction::Update => "AmericasM was updated",
+                            WizardAction::Repair => "AmericasM was repaired",
+                            _ => "AmericasM is installed",
+                        }
+                    };
+                    let subtitle = if desktop_shortcut_exists(&self.wizard.target_dir) {
+                        "Start it with Play, or with the Play AmericasM shortcut."
+                    } else {
+                        "Start it with Play."
+                    };
+                    self.paint_title(hdc, text_x, top, text_w, title, subtitle);
                     let rows = [
-                        ("Installed Version", format!("v{version}"), COL_TEXT_PRIMARY),
-                        ("Module BLAKE3", format!("{blake3_short}..."), COL_ACCENT_BLUE),
-                        ("Install Folder", folder_str, COL_TEXT_PRIMARY),
+                        ("Version", version, COL_TEXT_PRIMARY),
                         (
-                            "Shortcuts Created",
-                            format!("{shortcuts_created} (.lnk silent launcher)"),
-                            COL_TEXT_SECONDARY,
+                            "Game folder",
+                            self.wizard.target_dir.to_string_lossy().into_owned(),
+                            COL_TEXT_PRIMARY,
                         ),
+                        ("Shortcuts", self.shortcut_summary.clone(), COL_TEXT_PRIMARY),
                         (
-                            "Singleplayer data\\",
-                            "UNTOUCHED".to_owned(),
-                            COL_STATUS_OK,
+                            "Updates",
+                            if self.wizard.options.auto_update_on_launch {
+                                "Automatic, checked each time you play".to_owned()
+                            } else {
+                                "Manual, run Setup to update".to_owned()
+                            },
+                            COL_TEXT_PRIMARY,
                         ),
+                        ("Singleplayer saves", "Untouched".to_owned(), COL_STATUS_OK),
                     ];
-                    for (i, (k, v, col)) in rows.iter().enumerate() {
-                        let ry = card_y + scale(14 + (i as i32) * 26, dpi);
-                        draw_text(
-                            hdc,
-                            self.fonts.body_bold,
-                            COL_TEXT_MUTED,
-                            k,
-                            mk_rect(pad + scale(16, dpi), ry, scale(160, dpi), scale(20, dpi)),
-                            DT_LEFT | DT_SINGLELINE,
-                        );
-                        draw_text(
-                            hdc,
-                            self.fonts.mono,
-                            *col,
-                            v,
-                            mk_rect(
-                                pad + scale(180, dpi),
-                                ry,
-                                cw - scale(196, dpi),
-                                scale(20, dpi),
-                            ),
-                            DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
-                        );
-                    }
+                    self.paint_detail_rows(hdc, pad, top + self.s(100), cw, &rows);
                 }
                 Some(WizardOutcome::Uninstalled {
                     removed_asi,
                     purged_data_mp,
                 }) => {
-                    let banner_r = mk_rect(pad, top + scale(18, dpi), cw, scale(66, dpi));
-                    draw_flat_box(hdc, &banner_r, COL_BG_SURFACE, COL_BORDER);
-                    fill_solid(
+                    draw_text(
                         hdc,
-                        &mk_rect(
-                            banner_r.left + 1,
-                            banner_r.top + 1,
-                            scale(4, dpi),
-                            scale(64, dpi),
-                        ),
+                        self.fonts.icon_large,
                         COL_STATUS_OK,
+                        ICON_COMPLETED,
+                        icon_r,
+                        center,
+                    );
+                    self.paint_title(
+                        hdc,
+                        text_x,
+                        top,
+                        text_w,
+                        "AmericasM was removed",
+                        "Your game and singleplayer saves were not changed.",
+                    );
+                    let rows = [
+                        (
+                            "AmericasM files",
+                            if removed_asi {
+                                "Removed"
+                            } else {
+                                "Already gone"
+                            }
+                            .to_owned(),
+                            COL_TEXT_PRIMARY,
+                        ),
+                        (
+                            "Multiplayer settings",
+                            if purged_data_mp {
+                                "Deleted"
+                            } else {
+                                "Kept in the data-mp folder"
+                            }
+                            .to_owned(),
+                            COL_TEXT_PRIMARY,
+                        ),
+                        ("Shortcuts", "Removed".to_owned(), COL_TEXT_PRIMARY),
+                        ("Singleplayer saves", "Untouched".to_owned(), COL_STATUS_OK),
+                    ];
+                    self.paint_detail_rows(hdc, pad, top + self.s(100), cw, &rows);
+                }
+                Some(WizardOutcome::Failed { message }) => {
+                    let fe = friendly_error(&message);
+                    draw_text(
+                        hdc,
+                        self.fonts.icon_large,
+                        COL_STATUS_DANGER,
+                        ICON_ERROR,
+                        icon_r,
+                        center,
                     );
                     draw_text(
                         hdc,
                         self.fonts.title,
                         COL_TEXT_PRIMARY,
-                        "AmericasM Uninstalled",
-                        mk_rect(
-                            pad + scale(16, dpi),
-                            top + scale(26, dpi),
-                            cw - scale(28, dpi),
-                            scale(26, dpi),
-                        ),
-                        DT_LEFT | DT_SINGLELINE,
+                        fe.title,
+                        mk_rect(text_x, top + self.s(22), text_w, self.s(32)),
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                     );
                     draw_text(
                         hdc,
                         self.fonts.body,
                         COL_TEXT_SECONDARY,
-                        "AmericasM files and shortcuts were cleanly removed.",
-                        mk_rect(
-                            pad + scale(16, dpi),
-                            top + scale(55, dpi),
-                            cw - scale(28, dpi),
-                            scale(20, dpi),
-                        ),
-                        DT_LEFT | DT_SINGLELINE,
-                    );
-
-                    let card_y = top + scale(100, dpi);
-                    let card_r = mk_rect(pad, card_y, cw, scale(104, dpi));
-                    draw_flat_box(hdc, &card_r, COL_BG_SURFACE, COL_BORDER);
-                    let rows = [
-                        (
-                            "Removed americasm.asi",
-                            if *removed_asi { "Yes" } else { "Already absent" },
-                            COL_TEXT_PRIMARY,
-                        ),
-                        (
-                            "Purged data-mp\\",
-                            if *purged_data_mp { "Yes" } else { "Preserved" },
-                            COL_TEXT_SECONDARY,
-                        ),
-                        ("Singleplayer data\\", "UNTOUCHED", COL_STATUS_OK),
-                    ];
-                    for (i, (k, v, col)) in rows.iter().enumerate() {
-                        let ry = card_y + scale(14 + (i as i32) * 26, dpi);
-                        draw_text(
-                            hdc,
-                            self.fonts.body_bold,
-                            COL_TEXT_MUTED,
-                            k,
-                            mk_rect(pad + scale(16, dpi), ry, scale(180, dpi), scale(20, dpi)),
-                            DT_LEFT | DT_SINGLELINE,
-                        );
-                        draw_text(
-                            hdc,
-                            self.fonts.mono,
-                            *col,
-                            v,
-                            mk_rect(
-                                pad + scale(200, dpi),
-                                ry,
-                                cw - scale(216, dpi),
-                                scale(20, dpi),
-                            ),
-                            DT_LEFT | DT_SINGLELINE,
-                        );
-                    }
-                }
-                Some(WizardOutcome::Failed { message }) => {
-                    let banner_r = mk_rect(pad, top + scale(18, dpi), cw, scale(140, dpi));
-                    draw_flat_box(hdc, &banner_r, COL_BG_SURFACE, COL_STATUS_DANGER);
-                    fill_solid(
-                        hdc,
-                        &mk_rect(
-                            banner_r.left + 1,
-                            banner_r.top + 1,
-                            scale(4, dpi),
-                            scale(138, dpi),
-                        ),
-                        COL_STATUS_DANGER,
-                    );
-                    draw_text(
-                        hdc,
-                        self.fonts.title,
-                        COL_STATUS_DANGER,
-                        "Operation Did Not Complete",
-                        mk_rect(
-                            pad + scale(16, dpi),
-                            top + scale(28, dpi),
-                            cw - scale(28, dpi),
-                            scale(26, dpi),
-                        ),
-                        DT_LEFT | DT_SINGLELINE,
-                    );
-                    draw_text(
-                        hdc,
-                        self.fonts.body,
-                        COL_TEXT_PRIMARY,
-                        message,
-                        mk_rect(
-                            pad + scale(16, dpi),
-                            top + scale(62, dpi),
-                            cw - scale(28, dpi),
-                            scale(84, dpi),
-                        ),
+                        fe.hint,
+                        mk_rect(text_x, top + self.s(56), text_w, self.s(40)),
                         DT_LEFT | DT_WORDBREAK,
                     );
+
+                    let box_top = top + self.s(112);
+                    let box_h = (bottom - self.s(18) - box_top).min(self.s(200));
+                    let details = mk_rect(pad, box_top, cw, box_h);
+                    draw_flat_box(hdc, &details, COL_BG_INSET, COL_BORDER);
                     draw_text(
                         hdc,
-                        self.fonts.body,
-                        COL_STATUS_OK,
-                        "No files were corrupted — Singleplayer data\\ remains UNTOUCHED.",
-                        mk_rect(pad, top + scale(174, dpi), cw, scale(22, dpi)),
+                        self.fonts.micro,
+                        COL_TEXT_MUTED,
+                        "DETAILS",
+                        mk_rect(
+                            details.left + self.s(14),
+                            details.top + self.s(12),
+                            self.s(120),
+                            self.s(14),
+                        ),
                         DT_LEFT | DT_SINGLELINE,
+                    );
+                    let copy_label = if self.details_copied {
+                        "Copied"
+                    } else {
+                        "Copy details"
+                    };
+                    let bw = button_width(hdc, &self.fonts, copy_label, BtnKind::Ghost, self.dpi);
+                    let copy_r = mk_rect(
+                        details.right - self.s(8) - bw,
+                        details.top + self.s(6),
+                        bw,
+                        self.s(28),
+                    );
+                    self.button(
+                        hdc,
+                        ControlId::BtnCopyDetails,
+                        copy_r,
+                        copy_label,
+                        BtnKind::Ghost,
+                        true,
+                    );
+                    draw_text(
+                        hdc,
+                        self.fonts.mono,
+                        COL_TEXT_SECONDARY,
+                        &message,
+                        mk_rect(
+                            details.left + self.s(14),
+                            details.top + self.s(40),
+                            cw - self.s(28),
+                            box_h - self.s(50),
+                        ),
+                        DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS,
                     );
                 }
                 None => {}
@@ -1866,165 +2752,224 @@ impl WizardWindowState {
         }
     }
 
-    unsafe fn paint_footer_buttons(
+    unsafe fn paint_footer(
         &mut self,
         hdc: *mut core::ffi::c_void,
         w: i32,
-        footer_top: i32,
-        footer_h: i32,
+        foot_top: i32,
+        foot_h: i32,
     ) {
-        let dpi = self.dpi;
-        let btn_h = scale(34, dpi);
-        let by = footer_top + (footer_h - btn_h) / 2;
-        let gap = scale(10, dpi);
-        let mut right_edge = w - scale(20, dpi);
-
-        // Helper closure to paint a flat industrial button right-to-left
-        let mut draw_btn = |id: ControlId,
-                            label: &str,
-                            btn_w: i32,
-                            kind: u8,
-                            enabled: bool| {
-            right_edge -= btn_w;
-            let r = mk_rect(right_edge, by, btn_w, btn_h);
-            let hovered = enabled && self.hovered == Some(id);
-            let pressed = enabled && self.pressed == Some(id);
-            let (fill, border, text_col) = if !enabled {
-                (COL_BG_INSET, COL_BORDER_SUBTLE, COL_TEXT_MUTED)
-            } else {
-                match kind {
-                    1 => {
-                        // Primary green CTA (#5B8E1C)
-                        let f = if pressed {
-                            COL_ACCENT_PLAY_PRESS
-                        } else if hovered {
-                            COL_ACCENT_PLAY_HOVER
-                        } else {
-                            COL_ACCENT_PLAY
-                        };
-                        (f, f, COL_TEXT_PRIMARY)
-                    }
-                    2 => {
-                        // Danger CTA (#D94444)
-                        let f = if hovered {
-                            COL_STATUS_DANGER_HOVER
-                        } else {
-                            COL_STATUS_DANGER
-                        };
-                        (f, f, COL_TEXT_PRIMARY)
-                    }
-                    _ => {
-                        // Secondary flat industrial button
-                        let f = if hovered {
-                            COL_BG_SURFACE_HOVER
-                        } else {
-                            COL_BG_SURFACE
-                        };
-                        (f, COL_BORDER, COL_TEXT_PRIMARY)
-                    }
+        let can = self.wizard.validation.can_proceed();
+        let existing = matches!(self.wizard.mode, WizardMode::ExistingInstall { .. });
+        let needs_attention = matches!(
+            self.wizard.validation,
+            FolderValidation::NeedsAttention { .. }
+        );
+        let mut manage_link = false;
+        let (buttons, note): (Vec<(ControlId, &str, BtnKind, bool)>, &str) = match self.wizard.page
+        {
+            WizardPage::Welcome | WizardPage::Options => {
+                let primary = if !can {
+                    (
+                        ControlId::BtnPrimary,
+                        "Choose folder…",
+                        BtnKind::Primary,
+                        true,
+                    )
+                } else if existing {
+                    let kind = if self.wizard.action.is_uninstall() {
+                        BtnKind::Danger
+                    } else {
+                        BtnKind::Primary
+                    };
+                    (
+                        ControlId::BtnPrimary,
+                        self.wizard.action.primary_verb(),
+                        kind,
+                        true,
+                    )
+                } else if needs_attention {
+                    (
+                        ControlId::BtnPrimary,
+                        "Install anyway",
+                        BtnKind::Primary,
+                        true,
+                    )
+                } else {
+                    (ControlId::BtnPrimary, "Install", BtnKind::Primary, true)
+                };
+                if existing {
+                    (
+                        vec![
+                            primary,
+                            (ControlId::BtnPlay, "Play", BtnKind::Secondary, true),
+                            (ControlId::BtnClose, "Close", BtnKind::Secondary, true),
+                        ],
+                        "",
+                    )
+                } else {
+                    (
+                        vec![
+                            primary,
+                            (ControlId::BtnClose, "Cancel", BtnKind::Secondary, true),
+                        ],
+                        "Takes about a minute. Needs an internet connection.",
+                    )
                 }
-            };
-            unsafe {
-                draw_flat_box(hdc, &r, fill, border);
-                draw_text(
-                    hdc,
-                    self.fonts.body_bold,
-                    text_col,
-                    label,
-                    r,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                );
             }
-            if enabled {
-                self.hits.push(HitRegion { id, rect: r });
-            }
-            right_edge -= gap;
+            WizardPage::InstallFolder => (
+                vec![
+                    (
+                        ControlId::BtnPrimary,
+                        "Use this folder",
+                        BtnKind::Primary,
+                        can,
+                    ),
+                    (ControlId::BtnBack, "Back", BtnKind::Secondary, true),
+                ],
+                "",
+            ),
+            WizardPage::Progress => (
+                vec![(ControlId::BtnPrimary, "Working…", BtnKind::Secondary, false)],
+                "Please keep this window open.",
+            ),
+            WizardPage::Complete => match self.wizard.outcome {
+                Some(WizardOutcome::Installed { .. }) => {
+                    manage_link = true;
+                    (
+                        vec![
+                            (ControlId::BtnPrimary, "Play now", BtnKind::Primary, true),
+                            (
+                                ControlId::BtnOpenHub,
+                                "Server browser",
+                                BtnKind::Secondary,
+                                true,
+                            ),
+                            (ControlId::BtnClose, "Close", BtnKind::Secondary, true),
+                        ],
+                        "",
+                    )
+                }
+                Some(WizardOutcome::Failed { .. }) => (
+                    vec![
+                        (ControlId::BtnPrimary, "Try again", BtnKind::Primary, can),
+                        (
+                            ControlId::BtnChangeFolder,
+                            "Change folder",
+                            BtnKind::Secondary,
+                            true,
+                        ),
+                        (ControlId::BtnClose, "Close", BtnKind::Secondary, true),
+                    ],
+                    "Your singleplayer saves were not changed.",
+                ),
+                _ => (
+                    vec![(ControlId::BtnPrimary, "Close", BtnKind::Primary, true)],
+                    "",
+                ),
+            },
         };
 
-        match self.wizard.page {
-            WizardPage::Welcome => {
-                draw_btn(ControlId::BtnPrimary, "Next", scale(104, dpi), 1, true);
-                draw_btn(ControlId::BtnSecondary, "Cancel", scale(88, dpi), 0, true);
+        let btn_h = self.s(36);
+        let by = foot_top + (foot_h - btn_h) / 2;
+        let mut right = w - self.s(WIZARD_PAD);
+        unsafe {
+            for (id, label, kind, enabled) in &buttons {
+                let bw = button_width(hdc, &self.fonts, label, *kind, self.dpi);
+                let r = mk_rect(right - bw, by, bw, btn_h);
+                self.button(hdc, *id, r, label, *kind, *enabled);
+                right -= bw + self.s(10);
             }
-            WizardPage::InstallFolder => {
-                draw_btn(
-                    ControlId::BtnPrimary,
-                    "Next",
-                    scale(104, dpi),
-                    1,
-                    self.wizard.can_go_next(),
+            let pad = self.s(WIZARD_PAD);
+            if manage_link {
+                let label = "Repair or uninstall";
+                let bw = button_width(hdc, &self.fonts, label, BtnKind::Ghost, self.dpi);
+                self.button(
+                    hdc,
+                    ControlId::BtnManage,
+                    mk_rect(pad - self.s(12), by, bw, btn_h),
+                    label,
+                    BtnKind::Ghost,
+                    true,
                 );
-                draw_btn(ControlId::BtnBack, "Back", scale(88, dpi), 0, true);
-                draw_btn(ControlId::BtnSecondary, "Cancel", scale(88, dpi), 0, true);
-            }
-            WizardPage::Options => {
-                let kind = if self.wizard.action.is_uninstall() {
-                    2
-                } else {
-                    1
-                };
-                draw_btn(
-                    ControlId::BtnPrimary,
-                    self.wizard.action.primary_verb(),
-                    scale(152, dpi),
-                    kind,
-                    self.wizard.can_go_next(),
+            } else if !note.is_empty() {
+                draw_text(
+                    hdc,
+                    self.fonts.small,
+                    COL_TEXT_MUTED,
+                    note,
+                    mk_rect(pad, foot_top, (right - pad).max(0), foot_h),
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                 );
-                draw_btn(ControlId::BtnBack, "Back", scale(88, dpi), 0, true);
-                draw_btn(ControlId::BtnSecondary, "Cancel", scale(88, dpi), 0, true);
-            }
-            WizardPage::Progress => {
-                draw_btn(ControlId::BtnPrimary, "Working...", scale(116, dpi), 0, false);
-            }
-            WizardPage::Complete => {
-                if matches!(self.wizard.outcome, Some(WizardOutcome::Installed { .. })) {
-                    draw_btn(
-                        ControlId::BtnPrimary,
-                        "Launch AmericasM",
-                        scale(150, dpi),
-                        1,
-                        true,
-                    );
-                    draw_btn(
-                        ControlId::BtnOpenHub,
-                        "Quick-Play Hub",
-                        scale(124, dpi),
-                        0,
-                        true,
-                    );
-                    draw_btn(
-                        ControlId::BtnSecondary,
-                        "Repair / Uninstall",
-                        scale(130, dpi),
-                        0,
-                        true,
-                    );
-                } else {
-                    draw_btn(ControlId::BtnPrimary, "Close", scale(104, dpi), 1, true);
-                    if self.wizard.can_go_back() {
-                        draw_btn(ControlId::BtnBack, "Back", scale(88, dpi), 0, true);
-                    }
-                }
             }
         }
     }
 }
 
-/// Launches the native Win32 Flat Industrial 5-page Setup Wizard (`640×460` DPI-scaled).
-pub fn run_setup_wizard(pubkey_override: Option<String>, force: bool) -> Result<()> {
+/// Opens Setup: one click installs into the detected game folder; an existing install offers
+/// Update, Repair and Uninstall.
+pub fn run_setup_wizard(
+    target: Option<PathBuf>,
+    pubkey_override: Option<String>,
+    force: bool,
+) -> Result<()> {
+    // A folder named with `--target` comes first, shown as it is even when no game is there,
+    // so Setup never quietly works on another folder. Then Setup started from a game folder (or
+    // its bin\) works on that folder, so a player with two installs manages the one they opened
+    // Setup from. Otherwise: the remembered folder.
+    let own_folder = std::env::current_exe()
+        .ok()
+        .and_then(|exe| program::own_install_folder(&exe));
     let remembered = default_saved_path_file()
         .as_deref()
         .and_then(load_saved_install_path);
     let detected = auto_detect_install_dirs();
-    let wizard = WizardState::new(remembered, detected);
+    let wizard = WizardState::new(target.or(own_folder).or(remembered), detected);
+    run_setup_wizard_with(wizard, pubkey_override, force)
+}
 
-    let (launch_target, open_hub_target) = run_wizard_window(wizard, pubkey_override, force)?;
+/// Uninstall from Installed apps: Setup opens on `target_dir` with Uninstall chosen, so the
+/// player sees what goes and confirms. A folder where AmericasM is no longer installed only
+/// loses its Installed apps entry.
+pub fn run_uninstall_wizard(target_dir: PathBuf) -> Result<()> {
+    let installed = inspect_install(&target_dir, None)
+        .map(|s| s.installed)
+        .unwrap_or(false);
+    if !installed {
+        let _ = program::remove_registry_entries(&target_dir);
+        remove_user_shortcuts(&target_dir);
+        let leftovers = program::remove_program_files(&target_dir);
+        let _ = program::remove_after_exit(&leftovers);
+        show_info_box(
+            "AmericasM",
+            &format!(
+                "AmericasM is not installed in {}.
+
+It was removed from Installed apps.",
+                target_dir.display()
+            ),
+        );
+        return Ok(());
+    }
+    let mut wizard = WizardState::new(Some(target_dir), Vec::new());
+    wizard.select_action(WizardAction::Uninstall);
+    run_setup_wizard_with(wizard, None, false)
+}
+
+fn run_setup_wizard_with(
+    wizard: WizardState,
+    pubkey_override: Option<String>,
+    force: bool,
+) -> Result<()> {
+    let (launch_target, open_hub_target) =
+        run_wizard_window(wizard, pubkey_override.clone(), force)?;
     if let Some(target_dir) = open_hub_target {
         return run_quick_play_hub(Some(target_dir));
     }
-    if let Some(target_dir) = launch_target {
-        // Hand off directly to the silent game launch (zero console window).
-        spawn_game_silent(&target_dir)?;
+    if let Some((target_dir, just_updated)) = launch_target {
+        // Same path as the Play shortcut (visible progress and errors), without a second update
+        // check right after Setup installed or updated.
+        return run_launch_splash(Some(target_dir), pubkey_override, None, !just_updated);
     }
     Ok(())
 }
@@ -2033,7 +2978,24 @@ fn run_wizard_window(
     wizard: WizardState,
     pubkey_override: Option<String>,
     force_install: bool,
-) -> Result<(Option<PathBuf>, Option<PathBuf>)> {
+) -> Result<(Option<(PathBuf, bool)>, Option<PathBuf>)> {
+    let candidate_tags = wizard
+        .detected_candidates
+        .iter()
+        .map(|p| {
+            if inspect_install(p, None)
+                .map(|s| s.installed)
+                .unwrap_or(false)
+            {
+                "AmericasM installed"
+            } else if americasm_installer::host::detect_host(p).is_some() {
+                "Game found"
+            } else {
+                "Possible game"
+            }
+        })
+        .collect();
+
     unsafe {
         let hinstance = GetModuleHandleW(null());
         let class_name = to_wide("AmericasMSetupWizardWnd");
@@ -2058,17 +3020,9 @@ fn run_wizard_window(
         RegisterClassExW(&wc);
 
         let sys_dpi = GetDpiForSystem().max(96);
-        let win_w = scale(640, sys_dpi);
-        let win_h = scale(460, sys_dpi);
-        let mut work = RECT {
-            left: 0,
-            top: 0,
-            right: 1920,
-            bottom: 1080,
-        };
-        let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut work).cast(), 0);
-        let x = work.left + ((work.right - work.left) - win_w) / 2;
-        let y = work.top + ((work.bottom - work.top) - win_h) / 2;
+        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+        let (win_w, win_h) = outer_window_size(WIZARD_CLIENT_W, WIZARD_CLIENT_H, style, sys_dpi);
+        let (x, y) = centered_origin(win_w, win_h);
 
         let state = Box::new(WizardWindowState {
             hwnd: null_mut(),
@@ -2084,15 +3038,20 @@ fn run_wizard_window(
             hits: Vec::new(),
             hovered: None,
             pressed: None,
+            focus: None,
+            focus_visible: false,
             tracking_mouse: false,
             suppress_edit_change: false,
             launch_after_close: false,
+            launch_just_updated: false,
             open_hub_after_close: false,
+            candidate_tags,
+            details_copied: false,
+            shortcut_summary: String::new(),
         });
         let state_ptr = Box::into_raw(state);
 
         let title = to_wide("AmericasM Setup");
-        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_VISIBLE;
         let hwnd = CreateWindowExW(
             0,
             class_name.as_ptr(),
@@ -2122,24 +3081,19 @@ fn run_wizard_window(
         }
         ShowWindow(hwnd, SW_SHOW);
 
-        let mut msg: MSG = std::mem::zeroed();
-        while GetMessageW(&raw mut msg, null_mut(), 0, 0) > 0 {
-            TranslateMessage(&raw const msg);
-            DispatchMessageW(&raw const msg);
-        }
+        run_window_loop(hwnd, null_mut());
 
         let final_state = Box::from_raw(state_ptr);
         DeleteObject(final_state.edit_bg_brush);
-        let launch_dir = if final_state.launch_after_close {
-            Some(final_state.wizard.target_dir.clone())
-        } else {
-            None
-        };
-        let hub_dir = if final_state.open_hub_after_close {
-            Some(final_state.wizard.target_dir.clone())
-        } else {
-            None
-        };
+        let launch_dir = final_state.launch_after_close.then(|| {
+            (
+                final_state.wizard.target_dir.clone(),
+                final_state.launch_just_updated,
+            )
+        });
+        let hub_dir = final_state
+            .open_hub_after_close
+            .then(|| final_state.wizard.target_dir.clone());
         Ok((launch_dir, hub_dir))
     }
 }
@@ -2170,12 +3124,19 @@ unsafe extern "system" fn wizard_wndproc(
                 st.hwnd = hwnd;
                 let dpi = GetDpiForWindow(hwnd).max(96);
                 if dpi != st.dpi {
-                    st.dpi = dpi;
-                    st.fonts = FontSet::create(dpi);
+                    st.set_dpi(dpi);
+                    fit_window_to_dpi(
+                        hwnd,
+                        WIZARD_CLIENT_W,
+                        WIZARD_CLIENT_H,
+                        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+                        dpi,
+                    );
                 }
                 let edit_cls = to_wide("EDIT");
                 let init_text = to_wide_path(&st.wizard.target_dir);
                 let hinst = GetModuleHandleW(null());
+                st.suppress_edit_change = true;
                 st.edit_hwnd = CreateWindowExW(
                     0,
                     edit_cls.as_ptr(),
@@ -2190,10 +3151,21 @@ unsafe extern "system" fn wizard_wndproc(
                     hinst,
                     null(),
                 );
+                st.suppress_edit_change = false;
                 if !st.edit_hwnd.is_null() {
                     SendMessageW(st.edit_hwnd, WM_SETFONT, st.fonts.mono as WPARAM, 1);
+                    let cue = to_wide("Paste or type the folder path");
+                    SendMessageW(st.edit_hwnd, EM_SETCUEBANNER, 1, cue.as_ptr() as LPARAM);
                 }
-                st.sync_edit_visibility();
+                st.sync_edit();
+                0
+            }
+            WM_DPICHANGED => {
+                let dpi = (((wparam >> 16) & 0xFFFF) as u32).max(96);
+                st.set_dpi(dpi);
+                apply_suggested_rect(hwnd, lparam);
+                st.sync_edit();
+                st.invalidate();
                 0
             }
             WM_ERASEBKGND => 1,
@@ -2205,7 +3177,7 @@ unsafe extern "system" fn wizard_wndproc(
                 let w = (client.right - client.left).max(1);
                 let h = (client.bottom - client.top).max(1);
 
-                // Double-buffered offscreen bitmap paint -> ZERO flicker!
+                // Double-buffered paint: no flicker.
                 let mem_dc = CreateCompatibleDC(hdc);
                 let mem_bmp = CreateCompatibleBitmap(hdc, w, h);
                 let old_bmp = SelectObject(mem_dc, mem_bmp);
@@ -2226,16 +3198,25 @@ unsafe extern "system" fn wizard_wndproc(
             WM_COMMAND => {
                 let id = (wparam & 0xFFFF) as i32;
                 let code = ((wparam >> 16) & 0xFFFF) as u32;
-                if id == EDIT_PATH_ID && code == EN_CHANGE && !st.suppress_edit_change {
-                    let txt = st.read_edit_text();
-                    st.wizard.set_target_dir(PathBuf::from(txt.trim()));
-                    st.invalidate();
+                if id == EDIT_PATH_ID && !st.edit_hwnd.is_null() && lparam as HWND == st.edit_hwnd {
+                    match code {
+                        EN_CHANGE if !st.suppress_edit_change => {
+                            let txt = st.read_edit_text();
+                            st.wizard.set_target_dir(PathBuf::from(txt.trim()));
+                            st.invalidate();
+                        }
+                        EN_SETFOCUS => {
+                            st.focus = Some(ControlId::EditPath);
+                            st.invalidate();
+                        }
+                        EN_KILLFOCUS => st.invalidate(),
+                        _ => {}
+                    }
                 }
                 0
             }
             WM_MOUSEMOVE => {
-                let x = (lparam & 0xFFFF) as i16 as i32;
-                let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+                let (x, y) = lparam_point(lparam);
                 if !st.tracking_mouse {
                     let mut tme = TRACKMOUSEEVENT {
                         cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -2246,12 +3227,7 @@ unsafe extern "system" fn wizard_wndproc(
                     TrackMouseEvent(&raw mut tme);
                     st.tracking_mouse = true;
                 }
-                let hit = st
-                    .hits
-                    .iter()
-                    .rev()
-                    .find(|h| pt_in_rect(&h.rect, x, y))
-                    .map(|h| h.id);
+                let hit = st.hit_test(x, y);
                 if hit != st.hovered {
                     st.hovered = hit;
                     st.invalidate();
@@ -2267,8 +3243,8 @@ unsafe extern "system" fn wizard_wndproc(
                 0
             }
             WM_SETCURSOR => {
-                if (lparam & 0xFFFF) as u32 == 1 {
-                    let cur_id = if st.hovered.is_some() {
+                if (lparam & 0xFFFF) as u32 == HTCLIENT {
+                    let cur_id = if st.hovered.is_some_and(ControlId::shows_hand) {
                         IDC_HAND
                     } else {
                         IDC_ARROW
@@ -2279,36 +3255,26 @@ unsafe extern "system" fn wizard_wndproc(
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_LBUTTONDOWN => {
-                let x = (lparam & 0xFFFF) as i16 as i32;
-                let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
-                let hit = st
-                    .hits
-                    .iter()
-                    .rev()
-                    .find(|h| pt_in_rect(&h.rect, x, y))
-                    .map(|h| h.id);
-                if hit.is_some() {
+                let (x, y) = lparam_point(lparam);
+                st.focus_visible = false;
+                let hit = st.hit_test(x, y);
+                if hit != Some(ControlId::EditPath) {
                     SetFocus(hwnd);
+                }
+                if hit.is_some() {
                     SetCapture(hwnd);
                     st.pressed = hit;
-                    st.invalidate();
                 }
+                st.invalidate();
                 0
             }
             WM_LBUTTONUP => {
-                let x = (lparam & 0xFFFF) as i16 as i32;
-                let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+                let (x, y) = lparam_point(lparam);
                 let pressed = st.pressed.take();
                 ReleaseCapture();
                 if let Some(pid) = pressed {
-                    let still_over = st
-                        .hits
-                        .iter()
-                        .rev()
-                        .find(|h| pt_in_rect(&h.rect, x, y))
-                        .map(|h| h.id)
-                        == Some(pid);
-                    if still_over {
+                    if st.hit_test(x, y) == Some(pid) {
+                        st.focus = Some(pid);
                         st.handle_click(pid);
                     } else {
                         st.invalidate();
@@ -2318,21 +3284,42 @@ unsafe extern "system" fn wizard_wndproc(
             }
             WM_KEYDOWN => {
                 let vk = wparam as u16;
-                if vk == VK_RETURN {
-                    st.handle_click(ControlId::BtnPrimary);
-                    return 0;
+                match vk {
+                    VK_TAB => {
+                        st.move_focus(GetKeyState(i32::from(VK_SHIFT)) < 0);
+                        0
+                    }
+                    VK_RETURN => {
+                        match st.focus {
+                            Some(id) if st.focus_visible && id != ControlId::EditPath => {
+                                st.handle_click(id);
+                            }
+                            _ => st.primary_action(),
+                        }
+                        0
+                    }
+                    VK_SPACE => {
+                        if let Some(id) = st.focus
+                            && st.focus_visible
+                            && id != ControlId::EditPath
+                        {
+                            st.handle_click(id);
+                        }
+                        0
+                    }
+                    VK_ESCAPE => {
+                        st.escape();
+                        0
+                    }
+                    _ => DefWindowProcW(hwnd, msg, wparam, lparam),
                 }
-                if vk == VK_ESCAPE && !st.wizard.operation_running {
-                    DestroyWindow(hwnd);
-                    return 0;
-                }
-                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
+            WM_CHAR => 0,
             WM_TIMER => {
                 if wparam == TIMER_SMOOTH_PROGRESS && st.wizard.operation_running {
                     let target = st.wizard.progress_pct as f32;
                     if (target - st.display_progress).abs() > 0.4 {
-                        st.display_progress += (target - st.display_progress) * 0.28;
+                        st.display_progress += (target - st.display_progress) * 0.2;
                         st.invalidate();
                     }
                 }
@@ -2346,18 +3333,17 @@ unsafe extern "system" fn wizard_wndproc(
                         st.invalidate();
                     }
                     WizardWorkerEvent::Done(outcome) => {
+                        KillTimer(hwnd, TIMER_SMOOTH_PROGRESS);
                         st.display_progress = 100.0;
                         st.wizard.finish(outcome);
-                        st.sync_edit_visibility();
-                        st.invalidate();
+                        st.shortcut_summary = shortcut_summary(&st.wizard.target_dir);
+                        st.after_page_change();
                     }
                 }
                 0
             }
             WM_CLOSE => {
-                if !st.wizard.operation_running {
-                    DestroyWindow(hwnd);
-                }
+                st.close();
                 0
             }
             WM_DESTROY => {
@@ -2370,13 +3356,96 @@ unsafe extern "system" fn wizard_wndproc(
 }
 
 // -----------------------------------------------------------------------------
-// Compact Silent GUI Launcher Splash (`420x180` DPI-scaled, Zero Console Flash)
+// Launcher splash: update check, then a silent game start with visible progress and errors
 // -----------------------------------------------------------------------------
+
+/// Follows `game` until its first frame: sends its start step every time it changes, then
+/// `Launched` (the game is open, or there is no word from it to wait for) or `GameClosed` (it
+/// exited first).
+fn watch_game_start(mut game: LaunchedGame, send: &dyn Fn(SplashWorkerEvent)) {
+    use launch_watch::{BootStep, NO_REPORT_GIVE_UP, WATCH_LIMIT};
+    use std::time::{Duration, Instant};
+
+    let begun = Instant::now();
+    let mut step = BootStep::Starting;
+    let mut step_since = begun;
+    let mut shown: Option<(BootStep, Option<&'static str>)> = None;
+    let read_step = |game: &LaunchedGame| {
+        game.data_dir
+            .as_deref()
+            .and_then(|dir| launch_watch::read_boot_step(dir, game.started))
+    };
+    loop {
+        if let Some(now) = read_step(&game)
+            && now > step
+        {
+            step = now;
+            step_since = Instant::now();
+        }
+        if step == BootStep::Open {
+            send(SplashWorkerEvent::Watching(
+                BootStep::Open.percent(),
+                launch_watch::describe(BootStep::Open, Duration::ZERO).0,
+                None,
+            ));
+            thread::sleep(Duration::from_millis(700));
+            send(SplashWorkerEvent::Launched);
+            return;
+        }
+        match game.child.try_wait() {
+            Ok(Some(status)) => {
+                // The last report can land just before the exit.
+                if read_step(&game) == Some(BootStep::Open) {
+                    send(SplashWorkerEvent::Launched);
+                    return;
+                }
+                let tail = launch_watch::log_tail(&game.log_file, 12);
+                send(SplashWorkerEvent::GameClosed(launch_watch::exit_report(
+                    step,
+                    status.code(),
+                    &tail,
+                )));
+                return;
+            }
+            Ok(None) => {}
+            Err(_) => {
+                send(SplashWorkerEvent::Launched);
+                return;
+            }
+        }
+        let elapsed = begun.elapsed();
+        if (step == BootStep::Starting && elapsed >= NO_REPORT_GIVE_UP) || elapsed >= WATCH_LIMIT {
+            send(SplashWorkerEvent::Launched);
+            return;
+        }
+        let (text, note) = launch_watch::describe(step, step_since.elapsed());
+        if shown != Some((step, note)) {
+            send(SplashWorkerEvent::Watching(step.percent(), text, note));
+            shown = Some((step, note));
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+}
+
+const SPLASH_CLIENT_W: i32 = 500;
+const SPLASH_CLIENT_H: i32 = 204;
 
 enum SplashWorkerEvent {
     Progress(u8, String),
+    /// The game runs: its start step in words, and a note on why it can take a while.
+    Watching(u8, String, Option<&'static str>),
     Launched,
     Failed(String),
+    /// The game exited before its first frame ([`launch_watch::exit_report`]).
+    GameClosed(String),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SplashControl {
+    Retry,
+    OpenSetup,
+    Close,
+    CopyDetails,
 }
 
 struct SplashState {
@@ -2384,32 +3453,457 @@ struct SplashState {
     icon: HICON,
     dpi: u32,
     fonts: FontSet,
+    target_dir: PathBuf,
+    pubkey_override: Option<String>,
+    connect_target: Option<ConnectTarget>,
+    check_updates: bool,
     target_pct: u8,
     display_pct: f32,
     status: String,
+    /// Shown under the bar while the game starts slowly.
+    note: Option<&'static str>,
+    /// The game runs and the window follows its start.
+    watching: bool,
+    /// A game Quick Play already started: the window only follows it.
+    pending_watch: Option<LaunchedGame>,
     error_message: Option<String>,
-    close_rect: RECT,
-    close_hovered: bool,
+    /// The error is a game that closed while starting.
+    game_closed: bool,
+    details_copied: bool,
+    hits: Vec<(SplashControl, RECT)>,
+    hovered: Option<SplashControl>,
+    pressed: Option<SplashControl>,
+    focus: Option<SplashControl>,
+    focus_visible: bool,
+    tracking_mouse: bool,
 }
 
-/// Runs the sleek `420×180` Flat Industrial silent launcher splash:
-/// checks/applies signed updates (when enabled), then spawns `larp.exe` with `LARP_MP=0`,
-/// `AMERICASM_MP=1`, `CTA_MP=1`, `LARP_DATA_DIR=<target>\data-mp` and zero console window!
+impl SplashState {
+    fn s(&self, px: i32) -> i32 {
+        scale(px, self.dpi)
+    }
+
+    fn invalidate(&self) {
+        if !self.hwnd.is_null() {
+            unsafe {
+                InvalidateRect(self.hwnd, null(), 0);
+            }
+        }
+    }
+
+    fn hit_test(&self, x: i32, y: i32) -> Option<SplashControl> {
+        self.hits
+            .iter()
+            .rev()
+            .find(|(_, r)| pt_in_rect(r, x, y))
+            .map(|(id, _)| *id)
+    }
+
+    fn set_dpi(&mut self, dpi: u32) {
+        if dpi != self.dpi {
+            self.dpi = dpi;
+            self.fonts = FontSet::create(dpi);
+        }
+    }
+
+    /// Checks for updates (when enabled, or installs when nothing is installed yet), then starts
+    /// the game. Also used by "Try again".
+    fn start_worker(&mut self) {
+        self.error_message = None;
+        self.game_closed = false;
+        self.note = None;
+        self.watching = false;
+        self.details_copied = false;
+        self.hits.clear();
+        self.hovered = None;
+        self.pressed = None;
+        self.focus = None;
+        self.target_pct = 6;
+        self.display_pct = 2.0;
+        self.status = "Getting ready...".to_owned();
+        self.invalidate();
+
+        let hwnd_raw = self.hwnd as usize;
+        let target_dir = self.target_dir.clone();
+        let pubkey_override = self.pubkey_override.clone();
+        let connect_target = self.connect_target.clone();
+        let check_updates = self.check_updates;
+        let pending_watch = self.pending_watch.take();
+        thread::spawn(move || {
+            let send = |ev: SplashWorkerEvent| {
+                let boxed = Box::into_raw(Box::new(ev));
+                unsafe {
+                    if PostMessageW(hwnd_raw as HWND, WM_APP_WORKER_EVENT, 0, boxed as LPARAM) == 0
+                    {
+                        drop(Box::from_raw(boxed));
+                    }
+                }
+            };
+
+            if let Some(game) = pending_watch {
+                watch_game_start(game, &send);
+                return;
+            }
+
+            let _ = cleanup_stale_old_files(&target_dir);
+            let cfg = read_launcher_config(&target_dir).unwrap_or_default();
+            let installed = inspect_install(&target_dir, None)
+                .map(|s| s.installed)
+                .unwrap_or(false);
+            let mut updated = false;
+            if !installed || (check_updates && cfg.auto_update_on_launch) {
+                send(SplashWorkerEvent::Progress(
+                    12,
+                    if installed {
+                        "Checking for updates..."
+                    } else {
+                        "Downloading AmericasM..."
+                    }
+                    .to_owned(),
+                ));
+                let res = resolve_release_pubkey(pubkey_override.as_deref())
+                    .map_err(|e| (false, format!("Invalid Ed25519 release public key: {e}")))
+                    .and_then(|pubkey| {
+                        perform_signed_github_update_with_progress(
+                            &target_dir,
+                            &pubkey,
+                            None,
+                            !installed,
+                            |pct, msg| {
+                                let mapped = 12 + ((u16::from(pct) * 70) / 100) as u8;
+                                send(SplashWorkerEvent::Progress(mapped, msg.to_owned()));
+                            },
+                        )
+                        .map(|report| report.is_some())
+                        .map_err(|e| {
+                            let applying =
+                                matches!(e, americasm_installer::InstallerError::UpdateApply(_));
+                            (applying, e.to_string())
+                        })
+                    });
+                updated = matches!(res, Ok(true));
+                if let Err((applying, err)) = res {
+                    if installed && !applying {
+                        // Offline or the download server is down: nothing was changed, and the
+                        // installed version is checked again before it starts.
+                        send(SplashWorkerEvent::Progress(
+                            84,
+                            "Couldn't check for updates. Starting your installed version..."
+                                .to_owned(),
+                        ));
+                    } else if installed {
+                        // The download was fine but installing it failed. The update undoes
+                        // itself; the check before the start shows whether the installed
+                        // version is whole again.
+                        send(SplashWorkerEvent::Progress(
+                            84,
+                            "The update could not be installed. Checking your installed version..."
+                                .to_owned(),
+                        ));
+                    } else {
+                        send(SplashWorkerEvent::Failed(err));
+                        return;
+                    }
+                }
+            }
+
+            // The first start of a new version (an older updater may have installed it) moves
+            // the folder to AmericasM.exe and removes files of earlier versions; an update also
+            // refreshes the record of installed files and the Installed apps entry.
+            let tidy = program::tidy_install(&target_dir, updated);
+            if (tidy.program_exe_created || updated)
+                && let Some(exe) = &tidy.program_exe
+            {
+                program::register_program(&target_dir, exe);
+            }
+            if tidy.program_exe_created {
+                let _ = refresh_own_shortcuts(&target_dir);
+            }
+
+            send(SplashWorkerEvent::Progress(
+                90,
+                "Starting the game...".to_owned(),
+            ));
+            match spawn_game_silent_with_server(&target_dir, connect_target.as_ref()) {
+                Ok(game) => watch_game_start(game, &send),
+                Err(err) if err.downcast_ref::<GameAlreadyRunning>().is_some() => {
+                    send(SplashWorkerEvent::Progress(
+                        100,
+                        "The game is already running. Switching to it...".to_owned(),
+                    ));
+                    thread::sleep(std::time::Duration::from_millis(1200));
+                    send(SplashWorkerEvent::Launched);
+                }
+                Err(err) => {
+                    send(SplashWorkerEvent::Failed(format!("{err:#}")));
+                }
+            }
+        });
+    }
+
+    fn click(&mut self, id: SplashControl) {
+        match id {
+            SplashControl::Retry => self.start_worker(),
+            SplashControl::OpenSetup => {
+                if open_setup_window() {
+                    unsafe { DestroyWindow(self.hwnd) };
+                }
+            }
+            SplashControl::Close => unsafe {
+                DestroyWindow(self.hwnd);
+            },
+            SplashControl::CopyDetails => {
+                if let Some(err) = &self.error_message {
+                    let text = format!(
+                        "AmericasM {}\nFolder: {}\n{}",
+                        env!("CARGO_PKG_VERSION"),
+                        self.target_dir.display(),
+                        err
+                    );
+                    self.details_copied = copy_text_to_clipboard(self.hwnd, &text);
+                    self.invalidate();
+                }
+            }
+        }
+    }
+
+    fn move_focus(&mut self, backwards: bool) {
+        let order: Vec<SplashControl> = self.hits.iter().map(|(id, _)| *id).collect();
+        if order.is_empty() {
+            return;
+        }
+        let n = order.len();
+        let next = match self.focus.and_then(|f| order.iter().position(|x| *x == f)) {
+            Some(i) if backwards => (i + n - 1) % n,
+            Some(i) => (i + 1) % n,
+            None if backwards => n - 1,
+            None => 0,
+        };
+        self.focus = Some(order[next]);
+        self.focus_visible = true;
+        self.invalidate();
+    }
+
+    unsafe fn button(
+        &mut self,
+        hdc: *mut core::ffi::c_void,
+        id: SplashControl,
+        r: RECT,
+        label: &str,
+        kind: BtnKind,
+    ) {
+        let st = BtnState {
+            hovered: self.hovered == Some(id),
+            pressed: self.pressed == Some(id),
+            focused: self.focus_visible && self.focus == Some(id),
+            disabled: false,
+        };
+        unsafe { paint_button(hdc, &self.fonts, self.dpi, &r, label, kind, st) };
+        self.hits.push((id, r));
+    }
+
+    unsafe fn paint(&mut self, hdc: *mut core::ffi::c_void, w: i32, h: i32) {
+        self.hits.clear();
+        let pad = self.s(24);
+        let failed = self.error_message.is_some();
+        unsafe {
+            draw_flat_box(hdc, &mk_rect(0, 0, w, h), COL_BG_TOPBAR, COL_BORDER);
+            fill_solid(
+                hdc,
+                &mk_rect(1, 1, w - 2, self.s(3)),
+                if failed {
+                    COL_STATUS_DANGER
+                } else {
+                    COL_ACCENT_BRAND
+                },
+            );
+            draw_brand_mark(hdc, self.icon, pad, self.s(24), self.s(32));
+            let text_x = pad + self.s(44);
+            draw_text(
+                hdc,
+                self.fonts.title,
+                COL_TEXT_PRIMARY,
+                "AmericasM",
+                mk_rect(text_x, self.s(18), w - text_x - pad, self.s(28)),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            );
+            let subtitle = match &self.connect_target {
+                Some(t) => format!("Joining {}", t.to_server_addr()),
+                None => "Starting multiplayer".to_owned(),
+            };
+            draw_text(
+                hdc,
+                self.fonts.small,
+                COL_TEXT_SECONDARY,
+                &subtitle,
+                mk_rect(text_x, self.s(44), w - text_x - pad, self.s(18)),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+
+            if let Some(err) = self.error_message.clone() {
+                let fe = if self.game_closed {
+                    FriendlyError {
+                        title: "The game closed while starting",
+                        hint: "It closed before its window opened. Try again. If it keeps happening, press Copy details and share the text when you ask for help.",
+                    }
+                } else {
+                    friendly_error(&err)
+                };
+                draw_text(
+                    hdc,
+                    self.fonts.body_bold,
+                    COL_STATUS_DANGER,
+                    fe.title,
+                    mk_rect(pad, self.s(80), w - pad * 2, self.s(22)),
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
+                draw_text(
+                    hdc,
+                    self.fonts.small,
+                    COL_TEXT_SECONDARY,
+                    fe.hint,
+                    mk_rect(pad, self.s(104), w - pad * 2, self.s(34)),
+                    DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS,
+                );
+                let btn_h = self.s(32);
+                let by = h - self.s(20) - btn_h;
+                let mut right = w - pad;
+                for (id, label, kind) in [
+                    (SplashControl::Retry, "Try again", BtnKind::Primary),
+                    (SplashControl::OpenSetup, "Open Setup", BtnKind::Secondary),
+                    (SplashControl::Close, "Close", BtnKind::Secondary),
+                ] {
+                    let bw = button_width(hdc, &self.fonts, label, kind, self.dpi);
+                    self.button(hdc, id, mk_rect(right - bw, by, bw, btn_h), label, kind);
+                    right -= bw + self.s(10);
+                }
+                let copy_label = if self.details_copied {
+                    "Copied"
+                } else {
+                    "Copy details"
+                };
+                let bw = button_width(hdc, &self.fonts, copy_label, BtnKind::Ghost, self.dpi);
+                self.button(
+                    hdc,
+                    SplashControl::CopyDetails,
+                    mk_rect(pad - self.s(12), by, bw, btn_h),
+                    copy_label,
+                    BtnKind::Ghost,
+                );
+            } else {
+                draw_text(
+                    hdc,
+                    self.fonts.body,
+                    COL_TEXT_SECONDARY,
+                    &self.status,
+                    mk_rect(pad, self.s(94), w - pad * 2, self.s(22)),
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
+                let bar = mk_rect(pad, self.s(126), w - pad * 2, self.s(6));
+                draw_flat_box(hdc, &bar, COL_BG_INSET, COL_BORDER);
+                let pct = self.display_pct.round().clamp(0.0, 100.0) as i32;
+                let fill_w = ((bar.right - bar.left - 2) * pct) / 100;
+                if fill_w > 0 {
+                    fill_solid(
+                        hdc,
+                        &mk_rect(bar.left + 1, bar.top + 1, fill_w, bar.bottom - bar.top - 2),
+                        COL_ACCENT_BLUE,
+                    );
+                }
+                // While the game starts, Close leaves it running and closes this window.
+                let mut note_right = w - pad;
+                if self.watching {
+                    let btn_h = self.s(32);
+                    let bw = button_width(hdc, &self.fonts, "Close", BtnKind::Ghost, self.dpi);
+                    let r = mk_rect(w - pad - bw + self.s(12), h - self.s(16) - btn_h, bw, btn_h);
+                    self.button(hdc, SplashControl::Close, r, "Close", BtnKind::Ghost);
+                    note_right = r.left - self.s(8);
+                }
+                if let Some(note) = self.note {
+                    draw_text(
+                        hdc,
+                        self.fonts.small,
+                        COL_TEXT_SECONDARY,
+                        note,
+                        mk_rect(pad, self.s(144), (note_right - pad).max(0), self.s(36)),
+                        DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS,
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Play shortcut: checks for signed updates (when enabled), then starts the game with
+/// multiplayer settings kept apart from singleplayer, showing progress and any error.
 pub fn run_silent_launcher_splash(
     target_override: Option<PathBuf>,
     pubkey_override: Option<String>,
 ) -> Result<()> {
-    run_silent_launcher_splash_with_server(target_override, pubkey_override, None)
+    run_launch_splash(target_override, pubkey_override, None, true)
 }
 
-/// Runs the silent launcher splash and forwards an optional validated `americasm://connect/`
-/// server target via `AMERICASM_SERVER` (never touching SP `data\`).
+/// Same as [`run_silent_launcher_splash`], joining the validated `americasm://connect/` server.
 pub fn run_silent_launcher_splash_with_server(
     target_override: Option<PathBuf>,
     pubkey_override: Option<String>,
     connect_target: Option<ConnectTarget>,
 ) -> Result<()> {
-    let target_dir = resolve_launch_target(target_override)?;
+    run_launch_splash(target_override, pubkey_override, connect_target, true)
+}
+
+fn run_launch_splash(
+    target_override: Option<PathBuf>,
+    pubkey_override: Option<String>,
+    connect_target: Option<ConnectTarget>,
+    check_updates: bool,
+) -> Result<()> {
+    run_splash_window(
+        target_override,
+        pubkey_override,
+        connect_target,
+        check_updates,
+        None,
+    )
+}
+
+/// Follows a game that Quick Play started until its first frame, in the launcher window.
+fn run_game_watch_splash(
+    target_dir: PathBuf,
+    connect_target: Option<ConnectTarget>,
+    game: LaunchedGame,
+) -> Result<()> {
+    run_splash_window(Some(target_dir), None, connect_target, false, Some(game))
+}
+
+fn run_splash_window(
+    target_override: Option<PathBuf>,
+    pubkey_override: Option<String>,
+    connect_target: Option<ConnectTarget>,
+    check_updates: bool,
+    pending_watch: Option<LaunchedGame>,
+) -> Result<()> {
+    set_launch_pubkey_override(pubkey_override.as_deref());
+    // A second Play (a double-click on the shortcut) shows the launcher that is already open
+    // instead of starting the game twice.
+    let class = to_wide("AmericasMLaunchSplashWnd");
+    let open =
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW(class.as_ptr(), null()) };
+    if !open.is_null() && pending_watch.is_none() {
+        bring_to_front(open);
+        return Ok(());
+    }
+    // No game folder to start: Setup finds the game or installs AmericasM, instead of a launcher
+    // that closes without a word.
+    let target_dir = match resolve_launch_target(target_override) {
+        Ok(dir) => dir,
+        Err(err) => {
+            if open_setup_window() {
+                return Ok(());
+            }
+            return Err(err);
+        }
+    };
 
     unsafe {
         let hinstance = GetModuleHandleW(null());
@@ -2435,29 +3929,33 @@ pub fn run_silent_launcher_splash_with_server(
         RegisterClassExW(&wc);
 
         let sys_dpi = GetDpiForSystem().max(96);
-        let win_w = scale(420, sys_dpi);
-        let win_h = scale(180, sys_dpi);
-        let mut work = RECT {
-            left: 0,
-            top: 0,
-            right: 1920,
-            bottom: 1080,
-        };
-        let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut work).cast(), 0);
-        let x = work.left + ((work.right - work.left) - win_w) / 2;
-        let y = work.top + ((work.bottom - work.top) - win_h) / 2;
+        let (win_w, win_h) = outer_window_size(SPLASH_CLIENT_W, SPLASH_CLIENT_H, WS_POPUP, sys_dpi);
+        let (x, y) = centered_origin(win_w, win_h);
 
         let state = Box::new(SplashState {
             hwnd: null_mut(),
             icon: load_app_icon(hinstance, scale(32, sys_dpi)),
             dpi: sys_dpi,
             fonts: FontSet::create(sys_dpi),
-            target_pct: 12,
-            display_pct: 8.0,
-            status: "Preparing isolated multiplayer environment...".to_owned(),
+            target_dir,
+            pubkey_override,
+            connect_target,
+            check_updates,
+            target_pct: 6,
+            display_pct: 2.0,
+            status: "Getting ready...".to_owned(),
+            note: None,
+            watching: false,
+            pending_watch,
             error_message: None,
-            close_rect: mk_rect(0, 0, 0, 0),
-            close_hovered: false,
+            game_closed: false,
+            details_copied: false,
+            hits: Vec::new(),
+            hovered: None,
+            pressed: None,
+            focus: None,
+            focus_visible: false,
+            tracking_mouse: false,
         });
         let state_ptr = Box::into_raw(state);
 
@@ -2466,7 +3964,7 @@ pub fn run_silent_launcher_splash_with_server(
             0,
             class_name.as_ptr(),
             title.as_ptr(),
-            WS_POPUP | WS_VISIBLE,
+            WS_POPUP,
             x,
             y,
             win_w,
@@ -2478,80 +3976,19 @@ pub fn run_silent_launcher_splash_with_server(
         );
         if hwnd.is_null() {
             drop(Box::from_raw(state_ptr));
-            anyhow::bail!("failed to create AmericasM launcher splash window");
+            anyhow::bail!("failed to create AmericasM launcher window");
+        }
+        if !icon_big.is_null() {
+            SendMessageW(hwnd, WM_SETICON, 1, icon_big as LPARAM);
+        }
+        if !icon_small.is_null() {
+            SendMessageW(hwnd, WM_SETICON, 0, icon_small as LPARAM);
         }
         ShowWindow(hwnd, SW_SHOW);
-        SetTimer(hwnd, TIMER_SMOOTH_PROGRESS, 40, None);
+        SetTimer(hwnd, TIMER_SMOOTH_PROGRESS, 30, None);
+        (*state_ptr).start_worker();
 
-        // Background update + silent launch worker thread
-        let hwnd_raw = hwnd as usize;
-        thread::spawn(move || {
-            let send = |ev: SplashWorkerEvent| {
-                let boxed = Box::into_raw(Box::new(ev));
-                if PostMessageW(hwnd_raw as HWND, WM_APP_WORKER_EVENT, 0, boxed as LPARAM) == 0 {
-                    drop(Box::from_raw(boxed));
-                }
-            };
-
-            let _ = cleanup_stale_old_files(&target_dir);
-            let cfg = read_launcher_config(&target_dir).unwrap_or_default();
-            if cfg.auto_update_on_launch {
-                send(SplashWorkerEvent::Progress(
-                    25,
-                    "Checking for signed Ed25519 + BLAKE3 updates...".to_owned(),
-                ));
-                if let Ok(pubkey) = resolve_release_pubkey(pubkey_override.as_deref()) {
-                    let installed_already = inspect_install(&target_dir, None)
-                        .map(|s| s.installed)
-                        .unwrap_or(false);
-                    let res = perform_signed_github_update_with_progress(
-                        &target_dir,
-                        &pubkey,
-                        None,
-                        !installed_already,
-                        |pct, msg| {
-                            let mapped = 25 + ((pct as u16 * 50) / 100) as u8;
-                            send(SplashWorkerEvent::Progress(mapped, msg.to_owned()));
-                        },
-                    );
-                    if let Err(err) = res {
-                        if installed_already {
-                            // Offline / GitHub unreachable -> continue launching installed version!
-                            send(SplashWorkerEvent::Progress(
-                                78,
-                                "Offline mode — launching installed AmericasM build...".to_owned(),
-                            ));
-                        } else {
-                            send(SplashWorkerEvent::Failed(format!(
-                                "Initial signed download failed: {err}"
-                            )));
-                            return;
-                        }
-                    }
-                }
-            }
-
-            send(SplashWorkerEvent::Progress(
-                90,
-                "Starting AmericasM (isolated data-mp\\, SP data\\ untouched)...".to_owned(),
-            ));
-            match spawn_game_silent_with_server(&target_dir, connect_target.as_ref()) {
-                Ok(()) => {
-                    send(SplashWorkerEvent::Progress(100, "Launching game...".to_owned()));
-                    thread::sleep(std::time::Duration::from_millis(250));
-                    send(SplashWorkerEvent::Launched);
-                }
-                Err(err) => {
-                    send(SplashWorkerEvent::Failed(format!("{err:#}")));
-                }
-            }
-        });
-
-        let mut msg: MSG = std::mem::zeroed();
-        while GetMessageW(&raw mut msg, null_mut(), 0, 0) > 0 {
-            TranslateMessage(&raw const msg);
-            DispatchMessageW(&raw const msg);
-        }
+        run_window_loop(hwnd, null_mut());
 
         drop(Box::from_raw(state_ptr));
         Ok(())
@@ -2580,7 +4017,7 @@ fn resolve_launch_target(target_override: Option<PathBuf>) -> Result<PathBuf> {
     {
         return Ok(parent.to_path_buf());
     }
-    anyhow::bail!("could not determine AmericasM install folder — run AmericasM-Setup.exe first")
+    anyhow::bail!("could not find the game folder: open AmericasM Setup to install or pick it")
 }
 
 unsafe extern "system" fn splash_wndproc(
@@ -2593,7 +4030,11 @@ unsafe extern "system" fn splash_wndproc(
         if msg == WM_NCCREATE {
             let cs = lparam as *const windows_sys::Win32::UI::WindowsAndMessaging::CREATESTRUCTW;
             if !cs.is_null() {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, (*cs).lpCreateParams as isize);
+                let ptr = (*cs).lpCreateParams as *mut SplashState;
+                if !ptr.is_null() {
+                    (*ptr).hwnd = hwnd;
+                }
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
             }
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
@@ -2608,10 +4049,29 @@ unsafe extern "system" fn splash_wndproc(
                 st.hwnd = hwnd;
                 let dpi = GetDpiForWindow(hwnd).max(96);
                 if dpi != st.dpi {
-                    st.dpi = dpi;
-                    st.fonts = FontSet::create(dpi);
+                    st.set_dpi(dpi);
+                    fit_window_to_dpi(hwnd, SPLASH_CLIENT_W, SPLASH_CLIENT_H, WS_POPUP, dpi);
                 }
                 0
+            }
+            WM_DPICHANGED => {
+                st.set_dpi((((wparam >> 16) & 0xFFFF) as u32).max(96));
+                apply_suggested_rect(hwnd, lparam);
+                st.invalidate();
+                0
+            }
+            WM_NCHITTEST => {
+                // The window has no title bar: drag it from anywhere that isn't a button.
+                let hit = DefWindowProcW(hwnd, msg, wparam, lparam);
+                if hit == HTCLIENT as LRESULT {
+                    let (sx, sy) = lparam_point(lparam);
+                    let mut pt = POINT { x: sx, y: sy };
+                    ScreenToClient(hwnd, &raw mut pt);
+                    if st.hit_test(pt.x, pt.y).is_none() {
+                        return HTCAPTION as LRESULT;
+                    }
+                }
+                hit
             }
             WM_ERASEBKGND => 1,
             WM_PAINT => {
@@ -2621,112 +4081,10 @@ unsafe extern "system" fn splash_wndproc(
                 GetClientRect(hwnd, &raw mut client);
                 let w = (client.right - client.left).max(1);
                 let h = (client.bottom - client.top).max(1);
-
                 let mem_dc = CreateCompatibleDC(hdc);
                 let mem_bmp = CreateCompatibleBitmap(hdc, w, h);
                 let old_bmp = SelectObject(mem_dc, mem_bmp);
-
-                let dpi = st.dpi;
-                draw_flat_box(mem_dc, &client, COL_BG_TOPBAR, COL_BORDER);
-                // Top 3px industrial green accent bar
-                fill_solid(mem_dc, &mk_rect(1, 1, w - 2, scale(3, dpi)), COL_ACCENT_PLAY);
-
-                let pad = scale(22, dpi);
-                draw_brand_mark(mem_dc, st.icon, pad, scale(22, dpi), scale(32, dpi));
-                draw_text(
-                    mem_dc,
-                    st.fonts.title,
-                    COL_TEXT_PRIMARY,
-                    "AmericasM",
-                    mk_rect(pad + scale(42, dpi), scale(20, dpi), w - pad * 2, scale(24, dpi)),
-                    DT_LEFT | DT_SINGLELINE,
-                );
-                draw_text(
-                    mem_dc,
-                    st.fonts.micro,
-                    COL_ACCENT_BLUE,
-                    "SILENT MULTIPLAYER LAUNCHER · SP DATA UNTOUCHED",
-                    mk_rect(pad + scale(42, dpi), scale(43, dpi), w - pad * 2, scale(16, dpi)),
-                    DT_LEFT | DT_SINGLELINE,
-                );
-
-                if let Some(err) = &st.error_message {
-                    draw_text(
-                        mem_dc,
-                        st.fonts.body_bold,
-                        COL_STATUS_DANGER,
-                        "Launch Failed",
-                        mk_rect(pad, scale(74, dpi), w - pad * 2, scale(18, dpi)),
-                        DT_LEFT | DT_SINGLELINE,
-                    );
-                    draw_text(
-                        mem_dc,
-                        st.fonts.body,
-                        COL_TEXT_SECONDARY,
-                        err,
-                        mk_rect(pad, scale(94, dpi), w - pad * 2, scale(42, dpi)),
-                        DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS,
-                    );
-                    let close_r = mk_rect(
-                        w - pad - scale(84, dpi),
-                        h - scale(40, dpi),
-                        scale(84, dpi),
-                        scale(28, dpi),
-                    );
-                    st.close_rect = close_r;
-                    draw_flat_box(
-                        mem_dc,
-                        &close_r,
-                        if st.close_hovered {
-                            COL_BG_SURFACE_HOVER
-                        } else {
-                            COL_BG_SURFACE
-                        },
-                        COL_BORDER,
-                    );
-                    draw_text(
-                        mem_dc,
-                        st.fonts.body_bold,
-                        COL_TEXT_PRIMARY,
-                        "Close",
-                        close_r,
-                        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                    );
-                } else {
-                    st.close_rect = mk_rect(0, 0, 0, 0);
-                    draw_text(
-                        mem_dc,
-                        st.fonts.body,
-                        COL_TEXT_SECONDARY,
-                        &st.status,
-                        mk_rect(pad, scale(88, dpi), w - pad * 2, scale(20, dpi)),
-                        DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
-                    );
-
-                    let bar_y = scale(116, dpi);
-                    let bar_h = scale(10, dpi);
-                    let bar_w = w - pad * 2;
-                    let bar_r = mk_rect(pad, bar_y, bar_w, bar_h);
-                    draw_flat_box(mem_dc, &bar_r, COL_BG_INSET, COL_BORDER);
-                    let pct = st.display_pct.round().clamp(0.0, 100.0) as i32;
-                    let fill_w = ((bar_w - 2) * pct) / 100;
-                    if fill_w > 0 {
-                        fill_solid(
-                            mem_dc,
-                            &mk_rect(pad + 1, bar_y + 1, fill_w, bar_h - 2),
-                            COL_ACCENT_BLUE,
-                        );
-                    }
-                    draw_text(
-                        mem_dc,
-                        st.fonts.micro,
-                        COL_TEXT_MUTED,
-                        "Ed25519 + BLAKE3 Verified · data-mp\\ isolated",
-                        mk_rect(pad, scale(140, dpi), w - pad * 2, scale(16, dpi)),
-                        DT_LEFT | DT_SINGLELINE,
-                    );
-                }
-
+                st.paint(mem_dc, w, h);
                 BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
                 SelectObject(mem_dc, old_bmp);
                 DeleteObject(mem_bmp);
@@ -2735,41 +4093,93 @@ unsafe extern "system" fn splash_wndproc(
                 0
             }
             WM_MOUSEMOVE => {
-                if st.error_message.is_some() {
-                    let x = (lparam & 0xFFFF) as i16 as i32;
-                    let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
-                    let hov = pt_in_rect(&st.close_rect, x, y);
-                    if hov != st.close_hovered {
-                        st.close_hovered = hov;
-                        InvalidateRect(hwnd, null(), 0);
-                    }
+                let (x, y) = lparam_point(lparam);
+                if !st.tracking_mouse {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    TrackMouseEvent(&raw mut tme);
+                    st.tracking_mouse = true;
+                }
+                let hit = st.hit_test(x, y);
+                if hit != st.hovered {
+                    st.hovered = hit;
+                    st.invalidate();
+                }
+                0
+            }
+            WM_MOUSELEAVE => {
+                st.tracking_mouse = false;
+                if st.hovered.is_some() {
+                    st.hovered = None;
+                    st.invalidate();
+                }
+                0
+            }
+            WM_SETCURSOR => {
+                if (lparam & 0xFFFF) as u32 == HTCLIENT && st.hovered.is_some() {
+                    SetCursor(LoadCursorW(null_mut(), IDC_HAND));
+                    return 1;
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_LBUTTONDOWN => {
+                let (x, y) = lparam_point(lparam);
+                st.focus_visible = false;
+                st.pressed = st.hit_test(x, y);
+                if st.pressed.is_some() {
+                    SetCapture(hwnd);
+                    st.invalidate();
                 }
                 0
             }
             WM_LBUTTONUP => {
-                if st.error_message.is_some() {
-                    let x = (lparam & 0xFFFF) as i16 as i32;
-                    let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
-                    if pt_in_rect(&st.close_rect, x, y) {
-                        DestroyWindow(hwnd);
+                let (x, y) = lparam_point(lparam);
+                let pressed = st.pressed.take();
+                ReleaseCapture();
+                if let Some(id) = pressed {
+                    if st.hit_test(x, y) == Some(id) {
+                        st.click(id);
+                    } else {
+                        st.invalidate();
                     }
                 }
                 0
             }
             WM_KEYDOWN => {
-                let vk = wparam as u16;
-                if (vk == VK_ESCAPE || vk == VK_RETURN) && st.error_message.is_some() {
+                if st.error_message.is_none() && st.watching && wparam as u16 == VK_ESCAPE {
                     DestroyWindow(hwnd);
-                    return 0;
+                } else if st.error_message.is_some() {
+                    match wparam as u16 {
+                        VK_ESCAPE => {
+                            DestroyWindow(hwnd);
+                        }
+                        VK_RETURN => match st.focus {
+                            Some(id) if st.focus_visible => st.click(id),
+                            _ => st.click(SplashControl::Retry),
+                        },
+                        VK_SPACE => {
+                            if let Some(id) = st.focus
+                                && st.focus_visible
+                            {
+                                st.click(id);
+                            }
+                        }
+                        VK_TAB => st.move_focus(GetKeyState(i32::from(VK_SHIFT)) < 0),
+                        _ => {}
+                    }
                 }
-                DefWindowProcW(hwnd, msg, wparam, lparam)
+                0
             }
             WM_TIMER => {
                 if wparam == TIMER_SMOOTH_PROGRESS && st.error_message.is_none() {
-                    let target = st.target_pct as f32;
+                    let target = f32::from(st.target_pct);
                     if (target - st.display_pct).abs() > 0.4 {
-                        st.display_pct += (target - st.display_pct) * 0.28;
-                        InvalidateRect(hwnd, null(), 0);
+                        st.display_pct += (target - st.display_pct) * 0.2;
+                        st.invalidate();
                     }
                 }
                 0
@@ -2777,17 +4187,31 @@ unsafe extern "system" fn splash_wndproc(
             WM_APP_WORKER_EVENT => {
                 let ev = Box::from_raw(lparam as *mut SplashWorkerEvent);
                 match *ev {
-                    SplashWorkerEvent::Progress(pct, msg) => {
+                    SplashWorkerEvent::Progress(pct, text) => {
                         st.target_pct = pct;
-                        st.status = msg;
-                        InvalidateRect(hwnd, null(), 0);
+                        st.status = text;
+                        st.invalidate();
+                    }
+                    SplashWorkerEvent::Watching(pct, text, note) => {
+                        st.watching = true;
+                        st.target_pct = pct;
+                        st.status = text;
+                        st.note = note;
+                        st.invalidate();
                     }
                     SplashWorkerEvent::Launched => {
                         DestroyWindow(hwnd);
                     }
                     SplashWorkerEvent::Failed(err) => {
+                        st.watching = false;
                         st.error_message = Some(err);
-                        InvalidateRect(hwnd, null(), 0);
+                        st.invalidate();
+                    }
+                    SplashWorkerEvent::GameClosed(report) => {
+                        st.watching = false;
+                        st.game_closed = true;
+                        st.error_message = Some(report);
+                        st.invalidate();
                     }
                 }
                 0
@@ -2801,15 +4225,22 @@ unsafe extern "system" fn splash_wndproc(
     }
 }
 
-
 // -----------------------------------------------------------------------------
-// Track V3: Ultra-Lightweight Native Win32 Flat Industrial Quick-Play Server Hub
-// (0% GPU, <15 MB RAM, ZERO gradients, #171A21 / #1B222C / #5B8E1C / #4CA3E8)
+// Quick Play: saved servers, favorites, recent servers and direct connect
 // -----------------------------------------------------------------------------
 
 const WM_APP_HUB_PING: u32 = WM_APP + 2;
 const EDIT_HUB_SEARCH_ID: i32 = 2001;
 const EDIT_HUB_DIRECT_ID: i32 = 2002;
+const HUB_CLIENT_W: i32 = 720;
+const HUB_CLIENT_H: i32 = 548;
+const HUB_HEADER_H: i32 = 64;
+const HUB_FOOTER_H: i32 = 68;
+const HUB_PAD: i32 = 24;
+const HUB_ROW_H: i32 = 44;
+const HUB_VISIBLE_ROWS: usize = 5;
+const HUB_CHECKING_STATUS: &str = "Checking servers...";
+const HUB_NO_INSTALL_STATUS: &str = "AmericasM isn't installed yet. Run AmericasM Setup first.";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum HubControlId {
@@ -2823,6 +4254,24 @@ enum HubControlId {
     BtnConnectNow,
     BtnLaunchBrowser,
     BtnExportCrash,
+    BtnBackupId,
+    BtnRestoreId,
+    EditSearch,
+    EditDirect,
+}
+
+impl HubControlId {
+    fn shows_hand(self) -> bool {
+        !matches!(self, Self::EditSearch | Self::EditDirect)
+    }
+
+    fn is_edit(self) -> bool {
+        matches!(self, Self::EditSearch | Self::EditDirect)
+    }
+
+    fn in_tab_order(self) -> bool {
+        !matches!(self, Self::RowSelect(_) | Self::RowFavToggle(_))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -2834,6 +4283,17 @@ struct HubHitRegion {
 enum HubPingEvent {
     Online(HubPingResult),
     Offline(String),
+}
+
+struct HubLayout {
+    tabs_y: i32,
+    search: RECT,
+    list: RECT,
+    addr_label_y: i32,
+    addr: RECT,
+    series: RECT,
+    status: RECT,
+    footer_top: i32,
 }
 
 struct HubWindowState {
@@ -2858,13 +4318,125 @@ struct HubWindowState {
     hits: Vec<HubHitRegion>,
     hovered: Option<HubControlId>,
     pressed: Option<HubControlId>,
+    focus: Option<HubControlId>,
+    focus_visible: bool,
     tracking_mouse: bool,
     suppress_edit_change: bool,
+    scroll: usize,
+    pings_pending: usize,
+    tab_counts: [usize; 3],
+    /// The game Quick Play started, followed in the launcher window once Quick Play closes.
+    launched: Option<(LaunchedGame, Option<ConnectTarget>)>,
 }
 
 impl HubWindowState {
+    fn s(&self, px: i32) -> i32 {
+        scale(px, self.dpi)
+    }
+
+    fn client_size(&self) -> (i32, i32) {
+        let mut rc = mk_rect(0, 0, 0, 0);
+        unsafe {
+            GetClientRect(self.hwnd, &raw mut rc);
+        }
+        (rc.right - rc.left, rc.bottom - rc.top)
+    }
+
+    fn layout(&self, w: i32, h: i32) -> HubLayout {
+        let pad = self.s(HUB_PAD);
+        let tabs_y = self.s(HUB_HEADER_H) + self.s(16);
+        let search_w = self.s(260);
+        let search = mk_rect(w - pad - search_w, tabs_y, search_w, self.s(34));
+        let list_top = tabs_y + self.s(34) + self.s(12);
+        let list = mk_rect(
+            pad,
+            list_top,
+            w - pad * 2,
+            self.s(HUB_ROW_H) * HUB_VISIBLE_ROWS as i32 + 2,
+        );
+        let addr_label_y = list.bottom + self.s(18);
+        let series_w = self.s(170);
+        let addr = mk_rect(
+            pad,
+            addr_label_y + self.s(20),
+            w - pad * 2 - series_w - self.s(12),
+            self.s(36),
+        );
+        let series = mk_rect(
+            addr.right + self.s(12),
+            addr.top,
+            series_w,
+            addr.bottom - addr.top,
+        );
+        let status = mk_rect(pad, addr.bottom + self.s(10), w - pad * 2, self.s(34));
+        HubLayout {
+            tabs_y,
+            search,
+            list,
+            addr_label_y,
+            addr,
+            series,
+            status,
+            footer_top: h - self.s(HUB_FOOTER_H),
+        }
+    }
+
+    fn layout_edits(&self) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        let (w, h) = self.client_size();
+        let l = self.layout(w, h);
+        let eh = self.s(20);
+        unsafe {
+            if !self.search_edit.is_null() {
+                let x = l.search.left + self.s(34);
+                MoveWindow(
+                    self.search_edit,
+                    x,
+                    l.search.top + (l.search.bottom - l.search.top - eh) / 2,
+                    l.search.right - self.s(10) - x,
+                    eh,
+                    1,
+                );
+            }
+            if !self.direct_edit.is_null() {
+                let x = l.addr.left + self.s(12);
+                MoveWindow(
+                    self.direct_edit,
+                    x,
+                    l.addr.top + (l.addr.bottom - l.addr.top - eh) / 2,
+                    l.addr.right - self.s(10) - x,
+                    eh,
+                    1,
+                );
+            }
+        }
+    }
+
+    fn set_dpi(&mut self, dpi: u32) {
+        if dpi == self.dpi {
+            return;
+        }
+        self.dpi = dpi;
+        let old = std::mem::replace(&mut self.fonts, FontSet::create(dpi));
+        unsafe {
+            if !self.search_edit.is_null() {
+                SendMessageW(self.search_edit, WM_SETFONT, self.fonts.body as WPARAM, 1);
+            }
+            if !self.direct_edit.is_null() {
+                SendMessageW(self.direct_edit, WM_SETFONT, self.fonts.mono as WPARAM, 1);
+            }
+        }
+        drop(old);
+    }
+
     fn refresh_filtered(&mut self) {
         self.filtered_entries = filter_hub_servers(&self.all_entries, &self.search_query, self.tab);
+        self.tab_counts = [HubTab::All, HubTab::Favorites, HubTab::Recents]
+            .map(|t| filter_hub_servers(&self.all_entries, "", t).len());
+        let max_scroll = self.filtered_entries.len().saturating_sub(HUB_VISIBLE_ROWS);
+        self.scroll = self.scroll.min(max_scroll);
     }
 
     fn invalidate(&self) {
@@ -2873,6 +4445,12 @@ impl HubWindowState {
                 InvalidateRect(self.hwnd, null(), 0);
             }
         }
+    }
+
+    fn set_status(&mut self, text: impl Into<String>, is_error: bool) {
+        self.status_line = text.into();
+        self.status_is_error = is_error;
+        self.invalidate();
     }
 
     fn set_direct_text(&mut self, text: &str) {
@@ -2887,7 +4465,7 @@ impl HubWindowState {
         }
     }
 
-    fn start_background_pings(&self) {
+    fn start_background_pings(&mut self) {
         if self.hwnd.is_null() || self.all_entries.is_empty() {
             return;
         }
@@ -2898,6 +4476,7 @@ impl HubWindowState {
             .take(32)
             .map(|e| e.endpoint.clone())
             .collect();
+        self.pings_pending = endpoints.len();
         let _ = thread::spawn(move || {
             for ep in endpoints {
                 let ev = match probe_server_udp(&ep, std::time::Duration::from_millis(550)) {
@@ -2906,7 +4485,8 @@ impl HubWindowState {
                 };
                 let boxed = Box::into_raw(Box::new(ev));
                 unsafe {
-                    let posted = PostMessageW(hwnd_raw as HWND, WM_APP_HUB_PING, 0, boxed as LPARAM);
+                    let posted =
+                        PostMessageW(hwnd_raw as HWND, WM_APP_HUB_PING, 0, boxed as LPARAM);
                     if posted == 0 {
                         drop(Box::from_raw(boxed));
                         break;
@@ -2916,8 +4496,8 @@ impl HubWindowState {
         });
     }
 
-    fn toggle_favorite(&mut self, row_idx: usize) {
-        let Some(entry) = self.filtered_entries.get(row_idx).cloned() else {
+    fn toggle_favorite(&mut self, idx: usize) {
+        let Some(entry) = self.filtered_entries.get(idx).cloned() else {
             return;
         };
         let new_fav = !entry.favorite;
@@ -2925,9 +4505,7 @@ impl HubWindowState {
             && let Err(err) =
                 set_hub_server_favorite(ks_path, &entry.endpoint, new_fav, Some(&entry.name))
         {
-            self.status_line = format!("Failed to save favorite: {err}");
-            self.status_is_error = true;
-            self.invalidate();
+            self.set_status(format!("Couldn't save your favorite: {err}"), true);
             return;
         }
         for e in &mut self.all_entries {
@@ -2936,30 +4514,83 @@ impl HubWindowState {
             }
         }
         self.refresh_filtered();
-        self.status_line = if new_fav {
-            format!("Added {} to Favorites.", entry.display_name())
+        let text = if new_fav {
+            format!("Added {} to favorites.", entry.display_name())
         } else {
-            format!("Removed {} from Favorites.", entry.display_name())
+            format!("Removed {} from favorites.", entry.display_name())
         };
-        self.status_is_error = false;
-        self.invalidate();
+        self.set_status(text, false);
+    }
+
+    fn selected_index(&self) -> Option<usize> {
+        let sel = self.selected_endpoint.as_deref()?;
+        self.filtered_entries
+            .iter()
+            .position(|e| e.endpoint.eq_ignore_ascii_case(sel))
+    }
+
+    fn ensure_visible(&mut self, idx: usize) {
+        if idx < self.scroll {
+            self.scroll = idx;
+        } else if idx >= self.scroll + HUB_VISIBLE_ROWS {
+            self.scroll = idx + 1 - HUB_VISIBLE_ROWS;
+        }
+    }
+
+    fn select_row(&mut self, idx: usize) {
+        let Some(entry) = self.filtered_entries.get(idx).cloned() else {
+            return;
+        };
+        self.selected_endpoint = Some(entry.endpoint.clone());
+        self.set_direct_text(&entry.endpoint);
+        self.ensure_visible(idx);
+        self.set_status(
+            format!("Press Connect to join {}.", entry.display_name()),
+            false,
+        );
+    }
+
+    fn move_selection(&mut self, delta: i32) {
+        if self.filtered_entries.is_empty() {
+            return;
+        }
+        let last = self.filtered_entries.len() as i32 - 1;
+        let next = match self.selected_index() {
+            Some(i) => (i as i32 + delta).clamp(0, last),
+            None => 0,
+        };
+        self.select_row(next as usize);
+    }
+
+    fn scroll_by(&mut self, rows: i32) {
+        let max = self.filtered_entries.len().saturating_sub(HUB_VISIBLE_ROWS) as i32;
+        let next = (self.scroll as i32 + rows).clamp(0, max) as usize;
+        if next != self.scroll {
+            self.scroll = next;
+            self.invalidate();
+        }
     }
 
     fn handle_connect_now(&mut self) {
         let Some(target_dir) = self.target_dir.clone() else {
-            self.status_line =
-                "No AmericasM installation folder found. Run setup wizard first.".to_owned();
-            self.status_is_error = true;
-            self.invalidate();
+            self.set_status(HUB_NO_INSTALL_STATUS, true);
             return;
         };
         let raw = self.direct_addr.trim().to_owned();
+        if raw.is_empty() {
+            self.set_status(
+                "Enter a server address first, or pick a server from the list.",
+                true,
+            );
+            return;
+        }
         let target = match sanitize_direct_connect_addr(&raw) {
             Ok(t) => t,
-            Err(err) => {
-                self.status_line = format!("Invalid server address: {err}");
-                self.status_is_error = true;
-                self.invalidate();
+            Err(_) => {
+                self.set_status(
+                    "That address doesn't look right. Use host:port, for example play.example.com:30120.",
+                    true,
+                );
                 return;
             }
         };
@@ -2972,11 +4603,8 @@ impl HubWindowState {
                 .iter()
                 .find(|e| e.endpoint.eq_ignore_ascii_case(&normalized_addr))
                 .map(|e| e.name.clone());
-            let _ = record_hub_recent_connection(
-                ks_path,
-                &normalized_addr,
-                existing_name.as_deref(),
-            );
+            let _ =
+                record_hub_recent_connection(ks_path, &normalized_addr, existing_name.as_deref());
         }
 
         let appdata = resolve_active_appdata_for_target(&target_dir, true);
@@ -2986,110 +4614,154 @@ impl HubWindowState {
             self.series_s_mode,
             appdata.as_ref(),
         ) {
-            Ok(()) => {
-                unsafe { DestroyWindow(self.hwnd) };
-            }
+            Ok(game) => unsafe {
+                self.launched = Some((game, Some(target)));
+                DestroyWindow(self.hwnd);
+            },
+            // The running game was brought to the front.
+            Err(err) if err.downcast_ref::<GameAlreadyRunning>().is_some() => unsafe {
+                DestroyWindow(self.hwnd);
+            },
             Err(err) => {
-                self.status_line = format!("Launch failed: {err}");
-                self.status_is_error = true;
-                self.invalidate();
+                let fe = friendly_error(&format!("{err:#}"));
+                self.set_status(format!("Couldn't start the game. {}", fe.hint), true);
             }
         }
     }
 
     fn handle_launch_browser(&mut self) {
-        let Some(ref target_dir) = self.target_dir else {
-            self.status_line =
-                "No AmericasM installation folder found. Run setup wizard first.".to_owned();
-            self.status_is_error = true;
-            self.invalidate();
+        let Some(target_dir) = self.target_dir.clone() else {
+            self.set_status(HUB_NO_INSTALL_STATUS, true);
             return;
         };
-        let appdata = resolve_active_appdata_for_target(target_dir, true);
+        let appdata = resolve_active_appdata_for_target(&target_dir, true);
         match spawn_game_silent_with_appdata(
-            target_dir,
+            &target_dir,
             None,
             self.series_s_mode,
             appdata.as_ref(),
         ) {
-            Ok(()) => {
-                unsafe { DestroyWindow(self.hwnd) };
-            }
+            Ok(game) => unsafe {
+                self.launched = Some((game, None));
+                DestroyWindow(self.hwnd);
+            },
+            // The running game was brought to the front.
+            Err(err) if err.downcast_ref::<GameAlreadyRunning>().is_some() => unsafe {
+                DestroyWindow(self.hwnd);
+            },
             Err(err) => {
-                self.status_line = format!("Launch failed: {err}");
-                self.status_is_error = true;
-                self.invalidate();
+                let fe = friendly_error(&format!("{err:#}"));
+                self.set_status(format!("Couldn't start the game. {}", fe.hint), true);
             }
         }
     }
 
     fn handle_export_crash_bundle(&mut self) {
-        let Some(ref target_dir) = self.target_dir else {
-            self.status_line =
-                "No AmericasM installation folder found. Run setup wizard first.".to_owned();
-            self.status_is_error = true;
-            self.invalidate();
+        let Some(target_dir) = self.target_dir.clone() else {
+            self.set_status(HUB_NO_INSTALL_STATUS, true);
             return;
         };
         let out_dir = known_desktop_dir().unwrap_or_else(|| target_dir.join("logs"));
-        match export_redacted_crash_bundle(target_dir, &out_dir) {
-            Ok(report) => {
-                self.status_line = format!(
-                    "Crash bundle exported ({} files, {} redactions): {}",
-                    report.files_collected,
-                    report.redactions_applied,
+        match export_redacted_crash_bundle(&target_dir, &out_dir) {
+            Ok(report) => self.set_status(
+                format!(
+                    "Crash report saved to {} (personal details removed).",
                     report.bundle_path.display()
-                );
-                self.status_is_error = false;
-            }
-            Err(err) => {
-                self.status_line = format!("Export crash bundle failed: {err}");
-                self.status_is_error = true;
-            }
+                ),
+                false,
+            ),
+            Err(err) => self.set_status(format!("Couldn't save the crash report: {err}"), true),
         }
-        self.invalidate();
+    }
+
+    fn player_id_key(&self) -> Option<PathBuf> {
+        player_id_key_path(self.target_dir.as_deref())
+    }
+
+    fn handle_backup_player_id(&mut self) {
+        let Some(key) = self.player_id_key() else {
+            self.set_status("Couldn't find where this PC keeps its player ID.", true);
+            return;
+        };
+        let Some(out_dir) = known_desktop_dir() else {
+            self.set_status("Couldn't find your Desktop folder.", true);
+            return;
+        };
+        match backup_player_id(&key, &out_dir) {
+            Ok(file) => self.set_status(
+                format!(
+                    "Player ID saved to {}. Keep it private: whoever has it plays as you.",
+                    file.display()
+                ),
+                false,
+            ),
+            Err(err) => self.set_status(format!("Couldn't back up the player ID: {err}"), true),
+        }
+    }
+
+    fn handle_restore_player_id(&mut self) {
+        let Some(key) = self.player_id_key() else {
+            self.set_status("Couldn't find where this PC keeps its player ID.", true);
+            return;
+        };
+        let Some(src) = pick_file_modern(self.hwnd, "Choose your AmericasM player ID backup")
+        else {
+            return;
+        };
+        let Some(id) = read_player_id(&src) else {
+            self.set_status("That file is not an AmericasM player ID backup.", true);
+            return;
+        };
+        if read_player_id(&key).as_deref() == Some(id.as_str()) {
+            self.set_status("This PC already plays with that player ID.", false);
+            return;
+        }
+        let ask = format!(
+            "Play as the player in this backup?\n\n{}\n\nYour characters on each server follow this ID. The player ID this PC has now is kept next to it, not deleted.",
+            src.display()
+        );
+        if !ask_yes_no(self.hwnd, "Restore player ID", &ask) {
+            return;
+        }
+        match restore_player_id(&key, &src) {
+            Ok(done) => self.set_status(
+                format!(
+                    "Player ID restored. Join a server to get your characters back ({}).",
+                    &done.id[..done.id.len().min(12)]
+                ),
+                false,
+            ),
+            Err(err) => self.set_status(format!("Couldn't restore the player ID: {err}"), true),
+        }
     }
 
     fn handle_click(&mut self, id: HubControlId) {
         match id {
-            HubControlId::TabAll => {
-                self.tab = HubTab::All;
-                self.refresh_filtered();
-                self.invalidate();
-            }
-            HubControlId::TabFavorites => {
-                self.tab = HubTab::Favorites;
-                self.refresh_filtered();
-                self.invalidate();
-            }
-            HubControlId::TabRecents => {
-                self.tab = HubTab::Recents;
+            HubControlId::TabAll | HubControlId::TabFavorites | HubControlId::TabRecents => {
+                self.tab = match id {
+                    HubControlId::TabFavorites => HubTab::Favorites,
+                    HubControlId::TabRecents => HubTab::Recents,
+                    _ => HubTab::All,
+                };
+                self.scroll = 0;
                 self.refresh_filtered();
                 self.invalidate();
             }
             HubControlId::BtnRefreshPing => {
+                if self.all_entries.is_empty() {
+                    self.set_status("No saved servers to check yet.", false);
+                    return;
+                }
                 for e in &mut self.all_entries {
                     e.ping_ms = None;
                     e.online = None;
                 }
                 self.refresh_filtered();
-                self.status_line = "Pinging saved servers...".to_owned();
-                self.status_is_error = false;
-                self.invalidate();
+                self.set_status(HUB_CHECKING_STATUS, false);
                 self.start_background_pings();
             }
-            HubControlId::RowSelect(idx) => {
-                if let Some(entry) = self.filtered_entries.get(idx).cloned() {
-                    self.selected_endpoint = Some(entry.endpoint.clone());
-                    self.set_direct_text(&entry.endpoint);
-                    self.status_line = format!("Selected {} ({})", entry.display_name(), entry.endpoint);
-                    self.status_is_error = false;
-                    self.invalidate();
-                }
-            }
-            HubControlId::RowFavToggle(idx) => {
-                self.toggle_favorite(idx);
-            }
+            HubControlId::RowSelect(idx) => self.select_row(idx),
+            HubControlId::RowFavToggle(idx) => self.toggle_favorite(idx),
             HubControlId::CheckSeriesS => {
                 self.series_s_mode = !self.series_s_mode;
                 if let Some(ref target_dir) = self.target_dir {
@@ -3111,6 +4783,15 @@ impl HubWindowState {
             HubControlId::BtnConnectNow => self.handle_connect_now(),
             HubControlId::BtnLaunchBrowser => self.handle_launch_browser(),
             HubControlId::BtnExportCrash => self.handle_export_crash_bundle(),
+            HubControlId::BtnBackupId => self.handle_backup_player_id(),
+            HubControlId::BtnRestoreId => self.handle_restore_player_id(),
+            HubControlId::EditSearch => unsafe {
+                SetFocus(self.search_edit);
+            },
+            HubControlId::EditDirect => unsafe {
+                SetFocus(self.direct_edit);
+                SendMessageW(self.direct_edit, EM_SETSEL, 0, -1);
+            },
         }
     }
 
@@ -3122,366 +4803,528 @@ impl HubWindowState {
             .map(|h| h.id)
     }
 
-    unsafe fn paint(&mut self, hdc: *mut core::ffi::c_void, w: i32, h: i32) {
-        self.hits.clear();
-        let dpi = self.dpi;
-        let pad = scale(18, dpi);
-
-        // Background canvas (#1B222C)
-        let full = mk_rect(0, 0, w, h);
-        unsafe { fill_solid(hdc, &full, COL_BG_CANVAS) };
-
-        // Top bar (#171A21)
-        let top_h = scale(52, dpi);
-        let top_r = mk_rect(0, 0, w, top_h);
+    fn move_focus(&mut self, backwards: bool) {
+        let mut order: Vec<HubControlId> = Vec::new();
+        for h in &self.hits {
+            if h.id.in_tab_order() && !order.contains(&h.id) {
+                order.push(h.id);
+            }
+        }
+        if order.is_empty() {
+            return;
+        }
+        let n = order.len();
+        let next = match self.focus.and_then(|f| order.iter().position(|x| *x == f)) {
+            Some(i) if backwards => (i + n - 1) % n,
+            Some(i) => (i + 1) % n,
+            None if backwards => n - 1,
+            None => 0,
+        };
+        let id = order[next];
+        self.focus = Some(id);
+        self.focus_visible = true;
         unsafe {
-            fill_solid(hdc, &top_r, COL_BG_TOPBAR);
-            draw_hline(hdc, 0, w, top_h - 1, COL_BORDER);
-            draw_brand_mark(hdc, self.icon_small, pad, scale(12, dpi), scale(28, dpi));
+            match id {
+                HubControlId::EditSearch => {
+                    SetFocus(self.search_edit);
+                    SendMessageW(self.search_edit, EM_SETSEL, 0, -1);
+                }
+                HubControlId::EditDirect => {
+                    SetFocus(self.direct_edit);
+                    SendMessageW(self.direct_edit, EM_SETSEL, 0, -1);
+                }
+                _ => {
+                    SetFocus(self.hwnd);
+                }
+            }
+        }
+        self.invalidate();
+    }
+
+    fn is_focused(&self, id: HubControlId) -> bool {
+        self.focus_visible && self.focus == Some(id)
+    }
+
+    unsafe fn button(
+        &mut self,
+        hdc: *mut core::ffi::c_void,
+        id: HubControlId,
+        r: RECT,
+        label: &str,
+        kind: BtnKind,
+    ) {
+        let st = BtnState {
+            hovered: self.hovered == Some(id),
+            pressed: self.pressed == Some(id),
+            focused: self.is_focused(id),
+            disabled: false,
+        };
+        unsafe { paint_button(hdc, &self.fonts, self.dpi, &r, label, kind, st) };
+        self.hits.push(HubHitRegion { id, rect: r });
+    }
+
+    /// Right-aligned value with a small caption under it (players, ping).
+    unsafe fn paint_stat(
+        &self,
+        hdc: *mut core::ffi::c_void,
+        r: RECT,
+        value: &str,
+        color: COLORREF,
+        caption: &str,
+    ) {
+        unsafe {
             draw_text(
                 hdc,
-                self.fonts.section,
-                COL_TEXT_PRIMARY,
-                "AmericasM Quick-Play Hub",
-                mk_rect(pad + scale(36, dpi), scale(8, dpi), scale(280, dpi), scale(20, dpi)),
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                self.fonts.body_bold,
+                color,
+                value,
+                mk_rect(r.left, r.top + self.s(5), r.right - r.left, self.s(18)),
+                DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
             );
-            let sub = match &self.target_dir {
-                Some(p) => format!("Isolated MP: {}", p.display()),
-                None => "Install folder not configured".to_owned(),
-            };
             draw_text(
                 hdc,
                 self.fonts.micro,
                 COL_TEXT_MUTED,
-                &sub,
-                mk_rect(pad + scale(36, dpi), scale(28, dpi), w - pad * 2 - scale(140, dpi), scale(16, dpi)),
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                caption,
+                mk_rect(r.left, r.top + self.s(24), r.right - r.left, self.s(14)),
+                DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
             );
         }
+    }
 
-        // Refresh Ping button in topbar
-        let ping_btn_r = mk_rect(w - pad - scale(100, dpi), scale(12, dpi), scale(100, dpi), scale(28, dpi));
-        self.draw_hub_button(hdc, HubControlId::BtnRefreshPing, ping_btn_r, "Refresh Ping", 0);
+    unsafe fn edit_frame(
+        &self,
+        hdc: *mut core::ffi::c_void,
+        r: &RECT,
+        id: HubControlId,
+        edit: HWND,
+    ) {
+        let focused = !edit.is_null() && unsafe { GetFocus() } == edit;
+        let border = if focused {
+            COL_ACCENT_BLUE
+        } else if self.hovered == Some(id) {
+            COL_TEXT_MUTED
+        } else {
+            COL_BORDER
+        };
+        unsafe { draw_flat_box(hdc, r, COL_BG_INSET, border) };
+    }
 
-        // Filter tabs row + Search label
-        let tab_y = top_h + scale(12, dpi);
-        let tab_h = scale(28, dpi);
-        let mut tab_x = pad;
-        for (id, label, active) in [
-            (HubControlId::TabAll, "All Servers", self.tab == HubTab::All),
-            (HubControlId::TabFavorites, "Favorites", self.tab == HubTab::Favorites),
-            (HubControlId::TabRecents, "Recents", self.tab == HubTab::Recents),
-        ] {
-            let tw = scale(92, dpi);
-            let r = mk_rect(tab_x, tab_y, tw, tab_h);
-            let is_hov = self.hovered == Some(id);
-            let fill = if active {
-                COL_ACCENT_BLUE
-            } else if is_hov {
-                COL_BG_SURFACE_HOVER
-            } else {
-                COL_BG_SURFACE
-            };
-            let border = if active { COL_ACCENT_BLUE } else { COL_BORDER };
-            let txt = if active { COL_BG_TOPBAR } else { COL_TEXT_PRIMARY };
-            unsafe {
-                draw_flat_box(hdc, &r, fill, border);
-                draw_text(hdc, self.fonts.body_bold, txt, label, r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            }
-            self.hits.push(HubHitRegion { id, rect: r });
-            tab_x += tw + scale(6, dpi);
-        }
+    unsafe fn paint(&mut self, hdc: *mut core::ffi::c_void, w: i32, h: i32) {
+        self.hits.clear();
+        let l = self.layout(w, h);
+        let pad = self.s(HUB_PAD);
+        let header_h = self.s(HUB_HEADER_H);
+        let single = DT_LEFT | DT_VCENTER | DT_SINGLELINE;
 
         unsafe {
+            fill_solid(hdc, &mk_rect(0, 0, w, h), COL_BG_CANVAS);
+
+            // Header
+            fill_solid(hdc, &mk_rect(0, 0, w, header_h), COL_BG_TOPBAR);
+            draw_hline(hdc, 0, w, header_h - 1, COL_BORDER);
+            draw_brand_mark(hdc, self.icon_small, pad, self.s(18), self.s(28));
+            let refresh_label = "Refresh";
+            let rbw = button_width(
+                hdc,
+                &self.fonts,
+                refresh_label,
+                BtnKind::Secondary,
+                self.dpi,
+            );
+            let refresh_r = mk_rect(w - pad - rbw, (header_h - self.s(34)) / 2, rbw, self.s(34));
+            let text_x = pad + self.s(40);
+            let text_w = refresh_r.left - text_x - self.s(12);
             draw_text(
                 hdc,
-                self.fonts.micro,
-                COL_TEXT_SECONDARY,
-                "FILTER:",
-                mk_rect(tab_x + scale(10, dpi), tab_y, scale(48, dpi), tab_h),
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                self.fonts.section,
+                COL_TEXT_PRIMARY,
+                "Quick Play",
+                mk_rect(text_x, self.s(13), text_w, self.s(22)),
+                single,
             );
-        }
+            let sub = match &self.target_dir {
+                Some(p) => format!("Game folder: {}", p.display()),
+                None => HUB_NO_INSTALL_STATUS.to_owned(),
+            };
+            draw_text(
+                hdc,
+                self.fonts.small,
+                COL_TEXT_MUTED,
+                &sub,
+                mk_rect(text_x, self.s(34), text_w, self.s(18)),
+                single | DT_PATH_ELLIPSIS,
+            );
+            self.button(
+                hdc,
+                HubControlId::BtnRefreshPing,
+                refresh_r,
+                refresh_label,
+                BtnKind::Secondary,
+            );
 
-        // Server list container (#11161E inset box)
-        let list_y = tab_y + tab_h + scale(12, dpi);
-        let list_h = scale(194, dpi);
-        let list_r = mk_rect(pad, list_y, w - pad * 2, list_h);
-        unsafe { draw_flat_box(hdc, &list_r, COL_BG_INSET, COL_BORDER) };
+            // Tabs
+            let tab_h = self.s(34);
+            draw_hline(
+                hdc,
+                pad,
+                l.search.left - self.s(16),
+                l.tabs_y + tab_h - 1,
+                COL_BORDER_SUBTLE,
+            );
+            let mut x = pad - self.s(12);
+            for (id, label, tab, ci) in [
+                (HubControlId::TabAll, "All", HubTab::All, 0usize),
+                (
+                    HubControlId::TabFavorites,
+                    "Favorites",
+                    HubTab::Favorites,
+                    1,
+                ),
+                (HubControlId::TabRecents, "Recent", HubTab::Recents, 2),
+            ] {
+                let count = self.tab_counts[ci].to_string();
+                let lw = measure_text(hdc, self.fonts.body_bold, label);
+                let cwid = measure_text(hdc, self.fonts.small, &count);
+                let tw = self.s(12) + lw + self.s(6) + cwid + self.s(12);
+                let r = mk_rect(x, l.tabs_y, tw, tab_h);
+                let active = self.tab == tab;
+                let hovered = self.hovered == Some(id);
+                if hovered && !active {
+                    fill_solid(hdc, &mk_rect(r.left, r.top, tw, tab_h - 1), COL_BG_SURFACE);
+                }
+                draw_text(
+                    hdc,
+                    self.fonts.body_bold,
+                    if active || hovered {
+                        COL_TEXT_PRIMARY
+                    } else {
+                        COL_TEXT_SECONDARY
+                    },
+                    label,
+                    mk_rect(x + self.s(12), r.top, lw + 2, tab_h),
+                    single,
+                );
+                draw_text(
+                    hdc,
+                    self.fonts.small,
+                    COL_TEXT_MUTED,
+                    &count,
+                    mk_rect(x + self.s(12) + lw + self.s(6), r.top, cwid + 2, tab_h),
+                    single,
+                );
+                if active {
+                    fill_solid(
+                        hdc,
+                        &mk_rect(
+                            x + self.s(12),
+                            r.bottom - self.s(2),
+                            tw - self.s(24),
+                            self.s(2),
+                        ),
+                        COL_ACCENT_BLUE,
+                    );
+                }
+                if self.is_focused(id) {
+                    draw_frame(hdc, &r, COL_ACCENT_BLUE, 1);
+                }
+                self.hits.push(HubHitRegion { id, rect: r });
+                x += tw + self.s(4);
+            }
 
-        let row_h = scale(36, dpi);
-        let max_rows = (list_h / row_h).max(1) as usize;
-        if self.filtered_entries.is_empty() {
-            unsafe {
+            // Search box
+            self.edit_frame(hdc, &l.search, HubControlId::EditSearch, self.search_edit);
+            draw_text(
+                hdc,
+                self.fonts.icon_small,
+                COL_TEXT_MUTED,
+                ICON_SEARCH,
+                mk_rect(
+                    l.search.left + self.s(10),
+                    l.search.top,
+                    self.s(18),
+                    l.search.bottom - l.search.top,
+                ),
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+            self.hits.push(HubHitRegion {
+                id: HubControlId::EditSearch,
+                rect: l.search,
+            });
+
+            // Server list
+            draw_flat_box(hdc, &l.list, COL_BG_INSET, COL_BORDER);
+            let row_h = self.s(HUB_ROW_H);
+            let total = self.filtered_entries.len();
+            if total == 0 {
+                let query = self.search_query.trim();
+                let msg = if !query.is_empty() {
+                    format!("No saved servers match \"{query}\".")
+                } else {
+                    match self.tab {
+                        HubTab::Favorites => {
+                            "No favorites yet. Click the star next to a server to add it."
+                        }
+                        HubTab::Recents => "Servers you join will show up here.",
+                        _ => "No saved servers yet. Enter a server address below to connect.",
+                    }
+                    .to_owned()
+                };
                 draw_text(
                     hdc,
                     self.fonts.body,
                     COL_TEXT_MUTED,
-                    "No saved servers match this filter. Enter a server address in Direct Connect below.",
-                    list_r,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                    &msg,
+                    inflate(&l.list, -self.s(16)),
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                 );
-            }
-        } else {
-            for (i, entry) in self.filtered_entries.iter().take(max_rows).enumerate() {
-                let ry = list_y + 1 + (i as i32) * row_h;
-                let row_r = mk_rect(list_r.left + 1, ry, (list_r.right - list_r.left) - 2, row_h - 1);
-                let is_sel = self
-                    .selected_endpoint
-                    .as_deref()
-                    .is_some_and(|s| s.eq_ignore_ascii_case(&entry.endpoint));
-                let is_hov = self.hovered == Some(HubControlId::RowSelect(i));
-                let row_bg = if is_sel {
-                    COL_BG_SURFACE_HOVER
-                } else if is_hov {
-                    COL_BG_SURFACE
-                } else if i % 2 == 0 {
-                    COL_BG_INSET
-                } else {
-                    COL_BG_TOPBAR
-                };
-                unsafe {
-                    fill_solid(hdc, &row_r, row_bg);
-                    draw_hline(hdc, row_r.left, row_r.right, row_r.bottom, COL_BORDER_SUBTLE);
-                }
+            } else {
+                let scrollable = total > HUB_VISIBLE_ROWS;
+                let sb_w = if scrollable { self.s(12) } else { 0 };
+                let entries = self.filtered_entries.clone();
+                let end = (self.scroll + HUB_VISIBLE_ROWS).min(total);
+                for (vis, idx) in (self.scroll..end).enumerate() {
+                    let e = &entries[idx];
+                    let row = mk_rect(
+                        l.list.left + 1,
+                        l.list.top + 1 + (vis as i32) * row_h,
+                        (l.list.right - l.list.left) - 2 - sb_w,
+                        row_h,
+                    );
+                    let selected = self
+                        .selected_endpoint
+                        .as_deref()
+                        .is_some_and(|s| s.eq_ignore_ascii_case(&e.endpoint));
+                    let row_hovered = matches!(
+                        self.hovered,
+                        Some(HubControlId::RowSelect(i) | HubControlId::RowFavToggle(i)) if i == idx
+                    );
+                    let bg = if selected {
+                        COL_BG_SURFACE_HOVER
+                    } else if row_hovered {
+                        COL_BG_SURFACE
+                    } else {
+                        COL_BG_INSET
+                    };
+                    fill_solid(hdc, &row, bg);
+                    if vis > 0 {
+                        draw_hline(hdc, row.left, row.right, row.top, COL_BORDER_SUBTLE);
+                    }
+                    if selected {
+                        fill_solid(
+                            hdc,
+                            &mk_rect(row.left, row.top, self.s(3), row_h),
+                            COL_ACCENT_BLUE,
+                        );
+                    }
 
-                // Favorite star hit area
-                let star_r = mk_rect(row_r.left + scale(6, dpi), ry + scale(4, dpi), scale(26, dpi), row_h - scale(8, dpi));
-                let star_col = if entry.favorite {
-                    COL_STATUS_WARN
-                } else {
-                    COL_TEXT_MUTED
-                };
-                unsafe {
+                    let star = mk_rect(row.left + self.s(8), row.top, self.s(30), row_h);
+                    let star_hovered = self.hovered == Some(HubControlId::RowFavToggle(idx));
                     draw_text(
                         hdc,
-                        self.fonts.section,
-                        star_col,
-                        if entry.favorite { "*" } else { "o" },
-                        star_r,
+                        self.fonts.icon,
+                        if e.favorite {
+                            COL_STATUS_WARN
+                        } else if star_hovered {
+                            COL_TEXT_SECONDARY
+                        } else {
+                            COL_TEXT_MUTED
+                        },
+                        if e.favorite {
+                            ICON_STAR_FILL
+                        } else {
+                            ICON_STAR
+                        },
+                        star,
                         DT_CENTER | DT_VCENTER | DT_SINGLELINE,
                     );
-                }
-                self.hits.push(HubHitRegion {
-                    id: HubControlId::RowSelect(i),
-                    rect: row_r,
-                });
-                self.hits.push(HubHitRegion {
-                    id: HubControlId::RowFavToggle(i),
-                    rect: star_r,
-                });
 
-                // Name + Endpoint
-                let name_x = star_r.right + scale(6, dpi);
-                let ping_w = scale(78, dpi);
-                let players_w = scale(70, dpi);
-                let name_w = (row_r.right - name_x - ping_w - players_w - scale(12, dpi)).max(80);
-                unsafe {
-                    draw_text(
-                        hdc,
-                        self.fonts.body_bold,
-                        COL_TEXT_PRIMARY,
-                        entry.display_name(),
-                        mk_rect(name_x, ry + scale(2, dpi), name_w, scale(17, dpi)),
-                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-                    );
-                    draw_text(
-                        hdc,
-                        self.fonts.mono,
-                        COL_TEXT_MUTED,
-                        &entry.endpoint,
-                        mk_rect(name_x, ry + scale(18, dpi), name_w, scale(15, dpi)),
-                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-                    );
-                }
-
-                // Players column
-                let players_txt = match entry.players {
-                    Some((cur, max)) => format!("{cur}/{max}"),
-                    None => "--".to_owned(),
-                };
-                unsafe {
-                    draw_text(
-                        hdc,
-                        self.fonts.mono,
-                        COL_TEXT_SECONDARY,
-                        &players_txt,
-                        mk_rect(row_r.right - ping_w - players_w - scale(6, dpi), ry, players_w, row_h),
-                        DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
-                    );
-                }
-
-                // Ping badge
-                let (ping_txt, ping_col) = match (entry.online, entry.ping_ms) {
-                    (Some(true), Some(ms)) => {
-                        let col = if ms <= 60 {
-                            COL_STATUS_OK
-                        } else if ms <= 140 {
-                            COL_STATUS_WARN
-                        } else {
-                            COL_STATUS_DANGER
-                        };
-                        (format!("{ms} ms"), col)
+                    let stat_w = self.s(84);
+                    let ping_r = mk_rect(row.right - self.s(14) - stat_w, row.top, stat_w, row_h);
+                    let players_r =
+                        mk_rect(ping_r.left - self.s(8) - stat_w, row.top, stat_w, row_h);
+                    let name_x = star.right + self.s(8);
+                    let name_w = players_r.left - self.s(12) - name_x;
+                    if e.name.trim().is_empty() {
+                        // No name saved yet: the address alone, on one line.
+                        draw_text(
+                            hdc,
+                            self.fonts.mono,
+                            COL_TEXT_PRIMARY,
+                            &e.endpoint,
+                            mk_rect(name_x, row.top, name_w, row_h),
+                            single | DT_END_ELLIPSIS,
+                        );
+                    } else {
+                        draw_text(
+                            hdc,
+                            self.fonts.body_bold,
+                            COL_TEXT_PRIMARY,
+                            e.display_name(),
+                            mk_rect(name_x, row.top + self.s(5), name_w, self.s(18)),
+                            single | DT_END_ELLIPSIS,
+                        );
+                        draw_text(
+                            hdc,
+                            self.fonts.mono,
+                            COL_TEXT_MUTED,
+                            &e.endpoint,
+                            mk_rect(name_x, row.top + self.s(23), name_w, self.s(16)),
+                            single | DT_END_ELLIPSIS,
+                        );
                     }
-                    (Some(false), _) => ("OFFLINE".to_owned(), COL_STATUS_DANGER),
-                    _ => ("-- ms".to_owned(), COL_TEXT_MUTED),
-                };
-                unsafe {
-                    draw_text(
+
+                    let (players, players_col) = match e.players {
+                        Some((cur, max)) => (format!("{cur}/{max}"), COL_TEXT_PRIMARY),
+                        None => ("—".to_owned(), COL_TEXT_MUTED),
+                    };
+                    self.paint_stat(hdc, players_r, &players, players_col, "PLAYERS");
+                    let (ping, ping_col) = match (e.online, e.ping_ms) {
+                        (Some(true), Some(ms)) => (
+                            format!("{ms} ms"),
+                            if ms <= 60 {
+                                COL_STATUS_OK
+                            } else if ms <= 140 {
+                                COL_STATUS_WARN
+                            } else {
+                                COL_STATUS_DANGER
+                            },
+                        ),
+                        (Some(false), _) => ("Offline".to_owned(), COL_STATUS_DANGER),
+                        _ => ("—".to_owned(), COL_TEXT_MUTED),
+                    };
+                    self.paint_stat(hdc, ping_r, &ping, ping_col, "PING");
+
+                    self.hits.push(HubHitRegion {
+                        id: HubControlId::RowSelect(idx),
+                        rect: row,
+                    });
+                    self.hits.push(HubHitRegion {
+                        id: HubControlId::RowFavToggle(idx),
+                        rect: star,
+                    });
+                }
+                if scrollable {
+                    let track = mk_rect(
+                        l.list.right - self.s(9),
+                        l.list.top + self.s(4),
+                        self.s(4),
+                        (l.list.bottom - l.list.top) - self.s(8),
+                    );
+                    fill_solid(hdc, &track, COL_BORDER_SUBTLE);
+                    let track_h = track.bottom - track.top;
+                    let thumb_h =
+                        ((track_h * HUB_VISIBLE_ROWS as i32) / total as i32).max(self.s(20));
+                    let max_scroll = (total - HUB_VISIBLE_ROWS) as i32;
+                    let thumb_y =
+                        track.top + ((track_h - thumb_h) * self.scroll as i32) / max_scroll.max(1);
+                    fill_solid(
                         hdc,
-                        self.fonts.mono,
-                        ping_col,
-                        &ping_txt,
-                        mk_rect(row_r.right - ping_w - scale(6, dpi), ry, ping_w, row_h),
-                        DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+                        &mk_rect(track.left, thumb_y, self.s(4), thumb_h),
+                        COL_TEXT_MUTED,
                     );
                 }
             }
-        }
 
-        // Direct Connect section
-        let dc_y = list_y + list_h + scale(14, dpi);
-        unsafe {
+            // Direct connect
             draw_text(
                 hdc,
                 self.fonts.micro,
-                COL_TEXT_SECONDARY,
-                "DIRECT CONNECT (<host>:<port> or americasm://connect/...):",
-                mk_rect(pad, dc_y, scale(420, dpi), scale(16, dpi)),
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                COL_TEXT_MUTED,
+                "SERVER ADDRESS",
+                mk_rect(pad, l.addr_label_y, self.s(300), self.s(14)),
+                DT_LEFT | DT_SINGLELINE,
             );
-        }
+            self.edit_frame(hdc, &l.addr, HubControlId::EditDirect, self.direct_edit);
+            self.hits.push(HubHitRegion {
+                id: HubControlId::EditDirect,
+                rect: l.addr,
+            });
 
-        // Series S Mode checkbox on right of Direct Connect row
-        let cb_y = dc_y + scale(22, dpi);
-        let cb_r = mk_rect(w - pad - scale(148, dpi), cb_y, scale(148, dpi), scale(28, dpi));
-        let box_r = mk_rect(cb_r.left, cb_r.top + scale(6, dpi), scale(16, dpi), scale(16, dpi));
-        unsafe {
-            draw_flat_box(
+            let series_hovered = self.hovered == Some(HubControlId::CheckSeriesS);
+            let cy = l.series.top + (l.series.bottom - l.series.top) / 2;
+            paint_checkbox(
                 hdc,
-                &box_r,
-                if self.series_s_mode {
-                    COL_ACCENT_BLUE
-                } else {
-                    COL_BG_INSET
-                },
-                if self.series_s_mode {
-                    COL_ACCENT_BLUE
-                } else {
-                    COL_BORDER
-                },
+                &self.fonts,
+                self.dpi,
+                l.series.left + self.s(6),
+                cy,
+                self.series_s_mode,
+                series_hovered,
             );
-            if self.series_s_mode {
-                draw_text(
-                    hdc,
-                    self.fonts.micro,
-                    COL_BG_TOPBAR,
-                    "X",
-                    box_r,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                );
-            }
             draw_text(
                 hdc,
                 self.fonts.body,
                 COL_TEXT_PRIMARY,
-                "Series S Mode",
-                mk_rect(box_r.right + scale(8, dpi), cb_r.top, scale(120, dpi), scale(28, dpi)),
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                "Series S mode",
+                mk_rect(
+                    l.series.left + self.s(34),
+                    l.series.top,
+                    l.series.right - l.series.left - self.s(34),
+                    l.series.bottom - l.series.top,
+                ),
+                single,
             );
-        }
-        self.hits.push(HubHitRegion {
-            id: HubControlId::CheckSeriesS,
-            rect: cb_r,
-        });
+            if self.is_focused(HubControlId::CheckSeriesS) {
+                draw_frame(hdc, &l.series, COL_ACCENT_BLUE, 1);
+            }
+            self.hits.push(HubHitRegion {
+                id: HubControlId::CheckSeriesS,
+                rect: l.series,
+            });
 
-        // Status line
-        let status_y = cb_y + scale(36, dpi);
-        if !self.status_line.is_empty() {
-            unsafe {
+            if !self.status_line.is_empty() {
                 draw_text(
                     hdc,
-                    self.fonts.micro,
+                    self.fonts.small,
                     if self.status_is_error {
                         COL_STATUS_DANGER
                     } else {
                         COL_TEXT_SECONDARY
                     },
                     &self.status_line,
-                    mk_rect(pad, status_y, w - pad * 2, scale(18, dpi)),
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    l.status,
+                    DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS,
                 );
             }
-        }
 
-        // Footer bar (#171A21)
-        let foot_h = scale(54, dpi);
-        let foot_y = h - foot_h;
-        let foot_r = mk_rect(0, foot_y, w, foot_h);
-        unsafe {
-            fill_solid(hdc, &foot_r, COL_BG_TOPBAR);
-            draw_hline(hdc, 0, w, foot_y, COL_BORDER);
-        }
-
-        let btn_h = scale(32, dpi);
-        let btn_y = foot_y + scale(11, dpi);
-        let export_r = mk_rect(pad, btn_y, scale(152, dpi), btn_h);
-        self.draw_hub_button(hdc, HubControlId::BtnExportCrash, export_r, "Export Crash Bundle", 0);
-
-        let connect_w = scale(140, dpi);
-        let browser_w = scale(186, dpi);
-        let connect_r = mk_rect(w - pad - connect_w, btn_y, connect_w, btn_h);
-        let browser_r = mk_rect(connect_r.left - scale(10, dpi) - browser_w, btn_y, browser_w, btn_h);
-        self.draw_hub_button(
-            hdc,
-            HubControlId::BtnLaunchBrowser,
-            browser_r,
-            "Launch to In-Game Browser",
-            0,
-        );
-        self.draw_hub_button(hdc, HubControlId::BtnConnectNow, connect_r, "Connect Now", 1);
-    }
-
-    fn draw_hub_button(
-        &mut self,
-        hdc: *mut core::ffi::c_void,
-        id: HubControlId,
-        rect: RECT,
-        label: &str,
-        style: u8,
-    ) {
-        let is_hov = self.hovered == Some(id);
-        let is_prs = self.pressed == Some(id);
-        let (fill, border) = if style == 1 {
-            if is_prs {
-                (COL_ACCENT_PLAY_PRESS, COL_ACCENT_PLAY_PRESS)
-            } else if is_hov {
-                (COL_ACCENT_PLAY_HOVER, COL_ACCENT_PLAY_HOVER)
-            } else {
-                (COL_ACCENT_PLAY, COL_ACCENT_PLAY)
+            // Footer
+            let foot_h = self.s(HUB_FOOTER_H);
+            fill_solid(hdc, &mk_rect(0, l.footer_top, w, foot_h), COL_BG_TOPBAR);
+            draw_hline(hdc, 0, w, l.footer_top, COL_BORDER);
+            let btn_h = self.s(36);
+            let by = l.footer_top + (foot_h - btn_h) / 2;
+            let mut right = w - pad;
+            for (id, label, kind) in [
+                (HubControlId::BtnConnectNow, "Connect", BtnKind::Primary),
+                (
+                    HubControlId::BtnLaunchBrowser,
+                    "Open in-game browser",
+                    BtnKind::Secondary,
+                ),
+            ] {
+                let bw = button_width(hdc, &self.fonts, label, kind, self.dpi);
+                self.button(hdc, id, mk_rect(right - bw, by, bw, btn_h), label, kind);
+                right -= bw + self.s(10);
             }
-        } else if is_prs || is_hov {
-            (COL_BG_SURFACE_HOVER, COL_ACCENT_BLUE)
-        } else {
-            (COL_BG_SURFACE, COL_BORDER)
-        };
-        unsafe {
-            draw_flat_box(hdc, &rect, fill, border);
-            draw_text(
-                hdc,
-                self.fonts.body_bold,
-                COL_TEXT_PRIMARY,
-                label,
-                rect,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-            );
+            let mut left = pad - self.s(12);
+            for (id, label) in [
+                (HubControlId::BtnExportCrash, "Crash report"),
+                (HubControlId::BtnBackupId, "Back up player ID"),
+                (HubControlId::BtnRestoreId, "Restore player ID"),
+            ] {
+                let bw = button_width(hdc, &self.fonts, label, BtnKind::Ghost, self.dpi);
+                if left + bw > right {
+                    break;
+                }
+                self.button(hdc, id, mk_rect(left, by, bw, btn_h), label, BtnKind::Ghost);
+                left += bw;
+            }
         }
-        self.hits.push(HubHitRegion { id, rect });
     }
 }
 
-/// Launches the ultra-lightweight native Win32 Flat Industrial Quick-Play Server Hub (`680x480` DPI-scaled).
+/// Opens Quick Play: saved servers with live ping, favorites, recent servers and direct connect.
 pub fn run_quick_play_hub(target_override: Option<PathBuf>) -> Result<()> {
     let appdata_from_env = AppDataLayout::resolve();
     let target_dir = target_override
@@ -3492,7 +5335,11 @@ pub fn run_quick_play_hub(target_override: Option<PathBuf>) -> Result<()> {
                 .and_then(|c| c.target_runtime_dir)
                 .filter(|d| d.is_dir())
         })
-        .or_else(|| default_saved_path_file().as_deref().and_then(load_saved_install_path))
+        .or_else(|| {
+            default_saved_path_file()
+                .as_deref()
+                .and_then(load_saved_install_path)
+        })
         .or_else(|| auto_detect_install_dirs().into_iter().next());
 
     let active_appdata = match target_dir.as_deref() {
@@ -3534,7 +5381,7 @@ pub fn run_quick_play_hub(target_override: Option<PathBuf>) -> Result<()> {
 
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            style: 0x0003,
+            style: 0x0003 | CS_DBLCLKS_STYLE,
             lpfnWndProc: Some(hub_wndproc),
             cbClsExtra: 0,
             cbWndExtra: 0,
@@ -3549,31 +5396,35 @@ pub fn run_quick_play_hub(target_override: Option<PathBuf>) -> Result<()> {
         RegisterClassExW(&raw const wc);
 
         let dpi = GetDpiForSystem().max(96);
-        let win_w = scale(680, dpi);
-        let win_h = scale(508, dpi);
+        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+        let (win_w, win_h) = outer_window_size(HUB_CLIENT_W, HUB_CLIENT_H, style, dpi);
+        let (x, y) = centered_origin(win_w, win_h);
         let icon_header = load_app_icon(hinstance, scale(28, dpi));
-        let mut work = RECT {
-            left: 0,
-            top: 0,
-            right: 1280,
-            bottom: 720,
-        };
-        let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut work).cast(), 0);
-        let x = work.left + ((work.right - work.left) - win_w) / 2;
-        let y = work.top + ((work.bottom - work.top) - win_h) / 2;
 
         let initial_direct = all_entries
             .first()
             .map(|e| e.endpoint.clone())
             .unwrap_or_default();
         let initial_sel = all_entries.first().map(|e| e.endpoint.clone());
+        let initial_status = if target_dir.is_none() {
+            HUB_NO_INSTALL_STATUS
+        } else if all_entries.is_empty() {
+            "Enter a server address to connect, or open the in-game server browser."
+        } else {
+            "Pick a server and press Connect, or double-click it."
+        };
+        let status_is_error = target_dir.is_none();
 
         let mut state = Box::new(HubWindowState {
             hwnd: null_mut(),
             search_edit: null_mut(),
             direct_edit: null_mut(),
             edit_bg_brush: CreateSolidBrush(COL_BG_INSET),
-            icon_small: if !icon_header.is_null() { icon_header } else { icon_big },
+            icon_small: if !icon_header.is_null() {
+                icon_header
+            } else {
+                icon_big
+            },
             dpi,
             fonts: FontSet::create(dpi),
             target_dir,
@@ -3585,23 +5436,29 @@ pub fn run_quick_play_hub(target_override: Option<PathBuf>) -> Result<()> {
             search_query: String::new(),
             direct_addr: initial_direct,
             series_s_mode,
-            status_line: "Select a server or enter an address to Connect Now.".to_owned(),
-            status_is_error: false,
+            status_line: initial_status.to_owned(),
+            status_is_error,
             hits: Vec::new(),
             hovered: None,
             pressed: None,
+            focus: None,
+            focus_visible: false,
             tracking_mouse: false,
             suppress_edit_change: false,
+            scroll: 0,
+            pings_pending: 0,
+            tab_counts: [0; 3],
+            launched: None,
         });
         state.refresh_filtered();
         let state_ptr = Box::into_raw(state);
 
-        let title = to_wide("AmericasM Quick-Play Hub");
+        let title = to_wide("AmericasM Quick Play");
         let hwnd = CreateWindowExW(
             0,
             class_name.as_ptr(),
             title.as_ptr(),
-            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+            style,
             x,
             y,
             win_w,
@@ -3614,7 +5471,7 @@ pub fn run_quick_play_hub(target_override: Option<PathBuf>) -> Result<()> {
         if hwnd.is_null() {
             let final_state = Box::from_raw(state_ptr);
             DeleteObject(final_state.edit_bg_brush);
-            anyhow::bail!("CreateWindowExW failed for AmericasM Quick-Play Hub");
+            anyhow::bail!("failed to create the AmericasM Quick Play window");
         }
 
         apply_dark_titlebar(hwnd);
@@ -3626,14 +5483,17 @@ pub fn run_quick_play_hub(target_override: Option<PathBuf>) -> Result<()> {
         }
         ShowWindow(hwnd, SW_SHOW);
 
-        let mut msg: MSG = std::mem::zeroed();
-        while GetMessageW(&raw mut msg, null_mut(), 0, 0) > 0 {
-            TranslateMessage(&raw const msg);
-            DispatchMessageW(&raw const msg);
-        }
+        let search_edit = (*state_ptr).search_edit;
+        run_window_loop(hwnd, search_edit);
 
-        let final_state = Box::from_raw(state_ptr);
+        let mut final_state = Box::from_raw(state_ptr);
         DeleteObject(final_state.edit_bg_brush);
+        // A started game: the launcher window shows how its start goes, like Play does.
+        if let (Some((game, connect_target)), Some(target_dir)) =
+            (final_state.launched.take(), final_state.target_dir.clone())
+        {
+            return run_game_watch_splash(target_dir, connect_target, game);
+        }
         Ok(())
     }
 }
@@ -3646,7 +5506,8 @@ unsafe extern "system" fn hub_wndproc(
 ) -> LRESULT {
     unsafe {
         if msg == WM_NCCREATE {
-            let cs = &*(lparam as *const windows_sys::Win32::UI::WindowsAndMessaging::CREATESTRUCTW);
+            let cs =
+                &*(lparam as *const windows_sys::Win32::UI::WindowsAndMessaging::CREATESTRUCTW);
             let ptr = cs.lpCreateParams as *mut HubWindowState;
             if !ptr.is_null() {
                 (*ptr).hwnd = hwnd;
@@ -3663,65 +5524,68 @@ unsafe extern "system" fn hub_wndproc(
 
         match msg {
             WM_CREATE => {
-                st.dpi = GetDpiForWindow(hwnd).max(96);
-                let dpi = st.dpi;
-                let mut rc = RECT {
-                    left: 0,
-                    top: 0,
-                    right: 0,
-                    bottom: 0,
-                };
-                GetClientRect(hwnd, &raw mut rc);
-                let cw = rc.right - rc.left;
-                let pad = scale(18, dpi);
-                let top_h = scale(52, dpi);
-                let tab_y = top_h + scale(12, dpi);
-                let tab_h = scale(28, dpi);
-                let search_x = pad + scale(92 * 3 + 6 * 3 + 58, dpi);
-                let search_w = (cw - pad - search_x).max(scale(120, dpi));
-
+                let dpi = GetDpiForWindow(hwnd).max(96);
+                if dpi != st.dpi {
+                    st.set_dpi(dpi);
+                    fit_window_to_dpi(
+                        hwnd,
+                        HUB_CLIENT_W,
+                        HUB_CLIENT_H,
+                        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+                        dpi,
+                    );
+                }
                 let edit_cls = to_wide("EDIT");
                 let hinstance = GetModuleHandleW(null());
-                let search_hwnd = CreateWindowExW(
+                st.suppress_edit_change = true;
+                st.search_edit = CreateWindowExW(
                     0,
                     edit_cls.as_ptr(),
                     to_wide("").as_ptr(),
                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
-                    search_x,
-                    tab_y + scale(2, dpi),
-                    search_w,
-                    tab_h - scale(4, dpi),
+                    0,
+                    0,
+                    100,
+                    20,
                     hwnd,
                     EDIT_HUB_SEARCH_ID as isize as HMENU,
                     hinstance,
                     null(),
                 );
-                SendMessageW(search_hwnd, WM_SETFONT, st.fonts.body as WPARAM, 1);
-                st.search_edit = search_hwnd;
-
-                let list_y = tab_y + tab_h + scale(12, dpi);
-                let list_h = scale(194, dpi);
-                let dc_y = list_y + list_h + scale(14, dpi);
-                let direct_y = dc_y + scale(22, dpi);
-                let direct_w = (cw - pad * 2 - scale(160, dpi)).max(scale(200, dpi));
-                let direct_hwnd = CreateWindowExW(
+                st.direct_edit = CreateWindowExW(
                     0,
                     edit_cls.as_ptr(),
                     to_wide(&st.direct_addr).as_ptr(),
                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
-                    pad,
-                    direct_y,
-                    direct_w,
-                    scale(28, dpi),
+                    0,
+                    0,
+                    100,
+                    20,
                     hwnd,
                     EDIT_HUB_DIRECT_ID as isize as HMENU,
                     hinstance,
                     null(),
                 );
-                SendMessageW(direct_hwnd, WM_SETFONT, st.fonts.mono as WPARAM, 1);
-                st.direct_edit = direct_hwnd;
-
+                st.suppress_edit_change = false;
+                if !st.search_edit.is_null() {
+                    SendMessageW(st.search_edit, WM_SETFONT, st.fonts.body as WPARAM, 1);
+                    let cue = to_wide("Search saved servers");
+                    SendMessageW(st.search_edit, EM_SETCUEBANNER, 1, cue.as_ptr() as LPARAM);
+                }
+                if !st.direct_edit.is_null() {
+                    SendMessageW(st.direct_edit, WM_SETFONT, st.fonts.mono as WPARAM, 1);
+                    let cue = to_wide("host:port, for example play.example.com:30120");
+                    SendMessageW(st.direct_edit, EM_SETCUEBANNER, 1, cue.as_ptr() as LPARAM);
+                }
+                st.layout_edits();
                 st.start_background_pings();
+                0
+            }
+            WM_DPICHANGED => {
+                st.set_dpi((((wparam >> 16) & 0xFFFF) as u32).max(96));
+                apply_suggested_rect(hwnd, lparam);
+                st.layout_edits();
+                st.invalidate();
                 0
             }
             WM_ERASEBKGND => 1,
@@ -3734,26 +5598,50 @@ unsafe extern "system" fn hub_wndproc(
             WM_COMMAND => {
                 let ctrl_id = (wparam & 0xFFFF) as i32;
                 let notify = ((wparam >> 16) & 0xFFFF) as u32;
-                if notify == EN_CHANGE && !st.suppress_edit_change {
-                    let edit_hwnd = if ctrl_id == EDIT_HUB_SEARCH_ID {
-                        st.search_edit
-                    } else if ctrl_id == EDIT_HUB_DIRECT_ID {
-                        st.direct_edit
-                    } else {
-                        null_mut()
-                    };
-                    if !edit_hwnd.is_null() {
-                        let len = GetWindowTextLengthW(edit_hwnd);
-                        let mut buf = vec![0u16; (len.max(0) as usize) + 1];
-                        let copied = GetWindowTextW(edit_hwnd, buf.as_mut_ptr(), buf.len() as i32);
-                        let text = String::from_utf16_lossy(&buf[..copied.max(0) as usize]);
-                        if ctrl_id == EDIT_HUB_SEARCH_ID {
-                            st.search_query = text;
-                            st.refresh_filtered();
-                            st.invalidate();
-                        } else if ctrl_id == EDIT_HUB_DIRECT_ID {
-                            st.direct_addr = text;
+                let from = lparam as HWND;
+                let which = if ctrl_id == EDIT_HUB_SEARCH_ID
+                    && from == st.search_edit
+                    && !from.is_null()
+                {
+                    Some(HubControlId::EditSearch)
+                } else if ctrl_id == EDIT_HUB_DIRECT_ID && from == st.direct_edit && !from.is_null()
+                {
+                    Some(HubControlId::EditDirect)
+                } else {
+                    None
+                };
+                if let Some(which) = which {
+                    match notify {
+                        EN_CHANGE if !st.suppress_edit_change => {
+                            let len = GetWindowTextLengthW(from);
+                            let mut buf = vec![0u16; (len.max(0) as usize) + 1];
+                            let copied = GetWindowTextW(from, buf.as_mut_ptr(), buf.len() as i32);
+                            let text = String::from_utf16_lossy(&buf[..copied.max(0) as usize]);
+                            if which == HubControlId::EditSearch {
+                                st.search_query = text;
+                                st.scroll = 0;
+                                st.refresh_filtered();
+                                st.invalidate();
+                            } else {
+                                // Typing another address deselects the list row it no longer
+                                // matches.
+                                if st
+                                    .selected_endpoint
+                                    .as_deref()
+                                    .is_some_and(|s| !s.eq_ignore_ascii_case(text.trim()))
+                                {
+                                    st.selected_endpoint = None;
+                                    st.invalidate();
+                                }
+                                st.direct_addr = text;
+                            }
                         }
+                        EN_SETFOCUS => {
+                            st.focus = Some(which);
+                            st.invalidate();
+                        }
+                        EN_KILLFOCUS => st.invalidate(),
+                        _ => {}
                     }
                 }
                 0
@@ -3769,8 +5657,7 @@ unsafe extern "system" fn hub_wndproc(
                     TrackMouseEvent(&raw mut tme);
                     st.tracking_mouse = true;
                 }
-                let x = (lparam & 0xFFFF) as i16 as i32;
-                let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+                let (x, y) = lparam_point(lparam);
                 let hit = st.hit_test(x, y);
                 if hit != st.hovered {
                     st.hovered = hit;
@@ -3786,34 +5673,60 @@ unsafe extern "system" fn hub_wndproc(
                 }
                 0
             }
+            WM_MOUSEWHEEL => {
+                let delta = i32::from(((wparam >> 16) & 0xFFFF) as u16 as i16);
+                let notches = (delta.abs() / 120).max(1);
+                st.scroll_by(if delta > 0 { -notches } else { notches });
+                0
+            }
             WM_SETCURSOR => {
-                if st.hovered.is_some() {
+                if (lparam & 0xFFFF) as u32 == HTCLIENT
+                    && st.hovered.is_some_and(HubControlId::shows_hand)
+                {
                     SetCursor(LoadCursorW(null_mut(), IDC_HAND));
                     return 1;
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_LBUTTONDOWN => {
-                let x = (lparam & 0xFFFF) as i16 as i32;
-                let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
-                st.pressed = st.hit_test(x, y);
-                if st.pressed.is_some() {
+                let (x, y) = lparam_point(lparam);
+                st.focus_visible = false;
+                let hit = st.hit_test(x, y);
+                if !hit.is_some_and(HubControlId::is_edit) {
+                    SetFocus(hwnd);
+                }
+                st.pressed = hit;
+                if hit.is_some() {
                     SetCapture(hwnd);
-                    st.invalidate();
+                }
+                st.invalidate();
+                0
+            }
+            WM_LBUTTONDBLCLK => {
+                let (x, y) = lparam_point(lparam);
+                match st.hit_test(x, y) {
+                    Some(HubControlId::RowSelect(idx)) => {
+                        st.select_row(idx);
+                        st.handle_connect_now();
+                    }
+                    Some(id) => {
+                        // Any other control: a fast second click counts as a normal click.
+                        st.pressed = Some(id);
+                        SetCapture(hwnd);
+                        st.invalidate();
+                    }
+                    None => {}
                 }
                 0
             }
             WM_LBUTTONUP => {
-                let x = (lparam & 0xFFFF) as i16 as i32;
-                let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+                let (x, y) = lparam_point(lparam);
                 let prev = st.pressed.take();
-                if prev.is_some() {
-                    ReleaseCapture();
-                }
-                let hit = st.hit_test(x, y);
+                ReleaseCapture();
                 if let Some(id) = prev
-                    && Some(id) == hit
+                    && st.hit_test(x, y) == Some(id)
                 {
+                    st.focus = Some(id);
                     st.handle_click(id);
                 } else {
                     st.invalidate();
@@ -3821,36 +5734,48 @@ unsafe extern "system" fn hub_wndproc(
                 0
             }
             WM_KEYDOWN => {
-                let vk = wparam as u16;
-                if vk == VK_ESCAPE {
-                    DestroyWindow(hwnd);
-                    return 0;
+                match wparam as u16 {
+                    VK_ESCAPE => {
+                        DestroyWindow(hwnd);
+                    }
+                    VK_RETURN => match st.focus {
+                        Some(id) if st.focus_visible && !id.is_edit() => st.handle_click(id),
+                        _ => st.handle_connect_now(),
+                    },
+                    VK_SPACE => {
+                        if let Some(id) = st.focus
+                            && st.focus_visible
+                            && !id.is_edit()
+                        {
+                            st.handle_click(id);
+                        }
+                    }
+                    VK_TAB => st.move_focus(GetKeyState(i32::from(VK_SHIFT)) < 0),
+                    VK_UP => st.move_selection(-1),
+                    VK_DOWN => st.move_selection(1),
+                    _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
                 }
-                if vk == VK_RETURN {
-                    st.handle_connect_now();
-                    return 0;
-                }
-                DefWindowProcW(hwnd, msg, wparam, lparam)
+                0
             }
+            WM_CHAR => 0,
             WM_APP_HUB_PING => {
                 let ev = Box::from_raw(lparam as *mut HubPingEvent);
                 match *ev {
                     HubPingEvent::Online(res) => apply_ping_result(&mut st.all_entries, &res),
                     HubPingEvent::Offline(ep) => mark_ping_offline(&mut st.all_entries, &ep),
                 }
+                st.pings_pending = st.pings_pending.saturating_sub(1);
                 st.refresh_filtered();
+                if st.pings_pending == 0 && st.status_line == HUB_CHECKING_STATUS {
+                    st.set_status("Server list is up to date.", false);
+                }
                 st.invalidate();
                 0
             }
             WM_PAINT => {
                 let mut ps: PAINTSTRUCT = std::mem::zeroed();
                 let hdc = BeginPaint(hwnd, &raw mut ps);
-                let mut rc = RECT {
-                    left: 0,
-                    top: 0,
-                    right: 0,
-                    bottom: 0,
-                };
+                let mut rc = mk_rect(0, 0, 0, 0);
                 GetClientRect(hwnd, &raw mut rc);
                 let cw = (rc.right - rc.left).max(1);
                 let ch = (rc.bottom - rc.top).max(1);

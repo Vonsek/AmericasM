@@ -8,7 +8,7 @@
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use americasm_hook::{CallSiteHook, EntryDetour, HookRegs};
@@ -29,6 +29,12 @@ const PAUSE_UI_SWEEP_INTERVAL: Duration = Duration::from_millis(100);
 /// Verified Pause Map top-bar bumper glyph node `m_NameHash`es (`LB` / `RB`).
 pub const TOP_BAR_LB_HASH: u32 = 0xeac1_116f;
 pub const TOP_BAR_RB_HASH: u32 = 0x5cec_01fd;
+/// The story tab buttons in the pause map's top bar, by node name hash: JASON & LUCIA, BRIEF and
+/// PROGRESS (MAP, `0xd156_a1b4`, stays). Read from the live map scene; their labels sit in a text
+/// class the text matcher does not read.
+pub const SP_TOP_BAR_TAB_HASHES: [u32; 3] = [0xd2a7_c3ca, 0xa31a_ca91, 0xe3d2_ac98];
+/// The key hints next to the LB / RB glyphs (Tab / Q on a keyboard).
+pub const TOP_BAR_HINT_HASHES: [u32; 2] = [0xa5ba_02cd, 0x1897_91ba];
 
 /// Core Pause Menu / Map / Settings `fwuiApp` hashes.
 pub const UI_APP_PAUSE_MENU: u32 = 0x01c4_6ad2;
@@ -40,6 +46,9 @@ const UI_APP_STATE_OFF: usize = 0x3a;
 const UI_APP_STATE_ACTIVE: u8 = 2;
 
 /// SP-only Pause Menu / frontend apps blocked in multiplayer mode (`DispatchAppTransition`).
+/// How many blocked app requests are logged (to see which app a key asks for).
+const BLOCKED_APPS_LOG_MAX: u64 = 40;
+
 pub const BLOCKED_PAUSE_APPS: &[u32] = &[
     0xb417_57a6, // brief
     0x40f5_7733, // progress
@@ -187,6 +196,26 @@ pub fn plan_pause_scene_hides(
 ) -> PauseSceneHidePlan {
     let mut plan = PauseSceneHidePlan::default();
     if nodes.is_empty() || (!hide_tabs && !hide_rails) {
+        return plan;
+    }
+
+    // The map's top bar: hide the story tabs by their fixed name hashes, and the tab-switch
+    // glyphs and hints with them, since only MAP is left. Nothing else in that scene changes.
+    if hide_tabs
+        && nodes
+            .iter()
+            .any(|n| SP_TOP_BAR_TAB_HASHES.contains(&n.name_hash))
+    {
+        plan.tab_targets = nodes
+            .iter()
+            .filter(|n| {
+                SP_TOP_BAR_TAB_HASHES.contains(&n.name_hash)
+                    || TOP_BAR_HINT_HASHES.contains(&n.name_hash)
+                    || n.name_hash == TOP_BAR_LB_HASH
+                    || n.name_hash == TOP_BAR_RB_HASH
+            })
+            .map(|n| n.ptr)
+            .collect();
         return plan;
     }
 
@@ -559,7 +588,7 @@ impl PauseUiHooks {
         // Stay dormant until `world_ready` flips true on the script tick thread!
         WORLD_READY.store(false, Ordering::Release);
         HIDE_SP_TABS.store(want_tabs, Ordering::Release);
-        HIDE_FILTER_RAIL.store(want_rails, Ordering::Release);
+        HIDE_FILTER_RAIL.store(want_rails && !map_rail_test_off(), Ordering::Release);
 
         let mut installed_count = 0usize;
 
@@ -673,10 +702,20 @@ impl Drop for PauseUiHooks {
 /// Enables or updates runtime Pause UI & Story HUD purge switches once `world_ready` becomes true.
 pub fn sync_switches(world_ready: bool, switches: &SpDisableSwitches) {
     HIDE_SP_TABS.store(pause_sp_tabs_enabled(switches), Ordering::Release);
-    HIDE_FILTER_RAIL.store(map_filter_rail_enabled(switches), Ordering::Release);
+    HIDE_FILTER_RAIL.store(
+        map_filter_rail_enabled(switches) && !map_rail_test_off(),
+        Ordering::Release,
+    );
     HIDE_CRIMINAL_PROFILE.store(criminal_profile_purge_enabled(switches), Ordering::Release);
     HIDE_STORY_HUD.store(story_hud_purge_enabled(switches), Ordering::Release);
     WORLD_READY.store(world_ready, Ordering::Release);
+}
+
+/// Test switch for the map cursor A/B: `AMERICASM_MAP_RAIL_OFF=1` leaves the map's filter rail
+/// and its hover id alone.
+fn map_rail_test_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var("AMERICASM_MAP_RAIL_OFF").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// Lock-free emergency disable used on `DLL_PROCESS_DETACH` / `Drop`.
@@ -712,13 +751,37 @@ pub fn blocked_apps_count() -> u64 {
 // Hook callbacks (UI thread, strictly lock-free)
 // ---------------------------------------------------------------------------
 
+/// App whose transition requests are logged (0 = none), set by the weapon wheel probe.
+static LOG_APP_REQUESTS: AtomicU32 = AtomicU32::new(0);
+static APP_REQUESTS_LOGGED: AtomicU32 = AtomicU32::new(0);
+const APP_REQUESTS_LOG_MAX: u32 = 60;
+
+/// Logs the first [`APP_REQUESTS_LOG_MAX`] transition requests the engine dispatches to `app_hash`.
+pub fn log_app_requests(app_hash: u32) {
+    LOG_APP_REQUESTS.store(app_hash, Ordering::Relaxed);
+}
+
+fn log_app_request(app_hash: u32, req: usize) {
+    let wanted = LOG_APP_REQUESTS.load(Ordering::Relaxed);
+    if wanted == 0 || app_hash != wanted {
+        return;
+    }
+    let n = APP_REQUESTS_LOGGED.fetch_add(1, Ordering::Relaxed);
+    if n >= APP_REQUESTS_LOG_MAX {
+        return;
+    }
+    let words: Vec<String> = (0..4)
+        .map(|i| read_u64_safe(req + i * 8).map_or_else(|| "?".to_owned(), |w| format!("{w:016x}")))
+        .collect();
+    crate::diag_log::log(
+        "app_request",
+        &format!("n={n} app=0x{app_hash:08x} req=[{}]", words.join(" ")),
+    );
+}
+
 extern "C" fn on_dispatch_app_transition(regs: *mut HookRegs, _user: usize) {
     americasm_hook::ffi_guard("asi::on_dispatch_app_transition", (), || {
-        if crate::runtime::is_detaching()
-            || !WORLD_READY.load(Ordering::Relaxed)
-            || !HIDE_SP_TABS.load(Ordering::Relaxed)
-            || regs.is_null()
-        {
+        if crate::runtime::is_detaching() || regs.is_null() {
             return;
         }
         // SAFETY: `regs` is a valid 16-byte aligned `HookRegs` frame constructed by `americasm_hook`.
@@ -730,11 +793,18 @@ extern "C" fn on_dispatch_app_transition(regs: *mut HookRegs, _user: usize) {
         let Some(app_hash) = read_u32_safe(req + 8) else {
             return;
         };
+        log_app_request(app_hash, req);
+        if !WORLD_READY.load(Ordering::Relaxed) || !HIDE_SP_TABS.load(Ordering::Relaxed) {
+            return;
+        }
         if is_blocked_pause_app(app_hash) {
             // Zero `req + 0x08` so `DispatchAppTransition` misses the sorted UIApp registry
             // binary search and returns `0` cleanly without opening SP-only Pause Menu apps.
             if write_u32_safe(req + 8, 0) {
-                APPS_BLOCKED.fetch_add(1, Ordering::Relaxed);
+                let n = APPS_BLOCKED.fetch_add(1, Ordering::Relaxed);
+                if n < BLOCKED_APPS_LOG_MAX {
+                    crate::diag_log::log("pause_app_blocked", &format!("app=0x{app_hash:08x}"));
+                }
             }
         }
     });
@@ -782,22 +852,48 @@ extern "C" fn on_pause_update_flags_after(_regs: *mut HookRegs, _user: usize) {
             return;
         }
 
-        let now = Instant::now();
-        let should_sweep = LAST_PAUSE_UI_SWEEP.with(|c| {
-            if c.get()
-                .is_none_or(|last| now.duration_since(last) >= PAUSE_UI_SWEEP_INTERVAL)
-            {
-                c.set(Some(now));
-                true
-            } else {
-                false
-            }
-        });
-        if should_sweep {
-            // SAFETY: executing on the game's UI thread inside `CPauseMenuApp::UpdateFlags`.
-            unsafe { sweep_pause_menu_ui(base, hide_tabs, hide_rails) };
+        // SAFETY: executing on the game's UI thread inside `CPauseMenuApp::UpdateFlags`.
+        unsafe { sweep_if_due(base, hide_tabs, hide_rails) };
+    });
+}
+
+/// Sweeps at most every `PAUSE_UI_SWEEP_INTERVAL` on this thread.
+///
+/// # Safety
+/// Game main thread, with the pause menu or map on screen.
+unsafe fn sweep_if_due(base: usize, hide_tabs: bool, hide_rails: bool) {
+    let now = Instant::now();
+    let should_sweep = LAST_PAUSE_UI_SWEEP.with(|c| {
+        if c.get()
+            .is_none_or(|last| now.duration_since(last) >= PAUSE_UI_SWEEP_INTERVAL)
+        {
+            c.set(Some(now));
+            true
+        } else {
+            false
         }
     });
+    if should_sweep {
+        unsafe { sweep_pause_menu_ui(base, hide_tabs, hide_rails) };
+    }
+}
+
+/// Hides the story tabs from the script tick as well: the pause flag update hooked above runs as
+/// the pause menu opens, before the map scene and its top bar exist, so it never saw them.
+/// Tabs only; the map filter rail is left to the hook.
+pub fn sweep_from_tick() {
+    if crate::runtime::is_detaching()
+        || !WORLD_READY.load(Ordering::Relaxed)
+        || !HIDE_SP_TABS.load(Ordering::Relaxed)
+    {
+        return;
+    }
+    let base = TITLE_BASE.load(Ordering::Acquire);
+    if base == 0 || !is_pause_or_map_ui_context(base) {
+        return;
+    }
+    // SAFETY: the script tick runs on the game's main thread, as the UI update does.
+    unsafe { sweep_if_due(base, true, false) };
 }
 
 extern "C" fn on_current_tab_hash_before(regs: *mut HookRegs, _user: usize) {
@@ -887,7 +983,8 @@ fn clear_map_filter_state(base: usize) {
     }
 }
 
-fn ui_app_state(base: usize, app_hash: u32) -> Option<u8> {
+/// The UI app object registered under `app_hash` in the HUD app table.
+pub fn ui_app_object(base: usize, app_hash: u32) -> Option<usize> {
     let hud_rva = RVA_G_UI_HUD_MGR.load(Ordering::Acquire);
     if hud_rva == 0 {
         return None;
@@ -910,10 +1007,9 @@ fn ui_app_state(base: usize, app_hash: u32) -> Option<u8> {
         let key = read_u32_safe(entry_addr)?;
         match key.cmp(&app_hash) {
             std::cmp::Ordering::Equal => {
-                let app_ptr = read_u64_safe(entry_addr + 8)
+                return read_u64_safe(entry_addr + 8)
                     .map(|p| p as usize)
-                    .filter(|&p| p >= MIN_USER_ADDR)?;
-                return read_u8_safe(app_ptr + UI_APP_STATE_OFF);
+                    .filter(|&p| p >= MIN_USER_ADDR);
             }
             std::cmp::Ordering::Less => lo = mid + 1,
             std::cmp::Ordering::Greater => hi = mid,
@@ -922,12 +1018,32 @@ fn ui_app_state(base: usize, app_hash: u32) -> Option<u8> {
     None
 }
 
+fn ui_app_state(base: usize, app_hash: u32) -> Option<u8> {
+    read_u8_safe(ui_app_object(base, app_hash)? + UI_APP_STATE_OFF)
+}
+
+/// The app's current screen hash (`[app+0x68]+0x148`; `+0x140` holds its default), e.g. `idle`,
+/// 0 when it has no screen.
+pub fn ui_app_screen_hash(base: usize, app_hash: u32) -> Option<u32> {
+    let app = ui_app_object(base, app_hash)?;
+    let screens = read_u64_safe(app + 0x68)
+        .map(|p| p as usize)
+        .filter(|&p| p >= MIN_USER_ADDR)?;
+    read_u32_safe(screens + 0x148)
+}
+
 #[inline]
 fn is_ui_app_active(base: usize, app_hash: u32) -> bool {
     ui_app_state(base, app_hash) == Some(UI_APP_STATE_ACTIVE)
 }
 
 #[inline]
+/// Whether the game's pause menu, its map or its settings are on screen. In MP the game keeps
+/// running under them, so its own pause flags stay off; our overlay uses this to step aside.
+pub fn pause_menu_visible(base: usize) -> bool {
+    is_pause_or_map_ui_context(base) || is_ui_app_active(base, UI_APP_SETTINGS_MENU)
+}
+
 fn is_pause_or_map_ui_context(base: usize) -> bool {
     base != 0
         && !is_ui_app_active(base, UI_APP_SETTINGS_MENU)
@@ -1067,6 +1183,7 @@ unsafe fn sweep_pause_menu_ui(base: usize, hide_tabs: bool, hide_rails: bool) {
             }
 
             let plan = plan_pause_scene_hides(root_obj, &nodes, vt, hide_tabs, hide_rails);
+            log_sweep_once(&nodes, plan.tab_targets.len(), plan.rail_targets.len());
             for target in plan.tab_targets {
                 let was_vis = read_u8_safe(target as usize + 0x154).unwrap_or(0) != 0;
                 unsafe {
@@ -1096,6 +1213,51 @@ unsafe fn sweep_pause_menu_ui(base: usize, hide_tabs: bool, hide_rails: bool) {
     if hidden_rails > 0 {
         MAP_RAILS_HIDDEN.fetch_add(hidden_rails, Ordering::Relaxed);
     }
+}
+
+/// How many pause sweeps are logged with the labels they saw (diagnostics).
+const SWEEP_LOG_MAX: u32 = 6;
+static SWEEPS_LOGGED: AtomicU32 = AtomicU32::new(0);
+const TOP_BAR_SWEEP_LOG_MAX: u32 = 12;
+static TOP_BAR_SWEEPS_LOGGED: AtomicU32 = AtomicU32::new(0);
+
+/// Logs the first few sweeps: node count, the labels seen and how many tabs and rails are hidden.
+fn log_sweep_once(nodes: &[FwuiNodeSnapshot], tabs: usize, rails: usize) {
+    // Scenes with the top bar (the LB / RB glyphs around the tabs) get their own, larger budget:
+    // they are the ones whose tabs should be hidden.
+    let top_bar: Vec<String> = nodes
+        .iter()
+        .filter(|n| n.name_hash == TOP_BAR_LB_HASH || n.name_hash == TOP_BAR_RB_HASH)
+        .map(|n| format!("{:08x}@{:x}", n.name_hash, n.ptr))
+        .collect();
+    if !top_bar.is_empty() {
+        if TOP_BAR_SWEEPS_LOGGED.fetch_add(1, Ordering::Relaxed) < TOP_BAR_SWEEP_LOG_MAX {
+            crate::diag_log::log(
+                "pause_sweep_top_bar",
+                &format!(
+                    "nodes={} tabs={tabs} rails={rails} glyphs={top_bar:?}",
+                    nodes.len()
+                ),
+            );
+        }
+        return;
+    }
+    if SWEEPS_LOGGED.fetch_add(1, Ordering::Relaxed) >= SWEEP_LOG_MAX {
+        return;
+    }
+    let labels: Vec<&str> = nodes
+        .iter()
+        .filter_map(|n| n.text.as_deref())
+        .filter(|t| !t.trim().is_empty())
+        .take(40)
+        .collect();
+    crate::diag_log::log(
+        "pause_sweep",
+        &format!(
+            "nodes={} tabs={tabs} rails={rails} labels={labels:?}",
+            nodes.len()
+        ),
+    );
 }
 
 #[inline]
@@ -1256,4 +1418,52 @@ fn write_u32_safe(addr: usize, val: u32) -> bool {
         std::ptr::write_unaligned(addr as *mut u32, val);
     }
     true
+}
+
+#[cfg(test)]
+mod top_bar_tests {
+    use super::*;
+
+    fn node(ptr: u64, parent: u64, name_hash: u32) -> FwuiNodeSnapshot {
+        FwuiNodeSnapshot {
+            ptr,
+            parent,
+            vt_rva: 0x100,
+            name_hash,
+            text: None,
+            behaviors: vec![],
+            horiz_tab_buttons: vec![],
+        }
+    }
+
+    #[test]
+    fn hides_story_tabs_and_glyphs_but_keeps_map() {
+        let vt = PauseUiVtables {
+            fwui_text: 1,
+            map_ui_obj: 2,
+            pause_map_ui_obj: 3,
+            current_tab: 4,
+            filter_focus: 5,
+            fwui_list: 6,
+        };
+        let nodes = vec![
+            node(0x10, 0, 1),
+            node(0x20, 0x10, 0xd2a7_c3ca),
+            node(0x30, 0x10, 0xd156_a1b4),
+            node(0x40, 0x10, 0xa31a_ca91),
+            node(0x50, 0x10, 0xe3d2_ac98),
+            node(0x60, 0x10, TOP_BAR_LB_HASH),
+            node(0x70, 0x10, 0xa5ba_02cd),
+            node(0x80, 0x10, TOP_BAR_RB_HASH),
+            node(0x90, 0x10, 0x1897_91ba),
+        ];
+        let plan = plan_pause_scene_hides(0x10, &nodes, vt, true, true);
+        assert_eq!(
+            plan.tab_targets,
+            vec![0x20, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90]
+        );
+        assert!(plan.rail_targets.is_empty());
+        let off = plan_pause_scene_hides(0x10, &nodes, vt, false, true);
+        assert!(!off.tab_targets.contains(&0x20));
+    }
 }

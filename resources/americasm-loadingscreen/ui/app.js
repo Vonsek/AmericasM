@@ -105,7 +105,7 @@
       let merged = {};
       if (typeof data.raw_json === "string" && data.raw_json.trim()) {
         try {
-          merged = JSON.parse(data.raw_json);
+          merged = JSON.parse(data.raw_json) || {};
         } catch (_) {}
       } else if (data.config && typeof data.config === "object") {
         merged = Object.assign({}, data.config);
@@ -131,11 +131,15 @@
     } else if (data.type === "loading:progress") {
       applyProgress(data);
     } else if (data.type === "loading:shutdown") {
+      // The page body is opaque; clear it too or the frame keeps covering the game.
       byId("ls-root").classList.add("hidden");
+      document.documentElement.style.backgroundColor = "transparent";
+      document.body.style.backgroundColor = "transparent";
+      window.clearInterval(elapsedTimer);
     }
   });
 
-  window.setInterval(function () {
+  const elapsedTimer = window.setInterval(function () {
     const secs = Math.floor((Date.now() - startedAt) / 1000);
     const mm = String(Math.floor(secs / 60)).padStart(2, "0");
     const ss = String(secs % 60).padStart(2, "0");

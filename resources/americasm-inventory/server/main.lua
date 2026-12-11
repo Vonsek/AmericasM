@@ -401,6 +401,7 @@ end, true)
 
 local worldDrops = {} -- [dropId] = { id, itemId, label, qty, x, y, z, propNetId, createdAt }
 local dropOwners = {} -- [dropId] = ownerCtaId (kept out of the drop table, which is broadcast to clients)
+local dropBuckets = {} -- [dropId] = routing bucket the drop was created in (server-only)
 local nextDropId = 1
 local MAX_WORLD_DROPS = 64
 local MAX_WORLD_DROPS_PER_PLAYER = 16
@@ -414,6 +415,43 @@ local function countWorldDrops()
     return n
 end
 
+local function playerBucket(pid)
+    if type(GetPlayerRoutingBucket) ~= "function" then
+        return 0
+    end
+    local ok, bucket = pcall(GetPlayerRoutingBucket, pid)
+    if ok and isFiniteNumber(bucket) then
+        return math.floor(bucket)
+    end
+    return 0
+end
+
+-- Only players in the drop's routing bucket are told about it.
+local function sendToBucket(bucket, eventName, payload)
+    if type(GetPlayers) ~= "function" or type(GetPlayerRoutingBucket) ~= "function" then
+        TriggerClientEvent(eventName, -1, payload)
+        return
+    end
+    local okP, list = pcall(GetPlayers)
+    if not okP or type(list) ~= "table" then
+        return
+    end
+    for _, rawPid in ipairs(list) do
+        local target = parsePlayerId(rawPid)
+        if target ~= nil and playerBucket(target) == bucket then
+            TriggerClientEvent(eventName, target, payload)
+        end
+    end
+end
+
+-- Deletes the prop and tells clients; the drop must already be out of the tables.
+local function finalizeWorldDrop(drop)
+    if drop.propNetId and drop.propNetId > 0 and type(DeleteWorldProp) == "function" then
+        pcall(DeleteWorldProp, drop.propNetId)
+    end
+    TriggerClientEvent("cta:inventory:dropRemoved", -1, drop.id)
+end
+
 local function removeWorldDrop(dropId)
     local drop = worldDrops[dropId]
     if drop == nil then
@@ -421,10 +459,8 @@ local function removeWorldDrop(dropId)
     end
     worldDrops[dropId] = nil
     dropOwners[dropId] = nil
-    if drop.propNetId and drop.propNetId > 0 and type(DeleteWorldProp) == "function" then
-        pcall(DeleteWorldProp, drop.propNetId)
-    end
-    TriggerClientEvent("cta:inventory:dropRemoved", -1, dropId)
+    dropBuckets[dropId] = nil
+    finalizeWorldDrop(drop)
     return true
 end
 
@@ -475,6 +511,7 @@ local function dropItemToWorld(playerId, rawItemId, rawQty)
     local def = InventoryConfig.items[itemId]
     local label = (def and def.label) or itemId
     local propNetId = nil
+    local bucket = playerBucket(pid)
     if type(SpawnWorldProp) == "function" then
         local metaJson = string.format(
             '{"dropId":%d,"itemId":"%s","qty":%d}',
@@ -485,6 +522,7 @@ local function dropItemToWorld(playerId, rawItemId, rawQty)
         local okProp, netId = pcall(SpawnWorldProp, "prop_cs_box_clothes", px, py, pz - 0.5, 0.0, {
             frozen = true,
             persist = false,
+            routing_bucket = bucket,
             meta_json = metaJson,
         })
         if okProp and type(netId) == "number" and netId > 0 then
@@ -504,7 +542,8 @@ local function dropItemToWorld(playerId, rawItemId, rawQty)
     }
     worldDrops[dropId] = drop
     dropOwners[dropId] = ownerCtaId
-    TriggerClientEvent("cta:inventory:dropSpawned", -1, drop)
+    dropBuckets[dropId] = bucket
+    sendToBucket(bucket, "cta:inventory:dropSpawned", drop)
     return true, { remaining = remOrErr, dropId = dropId, propNetId = propNetId }
 end
 
@@ -525,6 +564,9 @@ local function pickupWorldDrop(playerId, rawDropId)
     if not (isFiniteNumber(px) and isFiniteNumber(py) and isFiniteNumber(pz)) then
         return false, "player coordinates unavailable"
     end
+    if (dropBuckets[drop.id] or 0) ~= playerBucket(pid) then
+        return false, "pickup no longer exists"
+    end
     local dx, dy, dz = px - drop.x, py - drop.y, pz - drop.z
     local dist = math.sqrt(dx * dx + dy * dy + dz * dz)
     if not isFiniteNumber(dist) or dist > DROP_PICKUP_RADIUS then
@@ -533,24 +575,47 @@ local function pickupWorldDrop(playerId, rawDropId)
     -- Load the picker's cache, then read the owner's live count, before the escrow changes
     -- (loadInventoryFromDb subtracts escrow).
     ensureInventory(pid)
+    local pickerCtaId = activeCtaByPid[pid]
     local ownerCtaId = dropOwners[drop.id]
+    local bucket = dropBuckets[drop.id]
     local ownerInv = nil
     if ownerCtaId ~= nil then
         ownerInv = playerInventories[ownerCtaId] or loadInventoryFromDb(ownerCtaId)
+    end
+    -- Write order: (1) take the drop out of the world and release the owner's escrow, checking
+    -- the owner's row write; (2) only then credit the picker; (3) put everything back if the
+    -- credit fails. A failure or crash can therefore never leave the item in two inventories.
+    worldDrops[drop.id] = nil
+    dropOwners[drop.id] = nil
+    dropBuckets[drop.id] = nil
+    local function restoreDrop()
+        worldDrops[drop.id] = drop
+        dropOwners[drop.id] = ownerCtaId
+        dropBuckets[drop.id] = bucket
+    end
+    -- Someone else picks it up: the owner's row loses the released escrow. (The owner picking
+    -- up their own drop is covered by the picker's single credit write below.)
+    local rewriteOwnerRow = ownerCtaId ~= nil and ownerCtaId ~= pickerCtaId
+    if ownerCtaId ~= nil then
         adjustEscrow(ownerCtaId, drop.itemId, -drop.qty)
+        if rewriteOwnerRow and not persistItemRow(ownerCtaId, drop.itemId, ownerInv[drop.itemId] or 0) then
+            adjustEscrow(ownerCtaId, drop.itemId, drop.qty)
+            restoreDrop()
+            return false, "inventory database write failed"
+        end
     end
     local okAdd, addOrErr = addItem(pid, drop.itemId, drop.qty)
     if not okAdd then
         if ownerCtaId ~= nil then
             adjustEscrow(ownerCtaId, drop.itemId, drop.qty)
+            if rewriteOwnerRow then
+                persistItemRow(ownerCtaId, drop.itemId, ownerInv[drop.itemId] or 0)
+            end
         end
+        restoreDrop()
         return false, addOrErr
     end
-    -- Someone else picked it up: rewrite the owner's row without the released escrow.
-    if ownerCtaId ~= nil and ownerCtaId ~= activeCtaByPid[pid] then
-        persistItemRow(ownerCtaId, drop.itemId, ownerInv[drop.itemId] or 0)
-    end
-    removeWorldDrop(drop.id)
+    finalizeWorldDrop(drop)
     return true, { itemId = drop.itemId, qty = drop.qty, count = addOrErr }
 end
 

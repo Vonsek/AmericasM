@@ -114,7 +114,10 @@ sets sv_banner "Welcome to AmericasM"
 "#;
     let parsed_cfg = ServerConfig::parse_cfg(cfg_text);
     assert_eq!(
-        parsed_cfg.convars.get("sv_secret_token").map(String::as_str),
+        parsed_cfg
+            .convars
+            .get("sv_secret_token")
+            .map(String::as_str),
         Some("tok_abc")
     );
     assert_eq!(
@@ -166,22 +169,29 @@ sv_project = "AmericasM V3"
 
     // 1. Boot replication: Replicated is in GlobalState["__convar:<key>"], ServerOnly & ServerInfo are NOT!
     assert_eq!(
-        server
-            .state_bags()
-            .get(BagTarget::Global, &format!("{CONVAR_STATE_BAG_PREFIX}sv_rp_mode")),
+        server.state_bags().get(
+            BagTarget::Global,
+            &format!("{CONVAR_STATE_BAG_PREFIX}sv_rp_mode")
+        ),
         Some(&BagValue::Str("hardcore".to_owned()))
     );
     assert!(
         server
             .state_bags()
-            .get(BagTarget::Global, &format!("{CONVAR_STATE_BAG_PREFIX}sv_db_dsn"))
+            .get(
+                BagTarget::Global,
+                &format!("{CONVAR_STATE_BAG_PREFIX}sv_db_dsn")
+            )
             .is_none(),
         "ServerOnly convar MUST NEVER replicate into GlobalState!"
     );
     assert!(
         server
             .state_bags()
-            .get(BagTarget::Global, &format!("{CONVAR_STATE_BAG_PREFIX}sv_project"))
+            .get(
+                BagTarget::Global,
+                &format!("{CONVAR_STATE_BAG_PREFIX}sv_project")
+            )
             .is_none(),
         "ServerInfo convar must not replicate under __convar:"
     );
@@ -192,11 +202,17 @@ sv_project = "AmericasM V3"
             .unwrap()
             .unwrap(),
     );
-    assert!(out_set.contains("[REDACTED]"), "console set should redact secret: {out_set}");
+    assert!(
+        out_set.contains("[REDACTED]"),
+        "console set should redact secret: {out_set}"
+    );
     assert!(
         server
             .state_bags()
-            .get(BagTarget::Global, &format!("{CONVAR_STATE_BAG_PREFIX}sv_auth_secret"))
+            .get(
+                BagTarget::Global,
+                &format!("{CONVAR_STATE_BAG_PREFIX}sv_auth_secret")
+            )
             .is_none()
     );
 
@@ -207,9 +223,10 @@ sv_project = "AmericasM V3"
     );
     assert!(out_setr.contains("setr sv_weather_lock = CLEAR"));
     assert_eq!(
-        server
-            .state_bags()
-            .get(BagTarget::Global, &format!("{CONVAR_STATE_BAG_PREFIX}sv_weather_lock")),
+        server.state_bags().get(
+            BagTarget::Global,
+            &format!("{CONVAR_STATE_BAG_PREFIX}sv_weather_lock")
+        ),
         Some(&BagValue::Str("CLEAR".to_owned()))
     );
 
@@ -221,15 +238,23 @@ sv_project = "AmericasM V3"
     assert!(out_sets.contains("sets sv_region = US-East"));
 
     let (out_get, _) = server.execute_command(
-        ServerCommand::parse("get sv_weather_lock").unwrap().unwrap(),
+        ServerCommand::parse("get sv_weather_lock")
+            .unwrap()
+            .unwrap(),
     );
     assert_eq!(out_get, "sv_weather_lock = CLEAR");
 
     let (out_list, _) = server.execute_command(ServerCommand::parse("convars").unwrap().unwrap());
     assert!(out_list.contains("[setr] sv_weather_lock = CLEAR"));
     assert!(out_list.contains("[sets] sv_region = US-East"));
-    assert!(!out_list.contains("my-super-secret"), "convars list must redact secret: {out_list}");
-    assert!(!out_list.contains("sk-live-12345"), "convars list must redact api key: {out_list}");
+    assert!(
+        !out_list.contains("my-super-secret"),
+        "convars list must redact secret: {out_list}"
+    );
+    assert!(
+        !out_list.contains("sk-live-12345"),
+        "convars list must redact api key: {out_list}"
+    );
 
     // 3. GET /v1/convars requires Bearer auth & redacts sensitive ServerOnly keys!
     let srv_addr_unauth = admin_addr.clone();
@@ -253,14 +278,23 @@ sv_project = "AmericasM V3"
     }
     let (st_auth, body) = h_auth.join().unwrap();
     assert_eq!(st_auth, 200);
-    assert!(body.contains(r#""key":"sv_rp_mode","value":"hardcore","scope":"replicated""#), "{body}");
+    assert!(
+        body.contains(r#""key":"sv_rp_mode","value":"hardcore","scope":"replicated""#),
+        "{body}"
+    );
     assert!(body.contains(r#""key":"sv_internal_rate","value":"12","scope":"server_only","replicated":false,"redacted":false"#), "{body}");
     assert!(body.contains(r#""key":"sv_db_dsn","value":"[REDACTED]","scope":"server_only","replicated":false,"redacted":true"#), "{body}");
     assert!(body.contains(r#""key":"sv_api_key","value":"[REDACTED]","scope":"server_only","replicated":false,"redacted":true"#), "{body}");
     assert!(body.contains(r#""key":"sv_auth_secret","value":"[REDACTED]","scope":"server_only","replicated":false,"redacted":true"#), "{body}");
-    assert!(!body.contains("postgres://user:pass@localhost/db"), "DSN leaked: {body}");
+    assert!(
+        !body.contains("postgres://user:pass@localhost/db"),
+        "DSN leaked: {body}"
+    );
     assert!(!body.contains("sk-live-12345"), "API key leaked: {body}");
-    assert!(!body.contains("my-super-secret"), "Auth secret leaked: {body}");
+    assert!(
+        !body.contains("my-super-secret"),
+        "Auth secret leaked: {body}"
+    );
 
     let _ = fs::remove_dir_all(&tmp);
 }
@@ -363,7 +397,10 @@ exports.register("stats", () => ({
     // Direct SQLite WAL verification of strict Resource A vs Resource B isolation
     {
         let (mut db, snap) = ServerDb::open(&db_path, None, None, None).unwrap();
-        assert_eq!(snap.schema_version, 8);
+        assert_eq!(
+            snap.schema_version,
+            americasm_server::CURRENT_SCHEMA_VERSION
+        );
         let h = db.handle();
         assert_eq!(
             h.get_kvp("kvp-lua-res", "boot_count").unwrap(),
@@ -397,9 +434,10 @@ exports.register("stats", () => ({
         .set_convar_scoped("sv_toggle", "public", ConVarScope::Replicated)
         .unwrap();
     assert_eq!(
-        server
-            .state_bags()
-            .get(BagTarget::Global, &format!("{CONVAR_STATE_BAG_PREFIX}sv_toggle")),
+        server.state_bags().get(
+            BagTarget::Global,
+            &format!("{CONVAR_STATE_BAG_PREFIX}sv_toggle")
+        ),
         Some(&BagValue::Str("public".to_owned()))
     );
     server
@@ -408,7 +446,10 @@ exports.register("stats", () => ({
     assert!(
         server
             .state_bags()
-            .get(BagTarget::Global, &format!("{CONVAR_STATE_BAG_PREFIX}sv_toggle"))
+            .get(
+                BagTarget::Global,
+                &format!("{CONVAR_STATE_BAG_PREFIX}sv_toggle")
+            )
             .is_none(),
         "downgrading convar to ServerOnly must remove it from GlobalState"
     );

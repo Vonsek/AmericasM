@@ -119,8 +119,12 @@ fn v2_and_v3_clients_coexist_on_v3_server() {
     });
     assert_eq!(
         ack_caps,
-        Some(Lmp3Capabilities::ALL_KNOWN),
-        "V3 client must negotiate full LMP3 capabilities"
+        Some(Lmp3Capabilities::IMPLEMENTED),
+        "V3 client must negotiate every implemented LMP3 capability, and only those"
+    );
+    assert!(
+        !ack_caps.unwrap().contains(Lmp3Capabilities::ZSTD_FRAMES),
+        "zstd frames are not implemented and must not be negotiated"
     );
     assert_eq!(
         server.client_lmp3_caps(v2_pid),
@@ -129,7 +133,7 @@ fn v2_and_v3_clients_coexist_on_v3_server() {
     );
     assert_eq!(
         server.client_lmp3_caps(v3_pid),
-        Some(Lmp3Capabilities::ALL_KNOWN),
+        Some(Lmp3Capabilities::IMPLEMENTED),
         "server must track V3 client negotiated caps"
     );
 
@@ -396,8 +400,7 @@ fn anticheat_v2_live_hooks_grace_salted_bans_and_pcap() {
     );
 
     // 3. Stop pcap & trigger SQLite hot backup via console commands.
-    let (pcap_out, _) =
-        server.execute_command(ServerCommand::parse("pcap stop").unwrap().unwrap());
+    let (pcap_out, _) = server.execute_command(ServerCommand::parse("pcap stop").unwrap().unwrap());
     assert!(
         pcap_out.contains(".ampcap"),
         "pcap stop must write .ampcap file: {pcap_out}"
@@ -432,7 +435,9 @@ fn webpanel_v3_endpoints_and_zero_gradients() {
         "Flat Industrial WebPanel CSS must contain 0 gradient("
     );
     assert!(
-        !BUILTIN_PANEL_HTML.to_ascii_lowercase().contains("gradient("),
+        !BUILTIN_PANEL_HTML
+            .to_ascii_lowercase()
+            .contains("gradient("),
         "Flat Industrial WebPanel HTML must contain 0 gradient("
     );
     assert!(
@@ -459,17 +464,26 @@ fn webpanel_v3_endpoints_and_zero_gradients() {
     let mut server = Server::bind(cfg).expect("bind server");
     let admin_addr = server.admin_http_addr().expect("admin addr");
 
-    let (ac_status, ac_body) = run_http_against_server(&mut server, admin_addr, "GET", "/v1/anticheat", token, None);
+    let (ac_status, ac_body) =
+        run_http_against_server(&mut server, admin_addr, "GET", "/v1/anticheat", token, None);
     assert_eq!(ac_status, 200);
     assert!(ac_body.contains(r#""enabled":true"#));
     assert!(ac_body.contains(r#""violations_total":0"#));
 
-    let (os_status, os_body) = run_http_against_server(&mut server, admin_addr, "GET", "/v1/onesync", token, None);
+    let (os_status, os_body) =
+        run_http_against_server(&mut server, admin_addr, "GET", "/v1/onesync", token, None);
     assert_eq!(os_status, 200);
     assert!(os_body.contains(r#""max_peds_cap":64"#));
     assert!(os_body.contains(r#""max_vehicles_cap":64"#));
 
-    let (bk_status, bk_body) = run_http_against_server(&mut server, admin_addr, "POST", "/v1/backup", token, Some("{}"));
+    let (bk_status, bk_body) = run_http_against_server(
+        &mut server,
+        admin_addr,
+        "POST",
+        "/v1/backup",
+        token,
+        Some("{}"),
+    );
     assert_eq!(bk_status, 200);
     assert!(bk_body.contains(r#""ok":true"#));
 
@@ -569,11 +583,13 @@ end)
 
     // 2. Manifest-only signature (without covering scripts) MUST be rejected;
     //    full bundle tree Ed25519 .sig.json starts cleanly!
-    let manifest_only = sign_asi_file(&manifest_path, "1.0.0", &signer).expect("sign resource.toml");
+    let manifest_only =
+        sign_asi_file(&manifest_path, "1.0.0", &signer).expect("sign resource.toml");
     manifest_only
         .save_json(&AsiReleaseSignature::default_sidecar_path(&manifest_path))
         .expect("write manifest-only .sig.json");
-    let (start_manifest_only, _) = server.execute_command(ServerCommand::Start("id_probe".to_owned()));
+    let (start_manifest_only, _) =
+        server.execute_command(ServerCommand::Start("id_probe".to_owned()));
     assert!(
         start_manifest_only.contains("Failed"),
         "manifest-only signature must be rejected: {start_manifest_only}"
@@ -592,18 +608,28 @@ end)
     let c1 = connect_client(&mut server, addr, "FedUser");
     let p1 = c1.local_player_id().expect("p1");
     let attached = server
-        .set_client_federated_identities(p1, &["discord:12345678901234567", "steam:11000010abcdef12"])
+        .set_client_federated_identities(
+            p1,
+            &["discord:12345678901234567", "steam:11000010abcdef12"],
+        )
         .expect("attach federated identities");
     assert_eq!(attached.len(), 2);
 
     let res = server
         .resource_manager_mut()
-        .call_export("id_probe", "ListIds", vec![ScriptValue::Int(i64::from(p1.raw()))])
+        .call_export(
+            "id_probe",
+            "ListIds",
+            vec![ScriptValue::Int(i64::from(p1.raw()))],
+        )
         .expect("call ListIds");
     let ScriptValue::Str(joined) = res else {
         panic!("expected string from ListIds, got {res:?}");
     };
-    assert!(joined.starts_with("cta:"), "first identifier must be cta:<hex>: {joined}");
+    assert!(
+        joined.starts_with("cta:"),
+        "first identifier must be cta:<hex>: {joined}"
+    );
     assert!(joined.contains("discord:12345678901234567"));
     assert!(joined.contains("steam:11000010abcdef12"));
 

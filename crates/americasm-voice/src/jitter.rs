@@ -14,6 +14,19 @@ pub const MAX_JITTER_FRAMES: usize = 16;
 const RING_MASK: usize = MAX_JITTER_FRAMES - 1;
 const _: () = assert!(MAX_JITTER_FRAMES.is_power_of_two());
 
+/// How far behind the playout clock (in frames) a frame may arrive and still count as plain
+/// reordering. Anything further away is only treated as a stream restart once confirmed.
+const LATE_WINDOW: i32 = 32;
+
+/// Consecutive out-of-window frames required to confirm a genuine stream restart / re-entry.
+const RESTART_CONFIRM_FRAMES: usize = 3;
+
+/// Wrap-aware signed distance `a - b` between two `u32` sequence numbers.
+#[inline]
+fn seq_diff(a: u32, b: u32) -> i32 {
+    a.wrapping_sub(b) as i32
+}
+
 /// Output of [`JitterBuffer::pop_next_frame`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum JitterPlayout {
@@ -35,6 +48,9 @@ pub struct JitterBuffer {
     next_playout_seq: Option<u32>,
     primed: bool,
     consecutive_plc: u32,
+    /// Out-of-window frames held until a restart is confirmed by consecutive sequence numbers.
+    restart_cand: [Option<VoiceFrame>; RESTART_CONFIRM_FRAMES],
+    restart_cand_len: usize,
 }
 
 impl Default for JitterBuffer {
@@ -53,6 +69,8 @@ impl JitterBuffer {
             next_playout_seq: None,
             primed: false,
             consecutive_plc: 0,
+            restart_cand: std::array::from_fn(|_| None),
+            restart_cand_len: 0,
         }
     }
 
@@ -74,34 +92,66 @@ impl JitterBuffer {
     fn evict_oldest(&mut self) {
         if self.len > 0 {
             if let Some(oldest) = self.slots[self.head].take()
-                && self.next_playout_seq.is_some_and(|n| n <= oldest.seq)
+                && self.next_playout_seq.is_some_and(|n| seq_diff(n, oldest.seq) <= 0)
             {
-                self.next_playout_seq = Some(oldest.seq.saturating_add(1));
+                self.next_playout_seq = Some(oldest.seq.wrapping_add(1));
             }
             self.head = (self.head + 1) & RING_MASK;
             self.len -= 1;
         }
     }
 
-    /// Inserts an incoming [`VoiceFrame`], dropping late/duplicate sequence numbers cleanly
-    /// and resynchronizing automatically on large backward resets (`> 32`) or forward jumps
-    /// (`> MAX_JITTER_FRAMES`) caused by speaker reconnects or voice-range re-entry.
-    pub fn push(&mut self, frame: VoiceFrame) {
+    /// Inserts an incoming [`VoiceFrame`], dropping late/duplicate sequence numbers cleanly.
+    ///
+    /// Sequence numbers are compared with wrap-around. A frame far outside the playout window
+    /// is **not** trusted on its own (it may just be badly reordered): it is held aside and the
+    /// buffer only resynchronizes once [`RESTART_CONFIRM_FRAMES`] consecutive sequence numbers
+    /// arrive (speaker reconnect or voice-range re-entry). Any in-window frame discards the
+    /// held candidates, so active playout is never reset by a stray frame.
+    ///
+    /// Returns `true` when the frame was accepted into the buffer (or confirmed a restart).
+    pub fn push(&mut self, frame: VoiceFrame) -> bool {
         if let Some(next_seq) = self.next_playout_seq {
-            if frame.seq < next_seq {
-                if next_seq - frame.seq > 32 {
-                    // Speaker reconnected / restarted sequence numbers -> resync cleanly.
-                    self.reset();
-                } else {
-                    // Late packet already played out or concealed -> drop cleanly.
-                    return;
-                }
-            } else if frame.seq.saturating_sub(next_seq) > MAX_JITTER_FRAMES as u32 {
-                // Speaker re-entered range after a long gap -> resync playout clock.
-                self.reset();
+            let d = seq_diff(frame.seq, next_seq);
+            if (-LATE_WINDOW..0).contains(&d) {
+                // Late packet already played out or concealed -> drop cleanly.
+                return false;
             }
+            if d < -LATE_WINDOW || d > MAX_JITTER_FRAMES as i32 {
+                return self.consider_restart(frame);
+            }
+            self.restart_cand_len = 0;
+            self.restart_cand.fill(None);
         }
+        self.insert_in_window(frame);
+        true
+    }
 
+    fn consider_restart(&mut self, frame: VoiceFrame) -> bool {
+        let n = self.restart_cand_len;
+        let consecutive = n == 0
+            || self.restart_cand[n - 1]
+                .as_ref()
+                .is_some_and(|prev| frame.seq == prev.seq.wrapping_add(1));
+        if !consecutive {
+            self.restart_cand.fill(None);
+            self.restart_cand_len = 0;
+        }
+        let n = self.restart_cand_len;
+        self.restart_cand[n] = Some(frame);
+        self.restart_cand_len = n + 1;
+        if self.restart_cand_len < RESTART_CONFIRM_FRAMES {
+            return false;
+        }
+        let held: Vec<VoiceFrame> = self.restart_cand.iter_mut().filter_map(Option::take).collect();
+        self.reset();
+        for f in held {
+            self.insert_in_window(f);
+        }
+        true
+    }
+
+    fn insert_in_window(&mut self, frame: VoiceFrame) {
         if self.len == 0 {
             self.head = 0;
             self.slots[0] = Some(frame);
@@ -110,7 +160,7 @@ impl JitterBuffer {
             let tail_idx = (self.head + self.len - 1) & RING_MASK;
             let tail_seq = self.slots[tail_idx].as_ref().expect("tail slot").seq;
 
-            if frame.seq > tail_seq {
+            if seq_diff(frame.seq, tail_seq) > 0 {
                 // O(1) steady-state in-order append!
                 if self.len == MAX_JITTER_FRAMES {
                     self.evict_oldest();
@@ -131,7 +181,7 @@ impl JitterBuffer {
                         dup_idx = Some(idx);
                         break;
                     }
-                    if cur_seq < frame.seq {
+                    if seq_diff(cur_seq, frame.seq) < 0 {
                         pos = off + 1;
                         break;
                     }
@@ -141,8 +191,8 @@ impl JitterBuffer {
                 } else {
                     if self.len == MAX_JITTER_FRAMES {
                         if pos == 0 {
-                            if self.next_playout_seq.is_some_and(|n| n <= frame.seq) {
-                                self.next_playout_seq = Some(frame.seq.saturating_add(1));
+                            if self.next_playout_seq.is_some_and(|n| seq_diff(n, frame.seq) <= 0) {
+                                self.next_playout_seq = Some(frame.seq.wrapping_add(1));
                             }
                             return;
                         }
@@ -185,7 +235,7 @@ impl JitterBuffer {
             let frame = self.slots[self.head].take().expect("front frame");
             self.head = (self.head + 1) & RING_MASK;
             self.len -= 1;
-            self.next_playout_seq = Some(expected.saturating_add(1));
+            self.next_playout_seq = Some(expected.wrapping_add(1));
             self.consecutive_plc = 0;
             return JitterPlayout::Frame(frame);
         }
@@ -198,7 +248,7 @@ impl JitterBuffer {
                 let frame = self.slots[self.head].take().expect("front frame");
                 self.head = (self.head + 1) & RING_MASK;
                 self.len -= 1;
-                self.next_playout_seq = Some(frame.seq.saturating_add(1));
+                self.next_playout_seq = Some(frame.seq.wrapping_add(1));
                 self.consecutive_plc = 0;
                 return JitterPlayout::Frame(frame);
             }
@@ -206,7 +256,7 @@ impl JitterBuffer {
             self.next_playout_seq = None;
             return JitterPlayout::Buffering;
         }
-        self.next_playout_seq = Some(expected.saturating_add(1));
+        self.next_playout_seq = Some(expected.wrapping_add(1));
         JitterPlayout::PacketLossConcealment {
             missing_seq: expected,
         }
@@ -219,5 +269,7 @@ impl JitterBuffer {
         self.next_playout_seq = None;
         self.primed = false;
         self.consecutive_plc = 0;
+        self.restart_cand.fill(None);
+        self.restart_cand_len = 0;
     }
 }

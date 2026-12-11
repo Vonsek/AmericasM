@@ -15,6 +15,8 @@ pub mod entity_authority;
 pub mod interest;
 pub mod lag_comp;
 pub mod log_buffer;
+pub mod pg_mirror;
+pub mod pg_wire;
 pub mod rcon;
 pub mod resource_mgr;
 pub mod security;
@@ -45,10 +47,10 @@ pub use bans::{BanEntry, BanList};
 pub use character_store::{CHARACTER_BAG_KEY, CharacterRecord, CharacterStore, default_shop_zones};
 pub use config::{
     AntiCheatConfig, DEFAULT_ADMIN_TOKEN_FILE, DEFAULT_CLIENT_TIMEOUT_MS,
-    DEFAULT_MAX_EGRESS_BYTES_PER_SEC, DEFAULT_TICK_RATE_HZ, DEFAULT_WEB_PANEL_BIND,
-    MAX_ALLOWED_CLIENT_BUILDS, OneSyncPopulationMode, ServerConfig, ServerVisibility,
-    SetupWizardConfig, WorldPreset, derive_asset_http_bind, ensure_admin_token_file,
-    format_port_forwarding_hint, format_startup_summary_card,
+    DEFAULT_MAX_EGRESS_BYTES_PER_SEC, DEFAULT_SERVER_TOML, DEFAULT_TICK_RATE_HZ,
+    DEFAULT_WEB_PANEL_BIND, MAX_ALLOWED_CLIENT_BUILDS, OneSyncPopulationMode, ServerConfig,
+    ServerVisibility, SetupWizardConfig, WorldPreset, derive_asset_http_bind,
+    ensure_admin_token_file, format_port_forwarding_hint, format_startup_summary_card,
     format_startup_summary_card_with_asset_port, generate_admin_token, parse_anticheat_action,
     parse_bind_port, render_server_toml, render_server_toml_from_config, resolve_client_build_hash,
 };

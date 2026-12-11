@@ -199,13 +199,20 @@ local function advanceCheckpoint(playerId)
         end
     end
 
+    -- Pay first: a stop only counts (route, cooldown, completed) once its payment succeeded.
+    -- Zero-reward stops are valid and need no payment.
+    local def = JobsConfig.jobs[st.job]
+    local reward = cp.reward or 0
+    local paid = false
+    if isFiniteNumber(reward) and reward > 0 then
+        paid = payEconomyBank(pid, reward)
+        if not paid then
+            return false, "payroll unavailable; checkpoint not completed, try again"
+        end
+    end
     st.lastCheckpointUnix = now
     st.lastPos = { x = px, y = py, z = pz }
     st.completed = st.completed + 1
-
-    local def = JobsConfig.jobs[st.job]
-    local reward = cp.reward or 0
-    local paid = payEconomyBank(pid, reward)
     st.routeIndex = (cpIdx % #def.routes) + 1
     syncJobState(pid)
     TriggerClientEvent(

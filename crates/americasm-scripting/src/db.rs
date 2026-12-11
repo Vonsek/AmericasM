@@ -34,6 +34,44 @@ pub type DbRow = Vec<(String, DbValue)>;
 pub trait DbBridge: Send + Sync {
     fn query(&self, resource: &str, sql: &str, params: &[DbValue]) -> Result<Vec<DbRow>, String>;
     fn execute(&self, resource: &str, sql: &str, params: &[DbValue]) -> Result<u64, String>;
+
+    /// Runs an `INSERT` into `table` and returns the affected row count and the rowid of the last
+    /// inserted row (`0` when nothing was inserted). The default reads the rowid with a second
+    /// call; bridges whose connection other callers share should read both in one step.
+    fn execute_insert(
+        &self,
+        resource: &str,
+        sql: &str,
+        params: &[DbValue],
+        table: &str,
+    ) -> Result<(u64, i64), String> {
+        let affected = self.execute(resource, sql, params)?;
+        if affected == 0 {
+            return Ok((0, 0));
+        }
+        let rows = self.query(
+            resource,
+            &format!("SELECT last_insert_rowid() AS id FROM {table} LIMIT 1"),
+            &[],
+        )?;
+        let id = rows
+            .first()
+            .and_then(|row| row.first())
+            .map_or(0, |(_, v)| if let DbValue::Int(i) = v { *i } else { 0 });
+        Ok((affected, id))
+    }
+
+    /// Runs `steps` (`(sql, params, is_query)`) as one transaction: all commit or none. Returns
+    /// each step's affected row count and last insert rowid. The default refuses, so a bridge
+    /// without real transactions never runs a partial one.
+    fn execute_transaction(
+        &self,
+        resource: &str,
+        steps: Vec<(String, Vec<DbValue>, bool)>,
+    ) -> Result<Vec<(u64, i64)>, String> {
+        let _ = (resource, steps);
+        Err("this database bridge does not support transactions".to_owned())
+    }
 }
 
 /// Computes the canonical SQL table prefix `res_<sanitized_name>__` for `resource`.
@@ -83,7 +121,7 @@ fn is_table_in_resource_namespace(table_lc: &str, canonical_prefix: &str) -> boo
 ///   SQLite catalog tables, and core server tables (`characters`, `economy`, `economy_accounts`,
 ///   `bans`, `schema_migrations`).
 /// - Enforces read-only `SELECT` for `is_query == true`, and `CREATE TABLE`/`INSERT`/`UPDATE`/
-///   `DELETE`/`DROP TABLE` for `is_query == false`.
+///   `DELETE`/`DROP TABLE`/`ALTER TABLE ... ADD [COLUMN]` for `is_query == false`.
 /// - Enforces that EVERY referenced table identifier begins with `res_<resource>_`.
 /// - Verifies positional `?` placeholder count matches `param_count` and `<= MAX_DB_PARAMS`.
 pub fn validate_resource_sql(
@@ -133,13 +171,25 @@ pub fn validate_resource_sql(
             || upper[0] == "UPDATE"
             || upper[0] == "DELETE"
             || (upper.len() >= 2 && upper[0] == "CREATE" && upper[1] == "TABLE")
-            || (upper.len() >= 2 && upper[0] == "DROP" && upper[1] == "TABLE");
+            || (upper.len() >= 2 && upper[0] == "DROP" && upper[1] == "TABLE")
+            || is_add_column(&upper);
         if !allowed_verb {
             return Err(
-                "DbExecute only permits CREATE TABLE, INSERT, UPDATE, DELETE, or DROP TABLE"
+                "DbExecute only permits CREATE TABLE, INSERT, UPDATE, DELETE, DROP TABLE or ALTER TABLE ... ADD COLUMN"
                     .to_owned(),
             );
         }
+    }
+    // `ALTER TABLE <table> ADD [COLUMN] <definition>` is the one schema change allowed on an
+    // existing table: no renames, no drops, no second ALTER.
+    let add_column = is_add_column(&upper);
+    if add_column
+        && upper
+            .iter()
+            .skip(1)
+            .any(|t| matches!(t.as_str(), "ALTER" | "RENAME" | "DROP" | "TO"))
+    {
+        return Err("ALTER TABLE only permits ADD [COLUMN] <definition>".to_owned());
     }
 
     // 2. Reject forbidden keywords, system catalogs, OOM blob functions, and core server tables.
@@ -175,7 +225,10 @@ pub fn validate_resource_sql(
         "VIRTUAL",
         "INDEXED",
     ];
-    for tok in &upper {
+    for (idx, tok) in upper.iter().enumerate() {
+        if add_column && idx == 0 {
+            continue;
+        }
         if FORBIDDEN_TOKENS.contains(&tok.as_str())
             || tok.starts_with("PRAGMA_")
             || tok.starts_with("SQLITE_MASTER")
@@ -261,6 +314,8 @@ pub fn validate_resource_sql(
 
         let next_idx = match kw {
             "FROM" | "JOIN" | "INTO" | "REFERENCES" => Some(i + 1),
+            // `INSERT ... ON CONFLICT DO UPDATE SET`: the upsert updates the INSERT's own table.
+            "UPDATE" if i > 0 && upper.get(i - 1).map(String::as_str) == Some("DO") => None,
             "UPDATE" => {
                 // Skip optional `OR REPLACE` / `OR IGNORE` / `OR ABORT` / `OR FAIL` / `OR ROLLBACK`
                 if upper.get(i + 1).map(String::as_str) == Some("OR") {
@@ -307,6 +362,11 @@ pub fn validate_resource_sql(
         return Err("SQL statement must target a resource-namespaced table".to_owned());
     }
     Ok(())
+}
+
+/// `ALTER TABLE <table> ADD ...` (token 2 is the table, checked like every other table position).
+fn is_add_column(upper: &[String]) -> bool {
+    upper.len() >= 5 && upper[0] == "ALTER" && upper[1] == "TABLE" && upper[3] == "ADD"
 }
 
 /// Lightweight SQL tokenizer that rejects quoted identifier bypasses (`"`, `` ` ``, `[...]`)

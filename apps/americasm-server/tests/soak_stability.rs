@@ -130,7 +130,10 @@ fn make_character_appearance(idx: usize) -> CharacterAppearance {
     CharacterAppearance {
         first_name: format!("Player{idx:02}"),
         last_name: "Harbor".to_owned(),
-        ped_model: PED_MODEL_BASE + (idx as u64),
+        // A listed character (the server refuses others), a different one per player.
+        ped_model: americasm_proto::ped_catalog::PED_MODELS
+            [idx % americasm_proto::ped_catalog::PED_MODELS.len()]
+        .key,
         hair_style: (idx % 12) as u16,
         hair_color: (idx % 8) as u8,
         beard_style: 0,
@@ -142,6 +145,10 @@ fn make_character_appearance(idx: usize) -> CharacterAppearance {
         shoes_texture: 0,
         accessories_drawable: 0,
         accessories_texture: 0,
+        hat: 0,
+        glasses: 0,
+        undershirt: 0,
+        outfit: 0,
     }
 }
 
@@ -322,6 +329,10 @@ fn soak_24_clients_chaos_and_stability() {
             shoes_texture: None,
             accessories_drawable: None,
             accessories_texture: None,
+            hat: None,
+            glasses: None,
+            undershirt: None,
+            outfit: None,
         })
         .expect("send out-of-range shop req");
 
@@ -372,7 +383,8 @@ fn soak_24_clients_chaos_and_stability() {
         .find(|p| p.player_id == p0_id)
         .expect("p0 in snapshot");
     assert_eq!(
-        p0_snap.ped_model, PED_MODEL_BASE,
+        p0_snap.ped_model,
+        make_character_appearance(0).ped_model,
         "spoofed SetModel must be blocked"
     );
 
@@ -433,6 +445,10 @@ fn soak_24_clients_chaos_and_stability() {
             shoes_texture: None,
             accessories_drawable: None,
             accessories_texture: None,
+            hat: None,
+            glasses: None,
+            undershirt: None,
+            outfit: None,
         })
         .expect("send valid shop req");
     step_all(

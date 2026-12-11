@@ -3,7 +3,7 @@ api_version = 2
 name = "americasm-chat"
 version = "2.0.0"
 author = "AmericasM Core"
-description = "RP proximity chat (/me, /do, /ooc, /players, /id, /pos) & synced emotes (/e, /stopemote) with RP-lock enforcement"
+description = "Chat with local (proximity) and global messages, optional roleplay commands (/me, /do, /ooc), /players, /id, /pos and synced emotes (/e, /stopemote)"
 dependencies = ["americasm-lib"]
 
 [imports]

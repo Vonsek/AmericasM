@@ -2,7 +2,7 @@
 
 AdminMenuConfig = {
     enabled = true,
-    toggleKey = "F9",
+    toggleKey = "HOME", -- not F9/F10/F7: the game host uses those (panel, settings, first person)
     maxTeleportCoord = 16000.0,
     maxAuditEntries = 200,
     actionPermissions = {

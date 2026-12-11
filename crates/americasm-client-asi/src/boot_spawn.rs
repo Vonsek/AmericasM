@@ -27,7 +27,7 @@
 //!
 //! Zero hardcoded RVAs: every symbol is AOB-resolved via [`ResolvedSaveFreeBoot`].
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use americasm_hook::{CallSiteHook, HookRegs, ffi_guard};
@@ -140,10 +140,20 @@ fn sanitize_f32(v: f32) -> f32 {
     if v.is_finite() { v } else { 0.0 }
 }
 
+/// One more script allowed under `JustNoScript` at run time (0 = none): a game script we start
+/// ourselves (`hud_script_probe`).
+static EXTRA_ALLOWED_SCRIPT: AtomicU32 = AtomicU32::new(0);
+
+/// Lets `prog_hash` run under `JustNoScript` from now on.
+pub fn allow_extra_script(prog_hash: u32) {
+    EXTRA_ALLOWED_SCRIPT.store(prog_hash, Ordering::Relaxed);
+}
+
 /// Returns `true` if `prog_hash` is explicitly allowlisted to execute under MP `JustNoScript`.
 #[inline]
 pub fn is_allowlisted_script(prog_hash: u32) -> bool {
     MP_SCRIPT_ALLOWLIST.contains(&prog_hash)
+        || (prog_hash != 0 && EXTRA_ALLOWED_SCRIPT.load(Ordering::Relaxed) == prog_hash)
 }
 
 /// Total stock SP script executions suppressed by `JustNoScript` in this session.
@@ -192,7 +202,8 @@ pub fn suppress_vm_context_if_blocked(vm_ctx: usize, enabled: bool) -> Option<u3
         return None;
     }
     // SAFETY: verified `[vm_ctx, vm_ctx + 0x18)` is committed & readable.
-    let thread = unsafe { ((vm_ctx + SCR_VM_CTX_OWNER_THREAD_OFF) as *const usize).read_unaligned() };
+    let thread =
+        unsafe { ((vm_ctx + SCR_VM_CTX_OWNER_THREAD_OFF) as *const usize).read_unaligned() };
     if !is_plausible_user_ptr(thread) || !is_readable_range(thread, SCR_THREAD_STATE_OFF + 4) {
         return None;
     }
@@ -243,11 +254,7 @@ impl JustNoScriptHooks {
     ///
     /// # Safety
     /// `title_base` and `sfb` must come from a verified mapped title module.
-    pub unsafe fn install(
-        title_base: usize,
-        sfb: &ResolvedSaveFreeBoot,
-        mp_enabled: bool,
-    ) -> Self {
+    pub unsafe fn install(title_base: usize, sfb: &ResolvedSaveFreeBoot, mp_enabled: bool) -> Self {
         if !mp_enabled {
             JUST_NO_SCRIPT_ACTIVE.store(false, Ordering::Release);
             JUST_NO_SCRIPT_OBSERVE_ONLY.store(false, Ordering::Release);
@@ -284,9 +291,11 @@ impl JustNoScriptHooks {
         let mut installed = 0usize;
         let boot_profile_fastskip_hook = sfb.boot_profile_fastskip_site.and_then(|rva| {
             let site = title_base.wrapping_add(rva);
-            unsafe { CallSiteHook::install_before_skippable(site, on_boot_profile_fastskip_before, 0) }
-                .ok()
-                .inspect(|_| installed += 1)
+            unsafe {
+                CallSiteHook::install_before_skippable(site, on_boot_profile_fastskip_before, 0)
+            }
+            .ok()
+            .inspect(|_| installed += 1)
         });
         let boot_legal_check_a_hook = sfb.boot_legal_check_site_a.and_then(|rva| {
             let site = title_base.wrapping_add(rva);
@@ -499,9 +508,15 @@ extern "C" fn on_scr_thread_run_before(regs: *mut HookRegs, _user: usize) {
         if JUST_NO_SCRIPT_OBSERVE_ONLY.load(Ordering::Relaxed) {
             let vm_ctx = r.rcx as usize;
             if is_plausible_user_ptr(vm_ctx) && is_readable_range(vm_ctx, 0x18) {
-                let thread = unsafe { ((vm_ctx + SCR_VM_CTX_OWNER_THREAD_OFF) as *const usize).read_unaligned() };
-                if is_plausible_user_ptr(thread) && is_readable_range(thread, SCR_THREAD_STATE_OFF + 4) {
-                    let prog_hash = unsafe { ((thread + SCR_THREAD_PROG_HASH_OFF) as *const u32).read_unaligned() };
+                let thread = unsafe {
+                    ((vm_ctx + SCR_VM_CTX_OWNER_THREAD_OFF) as *const usize).read_unaligned()
+                };
+                if is_plausible_user_ptr(thread)
+                    && is_readable_range(thread, SCR_THREAD_STATE_OFF + 4)
+                {
+                    let prog_hash = unsafe {
+                        ((thread + SCR_THREAD_PROG_HASH_OFF) as *const u32).read_unaligned()
+                    };
                     let count = JUST_NO_SCRIPT_SUPPRESSED_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
                     if count <= 32 || count.is_multiple_of(256) {
                         crate::diag_log::log(
@@ -519,9 +534,7 @@ extern "C" fn on_scr_thread_run_before(regs: *mut HookRegs, _user: usize) {
             if count <= 8 || count.is_multiple_of(128) {
                 crate::diag_log::log(
                     "just_no_script",
-                    &format!(
-                        "suppressed prog_hash=0x{prog_hash:08x} total={count}"
-                    ),
+                    &format!("suppressed prog_hash=0x{prog_hash:08x} total={count}"),
                 );
             }
         }
@@ -586,7 +599,13 @@ pub trait BootEngineOps {
     fn is_session_started(&self) -> bool;
     fn read_local_player(&self) -> usize;
     fn set_focus_pos_and_vel(&mut self, pos: [f32; 3], vel: [f32; 3]) -> bool;
-    fn request_collision_at_coord(&mut self, pos: [f32; 3], radius: f32, req_type: u32, immediate: bool) -> bool;
+    fn request_collision_at_coord(
+        &mut self,
+        pos: [f32; 3],
+        radius: f32,
+        req_type: u32,
+        immediate: bool,
+    ) -> bool;
     fn load_all_requested_objects(&mut self) -> bool;
     fn has_collision_loaded_around(&self, pos: [f32; 3], radius: f32) -> Option<bool>;
     fn create_local_player(&mut self, pos: [f32; 3], model_hash: u64) -> usize;
@@ -685,11 +704,7 @@ impl SaveFreeBootMachine {
         self.phase_entered_at = now;
         crate::diag_log::log(
             "savefree_boot",
-            &format!(
-                "{} -> {} ({detail})",
-                prev.as_str(),
-                next.as_str()
-            ),
+            &format!("{} -> {} ({detail})", prev.as_str(), next.as_str()),
         );
     }
 
@@ -777,7 +792,7 @@ impl SaveFreeBootMachine {
                     let resolved_z = ops
                         .find_ground_z(self.spawn_pos[0], self.spawn_pos[1])
                         .filter(|z| z.is_finite() && *z > -200.0 && *z < 2000.0)
-                        .map_or(self.spawn_pos[2], |gz| gz + 0.25);
+                        .map_or(self.spawn_pos[2], |gz| gz + 1.05);
                     let _ = ops.teleport_ped(
                         local_ped,
                         [self.spawn_pos[0], self.spawn_pos[1], resolved_z],
@@ -821,10 +836,7 @@ impl SaveFreeBootMachine {
                         let _ = ops.loading_screen_shutdown_force(1);
                         crate::diag_log::log(
                             "loading_screen_dismissed",
-                            &format!(
-                                "ctx={ctx} forced=true ticks={}",
-                                self.dismiss_ticks
-                            ),
+                            &format!("ctx={ctx} forced=true ticks={}", self.dismiss_ticks),
                         );
                     }
                     self.dismiss_ticks = self.dismiss_ticks.saturating_add(1);
@@ -953,7 +965,10 @@ impl BootEngineOps for EngineBootOps<'_> {
     }
 
     fn read_local_player(&self) -> usize {
-        let addr = self.title.base.wrapping_add(self.title.resolved.local_player);
+        let addr = self
+            .title
+            .base
+            .wrapping_add(self.title.resolved.local_player);
         if !is_plausible_user_ptr(addr) || !is_readable_range(addr, 8) {
             return 0;
         }
@@ -1005,7 +1020,10 @@ impl BootEngineOps for EngineBootOps<'_> {
         // invoked mid-script-tick. Instead, rely on the engine's own per-frame asynchronous
         // streaming pump driven by `CFocusEntityMgr::SetPosAndVel` + `RequestCollisionAtCoord`,
         // polling `HasCollisionLoadedAround` cleanly across ticks.
-        self.title.save_free_boot.streaming_load_all_requested.is_some()
+        self.title
+            .save_free_boot
+            .streaming_load_all_requested
+            .is_some()
     }
 
     fn has_collision_loaded_around(&self, pos: [f32; 3], radius: f32) -> Option<bool> {
@@ -1024,7 +1042,11 @@ impl BootEngineOps for EngineBootOps<'_> {
     fn create_local_player(&mut self, pos: [f32; 3], model_hash: u64) -> usize {
         type CreatePlayerFn = unsafe extern "C" fn(*const AlignedVec4, u64) -> u64;
         let f: CreatePlayerFn = unsafe {
-            std::mem::transmute(self.title.base.wrapping_add(self.title.resolved.create_player))
+            std::mem::transmute(
+                self.title
+                    .base
+                    .wrapping_add(self.title.resolved.create_player),
+            )
         };
         let v = AlignedVec4([pos[0], pos[1], pos[2], 0.0]);
         // SAFETY: main script tick thread with 16-byte aligned `AlignedVec4`.
@@ -1047,7 +1069,11 @@ impl BootEngineOps for EngineBootOps<'_> {
         }
         type TeleportFn = unsafe extern "C" fn(*mut u8, *const AlignedVec4);
         let f: TeleportFn = unsafe {
-            std::mem::transmute(self.title.base.wrapping_add(self.title.resolved.ped_teleport))
+            std::mem::transmute(
+                self.title
+                    .base
+                    .wrapping_add(self.title.resolved.ped_teleport),
+            )
         };
         let v = AlignedVec4([pos[0], pos[1], pos[2], 0.0]);
         // SAFETY: verified live `LOCAL_PLAYER` pointer and 16-byte aligned `AlignedVec4`.
@@ -1184,7 +1210,10 @@ impl BootEngineOps for EngineBootOps<'_> {
         }
         if let Some(rva) = sfb.g_cam_fade_flags {
             let addr = base.wrapping_add(rva);
-            if is_plausible_user_ptr(addr) && is_readable_range(addr, 1) && is_writable_range(addr, 1) {
+            if is_plausible_user_ptr(addr)
+                && is_readable_range(addr, 1)
+                && is_writable_range(addr, 1)
+            {
                 // SAFETY: clear `IS_FADING | IS_FADED_OUT` bits (`0x03`) so black overlay clears immediately.
                 unsafe {
                     let cur = (addr as *const u8).read_unaligned();
@@ -1241,9 +1270,7 @@ impl BootEngineOps for EngineBootOps<'_> {
                 && is_readable_range(addr, 8)
                 && unsafe { (addr as *const usize).read_unaligned() >= MIN_USER_ADDR }
         });
-        if mgr_non_null
-            && let Some(rva) = sfb.fn_enable_world_streaming
-        {
+        if mgr_non_null && let Some(rva) = sfb.fn_enable_world_streaming {
             type EnableWorldStreamingFn = unsafe extern "C" fn();
             let f: EnableWorldStreamingFn = unsafe { std::mem::transmute(base.wrapping_add(rva)) };
             // SAFETY: main script tick thread with verified non-null `g_world_event_mgr`.

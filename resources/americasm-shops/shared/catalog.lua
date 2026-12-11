@@ -12,33 +12,18 @@ ShopsCatalog = {
             y = 3505.0,
             z = 66.8,
             radius = 12.0,
-        },
-        {
-            id = "midtown_convenience_1",
-            name = "Midtown 24/7",
-            kind = "convenience",
-            x = 25.7,
-            y = -1345.5,
-            z = 29.5,
-            radius = 12.0,
+            -- The point above is at the shop wall; the ground ring goes on the pavement in
+            -- front of the bench, where players stand (a ring through the wall looks afloat).
+            marker = { x = -5347.3, y = 3502.7, radius = 0.9 },
         },
         {
             id = "westside_armory_1",
             name = "Westside Sporting Goods",
             kind = "weapon",
-            x = -5390.0,
-            y = 3472.0,
-            z = 66.8,
+            x = -5294.6,
+            y = 3496.5,
+            z = 65.8,
             radius = 12.0,
-        },
-        {
-            id = "midtown_armory_1",
-            name = "Midtown Armory",
-            kind = "weapon",
-            x = 22.0,
-            y = -1107.2,
-            z = 29.8,
-            radius = 14.0,
         },
     },
 
@@ -61,7 +46,7 @@ ShopsCatalog = {
         item_repairkit = { id = "item_repairkit", label = "Vehicle Repair Kit", kind = "convenience", slot = "tool", price = 320 },
 
         -- Weapon shop items
-        weapon_pistol = { id = "weapon_pistol", label = "9mm Service Pistol", kind = "weapon", slot = "sidearm", price = 1200, weaponHash = 453432689 },
+        weapon_pistol = { id = "weapon_pistol", label = "9mm Service Pistol", kind = "weapon", slot = "sidearm", price = 1200, weaponHash = 703302368 }, -- the game's pistol item 0x29EB8AE0 (WEAPON_PISTOL is not an item here)
         weapon_flashlight = { id = "weapon_flashlight", label = "Tactical Flashlight", kind = "weapon", slot = "melee", price = 150, weaponHash = 2343591895 },
         ammo_9mm = { id = "ammo_9mm", label = "9mm Ammo Box (50)", kind = "weapon", slot = "ammo", price = 90 },
     },

@@ -62,7 +62,9 @@ RegisterNetEvent("cta:voice:stateUpdated", function(st)
 end)
 
 if type(AddStateBagChangeHandler) == "function" then
-    AddStateBagChangeHandler("player:voice_mode", nil, function(_bag, _key, val)
+    AddStateBagChangeHandler("player:voice_mode", nil, function(bag, _key, val)
+        local me = GetLocalPlayerServerId()
+        if not me or bag ~= "player:" .. tostring(me) then return end
         local _, idx = FindVoiceRangeById(val)
         if idx ~= nil then
             currentRangeIdx = idx

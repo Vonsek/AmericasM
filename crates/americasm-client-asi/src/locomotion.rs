@@ -13,8 +13,8 @@ use americasm_proto::{HitReaction, MAX_ACTION_COORD_ABS, PedActionFlags, PedActi
 
 use crate::discovery::{ResolvedExtendedSync, is_readable_range};
 use crate::world_sync::{
-    LOCO_DAMP_DEADBAND_M, LOCO_DAMP_MAX_SPEED_MPS, LOCO_HARD_SNAP_DIST_M,
-    LOCO_HARD_SNAP_DIST_SQ, LOCO_SMOOTH_TIME_SECS, angle_delta_rad, slerp_heading,
+    LOCO_DAMP_DEADBAND_M, LOCO_DAMP_MAX_SPEED_MPS, LOCO_HARD_SNAP_DIST_M, LOCO_HARD_SNAP_DIST_SQ,
+    LOCO_SMOOTH_TIME_SECS, angle_delta_rad, slerp_heading,
 };
 
 const MIN_USER_ADDR: usize = 0x1_0000;
@@ -43,26 +43,50 @@ const LOCO_MOVING_REFRESH_INTERVAL: Duration = Duration::from_millis(1100);
 /// Minimum interval between native turn-in-place `AchieveHeading` task re-issues (`~3 Hz`).
 const LOCO_HEADING_REISSUE_INTERVAL: Duration = Duration::from_millis(320);
 
-/// Re-issue moving task when approaching within `0.85 m` of the projected goal.
-const LOCO_GOAL_NEAR_SQ: f32 = 0.85 * 0.85;
+/// Re-issue the moving task once the ped is within `2.5 m` of its goal, before the
+/// go-to-point-and-stand-still task starts slowing the legs down for the stop.
+const LOCO_GOAL_NEAR_SQ: f32 = 2.5 * 2.5;
 
 /// Re-issue moving task when travel direction diverges by more than `0.35 rad` (~20 deg).
 const LOCO_DIR_SHIFT_RAD: f32 = 0.35;
 
-/// Forward velocity lead time (`0.85 s`) so walking/running peds maintain unbroken strides.
-const LOCO_LEAD_TIME_SECS: f32 = 0.85;
+/// Forward velocity lead time (`2.5 s`) so walking/running peds maintain unbroken strides. The
+/// native task brakes for its stop over the last metres: with a 0.85 s lead the goal was always
+/// that close, and the legs moved at 19-45 % of the network speed (`engine_walk`, live
+/// 2026-12-10), so the body slid over the ground.
+const LOCO_LEAD_TIME_SECS: f32 = 2.5;
 
-/// Maximum forward lead distance (`4.0 m`).
-const LOCO_MAX_LEAD_M: f32 = 4.0;
+/// Maximum forward lead distance (`12 m`: a sprint at 6.5 m/s still has ~5 m left at the 1.1 s
+/// refresh).
+const LOCO_MAX_LEAD_M: f32 = 12.0;
 
 /// Residual position error above which an idle ped walks into its exact target position.
 const LOCO_SETTLE_DIST_SQ: f32 = 0.35 * 0.35;
 
+/// While the remote player moves, the avatar is placed exactly on its network position each
+/// frame as long as it is within this distance (or two frames of travel, if more); further away
+/// it is pulled in gradually instead of popping.
+const LOCO_EXACT_FOLLOW_MAX_DRIFT_M: f32 = 0.6;
+
 /// Heading error threshold above which a standing ped triggers native `AchieveHeading`.
 const LOCO_HEADING_TURN_RAD: f32 = 0.22;
 
+/// Turn tasks given to a standing ped that still faces the wrong way before its heading is set
+/// directly (live: an avatar stopped facing 80-125 degrees off and the turn task never moved it).
+const LOCO_TURN_TRIES_BEFORE_SNAP: u8 = 4;
+
 /// Horizontal speed threshold separating standing idle from walking (`m/s`).
 const LOCO_WALK_SPEED_MIN_MPS: f32 = 0.20;
+
+/// Walk/run and run/sprint speed boundaries (`m/s`).
+const LOCO_RUN_SPEED_MIN_MPS: f32 = 2.15;
+const LOCO_SPRINT_SPEED_MIN_MPS: f32 = 4.65;
+
+/// Half-width of the band around each gait boundary inside which the current gait is kept, so a
+/// speed hovering on a boundary does not flip the walk/run/sprint animation (and re-issue the
+/// move task) every frame. Idle/walk uses a narrower band so stops stay prompt.
+const LOCO_GAIT_HYSTERESIS_MPS: f32 = 0.30;
+const LOCO_IDLE_HYSTERESIS_MPS: f32 = 0.08;
 
 /// 16-byte aligned world-space `Vec4(x, y, z, 0.0)` required by RAGE9 task constructors.
 #[repr(C, align(16))]
@@ -158,6 +182,8 @@ pub struct RemotePedLocoState {
     /// Internal critically-damped spring velocity (`m/s` in XY) for zero-overshoot tracking.
     pub track_vel_xy: [f32; 2],
     pub active_move_task: bool,
+    /// Turn tasks given since the standing ped last faced the right way.
+    pub turn_tries: u8,
 }
 
 impl RemotePedLocoState {
@@ -176,6 +202,7 @@ impl RemotePedLocoState {
         self.last_gait = GaitTier::Idle;
         self.track_vel_xy = [0.0; 2];
         self.active_move_task = false;
+        self.turn_tries = 0;
     }
 
     pub fn rollback_failed_move_task(&mut self) {
@@ -203,7 +230,8 @@ pub enum LocomotionCommand {
     /// immediately instead of overshooting toward the stale lead target.
     StopAt { heading: f32 },
     /// Standing still within `0.35 m` with heading delta `>= 0.22 rad` -> `CTaskMoveAchieveHeading`.
-    AchieveHeading { heading: f32 },
+    /// `snap`: the turn tasks have not turned the ped; set its heading directly.
+    AchieveHeading { heading: f32, snap: bool },
     /// Let RAGE9's active native task animate legs & IK uninterrupted while smoothly closing drift.
     HoldNativeTask {
         desired_heading: f32,
@@ -218,21 +246,67 @@ pub enum LocomotionCommand {
 #[inline]
 pub fn speed_to_move_blend_ratio(speed_mps: f32) -> (f32, GaitTier) {
     let s = sanitize_f32(speed_mps).max(0.0);
-    if s < LOCO_WALK_SPEED_MIN_MPS {
-        (0.0, GaitTier::Idle)
-    } else if s < 2.15 {
-        let t = ((s - LOCO_WALK_SPEED_MIN_MPS) / (2.15 - LOCO_WALK_SPEED_MIN_MPS)).clamp(0.0, 1.0);
-        (0.90 + t * 0.35, GaitTier::Walk)
-    } else if s < 4.65 {
-        let t = ((s - 2.15) / (4.65 - 2.15)).clamp(0.0, 1.0);
-        (1.60 + t * 0.75, GaitTier::Run)
+    let gait = if s < LOCO_WALK_SPEED_MIN_MPS {
+        GaitTier::Idle
+    } else if s < LOCO_RUN_SPEED_MIN_MPS {
+        GaitTier::Walk
+    } else if s < LOCO_SPRINT_SPEED_MIN_MPS {
+        GaitTier::Run
     } else {
-        let t = ((s - 4.65) / 2.60).clamp(0.0, 1.0);
-        (2.60 + t * 0.40, GaitTier::Sprint)
+        GaitTier::Sprint
+    };
+    (move_blend_ratio_in_gait(s, gait), gait)
+}
+
+/// `move_blend_ratio` for `speed_mps` inside `gait`'s ratio range (clamped to it when the speed
+/// sits just outside the gait's speed range, as it does inside a hysteresis band).
+#[inline]
+pub fn move_blend_ratio_in_gait(speed_mps: f32, gait: GaitTier) -> f32 {
+    let s = sanitize_f32(speed_mps).max(0.0);
+    let ramp = |lo: f32, hi: f32| ((s - lo) / (hi - lo)).clamp(0.0, 1.0);
+    match gait {
+        GaitTier::Idle => 0.0,
+        GaitTier::Walk => 0.90 + ramp(LOCO_WALK_SPEED_MIN_MPS, LOCO_RUN_SPEED_MIN_MPS) * 0.35,
+        GaitTier::Run => 1.60 + ramp(LOCO_RUN_SPEED_MIN_MPS, LOCO_SPRINT_SPEED_MIN_MPS) * 0.75,
+        GaitTier::Sprint => {
+            2.60 + ramp(LOCO_SPRINT_SPEED_MIN_MPS, LOCO_SPRINT_SPEED_MIN_MPS + 2.60) * 0.40
+        }
     }
 }
 
-/// Computes a forward projection `target + vel_xy * 0.85 s` (clamped to `<= 4.0 m`).
+/// Gait for `speed_mps` given the gait currently playing: the gait changes only once the speed
+/// is clearly past the boundary between them, so boundary jitter keeps the current animation.
+#[inline]
+pub fn gait_with_hysteresis(speed_mps: f32, current: GaitTier) -> GaitTier {
+    let s = sanitize_f32(speed_mps).max(0.0);
+    let (_, raw) = speed_to_move_blend_ratio(s);
+    let rank = |g: GaitTier| -> u8 {
+        match g {
+            GaitTier::Idle => 0,
+            GaitTier::Walk => 1,
+            GaitTier::Run => 2,
+            GaitTier::Sprint => 3,
+        }
+    };
+    let (cur, new) = (rank(current), rank(raw));
+    if cur == new || cur.abs_diff(new) > 1 {
+        return raw;
+    }
+    // Adjacent gaits: the boundary between them, and its band.
+    let (boundary, band) = match cur.max(new) {
+        1 => (LOCO_WALK_SPEED_MIN_MPS, LOCO_IDLE_HYSTERESIS_MPS),
+        2 => (LOCO_RUN_SPEED_MIN_MPS, LOCO_GAIT_HYSTERESIS_MPS),
+        _ => (LOCO_SPRINT_SPEED_MIN_MPS, LOCO_GAIT_HYSTERESIS_MPS),
+    };
+    let clearly_past = if new > cur {
+        s >= boundary + band
+    } else {
+        s < boundary - band
+    };
+    if clearly_past { raw } else { current }
+}
+
+/// Computes a forward projection `target + vel_xy * 2.5 s` (clamped to `<= 12 m`).
 #[inline]
 pub fn compute_lead_target(target_pos: [f32; 3], vel: [f32; 3]) -> [f32; 3] {
     let vx = sanitize_f32(vel[0]);
@@ -345,7 +419,11 @@ pub fn compute_critically_damped_tracking_vel(
     let effective_speed = net_speed.max((corr_vx * corr_vx + corr_vy * corr_vy).sqrt());
 
     let pos_out = ((next_x - ex).hypot(next_y - ey) > 1e-4).then_some([next_x, next_y, ez]);
-    (pos_out, Some([blended_vel[0], blended_vel[1]]), effective_speed)
+    (
+        pos_out,
+        Some([blended_vel[0], blended_vel[1]]),
+        effective_speed,
+    )
 }
 
 /// Plans the native locomotion action for an on-foot remote ped.
@@ -394,16 +472,38 @@ pub fn plan_remote_ped_locomotion(
         &mut state.track_vel_xy,
         dt_s,
     );
+    // Where the avatar is drawn. The engine moves the ped by its own walk step before our sync
+    // runs (measured in-game: about half the network speed, +-4 cm per frame, whatever velocity
+    // we write), so pulling gradually from there made the drawn step vary by ~19 % per frame at
+    // 3 m/s. While the player moves, draw it exactly on the network path instead; the legs keep
+    // animating from the move task. A standing ped within the settle distance is left where the
+    // engine holds it: pulling it toward a spot the engine will not let it reach (an obstacle,
+    // the stand-still task) only made it twitch every frame.
+    let moving = horiz_speed >= LOCO_WALK_SPEED_MIN_MPS;
+    let exact_limit = LOCO_EXACT_FOLLOW_MAX_DRIFT_M.max(2.0 * horiz_speed * dt_s.clamp(0.0, 0.12));
+    let damped_pos = if moving && horiz_drift_sq <= exact_limit * exact_limit {
+        state.track_vel_xy = [vx, vy];
+        Some([
+            sanitize_f32(target_pos[0]),
+            sanitize_f32(target_pos[1]),
+            sanitize_f32(target_pos[2]),
+        ])
+    } else if !moving && horiz_drift_sq < LOCO_SETTLE_DIST_SQ {
+        None
+    } else {
+        damped_pos
+    };
 
-    let (mut blend_ratio, mut gait) = speed_to_move_blend_ratio(horiz_speed);
-
+    // Speed the legs should show: the sender's, or faster while catching up a visible drift.
+    let mut gait_speed = horiz_speed;
     if horiz_drift_sq >= LOCO_SETTLE_DIST_SQ {
-        let (catchup_ratio, catchup_gait) = speed_to_move_blend_ratio(effective_speed.max(1.2));
-        if gait == GaitTier::Idle || catchup_ratio > blend_ratio {
-            blend_ratio = catchup_ratio;
-            gait = catchup_gait;
+        let catchup_speed = effective_speed.max(1.2);
+        if horiz_speed < LOCO_WALK_SPEED_MIN_MPS || catchup_speed > horiz_speed {
+            gait_speed = catchup_speed;
         }
     }
+    let gait = gait_with_hysteresis(gait_speed, state.last_gait);
+    let blend_ratio = move_blend_ratio_in_gait(gait_speed, gait);
 
     let smooth_hdg = slerp_heading(state.smoothed_heading, target_hdg, dt_s);
     state.smoothed_heading = smooth_hdg;
@@ -452,8 +552,7 @@ pub fn plan_remote_ped_locomotion(
             };
         }
 
-        let update_heading =
-            angle_delta_rad(smooth_hdg, state.last_applied_heading).abs() >= 0.02;
+        let update_heading = angle_delta_rad(smooth_hdg, state.last_applied_heading).abs() >= 0.02;
         if update_heading {
             state.last_applied_heading = smooth_hdg;
         }
@@ -469,6 +568,7 @@ pub fn plan_remote_ped_locomotion(
     state.active_move_task = false;
     state.last_gait = GaitTier::Idle;
     if was_moving {
+        state.turn_tries = 0;
         state.last_task_at = None;
         state.last_applied_heading = target_hdg;
         state.smoothed_heading = target_hdg;
@@ -481,12 +581,20 @@ pub fn plan_remote_ped_locomotion(
     let hdg_due = state
         .last_heading_task_at
         .is_none_or(|t| now.saturating_duration_since(t) >= LOCO_HEADING_REISSUE_INTERVAL);
-    if hdg_delta >= LOCO_HEADING_TURN_RAD && hdg_due {
+    if hdg_delta < LOCO_HEADING_TURN_RAD {
+        state.turn_tries = 0;
+    } else if hdg_due {
         state.last_heading_task_at = Some(now);
         state.smoothed_heading = target_hdg;
         state.last_applied_heading = target_hdg;
+        state.turn_tries = state.turn_tries.saturating_add(1);
+        let snap = state.turn_tries > LOCO_TURN_TRIES_BEFORE_SNAP;
+        if snap {
+            state.turn_tries = 0;
+        }
         return LocomotionCommand::AchieveHeading {
             heading: target_hdg,
+            snap,
         };
     }
 
@@ -537,7 +645,7 @@ unsafe fn engine_get_ped_comp(base: usize, getter_rva: usize, ped_handle: u32) -
 }
 
 #[inline]
-unsafe fn engine_delete_task_safe(task: *mut u8) {
+pub(crate) unsafe fn engine_delete_task_safe(task: *mut u8) {
     if !is_plausible_user_ptr(task as usize) || !is_readable_range(task as usize, 8) {
         return;
     }
@@ -554,7 +662,7 @@ unsafe fn engine_delete_task_safe(task: *mut u8) {
     unsafe { f(task, 1) };
 }
 
-unsafe fn submit_primary_ped_task(
+pub(crate) unsafe fn submit_primary_ped_task(
     base: usize,
     ext: &ResolvedExtendedSync,
     ped_handle: u32,
@@ -830,7 +938,8 @@ impl PedActionTransitionState {
         if next_flags.contains(PedActionFlags::RAGDOLL) {
             self.ragdoll_blend = 1.0;
         } else if self.ragdoll_blend > 0.0 {
-            self.ragdoll_blend = (self.ragdoll_blend - dt / RAGDOLL_RECOVERY_DURATION_SECS).max(0.0);
+            self.ragdoll_blend =
+                (self.ragdoll_blend - dt / RAGDOLL_RECOVERY_DURATION_SECS).max(0.0);
         }
 
         let suppress_ground_z = next_flags.intersects(

@@ -328,7 +328,10 @@ impl StorageDsn {
                         // Only values known to be harmless are printed (audit info-01).
                         if matches!(
                             k.to_ascii_lowercase().as_str(),
-                            "sslmode" | "connect_timeout" | "application_name" | "target_session_attrs"
+                            "sslmode"
+                                | "connect_timeout"
+                                | "application_name"
+                                | "target_session_attrs"
                         ) {
                             out.push_str(v);
                         } else {
@@ -514,8 +517,11 @@ pub trait KeyValueStore: Send + Sync {
     fn get(&self, namespace: &str, key: &str) -> Result<Option<String>, StorageError>;
     fn set(&self, namespace: &str, key: &str, value: &str) -> Result<(), StorageError>;
     fn delete(&self, namespace: &str, key: &str) -> Result<bool, StorageError>;
-    fn list_prefix(&self, namespace: &str, prefix: &str)
-    -> Result<Vec<(String, String)>, StorageError>;
+    fn list_prefix(
+        &self,
+        namespace: &str,
+        prefix: &str,
+    ) -> Result<Vec<(String, String)>, StorageError>;
 }
 
 /// Zero-dependency SQLite-backed implementation of [`KeyValueStore`] over the `resource_kv` table.
@@ -710,7 +716,11 @@ CREATE TABLE IF NOT EXISTS characters (
     shoes_texture INTEGER NOT NULL,
     accessories_drawable INTEGER NOT NULL,
     accessories_texture INTEGER NOT NULL,
-    updated_unix_secs BIGINT NOT NULL
+    updated_unix_secs BIGINT NOT NULL,
+    hat INTEGER NOT NULL DEFAULT 0,
+    glasses INTEGER NOT NULL DEFAULT 0,
+    undershirt INTEGER NOT NULL DEFAULT 0,
+    outfit BIGINT NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS economy_accounts (
@@ -974,7 +984,10 @@ mod tests {
             let err = StorageDsn::parse(dsn).unwrap_err();
             let msg = format!("{err} | {err:?}");
             for fragment in ["abc", "def+gh", "TOPSECRET"] {
-                assert!(!msg.contains(fragment), "DSN error leaked '{fragment}': {msg}");
+                assert!(
+                    !msg.contains(fragment),
+                    "DSN error leaked '{fragment}': {msg}"
+                );
             }
         }
         let dsn = StorageDsn::parse(

@@ -159,6 +159,21 @@ pub struct LocalPlayerSnapshot {
     pub health: f32,
     pub in_vehicle: bool,
     pub current_shop_zone: Option<ShopZone>,
+    /// Weapons and handheld items the local ped can draw, in wheel order (game item hashes).
+    pub weapons: Vec<OwnedWeapon>,
+    /// The item in the local ped's hands (0 = empty hands).
+    pub held_weapon: u32,
+}
+
+/// One entry of [`LocalPlayerSnapshot::weapons`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OwnedWeapon {
+    /// The game's item hash.
+    pub hash: u32,
+    /// Lowercase group name (`pistol`, `rifle`, ... or `gadget`).
+    pub group: String,
+    /// Display name for gadgets (`Binoculars`); empty for weapons, whose names are unknown.
+    pub label: String,
 }
 
 /// Resource-owned coordinate blip registered via `AddBlipForCoord`.
@@ -205,6 +220,10 @@ pub enum ClientWorldOp {
     },
     StopEmote,
     SubmitShopAppearance(ShopAppearanceRequest),
+    /// Draw an owned weapon or handheld item (`0` puts the hands away).
+    SelectWeapon {
+        item: u32,
+    },
 }
 
 /// Optional metadata supplied to server Lua `SpawnWorldProp(modelHash, x, y, z, heading, opts)`.
@@ -331,12 +350,45 @@ impl Default for SpawnVehicleOpts {
     }
 }
 
+/// Appearance fields a server script sets on a player's saved character (`SetPlayerAppearance`).
+///
+/// `None` keeps the current value. Wardrobe values are slot indices where `0` means none and
+/// `n` is the n-th item of that slot for the character's body type.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AppearancePatch {
+    pub ped_model: Option<u64>,
+    pub hair_style: Option<u16>,
+    pub hair_color: Option<u8>,
+    pub beard_style: Option<u16>,
+    pub eyebrows: Option<u8>,
+    pub top: Option<u16>,
+    pub pants: Option<u16>,
+    pub shoes: Option<u16>,
+    pub accessories: Option<u16>,
+    pub hat: Option<u16>,
+    pub glasses: Option<u16>,
+    pub undershirt: Option<u16>,
+}
+
+impl AppearancePatch {
+    /// True when the patch changes nothing.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// Queued server-authoritative combat, vehicle, and world-door mutation emitted by server Lua.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ServerWorldOp {
     RevivePlayer {
         target_id: PlayerId,
         health: f32,
+    },
+    /// Moves a player to `pos`; `heading` (radians) keeps the current one when `None`.
+    TeleportPlayer {
+        target_id: PlayerId,
+        pos: [f32; 3],
+        heading: Option<f32>,
     },
     DropPlayer {
         target_id: PlayerId,
@@ -400,6 +452,10 @@ pub enum ServerWorldOp {
     SetEntityOrphanMode {
         net_id: NetEntityId,
         mode: EntityOrphanMode,
+    },
+    SetPlayerAppearance {
+        target_id: PlayerId,
+        patch: AppearancePatch,
     },
 }
 
@@ -811,11 +867,7 @@ impl InMemoryHostApi {
 
     /// Returns active client NUI callbacks `(callback_name -> owner_resource)`.
     pub fn registered_nui_callbacks(&self) -> BTreeMap<String, String> {
-        self.inner
-            .lock()
-            .expect("host lock")
-            .nui_callbacks
-            .clone()
+        self.inner.lock().expect("host lock").nui_callbacks.clone()
     }
 
     /// Drains queued outbound `SendNUIMessage` payloads emitted by client Lua scripts.
@@ -830,21 +882,12 @@ impl InMemoryHostApi {
 
     /// Drains queued `SetNuiFocusKeepInput` transitions emitted by client Lua scripts.
     pub fn drain_nui_keep_input_updates(&self) -> Vec<NuiFocusKeepInputUpdate> {
-        std::mem::take(
-            &mut self
-                .inner
-                .lock()
-                .expect("host lock")
-                .nui_keep_input_updates,
-        )
+        std::mem::take(&mut self.inner.lock().expect("host lock").nui_keep_input_updates)
     }
 
     /// Sets the host-level current resource context name (for non-VM direct host calls).
     pub fn set_current_resource_name(&self, name: Option<String>) {
-        self.inner
-            .lock()
-            .expect("host lock")
-            .current_resource_name = name;
+        self.inner.lock().expect("host lock").current_resource_name = name;
     }
 
     /// Attaches (or clears) a host SQLite [`DbBridge`] exposed to server-side Lua scripts.
@@ -1217,9 +1260,10 @@ impl ScriptHostApi for InMemoryHostApi {
                 restricted,
             },
         );
-        let _ = st
-            .ownership
-            .remove_matching(resource, |k| matches!(k, OwnedKind::Command(c) if *c == cmd_lc));
+        let _ = st.ownership.remove_matching(
+            resource,
+            |k| matches!(k, OwnedKind::Command(c) if *c == cmd_lc),
+        );
         st.ownership.register(resource, OwnedKind::Command(cmd_lc));
         Ok(())
     }
@@ -1411,9 +1455,10 @@ impl ScriptHostApi for InMemoryHostApi {
                 color,
             },
         );
-        let _ = st
-            .ownership
-            .remove_matching(resource, |k| matches!(k, OwnedKind::Blip(id) if *id == assigned));
+        let _ = st.ownership.remove_matching(
+            resource,
+            |k| matches!(k, OwnedKind::Blip(id) if *id == assigned),
+        );
         st.ownership.register(resource, OwnedKind::Blip(assigned));
         st.next_blip_id = st.next_blip_id.max(assigned.wrapping_add(1).max(1));
         Ok(assigned)
@@ -1472,9 +1517,10 @@ impl ScriptHostApi for InMemoryHostApi {
                 draw_dist: draw_dist.clamp(1.0, 500.0),
             },
         );
-        let _ = st.ownership.remove_matching(resource, |k| {
-            matches!(k, OwnedKind::WorldMarker(id) if *id == assigned)
-        });
+        let _ = st.ownership.remove_matching(
+            resource,
+            |k| matches!(k, OwnedKind::WorldMarker(id) if *id == assigned),
+        );
         st.ownership
             .register(resource, OwnedKind::WorldMarker(assigned));
         st.next_marker_id = st.next_marker_id.max(assigned.wrapping_add(1).max(1));
@@ -1494,9 +1540,10 @@ impl ScriptHostApi for InMemoryHostApi {
         {
             let removed = st.world_markers.remove(&marker_id).is_some();
             if removed {
-                let _ = st.ownership.remove_matching(resource, |k| {
-                    matches!(k, OwnedKind::WorldMarker(id) if *id == marker_id)
-                });
+                let _ = st.ownership.remove_matching(
+                    resource,
+                    |k| matches!(k, OwnedKind::WorldMarker(id) if *id == marker_id),
+                );
             }
             removed
         } else {
@@ -1550,9 +1597,10 @@ impl ScriptHostApi for InMemoryHostApi {
                 max_dist: max_dist.clamp(1.0, 250.0),
             },
         );
-        let _ = st.ownership.remove_matching(resource, |k| {
-            matches!(k, OwnedKind::WorldText(id) if *id == assigned)
-        });
+        let _ = st.ownership.remove_matching(
+            resource,
+            |k| matches!(k, OwnedKind::WorldText(id) if *id == assigned),
+        );
         st.ownership
             .register(resource, OwnedKind::WorldText(assigned));
         st.next_world_text_id = st.next_world_text_id.max(assigned.wrapping_add(1).max(1));
@@ -1576,9 +1624,10 @@ impl ScriptHostApi for InMemoryHostApi {
         {
             let removed = st.world_texts.remove(&text_id).is_some();
             if removed {
-                let _ = st.ownership.remove_matching(resource, |k| {
-                    matches!(k, OwnedKind::WorldText(id) if *id == text_id)
-                });
+                let _ = st.ownership.remove_matching(
+                    resource,
+                    |k| matches!(k, OwnedKind::WorldText(id) if *id == text_id),
+                );
             }
             removed
         } else {
@@ -1613,6 +1662,15 @@ impl ScriptHostApi for InMemoryHostApi {
         let mut st = self.inner.lock().expect("host lock");
         if st.client_world_ops.len() < 128 {
             st.client_world_ops.push(ClientWorldOp::StopEmote);
+        }
+        Ok(true)
+    }
+
+    fn select_weapon(&self, _resource: &str, item: u32) -> Result<bool, ScriptError> {
+        let mut st = self.inner.lock().expect("host lock");
+        if st.client_world_ops.len() < 128 {
+            st.client_world_ops
+                .push(ClientWorldOp::SelectWeapon { item });
         }
         Ok(true)
     }
@@ -1658,9 +1716,10 @@ impl ScriptHostApi for InMemoryHostApi {
         {
             let removed = st.blips.remove(&blip_id).is_some();
             if removed {
-                let _ = st.ownership.remove_matching(resource, |k| {
-                    matches!(k, OwnedKind::Blip(id) if *id == blip_id)
-                });
+                let _ = st.ownership.remove_matching(
+                    resource,
+                    |k| matches!(k, OwnedKind::Blip(id) if *id == blip_id),
+                );
             }
             removed
         } else {
@@ -1756,6 +1815,27 @@ impl ScriptHostApi for InMemoryHostApi {
             st.world_ops.push(ServerWorldOp::RevivePlayer {
                 target_id,
                 health: clamped,
+            });
+        }
+        Ok(true)
+    }
+
+    fn teleport_player(
+        &self,
+        _resource: &str,
+        target_id: PlayerId,
+        pos: [f32; 3],
+        heading: Option<f32>,
+    ) -> Result<bool, ScriptError> {
+        if !target_id.is_valid() || !crate::valid_teleport_target(pos, heading) {
+            return Ok(false);
+        }
+        let mut st = self.inner.lock().expect("host lock");
+        if st.world_ops.len() < 512 {
+            st.world_ops.push(ServerWorldOp::TeleportPlayer {
+                target_id,
+                pos,
+                heading,
             });
         }
         Ok(true)
@@ -1934,9 +2014,10 @@ impl ScriptHostApi for InMemoryHostApi {
         };
         st.next_entity_id = st.next_entity_id.max(assigned.raw().wrapping_add(1).max(1));
         if !opts.persist {
-            let _ = st
-                .ownership
-                .remove_matching(resource, |k| matches!(k, OwnedKind::EphemeralVehicle(id) if *id == assigned));
+            let _ = st.ownership.remove_matching(
+                resource,
+                |k| matches!(k, OwnedKind::EphemeralVehicle(id) if *id == assigned),
+            );
             st.ownership
                 .register(resource, OwnedKind::EphemeralVehicle(assigned));
         }
@@ -1967,9 +2048,10 @@ impl ScriptHostApi for InMemoryHostApi {
             return Ok(false);
         }
         let mut st = self.inner.lock().expect("host lock");
-        let _ = st
-            .ownership
-            .remove_matching(resource, |k| matches!(k, OwnedKind::EphemeralVehicle(id) if *id == net_id));
+        let _ = st.ownership.remove_matching(
+            resource,
+            |k| matches!(k, OwnedKind::EphemeralVehicle(id) if *id == net_id),
+        );
         if st.world_ops.len() < 512 {
             st.world_ops
                 .push(ServerWorldOp::DeleteServerVehicle { net_id });
@@ -2039,9 +2121,10 @@ impl ScriptHostApi for InMemoryHostApi {
         };
         st.next_entity_id = st.next_entity_id.max(assigned.raw().wrapping_add(1).max(1));
         if !opts.persist {
-            let _ = st
-                .ownership
-                .remove_matching(resource, |k| matches!(k, OwnedKind::WorldProp(id) if *id == assigned));
+            let _ = st.ownership.remove_matching(
+                resource,
+                |k| matches!(k, OwnedKind::WorldProp(id) if *id == assigned),
+            );
             st.ownership
                 .register(resource, OwnedKind::WorldProp(assigned));
         }
@@ -2058,19 +2141,16 @@ impl ScriptHostApi for InMemoryHostApi {
         Ok(assigned)
     }
 
-    fn delete_world_prop(
-        &self,
-        resource: &str,
-        net_id: NetEntityId,
-    ) -> Result<bool, ScriptError> {
+    fn delete_world_prop(&self, resource: &str, net_id: NetEntityId) -> Result<bool, ScriptError> {
         self.check_capability(resource, ResourceCapability::EntitySpawn)?;
         if !net_id.is_valid() {
             return Ok(false);
         }
         let mut st = self.inner.lock().expect("host lock");
-        let _ = st
-            .ownership
-            .remove_matching(resource, |k| matches!(k, OwnedKind::WorldProp(id) if *id == net_id));
+        let _ = st.ownership.remove_matching(
+            resource,
+            |k| matches!(k, OwnedKind::WorldProp(id) if *id == net_id),
+        );
         if st.world_ops.len() < 512 {
             st.world_ops.push(ServerWorldOp::DeleteWorldProp { net_id });
         }
@@ -2113,9 +2193,10 @@ impl ScriptHostApi for InMemoryHostApi {
             NetEntityId(st.next_entity_id.max(1))
         };
         st.next_entity_id = st.next_entity_id.max(assigned.raw().wrapping_add(1).max(1));
-        let _ = st
-            .ownership
-            .remove_matching(resource, |k| matches!(k, OwnedKind::ServerPed(id) if *id == assigned));
+        let _ = st.ownership.remove_matching(
+            resource,
+            |k| matches!(k, OwnedKind::ServerPed(id) if *id == assigned),
+        );
         st.ownership
             .register(resource, OwnedKind::ServerPed(assigned));
         if st.world_ops.len() < 512 {
@@ -2131,19 +2212,16 @@ impl ScriptHostApi for InMemoryHostApi {
         Ok(assigned)
     }
 
-    fn delete_server_ped(
-        &self,
-        resource: &str,
-        net_id: NetEntityId,
-    ) -> Result<bool, ScriptError> {
+    fn delete_server_ped(&self, resource: &str, net_id: NetEntityId) -> Result<bool, ScriptError> {
         self.check_capability(resource, ResourceCapability::EntitySpawn)?;
         if !net_id.is_valid() {
             return Ok(false);
         }
         let mut st = self.inner.lock().expect("host lock");
-        let _ = st
-            .ownership
-            .remove_matching(resource, |k| matches!(k, OwnedKind::ServerPed(id) if *id == net_id));
+        let _ = st.ownership.remove_matching(
+            resource,
+            |k| matches!(k, OwnedKind::ServerPed(id) if *id == net_id),
+        );
         if st.world_ops.len() < 512 {
             st.world_ops.push(ServerWorldOp::DeleteServerPed { net_id });
         }
@@ -2165,6 +2243,24 @@ impl ScriptHostApi for InMemoryHostApi {
                 .push(ServerWorldOp::SetEntityOrphanMode { net_id, mode });
         }
         Ok(())
+    }
+
+    fn set_player_appearance(
+        &self,
+        _resource: &str,
+        target_id: PlayerId,
+        patch: AppearancePatch,
+    ) -> Result<bool, ScriptError> {
+        if !target_id.is_valid() || patch.is_empty() {
+            return Ok(false);
+        }
+        let mut st = self.inner.lock().expect("host lock");
+        if st.world_ops.len() >= 512 {
+            return Ok(false);
+        }
+        st.world_ops
+            .push(ServerWorldOp::SetPlayerAppearance { target_id, patch });
+        Ok(true)
     }
 
     fn shop_zones(&self) -> Vec<ShopZone> {
@@ -2247,11 +2343,7 @@ impl ScriptHostApi for InMemoryHostApi {
         Some(self.inner.lock().expect("host lock").kvp_bridge.clone())
     }
 
-    fn get_resource_kvp(
-        &self,
-        resource: &str,
-        key: &str,
-    ) -> Result<Option<KvpValue>, ScriptError> {
+    fn get_resource_kvp(&self, resource: &str, key: &str) -> Result<Option<KvpValue>, ScriptError> {
         let bridge = self.inner.lock().expect("host lock").kvp_bridge.clone();
         bridge.get_kvp(resource, key)
     }
@@ -2332,16 +2424,13 @@ impl ScriptHostApi for InMemoryHostApi {
             .collect()
     }
 
-    fn check_capability(
-        &self,
-        resource: &str,
-        cap: ResourceCapability,
-    ) -> Result<(), ScriptError> {
+    fn check_capability(&self, resource: &str, cap: ResourceCapability) -> Result<(), ScriptError> {
         let st = self.inner.lock().expect("host lock");
         let Some(&(api_version, caps)) = st.resource_capabilities.get(resource) else {
             return Ok(());
         };
-        st.capability_policy.check(resource, api_version, &caps, cap)
+        st.capability_policy
+            .check(resource, api_version, &caps, cap)
     }
 
     fn capability_policy(&self) -> CapabilityPolicy {
@@ -2370,7 +2459,10 @@ impl ScriptHostApi for InMemoryHostApi {
         let Some(id) = cta_id else {
             return false;
         };
-        ace_arc.lock().expect("ace lock").is_identity_allowed(&id, object)
+        ace_arc
+            .lock()
+            .expect("ace lock")
+            .is_identity_allowed(&id, object)
     }
 
     fn add_ace(
@@ -2413,11 +2505,11 @@ impl ScriptHostApi for InMemoryHostApi {
     ) -> Result<bool, ScriptError> {
         self.check_capability(resource, ResourceCapability::AceMutate)?;
         let mut st = self.inner.lock().expect("host lock");
-        let removed = st
-            .ace
-            .lock()
-            .expect("ace lock")
-            .remove_ace(principal, object, Some(resource));
+        let removed =
+            st.ace
+                .lock()
+                .expect("ace lock")
+                .remove_ace(principal, object, Some(resource));
         if removed {
             let p_norm = principal.trim().to_ascii_lowercase();
             let o_norm = object.trim().to_ascii_lowercase();
@@ -2440,11 +2532,11 @@ impl ScriptHostApi for InMemoryHostApi {
     ) -> Result<bool, ScriptError> {
         self.check_capability(resource, ResourceCapability::AceMutate)?;
         let mut st = self.inner.lock().expect("host lock");
-        let added = st
-            .ace
-            .lock()
-            .expect("ace lock")
-            .add_principal(child, parent, Some(resource))?;
+        let added =
+            st.ace
+                .lock()
+                .expect("ace lock")
+                .add_principal(child, parent, Some(resource))?;
         if added {
             st.ownership.register(
                 resource,
@@ -2465,11 +2557,11 @@ impl ScriptHostApi for InMemoryHostApi {
     ) -> Result<bool, ScriptError> {
         self.check_capability(resource, ResourceCapability::AceMutate)?;
         let mut st = self.inner.lock().expect("host lock");
-        let removed = st
-            .ace
-            .lock()
-            .expect("ace lock")
-            .remove_principal(child, parent, Some(resource));
+        let removed =
+            st.ace
+                .lock()
+                .expect("ace lock")
+                .remove_principal(child, parent, Some(resource));
         if removed {
             let c_norm = child.trim().to_ascii_lowercase();
             let p_norm = parent.trim().to_ascii_lowercase();
@@ -2498,9 +2590,10 @@ impl ScriptHostApi for InMemoryHostApi {
         let mut st = self.inner.lock().expect("host lock");
         st.server_callbacks
             .insert(trimmed.to_owned(), resource.to_owned());
-        let _ = st.ownership.remove_matching(resource, |k| {
-            matches!(k, OwnedKind::ServerCallback(n) if n == trimmed)
-        });
+        let _ = st.ownership.remove_matching(
+            resource,
+            |k| matches!(k, OwnedKind::ServerCallback(n) if n == trimmed),
+        );
         let handle = st
             .ownership
             .register(resource, OwnedKind::ServerCallback(trimmed.to_owned()));
@@ -2531,9 +2624,10 @@ impl ScriptHostApi for InMemoryHostApi {
             return false;
         }
         st.state_bag_watchers.remove(&watcher_id);
-        let _ = st.ownership.remove_matching(resource, |k| {
-            matches!(k, OwnedKind::StateBagWatcher(id) if *id == watcher_id)
-        });
+        let _ = st.ownership.remove_matching(
+            resource,
+            |k| matches!(k, OwnedKind::StateBagWatcher(id) if *id == watcher_id),
+        );
         true
     }
 
@@ -2565,9 +2659,10 @@ impl ScriptHostApi for InMemoryHostApi {
         let mut st = self.inner.lock().expect("host lock");
         st.nui_callbacks
             .insert(trimmed.to_owned(), resource.to_owned());
-        let _ = st.ownership.remove_matching(resource, |k| {
-            matches!(k, OwnedKind::NuiCallback(n) if n == trimmed)
-        });
+        let _ = st.ownership.remove_matching(
+            resource,
+            |k| matches!(k, OwnedKind::NuiCallback(n) if n == trimmed),
+        );
         let handle = st
             .ownership
             .register(resource, OwnedKind::NuiCallback(trimmed.to_owned()));

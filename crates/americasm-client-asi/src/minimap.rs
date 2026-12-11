@@ -1,0 +1,91 @@
+//! Keeps the minimap on in multiplayer. The game hides it (HUD part 34) while its minimap setting
+//! is 1 ("dynamic") and nothing reveals it, so the setting is written to 0 (always on) once the
+//! world is ready and checked again every second, in case the settings menu or a profile load
+//! puts it back. A server owner keeps the game's own choice with the `minimap_dynamic` convar.
+
+use std::time::{Duration, Instant};
+
+use crate::discovery::{ResolvedCombatVehicleSync, is_readable_range, is_writable_range};
+
+/// How often the setting is checked again.
+pub const REFRESH: Duration = Duration::from_secs(1);
+/// The minimap setting in the settings block (1 dynamic, 2 off, 0 always on).
+const MINIMAP_SETTING_OFF: usize = 0x330;
+/// The settings object sits at `+8` of the global; its vtable slot 9 returns the settings block.
+const SETTINGS_OBJ_OFF: usize = 8;
+const SETTINGS_BLOCK_VFUNC_OFF: usize = 0x48;
+/// The value that keeps the minimap shown.
+pub const MINIMAP_ALWAYS_ON: u32 = 0;
+
+#[derive(Debug, Default)]
+pub struct MinimapForce {
+    last: Option<Instant>,
+}
+
+impl MinimapForce {
+    /// Whether the setting is due for a check this tick.
+    pub fn due(&mut self, now: Instant) -> bool {
+        if self
+            .last
+            .is_some_and(|t| now.saturating_duration_since(t) < REFRESH)
+        {
+            return false;
+        }
+        self.last = Some(now);
+        true
+    }
+}
+
+fn read_ptr(addr: usize) -> Option<usize> {
+    if !is_readable_range(addr, 8) {
+        return None;
+    }
+    // SAFETY: the 8 bytes were checked readable just above.
+    let v = unsafe { (addr as *const usize).read_unaligned() };
+    (v >= 0x10000).then_some(v)
+}
+
+/// Writes the minimap setting to always on. Returns the old value when it changed it.
+///
+/// # Safety
+/// Main thread only, inside the script tick.
+pub unsafe fn force_on(base: usize, cv: &ResolvedCombatVehicleSync) -> Option<u32> {
+    let global = read_ptr(base + cv.game_settings_global?)?;
+    let obj = read_ptr(global + SETTINGS_OBJ_OFF)?;
+    let get = read_ptr(read_ptr(obj)? + SETTINGS_BLOCK_VFUNC_OFF)?;
+    if get < base {
+        return None;
+    }
+    type GetBlockFn = unsafe extern "C" fn(usize) -> usize;
+    // SAFETY: the settings object's own getter, called the way the game calls it.
+    let get_block: GetBlockFn = unsafe { std::mem::transmute(get) };
+    // SAFETY: main thread; `obj` is the live settings object read just above.
+    let block = unsafe { get_block(obj) };
+    let at = block.checked_add(MINIMAP_SETTING_OFF)?;
+    if block < 0x10000 || !is_writable_range(at, 4) {
+        return None;
+    }
+    // SAFETY: a u32 field of the live settings block, checked writable just above.
+    let old = unsafe { (at as *const u32).read_volatile() };
+    if old == MINIMAP_ALWAYS_ON {
+        return None;
+    }
+    // SAFETY: same field as the read above.
+    unsafe { (at as *mut u32).write_volatile(MINIMAP_ALWAYS_ON) };
+    Some(old)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checks_once_a_second() {
+        let t0 = Instant::now();
+        let mut m = MinimapForce::default();
+        assert!(m.due(t0));
+        assert!(!m.due(t0 + Duration::from_millis(500)));
+        assert!(m.due(t0 + REFRESH));
+        assert_eq!(MINIMAP_SETTING_OFF, 0x330);
+    }
+}

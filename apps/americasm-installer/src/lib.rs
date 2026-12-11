@@ -12,8 +12,12 @@ pub mod appdata;
 pub mod crash_bundle;
 pub mod deeplink;
 pub mod delta_patch;
+pub mod host;
 pub mod hub;
+pub mod launch_watch;
 pub mod locator;
+pub mod player_id;
+pub mod program;
 pub mod updater;
 pub mod winhttp;
 pub mod wizard;
@@ -35,52 +39,67 @@ pub use crash_bundle::{
 };
 pub use deeplink::{
     AMERICASM_SERVER_ENV, ConnectTarget, DEFAULT_AMERICASM_PORT, HKCU_PROTOCOL_KEY,
-    ProtocolRegistrationSpec, build_hkcu_protocol_spec, parse_americasm_deep_link,
-    register_americasm_url_protocol_hkcu,
+    ProtocolRegistrationSpec, SKIP_URL_PROTOCOL_ENV, build_hkcu_protocol_spec,
+    parse_americasm_deep_link, register_americasm_url_protocol_hkcu,
+    url_protocol_registration_skipped,
 };
 pub use delta_patch::{
     AMDPATCH_HEADER_LEN, AMDPATCH_MAGIC, AMDPATCH_SIG_LEN, AMDPATCH_VERSION, DeltaPatchError,
     DeltaPatchReport, apply_verified_delta_patch_file, create_delta_patch,
-    verify_and_apply_delta_patch,
+    verify_and_apply_delta_patch, write_release_delta_patch,
 };
 pub use hub::{
     AMERICASM_SERIES_S_ENV, HubPingResult, HubServerEntry, HubTab, KNOWN_SERVERS_FILENAME,
     LARP_SERIES_S_ENV, apply_ping_result, filter_hub_servers, guard_installer_mp_write_path,
-    guard_installer_safe_output_path,
-    known_servers_path_for_target, load_hub_servers, make_known_server_meta, mark_ping_offline,
-    probe_server_udp, record_hub_recent_connection, sanitize_direct_connect_addr,
-    set_hub_server_favorite,
+    guard_installer_safe_output_path, known_servers_path_for_target, load_hub_servers,
+    make_known_server_meta, mark_ping_offline, probe_server_udp, record_hub_recent_connection,
+    sanitize_direct_connect_addr, set_hub_server_favorite,
+};
+pub use player_id::{
+    PlayerIdRestore, backup_player_id, player_id_backup_name, player_id_key_path, read_player_id,
+    restore_player_id,
 };
 
 pub use locator::{
     LAUNCHER_CMD_FILENAME, OFFICIAL_RELEASE_PUBKEY_HEX, SAVED_PATH_DIR, SAVED_PATH_FILENAME,
     auto_detect_install_dirs, default_saved_path_file, is_likely_host_runtime_dir,
-    load_saved_install_path, pick_folder_dialog, resolve_release_pubkey, save_install_path,
-    scan_shallow_candidates, write_launcher_script,
+    load_saved_install_path, pick_folder_dialog, rank_install_candidates, resolve_release_pubkey,
+    save_install_path, scan_shallow_candidates, write_launcher_script,
 };
 
+pub use program::{
+    INSTALL_RECORD_FILENAME, PROGRAM_EXE_FILENAME, PROGRAM_EXE_SIG_FILENAME, ProgramExe,
+    SKIP_REGISTRY_ENV, TidyReport, UNINSTALL_KEY, build_apps_entry, ensure_program_exe_from,
+    ensure_program_exe_in_target, is_own_program_bytes, is_program_exe_name, own_install_folder,
+    remove_legacy_files, tidy_install, update_install_record,
+};
 pub use updater::{
     DEFAULT_GITHUB_RELEASES_URL, GitHubRelease, GitHubReleaseAsset, GitHubUpdateCheck,
     MAX_GITHUB_RELEASE_JSON_BYTES, MAX_SIG_FILE_BYTES, MAX_SIGNATURES_TOML_BYTES,
-    SETUP_EXE_FILENAME, SETUP_EXE_SIG_FILENAME, SIGNATURES_TOML_FILENAME,
-    SIGNATURES_TOML_SIG_FILENAME, StagedUpdatePayload, UpdateApplyReport, VERSION_FILENAME,
-    apply_verified_staged_update, check_github_latest_release, cleanup_stale_old_files,
-    parse_github_release_json, perform_signed_github_update,
-    perform_signed_github_update_with_progress, read_installed_version,
+    RELEASE_FLOOR_FILENAME, RELEASE_LINE, RELEASE_LINE_FILENAME, SETUP_EXE_FILENAME,
+    SETUP_EXE_SIG_FILENAME, SIGNATURES_TOML_FILENAME, SIGNATURES_TOML_SIG_FILENAME,
+    StagedUpdatePayload, UPDATE_JOURNAL_FILENAME, UPDATE_LOCK_FILENAME, UpdateApplyReport,
+    UpdateRecovery, VERSION_FILENAME, apply_verified_staged_update, check_github_latest_release,
+    cleanup_stale_old_files, cleanup_stale_old_files_with, delta_patch_asset_name,
+    install_is_old_line, is_installer_backup, newest_complete_release, parse_github_release_json,
+    parse_github_release_list_json, perform_signed_github_update,
+    perform_signed_github_update_with_progress, read_installed_version, recover_interrupted_update,
+    release_is_complete, release_list_url_for, release_replaces_running_setup,
+    try_delta_update_asi, verified_release_floor,
 };
 pub use winhttp::{
     GITHUB_API_ALLOWED_HOSTS, GITHUB_ASSET_ALLOWED_HOSTS, ParsedHttpsUrl, UPDATER_USER_AGENT,
     validate_allowed_https_url,
 };
 pub use wizard::{
-    FolderValidation, GameLaunchSpec, HUB_SHORTCUT_FILENAME, InstallOptions, LAUNCHER_CONFIG_REL,
-    LauncherConfig, PLAY_SHORTCUT_FILENAME, START_MENU_SUBDIR, ShortcutSpec, WizardAction,
-    WizardMode, WizardOutcome, WizardPage, WizardState, build_game_launch_spec,
+    FolderValidation, FriendlyError, GameLaunchSpec, HUB_SHORTCUT_FILENAME, InstallOptions,
+    LAUNCHER_CONFIG_REL, LauncherConfig, PLAY_SHORTCUT_FILENAME, START_MENU_SUBDIR, ShortcutSpec,
+    WizardAction, WizardMode, WizardOutcome, WizardPage, WizardState, build_game_launch_spec,
     build_game_launch_spec_with_appdata, build_game_launch_spec_with_options,
-    build_game_launch_spec_with_server, build_shortcut_specs, ensure_setup_exe_in_target,
-    format_hub_shortcut_args, format_launch_shortcut_args, prepare_isolated_launch_dirs,
-    prepare_isolated_launch_dirs_with_appdata, read_launcher_config, validate_install_folder,
-    write_launcher_config,
+    build_game_launch_spec_with_server, build_shortcut_specs, format_hub_shortcut_args,
+    format_launch_shortcut_args, friendly_error, host_display_name, prepare_isolated_launch_dirs,
+    prepare_isolated_launch_dirs_with_appdata, read_launcher_config, shortcut_belongs_to,
+    validate_install_folder, write_launcher_config,
 };
 
 use std::cmp::Ordering;
@@ -123,6 +142,8 @@ pub const ASI_FILENAME: &str = "americasm.asi";
 pub const ASI_SIDECAR_FILENAME: &str = "americasm.asi.sig.json";
 /// Subdirectory under `<target>` where runtime modules are installed.
 pub const MODS_SUBDIR: &str = "mods";
+/// Signature profile the mod reads from its own folder.
+pub const SIGNATURES_FILENAME: &str = "americasm-signatures.toml";
 /// Install marker written at `<target>/cta-mp.enabled` (install state for status/uninstall).
 /// The ASI only honours a marker placed beside `americasm.asi` (`<target>/mods/`), and the
 /// installer never writes one there: MP stays opt-in through the launcher's `AMERICASM_MP=1`.
@@ -156,6 +177,13 @@ pub enum InstallerError {
     UnsafePath(String),
     #[error("update manifest error: {0}")]
     Manifest(String),
+    /// Verified files could not be put in place. Every file was put back as it was, unless the
+    /// message says otherwise (then the next start finishes the job).
+    #[error("update could not be installed: {0}")]
+    UpdateApply(String),
+    /// The installed files the game would load do not match their signatures.
+    #[error("installed AmericasM files failed verification: {0}")]
+    Integrity(String),
 }
 
 /// Request parameters for a verified installation.
@@ -171,6 +199,7 @@ pub struct InstallRequest {
 /// Result receipt produced after a verified installation succeeds.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InstallReceipt {
+    pub installed_profile: bool,
     pub version: String,
     pub filename: String,
     pub blake3_hex: String,
@@ -189,6 +218,15 @@ pub struct UninstallReport {
     pub removed_marker: bool,
     pub removed_data_mp: bool,
     pub removed_empty_mods_dir: bool,
+    /// Files still in use (the running `AmericasM.exe`), to remove once the program has exited
+    /// (`program::remove_after_exit`).
+    pub pending_after_exit: Vec<PathBuf>,
+    /// Files kept because they changed since Setup placed them, so they cannot be shown to be
+    /// ours (a locally built mod, an edited profile).
+    pub kept_modified: Vec<PathBuf>,
+    /// Files of ours that could not be removed (in use, no permission). The record of installed
+    /// files is kept for a later uninstall.
+    pub failed: Vec<PathBuf>,
 }
 
 /// Current installation health returned by [`inspect_install`].
@@ -223,10 +261,74 @@ pub struct UpdateCheckResult {
     pub manifest: UpdateManifest,
 }
 
+/// Reads and verifies the signature profile of the release whose module is `asi_path`: the
+/// `americasm-signatures.toml` beside it, against the same key and version as the module.
+/// `Ok(None)` when the release has no profile.
+fn load_verified_profile(
+    asi_path: &Path,
+    expected_pubkey: &[u8; 32],
+    version: &str,
+) -> Result<Option<(Vec<u8>, AsiReleaseSignature)>, InstallerError> {
+    let release_dir = asi_path.parent().unwrap_or_else(|| Path::new("."));
+    let toml_src = release_dir.join(SIGNATURES_TOML_FILENAME);
+    let sig_src = release_dir.join(SIGNATURES_TOML_SIG_FILENAME);
+    if !toml_src.is_file() || !sig_src.is_file() {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    File::open(&toml_src)?
+        .take(MAX_SIGNATURES_TOML_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_SIGNATURES_TOML_BYTES {
+        return Err(InstallerError::Manifest(
+            "americasm-signatures.toml exceeds maximum size".to_owned(),
+        ));
+    }
+    let sig = AsiReleaseSignature::load_json(&sig_src)?;
+    verify_asi_bytes(
+        &bytes,
+        SIGNATURES_TOML_FILENAME,
+        Some(version),
+        &sig,
+        expected_pubkey,
+    )?;
+    Ok(Some((bytes, sig)))
+}
+
+/// Installs the signature profile of the release whose module is `asi_path`: the
+/// `americasm-signatures.toml` beside it, verified against the same key and version as the
+/// module, goes to the game folder and to `mods\` (the mod reads that copy first), its signature
+/// to the game folder. Returns false, changing nothing, when the release has no profile.
+pub fn install_signatures_profile(
+    asi_path: &Path,
+    target_dir: &Path,
+    expected_pubkey_hex: &str,
+    version: &str,
+) -> Result<bool, InstallerError> {
+    let expected_pubkey = decode_ed25519_pubkey_hex(expected_pubkey_hex.trim())
+        .ok_or(InstallerError::InvalidPublicKeyHex)?;
+    let Some((bytes, sig)) = load_verified_profile(asi_path, &expected_pubkey, version)? else {
+        return Ok(false);
+    };
+    let toml_dest = target_dir.join(SIGNATURES_TOML_FILENAME);
+    let mods_toml_dest = target_dir.join(MODS_SUBDIR).join(SIGNATURES_TOML_FILENAME);
+    let sig_dest = target_dir.join(SIGNATURES_TOML_SIG_FILENAME);
+    for p in [&toml_dest, &mods_toml_dest, &sig_dest] {
+        ensure_outside_sp_data(target_dir, p)?;
+    }
+    atomic_write(&toml_dest, &bytes)?;
+    atomic_write(&mods_toml_dest, &bytes)?;
+    atomic_write(&sig_dest, sig.to_json().as_bytes())?;
+    Ok(true)
+}
+
 /// Verifies the `.asi` binary against its detached Ed25519 + BLAKE3 sidecar and installs it cleanly.
 ///
-/// If cryptographic verification fails for any reason, **nothing** is created or modified inside
-/// `req.target_dir`. Singleplayer `<target>/data/` is never read or modified.
+/// Every input is verified first: the module, the signature profile beside it (required), and
+/// the pass-through library beside it when the detected host needs one (required then). If any
+/// check fails, **nothing** is created or modified inside `req.target_dir`. The files are then
+/// installed as one journaled transaction (see [`updater::recover_interrupted_update`]), the
+/// version files last. Singleplayer `<target>/data/` is never read or modified.
 pub fn install_verified(req: &InstallRequest) -> Result<InstallReceipt, InstallerError> {
     validate_target_dir(&req.target_dir)?;
 
@@ -260,65 +362,432 @@ pub fn install_verified(req: &InstallRequest) -> Result<InstallReceipt, Installe
         &expected_pubkey,
     )?;
 
-    // 2. Signature & BLAKE3 verified! Compute isolated target paths and guard against SP `data/`.
+    // 2. The rest of the release, verified against the same key and version.
+    let profile = load_verified_profile(&req.asi_path, &expected_pubkey, &sig.version)?
+        .ok_or_else(|| {
+            InstallerError::Manifest(format!(
+                "the release is incomplete: '{SIGNATURES_TOML_FILENAME}' and its signature must be beside '{ASI_FILENAME}'"
+            ))
+        })?;
+    let release_dir = req.asi_path.parent().unwrap_or_else(|| Path::new("."));
+    let proxy = read_release_proxy(release_dir)?;
+    let proxy = plan_load_proxy(
+        &req.target_dir,
+        proxy.as_ref().map(|(b, s)| (b.as_slice(), s)),
+        &sig.version,
+        &expected_pubkey,
+    )?;
+
+    // 3. Install everything as one transaction.
     let mods_dir = req.target_dir.join(MODS_SUBDIR);
-    let installed_asi_path = mods_dir.join(ASI_FILENAME);
-    let installed_sig_path = mods_dir.join(ASI_SIDECAR_FILENAME);
-    let marker_path = req.target_dir.join(ENABLED_MARKER_FILENAME);
     let data_mp_dir = req.target_dir.join(DATA_MP_SUBDIR);
-    let data_mp_cache = data_mp_dir.join("cache");
-    let data_mp_config = data_mp_dir.join("config");
-    let receipt_path = data_mp_dir.join(INSTALL_RECEIPT_FILENAME);
-
-    for p in [
-        &mods_dir,
-        &installed_asi_path,
-        &installed_sig_path,
-        &marker_path,
-        &data_mp_dir,
-        &receipt_path,
-    ] {
-        ensure_outside_sp_data(&req.target_dir, p)?;
-    }
-
-    // 3. Create isolated directories and atomically install verified artifacts.
-    fs::create_dir_all(&mods_dir)?;
-    fs::create_dir_all(&data_mp_cache)?;
-    fs::create_dir_all(&data_mp_config)?;
-
-    atomic_write(&installed_asi_path, &asi_bytes)?;
-    atomic_write(&installed_sig_path, sig.to_json().as_bytes())?;
-
-    let marker_content = format!(
-        "enabled=1\nversion={}\nblake3={}\nsigner={}\n",
-        sig.version, sig.blake3_hex, sig.signer_pubkey_hex
-    );
-    atomic_write(&marker_path, marker_content.as_bytes())?;
-
-    let receipt_json = format!(
-        "{{\n  \"version\": \"{}\",\n  \"filename\": \"{}\",\n  \"blake3_hex\": \"{}\",\n  \"signer_pubkey_hex\": \"{}\"\n}}\n",
-        escape_json(&sig.version),
-        escape_json(&sig.filename),
-        escape_json(&sig.blake3_hex),
-        escape_json(&sig.signer_pubkey_hex),
-    );
-    atomic_write(&receipt_path, receipt_json.as_bytes())?;
-    updater::write_installed_version(&req.target_dir, &sig.version)?;
-    let _ = locator::write_launcher_script(&req.target_dir)?;
+    updater::commit_verified_release(
+        &req.target_dir,
+        &updater::VerifiedRelease {
+            asi_bytes: &asi_bytes,
+            asi_sig: sig.clone(),
+            profile: Some((profile.0.as_slice(), profile.1)),
+            setup: None,
+            proxy,
+        },
+    )?;
 
     Ok(InstallReceipt {
+        installed_profile: true,
         version: sig.version,
         filename: sig.filename,
         blake3_hex: sig.blake3_hex,
         signer_pubkey_hex: sig.signer_pubkey_hex,
-        installed_asi_path,
-        installed_sig_path,
-        marker_path,
+        installed_asi_path: mods_dir.join(ASI_FILENAME),
+        installed_sig_path: mods_dir.join(ASI_SIDECAR_FILENAME),
+        marker_path: req.target_dir.join(ENABLED_MARKER_FILENAME),
         data_mp_dir,
     })
 }
 
+/// Every copy of the mod (and the signature profile beside it) the detected host needs besides
+/// `<target>\mods\americasm.asi`, as `(path, bytes)`. Checks each path and creates its folder.
+pub(crate) fn plan_host_mod_copies(
+    target_dir: &Path,
+    asi_bytes: &[u8],
+    profile: Option<&[u8]>,
+    local_appdata: Option<&Path>,
+) -> Result<Vec<(PathBuf, Vec<u8>)>, InstallerError> {
+    let Some(host) = host::detect_host_in(target_dir, local_appdata) else {
+        return Ok(Vec::new());
+    };
+    let mut plan: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+    for (dir, name) in host.extra_mod_locations(target_dir, local_appdata) {
+        let dest = dir.join(&name);
+        let profile_dest = dir.join(SIGNATURES_FILENAME);
+        if dest.starts_with(target_dir) {
+            ensure_outside_sp_data(target_dir, &dest)?;
+            ensure_outside_sp_data(target_dir, &profile_dest)?;
+            fs::create_dir_all(&dir)?;
+        } else {
+            // A host folder outside the install folder: it cannot be singleplayer `data/`, but
+            // the symlink and junction checks still apply from that folder down.
+            fs::create_dir_all(&dir)?;
+            ensure_outside_sp_data(&dir, &dest)?;
+            ensure_outside_sp_data(&dir, &profile_dest)?;
+        }
+        if !plan.iter().any(|(p, _)| p == &dest) {
+            plan.push((dest, asi_bytes.to_vec()));
+        }
+        if let Some(bytes) = profile
+            && !plan.iter().any(|(p, _)| p == &profile_dest)
+            && profile_dest != target_dir.join(MODS_SUBDIR).join(SIGNATURES_FILENAME)
+        {
+            plan.push((profile_dest, bytes.to_vec()));
+        }
+    }
+    Ok(plan)
+}
+
+/// Places copies of the verified mod where the detected host actually loads mods from, when
+/// that is not `<target>/mods/americasm.asi` (see [`host`]): beside the host program, in a
+/// per-user folder, or under a `.dll` name. The signature profile goes beside each copy, because
+/// the mod looks for it in its own folder. No multiplayer marker is written: a per-user folder is
+/// shared by every install of that host, and multiplayer is switched on by the launcher only.
+/// Returns the paths written.
+pub fn install_host_mod_copy(
+    target_dir: &Path,
+    asi_bytes: &[u8],
+) -> Result<Vec<PathBuf>, InstallerError> {
+    let local_appdata = std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    install_host_mod_copy_with(target_dir, asi_bytes, local_appdata.as_deref())
+}
+
+/// Testable core of [`install_host_mod_copy`] with `%LOCALAPPDATA%` passed in.
+pub fn install_host_mod_copy_with(
+    target_dir: &Path,
+    asi_bytes: &[u8],
+    local_appdata: Option<&Path>,
+) -> Result<Vec<PathBuf>, InstallerError> {
+    let signatures = fs::read(target_dir.join(MODS_SUBDIR).join(SIGNATURES_FILENAME)).ok();
+    let plan = plan_host_mod_copies(target_dir, asi_bytes, signatures.as_deref(), local_appdata)?;
+    let mut written = Vec::new();
+    for (dest, bytes) in plan {
+        atomic_write(&dest, &bytes)?;
+        if !dest
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case(SIGNATURES_FILENAME))
+        {
+            written.push(dest);
+        }
+    }
+    Ok(written)
+}
+
+/// Installs the pass-through library of `americasm-proxy` beside the host program, under the
+/// name of a system library that program imports, so the mod loads in a host without a mod
+/// loader. `proxy_bytes` must be that library. Returns the path written.
+///
+/// Refuses when no host program is known, when the host imports none of the libraries the
+/// pass-through can stand in for, and when a file of that name that is not ours is already there.
+pub fn install_load_proxy(
+    target_dir: &Path,
+    proxy_bytes: &[u8],
+) -> Result<PathBuf, InstallerError> {
+    validate_target_dir(target_dir)?;
+    if !host::is_own_proxy(proxy_bytes) {
+        return Err(InstallerError::Manifest(
+            "the file given is not the AmericasM pass-through library".to_owned(),
+        ));
+    }
+    let Some(profile) = host::detect_host(target_dir) else {
+        return Err(InstallerError::Manifest(format!(
+            "no host program found in '{}': name it in {}",
+            target_dir.display(),
+            host::HOSTS_FILE_NAME
+        )));
+    };
+    let imports = host::read_file_capped(&profile.exe, host::MAX_PROXY_SCAN_BYTES)
+        .map(|bytes| host::imported_libraries(&bytes))
+        .unwrap_or_default();
+    let Some(name) = host::choose_proxy_name(&imports) else {
+        return Err(InstallerError::Manifest(format!(
+            "'{}' imports none of {:?}, so the pass-through library would not be loaded",
+            profile.exe.display(),
+            host::PROXY_FILE_NAMES
+        )));
+    };
+    let dest = profile.exe_dir().join(name);
+    ensure_outside_sp_data(target_dir, &dest)?;
+    if let Some(existing) = host::read_file_capped(&dest, host::MAX_PROXY_SCAN_BYTES)
+        && !host::is_own_proxy(&existing)
+    {
+        return Err(InstallerError::UnsafePath(format!(
+            "'{}' already exists and is not ours; not replacing it",
+            dest.display()
+        )));
+    }
+    if dest.exists() && host::read_file_capped(&dest, host::MAX_PROXY_SCAN_BYTES).is_none() {
+        return Err(InstallerError::UnsafePath(dest.display().to_string()));
+    }
+    atomic_write(&dest, proxy_bytes)?;
+    Ok(dest)
+}
+
+/// File name of the pass-through library in a release, beside `americasm.asi`.
+pub const PROXY_RELEASE_FILENAME: &str = "americasm_proxy.dll";
+/// Its signature sidecar, signed with the release key like the mod itself.
+pub const PROXY_RELEASE_SIG_FILENAME: &str = "americasm_proxy.dll.sig.json";
+
+/// The pass-through library as it will be installed: where, the verified bytes, its signature.
+#[derive(Clone, Debug)]
+pub struct ProxyPlacement {
+    pub dest: PathBuf,
+    pub bytes: Vec<u8>,
+    pub sig: AsiReleaseSignature,
+}
+
+/// Where the pass-through library must go for the host detected in `target_dir`: `Ok(None)`
+/// when no host is found or the host loads mods itself. An error when the host needs it but
+/// imports none of the system libraries it can stand in for (no supported load path), or when
+/// a file of that name that is not ours is in the way.
+pub fn load_proxy_destination(target_dir: &Path) -> Result<Option<PathBuf>, InstallerError> {
+    let Some(profile) = host::detect_host(target_dir) else {
+        return Ok(None);
+    };
+    if profile.mod_loader_known {
+        return Ok(None);
+    }
+    let imports = host::read_file_capped(&profile.exe, host::MAX_PROXY_SCAN_BYTES)
+        .map(|exe| host::imported_libraries(&exe))
+        .unwrap_or_default();
+    let Some(name) = host::choose_proxy_name(&imports) else {
+        return Err(InstallerError::Manifest(format!(
+            "'{}' has no mod loader and imports none of {:?}, so AmericasM cannot be loaded into it",
+            profile.exe.display(),
+            host::PROXY_FILE_NAMES
+        )));
+    };
+    let dest = profile.exe_dir().join(name);
+    ensure_outside_sp_data(target_dir, &dest)?;
+    if dest.exists()
+        && !host::read_file_capped(&dest, host::MAX_PROXY_SCAN_BYTES)
+            .is_some_and(|bytes| host::is_own_proxy(&bytes))
+    {
+        return Err(InstallerError::UnsafePath(format!(
+            "'{}' already exists and is not ours; not replacing it",
+            dest.display()
+        )));
+    }
+    Ok(Some(dest))
+}
+
+/// The pass-through library and its signature from a release folder, when both are there.
+fn read_release_proxy(
+    release_dir: &Path,
+) -> Result<Option<(Vec<u8>, AsiReleaseSignature)>, InstallerError> {
+    let proxy_path = release_dir.join(PROXY_RELEASE_FILENAME);
+    let sig_path = release_dir.join(PROXY_RELEASE_SIG_FILENAME);
+    if !proxy_path.is_file() || !sig_path.is_file() {
+        return Ok(None);
+    }
+    let Some(bytes) = host::read_file_capped(&proxy_path, MAX_ASI_BYTES) else {
+        return Err(InstallerError::AsiTooLarge);
+    };
+    Ok(Some((bytes, AsiReleaseSignature::load_json(&sig_path)?)))
+}
+
+/// Decides and verifies the pass-through library for the host in `target_dir`, changing
+/// nothing. `Ok(None)` when the host needs none. When it needs one, `proxy` must be given and
+/// verify against `pubkey` and the release `version`; otherwise this is an error.
+pub(crate) fn plan_load_proxy(
+    target_dir: &Path,
+    proxy: Option<(&[u8], &AsiReleaseSignature)>,
+    version: &str,
+    pubkey: &[u8; 32],
+) -> Result<Option<ProxyPlacement>, InstallerError> {
+    let Some(dest) = load_proxy_destination(target_dir)? else {
+        return Ok(None);
+    };
+    let Some((bytes, sig)) = proxy else {
+        return Err(InstallerError::Manifest(format!(
+            "this game host needs '{PROXY_RELEASE_FILENAME}' with its signature, and the release does not have it"
+        )));
+    };
+    verify_asi_bytes(bytes, PROXY_RELEASE_FILENAME, Some(version), sig, pubkey)?;
+    if !host::is_own_proxy(bytes) {
+        return Err(InstallerError::Manifest(
+            "the release's pass-through library is not the AmericasM one".to_owned(),
+        ));
+    }
+    Ok(Some(ProxyPlacement {
+        dest,
+        bytes: bytes.to_vec(),
+        sig: sig.clone(),
+    }))
+}
+
+/// Part of the normal install: when the host is not known to load the mod by itself, installs
+/// the pass-through library found beside the release's `americasm.asi`, after checking its
+/// signature against the same release key, and keeps its signature in `mods\`. Returns the
+/// path written, or `None` when the host needs no pass-through library. A host that needs one
+/// but has no supported load path, a release without it, or a library whose signature does not
+/// verify is an error, before anything is written.
+pub fn install_signed_load_proxy(
+    target_dir: &Path,
+    release_dir: &Path,
+    expected_pubkey: &[u8; 32],
+) -> Result<Option<PathBuf>, InstallerError> {
+    if load_proxy_destination(target_dir)?.is_none() {
+        return Ok(None);
+    }
+    let proxy = read_release_proxy(release_dir)?;
+    let version = proxy
+        .as_ref()
+        .map(|(_, s)| s.version.clone())
+        .unwrap_or_default();
+    let Some(placement) = plan_load_proxy(
+        target_dir,
+        proxy.as_ref().map(|(b, s)| (b.as_slice(), s)),
+        &version,
+        expected_pubkey,
+    )?
+    else {
+        return Ok(None);
+    };
+    let sig_dest = target_dir
+        .join(MODS_SUBDIR)
+        .join(PROXY_RELEASE_SIG_FILENAME);
+    ensure_outside_sp_data(target_dir, &sig_dest)?;
+    let dest = install_load_proxy(target_dir, &placement.bytes)?;
+    fs::create_dir_all(target_dir.join(MODS_SUBDIR))?;
+    atomic_write(&sig_dest, placement.sig.to_json().as_bytes())?;
+    Ok(Some(dest))
+}
+
+/// What an uninstall step did with the files it looked at.
+#[derive(Default)]
+struct RemovalTally {
+    removed: Vec<PathBuf>,
+    kept_modified: Vec<PathBuf>,
+    failed: Vec<PathBuf>,
+}
+
+impl RemovalTally {
+    /// Removes `path` only when `is_ours` holds for its content: a file that changed (or is not
+    /// ours) is kept and listed, a removal that fails is listed. Returns `true` when removed.
+    fn remove_if(&mut self, path: &Path, is_ours: impl FnOnce(&[u8]) -> bool) -> bool {
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return false;
+        };
+        if is_symlink_or_reparse_point(&meta) || !meta.is_file() {
+            self.kept_modified.push(path.to_path_buf());
+            return false;
+        }
+        if meta.len() > MAX_ASI_BYTES {
+            self.kept_modified.push(path.to_path_buf());
+            return false;
+        }
+        // A file that cannot be read (held open by the game) cannot be removed either.
+        let Ok(bytes) = fs::read(path) else {
+            self.failed.push(path.to_path_buf());
+            return false;
+        };
+        if !is_ours(&bytes) {
+            self.kept_modified.push(path.to_path_buf());
+            return false;
+        }
+        match fs::remove_file(path) {
+            Ok(()) => {
+                self.removed.push(path.to_path_buf());
+                true
+            }
+            Err(_) => {
+                self.failed.push(path.to_path_buf());
+                false
+            }
+        }
+    }
+}
+
+/// `true` when `bytes` hash to the file a signature describes.
+fn matches_sig(sig: Option<&AsiReleaseSignature>, bytes: &[u8]) -> bool {
+    sig.is_some_and(|s| {
+        blake3::hash(bytes)
+            .to_hex()
+            .as_str()
+            .eq_ignore_ascii_case(&s.blake3_hex)
+    })
+}
+
+/// `true` when `bytes` are a signature sidecar for `filename`.
+fn is_sidecar_for(bytes: &[u8], filename: &str) -> bool {
+    std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|t| AsiReleaseSignature::from_json(t).ok())
+        .is_some_and(|s| s.filename.eq_ignore_ascii_case(filename))
+}
+
+/// Removes the copies of the mod that [`install_host_mod_copy`] placed for the detected host
+/// (beside the host program, in a per-user folder, or under a `.dll` name), with the signature
+/// profile beside each. Only files named `americasm*` whose content matches the installed
+/// module or profile signature are removed; changed ones are kept.
+fn remove_host_mod_copies(
+    target_dir: &Path,
+    asi_sig: Option<&AsiReleaseSignature>,
+    profile_sig: Option<&AsiReleaseSignature>,
+    tally: &mut RemovalTally,
+) {
+    let local_appdata = std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let Some(profile) = host::detect_host_in(target_dir, local_appdata.as_deref()) else {
+        return;
+    };
+    for (dir, name) in profile.extra_mod_locations(target_dir, local_appdata.as_deref()) {
+        if !name.to_ascii_lowercase().starts_with("americasm") {
+            continue;
+        }
+        let dest = dir.join(&name);
+        let safe = if dest.starts_with(target_dir) {
+            ensure_outside_sp_data(target_dir, &dest).is_ok()
+        } else {
+            ensure_outside_sp_data(&dir, &dest).is_ok()
+        };
+        if !safe {
+            continue;
+        }
+        tally.remove_if(&dest, |b| matches_sig(asi_sig, b));
+        let profile_copy = dir.join(SIGNATURES_FILENAME);
+        if dir != target_dir.join(MODS_SUBDIR) {
+            tally.remove_if(&profile_copy, |b| matches_sig(profile_sig, b));
+        }
+    }
+}
+
+/// Removes the pass-through library installed by [`install_load_proxy`]. Files of the same
+/// names that are not ours are left alone. Returns the paths removed.
+pub fn remove_load_proxy(target_dir: &Path) -> Result<Vec<PathBuf>, InstallerError> {
+    validate_target_dir(target_dir)?;
+    let mut removed = Vec::new();
+    for dir in [target_dir.join("bin"), target_dir.to_path_buf()] {
+        for name in host::PROXY_FILE_NAMES {
+            let path = dir.join(name);
+            if host::read_file_capped(&path, host::MAX_PROXY_SCAN_BYTES)
+                .is_some_and(|bytes| host::is_own_proxy(&bytes))
+            {
+                fs::remove_file(&path)?;
+                removed.push(path);
+            }
+        }
+    }
+    Ok(removed)
+}
+
 /// Cleanly removes installed AmericasM files without touching singleplayer `<target>/data/`.
+///
+/// A file is removed only when it can be shown to be ours: its hash matches the installed
+/// signature (or the record of installed files), or its content is what Setup writes. A file
+/// that changed is kept and listed in [`UninstallReport::kept_modified`]; a file of ours that
+/// cannot be removed is listed in [`UninstallReport::failed`], and the record of installed
+/// files is kept so a later uninstall can finish.
 pub fn uninstall(
     target_dir: &Path,
     purge_data_mp: bool,
@@ -331,21 +800,115 @@ pub fn uninstall(
     let marker_path = target_dir.join(ENABLED_MARKER_FILENAME);
     let data_mp_dir = target_dir.join(DATA_MP_SUBDIR);
     let receipt_path = data_mp_dir.join(INSTALL_RECEIPT_FILENAME);
+    let floor_path = data_mp_dir.join(updater::RELEASE_FLOOR_FILENAME);
+    let toml_sig_path = target_dir.join(SIGNATURES_TOML_SIG_FILENAME);
+    let proxy_sig_path = mods_dir.join(PROXY_RELEASE_SIG_FILENAME);
 
-    ensure_outside_sp_data(target_dir, &asi_path)?;
-    ensure_outside_sp_data(target_dir, &sig_path)?;
-    ensure_outside_sp_data(target_dir, &marker_path)?;
-    ensure_outside_sp_data(target_dir, &data_mp_dir)?;
+    for p in [
+        &asi_path,
+        &sig_path,
+        &marker_path,
+        &data_mp_dir,
+        &receipt_path,
+        &floor_path,
+        &toml_sig_path,
+        &proxy_sig_path,
+    ] {
+        ensure_outside_sp_data(target_dir, p)?;
+    }
 
-    let removed_asi = remove_file_if_exists(&asi_path)?;
-    let removed_sig = remove_file_if_exists(&sig_path)?;
-    let removed_marker = remove_file_if_exists(&marker_path)?;
-    let _ = remove_file_if_exists(&receipt_path)?;
-    let _ = remove_file_if_exists(&target_dir.join(VERSION_FILENAME))?;
-    let _ = remove_file_if_exists(&target_dir.join(SIGNATURES_TOML_FILENAME))?;
-    let _ = remove_file_if_exists(&target_dir.join(SIGNATURES_TOML_SIG_FILENAME))?;
-    let _ = remove_file_if_exists(&target_dir.join(LAUNCHER_CMD_FILENAME))?;
-    let _ = remove_file_if_exists(&target_dir.join(PLAY_SHORTCUT_FILENAME))?;
+    // An update cut short is undone first, so its backups are neither lost nor left behind.
+    let _ = updater::recover_interrupted_update(target_dir);
+
+    let asi_sig = AsiReleaseSignature::load_json(&sig_path).ok();
+    let profile_sig = AsiReleaseSignature::load_json(&toml_sig_path).ok();
+    let recorded = program::recorded_hashes(target_dir);
+    let in_record = |path: &Path, bytes: &[u8]| {
+        let hash = blake3::hash(bytes).to_hex().to_string();
+        path.strip_prefix(target_dir).ok().is_some_and(|rel| {
+            let rel = rel.to_string_lossy().replace('\\', "/");
+            recorded
+                .iter()
+                .any(|(h, n)| h == &hash && n.eq_ignore_ascii_case(&rel))
+        })
+    };
+    let mut tally = RemovalTally::default();
+
+    // The pass-through library of hosts without a mod loader (only files that are ours).
+    for dir in [target_dir.join("bin"), target_dir.to_path_buf()] {
+        for name in host::PROXY_FILE_NAMES {
+            let path = dir.join(name);
+            if host::read_file_capped(&path, host::MAX_PROXY_SCAN_BYTES)
+                .is_some_and(|bytes| host::is_own_proxy(&bytes))
+            {
+                tally.remove_if(&path, host::is_own_proxy);
+            }
+        }
+    }
+    remove_host_mod_copies(
+        target_dir,
+        asi_sig.as_ref(),
+        profile_sig.as_ref(),
+        &mut tally,
+    );
+
+    let removed_asi = tally.remove_if(&asi_path, |b| {
+        matches_sig(asi_sig.as_ref(), b) || in_record(&asi_path, b)
+    });
+    for p in [
+        mods_dir.join(SIGNATURES_FILENAME),
+        target_dir.join(SIGNATURES_TOML_FILENAME),
+    ] {
+        tally.remove_if(&p, |b| {
+            matches_sig(profile_sig.as_ref(), b) || in_record(&p, b)
+        });
+    }
+    let removed_marker = tally.remove_if(&marker_path, |b| b.starts_with(b"enabled=1\n"));
+    tally.remove_if(&receipt_path, |b| {
+        std::str::from_utf8(b)
+            .ok()
+            .and_then(|t| parse_flat_json_strings(t).ok())
+            .is_some_and(|m| m.contains_key("version") && m.contains_key("blake3_hex"))
+    });
+    tally.remove_if(&target_dir.join(VERSION_FILENAME), |b| {
+        let t = String::from_utf8_lossy(b);
+        let t = t.trim();
+        b.len() <= updater::MAX_VERSION_FILE_BYTES
+            && !t.is_empty()
+            && t.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))
+    });
+    tally.remove_if(&target_dir.join(RELEASE_LINE_FILENAME), |b| {
+        let t = String::from_utf8_lossy(b);
+        let t = t.trim();
+        !t.is_empty() && t.len() <= 8 && t.bytes().all(|c| c.is_ascii_digit())
+    });
+    tally.remove_if(&floor_path, |b| is_sidecar_for(b, ASI_FILENAME));
+    tally.remove_if(&proxy_sig_path, |b| {
+        is_sidecar_for(b, PROXY_RELEASE_FILENAME)
+    });
+    // The signatures go last: they are what shows the files above are ours.
+    let removed_sig = tally.remove_if(&sig_path, |b| is_sidecar_for(b, ASI_FILENAME));
+    tally.remove_if(&toml_sig_path, |b| {
+        is_sidecar_for(b, SIGNATURES_TOML_FILENAME)
+    });
+
+    // `AmericasM.exe`, the files earlier versions left (launcher scripts and the folder
+    // shortcut, each only when its content shows it is ours), and the files the install record
+    // lists while unchanged.
+    let program_files = program::remove_program_files_report(target_dir);
+    tally.removed.extend(program_files.removed);
+    for path in program_files.kept_modified {
+        if !tally.kept_modified.contains(&path) {
+            tally.kept_modified.push(path);
+        }
+    }
+    for path in program_files.failed {
+        if !tally.failed.contains(&path) {
+            tally.failed.push(path);
+        }
+    }
+    let pending_after_exit = program_files.pending_after_exit;
     let _ = cleanup_stale_old_files(target_dir);
 
     let removed_data_mp = if purge_data_mp {
@@ -357,10 +920,31 @@ pub fn uninstall(
                             .to_owned(),
                     ));
                 }
-                if meta.is_dir() {
+                if !meta.is_dir() {
+                    false
+                } else if tally.failed.is_empty() {
                     fs::remove_dir_all(&data_mp_dir)?;
                     true
                 } else {
+                    // Keep the record of installed files for the uninstall that finishes the job.
+                    let record = data_mp_dir.join(INSTALL_RECORD_FILENAME);
+                    for entry in fs::read_dir(&data_mp_dir)?.flatten() {
+                        let path = entry.path();
+                        if path == record {
+                            continue;
+                        }
+                        let Ok(m) = fs::symlink_metadata(&path) else {
+                            continue;
+                        };
+                        let res = if m.is_dir() && !is_symlink_or_reparse_point(&m) {
+                            fs::remove_dir_all(&path)
+                        } else {
+                            fs::remove_file(&path)
+                        };
+                        if res.is_err() {
+                            tally.failed.push(path);
+                        }
+                    }
                     false
                 }
             }
@@ -392,7 +976,135 @@ pub fn uninstall(
         removed_marker,
         removed_data_mp,
         removed_empty_mods_dir,
+        pending_after_exit,
+        kept_modified: tally.kept_modified,
+        failed: tally.failed,
     })
+}
+
+/// Environment switch for developers: `1` starts the game even when the installed files do not
+/// match their release signatures (a locally built mod, say). Never set by Setup itself.
+pub const ALLOW_UNVERIFIED_LAUNCH_ENV: &str = "AMERICASM_ALLOW_UNVERIFIED_LAUNCH";
+
+/// `true` when [`ALLOW_UNVERIFIED_LAUNCH_ENV`] is `1`.
+pub fn unverified_launch_allowed() -> bool {
+    std::env::var_os(ALLOW_UNVERIFIED_LAUNCH_ENV).is_some_and(|v| v == "1")
+}
+
+/// Checks the files the game will actually load against the installed signatures, before a
+/// launch: `mods\americasm.asi` against its sidecar and the release key; the signature profile
+/// (in `mods\` and the game folder) against its signature and the module's version; every copy
+/// the detected host loads instead (beside the host program, in a per-user folder, under a
+/// `.dll` name) and the profile beside it; and the pass-through library a host without a mod
+/// loader needs, against its signature. An update that was cut short and not finished also
+/// fails. Returns the verified version.
+pub fn verify_installed_release(
+    target_dir: &Path,
+    expected_pubkey_hex: &str,
+) -> Result<String, InstallerError> {
+    let local_appdata = std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    verify_installed_release_with(target_dir, expected_pubkey_hex, local_appdata.as_deref())
+}
+
+/// [`verify_installed_release`] with `%LOCALAPPDATA%` passed in.
+pub fn verify_installed_release_with(
+    target_dir: &Path,
+    expected_pubkey_hex: &str,
+    local_appdata: Option<&Path>,
+) -> Result<String, InstallerError> {
+    validate_target_dir(target_dir)?;
+    let pubkey = decode_ed25519_pubkey_hex(expected_pubkey_hex.trim())
+        .ok_or(InstallerError::InvalidPublicKeyHex)?;
+    let bad = |msg: String| InstallerError::Integrity(msg);
+    let shown = |p: &Path| {
+        p.strip_prefix(target_dir)
+            .map(|r| r.display().to_string())
+            .unwrap_or_else(|_| p.display().to_string())
+    };
+    if target_dir.join(updater::UPDATE_JOURNAL_FILENAME).exists() {
+        return Err(bad(
+            "an update was cut short and could not be finished or undone".to_owned(),
+        ));
+    }
+    let read = |p: &Path, cap: u64| {
+        host::read_file_capped(p, cap).ok_or_else(|| bad(format!("{} is missing", shown(p))))
+    };
+    let load_sig = |p: &Path| {
+        AsiReleaseSignature::load_json(p)
+            .map_err(|_| bad(format!("{} is missing or damaged", shown(p))))
+    };
+    let mods_dir = target_dir.join(MODS_SUBDIR);
+    let asi_path = mods_dir.join(ASI_FILENAME);
+    let asi = read(&asi_path, MAX_ASI_BYTES)?;
+    let asi_sig = load_sig(&mods_dir.join(ASI_SIDECAR_FILENAME))?;
+    verify_asi_bytes(&asi, ASI_FILENAME, None, &asi_sig, &pubkey).map_err(|e| {
+        bad(format!(
+            "{} does not match its signature ({e})",
+            shown(&asi_path)
+        ))
+    })?;
+    let version = asi_sig.version.clone();
+
+    let profile_sig = load_sig(&target_dir.join(SIGNATURES_TOML_SIG_FILENAME))?;
+    for p in [
+        mods_dir.join(SIGNATURES_FILENAME),
+        target_dir.join(SIGNATURES_TOML_FILENAME),
+    ] {
+        let bytes = read(&p, MAX_SIGNATURES_TOML_BYTES as u64)?;
+        verify_asi_bytes(
+            &bytes,
+            SIGNATURES_TOML_FILENAME,
+            Some(&version),
+            &profile_sig,
+            &pubkey,
+        )
+        .map_err(|e| bad(format!("{} does not match its signature ({e})", shown(&p))))?;
+    }
+
+    if let Some(profile) = host::detect_host_in(target_dir, local_appdata) {
+        for (dir, name) in profile.extra_mod_locations(target_dir, local_appdata) {
+            let dest = dir.join(&name);
+            if !matches_sig(Some(&asi_sig), &read(&dest, MAX_ASI_BYTES)?) {
+                return Err(bad(format!(
+                    "{} differs from the installed module",
+                    shown(&dest)
+                )));
+            }
+            let profile_copy = dir.join(SIGNATURES_FILENAME);
+            if dir != mods_dir
+                && !matches_sig(
+                    Some(&profile_sig),
+                    &read(&profile_copy, MAX_SIGNATURES_TOML_BYTES as u64)?,
+                )
+            {
+                return Err(bad(format!(
+                    "{} differs from the installed signature profile",
+                    shown(&profile_copy)
+                )));
+            }
+        }
+    }
+
+    if let Some(dest) = load_proxy_destination(target_dir).map_err(|e| bad(e.to_string()))? {
+        let bytes = read(&dest, MAX_ASI_BYTES)?;
+        let proxy_sig = load_sig(&mods_dir.join(PROXY_RELEASE_SIG_FILENAME))?;
+        verify_asi_bytes(
+            &bytes,
+            PROXY_RELEASE_FILENAME,
+            Some(&version),
+            &proxy_sig,
+            &pubkey,
+        )
+        .map_err(|e| {
+            bad(format!(
+                "{} does not match its signature ({e})",
+                shown(&dest)
+            ))
+        })?;
+    }
+    Ok(version)
 }
 
 /// Inspects an installation directory and optionally verifies the installed `.asi` against `pubkey_hex`.
@@ -558,7 +1270,7 @@ fn verify_and_compare_update_manifest(
     })
 }
 
-fn decode_hex_fixed<const N: usize>(hex: &str) -> Option<[u8; N]> {
+pub(crate) fn decode_hex_fixed<const N: usize>(hex: &str) -> Option<[u8; N]> {
     if hex.len() != N * 2 {
         return None;
     }
@@ -637,10 +1349,14 @@ pub fn parse_update_manifest_json(raw: &str) -> Result<UpdateManifest, Installer
     })
 }
 
-/// Deterministic semantic version comparison (`major.minor.patch`, ignoring optional leading `v`).
+/// Deterministic SemVer 2.0 precedence (`major.minor.patch[-prerelease][+build]`, ignoring an
+/// optional leading `v`). Build metadata is ignored; prerelease identifiers compare numerically
+/// when both are numbers (`rc.10` > `rc.2`), numbers rank below text, and a longer identifier
+/// list wins when all shared ones are equal. A missing or malformed number counts as 0.
 pub fn compare_semver(a: &str, b: &str) -> Ordering {
     let parse = |s: &str| -> (u64, u64, u64, String) {
         let trimmed = s.trim().strip_prefix('v').unwrap_or(s.trim());
+        let trimmed = trimmed.split_once('+').map_or(trimmed, |(v, _build)| v);
         let (core, pre) = match trimmed.split_once('-') {
             Some((c, p)) => (c, p.to_owned()),
             None => (trimmed, String::new()),
@@ -651,6 +1367,31 @@ pub fn compare_semver(a: &str, b: &str) -> Ordering {
         let pat = parts.next().and_then(|n| n.parse().ok()).unwrap_or(0);
         (maj, min, pat, pre)
     };
+    let compare_pre = |a: &str, b: &str| -> Ordering {
+        fn numeric(s: &str) -> Option<&str> {
+            (!s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
+                .then(|| s.trim_start_matches('0'))
+        }
+        let mut ai = a.split('.');
+        let mut bi = b.split('.');
+        loop {
+            let ord = match (ai.next(), bi.next()) {
+                (None, None) => return Ordering::Equal,
+                (None, Some(_)) => return Ordering::Less,
+                (Some(_), None) => return Ordering::Greater,
+                (Some(x), Some(y)) => match (numeric(x), numeric(y)) {
+                    // Arbitrary-length numbers: fewer digits is smaller, then digit by digit.
+                    (Some(nx), Some(ny)) => nx.len().cmp(&ny.len()).then_with(|| nx.cmp(ny)),
+                    (Some(_), None) => Ordering::Less,
+                    (None, Some(_)) => Ordering::Greater,
+                    (None, None) => x.cmp(y),
+                },
+            };
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+    };
     let (a_maj, a_min, a_pat, a_pre) = parse(a);
     let (b_maj, b_min, b_pat, b_pre) = parse(b);
     a_maj
@@ -658,9 +1399,10 @@ pub fn compare_semver(a: &str, b: &str) -> Ordering {
         .then_with(|| a_min.cmp(&b_min))
         .then_with(|| a_pat.cmp(&b_pat))
         .then_with(|| match (a_pre.is_empty(), b_pre.is_empty()) {
+            (true, true) => Ordering::Equal,
             (true, false) => Ordering::Greater,
             (false, true) => Ordering::Less,
-            _ => a_pre.cmp(&b_pre),
+            (false, false) => compare_pre(&a_pre, &b_pre),
         })
 }
 
@@ -724,7 +1466,9 @@ pub(crate) fn validate_target_dir(dir: &Path) -> Result<(), InstallerError> {
                 _ => None,
             })
             .collect();
-        let in_game_install = segs.windows(2).any(|w| w[0] == "leonardo" && w[1] == "game")
+        let in_game_install = segs
+            .windows(2)
+            .any(|w| w[0] == "leonardo" && w[1] == "game")
             || path
                 .ancestors()
                 .filter(|a| !a.as_os_str().is_empty())
@@ -870,14 +1614,6 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-fn remove_file_if_exists(path: &Path) -> io::Result<bool> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e),
-    }
-}
-
 fn is_dir_empty(dir: &Path) -> io::Result<bool> {
     Ok(fs::read_dir(dir)?.next().is_none())
 }
@@ -994,7 +1730,9 @@ fn fetch_http_get(url: &str) -> Result<String, InstallerError> {
         .map_err(|_| InstallerError::Manifest("manifest body is not valid UTF-8".to_owned()))
 }
 
-pub(crate) fn parse_flat_json_strings(raw: &str) -> Result<BTreeMap<String, String>, InstallerError> {
+pub(crate) fn parse_flat_json_strings(
+    raw: &str,
+) -> Result<BTreeMap<String, String>, InstallerError> {
     let bytes = raw.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;

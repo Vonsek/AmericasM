@@ -12,8 +12,11 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use americasm_scripting::AppearancePatch;
 
 use americasm_proto::{
     CharacterAppearance, CharacterCreateRequest, CharacterResult, ShopAppearanceRequest, ShopKind,
@@ -46,6 +49,9 @@ pub struct CharacterStore {
     records: BTreeMap<String, CharacterRecord>,
     shop_zones: Vec<ShopZone>,
     path: Option<PathBuf>,
+    /// Set when the file at `path` was damaged at load: saving would replace it with a store
+    /// that is missing its records, so every save fails with this message instead.
+    save_blocked: Option<String>,
 }
 
 impl Default for CharacterStore {
@@ -60,22 +66,56 @@ impl CharacterStore {
             records: BTreeMap::new(),
             shop_zones: default_shop_zones(),
             path: None,
+            save_blocked: None,
         }
     }
 
-    /// Loads `characters.json` from `path` (or initializes empty store if file does not exist).
-    pub fn load_or_empty(path: &Path) -> Self {
+    /// Loads `characters.json` from `path`. A missing file is a first run (empty store); an
+    /// unreadable, truncated or otherwise damaged file is an error, never an empty store.
+    pub fn load(path: &Path) -> io::Result<Self> {
         let mut store = Self {
             records: BTreeMap::new(),
             shop_zones: default_shop_zones(),
             path: Some(path.to_path_buf()),
+            save_blocked: None,
         };
-        if let Ok(text) = fs::read_to_string(path) {
-            for rec in parse_characters_json(&text) {
-                store.records.insert(rec.cta_id.clone(), rec);
+        let text = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(store),
+            Err(e) => return Err(e),
+        };
+        let records = parse_characters_json(&text)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        for rec in records {
+            store.records.insert(rec.cta_id.clone(), rec);
+        }
+        Ok(store)
+    }
+
+    /// Like [`Self::load`], but a damaged file does not stop the caller: it is copied aside,
+    /// logged as an error, and the returned (empty) store refuses every save, so the damaged
+    /// file is never overwritten by an empty or partial one. Prefer [`Self::load`] at startup.
+    pub fn load_or_empty(path: &Path) -> Self {
+        match Self::load(path) {
+            Ok(store) => store,
+            Err(err) => {
+                let copy = preserve_damaged_file(path);
+                let msg = format!(
+                    "{} could not be loaded ({err}); saving is disabled so it is not \
+                     overwritten (copy kept at {})",
+                    path.display(),
+                    copy.as_deref()
+                        .map_or_else(|| "<copy failed>".to_owned(), |p| p.display().to_string())
+                );
+                tracing::error!("{msg}");
+                Self {
+                    records: BTreeMap::new(),
+                    shop_zones: default_shop_zones(),
+                    path: Some(path.to_path_buf()),
+                    save_blocked: Some(msg),
+                }
             }
         }
-        store
     }
 
     /// Initializes a store from pre-loaded records (e.g. from SQLite WAL) without sync JSON writes.
@@ -88,6 +128,7 @@ impl CharacterStore {
             records: map,
             shop_zones: default_shop_zones(),
             path: None,
+            save_blocked: None,
         }
     }
 
@@ -182,9 +223,18 @@ impl CharacterStore {
             locked: true,
             appearance: appearance.clone(),
         };
-        self.records.insert(key, record);
+        self.records.insert(key.clone(), record);
         if let Err(err) = self.save() {
-            tracing::warn!(%err, "failed to persist characters.json after create");
+            // Not on disk: undo, so the player is not told a character exists that a restart
+            // would lose.
+            self.records.remove(&key);
+            tracing::error!(%err, "failed to persist characters.json after create; undone");
+            return CharacterResult {
+                accepted: false,
+                locked: false,
+                appearance: None,
+                reason: "the character could not be saved; try again".to_owned(),
+            };
         }
 
         CharacterResult {
@@ -277,7 +327,11 @@ impl CharacterStore {
             || req.shoes_drawable.is_some()
             || req.shoes_texture.is_some()
             || req.accessories_drawable.is_some()
-            || req.accessories_texture.is_some();
+            || req.accessories_texture.is_some()
+            || req.hat.is_some()
+            || req.glasses.is_some()
+            || req.undershirt.is_some()
+            || req.outfit.is_some();
 
         match req.kind {
             ShopKind::Clothing if has_barber_edits => {
@@ -333,6 +387,18 @@ impl CharacterStore {
                 if let Some(v) = req.accessories_texture {
                     rec.appearance.accessories_texture = v;
                 }
+                if let Some(v) = req.hat {
+                    rec.appearance.hat = v;
+                }
+                if let Some(v) = req.glasses {
+                    rec.appearance.glasses = v;
+                }
+                if let Some(v) = req.undershirt {
+                    rec.appearance.undershirt = v;
+                }
+                if let Some(v) = req.outfit {
+                    rec.appearance.outfit = v;
+                }
             }
             ShopKind::Barber => {
                 if let Some(v) = req.hair_style {
@@ -348,7 +414,16 @@ impl CharacterStore {
         }
         let updated = rec.appearance.clone();
         if let Err(err) = self.save() {
-            tracing::warn!(%err, "failed to persist characters.json after shop edit");
+            if let Some(rec) = self.records.get_mut(&key) {
+                rec.appearance = existing_snapshot.clone();
+            }
+            tracing::error!(%err, "failed to persist characters.json after shop edit; undone");
+            return CharacterResult {
+                accepted: false,
+                locked: true,
+                appearance: Some(existing_snapshot),
+                reason: "the change could not be saved; try again".to_owned(),
+            };
         }
 
         CharacterResult {
@@ -359,27 +434,99 @@ impl CharacterStore {
         }
     }
 
+    /// Applies a server script's appearance change (`SetPlayerAppearance`). Unlike shop edits there
+    /// is no zone check: server scripts are trusted. The player must already have a character.
+    pub fn apply_script_appearance(
+        &mut self,
+        cta_id: &str,
+        patch: &AppearancePatch,
+    ) -> CharacterResult {
+        let key = normalize_id(cta_id);
+        let Some(rec) = self.records.get_mut(&key) else {
+            return CharacterResult {
+                accepted: false,
+                locked: false,
+                appearance: None,
+                reason: "player has no character yet".to_owned(),
+            };
+        };
+        let before = rec.appearance.clone();
+        let app = &mut rec.appearance;
+        if let Some(v) = patch.ped_model.filter(|m| *m != 0) {
+            // An outfit belongs to one model: a new model starts in its own default outfit.
+            if app.ped_model != v {
+                app.outfit = 0;
+            }
+            app.ped_model = v;
+        }
+        if let Some(v) = patch.hair_style {
+            app.hair_style = v;
+        }
+        if let Some(v) = patch.hair_color {
+            app.hair_color = v;
+        }
+        if let Some(v) = patch.beard_style {
+            app.beard_style = v;
+        }
+        // The eyebrow item travels in the top texture byte (see the client wardrobe packing).
+        if let Some(v) = patch.eyebrows {
+            app.top_texture = v;
+        }
+        if let Some(v) = patch.top {
+            app.top_drawable = v;
+        }
+        if let Some(v) = patch.pants {
+            app.pants_drawable = v;
+        }
+        if let Some(v) = patch.shoes {
+            app.shoes_drawable = v;
+        }
+        if let Some(v) = patch.accessories {
+            app.accessories_drawable = v;
+        }
+        if let Some(v) = patch.hat {
+            app.hat = v;
+        }
+        if let Some(v) = patch.glasses {
+            app.glasses = v;
+        }
+        if let Some(v) = patch.undershirt {
+            app.undershirt = v;
+        }
+        let updated = app.clone();
+        let locked = rec.locked;
+        if let Err(err) = self.save() {
+            if let Some(rec) = self.records.get_mut(&key) {
+                rec.appearance = before.clone();
+            }
+            tracing::error!(
+                %err,
+                "failed to persist characters.json after script appearance edit; undone"
+            );
+            return CharacterResult {
+                accepted: false,
+                locked,
+                appearance: Some(before),
+                reason: "the change could not be saved".to_owned(),
+            };
+        }
+        CharacterResult {
+            accepted: true,
+            locked,
+            appearance: Some(updated),
+            reason: "appearance updated by a server script".to_owned(),
+        }
+    }
+
     /// Saves all characters atomically to `characters.json` when a persistence path is configured.
     pub fn save(&self) -> io::Result<()> {
         let Some(path) = &self.path else {
             return Ok(());
         };
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
+        if let Some(msg) = &self.save_blocked {
+            return Err(io::Error::other(msg.clone()));
         }
-        let json = self.to_json();
-        let tmp_path = path.with_extension("json.tmp");
-        fs::write(&tmp_path, json)?;
-        match fs::rename(&tmp_path, path) {
-            Ok(()) => Ok(()),
-            Err(err) if cfg!(windows) && path.exists() => {
-                fs::remove_file(path).map_err(|_| err)?;
-                fs::rename(&tmp_path, path)
-            }
-            Err(err) => Err(err),
-        }
+        atomic_write_file(path, self.to_json().as_bytes())
     }
 
     /// Serializes all character records as human-readable JSON (zero external JSON crate needed).
@@ -408,7 +555,11 @@ impl CharacterStore {
                     "    \"shoes_drawable\": {},\n",
                     "    \"shoes_texture\": {},\n",
                     "    \"accessories_drawable\": {},\n",
-                    "    \"accessories_texture\": {}\n",
+                    "    \"accessories_texture\": {},\n",
+                    "    \"hat\": {},\n",
+                    "    \"glasses\": {},\n",
+                    "    \"undershirt\": {},\n",
+                    "    \"outfit\": {}\n",
                     "  }}"
                 ),
                 escape_json(&rec.cta_id),
@@ -427,6 +578,10 @@ impl CharacterStore {
                 a.shoes_texture,
                 a.accessories_drawable,
                 a.accessories_texture,
+                a.hat,
+                a.glasses,
+                a.undershirt,
+                a.outfit,
             ));
         }
         out.push_str("\n]\n");
@@ -436,6 +591,184 @@ impl CharacterStore {
 
 fn normalize_id(cta_id: &str) -> String {
     cta_id.trim().to_ascii_lowercase()
+}
+
+/// Writes `bytes` to `path` so that `path` is never missing or half-written: the data goes to a
+/// temporary file next to it, is flushed to disk, and is then renamed over the old file in one
+/// step (`std::fs::rename` replaces an existing file atomically, on Windows too). The old file is
+/// never deleted first: if the rename keeps failing, it stays as it was and the error is returned.
+pub(crate) fn atomic_write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let res = (|| {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        // A virus scanner or backup tool can hold the old file open for a moment.
+        let mut attempt = 0;
+        loop {
+            match fs::rename(&tmp, path) {
+                Ok(()) => return Ok(()),
+                Err(err) if attempt >= 4 => return Err(err),
+                Err(_) => {
+                    attempt += 1;
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
+    })();
+    if res.is_err() && tmp.is_file() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
+}
+
+/// Copies a store file that failed to load to `<file>.damaged-<unix secs>` for recovery.
+pub(crate) fn preserve_damaged_file(path: &Path) -> Option<PathBuf> {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let mut copy = path.as_os_str().to_owned();
+    copy.push(format!(".damaged-{secs}"));
+    let copy = PathBuf::from(copy);
+    fs::copy(path, &copy).ok().map(|_| copy)
+}
+
+/// Checks that `text` is one complete JSON array of objects and returns how many objects it
+/// holds, so a truncated or damaged store file can never pass as a shorter one.
+pub(crate) fn json_object_array_len(text: &str) -> Result<usize, String> {
+    let bytes = text.trim_start_matches('\u{FEFF}').as_bytes();
+    let mut pos = 0;
+    let ws = |pos: &mut usize| {
+        while bytes.get(*pos).is_some_and(u8::is_ascii_whitespace) {
+            *pos += 1;
+        }
+    };
+    ws(&mut pos);
+    if bytes.get(pos) != Some(&b'[') {
+        return Err("the file is not a JSON array (empty or cut off?)".to_owned());
+    }
+    pos += 1;
+    let mut count = 0;
+    ws(&mut pos);
+    if bytes.get(pos) == Some(&b']') {
+        pos += 1;
+    } else {
+        loop {
+            ws(&mut pos);
+            if bytes.get(pos) != Some(&b'{') {
+                return Err(format!("expected an object at byte {pos}"));
+            }
+            skip_json_value(bytes, &mut pos, 0)?;
+            count += 1;
+            ws(&mut pos);
+            match bytes.get(pos) {
+                Some(b',') => pos += 1,
+                Some(b']') => {
+                    pos += 1;
+                    break;
+                }
+                _ => return Err(format!("expected ',' or ']' at byte {pos} (cut off?)")),
+            }
+        }
+    }
+    ws(&mut pos);
+    if pos != bytes.len() {
+        return Err(format!("unexpected data after the array at byte {pos}"));
+    }
+    Ok(count)
+}
+
+fn skip_json_value(bytes: &[u8], pos: &mut usize, depth: usize) -> Result<(), String> {
+    if depth > 32 {
+        return Err("JSON nested too deeply".to_owned());
+    }
+    let ws = |pos: &mut usize| {
+        while bytes.get(*pos).is_some_and(u8::is_ascii_whitespace) {
+            *pos += 1;
+        }
+    };
+    ws(pos);
+    match bytes.get(*pos) {
+        Some(b'{') | Some(b'[') => {
+            let (close, object) = if bytes[*pos] == b'{' {
+                (b'}', true)
+            } else {
+                (b']', false)
+            };
+            *pos += 1;
+            ws(pos);
+            if bytes.get(*pos) == Some(&close) {
+                *pos += 1;
+                return Ok(());
+            }
+            loop {
+                ws(pos);
+                if object {
+                    if bytes.get(*pos) != Some(&b'"') {
+                        return Err(format!("expected a key at byte {pos}"));
+                    }
+                    skip_json_value(bytes, pos, depth + 1)?;
+                    ws(pos);
+                    if bytes.get(*pos) != Some(&b':') {
+                        return Err(format!("expected ':' at byte {pos}"));
+                    }
+                    *pos += 1;
+                }
+                skip_json_value(bytes, pos, depth + 1)?;
+                ws(pos);
+                match bytes.get(*pos) {
+                    Some(b',') => *pos += 1,
+                    Some(c) if *c == close => {
+                        *pos += 1;
+                        return Ok(());
+                    }
+                    _ => return Err(format!("unterminated JSON container at byte {pos}")),
+                }
+            }
+        }
+        Some(b'"') => {
+            *pos += 1;
+            while let Some(&c) = bytes.get(*pos) {
+                *pos += 1;
+                match c {
+                    b'"' => return Ok(()),
+                    b'\\' => *pos += 1,
+                    _ => {}
+                }
+            }
+            Err("unterminated JSON string".to_owned())
+        }
+        Some(c) if c.is_ascii_digit() || *c == b'-' => {
+            let start = *pos;
+            while bytes.get(*pos).is_some_and(|c| {
+                c.is_ascii_digit() || matches!(c, b'-' | b'+' | b'.' | b'e' | b'E')
+            }) {
+                *pos += 1;
+            }
+            std::str::from_utf8(&bytes[start..*pos])
+                .ok()
+                .and_then(|s| s.parse::<f64>().ok())
+                .map(|_| ())
+                .ok_or_else(|| format!("bad JSON number at byte {start}"))
+        }
+        _ => {
+            for lit in [&b"true"[..], b"false", b"null"] {
+                if bytes[*pos..].starts_with(lit) {
+                    *pos += lit.len();
+                    return Ok(());
+                }
+            }
+            Err(format!("unexpected JSON at byte {pos}"))
+        }
+    }
 }
 
 #[inline]
@@ -483,7 +816,11 @@ fn unescape_json(s: &str) -> String {
     out
 }
 
-fn parse_characters_json(text: &str) -> Vec<CharacterRecord> {
+/// Parses the `characters.json` layout this module writes. The whole document must be valid,
+/// every object must become a record and every known value must parse; anything else is an
+/// error rather than a silently shorter store.
+fn parse_characters_json(text: &str) -> Result<Vec<CharacterRecord>, String> {
+    let objects = json_object_array_len(text)?;
     let mut out = Vec::new();
     let mut in_obj = false;
     let mut cur_id = String::new();
@@ -500,7 +837,10 @@ fn parse_characters_json(text: &str) -> Vec<CharacterRecord> {
             continue;
         }
         if line.starts_with('}') {
-            if in_obj && !cur_id.is_empty() {
+            if in_obj && cur_id.is_empty() {
+                return Err(format!("character record {} has no cta_id", out.len() + 1));
+            }
+            if in_obj {
                 out.push(CharacterRecord {
                     cta_id: normalize_id(&cur_id),
                     locked: cur_locked,
@@ -521,73 +861,78 @@ fn parse_characters_json(text: &str) -> Vec<CharacterRecord> {
         let val = v.trim();
         match key.as_str() {
             "cta_id" => cur_id = unquote_json(val),
-            "locked" => cur_locked = val == "true",
+            "locked" => {
+                cur_locked = match val {
+                    "true" => true,
+                    "false" => false,
+                    other => return Err(format!("bad value for locked: {other}")),
+                }
+            }
             "first_name" => cur_app.first_name = unquote_json(val),
             "last_name" => cur_app.last_name = unquote_json(val),
             "ped_model" => {
-                if let Ok(n) = val.parse::<u64>() {
-                    cur_app.ped_model = n;
-                }
+                cur_app.ped_model = parse_num::<u64>(&key, val)?;
             }
             "hair_style" => {
-                if let Ok(n) = val.parse::<u16>() {
-                    cur_app.hair_style = n;
-                }
+                cur_app.hair_style = parse_num::<u16>(&key, val)?;
             }
             "hair_color" => {
-                if let Ok(n) = val.parse::<u8>() {
-                    cur_app.hair_color = n;
-                }
+                cur_app.hair_color = parse_num::<u8>(&key, val)?;
             }
             "beard_style" => {
-                if let Ok(n) = val.parse::<u16>() {
-                    cur_app.beard_style = n;
-                }
+                cur_app.beard_style = parse_num::<u16>(&key, val)?;
             }
             "top_drawable" => {
-                if let Ok(n) = val.parse::<u16>() {
-                    cur_app.top_drawable = n;
-                }
+                cur_app.top_drawable = parse_num::<u16>(&key, val)?;
             }
             "top_texture" => {
-                if let Ok(n) = val.parse::<u8>() {
-                    cur_app.top_texture = n;
-                }
+                cur_app.top_texture = parse_num::<u8>(&key, val)?;
             }
             "pants_drawable" => {
-                if let Ok(n) = val.parse::<u16>() {
-                    cur_app.pants_drawable = n;
-                }
+                cur_app.pants_drawable = parse_num::<u16>(&key, val)?;
             }
             "pants_texture" => {
-                if let Ok(n) = val.parse::<u8>() {
-                    cur_app.pants_texture = n;
-                }
+                cur_app.pants_texture = parse_num::<u8>(&key, val)?;
             }
             "shoes_drawable" => {
-                if let Ok(n) = val.parse::<u16>() {
-                    cur_app.shoes_drawable = n;
-                }
+                cur_app.shoes_drawable = parse_num::<u16>(&key, val)?;
             }
             "shoes_texture" => {
-                if let Ok(n) = val.parse::<u8>() {
-                    cur_app.shoes_texture = n;
-                }
+                cur_app.shoes_texture = parse_num::<u8>(&key, val)?;
             }
             "accessories_drawable" => {
-                if let Ok(n) = val.parse::<u16>() {
-                    cur_app.accessories_drawable = n;
-                }
+                cur_app.accessories_drawable = parse_num::<u16>(&key, val)?;
             }
             "accessories_texture" => {
-                if let Ok(n) = val.parse::<u8>() {
-                    cur_app.accessories_texture = n;
-                }
+                cur_app.accessories_texture = parse_num::<u8>(&key, val)?;
+            }
+            "hat" => {
+                cur_app.hat = parse_num::<u16>(&key, val)?;
+            }
+            "glasses" => {
+                cur_app.glasses = parse_num::<u16>(&key, val)?;
+            }
+            "undershirt" => {
+                cur_app.undershirt = parse_num::<u16>(&key, val)?;
+            }
+            "outfit" => {
+                cur_app.outfit = parse_num::<u32>(&key, val)?;
             }
             _ => {}
         }
     }
-    out
+    if out.len() != objects {
+        return Err(format!(
+            "read {} of {objects} character records (unexpected layout)",
+            out.len()
+        ));
+    }
+    Ok(out)
+}
+
+fn parse_num<T: std::str::FromStr>(key: &str, val: &str) -> Result<T, String> {
+    val.parse()
+        .map_err(|_| format!("bad value for {key}: {val}"))
 }
 
 fn unquote_json(s: &str) -> String {
@@ -641,6 +986,10 @@ mod tests {
                 shoes_texture: 1,
                 accessories_drawable: 0,
                 accessories_texture: 0,
+                hat: 0,
+                glasses: 0,
+                undershirt: 0,
+                outfit: 0,
             },
         };
 
@@ -681,7 +1030,7 @@ mod tests {
         assert_eq!(app.first_name, "Alex");
 
         // 7. JSON round-trip preserves everything.
-        let parsed = parse_characters_json(&store.to_json());
+        let parsed = parse_characters_json(&store.to_json()).unwrap();
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].appearance, app);
     }
@@ -795,5 +1144,121 @@ mod tests {
         let reloaded = CharacterStore::load_or_empty(&tmp);
         assert!(reloaded.get(cta).is_some());
         let _ = fs::remove_file(&tmp);
+    }
+
+    fn sample_request() -> CharacterCreateRequest {
+        CharacterCreateRequest {
+            appearance: CharacterAppearance {
+                first_name: "Alex".to_owned(),
+                last_name: "Rivera".to_owned(),
+                ped_model: 0x1234_5678,
+                ..CharacterAppearance::default()
+            },
+        }
+    }
+
+    #[test]
+    fn failed_save_is_reported_and_keeps_the_old_file() {
+        let dir = std::env::temp_dir().join(format!("larp_chars_fail_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("characters.json");
+        let mut store = CharacterStore::load(&path).unwrap();
+        assert!(
+            store
+                .create_character("cta:first", &sample_request())
+                .accepted
+        );
+        let saved = fs::read_to_string(&path).unwrap();
+
+        // The temporary file cannot be created (a directory is in the way): the save fails.
+        fs::create_dir_all(dir.join("characters.json.tmp")).unwrap();
+        let res = store.create_character("cta:second", &sample_request());
+        assert!(
+            !res.accepted,
+            "an unsaved character must not be acknowledged"
+        );
+        assert!(
+            store.get("cta:second").is_none(),
+            "the unsaved change is undone"
+        );
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            saved,
+            "old file untouched"
+        );
+
+        // Once the disk works again, the same request succeeds.
+        fs::remove_dir_all(dir.join("characters.json.tmp")).unwrap();
+        assert!(
+            store
+                .create_character("cta:second", &sample_request())
+                .accepted
+        );
+        assert_eq!(CharacterStore::load(&path).unwrap().len(), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn damaged_file_is_never_loaded_as_empty_or_overwritten() {
+        let dir = std::env::temp_dir().join(format!("larp_chars_damaged_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("characters.json");
+        let mut store = CharacterStore::load(&path).unwrap();
+        assert!(
+            store
+                .create_character("cta:one", &sample_request())
+                .accepted
+        );
+        assert!(
+            store
+                .create_character("cta:two", &sample_request())
+                .accepted
+        );
+        let full = fs::read_to_string(&path).unwrap();
+
+        // Cut off in the middle of the second record, as a crash or full disk would leave it.
+        let cut = &full[..full.len() * 3 / 4];
+        fs::write(&path, cut).unwrap();
+        assert!(
+            CharacterStore::load(&path).is_err(),
+            "strict load refuses it"
+        );
+
+        let mut fallback = CharacterStore::load_or_empty(&path);
+        assert!(fallback.is_empty());
+        assert!(
+            !fallback
+                .create_character("cta:three", &sample_request())
+                .accepted
+        );
+        assert!(
+            fallback.save().is_err(),
+            "saving over the damaged file is refused"
+        );
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            cut,
+            "damaged file kept as is"
+        );
+        let copies = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".damaged-"))
+            .count();
+        assert_eq!(copies, 1, "a copy of the damaged file is kept for recovery");
+
+        // A value that does not parse is damage too, not a default.
+        fs::write(
+            &path,
+            full.replacen("\"hair_style\": 0", "\"hair_style\": x", 1),
+        )
+        .unwrap();
+        assert!(CharacterStore::load(&path).is_err());
+        // A missing file is a first run.
+        fs::remove_file(&path).unwrap();
+        assert!(CharacterStore::load(&path).unwrap().is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -130,7 +130,9 @@ impl AppDataLayout {
             return Some(Self::from_root(PathBuf::from(root)));
         }
         if let Some(lad) = local_appdata.map(str::trim).filter(|s| !s.is_empty()) {
-            return Some(Self::from_root(PathBuf::from(lad).join(APPDATA_ROOT_SUBDIR)));
+            return Some(Self::from_root(
+                PathBuf::from(lad).join(APPDATA_ROOT_SUBDIR),
+            ));
         }
         if let Some(ad) = appdata.map(str::trim).filter(|s| !s.is_empty()) {
             return Some(Self::from_root(PathBuf::from(ad).join(APPDATA_ROOT_SUBDIR)));
@@ -321,8 +323,9 @@ pub fn read_appdata_launcher_config(
             "launcher-config.json exceeds maximum allowed size".to_owned(),
         ));
     }
-    let raw = String::from_utf8(raw_bytes)
-        .map_err(|_| InstallerError::Manifest("launcher-config.json is not valid UTF-8".to_owned()))?;
+    let raw = String::from_utf8(raw_bytes).map_err(|_| {
+        InstallerError::Manifest("launcher-config.json is not valid UTF-8".to_owned())
+    })?;
     let fields = parse_flat_json_strings(&raw)?;
 
     let mut cfg = AppDataLauncherConfig::default();
@@ -360,7 +363,11 @@ pub fn write_appdata_launcher_config(
     let json = format!(
         "{{\n  \"target_runtime_dir\": \"{}\",\n  \"auto_update_on_launch\": \"{}\",\n  \"series_s_mode\": \"{}\"\n}}\n",
         escape_json(&target_str),
-        if cfg.auto_update_on_launch { "true" } else { "false" },
+        if cfg.auto_update_on_launch {
+            "true"
+        } else {
+            "false"
+        },
         if cfg.series_s_mode { "true" } else { "false" },
     );
     atomic_write(&path, json.as_bytes())?;
@@ -553,7 +560,9 @@ pub fn build_appdata_shortcut_specs(
         && let Some(programs) = start_menu_programs_dir
     {
         specs.push(make_spec(
-            programs.join(START_MENU_SUBDIR).join(PLAY_SHORTCUT_FILENAME),
+            programs
+                .join(START_MENU_SUBDIR)
+                .join(PLAY_SHORTCUT_FILENAME),
         ));
     }
     specs

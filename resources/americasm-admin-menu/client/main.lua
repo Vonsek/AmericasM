@@ -119,7 +119,7 @@ local function toggleAdminMenu()
 end
 
 RegisterKeyMapping("+cta_admin_menu", "Toggle Staff Admin Menu", "keyboard", AdminMenuConfig.toggleKey)
-RegisterKeyMapping("+americasm_admin_panel", "Open Staff Admin Panel (F10)", "keyboard", "F10")
+RegisterKeyMapping("+americasm_admin_panel", "Open Staff Admin Panel", "keyboard", "END")
 
 RegisterCommand("+cta_admin_menu", function(_src, _args)
     toggleAdminMenu()
@@ -172,6 +172,6 @@ end)
 AddEventHandler("onResourceStart", function(resName)
     if resName == "americasm-admin-menu" then
         registerAdminContexts()
-        print("americasm-admin-menu client v2 ready (F9/F10 Flat Industrial NUI, server-enforced ACE)")
+        print("americasm-admin-menu client v2 ready (Home/End Flat Industrial NUI, server-enforced ACE)")
     end
 end)

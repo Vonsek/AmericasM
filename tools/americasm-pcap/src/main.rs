@@ -78,7 +78,7 @@ fn main() -> ExitCode {
                     } else {
                         println!(
                             "americasm-pcap self-test: {} (jitter={}ms, loss={:.2}%, sent={}, delivered={}, dropped={})",
-                            if report.passed { "PASS" } else { "FAIL" },
+                            report.verdict(),
                             report.jitter_ms,
                             report.drop_rate_pct,
                             report.total_sent,
@@ -116,7 +116,7 @@ fn main() -> ExitCode {
                     println!(
                         "americasm-pcap replay {}: {} (delivered={}/{}, dropped={}, max_pos_err={:.4} m, max_ang_err={:.5} rad)",
                         path.display(),
-                        if report.passed { "PASS" } else { "FAIL" },
+                        report.verdict(),
                         report.delivered,
                         report.total_sent,
                         report.dropped_frames,

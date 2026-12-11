@@ -195,7 +195,7 @@ impl DeltaPos16 {
                 return Ok(Self::FullAbsolute(pos));
             }
             let scaled = (d * 1000.0).round();
-            if scaled < -32000.0 || scaled > 32000.0 {
+            if !(-32000.0..=32000.0).contains(&scaled) {
                 return Ok(Self::FullAbsolute(pos));
             }
             mm[i] = scaled as i16;
@@ -786,7 +786,11 @@ mod tests {
 
         // Exact ±32.0 m boundary stays compact.
         let boundary = [anchor[0] + 32.0, anchor[1] - 32.0, anchor[2] + 0.0];
-        assert!(DeltaPos16::from_anchor(boundary, anchor).unwrap().is_delta());
+        assert!(
+            DeltaPos16::from_anchor(boundary, anchor)
+                .unwrap()
+                .is_delta()
+        );
 
         // Out-of-range (> 32.0 m) cleanly falls back to full float.
         let far = [anchor[0] + 32.5, anchor[1], anchor[2]];
@@ -823,7 +827,11 @@ mod tests {
 
             // Every single entity moves, rotates, and adjusts velocity in the tick.
             let dt = 1.0 / 30.0;
-            let new_vel = [3.0 + (fi * 0.1).sin() * 0.4, -1.5 + (fi * 0.2).cos() * 0.3, 0.05];
+            let new_vel = [
+                3.0 + (fi * 0.1).sin() * 0.4,
+                -1.5 + (fi * 0.2).cos() * 0.3,
+                0.05,
+            ];
             let new_pos = [
                 base_pos[0] + new_vel[0] * dt,
                 base_pos[1] + new_vel[1] * dt,

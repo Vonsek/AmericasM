@@ -60,7 +60,10 @@ fn appdata_layout_resolve_env_precedence_and_canonical_paths() {
         Some("/home/alice"),
     )
     .expect("resolve override");
-    assert_eq!(override_layout.root, PathBuf::from(r"D:\CustomAppData\AmericasM"));
+    assert_eq!(
+        override_layout.root,
+        PathBuf::from(r"D:\CustomAppData\AmericasM")
+    );
     assert_eq!(
         override_layout.app_exe_path(),
         PathBuf::from(r"D:\CustomAppData\AmericasM\AmericasM.app\AmericasM.exe")
@@ -149,7 +152,11 @@ fn bootstrap_single_exe_appdata_migrates_legacy_and_leaves_sp_untouched() {
     // Seed legacy `<target>\data-mp\` user files.
     let legacy_data_mp = runtime.join(DATA_MP_SUBDIR);
     fs::create_dir_all(&legacy_data_mp).unwrap();
-    fs::write(legacy_data_mp.join("known_servers.json"), b"{\"servers\":[]}").unwrap();
+    fs::write(
+        legacy_data_mp.join("known_servers.json"),
+        b"{\"servers\":[]}",
+    )
+    .unwrap();
     fs::write(legacy_data_mp.join("keybinds.json"), b"{\"bindings\":[]}").unwrap();
     fs::write(legacy_data_mp.join("identity.key"), b"ED25519-TEST-KEY").unwrap();
 
@@ -167,7 +174,10 @@ fn bootstrap_single_exe_appdata_migrates_legacy_and_leaves_sp_untouched() {
         .expect("bootstrap single-exe appdata");
     assert!(report.copied_exe);
     assert!(!report.skipped_same_exe);
-    assert_eq!(report.persisted_target_dir.as_deref(), Some(runtime.as_path()));
+    assert_eq!(
+        report.persisted_target_dir.as_deref(),
+        Some(runtime.as_path())
+    );
     assert_eq!(
         report.migrated_files,
         vec![
@@ -210,7 +220,12 @@ fn bootstrap_single_exe_appdata_migrates_legacy_and_leaves_sp_untouched() {
             .command_value
             .contains(&layout.app_exe_path().to_string_lossy().into_owned())
     );
-    assert!(report.protocol_spec.command_value.ends_with("--connect-uri \"%1\""));
+    assert!(
+        report
+            .protocol_spec
+            .command_value
+            .ends_with("--connect-uri \"%1\"")
+    );
 
     // Persisted `launcher-config.json` resolves `target_runtime_dir`.
     let cfg = read_appdata_launcher_config(&layout).unwrap();
@@ -226,7 +241,10 @@ fn bootstrap_single_exe_appdata_migrates_legacy_and_leaves_sp_untouched() {
     assert!(status.known_servers_present);
     assert!(status.keybinds_present);
     assert!(status.identity_key_present);
-    assert_eq!(status.target_runtime_dir.as_deref(), Some(runtime.as_path()));
+    assert_eq!(
+        status.target_runtime_dir.as_deref(),
+        Some(runtime.as_path())
+    );
 
     // Running again from `AmericasM.app\AmericasM.exe` skips self-copy and never overwrites AppData files.
     fs::write(layout.known_servers_path(), b"{\"servers\":[\"newer\"]}").unwrap();
@@ -243,8 +261,14 @@ fn bootstrap_single_exe_appdata_migrates_legacy_and_leaves_sp_untouched() {
     // Proof: SP `data\`, `options.ini`, and `controls.ini` are 100% untouched.
     let sp_hash_after = hash_directory_tree_blake3(&runtime.join(SP_DATA_SUBDIR)).unwrap();
     assert_eq!(sp_hash_before, sp_hash_after);
-    assert_eq!(fs::read(runtime.join("options.ini")).unwrap(), options_before);
-    assert_eq!(fs::read(runtime.join("controls.ini")).unwrap(), controls_before);
+    assert_eq!(
+        fs::read(runtime.join("options.ini")).unwrap(),
+        options_before
+    );
+    assert_eq!(
+        fs::read(runtime.join("controls.ini")).unwrap(),
+        controls_before
+    );
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -281,7 +305,9 @@ fn appdata_launcher_config_persistence_and_hub_shortcuts() {
     assert_eq!(specs[0].link_path, desktop.join(PLAY_SHORTCUT_FILENAME));
     assert_eq!(
         specs[1].link_path,
-        programs.join(START_MENU_SUBDIR).join(PLAY_SHORTCUT_FILENAME)
+        programs
+            .join(START_MENU_SUBDIR)
+            .join(PLAY_SHORTCUT_FILENAME)
     );
 
     let _ = fs::remove_dir_all(&root);
@@ -351,8 +377,14 @@ fn appdata_launch_spec_and_prepare_dirs_share_cache_and_copy_settings_once_witho
     // SP `data\`, `options.ini`, and `controls.ini` remain 100% untouched.
     let sp_hash_after = hash_directory_tree_blake3(&runtime.join(SP_DATA_SUBDIR)).unwrap();
     assert_eq!(sp_hash_before, sp_hash_after);
-    assert_eq!(fs::read(runtime.join("options.ini")).unwrap(), options_before);
-    assert_eq!(fs::read(runtime.join("controls.ini")).unwrap(), controls_before);
+    assert_eq!(
+        fs::read(runtime.join("options.ini")).unwrap(),
+        options_before
+    );
+    assert_eq!(
+        fs::read(runtime.join("controls.ini")).unwrap(),
+        controls_before
+    );
 
     let _ = fs::remove_dir_all(&root);
 }

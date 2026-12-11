@@ -266,6 +266,6 @@ AddEventHandler("onResourceStart", function(resName)
                 }
             end)
         end
-        print("americasm-admin-menu v2 ready (/noclip, /spectate, /tpwp, /heal, /admindv, /car, F9/F10 NUI menu)")
+        print("americasm-admin-menu v2 ready (/noclip, /spectate, /tpwp, /heal, /admindv, /car, Home/End NUI menu)")
     end
 end)

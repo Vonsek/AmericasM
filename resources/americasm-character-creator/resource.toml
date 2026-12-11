@@ -3,7 +3,7 @@ api_version = 2
 name = "americasm-character-creator"
 version = "2.0.0"
 author = "AmericasM Core"
-description = "RP-locked Character Creator with solo routing-bucket isolation, SQLite one-time starter grants & Flat Industrial NUI dialog"
+description = "First-join character creator (name, ped, appearance) in a private routing bucket, with one-time starter grants and an appearance lock after creation"
 dependencies = ["americasm-lib"]
 
 [capabilities]

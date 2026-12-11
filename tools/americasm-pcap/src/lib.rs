@@ -585,6 +585,10 @@ impl Default for ReplayConfig {
 #[derive(Clone, Debug)]
 pub struct ReplayReport {
     pub passed: bool,
+    /// `true` when too few interpolation windows were measured to say anything (not a PASS).
+    pub insufficient_evidence: bool,
+    /// Number of 3-sample interpolation windows actually measured.
+    pub windows_measured: u32,
     pub tick_rate_hz: u16,
     pub total_sent: u32,
     pub delivered: u32,
@@ -599,10 +603,22 @@ pub struct ReplayReport {
 }
 
 impl ReplayReport {
+    /// `PASS`, `FAIL`, or `INSUFFICIENT` (no/too few measured windows: unusable as evidence).
+    pub fn verdict(&self) -> &'static str {
+        if self.insufficient_evidence {
+            "INSUFFICIENT"
+        } else if self.passed {
+            "PASS"
+        } else {
+            "FAIL"
+        }
+    }
+
     pub fn to_json(&self) -> String {
         format!(
-            "{{\"verdict\":\"{}\",\"tick_rate_hz\":{},\"total_sent\":{},\"delivered\":{},\"dropped_frames\":{},\"drop_rate_pct\":{:.3},\"jitter_ms\":{},\"max_pos_error_m\":{:.6},\"p95_pos_error_m\":{:.6},\"max_ang_error_rad\":{:.6},\"max_rewind_pos_error_m\":{:.6},\"ampcap_bytes\":{}}}",
-            if self.passed { "PASS" } else { "FAIL" },
+            "{{\"verdict\":\"{}\",\"windows_measured\":{},\"tick_rate_hz\":{},\"total_sent\":{},\"delivered\":{},\"dropped_frames\":{},\"drop_rate_pct\":{:.3},\"jitter_ms\":{},\"max_pos_error_m\":{:.6},\"p95_pos_error_m\":{:.6},\"max_ang_error_rad\":{:.6},\"max_rewind_pos_error_m\":{:.6},\"ampcap_bytes\":{}}}",
+            self.verdict(),
+            self.windows_measured,
             self.tick_rate_hz,
             self.total_sent,
             self.delivered,
@@ -805,6 +821,8 @@ pub fn run_self_test(cfg: ReplayConfig) -> Result<ReplayReport, PcapError> {
 
     Ok(ReplayReport {
         passed,
+        insufficient_evidence: pos_errors.is_empty(),
+        windows_measured: pos_errors.len() as u32,
         tick_rate_hz,
         total_sent,
         delivered,
@@ -824,43 +842,58 @@ pub fn run_self_test(cfg: ReplayConfig) -> Result<ReplayReport, PcapError> {
 /// Reconstructs per-slot transform continuity, detects dropped tick gaps, and measures
 /// Hermite/SLERP prediction residuals across consecutive captured samples.
 pub fn analyze_ampcap(file: &PcapFile) -> Result<ReplayReport, PcapError> {
-    let mut history = LagCompHistory::new(256);
-    let mut samples = Vec::new();
-    let mut min_tick = u32::MAX;
-    let mut max_tick = 0u32;
-
+    // A server capture holds every player's frames interleaved: replay each player's track on
+    // its own, or neighbouring samples from different players look like 40 m teleports.
+    let mut tracks: std::collections::BTreeMap<u16, Vec<TransformSample>> =
+        std::collections::BTreeMap::new();
     for rec in &file.records {
         if (rec.flags & PCAP_FLAG_TRANSFORM_SAMPLE) != 0 {
             let s = TransformSample::decode(rec.tick, &rec.payload)?;
-            min_tick = min_tick.min(rec.tick);
-            max_tick = max_tick.max(rec.tick);
-            samples.push(s);
+            tracks.entry(rec.anon_slot_id).or_default().push(s);
         }
     }
-    samples.sort_by_key(|s| s.server_time_us);
 
     let mut pos_errors = Vec::new();
     let mut max_pos_err = 0.0f32;
     let mut max_ang_err = 0.0f32;
+    let mut delivered = 0u32;
+    let mut total_sent = 0u64;
+    let mut unmeasured_tracks = 0usize;
 
-    // Leave-one-out interpolation check across interior samples.
-    for s in &samples {
-        history.push(*s);
-    }
-    for win in samples.windows(3) {
-        let s0 = &win[0];
-        let mid = &win[1];
-        let s2 = &win[2];
-        let span_us = s2.server_time_us.saturating_sub(s0.server_time_us).max(1);
-        let dt_secs = span_us as f32 / 1_000_000.0;
-        let alpha = (mid.server_time_us.saturating_sub(s0.server_time_us)) as f32 / span_us as f32;
-        let pred_pos = hermite_pos(s0.pos, s0.vel, s2.pos, s2.vel, dt_secs, alpha);
-        let pred_quat = slerp_quat(s0.quat, s2.quat, alpha);
-        let perr = vec3_dist(pred_pos, mid.pos);
-        let aerr = quat_angular_error_rad(pred_quat, mid.quat);
-        pos_errors.push(perr);
-        max_pos_err = max_pos_err.max(perr);
-        max_ang_err = max_ang_err.max(aerr);
+    for samples in tracks.values_mut() {
+        samples.sort_by_key(|s| s.server_time_us);
+        samples.dedup_by_key(|s| s.server_time_us);
+        delivered = delivered.saturating_add(samples.len() as u32);
+        // Wrap-aware tick span from the first to the last sample in time order (u64 so the
+        // +1 can never overflow); a backwards jump falls back to the sample count.
+        let span = match (samples.first(), samples.last()) {
+            (Some(first), Some(last)) => {
+                let d = last.tick.wrapping_sub(first.tick) as i32;
+                if d >= 0 { d as u64 + 1 } else { 0 }
+            }
+            _ => 0,
+        };
+        total_sent += span.max(samples.len() as u64);
+        if samples.len() < 3 {
+            unmeasured_tracks += 1;
+        }
+        // Leave-one-out interpolation check across interior samples of this player.
+        for win in samples.windows(3) {
+            let s0 = &win[0];
+            let mid = &win[1];
+            let s2 = &win[2];
+            let span_us = s2.server_time_us.saturating_sub(s0.server_time_us).max(1);
+            let dt_secs = span_us as f32 / 1_000_000.0;
+            let alpha =
+                (mid.server_time_us.saturating_sub(s0.server_time_us)) as f32 / span_us as f32;
+            let pred_pos = hermite_pos(s0.pos, s0.vel, s2.pos, s2.vel, dt_secs, alpha);
+            let pred_quat = slerp_quat(s0.quat, s2.quat, alpha);
+            let perr = vec3_dist(pred_pos, mid.pos);
+            let aerr = quat_angular_error_rad(pred_quat, mid.quat);
+            pos_errors.push(perr);
+            max_pos_err = max_pos_err.max(perr);
+            max_ang_err = max_ang_err.max(aerr);
+        }
     }
 
     pos_errors.sort_by(|a, b| a.total_cmp(b));
@@ -870,12 +903,7 @@ pub fn analyze_ampcap(file: &PcapFile) -> Result<ReplayReport, PcapError> {
         pos_errors[((pos_errors.len() - 1) * 95) / 100]
     };
 
-    let delivered = samples.len() as u32;
-    let total_sent = if delivered > 0 && max_tick >= min_tick {
-        max_tick - min_tick + 1
-    } else {
-        delivered
-    };
+    let total_sent = u32::try_from(total_sent).unwrap_or(u32::MAX);
     let dropped_frames = total_sent.saturating_sub(delivered);
     let drop_rate_pct = if total_sent > 0 {
         (dropped_frames as f32 / total_sent as f32) * 100.0
@@ -886,8 +914,13 @@ pub fn analyze_ampcap(file: &PcapFile) -> Result<ReplayReport, PcapError> {
     let mut wire = Vec::new();
     write_ampcap(file, &mut wire)?;
 
+    // Every captured actor needs at least one measured window, otherwise a zero error means
+    // "nothing was measured", not "no stutter".
+    let insufficient_evidence = pos_errors.is_empty() || unmeasured_tracks > 0;
     Ok(ReplayReport {
-        passed: delivered > 0 && max_pos_err < 0.5 && max_ang_err < 0.1,
+        passed: !insufficient_evidence && max_pos_err < 0.5 && max_ang_err < 0.1,
+        insufficient_evidence,
+        windows_measured: pos_errors.len() as u32,
         tick_rate_hz: file.tick_rate_hz,
         total_sent,
         delivered,
@@ -970,5 +1003,63 @@ mod tests {
         // Determinism check: identical seed produces byte-identical report JSON.
         let report2 = run_self_test(ReplayConfig::default()).unwrap();
         assert_eq!(report.to_json(), report2.to_json());
+    }
+
+    fn capture_of(samples: &[(u64, u32)]) -> PcapFile {
+        let records = samples
+            .iter()
+            .map(|&(t, tick)| {
+                let sample = TransformSample {
+                    server_time_us: t,
+                    tick,
+                    pos: [0.0; 3],
+                    vel: [0.0; 3],
+                    quat: [0.0, 0.0, 0.0, 1.0],
+                };
+                PcapRecord {
+                    timestamp_us: t,
+                    tick,
+                    anon_slot_id: 1,
+                    direction: PcapDirection::ServerToClient,
+                    flags: PCAP_FLAG_TRANSFORM_SAMPLE,
+                    payload: sample.encode().unwrap().to_vec(),
+                }
+            })
+            .collect();
+        PcapFile {
+            version: AMPCAP_VERSION,
+            tick_rate_hz: 30,
+            start_mono_us: 0,
+            records,
+        }
+    }
+
+    #[test]
+    fn replay_with_too_few_samples_is_insufficient_not_pass() {
+        for n in [1usize, 2] {
+            let pts: Vec<(u64, u32)> = (0..n).map(|i| (i as u64 * 33_333_000, i as u32 * 1_000)).collect();
+            let report = analyze_ampcap(&capture_of(&pts)).unwrap();
+            assert!(report.insufficient_evidence, "n={n}");
+            assert!(!report.passed, "n={n}");
+            assert_eq!(report.verdict(), "INSUFFICIENT");
+            assert_eq!(report.windows_measured, 0);
+        }
+        let pts: Vec<(u64, u32)> = (0..5).map(|i| (i as u64 * 33_333, i as u32)).collect();
+        let ok = analyze_ampcap(&capture_of(&pts)).unwrap();
+        assert!(!ok.insufficient_evidence);
+        assert_eq!(ok.windows_measured, 3);
+        assert_eq!(ok.verdict(), "PASS");
+    }
+
+    #[test]
+    fn tick_span_does_not_overflow_at_u32_wrap() {
+        // Ticks u32::MAX then 0 (rollover), then a reversed order, then the extreme spread.
+        let wrapped = analyze_ampcap(&capture_of(&[(0, u32::MAX), (33_333, 0)])).unwrap();
+        assert_eq!(wrapped.total_sent, 2);
+        assert_eq!(wrapped.dropped_frames, 0);
+        let spread = analyze_ampcap(&capture_of(&[(0, 0), (33_333, u32::MAX)])).unwrap();
+        assert_eq!(spread.total_sent, 2);
+        let long = analyze_ampcap(&capture_of(&[(0, 0), (33_333, 0x7FFF_FFFF)])).unwrap();
+        assert_eq!(long.total_sent, 0x8000_0000);
     }
 }

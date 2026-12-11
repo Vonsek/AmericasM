@@ -8,7 +8,10 @@
 //! - Endpoints: `GET /v1/status`, `GET /v1/players`, `GET /v1/resources`, `GET /v1/audit`,
 //!   `GET /v1/bans`, `GET /v1/switches`, `POST /v1/kick`, `POST /v1/ban`, `POST /v1/unban`,
 //!   `POST /v1/announce`, `POST /v1/console`, `POST /v1/switches`, `POST /v1/resource/start`,
-//!   `POST /v1/resource/stop`, `POST /v1/resource/restart`.
+//!   `POST /v1/resource/stop`, `POST /v1/resource/restart`, `POST /v1/resources/upload`.
+//! - Resource pack upload is the only route allowed a body above 4 KiB: the larger cap
+//!   ([`MAX_UPLOAD_BYTES`]) and longer deadline are granted only after the Bearer token, Host
+//!   and Origin were verified from the headers, and only one upload may be in flight at a time.
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -45,6 +48,46 @@ pub const MAX_PENDING_ADMIN_CONNS: usize = 16;
 
 /// Connection deadline preventing stalled Slowloris sockets from lingering.
 const CONN_DEADLINE: Duration = Duration::from_secs(2);
+
+/// Maximum resource pack upload body (`POST /v1/resources/upload`, 64 MiB).
+pub const MAX_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
+
+/// Deadline for an authenticated resource pack upload connection.
+const UPLOAD_DEADLINE: Duration = Duration::from_secs(120);
+
+/// Maximum number of files in one uploaded resource pack.
+pub const MAX_UPLOAD_FILES: usize = 4096;
+
+/// Maximum relative path length (bytes) of one uploaded file.
+const MAX_UPLOAD_PATH_LEN: usize = 240;
+
+/// Maximum directory depth of one uploaded file.
+const MAX_UPLOAD_PATH_DEPTH: usize = 16;
+
+/// File extensions a resource pack may never contain (native code / shell scripts).
+const BLOCKED_UPLOAD_EXTENSIONS: &[&str] = &[
+    "exe", "dll", "asi", "sys", "drv", "ocx", "cpl", "scr", "com", "msi", "msp", "bat", "cmd",
+    "ps1", "psm1", "vbs", "vbe", "wsf", "wsh", "hta", "lnk", "reg", "jar", "so", "dylib", "sh",
+];
+
+/// API route for resource pack uploads.
+const UPLOAD_ROUTE: &str = "/v1/resources/upload";
+
+/// One file of an uploaded resource pack (path already validated and normalized).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UploadedFile {
+    pub rel_path: String,
+    pub data: Vec<u8>,
+}
+
+/// Parsed `POST /v1/resources/upload` body (`AMPACK1` framing).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct UploadedPack {
+    pub name: String,
+    pub overwrite: bool,
+    pub start: bool,
+    pub files: Vec<UploadedFile>,
+}
 
 /// Partial update payload for `POST /v1/switches` (only supplied booleans are changed).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -213,27 +256,65 @@ pub enum AdminApiRequest {
     AntiCheat,
     OneSync,
     Backup,
-    Logs { since: u64, limit: usize },
+    Logs {
+        since: u64,
+        limit: usize,
+    },
     GetSetup,
-    SaveSetup { patch: SetupWizardPatch },
+    SaveSetup {
+        patch: SetupWizardPatch,
+    },
     GetLoadingScreen,
-    SetLoadingScreen { patch: LoadingScreenPatch },
-    Audit { limit: usize },
+    SetLoadingScreen {
+        patch: LoadingScreenPatch,
+    },
+    Audit {
+        limit: usize,
+    },
     Bans,
     GetSwitches,
-    SetSwitches { patch: SwitchesPatch },
+    SetSwitches {
+        patch: SwitchesPatch,
+    },
     GetWorldPolicy,
-    SetWorldPolicy { patch: WorldPolicyPatch },
+    SetWorldPolicy {
+        patch: WorldPolicyPatch,
+    },
     GetWhitelist,
-    SetWhitelist { patch: WhitelistPatch },
-    Kick { player_id: PlayerId, reason: String },
-    Ban { player_id: PlayerId, reason: String },
-    Unban { target: String },
-    Announce { message: String },
-    Console { command: String },
-    StartResource { resource: String },
-    StopResource { resource: String },
-    RestartResource { resource: String },
+    SetWhitelist {
+        patch: WhitelistPatch,
+    },
+    Kick {
+        player_id: PlayerId,
+        reason: String,
+    },
+    /// `minutes` set: the ban ends by itself after that time.
+    Ban {
+        player_id: PlayerId,
+        reason: String,
+        minutes: Option<u32>,
+    },
+    Unban {
+        target: String,
+    },
+    Announce {
+        message: String,
+    },
+    Console {
+        command: String,
+    },
+    StartResource {
+        resource: String,
+    },
+    StopResource {
+        resource: String,
+    },
+    RestartResource {
+        resource: String,
+    },
+    UploadResource {
+        pack: UploadedPack,
+    },
 }
 
 enum Phase {
@@ -251,6 +332,10 @@ struct PendingAdminConn {
     resp_written: usize,
     phase: Phase,
     deadline: Instant,
+    /// Read cap for this connection (raised only for an authenticated upload).
+    max_total: usize,
+    /// `true` once the headers of an authenticated upload were admitted.
+    upload: bool,
 }
 
 struct TrackedAdminBucket {
@@ -343,6 +428,8 @@ impl AdminHttpServer {
                         resp_written: 0,
                         phase: Phase::Reading,
                         deadline: now + CONN_DEADLINE,
+                        max_total: MAX_ADMIN_REQ_BYTES,
+                        upload: false,
                     });
                 }
                 Err(e)
@@ -367,13 +454,19 @@ impl AdminHttpServer {
             let mut ready = false;
 
             if matches!(self.pending[idx].phase, Phase::Reading) {
-                let mut tmp = [0u8; 1024];
+                let mut tmp = [0u8; 16 * 1024];
                 loop {
-                    let rem = MAX_ADMIN_REQ_BYTES.saturating_sub(self.pending[idx].req_buf.len());
+                    let rem = self.pending[idx]
+                        .max_total
+                        .saturating_sub(self.pending[idx].req_buf.len());
                     if rem == 0 {
-                        self.pending[idx].early_error_status =
-                            Some((413, r#"{"error":"payload too large"}"#));
-                        ready = true;
+                        if self.pending[idx].expected_total_len.is_some() {
+                            ready = true;
+                        } else {
+                            self.pending[idx].early_error_status =
+                                Some((413, r#"{"error":"payload too large"}"#));
+                            ready = true;
+                        }
                         break;
                     }
                     let cap = tmp.len().min(rem);
@@ -383,36 +476,37 @@ impl AdminHttpServer {
                             break;
                         }
                         Ok(n) => {
-                            let conn = &mut self.pending[idx];
-                            conn.req_buf.extend_from_slice(&tmp[..n]);
-                            if conn.expected_total_len.is_none()
-                                && let Some(hdr_end) =
-                                    conn.req_buf.windows(4).position(|w| w == b"\r\n\r\n")
+                            self.pending[idx].req_buf.extend_from_slice(&tmp[..n]);
+                            if self.pending[idx].expected_total_len.is_none()
+                                && let Some(hdr_end) = self.pending[idx]
+                                    .req_buf
+                                    .windows(4)
+                                    .position(|w| w == b"\r\n\r\n")
                             {
-                                match parse_content_length_strict(&conn.req_buf[..hdr_end]) {
-                                    Ok(cl) if cl > MAX_ADMIN_BODY_BYTES => {
-                                        conn.early_error_status =
-                                            Some((413, r#"{"error":"payload too large"}"#));
-                                        ready = true;
-                                        break;
-                                    }
+                                match parse_content_length_strict(
+                                    &self.pending[idx].req_buf[..hdr_end],
+                                ) {
                                     Ok(cl) => {
                                         let total = hdr_end.saturating_add(4).saturating_add(cl);
-                                        if total > MAX_ADMIN_REQ_BYTES {
-                                            conn.early_error_status =
-                                                Some((413, r#"{"error":"payload too large"}"#));
+                                        if (cl > MAX_ADMIN_BODY_BYTES
+                                            || total > MAX_ADMIN_REQ_BYTES)
+                                            && let Err(early) =
+                                                self.admit_upload(idx, hdr_end, cl, now)
+                                        {
+                                            self.pending[idx].early_error_status = Some(early);
                                             ready = true;
                                             break;
                                         }
-                                        conn.expected_total_len = Some(total);
+                                        self.pending[idx].expected_total_len = Some(total);
                                     }
                                     Err(msg) => {
-                                        conn.early_error_status = Some((400, msg));
+                                        self.pending[idx].early_error_status = Some((400, msg));
                                         ready = true;
                                         break;
                                     }
                                 }
                             }
+                            let conn = &self.pending[idx];
                             if let Some(target_len) = conn.expected_total_len
                                 && conn.req_buf.len() >= target_len
                             {
@@ -444,7 +538,8 @@ impl AdminHttpServer {
                     build_json_response(status, err_json)
                 } else {
                     let raw = std::mem::take(&mut self.pending[idx].req_buf);
-                    self.process_request(&raw, ip, now, &mut handler)
+                    let upload = self.pending[idx].upload;
+                    self.process_request(&raw, ip, now, upload, &mut handler)
                 };
                 self.pending[idx].resp_buf = resp;
                 self.pending[idx].resp_written = 0;
@@ -486,6 +581,66 @@ impl AdminHttpServer {
                 idx += 1;
             }
         }
+    }
+
+    /// Decides from the headers alone whether a request with a body above the normal 4 KiB cap
+    /// may continue: only an authenticated `POST /v1/resources/upload` from an allowed Host and
+    /// Origin, at most [`MAX_UPLOAD_BYTES`], with no other upload in flight.
+    fn admit_upload(
+        &mut self,
+        idx: usize,
+        hdr_end: usize,
+        content_length: usize,
+        now: Instant,
+    ) -> Result<(), (u16, &'static str)> {
+        const TOO_LARGE: (u16, &str) = (413, r#"{"error":"payload too large"}"#);
+        let ip = self.pending[idx].ip;
+        let Ok(headers) = std::str::from_utf8(&self.pending[idx].req_buf[..hdr_end]) else {
+            return Err((400, r#"{"error":"invalid UTF-8 headers"}"#));
+        };
+        let headers = headers.to_owned();
+        let mut first = headers.lines().next().unwrap_or("").split_whitespace();
+        let method = first.next().unwrap_or("");
+        let path = first.next().unwrap_or("").split('?').next().unwrap_or("");
+        if method != "POST" || path != UPLOAD_ROUTE {
+            return Err(TOO_LARGE);
+        }
+        if has_duplicate_security_header(&headers) {
+            return Err((400, r#"{"error":"duplicate security header"}"#));
+        }
+        if !is_allowed_admin_host(extract_header(&headers, "host"), self.local_addr) {
+            return Err((403, r#"{"error":"forbidden host"}"#));
+        }
+        if !is_allowed_admin_origin(extract_header(&headers, "origin"), self.local_addr) {
+            return Err((403, r#"{"error":"forbidden origin"}"#));
+        }
+        if self.is_auth_locked_out(ip, now) {
+            return Err((429, r#"{"error":"auth throttled"}"#));
+        }
+        let token = extract_bearer_token(&headers).unwrap_or("");
+        if !verify_token_hash_ct(&self.token_hash, token) {
+            let _ = self.record_auth_failure(ip, now);
+            return Err((401, r#"{"error":"unauthorized"}"#));
+        }
+        if content_length > MAX_UPLOAD_BYTES {
+            return Err(TOO_LARGE);
+        }
+        if self
+            .pending
+            .iter()
+            .enumerate()
+            .any(|(i, c)| i != idx && c.upload)
+        {
+            return Err((503, r#"{"error":"another upload is in progress"}"#));
+        }
+        let conn = &mut self.pending[idx];
+        let total = hdr_end + 4 + content_length;
+        conn.max_total = total;
+        conn.upload = true;
+        conn.deadline = now + UPLOAD_DEADLINE;
+        conn.req_buf
+            .reserve(total.saturating_sub(conn.req_buf.len()));
+        Ok(())
     }
 
     fn allow_ip(&mut self, ip: IpAddr, now: Instant) -> bool {
@@ -589,6 +744,7 @@ impl AdminHttpServer {
         raw: &[u8],
         ip: IpAddr,
         now: Instant,
+        upload_admitted: bool,
         handler: &mut F,
     ) -> Vec<u8>
     where
@@ -610,10 +766,14 @@ impl AdminHttpServer {
             return build_json_response(403, r#"{"error":"forbidden host"}"#);
         }
         let body_bytes = &raw[hdr_end + 4..];
-        if body_bytes.len() > MAX_ADMIN_BODY_BYTES {
+        if body_bytes.len() > MAX_ADMIN_BODY_BYTES && !upload_admitted {
             return build_json_response(413, r#"{"error":"payload too large"}"#);
         }
-        let body_str = std::str::from_utf8(body_bytes).unwrap_or("");
+        let body_str = if body_bytes.len() > MAX_ADMIN_BODY_BYTES {
+            ""
+        } else {
+            std::str::from_utf8(body_bytes).unwrap_or("")
+        };
 
         let Some(first_line) = header_str.lines().next() else {
             return build_json_response(400, r#"{"error":"empty request line"}"#);
@@ -644,13 +804,25 @@ impl AdminHttpServer {
         if self.serve_web_ui {
             match (method, path) {
                 ("GET", "/" | "/index.html") => {
-                    return build_static_response(200, "text/html; charset=utf-8", BUILTIN_PANEL_HTML);
+                    return build_static_response(
+                        200,
+                        "text/html; charset=utf-8",
+                        BUILTIN_PANEL_HTML,
+                    );
                 }
                 ("GET", "/setup") => {
-                    return build_static_response(200, "text/html; charset=utf-8", BUILTIN_SETUP_HTML);
+                    return build_static_response(
+                        200,
+                        "text/html; charset=utf-8",
+                        BUILTIN_SETUP_HTML,
+                    );
                 }
                 ("GET", "/panel.css") => {
-                    return build_static_response(200, "text/css; charset=utf-8", BUILTIN_PANEL_CSS);
+                    return build_static_response(
+                        200,
+                        "text/css; charset=utf-8",
+                        BUILTIN_PANEL_CSS,
+                    );
                 }
                 ("GET", "/panel.js") => {
                     return build_static_response(
@@ -671,7 +843,12 @@ impl AdminHttpServer {
         // Constant-time BLAKE3 bearer token verification on EVERY API request!
         let provided_token = extract_bearer_token(header_str).unwrap_or("");
         if !verify_token_hash_ct(&self.token_hash, provided_token) {
-            let _ = self.record_auth_failure(ip, now);
+            // Only a wrong token is a guess. A request with no token is refused without counting:
+            // any web page the admin opens can send those to 127.0.0.1 (no-cors fetch, CORS
+            // preflight), and counting them let a page lock the admin out of their own panel.
+            if !provided_token.is_empty() {
+                let _ = self.record_auth_failure(ip, now);
+            }
             return build_json_response(401, r#"{"error":"unauthorized"}"#);
         }
 
@@ -686,9 +863,7 @@ impl AdminHttpServer {
             ("GET", "/v1/onesync") => AdminApiRequest::OneSync,
             ("POST", "/v1/backup") => AdminApiRequest::Backup,
             ("GET", "/v1/logs") => {
-                let since = query
-                    .and_then(|q| parse_query_u64(q, "since"))
-                    .unwrap_or(0);
+                let since = query.and_then(|q| parse_query_u64(q, "since")).unwrap_or(0);
                 let limit = query
                     .and_then(|q| parse_query_usize(q, "limit"))
                     .unwrap_or(100)
@@ -776,9 +951,24 @@ impl AdminHttpServer {
                 };
                 let reason = parse_json_str(body_str, "reason")
                     .unwrap_or_else(|| "banned via admin API".to_owned());
+                let minutes = match find_json_field_value(body_str, "minutes") {
+                    None => None,
+                    Some(_) => match parse_json_u32(body_str, "minutes")
+                        .filter(|m| (1..=MAX_BAN_MINUTES).contains(m))
+                    {
+                        Some(m) => Some(m),
+                        None => {
+                            return build_json_response(
+                                400,
+                                r#"{"error":"minutes must be 1 to 525600 (one year)"}"#,
+                            );
+                        }
+                    },
+                };
                 AdminApiRequest::Ban {
                     player_id: PlayerId(pid),
                     reason,
+                    minutes,
                 }
             }
             ("POST", "/v1/unban") => {
@@ -853,6 +1043,15 @@ impl AdminHttpServer {
                 };
                 AdminApiRequest::RestartResource { resource }
             }
+            ("POST", UPLOAD_ROUTE) => match parse_upload_pack(body_bytes) {
+                Ok(pack) => AdminApiRequest::UploadResource { pack },
+                Err(msg) => {
+                    return build_json_response(
+                        400,
+                        &format!(r#"{{"error":"{}"}}"#, json_escape_min(&msg)),
+                    );
+                }
+            },
             _ => return build_json_response(404, r#"{"error":"not found"}"#),
         };
 
@@ -864,6 +1063,175 @@ impl AdminHttpServer {
             build_json_response(status, &body)
         }
     }
+}
+
+/// Minimal JSON string escaping for error messages built in this module.
+fn json_escape_min(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Validates one uploaded file path: relative, no `..`, no drive/UNC/absolute prefix, no control
+/// characters, bounded length and depth, and not a native-code or shell-script extension.
+pub fn validate_upload_path(raw: &str) -> Result<String, String> {
+    if raw.contains('\\') {
+        return Err(format!(
+            "unsafe path '{}': backslashes are not allowed",
+            raw.escape_debug()
+        ));
+    }
+    let norm = americasm_resources::validate_relative_path(raw)
+        .map_err(|_| format!("unsafe path '{}'", raw.escape_debug()))?;
+    if norm.len() > MAX_UPLOAD_PATH_LEN {
+        return Err(format!("path too long: '{}'", raw.escape_debug()));
+    }
+    if norm.split('/').count() > MAX_UPLOAD_PATH_DEPTH {
+        return Err(format!("path too deep: '{}'", raw.escape_debug()));
+    }
+    let file_name = norm.rsplit('/').next().unwrap_or("");
+    if let Some((_, ext)) = file_name.rsplit_once('.') {
+        let ext = ext.to_ascii_lowercase();
+        if BLOCKED_UPLOAD_EXTENSIONS.contains(&ext.as_str()) {
+            return Err(format!(
+                "file type .{ext} is not allowed in a resource: '{norm}'"
+            ));
+        }
+    }
+    Ok(norm)
+}
+
+/// Parses an `AMPACK1` resource pack upload body.
+///
+/// ```text
+/// AMPACK1\n
+/// name <resource-name>\n
+/// overwrite 0|1\n          (optional, default 0)
+/// start 0|1\n              (optional, default 1)
+/// file <byte-length> <relative/path>\n<exactly byte-length bytes>   (repeated)
+/// end\n
+/// ```
+pub fn parse_upload_pack(body: &[u8]) -> Result<UploadedPack, String> {
+    fn next_line<'a>(body: &'a [u8], pos: &mut usize) -> Result<&'a str, String> {
+        let rest = &body[*pos..];
+        let limit = rest.len().min(512);
+        let Some(nl) = rest[..limit].iter().position(|&b| b == b'\n') else {
+            return Err("malformed upload: missing line end".to_owned());
+        };
+        let line = std::str::from_utf8(&rest[..nl])
+            .map_err(|_| "malformed upload: header line is not UTF-8".to_owned())?;
+        *pos += nl + 1;
+        Ok(line)
+    }
+    fn parse_flag(v: &str) -> Result<bool, String> {
+        match v {
+            "0" => Ok(false),
+            "1" => Ok(true),
+            _ => Err("malformed upload: flags must be 0 or 1".to_owned()),
+        }
+    }
+
+    let mut pos = 0usize;
+    if next_line(body, &mut pos)? != "AMPACK1" {
+        return Err("not an AMPACK1 upload".to_owned());
+    }
+    let mut pack = UploadedPack {
+        start: true,
+        ..UploadedPack::default()
+    };
+    let mut seen_lower: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut ended = false;
+    while pos < body.len() {
+        let line = next_line(body, &mut pos)?;
+        let (key, value) = line.split_once(' ').unwrap_or((line, ""));
+        match key {
+            "name" if pack.files.is_empty() => {
+                let name = value.to_owned();
+                americasm_resources::validate_resource_name(&name).map_err(|_| {
+                    "invalid resource name (use letters, digits, - and _)".to_owned()
+                })?;
+                if name != name.trim() {
+                    return Err("invalid resource name".to_owned());
+                }
+                pack.name = name;
+            }
+            "overwrite" if pack.files.is_empty() => pack.overwrite = parse_flag(value)?,
+            "start" if pack.files.is_empty() => pack.start = parse_flag(value)?,
+            "file" => {
+                let (len_str, path) = value.split_once(' ').ok_or_else(|| {
+                    "malformed upload: file line needs a length and a path".to_owned()
+                })?;
+                if len_str.is_empty()
+                    || !len_str.bytes().all(|b| b.is_ascii_digit())
+                    || len_str.len() > 10
+                {
+                    return Err("malformed upload: bad file length".to_owned());
+                }
+                let len: usize = len_str
+                    .parse()
+                    .map_err(|_| "malformed upload: bad file length".to_owned())?;
+                let rel_path = validate_upload_path(path)?;
+                if !seen_lower.insert(rel_path.to_ascii_lowercase()) {
+                    return Err(format!("duplicate file in upload: '{rel_path}'"));
+                }
+                if pack.files.len() >= MAX_UPLOAD_FILES {
+                    return Err(format!("too many files (max {MAX_UPLOAD_FILES})"));
+                }
+                let end = pos
+                    .checked_add(len)
+                    .filter(|&e| e <= body.len())
+                    .ok_or_else(|| format!("upload truncated inside '{rel_path}'"))?;
+                let data = &body[pos..end];
+                if data.starts_with(b"MZ") || data.starts_with(b"\x7fELF") {
+                    return Err(format!("native executables are not allowed: '{rel_path}'"));
+                }
+                pack.files.push(UploadedFile {
+                    rel_path,
+                    data: data.to_vec(),
+                });
+                pos = end;
+            }
+            "end" if value.is_empty() => {
+                ended = true;
+                break;
+            }
+            _ => {
+                return Err(format!(
+                    "malformed upload: unexpected line '{}'",
+                    line.escape_debug()
+                ));
+            }
+        }
+    }
+    if !ended || pos != body.len() {
+        return Err("malformed upload: missing end marker or trailing data".to_owned());
+    }
+    if pack.name.is_empty() {
+        return Err("missing resource name".to_owned());
+    }
+    if pack.files.is_empty() {
+        return Err("upload contains no files".to_owned());
+    }
+    let has_manifest = pack.files.iter().any(|f| {
+        matches!(
+            f.rel_path.as_str(),
+            "resource.toml" | "fxmanifest.lua" | "__resource.lua"
+        )
+    });
+    if !has_manifest {
+        return Err(
+            "no resource.toml or fxmanifest.lua at the top of the folder (pick the resource folder itself)"
+                .to_owned(),
+        );
+    }
+    Ok(pack)
 }
 
 /// Constant-time BLAKE3 comparison between expected token hash and candidate bearer token.
@@ -1165,6 +1533,15 @@ fn parse_json_str(json: &str, key: &str) -> Option<String> {
     None
 }
 
+fn parse_json_u32(json: &str, key: &str) -> Option<u32> {
+    let after = find_json_field_value(json, key)?;
+    let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u32>().ok()
+}
+
+/// Longest timed ban: one year. Longer means permanent (leave the time out).
+pub const MAX_BAN_MINUTES: u32 = 525_600;
+
 fn parse_json_u16(json: &str, key: &str) -> Option<u16> {
     let after = find_json_field_value(json, key)?;
     let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
@@ -1428,23 +1805,23 @@ pub const BUILTIN_PANEL_HTML: &str = r#"<!DOCTYPE html>
     </header>
 
     <section id="auth-card" class="card">
-      <h2>Authenticate (admin_token.txt)</h2>
-      <p class="muted">Paste the Bearer token from <code>admin_token.txt</code> in your server folder.</p>
+      <h2>Sign in</h2>
+      <p class="muted">Paste the admin token from <code>admin_token.txt</code> in your server folder.</p>
       <form id="auth-form" class="row" autocomplete="off">
-        <input id="token-input" type="password" class="input" placeholder="Admin Bearer token..." required>
-        <button type="submit" class="btn btn-primary">Connect</button>
+        <input id="token-input" type="password" class="input" placeholder="Admin token" aria-label="Admin token" required autofocus>
+        <button id="auth-btn" type="submit" class="btn btn-primary">Sign in</button>
       </form>
-      <div id="auth-err" class="err hidden"></div>
+      <div id="auth-err" class="err hidden" role="alert"></div>
     </section>
 
     <main id="panel-main" class="hidden">
-      <nav class="tabbar" role="tablist">
-        <button type="button" class="tab-btn active" data-tab="overview">Overview &amp; Resmon</button>
-        <button type="button" class="tab-btn" data-tab="onesync">OneSync Infinity</button>
-        <button type="button" class="tab-btn" data-tab="anticheat">Anti-Cheat v2 &amp; Backups</button>
+      <nav class="tabbar" role="tablist" aria-label="Panel sections">
+        <button type="button" class="tab-btn active" role="tab" aria-selected="true" aria-controls="tab-overview" data-tab="overview">Overview &amp; Resmon</button>
+        <button type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-onesync" data-tab="onesync">OneSync Infinity</button>
+        <button type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-anticheat" data-tab="anticheat">Anti-Cheat v2 &amp; Backups</button>
       </nav>
 
-      <div id="tab-overview" class="tab-pane stack">
+      <div id="tab-overview" class="tab-pane stack" role="tabpanel">
         <div class="kpis">
           <div class="kpi"><div class="kpi-l">Players</div><div id="k-players" class="kpi-v">0 / 64</div></div>
           <div class="kpi"><div class="kpi-l">Tick Health</div><div id="k-tick" class="kpi-v">25 Hz · 0 us</div></div>
@@ -1463,16 +1840,29 @@ pub const BUILTIN_PANEL_HTML: &str = r#"<!DOCTYPE html>
         </section>
 
         <section class="card">
+          <div class="card-h"><h2>Upload Resource Pack</h2></div>
+          <p class="muted">Pick a resource folder that has resource.toml or fxmanifest.lua at its top (up to 64 MiB). Programs and shell scripts (.exe, .dll, .asi, .bat, .sh...) are refused. Hidden files such as .git are skipped.</p>
+          <form id="up-form" class="row" autocomplete="off">
+            <input id="up-files" type="file" class="input" webkitdirectory multiple aria-label="Resource folder" required>
+            <input id="up-name" type="text" class="input mono" placeholder="resource name" aria-label="Resource name" maxlength="64" required>
+            <label class="check"><input id="up-overwrite" type="checkbox"> Replace existing</label>
+            <label class="check"><input id="up-start" type="checkbox" checked> Start it</label>
+            <button id="up-btn" type="submit" class="btn btn-primary">Upload</button>
+          </form>
+          <div id="up-msg" class="msg" role="status" aria-live="polite"></div>
+        </section>
+
+        <section class="card">
           <div class="card-h"><h2>Live Console &amp; Log Stream</h2></div>
-          <div id="log-box" class="console-box"></div>
+          <div id="log-box" class="console-box" role="log" aria-live="polite"></div>
           <form id="cmd-form" class="row" autocomplete="off">
-            <input id="cmd-input" type="text" class="input mono" placeholder="status | players | resources | pcap start | backup..." required>
+            <input id="cmd-input" type="text" class="input mono" placeholder="status | players | resources | pcap start | backup..." aria-label="Console command" required>
             <button type="submit" class="btn btn-primary">Run</button>
           </form>
         </section>
       </div>
 
-      <div id="tab-onesync" class="tab-pane stack hidden">
+      <div id="tab-onesync" class="tab-pane stack hidden" role="tabpanel">
         <div class="kpis">
           <div class="kpi"><div class="kpi-l">OneSync Mode</div><div id="os-mode" class="kpi-v">vehicles</div></div>
           <div class="kpi"><div class="kpi-l">Spatial Grid</div><div id="os-grid" class="kpi-v">0 ent · 0 cells</div></div>
@@ -1490,7 +1880,7 @@ pub const BUILTIN_PANEL_HTML: &str = r#"<!DOCTYPE html>
         </section>
       </div>
 
-      <div id="tab-anticheat" class="tab-pane stack hidden">
+      <div id="tab-anticheat" class="tab-pane stack hidden" role="tabpanel">
         <div class="kpis">
           <div class="kpi"><div class="kpi-l">Anti-Cheat v2</div><div id="ac-state" class="kpi-v">Enabled</div></div>
           <div class="kpi"><div class="kpi-l">Violations</div><div id="ac-count" class="kpi-v">0</div></div>
@@ -1504,7 +1894,7 @@ pub const BUILTIN_PANEL_HTML: &str = r#"<!DOCTYPE html>
               <button id="btn-backup" type="button" class="btn btn-primary btn-sm">Run SQLite Backup</button>
             </div>
           </div>
-          <div id="backup-msg" class="muted">No backup triggered this session.</div>
+          <div id="backup-msg" class="msg" role="status">No backup triggered this session.</div>
         </section>
         <section class="card">
           <div class="card-h"><h2>Recent Anti-Cheat v2 Findings</h2></div>
@@ -1549,8 +1939,8 @@ pub const BUILTIN_SETUP_HTML: &str = r#"<!DOCTYPE html>
       <h2>Admin Token</h2>
       <p class="muted">Required to read and save <code>server.toml</code> (copied from <code>admin_token.txt</code>).</p>
       <div class="row">
-        <input id="setup-token" type="password" class="input" placeholder="Paste admin_token.txt value...">
-        <button id="setup-load-btn" type="button" class="btn">Load Current</button>
+        <input id="setup-token" type="password" class="input" placeholder="Admin token" aria-label="Admin token" autocomplete="off">
+        <button id="setup-load-btn" type="button" class="btn">Load current settings</button>
       </div>
     </section>
 
@@ -1566,7 +1956,7 @@ pub const BUILTIN_SETUP_HTML: &str = r#"<!DOCTYPE html>
           </select>
         </label>
         <div class="grid2">
-          <label class="field"><span>Max Players (1..1024)</span><input id="s-max" type="number" min="1" max="1024" class="input" value="64"></label>
+          <label class="field"><span>Max Players (1 to 1024)</span><input id="s-max" type="number" min="1" max="1024" class="input" value="64"></label>
           <label class="field"><span>UDP Bind Address</span><input id="s-bind" type="text" class="input mono" value="0.0.0.0:30120"></label>
         </div>
         <div class="grid2">
@@ -1587,8 +1977,8 @@ pub const BUILTIN_SETUP_HTML: &str = r#"<!DOCTYPE html>
           </label>
         </div>
         <div class="card" id="setup-port-hint">Public Hosting: Open UDP 30120 (gameplay) + TCP 30122 (resource assets)</div>
-        <button type="submit" class="btn btn-primary">Save Configuration</button>
-        <div id="setup-msg" class="muted"></div>
+        <button id="setup-save-btn" type="submit" class="btn btn-primary">Save Configuration</button>
+        <div id="setup-msg" class="msg" role="status" aria-live="polite"></div>
       </form>
     </section>
   </div>
@@ -1599,46 +1989,67 @@ pub const BUILTIN_SETUP_HTML: &str = r#"<!DOCTYPE html>
 
 /// Built-in Flat Industrial Design #2 stylesheet (ZERO CSS `gradient(`!).
 pub const BUILTIN_PANEL_CSS: &str = r#"* { box-sizing: border-box; margin: 0; padding: 0; }
+html { color-scheme: dark; }
 body { background-color: #171A21; color: #E6ECF5; font-family: "Segoe UI", system-ui, sans-serif; font-size: 14px; line-height: 1.45; }
 .shell { max-width: 1120px; margin: 0 auto; padding: 20px; display: flex; flex-direction: column; gap: 16px; }
 .shell.narrow { max-width: 720px; }
 .topbar { display: flex; justify-content: space-between; align-items: center; gap: 12px; background-color: #161C24; border: 1px solid #2E3A4B; padding: 14px 16px; }
-.brand { display: flex; align-items: center; gap: 12px; }
-.logo { display: inline-flex; align-items: center; justify-content: center; width: 34px; height: 34px; background-color: #5B8E1C; color: #FFFFFF; font-weight: 700; border: 1px solid #6EAA24; }
+.brand { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.logo { display: inline-flex; flex: 0 0 auto; align-items: center; justify-content: center; width: 34px; height: 34px; background-color: #4C7A17; color: #FFFFFF; font-weight: 700; }
 h1 { font-size: 18px; font-weight: 700; }
 h2 { font-size: 15px; font-weight: 700; margin-bottom: 8px; }
 .muted { color: #8B99AD; font-size: 13px; }
 .mono { font-family: Consolas, ui-monospace, monospace; }
-.hidden { display: none; }
 .err { color: #FCA5A5; margin-top: 8px; font-size: 13px; }
+.msg { font-size: 13px; color: #9AB0C4; min-height: 19px; }
+.msg.ok { color: #38B261; }
+.msg.err { color: #FCA5A5; margin-top: 0; }
 .card { background-color: #1B222C; border: 1px solid #2E3A4B; padding: 16px; }
-.card-h { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
+.card-h { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 10px; }
 .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; }
 .kpi { background-color: #1B222C; border: 1px solid #2E3A4B; padding: 14px; }
 .kpi-l { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: #8B99AD; }
 .kpi-v { font-size: 20px; font-weight: 700; margin-top: 4px; font-variant-numeric: tabular-nums; }
 .row { display: flex; gap: 8px; align-items: center; margin-top: 8px; }
+.check { display: inline-flex; gap: 6px; align-items: center; font-size: 13px; color: #C9D4E3; white-space: nowrap; }
 .actions { display: flex; gap: 8px; align-items: center; }
 .stack { display: flex; flex-direction: column; gap: 12px; }
-.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-.field { display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
-.input { background-color: #11161E; color: #E6ECF5; border: 1px solid #2E3A4B; padding: 8px 10px; font-size: 13px; flex: 1 1 auto; }
-.btn { display: inline-flex; align-items: center; justify-content: center; background-color: #232C39; color: #E6ECF5; border: 1px solid #2E3A4B; padding: 8px 12px; font-size: 13px; font-weight: 600; cursor: pointer; text-decoration: none; }
+.grid2 { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; }
+.field { display: flex; flex-direction: column; gap: 4px; font-size: 13px; min-width: 0; }
+.input { background-color: #11161E; color: #E6ECF5; border: 1px solid #2E3A4B; padding: 8px 10px; font-size: 13px; font-family: inherit; flex: 1 1 auto; min-width: 0; }
+.input.mono { font-family: Consolas, ui-monospace, monospace; }
+.field .input { width: 100%; }
+.input::placeholder { color: #6B7E91; }
+.btn { display: inline-flex; align-items: center; justify-content: center; background-color: #232C39; color: #E6ECF5; border: 1px solid #2E3A4B; padding: 8px 12px; font-size: 13px; font-weight: 600; font-family: inherit; cursor: pointer; text-decoration: none; white-space: nowrap; }
 .btn:hover { background-color: #2A3545; }
-.btn-primary { background-color: #5B8E1C; border-color: #6EAA24; color: #FFFFFF; }
-.btn-primary:hover { background-color: #6EAA24; }
+.btn-primary { background-color: #4C7A17; border-color: #4C7A17; color: #FFFFFF; }
+.btn-primary:hover { background-color: #3F6513; border-color: #3F6513; }
+.btn-primary:active { background-color: #375811; border-color: #375811; }
 .btn-danger { background-color: #7F1D1D; border-color: #D94444; color: #FFFFFF; }
+.btn-danger:hover { background-color: #991B1B; }
+.btn:disabled { opacity: 0.5; cursor: not-allowed; pointer-events: none; }
 .btn-sm { padding: 4px 8px; font-size: 12px; }
+:focus-visible { outline: 2px solid #4CA3E8; outline-offset: 2px; }
+.input:focus-visible { outline: 1px solid #4CA3E8; outline-offset: 0; border-color: #4CA3E8; }
 .table-wrap { overflow-x: auto; }
 table { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
 th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid #2E3A4B; }
-th { background-color: #161C24; color: #8B99AD; font-size: 11px; text-transform: uppercase; }
+th { background-color: #161C24; color: #8B99AD; font-size: 11px; text-transform: uppercase; white-space: nowrap; }
+td.cell-actions { white-space: nowrap; }
 .console-box { background-color: #11161E; border: 1px solid #2E3A4B; height: 240px; overflow-y: auto; padding: 10px; font-family: Consolas, ui-monospace, monospace; font-size: 12px; }
 .log-row { white-space: pre-wrap; margin-bottom: 3px; }
-.tabbar { display: flex; gap: 6px; border-bottom: 1px solid #2E3A4B; padding-bottom: 8px; }
-.tab-btn { background-color: #1B222C; color: #8B99AD; border: 1px solid #2E3A4B; padding: 7px 14px; font-size: 13px; font-weight: 600; cursor: pointer; }
+.tabbar { display: flex; gap: 6px; border-bottom: 1px solid #2E3A4B; padding-bottom: 8px; overflow-x: auto; }
+.tab-btn { background-color: #1B222C; color: #9AB0C4; border: 1px solid #2E3A4B; padding: 7px 14px; font-size: 13px; font-weight: 600; font-family: inherit; cursor: pointer; white-space: nowrap; }
 .tab-btn:hover { color: #E6ECF5; background-color: #232C39; }
-.tab-btn.active { background-color: #5B8E1C; border-color: #6EAA24; color: #FFFFFF; }
+.tab-btn.active { background-color: #2A3545; border-color: #4CA3E8; color: #F0F4F8; }
+@media (max-width: 640px) {
+  .shell { padding: 12px; gap: 12px; }
+  .topbar { flex-wrap: wrap; }
+  .grid2 { grid-template-columns: minmax(0, 1fr); }
+  .row { flex-wrap: wrap; }
+  .row .btn { flex: 1 1 auto; }
+}
+.hidden { display: none; }
 "#;
 
 /// Built-in localhost Web Admin Panel + `/setup` controller (zero `innerHTML`, strict CSP).
@@ -1657,9 +2068,25 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
       headers["Content-Type"] = "application/json";
       opts.body = JSON.stringify(body);
     }
-    const res = await fetch(path, opts);
+    let res;
+    try {
+      res = await fetch(path, opts);
+    } catch (_) {
+      return { ok: false, status: 0, data: {} };
+    }
     const data = await res.json().catch(function () { return {}; });
-    return { ok: res.ok, status: res.status, data: data };
+    return { ok: res.ok, status: res.status, data: data || {} };
+  }
+  function describe(r) {
+    if (r.status === 0) { return "Can't reach the server. Check that americasm-server is still running."; }
+    if (r.status === 401 || r.status === 403) { return "That admin token isn't right. Copy it again from admin_token.txt."; }
+    if (r.status === 429) { return "Too many wrong tokens. Wait a minute, then try again."; }
+    return String((r.data && r.data.error) || ("Request failed (HTTP " + r.status + ")."));
+  }
+  function setMsg(node, text, kind) {
+    node.textContent = text;
+    node.classList.toggle("ok", kind === "ok");
+    node.classList.toggle("err", kind === "err");
   }
 
   if (page === "setup") {
@@ -1679,10 +2106,12 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     el("s-bind").addEventListener("input", updatePortHint);
     async function loadSetup() {
       token = tokIn.value.trim();
-      if (token) { sessionStorage.setItem(KEY, token); }
-      const r = await api("GET", "/v1/setup");
       const msg = el("setup-msg");
-      if (!r.ok) { msg.textContent = "Auth failed (" + r.status + ")"; return; }
+      if (!token) { setMsg(msg, "Paste the admin token first.", "err"); tokIn.focus(); return; }
+      sessionStorage.setItem(KEY, token);
+      const r = await api("GET", "/v1/setup");
+      if (r.status === 401 || r.status === 403) { sessionStorage.removeItem(KEY); }
+      if (!r.ok) { setMsg(msg, describe(r), "err"); return; }
       const d = r.data || {};
       if (d.name) { el("s-name").value = d.name; }
       if (d.preset) { el("s-preset").value = d.preset; }
@@ -1691,14 +2120,19 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
       if (d.visibility) { el("s-vis").value = d.visibility; }
       if (d.onesync_population_mode) { el("s-onesync").value = d.onesync_population_mode; }
       updatePortHint();
-      msg.textContent = "Loaded current configuration.";
+      setMsg(msg, "Loaded the current settings.", "");
     }
     updatePortHint();
     el("setup-load-btn").addEventListener("click", loadSetup);
     el("setup-form").addEventListener("submit", async function (ev) {
       ev.preventDefault();
       token = tokIn.value.trim();
-      if (token) { sessionStorage.setItem(KEY, token); }
+      const msg = el("setup-msg");
+      if (!token) { setMsg(msg, "Paste the admin token first.", "err"); tokIn.focus(); return; }
+      sessionStorage.setItem(KEY, token);
+      const saveBtn = el("setup-save-btn");
+      saveBtn.disabled = true;
+      saveBtn.textContent = "Saving...";
       const r = await api("POST", "/v1/setup", {
         name: el("s-name").value.trim(),
         preset: el("s-preset").value,
@@ -1707,7 +2141,15 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
         visibility: el("s-vis").value,
         onesync_population_mode: el("s-onesync").value
       });
-      el("setup-msg").textContent = r.ok ? "Saved configuration successfully." : ("Error: " + (r.data.error || r.status));
+      saveBtn.disabled = false;
+      saveBtn.textContent = "Save Configuration";
+      if (r.ok && r.data && r.data.saved_file === false) {
+        setMsg(msg, "Applied to the running server, but not saved: this server reads server.cfg (or its config file is not writable). Put the same values in that file to keep them after a restart.", "err");
+      } else if (r.ok) {
+        setMsg(msg, "Saved to server.toml.", "ok");
+      } else {
+        setMsg(msg, "Couldn't save: " + describe(r), "err");
+      }
     });
     if (token) { loadSetup(); }
     return;
@@ -1723,17 +2165,41 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     box.scrollTop = box.scrollHeight;
   }
 
+  let armedStop = "";
+  let armTimer = 0;
+  function rowButton(label, cls, key) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = cls;
+    b.textContent = label;
+    b.dataset.key = key;
+    return b;
+  }
+  async function resourceAction(action, name, btn) {
+    btn.disabled = true;
+    const r = await api("POST", "/v1/resource/" + action, { resource: name });
+    btn.disabled = false;
+    appendLog(r.ok ? ((action === "restart" ? "Restarted " : "Stopped ") + name) : ("Couldn't " + action + " " + name + ": " + describe(r)));
+    refresh();
+  }
+
   async function refresh() {
     if (!token) { return; }
-    const [st, rm, lg] = await Promise.all([
-      api("GET", "/v1/status"),
+    // One request first: a wrong token must cost one failed attempt, not three (the server
+    // locks the address out after five), and must not stay saved for the next poll.
+    const st = await api("GET", "/v1/status");
+    if (st.status === 401 || st.status === 403) {
+      token = "";
+      sessionStorage.removeItem(KEY);
+    }
+    const [rm, lg] = st.ok ? await Promise.all([
       api("GET", "/v1/resmon"),
       api("GET", "/v1/logs?since=" + logSeq + "&limit=80")
-    ]);
+    ]) : [{ ok: false }, { ok: false }];
     if (!st.ok) {
       el("auth-card").classList.remove("hidden");
       el("panel-main").classList.add("hidden");
-      el("auth-err").textContent = "Unauthorized (" + st.status + ")";
+      el("auth-err").textContent = describe(st);
       el("auth-err").classList.remove("hidden");
       return;
     }
@@ -1753,10 +2219,27 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
         const cols = [r.name, Number(r.avg_us || 0).toFixed(1), String(r.peak_us || 0), Number(r.memory_kb || 0).toFixed(1), String(r.handles || 0), r.status || "running"];
         for (const c of cols) { const td = document.createElement("td"); td.textContent = String(c); tr.appendChild(td); }
         const tdA = document.createElement("td");
-        const bR = document.createElement("button"); bR.type = "button"; bR.className = "btn btn-sm"; bR.textContent = "Restart";
-        bR.addEventListener("click", async function () { await api("POST", "/v1/resource/restart", { resource: r.name }); refresh(); });
-        const bS = document.createElement("button"); bS.type = "button"; bS.className = "btn btn-sm btn-danger"; bS.textContent = "Stop";
-        bS.addEventListener("click", async function () { await api("POST", "/v1/resource/stop", { resource: r.name }); refresh(); });
+        tdA.className = "cell-actions";
+        const name = String(r.name || "");
+        const bR = rowButton("Restart", "btn btn-sm", "restart:" + name);
+        bR.setAttribute("aria-label", "Restart " + name);
+        bR.addEventListener("click", function () { resourceAction("restart", name, bR); });
+        const armed = armedStop === name;
+        const bS = rowButton(armed ? "Confirm stop" : "Stop", "btn btn-sm btn-danger", "stop:" + name);
+        bS.setAttribute("aria-label", armed ? ("Confirm stopping " + name) : ("Stop " + name));
+        bS.addEventListener("click", function () {
+          window.clearTimeout(armTimer);
+          if (armedStop !== name) {
+            // Stopping a resource kicks its features for everyone: ask for a second click.
+            armedStop = name;
+            bS.textContent = "Confirm stop";
+            bS.setAttribute("aria-label", "Confirm stopping " + name);
+            armTimer = window.setTimeout(function () { armedStop = ""; refresh(); }, 4000);
+            return;
+          }
+          armedStop = "";
+          resourceAction("stop", name, bS);
+        });
         tdA.appendChild(bR); tdA.appendChild(document.createTextNode(" ")); tdA.appendChild(bS);
         tr.appendChild(tdA);
         rows.push(tr);
@@ -1764,7 +2247,14 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
       if (rows.length === 0) {
         const tr = document.createElement("tr"); const td = document.createElement("td"); td.colSpan = 7; td.className = "muted"; td.textContent = "No running resources."; tr.appendChild(td); rows.push(tr);
       }
+      // Polling rebuilds the rows: keep keyboard focus on the same button.
+      const active = document.activeElement;
+      const focusKey = active && tbody.contains(active) && active.dataset ? active.dataset.key : "";
       tbody.replaceChildren.apply(tbody, rows);
+      if (focusKey) {
+        const again = Array.prototype.find.call(tbody.querySelectorAll("button"), function (b) { return b.dataset.key === focusKey; });
+        if (again) { again.focus(); }
+      }
     }
     if (lg.ok && lg.data && Array.isArray(lg.data.entries)) {
       if (typeof lg.data.latest_seq === "number" && lg.data.latest_seq > logSeq) { logSeq = lg.data.latest_seq; }
@@ -1822,16 +2312,21 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
   for (const btn of document.querySelectorAll(".tab-btn")) {
     btn.addEventListener("click", function () {
       const target = btn.dataset.tab;
-      for (const b of document.querySelectorAll(".tab-btn")) { b.classList.toggle("active", b === btn); }
+      for (const b of document.querySelectorAll(".tab-btn")) {
+        b.classList.toggle("active", b === btn);
+        b.setAttribute("aria-selected", b === btn ? "true" : "false");
+      }
       for (const p of document.querySelectorAll(".tab-pane")) { p.classList.toggle("hidden", p.id !== ("tab-" + target)); }
     });
   }
   const btnBackup = el("btn-backup");
   if (btnBackup) {
     btnBackup.addEventListener("click", async function () {
-      el("backup-msg").textContent = "Running SQLite hot backup...";
+      btnBackup.disabled = true;
+      setMsg(el("backup-msg"), "Running SQLite hot backup...", "");
       const r = await api("POST", "/v1/backup", {});
-      el("backup-msg").textContent = r.ok ? ("Backup saved: " + String(r.data.path || "OK")) : ("Backup failed: " + String(r.data.error || r.status));
+      btnBackup.disabled = false;
+      setMsg(el("backup-msg"), r.ok ? ("Backup saved: " + String(r.data.path || "OK")) : ("Backup failed: " + describe(r)), r.ok ? "ok" : "err");
       refresh();
     });
   }
@@ -1839,11 +2334,75 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
   el("auth-form").addEventListener("submit", function (ev) {
     ev.preventDefault();
     token = el("token-input").value.trim();
+    if (!token) {
+      el("auth-err").textContent = "Paste the admin token first.";
+      el("auth-err").classList.remove("hidden");
+      el("token-input").focus();
+      return;
+    }
     sessionStorage.setItem(KEY, token);
     el("auth-err").classList.add("hidden");
     refresh();
   });
   el("btn-refresh").addEventListener("click", refresh);
+  const upFiles = el("up-files");
+  upFiles.addEventListener("change", function () {
+    const f = upFiles.files && upFiles.files[0];
+    if (f && f.webkitRelativePath) {
+      const root = f.webkitRelativePath.split("/")[0];
+      el("up-name").value = root.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 64);
+    }
+  });
+  el("up-form").addEventListener("submit", async function (ev) {
+    ev.preventDefault();
+    const msg = el("up-msg");
+    const btn = el("up-btn");
+    const name = el("up-name").value.trim();
+    const all = Array.prototype.slice.call(upFiles.files || []);
+    const parts = ["AMPACK1\nname " + name + "\noverwrite " + (el("up-overwrite").checked ? "1" : "0") + "\nstart " + (el("up-start").checked ? "1" : "0") + "\n"];
+    let total = 0;
+    let count = 0;
+    let skipped = 0;
+    for (const f of all) {
+      let rel = f.webkitRelativePath || f.name;
+      const slash = rel.indexOf("/");
+      if (f.webkitRelativePath && slash >= 0) { rel = rel.slice(slash + 1); }
+      if (rel.split("/").some(function (p) { return p.charAt(0) === "."; })) { skipped++; continue; }
+      parts.push("file " + f.size + " " + rel + "\n");
+      parts.push(f);
+      total += f.size;
+      count++;
+    }
+    parts.push("end\n");
+    if (!count) { setMsg(msg, "Pick a resource folder first.", "err"); return; }
+    if (total > 63 * 1024 * 1024) { setMsg(msg, "That folder is too big (" + Math.round(total / 1048576) + " MiB). The limit is 64 MiB.", "err"); return; }
+    btn.disabled = true;
+    setMsg(msg, "Uploading " + count + " files (" + Math.max(1, Math.round(total / 1024)) + " KiB)...", "");
+    let r;
+    try {
+      const res = await fetch("/v1/resources/upload", {
+        method: "POST",
+        headers: { Authorization: "Bearer " + token, "Content-Type": "application/octet-stream" },
+        body: new Blob(parts, { type: "application/octet-stream" }),
+        cache: "no-store"
+      });
+      const data = await res.json().catch(function () { return {}; });
+      r = { ok: res.ok, status: res.status, data: data || {} };
+    } catch (_) {
+      r = { ok: false, status: 0, data: {} };
+    }
+    btn.disabled = false;
+    if (r.ok) {
+      const d = r.data;
+      setMsg(msg, (d.replaced ? "Replaced " : "Installed ") + d.resource + " (" + d.files + " files)" + (d.started ? " and started it." : ".") + (skipped ? " Skipped " + skipped + " hidden files." : ""), "ok");
+      appendLog("Uploaded resource " + d.resource);
+    } else if (r.status === 409) {
+      setMsg(msg, describe(r), "err");
+    } else {
+      setMsg(msg, "Upload refused: " + describe(r), "err");
+    }
+    refresh();
+  });
   el("cmd-form").addEventListener("submit", async function (ev) {
     ev.preventDefault();
     const cmd = el("cmd-input").value.trim();
@@ -1851,7 +2410,7 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     el("cmd-input").value = "";
     appendLog("> " + cmd);
     const r = await api("POST", "/v1/console", { command: cmd });
-    appendLog(r.ok ? String(r.data.output || "OK") : ("ERROR: " + String(r.data.error || r.status)));
+    appendLog(r.ok ? String(r.data.output || "OK") : ("ERROR: " + describe(r)));
     refresh();
   });
   if (token) { refresh(); }
@@ -1861,6 +2420,53 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
 
 #[cfg(test)]
 mod tests {
+    fn upload_body(name: &str, files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut b = format!("AMPACK1\nname {name}\noverwrite 0\nstart 1\n").into_bytes();
+        for (p, d) in files {
+            b.extend_from_slice(format!("file {} {p}\n", d.len()).as_bytes());
+            b.extend_from_slice(d);
+        }
+        b.extend_from_slice(b"end\n");
+        b
+    }
+
+    #[test]
+    fn upload_pack_parses_valid_folder() {
+        let body = upload_body(
+            "radio",
+            &[
+                ("fxmanifest.lua", b"fx_version 'cerulean'\n"),
+                ("html/a b.html", b"<p>"),
+            ],
+        );
+        let pack = super::parse_upload_pack(&body).expect("valid pack");
+        assert_eq!(pack.name, "radio");
+        assert!(pack.start && !pack.overwrite);
+        assert_eq!(pack.files[1].rel_path, "html/a b.html");
+    }
+
+    #[test]
+    fn upload_pack_rejects_unsafe_content() {
+        let m: (&str, &[u8]) = ("fxmanifest.lua", b"x");
+        for bad in [
+            upload_body("r", &[m, ("../x.lua", b"x")]),
+            upload_body("r", &[m, ("/abs.lua", b"x")]),
+            upload_body("r", &[m, ("C:/x.lua", b"x")]),
+            upload_body("r", &[m, ("a\\b.lua", b"x")]),
+            upload_body("r", &[m, ("x.DLL", b"x")]),
+            upload_body("r", &[m, ("x.lua", b"MZ\x90")]),
+            upload_body("r", &[m, ("FXMANIFEST.lua", b"x")]),
+            upload_body("../r", &[m]),
+            upload_body("r", &[("server.lua", b"x")]),
+        ] {
+            assert!(super::parse_upload_pack(&bad).is_err());
+        }
+        let mut trailing = upload_body("r", &[m]);
+        trailing.extend_from_slice(b"junk");
+        assert!(super::parse_upload_pack(&trailing).is_err());
+        let full = upload_body("r", &[m]);
+        assert!(super::parse_upload_pack(&full[..full.len() - 4]).is_err());
+    }
     use super::*;
 
     #[test]
@@ -1989,6 +2595,30 @@ mod tests {
                 .unwrap_or(0)
         };
 
+        // Requests with no token (what a web page can send) never lock the admin out.
+        let tokenless = |srv: &mut AdminHttpServer, ts: Instant| -> u16 {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let req =
+                format!("GET /v1/status HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+            s.write_all(req.as_bytes()).unwrap();
+            for _ in 0..40 {
+                srv.poll(ts, |_| (200, r#"{"ok":true}"#.to_owned()));
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let mut out = String::new();
+            let _ = s.read_to_string(&mut out);
+            out.lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|c| c.parse().ok())
+                .unwrap_or(0)
+        };
+        for i in 0..8 {
+            assert_eq!(tokenless(&mut srv, t0), 401, "tokenless attempt {i}");
+        }
+        assert_eq!(call(&mut srv, "real-admin-token-123", t0), 200);
+
         for i in 0..5 {
             assert_eq!(call(&mut srv, "wrong-token", t0), 401, "attempt {i}");
         }
@@ -2036,10 +2666,19 @@ mod tests {
                 .unwrap_or(0)
         };
 
-        assert_eq!(post_with_origin(&mut srv, Some("https://evil.attacker.com")), 403);
+        assert_eq!(
+            post_with_origin(&mut srv, Some("https://evil.attacker.com")),
+            403
+        );
         assert_eq!(post_with_origin(&mut srv, Some("null")), 403);
-        assert_eq!(post_with_origin(&mut srv, Some(&format!("http://{addr}"))), 200);
-        assert_eq!(post_with_origin(&mut srv, Some("http://localhost:40120")), 200);
+        assert_eq!(
+            post_with_origin(&mut srv, Some(&format!("http://{addr}"))),
+            200
+        );
+        assert_eq!(
+            post_with_origin(&mut srv, Some("http://localhost:40120")),
+            200
+        );
         assert_eq!(post_with_origin(&mut srv, None), 200);
     }
 
@@ -2050,12 +2689,18 @@ mod tests {
         assert!(is_allowed_admin_host(Some("127.0.0.1:40120"), loopback));
         assert!(is_allowed_admin_host(Some("localhost:40120"), loopback));
         assert!(!is_allowed_admin_host(Some("203.0.113.10:40120"), loopback));
-        assert!(!is_allowed_admin_host(Some("panel.example.com:40120"), loopback));
+        assert!(!is_allowed_admin_host(
+            Some("panel.example.com:40120"),
+            loopback
+        ));
 
         // Explicit non-loopback bind (Docker/Pterodactyl 0.0.0.0) allows remote Host headers.
         let wildcard: SocketAddr = "0.0.0.0:40120".parse().unwrap();
         assert!(is_allowed_admin_host(Some("203.0.113.10:40120"), wildcard));
-        assert!(is_allowed_admin_host(Some("panel.example.com:40120"), wildcard));
+        assert!(is_allowed_admin_host(
+            Some("panel.example.com:40120"),
+            wildcard
+        ));
         assert!(is_allowed_admin_host(Some("127.0.0.1:40120"), wildcard));
         assert!(!is_allowed_admin_host(Some("evil/path:40120"), wildcard));
         assert!(!is_allowed_admin_host(None, wildcard));

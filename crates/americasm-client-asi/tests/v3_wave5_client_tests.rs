@@ -48,8 +48,7 @@ fn lmp3_client_upgrades_on_v3_server_and_falls_back_cleanly_to_lmp2_on_v2_server
     // 1. V3 server replies with `__americasm:lmp3:ack` carrying its supported subset.
     let v3_server_caps = Lmp3Capabilities::DELTA_BITPACK | Lmp3Capabilities::VOICE_DSP_META;
     let ack_payload = format!("0x{:x}", v3_server_caps.bits()).into_bytes();
-    let neg_v3 =
-        apply_lmp3_ack(Lmp3Capabilities::ALL_KNOWN, &ack_payload).expect("valid lmp3 ack");
+    let neg_v3 = apply_lmp3_ack(Lmp3Capabilities::ALL_KNOWN, &ack_payload).expect("valid lmp3 ack");
     assert!(neg_v3.is_lmp3());
     assert_eq!(neg_v3.active_caps, v3_server_caps);
 
@@ -151,10 +150,8 @@ fn f8_netdump_and_devhud_commands_and_rendering_work_cleanly() {
     );
 
     // Verify AMPCAP01 anonymized ring recorder writes valid capture into `<data-mp>\netdumps\`.
-    let dir = std::env::temp_dir().join(format!(
-        "americasm_w5_netdump_test_{}",
-        std::process::id()
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("americasm_w5_netdump_test_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("create temp dir");
     let mut rec = ClientNetdumpRecorder::new(16, 30);
@@ -170,10 +167,8 @@ fn f8_netdump_and_devhud_commands_and_rendering_work_cleanly() {
 
 #[test]
 fn keybinds_persist_remap_and_drive_wndproc_hotkeys() {
-    let dir = std::env::temp_dir().join(format!(
-        "americasm_w5_keybinds_test_{}",
-        std::process::id()
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("americasm_w5_keybinds_test_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("create temp dir");
 
@@ -186,14 +181,26 @@ fn keybinds_persist_remap_and_drive_wndproc_hotkeys() {
     let mut tracker = InputTracker::default();
     let now = Instant::now();
 
-    let down = process_window_message(&mut ui, &mut tracker, WM_KEYDOWN, VK_V as usize, 0, now, || {
-        None
-    });
+    let down = process_window_message(
+        &mut ui,
+        &mut tracker,
+        WM_KEYDOWN,
+        VK_V as usize,
+        0,
+        now,
+        || None,
+    );
     assert_eq!(down.command, Some(OverlayCommand::SetPtt(true)));
 
-    let up = process_window_message(&mut ui, &mut tracker, WM_KEYUP, VK_V as usize, 0, now, || {
-        None
-    });
+    let up = process_window_message(
+        &mut ui,
+        &mut tracker,
+        WM_KEYUP,
+        VK_V as usize,
+        0,
+        now,
+        || None,
+    );
     assert_eq!(up.command, Some(OverlayCommand::SetPtt(false)));
 
     // Restore default bindings for subsequent tests.
@@ -331,11 +338,7 @@ fn proton_fallback_bridge_renders_commands_through_dx12_overlay_canvas() {
     };
     let mut canvas = OverlayCanvas::new(1280, 720);
     ui.render(&mut canvas, &hud);
-    let lit_pixels = canvas
-        .pixels
-        .chunks_exact(4)
-        .filter(|px| px[3] > 0)
-        .count();
+    let lit_pixels = canvas.pixels.chunks_exact(4).filter(|px| px[3] > 0).count();
     assert!(
         lit_pixels > 500,
         "ProtonFallbackBridge commands must render visible UI onto OverlayCanvas (lit={lit_pixels})"

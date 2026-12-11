@@ -457,6 +457,9 @@ pub struct NuiManifest {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct StreamManifest {
     pub assets: Vec<String>,
+    /// Folders whose files are all streamed (FiveM `stream/` convention). The server expands
+    /// them into `assets` when it indexes the resource, so new files only need a refresh.
+    pub dirs: Vec<String>,
 }
 
 /// Complete parsed `resource.toml` manifest.
@@ -522,6 +525,7 @@ impl ResourceManifest {
         normalize_list(&mut self.scripts.client)?;
         normalize_list(&mut self.nui.files)?;
         normalize_list(&mut self.stream.assets)?;
+        normalize_list(&mut self.stream.dirs)?;
 
         if let Some(page) = &mut self.nui.page {
             *page = validate_relative_path(page)?;
@@ -831,6 +835,7 @@ pub fn parse_resource_toml(text: &str) -> Result<ResourceManifest, ResourceError
             }
             ("nui", "files") => manifest.nui.files = parse_toml_string_array(val)?,
             ("stream", "assets") => manifest.stream.assets = parse_toml_string_array(val)?,
+            ("stream", "dirs") => manifest.stream.dirs = parse_toml_string_array(val)?,
             ("exports", "server") => {
                 manifest.exports.server = parse_toml_export_array(val)?;
             }

@@ -23,6 +23,15 @@ pub const AMERICASM_SERVER_ENV: &str = "AMERICASM_SERVER";
 /// Registry root under `HKEY_CURRENT_USER` (requires zero UAC elevation).
 pub const HKCU_PROTOCOL_KEY: &str = r"HKCU\Software\Classes\americasm";
 
+/// Set to `1` to leave `HKCU\Software\Classes\americasm` alone (tests, sandboxed runs): a run
+/// against a temporary folder would otherwise point every `americasm://` link at that folder.
+pub const SKIP_URL_PROTOCOL_ENV: &str = "AMERICASM_SKIP_URL_PROTOCOL";
+
+/// `true` when [`SKIP_URL_PROTOCOL_ENV`] is `1`.
+pub fn url_protocol_registration_skipped() -> bool {
+    std::env::var_os(SKIP_URL_PROTOCOL_ENV).is_some_and(|v| v == "1")
+}
+
 /// Maximum accepted deep-link URI length.
 const MAX_DEEP_LINK_LEN: usize = 320;
 
@@ -121,7 +130,9 @@ pub fn parse_americasm_deep_link(uri: &str) -> Result<ConnectTarget, String> {
     // Allow at most one optional trailing `/` (browsers sometimes append one), reject any extra path segments.
     let authority = after_action.strip_suffix('/').unwrap_or(after_action);
     if authority.is_empty() || authority.contains('/') {
-        return Err("deep link target must be a single <host>[:<port>] without extra path".to_owned());
+        return Err(
+            "deep link target must be a single <host>[:<port>] without extra path".to_owned(),
+        );
     }
 
     // Parse host and optional port (supporting bracketed IPv6 `[addr]` or `[addr]:port`).
@@ -163,10 +174,7 @@ pub fn parse_americasm_deep_link(uri: &str) -> Result<ConnectTarget, String> {
 }
 
 fn parse_port_strict(port_raw: &str) -> Result<u16, String> {
-    if port_raw.is_empty()
-        || port_raw.len() > 5
-        || !port_raw.bytes().all(|b| b.is_ascii_digit())
-    {
+    if port_raw.is_empty() || port_raw.len() > 5 || !port_raw.bytes().all(|b| b.is_ascii_digit()) {
         return Err(format!("invalid port '{port_raw}'"));
     }
     let port: u16 = port_raw
@@ -200,7 +208,9 @@ fn validate_ipv4_or_hostname(host: &str) -> Result<(), String> {
             return Err(format!("invalid hostname label in '{host}'"));
         }
         if label.starts_with('-') || label.ends_with('-') {
-            return Err(format!("hostname label cannot start or end with '-': '{host}'"));
+            return Err(format!(
+                "hostname label cannot start or end with '-': '{host}'"
+            ));
         }
         if !label
             .bytes()
@@ -243,10 +253,7 @@ pub fn protocol_handler_args_are_exact(raw_args: &[String]) -> Result<(), String
 pub fn build_hkcu_protocol_spec(setup_exe: &Path) -> Result<ProtocolRegistrationSpec, String> {
     let raw = setup_exe.to_string_lossy();
     let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.contains('"')
-        || trimmed.chars().any(|c| c.is_control())
-    {
+    if trimmed.is_empty() || trimmed.contains('"') || trimmed.chars().any(|c| c.is_control()) {
         return Err("setup executable path is empty or contains unsafe characters".to_owned());
     }
     Ok(ProtocolRegistrationSpec {
@@ -270,12 +277,27 @@ pub fn register_americasm_url_protocol_hkcu(setup_exe: &Path) -> io::Result<()> 
 
     let spec = build_hkcu_protocol_spec(setup_exe)
         .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
+    if url_protocol_registration_skipped() {
+        return Ok(());
+    }
 
     let entries: &[(&str, &[&str])] = &[
-        (&spec.root_key, &["/ve", "/t", "REG_SZ", "/d", &spec.description, "/f"]),
-        (&spec.root_key, &["/v", "URL Protocol", "/t", "REG_SZ", "/d", "", "/f"]),
-        (&spec.icon_key, &["/ve", "/t", "REG_SZ", "/d", &spec.icon_value, "/f"]),
-        (&spec.command_key, &["/ve", "/t", "REG_SZ", "/d", &spec.command_value, "/f"]),
+        (
+            &spec.root_key,
+            &["/ve", "/t", "REG_SZ", "/d", &spec.description, "/f"],
+        ),
+        (
+            &spec.root_key,
+            &["/v", "URL Protocol", "/t", "REG_SZ", "/d", "", "/f"],
+        ),
+        (
+            &spec.icon_key,
+            &["/ve", "/t", "REG_SZ", "/d", &spec.icon_value, "/f"],
+        ),
+        (
+            &spec.command_key,
+            &["/ve", "/t", "REG_SZ", "/d", &spec.command_value, "/f"],
+        ),
     ];
 
     for (key, args) in entries {

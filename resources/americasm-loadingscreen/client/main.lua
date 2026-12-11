@@ -80,5 +80,8 @@ end
 AddEventHandler("onResourceStart", function(resName)
     if resName == "americasm-loadingscreen" then
         pushBrandingToNui()
+        -- Client resources start only once the player is in the world (the native overlay draws
+        -- the connect/loading screen itself), so release the full-screen frame right away.
+        shutdownLoadingScreen()
     end
 end)

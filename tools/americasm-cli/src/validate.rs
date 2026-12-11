@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use americasm_nui::security::audit_nui_asset_csp;
+use americasm_nui::security::{audit_nui_asset_csp_for, is_first_party_resource};
 use americasm_resources::{ResourceBundle, ResourceManifest, resolve_start_order};
 use mlua::{ChunkMode, Lua};
 
@@ -21,6 +21,8 @@ pub struct ValidationReport {
     pub lua_files_checked: usize,
     pub nui_files_checked: usize,
     pub errors: Vec<String>,
+    /// Problems that do not fail validation (design rules on third-party resources).
+    pub warnings: Vec<String>,
 }
 
 impl ValidationReport {
@@ -171,6 +173,45 @@ pub fn validate_path(
                 continue;
             }
             let full_path = bundle.root_dir.join(rel);
+            // `runtime = "js"` / `"wasm"` resources are not Lua: check them with their own
+            // parser/decoder instead of reporting a Lua syntax error.
+            match script_runtime(&bundle.root_dir) {
+                ScriptRuntimeKind::Js => {
+                    match fs::read_to_string(&full_path) {
+                        Ok(source) => {
+                            if let Err(err) = americasm_script_js::parser::parse_program(&source) {
+                                report.errors.push(format!(
+                                    "[{res_name}] JavaScript syntax error in '{rel}': {err}"
+                                ));
+                            }
+                        }
+                        Err(err) => report
+                            .errors
+                            .push(format!("[{res_name}] cannot read script '{rel}': {err}")),
+                    }
+                    continue;
+                }
+                ScriptRuntimeKind::Wasm => {
+                    match fs::read(&full_path) {
+                        Ok(bytes) => {
+                            if let Err(err) =
+                                americasm_script_wasm::decoder::WasmModule::decode_and_validate(
+                                    &bytes, 256, res_name,
+                                )
+                            {
+                                report.errors.push(format!(
+                                    "[{res_name}] invalid WASM module '{rel}': {err}"
+                                ));
+                            }
+                        }
+                        Err(err) => report
+                            .errors
+                            .push(format!("[{res_name}] cannot read script '{rel}': {err}")),
+                    }
+                    continue;
+                }
+                ScriptRuntimeKind::Lua => {}
+            }
             match fs::read_to_string(&full_path) {
                 Ok(source) => {
                     report.lua_files_checked += 1;
@@ -219,12 +260,17 @@ pub fn validate_path(
                 match fs::read_to_string(&full_path) {
                     Ok(content) => {
                         report.nui_files_checked += 1;
-                        if let Err(err) = audit_nui_asset_csp(&rel, &content) {
+                        if let Err(err) = audit_nui_asset_csp_for(Some(res_name), &rel, &content) {
                             report
                                 .errors
                                 .push(format!("[{res_name}] NUI CSP violation in '{rel}': {err}"));
                         }
-                        if bundle.manifest.resource.api_version >= 2 && lower.ends_with(".css") {
+                        // The flat house style applies to AmericasM's own resources only; other
+                        // resources may use any style and get no style findings.
+                        if is_first_party_resource(res_name)
+                            && bundle.manifest.resource.api_version >= 2
+                            && lower.ends_with(".css")
+                        {
                             for reason in lint_flat_industrial_css(&content) {
                                 report.errors.push(format!(
                                     "[{res_name}] Design #2 CSS violation in '{rel}': {reason}"
@@ -300,4 +346,37 @@ fn discover_dirs_into(parent: &Path, map: &mut BTreeMap<String, PathBuf>) {
             map.entry(name.to_owned()).or_insert(path);
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScriptRuntimeKind {
+    Lua,
+    Js,
+    Wasm,
+}
+
+/// Reads `[resource] runtime = "..."` from `resource.toml` (same rules as the server).
+fn script_runtime(root: &std::path::Path) -> ScriptRuntimeKind {
+    let Ok(text) = fs::read_to_string(root.join("resource.toml")) else {
+        return ScriptRuntimeKind::Lua;
+    };
+    let mut in_resource = false;
+    for raw in text.trim_start_matches('\u{FEFF}').lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.starts_with('[') && line.ends_with(']') {
+            in_resource = line[1..line.len() - 1].trim().eq_ignore_ascii_case("resource");
+            continue;
+        }
+        if in_resource
+            && let Some((k, v)) = line.split_once('=')
+            && k.trim().eq_ignore_ascii_case("runtime")
+        {
+            return match v.trim().trim_matches('"').trim_matches('\'').to_ascii_lowercase().as_str() {
+                "js" | "javascript" => ScriptRuntimeKind::Js,
+                "wasm" | "webassembly" => ScriptRuntimeKind::Wasm,
+                _ => ScriptRuntimeKind::Lua,
+            };
+        }
+    }
+    ScriptRuntimeKind::Lua
 }

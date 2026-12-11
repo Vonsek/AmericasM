@@ -13,8 +13,8 @@ EconomyConfig = {
     },
     banks = {
         { id = "harbor_bank_main", label = "Harbor Central Bank", x = -5352.0, y = 3476.0, z = 66.8, radius = 2.5 },
-        { id = "east_pier_atm", label = "East Pier ATM", x = -5168.0, y = 3548.0, z = 67.0, radius = 2.0 },
-        { id = "north_plaza_atm", label = "North Plaza ATM", x = -5024.0, y = 3738.0, z = 68.5, radius = 2.0 },
+        { id = "alpha_station_atm", label = "Alpha Gas Station ATM", x = -5288.0, y = 3503.0, z = 65.6, radius = 2.0 },
+        { id = "harbor_medical_atm", label = "Harbor Medical ATM", x = -5331.0, y = 3439.0, z = 66.8, radius = 2.0 },
     },
 }
 

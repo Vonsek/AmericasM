@@ -1,8 +1,14 @@
--- Shared Harbor City spawn point definitions.
+-- Shared spawn point definitions (Leonida). Headings here are radians.
 
 SpawnConfig = {
     defaultHealth = 200,
     respawnDelayMs = 3000,
+    -- Where players appear when they join. nil keeps the client's own boot spawn (the motel lot).
+    -- An admin sets it in-game with /setdefaultspawn (saved in this resource's KVP), or the
+    -- server sets the convar `amspawn_default` to "x, y, z, headingDegrees". Saved KVP wins.
+    -- New characters land here after the Character Creator; with no join spawn set they land
+    -- outside the airport terminal entrance.
+    joinSpawn = nil,
     locations = {
         {
             id = "harbor_plaza",
@@ -13,40 +19,32 @@ SpawnConfig = {
             z = 66.8,
             heading = 0.0,
         },
+        -- Every point below was walked in-game: solid ground at this height, no drop, no water.
         {
-            id = "midtown_medical",
-            label = "Midtown Medical Center",
-            region = "midtown",
-            x = 298.5,
-            y = -584.2,
-            z = 43.3,
-            heading = 1.22,
-        },
-        {
-            id = "westside_clinic",
-            label = "Westside Clinic",
-            region = "westside",
-            x = -449.7,
-            y = -340.8,
-            z = 34.5,
-            heading = 0.45,
-        },
-        {
-            id = "harbor_docks",
-            label = "Harbor Port Docks",
+            id = "harbor_medical",
+            label = "Harbor Medical Center",
             region = "harbor",
-            x = 356.1,
-            y = -1396.4,
-            z = 32.5,
-            heading = 2.10,
+            x = -5329.7,
+            y = 3437.0,
+            z = 67.0,
+            heading = 0.0,
         },
         {
-            id = "bayshore_promenade",
-            label = "Bayshore Promenade",
-            region = "bayshore",
-            x = -1154.0,
-            y = -1520.5,
-            z = 4.4,
+            id = "alpha_station",
+            label = "Alpha Gas Station",
+            region = "harbor",
+            x = -5285.5,
+            y = 3507.0,
+            z = 65.7,
+            heading = 0.0,
+        },
+        {
+            id = "harbor_roadside",
+            label = "Harbor Roadside Lot",
+            region = "harbor",
+            x = -5284.2,
+            y = 3466.2,
+            z = 65.9,
             heading = 0.0,
         },
     },

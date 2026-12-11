@@ -36,7 +36,7 @@ dependencies = [
 
 [[package]]
 name = "americasm-aob"
-version = "2.0.0"
+version = "1.0.0"
 dependencies = [
  "memchr",
  "thiserror",
@@ -44,7 +44,7 @@ dependencies = [
 
 [[package]]
 name = "americasm-api-docgen"
-version = "2.0.0"
+version = "1.0.0"
 dependencies = [
  "americasm-resources",
  "americasm-scripting",
@@ -53,7 +53,7 @@ dependencies = [
 
 [[package]]
 name = "americasm-bench"
-version = "2.0.0"
+version = "1.0.0"
 dependencies = [
  "americasm-proto",
  "clap",
@@ -61,7 +61,7 @@ dependencies = [
 
 [[package]]
 name = "americasm-browser"
-version = "2.0.0"
+version = "1.0.0"
 dependencies = [
  "americasm-proto",
  "ed25519-dalek",
@@ -70,14 +70,16 @@ dependencies = [
 
 [[package]]
 name = "americasm-cli"
-version = "2.0.0"
+version = "1.0.0"
 dependencies = [
  "americasm-aob",
  "americasm-api-docgen",
  "americasm-nui",
  "americasm-proto",
  "americasm-resources",
+ "americasm-script-js",
  "americasm-script-lua",
+ "americasm-script-wasm",
  "americasm-scripting",
  "americasm-vfs",
  "blake3",
@@ -88,7 +90,7 @@ dependencies = [
 
 [[package]]
 name = "americasm-client-asi"
-version = "2.0.0"
+version = "1.0.0"
 dependencies = [
  "americasm-aob",
  "americasm-browser",
@@ -108,7 +110,7 @@ dependencies = [
 
 [[package]]
 name = "americasm-diag"
-version = "2.0.0"
+version = "1.0.0"
 dependencies = [
  "blake3",
  "clap",
@@ -117,7 +119,7 @@ dependencies = [
 
 [[package]]
 name = "americasm-hook"
-version = "2.0.0"
+version = "1.0.0"
 dependencies = [
  "iced-x86",
  "thiserror",
@@ -126,7 +128,7 @@ dependencies = [
 
 [[package]]
 name = "americasm-installer"
-version = "2.0.0"
+version = "1.0.0"
 dependencies = [
  "americasm-proto",
  "anyhow",
@@ -139,7 +141,7 @@ dependencies = [
 
 [[package]]
 name = "americasm-nui"
-version = "2.0.0"
+version = "1.0.0"
 dependencies = [
  "americasm-proto",
  "americasm-resources",
@@ -151,7 +153,7 @@ dependencies = [
 
 [[package]]
 name = "americasm-pcap"
-version = "2.0.0"
+version = "1.0.0"
 dependencies = [
  "americasm-proto",
  "clap",
@@ -160,7 +162,7 @@ dependencies = [
 
 [[package]]
 name = "americasm-proto"
-version = "2.0.0"
+version = "1.0.0"
 dependencies = [
  "blake3",
  "chacha20poly1305",
@@ -172,8 +174,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "americasm-proxy"
+version = "1.0.0"
+
+[[package]]
 name = "americasm-resources"
-version = "2.0.0"
+version = "1.0.0"
 dependencies = [
  "blake3",
  "thiserror",
@@ -181,7 +187,7 @@ dependencies = [
 
 [[package]]
 name = "americasm-script-js"
-version = "2.0.0"
+version = "1.0.0"
 dependencies = [
  "americasm-proto",
  "americasm-resources",
@@ -190,7 +196,7 @@ dependencies = [
 
 [[package]]
 name = "americasm-script-lua"
-version = "2.0.0"
+version = "1.0.0"
 dependencies = [
  "americasm-proto",
  "americasm-resources",
@@ -201,7 +207,7 @@ dependencies = [
 
 [[package]]
 name = "americasm-script-wasm"
-version = "2.0.0"
+version = "1.0.0"
 dependencies = [
  "americasm-proto",
  "americasm-resources",
@@ -210,7 +216,7 @@ dependencies = [
 
 [[package]]
 name = "americasm-scripting"
-version = "2.0.0"
+version = "1.0.0"
 dependencies = [
  "americasm-proto",
  "americasm-resources",
@@ -219,7 +225,7 @@ dependencies = [
 
 [[package]]
 name = "americasm-server"
-version = "2.0.0"
+version = "1.0.0"
 dependencies = [
  "americasm-browser",
  "americasm-proto",
@@ -231,7 +237,9 @@ dependencies = [
  "anyhow",
  "blake3",
  "clap",
+ "getrandom 0.3.4",
  "rusqlite",
+ "sha2",
  "tracing",
  "tracing-subscriber",
  "windows-sys 0.61.2",
@@ -239,7 +247,7 @@ dependencies = [
 
 [[package]]
 name = "americasm-vfs"
-version = "2.0.0"
+version = "1.0.0"
 dependencies = [
  "americasm-proto",
  "americasm-resources",
@@ -249,7 +257,7 @@ dependencies = [
 
 [[package]]
 name = "americasm-voice"
-version = "2.0.0"
+version = "1.0.0"
 dependencies = [
  "americasm-proto",
  "opus-pure",
@@ -260,7 +268,7 @@ dependencies = [
 
 [[package]]
 name = "americasm-webpanel"
-version = "2.0.0"
+version = "1.0.0"
 dependencies = [
  "americasm-proto",
  "americasm-resources",

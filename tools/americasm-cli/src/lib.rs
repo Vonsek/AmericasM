@@ -5,6 +5,7 @@
 pub mod asset_check;
 pub mod dev;
 pub mod harness;
+pub mod import_fivem;
 pub mod scaffold;
 pub mod sig_verify;
 pub mod stress;
@@ -18,6 +19,7 @@ pub use dev::{
     wait_for_directory_change,
 };
 pub use harness::{TestRunReport, run_resource_tests};
+pub use import_fivem::{ImportFivemReport, ImportOutcome, ImportedResource, import_fivem};
 pub use scaffold::{ScaffoldReport, TemplateKind, scaffold_resource};
 pub use sig_verify::{SigCheckOutcome, SigVerifyReport, verify_profile_against_pe_bytes, verify_signatures};
 pub use stress::{

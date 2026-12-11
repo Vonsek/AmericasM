@@ -270,14 +270,14 @@ fn core_resource_pack_gameplay_and_security_invariants() {
         ScriptValue::Bool(true)
     );
 
-    // 1. americasm-spawnmanager: 5 Harbor/Westside spawns + ServerRespawn handler
+    // 1. americasm-spawnmanager: 4 walked Harbor spawns + ServerRespawn handler
     let spawns = rt
         .call_export("americasm-spawnmanager", "getSpawnPoints", vec![], &host)
         .expect("getSpawnPoints");
     let ScriptValue::Array(spawn_arr) = spawns else {
         panic!("expected spawn array");
     };
-    assert!(spawn_arr.len() >= 5, "expected multi-location spawns");
+    assert!(spawn_arr.len() >= 4, "expected multi-location spawns");
 
     let _ = host.drain_outbound_events();
     // Server-originated authoritative ServerRespawn (source: None)
@@ -506,6 +506,18 @@ fn core_resource_pack_gameplay_and_security_invariants() {
         )
         .expect("set cash 50");
     assert_purchase_ok(&set_broke, true);
+    // Shops pay by card when cash is short (3.0.0), so empty the bank too for the broke case.
+    rt.call_export(
+        "americasm-economy",
+        "SetMoney",
+        vec![
+            ScriptValue::Int(2),
+            ScriptValue::Str("bank".to_owned()),
+            ScriptValue::Int(0),
+        ],
+        &host,
+    )
+    .expect("set bank 0");
     let res_broke = rt
         .call_export(
             "americasm-shops",
@@ -545,6 +557,16 @@ fn core_resource_pack_gameplay_and_security_invariants() {
         )
         .expect("purchase valid");
     assert_purchase_ok(&res_ok, true);
+    // Styling is charged once the server has applied the change (the new look appears).
+    rt.sync_host_cache(
+        coords_hm.clone(),
+        vec![(
+            BagTarget::Player(p2),
+            "character:appearance".to_owned(),
+            BagValue::Str(r#"{"first":"Sam","last":"Morgan","locked":true,"top":[4,0]}"#.to_owned()),
+        )],
+    );
+    rt.tick(600, &host).expect("confirm styling order");
     assert_eq!(
         rt.call_export(
             "americasm-economy",
@@ -1271,6 +1293,34 @@ fn modular_addon_resources_e2e_callbacks_economy_perms_creator_voice() {
         .expect("CompleteCreator bad name");
     assert_purchase_ok(&bad_name, false);
 
+    // The creator never forges the lock: without the server character store's record it refuses.
+    let no_record = server_rt
+        .call_export(
+            "americasm-character-creator",
+            "CompleteCreator",
+            vec![
+                ScriptValue::Int(1),
+                ScriptValue::Str("Alex".to_owned()),
+                ScriptValue::Str("Vega".to_owned()),
+                ScriptValue::Str("human_a".to_owned()),
+            ],
+            &server_host,
+        )
+        .expect("CompleteCreator without record");
+    assert_purchase_ok(&no_record, false);
+    server_rt.sync_host_cache(
+        [
+            (PlayerId(1), [-5361.0_f32, 3481.0, 66.8]),
+            (PlayerId(2), [-5355.0_f32, 3481.0, 66.8]),
+        ]
+        .into_iter()
+        .collect(),
+        [(
+            BagTarget::Player(PlayerId(1)),
+            "character:appearance".to_owned(),
+            BagValue::Str(r#"{"first":"Alex","last":"Vega","model":"0x0000000000000001"}"#.to_owned()),
+        )],
+    );
     let done_ok = server_rt
         .call_export(
             "americasm-character-creator",
@@ -1525,6 +1575,10 @@ struct MockResourceDb {
     garage_vehicles: Mutex<BTreeMap<String, StoredGarageVehicle>>,
     creator_grants: Mutex<BTreeMap<String, (String, String, i64)>>,
     created_tables: Mutex<Vec<String>>,
+    /// Owners whose inventory row writes fail (simulated database error).
+    failing_inventory_owners: Mutex<Vec<String>>,
+    /// When set, garage row UPDATEs fail.
+    fail_garage_updates: Mutex<bool>,
 }
 
 impl DbBridge for MockResourceDb {
@@ -1611,6 +1665,19 @@ impl DbBridge for MockResourceDb {
                 .unwrap()
                 .push(format!("{resource}:{sql}"));
             return Ok(0);
+        }
+        if resource == "americasm-inventory"
+            && sql.contains("res_americasm_inventory_items")
+            && let Some(DbValue::Text(owner)) = params.first()
+            && self.failing_inventory_owners.lock().unwrap().contains(owner)
+        {
+            return Err("simulated inventory write failure".to_owned());
+        }
+        if resource == "americasm-garage"
+            && up.starts_with("UPDATE")
+            && *self.fail_garage_updates.lock().unwrap()
+        {
+            return Err("simulated garage write failure".to_owned());
         }
         if resource == "americasm-inventory" && sql.contains("res_americasm_inventory_items") {
             if up.starts_with("INSERT") {
@@ -2017,8 +2084,26 @@ fn economy_inventory_garage_native_and_db_bridge_persistence() {
     );
 }
 
+/// Boots every bundled resource under the rp-starter preset (the full roleplay pack).
 fn boot_all_server_resources(
     db: Option<Arc<MockResourceDb>>,
+) -> (LuaScriptRuntime, InMemoryHostApi) {
+    boot_all_server_resources_with_preset(db, "rp-starter")
+}
+
+fn boot_all_server_resources_with_preset(
+    db: Option<Arc<MockResourceDb>>,
+    preset: &str,
+) -> (LuaScriptRuntime, InMemoryHostApi) {
+    boot_all_server_resources_with_convars(db, preset, &[])
+}
+
+/// As [`boot_all_server_resources_with_preset`], with extra server convars set before the
+/// resources start.
+fn boot_all_server_resources_with_convars(
+    db: Option<Arc<MockResourceDb>>,
+    preset: &str,
+    convars: &[(&str, &str)],
 ) -> (LuaScriptRuntime, InMemoryHostApi) {
     let dir = repo_resources_dir();
     let mut catalog = ResourceCatalog::new(&dir);
@@ -2031,6 +2116,13 @@ fn boot_all_server_resources(
     if let Some(db_bridge) = db {
         rt.set_db_bridge(Some(db_bridge));
     }
+    // The server always publishes the gameplay preset; optional roleplay mechanics follow it.
+    rt.sync_convars([("world_preset".to_owned(), preset.to_owned(), true)]);
+    rt.sync_convars(
+        convars
+            .iter()
+            .map(|&(k, v)| (k.to_owned(), v.to_owned(), false)),
+    );
 
     for &res_name in ALL_CORE_RESOURCES {
         let bundles = catalog.start_with_deps(res_name).expect("start resource");
@@ -2253,6 +2345,18 @@ fn w4_sec06_shops_authoritative_debit_qty_bounds_rollback_and_ring_buffer() {
             ScriptValue::Int(1),
             ScriptValue::Str("cash".to_owned()),
             ScriptValue::Int(5),
+        ],
+        &host,
+    )
+    .unwrap();
+    // Shops pay by card when cash is short (3.0.0): the real bank must be empty for this check.
+    rt.call_export(
+        "americasm-economy",
+        "SetMoney",
+        vec![
+            ScriptValue::Int(1),
+            ScriptValue::Str("bank".to_owned()),
+            ScriptValue::Int(0),
         ],
         &host,
     )
@@ -2555,6 +2659,15 @@ fn w4_sec12_jobs_creator_spawnmanager_economy_exploit_guards() {
         &host,
     )
     .unwrap();
+    // The server character store's record (replicated bag) exists before the creator completes.
+    rt.sync_host_cache(
+        HashMap::new(),
+        [(
+            BagTarget::Player(PlayerId(1)),
+            "character:appearance".to_owned(),
+            BagValue::Str(r#"{"first":"Elena","last":"Cruz","model":"0x0000000000000002"}"#.to_owned()),
+        )],
+    );
     let created = rt
         .call_export(
             "americasm-character-creator",
@@ -3228,4 +3341,573 @@ fn info02_restricted_radio_channels_require_the_matching_permission() {
     assert_eq!(radio(&mut rt), ScriptValue::Int(5));
     tune(&mut rt, 15);
     assert_eq!(radio(&mut rt), ScriptValue::Int(5), "police must not join the EMS channels");
+}
+
+#[test]
+fn freeroam_death_lies_downed_briefly_by_default() {
+    let (mut rt, host) = boot_all_server_resources_with_preset(None, "freeroam");
+    let p1 = PlayerId(1);
+    let positions: BTreeMap<PlayerId, [f32; 3]> = [(p1, [-5340.0, 3495.0, 66.8])].into_iter().collect();
+    host.set_player_snapshot(positions.clone());
+    rt.sync_host_cache(positions.into_iter().collect(), std::iter::empty());
+    let _ = host.drain_outbound_events();
+    rt.dispatch_event(
+        &ScriptEvent {
+            name: "playerDied".to_owned(),
+            source: None,
+            args: vec![
+                ScriptValue::Int(1),
+                ScriptValue::Int(0),
+                ScriptValue::Int(0),
+                ScriptValue::Float(-5340.0),
+                ScriptValue::Float(3495.0),
+                ScriptValue::Float(66.8),
+            ],
+        },
+        &host,
+    )
+    .unwrap();
+    // The player lies on the floor (Lucas, 2026-12-10), with the short freeroam wait.
+    rt.tick(3_100, &host).expect("server tick");
+    assert_eq!(
+        rt.call_export(
+            "americasm-death-respawn",
+            "IsDowned",
+            vec![ScriptValue::Int(1)],
+            &host
+        )
+        .unwrap(),
+        ScriptValue::Bool(true)
+    );
+    let downed = host
+        .drain_outbound_events()
+        .into_iter()
+        .find_map(|e| match e {
+            OutboundEvent::Client { name, args, .. } if name == "cta:death:downed" => Some(args),
+            _ => None,
+        })
+        .expect("downed event");
+    let info = format!("{downed:?}");
+    assert!(
+        info.contains("respawnTimerSecs") && info.contains("10"),
+        "{info}"
+    );
+}
+
+#[test]
+fn freeroam_death_respawns_at_once_and_join_spawn_is_configurable() {
+    let (mut rt, host) = boot_all_server_resources_with_convars(
+        None,
+        "freeroam",
+        &[("amdeath_downed_state", "off")],
+    );
+    let p1 = PlayerId(1);
+    let positions: BTreeMap<PlayerId, [f32; 3]> =
+        [(p1, [-5340.0, 3495.0, 66.8])].into_iter().collect();
+    host.set_player_snapshot(positions.clone());
+    rt.sync_host_cache(positions.into_iter().collect(), std::iter::empty());
+    let _ = host.drain_dirty_state_bags();
+
+    // Downed state off: the player is respawned and stays flagged alive.
+    rt.dispatch_event(
+        &ScriptEvent {
+            name: "playerDied".to_owned(),
+            source: None,
+            args: vec![
+                ScriptValue::Int(1),
+                ScriptValue::Int(0),
+                ScriptValue::Int(0),
+                ScriptValue::Float(-5340.0),
+                ScriptValue::Float(3495.0),
+                ScriptValue::Float(66.8),
+            ],
+        },
+        &host,
+    )
+    .unwrap();
+    // The hospital respawn follows after the freeroam delay (3 s), once the death has played out.
+    rt.tick(3_100, &host).expect("server tick");
+    assert_eq!(
+        rt.call_export("americasm-death-respawn", "IsDowned", vec![ScriptValue::Int(1)], &host).unwrap(),
+        ScriptValue::Bool(false)
+    );
+    let last_alive = host
+        .drain_dirty_state_bags()
+        .into_iter()
+        .rfind(|(_, k, _, _)| k == "spawn:alive")
+        .map(|(_, _, v, _)| v);
+    assert_eq!(last_alive, Some(BagValue::Bool(true)));
+
+    // No join spawn by default: the client keeps its own boot spawn.
+    assert_eq!(
+        rt.call_export("americasm-spawnmanager", "getDefaultSpawn", vec![], &host).unwrap(),
+        ScriptValue::Null
+    );
+    // The console sets one; a joining player is sent there.
+    rt.dispatch_command_checked(
+        PlayerId::NONE,
+        true,
+        "setdefaultspawn",
+        &["-5200.5".into(), "3600.25".into(), "70".into(), "90".into()],
+        "setdefaultspawn -5200.5 3600.25 70 90",
+        &host,
+    )
+    .unwrap();
+    let spawn = format!("{:?}", rt.call_export("americasm-spawnmanager", "getDefaultSpawn", vec![], &host).unwrap());
+    assert!(spawn.contains("-5200.5") && spawn.contains("3600.25"), "{spawn}");
+    let _ = host.drain_outbound_events();
+    rt.dispatch_event(
+        &ScriptEvent {
+            name: "playerJoining".to_owned(),
+            source: None,
+            args: vec![ScriptValue::Int(2), ScriptValue::Str("Joiner".into())],
+        },
+        &host,
+    )
+    .unwrap();
+    assert!(
+        host.drain_outbound_events().iter().any(
+            |e| matches!(e, OutboundEvent::Client { name, .. } if name == "cta:spawn:ServerRespawn")
+        ),
+        "joining player gets the default spawn"
+    );
+    // Invalid input is refused and the saved spawn stays.
+    rt.dispatch_command_checked(
+        PlayerId::NONE,
+        true,
+        "setdefaultspawn",
+        &["nan".into(), "1".into(), "1".into()],
+        "setdefaultspawn nan 1 1",
+        &host,
+    )
+    .unwrap();
+    let spawn = format!("{:?}", rt.call_export("americasm-spawnmanager", "getDefaultSpawn", vec![], &host).unwrap());
+    assert!(spawn.contains("-5200.5"), "{spawn}");
+}
+
+#[test]
+fn review_voice_range_is_local() {
+    let mut catalog = ResourceCatalog::new(repo_resources_dir());
+    let (_, errors) = catalog.refresh();
+    assert!(errors.is_empty());
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Client, LuaSandboxConfig::default());
+    for bundle in catalog.start_with_deps("americasm-voice-ui").unwrap() {
+        rt.load_resource(&bundle, &host).unwrap();
+    }
+    let local = americasm_scripting::LocalPlayerSnapshot {
+        player_id: PlayerId(1),
+        ..Default::default()
+    };
+    host.set_local_player_snapshot(local.clone());
+    rt.sync_local_player_snapshot(local);
+    for (id, range, expected) in [(2, "shout", "normal"), (1, "whisper", "whisper")] {
+        rt.sync_host_cache(
+            HashMap::new(),
+            [(
+                BagTarget::Player(PlayerId(id)),
+                "player:voice_mode".into(),
+                BagValue::Str(range.into()),
+            )],
+        );
+        rt.dispatch_state_bag_changes(&host).unwrap();
+        let ScriptValue::Map(hud) = rt
+            .call_export("americasm-voice-ui", "GetVoiceHudState", vec![], &host)
+            .unwrap()
+        else {
+            panic!("expected voice HUD");
+        };
+        assert_eq!(
+            hud.get("range_id"),
+            Some(&ScriptValue::Str(expected.into()))
+        );
+    }
+}
+
+#[test]
+fn review_freeroam_death_claims_and_releases_the_delay() {
+    let (mut rt, host) = boot_all_server_resources_with_convars(
+        None,
+        "freeroam",
+        &[("amdeath_downed_state", "off")],
+    );
+    let me = PlayerId(1);
+    let pos = [-5340., 3495., 66.8];
+    host.set_player_snapshot([(me, pos)].into_iter().collect());
+    rt.sync_host_cache([(me, pos)].into_iter().collect(), std::iter::empty());
+    let _ = host.drain_dirty_state_bags();
+    let _ = host.drain_world_ops();
+    rt.dispatch_command(me, "respawn", &[], "/respawn", &host)
+        .unwrap();
+    assert!(host.drain_world_ops().is_empty(), "alive player moved");
+    rt.dispatch_event(
+        &ScriptEvent {
+            name: "playerDied".into(),
+            source: None,
+            args: vec![
+                ScriptValue::Int(1),
+                ScriptValue::Float(-5340.),
+                ScriptValue::Float(3495.),
+                ScriptValue::Float(66.8),
+            ],
+        },
+        &host,
+    )
+    .unwrap();
+    let pending = |expected| {
+        host.drain_dirty_state_bags()
+            .into_iter()
+            .any(|(target, key, value, replicated)| {
+                target == BagTarget::Player(me)
+                    && key == "death:respawnPending"
+                    && value == BagValue::Bool(expected)
+                    && !replicated
+            })
+    };
+    assert!(pending(true));
+    assert!(host.drain_world_ops().is_empty());
+    rt.tick(3_100, &host).unwrap();
+    assert!(pending(false));
+    assert_eq!(
+        host.drain_world_ops()
+            .iter()
+            .filter(|op| matches!(op,
+        americasm_scripting::ServerWorldOp::RevivePlayer {target_id, ..} if *target_id == me))
+            .count(),
+        1
+    );
+}
+
+fn ok_is(value: &ScriptValue, expected: bool) -> bool {
+    format!("{value:?}").contains(&format!("\"ok\": Bool({expected})"))
+}
+
+#[test]
+fn review_r52_r58_pickup_never_leaves_two_copies_and_respects_buckets() {
+    let econ = Arc::new(MockEconomyBridge::default());
+    let db = Arc::new(MockResourceDb::default());
+    let (a, b, c) = (
+        "cta:cdcd0000000000000000000000000011",
+        "cta:cdcd0000000000000000000000000012",
+        "cta:cdcd0000000000000000000000000013",
+    );
+    let inv = "americasm-inventory";
+    let s = |v: &str| ScriptValue::Str(v.to_owned());
+    let row = |owner: &str| {
+        db.inv_items
+            .lock()
+            .unwrap()
+            .get(&(owner.to_owned(), "water_bottle".to_owned()))
+            .copied()
+    };
+    let (mut rt, host) = boot_persistence_runtime(Arc::clone(&econ), Arc::clone(&db));
+    for (pid, id) in [(1u16, a), (2, b), (3, c)] {
+        host.set_player_identifier(PlayerId(pid), id.to_owned());
+    }
+    let pts: BTreeMap<PlayerId, [f32; 3]> = (1..=3)
+        .map(|p| (PlayerId(p), [0.0_f32, 0.0, 70.0]))
+        .collect();
+    host.set_player_snapshot(pts.clone());
+    rt.sync_host_cache(pts.into_iter().collect(), std::iter::empty());
+    // Player 2 is in a parallel instance at the very same coordinates.
+    rt.sync_routing_buckets(
+        [(PlayerId(1), 0), (PlayerId(2), 7), (PlayerId(3), 0)]
+            .into_iter()
+            .collect(),
+    );
+    rt.call_export(inv, "AddItem", vec![ScriptValue::Int(1), s("water_bottle"), ScriptValue::Int(20)], &host)
+        .unwrap();
+    let d = rt
+        .call_export(inv, "DropItem", vec![ScriptValue::Int(1), s("water_bottle"), ScriptValue::Int(2)], &host)
+        .unwrap();
+    assert!(ok_is(&d, true), "{d:?}");
+    let pick = |rt: &mut LuaScriptRuntime, pid: i64| {
+        rt.call_export(inv, "PickupDrop", vec![ScriptValue::Int(pid), ScriptValue::Int(1)], &host)
+            .unwrap()
+    };
+
+    // R58: the other bucket cannot see or take the drop, even standing on top of it.
+    assert!(ok_is(&pick(&mut rt, 2), false));
+    assert_eq!(row(b), None);
+    assert_eq!(row(a), Some(20));
+
+    // R52: the owner's row cannot be rewritten -> the pickup fails and nothing is duplicated.
+    db.failing_inventory_owners.lock().unwrap().push(a.to_owned());
+    assert!(ok_is(&pick(&mut rt, 3), false));
+    assert_eq!(row(c), None, "picker must not be credited before the owner's escrow is released");
+    assert_eq!(row(a), Some(20));
+    db.failing_inventory_owners.lock().unwrap().clear();
+
+    // The picker's credit fails -> the drop and the owner's escrow are restored.
+    db.failing_inventory_owners.lock().unwrap().push(c.to_owned());
+    assert!(ok_is(&pick(&mut rt, 3), false));
+    assert_eq!(row(a), Some(20), "owner keeps the escrowed item");
+    assert_eq!(row(c), None);
+    db.failing_inventory_owners.lock().unwrap().clear();
+
+    // With the failures gone the very same drop can still be picked up exactly once.
+    assert!(ok_is(&pick(&mut rt, 3), true));
+    assert_eq!(row(a), Some(18));
+    assert_eq!(row(c), Some(2));
+    assert!(ok_is(&pick(&mut rt, 3), false), "a drop can only be taken once");
+    assert_eq!(row(c), Some(2));
+}
+
+#[test]
+fn review_r53_styling_purchase_is_confirmed_or_refunded() {
+    let (mut rt, host) = boot_all_server_resources(None);
+    let p2 = PlayerId(2);
+    host.set_player_identifier(p2, "cta:22222222222222222222222222222222".to_owned());
+    let pos: HashMap<PlayerId, [f32; 3]> = [(p2, [-5333.0_f32, 3481.0, 66.8])].into_iter().collect();
+    host.set_player_snapshot(pos.iter().map(|(k, v)| (*k, *v)).collect());
+    let locked_with = |look: &str| {
+        [(
+            BagTarget::Player(p2),
+            "character:appearance".to_owned(),
+            BagValue::Str(look.to_owned()),
+        )]
+    };
+    rt.sync_host_cache(pos.clone(), locked_with(r#"{"first":"Sam","last":"Morgan","top":[1,0]}"#));
+    let s = |v: &str| ScriptValue::Str(v.to_owned());
+    let cash = |rt: &mut LuaScriptRuntime| {
+        rt.call_export("americasm-economy", "GetMoney", vec![ScriptValue::Int(2), s("cash")], &host)
+            .unwrap()
+    };
+    rt.call_export("americasm-economy", "SetMoney", vec![ScriptValue::Int(2), s("cash"), ScriptValue::Int(500)], &host)
+        .unwrap();
+    let buy = |rt: &mut LuaScriptRuntime| {
+        rt.call_export("americasm-shops", "purchaseItem", vec![ScriptValue::Int(2), s("outfit_street")], &host)
+            .unwrap()
+    };
+    let shop_events = || {
+        host.drain_outbound_events()
+            .into_iter()
+            .filter_map(|e| match e {
+                OutboundEvent::Client { name, args, .. } if name == "cta:shops:purchaseResult" => {
+                    Some(format!("{args:?}"))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let wait = |rt: &mut LuaScriptRuntime, ms: u64| {
+        for _ in 0..(ms / 500) {
+            rt.tick(500, &host).unwrap();
+        }
+    };
+
+    // 1. The server never applies the change: the player is never charged, no success notice.
+    let _ = shop_events();
+    assert!(ok_is(&buy(&mut rt), true));
+    assert_eq!(cash(&mut rt), ScriptValue::Int(500), "nothing is charged before the result");
+    let first = shop_events();
+    assert!(first.len() == 1 && first[0].contains("pending"), "{first:?}");
+    assert!(ok_is(&buy(&mut rt), false), "a second purchase while one is pending");
+    wait(&mut rt, 16_000);
+    assert_eq!(cash(&mut rt), ScriptValue::Int(500));
+    let failed = shop_events();
+    assert!(
+        failed.len() == 1 && failed[0].contains("not charged") && !failed[0].contains("pending"),
+        "{failed:?}"
+    );
+    assert_eq!(
+        rt.call_export("americasm-shops", "getPurchaseHistoryCount", vec![], &host).unwrap(),
+        ScriptValue::Int(0)
+    );
+
+    // 2. The server accepts the change (new authoritative appearance): charge, then success.
+    assert!(ok_is(&buy(&mut rt), true));
+    let _ = shop_events();
+    rt.sync_host_cache(pos.clone(), locked_with(r#"{"first":"Sam","last":"Morgan","top":[4,0]}"#));
+    wait(&mut rt, 1_000);
+    let done = shop_events();
+    assert!(
+        done.len() == 1 && done[0].contains("cash_remaining") && !done[0].contains("pending"),
+        "{done:?}"
+    );
+    assert_eq!(cash(&mut rt), ScriptValue::Int(350));
+    assert_eq!(
+        rt.call_export("americasm-shops", "getPurchaseHistoryCount", vec![], &host).unwrap(),
+        ScriptValue::Int(1)
+    );
+
+    // 3. Leaving or a shop restart while an order is pending charges nothing.
+    assert!(ok_is(&buy(&mut rt), true));
+    rt.dispatch_event(
+        &ScriptEvent {
+            name: "playerDropped".to_owned(),
+            source: None,
+            args: vec![ScriptValue::Int(2)],
+        },
+        &host,
+    )
+    .unwrap();
+    rt.sync_host_cache(pos.clone(), locked_with(r#"{"first":"Sam","last":"Morgan","top":[9,0]}"#));
+    wait(&mut rt, 16_000);
+    assert_eq!(
+        rt.call_export("americasm-shops", "getPurchaseHistoryCount", vec![], &host).unwrap(),
+        ScriptValue::Int(1),
+        "a dropped order is never charged or recorded"
+    );
+}
+
+#[test]
+fn review_r60_unpaid_job_stop_does_not_advance() {
+    let (mut rt, host) = boot_all_server_resources(None);
+    let p1 = PlayerId(1);
+    host.set_player_identifier(p1, "cta:cccc0000000000000000000000000044".to_owned());
+    let at: BTreeMap<PlayerId, [f32; 3]> = [(p1, [-5340.0_f32, 3495.0, 66.8])].into_iter().collect();
+    host.set_player_snapshot(at.clone());
+    rt.sync_host_cache(at.into_iter().collect(), std::iter::empty());
+    let s = |v: &str| ScriptValue::Str(v.to_owned());
+    rt.call_export("americasm-jobs-starter", "SetPlayerJob", vec![ScriptValue::Int(1), s("delivery")], &host)
+        .unwrap();
+    rt.call_export("americasm-jobs-starter", "SetOnDuty", vec![ScriptValue::Int(1), ScriptValue::Bool(true)], &host)
+        .unwrap();
+    // Payroll is down.
+    rt.unload_resource_with_host("americasm-economy", &host).unwrap();
+    for _ in 0..2 {
+        let res = rt
+            .call_export("americasm-jobs-starter", "AdvanceCheckpoint", vec![ScriptValue::Int(1)], &host)
+            .unwrap();
+        let text = format!("{res:?}");
+        assert!(ok_is(&res, false) && text.contains("payroll"), "{text}");
+    }
+    let job = format!(
+        "{:?}",
+        rt.call_export("americasm-jobs-starter", "GetPlayerJob", vec![ScriptValue::Int(1)], &host)
+            .unwrap()
+    );
+    assert!(job.contains("\"completed\": Int(0)") && job.contains("\"routeIndex\": Int(1)"), "{job}");
+}
+
+#[test]
+fn review_r61_garage_spawn_is_rolled_back_when_not_persisted() {
+    use americasm_scripting::ServerWorldOp;
+    let econ = Arc::new(MockEconomyBridge::default());
+    let db = Arc::new(MockResourceDb::default());
+    let (mut rt, host) = boot_persistence_runtime(econ, Arc::clone(&db));
+    host.set_player_identifier(PlayerId(1), "cta:ffff0000000000000000000000000071".to_owned());
+    let pts: BTreeMap<PlayerId, [f32; 3]> = [(PlayerId(1), [-5365.0_f32, 3468.0, 66.8])].into_iter().collect();
+    host.set_player_snapshot(pts.clone());
+    rt.sync_host_cache(pts.into_iter().collect(), std::iter::empty());
+    let s = |v: &str| ScriptValue::Str(v.to_owned());
+    let g = "americasm-garage";
+    let reg = rt
+        .call_export(g, "RegisterVehicle", vec![ScriptValue::Int(1), s("sultan"), s("ROLL-01"), s("harbor_central")], &host)
+        .unwrap();
+    assert!(ok_is(&reg, true), "{reg:?}");
+    let _ = host.drain_world_ops();
+
+    *db.fail_garage_updates.lock().unwrap() = true;
+    let spawn = |rt: &mut LuaScriptRuntime| {
+        rt.call_export(g, "SpawnVehicle", vec![ScriptValue::Int(1), s("ROLL-01"), s("harbor_central")], &host)
+            .unwrap()
+    };
+    assert!(ok_is(&spawn(&mut rt), false), "unconfirmed spawn must not mark the car outside");
+    let ops = host.drain_world_ops();
+    let spawned = ops.iter().find_map(|op| match op {
+        ServerWorldOp::SpawnServerVehicle { net_id, .. } => Some(*net_id),
+        _ => None,
+    });
+    let spawned = spawned.expect("the entity was created");
+    assert!(
+        ops.iter().any(|op| matches!(op, ServerWorldOp::DeleteServerVehicle { net_id } if *net_id == spawned)),
+        "the orphaned entity must be removed: {ops:?}"
+    );
+
+    // Still stored, so the player keeps access and a later spawn works.
+    *db.fail_garage_updates.lock().unwrap() = false;
+    assert!(ok_is(&spawn(&mut rt), true));
+}
+
+#[test]
+fn review_r62_creator_needs_the_authoritative_record_and_grants_from_it() {
+    let db = Arc::new(MockResourceDb::default());
+    let (mut rt, host) = boot_all_server_resources(Some(Arc::clone(&db)));
+    let p1 = PlayerId(1);
+    let cta = "cta:cccc0000000000000000000000000062";
+    host.set_player_identifier(p1, cta.to_owned());
+    let pos: HashMap<PlayerId, [f32; 3]> = [(p1, [0.0_f32, 0.0, 70.0])].into_iter().collect();
+    host.set_player_snapshot(pos.iter().map(|(k, v)| (*k, *v)).collect());
+    rt.sync_host_cache(pos.clone(), std::iter::empty());
+    let s = |v: &str| ScriptValue::Str(v.to_owned());
+    let locked = |rt: &mut LuaScriptRuntime| {
+        rt.call_export("americasm-character-creator", "IsCharacterLocked", vec![ScriptValue::Int(1)], &host)
+            .unwrap()
+    };
+
+    // The Lua submit path alone cannot create a lock the server store does not know.
+    let forged = rt
+        .call_export(
+            "americasm-character-creator",
+            "CompleteCreator",
+            vec![ScriptValue::Int(1), s("Ana"), s("Diaz"), s("human_a")],
+            &host,
+        )
+        .unwrap();
+    assert!(ok_is(&forged, false), "{forged:?}");
+    assert_eq!(locked(&mut rt), ScriptValue::Bool(false));
+    assert!(db.creator_grants.lock().unwrap().is_empty());
+
+    // A character created by the native path (replicated store bag) is granted and locked.
+    rt.sync_host_cache(
+        pos,
+        [(
+            BagTarget::Player(p1),
+            "character:appearance".to_owned(),
+            BagValue::Str(r#"{"first":"Ana","last":"Diaz","model":"0x0000000000000003"}"#.to_owned()),
+        )],
+    );
+    rt.dispatch_state_bag_changes(&host).unwrap();
+    assert_eq!(locked(&mut rt), ScriptValue::Bool(true));
+    assert!(db.creator_grants.lock().unwrap().contains_key(cta));
+}
+
+#[test]
+fn review_death_resource_stop_releases_the_respawn_claim() {
+    let (mut rt, host) = boot_all_server_resources_with_convars(
+        None,
+        "freeroam",
+        &[("amdeath_downed_state", "off")],
+    );
+    let me = PlayerId(1);
+    let pos = [-5340., 3495., 66.8];
+    host.set_player_snapshot([(me, pos)].into_iter().collect());
+    rt.sync_host_cache([(me, pos)].into_iter().collect(), std::iter::empty());
+    rt.dispatch_event(
+        &ScriptEvent {
+            name: "playerDied".into(),
+            source: None,
+            args: vec![
+                ScriptValue::Int(1),
+                ScriptValue::Float(-5340.),
+                ScriptValue::Float(3495.),
+                ScriptValue::Float(66.8),
+            ],
+        },
+        &host,
+    )
+    .unwrap();
+    let _ = host.drain_dirty_state_bags();
+    rt.dispatch_event(
+        &ScriptEvent {
+            name: "onResourceStop".to_owned(),
+            source: None,
+            args: vec![ScriptValue::Str("americasm-death-respawn".to_owned())],
+        },
+        &host,
+    )
+    .unwrap();
+    rt.unload_resource_with_host("americasm-death-respawn", &host).unwrap();
+    let released = host
+        .drain_dirty_state_bags()
+        .into_iter()
+        .any(|(target, key, value, replicated)| {
+            target == BagTarget::Player(me)
+                && key == "death:respawnPending"
+                && value == BagValue::Bool(false)
+                && !replicated
+        });
+    assert!(released, "a restart must not leave the claim set");
 }

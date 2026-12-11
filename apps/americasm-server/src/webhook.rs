@@ -569,13 +569,24 @@ fn webhook_worker_loop(rx: mpsc::Receiver<WebhookJob>) {
             }
         };
         if job.parsed.is_https {
-            // Post-DNS SSRF validation passed; pure-std build has no external TLS crate linked.
-            tracing::debug!(
-                resource = %job.resource,
-                host = %job.parsed.host,
-                addr = %addrs[0],
-                "validated SSRF-safe HTTPS webhook target (configure reverse TLS proxy or HTTP internal relay for pure-std builds)"
-            );
+            // The server links no TLS library, so HTTPS (every Discord webhook) goes through the
+            // system `curl` (Windows 10+ and every Linux image ship it), pinned with `--resolve` to
+            // the address that just passed the SSRF check so DNS cannot be swapped in between.
+            match send_pinned_https_via_curl(addrs[0], &job) {
+                Ok(status) if (200..300).contains(&status) => {}
+                Ok(status) => tracing::warn!(
+                    resource = %job.resource,
+                    host = %job.parsed.host,
+                    status,
+                    "outbound HTTPS webhook was refused by the remote server"
+                ),
+                Err(err) => tracing::warn!(
+                    resource = %job.resource,
+                    host = %job.parsed.host,
+                    %err,
+                    "outbound HTTPS webhook delivery failed"
+                ),
+            }
             continue;
         }
         if let Err(err) = send_pinned_http_request(addrs[0], &job) {
@@ -587,6 +598,93 @@ fn webhook_worker_loop(rx: mpsc::Receiver<WebhookJob>) {
             );
         }
     }
+}
+
+fn send_pinned_https_via_curl(addr: SocketAddr, job: &WebhookJob) -> Result<u16, String> {
+    use std::process::{Command, Stdio};
+    let ip = match addr.ip() {
+        IpAddr::V6(v6) => format!("[{v6}]"),
+        IpAddr::V4(v4) => v4.to_string(),
+    };
+    let host = job
+        .parsed
+        .host
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    let url = format!(
+        "https://{}:{}{}",
+        if host.contains(':') {
+            format!("[{host}]")
+        } else {
+            host.to_owned()
+        },
+        job.parsed.port,
+        job.parsed.path_and_query
+    );
+    let mut cmd = Command::new("curl");
+    cmd.arg("--silent")
+        .arg("--show-error")
+        .arg("--proto")
+        .arg("=https")
+        .arg("--max-redirs")
+        .arg("0")
+        .arg("--max-time")
+        .arg(WEBHOOK_IO_TIMEOUT.as_secs().max(1).to_string())
+        .arg("--max-filesize")
+        .arg(MAX_RESPONSE_BYTES.to_string())
+        .arg("--resolve")
+        .arg(format!("{host}:{}:{ip}", job.parsed.port))
+        .arg("--request")
+        .arg(&job.method)
+        .arg("--user-agent")
+        .arg("AmericasM-Server/1.0")
+        .arg("--output")
+        .arg(if cfg!(windows) { "NUL" } else { "/dev/null" })
+        .arg("--write-out")
+        .arg("%{http_code}");
+    let mut has_content_type = false;
+    for (k, v) in &job.headers {
+        if k.eq_ignore_ascii_case("content-type") {
+            has_content_type = true;
+        }
+        cmd.arg("--header").arg(format!("{k}: {v}"));
+    }
+    if !job.body.is_empty() {
+        if !has_content_type {
+            cmd.arg("--header").arg("Content-Type: application/json");
+        }
+        cmd.arg("--data-binary").arg("@-");
+    }
+    cmd.arg("--").arg(&url);
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("HTTPS webhooks need curl on PATH ({e})"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(job.body.as_bytes());
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("curl did not finish: {e}"))?;
+    let code = String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<u16>()
+        .unwrap_or(0);
+    if code == 0 {
+        return Err(format!(
+            "curl failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(code)
 }
 
 fn send_pinned_http_request(addr: SocketAddr, job: &WebhookJob) -> Result<u16, String> {

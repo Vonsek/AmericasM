@@ -14,7 +14,21 @@ use crate::sync::{
 pub const PROTOCOL_MAGIC: [u8; 4] = *b"LMP1";
 
 /// Current wire protocol version.
+///
+/// Crossplay rule: this number is **not** bumped for additive changes (new message tags, new
+/// trailing fields, new `NetEvent` names). Those ride on capability bits and
+/// [`crate::compat::WIRE_SCHEMA_REV`]. A bump is reserved for a change that an older peer cannot
+/// skip, and the previous number must then stay inside the supported window below.
 pub const PROTOCOL_VERSION: u8 = 2;
+
+/// Oldest wire protocol version this build still accepts in packet headers and `Hello`.
+pub const MIN_SUPPORTED_PROTOCOL_VERSION: u8 = 2;
+
+/// True when `version` falls inside `MIN_SUPPORTED_PROTOCOL_VERSION..=PROTOCOL_VERSION`.
+#[inline]
+pub const fn protocol_version_supported(version: u8) -> bool {
+    version >= MIN_SUPPORTED_PROTOCOL_VERSION && version <= PROTOCOL_VERSION
+}
 
 /// Default UDP server port.
 pub const DEFAULT_PORT: u16 = 30120;
@@ -340,6 +354,16 @@ pub enum BotMode {
     Orbit = 1,
     /// Concentric rings spaced ~3.5 m apart around the first real connected player.
     Crowd = 2,
+    /// Drives its own car in a 15 m circle around the first real connected player at ~10 m/s
+    /// (a steady moving remote car for testing vehicle sync).
+    Drive = 3,
+    /// Stands on a fixed spot next to the first real connected player and, every 10 s, jumps
+    /// twice and then stands 4 s on a 1.4 m ledge that is not there (tests remote jumps and
+    /// players on car roofs).
+    Hop = 4,
+    /// Replays the first real connected player a few seconds late on the same path, in the same
+    /// clothes and car, so one person can watch themselves as other players see them.
+    Ghost = 5,
 }
 
 impl BotMode {
@@ -352,6 +376,9 @@ impl BotMode {
             0 => Some(Self::Mirror),
             1 => Some(Self::Orbit),
             2 => Some(Self::Crowd),
+            3 => Some(Self::Drive),
+            4 => Some(Self::Hop),
+            5 => Some(Self::Ghost),
             _ => None,
         }
     }
@@ -361,6 +388,9 @@ impl BotMode {
             Self::Mirror => "mirror",
             Self::Orbit => "orbit",
             Self::Crowd => "crowd",
+            Self::Drive => "drive",
+            Self::Hop => "hop",
+            Self::Ghost => "ghost",
         }
     }
 }
@@ -379,7 +409,10 @@ impl FromStr for BotMode {
             "mirror" | "0" => Ok(Self::Mirror),
             "orbit" | "1" => Ok(Self::Orbit),
             "crowd" | "2" => Ok(Self::Crowd),
-            _ => Err("expected 'mirror', 'orbit', or 'crowd'"),
+            "drive" | "3" => Ok(Self::Drive),
+            "hop" | "4" => Ok(Self::Hop),
+            "ghost" | "5" => Ok(Self::Ghost),
+            _ => Err("expected 'mirror', 'orbit', 'crowd', 'drive', 'hop' or 'ghost'"),
         }
     }
 }
@@ -400,6 +433,41 @@ pub fn decode_admin_bot_add(payload: &[u8]) -> Option<(BotMode, u16)> {
     let mode = BotMode::from_u8(payload[0])?;
     let count = u16::from_le_bytes([payload[1], payload[2]]);
     Some((mode, count))
+}
+
+/// Engine `NetEvent` (server -> client): these vehicles were deleted on the server, so clients
+/// drop them at once instead of after their 10 s stale timeout. Payload: [`encode_vehicle_removed`].
+/// Clients without it pass it to scripts unhandled and keep the timeout.
+pub const EVENT_VEHICLE_REMOVED: &str = "__americasm:vehicle_removed";
+
+/// Most vehicle ids in one [`EVENT_VEHICLE_REMOVED`] payload (fits [`MAX_EVENT_PAYLOAD_LEN`]).
+pub const MAX_VEHICLES_REMOVED_PER_EVENT: usize = (MAX_EVENT_PAYLOAD_LEN - 4) / 4;
+
+/// Encodes the payload for [`EVENT_VEHICLE_REMOVED`] (`[server_tick: u32 LE, net_id: u32 LE..]`).
+/// Ids past [`MAX_VEHICLES_REMOVED_PER_EVENT`] are left out: send them in another event.
+pub fn encode_vehicle_removed(server_tick: u32, ids: &[NetEntityId]) -> Vec<u8> {
+    let ids = &ids[..ids.len().min(MAX_VEHICLES_REMOVED_PER_EVENT)];
+    let mut out = Vec::with_capacity(4 + ids.len() * 4);
+    out.extend_from_slice(&server_tick.to_le_bytes());
+    for id in ids {
+        out.extend_from_slice(&id.raw().to_le_bytes());
+    }
+    out
+}
+
+/// Decodes the payload for [`EVENT_VEHICLE_REMOVED`]: `(server_tick, ids)`.
+pub fn decode_vehicle_removed(payload: &[u8]) -> Option<(u32, Vec<NetEntityId>)> {
+    if payload.len() < 8
+        || !payload.len().is_multiple_of(4)
+        || payload.len() > 4 + 4 * MAX_VEHICLES_REMOVED_PER_EVENT
+    {
+        return None;
+    }
+    let mut words = payload
+        .chunks_exact(4)
+        .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
+    let tick = words.next()?;
+    Some((tick, words.map(NetEntityId).collect()))
 }
 
 /// Unreliable player & vehicle transform snapshot.

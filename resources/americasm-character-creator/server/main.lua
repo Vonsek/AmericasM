@@ -178,6 +178,57 @@ local function beginCreator(playerId)
     return true, "creator opened"
 end
 
+-- The server's CharacterStore (native character create) is the single source of truth: it is
+-- what survives a reconnect, and it publishes the replicated `character:appearance` bag
+-- (`{"first":..,"last":..,"model":..}`). This resource never writes that bag itself; it only
+-- issues its one-time grants and closes the creator session once the record exists there.
+local function authoritativeAppearance(pid)
+    local appearance = GetStateBag("player:" .. tostring(pid), "character:appearance")
+    if type(appearance) == "string" and string.find(appearance, '"first"', 1, true) ~= nil then
+        return appearance
+    end
+    return nil
+end
+
+local function hasCreatorRecord(ctaId)
+    return lockedCharacters[ctaId] ~= nil or grantedIdentities[ctaId] == true or loadLockedFromDb(ctaId)
+end
+
+local function finalizeCreation(pid, ctaId, fullName, modelStr)
+    local now = os.time()
+    lockedCharacters[ctaId] = {
+        fullName = fullName,
+        model = modelStr,
+        createdAt = now,
+    }
+    activeSessions[pid] = nil
+
+    -- The native create already leaves the private creator bucket; do it here only if the
+    -- player is somehow still in it.
+    if CreatorConfig.isolateRoutingBucket and SetPlayerRoutingBucket then
+        local inCreator = type(GetPlayerRoutingBucket) ~= "function"
+            or GetPlayerRoutingBucket(pid) == CreatorConfig.creatorBucketBase + pid
+        if inCreator then
+            SetPlayerRoutingBucket(pid, 0)
+        end
+    end
+
+    local bag = "player:" .. tostring(pid)
+    SetStateBag(bag, "creator:active", false, true)
+    SetStateBag(bag, "character:rp_locked", true, true)
+
+    -- Apply one-time starter balance grant keyed by persistent cta_id (never overwrites non-zero balances).
+    grantStarterBalanceOnce(pid, ctaId)
+    persistCreatorGrant(ctaId, fullName, modelStr, now)
+
+    TriggerClientEvent("cta:creator:locked", pid, {
+        name = fullName,
+        model = modelStr,
+        starter_cash = CreatorConfig.starterCash,
+        starter_bank = CreatorConfig.starterBank,
+    })
+end
+
 local function completeCreator(playerId, firstName, lastName, pedModel)
     local pid, ctaId = resolvePlayerIdentity(playerId)
     if pid == nil or ctaId == nil then
@@ -186,7 +237,7 @@ local function completeCreator(playerId, firstName, lastName, pedModel)
     if not CreatorConfig.enabled then
         return false, "character creator add-on is disabled"
     end
-    if isLocked(pid) then
+    if hasCreatorRecord(ctaId) then
         TriggerClientEvent(
             "cta:creator:rejected",
             pid,
@@ -204,46 +255,42 @@ local function completeCreator(playerId, firstName, lastName, pedModel)
         TriggerClientEvent("cta:creator:rejected", pid, modelOrErr)
         return false, modelOrErr
     end
-
-    local modelStr = modelOrErr
-    local now = os.time()
-    lockedCharacters[ctaId] = {
-        fullName = fullOrErr,
-        model = modelStr,
-        createdAt = now,
-    }
-    activeSessions[pid] = nil
-
-    -- Return player from solo creator bucket back to shared world bucket 0.
-    if CreatorConfig.isolateRoutingBucket and SetPlayerRoutingBucket then
-        SetPlayerRoutingBucket(pid, 0)
+    -- No lock, bag or grant without the authoritative record: a character that only this
+    -- resource knew about would look new again to the server after a reconnect.
+    if authoritativeAppearance(pid) == nil then
+        TriggerClientEvent(
+            "cta:creator:rejected",
+            pid,
+            "Your character has not been saved by the server yet."
+        )
+        return false, "character not saved by the server character store yet"
     end
-
-    local bag = "player:" .. tostring(pid)
-    SetStateBag(bag, "creator:active", false, true)
-    SetStateBag(bag, "character:rp_locked", true, true)
-    SetStateBag(
-        bag,
-        "character:appearance",
-        string.format(
-            '{"name":"%s","model":"%s","locked":true}',
-            EscapeJsonString(fullOrErr),
-            EscapeJsonString(modelStr)
-        ),
-        true
-    )
-
-    -- Apply one-time starter balance grant keyed by persistent cta_id (never overwrites non-zero balances).
-    grantStarterBalanceOnce(pid, ctaId)
-    persistCreatorGrant(ctaId, fullOrErr, modelStr, now)
-
-    TriggerClientEvent("cta:creator:locked", pid, {
-        name = fullOrErr,
-        model = modelStr,
-        starter_cash = CreatorConfig.starterCash,
-        starter_bank = CreatorConfig.starterBank,
-    })
+    finalizeCreation(pid, ctaId, fullOrErr, modelOrErr)
     return true, fullOrErr
+end
+
+-- A character created through the native creator reaches this resource as the authoritative
+-- bag; issue the one-time grants and close the creator session from there.
+local function onAuthoritativeCharacter(bagName)
+    local pid = parsePlayerId(string.match(tostring(bagName), "^player:(%d+)$"))
+    if pid == nil or not CreatorConfig.enabled then
+        return
+    end
+    local _, ctaId = resolvePlayerIdentity(pid)
+    local appearance = authoritativeAppearance(pid)
+    if ctaId == nil or appearance == nil or hasCreatorRecord(ctaId) then
+        return
+    end
+    local first = string.match(appearance, '"first":"([^"]*)"') or ""
+    local last = string.match(appearance, '"last":"([^"]*)"') or ""
+    local model = string.match(appearance, '"model":"([^"]*)"') or ""
+    finalizeCreation(pid, ctaId, (first .. " " .. last), model)
+end
+
+if type(AddStateBagChangeHandler) == "function" then
+    AddStateBagChangeHandler("character:appearance", nil, function(bagName)
+        pcall(onAuthoritativeCharacter, bagName)
+    end)
 end
 
 RegisterNetEvent("cta:creator:begin", function()

@@ -236,6 +236,9 @@ mod tests {
         assert_eq!(latest2, latest);
         assert_eq!(delta.len(), 3);
         assert_eq!(delta[0].seq, latest - 2);
-        assert!(ring.to_json_since(latest - 1, 10).contains("\"latest_seq\":"));
+        assert!(
+            ring.to_json_since(latest - 1, 10)
+                .contains("\"latest_seq\":")
+        );
     }
 }

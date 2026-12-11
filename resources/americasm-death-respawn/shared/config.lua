@@ -1,32 +1,50 @@
--- Shared configuration for the toggleable RP downed-state & hospital respawn add-on.
+-- Shared configuration for death handling: hospital respawn, plus an optional downed state.
 
 DeathRespawnConfig = {
     enabled = true,
+    -- Downed state: a killed player lies on the floor until the respawn timer, an EMS revive or the
+    -- bleedout, on every preset. "auto" turns it on only when the server runs the rp-starter
+    -- preset; false respawns at the hospital right after the death. The convar
+    -- `amdeath_downed_state` (auto | on | off) overrides this without editing the file.
     rpDownedStateEnabled = true,
     -- Other resources allowed to call the RevivePlayer export with src = 0 (trusted console),
     -- i.e. resources that do their own permission check first.
     trustedExportCallers = { "americasm-admin-menu" },
-    respawnTimerSecs = 60,
+    respawnTimerSecs = 120,
     bleedoutTimerSecs = 300,
+    -- The same on the other presets (freeroam): a short wait on the floor before /respawn, and
+    -- the hospital on its own after the bleedout.
+    freeroamRespawnTimerSecs = 10,
+    freeroamBleedoutTimerSecs = 30,
+    -- Without the downed state: wait this long after a death before the hospital respawn, so the
+    -- game has finished the death (a ped revived mid-fall dies again on landing).
+    freeroamRespawnDelayMs = 3000,
     hospitals = {
+        -- Both points were walked in-game: solid floor at this height, off the road, no drop.
         {
             id = "harbor_medical",
             label = "Harbor Medical Center",
-            x = -5310.0,
-            y = 3420.0,
+            x = -5329.7,
+            y = 3437.0,
             z = 67.0,
             heading = 0.0,
         },
         {
-            id = "north_clinic",
-            label = "Northside Clinic",
-            x = -4920.0,
-            y = 3810.0,
-            z = 69.5,
-            heading = 90.0,
+            id = "harbor_plaza",
+            label = "Harbor Plaza",
+            x = -5351.0,
+            y = 3492.5,
+            z = 67.0,
+            heading = 0.0,
         },
     },
 }
+
+-- `true` when the server's gameplay preset (`preset` in server.toml) is a roleplay one.
+function IsRoleplayPreset()
+    local preset = string.lower(tostring(GetConvar("world_preset", "freeroam")))
+    return preset == "rp-starter" or preset == "rp_starter" or preset == "rp" or preset == "roleplay"
+end
 
 function IsFiniteDeathCoord(v)
     return type(v) == "number" and v == v and v ~= math.huge and v ~= -math.huge

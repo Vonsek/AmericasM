@@ -33,6 +33,21 @@ fn fresh_temp_dir(label: &str) -> PathBuf {
     dir
 }
 
+/// A release's signature profile and its signature, in `dir` (every release has one).
+fn write_signed_profile(dir: &Path, signer: &PlayerIdentity, version: &str) {
+    let toml = format!("[signatures]\nversion = \"{version}\"\n");
+    fs::write(dir.join("americasm-signatures.toml"), &toml).unwrap();
+    sign_asi_bytes(
+        toml.as_bytes(),
+        "americasm-signatures.toml",
+        version,
+        signer,
+    )
+    .unwrap()
+    .save_json(&dir.join("americasm-signatures.toml.sig.json"))
+    .unwrap();
+}
+
 fn seed_sp_data_dir(target: &Path) -> String {
     let sp_data = target.join(SP_DATA_SUBDIR);
     fs::create_dir_all(sp_data.join("saves")).unwrap();
@@ -77,6 +92,7 @@ fn valid_verified_install_preserves_sp_data_blake3_and_clean_uninstall() {
     fs::write(&asi_src, asi_bytes).unwrap();
     let sig = sign_asi_bytes(asi_bytes, ASI_FILENAME, "0.2.0", &signer).unwrap();
     sig.save_json(&sig_src).unwrap();
+    write_signed_profile(&staging, &signer, "0.2.0");
 
     // 1. Verified install succeeds.
     let receipt = install_verified(&InstallRequest {
@@ -295,24 +311,36 @@ fn cli_binary_install_status_and_uninstall_end_to_end() {
         .unwrap()
         .save_json(&sig_src)
         .unwrap();
+    write_signed_profile(&staging, &signer, "0.4.0");
 
     let exe = env!("CARGO_BIN_EXE_AmericasM-Setup");
+    // Keep the run off this PC's real settings: no `americasm://` registration pointing at the
+    // temporary folder, and per-user AmericasM files go to the test folder.
+    let profile = root.join("profile");
+    fs::create_dir_all(&profile).unwrap();
+    let sandboxed = |args: &[&str]| {
+        let mut cmd = Command::new(exe);
+        cmd.args(args)
+            .env(americasm_installer::SKIP_URL_PROTOCOL_ENV, "1")
+            .env("LOCALAPPDATA", &profile)
+            .env("APPDATA", &profile);
+        cmd
+    };
 
     // Install via CLI
-    let out = Command::new(exe)
-        .args([
-            "install",
-            "--target",
-            target.to_str().unwrap(),
-            "--asi",
-            asi_src.to_str().unwrap(),
-            "--sig",
-            sig_src.to_str().unwrap(),
-            "--pubkey",
-            &pubkey_hex,
-        ])
-        .output()
-        .expect("run install");
+    let out = sandboxed(&[
+        "install",
+        "--target",
+        target.to_str().unwrap(),
+        "--asi",
+        asi_src.to_str().unwrap(),
+        "--sig",
+        sig_src.to_str().unwrap(),
+        "--pubkey",
+        &pubkey_hex,
+    ])
+    .output()
+    .expect("run install");
     assert!(
         out.status.success(),
         "install failed: {}",
@@ -323,31 +351,30 @@ fn cli_binary_install_status_and_uninstall_end_to_end() {
     );
 
     // Status via CLI
-    let st = Command::new(exe)
-        .args([
-            "status",
-            "--target",
-            target.to_str().unwrap(),
-            "--pubkey",
-            &pubkey_hex,
-        ])
-        .output()
-        .expect("run status");
+    let st = sandboxed(&[
+        "status",
+        "--target",
+        target.to_str().unwrap(),
+        "--pubkey",
+        &pubkey_hex,
+    ])
+    .output()
+    .expect("run status");
     assert!(st.status.success());
     let st_out = String::from_utf8_lossy(&st.stdout);
     assert!(st_out.contains("Installed:          true"));
     assert!(st_out.contains("Signature valid:    true"));
+    assert!(st_out.contains("Launch check:       ok"), "{st_out}");
 
     // Uninstall via CLI
-    let un = Command::new(exe)
-        .args([
-            "uninstall",
-            "--target",
-            target.to_str().unwrap(),
-            "--purge-data-mp",
-        ])
-        .output()
-        .expect("run uninstall");
+    let un = sandboxed(&[
+        "uninstall",
+        "--target",
+        target.to_str().unwrap(),
+        "--purge-data-mp",
+    ])
+    .output()
+    .expect("run uninstall");
     assert!(un.status.success());
     assert!(!target.join(MODS_SUBDIR).exists());
     assert!(!target.join(ENABLED_MARKER_FILENAME).exists());
@@ -543,6 +570,7 @@ fn auto_updater_ed25519_tamper_rejection_atomic_upgrade_and_sp_isolation() {
         .unwrap()
         .save_json(&v1_sig)
         .unwrap();
+    write_signed_profile(&staging, &signer, "1.0.0");
     install_verified(&InstallRequest {
         target_dir: target.clone(),
         asi_path: v1_asi,
@@ -585,6 +613,7 @@ fn auto_updater_ed25519_tamper_rejection_atomic_upgrade_and_sp_isolation() {
             asi_sig_json: v2_asi_sig.clone(),
             signatures_toml: Some((v2_toml.to_vec(), v2_toml_sig.clone())),
             setup_exe: None,
+            load_proxy: None,
         },
         &pubkey_hex,
     )
@@ -609,6 +638,7 @@ fn auto_updater_ed25519_tamper_rejection_atomic_upgrade_and_sp_isolation() {
             asi_sig_json: v2_asi_sig.clone(),
             signatures_toml: Some((v2_toml.to_vec(), rogue_toml_sig)),
             setup_exe: None,
+            load_proxy: None,
         },
         &pubkey_hex,
     )
@@ -619,7 +649,11 @@ fn auto_updater_ed25519_tamper_rejection_atomic_upgrade_and_sp_isolation() {
         fs::read(target.join(MODS_SUBDIR).join(ASI_FILENAME)).unwrap(),
         v1_bytes
     );
-    assert!(!target.join(SIGNATURES_TOML_FILENAME).exists());
+    // The installed (v1.0.0) profile is untouched.
+    assert_ne!(
+        fs::read(target.join(SIGNATURES_TOML_FILENAME)).unwrap(),
+        v2_toml
+    );
 
     // 3. Valid signed v1.1.0 upgrade swaps all 3 artifacts cleanly and updates americasm_version.txt!
     let report = apply_verified_staged_update(
@@ -631,6 +665,7 @@ fn auto_updater_ed25519_tamper_rejection_atomic_upgrade_and_sp_isolation() {
             asi_sig_json: v2_asi_sig,
             signatures_toml: Some((v2_toml.to_vec(), v2_toml_sig)),
             setup_exe: Some((v2_exe.to_vec(), v2_exe_sig)),
+            load_proxy: None,
         },
         &pubkey_hex,
     )
@@ -649,7 +684,12 @@ fn auto_updater_ed25519_tamper_rejection_atomic_upgrade_and_sp_isolation() {
         fs::read(target.join(SIGNATURES_TOML_FILENAME)).unwrap(),
         v2_toml
     );
-    assert_eq!(fs::read(target.join(SETUP_EXE_FILENAME)).unwrap(), v2_exe);
+    // The release's Setup is kept as the program players start.
+    assert_eq!(
+        fs::read(target.join(americasm_installer::PROGRAM_EXE_FILENAME)).unwrap(),
+        v2_exe
+    );
+    assert!(!target.join(SETUP_EXE_FILENAME).exists());
     assert_eq!(
         fs::read_to_string(target.join(VERSION_FILENAME))
             .unwrap()
@@ -906,27 +946,31 @@ fn shortcut_formatting_and_silent_launcher_spec_enforce_larp_mp_zero_and_isolati
 
     let target = PathBuf::from(r"K:\Larp Game");
     let desktop = PathBuf::from(r"C:\Users\Player\Desktop");
-    let programs = PathBuf::from(r"C:\Users\Player\AppData\Roaming\Microsoft\Windows\Start Menu\Programs");
+    let programs =
+        PathBuf::from(r"C:\Users\Player\AppData\Roaming\Microsoft\Windows\Start Menu\Programs");
     let specs = build_shortcut_specs(
         &target,
         &InstallOptions::default(),
         Some(&desktop),
         Some(&programs),
     );
-    assert_eq!(specs.len(), 3);
-    assert_eq!(specs[0].link_path, target.join(PLAY_SHORTCUT_FILENAME));
-    assert_eq!(specs[1].link_path, desktop.join(PLAY_SHORTCUT_FILENAME));
+    // Desktop and Start menu only: the program itself sits in the game folder.
+    assert_eq!(specs.len(), 2);
+    assert_eq!(specs[0].link_path, desktop.join(PLAY_SHORTCUT_FILENAME));
     assert_eq!(
-        specs[2].link_path,
-        programs.join(START_MENU_SUBDIR).join(PLAY_SHORTCUT_FILENAME)
+        specs[1].link_path,
+        programs
+            .join(START_MENU_SUBDIR)
+            .join(PLAY_SHORTCUT_FILENAME)
     );
     for s in &specs {
-        assert_eq!(s.target_exe, target.join(SETUP_EXE_FILENAME));
-        assert_eq!(s.icon_path, target.join(SETUP_EXE_FILENAME));
+        let program = target.join(americasm_installer::PROGRAM_EXE_FILENAME);
+        assert_eq!(s.target_exe, program);
+        assert_eq!(s.icon_path, program);
         assert_eq!(s.arguments, r#"--launch --target "K:\Larp Game""#);
     }
 
-    // Disabling Desktop + Start Menu keeps only install-dir Play AmericasM.lnk.
+    // Disabling Desktop + Start Menu makes no shortcut.
     let opts_min = InstallOptions {
         create_desktop_shortcut: false,
         create_start_menu_shortcut: false,
@@ -934,7 +978,7 @@ fn shortcut_formatting_and_silent_launcher_spec_enforce_larp_mp_zero_and_isolati
         purge_data_mp_on_uninstall: false,
     };
     let min_specs = build_shortcut_specs(&target, &opts_min, Some(&desktop), Some(&programs));
-    assert_eq!(min_specs.len(), 1);
+    assert!(min_specs.is_empty());
 
     // 2. Game launch spec enforces LARP_MP=0, AMERICASM_MP=1, CTA_MP=1, data-mp isolation!
     let root = fresh_temp_dir("launch_spec");
@@ -990,7 +1034,11 @@ fn shortcut_formatting_and_silent_launcher_spec_enforce_larp_mp_zero_and_isolati
     );
 
     // Launcher preferences persist strictly inside data-mp/config/launcher.ini!
-    assert!(read_launcher_config(&runtime).unwrap().auto_update_on_launch);
+    assert!(
+        read_launcher_config(&runtime)
+            .unwrap()
+            .auto_update_on_launch
+    );
     write_launcher_config(
         &runtime,
         &LauncherConfig {
@@ -999,7 +1047,11 @@ fn shortcut_formatting_and_silent_launcher_spec_enforce_larp_mp_zero_and_isolati
         },
     )
     .unwrap();
-    assert!(!read_launcher_config(&runtime).unwrap().auto_update_on_launch);
+    assert!(
+        !read_launcher_config(&runtime)
+            .unwrap()
+            .auto_update_on_launch
+    );
 
     // Play-AmericasM.cmd and bin/launch-americasm.ps1 set LARP_MP=0 and delegate to --launch!
     let cmd_path = write_launcher_script(&runtime).unwrap();
@@ -1037,6 +1089,7 @@ fn zero_save_seeding_isolation_v2_save_free_native_boot() {
         .unwrap()
         .save_json(&sig_src)
         .unwrap();
+    write_signed_profile(&staging, &signer, "2.0.0");
 
     install_verified(&InstallRequest {
         target_dir: target.clone(),
@@ -1061,8 +1114,16 @@ fn zero_save_seeding_isolation_v2_save_free_native_boot() {
 #[test]
 fn direct_connect_sanitizer_does_not_panic_on_non_ascii_at_prefix_boundary() {
     // Byte 12 falls inside the multi-byte char: slicing at a fixed index used to panic.
-    for input in ["abcdefghijk\u{e9}", "play.example.\u{e9}", "abcdefghij\u{1F600}x", "\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}"] {
-        assert!(americasm_installer::sanitize_direct_connect_addr(input).is_err(), "{input:?}");
+    for input in [
+        "abcdefghijk\u{e9}",
+        "play.example.\u{e9}",
+        "abcdefghij\u{1F600}x",
+        "\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}",
+    ] {
+        assert!(
+            americasm_installer::sanitize_direct_connect_addr(input).is_err(),
+            "{input:?}"
+        );
     }
 }
 
@@ -1094,8 +1155,15 @@ fn sp_guard_rejects_unc_form_of_sp_data_child_data_mp() {
 #[test]
 fn validate_allowed_https_url_does_not_panic_on_non_ascii() {
     // 'e-acute' occupies bytes 7..9, so byte 8 is mid-character.
-    for u in ["https:/\u{e9}.example/x", "a\u{e5}\u{e5}\u{e5}\u{e5}", "https://\u{e9}.example/x"] {
-        assert!(validate_allowed_https_url(u, &["github.com"]).is_err(), "{u}");
+    for u in [
+        "https:/\u{e9}.example/x",
+        "a\u{e5}\u{e5}\u{e5}\u{e5}",
+        "https://\u{e9}.example/x",
+    ] {
+        assert!(
+            validate_allowed_https_url(u, &["github.com"]).is_err(),
+            "{u}"
+        );
     }
 }
 
@@ -1124,7 +1192,13 @@ fn install_uninstall_update_reject_game_install_and_sp_data_as_target_dir() {
     fs::create_dir_all(&sp_data).unwrap();
     let sp_data_dot = root.join("Larp Game").join("data.");
 
-    for target in [game.clone(), game.join("sub"), leonardo, sp_data, sp_data_dot] {
+    for target in [
+        game.clone(),
+        game.join("sub"),
+        leonardo,
+        sp_data,
+        sp_data_dot,
+    ] {
         let before = hash_directory_tree_blake3(&target).unwrap();
         let err = install_verified(&InstallRequest {
             target_dir: target.clone(),
@@ -1134,8 +1208,14 @@ fn install_uninstall_update_reject_game_install_and_sp_data_as_target_dir() {
             expected_version: Some("1.0.0".to_owned()),
         })
         .expect_err("install into protected target must fail");
-        assert!(matches!(err, InstallerError::UnsafePath(_)), "{target:?}: {err:?}");
-        assert!(matches!(uninstall(&target, true), Err(InstallerError::UnsafePath(_))));
+        assert!(
+            matches!(err, InstallerError::UnsafePath(_)),
+            "{target:?}: {err:?}"
+        );
+        assert!(matches!(
+            uninstall(&target, true),
+            Err(InstallerError::UnsafePath(_))
+        ));
         assert!(matches!(
             americasm_installer::write_launcher_script(&target),
             Err(InstallerError::UnsafePath(_))
@@ -1149,10 +1229,14 @@ fn install_uninstall_update_reject_game_install_and_sp_data_as_target_dir() {
                 asi_sig_json: sig.to_json(),
                 signatures_toml: None,
                 setup_exe: None,
+                load_proxy: None,
             },
             &pubkey_hex,
         );
-        assert!(matches!(update, Err(InstallerError::UnsafePath(_))), "{target:?}");
+        assert!(
+            matches!(update, Err(InstallerError::UnsafePath(_))),
+            "{target:?}"
+        );
         assert_eq!(
             hash_directory_tree_blake3(&target).unwrap(),
             before,
@@ -1183,6 +1267,7 @@ fn signed_update_refuses_downgrade_but_allows_same_version_repair() {
         .unwrap()
         .save_json(&sig_src)
         .unwrap();
+    write_signed_profile(&staging, &signer, "1.1.0");
     install_verified(&InstallRequest {
         target_dir: target.clone(),
         asi_path: asi_src,
@@ -1205,6 +1290,7 @@ fn signed_update_refuses_downgrade_but_allows_same_version_repair() {
                 .to_json(),
             signatures_toml: None,
             setup_exe: None,
+            load_proxy: None,
         },
         &pubkey_hex,
     )
@@ -1228,6 +1314,7 @@ fn signed_update_refuses_downgrade_but_allows_same_version_repair() {
                 .to_json(),
             signatures_toml: None,
             setup_exe: None,
+            load_proxy: None,
         },
         &pubkey_hex,
     )
@@ -1259,9 +1346,8 @@ fn manifest_check_without_pinned_key_rejects_self_signed_manifest() {
 
     // An explicit pin of that key is still honoured (operator opt-in).
     let pinned = encode_ed25519_pubkey_hex(&rogue.verifying_key_bytes());
-    let res =
-        americasm_installer::check_update_from_local_file(&manifest, "1.0.0", Some(&pinned))
-            .expect("explicitly pinned key verifies");
+    let res = americasm_installer::check_update_from_local_file(&manifest, "1.0.0", Some(&pinned))
+        .expect("explicitly pinned key verifies");
     assert!(res.update_available);
 
     let _ = fs::remove_dir_all(&dir);
@@ -1284,6 +1370,7 @@ fn install_never_writes_an_mp_opt_in_marker_beside_the_asi() {
         .unwrap()
         .save_json(&sig_src)
         .unwrap();
+    write_signed_profile(&staging, &signer, "1.0.0");
     install_verified(&InstallRequest {
         target_dir: target.clone(),
         asi_path: asi_src,
@@ -1335,4 +1422,409 @@ fn hub_write_guards_fail_closed_on_dangling_junction() {
     ));
     let _ = fs::remove_dir(&link);
     let _ = fs::remove_dir_all(&base);
+}
+
+/// Crossplay across host runtimes: the mod is also placed where each host loads mods from, the
+/// launch environment uses the variable names of the detected host, and a fork nobody listed is
+/// handled by its profile file or by what its program contains.
+#[test]
+fn host_forks_get_the_mod_where_they_load_it_and_their_own_launch_env() {
+    use americasm_installer::host::{ASI_AS_DLL_FILENAME, HostSource, detect_host_in};
+    use americasm_installer::install_host_mod_copy_with;
+    use americasm_installer::wizard::build_game_launch_spec;
+
+    let base = std::env::temp_dir().join(format!("americasm-hostforks-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let game = base.join("game");
+    std::fs::create_dir_all(&game).unwrap();
+    std::fs::write(game.join("game_scarlett_master.exe"), b"MZ").unwrap();
+    let lad = base.join("localappdata");
+
+    let make = |name: &str, exe_rel: &str, exe_bytes: &[u8]| {
+        let root = base.join(name);
+        let exe = root.join(exe_rel);
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, exe_bytes).unwrap();
+        std::fs::create_dir_all(root.join("mods")).unwrap();
+        std::fs::write(
+            root.join("mods").join("americasm-signatures.toml"),
+            b"# sigs",
+        )
+        .unwrap();
+        std::fs::write(root.join("game-dir.txt"), game.to_string_lossy().as_bytes()).unwrap();
+        root
+    };
+
+    // larp family: the standard `<root>/mods` is already right, nothing extra is written.
+    let larp = make("larp", "bin/larp.exe", b"MZ");
+    assert_eq!(detect_host_in(&larp, Some(&lad)).unwrap().name, "larp");
+    assert!(
+        install_host_mod_copy_with(&larp, b"asi", Some(&lad))
+            .unwrap()
+            .is_empty()
+    );
+    let spec = build_game_launch_spec(&larp).unwrap();
+    assert_eq!(spec.larp_exe, larp.join("bin").join("larp.exe"));
+    assert!(spec.env.contains_key("LARP_DATA_DIR"));
+
+    // VODKA: only `mods` beside vodka.exe is read.
+    let vodka = make("vodka", "bin/vodka.exe", b"MZ");
+    let copies = install_host_mod_copy_with(&vodka, b"asi", Some(&lad)).unwrap();
+    assert_eq!(
+        copies,
+        [vodka.join("bin").join("mods").join("americasm.asi")]
+    );
+    assert_eq!(std::fs::read(&copies[0]).unwrap(), b"asi");
+    assert!(
+        copies[0]
+            .with_file_name("americasm-signatures.toml")
+            .is_file()
+    );
+    // Multiplayer is switched on by the launcher, never by a marker beside a copy.
+    assert!(!copies[0].with_file_name("americasm-mp.enabled").exists());
+    assert!(!copies[0].with_file_name("cta-mp.enabled").exists());
+
+    // OceanDrive: `.dll` only, from the per-user folder, with `VICTORY_*` variables.
+    let ocean = make("ocean", "victory.exe", b"MZ");
+    let copies = install_host_mod_copy_with(&ocean, b"asi", Some(&lad)).unwrap();
+    assert_eq!(
+        copies,
+        [lad.join("victory").join("mods").join(ASI_AS_DLL_FILENAME)]
+    );
+    let spec = build_game_launch_spec(&ocean).unwrap();
+    assert_eq!(spec.larp_exe, ocean.join("victory.exe"));
+    let data_mp = ocean.join("data-mp").to_string_lossy().into_owned();
+    assert_eq!(spec.env.get("VICTORY_DATA_DIR"), Some(&data_mp));
+    assert_eq!(spec.env.get("AMERICASM_DATA_DIR"), Some(&data_mp));
+    assert_eq!(spec.args[0], "run");
+
+    // A fork nobody listed, renamed program and renamed variables: recognised by content.
+    let mut program = b"MZ...ini".to_vec();
+    program.extend_from_slice(b"NOVA_DATA_DIRlogNOVA_CACHE_DIR");
+    for i in 0..40 {
+        program.extend_from_slice(format!("NOVA_OPTION_{i};").as_bytes());
+    }
+    program.extend_from_slice(b"NOVA_NO_MODS");
+    let nova = make("nova", "bin/Supernova.exe", &program);
+    std::fs::write(
+        nova.join("bin").join("nova-launcher.exe"),
+        b"NOVA_DATA_DIR NOVA_CACHE_DIR",
+    )
+    .unwrap();
+    let host = detect_host_in(&nova, Some(&lad)).unwrap();
+    assert_eq!(host.source, HostSource::Detected);
+    assert_eq!(host.exe, nova.join("bin").join("Supernova.exe"));
+    assert_eq!(host.env_prefix, "NOVA");
+    let copies = install_host_mod_copy_with(&nova, b"asi", Some(&lad)).unwrap();
+    assert_eq!(
+        copies,
+        [nova.join("bin").join("mods").join("americasm.asi")]
+    );
+    let spec = build_game_launch_spec(&nova).unwrap();
+    assert_eq!(spec.larp_exe, nova.join("bin").join("Supernova.exe"));
+    let data_mp = nova.join("data-mp").to_string_lossy().into_owned();
+    assert_eq!(spec.env.get("NOVA_DATA_DIR"), Some(&data_mp));
+
+    // A profile file wins over everything and needs no rebuild.
+    let odd = make("odd", "runner.exe", b"MZ");
+    std::fs::write(
+        odd.join("americasm-hosts.toml"),
+        "[[host]]\nname = \"oddfork\"\nexe = \"runner.exe\"\nenv_prefix = \"ODD\"\nmods_dir = '{root}\\plugins'\nmod_file = \"americasm.dll\"\n",
+    )
+    .unwrap();
+    let host = detect_host_in(&odd, Some(&lad)).unwrap();
+    assert_eq!(
+        (host.name.as_str(), host.source),
+        ("oddfork", HostSource::ProfileFile)
+    );
+    let copies = install_host_mod_copy_with(&odd, b"asi", Some(&lad)).unwrap();
+    assert_eq!(copies, [odd.join("plugins").join("americasm.dll")]);
+    let spec = build_game_launch_spec(&odd).unwrap();
+    assert!(spec.env.contains_key("ODD_DATA_DIR"));
+    assert_eq!(
+        spec.env.get("AMERICASM_HOST").map(String::as_str),
+        Some("oddfork")
+    );
+
+    // Nothing recognisable: no host, and the launch fails with a pointer to the profile file.
+    let none = make("none", "tool.exe", b"MZ");
+    assert!(detect_host_in(&none, Some(&lad)).is_none());
+    assert!(build_game_launch_spec(&none).is_err());
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// The pass-through library is part of the normal install: signature checked with the release
+/// key, placed only for a host that is not known to load the mod itself, removed on uninstall.
+///
+/// The full path needs a real host program (one that imports `xinput1_4.dll`) and the built
+/// library, so that part runs only when `AMERICASM_TEST_HOST_EXE` and `AMERICASM_TEST_PROXY_DLL`
+/// name them; the signature and "not needed" rules run everywhere.
+#[test]
+fn normal_install_places_the_signed_loader_for_hosts_without_a_mod_loader() {
+    use americasm_installer::{
+        PROXY_RELEASE_FILENAME, PROXY_RELEASE_SIG_FILENAME, install_signed_load_proxy,
+    };
+
+    let base = std::env::temp_dir().join(format!("americasm-autoproxy-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let release = base.join("release");
+    fs::create_dir_all(&release).unwrap();
+    let signer = PlayerIdentity::generate().unwrap();
+    let pubkey = signer.verifying_key_bytes();
+    let other_key = PlayerIdentity::generate().unwrap().verifying_key_bytes();
+
+    let real_proxy = std::env::var_os("AMERICASM_TEST_PROXY_DLL").map(PathBuf::from);
+    let proxy_bytes = match &real_proxy {
+        Some(path) => fs::read(path).unwrap(),
+        None => b"MZ stand-in AMERICASM-LOAD-PROXY-V1".to_vec(),
+    };
+    fs::write(release.join(PROXY_RELEASE_FILENAME), &proxy_bytes).unwrap();
+    sign_asi_bytes(&proxy_bytes, PROXY_RELEASE_FILENAME, "2.0.0", &signer)
+        .unwrap()
+        .save_json(&release.join(PROXY_RELEASE_SIG_FILENAME))
+        .unwrap();
+
+    // A host described as having no mod loader. The program is this test binary, or the real
+    // host when one is given.
+    let host_src = std::env::var_os("AMERICASM_TEST_HOST_EXE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_exe().unwrap());
+    let target = base.join("host");
+    fs::create_dir_all(target.join("mods")).unwrap();
+    fs::copy(&host_src, target.join("runner.exe")).unwrap();
+    fs::write(
+        target.join("americasm-hosts.toml"),
+        "[[host]]
+exe = \"runner.exe\"
+load = \"proxy\"
+",
+    )
+    .unwrap();
+
+    // A library signed by another key is refused before anything is written.
+    assert!(install_signed_load_proxy(&target, &release, &other_key).is_err());
+    assert!(!target.join("xinput1_4.dll").exists());
+
+    if real_proxy.is_some() && std::env::var_os("AMERICASM_TEST_HOST_EXE").is_some() {
+        let placed = install_signed_load_proxy(&target, &release, &pubkey)
+            .unwrap()
+            .expect("a host that imports xinput1_4.dll gets the loader");
+        assert_eq!(placed, target.join("xinput1_4.dll"));
+        assert_eq!(fs::read(&placed).unwrap(), proxy_bytes);
+        assert_eq!(
+            americasm_installer::remove_load_proxy(&target).unwrap(),
+            std::slice::from_ref(&placed)
+        );
+        assert!(!placed.exists());
+    } else {
+        // R26: the test binary imports nothing the library can stand in for, so this host has
+        // no way to load the mod: refused, and nothing is placed.
+        assert!(install_signed_load_proxy(&target, &release, &pubkey).is_err());
+        assert!(!target.join("xinput1_4.dll").exists());
+        assert!(!target.join("version.dll").exists());
+    }
+
+    // A host that loads mods itself never gets the loader.
+    let larp = base.join("larp");
+    fs::create_dir_all(larp.join("bin")).unwrap();
+    fs::copy(&host_src, larp.join("bin").join("larp.exe")).unwrap();
+    assert_eq!(
+        install_signed_load_proxy(&larp, &release, &pubkey).unwrap(),
+        None
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// The Series S switch reaches the host as `--console series-s` (larp reads no variable for
+/// it), Series X is passed when it is off, and a host build without the flag gets neither.
+#[test]
+fn series_s_switch_reaches_the_host_command_line() {
+    use americasm_installer::wizard::{
+        build_game_launch_spec, build_game_launch_spec_with_appdata,
+    };
+    use americasm_installer::write_launcher_script;
+
+    let base = fresh_temp_dir("console-flag");
+    let game = base.join("game");
+    fs::create_dir_all(&game).unwrap();
+    fs::write(game.join("game_scarlett_master.exe"), b"MZ").unwrap();
+    let make = |name: &str, exe_bytes: &[u8]| {
+        let root = base.join(name);
+        let exe = root.join("bin").join("larp.exe");
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::write(&exe, exe_bytes).unwrap();
+        fs::create_dir_all(root.join("mods")).unwrap();
+        fs::write(root.join("game-dir.txt"), game.to_string_lossy().as_bytes()).unwrap();
+        root
+    };
+
+    // larp's help text names both values; the flag sits right after `--execute`.
+    let larp = make(
+        "larp",
+        b"MZ...no --console (the settings menu's choice, else Series X)--console series-x--console series-s...",
+    );
+    let default = build_game_launch_spec(&larp).unwrap();
+    assert_eq!(&default.args[2..5], ["--execute", "--console", "series-x"]);
+    let series_s = build_game_launch_spec_with_appdata(&larp, None, true, None).unwrap();
+    assert_eq!(&series_s.args[2..5], ["--execute", "--console", "series-s"]);
+    assert_eq!(
+        series_s.args.iter().filter(|a| *a == "--console").count(),
+        1
+    );
+    assert_eq!(series_s.args.last().map(String::as_str), Some("-skipToIIS"));
+    let series_x = build_game_launch_spec_with_appdata(&larp, None, false, None).unwrap();
+    assert_eq!(&series_x.args[3..5], ["--console", "series-x"]);
+
+    // A build that does not know the flag is not handed one.
+    let old = make("old", b"MZ");
+    let spec = build_game_launch_spec_with_appdata(&old, None, true, None).unwrap();
+    assert!(!spec.args.iter().any(|a| a == "--console"));
+
+    // The fallback PowerShell launcher makes the same choice from the host program.
+    write_launcher_script(&larp).unwrap();
+    let ps1 = fs::read_to_string(larp.join("bin").join("launch-americasm.ps1")).unwrap();
+    assert!(ps1.contains("Contains('--console series-s')"));
+    assert!(ps1.contains("if ($SeriesS) { 'series-s' } else { 'series-x' }"));
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// `CTA_MP_HOST_UI_ACTIVE` tells AmericasM to switch every hook off (it is meant for a larp build
+/// with its own multiplayer). None of AmericasM's own launches may pass an inherited one on.
+#[test]
+fn own_launchers_never_pass_on_the_host_ui_flag() {
+    use americasm_installer::wizard::{HOST_UI_ACTIVE_ENV, is_inherited_env_to_strip};
+    use americasm_installer::write_launcher_script;
+
+    assert_eq!(HOST_UI_ACTIVE_ENV, "CTA_MP_HOST_UI_ACTIVE");
+    for name in [
+        "CTA_MP_HOST_UI_ACTIVE",
+        "cta_mp_host_ui_active",
+        "LARP_MP",
+        "larp_data_dir",
+    ] {
+        assert!(is_inherited_env_to_strip(name), "{name} must be dropped");
+    }
+    for name in [
+        "AMERICASM_MP",
+        "CTA_MP",
+        "PATH",
+        "CTA_MP_HOST_UI",
+        "XLARP_MP",
+    ] {
+        assert!(!is_inherited_env_to_strip(name), "{name} must be kept");
+    }
+
+    let root = fresh_temp_dir("host-ui-flag");
+    fs::create_dir_all(root.join("bin")).unwrap();
+    let cmd = fs::read_to_string(write_launcher_script(&root).unwrap()).unwrap();
+    assert!(cmd.contains("set \"CTA_MP_HOST_UI_ACTIVE=\""));
+    let ps1 = fs::read_to_string(root.join("bin").join("launch-americasm.ps1")).unwrap();
+    assert!(ps1.contains("Remove-Item env:CTA_MP_HOST_UI_ACTIVE -ErrorAction SilentlyContinue"));
+    assert!(!ps1.contains("$env:CTA_MP_HOST_UI_ACTIVE ="));
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// R28: SemVer precedence. Numeric prerelease identifiers compare as numbers, build metadata
+/// is ignored, and update selection agrees with the downgrade check.
+#[test]
+fn semver_precedence_follows_the_spec() {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    assert_eq!(compare_semver("1.0.0-rc.10", "1.0.0-rc.2"), Greater);
+    assert_eq!(compare_semver("1.0.0-rc.2", "1.0.0-rc.10"), Less);
+    assert_eq!(compare_semver("1.0.1+build.5", "1.0.1"), Equal);
+    assert_eq!(compare_semver("1.0.1+5", "1.0.0"), Greater);
+    assert_eq!(compare_semver("v1.0.1+20261211", "1.0.2"), Less);
+    // SemVer 2.0 section 11 example chain.
+    let chain = [
+        "1.0.0-alpha",
+        "1.0.0-alpha.1",
+        "1.0.0-alpha.beta",
+        "1.0.0-beta",
+        "1.0.0-beta.2",
+        "1.0.0-beta.11",
+        "1.0.0-rc.1",
+        "1.0.0",
+    ];
+    for w in chain.windows(2) {
+        assert_eq!(compare_semver(w[0], w[1]), Less, "{} < {}", w[0], w[1]);
+        assert_eq!(compare_semver(w[1], w[0]), Greater, "{} > {}", w[1], w[0]);
+    }
+    assert_eq!(compare_semver("1.0.0-rc.01", "1.0.0-rc.1"), Equal);
+    assert_eq!(
+        compare_semver("1.0.0-rc.99999999999999999999999", "1.0.0-rc.2"),
+        Greater
+    );
+}
+
+/// R29: uninstall removes only files it can show are ours, keeps changed ones, and when a file
+/// of ours cannot be removed it says so and keeps the record of installed files.
+#[test]
+fn uninstall_keeps_changed_files_and_reports_what_it_could_not_remove() {
+    let root = fresh_temp_dir("r29_uninstall");
+    let staging = root.join("release");
+    let target = root.join("game");
+    fs::create_dir_all(&staging).unwrap();
+    fs::create_dir_all(&target).unwrap();
+    let signer = PlayerIdentity::generate().unwrap();
+    let pubkey_hex = encode_ed25519_pubkey_hex(&signer.verifying_key_bytes());
+    let asi = b"MZ\x90\x00R29-MODULE";
+    fs::write(staging.join(ASI_FILENAME), asi).unwrap();
+    sign_asi_bytes(asi, ASI_FILENAME, "1.0.0", &signer)
+        .unwrap()
+        .save_json(&staging.join(ASI_SIDECAR_FILENAME))
+        .unwrap();
+    write_signed_profile(&staging, &signer, "1.0.0");
+    let req = InstallRequest {
+        target_dir: target.clone(),
+        asi_path: staging.join(ASI_FILENAME),
+        sig_path: staging.join(ASI_SIDECAR_FILENAME),
+        expected_pubkey_hex: pubkey_hex,
+        expected_version: None,
+    };
+    install_verified(&req).unwrap();
+    americasm_installer::update_install_record(&target).unwrap();
+
+    // The player edited the profile and wrote their own launcher under our old script name.
+    let mods_profile = target.join(MODS_SUBDIR).join(SIGNATURES_TOML_FILENAME);
+    fs::write(&mods_profile, b"[signatures]\n# my own tweaks\n").unwrap();
+    let own_cmd = target.join("Play-AmericasM.cmd");
+    fs::write(&own_cmd, b"@echo off\r\nstart mygame.exe\r\n").unwrap();
+
+    let report = uninstall(&target, false).unwrap();
+    assert!(report.removed_asi);
+    assert!(!target.join(MODS_SUBDIR).join(ASI_FILENAME).exists());
+    assert!(mods_profile.exists(), "a changed profile is kept");
+    assert!(report.kept_modified.contains(&mods_profile));
+    assert!(own_cmd.exists(), "a launcher that is not ours is kept");
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+
+    // A file of ours that is in use: reported, and the record stays for the next uninstall.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        install_verified(&req).unwrap();
+        americasm_installer::update_install_record(&target).unwrap();
+        let asi_path = target.join(MODS_SUBDIR).join(ASI_FILENAME);
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&asi_path)
+            .unwrap();
+        let report = uninstall(&target, true).unwrap();
+        assert!(report.failed.contains(&asi_path), "{:?}", report.failed);
+        assert!(!report.removed_data_mp);
+        let record = target
+            .join(DATA_MP_SUBDIR)
+            .join(americasm_installer::INSTALL_RECORD_FILENAME);
+        assert!(record.exists(), "the record is kept");
+        drop(held);
+        let report = uninstall(&target, true).unwrap();
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        assert!(!asi_path.exists());
+        assert!(!target.join(DATA_MP_SUBDIR).exists());
+    }
+    let _ = fs::remove_dir_all(&root);
 }

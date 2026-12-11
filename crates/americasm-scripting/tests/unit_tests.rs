@@ -441,11 +441,11 @@ fn convar_store_bounds_validation_and_replicated_snapshot() {
 
 #[test]
 fn ace_engine_inheritance_and_explicit_deny() {
+    use americasm_proto::PlayerId;
     use americasm_scripting::{
         AceEngine, CapabilitiesManifest, CapabilityPolicy, InMemoryHostApi, ScriptError,
         ScriptHostApi, parse_ace_principal_spec, parse_ace_rule_spec,
     };
-    use americasm_proto::PlayerId;
     use std::collections::BTreeSet;
 
     let mut ace = AceEngine::new();
@@ -493,11 +493,7 @@ fn ace_engine_inheritance_and_explicit_deny() {
     // Host API capability gating + ACE check
     let host = InMemoryHostApi::new();
     host.set_player_identifier(PlayerId(7), "cta:aabbcc".to_owned());
-    host.register_resource_capabilities(
-        "v2-no-ace",
-        2,
-        CapabilitiesManifest::default(),
-    );
+    host.register_resource_capabilities("v2-no-ace", 2, CapabilitiesManifest::default());
     assert!(matches!(
         host.add_ace("v2-no-ace", "group.mod", "foo.bar", true),
         Err(ScriptError::PermissionDenied(_))
@@ -592,7 +588,14 @@ fn capability_policy_allowlists_apply_to_api_v1_resources() {
     use std::collections::BTreeSet;
 
     let none = CapabilitiesManifest::default();
-    let list = |names: &[&str]| Some(names.iter().map(|s| (*s).to_owned()).collect::<BTreeSet<_>>());
+    let list = |names: &[&str]| {
+        Some(
+            names
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect::<BTreeSet<_>>(),
+        )
+    };
     let policy = CapabilityPolicy {
         allow_http_resources: list(&["v1-webhook"]),
         allow_ace_mutate_resources: list(&["americasm-permissions"]),
@@ -612,21 +615,52 @@ fn capability_policy_allowlists_apply_to_api_v1_resources() {
         assert!(policy.check("v1-evil", 1, &none, cap).is_ok(), "{cap:?}");
     }
     // V1 named on the list: allowed without declaring anything.
-    assert!(policy.check("v1-webhook", 1, &none, ResourceCapability::Http).is_ok());
-    assert!(policy.check("americasm-permissions", 1, &none, ResourceCapability::AceMutate).is_ok());
+    assert!(
+        policy
+            .check("v1-webhook", 1, &none, ResourceCapability::Http)
+            .is_ok()
+    );
+    assert!(
+        policy
+            .check(
+                "americasm-permissions",
+                1,
+                &none,
+                ResourceCapability::AceMutate
+            )
+            .is_ok()
+    );
     // "*" allows everyone.
     let star = CapabilityPolicy {
         allow_http_resources: list(&["*"]),
         allow_ace_mutate_resources: list(&["*"]),
     };
-    assert!(star.check("v1-any", 1, &none, ResourceCapability::Http).is_ok());
-    assert!(star.check("v1-any", 1, &none, ResourceCapability::AceMutate).is_ok());
+    assert!(
+        star.check("v1-any", 1, &none, ResourceCapability::Http)
+            .is_ok()
+    );
+    assert!(
+        star.check("v1-any", 1, &none, ResourceCapability::AceMutate)
+            .is_ok()
+    );
     // No policy configured: V1 keeps today's fully permissive behaviour.
     let unset = CapabilityPolicy::default();
-    assert!(unset.check("v1-any", 1, &none, ResourceCapability::Http).is_ok());
-    assert!(unset.check("v1-any", 1, &none, ResourceCapability::AceMutate).is_ok());
+    assert!(
+        unset
+            .check("v1-any", 1, &none, ResourceCapability::Http)
+            .is_ok()
+    );
+    assert!(
+        unset
+            .check("v1-any", 1, &none, ResourceCapability::AceMutate)
+            .is_ok()
+    );
     // V2 still needs the manifest declaration on top of the list.
-    assert!(policy.check("v1-webhook", 2, &none, ResourceCapability::Http).is_err());
+    assert!(
+        policy
+            .check("v1-webhook", 2, &none, ResourceCapability::Http)
+            .is_err()
+    );
 }
 
 #[test]
@@ -634,17 +668,28 @@ fn ace_bfs_cap_fails_closed_instead_of_dropping_inherited_denies() {
     use americasm_scripting::AceEngine;
 
     let mut ace = AceEngine::new();
-    ace.add_principal("identifier.cta:abc", "group.trial", None).unwrap();
-    ace.add_principal("group.trial", "group.no_admin", None).unwrap();
-    ace.add_ace("group.no_admin", "admin.*", false, None).unwrap();
+    ace.add_principal("identifier.cta:abc", "group.trial", None)
+        .unwrap();
+    ace.add_principal("group.trial", "group.no_admin", None)
+        .unwrap();
+    ace.add_ace("group.no_admin", "admin.*", false, None)
+        .unwrap();
     ace.add_ace("group.admin", "admin.*", true, None).unwrap();
-    ace.add_principal("identifier.cta:abc", "group.admin", Some("evil")).unwrap();
-    assert!(!ace.is_identity_allowed("cta:abc", "admin.kick"), "deny must win");
+    ace.add_principal("identifier.cta:abc", "group.admin", Some("evil"))
+        .unwrap();
+    assert!(
+        !ace.is_identity_allowed("cta:abc", "admin.kick"),
+        "deny must win"
+    );
     // Flood the BFS so the persistent deny parent is never expanded.
     for i in 0..252 {
-        ace.add_principal("identifier.cta:abc", &format!("f{i}"), Some("evil")).unwrap();
+        ace.add_principal("identifier.cta:abc", &format!("f{i}"), Some("evil"))
+            .unwrap();
     }
-    assert!(!ace.is_identity_allowed("cta:abc", "admin.kick"), "truncated BFS must fail closed");
+    assert!(
+        !ace.is_identity_allowed("cta:abc", "admin.kick"),
+        "truncated BFS must fail closed"
+    );
     assert!(!ace.is_principal_allowed("identifier.cta:abc", "admin.kick"));
 }
 
@@ -711,7 +756,10 @@ fn v3_convars_scope_crlf_redaction_and_kvp_isolation() {
         assert!(!should_redact_convar(sensitive, ConVarScope::Replicated));
         assert!(!should_redact_convar(sensitive, ConVarScope::ServerInfo));
     }
-    assert!(!should_redact_convar("sv_hostname", ConVarScope::ServerOnly));
+    assert!(!should_redact_convar(
+        "sv_hostname",
+        ConVarScope::ServerOnly
+    ));
 
     // 2. Per-resource KVP strict isolation & prefix iteration + 32-handle cap
     let kvp = InMemoryKvpStore::default();
@@ -735,7 +783,10 @@ fn v3_convars_scope_crlf_redaction_and_kvp_isolation() {
     );
     assert_eq!(kvp.get_kvp("res_b", "cfg:limit").unwrap(), None);
     assert!(!kvp.delete_kvp("res_b", "cfg:limit").unwrap());
-    assert_eq!(kvp.get_kvp("res_a", "cfg:limit").unwrap(), Some(KvpValue::Int(42)));
+    assert_eq!(
+        kvp.get_kvp("res_a", "cfg:limit").unwrap(),
+        Some(KvpValue::Int(42))
+    );
 
     // Find handles: cross-resource handle access blocked + 32 handle cap enforced
     let mut handles = KvpFindHandleTable::new();

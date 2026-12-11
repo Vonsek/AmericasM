@@ -34,16 +34,24 @@ impl BanEntry {
         self.expires_unix_secs.is_some_and(|exp| now_unix >= exp)
     }
 
+    /// `true` for an explicit address ban: no identity, only an IP.
+    pub fn is_address_ban(&self) -> bool {
+        self.identity_id.is_none() && self.ip.is_some()
+    }
+
+    /// A ban with an identity matches that identity only. The address stored with it records
+    /// where the player connected from; it does not ban everyone else behind that address (one
+    /// NAT can hide a whole household). Only an explicit address ban ([`Self::is_address_ban`])
+    /// matches by address.
     pub fn matches(&self, identity_id: Option<&str>, ip: IpAddr) -> bool {
-        let id_match = match (&self.identity_id, identity_id) {
-            (Some(banned), Some(candidate)) => banned.eq_ignore_ascii_case(candidate),
-            _ => false,
-        };
-        let canon_ip = canonicalize_ip(ip);
-        let ip_match = self
-            .ip
-            .is_some_and(|banned_ip| canonicalize_ip(banned_ip) == canon_ip);
-        id_match || ip_match
+        match &self.identity_id {
+            Some(banned) => identity_id.is_some_and(|c| banned.eq_ignore_ascii_case(c)),
+            None => {
+                let canon_ip = canonicalize_ip(ip);
+                self.ip
+                    .is_some_and(|banned_ip| canonicalize_ip(banned_ip) == canon_ip)
+            }
+        }
     }
 }
 
@@ -108,21 +116,18 @@ impl BanList {
         }
     }
 
-    /// Persists the ban list as pretty-printed JSON to `path`.
+    /// Persists the ban list as pretty-printed JSON to `path`, replacing the old file only once
+    /// the new one is complete.
     pub fn save(&self, path: &Path) -> io::Result<()> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(path, self.to_json_string())
+        crate::character_store::atomic_write_file(path, self.to_json_string().as_bytes())
     }
 
     pub fn entries(&self) -> &[BanEntry] {
         &self.entries
     }
 
-    /// Checks whether `identity_id` or `ip` is currently banned.
+    /// Checks whether `identity_id` is banned, or `ip` is under an explicit address ban
+    /// (see [`BanEntry::matches`]).
     pub fn is_banned(
         &self,
         identity_id: Option<&str>,
@@ -527,5 +532,48 @@ mod tests {
         fs::write(&path, "{corrupt json").unwrap();
         assert!(BanList::load(&path).is_err());
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn player_ban_does_not_exclude_others_behind_the_same_address() {
+        let shared: IpAddr = "198.51.100.7".parse().unwrap();
+        let elsewhere: IpAddr = "203.0.113.9".parse().unwrap();
+        let mut list = BanList::new();
+        // How manual and anticheat bans are stored: the identity plus the address it used.
+        list.add_ban(BanEntry {
+            identity_id: Some("cta:cheater".to_owned()),
+            ip: Some(shared),
+            reason: "cheating".to_owned(),
+            created_unix_secs: 100,
+            expires_unix_secs: None,
+        });
+        assert!(list.is_banned(Some("cta:cheater"), shared, 200).is_some());
+        assert!(
+            list.is_banned(Some("CTA:Cheater"), elsewhere, 200)
+                .is_some()
+        );
+        assert!(list.is_banned(Some("cta:sibling"), shared, 200).is_none());
+        // The pre-handshake address check (no identity yet) lets the household through.
+        assert!(list.is_banned(None, shared, 200).is_none());
+
+        // An explicit address ban still covers every identity on that address.
+        list.add_ban(BanEntry {
+            identity_id: None,
+            ip: Some(elsewhere),
+            reason: "address ban".to_owned(),
+            created_unix_secs: 100,
+            expires_unix_secs: None,
+        });
+        assert!(list.is_banned(Some("cta:anyone"), elsewhere, 200).is_some());
+        assert!(list.is_banned(None, elsewhere, 200).is_some());
+
+        // Existing ban files keep loading, with the same meaning.
+        let reloaded = BanList::parse_json(&list.to_json_string()).unwrap();
+        assert_eq!(reloaded, list);
+        assert!(
+            reloaded
+                .is_banned(Some("cta:sibling"), shared, 200)
+                .is_none()
+        );
     }
 }

@@ -207,7 +207,8 @@ local function toggleVehicleLock(playerId)
     veh.locked = not veh.locked
     SetStateBag("entity:" .. tostring(netId), "vehicle:locked", veh.locked, true)
     -- The server enforces locks from the authoritative "veh:locked" bag (seat and ownership claims).
-    SetStateBag("entity:" .. tostring(netId), "veh:locked", veh.locked, true)
+    -- That bag lives on the real server entity id, not this script's local registry id.
+    SetStateBag("entity:" .. tostring(veh.serverEntityNetId or netId), "veh:locked", veh.locked, true)
     TriggerClientEvent("cta:vehicles:lockChanged", -1, netId, veh.locked)
     return veh.locked, nil
 end

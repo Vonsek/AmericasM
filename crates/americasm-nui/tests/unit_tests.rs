@@ -2,7 +2,8 @@ use std::fs;
 
 use americasm_nui::{
     ActiveNuiView, MAX_NUI_MESSAGE_BYTES, NuiBackendMode, NuiError, NuiManager, RpUiPolicyState,
-    STRICT_NUI_CSP, VIRTUAL_HOST_ORIGIN, VirtualHostMapper, audit_nui_asset_csp, validate_nui_url,
+    STRICT_NUI_CSP, VIRTUAL_HOST_ORIGIN, VirtualHostMapper, audit_nui_asset_csp,
+    audit_nui_asset_csp_for, validate_nui_url,
 };
 use americasm_proto::ShopKind;
 use americasm_resources::ResourceCatalog;
@@ -43,6 +44,58 @@ fn strict_virtual_host_url_origin_and_csp_validation() {
         )
         .is_ok()
     );
+}
+
+#[test]
+fn fivem_style_callback_urls_pass_the_audit_but_other_hosts_do_not() {
+    let res = Some("my-hud");
+    // The usual FiveM page patterns: the host is the page's own resource.
+    let ok = [
+        "fetch(`https://${GetParentResourceName()}/close`, { method: 'POST' })",
+        "fetch('https://' + GetParentResourceName() + '/close')",
+        "$.post(\"http://\" + resourceName + \"/buy\", data)",
+        "fetch('https://my-hud/close')",
+        "fetch('https://cfx-nui-my-hud/close')",
+        "fetch(\"https://MY-HUD/close\")",
+    ];
+    for src in ok {
+        assert!(audit_nui_asset_csp_for(res, "html/app.js", src).is_ok(), "{src}");
+    }
+    // Real external hosts, look-alike hosts and websockets stay forbidden.
+    let bad = [
+        "fetch('https://attacker.tld/steal')",
+        "fetch('https://my-hud.attacker.tld/steal')",
+        "fetch('https://my-hudx/close')",
+        "fetch('https://cfx-nui-other/close')",
+        "new WebSocket('wss://my-hud/socket')",
+        "new WebSocket(`ws://${host}/socket`)",
+    ];
+    for src in bad {
+        assert!(audit_nui_asset_csp_for(res, "html/app.js", src).is_err(), "{src}");
+    }
+    // Without a resource name only the computed-host forms pass.
+    assert!(audit_nui_asset_csp("html/app.js", "fetch('https://my-hud/close')").is_err());
+    assert!(
+        audit_nui_asset_csp("html/app.js", "fetch(`https://${GetParentResourceName()}/x`)")
+            .is_ok()
+    );
+}
+
+#[test]
+fn gradients_are_refused_only_in_americasm_ui_but_security_rules_apply_to_everyone() {
+    let css = ".hud { background: linear-gradient(90deg, #000, #333); }";
+    assert!(audit_nui_asset_csp_for(Some("americasm-core-ui"), "ui/style.css", css).is_err());
+    assert!(audit_nui_asset_csp("ui/style.css", css).is_err());
+    assert!(audit_nui_asset_csp_for(Some("qb-hud"), "html/style.css", css).is_ok());
+    // Third-party pages still get every security rule.
+    for (file, bad) in [
+        ("html/index.html", "<script>alert(1)</script>"),
+        ("html/index.html", "<button onclick=\"go()\">x</button>"),
+        ("html/app.js", "eval('1')"),
+        ("html/app.js", "fetch('https://attacker.tld/x')"),
+    ] {
+        assert!(audit_nui_asset_csp_for(Some("qb-hud"), file, bad).is_err(), "{bad}");
+    }
 }
 
 #[test]
@@ -630,7 +683,11 @@ fn v2_1_multiframe_z_order_cap_16_focus_lease_and_inbound_parsing() {
     );
     assert_eq!(fallback.backend_mode(), NuiBackendMode::HeadlessFallback);
     assert!(
-        fallback.last_attach_detail().contains("invalid parent HWND"),
+        if cfg!(windows) {
+            fallback.last_attach_detail().contains("invalid parent HWND")
+        } else {
+            fallback.last_attach_detail().contains("only available on Windows")
+        },
         "fallback should expose exact attach failure reason, got '{}'",
         fallback.last_attach_detail()
     );
@@ -1161,4 +1218,25 @@ fn nui_06_each_server_gets_its_own_webview2_profile_dir() {
     let mut nui = NuiManager::new_headless();
     nui.detach_live_webview2();
     assert_eq!(nui.backend_mode(), NuiBackendMode::HeadlessFallback);
+}
+
+#[test]
+fn nui_frames_stay_in_process_on_a_fresh_webview2_profile() {
+    use americasm_nui::webview2::browser_args_keeping_frames_in_process as args;
+    assert_eq!(
+        args("").as_deref(),
+        Some("--disable-features=IsolateSandboxedIframes")
+    );
+    // Keeps what the user or a debug launch already set.
+    assert_eq!(
+        args("--remote-debugging-port=9333").as_deref(),
+        Some("--remote-debugging-port=9333 --disable-features=IsolateSandboxedIframes")
+    );
+    // Merges into an existing list instead of adding a second switch.
+    assert_eq!(
+        args("--disable-features=Foo --x").as_deref(),
+        Some("--disable-features=Foo,IsolateSandboxedIframes --x")
+    );
+    // Already off: nothing to change.
+    assert_eq!(args("--disable-features=Foo,IsolateSandboxedIframes"), None);
 }

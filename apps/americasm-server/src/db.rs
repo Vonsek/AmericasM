@@ -4,6 +4,7 @@
 //! All 30 Hz server tick mutations enqueue non-blocking writes onto a bounded `mpsc` channel
 //! (`DB_QUEUE_CAPACITY`), eliminating synchronous JSON file I/O stalls on the simulation thread.
 
+use std::collections::HashMap;
 use std::fs;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -44,7 +45,7 @@ pub const LUA_DB_TIMEOUT: Duration = Duration::from_millis(25);
 const FLUSH_DB_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Latest schema migration version applied by [`ServerDb`].
-pub const CURRENT_SCHEMA_VERSION: i64 = 8;
+pub const CURRENT_SCHEMA_VERSION: i64 = 11;
 
 /// Default SQLite WAL database filename used by fresh V2.4+ servers.
 pub const DEFAULT_DB_FILENAME: &str = "americasm.db";
@@ -133,7 +134,9 @@ pub fn backup_sqlite_database_named(
         || filename.contains('\0')
         || !filename.ends_with(".db")
     {
-        return Err("invalid backup filename (path traversal or non-.db extension rejected)".to_owned());
+        return Err(
+            "invalid backup filename (path traversal or non-.db extension rejected)".to_owned(),
+        );
     }
 
     fs::create_dir_all(backups_root)
@@ -216,6 +219,7 @@ pub struct LoadedDbSnapshot {
 enum DbCommand {
     UpsertCharacter(CharacterRecord),
     UpsertEconomy(PlayerAccount),
+    TransferEconomy(Box<[PlayerAccount; 2]>),
     ReplaceBans(Vec<BanEntry>),
     ReplaceWhitelist(Vec<String>),
     ReplaceWorldVehicles(Vec<PersistedWorldVehicle>),
@@ -240,7 +244,14 @@ enum LuaDbCommand {
         resource: String,
         sql: String,
         params: Vec<DbValue>,
-        reply: mpsc::SyncSender<Result<u64, String>>,
+        reply: mpsc::SyncSender<Result<(u64, i64), String>>,
+        deadline: Instant,
+    },
+    /// Statements that commit together or not at all (see [`ServerDbHandle::lua_transaction`]).
+    Transaction {
+        resource: String,
+        steps: Vec<LuaTxStep>,
+        reply: mpsc::SyncSender<Result<Vec<(u64, i64)>, String>>,
         deadline: Instant,
     },
     KvpGet {
@@ -278,6 +289,10 @@ struct DbHandleInner {
     pending_writes: AtomicUsize,
     enqueued_writes: AtomicU64,
     dropped_writes: AtomicU64,
+    blocked_enqueues: AtomicU64,
+    enqueue_wait_micros: AtomicU64,
+    /// PostgreSQL push thread when `database_url` is `postgres://` (see [`crate::pg_mirror`]).
+    pg_mirror: Mutex<Option<crate::pg_mirror::PgMirror>>,
 }
 
 /// Cloneable thread-safe handle to the off-tick SQLite WAL worker, implementing [`DbBridge`].
@@ -295,6 +310,10 @@ impl ServerDbHandle {
     /// Non-blocking off-tick enqueue for an economy/inventory/weapon mutation.
     pub fn enqueue_upsert_economy(&self, account: PlayerAccount) {
         self.try_enqueue(DbCommand::UpsertEconomy(account), "economy");
+    }
+
+    pub(crate) fn enqueue_transfer(&self, pair: [PlayerAccount; 2]) {
+        self.try_enqueue(DbCommand::TransferEconomy(Box::new(pair)), "economy");
     }
 
     /// Non-blocking off-tick enqueue replacing the persisted ban table snapshot.
@@ -327,14 +346,41 @@ impl ServerDbHandle {
     }
 
     fn try_enqueue(&self, cmd: DbCommand, kind: &'static str) {
+        // Count the write before publishing it, so the worker can never finish it first and
+        // leave a phantom backlog behind. Undone below if the send fails.
+        let pending = self.inner.pending_writes.fetch_add(1, Ordering::Relaxed) + 1;
         let send_res = {
             let guard = self.inner.tx.lock().expect("db tx lock");
-            guard.send(cmd)
+            match guard.try_send(cmd) {
+                Ok(()) => Ok(()),
+                Err(mpsc::TrySendError::Full(cmd)) => {
+                    // Backpressure: a write is never dropped, so the caller waits for the
+                    // writer. Say so before blocking, and measure the wait on its own.
+                    let blocked = self.inner.blocked_enqueues.fetch_add(1, Ordering::Relaxed) + 1;
+                    if blocked == 1 || blocked.is_multiple_of(512) {
+                        tracing::warn!(
+                            kind,
+                            pending,
+                            blocked,
+                            capacity = DB_QUEUE_CAPACITY,
+                            "SQLite WAL write queue is full: the caller waits for the writer \
+                             (slow disk?)"
+                        );
+                    }
+                    let started = Instant::now();
+                    let res = guard.send(cmd);
+                    let waited = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                    self.inner
+                        .enqueue_wait_micros
+                        .fetch_add(waited, Ordering::Relaxed);
+                    res.map_err(|_| ())
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => Err(()),
+            }
         };
         match send_res {
             Ok(()) => {
                 self.inner.enqueued_writes.fetch_add(1, Ordering::Relaxed);
-                let pending = self.inner.pending_writes.fetch_add(1, Ordering::Relaxed) + 1;
                 if pending == DB_QUEUE_CAPACITY
                     || (pending > DB_QUEUE_CAPACITY && pending.is_multiple_of(512))
                 {
@@ -346,7 +392,8 @@ impl ServerDbHandle {
                     );
                 }
             }
-            Err(_) => {
+            Err(()) => {
+                self.inner.pending_writes.fetch_sub(1, Ordering::Relaxed);
                 self.inner.dropped_writes.fetch_add(1, Ordering::Relaxed);
                 tracing::error!(
                     kind,
@@ -378,6 +425,21 @@ impl ServerDbHandle {
     /// Total write commands dropped due to worker disconnect.
     pub fn dropped_writes(&self) -> u64 {
         self.inner.dropped_writes.load(Ordering::Relaxed)
+    }
+
+    /// Writes accepted but not yet committed: queued, or held for retry after a failed batch.
+    pub fn pending_writes(&self) -> usize {
+        self.inner.pending_writes.load(Ordering::Relaxed)
+    }
+
+    /// Enqueues that found the queue full and waited for the writer (backpressure events).
+    pub fn blocked_enqueues(&self) -> u64 {
+        self.inner.blocked_enqueues.load(Ordering::Relaxed)
+    }
+
+    /// Total time callers spent waiting on a full queue, in microseconds.
+    pub fn enqueue_wait_micros(&self) -> u64 {
+        self.inner.enqueue_wait_micros.load(Ordering::Relaxed)
     }
 }
 
@@ -421,6 +483,109 @@ impl DbBridge for ServerDbHandle {
     }
 
     fn execute(&self, resource: &str, sql: &str, params: &[DbValue]) -> Result<u64, String> {
+        self.lua_execute(resource, sql, params)
+            .map(|(affected, _)| affected)
+    }
+
+    fn execute_insert(
+        &self,
+        resource: &str,
+        sql: &str,
+        params: &[DbValue],
+        _table: &str,
+    ) -> Result<(u64, i64), String> {
+        self.lua_execute(resource, sql, params)
+    }
+
+    fn execute_transaction(
+        &self,
+        resource: &str,
+        steps: Vec<(String, Vec<DbValue>, bool)>,
+    ) -> Result<Vec<(u64, i64)>, String> {
+        self.lua_transaction(
+            resource,
+            steps
+                .into_iter()
+                .map(|(sql, params, query)| LuaTxStep { sql, params, query })
+                .collect(),
+        )
+    }
+}
+
+/// One statement of [`ServerDbHandle::lua_transaction`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct LuaTxStep {
+    pub sql: String,
+    pub params: Vec<DbValue>,
+    /// A `SELECT` (its rows are not returned; it runs inside the transaction).
+    pub query: bool,
+}
+
+impl ServerDbHandle {
+    /// Runs `steps` on the Lua connection as one SQLite transaction: either every statement
+    /// commits, or (on the first failure, a timeout or an interrupt) none does. Every statement is
+    /// validated before anything runs. Returns each statement's affected row count and insert
+    /// rowid (`(0, 0)` for a query).
+    ///
+    /// Unlike single statements, a timed-out transaction is not reported as failed while it may
+    /// still commit: the caller interrupts it and then waits for its real outcome.
+    pub fn lua_transaction(
+        &self,
+        resource: &str,
+        steps: Vec<LuaTxStep>,
+    ) -> Result<Vec<(u64, i64)>, String> {
+        if steps.is_empty() {
+            return Ok(Vec::new());
+        }
+        for (idx, step) in steps.iter().enumerate() {
+            validate_resource_sql(resource, &step.sql, step.params.len(), step.query)
+                .map_err(|e| format!("transaction statement {}: {e}", idx + 1))?;
+        }
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        {
+            let guard = self.inner.lua_tx.lock().expect("lua db tx lock");
+            guard
+                .try_send(LuaDbCommand::Transaction {
+                    resource: resource.to_owned(),
+                    steps,
+                    reply: reply_tx,
+                    deadline: Instant::now() + LUA_DB_TIMEOUT,
+                })
+                .map_err(|e| match e {
+                    mpsc::TrySendError::Full(_) => {
+                        "transaction rejected: Lua SQLite worker queue is full".to_owned()
+                    }
+                    mpsc::TrySendError::Disconnected(_) => {
+                        "Lua SQLite WAL worker disconnected".to_owned()
+                    }
+                })?;
+        }
+        match reply_rx.recv_timeout(LUA_DB_TIMEOUT) {
+            Ok(res) => res,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.inner.lua_interrupt.interrupt();
+                match reply_rx.recv_timeout(FLUSH_DB_TIMEOUT) {
+                    Ok(res) => res,
+                    Err(_) => Err(
+                        "transaction outcome unknown: the Lua SQLite worker did not answer"
+                            .to_owned(),
+                    ),
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err("transaction failed: Lua SQLite WAL worker disconnected".to_owned())
+            }
+        }
+    }
+
+    /// Runs a Lua write on the Lua connection and returns the affected row count with that
+    /// connection's last insert rowid, read in the same step so no other write can come between.
+    fn lua_execute(
+        &self,
+        resource: &str,
+        sql: &str,
+        params: &[DbValue],
+    ) -> Result<(u64, i64), String> {
         validate_resource_sql(resource, sql, params.len(), false)?;
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         {
@@ -616,6 +781,24 @@ impl ServerDb {
         legacy_economy: Option<&Path>,
         legacy_bans: Option<&Path>,
     ) -> Result<(Self, LoadedDbSnapshot), String> {
+        Self::open_with_postgres(
+            db_path,
+            legacy_characters,
+            legacy_economy,
+            legacy_bans,
+            None,
+        )
+    }
+
+    /// Like [`Self::open`], with PostgreSQL as the store of record for the core tables when
+    /// `postgres` is set (see [`crate::pg_mirror`]). Fails if PostgreSQL cannot be reached.
+    pub fn open_with_postgres(
+        db_path: &Path,
+        legacy_characters: Option<&Path>,
+        legacy_economy: Option<&Path>,
+        legacy_bans: Option<&Path>,
+        postgres: Option<crate::pg_wire::PgConfig>,
+    ) -> Result<(Self, LoadedDbSnapshot), String> {
         if let Some(parent) = db_path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -627,52 +810,95 @@ impl ServerDb {
             .map_err(|e| format!("failed to open SQLite DB {}: {e}", db_path.display()))?;
         configure_wal_pragmas(&conn)?;
         let schema_version = run_migrations(&mut conn)?;
+        if let Some(cfg) = &postgres {
+            let report = crate::pg_mirror::startup_sync(&mut conn, cfg)
+                .map_err(|e| format!("PostgreSQL ({}:{}): {e}", cfg.host, cfg.port))?;
+            if report.pulled {
+                tracing::info!(
+                    rows = report.rows,
+                    "loaded core data from PostgreSQL (store of record)"
+                );
+            } else if report.pushed_unsynced {
+                tracing::warn!(
+                    rows = report.rows,
+                    "uploaded local changes PostgreSQL missed during the last run"
+                );
+            } else {
+                tracing::info!(
+                    rows = report.rows,
+                    "PostgreSQL was empty: uploaded the local data to it once"
+                );
+            }
+        }
 
         let mut snapshot = LoadedDbSnapshot {
             schema_version,
             ..LoadedDbSnapshot::default()
         };
 
+        // Legacy `.json` stores are imported once, into an empty table, and a damaged legacy
+        // file stops the start instead of importing a part of it (or nothing).
+        let damaged = |path: &Path, e: std::io::Error| {
+            format!(
+                "legacy file {} could not be imported ({e}); repair it or move it away, then \
+                 start again",
+                path.display()
+            )
+        };
         snapshot.characters = load_characters(&conn)?;
-        if snapshot.characters.is_empty()
-            && let Some(path) = legacy_characters
-            && path.exists()
+        if let Some(path) = legacy_characters
+            && !legacy_import_done(&conn, "characters")?
         {
-            let legacy = CharacterStore::load_or_empty(path);
-            let recs: Vec<CharacterRecord> = legacy.records().cloned().collect();
-            if !recs.is_empty() {
-                import_characters_tx(&mut conn, &recs)?;
-                snapshot.imported_legacy_characters = recs.len();
-                snapshot.characters = recs;
+            if snapshot.characters.is_empty() && path.exists() {
+                let legacy = CharacterStore::load(path).map_err(|e| damaged(path, e))?;
+                let recs: Vec<CharacterRecord> = legacy.records().cloned().collect();
+                if !recs.is_empty() {
+                    import_characters_tx(&mut conn, &recs)?;
+                    snapshot.imported_legacy_characters = recs.len();
+                    snapshot.characters = recs;
+                }
             }
+            mark_legacy_import_done(&conn, "characters")?;
         }
 
         snapshot.economy_accounts = load_economy(&conn)?;
-        if snapshot.economy_accounts.is_empty()
-            && let Some(path) = legacy_economy
-            && path.exists()
+        if let Some(path) = legacy_economy
+            && !legacy_import_done(&conn, "economy")?
         {
-            let legacy = EconomyStore::load_or_empty(path);
-            let accs: Vec<PlayerAccount> = legacy.accounts().cloned().collect();
-            if !accs.is_empty() {
-                import_economy_tx(&mut conn, &accs)?;
-                snapshot.imported_legacy_economy = accs.len();
-                snapshot.economy_accounts = accs;
+            if snapshot.economy_accounts.is_empty() && path.exists() {
+                let legacy = EconomyStore::load(path).map_err(|e| damaged(path, e))?;
+                let accs: Vec<PlayerAccount> = legacy.accounts().cloned().collect();
+                if !accs.is_empty() {
+                    import_economy_tx(&mut conn, &accs)?;
+                    snapshot.imported_legacy_economy = accs.len();
+                    snapshot.economy_accounts = accs;
+                }
             }
+            mark_legacy_import_done(&conn, "economy")?;
         }
 
         snapshot.bans = load_bans(&conn)?;
-        if snapshot.bans.is_empty()
-            && let Some(path) = legacy_bans
-            && path.exists()
+        if let Some(path) = legacy_bans
+            && !legacy_import_done(&conn, "bans")?
         {
-            let legacy = BanList::load_or_empty(path);
-            let entries = legacy.entries().to_vec();
-            if !entries.is_empty() {
-                replace_bans_tx(&mut conn, &entries)?;
-                snapshot.imported_legacy_bans = entries.len();
-                snapshot.bans = entries;
+            if snapshot.bans.is_empty() && path.exists() {
+                let legacy = BanList::load(path).map_err(|e| damaged(path, e))?;
+                let entries = legacy.entries().to_vec();
+                if !entries.is_empty() {
+                    replace_bans_tx(&mut conn, &entries)?;
+                    snapshot.imported_legacy_bans = entries.len();
+                    snapshot.bans = entries;
+                }
             }
+            mark_legacy_import_done(&conn, "bans")?;
+        }
+        if let Some(cfg) = &postgres
+            && (snapshot.imported_legacy_characters > 0
+                || snapshot.imported_legacy_economy > 0
+                || snapshot.imported_legacy_bans > 0)
+        {
+            crate::pg_mirror::push_all(&conn, cfg)
+                .map_err(|e| format!("PostgreSQL: upload imported legacy data: {e}"))?;
         }
         snapshot.whitelist_ids = load_whitelist(&conn)?;
         snapshot.world_vehicles = load_world_vehicles(&conn)?;
@@ -697,8 +923,15 @@ impl ServerDb {
                 pending_writes: AtomicUsize::new(0),
                 enqueued_writes: AtomicU64::new(0),
                 dropped_writes: AtomicU64::new(0),
+                blocked_enqueues: AtomicU64::new(0),
+                enqueue_wait_micros: AtomicU64::new(0),
+                pg_mirror: Mutex::new(None),
             }),
         };
+        if let Some(cfg) = postgres {
+            let mirror = crate::pg_mirror::PgMirror::spawn(db_path, cfg)?;
+            *handle.inner.pg_mirror.lock().expect("pg mirror lock") = Some(mirror);
+        }
         let worker_inner = handle.inner.clone();
         let worker = thread::Builder::new()
             .name("larp-sqlite-wal".to_owned())
@@ -765,7 +998,9 @@ impl ServerDb {
             self.handle.inner.lua_interrupt.interrupt();
             {
                 let guard = self.handle.inner.lua_tx.lock().expect("lua db tx lock");
-                let _ = guard.try_send(LuaDbCommand::Shutdown);
+                if guard.send(LuaDbCommand::Shutdown).is_err() {
+                    tracing::warn!("Lua SQLite worker already stopped");
+                }
             }
             let _ = lua_join.join();
         }
@@ -786,6 +1021,18 @@ impl ServerDb {
             Ok(())
         };
         let _ = join.join();
+        let mirror = self
+            .handle
+            .inner
+            .pg_mirror
+            .lock()
+            .expect("pg mirror lock")
+            .take();
+        if let Some(mut m) = mirror
+            && let Err(err) = m.shutdown()
+        {
+            tracing::warn!(%err, "PostgreSQL: not every change was saved before shutdown");
+        }
         res
     }
 }
@@ -1065,23 +1312,341 @@ fn run_migrations(conn: &mut Connection) -> Result<i64, String> {
             .map_err(|e| format!("migration v8 commit failed: {e}"))?;
     }
 
+    if current < 9 {
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| format!("migration v9 begin failed: {e}"))?;
+        // Hat and glasses slots, worn together with the accessory, and the T-shirt under an open
+        // top. Existing characters get none (the plain T-shirt).
+        tx.execute_batch(
+            "ALTER TABLE characters ADD COLUMN hat INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE characters ADD COLUMN glasses INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE characters ADD COLUMN undershirt INTEGER NOT NULL DEFAULT 0;",
+        )
+        .map_err(|e| format!("migration v9 DDL failed: {e}"))?;
+        tx.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, name, applied_unix_secs) VALUES (?1, ?2, ?3)",
+            params![9i64, "009_character_hat_glasses_undershirt", now_unix_i64()],
+        )
+        .map_err(|e| format!("migration v9 record failed: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("migration v9 commit failed: {e}"))?;
+    }
+
+    if current < 10 {
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| format!("migration v10 begin failed: {e}"))?;
+        // A game character's outfit (1.0.0). Existing characters wear their model's default.
+        tx.execute_batch("ALTER TABLE characters ADD COLUMN outfit INTEGER NOT NULL DEFAULT 0;")
+            .map_err(|e| format!("migration v10 DDL failed: {e}"))?;
+        tx.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, name, applied_unix_secs) VALUES (?1, ?2, ?3)",
+            params![10i64, "010_character_outfit", now_unix_i64()],
+        )
+        .map_err(|e| format!("migration v10 record failed: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("migration v10 commit failed: {e}"))?;
+    }
+
+    if current < 11 {
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| format!("migration v11 begin failed: {e}"))?;
+        // The server's own bookkeeping: one-time legacy JSON import markers and the PostgreSQL
+        // change counter (see `crate::pg_mirror`).
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS server_meta (
+                 key TEXT PRIMARY KEY,
+                 value TEXT NOT NULL
+             );",
+        )
+        .map_err(|e| format!("migration v11 DDL failed: {e}"))?;
+        if current >= 1 {
+            // Every earlier start of an existing database already ran the legacy JSON import,
+            // so an emptied table must never import the old file again.
+            for kind in LEGACY_IMPORT_KINDS {
+                tx.execute(
+                    "INSERT OR IGNORE INTO server_meta (key, value) VALUES (?1, ?2)",
+                    params![legacy_import_key(kind), "done before schema v11"],
+                )
+                .map_err(|e| format!("migration v11 marker failed: {e}"))?;
+            }
+        }
+        tx.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, name, applied_unix_secs) VALUES (?1, ?2, ?3)",
+            params![11i64, "011_server_meta", now_unix_i64()],
+        )
+        .map_err(|e| format!("migration v11 record failed: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("migration v11 commit failed: {e}"))?;
+    }
+
     Ok(CURRENT_SCHEMA_VERSION)
 }
 
-fn worker_loop(mut conn: Connection, rx: mpsc::Receiver<DbCommand>, inner: Arc<DbHandleInner>) {
+/// First wait before writes kept from a failed batch are tried again; it doubles per failure.
+const RETRY_MIN_BACKOFF: Duration = Duration::from_millis(100);
+
+/// Longest wait between retries of kept writes.
+const RETRY_MAX_BACKOFF: Duration = Duration::from_secs(5);
+
+/// The row or table a write command replaces.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum WriteKey {
+    Character(String),
+    Economy(String),
+    Bans,
+    Whitelist,
+    WorldVehicles,
+    WorldProps,
+    Ace,
+}
+
+fn write_key(cmd: &DbCommand) -> Option<WriteKey> {
+    Some(match cmd {
+        DbCommand::UpsertCharacter(rec) => WriteKey::Character(rec.cta_id.clone()),
+        DbCommand::UpsertEconomy(acc) => WriteKey::Economy(acc.cta_id.clone()),
+        DbCommand::ReplaceBans(_) => WriteKey::Bans,
+        DbCommand::ReplaceWhitelist(_) => WriteKey::Whitelist,
+        DbCommand::ReplaceWorldVehicles(_) => WriteKey::WorldVehicles,
+        DbCommand::ReplaceWorldProps(_) => WriteKey::WorldProps,
+        DbCommand::ReplaceAce { .. } => WriteKey::Ace,
+        DbCommand::TransferEconomy(_) | DbCommand::Flush(_) | DbCommand::Shutdown(_) => {
+            return None;
+        }
+    })
+}
+
+/// Writes a failed batch left uncommitted. They stay in memory in order and are retried as one
+/// transaction until it commits. A later write of the same row or table replaces the kept one:
+/// both would land in that one transaction, so the end state is the same and memory stays
+/// bounded by the number of distinct rows.
+#[derive(Default)]
+struct RetainedWrites {
+    cmds: Vec<DbCommand>,
+    slots: HashMap<WriteKey, usize>,
+    /// Queue commands (counted in `pending_writes`) these stand for.
+    absorbed: usize,
+}
+
+impl RetainedWrites {
+    fn is_empty(&self) -> bool {
+        self.cmds.is_empty()
+    }
+
+    fn push(&mut self, cmd: DbCommand) {
+        self.absorbed += 1;
+        match cmd {
+            // Both sides go into the same retry transaction, so the transfer stays atomic.
+            DbCommand::TransferEconomy(pair) => {
+                let [from, to] = *pair;
+                self.put(DbCommand::UpsertEconomy(from));
+                self.put(DbCommand::UpsertEconomy(to));
+            }
+            other => self.put(other),
+        }
+    }
+
+    fn put(&mut self, cmd: DbCommand) {
+        let Some(key) = write_key(&cmd) else {
+            return;
+        };
+        match self.slots.get(&key) {
+            Some(&idx) => self.cmds[idx] = cmd,
+            None => {
+                self.slots.insert(key, self.cmds.len());
+                self.cmds.push(cmd);
+            }
+        }
+    }
+}
+
+/// State of the authoritative writer thread.
+struct Writer {
+    conn: Connection,
+    inner: Arc<DbHandleInner>,
+    retained: RetainedWrites,
+    /// Latest failure while `retained` holds writes; flush, backup and shutdown report it.
+    write_error: Option<String>,
+    backoff: Duration,
+    next_retry: Instant,
+    /// Local change counter for the PostgreSQL mirror (see [`crate::pg_mirror`]); `None` when
+    /// PostgreSQL is not used.
+    pg_seq: Option<i64>,
+}
+
+/// Commits `cmds` in one transaction and tells the PostgreSQL mirror what changed.
+fn commit_writes(
+    conn: &mut Connection,
+    inner: &DbHandleInner,
+    pg_seq: &mut Option<i64>,
+    cmds: &[DbCommand],
+) -> Result<(), String> {
+    let next_seq = pg_seq.map(|s| s.saturating_add(1));
+    apply_write_batch(conn, cmds, next_seq)?;
+    if let Some(seq) = next_seq {
+        *pg_seq = Some(seq);
+        if let Some(m) = inner.pg_mirror.lock().expect("pg mirror lock").as_ref() {
+            m.mark(cmds.iter().flat_map(mirror_dirty_of).collect(), seq);
+        }
+    }
+    Ok(())
+}
+
+impl Writer {
+    /// Commits a batch taken from the queue, or keeps it behind earlier failed writes so the
+    /// order of writes to one row never changes.
+    fn write(&mut self, batch: Vec<DbCommand>) {
+        let n = batch.len();
+        if self.retained.is_empty() {
+            match commit_writes(&mut self.conn, &self.inner, &mut self.pg_seq, &batch) {
+                Ok(()) => {
+                    self.inner.pending_writes.fetch_sub(n, Ordering::Relaxed);
+                    return;
+                }
+                Err(err) => {
+                    tracing::error!(
+                        %err,
+                        writes = n,
+                        "SQLite WAL write batch failed; the writes are kept and retried"
+                    );
+                    self.write_error = Some(err);
+                    self.backoff = RETRY_MIN_BACKOFF;
+                    self.next_retry = Instant::now() + self.backoff;
+                }
+            }
+        }
+        for cmd in batch {
+            self.retained.push(cmd);
+        }
+        if Instant::now() >= self.next_retry {
+            self.retry();
+        }
+    }
+
+    /// Tries the kept writes again, in one transaction.
+    fn retry(&mut self) {
+        if self.retained.is_empty() {
+            return;
+        }
+        match commit_writes(
+            &mut self.conn,
+            &self.inner,
+            &mut self.pg_seq,
+            &self.retained.cmds,
+        ) {
+            Ok(()) => {
+                let n = std::mem::take(&mut self.retained).absorbed;
+                self.inner.pending_writes.fetch_sub(n, Ordering::Relaxed);
+                self.write_error = None;
+                self.backoff = RETRY_MIN_BACKOFF;
+                tracing::info!(
+                    writes = n,
+                    "SQLite writes kept after a failed batch are now committed"
+                );
+            }
+            Err(err) => {
+                self.backoff = (self.backoff * 2).min(RETRY_MAX_BACKOFF);
+                self.next_retry = Instant::now() + self.backoff;
+                tracing::error!(
+                    %err,
+                    writes = self.retained.absorbed,
+                    retry_in_ms = u64::try_from(self.backoff.as_millis()).unwrap_or(u64::MAX),
+                    "SQLite retry of kept writes failed"
+                );
+                self.write_error = Some(err);
+            }
+        }
+    }
+
+    /// `Err` while any accepted write is not committed yet.
+    fn outstanding(&self) -> Result<(), String> {
+        match &self.write_error {
+            Some(err) if !self.retained.is_empty() => Err(format!(
+                "{} write(s) not saved to SQLite yet (kept in memory and retried): {err}",
+                self.retained.absorbed
+            )),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Legacy JSON stores imported once into SQLite (see [`legacy_import_key`]).
+const LEGACY_IMPORT_KINDS: [&str; 3] = ["characters", "economy", "bans"];
+
+fn legacy_import_key(kind: &str) -> String {
+    format!("legacy_import_done:{kind}")
+}
+
+fn legacy_import_done(conn: &Connection, kind: &str) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT 1 FROM server_meta WHERE key = ?1",
+        params![legacy_import_key(kind)],
+        |_| Ok(()),
+    )
+    .map(|()| true)
+    .or_else(|e| match e {
+        rusqlite::Error::QueryReturnedNoRows => Ok(false),
+        e => Err(format!("read legacy import marker failed: {e}")),
+    })
+}
+
+fn mark_legacy_import_done(conn: &Connection, kind: &str) -> Result<(), String> {
+    conn.execute(
+        "INSERT OR IGNORE INTO server_meta (key, value) VALUES (?1, ?2)",
+        params![
+            legacy_import_key(kind),
+            format!("imported at unix {}", now_unix_i64())
+        ],
+    )
+    .map(|_| ())
+    .map_err(|e| format!("record legacy import marker failed: {e}"))
+}
+
+fn worker_loop(conn: Connection, rx: mpsc::Receiver<DbCommand>, inner: Arc<DbHandleInner>) {
+    let pg_seq = if inner.pg_mirror.lock().expect("pg mirror lock").is_some() {
+        Some(crate::pg_mirror::read_local_seq(&conn))
+    } else {
+        None
+    };
+    let mut w = Writer {
+        conn,
+        inner,
+        retained: RetainedWrites::default(),
+        write_error: None,
+        backoff: RETRY_MIN_BACKOFF,
+        next_retry: Instant::now(),
+        pg_seq,
+    };
     let mut deferred: Option<DbCommand> = None;
     loop {
         let cmd = match deferred.take() {
             Some(c) => c,
-            None => match rx.recv() {
+            None if w.retained.is_empty() => match rx.recv() {
                 Ok(c) => c,
                 Err(_) => break,
+            },
+            None => match rx.recv_timeout(w.next_retry.saturating_duration_since(Instant::now())) {
+                Ok(c) => c,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    w.retry();
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    w.retry();
+                    if let Err(err) = w.outstanding() {
+                        tracing::error!(%err, "SQLite writer stopped with unsaved writes");
+                    }
+                    break;
+                }
             },
         };
 
         match cmd {
             DbCommand::UpsertCharacter(_)
             | DbCommand::UpsertEconomy(_)
+            | DbCommand::TransferEconomy(_)
             | DbCommand::ReplaceBans(_)
             | DbCommand::ReplaceWhitelist(_)
             | DbCommand::ReplaceWorldVehicles(_)
@@ -1094,6 +1659,7 @@ fn worker_loop(mut conn: Connection, rx: mpsc::Receiver<DbCommand>, inner: Arc<D
                         Ok(
                             next @ (DbCommand::UpsertCharacter(_)
                             | DbCommand::UpsertEconomy(_)
+                            | DbCommand::TransferEconomy(_)
                             | DbCommand::ReplaceBans(_)
                             | DbCommand::ReplaceWhitelist(_)
                             | DbCommand::ReplaceWorldVehicles(_)
@@ -1107,23 +1673,20 @@ fn worker_loop(mut conn: Connection, rx: mpsc::Receiver<DbCommand>, inner: Arc<D
                         Err(_) => break,
                     }
                 }
-                let batch_len = batch.len();
-                if let Err(err) = apply_write_batch(&mut conn, batch) {
-                    tracing::warn!(%err, "SQLite WAL off-tick write batch failed");
-                }
-                let prev = inner.pending_writes.load(Ordering::Relaxed);
-                inner
-                    .pending_writes
-                    .fetch_sub(batch_len.min(prev), Ordering::Relaxed);
+                w.write(batch);
             }
             DbCommand::Flush(reply) => {
-                let _ = reply.send(Ok(()));
+                // A barrier tries kept writes right away instead of waiting for the backoff.
+                w.retry();
+                let _ = reply.send(w.outstanding());
             }
             DbCommand::Shutdown(reply) => {
-                let res = conn
+                w.retry();
+                let res = w
+                    .conn
                     .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
                     .map_err(|e| format!("WAL checkpoint failed: {e}"));
-                let _ = reply.send(res);
+                let _ = reply.send(w.outstanding().and(res));
                 break;
             }
         }
@@ -1160,8 +1723,30 @@ fn lua_worker_loop(conn: Connection, rx: mpsc::Receiver<LuaDbCommand>) {
                         reply.send(Err("DbExecute expired in queue and was skipped".to_owned()));
                     continue;
                 }
-                let res = exec_lua_execute(&conn, &resource, &sql, &params);
+                let res = exec_lua_execute(&conn, &resource, &sql, &params).map(|affected| {
+                    let id = if affected == 0 {
+                        0
+                    } else {
+                        conn.last_insert_rowid()
+                    };
+                    (affected, id)
+                });
                 let _ = reply.send(res);
+            }
+            LuaDbCommand::Transaction {
+                resource,
+                steps,
+                reply,
+                deadline,
+            } => {
+                if Instant::now() >= deadline {
+                    let _ = reply.send(Err(
+                        "transaction expired in queue and was skipped (nothing was applied)"
+                            .to_owned(),
+                    ));
+                    continue;
+                }
+                let _ = reply.send(exec_lua_transaction(&conn, &resource, &steps));
             }
             LuaDbCommand::KvpGet {
                 resource,
@@ -1346,24 +1931,59 @@ fn exec_kvp_list(
     Ok(keys)
 }
 
-fn apply_write_batch(conn: &mut Connection, batch: Vec<DbCommand>) -> Result<(), String> {
+/// Which PostgreSQL-mirrored rows/tables a write command changes.
+fn mirror_dirty_of(cmd: &DbCommand) -> Vec<crate::pg_mirror::Dirty> {
+    use crate::pg_mirror::Dirty;
+    match cmd {
+        DbCommand::UpsertCharacter(rec) => vec![Dirty::Row("characters", rec.cta_id.clone())],
+        DbCommand::TransferEconomy(pair) => pair
+            .iter()
+            .map(|acc| Dirty::Row("economy_accounts", acc.cta_id.clone()))
+            .collect(),
+        DbCommand::UpsertEconomy(acc) => vec![Dirty::Row("economy_accounts", acc.cta_id.clone())],
+        DbCommand::ReplaceBans(_) => vec![Dirty::Table("bans")],
+        DbCommand::ReplaceWhitelist(_) => vec![Dirty::Table("whitelist")],
+        DbCommand::ReplaceWorldVehicles(_) => vec![Dirty::Table("world_vehicles")],
+        DbCommand::ReplaceWorldProps(_) => vec![Dirty::Table("world_props")],
+        DbCommand::ReplaceAce { .. } => {
+            vec![Dirty::Table("ace_principals"), Dirty::Table("ace_rules")]
+        }
+        DbCommand::Flush(_) | DbCommand::Shutdown(_) => Vec::new(),
+    }
+}
+
+/// Applies `batch` in one transaction. `pg_seq` (PostgreSQL in use) is stored in the same
+/// transaction, so the change counter can never disagree with the data it counts.
+fn apply_write_batch(
+    conn: &mut Connection,
+    batch: &[DbCommand],
+    pg_seq: Option<i64>,
+) -> Result<(), String> {
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| format!("begin write batch failed: {e}"))?;
     let now = now_unix_i64();
     for cmd in batch {
         match cmd {
-            DbCommand::UpsertCharacter(rec) => upsert_character_in_tx(&tx, &rec, now)?,
-            DbCommand::UpsertEconomy(acc) => upsert_economy_in_tx(&tx, &acc, now)?,
-            DbCommand::ReplaceBans(entries) => replace_bans_in_tx(&tx, &entries)?,
-            DbCommand::ReplaceWhitelist(ids) => replace_whitelist_in_tx(&tx, &ids, now)?,
-            DbCommand::ReplaceWorldVehicles(vehs) => replace_world_vehicles_in_tx(&tx, &vehs, now)?,
-            DbCommand::ReplaceWorldProps(props) => replace_world_props_in_tx(&tx, &props, now)?,
+            DbCommand::UpsertCharacter(rec) => upsert_character_in_tx(&tx, rec, now)?,
+            DbCommand::TransferEconomy(pair) => {
+                for acc in pair.iter() {
+                    upsert_economy_in_tx(&tx, acc, now)?;
+                }
+            }
+            DbCommand::UpsertEconomy(acc) => upsert_economy_in_tx(&tx, acc, now)?,
+            DbCommand::ReplaceBans(entries) => replace_bans_in_tx(&tx, entries)?,
+            DbCommand::ReplaceWhitelist(ids) => replace_whitelist_in_tx(&tx, ids, now)?,
+            DbCommand::ReplaceWorldVehicles(vehs) => replace_world_vehicles_in_tx(&tx, vehs, now)?,
+            DbCommand::ReplaceWorldProps(props) => replace_world_props_in_tx(&tx, props, now)?,
             DbCommand::ReplaceAce { principals, rules } => {
-                replace_ace_in_tx(&tx, &principals, &rules, now)?;
+                replace_ace_in_tx(&tx, principals, rules, now)?;
             }
             _ => {}
         }
+    }
+    if let Some(seq) = pg_seq {
+        crate::pg_mirror::write_local_seq(&tx, seq)?;
     }
     tx.commit()
         .map_err(|e| format!("commit write batch failed: {e}"))
@@ -1381,8 +2001,8 @@ fn upsert_character_in_tx(
              hair_style, hair_color, beard_style,
              top_drawable, top_texture, pants_drawable, pants_texture,
              shoes_drawable, shoes_texture, accessories_drawable, accessories_texture,
-             updated_unix_secs
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+             updated_unix_secs, hat, glasses, undershirt, outfit
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
         params![
             rec.cta_id,
             i64::from(rec.locked),
@@ -1401,6 +2021,10 @@ fn upsert_character_in_tx(
             i64::from(a.accessories_drawable),
             i64::from(a.accessories_texture),
             now,
+            i64::from(a.hat),
+            i64::from(a.glasses),
+            i64::from(a.undershirt),
+            i64::from(a.outfit),
         ],
     )
     .map_err(|e| format!("upsert character '{}' failed: {e}", rec.cta_id))?;
@@ -1425,7 +2049,8 @@ fn load_characters(conn: &Connection) -> Result<Vec<CharacterRecord>, String> {
             "SELECT cta_id, locked, first_name, last_name, ped_model,
                     hair_style, hair_color, beard_style,
                     top_drawable, top_texture, pants_drawable, pants_texture,
-                    shoes_drawable, shoes_texture, accessories_drawable, accessories_texture
+                    shoes_drawable, shoes_texture, accessories_drawable, accessories_texture,
+                    hat, glasses, undershirt, outfit
              FROM characters",
         )
         .map_err(|e| format!("prepare load_characters failed: {e}"))?;
@@ -1452,6 +2077,10 @@ fn load_characters(conn: &Connection) -> Result<Vec<CharacterRecord>, String> {
                     accessories_drawable: row.get::<_, i64>(14)?.clamp(0, i64::from(u16::MAX))
                         as u16,
                     accessories_texture: row.get::<_, i64>(15)?.clamp(0, i64::from(u8::MAX)) as u8,
+                    hat: row.get::<_, i64>(16)?.clamp(0, i64::from(u16::MAX)) as u16,
+                    glasses: row.get::<_, i64>(17)?.clamp(0, i64::from(u16::MAX)) as u16,
+                    undershirt: row.get::<_, i64>(18)?.clamp(0, i64::from(u16::MAX)) as u16,
+                    outfit: row.get::<_, i64>(19)?.clamp(0, i64::from(u32::MAX)) as u32,
                 },
             })
         })
@@ -1868,7 +2497,9 @@ fn load_ace_principals(conn: &Connection) -> Result<Vec<(String, String)>, Strin
 
 fn load_ace_rules(conn: &Connection) -> Result<Vec<(String, String, bool)>, String> {
     let mut stmt = conn
-        .prepare("SELECT principal, object, allow FROM ace_rules ORDER BY principal ASC, object ASC")
+        .prepare(
+            "SELECT principal, object, allow FROM ace_rules ORDER BY principal ASC, object ASC",
+        )
         .map_err(|e| format!("prepare load_ace_rules failed: {e}"))?;
     let rows = stmt
         .query_map([], |row| {
@@ -1920,6 +2551,45 @@ fn exec_lua_query(
         }
         out.push(cols);
     }
+    Ok(out)
+}
+
+/// One `BEGIN IMMEDIATE` .. `COMMIT` on the Lua connection; any failure rolls everything back
+/// (dropping the transaction rolls back).
+fn exec_lua_transaction(
+    conn: &Connection,
+    resource: &str,
+    steps: &[LuaTxStep],
+) -> Result<Vec<(u64, i64)>, String> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
+        .map_err(|e| format!("transaction BEGIN failed: {e}"))?;
+    let mut out = Vec::with_capacity(steps.len());
+    for (idx, step) in steps.iter().enumerate() {
+        let res = if step.query {
+            exec_lua_query(&tx, resource, &step.sql, &step.params).map(|_| (0, 0))
+        } else {
+            exec_lua_execute(&tx, resource, &step.sql, &step.params).map(|affected| {
+                let id = if affected == 0 {
+                    0
+                } else {
+                    tx.last_insert_rowid()
+                };
+                (affected, id)
+            })
+        };
+        match res {
+            Ok(r) => out.push(r),
+            Err(e) => {
+                return Err(format!(
+                    "transaction statement {} of {} failed, nothing was applied: {e}",
+                    idx + 1,
+                    steps.len()
+                ));
+            }
+        }
+    }
+    tx.commit()
+        .map_err(|e| format!("transaction COMMIT failed, nothing was applied: {e}"))?;
     Ok(out)
 }
 
@@ -2016,6 +2686,400 @@ fn now_unix_i64() -> i64 {
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    fn temp_db(tag: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("persist-{tag}-{}.db", std::process::id()));
+        for ext in ["", "-wal", "-shm"] {
+            let mut p = path.as_os_str().to_owned();
+            p.push(ext);
+            let _ = fs::remove_file(PathBuf::from(p));
+        }
+        path
+    }
+
+    fn account(id: &str, cash: i64) -> PlayerAccount {
+        let mut acc = PlayerAccount::new(id.to_owned());
+        acc.cash = cash;
+        acc
+    }
+
+    #[test]
+    fn failed_batch_is_kept_and_retried_in_order_until_it_commits() {
+        let path = temp_db("retry");
+        let (mut db, _) = ServerDb::open(&path, None, None, None).unwrap();
+        let handle = db.handle();
+        let side = Connection::open(&path).unwrap();
+        side.execute_batch(
+            "CREATE TRIGGER reject_write BEFORE INSERT ON economy_accounts
+             BEGIN SELECT RAISE(ABORT, 'disk says no'); END;",
+        )
+        .unwrap();
+        handle.enqueue_upsert_economy(account("cta:a", 1));
+        handle.enqueue_upsert_economy(account("cta:a", 2));
+        handle.enqueue_transfer([account("cta:a", 3), account("cta:b", 7)]);
+        let err = db.flush().unwrap_err();
+        assert!(err.contains("disk says no"), "{err}");
+        assert_eq!(
+            handle.pending_writes(),
+            3,
+            "kept writes still count as pending"
+        );
+
+        // The fault clears: the next barrier commits the kept writes, newest value per row.
+        side.execute_batch("DROP TRIGGER reject_write;").unwrap();
+        db.flush().unwrap();
+        assert_eq!(handle.pending_writes(), 0);
+        db.shutdown().unwrap();
+        drop(db);
+        drop(side);
+
+        let (mut db, snap) = ServerDb::open(&path, None, None, None).unwrap();
+        let cash = |id: &str| {
+            snap.economy_accounts
+                .iter()
+                .find(|a| a.cta_id == id)
+                .map(|a| a.cash)
+        };
+        assert_eq!(cash("cta:a"), Some(3));
+        assert_eq!(cash("cta:b"), Some(7));
+        db.shutdown().unwrap();
+        drop(db);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn kept_writes_retry_on_their_own_after_a_fault() {
+        let path = temp_db("retry-bg");
+        let (mut db, _) = ServerDb::open(&path, None, None, None).unwrap();
+        let side = Connection::open(&path).unwrap();
+        side.execute_batch(
+            "CREATE TRIGGER reject_write BEFORE INSERT ON characters
+             BEGIN SELECT RAISE(ABORT, 'disk says no'); END;",
+        )
+        .unwrap();
+        db.enqueue_upsert_character(CharacterRecord {
+            cta_id: "cta:c".to_owned(),
+            locked: true,
+            appearance: CharacterAppearance {
+                first_name: "A".to_owned(),
+                last_name: "B".to_owned(),
+                ped_model: 1,
+                ..CharacterAppearance::default()
+            },
+        });
+        assert!(db.flush().is_err());
+        side.execute_batch("DROP TRIGGER reject_write;").unwrap();
+        // No barrier: the backoff timer alone commits it.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while db.handle().pending_writes() != 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(db.handle().pending_writes(), 0);
+        let n: i64 = side
+            .query_row("SELECT COUNT(*) FROM characters", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1);
+        db.shutdown().unwrap();
+        drop(db);
+        drop(side);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn queue_accounting_returns_to_zero_after_a_burst() {
+        let path = temp_db("accounting");
+        let (mut db, _) = ServerDb::open(&path, None, None, None).unwrap();
+        let handle = db.handle();
+        for round in 0..20 {
+            for i in 0..200 {
+                handle.enqueue_upsert_economy(account(&format!("cta:q{}", i % 16), round));
+            }
+            db.flush().unwrap();
+            assert_eq!(
+                handle.pending_writes(),
+                0,
+                "no phantom backlog (round {round})"
+            );
+        }
+        assert_eq!(handle.dropped_writes(), 0);
+        db.shutdown().unwrap();
+        drop(db);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn legacy_bans_import_once_even_after_the_table_is_emptied() {
+        let path = temp_db("legacy-once");
+        let bans_json = path.with_extension("bans.json");
+        let mut legacy = BanList::new();
+        legacy.add_ban(BanEntry {
+            identity_id: Some("cta:old".to_owned()),
+            ip: None,
+            reason: "old".to_owned(),
+            created_unix_secs: 1,
+            expires_unix_secs: None,
+        });
+        legacy.save(&bans_json).unwrap();
+
+        let (mut db, snap) = ServerDb::open(&path, None, None, Some(&bans_json)).unwrap();
+        assert_eq!(snap.imported_legacy_bans, 1);
+        // The admins unban the last player.
+        db.enqueue_replace_bans(Vec::new());
+        db.shutdown().unwrap();
+        drop(db);
+
+        let (mut db, snap) = ServerDb::open(&path, None, None, Some(&bans_json)).unwrap();
+        assert_eq!(
+            snap.imported_legacy_bans, 0,
+            "the stale file is not imported again"
+        );
+        assert!(snap.bans.is_empty());
+        db.shutdown().unwrap();
+        drop(db);
+
+        // A database from before the marker (schema v10) has had its import already.
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "DROP TABLE server_meta; DELETE FROM schema_migrations WHERE version = 11;",
+        )
+        .unwrap();
+        drop(conn);
+        let (mut db, snap) = ServerDb::open(&path, None, None, Some(&bans_json)).unwrap();
+        assert_eq!(snap.schema_version, 11);
+        assert_eq!(
+            snap.imported_legacy_bans, 0,
+            "upgraded v10 database does not re-import"
+        );
+        db.shutdown().unwrap();
+        drop(db);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&bans_json);
+    }
+
+    #[test]
+    fn damaged_legacy_file_stops_the_start_instead_of_importing_nothing() {
+        let path = temp_db("legacy-damaged");
+        let chars = path.with_extension("characters.json");
+        fs::write(&chars, "[\n  {\n    \"cta_id\": \"cta:x\",\n").unwrap();
+        let err = ServerDb::open(&path, Some(&chars), None, None)
+            .err()
+            .expect("damaged legacy file must fail the start");
+        assert!(err.contains("could not be imported"), "{err}");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&chars);
+    }
+
+    #[test]
+    fn pg_change_counter_is_written_with_the_batch_and_drives_startup() {
+        use crate::pg_mirror::{StartupAction, startup_action};
+        let path = temp_db("pg-seq");
+        let (mut db, _) = ServerDb::open(&path, None, None, None).unwrap();
+        db.shutdown().unwrap();
+        drop(db);
+        let mut conn = Connection::open(&path).unwrap();
+        let id = crate::pg_mirror::local_instance_id(&conn).unwrap();
+        assert_eq!(
+            crate::pg_mirror::local_instance_id(&conn).unwrap(),
+            id,
+            "stable"
+        );
+        assert_eq!(crate::pg_mirror::read_local_seq(&conn), 0);
+        apply_write_batch(
+            &mut conn,
+            &[DbCommand::UpsertEconomy(account("cta:p", 9))],
+            Some(1),
+        )
+        .unwrap();
+        apply_write_batch(
+            &mut conn,
+            &[DbCommand::UpsertEconomy(account("cta:p", 8))],
+            Some(2),
+        )
+        .unwrap();
+        assert_eq!(crate::pg_mirror::read_local_seq(&conn), 2);
+        // A failed batch leaves the counter where it was.
+        conn.execute_batch(
+            "CREATE TRIGGER reject_write BEFORE INSERT ON economy_accounts
+             BEGIN SELECT RAISE(ABORT, 'no'); END;",
+        )
+        .unwrap();
+        assert!(
+            apply_write_batch(
+                &mut conn,
+                &[DbCommand::UpsertEconomy(account("cta:p", 7))],
+                Some(3)
+            )
+            .is_err()
+        );
+        assert_eq!(crate::pg_mirror::read_local_seq(&conn), 2);
+
+        // PostgreSQL got batch 1 only (outage at shutdown): upload instead of pulling.
+        assert_eq!(
+            startup_action(true, Some(&id), Some(1), &id, 2),
+            StartupAction::PushUnsynced
+        );
+        assert_eq!(
+            startup_action(true, Some(&id), Some(2), &id, 2),
+            StartupAction::Pull
+        );
+        assert_eq!(
+            startup_action(true, Some("other"), Some(1), &id, 2),
+            StartupAction::Pull
+        );
+        assert_eq!(
+            startup_action(true, None, None, &id, 2),
+            StartupAction::Pull
+        );
+        assert_eq!(
+            startup_action(false, None, None, &id, 2),
+            StartupAction::Upload
+        );
+        drop(conn);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn lua_transaction_commits_all_or_nothing() {
+        let path = temp_db("lua-tx");
+        let (mut db, _) = ServerDb::open(&path, None, None, None).unwrap();
+        let h = db.handle();
+        let step = |sql: &str, params: Vec<DbValue>| LuaTxStep {
+            sql: sql.to_owned(),
+            params,
+            query: false,
+        };
+        let res = "txtest";
+        h.execute(
+            res,
+            "CREATE TABLE res_txtest__acct (id INTEGER PRIMARY KEY, money INTEGER NOT NULL)",
+            &[],
+        )
+        .unwrap();
+        h.execute(
+            res,
+            "INSERT INTO res_txtest__acct (id, money) VALUES (1, 100), (2, 0)",
+            &[],
+        )
+        .unwrap();
+        let money = |id: i64| -> i64 {
+            let rows = h
+                .query(
+                    res,
+                    "SELECT money FROM res_txtest__acct WHERE id = ?",
+                    &[DbValue::Int(id)],
+                )
+                .unwrap();
+            match rows[0][0].1 {
+                DbValue::Int(n) => n,
+                _ => panic!("money"),
+            }
+        };
+
+        // The credit fails (duplicate key): the debit must not stay applied.
+        let err = h
+            .lua_transaction(
+                res,
+                vec![
+                    step(
+                        "UPDATE res_txtest__acct SET money = money - 40 WHERE id = 1",
+                        vec![],
+                    ),
+                    step(
+                        "INSERT INTO res_txtest__acct (id, money) VALUES (1, 40)",
+                        vec![],
+                    ),
+                ],
+            )
+            .unwrap_err();
+        assert!(err.contains("nothing was applied"), "{err}");
+        assert_eq!(money(1), 100);
+
+        // A statement that fails validation rejects the transaction before any write.
+        assert!(
+            h.lua_transaction(
+                res,
+                vec![
+                    step("UPDATE res_txtest__acct SET money = 0 WHERE id = 1", vec![]),
+                    step("DELETE FROM bans", vec![]),
+                ],
+            )
+            .is_err()
+        );
+        assert_eq!(money(1), 100);
+
+        let out = h
+            .lua_transaction(
+                res,
+                vec![
+                    step(
+                        "UPDATE res_txtest__acct SET money = money - 40 WHERE id = 1",
+                        vec![],
+                    ),
+                    step(
+                        "UPDATE res_txtest__acct SET money = money + 40 WHERE id = 2",
+                        vec![],
+                    ),
+                    LuaTxStep {
+                        sql: "SELECT money FROM res_txtest__acct".to_owned(),
+                        params: vec![],
+                        query: true,
+                    },
+                ],
+            )
+            .unwrap();
+        assert_eq!(out.len(), 3);
+        assert_eq!((out[0].0, out[1].0, out[2]), (1, 1, (0, 0)));
+        assert_eq!((money(1), money(2)), (60, 40));
+        db.shutdown().unwrap();
+        drop(db);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn review_flush_and_shutdown_report_lost_writes() {
+        let path = std::env::temp_dir().join(format!("review-write-{}.db", std::process::id()));
+        let _ = fs::remove_file(&path);
+        let (mut db, _) = ServerDb::open(&path, None, None, None).unwrap();
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER reject_write BEFORE INSERT ON economy_accounts
+             BEGIN SELECT RAISE(ABORT, 'rejected account'); END;",
+            )
+            .unwrap();
+        db.enqueue_upsert_economy(PlayerAccount::new("cta:lost".into()));
+        let first = db.flush();
+        let second = db.flush();
+        let shutdown = db.shutdown();
+        drop(db);
+        fs::remove_file(path).unwrap();
+        for outcome in [first, second, shutdown] {
+            assert!(outcome.unwrap_err().contains("rejected account"));
+        }
+    }
+
+    #[test]
+    fn review_lua_shutdown_survives_queue_pressure() {
+        let path = std::env::temp_dir().join(format!("review-queue-{}.db", std::process::id()));
+        let _ = fs::remove_file(&path);
+        let (mut db, _) = ServerDb::open(&path, None, None, None).unwrap();
+        let (tx, rx) = mpsc::sync_channel(1);
+        tx.send(LuaDbCommand::Shutdown).unwrap();
+        *db.handle.inner.lua_tx.lock().unwrap() = tx;
+        let drain = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            rx.recv().unwrap();
+            matches!(
+                rx.recv_timeout(Duration::from_secs(1)),
+                Ok(LuaDbCommand::Shutdown)
+            )
+        });
+        db.shutdown().unwrap();
+        let sent = drain.join().unwrap();
+        drop(db);
+        fs::remove_file(path).unwrap();
+        assert!(sent);
+    }
 
     #[test]
     fn lua_worker_skips_commands_past_their_deadline() {
@@ -2153,7 +3217,7 @@ mod tests {
         let _ = fs::remove_file(&tmp);
         let (mut db, snap) = ServerDb::open(&tmp, None, None, None).expect("open v5 db");
         assert_eq!(snap.schema_version, CURRENT_SCHEMA_VERSION);
-        assert_eq!(CURRENT_SCHEMA_VERSION, 8);
+        assert_eq!(CURRENT_SCHEMA_VERSION, 11);
 
         let handle = db.handle();
         assert!(
@@ -2199,10 +3263,8 @@ mod tests {
 
     #[test]
     fn migration_v6_persists_world_vehicles_metadata_and_upgrades_v5() {
-        let tmp = std::env::temp_dir().join(format!(
-            "larp_db_v6_veh_meta_{}.db",
-            std::process::id()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("larp_db_v6_veh_meta_{}.db", std::process::id()));
         let _ = fs::remove_file(&tmp);
 
         // 1. Seed a genuine v5 database (world_vehicles without metadata columns) and verify
@@ -2277,10 +3339,8 @@ mod tests {
 
     #[test]
     fn migration_v7_world_props_roundtrip_and_v6_upgrade() {
-        let tmp = std::env::temp_dir().join(format!(
-            "larp_db_v7_world_props_{}.db",
-            std::process::id()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("larp_db_v7_world_props_{}.db", std::process::id()));
         let _ = fs::remove_file(&tmp);
 
         // 1. Seed a genuine v6 database (no world_props table) and verify additive upgrade to v7.
@@ -2343,10 +3403,8 @@ mod tests {
 
     #[test]
     fn v3_7_backup_sqlite_database_creates_valid_wal_snapshot_and_blocks_traversal() {
-        let base_dir = std::env::temp_dir().join(format!(
-            "americasm_v3_backup_test_{}",
-            std::process::id()
-        ));
+        let base_dir =
+            std::env::temp_dir().join(format!("americasm_v3_backup_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base_dir);
         fs::create_dir_all(&base_dir).expect("create temp dir");
         let db_path = base_dir.join("americasm.db");

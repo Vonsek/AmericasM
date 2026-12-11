@@ -23,13 +23,13 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
 use americasm_installer::{
-    AppDataLayout, InstallRequest, auto_detect_install_dirs,
+    AppDataLayout, InstallRequest, auto_detect_install_dirs, backup_player_id,
     bootstrap_single_exe_appdata_with_registration, check_github_latest_release,
     check_update_from_url, cleanup_stale_old_files, default_saved_path_file,
-    ensure_setup_exe_in_target, export_redacted_crash_bundle, inspect_appdata_status,
-    inspect_install, install_verified, load_saved_install_path, parse_americasm_deep_link,
-    perform_signed_github_update, read_appdata_launcher_config, read_installed_version,
-    register_americasm_url_protocol_hkcu, resolve_release_pubkey, uninstall,
+    export_redacted_crash_bundle, inspect_appdata_status, inspect_install, install_verified,
+    load_saved_install_path, parse_americasm_deep_link, perform_signed_github_update,
+    player_id_key_path, program, read_appdata_launcher_config, read_installed_version,
+    resolve_release_pubkey, restore_player_id, uninstall,
 };
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -44,6 +44,20 @@ struct Cli {
     /// Launch AmericasM silently via the compact Flat Industrial splash (zero console window).
     #[arg(long, default_value_t = false)]
     launch: bool,
+
+    /// Open Setup (install, update, repair or uninstall). `AmericasM-Setup.exe` does this without
+    /// arguments; `AmericasM.exe` without arguments plays.
+    #[arg(long, default_value_t = false)]
+    setup: bool,
+
+    /// Install the pass-through library (`americasm_proxy.dll`) beside the host program of
+    /// `--target`, for hosts without a mod loader. The value is the path of that library.
+    #[arg(long, value_name = "FILE")]
+    install_proxy: Option<PathBuf>,
+
+    /// Remove the pass-through library from `--target`.
+    #[arg(long, default_value_t = false)]
+    remove_proxy: bool,
 
     /// Open the ultra-lightweight native Win32 Quick-Play Server Hub (zero console window).
     #[arg(long, default_value_t = false)]
@@ -90,6 +104,14 @@ struct Cli {
     #[arg(long)]
     export_crash_bundle: Option<PathBuf>,
 
+    /// Copy this PC's player ID (the key your characters are saved under) into `<output_dir>`.
+    #[arg(long)]
+    backup_player_id: Option<PathBuf>,
+
+    /// Use the player ID in `<file>` on this PC (the old one is kept beside it, never deleted).
+    #[arg(long)]
+    restore_player_id: Option<PathBuf>,
+
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -116,6 +138,20 @@ enum Commands {
         /// Optional expected release version string to pin during verification.
         #[arg(long)]
         version: Option<String>,
+    },
+
+    /// Release tooling: write the signed delta patch from an earlier americasm.asi to the new one
+    /// (`<out-dir>/americasm.asi.<old hash prefix>.amdpatch`), so Setup downloads only the changes.
+    MakeDeltaPatch {
+        #[arg(long)]
+        old: PathBuf,
+        #[arg(long)]
+        new: PathBuf,
+        /// Release Ed25519 key file (the key that signs the release files).
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        out_dir: PathBuf,
     },
 
     /// Cleanly uninstall AmericasM without touching singleplayer data/.
@@ -175,10 +211,7 @@ fn is_explicit_cli_invocation(args: &[String]) -> bool {
         return false;
     }
     if args.iter().any(|a| {
-        a == "--launch"
-            || a == "--hub"
-            || a == "--connect-uri"
-            || a.starts_with("--connect-uri=")
+        a == "--launch" || a == "--hub" || a == "--connect-uri" || a.starts_with("--connect-uri=")
     }) {
         return false;
     }
@@ -190,6 +223,8 @@ fn is_explicit_cli_invocation(args: &[String]) -> bool {
                 | "--bootstrap-appdata"
                 | "--appdata-status"
                 | "--export-crash-bundle"
+                | "--backup-player-id"
+                | "--restore-player-id"
                 | "--target"
                 | "--help"
                 | "-h"
@@ -204,19 +239,22 @@ fn is_explicit_cli_invocation(args: &[String]) -> bool {
                 | "help"
         ) || a.starts_with("--target=")
             || a.starts_with("--export-crash-bundle=")
+            || a.starts_with("--backup-player-id=")
+            || a.starts_with("--restore-player-id=")
     })
 }
 
 fn main() -> Result<()> {
+    // Started from a terminal or a script (output goes somewhere), not from Explorer or Settings.
     #[cfg(windows)]
-    {
+    let has_console = {
         let raw_args: Vec<String> = std::env::args().skip(1).collect();
-        if is_explicit_cli_invocation(&raw_args) {
-            gui::attach_parent_console_if_needed();
-        }
-    }
+        is_explicit_cli_invocation(&raw_args) && gui::attach_parent_console_if_needed()
+    };
 
     let cli = Cli::parse();
+    #[cfg(windows)]
+    gui::set_launch_pubkey_override(cli.pubkey.as_deref());
 
     if cli.appdata_status && cli.command.is_none() {
         let layout = AppDataLayout::resolve()
@@ -267,7 +305,10 @@ fn main() -> Result<()> {
         .context("bootstrap single-EXE AppData layout")?;
         println!("AmericasM single-EXE AppData bootstrap complete!");
         println!("  AppData root:       {}", report.layout.root.display());
-        println!("  Executable:         {}", report.layout.app_exe_path().display());
+        println!(
+            "  Executable:         {}",
+            report.layout.app_exe_path().display()
+        );
         println!("  Copied exe:         {}", report.copied_exe);
         println!("  Skipped same exe:   {}", report.skipped_same_exe);
         println!("  Migrated files:     {:?}", report.migrated_files);
@@ -289,11 +330,7 @@ fn main() -> Result<()> {
             .map_err(|e| anyhow::anyhow!("invalid americasm:// deep link: {e}"))?;
         #[cfg(windows)]
         {
-            return gui::run_silent_launcher_splash_with_server(
-                None,
-                None,
-                Some(connect_target),
-            );
+            return gui::run_silent_launcher_splash_with_server(None, None, Some(connect_target));
         }
         #[cfg(not(windows))]
         {
@@ -313,6 +350,23 @@ fn main() -> Result<()> {
         }
     }
 
+    if (cli.install_proxy.is_some() || cli.remove_proxy) && cli.command.is_none() {
+        let Some(target) = cli.target.as_deref() else {
+            anyhow::bail!("--install-proxy / --remove-proxy need --target <folder>");
+        };
+        if let Some(file) = cli.install_proxy.as_deref() {
+            let bytes =
+                std::fs::read(file).with_context(|| format!("read '{}'", file.display()))?;
+            let dest = americasm_installer::install_load_proxy(target, &bytes)?;
+            println!("Pass-through library installed: {}", dest.display());
+        } else {
+            for path in americasm_installer::remove_load_proxy(target)? {
+                println!("Removed: {}", path.display());
+            }
+        }
+        return Ok(());
+    }
+
     if cli.launch && cli.command.is_none() {
         #[cfg(windows)]
         {
@@ -322,6 +376,28 @@ fn main() -> Result<()> {
         {
             anyhow::bail!("silent GUI launcher (--launch) requires Windows");
         }
+    }
+
+    if cli.command.is_none() && (cli.backup_player_id.is_some() || cli.restore_player_id.is_some())
+    {
+        let target = cli
+            .target
+            .clone()
+            .or_else(|| default_saved_path_file().and_then(|p| load_saved_install_path(&p)));
+        let key = player_id_key_path(target.as_deref())
+            .context("could not find where this PC keeps its player ID")?;
+        if let Some(out_dir) = cli.backup_player_id.as_deref() {
+            let file = backup_player_id(&key, out_dir).context("back up player ID")?;
+            println!("Player ID saved to {}", file.display());
+        }
+        if let Some(src) = cli.restore_player_id.as_deref() {
+            let done = restore_player_id(&key, src).context("restore player ID")?;
+            println!("This PC now plays as {}", done.id);
+            if let Some(old) = done.previous_saved_to {
+                println!("The previous player ID was kept at {}", old.display());
+            }
+        }
+        return Ok(());
     }
 
     if let Some(output_dir) = cli.export_crash_bundle.as_deref()
@@ -360,6 +436,7 @@ fn main() -> Result<()> {
     // Automatic default mandatory upgrade when invoked with `--target <dir>` on an existing
     // installation (uses pinned official Ed25519 release key unless `--pubkey` overrides).
     if cli.command.is_none()
+        && !cli.setup
         && let Some(target) = cli.target.as_deref()
     {
         let _ = cleanup_stale_old_files(target);
@@ -373,7 +450,17 @@ fn main() -> Result<()> {
         None => {
             #[cfg(windows)]
             {
-                gui::run_setup_wizard(cli.pubkey, cli.force)
+                // The program in the game folder plays when started without arguments (a
+                // double-click on AmericasM.exe). Setup opens with `--setup`, under any other name
+                // (the downloaded AmericasM-Setup.exe) and outside a game folder.
+                let exe = std::env::current_exe().ok();
+                if !cli.setup
+                    && exe.as_deref().is_some_and(program::is_program_exe_name)
+                    && let Some(own_folder) = exe.as_deref().and_then(program::own_install_folder)
+                {
+                    return gui::run_silent_launcher_splash(Some(own_folder), cli.pubkey);
+                }
+                gui::run_setup_wizard(cli.target, cli.pubkey, cli.force)
             }
             #[cfg(not(windows))]
             {
@@ -397,9 +484,13 @@ fn main() -> Result<()> {
                 expected_version: version,
             })
             .context("verified installation failed")?;
-            if let Ok(setup_exe) = ensure_setup_exe_in_target(&target) {
-                let _ = register_americasm_url_protocol_hkcu(&setup_exe);
+            let tidy = program::tidy_install(&target, true);
+            if let Some(exe) = &tidy.program_exe {
+                program::register_program(&target, exe);
             }
+            // Shortcuts of an earlier version start the AmericasM-Setup.exe just removed.
+            #[cfg(windows)]
+            let _ = gui::refresh_own_shortcuts(&target);
             println!("AmericasM {} installed and verified!", receipt.version);
             println!("  Module:  {}", receipt.installed_asi_path.display());
             println!("  Sidecar: {}", receipt.installed_sig_path.display());
@@ -407,19 +498,65 @@ fn main() -> Result<()> {
             println!("  Data-MP: {}", receipt.data_mp_dir.display());
             println!("  BLAKE3:  {}", receipt.blake3_hex);
             println!("  Signer:  {}", receipt.signer_pubkey_hex);
+            if receipt.installed_profile {
+                println!("  Profile: americasm-signatures.toml (verified)");
+            }
             println!("  Singleplayer data/: UNTOUCHED");
+            Ok(())
+        }
+        Some(Commands::MakeDeltaPatch {
+            old,
+            new,
+            key,
+            out_dir,
+        }) => {
+            match americasm_installer::write_release_delta_patch(&old, &new, &key, &out_dir)
+                .map_err(anyhow::Error::msg)?
+            {
+                Some((path, len)) => println!("PATCH {} ({len} bytes)", path.display()),
+                None => println!("SKIPPED: the patch is not much smaller than the full file"),
+            }
             Ok(())
         }
         Some(Commands::Uninstall {
             target,
             purge_data_mp,
         }) => {
+            // From Installed apps (no console): Setup opens with Uninstall chosen.
+            #[cfg(windows)]
+            if !has_console {
+                return gui::run_uninstall_wizard(target);
+            }
             let report = uninstall(&target, purge_data_mp).context("uninstall failed")?;
+            let _ = program::remove_after_exit(&report.pending_after_exit);
+            for path in &report.kept_modified {
+                println!("  Kept (changed since install): {}", path.display());
+            }
+            if !report.failed.is_empty() {
+                for path in &report.failed {
+                    eprintln!("  Could not remove: {}", path.display());
+                }
+                anyhow::bail!(
+                    "uninstall could not remove {} file(s) (in use?); close the game and run it again",
+                    report.failed.len()
+                );
+            }
+            #[cfg(windows)]
+            gui::remove_user_shortcuts(&target);
+            let (entry_removed, _) = program::remove_registry_entries(&target);
             println!("AmericasM uninstall complete for {}", target.display());
             println!("  Removed americasm.asi:   {}", report.removed_asi);
             println!("  Removed sidecar:      {}", report.removed_sig);
             println!("  Removed marker:       {}", report.removed_marker);
             println!("  Purged data-mp/:      {}", report.removed_data_mp);
+            println!(
+                "  Installed apps entry: {}",
+                if entry_removed {
+                    "removed"
+                } else {
+                    "none for this folder"
+                }
+            );
             println!("  Singleplayer data/:   UNTOUCHED");
             Ok(())
         }
@@ -475,6 +612,19 @@ fn main() -> Result<()> {
             if let Some(valid) = st.signature_valid {
                 println!("Signature valid:    {valid}");
             }
+            // With a key: the same check that runs before every launch (every file the game
+            // loads against its signature). A failure is an error exit.
+            if let Some(pk) = pubkey.as_deref()
+                && st.installed
+            {
+                match americasm_installer::verify_installed_release(&target, pk) {
+                    Ok(v) => println!("Launch check:       ok (version {v})"),
+                    Err(e) => {
+                        println!("Launch check:       FAILED");
+                        anyhow::bail!("{e}");
+                    }
+                }
+            }
             Ok(())
         }
     }
@@ -502,9 +652,16 @@ fn run_github_check_update(target: Option<&Path>, current_override: Option<&str>
 }
 
 fn run_signed_update(target: &Path, pubkey: &str, force: bool) -> Result<()> {
-    match perform_signed_github_update(target, pubkey, None, force)
-        .context("mandatory signed auto-update failed")?
-    {
+    let outcome = perform_signed_github_update(target, pubkey, None, force)
+        .context("mandatory signed auto-update failed")?;
+    let tidy = program::tidy_install(target, true);
+    if let Some(exe) = &tidy.program_exe {
+        program::register_program(target, exe);
+    }
+    // Shortcuts of an earlier version start the AmericasM-Setup.exe just removed.
+    #[cfg(windows)]
+    let _ = gui::refresh_own_shortcuts(target);
+    match outcome {
         Some(rep) => {
             println!(
                 "AmericasM upgraded: {} -> {}",
@@ -512,7 +669,7 @@ fn run_signed_update(target: &Path, pubkey: &str, force: bool) -> Result<()> {
             );
             println!("  Updated ASI:        {}", rep.updated_asi);
             println!("  Updated signatures: {}", rep.updated_signatures_toml);
-            println!("  Updated Setup.exe:  {}", rep.updated_setup_exe);
+            println!("  Updated program:    {}", rep.updated_setup_exe);
             println!("  Module BLAKE3:      {}", rep.asi_blake3_hex);
             println!("  Singleplayer data/: UNTOUCHED");
         }
@@ -530,7 +687,7 @@ fn run_signed_update(target: &Path, pubkey: &str, force: bool) -> Result<()> {
 fn run_zero_cli_setup_fallback(pubkey_override: Option<&str>, force: bool) -> Result<()> {
     use americasm_installer::{
         auto_detect_install_dirs, default_saved_path_file, load_saved_install_path,
-        pick_folder_dialog, save_install_path, write_launcher_script,
+        pick_folder_dialog, save_install_path,
     };
 
     let pubkey =
@@ -555,7 +712,6 @@ fn run_zero_cli_setup_fallback(pubkey_override: Option<&str>, force: bool) -> Re
     let _ = cleanup_stale_old_files(&target_dir);
     let st = inspect_install(&target_dir, None).context("inspect target directory")?;
     run_signed_update(&target_dir, &pubkey, !st.installed || force)?;
-    let _ = write_launcher_script(&target_dir)?;
     Ok(())
 }
 
@@ -568,7 +724,11 @@ fn run_interactive_wizard() -> Result<()> {
         stdout,
         "===================================================="
     )?;
-    writeln!(stdout, "  AmericasM Client Setup & Auto-Updater (v2.0.0)")?;
+    writeln!(
+        stdout,
+        "  AmericasM Client Setup & Auto-Updater (v{})",
+        env!("CARGO_PKG_VERSION")
+    )?;
     writeln!(stdout, "  Ed25519 + BLAKE3 Verified · Isolated data-mp/")?;
     writeln!(
         stdout,
@@ -678,8 +838,12 @@ fn run_interactive_wizard() -> Result<()> {
             let rep = uninstall(&target, purge)?;
             writeln!(
                 stdout,
-                "Uninstall complete (removed_asi={}, removed_marker={}, purged_data_mp={}). Singleplayer data/ untouched.",
-                rep.removed_asi, rep.removed_marker, rep.removed_data_mp
+                "Uninstall complete (removed_asi={}, removed_marker={}, purged_data_mp={}, kept_changed={}, failed={:?}). Singleplayer data/ untouched.",
+                rep.removed_asi,
+                rep.removed_marker,
+                rep.removed_data_mp,
+                rep.kept_modified.len(),
+                rep.failed
             )?;
         }
         "4" => {
@@ -766,9 +930,7 @@ mod tests {
         assert!(is_explicit_cli_invocation(&[
             "--bootstrap-appdata".to_owned()
         ]));
-        assert!(is_explicit_cli_invocation(&[
-            "--appdata-status".to_owned()
-        ]));
+        assert!(is_explicit_cli_invocation(&["--appdata-status".to_owned()]));
         assert!(is_explicit_cli_invocation(&["status".to_owned()]));
         assert!(is_explicit_cli_invocation(&["install".to_owned()]));
         assert!(is_explicit_cli_invocation(&["uninstall".to_owned()]));
@@ -776,8 +938,9 @@ mod tests {
 
     #[test]
     fn cli_parses_hub_launch_and_connect_uri_flags() {
-        let hub_cli = Cli::try_parse_from(["AmericasM-Setup", "--hub", "--target", r"K:\Larp Game"])
-            .expect("parse --hub");
+        let hub_cli =
+            Cli::try_parse_from(["AmericasM-Setup", "--hub", "--target", r"K:\Larp Game"])
+                .expect("parse --hub");
         assert!(hub_cli.hub);
         assert!(!hub_cli.launch);
         assert_eq!(
@@ -785,7 +948,8 @@ mod tests {
             Some(std::path::Path::new(r"K:\Larp Game"))
         );
 
-        let launch_cli = Cli::try_parse_from(["AmericasM-Setup", "--launch"]).expect("parse --launch");
+        let launch_cli =
+            Cli::try_parse_from(["AmericasM-Setup", "--launch"]).expect("parse --launch");
         assert!(launch_cli.launch);
         assert!(!launch_cli.hub);
 
@@ -811,8 +975,8 @@ mod tests {
         assert!(boot_cli.bootstrap_appdata);
         assert!(!boot_cli.appdata_status);
 
-        let status_cli =
-            Cli::try_parse_from(["AmericasM-Setup", "--appdata-status"]).expect("parse --appdata-status");
+        let status_cli = Cli::try_parse_from(["AmericasM-Setup", "--appdata-status"])
+            .expect("parse --appdata-status");
         assert!(status_cli.appdata_status);
         assert!(!status_cli.bootstrap_appdata);
     }

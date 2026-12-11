@@ -104,18 +104,16 @@ fn scaffold_validate_and_test_all_three_templates() {
 }
 
 #[test]
-fn validate_rejects_css_gradient_and_csp_violations() {
+fn validate_flags_gradients_by_owner_and_rejects_csp_violations() {
     let tmp = unique_tmp_dir("lint");
     fs::create_dir_all(&tmp).expect("mkdir");
     let bundled_resources = workspace_resources_dir();
+    let gradient_css = ".panel { background: linear-gradient(90deg, #000, #fff); }\n";
 
+    // A server owner's resource: the gradient is fine (no error, no warning), the inline script
+    // still fails.
     let scaffold = scaffold_resource("bad-nui-demo", TemplateKind::Nui, &tmp).expect("scaffold");
-    // Inject forbidden CSS gradient + inline script CSP violation.
-    fs::write(
-        scaffold.root_dir.join("ui/style.css"),
-        ".panel { background: linear-gradient(90deg, #000, #fff); }\n",
-    )
-    .expect("write css");
+    fs::write(scaffold.root_dir.join("ui/style.css"), gradient_css).expect("write css");
     fs::write(
         scaffold.root_dir.join("ui/index.html"),
         "<!DOCTYPE html><html><body><script>alert(1)</script></body></html>",
@@ -123,15 +121,30 @@ fn validate_rejects_css_gradient_and_csp_violations() {
     .expect("write html");
 
     let val = validate_path(&scaffold.root_dir, Some(&bundled_resources)).expect("validate");
-    assert!(!val.is_ok(), "must fail on CSS gradient and inline script");
-    assert!(
-        val.errors.iter().any(|e| e.contains("Design #2 CSS violation")),
-        "expected Design #2 CSS violation, got {:?}",
-        val.errors
-    );
+    assert!(!val.is_ok(), "must fail on the inline script");
     assert!(
         val.errors.iter().any(|e| e.contains("NUI CSP violation")),
         "expected NUI CSP violation, got {:?}",
+        val.errors
+    );
+    assert!(
+        !val.errors.iter().any(|e| e.contains("Design #2 CSS violation")),
+        "third-party gradients must not be errors, got {:?}",
+        val.errors
+    );
+    assert!(
+        !val.warnings.iter().any(|w| w.to_ascii_lowercase().contains("gradient")),
+        "third-party gradients must not be warned about, got {:?}",
+        val.warnings
+    );
+
+    // AmericasM's own resources keep the flat style: the gradient is an error.
+    let own = scaffold_resource("americasm-bad-nui", TemplateKind::Nui, &tmp).expect("scaffold");
+    fs::write(own.root_dir.join("ui/style.css"), gradient_css).expect("write css");
+    let val = validate_path(&own.root_dir, Some(&bundled_resources)).expect("validate");
+    assert!(
+        val.errors.iter().any(|e| e.contains("Design #2 CSS violation")),
+        "expected Design #2 CSS violation, got {:?}",
         val.errors
     );
 

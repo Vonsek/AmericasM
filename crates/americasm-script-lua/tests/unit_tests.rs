@@ -383,6 +383,12 @@ RegisterNetEvent("test:run", function()
     ShowNotification("Welcome to Harbor City RP!")
     ShowHelpText("[E] Open Boutique")
 end)
+
+RegisterNetEvent("test:ground", function()
+    local gz = GetGroundZAt(10.0, 2.5)
+    GlobalState.ground_z = gz or -1.0
+    GlobalState.ground_nan = GetGroundZAt(0/0, 1.0) == nil
+end)
 "#,
     )
     .unwrap();
@@ -402,6 +408,7 @@ end)
             pos: [125.0, -310.0, 42.0],
             radius: 12.0,
         }),
+        ..LocalPlayerSnapshot::default()
     });
 
     let mut rt = LuaScriptRuntime::new(ScriptSide::Client, LuaSandboxConfig::default());
@@ -456,6 +463,29 @@ end)
     assert!(!notices[0].is_help);
     assert_eq!(notices[1].text, "[E] Open Boutique");
     assert!(notices[1].is_help);
+
+    // `GetGroundZAt`: nil until the host attaches its ground probe, then the probe's answer.
+    let ground = |rt: &mut LuaScriptRuntime| {
+        rt.dispatch_event(
+            &ScriptEvent {
+                name: "test:ground".to_owned(),
+                source: Some(PlayerId::SERVER),
+                args: vec![],
+            },
+            &host,
+        )
+        .unwrap();
+        host.get_state_bag(BagTarget::Global, "ground_z")
+    };
+    assert_eq!(ground(&mut rt), Some(BagValue::Float(-1.0)));
+    rt.set_ground_probe(Some(std::sync::Arc::new(|x: f32, y: f32| {
+        (x > 0.0).then_some(x + y)
+    })));
+    assert_eq!(ground(&mut rt), Some(BagValue::Float(12.5)));
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "ground_nan"),
+        Some(BagValue::Bool(true))
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -703,6 +733,98 @@ end)
         Some(BagValue::Bool(true))
     );
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mysql_transaction_reaches_the_bridge_whole_or_not_at_all() {
+    use americasm_scripting::{DbBridge, DbRow, DbValue};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct TxDb {
+        transactions: Mutex<Vec<Vec<(String, Vec<DbValue>, bool)>>>,
+        single_calls: Mutex<usize>,
+    }
+
+    impl DbBridge for TxDb {
+        fn query(&self, _: &str, _: &str, _: &[DbValue]) -> Result<Vec<DbRow>, String> {
+            *self.single_calls.lock().unwrap() += 1;
+            Ok(Vec::new())
+        }
+
+        fn execute(&self, _: &str, _: &str, _: &[DbValue]) -> Result<u64, String> {
+            *self.single_calls.lock().unwrap() += 1;
+            Ok(1)
+        }
+
+        fn execute_transaction(
+            &self,
+            _: &str,
+            steps: Vec<(String, Vec<DbValue>, bool)>,
+        ) -> Result<Vec<(u64, i64)>, String> {
+            let fail = steps.iter().any(|(sql, _, _)| sql.contains("broken"));
+            let n = steps.len();
+            self.transactions.lock().unwrap().push(steps);
+            if fail {
+                Err("constraint failed (rolled back)".to_owned())
+            } else {
+                Ok(vec![(1, 0); n])
+            }
+        }
+    }
+
+    let db = Arc::new(TxDb::default());
+    let (dir, bundle) = make_resource(
+        "lua_mysql_tx_test",
+        "bank-mod",
+        r#"
+RegisterNetEvent("tx:run", function()
+    GlobalState.tx_ok = MySqlTransaction({
+        { "UPDATE users SET money = money - ? WHERE id = ?", { 50, 1 } },
+        { "UPDATE `users` SET money = money + ? WHERE id = ?", { 50, 2 } },
+    }) == true
+    -- An untranslatable statement stops the whole list before anything reaches the database.
+    local ok_bad = pcall(MySqlTransaction, {
+        { "UPDATE users SET money = 0 WHERE id = ?", { 1 } },
+        { "GRANT ALL ON users TO bob", nil },
+    })
+    GlobalState.tx_bad_refused = not ok_bad
+    -- A database failure is raised to the script, not reported as success.
+    local ok_fail = pcall(MySqlTransaction, {
+        { "UPDATE users SET money = 1 WHERE id = ?", { 1 } },
+        { "UPDATE broken SET money = 1 WHERE id = ?", { 2 } },
+    })
+    GlobalState.tx_fail_raised = not ok_fail
+end)
+"#,
+    );
+    let host = InMemoryHostApi::new();
+    host.set_db_bridge(Some(db.clone()));
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+    rt.load_resource(&bundle, &host).unwrap();
+    rt.dispatch_event(
+        &ScriptEvent {
+            name: "tx:run".to_owned(),
+            source: Some(PlayerId(1)),
+            args: vec![],
+        },
+        &host,
+    )
+    .unwrap();
+    for key in ["tx_ok", "tx_bad_refused", "tx_fail_raised"] {
+        assert_eq!(
+            host.get_state_bag(BagTarget::Global, key),
+            Some(BagValue::Bool(true)),
+            "{key}"
+        );
+    }
+    let txs = db.transactions.lock().unwrap();
+    // The good and the failing list each reached the bridge once, whole; the bad one never did.
+    assert_eq!(txs.len(), 2);
+    assert_eq!(txs[0].len(), 2);
+    assert!(txs[0].iter().all(|(sql, _, query)| sql.contains("res_mysql__users") && !query));
+    assert_eq!(*db.single_calls.lock().unwrap(), 0);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -2203,7 +2325,6 @@ GlobalState.client_gated = (
     let _ = fs::remove_dir_all(&cdir);
 }
 
-
 #[test]
 fn exports_rejects_lua_function_explicitly_and_enforces_recursion_depth() {
     let (dir_a, bundle_a) = make_resource(
@@ -2757,7 +2878,9 @@ end)
     assert_eq!(ki_ops.len(), 1);
     assert!(ki_ops[0].keep_input);
     assert_eq!(
-        host.registered_nui_callbacks().get("ui:echo").map(String::as_str),
+        host.registered_nui_callbacks()
+            .get("ui:echo")
+            .map(String::as_str),
         Some("nui-ok")
     );
 
@@ -2791,6 +2914,68 @@ end)
         "quarantining focus owner must emit forced SetNuiFocus(false, false)"
     );
 
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn server_vehicle_spawn_and_delete_report_a_full_queue() {
+    let root = std::env::temp_dir().join(format!(
+        "americasm_lua_full_queue_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    let dir = root.join("full-queue");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("resource.toml"),
+        r#"[resource]
+name = "full-queue"
+version = "2.0.0"
+api_version = 2
+
+[capabilities]
+entity_spawn = true
+
+[scripts]
+server = ["server.lua"]
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("server.lua"),
+        r#"
+local accepted = 0
+for i = 1, 600 do
+    if DeleteServerVehicle(i) then accepted = accepted + 1 end
+end
+GlobalState.accepted = accepted
+GlobalState.spawn_when_full = SpawnServerVehicle(0x412894d2, 1.0, 2.0, 3.0, 0.0)
+"#,
+    )
+    .unwrap();
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+    let bundle = ResourceBundle::load_from_dir(&dir).unwrap();
+    host.register_resource_capabilities(
+        "full-queue",
+        bundle.manifest.resource.api_version,
+        bundle.manifest.capabilities,
+    );
+    rt.load_resource(&bundle, &host).unwrap();
+    // Every delete past the queue bound used to answer true while being dropped.
+    let Some(BagValue::Int(accepted)) = host.get_state_bag(BagTarget::Global, "accepted") else {
+        panic!("accepted not set");
+    };
+    assert!(accepted < 600, "{accepted}");
+    assert_eq!(host.drain_world_ops().len() as i64, accepted);
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "spawn_when_full"),
+        Some(BagValue::Int(0))
+    );
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -2967,9 +3152,9 @@ GlobalState.temp_id = tempId
 
 #[test]
 fn v2_3_client_world_natives_ownership_caps_and_control_focus_gating() {
-    use std::collections::BTreeSet;
     use americasm_proto::ShopKind;
     use americasm_scripting::{ClientWorldOp, LocalPlayerSnapshot, MAX_MARKERS_PER_RESOURCE};
+    use std::collections::BTreeSet;
 
     let root = std::env::temp_dir().join(format!(
         "americasm_lua_v23_client_{}_{}",
@@ -3139,11 +3324,7 @@ server = ["server/main.lua"]
     let denied_bundle = ResourceBundle::load_from_dir(&denied_dir).unwrap();
     let host = InMemoryHostApi::new();
     let mut rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
-    host.register_resource_capabilities(
-        "v23-prop-denied",
-        2,
-        denied_bundle.manifest.capabilities,
-    );
+    host.register_resource_capabilities("v23-prop-denied", 2, denied_bundle.manifest.capabilities);
     assert!(
         rt.load_resource(&denied_bundle, &host).is_err(),
         "SpawnWorldProp must require entity_spawn capability for api_version >= 2"
@@ -3210,9 +3391,9 @@ GlobalState.del_ok = DeleteWorldProp(GlobalState.temp_prop)
 
 #[test]
 fn v2_3_americasm_lib_target_zones_markers_wired_to_natives() {
+    use americasm_scripting::LocalPlayerSnapshot;
     use std::collections::BTreeSet;
     use std::path::Path;
-    use americasm_scripting::LocalPlayerSnapshot;
 
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -3285,6 +3466,17 @@ local tid = lib.target.addSphereZone({
     },
 })
 GlobalState.target_id = tid
+
+-- A zone whose point is at a wall draws its ring where players stand.
+lib.target.addSphereZone({
+    coords = { x = 40.0, y = 40.0, z = 5.0 },
+    radius = 4.0,
+    label = "Shop",
+    drawMarker = true,
+    markerCoords = { x = 41.5, y = 38.0 },
+    markerRadius = 0.9,
+    options = {},
+})
 "#,
     )
     .unwrap();
@@ -3305,8 +3497,12 @@ GlobalState.target_id = tid
     rt.sync_local_player_snapshot(lp);
     rt.load_resource(&app_bundle, &host).unwrap();
 
-    assert_eq!(host.world_markers().len(), 1);
+    assert_eq!(host.world_markers().len(), 2);
     assert_eq!(host.world_markers()[0].kind, 1); // "chevron" -> 1
+    let shop_ring = &host.world_markers()[1];
+    assert_eq!(shop_ring.kind, 0);
+    assert_eq!(shop_ring.pos, [41.5, 38.0, 4.0], "zone z kept, 1 m lower");
+    assert_eq!(shop_ring.scale, [0.9, 0.9, 1.0]);
     assert_eq!(host.world_texts().len(), 1);
     assert_eq!(host.world_texts()[0].text, "[E] Garage");
 
@@ -3510,14 +3706,23 @@ end)
 
     // Strike 1: warning only, NOT quarantined.
     assert!(spike_rt.tick(33, &host).is_ok());
-    assert!(!spike_rt.is_quarantined("qa-spike"), "single transient spike must not quarantine");
+    assert!(
+        !spike_rt.is_quarantined("qa-spike"),
+        "single transient spike must not quarantine"
+    );
     // Strike 2: warning only, NOT quarantined.
     assert!(spike_rt.tick(33, &host).is_ok());
-    assert!(!spike_rt.is_quarantined("qa-spike"), "2nd strike must not quarantine yet");
+    assert!(
+        !spike_rt.is_quarantined("qa-spike"),
+        "2nd strike must not quarantine yet"
+    );
     // Strike 3: consecutive strikes reached -> quarantined!
     let err3 = spike_rt.tick(33, &host);
     assert!(matches!(err3, Err(ScriptError::WatchdogTimeout { .. })));
-    assert!(spike_rt.is_quarantined("qa-spike"), "3rd consecutive strike must quarantine");
+    assert!(
+        spike_rt.is_quarantined("qa-spike"),
+        "3rd consecutive strike must quarantine"
+    );
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -3536,7 +3741,11 @@ fn v2_qa_permissions_setgroup_escalation_block_and_jobs_select_auth_block() {
     let mut loaded_bundles: std::collections::BTreeMap<String, ResourceBundle> =
         std::collections::BTreeMap::new();
 
-    for res_name in ["americasm-lib", "americasm-permissions", "americasm-jobs-starter"] {
+    for res_name in [
+        "americasm-lib",
+        "americasm-permissions",
+        "americasm-jobs-starter",
+    ] {
         let mut bundle = ResourceBundle::load_from_dir(&repo_resources.join(res_name)).unwrap();
         bundle.resolve_imports_from(&loaded_bundles).unwrap();
         host.register_resource_capabilities(
@@ -3558,27 +3767,93 @@ fn v2_qa_permissions_setgroup_escalation_block_and_jobs_select_auth_block() {
     }
 
     // 1. Console (src = 0) assigns player #1 = owner, player #2 = admin, player #3 = user.
-    rt.dispatch_command_checked(PlayerId::NONE, true, "setgroup", &["1".into(), "owner".into()], "/setgroup 1 owner", &host).unwrap();
-    rt.dispatch_command_checked(PlayerId::NONE, true, "setgroup", &["2".into(), "admin".into()], "/setgroup 2 admin", &host).unwrap();
-    rt.dispatch_command_checked(PlayerId::NONE, true, "setgroup", &["3".into(), "user".into()], "/setgroup 3 user", &host).unwrap();
+    rt.dispatch_command_checked(
+        PlayerId::NONE,
+        true,
+        "setgroup",
+        &["1".into(), "owner".into()],
+        "/setgroup 1 owner",
+        &host,
+    )
+    .unwrap();
+    rt.dispatch_command_checked(
+        PlayerId::NONE,
+        true,
+        "setgroup",
+        &["2".into(), "admin".into()],
+        "/setgroup 2 admin",
+        &host,
+    )
+    .unwrap();
+    rt.dispatch_command_checked(
+        PlayerId::NONE,
+        true,
+        "setgroup",
+        &["3".into(), "user".into()],
+        "/setgroup 3 user",
+        &host,
+    )
+    .unwrap();
 
     // Admin (#2) MUST NOT be able to promote self to owner or demote owner (#1).
-    rt.dispatch_command_checked(PlayerId(2), true, "setgroup", &["2".into(), "owner".into()], "/setgroup 2 owner", &host).unwrap();
-    rt.dispatch_command_checked(PlayerId(2), true, "setgroup", &["1".into(), "user".into()], "/setgroup 1 user", &host).unwrap();
+    rt.dispatch_command_checked(
+        PlayerId(2),
+        true,
+        "setgroup",
+        &["2".into(), "owner".into()],
+        "/setgroup 2 owner",
+        &host,
+    )
+    .unwrap();
+    rt.dispatch_command_checked(
+        PlayerId(2),
+        true,
+        "setgroup",
+        &["1".into(), "user".into()],
+        "/setgroup 1 user",
+        &host,
+    )
+    .unwrap();
     assert_eq!(
-        rt.call_export("americasm-permissions", "GetGroup", vec![ScriptValue::Int(2)], &host).unwrap(),
+        rt.call_export(
+            "americasm-permissions",
+            "GetGroup",
+            vec![ScriptValue::Int(2)],
+            &host
+        )
+        .unwrap(),
         ScriptValue::Str("admin".to_owned()),
         "admin must never self-escalate to owner"
     );
     assert_eq!(
-        rt.call_export("americasm-permissions", "GetGroup", vec![ScriptValue::Int(1)], &host).unwrap(),
+        rt.call_export(
+            "americasm-permissions",
+            "GetGroup",
+            vec![ScriptValue::Int(1)],
+            &host
+        )
+        .unwrap(),
         ScriptValue::Str("owner".to_owned()),
         "admin must never demote owner"
     );
     // Admin (#2) CAN promote user (#3) to mod (rank 80 > 10 and 80 > 50).
-    rt.dispatch_command_checked(PlayerId(2), true, "setgroup", &["3".into(), "mod".into()], "/setgroup 3 mod", &host).unwrap();
+    rt.dispatch_command_checked(
+        PlayerId(2),
+        true,
+        "setgroup",
+        &["3".into(), "mod".into()],
+        "/setgroup 3 mod",
+        &host,
+    )
+    .unwrap();
     assert_eq!(
-        rt.call_export("americasm-permissions", "GetGroup", vec![ScriptValue::Int(3)], &host).unwrap(),
+        rt.call_export(
+            "americasm-permissions",
+            "GetGroup",
+            vec![ScriptValue::Int(3)],
+            &host
+        )
+        .unwrap(),
         ScriptValue::Str("mod".to_owned())
     );
 
@@ -3598,7 +3873,12 @@ fn v2_qa_permissions_setgroup_escalation_block_and_jobs_select_auth_block() {
         "unprivileged police selection must return ok=false: {police_res:?}"
     );
     let job_after_police = rt
-        .call_export("americasm-jobs-starter", "GetPlayerJob", vec![ScriptValue::Int(4)], &host)
+        .call_export(
+            "americasm-jobs-starter",
+            "GetPlayerJob",
+            vec![ScriptValue::Int(4)],
+            &host,
+        )
         .unwrap();
     assert!(
         !format!("{job_after_police:?}").contains("\"police\""),
@@ -3620,7 +3900,12 @@ fn v2_qa_permissions_setgroup_escalation_block_and_jobs_select_auth_block() {
         "public delivery selection must return ok=true: {delivery_res:?}"
     );
     let job_after_delivery = rt
-        .call_export("americasm-jobs-starter", "GetPlayerJob", vec![ScriptValue::Int(4)], &host)
+        .call_export(
+            "americasm-jobs-starter",
+            "GetPlayerJob",
+            vec![ScriptValue::Int(4)],
+            &host,
+        )
         .unwrap();
     assert!(
         format!("{job_after_delivery:?}").contains("\"delivery\""),
@@ -3667,15 +3952,33 @@ exports("startBoom", function() return exports["inv-b"]:tryBoom() end)
         rt.load_resource(b, &host).unwrap();
     }
     let s = |v: &str| ScriptValue::Str(v.to_owned());
-    assert_eq!(host.get_state_bag(BagTarget::Global, "inv_top"), Some(BagValue::Str("nil".to_owned())));
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "inv_top"),
+        Some(BagValue::Str("nil".to_owned()))
+    );
     // Host-initiated export: no invoking resource.
-    assert_eq!(rt.call_export("inv-c", "who", vec![], &host).unwrap(), s("nil"));
+    assert_eq!(
+        rt.call_export("inv-c", "who", vec![], &host).unwrap(),
+        s("nil")
+    );
     // a -> b -> c: c sees b, b still sees a after the nested call returns.
-    assert_eq!(rt.call_export("inv-a", "start", vec![], &host).unwrap(), s("inv-b|inv-a"));
+    assert_eq!(
+        rt.call_export("inv-a", "start", vec![], &host).unwrap(),
+        s("inv-b|inv-a")
+    );
     // A failing nested export must not leave a stale caller behind.
-    assert_eq!(rt.call_export("inv-a", "startBoom", vec![], &host).unwrap(), s("inv-a"));
-    assert_eq!(rt.call_export("inv-c", "who", vec![], &host).unwrap(), s("nil"));
-    assert_eq!(rt.call_export("inv-b", "tryBoom", vec![], &host).unwrap(), s("nil"));
+    assert_eq!(
+        rt.call_export("inv-a", "startBoom", vec![], &host).unwrap(),
+        s("inv-a")
+    );
+    assert_eq!(
+        rt.call_export("inv-c", "who", vec![], &host).unwrap(),
+        s("nil")
+    );
+    assert_eq!(
+        rt.call_export("inv-b", "tryBoom", vec![], &host).unwrap(),
+        s("nil")
+    );
     for d in [dir_a, dir_b, dir_c] {
         let _ = fs::remove_dir_all(d);
     }
@@ -3693,7 +3996,11 @@ fn permissions_mutating_exports_refuse_untrusted_resource_and_admin_menu_console
     let mut rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
     let mut loaded: std::collections::BTreeMap<String, ResourceBundle> =
         std::collections::BTreeMap::new();
-    for res_name in ["americasm-lib", "americasm-permissions", "americasm-admin-menu"] {
+    for res_name in [
+        "americasm-lib",
+        "americasm-permissions",
+        "americasm-admin-menu",
+    ] {
         let mut bundle = ResourceBundle::load_from_dir(&repo_resources.join(res_name)).unwrap();
         bundle.resolve_imports_from(&loaded).unwrap();
         host.register_resource_capabilities(
@@ -3738,42 +4045,73 @@ end)
     );
     rt.load_resource(&evil, &host).unwrap();
     assert_eq!(
-        rt.call_export("innocent-hud", "pwn", vec![], &host).unwrap(),
+        rt.call_export("innocent-hud", "pwn", vec![], &host)
+            .unwrap(),
         ScriptValue::Str("false,false,false,false,false,false,user,true".to_owned())
     );
     let p = "americasm-permissions";
     assert_eq!(
-        rt.call_export(p, "IsAllowed", vec![ScriptValue::Int(7), ScriptValue::Str("admin.kick".into())], &host)
-            .unwrap(),
+        rt.call_export(
+            p,
+            "IsAllowed",
+            vec![ScriptValue::Int(7), ScriptValue::Str("admin.kick".into())],
+            &host
+        )
+        .unwrap(),
         ScriptValue::Bool(false)
     );
     // Host/engine path (no invoking resource) keeps working.
     assert_eq!(
-        rt.call_export(p, "SetGroup", vec![ScriptValue::Int(7), ScriptValue::Str("vip".into())], &host)
-            .unwrap(),
+        rt.call_export(
+            p,
+            "SetGroup",
+            vec![ScriptValue::Int(7), ScriptValue::Str("vip".into())],
+            &host
+        )
+        .unwrap(),
         ScriptValue::Bool(true)
     );
     assert_eq!(
-        rt.call_export(p, "GetGroup", vec![ScriptValue::Int(7)], &host).unwrap(),
+        rt.call_export(p, "GetGroup", vec![ScriptValue::Int(7)], &host)
+            .unwrap(),
         ScriptValue::Str("vip".to_owned())
     );
     let console = rt
         .call_export(
             "americasm-admin-menu",
             "ExecuteAction",
-            vec![ScriptValue::Int(0), ScriptValue::Str("heal".into()), ScriptValue::Array(vec![ScriptValue::Int(7)])],
+            vec![
+                ScriptValue::Int(0),
+                ScriptValue::Str("heal".into()),
+                ScriptValue::Array(vec![ScriptValue::Int(7)]),
+            ],
             &host,
         )
         .unwrap();
-    assert!(format!("{console:?}").contains("\"ok\": Bool(true)"), "{console:?}");
+    assert!(
+        format!("{console:?}").contains("\"ok\": Bool(true)"),
+        "{console:?}"
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn resources_whose_names_normalise_to_the_same_db_prefix_cannot_both_load() {
-    let (dir_v, victim) = make_resource("dbpfx_victim", "shop-data", "exports('x', function() return 1 end)\n");
-    let (dir_a, attacker) = make_resource("dbpfx_attacker", "shop_data", "GlobalState.attacker_ran = true\n");
-    let (dir_b, attacker2) = make_resource("dbpfx_attacker2", "Shop--Data", "GlobalState.attacker_ran = true\n");
+    let (dir_v, victim) = make_resource(
+        "dbpfx_victim",
+        "shop-data",
+        "exports('x', function() return 1 end)\n",
+    );
+    let (dir_a, attacker) = make_resource(
+        "dbpfx_attacker",
+        "shop_data",
+        "GlobalState.attacker_ran = true\n",
+    );
+    let (dir_b, attacker2) = make_resource(
+        "dbpfx_attacker2",
+        "Shop--Data",
+        "GlobalState.attacker_ran = true\n",
+    );
     let host = InMemoryHostApi::new();
     let mut rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
     rt.load_resource(&victim, &host).unwrap();
@@ -3819,7 +4157,13 @@ GlobalState.bundled_ok = ok
     let host = InMemoryHostApi::new();
     let mut rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
     rt.load_resource(&bundle, &host).unwrap();
-    for key in ["two_q_rejected", "three_q_rejected", "gmatch_rejected", "gsub_rejected", "bundled_ok"] {
+    for key in [
+        "two_q_rejected",
+        "three_q_rejected",
+        "gmatch_rejected",
+        "gsub_rejected",
+        "bundled_ok",
+    ] {
         assert_eq!(
             host.get_state_bag(BagTarget::Global, key),
             Some(BagValue::Bool(true)),
@@ -3836,11 +4180,16 @@ fn load_real_server_resources(rt: &mut LuaScriptRuntime, host: &InMemoryHostApi,
         .parent()
         .unwrap()
         .join("resources");
-    let mut loaded: std::collections::BTreeMap<String, ResourceBundle> = std::collections::BTreeMap::new();
+    let mut loaded: std::collections::BTreeMap<String, ResourceBundle> =
+        std::collections::BTreeMap::new();
     for res_name in names {
         let mut bundle = ResourceBundle::load_from_dir(&repo_resources.join(res_name)).unwrap();
         bundle.resolve_imports_from(&loaded).unwrap();
-        host.register_resource_capabilities(res_name, bundle.manifest.resource.api_version, bundle.manifest.capabilities);
+        host.register_resource_capabilities(
+            res_name,
+            bundle.manifest.resource.api_version,
+            bundle.manifest.capabilities,
+        );
         rt.load_resource(&bundle, host).unwrap();
         loaded.insert((*res_name).to_owned(), bundle);
         rt.dispatch_event(
@@ -3859,10 +4208,17 @@ fn load_real_server_resources(rt: &mut LuaScriptRuntime, host: &InMemoryHostApi,
 fn death_respawn_console_revive_export_only_for_trusted_callers_and_lib_hides_callback_errors() {
     let host = InMemoryHostApi::new();
     let mut rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+    // The downed state is a roleplay mechanic: on under the rp-starter preset only.
+    rt.sync_convars([("world_preset".to_owned(), "rp-starter".to_owned(), true)]);
     load_real_server_resources(
         &mut rt,
         &host,
-        &["americasm-lib", "americasm-permissions", "americasm-death-respawn", "americasm-admin-menu"],
+        &[
+            "americasm-lib",
+            "americasm-permissions",
+            "americasm-death-respawn",
+            "americasm-admin-menu",
+        ],
     );
     let (dir, evil) = make_resource(
         "evil_revive",
@@ -3878,19 +4234,31 @@ end)
         rt.call_export(
             "americasm-death-respawn",
             "MarkDowned",
-            vec![ScriptValue::Int(7), ScriptValue::Float(0.0), ScriptValue::Float(0.0), ScriptValue::Float(70.0)],
+            vec![
+                ScriptValue::Int(7),
+                ScriptValue::Float(0.0),
+                ScriptValue::Float(0.0),
+                ScriptValue::Float(70.0),
+            ],
             &host,
         )
         .unwrap();
     };
     let is_downed = |rt: &mut LuaScriptRuntime| {
-        rt.call_export("americasm-death-respawn", "IsDowned", vec![ScriptValue::Int(7)], &host).unwrap()
+        rt.call_export(
+            "americasm-death-respawn",
+            "IsDowned",
+            vec![ScriptValue::Int(7)],
+            &host,
+        )
+        .unwrap()
     };
     down(&mut rt);
     assert_eq!(is_downed(&mut rt), ScriptValue::Bool(true));
     // Another resource borrowing the console id is refused.
     assert_eq!(
-        rt.call_export("innocent-medic", "revive", vec![ScriptValue::Int(7)], &host).unwrap(),
+        rt.call_export("innocent-medic", "revive", vec![ScriptValue::Int(7)], &host)
+            .unwrap(),
         ScriptValue::Bool(false)
     );
     assert_eq!(is_downed(&mut rt), ScriptValue::Bool(true));
@@ -3903,13 +4271,20 @@ end)
             &host,
         )
         .unwrap();
-    assert!(format!("{console:?}").contains("\"ok\": Bool(true)"), "{console:?}");
+    assert!(
+        format!("{console:?}").contains("\"ok\": Bool(true)"),
+        "{console:?}"
+    );
     // The trusted admin-menu path (its own permission check, then RevivePlayer(0, ..)) keeps working.
     down(&mut rt);
     rt.call_export(
         "americasm-admin-menu",
         "ExecuteAction",
-        vec![ScriptValue::Int(0), ScriptValue::Str("heal".into()), ScriptValue::Array(vec![ScriptValue::Int(7)])],
+        vec![
+            ScriptValue::Int(0),
+            ScriptValue::Str("heal".into()),
+            ScriptValue::Array(vec![ScriptValue::Int(7)]),
+        ],
         &host,
     )
     .unwrap();
@@ -3923,7 +4298,11 @@ end)
         &ScriptEvent {
             name: "cta:lib:callbackRequest".to_owned(),
             source: Some(PlayerId(7)),
-            args: vec![ScriptValue::Int(1), ScriptValue::Str("secret:unknown".into()), ScriptValue::Array(vec![])],
+            args: vec![
+                ScriptValue::Int(1),
+                ScriptValue::Str("secret:unknown".into()),
+                ScriptValue::Array(vec![]),
+            ],
         },
         &host,
     )
@@ -3932,13 +4311,18 @@ end)
         .drain_outbound_events()
         .into_iter()
         .filter_map(|e| match e {
-            OutboundEvent::Client { name, args, .. } if name == "cta:lib:callbackResponse" => Some(format!("{args:?}")),
+            OutboundEvent::Client { name, args, .. } if name == "cta:lib:callbackResponse" => {
+                Some(format!("{args:?}"))
+            }
             _ => None,
         })
         .collect();
     assert_eq!(resp.len(), 1, "{resp:?}");
     assert!(resp[0].contains("callback failed"), "{resp:?}");
-    assert!(!resp[0].contains("secret") && !resp[0].contains("unknown"), "{resp:?}");
+    assert!(
+        !resp[0].contains("secret") && !resp[0].contains("unknown"),
+        "{resp:?}"
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -3992,20 +4376,38 @@ fn watchdog_meters_every_thread_after_coroutines_are_created() {
     // in for `while true do end` so a regression fails instead of hanging the test run.
     let spin = "local n = 0 for i = 1, 200000000 do n = n + 1 end";
     for (tag, src) in [
-        ("main-after-create", format!("coroutine.create(function() end) OnTick(function() {spin} end)")),
-        ("main-after-thread", format!("CreateThread(function() end) OnTick(function() {spin} end)")),
-        ("main-after-resume", format!(
-            "OnTick(function() local co = coroutine.create(function() end) coroutine.resume(co) {spin} end)"
-        )),
-        ("older-coroutine", format!(
-            "local a = coroutine.create(function() {spin} end) coroutine.create(function() end)
+        (
+            "main-after-create",
+            format!("coroutine.create(function() end) OnTick(function() {spin} end)"),
+        ),
+        (
+            "main-after-thread",
+            format!("CreateThread(function() end) OnTick(function() {spin} end)"),
+        ),
+        (
+            "main-after-resume",
+            format!(
+                "OnTick(function() local co = coroutine.create(function() end) coroutine.resume(co) {spin} end)"
+            ),
+        ),
+        (
+            "older-coroutine",
+            format!(
+                "local a = coroutine.create(function() {spin} end) coroutine.create(function() end)
              OnTick(function() coroutine.resume(a) end)"
-        )),
-        ("wrapped", format!(
-            "local f = coroutine.wrap(function() {spin} end) coroutine.create(function() end)
+            ),
+        ),
+        (
+            "wrapped",
+            format!(
+                "local f = coroutine.wrap(function() {spin} end) coroutine.create(function() end)
              OnTick(function() f() end)"
-        )),
-        ("scheduled-thread", format!("CreateThread(function() {spin} end) CreateThread(function() end)")),
+            ),
+        ),
+        (
+            "scheduled-thread",
+            format!("CreateThread(function() {spin} end) CreateThread(function() end)"),
+        ),
     ] {
         let (dir, bundle) = make_resource(tag, tag, &src);
         let host = InMemoryHostApi::new();
@@ -4018,7 +4420,10 @@ fn watchdog_meters_every_thread_after_coroutines_are_created() {
             matches!(res, Err(ScriptError::WatchdogTimeout { .. })),
             "{tag}: ran unmetered for {elapsed:?}: {res:?}"
         );
-        assert!(elapsed < std::time::Duration::from_millis(150), "{tag}: tick stalled {elapsed:?}");
+        assert!(
+            elapsed < std::time::Duration::from_millis(150),
+            "{tag}: tick stalled {elapsed:?}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }
@@ -4212,7 +4617,10 @@ SetEntityOrphanMode(0, 2)
     let mut srv_rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
     srv_rt.load_resource(&srv_bundle, &host).unwrap();
 
-    assert_eq!(host.get_convar(CONVAR_GAMETYPE).as_deref(), Some("Freeroam"));
+    assert_eq!(
+        host.get_convar(CONVAR_GAMETYPE).as_deref(),
+        Some("Freeroam")
+    );
     assert_eq!(host.get_convar(CONVAR_MAPNAME).as_deref(), Some("Leonida"));
     let scoped = host.convars_scoped_snapshot();
     assert!(scoped.contains(&(
@@ -4351,4 +4759,278 @@ fn compat_is_ace_allowed_never_treats_zero_like_ids_as_console() {
             "IsAceAllowed({src:?}, \"admin.anything\")"
         );
     }
+}
+
+#[test]
+fn fivem_style_players_resource_state_teleport_and_joining_source() {
+    use std::collections::HashMap;
+
+    use americasm_scripting::ServerWorldOp;
+
+    let (_dir, bundle) = make_resource(
+        "fivem_natives",
+        "fivem-natives",
+        r#"
+local ids = GetPlayers()
+assert(#ids == 2, "two players")
+assert(ids[1] == "3" and ids[2] == "7", "ascending string ids")
+assert(GetResourceState("fivem-natives") == "started")
+assert(GetResourceState("does-not-exist") == "missing")
+assert(SetPlayerCoords(3, 10.0, 20.0, 30.0, 90.0) == true, "heading in degrees")
+assert(SetPlayerCoords(7, 1.0, 2.0, 3.0) == true)
+assert(SetPlayerCoords(3, 0/0, 0.0, 0.0) == false, "NaN rejected")
+assert(SetPlayerCoords(0, 1.0, 1.0, 1.0) == false, "invalid player rejected")
+
+AddEventHandler("playerJoining", function(playerId, name)
+    GlobalState.joined_arg = playerId
+    GlobalState.joined_source = source
+    GlobalState.joined_name = name
+end)
+"#,
+    );
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+    // The server pushes its player roster into the runtime cache every tick.
+    let mut players = HashMap::new();
+    players.insert(PlayerId(7), [0.0, 0.0, 0.0]);
+    players.insert(PlayerId(3), [0.0, 0.0, 0.0]);
+    rt.sync_host_cache(players, Vec::new());
+    rt.load_resource(&bundle, &host).unwrap();
+
+    let ops = host.drain_world_ops();
+    assert!(ops.iter().any(|op| matches!(
+        op,
+        ServerWorldOp::TeleportPlayer { target_id, pos, heading: Some(h) }
+            if *target_id == PlayerId(3) && *pos == [10.0, 20.0, 30.0] && (*h - std::f32::consts::FRAC_PI_2).abs() < 1e-5
+    )));
+    assert!(ops.iter().any(|op| matches!(
+        op,
+        ServerWorldOp::TeleportPlayer { target_id, heading: None, .. } if *target_id == PlayerId(7)
+    )));
+    assert_eq!(
+        ops.iter()
+            .filter(|op| matches!(op, ServerWorldOp::TeleportPlayer { .. }))
+            .count(),
+        2
+    );
+
+    // `playerJoining` is a local hook (source: None) but FiveM handlers read `source`.
+    rt.dispatch_event(
+        &ScriptEvent {
+            name: "playerJoining".to_owned(),
+            source: None,
+            args: vec![ScriptValue::Int(7), ScriptValue::Str("Bob".to_owned())],
+        },
+        &host,
+    )
+    .unwrap();
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "joined_arg"),
+        Some(BagValue::Int(7))
+    );
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "joined_source"),
+        Some(BagValue::Int(7))
+    );
+    assert_eq!(
+        host.get_state_bag(BagTarget::Global, "joined_name"),
+        Some(BagValue::Str("Bob".to_owned()))
+    );
+}
+
+#[test]
+fn client_local_player_server_id() {
+    use americasm_scripting::LocalPlayerSnapshot;
+
+    let dir = std::env::temp_dir().join(format!(
+        "cta_lua_test_local_id_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(dir.join("client")).unwrap();
+    fs::write(
+        dir.join("resource.toml"),
+        "[resource]\nname = \"local-id\"\nversion = \"1.0.0\"\n[scripts]\nclient = [\"client/main.lua\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("client/main.lua"),
+        r#"
+AddEventHandler("probe", function()
+    TriggerServerEvent("probe:reply", GetLocalPlayerServerId(), #GetPlayers())
+end)
+"#,
+    )
+    .unwrap();
+    let bundle = ResourceBundle::load_from_dir(&dir).unwrap();
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Client, LuaSandboxConfig::default());
+    rt.load_resource(&bundle, &host).unwrap();
+    let snap = LocalPlayerSnapshot {
+        player_id: PlayerId(12),
+        pos: [0.0, 0.0, 0.0],
+        heading: 0.0,
+        health: 100.0,
+        in_vehicle: false,
+        current_shop_zone: None,
+        ..LocalPlayerSnapshot::default()
+    };
+    host.set_local_player_snapshot(snap.clone());
+    rt.sync_local_player_snapshot(snap);
+    rt.dispatch_event(
+        &ScriptEvent {
+            name: "probe".to_owned(),
+            source: None,
+            args: vec![],
+        },
+        &host,
+    )
+    .unwrap();
+    let sent = host.drain_outbound_events();
+    assert!(
+        sent.iter().any(|ev| matches!(
+            ev,
+            OutboundEvent::Server { name, args, .. }
+                if name == "probe:reply"
+                    && args.first() == Some(&ScriptValue::Int(12))
+                    && args.get(1) == Some(&ScriptValue::Int(1))
+        )),
+        "unexpected outbound events: {sent:?}"
+    );
+}
+#[test]
+fn death_respawn_downed_state_is_on_for_every_preset_and_auto_follows_the_preset() {
+    // A killed player lies on the floor on every preset unless the server turns it off;
+    // `auto` keeps the old rule (rp-starter only).
+    for (preset, mode, expect_downed) in [
+        ("freeroam", None, true),
+        ("rp-starter", None, true),
+        ("freeroam", Some("auto"), false),
+        ("rp-starter", Some("auto"), true),
+        ("freeroam", Some("off"), false),
+    ] {
+        let host = InMemoryHostApi::new();
+        let mut rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+        let mut convars = vec![("world_preset".to_owned(), preset.to_owned(), true)];
+        if let Some(m) = mode {
+            convars.push(("amdeath_downed_state".to_owned(), m.to_owned(), false));
+        }
+        rt.sync_convars(convars);
+        load_real_server_resources(
+            &mut rt,
+            &host,
+            &[
+                "americasm-lib",
+                "americasm-permissions",
+                "americasm-death-respawn",
+            ],
+        );
+        rt.call_export(
+            "americasm-death-respawn",
+            "MarkDowned",
+            vec![
+                ScriptValue::Int(7),
+                ScriptValue::Float(0.0),
+                ScriptValue::Float(0.0),
+                ScriptValue::Float(70.0),
+            ],
+            &host,
+        )
+        .unwrap();
+        assert_eq!(
+            rt.call_export(
+                "americasm-death-respawn",
+                "IsDowned",
+                vec![ScriptValue::Int(7)],
+                &host
+            )
+            .unwrap(),
+            ScriptValue::Bool(expect_downed),
+            "preset {preset} mode {mode:?}"
+        );
+    }
+}
+
+#[test]
+fn fivem_server_natives_principal_ace_entity_owner_and_player_appearance() {
+    use americasm_scripting::{AppearancePatch, ServerWorldOp};
+    let (dir, bundle) = make_resource(
+        "fivem_natives",
+        "fivem-natives",
+        r#"
+AddAce("group.mods", "fivem.test", true)
+GlobalState.mods_ok = IsPrincipalAceAllowed("group.mods", "fivem.test")
+GlobalState.other_ok = IsPrincipalAceAllowed("group.other", "fivem.test")
+GlobalState.empty_ok = IsPrincipalAceAllowed("", "fivem.test")
+GlobalState.look_ok = SetPlayerAppearance(3, { model = "mp_m_freemode_01", top = 4, hair = 2, eyebrows = 1, bogus = 9 })
+GlobalState.look_empty = SetPlayerAppearance(3, { top = -1 })
+GlobalState.look_bad_player = SetPlayerAppearance(0, { top = 1 })
+RegisterNetEvent("test:owners")
+AddEventHandler("test:owners", function()
+    GlobalState.owner_vehicle = NetworkGetEntityOwner(77)
+    GlobalState.owner_server_entity = NetworkGetEntityOwner(78)
+    GlobalState.owner_player_ped = NetworkGetEntityOwner(5)
+    GlobalState.owner_unknown = NetworkGetEntityOwner(999)
+end)
+"#,
+    );
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+    rt.load_resource(&bundle, &host).unwrap();
+
+    let global = |key: &str| host.get_state_bag(BagTarget::Global, key);
+    assert_eq!(global("mods_ok"), Some(BagValue::Bool(true)));
+    assert_eq!(global("other_ok"), Some(BagValue::Bool(false)));
+    assert_eq!(global("empty_ok"), Some(BagValue::Bool(false)));
+    assert_eq!(global("look_ok"), Some(BagValue::Bool(true)));
+    assert_eq!(global("look_empty"), Some(BagValue::Bool(false)));
+    assert_eq!(global("look_bad_player"), Some(BagValue::Bool(false)));
+
+    let ops = host.drain_world_ops();
+    let patches: Vec<_> = ops
+        .iter()
+        .filter_map(|op| match op {
+            ServerWorldOp::SetPlayerAppearance { target_id, patch } => Some((*target_id, *patch)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        patches,
+        vec![(
+            PlayerId(3),
+            AppearancePatch {
+                // FiveM's male freemode ped maps to the Creator's male player base.
+                ped_model: Some(0x682F_7549_0EDA_43FB),
+                hair_style: Some(2),
+                eyebrows: Some(1),
+                top: Some(4),
+                ..AppearancePatch::default()
+            }
+        )]
+    );
+
+    let mut positions = std::collections::HashMap::new();
+    positions.insert(PlayerId(5), [0.0f32, 0.0, 0.0]);
+    rt.sync_host_cache(positions, Vec::new());
+    let mut owners = std::collections::HashMap::new();
+    owners.insert(77u32, PlayerId(5));
+    owners.insert(78u32, PlayerId::SERVER);
+    rt.sync_entity_owners(owners);
+    rt.dispatch_event(
+        &ScriptEvent {
+            name: "test:owners".to_owned(),
+            source: None,
+            args: Vec::new(),
+        },
+        &host,
+    )
+    .unwrap();
+    assert_eq!(global("owner_vehicle"), Some(BagValue::Int(5)));
+    assert_eq!(global("owner_server_entity"), Some(BagValue::Int(-1)));
+    assert_eq!(global("owner_player_ped"), Some(BagValue::Int(5)));
+    assert_eq!(global("owner_unknown"), Some(BagValue::Int(-1)));
+    let _ = fs::remove_dir_all(dir);
 }

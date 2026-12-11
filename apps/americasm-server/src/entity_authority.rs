@@ -217,6 +217,10 @@ pub struct EntityAuthority {
     player_seat: HashMap<PlayerId, (NetEntityId, i8)>,
     /// Last server tick each vehicle was created/updated/occupied (drives idle-vehicle GC).
     last_active_tick: HashMap<NetEntityId, u64>,
+    /// Vehicles the server itself drives (driving bots), with the tick they last moved. While
+    /// fresh they are never migrated to a nearby player, who would otherwise start simulating
+    /// the bot's car and fight it every tick.
+    server_driven: HashMap<NetEntityId, u64>,
     /// Monotonic server tick observed by this authority registry.
     current_tick: u64,
 }
@@ -246,6 +250,7 @@ impl EntityAuthority {
         self.seat_occupants.clear();
         self.player_seat.clear();
         self.last_active_tick.clear();
+        self.server_driven.clear();
         self.current_tick = 0;
     }
 
@@ -279,6 +284,11 @@ impl EntityAuthority {
     #[inline]
     pub fn owner_epoch(&self, net_id: NetEntityId) -> Option<u32> {
         self.leases.get(&net_id).map(|l| l.owner_epoch)
+    }
+
+    /// Current owner of every tracked entity (net ID -> player), for script `NetworkGetEntityOwner`.
+    pub fn lease_owners(&self) -> HashMap<u32, PlayerId> {
+        self.leases.iter().map(|(id, l)| (id.0, l.owner)).collect()
     }
 
     /// Returns the current [`EntityOwnershipLease`] for `net_id`, if tracked.
@@ -634,6 +644,18 @@ impl EntityAuthority {
     #[inline]
     pub fn set_current_tick(&mut self, tick: u64) {
         self.current_tick = tick;
+        if !self.server_driven.is_empty() {
+            self.server_driven
+                .retain(|_, moved| moved.saturating_add(1) >= tick);
+        }
+    }
+
+    /// `true` while the server drives `net_id` itself (moved this tick or the last).
+    #[inline]
+    pub fn is_server_driven(&self, net_id: NetEntityId) -> bool {
+        self.server_driven
+            .get(&net_id)
+            .is_some_and(|moved| moved.saturating_add(1) >= self.current_tick)
     }
 
     /// Loads a SQLite-persisted parked vehicle on server boot as an unowned world entity
@@ -1108,9 +1130,60 @@ impl EntityAuthority {
         self.vehicles.iter().filter(|v| v.owner == owner).count()
     }
 
+    /// Makes room under the per-player quota: returns `true` when `owner` is below it, or when an
+    /// empty vehicle that was handed to `owner` by migration/auto-claim (lease epoch > 1, i.e. not
+    /// created by them) could be released back to unowned. Self-created vehicles never count as
+    /// releasable, so the quota still bounds what a player can spawn.
+    fn make_room_for_owner(&mut self, owner: PlayerId) -> bool {
+        if self.owned_count(owner) < MAX_VEHICLES_PER_PLAYER {
+            return true;
+        }
+        let claimed = self.vehicles.iter().position(|v| {
+            v.owner == owner
+                && v.seat_occupants.is_empty()
+                && self
+                    .leases
+                    .get(&v.net_id)
+                    .is_some_and(|l| l.owner_epoch > 1)
+        });
+        let Some(i) = claimed else {
+            return false;
+        };
+        let net_id = self.vehicles[i].net_id;
+        self.vehicles[i].owner = PlayerId::NONE;
+        self.bump_lease(net_id, PlayerId::NONE);
+        true
+    }
+
     #[inline]
     pub fn vehicle(&self, net_id: NetEntityId) -> Option<&VehicleState> {
         self.find_idx(net_id).ok().map(|i| &self.vehicles[i])
+    }
+
+    /// Sets the whole motion state of a vehicle the server itself drives (a driving bot's car)
+    /// for this tick: position, rotation and both velocities together, so observers get a pose
+    /// that agrees with its velocity. `false` when `net_id` is unknown.
+    pub fn set_server_driven_motion(
+        &mut self,
+        net_id: NetEntityId,
+        pos: [f32; 3],
+        rot_quat: [f32; 4],
+        vel: [f32; 3],
+        ang_vel: [f32; 3],
+        steer_angle: f32,
+    ) -> bool {
+        let Ok(idx) = self.find_idx(net_id) else {
+            return false;
+        };
+        let v = &mut self.vehicles[idx];
+        v.pos = pos;
+        v.rot_quat = rot_quat;
+        v.vel = vel;
+        v.ang_vel = ang_vel;
+        v.steer_angle = steer_angle;
+        self.last_active_tick.insert(net_id, self.current_tick);
+        self.server_driven.insert(net_id, self.current_tick);
+        true
     }
 
     /// Zero-copy contiguous slice of all authoritative vehicles sorted by `NetEntityId`.
@@ -1239,7 +1312,7 @@ impl EntityAuthority {
             if self.vehicles.len() >= MAX_AUTHORITATIVE_VEHICLES {
                 return Err(VehicleAuthError::CapacityReached);
             }
-            if self.owned_count(sender) >= MAX_VEHICLES_PER_PLAYER {
+            if !self.make_room_for_owner(sender) {
                 return Err(VehicleAuthError::OwnerQuotaReached);
             }
             let net_id = alloc_id(next_vehicle_id, &self.vehicles);
@@ -1308,7 +1381,7 @@ impl EntityAuthority {
                 if self.vehicles.len() >= MAX_AUTHORITATIVE_VEHICLES {
                     return Err(VehicleAuthError::CapacityReached);
                 }
-                if self.owned_count(sender) >= MAX_VEHICLES_PER_PLAYER {
+                if !self.make_room_for_owner(sender) {
                     return Err(VehicleAuthError::OwnerQuotaReached);
                 }
                 let server_id = alloc_id(next_vehicle_id, &self.vehicles);
@@ -1405,6 +1478,13 @@ impl EntityAuthority {
             }
         }
         for veh in &mut self.vehicles {
+            if self
+                .server_driven
+                .get(&veh.net_id)
+                .is_some_and(|moved| moved.saturating_add(1) >= self.current_tick)
+            {
+                continue;
+            }
             let veh_bucket = self
                 .buckets
                 .get(&veh.net_id)
@@ -1694,7 +1774,11 @@ impl EntityAuthority {
         let ped_ids: Vec<(NetEntityId, [f32; 3], u32)> = self
             .peds
             .values()
-            .filter(|p| self.leases.get(&p.net_id).is_some_and(|l| l.owner == disconnected))
+            .filter(|p| {
+                self.leases
+                    .get(&p.net_id)
+                    .is_some_and(|l| l.owner == disconnected)
+            })
             .map(|p| (p.net_id, p.pos, p.routing_bucket))
             .collect();
         for (net_id, pos, bucket) in ped_ids {
@@ -1714,7 +1798,11 @@ impl EntityAuthority {
             .props
             .values()
             .filter(|p| {
-                !p.frozen && self.leases.get(&p.net_id).is_some_and(|l| l.owner == disconnected)
+                !p.frozen
+                    && self
+                        .leases
+                        .get(&p.net_id)
+                        .is_some_and(|l| l.owner == disconnected)
             })
             .map(|p| (p.net_id, p.pos, p.routing_bucket))
             .collect();
@@ -1754,6 +1842,9 @@ impl EntityAuthority {
         }
         for i in 0..self.vehicles.len() {
             let net_id = self.vehicles[i].net_id;
+            if self.is_server_driven(net_id) {
+                continue;
+            }
             let pos = self.vehicles[i].pos;
             let old_owner = self.vehicles[i].owner;
             let bucket = self.bucket_of(net_id);
@@ -1789,8 +1880,7 @@ impl EntityAuthority {
             {
                 continue;
             }
-            if let Some((new_owner, reason)) =
-                pick_infinity_owner(pos, bucket, old_owner, players)
+            if let Some((new_owner, reason)) = pick_infinity_owner(pos, bucket, old_owner, players)
             {
                 self.vehicles[i].owner = new_owner;
                 if new_owner.is_valid() {
@@ -1820,8 +1910,7 @@ impl EntityAuthority {
             })
             .collect();
         for (net_id, pos, bucket, old_owner) in ped_snapshots {
-            if let Some((new_owner, reason)) =
-                pick_infinity_owner(pos, bucket, old_owner, players)
+            if let Some((new_owner, reason)) = pick_infinity_owner(pos, bucket, old_owner, players)
             {
                 let owner_epoch = self.bump_lease(net_id, new_owner);
                 out.push(EpochOwnershipTransfer {
@@ -1848,8 +1937,7 @@ impl EntityAuthority {
             })
             .collect();
         for (net_id, pos, bucket, old_owner) in prop_snapshots {
-            if let Some((new_owner, reason)) =
-                pick_infinity_owner(pos, bucket, old_owner, players)
+            if let Some((new_owner, reason)) = pick_infinity_owner(pos, bucket, old_owner, players)
             {
                 let owner_epoch = self.bump_lease(net_id, new_owner);
                 out.push(EpochOwnershipTransfer {
@@ -1891,8 +1979,7 @@ fn pick_infinity_owner(
     }
 
     let owner_dist = owner_dist_sq.sqrt();
-    if let Some((best_id, best_dist_sq)) =
-        nearest_player_in_bucket(pos, bucket, old_owner, players)
+    if let Some((best_id, best_dist_sq)) = nearest_player_in_bucket(pos, bucket, old_owner, players)
         && best_dist_sq.sqrt() + MIGRATION_HYSTERESIS_M < owner_dist
     {
         let reason = if owner_in_bucket.is_none() {
@@ -1982,6 +2069,72 @@ fn dist_3d_sq(a: [f32; 3], b: [f32; 3]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn server_driven_bot_car_is_not_handed_to_nearby_players() {
+        let mut auth = EntityAuthority::new();
+        let mut next_id = 1;
+        let bot = PlayerId(50);
+        let player = PlayerId(2);
+        let near = [(player, [12.0, 0.0, 5.0], DEFAULT_ROUTING_BUCKET)];
+        let car = auth
+            .ensure_driver_vehicle(
+                bot,
+                DEFAULT_ROUTING_BUCKET,
+                0x1111,
+                [10.0, 0.0, 5.0],
+                0.0,
+                &mut next_id,
+            )
+            .expect("bot car");
+        let mut out = Vec::new();
+        for tick in 1..=5u64 {
+            auth.set_current_tick(tick);
+            let _ = auth.ensure_driver_vehicle(
+                bot,
+                DEFAULT_ROUTING_BUCKET,
+                0x1111,
+                [10.0, 0.0, 5.0],
+                0.0,
+                &mut next_id,
+            );
+            assert!(auth.set_server_driven_motion(
+                car,
+                [10.0 + tick as f32 * 0.5, 0.0, 5.0],
+                [0.0, 0.0, 0.0, 1.0],
+                [12.0, 0.0, 0.0],
+                [0.0, 0.0, 0.6],
+                0.2,
+            ));
+            assert!(
+                auth.check_infinity_migrations_with_epoch(&near).is_empty(),
+                "tick {tick}"
+            );
+            auth.check_distance_migrations_in_bucket_into(&near, &mut out);
+            assert!(out.is_empty(), "tick {tick}");
+            assert_eq!(auth.owner_of(car), Some(bot));
+            assert_eq!(auth.vehicle(car).unwrap().vel, [12.0, 0.0, 0.0]);
+            assert_eq!(auth.vehicle(car).unwrap().steer_angle, 0.2);
+        }
+        // Once the server stops driving it (bot removed), it is an ordinary car again.
+        auth.set_current_tick(7);
+        assert!(!auth.is_server_driven(car));
+        let xfers = auth.check_infinity_migrations_with_epoch(&near);
+        assert!(
+            xfers
+                .iter()
+                .any(|t| t.net_id == car && t.new_owner == player),
+            "{xfers:?}"
+        );
+        assert!(!auth.set_server_driven_motion(
+            NetEntityId(9_999),
+            [0.0; 3],
+            [0.0, 0.0, 0.0, 1.0],
+            [0.0; 3],
+            [0.0; 3],
+            0.0,
+        ));
+    }
 
     #[test]
     fn migrates_on_disconnect_and_distance() {
@@ -2427,14 +2580,28 @@ mod tests {
             (PlayerId(2), [125.0, -45.25, 12.0], 0),
             (PlayerId(3), [11.0, 10.0, 5.0], 0),
         ]);
-        assert!(claimed.iter().any(|t| t.net_id == ped.net_id && t.new_owner == PlayerId(3)));
-        assert!(claimed.iter().any(|t| t.net_id == prop.net_id && t.new_owner == PlayerId(3)));
+        assert!(
+            claimed
+                .iter()
+                .any(|t| t.net_id == ped.net_id && t.new_owner == PlayerId(3))
+        );
+        assert!(
+            claimed
+                .iter()
+                .any(|t| t.net_id == prop.net_id && t.new_owner == PlayerId(3))
+        );
         let ped_ep = auth.owner_epoch(ped.net_id).unwrap();
         let prop_ep = auth.owner_epoch(prop.net_id).unwrap();
 
         // Player 3 updates ped & prop with valid epoch.
         assert_eq!(
-            auth.apply_ped_state_with_epoch(ped.net_id, PlayerId(3), ped_ep, [10.5, 10.0, 5.0], 1.0),
+            auth.apply_ped_state_with_epoch(
+                ped.net_id,
+                PlayerId(3),
+                ped_ep,
+                [10.5, 10.0, 5.0],
+                1.0
+            ),
             Ok(ped_ep)
         );
         assert_eq!(
@@ -2673,10 +2840,9 @@ mod tests {
             auth.orphan_mode_of(v_default),
             EntityOrphanMode::DeleteWhenNotRelevant
         );
-        assert!(auth.set_entity_orphan_mode(
-            v_delete_disc,
-            EntityOrphanMode::DeleteOnOwnerDisconnect
-        ));
+        assert!(
+            auth.set_entity_orphan_mode(v_delete_disc, EntityOrphanMode::DeleteOnOwnerDisconnect)
+        );
         assert!(auth.set_entity_orphan_mode(v_keep, EntityOrphanMode::KeepEntity));
         assert!(!auth.set_entity_orphan_mode(NetEntityId(9999), EntityOrphanMode::KeepEntity));
 
@@ -2733,7 +2899,11 @@ mod tests {
             (PlayerId(1), [0.0, 0.0, 0.0]),
             (PlayerId(2), [12.0, 0.0, 0.0]),
         ]);
-        assert!(xfers.iter().any(|t| t.net_id == parked && t.new_owner == PlayerId(2)));
+        assert!(
+            xfers
+                .iter()
+                .any(|t| t.net_id == parked && t.new_owner == PlayerId(2))
+        );
         assert_eq!(auth.owner_of(parked), Some(PlayerId(2)));
     }
 
@@ -2815,7 +2985,10 @@ mod tests {
 
         // Immediate GC sweep right after exit must NOT evict the vehicle!
         let evicted = auth.gc_idle_unoccupied_with_observers(511, 100, &[], 0.0);
-        assert!(evicted.is_empty(), "car must not despawn immediately on exit");
+        assert!(
+            evicted.is_empty(),
+            "car must not despawn immediately on exit"
+        );
         assert!(auth.vehicle(net_id).is_some());
 
         // Even past TTL, a same-bucket observer within 160 m protects the parked vehicle.
@@ -2825,7 +2998,10 @@ mod tests {
             &[(PlayerId(2), [110.0, 100.0, 5.0], DEFAULT_ROUTING_BUCKET)],
             ONESYNC_ZONE_RADIUS_M,
         );
-        assert!(evicted.is_empty(), "nearby observer must prevent parked car despawn");
+        assert!(
+            evicted.is_empty(),
+            "nearby observer must prevent parked car despawn"
+        );
         assert!(auth.vehicle(net_id).is_some());
 
         // Once all observers leave and TTL elapses again, GC reclaims it cleanly.

@@ -31,8 +31,12 @@
   --text-primary: #F0F4F8;
   --text-secondary: #9AB0C4;
   --text-muted: #6B7E91;
-  --accent-play: #5B8E1C;
-  --accent-play-hover: #6BA322;
+  /* Button fill: #F0F4F8 text on it is 4.6:1. Hover and pressed go darker so the text stays readable. */
+  --accent-play: #4C7A17;
+  --accent-play-hover: #3F6513;
+  --accent-play-pressed: #375811;
+  /* Logo and progress green. Never put text on it (3.6:1). */
+  --accent-brand: #5B8E1C;
   --accent-blue: #4CA3E8;
   --status-ok: #38B261;
   --status-warn: #E0A326;
@@ -161,7 +165,7 @@ body {
 .progress-fill {
   height: 100%;
   width: 0%;
-  background-color: var(--accent-play);
+  background-color: var(--accent-brand);
   transition: width 160ms ease;
 }
 
@@ -269,6 +273,11 @@ body {
 .btn-primary:hover {
   background-color: var(--accent-play-hover);
   border-color: var(--accent-play-hover);
+}
+
+.btn-primary:active {
+  background-color: var(--accent-play-pressed);
+  border-color: var(--accent-play-pressed);
 }
 
 .btn-secondary {

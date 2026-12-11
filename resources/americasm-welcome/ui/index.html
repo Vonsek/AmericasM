@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Welcome</title>
+  <link rel="stylesheet" href="https://americasm-nui.local/americasm-welcome/ui/style.css">
+</head>
+<body>
+  <div id="welcome-backdrop" class="backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="welcome-title">
+    <article class="card">
+      <header class="card-header">
+        <div class="eyebrow">Welcome</div>
+        <h1 id="welcome-title" class="title">Welcome</h1>
+        <p id="welcome-message" class="message"></p>
+      </header>
+      <section class="card-body">
+        <div class="column">
+          <h2 class="section-title">Keys</h2>
+          <ul id="welcome-keys" class="keys"></ul>
+        </div>
+        <div id="welcome-rules-col" class="column hidden">
+          <h2 class="section-title">Server rules</h2>
+          <ol id="welcome-rules" class="rules"></ol>
+        </div>
+      </section>
+      <footer class="card-footer">
+        <span id="welcome-link" class="link hidden"></span>
+        <span class="hint">Type <span class="keycap">/welcome</span> to see this again</span>
+        <button id="welcome-dismiss" class="btn" type="button">Got it</button>
+      </footer>
+    </article>
+  </div>
+  <script src="https://americasm-nui.local/americasm-welcome/ui/app.js"></script>
+</body>
+</html>

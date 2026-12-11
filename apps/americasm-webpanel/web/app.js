@@ -176,9 +176,49 @@
     el.textContent = String(message);
     el.className = "toast " + (isError ? "err" : "ok");
     window.clearTimeout(el._hideTimer);
+    // Errors stay up longer: they usually need reading, not just noticing.
     el._hideTimer = window.setTimeout(function () {
       el.classList.add("hidden");
-    }, 3500);
+    }, isError ? 7000 : 3500);
+  }
+
+  // The live views re-render every poll. Rebuilding a table under a keyboard user would drop
+  // their focus, so controls carry a stable data-focus-key and focus moves to the new copy.
+  function replaceKeepingFocus(container, nodes) {
+    const active = document.activeElement;
+    const key = active && container.contains(active) && active.dataset ? active.dataset.focusKey : "";
+    container.replaceChildren.apply(container, nodes);
+    if (key) {
+      const match = Array.prototype.find.call(container.querySelectorAll("[data-focus-key]"), function (el) {
+        return el.dataset.focusKey === key;
+      });
+      if (match) {
+        match.focus();
+      }
+    }
+  }
+
+  // Skips a re-render when nothing the user can see has changed since the last one.
+  const lastRenderSig = {};
+  function unchangedSince(slot, value) {
+    const sig = JSON.stringify(value);
+    if (lastRenderSig[slot] === sig) {
+      return true;
+    }
+    lastRenderSig[slot] = sig;
+    return false;
+  }
+
+  // Long identities keep their start and end, which is what people compare.
+  function shortIdentity(id) {
+    const s = String(id || "");
+    return s.length > 24 ? s.slice(0, 12) + "…" + s.slice(-8) : s;
+  }
+
+  function makeIdBadge(id, variant) {
+    const badge = makeBadge(shortIdentity(id), variant + " badge-id");
+    badge.title = String(id);
+    return badge;
   }
 
   function formatUptime(secs) {
@@ -248,7 +288,7 @@
       data = null;
     }
     if (resp.status === 401 && path !== "/api/login") {
-      enterLoginScreen("Session expired. Please re-authenticate.");
+      enterLoginScreen("Your session expired. Sign in again.");
       throw new Error("unauthorized");
     }
     return { status: resp.status, ok: resp.ok, data: data };
@@ -302,8 +342,12 @@
     document.querySelectorAll(".nav-btn").forEach(function (btn) {
       if (btn.dataset.view === viewName) {
         btn.classList.add("active");
+        btn.setAttribute("aria-current", "page");
+        // On phones the section list is a sideways strip: keep the current section in view.
+        btn.scrollIntoView({ block: "nearest", inline: "nearest" });
       } else {
         btn.classList.remove("active");
+        btn.removeAttribute("aria-current");
       }
     });
     if (viewName === "presets") {
@@ -422,6 +466,10 @@
       statusMap.set(r.name, r.state === "running");
     }
 
+    if (unchangedSince("addons", Array.from(statusMap.entries()))) {
+      return;
+    }
+
     let activeCount = 0;
     const cards = [];
     for (const addon of OPTIONAL_ADDONS) {
@@ -451,6 +499,7 @@
       const toggle = makeSwitchButton(running, addon.title, function (btn) {
         resourceAction(addon.name, running ? "stop" : "start", btn);
       });
+      toggle.dataset.focusKey = "addon:" + addon.name;
 
       card.appendChild(meta);
       card.appendChild(toggle);
@@ -459,7 +508,7 @@
 
     byId("addons-summary").textContent = activeCount + " / " + OPTIONAL_ADDONS.length + " Active";
     byId("addons-summary").className = "badge " + (activeCount === 0 ? "badge-muted" : "badge-ok");
-    grid.replaceChildren.apply(grid, cards);
+    replaceKeepingFocus(grid, cards);
   }
 
   async function loadWorld() {
@@ -558,6 +607,10 @@
       return hay.includes(q);
     });
 
+    if (unchangedSince("players", [q, filtered])) {
+      return;
+    }
+
     if (filtered.length === 0) {
       const tr = document.createElement("tr");
       const td = document.createElement("td");
@@ -586,18 +639,13 @@
 
       const tdCta = document.createElement("td");
       const ctaId = String(p.identity_id || "unverified");
-      const idBadge = makeBadge(
-        ctaId.length > 22 ? ctaId.slice(0, 20) + "…" : ctaId,
-        ctaId.startsWith("cta:") ? "badge-ok" : "badge-muted"
-      );
-      idBadge.title = ctaId;
-      tdCta.appendChild(idBadge);
+      tdCta.appendChild(makeIdBadge(ctaId, ctaId.startsWith("cta:") ? "badge-ok" : "badge-muted"));
       tr.appendChild(tdCta);
 
       const tdPing = document.createElement("td");
       const pingMs = Number(p.rtt_ms != null ? p.rtt_ms : p.ping) || 0;
       const pingVariant = pingMs <= 60 ? "badge-ok" : pingMs <= 140 ? "badge-warn" : "badge-danger";
-      tdPing.appendChild(makeBadge(pingMs + " ms", pingVariant));
+      tdPing.appendChild(makeBadge(pingMs + " ms", pingVariant + " badge-value"));
       tr.appendChild(tdPing);
 
       const tdRp = document.createElement("td");
@@ -612,10 +660,13 @@
       const grp = document.createElement("div");
       grp.className = "action-group";
 
+      const rowKey = "player:" + String(p.id) + ":";
+
       const moneyBtn = document.createElement("button");
       moneyBtn.type = "button";
-      moneyBtn.className = "btn btn-primary btn-sm";
+      moneyBtn.className = "btn btn-sm";
       moneyBtn.textContent = "Give Money";
+      moneyBtn.dataset.focusKey = rowKey + "money";
       moneyBtn.addEventListener("click", function () {
         openActionModal("givecash", p);
       });
@@ -624,15 +675,24 @@
       freezeBtn.type = "button";
       freezeBtn.className = "btn btn-sm";
       freezeBtn.textContent = "Freeze";
+      freezeBtn.dataset.focusKey = rowKey + "freeze";
       freezeBtn.addEventListener("click", async function () {
-        await runConsoleCommand("freeze " + String(Number(p.id)));
-        showToast("Toggled freeze for #" + String(p.id), false);
+        freezeBtn.disabled = true;
+        const ok = await runConsoleCommand("freeze " + String(Number(p.id)));
+        freezeBtn.disabled = false;
+        showToast(
+          ok
+            ? "Freeze toggled for #" + String(p.id) + "."
+            : "Couldn't toggle freeze for #" + String(p.id) + ". The Live Console shows why.",
+          !ok
+        );
       });
 
       const bucketBtn = document.createElement("button");
       bucketBtn.type = "button";
       bucketBtn.className = "btn btn-sm";
       bucketBtn.textContent = "Bucket";
+      bucketBtn.dataset.focusKey = rowKey + "bucket";
       bucketBtn.addEventListener("click", function () {
         openActionModal("bucket", p);
       });
@@ -641,6 +701,7 @@
       kickBtn.type = "button";
       kickBtn.className = "btn btn-warn btn-sm";
       kickBtn.textContent = "Kick";
+      kickBtn.dataset.focusKey = rowKey + "kick";
       kickBtn.addEventListener("click", function () {
         openActionModal("kick", p);
       });
@@ -649,6 +710,7 @@
       banBtn.type = "button";
       banBtn.className = "btn btn-danger btn-sm";
       banBtn.textContent = "Ban";
+      banBtn.dataset.focusKey = rowKey + "ban";
       banBtn.addEventListener("click", function () {
         openActionModal("ban", p);
       });
@@ -663,7 +725,7 @@
 
       rows.push(tr);
     }
-    tbody.replaceChildren.apply(tbody, rows);
+    replaceKeepingFocus(tbody, rows);
   }
 
   function normalizeResources(payload) {
@@ -709,6 +771,10 @@
       return !q || r.name.toLowerCase().includes(q);
     });
 
+    if (unchangedSince("resources", [q, filtered])) {
+      return;
+    }
+
     if (filtered.length === 0) {
       const tr = document.createElement("tr");
       const td = document.createElement("td");
@@ -747,14 +813,18 @@
       const grp = document.createElement("div");
       grp.className = "action-group";
 
-      const toggle = makeSwitchButton(running, "Toggle " + r.name, function (btn) {
+      const toggle = makeSwitchButton(running, (running ? "Stop " : "Start ") + r.name, function (btn) {
         resourceAction(r.name, running ? "stop" : "start", btn);
       });
+      toggle.dataset.focusKey = "res:" + r.name + ":toggle";
 
       const restartBtn = document.createElement("button");
       restartBtn.type = "button";
-      restartBtn.className = "btn btn-primary btn-sm";
+      restartBtn.className = "btn btn-sm";
       restartBtn.textContent = "Restart";
+      restartBtn.dataset.focusKey = "res:" + r.name + ":restart";
+      restartBtn.disabled = !running;
+      restartBtn.title = running ? "Reload " + r.name + " without disconnecting players" : "Start it first";
       restartBtn.addEventListener("click", function () {
         resourceAction(r.name, "restart", restartBtn);
       });
@@ -766,7 +836,7 @@
 
       rows.push(tr);
     }
-    tbody.replaceChildren.apply(tbody, rows);
+    replaceKeepingFocus(tbody, rows);
   }
 
   function renderAudit() {
@@ -848,7 +918,13 @@
   }
 
   function openActionModal(kind, player) {
-    state.pendingModal = { kind: kind, player: player };
+    const opener = document.activeElement;
+    state.pendingModal = {
+      kind: kind,
+      player: player,
+      returnKey: opener && opener.dataset ? opener.dataset.focusKey || "" : "",
+      returnEl: opener,
+    };
     const titleEl = byId("modal-title");
     const labelEl = byId("modal-field-label");
     const input = byId("modal-reason");
@@ -887,14 +963,65 @@
       confirmBtn.className = "btn btn-primary";
     }
 
+    confirmBtn.disabled = false;
     byId("action-modal").classList.remove("hidden");
     input.focus();
+    input.select();
   }
 
   function closeActionModal() {
+    const pending = state.pendingModal;
     state.pendingModal = null;
     byId("action-modal").classList.add("hidden");
+    // Give focus back to the button that opened the dialog, or to its re-rendered copy.
+    if (!pending) {
+      return;
+    }
+    let target = pending.returnEl && document.body.contains(pending.returnEl) ? pending.returnEl : null;
+    if (!target && pending.returnKey) {
+      target = Array.prototype.find.call(document.querySelectorAll("[data-focus-key]"), function (el) {
+        return el.dataset.focusKey === pending.returnKey;
+      });
+    }
+    if (target) {
+      target.focus();
+    }
   }
+
+  // Escape closes the dialog, a click on the dimmed backdrop too, and Tab stays inside it.
+  document.addEventListener("keydown", function (ev) {
+    if (!state.pendingModal) {
+      return;
+    }
+    if (ev.key === "Escape") {
+      ev.preventDefault();
+      closeActionModal();
+    } else if (ev.key === "Tab") {
+      const items = Array.prototype.filter.call(
+        byId("action-modal").querySelectorAll("input, button"),
+        function (el) {
+          return !el.disabled;
+        }
+      );
+      if (items.length === 0) {
+        return;
+      }
+      const first = items[0];
+      const last = items[items.length - 1];
+      if (ev.shiftKey && document.activeElement === first) {
+        ev.preventDefault();
+        last.focus();
+      } else if (!ev.shiftKey && document.activeElement === last) {
+        ev.preventDefault();
+        first.focus();
+      }
+    }
+  });
+  byId("action-modal").addEventListener("mousedown", function (ev) {
+    if (ev.target === ev.currentTarget) {
+      closeActionModal();
+    }
+  });
 
   async function resourceAction(resourceName, action, btn) {
     const isSwitch = btn.getAttribute("role") === "switch";
@@ -989,12 +1116,7 @@
       const tdId = document.createElement("td");
       const ctaId = b.identity_id ? String(b.identity_id) : "";
       if (ctaId) {
-        const badge = makeBadge(
-          ctaId.length > 22 ? ctaId.slice(0, 20) + "…" : ctaId,
-          "badge-danger"
-        );
-        badge.title = ctaId;
-        tdId.appendChild(badge);
+        tdId.appendChild(makeIdBadge(ctaId, "badge-danger"));
       } else {
         tdId.className = "muted";
         tdId.textContent = "—";
@@ -1200,10 +1322,12 @@
     out.scrollTop = out.scrollHeight;
   }
 
+  // Runs one console command and echoes it in the Live Console. Resolves to true only when the
+  // server accepted it, so buttons that use the console can report failure honestly.
   async function runConsoleCommand(cmd) {
     const trimmed = String(cmd || "").trim();
     if (!trimmed) {
-      return;
+      return false;
     }
     state.consoleHistory.push(trimmed);
     if (state.consoleHistory.length > 50) {
@@ -1232,17 +1356,18 @@
           appendConsoleLine("OK", "sys");
         }
         refreshLive();
-      } else {
-        appendConsoleLine(
-          "ERROR: " + String((res.data && res.data.error) || "HTTP " + res.status),
-          "err"
-        );
+        return true;
       }
+      appendConsoleLine(
+        "ERROR: " + String((res.data && res.data.error) || "HTTP " + res.status),
+        "err"
+      );
     } catch (e) {
       if (e.message !== "unauthorized") {
         appendConsoleLine("ERROR: " + e.message, "err");
       }
     }
+    return false;
   }
 
   function renderSwitches() {
@@ -1465,15 +1590,17 @@
       btnRestart.type = "button";
       btnRestart.className = "btn btn-sm";
       btnRestart.textContent = "Restart";
+      btnRestart.dataset.focusKey = "resmon:" + String(r.name || "") + ":restart";
       btnRestart.addEventListener("click", function () {
-        resourceAction("restart", String(r.name || ""), btnRestart);
+        resourceAction(String(r.name || ""), "restart", btnRestart);
       });
       const btnStop = document.createElement("button");
       btnStop.type = "button";
       btnStop.className = "btn btn-sm btn-danger";
       btnStop.textContent = "Stop";
+      btnStop.dataset.focusKey = "resmon:" + String(r.name || "") + ":stop";
       btnStop.addEventListener("click", function () {
-        resourceAction("stop", String(r.name || ""), btnStop);
+        resourceAction(String(r.name || ""), "stop", btnStop);
       });
       grp.appendChild(btnRestart);
       grp.appendChild(btnStop);
@@ -1488,7 +1615,7 @@
       tr.appendChild(tdAct);
       rows.push(tr);
     }
-    tbody.replaceChildren.apply(tbody, rows);
+    replaceKeepingFocus(tbody, rows);
   }
 
   async function loadResmon() {
@@ -1575,7 +1702,10 @@
     ev.preventDefault();
     const tokenInput = byId("login-token");
     const errEl = byId("login-error");
+    const submitBtn = byId("login-submit");
     errEl.classList.add("hidden");
+    submitBtn.disabled = true;
+    submitBtn.textContent = "Signing in...";
     try {
       const res = await apiFetch("/api/login", {
         method: "POST",
@@ -1586,13 +1716,23 @@
         tokenInput.value = "";
         const sess = await apiFetch("/api/session");
         enterAppShell(sess.data);
+      } else if (res.status === 429) {
+        errEl.textContent = "Too many attempts. Wait a minute, then try again.";
+        errEl.classList.remove("hidden");
+      } else if (res.status === 401 || res.status === 403) {
+        errEl.textContent = "That token isn't right. Check it and try again.";
+        errEl.classList.remove("hidden");
+        tokenInput.select();
       } else {
-        errEl.textContent = String((res.data && res.data.error) || "Authentication failed");
+        errEl.textContent = String((res.data && res.data.error) || "Sign-in failed (HTTP " + res.status + ").");
         errEl.classList.remove("hidden");
       }
     } catch (e) {
-      errEl.textContent = "Network error: " + e.message;
+      errEl.textContent = "Can't reach the panel. Check that americasm-webpanel is still running.";
       errEl.classList.remove("hidden");
+    } finally {
+      submitBtn.disabled = false;
+      submitBtn.textContent = "Sign In";
     }
   });
 
@@ -1696,13 +1836,33 @@
     applyWorldControls();
   });
 
+  // A preset starts and stops add-ons for everyone on the server, so it takes a second click.
   document.querySelectorAll(".preset-apply-btn").forEach(function (btn) {
+    let disarmTimer = 0;
+    let label = btn.textContent;
+    function disarm() {
+      window.clearTimeout(disarmTimer);
+      if (btn.dataset.armed === "1") {
+        btn.dataset.armed = "";
+        btn.textContent = label;
+      }
+    }
     btn.addEventListener("click", function () {
       const preset = btn.dataset.preset || "";
-      if (preset) {
-        applyPreset(preset, btn);
+      if (!preset || btn.disabled) {
+        return;
       }
+      if (btn.dataset.armed !== "1") {
+        label = btn.textContent;
+        btn.dataset.armed = "1";
+        btn.textContent = "Click again to apply";
+        disarmTimer = window.setTimeout(disarm, 4000);
+        return;
+      }
+      disarm();
+      applyPreset(preset, btn);
     });
+    btn.addEventListener("blur", disarm);
   });
 
   document.querySelectorAll(".quick-cmd").forEach(function (btn) {
@@ -1721,8 +1881,8 @@
       btn.disabled = true;
       btn.textContent = "Running...";
       try {
-        await runConsoleCommand(cmd);
-        showToast("Executed: " + cmd, false);
+        const ok = await runConsoleCommand(cmd);
+        showToast(ok ? "Done: " + cmd : "'" + cmd + "' failed. The Live Console shows why.", !ok);
       } finally {
         btn.disabled = false;
         btn.textContent = origText;
@@ -1788,7 +1948,7 @@
     const accent = normalizeHexColor(accEl.value, "#5B8E1C");
     const bg = normalizeHexColor(bgEl.value, "#171A21");
     preview.style.backgroundColor = bg;
-    preview.style.borderLeftColor = accent;
+    preview.style.borderColor = accent;
     const barFill = byId("ls-preview-bar-fill");
     if (barFill) {
       barFill.style.backgroundColor = accent;
@@ -1947,23 +2107,36 @@
     }
     const rawVal = byId("modal-reason").value.trim();
     const pid = Number(pending.player.id);
-
-    if (pending.kind === "givecash") {
-      const amt = Math.max(1, Math.floor(Number(rawVal) || 0));
-      await runConsoleCommand("givecash " + pid + " " + amt);
-      showToast("Granted $" + amt + " to #" + pid, false);
-      closeActionModal();
+    const confirmBtn = byId("modal-confirm");
+    if (confirmBtn.disabled) {
       return;
     }
-    if (pending.kind === "bucket") {
-      const bucketId = Math.max(0, Math.floor(Number(rawVal) || 0));
-      await runConsoleCommand("setbucket " + pid + " " + bucketId);
-      showToast("Moved #" + pid + " to routing bucket " + bucketId, false);
-      closeActionModal();
+
+    if (pending.kind === "givecash" || pending.kind === "bucket") {
+      const isCash = pending.kind === "givecash";
+      const amount = isCash
+        ? Math.max(1, Math.floor(Number(rawVal) || 0))
+        : Math.max(0, Math.floor(Number(rawVal) || 0));
+      confirmBtn.disabled = true;
+      const ok = await runConsoleCommand((isCash ? "givecash " : "bucket ") + pid + " " + amount);
+      confirmBtn.disabled = false;
+      if (ok) {
+        showToast(
+          isCash ? "Gave $" + amount + " to #" + pid + "." : "Moved #" + pid + " to routing bucket " + amount + ".",
+          false
+        );
+        closeActionModal();
+      } else {
+        showToast(
+          (isCash ? "Couldn't give money to #" : "Couldn't move #") + pid + ". The Live Console shows why.",
+          true
+        );
+      }
       return;
     }
 
     const endpoint = pending.kind === "ban" ? "/api/ban" : "/api/kick";
+    confirmBtn.disabled = true;
     try {
       const res = await apiFetch(endpoint, {
         method: "POST",
@@ -1978,12 +2151,17 @@
         closeActionModal();
         refreshAll();
       } else {
-        showToast("Action failed: " + String((res.data && res.data.error) || res.status), true);
+        showToast(
+          (pending.kind === "ban" ? "Ban" : "Kick") + " failed: " + String((res.data && res.data.error) || res.status),
+          true
+        );
       }
     } catch (e) {
       if (e.message !== "unauthorized") {
         showToast("Action error: " + e.message, true);
       }
+    } finally {
+      confirmBtn.disabled = false;
     }
   });
 

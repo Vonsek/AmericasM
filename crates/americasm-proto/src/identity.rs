@@ -117,6 +117,8 @@ impl fmt::Debug for PlayerIdentity {
     }
 }
 
+static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl PlayerIdentity {
     /// Generates a fresh Ed25519 identity using OS cryptographic randomness.
     pub fn generate() -> Result<Self, IdentityError> {
@@ -140,8 +142,26 @@ impl PlayerIdentity {
             return Self::load(path);
         }
         let identity = Self::generate()?;
-        identity.save(path)?;
-        Ok(identity)
+        // Publish atomically without replacing: write a private temp file, then hard-link it
+        // to the target (fails if the target exists). A losing writer loads the winner's key.
+        let tmp = path.with_extension(format!(
+            "tmp{}-{}",
+            std::process::id(),
+            TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        identity.save(&tmp)?;
+        let published = match fs::hard_link(&tmp, path) {
+            Ok(()) => Ok(identity),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Self::load(path),
+            // No hard links on this volume (FAT/exFAT, some network shares): publish with a
+            // plain rename. Not race-free, but a first run there must still get a key.
+            Err(_) if path.exists() => Self::load(path),
+            Err(_) => fs::rename(&tmp, path)
+                .map(|()| identity)
+                .map_err(Into::into),
+        };
+        let _ = fs::remove_file(&tmp);
+        published
     }
 
     /// Loads an Ed25519 identity from `path` (supports 64-char hex text or raw 32 bytes).
@@ -269,6 +289,31 @@ fn from_hex_digit(b: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_first_run_yields_one_identity() {
+        let dir = std::env::temp_dir().join(format!("amid-race-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("identity.key");
+        for round in 0..20 {
+            let _ = fs::remove_file(&path);
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let hs: Vec<_> = (0..2)
+                .map(|_| {
+                    let (p, b) = (path.clone(), barrier.clone());
+                    std::thread::spawn(move || {
+                        b.wait();
+                        PlayerIdentity::load_or_generate(&p).unwrap().verifying_key_bytes()
+                    })
+                })
+                .collect();
+            let keys: Vec<_> = hs.into_iter().map(|h| h.join().unwrap()).collect();
+            assert_eq!(keys[0], keys[1], "round {round}");
+            assert_eq!(PlayerIdentity::load(&path).unwrap().verifying_key_bytes(), keys[0]);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn drop_zeroizes_seed_buffer() {

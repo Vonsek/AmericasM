@@ -4,27 +4,53 @@
 //! Stays 100% dormant in singleplayer unless `AMERICASM_MP=1`, `CTA_MP=1`, `LARP_MP=1`,
 //! or an `americasm-mp.enabled` / `cta-mp.enabled` marker file is present beside the DLL.
 
+pub mod boot_engage;
+pub mod boot_guard;
 pub mod boot_spawn;
 pub mod client_resources;
 pub mod crash;
 pub mod diag_log;
 pub mod discovery;
+pub mod emote_clip;
+pub mod engine_stream;
 pub mod host_abi;
+pub mod hud_parts;
+pub mod hud_script_probe;
+pub mod input_gate;
 pub mod isolation;
+pub mod join_gate;
 pub mod keybinds;
+pub mod loco_archetype;
 pub mod locomotion;
+pub mod marker_ground;
+pub mod marker_los;
 pub mod metaped_wardrobe;
+pub mod minimap;
+pub mod mouse_sens;
 pub mod native_invoker;
+pub mod net_feel;
 pub mod netdump;
+pub mod outfit_collection;
 pub mod overlay_d3d12;
 pub mod overlay_input;
 pub mod overlay_ui;
 pub mod pause_ui;
+pub mod pending_commands;
+pub mod perf_stats;
+pub mod photo_mode;
+pub mod police_quiet;
+pub mod process_audio;
 pub mod process_mem;
 pub mod runtime;
+pub mod script_keybinds;
+pub mod settings_mirror;
 pub mod sp_isolation;
+pub mod sprint_assist;
 pub mod stability_hooks;
 pub mod story_purge;
+pub mod wardrobe_full;
+pub mod model_sweep;
+pub mod wardrobe_sweep;
 pub mod world_sync;
 
 use std::ptr;
@@ -201,6 +227,8 @@ unsafe extern "system" fn deferred_autostart_work_cb(
     _context: *mut core::ffi::c_void,
 ) {
     americasm_hook::ffi_guard("asi::deferred_autostart", (), || {
+        // Before the game reads its storage: give multiplayer singleplayer's picture settings.
+        settings_mirror::mirror_for_this_run(runtime::loaded_dll_dir().as_deref());
         // Yield briefly outside Loader Lock so cooperating hosts that immediately invoke
         // `cta_mp_init_host_abi` or `cta_mp_attach` take precedence cleanly.
         std::thread::sleep(std::time::Duration::from_millis(250));
@@ -209,6 +237,33 @@ unsafe extern "system" fn deferred_autostart_work_cb(
         }
         let _ = runtime::start_discovery_thread();
     });
+}
+
+/// Claims the one AmericasM slot of this process. Returns `false` when another copy of the mod
+/// already holds it, so that copy stays dormant. Uses a named mutex scoped to the process id
+/// (kernel32 only, safe under the loader lock); the handle is kept until the process exits.
+#[cfg(all(windows, target_arch = "x86_64", not(test)))]
+fn claim_process_singleton() -> bool {
+    unsafe extern "system" {
+        fn CreateMutexW(
+            attributes: *const core::ffi::c_void,
+            initial_owner: i32,
+            name: *const u16,
+        ) -> *mut core::ffi::c_void;
+        fn GetLastError() -> u32;
+        fn GetCurrentProcessId() -> u32;
+    }
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+    // SAFETY: plain kernel32 calls; `name` is NUL-terminated and outlives the call.
+    unsafe {
+        let name: Vec<u16> = format!(r"Local\AmericasM-Mod-{}", GetCurrentProcessId())
+            .encode_utf16()
+            .chain(core::iter::once(0))
+            .collect();
+        let handle = CreateMutexW(ptr::null(), 0, name.as_ptr());
+        // If the mutex cannot be created at all, start anyway: one copy is the normal case.
+        handle.is_null() || GetLastError() != ERROR_ALREADY_EXISTS
+    }
 }
 
 /// Windows DLL entry point for standalone `.asi` loading across any compatible host runtime.
@@ -246,7 +301,10 @@ pub unsafe extern "system" fn DllMain(
             runtime::record_dll_hinst(hinst);
             // Read-only SP isolation check (100% SP dormant: submits 0 callbacks when disabled).
             let dll_dir = unsafe { runtime::dll_dir_from_hmodule(hinst) };
-            let mp_enabled = isolation::is_mp_enabled(dll_dir.as_deref());
+            // A host may load two copies of the mod (`americasm.asi` and `americasm.dll`, or the
+            // same file from two mods folders). Only the first copy in the process starts.
+            let mp_enabled =
+                isolation::is_mp_enabled(dll_dir.as_deref()) && claim_process_singleton();
             let _ = try_schedule_autostart_once(mp_enabled, &AUTO_START_SCHEDULED, || {
                 // SAFETY: `TrySubmitThreadpoolCallback` is Loader-Lock safe on Windows Vista+;
                 // all heavy initialization runs asynchronously outside `DllMain`.

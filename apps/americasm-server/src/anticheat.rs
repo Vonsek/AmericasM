@@ -36,6 +36,9 @@ pub enum AntiCheatAction {
     Snapback,
     Kick,
     Ban,
+    /// Internal, not configurable: refuse this packet and do nothing else (a packet still in
+    /// flight while a snap-back is pending).
+    Drop,
 }
 
 /// Distinct Anti-Cheat v2 rule categories for per-rule action configuration.
@@ -48,6 +51,21 @@ pub enum AntiCheatRule {
     WeaponRange,
     Godmode,
     EntitySpam,
+}
+
+impl AntiCheatRule {
+    /// Short wording for the player's disconnect card.
+    pub const fn player_facing(self) -> &'static str {
+        match self {
+            Self::MovementSpeed => "moving faster than the game allows",
+            Self::MovementAcceleration => "impossible acceleration",
+            Self::Teleport => "teleporting",
+            Self::FireRate => "firing faster than the weapon allows",
+            Self::WeaponRange => "hits beyond weapon range",
+            Self::Godmode => "taking damage without losing health",
+            Self::EntitySpam => "spawning too many entities",
+        }
+    }
 }
 
 /// Configurable per-rule action policy for Anti-Cheat v2.
@@ -122,10 +140,12 @@ impl MovementMode {
     #[inline]
     pub const fn envelope(self) -> PhysicsEnvelope {
         match self {
+            // Horizontal: sprinting is about 9 m/s; the 12 m budget absorbs a ragdoll fling
+            // (hit by a car, an explosion) of under a second.
             Self::OnFoot => PhysicsEnvelope {
-                max_speed_mps: 14.0,
+                max_speed_mps: 16.0,
                 max_accel_mps2: 45.0,
-                base_jitter_m: 6.0,
+                base_jitter_m: 12.0,
             },
             Self::Swimming => PhysicsEnvelope {
                 max_speed_mps: 8.5,
@@ -137,8 +157,10 @@ impl MovementMode {
                 max_accel_mps2: 60.0,
                 base_jitter_m: 12.0,
             },
+            // Any seat: the server does not know the vehicle class, and planes and tuned
+            // supercars both go past 115 m/s.
             Self::GroundVehicle => PhysicsEnvelope {
-                max_speed_mps: 115.0,
+                max_speed_mps: 150.0,
                 max_accel_mps2: 90.0,
                 base_jitter_m: 16.0,
             },
@@ -169,6 +191,22 @@ pub struct AntiCheatFinding {
 /// Maximum distance (m) from `snap_pos` accepted when a client complies with a snapback.
 pub const SNAPBACK_ACCEPT_RADIUS_M: f32 = 4.0;
 
+/// How long a client gets to apply a snapback before the window counts as ignored. Packets in
+/// the window that are not at the snap position are refused but not counted: they were sent
+/// before the client saw the snapback (ping, resends, a hitch flushing queued states).
+pub const SNAPBACK_WINDOW: Duration = Duration::from_secs(4);
+
+/// Snapback windows ignored in a row before the finding becomes a kick. An unmodified client
+/// always applies a snapback, so this only happens when a client drops them on purpose.
+pub const SNAPBACKS_IGNORED_KICK: u32 = 3;
+
+/// Downward speed (m/s) a falling or skydiving player may reach; never judged as speed.
+pub const MAX_FALL_SPEED_MPS: f32 = 90.0;
+
+/// Sinking faster than this (m/s) means airborne: an on-foot player then gets the parachute
+/// envelope, as a skydive or a jump off a roof covers ground fast.
+pub const AIRBORNE_SINK_MPS: f32 = 8.0;
+
 /// Per-player Anti-Cheat v2 tracking state.
 #[derive(Clone, Debug)]
 struct PlayerTrack {
@@ -181,6 +219,12 @@ struct PlayerTrack {
     teleport_grace_until: Option<Instant>,
     /// Pending snapback target and deadline; client must return near `snap_pos` before re-anchoring.
     snapback_anchor: Option<([f32; 3], Instant)>,
+    /// The refused position that caused the pending snapback (the last one flagged).
+    last_rejected_pos: Option<[f32; 3]>,
+    /// A packet away from the snap position arrived in the current snapback window.
+    snapback_noncompliant: bool,
+    /// Snapback windows ignored in a row.
+    snapbacks_ignored: u32,
     ragdoll_grace_until: Option<Instant>,
     last_shot_at: Option<Instant>,
     rapid_fire_streak: u32,
@@ -206,6 +250,9 @@ impl Default for PlayerTrack {
             burst_budget_m: None,
             teleport_grace_until: None,
             snapback_anchor: None,
+            last_rejected_pos: None,
+            snapback_noncompliant: false,
+            snapbacks_ignored: 0,
             ragdoll_grace_until: None,
             last_shot_at: None,
             rapid_fire_streak: 0,
@@ -287,16 +334,12 @@ impl AntiCheatEngine {
         track.last_pos = Some(snap_pos);
         track.last_vel_mps = 0.0;
         track.last_sample_at = Some(now);
-        track.snapback_anchor = Some((snap_pos, now + duration));
+        track.snapback_anchor = Some((snap_pos, now + duration.max(SNAPBACK_WINDOW)));
+        track.snapback_noncompliant = false;
     }
 
     /// Grants a ragdoll/knockback grace window so explosion launches or falls never trigger false positives.
-    pub fn grant_ragdoll_grace(
-        &mut self,
-        player_id: PlayerId,
-        now: Instant,
-        duration: Duration,
-    ) {
+    pub fn grant_ragdoll_grace(&mut self, player_id: PlayerId, now: Instant, duration: Duration) {
         let track = self.players.entry(player_id).or_default();
         track.ragdoll_grace_until = Some(now + duration);
     }
@@ -371,32 +414,74 @@ impl AntiCheatEngine {
             return Ok(());
         };
 
-        // Pending snapback enforcement: ONLY re-anchor if client actually snapped within
-        // SNAPBACK_ACCEPT_RADIUS_M of snap_pos (blocks free-teleport-during-grace bypass).
+        // Pending snapback: re-anchor ONLY once the client is back near `snap_pos` (blocks a
+        // free teleport during the window). Other packets in the window are refused quietly;
+        // a window that ends with the client still elsewhere counts as ignored, and
+        // SNAPBACKS_IGNORED_KICK of those in a row turn the finding into a kick.
         if let Some((snap_pos, until)) = track.snapback_anchor {
+            let sdx = pos[0] - snap_pos[0];
+            let sdy = pos[1] - snap_pos[1];
+            let sdz = pos[2] - snap_pos[2];
+            let dist_to_snap = (sdx * sdx + sdy * sdy + sdz * sdz).sqrt();
+            // Back at the snap position, and nearer to it than to the refused one: a client that
+            // ignores the snapback and keeps moving on from the refused spot is not "back".
+            let dist_to_rejected = track.last_rejected_pos.map_or(f32::INFINITY, |r| {
+                ((pos[0] - r[0]).powi(2) + (pos[1] - r[1]).powi(2) + (pos[2] - r[2]).powi(2)).sqrt()
+            });
+            if dist_to_snap <= SNAPBACK_ACCEPT_RADIUS_M && dist_to_snap < dist_to_rejected {
+                track.snapback_anchor = None;
+                track.snapback_noncompliant = false;
+                track.snapbacks_ignored = 0;
+                track.last_pos = Some(pos);
+                track.last_vel_mps = 0.0;
+                track.last_sample_at = Some(now);
+                // No fresh burst budget after a snapback: it refills only while moving honestly.
+                track.burst_budget_m = Some(0.0);
+                return Ok(());
+            }
             if now < until {
-                let sdx = pos[0] - snap_pos[0];
-                let sdy = pos[1] - snap_pos[1];
-                let sdz = pos[2] - snap_pos[2];
-                let dist_to_snap = (sdx * sdx + sdy * sdy + sdz * sdz).sqrt();
-                if dist_to_snap <= SNAPBACK_ACCEPT_RADIUS_M {
-                    track.snapback_anchor = None;
-                    track.last_pos = Some(pos);
-                    track.last_vel_mps = 0.0;
-                    track.last_sample_at = Some(now);
-                    return Ok(());
-                }
+                track.snapback_noncompliant = true;
                 return Err(AntiCheatFinding {
                     player_id,
                     rule: AntiCheatRule::Teleport,
-                    action: self.policy.action_for(AntiCheatRule::Teleport),
+                    action: AntiCheatAction::Drop,
                     detail: format!(
-                        "ignored snapback anchor (dist_to_snap={dist_to_snap:.1}m > {SNAPBACK_ACCEPT_RADIUS_M:.1}m)"
+                        "waiting for snapback (dist_to_snap={dist_to_snap:.1}m > {SNAPBACK_ACCEPT_RADIUS_M:.1}m)"
                     ),
                     snapback_pos: Some(snap_pos),
                 });
             }
             track.snapback_anchor = None;
+            if std::mem::take(&mut track.snapback_noncompliant) {
+                track.snapbacks_ignored = track.snapbacks_ignored.saturating_add(1);
+                if track.snapbacks_ignored >= SNAPBACKS_IGNORED_KICK {
+                    let ignored = track.snapbacks_ignored;
+                    return Err(AntiCheatFinding {
+                        player_id,
+                        rule: AntiCheatRule::Teleport,
+                        action: AntiCheatAction::Kick,
+                        detail: format!(
+                            "ignored {ignored} snapbacks in a row (still {dist_to_snap:.1}m from the snap position)"
+                        ),
+                        snapback_pos: Some(snap_pos),
+                    });
+                }
+            }
+            // Judge this packet from the snap position: still far away issues a new snapback.
+            track.last_pos = Some(snap_pos);
+            track.last_rejected_pos = Some(pos);
+            track.last_vel_mps = 0.0;
+            track.last_sample_at = Some(now);
+            track.burst_budget_m = Some(0.0);
+            return Err(AntiCheatFinding {
+                player_id,
+                rule: AntiCheatRule::Teleport,
+                action: self.policy.action_for(AntiCheatRule::Teleport),
+                detail: format!(
+                    "ignored snapback anchor (dist_to_snap={dist_to_snap:.1}m > {SNAPBACK_ACCEPT_RADIUS_M:.1}m)"
+                ),
+                snapback_pos: Some(snap_pos),
+            });
         }
 
         // Inside server-teleport or ragdoll grace window: accept seamlessly and update anchor.
@@ -417,7 +502,20 @@ impl AntiCheatEngine {
         let dx = pos[0] - prev_pos[0];
         let dy = pos[1] - prev_pos[1];
         let dz = pos[2] - prev_pos[2];
-        let dist_m = (dx * dx + dy * dy + dz * dz).sqrt();
+        // Falling is never speed: descending up to MAX_FALL_SPEED_MPS is free, and a player
+        // sinking fast (skydive, jump off a roof) gets the parachute envelope sideways.
+        let fall_free_m = MAX_FALL_SPEED_MPS * dt_s;
+        let dz_judged = if dz < 0.0 {
+            (-dz - fall_free_m).max(0.0)
+        } else {
+            dz
+        };
+        let dist_m = (dx * dx + dy * dy + dz_judged * dz_judged).sqrt();
+        let mode = if mode == MovementMode::OnFoot && -dz / dt_s > AIRBORNE_SINK_MPS {
+            MovementMode::Parachute
+        } else {
+            mode
+        };
         let env = mode.envelope();
 
         // Leaky-bucket distance burst budget: absorbs genuine RTT jitter / lag spikes while
@@ -462,20 +560,23 @@ impl AntiCheatEngine {
             let effective_dist = (dist_m - max_burst_m).max(0.0);
             let speed_mps = effective_dist / dt_s;
             let accel_mps2 = (speed_mps - track.last_vel_mps).abs() / dt_s;
-            (effective_dist > 0.0 && accel_mps2 > env.max_accel_mps2 * 2.5).then(|| AntiCheatFinding {
-                player_id,
-                rule: AntiCheatRule::MovementAcceleration,
-                action: self.policy.action_for(AntiCheatRule::MovementAcceleration),
-                detail: format!(
-                    "acceleration {:.1}m/s^2 exceeds limit {:.1}m/s^2 (mode={mode:?})",
-                    accel_mps2,
-                    env.max_accel_mps2 * 2.5
-                ),
-                snapback_pos: Some(prev_pos),
+            (effective_dist > 0.0 && accel_mps2 > env.max_accel_mps2 * 2.5).then(|| {
+                AntiCheatFinding {
+                    player_id,
+                    rule: AntiCheatRule::MovementAcceleration,
+                    action: self.policy.action_for(AntiCheatRule::MovementAcceleration),
+                    detail: format!(
+                        "acceleration {:.1}m/s^2 exceeds limit {:.1}m/s^2 (mode={mode:?})",
+                        accel_mps2,
+                        env.max_accel_mps2 * 2.5
+                    ),
+                    snapback_pos: Some(prev_pos),
+                }
             })
         };
 
         if let Some(finding) = finding {
+            track.last_rejected_pos = Some(pos);
             // Log/Warn let the state through, so re-anchor on it: one jump yields one finding
             // instead of flagging every following packet until dt*speed catches up.
             if matches!(finding.action, AntiCheatAction::Log | AntiCheatAction::Warn) {
@@ -583,9 +684,8 @@ impl AntiCheatEngine {
         if let Some(min_hp) = track.min_observed_health_since_heal {
             if observed_health < min_hp {
                 let real_drop = u32::from(min_hp - observed_health);
-                track.expected_damage_unaccounted = track
-                    .expected_damage_unaccounted
-                    .saturating_sub(real_drop);
+                track.expected_damage_unaccounted =
+                    track.expected_damage_unaccounted.saturating_sub(real_drop);
                 track.min_observed_health_since_heal = Some(observed_health);
             }
         } else {
@@ -698,6 +798,25 @@ impl SaltedBanMatcher {
             });
         }
         count
+    }
+
+    pub(crate) fn remove_by_id(&mut self, id: &str) {
+        self.records
+            .retain(|record| !record.ban_id.eq_ignore_ascii_case(id));
+    }
+
+    /// Removes every record holding `raw_token` among its tokens (a record can outlive its plain
+    /// ban entry: evicted at the ban cap, or replaced by a later ban of the same player).
+    /// Returns whether any record was removed.
+    pub(crate) fn remove_by_token(&mut self, raw_token: &str) -> bool {
+        if raw_token.trim().is_empty() {
+            return false;
+        }
+        let hash = self.hash_token(raw_token);
+        let before = self.records.len();
+        self.records
+            .retain(|record| !record.token_hashes.iter().any(|t| ct_eq_32(t, &hash)));
+        self.records.len() != before
     }
 
     /// Checks whether any incoming raw token matches a banned salted token set.
@@ -870,13 +989,27 @@ mod tests {
         let ms = |n: u64| t0 + Duration::from_millis(n);
         ac.validate_movement(pid, [0.0; 3], MovementMode::OnFoot, 50, false, t0)
             .unwrap();
-        ac.validate_movement(pid, [1_000.0, 0.0, 0.0], MovementMode::OnFoot, 50, false, ms(50))
-            .expect_err("jump flagged");
+        ac.validate_movement(
+            pid,
+            [1_000.0, 0.0, 0.0],
+            MovementMode::OnFoot,
+            50,
+            false,
+            ms(50),
+        )
+        .expect_err("jump flagged");
         for i in 1..=20u64 {
             let x = 1_000.0 + i as f32 * 0.4;
             assert!(
-                ac.validate_movement(pid, [x, 0.0, 0.0], MovementMode::OnFoot, 50, false, ms(50 + i * 50))
-                    .is_ok(),
+                ac.validate_movement(
+                    pid,
+                    [x, 0.0, 0.0],
+                    MovementMode::OnFoot,
+                    50,
+                    false,
+                    ms(50 + i * 50)
+                )
+                .is_ok(),
                 "packet {i} after a Warn-mode jump must not be re-flagged"
             );
         }
@@ -892,10 +1025,20 @@ mod tests {
         // ~180 pps, 0.22 m each (just under 14 m/s * 16 ms) => ~40 m/s sustained.
         let flagged = (1..=180u64).any(|i| {
             let t = t0 + Duration::from_micros(i * 5_555);
-            ac.validate_movement(pid, [i as f32 * 0.22, 0.0, 0.0], MovementMode::OnFoot, 50, false, t)
-                .is_err()
+            ac.validate_movement(
+                pid,
+                [i as f32 * 0.22, 0.0, 0.0],
+                MovementMode::OnFoot,
+                50,
+                false,
+                t,
+            )
+            .is_err()
         });
-        assert!(flagged, "3x on-foot speed via packet flooding must be flagged");
+        assert!(
+            flagged,
+            "3x on-foot speed via packet flooding must be flagged"
+        );
     }
 
     /// ac2-02: a new or toggled seat does not grant the vehicle envelope at once, a held seat
@@ -907,7 +1050,10 @@ mod tests {
         let car = NetEntityId(42);
         let t0 = Instant::now();
 
-        assert_eq!(ac.movement_mode_for_seat(pid, None, t0), MovementMode::OnFoot);
+        assert_eq!(
+            ac.movement_mode_for_seat(pid, None, t0),
+            MovementMode::OnFoot
+        );
         assert_eq!(
             ac.movement_mode_for_seat(pid, Some(car), t0 + Duration::from_millis(10)),
             MovementMode::OnFoot,
@@ -923,7 +1069,10 @@ mod tests {
         }
 
         let t1 = t0 + Duration::from_secs(5);
-        assert_eq!(ac.movement_mode_for_seat(pid, Some(car), t1), MovementMode::OnFoot);
+        assert_eq!(
+            ac.movement_mode_for_seat(pid, Some(car), t1),
+            MovementMode::OnFoot
+        );
         let t2 = t1 + SEAT_ENVELOPE_GRACE + Duration::from_millis(1);
         assert_eq!(
             ac.movement_mode_for_seat(pid, Some(car), t2),
@@ -938,7 +1087,11 @@ mod tests {
             "leaving a vehicle keeps the vehicle envelope during the grace window"
         );
         assert_eq!(
-            ac.movement_mode_for_seat(pid, None, t3 + SEAT_ENVELOPE_GRACE + Duration::from_millis(1)),
+            ac.movement_mode_for_seat(
+                pid,
+                None,
+                t3 + SEAT_ENVELOPE_GRACE + Duration::from_millis(1)
+            ),
             MovementMode::OnFoot
         );
     }
@@ -951,11 +1104,22 @@ mod tests {
         // Sprinting at 9 m/s, 60 Hz sends; every 3rd packet arrives 15 ms late, bunching with the next.
         for i in 0..600u64 {
             let sent_us = i * 16_667;
-            let arrive_us = if i % 3 == 1 { sent_us + 15_000 } else { sent_us };
+            let arrive_us = if i % 3 == 1 {
+                sent_us + 15_000
+            } else {
+                sent_us
+            };
             let x = sent_us as f32 / 1e6 * 9.0;
             assert!(
-                ac.validate_movement(pid, [x, 0.0, 0.0], MovementMode::OnFoot, 80, false, t0 + Duration::from_micros(arrive_us))
-                    .is_ok(),
+                ac.validate_movement(
+                    pid,
+                    [x, 0.0, 0.0],
+                    MovementMode::OnFoot,
+                    80,
+                    false,
+                    t0 + Duration::from_micros(arrive_us)
+                )
+                .is_ok(),
                 "honest packet {i} flagged"
             );
         }
@@ -1131,7 +1295,10 @@ mod tests {
                 break;
             }
         }
-        assert!(caught, "180 m/s micro-step bypass must be caught by leaky-bucket budget");
+        assert!(
+            caught,
+            "180 m/s micro-step bypass must be caught by leaky-bucket budget"
+        );
     }
 
     #[test]
@@ -1148,7 +1315,12 @@ mod tests {
                 .is_ok()
         );
         // Trigger snapback at [10, 10, 0]
-        ac.record_snapback(pid, [10.0, 10.0, 0.0], t0 + Duration::from_millis(33), DEFAULT_TELEPORT_GRACE);
+        ac.record_snapback(
+            pid,
+            [10.0, 10.0, 0.0],
+            t0 + Duration::from_millis(33),
+            DEFAULT_TELEPORT_GRACE,
+        );
 
         // During the 1.5s snapback window, sending a distant position [999, 999, 0] MUST be rejected
         // and MUST NOT re-anchor last_pos!
@@ -1209,5 +1381,33 @@ mod tests {
         ac.record_authorized_heal(legit, 200);
         ac.record_expected_damage(legit, 100);
         assert!(ac.report_observed_health(legit, 100).is_ok());
+    }
+
+    #[test]
+    fn on_foot_speedhack_60mps_is_snapped_back() {
+        let mut ac = AntiCheatEngine::new(AntiCheatPolicy {
+            movement_speed: AntiCheatAction::Snapback,
+            teleport: AntiCheatAction::Snapback,
+            ..AntiCheatPolicy::default()
+        });
+        let pid = PlayerId(30);
+        let t0 = Instant::now();
+        let mut first = None;
+        for i in 0..80u64 {
+            let r = ac.validate_movement(
+                pid,
+                [i as f32 * 3.0, 0.0, 40.0],
+                MovementMode::OnFoot,
+                5,
+                false,
+                t0 + Duration::from_millis(i * 50),
+            );
+            if let Err(f) = r {
+                first.get_or_insert((i, f));
+            }
+        }
+        let (i, f) = first.expect("60 m/s on foot must be flagged");
+        assert!(i < 12, "flagged only at packet {i}");
+        assert_eq!(f.action, AntiCheatAction::Snapback);
     }
 }

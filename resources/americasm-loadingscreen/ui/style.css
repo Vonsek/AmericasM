@@ -69,14 +69,6 @@ body {
   border-bottom: 1px solid var(--ls-border);
 }
 
-.ls-eyebrow {
-  font-size: 11px;
-  font-weight: 700;
-  letter-spacing: 0.08em;
-  color: var(--ls-muted);
-  margin-bottom: 4px;
-}
-
 .ls-title {
   font-size: 24px;
   font-weight: 700;
@@ -160,7 +152,8 @@ body {
   font-size: 11px;
   font-weight: 700;
   letter-spacing: 0.08em;
-  color: var(--ls-accent);
+  /* Not the server's accent: an admin-picked color can't promise readable small text. */
+  color: var(--ls-muted);
   margin-bottom: 8px;
 }
 

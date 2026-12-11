@@ -146,11 +146,11 @@ pub fn redact_home_paths(input: &str) -> String {
     let mut i = 0usize;
     while i < bytes.len() {
         let rest = &input[i..];
-        let matched_sep_prefix = if rest.len() >= 7 && rest[..7].eq_ignore_ascii_case("\\users\\") {
+        let matched_sep_prefix = if rest.len() >= 7 && rest.as_bytes()[..7].eq_ignore_ascii_case("\\users\\".as_bytes()) {
             Some((7usize, b'\\'))
-        } else if rest.len() >= 7 && rest[..7].eq_ignore_ascii_case("/users/") {
+        } else if rest.len() >= 7 && rest.as_bytes()[..7].eq_ignore_ascii_case("/users/".as_bytes()) {
             Some((7usize, b'/'))
-        } else if rest.len() >= 6 && rest[..6].eq_ignore_ascii_case("/home/") {
+        } else if rest.len() >= 6 && rest.as_bytes()[..6].eq_ignore_ascii_case("/home/".as_bytes()) {
             Some((6usize, b'/'))
         } else {
             None
@@ -431,9 +431,9 @@ fn redact_bearer_and_basic(line: &str) -> String {
 
     while i < bytes.len() {
         let rest = &line[i..];
-        let matched_scheme = if rest.len() >= 7 && rest[..7].eq_ignore_ascii_case("bearer ") {
+        let matched_scheme = if rest.len() >= 7 && rest.as_bytes()[..7].eq_ignore_ascii_case("bearer ".as_bytes()) {
             Some(7)
-        } else if rest.len() >= 6 && rest[..6].eq_ignore_ascii_case("basic ") {
+        } else if rest.len() >= 6 && rest.as_bytes()[..6].eq_ignore_ascii_case("basic ".as_bytes()) {
             Some(6)
         } else {
             None

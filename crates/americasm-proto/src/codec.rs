@@ -15,9 +15,9 @@ use crate::types::{
     EventTarget, ForceTeleport, MAX_EVENT_PAYLOAD_LEN, MAX_MANIFEST_FILES_PER_PACKET,
     MAX_MANIFEST_PATH_LEN, MAX_MANIFEST_RESOURCE_LEN, MAX_PACKET_SIZE, MAX_PEERS_IN_WELCOME,
     MAX_RESOURCES_IN_WELCOME, MAX_STATES_PER_SNAPSHOT_PACKET, MAX_STRING_LEN, NetEntityId,
-    PACKET_HEADER_SIZE, PROTOCOL_MAGIC, PROTOCOL_VERSION, Packet, PacketHeader, PacketPayload,
-    PeerInfo, PlayerId, PlayerState, ReliableMsg, ResourceManifestFile, ResourceManifestPacket,
-    ServerInfo, ServerProfile, UnreliableMsg, header_flags,
+    PACKET_HEADER_SIZE, PROTOCOL_MAGIC, Packet, PacketHeader, PacketPayload, PeerInfo, PlayerId,
+    PlayerState, ReliableMsg, ResourceManifestFile, ResourceManifestPacket, ServerInfo,
+    ServerProfile, UnreliableMsg, header_flags, protocol_version_supported,
 };
 
 /// Errors produced while encoding or decoding an `LMP1` packet.
@@ -763,8 +763,116 @@ fn encode_header(w: &mut Writer<'_>, header: PacketHeader, flags: u8) {
     w.u32(header.ack_bits);
 }
 
+/// A packet whose header parsed but whose message tag this build does not know.
+///
+/// The header is still valid, so the receiver can process its piggybacked ACK and, for a
+/// reliable packet, consume the sequence number instead of stalling the lane forever.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct SkippedPacket {
+    pub header: PacketHeader,
+    /// True for a reliable packet (its `header.seq` must be acknowledged and skipped).
+    pub reliable: bool,
+    /// The unknown message tag byte.
+    pub tag: u8,
+}
+
+/// Result of the forward-compatible [`decode_packet_compat`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum DecodedPacket {
+    /// A message this build understands. `trailing` counts bytes a newer peer appended after
+    /// the fields this build knows; they are ignored.
+    Known { packet: Packet, trailing: usize },
+    /// A message tag added by a newer build.
+    Skipped(SkippedPacket),
+}
+
+impl DecodedPacket {
+    /// The decoded packet, or `None` for a skipped unknown message.
+    pub fn into_known(self) -> Option<Packet> {
+        match self {
+            Self::Known { packet, .. } => Some(packet),
+            Self::Skipped(_) => None,
+        }
+    }
+}
+
+/// True when `tag` is a reliable message tag this build can decode.
+#[inline]
+pub const fn reliable_tag_known(tag: u8) -> bool {
+    tag >= TAG_HELLO && tag <= TAG_FORCE_TELEPORT
+}
+
+/// True when `tag` is an unreliable message tag this build can decode.
+#[inline]
+pub const fn unreliable_tag_known(tag: u8) -> bool {
+    tag >= TAG_LOCAL_STATE && tag <= TAG_LOCAL_STATE_ACKED
+}
+
 /// Decodes a framed [`Packet`] from raw UDP bytes with strict bounds checking.
+///
+/// Strict form: an unknown tag or trailing bytes are errors. Transports use
+/// [`decode_packet_compat`], which lets differently-aged builds talk to each other.
 pub fn decode_packet(bytes: &[u8]) -> Result<Packet, CodecError> {
+    let (header, mut r) = decode_header(bytes)?;
+    let payload = match header.flags & header_flags::KIND_MASK {
+        header_flags::RELIABLE => PacketPayload::Reliable(decode_reliable(&mut r)?),
+        header_flags::UNRELIABLE => PacketPayload::Unreliable(decode_unreliable(&mut r)?),
+        header_flags::ACK_ONLY => PacketPayload::AckOnly,
+        _ => return Err(CodecError::InvalidFlags(header.flags)),
+    };
+
+    if r.remaining() != 0 {
+        return Err(CodecError::TrailingBytes(r.remaining()));
+    }
+
+    Ok(Packet { header, payload })
+}
+
+/// Forward-compatible decode used by the client and server transports.
+///
+/// Differs from [`decode_packet`] in two ways, both needed for builds of different ages to
+/// share a session:
+/// - a top-level message tag this build does not know yields [`DecodedPacket::Skipped`]
+///   (the packet boundary delimits it, so no length prefix is needed);
+/// - bytes after the last known field of a known message are ignored, so a newer peer can
+///   append optional fields.
+///
+/// A known message that fails to parse is still an error.
+pub fn decode_packet_compat(bytes: &[u8]) -> Result<DecodedPacket, CodecError> {
+    let (header, mut r) = decode_header(bytes)?;
+    let payload = match header.flags & header_flags::KIND_MASK {
+        header_flags::RELIABLE => {
+            let tag = r.peek_u8()?;
+            if !reliable_tag_known(tag) {
+                return Ok(DecodedPacket::Skipped(SkippedPacket {
+                    header,
+                    reliable: true,
+                    tag,
+                }));
+            }
+            PacketPayload::Reliable(decode_reliable(&mut r)?)
+        }
+        header_flags::UNRELIABLE => {
+            let tag = r.peek_u8()?;
+            if !unreliable_tag_known(tag) {
+                return Ok(DecodedPacket::Skipped(SkippedPacket {
+                    header,
+                    reliable: false,
+                    tag,
+                }));
+            }
+            PacketPayload::Unreliable(decode_unreliable(&mut r)?)
+        }
+        header_flags::ACK_ONLY => PacketPayload::AckOnly,
+        _ => return Err(CodecError::InvalidFlags(header.flags)),
+    };
+    Ok(DecodedPacket::Known {
+        packet: Packet { header, payload },
+        trailing: r.remaining(),
+    })
+}
+
+fn decode_header(bytes: &[u8]) -> Result<(PacketHeader, Reader<'_>), CodecError> {
     if bytes.len() > MAX_PACKET_SIZE {
         return Err(CodecError::PacketTooLarge {
             size: bytes.len(),
@@ -784,7 +892,7 @@ pub fn decode_packet(bytes: &[u8]) -> Result<Packet, CodecError> {
         return Err(CodecError::BadMagic);
     }
     let version = r.u8()?;
-    if version != PROTOCOL_VERSION {
+    if !protocol_version_supported(version) {
         return Err(CodecError::UnsupportedVersion(version));
     }
     let flags = r.u8()?;
@@ -795,27 +903,16 @@ pub fn decode_packet(bytes: &[u8]) -> Result<Packet, CodecError> {
     if (flags & !header_flags::VALID_MASK) != 0 {
         return Err(CodecError::InvalidFlags(flags));
     }
-    let payload = match flags & header_flags::KIND_MASK {
-        header_flags::RELIABLE => PacketPayload::Reliable(decode_reliable(&mut r)?),
-        header_flags::UNRELIABLE => PacketPayload::Unreliable(decode_unreliable(&mut r)?),
-        header_flags::ACK_ONLY => PacketPayload::AckOnly,
-        _ => return Err(CodecError::InvalidFlags(flags)),
-    };
-
-    if r.remaining() != 0 {
-        return Err(CodecError::TrailingBytes(r.remaining()));
-    }
-
-    Ok(Packet {
-        header: PacketHeader {
+    Ok((
+        PacketHeader {
             version,
             flags,
             seq,
             ack,
             ack_bits,
         },
-        payload,
-    })
+        r,
+    ))
 }
 
 fn encode_reliable(w: &mut Writer<'_>, msg: &ReliableMsg) -> Result<(), CodecError> {
@@ -1019,11 +1116,16 @@ fn encode_reliable(w: &mut Writer<'_>, msg: &ReliableMsg) -> Result<(), CodecErr
             w.u8(u8::from(env.freeze_clock));
             w.f32(env.population_density)?;
             w.u8(u8::from(env.server_controls_population));
-            w.u8(u8::from(env.enable_wanted_police));
+            // Trailing field added in 2.0. Pre-2.0 decoders reject any extra byte and then
+            // never ACK this message, so it is only written when set; absent decodes as false.
+            if env.enable_wanted_police {
+                w.u8(1);
+            }
         }
         ReliableMsg::CharacterCreate(req) => {
             w.u8(TAG_CHARACTER_CREATE);
             encode_character_appearance(w, &req.appearance)?;
+            encode_appearance_extras(w, &req.appearance);
         }
         ReliableMsg::ShopAppearance(req) => {
             w.u8(TAG_SHOP_APPEARANCE);
@@ -1040,6 +1142,20 @@ fn encode_reliable(w: &mut Writer<'_>, msg: &ReliableMsg) -> Result<(), CodecErr
             encode_opt_u8(w, req.shoes_texture);
             encode_opt_u16(w, req.accessories_drawable);
             encode_opt_u8(w, req.accessories_texture);
+            // Optional trailing fields (older peers stop reading before them).
+            if req.hat.is_some()
+                || req.glasses.is_some()
+                || req.undershirt.is_some()
+                || req.outfit.is_some()
+            {
+                encode_opt_u16(w, req.hat);
+                encode_opt_u16(w, req.glasses);
+                encode_opt_u16(w, req.undershirt);
+            }
+            if let Some(outfit) = req.outfit {
+                w.u8(1);
+                w.u32(outfit);
+            }
         }
         ReliableMsg::CharacterResult(res) => {
             w.u8(TAG_CHARACTER_RESULT);
@@ -1053,6 +1169,9 @@ fn encode_reliable(w: &mut Writer<'_>, msg: &ReliableMsg) -> Result<(), CodecErr
                 None => w.u8(0),
             }
             w.str(&res.reason, MAX_STRING_LEN)?;
+            if let Some(app) = &res.appearance {
+                encode_appearance_extras(w, app);
+            }
         }
         ReliableMsg::ResourceManifest(manifest) => {
             if manifest.files.len() > MAX_MANIFEST_FILES_PER_PACKET {
@@ -1283,9 +1402,13 @@ fn decode_reliable(r: &mut Reader<'_>) -> Result<ReliableMsg, CodecError> {
                 false
             },
         })),
-        TAG_CHARACTER_CREATE => Ok(ReliableMsg::CharacterCreate(CharacterCreateRequest {
-            appearance: decode_character_appearance(r)?,
-        })),
+        TAG_CHARACTER_CREATE => {
+            let mut appearance = decode_character_appearance(r)?;
+            decode_appearance_extras(r, &mut appearance)?;
+            Ok(ReliableMsg::CharacterCreate(CharacterCreateRequest {
+                appearance,
+            }))
+        }
         TAG_SHOP_APPEARANCE => {
             let shop_id = r.str(MAX_STRING_LEN)?;
             let kind_raw = r.u8()?;
@@ -1304,6 +1427,26 @@ fn decode_reliable(r: &mut Reader<'_>) -> Result<ReliableMsg, CodecError> {
                 shoes_texture: decode_opt_u8(r)?,
                 accessories_drawable: decode_opt_u16(r)?,
                 accessories_texture: decode_opt_u8(r)?,
+                hat: if r.remaining() > 0 {
+                    decode_opt_u16(r)?
+                } else {
+                    None
+                },
+                glasses: if r.remaining() > 0 {
+                    decode_opt_u16(r)?
+                } else {
+                    None
+                },
+                undershirt: if r.remaining() > 0 {
+                    decode_opt_u16(r)?
+                } else {
+                    None
+                },
+                outfit: if r.remaining() >= 5 && r.u8()? != 0 {
+                    Some(r.u32()?)
+                } else {
+                    None
+                },
             }))
         }
         TAG_CHARACTER_RESULT => {
@@ -1316,6 +1459,10 @@ fn decode_reliable(r: &mut Reader<'_>) -> Result<ReliableMsg, CodecError> {
                 None
             };
             let reason = r.str(MAX_STRING_LEN)?;
+            let mut appearance = appearance;
+            if let Some(app) = appearance.as_mut() {
+                decode_appearance_extras(r, app)?;
+            }
             Ok(ReliableMsg::CharacterResult(CharacterResult {
                 accepted,
                 locked,
@@ -2241,7 +2388,41 @@ fn decode_character_appearance(r: &mut Reader<'_>) -> Result<CharacterAppearance
         shoes_texture: r.u8()?,
         accessories_drawable: r.u16()?,
         accessories_texture: r.u8()?,
+        hat: 0,
+        glasses: 0,
+        undershirt: 0,
+        outfit: 0,
     })
+}
+
+/// Hat, glasses and undershirt (added after the first release): written after the message's
+/// older fields and only when one is set, so messages without them keep their old bytes.
+fn encode_appearance_extras(w: &mut Writer<'_>, a: &CharacterAppearance) {
+    if a.hat != 0 || a.glasses != 0 || a.undershirt != 0 || a.outfit != 0 {
+        w.u16(a.hat);
+        w.u16(a.glasses);
+        w.u16(a.undershirt);
+    }
+    // A game character's outfit (added in 1.0.0), after the three above.
+    if a.outfit != 0 {
+        w.u32(a.outfit);
+    }
+}
+
+/// Reads [`encode_appearance_extras`] when the sender wrote it; absent means none.
+fn decode_appearance_extras(
+    r: &mut Reader<'_>,
+    a: &mut CharacterAppearance,
+) -> Result<(), CodecError> {
+    if r.remaining() >= 6 {
+        a.hat = r.u16()?;
+        a.glasses = r.u16()?;
+        a.undershirt = r.u16()?;
+    }
+    if r.remaining() >= 4 {
+        a.outfit = r.u32()?;
+    }
+    Ok(())
 }
 
 fn encode_opt_u16(w: &mut Writer<'_>, v: Option<u16>) {
@@ -2378,6 +2559,17 @@ impl<'a> Reader<'a> {
     #[inline]
     fn u8(&mut self) -> Result<u8, CodecError> {
         Ok(self.take(1)?[0])
+    }
+
+    #[inline]
+    fn peek_u8(&self) -> Result<u8, CodecError> {
+        self.buf
+            .get(self.pos)
+            .copied()
+            .ok_or(CodecError::Truncated {
+                needed: 1,
+                remaining: 0,
+            })
     }
 
     #[inline]

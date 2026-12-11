@@ -174,8 +174,7 @@ fn validate_normalized_mp_path(normalized: &Path) -> Result<(), String> {
 
     // 0. Hard-block any path targeting `Leonardo\game` (never touch SP game installation!).
     for window in normal_segments.windows(2) {
-        if window[0].1.eq_ignore_ascii_case("leonardo")
-            && window[1].1.eq_ignore_ascii_case("game")
+        if window[0].1.eq_ignore_ascii_case("leonardo") && window[1].1.eq_ignore_ascii_case("game")
         {
             return Err(format!(
                 "SP isolation violation: refused write inside protected game directory ('{}')",
@@ -276,7 +275,8 @@ pub fn guard_mp_write_path(path: &Path) -> Result<PathBuf, String> {
 /// Convenience wrapper returning [`io::Result<PathBuf>`] with [`io::ErrorKind::PermissionDenied`]
 /// for callers whose signatures return `std::io::Result`.
 pub fn guard_mp_write_path_io(path: &Path) -> io::Result<PathBuf> {
-    guard_mp_write_path(path).map_err(|reason| io::Error::new(io::ErrorKind::PermissionDenied, reason))
+    guard_mp_write_path(path)
+        .map_err(|reason| io::Error::new(io::ErrorKind::PermissionDenied, reason))
 }
 
 #[cfg(test)]
@@ -353,7 +353,10 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn fails_closed_when_existing_ancestor_is_a_dangling_junction() {
-        let base = std::env::temp_dir().join(format!("americasm_sp_guard_dangling_{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!(
+            "americasm_sp_guard_dangling_{}",
+            std::process::id()
+        ));
         let _ = fs::remove_dir_all(&base);
         let dest = base.join("gone");
         let link = base.join("data-mp");
@@ -379,10 +382,8 @@ mod tests {
 
     #[test]
     fn rejects_writes_inside_game_scarlett_master_folder() {
-        let tmp_game_dir = std::env::temp_dir().join(format!(
-            "americasm_sp_guard_game_{}",
-            std::process::id()
-        ));
+        let tmp_game_dir =
+            std::env::temp_dir().join(format!("americasm_sp_guard_game_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp_game_dir);
         fs::create_dir_all(&tmp_game_dir).expect("create temp game dir");
         fs::write(tmp_game_dir.join(PROTECTED_GAME_EXE), b"MZ").expect("write dummy exe");
@@ -424,16 +425,17 @@ mod tests {
 
     #[test]
     fn client_writers_hard_reject_misconfigured_sp_data_dir() {
-        let base = std::env::temp_dir().join(format!(
-            "americasm_sp_guard_e2e_{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("americasm_sp_guard_e2e_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let sp_data = base.join("data");
         // Even if env vars point directly at SP `data\`, every writer must hard-reject
         // and leave the SP `data\` directory untouched (never even created!).
-        let misconfigured_data =
-            crate::isolation::resolve_data_dir_with_env(Some(&sp_data.to_string_lossy()), None, None);
+        let misconfigured_data = crate::isolation::resolve_data_dir_with_env(
+            Some(&sp_data.to_string_lossy()),
+            None,
+            None,
+        );
         assert_eq!(misconfigured_data, sp_data);
 
         // 1. keybinds.json
@@ -444,7 +446,13 @@ mod tests {
         // 2. netdumps/
         let mut nd = crate::netdump::ClientNetdumpRecorder::new(4, 30);
         nd.start(30);
-        nd.record(1, 1, crate::netdump::NetdumpDirection::ClientToServer, 0, b"x");
+        nd.record(
+            1,
+            1,
+            crate::netdump::NetdumpDirection::ClientToServer,
+            0,
+            b"x",
+        );
         assert!(
             nd.stop_and_write(&misconfigured_data).is_err(),
             "netdump must reject SP data\\"

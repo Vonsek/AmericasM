@@ -16,6 +16,8 @@ jobs:
   build-windows:
     name: Release Windows (x86_64-pc-windows-msvc)
     runs-on: windows-latest
+    env:
+      HAS_RELEASE_SIGNING_KEY: ${{ secrets.AMERICASM_RELEASE_SIGNING_KEY_B64 != '' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -36,6 +38,7 @@ jobs:
         run: >-
           cargo build --locked --release --target x86_64-pc-windows-msvc
           -p americasm-client-asi
+          -p americasm-proxy
           -p americasm-installer
           -p americasm-server
           -p americasm-webpanel
@@ -43,12 +46,16 @@ jobs:
           -p americasm-diag
       - name: Package Windows release artifacts
         shell: pwsh
+        env:
+          AMERICASM_RELEASE_SIGNING_KEY_B64: ${{ secrets.AMERICASM_RELEASE_SIGNING_KEY_B64 }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           $dist = "dist\americasm-windows-x86_64"
           New-Item -ItemType Directory -Force -Path $dist | Out-Null
           $t = "target\x86_64-pc-windows-msvc\release"
           Copy-Item "$t\americasm.dll" "$dist\americasm.asi"
           Copy-Item "$t\americasm.dll" "$dist\americasm.dll"
+          Copy-Item "$t\americasm_proxy.dll" "$dist\americasm_proxy.dll"
           Copy-Item "$t\AmericasM-Setup.exe" "$dist\AmericasM-Setup.exe"
           Copy-Item "$t\americasm-server.exe" "$dist\americasm-server.exe"
           Copy-Item "$t\americasm-webpanel.exe" "$dist\americasm-webpanel.exe"
@@ -57,11 +64,91 @@ jobs:
           Copy-Item "americasm-signatures.toml" "$dist\americasm-signatures.toml"
           Copy-Item "server.example.toml" "$dist\server.example.toml"
           Copy-Item -Recurse "resources" "$dist\resources"
+          # Release signing with the repository secret AMERICASM_RELEASE_SIGNING_KEY_B64 (base64
+          # of the americasm-sign key file). A tag build is a release: it must be signed, so it
+          # fails without the secret. A manual run without it builds unsigned files only.
+          $isRelease = "${{ github.ref_type }}" -eq "tag"
+          if ($isRelease -and -not $env:AMERICASM_RELEASE_SIGNING_KEY_B64) {
+            throw "AMERICASM_RELEASE_SIGNING_KEY_B64 is not set: a release cannot be published unsigned"
+          }
+          if ($env:AMERICASM_RELEASE_SIGNING_KEY_B64) {
+            $key = Join-Path $env:RUNNER_TEMP "release-signing.key"
+            [IO.File]::WriteAllBytes($key, [Convert]::FromBase64String($env:AMERICASM_RELEASE_SIGNING_KEY_B64))
+            try {
+              $ver = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+              foreach ($f in "americasm.asi", "americasm_proxy.dll", "americasm-signatures.toml", "AmericasM-Setup.exe") {
+                cargo run --locked --release -p americasm-proto --bin americasm-sign -- sign "$dist\$f" --key $key --version $ver
+                if ($LASTEXITCODE -ne 0) { throw "signing $f failed" }
+              }
+              # Delta patches so Setup downloads only what changed since the last 3 releases.
+              # Best effort: a missing patch just means a full download for those players.
+              New-Item -ItemType Directory -Force -Path "dist\patches" | Out-Null
+              $tags = gh release list --repo $env:GITHUB_REPOSITORY --limit 3 --exclude-drafts --exclude-pre-releases --json tagName --jq '.[].tagName'
+              foreach ($tag in $tags) {
+                $old = Join-Path $env:RUNNER_TEMP "old-$tag"
+                gh release download $tag --repo $env:GITHUB_REPOSITORY --pattern americasm.asi --dir $old --clobber
+                if ($LASTEXITCODE -eq 0 -and (Test-Path "$old\americasm.asi")) {
+                  cargo run --locked --release -p americasm-installer --bin AmericasM-Setup -- make-delta-patch --old "$old\americasm.asi" --new "$dist\americasm.asi" --key $key --out-dir "dist\patches"
+                  if ($LASTEXITCODE -ne 0) { Write-Warning "delta patch from $tag failed" }
+                }
+              }
+              $global:LASTEXITCODE = 0
+            } finally {
+              Remove-Item -LiteralPath $key -Force -ErrorAction SilentlyContinue
+            }
+          }
           Compress-Archive -Path "$dist\*" -DestinationPath "dist\americasm-windows-x86_64.zip" -Force
           Copy-Item "$t\AmericasM-Setup.exe" "dist\AmericasM-Setup.exe"
+      - name: Assemble and verify the release asset set
+        # Exactly the standalone files Setup downloads from a GitHub release
+        # (apps/americasm-installer/src/updater.rs), each with its signature, plus the delta
+        # patches and the archive. Every signature is checked against the release key compiled
+        # into Setup and the release version, and a fresh install from the set must succeed.
+        # Publish the uploaded folder as-is.
+        if: env.HAS_RELEASE_SIGNING_KEY == 'true'
+        shell: pwsh
+        env:
+          AMERICASM_SKIP_REGISTRY: "1"
+          AMERICASM_SKIP_URL_PROTOCOL: "1"
+        run: |
+          $dist = "dist\americasm-windows-x86_64"
+          $out = "dist\release-assets"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          $pubkey = (Select-String -Path apps\americasm-installer\src\locator.rs -Pattern 'None => "([0-9a-f]{64})"').Matches[0].Groups[1].Value
+          if (-not $pubkey) { throw "release public key not found in locator.rs" }
+          # Setup needs every one of these, each with its .sig.json.
+          $required = "americasm.asi", "americasm-signatures.toml", "americasm_proxy.dll", "AmericasM-Setup.exe"
+          foreach ($f in $required) {
+            foreach ($name in $f, "$f.sig.json") {
+              if (-not (Test-Path "$dist\$name")) { throw "release asset $name is missing" }
+              Copy-Item "$dist\$name" "$out\$name"
+            }
+            cargo run --locked --release -p americasm-proto --bin americasm-sign -- verify "$out\$f" --sig "$out\$f.sig.json" --pubkey $pubkey --version $ver
+            if ($LASTEXITCODE -ne 0) { throw "$f does not verify against the release key and version $ver" }
+          }
+          if (Test-Path "dist\patches\*.amdpatch") { Copy-Item "dist\patches\*.amdpatch" $out }
+          Copy-Item "dist\americasm-windows-x86_64.zip" $out
+          # A fresh install from exactly these files must succeed and pass the status check.
+          $fresh = Join-Path $env:RUNNER_TEMP "fresh-install"
+          New-Item -ItemType Directory -Force -Path $fresh | Out-Null
+          $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP "fresh-profile"
+          & "$out\AmericasM-Setup.exe" install --target $fresh --asi "$out\americasm.asi" --sig "$out\americasm.asi.sig.json" --pubkey $pubkey --version $ver
+          if ($LASTEXITCODE -ne 0) { throw "fresh install from the release asset set failed" }
+          & "$out\AmericasM-Setup.exe" status --target $fresh --pubkey $pubkey
+          if ($LASTEXITCODE -ne 0) { throw "status check of the fresh install failed" }
+          Get-ChildItem $out | Format-Table Name, Length
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: env.HAS_RELEASE_SIGNING_KEY == 'true'
         with:
           name: release-windows-x86_64
+          path: dist/release-assets/*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        # A manual run without the signing key: unsigned build output, not a release.
+        if: env.HAS_RELEASE_SIGNING_KEY != 'true'
+        with:
+          name: unsigned-build-windows-x86_64
           path: |
             dist/americasm-windows-x86_64.zip
             dist/AmericasM-Setup.exe

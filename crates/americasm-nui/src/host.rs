@@ -11,7 +11,7 @@ use crate::NuiError;
 use crate::security::{
     NUI_REFERRER_POLICY, NUI_X_CONTENT_TYPE_OPTIONS, STRICT_NUI_FRAME_CSP, STRICT_NUI_HOST_CSP,
     STRICT_SVG_NUI_CSP, VIRTUAL_HOST_SHELL_CSS_URL, VIRTUAL_HOST_SHELL_JS_URL,
-    VIRTUAL_HOST_SHELL_URL, audit_nui_asset_csp, mime_type_for_path, validate_nui_url,
+    VIRTUAL_HOST_SHELL_URL, audit_nui_asset_csp_for, mime_type_for_path, validate_nui_url,
 };
 
 /// Hard maximum number of concurrently mounted resource NUI iframes inside `__host__.html`.
@@ -112,6 +112,14 @@ pub const HOST_SHELL_JS: &str = r#""use strict";
     frames.forEach(function (entry, res) {
       entry.iframe.dataset.focusOwner = focusOwner && res === focusOwner ? "true" : "false";
     });
+    // Hand keyboard focus to the owning page so its Enter/Esc handlers fire without a click.
+    const owned = hasFocus && focusOwner ? frames.get(focusOwner) : null;
+    if (owned && owned.iframe) {
+      owned.iframe.focus();
+      if (owned.iframe.contentWindow) {
+        owned.iframe.contentWindow.focus();
+      }
+    }
   }
 
   function mountFrame(resource, url, layer, zIndex) {
@@ -149,15 +157,28 @@ pub const HOST_SHELL_JS: &str = r#""use strict";
     iframe.setAttribute("allow", "");
     // Opaque origin per frame: no access to this shell, chrome.webview, sibling frames or storage.
     iframe.setAttribute("sandbox", "allow-scripts allow-forms");
-    iframe.src = url;
-    root.appendChild(iframe);
-    frames.set(resource, {
+    const entry = {
       iframe: iframe,
       url: url,
       layer: String(layer || "modal"),
       zIndex: Number(zIndex || 300),
       rev: 0,
+      // Messages sent while the page is still loading (e.g. from the resource's start event)
+      // would reach the blank initial document and be lost: hold them until it has loaded.
+      loaded: false,
+      queue: [],
+    };
+    iframe.addEventListener("load", function () {
+      entry.loaded = true;
+      const pending = entry.queue;
+      entry.queue = [];
+      pending.forEach(function (data) {
+        deliverToFrame(entry, data);
+      });
     });
+    iframe.src = url;
+    root.appendChild(iframe);
+    frames.set(resource, entry);
   }
 
   function unmountFrame(resource) {
@@ -181,22 +202,35 @@ pub const HOST_SHELL_JS: &str = r#""use strict";
     }
     const base = entry.url.split("?")[0];
     entry.rev = Number(rev || entry.rev + 1);
+    entry.loaded = false;
     entry.iframe.src = base + "?rev=" + String(entry.rev);
   }
 
   // Resource frames are sandboxed (opaque origin), so "*" is the only target origin that reaches
   // them. The recipient is pinned by the mounted iframe's contentWindow, not by origin.
+  function deliverToFrame(entry, data) {
+    if (!entry.loaded) {
+      if (entry.queue.length < 256) {
+        entry.queue.push(data);
+      }
+      return;
+    }
+    if (entry.iframe && entry.iframe.contentWindow) {
+      entry.iframe.contentWindow.postMessage(data, "*");
+    }
+  }
+
   function forwardToFrame(resource, data) {
     if (resource && frames.has(resource)) {
       const entry = frames.get(resource);
-      if (entry && entry.iframe && entry.iframe.contentWindow) {
-        entry.iframe.contentWindow.postMessage(data, "*");
+      if (entry) {
+        deliverToFrame(entry, data);
       }
       return;
     }
     frames.forEach(function (entry) {
-      if (entry && entry.iframe && entry.iframe.contentWindow) {
-        entry.iframe.contentWindow.postMessage(data, "*");
+      if (entry) {
+        deliverToFrame(entry, data);
       }
     });
   }
@@ -327,7 +361,12 @@ fn requires_csp_text_audit(rel_path: &str) -> bool {
         || lower.ends_with(".css")
 }
 
-fn resolve_indexed_file(url: &str, rel_path: String, entry: &IndexedFile) -> Result<VirtualAssetResponse, NuiError> {
+fn resolve_indexed_file(
+    url: &str,
+    resource: &str,
+    rel_path: String,
+    entry: &IndexedFile,
+) -> Result<VirtualAssetResponse, NuiError> {
     if entry.kind != FileKind::NuiFile {
         return Err(NuiError::AssetNotFound(url.to_owned()));
     }
@@ -346,7 +385,7 @@ fn resolve_indexed_file(url: &str, rel_path: String, entry: &IndexedFile) -> Res
             file: rel_path.clone(),
             reason: "NUI markup/script/style asset must be valid UTF-8".to_owned(),
         })?;
-        audit_nui_asset_csp(&rel_path, text)?;
+        audit_nui_asset_csp_for(Some(resource), &rel_path, text)?;
     }
 
     let is_svg = rel_path.to_ascii_lowercase().ends_with(".svg");
@@ -412,7 +451,7 @@ impl VirtualHostMapper {
             .get(&rel_path)
             .filter(|f| f.kind == FileKind::NuiFile)
             .ok_or_else(|| NuiError::AssetNotFound(url.to_owned()))?;
-        resolve_indexed_file(url, rel_path, entry)
+        resolve_indexed_file(url, &resource, rel_path, entry)
     }
 
     /// Resolves `url` against a client-side `BTreeMap<String, ResourceBundle>` (used by the live
@@ -433,6 +472,6 @@ impl VirtualHostMapper {
             .get(&rel_path)
             .filter(|f| f.kind == FileKind::NuiFile)
             .ok_or_else(|| NuiError::AssetNotFound(url.to_owned()))?;
-        resolve_indexed_file(url, rel_path, entry)
+        resolve_indexed_file(url, &resource, rel_path, entry)
     }
 }

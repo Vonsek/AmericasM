@@ -156,6 +156,10 @@
           caller: caller,
           index: idx + 1,
         });
+        // Lua releases NUI focus on select; hide the menu too unless it opens a submenu.
+        if (!opt.menu) {
+          closeContext(false);
+        }
       });
       list.appendChild(btn);
     });
@@ -588,6 +592,9 @@
               caller: state.context.caller || "",
               index: state.contextIndex + 1,
             });
+            if (!opt.menu) {
+              closeContext(false);
+            }
           }
         }
       }

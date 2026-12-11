@@ -14,18 +14,15 @@ use crate::sha256::sha256_file_hex;
 /// Returns `true` if `meta` (from `fs::symlink_metadata`) represents a symlink or Windows
 /// NTFS reparse point (junction / mount point / symlink).
 fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
-    {
+    let reparse_point = {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return true;
-        }
-    }
-    false
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    };
+    #[cfg(not(windows))]
+    let reparse_point = false;
+    meta.file_type().is_symlink() || reparse_point
 }
 
 /// Verifies `path` is a non-symlink regular file whose canonical path stays strictly inside `canon_root`.

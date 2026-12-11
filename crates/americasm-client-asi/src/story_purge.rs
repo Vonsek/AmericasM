@@ -57,6 +57,10 @@ static GET_DEFAULT_PAD_RVA: AtomicUsize = AtomicUsize::new(0);
 
 static CAPTURED_CURRENCY_DIRTY: AtomicBool = AtomicBool::new(false);
 static CURRENCY_WIDGETS_HIDDEN: AtomicU64 = AtomicU64::new(0);
+/// Wallet widgets captured from their binding (diagnostics).
+static CURRENCY_CAPTURED: AtomicU64 = AtomicU64::new(0);
+/// MP session: hide the story wallet before the world is ready too (it can be built while loading).
+static WALLET_HIDE_BEFORE_WORLD: AtomicBool = AtomicBool::new(false);
 static CAPTURED_CURRENCY_OBJS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
 /// Active AOB-resolved Story Purge & SP Wallet Hide hook guards (automatically unhooked on `Drop`).
@@ -104,10 +108,7 @@ impl StoryPurgeHooks {
             Ordering::Release,
         );
         USER_MGR_RVA.store(ext.g_user_mgr.unwrap_or(0), Ordering::Release);
-        GET_DEFAULT_PAD_RVA.store(
-            ext.fn_get_default_pad_index.unwrap_or(0),
-            Ordering::Release,
-        );
+        GET_DEFAULT_PAD_RVA.store(ext.fn_get_default_pad_index.unwrap_or(0), Ordering::Release);
         ACCOUNT_PICKER_CONFIRMED.store(false, Ordering::Release);
         if let Some(skip_rva) = ext.g_skip_to_iis {
             let addr = title_base + skip_rva;
@@ -204,9 +205,7 @@ pub fn sync_switches(world_ready: bool, switches: &SpDisableSwitches) {
         ANIM_SCENE_PURGE_ARMED.store(false, Ordering::Release);
     }
     PURGE_ACTIVE.store(world_ready, Ordering::Release);
-    if !world_ready
-        && let Ok(mut list) = CAPTURED_CURRENCY_OBJS.try_lock()
-    {
+    if !world_ready && let Ok(mut list) = CAPTURED_CURRENCY_OBJS.try_lock() {
         list.clear();
     }
     if world_ready && switches.disable_sp_story_hud {
@@ -223,6 +222,7 @@ pub fn enable_anim_scene_purge() {
 /// Deactivates all Story Purge callbacks cleanly (used on detach / disconnect).
 pub fn deactivate() {
     PURGE_ACTIVE.store(false, Ordering::SeqCst);
+    WALLET_HIDE_BEFORE_WORLD.store(false, Ordering::SeqCst);
     ANIM_SCENE_PURGE_ARMED.store(false, Ordering::SeqCst);
     DISABLE_CRIM_PROFILE.store(false, Ordering::SeqCst);
     DISABLE_STORY_HUD.store(false, Ordering::SeqCst);
@@ -234,6 +234,30 @@ pub fn deactivate() {
 
 pub fn hidden_currency_widgets_count() -> u64 {
     CURRENCY_WIDGETS_HIDDEN.load(Ordering::Relaxed)
+}
+
+pub fn captured_currency_count() -> u64 {
+    CURRENCY_CAPTURED.load(Ordering::Relaxed)
+}
+
+/// In an MP session (`mp`), hides the story wallet from the start instead of from world ready.
+/// Each widget is still hidden only in the UI pass right after its binding fired.
+pub fn arm_wallet_hide_before_world(mp: bool, switches: &SpDisableSwitches) {
+    DISABLE_STORY_HUD.store(switches.disable_sp_story_hud, Ordering::Relaxed);
+    WALLET_HIDE_BEFORE_WORLD.store(mp && switches.disable_sp_story_hud, Ordering::Release);
+}
+
+/// Whether story wallet widgets are captured and hidden now.
+pub fn wallet_hide_armed(purge_active: bool, before_world: bool, disable_story_hud: bool) -> bool {
+    disable_story_hud && (purge_active || before_world)
+}
+
+fn wallet_hide_armed_now() -> bool {
+    wallet_hide_armed(
+        PURGE_ACTIVE.load(Ordering::Relaxed),
+        WALLET_HIDE_BEFORE_WORLD.load(Ordering::Relaxed),
+        DISABLE_STORY_HUD.load(Ordering::Relaxed),
+    )
 }
 
 #[inline]
@@ -345,8 +369,7 @@ extern "C" fn on_account_picker_before(regs: *mut HookRegs, _user: usize) {
             type FindUserFn = unsafe extern "C" fn(*mut u8, u64, *mut u64, *mut u64) -> u8;
             type SetActiveUserFn = unsafe extern "C" fn(*mut u8, i32, u64, u8);
 
-            let get_active: GetActiveUserFn =
-                unsafe { std::mem::transmute(base + get_active_rva) };
+            let get_active: GetActiveUserFn = unsafe { std::mem::transmute(base + get_active_rva) };
             if unsafe { get_active() } == 0 {
                 let user_mgr = base + user_mgr_rva;
                 if is_readable_range(user_mgr, 8) {
@@ -359,7 +382,8 @@ extern "C" fn on_account_picker_before(regs: *mut HookRegs, _user: usize) {
                         let set_fn_addr =
                             unsafe { std::ptr::read_unaligned((vt + 0x38) as *const usize) };
                         if find_fn_addr >= MIN_USER_ADDR && set_fn_addr >= MIN_USER_ADDR {
-                            let find_user: FindUserFn = unsafe { std::mem::transmute(find_fn_addr) };
+                            let find_user: FindUserFn =
+                                unsafe { std::mem::transmute(find_fn_addr) };
                             let set_active: SetActiveUserFn =
                                 unsafe { std::mem::transmute(set_fn_addr) };
                             let get_pad: GetDefaultPadFn =
@@ -378,7 +402,9 @@ extern "C" fn on_account_picker_before(regs: *mut HookRegs, _user: usize) {
             }
         }
         // Equivalent to `FN_UI_TRANSITION_TO_STATE(this, ACCOUNT_CONFIRMED_STATE_HASH)` (`mov [rcx+0x18], edx; ret`).
-        unsafe { std::ptr::write_unaligned((this_ptr + 0x18) as *mut u32, ACCOUNT_CONFIRMED_STATE_HASH) };
+        unsafe {
+            std::ptr::write_unaligned((this_ptr + 0x18) as *mut u32, ACCOUNT_CONFIRMED_STATE_HASH)
+        };
         crate::diag_log::log(
             "account_picker_confirmed",
             &format!("user_handle=0x{user_handle:x}"),
@@ -406,10 +432,7 @@ extern "C" fn on_anim_scene_before(regs: *mut HookRegs, _user: usize) {
 extern "C" fn on_set_prop_from_binding(regs: *mut HookRegs, _user: usize) {
     ffi_guard("asi::on_set_prop_from_binding", (), || {
         // Only capture while a hide pass can consume the pointer soon; never keep it otherwise.
-        if !PURGE_ACTIVE.load(Ordering::Relaxed)
-            || !DISABLE_STORY_HUD.load(Ordering::Relaxed)
-            || regs.is_null()
-        {
+        if !wallet_hide_armed_now() || regs.is_null() {
             return;
         }
         let base = TITLE_BASE.load(Ordering::Acquire);
@@ -437,6 +460,7 @@ extern "C" fn on_set_prop_from_binding(regs: *mut HookRegs, _user: usize) {
         if let Ok(mut list) = CAPTURED_CURRENCY_OBJS.try_lock() {
             if !list.contains(&obj) && list.len() < MAX_CAPTURED_CURRENCY_OBJS {
                 list.push(obj);
+                CURRENCY_CAPTURED.fetch_add(1, Ordering::Relaxed);
             }
             CAPTURED_CURRENCY_DIRTY.store(true, Ordering::Release);
         }
@@ -445,10 +469,14 @@ extern "C" fn on_set_prop_from_binding(regs: *mut HookRegs, _user: usize) {
 
 extern "C" fn on_ui_feed_before(regs: *mut HookRegs, _user: usize) {
     ffi_guard("asi::on_ui_feed_before", (), || {
-        if !PURGE_ACTIVE.load(Ordering::Relaxed)
-            || !DISABLE_STORY_HUD.load(Ordering::Relaxed)
-            || regs.is_null()
-        {
+        if regs.is_null() {
+            return;
+        }
+        // Hide any captured SP currency wallet widgets directly on the UI thread!
+        if wallet_hide_armed_now() && CAPTURED_CURRENCY_DIRTY.swap(false, Ordering::AcqRel) {
+            unsafe { hide_captured_currency_widgets() };
+        }
+        if !PURGE_ACTIVE.load(Ordering::Relaxed) || !DISABLE_STORY_HUD.load(Ordering::Relaxed) {
             return;
         }
         let feed_mgr = unsafe { (*regs).rcx } as usize;
@@ -461,10 +489,6 @@ extern "C" fn on_ui_feed_before(regs: *mut HookRegs, _user: usize) {
             if is_writable_range(mask_addr, 4) {
                 unsafe { std::ptr::write_unaligned(mask_addr as *mut u32, 0) };
             }
-        }
-        // Hide any captured SP currency wallet widgets directly on the UI thread!
-        if CAPTURED_CURRENCY_DIRTY.swap(false, Ordering::AcqRel) {
-            unsafe { hide_captured_currency_widgets() };
         }
     });
 }
@@ -501,5 +525,18 @@ unsafe fn hide_captured_currency_widgets() {
             }
             cur = unsafe { std::ptr::read_unaligned((cur + FWUI_OBJ_PARENT_OFF) as *const usize) };
         }
+    }
+}
+
+#[cfg(test)]
+mod wallet_tests {
+    use super::wallet_hide_armed;
+
+    #[test]
+    fn wallet_hide_runs_before_world_only_in_mp_with_the_switch() {
+        assert!(wallet_hide_armed(true, false, true), "world ready");
+        assert!(wallet_hide_armed(false, true, true), "MP loading");
+        assert!(!wallet_hide_armed(false, false, true), "SP or not armed");
+        assert!(!wallet_hide_armed(true, true, false), "switch off");
     }
 }

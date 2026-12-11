@@ -72,7 +72,12 @@ pub fn resolve_data_dir(dll_dir: Option<&Path>) -> PathBuf {
         .or_else(|| env::var("CTA_MP_DATA_DIR").ok());
     resolve_data_dir_with_appdata_env(
         primary.as_deref(),
-        env::var("LARP_DATA_DIR").ok().as_deref(),
+        // The host's own data-dir variable: `LARP_DATA_DIR` (larp, VODKA) or `VICTORY_DATA_DIR`
+        // (OceanDrive), so the mod follows whichever host it is loaded into.
+        env::var("LARP_DATA_DIR")
+            .ok()
+            .or_else(|| env::var("VICTORY_DATA_DIR").ok())
+            .as_deref(),
         env::var("AMERICASM_APPDATA_DIR").ok().as_deref(),
         env::var("LOCALAPPDATA").ok().as_deref(),
         env::var("AMERICASM_PORTABLE").ok().as_deref(),
@@ -102,7 +107,10 @@ pub fn resolve_data_dir_with_appdata_env(
         return base;
     }
     if !portable_env.is_some_and(is_truthy) {
-        if let Some(root) = appdata_dir_override.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(root) = appdata_dir_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             return PathBuf::from(root).join("data-mp");
         }
         if let Some(lad) = local_appdata.map(str::trim).filter(|s| !s.is_empty()) {
