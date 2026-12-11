@@ -207,6 +207,12 @@ pub const MAX_FALL_SPEED_MPS: f32 = 90.0;
 /// envelope, as a skydive or a jump off a roof covers ground fast.
 pub const AIRBORNE_SINK_MPS: f32 = 8.0;
 
+/// A sample that ends a silence at least this long leaves catch-up credit (see `catchup`).
+pub const CATCHUP_GAP: Duration = Duration::from_millis(250);
+
+/// How long catch-up credit stays valid after the sample that ended the silence.
+pub const CATCHUP_WINDOW: Duration = Duration::from_millis(500);
+
 /// Per-player Anti-Cheat v2 tracking state.
 #[derive(Clone, Debug)]
 struct PlayerTrack {
@@ -216,6 +222,13 @@ struct PlayerTrack {
     /// Leaky-bucket distance burst budget (m) that absorbs single-packet lag spikes
     /// without allowing sustained per-tick micro-step speed hacks.
     burst_budget_m: Option<f32>,
+    /// Catch-up credit (m) and its expiry. After a lag spike a client flushes the states it
+    /// queued; when that burst lands across two server ticks, the second part arrives a few ms
+    /// after the first and would be judged as a fresh 16 ms step (a false snapback). The sample
+    /// that ends the silence leaves the part of the silence's allowance it did not use, and the
+    /// rest of the burst may spend it within [`CATCHUP_WINDOW`]. It never adds distance: a
+    /// single packet after the same silence may already cover all of it.
+    catchup: Option<(f32, Instant)>,
     teleport_grace_until: Option<Instant>,
     /// Pending snapback target and deadline; client must return near `snap_pos` before re-anchoring.
     snapback_anchor: Option<([f32; 3], Instant)>,
@@ -248,6 +261,7 @@ impl Default for PlayerTrack {
             last_vel_mps: 0.0,
             last_sample_at: None,
             burst_budget_m: None,
+            catchup: None,
             teleport_grace_until: None,
             snapback_anchor: None,
             last_rejected_pos: None,
@@ -315,6 +329,7 @@ impl AntiCheatEngine {
         track.last_vel_mps = 0.0;
         track.last_sample_at = Some(now);
         track.burst_budget_m = None;
+        track.catchup = None;
         track.snapback_anchor = None;
         track.teleport_grace_until = Some(now + duration);
     }
@@ -334,6 +349,7 @@ impl AntiCheatEngine {
         track.last_pos = Some(snap_pos);
         track.last_vel_mps = 0.0;
         track.last_sample_at = Some(now);
+        track.catchup = None;
         track.snapback_anchor = Some((snap_pos, now + duration.max(SNAPBACK_WINDOW)));
         track.snapback_noncompliant = false;
     }
@@ -437,6 +453,7 @@ impl AntiCheatEngine {
                 track.last_sample_at = Some(now);
                 // No fresh burst budget after a snapback: it refills only while moving honestly.
                 track.burst_budget_m = Some(0.0);
+                track.catchup = None;
                 return Ok(());
             }
             if now < until {
@@ -473,6 +490,7 @@ impl AntiCheatEngine {
             track.last_vel_mps = 0.0;
             track.last_sample_at = Some(now);
             track.burst_budget_m = Some(0.0);
+            track.catchup = None;
             return Err(AntiCheatFinding {
                 player_id,
                 rule: AntiCheatRule::Teleport,
@@ -491,6 +509,7 @@ impl AntiCheatEngine {
             track.last_pos = Some(pos);
             track.last_vel_mps = 0.0;
             track.last_sample_at = Some(now);
+            track.catchup = None;
             return Ok(());
         }
 
@@ -528,7 +547,11 @@ impl AntiCheatEngine {
         if excess_m == 0.0 {
             budget_m = (budget_m + env.base_jitter_m * 0.5 * dt_s).min(max_burst_m);
         }
-        let max_step_m = nominal_step_m + budget_m;
+        let catchup_m = track
+            .catchup
+            .filter(|&(_, until)| now < until)
+            .map_or(0.0, |(credit, _)| credit);
+        let max_step_m = nominal_step_m + budget_m + catchup_m;
 
         // Blatant single-step teleport check (> 4x full envelope and > 60 m).
         let finding = if dist_m > ((nominal_step_m + max_burst_m) * 4.0).max(60.0) {
@@ -557,7 +580,7 @@ impl AntiCheatEngine {
             })
         } else {
             // Acceleration envelope check (after subtracting max burst jitter allowance).
-            let effective_dist = (dist_m - max_burst_m).max(0.0);
+            let effective_dist = (dist_m - max_burst_m - catchup_m).max(0.0);
             let speed_mps = effective_dist / dt_s;
             let accel_mps2 = (speed_mps - track.last_vel_mps).abs() / dt_s;
             (effective_dist > 0.0 && accel_mps2 > env.max_accel_mps2 * 2.5).then(|| {
@@ -577,6 +600,7 @@ impl AntiCheatEngine {
 
         if let Some(finding) = finding {
             track.last_rejected_pos = Some(pos);
+            track.catchup = None;
             // Log/Warn let the state through, so re-anchor on it: one jump yields one finding
             // instead of flagging every following packet until dt*speed catches up.
             if matches!(finding.action, AntiCheatAction::Log | AntiCheatAction::Warn) {
@@ -592,7 +616,21 @@ impl AntiCheatEngine {
             return Ok(());
         }
 
-        track.burst_budget_m = Some((budget_m - excess_m).max(0.0));
+        // Distance beyond the normal allowance is paid from the catch-up credit first.
+        let from_catchup = (dist_m - nominal_step_m - budget_m).clamp(0.0, catchup_m);
+        track.catchup = if raw_dt_s >= CATCHUP_GAP.as_secs_f32() {
+            // This sample ends a silence: what the silence allowed and it did not use is left
+            // for the rest of a burst that may still be on its way.
+            let unused_m = (nominal_step_m + budget_m - dist_m).max(0.0);
+            Some((unused_m, now + CATCHUP_WINDOW))
+        } else {
+            track
+                .catchup
+                .filter(|&(_, until)| now < until)
+                .map(|(credit, until)| (credit - from_catchup, until))
+                .filter(|&(credit, _)| credit > 0.0)
+        };
+        track.burst_budget_m = Some((budget_m - (excess_m - from_catchup).max(0.0)).max(0.0));
         track.last_pos = Some(pos);
         track.last_vel_mps = (dist_m / dt_s).min(env.max_speed_mps);
         track.last_sample_at = Some(now);
@@ -928,6 +966,104 @@ impl QueueGraceTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Sprints 20 Hz at ~9 m/s from `x0` for `n` steps starting at `t`; returns the end x.
+    fn sprint(ac: &mut AntiCheatEngine, pid: PlayerId, x0: f32, n: u64, t: Instant) -> f32 {
+        let mut x = x0;
+        for i in 1..=n {
+            x += 0.45;
+            ac.validate_movement(
+                pid,
+                [x, 0.0, 10.0],
+                MovementMode::OnFoot,
+                40,
+                false,
+                t + Duration::from_millis(i * 50),
+            )
+            .expect("honest sprint step");
+        }
+        x
+    }
+
+    #[test]
+    fn lag_spike_burst_split_across_server_ticks_is_not_flagged() {
+        let mut ac = AntiCheatEngine::default();
+        let pid = PlayerId(1);
+        let t0 = Instant::now();
+        let x = sprint(&mut ac, pid, 0.0, 20, t0);
+        // 2.5 s hitch, then the 50 queued states arrive: 10 in one server tick, the other 40
+        // a tick (20 ms) later, all at the same receive time within each tick.
+        let tick_a = t0 + Duration::from_millis(1_000 + 2_500);
+        let tick_b = tick_a + Duration::from_millis(20);
+        for k in 1..=50u32 {
+            let at = if k <= 10 { tick_a } else { tick_b };
+            let px = x + k as f32 * 0.45;
+            ac.validate_movement(pid, [px, 0.0, 10.0], MovementMode::OnFoot, 40, false, at)
+                .unwrap_or_else(|f| panic!("burst state {k} flagged: {}", f.detail));
+        }
+        // And sprinting on afterwards stays clean.
+        sprint(&mut ac, pid, x + 50.0 * 0.45, 20, tick_b);
+    }
+
+    #[test]
+    fn catchup_credit_never_adds_distance_and_expires() {
+        let pid = PlayerId(1);
+        let t0 = Instant::now();
+
+        // A single packet after the 2.5 s silence spends the whole allowance: a jump right
+        // after it has no credit left and is flagged as before.
+        let mut ac = AntiCheatEngine::default();
+        let x = sprint(&mut ac, pid, 0.0, 20, t0);
+        let t_back = t0 + Duration::from_millis(1_000 + 2_500);
+        let full = 16.0 * 2.5 + 12.0 - 0.5;
+        ac.validate_movement(pid, [x + full, 0.0, 10.0], MovementMode::OnFoot, 40, false, t_back)
+            .expect("one packet may cover the silence");
+        ac.validate_movement(
+            pid,
+            [x + full + 20.0, 0.0, 10.0],
+            MovementMode::OnFoot,
+            40,
+            false,
+            t_back + Duration::from_millis(20),
+        )
+        .expect_err("no credit is left after a packet used the silence");
+
+        // Credit left by a small step expires after CATCHUP_WINDOW.
+        let mut ac = AntiCheatEngine::default();
+        let x = sprint(&mut ac, pid, 0.0, 20, t0);
+        ac.validate_movement(pid, [x + 0.45, 0.0, 10.0], MovementMode::OnFoot, 40, false, t_back)
+            .expect("first state after the silence");
+        let late = t_back + CATCHUP_WINDOW + Duration::from_millis(100);
+        let finding = ac
+            .validate_movement(
+                pid,
+                [x + 0.45 + 40.0, 0.0, 10.0],
+                MovementMode::OnFoot,
+                40,
+                false,
+                late,
+            )
+            .expect_err("expired credit buys nothing");
+        assert_eq!(finding.rule, AntiCheatRule::MovementSpeed);
+
+        // The credit is spent once: two jumps that together exceed it are caught.
+        let mut ac = AntiCheatEngine::default();
+        let x = sprint(&mut ac, pid, 0.0, 20, t0);
+        ac.validate_movement(pid, [x + 0.45, 0.0, 10.0], MovementMode::OnFoot, 40, false, t_back)
+            .expect("first state after the silence");
+        let t1 = t_back + Duration::from_millis(20);
+        ac.validate_movement(pid, [x + 40.0, 0.0, 10.0], MovementMode::OnFoot, 40, false, t1)
+            .expect("rest of the burst within the credit");
+        ac.validate_movement(
+            pid,
+            [x + 40.0 + 30.0, 0.0, 10.0],
+            MovementMode::OnFoot,
+            40,
+            false,
+            t1 + Duration::from_millis(20),
+        )
+        .expect_err("a second jump past the spent credit is flagged");
+    }
 
     #[test]
     fn movement_zero_false_positives_on_normal_gameplay_and_server_teleports() {
