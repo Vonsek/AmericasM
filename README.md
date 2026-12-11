@@ -1,146 +1,184 @@
-# AmericasM
+<p align="center">
+  <img src="docs/media/banner.jpg" alt="AmericasM" width="100%">
+</p>
 
-AmericasM is a clean-room multiplayer framework written in Rust for running dedicated N-player servers, sandboxed Lua 5.4 resources, positional voice, WebView2 NUI overlays, and a host-agnostic `.asi` client (`americasm.asi`).
+<p align="center">
+  <a href="https://github.com/Vonsek/AmericasM/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/Vonsek/AmericasM?style=flat-square&color=5B8E1C&label=release"></a>
+  <a href="https://github.com/Vonsek/AmericasM/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/Vonsek/AmericasM/ci.yml?branch=main&style=flat-square&label=build"></a>
+  <a href="LICENSE"><img alt="License: AGPL-3.0" src="https://img.shields.io/badge/license-AGPL--3.0-4CA3E8?style=flat-square"></a>
+  <img alt="Written in Rust" src="https://img.shields.io/badge/built_with-Rust-232C39?style=flat-square&logo=rust">
+  <img alt="Platform: Windows" src="https://img.shields.io/badge/client-Windows_x64-232C39?style=flat-square">
+</p>
 
-The repository holds only the multiplayer crates, server binaries, example resources, generic masked AOB signature profile (`americasm-signatures.toml`), and modding SDK. It contains no emulator code, game files, hardcoded memory offsets, or proprietary binaries.
+<p align="center">
+  <a href="#play">Play</a> ·
+  <a href="#host-a-server">Host a server</a> ·
+  <a href="#make-a-gamemode">Make a gamemode</a> ·
+  <a href="#documentation">Docs</a> ·
+  <a href="#contributing">Contributing</a>
+</p>
 
-## How it fits together
+---
 
-The client side builds as a standard Windows x64 DLL (`americasm.dll`, renamed to `americasm.asi`). At attach time it reads a user-supplied TOML signature profile (`AMERICASM_SIGNATURES_PATH` / legacy `CTA_SIGNATURES_PATH`, or `americasm-signatures.toml` / legacy `cta-signatures.toml` beside the DLL), resolves symbols via `americasm-aob`, and installs x64 detours via `americasm-hook`. If no signature profile is present, the client logs cleanly and stays unattached without crashing. In singleplayer it stays dormant unless `AMERICASM_MP=1` (or legacy `CTA_MP=1` / `LARP_MP=1`) or an `americasm-mp.enabled` / `cta-mp.enabled` marker file is present beside the DLL.
+AmericasM is a multiplayer mod. You install it with a small setup program, join a server from the in-game list, and play in the same city as the other people on that server.
 
-The server (`americasm-server`) runs headless on UDP with `#![forbid(unsafe_code)]`. Capacity profiles set default slot limits and VFS cache budgets while allowing mixed-tier clients on the same server:
+The server owner decides what the server is. Roleplay, freeroam, racing, something else. A gamemode is a set of Lua or JavaScript resources, and you can restart them while people are playing. If you've run a FiveM server, most of it will feel familiar, and a lot of FiveM scripts run with little or no change.
 
-| Profile | Default `max_players` | VFS cache budget | Ambient NPCs and police |
-|---|---|---|---|
-| `high` (default) | 64 | 512 MiB | Enabled by default |
-| `standard` | 32 | 192 MiB | Enabled by default |
+## What's in it
 
-`--max-players` can be raised up to 1,024. The 128 m spatial `InterestGrid` scales replication frequency by distance (25 Hz, 12 Hz, and 5 Hz) so distant players stay visible at a lower update rate. Players and entities can also be placed into isolated `u32` Routing Buckets (default `0`, with optional private character-creator buckets) via Lua natives or the `bucket` console command.
+- Other players' movement is smoothed, so they don't stutter or rubberband, even on a bad connection or at low fps. Traffic is shared, so everyone sees the same cars on the street.
+- Character Creator with male and female bodies, clothing, hair, beards and body shape. You can also pick any of about 2,000 of the game's own characters and play as them.
+- Positional voice chat with push-to-talk. Mouths move when people talk.
+- `/veh` spawns cars. You can lock them, and parked cars stay where you left them.
+- Damage, money and ownership are handled by the server. There's an optional anticheat for teleport and speed hacks, and admin actions are logged.
+- Resources run sandboxed (Lua 5.4, JavaScript or WASM) with memory and CPU limits.
+- FiveM compatibility: `fxmanifest.lua` and `server.cfg` load as-is, the common natives and events exist, and oxmysql / mysql-async scripts work against the built-in database.
+- A web admin panel for players, kicks and bans, resources, presets and the loading screen.
+- `AmericasM-Setup.exe` installs, updates, repairs and uninstalls. It can also back up your player ID.
+- Network traffic is encrypted (ChaCha20-Poly1305, Ed25519 identities). The client remembers each server's key and warns you if it changes.
 
-## Workspace layout
+## Screenshots
 
-| Path | Role |
-|---|---|
-| `crates/americasm-proto` | LMP2 encrypted UDP wire protocol, 4-lane reliability, WAN impairment simulator, NAT roaming, `americasm-sign` CLI |
-| `crates/americasm-aob` | Pure-Rust AOB pattern scanner, RIP-relative / `E8` resolver, runtime TOML signature profile loader |
-| `crates/americasm-hook` | Windows x64 trampoline allocator (within +/-2 GiB), FFI panic guards, call-site hooks, entry detours |
-| `crates/americasm-client-asi` | Standalone `americasm.dll` / `americasm.asi` client built on `americasm-aob`, `americasm-hook`, and `americasm-proto` |
-| `crates/americasm-resources` | `resource.toml` manifest parser, dependency DAG, BLAKE3 file index, hot-reload diffs |
-| `crates/americasm-scripting` | Language-agnostic `ScriptRuntime` / `ScriptHostApi` traits, State Bags, ConVars, SQLite Lua DB traits, 42-binding API metadata |
-| `crates/americasm-script-lua` | Sandboxed Lua 5.4 runtime (vendored `mlua`) with memory caps, `LUA_MASKCOUNT` watchdog, `CreateThread`/`Wait`/`SetTimeout` scheduler, and parameterized DB API |
-| `crates/americasm-vfs` | Overlay mount table, BLAKE3 LRU asset cache, shader/binary extension blocklist |
-| `crates/americasm-voice` | Positional 3D voice engine, 48 kHz Opus (FEC/PLC), Windows WASAPI capture/playback, lock-free rings, VAD |
-| `crates/americasm-nui` | WebView2 transparent overlay manager with `https://americasm-nui.local/` virtual host and strict CSP |
-| `crates/americasm-browser` | Server browser client (masterlist HTTP/JSON, LAN UDP discovery, direct connect, favorites) |
-| `apps/americasm-server` | Dedicated multiplayer server, SQLite WAL v3 store (whitelist, economy, inventory, vehicles), RTT lag-comp, AC Lua hooks, SSRF-safe webhooks, RCON, Admin REST API |
-| `apps/americasm-webpanel` | Browser web admin panel with World & Presets (RP Starter, Freeroam, Blank Sandbox), Public/Whitelisted access control, and 16 add-on toggles |
-| `apps/americasm-installer` | Signed client installer and auto-updater (`AmericasM-Setup.exe`) verifying Ed25519 + BLAKE3 sidecars |
-| `apps/americasm-diag` | Diagnostics CLI (`americasm-diag.exe`) with bounded JSONL flight recorder, secret-redacting support-bundle collector, and health analyzer |
-| `tools/americasm-api-docgen` | Generates `docs/CTA_LUA_API.md` and `sdk/cta_natives.lua` from Rust binding metadata |
+<table>
+  <tr>
+    <td width="50%"><img src="docs/media/two-players.jpg" alt="Two players meeting outside the airport terminal"><br><sub>Two players outside the airport.</sub></td>
+    <td width="50%"><img src="docs/media/creator-player.jpg" alt="Character Creator"><br><sub>Character Creator. Other players see the same outfit you pick here.</sub></td>
+  </tr>
+  <tr>
+    <td><img src="docs/media/character-search.jpg" alt="Searching all characters"><br><sub>Searching the character list. Any of these can be played.</sub></td>
+    <td><img src="docs/media/webpanel.jpg" alt="Admin web panel dashboard"><br><sub>Web admin panel.</sub></td>
+  </tr>
+</table>
 
-Modular Lua resources live in `resources/` (19 total: `americasm-admin`, `americasm-admin-menu`, `americasm-character-creator`, `americasm-chat`, `americasm-core-ui`, `americasm-death-respawn`, `americasm-economy`, `americasm-freeroam-template`, `americasm-garage`, `americasm-inventory`, `americasm-jobs-starter`, `americasm-lib`, `americasm-permissions`, `americasm-queue`, `americasm-resmon`, `americasm-shops`, `americasm-spawnmanager`, `americasm-vehicles`, `americasm-voice-ui`). Linux container definitions live in `docker/`. LuaLS editor stubs live in `sdk/cta_natives.lua`.
+## Play
 
-## Quickstart
+1. Download `AmericasM-Setup.exe` from the [latest release](https://github.com/Vonsek/AmericasM/releases/latest).
+2. Run it. It looks for your game folder (you can pick another one), installs, and adds a **Play AmericasM** shortcut. Leave auto-update on.
+3. Start it from the shortcut and pick a server, or type an address and press **Connect**. `americasm://connect/<address>` links also work.
 
-Requires Rust 1.88 or newer (Rust 2024 edition). Building `americasm.dll` and the Windows hook layer targets `x86_64-pc-windows-msvc`.
+The first time you join a server you'll land in the Character Creator.
+
+You need Windows 10 or 11 (64-bit) and your own copy of the game. AmericasM doesn't touch your singleplayer saves or settings, and stays off when you play singleplayer.
+
+> [!TIP]
+> Your player ID is what servers use to recognise you (your characters and money are tied to it). Back it up from Setup.
+
+Run Setup again to update, repair or uninstall. Uninstalling removes AmericasM's files and leaves the game alone.
+
+## Host a server
+
+The server runs on Windows or Linux and doesn't need the game installed, so a cheap VPS works fine.
 
 ```powershell
-# Build all binaries and americasm.dll
-cargo build --release --workspace
-
-# Run tests across all 16 workspace members
-cargo test --workspace
+# Windows: from the server package or your own build
+.\americasm-server.exe --bind 0.0.0.0:30120 --name "My City" --asset-http-bind 0.0.0.0:30122
 ```
 
-Start a dedicated server with RCON, the Admin REST API, and BLAKE3 resource HTTP enabled:
-
-```powershell
-.\target\release\americasm-server.exe `
-  --profile high `
-  --bind 0.0.0.0:30120 `
-  --name "Harbor City Freeroam" `
-  --rcon-password "CHANGE_ME" `
-  --asset-http-bind 0.0.0.0:30122 `
-  --admin-api-token "CHANGE_ME_LONG_TOKEN"
+```bash
+# Linux with Docker (runs as a non-root user)
+cd docker
+CTA_ADMIN_API_TOKEN="$(openssl rand -hex 32)" docker compose up -d
 ```
 
-Optional web admin panel:
+Open UDP 30120 (game) and TCP 30122 (resource downloads). Config goes in `server.toml` or a FiveM-style `server.cfg`:
 
-```powershell
-# Web admin panel (default UI on http://127.0.0.1:30125/)
-.\target\release\americasm-webpanel.exe `
-  --api-url http://127.0.0.1:30123 `
-  --api-token "CHANGE_ME_LONG_TOKEN"
+```cfg
+sv_hostname "My City"
+sv_maxclients 64
+sv_tags "freeroam,eu"
+ensure americasm-chat
+ensure americasm-spawnmanager
+ensure americasm-vehicles
 ```
 
-To load the client into a compatible host runtime, copy `target\release\americasm.dll` to `<host>\mods\americasm.asi`, place `americasm-signatures.toml` beside it (or point `AMERICASM_SIGNATURES_PATH` at it; legacy `cta-signatures.toml` and `CTA_SIGNATURES_PATH` are also accepted), and place an empty `americasm-mp.enabled` (or `cta-mp.enabled`) file beside the DLL or set `AMERICASM_MP=1`.
+About 20 resources come with the server: character creator, chat, shops, economy, garage, inventory, jobs, death/respawn, an admin menu, a loading screen and a few more. `ensure` the ones you want, or use one of the presets in the web panel (RP Starter, Freeroam, Blank Sandbox).
 
-## Writing a Lua 5.4 resource
+Default is 64 slots, max 1,024. Police and wanted levels are off unless you enable them.
 
-Each resource sits in `resources/<name>/` with a `resource.toml` manifest:
+Permissions, bans, RCON, the admin API, PostgreSQL, metrics and Discord webhooks are in the [Server Admin Guide](docs/SERVER_ADMIN_GUIDE.md).
 
-```toml
-[resource]
-name = "americasm-freeroam-template"
-version = "0.1.0"
-author = "CTA Community"
-dependencies = []
+## Make a gamemode
 
-[scripts]
-shared = ["shared/config.lua"]
-server = ["server/main.lua"]
-client = ["client/main.lua"]
+A resource is a folder with a manifest and scripts:
+
 ```
-
-Server scripts never leave the host; only client scripts, declared NUI files, and streamed assets are exposed over the BLAKE3 HTTP endpoint. A minimal `server/main.lua`:
+resources/my-mode/
+├── resource.toml        (or fxmanifest.lua)
+├── server/main.lua
+└── client/main.lua
+```
 
 ```lua
-GlobalState.gamemode = FreeroamConfig.mode
-
-RegisterNetEvent("freeroam:requestWelcome", function(playerName)
-    local msg = FreeroamConfig.welcomeMessage .. " (" .. tostring(playerName or "Player") .. ")"
-    TriggerClientEvent("freeroam:welcome", source, msg)
-end)
-
-RegisterCommand("players", function(src, args)
-    print("Online players: " .. tostring(GetPlayersCount()))
+-- server/main.lua
+RegisterCommand("hello", function(source)
+    TriggerClientEvent("chat:addMessage", source, { args = { "Server", "Welcome to the city!" } })
 end, false)
+
+AddEventHandler("playerJoining", function()
+    print(("%s joined"):format(GetPlayerName(source)))
+end)
 ```
 
-Each resource runs in its own Lua 5.4 VM capped at 16 MiB of memory with a `LUA_MASKCOUNT` watchdog (0.5 ms warning, 2.0 ms hard abort) that propagates across coroutines, cannot be caught by `pcall`/`xpcall`, and quarantines runaway resources while leaving other VMs running. Dangerous standard library modules (`io`, `package`, `debug`, `dofile`, `loadfile`, `load`, `require`, `collectgarbage`, and `os.execute` / `os.remove` / `os.getenv` / `os.exit`) are stripped, `string` pattern/repeat calls are bounded, and chunks load strictly in text mode.
+Run `ensure my-mode` in the server console. After edits, `restart my-mode` reloads it without kicking anyone, or run `americasm-cli dev` and it reloads on save.
 
-Run `refresh`, `ensure <name>`, or `restart <name>` on the server console to reload a resource without disconnecting clients. Add `sdk/` to `Lua.workspace.library` in VS Code or Neovim for LuaLS autocomplete via `sdk/cta_natives.lua`.
+Coming from FiveM, `americasm-cli import-fivem <folder>` converts a resource, and [Migrating from FiveM](docs/MIGRATING_FROM_FIVEM.md) covers the differences.
 
-## Protocol and security
+For editor autocomplete there are Lua stubs in [`sdk/`](sdk/), TypeScript types in [`docs/americasm.d.ts`](docs/americasm.d.ts), and a [VS Code extension](editors/vscode-americasm).
 
-All UDP traffic uses LMP2 with no plaintext fallback. A 118-byte `ClientHello` guards against reflection amplification, followed by a stateless BLAKE3 cookie `ServerChallenge`, an Ed25519-signed `ClientAuth`, and an ephemeral X25519 `ServerHello` binding the protocol version and build hash into the handshake transcript. Session traffic is encrypted with directional ChaCha20-Poly1305 AEAD and checked against a 256-packet replay window. Clients generate a local Ed25519 keypair (`data-mp/identity.key`) yielding a deterministic `cta:<32-hex>` player ID and support TOFU server key pinning (`known_servers.json`). Resource manifests are delivered over the authenticated LMP2 channel and verified against HTTP asset bytes by BLAKE3 hash.
-
-Character records persist in `characters.json` keyed by `cta:` ID. First name, last name, and base `ped_model` lock permanently after creation. Client State Bag writes are restricted to an explicit allowlist (`player:anim`, `player:voice_mode`, `player:custom:*`), so `character:*`, `admin:*`, and `economy:*` keys are server-only. Later clothing or hair/beard changes require a server-verified player position inside a registered `ShopZone`.
-
-When `disable_sp_economy` is enabled, balances and owned weapons persist in `economy.json` (or SQLite WAL when `db_path` is configured), and `WeaponFire` rejects unowned weapons. Bans persist in `bans.json`, and every admin command writes a JSONL line to `admin_audit.jsonl`. RCON uses BLAKE3 challenge-response auth, the Admin REST API verifies bearer tokens in constant time over non-blocking sockets, and `americasm-webpanel` enforces `Host`/`Origin` DNS-rebinding guards, strict `default-src 'self'` CSP, and brute-force throttling.
-
-UDP sessions bind a 64-bit `session_id` into ChaCha20-Poly1305 AAD so authenticated clients can survive NAT IP/port rebinding without disconnecting. Reliable messaging runs across four independent ordered lanes (`Events`, `StateBags`, `VoiceControl`, `Resources`) to prevent head-of-line blocking, and per-client acked-baseline snapshots enforce a configurable egress bandwidth cap.
-
-Streamed custom assets (`americasm-vfs`) are verified by BLAKE3 hash and stored under `data-mp/resource-cache/`. Shader and binary extensions (`.fxc`, `.cso`, `.dxil`, `.hlsl`, `.pso`, `.spv`, `.dll`, `.exe`) are rejected so host PSO caches stay unmodified.
+If a script gets stuck in a loop or uses too much memory, only that resource is stopped.
 
 ## Documentation
 
-- [Host Integration Guide](docs/HOST_INTEGRATION.md)
-- [Runtime AOB Signature Profile](americasm-signatures.toml)
-- [Server Admin Guide](docs/SERVER_ADMIN_GUIDE.md)
-- [Modding and Scripting SDK](docs/MODDING_SDK.md)
-- [Lua 5.4 API Reference](docs/CTA_LUA_API.md)
-- [LuaLS Stubs](sdk/cta_natives.lua)
-- [Design System](DESIGN.md)
-- [Product Specification](PRODUCT.md)
-- [Legal Notice & Disclaimer](DISCLAIMER.md)
+| Guide | For |
+|---|---|
+| [Server Admin Guide](docs/SERVER_ADMIN_GUIDE.md) | Running, securing and moderating a server |
+| [Modding and Scripting SDK](docs/MODDING_SDK.md) | Writing resources in Lua, JavaScript or WASM |
+| [Lua API Reference](docs/AMERICASM_LUA_API.md) | Natives and events (generated from the source) |
+| [Migrating from FiveM](docs/MIGRATING_FROM_FIVEM.md) | Moving FiveM scripts over |
+| [Host Integration](docs/HOST_INTEGRATION.md) | How the client attaches to the game |
+| [Design System](DESIGN.md) | UI colours and rules |
 
-## Legal Notice & Disclaimer
+## Code layout
 
-AmericasM is an independent, clean-room, open-source networking and Lua 5.4 scripting framework. It is unaffiliated with and not endorsed by any game publisher, developer, or platform holder. This repository contains zero proprietary game files, assets, code, hardcoded memory offsets, keys, emulator code, or DRM/online-service bypasses. Users must supply their own legally obtained software and comply with all applicable laws and terms of service. Any third-party trademarks belong to their respective owners. See [DISCLAIMER.md](DISCLAIMER.md) for the full notice.
+Everything is Rust:
+
+| Part | What it does |
+|---|---|
+| `crates/americasm-client-asi` | The client mod (`americasm.asi`). Finds what it needs in the game by byte signatures, not hardcoded addresses. |
+| `crates/americasm-proto` | The UDP protocol (X25519 handshake, ChaCha20-Poly1305, reliable lanes). |
+| `crates/americasm-script-*` | Lua, JavaScript and WASM runtimes. |
+| `crates/americasm-voice` | Voice chat (Opus). |
+| `crates/americasm-nui` | WebView2 overlays for resource UIs. |
+| `apps/americasm-server` | Dedicated server. SQLite or PostgreSQL. |
+| `apps/americasm-webpanel` | The admin web panel. |
+| `apps/americasm-installer` | Setup and updater. Checks release signatures before installing. |
+| `tools/` | `americasm-cli`, packet capture, benchmarks, docs generator. |
+
+Needs Rust 1.88+:
+
+```powershell
+cargo build --release --workspace
+cargo test --workspace
+```
+
+The client only builds for Windows (`x86_64-pc-windows-msvc`). The server and tools build on Linux too.
+
+## Contributing
+
+Issues and PRs are welcome. For bugs, say what you did and what happened, and attach the report from `americasm-diag.exe` if you can (it strips passwords and tokens).
+
+For PRs, run `cargo fmt`, `cargo clippy` and `cargo test --workspace` first, and write down how you tested it.
+
+Please report security problems privately, not in a public issue.
 
 ## License
 
-The AmericasM core framework (`crates/`, `apps/`, `tools/`, and `docker/`) is licensed under the GNU Affero General Public License v3.0 or later ([LICENSE](LICENSE), `AGPL-3.0-or-later`).
+`crates/`, `apps/`, `tools/` and `docker/` are [AGPL-3.0-or-later](LICENSE). The example resources in `resources/` and the stubs in `sdk/` are [MIT](resources/LICENSE), so your own gamemodes built on them can use any license. Third-party licenses are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
-The default example resources under `resources/` and the LuaLS scripting SDK stubs under `sdk/` are licensed under the MIT License ([resources/LICENSE](resources/LICENSE), [sdk/LICENSE](sdk/LICENSE)) so server owners and script authors can freely fork, modify, and build custom gamemodes on top of them.
+## Disclaimer
+
+AmericasM is a fan project and has nothing to do with the game's publisher or developer. Trademarks belong to their owners. There are no game files or game code in this repo, and nothing here bypasses DRM or online services. You need your own copy of the game. Full text in [DISCLAIMER.md](DISCLAIMER.md).
+
+<p align="center">
+  <img src="assets/americasm-icon.svg" width="48" alt="AmericasM icon">
+</p>
