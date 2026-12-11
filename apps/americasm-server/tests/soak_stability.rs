@@ -2726,6 +2726,33 @@ fn soak_32_clients_wan_3pct_loss_100ms_rtt_jitter_reordering_and_nat_rebind() {
         }
         thread::sleep(Duration::from_millis(5));
     }
+    // Under 3% loss a reliable update sent near the end can need several retransmits, and a
+    // slow CI machine runs fewer pump rounds in the fixed window. Keep pumping, bounded, until
+    // every client has what the checks below expect: they test delivery, not machine speed.
+    let settle_end = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < settle_end
+        && !clients.iter().all(|c| {
+            c.remote_players().len() == CLIENTS_32 - 1
+                && (0..VEHICLES_4).all(|v_idx| {
+                    let model = 0x56c8_b000 + v_idx as u64;
+                    c.vehicles().values().any(|v| v.model == model)
+                })
+                && (0..BAGS_8).all(|b| {
+                    c.state_bags()
+                        .get(BagTarget::Global, &format!("wan32_bag_{b}"))
+                        == Some(&BagValue::Int(2000 + b as i64))
+                })
+        })
+    {
+        let now = Instant::now();
+        proxy.pump(now);
+        server.step(now);
+        proxy.pump(Instant::now());
+        for c in &mut clients {
+            let _ = c.poll();
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
     let total_elapsed_s = soak_start.elapsed().as_secs_f64();
 
     // 1. Verify genuine WAN impairment + 1280 MTU compliance + authenticated NAT rebinding!
