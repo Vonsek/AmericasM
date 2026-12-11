@@ -1677,6 +1677,21 @@ fn fas_c_lag_comp_combat_validation_and_server_respawn() {
         bob.poll();
         thread::sleep(Duration::from_millis(5));
     }
+    // The shots below are checked against Bob's recorded positions, so the server must have
+    // taken his move first. A loopback datagram can arrive a little late (macOS), so wait for
+    // it, bounded, instead of assuming four 5 ms steps were enough.
+    let bob_moved_by = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < bob_moved_by
+        && !server
+            .players_snapshot()
+            .iter()
+            .any(|p| p.player_id == bob_id && (p.pos[1] - 10.0).abs() < 0.01)
+    {
+        server.step(Instant::now());
+        alice.poll();
+        bob.poll();
+        thread::sleep(Duration::from_millis(5));
+    }
 
     // 1. Magic-bullet spoofed origin (> 8 m from Alice's server-known pos) -> REJECTED!
     alice
@@ -1789,7 +1804,9 @@ fn fas_c_lag_comp_combat_validation_and_server_respawn() {
         thread::sleep(Duration::from_millis(5));
     }
     assert!(
-        saw_origin_spoof_reject && saw_miss && saw_hit && saw_lethal && saw_died && saw_respawn
+        saw_origin_spoof_reject && saw_miss && saw_hit && saw_lethal && saw_died && saw_respawn,
+        "spoof_reject={saw_origin_spoof_reject} miss={saw_miss} hit={saw_hit} \
+         lethal={saw_lethal} died={saw_died} respawn={saw_respawn}"
     );
     assert_eq!(server.lag_comp().health(bob_id), 100.0);
     assert!(!server.lag_comp().is_dead(bob_id));
