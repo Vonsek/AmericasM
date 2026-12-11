@@ -40,6 +40,11 @@ const MAX_WRITE_BATCH: usize = 64;
 
 /// Tight budget for synchronous Lua `DbQuery` / `DbExecute` calls on the server tick thread (`<= 25 ms`).
 pub const LUA_DB_TIMEOUT: Duration = Duration::from_millis(25);
+/// Budget for one resource KVP call (`GetResourceKvp*`, `SetResourceKvp*`, `DeleteResourceKvp`,
+/// key listing). These are single-row reads and writes that resources make mostly while they
+/// load, and a KVP write that runs out of time is a lost save, so they get more room than a
+/// free-form `DbQuery`: a busy or slow disk costs one longer tick instead of a script error.
+pub const LUA_KVP_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Generous timeout for explicit `flush()` / `shutdown()` WAL checkpoints.
 const FLUSH_DB_TIMEOUT: Duration = Duration::from_secs(5);
@@ -636,14 +641,14 @@ impl KvpBridge for ServerDbHandle {
                     resource: res,
                     key: k,
                     reply: reply_tx,
-                    deadline: Instant::now() + LUA_DB_TIMEOUT,
+                    deadline: Instant::now() + LUA_KVP_TIMEOUT,
                 })
                 .map_err(|_| ScriptError::Runtime {
                     resource: resource.to_owned(),
                     message: "KVP SQLite worker queue is full or disconnected".to_owned(),
                 })?;
         }
-        match reply_rx.recv_timeout(LUA_DB_TIMEOUT) {
+        match reply_rx.recv_timeout(LUA_KVP_TIMEOUT) {
             Ok(r) => r,
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 self.inner.lua_interrupt.interrupt();
@@ -672,14 +677,14 @@ impl KvpBridge for ServerDbHandle {
                     key: k,
                     value,
                     reply: reply_tx,
-                    deadline: Instant::now() + LUA_DB_TIMEOUT,
+                    deadline: Instant::now() + LUA_KVP_TIMEOUT,
                 })
                 .map_err(|_| ScriptError::Runtime {
                     resource: resource.to_owned(),
                     message: "KVP SQLite worker queue is full or disconnected".to_owned(),
                 })?;
         }
-        match reply_rx.recv_timeout(LUA_DB_TIMEOUT) {
+        match reply_rx.recv_timeout(LUA_KVP_TIMEOUT) {
             Ok(r) => r,
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 self.inner.lua_interrupt.interrupt();
@@ -706,14 +711,14 @@ impl KvpBridge for ServerDbHandle {
                     resource: res,
                     key: k,
                     reply: reply_tx,
-                    deadline: Instant::now() + LUA_DB_TIMEOUT,
+                    deadline: Instant::now() + LUA_KVP_TIMEOUT,
                 })
                 .map_err(|_| ScriptError::Runtime {
                     resource: resource.to_owned(),
                     message: "KVP SQLite worker queue is full or disconnected".to_owned(),
                 })?;
         }
-        match reply_rx.recv_timeout(LUA_DB_TIMEOUT) {
+        match reply_rx.recv_timeout(LUA_KVP_TIMEOUT) {
             Ok(r) => r,
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 self.inner.lua_interrupt.interrupt();
@@ -740,14 +745,14 @@ impl KvpBridge for ServerDbHandle {
                     resource: res,
                     prefix: pref,
                     reply: reply_tx,
-                    deadline: Instant::now() + LUA_DB_TIMEOUT,
+                    deadline: Instant::now() + LUA_KVP_TIMEOUT,
                 })
                 .map_err(|_| ScriptError::Runtime {
                     resource: resource.to_owned(),
                     message: "KVP SQLite worker queue is full or disconnected".to_owned(),
                 })?;
         }
-        match reply_rx.recv_timeout(LUA_DB_TIMEOUT) {
+        match reply_rx.recv_timeout(LUA_KVP_TIMEOUT) {
             Ok(r) => r,
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 self.inner.lua_interrupt.interrupt();
