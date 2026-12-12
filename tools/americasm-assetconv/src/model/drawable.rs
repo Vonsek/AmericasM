@@ -385,6 +385,22 @@ pub fn write_drawable_at_distance(
     texture_keys: &[u64],
     distance: f32,
 ) -> Result<Rsc8Container, ModelError> {
+    write_static_materials(
+        name,
+        meshes,
+        texture_keys,
+        distance,
+        &std::collections::BTreeSet::new(),
+    )
+}
+
+pub(crate) fn write_static_materials(
+    name: &str,
+    meshes: &[DrawableMeshInput],
+    texture_keys: &[u64],
+    distance: f32,
+    cutouts: &std::collections::BTreeSet<u64>,
+) -> Result<Rsc8Container, ModelError> {
     if !(0.1..=20000.).contains(&distance) {
         return Err(ModelError::Invalid("invalid draw distance".into()));
     }
@@ -412,6 +428,7 @@ pub fn write_drawable_at_distance(
     b.write_sys_ptr(sg_off + 0x10, sh_ptr_arr);
     write_u16(&mut b.sys, sg_off + 0x18, shader_count as u16);
     write_u16(&mut b.sys, sg_off + 0x1A, shader_count as u16);
+    let mut draw_mask = 0xff00u16;
     for si in 0..shader_count {
         let sh_off = b.alloc_sys(64);
         write_u32(
@@ -420,9 +437,16 @@ pub fn write_drawable_at_distance(
             crate::model::material::SHADER_EFFECT_PROP_STANDARD,
         );
         b.sys[sh_off + 4..sh_off + 8].copy_from_slice(b"atem");
-        b.sys[sh_off + 0x39] = 0; // render bucket 0
+        let bucket = if texture_keys.get(si).is_some_and(|k| cutouts.contains(k)) {
+            3
+        } else {
+            0
+        };
+        let mask = 0xff00u16 | (1 << bucket);
+        draw_mask |= mask;
+        b.sys[sh_off + 0x39] = bucket;
         write_u16(&mut b.sys, sh_off + 0x3A, 0x0028); // 40 B param buffer
-        write_u16(&mut b.sys, sh_off + 0x3C, 0xFF01);
+        write_u16(&mut b.sys, sh_off + 0x3C, mask);
 
         // Exact stock 1-texture / 1-param info layout verified on `anm_car_wash.#dr`.
         let info_off = b.alloc_sys(16);
@@ -584,7 +608,7 @@ pub fn write_drawable_at_distance(
     write_f32(&mut b.sys, dr_off + 0x74, 9998.0);
     write_f32(&mut b.sys, dr_off + 0x78, 9998.0);
     write_f32(&mut b.sys, dr_off + 0x7C, 9998.0);
-    write_u32(&mut b.sys, dr_off + 0x80, 0xFF01);
+    write_u32(&mut b.sys, dr_off + 0x80, u32::from(draw_mask));
 
     super::streaming::write_streaming(&mut b, dr_off, meshes, &geom_aabbs)?;
     let (sys, gfx) = b.finish();

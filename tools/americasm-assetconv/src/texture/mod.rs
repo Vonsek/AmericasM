@@ -3,6 +3,7 @@
 //! Public API designed to plug directly into `americasm-assetconv`'s `texpool`, `vehicle`, and
 //! `prop` subcommands with zero new Cargo dependencies.
 
+mod coverage;
 pub mod mips;
 mod streaming;
 pub mod tiling;

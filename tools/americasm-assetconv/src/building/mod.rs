@@ -14,7 +14,7 @@ use crate::rsc7::decode;
 use crate::texture::{ChunkCodec, TtpfPool, TtpfPoolBuilder, TtpfWriteOptions};
 use legacy::Building;
 pub use legacy::{StaticDrawable, StaticMaterial, UvPolicy, read_static, read_static_fragment};
-pub use pack::pack;
+pub use pack::{pack, pack_materials};
 use std::{
     fs,
     io::{Read, Write},

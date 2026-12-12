@@ -4,7 +4,7 @@ use super::{Building, Result, check_drawable, legacy, load, pool, valid_name};
 use crate::{
     model::{
         Aabb,
-        drawable::write_drawable_at_distance,
+        drawable::write_static_materials,
         ztyp::{ZtypCloneSpec, ZtypDocument, build_synthetic_ztyp},
     },
     placement::Transform,
@@ -77,6 +77,8 @@ struct Catalog<'a> {
     bytes_left: usize,
     uv_policy: legacy::UvPolicy,
     repaired_uvs: usize,
+    stream_materials: bool,
+    cutouts: BTreeSet<u64>,
 }
 
 impl Catalog<'_> {
@@ -149,6 +151,21 @@ impl Catalog<'_> {
                 Some(&needed),
             )?;
             for (name, tex) in selected {
+                let tex = if self.stream_materials {
+                    let before: usize = tex.mips.iter().map(Vec::len).sum();
+                    let prepared = tex.into_streamable()?;
+                    let after: usize = prepared.mips.iter().map(Vec::len).sum();
+                    self.bytes_left = self
+                        .bytes_left
+                        .checked_sub(after - before)
+                        .ok_or("streaming levels exceed the pack budget")?;
+                    if prepared.has_cutout_alpha()? {
+                        self.cutouts.insert(prepared.key);
+                    }
+                    prepared
+                } else {
+                    tex
+                };
                 needed.remove(&name);
                 resolved.insert(name.clone(), tex.key);
                 self.images.insert(format!("{namespace}/{name}"), tex);
@@ -188,6 +205,17 @@ pub fn pack(
     out: &Path,
     uv_policy: legacy::UvPolicy,
 ) -> Result<String> {
+    pack_materials(name, manifest, out, uv_policy, false)
+}
+
+/// Optionally emit streamable mip levels and classify binary diffuse coverage.
+pub fn pack_materials(
+    name: &str,
+    manifest: &Path,
+    out: &Path,
+    uv_policy: legacy::UvPolicy,
+    stream_materials: bool,
+) -> Result<String> {
     if !valid_name(name) || out.try_exists()? {
         return Err("choose a valid pack name and new output directory".into());
     }
@@ -212,6 +240,8 @@ pub fn pack(
     let mut catalog = Catalog {
         uv_policy,
         repaired_uvs: 0,
+        stream_materials,
+        cutouts: BTreeSet::new(),
         root: manifest.parent().ok_or("missing manifest path")?,
         pack: name,
         last_model: LastResource::default(),
@@ -245,8 +275,14 @@ pub fn pack(
                 bounds.expand(p);
             }
         }
-        let zdr = write_drawable_at_distance(tile_name, &tile.meshes, &tile.diffuse, distance)?
-            .to_rsc8_bytes_uncompressed()?;
+        let zdr = write_static_materials(
+            tile_name,
+            &tile.meshes,
+            &tile.diffuse,
+            distance,
+            &catalog.cutouts,
+        )?
+        .to_rsc8_bytes_uncompressed()?;
         remaining = remaining
             .checked_sub(zdr.len())
             .ok_or("split tile pack into jobs below 512 MiB")?;
