@@ -57,121 +57,121 @@
   const OPTIONAL_ADDONS = [
     {
       name: "americasm-character-creator",
-      title: "Character Creator",
-      desc: "First-join identity, appearance lock, and outfit selection flow.",
+      title: "Character creation",
+      desc: "New players choose their name, appearance and outfit.",
     },
     {
       name: "americasm-economy",
-      title: "Server Economy",
-      desc: "Authoritative cash/bank ledger, transfers, and anti-duplication guards.",
+      title: "Server economy",
+      desc: "Tracks cash, bank balances and transfers.",
     },
     {
       name: "americasm-permissions",
-      title: "Permissions & Roles",
-      desc: "Group hierarchy, staff capabilities, and access control rules.",
+      title: "Permissions and roles",
+      desc: "Sets what each staff group can do.",
     },
     {
       name: "americasm-shops",
-      title: "Shops & Vendors",
-      desc: "Clothing, barber, convenience, and equipment zones with balance checks.",
+      title: "Shops",
+      desc: "Checks balances when players buy goods or change their look.",
     },
     {
       name: "americasm-vehicles",
-      title: "Vehicles & Locks",
-      desc: "Player vehicle spawning, lock/unlock ownership, and cleanup commands.",
+      title: "Vehicles and locks",
+      desc: "Lets players spawn vehicles, lock their own cars and remove them.",
     },
     {
       name: "americasm-voice-ui",
-      title: "Proximity Voice UI",
-      desc: "HUD range indicator, push-to-talk badge, and radio channel status.",
+      title: "Voice indicators",
+      desc: "Shows voice range, push-to-talk status and the current radio channel.",
     },
     {
       name: "americasm-chat",
-      title: "Chat & Commands",
-      desc: "In-world chat channels, proximity roleplay emotes, and command router.",
+      title: "Chat and commands",
+      desc: "Adds chat channels, nearby roleplay messages and commands.",
     },
     {
       name: "americasm-lib",
-      title: "Shared Script Library",
-      desc: "Reusable Lua 5.4 helpers, callbacks, and structured formatting utilities.",
+      title: "Shared Lua library",
+      desc: "Provides callbacks and formatting functions for other scripts.",
     },
     {
       name: "americasm-spawnmanager",
-      title: "Spawn Manager",
-      desc: "Multi-location Harbor City spawn registry and server-authoritative respawn.",
+      title: "Spawn points",
+      desc: "Chooses where players enter and return to Harbor City.",
     },
     {
       name: "americasm-inventory",
-      title: "Inventory & Weight",
-      desc: "Server-authoritative slot & weight inventory, item transfers, and drop rules.",
+      title: "Inventory limits",
+      desc: "Checks item transfers and drops against slot and weight limits.",
     },
     {
       name: "americasm-jobs-starter",
-      title: "Jobs & Duty Starter",
-      desc: "Example RP jobs (delivery, police, EMS) with duty toggle, routes, and paychecks.",
+      title: "Jobs and shifts",
+      desc: "Players can go on duty, complete routes and collect pay.",
     },
     {
       name: "americasm-garage",
-      title: "Personal Garages",
-      desc: "Owned vehicle storage, spawning, plate validation, and owner-only locks.",
+      title: "Personal garages",
+      desc: "Stores owned vehicles and checks plates before releasing them.",
     },
     {
       name: "americasm-death-respawn",
-      title: "Death & EMS Respawn",
-      desc: "Toggleable RP downed state, bleedout timer, and EMS/admin revive workflow.",
+      title: "Medical response",
+      desc: "Gives medics and staff time to revive a downed player.",
     },
     {
       name: "americasm-admin-menu",
-      title: "Staff Admin Menu",
-      desc: "Permission-gated staff tools (/noclip, /spectate, /tpwp, /heal, /dv, /car).",
+      title: "Staff menu",
+      desc: "Shows moderation tools according to each staff member’s permissions.",
     },
     {
       name: "americasm-resmon",
-      title: "Resource Monitor",
-      desc: "Live developer resource tick & network telemetry overlay (/resmon).",
+      title: "Resource monitor",
+      desc: "Use /resmon to see script timings and network activity.",
     },
     {
       name: "americasm-queue",
-      title: "Connection Queue",
-      desc: "Priority connection queue (owner/admin/vip/default) with deferral support.",
+      title: "Join queue",
+      desc: "Sets join priority for owners, admins, VIPs and other players.",
     },
   ];
 
   const SWITCH_DEFS = [
     {
       key: "disable_wanted",
-      title: "Disable Police / Wanted",
-      desc: "Suppresses wanted stars and police dispatch when enabled (OFF = ambient police active).",
+      title: "Disable wanted levels",
+      desc: "Turns off wanted stars and police dispatch.",
     },
     {
       key: "server_controls_time_weather",
-      title: "Server Clock & Weather",
-      desc: "Authoritatively synchronizes world time and weather across all connected clients.",
+      title: "Sync time and weather",
+      desc: "Players share the server’s clock and weather.",
     },
     {
       key: "server_controls_population",
-      title: "Server Population Control",
-      desc: "Overrides local ambient traffic & pedestrian density (OFF = normal ambient city life).",
+      title: "Server population",
+      desc: "The server sets traffic and pedestrian density.",
     },
     {
       key: "disable_sp_economy",
-      title: "Authoritative Server Economy",
-      desc: "Disables singleplayer wallet/loadouts and enforces server-side item ownership & cash balances.",
+      title: "Server economy",
+      desc: "The server tracks item ownership and cash balances.",
     },
     {
       key: "server_controls_respawn",
-      title: "Server-Authoritative Respawn",
-      desc: "Routes player deaths through americasm-spawnmanager ServerRespawn points instead of singleplayer hospital.",
+      title: "Server respawn points",
+      desc: "Uses spawn points from americasm-spawnmanager when players return.",
     },
     {
       key: "disable_sp_criminal_profile",
-      title: "Disable Singleplayer Profile",
-      desc: "Purges singleplayer character profile state and story unlocks in multiplayer.",
+      title: "Keep story progress separate",
+      desc: "Leaves the story profile and unlocks out of multiplayer.",
     },
     {
       key: "disable_sp_story_hud",
-      title: "Disable Story HUD",
-      desc: "Suppresses singleplayer story subtitles, mission prompts, and narrative HUD banners.",
+      title: "Hide story prompts",
+      desc: "Hides mission prompts, story subtitles and banners.",
     },
   ];
 
@@ -193,6 +193,13 @@
   // The live views re-render every poll. Rebuilding a table under a keyboard user would drop
   // their focus, so controls carry a stable data-focus-key and focus moves to the new copy.
   function replaceKeepingFocus(container, nodes) {
+    // The same cells stack on phones. Reuse the column names so table and list stay in sync.
+    if (container.tagName === "TBODY") {
+      const labels = Array.from(container.closest("table").tHead.rows[0].cells, cell => cell.textContent.trim());
+      for (const row of nodes) {
+        for (const cell of row.cells) cell.dataset.label = labels[cell.cellIndex];
+      }
+    }
     const active = document.activeElement;
     const key = active && container.contains(active) && active.dataset ? active.dataset.focusKey : "";
     container.replaceChildren.apply(container, nodes);
@@ -389,12 +396,13 @@
       const required = viewRoles[btn.dataset.view] || "viewer";
       btn.classList.toggle("hidden", !can(required));
       if (btn.dataset.view === "console" && !can("superadmin")) {
-        btn.textContent = "Live Logs";
+        btn.querySelector(".nav-label").textContent = "Live logs";
       }
     });
     byId("announce-form").closest(".card").classList.toggle("hidden", !can("moderator"));
     byId("loading-screen-card").classList.toggle("hidden", !can("admin"));
     byId("console-form").closest(".card").classList.toggle("hidden", !can("superadmin"));
+    byId("bot-controls-card").classList.toggle("hidden", !can("superadmin"));
     refreshAll();
     if (can("admin")) {
       loadLoadingScreen();
@@ -409,14 +417,7 @@
       return;
     }
     state.activeView = viewName;
-    const sidebar = document.querySelector(".sidebar");
-    const mobileBtn = byId("mobile-nav-toggle");
-    if (sidebar && sidebar.classList.contains("open")) {
-      sidebar.classList.remove("open");
-      if (mobileBtn) {
-        mobileBtn.setAttribute("aria-expanded", "false");
-      }
-    }
+    if (byId("panel-nav").classList.contains("open")) setNavigation(false);
     const views = [
       "dashboard",
       "presets",
@@ -445,7 +446,7 @@
       if (btn.dataset.view === viewName) {
         btn.classList.add("active");
         btn.setAttribute("aria-current", "page");
-        // On phones the section list is a sideways strip: keep the current section in view.
+        // Keep the current section visible on short screens.
         btn.scrollIntoView({ block: "nearest", inline: "nearest" });
       } else {
         btn.classList.remove("active");
@@ -480,15 +481,30 @@
     }
   }
 
+  function renderAccessMode(whitelisted, count) {
+    const pill = byId("nav-whitelist-pill");
+    pill.textContent = whitelisted ? (Number.isInteger(count) ? "WL · " + count : "Private") : "Public";
+    const badge = byId("access-mode-badge");
+    badge.textContent = whitelisted ? "Whitelisted" : "Public";
+    badge.className = "badge " + (whitelisted ? "badge-warn" : "badge-ok");
+  }
+
   function renderStatus(status) {
     if (!status) {
       return;
     }
     byId("server-name").textContent = String(status.name || "AmericasM Dedicated Server");
+    if (typeof status.whitelist_only === "boolean") {
+      renderAccessMode(status.whitelist_only, status.whitelist_count);
+    }
     const rawProfile = String(status.profile || "").toLowerCase();
-    const isStandardTier = rawProfile === "standard" || rawProfile.endsWith("-s") || Number(status.max_players) === 32;
-    const profileLabel = isStandardTier ? "Standard · 32p" : "High · 64p";
-    const profileClass = "badge " + (isStandardTier ? "badge-s" : "badge-x");
+    const isStandardTier = rawProfile === "standard" || rawProfile.endsWith("-s");
+    const profile = isStandardTier ? "Standard" : rawProfile === "high" ? "High" : "";
+    const maxPlayers = Number(status.max_players);
+    const slots = Number.isInteger(maxPlayers) && maxPlayers > 0
+      ? maxPlayers + (maxPlayers === 1 ? " slot" : " slots") : "";
+    const profileLabel = [profile, slots].filter(Boolean).join(" · ") || "—";
+    const profileClass = "badge " + (!profile ? "badge-muted" : isStandardTier ? "badge-s" : "badge-x");
     const profileBadge = byId("profile-badge");
     profileBadge.textContent = profileLabel;
     profileBadge.className = profileClass;
@@ -499,18 +515,17 @@
     }
 
     const players = Number(status.players) || 0;
-    const maxPlayers = Math.max(1, Number(status.max_players) || (isStandardTier ? 32 : 64));
     const bots = Number(status.bots) || 0;
     const bans = Number(status.active_bans) || 0;
 
-    byId("kpi-players").textContent = players + " / " + maxPlayers;
-    byId("kpi-players-bar").style.width = Math.min(100, Math.round((players / maxPlayers) * 100)) + "%";
+    byId("kpi-players").textContent = slots ? players + " / " + maxPlayers : String(players);
+    byId("kpi-players-bar").style.width = slots ? Math.min(100, Math.round((players / maxPlayers) * 100)) + "%" : "0%";
     byId("kpi-bots").textContent = bots + " AI bots · " + bans + " active bans";
     byId("nav-players-count").textContent = String(players);
     byId("nav-bans-count").textContent = String(bans);
 
-    const hz = Number(status.tick_rate_hz) || 30;
-    byId("kpi-tick-hz").textContent = hz + " Hz";
+    const hz = status.tick_rate_hz;
+    byId("kpi-tick-hz").textContent = Number.isFinite(hz) ? hz + " Hz" : "—";
     byId("kpi-tick-count").textContent = "Server tick #" + String(Number(status.server_tick) || 0);
 
     const resCount = Number(status.running_resources) || 0;
@@ -625,7 +640,7 @@
       cards.push(card);
     }
 
-    byId("addons-summary").textContent = activeCount + " / " + OPTIONAL_ADDONS.length + " Active";
+    byId("addons-summary").textContent = activeCount + " / " + OPTIONAL_ADDONS.length + " active";
     byId("addons-summary").className = "badge " + (activeCount === 0 ? "badge-muted" : "badge-ok");
     replaceKeepingFocus(grid, cards);
   }
@@ -797,7 +812,7 @@
       const moneyBtn = document.createElement("button");
       moneyBtn.type = "button";
       moneyBtn.className = "btn btn-sm";
-      moneyBtn.textContent = "Give Money";
+      moneyBtn.textContent = "Give money";
       moneyBtn.dataset.focusKey = rowKey + "money";
       moneyBtn.addEventListener("click", function () {
         openActionModal("givecash", p);
@@ -815,7 +830,7 @@
         showToast(
           ok
             ? "Freeze toggled for #" + String(p.id) + "."
-            : "Couldn't toggle freeze for #" + String(p.id) + ". The Live Console shows why.",
+            : "Couldn't toggle freeze for #" + String(p.id) + ". Check the console for details.",
           !ok
         );
       });
@@ -993,7 +1008,7 @@
       const td = document.createElement("td");
       td.colSpan = 6;
       td.className = "empty";
-      td.textContent = "No audit receipts matching filter.";
+      td.textContent = "No actions match these filters.";
       tr.appendChild(td);
       tbody.replaceChildren(tr);
       return;
@@ -1039,7 +1054,7 @@
 
       rows.push(tr);
     }
-    tbody.replaceChildren.apply(tbody, rows);
+    replaceKeepingFocus(tbody, rows);
   }
 
   function renderPlayerHistory() {
@@ -1105,7 +1120,7 @@
 
       rows.push(tr);
     }
-    tbody.replaceChildren.apply(tbody, rows);
+    replaceKeepingFocus(tbody, rows);
   }
 
   async function loadPlayerHistory() {
@@ -1241,7 +1256,7 @@
       const td = document.createElement("td");
       td.colSpan = 5;
       td.className = "empty";
-      td.textContent = "No admin accounts available (requires superadmin).";
+      td.textContent = "No admin accounts to show. Only superadmins can manage accounts.";
       tr.appendChild(td);
       tbody.replaceChildren(tr);
       return;
@@ -1269,7 +1284,7 @@
       tr.appendChild(tdRole);
 
       const tdType = document.createElement("td");
-      tdType.textContent = acc.builtin ? "Built-in Owner" : "Managed Staff";
+      tdType.textContent = acc.builtin ? "Owner" : "Staff";
       tr.appendChild(tdType);
 
       const tdCreated = document.createElement("td");
@@ -1309,7 +1324,7 @@
       tr.appendChild(tdAct);
       rows.push(tr);
     }
-    tbody.replaceChildren.apply(tbody, rows);
+    replaceKeepingFocus(tbody, rows);
   }
 
   async function loadAdmins() {
@@ -1333,16 +1348,16 @@
     const link = byId("masterlist-link");
 
     if (!info || !info.configured) {
-      summary.textContent = "Start americasm-webpanel with --masterlist-url to display live Server Directory status.";
-      badge.textContent = "Not Configured";
+      summary.textContent = "Start americasm-webpanel with --masterlist-url to see the directory here.";
+      badge.textContent = "Not set";
       badge.className = "badge badge-muted";
       link.classList.add("hidden");
       return;
     }
 
     if (info.online) {
-      summary.textContent = "Connected to " + String(info.url) + " · " + String(info.servers || 0) + " live server(s) listed.";
-      badge.textContent = "Online · " + String(info.servers || 0) + " servers";
+      summary.textContent = "Connected to " + String(info.url);
+      badge.textContent = "Online · " + String(info.servers || 0) + (info.servers === 1 ? " server" : " servers");
       badge.className = "badge badge-ok";
     } else {
       summary.textContent = "Directory unreachable at " + String(info.url) + ".";
@@ -1389,39 +1404,39 @@
       "Target: " + String(player.nickname || "Player") + " (#" + String(player.id) + " · " + String(player.identity_id || "unknown") + ")";
 
     if (kind === "ban") {
-      titleEl.textContent = "Ban Player #" + String(player.id);
-      labelEl.textContent = "Ban Reason";
+      titleEl.textContent = "Ban player #" + String(player.id);
+      labelEl.textContent = "Reason for ban";
       input.type = "text";
       input.value = "Rule violation";
-      confirmBtn.textContent = "Confirm Ban";
+      confirmBtn.textContent = "Ban player";
       confirmBtn.className = "btn btn-danger";
     } else if (kind === "warn") {
-      titleEl.textContent = "Warn Player #" + String(player.id);
+      titleEl.textContent = "Warn player #" + String(player.id);
       labelEl.textContent = "Warning message (sent to this player and logged)";
       input.type = "text";
       input.value = "Please follow server rules";
-      confirmBtn.textContent = "Send Warning";
+      confirmBtn.textContent = "Send warning";
       confirmBtn.className = "btn btn-warn";
     } else if (kind === "kick") {
-      titleEl.textContent = "Kick Player #" + String(player.id);
-      labelEl.textContent = "Kick Reason";
+      titleEl.textContent = "Kick player #" + String(player.id);
+      labelEl.textContent = "Reason for kick";
       input.type = "text";
       input.value = "Kicked by administrator";
-      confirmBtn.textContent = "Confirm Kick";
+      confirmBtn.textContent = "Kick player";
       confirmBtn.className = "btn btn-warn";
     } else if (kind === "givecash") {
-      titleEl.textContent = "Give Money to #" + String(player.id);
-      labelEl.textContent = "Cash Amount (USD)";
+      titleEl.textContent = "Give money to #" + String(player.id);
+      labelEl.textContent = "Cash amount (USD)";
       input.type = "number";
       input.value = "500";
-      confirmBtn.textContent = "Grant Cash";
+      confirmBtn.textContent = "Give cash";
       confirmBtn.className = "btn btn-primary";
     } else if (kind === "bucket") {
-      titleEl.textContent = "Set Routing Bucket for #" + String(player.id);
-      labelEl.textContent = "Routing Bucket ID (0 = default world)";
+      titleEl.textContent = "Change routing bucket for #" + String(player.id);
+      labelEl.textContent = "Routing bucket ID (0 for the default world)";
       input.type = "number";
       input.value = "0";
-      confirmBtn.textContent = "Move to Bucket";
+      confirmBtn.textContent = "Move player";
       confirmBtn.className = "btn btn-primary";
     }
 
@@ -1490,7 +1505,7 @@
     const origLabel = btn.textContent;
     btn.disabled = true;
     if (!isSwitch) {
-      btn.textContent = "Working...";
+      btn.textContent = "Working…";
     }
     try {
       const res = await apiFetch("/api/resource/" + action, {
@@ -1633,25 +1648,17 @@
 
       rows.push(tr);
     }
-    tbody.replaceChildren.apply(tbody, rows);
+    replaceKeepingFocus(tbody, rows);
   }
 
   function renderWhitelist() {
     const wl = Boolean(state.whitelistOnly);
     const ids = Array.isArray(state.whitelistIds) ? state.whitelistIds : [];
 
-    const navPill = byId("nav-whitelist-pill");
-    if (navPill) {
-      navPill.textContent = wl ? "WL · " + ids.length : "Public";
-    }
-    const topBadge = byId("access-mode-badge");
-    if (topBadge) {
-      topBadge.textContent = wl ? "Whitelisted" : "Public";
-      topBadge.className = "badge " + (wl ? "badge-warn" : "badge-ok");
-    }
+    renderAccessMode(wl, ids.length);
     const stBadge = byId("whitelist-status-badge");
     if (stBadge) {
-      stBadge.textContent = wl ? "Whitelisted Only (" + ids.length + ")" : "Public Server";
+      stBadge.textContent = wl ? "Approved players only (" + ids.length + ")" : "Public";
       stBadge.className = "badge " + (wl ? "badge-warn" : "badge-ok");
     }
     const toggle = byId("toggle-whitelist-only");
@@ -1668,7 +1675,7 @@
       const td = document.createElement("td");
       td.colSpan = 2;
       td.className = "empty";
-      td.textContent = "No whitelisted identities configured.";
+      td.textContent = "No players on the access list yet.";
       tr.appendChild(td);
       tbody.replaceChildren(tr);
       return;
@@ -1694,7 +1701,7 @@
       tr.appendChild(tdAct);
       rows.push(tr);
     }
-    tbody.replaceChildren.apply(tbody, rows);
+    replaceKeepingFocus(tbody, rows);
   }
 
   async function loadWhitelist() {
@@ -1735,11 +1742,11 @@
         await loadWhitelist();
         loadAudit();
       } else {
-        showToast("Whitelist update failed: " + String((res.data && res.data.error) || res.status), true);
+        showToast("Couldn't update the access list. " + String((res.data && res.data.error) || res.status), true);
       }
     } catch (e) {
       if (e.message !== "unauthorized") {
-        showToast("Whitelist error: " + e.message, true);
+        showToast("Couldn't load the access list. " + e.message, true);
       }
     } finally {
       if (btn) {
@@ -1766,7 +1773,7 @@
 
   async function unbanTarget(target, btn) {
     btn.disabled = true;
-    btn.textContent = "Unbanning...";
+    btn.textContent = "Removing ban…";
     try {
       const res = await apiFetch("/api/unban", {
         method: "POST",
@@ -1855,7 +1862,7 @@
     if (!state.switches) {
       const empty = document.createElement("div");
       empty.className = "empty";
-      empty.textContent = "World policy unavailable (ensure server supports /v1/switches).";
+      empty.textContent = "Couldn't load policies. Check that the server supports /v1/switches.";
       grid.replaceChildren(empty);
       return;
     }
@@ -1996,33 +2003,33 @@
     if (!tbody) {
       return;
     }
+    const report = data || {};
+    const ema = report.tick_ema_us;
+    const hz = report.tick_rate_hz;
+    const p99 = report.tick_p99_us;
+    byId("nav-resmon-pill").textContent = Number.isFinite(ema) ? ema.toFixed(0) + " µs" : "—";
+    byId("resmon-tick-ema").textContent = Number.isFinite(ema) ? ema.toFixed(1) + " µs" : "—";
+    byId("resmon-tick-hz").textContent = Number.isFinite(hz) ? hz + " Hz target" : "—";
+    byId("resmon-tick-p99").textContent = Number.isFinite(p99) ? p99 + " µs" : "—";
+    byId("resmon-tick-seq").textContent = Number.isFinite(report.server_tick) ? "Tick #" + report.server_tick : "—";
+    const veh = report.active_vehicles;
+    const props = report.active_world_props;
+    const peds = report.active_server_peds;
+    const hasCounts = [veh, props, peds].every(Number.isFinite);
+    byId("resmon-entities").textContent = hasCounts ? String(veh + props + peds) : "—";
+    byId("resmon-entities-sub").textContent = hasCounts
+      ? veh + " vehicles · " + props + " props · " + peds + " peds" : "—";
+    byId("resmon-state-bags").textContent = Number.isFinite(report.state_bag_count) ? String(report.state_bag_count) : "—";
     if (!data) {
       const tr = document.createElement("tr");
       const td = document.createElement("td");
       td.colSpan = 8;
       td.className = "empty";
-      td.textContent = "Resmon telemetry unavailable.";
+      td.textContent = "Performance data unavailable. Try Refresh.";
       tr.appendChild(td);
       tbody.replaceChildren(tr);
       return;
     }
-    const ema = Number(data.tick_ema_us || 0);
-    const p99 = Number(data.tick_p99_us || 0);
-    const navPill = byId("nav-resmon-pill");
-    if (navPill) {
-      navPill.textContent = ema.toFixed(0) + " us";
-    }
-    byId("resmon-tick-ema").textContent = ema.toFixed(1) + " us";
-    byId("resmon-tick-hz").textContent = String(data.tick_rate_hz || 25) + " Hz target";
-    byId("resmon-tick-p99").textContent = String(p99) + " us";
-    byId("resmon-tick-seq").textContent = "Tick #" + String(data.server_tick || 0);
-    const veh = Number(data.active_vehicles || 0);
-    const props = Number(data.active_world_props || 0);
-    const peds = Number(data.active_server_peds || 0);
-    byId("resmon-entities").textContent = String(veh + props + peds);
-    byId("resmon-entities-sub").textContent = veh + " veh · " + props + " props · " + peds + " peds";
-    byId("resmon-state-bags").textContent = String(data.state_bag_count || 0);
-
     const list = Array.isArray(data.resources) ? data.resources.slice() : [];
     const sortBy = state.resmonSort || "avg_us";
     list.sort(function (a, b) {
@@ -2108,13 +2115,12 @@
   async function loadResmon() {
     try {
       const res = await apiFetch("/api/resmon");
-      if (res.ok && res.data && typeof res.data === "object") {
-        state.resmon = res.data;
-        renderResmon();
-      }
+      state.resmon = res.ok && res.data && typeof res.data === "object" ? res.data : null;
     } catch (error) {
+      state.resmon = null;
       reportFailure(error);
     }
+    renderResmon();
   }
 
   function renderLiveLogs() {
@@ -2127,7 +2133,7 @@
     if (filtered.length === 0) {
       const empty = document.createElement("div");
       empty.className = "console-line sys";
-      empty.textContent = "No server log entries matching filter.";
+      empty.textContent = "No log entries match these filters.";
       out.replaceChildren(empty);
       return;
     }
@@ -2239,7 +2245,7 @@
     const submitBtn = byId("login-submit");
     errEl.classList.add("hidden");
     submitBtn.disabled = true;
-    submitBtn.textContent = "Signing in...";
+    submitBtn.textContent = "Signing in…";
     try {
       const payload = { token: tokenInput.value };
       if (userInput && userInput.value.trim()) {
@@ -2270,7 +2276,7 @@
       errEl.classList.remove("hidden");
     } finally {
       submitBtn.disabled = false;
-      submitBtn.textContent = "Sign In";
+      submitBtn.textContent = "Sign in";
     }
   });
 
@@ -2302,16 +2308,21 @@
   byId("refresh-resmon-btn").addEventListener("click", loadResmon);
 
   const mobileNavBtn = byId("mobile-nav-toggle");
-  if (mobileNavBtn) {
-    mobileNavBtn.addEventListener("click", function () {
-      const sidebar = document.querySelector(".sidebar");
-      if (!sidebar) {
-        return;
-      }
-      const isOpen = sidebar.classList.toggle("open");
-      mobileNavBtn.setAttribute("aria-expanded", isOpen ? "true" : "false");
-    });
+  const sidebar = byId("panel-nav");
+  function setNavigation(open) {
+    sidebar.classList.toggle("open", open);
+    mobileNavBtn.setAttribute("aria-expanded", String(open));
+    const target = open ? sidebar.querySelector(".nav-btn.active") : mobileNavBtn;
+    target.focus();
   }
+  mobileNavBtn.addEventListener("click", () => setNavigation(!sidebar.classList.contains("open")));
+  byId("nav-close").addEventListener("click", () => setNavigation(false));
+  sidebar.addEventListener("keydown", event => {
+    if (event.key === "Escape" && sidebar.classList.contains("open")) {
+      event.preventDefault();
+      setNavigation(false);
+    }
+  });
 
   if (byId("refresh-history-btn")) {
     byId("refresh-history-btn").addEventListener("click", loadPlayerHistory);
@@ -2354,7 +2365,7 @@
       if (res.ok && res.data && typeof res.data.enabled === "boolean") {
         state.schedule = res.data;
         renderSchedule();
-        showToast("Saved scheduled restart policy.", false);
+        showToast("Restart schedule saved.", false);
       } else {
         showToast("Schedule save failed: " + String((res.data && res.data.error) || res.status), true);
       }
@@ -2373,7 +2384,7 @@
       if (res.ok && res.data && typeof res.data.enabled === "boolean") {
         state.schedule = res.data;
         renderSchedule();
-        showToast("Scheduled restart in 5 minutes with countdown warnings.", false);
+        showToast("The server will restart in five minutes. Players will see a countdown.", false);
       } else {
         showToast("Quick schedule failed: " + String((res.data && res.data.error) || res.status), true);
       }
@@ -2410,7 +2421,7 @@
       if (res.ok && res.data && typeof res.data.status === "string") {
         state.supervisor = res.data;
         renderSupervisor();
-        showToast("Saved crash supervisor policy.", false);
+        showToast("Crash recovery settings saved.", false);
       } else {
         showToast("Supervisor save failed: " + String((res.data && res.data.error) || res.status), true);
       }
@@ -2456,7 +2467,7 @@
   });
   byId("logs-pause-btn").addEventListener("click", function (ev) {
     state.logsPaused = !state.logsPaused;
-    ev.currentTarget.textContent = state.logsPaused ? "Resume Stream" : "Pause Stream";
+    ev.currentTarget.textContent = state.logsPaused ? "Resume updates" : "Pause updates";
     if (!state.logsPaused) {
       loadLogs();
     }
@@ -2570,10 +2581,10 @@
       }
       const origText = btn.textContent;
       btn.disabled = true;
-      btn.textContent = "Running...";
+      btn.textContent = "Running…";
       try {
         const ok = await runConsoleCommand(cmd);
-        showToast(ok ? "Done: " + cmd : "'" + cmd + "' failed. The Live Console shows why.", !ok);
+        showToast(ok ? "Done: " + cmd : "'" + cmd + "' failed. Check the console for details.", !ok);
       } finally {
         btn.disabled = false;
         btn.textContent = origText;
@@ -2646,7 +2657,7 @@
     }
     byId("ls-preview-title").textContent = titleEl.value.trim() || "AmericasM Dedicated Server";
     byId("ls-preview-subtitle").textContent =
-      subEl.value.trim() || "LMP2 ChaCha20-Poly1305 AEAD · Dedicated Multiplayer";
+      subEl.value.trim() || "AmericasM multiplayer";
     const links = [];
     if (discEl.value.trim()) {
       links.push(discEl.value.trim());
@@ -2657,7 +2668,7 @@
     byId("ls-preview-links").textContent = links.join("  ·  ") || "No community links set";
     const tips = splitLinesBounded(tipsEl.value, 8);
     byId("ls-preview-tip").textContent =
-      tips.length > 0 ? "Tip: " + tips[0] : "Tip: Add rotating tips above (1 per line).";
+      tips.length > 0 ? tips[0] : "Add a tip above to preview it here.";
   }
 
   function applyLoadingScreenToForm(cfg) {
@@ -2724,7 +2735,7 @@
     });
     byId("ls-reload-btn").addEventListener("click", function () {
       loadLoadingScreen();
-      showToast("Reloaded loading screen branding.", false);
+      showToast("Loading screen settings reloaded.", false);
     });
     byId("ls-form").addEventListener("submit", async function (ev) {
       ev.preventDefault();
@@ -2748,8 +2759,8 @@
         if (res.ok) {
           const updated = (res.data && res.data.loading_screen) || payload;
           applyLoadingScreenToForm(updated);
-          const savedNote = res.data && res.data.saved_file ? " (saved to server.toml)" : " (live in GlobalState)";
-          showToast("Loading screen branding updated" + savedNote, false);
+          const savedNote = res.data && res.data.saved_file ? " (saved to server.toml)" : " (current session only)";
+          showToast("Loading screen updated" + savedNote, false);
         } else {
           showToast("Save failed: " + String((res.data && res.data.error) || res.status), true);
         }
@@ -2819,7 +2830,7 @@
         closeActionModal();
       } else {
         showToast(
-          (isCash ? "Couldn't give money to #" : "Couldn't move #") + pid + ". The Live Console shows why.",
+          (isCash ? "Couldn't give money to #" : "Couldn't move #") + pid + ". Check the console for details.",
           true
         );
       }

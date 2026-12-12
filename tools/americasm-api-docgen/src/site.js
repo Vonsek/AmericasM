@@ -14,9 +14,28 @@
       if (ev.key === "Escape" && sidebar.classList.contains("open")) {
         sidebar.classList.remove("open");
         menuToggle.setAttribute("aria-expanded", "false");
+        menuToggle.focus();
       }
     });
   }
+
+  // Keep the original headings for screen readers. Narrow tables also show each
+  // name next to its value so a row can wrap without splitting its columns.
+  document.querySelectorAll(".table-wrap table").forEach(function (table) {
+    var headers = table.querySelectorAll("thead th");
+    if (!headers.length) return;
+    table.querySelectorAll("tbody tr").forEach(function (row) {
+      Array.from(row.cells).forEach(function (cell, index) {
+        if (headers[index]) cell.dataset.label = headers[index].textContent.trim();
+        if (cell.childNodes.length > 1) {
+          var value = document.createElement("span");
+          value.append(...cell.childNodes);
+          cell.appendChild(value);
+        }
+      });
+    });
+    table.classList.add("labeled");
+  });
 
   // 2. Copy-to-clipboard buttons on code blocks (createElement + textContent only)
   var codeBlocks = document.querySelectorAll("pre");
@@ -60,6 +79,9 @@
 
   if (searchInput && items.length > 0) {
     var activeSide = "all";
+    var links = document.querySelectorAll(".cat-jump a");
+    var empty = document.getElementById("noResults");
+    var clear = document.getElementById("clearFilters");
 
     var applyFilter = function () {
       var query = (searchInput.value || "").trim().toLowerCase();
@@ -89,11 +111,21 @@
         sec.hidden = !anyVisible;
       }
 
+      for (var n = 0; n < links.length; n++) {
+        var section = document.getElementById(links[n].hash.slice(1));
+        links[n].hidden = !section || section.hidden;
+      }
+      if (empty) empty.hidden = visible !== 0;
       if (countEl) {
         countEl.textContent = "Showing " + visible + " of " + items.length + " entries";
       }
     };
 
+    if (clear) clear.addEventListener("click", function () {
+      searchInput.value = "";
+      document.querySelector('[data-side-filter="all"]').click();
+      searchInput.focus();
+    });
     searchInput.addEventListener("input", applyFilter);
     for (var p = 0; p < pills.length; p++) {
       (function (pill) {

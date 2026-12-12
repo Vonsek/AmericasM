@@ -9,6 +9,31 @@ fn examples() -> PathBuf {
 }
 
 #[test]
+fn readme_hello_sends_a_chat_line_only_to_the_caller() -> mlua::Result<()> {
+    let readme = include_str!("../../../README.md").replace("\r\n", "\n");
+    let script = readme
+        .split_once("```lua\n")
+        .and_then(|(_, block)| block.split_once("\n```"))
+        .expect("README Lua example")
+        .0;
+    let lua = Lua::new();
+    lua.load(
+        r#"
+        function RegisterCommand(name, cb) if name == "hello" then hello = cb end end
+        function AddEventHandler() end
+        function TriggerClientEvent(event, target, who, text)
+            assert(event == "cta:ui:chatMessage", "unhandled chat event: " .. event)
+            assert(target == 7 and type(who) == "string" and type(text) == "string" and #text > 0)
+            sent = (sent or 0) + 1
+        end
+        "#,
+    )
+    .exec()?;
+    lua.load(script).set_name("README.md").exec()?;
+    lua.load("hello(7, {}, 'hello') assert(sent == 1)").exec()
+}
+
+#[test]
 fn validate_and_run_example_vms() {
     let report = americasm_cli::validate_path(&examples(), None).unwrap();
     assert!(report.errors.is_empty(), "{:?}", report.errors);

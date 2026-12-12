@@ -100,27 +100,27 @@ const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
 }
 
-const COL_BG_TOPBAR: COLORREF = rgb(23, 26, 33); // #171A21
-const COL_BG_CANVAS: COLORREF = rgb(27, 34, 44); // #1B222C
-const COL_BG_SURFACE: COLORREF = rgb(35, 44, 57); // #232C39
-const COL_BG_SURFACE_HOVER: COLORREF = rgb(42, 53, 69); // #2A3545
-const COL_BG_INSET: COLORREF = rgb(17, 22, 30); // #11161E
-const COL_BORDER: COLORREF = rgb(46, 58, 75); // #2E3A4B
-const COL_BORDER_SUBTLE: COLORREF = rgb(35, 44, 58); // #232C3A
-const COL_TEXT_PRIMARY: COLORREF = rgb(240, 244, 248); // #F0F4F8
-const COL_TEXT_SECONDARY: COLORREF = rgb(154, 176, 196); // #9AB0C4
-const COL_TEXT_MUTED: COLORREF = rgb(107, 126, 145); // #6B7E91
-// Button fill: #F0F4F8 text on it is 4.6:1. Hover and pressed go darker so the label stays readable.
-const COL_ACCENT_PLAY: COLORREF = rgb(76, 122, 23); // #4C7A17
-const COL_ACCENT_PLAY_HOVER: COLORREF = rgb(63, 101, 19); // #3F6513
-const COL_ACCENT_PLAY_PRESS: COLORREF = rgb(55, 88, 17); // #375811
-// Logo and accent-strip green; never behind text.
-const COL_ACCENT_BRAND: COLORREF = rgb(91, 142, 28); // #5B8E1C
-const COL_ACCENT_BLUE: COLORREF = rgb(76, 163, 232); // #4CA3E8
-const COL_STATUS_OK: COLORREF = rgb(56, 178, 97); // #38B261
-const COL_STATUS_WARN: COLORREF = rgb(224, 163, 38); // #E0A326
-const COL_STATUS_DANGER: COLORREF = rgb(217, 68, 68); // #D94444
-const COL_STATUS_DANGER_HOVER: COLORREF = rgb(232, 84, 84);
+const COL_BG_TOPBAR: COLORREF = rgb(16, 24, 33);
+const COL_BG_CANVAS: COLORREF = rgb(22, 34, 48);
+const COL_BG_SURFACE: COLORREF = rgb(32, 48, 66);
+const COL_BG_SURFACE_HOVER: COLORREF = rgb(43, 64, 85);
+const COL_BG_INSET: COLORREF = rgb(13, 22, 32);
+const COL_BORDER: COLORREF = rgb(59, 80, 100);
+const COL_BORDER_SUBTLE: COLORREF = rgb(38, 57, 76);
+const COL_TEXT_PRIMARY: COLORREF = rgb(244, 247, 251);
+const COL_TEXT_SECONDARY: COLORREF = rgb(196, 210, 223);
+const COL_TEXT_MUTED: COLORREF = rgb(165, 185, 203);
+const COL_ACCENT_PLAY: COLORREF = rgb(173, 226, 100);
+const COL_ACCENT_PLAY_HOVER: COLORREF = rgb(193, 238, 133);
+const COL_ACCENT_PLAY_PRESS: COLORREF = rgb(154, 207, 83);
+const COL_ACCENT_BLUE: COLORREF = rgb(149, 198, 240);
+const COL_STATUS_OK: COLORREF = rgb(138, 220, 171);
+const COL_STATUS_WARN: COLORREF = rgb(255, 202, 114);
+const COL_STATUS_DANGER: COLORREF = rgb(255, 149, 135);
+const COL_STATUS_DANGER_HOVER: COLORREF = rgb(255, 173, 158);
+
+#[path = "cover.rs"]
+mod cover;
 
 const DWMWA_BORDER_COLOR_ATTR: u32 = 34;
 const DWMWA_CAPTION_COLOR_ATTR: u32 = 35;
@@ -935,34 +935,46 @@ unsafe fn draw_brand_mark(hdc: *mut core::ffi::c_void, icon: HICON, x: i32, y: i
         }
         return;
     }
-    let box_r = mk_rect(x, y, size, size);
-    unsafe {
-        draw_flat_box(hdc, &box_r, COL_BG_INSET, COL_BORDER);
-        let bar = mk_rect(x + 1, y + 1, size - 2, (size / 7).max(2));
-        fill_solid(hdc, &bar, COL_ACCENT_BRAND);
-        let pts = [
-            POINT {
-                x: x + size / 2,
-                y: y + size / 4,
-            },
-            POINT {
-                x: x + (size * 3) / 4,
-                y: y + (size * 4) / 5,
-            },
-            POINT {
-                x: x + size / 4,
-                y: y + (size * 4) / 5,
-            },
-        ];
-        let br = CreateSolidBrush(COL_TEXT_PRIMARY);
-        let pen = CreatePen(PS_SOLID, 1, COL_TEXT_PRIMARY);
-        let old_b = SelectObject(hdc, br);
-        let old_p = SelectObject(hdc, pen);
-        Polygon(hdc, pts.as_ptr(), 3);
-        SelectObject(hdc, old_b);
-        SelectObject(hdc, old_p);
-        DeleteObject(br);
-        DeleteObject(pen);
+    // The test executable and unpackaged builds may not carry the icon.
+    // These are the six folds of assets/americasm-logo.svg in its 256px viewBox.
+    for (color, points) in [
+        (rgb(67, 108, 18), &[(148, 44), (126, 96), (138, 122)][..]),
+        (
+            COL_ACCENT_PLAY,
+            &[(148, 44), (182, 122), (138, 122), (126, 96)],
+        ),
+        (
+            rgb(220, 226, 232),
+            &[(82, 212), (104, 158), (144, 136), (156, 168)],
+        ),
+        (rgb(181, 192, 204), &[(82, 212), (104, 158), (112, 174)]),
+        (
+            COL_TEXT_PRIMARY,
+            &[(144, 136), (196, 154), (218, 212), (174, 212), (156, 168)],
+        ),
+        (
+            COL_TEXT_PRIMARY,
+            &[(38, 212), (108, 44), (148, 44), (82, 212)],
+        ),
+    ] {
+        let mut scaled = [POINT { x: 0, y: 0 }; 5];
+        for (pt, (px, py)) in scaled.iter_mut().zip(points) {
+            *pt = POINT {
+                x: x + (px * size + 128) / 256,
+                y: y + (py * size + 128) / 256,
+            };
+        }
+        unsafe {
+            let brush = CreateSolidBrush(color);
+            let pen = CreatePen(PS_SOLID, 1, color);
+            let old_b = SelectObject(hdc, brush);
+            let old_p = SelectObject(hdc, pen);
+            Polygon(hdc, scaled.as_ptr(), points.len() as i32);
+            SelectObject(hdc, old_b);
+            SelectObject(hdc, old_p);
+            DeleteObject(brush);
+            DeleteObject(pen);
+        }
     }
 }
 
@@ -1018,7 +1030,7 @@ unsafe fn paint_button(
                 } else {
                     COL_ACCENT_PLAY
                 };
-                (Some(f), f, COL_TEXT_PRIMARY)
+                (Some(f), f, COL_BG_INSET)
             }
             BtnKind::Danger => {
                 let f = if st.hovered || st.pressed {
@@ -1026,7 +1038,7 @@ unsafe fn paint_button(
                 } else {
                     COL_STATUS_DANGER
                 };
-                (Some(f), f, COL_TEXT_PRIMARY)
+                (Some(f), f, COL_BG_INSET)
             }
             BtnKind::Secondary => {
                 let f = if st.pressed {
@@ -1946,7 +1958,7 @@ impl WizardWindowState {
                     );
                 } else if is_cur && failed {
                     draw_flat_box(hdc, &r, COL_STATUS_DANGER, COL_STATUS_DANGER);
-                    draw_text(hdc, self.fonts.body_bold, COL_TEXT_PRIMARY, "!", r, center);
+                    draw_text(hdc, self.fonts.body_bold, COL_BG_INSET, "!", r, center);
                 } else if is_cur {
                     draw_flat_box(hdc, &r, COL_ACCENT_BLUE, COL_ACCENT_BLUE);
                     draw_text(
@@ -2041,7 +2053,7 @@ impl WizardWindowState {
                 hdc,
                 self.fonts.micro,
                 COL_TEXT_MUTED,
-                "GAME FOLDER",
+                "Game folder",
                 mk_rect(inner_l, r.top + self.s(12), text_w, self.s(14)),
                 DT_LEFT | DT_SINGLELINE,
             );
@@ -2127,7 +2139,7 @@ impl WizardWindowState {
                     hdc,
                     self.fonts.micro,
                     COL_TEXT_MUTED,
-                    "WHAT DO YOU WANT TO DO?",
+                    "Manage installation",
                     mk_rect(pad, sec_y, cw, self.s(14)),
                     DT_LEFT | DT_SINGLELINE,
                 );
@@ -2245,10 +2257,20 @@ impl WizardWindowState {
                     hdc,
                     self.fonts.micro,
                     COL_TEXT_MUTED,
-                    "OPTIONS",
+                    "Installation options",
                     mk_rect(pad, sec_y, cw, self.s(14)),
                     DT_LEFT | DT_SINGLELINE,
                 );
+                let art = mk_rect(w - pad - self.s(278), sec_y, self.s(278), self.s(124));
+                if !cover::draw(hdc, art) {
+                    draw_brand_mark(
+                        hdc,
+                        self.icon_small,
+                        art.left + self.s(91),
+                        art.top + self.s(14),
+                        self.s(96),
+                    );
+                }
                 let rows = [
                     (
                         ControlId::OptDesktop,
@@ -3718,9 +3740,20 @@ impl SplashState {
                 if failed {
                     COL_STATUS_DANGER
                 } else {
-                    COL_ACCENT_BRAND
+                    COL_ACCENT_PLAY
                 },
             );
+            // Keep the full width for recovery actions and multi-line notices.
+            let w = if !failed && self.note.is_none() && !self.watching {
+                let edge = w - self.s(172);
+                if cover::draw(hdc, mk_rect(edge, 1, w - edge - 1, h - 2)) {
+                    edge
+                } else {
+                    w
+                }
+            } else {
+                w
+            };
             draw_brand_mark(hdc, self.icon, pad, self.s(24), self.s(32));
             let text_x = pad + self.s(44);
             draw_text(
@@ -3811,7 +3844,7 @@ impl SplashState {
                     fill_solid(
                         hdc,
                         &mk_rect(bar.left + 1, bar.top + 1, fill_w, bar.bottom - bar.top - 2),
-                        COL_ACCENT_BLUE,
+                        COL_ACCENT_PLAY,
                     );
                 }
                 // While the game starts, Close leaves it running and closes this window.
@@ -4348,14 +4381,14 @@ impl HubWindowState {
         let tabs_y = self.s(HUB_HEADER_H) + self.s(16);
         let search_w = self.s(188);
         let search = mk_rect(w - pad - search_w, tabs_y, search_w, self.s(34));
-        let list_top = tabs_y + self.s(34) + self.s(12);
+        let list_top = tabs_y + self.s(34) + self.s(28);
         let list = mk_rect(
             pad,
             list_top,
             w - pad * 2,
             self.s(HUB_ROW_H) * HUB_VISIBLE_ROWS as i32 + 2,
         );
-        let addr_label_y = list.bottom + self.s(18);
+        let addr_label_y = list.bottom + self.s(12);
         let series_w = self.s(170);
         let addr = mk_rect(
             pad,
@@ -4929,35 +4962,6 @@ impl HubWindowState {
         self.hits.push(HubHitRegion { id, rect: r });
     }
 
-    /// Right-aligned value with a small caption under it (players, ping).
-    unsafe fn paint_stat(
-        &self,
-        hdc: *mut core::ffi::c_void,
-        r: RECT,
-        value: &str,
-        color: COLORREF,
-        caption: &str,
-    ) {
-        unsafe {
-            draw_text(
-                hdc,
-                self.fonts.body_bold,
-                color,
-                value,
-                mk_rect(r.left, r.top + self.s(5), r.right - r.left, self.s(18)),
-                DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
-            );
-            draw_text(
-                hdc,
-                self.fonts.micro,
-                COL_TEXT_MUTED,
-                caption,
-                mk_rect(r.left, r.top + self.s(24), r.right - r.left, self.s(14)),
-                DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
-            );
-        }
-    }
-
     unsafe fn edit_frame(
         &self,
         hdc: *mut core::ffi::c_void,
@@ -5007,10 +5011,10 @@ impl HubWindowState {
             let text_w = refresh_r.left - text_x - self.s(12);
             draw_text(
                 hdc,
-                self.fonts.section,
+                self.fonts.title,
                 COL_TEXT_PRIMARY,
                 "Quick Play",
-                mk_rect(text_x, self.s(13), text_w, self.s(22)),
+                mk_rect(text_x, self.s(6), text_w, self.s(28)),
                 single,
             );
             let sub = match &self.target_dir {
@@ -5094,7 +5098,7 @@ impl HubWindowState {
                             tw - self.s(14),
                             self.s(2),
                         ),
-                        COL_ACCENT_BLUE,
+                        COL_ACCENT_PLAY,
                     );
                 }
                 if self.is_focused(id) {
@@ -5161,7 +5165,29 @@ impl HubWindowState {
             } else {
                 let scrollable = total > HUB_VISIBLE_ROWS;
                 let sb_w = if scrollable { self.s(12) } else { 0 };
-                let entries = self.filtered_entries.clone();
+                let stat_w = self.s(84);
+                let ping_x = l.list.right - 1 - sb_w - self.s(14) - stat_w;
+                let players_x = ping_x - self.s(8) - stat_w;
+                let mode_x = players_x - self.s(134);
+                let server_x = l.list.left + 1 + self.s(8) + self.s(30) + self.s(8);
+                let name_w = mode_x - server_x - self.s(12);
+                let numeric = DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS;
+                for (title, left, width, flags) in [
+                    ("Server", server_x, name_w, single),
+                    ("Mode", mode_x, players_x - mode_x, single),
+                    ("Players", players_x, stat_w, numeric),
+                    ("Ping", ping_x, stat_w, numeric),
+                ] {
+                    draw_text(
+                        hdc,
+                        self.fonts.small,
+                        COL_TEXT_MUTED,
+                        title,
+                        mk_rect(left, l.list.top - self.s(25), width, self.s(22)),
+                        flags,
+                    );
+                }
+                let entries = &self.filtered_entries;
                 let end = (self.scroll + HUB_VISIBLE_ROWS).min(total);
                 for (vis, idx) in (self.scroll..end).enumerate() {
                     let e = &entries[idx];
@@ -5194,7 +5220,7 @@ impl HubWindowState {
                         fill_solid(
                             hdc,
                             &mk_rect(row.left, row.top, self.s(3), row_h),
-                            COL_ACCENT_BLUE,
+                            COL_ACCENT_PLAY,
                         );
                     }
 
@@ -5219,20 +5245,29 @@ impl HubWindowState {
                         DT_CENTER | DT_VCENTER | DT_SINGLELINE,
                     );
 
-                    let stat_w = self.s(84);
-                    let ping_r = mk_rect(row.right - self.s(14) - stat_w, row.top, stat_w, row_h);
-                    let players_r =
-                        mk_rect(ping_r.left - self.s(8) - stat_w, row.top, stat_w, row_h);
-                    let name_x = star.right + self.s(8);
-                    let name_w = players_r.left - self.s(12) - name_x;
-                    if e.name.trim().is_empty() && e.gamemode.is_empty() {
+                    let ping_r = mk_rect(ping_x, row.top, stat_w, row_h);
+                    let players_r = mk_rect(players_x, row.top, stat_w, row_h);
+                    let mode_r = mk_rect(mode_x, row.top, players_x - mode_x - self.s(8), row_h);
+                    draw_text(
+                        hdc,
+                        self.fonts.body,
+                        COL_TEXT_SECONDARY,
+                        if e.gamemode.is_empty() {
+                            "—"
+                        } else {
+                            &e.gamemode
+                        },
+                        mode_r,
+                        single | DT_END_ELLIPSIS,
+                    );
+                    if e.name.trim().is_empty() {
                         // No name saved yet: the address alone, on one line.
                         draw_text(
                             hdc,
                             self.fonts.mono,
                             COL_TEXT_PRIMARY,
                             &e.endpoint,
-                            mk_rect(name_x, row.top, name_w, row_h),
+                            mk_rect(server_x, row.top, name_w, row_h),
                             single | DT_END_ELLIPSIS,
                         );
                     } else {
@@ -5241,19 +5276,15 @@ impl HubWindowState {
                             self.fonts.body_bold,
                             COL_TEXT_PRIMARY,
                             e.display_name(),
-                            mk_rect(name_x, row.top + self.s(5), name_w, self.s(18)),
+                            mk_rect(server_x, row.top + self.s(5), name_w, self.s(18)),
                             single | DT_END_ELLIPSIS,
                         );
                         draw_text(
                             hdc,
                             self.fonts.mono,
                             COL_TEXT_MUTED,
-                            &if e.gamemode.is_empty() {
-                                e.endpoint.clone()
-                            } else {
-                                format!("{}  /  {}", e.endpoint, e.gamemode)
-                            },
-                            mk_rect(name_x, row.top + self.s(23), name_w, self.s(16)),
+                            &e.endpoint,
+                            mk_rect(server_x, row.top + self.s(23), name_w, self.s(16)),
                             single | DT_END_ELLIPSIS,
                         );
                     }
@@ -5262,12 +5293,14 @@ impl HubWindowState {
                         Some((cur, max)) => (format!("{cur}/{max}"), COL_TEXT_PRIMARY),
                         None => ("—".to_owned(), COL_TEXT_MUTED),
                     };
-                    let caption = if e.listed && e.ping_ms.is_none() {
-                        "LISTED"
-                    } else {
-                        "PLAYERS"
-                    };
-                    self.paint_stat(hdc, players_r, &players, players_col, caption);
+                    draw_text(
+                        hdc,
+                        self.fonts.body_bold,
+                        players_col,
+                        &players,
+                        players_r,
+                        numeric,
+                    );
                     let (ping, ping_col) = match (e.online, e.ping_ms) {
                         (Some(true), Some(ms)) => (
                             format!("{ms} ms"),
@@ -5280,9 +5313,10 @@ impl HubWindowState {
                             },
                         ),
                         (Some(false), _) => ("No reply".to_owned(), COL_TEXT_MUTED),
+                        _ if e.listed => ("Listed".to_owned(), COL_TEXT_MUTED),
                         _ => ("—".to_owned(), COL_TEXT_MUTED),
                     };
-                    self.paint_stat(hdc, ping_r, &ping, ping_col, "PING");
+                    draw_text(hdc, self.fonts.body_bold, ping_col, &ping, ping_r, numeric);
 
                     self.hits.push(HubHitRegion {
                         id: HubControlId::RowSelect(idx),
@@ -5320,7 +5354,7 @@ impl HubWindowState {
                 hdc,
                 self.fonts.micro,
                 COL_TEXT_MUTED,
-                "SERVER ADDRESS",
+                "Direct connect",
                 mk_rect(pad, l.addr_label_y, self.s(300), self.s(14)),
                 DT_LEFT | DT_SINGLELINE,
             );

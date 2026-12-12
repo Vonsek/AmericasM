@@ -1,10 +1,10 @@
 # FiveM readiness
 
-AmericasM runs any kind of server: freeroam, racing, drift, minigames, deathmatch or roleplay. Roleplay is an optional pack, not the default. This page lists which FiveM-style server features work today, how they work here, and what is still missing.
+Check the features your scripts use before moving a live server. You can run a race, a freeroam server or a minigame without the optional roleplay resources.
 
-Everything here is a clean-room implementation of the public FiveM resource API: names and behaviour match what scripts expect, the code and text are our own.
+AmericasM implements the public FiveM resource API independently. Some functions have different behavior or cover only part of the original API.
 
-Status key: **Works** = drop-in for typical scripts. **Partial** = works with the noted limits. **Missing** = not available yet.
+**Works** means typical scripts can use the feature as written. **Partial** means the limits below apply. **Missing** means there is no implementation yet.
 
 ---
 
@@ -39,7 +39,7 @@ Drop a FiveM-style resource folder into `resources/`. On start the server reads 
 - `ox_lib` maps to `americasm-lib`, `es_extended` and `qb-core` map to the framework bridge.
 - Anything the converter cannot carry over is listed as a note with its line number, so you know what to change by hand.
 
-To convert ahead of time (for review or version control):
+To review the conversion or commit it to version control, run the converter yourself.
 
 ```powershell
 americasm-cli import-fivem .\resources
@@ -58,9 +58,9 @@ americasm-cli import-fivem .\resources
    <script src="https://americasm-nui.local/americasm-compat-fivem/nui/fivem-nui.js"></script>
    ```
 
-5. Check it with `americasm-cli validate resources` and `americasm-cli test resources/my-script`. Your pages may use any style, gradients included; only security findings (inline scripts or connections to other sites) fail the check.
+5. Run `americasm-cli validate resources` and `americasm-cli test resources/my-script`. Your pages can use their own style. The validator still checks for issues such as inline scripts and connections to other sites.
 
-A complete small example lives in [`docs/examples/fivem-style-resource`](examples/fivem-style-resource/).
+For a small working example, see the [FiveM-style resource](examples/fivem-style-resource/).
 
 ---
 

@@ -21,7 +21,7 @@ html,
 body {
   width: 100%;
   height: 100%;
-  background-color: var(--ls-bg);
+  background-color: transparent;
   color: var(--ls-text);
   font-family: "Outfit", "Segoe UI", system-ui, sans-serif;
   font-size: 14px;
@@ -45,11 +45,13 @@ body {
 
 .ls-card {
   width: 100%;
-  max-width: 780px;
+  max-width: 900px;
+  max-height: 100%;
+  overflow-wrap: anywhere;
   background-color: var(--ls-surface);
   border: 1px solid var(--ls-border);
-  border-radius: 4px;
-  overflow: hidden;
+  border-radius: 6px;
+  overflow: auto;
   display: flex;
   flex-direction: column;
 }
@@ -60,6 +62,8 @@ body {
   background-color: var(--ls-accent);
 }
 
+.ls-card > * { flex-shrink: 0; }
+.ls-head > div, .ls-panel, .ls-links { min-width: 0; }
 .ls-head {
   padding: 22px 24px 16px;
   display: flex;
@@ -128,16 +132,15 @@ body {
 }
 
 .ls-bar-fill {
-  width: 18%;
+  width: 0;
   height: 100%;
   background-color: var(--ls-accent);
-  transition: width 160ms linear;
 }
 
 .ls-body-grid {
   padding: 0 24px 18px;
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
   gap: 14px;
 }
 
@@ -199,8 +202,21 @@ body {
   border-radius: 3px;
 }
 
-.ls-proto-badge {
-  font-family: "Consolas", ui-monospace, monospace;
-  font-size: 11px;
-  color: var(--ls-muted);
+@media (max-height: 620px), (max-width: 680px) {
+  .ls-root { padding: 12px; }
+  .ls-head, .ls-progress-block, .ls-foot { padding: 10px 16px; }
+  .ls-body-grid { padding: 0 16px 10px; gap: 8px; }
+  .ls-title { font-size: 19px; }
+  .ls-panel { padding: 8px 10px; }
+  .ls-rules-list { gap: 2px; }
+  .ls-bar-track { height: 8px; }
+  .ls-head { flex-wrap: wrap; gap: 4px; }
+}
+
+@media (max-width: 680px) {
+  .ls-body-grid { grid-template-columns: minmax(0, 1fr); }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .ls-bar-fill { transition: width 160ms linear; }
 }
