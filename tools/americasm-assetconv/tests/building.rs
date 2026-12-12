@@ -147,6 +147,27 @@ fn converts_real_layout_with_embedded_and_external_mips() {
                 > 16
         );
     }
+    let bytes = fs::read(dir.join("out/test_prop.zdr")).unwrap();
+    let container =
+        americasm_assetconv::rsc::header::Rsc8Container::from_rsc8_bytes(&bytes).unwrap();
+    let draw = americasm_assetconv::model::drawable::Drawable::parse(
+        &container.sys,
+        container.gfx.len(),
+        0,
+    )
+    .unwrap();
+    let geom = &draw.lods[0].models[0].geometries[0];
+    let cluster = &container.gfx[geom.ib_gfx_offset + 12..][..16];
+    // Unit right triangle. A zero radius silently removes the entire mesh on screen.
+    let radius = u16::from_le_bytes(cluster[2..4].try_into().unwrap());
+    assert!(
+        (0x39a9..=0x3a00).contains(&radius),
+        "bad visibility radius {radius:#x}"
+    );
+    let center_xy = u32::from_le_bytes(cluster[8..12].try_into().unwrap());
+    let center_z = u32::from_le_bytes(cluster[12..16].try_into().unwrap());
+    assert_eq!(center_xy & 0x00ff_ffff, 0x0080_8808);
+    assert_eq!(center_z & 0xfff, 0x800);
     let report = String::from_utf8(result.stdout).unwrap();
     assert!(
         report.contains("meshes=1 vertices=3 triangles=1"),
