@@ -642,3 +642,35 @@ fn embedded_textures_are_scoped_to_the_selected_dictionary_member() {
     assert_eq!(samples, [21, 88]);
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn terrain_base_layer_uses_uv_zero_and_no_fake_tangent() {
+    use americasm_assetconv::{building::read_static, rsc7::decode};
+    for (flags, stride, channels) in [(0x1d9, 52usize, 6), (0xfd9, 76, 9)] {
+        let mut d = triangle();
+        sys(&mut d, 752, 2136);
+        for at in [632, 672, 688] {
+            sys(&mut d, at, 2208);
+        }
+        d.copy_within(960..966, 2136);
+        for i in (0..3).rev() {
+            let from = 800 + 36 * i;
+            let to = 2208 + stride * i;
+            d.copy_within(from..from + 36, to);
+            for j in (36..stride).step_by(4) {
+                set(&mut d, to + j, 42f32.to_bits());
+            }
+        }
+        let size = u32::try_from(stride).unwrap();
+        set(&mut d, 664, size);
+        set(&mut d, 768, flags);
+        set(&mut d, 772, size | (channels << 24));
+        set(&mut d, 1232, joaat_lower("TextureSampler_layer0"));
+        let src = decode(&resource(165, d), 165).unwrap();
+        let part = read_static(&src, None).unwrap();
+        assert_eq!(part.materials[1].diffuse, "wall");
+        let v = &part.meshes[0].vertices;
+        assert_eq!(v.uvs[0], [[-5.25, 0.75]; 3]);
+        assert!(v.tangents.is_empty());
+    }
+}

@@ -118,10 +118,12 @@ fn geometry(
     let ib = r.segment(pointer(g, 56)?, 24)?;
     let decl = r.segment(pointer(vb, 48)?, 16)?;
     let stride = half(vb, 8)?;
-    // Position, normal, packed RGBA, float2 UV0 and optional float4 tangent.
+    // Position, normal, packed RGBA, float2 UV0. Terrain appends extra
+    // UV channels, which must not be interpreted as a tangent at stride 52.
+    let layout = word(decl, 0)?;
     if !matches!(
-        (word(decl, 0)?, stride, decl[7]),
-        (0x59, 36, 4) | (0x4059, 52, 5)
+        (layout, stride, decl[7]),
+        (0x59, 36, 4) | (0x4059, 52, 5) | (0x1d9,52,6) | (0xfd9,76,9)
     ) || half(decl, 4)? != stride
         || word(decl, 8)? != 0x55996996
         // The final nibble encodes channel 15. Neither accepted layout uses it.
@@ -158,7 +160,7 @@ fn geometry(
         } else {
             return Err("non-finite UV coordinate".into());
         }
-        if stride == 52 {
+        if layout == 0x4059 {
             tangents.push(floats(row, 36)?)
         }
     }
@@ -262,7 +264,8 @@ pub(super) fn read_with_policy(
             let object = drawable.segment(pointer(params, 16 * i + 8)?, 48)?;
             let name = drawable.name(pointer(object, 40)?)?;
             let role = word(params, hash_offset + i * 4)?;
-            if role == joaat_lower("DiffuseSampler") {
+            if role == joaat_lower("DiffuseSampler") || role == joaat_lower("TextureSampler_layer0")
+            {
                 if diffuse.replace(name).is_some() {
                     return Err("multiple diffuse samplers".into());
                 }
