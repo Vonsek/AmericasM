@@ -99,6 +99,10 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     init: bool,
 
+    /// Select a starter for a new config (rp-starter, freeroam, blank-sandbox or custom).
+    #[arg(long, requires = "init")]
+    preset: Option<WorldPreset>,
+
     /// Never prompt on stdin (generate safe default `server.toml` + `admin_token.txt` automatically).
     #[arg(long, default_value_t = false)]
     non_interactive: bool,
@@ -496,6 +500,9 @@ fn read_secret_file(path: &Path) -> io::Result<String> {
 fn run_init_setup(cli: &Cli) -> Result<()> {
     let interactive = !cli.non_interactive && io::stdin().is_terminal();
     let mut setup = SetupWizardConfig::default();
+    if let Some(preset) = cli.preset {
+        setup.preset = preset;
+    }
     if let Some(ref name) = cli.name {
         setup.name = name.clone();
     }
@@ -573,8 +580,15 @@ fn run_init_setup(cli: &Cli) -> Result<()> {
     }
 
     let toml_text = render_server_toml(&setup);
-    std::fs::write(&cli.config, toml_text)
-        .with_context(|| format!("failed to write {}", cli.config.display()))?;
+    if cli.preset.is_some() {
+        let mut file = std::fs::File::create_new(&cli.config)
+            .with_context(|| format!("--preset needs a new config path: {}", cli.config.display()))?;
+        file.write_all(toml_text.as_bytes())
+            .with_context(|| format!("failed to write {}", cli.config.display()))?;
+    } else {
+        std::fs::write(&cli.config, toml_text)
+            .with_context(|| format!("failed to write {}", cli.config.display()))?;
+    }
     let token_path = cli
         .config
         .parent()

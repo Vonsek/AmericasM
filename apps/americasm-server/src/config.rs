@@ -106,6 +106,31 @@ pub enum WorldPreset {
     Custom,
 }
 
+impl WorldPreset {
+    /// First-run choices only. Never reinterpret an owner's existing enabled_resources list.
+    pub fn starter_resources(self) -> Vec<&'static str> {
+        ALL_BUNDLED_RESOURCES
+            .iter()
+            .copied()
+            .filter(|&name| match self {
+                Self::BlankSandbox => false,
+                Self::Custom => true,
+                Self::RpStarter => name != "americasm-freeroam-template",
+                Self::Freeroam => !matches!(
+                    name,
+                    "americasm-character-creator"
+                        | "americasm-economy"
+                        | "americasm-shops"
+                        | "americasm-inventory"
+                        | "americasm-jobs-starter"
+                        | "americasm-garage"
+                        | "americasm-death-respawn"
+                ),
+            })
+            .collect()
+    }
+}
+
 impl fmt::Display for WorldPreset {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -419,12 +444,8 @@ pub fn render_server_toml(setup: &SetupWizardConfig) -> String {
     } else {
         "high"
     };
-    let enabled_resources: &[&str] = match setup.preset {
-        WorldPreset::RpStarter | WorldPreset::Freeroam | WorldPreset::Custom => {
-            ALL_BUNDLED_RESOURCES
-        }
-        WorldPreset::BlankSandbox => &[],
-    };
+    let enabled_resources = setup.preset.starter_resources();
+    let economy = matches!(setup.preset, WorldPreset::RpStarter | WorldPreset::Custom);
     let whitelist_enabled = setup.visibility == ServerVisibility::PublicWhitelisted;
     let res_list = if enabled_resources.is_empty() {
         "[]".to_owned()
@@ -473,7 +494,9 @@ weather = "CLEAR"
 time_hour = 12
 time_minute = 0
 freeze_clock = false
-enable_economy = true
+enable_economy = {economy}
+# Keep server ownership checks independent of the optional roleplay scripts.
+disable_sp_economy = true
 enable_voice = true
 
 [resources]
