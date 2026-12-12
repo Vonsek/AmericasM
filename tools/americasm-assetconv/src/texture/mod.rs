@@ -167,6 +167,7 @@ mod tests {
                 })
                 .unwrap();
 
+            let original_ptr = raw_pool.as_ptr();
             let parsed = TtpfPool::parse(raw_pool).unwrap();
             assert_eq!(parsed.len(), 5);
             // Verify keys strictly sorted ascending
@@ -180,6 +181,8 @@ mod tests {
                 parsed.decode_by_key(k_rgba).unwrap().mips,
                 expected_rgba_mips
             );
+            let recovered = parsed.into_bytes();
+            assert_eq!(recovered.as_ptr(), original_ptr);
         }
     }
 

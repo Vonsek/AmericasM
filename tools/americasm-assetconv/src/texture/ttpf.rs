@@ -211,6 +211,11 @@ pub struct TtpfPool {
 }
 
 impl TtpfPool {
+    /// Recover the original pool allocation after verification.
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.raw_bytes
+    }
+
     /// Open and parse a `.ttpf` file from disk.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, TextureError> {
         let bytes = fs::read(path)?;
@@ -602,7 +607,7 @@ impl TtpfPoolBuilder {
         let mut keys = Vec::with_capacity(tex_count);
         let mut tiled_data = Vec::new();
 
-        for tex in &self.textures {
+        for tex in self.textures {
             let tile_mode = tex
                 .tile_mode
                 .unwrap_or_else(|| choose_tile_mode(tex.width, tex.height, tex.format));
@@ -653,17 +658,18 @@ impl TtpfPoolBuilder {
         }
 
         // Split texture data into virtual chunks and compress (or store raw).
-        let mut data_chunks: Vec<(u64, ChunkCodec, Vec<u8>)> = Vec::new();
+        use std::borrow::Cow;
+        let mut data_chunks = Vec::new();
         let mut v_off = etpf_virt_size as u64;
         for slice in tiled_data.chunks(options.chunk_virtual_bytes) {
             let (codec, payload) = match options.codec {
-                ChunkCodec::Raw => (ChunkCodec::Raw, slice.to_vec()),
+                ChunkCodec::Raw => (ChunkCodec::Raw, Cow::Borrowed(slice)),
                 ChunkCodec::Zlib => {
                     let compressed = zlib_compress(slice);
                     if compressed.len() < slice.len() {
-                        (ChunkCodec::Zlib, compressed)
+                        (ChunkCodec::Zlib, Cow::Owned(compressed))
                     } else {
-                        (ChunkCodec::Raw, slice.to_vec())
+                        (ChunkCodec::Raw, Cow::Borrowed(slice))
                     }
                 }
                 ChunkCodec::BcPack(c) => return Err(TextureError::UnsupportedCodec(c)),
