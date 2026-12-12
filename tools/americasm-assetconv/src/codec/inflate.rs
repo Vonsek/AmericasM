@@ -76,7 +76,11 @@ impl<'a> BitReader<'a> {
 const MAX_BITS: usize = 15;
 const MAX_INFLATE_BYTES: usize = 256 * 1024 * 1024;
 
+const PREFIX_BITS: usize = 9;
+const PREFIX_COUNT: usize = 1 << PREFIX_BITS;
+
 struct HuffmanTable {
+    prefixes: [(u16, u8); PREFIX_COUNT],
     counts: [u16; MAX_BITS + 1],
     symbols: Vec<u16>,
     max_len: usize,
@@ -129,7 +133,24 @@ impl HuffmanTable {
             }
         }
 
+        // The bit reader presents the first bit in the least significant
+        // position. Replicate short codes across all unused prefix bits.
+        let mut prefixes = [(0, 0); PREFIX_COUNT];
+        let mut code = 0usize;
+        let mut index = 0;
+        for (len, &count) in counts.iter().enumerate().take(PREFIX_BITS + 1).skip(1) {
+            for _ in 0..count {
+                let key = code.reverse_bits() >> (usize::BITS as usize - len);
+                for slot in prefixes[key..].iter_mut().step_by(1 << len) {
+                    *slot = (symbols[index], len as u8);
+                }
+                index += 1;
+                code += 1;
+            }
+            code <<= 1;
+        }
         Ok(Self {
+            prefixes,
             counts,
             symbols,
             max_len,
@@ -137,6 +158,18 @@ impl HuffmanTable {
     }
 
     fn decode(&self, br: &mut BitReader<'_>) -> Result<u16, CodecError> {
+        br.fill(PREFIX_BITS as u32);
+        let (symbol, bits) = self.prefixes[br.bit_buf as usize & (PREFIX_COUNT - 1)];
+        let bits = u32::from(bits);
+        if bits != 0 && br.bit_count >= bits {
+            br.bit_buf >>= bits;
+            br.bit_count -= bits;
+            return Ok(symbol);
+        }
+        self.decode_bitwise(br)
+    }
+
+    fn decode_bitwise(&self, br: &mut BitReader<'_>) -> Result<u16, CodecError> {
         let mut code: i32 = 0;
         let mut first: i32 = 0;
         let mut index: i32 = 0;
@@ -423,4 +456,33 @@ pub fn zlib_decompress_with_consumed(input: &[u8]) -> Result<(Vec<u8>, usize), C
 /// Decompress RFC 1950 zlib stream.
 pub fn zlib_decompress(input: &[u8]) -> Result<Vec<u8>, CodecError> {
     Ok(zlib_decompress_with_consumed(input)?.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn short_codes_match_bitwise_decoder_even_at_eof() {
+        let (lit, dist) = fixed_tables();
+        let long =
+            HuffmanTable::from_lengths(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 15])
+                .unwrap();
+        for table in [&lit, &dist, &long] {
+            for word in 0..=u16::MAX {
+                let bytes = word.to_le_bytes();
+                for data in [&bytes[..], &bytes[..1]] {
+                    let mut fast = BitReader::new(data);
+                    let mut slow = BitReader::new(data);
+                    assert_eq!(
+                        table.decode(&mut fast).ok(),
+                        table.decode_bitwise(&mut slow).ok()
+                    );
+                    assert_eq!(
+                        fast.byte_pos * 8 - fast.bit_count as usize,
+                        slow.byte_pos * 8 - slow.bit_count as usize
+                    );
+                }
+            }
+        }
+    }
 }
