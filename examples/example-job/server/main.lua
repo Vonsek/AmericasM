@@ -22,7 +22,7 @@ AddEventHandler("example_job:start", function()
     local src = source
     if onDuty[src] then
         local stop = CourierConfig.stops[onDuty[src].stopIdx]
-        TriggerClientEvent("example_job:notify", src, "Already on duty. Next drop-off: " .. stop.label)
+        TriggerClientEvent("example_job:notify", src, "Next stop: " .. stop.label)
         return
     end
 
@@ -33,7 +33,7 @@ AddEventHandler("example_job:start", function()
         lastDeliverAt = os.time(),
     }
     TriggerClientEvent("example_job:assignStop", src, stopIdx)
-    TriggerClientEvent("example_job:notify", src, "Courier shift started! Deliver to " .. CourierConfig.stops[stopIdx].label .. ".")
+    TriggerClientEvent("example_job:notify", src, "Deliver to " .. CourierConfig.stops[stopIdx].label .. ".")
 end)
 
 RegisterNetEvent("example_job:deliver")
@@ -47,7 +47,7 @@ AddEventHandler("example_job:deliver", function()
 
     local now = os.time()
     if (now - job.lastDeliverAt) < CourierConfig.cooldownSec then
-        TriggerClientEvent("example_job:notify", src, "Please wait a few seconds before the next delivery.")
+        TriggerClientEvent("example_job:notify", src, "Please wait before delivering again.")
         return
     end
 
@@ -79,7 +79,7 @@ AddEventHandler("example_job:deliver", function()
     TriggerClientEvent(
         "example_job:notify",
         src,
-        "Delivered! Paid $" .. payout .. " (streak " .. job.streak .. "x). Next: " .. nextStop.label .. "."
+        "Paid $" .. payout .. " (x" .. job.streak .. "). Next: " .. nextStop.label .. "."
     )
 end)
 

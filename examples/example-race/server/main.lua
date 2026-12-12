@@ -30,7 +30,7 @@ AddEventHandler("example_race:start", function()
     }
 
     TriggerClientEvent("example_race:setCheckpoint", src, 1, #RaceTrack.checkpoints)
-    TriggerClientEvent("example_race:notify", src, "Race started: " .. RaceTrack.name .. "! Hit all " .. #RaceTrack.checkpoints .. " checkpoints.")
+    TriggerClientEvent("example_race:notify", src, RaceTrack.name .. ": " .. #RaceTrack.checkpoints .. " checkpoints.")
 end)
 
 RegisterNetEvent("example_race:cancel")
@@ -89,11 +89,15 @@ AddEventHandler("example_race:getTop", function()
         TriggerClientEvent("example_race:notify", src, "No recorded finishes yet. Run /race start!")
         return
     end
+    -- Four HUD rows are visible. Pair short results, with first place at the top.
     local parts = {}
     for idx, entry in ipairs(leaderboard) do
-        parts[#parts + 1] = "#" .. idx .. " " .. entry.name .. " (" .. entry.seconds .. "s)"
+        parts[idx] = "#" .. idx .. " " .. entry.name .. " (" .. entry.seconds .. "s)"
+        if idx % 2 == 0 or idx == #leaderboard then
+            local first = idx % 2 == 0 and idx - 1 or idx
+            TriggerClientEvent("example_race:notify", src, table.concat(parts, " | ", first, idx))
+        end
     end
-    TriggerClientEvent("example_race:notify", src, "Top Times: " .. table.concat(parts, " | "))
 end)
 
 AddEventHandler("playerDropped", function(playerId)

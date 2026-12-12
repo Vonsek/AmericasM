@@ -21,7 +21,7 @@ RegisterNetEvent("example_dm:join")
 AddEventHandler("example_dm:join", function()
     local src = source
     if participants[src] then
-        TriggerClientEvent("example_dm:notify", src, "You are already inside the Deathmatch arena (bucket " .. DmArena.bucket .. ").")
+        TriggerClientEvent("example_dm:notify", src, "Already in bucket " .. DmArena.bucket .. ".")
         return
     end
 
@@ -45,7 +45,7 @@ AddEventHandler("example_dm:join", function()
     SetPlayerCoords(src, sp.x, sp.y, sp.z)
 
     local total = updateArenaCount()
-    TriggerClientEvent("example_dm:notify", src, "Joined Deathmatch Arena (bucket " .. DmArena.bucket .. "). Players in arena: " .. total)
+    TriggerClientEvent("example_dm:notify", src, "Joined bucket " .. DmArena.bucket .. " | Players: " .. total)
 end)
 
 RegisterNetEvent("example_dm:leave")

@@ -48,7 +48,7 @@ fn scenario(example: &str, client: bool, test: &str) -> mlua::Result<()> {
         function AddBlipForCoord() return 1 end
         function RemoveBlip() end
         function ShowHelpText() end
-        function ShowNotification() end
+        function ShowNotification(msg) toast = msg end
         function GetPlayerRoutingBucket() return bucket or 0 end
         function SetPlayerRoutingBucket(_, id) bucket = id return true end
         function SetStateBag() end
@@ -147,6 +147,7 @@ fn arena_uses_native_death_hook_and_restores_bucket() -> mlua::Result<()> {
         pos = {12,13,14}
         events["example_dm:join"]()
         assert(bucket == DmArena.bucket)
+        assert(#calls[#calls][3] <= 37, calls[#calls][3])
         events.playerDied(7, 0)
         assert(revived)
         events["example_dm:leave"]()
@@ -203,6 +204,10 @@ fn prop_api_receives_an_options_table_and_cleans_up() -> mlua::Result<()> {
         function GetCurrentResourceName() return "example-custom-content" end
         events["example_custom:spawnProps"]()
         assert(active > 0)
+        assert(#calls[#calls][3] <= 31, calls[#calls][3])
+        local initial = active
+        events["example_custom:spawnProps"]()
+        assert(active == initial and #calls[#calls][3] <= 31, calls[#calls][3])
         events.onResourceStop("example-custom-content")
         assert(active == 0)
     "#,
@@ -260,4 +265,66 @@ fn shared_route_avoids_the_motel_interior() -> mlua::Result<()> {
         )?;
     }
     Ok(())
+}
+
+// The shipped overlay clips notifications at 400 px. Keep these English prompts short
+// and check the actual font in game whenever the wording changes.
+#[test]
+fn freeroam_lists_all_destinations_in_one_short_prompt() -> mlua::Result<()> {
+    scenario(
+        "freeroam",
+        true,
+        r#"
+        events.fr_places()
+        assert(#toast <= 48, toast)
+        for key in pairs(FreeroamConfig.presets) do assert(toast:find(key,1,true)) end
+        "#,
+    )
+}
+
+#[test]
+fn courier_always_shows_the_next_stop_after_payment() -> mlua::Result<()> {
+    scenario(
+        "job",
+        false,
+        r#"
+        events["example_job:start"]()
+        for i=1,10 do
+            local stop = CourierConfig.stops[calls[#calls-1][3]]
+            pos = {stop.x,stop.y,stop.z}
+            now = now + 10
+            events["example_job:deliver"]()
+            local nextStop = CourierConfig.stops[calls[#calls-1][3]]
+            local message = calls[#calls][3]
+            assert(message:find(nextStop.label,1,true) and #message <= 38, message)
+        end
+        "#,
+    )
+}
+
+#[test]
+fn race_shows_all_five_times_in_at_most_four_short_toasts() -> mlua::Result<()> {
+    scenario(
+        "race",
+        false,
+        r#"
+        for n=1,5 do
+            events["example_race:start"]()
+            for i,cp in ipairs(RaceTrack.checkpoints) do
+                pos = {cp.x,cp.y,cp.z}
+                now = now + 30
+                events["example_race:reachCheckpoint"](i)
+            end
+        end
+        calls = {}
+        events["example_race:getTop"]()
+        assert(#calls <= 4)
+        local text = ""
+        for _, call in ipairs(calls) do
+            assert(call[2] == source and #call[3] <= 42,call[3])
+            text = text .. call[3]
+        end
+        for n=1,5 do assert(text:find('#'..n,1,true)) end
+        "#,
+    )
 }

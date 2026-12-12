@@ -17,9 +17,9 @@ end, false)
 
 RegisterCommand("fr_places", function()
     local names = {}
-    for key, spot in pairs(FreeroamConfig.presets) do
-        names[#names + 1] = key .. " (" .. spot.label .. ")"
+    for key in pairs(FreeroamConfig.presets) do
+        names[#names + 1] = key
     end
     table.sort(names)
-    ShowNotification("Freeroam presets: " .. table.concat(names, ", "))
+    ShowNotification("/fr_tp " .. table.concat(names, ", "))
 end, false)

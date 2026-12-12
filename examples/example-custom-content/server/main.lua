@@ -22,7 +22,7 @@ AddEventHandler("example_custom:spawnProps", function()
         return
     end
     if #spawnedPropIds > 0 then
-        TriggerClientEvent("example_custom:notify", src, "Custom map props are already spawned (" .. #spawnedPropIds .. " active).")
+        TriggerClientEvent("example_custom:notify", src, "Already active: " .. #spawnedPropIds .. " props.")
         return
     end
 
@@ -34,7 +34,7 @@ AddEventHandler("example_custom:spawnProps", function()
             count = count + 1
         end
     end
-    TriggerClientEvent("example_custom:notify", src, "Requested " .. count .. " map prop(s) from example-custom-content.")
+    TriggerClientEvent("example_custom:notify", src, "Requested " .. count .. " map prop(s).")
 end)
 
 RegisterNetEvent("example_custom:clearProps")
