@@ -1079,7 +1079,16 @@ fn reordered_vehicle_state_is_dropped_by_header_seq() {
     });
     sim_now += tick_dt;
     clients[0].send_vehicle_state(veh([0.0, 0.0, 25.0]));
-    server.step(sim_now);
+    // Loopback UDP is not instant on a busy CI runner: step until the datagram has landed.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        server.step(sim_now);
+        if server.vehicle_pos(NetEntityId(1)).is_some() || Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+        sim_now += tick_dt;
+    }
     assert!(server.vehicle_pos(NetEntityId(1)).is_some());
 
     let p1 = [1.0f32, 0.0, 25.0];
@@ -1092,6 +1101,18 @@ fn reordered_vehicle_state_is_dropped_by_header_seq() {
         .build_unreliable(UnreliableMsg::LocalVehicleState(veh(p2)));
     clients[0].send_packet(&b);
     clients[0].send_packet(&a);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        sim_now += tick_dt;
+        server.step(sim_now);
+        if server.vehicle_pos(NetEntityId(1)) == Some(p2) || Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(server.vehicle_pos(NetEntityId(1)), Some(p2));
+    // The older packet may land a step later: it must still be dropped.
+    std::thread::sleep(Duration::from_millis(20));
     sim_now += tick_dt;
     server.step(sim_now);
     assert_eq!(server.vehicle_pos(NetEntityId(1)), Some(p2));
