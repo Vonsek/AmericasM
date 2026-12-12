@@ -17,3 +17,15 @@ The command walks nested folders. It never launches a game, downloads data or ex
 A missing local match may be a stock reference. Distinguish an absent asset or absent match from an existing file without an archetype, an empty asset name or a conflicting asset type. Names are candidates only. The binary references use 32-bit hashes and collisions are possible. Optional UTF-8 lists accept one candidate per line or `name=value`. Only the name is used. Blank candidates preserve an unresolved hash and its placement count.
 
 The tool refuses to replace existing report files. Use a new output directory for each run. A failed write may leave partial tables, so check the exit code before reading results.
+
+## Offline static building experiment
+
+Use a fresh destination under private scratch storage outside the checkout.
+
+```text
+cargo run --locked --release -p americasm-assetconv -- building test_prop INPUT.ydr INPUT.ytd NEW_DIRECTORY
+```
+
+Reads a PC RSC7 v165 high-detail drawable with 36 or 52 byte vertices, its embedded images and a v13 dictionary. Accepts BC1, BC3, BC4 and BC5. The single-building limits are 128 MiB of linear image blocks, 4096 geometries and one million vertices and triangles each. Writes a standalone ZDR, synthetic ZTYP and raw-chunk TTPF. Before writing, the converter reads all three back to check geometry, material indices, diffuse keys, archetype bounds and every mip. Discard the destination if a filesystem write fails.
+
+Only diffuse keys are bound to the target prop shader. The auxiliary count reports unbound normal and specular references. Lower detail models, collision, runtime registration, rendering and lighting are outside this offline command. Keep inputs and outputs local.

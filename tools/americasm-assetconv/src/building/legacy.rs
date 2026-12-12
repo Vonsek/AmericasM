@@ -1,0 +1,247 @@
+//! Static high-detail subset of the V4 RSC7 importer, using the inventory reader.
+//! A bad pointer, material, declaration or triangle invalidates the whole asset.
+use crate::codec::joaat::joaat_lower;
+use crate::model::{
+    drawable::DrawableMeshInput,
+    geometry::{DecodedVertices, compute_pos_quantisation},
+};
+use crate::rsc7::{Resource, Result, bytes, half, pointer, word};
+use crate::texture::{DxgiFormat, TextureInput, custom_texture_key};
+use crate::textures;
+use std::collections::BTreeMap;
+
+const ROOT: usize = 0x5000_0000;
+
+pub struct Building {
+    pub meshes: Vec<DrawableMeshInput>,
+    pub diffuse: Vec<u64>,
+    pub textures: BTreeMap<String, TextureInput>,
+    pub auxiliary: usize,
+}
+
+fn load_images(
+    pack: &str,
+    r: &Resource,
+    ext: &str,
+    images: &mut BTreeMap<String, TextureInput>,
+    bytes_left: &mut usize,
+) -> Result<()> {
+    for tex in textures::inspect(r, ext)?.textures {
+        *bytes_left = bytes_left
+            .checked_sub(tex.size)
+            .ok_or("building textures exceed 128 MiB")?;
+        let obj = r.segment(tex.address, 120)?;
+        let name = r.name(pointer(obj, 40)?)?;
+        let format = match tex.format {
+            0x31545844 => DxgiFormat::Bc1Unorm,
+            0x35545844 => DxgiFormat::Bc3Unorm,
+            0x31495441 => DxgiFormat::Bc4Unorm,
+            0x32495441 => DxgiFormat::Bc5Unorm,
+            _ => return Err(format!("unsupported building format {:#x}", tex.format)),
+        };
+        let width = tex.width as u32;
+        let height = tex.height as u32;
+        let mut pixels = r.segment(pointer(obj, 112)?, tex.size)?;
+        let mut mips = Vec::new();
+        for level in 0..tex.levels {
+            let len = format
+                .mip_linear_bytes(width >> level, height >> level)
+                .ok_or("bad mip size")?;
+            let (mip, tail) = pixels.split_at_checked(len).ok_or("short mip")?;
+            mips.push(mip.to_vec());
+            pixels = tail;
+        }
+        if !pixels.is_empty() {
+            return Err("unclaimed mip bytes".into());
+        }
+        let input = TextureInput {
+            key: custom_texture_key(pack, &name),
+            width,
+            height,
+            format,
+            mips,
+            tile_mode: None,
+        };
+        if images.insert(name.clone(), input).is_some() {
+            return Err(format!("ambiguous texture {name}"));
+        }
+    }
+    Ok(())
+}
+
+fn floats<const N: usize>(data: &[u8], at: usize) -> Result<[f32; N]> {
+    let mut result = [0.; N];
+    for (i, v) in result.iter_mut().enumerate() {
+        *v = f32::from_le_bytes(bytes(data, at + 4 * i)?);
+        if !v.is_finite() {
+            return Err("non-finite vertex attribute".into());
+        }
+    }
+    Ok(result)
+}
+
+fn geometry(r: &Resource, addr: usize, shader_index: u16) -> Result<DrawableMeshInput> {
+    let g = r.segment(addr, 128)?;
+    let vb = r.segment(pointer(g, 24)?, 56)?;
+    let ib = r.segment(pointer(g, 56)?, 24)?;
+    let decl = r.segment(pointer(vb, 48)?, 16)?;
+    let stride = half(vb, 8)?;
+    // Position, normal, packed RGBA, float2 UV0 and optional float4 tangent.
+    if !matches!(
+        (word(decl, 0)?, stride, decl[7]),
+        (0x59, 36, 4) | (0x4059, 52, 5)
+    ) || half(decl, 4)? != stride
+        || word(decl, 8)? != 0x55996996
+        || word(decl, 12)? != 0x67555555
+    {
+        return Err(format!(
+            "unsupported vertex declaration {:#x}, stride {stride}",
+            word(decl, 0)?
+        ));
+    }
+    let count = word(vb, 24)? as usize;
+    let data = pointer(vb, 16)?;
+    if count == 0 || count != half(g, 96)? || pointer(vb, 32)? != data || pointer(g, 120)? != data {
+        return Err("inconsistent vertex buffer".into());
+    }
+    let mut positions = Vec::new();
+    let mut normals = Vec::new();
+    let mut tangents = Vec::new();
+    let mut colors = Vec::new();
+    let mut uv = Vec::new();
+    for row in r.segment(data, count * stride)?.chunks_exact(stride) {
+        positions.push(floats(row, 0)?);
+        normals.push(floats(row, 12)?);
+        colors.push(bytes(row, 24)?);
+        uv.push(floats(row, 28)?);
+        if stride == 52 {
+            tangents.push(floats(row, 36)?)
+        }
+    }
+    let indices = word(ib, 8)? as usize;
+    if indices == 0
+        || !indices.is_multiple_of(3)
+        || indices != word(g, 88)? as usize
+        || indices / 3 != word(g, 92)? as usize
+        || indices > usize::from(u16::MAX)
+    {
+        return Err("inconsistent or oversized triangle list".into());
+    }
+    let mut triangles = Vec::new();
+    for row in r.segment(pointer(ib, 16)?, indices * 2)?.chunks_exact(6) {
+        let t = [half(row, 0)?, half(row, 2)?, half(row, 4)?];
+        if t.iter().any(|&v| v >= count) {
+            return Err("index outside vertex buffer".into());
+        }
+        triangles.push(t.map(|v| v as u32));
+    }
+    let (pos_bias, pos_scale, thin_axis) = compute_pos_quantisation(&positions);
+    let vertices = DecodedVertices {
+        positions,
+        normals,
+        tangents,
+        uvs: [uv, vec![], vec![], vec![]],
+        colors: [colors, vec![], vec![]],
+        blend_indices: vec![],
+        blend_weights: vec![],
+        second_tangents: vec![],
+        has_slot33: false,
+        pos_bias,
+        pos_scale,
+        thin_axis,
+        uv_scale: 4.,
+    };
+    Ok(DrawableMeshInput {
+        vertices,
+        triangles,
+        shader_index,
+    })
+}
+
+fn pointers<'a>(
+    r: &'a Resource,
+    owner: &[u8],
+    field: usize,
+) -> Result<std::slice::ChunksExact<'a, u8>> {
+    let count = half(owner, field + 8)?;
+    if count == 0 || count > 4096 {
+        return Err("empty or oversized pointer list".into());
+    }
+    Ok(r.segment(pointer(owner, field)?, count * 8)?
+        .chunks_exact(8))
+}
+
+pub fn import(pack: &str, drawable: &Resource, dictionary: &Resource) -> Result<Building> {
+    let mut textures = BTreeMap::new();
+    // Account for aliased pointers too. Small inputs may reference the same buffers many times.
+    let mut budget = 128 * 1024 * 1024;
+    load_images(pack, dictionary, "ytd", &mut textures, &mut budget)?;
+    load_images(pack, drawable, "ydr", &mut textures, &mut budget)?;
+    let root = drawable.segment(ROOT, 96)?;
+    let group = drawable.segment(pointer(root, 16)?, 32)?;
+    let mut diffuse = Vec::new();
+    let mut auxiliary = 0;
+    for shader in pointers(drawable, group, 16)? {
+        let sh = drawable.segment(pointer(shader, 0)?, 24)?;
+        let n = usize::from(sh[16]);
+        let hash_offset = half(sh, 20)?;
+        if hash_offset < 16 * n {
+            return Err("bad shader parameter length".into());
+        }
+        let params = drawable.segment(pointer(sh, 0)?, hash_offset + 4 * n)?;
+        let mut key = None;
+        for i in 0..n {
+            if params[16 * i] != 0 {
+                continue;
+            }
+            let object = drawable.segment(pointer(params, 16 * i + 8)?, 48)?;
+            let name = drawable.name(pointer(object, 40)?)?;
+            let image = textures
+                .get(&name)
+                .ok_or_else(|| format!("missing texture {name}"))?;
+            let role = word(params, hash_offset + i * 4)?;
+            if role == joaat_lower("DiffuseSampler") {
+                if key.replace(image.key).is_some() {
+                    return Err("multiple diffuse samplers".into());
+                }
+            } else if role == joaat_lower("BumpSampler") || role == joaat_lower("SpecSampler") {
+                auxiliary += 1;
+            } else {
+                return Err(format!("unsupported sampler {role:#x}"));
+            }
+        }
+        diffuse.push(key.ok_or("no diffuse sampler")?);
+    }
+    let mut meshes = Vec::new();
+    let mut vertices_left = 1_000_000usize;
+    let mut triangles_left = 1_000_000usize;
+    let lod = drawable.segment(pointer(root, 80)?, 16)?;
+    for model in pointers(drawable, lod, 0)? {
+        let m = drawable.segment(pointer(model, 0)?, 40)?;
+        let geoms = pointers(drawable, m, 8)?;
+        let material_map = drawable.segment(pointer(m, 32)?, 2 * geoms.len())?;
+        for (i, geo) in geoms.enumerate() {
+            let slot = half(material_map, 2 * i)?;
+            if slot >= diffuse.len() {
+                return Err("shader index out of range".into());
+            }
+            if meshes.len() >= 4096 {
+                return Err("too many building geometries".into());
+            }
+            let mesh = geometry(drawable, pointer(geo, 0)?, slot as u16)?;
+            vertices_left = vertices_left
+                .checked_sub(mesh.vertices.positions.len())
+                .ok_or("building vertex budget exceeded")?;
+            triangles_left = triangles_left
+                .checked_sub(mesh.triangles.len())
+                .ok_or("building triangle budget exceeded")?;
+            meshes.push(mesh);
+        }
+    }
+    Ok(Building {
+        meshes,
+        diffuse,
+        textures,
+        auxiliary,
+    })
+}

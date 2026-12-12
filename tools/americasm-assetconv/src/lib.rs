@@ -1,3 +1,4 @@
+pub mod building;
 pub mod codec;
 pub mod inventory;
 mod meta;

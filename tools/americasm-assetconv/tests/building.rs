@@ -1,0 +1,192 @@
+use americasm_assetconv::codec::joaat::joaat_lower;
+use std::{fs, path::Path, process::Command};
+
+fn set(data: &mut [u8], off: usize, value: u32) {
+    data[off..off + 4].copy_from_slice(&value.to_le_bytes());
+}
+fn sys(data: &mut [u8], off: usize, value: usize) {
+    set(data, off, 0x50000000 + u32::try_from(value).unwrap());
+}
+
+fn resource(version: u32, mut data: Vec<u8>) -> Vec<u8> {
+    data.resize(4096, 0);
+    data.extend([21u8; 8]);
+    data.extend([22u8; 8]);
+    data.extend([23u8; 8]);
+    data.resize(4608, 0);
+    let mut out = b"RSC7".to_vec();
+    for field in [version, 1 << 24, 1 << 27] {
+        out.extend(field.to_le_bytes())
+    }
+    let len = u16::try_from(data.len()).unwrap();
+    out.push(1);
+    out.extend(len.to_le_bytes());
+    out.extend((!len).to_le_bytes());
+    out.extend(data);
+    out
+}
+
+fn dictionary(data: &mut [u8], at: usize, name: &str) {
+    sys(data, at + 32, at + 64);
+    sys(data, at + 48, at + 80);
+    for off in [40, 56] {
+        set(data, at + off, 0x10001)
+    }
+    set(data, at + 64, joaat_lower(name));
+    let tex = at + 96;
+    sys(data, at + 80, tex);
+    sys(data, tex + 40, tex + 128);
+    data[tex + 128..tex + 128 + name.len()].copy_from_slice(name.as_bytes());
+    set(data, tex + 80, 0x40010);
+    set(data, tex + 84, 0x80001);
+    set(data, tex + 88, 0x31545844);
+    set(data, tex + 92, 0x200);
+    set(data, tex + 112, 0x60000000);
+}
+
+fn triangle() -> Vec<u8> {
+    let mut d = vec![0; 4096];
+    for (field, target) in [
+        (16, 256),
+        (80, 320),
+        (264, 3008),
+        (272, 352),
+        (320, 368),
+        (368, 400),
+        (408, 464),
+        (432, 480),
+        (464, 512),
+        (536, 656),
+        (568, 736),
+        (632, 800),
+        (672, 800),
+        (688, 800),
+        (704, 768),
+        (752, 960),
+        (352, 1024),
+        (360, 1088),
+        (1024, 1152),
+        (1088, 1216),
+        (1160, 1280),
+        (1224, 1360),
+        (1320, 1504),
+        (1400, 1520),
+    ] {
+        sys(&mut d, field, target);
+    }
+    for (at, value) in [
+        (280, 0x20002),
+        (328, 0x10001),
+        (416, 0x10001),
+        (480, 1),
+        (600, 3),
+        (604, 1),
+        (608, 0x30003),
+        (664, 36),
+        (680, 3),
+        (744, 3),
+        (768, 0x59),
+        (772, 0x4000024),
+        (776, 0x55996996),
+        (780, 0x67555555),
+        (960, 0x10000),
+        (964, 2),
+        (1040, 1),
+        (1044, 16),
+        (1104, 1),
+        (1108, 16),
+        (1168, joaat_lower("diffusesampler")),
+        (1232, joaat_lower("diffusesampler")),
+    ] {
+        set(&mut d, at, value);
+    }
+    d[1504..1508].copy_from_slice(b"roof");
+    d[1520..1524].copy_from_slice(b"WALL");
+    dictionary(&mut d, 3008, "roof");
+    for i in 0..3 {
+        let at = 800 + 36 * i;
+        set(&mut d, at, if i == 1 { 1f32.to_bits() } else { 0 });
+        set(&mut d, at + 4, if i == 2 { 1f32.to_bits() } else { 0 });
+        set(&mut d, at + 20, 1f32.to_bits());
+        set(&mut d, at + 24, 0xff55aa33);
+        set(&mut d, at + 28, (-5.25f32).to_bits());
+        set(&mut d, at + 32, 0.75f32.to_bits());
+    }
+    d
+}
+
+fn run(dir: &Path, output: &str) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_americasm-assetconv"))
+        .current_dir(dir)
+        .args(["building", "test_prop", "shape.ydr", "surface.ytd", output])
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn converts_real_layout_with_embedded_and_external_mips() {
+    let dir = std::env::temp_dir().join(format!("assetconv-building-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let mut tex = vec![0; 4096];
+    dictionary(&mut tex, 0, "wall");
+    fs::write(dir.join("surface.ytd"), resource(13, tex)).unwrap();
+    let mut mesh = triangle();
+    fs::write(dir.join("shape.ydr"), resource(165, mesh.clone())).unwrap();
+    let result = run(&dir, "out");
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    for extension in ["zdr", "ztyp", "ttpf"] {
+        assert!(
+            dir.join(format!("out/test_prop.{extension}"))
+                .metadata()
+                .unwrap()
+                .len()
+                > 16
+        );
+    }
+    let report = String::from_utf8(result.stdout).unwrap();
+    assert!(
+        report.contains("meshes=1 vertices=3 triangles=1"),
+        "{report}"
+    );
+    assert!(report.contains("textures=2 mips=4"), "{report}");
+    assert!(!run(&dir, "out").status.success());
+    for (at, bad) in [
+        (1232, joaat_lower("BumpSampler")),
+        (680, 4),
+        (964, 3),
+        (768, 0x5b),
+        (480, 2),
+        (1520, 1),
+        (828, f32::NAN.to_bits()),
+    ] {
+        let original = mesh[at..at + 4].to_vec();
+        set(&mut mesh, at, bad);
+        fs::write(dir.join("shape.ydr"), resource(165, mesh.clone())).unwrap();
+        let result = run(&dir, "bad");
+        assert!(!result.status.success(), "accepted bad field {at}");
+        assert!(!dir.join("bad").exists());
+        mesh[at..at + 4].copy_from_slice(&original);
+    }
+    for i in (0..3).rev() {
+        mesh.copy_within(800 + i * 36..836 + i * 36, 800 + i * 52);
+        let start = 836 + i * 52;
+        mesh[start..start + 16].fill(0);
+        set(&mut mesh, start, 1f32.to_bits());
+        set(&mut mesh, start + 12, 1f32.to_bits());
+    }
+    for (at, v) in [(664, 52), (768, 0x4059), (772, 0x5000034)] {
+        set(&mut mesh, at, v);
+    }
+    fs::write(dir.join("shape.ydr"), resource(165, mesh)).unwrap();
+    let result = run(&dir, "tangent");
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    fs::remove_dir_all(dir).unwrap();
+}

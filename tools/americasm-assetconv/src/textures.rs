@@ -8,6 +8,7 @@ pub struct Dictionaries {
 }
 
 pub struct Texture {
+    pub address: usize,
     pub width: usize,
     pub height: usize,
     pub levels: u8,
@@ -44,6 +45,7 @@ fn texture(r: &Resource, address: usize) -> Result<Texture> {
     }
     r.segment(pointer(obj, 112)?, size)?;
     Ok(Texture {
+        address,
         width,
         height,
         levels,

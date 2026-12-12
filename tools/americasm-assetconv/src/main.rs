@@ -3,9 +3,18 @@ use std::path::PathBuf;
 
 fn main() -> Result<()> {
     let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    if args.len() == 5 && args[0].as_os_str() == "building" {
+        let name = args[1]
+            .to_str()
+            .ok_or_else(|| Error::other("invalid asset name"))?;
+        let report = americasm_assetconv::building::convert(name, &args[2], &args[3], &args[4])
+            .map_err(|e| Error::other(e.to_string()))?;
+        println!("{report}");
+        return Ok(());
+    }
     if args.len() < 3 || args[0].as_os_str() != "inventory" {
         return Err(Error::other(
-            "usage: americasm-assetconv inventory INPUT OUTPUT [NAME_LIST ...]",
+            "usage: americasm-assetconv inventory INPUT OUTPUT [NAME_LIST ...]\n       americasm-assetconv building NAME INPUT.ydr INPUT.ytd NEW_DIRECTORY",
         ));
     }
     americasm_assetconv::inventory::inventory(&args[1], &args[2], &args[3..])
