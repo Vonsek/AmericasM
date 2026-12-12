@@ -19,6 +19,18 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+/// Poison-tolerant locking: a panic while holding a guard must not make every later call panic.
+/// Only for plain-data state (maps/vecs/counters); not used for the Lua VM mutex.
+trait LockRecover<T> {
+    fn lock_recover(&self) -> std::sync::MutexGuard<'_, T>;
+}
+
+impl<T> LockRecover<T> for Mutex<T> {
+    fn lock_recover(&self) -> std::sync::MutexGuard<'_, T> {
+        self.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
 use americasm_proto::{
     BagTarget, BagValue, EventTarget, NetEntityId, PlayerId, ShopAppearanceRequest, ShopKind,
     ShopZone,
@@ -1011,7 +1023,7 @@ impl ResourceVm {
         args: &[ScriptValue],
     ) -> Result<ScriptValue, ScriptError> {
         let func: Function = {
-            let reg = self.regs.lock().expect("local reg lock");
+            let reg = self.regs.lock_recover();
             let key = reg
                 .exports
                 .get(export_name)
@@ -1088,35 +1100,35 @@ impl LuaScriptRuntime {
 
     /// Attaches (or clears) a host SQLite [`DbBridge`] for server-side `DbQuery` / `DbExecute`.
     pub fn set_db_bridge(&self, bridge: Option<Arc<dyn DbBridge>>) {
-        self.bridge.lock().expect("bridge lock").db_bridge = bridge;
+        self.bridge.lock_recover().db_bridge = bridge;
     }
 
     /// Attaches a persistent per-resource [`KvpBridge`] (or resets to [`InMemoryKvpStore`]).
     pub fn set_kvp_bridge(&self, bridge: Option<Arc<dyn KvpBridge>>) {
-        self.bridge.lock().expect("bridge lock").kvp_bridge =
+        self.bridge.lock_recover().kvp_bridge =
             bridge.unwrap_or_else(|| Arc::new(InMemoryKvpStore::default()));
     }
 
     /// Attaches (or clears) the host's ground probe behind client `GetGroundZAt`.
     pub fn set_ground_probe(&self, probe: Option<GroundProbe>) {
-        self.bridge.lock().expect("bridge lock").ground_probe = probe;
+        self.bridge.lock_recover().ground_probe = probe;
     }
 
     /// Attaches (or clears) an SSRF-safe outbound [`HttpBridge`] for server-side `PerformHttpRequest`.
     pub fn set_http_bridge(&self, bridge: Option<Arc<dyn HttpBridge>>) {
-        self.bridge.lock().expect("bridge lock").http_bridge = bridge;
+        self.bridge.lock_recover().http_bridge = bridge;
     }
 
     /// Attaches (or clears) a server-authoritative [`EconomyBridge`] for server-side Lua economy natives.
     pub fn set_economy_bridge(&self, bridge: Option<Arc<dyn EconomyBridge>>) {
-        self.bridge.lock().expect("bridge lock").economy_bridge = bridge;
+        self.bridge.lock_recover().economy_bridge = bridge;
     }
 
     /// Stops and quarantines a runaway resource after a watchdog abort so it can no longer
     /// consume tick/event CPU until explicitly reloaded, while deterministically disposing
     /// all of its host handles and ephemeral registrations in the same tick.
     fn quarantine_resource_with_host(&self, name: &str, host: Option<&dyn ScriptHostApi>) {
-        let removed = self.vms.lock().expect("vms lock").remove(name);
+        let removed = self.vms.lock_recover().remove(name);
         let final_metrics = removed
             .map(|arc| {
                 let mut vm = arc.lock().expect("vm lock");
@@ -1129,11 +1141,10 @@ impl LuaScriptRuntime {
                 ..ResourceMetrics::default()
             });
         self.quarantined
-            .lock()
-            .expect("quarantined lock")
+            .lock_recover()
             .insert(name.to_owned(), final_metrics);
         {
-            let mut br = self.bridge.lock().expect("bridge lock");
+            let mut br = self.bridge.lock_recover();
             br.blips.retain(|_, owner| owner.as_ref() != name);
             br.world_markers.retain(|_, owner| owner.as_ref() != name);
             br.world_texts.retain(|_, owner| owner.as_ref() != name);
@@ -1171,11 +1182,7 @@ impl LuaScriptRuntime {
                     resource.as_ref() != name
                 }
             });
-            let _ = br
-                .ace_engine
-                .lock()
-                .expect("ace lock")
-                .revoke_resource(name);
+            let _ = br.ace_engine.lock_recover().revoke_resource(name);
         }
         if let Some(h) = host {
             let _ = h.dispose_resource(name);
@@ -1192,35 +1199,31 @@ impl LuaScriptRuntime {
         name: &str,
         host: &dyn ScriptHostApi,
     ) -> Result<DisposalReport, ScriptError> {
-        let removed = self.vms.lock().expect("vms lock").remove(name);
+        let removed = self.vms.lock_recover().remove(name);
         if let Some(vm_arc) = removed {
             vm_arc.lock().expect("vm lock").lua.gc_stop();
         } else {
             return Err(ScriptError::ResourceNotLoaded(name.to_owned()));
         }
         {
-            let mut br = self.bridge.lock().expect("bridge lock");
+            let mut br = self.bridge.lock_recover();
             br.blips.retain(|_, owner| owner.as_ref() != name);
             br.world_markers.retain(|_, owner| owner.as_ref() != name);
             br.world_texts.retain(|_, owner| owner.as_ref() != name);
             br.kvp_find_handles.clear_resource(name);
             br.resource_caps.remove(name);
-            let _ = br
-                .ace_engine
-                .lock()
-                .expect("ace lock")
-                .revoke_resource(name);
+            let _ = br.ace_engine.lock_recover().revoke_resource(name);
         }
         Ok(host.dispose_resource(name))
     }
 
     /// Returns total pending client RPC callbacks + coroutine awaits across all loaded VMs.
     pub fn pending_rpc_count(&self) -> usize {
-        let vms = self.vms.lock().expect("vms lock");
+        let vms = self.vms.lock_recover();
         vms.values()
             .map(|vm_arc| {
                 let vm = vm_arc.lock().expect("vm lock");
-                let reg = vm.regs.lock().expect("local reg lock");
+                let reg = vm.regs.lock_recover();
                 reg.pending_rpc_callbacks.len() + reg.pending_rpc_threads.len()
             })
             .sum()
@@ -1228,43 +1231,28 @@ impl LuaScriptRuntime {
 
     /// Returns true if `resource` was stopped & quarantined after tripping the CPU watchdog.
     pub fn is_quarantined(&self, resource: &str) -> bool {
-        self.quarantined
-            .lock()
-            .expect("quarantined lock")
-            .contains_key(resource)
+        self.quarantined.lock_recover().contains_key(resource)
     }
 
     /// Returns the sorted list of currently quarantined resource names.
     pub fn quarantined_resources(&self) -> Vec<String> {
-        let mut out: Vec<String> = self
-            .quarantined
-            .lock()
-            .expect("quarantined lock")
-            .keys()
-            .cloned()
-            .collect();
+        let mut out: Vec<String> = self.quarantined.lock_recover().keys().cloned().collect();
         out.sort();
         out
     }
 
     fn collect_vms_into_scratch(&mut self) {
         self.scratch_vms.clear();
-        let guard = self.vms.lock().expect("vms lock");
+        let guard = self.vms.lock_recover();
         self.scratch_vms.extend(guard.values().cloned());
     }
 
     /// Returns `true` if any loaded resource VM has a handler registered for `name`.
     pub fn has_event_handler(&self, name: &str) -> bool {
-        let vms: Vec<Arc<Mutex<ResourceVm>>> = self
-            .vms
-            .lock()
-            .expect("vms lock")
-            .values()
-            .cloned()
-            .collect();
+        let vms: Vec<Arc<Mutex<ResourceVm>>> = self.vms.lock_recover().values().cloned().collect();
         vms.iter().any(|vm_arc| {
             let vm = vm_arc.lock().expect("vm lock");
-            let reg = vm.regs.lock().expect("local reg lock");
+            let reg = vm.regs.lock_recover();
             reg.event_handlers
                 .get(name)
                 .is_some_and(|keys| !keys.is_empty())
@@ -1280,7 +1268,7 @@ impl LuaScriptRuntime {
         players: HashMap<PlayerId, [f32; 3]>,
         bags: impl IntoIterator<Item = (BagTarget, String, BagValue)>,
     ) {
-        let mut br = self.bridge.lock().expect("bridge lock");
+        let mut br = self.bridge.lock_recover();
         br.player_count = players.len();
         br.player_positions = players;
         for (t, k, v) in bags {
@@ -1314,7 +1302,7 @@ impl LuaScriptRuntime {
         players: HashMap<PlayerId, [f32; 3]>,
         bags: impl IntoIterator<Item = (BagTarget, String, BagValue)>,
     ) {
-        let mut br = self.bridge.lock().expect("bridge lock");
+        let mut br = self.bridge.lock_recover();
         br.player_count = players.len();
         br.player_positions = players;
         let old_cache = br.bag_cache.clone();
@@ -1349,30 +1337,27 @@ impl LuaScriptRuntime {
 
     /// Updates cached player routing buckets for synchronous `GetPlayerRoutingBucket` reads.
     pub fn sync_routing_buckets(&self, buckets: HashMap<PlayerId, u32>) {
-        self.bridge.lock().expect("bridge lock").player_buckets = buckets;
+        self.bridge.lock_recover().player_buckets = buckets;
     }
 
     /// Updates the cached entity owners (net ID -> player) read by `NetworkGetEntityOwner`.
     pub fn sync_entity_owners(&self, owners: HashMap<u32, PlayerId>) {
-        self.bridge.lock().expect("bridge lock").entity_owners = owners;
+        self.bridge.lock_recover().entity_owners = owners;
     }
 
     /// Updates cached connected player cryptographic `cta:<hex>` identities for `GetPlayerIdentifier`.
     pub fn sync_player_identifiers(&self, identifiers: HashMap<PlayerId, String>) {
-        self.bridge.lock().expect("bridge lock").player_identifiers = identifiers;
+        self.bridge.lock_recover().player_identifiers = identifiers;
     }
 
     /// Updates cached connected player verified federated identity tokens for `GetPlayerIdentifiers`.
     pub fn sync_player_federated_identities(&self, federated: HashMap<PlayerId, Vec<String>>) {
-        self.bridge
-            .lock()
-            .expect("bridge lock")
-            .player_federated_identities = federated;
+        self.bridge.lock_recover().player_federated_identities = federated;
     }
 
     /// Pre-populates cached ConVars for synchronous `GetConvar` / `GetConvarInt` reads.
     pub fn sync_convars(&self, convars: impl IntoIterator<Item = (String, String, bool)>) {
-        let mut br = self.bridge.lock().expect("bridge lock");
+        let mut br = self.bridge.lock_recover();
         for (key, val, replicated) in convars {
             let _ = br.convars.set(&key, &val, replicated);
         }
@@ -1380,7 +1365,7 @@ impl LuaScriptRuntime {
 
     /// Updates the local client player's live telemetry snapshot for 0-arg client Lua natives.
     pub fn sync_local_player_snapshot(&self, snapshot: LocalPlayerSnapshot) {
-        let mut br = self.bridge.lock().expect("bridge lock");
+        let mut br = self.bridge.lock_recover();
         if snapshot.player_id.is_valid() {
             br.player_positions.insert(snapshot.player_id, snapshot.pos);
             br.player_headings
@@ -1399,7 +1384,7 @@ impl LuaScriptRuntime {
     /// Updates the current tick's edge-triggered gameplay control state and focus suppression flag
     /// consulted synchronously by client Lua `IsControlJustPressed(controlName)`.
     pub fn sync_control_input_state(&self, pressed: BTreeSet<String>, suppressed: bool) {
-        let mut br = self.bridge.lock().expect("bridge lock");
+        let mut br = self.bridge.lock_recover();
         br.pressed_controls = pressed
             .into_iter()
             .map(|k| normalize_control_name(&k))
@@ -1410,7 +1395,7 @@ impl LuaScriptRuntime {
 
     /// Returns names of all currently loaded Lua resources.
     pub fn loaded_resources(&self) -> Vec<String> {
-        self.vms.lock().expect("vms lock").keys().cloned().collect()
+        self.vms.lock_recover().keys().cloned().collect()
     }
 
     /// Invokes a Lua command handler registered via `RegisterCommand`, enforcing `restricted = true`
@@ -1438,10 +1423,7 @@ impl LuaScriptRuntime {
         raw: &str,
         host: &dyn ScriptHostApi,
     ) -> Result<bool, ScriptError> {
-        self.bridge
-            .lock()
-            .expect("bridge lock")
-            .sync_from_host(host);
+        self.bridge.lock_recover().sync_from_host(host);
         let cmd_key = command.trim().to_ascii_lowercase();
         self.collect_vms_into_scratch();
 
@@ -1452,7 +1434,7 @@ impl LuaScriptRuntime {
             let vm_arc = self.scratch_vms[idx].clone();
             let mut vm = vm_arc.lock().expect("vm lock");
             let entry: Option<(Function, bool)> = {
-                let mut reg = vm.regs.lock().expect("local reg lock");
+                let mut reg = vm.regs.lock_recover();
                 reg.db_calls_remaining = MAX_DB_CALLS_PER_TURN;
                 match reg.command_handlers.get(&cmd_key) {
                     Some((reg_key, restricted)) => vm
@@ -1516,10 +1498,7 @@ impl LuaScriptRuntime {
         for q in to_quarantine {
             self.quarantine_resource_with_host(&q, Some(host));
         }
-        self.bridge
-            .lock()
-            .expect("bridge lock")
-            .flush_to_host(host)?;
+        self.bridge.lock_recover().flush_to_host(host)?;
         if let Some(err) = first_err {
             return Err(err);
         }
@@ -1552,11 +1531,7 @@ impl LuaScriptRuntime {
             globals.set(
                 "GetInvokingResource",
                 lua.create_function(move |_, ()| {
-                    Ok(regs
-                        .lock()
-                        .expect("local reg lock")
-                        .invoking_resource
-                        .clone())
+                    Ok(regs.lock_recover().invoking_resource.clone())
                 })?,
             )?;
         }
@@ -1569,7 +1544,7 @@ impl LuaScriptRuntime {
                 "print",
                 lua.create_function(move |_, args: MultiValue| {
                     let parts: Vec<String> = args.into_iter().map(format_lua_val).collect();
-                    let mut br = bridge.lock().expect("bridge lock");
+                    let mut br = bridge.lock_recover();
                     if br.logs.len() < MAX_PENDING_OPS {
                         br.logs.push((Arc::clone(&res), parts.join("\t")));
                     }
@@ -1589,7 +1564,7 @@ impl LuaScriptRuntime {
                             "cannot register NetEvent '{name}' on reserved system prefix '{RESERVED_SYSTEM_EVENT_PREFIX}'"
                         )));
                     }
-                    let mut r = regs.lock().expect("local reg lock");
+                    let mut r = regs.lock_recover();
                     r.net_events.insert(name.clone());
                     if let Some(f) = handler {
                         if r.total_event_handlers >= MAX_EVENT_HANDLERS_PER_VM {
@@ -1617,7 +1592,7 @@ impl LuaScriptRuntime {
                             "cannot register event handler '{name}' on reserved system prefix '{RESERVED_SYSTEM_EVENT_PREFIX}'"
                         )));
                     }
-                    let mut r = regs.lock().expect("local reg lock");
+                    let mut r = regs.lock_recover();
                     if r.total_event_handlers >= MAX_EVENT_HANDLERS_PER_VM {
                         return Err(mlua::Error::RuntimeError(format!(
                             "maximum event handlers per resource ({MAX_EVENT_HANDLERS_PER_VM}) exceeded"
@@ -1642,7 +1617,7 @@ impl LuaScriptRuntime {
                     for a in args {
                         svs.push(lua_to_script_value(a, 0)?);
                     }
-                    let mut br = bridge.lock().expect("bridge lock");
+                    let mut br = bridge.lock_recover();
                     if br.outbound_events.len() < MAX_PENDING_OPS {
                         br.outbound_events.push(OutboundEvent::Local {
                             resource: res.clone(),
@@ -1671,7 +1646,7 @@ impl LuaScriptRuntime {
                     for a in args {
                         svs.push(lua_to_script_value(a, 0)?);
                     }
-                    let mut br = bridge.lock().expect("bridge lock");
+                    let mut br = bridge.lock_recover();
                     if br.outbound_events.len() < MAX_PENDING_OPS {
                         br.outbound_events.push(OutboundEvent::Server {
                             resource: res.clone(),
@@ -1711,7 +1686,7 @@ impl LuaScriptRuntime {
                         for a in args {
                             svs.push(lua_to_script_value(a, 0)?);
                         }
-                        let mut br = bridge.lock().expect("bridge lock");
+                        let mut br = bridge.lock_recover();
                         if br.outbound_events.len() < MAX_PENDING_OPS {
                             br.outbound_events.push(OutboundEvent::Client {
                                 resource: res.clone(),
@@ -1738,11 +1713,10 @@ impl LuaScriptRuntime {
                         let key = lua.create_registry_value(handler)?;
                         let cmd_lc = name.trim().to_ascii_lowercase();
                         let is_restricted = restricted.unwrap_or(false);
-                        regs.lock()
-                            .expect("local reg lock")
+                        regs.lock_recover()
                             .command_handlers
                             .insert(cmd_lc, (key, is_restricted));
-                        bridge.lock().expect("bridge lock").commands.push((
+                        bridge.lock_recover().commands.push((
                             Arc::clone(&res),
                             name,
                             is_restricted,
@@ -1761,7 +1735,7 @@ impl LuaScriptRuntime {
                 "RegisterKeyMapping",
                 lua.create_function(
                     move |_, (cmd, desc, mapper, key): (String, String, String, String)| {
-                        bridge.lock().expect("bridge lock").key_mappings.push((
+                        bridge.lock_recover().key_mappings.push((
                             Arc::clone(&res),
                             cmd,
                             desc,
@@ -1780,7 +1754,7 @@ impl LuaScriptRuntime {
             globals.set(
                 "OnTick",
                 lua.create_function(move |lua, handler: Function| {
-                    let mut r = regs.lock().expect("local reg lock");
+                    let mut r = regs.lock_recover();
                     if r.tick_handlers.len() >= MAX_TICK_HANDLERS_PER_VM {
                         return Err(mlua::Error::RuntimeError(format!(
                             "maximum OnTick handlers per resource ({MAX_TICK_HANDLERS_PER_VM}) exceeded"
@@ -1806,7 +1780,7 @@ impl LuaScriptRuntime {
             let create_thread_fn = {
                 let regs = local_handlers.clone();
                 lua.create_function(move |lua, func: Function| {
-                    let mut r = regs.lock().expect("local reg lock");
+                    let mut r = regs.lock_recover();
                     if r.active_thread_count() >= MAX_THREADS_PER_VM {
                         return Err(mlua::Error::RuntimeError(format!(
                             "maximum active threads per resource ({MAX_THREADS_PER_VM}) exceeded"
@@ -1831,7 +1805,7 @@ impl LuaScriptRuntime {
                 let regs = local_handlers.clone();
                 lua.create_function(move |lua, (raw_ms, func): (Value, Function)| {
                     let delay_ms = parse_lua_delay_ms(raw_ms)?;
-                    let mut r = regs.lock().expect("local reg lock");
+                    let mut r = regs.lock_recover();
                     if r.active_thread_count() >= MAX_THREADS_PER_VM {
                         return Err(mlua::Error::RuntimeError(format!(
                             "maximum active threads per resource ({MAX_THREADS_PER_VM}) exceeded"
@@ -1868,7 +1842,7 @@ impl LuaScriptRuntime {
                 "GetConvar",
                 lua.create_function(move |_, (name, default): (String, Option<Value>)| {
                     let fallback = parse_lua_default_str(default);
-                    let br = bridge.lock().expect("bridge lock");
+                    let br = bridge.lock_recover();
                     Ok(br.convars.get(&name).map_or(fallback, str::to_owned))
                 })?,
             )?;
@@ -1879,7 +1853,7 @@ impl LuaScriptRuntime {
                 "GetConvarInt",
                 lua.create_function(move |_, (name, default): (String, Option<Value>)| {
                     let fallback = parse_lua_default_int(default);
-                    let br = bridge.lock().expect("bridge lock");
+                    let br = bridge.lock_recover();
                     Ok(br.convars.get_int(&name).unwrap_or(fallback))
                 })?,
             )?;
@@ -1893,8 +1867,7 @@ impl LuaScriptRuntime {
                     lua.create_function(move |_, (name, raw_val): (String, Value)| {
                         let val_str = parse_lua_convar_value(raw_val)?;
                         bridge
-                            .lock()
-                            .expect("bridge lock")
+                            .lock_recover()
                             .write_convar(&res, &name, &val_str, ConVarScope::ServerOnly)
                             .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
                         Ok(())
@@ -1909,8 +1882,7 @@ impl LuaScriptRuntime {
                     lua.create_function(move |_, (name, raw_val): (String, Value)| {
                         let val_str = parse_lua_convar_value(raw_val)?;
                         bridge
-                            .lock()
-                            .expect("bridge lock")
+                            .lock_recover()
                             .write_convar(&res, &name, &val_str, ConVarScope::Replicated)
                             .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
                         Ok(())
@@ -1925,8 +1897,7 @@ impl LuaScriptRuntime {
                     lua.create_function(move |_, (name, raw_val): (String, Value)| {
                         let val_str = parse_lua_convar_value(raw_val)?;
                         bridge
-                            .lock()
-                            .expect("bridge lock")
+                            .lock_recover()
                             .write_convar(&res, &name, &val_str, ConVarScope::ServerInfo)
                             .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
                         Ok(())
@@ -1941,8 +1912,7 @@ impl LuaScriptRuntime {
                     lua.create_function(move |_, raw_name: Value| {
                         let val_str = parse_lua_convar_value(raw_name)?;
                         bridge
-                            .lock()
-                            .expect("bridge lock")
+                            .lock_recover()
                             .write_convar(&res, CONVAR_GAMETYPE, &val_str, ConVarScope::ServerInfo)
                             .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
                         Ok(())
@@ -1957,8 +1927,7 @@ impl LuaScriptRuntime {
                     lua.create_function(move |_, raw_name: Value| {
                         let val_str = parse_lua_convar_value(raw_name)?;
                         bridge
-                            .lock()
-                            .expect("bridge lock")
+                            .lock_recover()
                             .write_convar(&res, CONVAR_MAPNAME, &val_str, ConVarScope::ServerInfo)
                             .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
                         Ok(())
@@ -1975,7 +1944,7 @@ impl LuaScriptRuntime {
             globals.set(
                 "GetResourceKvpString",
                 lua.create_function(move |_, key: String| {
-                    let kvp = bridge.lock().expect("bridge lock").kvp_bridge.clone();
+                    let kvp = bridge.lock_recover().kvp_bridge.clone();
                     let val = kvp
                         .get_kvp(&res, &key)
                         .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
@@ -1989,7 +1958,7 @@ impl LuaScriptRuntime {
             globals.set(
                 "GetResourceKvpInt",
                 lua.create_function(move |_, key: String| {
-                    let kvp = bridge.lock().expect("bridge lock").kvp_bridge.clone();
+                    let kvp = bridge.lock_recover().kvp_bridge.clone();
                     let val = kvp
                         .get_kvp(&res, &key)
                         .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
@@ -2003,7 +1972,7 @@ impl LuaScriptRuntime {
             globals.set(
                 "GetResourceKvpFloat",
                 lua.create_function(move |_, key: String| {
-                    let kvp = bridge.lock().expect("bridge lock").kvp_bridge.clone();
+                    let kvp = bridge.lock_recover().kvp_bridge.clone();
                     let val = kvp
                         .get_kvp(&res, &key)
                         .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
@@ -2018,7 +1987,7 @@ impl LuaScriptRuntime {
                 "SetResourceKvp",
                 lua.create_function(move |_, (key, raw_val): (String, Value)| {
                     let val_str = parse_lua_convar_value(raw_val)?;
-                    let kvp = bridge.lock().expect("bridge lock").kvp_bridge.clone();
+                    let kvp = bridge.lock_recover().kvp_bridge.clone();
                     kvp.set_kvp(&res, &key, KvpValue::String(val_str))
                         .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
                     Ok(())
@@ -2031,7 +2000,7 @@ impl LuaScriptRuntime {
             globals.set(
                 "SetResourceKvpInt",
                 lua.create_function(move |_, (key, raw_val): (String, i64)| {
-                    let kvp = bridge.lock().expect("bridge lock").kvp_bridge.clone();
+                    let kvp = bridge.lock_recover().kvp_bridge.clone();
                     kvp.set_kvp(&res, &key, KvpValue::Int(raw_val))
                         .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
                     Ok(())
@@ -2044,7 +2013,7 @@ impl LuaScriptRuntime {
             globals.set(
                 "SetResourceKvpFloat",
                 lua.create_function(move |_, (key, raw_val): (String, f64)| {
-                    let kvp = bridge.lock().expect("bridge lock").kvp_bridge.clone();
+                    let kvp = bridge.lock_recover().kvp_bridge.clone();
                     kvp.set_kvp(&res, &key, KvpValue::Float(raw_val))
                         .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
                     Ok(())
@@ -2057,7 +2026,7 @@ impl LuaScriptRuntime {
             globals.set(
                 "DeleteResourceKvp",
                 lua.create_function(move |_, key: String| {
-                    let kvp = bridge.lock().expect("bridge lock").kvp_bridge.clone();
+                    let kvp = bridge.lock_recover().kvp_bridge.clone();
                     kvp.delete_kvp(&res, &key)
                         .map_err(|e| mlua::Error::RuntimeError(e.to_string()))
                 })?,
@@ -2070,13 +2039,12 @@ impl LuaScriptRuntime {
                 "StartFindKvp",
                 lua.create_function(move |_, prefix: Option<String>| {
                     let pref = prefix.unwrap_or_default();
-                    let kvp = bridge.lock().expect("bridge lock").kvp_bridge.clone();
+                    let kvp = bridge.lock_recover().kvp_bridge.clone();
                     let keys = kvp
                         .list_kvp_keys(&res, &pref)
                         .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
                     bridge
-                        .lock()
-                        .expect("bridge lock")
+                        .lock_recover()
                         .kvp_find_handles
                         .start_find(&res, keys)
                         .map_err(|e| mlua::Error::RuntimeError(e.to_string()))
@@ -2090,8 +2058,7 @@ impl LuaScriptRuntime {
                 "FindKvp",
                 lua.create_function(move |_, handle: i64| {
                     Ok(bridge
-                        .lock()
-                        .expect("bridge lock")
+                        .lock_recover()
                         .kvp_find_handles
                         .next_key(&res, handle))
                 })?,
@@ -2104,8 +2071,7 @@ impl LuaScriptRuntime {
                 "EndFindKvp",
                 lua.create_function(move |_, handle: i64| {
                     Ok(bridge
-                        .lock()
-                        .expect("bridge lock")
+                        .lock_recover()
                         .kvp_find_handles
                         .end_find(&res, handle))
                 })?,
@@ -2123,7 +2089,7 @@ impl LuaScriptRuntime {
                     let key_s = key.to_str()?;
                     let target = parse_bag_target(&bag_s)
                         .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
-                    let br = bridge.lock().expect("bridge lock");
+                    let br = bridge.lock_recover();
                     match br.get_bag(target, &key_s) {
                         None | Some(BagValue::Null) => Ok(Value::Nil),
                         Some(BagValue::Bool(b)) => Ok(Value::Boolean(*b)),
@@ -2158,8 +2124,7 @@ impl LuaScriptRuntime {
                         let bv = lua_to_bag_value(val)?;
                         let rep = replicated.unwrap_or(true);
                         bridge
-                            .lock()
-                            .expect("bridge lock")
+                            .lock_recover()
                             .write_bag(&res, target, &key_s, bv, rep);
                         Ok(())
                     },
@@ -2176,7 +2141,7 @@ impl LuaScriptRuntime {
                 "__index",
                 lua.create_function(move |lua, (_t, key): (Table, mlua::String)| {
                     let key_s = key.to_str()?;
-                    let br = bridge_r.lock().expect("bridge lock");
+                    let br = bridge_r.lock_recover();
                     match br.get_bag(BagTarget::Global, &key_s) {
                         None | Some(BagValue::Null) => Ok(Value::Nil),
                         Some(BagValue::Bool(b)) => Ok(Value::Boolean(*b)),
@@ -2195,13 +2160,9 @@ impl LuaScriptRuntime {
                 lua.create_function(move |_, (_t, key, val): (Table, mlua::String, Value)| {
                     let key_s = key.to_str()?;
                     let bv = lua_to_bag_value(val)?;
-                    bridge_w.lock().expect("bridge lock").write_bag(
-                        &res,
-                        BagTarget::Global,
-                        &key_s,
-                        bv,
-                        true,
-                    );
+                    bridge_w
+                        .lock_recover()
+                        .write_bag(&res, BagTarget::Global, &key_s, bv, true);
                     Ok(())
                 })?,
             )?;
@@ -2223,14 +2184,14 @@ impl LuaScriptRuntime {
                         Option<String>,
                         Function,
                     )| {
-                        let mut r = regs.lock().expect("local reg lock");
+                        let mut r = regs.lock_recover();
                         if r.bag_watchers.len() >= MAX_STATE_BAG_WATCHERS_PER_VM {
                             return Err(mlua::Error::RuntimeError(format!(
                                 "maximum state bag change handlers per resource ({MAX_STATE_BAG_WATCHERS_PER_VM}) exceeded"
                             )));
                         }
                         let id = {
-                            let mut br = bridge.lock().expect("bridge lock");
+                            let mut br = bridge.lock_recover();
                             let id = br.alloc_watcher_id();
                             if br.bag_watcher_ops.len() < MAX_PENDING_OPS {
                                 br.bag_watcher_ops.push(BagWatcherOp::Add {
@@ -2263,7 +2224,7 @@ impl LuaScriptRuntime {
                         return Ok(false);
                     };
                     let removed_key = {
-                        let mut r = regs.lock().expect("local reg lock");
+                        let mut r = regs.lock_recover();
                         r.bag_watchers
                             .iter()
                             .position(|w| w.id == id)
@@ -2273,7 +2234,7 @@ impl LuaScriptRuntime {
                         return Ok(false);
                     };
                     let _ = lua.remove_registry_value(reg_key);
-                    let mut br = bridge.lock().expect("bridge lock");
+                    let mut br = bridge.lock_recover();
                     if br.bag_watcher_ops.len() < MAX_PENDING_OPS {
                         br.bag_watcher_ops.push(BagWatcherOp::Remove {
                             resource: Arc::clone(&res),
@@ -2293,9 +2254,7 @@ impl LuaScriptRuntime {
             let bridge = self.bridge.clone();
             globals.set(
                 "GetPlayersCount",
-                lua.create_function(move |_, ()| {
-                    Ok(bridge.lock().expect("bridge lock").player_count as i64)
-                })?,
+                lua.create_function(move |_, ()| Ok(bridge.lock_recover().player_count as i64))?,
             )?;
         }
         // `GetPlayers()` -> FiveM-style array of player id strings, ascending.
@@ -2305,7 +2264,7 @@ impl LuaScriptRuntime {
                 "GetPlayers",
                 lua.create_function(move |lua, ()| {
                     let mut ids: Vec<u16> = {
-                        let br = bridge.lock().expect("bridge lock");
+                        let br = bridge.lock_recover();
                         let mut ids: Vec<u16> = br.player_positions.keys().map(|p| p.0).collect();
                         if let Some(local) = &br.local_player
                             && !ids.contains(&local.player_id.0)
@@ -2331,8 +2290,7 @@ impl LuaScriptRuntime {
                 "GetLocalPlayerServerId",
                 lua.create_function(move |_, ()| {
                     Ok(bridge
-                        .lock()
-                        .expect("bridge lock")
+                        .lock_recover()
                         .local_player
                         .as_ref()
                         .map(|l| i64::from(l.player_id.0)))
@@ -2346,7 +2304,7 @@ impl LuaScriptRuntime {
             globals.set(
                 "GetResourceState",
                 lua.create_function(move |_, name: String| {
-                    let loaded = name == own || vms.lock().expect("vms lock").contains_key(&name);
+                    let loaded = name == own || vms.lock_recover().contains_key(&name);
                     Ok(if loaded { "started" } else { "missing" })
                 })?,
             )?;
@@ -2358,7 +2316,7 @@ impl LuaScriptRuntime {
             globals.set(
                 "GetGroundZAt",
                 lua.create_function(move |_, (x, y): (f64, f64)| {
-                    let probe = bridge.lock().expect("bridge lock").ground_probe.clone();
+                    let probe = bridge.lock_recover().ground_probe.clone();
                     let (x, y) = (x as f32, y as f32);
                     if !x.is_finite() || !y.is_finite() {
                         return Ok(None);
@@ -2372,7 +2330,7 @@ impl LuaScriptRuntime {
             globals.set(
                 "GetPlayerCoords",
                 lua.create_function(move |_, pid: Option<i64>| {
-                    let br = bridge.lock().expect("bridge lock");
+                    let br = bridge.lock_recover();
                     let pos = match pid {
                         Some(raw) => u16::try_from(raw).ok().and_then(|id| {
                             let p = PlayerId(id);
@@ -2400,7 +2358,7 @@ impl LuaScriptRuntime {
             globals.set(
                 "GetPlayerHeading",
                 lua.create_function(move |_, pid: Option<i64>| {
-                    let br = bridge.lock().expect("bridge lock");
+                    let br = bridge.lock_recover();
                     let hdg = match pid {
                         Some(raw) => u16::try_from(raw).ok().and_then(|id| {
                             let p = PlayerId(id);
@@ -2422,7 +2380,7 @@ impl LuaScriptRuntime {
             globals.set(
                 "GetPlayerHealth",
                 lua.create_function(move |_, pid: Option<i64>| {
-                    let br = bridge.lock().expect("bridge lock");
+                    let br = bridge.lock_recover();
                     let hp = match pid {
                         Some(raw) => u16::try_from(raw).ok().and_then(|id| {
                             let p = PlayerId(id);
@@ -2444,7 +2402,7 @@ impl LuaScriptRuntime {
             globals.set(
                 "IsPlayerInVehicle",
                 lua.create_function(move |_, pid: Option<i64>| {
-                    let br = bridge.lock().expect("bridge lock");
+                    let br = bridge.lock_recover();
                     let in_veh = match pid {
                         Some(raw) => u16::try_from(raw).ok().is_some_and(|id| {
                             let p = PlayerId(id);
@@ -2465,7 +2423,7 @@ impl LuaScriptRuntime {
             globals.set(
                 "GetShopZones",
                 lua.create_function(move |lua, ()| {
-                    let zones = Arc::clone(&bridge.lock().expect("bridge lock").shop_zones);
+                    let zones = Arc::clone(&bridge.lock_recover().shop_zones);
                     let tbl = lua.create_table_with_capacity(zones.len(), 0)?;
                     for (idx, z) in zones.iter().enumerate() {
                         let entry = lua.create_table_with_capacity(0, 7)?;
@@ -2488,8 +2446,7 @@ impl LuaScriptRuntime {
                 "GetOwnedWeapons",
                 lua.create_function(move |lua, ()| {
                     let (weapons, held) = bridge
-                        .lock()
-                        .expect("bridge lock")
+                        .lock_recover()
                         .local_player
                         .as_ref()
                         .map(|l| (l.weapons.clone(), l.held_weapon))
@@ -2514,8 +2471,7 @@ impl LuaScriptRuntime {
                 lua.create_function(move |_, ()| {
                     Ok(i64::from(
                         bridge
-                            .lock()
-                            .expect("bridge lock")
+                            .lock_recover()
                             .local_player
                             .as_ref()
                             .map_or(0, |l| l.held_weapon),
@@ -2536,7 +2492,7 @@ impl LuaScriptRuntime {
                             None => return Ok(false),
                         },
                     };
-                    let mut br = bridge.lock().expect("bridge lock");
+                    let mut br = bridge.lock_recover();
                     // Only what the snapshot lists (or 0, empty hands) can be drawn.
                     let listed = item == 0
                         || br
@@ -2558,8 +2514,7 @@ impl LuaScriptRuntime {
                 "GetCurrentShopZone",
                 lua.create_function(move |lua, ()| {
                     let zone = bridge
-                        .lock()
-                        .expect("bridge lock")
+                        .lock_recover()
                         .local_player
                         .as_ref()
                         .and_then(|l| l.current_shop_zone.clone());
@@ -2599,7 +2554,7 @@ impl LuaScriptRuntime {
                         }
                         let sprite_u32 = sprite.and_then(parse_lua_hash_u32).unwrap_or(0);
                         let color_u32 = color.and_then(parse_lua_hash_u32).unwrap_or(0);
-                        let mut br = bridge.lock().expect("bridge lock");
+                        let mut br = bridge.lock_recover();
                         let count = br.blips.values().filter(|owner| **owner == res).count();
                         if count >= MAX_BLIPS_PER_RESOURCE {
                             return Ok(0i64);
@@ -2631,7 +2586,7 @@ impl LuaScriptRuntime {
                     let Ok(id) = u32::try_from(raw_id) else {
                         return Ok(false);
                     };
-                    let mut br = bridge.lock().expect("bridge lock");
+                    let mut br = bridge.lock_recover();
                     let owned = br.blips.get(&id).is_some_and(|owner| *owner == res);
                     if !owned {
                         return Ok(false);
@@ -2653,7 +2608,7 @@ impl LuaScriptRuntime {
             globals.set(
                 "ShowNotification",
                 lua.create_function(move |_, text: String| {
-                    let mut br = bridge.lock().expect("bridge lock");
+                    let mut br = bridge.lock_recover();
                     if br.hud_notices.len() < MAX_PENDING_OPS {
                         br.hud_notices.push((Arc::clone(&res), text, false));
                     }
@@ -2667,7 +2622,7 @@ impl LuaScriptRuntime {
             globals.set(
                 "ShowHelpText",
                 lua.create_function(move |_, text: String| {
-                    let mut br = bridge.lock().expect("bridge lock");
+                    let mut br = bridge.lock_recover();
                     if br.hud_notices.len() < MAX_PENDING_OPS {
                         br.hud_notices.push((Arc::clone(&res), text, true));
                     }
@@ -2684,8 +2639,7 @@ impl LuaScriptRuntime {
                         return Ok(0i64);
                     };
                     let bucket = bridge
-                        .lock()
-                        .expect("bridge lock")
+                        .lock_recover()
                         .player_buckets
                         .get(&PlayerId(pid))
                         .copied()
@@ -2714,7 +2668,7 @@ impl LuaScriptRuntime {
                         if !player_id.is_valid() {
                             return Ok(());
                         }
-                        let mut br = bridge.lock().expect("bridge lock");
+                        let mut br = bridge.lock_recover();
                         br.check_capability(&res, ResourceCapability::RoutingBuckets)?;
                         br.player_buckets.insert(player_id, bucket);
                         if br.routing_bucket_ops.len() < MAX_PENDING_OPS {
@@ -2743,7 +2697,7 @@ impl LuaScriptRuntime {
                         if !net_id.is_valid() {
                             return Ok(());
                         }
-                        let mut br = bridge.lock().expect("bridge lock");
+                        let mut br = bridge.lock_recover();
                         br.check_capability(&res, ResourceCapability::RoutingBuckets)?;
                         if br.routing_bucket_ops.len() < MAX_PENDING_OPS {
                             br.routing_bucket_ops
@@ -2771,7 +2725,7 @@ impl LuaScriptRuntime {
                         if !net_id.is_valid() {
                             return Ok(());
                         }
-                        let mut br = bridge.lock().expect("bridge lock");
+                        let mut br = bridge.lock_recover();
                         if br.world_ops.len() < MAX_PENDING_OPS {
                             br.world_ops.push((
                                 Arc::clone(&res),
@@ -2790,12 +2744,7 @@ impl LuaScriptRuntime {
                         let Ok(pid) = parse_lua_player_id(raw_pid) else {
                             return Ok(Value::Nil);
                         };
-                        let id_opt = bridge
-                            .lock()
-                            .expect("bridge lock")
-                            .player_identifiers
-                            .get(&pid)
-                            .cloned();
+                        let id_opt = bridge.lock_recover().player_identifiers.get(&pid).cloned();
                         match id_opt {
                             Some(id) if !id.is_empty() => Ok(Value::String(lua.create_string(id)?)),
                             _ => Ok(Value::Nil),
@@ -2813,7 +2762,7 @@ impl LuaScriptRuntime {
                             return Ok(tbl);
                         };
                         let ids: Vec<String> = {
-                            let br = bridge.lock().expect("bridge lock");
+                            let br = bridge.lock_recover();
                             let mut out = Vec::new();
                             if let Some(primary) = br.player_identifiers.get(&pid)
                                 && !primary.is_empty()
@@ -2846,11 +2795,11 @@ impl LuaScriptRuntime {
                     lua.create_function(move |lua, (sql, params): (String, Option<Table>)| {
                         wd.check_budget()?;
                         {
-                            let br = bridge.lock().expect("bridge lock");
+                            let br = bridge.lock_recover();
                             br.check_capability(&res, ResourceCapability::Db)?;
                         }
                         {
-                            let mut r = regs.lock().expect("local reg lock");
+                            let mut r = regs.lock_recover();
                             if r.db_calls_remaining == 0 {
                                 return Err(mlua::Error::RuntimeError(format!(
                                     "maximum DB calls per tick ({MAX_DB_CALLS_PER_TURN}) exceeded"
@@ -2861,16 +2810,11 @@ impl LuaScriptRuntime {
                         let bound = lua_table_to_db_params(params)?;
                         validate_resource_sql(&res, &sql, bound.len(), true)
                             .map_err(mlua::Error::RuntimeError)?;
-                        let db = bridge
-                            .lock()
-                            .expect("bridge lock")
-                            .db_bridge
-                            .clone()
-                            .ok_or_else(|| {
-                                mlua::Error::RuntimeError(
-                                    "database bridge is not available on this server".to_owned(),
-                                )
-                            })?;
+                        let db = bridge.lock_recover().db_bridge.clone().ok_or_else(|| {
+                            mlua::Error::RuntimeError(
+                                "database bridge is not available on this server".to_owned(),
+                            )
+                        })?;
                         let io_started = std::time::Instant::now();
                         let rows = db.query(&res, &sql, &bound);
                         crate::sandbox::credit_native_io(io_started);
@@ -2890,11 +2834,11 @@ impl LuaScriptRuntime {
                     lua.create_function(move |_, (sql, params): (String, Option<Table>)| {
                         wd.check_budget()?;
                         {
-                            let br = bridge.lock().expect("bridge lock");
+                            let br = bridge.lock_recover();
                             br.check_capability(&res, ResourceCapability::Db)?;
                         }
                         {
-                            let mut r = regs.lock().expect("local reg lock");
+                            let mut r = regs.lock_recover();
                             if r.db_calls_remaining == 0 {
                                 return Err(mlua::Error::RuntimeError(format!(
                                     "maximum DB calls per tick ({MAX_DB_CALLS_PER_TURN}) exceeded"
@@ -2905,16 +2849,11 @@ impl LuaScriptRuntime {
                         let bound = lua_table_to_db_params(params)?;
                         validate_resource_sql(&res, &sql, bound.len(), false)
                             .map_err(mlua::Error::RuntimeError)?;
-                        let db = bridge
-                            .lock()
-                            .expect("bridge lock")
-                            .db_bridge
-                            .clone()
-                            .ok_or_else(|| {
-                                mlua::Error::RuntimeError(
-                                    "database bridge is not available on this server".to_owned(),
-                                )
-                            })?;
+                        let db = bridge.lock_recover().db_bridge.clone().ok_or_else(|| {
+                            mlua::Error::RuntimeError(
+                                "database bridge is not available on this server".to_owned(),
+                            )
+                        })?;
                         let io_started = std::time::Instant::now();
                         let affected = db.execute(&res, &sql, &bound);
                         crate::sandbox::credit_native_io(io_started);
@@ -2937,11 +2876,11 @@ impl LuaScriptRuntime {
                     lua.create_function(move |lua, (sql, params): (String, Option<Table>)| {
                         wd.check_budget()?;
                         {
-                            let br = bridge.lock().expect("bridge lock");
+                            let br = bridge.lock_recover();
                             br.check_capability(&res, ResourceCapability::Db)?;
                         }
                         {
-                            let mut r = regs.lock().expect("local reg lock");
+                            let mut r = regs.lock_recover();
                             if r.db_calls_remaining == 0 {
                                 return Err(mlua::Error::RuntimeError(format!(
                                     "maximum DB calls per tick ({MAX_DB_CALLS_PER_TURN}) exceeded"
@@ -2959,16 +2898,11 @@ impl LuaScriptRuntime {
                             t.verb.is_query(),
                         )
                         .map_err(|e| mlua::Error::RuntimeError(format!("MySQL: {e}")))?;
-                        let db = bridge
-                            .lock()
-                            .expect("bridge lock")
-                            .db_bridge
-                            .clone()
-                            .ok_or_else(|| {
-                                mlua::Error::RuntimeError(
-                                    "database bridge is not available on this server".to_owned(),
-                                )
-                            })?;
+                        let db = bridge.lock_recover().db_bridge.clone().ok_or_else(|| {
+                            mlua::Error::RuntimeError(
+                                "database bridge is not available on this server".to_owned(),
+                            )
+                        })?;
                         let io_started = std::time::Instant::now();
                         let outcome = match t.verb {
                             MySqlVerb::Select => db
@@ -3007,11 +2941,11 @@ impl LuaScriptRuntime {
                         const MAX_TRANSACTION_STATEMENTS: usize = 64;
                         wd.check_budget()?;
                         {
-                            let br = bridge.lock().expect("bridge lock");
+                            let br = bridge.lock_recover();
                             br.check_capability(&res, ResourceCapability::Db)?;
                         }
                         {
-                            let mut r = regs.lock().expect("local reg lock");
+                            let mut r = regs.lock_recover();
                             if r.db_calls_remaining == 0 {
                                 return Err(mlua::Error::RuntimeError(format!(
                                     "maximum DB calls per tick ({MAX_DB_CALLS_PER_TURN}) exceeded"
@@ -3046,8 +2980,7 @@ impl LuaScriptRuntime {
                             .map_err(|e| mlua::Error::RuntimeError(format!("MySQL: {e}")))?;
                         }
                         let db = bridge
-                            .lock()
-                            .expect("bridge lock")
+                            .lock_recover()
                             .db_bridge
                             .clone()
                             .ok_or_else(|| {
@@ -3111,7 +3044,7 @@ impl LuaScriptRuntime {
                             Option<Table>,
                         )| {
                             let http = {
-                                let br = bridge.lock().expect("bridge lock");
+                                let br = bridge.lock_recover();
                                 br.check_capability(&res, ResourceCapability::Http)?;
                                 br.http_bridge.clone()
                             };
@@ -3171,8 +3104,7 @@ impl LuaScriptRuntime {
                                 return Ok((Value::Nil, Value::String(lua.create_string(err)?)));
                             }
                         };
-                        let Some(econ) = bridge.lock().expect("bridge lock").economy_bridge.clone()
-                        else {
+                        let Some(econ) = bridge.lock_recover().economy_bridge.clone() else {
                             return Ok((
                                 Value::Nil,
                                 Value::String(lua.create_string(
@@ -3211,9 +3143,7 @@ impl LuaScriptRuntime {
                                     return Ok((false, Value::String(lua.create_string(err)?)));
                                 }
                             };
-                            let Some(econ) =
-                                bridge.lock().expect("bridge lock").economy_bridge.clone()
-                            else {
+                            let Some(econ) = bridge.lock_recover().economy_bridge.clone() else {
                                 return Ok((
                                     false,
                                     Value::String(lua.create_string(
@@ -3253,9 +3183,7 @@ impl LuaScriptRuntime {
                                     return Ok((false, Value::String(lua.create_string(err)?)));
                                 }
                             };
-                            let Some(econ) =
-                                bridge.lock().expect("bridge lock").economy_bridge.clone()
-                            else {
+                            let Some(econ) = bridge.lock_recover().economy_bridge.clone() else {
                                 return Ok((
                                     false,
                                     Value::String(lua.create_string(
@@ -3295,9 +3223,7 @@ impl LuaScriptRuntime {
                                     return Ok((false, Value::String(lua.create_string(err)?)));
                                 }
                             };
-                            let Some(econ) =
-                                bridge.lock().expect("bridge lock").economy_bridge.clone()
-                            else {
+                            let Some(econ) = bridge.lock_recover().economy_bridge.clone() else {
                                 return Ok((
                                     false,
                                     Value::String(lua.create_string(
@@ -3374,9 +3300,7 @@ impl LuaScriptRuntime {
                                     ));
                                 }
                             };
-                            let Some(econ) =
-                                bridge.lock().expect("bridge lock").economy_bridge.clone()
-                            else {
+                            let Some(econ) = bridge.lock_recover().economy_bridge.clone() else {
                                 return Ok((
                                     false,
                                     Value::String(lua.create_string(
@@ -3413,10 +3337,9 @@ impl LuaScriptRuntime {
                         {
                             return Ok(false);
                         }
-                        let ace_arc = bridge.lock().expect("bridge lock").ace_engine.clone();
+                        let ace_arc = bridge.lock_recover().ace_engine.clone();
                         Ok(ace_arc
-                            .lock()
-                            .expect("ace lock")
+                            .lock_recover()
                             .is_principal_allowed(principal, object))
                     })?,
                 )?;
@@ -3436,7 +3359,7 @@ impl LuaScriptRuntime {
                         let Ok(id32) = u32::try_from(id) else {
                             return Ok(-1i64);
                         };
-                        let br = bridge.lock().expect("bridge lock");
+                        let br = bridge.lock_recover();
                         if let Some(owner) = br.entity_owners.get(&id32) {
                             return Ok(if owner.is_valid() {
                                 i64::from(owner.0)
@@ -3469,7 +3392,7 @@ impl LuaScriptRuntime {
                         if !target_id.is_valid() || patch.is_empty() {
                             return Ok(false);
                         }
-                        let mut br = bridge.lock().expect("bridge lock");
+                        let mut br = bridge.lock_recover();
                         if br.world_ops.len() >= MAX_PENDING_OPS {
                             return Ok(false);
                         }
@@ -3500,7 +3423,7 @@ impl LuaScriptRuntime {
                             return Ok(true);
                         }
                         let (cta_id, ace_arc) = {
-                            let br = bridge.lock().expect("bridge lock");
+                            let br = bridge.lock_recover();
                             (
                                 br.player_identifiers.get(&pid).cloned(),
                                 br.ace_engine.clone(),
@@ -3509,10 +3432,7 @@ impl LuaScriptRuntime {
                         let Some(id) = cta_id else {
                             return Ok(false);
                         };
-                        Ok(ace_arc
-                            .lock()
-                            .expect("ace lock")
-                            .is_identity_allowed(&id, &object))
+                        Ok(ace_arc.lock_recover().is_identity_allowed(&id, &object))
                     })?,
                 )?;
             }
@@ -3523,11 +3443,10 @@ impl LuaScriptRuntime {
                     "AddAce",
                     lua.create_function(
                         move |_, (principal, object, allow): (String, String, bool)| {
-                            let mut br = bridge.lock().expect("bridge lock");
+                            let mut br = bridge.lock_recover();
                             br.check_capability(&res, ResourceCapability::AceMutate)?;
                             br.ace_engine
-                                .lock()
-                                .expect("ace lock")
+                                .lock_recover()
                                 .add_ace(&principal, &object, allow, Some(&res))
                                 .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
                             if br.ace_ops.len() < MAX_PENDING_OPS {
@@ -3549,9 +3468,9 @@ impl LuaScriptRuntime {
                 globals.set(
                     "RemoveAce",
                     lua.create_function(move |_, (principal, object): (String, String)| {
-                        let mut br = bridge.lock().expect("bridge lock");
+                        let mut br = bridge.lock_recover();
                         br.check_capability(&res, ResourceCapability::AceMutate)?;
-                        let removed = br.ace_engine.lock().expect("ace lock").remove_ace(
+                        let removed = br.ace_engine.lock_recover().remove_ace(
                             &principal,
                             &object,
                             Some(&res),
@@ -3573,12 +3492,11 @@ impl LuaScriptRuntime {
                 globals.set(
                     "AddPrincipal",
                     lua.create_function(move |_, (child, parent): (String, String)| {
-                        let mut br = bridge.lock().expect("bridge lock");
+                        let mut br = bridge.lock_recover();
                         br.check_capability(&res, ResourceCapability::AceMutate)?;
                         let added = br
                             .ace_engine
-                            .lock()
-                            .expect("ace lock")
+                            .lock_recover()
                             .add_principal(&child, &parent, Some(&res))
                             .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
                         if br.ace_ops.len() < MAX_PENDING_OPS {
@@ -3598,9 +3516,9 @@ impl LuaScriptRuntime {
                 globals.set(
                     "RemovePrincipal",
                     lua.create_function(move |_, (child, parent): (String, String)| {
-                        let mut br = bridge.lock().expect("bridge lock");
+                        let mut br = bridge.lock_recover();
                         br.check_capability(&res, ResourceCapability::AceMutate)?;
-                        let removed = br.ace_engine.lock().expect("ace lock").remove_principal(
+                        let removed = br.ace_engine.lock_recover().remove_principal(
                             &child,
                             &parent,
                             Some(&res),
@@ -3632,7 +3550,7 @@ impl LuaScriptRuntime {
                                 "invalid server callback name '{name}'"
                             )));
                         }
-                        let mut r = regs.lock().expect("local reg lock");
+                        let mut r = regs.lock_recover();
                         if !r.server_callbacks.contains_key(trimmed)
                             && r.server_callbacks.len() >= MAX_SERVER_CALLBACKS_PER_VM
                         {
@@ -3644,7 +3562,7 @@ impl LuaScriptRuntime {
                         if let Some(old_key) = r.server_callbacks.insert(trimmed.to_owned(), key) {
                             let _ = lua.remove_registry_value(old_key);
                         }
-                        let mut br = bridge.lock().expect("bridge lock");
+                        let mut br = bridge.lock_recover();
                         if br.server_callback_regs.len() < MAX_PENDING_OPS {
                             br.server_callback_regs
                                 .push((Arc::clone(&res), trimmed.to_owned()));
@@ -3671,7 +3589,7 @@ impl LuaScriptRuntime {
                                 Some(_) => return Ok(false),
                                 None => 100.0,
                             };
-                            let mut br = bridge.lock().expect("bridge lock");
+                            let mut br = bridge.lock_recover();
                             br.player_healths.insert(target_id, health);
                             if br.world_ops.len() < MAX_PENDING_OPS {
                                 br.world_ops.push((
@@ -3707,7 +3625,7 @@ impl LuaScriptRuntime {
                             if !americasm_scripting::valid_teleport_target(pos, heading) {
                                 return Ok(false);
                             }
-                            let mut br = bridge.lock().expect("bridge lock");
+                            let mut br = bridge.lock_recover();
                             if br.world_ops.len() < MAX_PENDING_OPS {
                                 br.world_ops.push((
                                     Arc::clone(&res),
@@ -3744,7 +3662,7 @@ impl LuaScriptRuntime {
                             } else {
                                 clean.trim().to_owned()
                             };
-                            let mut br = bridge.lock().expect("bridge lock");
+                            let mut br = bridge.lock_recover();
                             if br.world_ops.len() < MAX_PENDING_OPS {
                                 br.world_ops.push((
                                     Arc::clone(&res),
@@ -3777,7 +3695,7 @@ impl LuaScriptRuntime {
                             } else {
                                 clean.trim().to_owned()
                             };
-                            let mut br = bridge.lock().expect("bridge lock");
+                            let mut br = bridge.lock_recover();
                             if br.world_ops.len() < MAX_PENDING_OPS {
                                 br.world_ops.push((
                                     Arc::clone(&res),
@@ -3802,7 +3720,7 @@ impl LuaScriptRuntime {
                             return Ok(false);
                         }
                         let health = (raw_health as f32).clamp(0.0, 200.0);
-                        let mut br = bridge.lock().expect("bridge lock");
+                        let mut br = bridge.lock_recover();
                         br.player_healths.insert(target_id, health);
                         if br.world_ops.len() < MAX_PENDING_OPS {
                             br.world_ops.push((
@@ -3834,7 +3752,7 @@ impl LuaScriptRuntime {
                                 Some(v) => parse_lua_non_neg_int(v).unwrap_or(0).clamp(0, 9999) as u32,
                                 None => 0,
                             };
-                            let mut br = bridge.lock().expect("bridge lock");
+                            let mut br = bridge.lock_recover();
                             if br.world_ops.len() < MAX_PENDING_OPS {
                                 br.world_ops.push((
                                     Arc::clone(&res),
@@ -3865,7 +3783,7 @@ impl LuaScriptRuntime {
                         if weapon_hash == 0 {
                             return Ok(false);
                         }
-                        let mut br = bridge.lock().expect("bridge lock");
+                        let mut br = bridge.lock_recover();
                         if br.world_ops.len() < MAX_PENDING_OPS {
                             br.world_ops.push((
                                 Arc::clone(&res),
@@ -3912,7 +3830,7 @@ impl LuaScriptRuntime {
                                 ));
                             }
                             let opts = parse_lua_spawn_vehicle_opts(raw_opts)?;
-                            let mut br = bridge.lock().expect("bridge lock");
+                            let mut br = bridge.lock_recover();
                             br.check_capability(&res, ResourceCapability::EntitySpawn)?;
                             let raw_id = br.next_entity_id.max(1);
                             br.next_entity_id = raw_id.wrapping_add(1).max(1);
@@ -3953,7 +3871,7 @@ impl LuaScriptRuntime {
                         if id_u32 == 0 {
                             return Ok(false);
                         }
-                        let mut br = bridge.lock().expect("bridge lock");
+                        let mut br = bridge.lock_recover();
                         br.check_capability(&res, ResourceCapability::EntitySpawn)?;
                         // Only a queued delete is a delete: callers mark the car stored on true.
                         if br.world_ops.len() >= MAX_PENDING_OPS {
@@ -3986,7 +3904,7 @@ impl LuaScriptRuntime {
                                 Some(v) if v.is_finite() => (v as f32).clamp(0.0, 1.0),
                                 _ => 0.0,
                             };
-                            let mut br = bridge.lock().expect("bridge lock");
+                            let mut br = bridge.lock_recover();
                             if br.world_ops.len() < MAX_PENDING_OPS {
                                 br.world_ops.push((
                                     Arc::clone(&res),
@@ -4035,7 +3953,7 @@ impl LuaScriptRuntime {
                                 ));
                             }
                             let opts = parse_lua_spawn_world_prop_opts(raw_opts)?;
-                            let mut br = bridge.lock().expect("bridge lock");
+                            let mut br = bridge.lock_recover();
                             br.check_capability(&res, ResourceCapability::EntitySpawn)?;
                             let raw_id = br.next_entity_id.max(1);
                             br.next_entity_id = raw_id.wrapping_add(1).max(1);
@@ -4073,7 +3991,7 @@ impl LuaScriptRuntime {
                         if id_u32 == 0 {
                             return Ok(false);
                         }
-                        let mut br = bridge.lock().expect("bridge lock");
+                        let mut br = bridge.lock_recover();
                         br.check_capability(&res, ResourceCapability::EntitySpawn)?;
                         if br.world_ops.len() < MAX_PENDING_OPS {
                             br.world_ops.push((
@@ -4120,7 +4038,7 @@ impl LuaScriptRuntime {
                                 ));
                             }
                             let opts = parse_lua_spawn_server_ped_opts(raw_opts)?;
-                            let mut br = bridge.lock().expect("bridge lock");
+                            let mut br = bridge.lock_recover();
                             br.check_capability(&res, ResourceCapability::EntitySpawn)?;
                             let raw_id = br.next_entity_id.max(1);
                             br.next_entity_id = raw_id.wrapping_add(1).max(1);
@@ -4158,7 +4076,7 @@ impl LuaScriptRuntime {
                         if id_u32 == 0 {
                             return Ok(false);
                         }
-                        let mut br = bridge.lock().expect("bridge lock");
+                        let mut br = bridge.lock_recover();
                         br.check_capability(&res, ResourceCapability::EntitySpawn)?;
                         if br.world_ops.len() < MAX_PENDING_OPS {
                             br.world_ops.push((
@@ -4204,7 +4122,7 @@ impl LuaScriptRuntime {
                         }
                         let scale = parse_lua_marker_scale(&opts);
                         let color = parse_lua_marker_color(&opts);
-                        let mut br = bridge.lock().expect("bridge lock");
+                        let mut br = bridge.lock_recover();
                         let count = br
                             .world_markers
                             .values()
@@ -4240,7 +4158,7 @@ impl LuaScriptRuntime {
                         let Ok(id) = u32::try_from(raw_id) else {
                             return Ok(false);
                         };
-                        let mut br = bridge.lock().expect("bridge lock");
+                        let mut br = bridge.lock_recover();
                         let owned = br.world_markers.get(&id).is_some_and(|owner| *owner == res);
                         if !owned {
                             return Ok(false);
@@ -4279,7 +4197,7 @@ impl LuaScriptRuntime {
                             {
                                 return Ok(0i64);
                             }
-                            let mut br = bridge.lock().expect("bridge lock");
+                            let mut br = bridge.lock_recover();
                             let count = br
                                 .world_texts
                                 .values()
@@ -4314,7 +4232,7 @@ impl LuaScriptRuntime {
                         let Ok(id) = u32::try_from(raw_id) else {
                             return Ok(false);
                         };
-                        let mut br = bridge.lock().expect("bridge lock");
+                        let mut br = bridge.lock_recover();
                         let owned = br.world_texts.get(&id).is_some_and(|owner| *owner == res);
                         if !owned {
                             return Ok(false);
@@ -4362,7 +4280,7 @@ impl LuaScriptRuntime {
                                 Some(other) => parse_lua_hash_u64(other).unwrap_or(0),
                                 None => 0,
                             };
-                            let mut br = bridge.lock().expect("bridge lock");
+                            let mut br = bridge.lock_recover();
                             if br.client_world_ops.len() < MAX_PENDING_OPS {
                                 br.client_world_ops.push((
                                     Arc::clone(&res),
@@ -4385,7 +4303,7 @@ impl LuaScriptRuntime {
                 globals.set(
                     "StopEmote",
                     lua.create_function(move |_, ()| {
-                        let mut br = bridge.lock().expect("bridge lock");
+                        let mut br = bridge.lock_recover();
                         if br.client_world_ops.len() < MAX_PENDING_OPS {
                             br.client_world_ops
                                 .push((Arc::clone(&res), ClientWorldOp::StopEmote));
@@ -4419,7 +4337,7 @@ impl LuaScriptRuntime {
                                 _ => return Ok(false),
                             };
                             let req = parse_lua_shop_appearance_patch(sid, kind, &patch);
-                            let mut br = bridge.lock().expect("bridge lock");
+                            let mut br = bridge.lock_recover();
                             if br.client_world_ops.len() < MAX_PENDING_OPS {
                                 br.client_world_ops.push((
                                     Arc::clone(&res),
@@ -4440,7 +4358,7 @@ impl LuaScriptRuntime {
                         if key.is_empty() {
                             return Ok(false);
                         }
-                        let br = bridge.lock().expect("bridge lock");
+                        let br = bridge.lock_recover();
                         if br.control_input_suppressed {
                             return Ok(false);
                         }
@@ -4470,7 +4388,7 @@ impl LuaScriptRuntime {
                             for a in args {
                                 sv_args.push(lua_to_script_value(a, 0)?);
                             }
-                            let mut r = regs.lock().expect("local reg lock");
+                            let mut r = regs.lock_recover();
                             if r.pending_rpc_callbacks.len() + r.pending_rpc_threads.len()
                                 >= MAX_PENDING_RPC_PER_VM
                             {
@@ -4479,7 +4397,7 @@ impl LuaScriptRuntime {
                                 )));
                             }
                             let req_id = {
-                                let mut br = bridge.lock().expect("bridge lock");
+                                let mut br = bridge.lock_recover();
                                 let id = br.alloc_rpc_req_id();
                                 if br.outbound_events.len() < MAX_PENDING_OPS {
                                     br.outbound_events.push(OutboundEvent::Server {
@@ -4539,7 +4457,7 @@ impl LuaScriptRuntime {
                             sv_args.push(lua_to_script_value(a, 0)?);
                         }
                         {
-                            let r = regs.lock().expect("local reg lock");
+                            let r = regs.lock_recover();
                             if r.pending_rpc_callbacks.len() + r.pending_rpc_threads.len()
                                 >= MAX_PENDING_RPC_PER_VM
                             {
@@ -4548,7 +4466,7 @@ impl LuaScriptRuntime {
                                 )));
                             }
                         }
-                        let mut br = bridge.lock().expect("bridge lock");
+                        let mut br = bridge.lock_recover();
                         let req_id = br.alloc_rpc_req_id();
                         if br.outbound_events.len() < MAX_PENDING_OPS {
                             br.outbound_events.push(OutboundEvent::Server {
@@ -4615,7 +4533,7 @@ impl LuaScriptRuntime {
                                 americasm_scripting::MAX_NUI_JSON_BYTES
                             )));
                         }
-                        let mut br = bridge.lock().expect("bridge lock");
+                        let mut br = bridge.lock_recover();
                         br.check_capability(&res, ResourceCapability::Nui)?;
                         if br.nui_messages.len() < MAX_PENDING_OPS {
                             br.nui_messages.push((Arc::clone(&res), json));
@@ -4630,7 +4548,7 @@ impl LuaScriptRuntime {
                 globals.set(
                     "SetNuiFocus",
                     lua.create_function(move |_, (has_focus, has_cursor): (bool, bool)| {
-                        let mut br = bridge.lock().expect("bridge lock");
+                        let mut br = bridge.lock_recover();
                         br.check_capability(&res, ResourceCapability::Nui)?;
                         if br.nui_focus_ops.len() < MAX_PENDING_OPS {
                             br.nui_focus_ops
@@ -4646,7 +4564,7 @@ impl LuaScriptRuntime {
                 globals.set(
                     "SetNuiFocusKeepInput",
                     lua.create_function(move |_, keep_input: bool| {
-                        let mut br = bridge.lock().expect("bridge lock");
+                        let mut br = bridge.lock_recover();
                         br.check_capability(&res, ResourceCapability::Nui)?;
                         if br.nui_keep_input_ops.len() < MAX_PENDING_OPS {
                             br.nui_keep_input_ops.push((Arc::clone(&res), keep_input));
@@ -4674,10 +4592,10 @@ impl LuaScriptRuntime {
                             )));
                         }
                         {
-                            let br = bridge.lock().expect("bridge lock");
+                            let br = bridge.lock_recover();
                             br.check_capability(&res, ResourceCapability::Nui)?;
                         }
-                        let mut r = regs.lock().expect("local reg lock");
+                        let mut r = regs.lock_recover();
                         if !r.nui_callbacks.contains_key(trimmed)
                             && r.nui_callbacks.len() >= MAX_NUI_CALLBACKS_PER_VM
                         {
@@ -4689,7 +4607,7 @@ impl LuaScriptRuntime {
                         if let Some(old_key) = r.nui_callbacks.insert(trimmed.to_owned(), key) {
                             let _ = lua.remove_registry_value(old_key);
                         }
-                        let mut br = bridge.lock().expect("bridge lock");
+                        let mut br = bridge.lock_recover();
                         if br.nui_callback_regs.len() < MAX_PENDING_OPS {
                             br.nui_callback_regs
                                 .push((Arc::clone(&res), trimmed.to_owned()));
@@ -4706,7 +4624,7 @@ impl LuaScriptRuntime {
             globals.set(
                 "CancelEvent",
                 lua.create_function(move |_, ()| {
-                    bridge.lock().expect("bridge lock").event_canceled = true;
+                    bridge.lock_recover().event_canceled = true;
                     Ok(())
                 })?,
             )?;
@@ -4715,9 +4633,7 @@ impl LuaScriptRuntime {
             let bridge = self.bridge.clone();
             globals.set(
                 "WasEventCanceled",
-                lua.create_function(move |_, ()| {
-                    Ok(bridge.lock().expect("bridge lock").event_canceled)
-                })?,
+                lua.create_function(move |_, ()| Ok(bridge.lock_recover().event_canceled))?,
             )?;
         }
 
@@ -4741,11 +4657,7 @@ impl LuaScriptRuntime {
                 lua.create_function(
                     move |lua, (_self_tbl, name, func): (Table, String, Function)| {
                         let key = lua.create_registry_value(func)?;
-                        regs_for_call
-                            .lock()
-                            .expect("local reg lock")
-                            .exports
-                            .insert(name, key);
+                        regs_for_call.lock_recover().exports.insert(name, key);
                         Ok(())
                     },
                 )?,
@@ -4790,7 +4702,7 @@ impl LuaScriptRuntime {
                                 if target_res == self_res {
                                     // Same-resource export call executes directly on active Lua state.
                                     let func: Function = {
-                                        let r = self_regs.lock().expect("local reg lock");
+                                        let r = self_regs.lock_recover();
                                         let key = r.exports.get(&export_name).ok_or_else(|| {
                                             mlua::Error::RuntimeError(format!(
                                                 "export '{target_res}:{export_name}' not found"
@@ -4808,7 +4720,7 @@ impl LuaScriptRuntime {
                                 }
 
                                 let target_vm = {
-                                    let guard = vms.lock().expect("vms lock");
+                                    let guard = vms.lock_recover();
                                     guard.get(&target_res).cloned()
                                 }
                                 .ok_or_else(|| {
@@ -4949,10 +4861,7 @@ impl LuaScriptRuntime {
         args: Vec<ScriptValue>,
         host: &dyn ScriptHostApi,
     ) -> Result<(bool, ScriptValue), ScriptError> {
-        self.bridge
-            .lock()
-            .expect("bridge lock")
-            .sync_from_host(host);
+        self.bridge.lock_recover().sync_from_host(host);
         self.collect_vms_into_scratch();
 
         let mut target_vm: Option<Arc<Mutex<ResourceVm>>> = None;
@@ -4960,7 +4869,7 @@ impl LuaScriptRuntime {
             let vm_arc = self.scratch_vms[idx].clone();
             let has_cb = {
                 let vm = vm_arc.lock().expect("vm lock");
-                let reg = vm.regs.lock().expect("local reg lock");
+                let reg = vm.regs.lock_recover();
                 reg.server_callbacks.contains_key(name)
             };
             if has_cb {
@@ -4981,7 +4890,7 @@ impl LuaScriptRuntime {
         let outcome: (bool, ScriptValue) = {
             let mut vm = vm_arc.lock().expect("vm lock");
             let func_opt: Option<Function> = {
-                let mut reg = vm.regs.lock().expect("local reg lock");
+                let mut reg = vm.regs.lock_recover();
                 reg.db_calls_remaining = MAX_DB_CALLS_PER_TURN;
                 reg.server_callbacks
                     .get(name)
@@ -5033,10 +4942,7 @@ impl LuaScriptRuntime {
         if let Some(q) = to_quarantine {
             self.quarantine_resource_with_host(&q, Some(host));
         }
-        self.bridge
-            .lock()
-            .expect("bridge lock")
-            .flush_to_host(host)?;
+        self.bridge.lock_recover().flush_to_host(host)?;
         Ok(outcome)
     }
 
@@ -5052,10 +4958,7 @@ impl LuaScriptRuntime {
         host: &dyn ScriptHostApi,
     ) -> Result<(bool, String), ScriptError> {
         let payload_val = ScriptValue::from_json(payload_json)?;
-        self.bridge
-            .lock()
-            .expect("bridge lock")
-            .sync_from_host(host);
+        self.bridge.lock_recover().sync_from_host(host);
         self.collect_vms_into_scratch();
 
         let mut target_vm: Option<Arc<Mutex<ResourceVm>>> = None;
@@ -5067,7 +4970,7 @@ impl LuaScriptRuntime {
                 if !res_ok {
                     false
                 } else {
-                    let reg = vm.regs.lock().expect("local reg lock");
+                    let reg = vm.regs.lock_recover();
                     reg.nui_callbacks.contains_key(name)
                 }
             };
@@ -5089,7 +4992,7 @@ impl LuaScriptRuntime {
         let outcome: (bool, String) = {
             let mut vm = vm_arc.lock().expect("vm lock");
             let func_opt: Option<Function> = {
-                let reg = vm.regs.lock().expect("local reg lock");
+                let reg = vm.regs.lock_recover();
                 reg.nui_callbacks
                     .get(name)
                     .and_then(|k| vm.lua.registry_value::<Function>(k).ok())
@@ -5118,7 +5021,7 @@ impl LuaScriptRuntime {
                     Some(v) => lua_to_script_value(v, 0)?,
                     None => ScriptValue::Null,
                 };
-                *reply_slot_cb.lock().expect("nui reply lock") = Some(sv);
+                *reply_slot_cb.lock_recover() = Some(sv);
                 Ok(())
             }) {
                 Ok(f) => f,
@@ -5141,7 +5044,7 @@ impl LuaScriptRuntime {
 
             match res {
                 Ok(ret_val) => {
-                    let captured = reply_slot.lock().expect("nui reply lock").take();
+                    let captured = reply_slot.lock_recover().take();
                     let final_sv = if let Some(sv) = captured {
                         sv
                     } else if !matches!(ret_val, Value::Nil) {
@@ -5181,10 +5084,7 @@ impl LuaScriptRuntime {
         if let Some(q) = to_quarantine {
             self.quarantine_resource_with_host(&q, Some(host));
         }
-        self.bridge
-            .lock()
-            .expect("bridge lock")
-            .flush_to_host(host)?;
+        self.bridge.lock_recover().flush_to_host(host)?;
         Ok(outcome)
     }
 
@@ -5197,10 +5097,7 @@ impl LuaScriptRuntime {
         payload: ScriptValue,
         host: &dyn ScriptHostApi,
     ) -> Result<bool, ScriptError> {
-        self.bridge
-            .lock()
-            .expect("bridge lock")
-            .sync_from_host(host);
+        self.bridge.lock_recover().sync_from_host(host);
         self.collect_vms_into_scratch();
 
         let mut handled = false;
@@ -5213,7 +5110,7 @@ impl LuaScriptRuntime {
 
             // 1. Check callback-style waiters (`TriggerServerCallback`).
             let cb_entry = {
-                let mut reg = vm.regs.lock().expect("local reg lock");
+                let mut reg = vm.regs.lock_recover();
                 reg.pending_rpc_callbacks.remove(&req_id)
             };
             if let Some(pending) = cb_entry {
@@ -5251,7 +5148,7 @@ impl LuaScriptRuntime {
 
             // 2. Check coroutine-await waiters (`AwaitServerCallback`).
             let thread_entry = {
-                let mut reg = vm.regs.lock().expect("local reg lock");
+                let mut reg = vm.regs.lock_recover();
                 reg.pending_rpc_threads.remove(&req_id)
             };
             if let Some(pending) = thread_entry {
@@ -5280,7 +5177,7 @@ impl LuaScriptRuntime {
                         match resume_res {
                             Ok(yielded) => {
                                 if thread.status() == ThreadStatus::Resumable {
-                                    let mut reg = vm.regs.lock().expect("local reg lock");
+                                    let mut reg = vm.regs.lock_recover();
                                     let now_ms = reg.now_ms;
                                     if let Some((next_req, timeout_ms)) =
                                         extract_rpc_await(&yielded)
@@ -5324,10 +5221,7 @@ impl LuaScriptRuntime {
         for q in to_quarantine {
             self.quarantine_resource_with_host(&q, Some(host));
         }
-        self.bridge
-            .lock()
-            .expect("bridge lock")
-            .flush_to_host(host)?;
+        self.bridge.lock_recover().flush_to_host(host)?;
         if let Some(err) = first_err {
             return Err(err);
         }
@@ -5342,11 +5236,11 @@ impl LuaScriptRuntime {
         host: &dyn ScriptHostApi,
     ) -> Result<usize, ScriptError> {
         let pending_ids: Vec<u32> = {
-            let vms = self.vms.lock().expect("vms lock");
+            let vms = self.vms.lock_recover();
             let mut ids = Vec::new();
             for vm_arc in vms.values() {
                 let vm = vm_arc.lock().expect("vm lock");
-                let reg = vm.regs.lock().expect("local reg lock");
+                let reg = vm.regs.lock_recover();
                 ids.extend(reg.pending_rpc_callbacks.keys().copied());
                 ids.extend(reg.pending_rpc_threads.keys().copied());
             }
@@ -5373,7 +5267,7 @@ impl LuaScriptRuntime {
         host: &dyn ScriptHostApi,
     ) -> Result<(), ScriptError> {
         let changes = {
-            let mut br = self.bridge.lock().expect("bridge lock");
+            let mut br = self.bridge.lock_recover();
             std::mem::take(&mut br.pending_bag_changes)
         };
         if changes.is_empty() {
@@ -5388,7 +5282,7 @@ impl LuaScriptRuntime {
             let mut vm = vm_arc.lock().expect("vm lock");
 
             let matching_calls: Vec<(Function, String, String, BagValue, bool)> = {
-                let reg = vm.regs.lock().expect("local reg lock");
+                let reg = vm.regs.lock_recover();
                 if reg.bag_watchers.is_empty() {
                     Vec::new()
                 } else {
@@ -5444,10 +5338,7 @@ impl LuaScriptRuntime {
         for q in to_quarantine {
             self.quarantine_resource_with_host(&q, Some(host));
         }
-        self.bridge
-            .lock()
-            .expect("bridge lock")
-            .flush_to_host(host)?;
+        self.bridge.lock_recover().flush_to_host(host)?;
         if let Some(err) = first_err {
             return Err(err);
         }
@@ -5477,7 +5368,7 @@ impl LuaScriptRuntime {
             };
         }
         {
-            let mut br = self.bridge.lock().expect("bridge lock");
+            let mut br = self.bridge.lock_recover();
             br.sync_from_host(host);
             br.event_canceled = false;
         }
@@ -5529,7 +5420,7 @@ impl LuaScriptRuntime {
                 Many(Vec<Function>),
             }
             let funcs = {
-                let mut reg = vm.regs.lock().expect("local reg lock");
+                let mut reg = vm.regs.lock_recover();
                 reg.db_calls_remaining = MAX_DB_CALLS_PER_TURN;
                 if is_network && !reg.net_events.contains(&ev.name) {
                     EventFuncs::None
@@ -5637,7 +5528,7 @@ impl LuaScriptRuntime {
             self.quarantine_resource_with_host(&q, Some(host));
         }
         let canceled = {
-            let mut br = self.bridge.lock().expect("bridge lock");
+            let mut br = self.bridge.lock_recover();
             let c = br.event_canceled;
             br.flush_to_host(host)?;
             c
@@ -5672,29 +5563,22 @@ impl LuaScriptRuntime {
         args: Vec<ScriptValue>,
         host: &dyn ScriptHostApi,
     ) -> Result<ScriptValue, ScriptError> {
-        self.bridge
-            .lock()
-            .expect("bridge lock")
-            .sync_from_host(host);
+        self.bridge.lock_recover().sync_from_host(host);
         let vm_arc = self
             .vms
-            .lock()
-            .expect("vms lock")
+            .lock_recover()
             .get(resource)
             .cloned()
             .ok_or_else(|| ScriptError::ResourceNotLoaded(resource.to_owned()))?;
         let res = {
             let mut vm = vm_arc.lock().expect("vm lock");
-            vm.regs.lock().expect("local reg lock").db_calls_remaining = MAX_DB_CALLS_PER_TURN;
+            vm.regs.lock_recover().db_calls_remaining = MAX_DB_CALLS_PER_TURN;
             vm.call_registered_export(invoker, export, &args)
         };
         if matches!(res, Err(ScriptError::WatchdogTimeout { .. })) {
             self.quarantine_resource_with_host(resource, Some(host));
         }
-        self.bridge
-            .lock()
-            .expect("bridge lock")
-            .flush_to_host(host)?;
+        self.bridge.lock_recover().flush_to_host(host)?;
         res
     }
 }
@@ -5732,8 +5616,7 @@ impl ScriptRuntime for LuaScriptRuntime {
         let db_prefix = resource_db_table_prefix(&name);
         if let Some(owner) = self
             .vms
-            .lock()
-            .expect("vms lock")
+            .lock_recover()
             .keys()
             .find(|k| **k != name && resource_db_table_prefix(k) == db_prefix)
         {
@@ -5747,7 +5630,7 @@ impl ScriptRuntime for LuaScriptRuntime {
         };
 
         {
-            let mut br = self.bridge.lock().expect("bridge lock");
+            let mut br = self.bridge.lock_recover();
             br.sync_from_host(host);
             br.resource_caps.insert(
                 name.clone(),
@@ -5792,7 +5675,7 @@ impl ScriptRuntime for LuaScriptRuntime {
             let tripped = watchdog.tripped();
             let elapsed = watchdog.last_elapsed_us();
             if let Err(e) = exec_res {
-                let _ = self.bridge.lock().expect("bridge lock").flush_to_host(host);
+                let _ = self.bridge.lock_recover().flush_to_host(host);
                 if tripped {
                     self.quarantine_resource_with_host(&name, Some(host));
                     return Err(ScriptError::WatchdogTimeout {
@@ -5802,18 +5685,14 @@ impl ScriptRuntime for LuaScriptRuntime {
                     });
                 }
                 {
-                    let mut br = self.bridge.lock().expect("bridge lock");
+                    let mut br = self.bridge.lock_recover();
                     br.resource_caps.remove(&name);
                     br.blips.retain(|_, owner| owner.as_ref() != name.as_str());
                     br.world_markers
                         .retain(|_, owner| owner.as_ref() != name.as_str());
                     br.world_texts
                         .retain(|_, owner| owner.as_ref() != name.as_str());
-                    let _ = br
-                        .ace_engine
-                        .lock()
-                        .expect("ace lock")
-                        .revoke_resource(&name);
+                    let _ = br.ace_engine.lock_recover().revoke_resource(&name);
                 }
                 let _ = host.dispose_resource(&name);
                 return Err(map_lua_error(&name, e));
@@ -5838,39 +5717,28 @@ impl ScriptRuntime for LuaScriptRuntime {
                 ..ResourceMetrics::default()
             },
         };
-        self.quarantined
-            .lock()
-            .expect("quarantined lock")
-            .remove(&name);
+        self.quarantined.lock_recover().remove(&name);
         self.vms
-            .lock()
-            .expect("vms lock")
+            .lock_recover()
             .insert(name, Arc::new(Mutex::new(vm)));
-        self.bridge
-            .lock()
-            .expect("bridge lock")
-            .flush_to_host(host)?;
+        self.bridge.lock_recover().flush_to_host(host)?;
         Ok(())
     }
 
     fn unload_resource(&mut self, name: &str) -> Result<(), ScriptError> {
-        let removed = self.vms.lock().expect("vms lock").remove(name);
+        let removed = self.vms.lock_recover().remove(name);
         let Some(vm_arc) = removed else {
             return Err(ScriptError::ResourceNotLoaded(name.to_owned()));
         };
         // Stop GC before dropping the VM so unguarded finalizers can never hang host teardown (`SEC-04`).
         vm_arc.lock().expect("vm lock").lua.gc_stop();
-        let mut br = self.bridge.lock().expect("bridge lock");
+        let mut br = self.bridge.lock_recover();
         br.blips.retain(|_, owner| owner.as_ref() != name);
         br.world_markers.retain(|_, owner| owner.as_ref() != name);
         br.world_texts.retain(|_, owner| owner.as_ref() != name);
         br.kvp_find_handles.clear_resource(name);
         br.resource_caps.remove(name);
-        let _ = br
-            .ace_engine
-            .lock()
-            .expect("ace lock")
-            .revoke_resource(name);
+        let _ = br.ace_engine.lock_recover().revoke_resource(name);
         Ok(())
     }
 
@@ -5913,10 +5781,7 @@ impl ScriptRuntime for LuaScriptRuntime {
     }
 
     fn tick(&mut self, dt_ms: u32, host: &dyn ScriptHostApi) -> Result<(), ScriptError> {
-        self.bridge
-            .lock()
-            .expect("bridge lock")
-            .sync_from_host(host);
+        self.bridge.lock_recover().sync_from_host(host);
         let mut first_err: Option<ScriptError> = None;
         if let Err(err) = self.dispatch_state_bag_changes(host) {
             first_err = Some(err);
@@ -5935,7 +5800,7 @@ impl ScriptRuntime for LuaScriptRuntime {
                 Many(Vec<Function>),
             }
             let funcs = {
-                let mut reg = vm.regs.lock().expect("local reg lock");
+                let mut reg = vm.regs.lock_recover();
                 reg.db_calls_remaining = MAX_DB_CALLS_PER_TURN;
                 match reg.tick_handlers.as_slice() {
                     [] => TickFuncs::None,
@@ -6078,7 +5943,7 @@ impl ScriptRuntime for LuaScriptRuntime {
             // same cumulative per-tick `hard_budget_us` deadline (`SEC-04`).
             if !vm_quarantined {
                 let (now_ms, mut due, expired_cbs, expired_rpc_threads) = {
-                    let mut reg = vm.regs.lock().expect("local reg lock");
+                    let mut reg = vm.regs.lock_recover();
                     reg.now_ms = reg.now_ms.saturating_add(u64::from(dt_ms));
                     let now = reg.now_ms;
                     let mut ready = Vec::new();
@@ -6166,7 +6031,7 @@ impl ScriptRuntime for LuaScriptRuntime {
                             vm.record_sample(elapsed, warned, tripped);
                             if tripped {
                                 let _ = vm.lua.remove_registry_value(pending.key);
-                                vm.regs.lock().expect("local reg lock").in_flight_threads = 0;
+                                vm.regs.lock_recover().in_flight_threads = 0;
                                 to_quarantine.push(vm.name.clone());
                                 vm_quarantined = true;
                                 if first_err.is_none() {
@@ -6181,7 +6046,7 @@ impl ScriptRuntime for LuaScriptRuntime {
                             match resume_res {
                                 Ok(yielded) => {
                                     if thread.status() == ThreadStatus::Resumable {
-                                        let mut reg = vm.regs.lock().expect("local reg lock");
+                                        let mut reg = vm.regs.lock_recover();
                                         reg.in_flight_threads =
                                             reg.in_flight_threads.saturating_sub(1);
                                         if let Some((next_req, timeout_ms)) =
@@ -6206,14 +6071,14 @@ impl ScriptRuntime for LuaScriptRuntime {
                                         }
                                     } else {
                                         let _ = vm.lua.remove_registry_value(pending.key);
-                                        let mut reg = vm.regs.lock().expect("local reg lock");
+                                        let mut reg = vm.regs.lock_recover();
                                         reg.in_flight_threads =
                                             reg.in_flight_threads.saturating_sub(1);
                                     }
                                 }
                                 Err(e) => {
                                     let _ = vm.lua.remove_registry_value(pending.key);
-                                    let mut reg = vm.regs.lock().expect("local reg lock");
+                                    let mut reg = vm.regs.lock_recover();
                                     reg.in_flight_threads = reg.in_flight_threads.saturating_sub(1);
                                     if first_err.is_none() {
                                         first_err = Some(map_lua_error(&vm.name, e));
@@ -6222,7 +6087,7 @@ impl ScriptRuntime for LuaScriptRuntime {
                             }
                         } else {
                             let _ = vm.lua.remove_registry_value(pending.key);
-                            let mut reg = vm.regs.lock().expect("local reg lock");
+                            let mut reg = vm.regs.lock_recover();
                             reg.in_flight_threads = reg.in_flight_threads.saturating_sub(1);
                         }
                     }
@@ -6233,7 +6098,7 @@ impl ScriptRuntime for LuaScriptRuntime {
                     for st in due {
                         if spent_us >= hard_budget_us {
                             let _ = vm.lua.remove_registry_value(st.key);
-                            vm.regs.lock().expect("local reg lock").in_flight_threads = 0;
+                            vm.regs.lock_recover().in_flight_threads = 0;
                             let err = ScriptError::WatchdogTimeout {
                                 resource: vm.name.clone(),
                                 elapsed_us: spent_us,
@@ -6251,7 +6116,7 @@ impl ScriptRuntime for LuaScriptRuntime {
                         let thread_res = vm.lua.registry_value::<Thread>(&st.key);
                         let Ok(thread) = thread_res else {
                             let _ = vm.lua.remove_registry_value(st.key);
-                            let mut reg = vm.regs.lock().expect("local reg lock");
+                            let mut reg = vm.regs.lock_recover();
                             reg.in_flight_threads = reg.in_flight_threads.saturating_sub(1);
                             continue;
                         };
@@ -6277,7 +6142,7 @@ impl ScriptRuntime for LuaScriptRuntime {
 
                         if tripped {
                             let _ = vm.lua.remove_registry_value(st.key);
-                            vm.regs.lock().expect("local reg lock").in_flight_threads = 0;
+                            vm.regs.lock_recover().in_flight_threads = 0;
                             let err = ScriptError::WatchdogTimeout {
                                 resource: vm.name.clone(),
                                 elapsed_us: spent_us,
@@ -6295,7 +6160,7 @@ impl ScriptRuntime for LuaScriptRuntime {
                         match resume_res {
                             Ok(yielded) => {
                                 if thread.status() == ThreadStatus::Resumable {
-                                    let mut reg = vm.regs.lock().expect("local reg lock");
+                                    let mut reg = vm.regs.lock_recover();
                                     reg.in_flight_threads = reg.in_flight_threads.saturating_sub(1);
                                     if let Some((req_id, timeout_ms)) = extract_rpc_await(&yielded)
                                     {
@@ -6317,13 +6182,13 @@ impl ScriptRuntime for LuaScriptRuntime {
                                     }
                                 } else {
                                     let _ = vm.lua.remove_registry_value(st.key);
-                                    let mut reg = vm.regs.lock().expect("local reg lock");
+                                    let mut reg = vm.regs.lock_recover();
                                     reg.in_flight_threads = reg.in_flight_threads.saturating_sub(1);
                                 }
                             }
                             Err(e) => {
                                 let _ = vm.lua.remove_registry_value(st.key);
-                                let mut reg = vm.regs.lock().expect("local reg lock");
+                                let mut reg = vm.regs.lock_recover();
                                 reg.in_flight_threads = reg.in_flight_threads.saturating_sub(1);
                                 let err = map_lua_error(&vm.name, e);
                                 tracing::warn!(resource = %vm.name, %err, "isolated Lua coroutine runtime error");
@@ -6361,10 +6226,7 @@ impl ScriptRuntime for LuaScriptRuntime {
         for q in to_quarantine {
             self.quarantine_resource_with_host(&q, Some(host));
         }
-        self.bridge
-            .lock()
-            .expect("bridge lock")
-            .flush_to_host(host)?;
+        self.bridge.lock_recover().flush_to_host(host)?;
         if let Err(err) = self.dispatch_state_bag_changes(host)
             && first_err.is_none()
         {
@@ -6377,15 +6239,11 @@ impl ScriptRuntime for LuaScriptRuntime {
     }
 
     fn metrics(&self, resource: &str) -> Option<ResourceMetrics> {
-        if let Some(vm_arc) = self.vms.lock().expect("vms lock").get(resource).cloned() {
+        if let Some(vm_arc) = self.vms.lock_recover().get(resource).cloned() {
             let m = vm_arc.lock().expect("vm lock").metrics_snapshot();
             return Some(m);
         }
-        self.quarantined
-            .lock()
-            .expect("quarantined lock")
-            .get(resource)
-            .cloned()
+        self.quarantined.lock_recover().get(resource).cloned()
     }
 }
 
@@ -6592,7 +6450,7 @@ fn build_connecting_deferral_args(
     // Arg 2: `setKickReason(reason)`
     let br_kick = Arc::clone(bridge);
     let set_kick_reason = lua.create_function(move |_, reason: String| {
-        let mut br = br_kick.lock().expect("bridge lock");
+        let mut br = br_kick.lock_recover();
         if br.deferral_actions.len() < MAX_PENDING_OPS {
             let trimmed = truncate_str_bytes(&reason, 512).to_owned();
             br.deferral_actions.push(DeferralAction {
@@ -6611,7 +6469,7 @@ fn build_connecting_deferral_args(
         def_tbl.set(
             "defer",
             lua.create_function(move |_, ()| {
-                let mut st = br.lock().expect("bridge lock");
+                let mut st = br.lock_recover();
                 if st.deferral_actions.len() < MAX_PENDING_OPS {
                     st.deferral_actions.push(DeferralAction {
                         token,
@@ -6627,7 +6485,7 @@ fn build_connecting_deferral_args(
         def_tbl.set(
             "update",
             lua.create_function(move |_, msg: String| {
-                let mut st = br.lock().expect("bridge lock");
+                let mut st = br.lock_recover();
                 if st.deferral_actions.len() < MAX_PENDING_OPS {
                     let trimmed = truncate_str_bytes(&msg, 512).to_owned();
                     st.deferral_actions.push(DeferralAction {
@@ -6644,7 +6502,7 @@ fn build_connecting_deferral_args(
         def_tbl.set(
             "done",
             lua.create_function(move |_, reason: Option<String>| {
-                let mut st = br.lock().expect("bridge lock");
+                let mut st = br.lock_recover();
                 if st.deferral_actions.len() < MAX_PENDING_OPS {
                     let clean = reason
                         .map(|r| truncate_str_bytes(r.trim(), 512).to_owned())
@@ -7339,5 +7197,18 @@ mod watchdog_strike_tests {
         assert_eq!(resolve_rage9_model_alias("ambulance_unit"), "ambulance");
         assert_eq!(resolve_rage9_model_alias("cheetah"), "cheetah2");
         assert_eq!(resolve_rage9_model_alias("granger"), "granger3600lx");
+    }
+    #[test]
+    fn poisoned_bridge_lock_does_not_break_later_calls() {
+        let rt = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+        let bridge = rt.bridge.clone();
+        let _ = std::thread::spawn(move || {
+            let _g = bridge.lock().unwrap();
+            panic!("poison");
+        })
+        .join();
+        assert!(rt.bridge.is_poisoned());
+        rt.set_db_bridge(None);
+        rt.set_kvp_bridge(None);
     }
 }
