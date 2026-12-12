@@ -4785,3 +4785,35 @@ fn creator_game_characters_browser_outfit_and_rules() {
     let _ = ui.on_escape();
     assert!(!ui.creator_browse_open);
 }
+
+#[test]
+fn pause_map_own_arrow_is_the_blip_where_the_player_stands() {
+    use americasm::pause_ui::own_arrow_at;
+    let me = [-5352.7_f32, 3496.3, 66.7];
+    // The arrow follows the player; the map stores it at the player's x/y.
+    assert!(own_arrow_at([-5352.6, 3496.2], me));
+    assert!(own_arrow_at([-5350.5, 3497.5], me));
+    // A shop or another player's blip a few metres away is not the player's own arrow.
+    assert!(!own_arrow_at([-5345.0, 3496.3], me));
+    assert!(!own_arrow_at([f32::NAN, 3496.3], me));
+}
+
+#[test]
+fn pause_map_self_label_draws_the_name_beside_the_cursor_and_nothing_without_one() {
+    use americasm::overlay_ui::{OverlayCanvas, render_map_self_label};
+    let mut canvas = OverlayCanvas::new(1920, 1080);
+    render_map_self_label(&mut canvas, "Lucas", 900, 500);
+    let b = canvas.content_bounds().expect("the label is drawn");
+    assert!(b.x0 >= 900 + 20 && b.y0 < 500 && b.y1 > 500, "{b:?}");
+
+    // Near the right edge the card flips to the left of the cursor and stays on screen.
+    let mut canvas = OverlayCanvas::new(1920, 1080);
+    render_map_self_label(&mut canvas, "Lucas", 1910, 1075);
+    let b = canvas.content_bounds().expect("the label is drawn");
+    assert!(b.x1 <= 1910 && b.y1 <= 1080, "{b:?}");
+
+    let mut canvas = OverlayCanvas::new(1920, 1080);
+    render_map_self_label(&mut canvas, "  ", 900, 500);
+    render_map_self_label(&mut canvas, "Lucas", -1, -1);
+    assert!(canvas.content_bounds().is_none());
+}

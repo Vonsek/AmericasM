@@ -582,6 +582,11 @@ impl ClientTransport {
         self.identity.as_ref().map(PlayerIdentity::id)
     }
 
+    /// The nickname this client connected with: the name the server and other players see.
+    pub fn nickname(&self) -> &str {
+        &self.nickname
+    }
+
     /// Returns true once the LMP2 ChaCha20-Poly1305 encrypted session is established.
     pub fn is_encrypted(&self) -> bool {
         matches!(self.handshake, HandshakeState::Established(_))

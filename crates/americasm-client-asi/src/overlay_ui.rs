@@ -1054,6 +1054,9 @@ pub struct InWorldHudSnapshot {
     pub active_remote_props: u32,
     pub fps: u32,
     pub local_nickname: String,
+    /// The game's pause map has its cursor on the local player's own arrow: the overlay labels
+    /// it with `local_nickname` next to the mouse cursor.
+    pub map_self_hover: bool,
     pub cash: Option<i64>,
     pub bank: Option<i64>,
     pub voice_enabled: bool,
@@ -4061,6 +4064,11 @@ impl StandaloneOverlayUi {
                 h.u32(hud.active_remote_vehicles);
                 h.u32(hud.active_remote_props);
                 h.str(&hud.local_nickname);
+                h.bool(hud.map_self_hover);
+                if hud.map_self_hover {
+                    h.u32(self.cursor_x as u32);
+                    h.u32(self.cursor_y as u32);
+                }
                 h.opt_i64(hud.cash);
                 h.opt_i64(hud.bank);
                 h.bool(hud.voice_enabled);
@@ -7210,6 +7218,12 @@ impl StandaloneOverlayUi {
             render_world_3d_overlay(canvas, hud);
         }
 
+        // 0a. The pause map's cursor rests on the player's own arrow: show their name beside it,
+        // the way other players' names show over their heads.
+        if hud.map_self_hover {
+            render_map_self_label(canvas, &hud.local_nickname, self.cursor_x, self.cursor_y);
+        }
+
         // 0b. Flat Industrial Resmon HUD Strip (toggled via F8 `resmon` command, zero gradients).
         if self.resmon_hud_open {
             self.render_resmon_hud_strip(canvas, hud);
@@ -9926,6 +9940,37 @@ fn draw_ground_ring(
             },
         );
     }
+}
+
+/// The player's own name in a small card to the right of the pause map cursor (`x`, `y` in canvas
+/// coordinates), kept on screen. Nothing is drawn without a name or a cursor position.
+pub fn render_map_self_label(canvas: &mut OverlayCanvas, name: &str, x: i32, y: i32) {
+    let name = name.trim();
+    if name.is_empty() || x < 0 || y < 0 {
+        return;
+    }
+    let label: String = name.chars().take(32).collect();
+    let (tw, th) = OverlayCanvas::measure_text(&label, OverlayFont::SegoeUi, 16, 700);
+    let (pad_x, pad_y) = (12, 7);
+    let (bw, bh) = (tw + 2 * pad_x, th + 2 * pad_y);
+    let (w, h) = (canvas.width as i32, canvas.height as i32);
+    // Clear of the game's cursor ring (about 24 px across at 1080p).
+    let mut bx = x + 28;
+    if bx + bw > w - 8 {
+        bx = x - 28 - bw;
+    }
+    let by = (y - bh / 2).clamp(8, (h - bh - 8).max(8));
+    canvas.fill_rect(bx, by, bw, bh, COL_BG_SURFACE);
+    canvas.stroke_rect(bx, by, bw, bh, 1, COL_BORDER);
+    canvas.draw_text_styled(
+        bx + pad_x,
+        by + pad_y,
+        &label,
+        OverlayFont::SegoeUi,
+        16,
+        700,
+        COL_TEXT_PRIMARY,
+    );
 }
 
 pub fn render_world_3d_overlay(canvas: &mut OverlayCanvas, hud: &InWorldHudSnapshot) {

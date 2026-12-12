@@ -4202,6 +4202,7 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
                 active_remote_props: rt.resources.active_world_markers().len() as u32,
                 fps: crate::overlay_d3d12::current_fps(),
                 local_nickname: rt.config.nickname.clone(),
+                map_self_hover: false,
                 cash: None,
                 bank: None,
                 voice_enabled: rt.enable_voice,
@@ -6696,7 +6697,18 @@ fn run_script_tick_inner(paused: bool) {
                     active_remote_vehicles: rt_ref.world_sync.active_vehicle_count() as u32,
                     active_remote_props: rt_ref.resources.active_world_markers().len() as u32,
                     fps: crate::overlay_d3d12::current_fps(),
-                    local_nickname: rt_ref.config.nickname.clone(),
+                    // The name this client joined with (what the server and others show).
+                    local_nickname: if rt_ref.transport.nickname().trim().is_empty() {
+                        rt_ref.config.nickname.clone()
+                    } else {
+                        rt_ref.transport.nickname().to_owned()
+                    },
+                    map_self_hover: crate::overlay_d3d12::is_game_paused()
+                        && crate::pause_ui::map_hovers_own_arrow(
+                            title.base,
+                            title.base + title.resolved.g_blip_pool,
+                            lp.pos,
+                        ),
                     cash,
                     bank,
                     voice_enabled: rt_ref.enable_voice,
