@@ -131,3 +131,80 @@ fn invalid_collision_references_fail_before_emission() {
         assert!(read_ybn(&file(d)).is_err(), "accepted {index}: {value}");
     }
 }
+
+#[test]
+fn cli_bounds_bakes_the_same_placement_as_the_tile_and_reports_only_local_names() {
+    use americasm_assetconv::rsc::{
+        decode_sys_ptr, header::Rsc8Container, read_f32, read_u16, read_u32, read_u64,
+    };
+    use std::{fs, process::Command};
+
+    let root = std::env::temp_dir().join(format!("bounds-pack-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let source = file(fixture());
+    fs::write(root.join("basis.ybn"), &source).unwrap();
+    let run = |plan: &str| {
+        fs::write(root.join("local.tsv"), plan).unwrap();
+        Command::new(env!("CARGO_BIN_EXE_americasm-assetconv"))
+            .current_dir(&root)
+            .args(["bounds", "local.tsv", "out"])
+            .output()
+            .unwrap()
+    };
+    let a = "west\tbasis.ybn\t0\t0x1020304050607080\t0x21\t0x0\t0xab\t0x3\t-100\t200\t3\t0\t0\t0\t1\t1\t1";
+    let b = "east\tbasis.ybn\t0\t0x77\t0x21\t0x0\t0xab\t0x3\t10\t20\t-9\t0\t0\t-0.70710677\t0.70710677\t2\t0.5";
+    let out = root.join("out");
+    for row in [
+        "malformed".to_owned(),
+        b.replace("east", "../west"),
+        b.replace("east", "west"),
+        b.replace("0x77", "0x10000000000000000"),
+        b.replace("0x21", "0x100000000"),
+        b.replace("0.5", "NaN"),
+        b.replace("basis.ybn\t0", "basis.ybn\t1"),
+        b.replace("basis.ybn", "missing.ybn"),
+        b.replace("0.70710677", "0"),
+    ] {
+        let result = run(&format!("{a}\r\n{row}\r\n"));
+        assert!(!result.status.success(), "accepted {row}");
+        assert!(!out.exists());
+    }
+    let valid = format!("{a}\r\n{b}\r\n");
+    let result = run(&valid);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let report = String::from_utf8(result.stdout).unwrap();
+    assert!(
+        report.contains("bounds=2") && report.contains("triangles=2") && report.contains("boxes=2"),
+        "{report}"
+    );
+    assert!(!report.contains("basis"));
+    for (name, expected, material) in [
+        ("west", [-90.0, 195., 24.], 0x1020304050607080),
+        ("east", [20., 40., 1.5], 0x77),
+    ] {
+        let bytes = fs::read(out.join(format!("{name}.zbn"))).unwrap();
+        let s = Rsc8Container::from_rsc8_bytes(&bytes).unwrap().sys;
+        let ptr = |at| decode_sys_ptr(read_u64(&s, at), s.len()).unwrap();
+        let child = ptr(ptr(112));
+        assert_eq!(read_u32(&s, child + 212), 2);
+        assert_eq!(read_u64(&s, ptr(child + 240)), material);
+        assert_eq!(read_u32(&s, ptr(136) + 8), 0xab);
+        for (k, v) in expected.iter().enumerate() {
+            let raw = read_u16(&s, ptr(child + 176) + 2 * k);
+            let code = i16::from_le_bytes(raw.to_le_bytes());
+            let got = read_f32(&s, child + 160 + 4 * k)
+                + f32::from(code) * read_f32(&s, child + 144 + 4 * k);
+            assert!((got - v).abs() < 0.001, "{name} position {k} = {got}");
+        }
+    }
+    assert_eq!(fs::read_dir(&out).unwrap().count(), 2);
+    let prior = fs::read(out.join("west.zbn")).unwrap();
+    assert!(!run(&valid).status.success());
+    assert_eq!(fs::read(out.join("west.zbn")).unwrap(), prior);
+    assert_eq!(fs::read(root.join("basis.ybn")).unwrap(), source);
+    fs::remove_dir_all(&root).unwrap();
+}

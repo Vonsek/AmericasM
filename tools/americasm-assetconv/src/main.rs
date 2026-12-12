@@ -3,6 +3,12 @@ use std::path::PathBuf;
 
 fn main() -> Result<()> {
     let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    if args.len() == 3 && args[0].as_os_str() == "bounds" {
+        let report = americasm_assetconv::collision::pack_bounds(&args[1], &args[2])
+            .map_err(|e| Error::other(e.to_string()))?;
+        println!("{report}");
+        return Ok(());
+    }
     if (4..=5).contains(&args.len()) && args[0].as_os_str() == "pack" {
         use americasm_assetconv::building::UvPolicy;
         let policy = match args.get(4) {
@@ -30,7 +36,7 @@ fn main() -> Result<()> {
     }
     if args.len() < 3 || args[0].as_os_str() != "inventory" {
         return Err(Error::other(
-            "usage: americasm-assetconv pack NAME MANIFEST.tsv NEW_DIRECTORY [--repair-uv]\n       americasm-assetconv inventory INPUT OUTPUT [NAME_LIST ...]\n       americasm-assetconv building NAME INPUT.ydr INPUT.ytd NEW_DIRECTORY [PARENT.ytd ...]",
+            "usage: americasm-assetconv bounds MANIFEST.tsv NEW_DIRECTORY\n       americasm-assetconv pack NAME MANIFEST.tsv NEW_DIRECTORY [--repair-uv]\n       americasm-assetconv inventory INPUT OUTPUT [NAME_LIST ...]\n       americasm-assetconv building NAME INPUT.ydr INPUT.ytd NEW_DIRECTORY [PARENT.ytd ...]",
         ));
     }
     americasm_assetconv::inventory::inventory(&args[1], &args[2], &args[3..])
