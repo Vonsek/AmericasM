@@ -52,3 +52,17 @@ A tile uses one draw distance in metres. The member field selects a YDD drawable
 This command bakes static transforms into one ZDR and ZTYP per tile. The pack shares one TTPF of referenced diffuse textures. Terrain uses the base layer and UV0. Secondary material slots, including extra terrain layers, are reported as unbound. The job fails on unresolved diffuse references. Before writing, it checks geometry, UVs, pool contents and archetype bounds. It splits large sets of triangles to keep the 16-bit position axis within a millimetre. Limit jobs to 4096 geometries per tile, 256 MiB of linear textures and 512 MiB of drawables. Use a new output directory outside version control. Inputs and generated assets remain private.
 
 By default a non-finite UV rejects the pack. For a visual survey, append `--repair-uv` to project just those UV pairs onto the dominant local plane at one repeat per eight units. The report counts replacements per instance. This is an approximation. Finite UV pairs are unchanged, and invalid positions, normals and tangents still reject the job.
+
+## Static collision
+
+Run `americasm-assetconv bounds MANIFEST.tsv NEW_DIRECTORY` locally. Keep the input list, source assets and output directory outside version control. The UTF-8 manifest uses tabs and has no header. Empty lines and lines beginning with `#` are ignored. Each row has 17 fields in this order.
+
+```text
+stem  source.ybn  child  material  filter0  filter1  filter2  filter3  x  y  z  qx  qy  qz  qw  scaleXY  scaleZ
+```
+
+Use a unique lowercase asset stem per row. The path is relative to the manifest or absolute. The child index starts at zero in the v43 source composite. Group rows by source path to decode each file once. Supply the target 64-bit material and four 32-bit filter words as `0x` hexadecimal values. The writer applies one target surface to every face in that child. It does not remap individual source materials.
+
+The importer applies the source child matrix first. Placement then follows the same scale and inverse XYZW quaternion convention as `pack`, with translation in world coordinates. For a world-space mesh use the map offset, quaternion `0 0 0 1` and scales `1 1`. For a mesh in local space, supply each instance's transform including the desired world offset. Registering a local mesh at the world origin can create invisible obstacles.
+
+Each row produces a single v47 `.zbn` with its own polygon tree. Inputs must pass validation before the output directory is created. Limit each job to 32 MiB of manifest text, 256 MiB per compressed source and 512 MiB of encoded output. The report counts bounds, triangles, boxes and output bytes. Check streaming capacity separately on the target client. Loading visual tiles alone does not establish a physical surface.
