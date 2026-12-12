@@ -114,6 +114,10 @@ struct MipReads {
     aux: u32,
 }
 
+pub(super) fn has_separate_read(layout: &SurfaceLayout) -> bool {
+    MipReads::for_layout(layout).separate != 0
+}
+
 impl MipReads {
     fn for_layout(layout: &SurfaceLayout) -> Self {
         if layout.tile_mode == TileMode::Sw64KbD {
