@@ -512,7 +512,13 @@ fn backup_restores_into_a_fresh_data_dir_with_the_same_player_state() {
         bank = server.economy().get_money(&alice_cta, "bank").unwrap();
 
         backup_path = PathBuf::from(server.trigger_backup().expect("backup"));
-        assert!(backup_path.starts_with(old_dir.join("backups").canonicalize().unwrap()));
+        assert!(
+            backup_path
+                .canonicalize()
+                .unwrap()
+                .starts_with(old_dir.join("backups").canonicalize().unwrap())
+        );
+        assert!(!backup_path.to_string_lossy().starts_with(r"\\?\"), "{backup_path:?}");
 
         // After the backup: one more water. The restore must not have it.
         alice.stand_at(MARKET);

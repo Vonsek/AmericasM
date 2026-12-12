@@ -170,7 +170,16 @@ pub fn backup_sqlite_database_named(
     conn.execute("VACUUM INTO ?1", params![dest_str])
         .map_err(|e| format!("SQLite VACUUM INTO backup failed: {e}"))?;
 
-    Ok(dest_path)
+    Ok(without_verbatim_prefix(dest_path))
+}
+
+/// `canonicalize` on Windows gives `\\?\C:\...`; admins see this path in the console, the web
+/// panel and `POST /v1/backup`, so give it back in the usual `C:\...` form.
+fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
+    match path.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        Some(rest) if !rest.starts_with("UNC\\") => PathBuf::from(rest),
+        _ => path,
+    }
 }
 
 /// Persisted world vehicle record stored in SQLite WAL (`world_vehicles`) so synced & parked

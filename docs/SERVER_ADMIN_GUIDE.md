@@ -144,3 +144,35 @@ Resource data (KVP and the MySQL compatibility tables) stays in the local SQLite
   must be %-encoded (`@` is `%40`).
 - The built-in client has no TLS: `sslmode=require` is refused. Run PostgreSQL on the same machine
   or a private network, or reach it through an SSH tunnel.
+
+## 10. Backup and Restore
+
+A backup is one SQLite file holding everything the server keeps: whitelist, bans, characters,
+money, inventory, garage vehicles, saved world objects, ACE rules and resource data (KVP and
+MySQL compatibility tables). It is taken with `VACUUM INTO`, so it is consistent even while
+players are online.
+
+**Take a backup** (any of these):
+
+- type `backup` in the server console or over RCON;
+- press **Backup** in the web panel;
+- `POST /v1/backup` on the admin API (token required).
+
+The file lands in `backup_dir` (default `backups` next to the database) as
+`americasm-YYYYMMDD-HHMMSS.db`, and the command prints its full path.
+
+**Restore** (tested end to end: a player rejoined the restored server with the same character,
+money, items and car):
+
+1. Stop the server.
+2. Make an empty data folder (or move the old one aside; never delete it until the restore works).
+3. Copy the backup file into it and rename it to `americasm.db`.
+4. Copy the old `server_identity.key` into it. This keeps the server's identity, so players'
+   clients still trust it (they pin the key). Without it every player sees a "server changed"
+   refusal.
+5. Copy `server.toml` (and `admin_token.txt` if you use one). Make sure no old
+   `americasm.db-wal` / `americasm.db-shm` files are left beside the restored file.
+6. Start the server. Data saved after the backup was taken is not in it.
+
+If you use PostgreSQL (section 9), back that database up with `pg_dump` as well: there the
+SQLite backup holds only resource data.

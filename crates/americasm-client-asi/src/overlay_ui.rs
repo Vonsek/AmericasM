@@ -2576,6 +2576,16 @@ impl StandaloneOverlayUi {
         }
     }
 
+    /// Forgets what belongs to the session that is ending: chat lines, a half-typed chat line,
+    /// and the chat, scoreboard and Creator panels.
+    pub fn clear_session_panels(&mut self) {
+        self.chat_history.clear();
+        self.chat_input.clear();
+        self.chat_open = false;
+        self.scoreboard_open = false;
+        self.creator_open = false;
+    }
+
     pub fn push_chat_line(&mut self, line: impl Into<String>) {
         let text = line.into();
         if text.is_empty() {
@@ -2682,6 +2692,10 @@ impl StandaloneOverlayUi {
             };
         }
         if !same_loading {
+            // A new join is a new session: the last server's chat, an open chat line, the
+            // scoreboard and the Creator modal never carry over (the new server reopens the
+            // Creator itself when this player has no character there).
+            self.clear_session_panels();
             self.loading_stage = LoadingStage::Resolving;
             self.loading_started_at = Some(Instant::now());
             self.loading_stage_since = self.loading_started_at;
@@ -2790,9 +2804,7 @@ impl StandaloneOverlayUi {
         self.loading_started_at = None;
         self.loading_theme = None;
         self.disconnect_card = None;
-        self.chat_open = false;
-        self.scoreboard_open = false;
-        self.creator_open = false;
+        self.clear_session_panels();
         self.status_banner = reason;
     }
 
@@ -10241,6 +10253,23 @@ mod browser_perf_tests {
             profile: ServerProfile::default(),
             last_seen_unix: 1_700_000_000,
         }
+    }
+
+    #[test]
+    fn switching_server_drops_the_old_servers_chat_and_panels() {
+        let mut ui = StandaloneOverlayUi::new("https://masterlist.example/servers");
+        ui.begin_loading("127.0.0.1:30140", "Server A");
+        ui.push_chat_line("[Garage] Bought sultan for $2500");
+        ui.chat_open = true;
+        ui.chat_input = "/garage sp".to_owned();
+        ui.creator_open = true;
+        // A repeated begin for the server already loading keeps its state.
+        ui.begin_loading("127.0.0.1:30140", "Server A");
+        assert_eq!(ui.chat_history.len(), 1);
+        ui.begin_loading("127.0.0.1:30150", "Server B");
+        assert!(ui.chat_history.is_empty(), "server A's chat leaked into B");
+        assert!(ui.chat_input.is_empty());
+        assert!(!ui.chat_open && !ui.creator_open);
     }
 
     #[test]
