@@ -133,7 +133,7 @@ fn check_drawable(source: &Building, bytes: &[u8], bounds: Aabb) -> Result<Measu
     Ok(stats)
 }
 
-fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 63
         && name

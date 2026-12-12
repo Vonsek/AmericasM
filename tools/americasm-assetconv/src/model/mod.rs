@@ -2,6 +2,7 @@
 
 pub mod drawable;
 pub mod geometry;
+pub mod mapdata;
 pub mod material;
 mod odrp;
 pub mod skeleton;
