@@ -1253,3 +1253,38 @@ fn splits_long_index_lists_without_losing_faces() {
     d[end] = 3;
     assert!(read_static(&encode(d), None).is_err());
 }
+
+#[test]
+fn freezes_weighted_drawables_only_with_consistent_binding_data() {
+    use americasm_assetconv::{building::read_static, rsc7::decode};
+    let read = |s: Vec<u8>| read_static(&decode(&resource(165, s), 165).unwrap(), None);
+    let mut d = static_fragment(true);
+    d.copy_within(1712..1808, 0);
+    sys(&mut d, 512 + 104, 2600);
+    d[512 + 114] = 3;
+    d[2600..2606].copy_from_slice(&[0, 0, 1, 0, 2, 0]);
+    let rig = read(d.clone()).unwrap();
+    let v = &rig.meshes[0].vertices;
+    assert_eq!(v.positions, [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]]);
+    assert_eq!(v.normals, [[0., 0., 1.]; 3]);
+    assert_eq!(v.uvs[0], [[-5.25, 0.75]; 3]);
+    for (at, bad) in [(2604, 3), (626, 2), (818, 3), (443, 1), (441, 0)] {
+        let mut invalid = d.clone();
+        invalid[at] = bad;
+        assert!(read(invalid).is_err(), "accepted invalid byte at {at}");
+    }
+    set(&mut d, 24, 0);
+    assert!(read(d.clone()).is_err());
+    d[441] = 0;
+    set(&mut d, 616, 0);
+    d[626] = 0;
+    d[812..820].copy_from_slice(&[127, 64, 32, 32, 1, 2, 3, 4]);
+    let loose = read(d.clone()).unwrap();
+    let surface = &loose.meshes[0].vertices;
+    assert_eq!(surface.positions, v.positions);
+    assert_eq!(surface.colors[0], v.colors[0]);
+    assert_eq!(surface.uvs[0], v.uvs[0]);
+    assert!(surface.blend_indices.is_empty() && surface.blend_weights.is_empty());
+    d[815] = 31;
+    assert!(read(d).is_err());
+}

@@ -106,12 +106,49 @@ impl Pose {
 
 #[derive(Clone, Copy)]
 pub(super) enum Binding {
-    Unbound,
+    Drawable { skeleton: usize, skin: u8, bone: u8 },
+    BlendedAtRest,
     Rigid(Bone),
     Weighted(usize),
 }
 
 impl Binding {
+    /// A weighted declaration on a standalone prop can be either an
+    /// unrigged deformation stream or an explicitly bound skeleton.
+    /// Both store positions in drawable space at rest.
+    pub(super) fn for_geometry(self, source: &Resource, g: &[u8], layout: u32) -> Result<Self> {
+        let Self::Drawable {
+            skeleton,
+            skin,
+            bone,
+        } = self
+        else {
+            return Ok(self);
+        };
+        if !matches!(layout, 0x5f | 0x405f) {
+            return Ok(self);
+        }
+        let palette = pointer(g, 104)?;
+        let count = half(g, 114)?;
+        match (skin, bone, skeleton, palette, count) {
+            (0, 0, 0, 0, 0) => Ok(Self::BlendedAtRest),
+            (1, 0, _, _, 1..=256) if skeleton != 0 && palette != 0 => {
+                let sk = source.segment(skeleton, 96)?;
+                if half(sk, 94)? != count {
+                    return Err("bone count disagrees with palette".into());
+                }
+                let ids = source.segment(palette, count * 2)?;
+                for i in 0..count {
+                    if half(ids, i * 2)? != i {
+                        return Err("unsupported drawable bone palette".into());
+                    }
+                }
+                Ok(Self::Weighted(count))
+            }
+            _ => Err("unsupported weighted drawable binding".into()),
+        }
+    }
+
     pub(super) fn position(self, row: &[u8]) -> Result<Vector> {
         let point = floats(row, 0)?;
         match self {
@@ -130,7 +167,13 @@ impl Binding {
                 }
                 Ok(point)
             }
-            Self::Unbound => Ok(point),
+            Self::BlendedAtRest => {
+                if row[12..16].iter().map(|&w| u16::from(w)).sum::<u16>() != 255 {
+                    return Err("invalid deformation weights".into());
+                }
+                Ok(point)
+            }
+            Self::Drawable { .. } => Ok(point),
         }
     }
 

@@ -124,7 +124,8 @@ fn geometry(
     // UV0 by four bytes. A tangent, when present, follows all UV channels.
     let layout = word(decl, 0)?;
     let color_bytes = if layout & 0x20 == 0 { 4 } else { 8 };
-    let weighted = matches!(binding, Binding::Weighted(_));
+    let binding = binding.for_geometry(r, g, layout)?;
+    let weighted = matches!(binding, Binding::Weighted(_) | Binding::BlendedAtRest);
     let normal_start = if weighted { 20 } else { 12 };
     let uv_start = normal_start + 12 + color_bytes;
     let has_tangent = layout & 0x4000 != 0;
@@ -355,7 +356,11 @@ fn read_primary(
         let m = drawable.segment(pointer(model, 0)?, 45)?;
         let binding = match pose {
             Some(p) => p.binding(m)?,
-            None => Binding::Unbound,
+            None => Binding::Drawable {
+                skeleton: pointer(root, 24)?,
+                skin: m[41],
+                bone: m[43],
+            },
         };
         let geoms = pointers(drawable, m, 8)?;
         let material_map = drawable.segment(pointer(m, 32)?, 2 * geoms.len())?;
