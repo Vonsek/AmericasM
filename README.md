@@ -14,11 +14,11 @@
   <a href="#documentation">Docs</a>
 </p>
 
-AmericasM is a multiplayer mod written in Rust. Each server runs its own scripts and keeps its own records of your characters, vehicles and money.
+AmericasM is a multiplayer mod written in Rust. You can [host a server](#host-a-server) on **Windows, Linux or macOS**. Each server runs its own scripts and saves its own player data.
 
 ## Play
 
-You need **Windows 10 or 11 (64-bit)** and your own copy of the game. Your story saves and settings stay separate.
+The installer above is for **Windows 10 or 11 (64-bit)**. You need your own copy of the game. Your story saves and settings stay separate.
 
 1. Run [AmericasM-Setup.exe](https://github.com/Vonsek/AmericasM/releases/latest/download/AmericasM-Setup.exe) and confirm your game folder.
 2. Open **Play AmericasM**. In Quick Play, choose a server from **Internet**, **LAN** or **Favorites**, then select **Connect**.
@@ -29,7 +29,14 @@ Already have an address? Use **Direct Connect** or follow an `americasm://connec
 > [!TIP]
 > Before switching PCs, select **Back up player ID** in Quick Play. Keep that file private. Restore it on the new PC so servers recognize you and load your characters.
 
-Run Setup again to update, repair or uninstall the client. You can also turn on automatic updates.
+Run Setup again to update, repair or uninstall the client.
+
+<details>
+<summary>Can I play on Linux, Steam Deck or Mac?</summary>
+
+On Linux and Steam Deck, the Windows client has a fallback for some on-screen menus when Proton or Wine can't load WebView2. We haven't verified a full play session there. The current release has no native Linux or macOS game client.
+
+</details>
 
 ## Screenshots
 
@@ -74,7 +81,14 @@ AmericasM reads `fxmanifest.lua` and `server.cfg` and supports many common nativ
 
 ## Host a server
 
-The dedicated server runs on Windows and Linux. You can host it without a copy of the game on that machine. For a first setup, choose a preset in the [admin panel](docs/SERVER_ADMIN_GUIDE.md) or start the server from the command line.
+The dedicated server runs on **Windows, Linux or macOS**. The host doesn't need the game installed. You can choose a preset in the [admin panel](docs/SERVER_ADMIN_GUIDE.md) or start the server from the command line.
+
+On Linux or macOS, build the server and tools from the repository root with Rust 1.88 or later. The binaries go in `target/release/`.
+
+```sh
+cargo build --locked --release -p americasm-server -p americasm-webpanel -p americasm-cli -p americasm-diag
+./target/release/americasm-server --bind 0.0.0.0:30120 --name "My City" --asset-http-bind 0.0.0.0:30122
+```
 
 ```powershell
 # Windows: from the server package or your own build
@@ -183,7 +197,7 @@ Open `target/docs-site/index.html` in your browser. Each example has instruction
 
 ### Build from source
 
-Use Rust 1.88 or later. Building the client requires Windows (`x86_64-pc-windows-msvc`). You can build the server and tools on Linux too.
+The full workspace includes the Windows client (`x86_64-pc-windows-msvc`). Run the following on Windows with Rust 1.88 or later. For Linux and macOS, use the [server build command](#host-a-server).
 
 ```powershell
 cargo build --release --workspace
