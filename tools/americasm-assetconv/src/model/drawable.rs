@@ -430,10 +430,11 @@ pub fn write_standalone_drawable(
         let tex_obj = b.alloc_sys(0x50);
         let desc_block = b.alloc_sys(32); // desc-16 .. desc+16
         let desc_off = desc_block + 16;
-        let empty_str = b.push_cstr("");
-        write_u32(&mut b.sys, desc_block, 6);
-        write_u32(&mut b.sys, desc_block + 8, 0x5C74_C225);
-        b.write_sys_ptr(desc_off, empty_str);
+        // Descriptors form a tagged chain. Tag 5 selects the 64-bit pool
+        // key in the next word. An untagged pointer is a string reference.
+        write_u64(&mut b.sys, desc_block, 6);
+        write_u32(&mut b.sys, desc_block + 8, tex_key as u32);
+        b.write_sys_ptr(desc_off, desc_block | 5);
         write_u64(&mut b.sys, desc_off + 8, tex_key);
 
         write_u64(&mut b.sys, tex_obj + 0x10, 0x0980);

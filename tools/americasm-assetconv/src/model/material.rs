@@ -155,6 +155,7 @@ fn parse_shader(sys: &[u8], sh_off: usize) -> Result<Shader, ModelError> {
                 && tex_off + 0x38 <= sys.len()
                 && let Some(desc_off) = decode_sys_ptr(read_u64(sys, tex_off + 0x30), sys.len())
                 && desc_off + 16 <= sys.len()
+                && read_u64(sys, desc_off) & 7 == 5
             {
                 let asset_key = read_u64(sys, desc_off + 8);
                 textures.push(Some(TextureRef {
