@@ -1288,3 +1288,62 @@ fn freezes_weighted_drawables_only_with_consistent_binding_data() {
     d[815] = 31;
     assert!(read(d).is_err());
 }
+
+#[test]
+fn shared_tiles_resolve_names_per_dictionary_and_reject_missing_links() {
+    use americasm_assetconv::{model::drawable::Drawable, rsc::header::Rsc8Container};
+    let dir = std::env::temp_dir().join(format!("assetconv-shared-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("arch.ydr"), resource(165, triangle())).unwrap();
+    let mut rows = String::new();
+    for (name, dictionaries) in [("north", "red|blue"), ("south", "blue|red")] {
+        rows += &format!("{name}\t2500\tarch.ydr\t-\t{dictionaries}\t0\t0\t0\t0\t0\t0\t1\t1\t1\n");
+    }
+    fs::write(dir.join("tiles.tsv"), rows).unwrap();
+    let invoke = |table: &str, out: &str| {
+        fs::write(dir.join("keys.tsv"), table).unwrap();
+        Command::new(env!("CARGO_BIN_EXE_americasm-assetconv"))
+            .current_dir(&dir)
+            .args([
+                "pack",
+                "test",
+                "tiles.tsv",
+                out,
+                "--shared-materials",
+                "keys.tsv",
+                "--merge-static",
+            ])
+            .output()
+            .unwrap()
+    };
+    let table = "red\twall\t000000000000001a\t1\nblue\twall\t000000000000002b\t0\n";
+    let ok = invoke(table, "tile");
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    for (name, key, bucket) in [("north", 0x1a, 3), ("south", 0x2b, 0)] {
+        let bytes = fs::read(dir.join(format!("tile/{name}.zdr"))).unwrap();
+        let r = Rsc8Container::from_rsc8_bytes(&bytes).unwrap();
+        let d = Drawable::parse(&r.sys, r.gfx.len(), 0).unwrap();
+        let group = d.shader_group.unwrap();
+        assert_eq!(group.shaders.len(), 1);
+        let sh = &group.shaders[0];
+        assert_eq!(sh.textures[0].as_ref().unwrap().asset_key, key);
+        assert_eq!(sh.render_bucket, bucket);
+    }
+    assert!(!dir.join("tile/test.ttpf").exists());
+    for bad in [
+        table.replace("wall", "roof"),
+        format!("{table}red\twall\t0000000000000001\t0\n"),
+        table.replace("2b", "1a"),
+        table.replace("1a", "00"),
+        table.replace("1a", "xy"),
+        table.replace("\t1\n", "\t3\n"),
+    ] {
+        assert!(!invoke(&bad, "bad").status.success());
+        assert!(!dir.join("bad").exists());
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

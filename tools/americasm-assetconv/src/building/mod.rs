@@ -3,6 +3,7 @@ mod fragment;
 mod legacy;
 mod pack;
 mod partition;
+mod shared;
 use crate::codec::murmur3::rage9_asset_key;
 use crate::model::{
     Aabb,
@@ -14,7 +15,7 @@ use crate::rsc7::decode;
 use crate::texture::{ChunkCodec, TtpfPool, TtpfPoolBuilder, TtpfWriteOptions};
 use legacy::Building;
 pub use legacy::{StaticDrawable, StaticMaterial, UvPolicy, read_static, read_static_fragment};
-pub use pack::{PackOptions, pack, pack_materials, pack_with_options};
+pub use pack::{PackOptions, pack, pack_linked, pack_materials, pack_with_options};
 use std::{
     fs,
     io::{Read, Write},

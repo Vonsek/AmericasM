@@ -1,5 +1,6 @@
 //! Bake static instances into independently streamable local tiles. Paths and
 //! coordinates are supplied by the caller so no map or server is built in.
+use super::shared::SharedMaterials;
 use super::{Building, Result, check_drawable, legacy, load, pool, valid_name};
 use crate::{
     model::{
@@ -69,6 +70,7 @@ impl LastResource {
 }
 
 struct Catalog<'a> {
+    shared: Option<&'a SharedMaterials>,
     root: &'a Path,
     pack: &'a str,
     last_model: LastResource,
@@ -114,6 +116,10 @@ impl Catalog<'_> {
         for dict in row.dictionaries.split('|') {
             if needed.is_empty() {
                 break;
+            }
+            if let Some(shared) = self.shared {
+                shared.link(dict, &mut needed, &mut resolved, &mut self.cutouts)?;
+                continue;
             }
             let key_prefix = match (dict, row.member) {
                 ("-", Some(hash)) => format!("{}/{}#{hash:08x}", self.pack, row.model),
@@ -241,6 +247,32 @@ pub fn pack_with_options(
     out: &Path,
     options: PackOptions,
 ) -> Result<String> {
+    pack_inner(name, manifest, out, options, None)
+}
+
+/// Resolve the manifest's dictionary column through a prebuilt texture catalog.
+/// Only geometry and type definitions are emitted. Callers must mount the pools.
+pub fn pack_linked(
+    name: &str,
+    manifest: &Path,
+    out: &Path,
+    options: PackOptions,
+    materials: &Path,
+) -> Result<String> {
+    if options.stream_materials {
+        return Err("shared materials must already be prepared for streaming".into());
+    }
+    let table = SharedMaterials::read(materials)?;
+    pack_inner(name, manifest, out, options, Some(&table))
+}
+
+fn pack_inner(
+    name: &str,
+    manifest: &Path,
+    out: &Path,
+    options: PackOptions,
+    shared: Option<&SharedMaterials>,
+) -> Result<String> {
     let PackOptions {
         uv_policy,
         stream_materials,
@@ -268,6 +300,7 @@ pub fn pack_with_options(
         return Err("no placements".into());
     }
     let mut catalog = Catalog {
+        shared,
         uv_policy,
         repaired_uvs: 0,
         stream_materials,
@@ -340,8 +373,10 @@ pub fn pack_with_options(
         output.push((format!("{tile_name}.zdr"), zdr));
         output.push((format!("{tile_name}.ztyp"), ztyp));
     }
-    let ttpf = pool(&catalog.images)?;
-    output.push((format!("{name}.ttpf"), ttpf));
+    if shared.is_none() {
+        let ttpf = pool(&catalog.images)?;
+        output.push((format!("{name}.ttpf"), ttpf));
+    }
     fs::create_dir(out)?;
     for (file, bytes) in output {
         fs::File::create_new(out.join(file))?.write_all(&bytes)?;
