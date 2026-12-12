@@ -9,7 +9,7 @@ end)
 RegisterCommand("fr_tp", function(_, args)
     local target = args[1]
     if not target or target == "" then
-        ShowNotification("Usage: /fr_tp <harbor|alley|lot|medical>")
+        ShowNotification("Usage: /fr_tp <station|alley|lot|motel>")
         return
     end
     TriggerServerEvent("example_freeroam:requestTeleport", target)

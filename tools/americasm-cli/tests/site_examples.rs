@@ -161,12 +161,12 @@ fn local_drop_hook_receives_id_as_argument() -> mlua::Result<()> {
         "freeroam",
         false,
         r#"
-        events["example_freeroam:requestTeleport"]("harbor")
+        events["example_freeroam:requestTeleport"]("station")
         assert(pos)
         source, pos = 0, nil
         events.playerDropped(7)
         source = 7
-        events["example_freeroam:requestTeleport"]("harbor")
+        events["example_freeroam:requestTeleport"]("station")
         assert(pos, "previous session's cooldown persisted")
     "#,
     )
@@ -234,4 +234,30 @@ fn menu_choices_are_read_only_and_reply_only_to_the_caller() -> mlua::Result<()>
         assert(calls[3][2] == 7 and calls[3][3] == true and calls[3][4]:find("11"))
     "#,
     )
+}
+
+#[test]
+fn shared_route_avoids_the_motel_interior() -> mlua::Result<()> {
+    for (resource, points) in [
+        ("race", "RaceTrack.checkpoints"),
+        ("deathmatch-buckets", "DmArena.spawns"),
+        ("freeroam", "FreeroamConfig.presets"),
+        ("job", "CourierConfig.stops"),
+    ] {
+        scenario(
+            resource,
+            false,
+            &format!(
+                r#"
+                local exterior = false
+                for _, point in pairs({points}) do
+                    assert(point.x ~= -5329.7 or point.y ~= 3437, "{resource} puts players indoors")
+                    if point.x == -5310 and point.y == 3445 then exterior = true end
+                end
+                assert(exterior, "{resource} is missing the outdoor stop")
+                "#
+            ),
+        )?;
+    }
+    Ok(())
 }
