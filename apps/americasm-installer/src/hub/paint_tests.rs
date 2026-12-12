@@ -399,3 +399,20 @@ fn scaled_cover_preserves_average_color() {
         );
     }
 }
+
+#[test]
+fn server_table_has_room_for_headings_and_two_status_lines() {
+    for dpi in [96, 120, 144, 168, 192] {
+        let st = state(dpi);
+        let layout = st.layout(st.s(HUB_CLIENT_W), st.s(HUB_CLIENT_H));
+        assert!(
+            layout.list.top - layout.search.bottom >= st.s(22),
+            "no room for headers at {dpi} dpi"
+        );
+        assert!(
+            layout.status.bottom <= layout.footer_top,
+            "status touches footer at {dpi} dpi"
+        );
+        assert!(layout.list.bottom < layout.addr_label_y);
+    }
+}
