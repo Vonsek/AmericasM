@@ -203,7 +203,7 @@ fn geometry(
         || !indices.is_multiple_of(3)
         || indices != word(g, 88)? as usize
         || indices / 3 != word(g, 92)? as usize
-        || indices > usize::from(u16::MAX)
+        || indices / 3 > 1_000_000
     {
         return Err("inconsistent or oversized triangle list".into());
     }
@@ -382,13 +382,19 @@ fn read_primary(
                 &mut repaired_uvs,
                 binding,
             )?;
-            vertices_left = vertices_left
-                .checked_sub(mesh.vertices.positions.len())
-                .ok_or("building vertex budget exceeded")?;
             triangles_left = triangles_left
                 .checked_sub(mesh.triangles.len())
                 .ok_or("building triangle budget exceeded")?;
-            meshes.push(mesh);
+            let start = meshes.len();
+            super::partition::append_source(mesh, &mut meshes).map_err(|e| e.to_string())?;
+            if meshes.len() > 4096 {
+                return Err("too many building geometries after partitioning".into());
+            }
+            for part in &meshes[start..] {
+                vertices_left = vertices_left
+                    .checked_sub(part.vertices.positions.len())
+                    .ok_or("building vertex budget exceeded")?;
+            }
         }
     }
     if slots.contains(&None) && !(separate_proxy && visible_foliage) {

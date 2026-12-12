@@ -1201,3 +1201,55 @@ fn joins_compatible_placements_without_merging_unrelated_surfaces() {
     );
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn splits_long_index_lists_without_losing_faces() {
+    use americasm_assetconv::{building::read_static, rsc7::decode};
+    let mut d = triangle();
+    let count = 27_180u32;
+    set(&mut d, 600, count * 3);
+    set(&mut d, 604, count);
+    set(&mut d, 744, count * 3);
+    sys(&mut d, 752, 4096);
+    for face in 0..count {
+        for corner in 0..3 {
+            d.extend(u16::try_from((face + corner) % 3).unwrap().to_le_bytes());
+        }
+    }
+    let encode = |mut body: Vec<u8>| {
+        body.resize(262144 + 512, 0);
+        let mut file = b"RSC7".to_vec();
+        for field in [165u32, 32 << 17, 1 << 27] {
+            file.extend(field.to_le_bytes());
+        }
+        let mut blocks = body.chunks(65_535).peekable();
+        while let Some(block) = blocks.next() {
+            let n = u16::try_from(block.len()).unwrap();
+            file.push(u8::from(blocks.peek().is_none()));
+            file.extend(n.to_le_bytes());
+            file.extend((!n).to_le_bytes());
+            file.extend(block);
+        }
+        decode(&file, 165).unwrap()
+    };
+    let part = read_static(&encode(d.clone()), None).unwrap();
+    assert_eq!(part.meshes.len(), 2);
+    let mut seen = 0;
+    for mesh in part.meshes {
+        assert_eq!(mesh.shader_index, 1);
+        assert!(mesh.triangles.len() * 3 <= usize::from(u16::MAX));
+        for face in mesh.triangles {
+            for (corner, idx) in face.into_iter().enumerate() {
+                let k = (seen + corner) % 3;
+                let p = [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]][k];
+                assert_eq!(mesh.vertices.positions[idx as usize], p);
+                assert_eq!(mesh.vertices.uvs[0][idx as usize], [-5.25, 0.75]);
+            }
+            seen += 1;
+        }
+    }
+    assert_eq!(seen, count as usize);
+    let end = d.len() - 2;
+    d[end] = 3;
+    assert!(read_static(&encode(d), None).is_err());
+}
