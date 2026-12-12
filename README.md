@@ -9,6 +9,8 @@
 </p>
 
 <p align="center">
+  <a href="https://americasm.tech/">Website</a> &nbsp;·&nbsp;
+  <a href="https://americasm.tech/servers.html">Servers</a> &nbsp;·&nbsp;
   <a href="https://github.com/Vonsek/AmericasM/releases/latest">Releases</a> &nbsp;·&nbsp;
   <a href="#screenshots">Screenshots</a> &nbsp;·&nbsp;
   <a href="#documentation">Docs</a>
