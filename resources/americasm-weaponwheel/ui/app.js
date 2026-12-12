@@ -7,7 +7,7 @@
 // host shell.
 (function () {
   const ORIGIN = "https://americasm-nui.local";
-  const SVG_NS = "http://www.w3.org/2000/svg";
+  const SVG_NS = byId("ww-svg").namespaceURI;
   const MAX_SLOTS = 12;
   // The ring always shows at least this many slices so a short list still reads as a wheel.
   const MIN_SLICES = 8;
