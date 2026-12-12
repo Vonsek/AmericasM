@@ -3,6 +3,7 @@ pub mod inventory;
 mod meta;
 pub mod rsc;
 pub mod rsc7;
+pub mod texture;
 mod textures;
 
 #[cfg(test)]
