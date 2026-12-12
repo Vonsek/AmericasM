@@ -161,10 +161,7 @@ pub fn generate_html_site(config: &HtmlSiteConfig) -> io::Result<HtmlSiteReport>
         let path = config.docs_dir.join(file);
         let source = fs::read_to_string(&path)
             .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
-        Ok(format!(
-            r#"<div class="doc-prose">{}</div>"#,
-            markdown_to_html(&source)
-        ))
+        Ok(render_guide(&source, ""))
     };
 
     // 4. Render all HTML pages.
@@ -325,7 +322,7 @@ fn render_page_shell(active_href: &str, title: &str, subtitle: &str, body_html: 
             ));
         }
         let active_cls = if item.href == active_href {
-            " class=\"nav-link active\""
+            " class=\"nav-link active\" aria-current=\"page\""
         } else {
             " class=\"nav-link\""
         };
@@ -352,7 +349,7 @@ fn render_page_shell(active_href: &str, title: &str, subtitle: &str, body_html: 
 <body>
   <header class="topbar">
     <div class="topbar-left">
-      <button type="button" class="menu-toggle" id="menuToggle" aria-label="Toggle navigation" aria-expanded="false">Menu</button>
+      <button type="button" class="menu-toggle" id="menuToggle" aria-controls="sidebar" aria-label="Toggle navigation" aria-expanded="false">Menu</button>
       <a class="brand" href="index.html">
         <span class="brand-badge">AM</span>
         <span class="brand-name">AmericasM</span>
@@ -499,11 +496,15 @@ fn render_api_body(entries: &[ApiDocEntry], resource_exports: &[ResourceExportsE
     </div>
   </div>
   <div class="toolbar-meta">
-    <span id="apiCount" class="mono">Showing all entries</span>
+    <span id="apiCount" class="mono" role="status">All entries</span>
     <span class="muted">Source: <code>americasm_scripting::BUILTIN_API_DOCS</code> + <code>resources/*/resource.toml</code></span>
   </div>
 </section>
 
+<div class="no-results" id="noResults" hidden>
+  <p>No matches. Check the spelling or search all scripts.</p>
+  <button type="button" class="btn" id="clearFilters">Clear filters</button>
+</div>
 <nav class="cat-jump" aria-label="API categories">
 "##,
     );
@@ -725,7 +726,7 @@ fn render_examples_body(examples: &[ScannedResourceMeta]) -> String {
             if ex.has_stream {
                 tags.push("<span class=\"badge badge-muted\">stream</span>");
             }
-            let guide = render_markdown(&ex.readme, &format!("{}-", slugify(&ex.name)));
+            let guide = render_guide(&ex.readme, &format!("{}-", slugify(&ex.name)));
             out.push_str(&format!(
                 r#"  <article class="panel example-card">
     <div class="api-entry-head">
@@ -735,7 +736,7 @@ fn render_examples_body(examples: &[ScannedResourceMeta]) -> String {
     <p>{}</p>
     <div class="tag-cell">{}</div>
     <pre><code>ensure {}</code></pre>
-    <details><summary>Instructions and live checks</summary><div class="doc-prose">{guide}</div></details>
+    <details><summary>Instructions and live checks</summary>{guide}</details>
   </article>
 "#,
                 escape_html(&ex.name),
@@ -797,6 +798,21 @@ fn render_sdk_body(
 /// Escapes raw HTML and maps repository links into the generated site.
 pub fn markdown_to_html(md: &str) -> String {
     render_markdown(md, "")
+}
+
+// The page or example already supplies the title. Keep its anchor for incoming links.
+fn render_guide(md: &str, prefix: &str) -> String {
+    let (anchor, body) = match md.trim_start().split_once('\n') {
+        Some((heading, body)) if heading.starts_with("# ") => (
+            format!(r#" id="{prefix}{}""#, slugify(heading[2..].trim())),
+            body,
+        ),
+        _ => (String::new(), md),
+    };
+    format!(
+        r#"<div class="doc-prose"{anchor}>{}</div>"#,
+        render_markdown(body, prefix)
+    )
 }
 
 fn render_markdown(md: &str, prefix: &str) -> String {

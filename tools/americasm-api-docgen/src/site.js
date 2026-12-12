@@ -14,6 +14,7 @@
       if (ev.key === "Escape" && sidebar.classList.contains("open")) {
         sidebar.classList.remove("open");
         menuToggle.setAttribute("aria-expanded", "false");
+        menuToggle.focus();
       }
     });
   }
@@ -60,6 +61,9 @@
 
   if (searchInput && items.length > 0) {
     var activeSide = "all";
+    var links = document.querySelectorAll(".cat-jump a");
+    var empty = document.getElementById("noResults");
+    var clear = document.getElementById("clearFilters");
 
     var applyFilter = function () {
       var query = (searchInput.value || "").trim().toLowerCase();
@@ -89,11 +93,21 @@
         sec.hidden = !anyVisible;
       }
 
+      for (var n = 0; n < links.length; n++) {
+        var section = document.getElementById(links[n].hash.slice(1));
+        links[n].hidden = !section || section.hidden;
+      }
+      if (empty) empty.hidden = visible !== 0;
       if (countEl) {
         countEl.textContent = "Showing " + visible + " of " + items.length + " entries";
       }
     };
 
+    if (clear) clear.addEventListener("click", function () {
+      searchInput.value = "";
+      document.querySelector('[data-side-filter="all"]').click();
+      searchInput.focus();
+    });
     searchInput.addEventListener("input", applyFilter);
     for (var p = 0; p < pills.length; p++) {
       (function (pill) {
