@@ -395,6 +395,7 @@
     byId("announce-form").closest(".card").classList.toggle("hidden", !can("moderator"));
     byId("loading-screen-card").classList.toggle("hidden", !can("admin"));
     byId("console-form").closest(".card").classList.toggle("hidden", !can("superadmin"));
+    byId("bot-controls-card").classList.toggle("hidden", !can("superadmin"));
     refreshAll();
     if (can("admin")) {
       loadLoadingScreen();
@@ -480,11 +481,22 @@
     }
   }
 
+  function renderAccessMode(whitelisted, count) {
+    const pill = byId("nav-whitelist-pill");
+    pill.textContent = whitelisted ? (Number.isInteger(count) ? "WL · " + count : "Private") : "Public";
+    const badge = byId("access-mode-badge");
+    badge.textContent = whitelisted ? "Whitelisted" : "Public";
+    badge.className = "badge " + (whitelisted ? "badge-warn" : "badge-ok");
+  }
+
   function renderStatus(status) {
     if (!status) {
       return;
     }
     byId("server-name").textContent = String(status.name || "AmericasM Dedicated Server");
+    if (typeof status.whitelist_only === "boolean") {
+      renderAccessMode(status.whitelist_only, status.whitelist_count);
+    }
     const rawProfile = String(status.profile || "").toLowerCase();
     const isStandardTier = rawProfile === "standard" || rawProfile.endsWith("-s") || Number(status.max_players) === 32;
     const profileLabel = isStandardTier ? "Standard · 32p" : "High · 64p";
@@ -509,8 +521,8 @@
     byId("nav-players-count").textContent = String(players);
     byId("nav-bans-count").textContent = String(bans);
 
-    const hz = Number(status.tick_rate_hz) || 30;
-    byId("kpi-tick-hz").textContent = hz + " Hz";
+    const hz = status.tick_rate_hz;
+    byId("kpi-tick-hz").textContent = Number.isFinite(hz) ? hz + " Hz" : "—";
     byId("kpi-tick-count").textContent = "Server tick #" + String(Number(status.server_tick) || 0);
 
     const resCount = Number(status.running_resources) || 0;
@@ -1640,15 +1652,7 @@
     const wl = Boolean(state.whitelistOnly);
     const ids = Array.isArray(state.whitelistIds) ? state.whitelistIds : [];
 
-    const navPill = byId("nav-whitelist-pill");
-    if (navPill) {
-      navPill.textContent = wl ? "WL · " + ids.length : "Public";
-    }
-    const topBadge = byId("access-mode-badge");
-    if (topBadge) {
-      topBadge.textContent = wl ? "Whitelisted" : "Public";
-      topBadge.className = "badge " + (wl ? "badge-warn" : "badge-ok");
-    }
+    renderAccessMode(wl, ids.length);
     const stBadge = byId("whitelist-status-badge");
     if (stBadge) {
       stBadge.textContent = wl ? "Whitelisted Only (" + ids.length + ")" : "Public Server";

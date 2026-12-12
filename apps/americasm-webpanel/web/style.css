@@ -334,6 +334,10 @@ body {
   margin-bottom: 5px;
 }
 
+.topbar-meta .badge {
+  text-transform: none;
+}
+
 .topbar-meta {
   display: flex;
   align-items: center;

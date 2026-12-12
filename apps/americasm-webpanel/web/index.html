@@ -70,7 +70,7 @@
         </button>
         <button type="button" class="nav-btn" data-view="whitelist">
           <span>Access &amp; Whitelist</span>
-          <span id="nav-whitelist-pill" class="nav-pill">Public</span>
+          <span id="nav-whitelist-pill" class="nav-pill">—</span>
         </button>
         <button type="button" class="nav-btn" data-view="console">Live Console &amp; Logs</button>
         <button type="button" class="nav-btn" data-view="schedule">
@@ -99,9 +99,9 @@
             <h2 id="server-name" class="server-title">Connecting to server...</h2>
           </div>
           <div class="topbar-meta">
-            <span id="profile-badge" class="badge badge-x">High · 64p</span>
-            <span id="access-mode-badge" class="badge badge-ok">Public</span>
-            <span id="active-preset-badge" class="badge badge-purple">Preset: Custom</span>
+            <span id="profile-badge" class="badge badge-muted">—</span>
+            <span id="access-mode-badge" class="badge badge-muted">—</span>
+            <span id="active-preset-badge" class="badge badge-purple">—</span>
             <span class="live-indicator">
               <span id="status-dot" class="dot"></span>
               <span id="status-text">Polling every 2.5s</span>
@@ -120,23 +120,23 @@
         <div class="kpi-grid">
           <div class="kpi-card">
             <div class="kpi-label">Players Online</div>
-            <div id="kpi-players" class="kpi-value">0 / 64</div>
+            <div id="kpi-players" class="kpi-value">—</div>
             <div class="bar-bg"><div id="kpi-players-bar" class="bar-fill"></div></div>
-            <div id="kpi-bots" class="kpi-sub">0 AI bots · 0 active bans</div>
+            <div id="kpi-bots" class="kpi-sub">—</div>
           </div>
           <div class="kpi-card">
             <div class="kpi-label">Tick Health</div>
-            <div id="kpi-tick-hz" class="kpi-value">30 Hz</div>
-            <div id="kpi-tick-count" class="kpi-sub">Server tick #0</div>
+            <div id="kpi-tick-hz" class="kpi-value">—</div>
+            <div id="kpi-tick-count" class="kpi-sub">—</div>
           </div>
           <div class="kpi-card">
             <div class="kpi-label">Running Resources</div>
-            <div id="kpi-resources" class="kpi-value">0</div>
+            <div id="kpi-resources" class="kpi-value">—</div>
             <div class="kpi-sub">Sandboxed Lua 5.4 VMs</div>
           </div>
           <div class="kpi-card">
             <div class="kpi-label">Uptime</div>
-            <div id="kpi-uptime" class="kpi-value">0m 0s</div>
+            <div id="kpi-uptime" class="kpi-value">—</div>
             <div class="kpi-sub">Authoritative UDP + AEAD</div>
           </div>
           <div class="kpi-card">
@@ -158,7 +158,7 @@
           </form>
         </div>
 
-        <div class="card panel-card">
+        <div id="bot-controls-card" class="card panel-card hidden">
           <div class="card-head">
             <div>
               <h3>Free-Roam Bot Controls</h3>
