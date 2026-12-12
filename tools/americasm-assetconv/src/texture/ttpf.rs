@@ -105,6 +105,84 @@ impl Rds5ChunkEntry {
     }
 }
 
+/// Two-dimensional stream descriptors use read groups. A group can include
+/// several separately tiled mip levels before the physical packed tail.
+struct MipReads {
+    mode: u16,
+    separate: u8,
+    high: u16,
+    aux: u32,
+}
+
+impl MipReads {
+    fn for_layout(layout: &SurfaceLayout) -> Self {
+        if layout.tile_mode == TileMode::Sw64KbD {
+            return Self {
+                mode: 0,
+                separate: layout.first_tail_mip.min(3) as u8,
+                high: 0,
+                aux: 0,
+            };
+        }
+        let whole = Self {
+            mode: 2,
+            separate: 0,
+            high: 0,
+            aux: 0,
+        };
+        if layout.mips.len() < 2 || layout.format.block_dim() != 4 {
+            return whole;
+        }
+        let pages = |level: usize| layout.mips.get(level).map_or(0, |m| m.region_bytes / 4096);
+        let total = layout.total_bytes / 4096;
+        let base = pages(0);
+        let rest = total.saturating_sub(base);
+        // Observed single-read page codes for the largest mip. Low five
+        // bits hold the page count of the remaining read.
+        if (2..=8).contains(&rest) && matches!(base, 4 | 8 | 16) {
+            let code = if base == 16 { 11 } else { base as u16 };
+            return Self {
+                mode: 4,
+                separate: 1,
+                high: code * 32 + rest as u16,
+                aux: 0,
+            };
+        }
+        let sizes = (base, pages(1), pages(2));
+        if layout.mips.len() == 3 {
+            let (mode, high, aux) = match sizes {
+                (32, 8, 2) => (4, 1282, 0x00d0_0006),
+                (64, 16, 4) => (4, 1380, 0x0188_0007),
+                (128, 32, 8) => (2, 424, 0x0108_0008),
+                _ => return whole,
+            };
+            return Self {
+                mode,
+                separate: 3,
+                high,
+                aux,
+            };
+        }
+        // Three individually streamable top mips and a packed remainder.
+        // Match on actual padded page spans, including narrow rectangles.
+        let tail = total.saturating_sub(base + sizes.1 + sizes.2);
+        let (mode, high, aux) = match (sizes, tail) {
+            ((32, 8, 2), 1..=2) => (6, 64, 0x00d8_00d4),
+            ((32, 8, 4), 3..=4) => (6, 128, 0x0098_00d4),
+            ((64, 16, 4), 2..=4) => (4, 1152, 0x0190_00f5),
+            ((64, 16, 8), 7..=8) => (4, 1280, 0x0110_00f5),
+            ((128, 32, 8), 3..=4 | 7..=8) => (4, 1280, 0x0110_0106),
+            _ => return whole,
+        };
+        Self {
+            mode,
+            separate: 3,
+            high: high + tail as u16,
+            aux: aux - ((tail as u32) << 21),
+        }
+    }
+}
+
 /// Decoded 16-byte `ETPF` texture descriptor record.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct EtpfRecord {
@@ -617,7 +695,8 @@ impl TtpfPoolBuilder {
             let tiled = tile_surface(&tex.mips, &layout)?;
             let padded_len = align_up(tiled.len(), 4096);
 
-            let non_tail = layout.first_tail_mip.min(7) as u8;
+            let reads = MipReads::for_layout(&layout);
+            let non_tail = reads.separate;
             let mips_packed = (mip_count.saturating_sub(u32::from(non_tail))).min(15) as u8;
             let rec = EtpfRecord {
                 width: tex.width,
@@ -627,10 +706,10 @@ impl TtpfPoolBuilder {
                 format: tex.format,
                 depth: 1,
                 dimension: 1,
-                mode: tile_mode.canonical_etpf_mode(),
+                mode: reads.mode,
                 virt_page: (virt_cursor / 4096) as u32,
-                c_high: 0,
-                aux_d: 0,
+                c_high: reads.high,
+                aux_d: reads.aux,
             };
             records.push(rec);
             keys.push(tex.key);

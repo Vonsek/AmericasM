@@ -88,6 +88,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn small_page_streaming_descriptors_match_surface_sizes() {
+        // Tile packing and texture streaming have different boundaries.
+        // Confirm that split reads identify the packed remainder and all
+        // standalone levels, including when their raw bytes round-trip.
+        use DxgiFormat::{Bc1Unorm as Bc1, Bc3Unorm as Bc3};
+        let cases = [
+            (128, 128, Bc1, 6, (2, 0, 0, 0)),
+            (256, 128, Bc1, 6, (4, 1, 130, 0)),
+            (256, 256, Bc1, 7, (4, 1, 259, 0)),
+            (256, 256, Bc3, 7, (4, 1, 358, 0)),
+            (512, 512, Bc1, 8, (6, 3, 65, 0x00b8_00d4)),
+            (512, 512, Bc3, 8, (4, 3, 1154, 0x0150_00f5)),
+            (1024, 1024, Bc1, 9, (4, 3, 1283, 0x00b0_0106)),
+            (1024, 1024, Bc3, 9, (0, 3, 0, 0)),
+        ];
+        for (width, height, format, mips, fields) in cases {
+            let input = TextureInput {
+                key: 7,
+                width,
+                height,
+                format,
+                tile_mode: None,
+                mips: (0..mips)
+                    .map(|k| {
+                        vec![k as u8; format.mip_linear_bytes(width >> k, height >> k).unwrap()]
+                    })
+                    .collect(),
+            };
+            let mut writer = TtpfPoolBuilder::new();
+            writer.add_texture(input.clone()).unwrap();
+            let raw = writer
+                .build(TtpfWriteOptions {
+                    codec: ChunkCodec::Raw,
+                    ..Default::default()
+                })
+                .unwrap();
+            let parsed = TtpfPool::parse(raw).unwrap();
+            let rec = parsed.records[0];
+            assert_eq!(
+                (rec.mode, rec.non_tail, rec.c_high, rec.aux_d),
+                fields,
+                "{width}x{height} {format:?}"
+            );
+            assert_eq!(parsed.decode_texture(0).unwrap().mips, input.mips);
+        }
+    }
+
+    #[test]
     fn r3_synthetic_ttpf_roundtrip_raw_and_zlib() {
         let k_bc1 = custom_texture_key("v4_pack", "body_albedo");
         let k_bc3 = custom_texture_key("v4_pack", "decal_alpha");

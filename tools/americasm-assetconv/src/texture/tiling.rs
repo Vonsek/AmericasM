@@ -154,14 +154,6 @@ impl TileMode {
         }
     }
 
-    /// Canonical ETPF `mode` value to emit when writing a new `.ttpf` pool.
-    pub const fn canonical_etpf_mode(self) -> u16 {
-        match self {
-            Self::Sw64KbD => 0,
-            Self::Sw4KbS => 4,
-        }
-    }
-
     /// Tile size in bytes (4096 or 65536).
     pub const fn tile_bytes(self) -> usize {
         match self {
@@ -199,7 +191,7 @@ impl TileMode {
 /// Pick the standard tile mode for a new 2D texture (matches stock pool conventions).
 pub fn choose_tile_mode(width: u32, height: u32, format: DxgiFormat) -> TileMode {
     let mip0 = format.mip_linear_bytes(width, height).unwrap_or(0);
-    if mip0 >= 65_536 {
+    if (format.block_dim() == 4 && mip0 > 524_288) || (format.block_dim() != 4 && mip0 >= 65_536) {
         TileMode::Sw64KbD
     } else {
         TileMode::Sw4KbS
