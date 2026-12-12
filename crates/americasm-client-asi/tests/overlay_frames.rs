@@ -166,3 +166,31 @@ fn moving_nametags() {
         );
     }
 }
+
+#[test]
+fn narrow_browser_keeps_search_and_actions_on_screen() {
+    use americasm::overlay_ui::HitAction;
+    for (w, h) in [(960, 540), (1024, 576), (1280, 720), (1920, 1080)] {
+        let mut canvas = OverlayCanvas::new(w, h);
+        let mut ui = city();
+        ui.direct_connect_open = true;
+        for view in [BrowserView::ServerList, BrowserView::Home] {
+            ui.browser_view = view;
+            ui.render(&mut canvas, &InWorldHudSnapshot::default());
+            if view == BrowserView::ServerList {
+                assert!(
+                    ui.hit_rects
+                        .iter()
+                        .any(|(_, action)| *action == HitAction::FocusSearch),
+                    "no search at {w}x{h}"
+                );
+            }
+            for (r, action) in &ui.hit_rects {
+                assert!(
+                    r.x >= 0 && r.y >= 0 && r.x + r.w <= w as i32 && r.y + r.h <= h as i32 - 28,
+                    "{action:?} outside {w}x{h} content area: {r:?}"
+                );
+            }
+        }
+    }
+}

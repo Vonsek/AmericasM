@@ -13,6 +13,8 @@
 //! - `#4CA3E8` focus / active tab highlight
 //! - `#38B261` online / active voice status indicator
 
+mod browser_home;
+
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -52,10 +54,13 @@ impl OverlayFont {
 
 // ---- Design #2 Flat Steam Industrial Catalog Color Tokens (RGBA8, zero gradients) ----
 
-pub const COL_BG_APP: [u8; 4] = [0x17, 0x1A, 0x21, 0xFF];
+const COL_ACTION: [u8; 4] = [173, 226, 100, 255];
+const COL_ACTION_HOVER: [u8; 4] = [193, 238, 133, 255];
+const COL_INK: [u8; 4] = [16, 24, 33, 255];
+pub const COL_BG_APP: [u8; 4] = [0x10, 0x18, 0x21, 0xFF];
 pub const COL_BG_SIDEBAR: [u8; 4] = [0x16, 0x1C, 0x24, 0xFF];
-pub const COL_BG_SURFACE: [u8; 4] = [0x1B, 0x22, 0x2C, 0xFF];
-pub const COL_BG_ROW_ALT: [u8; 4] = [0x23, 0x2C, 0x39, 0xFF];
+pub const COL_BG_SURFACE: [u8; 4] = [0x16, 0x22, 0x30, 0xFF];
+pub const COL_BG_ROW_ALT: [u8; 4] = [0x20, 0x30, 0x42, 0xFF];
 pub const COL_BG_HOVER: [u8; 4] = [0x2A, 0x35, 0x45, 0xFF];
 pub const COL_BORDER: [u8; 4] = [0x2E, 0x39, 0x4A, 0xFF];
 /// Button fill. `COL_TEXT_CRISP` on it is 4.7:1; hover goes darker so the label stays above 4.5:1.
@@ -74,7 +79,7 @@ pub const COL_DANGER: [u8; 4] = [0xD9, 0x44, 0x44, 0xFF];
 pub const NAMETAG_MAX_DIST: f32 = 25.0;
 pub const COL_TEXT_PRIMARY: [u8; 4] = [0xE6, 0xEC, 0xF5, 0xFF];
 pub const COL_TEXT_CRISP: [u8; 4] = [0xF2, 0xF5, 0xF8, 0xFF];
-pub const COL_TEXT_MUTED: [u8; 4] = [0x8B, 0x99, 0xAD, 0xFF];
+pub const COL_TEXT_MUTED: [u8; 4] = [0xAB, 0xBF, 0xD4, 0xFF];
 pub const COL_LOGO_SILVER: [u8; 4] = [0xDC, 0xE2, 0xE8, 0xFF];
 pub const COL_TAG_BG: [u8; 4] = [0x1C, 0x2B, 0x3F, 0xFF];
 pub const COL_TAG_TEXT: [u8; 4] = [0x9F, 0xC5, 0xE8, 0xFF];
@@ -4561,16 +4566,10 @@ impl StandaloneOverlayUi {
             let tab_w = (tw + 26).max(64);
             let rect = HitRect::new(nav_x, 9, tab_w, 36);
             let hovered = rect.contains(self.cursor_x, self.cursor_y);
-            let bg = if active {
-                COL_BG_ROW_ALT
-            } else if hovered {
-                COL_BG_SURFACE
-            } else {
-                COL_BG_APP
-            };
+            let bg = if hovered { COL_BG_SURFACE } else { COL_BG_APP };
             canvas.fill_rect(rect.x, rect.y, rect.w, rect.h, bg);
             if active {
-                canvas.fill_rect(rect.x, rect.y + rect.h - 2, rect.w, 2, COL_ACCENT_BLUE);
+                canvas.fill_rect(rect.x, top_h - 3, rect.w, 3, COL_ACTION);
             }
             canvas.draw_text_styled(
                 rect.x + (rect.w - tw) / 2,
@@ -4712,8 +4711,8 @@ impl StandaloneOverlayUi {
             .push((dc_btn_rect, HitAction::ToggleDirectConnect));
         rx -= 12;
 
-        // Live online counter (`N online · M servers`) on Home or wide ServerList view.
-        if self.browser_view == BrowserView::Home || w >= 1540 {
+        // On Home the totals live beside Browse servers.
+        if self.browser_view == BrowserView::ServerList && w >= 1540 {
             let stats_text = format!("{total_players} online · {total_servers} servers");
             let (stw, sth) = OverlayCanvas::measure_text(&stats_text, OverlayFont::Outfit, 13, 500);
             let pill_w = stw + 26;
@@ -4738,62 +4737,65 @@ impl StandaloneOverlayUi {
         // Center (in Play / Server List view): sleek Search Bar.
         if self.browser_view == BrowserView::ServerList {
             let avail = rx - (nav_x + 16);
-            if avail >= 180 {
+            let search_rect = if avail >= 180 {
                 let search_w = avail.min(540);
                 let search_x = nav_x + 16 + (avail - search_w) / 2;
-                let search_rect = HitRect::new(search_x, 10, search_w, 34);
-                let search_bg = if search_rect.contains(self.cursor_x, self.cursor_y) {
-                    COL_BG_HOVER
+                HitRect::new(search_x, 10, search_w, 34)
+            } else {
+                let y = top_h + if self.direct_connect_open { 52 } else { 0 };
+                HitRect::new(28, y + 12, (w - 56).max(1), 34)
+            };
+            let search_bg = if search_rect.contains(self.cursor_x, self.cursor_y) {
+                COL_BG_HOVER
+            } else {
+                COL_BG_ROW_ALT
+            };
+            canvas.fill_rect(
+                search_rect.x,
+                search_rect.y,
+                search_rect.w,
+                search_rect.h,
+                search_bg,
+            );
+            canvas.stroke_rect(
+                search_rect.x,
+                search_rect.y,
+                search_rect.w,
+                search_rect.h,
+                if self.search_focused { 2 } else { 1 },
+                if self.search_focused {
+                    COL_ACCENT_BLUE
                 } else {
-                    COL_BG_ROW_ALT
-                };
-                canvas.fill_rect(
-                    search_rect.x,
-                    search_rect.y,
-                    search_rect.w,
-                    search_rect.h,
-                    search_bg,
-                );
-                canvas.stroke_rect(
-                    search_rect.x,
-                    search_rect.y,
-                    search_rect.w,
-                    search_rect.h,
-                    if self.search_focused { 2 } else { 1 },
-                    if self.search_focused {
-                        COL_ACCENT_BLUE
-                    } else {
-                        COL_CONSOLE_BORDER
-                    },
-                );
-                let caret_on = self.search_focused
-                    && ((self.caret_epoch.elapsed().as_millis() / 500) & 1) == 0;
-                let search_display = if self.search_query.is_empty() && !self.search_focused {
-                    "Search servers by name, tags, or IP...".to_owned()
-                } else if caret_on {
-                    format!("{}|", self.search_query)
-                } else {
-                    self.search_query.clone()
-                };
-                let search_col = if self.search_query.is_empty() && !self.search_focused {
-                    COL_TEXT_MUTED
-                } else {
-                    COL_TEXT_CRISP
-                };
-                let (_, sth) =
-                    OverlayCanvas::measure_text(&search_display, OverlayFont::Outfit, 14, 500);
-                canvas.draw_text_clipped(
-                    search_rect.x + 12,
-                    search_rect.y + (search_rect.h - sth) / 2,
-                    (search_rect.w - 24).max(40),
-                    &search_display,
-                    OverlayFont::Outfit,
-                    14,
-                    500,
-                    search_col,
-                );
-                self.hit_rects.push((search_rect, HitAction::FocusSearch));
-            }
+                    COL_CONSOLE_BORDER
+                },
+            );
+            let caret_on =
+                self.search_focused && ((self.caret_epoch.elapsed().as_millis() / 500) & 1) == 0;
+            let search_display = if self.search_query.is_empty() && !self.search_focused {
+                "Search servers by name, tags, or IP...".to_owned()
+            } else if caret_on {
+                format!("{}|", self.search_query)
+            } else {
+                self.search_query.clone()
+            };
+            let search_col = if self.search_query.is_empty() && !self.search_focused {
+                COL_TEXT_MUTED
+            } else {
+                COL_TEXT_CRISP
+            };
+            let (_, sth) =
+                OverlayCanvas::measure_text(&search_display, OverlayFont::Outfit, 14, 500);
+            canvas.draw_text_clipped(
+                search_rect.x + 12,
+                search_rect.y + (search_rect.h - sth) / 2,
+                (search_rect.w - 24).max(40),
+                &search_display,
+                OverlayFont::Outfit,
+                14,
+                500,
+                search_col,
+            );
+            self.hit_rects.push((search_rect, HitAction::FocusSearch));
         }
     }
 
@@ -4922,849 +4924,6 @@ impl StandaloneOverlayUi {
             .push((close_rect, HitAction::ToggleDirectConnect));
     }
 
-    fn render_browser_home(
-        &mut self,
-        canvas: &mut OverlayCanvas,
-        w: i32,
-        _h: i32,
-        content_y: i32,
-        total_servers: usize,
-        total_players: usize,
-    ) {
-        let container_w = 1360.min(w - 48).max(760);
-        let cx = (w - container_w) / 2;
-        let cy = content_y + 22;
-        let col_gap = 20;
-        let left_w = (container_w * 68) / 100;
-        let right_x = cx + left_w + col_gap;
-        let right_w = container_w - left_w - col_gap;
-
-        // ---- Left Column Row 1: 3 Action Cards (Play CTA | Last Connected | Quick Access) ----
-        let row1_h = 176;
-        let card_gap = 14;
-        let usable_row1 = left_w - card_gap * 2;
-        let w_play = (usable_row1 * 30) / 100;
-        let w_last = (usable_row1 * 39) / 100;
-        let w_quick = usable_row1 - w_play - w_last;
-
-        // 1A. Big Play CTA Card (#232C39 with #5B8E1C left accent stripe).
-        let play_rect = HitRect::new(cx, cy, w_play, row1_h);
-        let play_hov = play_rect.contains(self.cursor_x, self.cursor_y);
-        canvas.fill_rect(
-            play_rect.x,
-            play_rect.y,
-            play_rect.w,
-            play_rect.h,
-            if play_hov {
-                COL_BG_HOVER
-            } else {
-                COL_BG_ROW_ALT
-            },
-        );
-        canvas.stroke_rect(
-            play_rect.x,
-            play_rect.y,
-            play_rect.w,
-            play_rect.h,
-            1,
-            if play_hov {
-                COL_ACCENT_BRAND
-            } else {
-                COL_CONSOLE_BORDER
-            },
-        );
-        canvas.fill_rect(play_rect.x, play_rect.y, 4, play_rect.h, COL_ACCENT_BRAND);
-        canvas.draw_text_styled(
-            play_rect.x + 18,
-            play_rect.y + 18,
-            "Play",
-            OverlayFont::Outfit,
-            24,
-            700,
-            COL_TEXT_CRISP,
-        );
-        let srv_sub = format!(
-            "Browse {} {}",
-            total_servers,
-            if total_servers == 1 {
-                "server"
-            } else {
-                "servers"
-            }
-        );
-        canvas.draw_text_clipped(
-            play_rect.x + 18,
-            play_rect.y + 52,
-            play_rect.w - 30,
-            &srv_sub,
-            OverlayFont::Outfit,
-            14,
-            500,
-            COL_TEXT_MUTED,
-        );
-        let online_sub = format!("{total_players} players online");
-        canvas.draw_text_clipped(
-            play_rect.x + 18,
-            play_rect.y + 74,
-            play_rect.w - 30,
-            &online_sub,
-            OverlayFont::Outfit,
-            13,
-            600,
-            COL_STATUS_ONLINE,
-        );
-        let play_cta_rect = HitRect::new(
-            play_rect.x + 18,
-            play_rect.y + play_rect.h - 46,
-            (play_rect.w - 36).max(90),
-            32,
-        );
-        canvas.fill_rect(
-            play_cta_rect.x,
-            play_cta_rect.y,
-            play_cta_rect.w,
-            play_cta_rect.h,
-            if play_hov {
-                COL_ACCENT_GREEN_HOVER
-            } else {
-                COL_ACCENT_GREEN
-            },
-        );
-        let (pcw, pch) =
-            OverlayCanvas::measure_text("Browse Servers", OverlayFont::Outfit, 14, 600);
-        canvas.draw_text_styled(
-            play_cta_rect.x + (play_cta_rect.w - pcw) / 2,
-            play_cta_rect.y + (play_cta_rect.h - pch) / 2,
-            "Browse Servers",
-            OverlayFont::Outfit,
-            14,
-            600,
-            COL_TEXT_CRISP,
-        );
-        self.hit_rects
-            .push((play_rect, HitAction::SelectTab(BrowserTab::All)));
-
-        // 1B. Last Connected Card (or inline Direct Connect CTA when no history yet).
-        let last_x = cx + w_play + card_gap;
-        let last_rect = HitRect::new(last_x, cy, w_last, row1_h);
-        canvas.fill_rect(
-            last_rect.x,
-            last_rect.y,
-            last_rect.w,
-            last_rect.h,
-            COL_BG_SURFACE,
-        );
-        canvas.stroke_rect(
-            last_rect.x,
-            last_rect.y,
-            last_rect.w,
-            last_rect.h,
-            1,
-            COL_CONSOLE_BORDER,
-        );
-        canvas.draw_text_styled(
-            last_rect.x + 16,
-            last_rect.y + 14,
-            "LAST CONNECTED",
-            OverlayFont::Outfit,
-            12,
-            700,
-            COL_TEXT_MUTED,
-        );
-
-        let last_recent = self.browser_store.recent_history(1).into_iter().next();
-        if let Some(saved) = last_recent {
-            let norm_ep = normalize_server_endpoint(&saved.endpoint).to_ascii_lowercase();
-            let live_match = self
-                .servers
-                .iter()
-                .find(|s| normalize_server_endpoint(&s.endpoint).eq_ignore_ascii_case(&norm_ep));
-            let display_name = live_match
-                .map(|s| s.name.as_str())
-                .filter(|n| !n.trim().is_empty())
-                .unwrap_or(if saved.name.trim().is_empty() {
-                    saved.endpoint.as_str()
-                } else {
-                    saved.name.as_str()
-                });
-            let players_str = live_match.map_or_else(
-                || format!("0/{}", saved.profile.default_max_players()),
-                |s| format!("{}/{}", s.players, s.max_players),
-            );
-            let ping_opt = self.server_pings.get(&norm_ep).copied();
-            let (ping_str, ping_col) = format_ping_badge(ping_opt);
-
-            canvas.draw_text_clipped(
-                last_rect.x + 16,
-                last_rect.y + 38,
-                last_rect.w - 32,
-                display_name,
-                OverlayFont::Outfit,
-                17,
-                600,
-                COL_TEXT_CRISP,
-            );
-            canvas.draw_text_clipped(
-                last_rect.x + 16,
-                last_rect.y + 64,
-                last_rect.w - 32,
-                &saved.endpoint,
-                OverlayFont::Consolas,
-                12,
-                400,
-                COL_TEXT_MUTED,
-            );
-
-            // Players & Ping badges.
-            let p_label = format!("{players_str} players");
-            canvas.draw_text_styled(
-                last_rect.x + 16,
-                last_rect.y + 92,
-                &p_label,
-                OverlayFont::Outfit,
-                13,
-                500,
-                COL_TEXT_PRIMARY,
-            );
-            let (pw, _) = OverlayCanvas::measure_text(&p_label, OverlayFont::Outfit, 13, 500);
-            canvas.draw_text_styled(
-                last_rect.x + 28 + pw,
-                last_rect.y + 92,
-                &ping_str,
-                OverlayFont::Outfit,
-                13,
-                600,
-                ping_col,
-            );
-
-            // Bottom buttons: Favorite toggle + 1-click green Connect.
-            let btn_y = last_rect.y + last_rect.h - 46;
-            let fav_rect = HitRect::new(last_rect.x + 16, btn_y, 38, 32);
-            let is_fav = self.favorites.contains(&norm_ep)
-                || self
-                    .favorites
-                    .contains(&saved.endpoint.to_ascii_lowercase());
-            let fav_hov = fav_rect.contains(self.cursor_x, self.cursor_y);
-            canvas.fill_rect(
-                fav_rect.x,
-                fav_rect.y,
-                fav_rect.w,
-                fav_rect.h,
-                if fav_hov {
-                    COL_BG_HOVER
-                } else {
-                    COL_BG_ROW_ALT
-                },
-            );
-            canvas.stroke_rect(
-                fav_rect.x,
-                fav_rect.y,
-                fav_rect.w,
-                fav_rect.h,
-                1,
-                COL_CONSOLE_BORDER,
-            );
-            canvas.draw_text_styled(
-                fav_rect.x + 8,
-                fav_rect.y + 8,
-                if is_fav { "[*]" } else { "[ ]" },
-                OverlayFont::Consolas,
-                12,
-                700,
-                if is_fav {
-                    COL_HEALTH_MID
-                } else {
-                    COL_TEXT_MUTED
-                },
-            );
-            self.hit_rects
-                .push((fav_rect, HitAction::ToggleFavoriteLastRecent));
-
-            let conn_rect = HitRect::new(
-                fav_rect.x + fav_rect.w + 10,
-                btn_y,
-                (last_rect.w - 32 - fav_rect.w - 10).max(90),
-                32,
-            );
-            let conn_hov = conn_rect.contains(self.cursor_x, self.cursor_y);
-            canvas.fill_rect(
-                conn_rect.x,
-                conn_rect.y,
-                conn_rect.w,
-                conn_rect.h,
-                if conn_hov {
-                    COL_ACCENT_GREEN_HOVER
-                } else {
-                    COL_ACCENT_GREEN
-                },
-            );
-            let (cw, ch) = OverlayCanvas::measure_text("Connect", OverlayFont::Outfit, 14, 600);
-            canvas.draw_text_styled(
-                conn_rect.x + (conn_rect.w - cw) / 2,
-                conn_rect.y + (conn_rect.h - ch) / 2,
-                "Connect",
-                OverlayFont::Outfit,
-                14,
-                600,
-                COL_TEXT_CRISP,
-            );
-            self.hit_rects
-                .push((conn_rect, HitAction::ConnectLastRecent));
-        } else {
-            // No recent server yet -> inline Direct Connect input + green Connect CTA!
-            canvas.draw_text_clipped(
-                last_rect.x + 16,
-                last_rect.y + 38,
-                last_rect.w - 32,
-                "Connect directly by hostname or IP",
-                OverlayFont::Outfit,
-                13,
-                500,
-                COL_TEXT_MUTED,
-            );
-            let dc_rect = HitRect::new(last_rect.x + 16, last_rect.y + 66, last_rect.w - 32, 34);
-            let dc_bg = if dc_rect.contains(self.cursor_x, self.cursor_y) {
-                COL_BG_HOVER
-            } else {
-                COL_BG_ROW_ALT
-            };
-            canvas.fill_rect(dc_rect.x, dc_rect.y, dc_rect.w, dc_rect.h, dc_bg);
-            canvas.stroke_rect(
-                dc_rect.x,
-                dc_rect.y,
-                dc_rect.w,
-                dc_rect.h,
-                if self.direct_connect_focused { 2 } else { 1 },
-                if self.direct_connect_focused {
-                    COL_ACCENT_BLUE
-                } else {
-                    COL_CONSOLE_BORDER
-                },
-            );
-            let caret_on = self.direct_connect_focused
-                && ((self.caret_epoch.elapsed().as_millis() / 500) & 1) == 0;
-            let dc_display = if self.direct_connect.is_empty() && !self.direct_connect_focused {
-                "play.americasm.tech".to_owned()
-            } else if caret_on {
-                format!("{}|", self.direct_connect)
-            } else {
-                self.direct_connect.clone()
-            };
-            let dc_col = if self.direct_connect.is_empty() && !self.direct_connect_focused {
-                COL_TEXT_MUTED
-            } else {
-                COL_TEXT_CRISP
-            };
-            let (_, dch) = OverlayCanvas::measure_text(&dc_display, OverlayFont::Outfit, 14, 500);
-            canvas.draw_text_clipped(
-                dc_rect.x + 10,
-                dc_rect.y + (dc_rect.h - dch) / 2,
-                (dc_rect.w - 20).max(40),
-                &dc_display,
-                OverlayFont::Outfit,
-                14,
-                500,
-                dc_col,
-            );
-            self.hit_rects
-                .push((dc_rect, HitAction::FocusDirectConnect));
-
-            let conn_rect = HitRect::new(
-                last_rect.x + 16,
-                last_rect.y + last_rect.h - 46,
-                last_rect.w - 32,
-                32,
-            );
-            let conn_hov = conn_rect.contains(self.cursor_x, self.cursor_y);
-            canvas.fill_rect(
-                conn_rect.x,
-                conn_rect.y,
-                conn_rect.w,
-                conn_rect.h,
-                if conn_hov {
-                    COL_ACCENT_GREEN_HOVER
-                } else {
-                    COL_ACCENT_GREEN
-                },
-            );
-            let (cw, ch) =
-                OverlayCanvas::measure_text("Direct Connect", OverlayFont::Outfit, 14, 600);
-            canvas.draw_text_styled(
-                conn_rect.x + (conn_rect.w - cw) / 2,
-                conn_rect.y + (conn_rect.h - ch) / 2,
-                "Direct Connect",
-                OverlayFont::Outfit,
-                14,
-                600,
-                COL_TEXT_CRISP,
-            );
-            self.hit_rects
-                .push((conn_rect, HitAction::ClickConnectButton));
-        }
-
-        // 1C. Quick Access Stack Card.
-        let quick_x = last_x + w_last + card_gap;
-        let quick_rect = HitRect::new(quick_x, cy, w_quick, row1_h);
-        canvas.fill_rect(
-            quick_rect.x,
-            quick_rect.y,
-            quick_rect.w,
-            quick_rect.h,
-            COL_BG_SURFACE,
-        );
-        canvas.stroke_rect(
-            quick_rect.x,
-            quick_rect.y,
-            quick_rect.w,
-            quick_rect.h,
-            1,
-            COL_CONSOLE_BORDER,
-        );
-        canvas.draw_text_styled(
-            quick_rect.x + 14,
-            quick_rect.y + 14,
-            "QUICK ACCESS",
-            OverlayFont::Outfit,
-            12,
-            700,
-            COL_TEXT_MUTED,
-        );
-
-        let fav_count = self
-            .browser_store
-            .favorites()
-            .len()
-            .max(self.favorites.len());
-        let recent_count = self.browser_store.recent_history(32).len();
-        let wl_count = self.servers.iter().filter(|s| s.is_whitelisted()).count();
-        let quick_rows: [(String, HitAction); 4] = [
-            ("Direct Connect".to_owned(), HitAction::FocusDirectConnect),
-            (
-                format!("Favorites ({fav_count})"),
-                HitAction::SelectTab(BrowserTab::Favorites),
-            ),
-            (
-                format!("History ({recent_count})"),
-                HitAction::SelectTab(BrowserTab::Recent),
-            ),
-            (
-                format!("Whitelisted ({wl_count})"),
-                HitAction::SelectTab(BrowserTab::Whitelisted),
-            ),
-        ];
-        let mut qy = quick_rect.y + 38;
-        for (label, action) in quick_rows {
-            let r = HitRect::new(quick_rect.x + 12, qy, quick_rect.w - 24, 28);
-            let hov = r.contains(self.cursor_x, self.cursor_y);
-            canvas.fill_rect(
-                r.x,
-                r.y,
-                r.w,
-                r.h,
-                if hov { COL_BG_HOVER } else { COL_BG_ROW_ALT },
-            );
-            let (_, th) = OverlayCanvas::measure_text(&label, OverlayFont::Outfit, 13, 500);
-            canvas.draw_text_clipped(
-                r.x + 10,
-                r.y + (r.h - th) / 2,
-                r.w - 20,
-                &label,
-                OverlayFont::Outfit,
-                13,
-                500,
-                if hov {
-                    COL_TEXT_CRISP
-                } else {
-                    COL_TEXT_PRIMARY
-                },
-            );
-            self.hit_rects.push((r, action));
-            qy += 32;
-        }
-
-        // ---- Left Column Row 2: Featured / Top Server Spotlight Card ----
-        let row2_y = cy + row1_h + 16;
-        let row2_h = 196;
-        canvas.fill_rect(cx, row2_y, left_w, row2_h, COL_BG_SURFACE);
-        canvas.stroke_rect(cx, row2_y, left_w, row2_h, 1, COL_CONSOLE_BORDER);
-        canvas.fill_rect(cx, row2_y, left_w, 3, COL_ACCENT_BLUE);
-
-        canvas.draw_text_styled(
-            cx + 18,
-            row2_y + 14,
-            "FEATURED SERVER",
-            OverlayFont::Outfit,
-            12,
-            700,
-            COL_TEXT_MUTED,
-        );
-
-        let visible = self.visible_servers();
-        let featured = visible
-            .iter()
-            .enumerate()
-            .max_by(|(ia, a), (ib, b)| a.players.cmp(&b.players).then_with(|| ib.cmp(ia)));
-
-        if let Some((featured_idx, srv)) = featured {
-            canvas.fill_rect(cx + 136, row2_y + 17, 7, 7, COL_STATUS_ONLINE);
-            canvas.draw_text_styled(
-                cx + 148,
-                row2_y + 14,
-                "LIVE DIRECTORY",
-                OverlayFont::Outfit,
-                12,
-                600,
-                COL_STATUS_ONLINE,
-            );
-
-            // Large 54x54 monogram emblem badge on left.
-            let badge_x = cx + 18;
-            let badge_y = row2_y + 44;
-            draw_server_monogram(canvas, badge_x, badge_y, 54, &srv.name);
-
-            let info_x = badge_x + 70;
-            let display_name = if srv.name.trim().is_empty() {
-                "Unnamed Server"
-            } else {
-                &srv.name
-            };
-            canvas.draw_text_clipped(
-                info_x,
-                badge_y,
-                (left_w - 110).max(120),
-                display_name,
-                OverlayFont::Outfit,
-                20,
-                700,
-                COL_TEXT_CRISP,
-            );
-            canvas.draw_text_clipped(
-                info_x,
-                badge_y + 28,
-                (left_w - 110).max(120),
-                &srv.endpoint,
-                OverlayFont::Consolas,
-                12,
-                400,
-                COL_TEXT_MUTED,
-            );
-
-            // Tag pills row (`roleplay`, `onesync`, `LMP3`, `public`/`whitelisted`).
-            let mut tags: Vec<String> = srv
-                .tags
-                .iter()
-                .filter(|t| !t.trim().is_empty())
-                .take(4)
-                .cloned()
-                .collect();
-            let access_tag = if srv.tags.iter().any(|t| t.eq_ignore_ascii_case("lan")) {
-                "lan"
-            } else if srv.is_whitelisted() {
-                "whitelisted"
-            } else {
-                "public"
-            };
-            if !tags.iter().any(|t| t.eq_ignore_ascii_case(access_tag)) {
-                tags.push(access_tag.to_owned());
-            }
-            if !tags.iter().any(|t| t.eq_ignore_ascii_case("lmp3")) {
-                tags.push("LMP3".to_owned());
-            }
-            let mut tx = info_x;
-            let ty = badge_y + 54;
-            let max_tx = cx + left_w - 20;
-            for tag in &tags {
-                let (tw, th) = OverlayCanvas::measure_text(tag, OverlayFont::Outfit, 12, 600);
-                let pw = tw + 16;
-                if tx + pw > max_tx {
-                    break;
-                }
-                canvas.fill_rect(tx, ty, pw, 22, COL_TAG_BG);
-                canvas.stroke_rect(tx, ty, pw, 22, 1, COL_CONSOLE_BORDER);
-                canvas.draw_text_styled(
-                    tx + 8,
-                    ty + (22 - th) / 2,
-                    tag,
-                    OverlayFont::Outfit,
-                    12,
-                    600,
-                    COL_TAG_TEXT,
-                );
-                tx += pw + 6;
-            }
-
-            // Bottom action strip inside Spotlight Card: players + ping + Favorite + Connect.
-            let bar_y = row2_y + row2_h - 48;
-            canvas.fill_rect(cx + 18, bar_y - 10, left_w - 36, 1, COL_CONSOLE_BORDER);
-
-            let players_str = format!("{}/{} players online", srv.players, srv.max_players);
-            canvas.draw_text_styled(
-                cx + 18,
-                bar_y + 7,
-                &players_str,
-                OverlayFont::Outfit,
-                14,
-                600,
-                COL_TEXT_CRISP,
-            );
-            let (pw, _) = OverlayCanvas::measure_text(&players_str, OverlayFont::Outfit, 14, 600);
-            let norm_key = normalize_server_endpoint(&srv.endpoint).to_ascii_lowercase();
-            let (ping_str, ping_col) = format_ping_badge(self.server_pings.get(&norm_key).copied());
-            canvas.draw_text_styled(
-                cx + 34 + pw,
-                bar_y + 7,
-                &ping_str,
-                OverlayFont::Outfit,
-                14,
-                600,
-                ping_col,
-            );
-
-            // Green 1-click Connect button on bottom-right.
-            let conn_rect = HitRect::new(cx + left_w - 148, bar_y, 130, 34);
-            let conn_hov = conn_rect.contains(self.cursor_x, self.cursor_y);
-            canvas.fill_rect(
-                conn_rect.x,
-                conn_rect.y,
-                conn_rect.w,
-                conn_rect.h,
-                if conn_hov {
-                    COL_ACCENT_GREEN_HOVER
-                } else {
-                    COL_ACCENT_GREEN
-                },
-            );
-            let (cw, ch) = OverlayCanvas::measure_text("Connect", OverlayFont::Outfit, 14, 600);
-            canvas.draw_text_styled(
-                conn_rect.x + (conn_rect.w - cw) / 2,
-                conn_rect.y + (conn_rect.h - ch) / 2,
-                "Connect",
-                OverlayFont::Outfit,
-                14,
-                600,
-                COL_TEXT_CRISP,
-            );
-            self.hit_rects
-                .push((conn_rect, HitAction::ConnectServerRow(featured_idx)));
-
-            // Favorite toggle button left of Connect.
-            let is_fav = self.favorites.contains(&norm_key)
-                || self.favorites.contains(&srv.endpoint.to_ascii_lowercase());
-            let fav_rect = HitRect::new(conn_rect.x - 48, bar_y, 38, 34);
-            let fav_hov = fav_rect.contains(self.cursor_x, self.cursor_y);
-            canvas.fill_rect(
-                fav_rect.x,
-                fav_rect.y,
-                fav_rect.w,
-                fav_rect.h,
-                if fav_hov {
-                    COL_BG_HOVER
-                } else {
-                    COL_BG_ROW_ALT
-                },
-            );
-            canvas.stroke_rect(
-                fav_rect.x,
-                fav_rect.y,
-                fav_rect.w,
-                fav_rect.h,
-                1,
-                COL_CONSOLE_BORDER,
-            );
-            canvas.draw_text_styled(
-                fav_rect.x + 8,
-                fav_rect.y + 9,
-                if is_fav { "[*]" } else { "[ ]" },
-                OverlayFont::Consolas,
-                12,
-                700,
-                if is_fav {
-                    COL_HEALTH_MID
-                } else {
-                    COL_TEXT_MUTED
-                },
-            );
-            self.hit_rects
-                .push((fav_rect, HitAction::ToggleFavoriteRow(featured_idx)));
-        } else {
-            let msg = self
-                .status_banner
-                .as_deref()
-                .unwrap_or("No live servers online yet - use Direct Connect or click Refresh");
-            canvas.draw_text_clipped(
-                cx + 18,
-                row2_y + 62,
-                left_w - 36,
-                msg,
-                OverlayFont::Outfit,
-                15,
-                500,
-                COL_TEXT_MUTED,
-            );
-            canvas.draw_text_clipped(
-                cx + 18,
-                row2_y + 92,
-                left_w - 36,
-                "Click Play to inspect the full server catalog or click Refresh to query masterlist + LAN.",
-                OverlayFont::Outfit,
-                13,
-                500,
-                COL_TEXT_MUTED,
-            );
-        }
-
-        // ---- Left Column Row 3: Compact Action Bar ----
-        let row3_y = row2_y + row2_h + 16;
-        let row3_h = 54;
-        canvas.fill_rect(cx, row3_y, left_w, row3_h, COL_BG_SURFACE);
-        canvas.stroke_rect(cx, row3_y, left_w, row3_h, 1, COL_CONSOLE_BORDER);
-        canvas.draw_text_styled(
-            cx + 18,
-            row3_y + 9,
-            "Create a Server",
-            OverlayFont::Outfit,
-            14,
-            600,
-            COL_TEXT_CRISP,
-        );
-        canvas.draw_text_clipped(
-            cx + 18,
-            row3_y + 29,
-            (left_w - 230).max(120),
-            "Run americasm-server --init to launch a dedicated LMP3 server",
-            OverlayFont::Outfit,
-            12,
-            500,
-            COL_TEXT_MUTED,
-        );
-
-        let diag_rect = HitRect::new(cx + left_w - 200, row3_y + 11, 184, 32);
-        let diag_hov = diag_rect.contains(self.cursor_x, self.cursor_y);
-        canvas.fill_rect(
-            diag_rect.x,
-            diag_rect.y,
-            diag_rect.w,
-            diag_rect.h,
-            if diag_hov {
-                COL_BG_HOVER
-            } else {
-                COL_BG_ROW_ALT
-            },
-        );
-        canvas.stroke_rect(
-            diag_rect.x,
-            diag_rect.y,
-            diag_rect.w,
-            diag_rect.h,
-            1,
-            COL_CONSOLE_BORDER,
-        );
-        let (dw, dh) =
-            OverlayCanvas::measure_text("Export Diagnostics (F8)", OverlayFont::Outfit, 13, 600);
-        canvas.draw_text_styled(
-            diag_rect.x + (diag_rect.w - dw) / 2,
-            diag_rect.y + (diag_rect.h - dh) / 2,
-            "Export Diagnostics (F8)",
-            OverlayFont::Outfit,
-            13,
-            600,
-            COL_TEXT_CRISP,
-        );
-        self.hit_rects
-            .push((diag_rect, HitAction::ClickExportDiagnostics));
-
-        // ---- Right Rail: AmericasM Updates Feed ----
-        canvas.draw_text_styled(
-            right_x,
-            cy + 2,
-            "AMERICASM UPDATES",
-            OverlayFont::Outfit,
-            12,
-            700,
-            COL_TEXT_MUTED,
-        );
-
-        let updates: [(&str, &str, &str, [u8; 4]); 3] = [
-            (
-                concat!(
-                    "AmericasM v",
-                    env!("CARGO_PKG_VERSION"),
-                    " - OneSync & LMP3"
-                ),
-                "Encrypted LMP3 AEAD transport, spatial Voice v2 DSP, and smooth entity sync.",
-                "PLATFORM",
-                COL_ACCENT_BRAND,
-            ),
-            (
-                "Save-Free Isolated Multiplayer",
-                "Zero touches to Singleplayer saves or settings. Dedicated isolated data-mp storage.",
-                "SAFETY",
-                COL_ACCENT_BLUE,
-            ),
-            (
-                "Host Your Own Dedicated Server",
-                "Run americasm-server --init for Lua scripting, hot-reload VFS, and NUI.",
-                "CREATORS",
-                COL_STATUS_ONLINE,
-            ),
-        ];
-        let mut uy = cy + 24;
-        let card_h = 114;
-        for (title, body, badge, accent) in updates {
-            canvas.fill_rect(right_x, uy, right_w, card_h, COL_BG_SURFACE);
-            canvas.stroke_rect(right_x, uy, right_w, card_h, 1, COL_CONSOLE_BORDER);
-            canvas.fill_rect(right_x, uy, 3, card_h, accent);
-
-            canvas.draw_text_styled(
-                right_x + 14,
-                uy + 12,
-                badge,
-                OverlayFont::Outfit,
-                11,
-                700,
-                accent,
-            );
-            canvas.draw_text_clipped(
-                right_x + 14,
-                uy + 30,
-                right_w - 26,
-                title,
-                OverlayFont::Outfit,
-                15,
-                600,
-                COL_TEXT_CRISP,
-            );
-            draw_wrapped_two_lines(
-                canvas,
-                right_x + 14,
-                uy + 56,
-                right_w - 26,
-                body,
-                13,
-                COL_TEXT_MUTED,
-            );
-            uy += card_h + 12;
-        }
-
-        // Version badge at bottom-right of rail.
-        let ver_label = concat!("v", env!("CARGO_PKG_VERSION"), " · LMP3 AEAD");
-        let (vw, vh) = OverlayCanvas::measure_text(ver_label, OverlayFont::Consolas, 12, 600);
-        let badge_w = vw + 20;
-        let badge_x = right_x + right_w - badge_w;
-        let badge_y = uy + 4;
-        canvas.fill_rect(badge_x, badge_y, badge_w, 26, COL_BG_ROW_ALT);
-        canvas.stroke_rect(badge_x, badge_y, badge_w, 26, 1, COL_CONSOLE_BORDER);
-        canvas.draw_text_styled(
-            badge_x + 10,
-            badge_y + (26 - vh) / 2,
-            ver_label,
-            OverlayFont::Consolas,
-            12,
-            600,
-            COL_TEXT_MUTED,
-        );
-    }
-
     fn render_browser_server_list(
         &mut self,
         canvas: &mut OverlayCanvas,
@@ -5778,7 +4937,12 @@ impl StandaloneOverlayUi {
         let list_w = (w - margin * 2).max(400);
 
         // Compact sub-toolbar: Scope pills on left | Filter chips + live count on right.
-        let toolbar_y = content_y + 14;
+        let toolbar_y = self
+            .hit_rects
+            .iter()
+            .find(|(_, action)| *action == HitAction::FocusSearch)
+            .map_or(content_y, |(search, _)| content_y.max(search.y + search.h))
+            + 14;
         let mut pill_x = list_x;
         for (tab, label) in [
             (BrowserTab::All, "All"),
@@ -5967,7 +5131,7 @@ impl StandaloneOverlayUi {
             COL_TEXT_MUTED,
         );
 
-        let row_h = 44;
+        let row_h = if h >= 700 { 56 } else { 46 };
         let max_rows = ((h - 32 - (list_y + hdr_h)) / row_h).max(1) as usize;
 
         if visible.is_empty() {
@@ -6022,7 +5186,13 @@ impl StandaloneOverlayUi {
             }
 
             // Monogram server icon badge on the left (28x28).
-            draw_server_monogram(canvas, row_rect.x + 14, row_rect.y + 8, 28, &srv.name);
+            draw_server_monogram(
+                canvas,
+                row_rect.x + 14,
+                row_rect.y + (row_h - 30) / 2,
+                30,
+                &srv.name,
+            );
 
             // Right-aligned dark-blue/slate pill tags (computed first so server name clips cleanly).
             let mut tags: Vec<&str> = srv
@@ -6076,7 +5246,7 @@ impl StandaloneOverlayUi {
             let name_max_w = (tag_right - (row_rect.x + 54) - 12).max(120);
             canvas.draw_text_clipped(
                 row_rect.x + 54,
-                row_rect.y + 6,
+                row_rect.y + (row_h - 34) / 2,
                 name_max_w,
                 display_name,
                 OverlayFont::Outfit,
@@ -6086,7 +5256,7 @@ impl StandaloneOverlayUi {
             );
             canvas.draw_text_clipped(
                 row_rect.x + 54,
-                row_rect.y + 6 + name_th + 1,
+                row_rect.y + (row_h - 34) / 2 + name_th + 2,
                 name_max_w,
                 &srv.endpoint,
                 OverlayFont::Consolas,
@@ -6124,26 +5294,14 @@ impl StandaloneOverlayUi {
             // Favorite star toggle.
             let is_fav = self.favorites.contains(&norm_key)
                 || self.favorites.contains(&srv.endpoint.to_ascii_lowercase());
-            let fav_rect = HitRect::new(col_fav_x, row_rect.y + 9, 36, 26);
+            let fav_rect = HitRect::new(col_fav_x, row_rect.y + (row_h - 34) / 2, 36, 34);
             let fav_bg = if fav_rect.contains(self.cursor_x, self.cursor_y) {
                 COL_BG_HOVER
             } else {
                 bg
             };
             canvas.fill_rect(fav_rect.x, fav_rect.y, fav_rect.w, fav_rect.h, fav_bg);
-            canvas.draw_text_styled(
-                fav_rect.x + 7,
-                fav_rect.y + 6,
-                if is_fav { "[*]" } else { "[ ]" },
-                OverlayFont::Consolas,
-                12,
-                700,
-                if is_fav {
-                    COL_HEALTH_MID
-                } else {
-                    COL_TEXT_MUTED
-                },
-            );
+            browser_home::favorite_mark(canvas, fav_rect, is_fav);
 
             self.hit_rects
                 .push((row_rect, HitAction::SelectServerRow(slot)));
@@ -6566,14 +5724,14 @@ impl StandaloneOverlayUi {
         if failing {
             let join_rect = HitRect::new(cancel_rect.x - 8 - 132, btn_y, 132, 34);
             let retry_rect = HitRect::new(join_rect.x - 8 - 104, btn_y, 104, 34);
-            self.loading_button(
+            self.action_button(
                 canvas,
                 retry_rect,
                 "Retry",
                 true,
                 HitAction::ClickRetryResources,
             );
-            self.loading_button(
+            self.action_button(
                 canvas,
                 join_rect,
                 "Join anyway",
@@ -6582,7 +5740,7 @@ impl StandaloneOverlayUi {
             );
             left_edge = retry_rect.x;
         }
-        self.loading_button(
+        self.action_button(
             canvas,
             cancel_rect,
             "Cancel",
@@ -6765,8 +5923,8 @@ impl StandaloneOverlayUi {
         );
     }
 
-    /// A loading screen button: green for the main action, flat grey otherwise.
-    fn loading_button(
+    /// Shared browser and loading screen action with a matching hit area.
+    fn action_button(
         &mut self,
         canvas: &mut OverlayCanvas,
         rect: HitRect,
@@ -6776,8 +5934,8 @@ impl StandaloneOverlayUi {
     ) {
         let hovered = rect.contains(self.cursor_x, self.cursor_y);
         let bg = match (primary, hovered) {
-            (true, false) => COL_ACCENT_GREEN,
-            (true, true) => COL_ACCENT_GREEN_HOVER,
+            (true, false) => COL_ACTION,
+            (true, true) => COL_ACTION_HOVER,
             (false, false) => COL_BG_ROW_ALT,
             (false, true) => COL_BG_HOVER,
         };
@@ -6793,11 +5951,7 @@ impl StandaloneOverlayUi {
             OverlayFont::Outfit,
             15,
             600,
-            if primary {
-                COL_TEXT_CRISP
-            } else {
-                COL_TEXT_PRIMARY
-            },
+            if primary { COL_INK } else { COL_TEXT_PRIMARY },
         );
         self.hit_rects.push((rect, action));
     }
