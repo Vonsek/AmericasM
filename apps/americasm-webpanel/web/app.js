@@ -1367,7 +1367,7 @@
       confirmBtn.className = "btn btn-danger";
     } else if (kind === "warn") {
       titleEl.textContent = "Warn Player #" + String(player.id);
-      labelEl.textContent = "Warning Message (delivered in-game & logged)";
+      labelEl.textContent = "Warning message (sent to this player and logged)";
       input.type = "text";
       input.value = "Please follow server rules";
       confirmBtn.textContent = "Send Warning";
@@ -2805,7 +2805,7 @@
           pending.kind === "ban"
             ? "Banned #"
             : pending.kind === "warn"
-              ? "Warned #"
+              ? "Warning queued for #"
               : "Kicked #";
         showToast(verb + pid + " (" + rawVal + ")", false);
         closeActionModal();

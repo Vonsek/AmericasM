@@ -2,6 +2,8 @@
 //! with Ed25519 identity authentication, admin authorization, rate limiting,
 //! persistent bans, anticheat sanity checks, vehicle entity registry, and simulated ghost bots.
 
+mod moderation;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::f32::consts::TAU;
 use std::io::{self, Read, Write};
@@ -4387,6 +4389,11 @@ impl Server {
                     .record("admin_http", "whitelist", "access", summary);
                 (200, self.whitelist_json(true))
             }
+            AdminApiRequest::Warn {
+                player_id,
+                actor,
+                reason,
+            } => self.warn_player(player_id, &actor, &reason),
             AdminApiRequest::Kick { player_id, reason } => {
                 if self.kick(player_id, &reason) {
                     self.audit_log

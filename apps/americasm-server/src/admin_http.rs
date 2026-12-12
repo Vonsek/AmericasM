@@ -6,7 +6,7 @@
 //! - Strictly non-blocking pending connection table (`MAX_PENDING_ADMIN_CONNS = 16`, 2 s deadline,
 //!   per-IP token-bucket rate limiter) so Slowloris clients NEVER stall the UDP game loop!
 //! - Endpoints: `GET /v1/status`, `GET /v1/players`, `GET /v1/resources`, `GET /v1/audit`,
-//!   `GET /v1/bans`, `GET /v1/switches`, `POST /v1/kick`, `POST /v1/ban`, `POST /v1/unban`,
+//!   `GET /v1/bans`, `GET /v1/switches`, `POST /v1/kick`, `POST /v1/warn`, `POST /v1/ban`, `POST /v1/unban`,
 //!   `POST /v1/announce`, `POST /v1/console`, `POST /v1/switches`, `POST /v1/resource/start`,
 //!   `POST /v1/resource/stop`, `POST /v1/resource/restart`, `POST /v1/resources/upload`.
 //! - Resource pack upload is the only route allowed a body above 4 KiB: the larger cap
@@ -283,6 +283,11 @@ pub enum AdminApiRequest {
     GetWhitelist,
     SetWhitelist {
         patch: WhitelistPatch,
+    },
+    Warn {
+        player_id: PlayerId,
+        actor: String,
+        reason: String,
     },
     Kick {
         player_id: PlayerId,
@@ -934,6 +939,10 @@ impl AdminHttpServer {
                     return build_json_response(400, &format!(r#"{{"error":"{msg}"}}"#));
                 }
             },
+            ("POST", "/v1/warn") => match parse_warning(body_str) {
+                Ok(warning) => warning,
+                Err(msg) => return build_json_response(400, &format!(r#"{{"error":"{msg}"}}"#)),
+            },
             ("POST", "/v1/kick") => {
                 let Some(pid) = parse_json_u16(body_str, "player_id").filter(|&id| id > 0) else {
                     return build_json_response(400, r#"{"error":"missing valid player_id"}"#);
@@ -1548,6 +1557,39 @@ fn parse_json_u16(json: &str, key: &str) -> Option<u16> {
     digits.parse::<u16>().ok()
 }
 
+fn parse_warning(body: &str) -> Result<AdminApiRequest, &'static str> {
+    let target = find_json_field_value(body, "player_id").ok_or("missing player_id")?;
+    let digits = target.bytes().take_while(u8::is_ascii_digit).count();
+    if !target[digits..].trim_start().starts_with([',', '}']) {
+        return Err("invalid player_id");
+    }
+    let player_id = target[..digits]
+        .parse::<u16>()
+        .ok()
+        .filter(|&id| id > 0)
+        .ok_or("invalid player_id")?;
+    let reason = parse_json_str(body, "reason").ok_or("missing reason")?;
+    let reason = reason.trim();
+    if reason.is_empty() || reason.len() > 256 || reason.chars().any(char::is_control) {
+        return Err("expected a single line of 1 to 256 bytes");
+    }
+    let actor = if find_json_field_value(body, "actor").is_some() {
+        parse_json_str(body, "actor")
+            .filter(|name| {
+                (1..=32).contains(&name.len())
+                    && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            })
+            .ok_or("invalid actor")?
+    } else {
+        "admin_http".to_owned()
+    };
+    Ok(AdminApiRequest::Warn {
+        player_id: PlayerId(player_id),
+        actor,
+        reason: reason.to_owned(),
+    })
+}
+
 fn parse_world_policy_patch(json: &str) -> Result<WorldPolicyPatch, &'static str> {
     let weather = if let Some(raw) = parse_json_str(json, "weather") {
         let upper = raw.trim().to_ascii_uppercase();
@@ -1723,6 +1765,7 @@ fn build_json_response(status: u16, body: &str) -> Vec<u8> {
         404 => "Not Found",
         413 => "Payload Too Large",
         429 => "Too Many Requests",
+        503 => "Service Unavailable",
         _ => "Error",
     };
     let head = format!(
@@ -2420,6 +2463,54 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn warning_route_dispatches_one_named_target_and_rejects_bad_requests() {
+        use super::AdminHttpServer;
+        let mut http = AdminHttpServer::bind("127.0.0.1:0", "test-admin").unwrap();
+        let mut actions = Vec::new();
+        let mut dispatch = |token: &str, body: &str| {
+            let req = format!(
+                "POST /v1/warn HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{body}",
+                http.local_addr(), body.len()
+            );
+            let response = http.process_request(
+                req.as_bytes(),
+                "127.0.0.1".parse().unwrap(),
+                std::time::Instant::now(),
+                false,
+                &mut |request| {
+                    actions.push(request);
+                    (200, "{}".to_owned())
+                },
+            );
+            String::from_utf8(response).unwrap()
+        };
+        let valid = r#"{"player_id":7,"actor":"moderator_1","reason":"  Mind the queue  "}"#;
+        assert!(dispatch("wrong", valid).starts_with("HTTP/1.1 401"));
+        let response = dispatch("test-admin", valid);
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        for invalid in [
+            r#"{"player_id":0,"reason":"Hello"}"#,
+            r#"{"player_id":7.5,"reason":"Hello"}"#,
+            r#"{"player_id":65536,"reason":"Hello"}"#,
+            r#"{"player_id":7,"reason":"  "}"#,
+            r#"{"player_id":7,"reason":"line\nbreak"}"#,
+            r#"{"player_id":7,"actor":"bad name","reason":"Hello"}"#,
+        ] {
+            let response = dispatch("test-admin", invalid);
+            assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+        }
+        assert_eq!(actions.len(), 1);
+        assert_eq!(
+            actions[0],
+            super::AdminApiRequest::Warn {
+                player_id: super::PlayerId(7),
+                actor: "moderator_1".to_owned(),
+                reason: "Mind the queue".to_owned(),
+            }
+        );
+    }
+
     fn upload_body(name: &str, files: &[(&str, &[u8])]) -> Vec<u8> {
         let mut b = format!("AMPACK1\nname {name}\noverwrite 0\nstart 1\n").into_bytes();
         for (p, d) in files {
