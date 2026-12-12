@@ -52,6 +52,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "americasm-assetconv"
+version = "1.5.1"
+
+[[package]]
 name = "americasm-bench"
 version = "1.5.1"
 dependencies = [

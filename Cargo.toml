@@ -19,6 +19,7 @@ members = [
     "apps/americasm-webpanel",
     "apps/americasm-installer",
     "apps/americasm-diag",
+    "tools/americasm-assetconv",
     "tools/americasm-api-docgen",
     "tools/americasm-cli",
     "tools/americasm-pcap",

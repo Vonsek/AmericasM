@@ -1,0 +1,11 @@
+[package]
+name = "americasm-assetconv"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Offline RSC7 inventory for AmericasM asset conversion."
+
+[lints]
+workspace = true
