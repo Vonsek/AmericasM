@@ -82,6 +82,13 @@ test("login is reachable at phone width", async t => {
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
 });
 
+test("the login cover loads locally under the panel security policy", async t => {
+  const page = await panel(t, 1440, null);
+  const loaded = await page.evaluate(() => performance.getEntriesByName(location.origin + "/assets/causeway.webp").length);
+  assert.equal(loaded, 1);
+  await capture(page, "login");
+});
+
 test("viewers are not offered commands reserved for the console", async t => {
   const page = await panel(t, 1280, "viewer");
   assert.equal(await page.locator(".bot-cmd-btn:visible").count(), 0);
@@ -103,7 +110,48 @@ test("a private server is marked before opening its access settings", async t =>
   assert.equal(await page.locator("#kpi-tick-hz").innerText(), "0 Hz");
 });
 
-for (const width of [375, 820, 1024, 1440]) {
+test("mobile navigation moves keyboard focus in and back out", async t => {
+  const page = await panel(t, 375);
+  const menu = page.locator("#mobile-nav-toggle");
+  await menu.focus();
+  await page.keyboard.press("Enter");
+  assert.ok(await page.locator("#panel-nav").evaluate(nav => nav.contains(document.activeElement)));
+  await page.keyboard.press("Escape");
+  assert.equal(await menu.getAttribute("aria-expanded"), "false");
+  assert.ok(await menu.evaluate(button => button === document.activeElement));
+});
+
+test("long names and capacity lists stay inside the dashboard", async t => {
+  const page = await panel(t, 320, "superadmin", {
+    status: { json: { ...status, name: "R".repeat(96), capacity: Array(12).fill(status.capacity[0]) } },
+  });
+  assert.equal(await page.locator("#kpi-capacity .badge").count(), 12);
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+});
+
+test("desktop dashboard actions share a baseline and top edge", async t => {
+  const page = await panel(t, 1440);
+  const items = await page.locator(".quick-actions .panel-card").evaluateAll(cards =>
+    cards.map(card => [card.getBoundingClientRect().top, card.getBoundingClientRect().bottom]));
+  assert.equal(items.length, 2);
+  assert.deepEqual(items[0], items[1]);
+});
+
+test("mobile player controls are labelled and fit the table without horizontal panning", async t => {
+  const page = await panel(t, 375);
+  await page.locator("#mobile-nav-toggle").click();
+  await page.locator('[data-view="players"]').click();
+  const table = page.locator("#players-tbody");
+  const widths = await table.evaluate(body => {
+    const wrap = body.closest(".table-wrap");
+    return [wrap.scrollWidth, wrap.clientWidth];
+  });
+  assert.equal(widths[0], widths[1]);
+  assert.equal(await table.locator("tr:first-child td[data-label]").count(), 6);
+  assert.ok(await table.locator("button:visible").count() > 0);
+});
+
+for (const width of [320, 375, 820, 1024, 1440]) {
   test("all panel views at " + width, async t => {
     const page = await panel(t, width);
     assert.equal(await page.locator("#kpi-players").innerText(), "27 / 64");

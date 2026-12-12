@@ -193,6 +193,13 @@
   // The live views re-render every poll. Rebuilding a table under a keyboard user would drop
   // their focus, so controls carry a stable data-focus-key and focus moves to the new copy.
   function replaceKeepingFocus(container, nodes) {
+    // The same cells stack on phones. Reuse the column names so table and list stay in sync.
+    if (container.tagName === "TBODY") {
+      const labels = Array.from(container.closest("table").tHead.rows[0].cells, cell => cell.textContent.trim());
+      for (const row of nodes) {
+        for (const cell of row.cells) cell.dataset.label = labels[cell.cellIndex];
+      }
+    }
     const active = document.activeElement;
     const key = active && container.contains(active) && active.dataset ? active.dataset.focusKey : "";
     container.replaceChildren.apply(container, nodes);
@@ -389,7 +396,7 @@
       const required = viewRoles[btn.dataset.view] || "viewer";
       btn.classList.toggle("hidden", !can(required));
       if (btn.dataset.view === "console" && !can("superadmin")) {
-        btn.textContent = "Live Logs";
+        btn.querySelector(".nav-label").textContent = "Live logs";
       }
     });
     byId("announce-form").closest(".card").classList.toggle("hidden", !can("moderator"));
@@ -410,14 +417,7 @@
       return;
     }
     state.activeView = viewName;
-    const sidebar = document.querySelector(".sidebar");
-    const mobileBtn = byId("mobile-nav-toggle");
-    if (sidebar && sidebar.classList.contains("open")) {
-      sidebar.classList.remove("open");
-      if (mobileBtn) {
-        mobileBtn.setAttribute("aria-expanded", "false");
-      }
-    }
+    if (byId("panel-nav").classList.contains("open")) setNavigation(false);
     const views = [
       "dashboard",
       "presets",
@@ -446,7 +446,7 @@
       if (btn.dataset.view === viewName) {
         btn.classList.add("active");
         btn.setAttribute("aria-current", "page");
-        // On phones the section list is a sideways strip: keep the current section in view.
+        // Keep the current section visible on short screens.
         btn.scrollIntoView({ block: "nearest", inline: "nearest" });
       } else {
         btn.classList.remove("active");
@@ -1051,7 +1051,7 @@
 
       rows.push(tr);
     }
-    tbody.replaceChildren.apply(tbody, rows);
+    replaceKeepingFocus(tbody, rows);
   }
 
   function renderPlayerHistory() {
@@ -1117,7 +1117,7 @@
 
       rows.push(tr);
     }
-    tbody.replaceChildren.apply(tbody, rows);
+    replaceKeepingFocus(tbody, rows);
   }
 
   async function loadPlayerHistory() {
@@ -1321,7 +1321,7 @@
       tr.appendChild(tdAct);
       rows.push(tr);
     }
-    tbody.replaceChildren.apply(tbody, rows);
+    replaceKeepingFocus(tbody, rows);
   }
 
   async function loadAdmins() {
@@ -1645,7 +1645,7 @@
 
       rows.push(tr);
     }
-    tbody.replaceChildren.apply(tbody, rows);
+    replaceKeepingFocus(tbody, rows);
   }
 
   function renderWhitelist() {
@@ -1698,7 +1698,7 @@
       tr.appendChild(tdAct);
       rows.push(tr);
     }
-    tbody.replaceChildren.apply(tbody, rows);
+    replaceKeepingFocus(tbody, rows);
   }
 
   async function loadWhitelist() {
@@ -2306,16 +2306,21 @@
   byId("refresh-resmon-btn").addEventListener("click", loadResmon);
 
   const mobileNavBtn = byId("mobile-nav-toggle");
-  if (mobileNavBtn) {
-    mobileNavBtn.addEventListener("click", function () {
-      const sidebar = document.querySelector(".sidebar");
-      if (!sidebar) {
-        return;
-      }
-      const isOpen = sidebar.classList.toggle("open");
-      mobileNavBtn.setAttribute("aria-expanded", isOpen ? "true" : "false");
-    });
+  const sidebar = byId("panel-nav");
+  function setNavigation(open) {
+    sidebar.classList.toggle("open", open);
+    mobileNavBtn.setAttribute("aria-expanded", String(open));
+    const target = open ? sidebar.querySelector(".nav-btn.active") : mobileNavBtn;
+    target.focus();
   }
+  mobileNavBtn.addEventListener("click", () => setNavigation(!sidebar.classList.contains("open")));
+  byId("nav-close").addEventListener("click", () => setNavigation(false));
+  sidebar.addEventListener("keydown", event => {
+    if (event.key === "Escape" && sidebar.classList.contains("open")) {
+      event.preventDefault();
+      setNavigation(false);
+    }
+  });
 
   if (byId("refresh-history-btn")) {
     byId("refresh-history-btn").addEventListener("click", loadPlayerHistory);
