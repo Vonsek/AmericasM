@@ -1,4 +1,5 @@
 //! Convert a single high-detail static building. Verify all generated files before emission.
+mod fragment;
 mod legacy;
 mod pack;
 mod partition;
@@ -12,7 +13,7 @@ use crate::rsc::header::Rsc8Container;
 use crate::rsc7::decode;
 use crate::texture::{ChunkCodec, TtpfPool, TtpfPoolBuilder, TtpfWriteOptions};
 use legacy::Building;
-pub use legacy::{StaticDrawable, StaticMaterial, UvPolicy, read_static};
+pub use legacy::{StaticDrawable, StaticMaterial, UvPolicy, read_static, read_static_fragment};
 pub use pack::pack;
 use std::{
     fs,
