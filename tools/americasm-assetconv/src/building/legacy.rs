@@ -151,15 +151,23 @@ fn geometry(
         ));
     }
     let count = word(vb, 24)? as usize;
-    // Static drawables can leave the first alias null. The resident data
-    // pointer must agree with the geometry in either case.
     let alias = pointer(vb, 16)?;
     let data = pointer(vb, 32)?;
+    let cache = pointer(g, 120)?;
+    // A system-resident static buffer can carry an old, non-resource
+    // process address in the geometry cache. Never follow it. A genuine
+    // resource pointer must still agree with the buffer's resident data.
+    let cached_address = !weighted
+        && alias == 0
+        && (ROOT..0x6000_0000).contains(&data)
+        && (0x1_0000..ROOT).contains(&cache)
+        && cache.is_multiple_of(4)
+        && half(g, 112)? == stride;
     if count == 0
         || count != half(g, 96)?
         || data == 0
         || (alias != 0 && alias != data)
-        || pointer(g, 120)? != data
+        || (cache != data && !cached_address)
     {
         return Err("inconsistent vertex buffer".into());
     }
