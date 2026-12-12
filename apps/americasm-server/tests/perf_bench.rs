@@ -179,6 +179,9 @@ impl BenchClient {
                 if joined.iter().all(|c| c.player_id.is_valid()) {
                     break;
                 }
+                // Give loopback UDP real time to deliver: 40 tight iterations can finish before
+                // the macOS kernel hands the inner Hello / Welcome over.
+                std::thread::sleep(Duration::from_millis(1));
             }
             assert!(
                 joined.iter().all(|c| c.player_id.is_valid()),
