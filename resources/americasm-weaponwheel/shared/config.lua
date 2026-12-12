@@ -1,5 +1,5 @@
 -- Weapon wheel settings. The list itself comes from the game (GetOwnedWeapons): every weapon the
--- player owns, then the handheld gadgets anyone can draw.
+-- player owns, then the handheld gadgets they own (`/gadget` gives one; a new player has none).
 
 WeaponWheelConfig = {
     -- Default key; players can rebind it in the key settings. Hold it, point, let go to draw.

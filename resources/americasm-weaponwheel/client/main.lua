@@ -1,9 +1,29 @@
 -- Weapon wheel: hold Tab (rebindable), point at an entry, let go to draw it; or tap Tab and click.
--- Lists what GetOwnedWeapons returns (owned weapons, then gadgets); SelectWeapon draws the pick,
--- which everyone nearby sees. The centre puts the hands away.
+-- Lists what GetOwnedWeapons returns (owned weapons, then owned gadgets: a new player has none);
+-- SelectWeapon draws the pick, which everyone nearby sees. The centre puts the hands away.
 
 local wheelOpen = false
 local entries = {}
+-- When the wheel last closed. The Tab release that picked an entry can reach the game as a fresh
+-- press once the wheel lets go of the keyboard, which opened the wheel again straight away.
+local closedAt = -1000000
+local REOPEN_GUARD_MS = 350
+
+local GADGET_ICONS = {
+    ["Binoculars"] = "binoculars",
+    ["Fishing rod"] = "rod",
+    ["Flashlight"] = "flashlight",
+}
+
+local function nowMs()
+    if type(GetGameTimer) == "function" then
+        local ok, t = pcall(GetGameTimer)
+        if ok and type(t) == "number" then
+            return t
+        end
+    end
+    return math.floor(os.clock() * 1000)
+end
 
 -- Wheel entries from the game's list: weapons named by group ("Pistol 2" when there are more),
 -- gadgets by their own name, capped so the gadgets always fit.
@@ -29,11 +49,16 @@ local function buildEntries()
     local maxWeapons = math.max(0, WeaponWheelConfig.maxSlots - #gadgets)
     local out, seen = {}, {}
     local function add(w, label)
+        local icon = w.group
+        if w.group == "gadget" then
+            icon = GADGET_ICONS[w.label] or "unknown"
+        end
         out[#out + 1] = {
             id = tostring(#out + 1),
             hash = w.hash,
             label = label,
             group = WeaponWheelConfig.groupLabels[w.group] or tostring(w.group),
+            icon = icon,
             held = w.held == true,
         }
     end
@@ -56,6 +81,9 @@ local function buildEntries()
 end
 
 local function setWheel(open)
+    if wheelOpen and open ~= true then
+        closedAt = nowMs()
+    end
     wheelOpen = open == true
     if wheelOpen then
         entries = buildEntries()
@@ -101,7 +129,7 @@ end)
 -- Press opens (or closes an open wheel). A release that reaches the game before the wheel has
 -- the keyboard is passed on, so hold-point-release works either way.
 RegisterCommand("+weaponwheel", function()
-    if not wheelOpen then
+    if not wheelOpen and nowMs() - closedAt >= REOPEN_GUARD_MS then
         setWheel(true)
     end
 end)

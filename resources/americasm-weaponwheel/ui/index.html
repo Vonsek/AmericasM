@@ -8,17 +8,25 @@
 </head>
 <body>
   <div id="ww-backdrop" class="backdrop hidden" role="dialog" aria-modal="true" aria-label="Weapon wheel">
-    <div id="ww-wheel" class="wheel" role="menu">
-      <div class="wheel-ring" aria-hidden="true"></div>
-      <button id="ww-hub" class="hub" type="button" aria-label="Put hands away">
-        <span class="hub-label" id="ww-hub-label">Hands</span>
-        <span class="hub-hint" id="ww-hub-hint">put away</span>
-      </button>
+    <div class="wheel" role="menu">
+      <svg id="ww-svg" class="wheel-svg" viewBox="0 0 520 520" aria-hidden="true">
+        <circle class="ring" cx="260" cy="260" r="254"></circle>
+        <g id="ww-slices"></g>
+        <g id="ww-hub" class="hub" role="button" aria-label="Put hands away">
+          <circle class="hub-circle" cx="260" cy="260" r="96"></circle>
+          <g id="ww-hub-icon"></g>
+          <text id="ww-hub-label" class="hub-label" x="260" y="290">Hands</text>
+          <text id="ww-hub-hint" class="hub-hint" x="260" y="310">put away</text>
+        </g>
+      </svg>
+      <div id="ww-empty" class="empty-note hidden">No weapons yet</div>
     </div>
     <div class="footer">
       <span class="keycap">Tab</span> hold, point, let go
       <span class="sep"></span>
       <span class="keycap">Click</span> draw
+      <span class="sep"></span>
+      <span class="keycap">1-9</span> quick pick
       <span class="sep"></span>
       <span class="keycap">Esc</span> close
     </div>
