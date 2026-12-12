@@ -120,3 +120,34 @@ fn rejects_empty_or_short_payloads_and_partial_blocks() {
     bad.mips[1].pop();
     assert!(bad.into_streamable().is_err());
 }
+
+#[test]
+fn separates_binary_coverage_from_opaque_and_translucent_maps() {
+    let mut t = source(DxgiFormat::Bc3Unorm, 4, 4, 1);
+    t.mips[0].fill(0);
+    t.mips[0][0] = 255;
+    assert!(!t.has_cutout_alpha().unwrap());
+    t.mips[0][2] = 1;
+    assert!(t.has_cutout_alpha().unwrap());
+    t.mips[0][0] = 125;
+    assert!(!t.has_cutout_alpha().unwrap());
+    t.mips[0].fill(0);
+    t.mips[0][2] = 7;
+    assert!(t.has_cutout_alpha().unwrap());
+    t.format = DxgiFormat::Bc2Unorm;
+    t.mips[0][2] = 15;
+    assert!(t.has_cutout_alpha().unwrap());
+    t.mips[0][..8].fill(0x88);
+    assert!(!t.has_cutout_alpha().unwrap());
+    let mut t = source(DxgiFormat::Bc1Unorm, 4, 4, 1);
+    t.mips[0] = vec![255, 255, 0, 0, 0, 0, 255, 255];
+    assert!(!t.has_cutout_alpha().unwrap());
+    t.mips[0].truncate(7);
+    assert!(t.has_cutout_alpha().is_err());
+    let mut t = source(DxgiFormat::B8G8R8A8Unorm, 4, 4, 1);
+    t.mips[0].fill(255);
+    t.mips[0][11] = 0;
+    assert!(t.has_cutout_alpha().unwrap());
+    t.mips[0].fill(0);
+    assert!(!t.has_cutout_alpha().unwrap());
+}

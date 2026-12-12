@@ -992,3 +992,78 @@ fn static_system_buffer_with_non_resource_geometry_cache() {
         assert!(load(bad).is_err(), "field {field} = {value:#x}");
     }
 }
+
+#[test]
+fn streamed_tile_preserves_small_diffuse_levels_and_marks_cutouts() {
+    use americasm_assetconv::{
+        model::drawable::Drawable,
+        rsc::{header::Rsc8Container, read_u32},
+        texture::TtpfPool,
+    };
+    let dir = std::env::temp_dir().join(format!("assetconv-materials-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let mut surface = vec![0; 4096];
+    dictionary(&mut surface, 0, "wall");
+    let mut raw = resource(13, surface);
+    // One BC1 block in three-colour mode, eight transparent selectors.
+    let g = 16 + 5 + 4096;
+    raw[g..g + 8].copy_from_slice(&[0, 0, 255, 255, 255, 255, 0, 0]);
+    fs::write(dir.join("surface.ytd"), &raw).unwrap();
+    fs::write(dir.join("shape.ydr"), resource(165, triangle())).unwrap();
+    fs::write(
+        dir.join("jobs.tsv"),
+        "west\t2500\tshape.ydr\t-\tsurface.ytd\t3\t5\t7\t0\t0\t0\t1\t1\t1\n",
+    )
+    .unwrap();
+    let pack = |out: &str, opts: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_americasm-assetconv"))
+            .current_dir(&dir)
+            .args(["pack", "sky", "jobs.tsv", out])
+            .args(opts)
+            .output()
+            .unwrap()
+    };
+    let inspect = |out: &str| {
+        let p = dir.join(out);
+        let pool = TtpfPool::open(p.join("sky.ttpf")).unwrap();
+        let c = Rsc8Container::from_rsc8_bytes(&fs::read(p.join("west.zdr")).unwrap()).unwrap();
+        let parsed = Drawable::parse(&c.sys, c.gfx.len(), 0).unwrap();
+        let shader = &parsed.shader_group.as_ref().unwrap().shaders[0];
+        let key = shader.textures[0].as_ref().unwrap().asset_key;
+        let img = pool.decode_by_key(key).unwrap();
+        assert_eq!(
+            img.mips[img.mips.len() - 2..],
+            [raw[g..g + 32].to_vec(), raw[g + 32..g + 48].to_vec()]
+        );
+        (
+            pool.records[0].non_tail,
+            shader.render_bucket,
+            shader.bucket_mask,
+            read_u32(&c.sys, 128),
+        )
+    };
+    assert!(pack("literal", &[]).status.success());
+    assert_eq!(inspect("literal"), (0, 0, 0xff01, 0xff01));
+    let out = pack("stream", &["--stream-materials"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let (n, b, m, d) = inspect("stream");
+    assert!(n > 0);
+    assert_eq!((b, m, d), (3, 0xff08, 0xff08));
+    assert!(
+        pack("repair", &["--repair-uv", "--stream-materials"])
+            .status
+            .success()
+    );
+    assert_eq!(inspect("repair"), inspect("stream"));
+    assert!(
+        !pack("bad", &["--stream-materials", "--stream-materials"])
+            .status
+            .success()
+    );
+    assert!(!dir.join("bad").exists());
+    fs::remove_dir_all(dir).unwrap();
+}
