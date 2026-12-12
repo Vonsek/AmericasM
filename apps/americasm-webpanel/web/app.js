@@ -1121,7 +1121,7 @@
     }
   }
 
-  function renderSchedule() {
+  function renderSchedule(statusOnly = false) {
     const s = state.schedule;
     const badge = byId("schedule-status-badge");
     const navPill = byId("nav-schedule-pill");
@@ -1129,16 +1129,18 @@
     if (!s || !badge) {
       return;
     }
-    byId("sched-enabled").checked = Boolean(s.enabled);
-    byId("sched-interval").value = String(Number(s.interval_mins) || 360);
-    if (Array.isArray(s.countdown_secs)) {
-      byId("sched-countdowns").value = s.countdown_secs.join(",");
-    }
-    if (s.reason) {
-      byId("sched-reason").value = String(s.reason);
+    if (!statusOnly) {
+      byId("sched-enabled").checked = Boolean(s.enabled && s.in_secs == null);
+      byId("sched-interval").value = String(Number(s.interval_mins) || 360);
+      if (Array.isArray(s.countdown_secs)) {
+        byId("sched-countdowns").value = s.countdown_secs.join(",");
+      }
+      if (s.reason) {
+        byId("sched-reason").value = String(s.reason);
+      }
     }
     if (s.enabled && s.remaining_secs != null) {
-      badge.textContent = "Armed · " + formatUptime(s.remaining_secs);
+      badge.textContent = (s.in_secs == null ? "Recurring · " : "Once · ") + formatUptime(s.remaining_secs);
       badge.className = "badge badge-warn";
       if (navPill) {
         navPill.textContent = formatUptime(s.remaining_secs);
@@ -1155,28 +1157,32 @@
     }
   }
 
-  async function loadSchedule() {
-    policyAvailable("schedule", false, "Loading…");
+  async function loadSchedule(refresh = false) {
+    const previous = state.schedule;
+    if (!refresh) policyAvailable("schedule", false, "Loading…");
     const result = await apiFetch("/api/schedule");
+    if (!state.authenticated || state.schedule !== previous) return;
     if (!result.ok || !result.data || !(typeof result.data.enabled === "boolean")) {
       state.schedule = null;
       policyAvailable("schedule", false, "Unavailable");
       return;
     }
     state.schedule = result.data;
-    renderSchedule();
+    renderSchedule(refresh && previous !== null);
     policyAvailable("schedule", true);
   }
 
-  function renderSupervisor() {
+  function renderSupervisor(statusOnly = false) {
     const sup = state.supervisor;
     const badge = byId("supervisor-status-badge");
     if (!sup || !badge) {
       return;
     }
-    byId("sup-auto-restart").checked = Boolean(sup.auto_restart_on_crash);
-    byId("sup-max-restarts").value = String(Number(sup.max_restarts_per_hour) || 5);
-    byId("sup-backoff").value = String(Number(sup.backoff_secs) || 10);
+    if (!statusOnly) {
+      byId("sup-auto-restart").checked = Boolean(sup.auto_restart_on_crash);
+      byId("sup-max-restarts").value = String(Number(sup.max_restarts_per_hour) || 5);
+      byId("sup-backoff").value = String(Number(sup.backoff_secs) || 10);
+    }
     byId("sup-pid").textContent = String(sup.pid || "—");
     byId("sup-crashes").textContent = String(Number(sup.crash_count) || 0);
     byId("sup-last-crash").textContent = sup.last_crash_unix_secs
@@ -1188,16 +1194,18 @@
       "badge " + (st === "healthy" ? "badge-ok" : st === "restarting" ? "badge-warn" : "badge-danger");
   }
 
-  async function loadSupervisor() {
-    policyAvailable("supervisor", false, "Loading…");
+  async function loadSupervisor(refresh = false) {
+    const previous = state.supervisor;
+    if (!refresh) policyAvailable("supervisor", false, "Loading…");
     const result = await apiFetch("/api/supervisor");
+    if (!state.authenticated || state.supervisor !== previous) return;
     if (!result.ok || !result.data || !(typeof result.data.status === "string" && result.data.status.length > 0)) {
       state.supervisor = null;
       policyAvailable("supervisor", false, "Unavailable");
       return;
     }
     state.supervisor = result.data;
-    renderSupervisor();
+    renderSupervisor(refresh && previous !== null);
     policyAvailable("supervisor", true);
   }
 
@@ -1946,6 +1954,9 @@
         renderAddonsMatrix();
       }
 
+      if (state.activeView === "schedule") {
+        await Promise.all([loadSchedule(true), loadSupervisor(true)]);
+      }
       if (state.activeView === "resmon" || !state.resmon) {
         loadResmon();
       }
@@ -2356,20 +2367,6 @@
         showToast("Saved crash supervisor policy.", false);
       } else {
         showToast("Supervisor save failed: " + String((res.data && res.data.error) || res.status), true);
-      }
-    });
-    byId("sup-reset-btn").addEventListener("click", async function () {
-      const res = await apiFetch("/api/supervisor", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ reset_crash_count: true }),
-      });
-      if (res.ok && res.data && typeof res.data.status === "string") {
-        state.supervisor = res.data;
-        renderSupervisor();
-        showToast("Crash counter reset.", false);
-      } else {
-        showToast("Reset failed (" + res.status + ").", true);
       }
     });
   }
