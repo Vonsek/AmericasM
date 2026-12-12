@@ -230,6 +230,7 @@ pub fn pack_materials(
             uv_policy,
             stream_materials,
             merge_static: false,
+            distant_textures: false,
         },
     )
 }
@@ -239,6 +240,8 @@ pub struct PackOptions {
     pub uv_policy: legacy::UvPolicy,
     pub stream_materials: bool,
     pub merge_static: bool,
+    /// Raise the primary texture streaming area for scenery visible at a distance.
+    pub distant_textures: bool,
 }
 
 pub fn pack_with_options(
@@ -277,6 +280,7 @@ fn pack_inner(
         uv_policy,
         stream_materials,
         merge_static,
+        distant_textures,
     } = options;
     if !valid_name(name) || out.try_exists()? {
         return Err("choose a valid pack name and new output directory".into());
@@ -350,6 +354,7 @@ fn pack_inner(
             &tile.diffuse,
             distance,
             &catalog.cutouts,
+            distant_textures,
         )?
         .to_rsc8_bytes_uncompressed()?;
         remaining = remaining

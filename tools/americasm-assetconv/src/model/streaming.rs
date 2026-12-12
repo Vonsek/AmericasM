@@ -53,6 +53,23 @@ fn texture_areas(mesh: &DrawableMeshInput) -> Result<[f32; 4], ModelError> {
     Ok(result)
 }
 
+/// Empirical lower bounds for the primary UV channel, in square metres per
+/// unit UV area. A repeating detail texture can otherwise have a tiny ratio
+/// across a whole building. Use geometry bounds after transforms and batching.
+fn distant_area(bb: &Aabb) -> f32 {
+    let [x, y, z]: [f32; 3] = std::array::from_fn(|i| bb.max[i] - bb.min[i]);
+    let longest = x.max(y).max(z);
+    if z > 35. || longest > 85. {
+        23500.
+    } else if longest > 22. {
+        6400.
+    } else if longest > 5. {
+        1600.
+    } else {
+        256.
+    }
+}
+
 fn array(b: &mut SegmentBuilder, at: usize, count: u16, stride: usize) -> usize {
     let start = b.alloc_sys(usize::from(count) * stride);
     b.write_sys_ptr(at, start);
@@ -66,6 +83,7 @@ pub(super) fn write_streaming(
     drawable: usize,
     meshes: &[DrawableMeshInput],
     bounds: &[Aabb],
+    distant_textures: bool,
 ) -> Result<(), ModelError> {
     let count = u16::try_from(meshes.len())
         .ok()
@@ -88,7 +106,11 @@ pub(super) fn write_streaming(
     write_u16(&mut b.sys, model + 2, count / 4);
     for (index, (mesh, bb)) in (0..count / 4).zip(meshes.iter().zip(bounds)) {
         let i = usize::from(index);
-        for (channel, ratio) in texture_areas(mesh)?.into_iter().enumerate() {
+        let mut ratios = texture_areas(mesh)?;
+        if distant_textures && !mesh.vertices.uvs[0].is_empty() {
+            ratios[0] = ratios[0].max(distant_area(bb));
+        }
+        for (channel, ratio) in ratios.into_iter().enumerate() {
             write_f32(&mut b.sys, areas + i * 16 + channel * 4, ratio);
         }
         write_u16(&mut b.sys, ranges + i * 4, index);
