@@ -851,7 +851,7 @@ impl ServerEconomyBridge {
     }
 
     fn register_player(&self, player_id: PlayerId, account: PlayerAccount) {
-        let mut st = self.inner.lock().expect("economy bridge lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         st.player_to_cta.insert(player_id, account.cta_id.clone());
         st.store.upsert_account_in_memory(account);
     }
@@ -859,7 +859,7 @@ impl ServerEconomyBridge {
     fn unregister_player(&self, player_id: PlayerId) {
         self.inner
             .lock()
-            .expect("economy bridge lock")
+            .unwrap_or_else(|e| e.into_inner())
             .player_to_cta
             .remove(&player_id);
     }
@@ -867,19 +867,19 @@ impl ServerEconomyBridge {
     fn mirror_account(&self, account: PlayerAccount) {
         self.inner
             .lock()
-            .expect("economy bridge lock")
+            .unwrap_or_else(|e| e.into_inner())
             .store
             .upsert_account_in_memory(account);
     }
 
     fn drain_dirty(&self) -> Vec<(PlayerId, PlayerAccount)> {
-        std::mem::take(&mut self.inner.lock().expect("economy bridge lock").dirty)
+        std::mem::take(&mut self.inner.lock().unwrap_or_else(|e| e.into_inner()).dirty)
     }
 }
 
 impl EconomyBridge for ServerEconomyBridge {
     fn get_money(&self, player_id: PlayerId, account: &str) -> Result<i64, String> {
-        let st = self.inner.lock().expect("economy bridge lock");
+        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let cta = st
             .player_to_cta
             .get(&player_id)
@@ -888,7 +888,7 @@ impl EconomyBridge for ServerEconomyBridge {
     }
 
     fn set_money(&self, player_id: PlayerId, account: &str, amount: i64) -> Result<i64, String> {
-        let mut st = self.inner.lock().expect("economy bridge lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let cta = st
             .player_to_cta
             .get(&player_id)
@@ -908,7 +908,7 @@ impl EconomyBridge for ServerEconomyBridge {
     }
 
     fn add_money(&self, player_id: PlayerId, account: &str, delta: i64) -> Result<i64, String> {
-        let mut st = self.inner.lock().expect("economy bridge lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let cta = st
             .player_to_cta
             .get(&player_id)
@@ -928,7 +928,7 @@ impl EconomyBridge for ServerEconomyBridge {
     }
 
     fn remove_money(&self, player_id: PlayerId, account: &str, delta: i64) -> Result<i64, String> {
-        let mut st = self.inner.lock().expect("economy bridge lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let cta = st
             .player_to_cta
             .get(&player_id)
@@ -954,7 +954,7 @@ impl EconomyBridge for ServerEconomyBridge {
         account: &str,
         amount: i64,
     ) -> Result<(i64, i64), String> {
-        let mut st = self.inner.lock().expect("economy bridge lock");
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let from_cta = st
             .player_to_cta
             .get(&from)
@@ -1552,6 +1552,32 @@ fn owner_private_bag_owner(delta: &StateBagDelta) -> Option<PlayerId> {
 /// True when the client's ack state (`acked` tick + 64-bit receipt mask) covers snapshot tick `t`.
 fn snapshot_received(acked: u32, bits: u64, t: u32) -> bool {
     t == acked || (acked.wrapping_sub(t) < 64 && bits & (1u64 << acked.wrapping_sub(t)) != 0)
+}
+
+/// True when every float of a client-reported vehicle state is finite.
+fn vehicle_state_finite(s: &VehicleState) -> bool {
+    s.pos
+        .iter()
+        .chain(&s.rot_quat)
+        .chain(&s.vel)
+        .chain(&s.ang_vel)
+        .chain([&s.steer_angle])
+        .all(|v| v.is_finite())
+}
+
+/// True when position, heading and vehicle pose of a client-reported player state are finite
+/// (`vel` is sanitized separately).
+fn player_state_finite(s: &PlayerState) -> bool {
+    s.pos
+        .iter()
+        .chain(&s.veh_pos)
+        .chain([&s.heading, &s.veh_heading])
+        .all(|v| v.is_finite())
+}
+
+/// True when a client's acked snapshot tick is not ahead of the server's own tick (wrapping).
+fn snapshot_ack_plausible(acked: u32, server_tick: u32) -> bool {
+    (acked.wrapping_sub(server_tick) as i32) <= 0
 }
 
 /// True when `seq` is not newer than `last` (wrapping compare).
@@ -2512,7 +2538,7 @@ impl Server {
         // Initialize native Rust ACE engine with defaults + SQLite WAL + server.toml + admin_identities.
         {
             let ace_arc = resource_mgr.ace();
-            let mut ace = ace_arc.lock().expect("ace lock");
+            let mut ace = ace_arc.lock().unwrap_or_else(|e| e.into_inner());
             let _ = ace.add_ace("group.owner", "*", true, None);
             let _ = ace.add_ace("group.admin", "command.*", true, None);
             let _ = ace.add_ace("group.admin", "admin.*", true, None);
@@ -3514,7 +3540,7 @@ impl Server {
         self.resource_mgr
             .ace()
             .lock()
-            .expect("ace lock")
+            .unwrap_or_else(|e| e.into_inner())
             .is_identity_allowed(client.identity_id.as_str(), object)
     }
 
@@ -3564,7 +3590,7 @@ impl Server {
     fn persist_ace(&self) {
         if let Some(db) = &self.db {
             let ace_arc = self.resource_mgr.ace();
-            let ace = ace_arc.lock().expect("ace lock");
+            let ace = ace_arc.lock().unwrap_or_else(|e| e.into_inner());
             db.enqueue_replace_ace(ace.persistent_principals(), ace.persistent_rules());
         }
     }
@@ -6316,7 +6342,7 @@ impl Server {
                     .resource_mgr
                     .ace()
                     .lock()
-                    .expect("ace lock")
+                    .unwrap_or_else(|e| e.into_inner())
                     .add_ace(&principal, &object, allow, None);
                 match res {
                     Ok(()) => {
@@ -6343,7 +6369,7 @@ impl Server {
                     .resource_mgr
                     .ace()
                     .lock()
-                    .expect("ace lock")
+                    .unwrap_or_else(|e| e.into_inner())
                     .remove_ace(&principal, &object, None);
                 if removed {
                     self.persist_ace();
@@ -6359,7 +6385,7 @@ impl Server {
                     .resource_mgr
                     .ace()
                     .lock()
-                    .expect("ace lock")
+                    .unwrap_or_else(|e| e.into_inner())
                     .add_principal(&child, &parent, None);
                 match res {
                     Ok(added) => {
@@ -6385,7 +6411,7 @@ impl Server {
                     .resource_mgr
                     .ace()
                     .lock()
-                    .expect("ace lock")
+                    .unwrap_or_else(|e| e.into_inner())
                     .remove_principal(&child, &parent, None);
                 if removed {
                     self.persist_ace();
@@ -7563,7 +7589,11 @@ impl Server {
                     self.send_encrypted_raw(src, &mut pending.cipher, &disc);
                     return;
                 }
-                self.connecting_addr_to_token.insert(src, token);
+                // A re-handshake from the same address supersedes its parked attempt: left in
+                // place, the old entry's timeout would unmap this new token's address.
+                if let Some(old) = self.connecting_addr_to_token.insert(src, token) {
+                    self.connecting_queue.remove(&old);
+                }
                 self.connecting_queue.insert(
                     token,
                     ConnectingEntry {
@@ -8206,6 +8236,12 @@ impl Server {
                     acked_snapshot_tick,
                     ack_bits,
                 }) => {
+                    // A tick the server has not sent yet would pin the baseline in the future
+                    // (later real acks are then never newer), so every peer stays "dirty".
+                    if !snapshot_ack_plausible(acked_snapshot_tick, self.server_tick) {
+                        self.handle_local_state(client_id, state, now);
+                        return;
+                    }
                     client.has_acked_snapshot = true;
                     if acked_snapshot_tick > client.acked_snapshot_tick {
                         client.acked_snapshot_tick = acked_snapshot_tick;
@@ -8270,6 +8306,10 @@ impl Server {
     }
 
     fn handle_local_state(&mut self, client_id: PlayerId, mut state: PlayerState, now: Instant) {
+        // Also with the anticheat off: NaN/inf must never reach grids, history or peers.
+        if !player_state_finite(&state) {
+            return;
+        }
         // Reordered/duplicate UDP state must not roll back seat/vehicle/lag-comp.
         if let Some(c) = self.clients.get(&client_id)
             && c.has_state
@@ -8820,9 +8860,13 @@ impl Server {
         pkt_seq: u32,
         now: Instant,
     ) {
+        // Non-finite values are dropped even with the anticheat off: they must never reach the
+        // entity tables, interest buckets or peers.
+        if !vehicle_state_finite(&state) {
+            return;
+        }
         if self.config.enable_anticheat
-            && (state.pos.iter().any(|v| !v.is_finite())
-                || state.pos[0].abs() > MAX_WORLD_XY
+            && (state.pos[0].abs() > MAX_WORLD_XY
                 || state.pos[1].abs() > MAX_WORLD_XY
                 || state.pos[2] < MIN_WORLD_Z
                 || state.pos[2] > MAX_WORLD_Z)
@@ -9855,8 +9899,7 @@ impl Server {
             }
             ReliableMsg::DoorState(door) => {
                 let policy = self.config.rate_limit;
-                let (action, actor_pos, is_admin, bucket) = match self.clients.get_mut(&client_id)
-                {
+                let (action, actor_pos, is_admin, bucket) = match self.clients.get_mut(&client_id) {
                     Some(c) => {
                         let act = c.guard.allow_event(&policy, now);
                         let pos = c.has_state.then_some(c.latest_state.pos);
@@ -9878,7 +9921,10 @@ impl Server {
                     .world_state
                     .validate_and_set_door(door, actor_pos, is_admin, bucket)
                 {
-                    Ok(canonical) => {
+                    Ok(None) => {
+                        tracing::warn!(%client_id, "door table full; player door state not stored");
+                    }
+                    Ok(Some(canonical)) => {
                         // A player's door belongs to the instance it was used in.
                         self.broadcast_reliable_in_bucket(
                             bucket,
@@ -11631,8 +11677,7 @@ impl Server {
             None
         };
         if pending_clip.is_some() {
-            self.pcap_recorder.clips_captured =
-                self.pcap_recorder.clips_captured.saturating_add(1);
+            self.pcap_recorder.clips_captured = self.pcap_recorder.clips_captured.saturating_add(1);
         }
 
         let rule_str = format!("{:?}", finding.rule);
@@ -14243,6 +14288,34 @@ mod tests {
     }
 
     #[test]
+    fn non_finite_client_states_are_detected() {
+        use super::{player_state_finite, vehicle_state_finite};
+        let mut v = VehicleState::default();
+        assert!(vehicle_state_finite(&v));
+        v.rot_quat[2] = f32::NAN;
+        assert!(!vehicle_state_finite(&v));
+        let mut v = VehicleState::default();
+        v.pos[0] = f32::INFINITY;
+        assert!(!vehicle_state_finite(&v));
+        let mut p = PlayerState::default();
+        assert!(player_state_finite(&p));
+        p.veh_heading = f32::NAN;
+        assert!(!player_state_finite(&p));
+    }
+
+    #[test]
+    fn snapshot_ack_from_the_future_is_rejected() {
+        use super::snapshot_ack_plausible;
+        assert!(snapshot_ack_plausible(100, 100));
+        assert!(snapshot_ack_plausible(90, 100));
+        assert!(!snapshot_ack_plausible(u32::MAX / 2, 100));
+        assert!(!snapshot_ack_plausible(101, 100));
+        // Across the u32 wrap: tick 2 is not ahead of server tick 5, tick 7 is.
+        assert!(snapshot_ack_plausible(u32::MAX, 5));
+        assert!(!snapshot_ack_plausible(7, 5));
+    }
+
+    #[test]
     fn seq_is_stale_handles_equal_older_newer_and_wrap() {
         use super::seq_is_stale;
         assert!(seq_is_stale(5, 5));
@@ -15311,7 +15384,9 @@ mod tests {
                 PacketPayload::Unreliable(UnreliableMsg::StateSnapshot { states, .. }) => {
                     players.extend(states.iter().map(|s| s.player_id.raw()));
                 }
-                PacketPayload::Unreliable(UnreliableMsg::VehicleSnapshot { vehicles: v, .. }) => {
+                PacketPayload::Unreliable(UnreliableMsg::VehicleSnapshot {
+                    vehicles: v, ..
+                }) => {
                     vehicles.extend(v.iter().map(|s| s.net_id.raw()));
                 }
                 _ => {}
@@ -15332,7 +15407,8 @@ mod tests {
         const PLAYERS: u16 = 40;
         let mut actors = CompactActorBuffers::default();
         let mut vehicles = CompactVehicleBuffers::default();
-        let (mut tx_buf, mut wire, mut cands, mut sent) = (Vec::new(), Vec::new(), Vec::new(), 0u64);
+        let (mut tx_buf, mut wire, mut cands, mut sent) =
+            (Vec::new(), Vec::new(), Vec::new(), 0u64);
         let mut last_car = vec![0u32; CARS as usize + 1];
         let mut last_player = vec![0u32; usize::from(PLAYERS) + 1];
         let mut car_gap = 0u32;
@@ -15447,7 +15523,8 @@ mod tests {
             true,
             0,
         );
-        let (mut tx_buf, mut wire, mut cands, mut sent) = (Vec::new(), Vec::new(), Vec::new(), 0u64);
+        let (mut tx_buf, mut wire, mut cands, mut sent) =
+            (Vec::new(), Vec::new(), Vec::new(), 0u64);
         let c = server.clients.get_mut(&pid).unwrap();
         c.addr = "[::1]:9".parse().unwrap();
         refill_client_egress_budget(c, 0, 0.04);
@@ -15478,7 +15555,11 @@ mod tests {
         assert_eq!(sent, 0, "the test socket must refuse the datagram");
         assert!(!c.seen_vehicles.contains(42));
         assert!(!c.seen_peers.contains(600));
-        assert!(c.peer_priority.get(&600).is_some_and(|p| p.0 >= 1000.0 && p.1 == 0));
+        assert!(
+            c.peer_priority
+                .get(&600)
+                .is_some_and(|p| p.0 >= 1000.0 && p.1 == 0)
+        );
         assert_eq!(c.egress_bytes_sent, 0);
     }
 
@@ -15530,11 +15611,27 @@ mod tests {
         let mut next_id = 900u32;
         let a = server
             .entity_authority
-            .spawn_server_vehicle(NetEntityId(901), 0x1234, [1.0, 1.0, 30.0], 0.0, 0, 0, &mut next_id)
+            .spawn_server_vehicle(
+                NetEntityId(901),
+                0x1234,
+                [1.0, 1.0, 30.0],
+                0.0,
+                0,
+                0,
+                &mut next_id,
+            )
             .unwrap();
         let b = server
             .entity_authority
-            .spawn_server_vehicle(NetEntityId(902), 0x1234, [3.0, 1.0, 30.0], 0.0, 0, 0, &mut next_id)
+            .spawn_server_vehicle(
+                NetEntityId(902),
+                0x1234,
+                [3.0, 1.0, 30.0],
+                0.0,
+                0,
+                0,
+                &mut next_id,
+            )
             .unwrap();
         {
             let c = server.clients.get_mut(&pid).unwrap();
@@ -15610,7 +15707,9 @@ mod tests {
         let (bob, mut cb) = review_connect(&mut server);
         assert!(server.set_player_routing_bucket(alice, 7));
         let hash = 0x0D00_0001;
-        server.world_state.register_door_position(hash, [10.0, 10.0, 30.0]);
+        server
+            .world_state
+            .register_door_position(hash, [10.0, 10.0, 30.0]);
         {
             let c = server.clients.get_mut(&alice).unwrap();
             c.has_state = true;
@@ -15650,9 +15749,14 @@ mod tests {
         server.start_pcap(Some(p1), Instant::now());
         for t in 1..=4u64 {
             for pid in [p1, p2] {
-                server
-                    .pcap_recorder
-                    .push_frame(1_000_000 + t * 40_000, t as u32, pid, 0, 0, vec![1, 2, 3]);
+                server.pcap_recorder.push_frame(
+                    1_000_000 + t * 40_000,
+                    t as u32,
+                    pid,
+                    0,
+                    0,
+                    vec![1, 2, 3],
+                );
             }
         }
         let path = server.stop_pcap().unwrap();
@@ -15670,15 +15774,29 @@ mod tests {
         };
         server.emit_anticheat_finding(&finding(p2));
         let deadline = Instant::now() + Duration::from_secs(5);
-        while server.anticheat_findings.back().unwrap().clip_path.is_none()
+        while server
+            .anticheat_findings
+            .back()
+            .unwrap()
+            .clip_path
+            .is_none()
             && Instant::now() < deadline
         {
             server.poll_written_clips();
             thread::sleep(Duration::from_millis(5));
         }
-        let clip = server.anticheat_findings.back().unwrap().clip_path.clone().unwrap();
+        let clip = server
+            .anticheat_findings
+            .back()
+            .unwrap()
+            .clip_path
+            .clone()
+            .unwrap();
         let clip_bytes = std::fs::read(&clip).unwrap();
-        assert_eq!(u32::from_le_bytes(clip_bytes[20..24].try_into().unwrap()), 4);
+        assert_eq!(
+            u32::from_le_bytes(clip_bytes[20..24].try_into().unwrap()),
+            4
+        );
 
         // No frames for this player: no clip, and nothing claimed.
         server.emit_anticheat_finding(&finding(PlayerId(33)));
@@ -15703,9 +15821,8 @@ mod tests {
                 let Ok(mut s) = stream else { continue };
                 let mut buf = [0u8; 4096];
                 let _ = s.read(&mut buf);
-                let _ = s.write_all(
-                    format!("{status_line}\r\nContent-Length: 0\r\n\r\n").as_bytes(),
-                );
+                let _ =
+                    s.write_all(format!("{status_line}\r\nContent-Length: 0\r\n\r\n").as_bytes());
             }
         });
         format!("http://{addr}")
@@ -15776,7 +15893,16 @@ mod tests {
             c.latest_state.pos = pos;
         }
         for (pid, value) in [(alice, BagValue::Int(100)), (bob, BagValue::Float(100.0))] {
-            server.resource_mgr.host().set_state_bag("radio", BagTarget::Player(pid), VOICE_RADIO_FREQ_BAG_KEY, value, true)
+            server
+                .resource_mgr
+                .host()
+                .set_state_bag(
+                    "radio",
+                    BagTarget::Player(pid),
+                    VOICE_RADIO_FREQ_BAG_KEY,
+                    value,
+                    true,
+                )
                 .unwrap();
         }
         server.flush_script_outputs(Instant::now());
@@ -15798,18 +15924,40 @@ mod tests {
         let _ = (cb.drain_voice_frames(), cc.drain_voice_frames());
         server.handle_voice_frame(alice, frame(1), Instant::now());
         servernet_pump(&mut server, &mut [&mut ca, &mut cb, &mut cc]);
-        assert_eq!(cb.drain_voice_frames().len(), 1, "tuned player in another bucket");
+        assert_eq!(
+            cb.drain_voice_frames().len(),
+            1,
+            "tuned player in another bucket"
+        );
         assert!(cc.drain_voice_frames().is_empty(), "nearby untuned player");
 
         // Switching off (negative or null) stops routing.
-        server.resource_mgr.host().set_state_bag("radio", BagTarget::Player(alice), VOICE_RADIO_FREQ_BAG_KEY, BagValue::Int(-1), true)
+        server
+            .resource_mgr
+            .host()
+            .set_state_bag(
+                "radio",
+                BagTarget::Player(alice),
+                VOICE_RADIO_FREQ_BAG_KEY,
+                BagValue::Int(-1),
+                true,
+            )
             .unwrap();
         server.flush_script_outputs(Instant::now());
         assert_eq!(server.voice_router.radio_freq(alice), 0);
         server.handle_voice_frame(alice, frame(2), Instant::now());
         servernet_pump(&mut server, &mut [&mut ca, &mut cb, &mut cc]);
         assert!(cb.drain_voice_frames().is_empty());
-        server.resource_mgr.host().set_state_bag("radio", BagTarget::Player(bob), VOICE_RADIO_FREQ_BAG_KEY, BagValue::Null, true)
+        server
+            .resource_mgr
+            .host()
+            .set_state_bag(
+                "radio",
+                BagTarget::Player(bob),
+                VOICE_RADIO_FREQ_BAG_KEY,
+                BagValue::Null,
+                true,
+            )
             .unwrap();
         server.flush_script_outputs(Instant::now());
         assert_eq!(server.voice_router.radio_freq(bob), 0);
@@ -15829,7 +15977,11 @@ mod tests {
         assert_eq!(server.tick_deadline_misses(), 1);
         let json = server.resmon_json();
         assert!(json.contains("\"tick_deadline_misses\":1"), "{json}");
-        assert!(server.prometheus_metrics_text().contains("americasm_tick_deadline_misses_total 1"));
+        assert!(
+            server
+                .prometheus_metrics_text()
+                .contains("americasm_tick_deadline_misses_total 1")
+        );
         // Back on schedule: no further misses.
         let on_time = server.next_broadcast_at();
         server.step(on_time);

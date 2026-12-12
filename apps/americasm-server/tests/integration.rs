@@ -3576,7 +3576,10 @@ fn security_audit_authority_snapback_quotas_doors_events_and_nat_immunity() {
         &mut [&mut alice, &mut bob],
         &mut logs,
         Duration::from_secs(2),
-        |srv, _, _| srv.world_state().door_in_bucket(0, 0xD001).is_some_and(|d| d.locked)
+        |srv, _, _| srv
+            .world_state()
+            .door_in_bucket(0, 0xD001)
+            .is_some_and(|d| d.locked)
     ));
     bob.send_door_state(&DoorState {
         door_hash: 0xD001,
@@ -3591,7 +3594,11 @@ fn security_audit_authority_snapback_quotas_doors_events_and_nat_immunity() {
         thread::sleep(Duration::from_millis(5));
     }
     assert!(
-        server.world_state().door_in_bucket(0, 0xD001).unwrap().locked,
+        server
+            .world_state()
+            .door_in_bucket(0, 0xD001)
+            .unwrap()
+            .locked,
         "Bob (>12m away) MUST NOT remotely unlock door 0xD001!"
     );
 

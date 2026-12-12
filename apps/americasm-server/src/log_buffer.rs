@@ -58,7 +58,7 @@ impl LogRingBuffer {
         }
         let lvl = truncate_utf8(level.trim(), 16).to_ascii_uppercase();
         let tgt = truncate_utf8(target.trim(), 64).to_owned();
-        let mut guard = self.inner.lock().expect("log ring lock");
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.next_seq = guard.next_seq.saturating_add(1).max(1);
         let seq = guard.next_seq;
         if guard.entries.len() >= MAX_LOG_RING_ENTRIES {
@@ -84,26 +84,38 @@ impl LogRingBuffer {
 
     /// Returns the most recent monotonic sequence number recorded (`0` if empty).
     pub fn latest_seq(&self) -> u64 {
-        self.inner.lock().expect("log ring lock").next_seq
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .next_seq
     }
 
     /// Returns `(latest_seq, entries)` for all entries with `entry.seq > since`, capped at `limit`.
     /// When `since == 0`, returns the most recent `limit` entries in chronological order.
     pub fn tail_since(&self, since: u64, limit: usize) -> (u64, Vec<LogEntry>) {
         let cap = limit.clamp(1, MAX_LOG_RING_ENTRIES);
-        let guard = self.inner.lock().expect("log ring lock");
-        let latest = guard.next_seq;
-        let entries = if since == 0 {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut latest = guard.next_seq;
+        let entries: Vec<LogEntry> = if since == 0 {
             let skip = guard.entries.len().saturating_sub(cap);
             guard.entries.iter().skip(skip).cloned().collect()
         } else {
-            guard
+            let page: Vec<LogEntry> = guard
                 .entries
                 .iter()
                 .filter(|e| e.seq > since)
                 .take(cap)
                 .cloned()
-                .collect()
+                .collect();
+            // Page cut short: hand back the last returned seq as the cursor, so a client that
+            // continues from `latest_seq` never skips the entries after this page.
+            if let Some(last) = page.last()
+                && page.len() == cap
+                && last.seq < latest
+            {
+                latest = last.seq;
+            }
+            page
         };
         (latest, entries)
     }
@@ -236,6 +248,13 @@ mod tests {
         assert_eq!(latest2, latest);
         assert_eq!(delta.len(), 3);
         assert_eq!(delta[0].seq, latest - 2);
+        // A page smaller than the backlog: the cursor stops at its last entry, nothing skipped.
+        let (cursor, page) = ring.tail_since(latest - 10, 4);
+        assert_eq!(page.len(), 4);
+        assert_eq!(cursor, latest - 6);
+        let (cursor2, rest) = ring.tail_since(cursor, 50);
+        assert_eq!(rest.len(), 6);
+        assert_eq!(cursor2, latest);
         assert!(
             ring.to_json_since(latest - 1, 10)
                 .contains("\"latest_seq\":")

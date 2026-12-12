@@ -192,6 +192,102 @@ impl EconomyStore {
         }
     }
 
+    /// Runs a mutation of `keys`' accounts; if it fails, accounts it created on the way (default
+    /// accounts made by `entry().or_insert_with` before a check failed) are dropped again, so a
+    /// refused call for an unknown id never adds, or later persists, an account.
+    fn forget_new_on_err<T>(
+        &mut self,
+        keys: &[&str],
+        f: impl FnOnce(&mut Self) -> Result<T, EconomyError>,
+    ) -> Result<T, EconomyError> {
+        let fresh: Vec<String> = keys
+            .iter()
+            .map(|k| normalize_id(k))
+            .filter(|k| !self.accounts.contains_key(k))
+            .collect();
+        let res = f(self);
+        if res.is_err() {
+            for k in fresh {
+                self.accounts.remove(&k);
+            }
+        }
+        res
+    }
+
+    /// Sets a balance (see `set_money_inner`); a refused call creates no account.
+    pub fn set_money(
+        &mut self,
+        cta_id: &str,
+        account: &str,
+        amount: i64,
+    ) -> Result<i64, EconomyError> {
+        self.forget_new_on_err(&[cta_id], |s| s.set_money_inner(cta_id, account, amount))
+    }
+
+    /// Adds to a balance; a refused call creates no account.
+    pub fn add_money(
+        &mut self,
+        cta_id: &str,
+        account: &str,
+        delta: i64,
+    ) -> Result<i64, EconomyError> {
+        self.forget_new_on_err(&[cta_id], |s| s.add_money_inner(cta_id, account, delta))
+    }
+
+    /// Deducts from a balance; a refused call creates no account.
+    pub fn remove_money(
+        &mut self,
+        cta_id: &str,
+        account: &str,
+        delta: i64,
+    ) -> Result<i64, EconomyError> {
+        self.forget_new_on_err(&[cta_id], |s| s.remove_money_inner(cta_id, account, delta))
+    }
+
+    /// Transfers between identities; a refused call creates no account.
+    pub fn transfer_money(
+        &mut self,
+        from_cta: &str,
+        to_cta: &str,
+        account: &str,
+        amount: i64,
+    ) -> Result<(i64, i64), EconomyError> {
+        self.forget_new_on_err(&[from_cta, to_cta], |s| {
+            s.transfer_money_inner(from_cta, to_cta, account, amount)
+        })
+    }
+
+    /// Adds (or removes) cash; a refused call creates no account.
+    pub fn give_cash(&mut self, cta_id: &str, delta: i64) -> Result<i64, EconomyError> {
+        self.forget_new_on_err(&[cta_id], |s| s.give_cash_inner(cta_id, delta))
+    }
+
+    /// Transfers cash; a refused call creates no account.
+    pub fn transfer_cash(
+        &mut self,
+        from_cta: &str,
+        to_cta: &str,
+        amount: i64,
+    ) -> Result<(i64, i64), EconomyError> {
+        self.forget_new_on_err(&[from_cta, to_cta], |s| {
+            s.transfer_cash_inner(from_cta, to_cta, amount)
+        })
+    }
+
+    /// Buys an item; a refused call creates no account.
+    pub fn purchase_item(
+        &mut self,
+        cta_id: &str,
+        cost: i64,
+        item_id: &str,
+        qty: u32,
+        unit_weight: f32,
+    ) -> Result<i64, EconomyError> {
+        self.forget_new_on_err(&[cta_id], |s| {
+            s.purchase_item_inner(cta_id, cost, item_id, qty, unit_weight)
+        })
+    }
+
     /// Remembers `keys`' accounts before a mutation (only when changes are saved to a file).
     fn undo_point(&self, keys: &[&str]) -> Undo {
         self.path.as_ref()?;
@@ -322,7 +418,7 @@ impl EconomyStore {
     }
 
     /// Sets the balance of `"cash"`, `"bank"`, or a custom account to `amount` (`0..=MAX_BALANCE`).
-    pub fn set_money(
+    fn set_money_inner(
         &mut self,
         cta_id: &str,
         account: &str,
@@ -361,7 +457,7 @@ impl EconomyStore {
     }
 
     /// Adds a non-negative `delta` to `"cash"`, `"bank"`, or a custom account.
-    pub fn add_money(
+    fn add_money_inner(
         &mut self,
         cta_id: &str,
         account: &str,
@@ -406,7 +502,7 @@ impl EconomyStore {
     }
 
     /// Deducts a non-negative `delta` from `"cash"`, `"bank"`, or a custom account (no overdraft).
-    pub fn remove_money(
+    fn remove_money_inner(
         &mut self,
         cta_id: &str,
         account: &str,
@@ -446,7 +542,7 @@ impl EconomyStore {
     }
 
     /// Atomically transfers a positive `amount` between two distinct identities on `account`.
-    pub fn transfer_money(
+    fn transfer_money_inner(
         &mut self,
         from_cta: &str,
         to_cta: &str,
@@ -589,7 +685,7 @@ impl EconomyStore {
     }
 
     /// Adjusts cash by `delta` (positive or negative), enforcing `[0, MAX_BALANCE]`.
-    pub fn give_cash(&mut self, cta_id: &str, delta: i64) -> Result<i64, EconomyError> {
+    fn give_cash_inner(&mut self, cta_id: &str, delta: i64) -> Result<i64, EconomyError> {
         let key = normalize_id(cta_id);
         let undo = self.undo_point(&[&key]);
         let acc = self
@@ -609,7 +705,7 @@ impl EconomyStore {
     }
 
     /// Server-authoritative cash transfer between two distinct Ed25519 identities.
-    pub fn transfer_cash(
+    fn transfer_cash_inner(
         &mut self,
         from_cta: &str,
         to_cta: &str,
@@ -655,7 +751,7 @@ impl EconomyStore {
     }
 
     /// Atomically verifies funds + inventory weight/stack caps, deducts `cost`, and grants `qty` items.
-    pub fn purchase_item(
+    fn purchase_item_inner(
         &mut self,
         cta_id: &str,
         cost: i64,
@@ -688,13 +784,20 @@ impl EconomyStore {
             return Err(EconomyError::WeightLimitExceeded);
         }
 
+        // Keep the stack's total weight: overwriting `unit_weight` re-priced items already held
+        // (a 0-weight purchase made a whole stack weightless and bypassed `max_weight`).
+        let held_weight = acc
+            .items
+            .get(&clean_item)
+            .map_or(0.0, |i| i.unit_weight * (i.quantity as f32));
+        let stack_unit_weight = (held_weight + added_weight) / (next_qty as f32);
         acc.cash -= cost;
         acc.items.insert(
             clean_item.clone(),
             InventoryItem {
                 id: clean_item,
                 quantity: next_qty,
-                unit_weight,
+                unit_weight: stack_unit_weight,
             },
         );
         let remaining = acc.cash;
@@ -992,6 +1095,33 @@ mod tests {
         assert_eq!(a_parsed.cash, 1_000);
         assert!(a_parsed.weapons.contains(&0x1b06_d571));
         assert_eq!(a_parsed.items["medkit"].quantity, 5);
+    }
+
+    #[test]
+    fn refused_calls_do_not_create_accounts() {
+        let mut store = EconomyStore::new();
+        let (a, b) = ("cta:ghost", "cta:ghost2");
+        assert!(store.remove_money(a, "cash", i64::MAX).is_err());
+        assert!(store.transfer_money(a, b, "cash", i64::MAX).is_err());
+        assert!(store.transfer_cash(a, b, i64::MAX).is_err());
+        assert!(store.purchase_item(a, i64::MAX, "medkit", 1, 0.5).is_err());
+        assert!(store.give_cash(a, i64::MIN + 1).is_err());
+        assert!(store.get(a).is_none() && store.get(b).is_none());
+        // A successful call still creates it.
+        assert!(store.give_cash(a, 1).is_ok());
+        assert!(store.get(a).is_some());
+    }
+
+    #[test]
+    fn repurchasing_a_stack_keeps_its_total_weight() {
+        let mut store = EconomyStore::new();
+        let a = "cta:weight";
+        assert!(store.purchase_item(a, 0, "anvil", 2, 10.0).is_ok());
+        // A zero-weight re-buy must not lighten the 20 kg already held.
+        assert!(store.purchase_item(a, 0, "anvil", 1, 0.0).is_ok());
+        let acc = store.get(a).unwrap();
+        assert_eq!(acc.items["anvil"].quantity, 3);
+        assert!((acc.current_weight() - 20.0).abs() < 1e-3);
     }
 
     #[test]
