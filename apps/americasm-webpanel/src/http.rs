@@ -411,8 +411,38 @@ pub fn parse_json_u16(json: &str, key: &str) -> Option<u16> {
 /// Extracts a JSON `u64` property value from a top-level JSON object.
 pub fn parse_json_u64(json: &str, key: &str) -> Option<u64> {
     let after = find_json_field_value(json, key)?;
-    let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
-    digits.parse::<u64>().ok()
+    let digit_len = after.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digit_len == 0 || !is_json_delimiter_or_end(&after[digit_len..]) {
+        return None;
+    }
+    after[..digit_len].parse::<u64>().ok()
+}
+
+/// The server treats an omitted interval as permanent. Never silently omit a supplied value.
+pub(crate) fn ban_minutes(body: &str) -> Result<Option<u64>, &'static str> {
+    let mut minutes = None;
+    for key in ["minutes", "duration_mins", "duration_secs"] {
+        if find_json_field_value(body, key).is_none() {
+            continue;
+        }
+        if minutes.is_some() {
+            return Err("supply only one ban duration");
+        }
+        let value = parse_json_u64(body, key).ok_or("invalid ban duration")?;
+        let amount = if key == "duration_secs" {
+            if value % 60 != 0 {
+                return Err("duration must be in whole minutes");
+            }
+            value / 60
+        } else {
+            value
+        };
+        if !(1..=525_600).contains(&amount) {
+            return Err("minutes must be 1 to 525600");
+        }
+        minutes = Some(amount);
+    }
+    Ok(minutes)
 }
 
 /// Extracts a JSON `bool` property value from a top-level JSON object.

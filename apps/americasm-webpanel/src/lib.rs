@@ -689,13 +689,25 @@ impl WebPanelServer {
                     .map(|r| r.trim().to_owned())
                     .filter(|r| !r.is_empty())
                     .unwrap_or_else(|| "Banned via Web Admin Panel".to_owned());
+                let minutes = match http::ban_minutes(body) {
+                    Ok(value) => value,
+                    Err(message) => {
+                        return build_json_response(400, &format!(r#"{{"error":"{message}"}}"#));
+                    }
+                };
+                let time_field = minutes
+                    .map(|m| format!(r#","minutes":{m}"#))
+                    .unwrap_or_default();
                 let payload = format!(
-                    r#"{{"player_id":{},"reason":"{}"}}"#,
-                    pid,
+                    r#"{{"player_id":{pid},"reason":"{}"{time_field}}}"#,
                     escape_json_str(&reason)
                 );
                 let resp = self.proxy_admin_api("POST", "/v1/ban", Some(&payload));
-                self.audit.record("ban", &format!("#{pid}"), &reason);
+                let detail = match minutes {
+                    Some(m) => format!("{reason} ({m} min)"),
+                    None => format!("{reason} (permanent)"),
+                };
+                self.audit.record("ban", &format!("#{pid}"), &detail);
                 resp
             }
             ("POST", "/api/resource/restart") => self.proxy_resource_action(
