@@ -1,6 +1,7 @@
 pub mod codec;
 pub mod inventory;
 mod meta;
+pub mod rsc;
 pub mod rsc7;
 mod textures;
 
