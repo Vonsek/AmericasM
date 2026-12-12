@@ -1611,6 +1611,10 @@ pub struct ServerConfig {
     /// `[characters] locked_groups`: character groups that need the permission
     /// `character.group.<name>` (default none).
     pub locked_character_groups: Vec<americasm_proto::ped_catalog::PedGroup>,
+    /// Lua sandbox limits (memory, CPU watchdog) for every server resource. Not a `server.toml`
+    /// key: the defaults are the product's; embedders and behaviour tests on shared CI machines
+    /// may give the watchdog more room.
+    pub lua_sandbox: americasm_script_lua::sandbox::LuaSandboxConfig,
 }
 
 /// Hand-written so `{:?}` never prints `rcon_password` or `admin_api_token`
@@ -1769,6 +1773,7 @@ impl Default for ServerConfig {
             shop_zones: Vec::new(),
             game_characters: true,
             locked_character_groups: Vec::new(),
+            lua_sandbox: americasm_script_lua::sandbox::LuaSandboxConfig::default(),
         }
     }
 }

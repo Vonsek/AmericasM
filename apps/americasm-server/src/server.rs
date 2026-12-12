@@ -52,7 +52,6 @@ use americasm_proto::{
 use americasm_proto::{
     EVENT_VEHICLE_REMOVED, MAX_VEHICLES_REMOVED_PER_EVENT, encode_vehicle_removed,
 };
-use americasm_script_lua::sandbox::LuaSandboxConfig;
 use americasm_scripting::{
     CapabilityPolicy, DeferralAction, DeferralKind, EVENT_RPC_REQUEST, EVENT_RPC_RESPONSE,
     EconomyBridge, MAX_RPC_INFLIGHT_PER_PLAYER, MAX_RPC_REQUESTS_PER_SEC, OutboundEvent,
@@ -2492,7 +2491,7 @@ impl Server {
             db.as_ref().map(ServerDb::handle),
         ));
         let mut resource_mgr =
-            ResourceManager::new(&config.resources_dir, LuaSandboxConfig::default());
+            ResourceManager::new(&config.resources_dir, config.lua_sandbox);
         resource_mgr.set_signed_resource_policy(
             config.require_signed_resources,
             &config.resource_signing_pubkeys,

@@ -12,6 +12,7 @@ use americasm_proto::{
 use americasm_scripting::{
     EVENT_RPC_REQUEST, EVENT_RPC_RESPONSE, ScriptValue, decode_script_args, encode_script_args,
 };
+use americasm_script_lua::sandbox::LuaSandboxConfig;
 use americasm_server::{Server, ServerConfig};
 
 const RESOURCES: &[&str] = &[
@@ -34,6 +35,16 @@ fn bundled_resources_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../resources")
 }
 
+/// The sandbox defaults with a roomy watchdog: these tests check what the bundled resources do,
+/// not timing. The 2 ms default is wall time, and on a busy shared CI runner a command handler
+/// that calls across resources can trip it; the command then fails before it can reply.
+fn roomy_sandbox() -> LuaSandboxConfig {
+    LuaSandboxConfig {
+        hard_budget_us: 200_000,
+        ..LuaSandboxConfig::default()
+    }
+}
+
 fn boot(db_path: &Path) -> Server {
     let mut cfg = ServerConfig {
         bind: "127.0.0.1:0".to_owned(),
@@ -43,6 +54,7 @@ fn boot(db_path: &Path) -> Server {
         db_path: Some(db_path.to_path_buf()),
         resources_dir: bundled_resources_dir(),
         ensured_resources: RESOURCES.iter().map(|s| (*s).to_owned()).collect(),
+        lua_sandbox: roomy_sandbox(),
         ..ServerConfig::default()
     };
     cfg.sanitize();
@@ -64,7 +76,8 @@ impl Player {
         }
     }
 
-    /// `(title, text)` of every `cta:ui:chatMessage` this player got, oldest first.
+    /// `(title, text)` of every `cta:ui:chatMessage` and plain server chat line this player got,
+    /// oldest first.
     fn chat(&self) -> Vec<(String, String)> {
         self.log
             .iter()
@@ -77,6 +90,12 @@ impl Player {
                     };
                     Some((text(0), text(1)))
                 }
+                // Server chat: "Unknown command" and "[Command] <script error>" come this way.
+                ClientEvent::Chat {
+                    sender_name,
+                    message,
+                    ..
+                } => Some((sender_name.clone(), message.clone())),
                 _ => None,
             })
             .collect()
@@ -428,6 +447,7 @@ fn boot_in(dir: &Path) -> Server {
         whitelist_only: true,
         resources_dir: bundled_resources_dir(),
         ensured_resources: RESOURCES.iter().map(|s| (*s).to_owned()).collect(),
+        lua_sandbox: roomy_sandbox(),
         ..ServerConfig::default()
     };
     cfg.sanitize();

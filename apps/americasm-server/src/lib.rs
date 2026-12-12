@@ -56,7 +56,7 @@ pub use config::{
 };
 pub use db::{
     CURRENT_SCHEMA_VERSION, DB_QUEUE_CAPACITY, DEFAULT_DB_FILENAME, LEGACY_DB_FILENAME,
-    LUA_DB_TIMEOUT, LoadedDbSnapshot, PersistedWorldProp, PersistedWorldVehicle, ServerDb,
+    LUA_DB_TIMEOUT, LUA_DB_WRITE_TIMEOUT, LoadedDbSnapshot, PersistedWorldProp, PersistedWorldVehicle, ServerDb,
     ServerDbHandle, backup_sqlite_database, backup_sqlite_database_named,
     format_utc_backup_timestamp, resolve_default_db_path,
 };
