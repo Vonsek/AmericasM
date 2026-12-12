@@ -2,7 +2,7 @@
 
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Strict Content-Security-Policy applied to all SPA HTML/JS/CSS responses (`default-src 'self'`).
 pub const STRICT_CSP_HEADER: &str = "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
@@ -238,6 +238,7 @@ pub fn upstream_http_request_with_timeout(
         format!("{base_path}{path}")
     };
 
+    let started = Instant::now();
     let addr = resolve_first_addr(&host_port)?;
     let mut stream = TcpStream::connect_timeout(&addr, timeout)?;
     let _ = stream.set_read_timeout(Some(timeout));
@@ -269,7 +270,23 @@ pub fn upstream_http_request_with_timeout(
     loop {
         let remaining = MAX_UPSTREAM_RESP_BYTES.saturating_sub(resp.len());
         if remaining == 0 {
-            break;
+            // Exactly at the cap: only a clean EOF is acceptable, more data means truncation.
+            let mut probe = [0u8; 1];
+            return match stream.read(&mut probe) {
+                Ok(0) => break,
+                _ => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "upstream response exceeded maximum size",
+                )),
+            };
+        }
+        // The per-read timeout alone lets an upstream that drips one byte at a time stall the
+        // single-threaded panel poll loop indefinitely; bound the whole exchange.
+        if started.elapsed() > timeout.saturating_mul(2) {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "upstream response exceeded total deadline",
+            ));
         }
         let cap = chunk.len().min(remaining);
         let n = match stream.read(&mut chunk[..cap]) {
@@ -541,6 +558,74 @@ mod tests {
             Some(true)
         );
         assert_eq!(parse_json_bool(switches, "disable_sp_economy"), None);
+    }
+
+    #[test]
+    fn oversized_upstream_response_is_an_error_not_truncated() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
+            let blob = vec![b'x'; 64 * 1024];
+            for _ in 0..(MAX_UPSTREAM_RESP_BYTES / blob.len() + 2) {
+                if s.write_all(&blob).is_err() {
+                    break;
+                }
+            }
+        });
+        let res = upstream_http_request_with_timeout(
+            &format!("http://127.0.0.1:{port}"),
+            port,
+            "GET",
+            "/",
+            None,
+            None,
+            Duration::from_secs(3),
+        );
+        assert!(
+            res.is_err(),
+            "oversized body must not be silently truncated"
+        );
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn slow_drip_upstream_hits_total_deadline() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\n");
+            // One byte every 50 ms (well inside the 300 ms read timeout) for far longer than allowed.
+            for _ in 0..200 {
+                if s.write_all(b"x").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let t = Instant::now();
+        let res = upstream_http_request_with_timeout(
+            &format!("http://127.0.0.1:{port}"),
+            port,
+            "GET",
+            "/",
+            None,
+            None,
+            Duration::from_millis(300),
+        );
+        assert!(res.is_err());
+        assert!(
+            t.elapsed() < Duration::from_secs(3),
+            "stalled for {:?}",
+            t.elapsed()
+        );
+        drop(srv);
     }
 
     #[test]

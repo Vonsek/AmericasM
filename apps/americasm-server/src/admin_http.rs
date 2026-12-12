@@ -258,7 +258,10 @@ pub enum AdminApiRequest {
     Backup,
     Logs {
         since: u64,
+        before: u64,
         limit: usize,
+        level: String,
+        target: String,
     },
     GetSetup,
     SaveSetup {
@@ -868,7 +871,16 @@ impl AdminHttpServer {
                     .and_then(|q| parse_query_usize(q, "limit"))
                     .unwrap_or(100)
                     .clamp(1, 256);
-                AdminApiRequest::Logs { since, limit }
+                let before = query.and_then(|q| parse_query_u64(q, "before")).unwrap_or(0);
+                let level = query.and_then(|q| parse_query_str(q, "level")).unwrap_or_default();
+                let target = query.and_then(|q| parse_query_str(q, "target")).unwrap_or_default();
+                AdminApiRequest::Logs {
+                    since,
+                    before,
+                    limit,
+                    level,
+                    target,
+                }
             }
             ("GET", "/v1/setup") => AdminApiRequest::GetSetup,
             ("POST", "/v1/setup") => {
@@ -1469,6 +1481,20 @@ fn parse_query_usize(query: &str, key: &str) -> Option<usize> {
         }
     }
     None
+}
+
+/// Raw value of `key`, restricted to log-filter characters (no percent-decoding).
+fn parse_query_str(query: &str, key: &str) -> Option<String> {
+    let (_, v) = query
+        .split('&')
+        .filter_map(|p| p.split_once('='))
+        .find(|(k, _)| *k == key)?;
+    Some(
+        v.chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '.' | '-'))
+            .take(64)
+            .collect(),
+    )
 }
 
 fn parse_query_u64(query: &str, key: &str) -> Option<u64> {

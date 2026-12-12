@@ -2505,3 +2505,48 @@ fn hat_and_glasses_slots_roundtrip_and_keep_old_bytes_when_unset() {
         ReliableMsg::ShopAppearance(shop_outfit)
     );
 }
+
+#[test]
+fn server_listing_json_accepts_control_char_and_unicode_escapes() {
+    // Our own encoder emits `\u0001` for control chars; one such server name must not
+    // make the whole masterlist unparsable.
+    let mk = |name: &str| americasm_proto::ServerListing {
+        server_id: "a".into(),
+        name: name.into(),
+        endpoint: "1.2.3.4:30120".into(),
+        profile: americasm_proto::ServerProfile::High,
+        players: 1,
+        max_players: 2,
+        tags: vec![],
+        last_seen_unix: 3,
+    };
+    let listings = vec![mk("bad\u{1}name\u{8}\u{c}"), mk("ok")];
+    let json = encode_server_listings_json(&listings);
+    assert_eq!(parse_server_listings_json(&json).unwrap(), listings);
+
+    let json = r#"[{"server_id":"a","name":"é😀","endpoint":"e"}]"#;
+    assert_eq!(parse_server_listings_json(json).unwrap()[0].name, "é😀");
+    for bad in [
+        r#"\ud83d"#,
+        r#"\ud83dx"#,
+        r#"\ud83dA"#,
+        r#"\u12"#,
+        r#"\u+123"#,
+        r#"\udc00"#,
+    ] {
+        let json = format!(r#"[{{"name":"{bad}"}}]"#);
+        assert!(parse_server_listings_json(&json).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn server_listing_json_skips_unknown_nested_fields() {
+    let json =
+        r#"[{"name":"n","meta":{"a":[1,2,{"b":"}]"}],"c":null},"nums":[1,2],"endpoint":"e"}]"#;
+    let l = parse_server_listings_json(json).unwrap();
+    assert_eq!((l[0].name.as_str(), l[0].endpoint.as_str()), ("n", "e"));
+    // Unbalanced / deeply nested garbage errors out instead of panicking.
+    assert!(parse_server_listings_json(r#"[{"x":[[[[[[ "#).is_err());
+    let deep = format!(r#"[{{"x":{}}}]"#, "[".repeat(200_000));
+    assert!(parse_server_listings_json(&deep).is_err());
+}

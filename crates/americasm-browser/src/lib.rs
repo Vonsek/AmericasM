@@ -20,7 +20,8 @@ use thiserror::Error;
 pub use direct::{DirectConnectTarget, ServerPingResult, ping_server_udp, validate_direct_connect};
 pub use lan::{CTA_LAN_PING_PORT, LanDiscoveryEntry, LanScanner, MAX_LAN_SERVERS};
 pub use masterlist::{
-    MAX_MASTERLIST_RESPONSE_BYTES, MasterlistEndpoint, fetch_masterlist_servers,
+    MAX_MASTERLIST_RESPONSE_BYTES, MasterlistEndpoint, MasterlistResult, fetch_masterlist_servers,
+    fetch_masterlist_servers_cached,
     format_winhttp_error, parse_masterlist_base_url,
 };
 pub use masterlist_v2::{

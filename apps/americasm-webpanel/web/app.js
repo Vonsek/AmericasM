@@ -31,6 +31,8 @@
     logsSinceSeq: 0,
     logsPaused: false,
     logsLevel: "ALL",
+    logsTarget: "",
+    logsHasMore: false,
     consoleHistory: [],
     consoleHistoryIdx: -1,
     pollTimer: null,
@@ -409,6 +411,16 @@
     byId("nav-resources-count").textContent = String(resCount);
 
     byId("kpi-uptime").textContent = formatUptime(status.uptime_secs);
+
+    const capNodes = (Array.isArray(status.capacity) ? status.capacity : []).map(function (c) {
+      const used = Number(c.used) || 0;
+      const cap = Math.max(1, Number(c.cap) || 1);
+      const span = document.createElement("div");
+      span.className = used * 100 >= cap * 80 ? "badge badge-warn" : "badge badge-ok";
+      span.textContent = String(c.name) + " " + used + "/" + cap;
+      return span;
+    });
+    byId("kpi-capacity").replaceChildren.apply(byId("kpi-capacity"), capNodes);
   }
 
   function renderWorldControls() {
@@ -1633,10 +1645,8 @@
     if (!out) {
       return;
     }
-    const lvlFilter = state.logsLevel || "ALL";
-    const filtered = state.logs.filter(function (entry) {
-      return lvlFilter === "ALL" || String(entry.level || "").toUpperCase() === lvlFilter;
-    });
+    const filtered = state.logs;
+    byId("logs-older-btn").disabled = !state.logsHasMore;
     if (filtered.length === 0) {
       const empty = document.createElement("div");
       empty.className = "console-line sys";
@@ -1660,13 +1670,40 @@
     out.scrollTop = out.scrollHeight;
   }
 
-  async function loadLogs() {
+  function logFilterQuery() {
+    let q = "";
+    if (state.logsLevel && state.logsLevel !== "ALL") {
+      q += "&level=" + encodeURIComponent(state.logsLevel);
+    }
+    if (state.logsTarget) {
+      q += "&target=" + encodeURIComponent(state.logsTarget);
+    }
+    return q;
+  }
+
+  // older=true pages backwards from the oldest loaded entry; otherwise tails from the cursor.
+  async function loadLogs(older) {
     try {
-      const url = "/api/logs?since=" + String(state.logsSinceSeq || 0) + "&limit=100";
+      const first = state.logs.length > 0 ? state.logs[0].seq : 0;
+      if (older && !first) {
+        return;
+      }
+      const url = older
+        ? "/api/logs?before=" + String(first) + "&limit=100" + logFilterQuery()
+        : "/api/logs?since=" + String(state.logsSinceSeq || 0) + "&limit=100" + logFilterQuery();
       const res = await apiFetch(url);
       if (res.ok && res.data && Array.isArray(res.data.entries)) {
+        if (older) {
+          state.logs = res.data.entries.concat(state.logs);
+          state.logsHasMore = res.data.has_more === true;
+          renderLiveLogs();
+          return;
+        }
         if (typeof res.data.latest_seq === "number" && res.data.latest_seq > state.logsSinceSeq) {
           state.logsSinceSeq = res.data.latest_seq;
+        }
+        if (state.logs.length === 0) {
+          state.logsHasMore = res.data.has_more === true;
         }
         if (res.data.entries.length > 0) {
           for (const e of res.data.entries) {
@@ -1674,6 +1711,7 @@
           }
           if (state.logs.length > 400) {
             state.logs = state.logs.slice(state.logs.length - 400);
+            state.logsHasMore = true;
           }
           renderLiveLogs();
         } else if (state.logs.length === 0) {
@@ -1681,6 +1719,14 @@
         }
       }
     } catch (_) {}
+  }
+
+  function resetLogs() {
+    state.logs = [];
+    state.logsSinceSeq = 0;
+    state.logsHasMore = false;
+    renderLiveLogs();
+    loadLogs();
   }
 
   async function refreshAll() {
@@ -1761,7 +1807,14 @@
   });
   byId("logs-level-filter").addEventListener("change", function (ev) {
     state.logsLevel = String(ev.target.value || "ALL");
-    renderLiveLogs();
+    resetLogs();
+  });
+  byId("logs-target-filter").addEventListener("change", function (ev) {
+    state.logsTarget = String(ev.target.value || "").trim();
+    resetLogs();
+  });
+  byId("logs-older-btn").addEventListener("click", function () {
+    loadLogs(true);
   });
   byId("logs-pause-btn").addEventListener("click", function (ev) {
     state.logsPaused = !state.logsPaused;

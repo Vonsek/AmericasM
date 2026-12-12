@@ -179,6 +179,9 @@ impl BenchClient {
                 if joined.iter().all(|c| c.player_id.is_valid()) {
                     break;
                 }
+                // Give loopback UDP real time to deliver: 40 tight iterations can finish before
+                // the macOS kernel hands the inner Hello / Welcome over.
+                std::thread::sleep(Duration::from_millis(1));
             }
             assert!(
                 joined.iter().all(|c| c.player_id.is_valid()),
@@ -753,6 +756,9 @@ fn dropped_first_sync_recovers_vehicle_and_player_models_via_periodic_refresh() 
             ..VehicleState::default()
         });
         server.step(sim_now);
+        // Let loopback deliver this tick's datagrams before reading, so a refresh is counted in
+        // the tick it was sent (macOS runners otherwise see it one or two ticks late).
+        std::thread::sleep(Duration::from_millis(1));
 
         // Inspect decoded packets on Client 0 for recovered models.
         let c0 = &mut clients[0];
@@ -1077,17 +1083,16 @@ fn reordered_vehicle_state_is_dropped_by_header_seq() {
         pos: [0.0, 0.0, 25.0],
         ..PlayerState::default()
     });
-    sim_now += tick_dt;
     clients[0].send_vehicle_state(veh([0.0, 0.0, 25.0]));
-    // Loopback UDP is not instant on a busy CI runner: step until the datagram has landed.
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
+    // Loopback UDP is not instant on every OS (macOS runners lag by a tick at times), so step
+    // until the datagram has landed instead of assuming it arrives within one tick.
+    for _ in 0..50 {
+        sim_now += tick_dt;
         server.step(sim_now);
-        if server.vehicle_pos(NetEntityId(1)).is_some() || Instant::now() >= deadline {
+        if server.vehicle_pos(NetEntityId(1)).is_some() {
             break;
         }
         std::thread::sleep(Duration::from_millis(2));
-        sim_now += tick_dt;
     }
     assert!(server.vehicle_pos(NetEntityId(1)).is_some());
 
@@ -1101,18 +1106,12 @@ fn reordered_vehicle_state_is_dropped_by_header_seq() {
         .build_unreliable(UnreliableMsg::LocalVehicleState(veh(p2)));
     clients[0].send_packet(&b);
     clients[0].send_packet(&a);
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
+    // Step until both datagrams are drained; `a` must be dropped whichever tick it lands in.
+    for _ in 0..10 {
         sim_now += tick_dt;
         server.step(sim_now);
-        if server.vehicle_pos(NetEntityId(1)) == Some(p2) || Instant::now() >= deadline {
-            break;
-        }
         std::thread::sleep(Duration::from_millis(2));
     }
-    assert_eq!(server.vehicle_pos(NetEntityId(1)), Some(p2));
-    // The older packet may land a step later: it must still be dropped.
-    std::thread::sleep(Duration::from_millis(20));
     sim_now += tick_dt;
     server.step(sim_now);
     assert_eq!(server.vehicle_pos(NetEntityId(1)), Some(p2));

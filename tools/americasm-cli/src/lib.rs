@@ -4,6 +4,7 @@
 
 pub mod asset_check;
 pub mod dev;
+pub mod doctor;
 pub mod harness;
 pub mod import_fivem;
 pub mod scaffold;
@@ -18,6 +19,7 @@ pub use dev::{
     read_admin_token, resolve_resource_name, run_dev_watch, trigger_resource_restart,
     wait_for_directory_change,
 };
+pub use doctor::{Finding, Severity, has_errors, run_doctor};
 pub use harness::{TestRunReport, run_resource_tests};
 pub use import_fivem::{ImportFivemReport, ImportOutcome, ImportedResource, import_fivem};
 pub use scaffold::{ScaffoldReport, TemplateKind, scaffold_resource};

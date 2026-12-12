@@ -621,3 +621,97 @@ fn client_scripts_changed_after_indexing_are_rejected() {
         "a client script that no longer matches its BLAKE3 must not load"
     );
 }
+
+#[test]
+fn deep_dependency_chain_is_rejected_instead_of_overflowing_the_stack() {
+    let mut map = BTreeMap::new();
+    let n = 5_000usize;
+    for i in 0..n {
+        let deps = if i + 1 < n {
+            format!("[\"r{}\"]", i + 1)
+        } else {
+            "[]".to_owned()
+        };
+        map.insert(
+            format!("r{i}"),
+            parse_resource_toml(&format!(
+                "[resource]\nname = \"r{i}\"\ndependencies = {deps}\n"
+            ))
+            .unwrap(),
+        );
+    }
+    assert!(matches!(
+        resolve_start_order(&map, &["r0".to_owned()]),
+        Err(ResourceError::InvalidManifest(_))
+    ));
+}
+
+#[test]
+fn refresh_rejects_second_folder_declaring_an_existing_resource_name() {
+    let root = unique_temp_dir("dup_name");
+    for dir in ["aaa-first", "zzz-second"] {
+        let d = root.join(dir);
+        fs::create_dir_all(&d).unwrap();
+        fs::write(
+            d.join("resource.toml"),
+            "[resource]\nname = \"shared-name\"\nversion = \"1.0.0\"\n",
+        )
+        .unwrap();
+    }
+    let mut catalog = ResourceCatalog::new(&root);
+    let (count, errs) = catalog.refresh();
+    assert_eq!(count, 1);
+    assert_eq!(errs.len(), 1);
+    assert_eq!(errs[0].0, "zzz-second");
+    assert_eq!(
+        catalog.discovered()["shared-name"].root_dir,
+        root.join("aaa-first")
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn streamed_index_hash_matches_whole_file_hash() {
+    let dir = unique_temp_dir("stream_hash");
+    // Larger than the 64 KiB streaming buffer so several reads are exercised.
+    let data: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+    fs::create_dir_all(dir.join("stream")).unwrap();
+    fs::write(dir.join("stream/big.dds"), &data).unwrap();
+    fs::write(
+        dir.join("resource.toml"),
+        "[resource]\nname = \"hashy\"\nversion = \"1.0.0\"\n[stream]\nassets = [\"stream/big.dds\"]\n",
+    )
+    .unwrap();
+    let bundle = ResourceBundle::load_from_dir(&dir).unwrap();
+    let f = &bundle.files["stream/big.dds"];
+    assert_eq!(f.blake3_hex, blake3::hash(&data).to_hex().to_string());
+    assert_eq!(f.size_bytes, data.len() as u64);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn resource_names_with_surrounding_whitespace_are_rejected() {
+    use americasm_resources::validate_resource_name;
+    assert!(validate_resource_name("good-name").is_ok());
+    for bad in [" foo", "foo ", "\tfoo", "foo\n", " "] {
+        assert!(validate_resource_name(bad).is_err(), "{bad:?}");
+    }
+    assert!(parse_resource_toml("[resource]\nname = \" padded\"\n").is_err());
+}
+
+#[test]
+fn oversized_manifests_are_rejected_before_parsing() {
+    let dir = unique_temp_dir("big_manifest");
+    let big = format!(
+        "[resource]\nname = \"big\"\ndescription = \"{}\"\n",
+        "a".repeat(1024 * 1024 + 16)
+    );
+    fs::write(dir.join("resource.toml"), big).unwrap();
+    assert!(matches!(
+        ResourceBundle::load_from_dir(&dir),
+        Err(ResourceError::InvalidManifest(_))
+    ));
+    fs::write(dir.join("fxmanifest.lua"), " ".repeat(1024 * 1024 + 16)).unwrap();
+    assert!(americasm_resources::convert_fxmanifest_dir(&dir, "big").is_err());
+    let _ = fs::remove_dir_all(&dir);
+}

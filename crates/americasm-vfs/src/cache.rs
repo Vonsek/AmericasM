@@ -319,6 +319,11 @@ impl ResourceCacheStore {
                 continue;
             };
             if validate_blake3_hex(&name).is_err() {
+                // Temp/backup files orphaned by a crash mid-write are never indexed, so without
+                // this they would accumulate on disk outside every byte and entry budget.
+                if is_orphaned_temp_name(&name) {
+                    let _ = fs::remove_file(&path);
+                }
                 continue;
             }
             let Ok(canon) = fs::canonicalize(&path) else {
@@ -414,6 +419,18 @@ fn replace_file_safe(tmp: &Path, target: &Path, seq: u64) -> std::io::Result<()>
             }
         }
     }
+}
+
+/// `true` for `<blake3>.tmp.*` / `<blake3>.streamtmp.*` / `<blake3>.old.*` leftovers of an
+/// interrupted atomic write or file replacement.
+pub(crate) fn is_orphaned_temp_name(name: &str) -> bool {
+    let Some((hash, rest)) = name.split_at_checked(64) else {
+        return false;
+    };
+    validate_blake3_hex(hash).is_ok()
+        && [".tmp.", ".streamtmp.", ".old."]
+            .iter()
+            .any(|p| rest.starts_with(p))
 }
 
 /// Validates that `h` is strictly a 64-character lowercase hex BLAKE3 digest.

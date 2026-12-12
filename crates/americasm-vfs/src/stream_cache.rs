@@ -341,6 +341,10 @@ impl StreamLruCache {
                 continue;
             };
             if validate_blake3_hex(&name).is_err() {
+                // Crash leftovers sit outside the byte budget, so reclaim them here.
+                if crate::cache::is_orphaned_temp_name(&name) {
+                    let _ = fs::remove_file(&path);
+                }
                 continue;
             }
             let Ok(canon) = fs::canonicalize(&path) else {
@@ -522,7 +526,10 @@ mod tests {
             &valid_hash.to_ascii_uppercase(),
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/x",
         ] {
-            assert!(matches!(cache.put(bad, payload), Err(VfsError::InvalidHash(_))));
+            assert!(matches!(
+                cache.put(bad, payload),
+                Err(VfsError::InvalidHash(_))
+            ));
             assert!(matches!(cache.get(bad), Err(VfsError::InvalidHash(_))));
             assert!(matches!(cache.remove(bad), Err(VfsError::InvalidHash(_))));
         }

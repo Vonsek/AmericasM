@@ -479,7 +479,42 @@ fn resource_cache_caps_entry_count_not_only_bytes() {
     let newest_kept = cache.contains(&hashes[2]);
     drop(cache);
     let _ = fs::remove_dir_all(&dir);
-    assert_eq!(len, 2, "a third tiny file must evict the least recently used one");
+    assert_eq!(
+        len, 2,
+        "a third tiny file must evict the least recently used one"
+    );
     assert!(!oldest_kept);
     assert!(newest_kept);
+}
+
+#[test]
+fn reopening_a_cache_reclaims_temp_files_orphaned_by_a_crash() {
+    let hash = blake3::hash(b"payload").to_hex().to_string();
+    for stream in [false, true] {
+        let dir = temp_cache_dir(if stream {
+            "orphan_stream"
+        } else {
+            "orphan_res"
+        });
+        let tmp = dir.join(format!(
+            "{hash}.{}.123.1",
+            if stream { "streamtmp" } else { "tmp" }
+        ));
+        let old = dir.join(format!("{hash}.old.123.2"));
+        let unrelated = dir.join("notes.txt");
+        for p in [&tmp, &old, &unrelated] {
+            fs::write(p, b"x").unwrap();
+        }
+        if stream {
+            americasm_vfs::StreamLruCache::open(&dir, 1 << 20).unwrap();
+        } else {
+            ResourceCacheStore::open(&dir, 1 << 20).unwrap();
+        }
+        assert!(
+            !tmp.exists() && !old.exists(),
+            "orphaned temp files must be removed"
+        );
+        assert!(unrelated.exists(), "unrelated files are left alone");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

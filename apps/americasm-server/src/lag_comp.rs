@@ -386,6 +386,15 @@ impl LagCompensator {
         }
         self.health.entry(player_id).or_insert(DEFAULT_MAX_HEALTH);
         let ring = self.history.entry(player_id).or_default();
+        // `time_ms` is the server clock truncated to u32 and wraps every 49.7 days. The ring is
+        // ordered by plain `<`, so pre-wrap samples would pin `sample_at` to a stale position and
+        // block trimming until they age out by count: restart the ring instead.
+        if ring
+            .back()
+            .is_some_and(|l| time_ms < l.time_ms && l.time_ms - time_ms > u32::MAX / 2)
+        {
+            ring.clear();
+        }
         if let Some(last) = ring.back_mut()
             && last.time_ms == time_ms
         {
@@ -1006,6 +1015,17 @@ mod tests {
             );
             t += if i % 2 == 0 { 40 } else { 110 };
         }
+    }
+
+    #[test]
+    fn record_sample_restarts_history_when_the_u32_ms_clock_wraps() {
+        let mut lc = LagCompensator::new();
+        lc.record_sample(PlayerId(2), u32::MAX - 50, [100.0, 0.0, 0.0]);
+        lc.record_sample(PlayerId(2), u32::MAX - 10, [101.0, 0.0, 0.0]);
+        lc.record_sample(PlayerId(2), 30, [5.0, 0.0, 0.0]);
+        // Without the restart the rewind lands on a pre-wrap sample, 100 m away.
+        assert_eq!(lc.sample_at(PlayerId(2), 30), Some([5.0, 0.0, 0.0]));
+        assert_eq!(lc.sample_at(PlayerId(2), 0), Some([5.0, 0.0, 0.0]));
     }
 
     #[test]
