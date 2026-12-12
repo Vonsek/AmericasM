@@ -168,6 +168,29 @@ fn converts_real_layout_with_embedded_and_external_mips() {
     let center_z = u32::from_le_bytes(cluster[12..16].try_into().unwrap());
     assert_eq!(center_xy & 0x00ff_ffff, 0x0080_8808);
     assert_eq!(center_z & 0xfff, 0x800);
+    let textures = &draw.shader_group.as_ref().unwrap().shaders;
+    assert_eq!(textures.len(), 2);
+    for (shader, texture_name) in textures.iter().zip(["roof", "wall"]) {
+        let tex = shader.textures[0].as_ref().unwrap();
+        let sys = &container.sys;
+        let link = americasm_assetconv::rsc::read_u64(sys, tex.desc_offset);
+        assert_eq!(link & 7, 5, "texture needs a pool key, not a string");
+        let next = americasm_assetconv::rsc::decode_sys_ptr(link & !7, sys.len()).unwrap();
+        assert_eq!(americasm_assetconv::rsc::read_u64(sys, next), 6);
+        let key = americasm_assetconv::texture::custom_texture_key("test_prop", texture_name);
+        assert_eq!(
+            americasm_assetconv::rsc::read_u64(sys, tex.desc_offset + 8),
+            key
+        );
+    }
+    let tex = textures[1].textures[0].as_ref().unwrap();
+    let mut broken = container.sys.clone();
+    broken[tex.desc_offset] &= !7;
+    // A name reference with a numeric payload must never pass diffuse-key verification.
+    let parsed =
+        americasm_assetconv::model::drawable::Drawable::parse(&broken, container.gfx.len(), 0)
+            .unwrap();
+    assert!(parsed.shader_group.unwrap().shaders[1].textures[0].is_none());
     let report = String::from_utf8(result.stdout).unwrap();
     assert!(
         report.contains("meshes=1 vertices=3 triangles=1"),
