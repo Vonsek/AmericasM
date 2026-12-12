@@ -1,4 +1,4 @@
-//! RAGE9 clustered index buffer (meshlets): <= 128 unique vertices and <= 256 triangles per cluster.
+//! RAGE9 clustered index buffer (meshlets): <= 128 unique vertices and <= 128 triangles per cluster.
 
 use std::collections::HashMap;
 
@@ -46,7 +46,9 @@ fn visibility_sphere(positions: &[[f32; 3]], refs: &[u32]) -> Result<(u16, [u8; 
     Ok((radius_bits, (x | (y << 12) | (z << 32)).to_le_bytes()))
 }
 pub const MAX_CLUSTER_VERTS: usize = 128;
-pub const MAX_CLUSTER_TRIS: usize = 256;
+// The packed field has eight bits, but static draws drop faces above 128.
+// Preserve the full field when reading older files for diagnostics.
+pub const MAX_CLUSTER_TRIS: usize = 128;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MeshletCluster {
@@ -179,7 +181,7 @@ impl ClusteredIndexBuffer {
     }
 
     /// Build a clustered index buffer from a flat list of global triangles using greedy meshlet packing
-    /// (<= 128 unique vertices and <= 256 triangles per cluster).
+    /// (<= 128 unique vertices and <= 128 triangles per cluster).
     pub fn build_greedy(
         triangles: &[[u32; 3]],
         positions: &[[f32; 3]],
@@ -359,6 +361,28 @@ impl ClusteredIndexBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dense_wall_splits_at_renderable_triangle_limit() {
+        // A 9 by 8 wall fits in the vertex budget but exceeds the draw limit.
+        let positions: Vec<_> = (0..90)
+            .map(|i| [(i % 10) as f32, 0.0, (i / 10) as f32])
+            .collect();
+        let mut faces = Vec::new();
+        for row in 0..8 {
+            for col in 0..9 {
+                let v = 10 * row + col;
+                faces.extend([[v, v + 1, v + 10], [v + 1, v + 11, v + 10]]);
+            }
+        }
+        let (_, buf) = ClusteredIndexBuffer::build_greedy(&faces, &positions, false).unwrap();
+        assert_eq!(read_u16(&buf, 0), 2);
+        assert_eq!((read_u16(&buf, 12) >> 7) & 255, 127);
+        assert_eq!((read_u16(&buf, 28) >> 7) & 255, 15);
+        assert_eq!(read_u16(&buf, 34), 128);
+        let decoded = ClusteredIndexBuffer::decode(&buf).unwrap();
+        assert_eq!(decoded.triangles, faces);
+    }
 
     #[test]
     fn greedy_meshlet_roundtrip_large_grid() {
