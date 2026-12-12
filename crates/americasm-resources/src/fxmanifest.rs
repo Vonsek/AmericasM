@@ -33,7 +33,7 @@ pub const FRAMEWORK_BRIDGE_RESOURCE: &str = "americasm-compat-framework";
 pub const MYSQL_BRIDGE_RESOURCE: &str = "americasm-mysql";
 
 /// Largest manifest accepted by the reader (real manifests are a few KiB).
-const MAX_MANIFEST_BYTES: usize = 256 * 1024;
+pub const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 /// Upper bound on files walked while expanding globs, so a stray `node_modules` cannot stall a scan.
 const MAX_GLOB_WALK_FILES: usize = 20_000;
 const MAX_GLOB_WALK_DEPTH: usize = 24;
