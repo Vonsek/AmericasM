@@ -1,6 +1,8 @@
 //! Static collision import. Keep source material records separate from the
 //! target material table: their identifiers belong to different engines.
+mod write;
 use crate::rsc7::{Resource, Result, bytes, decode, half, pointer, word};
+pub use write::{TargetSurface, write_static_bounds};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Primitive {
