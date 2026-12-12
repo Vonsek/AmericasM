@@ -560,7 +560,12 @@ impl WebPanelServer {
             }
             let before = self.audit.sequence();
             let response = self.handle_authed_api(&identity, method, path, query, body_str);
-            self.audit.finish_request(before, &response);
+            self.audit.finish_request(
+                before,
+                &identity.username,
+                identity.role.as_str(),
+                &response,
+            );
             return response;
         }
 

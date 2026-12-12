@@ -219,14 +219,20 @@ impl AuditBuffer {
         self.sequence
     }
 
-    /// The panel dispatches one request at a time. Only annotate that request's own receipt.
-    pub(crate) fn finish_request(&mut self, before: u64, response: &[u8]) {
-        if self.sequence != before
-            && let Some(last) = self.panel_receipts.back_mut()
-            && let Some(status) = response.split(|&b| b == b' ').nth(1)
-            && let Ok(code) = std::str::from_utf8(status)
-        {
-            last.detail.push_str(&format!(" (HTTP {code})"));
+    /// The panel dispatches one request at a time. Bind all receipts made by this
+    /// request to the authenticated actor, including those from legacy handlers.
+    pub(crate) fn finish_request(&mut self, before: u64, actor: &str, role: &str, response: &[u8]) {
+        let count = self.sequence.wrapping_sub(before).min(MAX_PANEL_RECEIPTS as u64) as usize;
+        let status = response
+            .split(|&b| b == b' ')
+            .nth(1)
+            .and_then(|code| std::str::from_utf8(code).ok());
+        for receipt in self.panel_receipts.iter_mut().rev().take(count) {
+            actor.clone_into(&mut receipt.actor);
+            role.clone_into(&mut receipt.role);
+            if let Some(code) = status {
+                receipt.detail.push_str(&format!(" (HTTP {code})"));
+            }
         }
     }
 
@@ -396,6 +402,20 @@ pub fn read_jsonl_tail(path: &Path, limit: usize) -> std::io::Result<Vec<AuditRe
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn authenticated_request_owns_legacy_action_receipts() {
+        let mut audit = AuditBuffer::new();
+        audit.record_as("sam", "moderator", "warn", "#1", "previous request");
+        let before = audit.sequence();
+        audit.record("stage_starter", "rp_starter", "next server start");
+        audit.finish_request(before, "casey", "admin", b"HTTP/1.1 409 Conflict\r\n");
+        let receipt = audit.panel_receipts.back().unwrap();
+        assert_eq!(receipt.actor, "casey");
+        assert_eq!(receipt.role, "admin");
+        assert!(receipt.detail.ends_with("(HTTP 409)"));
+        assert_eq!(audit.panel_receipts.front().unwrap().actor, "sam");
+    }
 
     #[test]
     fn parses_americasm_server_audit_jsonl_lines() {
