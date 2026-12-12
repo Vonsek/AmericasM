@@ -777,6 +777,11 @@ impl ResourceManager {
         self.runtime.sync_routing_buckets(bucket_map);
     }
 
+    /// Synchronizes each connected player's server-authoritative health for `GetPlayerHealth(id)`.
+    pub fn sync_player_healths(&self, healths: HashMap<PlayerId, f32>) {
+        self.runtime.sync_player_healths(healths);
+    }
+
     /// Synchronizes entity owners (net ID -> player) for script `NetworkGetEntityOwner`.
     pub fn sync_entity_owners(&self, owners: HashMap<u32, PlayerId>) {
         self.runtime.sync_entity_owners(owners);

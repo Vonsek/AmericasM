@@ -2470,6 +2470,20 @@ fn w4_sec06_shops_authoritative_debit_qty_bounds_rollback_and_ring_buffer() {
             )
             .unwrap();
         assert_purchase_ok(&buy, true);
+        // Burgers go into the inventory (stack of 10): eat each one so the next buy fits.
+        let eaten = rt
+            .call_export(
+                "americasm-inventory",
+                "RemoveItem",
+                vec![
+                    ScriptValue::Int(1),
+                    ScriptValue::Str("harbor_burger".to_owned()),
+                    ScriptValue::Int(1),
+                ],
+                &host,
+            )
+            .unwrap();
+        assert_purchase_ok(&eaten, true);
     }
     assert_eq!(
         rt.call_export("americasm-shops", "getPurchaseHistoryCount", vec![], &host)

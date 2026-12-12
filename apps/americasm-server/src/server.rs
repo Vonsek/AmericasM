@@ -4603,6 +4603,14 @@ impl Server {
             .filter(|c| !c.federated_identities.is_empty())
             .map(|c| (c.player_id, c.federated_identities.clone()))
             .collect();
+        // Server Lua reads health from here (`GetPlayerHealth(id)`); without it the value was
+        // only ever what a script itself last set, so a heal or a check saw no health at all.
+        let healths: HashMap<PlayerId, f32> = self
+            .clients
+            .values()
+            .map(|c| (c.player_id, self.lag_comp.health(c.player_id)))
+            .collect();
+        self.resource_mgr.sync_player_healths(healths);
         let shop_zones = self.character_store.shop_zones().to_vec();
         self.resource_mgr.sync_player_identities(identities);
         self.resource_mgr

@@ -364,6 +364,80 @@ RegisterCommand("inv", function(src, _args)
     TriggerClientEvent("cta:ui:chatMessage", pid, "Inventory", msg)
 end, false)
 
+-- /use <item_id> : consumes one item that heals (water, food, bandage, first aid kit).
+local function useItem(playerId, rawItemId)
+    local pid = parsePlayerId(playerId)
+    local itemId = NormalizeInventoryItemId(rawItemId)
+    if pid == nil then
+        return false, "invalid player id"
+    end
+    if itemId == nil then
+        return false, "unknown item"
+    end
+    local def = InventoryConfig.items[itemId]
+    local heal = def and tonumber(def.heal) or nil
+    if heal == nil or not isFiniteNumber(heal) or heal <= 0 then
+        return false, (def and def.label or itemId) .. " cannot be used"
+    end
+    if not hasItem(pid, itemId, 1) then
+        return false, "you have no " .. def.label
+    end
+    if type(GetPlayerHealth) ~= "function" or type(SetPlayerHealth) ~= "function" then
+        return false, "health service unavailable"
+    end
+    local hp = tonumber(GetPlayerHealth(pid))
+    if hp == nil or not isFiniteNumber(hp) then
+        return false, "health unavailable"
+    end
+    if hp <= 0 then
+        return false, "you are down; wait for a revive or respawn"
+    end
+    local maxHp = tonumber(InventoryConfig.maxHealth) or 100
+    if hp >= maxHp then
+        return false, "you are already at full health"
+    end
+    -- Take the item first: a failed removal must never heal for free.
+    local okRemove, remaining = removeItem(pid, itemId, 1)
+    if not okRemove then
+        return false, tostring(remaining)
+    end
+    local target = math.min(maxHp, hp + heal)
+    if SetPlayerHealth(pid, target) == false then
+        -- Give the item back when the heal did not go through.
+        addItem(pid, itemId, 1)
+        return false, "could not apply the heal; item returned"
+    end
+    TriggerEvent("cta:inventory:itemUsed", pid, itemId, target)
+    return true, { itemId = itemId, label = def.label, health = target, remaining = remaining }
+end
+
+RegisterCommand("use", function(src, args)
+    local pid = parsePlayerId(src)
+    if pid == nil then
+        return
+    end
+    if not lib.throttle("inventory:use", pid, 3, 1) then
+        TriggerClientEvent("cta:ui:chatMessage", pid, "Inventory", "[DENIED] Slow down.")
+        return
+    end
+    local itemId = args and args[1]
+    if itemId == nil then
+        TriggerClientEvent("cta:ui:chatMessage", pid, "Inventory", "Usage: /use <item_id> (water_bottle, harbor_burger, bandage, medkit)")
+        return
+    end
+    local ok, res = useItem(pid, itemId)
+    if ok then
+        TriggerClientEvent(
+            "cta:ui:chatMessage",
+            pid,
+            "Inventory",
+            string.format("Used %s: health %d (left: %d).", res.label, math.floor(res.health + 0.5), res.remaining)
+        )
+    else
+        TriggerClientEvent("cta:ui:chatMessage", pid, "Inventory", "[DENIED] " .. tostring(res))
+    end
+end, false)
+
 -- Admin /giveitem <player_id> <item_id> <qty>
 RegisterCommand("giveitem", function(src, args)
     if not hasAdminPermission(src, "admin.inventory") then
@@ -706,6 +780,11 @@ end)
 
 exports("GetInventory", function(src)
     return getInventory(src)
+end)
+
+exports("UseItem", function(src, itemId)
+    local ok, res = useItem(src, itemId)
+    return { ok = ok, health = ok and res.health or nil, remaining = ok and res.remaining or nil, error = (not ok) and res or nil }
 end)
 
 exports("HasItem", function(src, itemId, minQty)
