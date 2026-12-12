@@ -127,7 +127,13 @@ fn check_drawable(source: &Building, bytes: &[u8], bounds: Aabb) -> Result<Measu
     Ok(stats)
 }
 
-pub fn convert(name: &str, ydr: &Path, ytd: &Path, out: &Path) -> Result<String> {
+pub fn convert(
+    name: &str,
+    ydr: &Path,
+    ytd: &Path,
+    out: &Path,
+    parents: &[std::path::PathBuf],
+) -> Result<String> {
     if name.is_empty()
         || name.len() > 63
         || !name
@@ -141,7 +147,7 @@ pub fn convert(name: &str, ydr: &Path, ytd: &Path, out: &Path) -> Result<String>
     if out.try_exists()? {
         return Err("choose a new output directory".into());
     }
-    let source = legacy::import(name, &load(ydr, 165)?, &load(ytd, 13)?)?;
+    let source = legacy::import(name, &load(ydr, 165)?, &load(ytd, 13)?, parents)?;
     let mut bounds = Aabb::empty();
     for mesh in &source.meshes {
         for &p in &mesh.vertices.positions {
