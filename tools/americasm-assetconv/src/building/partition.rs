@@ -7,6 +7,10 @@ use crate::model::{
 };
 use std::collections::HashMap;
 
+// The source list has a 32-bit count. Destination meshlets have 16-bit
+// starting offsets and can use three distinct references per triangle.
+const MAX_FACES: usize = u16::MAX as usize / 3;
+
 fn fits(bounds: Aabb) -> bool {
     // At 120 m a half step in the 16-bit lane is under 0.92 mm.
     (0..3).any(|axis| bounds.max[axis] - bounds.min[axis] <= 120.0)
@@ -59,10 +63,24 @@ fn extract(mesh: &DrawableMeshInput, faces: &[[u32; 3]]) -> Result<DrawableMeshI
     })
 }
 
+/// Keep ordinary source meshes whole until the world transform is applied.
+/// Split large index lists before either the tile or standalone writer sees them.
+pub(super) fn append_source(
+    mesh: DrawableMeshInput,
+    out: &mut Vec<DrawableMeshInput>,
+) -> Result<()> {
+    if mesh.triangles.len() > MAX_FACES {
+        append(mesh, out)?;
+    } else {
+        out.push(mesh);
+    }
+    Ok(())
+}
+
 /// Called only on validated static geometry. Preserve triangle order, including
 /// transparent faces, and remap all attributes with the same vertex indices.
 pub(super) fn append(mesh: DrawableMeshInput, out: &mut Vec<DrawableMeshInput>) -> Result<()> {
-    if mesh.vertices.pos_scale[2] * 65535. <= 120. {
+    if mesh.triangles.len() <= MAX_FACES && mesh.vertices.pos_scale[2] * 65535. <= 120. {
         out.push(mesh);
         return Ok(());
     }
@@ -74,7 +92,7 @@ pub(super) fn append(mesh: DrawableMeshInput, out: &mut Vec<DrawableMeshInput>) 
             face.expand(mesh.vertices.positions[idx as usize]);
         }
         bounds.merge(face);
-        if !fits(bounds) && i > start {
+        if i - start >= MAX_FACES || (i > start && !fits(bounds)) {
             out.push(extract(&mesh, &mesh.triangles[start..i])?);
             start = i;
             bounds = face;
@@ -103,7 +121,7 @@ pub(super) fn merge_static(meshes: &mut Vec<DrawableMeshInput>) -> Result<()> {
             combined.merge(bounds);
             // Even three distinct cluster references per triangle fit u16.
             if fits(combined)
-                && dst.triangles.len() + mesh.triangles.len() <= usize::from(u16::MAX) / 3
+                && dst.triangles.len() + mesh.triangles.len() <= MAX_FACES
                 && dst.vertices.positions.len() + v.positions.len() <= usize::from(u16::MAX)
                 && dst.vertices.uv_scale == v.uv_scale
                 && dst.vertices.has_slot33 == v.has_slot33
