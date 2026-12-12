@@ -1,4 +1,4 @@
-//! Single-child collision composite with a depth-first static polygon tree.
+//! Static collision composites with depth-first polygon and child trees.
 //! Positions are in the frame used by the target archetype or world bound.
 use super::{Chunk, Primitive};
 use crate::{
@@ -22,8 +22,8 @@ pub struct TargetSurface {
     pub filter: [u32; 4],
 }
 
-struct Polygon {
-    shape: Primitive,
+struct Element<T> {
+    shape: T,
     bounds: Aabb,
 }
 
@@ -57,7 +57,12 @@ struct Node {
     count: u16,
 }
 
-fn partition(polys: &mut [Polygon], first: usize, nodes: &mut Vec<Node>) -> Result<()> {
+fn partition<T>(
+    polys: &mut [Element<T>],
+    first: usize,
+    nodes: &mut Vec<Node>,
+    leaf_size: usize,
+) -> Result<()> {
     let mut bounds = Aabb::empty();
     let mut centers = Aabb::empty();
     for p in polys.iter() {
@@ -66,7 +71,7 @@ fn partition(polys: &mut [Polygon], first: usize, nodes: &mut Vec<Node>) -> Resu
     }
     let here = nodes.len();
     let narrow = |n: usize| u16::try_from(n).map_err(|_| "tree index overflow");
-    if polys.len() <= 4 {
+    if polys.len() <= leaf_size {
         nodes.push(Node {
             bounds,
             index: narrow(first)?,
@@ -88,14 +93,14 @@ fn partition(polys: &mut [Polygon], first: usize, nodes: &mut Vec<Node>) -> Resu
         a.bounds.center()[axis].total_cmp(&b.bounds.center()[axis])
     });
     let (a, b) = polys.split_at_mut(mid);
-    partition(a, first, nodes)?;
-    partition(b, first + mid, nodes)?;
+    partition(a, first, nodes, leaf_size)?;
+    partition(b, first + mid, nodes, leaf_size)?;
     // An internal node skips its whole subtree on a miss, including itself.
     nodes[here].index = narrow(nodes.len() - here)?;
     Ok(())
 }
 
-fn write_faces(b: &mut SegmentBuilder, polys: &[Polygon]) -> Result<usize> {
+fn write_faces(b: &mut SegmentBuilder, polys: &[Element<Primitive>]) -> Result<usize> {
     let start = b.alloc_sys(16 * polys.len());
     let mut edges = HashMap::new();
     for (i, p) in polys.iter().enumerate() {
@@ -164,6 +169,10 @@ impl Frame {
             bounds.min[i] -= MARGIN;
             bounds.max[i] += MARGIN;
         }
+        Self::from_padded(bounds)
+    }
+
+    fn from_padded(bounds: Aabb) -> Result<Self> {
         let step = std::array::from_fn(|i| (bounds.max[i] - bounds.min[i]) / 65534.);
         if !bounds.radius().is_finite() || step.iter().any(|&v| !v.is_finite() || v <= 0.) {
             return Err("unrepresentable static bound".into());
@@ -175,9 +184,10 @@ impl Frame {
         })
     }
 
-    fn write_tree(&self, b: &mut SegmentBuilder, nodes: &[Node]) -> Result<usize> {
+    fn write_tree(&self, b: &mut SegmentBuilder, nodes: &[Node], spare: usize) -> Result<usize> {
         let tree = b.alloc_sys(112);
-        let start = b.alloc_sys(nodes.len() * 16);
+        let capacity = nodes.len() + spare;
+        let start = b.alloc_sys(capacity * 16);
         let n = u32::try_from(nodes.len()).map_err(|_| "tree too large")?;
         vec4(&mut b.sys, tree, self.bounds.min, f32::from_bits(1));
         vec4(&mut b.sys, tree + 16, self.bounds.max, MARGIN);
@@ -191,7 +201,11 @@ impl Frame {
         vec4(&mut b.sys, tree + 64, self.step, MARGIN / 65534.);
         b.write_sys_ptr(tree + 80, start);
         write_u32(&mut b.sys, tree + 88, n);
-        write_u32(&mut b.sys, tree + 92, n);
+        write_u32(
+            &mut b.sys,
+            tree + 92,
+            u32::try_from(capacity).map_err(|_| "tree capacity overflow")?,
+        );
         for (i, node) in nodes.iter().enumerate() {
             let at = start + 16 * i;
             for k in 0..3 {
@@ -215,9 +229,12 @@ impl Frame {
     }
 }
 
-/// Write one unscaled static chunk with an identity child transform. The
-/// caller supplies the target filter and the material shared by all faces.
-pub fn write_static_bounds(input: &Chunk, surface: TargetSurface) -> Result<Rsc8Container> {
+fn write_child(
+    b: &mut SegmentBuilder,
+    child: usize,
+    input: &Chunk,
+    surface: TargetSurface,
+) -> Result<Aabb> {
     let count = |n: usize| {
         u16::try_from(n)
             .ok()
@@ -238,41 +255,16 @@ pub fn write_static_bounds(input: &Chunk, surface: TargetSurface) -> Result<Rsc8
     for face in &input.faces {
         let local = bounds_for(face.shape, &input.positions)?;
         bounds.merge(local);
-        polys.push(Polygon {
+        polys.push(Element {
             shape: face.shape,
             bounds: local,
         });
     }
     let frame = Frame::new(bounds)?;
     let mut nodes = Vec::new();
-    partition(&mut polys, 0, &mut nodes)?;
-    let mut b = SegmentBuilder::new();
-    let root = b.alloc_sys(176);
-    let page = b.alloc_sys(48);
-    b.write_sys_ptr(root + 8, page);
-    common(&mut b.sys, root, 6, frame.bounds);
-    let child = b.alloc_sys(336);
-    let refs = b.alloc_sys(8);
-    b.write_sys_ptr(refs, child);
-    b.write_sys_ptr(root + 112, refs);
-    let transform = b.alloc_sys(64);
-    for i in 0..3 {
-        write_f32(&mut b.sys, transform + i * 20, 1.);
-    }
-    for field in [120, 128] {
-        b.write_sys_ptr(root + field, transform);
-    }
-    let filter = b.alloc_sys(16);
-    for (i, w) in surface.filter.into_iter().enumerate() {
-        write_u32(&mut b.sys, filter + i * 4, w);
-    }
-    b.write_sys_ptr(root + 136, filter);
-    write_u16(&mut b.sys, root + 152, 1);
-    write_u16(&mut b.sys, root + 154, 1);
-    write_u32(&mut b.sys, root + 156, 5);
-
+    partition(&mut polys, 0, &mut nodes, 4)?;
     common(&mut b.sys, child, 5, frame.bounds);
-    let polygons = write_faces(&mut b, &polys)?;
+    let polygons = write_faces(b, &polys)?;
     b.write_sys_ptr(child + 136, polygons);
     vec4(&mut b.sys, child + 144, frame.step, MARGIN / 65534.);
     vec4(&mut b.sys, child + 160, frame.center, MARGIN * 0.5);
@@ -296,8 +288,74 @@ pub fn write_static_bounds(input: &Chunk, surface: TargetSurface) -> Result<Rsc8
     let indices = b.alloc_sys(polys.len());
     b.write_sys_ptr(child + 280, indices);
     b.sys[child + 288] = 1;
-    let tree = frame.write_tree(&mut b, &nodes)?;
+    let tree = frame.write_tree(b, &nodes, 0)?;
     b.write_sys_ptr(child + 304, tree);
+    Ok(frame.bounds)
+}
+
+/// Write one unscaled static chunk with an identity child transform. The
+/// caller supplies the target filter and the material shared by all faces.
+pub fn write_static_bounds(input: &Chunk, surface: TargetSurface) -> Result<Rsc8Container> {
+    write_static_composite(&[(input, surface)])
+}
+
+/// Each child retains its own quantization, polygon tree, filter and material.
+/// Group nearby children to reduce the number of open streaming resources.
+pub fn write_static_composite(parts: &[(&Chunk, TargetSurface)]) -> Result<Rsc8Container> {
+    let count = parts.len();
+    if !(1..=16).contains(&count) {
+        return Err("expected 1 to 16 static children".into());
+    }
+    let mut b = SegmentBuilder::new();
+    let root = b.alloc_sys(176);
+    let page = b.alloc_sys(48);
+    b.write_sys_ptr(root + 8, page);
+    let children = b.alloc_sys(336 * count);
+    let refs = b.alloc_sys(8 * count);
+    let transforms = b.alloc_sys(64 * count);
+    let filters = b.alloc_sys(16 * count);
+    b.write_sys_ptr(root + 112, refs);
+    for field in [120, 128] {
+        b.write_sys_ptr(root + field, transforms);
+    }
+    b.write_sys_ptr(root + 136, filters);
+    let n = u16::try_from(count).map_err(|_| "child count overflow")?;
+    write_u16(&mut b.sys, root + 152, n);
+    write_u16(&mut b.sys, root + 154, n);
+    write_u32(&mut b.sys, root + 156, 5);
+    let mut bounds = Aabb::empty();
+    let mut boxes = Vec::with_capacity(count);
+    for (i, &(chunk, surface)) in parts.iter().enumerate() {
+        let child = children + i * 336;
+        b.write_sys_ptr(refs + 8 * i, child);
+        for axis in 0..3 {
+            write_f32(&mut b.sys, transforms + 64 * i + axis * 20, 1.);
+        }
+        for (j, w) in surface.filter.into_iter().enumerate() {
+            write_u32(&mut b.sys, filters + i * 16 + j * 4, w);
+        }
+        let local = write_child(&mut b, child, chunk, surface)?;
+        bounds.merge(local);
+        boxes.push(Element {
+            shape: u16::try_from(i).map_err(|_| "child index overflow")?,
+            bounds: local,
+        });
+    }
+    let frame = Frame::from_padded(bounds)?;
+    common(&mut b.sys, root, 6, bounds);
+    // Small composites have no root BVH. Larger ones index the original
+    // child array, with a single child per leaf and two spare node slots.
+    if count > 5 {
+        let mut nodes = Vec::new();
+        partition(&mut boxes, 0, &mut nodes, 1)?;
+        for node in &mut nodes {
+            if node.count == 1 {
+                node.index = boxes[usize::from(node.index)].shape;
+            }
+        }
+        let tree = frame.write_tree(&mut b, &nodes, 2)?;
+        b.write_sys_ptr(root + 160, tree);
+    }
     let (sys, gfx) = b.finish();
     Rsc8Container::from_segments(ResourceKind::StaticBounds.version(), sys, gfx)
         .map_err(|why| why.to_string())
