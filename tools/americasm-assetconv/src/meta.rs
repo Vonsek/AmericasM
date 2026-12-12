@@ -7,6 +7,7 @@ pub struct Map {
     pub interiors: usize,
     pub grass: Vec<(u32, usize, [f32; 3], [f32; 3])>,
     pub generators: Vec<(u32, [f32; 3])>,
+    pub time_flags: Vec<(u32, u32)>,
     pub definitions: Vec<(u32, u32, u32, u32)>,
 }
 
@@ -75,12 +76,13 @@ pub fn parse(resource: &Resource, types: bool) -> Result<Map> {
         let (class, row) = blocks.resolve(pointer(entry, 0)?)?;
         match (types, class) {
             (true, 0x82d6fc83 | 0x76b0c56c | 0x10506455) => {
-                map.definitions.push((
-                    word(row, 88)?,
-                    word(row, 108)?,
-                    word(row, 112)?,
-                    word(row, 100)?,
-                ));
+                let name = word(row, 88)?;
+                if class == 0x76b0c56c {
+                    // CTimeArchetypeDef extends the base archetype at +0x90.
+                    map.time_flags.push((name, word(row, 144)?));
+                }
+                map.definitions
+                    .push((name, word(row, 108)?, word(row, 112)?, word(row, 100)?));
             }
             (false, 0xce501483 | 0x09cc28be) => {
                 map.entities.push((word(row, 8)?, xyz(row, 32)?));
