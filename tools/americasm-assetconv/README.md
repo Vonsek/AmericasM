@@ -31,3 +31,21 @@ Pass parent dictionaries in the order declared in gtxd.meta, nearest first. Only
 Reads a PC RSC7 v165 high-detail drawable with 36 or 52 byte vertices, its embedded images and a v13 dictionary. Accepts BC1, BC3, BC4 and BC5. The single-building limits are 128 MiB of linear image blocks, 4096 geometries and one million vertices and triangles each. Writes a standalone ZDR, synthetic ZTYP and raw-chunk TTPF. Before writing, the converter reads all three back to check geometry, material indices, diffuse keys, archetype bounds and every mip. Discard the destination if a filesystem write fails.
 
 Only diffuse keys are bound to the target prop shader. The auxiliary count reports unbound normal and specular references. Lower detail models, collision, runtime registration, rendering and lighting are outside this offline command. Keep inputs and outputs local.
+
+## Bake static scenery in tiles
+
+```text
+cargo run --locked --release -p americasm-assetconv -- pack scenery jobs.tsv NEW_DIRECTORY
+```
+
+Each UTF-8 line represents an instance. Separate the 14 fields below with a tab. Use a leading `#` for comments. Resolve resource paths relative to the manifest. Only run manifests you trust.
+
+```text
+#tile	distance	model	member	dictionaries	x	y	z	qx	qy	qz	qw	scaleXY	scaleZ
+harbor	1200	docks.ydd	12345	docks.ytd|common.ytd	0	0	0	0	0	0	1	1	1
+harbor	1200	pier.ydr	-	-|common.ytd	14	-2	1.5	0	0	0	1	1	1
+```
+
+A tile uses one draw distance in metres. The member field selects a YDD drawable by unsigned decimal hash. For a standalone YDR enter `-`. List texture dictionaries in lookup order, separated by `|`. A `-` dictionary looks inside the YDR. Supply local offsets from your chosen tile origin, source YMAP quaternions and positive scale factors. Keep the tile origins for placement in your runtime. Use distinct lowercase ASCII identifiers for different packs and tiles.
+
+This command bakes static transforms into one ZDR and ZTYP per tile. The pack shares one TTPF of referenced diffuse textures. Secondary material slots are reported as unbound. The job fails on unresolved diffuse references. Before writing, it checks geometry, UVs, pool contents and archetype bounds. It splits large sets of triangles to keep the 16-bit position axis within a millimetre. Limit jobs to 4096 geometries per tile, 256 MiB of linear textures and 512 MiB of drawables. Use a new output directory outside version control. Inputs and generated assets remain private.

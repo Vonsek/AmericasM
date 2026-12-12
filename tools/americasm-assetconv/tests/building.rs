@@ -358,3 +358,135 @@ fn selects_a_static_drawable_by_dictionary_hash() {
     let bad = decode(&resource(165, d), 165).unwrap();
     assert!(read_static(&bad, Some(65)).is_err());
 }
+
+#[test]
+fn batches_dictionary_instances_into_one_distant_tile_with_a_shared_pool() {
+    use americasm_assetconv::{
+        model::{drawable::Drawable, ztyp::ZtypDocument},
+        rsc::{header::Rsc8Container, read_f32},
+        texture::TtpfPool,
+    };
+    let dir = std::env::temp_dir().join(format!("assetconv-tiles-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let mut dict = vec![0; 4096];
+    dictionary(&mut dict, 0, "wall");
+    dictionary(&mut dict, 512, "roof");
+    sys(&mut dict, 88, 608);
+    set(&mut dict, 68, joaat_lower("roof"));
+    for at in [40, 56] {
+        set(&mut dict, at, 0x20002);
+    }
+    fs::write(dir.join("surface.ytd"), resource(13, dict)).unwrap();
+    let mut d = triangle();
+    d.copy_within(0..96, 1712);
+    d[..96].fill(0);
+    sys(&mut d, 32, 144);
+    sys(&mut d, 48, 160);
+    set(&mut d, 40, 0x10001);
+    set(&mut d, 56, 0x10001);
+    set(&mut d, 144, 42);
+    sys(&mut d, 160, 1712);
+    fs::write(dir.join("shape.ydd"), resource(165, d)).unwrap();
+    let invoke = |src: &str| {
+        fs::write(dir.join("jobs.tsv"), src).unwrap();
+        Command::new(env!("CARGO_BIN_EXE_americasm-assetconv"))
+            .current_dir(&dir)
+            .args(["pack", "sky", "jobs.tsv", "out"])
+            .output()
+            .unwrap()
+    };
+    let a = "west\t2500\tshape.ydd\t42\tsurface.ytd\t3\t5\t7\t0\t0\t0\t1\t1\t1\n";
+    let b = "west\t2500\tshape.ydd\t42\tsurface.ytd\t10\t0\t0\t0\t0\t-1\t0\t2\t1\n";
+    for bad in [
+        a.replace("west", "../west"),
+        a.replace("2500", "NaN"),
+        a.replace("42", "43"),
+        a.replace("\t0\t1\t1\t1", "\t0\t0\t1\t1"),
+    ] {
+        assert!(!invoke(&bad).status.success());
+        assert!(!dir.join("out").exists());
+    }
+    let input = format!("{a}{b}{}", a.replace("west", "east"));
+    let result = invoke(&input);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let out = dir.join("out");
+    let rsc = Rsc8Container::from_rsc8_bytes(&fs::read(out.join("west.zdr")).unwrap()).unwrap();
+    let dr = Drawable::parse(&rsc.sys, rsc.gfx.len(), 0).unwrap();
+    assert_eq!(dr.lods[0].models[0].geometries.len(), 2);
+    assert_eq!(dr.bounds.min, [3., -2., 0.]);
+    assert_eq!(dr.bounds.max, [10., 6., 7.]);
+    assert_eq!(read_f32(&rsc.sys, 0x70), 2500.);
+    let doc = ZtypDocument::parse_rsc8(&fs::read(out.join("west.ztyp")).unwrap()).unwrap();
+    assert_eq!(doc.archetypes[0].lod_dist, 2500.);
+    assert_eq!(doc.archetypes[0].bb_max, dr.bounds.max);
+    let pool = TtpfPool::open(out.join("sky.ttpf")).unwrap();
+    assert_eq!(pool.len(), 1);
+    assert!(out.join("east.zdr").exists());
+    assert!(!invoke(&input).status.success());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn separates_distant_faces_without_losing_positions_or_materials() {
+    use americasm_assetconv::{model::drawable::Drawable, rsc::header::Rsc8Container};
+    let mut d = triangle();
+    d.copy_within(800..908, 908);
+    for (at, value) in [(600, 6), (604, 2), (608, 0x30006), (680, 6), (744, 6)] {
+        set(&mut d, at, value);
+    }
+    sys(&mut d, 752, 2136);
+    for i in 0..6 {
+        let at = 800 + 36 * i;
+        for k in 0..3 {
+            let value = if i >= 3 { 500_f32 } else { 0.0 } + if i % 3 == k { 1.0 } else { 0.0 };
+            set(&mut d, at + 4 * k, value.to_bits());
+        }
+        let idx = 2136 + i * 2;
+        d[idx..idx + 2].copy_from_slice(&u16::try_from(i).unwrap().to_le_bytes());
+    }
+    let dir = std::env::temp_dir().join(format!("assetconv-extent-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let mut dict = vec![0; 4096];
+    dictionary(&mut dict, 0, "wall");
+    fs::write(dir.join("surface.ytd"), resource(13, dict)).unwrap();
+    fs::write(dir.join("shape.ydr"), resource(165, d)).unwrap();
+    fs::write(
+        dir.join("jobs.tsv"),
+        "distant\t5000\tshape.ydr\t-\t-|surface.ytd\t0\t0\t0\t0\t0\t0\t1\t1\t1\n",
+    )
+    .unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_americasm-assetconv"))
+        .current_dir(&dir)
+        .args(["pack", "sky", "jobs.tsv", "out"])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let bytes = fs::read(dir.join("out/distant.zdr")).unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    let rsc = Rsc8Container::from_rsc8_bytes(&bytes).unwrap();
+    let dr = Drawable::parse(&rsc.sys, rsc.gfx.len(), 0).unwrap();
+    let geo = &dr.lods[0].models[0].geometries;
+    assert_eq!(geo.len(), 2);
+    for (i, g) in geo.iter().enumerate() {
+        assert_eq!(g.shader_index, 0);
+        let verts = g.decode_vertices(&rsc.gfx).unwrap();
+        assert_eq!(g.decode_indices(&rsc.gfx).unwrap().triangles, [[0, 1, 2]]);
+        assert_eq!(
+            verts.positions,
+            if i == 0 {
+                [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]]
+            } else {
+                [[501., 500., 500.], [500., 501., 500.], [500., 500., 501.]]
+            }
+        );
+        assert_eq!(verts.uvs[0], [[-5.25, 0.75]; 3]);
+    }
+}

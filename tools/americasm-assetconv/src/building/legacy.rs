@@ -19,7 +19,7 @@ pub struct Building {
     pub auxiliary: usize,
 }
 
-fn load_images(
+pub(super) fn load_images(
     pack: &str,
     r: &Resource,
     ext: &str,

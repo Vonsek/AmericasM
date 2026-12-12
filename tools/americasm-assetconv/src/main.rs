@@ -3,6 +3,15 @@ use std::path::PathBuf;
 
 fn main() -> Result<()> {
     let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    if args.len() == 4 && args[0].as_os_str() == "pack" {
+        let name = args[1]
+            .to_str()
+            .ok_or_else(|| Error::other("invalid pack name"))?;
+        let report = americasm_assetconv::building::pack(name, &args[2], &args[3])
+            .map_err(|e| Error::other(e.to_string()))?;
+        println!("{report}");
+        return Ok(());
+    }
     if args.len() >= 5 && args[0].as_os_str() == "building" {
         let name = args[1]
             .to_str()
@@ -15,7 +24,7 @@ fn main() -> Result<()> {
     }
     if args.len() < 3 || args[0].as_os_str() != "inventory" {
         return Err(Error::other(
-            "usage: americasm-assetconv inventory INPUT OUTPUT [NAME_LIST ...]\n       americasm-assetconv building NAME INPUT.ydr INPUT.ytd NEW_DIRECTORY [PARENT.ytd ...]",
+            "usage: americasm-assetconv pack NAME MANIFEST.tsv NEW_DIRECTORY\n       americasm-assetconv inventory INPUT OUTPUT [NAME_LIST ...]\n       americasm-assetconv building NAME INPUT.ydr INPUT.ytd NEW_DIRECTORY [PARENT.ytd ...]",
         ));
     }
     americasm_assetconv::inventory::inventory(&args[1], &args[2], &args[3..])
