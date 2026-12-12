@@ -14,11 +14,129 @@ const MAX_AUDIT_TAIL_BYTES: u64 = 256 * 1024;
 /// Maximum in-memory panel receipts retained.
 const MAX_PANEL_RECEIPTS: usize = 128;
 
+/// Strictly redacts bearer tokens, session cookies, passwords, and secret keys from logs/audit,
+/// including JSON-quoted keys (`"admin_token":"..."`) and JSON-escaped values (`token=\"...\"`).
+pub fn redact_secrets(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    const PREFIX_BEARER: &str = "bearer ";
+    const SENSITIVE_KEY_NAMES: &[&str] = &[
+        "admin_api_token",
+        "admin_token",
+        "rcon_password",
+        "authorization",
+        "cta_session",
+        "api_key",
+        "password",
+        "secret",
+        "token",
+    ];
+    while i < bytes.len() {
+        let rest = &input[i..];
+        if rest.len() >= PREFIX_BEARER.len()
+            && rest.is_char_boundary(PREFIX_BEARER.len())
+            && rest[..PREFIX_BEARER.len()].eq_ignore_ascii_case(PREFIX_BEARER)
+        {
+            out.push_str(&rest[..PREFIX_BEARER.len()]);
+            i += PREFIX_BEARER.len();
+            i = redact_value_slice(bytes, i, &mut out);
+            continue;
+        }
+
+        let mut matched_key: Option<usize> = None;
+        for &key in SENSITIVE_KEY_NAMES {
+            if rest.len() >= key.len()
+                && rest.is_char_boundary(key.len())
+                && rest[..key.len()].eq_ignore_ascii_case(key)
+            {
+                let mut probe = i + key.len();
+                // Allow optional JSON closing quote (`\"`, `"`, `'`) after key name.
+                if probe + 1 < bytes.len() && bytes[probe] == b'\\' && bytes[probe + 1] == b'"' {
+                    probe += 2;
+                } else if probe < bytes.len() && matches!(bytes[probe], b'"' | b'\'') {
+                    probe += 1;
+                }
+                // Allow optional horizontal whitespace before `=` or `:`.
+                while probe < bytes.len() && matches!(bytes[probe], b' ' | b'\t') {
+                    probe += 1;
+                }
+                if probe < bytes.len() && matches!(bytes[probe], b'=' | b':') {
+                    matched_key = Some(probe + 1);
+                    break;
+                }
+            }
+        }
+        if let Some(after_sep) = matched_key {
+            out.push_str(&input[i..after_sep]);
+            i = after_sep;
+            // Preserve `"Authorization: <Scheme> "` prefix cleanly before redacting credentials.
+            let ws_start = i;
+            while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                i += 1;
+            }
+            out.push_str(&input[ws_start..i]);
+            let after_ws = &input[i..];
+            for scheme in ["bearer ", "basic ", "digest ", "token ", "apikey "] {
+                if after_ws.len() >= scheme.len()
+                    && after_ws.is_char_boundary(scheme.len())
+                    && after_ws[..scheme.len()].eq_ignore_ascii_case(scheme)
+                {
+                    out.push_str(&after_ws[..scheme.len()]);
+                    i += scheme.len();
+                    break;
+                }
+            }
+            i = redact_value_slice(bytes, i, &mut out);
+        } else if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn redact_value_slice(bytes: &[u8], mut i: usize, out: &mut String) -> usize {
+    // Skip optional spaces and opening quotes (including JSON-escaped `\"`) without corrupting JSON.
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+            out.push_str("\\\"");
+            i += 2;
+        } else if matches!(bytes[i], b' ' | b'\t' | b'"' | b'\'') {
+            out.push(bytes[i] as char);
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    let start = i;
+    while i < bytes.len() {
+        // Stop before JSON-escaped closing quote `\"` so JSON structure stays intact.
+        if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+            break;
+        }
+        if matches!(
+            bytes[i],
+            b' ' | b'\t' | b'\r' | b'\n' | b',' | b';' | b'"' | b'\'' | b')' | b'}' | b'&'
+        ) {
+            break;
+        }
+        i += 1;
+    }
+    if i > start {
+        out.push_str("[REDACTED]");
+    }
+    i
+}
+
 /// Single parsed admin audit receipt matching `americasm-server`'s `AdminAuditEntry` schema.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AuditReceipt {
     pub unix_secs: u64,
     pub actor: String,
+    pub role: String,
     pub action: String,
     pub target: String,
     pub detail: String,
@@ -28,12 +146,13 @@ pub struct AuditReceipt {
 impl AuditReceipt {
     pub fn to_json(&self) -> String {
         format!(
-            r#"{{"unix_secs":{},"actor":"{}","action":"{}","target":"{}","detail":"{}","source":"{}"}}"#,
+            r#"{{"unix_secs":{},"actor":"{}","role":"{}","action":"{}","target":"{}","detail":"{}","source":"{}"}}"#,
             self.unix_secs,
             escape_json_str(&self.actor),
+            escape_json_str(&self.role),
             escape_json_str(&self.action),
-            escape_json_str(&self.target),
-            escape_json_str(&self.detail),
+            escape_json_str(&redact_secrets(&self.target)),
+            escape_json_str(&redact_secrets(&self.detail)),
             escape_json_str(&self.source),
         )
     }
@@ -45,15 +164,17 @@ impl AuditReceipt {
         }
         let unix_secs = parse_json_u64(trimmed, "unix_secs").unwrap_or(0);
         let actor = parse_json_str(trimmed, "actor")?;
+        let role = parse_json_str(trimmed, "role").unwrap_or_else(|| "admin".to_owned());
         let action = parse_json_str(trimmed, "action")?;
         let target = parse_json_str(trimmed, "target").unwrap_or_default();
         let detail = parse_json_str(trimmed, "detail").unwrap_or_default();
         Some(Self {
             unix_secs,
             actor,
+            role,
             action,
-            target,
-            detail,
+            target: redact_secrets(&target),
+            detail: redact_secrets(&detail),
             source: source.to_owned(),
         })
     }
@@ -63,6 +184,7 @@ impl AuditReceipt {
 #[derive(Default)]
 pub struct AuditBuffer {
     panel_receipts: VecDeque<AuditReceipt>,
+    sequence: u64,
 }
 
 impl AuditBuffer {
@@ -71,20 +193,97 @@ impl AuditBuffer {
     }
 
     pub fn record(&mut self, action: &str, target: &str, detail: &str) {
+        self.record_as("americasm-webpanel", "superadmin", action, target, detail);
+    }
+
+    pub fn record_as(&mut self, actor: &str, role: &str, action: &str, target: &str, detail: &str) {
         let unix_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         while self.panel_receipts.len() >= MAX_PANEL_RECEIPTS {
             self.panel_receipts.pop_front();
         }
+        self.sequence = self.sequence.wrapping_add(1);
         self.panel_receipts.push_back(AuditReceipt {
             unix_secs,
-            actor: "americasm-webpanel".to_owned(),
+            actor: actor.to_owned(),
+            role: role.to_owned(),
             action: action.to_owned(),
-            target: target.to_owned(),
-            detail: detail.to_owned(),
+            target: redact_secrets(target),
+            detail: redact_secrets(detail),
             source: "webpanel".to_owned(),
         });
+    }
+
+    pub(crate) fn sequence(&self) -> u64 {
+        self.sequence
+    }
+
+    /// The panel dispatches one request at a time. Only annotate that request's own receipt.
+    pub(crate) fn finish_request(&mut self, before: u64, response: &[u8]) {
+        if self.sequence != before
+            && let Some(last) = self.panel_receipts.back_mut()
+            && let Some(status) = response.split(|&b| b == b' ').nth(1)
+            && let Ok(code) = std::str::from_utf8(status)
+        {
+            last.detail.push_str(&format!(" (HTTP {code})"));
+        }
+    }
+
+    /// Collects up to `limit` newest audit receipts from `audit_file` (if readable) plus panel memory,
+    /// optionally filtered by substring `query`, `action`, and `actor`.
+    pub fn collect_filtered(
+        &self,
+        audit_file: Option<&Path>,
+        upstream: Option<&str>,
+        limit: usize,
+        query: Option<&str>,
+        action: Option<&str>,
+        actor: Option<&str>,
+    ) -> Vec<AuditReceipt> {
+        let mut all = match upstream.and_then(parse_server_receipts) {
+            Some(mut entries) => {
+                let mut local = self
+                    .panel_receipts
+                    .iter()
+                    .rev()
+                    .cloned()
+                    .collect::<Vec<_>>();
+                entries.reverse();
+                local.extend(entries);
+                local.sort_by_key(|r| std::cmp::Reverse(r.unix_secs));
+                local
+            }
+            None => self.collect_recent(audit_file, limit.saturating_mul(2).max(100)),
+        };
+        let q_lc = query.map(|s| s.to_ascii_lowercase());
+        let act_lc = action.map(|s| s.to_ascii_lowercase());
+        let actor_lc = actor.map(|s| s.to_ascii_lowercase());
+        all.retain(|r| {
+            if let Some(ref a) = act_lc
+                && a != "all"
+                && !r.action.eq_ignore_ascii_case(a)
+            {
+                return false;
+            }
+            if let Some(ref ac) = actor_lc
+                && !r.actor.to_ascii_lowercase().contains(ac)
+            {
+                return false;
+            }
+            if let Some(ref q) = q_lc {
+                return r.actor.to_ascii_lowercase().contains(q)
+                    || r.role.to_ascii_lowercase().contains(q)
+                    || r.action.to_ascii_lowercase().contains(q)
+                    || r.target.to_ascii_lowercase().contains(q)
+                    || r.detail.to_ascii_lowercase().contains(q);
+            }
+            true
+        });
+        if all.len() > limit {
+            all.truncate(limit);
+        }
+        all
     }
 
     /// Collects up to `limit` newest audit receipts from `audit_file` (if readable) plus panel memory.
@@ -102,6 +301,38 @@ impl AuditBuffer {
         }
         all
     }
+}
+
+/// The server returns a flat array of the same records it writes to JSONL.
+fn parse_server_receipts(body: &str) -> Option<Vec<AuditReceipt>> {
+    let mut rest = body.trim().strip_prefix('[')?.strip_suffix(']')?.trim();
+    let mut rows = Vec::new();
+    while !rest.is_empty() {
+        let mut quoted = false;
+        let mut escape = false;
+        let end = rest.bytes().position(|b| {
+            if escape {
+                escape = false;
+            } else if b == b'\\' && quoted {
+                escape = true;
+            } else if b == b'"' {
+                quoted = !quoted;
+            } else if b == b'}' && !quoted {
+                return true;
+            }
+            false
+        })?;
+        let mut row = AuditReceipt::from_jsonl_line(&rest[..=end], "server")?;
+        if row.action == "console" {
+            row.detail = "console command".to_owned();
+        }
+        rows.push(row);
+        rest = rest[end + 1..].trim_start();
+        if !rest.is_empty() {
+            rest = rest.strip_prefix(',')?.trim_start();
+        }
+    }
+    Some(rows)
 }
 
 /// Encodes audit receipts as a JSON array.

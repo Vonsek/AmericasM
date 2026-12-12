@@ -1302,3 +1302,6 @@ fn timed_bans_preserve_the_servers_minutes_contract_and_reject_bad_intervals() {
         assert_eq!(request(field).0, 400, "{field}");
     }
 }
+
+#[path = "panel/roles.rs"]
+mod roles;

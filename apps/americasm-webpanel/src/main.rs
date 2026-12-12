@@ -43,6 +43,10 @@ struct Cli {
     #[arg(long)]
     panel_token_file: Option<PathBuf>,
 
+    /// Private file for named panel accounts. Without this option named accounts last until exit.
+    #[arg(long)]
+    accounts_file: Option<PathBuf>,
+
     /// Optional `americasm-masterlist` URL for Server Browser status & link.
     #[arg(long)]
     masterlist_url: Option<String>,
@@ -104,6 +108,7 @@ fn main() -> Result<()> {
     let mut cfg = WebPanelConfig::new(cli.api_url, api_token);
     cfg.bind = cli.bind;
     cfg.panel_token = panel_token;
+    cfg.accounts_file = cli.accounts_file;
     cfg.masterlist_url = cli.masterlist_url;
     cfg.audit_log_path = Some(cli.audit_log);
 
