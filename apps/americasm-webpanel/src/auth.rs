@@ -4,8 +4,70 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read};
 use std::net::IpAddr;
-use std::path::Path;
-use std::time::{Duration, Instant};
+use std::path::{Path, PathBuf};
+
+mod accounts;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Role-Based Access Control (RBAC) tier for multi-admin web panel accounts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum AdminRole {
+    Viewer = 1,
+    Moderator = 2,
+    Admin = 3,
+    Superadmin = 4,
+}
+
+impl AdminRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Viewer => "viewer",
+            Self::Moderator => "moderator",
+            Self::Admin => "admin",
+            Self::Superadmin => "superadmin",
+        }
+    }
+
+    pub fn parse_role(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "viewer" => Some(Self::Viewer),
+            "moderator" | "mod" => Some(Self::Moderator),
+            "admin" => Some(Self::Admin),
+            "superadmin" | "owner" => Some(Self::Superadmin),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` if `self` meets or exceeds the `required` RBAC tier.
+    #[inline]
+    pub fn allows(self, required: Self) -> bool {
+        self >= required
+    }
+}
+
+/// Authenticated admin identity attached to a Bearer token or HttpOnly session cookie.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminIdentity {
+    pub username: String,
+    pub role: AdminRole,
+}
+
+/// Public (non-secret) view of a configured admin account.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminAccountInfo {
+    pub username: String,
+    pub role: AdminRole,
+    pub created_unix_secs: u64,
+    pub builtin: bool,
+}
+
+#[derive(Clone)]
+struct AdminAccountRecord {
+    username: String,
+    role: AdminRole,
+    token_hash: [u8; 32],
+    created_unix_secs: u64,
+}
 
 /// Maximum secret token file size read by `--api-token-file` / `--panel-token-file`.
 const MAX_TOKEN_FILE_BYTES: u64 = 4_096;
@@ -185,6 +247,8 @@ fn bucket_ip(ip: IpAddr) -> IpAddr {
 /// Manages constant-time Bearer token validation, HttpOnly session cookies, and IP rate limits.
 pub struct AuthManager {
     token_hash: [u8; 32],
+    accounts: Vec<AdminAccountRecord>,
+    accounts_path: Option<PathBuf>,
     sessions: Vec<SessionRecord>,
     api_buckets: HashMap<IpAddr, TokenBucket>,
     auth_fail_buckets: HashMap<IpAddr, TokenBucket>,
@@ -193,6 +257,7 @@ pub struct AuthManager {
 
 struct SessionRecord {
     token_hash: [u8; 32],
+    identity: AdminIdentity,
     expires_at: Instant,
 }
 
@@ -204,11 +269,157 @@ impl AuthManager {
     pub fn with_capacity(panel_token: &str, max_tracked_ips: usize) -> Self {
         Self {
             token_hash: hash_token(panel_token),
+            accounts: Vec::new(),
+            accounts_path: None,
             sessions: Vec::new(),
             api_buckets: HashMap::new(),
             auth_fail_buckets: HashMap::new(),
             max_tracked_ips: max_tracked_ips.max(1),
         }
+    }
+
+    /// Load a single panel's account store before accepting connections.
+    pub fn use_accounts_file(&mut self, path: &Path) -> io::Result<()> {
+        self.accounts = accounts::load(path, &self.token_hash)?;
+        self.accounts_path = Some(path.to_owned());
+        self.sessions.clear();
+        Ok(())
+    }
+
+    fn commit_accounts(
+        &mut self,
+        next: Vec<AdminAccountRecord>,
+        changed: &str,
+    ) -> Result<(), &'static str> {
+        if let Some(path) = &self.accounts_path {
+            accounts::save(path, &next).map_err(|_| "could not save panel accounts")?;
+        }
+        self.accounts = next;
+        self.sessions.retain(|s| s.identity.username != changed);
+        Ok(())
+    }
+
+    /// Keep the previous identity and sessions intact if persistence fails.
+    pub fn upsert_account(
+        &mut self,
+        username: &str,
+        role: AdminRole,
+        token: &str,
+    ) -> Result<AdminAccountInfo, &'static str> {
+        let norm = username.trim().to_ascii_lowercase();
+        if !accounts::valid_name(&norm) {
+            return Err("invalid or reserved username");
+        }
+        let tok = token.trim();
+        if !(16..=256).contains(&tok.len()) || !tok.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err("account token must be 16..=256 visible ASCII characters");
+        }
+        let hash = hash_token(tok);
+        if ct_eq_32(&self.token_hash, &hash)
+            || self
+                .accounts
+                .iter()
+                .any(|a| a.username != norm && ct_eq_32(&a.token_hash, &hash))
+        {
+            return Err("account token must be unique");
+        }
+        let mut next = self.accounts.clone();
+        let created_unix_secs = if let Some(existing) = next.iter_mut().find(|a| a.username == norm)
+        {
+            existing.role = role;
+            existing.token_hash = hash;
+            existing.created_unix_secs
+        } else {
+            if next.len() >= accounts::MAX_ACCOUNTS {
+                return Err("maximum 64 admin accounts reached");
+            }
+            let created_unix_secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            next.push(AdminAccountRecord {
+                username: norm.clone(),
+                role,
+                token_hash: hash,
+                created_unix_secs,
+            });
+            created_unix_secs
+        };
+        self.commit_accounts(next, &norm)?;
+        Ok(AdminAccountInfo {
+            username: norm,
+            role,
+            created_unix_secs,
+            builtin: false,
+        })
+    }
+
+    pub fn delete_account(&mut self, username: &str) -> Result<bool, &'static str> {
+        let norm = username.trim().to_ascii_lowercase();
+        let mut next = self.accounts.clone();
+        next.retain(|a| a.username != norm);
+        if next.len() == self.accounts.len() {
+            return Ok(false);
+        }
+        self.commit_accounts(next, &norm)?;
+        Ok(true)
+    }
+
+    /// Lists all admin accounts (including built-in `owner` superadmin) with zero secrets.
+    pub fn list_accounts(&self) -> Vec<AdminAccountInfo> {
+        let mut out = Vec::with_capacity(self.accounts.len() + 1);
+        out.push(AdminAccountInfo {
+            username: "owner".to_owned(),
+            role: AdminRole::Superadmin,
+            created_unix_secs: 0,
+            builtin: true,
+        });
+        for a in &self.accounts {
+            out.push(AdminAccountInfo {
+                username: a.username.clone(),
+                role: a.role,
+                created_unix_secs: a.created_unix_secs,
+                builtin: false,
+            });
+        }
+        out
+    }
+
+    /// Constant-time authentication against built-in owner token and all RBAC accounts.
+    pub fn authenticate_credentials(
+        &self,
+        username: Option<&str>,
+        candidate_token: &str,
+    ) -> Option<AdminIdentity> {
+        if candidate_token.is_empty() {
+            return None;
+        }
+        let cand_hash = hash_token(candidate_token);
+        let req_user = username
+            .map(|u| u.trim().to_ascii_lowercase())
+            .filter(|u| !u.is_empty());
+
+        let mut matched: Option<AdminIdentity> = None;
+        let owner_match = ct_eq_32(&self.token_hash, &cand_hash);
+        if owner_match
+            && req_user
+                .as_deref()
+                .is_none_or(|u| u == "owner" || u == "superadmin")
+        {
+            matched = Some(AdminIdentity {
+                username: "owner".to_owned(),
+                role: AdminRole::Superadmin,
+            });
+        }
+        for acc in &self.accounts {
+            let tok_ok = ct_eq_32(&acc.token_hash, &cand_hash);
+            if tok_ok && req_user.as_deref().is_none_or(|u| u == acc.username) {
+                matched = Some(AdminIdentity {
+                    username: acc.username.clone(),
+                    role: acc.role,
+                });
+            }
+        }
+        matched
     }
 
     /// Checks general per-IP request rate limit (burst 60, 20 req/s), failing closed if all
@@ -275,7 +486,25 @@ impl AuthManager {
 
     /// Verifies a candidate panel/API token in constant time.
     pub fn verify_panel_token(&self, candidate: &str) -> bool {
-        verify_token_hash_ct(&self.token_hash, candidate)
+        self.authenticate_credentials(None, candidate).is_some()
+    }
+
+    /// Resolves either an `Authorization: Bearer <token>` header or a valid `cta_session` cookie
+    /// into an authenticated [`AdminIdentity`] with its RBAC role.
+    pub fn authenticate_request(
+        &mut self,
+        bearer: Option<&str>,
+        session_cookie: Option<&str>,
+        now: Instant,
+    ) -> Option<AdminIdentity> {
+        // An explicitly supplied credential takes precedence over ambient cookies.
+        if let Some(tok) = bearer {
+            return self.authenticate_credentials(None, tok);
+        }
+        if let Some(sess) = session_cookie {
+            return self.verify_session_identity(sess, now);
+        }
+        None
     }
 
     /// Verifies either an `Authorization: Bearer <token>` header or a valid `cta_session` cookie.
@@ -285,19 +514,23 @@ impl AuthManager {
         session_cookie: Option<&str>,
         now: Instant,
     ) -> bool {
-        if let Some(tok) = bearer
-            && verify_token_hash_ct(&self.token_hash, tok)
-        {
-            return true;
-        }
-        if let Some(sess) = session_cookie {
-            return self.verify_session(sess, now);
-        }
-        false
+        self.authenticate_request(bearer, session_cookie, now)
+            .is_some()
     }
 
-    /// Issues a new cryptographically random 256-bit hex session token.
+    /// Issues a new cryptographically random 256-bit hex session token for the built-in `owner` superadmin.
     pub fn create_session(&mut self, now: Instant) -> Option<String> {
+        self.create_session_for(
+            AdminIdentity {
+                username: "owner".to_owned(),
+                role: AdminRole::Superadmin,
+            },
+            now,
+        )
+    }
+
+    /// Issues a new cryptographically random 256-bit hex session token bound to `identity`.
+    pub fn create_session_for(&mut self, identity: AdminIdentity, now: Instant) -> Option<String> {
         self.prune_expired_sessions(now);
         let mut raw = [0u8; 32];
         getrandom::fill(&mut raw).ok()?;
@@ -308,26 +541,36 @@ impl AuthManager {
         }
         self.sessions.push(SessionRecord {
             token_hash,
+            identity,
             expires_at: now + SESSION_TTL,
         });
         Some(token)
     }
 
-    /// Constant-time check across all active non-expired sessions.
-    pub fn verify_session(&mut self, candidate: &str, now: Instant) -> bool {
+    /// Constant-time check across all active non-expired sessions, returning the bound identity.
+    pub fn verify_session_identity(
+        &mut self,
+        candidate: &str,
+        now: Instant,
+    ) -> Option<AdminIdentity> {
         self.prune_expired_sessions(now);
         if candidate.is_empty() {
-            return false;
+            return None;
         }
         let cand_hash = hash_token(candidate);
         // Check every active slot without short-circuiting on first match.
-        let mut matched = false;
+        let mut matched: Option<AdminIdentity> = None;
         for rec in &self.sessions {
             if ct_eq_32(&rec.token_hash, &cand_hash) {
-                matched = true;
+                matched = Some(rec.identity.clone());
             }
         }
         matched
+    }
+
+    /// Constant-time check across all active non-expired sessions.
+    pub fn verify_session(&mut self, candidate: &str, now: Instant) -> bool {
+        self.verify_session_identity(candidate, now).is_some()
     }
 
     /// Revokes a session cookie if present.

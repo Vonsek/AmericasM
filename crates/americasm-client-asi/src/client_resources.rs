@@ -294,6 +294,8 @@ pub struct ClientResourceManager {
     cache_dir: PathBuf,
     profile: ServerProfile,
     generation: u64,
+    // A newer worker job replaces the previous one, even if it targeted another resource.
+    pending_sync: BTreeSet<String>,
     sync_job_tx: Option<Sender<SyncJob>>,
     sync_rx: Option<Receiver<SyncBatchResult>>,
     syncing: bool,
@@ -344,6 +346,7 @@ impl ClientResourceManager {
             cache_dir: PathBuf::new(),
             profile: ServerProfile::default(),
             generation: 0,
+            pending_sync: BTreeSet::new(),
             sync_job_tx: None,
             sync_rx: None,
             syncing: false,
@@ -665,6 +668,8 @@ impl ClientResourceManager {
                 .iter()
                 .any(|r| r == resource);
         if was_tracked {
+            self.pending_sync.remove(resource);
+            self.failed_resources.remove(resource);
             self.unload_resource(resource);
             crate::diag_log::log("resource_stopped_live", &format!("resource={resource}"));
         }
@@ -672,8 +677,7 @@ impl ClientResourceManager {
     }
 
     /// Handles a server-originated `cta:resource_hot_reload` event by unloading ONLY `resource`
-    /// and queueing a targeted BLAKE3 delta sync for that single resource (leaving all other
-    /// running resources, VMs, blips, markers, and NUI frames untouched, with zero disconnect!).
+    /// and queueing it alongside any pending downloads. Other running VMs stay live.
     pub fn handle_resource_hot_reload(
         &mut self,
         resource: &str,
@@ -682,32 +686,19 @@ impl ClientResourceManager {
         let Some(files) = auth_manifests.get(resource) else {
             return false;
         };
-        if self.active_bundles.contains_key(resource) {
-            self.unload_resource(resource);
-        }
-        self.last_auth_manifest
-            .insert(resource.to_owned(), files.clone());
         let Some(asset_addr) = self.asset_http_addr else {
             return false;
         };
         if self.cache_dir.as_os_str().is_empty() {
             return false;
         }
-        let mut target_map = AuthenticatedManifestMap::new();
-        target_map.insert(resource.to_owned(), files.clone());
-        self.generation = self.generation.wrapping_add(1);
-        let job = SyncJob {
-            asset_addr,
-            cache_dir: self.cache_dir.clone(),
-            profile: self.profile,
-            generation: self.generation,
-            auth_manifests: target_map,
-            keep_hashes: bundle_file_hashes(self.active_bundles.values()),
-        };
-        if let Some(tx) = self.ensure_sync_worker()
-            && tx.send(job).is_ok()
-        {
-            self.syncing = true;
+        if self.active_bundles.contains_key(resource) {
+            self.unload_resource(resource);
+        }
+        self.last_auth_manifest
+            .insert(resource.to_owned(), files.clone());
+        self.pending_sync.insert(resource.to_owned());
+        if self.queue_pending_sync(asset_addr) {
             crate::diag_log::log(
                 "resource_hot_reload_start",
                 &format!("resource={resource} files={}", files.len()),
@@ -813,51 +804,65 @@ impl ClientResourceManager {
             .cloned()
             .collect();
         for name in removed {
-            self.last_auth_manifest.remove(&name);
-            self.unload_resource(&name);
+            self.handle_resource_stopped(&name);
         }
         if auth_manifests.is_empty() || auth_manifests == &self.last_auth_manifest {
             return;
         }
         // 2. Compute strictly the changed/new resources so unchanged VMs & NUI frames stay live!
-        let mut delta_manifests = AuthenticatedManifestMap::new();
+        let mut changed = false;
         for (name, files) in auth_manifests {
             let unchanged = self.last_auth_manifest.get(name) == Some(files)
                 && self.active_bundles.contains_key(name);
             if !unchanged {
-                delta_manifests.insert(name.clone(), files.clone());
+                self.pending_sync.insert(name.clone());
+                changed = true;
             }
         }
         self.last_auth_manifest = auth_manifests.clone();
-        if delta_manifests.is_empty() {
-            return;
+        if changed && self.queue_pending_sync(asset_addr) {
+            crate::diag_log::log(
+                "resource_sync_start",
+                &format!(
+                    "resources={} total={} asset_http={asset_addr}",
+                    self.pending_sync.len(),
+                    auth_manifests.len()
+                ),
+            );
         }
+    }
+
+    fn queue_pending_sync(&mut self, asset_addr: SocketAddr) -> bool {
+        // Only the newest generation can be applied. Carry forward unapplied resources
+        // using the current authenticated files, never a superseded manifest.
+        let auth_manifests = self
+            .pending_sync
+            .iter()
+            .filter_map(|name| {
+                self.last_auth_manifest
+                    .get(name)
+                    .map(|files| (name.clone(), files.clone()))
+            })
+            .collect();
         self.generation = self.generation.wrapping_add(1);
         let job = SyncJob {
             asset_addr,
             cache_dir: self.cache_dir.clone(),
             profile: self.profile,
             generation: self.generation,
-            auth_manifests: delta_manifests.clone(),
+            auth_manifests,
             keep_hashes: bundle_file_hashes(self.active_bundles.values()),
         };
         if let Some(tx) = self.ensure_sync_worker()
             && tx.send(job).is_ok()
         {
             self.syncing = true;
-            crate::diag_log::log(
-                "resource_sync_start",
-                &format!(
-                    "resources={} total={} asset_http={asset_addr}",
-                    delta_manifests.len(),
-                    auth_manifests.len()
-                ),
-            );
-            return;
+            return true;
         }
         self.sync_job_tx = None;
         self.sync_rx = None;
         self.syncing = false;
+        false
     }
 
     fn ensure_sync_worker(&mut self) -> Option<&Sender<SyncJob>> {
@@ -899,6 +904,7 @@ impl ClientResourceManager {
     }
 
     pub fn unload_all(&mut self) {
+        self.pending_sync.clear();
         self.generation = self.generation.wrapping_add(1);
         self.syncing = false;
         let _ = self
@@ -951,6 +957,7 @@ impl ClientResourceManager {
             self.syncing = false;
         }
         if let Some(batch) = completed {
+            self.pending_sync.clear();
             self.apply_sync_batch(batch);
         }
 
@@ -1119,27 +1126,21 @@ impl ClientResourceManager {
         let mut loaded_names = Vec::new();
         for bundle in batch.bundles {
             let name = bundle.name().to_owned();
-            let valid = {
-                let expected_auth = if self.last_auth_manifest.is_empty() {
-                    &batch.verified_auth
-                } else {
-                    &self.last_auth_manifest
-                };
-                bundle
-                    .files
-                    .iter()
-                    .chain(bundle.resolved_imports.iter())
-                    .all(|(rel, idx)| {
-                        expected_auth
-                            .get(&name)
-                            .and_then(|files| files.get(rel))
-                            .is_some_and(|&(exp_hash, exp_size)| {
-                                exp_size == idx.size_bytes
-                                    && blake3::Hash::from_bytes(exp_hash).to_hex().as_str()
-                                        == idx.blake3_hex
-                            })
-                    })
+            // Stop can arrive while a batch is downloading, even for its last resource.
+            let Some(expected) = self.last_auth_manifest.get(&name) else {
+                continue;
             };
+            let valid = bundle
+                .files
+                .iter()
+                .chain(bundle.resolved_imports.iter())
+                .all(|(rel, idx)| {
+                    expected.get(rel).is_some_and(|&(exp_hash, exp_size)| {
+                        exp_size == idx.size_bytes
+                            && blake3::Hash::from_bytes(exp_hash).to_hex().as_str()
+                                == idx.blake3_hex
+                    })
+                });
             if !valid {
                 continue;
             }
@@ -1151,6 +1152,9 @@ impl ClientResourceManager {
             }
         }
         for name in batch.verified_auth.keys() {
+            if !self.last_auth_manifest.contains_key(name) {
+                continue;
+            }
             if self.active_bundles.contains_key(name) {
                 self.failed_resources.remove(name);
             } else if let Some(why) = failed.remove(name) {
@@ -2656,6 +2660,73 @@ mod audit_sync_tests {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos())
         ))
+    }
+
+    // Use the real cache, job and VM paths. Hold the worker channels so the two
+    // restarts always arrive before the first result can be applied.
+    fn overlapping_reloads(stop_all: bool) -> Vec<String> {
+        let root = unique_dir("reload");
+        let cache_dir = root.join("resource-cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let mut manager = ClientResourceManager::new();
+        manager.cache_dir = cache_dir.clone();
+        manager.asset_http_addr = Some("127.0.0.1:1".parse().unwrap());
+        let (jobs, queued) = mpsc::channel();
+        let (results, done) = mpsc::channel();
+        manager.sync_job_tx = Some(jobs);
+        manager.sync_rx = Some(done);
+
+        let lua = b"RegisterCommand(GetCurrentResourceName(), function() end, false)";
+        let hash = blake3::hash(lua);
+        ResourceCacheStore::open(&cache_dir, vfs_budget_bytes(ServerProfile::default()))
+            .unwrap()
+            .put_verified(&hash.to_hex(), lua)
+            .unwrap();
+        let files = BTreeMap::from([(
+            "client.lua".to_owned(),
+            (*hash.as_bytes(), lua.len() as u64),
+        )]);
+        let auth = BTreeMap::from([("one".to_owned(), files.clone()), ("two".to_owned(), files)]);
+        for name in auth.keys() {
+            assert!(manager.handle_resource_hot_reload(name, &auth));
+        }
+        let job = queued.try_iter().last().unwrap();
+        let batch = run_sync_job(
+            job.asset_addr,
+            job.cache_dir,
+            job.profile,
+            job.generation,
+            job.auth_manifests,
+            job.keep_hashes,
+        );
+        assert!(batch.errors.is_empty(), "{:?}", batch.errors);
+        if stop_all {
+            for name in auth.keys() {
+                assert!(manager.handle_resource_stopped(name));
+            }
+        }
+        results.send(batch).unwrap();
+        manager.poll_and_tick(
+            Instant::now(),
+            BTreeMap::new(),
+            &StateBagStore::default(),
+            &[],
+            None,
+        );
+        let names = manager.active_bundles.keys().cloned().collect();
+        drop(manager);
+        std::fs::remove_dir_all(root).unwrap();
+        names
+    }
+
+    #[test]
+    fn overlapping_reloads_keep_both_resources_running() {
+        assert_eq!(overlapping_reloads(false), ["one", "two"]);
+    }
+
+    #[test]
+    fn overlapping_reloads_cannot_restart_a_stopped_resource() {
+        assert!(overlapping_reloads(true).is_empty());
     }
 
     #[test]
