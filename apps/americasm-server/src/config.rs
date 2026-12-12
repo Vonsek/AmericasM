@@ -268,7 +268,7 @@ enable_voice = true
 # Directory containing modular Lua 5.4 resource packages.
 resources_dir = "resources"
 
-# Toggle any of the 21 bundled Lua 5.4 scripts by adding/removing names below
+# Toggle any of the bundled Lua 5.4 scripts by adding/removing names below
 # (or list scripts to skip inside disabled_resources).
 enabled_resources = [
     "americasm-lib",
@@ -1563,8 +1563,12 @@ pub struct ServerConfig {
     pub enable_economy: bool,
     /// Enable 48 kHz proximity/radio voice routing (`true` by default).
     pub enable_voice: bool,
-    /// Explicit list of enabled Lua 5.4 resources from `server.toml` (empty = auto-discover all).
+    /// Explicit list of enabled Lua 5.4 resources from `server.toml` (empty = auto-discover all,
+    /// unless [`Self::enabled_resources_explicit`] says the empty list was written on purpose).
     pub enabled_resources: Vec<String>,
+    /// `true` when `server.toml` set `enabled_resources` itself. An explicit `enabled_resources = []`
+    /// (the `blank-sandbox` preset) means "no resources", not "every folder in resources_dir".
+    pub enabled_resources_explicit: bool,
     /// List of Lua 5.4 resources explicitly disabled in `server.toml`.
     pub disabled_resources: Vec<String>,
     /// Persistent ACE principal inheritance links (`(child, parent)`) from `[ace].principals` / `add_principal`.
@@ -1745,6 +1749,7 @@ impl Default for ServerConfig {
             enable_economy: true,
             enable_voice: true,
             enabled_resources: Vec::new(),
+            enabled_resources_explicit: false,
             disabled_resources: Vec::new(),
             ace_principals: Vec::new(),
             ace_rules: Vec::new(),
@@ -2232,6 +2237,7 @@ impl ServerConfig {
                 // Modular Lua 5.4 script toggles
                 "enabled_resources" => {
                     saw_enabled_resources = true;
+                    cfg.enabled_resources_explicit = true;
                     cfg.enabled_resources = parse_string_list(val);
                 }
                 "disabled_resources" => {
@@ -2767,6 +2773,9 @@ impl ServerConfig {
     /// Discovers modular resource package directories under `resources_dir`,
     /// honoring `enabled_resources` and `disabled_resources` when configured.
     pub fn discover_resources(&self) -> Vec<String> {
+        if self.enabled_resources_explicit && self.enabled_resources.is_empty() {
+            return Vec::new();
+        }
         let Ok(entries) = fs::read_dir(&self.resources_dir) else {
             return Vec::new();
         };
@@ -3033,6 +3042,50 @@ fn parse_bool(s: &str) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `blank-sandbox` writes `enabled_resources = []`. That must mean "start nothing", even when
+    /// resources_dir is full of folders, and the example must list exactly the bundled set.
+    #[test]
+    fn explicit_empty_resource_list_discovers_nothing() {
+        let tmp = std::env::temp_dir().join(format!("am-blank-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        for name in ["americasm-chat", "americasm-shops"] {
+            fs::create_dir_all(tmp.join(name)).unwrap();
+        }
+        let dir = tmp.display().to_string().replace('\\', "/");
+
+        let blank = ServerConfig::parse_toml(&format!(
+            "[resources]\nresources_dir = \"{dir}\"\nenabled_resources = []\n"
+        ));
+        assert!(blank.enabled_resources_explicit);
+        assert!(blank.ensured_resources.is_empty());
+        assert!(blank.discover_resources().is_empty());
+
+        let one = ServerConfig::parse_toml(&format!(
+            "[resources]\nresources_dir = \"{dir}\"\nenabled_resources = [\"americasm-chat\"]\n"
+        ));
+        assert_eq!(one.discover_resources(), vec!["americasm-chat".to_owned()]);
+
+        // No list at all keeps the old behaviour: every folder is offered.
+        let mut omitted = ServerConfig::default();
+        omitted.resources_dir = tmp.clone();
+        assert!(!omitted.enabled_resources_explicit);
+        assert_eq!(omitted.discover_resources().len(), 2);
+
+        let example = ServerConfig::parse_toml(DEFAULT_SERVER_TOML);
+        let mut listed = example.enabled_resources.clone();
+        let mut bundled: Vec<String> = ALL_BUNDLED_RESOURCES
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        listed.sort();
+        bundled.sort();
+        assert_eq!(
+            listed, bundled,
+            "server.example.toml must list every bundled resource"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
 
     #[test]
     fn characters_section_parses_and_saves() {

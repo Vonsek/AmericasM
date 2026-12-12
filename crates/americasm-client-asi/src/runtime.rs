@@ -4174,7 +4174,7 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
     {
         rt.entered_world_notified = true;
         if crate::overlay_d3d12::is_overlay_active() {
-            crate::overlay_d3d12::notify_loading_stage(LoadingStage::EnteringLeonida);
+            crate::overlay_d3d12::notify_loading_stage(LoadingStage::EnteringWorld);
             crate::overlay_d3d12::notify_entered_world();
             let sum = rt.transport.summary();
             let peers = rt

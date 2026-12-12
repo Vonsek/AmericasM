@@ -4698,6 +4698,12 @@ fn loading_screen_failure_panel_offers_retry_and_join_anyway() {
     ui.set_loading_resource_progress(5, 5);
     assert_eq!(ui.loading_stage, LoadingStage::LoadingWorld);
     assert_eq!(LoadingStage::LoadingWorld.label(), "5/6  Loading the world");
+    // The last step names no place: AmericasM runs any server and gamemode.
+    for stage in LoadingStage::ALL {
+        assert!(!stage.label().contains("Leonida"), "{:?}", stage);
+        assert!(!stage.short_label().contains("Leonida"), "{:?}", stage);
+    }
+    assert_eq!(LoadingStage::EnteringWorld.label(), "6/6  Entering the world");
 }
 
 /// The Creator's game characters: browser list (group, search, server rules), a game character

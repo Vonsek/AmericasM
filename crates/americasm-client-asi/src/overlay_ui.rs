@@ -137,7 +137,7 @@ impl BrowserTab {
 
 /// The six steps of joining a server, as the loading screen lists them:
 /// `Resolving -> Connecting -> Authenticating -> Loading resources (X of Y) -> Loading the world
-/// -> Entering Leonida`.
+/// -> Entering the world`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum LoadingStage {
     Resolving = 1,
@@ -145,7 +145,7 @@ pub enum LoadingStage {
     Authenticating = 3,
     SyncingResources = 4,
     LoadingWorld = 5,
-    EnteringLeonida = 6,
+    EnteringWorld = 6,
 }
 
 impl LoadingStage {
@@ -155,7 +155,7 @@ impl LoadingStage {
         Self::Authenticating,
         Self::SyncingResources,
         Self::LoadingWorld,
-        Self::EnteringLeonida,
+        Self::EnteringWorld,
     ];
 
     pub const fn step_index(self) -> u8 {
@@ -169,7 +169,7 @@ impl LoadingStage {
             Self::Authenticating => "Signing in",
             Self::SyncingResources => "Loading resources",
             Self::LoadingWorld => "Loading the world",
-            Self::EnteringLeonida => "Entering Leonida",
+            Self::EnteringWorld => "Entering the world",
         }
     }
 
@@ -180,7 +180,7 @@ impl LoadingStage {
             Self::Authenticating => "3/6  Signing in",
             Self::SyncingResources => "4/6  Loading resources",
             Self::LoadingWorld => "5/6  Loading the world",
-            Self::EnteringLeonida => "6/6  Entering Leonida",
+            Self::EnteringWorld => "6/6  Entering the world",
         }
     }
 
@@ -204,7 +204,7 @@ impl LoadingStage {
             Self::Authenticating => 22,
             Self::SyncingResources => 26,
             Self::LoadingWorld => 82,
-            Self::EnteringLeonida => 100,
+            Self::EnteringWorld => 100,
         }
     }
 
@@ -6673,7 +6673,7 @@ impl StandaloneOverlayUi {
                     )
                 }),
             ),
-            LoadingStage::EnteringLeonida => (
+            LoadingStage::EnteringWorld => (
                 Some(("Placing your character".to_owned(), COL_TEXT_PRIMARY)),
                 None,
             ),

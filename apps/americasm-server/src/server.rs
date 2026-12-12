@@ -4205,7 +4205,13 @@ impl Server {
                     && let Ok(v) = vis_str.parse::<ServerVisibility>()
                 {
                     self.config.visibility = v;
-                    self.config.whitelist_only = v == ServerVisibility::PublicWhitelisted;
+                    // Visibility decides listing; the whitelist decides who may join. A change of
+                    // listing never opens a whitelisted server: only "public-whitelisted" turns
+                    // the whitelist on, everything else keeps it as it was. The current value is
+                    // still written so a restart reads back the same access rule.
+                    if v == ServerVisibility::PublicWhitelisted {
+                        self.config.whitelist_only = true;
+                    }
                     toml_updates.push(("visibility", &["visibility"][..], format!("\"{v}\"")));
                     toml_updates.push((
                         "visibility",
@@ -14201,9 +14207,50 @@ fn player_facing_disconnect_reason(reason: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// The setup wizard's visibility edit must never turn the whitelist off: "private" only
+    /// unlists the server, it does not let strangers in.
+    #[test]
+    fn setup_visibility_change_keeps_whitelist() {
+        use super::{Server, ServerConfig};
+        use crate::admin_http::{AdminApiRequest, SetupWizardPatch};
+        let mut server = Server::bind(ServerConfig {
+            bind: "127.0.0.1:0".to_owned(),
+            whitelist_only: true,
+            ..ServerConfig::default()
+        })
+        .expect("bind server");
+        for (vis, want) in [
+            ("private", true),
+            ("public", true),
+            ("private", true),
+            ("public-whitelisted", true),
+            ("private", true),
+        ] {
+            let (status, body) = server.handle_admin_api_request(AdminApiRequest::SaveSetup {
+                patch: SetupWizardPatch {
+                    visibility: Some(vis.to_owned()),
+                    ..SetupWizardPatch::default()
+                },
+            });
+            assert_eq!(status, 200, "{body}");
+            assert_eq!(server.is_whitelist_only(), want, "after visibility={vis}");
+        }
+        // Turning the whitelist off is its own, deliberate action.
+        server.set_whitelist_only(false);
+        let _ = server.handle_admin_api_request(AdminApiRequest::SaveSetup {
+            patch: SetupWizardPatch {
+                visibility: Some("public-whitelisted".to_owned()),
+                ..SetupWizardPatch::default()
+            },
+        });
+        assert!(server.is_whitelist_only());
+        server.shutdown();
+    }
+
     #[test]
     fn vehicle_updates_pair_with_their_frame_and_stamp_from_motion() {
         use super::{same_vehicle_frame, stamp_from_motion};
+
         // Same frame: identical position (allowing float noise); the next frame of a moving car
         // is never mistaken for it.
         assert!(same_vehicle_frame([10.0, 5.0, 1.0], [10.01, 5.0, 1.0]));
