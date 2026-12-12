@@ -586,3 +586,50 @@ fn live_audit_combines_panel_identity_and_upstream_outcome_without_exposing_cons
     assert!(!filtered.contains("admin_http"));
     assert!(filtered.contains("HTTP 409"));
 }
+
+#[test]
+fn panel_markup_has_mobile_navigation_and_avoids_inline_script_sinks() {
+    use americasm_webpanel::{APP_JS, INDEX_HTML, STYLE_CSS};
+    assert!(
+        !STYLE_CSS.to_ascii_lowercase().contains("gradient("),
+        "style.css must have ZERO CSS gradient( calls (Flat Industrial Design #2)"
+    );
+    assert!(
+        STYLE_CSS.contains("@media (max-width: 820px)"),
+        "style.css must contain responsive phone/tablet media query"
+    );
+    assert!(
+        INDEX_HTML.contains("mobile-nav-toggle")
+            && INDEX_HTML.contains("view-schedule")
+            && INDEX_HTML.contains("view-admins"),
+        "index.html must include responsive mobile nav and txAdmin views"
+    );
+    for sink in [
+        "innerHTML",
+        "outerHTML",
+        "insertAdjacentHTML",
+        "document.write",
+        "eval(",
+        "new Function",
+        "onclick=",
+        "onerror=",
+        "onload=",
+    ] {
+        assert!(!APP_JS.contains(sink), "app.js must not contain '{sink}'");
+        assert!(
+            !INDEX_HTML.contains(sink),
+            "index.html must not contain '{sink}'"
+        );
+    }
+}
+
+#[test]
+fn panel_does_not_claim_a_healthy_supervisor_or_active_policy_before_loading() {
+    use americasm_webpanel::{APP_JS, INDEX_HTML};
+    for id in ["schedule-status-badge", "supervisor-status-badge"] {
+        let start = INDEX_HTML.split_once(&format!("id=\"{id}\"")).unwrap().1;
+        assert!(start.split_once("</span>").unwrap().0.contains("Unknown"));
+    }
+    assert!(APP_JS.contains("Player history unavailable"));
+    assert!(APP_JS.contains("control.disabled = !available"));
+}

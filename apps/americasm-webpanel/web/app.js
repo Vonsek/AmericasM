@@ -10,9 +10,12 @@
     role: "viewer",
     activeView: "dashboard",
     players: [],
+    playerHistory: [],
     resources: [],
     bans: [],
     admins: [],
+    schedule: null,
+    supervisor: null,
     whitelistOnly: false,
     whitelistIds: [],
     switches: null,
@@ -289,6 +292,7 @@
     whitelist: "admin",
     console: "admin",
     switches: "admin",
+    schedule: "admin",
     audit: "admin",
     admins: "superadmin",
   };
@@ -421,6 +425,7 @@
       "bans",
       "whitelist",
       "console",
+      "schedule",
       "switches",
       "admins",
       "audit",
@@ -450,12 +455,17 @@
       loadWorld();
       loadSwitches();
       renderAddonsMatrix();
+    } else if (viewName === "players") {
+      loadPlayerHistory();
     } else if (viewName === "resmon") {
       loadResmon();
     } else if (viewName === "bans") {
       loadBans();
     } else if (viewName === "whitelist") {
       loadWhitelist();
+    } else if (viewName === "schedule") {
+      loadSchedule();
+      loadSupervisor();
     } else if (viewName === "admins") {
       loadAdmins();
     } else if (viewName === "switches") {
@@ -1008,6 +1018,187 @@
       rows.push(tr);
     }
     tbody.replaceChildren.apply(tbody, rows);
+  }
+
+  function renderPlayerHistory() {
+    const tbody = byId("history-tbody");
+    if (!tbody) {
+      return;
+    }
+    if (!Array.isArray(state.playerHistory) || state.playerHistory.length === 0) {
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = 6;
+      td.className = "empty";
+      td.textContent = state.playerHistory ? "No player history matching filter." : "Player history unavailable.";
+      tr.appendChild(td);
+      tbody.replaceChildren(tr);
+      return;
+    }
+    const rows = [];
+    for (const rec of state.playerHistory) {
+      const tr = document.createElement("tr");
+
+      const tdTime = document.createElement("td");
+      tdTime.className = "mono";
+      tdTime.textContent = formatTimestamp(rec.created_unix_secs);
+      tr.appendChild(tdTime);
+
+      const tdEv = document.createElement("td");
+      const ev = String(rec.event_type || "event");
+      const variant =
+        ev === "ban"
+          ? "badge-danger"
+          : ev === "kick" || ev === "warn"
+            ? "badge-warn"
+            : ev === "unban"
+              ? "badge-ok"
+              : "badge-info";
+      tdEv.appendChild(makeBadge(ev, variant));
+      tr.appendChild(tdEv);
+
+      const tdPlayer = document.createElement("td");
+      tdPlayer.className = "mono";
+      const nick = rec.nickname ? String(rec.nickname) + " · " : "";
+      tdPlayer.textContent = nick + String(rec.identity_id || "—");
+      tr.appendChild(tdPlayer);
+
+      const tdActor = document.createElement("td");
+      tdActor.textContent = String(rec.actor || "system");
+      tr.appendChild(tdActor);
+
+      const tdDur = document.createElement("td");
+      tdDur.className = "mono";
+      tdDur.textContent =
+        rec.duration_secs != null && Number(rec.duration_secs) > 0
+          ? formatUptime(rec.duration_secs)
+          : ev === "ban"
+            ? "Permanent"
+            : "—";
+      tr.appendChild(tdDur);
+
+      const tdReason = document.createElement("td");
+      tdReason.textContent = String(rec.reason || "");
+      tr.appendChild(tdReason);
+
+      rows.push(tr);
+    }
+    tbody.replaceChildren.apply(tbody, rows);
+  }
+
+  async function loadPlayerHistory() {
+    try {
+      const q = (byId("history-search") && byId("history-search").value.trim()) || "";
+      const evType = (byId("history-type-filter") && byId("history-type-filter").value) || "all";
+      const params = ["limit=100"];
+      if (q) {
+        params.push("q=" + encodeURIComponent(q));
+      }
+      if (evType && evType !== "all") {
+        params.push("type=" + encodeURIComponent(evType));
+      }
+      const res = await apiFetch("/api/players/history?" + params.join("&"));
+      state.playerHistory = res.ok && Array.isArray(res.data) ? res.data : null;
+      renderPlayerHistory();
+    } catch (error) {
+      reportFailure(error);
+    }
+  }
+
+  function policyAvailable(name, available, message) {
+    const form = byId(name + "-form");
+    form.querySelectorAll("input, button").forEach(function (control) {
+      control.disabled = !available;
+    });
+    if (!available) {
+      const badge = byId(name + "-status-badge");
+      badge.textContent = message;
+      badge.className = "badge badge-muted";
+      const fields = name === "schedule"
+        ? ["sched-next-display", "nav-schedule-pill"]
+        : ["sup-pid", "sup-crashes", "sup-last-crash"];
+      fields.forEach(function (id) { byId(id).textContent = "—"; });
+    }
+  }
+
+  function renderSchedule() {
+    const s = state.schedule;
+    const badge = byId("schedule-status-badge");
+    const navPill = byId("nav-schedule-pill");
+    const nextEl = byId("sched-next-display");
+    if (!s || !badge) {
+      return;
+    }
+    byId("sched-enabled").checked = Boolean(s.enabled);
+    byId("sched-interval").value = String(Number(s.interval_mins) || 360);
+    if (Array.isArray(s.countdown_secs)) {
+      byId("sched-countdowns").value = s.countdown_secs.join(",");
+    }
+    if (s.reason) {
+      byId("sched-reason").value = String(s.reason);
+    }
+    if (s.enabled && s.remaining_secs != null) {
+      badge.textContent = "Armed · " + formatUptime(s.remaining_secs);
+      badge.className = "badge badge-warn";
+      if (navPill) {
+        navPill.textContent = formatUptime(s.remaining_secs);
+      }
+      nextEl.textContent =
+        formatTimestamp(s.next_restart_unix_secs) + " (in " + formatUptime(s.remaining_secs) + ")";
+    } else {
+      badge.textContent = "Disabled";
+      badge.className = "badge badge-muted";
+      if (navPill) {
+        navPill.textContent = "Off";
+      }
+      nextEl.textContent = "Not scheduled";
+    }
+  }
+
+  async function loadSchedule() {
+    policyAvailable("schedule", false, "Loading…");
+    const result = await apiFetch("/api/schedule");
+    if (!result.ok || !result.data || !(typeof result.data.enabled === "boolean")) {
+      state.schedule = null;
+      policyAvailable("schedule", false, "Unavailable");
+      return;
+    }
+    state.schedule = result.data;
+    renderSchedule();
+    policyAvailable("schedule", true);
+  }
+
+  function renderSupervisor() {
+    const sup = state.supervisor;
+    const badge = byId("supervisor-status-badge");
+    if (!sup || !badge) {
+      return;
+    }
+    byId("sup-auto-restart").checked = Boolean(sup.auto_restart_on_crash);
+    byId("sup-max-restarts").value = String(Number(sup.max_restarts_per_hour) || 5);
+    byId("sup-backoff").value = String(Number(sup.backoff_secs) || 10);
+    byId("sup-pid").textContent = String(sup.pid || "—");
+    byId("sup-crashes").textContent = String(Number(sup.crash_count) || 0);
+    byId("sup-last-crash").textContent = sup.last_crash_unix_secs
+      ? formatTimestamp(sup.last_crash_unix_secs)
+      : "None";
+    const st = String(sup.status || "Unknown");
+    badge.textContent = st;
+    badge.className =
+      "badge " + (st === "healthy" ? "badge-ok" : st === "restarting" ? "badge-warn" : "badge-danger");
+  }
+
+  async function loadSupervisor() {
+    policyAvailable("supervisor", false, "Loading…");
+    const result = await apiFetch("/api/supervisor");
+    if (!result.ok || !result.data || !(typeof result.data.status === "string" && result.data.status.length > 0)) {
+      state.supervisor = null;
+      policyAvailable("supervisor", false, "Unavailable");
+      return;
+    }
+    state.supervisor = result.data;
+    renderSupervisor();
+    policyAvailable("supervisor", true);
   }
 
   function renderAdmins() {
@@ -1964,11 +2155,13 @@
   async function refreshAll() {
     await refreshLive();
     if (!state.authenticated) return;
+    if (state.activeView === "players") await loadPlayerHistory();
     if (can("moderator") && state.activeView === "bans") await loadBans();
     if (can("admin")) {
       await Promise.all([loadWorld(), loadSwitches(), loadMasterlist()]);
       if (state.activeView === "whitelist") await loadWhitelist();
       if (state.activeView === "audit") await loadAudit();
+      if (state.activeView === "schedule") await Promise.all([loadSchedule(), loadSupervisor()]);
     }
     if (state.activeView === "admins" && can("superadmin")) await loadAdmins();
   }
@@ -2056,6 +2249,16 @@
     });
   }
 
+  if (byId("refresh-history-btn")) {
+    byId("refresh-history-btn").addEventListener("click", loadPlayerHistory);
+    byId("history-type-filter").addEventListener("change", loadPlayerHistory);
+    byId("history-search").addEventListener("keydown", function (ev) {
+      if (ev.key === "Enter") {
+        loadPlayerHistory();
+      }
+    });
+  }
+
   if (byId("audit-search")) {
     byId("audit-action-filter").addEventListener("change", loadAudit);
     byId("audit-search").addEventListener("keydown", function (ev) {
@@ -2069,6 +2272,105 @@
     byId("logs-resource-filter").addEventListener("input", function (ev) {
       state.logsResource = String(ev.target.value || "");
       renderLiveLogs();
+    });
+  }
+
+  if (byId("schedule-form")) {
+    byId("schedule-form").addEventListener("submit", async function (ev) {
+      ev.preventDefault();
+      const rawCsv = byId("sched-countdowns").value || "900,300,60,30";
+      const countdowns = rawCsv
+        .split(",")
+        .map(function (s) { return parseInt(s.trim(), 10); })
+        .filter(function (n) { return Number.isFinite(n) && n > 0; });
+      const payload = {
+        enabled: Boolean(byId("sched-enabled").checked),
+        interval_mins: Math.max(1, parseInt(byId("sched-interval").value, 10) || 360),
+        countdown_secs: countdowns.length > 0 ? countdowns : [900, 300, 60, 30],
+        reason: byId("sched-reason").value.trim() || "Scheduled server maintenance restart",
+      };
+      const res = await apiFetch("/api/schedule", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (res.ok && res.data && typeof res.data.enabled === "boolean") {
+        state.schedule = res.data;
+        renderSchedule();
+        showToast("Saved scheduled restart policy.", false);
+      } else {
+        showToast("Schedule save failed: " + String((res.data && res.data.error) || res.status), true);
+      }
+    });
+    byId("sched-quick-5m-btn").addEventListener("click", async function () {
+      const res = await apiFetch("/api/schedule", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          enabled: true,
+          in_secs: 300,
+          countdown_secs: [300, 60, 30, 10],
+          reason: byId("sched-reason").value.trim() || "Quick 5-minute maintenance restart",
+        }),
+      });
+      if (res.ok && res.data && typeof res.data.enabled === "boolean") {
+        state.schedule = res.data;
+        renderSchedule();
+        showToast("Scheduled restart in 5 minutes with countdown warnings.", false);
+      } else {
+        showToast("Quick schedule failed: " + String((res.data && res.data.error) || res.status), true);
+      }
+    });
+    byId("sched-cancel-btn").addEventListener("click", async function () {
+      const res = await apiFetch("/api/schedule", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ cancel: true }),
+      });
+      if (res.ok && res.data && typeof res.data.enabled === "boolean") {
+        state.schedule = res.data;
+        renderSchedule();
+        showToast("Scheduled restart cancelled.", false);
+      } else {
+        showToast("Cancel failed: " + String((res.data && res.data.error) || res.status), true);
+      }
+    });
+  }
+
+  if (byId("supervisor-form")) {
+    byId("supervisor-form").addEventListener("submit", async function (ev) {
+      ev.preventDefault();
+      const payload = {
+        auto_restart_on_crash: Boolean(byId("sup-auto-restart").checked),
+        max_restarts_per_hour: Math.max(1, parseInt(byId("sup-max-restarts").value, 10) || 5),
+        backoff_secs: Math.max(1, parseInt(byId("sup-backoff").value, 10) || 10),
+      };
+      const res = await apiFetch("/api/supervisor", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (res.ok && res.data && typeof res.data.status === "string") {
+        state.supervisor = res.data;
+        renderSupervisor();
+        showToast("Saved crash supervisor policy.", false);
+      } else {
+        showToast("Supervisor save failed: " + String((res.data && res.data.error) || res.status), true);
+      }
+    });
+    byId("sup-reset-btn").addEventListener("click", async function () {
+      const res = await apiFetch("/api/supervisor", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ reset_crash_count: true }),
+      });
+      if (res.ok && res.data && typeof res.data.status === "string") {
+        state.supervisor = res.data;
+        renderSupervisor();
+        showToast("Crash counter reset.", false);
+      } else {
+        showToast("Reset failed (" + res.status + ").", true);
+      }
     });
   }
 
