@@ -1,7 +1,11 @@
+pub mod building;
 pub mod codec;
 pub mod inventory;
 mod meta;
+pub mod model;
+pub mod rsc;
 pub mod rsc7;
+pub mod texture;
 mod textures;
 
 #[cfg(test)]

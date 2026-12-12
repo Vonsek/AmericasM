@@ -380,3 +380,47 @@ pub fn adler32(data: &[u8]) -> u32 {
     }
     (s2 << 16) | s1
 }
+/// Inflate raw RFC 1951 deflate stream.
+pub fn inflate_raw(input: &[u8]) -> Result<Vec<u8>, CodecError> {
+    Ok(inflate_raw_with_consumed(input)?.0)
+}
+
+/// Decompress RFC 1950 zlib stream, returning `(output, bytes_consumed)`.
+pub fn zlib_decompress_with_consumed(input: &[u8]) -> Result<(Vec<u8>, usize), CodecError> {
+    if input.len() < 6 {
+        return Err(CodecError::UnexpectedEof("zlib header"));
+    }
+    let cmf = input[0];
+    let flg = input[1];
+    if (cmf & 0x0F) != 8 {
+        return Err(CodecError::InvalidFormat(format!(
+            "unsupported zlib compression method {}",
+            cmf & 0x0F
+        )));
+    }
+    if ((u16::from(cmf) << 8) | u16::from(flg)) % 31 != 0 {
+        return Err(CodecError::InvalidFormat(
+            "zlib header FCHECK failed".into(),
+        ));
+    }
+    if (flg & 0x20) != 0 {
+        return Err(CodecError::Unsupported("zlib preset dictionary".into()));
+    }
+
+    let (out, raw_consumed) = inflate_raw_with_consumed(&input[2..])?;
+    let adler_off = 2 + raw_consumed;
+    if adler_off + 4 > input.len() {
+        return Err(CodecError::UnexpectedEof("zlib adler32 trailer"));
+    }
+    let expected = u32::from_be_bytes(input[adler_off..adler_off + 4].try_into().unwrap());
+    let actual = adler32(&out);
+    if expected != actual {
+        return Err(CodecError::ChecksumMismatch { expected, actual });
+    }
+    Ok((out, adler_off + 4))
+}
+
+/// Decompress RFC 1950 zlib stream.
+pub fn zlib_decompress(input: &[u8]) -> Result<Vec<u8>, CodecError> {
+    Ok(zlib_decompress_with_consumed(input)?.0)
+}

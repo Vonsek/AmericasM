@@ -49,6 +49,26 @@ pub struct Resource {
 }
 
 impl Resource {
+    pub fn name(&self, address: usize) -> Result<String> {
+        let start = address
+            .checked_sub(0x5000_0000)
+            .ok_or("invalid name pointer")?;
+        let tail = self
+            .data
+            .get(start..self.split)
+            .ok_or("name outside system segment")?;
+        let len = tail
+            .iter()
+            .take(256)
+            .position(|&b| b == 0)
+            .ok_or("unterminated name")?;
+        let name = std::str::from_utf8(&tail[..len]).map_err(|_| "invalid name")?;
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_graphic() || b == 32) {
+            return Err("invalid resource name".into());
+        }
+        Ok(name.to_ascii_lowercase())
+    }
+
     pub fn segment(&self, address: usize, len: usize) -> Result<&[u8]> {
         let (system, graphics) = self.data.split_at(self.split);
         let segment = match address >> 28 {
