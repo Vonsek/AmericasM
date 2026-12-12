@@ -1077,9 +1077,17 @@ fn reordered_vehicle_state_is_dropped_by_header_seq() {
         pos: [0.0, 0.0, 25.0],
         ..PlayerState::default()
     });
-    sim_now += tick_dt;
     clients[0].send_vehicle_state(veh([0.0, 0.0, 25.0]));
-    server.step(sim_now);
+    // Loopback UDP is not instant on every OS (macOS runners lag by a tick at times), so step
+    // until the datagram has landed instead of assuming it arrives within one tick.
+    for _ in 0..50 {
+        sim_now += tick_dt;
+        server.step(sim_now);
+        if server.vehicle_pos(NetEntityId(1)).is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
     assert!(server.vehicle_pos(NetEntityId(1)).is_some());
 
     let p1 = [1.0f32, 0.0, 25.0];
@@ -1092,6 +1100,12 @@ fn reordered_vehicle_state_is_dropped_by_header_seq() {
         .build_unreliable(UnreliableMsg::LocalVehicleState(veh(p2)));
     clients[0].send_packet(&b);
     clients[0].send_packet(&a);
+    // Step until both datagrams are drained; `a` must be dropped whichever tick it lands in.
+    for _ in 0..10 {
+        sim_now += tick_dt;
+        server.step(sim_now);
+        std::thread::sleep(Duration::from_millis(2));
+    }
     sim_now += tick_dt;
     server.step(sim_now);
     assert_eq!(server.vehicle_pos(NetEntityId(1)), Some(p2));

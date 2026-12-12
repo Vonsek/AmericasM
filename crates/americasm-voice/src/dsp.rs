@@ -450,6 +450,7 @@ impl SpatialVoiceMixer {
     }
 
     /// Number of speakers with live ITD/occlusion filter state.
+    #[cfg(test)]
     pub(crate) fn tracked_speakers(&self) -> usize {
         self.itd_lines.len().max(self.occlusion_filters.len())
     }
