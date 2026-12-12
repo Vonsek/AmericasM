@@ -6458,9 +6458,12 @@ impl StandaloneOverlayUi {
         // Defaults in Settings): leave them out while it is open.
         let paused = crate::overlay_d3d12::is_game_paused();
 
+        // The character list also covers this corner in narrow windows.
+        let show_status = !paused && !(self.creator_open && self.creator_browse_open);
+
         // 2. Bottom-Right 3D Proximity Voice Indicator (`N` PTT), clear of the native bottom-left
         //    street/zone name popups.
-        if hud.voice_enabled && !paused {
+        if hud.voice_enabled && show_status {
             let vw = 230;
             let vh = 28;
             let vx = w - vw - 20;
@@ -6497,7 +6500,7 @@ impl StandaloneOverlayUi {
 
         // 2b. Bottom-Right own health (and armor) bar, above the voice indicator. Only the
         //     local player's own: nobody sees another player's health.
-        if let Some(hp) = hud.local_health.filter(|v| v.is_finite() && !paused) {
+        if let Some(hp) = hud.local_health.filter(|v| v.is_finite() && show_status) {
             let armor = hud.local_armor.filter(|a| a.is_finite() && *a > 0.0);
             let hw = 230;
             let hh = if armor.is_some() { 30 } else { 22 };
@@ -6551,7 +6554,7 @@ impl StandaloneOverlayUi {
 
         // 3. Top-Left Chat (`T`) history + input box. The history waits while the pause menu is
         //    open (it covers the menu's title); an open chat box still shows.
-        if (!self.chat_history.is_empty() && !paused) || self.chat_open {
+        if (!self.chat_history.is_empty() && !paused && !self.creator_open) || self.chat_open {
             let cx = 20;
             let cy = 20;
             let cw = 440;
@@ -6714,8 +6717,8 @@ impl StandaloneOverlayUi {
         // 7. Standalone Design #2 Custom RP Character Studio (first login on server).
         if self.creator_open {
             let mw = 460;
-            let mh = 760.min(h - 32);
-            let mx = 36;
+            let mh = 790.min(h - 32);
+            let mx = if w < 1100 { 16 } else { 32 };
             let my = ((h - mh) / 2).max(16);
             canvas.fill_rect(mx, my, mw, mh, COL_BG_APP);
             canvas.fill_rect(mx, my, mw, 44, COL_BG_SURFACE);
@@ -6724,40 +6727,27 @@ impl StandaloneOverlayUi {
             canvas.draw_text_styled(
                 mx + 16,
                 my + 12,
-                "CREATE CHARACTER",
+                "Create character",
                 OverlayFont::Outfit,
-                18,
+                21,
                 700,
                 COL_TEXT_PRIMARY,
             );
-            let rand_btn = HitRect::new(mx + mw - 108, my + 8, 92, 28);
-            let rand_col = if rand_btn.contains(self.cursor_x, self.cursor_y) {
-                COL_BG_HOVER
-            } else {
-                COL_BG_ROW_ALT
-            };
-            canvas.fill_rect(rand_btn.x, rand_btn.y, rand_btn.w, rand_btn.h, rand_col);
-            canvas.stroke_rect(
-                rand_btn.x, rand_btn.y, rand_btn.w, rand_btn.h, 1, COL_BORDER,
-            );
-            canvas.draw_text_styled(
-                rand_btn.x + 12,
-                rand_btn.y + 6,
+            let rand_btn = HitRect::new(mx + mw - 120, my + 8, 104, 28);
+            self.action_button(
+                canvas,
+                rand_btn,
                 "Randomize",
-                OverlayFont::SegoeUi,
-                13,
-                600,
-                COL_TEXT_PRIMARY,
+                false,
+                HitAction::CreatorRandomize,
             );
-            self.hit_rects.push((rand_btn, HitAction::CreatorRandomize));
-
             let mut cy = my + 56;
             // Character Name
             canvas.draw_text_styled(
                 mx + 16,
                 cy,
-                "CHARACTER NAME",
-                OverlayFont::SegoeUi,
+                "Name",
+                OverlayFont::Outfit,
                 12,
                 600,
                 COL_TEXT_MUTED,
@@ -6789,7 +6779,7 @@ impl StandaloneOverlayUi {
                 name_box.y + 8,
                 name_box.w - 20,
                 &name_disp,
-                OverlayFont::SegoeUi,
+                OverlayFont::Outfit,
                 15,
                 600,
                 COL_TEXT_PRIMARY,
@@ -6807,38 +6797,31 @@ impl StandaloneOverlayUi {
                 mw - 32 - cam_w * 2 - cam_gap * 2,
                 30,
             );
-            for (rect, label, act) in [
-                (rot_l, "< Rotate", HitAction::CreatorRotate(-1)),
-                (
-                    zoom_b,
-                    if self.creator_face_zoom {
-                        "View: Face"
-                    } else {
-                        "View: Body"
-                    },
-                    HitAction::CreatorToggleZoom,
-                ),
-                (rot_r, "Rotate >", HitAction::CreatorRotate(1)),
-            ] {
-                let col = if rect.contains(self.cursor_x, self.cursor_y) {
-                    COL_BG_HOVER
+            self.action_button(
+                canvas,
+                rot_l,
+                "Rotate left",
+                false,
+                HitAction::CreatorRotate(-1),
+            );
+            self.action_button(
+                canvas,
+                zoom_b,
+                if self.creator_face_zoom {
+                    "Show body"
                 } else {
-                    COL_BG_SURFACE
-                };
-                canvas.fill_rect(rect.x, rect.y, rect.w, rect.h, col);
-                canvas.stroke_rect(rect.x, rect.y, rect.w, rect.h, 1, COL_BORDER);
-                let (tw, th) = OverlayCanvas::measure_text(label, OverlayFont::SegoeUi, 13, 600);
-                canvas.draw_text_styled(
-                    rect.x + (rect.w - tw) / 2,
-                    rect.y + (rect.h - th) / 2,
-                    label,
-                    OverlayFont::SegoeUi,
-                    13,
-                    600,
-                    COL_TEXT_PRIMARY,
-                );
-                self.hit_rects.push((rect, act));
-            }
+                    "Show face"
+                },
+                false,
+                HitAction::CreatorToggleZoom,
+            );
+            self.action_button(
+                canvas,
+                rot_r,
+                "Rotate right",
+                false,
+                HitAction::CreatorRotate(1),
+            );
             cy += 40;
 
             // Character: the game character or player body, stepped through the browser's list.
@@ -6847,8 +6830,8 @@ impl StandaloneOverlayUi {
             canvas.draw_text_styled(
                 mx + 16,
                 cy,
-                "CHARACTER",
-                OverlayFont::SegoeUi,
+                "Model",
+                OverlayFont::Outfit,
                 12,
                 600,
                 COL_TEXT_MUTED,
@@ -6860,12 +6843,12 @@ impl StandaloneOverlayUi {
                 } else {
                     info.group.label().to_owned()
                 };
-                let (tw, _) = OverlayCanvas::measure_text(&tag, OverlayFont::SegoeUi, 12, 600);
+                let (tw, _) = OverlayCanvas::measure_text(&tag, OverlayFont::Outfit, 12, 600);
                 canvas.draw_text_styled(
                     mx + mw - 16 - tw,
                     cy,
                     &tag,
-                    OverlayFont::SegoeUi,
+                    OverlayFont::Outfit,
                     12,
                     600,
                     if locked {
@@ -6876,7 +6859,7 @@ impl StandaloneOverlayUi {
                 );
             }
             cy += 18;
-            let browse_w = 112;
+            let browse_w = 126;
             let prev_btn = HitRect::new(mx + 16, cy, 40, 30);
             let browse_btn = HitRect::new(mx + mw - 16 - browse_w, cy, browse_w, 30);
             let next_btn = HitRect::new(browse_btn.x - 8 - 40, cy, 40, 30);
@@ -6887,48 +6870,15 @@ impl StandaloneOverlayUi {
             } else {
                 "All characters"
             };
-            for (rect, label, act) in [
-                (prev_btn, "<", HitAction::CreatorPrevModel),
-                (next_btn, ">", HitAction::CreatorNextModel),
-                (browse_btn, browse_label, HitAction::CreatorBrowseToggle),
-            ] {
-                let col = if rect.contains(self.cursor_x, self.cursor_y) {
-                    COL_BG_HOVER
-                } else if act == HitAction::CreatorBrowseToggle && self.creator_browse_open {
-                    COL_BG_ROW_ALT
-                } else {
-                    COL_BG_SURFACE
-                };
-                canvas.fill_rect(rect.x, rect.y, rect.w, rect.h, col);
-                canvas.stroke_rect(
-                    rect.x,
-                    rect.y,
-                    rect.w,
-                    rect.h,
-                    1,
-                    if act == HitAction::CreatorBrowseToggle {
-                        COL_ACCENT_BLUE
-                    } else {
-                        COL_BORDER
-                    },
-                );
-                let size = if act == HitAction::CreatorBrowseToggle {
-                    13
-                } else {
-                    14
-                };
-                let (tw, th) = OverlayCanvas::measure_text(label, OverlayFont::SegoeUi, size, 700);
-                canvas.draw_text_styled(
-                    rect.x + (rect.w - tw) / 2,
-                    rect.y + (rect.h - th) / 2,
-                    label,
-                    OverlayFont::SegoeUi,
-                    size,
-                    700,
-                    COL_TEXT_PRIMARY,
-                );
-                self.hit_rects.push((rect, act));
-            }
+            self.creator_arrow(canvas, prev_btn, -1, HitAction::CreatorPrevModel);
+            self.creator_arrow(canvas, next_btn, 1, HitAction::CreatorNextModel);
+            self.action_button(
+                canvas,
+                browse_btn,
+                browse_label,
+                false,
+                HitAction::CreatorBrowseToggle,
+            );
             canvas.fill_rect(mid_x, cy, mid_w, 30, COL_BG_ROW_ALT);
             canvas.stroke_rect(mid_x, cy, mid_w, 30, 1, COL_BORDER);
             let preset_label = cur_info.map_or_else(
@@ -6940,7 +6890,7 @@ impl StandaloneOverlayUi {
                 cy + 7,
                 mid_w - 20,
                 preset_label,
-                OverlayFont::SegoeUi,
+                OverlayFont::Outfit,
                 13,
                 600,
                 COL_TEXT_PRIMARY,
@@ -6966,7 +6916,7 @@ impl StandaloneOverlayUi {
             };
             let morph_label = |v: Option<f32>| -> String {
                 match v {
-                    None => "Default (0.0)".to_owned(),
+                    None => "Default".to_owned(),
                     Some(x) => format!("{x:+.1}"),
                 }
             };
@@ -6975,7 +6925,7 @@ impl StandaloneOverlayUi {
                 ped_gender,
             ) == 0
             {
-                "N/A (Female)".to_owned()
+                "Unavailable".to_owned()
             } else {
                 slot_label(app.beard_item_hash, "None")
             };
@@ -7004,37 +6954,37 @@ impl StandaloneOverlayUi {
                 Option<(&str, String, CreatorField)>,
             )> = Vec::with_capacity(10);
             if own {
-                rows.push(("OUTFIT", outfit_label, CreatorField::Outfit, None));
+                rows.push(("Outfit", outfit_label, CreatorField::Outfit, None));
             }
             rows.extend([
                 (
-                    "HAIR STYLE",
+                    "Hair",
                     slot_label(app.hair_item_hash, "Default Hair"),
                     CreatorField::HairStyle,
                     Some((
-                        "HAIR COLOR",
+                        "Hair color",
                         slot_label(app.hair_color_item_hash, "Default Color"),
                         CreatorField::HairColor,
                     )),
                 ),
                 (
-                    "FACIAL HAIR",
+                    "Facial hair",
                     beard_label,
                     CreatorField::BeardStyle,
                     Some((
-                        "EYEBROWS",
+                        "Eyebrows",
                         slot_label(app.eyebrows_item_hash, "Default Brows"),
                         CreatorField::EyebrowsStyle,
                     )),
                 ),
                 (
-                    "TOP / JACKET",
+                    "Top or jacket",
                     slot_label(app.top_item_hash, "Default Top"),
                     CreatorField::TopStyle,
                     None,
                 ),
                 (
-                    "T-SHIRT UNDER",
+                    "Undershirt",
                     {
                         let name = slot_label(app.undershirt_item_hash, "Plain T-Shirt");
                         if crate::metaped_wardrobe::top_shows_undershirt(app.top_item_hash) {
@@ -7047,27 +6997,27 @@ impl StandaloneOverlayUi {
                     None,
                 ),
                 (
-                    "PANTS",
+                    "Pants",
                     slot_label(app.pants_item_hash, "Default Pants"),
                     CreatorField::PantsStyle,
                     Some((
-                        "SHOES",
+                        "Shoes",
                         slot_label(app.shoes_item_hash, "Default Shoes"),
                         CreatorField::ShoesStyle,
                     )),
                 ),
                 (
-                    "HAT",
+                    "Hat",
                     slot_label(app.hat_item_hash, "None"),
                     CreatorField::HatStyle,
                     Some((
-                        "GLASSES",
+                        "Glasses",
                         slot_label(app.glasses_item_hash, "None"),
                         CreatorField::GlassesStyle,
                     )),
                 ),
                 (
-                    "ACCESSORY",
+                    "Accessory",
                     slot_label(app.accessory_item_hash, "None"),
                     CreatorField::AccStyle,
                     None,
@@ -7076,69 +7026,67 @@ impl StandaloneOverlayUi {
             // Body sliders shape only the player bodies.
             if !own {
                 rows.push((
-                    "BODY MUSCLE",
+                    "Muscle",
                     morph_label(app.body_muscle),
                     CreatorField::BodyMuscle,
                     Some((
-                        "BODY CHEST",
+                        "Chest",
                         morph_label(app.body_chest),
                         CreatorField::BodyChest,
                     )),
                 ));
                 rows.push((
-                    "BODY BELLY",
+                    "Belly",
                     morph_label(app.body_belly),
                     CreatorField::BodyBelly,
-                    Some(("BODY HIP", morph_label(app.body_hip), CreatorField::BodyHip)),
+                    Some(("Hips", morph_label(app.body_hip), CreatorField::BodyHip)),
                 ));
             }
-            let mut draw_stepper = |x: i32,
-                                    y: i32,
-                                    w_box: i32,
-                                    title: &str,
-                                    val: &str,
-                                    field: CreatorField| {
-                canvas.draw_text_styled(x, y, title, OverlayFont::SegoeUi, 11, 600, COL_TEXT_MUTED);
-                let sy = y + 16;
-                let bw = 28;
-                let lb = HitRect::new(x, sy, bw, 28);
-                let rb = HitRect::new(x + w_box - bw, sy, bw, 28);
-                let mx2 = lb.x + bw + 4;
-                let mw2 = rb.x - mx2 - 4;
-                for (rect, sym, delta) in [(lb, "<", -1i8), (rb, ">", 1i8)] {
-                    let c = if rect.contains(self.cursor_x, self.cursor_y) {
-                        COL_BG_HOVER
+            // Keep an error line above the action even on a short window.
+            let step = ((my + mh - 78 - cy) / rows.len() as i32).clamp(20, 56);
+            let inline = step < 41;
+            let mut draw_stepper =
+                |x: i32, y: i32, width: i32, title: &str, value: &str, field: CreatorField| {
+                    let font = OverlayFont::Outfit;
+                    let top = if inline { 0 } else { 16 };
+                    let height = (step - top - if inline { 3 } else { 5 }).min(32);
+                    let sy = y + top;
+                    let bw = if inline { 23 } else { 28 };
+                    let left = HitRect::new(x, sy, bw, height);
+                    let right = HitRect::new(x + width - bw, sy, bw, height);
+                    self.creator_arrow(canvas, left, -1, HitAction::CreatorAdjust(field, -1));
+                    self.creator_arrow(canvas, right, 1, HitAction::CreatorAdjust(field, 1));
+                    canvas.fill_rect(x + bw, sy, width - 2 * bw, height, COL_BG_ROW_ALT);
+                    let mut start = x + bw + 6;
+                    let center = sy + height / 2;
+                    if inline {
+                        let (tw, th) = OverlayCanvas::measure_text(title, font, 12, 500);
+                        canvas.draw_text_styled(
+                            start,
+                            center - th / 2,
+                            title,
+                            font,
+                            12,
+                            500,
+                            COL_TEXT_MUTED,
+                        );
+                        start += tw + 7;
                     } else {
-                        COL_BG_SURFACE
-                    };
-                    canvas.fill_rect(rect.x, rect.y, rect.w, rect.h, c);
-                    canvas.stroke_rect(rect.x, rect.y, rect.w, rect.h, 1, COL_BORDER);
-                    let (tw, th) = OverlayCanvas::measure_text(sym, OverlayFont::SegoeUi, 13, 700);
-                    canvas.draw_text_styled(
-                        rect.x + (rect.w - tw) / 2,
-                        rect.y + (rect.h - th) / 2,
-                        sym,
-                        OverlayFont::SegoeUi,
-                        13,
-                        700,
+                        canvas.draw_text_styled(x, y, title, font, 13, 500, COL_TEXT_MUTED);
+                    }
+                    let size = if inline { 12 } else { 14 };
+                    let (_, th) = OverlayCanvas::measure_text("Ag", font, size, 600);
+                    canvas.draw_text_clipped(
+                        start,
+                        center - th / 2,
+                        right.x - start - 4,
+                        value,
+                        font,
+                        size,
+                        600,
                         COL_TEXT_PRIMARY,
                     );
-                    self.hit_rects
-                        .push((rect, HitAction::CreatorAdjust(field, delta)));
-                }
-                canvas.fill_rect(mx2, sy, mw2, 28, COL_BG_ROW_ALT);
-                canvas.stroke_rect(mx2, sy, mw2, 28, 1, COL_BORDER);
-                canvas.draw_text_clipped(
-                    mx2 + 8,
-                    sy + 6,
-                    mw2 - 16,
-                    val,
-                    OverlayFont::SegoeUi,
-                    13,
-                    600,
-                    COL_TEXT_PRIMARY,
-                );
-            };
+                };
             for (l_title, l_val, l_field, right_opt) in &rows {
                 if let Some((r_title, r_val, r_field)) = right_opt {
                     draw_stepper(mx + 16, cy, col_w, l_title, l_val, *l_field);
@@ -7153,7 +7101,7 @@ impl StandaloneOverlayUi {
                 } else {
                     draw_stepper(mx + 16, cy, mw - 32, l_title, l_val, *l_field);
                 }
-                cy += 52;
+                cy += step;
             }
 
             if let Some(ref err) = self.creator_error {
@@ -7162,7 +7110,7 @@ impl StandaloneOverlayUi {
                     my + mh - 74,
                     mw - 32,
                     err,
-                    OverlayFont::SegoeUi,
+                    OverlayFont::Outfit,
                     13,
                     600,
                     COL_STATUS_WARN,
@@ -7170,35 +7118,40 @@ impl StandaloneOverlayUi {
             }
 
             let submit_btn = HitRect::new(mx + 16, my + mh - 52, mw - 32, 36);
-            let submit_col = if submit_btn.contains(self.cursor_x, self.cursor_y) {
-                COL_ACCENT_GREEN_HOVER
-            } else {
-                COL_ACCENT_GREEN
-            };
-            canvas.fill_rect(
-                submit_btn.x,
-                submit_btn.y,
-                submit_btn.w,
-                submit_btn.h,
-                submit_col,
+            self.action_button(
+                canvas,
+                submit_btn,
+                "Create and enter world",
+                true,
+                HitAction::CreatorSubmit,
             );
-            let lbl = "CREATE & ENTER WORLD";
-            let (lw, lh) = OverlayCanvas::measure_text(lbl, OverlayFont::Outfit, 15, 700);
-            canvas.draw_text_styled(
-                submit_btn.x + (submit_btn.w - lw) / 2,
-                submit_btn.y + (submit_btn.h - lh) / 2,
-                lbl,
-                OverlayFont::Outfit,
-                15,
-                700,
-                COL_TEXT_CRISP,
-            );
-            self.hit_rects.push((submit_btn, HitAction::CreatorSubmit));
 
             if self.creator_browse_open {
                 self.draw_creator_browser(canvas, mx + mw + 12, my, w, mh);
             }
         }
+    }
+
+    fn creator_arrow(
+        &mut self,
+        canvas: &mut OverlayCanvas,
+        rect: HitRect,
+        direction: i32,
+        action: HitAction,
+    ) {
+        let hovered = rect.contains(self.cursor_x, self.cursor_y);
+        let (bg, fg) = if hovered {
+            (COL_ACTION, COL_INK)
+        } else {
+            (COL_BG_SURFACE, COL_TEXT_PRIMARY)
+        };
+        canvas.fill_rect(rect.x, rect.y, rect.w, rect.h, bg);
+        let cx = rect.x + rect.w / 2;
+        let cy = rect.y + rect.h / 2;
+        for dy in [-4, 4] {
+            canvas.draw_line(cx - direction * 2, cy + dy, cx + direction * 2, cy, 2, fg);
+        }
+        self.hit_rects.push((rect, action));
     }
 
     /// The Creator's character browser: group tabs, a search box and the list of characters
@@ -7223,45 +7176,20 @@ impl StandaloneOverlayUi {
         canvas.draw_text_styled(
             bx + 16,
             by + 12,
-            "ALL CHARACTERS",
+            "All characters",
             OverlayFont::Outfit,
             18,
             700,
             COL_TEXT_PRIMARY,
         );
         let close_btn = HitRect::new(bx + bw - 84, by + 8, 68, 28);
-        canvas.fill_rect(
-            close_btn.x,
-            close_btn.y,
-            close_btn.w,
-            close_btn.h,
-            if close_btn.contains(self.cursor_x, self.cursor_y) {
-                COL_BG_HOVER
-            } else {
-                COL_BG_ROW_ALT
-            },
-        );
-        canvas.stroke_rect(
-            close_btn.x,
-            close_btn.y,
-            close_btn.w,
-            close_btn.h,
-            1,
-            COL_BORDER,
-        );
-        let (tw, th) = OverlayCanvas::measure_text("Close", OverlayFont::SegoeUi, 13, 600);
-        canvas.draw_text_styled(
-            close_btn.x + (close_btn.w - tw) / 2,
-            close_btn.y + (close_btn.h - th) / 2,
+        self.action_button(
+            canvas,
+            close_btn,
             "Close",
-            OverlayFont::SegoeUi,
-            13,
-            600,
-            COL_TEXT_PRIMARY,
+            false,
+            HitAction::CreatorBrowseToggle,
         );
-        self.hit_rects
-            .push((close_btn, HitAction::CreatorBrowseToggle));
-
         let mut cy = by + 56;
         // Search box.
         let search = HitRect::new(bx + 16, cy, bw - 32, 32);
@@ -7290,7 +7218,7 @@ impl StandaloneOverlayUi {
             search.y + 7,
             search.w - 20,
             &text,
-            OverlayFont::SegoeUi,
+            OverlayFont::Outfit,
             14,
             600,
             col,
@@ -7319,7 +7247,7 @@ impl StandaloneOverlayUi {
         }
         let mut tx = bx + 16;
         for (group, label) in &tabs {
-            let (lw, lh) = OverlayCanvas::measure_text(label, OverlayFont::SegoeUi, 13, 600);
+            let (lw, lh) = OverlayCanvas::measure_text(label, OverlayFont::Outfit, 13, 600);
             let tab_w = lw + 20;
             if tx + tab_w > bx + bw - 16 {
                 tx = bx + 16;
@@ -7328,7 +7256,7 @@ impl StandaloneOverlayUi {
             let rect = HitRect::new(tx, cy, tab_w, 26);
             let selected = self.creator_browse_group == *group;
             let bg = if selected {
-                COL_ACCENT_BLUE
+                COL_ACTION
             } else if rect.contains(self.cursor_x, self.cursor_y) {
                 COL_BG_HOVER
             } else {
@@ -7340,14 +7268,10 @@ impl StandaloneOverlayUi {
                 rect.x + 10,
                 rect.y + (rect.h - lh) / 2,
                 label,
-                OverlayFont::SegoeUi,
+                OverlayFont::Outfit,
                 13,
                 600,
-                if selected {
-                    COL_TEXT_CRISP
-                } else {
-                    COL_TEXT_PRIMARY
-                },
+                if selected { COL_INK } else { COL_TEXT_PRIMARY },
             );
             self.hit_rects
                 .push((rect, HitAction::CreatorBrowseGroup(*group)));
@@ -7365,7 +7289,7 @@ impl StandaloneOverlayUi {
             bx + 16,
             cy,
             &count_line,
-            OverlayFont::SegoeUi,
+            OverlayFont::Outfit,
             12,
             600,
             COL_TEXT_MUTED,
@@ -7379,7 +7303,7 @@ impl StandaloneOverlayUi {
                 cy,
                 bw - 32,
                 "Locked here: needs the server's permission",
-                OverlayFont::SegoeUi,
+                OverlayFont::Outfit,
                 12,
                 600,
                 COL_STATUS_WARN,
@@ -7426,13 +7350,13 @@ impl StandaloneOverlayUi {
             } else {
                 ""
             };
-            let (rw, _) = OverlayCanvas::measure_text(right, OverlayFont::SegoeUi, 12, 600);
+            let (rw, _) = OverlayCanvas::measure_text(right, OverlayFont::Outfit, 12, 600);
             canvas.draw_text_clipped(
                 rect.x + 12,
                 rect.y + 6,
                 rect.w - 24 - rw - 8,
                 info.name,
-                OverlayFont::SegoeUi,
+                OverlayFont::Outfit,
                 14,
                 600,
                 COL_TEXT_PRIMARY,
@@ -7442,7 +7366,7 @@ impl StandaloneOverlayUi {
                     rect.x + rect.w - 12 - rw,
                     rect.y + 7,
                     right,
-                    OverlayFont::SegoeUi,
+                    OverlayFont::Outfit,
                     12,
                     600,
                     COL_TEXT_MUTED,
@@ -7469,7 +7393,7 @@ impl StandaloneOverlayUi {
                 bx + 16,
                 cy + 8,
                 "No character matches that search",
-                OverlayFont::SegoeUi,
+                OverlayFont::Outfit,
                 14,
                 600,
                 COL_TEXT_MUTED,

@@ -107,7 +107,7 @@ fn capture(
 
 #[test]
 fn overlay_screens() {
-    for (w, h) in [(1280, 720), (1920, 1080)] {
+    for (w, h) in [(960, 540), (1280, 720), (1920, 1080)] {
         let mut canvas = OverlayCanvas::new(w, h);
         let mut ui = city();
         let mut hud = scene();
@@ -132,6 +132,9 @@ fn overlay_screens() {
         ui.scoreboard_open = false;
         ui.open_character_creator("Kai");
         capture("creator", &mut ui, &mut canvas, &hud);
+        ui.creator_browse_open = true;
+        ui.set_creator_error("Choose a different name.".into());
+        capture("models", &mut ui, &mut canvas, &hud);
     }
 }
 
@@ -193,4 +196,51 @@ fn narrow_browser_keeps_search_and_actions_on_screen() {
             }
         }
     }
+}
+
+#[test]
+fn creator_keeps_controls_clear_of_error_and_submit() {
+    use americasm::overlay_ui::HitAction;
+    for (w, h) in [(1280, 720), (960, 540), (1024, 576), (1920, 1080)] {
+        let mut canvas = OverlayCanvas::new(w, h);
+        let mut ui = city();
+        ui.screen = OverlayScreen::InWorld;
+        ui.open_character_creator("Kai");
+        ui.set_creator_error("Choose a different name.".into());
+        ui.render(&mut canvas, &InWorldHudSnapshot::default());
+        let (submit, _) = ui
+            .hit_rects
+            .iter()
+            .find(|(_, action)| *action == HitAction::CreatorSubmit)
+            .unwrap();
+        assert!(submit.y + submit.h <= h as i32);
+        let mut arrows = 0;
+        for (r, action) in &ui.hit_rects {
+            if matches!(action, HitAction::CreatorAdjust(_, _)) {
+                arrows += 1;
+                assert!(
+                    r.y >= 0 && r.y + r.h <= submit.y - 22,
+                    "{action:?} at {r:?} crosses footer at {} on {w}x{h}",
+                    submit.y - 22
+                );
+            }
+        }
+        assert_eq!(arrows, 30);
+    }
+}
+
+#[test]
+fn narrow_character_list_has_no_partial_hud_behind_it() {
+    let mut ui = city();
+    ui.screen = OverlayScreen::InWorld;
+    ui.open_character_creator("Kai");
+    ui.creator_browse_open = true;
+    let mut canvas = OverlayCanvas::new(960, 540);
+    let mut hud = scene();
+    ui.render(&mut canvas, &hud);
+    let with_status = blake3::hash(&canvas.pixels);
+    hud.local_health = None;
+    hud.voice_enabled = false;
+    ui.render(&mut canvas, &hud);
+    assert_eq!(with_status, blake3::hash(&canvas.pixels));
 }
