@@ -22,12 +22,12 @@ pub struct Building {
 pub(super) fn load_images(
     pack: &str,
     r: &Resource,
-    ext: &str,
+    sources: Vec<textures::Texture>,
     images: &mut BTreeMap<String, TextureInput>,
     bytes_left: &mut usize,
     missing: Option<&BTreeSet<String>>,
 ) -> Result<()> {
-    for tex in textures::inspect(r, ext)?.textures {
+    for tex in sources {
         let obj = r.segment(tex.address, 120)?;
         let name = r.name(pointer(obj, 40)?)?;
         if missing.is_some_and(|names| !names.contains(&name)) {
@@ -323,8 +323,22 @@ pub fn import(
     let mut textures = BTreeMap::new();
     // Account for aliased pointers too. Small inputs may reference the same buffers many times.
     let mut budget = 128 * 1024 * 1024;
-    load_images(pack, dictionary, "ytd", &mut textures, &mut budget, None)?;
-    load_images(pack, drawable, "ydr", &mut textures, &mut budget, None)?;
+    load_images(
+        pack,
+        dictionary,
+        textures::inspect(dictionary, "ytd")?.textures,
+        &mut textures,
+        &mut budget,
+        None,
+    )?;
+    load_images(
+        pack,
+        drawable,
+        textures::inspect(drawable, "ydr")?.textures,
+        &mut textures,
+        &mut budget,
+        None,
+    )?;
     let StaticDrawable {
         materials, meshes, ..
     } = read_static(drawable, None)?;
@@ -356,7 +370,7 @@ pub fn import(
         load_images(
             pack,
             &parent,
-            "ytd",
+            textures::inspect(&parent, "ytd")?.textures,
             &mut textures,
             &mut budget,
             Some(&missing),

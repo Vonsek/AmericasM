@@ -591,3 +591,54 @@ fn preserves_legacy_explicit_alpha_and_bgra_bytes_in_the_pool() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn embedded_textures_are_scoped_to_the_selected_dictionary_member() {
+    use americasm_assetconv::texture::TtpfPool;
+    let mut d = triangle();
+    d.copy_within(0..96, 1712);
+    d.copy_within(0..96, 1872);
+    d.copy_within(256..288, 2016);
+    sys(&mut d, 1872 + 16, 2016);
+    d[..96].fill(0);
+    sys(&mut d, 32, 144);
+    sys(&mut d, 48, 160);
+    set(&mut d, 40, 0x20002);
+    set(&mut d, 56, 0x20002);
+    set(&mut d, 144, 42);
+    set(&mut d, 148, 65);
+    sys(&mut d, 160, 1712);
+    sys(&mut d, 168, 1872);
+    dictionary(&mut d, 3008, "wall");
+    dictionary(&mut d, 3424, "wall");
+    sys(&mut d, 2024, 3424);
+    set(&mut d, 3424 + 96 + 112, 0x60000020);
+    let mut ydd = resource(165, d);
+    let start = ydd.len() - 512;
+    ydd[start + 32..start + 56].fill(88);
+    let dir = std::env::temp_dir().join(format!("assetconv-embedded-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("shape.ydd"), ydd).unwrap();
+    let row = "tile\t1200\tshape.ydd\t42\t-\t0\t0\t0\t0\t0\t0\t1\t1\t1\n";
+    fs::write(
+        dir.join("jobs.tsv"),
+        format!("{row}{}", row.replace("42", "65")),
+    )
+    .unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_americasm-assetconv"))
+        .current_dir(&dir)
+        .args(["pack", "sky", "jobs.tsv", "out"])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let pool = TtpfPool::open(dir.join("out/sky.ttpf")).unwrap();
+    assert_eq!(pool.len(), 2);
+    let mut samples = [0, 1].map(|i| pool.decode_texture(i).unwrap().mips[0][0]);
+    samples.sort();
+    assert_eq!(samples, [21, 88]);
+    fs::remove_dir_all(dir).unwrap();
+}
