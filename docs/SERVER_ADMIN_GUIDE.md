@@ -174,5 +174,5 @@ money, items and car):
    `americasm.db-wal` / `americasm.db-shm` files are left beside the restored file.
 6. Start the server. Data saved after the backup was taken is not in it.
 
-If you use PostgreSQL (section 9), back that database up with `pg_dump` as well: there the
-SQLite backup holds only resource data.
+If you use PostgreSQL (section 9), back that database up with `pg_dump` as well: PostgreSQL is
+then the store of record for core data and overwrites the local copy at start.
