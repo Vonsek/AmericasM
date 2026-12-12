@@ -5,11 +5,12 @@
 (function () {
   const startedAt = Date.now();
   let tips = [
-    "Press F8 at any time to open the developer console.",
-    "Press T to chat and F11 to cycle proximity voice range.",
-    "All gameplay traffic is encrypted with ChaCha20-Poly1305 AEAD.",
+    "Press F8 to open the console.",
+    "Press T to chat. Hold N to talk to nearby players.",
+    "Hold Z to see who is online.",
   ];
   let tipIndex = 0;
+  let closed = false;
 
   function byId(id) {
     return document.getElementById(id);
@@ -71,13 +72,13 @@
     if (typeof cfg.discord_url === "string" && cfg.discord_url.trim()) {
       const b = document.createElement("span");
       b.className = "ls-badge";
-      b.textContent = "DISCORD: " + cfg.discord_url.trim();
+      b.textContent = "Discord · " + cfg.discord_url.trim();
       frag.appendChild(b);
     }
     if (typeof cfg.website_url === "string" && cfg.website_url.trim()) {
       const b = document.createElement("span");
       b.className = "ls-badge";
-      b.textContent = "WEB: " + cfg.website_url.trim();
+      b.textContent = "Website · " + cfg.website_url.trim();
       frag.appendChild(b);
     }
     linksWrap.replaceChildren(frag);
@@ -98,15 +99,19 @@
 
   window.addEventListener("message", function (ev) {
     const data = ev && ev.data;
-    if (!data || typeof data !== "object") {
+    if (closed || !data || typeof data !== "object") {
       return;
     }
     if (data.type === "loading:config") {
       let merged = {};
       if (typeof data.raw_json === "string" && data.raw_json.trim()) {
         try {
-          merged = JSON.parse(data.raw_json) || {};
-        } catch (_) {}
+          merged = JSON.parse(data.raw_json);
+          if (!merged || typeof merged !== "object" || Array.isArray(merged)) return;
+        } catch (error) {
+          console.warn("Could not read the loading screen settings.", error);
+          return;
+        }
       } else if (data.config && typeof data.config === "object") {
         merged = Object.assign({}, data.config);
       }
@@ -119,7 +124,9 @@
           if (!merged.website_url && links.website_url) {
             merged.website_url = links.website_url;
           }
-        } catch (_) {}
+        } catch (error) {
+          console.warn("Could not read the server links.", error);
+        }
       }
       if ((!Array.isArray(merged.tips) || merged.tips.length === 0) && Array.isArray(data.tips) && data.tips.length > 0) {
         merged.tips = data.tips;
@@ -131,10 +138,8 @@
     } else if (data.type === "loading:progress") {
       applyProgress(data);
     } else if (data.type === "loading:shutdown") {
-      // The page body is opaque; clear it too or the frame keeps covering the game.
+      closed = true;
       byId("ls-root").classList.add("hidden");
-      document.documentElement.style.backgroundColor = "transparent";
-      document.body.style.backgroundColor = "transparent";
       window.clearInterval(elapsedTimer);
     }
   });

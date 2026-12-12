@@ -2657,7 +2657,7 @@
     }
     byId("ls-preview-title").textContent = titleEl.value.trim() || "AmericasM Dedicated Server";
     byId("ls-preview-subtitle").textContent =
-      subEl.value.trim() || "LMP2 ChaCha20-Poly1305 AEAD · Dedicated Multiplayer";
+      subEl.value.trim() || "AmericasM multiplayer";
     const links = [];
     if (discEl.value.trim()) {
       links.push(discEl.value.trim());
