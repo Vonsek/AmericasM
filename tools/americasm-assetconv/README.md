@@ -53,6 +53,8 @@ For a version 162 YFT, the packer uses only the intact primary high-detail model
 
 This command bakes static transforms into one ZDR and ZTYP per tile. The pack shares one TTPF of referenced diffuse textures. Terrain uses the base layer and UV0. Secondary material slots, including extra terrain layers, are reported as unbound. The job fails on unresolved diffuse references. Before writing, it checks geometry, UVs, pool contents and archetype bounds. It splits large sets of triangles to keep the 16-bit position axis within a millimetre. Limit jobs to 4096 geometries per tile, 256 MiB of linear textures and 512 MiB of drawables. Use a new output directory outside version control. Inputs and generated assets remain private.
 
+Add `--stream-materials` to prepare small diffuse images for the texture streamer and mark cutouts from their alpha coverage. Add `--merge-static` to combine compatible opaque or cutout surfaces inside a tile. The converter keeps the material, vertex attributes and triangles, and splits batches at position precision and index limits. Compare `input_meshes` and `output_meshes` in the report. Use separate tiles for geometry that should stream independently.
+
 By default a non-finite UV rejects the pack. For a visual survey, append `--repair-uv` to project just those UV pairs onto the dominant local plane at one repeat per eight units. The report counts replacements per instance. This is an approximation. Finite UV pairs are unchanged, and invalid positions, normals and tangents still reject the job.
 
 ## Static collision

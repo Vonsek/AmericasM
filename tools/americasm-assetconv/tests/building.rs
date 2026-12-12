@@ -1110,3 +1110,94 @@ fn diffuse_props_store_xyz_normals_independent_of_uv_tangents() {
     broken.layout.formats[4] = 41;
     assert!(broken.decode_vertices(&raw.gfx).is_err());
 }
+
+#[test]
+fn joins_compatible_placements_without_merging_unrelated_surfaces() {
+    use americasm_assetconv::{model::drawable::Drawable, rsc::header::Rsc8Container};
+    let dir = std::env::temp_dir().join(format!("assetconv-merge-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let mut surface = vec![0; 4096];
+    dictionary(&mut surface, 0, "wall");
+    fs::write(dir.join("surface.ytd"), resource(13, surface)).unwrap();
+    fs::write(dir.join("wall.ydr"), resource(165, triangle())).unwrap();
+    let mut other = triangle();
+    set(&mut other, 480, 0);
+    fs::write(dir.join("roof.ydr"), resource(165, other)).unwrap();
+    let mut rows = String::new();
+    for (name, dict, offset) in [
+        ("wall", "surface.ytd", 0),
+        ("roof", "-", 0),
+        ("wall", "surface.ytd", 10),
+        ("wall", "surface.ytd", 200),
+    ] {
+        rows += &format!(
+            "tile\t2000\t{name}.ydr\t-\t{dict}\t{offset}\t{offset}\t{offset}\t0\t0\t0\t1\t1\t1\n"
+        );
+    }
+    fs::write(dir.join("jobs.tsv"), rows).unwrap();
+    let run_pack = |output: &str, flags: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_americasm-assetconv"))
+            .current_dir(&dir)
+            .args(["pack", "test", "jobs.tsv", output])
+            .args(flags)
+            .output()
+            .unwrap()
+    };
+    let before = run_pack("single", &["--stream-materials"]);
+    assert!(
+        before.status.success(),
+        "{}",
+        String::from_utf8_lossy(&before.stderr)
+    );
+    let after = run_pack(
+        "batch",
+        &["--merge-static", "--stream-materials", "--repair-uv"],
+    );
+    assert!(
+        after.status.success(),
+        "{}",
+        String::from_utf8_lossy(&after.stderr)
+    );
+    let decode = |name: &str| {
+        let c = Rsc8Container::from_rsc8_bytes(&fs::read(dir.join(name).join("tile.zdr")).unwrap())
+            .unwrap();
+        let d = Drawable::parse(&c.sys, c.gfx.len(), 0).unwrap();
+        let m = &d.lods[0].models[0].geometries;
+        let mut faces = Vec::new();
+        for g in m {
+            let v = g.decode_vertices(&c.gfx).unwrap();
+            let key = d.shader_group.as_ref().unwrap().shaders[usize::from(g.shader_index)]
+                .textures[0]
+                .as_ref()
+                .unwrap()
+                .asset_key;
+            for tri in g.decode_indices(&c.gfx).unwrap().triangles {
+                faces.push((
+                    key,
+                    tri.map(|i| {
+                        let i = usize::try_from(i).unwrap();
+                        (
+                            v.positions[i].map(|p| (p * 1000.).round() as i32),
+                            v.normals[i].map(f32::to_bits),
+                            v.uvs[0][i].map(f32::to_bits),
+                            v.colors[0][i],
+                        )
+                    }),
+                ));
+            }
+        }
+        faces.sort();
+        (m.len(), faces, d.bounds)
+    };
+    let (a, orig, orig_box) = decode("single");
+    let (b, merged, merged_box) = decode("batch");
+    assert_eq!((a, b), (4, 3));
+    assert_eq!(orig, merged);
+    assert_eq!(orig_box, merged_box);
+    assert!(
+        !run_pack("bad", &["--merge-static", "--merge-static"])
+            .status
+            .success()
+    );
+    fs::remove_dir_all(dir).unwrap();
+}

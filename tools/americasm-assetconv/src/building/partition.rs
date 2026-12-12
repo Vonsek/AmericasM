@@ -83,3 +83,52 @@ pub(super) fn append(mesh: DrawableMeshInput, out: &mut Vec<DrawableMeshInput>) 
     out.push(extract(&mesh, &mesh.triangles[start..])?);
     Ok(())
 }
+
+/// Coalesce only validated, transformed static geometry. Each input has
+/// position, normal, color 0, UV 0 and optionally one tangent, as decoded
+/// by legacy::geometry. Preserve face order within each material.
+pub(super) fn merge_static(meshes: &mut Vec<DrawableMeshInput>) -> Result<()> {
+    let mut last = HashMap::<(u16, bool), (usize, Aabb)>::new();
+    let mut packed = Vec::<DrawableMeshInput>::new();
+    for mesh in std::mem::take(meshes) {
+        let v = &mesh.vertices;
+        let mut bounds = Aabb::empty();
+        for &p in &v.positions {
+            bounds.expand(p);
+        }
+        let key = (mesh.shader_index, !v.tangents.is_empty());
+        if let Some((index, previous)) = last.get_mut(&key) {
+            let dst = &mut packed[*index];
+            let mut combined = *previous;
+            combined.merge(bounds);
+            // Even three distinct cluster references per triangle fit u16.
+            if fits(combined)
+                && dst.triangles.len() + mesh.triangles.len() <= usize::from(u16::MAX) / 3
+                && dst.vertices.positions.len() + v.positions.len() <= usize::from(u16::MAX)
+                && dst.vertices.uv_scale == v.uv_scale
+                && dst.vertices.has_slot33 == v.has_slot33
+            {
+                let out = &mut dst.vertices;
+                let offset = u32::try_from(out.positions.len())?;
+                let mut src = mesh.vertices;
+                out.positions.append(&mut src.positions);
+                out.normals.append(&mut src.normals);
+                out.tangents.append(&mut src.tangents);
+                out.colors[0].append(&mut src.colors[0]);
+                out.uvs[0].append(&mut src.uvs[0]);
+                dst.triangles
+                    .extend(mesh.triangles.into_iter().map(|t| t.map(|i| i + offset)));
+                *previous = combined;
+                continue;
+            }
+        }
+        last.insert(key, (packed.len(), bounds));
+        packed.push(mesh);
+    }
+    for mesh in &mut packed {
+        let v = &mut mesh.vertices;
+        (v.pos_bias, v.pos_scale, v.thin_axis) = compute_pos_quantisation(&v.positions);
+    }
+    *meshes = packed;
+    Ok(())
+}

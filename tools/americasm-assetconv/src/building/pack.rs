@@ -216,6 +216,36 @@ pub fn pack_materials(
     uv_policy: legacy::UvPolicy,
     stream_materials: bool,
 ) -> Result<String> {
+    pack_with_options(
+        name,
+        manifest,
+        out,
+        PackOptions {
+            uv_policy,
+            stream_materials,
+            merge_static: false,
+        },
+    )
+}
+
+#[derive(Clone, Copy)]
+pub struct PackOptions {
+    pub uv_policy: legacy::UvPolicy,
+    pub stream_materials: bool,
+    pub merge_static: bool,
+}
+
+pub fn pack_with_options(
+    name: &str,
+    manifest: &Path,
+    out: &Path,
+    options: PackOptions,
+) -> Result<String> {
+    let PackOptions {
+        uv_policy,
+        stream_materials,
+        merge_static,
+    } = options;
     if !valid_name(name) || out.try_exists()? {
         return Err("choose a valid pack name and new output directory".into());
     }
@@ -252,6 +282,7 @@ pub fn pack_materials(
     let mut output = Vec::new();
     let (mut instances, mut triangles, mut unbound) = (0, 0, 0);
     let mut remaining = 512usize * 1024 * 1024;
+    let (mut original_meshes, mut written_meshes) = (0usize, 0usize);
     for (tile_name, rows) in &groups {
         let distance = rows[0].1.distance;
         let mut tile = Building {
@@ -269,6 +300,11 @@ pub fn pack_materials(
                 .map_err(|e| format!("line {line}, {}: {e}", row.model))?;
             instances += 1;
         }
+        original_meshes += tile.meshes.len();
+        if merge_static {
+            super::partition::merge_static(&mut tile.meshes)?;
+        }
+        written_meshes += tile.meshes.len();
         let mut bounds = Aabb::empty();
         for mesh in &tile.meshes {
             for &p in &mesh.vertices.positions {
@@ -311,7 +347,7 @@ pub fn pack_materials(
         fs::File::create_new(out.join(file))?.write_all(&bytes)?;
     }
     Ok(format!(
-        "placements={instances} tiles={} triangles={triangles} textures={} auxiliary_samplers_unbound={unbound} repaired_uvs={}",
+        "placements={instances} tiles={} triangles={triangles} textures={} auxiliary_samplers_unbound={unbound} repaired_uvs={} input_meshes={original_meshes} output_meshes={written_meshes}",
         groups.len(),
         catalog.images.len(),
         catalog.repaired_uvs
