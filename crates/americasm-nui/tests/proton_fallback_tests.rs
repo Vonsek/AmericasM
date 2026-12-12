@@ -24,9 +24,7 @@ fn host_env_classification_detects_native_wine_and_proton() {
 
     let proton_compat = HostEnvSnapshot {
         wine_prefix: Some("/compat/pfx".to_owned()),
-        steam_compat_data_path: Some(
-            "/home/deck/.local/share/Steam/steamapps/compatdata/123".to_owned(),
-        ),
+        steam_compat_data_path: Some("/home/deck/.local/share/Steam/steamapps/compatdata/123".to_owned()),
         ..HostEnvSnapshot::default()
     };
     assert_eq!(proton_compat.classify(), HostRuntimeEnv::ProtonSteamDeck);
@@ -92,12 +90,7 @@ fn proton_fallback_bridge_manages_banners_chat_toasts_browser_and_focus() {
         ));
     }
     assert_eq!(bridge.banners().len(), MAX_FALLBACK_BANNERS);
-    assert!(
-        bridge
-            .banners()
-            .iter()
-            .all(|b| !b.title.contains('\r') && !b.title.contains('\n'))
-    );
+    assert!(bridge.banners().iter().all(|b| !b.title.contains('\r') && !b.title.contains('\n')));
     assert!(bridge.clear_banner("banner-09"));
 
     // Chat: bounded ring buffer + sanitization
@@ -121,12 +114,7 @@ fn proton_fallback_bridge_manages_banners_chat_toasts_browser_and_focus() {
     assert_eq!(bridge.active_toasts().len(), MAX_FALLBACK_TOASTS);
     let expired = bridge.tick_expire_toasts(2_000);
     assert!(expired > 0);
-    assert!(
-        bridge
-            .active_toasts()
-            .iter()
-            .all(|t| t.expires_at_ms > 2_000)
-    );
+    assert!(bridge.active_toasts().iter().all(|t| t.expires_at_ms > 2_000));
 
     // Server browser + focus lease
     bridge.set_server_browser_entries(vec![

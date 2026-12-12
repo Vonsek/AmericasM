@@ -1016,15 +1016,8 @@ mod tests {
         let x = sprint(&mut ac, pid, 0.0, 20, t0);
         let t_back = t0 + Duration::from_millis(1_000 + 2_500);
         let full = 16.0 * 2.5 + 12.0 - 0.5;
-        ac.validate_movement(
-            pid,
-            [x + full, 0.0, 10.0],
-            MovementMode::OnFoot,
-            40,
-            false,
-            t_back,
-        )
-        .expect("one packet may cover the silence");
+        ac.validate_movement(pid, [x + full, 0.0, 10.0], MovementMode::OnFoot, 40, false, t_back)
+            .expect("one packet may cover the silence");
         ac.validate_movement(
             pid,
             [x + full + 20.0, 0.0, 10.0],
@@ -1038,15 +1031,8 @@ mod tests {
         // Credit left by a small step expires after CATCHUP_WINDOW.
         let mut ac = AntiCheatEngine::default();
         let x = sprint(&mut ac, pid, 0.0, 20, t0);
-        ac.validate_movement(
-            pid,
-            [x + 0.45, 0.0, 10.0],
-            MovementMode::OnFoot,
-            40,
-            false,
-            t_back,
-        )
-        .expect("first state after the silence");
+        ac.validate_movement(pid, [x + 0.45, 0.0, 10.0], MovementMode::OnFoot, 40, false, t_back)
+            .expect("first state after the silence");
         let late = t_back + CATCHUP_WINDOW + Duration::from_millis(100);
         let finding = ac
             .validate_movement(
@@ -1063,25 +1049,11 @@ mod tests {
         // The credit is spent once: two jumps that together exceed it are caught.
         let mut ac = AntiCheatEngine::default();
         let x = sprint(&mut ac, pid, 0.0, 20, t0);
-        ac.validate_movement(
-            pid,
-            [x + 0.45, 0.0, 10.0],
-            MovementMode::OnFoot,
-            40,
-            false,
-            t_back,
-        )
-        .expect("first state after the silence");
+        ac.validate_movement(pid, [x + 0.45, 0.0, 10.0], MovementMode::OnFoot, 40, false, t_back)
+            .expect("first state after the silence");
         let t1 = t_back + Duration::from_millis(20);
-        ac.validate_movement(
-            pid,
-            [x + 40.0, 0.0, 10.0],
-            MovementMode::OnFoot,
-            40,
-            false,
-            t1,
-        )
-        .expect("rest of the burst within the credit");
+        ac.validate_movement(pid, [x + 40.0, 0.0, 10.0], MovementMode::OnFoot, 40, false, t1)
+            .expect("rest of the burst within the credit");
         ac.validate_movement(
             pid,
             [x + 40.0 + 30.0, 0.0, 10.0],

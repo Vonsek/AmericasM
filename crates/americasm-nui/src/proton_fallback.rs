@@ -86,8 +86,7 @@ impl HostEnvSnapshot {
             wine_prefix: non_empty_env("WINEPREFIX"),
             steam_compat_data_path: non_empty_env("STEAM_COMPAT_DATA_PATH"),
             proton_version: non_empty_env("PROTON_VERSION"),
-            steam_deck: non_empty_env("SteamDeck")
-                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
+            steam_deck: non_empty_env("SteamDeck").is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
             ntdll_has_wine_export: probe_ntdll_wine_get_version(),
         }
     }
@@ -300,7 +299,13 @@ impl ProtonFallbackBridge {
     }
 
     /// Inserts or updates a HUD banner, capping active banners at [`MAX_FALLBACK_BANNERS`].
-    pub fn set_banner(&mut self, id: &str, title: &str, subtitle: &str, accent_rgba: u32) -> bool {
+    pub fn set_banner(
+        &mut self,
+        id: &str,
+        title: &str,
+        subtitle: &str,
+        accent_rgba: u32,
+    ) -> bool {
         let clean_id = sanitize_line(id, 48);
         if clean_id.is_empty() {
             return false;
@@ -333,7 +338,13 @@ impl ProtonFallbackBridge {
     }
 
     /// Appends a sanitized chat message to the bounded ring buffer and returns its sequence number.
-    pub fn push_chat(&mut self, sender: &str, channel: &str, text: &str, timestamp_ms: u64) -> u64 {
+    pub fn push_chat(
+        &mut self,
+        sender: &str,
+        channel: &str,
+        text: &str,
+        timestamp_ms: u64,
+    ) -> u64 {
         let seq = self.alloc_seq();
         while self.chat.len() >= MAX_FALLBACK_CHAT_MESSAGES {
             self.chat.pop_front();

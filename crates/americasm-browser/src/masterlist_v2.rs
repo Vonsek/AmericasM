@@ -255,12 +255,7 @@ pub fn verify_endpoint_proof(
 ) -> Result<(), MasterlistV2Error> {
     let vk = VerifyingKey::from_bytes(&hb.public_key)
         .map_err(|_| MasterlistV2Error::InvalidPublicKey)?;
-    let msg = endpoint_proof_bytes(
-        &hb.public_key,
-        &hb.payload.endpoint,
-        &hb.payload.name,
-        nonce,
-    );
+    let msg = endpoint_proof_bytes(&hb.public_key, &hb.payload.endpoint, &hb.payload.name, nonce);
     vk.verify_strict(&msg, &Signature::from_bytes(signature))
         .map_err(|_| MasterlistV2Error::InvalidSignature)
 }
@@ -601,9 +596,9 @@ impl FederatedIdentity {
             }
             if subject.is_empty()
                 || subject.len() > MAX_SSO_SUBJECT_LEN
-                || !subject
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_')
+                || !subject.bytes().all(|b| {
+                    b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_'
+                })
             {
                 return Err(MasterlistV2Error::InvalidFederatedIdentity {
                     raw: raw.to_owned(),
