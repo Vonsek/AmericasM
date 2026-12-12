@@ -96,7 +96,8 @@ fn geometry(r: &Resource, addr: usize, shader_index: u16) -> Result<DrawableMesh
         (0x59, 36, 4) | (0x4059, 52, 5)
     ) || half(decl, 4)? != stride
         || word(decl, 8)? != 0x55996996
-        || word(decl, 12)? != 0x67555555
+        // The final nibble encodes channel 15. Neither accepted layout uses it.
+        || (word(decl, 12)? & 0x0fff_ffff) != 0x0755_5555
     {
         return Err(format!(
             "unsupported vertex declaration {:#x}, stride {stride}",

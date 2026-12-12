@@ -490,3 +490,17 @@ fn separates_distant_faces_without_losing_positions_or_materials() {
         assert_eq!(verts.uvs[0], [[-5.25, 0.75]; 3]);
     }
 }
+
+#[test]
+fn unused_vertex_channels_do_not_change_active_formats() {
+    use americasm_assetconv::{building::read_static, rsc7::decode};
+    let mut model = triangle();
+    set(&mut model, 780, 0x77555555);
+    let decode_model = |d: Vec<u8>| read_static(&decode(&resource(165, d), 165).unwrap(), None);
+    let actual = decode_model(model.clone()).unwrap();
+    let expected = decode_model(triangle()).unwrap();
+    assert_eq!(actual.meshes[0].vertices, expected.meshes[0].vertices);
+    // An incompatible UV0 type changes a consumed channel.
+    set(&mut model, 776, 0x56996996);
+    assert!(decode_model(model).is_err());
+}
