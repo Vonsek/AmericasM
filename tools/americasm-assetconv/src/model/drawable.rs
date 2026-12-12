@@ -391,6 +391,7 @@ pub fn write_drawable_at_distance(
         texture_keys,
         distance,
         &std::collections::BTreeSet::new(),
+        false,
     )
 }
 
@@ -400,6 +401,7 @@ pub(crate) fn write_static_materials(
     texture_keys: &[u64],
     distance: f32,
     cutouts: &std::collections::BTreeSet<u64>,
+    distant_textures: bool,
 ) -> Result<Rsc8Container, ModelError> {
     if !(0.1..=20000.).contains(&distance) {
         return Err(ModelError::Invalid("invalid draw distance".into()));
@@ -610,7 +612,7 @@ pub(crate) fn write_static_materials(
     write_f32(&mut b.sys, dr_off + 0x7C, 9998.0);
     write_u32(&mut b.sys, dr_off + 0x80, u32::from(draw_mask));
 
-    super::streaming::write_streaming(&mut b, dr_off, meshes, &geom_aabbs)?;
+    super::streaming::write_streaming(&mut b, dr_off, meshes, &geom_aabbs, distant_textures)?;
     let (sys, gfx) = b.finish();
     Ok(Rsc8Container::from_segments(
         ResourceKind::Drawable.version(),

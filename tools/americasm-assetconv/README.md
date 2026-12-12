@@ -59,6 +59,8 @@ Use `--shared-materials KEYS.tsv` for tile jobs that share prebuilt pools. In th
 
 Add `--stream-materials` to prepare small diffuse images for the texture streamer and mark cutouts from their alpha coverage. Add `--merge-static` to combine compatible opaque or cutout surfaces inside a tile. The converter keeps the material, vertex attributes and triangles, and splits batches at position precision and index limits. Compare `input_meshes` and `output_meshes` in the report. Use separate tiles for geometry that should stream independently.
 
+Use `--distant-textures` when repeating textures lose detail or turn black on distant scenery. The flag raises the UV0 streaming area after transforms and batching. Floors are 256 m² for geometry up to 5 m across, 1,600 m² above 5 m, 6,400 m² above 22 m and 23,500 m² above 85 m or 35 m in height. Larger measured ratios are preserved. Other UV channels, vertices, draw distance and image data remain unchanged. The defaults use measured ratios alone. These empirical floors can increase video memory use. Test distant and near views on the intended hardware before enabling them across a whole map.
+
 By default a non-finite UV rejects the pack. For a visual survey, append `--repair-uv` to project just those UV pairs onto the dominant local plane at one repeat per eight units. The report counts replacements per instance. This is an approximation. Finite UV pairs are unchanged, and invalid positions, normals and tangents still reject the job.
 
 ## Static collision

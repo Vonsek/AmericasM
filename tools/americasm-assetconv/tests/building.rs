@@ -1347,3 +1347,87 @@ fn shared_tiles_resolve_names_per_dictionary_and_reject_missing_links() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn distant_textures_only_raise_the_first_uv_streaming_area() {
+    use americasm_assetconv::rsc::{
+        decode_sys_ptr, header::Rsc8Container, read_f32, read_u64, write_f32,
+    };
+    let dir = std::env::temp_dir().join(format!("assetconv-far-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    // Five flat surfaces, one tall facade, and one with a large measured ratio.
+    let mut rows = String::new();
+    let cases = [
+        ("small", 1., 0., 256.),
+        ("post", 6., 0., 1600.),
+        ("roof", 23., 0., 6400.),
+        ("wall", 1., 36., 23500.),
+        ("deck", 86., 0., 23500.),
+        ("edge", 5., 0., 256.),
+        ("fine", 1., 0., 65536.),
+    ];
+    for (name, width, height, _) in cases {
+        let mut shape = triangle();
+        write_f32(&mut shape, 800 + 36, width);
+        write_f32(&mut shape, 800 + 72 + 8, height);
+        let step = if name == "fine" { 1. / 256. } else { 1. };
+        write_f32(&mut shape, 800 + 36 + 28, -5.25 + step);
+        write_f32(&mut shape, 800 + 72 + 32, 0.75 + step);
+        fs::write(dir.join(format!("{name}.ydr")), resource(165, shape)).unwrap();
+        rows += &format!("{name}\t2500\t{name}.ydr\t-\tred\t0\t0\t0\t0\t0\t0\t1\t1\t1\n");
+    }
+    fs::write(dir.join("tiles.tsv"), rows).unwrap();
+    fs::write(dir.join("keys.tsv"), "red\twall\t000000000000001a\t1\n").unwrap();
+    let run = |out: &str, extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_americasm-assetconv"))
+            .current_dir(&dir)
+            .args([
+                "pack",
+                "test",
+                "tiles.tsv",
+                out,
+                "--shared-materials",
+                "keys.tsv",
+                "--merge-static",
+                "--repair-uv",
+            ])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let baseline = run("baseline", &[]);
+    assert!(
+        baseline.status.success(),
+        "{}",
+        String::from_utf8_lossy(&baseline.stderr)
+    );
+    let distant = run("distant", &["--distant-textures"]);
+    assert!(
+        distant.status.success(),
+        "{}",
+        String::from_utf8_lossy(&distant.stderr)
+    );
+    for (name, _, _, floor) in cases {
+        let read =
+            |folder: &str, ext: &str| fs::read(dir.join(format!("{folder}/{name}.{ext}"))).unwrap();
+        let mut before = Rsc8Container::from_rsc8_bytes(&read("baseline", "zdr")).unwrap();
+        let after = Rsc8Container::from_rsc8_bytes(&read("distant", "zdr")).unwrap();
+        let ptr = |at| decode_sys_ptr(read_u64(&before.sys, at), before.sys.len()).unwrap();
+        let area = ptr(ptr(0xb0));
+        if name == "small" {
+            assert_eq!(read_f32(&before.sys, area), 1.);
+        }
+        assert_eq!(read_f32(&after.sys, area), floor, "{name}");
+        write_f32(&mut before.sys, area, floor);
+        assert_eq!(before.sys, after.sys);
+        assert_eq!(before.gfx, after.gfx);
+        assert_eq!(read("baseline", "ztyp"), read("distant", "ztyp"));
+    }
+    assert!(
+        !run("bad", &["--distant-textures", "--distant-textures"])
+            .status
+            .success()
+    );
+    assert!(!dir.join("bad").exists());
+    fs::remove_dir_all(dir).unwrap();
+}
