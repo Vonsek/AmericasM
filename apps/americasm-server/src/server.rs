@@ -2,8 +2,9 @@
 //! with Ed25519 identity authentication, admin authorization, rate limiting,
 //! persistent bans, anticheat sanity checks, vehicle entity registry, and simulated ghost bots.
 
-mod moderation;
 pub(crate) mod history;
+pub mod maintenance;
+mod moderation;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::f32::consts::TAU;
@@ -2085,6 +2086,7 @@ pub struct Server {
     economy_bridge: Arc<ServerEconomyBridge>,
     audit_log: AdminAuditLog,
     history: history::History,
+    maintenance: Option<maintenance::Maintenance>,
     log_buffer: Arc<LogRingBuffer>,
     /// True once `main.rs` shares the tracing layer's buffer: script prints then already reach
     /// it through `tracing::info!`, and pushing them again showed every line twice in the panel.
@@ -2767,6 +2769,7 @@ impl Server {
             economy_bridge,
             audit_log,
             history,
+            maintenance: None,
             log_buffer: Arc::new(LogRingBuffer::new()),
             log_buffer_fed_by_tracing: false,
             tick_ema_us: 0.0,
@@ -4360,6 +4363,9 @@ impl Server {
                         r#"{{"ok":true,"saved_file":{saved_file},"loading_screen":{full_json}}}"#
                     ),
                 )
+            }
+            AdminApiRequest::Maintenance { supervisor, body } => {
+                self.maintenance_request(supervisor, body)
             }
             AdminApiRequest::Audit { limit } => (200, self.audit_log.tail_json(limit)),
             AdminApiRequest::PlayerHistory { search, event, limit } => {

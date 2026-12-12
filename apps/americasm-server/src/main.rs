@@ -1,5 +1,7 @@
 //! Dedicated headless N-player UDP server binary (`americasm-server.exe`).
 
+mod supervisor;
+
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,6 +31,16 @@ static SHUTDOWN: AtomicBool = AtomicBool::new(false);
     about = "Dedicated headless N-player UDP multiplayer server for LARP"
 )]
 struct Cli {
+    /// Run under a parent process for scheduled restarts and optional crash recovery.
+    #[arg(long, conflicts_with = "init")]
+    supervise: bool,
+
+    #[arg(long, hide = true, requires = "supervise")]
+    worker_crash_count: Option<u32>,
+
+    #[arg(long, hide = true, requires = "worker_crash_count", default_value_t = 0)]
+    worker_last_crash: u64,
+
     /// Path to optional TOML (`server.toml`) or resource-based CFG (`server.cfg`) config file.
     #[arg(long, default_value = "server.toml")]
     config: PathBuf,
@@ -117,6 +129,9 @@ fn main() -> Result<()> {
     install_ctrlc_handler();
 
     let cli = Cli::parse();
+    if cli.supervise && cli.worker_crash_count.is_none() {
+        return supervisor::run(&cli.config);
+    }
 
     if cli.init {
         run_init_setup(&cli)?;
@@ -330,6 +345,10 @@ fn main() -> Result<()> {
 
     let mut server = Server::bind(cfg).context("americasm-server failed to start")?;
     server.attach_log_buffer(global_log_buffer());
+    let supervised = cli.worker_crash_count.is_some();
+    if let Some(count) = cli.worker_crash_count {
+        server.supervise(&cli.config, count, cli.worker_last_crash)?;
+    }
 
     let panel_url = server.web_panel_addr().map(|addr| format!("http://{addr}"));
     let asset_port = server.asset_http_addr().map(|a| a.port());
@@ -378,6 +397,9 @@ fn main() -> Result<()> {
                     Err(_) => break,
                 }
             }
+            if supervised {
+                SHUTDOWN.store(true, Ordering::Relaxed);
+            }
         })
         .context("failed to spawn stdin console thread")?;
 
@@ -388,6 +410,7 @@ fn main() -> Result<()> {
         sleep_margin_ms = sleep_margin.as_millis() as u64,
         "tick pacer ready"
     );
+    let mut scheduled = false;
     while !SHUTDOWN.load(Ordering::Relaxed) {
         let now = Instant::now();
         server.step(now);
@@ -416,6 +439,11 @@ fn main() -> Result<()> {
             }
         }
 
+        if supervised && !SHUTDOWN.load(Ordering::Relaxed) && server.restart_due(now) {
+            scheduled = true;
+            break;
+        }
+
         // Pace to the server's own broadcast deadline. Far from it, sleep 1 ms and step again
         // (that step receives input). In the last `sleep_margin` before it, wait without
         // stepping: a step per spin iteration re-ran the whole server loop (eviction scans,
@@ -437,6 +465,10 @@ fn main() -> Result<()> {
 
     tracing::info!("shutting down americasm-server...");
     server.shutdown();
+    if scheduled && !SHUTDOWN.load(Ordering::Relaxed) {
+        drop(server);
+        std::process::exit(americasm_server::server::maintenance::RESTART_EXIT);
+    }
     Ok(())
 }
 

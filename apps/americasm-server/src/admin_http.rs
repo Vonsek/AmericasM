@@ -268,6 +268,10 @@ pub enum AdminApiRequest {
     SetLoadingScreen {
         patch: LoadingScreenPatch,
     },
+    Maintenance {
+        supervisor: bool,
+        body: Option<String>,
+    },
     PlayerHistory {
         search: String,
         event: String,
@@ -908,6 +912,12 @@ impl AdminHttpServer {
                     .unwrap_or(50)
                     .clamp(1, 256);
                 AdminApiRequest::Audit { limit }
+            }
+            ("GET" | "POST", "/v1/schedule" | "/v1/supervisor") => {
+                AdminApiRequest::Maintenance {
+                    supervisor: path == "/v1/supervisor",
+                    body: (method == "POST").then(|| body_str.to_owned()),
+                }
             }
             ("GET", "/v1/players/history") => {
                 let query = query.unwrap_or_default();
