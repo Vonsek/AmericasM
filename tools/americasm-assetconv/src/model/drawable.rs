@@ -375,6 +375,19 @@ pub fn write_standalone_drawable(
     meshes: &[DrawableMeshInput],
     texture_keys: &[u64],
 ) -> Result<Rsc8Container, ModelError> {
+    write_drawable_at_distance(name, meshes, texture_keys, 50.)
+}
+
+/// Select the last visible distance for a single-LOD static drawable.
+pub fn write_drawable_at_distance(
+    name: &str,
+    meshes: &[DrawableMeshInput],
+    texture_keys: &[u64],
+    distance: f32,
+) -> Result<Rsc8Container, ModelError> {
+    if !(0.1..=20000.).contains(&distance) {
+        return Err(ModelError::Invalid("invalid draw distance".into()));
+    }
     let mut b = SegmentBuilder::new();
     let dr_off = b.alloc_sys(Drawable::SIZE);
     let pm_off = b.alloc_sys(16);
@@ -565,7 +578,7 @@ pub fn write_standalone_drawable(
             write_f32(&mut b.sys, dr_off + 0x40 + k * 4, total_aabb.max[k]);
         }
     }
-    write_f32(&mut b.sys, dr_off + 0x70, 50.0);
+    write_f32(&mut b.sys, dr_off + 0x70, distance);
     write_f32(&mut b.sys, dr_off + 0x74, 9998.0);
     write_f32(&mut b.sys, dr_off + 0x78, 9998.0);
     write_f32(&mut b.sys, dr_off + 0x7C, 9998.0);

@@ -1,5 +1,7 @@
 //! Convert a single high-detail static building. Verify all generated files before emission.
 mod legacy;
+mod pack;
+mod partition;
 use crate::codec::murmur3::rage9_asset_key;
 use crate::model::{
     Aabb,
@@ -11,6 +13,7 @@ use crate::rsc7::decode;
 use crate::texture::{ChunkCodec, TtpfPool, TtpfPoolBuilder, TtpfWriteOptions};
 use legacy::Building;
 pub use legacy::{StaticDrawable, StaticMaterial, read_static};
+pub use pack::pack;
 use std::{
     fs,
     io::{Read, Write},
@@ -30,9 +33,11 @@ fn load(path: &Path, version: u32) -> Result<crate::rsc7::Resource> {
     Ok(decode(&file, version)?)
 }
 
-fn pool(source: &Building) -> Result<Vec<u8>> {
+fn pool(
+    textures: &std::collections::BTreeMap<String, crate::texture::TextureInput>,
+) -> Result<Vec<u8>> {
     let mut builder = TtpfPoolBuilder::new();
-    for texture in source.textures.values() {
+    for texture in textures.values() {
         builder.add_texture(texture.clone())?;
     }
     let bytes = builder.build(TtpfWriteOptions {
@@ -40,7 +45,7 @@ fn pool(source: &Building) -> Result<Vec<u8>> {
         ..Default::default()
     })?;
     let parsed = TtpfPool::parse(bytes)?;
-    for original in source.textures.values() {
+    for original in textures.values() {
         let got = parsed.decode_by_key(original.key)?;
         if got.width != original.width
             || got.height != original.height
@@ -128,6 +133,14 @@ fn check_drawable(source: &Building, bytes: &[u8], bounds: Aabb) -> Result<Measu
     Ok(stats)
 }
 
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 63
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
 pub fn convert(
     name: &str,
     ydr: &Path,
@@ -135,12 +148,7 @@ pub fn convert(
     out: &Path,
     parents: &[std::path::PathBuf],
 ) -> Result<String> {
-    if name.is_empty()
-        || name.len() > 63
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-    {
+    if !valid_name(name) {
         return Err(
             "use a lowercase ASCII asset stem of 1-63 letters, digits or underscores".into(),
         );
@@ -155,7 +163,7 @@ pub fn convert(
             bounds.expand(p);
         }
     }
-    let ttpf = pool(&source)?;
+    let ttpf = pool(&source.textures)?;
     let zdr = write_standalone_drawable(name, &source.meshes, &source.diffuse)?
         .to_rsc8_bytes_uncompressed()?;
     let stats = check_drawable(&source, &zdr, bounds)?;
