@@ -3,7 +3,7 @@ api_version = 2
 name = "americasm-weaponwheel"
 version = "1.0.0"
 author = "AmericasM Core"
-description = "Weapon wheel for any game mode: hold Tab, point at a weapon or gadget, let go to draw it (or tap Tab and click). The centre puts your hands away. Lists only what you own, plus binoculars, fishing rod and flashlight."
+description = "Weapon wheel for any game mode: hold Tab, point at a weapon or gadget, let go to draw it (or tap Tab and click). The centre puts your hands away. Lists only what you own, each with an icon."
 dependencies = []
 
 [capabilities]
@@ -20,6 +20,7 @@ cursor_allowed = true
 files = [
     "ui/index.html",
     "ui/style.css",
+    "ui/icons.js",
     "ui/app.js",
 ]
 

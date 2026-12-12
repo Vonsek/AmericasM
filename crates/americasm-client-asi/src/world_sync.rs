@@ -9125,8 +9125,8 @@ fn handheld_label(name: &str) -> &'static str {
 }
 
 /// What the weapon wheel lists for `ped`: every weapon item it owns (the inventory lookup the
-/// draw code uses), by group, then the handheld items, which anyone can draw (`/gadget` gives
-/// them on first use).
+/// draw code uses), by group, then the handheld items it owns. A new player owns none of them:
+/// `/gadget` (or a server) gives one, and it is listed from then on.
 ///
 /// # Safety
 /// Must run on the main script tick thread with a valid `ped` pointer.
@@ -9143,12 +9143,14 @@ pub unsafe fn engine_owned_weapons(
     {
         type FindFn = unsafe extern "C" fn(u32, u32) -> *mut u8;
         let find: FindFn = unsafe { std::mem::transmute(base + rva) };
+        let owns =
+            |item: u32| is_plausible_user_ptr(untag_ptr(unsafe { find(handle, item) } as u64));
         for &(group, items) in GROUP_ITEMS {
             if group == WeaponGroup::Unarmed {
                 continue;
             }
             for &item in items {
-                if is_plausible_user_ptr(untag_ptr(unsafe { find(handle, item) } as u64)) {
+                if owns(item) {
                     out.push(americasm_scripting::OwnedWeapon {
                         hash: item,
                         group: weapon_group_name(group).to_owned(),
@@ -9157,17 +9159,29 @@ pub unsafe fn engine_owned_weapons(
                 }
             }
         }
+        out.extend(
+            HANDHELD_ITEMS
+                .iter()
+                .filter(|&&(_, hash)| owns(hash))
+                .map(|&(name, hash)| americasm_scripting::OwnedWeapon {
+                    hash,
+                    group: "gadget".to_owned(),
+                    label: handheld_label(name).to_owned(),
+                }),
+        );
     }
-    out.extend(
-        HANDHELD_ITEMS
-            .iter()
-            .map(|&(name, hash)| americasm_scripting::OwnedWeapon {
-                hash,
-                group: "gadget".to_owned(),
-                label: handheld_label(name).to_owned(),
-            }),
-    );
     out
+}
+
+/// Whether the local player may hold `item`: empty hands, a handheld item (rod, binoculars,
+/// flashlight), or a weapon the server gave this session. Anything else came with the body (a
+/// game character's own loadout: 1.2.0 police and gang models started with a rifle or pistol).
+pub fn weapon_allowed(item: u32, granted: &std::collections::HashSet<u32>) -> bool {
+    use americasm_proto::game_weapons::{game_item_for, is_handheld_item};
+    item == 0
+        || is_handheld_item(item)
+        || granted.contains(&item)
+        || granted.iter().any(|&g| game_item_for(g) == item)
 }
 
 /// Length of the game's give-item request (`ScriptGiveReq`).
@@ -11301,6 +11315,19 @@ pub unsafe fn apply_vehicle_window_state(
 
 #[cfg(test)]
 mod layout_tests {
+
+    #[test]
+    fn only_granted_weapons_are_allowed() {
+        let mut granted = std::collections::HashSet::new();
+        // A game character's own rifle, and the binoculars nobody gave.
+        assert!(!weapon_allowed(0x298D_4E30, &granted));
+        assert!(weapon_allowed(0, &granted));
+        assert!(weapon_allowed(0xA120_AF7B, &granted));
+        granted.insert(0x298D_4E30);
+        assert!(weapon_allowed(0x298D_4E30, &granted));
+        assert!(!weapon_allowed(0xA0F6_D6A7, &granted));
+    }
+
     use super::*;
 
     #[test]

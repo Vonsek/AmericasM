@@ -1,19 +1,24 @@
-/* Weapon wheel (same look as the emote wheel). Flat surfaces, 1px borders, no gradients, no glow, no backdrop blur. */
+/* Weapon wheel: a ring of slices with white icons, the pointed slice lit, the pick large in the
+   centre. Flat fills, 1px lines, no gradients, no glow, no backdrop blur. */
 
 :root {
   --font-sans: "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
-  --bg-surface: #232C39;
-  --bg-surface-hover: #2F3B4D;
-  --bg-inset: #11161E;
-  --border: #2E3A4B;
-  --border-strong: #4A5B72;
+  --ring: rgba(9, 12, 17, 0.78);
+  --slice: rgba(30, 38, 50, 0.86);
+  --slice-line: rgba(255, 255, 255, 0.10);
+  --slice-hover: rgba(240, 244, 248, 0.92);
+  --icon: #F0F4F8;
+  --icon-dim: rgba(240, 244, 248, 0.18);
+  --icon-on-light: #10151C;
   --text-primary: #F0F4F8;
   --text-secondary: #9AB0C4;
   --text-muted: #6B7E91;
   --accent: #4CA3E8;
-  --danger: #D94444;
-  --wheel-size: 460px;
-  --slot-size: 92px;
+  --bg-surface: #232C39;
+  --bg-inset: #11161E;
+  --border: #2E3A4B;
+  --border-strong: #4A5B72;
+  --wheel-size: min(560px, 74vh);
 }
 
 * {
@@ -45,8 +50,29 @@ body {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 20px;
-  background-color: rgba(10, 13, 18, 0.45);
+  gap: 18px;
+  background-color: rgba(6, 8, 12, 0.35);
+}
+
+.backdrop.shown .wheel {
+  animation: ww-open 110ms ease-out;
+}
+
+@keyframes ww-open {
+  from {
+    opacity: 0;
+    transform: scale(0.92);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .backdrop.shown .wheel {
+    animation: none;
+  }
 }
 
 .wheel {
@@ -55,92 +81,128 @@ body {
   height: var(--wheel-size);
 }
 
-.wheel-ring {
-  position: absolute;
-  inset: 0;
-  border-radius: 50%;
-  border: 1px solid var(--border);
-  background-color: rgba(17, 22, 30, 0.82);
+.wheel-svg {
+  width: 100%;
+  height: 100%;
+  overflow: visible;
 }
 
-.slot {
-  position: absolute;
-  width: var(--slot-size);
-  height: var(--slot-size);
-  margin-left: calc(var(--slot-size) / -2);
-  margin-top: calc(var(--slot-size) / -2);
-  border-radius: 50%;
-  border: 1px solid var(--border);
-  background-color: var(--bg-surface);
-  color: var(--text-primary);
-  font: inherit;
-  font-size: 13px;
-  font-weight: 600;
+.ring {
+  fill: var(--ring);
+  stroke: var(--slice-line);
+  stroke-width: 1;
+}
+
+.slice {
   cursor: pointer;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  text-align: center;
-  padding: 8px;
-  transition: background-color 80ms linear, border-color 80ms linear, transform 80ms linear;
 }
 
-.slot:hover,
-.slot:focus-visible,
-.slot.active {
-  outline: none;
-  background-color: var(--bg-surface-hover);
-  border-color: var(--accent);
-  transform: scale(1.06);
+.slice .slice-bg {
+  fill: var(--slice);
+  stroke: var(--slice-line);
+  stroke-width: 1;
 }
 
-.slot .slot-index {
-  position: absolute;
-  top: 10px;
-  left: 50%;
-  transform: translateX(-50%);
-  font-size: 10px;
-  font-weight: 500;
-  color: var(--text-muted);
+.slice .icon path {
+  fill: var(--icon);
+}
+
+.slice-name {
+  fill: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  text-anchor: middle;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  pointer-events: none;
+}
+
+.slice-index {
+  fill: var(--text-muted);
+  font-size: 11px;
+  text-anchor: middle;
+  pointer-events: none;
+}
+
+.slice.empty {
+  cursor: default;
+}
+
+.slice.empty .slice-bg {
+  fill: rgba(20, 26, 34, 0.6);
+}
+
+/* The pointed slice: light fill, dark icon (as in the game). */
+.slice.active .slice-bg {
+  fill: var(--slice-hover);
+}
+
+.slice.active .icon path {
+  fill: var(--icon-on-light);
+}
+
+.slice.active .slice-name,
+.slice.active .slice-index {
+  fill: var(--icon-on-light);
+}
+
+/* What the hands hold now: an accent edge. */
+.slice.held .slice-bg {
+  stroke: var(--accent);
+  stroke-width: 2;
+}
+
+.slice.held .slice-name {
+  fill: var(--accent);
+}
+
+.slice.held.active .slice-name {
+  fill: var(--icon-on-light);
 }
 
 .hub {
-  position: absolute;
-  left: 50%;
-  top: 50%;
-  width: 120px;
-  height: 120px;
-  margin: -60px 0 0 -60px;
-  border-radius: 50%;
-  border: 1px solid var(--border-strong);
-  background-color: var(--bg-inset);
-  color: var(--text-primary);
-  font: inherit;
   cursor: pointer;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 2px;
 }
 
-.hub:hover,
-.hub:focus-visible,
-.hub.active {
-  outline: none;
-  border-color: var(--accent);
+.hub-circle {
+  fill: var(--bg-inset);
+  stroke: var(--border-strong);
+  stroke-width: 1;
+}
+
+.hub.active .hub-circle,
+.hub.held .hub-circle {
+  stroke: var(--accent);
+  stroke-width: 2;
+}
+
+.hub .icon path {
+  fill: var(--icon);
 }
 
 .hub-label {
-  font-size: 16px;
+  fill: var(--text-primary);
+  font-size: 17px;
   font-weight: 600;
+  text-anchor: middle;
 }
 
 .hub-hint {
+  fill: var(--text-muted);
   font-size: 11px;
-  color: var(--text-muted);
+  text-anchor: middle;
   text-transform: uppercase;
-  letter-spacing: 0.06em;
+  letter-spacing: 0.08em;
+}
+
+.empty-note {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 8%;
+  text-align: center;
+  color: var(--text-secondary);
+  font-size: 13px;
 }
 
 .footer {
@@ -172,29 +234,4 @@ body {
   height: 12px;
   background-color: var(--border);
   margin: 0 4px;
-}
-
-.slot {
-  flex-direction: column;
-  gap: 2px;
-}
-
-.slot .slot-group {
-  font-size: 10px;
-  font-weight: 500;
-  color: var(--text-muted);
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
-}
-
-/* What the hands hold now: a 2px accent ring, no fill change. */
-.slot.held,
-.hub.held {
-  border-width: 2px;
-  border-color: var(--accent);
-}
-
-.slot.held .slot-group,
-.hub.held .hub-hint {
-  color: var(--accent);
 }

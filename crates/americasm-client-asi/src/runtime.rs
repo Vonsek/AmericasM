@@ -70,6 +70,15 @@ const HEALTH_MAX_FIX_TRIES: u8 = 3;
 const ENGINE_DEATH_SETTLE: Duration = Duration::from_millis(3500);
 /// Revives of one downed spell after engine deaths: a body the game keeps killing is left to it.
 const ENGINE_DEATH_MAX_REVIVES: u8 = 3;
+/// How long a downed body the game itself brought back must stay alive before it is held down
+/// again (1.2.0: after the engine's own revive the player walked and shot while still downed).
+const ENGINE_SELF_REVIVE_CONFIRM: Duration = Duration::from_millis(400);
+/// A held-down player moving faster than this on foot is up and walking: the ragdoll did not hold.
+const DOWNED_WALK_SPEED: f32 = 1.2;
+/// How long that walking may last before the body is frozen where it is instead.
+const DOWNED_WALK_GRACE: Duration = Duration::from_millis(1500);
+/// How often the downed hold writes its state to the log.
+const DOWNED_WATCH_EVERY: Duration = Duration::from_secs(2);
 
 /// Full health on the server's scale (`lag_comp::DEFAULT_MAX_HEALTH`).
 const SERVER_FULL_HEALTH: f32 = 100.0;
@@ -1289,7 +1298,8 @@ const SCRIPT_TICK_STALL: Duration = Duration::from_millis(80);
 /// A host ABI callback is a tick source just like the call-site hook; treating it as missing
 /// made the poll thread fight the game thread for the runtime lock 50 times a second.
 fn script_tick_stalled(has_tick_source: bool, last_tick: Option<Instant>, now: Instant) -> bool {
-    !has_tick_source || last_tick.is_none_or(|t| now.saturating_duration_since(t) >= SCRIPT_TICK_STALL)
+    !has_tick_source
+        || last_tick.is_none_or(|t| now.saturating_duration_since(t) >= SCRIPT_TICK_STALL)
 }
 
 /// Spawns a lightweight 20 ms (`50 Hz`) background transport poll & UDP heartbeat thread that keeps
@@ -1547,6 +1557,12 @@ pub struct AsiRuntime {
     /// What the weapon wheel lists (`GetOwnedWeapons`), the item in the hands, and when both
     /// were last read.
     owned_weapons: Vec<americasm_scripting::OwnedWeapon>,
+    /// Weapons the server gave the local player this session (`combat:give_weapon`,
+    /// `admin:giveweapon`). Others the body owns (a game character's own loadout) are hidden from
+    /// the wheel and put away when drawn.
+    granted_weapons: std::collections::HashSet<u32>,
+    /// The item last put away for not being granted (logged once per item).
+    unowned_holstered: u32,
     held_weapon: u32,
     owned_weapons_read_at: Option<Instant>,
     /// Chat and console lines typed while a join is in progress, sent once in the world.
@@ -1625,6 +1641,12 @@ pub struct AsiRuntime {
     engine_dead_since: Option<Instant>,
     /// Engine-dead bodies brought back and held downed in this downed spell.
     engine_death_revives: u8,
+    /// Since when an engine-dead downed body reads alive again (the game revived it itself).
+    engine_alive_since: Option<Instant>,
+    /// Since when a held-down player has been moving on foot (the ragdoll did not take).
+    downed_walk_since: Option<Instant>,
+    /// Last `downed_watch` log line.
+    downed_watch_at: Option<Instant>,
     /// The local ped whose health component was created and its full health checked.
     health_max_ped: usize,
     /// Calls left to fix that ped's full health: the engine can put it straight back.
@@ -1807,6 +1829,8 @@ impl AsiRuntime {
             local_weapon_check: None,
             local_item_try: None,
             owned_weapons: Vec::new(),
+            granted_weapons: std::collections::HashSet::new(),
+            unowned_holstered: 0,
             held_weapon: 0,
             owned_weapons_read_at: None,
             pending_console_commands: crate::pending_commands::PendingCommands::new(),
@@ -1852,6 +1876,9 @@ impl AsiRuntime {
             local_engine_dead: false,
             engine_dead_since: None,
             engine_death_revives: 0,
+            engine_alive_since: None,
+            downed_walk_since: None,
+            downed_watch_at: None,
             health_max_ped: 0,
             health_max_tries: 0,
             band_guard_ped: 0,
@@ -3173,10 +3200,10 @@ fn drain_overlay_commands() {
                         .queue_local_model_swap_outfit(model, outfit, preset, true);
                 } else {
                     requeue_overlay_command(OverlayCommand::PreviewCharacterOutfit {
-                            model,
-                            outfit,
-                            preset,
-                        });
+                        model,
+                        outfit,
+                        preset,
+                    });
                 }
             }
             OverlayCommand::PreviewCharacterAppearance(draft) => {
@@ -3208,9 +3235,9 @@ fn drain_overlay_commands() {
                     rt.creator_face_zoom = face_zoom;
                 } else {
                     requeue_overlay_command(OverlayCommand::CreatorCameraControl {
-                            rotate_delta_deg,
-                            face_zoom,
-                        });
+                        rotate_delta_deg,
+                        face_zoom,
+                    });
                 }
             }
             OverlayCommand::CreateCharacter {
@@ -3257,10 +3284,10 @@ fn drain_overlay_commands() {
                     }
                 } else {
                     requeue_overlay_command(OverlayCommand::CreateCharacter {
-                            name,
-                            ped_model,
-                            appearance,
-                        });
+                        name,
+                        ped_model,
+                        appearance,
+                    });
                 }
             }
             OverlayCommand::ExportDiagnostics => {
@@ -3877,6 +3904,7 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
                         && let Some(ScriptValue::Int(hash)) = args.first()
                     {
                         rt.pending_local_weapon = Some(*hash as u32);
+                        rt.granted_weapons.insert(*hash as u32);
                         rt.local_weapon_ammo = match args.get(1) {
                             Some(ScriptValue::Int(ammo)) if *ammo > 0 => i32::try_from(*ammo)
                                 .unwrap_or(i32::MAX)
@@ -3888,6 +3916,7 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
                     // Console `giveweapon` sends `{"weapon_hash":N}` instead of script args.
                     if let Some(hash) = parse_admin_weapon_hash(&payload) {
                         rt.pending_local_weapon = Some(hash);
+                        rt.granted_weapons.insert(hash);
                     }
                 } else if sender_id == PlayerId::SERVER && name == EVENT_RESOURCE_STOPPED {
                     if let Some(res_name) = parse_resource_event_name(&payload) {
@@ -3976,7 +4005,10 @@ pub(crate) fn poll_transport_and_events(rt: &mut AsiRuntime) {
         let advertised = rt
             .transport
             .state_bags()
-            .get(BagTarget::Global, crate::client_resources::ASSET_HTTP_PORT_BAG)
+            .get(
+                BagTarget::Global,
+                crate::client_resources::ASSET_HTTP_PORT_BAG,
+            )
             .cloned();
         let waited_for_port = rt
             .connected_at
@@ -4341,7 +4373,8 @@ fn release_pending_native_blips(rt: &mut AsiRuntime, title: &DiscoveredTitle) {
     for native_handle in std::mem::take(&mut rt.native_blips_to_release) {
         mp_blip_allowlist_remove(native_handle);
         // SAFETY: called from the main script tick with the attached `title`.
-        let _ = unsafe { engine_remove_native_blip(title.base, &title.world_3d_sync, native_handle) };
+        let _ =
+            unsafe { engine_remove_native_blip(title.base, &title.world_3d_sync, native_handle) };
     }
     if rt.script_to_native_blips.is_empty() {
         mp_blip_allowlist_clear();
@@ -5051,6 +5084,8 @@ fn run_script_tick_inner(paused: bool) {
             rt.local_engine_dead = false;
             rt.engine_dead_since = None;
             rt.engine_death_revives = 0;
+            rt.engine_alive_since = None;
+            rt.downed_walk_since = None;
         }
         if let Some((_, true)) = rt.pending_local_health
             && (rt.local_engine_dead
@@ -5115,7 +5150,23 @@ fn run_script_tick_inner(paused: bool) {
             // downed health is the dead line): leave the body to the engine from here on.
             rt.local_engine_dead = true;
             rt.engine_dead_since = Some(now);
-            crate::diag_log::log("local_engine_dead", "died while downed; hold stopped");
+            let (hp, thresh) = unsafe {
+                (
+                    engine_read_ped_health(title.base, &title.combat_veh_sync, local_ped),
+                    crate::world_sync::engine_read_ped_dead_threshold(
+                        title.base,
+                        &title.combat_veh_sync,
+                        local_ped,
+                    ),
+                )
+            };
+            crate::diag_log::log(
+                "local_engine_dead",
+                &format!(
+                    "died while downed; hold stopped hp={hp:?} thresh={thresh:.1} revives={}",
+                    rt.engine_death_revives
+                ),
+            );
         }
         // The game's own death has played on the body (a car, a fall) and it lies where it fell:
         // bring it back there the engine's way and hold it downed like a server kill, so the
@@ -5179,6 +5230,106 @@ fn run_script_tick_inner(paused: bool) {
                     rt.engine_death_revives
                 ),
             );
+        }
+        // The game brought the engine-dead downed body back by itself: in 1.2.0 the player then
+        // walked and shot while the server still had them downed (13:38:37Z, after the third
+        // revive). Once it has stayed alive for a moment, hold it down again like a server kill.
+        if rt.local_downed && rt.local_engine_dead {
+            let dead_now = unsafe {
+                engine_is_ped_dead_or_fatal(title.base, &title.combat_veh_sync, local_ped)
+            };
+            if dead_now {
+                rt.engine_alive_since = None;
+            } else {
+                let since = *rt.engine_alive_since.get_or_insert(now);
+                if now.saturating_duration_since(since) >= ENGINE_SELF_REVIVE_CONFIRM {
+                    rt.engine_alive_since = None;
+                    unsafe {
+                        let _ = engine_set_ped_downed(
+                            title.base,
+                            &title.combat_veh_sync,
+                            local_ped,
+                            true,
+                        );
+                        let _ = engine_set_ped_health(
+                            title.base,
+                            &title.combat_veh_sync,
+                            local_ped,
+                            0.0,
+                            true,
+                        );
+                    }
+                    rt.band_guard_ped = 0;
+                    rt.local_engine_dead = false;
+                    rt.engine_dead_since = None;
+                    rt.downed_ragdoll_at = None;
+                    rt.downed_walk_since = None;
+                    rt.health_ref = Some(crate::world_sync::HealthRef::new(0.0, now));
+                    rt.dead_threshold_at = None;
+                    crate::diag_log::log(
+                        "engine_self_revive_downed",
+                        &format!("held down again revives={}", rt.engine_death_revives),
+                    );
+                }
+            }
+        }
+        if rt.local_downed
+            && rt
+                .downed_watch_at
+                .is_none_or(|at| now.saturating_duration_since(at) >= DOWNED_WATCH_EVERY)
+            && let Some(ref lp) = local_state
+        {
+            rt.downed_watch_at = Some(now);
+            let (hp, thresh, dead) = unsafe {
+                (
+                    engine_read_ped_health(title.base, &title.combat_veh_sync, local_ped),
+                    crate::world_sync::engine_read_ped_dead_threshold(
+                        title.base,
+                        &title.combat_veh_sync,
+                        local_ped,
+                    ),
+                    engine_is_ped_dead_or_fatal(title.base, &title.combat_veh_sync, local_ped),
+                )
+            };
+            crate::diag_log::log(
+                "downed_watch",
+                &format!(
+                    "hp={hp:?} thresh={thresh:.1} engine_dead={dead} left_to_engine={} \
+                     ragdoll={} frozen={} speed={:.2} pos=[{:.1},{:.1},{:.1}]",
+                    rt.local_engine_dead,
+                    rt.downed_ragdoll_at.is_some(),
+                    rt.downed_anchor.is_some(),
+                    lp.vel[0].hypot(lp.vel[1]),
+                    lp.pos[0],
+                    lp.pos[1],
+                    lp.pos[2]
+                ),
+            );
+        }
+        // Up and walking while held down: the ragdoll did not take on this body. Freeze it where
+        // it is instead, so a downed player can never play on.
+        if rt.local_downed
+            && !rt.local_engine_dead
+            && rt.downed_anchor.is_none()
+            && let Some(ref lp) = local_state
+        {
+            let walking = lp.seat_idx < 0 && lp.vel[0].hypot(lp.vel[1]) > DOWNED_WALK_SPEED;
+            if !walking {
+                rt.downed_walk_since = None;
+            } else if now.saturating_duration_since(*rt.downed_walk_since.get_or_insert(now))
+                >= DOWNED_WALK_GRACE
+            {
+                rt.downed_walk_since = None;
+                let _ =
+                    unsafe { StandaloneWorldSync::set_local_ped_frozen(title, local_ped, true) };
+                rt.downed_frozen_ped = local_ped;
+                rt.downed_anchor = Some((lp.pos, lp.heading));
+                rt.downed_ragdoll_at = None;
+                crate::diag_log::log(
+                    "downed_walk_frozen",
+                    &format!("pos=[{:.1},{:.1},{:.1}]", lp.pos[0], lp.pos[1], lp.pos[2]),
+                );
+            }
         }
         if rt.local_downed
             && !rt.local_engine_dead
@@ -5298,8 +5449,12 @@ fn run_script_tick_inner(paused: bool) {
         {
             rt.owned_weapons_read_at = Some(now);
             let (base, cv) = (title.base, &title.combat_veh_sync);
+            let granted = &rt.granted_weapons;
             rt.owned_weapons =
-                unsafe { crate::world_sync::engine_owned_weapons(base, cv, local_ped) };
+                unsafe { crate::world_sync::engine_owned_weapons(base, cv, local_ped) }
+                    .into_iter()
+                    .filter(|w| crate::world_sync::weapon_allowed(w.hash, granted))
+                    .collect();
             let gadget = crate::world_sync::local_gadget();
             rt.held_weapon = if gadget != 0
                 && unsafe { crate::world_sync::engine_ped_holds_item(base, cv, handle, gadget) }
@@ -5309,6 +5464,20 @@ fn run_script_tick_inner(paused: bool) {
             } else {
                 unsafe { engine_read_ped_weapon_hash(base, cv, handle) }
             };
+            // A weapon the body came with (a game character's own loadout), not one the server
+            // gave: put it away, so a player starts with empty hands whatever the model.
+            if !crate::world_sync::weapon_allowed(rt.held_weapon, &rt.granted_weapons)
+                && rt.pending_local_weapon.is_none()
+            {
+                rt.pending_local_weapon = Some(0);
+                if rt.unowned_holstered != rt.held_weapon {
+                    rt.unowned_holstered = rt.held_weapon;
+                    crate::diag_log::log(
+                        "unowned_weapon_holstered",
+                        &format!("item=0x{:08x}", rt.held_weapon),
+                    );
+                }
+            }
         }
         if let Some(weapon_hash) = rt.pending_local_weapon.take() {
             let handheld = americasm_proto::game_weapons::is_handheld_item(weapon_hash);
@@ -6331,7 +6500,8 @@ fn run_script_tick_inner(paused: bool) {
                 "session_teardown",
                 &format!(
                     "avatars={avatars} vehicles={vehicles} finished={finished} next_session={}",
-                    next_session_swap.is_some() || rt.transport.status() == ConnectionStatus::Connected
+                    next_session_swap.is_some()
+                        || rt.transport.status() == ConnectionStatus::Connected
                 ),
             );
             if let Some(swap) = next_session_swap {
@@ -6746,8 +6916,9 @@ fn run_script_tick_inner(paused: bool) {
                 crate::diag_log::log(
                     "input_suppressed",
                     &format!(
-                        "{input_suppressed} paused={paused} nui_focus={nui} overlay={overlay} photo={}",
-                        rt_ref.photo.is_some()
+                        "{input_suppressed} paused={paused} nui_focus={nui} overlay={overlay} photo={} pause_mouse_dropped={}",
+                        rt_ref.photo.is_some(),
+                        crate::mouse_sens::PAUSED_DROPPED.load(Ordering::Relaxed)
                     ),
                 );
             }
