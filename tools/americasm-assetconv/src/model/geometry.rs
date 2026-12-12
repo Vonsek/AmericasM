@@ -144,7 +144,7 @@ pub fn decode_quantised_pos(q: u64, bias: [f32; 3], scale: [f32; 3], thin_axis: 
 
     match thin_axis {
         0 => [v2, v1, v0], // (a, b, c) = (z, y, x)
-        1 => [v0, v2, v1], // (a, b, c) = (x, z, y)
+        1 => [v1, v2, v0], // (a, b, c) = (z, x, y)
         _ => [v0, v1, v2], // selector 2: (a, b, c) = (x, y, z)
     }
 }
@@ -154,7 +154,7 @@ pub fn decode_quantised_pos(q: u64, bias: [f32; 3], scale: [f32; 3], thin_axis: 
 pub fn encode_quantised_pos(p: [f32; 3], bias: [f32; 3], scale: [f32; 3], thin_axis: u32) -> u64 {
     let ordered = match thin_axis {
         0 => [p[2], p[1], p[0]],
-        1 => [p[0], p[2], p[1]],
+        1 => [p[2], p[0], p[1]],
         _ => [p[0], p[1], p[2]],
     };
     let qa = if scale[0] > 0.0 {
@@ -209,8 +209,8 @@ pub fn compute_pos_quantisation(positions: &[[f32; 3]]) -> ([f32; 3], [f32; 3], 
             [ext[2], ext[1], ext[0]],
         ),
         1 => (
-            [aabb.min[0], aabb.min[2], aabb.min[1]],
-            [ext[0], ext[2], ext[1]],
+            [aabb.min[2], aabb.min[0], aabb.min[1]],
+            [ext[2], ext[0], ext[1]],
         ),
         _ => (
             [aabb.min[0], aabb.min[1], aabb.min[2]],
@@ -623,6 +623,24 @@ pub fn encode_soa_vertices(verts: &DecodedVertices) -> (Vec<u8>, VertexLayout) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thin_y_uses_zxy_in_the_stored_stream() {
+        // Independent expected bytes: two 24-bit lanes z=1, x=2 and a 16-bit lane y=3.
+        // Using the same incorrect permutation for encode and decode would pass a round trip.
+        let packed = 0x0003_0000_0000_0102;
+        let bias = [30.0, 10.0, 20.0];
+        let point = [12.0, 23.0, 31.0];
+        assert_eq!(decode_quantised_pos(packed, bias, [1.0; 3], 1), point);
+        assert_eq!(encode_quantised_pos(point, bias, [1.0; 3], 1), packed);
+        let (origin, scale, axis) =
+            compute_pos_quantisation(&[[10.0, 20.0, 30.0], [14.0, 21.0, 38.0]]);
+        assert_eq!((origin, axis), (bias, 1));
+        assert_eq!(
+            scale,
+            [8.0 / 16_777_215.0, 4.0 / 16_777_215.0, 1.0 / 65_535.0]
+        );
+    }
 
     #[test]
     fn soa_vertex_encode_decode_roundtrip() {
