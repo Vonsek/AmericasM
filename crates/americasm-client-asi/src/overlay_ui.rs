@@ -224,6 +224,9 @@ impl LoadingStage {
     }
 }
 
+const COL_ERROR_TEXT: [u8; 4] = [255, 149, 135, 255];
+const RETRY_EXPLANATION: &str = "Some features may not work if you join anyway.";
+
 /// GlobalState bag key carrying customizable loading screen branding JSON.
 pub const LOADING_SCREEN_BAG_KEY: &str = "americasm:loading_screen";
 
@@ -5454,7 +5457,7 @@ impl StandaloneOverlayUi {
         let active_theme = self.loading_theme.clone().filter(|t| t.enabled);
         let active_theme = active_theme.as_ref();
         let bg_col = active_theme.map_or(COL_BG_APP, |t| t.bg_rgba);
-        let accent_col = active_theme.map_or(COL_ACCENT_BRAND, |t| t.accent_rgba);
+        let accent_col = active_theme.map_or(COL_ACTION, |t| t.accent_rgba);
 
         // 100% opaque loading cover (`alpha = 255` on every pixel, 0 gradients!).
         canvas.clear([bg_col[0], bg_col[1], bg_col[2], 0xFF]);
@@ -5474,27 +5477,31 @@ impl StandaloneOverlayUi {
         // list (or the failure panel), (tip), buttons.
         let content_top = if has_subtitle { 98 } else { 80 };
         let steps_top_rel = content_top + 100;
-        let steps_h = LoadingStage::ALL.len() as i32 * 22;
+        let step_height = 26;
+        let steps_h = LoadingStage::ALL.len() as i32 * step_height;
         let tip_h = if has_tips { 40 } else { 0 };
         let card_h = (steps_top_rel + steps_h + 12 + tip_h + 34 + 18).min((h - 32).max(320));
-        let cx = (w - card_w) / 2;
+        let art_w = if active_theme.is_none() && w - card_w >= 380 {
+            (w - card_w - 64).min(540)
+        } else {
+            0
+        };
+        let cx = (w - card_w - art_w) / 2;
         let cy = (h - card_h) / 2;
 
+        if art_w > 0 {
+            browser_home::causeway(canvas, HitRect::new(cx + card_w, cy, art_w, card_h), false);
+        }
         canvas.fill_rect(cx, cy, card_w, card_h, COL_BG_SURFACE);
         canvas.stroke_rect(cx, cy, card_w, card_h, 1, COL_BORDER);
-        // Flat 4px top accent bar (0 gradients!).
-        canvas.fill_rect(
-            cx,
-            cy,
-            card_w,
-            4,
-            if failing { COL_DANGER } else { accent_col },
-        );
-
         canvas.draw_text_styled(
             cx + 24,
             cy + 20,
-            "Joining server",
+            if failing {
+                "Some resources failed"
+            } else {
+                "Joining server"
+            },
             OverlayFont::Outfit,
             14,
             600,
@@ -5521,11 +5528,11 @@ impl StandaloneOverlayUi {
             .to_owned();
         canvas.draw_text_clipped(
             cx + 24,
-            cy + 44,
+            cy + 40,
             (card_w - 48).max(0),
             &display_title,
             OverlayFont::Outfit,
-            24,
+            27,
             700,
             COL_TEXT_PRIMARY,
         );
@@ -5558,14 +5565,18 @@ impl StandaloneOverlayUi {
             OverlayFont::Outfit,
             16,
             600,
-            if failing { COL_DANGER } else { COL_ACCENT_BLUE },
+            if failing {
+                COL_ERROR_TEXT
+            } else {
+                COL_ACCENT_BLUE
+            },
         );
 
         // Flat solid progress bar (0 gradients!).
         let bar_x = cx + 24;
         let bar_y = content_y + 28;
         let bar_w = card_w - 48;
-        let bar_h = 16;
+        let bar_h = 7;
         canvas.fill_rect(bar_x, bar_y, bar_w, bar_h, COL_BG_ROW_ALT);
         let pct = self.loading_progress_pct();
         let fill_w = (bar_w * i32::from(pct)) / 100;
@@ -5582,7 +5593,7 @@ impl StandaloneOverlayUi {
         if let Some((text, col)) = line1 {
             canvas.draw_text_clipped(
                 cx + 24,
-                bar_y + 25,
+                bar_y + 17,
                 (card_w - 48).max(0),
                 &text,
                 OverlayFont::Outfit,
@@ -5594,7 +5605,7 @@ impl StandaloneOverlayUi {
         if let Some((text, col)) = line2 {
             canvas.draw_text_clipped(
                 cx + 24,
-                bar_y + 46,
+                bar_y + 38,
                 (card_w - 48).max(0),
                 &text,
                 OverlayFont::Consolas,
@@ -5622,41 +5633,36 @@ impl StandaloneOverlayUi {
             // Step list: done, current, still to come.
             let cur_idx = self.loading_stage.step_index();
             for (i, st) in LoadingStage::ALL.iter().enumerate() {
-                let sy = steps_top_y + (i as i32) * 22;
+                let sy = steps_top_y + (i as i32) * step_height;
                 let idx = st.step_index();
-                let (tag, col) = if idx < cur_idx {
-                    ("[OK]", COL_STATUS_ONLINE)
+                let mark_x = cx + 25;
+                let mark_y = sy + 8;
+                let col = if idx < cur_idx {
+                    canvas.draw_line(mark_x, mark_y, mark_x + 3, mark_y + 3, 2, COL_ACTION);
+                    canvas.draw_line(
+                        mark_x + 3,
+                        mark_y + 3,
+                        mark_x + 10,
+                        mark_y - 4,
+                        2,
+                        COL_ACTION,
+                    );
+                    COL_TEXT_PRIMARY
                 } else if idx == cur_idx {
-                    ("[>>]", COL_ACCENT_BLUE)
+                    canvas.fill_rect(mark_x, mark_y - 5, 10, 10, COL_ACCENT_BLUE);
+                    COL_ACCENT_BLUE
                 } else {
-                    ("[  ]", COL_TEXT_MUTED)
+                    canvas.stroke_rect(mark_x, mark_y - 5, 10, 10, 1, COL_TEXT_MUTED);
+                    COL_TEXT_MUTED
                 };
-                let text =
-                    if *st == LoadingStage::SyncingResources && self.loading_resource_total > 0 {
-                        // Done means every resource is downloaded: they start once the world is
-                        // in, so the started count would still read 0 here.
-                        let shown = if idx < cur_idx {
-                            self.loading_resource_total
-                        } else {
-                            self.loading_resource_synced
-                                .min(self.loading_resource_total)
-                        };
-                        format!(
-                            "{tag}  {} ({shown} of {})",
-                            st.short_label(),
-                            self.loading_resource_total
-                        )
-                    } else {
-                        format!("{tag}  {}", st.short_label())
-                    };
                 canvas.draw_text_clipped(
-                    cx + 24,
+                    cx + 48,
                     sy,
-                    left_w.max(0),
-                    &text,
-                    OverlayFont::Consolas,
-                    13,
-                    if idx == cur_idx { 700 } else { 400 },
+                    (left_w - 24).max(0),
+                    st.short_label(),
+                    OverlayFont::Outfit,
+                    14,
+                    if idx == cur_idx { 700 } else { 500 },
                     col,
                 );
             }
@@ -5672,7 +5678,7 @@ impl StandaloneOverlayUi {
             canvas.draw_text_styled(
                 rx + 10,
                 steps_top_y + 2,
-                "SERVER RULES",
+                "Server rules",
                 OverlayFont::Outfit,
                 12,
                 700,
@@ -5808,9 +5814,8 @@ impl StandaloneOverlayUi {
                 if n > 0 {
                     return (
                         Some((
-                            "Loading stopped. Choose Retry, Join anyway or Cancel below."
-                                .to_owned(),
-                            COL_DANGER,
+                            "Retry the download or join without the missing files.".to_owned(),
+                            COL_ERROR_TEXT,
                         )),
                         None,
                     );
@@ -5915,7 +5920,7 @@ impl StandaloneOverlayUi {
             x + 14,
             y + h - 26,
             (w - 28).max(0),
-            "Retry fetches them again. Join anyway goes in without them, so parts of the server may not work.",
+            RETRY_EXPLANATION,
             OverlayFont::Outfit,
             13,
             400,
@@ -9994,6 +9999,14 @@ mod browser_perf_tests {
             "repeated enter_world while already InWorld must never close active chat"
         );
         assert_eq!(ui.chat_input, "/veh cheetah");
+    }
+
+    #[test]
+    fn retry_warning_fits_narrow_join_card() {
+        let (width, _) =
+            OverlayCanvas::measure_text(RETRY_EXPLANATION, OverlayFont::Outfit, 13, 400);
+        // Smallest card, outer gutter and failure panel insets.
+        assert!(width <= 420 - 48 - 28, "retry warning needs {width}px");
     }
 
     #[test]

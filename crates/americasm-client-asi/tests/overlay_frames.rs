@@ -121,6 +121,20 @@ fn overlay_screens() {
         ui.loading_resource_total = 24;
         ui.loading_stage = LoadingStage::SyncingResources;
         capture("loading", &mut ui, &mut canvas, &hud);
+        ui.set_loading_failures(vec![("city_map".into(), "Download timed out".into())]);
+        capture("retry", &mut ui, &mut canvas, &hud);
+        ui.set_loading_failures(vec![]);
+        ui.set_loading_theme(Some(americasm::overlay_ui::LoadingScreenTheme {
+            title: "Harbor City".into(),
+            subtitle: "Community roleplay".into(),
+            rules: vec!["Respect other players.".into(), "Stay in character.".into()],
+            tips: vec!["Press T to chat.".into()],
+            accent_rgba: [149, 198, 240, 255],
+            bg_rgba: [16, 20, 32, 255],
+            ..Default::default()
+        }));
+        capture("theme", &mut ui, &mut canvas, &hud);
+        assert_eq!(&canvas.pixels[..4], &[16, 20, 32, 255]);
         ui.screen = OverlayScreen::InWorld;
         hud.nametags.truncate(3);
         ui.chat_history.push("Kai: Meet at the airport?".into());
