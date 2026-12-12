@@ -142,12 +142,15 @@ struct Catalog<'a> {
     last_dict: LastResource,
     images: BTreeMap<String, TextureInput>,
     bytes_left: usize,
+    uv_policy: legacy::UvPolicy,
+    repaired_uvs: usize,
 }
 
 impl Catalog<'_> {
     fn append(&mut self, row: &Row<'_>, tile: &mut Building) -> Result<()> {
         let model = self.last_model.get(&self.root.join(row.model), 165)?;
-        let part = legacy::read_static(model, row.member)?;
+        let part = legacy::read_with_policy(model, row.member, self.uv_policy)?;
+        self.repaired_uvs += part.repaired_uvs;
         if tile.meshes.len() + part.meshes.len() > 4096 {
             return Err("too many tile geometries".into());
         }
@@ -230,7 +233,12 @@ impl Catalog<'_> {
 
 /// Convert a local tab-separated manifest. One pool per job, one ZDR and
 /// one ZTYP per distinct tile name. A failed input produces no output files.
-pub fn pack(name: &str, manifest: &Path, out: &Path) -> Result<String> {
+pub fn pack(
+    name: &str,
+    manifest: &Path,
+    out: &Path,
+    uv_policy: legacy::UvPolicy,
+) -> Result<String> {
     if !valid_name(name) || out.try_exists()? {
         return Err("choose a valid pack name and new output directory".into());
     }
@@ -253,6 +261,8 @@ pub fn pack(name: &str, manifest: &Path, out: &Path) -> Result<String> {
         return Err("no placements".into());
     }
     let mut catalog = Catalog {
+        uv_policy,
+        repaired_uvs: 0,
         root: manifest.parent().ok_or("missing manifest path")?,
         pack: name,
         last_model: LastResource::default(),
@@ -316,8 +326,9 @@ pub fn pack(name: &str, manifest: &Path, out: &Path) -> Result<String> {
         fs::File::create_new(out.join(file))?.write_all(&bytes)?;
     }
     Ok(format!(
-        "placements={instances} tiles={} triangles={triangles} textures={} auxiliary_samplers_unbound={unbound}",
+        "placements={instances} tiles={} triangles={triangles} textures={} auxiliary_samplers_unbound={unbound} repaired_uvs={}",
         groups.len(),
-        catalog.images.len()
+        catalog.images.len(),
+        catalog.repaired_uvs
     ))
 }
