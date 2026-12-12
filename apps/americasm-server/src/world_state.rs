@@ -199,7 +199,7 @@ impl WorldStateManager {
         actor_pos: Option<[f32; 3]>,
         is_admin: bool,
         bucket: u32,
-    ) -> Result<DoorState, f32> {
+    ) -> Result<Option<DoorState>, f32> {
         if !is_admin {
             let Some(pos) = actor_pos else {
                 return Err(f32::INFINITY);
@@ -217,10 +217,13 @@ impl WorldStateManager {
         }
         let door = clamp_door(door);
         let key = (bucket, door.door_hash);
-        if self.bucket_doors.len() < MAX_DOORS || self.bucket_doors.contains_key(&key) {
-            self.bucket_doors.insert(key, door.clone());
+        if self.bucket_doors.len() >= MAX_DOORS && !self.bucket_doors.contains_key(&key) {
+            // Table full: nothing was stored, so `None` tells the caller not to broadcast a
+            // state that later joiners would never see.
+            return Ok(None);
         }
-        Ok(door)
+        self.bucket_doors.insert(key, door.clone());
+        Ok(Some(door))
     }
 
     /// Sets a door's global state (every routing bucket), clamping `open_ratio` to `0.0..=1.0`.
@@ -312,6 +315,39 @@ mod tests {
             ws.validate_and_set_door(door, Some([100.0, 20.0, 5.0]), false, 0)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn full_door_table_reports_not_stored() {
+        let mut ws = WorldStateManager::new();
+        for h in 0..MAX_DOORS as u32 {
+            let d = DoorState {
+                door_hash: h,
+                locked: false,
+                open_ratio: 1.0,
+            };
+            assert!(matches!(
+                ws.validate_and_set_door(d, None, true, 0),
+                Ok(Some(_))
+            ));
+        }
+        let extra = DoorState {
+            door_hash: MAX_DOORS as u32,
+            locked: false,
+            open_ratio: 1.0,
+        };
+        assert_eq!(ws.validate_and_set_door(extra, None, true, 0), Ok(None));
+        assert!(ws.door_in_bucket(0, MAX_DOORS as u32).is_none());
+        // An existing door can still change.
+        let again = DoorState {
+            door_hash: 0,
+            locked: true,
+            open_ratio: 0.0,
+        };
+        assert!(matches!(
+            ws.validate_and_set_door(again, None, true, 0),
+            Ok(Some(_))
+        ));
     }
 
     #[test]

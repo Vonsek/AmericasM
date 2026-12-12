@@ -185,8 +185,10 @@ fn fetch_http_body(
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
 
+    // HTTP/1.0: a server must not answer with `Transfer-Encoding: chunked`, whose framing this
+    // reader does not strip (it would corrupt the JSON body).
     let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host_port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+        "GET {path} HTTP/1.0\r\nHost: {host_port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
     );
     stream.write_all(req.as_bytes())?;
     stream.flush()?;

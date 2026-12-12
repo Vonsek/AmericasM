@@ -6,6 +6,9 @@ use std::collections::{BTreeMap, HashMap};
 use crate::ResourceError;
 use crate::manifest::{ResourceManifest, Semver};
 
+/// Deepest dependency chain accepted by [`resolve_start_order`].
+const MAX_DEPENDENCY_DEPTH: usize = 256;
+
 #[derive(Copy, Clone, Eq, PartialEq)]
 enum VisitState {
     Visiting,
@@ -58,6 +61,12 @@ fn dfs(
         .get(name)
         .ok_or_else(|| ResourceError::MissingResource(name.to_owned()))?;
 
+    // `dfs` recurses once per dependency level; a crafted chain must not overflow the host stack.
+    if stack.len() >= MAX_DEPENDENCY_DEPTH {
+        return Err(ResourceError::InvalidManifest(format!(
+            "dependency chain deeper than {MAX_DEPENDENCY_DEPTH} levels at '{name}'"
+        )));
+    }
     state.insert(name.to_owned(), VisitState::Visiting);
     stack.push(name.to_owned());
 

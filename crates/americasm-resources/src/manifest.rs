@@ -25,15 +25,11 @@ impl Semver {
     /// Parses `major.minor.patch` (ignoring optional `-prerelease` / `+build` suffixes).
     pub fn parse(raw: &str) -> Result<Self, ResourceError> {
         let trimmed = raw.trim().strip_prefix('v').unwrap_or(raw.trim());
-        let core = trimmed
-            .split(['-', '+'])
-            .next()
-            .unwrap_or("")
-            .trim();
+        let core = trimmed.split(['-', '+']).next().unwrap_or("").trim();
         let mut parts = core.split('.');
-        let major_s = parts.next().ok_or_else(|| {
-            ResourceError::InvalidManifest(format!("invalid semver '{raw}'"))
-        })?;
+        let major_s = parts
+            .next()
+            .ok_or_else(|| ResourceError::InvalidManifest(format!("invalid semver '{raw}'")))?;
         let minor_s = parts.next().ok_or_else(|| {
             ResourceError::InvalidManifest(format!("invalid semver '{raw}' (expected M.m.p)"))
         })?;
@@ -477,10 +473,7 @@ pub struct ResourceManifest {
 impl ResourceManifest {
     /// Parses and validates a `resource.toml` file from disk.
     pub fn load(path: &Path) -> Result<Self, ResourceError> {
-        let text = fs::read_to_string(path).map_err(|source| ResourceError::Io {
-            path: path.display().to_string(),
-            source,
-        })?;
+        let text = read_manifest_text(path)?;
         parse_resource_toml(&text)
     }
 
@@ -540,12 +533,7 @@ impl ResourceManifest {
             }
         }
 
-        for exp in self
-            .exports
-            .server
-            .iter()
-            .chain(self.exports.client.iter())
-        {
+        for exp in self.exports.server.iter().chain(self.exports.client.iter()) {
             validate_export_name(&exp.name)?;
         }
 
@@ -595,10 +583,7 @@ pub fn parse_import_spec(spec: &str) -> Result<(String, String), ResourceError> 
     Ok((dep.to_owned(), norm_rel))
 }
 
-fn normalize_import_list(
-    meta: &ResourceMeta,
-    list: &mut Vec<String>,
-) -> Result<(), ResourceError> {
+fn normalize_import_list(meta: &ResourceMeta, list: &mut Vec<String>) -> Result<(), ResourceError> {
     let mut out = Vec::with_capacity(list.len());
     for raw in list.iter() {
         let (dep, norm_rel) = parse_import_spec(raw)?;
@@ -642,9 +627,35 @@ fn validate_export_name(name: &str) -> Result<(), ResourceError> {
     Ok(())
 }
 
+/// Largest `resource.toml` / `fxmanifest.lua` accepted.
+pub(crate) const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
+
+/// Reads a manifest as UTF-8 text, refusing files over [`MAX_MANIFEST_BYTES`] without buffering them.
+pub(crate) fn read_manifest_text(path: &Path) -> Result<String, ResourceError> {
+    use std::io::Read;
+    let io_err = |source| ResourceError::Io {
+        path: path.display().to_string(),
+        source,
+    };
+    let mut raw = Vec::new();
+    fs::File::open(path)
+        .map_err(io_err)?
+        .take(MAX_MANIFEST_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(io_err)?;
+    if raw.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err(ResourceError::InvalidManifest(format!(
+            "'{}' exceeds the {MAX_MANIFEST_BYTES}-byte manifest limit",
+            path.display()
+        )));
+    }
+    String::from_utf8(raw)
+        .map_err(|e| io_err(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))
+}
+
 /// Validates that a resource identifier is safe (non-empty ASCII `[a-zA-Z0-9_-]`, <= 64 chars).
 pub fn validate_resource_name(name: &str) -> Result<(), ResourceError> {
-    let trimmed = name.trim();
+    let trimmed = name;
     if trimmed.is_empty()
         || trimmed.len() > 64
         || !trimmed
@@ -981,10 +992,9 @@ fn parse_toml_bool(val: &str) -> Result<bool, ResourceError> {
 }
 
 fn parse_toml_u32(val: &str) -> Result<u32, ResourceError> {
-    val.trim()
-        .replace('_', "")
-        .parse::<u32>()
-        .map_err(|_| ResourceError::InvalidManifest(format!("expected unsigned integer, got '{val}'")))
+    val.trim().replace('_', "").parse::<u32>().map_err(|_| {
+        ResourceError::InvalidManifest(format!("expected unsigned integer, got '{val}'"))
+    })
 }
 
 fn parse_toml_string(val: &str) -> Result<String, ResourceError> {

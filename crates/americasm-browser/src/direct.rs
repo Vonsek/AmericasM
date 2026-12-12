@@ -108,7 +108,14 @@ pub fn ping_server_udp(
 
     let mut buf = [0u8; 512];
     let deadline = sent_at + timeout;
-    while Instant::now() < deadline {
+    loop {
+        // Shrink the read timeout to the time left so a stray datagram near the deadline
+        // cannot grant a whole extra `timeout`.
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        sock.set_read_timeout(Some(left.max(Duration::from_millis(1))))?;
         match sock.recv_from(&mut buf) {
             Ok((len, src)) => {
                 if let Ok(Lmp2Frame::DiscoverResponse {

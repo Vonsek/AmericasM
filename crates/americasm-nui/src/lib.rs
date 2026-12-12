@@ -40,9 +40,9 @@ pub use security::{
     MAX_NUI_MESSAGE_BYTES, NUI_REFERRER_POLICY, NUI_X_CONTENT_TYPE_OPTIONS, STRICT_NUI_CSP,
     STRICT_NUI_FRAME_CSP, STRICT_NUI_HOST_CSP, STRICT_SVG_NUI_CSP, VIRTUAL_HOST_ORIGIN,
     VIRTUAL_HOST_PREFIX, VIRTUAL_HOST_SHELL_CSS_URL, VIRTUAL_HOST_SHELL_JS_URL,
-    VIRTUAL_HOST_SHELL_URL, audit_nui_asset_csp, audit_nui_asset_csp_for, contains_css_gradient, is_first_party_resource,
-    contains_xss_or_unsafe_script, mime_type_for_path, validate_callback_name,
-    validate_nui_json_payload, validate_nui_origin, validate_nui_url,
+    VIRTUAL_HOST_SHELL_URL, audit_nui_asset_csp, audit_nui_asset_csp_for, contains_css_gradient,
+    contains_xss_or_unsafe_script, is_first_party_resource, mime_type_for_path,
+    validate_callback_name, validate_nui_json_payload, validate_nui_origin, validate_nui_url,
 };
 pub use webview2::{
     AssetResolver, EdgeWebViewRuntime, MAX_RAW_INPUT_DEVICES, NuiCallbackRequest, NuiHostCmd,
@@ -448,7 +448,11 @@ impl NuiManager {
     /// Returns all currently mounted frames sorted deterministically by `(z_index, resource)`.
     pub fn mounted_frames(&self) -> Vec<MountedNuiFrame> {
         let mut frames: Vec<MountedNuiFrame> = self.mounted_frames.values().cloned().collect();
-        frames.sort_by(|a, b| a.z_index.cmp(&b.z_index).then_with(|| a.resource.cmp(&b.resource)));
+        frames.sort_by(|a, b| {
+            a.z_index
+                .cmp(&b.z_index)
+                .then_with(|| a.resource.cmp(&b.resource))
+        });
         frames
     }
 
@@ -789,6 +793,17 @@ impl NuiManager {
         F: Fn(&str) -> Result<String, NuiError> + Send + Sync + 'static,
     {
         validate_callback_name(name)?;
+        // A resource script must never replace a host-owned callback (e.g. `character:create`):
+        // it would receive and answer the host UI's privileged requests.
+        if self
+            .callbacks
+            .get(name)
+            .is_some_and(|(owner, _)| owner.is_none())
+        {
+            return Err(NuiError::RpPolicyDenied(format!(
+                "NUI callback '{name}' is reserved by the host"
+            )));
+        }
         self.callbacks.insert(
             name.to_owned(),
             (Some(resource.to_owned()), Arc::new(handler)),

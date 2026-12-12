@@ -701,6 +701,10 @@ impl<'a> Cursor<'a> {
         let mut shift = 0u32;
         for _ in 0..5 {
             let byte = self.u8()?;
+            // 5th byte carries only bits 28..=31; higher bits would silently wrap to a different id.
+            if shift == 28 && (byte & 0x70) != 0 {
+                return Err(QuantError::InvalidVarint);
+            }
             result |= u32::from(byte & 0x7f) << shift;
             if (byte & 0x80) == 0 {
                 return Ok(result);
@@ -880,5 +884,23 @@ mod tests {
             assert_eq!(expected.flags, actual.flags);
             assert_eq!(expected.owner_epoch, actual.owner_epoch);
         }
+    }
+
+    #[test]
+    fn varint_rejects_bits_beyond_u32() {
+        // entity id varint `01 80 80 80 80 7f`-style aliasing: 5th byte 0x10 would alias to id 0.
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&[0x80, 0x80, 0x80, 0x80, 0x10, 0x00]);
+        assert_eq!(
+            EntityDeltaFrame::decode(&buf),
+            Err(QuantError::InvalidVarint)
+        );
+        let mut ok = buf.clone();
+        ok[14] = 0x0f;
+        let f = EntityDeltaFrame::decode(&ok).unwrap();
+        assert_eq!(f.deltas[0].entity_id, 0xf000_0000);
     }
 }

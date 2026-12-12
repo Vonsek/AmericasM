@@ -8155,10 +8155,12 @@ fn relay_resamples_sender_cadence_onto_server_snapshot_timeline() {
         std::thread::sleep(Duration::from_millis(2));
     }
 
-    // Skip the first snapshots while the sender timeline settles.
+    // Skip the first 400ms of snapshots while the sender timeline settles. A fixed snapshot
+    // count was not enough on slow CI runners (macOS once settled one snapshot late: 19 m/s).
+    let settle_ms = seen.first().map_or(0, |&(ms, _)| ms + 400);
     let speeds: Vec<f32> = seen
         .windows(2)
-        .skip(4)
+        .filter(|w| w[0].0 >= settle_ms)
         .map(|w| (w[1].1 - w[0].1) / ((w[1].0 - w[0].0) as f32 / 1000.0))
         .collect();
     assert!(speeds.len() >= 15, "too few relayed snapshots: {seen:?}");
