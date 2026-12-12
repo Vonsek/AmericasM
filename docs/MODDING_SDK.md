@@ -1,16 +1,16 @@
-# CTA Modding & Scripting SDK (`resources/`)
+# Modding and scripting with AmericasM
 
-Build resource-based multiplayer scripts in sandboxed **Lua 5.4** with hot-reload, BLAKE3-verified asset delivery, strict-CSP WebView2 NUI, and PSO-safe VFS custom streaming.
+A resource is a folder under `resources/`. Each one has its own manifest and Lua environment. You can change a script and restart that resource while players stay connected.
 
-- **Auto-generated Lua 5.4 API Reference:** [CTA_LUA_API.md](./CTA_LUA_API.md)
-- **LuaLS IDE Autocomplete Stubs:** [`sdk/cta_natives.lua`](../sdk/cta_natives.lua) (add `sdk/` to `Lua.workspace.library` in VS Code / Neovim)
-- **Starter Template:** [`resources/americasm-freeroam-template/`](../resources/americasm-freeroam-template/)
+- Look up function signatures and examples in the [Lua 5.4 reference](./AMERICASM_LUA_API.md).
+- For editor suggestions, add `sdk/` to `Lua.workspace.library` in VS Code or Neovim. The [LuaLS definitions](../sdk/americasm_natives.lua) live there.
+- See the [freeroam template](../resources/americasm-freeroam-template/) for a working resource.
 
 ---
 
-## 1. Resource Manifest (`resource.toml`)
+## 1. Create a manifest
 
-Place each resource in `resources/<name>/resource.toml`. All paths MUST be relative inside the resource directory (`..`, drive letters, absolute paths, and external symlinks are rejected).
+Save the following as `resources/my-gamemode/resource.toml`. Change the file names to match your resource. Paths must stay inside the resource folder. The loader rejects `..`, drive letters, absolute paths and symlinks to external files.
 
 ```toml
 [resource]
@@ -21,7 +21,7 @@ dependencies = ["americasm-freeroam-template"]
 
 [scripts]
 shared = ["shared/config.lua"]
-server = ["server/main.lua"]    # NEVER exposed to client downloads!
+server = ["server/main.lua"]    # Runs on the server only
 client = ["client/main.lua"]
 
 [nui]
@@ -29,41 +29,50 @@ page = "ui/index.html"
 files = ["ui/index.html", "ui/style.css", "ui/app.js"]
 
 [stream]
-assets = ["stream/custom_car.yft", "stream/custom_car.ytd"]
+assets = ["stream/custom_car.zft", "stream/custom_car.ztd"]
 ```
 
-Start or hot-reload without disconnecting players:
+Run these commands in the server console. After editing a file, repeat the last command.
 ```text
 refresh
 ensure my-gamemode
-restart my-gamemode   # computes BLAKE3 ManifestDiff & notifies clients
+restart my-gamemode   # Notify connected players of the changes
 ```
 
 ---
 
-## 2. Sandboxed Lua 5.4 Runtime (`crates/americasm-script-lua`)
+## 2. Run a Lua script
 
-Each resource runs in its **own isolated Lua 5.4 VM**:
-- **Security Sandbox:** `io`, `package`, `debug`, `dofile`, `loadfile`, `load`, `require`, `collectgarbage`, and `os.execute`/`os.remove`/`os.getenv`/`os.exit` are stripped. Chunks load strictly in text mode (`ChunkMode::Text`, zero binary bytecode). Safe `os.time()` & `os.clock()` remain available.
-- **Anti-Lag Isolation:** 16 MiB per-VM memory cap, Lua 5.4 generational GC + bounded 16 KiB incremental step per tick, and a `LUA_MASKCOUNT` watchdog (`0.5 ms` warning / `2.0 ms` hard abort) so a runaway loop in one resource can never stall the server or other resources.
-- **Core Bindings:** `RegisterNetEvent`, `AddEventHandler`, `TriggerEvent`, `TriggerServerEvent`, `TriggerClientEvent`, `exports("fn", fn)` / `exports["other_res"]:fn(...)`, `RegisterCommand`, `RegisterKeyMapping`, `GlobalState.key` / `GetStateBag` / `SetStateBag` (1×/tick coalesced with equality deduplication), `GetPlayersCount`, `GetPlayerCoords`, `GetShopZones`, `OnTick`.
+Each resource runs in its own Lua 5.4 VM. These are the defaults in `crates/americasm-script-lua`.
+- The sandbox accepts Lua source text. It removes `io`, `package`, `debug`, `dofile`, `loadfile`, `load`, `require`, `collectgarbage`, `os.execute`, `os.remove`, `os.getenv` and `os.exit`. You can still call `os.time()` and `os.clock()`.
+- The default memory limit is 16 MiB per VM. The CPU watchdog warns at 0.5 ms per tick and interrupts a script when it detects that the script has exceeded 2 ms. Lua uses generational garbage collection with a 16 KiB step per tick.
+- Use `RegisterNetEvent` and `AddEventHandler` to listen for events. Send events locally with `TriggerEvent`, to the server with `TriggerServerEvent` or to a client with `TriggerClientEvent`.
+- To share a function, register it with `exports("fn", fn)`. Another resource can call it with `exports["other_res"]:fn(...)`.
+- For commands and controls, see `RegisterCommand` and `RegisterKeyMapping`. To share values, use `GlobalState.key`, `GetStateBag` or `SetStateBag`. The runtime combines changes each tick and skips unchanged values.
+- The API reference also covers `GetPlayersCount`, `GetPlayerCoords`, `GetShopZones` and `OnTick`.
 
 ---
 
-## 3. WebView2 NUI (`crates/americasm-nui` & `resources/americasm-core-ui/`)
+## 3. Add a WebView2 interface
 
-- **Virtual Host & Strict CSP:** NUI pages are served ONLY from `https://americasm-nui.local/<resource>/<rel_path>` (`FileKind::NuiFile` ONLY, BLAKE3-verified) with:
-  ```text
+Put HTML, stylesheets and scripts in the manifest’s `[nui]` file list. The client checks the files against their BLAKE3 hashes and serves them under `https://americasm-nui.local/<resource>/<rel_path>`. The content security policy starts with these directives.
+
+```text
   default-src 'none'; script-src https://americasm-nui.local; style-src https://americasm-nui.local; ...
-  ```
-  Inline `<script>` blocks, `onclick=` handlers, `eval()`, and external `http(s)://` URLs are rejected. Always render untrusted strings via `textContent` (never `innerHTML`).
-- **Sandboxed Frames:** each resource page runs in `<iframe sandbox="allow-scripts allow-forms">` with an opaque origin: no `localStorage`, IndexedDB or cookies, and no access to the parent or sibling frames. Send callbacks with `parent.postMessage({ callback, reqId, payload }, "https://americasm-nui.local")` and accept messages only when `event.source === window.parent`. Load fonts and other assets by relative URL.
-- **Zero Render Overhead:** WebView2 DirectComposition renders on its own GPU compositor surface (`0 ms` render-thread cost) and suspends when hidden; falls back cleanly to headless/F10 if WebView2 is absent.
+```
+
+Keep JavaScript in separate files. The policy blocks inline scripts, `onclick=` handlers, `eval()` and external URLs. Display text from other players with `textContent`.
+
+Resource pages run in an `<iframe sandbox="allow-scripts allow-forms">` with an opaque origin. The page has no access to cookies, IndexedDB, `localStorage` or the contents of other frames. Use relative URLs for fonts and other assets.
+
+Send callbacks with `parent.postMessage({ callback, reqId, payload }, "https://americasm-nui.local")`. Check `event.source === window.parent` before handling a reply.
+
+WebView2 renders on a separate DirectComposition surface. Under Proton or Wine, the client can draw some interface elements itself if WebView2 is unavailable. Test custom menus on the platform you plan to use.
 
 ---
 
-## 4. PSO-Safe Custom Content Streaming (`crates/americasm-vfs`)
+## 4. Stream custom content
 
-- Streamed assets download over the BLAKE3 HTTP endpoint into `data-mp\resource-cache\<blake3>` (LRU-capped at **512 MiB** `high` / **192 MiB** `standard`). Original host application files are never modified.
-- Allowed asset extensions: Vehicles (`.yft`, `.yvr`), Clothing (`.ydd`, `.ymt`, `.yld`), Maps (`.ymap`, `.ytyp`, `.ybn`, `.ynv`, `.ydr`), Textures (`.ytd`), Audio (`.awc`, `.rel`, `.oac`).
-- **PSO Cache Protection:** Custom shaders/binaries (`.fxc`, `.cso`, `.dxil`, `.hlsl`, `.pso`, `.spv`, `.dll`, `.exe`) are strictly forbidden so host PSO caches remain untouched.
+The client downloads resources over HTTP and stores them by BLAKE3 hash in `data-mp\resource-cache\<blake3>`. The cache drops the least recently used files first. The `high` and `standard` profiles have suggested budgets of 512 MiB and 192 MiB respectively.
+- Use game-compatible files for vehicles (`.zft`, `.zvr`), clothing (`.zdd`, `.zmt`, `.zld`), maps (`.zmap`, `.ztyp`, `.zbn`, `.znv`, `.zdr`), textures (`.ztd`, `.ttpf`) and audio (`.awc`, `.rel`, `.oac`). The packager recognizes older formats such as `.yft` and `.ytd`, but the client skips them until you convert them.
+- Leave custom shaders and binaries out of the bundle. The loader rejects `.fxc`, `.cso`, `.dxil`, `.hlsl`, `.pso`, `.spv`, `.dll` and `.exe`.

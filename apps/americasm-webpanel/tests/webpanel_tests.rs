@@ -398,6 +398,28 @@ fn csp_security_headers_and_zero_xss_sinks() {
         assert!(!body.is_empty());
     }
 
+    {
+        let mut stream = std::net::TcpStream::connect(panel.addr).expect("connect login art");
+        stream
+            .write_all(
+                format!(
+                    "GET /assets/causeway.webp HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+                    panel.addr
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).unwrap();
+        let split = response.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let headers = std::str::from_utf8(&response[..split]).unwrap();
+        assert!(headers.starts_with("HTTP/1.1 200 OK"));
+        assert!(headers.contains("Content-Type: image/webp"));
+        assert!(headers.contains(&format!("Content-Security-Policy: {STRICT_CSP_HEADER}")));
+        let image = &response[split + 4..];
+        assert!(image.starts_with(b"RIFF") && &image[8..12] == b"WEBP");
+    }
+
     // Verify self-hosted Outfit WOFF2 font subsets return 200 + font/woff2 + wOF2 magic + strict CSP.
     for font_path in [
         "/assets/outfit-latin.woff2",

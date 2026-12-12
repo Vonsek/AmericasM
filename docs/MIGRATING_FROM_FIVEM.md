@@ -1,16 +1,16 @@
 # Migrating from FiveM to AmericasM
 
-AmericasM runs an isolated **Lua 5.4** sandbox per resource with declarative TOML manifests (`resource.toml`), Ed25519 cryptographic player identities (`cta:<hex>`), built-in coroutine RPC, SQLite WAL persistence, and strict Flat Industrial NUI security.
+Start with a single resource on a private test server. Put the resource folder in `resources/` and enable it in your server configuration. When the server starts, it reads `fxmanifest.lua` and generates `resource.toml` if needed.
 
-This guide maps common FiveM patterns (for any game mode: freeroam, racing, minigames or roleplay) to AmericasM primitives and shows how to enable the opt-in [`americasm-compat-fivem`](../resources/americasm-compat-fivem/README.md) adapter.
+Compare your script with the [FiveM-style example](examples/fivem-style-resource/). Check [FiveM compatibility](FIVEM_READINESS.md) for missing functions or differences in behavior before moving a live server.
 
-Most resources need no manual conversion: drop the folder into `resources/` and the server reads its `fxmanifest.lua` on start. [FIVEM_READINESS.md](FIVEM_READINESS.md) lists what works, what is partial and what is missing, and [examples/fivem-style-resource](examples/fivem-style-resource/) is a small resource written the FiveM way that runs unchanged.
+Each resource gets its own Lua 5.4 environment. Converted resources import the [`americasm-compat-fivem` adapter](../resources/americasm-compat-fivem/README.md) to provide familiar names such as `Citizen.Wait`.
 
 ---
 
-## 1. Manifest Mapping (`fxmanifest.lua` -> `resource.toml`)
+## 1. Convert the manifest
 
-AmericasM replaces executable Lua manifests with a static, validated `resource.toml` file checked at load time and by `americasm-cli validate`.
+Run `americasm-cli import-fivem <folder> --dry-run` to review the proposed manifest. Use `americasm-cli validate` with the resource path to check the file after conversion.
 
 | FiveM (`fxmanifest.lua`) | AmericasM (`resource.toml`) | Notes |
 |---|---|---|
@@ -22,7 +22,7 @@ AmericasM replaces executable Lua manifests with a static, validated `resource.t
 | `ui_page` + `files` | `[nui]` `page`, `layer`, `cursor_allowed`, `files` | Strict CSP audited; requires `[capabilities] nui = true`. |
 | `server_exports` / `exports` | `[exports]` `server = [...]`, `client = [...]` | Typed metadata used by `americasm-api-docgen` and `exports["res"].fn(...)`. |
 
-Example `resource.toml`:
+A shop with a browser interface might use this `resource.toml` file.
 
 ```toml
 [resource]
@@ -54,9 +54,9 @@ files = ["ui/index.html", "ui/style.css", "ui/app.js"]
 
 ---
 
-## 2. Networking & RPC Callbacks
+## 2. Events and callbacks
 
-Core event primitives share familiar signatures with bounded 64 KiB payload limits:
+Event payloads have a 64 KiB limit. Choose the function for the side where your script runs.
 
 - `RegisterNetEvent(eventName, handler?)` (shared)
 - `AddEventHandler(eventName, handler)` (shared)
@@ -64,7 +64,7 @@ Core event primitives share familiar signatures with bounded 64 KiB payload limi
 - `TriggerServerEvent(eventName, ...)` (client)
 - `TriggerClientEvent(eventName, target, ...)` (server; `-1` broadcasts)
 
-For request/response RPC, use native coroutine callbacks (`RegisterServerCallback`, `TriggerServerCallback`, `AwaitServerCallback`) or `lib.callback` from `@americasm-lib/init.lua`:
+For a request that needs a reply, use `RegisterServerCallback`, `TriggerServerCallback` and `AwaitServerCallback`. The following example uses `lib.callback` from `@americasm-lib/init.lua`.
 
 ```lua
 -- server/main.lua
@@ -84,9 +84,9 @@ end)
 
 ---
 
-## 3. State Bags
+## 3. State bags
 
-AmericasM provides coalesced, deduplicated State Bags across `'global'`, `'player:<id>'`, and `'entity:<net_id>'`:
+Use `'global'`, `'player:<id>'` or `'entity:<net_id>'` to choose where to store a value. The runtime groups changes by tick and skips repeated values.
 
 ```lua
 -- Native API
@@ -104,13 +104,13 @@ RemoveStateBagChangeHandler(cookie)
 
 ---
 
-## 4. SQLite WAL Persistence & Capabilities
+## 4. Database access and resource permissions
 
-AmericasM bundles a zero-config, off-tick **SQLite WAL** engine. There is no MySQL server to set up.
+The built-in SQLite database uses write-ahead logging. You can try it without installing a MySQL server.
 
-**Existing MySQL code:** resources written for `oxmysql`, `mysql-async` or `ghmattimysql` keep working. The converter loads `@americasm-mysql/lib/MySQL.lua` into them, turns on `db = true` and imports the `.sql` files they ship on the first start. Their tables are shared between all such resources, as on FiveM. See [MySQL in FIVEM_READINESS.md](FIVEM_READINESS.md#mysql) for what is covered.
+If you use `oxmysql`, `mysql-async` or `ghmattimysql`, the converter imports `@americasm-mysql/lib/MySQL.lua` and enables `db = true`. On first start, it imports the resource’s `.sql` files. Resources using this adapter share their tables. Review the [MySQL compatibility notes](FIVEM_READINESS.md#mysql) for supported queries.
 
-**New code:** `api_version = 2` resources can also declare `[capabilities] db = true` and query their own isolated `res_<resource_name>__*` table namespace using positional `?` parameters:
+For a new resource with `api_version = 2`, set `db = true` under `[capabilities]`. Use tables in the resource’s `res_<resource_name>__*` namespace and pass parameters with `?` placeholders.
 
 ```lua
 -- server/main.lua (inside resource "my-rp-shop")
@@ -124,7 +124,7 @@ DbExecute([[
 local rows = DbQuery("SELECT item_id, qty FROM res_my_rp_shop__stock WHERE item_id = ?", { "water" })
 ```
 
-Key `api_version = 2` capabilities in `resource.toml`:
+These settings belong in `[capabilities]` in the version 2 manifest.
 
 | Capability | Gates |
 |---|---|
@@ -136,18 +136,18 @@ Key `api_version = 2` capabilities in `resource.toml`:
 
 ---
 
-## 5. ACE Permissions & Cryptographic Identities
+## 5. Player identity and ACE permissions
 
-AmericasM replaces spoofable license/Steam strings with verified **Ed25519** identities (`cta:<hex>`):
+The server derives a player’s `cta:` ID from their Ed25519 public key. Use the ID in ACE permission rules.
 
 ```lua
-local ctaId = GetPlayerIdentifier(source) -- "cta:<64-hex>"
+local ctaId = GetPlayerIdentifier(source) -- "cta:<32-hex>"
 if IsPlayerAceAllowed(source, "admin.menu") then
     -- authorized
 end
 ```
 
-Persistent principals and rules live in `server.toml` under `[ace]`:
+To keep principals and rules after a restart, add them to `[ace]` in `server.toml`.
 
 ```toml
 [ace]
@@ -161,20 +161,20 @@ rules = [
 ]
 ```
 
-Explicit `deny` rules always take precedence over `allow`, and ephemeral rules added by a resource via `AddAce` / `AddPrincipal` are automatically revoked when that resource stops or restarts.
+An explicit `deny` takes priority over `allow`. Rules that a resource adds with `AddAce` or `AddPrincipal` expire when that resource stops or restarts.
 
 ---
 
-## 6. NUI Security Rules and Styling
+## 6. Browser interface rules
 
-Every `api_version = 2` NUI bundle is statically audited by `americasm-cli validate` and enforced at runtime inside WebView2. The security rules apply to every resource; the styling rule applies only to AmericasM's own `americasm-*` resources:
+Run `americasm-cli validate` on your resource folder to check its interface. WebView2 also applies the content security policy at runtime.
 
-1. **Strict Content Security Policy:** No inline `<script>` blocks, no inline event handlers (`onclick=...`), no `eval()` / `new Function()`, and no external CDN loads (`script-src 'self'`).
-2. **Styling:** your resources may use any style, gradients and glows included, and the validator says nothing about it. AmericasM's own resources (`americasm-*`) keep the flat house style (solid surfaces, `1px` borders, no gradients or glow halos), and the validator fails them otherwise.
-3. **Focus Safety:** `SetNuiFocus(true, true)` is automatically released if the resource stops or crashes, and `Shift+Esc` always releases focus unconditionally.
+1. Keep scripts in local files. Avoid inline `<script>` blocks, inline handlers such as `onclick=`, `eval()`, `new Function()` and external CDNs.
+2. You can style your own resources freely. The flat style check applies to bundled `americasm-*` resources. They use solid surfaces and 1 px borders, without gradients or glow effects.
+3. When a resource stops or crashes, the client releases focus acquired with `SetNuiFocus(true, true)`. Players can also press `Shift+Esc`.
 4. **FiveM-style callbacks:** ``fetch(`https://${GetParentResourceName()}/cb`)``, `"https://" + GetParentResourceName()` and `https://<your-resource>/cb` are allowed. Add `<script src="https://americasm-nui.local/americasm-compat-fivem/nui/fivem-nui.js"></script>` as the first script on the page so they reach `RegisterNUICallback`. Requests to any other host are refused.
 
-Run the validator before deploying:
+Check the resource before you deploy it.
 
 ```powershell
 americasm-cli validate ./resources/my-rp-shop
@@ -182,11 +182,11 @@ americasm-cli validate ./resources/my-rp-shop
 
 ---
 
-## 7. Enabling `americasm-compat-fivem`
+## 7. Enable `americasm-compat-fivem`
 
-For teams porting existing Lua scripts incrementally, AmericasM ships an **opt-in**, 100% clean-room compatibility adapter in `resources/americasm-compat-fivem`.
+For a hand-written manifest, you can import the adapter in `resources/americasm-compat-fivem` and move one script at a time.
 
-1. Enable it in `server.toml`:
+1. Enable the adapter in `server.toml`.
 
 ```toml
 [resources]
@@ -197,7 +197,7 @@ enabled_resources = [
 ]
 ```
 
-2. Import it into your resource's `resource.toml`:
+2. Import it in your resource’s `resource.toml`.
 
 ```toml
 [resource]

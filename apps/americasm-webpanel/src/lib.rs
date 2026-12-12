@@ -494,6 +494,14 @@ impl WebPanelServer {
             ("GET", "/style.css") => {
                 return build_http_response(200, "text/css; charset=utf-8", STYLE_CSS, &[]);
             }
+            ("GET", "/assets/causeway.webp") => {
+                return build_binary_http_response(
+                    200,
+                    "image/webp",
+                    "public, max-age=86400",
+                    include_bytes!("../web/assets/causeway.webp"),
+                );
+            }
             ("GET", "/assets/outfit-latin.woff2") => {
                 return build_binary_http_response(
                     200,

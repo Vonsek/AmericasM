@@ -1271,20 +1271,20 @@ impl Default for LoadingScreenConfig {
         Self {
             enabled: true,
             title: String::new(),
-            subtitle: "LMP2 ChaCha20-Poly1305 AEAD · Dedicated Multiplayer".to_owned(),
+            subtitle: "AmericasM multiplayer".to_owned(),
             accent_hex: DEFAULT_LOADING_ACCENT_HEX.to_owned(),
             bg_hex: DEFAULT_LOADING_BG_HEX.to_owned(),
             discord_url: String::new(),
             website_url: "https://americasm.tech".to_owned(),
             tips: vec![
-                "Press F8 at any time to open the developer console.".to_owned(),
-                "Press T to chat and F11 to cycle proximity voice range.".to_owned(),
-                "All gameplay traffic is encrypted with ChaCha20-Poly1305 AEAD.".to_owned(),
+                "Press F8 to open the console.".to_owned(),
+                "Press T to chat. Hold N to talk to nearby players.".to_owned(),
+                "Hold Z to see who is online.".to_owned(),
             ],
             rules: vec![
-                "Respect all players and staff members.".to_owned(),
-                "No exploiting, cheating, or unauthorized automation.".to_owned(),
-                "Follow the rules of the game mode this server runs.".to_owned(),
+                "Treat other players and staff with respect.".to_owned(),
+                "Don’t cheat, exploit bugs or use unauthorized automation.".to_owned(),
+                "Follow the rules for this game mode.".to_owned(),
             ],
         }
     }

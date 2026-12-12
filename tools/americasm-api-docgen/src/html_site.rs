@@ -62,47 +62,47 @@ const NAV_ITEMS: &[NavItem] = &[
     NavItem {
         href: "index.html",
         label: "Overview",
-        group: "Start Here",
+        group: "Start here",
     },
     NavItem {
         href: "starter-framework.html",
         label: "Resource catalog",
-        group: "Start Here",
+        group: "Start here",
     },
     NavItem {
         href: "examples.html",
-        label: "Example Resources",
-        group: "Start Here",
+        label: "Examples",
+        group: "Start here",
     },
     NavItem {
         href: "api.html",
-        label: "Lua 5.4 API Reference",
-        group: "Scripting & SDK",
+        label: "Lua 5.4 reference",
+        group: "Development",
     },
     NavItem {
         href: "modding-sdk.html",
         label: "Modding SDK",
-        group: "Scripting & SDK",
+        group: "Development",
     },
     NavItem {
         href: "sdk.html",
-        label: "IDE Stubs (Lua & TS)",
-        group: "Scripting & SDK",
+        label: "Editor setup",
+        group: "Development",
     },
     NavItem {
         href: "migrating-from-fivem.html",
         label: "Migrating from FiveM",
-        group: "Scripting & SDK",
+        group: "Development",
     },
     NavItem {
         href: "compatibility.html",
         label: "FiveM compatibility",
-        group: "Scripting & SDK",
+        group: "Development",
     },
     NavItem {
         href: "server-admin.html",
-        label: "Server Admin Guide",
-        group: "Platform & Ops",
+        label: "Server administration",
+        group: "Hosting",
     },
 ];
 
@@ -157,14 +157,36 @@ pub fn generate_html_site(config: &HtmlSiteConfig) -> io::Result<HtmlSiteReport>
         &mut written_files,
     )?;
 
+    // Keep the site usable from disk, including the cover art and the font license.
+    let assets: &[(&str, &[u8])] = &[
+        (
+            "americasm-logo.svg",
+            include_bytes!("../../../assets/americasm-logo.svg"),
+        ),
+        (
+            "causeway.webp",
+            include_bytes!("../../../apps/americasm-webpanel/web/assets/causeway.webp"),
+        ),
+        (
+            "outfit-latin.woff2",
+            include_bytes!("../../../apps/americasm-webpanel/web/assets/outfit-latin.woff2"),
+        ),
+        (
+            "Outfit-OFL.txt",
+            include_bytes!("../../../assets/Outfit-OFL.txt"),
+        ),
+    ];
+    for (name, bytes) in assets {
+        let path = config.out_dir.join("assets").join(name);
+        fs::write(&path, bytes)?;
+        written_files.push(path);
+    }
+
     let guide = |file: &str| -> io::Result<String> {
         let path = config.docs_dir.join(file);
         let source = fs::read_to_string(&path)
             .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
-        Ok(format!(
-            r#"<div class="doc-prose">{}</div>"#,
-            markdown_to_html(&source)
-        ))
+        Ok(render_guide(&source, ""))
     };
 
     // 4. Render all HTML pages.
@@ -190,56 +212,56 @@ pub fn generate_html_site(config: &HtmlSiteConfig) -> io::Result<HtmlSiteReport>
     let pages = [
         (
             "index.html",
-            "AmericasM Documentation",
-            "Server-owner and modder documentation for the AmericasM multiplayer platform.",
+            "Developer guide",
+            "Run a local server and try a sample resource. You can use this guide offline.",
             index_body,
         ),
         (
             "api.html",
-            "Lua 5.4 API Reference",
-            "Searchable AmericasM Lua 5.4 built-in natives and bundled resource exports.",
+            "Lua 5.4 reference",
+            "Find a function or resource export and check whether it runs on the client or server.",
             api_body,
         ),
         (
             "modding-sdk.html",
-            "Modding & Scripting SDK",
-            "Resource manifests, sandboxed Lua 5.4 runtime, strict-CSP WebView2 NUI, and VFS streaming.",
+            "Modding and scripting",
+            "Set up a resource, choose where its scripts run and add an in-game menu.",
             guide("MODDING_SDK.md")?,
         ),
         (
             "migrating-from-fivem.html",
             "Migrating from FiveM",
-            "Map fxmanifest.lua, events, callbacks, state bags, SQLite WAL, and ACE permissions to AmericasM.",
+            "Convert a resource and check its events and permissions before you move it to a live server.",
             guide("MIGRATING_FROM_FIVEM.md")?,
         ),
         (
             "server-admin.html",
-            "Server Admin Guide",
-            "Legacy guide. Check current server flags and server.example.toml before using these defaults. Storage and capacity guidance may be out of date.",
+            "Server administration",
+            "Some storage and capacity defaults in this guide are from older versions. Check server.example.toml and the server’s --help output for your build.",
             guide("SERVER_ADMIN_GUIDE.md")?,
         ),
         (
             "compatibility.html",
             "FiveM compatibility",
-            "Check resource compatibility and limitations before importing a project.",
+            "Check which parts of your resource work as written and which need changes.",
             guide("FIVEM_READINESS.md")?,
         ),
         (
             "starter-framework.html",
             "Resource catalog",
-            "Inspect installed resource manifests and choose what to enable.",
+            "Check a resource’s scripts and permissions before you enable it.",
             starter_body,
         ),
         (
             "examples.html",
-            "Example Gamemode Resources",
-            "Check dependencies and commands before enabling a resource.",
+            "Example resources",
+            "Each example includes the commands to run it and what you should see in the game.",
             examples_body,
         ),
         (
             "sdk.html",
-            "IDE Autocomplete & SDK Stubs",
-            "Download LuaLS (americasm_natives.lua) and TypeScript (americasm.d.ts) editor stubs.",
+            "Editor setup",
+            "Add autocomplete for this build to your Lua or TypeScript project.",
             sdk_body,
         ),
     ];
@@ -325,7 +347,7 @@ fn render_page_shell(active_href: &str, title: &str, subtitle: &str, body_html: 
             ));
         }
         let active_cls = if item.href == active_href {
-            " class=\"nav-link active\""
+            " class=\"nav-link active\" aria-current=\"page\""
         } else {
             " class=\"nav-link\""
         };
@@ -340,30 +362,40 @@ fn render_page_shell(active_href: &str, title: &str, subtitle: &str, body_html: 
         nav_html.push_str("</ul>");
     }
 
+    let (page_class, intro) = if active_href == "index.html" {
+        (
+            " overview",
+            r#"<p class="intro-actions"><a class="btn btn-primary" href="examples.html">Try an example</a><a class="btn" href="api.html">Search the API</a></p>"#,
+        )
+    } else {
+        ("", "")
+    };
+
     format!(
-        r#"<!DOCTYPE html>
+        r##"<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{title_esc} — AmericasM Docs</title>
+  <title>{title_esc} · AmericasM Docs</title>
   <link rel="stylesheet" href="assets/style.css">
 </head>
 <body>
+  <a class="skip" href="#content">Skip to content</a>
   <header class="topbar">
     <div class="topbar-left">
-      <button type="button" class="menu-toggle" id="menuToggle" aria-label="Toggle navigation" aria-expanded="false">Menu</button>
+      <button type="button" class="menu-toggle" id="menuToggle" aria-controls="sidebar" aria-label="Toggle navigation" aria-expanded="false">Menu</button>
       <a class="brand" href="index.html">
-        <span class="brand-badge">AM</span>
-        <span class="brand-name">AmericasM</span>
+        <img src="assets/americasm-logo.svg" width="36" height="36" alt="">
+        <span class="brand-name">AmericasM <span>Docs</span></span>
         <span class="brand-tag">v{version}</span>
       </a>
     </div>
-    <nav class="topbar-links" aria-label="Primary quick links">
-      <a href="api.html">API</a>
+    <nav class="topbar-links" aria-label="Quick links">
+      <a href="api.html">Lua reference</a>
       <a href="examples.html">Examples</a>
-      <a href="sdk.html">SDK</a>
-      <a href="server-admin.html">Server Admin</a>
+      <a href="sdk.html">Editor setup</a>
+      <a href="server-admin.html">Server guide</a>
     </nav>
   </header>
 
@@ -371,20 +403,21 @@ fn render_page_shell(active_href: &str, title: &str, subtitle: &str, body_html: 
     <aside class="sidebar" id="sidebar" aria-label="Documentation sections">
       {nav_html}
       <div class="sidebar-footer">
-        <span class="badge badge-ok">Offline reference</span>
-        <span class="muted">Generated by americasm-api-docgen</span>
+        <span>Offline reference</span>
+        <span class="muted">AmericasM v{version}</span>
       </div>
     </aside>
 
-    <main class="content">
-      <div class="page-header">
+    <main class="content" id="content">
+      <div class="page-header{page_class}">
         <h1>{title_esc}</h1>
         <p class="page-subtitle">{subtitle_esc}</p>
+        {intro}
       </div>
       {body_html}
       <footer class="page-footer">
-        <span>AmericasM Multiplayer Platform Documentation</span>
-        <span>Generated from the local checkout</span>
+        <span>AmericasM v{version} · Built from this checkout</span>
+        <a href="index.html">All guides</a>
       </footer>
     </main>
   </div>
@@ -392,7 +425,7 @@ fn render_page_shell(active_href: &str, title: &str, subtitle: &str, body_html: 
   <script src="assets/app.js" defer></script>
 </body>
 </html>
-"#,
+"##,
         version = env!("CARGO_PKG_VERSION"),
         title_esc = escape_html(title),
         subtitle_esc = escape_html(subtitle),
@@ -408,73 +441,45 @@ fn render_index_body(
     example_count: usize,
 ) -> String {
     format!(
-        r#"<section class="stats-grid">
-  <div class="stat-card">
-    <div class="stat-label">Lua API entries</div>
-    <div class="stat-value">{binding_count}</div>
-    <div class="stat-note">From Rust API metadata</div>
-  </div>
-  <div class="stat-card">
-    <div class="stat-label">Resource Exports</div>
-    <div class="stat-value">{export_count}</div>
-    <div class="stat-note">Typed server &amp; client exports</div>
-  </div>
-  <div class="stat-card">
-    <div class="stat-label">Bundled Resources</div>
-    <div class="stat-value">{bundled_count}</div>
-    <div class="stat-note">Manifests found on disk</div>
-  </div>
-  <div class="stat-card">
-    <div class="stat-label">Example resources</div>
-    <div class="stat-value">{example_count}</div>
-    <div class="stat-note">Ready to inspect locally</div>
-  </div>
-</section>
-
-<section class="card-grid">
-  <a class="nav-card" href="api.html">
-    <div class="card-kicker">Reference</div>
-    <h2>Lua 5.4 Scripting API</h2>
-    <p>Search documented natives and bundled resource export with parameter tables, return types, side badges, and copyable examples.</p>
+        r#"<section class="guide-index" aria-label="Guides">
+  <a href="server-admin.html">
+    <h2>Set up a server</h2>
+    <p>Choose a preset and give your staff access to the admin panel.</p>
   </a>
-  <a class="nav-card" href="examples.html">
-    <div class="card-kicker">Gamemodes</div>
-    <h2>{example_count} example resources</h2>
-    <p>Follow a server event, draw a checkpoint or open a WebView2 menu. Each example includes its source and test instructions.</p>
+  <a href="starter-framework.html">
+    <h2>Choose resources</h2>
+    <p>Review the scripts and permissions for the {bundled_count} bundled resources.</p>
   </a>
-  <a class="nav-card" href="starter-framework.html">
-    <div class="card-kicker">Server owners</div>
-    <h2>Resource catalog</h2>
-    <p>Check API versions, client and server scripts, UI and storage requirements before enabling a resource.</p>
+  <a href="modding-sdk.html">
+    <h2>Write a resource</h2>
+    <p>Build a manifest and pass events between the client and the server.</p>
   </a>
-  <a class="nav-card" href="modding-sdk.html">
-    <div class="card-kicker">Development</div>
-    <h2>Build a resource</h2>
-    <p>Write a manifest, connect events and choose which scripts run on the client and server.</p>
+  <a href="examples.html">
+    <h2>Try an example</h2>
+    <p>Run one of {example_count} examples on a test server. Each one comes with instructions.</p>
   </a>
-  <a class="nav-card" href="sdk.html">
-    <div class="card-kicker">Editor setup</div>
-    <h2>Lua and TypeScript</h2>
-    <p>Download declarations built alongside this API reference.</p>
+  <a href="api.html">
+    <h2>Look up a function</h2>
+    <p>Search {binding_count} Lua bindings and {export_count} resource exports.</p>
   </a>
-  <a class="nav-card" href="migrating-from-fivem.html">
-    <div class="card-kicker">Migration</div>
-    <h2>Migrating from FiveM</h2>
-    <p>Convert fxmanifest.lua, events, callbacks, state bags, SQLite WAL queries, and ACE permissions cleanly to AmericasM.</p>
+  <a href="sdk.html">
+    <h2>Set up your editor</h2>
+    <p>Get LuaLS or TypeScript autocomplete for this version.</p>
   </a>
-  <a class="nav-card" href="server-admin.html">
-    <div class="card-kicker">Operations</div>
-    <h2>Dedicated Server Admin</h2>
-    <p>Review server configuration, admin commands and identity permissions.</p>
+  <a href="compatibility.html">
+    <h2>Check FiveM compatibility</h2>
+    <p>See which calls the adapter supports and where its behavior differs.</p>
+  </a>
+  <a href="migrating-from-fivem.html">
+    <h2>Move a FiveM resource</h2>
+    <p>Convert your manifest and test callbacks with a small script.</p>
   </a>
 </section>
-
 <section class="panel">
   <h2>Check your resources</h2>
-  <p>Validate bundled resources, examples, or your own resource folder with <code>americasm-cli</code> before starting the server:</p>
-  <pre><code>cargo run -p americasm-cli -- validate resources
-cargo run -p americasm-cli -- validate examples
-cargo run --locked -p americasm-api-docgen -- --html-site target/docs-site</code></pre>
+  <p>Run these checks from the repository root before you start the server.</p>
+  <pre><code>cargo run --locked -p americasm-cli -- validate resources
+cargo run --locked -p americasm-cli -- validate examples</code></pre>
 </section>"#
     )
 }
@@ -490,8 +495,8 @@ fn render_api_body(entries: &[ApiDocEntry], resource_exports: &[ResourceExportsE
         r##"<section class="api-toolbar panel">
   <div class="toolbar-row">
     <label class="sr-only" for="apiSearch">Search API bindings</label>
-    <input id="apiSearch" class="search-input" type="search" placeholder="Filter natives, exports, or descriptions (e.g. RoutingBucket, Money, NUI)..." autocomplete="off">
-    <div class="filter-pills" role="group" aria-label="Filter by runtime side">
+    <input id="apiSearch" class="search-input" type="search" placeholder="Search functions and exports" autocomplete="off">
+    <div class="filter-pills" role="group" aria-label="Where the script runs">
       <button type="button" class="pill active" data-side-filter="all">All</button>
       <button type="button" class="pill" data-side-filter="shared">Shared</button>
       <button type="button" class="pill" data-side-filter="server">Server</button>
@@ -499,11 +504,15 @@ fn render_api_body(entries: &[ApiDocEntry], resource_exports: &[ResourceExportsE
     </div>
   </div>
   <div class="toolbar-meta">
-    <span id="apiCount" class="mono">Showing all entries</span>
-    <span class="muted">Source: <code>americasm_scripting::BUILTIN_API_DOCS</code> + <code>resources/*/resource.toml</code></span>
+    <span id="apiCount" class="mono" role="status">All entries</span>
+    <span class="muted">From the built-in API and resource manifests</span>
   </div>
 </section>
 
+<div class="no-results" id="noResults" hidden>
+  <p>No matches. Check the spelling or search all scripts.</p>
+  <button type="button" class="btn" id="clearFilters">Clear filters</button>
+</div>
 <nav class="cat-jump" aria-label="API categories">
 "##,
     );
@@ -516,7 +525,7 @@ fn render_api_body(entries: &[ApiDocEntry], resource_exports: &[ResourceExportsE
         ));
     }
     if !resource_exports.is_empty() {
-        out.push_str("  <a class=\"cat-chip cat-chip-accent\" href=\"#resource-exports\">Resource Exports</a>\n");
+        out.push_str("  <a class=\"cat-chip cat-chip-accent\" href=\"#resource-exports\">Resource exports</a>\n");
     }
     out.push_str("</nav>\n\n");
 
@@ -578,7 +587,7 @@ fn render_api_body(entries: &[ApiDocEntry], resource_exports: &[ResourceExportsE
     }
 
     if !resource_exports.is_empty() {
-        out.push_str("<section class=\"api-category\" id=\"resource-exports\" data-api-category>\n  <h2>Bundled Resource Exports</h2>\n");
+        out.push_str("<section class=\"api-category\" id=\"resource-exports\" data-api-category>\n  <h2>Bundled resource exports</h2>\n");
         for res in resource_exports {
             let res_slug = slugify(&res.resource);
             out.push_str(&format!(
@@ -647,7 +656,7 @@ fn render_html_export_rows(
 fn render_starter_framework_body(resources: &[ScannedResourceMeta]) -> String {
     let mut out = String::from(
         r#"<section class="panel">
-  <p>This inventory lists discovered manifests. Check your server configuration and running resources to see which are active.</p>
+  <p>This list comes from the resource folders. Open the admin panel to see which ones are running.</p>
   <h2>Available resources</h2>
   <div class="table-wrap">
     <table>
@@ -681,7 +690,7 @@ fn render_starter_framework_body(resources: &[ScannedResourceMeta]) -> String {
             "Bundled AmericasM resource"
         };
         out.push_str(&format!(
-            "        <tr><td><code>{}</code></td><td class=\"mono\">{}</td><td class=\"mono\">v{}</td><td class=\"tag-cell\">{}</td><td>{}</td></tr>\n",
+            "        <tr><td><code>{}</code></td><td class=\"mono\">{}</td><td class=\"mono\">v{}</td><td><div class=\"tag-cell\">{}</div></td><td>{}</td></tr>\n",
             escape_html(&res.name),
             escape_html(&res.version),
             res.api_version,
@@ -699,7 +708,7 @@ fn render_examples_body(examples: &[ScannedResourceMeta]) -> String {
         r#"<section class="panel">
   <h2>Try one resource at a time</h2>
   <p>Validate the examples with <code>cargo run -p americasm-cli -- validate examples</code>. Copy one example directory into the test server's <code>resources/</code> folder. Add its name to <code>enabled_resources</code> in <code>server.toml</code> or use the matching <code>ensure</code> directive in <code>server.cfg</code>.</p>
-  <p>Use a private test world. Custom streaming needs separately supplied compatible assets.</p>
+  <p>Run these examples on a private server. For the streaming example, supply your own compatible assets.</p>
 </section>
 
 <section class="card-grid">
@@ -725,7 +734,7 @@ fn render_examples_body(examples: &[ScannedResourceMeta]) -> String {
             if ex.has_stream {
                 tags.push("<span class=\"badge badge-muted\">stream</span>");
             }
-            let guide = render_markdown(&ex.readme, &format!("{}-", slugify(&ex.name)));
+            let guide = render_guide(&ex.readme, &format!("{}-", slugify(&ex.name)));
             out.push_str(&format!(
                 r#"  <article class="panel example-card">
     <div class="api-entry-head">
@@ -735,7 +744,7 @@ fn render_examples_body(examples: &[ScannedResourceMeta]) -> String {
     <p>{}</p>
     <div class="tag-cell">{}</div>
     <pre><code>ensure {}</code></pre>
-    <details><summary>Instructions and live checks</summary><div class="doc-prose">{guide}</div></details>
+    <details><summary>How to try it</summary>{guide}</details>
   </article>
 "#,
                 escape_html(&ex.name),
@@ -772,9 +781,9 @@ fn render_sdk_body(
   </article>
 
   <article class="panel">
-    <div class="card-kicker">TypeScript / JS Tooling</div>
+    <div class="card-kicker">TypeScript and JavaScript</div>
     <h2><code>americasm.d.ts</code></h2>
-    <p>Ambient TypeScript declarations for documented bindings and scanned resource exports ({ts_lines} lines).</p>
+    <p>Use these declarations for built-in functions and resource exports ({ts_lines} lines).</p>
     <p><a class="btn btn-primary" href="sdk/americasm.d.ts" download>Download americasm.d.ts</a></p>
     <pre><code>// tsconfig.json
 {{
@@ -786,8 +795,8 @@ fn render_sdk_body(
 </section>
 
 <section class="panel">
-  <h2>Regenerating Stubs &amp; Docs</h2>
-  <p>Whenever you add new Rust bindings or <code>[exports]</code> in a <code>resource.toml</code>, regenerate both the IDE stubs and this static site from the single source of truth:</p>
+  <h2>Update the reference</h2>
+  <p>After adding Rust bindings or changing <code>[exports]</code> in a resource manifest, run this command to rebuild the editor files and the site.</p>
   <pre><code>cargo run --locked -p americasm-api-docgen -- --html-site target/docs-site</code></pre>
 </section>"#
     )
@@ -797,6 +806,21 @@ fn render_sdk_body(
 /// Escapes raw HTML and maps repository links into the generated site.
 pub fn markdown_to_html(md: &str) -> String {
     render_markdown(md, "")
+}
+
+// The page or example already supplies the title. Keep its anchor for incoming links.
+fn render_guide(md: &str, prefix: &str) -> String {
+    let (anchor, body) = match md.trim_start().split_once('\n') {
+        Some((heading, body)) if heading.starts_with("# ") => (
+            format!(r#" id="{prefix}{}""#, slugify(heading[2..].trim())),
+            body,
+        ),
+        _ => (String::new(), md),
+    };
+    format!(
+        r#"<div class="doc-prose"{anchor}>{}</div>"#,
+        render_markdown(body, prefix)
+    )
 }
 
 fn render_markdown(md: &str, prefix: &str) -> String {
