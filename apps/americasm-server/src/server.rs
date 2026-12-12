@@ -15613,6 +15613,41 @@ mod tests {
     }
 
     #[test]
+    fn maintenance_chat_reaches_both_buckets_but_staff_warning_is_private() {
+        use americasm_proto::ClientEvent;
+        let mut server = review_server();
+        let (first, mut a) = review_connect(&mut server);
+        let (second, mut b) = review_connect(&mut server);
+        assert!(server.set_player_routing_bucket(second, 9));
+        let body = r#"{"enabled":true,"in_secs":60,"countdown_secs":[30],"reason":"Maintenance"}"#;
+        assert_eq!(server.maintenance_request(false, Some(body.into())).0, 503);
+        let path = std::env::temp_dir().join(format!("g7-countdown-{}.toml", std::process::id()));
+        server.supervise(&path, 0, 0).unwrap();
+        assert_eq!(server.maintenance_request(false, Some(body.into())).0, 200);
+        assert_eq!(server.warn_player(first, "owner", "Private").0, 200);
+        let now = Instant::now();
+        assert!(!server.restart_due(now + Duration::from_secs(30)));
+        assert!(!server.restart_due(now + Duration::from_secs(30)));
+        let mut chat = [Vec::new(), Vec::new()];
+        while now.elapsed() < Duration::from_millis(450) {
+            server.step(Instant::now());
+            for (index, client) in [&mut a, &mut b].into_iter().enumerate() {
+                for event in client.poll().events {
+                    if let ClientEvent::Chat { message, .. } = event {
+                        chat[index].push(message);
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        let notice = "Restart in 30s. Maintenance";
+        assert_eq!(chat[0], ["Private", notice]);
+        assert_eq!(chat[1], [notice]);
+        assert!(server.restart_due(now + Duration::from_secs(61)));
+        assert!(!server.restart_due(now + Duration::from_secs(62)));
+    }
+
+    #[test]
     fn servernet_account_bags_reach_only_their_owner() {
         // R12: before, every client got every player's balance (join snapshot and live).
         let mut server = review_server();
