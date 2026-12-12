@@ -20,6 +20,7 @@ cursor_allowed = true
 files = [
     "ui/index.html",
     "ui/style.css",
+    "ui/icons.js",
     "ui/app.js",
 ]
 

@@ -22,25 +22,8 @@
   // Pointer movement this close to the centre keeps the current pick.
   const DEAD_ZONE = 24;
 
-  // Icon silhouettes on a 64 x 40 box (filled, the game's flat white style).
-  const ICONS = {
-    pistol: ["M8 9h40l3 3v6H31l-2 3h-5l-4 14h-9l4-14H8z", "M24 21h6l-1 5h-5z"],
-    revolver: ["M6 11h30v5H6z", "M34 8h12l3 4v6h-4l-3 3h-6l-4 14h-9l5-17h6z"],
-    smg: ["M4 10h46l4 3v5H40v14h-6V18h-6l-3 10h-7l3-10H16l-4 6H4z", "M50 14h10v3H50z"],
-    rifle: ["M2 13h10l3-3h34l2 3h11v4H50v3H38v12h-5V20h-6l-3 7h-6l3-7H14l-6 7H2z"],
-    shotgun: ["M2 14h12l4-3h44v5H40v3H22l-6 8H6l4-8H2z", "M30 19h12v4H30z"],
-    sniper: ["M2 15h10l3-3h31l2 3h14v3H48v3H36v10h-5V21h-7l-3 6h-6l3-6H14l-6 6H2z", "M22 5h18v5H22z"],
-    launcher: ["M4 12h48l6 2v8l-6 2H4z", "M20 24h6l-2 10h-6z", "M34 24h5v6h-5z"],
-    heavy: ["M2 12h44l4 3h12v8H50l-4 3H30v8h-8v-8H8l-6 6z", "M26 6h12v6H26z"],
-    thrown: ["M32 6h6v5h-6z", "M24 11h18a3 3 0 0 1 3 3v2a13 13 0 1 1-24 0v-2a3 3 0 0 1 3-3z"],
-    melee: ["M6 22l36-13 14 1-12 8-34 9z", "M42 9l4 13-5 2-4-13z"],
-    stungun: ["M8 9h40l3 3v6H31l-2 3h-5l-4 14h-9l4-14H8z", "M52 6l-6 9h5l-5 9 11-11h-5l4-7z"],
-    binoculars: ["M12 10h12v6h-2v4h-8v-4h-2z", "M40 10h12v6h-2v4h-8v-4h-2z", "M24 12h16v4H24z", "M8 20h20v14H8z", "M36 20h20v14H36z"],
-    rod: ["M6 34l50-28 2 3-50 28z", "M56 7l1 22h-2l-1-21z", "M52 29a3 3 0 1 0 6 0 3 3 0 1 0-6 0z"],
-    flashlight: ["M6 15h30v10H6z", "M36 12l12-4v24l-12-4z", "M50 10h4v20h-4z"],
-    hands: ["M22 18h22v12a8 8 0 0 1-8 8h-6a8 8 0 0 1-8-8z", "M22 6h4v13h-4z", "M28 3h4v16h-4z", "M34 4h4v15h-4z", "M40 7h4v12h-4z", "M14 18l4-3 6 8-3 3z"],
-    unknown: ["M8 14h48v12H8z"],
-  };
+  // Icon path data (512 x 512, game-icons.net, CC BY 3.0) from icons.js.
+  const ICONS = window.WW_ICONS || {};
 
   let nextReqId = 1;
   let open = false;
@@ -68,17 +51,17 @@
     if (typeof entry.icon === "string" && ICONS[entry.icon]) {
       return entry.icon;
     }
-    return "unknown";
+    return "hands";
   }
 
-  // An icon centred on (x, y), `w` wide.
+  // An icon centred on (x, y), `w` across (the source box is square).
   function makeIcon(key, x, y, w) {
-    const scale = w / 64;
+    const scale = w / 512;
     const g = svg("g", {
       class: "icon",
-      transform: "translate(" + (x - 32 * scale).toFixed(1) + " " + (y - 20 * scale).toFixed(1) + ") scale(" + scale.toFixed(3) + ")",
+      transform: "translate(" + (x - w / 2).toFixed(1) + " " + (y - w / 2).toFixed(1) + ") scale(" + scale.toFixed(4) + ")",
     });
-    (ICONS[key] || ICONS.unknown).forEach(function (d) {
+    (ICONS[key] || ICONS.hands || []).forEach(function (d) {
       g.appendChild(svg("path", { d: d }));
     });
     return g;
@@ -122,7 +105,7 @@
     while (hub.firstChild) {
       hub.removeChild(hub.firstChild);
     }
-    hub.appendChild(makeIcon(iconKey(entry), C, C - 18, 84));
+    hub.appendChild(makeIcon(iconKey(entry), C, C - 22, 76));
     byId("ww-hub-label").textContent = entry ? String(entry.label || "") : "Hands";
     byId("ww-hub-hint").textContent = hint;
   }
@@ -173,8 +156,8 @@
       g.appendChild(svg("path", { class: "slice-bg", d: slicePath(mid - step / 2, mid + step / 2) }));
       if (entry) {
         const at = polar((R_OUT + R_IN) / 2 + 6, mid);
-        g.appendChild(makeIcon(iconKey(entry), at[0], at[1] - 8, 72));
-        const name = svg("text", { class: "slice-name", x: at[0].toFixed(1), y: (at[1] + 30).toFixed(1) });
+        g.appendChild(makeIcon(iconKey(entry), at[0], at[1] - 14, 54));
+        const name = svg("text", { class: "slice-name", x: at[0].toFixed(1), y: (at[1] + 34).toFixed(1) });
         name.textContent = String(entry.label || "");
         g.appendChild(name);
         if (i < 9) {
