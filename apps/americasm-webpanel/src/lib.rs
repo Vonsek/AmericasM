@@ -665,7 +665,18 @@ impl WebPanelServer {
                     .and_then(|q| parse_query_u64_param(q, "limit"))
                     .unwrap_or(100)
                     .clamp(1, 256);
-                let upstream_path = format!("/v1/logs?since={since}&limit={limit}");
+                let mut upstream_path = format!("/v1/logs?since={since}&limit={limit}");
+                if let Some(before) = query
+                    .and_then(|q| parse_query_u64_param(q, "before"))
+                    .filter(|&b| b > 0)
+                {
+                    upstream_path.push_str(&format!("&before={before}"));
+                }
+                for key in ["level", "target"] {
+                    if let Some(v) = query.and_then(|q| parse_query_log_filter(q, key)) {
+                        upstream_path.push_str(&format!("&{key}={v}"));
+                    }
+                }
                 self.proxy_admin_api("GET", &upstream_path, None)
             }
             ("POST", "/api/kick") => {
@@ -1367,6 +1378,20 @@ fn parse_query_u64_param(query: &str, key: &str) -> Option<u64> {
         }
     }
     None
+}
+
+/// Non-empty value of `key` limited to log-filter characters, so it is safe to forward verbatim.
+fn parse_query_log_filter(query: &str, key: &str) -> Option<String> {
+    let (_, v) = query
+        .split('&')
+        .filter_map(|p| p.split_once('='))
+        .find(|(k, _)| *k == key)?;
+    let v: String = v
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '.' | '-'))
+        .take(64)
+        .collect();
+    (!v.is_empty()).then_some(v)
 }
 
 fn has_json_content_type(headers: &str) -> bool {

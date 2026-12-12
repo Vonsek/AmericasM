@@ -628,7 +628,7 @@ fn validate_export_name(name: &str) -> Result<(), ResourceError> {
 }
 
 /// Largest `resource.toml` / `fxmanifest.lua` accepted.
-pub(crate) const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
+pub const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 
 /// Reads a manifest as UTF-8 text, refusing files over [`MAX_MANIFEST_BYTES`] without buffering them.
 pub(crate) fn read_manifest_text(path: &Path) -> Result<String, ResourceError> {

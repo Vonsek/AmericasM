@@ -112,6 +112,19 @@ impl WorldStateManager {
         minute_changed
     }
 
+    /// `(global_doors, bucket_doors, cap)`: how full each door table is against its cap.
+    pub fn door_usage(&self) -> (usize, usize, usize) {
+        (self.doors.len(), self.bucket_doors.len(), MAX_DOORS)
+    }
+
+    /// Drops per-bucket door states of buckets no player or bot is in; returns how many.
+    pub fn prune_bucket_doors(&mut self, live_buckets: &std::collections::BTreeSet<u32>) -> usize {
+        let before = self.bucket_doors.len();
+        self.bucket_doors
+            .retain(|(b, _), _| live_buckets.contains(b));
+        before - self.bucket_doors.len()
+    }
+
     /// Global door states (script and console writes).
     pub fn doors(&self) -> impl Iterator<Item = &DoorState> {
         self.doors.values()
@@ -315,6 +328,35 @@ mod tests {
             ws.validate_and_set_door(door, Some([100.0, 20.0, 5.0]), false, 0)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn prune_frees_full_bucket_table_for_empty_buckets() {
+        let mut ws = WorldStateManager::new();
+        for h in 0..MAX_DOORS as u32 {
+            let d = DoorState {
+                door_hash: h,
+                locked: false,
+                open_ratio: 1.0,
+            };
+            assert!(matches!(
+                ws.validate_and_set_door(d, None, true, 7),
+                Ok(Some(_))
+            ));
+        }
+        assert_eq!(ws.door_usage().1, MAX_DOORS);
+        let live = std::collections::BTreeSet::from([0u32]);
+        assert_eq!(ws.prune_bucket_doors(&live), MAX_DOORS);
+        assert_eq!(ws.door_usage().1, 0);
+        let d = DoorState {
+            door_hash: 1,
+            locked: false,
+            open_ratio: 1.0,
+        };
+        assert!(matches!(
+            ws.validate_and_set_door(d, None, true, 0),
+            Ok(Some(_))
+        ));
     }
 
     #[test]

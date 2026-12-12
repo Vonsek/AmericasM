@@ -1310,3 +1310,23 @@ fn resource_callback_cannot_replace_a_host_owned_callback() {
     nui.register_resource_callback("ok-res", "ok:cb", |_| Ok("{}".to_owned()))
         .unwrap();
 }
+
+#[test]
+fn resource_callbacks_are_scoped_per_resource_with_shared_fallback() {
+    let mut nui = NuiManager::new_headless();
+    nui.register_resource_callback("a", "close", |_| Ok(r#"{"r":"a"}"#.to_owned()))
+        .unwrap();
+    nui.register_resource_callback("b", "close", |_| Ok(r#"{"r":"b"}"#.to_owned()))
+        .unwrap();
+    fn call(nui: &NuiManager, from: Option<&str>) -> String {
+        nui.dispatch_incoming_callback_from(from, VIRTUAL_HOST_ORIGIN, "close", "{}")
+            .unwrap()
+    }
+    assert!(call(&nui, Some("a")).contains(r#""a""#));
+    assert!(call(&nui, Some("b")).contains(r#""b""#));
+    // Unknown view owner / no owner falls back to the shared entry.
+    assert!(call(&nui, Some("c")).contains(r#""a""#));
+    assert!(call(&nui, None).contains(r#""a""#));
+    nui.unregister_resource("a");
+    assert!(call(&nui, Some("a")).contains(r#""b""#));
+}

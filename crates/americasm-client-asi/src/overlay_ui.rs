@@ -19,7 +19,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use americasm_browser::{
-    LanScanner, ServerBrowserStore, ServerFilter, fetch_masterlist_servers, filter_listings,
+    LanScanner, ServerBrowserStore, ServerFilter, fetch_masterlist_servers, fetch_masterlist_servers_cached,
+    filter_listings,
     ping_server_udp,
 };
 use americasm_proto::ped_catalog::{
@@ -1858,6 +1859,7 @@ struct DirectoryFetchSlot {
     pings_ms: HashMap<String, u32>,
     fetching: bool,
     last_error: Option<String>,
+    stale: bool,
     revision: u64,
 }
 
@@ -2475,6 +2477,10 @@ impl StandaloneOverlayUi {
         drop(slot);
 
         let url = self.masterlist_url.clone();
+        let cache_path = self
+            .known_servers_path
+            .as_ref()
+            .map(|p| p.with_file_name("masterlist_cache.txt"));
         let slot_arc = Arc::clone(&self.fetch_slot);
         let _ = std::thread::Builder::new()
             .name("americasm-browser-fetch".to_owned())
@@ -2483,7 +2489,16 @@ impl StandaloneOverlayUi {
                 let mut pings_ms: HashMap<String, u32> = HashMap::new();
                 let mut err_msg = None;
                 let mut masterlist_count = 0usize;
-                match fetch_masterlist_servers(&url, Duration::from_secs(3)) {
+                let mut stale = false;
+                let fetched = match &cache_path {
+                    Some(p) => fetch_masterlist_servers_cached(&url, Duration::from_secs(3), p)
+                        .map(|r| {
+                            stale = r.stale;
+                            r.servers
+                        }),
+                    None => fetch_masterlist_servers(&url, Duration::from_secs(3)),
+                };
+                match fetched {
                     Ok(list) => {
                         masterlist_count = list.len();
                         combined.extend(list);
@@ -2550,6 +2565,7 @@ impl StandaloneOverlayUi {
                     slot.listings = combined;
                     slot.pings_ms = pings_ms;
                     slot.last_error = err_msg;
+                    slot.stale = stale;
                     slot.fetching = false;
                     slot.revision = slot.revision.wrapping_add(1);
                 }
@@ -2570,6 +2586,8 @@ impl StandaloneOverlayUi {
                     .last_error
                     .as_ref()
                     .map(|_| "Server directory offline — use Direct Connect or LAN".to_owned());
+            } else if slot.stale {
+                self.status_banner = Some("Offline \u{2013} cached list".to_owned());
             } else {
                 self.status_banner = None;
             }

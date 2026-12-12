@@ -129,6 +129,10 @@
             <div id="kpi-uptime" class="kpi-value">0m 0s</div>
             <div class="kpi-sub">Authoritative UDP + AEAD</div>
           </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Table Capacity</div>
+            <div id="kpi-capacity" class="kpi-sub"></div>
+          </div>
         </div>
 
         <div class="card panel-card">
@@ -563,6 +567,8 @@
                 <option value="WARN">WARN</option>
                 <option value="ERROR">ERROR</option>
               </select>
+              <input id="logs-target-filter" class="input btn-sm" type="text" maxlength="64" placeholder="Resource / target" aria-label="Log resource filter">
+              <button id="logs-older-btn" type="button" class="btn btn-sm" disabled>Load older</button>
               <button id="logs-pause-btn" type="button" class="btn btn-sm">Pause Stream</button>
               <button id="logs-clear-btn" type="button" class="btn btn-sm btn-ghost">Clear View</button>
             </div>
