@@ -135,7 +135,46 @@ fn capture_offscreen_fixture() {
         GdiFlush();
         let buf =
             std::slice::from_raw_parts(bits.cast::<u8>(), usize::try_from(w * h * 4).unwrap());
+        if let Some(dir) = std::env::var_os("AMERICASM_UI_CAPTURE") {
+            let frame = PathBuf::from(dir).join(format!("quick-play-{w}x{h}.bgra"));
+            std::fs::write(frame, buf).expect("save offscreen Quick Play fixture");
+        }
         let painted = buf.chunks_exact(4).any(|pixel| pixel[..3] != buf[..3]);
+        // Exercise the same five visible rows near the end of a large directory.
+        let sample = st.filtered_entries.clone();
+        let count = if std::env::var_os("AMERICASM_UI_BENCH").is_some() {
+            120
+        } else {
+            1
+        };
+        for size in [5, 5000] {
+            st.filtered_entries = sample.iter().cycle().take(size).cloned().collect();
+            st.scroll = size - HUB_VISIBLE_ROWS;
+            let mut times = Vec::new();
+            for frame in 0..count + 4 {
+                let start = std::time::Instant::now();
+                st.paint(dc, w, h);
+                GdiFlush();
+                if frame >= 4 {
+                    times.push(start.elapsed().as_nanos());
+                }
+            }
+            times.sort_unstable();
+            println!(
+                "quick_play size={size} p50_ns={} p95_ns={}",
+                times[count / 2],
+                times[count * 95 / 100]
+            );
+            let rows: Vec<_> = st
+                .hits
+                .iter()
+                .filter_map(|hit| match hit.id {
+                    HubControlId::RowSelect(idx) => Some(idx),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(rows, (size - HUB_VISIBLE_ROWS..size).collect::<Vec<_>>());
+        }
         SelectObject(dc, old);
         DeleteObject(dib);
         DeleteDC(dc);
