@@ -118,7 +118,11 @@ impl StandaloneOverlayUi {
         canvas.draw_text_styled(
             x + inset,
             first,
-            "Find your crew.",
+            if compact {
+                "Choose a server"
+            } else {
+                "Where do you"
+            },
             FONT,
             label_size,
             700,
@@ -128,7 +132,7 @@ impl StandaloneOverlayUi {
             canvas.draw_text_styled(
                 x + inset,
                 first + row,
-                "Share the city.",
+                "want to play?",
                 FONT,
                 label_size,
                 700,
@@ -151,7 +155,11 @@ impl StandaloneOverlayUi {
         );
         let info_x = browse.x + browse.w + 16;
         let online = format!("{total_players} online");
-        let count = format!("{total_servers} servers");
+        let count = if total_servers == 1 {
+            "1 server".to_owned()
+        } else {
+            format!("{total_servers} servers")
+        };
         let info_y = btn_y + browse.h / 2;
         canvas.draw_text_clipped(
             info_x,
@@ -317,7 +325,7 @@ impl StandaloneOverlayUi {
             x,
             foot + 26,
             width - 230,
-            "Start with americasm-server --init, then add your own Lua resources.",
+            "Run americasm-server --init to create a server configuration.",
             FONT,
             14,
             400,
