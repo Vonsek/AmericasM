@@ -3067,8 +3067,10 @@ mod tests {
         assert_eq!(one.discover_resources(), vec!["americasm-chat".to_owned()]);
 
         // No list at all keeps the old behaviour: every folder is offered.
-        let mut omitted = ServerConfig::default();
-        omitted.resources_dir = tmp.clone();
+        let omitted = ServerConfig {
+            resources_dir: tmp.clone(),
+            ..ServerConfig::default()
+        };
         assert!(!omitted.enabled_resources_explicit);
         assert_eq!(omitted.discover_resources().len(), 2);
 
