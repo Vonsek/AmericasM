@@ -129,6 +129,17 @@ If a script gets stuck in a loop or uses too much memory, only that resource is 
 
 ## Documentation
 
+Build a searchable offline reference and matching editor stubs from this checkout.
+Run these commands at the repository root, then open `target/docs-site/index.html`.
+
+```sh
+cargo run --locked -p americasm-api-docgen -- --html-site target/docs-site
+cargo run --locked -p americasm-cli -- validate examples
+cargo run --locked -p americasm-cli -- test examples/example-freeroam
+```
+
+The [example resources](examples/) include per-resource instructions for a private test server.
+
 | Guide | For |
 |---|---|
 | [Server Admin Guide](docs/SERVER_ADMIN_GUIDE.md) | Running, securing and moderating a server |

@@ -8,6 +8,9 @@
 
 #![forbid(unsafe_code)]
 
+pub mod html_site;
+pub use html_site::{HtmlSiteConfig, HtmlSiteReport, generate_html_site, markdown_to_html};
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
