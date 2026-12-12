@@ -98,7 +98,7 @@ ensure americasm-spawnmanager
 ensure americasm-vehicles
 ```
 
-The default server has 64 slots, with police and wanted levels disabled. The slot limit is 1,024.
+The default `high` profile has 64 slots. The `standard` profile has 32. Both allow up to 1,024. The RP Starter preset enables police and leaves wanted levels off.
 
 Use `ensure` to load individual [bundled resources](resources/), such as the garage or inventory. To start with a group of resources, choose **RP Starter**, **Freeroam** or **Blank Sandbox** in the web panel.
 
