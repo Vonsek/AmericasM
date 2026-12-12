@@ -171,3 +171,41 @@ for (const width of [320, 375, 820, 1024, 1440]) {
     assert.deepEqual(overflow, []);
   });
 }
+
+test("capacity badges match the configured slots, independent of the profile", async t => {
+  for (const [profile, max_players, label] of [["high", 32, "High · 32 slots"], ["standard", 96, "Standard · 96 slots"]]) {
+    const page = await panel(t, 1280, "superadmin", {
+      status: { json: { ...status, profile, max_players } },
+    });
+    for (const selector of ["#profile-badge", "#switches-profile-badge"]) {
+      assert.equal(await page.locator(selector).textContent(), label);
+    }
+    assert.equal(await page.locator("#kpi-players").innerText(), "27 / " + max_players);
+  }
+});
+
+test("a missing performance report clears stale measurements", async t => {
+  const page = await panel(t, 1280);
+  await page.locator('[data-view="resmon"]').click();
+  await page.waitForFunction(() => document.getElementById("resmon-tick-hz").textContent.includes("30 Hz"));
+  await page.route("**/api/resmon", route => route.fulfill({ status: 503, json: {} }));
+  const reply = page.waitForResponse(r => r.url().endsWith("/api/resmon") && r.status() === 503);
+  await page.locator("#refresh-resmon-btn").click();
+  await reply;
+  await page.waitForFunction(() => document.querySelector("#resmon-tbody").textContent.includes("unavailable"));
+  for (const id of ["nav-resmon-pill", "resmon-tick-ema", "resmon-tick-p99", "resmon-tick-hz",
+    "resmon-tick-seq", "resmon-entities", "resmon-state-bags"]) {
+    assert.equal(await page.locator("#" + id).textContent(), "—");
+  }
+});
+
+test("partial reports keep zero values without inventing tick rates or populations", async t => {
+  const page = await panel(t, 1280, "superadmin", {
+    resmon: { json: {tick_ema_us: 0, tick_rate_hz: 0, state_bag_count: 0, resources: []} },
+  });
+  await page.locator('[data-view="resmon"]').click();
+  await page.waitForFunction(() => document.getElementById("resmon-state-bags").textContent === "0");
+  assert.equal(await page.locator("#resmon-tick-hz").textContent(), "0 Hz target");
+  assert.equal(await page.locator("#resmon-entities").textContent(), "—");
+  assert.equal(await page.locator("#resmon-tick-p99").textContent(), "—");
+});

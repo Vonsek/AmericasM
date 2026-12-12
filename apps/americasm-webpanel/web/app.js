@@ -498,9 +498,13 @@
       renderAccessMode(status.whitelist_only, status.whitelist_count);
     }
     const rawProfile = String(status.profile || "").toLowerCase();
-    const isStandardTier = rawProfile === "standard" || rawProfile.endsWith("-s") || Number(status.max_players) === 32;
-    const profileLabel = isStandardTier ? "Standard · 32p" : "High · 64p";
-    const profileClass = "badge " + (isStandardTier ? "badge-s" : "badge-x");
+    const isStandardTier = rawProfile === "standard" || rawProfile.endsWith("-s");
+    const profile = isStandardTier ? "Standard" : rawProfile === "high" ? "High" : "";
+    const maxPlayers = Number(status.max_players);
+    const slots = Number.isInteger(maxPlayers) && maxPlayers > 0
+      ? maxPlayers + (maxPlayers === 1 ? " slot" : " slots") : "";
+    const profileLabel = [profile, slots].filter(Boolean).join(" · ") || "—";
+    const profileClass = "badge " + (!profile ? "badge-muted" : isStandardTier ? "badge-s" : "badge-x");
     const profileBadge = byId("profile-badge");
     profileBadge.textContent = profileLabel;
     profileBadge.className = profileClass;
@@ -511,12 +515,11 @@
     }
 
     const players = Number(status.players) || 0;
-    const maxPlayers = Math.max(1, Number(status.max_players) || (isStandardTier ? 32 : 64));
     const bots = Number(status.bots) || 0;
     const bans = Number(status.active_bans) || 0;
 
-    byId("kpi-players").textContent = players + " / " + maxPlayers;
-    byId("kpi-players-bar").style.width = Math.min(100, Math.round((players / maxPlayers) * 100)) + "%";
+    byId("kpi-players").textContent = slots ? players + " / " + maxPlayers : String(players);
+    byId("kpi-players-bar").style.width = slots ? Math.min(100, Math.round((players / maxPlayers) * 100)) + "%" : "0%";
     byId("kpi-bots").textContent = bots + " AI bots · " + bans + " active bans";
     byId("nav-players-count").textContent = String(players);
     byId("nav-bans-count").textContent = String(bans);
@@ -2000,33 +2003,33 @@
     if (!tbody) {
       return;
     }
+    const report = data || {};
+    const ema = report.tick_ema_us;
+    const hz = report.tick_rate_hz;
+    const p99 = report.tick_p99_us;
+    byId("nav-resmon-pill").textContent = Number.isFinite(ema) ? ema.toFixed(0) + " µs" : "—";
+    byId("resmon-tick-ema").textContent = Number.isFinite(ema) ? ema.toFixed(1) + " µs" : "—";
+    byId("resmon-tick-hz").textContent = Number.isFinite(hz) ? hz + " Hz target" : "—";
+    byId("resmon-tick-p99").textContent = Number.isFinite(p99) ? p99 + " µs" : "—";
+    byId("resmon-tick-seq").textContent = Number.isFinite(report.server_tick) ? "Tick #" + report.server_tick : "—";
+    const veh = report.active_vehicles;
+    const props = report.active_world_props;
+    const peds = report.active_server_peds;
+    const hasCounts = [veh, props, peds].every(Number.isFinite);
+    byId("resmon-entities").textContent = hasCounts ? String(veh + props + peds) : "—";
+    byId("resmon-entities-sub").textContent = hasCounts
+      ? veh + " vehicles · " + props + " props · " + peds + " peds" : "—";
+    byId("resmon-state-bags").textContent = Number.isFinite(report.state_bag_count) ? String(report.state_bag_count) : "—";
     if (!data) {
       const tr = document.createElement("tr");
       const td = document.createElement("td");
       td.colSpan = 8;
       td.className = "empty";
-      td.textContent = "Resmon telemetry unavailable.";
+      td.textContent = "Performance data unavailable. Try Refresh.";
       tr.appendChild(td);
       tbody.replaceChildren(tr);
       return;
     }
-    const ema = Number(data.tick_ema_us || 0);
-    const p99 = Number(data.tick_p99_us || 0);
-    const navPill = byId("nav-resmon-pill");
-    if (navPill) {
-      navPill.textContent = ema.toFixed(0) + " us";
-    }
-    byId("resmon-tick-ema").textContent = ema.toFixed(1) + " us";
-    byId("resmon-tick-hz").textContent = String(data.tick_rate_hz || 25) + " Hz target";
-    byId("resmon-tick-p99").textContent = String(p99) + " us";
-    byId("resmon-tick-seq").textContent = "Tick #" + String(data.server_tick || 0);
-    const veh = Number(data.active_vehicles || 0);
-    const props = Number(data.active_world_props || 0);
-    const peds = Number(data.active_server_peds || 0);
-    byId("resmon-entities").textContent = String(veh + props + peds);
-    byId("resmon-entities-sub").textContent = veh + " veh · " + props + " props · " + peds + " peds";
-    byId("resmon-state-bags").textContent = String(data.state_bag_count || 0);
-
     const list = Array.isArray(data.resources) ? data.resources.slice() : [];
     const sortBy = state.resmonSort || "avg_us";
     list.sort(function (a, b) {
@@ -2112,13 +2115,12 @@
   async function loadResmon() {
     try {
       const res = await apiFetch("/api/resmon");
-      if (res.ok && res.data && typeof res.data === "object") {
-        state.resmon = res.data;
-        renderResmon();
-      }
+      state.resmon = res.ok && res.data && typeof res.data === "object" ? res.data : null;
     } catch (error) {
+      state.resmon = null;
       reportFailure(error);
     }
+    renderResmon();
   }
 
   function renderLiveLogs() {
