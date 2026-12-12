@@ -1,5 +1,6 @@
 pub mod building;
 pub mod codec;
+pub mod collision;
 pub mod inventory;
 mod meta;
 pub mod model;
