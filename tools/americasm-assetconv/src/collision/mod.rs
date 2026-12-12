@@ -3,8 +3,8 @@
 mod pack;
 mod write;
 use crate::rsc7::{Resource, Result, bytes, decode, half, pointer, word};
-pub use pack::pack_bounds;
-pub use write::{TargetSurface, write_static_bounds};
+pub use pack::{pack_bounds, pack_grouped_bounds};
+pub use write::{TargetSurface, write_static_bounds, write_static_composite};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Primitive {

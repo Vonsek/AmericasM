@@ -208,3 +208,118 @@ fn cli_bounds_bakes_the_same_placement_as_the_tile_and_reports_only_local_names(
     assert_eq!(fs::read(root.join("basis.ybn")).unwrap(), source);
     fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn groups_neighboring_bounds_with_independent_materials_and_searchable_children() {
+    use americasm_assetconv::rsc::{
+        decode_sys_ptr, header::Rsc8Container, read_f32, read_u16, read_u32, read_u64,
+    };
+    use std::{fs, process::Command};
+
+    let dir = std::env::temp_dir().join(format!("bounds-group-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("tile.ybn"), file(fixture())).unwrap();
+    let run = |plan: &str, option: &str| {
+        fs::write(dir.join("tiles.tsv"), plan).unwrap();
+        Command::new(env!("CARGO_BIN_EXE_americasm-assetconv"))
+            .current_dir(&dir)
+            .args(["bounds", "tiles.tsv", "out", option])
+            .output()
+            .unwrap()
+    };
+    let row = |name: &str, x: i32| {
+        format!(
+            "{name}\ttile.ybn\t0\t0x{x:x}\t0x21\t0x{x:x}\t0xab\t0x3\t{x}\t4\t3\t0\t0\t0\t1\t1\t1\n"
+        )
+    };
+    let out = dir.join("out");
+    let xs = [
+        70, 10, 90, 50, 40, 100, 30, 20, 80, 60, 110, 150, 140, 160, 130, 120,
+    ];
+    let group = |name: &str, n: usize| xs[..n].iter().map(|&x| row(name, x)).collect::<String>();
+    let small = group("minor", 5);
+    let large = group("main", 16);
+    for failure in [
+        format!("{small}{large}{}", row("minor", 200)),
+        format!("{large}{}", row("main", 190)),
+        format!(
+            "{small}{}",
+            row("minor", 170).replace("tile.ybn", "absent.ybn")
+        ),
+    ] {
+        assert!(!run(&failure, "--group").status.success());
+        assert!(!out.exists());
+    }
+    let plan = format!("{small}{large}");
+    assert!(!run(&plan, "--invalid").status.success());
+    assert!(!out.exists());
+    let result = run(&plan, "--group");
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let report = String::from_utf8(result.stdout).unwrap();
+    assert!(
+        report.contains("bounds=2 triangles=21 boxes=21"),
+        "{report}"
+    );
+    assert_eq!(fs::read_dir(&out).unwrap().count(), 2);
+    for (name, count) in [("minor", 5usize), ("main", 16)] {
+        let bytes = fs::read(out.join(format!("{name}.zbn"))).unwrap();
+        let sys = Rsc8Container::from_rsc8_bytes(&bytes).unwrap().sys;
+        let ptr = |at| decode_sys_ptr(read_u64(&sys, at), sys.len()).unwrap();
+        for field in [152, 154] {
+            assert_eq!(usize::from(read_u16(&sys, field)), count);
+        }
+        let mut children = Vec::new();
+        for (i, &x) in xs[..count].iter().enumerate() {
+            let at = ptr(ptr(112) + 8 * i);
+            assert_eq!(sys[at + 16], 5);
+            assert_eq!(read_u64(&sys, ptr(at + 240)), u64::try_from(x).unwrap());
+            assert_eq!(
+                read_u32(&sys, ptr(136) + 16 * i + 4),
+                u32::try_from(x).unwrap()
+            );
+            assert_eq!(read_f32(&sys, ptr(120) + 64 * i + 40), 1.);
+            assert_eq!(read_u32(&sys, at + 212), 2);
+            assert!(read_u32(&sys, ptr(at + 304) + 88) > 0);
+            let low = read_f32(&sys, at + 48);
+            let high = read_f32(&sys, at + 32);
+            assert!(low > x as f32 + 5. && low < x as f32 + 8.);
+            assert!(read_f32(&sys, 48) <= low && read_f32(&sys, 32) >= high);
+            children.push((low, high));
+        }
+        if count <= 5 {
+            assert_eq!(read_u64(&sys, 160), 0);
+            continue;
+        }
+        let tree = ptr(160);
+        let used = usize::try_from(read_u32(&sys, tree + 88)).unwrap();
+        let capacity = usize::try_from(read_u32(&sys, tree + 92)).unwrap();
+        assert_eq!((used, capacity), (count * 2 - 1, count * 2 + 1));
+        let nodes = ptr(tree + 80);
+        assert!(nodes + 16 * capacity <= sys.len());
+        let mut seen = Vec::new();
+        for i in 0..used {
+            let at = nodes + 16 * i;
+            let index = usize::from(read_u16(&sys, at + 12));
+            if read_u16(&sys, at + 14) == 0 {
+                assert!(index >= 3 && i + index <= used);
+            } else {
+                assert_eq!(read_u16(&sys, at + 14), 1);
+                let decode = |field| {
+                    read_f32(&sys, tree + 32)
+                        + read_f32(&sys, tree + 64)
+                            * f32::from(i16::from_le_bytes(read_u16(&sys, field).to_le_bytes()))
+                };
+                assert!(decode(at) <= children[index].0 + 0.001);
+                assert!(decode(at + 6) >= children[index].1 - 0.001);
+                seen.push(index);
+            }
+        }
+        seen.sort_unstable();
+        assert_eq!(seen, (0..count).collect::<Vec<_>>());
+    }
+    fs::remove_dir_all(&dir).unwrap();
+}
