@@ -97,6 +97,30 @@ fn webpanel_to_server_e2e_bans_console_and_story_purge_switches() {
 
     let griefer_cta_worker = griefer_cta.clone();
     let worker = thread::spawn(move || {
+        let (warn, _) = admin_http_request(
+            api_addr,
+            "POST",
+            "/v1/warn",
+            Some(api_token),
+            Some(&format!(
+                r#"{{"player_id":{griefer_pid},"actor":"moderator","reason":"Private warning"}}"#
+            )),
+        )
+        .unwrap();
+        assert_eq!(warn, 200);
+        let (status, warnings) = admin_http_request(
+            api_addr,
+            "GET",
+            "/v1/players/history?type=warn&q=private%20warning",
+            Some(api_token),
+            None,
+        )
+        .unwrap();
+        assert_eq!(status, 200);
+        assert!(warnings.contains(&griefer_cta_worker));
+        assert!(warnings.contains(r#""actor":"moderator""#));
+        assert!(!warnings.contains("Observer"));
+
         // 1. Ban Griefer -> verify GET /v1/bans -> Unban via POST /v1/unban -> verify empty!
         let (st_ban, _) = admin_http_request(
             api_addr,
@@ -696,4 +720,73 @@ fn v2_polish_step7_wanted_police_replicates_via_world_env_and_global_state_bag()
         client.disconnect("done");
         server.shutdown();
     }
+}
+
+#[test]
+fn player_history_survives_restart_and_filters_by_identity() {
+    let dir = unique_temp_dir("player_history");
+    let bind = || {
+        Server::bind(ServerConfig {
+            bind: "127.0.0.1:0".to_owned(),
+            db_path: Some(dir.join("server.db")),
+            admin_api_bind: "127.0.0.1:0".to_owned(),
+            admin_api_token: Some("history-test-only".to_owned()),
+            resources_dir: dir.join("resources"),
+            ..ServerConfig::default()
+        })
+        .unwrap()
+    };
+    let mut server = bind();
+    let mut client = ClientTransport::new();
+    client
+        .connect(&server.local_addr().to_string(), "Casey", TEST_PED_MODEL)
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while client.status() != ConnectionStatus::Connected && Instant::now() < deadline {
+        server.step(Instant::now());
+        let _ = client.poll();
+        thread::sleep(Duration::from_millis(5));
+    }
+    let id = client.local_player_id().unwrap();
+    let identity = client.identity_id().unwrap().as_str().to_owned();
+    assert!(server.ban_player(id, "timeout", Some(Duration::from_secs(120))));
+    assert!(server.unban(&identity));
+    assert!(!server.unban(&identity));
+    server.flush_db().unwrap();
+    server.shutdown();
+    drop(server);
+    let mut reopened = bind();
+    let addr = reopened.admin_http_addr().unwrap();
+    let worker = thread::spawn(move || {
+        let path = "/v1/players/history";
+        let get =
+            |path| admin_http_request(addr, "GET", path, Some("history-test-only"), None).unwrap();
+        assert_eq!(
+            admin_http_request(addr, "GET", path, None, None).unwrap().0,
+            401
+        );
+        let (status, json) = get(path);
+        assert_eq!(status, 200, "{json}");
+        assert_eq!(json.matches("\"event_type\"").count(), 3, "{json}");
+        assert!(json.starts_with("[{") && json.ends_with("}]"));
+        assert!(json.find("\"unban\"").unwrap() < json.find("\"ban\"").unwrap());
+        assert_eq!(json.matches(&identity).count(), 3);
+        assert!(!json.contains("127.0.0.1"));
+        let (_, ban) = get("/v1/players/history?q=ca%73Ey&type=ban");
+        assert_eq!(ban.matches("\"event_type\"").count(), 1);
+        assert!(ban.contains("\"duration_secs\":120") && ban.contains("timeout"));
+        assert_eq!(get("/v1/players/history?q=unknown").1, "[]");
+        let (_, last) = get("/v1/players/history?limit=1");
+        assert_eq!(last.matches("\"event_type\"").count(), 1);
+        assert!(last.contains("\"unban\""));
+    });
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while !worker.is_finished() && Instant::now() < deadline {
+        reopened.step(Instant::now());
+        thread::sleep(Duration::from_millis(5));
+    }
+    worker.join().unwrap();
+    reopened.shutdown();
+    drop(reopened);
+    fs::remove_dir_all(dir).unwrap();
 }

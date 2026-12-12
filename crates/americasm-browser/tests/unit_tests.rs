@@ -445,3 +445,60 @@ fn ping_deadline_is_not_extended_by_stray_datagrams() {
         started.elapsed()
     );
 }
+
+#[test]
+fn browser_ping_waits_for_selected_endpoint_and_realistic_population() {
+    let selected = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = selected.local_addr().unwrap();
+    selected
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let reply = thread::spawn(move || {
+        let mut buf = [0; 512];
+        let (size, peer) = selected.recv_from(&mut buf).unwrap();
+        let Lmp2Frame::Discover { nonce } = parse_lmp2_frame(&buf[..size]).unwrap() else {
+            panic!("expected discovery")
+        };
+        let other = UdpSocket::bind("127.0.0.1:0").unwrap();
+        for (socket, count, label) in [
+            (&other, 2, "Other"),
+            (&selected, 40, "Invalid"),
+            (&selected, 8, "Selected"),
+        ] {
+            let frame = encode_discover_response(nonce, ServerProfile::Standard, count, 32, label);
+            assert!(frame.len() <= size);
+            socket.send_to(&frame, peer).unwrap();
+            thread::sleep(Duration::from_millis(15));
+        }
+    });
+    let row = ping_server_udp(&addr.to_string(), Duration::from_secs(2)).unwrap();
+    reply.join().unwrap();
+    assert_eq!(
+        (row.addr, row.players, row.name.as_str()),
+        (addr, 8, "Selected")
+    );
+}
+
+#[test]
+fn browser_normalizes_hostnames_and_rejects_invalid_addresses() {
+    for invalid in [
+        "[not-v6]:4000",
+        "bad..host:4000",
+        "999.1.1.1:4000",
+        "bad?name:4000",
+    ] {
+        assert!(validate_direct_connect(invalid).is_err(), "{invalid}");
+    }
+    assert_eq!(
+        validate_direct_connect("Play.Example:30120")
+            .unwrap()
+            .endpoint,
+        "play.example:30120"
+    );
+    assert_eq!(
+        validate_direct_connect("[0:0:0:0:0:0:0:1]")
+            .unwrap()
+            .endpoint,
+        "[::1]:30120"
+    );
+}

@@ -23,9 +23,11 @@
         <span class="badge badge-purple">CSP default-src 'self'</span>
       </div>
       <form id="login-form" class="login-form" autocomplete="off">
+        <label for="login-username" class="field-label">Admin Username (optional for owner)</label>
+        <input id="login-username" name="username" type="text" class="input" maxlength="32" placeholder="owner" autocomplete="username">
         <label for="login-token" class="field-label">Panel Token</label>
-        <input id="login-token" name="token" type="password" class="input" placeholder="Paste your panel token" aria-describedby="login-token-hint login-error" autofocus required>
-        <p id="login-token-hint" class="field-hint">The panel token from --panel-token-file, or the admin API token if no panel token is set.</p>
+        <input id="login-token" name="token" type="password" class="input" placeholder="Paste your panel token" aria-describedby="login-token-hint login-error" autocomplete="current-password" required>
+        <p id="login-token-hint" class="field-hint">Staff use their own token. The owner uses --panel-token-file, or the API token if no panel token is set.</p>
         <button id="login-submit" type="submit" class="btn btn-primary btn-full">Sign In</button>
         <p id="login-error" class="error-text hidden" role="alert"></p>
       </form>
@@ -35,7 +37,7 @@
 
   <!-- Main Authenticated Workspace -->
   <div id="app-shell" class="app-shell hidden">
-    <aside class="sidebar">
+    <aside id="panel-nav" class="sidebar">
       <div class="sidebar-head">
         <div class="brand-icon">AM</div>
         <div>
@@ -70,15 +72,20 @@
           <span>Access &amp; Whitelist</span>
           <span id="nav-whitelist-pill" class="nav-pill">Public</span>
         </button>
-        <button type="button" class="nav-btn" data-view="console">Live Console</button>
+        <button type="button" class="nav-btn" data-view="console">Live Console &amp; Logs</button>
+        <button type="button" class="nav-btn" data-view="schedule">
+          <span>Schedule &amp; Supervisor</span>
+          <span id="nav-schedule-pill" class="nav-pill">—</span>
+        </button>
         <button type="button" class="nav-btn" data-view="switches">Raw Policy</button>
+        <button type="button" class="nav-btn" data-view="admins" id="nav-admins-btn">Admins &amp; RBAC</button>
         <button type="button" class="nav-btn" data-view="audit">Controls &amp; Audit</button>
       </nav>
 
       <div class="sidebar-foot">
         <div class="sec-box">
-          <div class="sec-title">Security Posture</div>
-          <div class="badge badge-ok sec-badge">LMP2 ChaCha20-Poly1305 AEAD + Ed25519</div>
+          <div class="sec-title">Signed-In Operator</div>
+          <div id="session-role-badge" class="badge badge-info sec-badge">Checking account</div>
         </div>
         <button id="logout-btn" type="button" class="btn btn-ghost btn-full">Sign Out</button>
       </div>
@@ -87,7 +94,10 @@
     <main class="main">
       <header class="topbar">
         <div class="topbar-left">
-          <h2 id="server-name" class="server-title">Connecting to server...</h2>
+          <div class="topbar-title-row">
+            <button id="mobile-nav-toggle" type="button" class="btn btn-sm mobile-only" aria-controls="panel-nav" aria-label="Toggle navigation" aria-expanded="false">Menu</button>
+            <h2 id="server-name" class="server-title">Connecting to server...</h2>
+          </div>
           <div class="topbar-meta">
             <span id="profile-badge" class="badge badge-x">High · 64p</span>
             <span id="access-mode-badge" class="badge badge-ok">Public</span>
@@ -139,7 +149,7 @@
           <div class="card-head">
             <div>
               <h3>Quick Server Announcement</h3>
-              <p class="muted">Broadcasts a server-wide banner and records an immutable audit receipt.</p>
+              <p class="muted">Send a message to everyone on the server.</p>
             </div>
           </div>
           <form id="announce-form" class="announce-form">
@@ -247,19 +257,21 @@
         <div class="card panel-card">
           <div class="card-head toolbar">
             <div>
-              <h3>One-Click World Presets</h3>
-              <p class="muted">Atomically configures server world policy switches, simulation density, and modular Lua 5.4 add-ons.</p>
+              <h3>Server presets</h3>
+              <p class="muted">Save a startup list for the next restart, or change live add-ons and world controls until shutdown. Saving also sets economy mode. Custom lists stay untouched.</p>
             </div>
             <span id="preset-verify-badge" class="badge badge-muted">Not Verified</span>
           </div>
+          <p id="startup-result" role="status" class="muted"></p>
           <div class="preset-grid">
             <div class="preset-card" data-preset-card="rp_starter">
               <div class="preset-head">
                 <h4>RP Starter</h4>
                 <span class="badge badge-ok">Full Suite</span>
               </div>
-              <p class="muted">Enables all 16 roleplay add-ons (Creator, Economy, Inventory, Jobs, Garage, Death/Respawn, Shops, Permissions, Voice, Chat, Vehicles, Spawn, Admin Menu, Resmon, Queue, Lib), authoritative economy &amp; respawn.</p>
-              <button type="button" class="btn btn-primary preset-apply-btn" data-preset="rp_starter">Apply RP Starter</button>
+              <p class="muted">Start with characters, shops, inventory, paid jobs and persistent garages. Omit the Freeroam menu.</p>
+              <button type="button" class="btn btn-primary preset-apply-btn" data-preset="rp_starter" data-startup="true">Save for next start</button>
+              <button type="button" class="btn btn-secondary preset-apply-btn" data-preset="rp_starter">Apply live controls</button>
             </div>
 
             <div class="preset-card" data-preset-card="freeroam">
@@ -267,17 +279,19 @@
                 <h4>Freeroam</h4>
                 <span class="badge badge-info">Open World</span>
               </div>
-              <p class="muted">Enables Vehicles, Chat, Voice, Spawn, Admin Menu, Resmon, Queue, Permissions &amp; Lib; stops Economy, Shops, Inventory, Jobs, Garage, Death/Respawn &amp; Creator for open sandbox play.</p>
-              <button type="button" class="btn btn-primary preset-apply-btn" data-preset="freeroam">Apply Freeroam</button>
+              <p class="muted">Start with the Freeroam menu, vehicles, chat and voice. Leave roleplay jobs, shops and garages off.</p>
+              <button type="button" class="btn btn-primary preset-apply-btn" data-preset="freeroam" data-startup="true">Save for next start</button>
+              <button type="button" class="btn btn-secondary preset-apply-btn" data-preset="freeroam">Apply live controls</button>
             </div>
 
             <div class="preset-card preset-card-blank" data-preset-card="blank_sandbox">
               <div class="preset-head">
-                <h4>Blank Sandbox (Everything OFF)</h4>
-                <span class="badge badge-danger">Master Kill-Switch</span>
+                <h4>Blank Sandbox</h4>
+                <span class="badge badge-danger">No startup scripts</span>
               </div>
-              <p class="muted">Disables all 16 optional gameplay add-ons, zeroes ambient traffic &amp; peds, disables police/wanted, purges story HUD, and freezes world clock/weather.</p>
-              <button type="button" class="btn btn-danger preset-apply-btn" data-preset="blank_sandbox">Apply Blank Sandbox</button>
+              <p class="muted">Start with an empty resource list. The live action only stops the 16 managed add-ons and adjusts world controls.</p>
+              <button type="button" class="btn btn-primary preset-apply-btn" data-preset="blank_sandbox" data-startup="true">Save for next start</button>
+              <button type="button" class="btn btn-danger preset-apply-btn" data-preset="blank_sandbox">Apply live controls</button>
             </div>
           </div>
         </div>
@@ -393,7 +407,7 @@
           <div class="card-head toolbar">
             <div>
               <h3>Connected Players</h3>
-              <p class="muted">Verified Ed25519 identities with quick Give Money, Freeze, Routing Bucket, Kick &amp; Ban controls.</p>
+              <p class="muted">Select a player to use the actions allowed for your account.</p>
             </div>
             <input id="player-search" type="search" class="input search-input" placeholder="Filter by ID, nickname, or cta: ID...">
           </div>
@@ -411,6 +425,44 @@
               </thead>
               <tbody id="players-tbody">
                 <tr><td colspan="6" class="empty">Loading connected players...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head toolbar">
+            <div>
+              <h3>Player History</h3>
+              <p class="muted">Searchable persistent record of player joins, formal warnings, kicks, timed/permanent bans, and unbans.</p>
+            </div>
+            <div class="action-group">
+              <input id="history-search" type="search" class="input search-input" placeholder="Search nickname, cta: ID, reason...">
+              <select id="history-type-filter" class="input btn-sm" aria-label="History event type">
+                <option value="all">All Events</option>
+                <option value="join">Joins</option>
+                <option value="warn">Warnings</option>
+                <option value="kick">Kicks</option>
+                <option value="ban">Bans</option>
+                <option value="unban">Unbans</option>
+              </select>
+              <button id="refresh-history-btn" type="button" class="btn">Search</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Time (UTC)</th>
+                  <th>Event</th>
+                  <th>Player / Identity</th>
+                  <th>Actor</th>
+                  <th>Duration</th>
+                  <th>Reason</th>
+                </tr>
+              </thead>
+              <tbody id="history-tbody">
+                <tr><td colspan="6" class="empty">Loading history…</td></tr>
               </tbody>
             </table>
           </div>
@@ -557,10 +609,11 @@
         <div class="card panel-card">
           <div class="card-head toolbar">
             <div>
-              <h3>Live Server Log Stream</h3>
-              <p class="muted">Cursor-tailed bounded ring buffer (<code>GET /v1/logs</code>) — real-time server, resource &amp; Lua logs.</p>
+              <h3>Live Server &amp; Resource Log Stream</h3>
+              <p class="muted">Cursor-tailed bounded ring buffer (<code>GET /v1/logs</code>) with strict token/secret redaction.</p>
             </div>
             <div class="action-group">
+              <span class="badge badge-ok">Secrets Redacted</span>
               <select id="logs-level-filter" class="input btn-sm" aria-label="Log level filter">
                 <option value="ALL">All Levels</option>
                 <option value="INFO">INFO</option>
@@ -575,6 +628,93 @@
           </div>
           <div id="live-logs-output" class="console-output live-logs-output" role="log" aria-live="polite">
             <div class="console-line sys">Waiting for live server log stream...</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- View 6c: Scheduled Restarts & Crash Auto-Restart Supervisor -->
+      <section id="view-schedule" class="view hidden">
+        <div class="split-grid">
+          <div class="card panel-card">
+            <div class="card-head toolbar">
+              <div>
+                <h3>Scheduled Restarts &amp; Countdowns</h3>
+                <p class="muted">Start the server with <code>--supervise</code> to send countdowns in chat. Restart in 5m runs once. Cancel clears both timers.</p>
+              </div>
+              <span id="schedule-status-badge" class="badge badge-muted">Unknown</span>
+            </div>
+            <form id="schedule-form" class="ls-form" autocomplete="off">
+              <label class="inline-check">
+                <input id="sched-enabled" type="checkbox">
+                <span>Repeat after each server start</span>
+              </label>
+              <div class="ls-grid">
+                <div class="ls-field">
+                  <label for="sched-interval" class="field-label">Restart Interval (Minutes)</label>
+                  <input id="sched-interval" type="number" min="1" max="10080" value="360" class="input mono">
+                </div>
+                <div class="ls-field">
+                  <label for="sched-countdowns" class="field-label">Countdown Warnings (Seconds, CSV)</label>
+                  <input id="sched-countdowns" type="text" value="900,300,60,30" class="input mono" placeholder="900,300,60,30">
+                </div>
+              </div>
+              <div class="ls-field">
+                <label for="sched-reason" class="field-label">Announcement Reason</label>
+                <input id="sched-reason" type="text" maxlength="200" value="Scheduled server maintenance restart" class="input">
+              </div>
+              <div class="info-row">
+                <span class="muted">Next Scheduled Restart</span>
+                <span id="sched-next-display" class="mono">—</span>
+              </div>
+              <div class="action-group">
+                <button type="submit" class="btn btn-primary">Save Schedule</button>
+                <button id="sched-quick-5m-btn" type="button" class="btn btn-warn">Restart in 5m</button>
+                <button id="sched-cancel-btn" type="button" class="btn btn-danger">Cancel Schedule</button>
+              </div>
+            </form>
+          </div>
+
+          <div class="card panel-card">
+            <div class="card-head toolbar">
+              <div>
+                <h3>Crash Auto-Restart Supervisor</h3>
+                <p class="muted">Recovery starts off. The hourly limit applies to crashes only.</p>
+              </div>
+              <span id="supervisor-status-badge" class="badge badge-muted">Unknown</span>
+            </div>
+            <form id="supervisor-form" class="ls-form" autocomplete="off">
+              <label class="inline-check">
+                <input id="sup-auto-restart" type="checkbox">
+                <span>Auto-Restart Server on Crash</span>
+              </label>
+              <div class="ls-grid">
+                <div class="ls-field">
+                  <label for="sup-max-restarts" class="field-label">Max Restarts / Hour</label>
+                  <input id="sup-max-restarts" type="number" min="1" max="120" value="5" class="input mono">
+                </div>
+                <div class="ls-field">
+                  <label for="sup-backoff" class="field-label">Restart Backoff (Seconds)</label>
+                  <input id="sup-backoff" type="number" min="1" max="300" value="10" class="input mono">
+                </div>
+              </div>
+              <div class="info-list">
+                <div class="info-row">
+                  <span class="muted">Server Process PID</span>
+                  <span id="sup-pid" class="mono">—</span>
+                </div>
+                <div class="info-row">
+                  <span class="muted">Crashes since supervisor start</span>
+                  <span id="sup-crashes" class="mono">—</span>
+                </div>
+                <div class="info-row">
+                  <span class="muted">Last Crash (UTC)</span>
+                  <span id="sup-last-crash" class="mono">—</span>
+                </div>
+              </div>
+              <div class="action-group">
+                <button type="submit" class="btn btn-primary">Save Supervisor Policy</button>
+              </div>
+            </form>
           </div>
         </div>
       </section>
@@ -662,6 +802,62 @@
         </div>
       </section>
 
+      <!-- View 7b: Multi-Admin Accounts & RBAC (Superadmin only) -->
+      <section id="view-admins" class="view hidden">
+        <div class="card panel-card">
+          <div class="card-head toolbar">
+            <div>
+              <h3>Multi-Admin Accounts (RBAC)</h3>
+              <p class="muted">Manage staff accounts with least-privilege roles: <code>viewer</code>, <code>moderator</code>, <code>admin</code>, <code>superadmin</code>. Tokens are stored as BLAKE3 hashes only.</p>
+            </div>
+            <button id="refresh-admins-btn" type="button" class="btn">Reload Accounts</button>
+          </div>
+          <form id="admin-upsert-form" class="ls-form" autocomplete="off">
+            <div class="ls-grid">
+              <div class="ls-field">
+                <label for="admin-username" class="field-label">Username</label>
+                <input id="admin-username" type="text" maxlength="32" class="input mono" placeholder="e.g. mod_alex" required>
+              </div>
+              <div class="ls-field">
+                <label for="admin-role" class="field-label">RBAC Role</label>
+                <select id="admin-role" class="input">
+                  <option value="viewer">viewer (Read-only)</option>
+                  <option value="moderator" selected>moderator (Kick / Ban / Warn / Announce)</option>
+                  <option value="admin">admin (Resources / Logs / Schedule / Policy)</option>
+                  <option value="superadmin">superadmin (Full Control + Admin Accounts)</option>
+                </select>
+              </div>
+              <div class="ls-field">
+                <label for="admin-token" class="field-label">Secret Token (16–256 visible ASCII characters)</label>
+                <input id="admin-token" type="password" minlength="16" maxlength="256" class="input" placeholder="Unique strong staff token..." required>
+              </div>
+            </div>
+            <div class="action-group">
+              <button type="submit" class="btn btn-primary">Create / Update Admin</button>
+            </div>
+          </form>
+        </div>
+
+        <div class="card">
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Username</th>
+                  <th>Role</th>
+                  <th>Type</th>
+                  <th>Created (UTC)</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="admins-tbody">
+                <tr><td colspan="5" class="empty">Sign in as superadmin to manage accounts.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
       <!-- View 8: Controls & Audit Viewer -->
       <section id="view-audit" class="view hidden">
         <div class="split-grid">
@@ -697,10 +893,24 @@
         <div class="card">
           <div class="card-head toolbar">
             <div>
-              <h3>Admin Audit Log (admin_audit.jsonl)</h3>
-              <p class="muted">Append-only receipts of kicks, bans, presets, world controls, announcements, and resource restarts.</p>
+              <h3>Searchable Admin Audit Log (Append-Only)</h3>
+              <p class="muted">Review actions recorded by the panel and the server.</p>
             </div>
-            <button id="refresh-audit-btn" type="button" class="btn">Reload Audit</button>
+            <div class="action-group">
+              <input id="audit-search" type="search" class="input search-input" placeholder="Search actor, target, detail...">
+              <select id="audit-action-filter" class="input btn-sm" aria-label="Filter audit action">
+                <option value="all">All Actions</option>
+                <option value="warn">warn</option>
+                <option value="kick">kick</option>
+                <option value="ban">ban</option>
+                <option value="unban">unban</option>
+                <option value="rbac_denied">rbac_denied</option>
+                <option value="schedule_restart">schedule_restart</option>
+                <option value="console">console</option>
+                <option value="upsert_admin">upsert_admin</option>
+              </select>
+              <button id="refresh-audit-btn" type="button" class="btn">Reload Audit</button>
+            </div>
           </div>
           <div class="table-wrap">
             <table>
@@ -708,13 +918,14 @@
                 <tr>
                   <th>Time (UTC)</th>
                   <th>Actor</th>
+                  <th>Role</th>
                   <th>Action</th>
                   <th>Target</th>
                   <th>Detail</th>
                 </tr>
               </thead>
               <tbody id="audit-tbody">
-                <tr><td colspan="5" class="empty">No audit receipts recorded yet.</td></tr>
+                <tr><td colspan="6" class="empty">No audit receipts recorded yet.</td></tr>
               </tbody>
             </table>
           </div>
@@ -729,6 +940,18 @@
       <h3 id="modal-title">Player Action</h3>
       <p id="modal-desc" class="muted"></p>
       <form id="modal-form">
+        <div id="modal-duration-wrap" class="ls-field hidden">
+          <label for="modal-duration" class="field-label">Ban Duration</label>
+          <select id="modal-duration" class="input">
+            <option value="0">Permanent</option>
+            <option value="15">15 Minutes</option>
+            <option value="60">1 Hour</option>
+            <option value="360">6 Hours</option>
+            <option value="1440">24 Hours</option>
+            <option value="10080">7 Days</option>
+            <option value="43200">30 Days</option>
+          </select>
+        </div>
         <label id="modal-field-label" for="modal-reason" class="field-label">Reason</label>
         <input id="modal-reason" type="text" class="input" maxlength="160" placeholder="Enter value..." required>
         <div class="modal-actions">

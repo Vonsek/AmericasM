@@ -1,6 +1,6 @@
 //! Direct Connect `ip:port` validation and live UDP RTT ping probe.
 
-use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant};
 
 use americasm_proto::{
@@ -38,7 +38,8 @@ pub fn validate_direct_connect(raw: &str) -> Result<DirectConnectTarget, Browser
     if let Some(stripped) = s.strip_prefix("cta://") {
         s = stripped;
     }
-    if s.is_empty()
+    if raw.chars().any(char::is_control)
+        || s.is_empty()
         || s.len() > 255
         || s.chars().any(|c| c.is_whitespace() || (c as u32) < 0x20)
         || s.contains('/')
@@ -52,9 +53,9 @@ pub fn validate_direct_connect(raw: &str) -> Result<DirectConnectTarget, Browser
         let Some((ipv6, rest)) = after_open.split_once(']') else {
             return Err(BrowserError::InvalidEndpoint(raw.to_owned()));
         };
-        if ipv6.is_empty() {
-            return Err(BrowserError::InvalidEndpoint(raw.to_owned()));
-        }
+        let parsed_v6: Ipv6Addr = ipv6
+            .parse()
+            .map_err(|_| BrowserError::InvalidEndpoint(raw.to_owned()))?;
         let port = if rest.is_empty() {
             DEFAULT_PORT
         } else if let Some(p_str) = rest.strip_prefix(':') {
@@ -62,15 +63,23 @@ pub fn validate_direct_connect(raw: &str) -> Result<DirectConnectTarget, Browser
         } else {
             return Err(BrowserError::InvalidEndpoint(raw.to_owned()));
         };
-        (format!("[{ipv6}]"), port)
-    } else if let Some((h, p_str)) = s.rsplit_once(':') {
-        if h.is_empty() || h.contains(':') {
+        (format!("[{parsed_v6}]"), port)
+    } else {
+        if s.contains('[') || s.contains(']') {
             return Err(BrowserError::InvalidEndpoint(raw.to_owned()));
         }
-        let port = parse_nonzero_port(p_str, raw)?;
-        (h.to_owned(), port)
-    } else {
-        (s.to_owned(), DEFAULT_PORT)
+        let (h, port) = if let Some((h, p_str)) = s.rsplit_once(':') {
+            if h.is_empty() || h.contains(':') {
+                return Err(BrowserError::InvalidEndpoint(raw.to_owned()));
+            }
+            (h, parse_nonzero_port(p_str, raw)?)
+        } else {
+            (s, DEFAULT_PORT)
+        };
+        if !is_valid_ipv4_or_hostname(h) {
+            return Err(BrowserError::InvalidEndpoint(raw.to_owned()));
+        }
+        (h.to_ascii_lowercase(), port)
     };
 
     let endpoint = format!("{host}:{port}");
@@ -78,6 +87,31 @@ pub fn validate_direct_connect(raw: &str) -> Result<DirectConnectTarget, Browser
         host,
         port,
         endpoint,
+    })
+}
+
+fn is_valid_ipv4_or_hostname(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    if host.parse::<Ipv4Addr>().is_ok() {
+        return true;
+    }
+    if host.starts_with('.') || host.ends_with('.') {
+        return false;
+    }
+    if host
+        .split('.')
+        .all(|lbl| !lbl.is_empty() && lbl.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    host.split('.').all(|lbl| {
+        !lbl.is_empty()
+            && lbl.len() <= 63
+            && !lbl.starts_with('-')
+            && !lbl.ends_with('-')
+            && lbl.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
     })
 }
 
@@ -100,14 +134,14 @@ pub fn ping_server_udp(
     };
     let sock = UdpSocket::bind(bind_addr)?;
     sock.set_read_timeout(Some(timeout))?;
-    let nonce = generate_random_8().unwrap_or([0x50, 0x49, 0x4e, 0x47, 1, 2, 3, 4]);
+    let nonce = generate_random_8().map_err(std::io::Error::other)?;
     let req = encode_discover_request(nonce);
 
     let sent_at = Instant::now();
     sock.send_to(&req, addr)?;
 
     let mut buf = [0u8; 512];
-    let deadline = sent_at + timeout;
+    let deadline = sent_at.checked_add(timeout).ok_or(BrowserError::Timeout)?;
     loop {
         // Shrink the read timeout to the time left so a stray datagram near the deadline
         // cannot grant a whole extra `timeout`.
@@ -118,6 +152,9 @@ pub fn ping_server_udp(
         sock.set_read_timeout(Some(left.max(Duration::from_millis(1))))?;
         match sock.recv_from(&mut buf) {
             Ok((len, src)) => {
+                if src != addr || len > req.len() {
+                    continue;
+                }
                 if let Ok(Lmp2Frame::DiscoverResponse {
                     nonce: resp_nonce,
                     profile,
@@ -126,6 +163,8 @@ pub fn ping_server_udp(
                     name,
                 }) = parse_lmp2_frame(&buf[..len])
                     && resp_nonce == nonce
+                    && (1..=americasm_proto::MAX_ALLOWED_PLAYERS).contains(&max_players)
+                    && players <= max_players
                 {
                     let rtt_ms = sent_at.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
                     return Ok(ServerPingResult {
@@ -138,6 +177,9 @@ pub fn ping_server_udp(
                     });
                 }
             }
+            // Winsock reports a truncated datagram instead of returning the copied size.
+            #[cfg(windows)]
+            Err(e) if e.raw_os_error() == Some(10040) => continue,
             Err(e)
                 if e.kind() == std::io::ErrorKind::WouldBlock
                     || e.kind() == std::io::ErrorKind::TimedOut =>

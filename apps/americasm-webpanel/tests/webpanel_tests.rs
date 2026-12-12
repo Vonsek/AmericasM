@@ -958,6 +958,39 @@ fn live_mock_admin_rest_and_masterlist_proxy_end_to_end() {
 }
 
 #[test]
+fn next_start_selection_never_sends_live_switches_or_resource_actions() {
+    let mock = MockUpstream::start(|method, path, _, body| {
+        if (method, path, body) == ("POST", "/v1/setup", r#"{"starter":"rp_starter"}"#) {
+            (200, r#"{"restart_required":true}"#.to_owned())
+        } else {
+            (409, r#"{"error":"preserve custom selection"}"#.to_owned())
+        }
+    });
+    let panel = PanelHarness::start(WebPanelConfig::new(
+        format!("http://{}", mock.addr),
+        "test-secret",
+    ));
+    for (body, expected) in [
+        (r#"{"starter":"rp_starter"}"#, 200),
+        (r#"{"starter":"blank_sandbox"}"#, 409),
+        (r#"{"starter":"rp_starter","preset":"freeroam"}"#, 400),
+    ] {
+        let (status, _, reply) = raw_http_request(
+            panel.addr,
+            "POST",
+            "/api/preset",
+            &[("Authorization", "Bearer test-secret")],
+            Some(body),
+        )
+        .unwrap();
+        assert_eq!(status, expected, "{reply}");
+        if status == 200 {
+            assert!(reply.contains("restart_required"));
+        }
+    }
+}
+
+#[test]
 fn world_controls_and_blank_sandbox_preset_verification() {
     use std::sync::Mutex;
 
@@ -1306,3 +1339,39 @@ fn bytes_after_declared_content_length_are_not_treated_as_body() {
         "{resp}"
     );
 }
+
+#[test]
+fn timed_bans_preserve_the_servers_minutes_contract_and_reject_bad_intervals() {
+    let mock = MockUpstream::start(|_, _, _, body| (200, body.to_owned()));
+    let panel = PanelHarness::start(WebPanelConfig::new(
+        format!("http://{}", mock.addr),
+        "panel-test",
+    ));
+    let auth = [("Authorization", "Bearer panel-test")];
+    let request = |field: &str| {
+        let body = format!(r#"{{"player_id":7,"reason":"test",{field}}}"#);
+        raw_http_request(panel.addr, "POST", "/api/ban", &auth, Some(&body)).unwrap()
+    };
+    for field in [
+        r#""minutes":60"#,
+        r#""duration_secs":3600"#,
+        r#""duration_mins":60"#,
+    ] {
+        let (status, _, body) = request(field);
+        assert_eq!(status, 200);
+        assert!(body.contains(r#""minutes":60"#), "{body}");
+    }
+    for field in [
+        r#""minutes":0"#,
+        r#""minutes":525601"#,
+        r#""minutes":1.5"#,
+        r#""duration_secs":30"#,
+        r#""duration_secs":null"#,
+        r#""duration_secs":120,"minutes":2"#,
+    ] {
+        assert_eq!(request(field).0, 400, "{field}");
+    }
+}
+
+#[path = "panel/roles.rs"]
+mod roles;

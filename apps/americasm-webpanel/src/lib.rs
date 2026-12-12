@@ -21,8 +21,8 @@ use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use crate::audit::{AuditBuffer, encode_audit_json};
-pub use crate::auth::read_token_file;
+use crate::audit::{AuditBuffer, encode_audit_json, redact_secrets};
+pub use crate::auth::{AdminIdentity, AdminRole, read_token_file};
 use crate::auth::{
     AuthManager, SESSION_COOKIE_NAME, SESSION_TTL, extract_bearer_token, extract_session_cookie,
 };
@@ -90,6 +90,9 @@ pub struct WebPanelConfig {
     pub audit_log_path: Option<PathBuf>,
     /// Per-connection Slowloris deadline.
     pub conn_deadline: Duration,
+    /// Optional private digest store. Use one file per panel.
+    pub accounts_file: Option<PathBuf>,
+    pub admin_accounts: Vec<(String, AdminRole, String)>,
 }
 
 impl WebPanelConfig {
@@ -103,7 +106,21 @@ impl WebPanelConfig {
             masterlist_url: None,
             audit_log_path: Some(PathBuf::from("admin_audit.jsonl")),
             conn_deadline: DEFAULT_CONN_DEADLINE,
+            accounts_file: None,
+            admin_accounts: Vec::new(),
         }
+    }
+
+    /// Builder helper to pre-configure a multi-admin RBAC account.
+    pub fn with_admin_account(
+        mut self,
+        username: impl Into<String>,
+        role: AdminRole,
+        token: impl Into<String>,
+    ) -> Self {
+        self.admin_accounts
+            .push((username.into(), role, token.into()));
+        self
     }
 }
 
@@ -201,7 +218,7 @@ pub struct WebPanelServer {
 
 impl WebPanelServer {
     /// Binds a non-blocking HTTP/1.1 listener. Rejects empty API or panel tokens.
-    pub fn bind(config: WebPanelConfig) -> io::Result<Self> {
+    pub fn bind(mut config: WebPanelConfig) -> io::Result<Self> {
         if config.api_token.trim().is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -217,7 +234,20 @@ impl WebPanelServer {
         let listener = TcpListener::bind(&config.bind)?;
         listener.set_nonblocking(true)?;
         let local_addr = listener.local_addr()?;
-        let auth = AuthManager::new(&config.panel_token);
+        let mut auth = AuthManager::new(&config.panel_token);
+        if let Some(path) = &config.accounts_file {
+            if !config.admin_accounts.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "use either a panel account file or in-memory accounts",
+                ));
+            }
+            auth.use_accounts_file(path)?;
+        }
+        for (username, role, token) in config.admin_accounts.drain(..) {
+            auth.upsert_account(&username, role, &token)
+                .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
+        }
         Ok(Self {
             config,
             listener,
@@ -499,7 +529,7 @@ impl WebPanelServer {
             if !self.auth.can_attempt_auth(ip, now) {
                 return build_json_response(429, r#"{"error":"too many failed auth attempts"}"#);
             }
-            if !self.auth.is_authorized(bearer, session_cookie, now) {
+            let Some(identity) = self.auth.authenticate_request(bearer, session_cookie, now) else {
                 if (bearer.is_some() || session_cookie.is_some())
                     && !self.auth.record_auth_failure(ip, now)
                 {
@@ -509,8 +539,38 @@ impl WebPanelServer {
                     );
                 }
                 return build_json_response(401, r#"{"error":"unauthorized"}"#);
+            };
+            let required = required_role_for_route(method, path);
+            if !identity.role.allows(required) {
+                self.audit.record_as(
+                    &identity.username,
+                    identity.role.as_str(),
+                    "rbac_denied",
+                    path,
+                    &format!(
+                        "required={} current={}",
+                        required.as_str(),
+                        identity.role.as_str()
+                    ),
+                );
+                return build_json_response(
+                    403,
+                    &format!(
+                        r#"{{"error":"forbidden: insufficient role","required_role":"{}","current_role":"{}"}}"#,
+                        required.as_str(),
+                        identity.role.as_str()
+                    ),
+                );
             }
-            return self.handle_authed_api(method, path, query, body_str);
+            let before = self.audit.sequence();
+            let response = self.handle_authed_api(&identity, method, path, query, body_str);
+            self.audit.finish_request(
+                before,
+                &identity.username,
+                identity.role.as_str(),
+                &response,
+            );
+            return response;
         }
 
         build_json_response(404, r#"{"error":"not found"}"#)
@@ -604,26 +664,39 @@ impl WebPanelServer {
         if !self.auth.can_attempt_auth(ip, now) {
             return build_json_response(429, r#"{"error":"too many login attempts"}"#);
         }
+        let username = parse_json_str(body, "username");
         let candidate = parse_json_str(body, "token").unwrap_or_default();
-        if !self.auth.verify_panel_token(&candidate) {
+        let Some(identity) = self
+            .auth
+            .authenticate_credentials(username.as_deref(), &candidate)
+        else {
             tracing::warn!(%ip, "rejected webpanel login attempt");
             if !self.auth.record_auth_failure(ip, now) {
                 return build_json_response(429, r#"{"error":"too many login attempts"}"#);
             }
             return build_json_response(401, r#"{"error":"invalid admin token"}"#);
-        }
-        let Some(session_token) = self.auth.create_session(now) else {
+        };
+        let Some(session_token) = self.auth.create_session_for(identity.clone(), now) else {
             return build_json_response(500, r#"{"error":"failed to allocate session"}"#);
         };
         let cookie = format!(
             "{SESSION_COOKIE_NAME}={session_token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
             SESSION_TTL.as_secs()
         );
-        self.audit
-            .record("panel_login", &ip.to_string(), "session created");
+        self.audit.record_as(
+            &identity.username,
+            identity.role.as_str(),
+            "panel_login",
+            &ip.to_string(),
+            "session created",
+        );
         build_json_response_with_headers(
             200,
-            r#"{"ok":true,"authenticated":true}"#,
+            &format!(
+                r#"{{"ok":true,"authenticated":true,"username":"{}","role":"{}"}}"#,
+                escape_json_str(&identity.username),
+                identity.role.as_str()
+            ),
             &[("Set-Cookie", &cookie)],
         )
     }
@@ -638,16 +711,21 @@ impl WebPanelServer {
 
     fn handle_authed_api(
         &mut self,
+        identity: &AdminIdentity,
         method: &str,
         path: &str,
         query: Option<&str>,
         body: &str,
     ) -> Vec<u8> {
+        let actor = identity.username.as_str();
+        let role = identity.role.as_str();
         match (method, path) {
             ("GET", "/api/session") => {
                 let ml = self.config.masterlist_url.as_deref().unwrap_or("");
                 let json = format!(
-                    r#"{{"authenticated":true,"api_url":"{}","masterlist_url":"{}","security":{{"transport":"LMP2 ChaCha20-Poly1305 AEAD","identity":"Ed25519","csp":"default-src 'self'"}}}}"#,
+                    r#"{{"authenticated":true,"username":"{}","role":"{}","api_url":"{}","masterlist_url":"{}","security":{{"transport":"LMP2 ChaCha20-Poly1305 AEAD","identity":"Ed25519","csp":"default-src 'self'"}}}}"#,
+                    escape_json_str(actor),
+                    role,
                     escape_json_str(&self.config.api_url),
                     escape_json_str(ml),
                 );
@@ -655,6 +733,13 @@ impl WebPanelServer {
             }
             ("GET", "/api/status") => self.proxy_admin_api("GET", "/v1/status", None),
             ("GET", "/api/players") => self.proxy_admin_api("GET", "/v1/players", None),
+            ("GET", "/api/players/history") => {
+                let upstream_path = match query.filter(|q| !q.is_empty()) {
+                    Some(q) => format!("/v1/players/history?{q}"),
+                    None => "/v1/players/history".to_owned(),
+                };
+                self.proxy_admin_api("GET", &upstream_path, None)
+            }
             ("GET", "/api/resources") => self.proxy_admin_api("GET", "/v1/resources", None),
             ("GET", "/api/resmon") => self.proxy_admin_api("GET", "/v1/resmon", None),
             ("GET", "/api/logs") => {
@@ -688,12 +773,14 @@ impl WebPanelServer {
                     .filter(|r| !r.is_empty())
                     .unwrap_or_else(|| "Kicked via Web Admin Panel".to_owned());
                 let payload = format!(
-                    r#"{{"player_id":{},"reason":"{}"}}"#,
+                    r#"{{"player_id":{},"reason":"{}","actor":"{}"}}"#,
                     pid,
-                    escape_json_str(&reason)
+                    escape_json_str(&reason),
+                    escape_json_str(actor)
                 );
                 let resp = self.proxy_admin_api("POST", "/v1/kick", Some(&payload));
-                self.audit.record("kick", &format!("#{pid}"), &reason);
+                self.audit
+                    .record_as(actor, role, "kick", &format!("#{pid}"), &reason);
                 resp
             }
             ("POST", "/api/ban") => {
@@ -704,28 +791,69 @@ impl WebPanelServer {
                     .map(|r| r.trim().to_owned())
                     .filter(|r| !r.is_empty())
                     .unwrap_or_else(|| "Banned via Web Admin Panel".to_owned());
+                let minutes = match http::ban_minutes(body) {
+                    Ok(value) => value,
+                    Err(message) => {
+                        return build_json_response(400, &format!(r#"{{"error":"{message}"}}"#));
+                    }
+                };
+                let time_field = minutes
+                    .map(|m| format!(r#","minutes":{m}"#))
+                    .unwrap_or_default();
                 let payload = format!(
-                    r#"{{"player_id":{},"reason":"{}"}}"#,
-                    pid,
-                    escape_json_str(&reason)
+                    r#"{{"player_id":{pid},"reason":"{}","actor":"{}"{time_field}}}"#,
+                    escape_json_str(&reason),
+                    escape_json_str(actor)
                 );
                 let resp = self.proxy_admin_api("POST", "/v1/ban", Some(&payload));
-                self.audit.record("ban", &format!("#{pid}"), &reason);
+                let detail = match minutes {
+                    Some(m) => format!("{reason} ({m} min)"),
+                    None => format!("{reason} (permanent)"),
+                };
+                self.audit
+                    .record_as(actor, role, "ban", &format!("#{pid}"), &detail);
+                resp
+            }
+            ("POST", "/api/warn") => {
+                let Some(pid) = parse_json_u16(body, "player_id").filter(|&id| id > 0) else {
+                    return build_json_response(400, r#"{"error":"missing valid player_id"}"#);
+                };
+                let Some(reason) = parse_json_str(body, "reason")
+                    .map(|r| r.trim().to_owned())
+                    .filter(|r| !r.is_empty() && r.len() <= 256)
+                else {
+                    return build_json_response(
+                        400,
+                        r#"{"error":"warning reason must be 1..=256 characters"}"#,
+                    );
+                };
+                let payload = format!(
+                    r#"{{"player_id":{},"reason":"{}","actor":"{}"}}"#,
+                    pid,
+                    escape_json_str(&reason),
+                    escape_json_str(actor)
+                );
+                let resp = self.proxy_admin_api("POST", "/v1/warn", Some(&payload));
+                self.audit
+                    .record_as(actor, role, "warn", &format!("#{pid}"), &reason);
                 resp
             }
             ("POST", "/api/resource/restart") => self.proxy_resource_action(
+                identity,
                 body,
                 "/v1/resource/restart",
                 "restart_resource",
                 "hot-reload requested",
             ),
             ("POST", "/api/resource/start") => self.proxy_resource_action(
+                identity,
                 body,
                 "/v1/resource/start",
                 "start_resource",
                 "start requested",
             ),
             ("POST", "/api/resource/stop") => self.proxy_resource_action(
+                identity,
                 body,
                 "/v1/resource/stop",
                 "stop_resource",
@@ -768,7 +896,7 @@ impl WebPanelServer {
                         );
                     }
                 };
-                self.audit.record("announce", "all", &msg);
+                self.audit.record_as(actor, role, "announce", "all", &msg);
                 build_json_response(
                     200,
                     &format!(
@@ -779,20 +907,32 @@ impl WebPanelServer {
                 )
             }
             ("GET", "/api/audit") => {
-                if let Ok((200, upstream_body)) = upstream_http_request(
+                let limit = query
+                    .and_then(|q| parse_query_u64_param(q, "limit"))
+                    .unwrap_or(100)
+                    .clamp(1, 500) as usize;
+                let q_str = query.and_then(|q| parse_query_str_param(q, "q"));
+                let action = query.and_then(|q| parse_query_str_param(q, "action"));
+                let actor_q = query.and_then(|q| parse_query_str_param(q, "actor"));
+                let upstream = upstream_http_request(
                     &self.config.api_url,
                     DEFAULT_API_PORT,
                     "GET",
-                    "/v1/audit",
+                    "/v1/audit?limit=500",
                     Some(&self.config.api_token),
                     None,
-                ) && upstream_body.trim().starts_with('[')
-                {
-                    return build_json_response(200, upstream_body.trim());
-                }
-                let entries = self
-                    .audit
-                    .collect_recent(self.config.audit_log_path.as_deref(), 100);
+                );
+                let entries = self.audit.collect_filtered(
+                    self.config.audit_log_path.as_deref(),
+                    match &upstream {
+                        Ok((200, body)) => Some(body.as_str()),
+                        _ => None,
+                    },
+                    limit,
+                    q_str.as_deref(),
+                    action.as_deref(),
+                    actor_q.as_deref(),
+                );
                 build_json_response(200, &encode_audit_json(&entries))
             }
             ("GET", "/api/bans") => self.proxy_admin_api("GET", "/v1/bans", None),
@@ -807,9 +947,14 @@ impl WebPanelServer {
                 let Some(target) = target else {
                     return build_json_response(400, r#"{"error":"missing valid unban target"}"#);
                 };
-                let payload = format!(r#"{{"target":"{}"}}"#, escape_json_str(&target));
+                let payload = format!(
+                    r#"{{"target":"{}","actor":"{}"}}"#,
+                    escape_json_str(&target),
+                    escape_json_str(actor)
+                );
                 let resp = self.proxy_admin_api("POST", "/v1/unban", Some(&payload));
-                self.audit.record("unban", &target, "unban requested");
+                self.audit
+                    .record_as(actor, role, "unban", &target, "unban requested");
                 resp
             }
             ("POST", "/api/console") => {
@@ -827,28 +972,170 @@ impl WebPanelServer {
                 };
                 let payload = format!(r#"{{"command":"{}"}}"#, escape_json_str(&command));
                 let resp = self.proxy_admin_api("POST", "/v1/console", Some(&payload));
-                self.audit.record("console", "server", &command);
+                self.audit
+                    .record_as(actor, role, "console", "server", "console command");
                 resp
             }
             ("GET", "/api/switches") => self.proxy_admin_api("GET", "/v1/switches", None),
-            ("POST", "/api/switches") => self.handle_switches_update(body),
+            ("POST", "/api/switches") => self.handle_switches_update(identity, body),
             ("GET", "/api/loading-screen") => {
                 self.proxy_admin_api("GET", "/v1/loading-screen", None)
             }
             ("POST", "/api/loading-screen") => {
-                self.proxy_admin_api("POST", "/v1/loading-screen", Some(body))
+                let resp = self.proxy_admin_api("POST", "/v1/loading-screen", Some(body));
+                self.audit.record_as(
+                    actor,
+                    role,
+                    "loading_screen",
+                    "branding",
+                    "updated loading screen",
+                );
+                resp
             }
             ("GET", "/api/whitelist") => self.proxy_admin_api("GET", "/v1/whitelist", None),
-            ("POST", "/api/whitelist") => self.handle_whitelist_update(body),
+            ("POST", "/api/whitelist") => self.handle_whitelist_update(identity, body),
             ("GET", "/api/world") => build_json_response(200, &self.world.to_json()),
-            ("POST", "/api/world") => self.handle_world_update(body),
-            ("POST", "/api/preset") => self.handle_preset_apply(body),
+            ("POST", "/api/world") => self.handle_world_update(identity, body),
+            ("POST", "/api/preset") => self.handle_preset_apply(identity, body),
+            ("GET", "/api/schedule") => self.proxy_admin_api("GET", "/v1/schedule", None),
+            ("POST", "/api/schedule") => {
+                let resp = self.proxy_admin_api("POST", "/v1/schedule", Some(body));
+                self.audit.record_as(
+                    actor,
+                    role,
+                    "schedule_restart",
+                    "server",
+                    "updated schedule",
+                );
+                resp
+            }
+            ("GET", "/api/supervisor") => self.proxy_admin_api("GET", "/v1/supervisor", None),
+            ("POST", "/api/supervisor") => {
+                let resp = self.proxy_admin_api("POST", "/v1/supervisor", Some(body));
+                self.audit.record_as(
+                    actor,
+                    role,
+                    "supervisor_config",
+                    "supervisor",
+                    "updated supervisor policy",
+                );
+                resp
+            }
+            ("POST", "/api/backup") => {
+                let resp = self.proxy_admin_api("POST", "/v1/backup", None);
+                self.audit
+                    .record_as(actor, role, "backup", "sqlite", "hot backup requested");
+                resp
+            }
+            ("GET", "/api/admins") => self.handle_list_admins(),
+            ("POST", "/api/admins") => self.handle_upsert_admin(identity, body),
+            ("POST", "/api/admins/delete") => self.handle_delete_admin(identity, body),
             ("GET", "/api/masterlist") => self.handle_masterlist_status(),
             _ => build_json_response(404, r#"{"error":"not found"}"#),
         }
     }
 
-    fn handle_switches_update(&mut self, body: &str) -> Vec<u8> {
+    fn handle_list_admins(&self) -> Vec<u8> {
+        let accounts = self.auth.list_accounts();
+        let mut out = String::from("[");
+        for (i, acc) in accounts.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                r#"{{"username":"{}","role":"{}","created_unix_secs":{},"builtin":{}}}"#,
+                escape_json_str(&acc.username),
+                acc.role.as_str(),
+                acc.created_unix_secs,
+                acc.builtin,
+            ));
+        }
+        out.push(']');
+        build_json_response(200, &out)
+    }
+
+    fn handle_upsert_admin(&mut self, identity: &AdminIdentity, body: &str) -> Vec<u8> {
+        let Some(username) = parse_json_str(body, "username") else {
+            return build_json_response(400, r#"{"error":"missing username"}"#);
+        };
+        let Some(role_str) = parse_json_str(body, "role") else {
+            return build_json_response(400, r#"{"error":"missing role"}"#);
+        };
+        let Some(role) = AdminRole::parse_role(&role_str) else {
+            return build_json_response(
+                400,
+                r#"{"error":"role must be superadmin, admin, moderator, or viewer"}"#,
+            );
+        };
+        let Some(token) = parse_json_str(body, "token") else {
+            return build_json_response(400, r#"{"error":"missing account token"}"#);
+        };
+        match self.auth.upsert_account(&username, role, &token) {
+            Ok(info) => {
+                self.audit.record_as(
+                    &identity.username,
+                    identity.role.as_str(),
+                    "upsert_admin",
+                    &info.username,
+                    &format!("role={}", info.role.as_str()),
+                );
+                build_json_response(
+                    200,
+                    &format!(
+                        r#"{{"ok":true,"username":"{}","role":"{}"}}"#,
+                        escape_json_str(&info.username),
+                        info.role.as_str()
+                    ),
+                )
+            }
+            Err(err) => build_json_response(
+                if err == "could not save panel accounts" {
+                    500
+                } else {
+                    400
+                },
+                &format!(r#"{{"error":"{}"}}"#, escape_json_str(err)),
+            ),
+        }
+    }
+
+    fn handle_delete_admin(&mut self, identity: &AdminIdentity, body: &str) -> Vec<u8> {
+        let Some(username) = parse_json_str(body, "username")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+        else {
+            return build_json_response(400, r#"{"error":"missing username"}"#);
+        };
+        if username == "owner" {
+            return build_json_response(400, r#"{"error":"cannot delete built-in owner account"}"#);
+        }
+        let removed = match self.auth.delete_account(&username) {
+            Ok(removed) => removed,
+            Err(_) => {
+                return build_json_response(500, r#"{"error":"could not save panel accounts"}"#);
+            }
+        };
+        if removed {
+            self.audit.record_as(
+                &identity.username,
+                identity.role.as_str(),
+                "delete_admin",
+                &username,
+                "removed=true",
+            );
+            build_json_response(
+                200,
+                &format!(
+                    r#"{{"ok":true,"username":"{}","removed":true}}"#,
+                    escape_json_str(&username)
+                ),
+            )
+        } else {
+            build_json_response(404, r#"{"error":"admin account not found"}"#)
+        }
+    }
+
+    fn handle_switches_update(&mut self, identity: &AdminIdentity, body: &str) -> Vec<u8> {
         const ALLOWED_SWITCHES: &[&str] = &[
             "disable_wanted",
             "server_controls_time_weather",
@@ -875,11 +1162,17 @@ impl WebPanelServer {
         }
         let payload = format!("{{{}}}", pairs.join(","));
         let resp = self.proxy_admin_api("POST", "/v1/switches", Some(&payload));
-        self.audit.record("switches", "policy", &summary.join(", "));
+        self.audit.record_as(
+            &identity.username,
+            identity.role.as_str(),
+            "switches",
+            "policy",
+            &summary.join(", "),
+        );
         resp
     }
 
-    fn handle_whitelist_update(&mut self, body: &str) -> Vec<u8> {
+    fn handle_whitelist_update(&mut self, identity: &AdminIdentity, body: &str) -> Vec<u8> {
         let mut fields = Vec::new();
         let mut summary = Vec::new();
         let mut target = "mode".to_owned();
@@ -952,11 +1245,17 @@ impl WebPanelServer {
 
         let payload = format!("{{{}}}", fields.join(","));
         let resp = self.proxy_admin_api("POST", "/v1/whitelist", Some(&payload));
-        self.audit.record("whitelist", &target, &summary.join(", "));
+        self.audit.record_as(
+            &identity.username,
+            identity.role.as_str(),
+            "whitelist",
+            &target,
+            &summary.join(", "),
+        );
         resp
     }
 
-    fn handle_world_update(&mut self, body: &str) -> Vec<u8> {
+    fn handle_world_update(&mut self, identity: &AdminIdentity, body: &str) -> Vec<u8> {
         let mut changed = false;
         if let Some(v) = parse_json_u16(body, "traffic_density") {
             self.world.traffic_density = (v.min(100)) as u8;
@@ -1042,7 +1341,9 @@ impl WebPanelServer {
             );
         }
         self.world.active_preset = "custom".to_owned();
-        self.audit.record(
+        self.audit.record_as(
+            &identity.username,
+            identity.role.as_str(),
             "world_policy",
             "world",
             &format!(
@@ -1059,10 +1360,27 @@ impl WebPanelServer {
         build_json_response(200, &self.world.to_json())
     }
 
-    fn handle_preset_apply(&mut self, body: &str) -> Vec<u8> {
+    fn handle_preset_apply(&mut self, identity: &AdminIdentity, body: &str) -> Vec<u8> {
         let preset = parse_json_str(body, "preset")
             .map(|s| s.trim().to_ascii_lowercase())
             .unwrap_or_default();
+
+        // A separate field lets older servers reject this instead of doing a live switch.
+        if let Some(starter) = parse_json_str(body, "starter") {
+            if !preset.is_empty()
+                || !matches!(
+                    starter.as_str(),
+                    "rp_starter" | "freeroam" | "blank_sandbox"
+                )
+            {
+                return build_json_response(400, r#"{"error":"Choose one startup mode"}"#);
+            }
+            let payload = format!(r#"{{"starter":"{starter}"}}"#);
+            let result = self.proxy_admin_api("POST", "/v1/setup", Some(&payload));
+            self.audit
+                .record("stage_starter", &starter, "next server start");
+            return result;
+        }
 
         let (sw_payload, to_start, to_stop, next_world): (
             &str,
@@ -1220,7 +1538,9 @@ impl WebPanelServer {
         self.world = next_world;
         let verified =
             switches_ok && started.len() == to_start.len() && stopped.len() == to_stop.len();
-        self.audit.record(
+        self.audit.record_as(
+            &identity.username,
+            identity.role.as_str(),
             "apply_preset",
             &preset,
             &format!(
@@ -1245,6 +1565,7 @@ impl WebPanelServer {
 
     fn proxy_resource_action(
         &mut self,
+        identity: &AdminIdentity,
         body: &str,
         upstream_path: &str,
         audit_action: &str,
@@ -1256,7 +1577,13 @@ impl WebPanelServer {
         };
         let payload = format!(r#"{{"resource":"{}"}}"#, escape_json_str(&res));
         let resp = self.proxy_admin_api("POST", upstream_path, Some(&payload));
-        self.audit.record(audit_action, &res, audit_detail);
+        self.audit.record_as(
+            &identity.username,
+            identity.role.as_str(),
+            audit_action,
+            &res,
+            audit_detail,
+        );
         resp
     }
 
@@ -1272,6 +1599,8 @@ impl WebPanelServer {
             Ok((status, resp_body)) => {
                 let safe_body = if resp_body.trim().is_empty() {
                     "{}".to_owned()
+                } else if upstream_path.starts_with("/v1/logs?") {
+                    redact_secrets(&resp_body)
                 } else {
                     resp_body
                 };
@@ -1368,7 +1697,61 @@ fn validate_framing_headers(headers: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Returns `true` if a single `Content-Type` header starts with `application/json`.
+/// Keep unclassified routes owner-only until explicitly reviewed.
+pub fn required_role_for_route(method: &str, path: &str) -> AdminRole {
+    match (method, path) {
+        (
+            "GET",
+            "/api/session"
+            | "/api/status"
+            | "/api/players"
+            | "/api/resources"
+            | "/api/resmon"
+            | "/api/world"
+            | "/api/masterlist"
+            | "/api/loading-screen"
+            | "/api/switches"
+            | "/api/schedule"
+            | "/api/supervisor"
+            | "/api/players/history",
+        ) => AdminRole::Viewer,
+        ("GET", "/api/bans")
+        | ("POST", "/api/kick" | "/api/ban" | "/api/unban" | "/api/warn" | "/api/announce") => {
+            AdminRole::Moderator
+        }
+        ("GET", "/api/whitelist" | "/api/logs" | "/api/audit")
+        | (
+            "POST",
+            "/api/resource/start"
+            | "/api/resource/stop"
+            | "/api/resource/restart"
+            | "/api/backup"
+            | "/api/schedule"
+            | "/api/supervisor"
+            | "/api/switches"
+            | "/api/loading-screen"
+            | "/api/whitelist"
+            | "/api/world"
+            | "/api/preset",
+        ) => AdminRole::Admin,
+        _ => AdminRole::Superadmin,
+    }
+}
+
+fn parse_query_str_param(query: &str, key: &str) -> Option<String> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == key
+        {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() && trimmed.len() <= 256 {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
 fn parse_query_u64_param(query: &str, key: &str) -> Option<u64> {
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=')

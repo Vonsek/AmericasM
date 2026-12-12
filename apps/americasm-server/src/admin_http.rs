@@ -6,7 +6,7 @@
 //! - Strictly non-blocking pending connection table (`MAX_PENDING_ADMIN_CONNS = 16`, 2 s deadline,
 //!   per-IP token-bucket rate limiter) so Slowloris clients NEVER stall the UDP game loop!
 //! - Endpoints: `GET /v1/status`, `GET /v1/players`, `GET /v1/resources`, `GET /v1/audit`,
-//!   `GET /v1/bans`, `GET /v1/switches`, `POST /v1/kick`, `POST /v1/ban`, `POST /v1/unban`,
+//!   `GET /v1/bans`, `GET /v1/switches`, `POST /v1/kick`, `POST /v1/warn`, `POST /v1/ban`, `POST /v1/unban`,
 //!   `POST /v1/announce`, `POST /v1/console`, `POST /v1/switches`, `POST /v1/resource/start`,
 //!   `POST /v1/resource/stop`, `POST /v1/resource/restart`, `POST /v1/resources/upload`.
 //! - Resource pack upload is the only route allowed a body above 4 KiB: the larger cap
@@ -264,12 +264,22 @@ pub enum AdminApiRequest {
         target: String,
     },
     GetSetup,
+    StageStarter(crate::config::WorldPreset),
     SaveSetup {
         patch: SetupWizardPatch,
     },
     GetLoadingScreen,
     SetLoadingScreen {
         patch: LoadingScreenPatch,
+    },
+    Maintenance {
+        supervisor: bool,
+        body: Option<String>,
+    },
+    PlayerHistory {
+        search: String,
+        event: String,
+        limit: usize,
     },
     Audit {
         limit: usize,
@@ -287,17 +297,25 @@ pub enum AdminApiRequest {
     SetWhitelist {
         patch: WhitelistPatch,
     },
+    Warn {
+        player_id: PlayerId,
+        actor: String,
+        reason: String,
+    },
     Kick {
+        actor: String,
         player_id: PlayerId,
         reason: String,
     },
     /// `minutes` set: the ban ends by itself after that time.
     Ban {
+        actor: String,
         player_id: PlayerId,
         reason: String,
         minutes: Option<u32>,
     },
     Unban {
+        actor: String,
         target: String,
     },
     Announce {
@@ -885,10 +903,28 @@ impl AdminHttpServer {
             ("GET", "/v1/setup") => AdminApiRequest::GetSetup,
             ("POST", "/v1/setup") => {
                 let patch = parse_setup_wizard_patch(body_str);
-                if patch.is_empty() {
-                    return build_json_response(400, r#"{"error":"missing valid setup fields"}"#);
+                if find_json_field_value(body_str, "starter").is_some() {
+                    use crate::config::WorldPreset;
+                    let starter = parse_json_str(body_str, "starter")
+                        .and_then(|value| value.parse::<WorldPreset>().ok());
+                    let Some(mode) =
+                        starter.filter(|m| *m != WorldPreset::Custom && patch.is_empty())
+                    else {
+                        return build_json_response(
+                            400,
+                            r#"{"error":"Choose a starter separately from live settings"}"#,
+                        );
+                    };
+                    AdminApiRequest::StageStarter(mode)
+                } else {
+                    if patch.is_empty() {
+                        return build_json_response(
+                            400,
+                            r#"{"error":"missing valid setup fields"}"#,
+                        );
+                    }
+                    AdminApiRequest::SaveSetup { patch }
                 }
-                AdminApiRequest::SaveSetup { patch }
             }
             ("GET", "/v1/loading-screen") => AdminApiRequest::GetLoadingScreen,
             ("POST", "/v1/loading-screen") => {
@@ -907,6 +943,34 @@ impl AdminHttpServer {
                     .unwrap_or(50)
                     .clamp(1, 256);
                 AdminApiRequest::Audit { limit }
+            }
+            ("GET" | "POST", "/v1/schedule" | "/v1/supervisor") => {
+                AdminApiRequest::Maintenance {
+                    supervisor: path == "/v1/supervisor",
+                    body: (method == "POST").then(|| body_str.to_owned()),
+                }
+            }
+            ("GET", "/v1/players/history") => {
+                let query = query.unwrap_or_default();
+                let mut search = String::new();
+                let mut event = "all";
+                for (key, value) in query.split('&').filter_map(|pair| pair.split_once('=')) {
+                    match key {
+                        "q" => match decode_search(value) {
+                            Some(q) => search = q,
+                            None => {
+                                return build_json_response(400, r#"{"error":"invalid search"}"#);
+                            }
+                        },
+                        "type" => event = value,
+                        _ => {}
+                    }
+                }
+                AdminApiRequest::PlayerHistory {
+                    search,
+                    event: event.to_owned(),
+                    limit: parse_query_usize(query, "limit").unwrap_or(100),
+                }
             }
             ("GET", "/v1/bans") => AdminApiRequest::Bans,
             ("GET", "/v1/switches") => AdminApiRequest::GetSwitches,
@@ -946,6 +1010,10 @@ impl AdminHttpServer {
                     return build_json_response(400, &format!(r#"{{"error":"{msg}"}}"#));
                 }
             },
+            ("POST", "/v1/warn") => match parse_warning(body_str) {
+                Ok(warning) => warning,
+                Err(msg) => return build_json_response(400, &format!(r#"{{"error":"{msg}"}}"#)),
+            },
             ("POST", "/v1/kick") => {
                 let Some(pid) = parse_json_u16(body_str, "player_id").filter(|&id| id > 0) else {
                     return build_json_response(400, r#"{"error":"missing valid player_id"}"#);
@@ -953,6 +1021,10 @@ impl AdminHttpServer {
                 let reason = parse_json_str(body_str, "reason")
                     .unwrap_or_else(|| "kicked via admin API".to_owned());
                 AdminApiRequest::Kick {
+                    actor: match staff_actor(body_str) {
+                        Ok(a) => a,
+                        Err(_) => return build_json_response(400, r#"{"error":"invalid actor"}"#),
+                    },
                     player_id: PlayerId(pid),
                     reason,
                 }
@@ -978,6 +1050,10 @@ impl AdminHttpServer {
                     },
                 };
                 AdminApiRequest::Ban {
+                    actor: match staff_actor(body_str) {
+                        Ok(a) => a,
+                        Err(_) => return build_json_response(400, r#"{"error":"invalid actor"}"#),
+                    },
                     player_id: PlayerId(pid),
                     reason,
                     minutes,
@@ -996,7 +1072,13 @@ impl AdminHttpServer {
                 if target.len() > MAX_STRING_LEN {
                     return build_json_response(400, r#"{"error":"unban target too long"}"#);
                 }
-                AdminApiRequest::Unban { target }
+                AdminApiRequest::Unban {
+                    actor: match staff_actor(body_str) {
+                        Ok(a) => a,
+                        Err(_) => return build_json_response(400, r#"{"error":"invalid actor"}"#),
+                    },
+                    target,
+                }
             }
             ("POST", "/v1/console") => {
                 let command = parse_json_str(body_str, "command")
@@ -1574,6 +1656,68 @@ fn parse_json_u16(json: &str, key: &str) -> Option<u16> {
     digits.parse::<u16>().ok()
 }
 
+fn decode_search(raw: &str) -> Option<String> {
+    if raw.len() > 768 {
+        return None;
+    }
+    let mut bytes = raw.bytes();
+    let mut out = Vec::new();
+    while let Some(b) = bytes.next() {
+        out.push(match b {
+            b'+' => b' ',
+            b'%' => {
+                let high = char::from(bytes.next()?).to_digit(16)?;
+                let low = char::from(bytes.next()?).to_digit(16)?;
+                u8::try_from(high * 16 + low).ok()?
+            }
+            _ => b,
+        });
+    }
+    String::from_utf8(out)
+        .ok()
+        .filter(|s| s.len() <= 256 && !s.chars().any(char::is_control))
+}
+
+fn staff_actor(body: &str) -> Result<String, &'static str> {
+    let actor = if find_json_field_value(body, "actor").is_some() {
+        parse_json_str(body, "actor")
+            .filter(|name| {
+                (1..=32).contains(&name.len())
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            })
+            .ok_or("invalid actor")?
+    } else {
+        "admin_http".to_owned()
+    };
+    Ok(actor)
+}
+
+fn parse_warning(body: &str) -> Result<AdminApiRequest, &'static str> {
+    let target = find_json_field_value(body, "player_id").ok_or("missing player_id")?;
+    let digits = target.bytes().take_while(u8::is_ascii_digit).count();
+    if !target[digits..].trim_start().starts_with([',', '}']) {
+        return Err("invalid player_id");
+    }
+    let player_id = target[..digits]
+        .parse::<u16>()
+        .ok()
+        .filter(|&id| id > 0)
+        .ok_or("invalid player_id")?;
+    let reason = parse_json_str(body, "reason").ok_or("missing reason")?;
+    let reason = reason.trim();
+    if reason.is_empty() || reason.len() > 256 || reason.chars().any(char::is_control) {
+        return Err("expected a single line of 1 to 256 bytes");
+    }
+    let actor = staff_actor(body)?;
+    Ok(AdminApiRequest::Warn {
+        player_id: PlayerId(player_id),
+        actor,
+        reason: reason.to_owned(),
+    })
+}
+
 fn parse_world_policy_patch(json: &str) -> Result<WorldPolicyPatch, &'static str> {
     let weather = if let Some(raw) = parse_json_str(json, "weather") {
         let upper = raw.trim().to_ascii_uppercase();
@@ -1749,6 +1893,7 @@ fn build_json_response(status: u16, body: &str) -> Vec<u8> {
         404 => "Not Found",
         413 => "Payload Too Large",
         429 => "Too Many Requests",
+        503 => "Service Unavailable",
         _ => "Error",
     };
     let head = format!(
@@ -1974,13 +2119,6 @@ pub const BUILTIN_SETUP_HTML: &str = r#"<!DOCTYPE html>
       <h2>Server Profile</h2>
       <form id="setup-form" class="stack">
         <label class="field"><span>Server Name</span><input id="s-name" type="text" class="input" value="AmericasM Dedicated Server" required></label>
-        <label class="field"><span>Gameplay Preset</span>
-          <select id="s-preset" class="input">
-            <option value="rp-starter">rp-starter (Full 19-resource RP City)</option>
-            <option value="freeroam" selected>freeroam (Open Sandbox + Vehicles/Chat/Voice)</option>
-            <option value="blank-sandbox">blank-sandbox (Minimal Clean World)</option>
-          </select>
-        </label>
         <div class="grid2">
           <label class="field"><span>Max Players (1 to 1024)</span><input id="s-max" type="number" min="1" max="1024" class="input" value="64"></label>
           <label class="field"><span>UDP Bind Address</span><input id="s-bind" type="text" class="input mono" value="0.0.0.0:30120"></label>
@@ -2006,6 +2144,21 @@ pub const BUILTIN_SETUP_HTML: &str = r#"<!DOCTYPE html>
         <button id="setup-save-btn" type="submit" class="btn btn-primary">Save Configuration</button>
         <div id="setup-msg" class="msg" role="status" aria-live="polite"></div>
       </form>
+    </section>
+    <section class="card stack">
+      <h2>Resources for next start</h2>
+      <p>Current server setting <strong id="active-starter">Unknown</strong></p>
+      <p>Save a bundled startup list and its economy settings separately. Running scripts stay active until restart. Edit custom lists in server.toml.</p>
+      <label class="field"><span>Startup mode</span>
+        <select id="s-preset" class="input">
+          <option value="" selected>Choose a mode</option>
+          <option value="rp-starter">RP Starter</option>
+          <option value="freeroam">Freeroam</option>
+          <option value="blank-sandbox">Blank Sandbox (no resources)</option>
+        </select>
+      </label>
+      <button id="starter-save-btn" type="button" class="btn btn-primary">Save for next start</button>
+      <div id="starter-msg" class="msg" role="status" aria-live="polite"></div>
     </section>
   </div>
   <script src="/panel.js"></script>
@@ -2140,7 +2293,7 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
       if (!r.ok) { setMsg(msg, describe(r), "err"); return; }
       const d = r.data || {};
       if (d.name) { el("s-name").value = d.name; }
-      if (d.preset) { el("s-preset").value = d.preset; }
+      el("active-starter").textContent = d.preset || "Unknown";
       if (d.max_players) { el("s-max").value = String(d.max_players); }
       if (d.bind) { el("s-bind").value = d.bind; }
       if (d.visibility) { el("s-vis").value = d.visibility; }
@@ -2150,6 +2303,22 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     }
     updatePortHint();
     el("setup-load-btn").addEventListener("click", loadSetup);
+    const starterBtn = el("starter-save-btn");
+    starterBtn.addEventListener("click", async function () {
+      token = tokIn.value.trim();
+      const msg = el("starter-msg");
+      const starter = el("s-preset").value;
+      if (!token) { setMsg(msg, "Paste the admin token first.", "err"); tokIn.focus(); return; }
+      if (!starter) { setMsg(msg, "Choose a startup mode.", "err"); return; }
+      starterBtn.disabled = true;
+      const r = await api("POST", "/v1/setup", { starter });
+      starterBtn.disabled = false;
+      if (r.ok && r.data && r.data.restart_required === true) {
+        setMsg(msg, "Saved " + starter + " for next start. Running resources are unchanged.", "ok");
+      } else {
+        setMsg(msg, r.ok ? "The server did not confirm the startup list." : describe(r), "err");
+      }
+    });
     el("setup-form").addEventListener("submit", async function (ev) {
       ev.preventDefault();
       token = tokIn.value.trim();
@@ -2161,7 +2330,6 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
       saveBtn.textContent = "Saving...";
       const r = await api("POST", "/v1/setup", {
         name: el("s-name").value.trim(),
-        preset: el("s-preset").value,
         max_players: Number(el("s-max").value) || 64,
         bind: el("s-bind").value.trim(),
         visibility: el("s-vis").value,
@@ -2446,6 +2614,55 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn warning_route_dispatches_one_named_target_and_rejects_bad_requests() {
+        use super::AdminHttpServer;
+        let mut http = AdminHttpServer::bind("127.0.0.1:0", "test-admin").unwrap();
+        let mut actions = Vec::new();
+        let mut dispatch = |token: &str, body: &str| {
+            let req = format!(
+                "POST /v1/warn HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{body}",
+                http.local_addr(),
+                body.len()
+            );
+            let response = http.process_request(
+                req.as_bytes(),
+                "127.0.0.1".parse().unwrap(),
+                std::time::Instant::now(),
+                false,
+                &mut |request| {
+                    actions.push(request);
+                    (200, "{}".to_owned())
+                },
+            );
+            String::from_utf8(response).unwrap()
+        };
+        let valid = r#"{"player_id":7,"actor":"moderator_1","reason":"  Mind the queue  "}"#;
+        assert!(dispatch("wrong", valid).starts_with("HTTP/1.1 401"));
+        let response = dispatch("test-admin", valid);
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        for invalid in [
+            r#"{"player_id":0,"reason":"Hello"}"#,
+            r#"{"player_id":7.5,"reason":"Hello"}"#,
+            r#"{"player_id":65536,"reason":"Hello"}"#,
+            r#"{"player_id":7,"reason":"  "}"#,
+            r#"{"player_id":7,"reason":"line\nbreak"}"#,
+            r#"{"player_id":7,"actor":"bad name","reason":"Hello"}"#,
+        ] {
+            let response = dispatch("test-admin", invalid);
+            assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+        }
+        assert_eq!(actions.len(), 1);
+        assert_eq!(
+            actions[0],
+            super::AdminApiRequest::Warn {
+                player_id: super::PlayerId(7),
+                actor: "moderator_1".to_owned(),
+                reason: "Mind the queue".to_owned(),
+            }
+        );
+    }
+
     fn upload_body(name: &str, files: &[(&str, &[u8])]) -> Vec<u8> {
         let mut b = format!("AMPACK1\nname {name}\noverwrite 0\nstart 1\n").into_bytes();
         for (p, d) in files {

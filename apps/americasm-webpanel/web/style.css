@@ -1157,53 +1157,53 @@ td .action-group {
   flex-wrap: wrap;
 }
 
+.topbar-title-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.mobile-only {
+  display: none;
+}
+
 @media (max-width: 820px) {
+  .mobile-only {
+    display: inline-flex;
+  }
   .app-shell {
     grid-template-columns: minmax(0, 1fr);
   }
   .sidebar {
     min-width: 0;
-    position: relative;
+    display: none;
     border-right: none;
     border-bottom: 1px solid var(--border);
-    padding: 12px 14px 10px;
-    gap: 12px;
+    padding: 12px;
   }
-  .sidebar-head {
-    padding-bottom: 0;
-    border-bottom: none;
+  .sidebar.open {
+    display: flex;
   }
-  /* The section list becomes one scrollable row so the page content starts on screen. */
-  .nav {
-    flex-direction: row;
-    overflow-x: auto;
-    gap: 6px;
-    padding-bottom: 4px;
+  .topbar {
+    padding: 12px 14px;
   }
-  .nav-btn {
-    width: auto;
-    flex: 0 0 auto;
-    gap: 8px;
-    white-space: nowrap;
-  }
-  .sidebar-foot {
-    position: absolute;
-    top: 14px;
-    right: 14px;
-    margin-top: 0;
-    padding-top: 0;
-    border-top: none;
-  }
-  .sidebar-foot .sec-box {
-    display: none;
-  }
-  .sidebar-foot .btn-full {
-    width: auto;
-    padding: 6px 12px;
+  .server-title {
+    font-size: 17px;
   }
   .view {
-    margin-left: 14px;
-    margin-right: 14px;
+    margin-left: 12px;
+    margin-right: 12px;
+  }
+  .kpi-grid,
+  .split-grid,
+  .ls-grid {
+    grid-template-columns: 1fr;
+  }
+  .btn {
+    min-height: 36px;
+  }
+  .action-group {
+    width: 100%;
   }
   .toast {
     left: 14px;
