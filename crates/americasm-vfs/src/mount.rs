@@ -101,8 +101,8 @@ impl AssetCategory {
         match ext {
             "zft" | "zvr" | "yft" | "yvr" => Ok(Self::Vehicle),
             "zdd" | "zmt" | "zld" | "ydd" | "ymt" | "yld" => Ok(Self::Clothing),
-            "zmap" | "ztyp" | "zbn" | "znv" | "zdr" | "zcd" | "zpt" | "ymap" | "ytyp"
-            | "ybn" | "ynv" | "ydr" => Ok(Self::Map),
+            "zmap" | "ztyp" | "zbn" | "znv" | "zdr" | "zcd" | "zpt" | "ymap" | "ytyp" | "ybn"
+            | "ynv" | "ydr" => Ok(Self::Map),
             "ztd" | "ttpf" | "ytd" | "dds" => Ok(Self::Texture),
             "awc" | "rel" | "oac" => Ok(Self::Audio),
             "ogg" | "wav" if lower_path.starts_with("stream/audio/") => Ok(Self::Audio),
@@ -564,14 +564,22 @@ impl MountTable {
         let mut by_path = guard.by_path.clone();
         let mut by_hash = guard.by_hash.clone();
         let mut mounted = Vec::with_capacity(pending.len());
+        let mut unpin_after = Vec::new();
         for (lc_path, entry) in pending {
+            // A collision here aborts the whole batch, so pins are applied only once every entry
+            // passed (otherwise earlier entries would leak a pin and never become evictable).
             check_no_hash_collision(&by_path, &by_hash, &lc_path, entry.path_hash)?;
-            cache.pin(&entry.blake3_hex);
             by_hash.insert(entry.path_hash, lc_path.clone());
             if let Some(prev) = by_path.insert(lc_path, entry.clone()) {
-                cache.unpin(&prev.blake3_hex);
+                unpin_after.push(prev.blake3_hex);
             }
             mounted.push(entry);
+        }
+        for entry in &mounted {
+            cache.pin(&entry.blake3_hex);
+        }
+        for hash in unpin_after {
+            cache.unpin(&hash);
         }
         *guard = Arc::new(MountSnapshot::from_map(by_path));
         Ok(mounted)

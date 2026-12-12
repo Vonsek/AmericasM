@@ -89,12 +89,12 @@ impl ResourceBundle {
                         existing.kind, kind
                     )));
                 }
-                let data = fs::read(&disk_path).map_err(|source| ResourceError::Io {
-                    path: disk_path.display().to_string(),
-                    source,
-                })?;
-                let blake3_hex = blake3::hash(&data).to_hex().to_string();
-                let size_bytes = data.len() as u64;
+                // Streamed: stream assets can be hundreds of MiB and must not be loaded whole.
+                let (blake3_hex, size_bytes) =
+                    hash_file_streaming(&disk_path).map_err(|source| ResourceError::Io {
+                        path: disk_path.display().to_string(),
+                        source,
+                    })?;
                 files.insert(
                     norm.clone(),
                     IndexedFile {
@@ -185,10 +185,16 @@ impl ResourceBundle {
                 let kind_allowed = match target_kind {
                     FileKind::SharedScript => dep_file.kind == FileKind::SharedScript,
                     FileKind::ClientScript => {
-                        matches!(dep_file.kind, FileKind::SharedScript | FileKind::ClientScript)
+                        matches!(
+                            dep_file.kind,
+                            FileKind::SharedScript | FileKind::ClientScript
+                        )
                     }
                     FileKind::ServerScript => {
-                        matches!(dep_file.kind, FileKind::SharedScript | FileKind::ServerScript)
+                        matches!(
+                            dep_file.kind,
+                            FileKind::SharedScript | FileKind::ServerScript
+                        )
                     }
                     _ => false,
                 };
@@ -298,15 +304,15 @@ impl ResourceBundle {
             .iter()
             .chain(self.manifest.imports.server.iter())
         {
-            let entry = self
-                .resolved_imports
-                .get(spec)
-                .ok_or_else(|| ResourceError::InvalidImport {
-                    resource: self.name().to_owned(),
-                    import: spec.clone(),
-                    reason: "static import has not been resolved against loaded dependencies"
-                        .to_owned(),
-                })?;
+            let entry =
+                self.resolved_imports
+                    .get(spec)
+                    .ok_or_else(|| ResourceError::InvalidImport {
+                        resource: self.name().to_owned(),
+                        import: spec.clone(),
+                        reason: "static import has not been resolved against loaded dependencies"
+                            .to_owned(),
+                    })?;
             out.push(self.read_verified_script(entry, spec)?);
         }
         for rel in self
@@ -336,15 +342,15 @@ impl ResourceBundle {
             .iter()
             .chain(self.manifest.imports.client.iter())
         {
-            let entry = self
-                .resolved_imports
-                .get(spec)
-                .ok_or_else(|| ResourceError::InvalidImport {
-                    resource: self.name().to_owned(),
-                    import: spec.clone(),
-                    reason: "static import has not been resolved against loaded dependencies"
-                        .to_owned(),
-                })?;
+            let entry =
+                self.resolved_imports
+                    .get(spec)
+                    .ok_or_else(|| ResourceError::InvalidImport {
+                        resource: self.name().to_owned(),
+                        import: spec.clone(),
+                        reason: "static import has not been resolved against loaded dependencies"
+                            .to_owned(),
+                    })?;
             if !entry.kind.is_client_downloadable() {
                 return Err(ResourceError::InvalidImport {
                     resource: self.name().to_owned(),
@@ -387,10 +393,7 @@ impl ResourceBundle {
         let mut removed = Vec::new();
 
         for (rel, new_file) in self.files.iter().chain(self.resolved_imports.iter()) {
-            let old_entry = old
-                .files
-                .get(rel)
-                .or_else(|| old.resolved_imports.get(rel));
+            let old_entry = old.files.get(rel).or_else(|| old.resolved_imports.get(rel));
             match old_entry {
                 None => added.push(new_file.clone()),
                 Some(old_file) if old_file.blake3_hex != new_file.blake3_hex => {
@@ -488,7 +491,10 @@ const MAX_STREAM_DIR_DEPTH: usize = 16;
 
 /// Appends every eligible file under each `[stream].dirs` folder to `manifest.stream.assets`
 /// (sorted, de-duplicated, never following symlinks or reparse points).
-fn expand_stream_dirs(root_dir: &Path, manifest: &mut ResourceManifest) -> Result<(), ResourceError> {
+fn expand_stream_dirs(
+    root_dir: &Path,
+    manifest: &mut ResourceManifest,
+) -> Result<(), ResourceError> {
     if manifest.stream.dirs.is_empty() {
         return Ok(());
     }
@@ -655,6 +661,18 @@ impl ResourceCatalog {
             }
             match ResourceBundle::load_from_dir(&path) {
                 Ok(bundle) => {
+                    // A second folder declaring an already discovered name must not silently
+                    // replace it (it could impersonate e.g. a trusted dependency).
+                    if self.discovered.contains_key(bundle.name()) {
+                        errors.push((
+                            dir_name,
+                            ResourceError::InvalidManifest(format!(
+                                "duplicate resource name '{}'",
+                                bundle.name()
+                            )),
+                        ));
+                        continue;
+                    }
                     self.discovered.insert(bundle.name().to_owned(), bundle);
                 }
                 Err(err) => {
@@ -826,6 +844,25 @@ impl ResourceCatalog {
             }
         }
     }
+}
+
+fn hash_file_streaming(path: &Path) -> std::io::Result<(String, u64)> {
+    use std::io::Read;
+    let mut file = fs::File::open(path)?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    Ok((hasher.finalize().to_hex().to_string(), total))
 }
 
 fn escape_json(s: &str) -> String {

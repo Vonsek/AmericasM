@@ -33,7 +33,7 @@ pub const FRAMEWORK_BRIDGE_RESOURCE: &str = "americasm-compat-framework";
 pub const MYSQL_BRIDGE_RESOURCE: &str = "americasm-mysql";
 
 /// Largest manifest accepted by the reader (real manifests are a few KiB).
-const MAX_MANIFEST_BYTES: usize = 256 * 1024;
+pub const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 /// Upper bound on files walked while expanding globs, so a stray `node_modules` cannot stall a scan.
 const MAX_GLOB_WALK_FILES: usize = 20_000;
 const MAX_GLOB_WALK_DEPTH: usize = 24;
@@ -78,7 +78,10 @@ const UNAVAILABLE_DEPENDENCY_HINTS: &[(&str, &str)] = &[
         "spawnmanager",
         "use americasm-spawnmanager (exports requestRespawn / getSpawnPoints)",
     ),
-    ("chat", "use americasm-chat (TriggerClientEvent 'cta:ui:chatMessage')"),
+    (
+        "chat",
+        "use americasm-chat (TriggerClientEvent 'cta:ui:chatMessage')",
+    ),
 ];
 
 /// Returns the AmericasM resource that replaces a well-known FiveM ecosystem resource.
@@ -512,14 +515,14 @@ fn find_sql_files(root_dir: &Path, notes: &mut Vec<String>) -> Vec<(String, Stri
     let mut found = Vec::new();
     let mut stack = vec![(root_dir.to_path_buf(), 0usize)];
     let mut walked = 0usize;
-    while let Some((dir, depth)) = stack.pop() {
+    'walk: while let Some((dir, depth)) = stack.pop() {
         let Ok(rd) = fs::read_dir(&dir) else {
             continue;
         };
         for entry in rd.flatten() {
             walked += 1;
             if walked > MAX_GLOB_WALK_FILES {
-                break;
+                break 'walk;
             }
             let Ok(meta) = fs::symlink_metadata(entry.path()) else {
                 continue;
@@ -531,11 +534,17 @@ fn find_sql_files(root_dir: &Path, notes: &mut Vec<String>) -> Vec<(String, Stri
                     stack.push((entry.path(), depth + 1));
                 }
             } else if meta.is_file() && name.to_ascii_lowercase().ends_with(".sql") {
-                let Ok(rel) = entry.path().strip_prefix(root_dir).map(|r| r.to_string_lossy().replace('\\', "/")) else {
+                let Ok(rel) = entry
+                    .path()
+                    .strip_prefix(root_dir)
+                    .map(|r| r.to_string_lossy().replace('\\', "/"))
+                else {
                     continue;
                 };
                 if meta.len() > MAX_SQL_FILE_BYTES {
-                    notes.push(format!("{rel} is larger than {MAX_SQL_FILE_BYTES} bytes; import it by hand"));
+                    notes.push(format!(
+                        "{rel} is larger than {MAX_SQL_FILE_BYTES} bytes; import it by hand"
+                    ));
                     continue;
                 }
                 match fs::read_to_string(entry.path()) {
@@ -547,7 +556,9 @@ fn find_sql_files(root_dir: &Path, notes: &mut Vec<String>) -> Vec<(String, Stri
     }
     found.sort_by(|a, b| a.0.cmp(&b.0));
     if found.len() > MAX_SQL_FILES {
-        notes.push(format!("only the first {MAX_SQL_FILES} .sql files are imported"));
+        notes.push(format!(
+            "only the first {MAX_SQL_FILES} .sql files are imported"
+        ));
         found.truncate(MAX_SQL_FILES);
     }
     found
@@ -749,17 +760,27 @@ fn segment_matches(pattern: &[u8], text: &[u8]) -> bool {
 pub fn glob_matches(pattern: &str, path: &str) -> bool {
     let pat: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
     let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    fn rec(pat: &[&str], segs: &[&str]) -> bool {
-        match pat.split_first() {
-            None => segs.is_empty(),
-            Some((&"**", rest)) => (0..=segs.len()).any(|skip| rec(rest, &segs[skip..])),
-            Some((p, rest)) => match segs.split_first() {
-                Some((s, srest)) => segment_matches(p.as_bytes(), s.as_bytes()) && rec(rest, srest),
-                None => false,
-            },
+    // Suffix DP (`next[si]` = rest of the pattern matches `segs[si..]`): naive `**` recursion is
+    // exponential in the number of `**` segments and patterns come from untrusted fxmanifests.
+    let n = segs.len();
+    let mut next = vec![false; n + 1];
+    next[n] = true;
+    for p in pat.iter().rev() {
+        let mut cur = vec![false; n + 1];
+        if *p == "**" {
+            let mut any = false;
+            for si in (0..=n).rev() {
+                any |= next[si];
+                cur[si] = any;
+            }
+        } else {
+            for si in 0..n {
+                cur[si] = next[si + 1] && segment_matches(p.as_bytes(), segs[si].as_bytes());
+            }
         }
+        next = cur;
     }
-    rec(&pat, &segs)
+    next[0]
 }
 
 /// Lists every regular file under `root` as sorted `/`-separated relative paths
@@ -859,17 +880,30 @@ fn split_imports(entries: Vec<String>) -> (Vec<String>, Vec<String>) {
 const MAX_FRAMEWORK_SCAN_BYTES: u64 = 512 * 1024;
 
 /// `true` when a Lua script reaches for an ESX-style or QBCore-style shared object.
-fn scripts_reference_framework(root_dir: &Path, scripts: &crate::manifest::ScriptsManifest) -> bool {
+fn scripts_reference_framework(
+    root_dir: &Path,
+    scripts: &crate::manifest::ScriptsManifest,
+) -> bool {
     scripts_contain_any(
         root_dir,
         scripts,
-        &["es_extended", "qb-core", "esx:getSharedObject", "QBCore:GetObject", "GetCoreObject"],
+        &[
+            "es_extended",
+            "qb-core",
+            "esx:getSharedObject",
+            "QBCore:GetObject",
+            "GetCoreObject",
+        ],
     )
 }
 
 /// `true` when a Lua script uses a MySQL-style API (oxmysql, mysql-async or ghmattimysql shapes).
 fn scripts_reference_mysql(root_dir: &Path, scripts: &crate::manifest::ScriptsManifest) -> bool {
-    scripts_contain_any(root_dir, scripts, &["MySQL.", "oxmysql", "mysql-async", "ghmattimysql"])
+    scripts_contain_any(
+        root_dir,
+        scripts,
+        &["MySQL.", "oxmysql", "mysql-async", "ghmattimysql"],
+    )
 }
 
 fn scripts_contain_any(
@@ -886,7 +920,8 @@ fn scripts_contain_any(
         .any(|rel| {
             let path = root_dir.join(rel);
             fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= MAX_FRAMEWORK_SCAN_BYTES)
-                && fs::read_to_string(&path).is_ok_and(|text| markers.iter().any(|m| text.contains(m)))
+                && fs::read_to_string(&path)
+                    .is_ok_and(|text| markers.iter().any(|m| text.contains(m)))
         })
 }
 
@@ -927,8 +962,12 @@ pub fn convert_fxmanifest_dir(
         .iter()
         .find_map(|name| {
             let path = root_dir.join(name);
-            fs::read_to_string(&path).ok().map(|t| ((*name).to_owned(), t))
+            if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+                return None;
+            }
+            Some(crate::manifest::read_manifest_text(&path).map(|t| ((*name).to_owned(), t)))
         })
+        .transpose()?
         .ok_or_else(|| {
             ResourceError::InvalidManifest(format!(
                 "no fxmanifest.lua or __resource.lua in '{}'",
@@ -998,7 +1037,9 @@ pub fn convert_fxmanifest(
         manifest.scripts.server.retain(|p| !both.contains(p));
         manifest.scripts.client.retain(|p| !both.contains(p));
         for p in both {
-            notes.push(format!("'{p}' is both a client and server script; loading it as shared"));
+            notes.push(format!(
+                "'{p}' is both a client and server script; loading it as shared"
+            ));
             manifest.scripts.shared.push(p);
         }
     }
@@ -1116,7 +1157,11 @@ pub fn convert_fxmanifest(
     // MySQL-style calls get the MySQL.* API in the server VM and database access; shipped `.sql`
     // files are embedded so americasm-mysql creates their tables on the first start.
     let mysql_import = format!("@{MYSQL_BRIDGE_RESOURCE}/lib/MySQL.lua");
-    let sql_files = if lua_runtime { find_sql_files(root_dir, &mut notes) } else { Vec::new() };
+    let sql_files = if lua_runtime {
+        find_sql_files(root_dir, &mut notes)
+    } else {
+        Vec::new()
+    };
     let uses_mysql = deps.iter().any(|d| d == MYSQL_BRIDGE_RESOURCE)
         || !sql_files.is_empty()
         || scripts_reference_mysql(root_dir, &manifest.scripts);
@@ -1142,9 +1187,20 @@ pub fn convert_fxmanifest(
                 "{} imported on the first start through {MYSQL_SCHEMA_SCRIPT} (tables are created, never dropped)",
                 names.join(", ")
             ));
-            generated_files.push((MYSQL_SCHEMA_SCRIPT.to_owned(), mysql_schema_script(&sql_files)));
-            if !manifest.scripts.server.iter().any(|s| s == MYSQL_SCHEMA_SCRIPT) {
-                manifest.scripts.server.insert(0, MYSQL_SCHEMA_SCRIPT.to_owned());
+            generated_files.push((
+                MYSQL_SCHEMA_SCRIPT.to_owned(),
+                mysql_schema_script(&sql_files),
+            ));
+            if !manifest
+                .scripts
+                .server
+                .iter()
+                .any(|s| s == MYSQL_SCHEMA_SCRIPT)
+            {
+                manifest
+                    .scripts
+                    .server
+                    .insert(0, MYSQL_SCHEMA_SCRIPT.to_owned());
             }
         }
     }
@@ -1208,7 +1264,9 @@ pub fn convert_fxmanifest(
     }
 
     // FiveM streams everything under `stream/` without listing it in the manifest.
-    if fs::symlink_metadata(root_dir.join("stream")).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()) {
+    if fs::symlink_metadata(root_dir.join("stream"))
+        .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+    {
         manifest.stream.dirs.push("stream".to_owned());
         manifest.capabilities.stream = true;
         notes.push(
@@ -1224,19 +1282,31 @@ pub fn convert_fxmanifest(
     for d in fx.all(&["data_file"]) {
         let vals: Vec<String> = d.values().cloned().collect();
         let [kind, pattern, ..] = vals.as_slice() else {
-            notes.push(format!("line {}: data_file needs a type and a file", d.line));
+            notes.push(format!(
+                "line {}: data_file needs a type and a file",
+                d.line
+            ));
             continue;
         };
         let kind = kind.trim().to_ascii_uppercase();
-        let paths = expand_entries(std::slice::from_ref(pattern), &mut walk_cache, root_dir, &mut notes)?;
+        let paths = expand_entries(
+            std::slice::from_ref(pattern),
+            &mut walk_cache,
+            root_dir,
+            &mut notes,
+        )?;
         if paths.is_empty() {
-            notes.push(format!("line {}: data_file {kind} '{pattern}' matches no file", d.line));
+            notes.push(format!(
+                "line {}: data_file {kind} '{pattern}' matches no file",
+                d.line
+            ));
         }
         for path in paths {
             let mut vehicles = Vec::new();
             if kind == "VEHICLE_METADATA_FILE" {
                 let full = root_dir.join(&path);
-                let readable = fs::metadata(&full).is_ok_and(|m| m.is_file() && m.len() <= MAX_META_FILE_BYTES);
+                let readable = fs::symlink_metadata(&full)
+                    .is_ok_and(|m| m.is_file() && m.len() <= MAX_META_FILE_BYTES);
                 if let Some(text) = readable.then(|| fs::read_to_string(&full).ok()).flatten() {
                     vehicles = parse_vehicles_meta(&text);
                     vehicles.truncate(MAX_META_VEHICLES.saturating_sub(meta_vehicles));
@@ -1258,9 +1328,20 @@ pub fn convert_fxmanifest(
         }
     }
     if lua_runtime && !data_entries.is_empty() {
-        generated_files.push((DATA_FILES_SCRIPT.to_owned(), data_files_script(&data_entries)));
-        if !manifest.scripts.shared.iter().any(|s| s == DATA_FILES_SCRIPT) {
-            manifest.scripts.shared.insert(0, DATA_FILES_SCRIPT.to_owned());
+        generated_files.push((
+            DATA_FILES_SCRIPT.to_owned(),
+            data_files_script(&data_entries),
+        ));
+        if !manifest
+            .scripts
+            .shared
+            .iter()
+            .any(|s| s == DATA_FILES_SCRIPT)
+        {
+            manifest
+                .scripts
+                .shared
+                .insert(0, DATA_FILES_SCRIPT.to_owned());
         }
     }
 
@@ -1481,7 +1562,10 @@ pub fn render_resource_toml(
     if !manifest.stream.assets.is_empty() || !manifest.stream.dirs.is_empty() {
         out.push_str("\n[stream]\n");
         out.push_str(&format!("dirs = {}\n", toml_array(&manifest.stream.dirs)));
-        out.push_str(&format!("assets = {}\n", toml_array(&manifest.stream.assets)));
+        out.push_str(&format!(
+            "assets = {}\n",
+            toml_array(&manifest.stream.assets)
+        ));
     }
 
     let ex = &manifest.exports;
@@ -1524,6 +1608,10 @@ pub fn import_fxmanifest_dir(
     let conv = convert_fxmanifest_dir(root_dir, resource_name)?;
     for (rel, contents) in &conv.generated_files {
         let path = root_dir.join(rel);
+        // `fs::write` follows symlinks: never let a planted link redirect the write elsewhere.
+        if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(ResourceError::UnsafePath(rel.clone()));
+        }
         fs::write(&path, contents).map_err(|source| ResourceError::Io {
             path: path.display().to_string(),
             source,
@@ -1540,7 +1628,8 @@ pub fn import_fxmanifest_dir(
 /// Returns `true` if `dir` holds a FiveM-style manifest.
 pub fn has_fxmanifest(dir: &Path) -> bool {
     FX_MANIFEST_FILE_NAMES.iter().any(|name| {
-        fs::symlink_metadata(dir.join(name)).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+        fs::symlink_metadata(dir.join(name))
+            .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
     })
 }
 
@@ -1627,5 +1716,54 @@ dependencies { '/server:5848', 'oxmysql' }
         assert!(glob_matches("ui/?.js", "ui/a.js"));
         assert!(!glob_matches("ui/?.js", "ui/ab.js"));
         assert!(glob_matches("HTML/*.CSS", "html/style.css"));
+    }
+
+    #[test]
+    fn sql_walk_stops_entirely_once_the_file_cap_is_hit() {
+        let dir = std::env::temp_dir().join(format!("am_fx_sqlcap_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("sub/x.sql"), "select 1;").unwrap();
+        for i in 0..=MAX_GLOB_WALK_FILES + 5 {
+            fs::write(dir.join(format!("f{i}.txt")), "").unwrap();
+        }
+        let mut notes = Vec::new();
+        assert!(find_sql_files(&dir, &mut notes).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn glob_with_many_double_stars_is_not_exponential() {
+        let pattern = format!("{}x", "**/a/".repeat(24));
+        let path = "a/".repeat(60) + "y";
+        let t = std::time::Instant::now();
+        assert!(!glob_matches(&pattern, &path));
+        assert!(t.elapsed() < std::time::Duration::from_secs(2));
+        assert!(glob_matches("**/a/**/b", "x/a/y/b"));
+    }
+
+    #[test]
+    fn import_refuses_to_write_through_symlinked_generated_file() {
+        let dir = std::env::temp_dir().join(format!("am_fx_symlink_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim.txt");
+        fs::write(&victim, "keep").unwrap();
+        fs::write(
+            dir.join("fxmanifest.lua"),
+            "fx_version 'cerulean'\ndata_file 'VEHICLE_METADATA_FILE' 'v.meta'\n",
+        )
+        .unwrap();
+        fs::write(dir.join("v.meta"), "<modelName>abc</modelName>").unwrap();
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&victim, dir.join(DATA_FILES_SCRIPT)).is_ok();
+        #[cfg(windows)]
+        let linked =
+            std::os::windows::fs::symlink_file(&victim, dir.join(DATA_FILES_SCRIPT)).is_ok();
+        if linked {
+            let _ = import_fxmanifest_dir(&dir, "symres");
+            assert_eq!(fs::read_to_string(&victim).unwrap(), "keep");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

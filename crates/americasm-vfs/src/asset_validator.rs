@@ -244,8 +244,12 @@ fn is_embedded_dxbc_container(bytes: &[u8], idx: usize) -> bool {
         return false;
     }
     let read_u32 = |off: usize| {
-        u32::from_le_bytes([header[off], header[off + 1], header[off + 2], header[off + 3]])
-            as usize
+        u32::from_le_bytes([
+            header[off],
+            header[off + 1],
+            header[off + 2],
+            header[off + 3],
+        ]) as usize
     };
     let version = read_u32(20);
     let total_size = read_u32(24);
@@ -256,7 +260,9 @@ fn is_embedded_dxbc_container(bytes: &[u8], idx: usize) -> bool {
             .checked_mul(4)
             .and_then(|table| table.checked_add(DXBC_HEADER_LEN))
             .is_some_and(|min| total_size >= min)
-        && idx.checked_add(total_size).is_some_and(|end| end <= bytes.len())
+        && idx
+            .checked_add(total_size)
+            .is_some_and(|end| end <= bytes.len())
 }
 
 /// Inspects raw asset bytes and rejects smuggled PE/MZ executables, DXBC/DXIL shader containers,
@@ -498,13 +504,18 @@ pub fn validate_dds_header(
         )));
     }
     if volume && (depth == 0 || depth > MAX_DDS_LAYERS || layers > 1) {
-        return Err(bad(format!("invalid DDS volume depth {depth} / layers {layers}")));
+        return Err(bad(format!(
+            "invalid DDS volume depth {depth} / layers {layers}"
+        )));
     }
     let estimated_vram_bytes = estimate_dds_vram_bytes_3d(width, height, depth, mip_count, format)
         .and_then(|per_layer| per_layer.checked_mul(u64::from(layers)))
         .ok_or_else(|| bad("VRAM footprint calculation overflow".to_owned()))?;
     // The file must actually carry the payload its header claims.
-    if data_offset.checked_add(estimated_vram_bytes).is_none_or(|need| (bytes.len() as u64) < need) {
+    if data_offset
+        .checked_add(estimated_vram_bytes)
+        .is_none_or(|need| (bytes.len() as u64) < need)
+    {
         return Err(bad(format!(
             "payload shorter than header claims ({} bytes, need {} + {estimated_vram_bytes})",
             bytes.len(),
@@ -579,7 +590,8 @@ pub fn estimate_dds_vram_bytes(
     let mut total: u64 = 0;
     let mut w = u64::from(width);
     let mut h = u64::from(height);
-    for _ in 0..mip_count.max(1) {
+    // A u32 dimension has at most 32 mip levels; never loop on an attacker-sized count.
+    for _ in 0..mip_count.clamp(1, 32) {
         let level_bytes = match format.bc_block_bytes() {
             Some(block_bytes) => {
                 let bw = w.div_ceil(4).max(1);
@@ -601,7 +613,10 @@ pub fn estimate_dds_vram_bytes(
 }
 
 /// Validates an OGG (`OggS`) container page header.
-pub fn validate_ogg_header(path: &str, bytes: &[u8]) -> Result<AudioHeaderInfo, AssetValidationError> {
+pub fn validate_ogg_header(
+    path: &str,
+    bytes: &[u8],
+) -> Result<AudioHeaderInfo, AssetValidationError> {
     reject_forbidden_magic(path, bytes)?;
     if bytes.len() < 27 {
         return Err(AssetValidationError::InvalidOggHeader {
@@ -642,7 +657,10 @@ pub fn validate_ogg_header(path: &str, bytes: &[u8]) -> Result<AudioHeaderInfo, 
 }
 
 /// Validates a WAV (`RIFF....WAVE`) container header including `fmt ` and `data` chunks.
-pub fn validate_wav_header(path: &str, bytes: &[u8]) -> Result<AudioHeaderInfo, AssetValidationError> {
+pub fn validate_wav_header(
+    path: &str,
+    bytes: &[u8],
+) -> Result<AudioHeaderInfo, AssetValidationError> {
     reject_forbidden_magic(path, bytes)?;
     if bytes.len() < 44 {
         return Err(AssetValidationError::InvalidWavHeader {
@@ -682,8 +700,7 @@ pub fn validate_wav_header(path: &str, bytes: &[u8]) -> Result<AudioHeaderInfo, 
                 });
             }
             let audio_format = u16::from_le_bytes([bytes[payload_start], bytes[payload_start + 1]]);
-            let channels =
-                u16::from_le_bytes([bytes[payload_start + 2], bytes[payload_start + 3]]);
+            let channels = u16::from_le_bytes([bytes[payload_start + 2], bytes[payload_start + 3]]);
             let sample_rate_hz = u32::from_le_bytes([
                 bytes[payload_start + 4],
                 bytes[payload_start + 5],

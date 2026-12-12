@@ -3,6 +3,7 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use americasm_proto::{DEFAULT_MASTERLIST_PORT, ServerListing, parse_server_listings_json};
@@ -141,32 +142,173 @@ pub fn fetch_masterlist_servers(
     base_url: &str,
     timeout: Duration,
 ) -> Result<Vec<ServerListing>, BrowserError> {
+    match fetch_body(base_url, timeout, None)? {
+        Fetched::Body { body, .. } => parse_listings(&body),
+        Fetched::NotModified => Err(BrowserError::HttpStatus { status: 304 }),
+    }
+}
+
+/// Listings plus whether they came from the on-disk last-good cache because the fetch failed.
+#[derive(Clone, Debug)]
+pub struct MasterlistResult {
+    pub servers: Vec<ServerListing>,
+    pub stale: bool,
+}
+
+/// Like [`fetch_masterlist_servers`], but keeps a last-good copy at `cache_path` (atomic write).
+/// Sends `If-None-Match`/`If-Modified-Since` (plain HTTP only) and uses the cache on 304; on any
+/// fetch/parse failure returns the cached list with `stale = true` if a valid cache exists.
+pub fn fetch_masterlist_servers_cached(
+    base_url: &str,
+    timeout: Duration,
+    cache_path: &Path,
+) -> Result<MasterlistResult, BrowserError> {
+    let cache = load_cache(cache_path);
+    let fresh = |body: &str| parse_listings(body);
+    let cached_ok = |c: &Cache, stale| {
+        fresh(&c.body)
+            .ok()
+            .map(|servers| MasterlistResult { servers, stale })
+    };
+    let validators = cache
+        .as_ref()
+        .map(|c| (c.etag.clone(), c.last_modified.clone()));
+    let fetched = fetch_body(base_url, timeout, validators.as_ref());
+    let err = match fetched {
+        Ok(Fetched::NotModified) => {
+            if let Some(r) = cache.as_ref().and_then(|c| cached_ok(c, false)) {
+                return Ok(r);
+            }
+            BrowserError::HttpStatus { status: 304 }
+        }
+        Ok(Fetched::Body {
+            body,
+            etag,
+            last_modified,
+        }) => match parse_listings(&body) {
+            Ok(servers) => {
+                let _ = save_cache(
+                    cache_path,
+                    &Cache {
+                        etag,
+                        last_modified,
+                        body,
+                    },
+                );
+                return Ok(MasterlistResult {
+                    servers,
+                    stale: false,
+                });
+            }
+            Err(e) => e,
+        },
+        Err(e) => e,
+    };
+    cache.as_ref().and_then(|c| cached_ok(c, true)).ok_or(err)
+}
+
+fn parse_listings(body: &str) -> Result<Vec<ServerListing>, BrowserError> {
+    parse_server_listings_json(body).map_err(|e| BrowserError::MalformedResponse(e.to_owned()))
+}
+
+type Validators = (Option<String>, Option<String>);
+
+enum Fetched {
+    NotModified,
+    Body {
+        body: String,
+        etag: Option<String>,
+        last_modified: Option<String>,
+    },
+}
+
+struct Cache {
+    etag: Option<String>,
+    last_modified: Option<String>,
+    body: String,
+}
+
+/// Cache file: `etag: ..\nlast-modified: ..\n\n<body>`; any malformed/oversized file is ignored.
+fn load_cache(path: &Path) -> Option<Cache> {
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() > (MAX_MASTERLIST_RESPONSE_BYTES + 4096) as u64 {
+        return None;
+    }
+    let text = std::fs::read_to_string(path).ok()?;
+    let (head, body) = text.split_once("\n\n")?;
+    let mut c = Cache {
+        etag: None,
+        last_modified: None,
+        body: body.to_owned(),
+    };
+    for l in head.lines() {
+        if let Some(v) = l.strip_prefix("etag: ") {
+            c.etag = Some(v.to_owned());
+        } else {
+            c.last_modified = Some(l.strip_prefix("last-modified: ")?.to_owned());
+        }
+    }
+    Some(c)
+}
+
+fn save_cache(path: &Path, c: &Cache) -> std::io::Result<()> {
+    if c.body.len() > MAX_MASTERLIST_RESPONSE_BYTES {
+        return Ok(());
+    }
+    let mut out = String::new();
+    if let Some(v) = &c.etag {
+        out += &format!("etag: {v}\n");
+    }
+    if let Some(v) = &c.last_modified {
+        out += &format!("last-modified: {v}\n");
+    }
+    out += "\n";
+    out += &c.body;
+    if let Some(p) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(p)?;
+    }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".tmp.{}", std::process::id()));
+    let tmp = std::path::PathBuf::from(tmp);
+    let res = std::fs::write(&tmp, out).and_then(|()| {
+        // Windows rename fails if target exists on some setups; remove first as a fallback.
+        std::fs::rename(&tmp, path).or_else(|_| {
+            let _ = std::fs::remove_file(path);
+            std::fs::rename(&tmp, path)
+        })
+    });
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
+fn fetch_body(
+    base_url: &str,
+    timeout: Duration,
+    validators: Option<&Validators>,
+) -> Result<Fetched, BrowserError> {
     let endpoint = parse_masterlist_base_url(base_url)?;
     let primary_path = endpoint.servers_path();
-
-    let body = if endpoint.https {
-        match fetch_https_body(&endpoint, &primary_path, timeout) {
-            Ok(b) => b,
-            Err(BrowserError::HttpStatus { status: 404 })
-                if endpoint.base_path.trim_matches('/').is_empty() =>
-            {
-                fetch_https_body(&endpoint, "/api/v1/servers", timeout)?
-            }
-            Err(e) => return Err(e),
-        }
-    } else {
-        match fetch_http_body(&endpoint, &primary_path, base_url, timeout) {
-            Ok(b) => b,
-            Err(BrowserError::HttpStatus { status: 404 })
-                if endpoint.base_path.trim_matches('/').is_empty() =>
-            {
-                fetch_http_body(&endpoint, "/api/v1/servers", base_url, timeout)?
-            }
-            Err(e) => return Err(e),
+    let get = |path: &str| -> Result<Fetched, BrowserError> {
+        if endpoint.https {
+            fetch_https_body(&endpoint, path, timeout).map(|body| Fetched::Body {
+                body,
+                etag: None,
+                last_modified: None,
+            })
+        } else {
+            fetch_http_body(&endpoint, path, base_url, timeout, validators)
         }
     };
-
-    parse_server_listings_json(&body).map_err(|e| BrowserError::MalformedResponse(e.to_owned()))
+    match get(&primary_path) {
+        Err(BrowserError::HttpStatus { status: 404 })
+            if endpoint.base_path.trim_matches('/').is_empty() =>
+        {
+            get("/api/v1/servers")
+        }
+        r => r,
+    }
 }
 
 fn fetch_http_body(
@@ -174,7 +316,8 @@ fn fetch_http_body(
     path: &str,
     orig_url: &str,
     timeout: Duration,
-) -> Result<String, BrowserError> {
+    validators: Option<&Validators>,
+) -> Result<Fetched, BrowserError> {
     let host_port = endpoint.host_port();
     let addr = host_port
         .to_socket_addrs()?
@@ -185,8 +328,20 @@ fn fetch_http_body(
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
 
+    // HTTP/1.0: a server must not answer with `Transfer-Encoding: chunked`, whose framing this
+    // reader does not strip (it would corrupt the JSON body).
+    let mut cond = String::new();
+    if let Some((etag, lm)) = validators {
+        // Header values come from a previous response line, so they contain no CR/LF.
+        if let Some(v) = etag {
+            cond += &format!("If-None-Match: {v}\r\n");
+        }
+        if let Some(v) = lm {
+            cond += &format!("If-Modified-Since: {v}\r\n");
+        }
+    }
     let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host_port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+        "GET {path} HTTP/1.0\r\nHost: {host_port}\r\nAccept: application/json\r\n{cond}Connection: close\r\n\r\n"
     );
     stream.write_all(req.as_bytes())?;
     stream.flush()?;
@@ -228,12 +383,27 @@ fn fetch_http_body(
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|s| s.parse::<u16>().ok())
         .ok_or_else(|| BrowserError::MalformedResponse("missing HTTP status code".to_owned()))?;
+    if status == 304 && validators.is_some() {
+        return Ok(Fetched::NotModified);
+    }
     if status != 200 {
         return Err(BrowserError::HttpStatus { status });
     }
-
-    String::from_utf8(raw[split + 4..].to_vec())
-        .map_err(|_| BrowserError::MalformedResponse("non-UTF8 JSON body".to_owned()))
+    let hdr = |name: &str| {
+        header_str.lines().skip(1).find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.trim()
+                .eq_ignore_ascii_case(name)
+                .then(|| v.trim().to_owned())
+        })
+    };
+    let body = String::from_utf8(raw[split + 4..].to_vec())
+        .map_err(|_| BrowserError::MalformedResponse("non-UTF8 JSON body".to_owned()))?;
+    Ok(Fetched::Body {
+        body,
+        etag: hdr("etag"),
+        last_modified: hdr("last-modified"),
+    })
 }
 
 /// Maps Windows WinHTTP error codes (`12000..=12199`) to concise human-readable messages

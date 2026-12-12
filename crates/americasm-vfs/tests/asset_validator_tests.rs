@@ -1,8 +1,8 @@
 //! Track V3.3 — VFS v2 Safe Asset Header & VRAM Budget Validator tests.
 
 use americasm_vfs::{
-    AssetBudgetConfig, AssetValidationError, AudioHeaderInfo, DdsFormat,
-    ResourceVramBudgetTracker, TextureUsage, validate_asset_path, validate_stream_asset,
+    AssetBudgetConfig, AssetValidationError, AudioHeaderInfo, DdsFormat, ResourceVramBudgetTracker,
+    TextureUsage, validate_asset_path, validate_stream_asset,
 };
 
 fn build_dds_fourcc(width: u32, height: u32, mips: u32, fourcc: &[u8; 4]) -> Vec<u8> {
@@ -306,7 +306,10 @@ fn dds_estimate_counts_array_cubemap_volume_and_requires_full_payload() {
     let mut poc = build_dds_dx10(4096, 4096, 1, 98);
     poc[132..136].copy_from_slice(&3u32.to_le_bytes());
     poc[140..144].copy_from_slice(&65535u32.to_le_bytes());
-    assert!(matches!(est("stream/a.dds", &poc), Err(AssetValidationError::InvalidDdsHeader { .. })));
+    assert!(matches!(
+        est("stream/a.dds", &poc),
+        Err(AssetValidationError::InvalidDdsHeader { .. })
+    ));
 
     // DX10 array of 4 with full payload: estimate is 4x one slice.
     let mut arr = build_dds_dx10(1024, 1024, 1, 98);
@@ -360,4 +363,14 @@ fn magic_scan_covers_whole_file_and_ignores_bare_dxbc_bytes() {
             ..
         })
     ));
+}
+
+#[test]
+fn estimate_dds_vram_bytes_does_not_loop_on_absurd_mip_counts() {
+    use americasm_vfs::{DdsFormat, estimate_dds_vram_bytes};
+    let fmt = DdsFormat::Uncompressed { bytes_per_pixel: 4 };
+    let t = std::time::Instant::now();
+    let huge = estimate_dds_vram_bytes(256, 256, u32::MAX, fmt);
+    assert!(t.elapsed() < std::time::Duration::from_secs(1));
+    assert_eq!(huge, estimate_dds_vram_bytes(256, 256, 32, fmt));
 }

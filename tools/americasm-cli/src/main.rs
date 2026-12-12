@@ -45,6 +45,11 @@ enum Commands {
         #[arg(long)]
         resources_dir: Option<PathBuf>,
     },
+    /// Offline health checks for a server directory (limits, symlinks, duplicates, dependency graph, globs).
+    Doctor {
+        /// Server directory (uses `<dir>/resources` when present) or a resources directory.
+        server_dir: PathBuf,
+    },
     /// Convert FiveM-style fxmanifest.lua / __resource.lua resources into resource.toml.
     ImportFivem {
         /// A resource folder, or a resources folder (`[category]` folders are scanned too).
@@ -168,6 +173,18 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Commands::Doctor { server_dir } => {
+            let findings = americasm_cli::run_doctor(&server_dir);
+            for f in &findings {
+                println!("{f}");
+            }
+            if americasm_cli::has_errors(&findings) {
+                ExitCode::FAILURE
+            } else {
+                println!("OK: no errors found");
+                ExitCode::SUCCESS
+            }
+        }
         Commands::Validate {
             path,
             resources_dir,

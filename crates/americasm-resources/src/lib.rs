@@ -17,7 +17,9 @@ pub use fxmanifest::{
     FxConversion, FxManifest, convert_fxmanifest_dir, has_fxmanifest, import_fxmanifest_dir,
     parse_fxmanifest, render_resource_toml,
 };
+pub use fxmanifest::MAX_MANIFEST_BYTES as MAX_FXMANIFEST_BYTES;
 pub use graph::resolve_start_order;
+pub use manifest::MAX_MANIFEST_BYTES as MAX_RESOURCE_TOML_BYTES;
 pub use index::{FileKind, IndexedFile, ManifestDiff, ResourceBundle, ResourceCatalog};
 pub use manifest::{
     CURRENT_API_VERSION, CapabilitiesManifest, DEFAULT_API_VERSION, DependencySpec,

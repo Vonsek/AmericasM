@@ -40,9 +40,9 @@ pub use security::{
     MAX_NUI_MESSAGE_BYTES, NUI_REFERRER_POLICY, NUI_X_CONTENT_TYPE_OPTIONS, STRICT_NUI_CSP,
     STRICT_NUI_FRAME_CSP, STRICT_NUI_HOST_CSP, STRICT_SVG_NUI_CSP, VIRTUAL_HOST_ORIGIN,
     VIRTUAL_HOST_PREFIX, VIRTUAL_HOST_SHELL_CSS_URL, VIRTUAL_HOST_SHELL_JS_URL,
-    VIRTUAL_HOST_SHELL_URL, audit_nui_asset_csp, audit_nui_asset_csp_for, contains_css_gradient, is_first_party_resource,
-    contains_xss_or_unsafe_script, mime_type_for_path, validate_callback_name,
-    validate_nui_json_payload, validate_nui_origin, validate_nui_url,
+    VIRTUAL_HOST_SHELL_URL, audit_nui_asset_csp, audit_nui_asset_csp_for, contains_css_gradient,
+    contains_xss_or_unsafe_script, is_first_party_resource, mime_type_for_path,
+    validate_callback_name, validate_nui_json_payload, validate_nui_origin, validate_nui_url,
 };
 pub use webview2::{
     AssetResolver, EdgeWebViewRuntime, MAX_RAW_INPUT_DEVICES, NuiCallbackRequest, NuiHostCmd,
@@ -176,7 +176,8 @@ pub struct NuiManager {
     rp_policy: RpUiPolicyState,
     active_url: Option<String>,
     mounted_frames: BTreeMap<String, MountedNuiFrame>,
-    callbacks: HashMap<String, (Option<String>, NuiCallbackFn)>,
+    /// Keyed by (owning resource or `None` for host, callback name).
+    callbacks: HashMap<(Option<String>, String), NuiCallbackFn>,
     outbound_messages: VecDeque<String>,
     outbound_resource_messages: VecDeque<(String, String)>,
     inbound_queue: VecDeque<NuiCallbackRequest>,
@@ -448,7 +449,11 @@ impl NuiManager {
     /// Returns all currently mounted frames sorted deterministically by `(z_index, resource)`.
     pub fn mounted_frames(&self) -> Vec<MountedNuiFrame> {
         let mut frames: Vec<MountedNuiFrame> = self.mounted_frames.values().cloned().collect();
-        frames.sort_by(|a, b| a.z_index.cmp(&b.z_index).then_with(|| a.resource.cmp(&b.resource)));
+        frames.sort_by(|a, b| {
+            a.z_index
+                .cmp(&b.z_index)
+                .then_with(|| a.resource.cmp(&b.resource))
+        });
         frames
     }
 
@@ -467,7 +472,7 @@ impl NuiManager {
     pub fn unregister_resource(&mut self, resource: &str) -> bool {
         let _ = self.unmount_frame(resource);
         self.callbacks
-            .retain(|_, (owner, _)| owner.as_deref() != Some(resource));
+            .retain(|(owner, _), _| owner.as_deref() != Some(resource));
         if self.focus_owner.as_deref() == Some(resource) {
             self.focus.has_focus = false;
             self.focus.has_cursor = false;
@@ -774,7 +779,7 @@ impl NuiManager {
     {
         validate_callback_name(name)?;
         self.callbacks
-            .insert(name.to_owned(), (None, Arc::new(handler)));
+            .insert((None, name.to_owned()), Arc::new(handler));
         Ok(())
     }
 
@@ -789,9 +794,27 @@ impl NuiManager {
         F: Fn(&str) -> Result<String, NuiError> + Send + Sync + 'static,
     {
         validate_callback_name(name)?;
+        // A resource script must never replace a host-owned callback (e.g. `character:create`):
+        // it would receive and answer the host UI's privileged requests.
+        if self.callbacks.contains_key(&(None, name.to_owned())) {
+            return Err(NuiError::RpPolicyDenied(format!(
+                "NUI callback '{name}' is reserved by the host"
+            )));
+        }
+        if self
+            .callbacks
+            .keys()
+            .any(|(o, n)| n == name && o.as_deref().is_some_and(|o| o != resource))
+        {
+            tracing::warn!(
+                resource,
+                callback = name,
+                "NUI callback name already registered by another resource; views dispatch to their own resource's callback first"
+            );
+        }
         self.callbacks.insert(
-            name.to_owned(),
-            (Some(resource.to_owned()), Arc::new(handler)),
+            (Some(resource.to_owned()), name.to_owned()),
+            Arc::new(handler),
         );
         Ok(())
     }
@@ -799,6 +822,18 @@ impl NuiManager {
     /// Validates origin + payload + XSS rules and invokes a registered NUI callback.
     pub fn dispatch_incoming_callback(
         &self,
+        origin: &str,
+        callback_name: &str,
+        payload_json: &str,
+    ) -> Result<String, NuiError> {
+        self.dispatch_incoming_callback_from(None, origin, callback_name, payload_json)
+    }
+
+    /// Like [`Self::dispatch_incoming_callback`], for a view owned by `view_resource`:
+    /// that resource's callback wins, then the host/shared entry (FiveM compatibility).
+    pub fn dispatch_incoming_callback_from(
+        &self,
+        view_resource: Option<&str>,
         origin: &str,
         callback_name: &str,
         payload_json: &str,
@@ -836,9 +871,20 @@ impl NuiManager {
             ));
         }
 
-        let (_, handler) = self
-            .callbacks
-            .get(callback_name)
+        let handler = view_resource
+            .and_then(|r| {
+                self.callbacks
+                    .get(&(Some(r.to_owned()), callback_name.to_owned()))
+            })
+            .or_else(|| self.callbacks.get(&(None, callback_name.to_owned())))
+            // Shared fallback: any resource's callback of that name (lowest owner, deterministic).
+            .or_else(|| {
+                self.callbacks
+                    .iter()
+                    .filter(|((_, n), _)| n == callback_name)
+                    .min_by(|a, b| a.0.0.cmp(&b.0.0))
+                    .map(|(_, h)| h)
+            })
             .ok_or_else(|| NuiError::UnknownCallback(callback_name.to_owned()))?;
         let reply = handler(payload_json)?;
         validate_nui_json_payload(&reply)?;

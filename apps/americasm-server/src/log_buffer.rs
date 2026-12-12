@@ -58,7 +58,7 @@ impl LogRingBuffer {
         }
         let lvl = truncate_utf8(level.trim(), 16).to_ascii_uppercase();
         let tgt = truncate_utf8(target.trim(), 64).to_owned();
-        let mut guard = self.inner.lock().expect("log ring lock");
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.next_seq = guard.next_seq.saturating_add(1).max(1);
         let seq = guard.next_seq;
         if guard.entries.len() >= MAX_LOG_RING_ENTRIES {
@@ -84,34 +84,92 @@ impl LogRingBuffer {
 
     /// Returns the most recent monotonic sequence number recorded (`0` if empty).
     pub fn latest_seq(&self) -> u64 {
-        self.inner.lock().expect("log ring lock").next_seq
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .next_seq
     }
 
     /// Returns `(latest_seq, entries)` for all entries with `entry.seq > since`, capped at `limit`.
     /// When `since == 0`, returns the most recent `limit` entries in chronological order.
     pub fn tail_since(&self, since: u64, limit: usize) -> (u64, Vec<LogEntry>) {
-        let cap = limit.clamp(1, MAX_LOG_RING_ENTRIES);
-        let guard = self.inner.lock().expect("log ring lock");
-        let latest = guard.next_seq;
-        let entries = if since == 0 {
-            let skip = guard.entries.len().saturating_sub(cap);
-            guard.entries.iter().skip(skip).cloned().collect()
-        } else {
-            guard
-                .entries
-                .iter()
-                .filter(|e| e.seq > since)
-                .take(cap)
-                .cloned()
-                .collect()
-        };
+        let (latest, entries, _) = self.page(since, 0, limit, "", "");
         (latest, entries)
     }
 
-    /// Serializes `(latest_seq, entries)` into a compact JSON response for `GET /v1/logs`.
-    pub fn to_json_since(&self, since: u64, limit: usize) -> String {
-        let (latest_seq, entries) = self.tail_since(since, limit);
-        let mut out = format!(r#"{{"latest_seq":{latest_seq},"entries":["#);
+    /// Filtered page `(latest_seq, entries, has_more)`. `before > 0` returns the newest `limit`
+    /// entries older than that seq (for "load older"); otherwise as [`Self::tail_since`].
+    /// `level` matches exactly (case-insensitive) and `target` as a case-insensitive substring;
+    /// empty means any. `has_more` is true when matching entries older than the page remain.
+    pub fn page(
+        &self,
+        since: u64,
+        before: u64,
+        limit: usize,
+        level: &str,
+        target: &str,
+    ) -> (u64, Vec<LogEntry>, bool) {
+        let cap = limit.clamp(1, MAX_LOG_RING_ENTRIES);
+        let target = target.to_ascii_lowercase();
+        let ok = |e: &&LogEntry| {
+            (level.is_empty() || e.level.eq_ignore_ascii_case(level))
+                && (target.is_empty() || e.target.to_ascii_lowercase().contains(&target))
+        };
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut latest = guard.next_seq;
+        let entries: Vec<LogEntry> = if since == 0 || before > 0 {
+            let upper = if before > 0 { before } else { u64::MAX };
+            let mut v: Vec<LogEntry> = guard
+                .entries
+                .iter()
+                .rev()
+                .filter(|e| e.seq < upper)
+                .filter(ok)
+                .take(cap)
+                .cloned()
+                .collect();
+            v.reverse();
+            v
+        } else {
+            let page: Vec<LogEntry> = guard
+                .entries
+                .iter()
+                .filter(|e| e.seq > since)
+                .filter(ok)
+                .take(cap)
+                .cloned()
+                .collect();
+            // Page cut short: hand back the last returned seq as the cursor, so a client that
+            // continues from `latest_seq` never skips the entries after this page.
+            if let Some(last) = page.last()
+                && page.len() == cap
+                && last.seq < latest
+            {
+                latest = last.seq;
+            }
+            page
+        };
+        let has_more = entries.first().is_some_and(|f| {
+            guard
+                .entries
+                .iter()
+                .filter(|e| e.seq < f.seq)
+                .any(|e| ok(&e))
+        });
+        (latest, entries, has_more)
+    }
+
+    /// Serializes a filtered page into a compact JSON response for `GET /v1/logs`.
+    pub fn to_json_page(
+        &self,
+        since: u64,
+        before: u64,
+        limit: usize,
+        level: &str,
+        target: &str,
+    ) -> String {
+        let (latest_seq, entries, has_more) = self.page(since, before, limit, level, target);
+        let mut out = format!(r#"{{"latest_seq":{latest_seq},"has_more":{has_more},"entries":["#);
         for (i, e) in entries.iter().enumerate() {
             if i > 0 {
                 out.push(',');
@@ -127,6 +185,11 @@ impl LogRingBuffer {
         }
         out.push_str("]}");
         out
+    }
+
+    /// Serializes `(latest_seq, entries)` into a compact JSON response for `GET /v1/logs`.
+    pub fn to_json_since(&self, since: u64, limit: usize) -> String {
+        self.to_json_page(since, 0, limit, "", "")
     }
 }
 
@@ -236,9 +299,44 @@ mod tests {
         assert_eq!(latest2, latest);
         assert_eq!(delta.len(), 3);
         assert_eq!(delta[0].seq, latest - 2);
+        // A page smaller than the backlog: the cursor stops at its last entry, nothing skipped.
+        let (cursor, page) = ring.tail_since(latest - 10, 4);
+        assert_eq!(page.len(), 4);
+        assert_eq!(cursor, latest - 6);
+        let (cursor2, rest) = ring.tail_since(cursor, 50);
+        assert_eq!(rest.len(), 6);
+        assert_eq!(cursor2, latest);
         assert!(
             ring.to_json_since(latest - 1, 10)
                 .contains("\"latest_seq\":")
+        );
+    }
+
+    #[test]
+    fn older_pages_and_filters() {
+        let ring = LogRingBuffer::new();
+        for i in 1..=10u32 {
+            let (lvl, tgt) = if i % 2 == 0 {
+                ("WARN", "res::alpha")
+            } else {
+                ("INFO", "server")
+            };
+            ring.push(lvl, tgt, format!("m{i}"));
+        }
+        let (_, p1, more1) = ring.page(0, 0, 3, "", "");
+        assert_eq!(p1.iter().map(|e| e.seq).collect::<Vec<_>>(), [8, 9, 10]);
+        assert!(more1);
+        let (_, p2, more2) = ring.page(0, 8, 10, "", "");
+        assert_eq!(p2.len(), 7);
+        assert!(!more2);
+        let (_, w, more_w) = ring.page(0, 0, 2, "warn", "");
+        assert_eq!(w.iter().map(|e| e.seq).collect::<Vec<_>>(), [8, 10]);
+        assert!(more_w);
+        let (_, t, _) = ring.page(0, 0, 50, "", "ALPHA");
+        assert_eq!(t.len(), 5);
+        assert!(
+            ring.to_json_page(0, 0, 3, "", "")
+                .contains("\"has_more\":true")
         );
     }
 }

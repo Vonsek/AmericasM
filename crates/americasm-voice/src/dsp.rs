@@ -449,6 +449,12 @@ impl SpatialVoiceMixer {
         }
     }
 
+    /// Number of speakers with live ITD/occlusion filter state.
+    #[cfg(test)]
+    pub(crate) fn tracked_speakers(&self) -> usize {
+        self.itd_lines.len().max(self.occlusion_filters.len())
+    }
+
     /// Clears all per-player state for a disconnected speaker.
     pub fn remove_player(&mut self, player_id: PlayerId) {
         self.itd_lines.remove(&player_id);
@@ -527,7 +533,8 @@ impl SpatialVoiceMixer {
 
         // Subtle ITD approximation: human interaural radius ~0.0875 m, speed of sound 343 m/s
         // max ITD ~0.65 ms (~31 samples at 48 kHz).
-        let max_itd_samples = (0.00065 * self.sample_rate_hz).min((MAX_ITD_DELAY_SAMPLES - 1) as f32);
+        let max_itd_samples =
+            (0.00065 * self.sample_rate_hz).min((MAX_ITD_DELAY_SAMPLES - 1) as f32);
         let itd_samples = (pan.abs() * max_itd_samples).round() as usize;
         let (left_delay_samples, right_delay_samples) = if pan > 0.0 {
             // Source on right -> left ear receives delayed wavefront.
@@ -796,11 +803,7 @@ impl RadioDspProcessor {
     /// whenever any higher-priority channel has RMS above `active_rms_threshold`, all
     /// lower-priority channels are smoothly ducked toward `duck_gain`, then the combined
     /// radio bus is processed through the 300–3400 Hz radio DSP chain.
-    pub fn mix_priority_channels(
-        &mut self,
-        channels: &[RadioChannelInput<'_>],
-        out: &mut [f32],
-    ) {
+    pub fn mix_priority_channels(&mut self, channels: &[RadioChannelInput<'_>], out: &mut [f32]) {
         out.fill(0.0);
         if channels.is_empty() || out.is_empty() {
             return;

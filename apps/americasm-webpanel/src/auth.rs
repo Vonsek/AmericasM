@@ -166,6 +166,22 @@ fn evict_for_capacity(
     }
 }
 
+/// Rate-limit key for `ip`: IPv6 clients are bucketed by `/64` (the smallest allocation a single
+/// subscriber gets), because an attacker owning one `/64` can otherwise rotate through 2^64
+/// source addresses and get a fresh failed-auth budget for each. IPv4-mapped IPv6 maps to IPv4.
+fn bucket_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => {
+                let s = v6.segments();
+                IpAddr::V6(std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+            }
+        },
+        v4 => v4,
+    }
+}
+
 /// Manages constant-time Bearer token validation, HttpOnly session cookies, and IP rate limits.
 pub struct AuthManager {
     token_hash: [u8; 32],
@@ -198,6 +214,7 @@ impl AuthManager {
     /// Checks general per-IP request rate limit (burst 60, 20 req/s), failing closed if all
     /// `max_tracked_ips` slots are actively throttled (`SEC-26`).
     pub fn allow_ip(&mut self, ip: IpAddr, now: Instant) -> bool {
+        let ip = bucket_ip(ip);
         if !self.api_buckets.contains_key(&ip)
             && !evict_for_capacity(
                 &mut self.api_buckets,
@@ -218,6 +235,7 @@ impl AuthManager {
     /// Returns `false` if `ip` has already exhausted its failed-authentication budget (`0.5/s`, burst `5`)
     /// or if the auth-throttle table is saturated with actively throttled IPs (`SEC-26`).
     pub fn can_attempt_auth(&mut self, ip: IpAddr, now: Instant) -> bool {
+        let ip = bucket_ip(ip);
         match self.auth_fail_buckets.get_mut(&ip) {
             Some(bucket) => bucket.has_tokens(1.0, now),
             None => evict_for_capacity(
@@ -233,6 +251,7 @@ impl AuthManager {
     ///
     /// Returns `true` if within the failure burst (`401`), or `false` if throttled (`429`).
     pub fn record_auth_failure(&mut self, ip: IpAddr, now: Instant) -> bool {
+        let ip = bucket_ip(ip);
         if !self.auth_fail_buckets.contains_key(&ip)
             && !evict_for_capacity(
                 &mut self.auth_fail_buckets,
@@ -443,6 +462,30 @@ mod tests {
             !auth.can_attempt_auth(attacker, t_attack + Duration::from_millis(10)),
             "flooding decoy IPs must NEVER flush active throttled attacker bucket"
         );
+    }
+
+    #[test]
+    fn ipv6_addresses_in_one_64_share_the_failed_auth_budget() {
+        let t0 = Instant::now();
+        let mut auth = AuthManager::new("secret");
+        // Rotating the low 64 bits must not hand out a fresh budget per address.
+        for i in 0..AUTH_FAIL_BURST as u16 {
+            let ip: IpAddr = format!("2001:db8:1:2::{:x}", i + 1).parse().unwrap();
+            assert!(auth.record_auth_failure(ip, t0));
+        }
+        let next: IpAddr = "2001:db8:1:2:dead:beef::9".parse().unwrap();
+        assert!(!auth.can_attempt_auth(next, t0));
+        assert!(!auth.record_auth_failure(next, t0));
+        // A different /64 is independent.
+        let other: IpAddr = "2001:db8:1:3::1".parse().unwrap();
+        assert!(auth.can_attempt_auth(other, t0));
+        // IPv4-mapped addresses share the IPv4 bucket.
+        let v4: IpAddr = "198.51.100.7".parse().unwrap();
+        let mapped: IpAddr = "::ffff:198.51.100.7".parse().unwrap();
+        for _ in 0..AUTH_FAIL_BURST as u16 {
+            assert!(auth.record_auth_failure(v4, t0));
+        }
+        assert!(!auth.can_attempt_auth(mapped, t0));
     }
 
     #[test]
