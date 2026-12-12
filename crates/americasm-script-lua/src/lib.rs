@@ -1335,6 +1335,11 @@ impl LuaScriptRuntime {
         br.bag_cache.retain(|_, map| !map.is_empty());
     }
 
+    /// Updates the cached server-authoritative player health read by `GetPlayerHealth(id)`.
+    pub fn sync_player_healths(&self, healths: HashMap<PlayerId, f32>) {
+        self.bridge.lock().expect("bridge lock").player_healths = healths;
+    }
+
     /// Updates cached player routing buckets for synchronous `GetPlayerRoutingBucket` reads.
     pub fn sync_routing_buckets(&self, buckets: HashMap<PlayerId, u32>) {
         self.bridge.lock_recover().player_buckets = buckets;

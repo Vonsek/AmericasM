@@ -40,6 +40,10 @@ const MAX_WRITE_BATCH: usize = 64;
 
 /// Tight budget for synchronous Lua `DbQuery` / `DbExecute` calls on the server tick thread (`<= 25 ms`).
 pub const LUA_DB_TIMEOUT: Duration = Duration::from_millis(25);
+/// Budget for one Lua `DbExecute` write. A write that runs out of time is a refused purchase
+/// or a lost save, so writes get the same room as KVP writes: a busy or slow disk costs one longer
+/// tick instead of a script error. Reads keep the tight [`LUA_DB_TIMEOUT`].
+pub const LUA_DB_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
 /// Budget for one resource KVP call (`GetResourceKvp*`, `SetResourceKvp*`, `DeleteResourceKvp`,
 /// key listing). These are single-row reads and writes that resources make mostly while they
 /// load, and a KVP write that runs out of time is a lost save, so they get more room than a
@@ -170,7 +174,16 @@ pub fn backup_sqlite_database_named(
     conn.execute("VACUUM INTO ?1", params![dest_str])
         .map_err(|e| format!("SQLite VACUUM INTO backup failed: {e}"))?;
 
-    Ok(dest_path)
+    Ok(without_verbatim_prefix(dest_path))
+}
+
+/// `canonicalize` on Windows gives `\\?\C:\...`; admins see this path in the console, the web
+/// panel and `POST /v1/backup`, so give it back in the usual `C:\...` form.
+fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
+    match path.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        Some(rest) if !rest.starts_with("UNC\\") => PathBuf::from(rest),
+        _ => path,
+    }
 }
 
 /// Persisted world vehicle record stored in SQLite WAL (`world_vehicles`) so synced & parked
@@ -554,7 +567,7 @@ impl ServerDbHandle {
                     resource: resource.to_owned(),
                     steps,
                     reply: reply_tx,
-                    deadline: Instant::now() + LUA_DB_TIMEOUT,
+                    deadline: Instant::now() + LUA_DB_WRITE_TIMEOUT,
                 })
                 .map_err(|e| match e {
                     mpsc::TrySendError::Full(_) => {
@@ -565,7 +578,7 @@ impl ServerDbHandle {
                     }
                 })?;
         }
-        match reply_rx.recv_timeout(LUA_DB_TIMEOUT) {
+        match reply_rx.recv_timeout(LUA_DB_WRITE_TIMEOUT) {
             Ok(res) => res,
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 self.inner.lua_interrupt.interrupt();
@@ -601,7 +614,7 @@ impl ServerDbHandle {
                     sql: sql.to_owned(),
                     params: params.to_vec(),
                     reply: reply_tx,
-                    deadline: Instant::now() + LUA_DB_TIMEOUT,
+                    deadline: Instant::now() + LUA_DB_WRITE_TIMEOUT,
                 })
                 .map_err(|e| match e {
                     mpsc::TrySendError::Full(_) => {
@@ -612,15 +625,25 @@ impl ServerDbHandle {
                     }
                 })?;
         }
-        match reply_rx.recv_timeout(LUA_DB_TIMEOUT) {
+        match reply_rx.recv_timeout(LUA_DB_WRITE_TIMEOUT) {
             Ok(res) => res,
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                // Interrupt ONLY the dedicated Lua connection — NEVER the authoritative persistence writer!
+                // Interrupt ONLY the dedicated Lua connection — NEVER the authoritative persistence
+                // writer. The write may still have committed (or be committing), so wait for its
+                // real outcome: reporting a committed write as failed makes a script refund a
+                // purchase whose item was stored.
                 self.inner.lua_interrupt.interrupt();
-                Err(format!(
-                    "DbExecute exceeded {} ms tick budget and was aborted",
-                    LUA_DB_TIMEOUT.as_millis()
-                ))
+                match reply_rx.recv_timeout(FLUSH_DB_TIMEOUT) {
+                    Ok(Ok(done)) => Ok(done),
+                    Ok(Err(e)) => Err(format!(
+                        "DbExecute exceeded {} ms tick budget and was aborted ({e})",
+                        LUA_DB_WRITE_TIMEOUT.as_millis()
+                    )),
+                    Err(_) => Err(
+                        "DbExecute outcome unknown: the Lua SQLite worker did not answer"
+                            .to_owned(),
+                    ),
+                }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 Err("DbExecute failed: Lua SQLite WAL worker disconnected".to_owned())

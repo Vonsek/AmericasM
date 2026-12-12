@@ -52,7 +52,6 @@ use americasm_proto::{
 use americasm_proto::{
     EVENT_VEHICLE_REMOVED, MAX_VEHICLES_REMOVED_PER_EVENT, encode_vehicle_removed,
 };
-use americasm_script_lua::sandbox::LuaSandboxConfig;
 use americasm_scripting::{
     CapabilityPolicy, DeferralAction, DeferralKind, EVENT_RPC_REQUEST, EVENT_RPC_RESPONSE,
     EconomyBridge, MAX_RPC_INFLIGHT_PER_PLAYER, MAX_RPC_REQUESTS_PER_SEC, OutboundEvent,
@@ -2559,7 +2558,7 @@ impl Server {
             db.as_ref().map(ServerDb::handle),
         ));
         let mut resource_mgr =
-            ResourceManager::new(&config.resources_dir, LuaSandboxConfig::default());
+            ResourceManager::new(&config.resources_dir, config.lua_sandbox);
         resource_mgr.set_signed_resource_policy(
             config.require_signed_resources,
             &config.resource_signing_pubkeys,
@@ -4283,7 +4282,13 @@ impl Server {
                     && let Ok(v) = vis_str.parse::<ServerVisibility>()
                 {
                     self.config.visibility = v;
-                    self.config.whitelist_only = v == ServerVisibility::PublicWhitelisted;
+                    // Visibility decides listing; the whitelist decides who may join. A change of
+                    // listing never opens a whitelisted server: only "public-whitelisted" turns
+                    // the whitelist on, everything else keeps it as it was. The current value is
+                    // still written so a restart reads back the same access rule.
+                    if v == ServerVisibility::PublicWhitelisted {
+                        self.config.whitelist_only = true;
+                    }
                     toml_updates.push(("visibility", &["visibility"][..], format!("\"{v}\"")));
                     toml_updates.push((
                         "visibility",
@@ -4675,6 +4680,14 @@ impl Server {
             .filter(|c| !c.federated_identities.is_empty())
             .map(|c| (c.player_id, c.federated_identities.clone()))
             .collect();
+        // Server Lua reads health from here (`GetPlayerHealth(id)`); without it the value was
+        // only ever what a script itself last set, so a heal or a check saw no health at all.
+        let healths: HashMap<PlayerId, f32> = self
+            .clients
+            .values()
+            .map(|c| (c.player_id, self.lag_comp.health(c.player_id)))
+            .collect();
+        self.resource_mgr.sync_player_healths(healths);
         let shop_zones = self.character_store.shop_zones().to_vec();
         self.resource_mgr.sync_player_identities(identities);
         self.resource_mgr
@@ -14360,6 +14373,46 @@ fn player_facing_disconnect_reason(reason: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// The setup wizard's visibility edit must never turn the whitelist off: "private" only
+    /// unlists the server, it does not let strangers in.
+    #[test]
+    fn setup_visibility_change_keeps_whitelist() {
+        use super::{Server, ServerConfig};
+        use crate::admin_http::{AdminApiRequest, SetupWizardPatch};
+        let mut server = Server::bind(ServerConfig {
+            bind: "127.0.0.1:0".to_owned(),
+            whitelist_only: true,
+            ..ServerConfig::default()
+        })
+        .expect("bind server");
+        for (vis, want) in [
+            ("private", true),
+            ("public", true),
+            ("private", true),
+            ("public-whitelisted", true),
+            ("private", true),
+        ] {
+            let (status, body) = server.handle_admin_api_request(AdminApiRequest::SaveSetup {
+                patch: SetupWizardPatch {
+                    visibility: Some(vis.to_owned()),
+                    ..SetupWizardPatch::default()
+                },
+            });
+            assert_eq!(status, 200, "{body}");
+            assert_eq!(server.is_whitelist_only(), want, "after visibility={vis}");
+        }
+        // Turning the whitelist off is its own, deliberate action.
+        server.set_whitelist_only(false);
+        let _ = server.handle_admin_api_request(AdminApiRequest::SaveSetup {
+            patch: SetupWizardPatch {
+                visibility: Some("public-whitelisted".to_owned()),
+                ..SetupWizardPatch::default()
+            },
+        });
+        assert!(server.is_whitelist_only());
+        server.shutdown();
+    }
+
     #[test]
     fn slow_tick_top_phases_and_capacity_json() {
         use super::{capacity_json, top_phases};
@@ -14376,6 +14429,7 @@ mod tests {
     #[test]
     fn vehicle_updates_pair_with_their_frame_and_stamp_from_motion() {
         use super::{same_vehicle_frame, stamp_from_motion};
+
         // Same frame: identical position (allowing float noise); the next frame of a moving car
         // is never mistaken for it.
         assert!(same_vehicle_frame([10.0, 5.0, 1.0], [10.01, 5.0, 1.0]));

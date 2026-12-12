@@ -138,7 +138,7 @@ impl BrowserTab {
 
 /// The six steps of joining a server, as the loading screen lists them:
 /// `Resolving -> Connecting -> Authenticating -> Loading resources (X of Y) -> Loading the world
-/// -> Entering Leonida`.
+/// -> Entering the world`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum LoadingStage {
     Resolving = 1,
@@ -146,7 +146,7 @@ pub enum LoadingStage {
     Authenticating = 3,
     SyncingResources = 4,
     LoadingWorld = 5,
-    EnteringLeonida = 6,
+    EnteringWorld = 6,
 }
 
 impl LoadingStage {
@@ -156,7 +156,7 @@ impl LoadingStage {
         Self::Authenticating,
         Self::SyncingResources,
         Self::LoadingWorld,
-        Self::EnteringLeonida,
+        Self::EnteringWorld,
     ];
 
     pub const fn step_index(self) -> u8 {
@@ -170,7 +170,7 @@ impl LoadingStage {
             Self::Authenticating => "Signing in",
             Self::SyncingResources => "Loading resources",
             Self::LoadingWorld => "Loading the world",
-            Self::EnteringLeonida => "Entering Leonida",
+            Self::EnteringWorld => "Entering the world",
         }
     }
 
@@ -181,7 +181,7 @@ impl LoadingStage {
             Self::Authenticating => "3/6  Signing in",
             Self::SyncingResources => "4/6  Loading resources",
             Self::LoadingWorld => "5/6  Loading the world",
-            Self::EnteringLeonida => "6/6  Entering Leonida",
+            Self::EnteringWorld => "6/6  Entering the world",
         }
     }
 
@@ -205,7 +205,7 @@ impl LoadingStage {
             Self::Authenticating => 22,
             Self::SyncingResources => 26,
             Self::LoadingWorld => 82,
-            Self::EnteringLeonida => 100,
+            Self::EnteringWorld => 100,
         }
     }
 
@@ -1055,6 +1055,9 @@ pub struct InWorldHudSnapshot {
     pub active_remote_props: u32,
     pub fps: u32,
     pub local_nickname: String,
+    /// The game's pause map has its cursor on the local player's own arrow: the overlay labels
+    /// it with `local_nickname` next to the mouse cursor.
+    pub map_self_hover: bool,
     pub cash: Option<i64>,
     pub bank: Option<i64>,
     pub voice_enabled: bool,
@@ -2594,6 +2597,16 @@ impl StandaloneOverlayUi {
         }
     }
 
+    /// Forgets what belongs to the session that is ending: chat lines, a half-typed chat line,
+    /// and the chat, scoreboard and Creator panels.
+    pub fn clear_session_panels(&mut self) {
+        self.chat_history.clear();
+        self.chat_input.clear();
+        self.chat_open = false;
+        self.scoreboard_open = false;
+        self.creator_open = false;
+    }
+
     pub fn push_chat_line(&mut self, line: impl Into<String>) {
         let text = line.into();
         if text.is_empty() {
@@ -2700,6 +2713,10 @@ impl StandaloneOverlayUi {
             };
         }
         if !same_loading {
+            // A new join is a new session: the last server's chat, an open chat line, the
+            // scoreboard and the Creator modal never carry over (the new server reopens the
+            // Creator itself when this player has no character there).
+            self.clear_session_panels();
             self.loading_stage = LoadingStage::Resolving;
             self.loading_started_at = Some(Instant::now());
             self.loading_stage_since = self.loading_started_at;
@@ -2808,9 +2825,7 @@ impl StandaloneOverlayUi {
         self.loading_started_at = None;
         self.loading_theme = None;
         self.disconnect_card = None;
-        self.chat_open = false;
-        self.scoreboard_open = false;
-        self.creator_open = false;
+        self.clear_session_panels();
         self.status_banner = reason;
     }
 
@@ -4067,6 +4082,11 @@ impl StandaloneOverlayUi {
                 h.u32(hud.active_remote_vehicles);
                 h.u32(hud.active_remote_props);
                 h.str(&hud.local_nickname);
+                h.bool(hud.map_self_hover);
+                if hud.map_self_hover {
+                    h.u32(self.cursor_x as u32);
+                    h.u32(self.cursor_y as u32);
+                }
                 h.opt_i64(hud.cash);
                 h.opt_i64(hud.bank);
                 h.bool(hud.voice_enabled);
@@ -6691,7 +6711,7 @@ impl StandaloneOverlayUi {
                     )
                 }),
             ),
-            LoadingStage::EnteringLeonida => (
+            LoadingStage::EnteringWorld => (
                 Some(("Placing your character".to_owned(), COL_TEXT_PRIMARY)),
                 None,
             ),
@@ -7214,6 +7234,12 @@ impl StandaloneOverlayUi {
         // goes for the game's pause menu, which covers the world they belong to.
         if !self.creator_open && !crate::overlay_d3d12::is_game_paused() {
             render_world_3d_overlay(canvas, hud);
+        }
+
+        // 0a. The pause map's cursor rests on the player's own arrow: show their name beside it,
+        // the way other players' names show over their heads.
+        if hud.map_self_hover {
+            render_map_self_label(canvas, &hud.local_nickname, self.cursor_x, self.cursor_y);
         }
 
         // 0b. Flat Industrial Resmon HUD Strip (toggled via F8 `resmon` command, zero gradients).
@@ -9934,6 +9960,37 @@ fn draw_ground_ring(
     }
 }
 
+/// The player's own name in a small card to the right of the pause map cursor (`x`, `y` in canvas
+/// coordinates), kept on screen. Nothing is drawn without a name or a cursor position.
+pub fn render_map_self_label(canvas: &mut OverlayCanvas, name: &str, x: i32, y: i32) {
+    let name = name.trim();
+    if name.is_empty() || x < 0 || y < 0 {
+        return;
+    }
+    let label: String = name.chars().take(32).collect();
+    let (tw, th) = OverlayCanvas::measure_text(&label, OverlayFont::SegoeUi, 16, 700);
+    let (pad_x, pad_y) = (12, 7);
+    let (bw, bh) = (tw + 2 * pad_x, th + 2 * pad_y);
+    let (w, h) = (canvas.width as i32, canvas.height as i32);
+    // Clear of the game's cursor ring (about 24 px across at 1080p).
+    let mut bx = x + 28;
+    if bx + bw > w - 8 {
+        bx = x - 28 - bw;
+    }
+    let by = (y - bh / 2).clamp(8, (h - bh - 8).max(8));
+    canvas.fill_rect(bx, by, bw, bh, COL_BG_SURFACE);
+    canvas.stroke_rect(bx, by, bw, bh, 1, COL_BORDER);
+    canvas.draw_text_styled(
+        bx + pad_x,
+        by + pad_y,
+        &label,
+        OverlayFont::SegoeUi,
+        16,
+        700,
+        COL_TEXT_PRIMARY,
+    );
+}
+
 pub fn render_world_3d_overlay(canvas: &mut OverlayCanvas, hud: &InWorldHudSnapshot) {
     let vp_w = canvas.width as f32;
     let vp_h = canvas.height as f32;
@@ -10259,6 +10316,23 @@ mod browser_perf_tests {
             profile: ServerProfile::default(),
             last_seen_unix: 1_700_000_000,
         }
+    }
+
+    #[test]
+    fn switching_server_drops_the_old_servers_chat_and_panels() {
+        let mut ui = StandaloneOverlayUi::new("https://masterlist.example/servers");
+        ui.begin_loading("127.0.0.1:30140", "Server A");
+        ui.push_chat_line("[Garage] Bought sultan for $2500");
+        ui.chat_open = true;
+        ui.chat_input = "/garage sp".to_owned();
+        ui.creator_open = true;
+        // A repeated begin for the server already loading keeps its state.
+        ui.begin_loading("127.0.0.1:30140", "Server A");
+        assert_eq!(ui.chat_history.len(), 1);
+        ui.begin_loading("127.0.0.1:30150", "Server B");
+        assert!(ui.chat_history.is_empty(), "server A's chat leaked into B");
+        assert!(ui.chat_input.is_empty());
+        assert!(!ui.chat_open && !ui.creator_open);
     }
 
     #[test]

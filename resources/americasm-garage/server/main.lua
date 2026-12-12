@@ -248,6 +248,79 @@ end
 
 local spawnedNetIds = {} -- [plate] = serverNetEntityId
 
+-- Picks a plate nobody owns yet ("AM" + 5 digits).
+local function freshPlate()
+    for _ = 1, 64 do
+        local plate = string.format("AM%05d", math.random(0, 99999))
+        if lookupPlateOwner(plate) == nil then
+            return plate
+        end
+    end
+    return nil
+end
+
+local function chargeBank(pid, price)
+    local ok, res = pcall(function()
+        return exports["americasm-economy"]:RemoveMoney(pid, "bank", price)
+    end)
+    if ok and type(res) == "table" and res.ok == true then
+        return true
+    end
+    local why = (ok and type(res) == "table" and res.error) or "bank unavailable"
+    return false, tostring(why)
+end
+
+local function refundBank(pid, price)
+    pcall(function()
+        return exports["americasm-economy"]:AddMoney(pid, "bank", price)
+    end)
+end
+
+-- /garage buy <model> [garage]: pays from the bank and registers the car, stored, in that garage.
+local function buyVehicle(playerId, rawModel, rawGarageId)
+    local pid, ctaId = resolvePlayerIdentity(playerId)
+    if pid == nil or ctaId == nil then
+        return false, "player identity unavailable"
+    end
+    local model = SanitizeGarageVehicleModel(rawModel)
+    local price = model and GarageConfig.forSale[model] or nil
+    if price == nil then
+        local names = {}
+        for m in pairs(GarageConfig.forSale) do
+            names[#names + 1] = m
+        end
+        table.sort(names)
+        return false, "not for sale; choose one of: " .. table.concat(names, ", ")
+    end
+    local garageId = NormalizeGarageId(rawGarageId)
+    if garageId == nil then
+        return false, "unknown garage"
+    end
+    if not isNearGarage(pid, garageId) then
+        return false, "must be within 15m of garage " .. garageId
+    end
+    local garage = ensureGarage(ctaId)
+    if countOwnedVehicles(garage) >= GarageConfig.maxVehiclesPerPlayer then
+        return false, "personal garage capacity reached"
+    end
+    local plate = freshPlate()
+    if plate == nil then
+        return false, "no free plate, try again"
+    end
+    local paid, payErr = chargeBank(pid, price)
+    if not paid then
+        return false, "payment declined ($" .. tostring(price) .. "): " .. payErr
+    end
+    local ok, res = registerVehicle(pid, model, plate, garageId)
+    if not ok then
+        refundBank(pid, price)
+        return false, tostring(res) .. "; payment refunded"
+    end
+    return true, { plate = plate, model = model, garageId = garageId, price = price }
+end
+
+
+
 local function storeVehicle(playerId, rawPlate, rawGarageId)
     local pid, ctaId = resolvePlayerIdentity(playerId)
     local plate = SanitizePlate(rawPlate)
@@ -398,7 +471,7 @@ local function toggleLock(playerId, rawPlate)
     return true, veh.locked
 end
 
--- /garage [list|spawn <plate>|store <plate>]
+-- /garage [list|buy <model>|spawn <plate>|store <plate>]
 RegisterCommand("garage", function(src, args)
     local pid = parsePlayerId(src)
     if pid == nil then
@@ -429,6 +502,15 @@ RegisterCommand("garage", function(src, args)
         table.sort(entries)
         local msg = (#entries > 0) and table.concat(entries, " | ") or "No owned vehicles registered."
         TriggerClientEvent("cta:ui:chatMessage", pid, "Garage", msg)
+    elseif sub == "buy" then
+        local ok, res = buyVehicle(pid, args and args[2], args and args[3])
+        TriggerClientEvent(
+            "cta:ui:chatMessage",
+            pid,
+            "Garage",
+            ok and string.format("Bought %s for $%d, plate [%s], stored in %s. /garage spawn %s takes it out.", res.model, res.price, res.plate, res.garageId, res.plate)
+                or ("[DENIED] " .. tostring(res))
+        )
     elseif sub == "spawn" then
         local ok, res = spawnVehicle(pid, args and args[2], args and args[3])
         TriggerClientEvent(
@@ -446,7 +528,7 @@ RegisterCommand("garage", function(src, args)
             ok and ("Stored [" .. res.plate .. "] in " .. res.garageId .. ".") or ("[DENIED] " .. tostring(res))
         )
     else
-        TriggerClientEvent("cta:ui:chatMessage", pid, "Garage", "Usage: /garage [list|spawn <plate>|store <plate>]")
+        TriggerClientEvent("cta:ui:chatMessage", pid, "Garage", "Usage: /garage [list|buy <model>|spawn <plate>|store <plate>]")
     end
 end, false)
 

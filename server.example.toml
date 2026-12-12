@@ -94,7 +94,7 @@ enable_voice = true
 # Directory containing modular Lua 5.4 resource packages.
 resources_dir = "resources"
 
-# Toggle any of the 21 bundled Lua 5.4 scripts by adding/removing names below
+# Toggle any of the bundled Lua 5.4 scripts by adding/removing names below
 # (or list scripts to skip inside disabled_resources).
 enabled_resources = [
     "americasm-lib",

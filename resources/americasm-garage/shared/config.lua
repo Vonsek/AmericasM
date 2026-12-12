@@ -4,6 +4,15 @@ GarageConfig = {
     enabled = true,
     defaultGarageId = "harbor_central",
     maxVehiclesPerPlayer = 12,
+    -- Cars a player can buy at any garage with /garage buy <model>, paid from the bank. The car
+    -- goes into that garage with a new plate; take it out with /garage spawn <plate>.
+    forSale = {
+        sanchez = 1200,
+        sultan = 2500,
+        granger = 3000,
+        buffalo = 3500,
+        comet = 6000,
+    },
     garages = {
         harbor_central = { label = "Harbor Central Garage", x = -5365.0, y = 3468.0, z = 66.8, heading = 180.0 },
         roadside_lot = { label = "Harbor Roadside Parking", x = -5284.2, y = 3466.2, z = 65.9, heading = 90.0 },

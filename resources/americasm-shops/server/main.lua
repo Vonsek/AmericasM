@@ -13,6 +13,7 @@ local purchaseHistoryCount = 0
 
 local INVENTORY_ITEM_MAP = {
     item_water = "water_bottle",
+    item_burger = "harbor_burger",
     item_medkit = "medkit",
     item_repairkit = "repair_kit",
 }

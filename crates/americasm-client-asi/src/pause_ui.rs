@@ -1044,6 +1044,73 @@ pub fn pause_menu_visible(base: usize) -> bool {
     is_pause_or_map_ui_context(base) || is_ui_app_active(base, UI_APP_SETTINGS_MENU)
 }
 
+/// `map_mgr + 0x4BC`: handle (`CBlip + 0x140`) of the blip the pause map cursor rests on, `0`
+/// when none (live read 2026-12-12: set while the ring sits on a blip, cleared off it).
+const MAP_MGR_HOVERED_BLIP_HANDLE: usize = 0x4bc;
+/// `fwPool<CBlip>` slot stride; a blip handle's slot index is `handle >> 8`.
+const BLIP_SLOT_STRIDE: usize = 0x150;
+/// `CBlip + 0xD0`: the blip's world `x, y` (the player's arrow follows the player).
+const BLIP_WORLD_POS_OFF: usize = 0xd0;
+const BLIP_HANDLE_OFF: usize = 0x140;
+/// How far (metres, on the map plane) a hovered blip may sit from the local player and still be
+/// the player's own arrow.
+const OWN_ARROW_RADIUS_M: f32 = 3.0;
+
+/// Whether the pause map is open with its cursor on the local player's own arrow: the hovered
+/// blip (`map_mgr + 0x4BC`) is a live blip standing where the local player stands.
+/// `blip_pool_global` is the address of the `g_BlipPool` pointer.
+pub fn map_hovers_own_arrow(base: usize, blip_pool_global: usize, local_pos: [f32; 3]) -> bool {
+    if base == 0 || !is_ui_app_active(base, UI_APP_MAP) {
+        return false;
+    }
+    let map_mgr_rva = RVA_G_MAP_MGR.load(Ordering::Acquire);
+    if map_mgr_rva == 0 {
+        return false;
+    }
+    let Some(map_mgr) = read_u64_safe(base + map_mgr_rva)
+        .map(|p| p as usize)
+        .filter(|&p| p >= MIN_USER_ADDR)
+    else {
+        return false;
+    };
+    let handle = read_u32_safe(map_mgr + MAP_MGR_HOVERED_BLIP_HANDLE).unwrap_or(0);
+    if handle == 0 {
+        return false;
+    }
+    let untag = |p: u64| (p & !0x0f) as usize;
+    let Some(pool) = read_u64_safe(blip_pool_global)
+        .map(untag)
+        .filter(|&p| p >= MIN_USER_ADDR)
+    else {
+        return false;
+    };
+    let storage = read_u64_safe(pool).map(untag).unwrap_or(0);
+    let stride = read_u32_safe(pool + 0x08).unwrap_or(0) as usize;
+    let cap = read_u32_safe(pool + 0x0c).unwrap_or(0) as usize;
+    let idx = (handle >> 8) as usize;
+    if storage < MIN_USER_ADDR || stride != BLIP_SLOT_STRIDE || idx >= cap.min(8192) {
+        return false;
+    }
+    let blip = storage + idx * BLIP_SLOT_STRIDE;
+    if read_u32_safe(blip + BLIP_HANDLE_OFF) != Some(handle) {
+        return false;
+    }
+    let (Some(x), Some(y)) = (
+        read_u32_safe(blip + BLIP_WORLD_POS_OFF).map(f32::from_bits),
+        read_u32_safe(blip + BLIP_WORLD_POS_OFF + 4).map(f32::from_bits),
+    ) else {
+        return false;
+    };
+    own_arrow_at([x, y], local_pos)
+}
+
+/// Whether a blip at map position `blip_xy` is the local player's own arrow (`local_pos`).
+pub fn own_arrow_at(blip_xy: [f32; 2], local_pos: [f32; 3]) -> bool {
+    let (dx, dy) = (blip_xy[0] - local_pos[0], blip_xy[1] - local_pos[1]);
+    let d2 = dx * dx + dy * dy;
+    d2.is_finite() && d2 <= OWN_ARROW_RADIUS_M * OWN_ARROW_RADIUS_M
+}
+
 fn is_pause_or_map_ui_context(base: usize) -> bool {
     base != 0
         && !is_ui_app_active(base, UI_APP_SETTINGS_MENU)
