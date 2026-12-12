@@ -1,5 +1,8 @@
 pub mod codec;
+pub mod inventory;
+mod meta;
 pub mod rsc7;
+mod textures;
 
 #[cfg(test)]
 mod tests {

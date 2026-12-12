@@ -1,0 +1,19 @@
+# Offline resource inventory
+
+Run from the workspace with a read-only source tree and a fresh output directory outside the tree and repository.
+
+```text
+cargo run --locked --release -p americasm-assetconv -- inventory INPUT OUTPUT [NAME_LIST ...]
+cargo test --locked -p americasm-assetconv
+```
+
+The command walks nested folders. It never launches a game, downloads data or exports pixels. Use only locally authorized inputs. Keep reports and optional name lists private. The reader uses the raw DEFLATE and JOAAT routines from AmericasM V4.
+
+* `files.tsv` counts all files and on-disk bytes by extension. Only the RSC7 formats below are decoded. Unsupported versions or invalid referenced structures in those formats fail the run with the input path.
+* `textures.tsv` groups texture objects by source extension, dimensions, mip count and legacy format code. Includes YTD, YDR shader groups, YDD drawables, primary YFT drawables and YPT texture dictionaries. Repeated pointers within a file count once. Mip bytes sum encoded image blocks, excluding resource padding. These counts describe referenced dictionaries, without deduplication between files or measurement of runtime memory.
+* `missing.tsv` lists YMAP references that cannot be matched to the expected local assets. YTYP definitions link to YDR, YFT or a member of a specific YDD. Interior instances count by their definition. Children inside an interior and external stock assets are outside this check. Grass and named vehicle generators get separate rows. Zero vehicle IDs are skipped.
+* `summary.txt` is written last. Entity bounds use world-space placement origins, including MLO instances. The second envelope includes grass batch bounds and generator origins. Neither measures mesh extents or the target world's bounds.
+
+A missing local match may be a stock reference. Distinguish an absent asset or absent match from an existing file without an archetype, an empty asset name or a conflicting asset type. Names are candidates only. The binary references use 32-bit hashes and collisions are possible. Optional UTF-8 lists accept one candidate per line or `name=value`. Only the name is used. Blank candidates preserve an unresolved hash and its placement count.
+
+The tool refuses to replace existing report files. Use a new output directory for each run. A failed write may leave partial tables, so check the exit code before reading results.
