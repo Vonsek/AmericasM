@@ -759,3 +759,53 @@ fn accepts_static_data_when_optional_vertex_alias_is_null() {
     sys(&mut d, 672, 836);
     assert!(load(d).is_err());
 }
+
+#[test]
+fn rigid_multichannel_layouts_read_first_uv_and_last_tangent() {
+    use americasm_assetconv::{building::read_static, rsc7::decode};
+    for (flags, stride) in [
+        (0xd9u32, 44usize),
+        (0x7d9, 68),
+        (0x40d9, 60),
+        (0x41d9, 68),
+        (0x4c59, 68),
+        (0x79, 40),
+        (0x4079, 56),
+    ] {
+        let mut d = triangle();
+        for at in [632, 672, 688] {
+            sys(&mut d, at, 2208);
+        }
+        let uv = if flags & 0x20 != 0 { 32 } else { 28 };
+        let tangent = [0.25f32, -0.75, 0.125, -1.0];
+        for i in 0..3 {
+            let from = 800 + 36 * i;
+            let to = 2208 + stride * i;
+            d.copy_within(from..from + 28, to);
+            d[to + 28..to + stride].fill(0xff);
+            d.copy_within(from + 28..from + 36, to + uv);
+            if flags & 0x4000 != 0 {
+                for (j, value) in tangent.iter().enumerate() {
+                    set(&mut d, to + stride - 16 + 4 * j, value.to_bits());
+                }
+            }
+        }
+        let size = u32::try_from(stride).unwrap();
+        set(&mut d, 664, size);
+        set(&mut d, 768, flags);
+        set(&mut d, 772, size | (flags.count_ones() << 24));
+        let src = decode(&resource(165, d.clone()), 165).unwrap();
+        let part = read_static(&src, None).unwrap();
+        let v = &part.meshes[0].vertices;
+        assert_eq!(v.uvs[0], [[-5.25, 0.75]; 3]);
+        assert_eq!(v.colors[0], [[0x33, 0xaa, 0x55, 0xff]; 3]);
+        if flags & 0x4000 != 0 {
+            assert_eq!(v.tangents, [tangent; 3]);
+        } else {
+            assert!(v.tangents.is_empty());
+        }
+        set(&mut d, 772, size | ((flags.count_ones() + 1) << 24));
+        let bad = decode(&resource(165, d), 165).unwrap();
+        assert!(read_static(&bad, None).is_err());
+    }
+}

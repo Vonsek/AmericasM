@@ -118,15 +118,23 @@ fn geometry(
     let ib = r.segment(pointer(g, 56)?, 24)?;
     let decl = r.segment(pointer(vb, 48)?, 16)?;
     let stride = half(vb, 8)?;
-    // Position, normal, packed RGBA, float2 UV0. Terrain appends extra
-    // UV channels, which must not be interpreted as a tangent at stride 52.
+    // Rigid PC declarations store attributes in bit order. Color 1 shifts
+    // UV0 by four bytes. A tangent, when present, follows all UV channels.
     let layout = word(decl, 0)?;
+    let color_bytes = if layout & 0x20 == 0 { 4 } else { 8 };
+    let uv_start = 24 + color_bytes;
+    let has_tangent = layout & 0x4000 != 0;
+    let uv_count = ((layout >> 6) & 0xff).count_ones() as usize;
+    let expected_stride = uv_start + 8 * uv_count + 16 * usize::from(has_tangent);
     if !matches!(
-        (layout, stride, decl[7]),
-        (0x59, 36, 4) | (0x4059, 52, 5) | (0x1d9,52,6) | (0xfd9,76,9)
-    ) || half(decl, 4)? != stride
+        layout,
+        0x59 | 0x79 | 0xd9 | 0x1d9 | 0x7d9 | 0xfd9
+            | 0x4059 | 0x4079 | 0x40d9 | 0x41d9 | 0x4c59
+    ) || expected_stride != stride
+        || u32::from(decl[7]) != layout.count_ones()
+        || half(decl, 4)? != stride
         || word(decl, 8)? != 0x55996996
-        // The final nibble encodes channel 15. Neither accepted layout uses it.
+        // The final nibble encodes channel 15. These declarations do not use it.
         || (word(decl, 12)? & 0x0fff_ffff) != 0x0755_5555
     {
         return Err(format!(
@@ -157,8 +165,8 @@ fn geometry(
         normals.push(floats(row, 12)?);
         colors.push(bytes(row, 24)?);
         let coords = [
-            f32::from_le_bytes(bytes(row, 28)?),
-            f32::from_le_bytes(bytes(row, 32)?),
+            f32::from_le_bytes(bytes(row, uv_start)?),
+            f32::from_le_bytes(bytes(row, uv_start + 4)?),
         ];
         if coords.iter().all(|v| v.is_finite()) {
             uv.push(coords);
@@ -168,8 +176,8 @@ fn geometry(
         } else {
             return Err("non-finite UV coordinate".into());
         }
-        if layout == 0x4059 {
-            tangents.push(floats(row, 36)?)
+        if has_tangent {
+            tangents.push(floats(row, stride - 16)?)
         }
     }
     let indices = word(ib, 8)? as usize;
