@@ -1,16 +1,16 @@
-# AmericasM 1.1.0
+# AmericasM 1.2.0
 
-An update to 1.0.0. Setup and the auto-update install it in place; your character, settings and player ID stay. Players on 1.0.0 who have not updated yet can still join 1.1.0 servers, and 1.1.0 players can join 1.0.0 servers.
+An update to 1.0.0. Setup and the auto-update install it in place; your character, settings and player ID stay. Players on 1.0.0 who have not updated yet can still join 1.2.0 servers, and 1.2.0 players can join 1.0.0 servers. There was no separate 1.1.0 release: its changes are in 1.2.0.
 
 ## Players
 
 - **Joining.** The last loading step now says "Entering the world" instead of the name of a place in the game.
 - **Your own name on the pause map.** Rest the map cursor on your own arrow and your name shows in a small card beside it.
 - **Chat stays with its server.** When you switch servers, the old server's chat is cleared instead of following you to the new one.
-- **Jobs are kept.** The job you pick at the Job Center (or with `/setjob`) is saved and is still yours after the server restarts. Duty, route progress and cooldowns still start fresh each time you join.
+- **Jobs are kept.** The job you pick (for example Parcel Delivery, then `/duty` to start) at the Job Center (or with `/setjob`) is saved and is still yours after the server restarts. Duty, route progress and cooldowns still start fresh each time you join.
 - **Eating and healing.** `/use <item>` eats water and food or uses bandages and first aid kits. It does nothing at full health or while you are downed, and the item is only taken when it heals you.
 - **Harbor Burger.** Buying a burger used to take the money and give nothing. You now get the burger in your inventory.
-- **Garage.** `/garage buy <model>` buys a car with money from your bank account and puts it in your garage with a new plate. If the car cannot be registered, you get the money back.
+- **Garage.** `/garage buy <model>` buys a car with money from your bank account and puts it in your garage with a new plate. Cars for sale: Sanchez 1,200, Sultan 2,500, Granger 3,000, Buffalo 3,500 and Comet 6,000. Take it out with `/garage spawn <plate>`. If the car cannot be registered, you get the money back.
 - **Server list.** If the server list cannot be reached, the last list that loaded is shown with a banner saying it is offline.
 
 ## Server owners
