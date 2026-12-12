@@ -262,6 +262,7 @@ pub(super) fn read_with_policy(
     };
     let root = drawable.segment(address, 96)?;
     let group = drawable.segment(pointer(root, 16)?, 32)?;
+    let mut slots = Vec::new();
     let mut materials = Vec::new();
     for shader in pointers(drawable, group, 16)? {
         let sh = drawable.segment(pointer(shader, 0)?, 24)?;
@@ -289,6 +290,15 @@ pub(super) fn read_with_policy(
                 auxiliary.push((role, name));
             }
         }
+        // A separate foliage proxy has no diffuse image. Preserve the
+        // original slot numbering until the model's render mask is known.
+        if diffuse.is_none() && auxiliary.is_empty() && word(sh, 8)? == 0xe5d7af85 {
+            slots.push(None);
+            continue;
+        }
+        slots.push(Some(
+            u16::try_from(materials.len()).map_err(|_| "too many shaders")?,
+        ));
         materials.push(StaticMaterial {
             diffuse: diffuse.ok_or("no diffuse sampler")?,
             auxiliary,
@@ -298,22 +308,31 @@ pub(super) fn read_with_policy(
     let mut vertices_left = 1_000_000usize;
     let mut triangles_left = 1_000_000usize;
     let lod = drawable.segment(pointer(root, 80)?, 16)?;
+    let mut visible_foliage = false;
+    let mut separate_proxy = false;
     for model in pointers(drawable, lod, 0)? {
-        let m = drawable.segment(pointer(model, 0)?, 40)?;
+        let m = drawable.segment(pointer(model, 0)?, 45)?;
         let geoms = pointers(drawable, m, 8)?;
         let material_map = drawable.segment(pointer(m, 32)?, 2 * geoms.len())?;
-        for (i, geo) in geoms.enumerate() {
+        let mut mapped = Vec::with_capacity(geoms.len());
+        for i in 0..geoms.len() {
             let slot = half(material_map, 2 * i)?;
-            if slot >= materials.len() {
-                return Err("shader index out of range".into());
-            }
+            mapped.push(*slots.get(slot).ok_or("shader index out of range")?);
+        }
+        if m[44] == 0xe2 && mapped.contains(&None) {
+            separate_proxy = true;
+            continue;
+        }
+        visible_foliage |= m[44] == 0xfd && !mapped.is_empty();
+        for (geo, slot) in geoms.zip(mapped) {
+            let slot = slot.ok_or("no diffuse sampler on visible geometry")?;
             if meshes.len() >= 4096 {
                 return Err("too many building geometries".into());
             }
             let mesh = geometry(
                 drawable,
                 pointer(geo, 0)?,
-                slot as u16,
+                slot,
                 uv_policy,
                 &mut repaired_uvs,
             )?;
@@ -325,6 +344,9 @@ pub(super) fn read_with_policy(
                 .ok_or("building triangle budget exceeded")?;
             meshes.push(mesh);
         }
+    }
+    if slots.contains(&None) && !(separate_proxy && visible_foliage) {
+        return Err("unpaired foliage proxy".into());
     }
     Ok(StaticDrawable {
         materials,

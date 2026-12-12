@@ -809,3 +809,35 @@ fn rigid_multichannel_layouts_read_first_uv_and_last_tangent() {
         assert!(read_static(&bad, None).is_err());
     }
 }
+
+#[test]
+fn separate_foliage_proxy_does_not_hide_or_replace_the_visible_mesh() {
+    use americasm_assetconv::{building::read_static, rsc7::decode};
+    let mut d = triangle();
+    // Two models in the highest LOD. The first material belongs to the
+    // auxiliary model. Reindex the visible one without changing its texture.
+    set(&mut d, 328, 0x20002);
+    sys(&mut d, 376, 2000);
+    d.copy_within(400..448, 2000);
+    sys(&mut d, 2032, 2080);
+    set(&mut d, 2080, 0);
+    set(&mut d, 444, 0xfd);
+    set(&mut d, 2044, 0xe2);
+    set(&mut d, 1032, 0xe5d7af85);
+    set(&mut d, 1152, 1);
+    let read = |bytes| read_static(&decode(&resource(165, bytes), 165).unwrap(), None);
+    let part = read(d.clone()).unwrap();
+    assert_eq!(part.meshes.len(), 1);
+    assert_eq!(part.materials.len(), 1);
+    assert_eq!(part.meshes[0].shader_index, 0);
+    assert_eq!(part.materials[0].diffuse, "wall");
+
+    let mut visible = d.clone();
+    set(&mut visible, 2044, 0xfd);
+    assert!(read(visible).is_err());
+    let mut unknown = d.clone();
+    set(&mut unknown, 1032, 123);
+    assert!(read(unknown).is_err());
+    set(&mut d, 444, 0xe2);
+    assert!(read(d).is_err());
+}
