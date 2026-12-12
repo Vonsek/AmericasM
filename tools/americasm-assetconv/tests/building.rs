@@ -712,3 +712,32 @@ fn runtime_page_map_entries_cannot_overwrite_the_drawable_or_type_schema() {
     let members = offset(&ty.sys, offset(&ty.sys, 0x28) + 16);
     assert!(page + 16 + 8 * usize::from(sys + gfx) <= members);
 }
+
+#[test]
+fn independent_pages_do_not_cut_through_gpu_or_system_allocations() {
+    use americasm_assetconv::rsc::{BIG_CHUNK_UNIT as PAGE, relinker::SegmentBuilder};
+    let mut b = SegmentBuilder::new();
+    b.push_gfx(&vec![1; PAGE - 16]);
+    b.alloc_sys(PAGE - 16);
+    let at = b.push_gfx(&[9; 64]);
+    let meta = b.alloc_sys(64);
+    b.push_gfx(&[0; 16]);
+    b.alloc_sys(32);
+    let (sys, gfx) = b.finish();
+    for (buf, off) in [(&sys, meta), (&gfx, at)] {
+        let split = buf.len() / PAGE * PAGE;
+        assert!(
+            split <= off || split >= off + 64,
+            "split {split} inside allocation at {off}"
+        );
+    }
+    assert_eq!(gfx[at..at + 64], [9; 64]);
+    // A natural boundary permits the tail to stay compact.
+    let mut aligned = SegmentBuilder::new();
+    aligned.alloc_sys(PAGE);
+    aligned.alloc_sys(16);
+    aligned.push_gfx(&vec![1; PAGE]);
+    aligned.push_gfx(&[2; 16]);
+    let (sys, gfx) = aligned.finish();
+    assert_eq!((sys.len(), gfx.len()), (PAGE + 16, PAGE + 16));
+}
