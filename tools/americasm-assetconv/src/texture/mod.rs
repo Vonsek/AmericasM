@@ -4,6 +4,7 @@
 //! `prop` subcommands with zero new Cargo dependencies.
 
 pub mod mips;
+mod streaming;
 pub mod tiling;
 pub mod ttpf;
 
