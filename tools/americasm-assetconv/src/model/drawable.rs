@@ -390,7 +390,9 @@ pub fn write_drawable_at_distance(
     }
     let mut b = SegmentBuilder::new();
     let dr_off = b.alloc_sys(Drawable::SIZE);
-    let pm_off = b.alloc_sys(16);
+    // The loader writes a 16-byte header and one address per nonempty
+    // chunk. Both system and graphics can have a large chunk and a tail.
+    let pm_off = b.alloc_sys(16 + 4 * 8);
     b.write_sys_ptr(dr_off + 0x08, pm_off);
 
     let name_off = b.push_cstr(&format!("{name}.#dr"));

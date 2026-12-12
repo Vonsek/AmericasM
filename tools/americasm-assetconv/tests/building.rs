@@ -674,3 +674,41 @@ fn terrain_base_layer_uses_uv_zero_and_no_fake_tangent() {
         assert!(v.tangents.is_empty());
     }
 }
+
+#[test]
+fn runtime_page_map_entries_cannot_overwrite_the_drawable_or_type_schema() {
+    use americasm_assetconv::{
+        building::read_static,
+        model::{
+            drawable::write_standalone_drawable,
+            ztyp::{ZtypCloneSpec, build_synthetic_ztyp},
+        },
+        rsc::{
+            decode_sys_ptr,
+            header::{Rsc8Container, read_page_map_counts},
+            read_u64,
+        },
+        rsc7::decode,
+    };
+    let src = decode(&resource(165, triangle()), 165).unwrap();
+    let mut group = Vec::new();
+    for _ in 0..600 {
+        group.extend(read_static(&src, None).unwrap().meshes);
+    }
+    let dr = write_standalone_drawable("four_parts", &group, &[12, 34]).unwrap();
+    assert!(dr.sys.len() > 65536 && dr.gfx.len() > 65536);
+    let offset = |sys: &[u8], field| decode_sys_ptr(read_u64(sys, field), sys.len()).unwrap();
+    let (page, sys, gfx) = read_page_map_counts(&dr.sys).unwrap();
+    let end = page + 16 + 8 * usize::from(sys + gfx);
+    let shaders = offset(&dr.sys, 0x10);
+    let name = offset(&dr.sys, 0xa8);
+    assert!(
+        end <= shaders && end <= name,
+        "page end {end:#x}, material {shaders:#x}, name {name:#x}"
+    );
+    let ztyp = build_synthetic_ztyp(&ZtypCloneSpec::for_prop("four_parts")).unwrap();
+    let ty = Rsc8Container::from_rsc8_bytes(&ztyp).unwrap();
+    let (page, sys, gfx) = read_page_map_counts(&ty.sys).unwrap();
+    let members = offset(&ty.sys, offset(&ty.sys, 0x28) + 16);
+    assert!(page + 16 + 8 * usize::from(sys + gfx) <= members);
+}
