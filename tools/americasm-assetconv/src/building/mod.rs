@@ -12,7 +12,7 @@ use crate::rsc::header::Rsc8Container;
 use crate::rsc7::decode;
 use crate::texture::{ChunkCodec, TtpfPool, TtpfPoolBuilder, TtpfWriteOptions};
 use legacy::Building;
-pub use legacy::{StaticDrawable, StaticMaterial, read_static};
+pub use legacy::{StaticDrawable, StaticMaterial, UvPolicy, read_static};
 pub use pack::pack;
 use std::{
     fs,

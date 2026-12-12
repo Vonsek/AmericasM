@@ -504,3 +504,55 @@ fn unused_vertex_channels_do_not_change_active_formats() {
     set(&mut model, 776, 0x56996996);
     assert!(decode_model(model).is_err());
 }
+
+#[test]
+fn repairs_only_broken_uvs_when_requested_in_the_manifest_job() {
+    use americasm_assetconv::{model::drawable::Drawable, rsc::header::Rsc8Container};
+    let dir = std::env::temp_dir().join(format!("assetconv-uv-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let mut dict = vec![0; 4096];
+    dictionary(&mut dict, 0, "wall");
+    fs::write(dir.join("surface.ytd"), resource(13, dict)).unwrap();
+    fs::write(
+        dir.join("jobs.tsv"),
+        "test\t2500\tshape.ydr\t-\tsurface.ytd\t0\t0\t0\t0\t0\t0\t1\t1\t1\n",
+    )
+    .unwrap();
+    let invoke = |d: Vec<u8>, flags: &[&str]| {
+        fs::write(dir.join("shape.ydr"), resource(165, d)).unwrap();
+        Command::new(env!("CARGO_BIN_EXE_americasm-assetconv"))
+            .current_dir(&dir)
+            .args(["pack", "sky", "jobs.tsv", "out"])
+            .args(flags)
+            .output()
+            .unwrap()
+    };
+    let mut d = triangle();
+    set(&mut d, 864, f32::NAN.to_bits());
+    set(&mut d, 868, f32::INFINITY.to_bits());
+    assert!(!invoke(d.clone(), &[]).status.success());
+    let mut corrupt = d.clone();
+    set(&mut corrupt, 812, f32::NAN.to_bits());
+    assert!(!invoke(corrupt, &["--repair-uv"]).status.success());
+    assert!(!invoke(d.clone(), &["--unknown"]).status.success());
+    assert!(!dir.join("out").exists());
+    let result = invoke(d, &["--repair-uv"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(
+        String::from_utf8(result.stdout)
+            .unwrap()
+            .contains("repaired_uvs=1")
+    );
+    let bytes = fs::read(dir.join("out/test.zdr")).unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    let c = Rsc8Container::from_rsc8_bytes(&bytes).unwrap();
+    let dr = Drawable::parse(&c.sys, c.gfx.len(), 0).unwrap();
+    let v = dr.lods[0].models[0].geometries[0]
+        .decode_vertices(&c.gfx)
+        .unwrap();
+    assert_eq!(v.uvs[0], [[-5.25, 0.75], [0.125, 0.], [-5.25, 0.75]]);
+}

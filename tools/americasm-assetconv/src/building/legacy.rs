@@ -84,7 +84,33 @@ fn floats<const N: usize>(data: &[u8], at: usize) -> Result<[f32; N]> {
     Ok(result)
 }
 
-fn geometry(r: &Resource, addr: usize, shader_index: u16) -> Result<DrawableMeshInput> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum UvPolicy {
+    Strict,
+    Repair,
+}
+
+// Only used for a missing UV. Project onto the plane perpendicular to the
+// dominant normal component at one repeat per eight local units.
+fn planar_uv([x, y, z]: [f32; 3], normal: [f32; 3]) -> [f32; 2] {
+    let [a, b, c] = normal.map(f32::abs);
+    let xy = if c >= a && c >= b {
+        [x, y]
+    } else if a >= b {
+        [y, z]
+    } else {
+        [x, z]
+    };
+    xy.map(|v| v * 0.125)
+}
+
+fn geometry(
+    r: &Resource,
+    addr: usize,
+    shader_index: u16,
+    uv_policy: UvPolicy,
+    repaired: &mut usize,
+) -> Result<DrawableMeshInput> {
     let g = r.segment(addr, 128)?;
     let vb = r.segment(pointer(g, 24)?, 56)?;
     let ib = r.segment(pointer(g, 56)?, 24)?;
@@ -118,7 +144,18 @@ fn geometry(r: &Resource, addr: usize, shader_index: u16) -> Result<DrawableMesh
         positions.push(floats(row, 0)?);
         normals.push(floats(row, 12)?);
         colors.push(bytes(row, 24)?);
-        uv.push(floats(row, 28)?);
+        let coords = [
+            f32::from_le_bytes(bytes(row, 28)?),
+            f32::from_le_bytes(bytes(row, 32)?),
+        ];
+        if coords.iter().all(|v| v.is_finite()) {
+            uv.push(coords);
+        } else if uv_policy == UvPolicy::Repair {
+            *repaired += 1;
+            uv.push(planar_uv(positions[uv.len()], normals[uv.len()]));
+        } else {
+            return Err("non-finite UV coordinate".into());
+        }
         if stride == 52 {
             tangents.push(floats(row, 36)?)
         }
@@ -182,6 +219,7 @@ pub struct StaticMaterial {
 }
 
 pub struct StaticDrawable {
+    pub repaired_uvs: usize,
     pub materials: Vec<StaticMaterial>,
     pub meshes: Vec<DrawableMeshInput>,
 }
@@ -189,6 +227,15 @@ pub struct StaticDrawable {
 /// Read a standalone YDR, or one YDD member by its 32-bit dictionary key.
 /// All virtual pointers are still relative to the enclosing RSC7 segments.
 pub fn read_static(drawable: &Resource, member: Option<u32>) -> Result<StaticDrawable> {
+    read_with_policy(drawable, member, UvPolicy::Strict)
+}
+
+pub(super) fn read_with_policy(
+    drawable: &Resource,
+    member: Option<u32>,
+    uv_policy: UvPolicy,
+) -> Result<StaticDrawable> {
+    let mut repaired_uvs = 0;
     let address = match member {
         None => ROOT,
         Some(hash) => textures::member(drawable, hash)?,
@@ -242,7 +289,13 @@ pub fn read_static(drawable: &Resource, member: Option<u32>) -> Result<StaticDra
             if meshes.len() >= 4096 {
                 return Err("too many building geometries".into());
             }
-            let mesh = geometry(drawable, pointer(geo, 0)?, slot as u16)?;
+            let mesh = geometry(
+                drawable,
+                pointer(geo, 0)?,
+                slot as u16,
+                uv_policy,
+                &mut repaired_uvs,
+            )?;
             vertices_left = vertices_left
                 .checked_sub(mesh.vertices.positions.len())
                 .ok_or("building vertex budget exceeded")?;
@@ -252,7 +305,11 @@ pub fn read_static(drawable: &Resource, member: Option<u32>) -> Result<StaticDra
             meshes.push(mesh);
         }
     }
-    Ok(StaticDrawable { materials, meshes })
+    Ok(StaticDrawable {
+        materials,
+        meshes,
+        repaired_uvs,
+    })
 }
 
 pub fn import(
@@ -266,7 +323,9 @@ pub fn import(
     let mut budget = 128 * 1024 * 1024;
     load_images(pack, dictionary, "ytd", &mut textures, &mut budget, None)?;
     load_images(pack, drawable, "ydr", &mut textures, &mut budget, None)?;
-    let StaticDrawable { materials, meshes } = read_static(drawable, None)?;
+    let StaticDrawable {
+        materials, meshes, ..
+    } = read_static(drawable, None)?;
     let mut diffuse = Vec::new();
     let mut auxiliary = 0;
     let mut missing = BTreeSet::new();
