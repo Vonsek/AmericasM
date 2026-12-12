@@ -112,6 +112,44 @@ const PENDING_SESSION_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Maximum concurrent unjoined pending LMP2 sessions to bound memory under floods.
 const MAX_PENDING_SESSIONS: usize = 256;
+/// Percent fill at which a capped table is flagged (log warning, webpanel warning).
+const CAPACITY_WARN_PCT: usize = 80;
+/// Minimum gap between slow-tick reports.
+const SLOW_TICK_LOG_INTERVAL: Duration = Duration::from_secs(10);
+/// Phases of [`Server::step`] timed for the slow-tick report.
+const STEP_PHASES: [&str; 6] = [
+    "udp_recv",
+    "evict_housekeeping",
+    "tick_broadcast",
+    "reliable_resends",
+    "rcon_http_admin",
+    "heartbeat_telemetry",
+];
+
+fn take_lap_us(lap: &mut Instant) -> u64 {
+    let us = lap.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+    *lap = Instant::now();
+    us
+}
+
+fn capacity_json(gauges: &[(&'static str, usize, usize)]) -> String {
+    let items: Vec<String> = gauges
+        .iter()
+        .map(|(n, u, c)| format!(r#"{{"name":"{n}","used":{u},"cap":{c}}}"#))
+        .collect();
+    format!("[{}]", items.join(","))
+}
+
+/// `"name=1234us, ..."` for the three largest phases.
+fn top_phases(phases: &[u64; STEP_PHASES.len()]) -> String {
+    let mut idx: Vec<usize> = (0..phases.len()).collect();
+    idx.sort_by_key(|&i| std::cmp::Reverse(phases[i]));
+    idx.iter()
+        .take(3)
+        .map(|&i| format!("{}={}us", STEP_PHASES[i], phases[i]))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
 
 /// Masterlist signed heartbeat interval.
 /// Built-in reliable NetEvent name broadcast whenever server world policy (`SpDisableSwitches`) changes.
@@ -2145,6 +2183,9 @@ pub struct Server {
     last_broadcast: Instant,
     last_telemetry_log: Instant,
     last_housekeeping: Instant,
+    /// Capacity gauges currently at/over the warning ratio (logged once per crossing).
+    capacity_warned: std::collections::BTreeSet<&'static str>,
+    last_slow_tick_log: Option<Instant>,
     last_pop_owner_sync: Instant,
     world_vehicles_dirty: bool,
     world_props_dirty: bool,
@@ -2815,6 +2856,8 @@ impl Server {
             last_broadcast: now,
             last_telemetry_log: now,
             last_housekeeping: now,
+            capacity_warned: std::collections::BTreeSet::new(),
+            last_slow_tick_log: None,
             last_pop_owner_sync: now,
             world_vehicles_dirty: false,
             world_props_dirty: false,
@@ -4068,7 +4111,7 @@ impl Server {
                 (
                     200,
                     format!(
-                        r#"{{"name":"{}","profile":"{}","players":{},"bots":{},"max_players":{},"tick_rate_hz":{},"server_tick":{},"uptime_secs":{},"active_bans":{},"running_resources":{},"whitelist_only":{},"whitelist_count":{}}}"#,
+                        r#"{{"name":"{}","profile":"{}","players":{},"bots":{},"max_players":{},"tick_rate_hz":{},"server_tick":{},"uptime_secs":{},"active_bans":{},"running_resources":{},"whitelist_only":{},"whitelist_count":{},"capacity":{}}}"#,
                         escape_json_str(&s.name),
                         s.server_profile,
                         s.real_players,
@@ -4081,6 +4124,7 @@ impl Server {
                         running,
                         self.config.whitelist_only,
                         self.whitelist.len(),
+                        capacity_json(&self.capacity_gauges()),
                     ),
                 )
             }
@@ -4172,9 +4216,17 @@ impl Server {
                     format!(r#"{{"ok":false,"error":"{}"}}"#, escape_json_str(&err)),
                 ),
             },
-            AdminApiRequest::Logs { since, limit } => {
-                (200, self.log_buffer.to_json_since(since, limit))
-            }
+            AdminApiRequest::Logs {
+                since,
+                before,
+                limit,
+                level,
+                target,
+            } => (
+                200,
+                self.log_buffer
+                    .to_json_page(since, before, limit, &level, &target),
+            ),
             AdminApiRequest::GetSetup => (
                 200,
                 format!(
@@ -6525,6 +6577,8 @@ impl Server {
     pub fn step(&mut self, now: Instant) {
         let step_started = Instant::now();
         let mut ran_tick = false;
+        let mut phases = [0u64; STEP_PHASES.len()];
+        let mut lap = step_started;
         // 1. Drain incoming UDP packets directly via stack buffer (0 heap allocations per datagram).
         let mut rx_buf = [0u8; MAX_WIRE_PACKET_SIZE + 64];
         let mut received = 0usize;
@@ -6558,6 +6612,7 @@ impl Server {
             }
         }
 
+        phases[0] = take_lap_us(&mut lap);
         // 2. Evict timed-out clients, expired connecting deferrals, & stale pending handshake sessions.
         self.evict_timed_out(now);
         self.evict_timed_out_connecting(now);
@@ -6567,6 +6622,15 @@ impl Server {
                 now.saturating_duration_since(p.established_at) < PENDING_SESSION_TIMEOUT
             });
             self.ip_guard.prune_stale(now);
+            // Instanced door states of buckets nobody is in are dead weight against the cap.
+            let live_buckets: std::collections::BTreeSet<u32> = self
+                .clients
+                .values()
+                .map(|c| c.routing_bucket)
+                .chain(self.bots.values().map(|b| b.routing_bucket))
+                .collect();
+            self.world_state.prune_bucket_doors(&live_buckets);
+            self.check_capacity_gauges();
             let now_unix = BanList::now_unix_secs();
             if self.bans.prune_expired(now_unix) > 0 {
                 self.persist_bans();
@@ -6614,6 +6678,7 @@ impl Server {
             self.sync_onesync_zone_population_owners();
         }
 
+        phases[1] = take_lap_us(&mut lap);
         // 3. Broadcast tick (fixed-phase deadline prevents sawtooth jitter; clamp only on >2 tick overrun).
         if now.saturating_duration_since(self.last_broadcast) >= self.tick_interval {
             ran_tick = true;
@@ -6637,6 +6702,7 @@ impl Server {
             self.broadcast_snapshots_and_vehicles(now);
         }
 
+        phases[2] = take_lap_us(&mut lap);
         // 4. Retransmit unacked reliable packets & flush dirty acks (0 allocations in steady state).
         {
             let socket = &self.socket;
@@ -6682,6 +6748,7 @@ impl Server {
             }
         }
 
+        phases[3] = take_lap_us(&mut lap);
         self.poll_written_clips();
 
         // 5. Poll authenticated TCP RCON (when enabled via `rcon_password`).
@@ -6716,6 +6783,7 @@ impl Server {
             self.web_panel = Some(panel);
         }
 
+        phases[4] = take_lap_us(&mut lap);
         // 6. Periodic signed heartbeat to configured resource-based masterlist (non-blocking).
         if let Some(rx) = &self.heartbeat_result_rx {
             while let Ok(outcome) = rx.try_recv() {
@@ -6776,9 +6844,55 @@ impl Server {
 
         // Tick telemetry covers the whole step that ran the broadcast: receive, eviction,
         // housekeeping, the tick itself, retransmits, HTTP, admin and heartbeat work.
+        phases[5] = take_lap_us(&mut lap);
         if ran_tick {
             let elapsed_us = step_started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
             self.record_tick_sample_us(elapsed_us);
+            self.report_slow_tick(now, elapsed_us, &phases);
+        }
+    }
+
+    /// Logs the three slowest step phases when a tick took longer than its interval (at most
+    /// once per `SLOW_TICK_LOG_INTERVAL`).
+    fn report_slow_tick(&mut self, now: Instant, elapsed_us: u64, phases: &[u64; STEP_PHASES.len()]) {
+        if elapsed_us <= self.tick_interval.as_micros() as u64
+            || self
+                .last_slow_tick_log
+                .is_some_and(|t| now.saturating_duration_since(t) < SLOW_TICK_LOG_INTERVAL)
+        {
+            return;
+        }
+        self.last_slow_tick_log = Some(now);
+        let top = top_phases(phases);
+        tracing::warn!(
+            tick = self.server_tick,
+            elapsed_us,
+            budget_us = self.tick_interval.as_micros() as u64,
+            top = %top,
+            "slow server tick"
+        );
+    }
+
+    /// `(name, used, cap)` for each capped table.
+    pub fn capacity_gauges(&self) -> Vec<(&'static str, usize, usize)> {
+        let (global, bucket, cap) = self.world_state.door_usage();
+        vec![
+            ("global_doors", global, cap),
+            ("bucket_doors", bucket, cap),
+            ("pending_sessions", self.pending_sessions.len(), MAX_PENDING_SESSIONS),
+        ]
+    }
+
+    /// Warns once when a table crosses `CAPACITY_WARN_RATIO`; re-arms when it drops below.
+    fn check_capacity_gauges(&mut self) {
+        for (name, used, cap) in self.capacity_gauges() {
+            if used * 100 >= cap * CAPACITY_WARN_PCT {
+                if self.capacity_warned.insert(name) {
+                    tracing::warn!(table = name, used, cap, "capped table above 80% capacity");
+                }
+            } else {
+                self.capacity_warned.remove(name);
+            }
         }
     }
 
@@ -14246,6 +14360,19 @@ fn player_facing_disconnect_reason(reason: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn slow_tick_top_phases_and_capacity_json() {
+        use super::{capacity_json, top_phases};
+        assert_eq!(
+            top_phases(&[5, 900, 40, 700, 0, 800]),
+            "evict_housekeeping=900us, heartbeat_telemetry=800us, reliable_resends=700us"
+        );
+        assert_eq!(
+            capacity_json(&[("a", 3, 10)]),
+            r#"[{"name":"a","used":3,"cap":10}]"#
+        );
+    }
+
     #[test]
     fn vehicle_updates_pair_with_their_frame_and_stamp_from_motion() {
         use super::{same_vehicle_frame, stamp_from_motion};

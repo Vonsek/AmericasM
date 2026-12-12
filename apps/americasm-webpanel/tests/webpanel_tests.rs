@@ -1241,6 +1241,10 @@ fn v2_4_webpanel_proxies_resmon_and_live_logs_with_flat_industrial_css() {
                 r#"{"latest_seq":9,"entries":[{"seq":8,"unix_secs":1700000100,"level":"INFO","target":"resources","message":"restarted americasm-chat"}]}"#
                     .to_owned(),
             ),
+            ("GET", "/v1/logs?since=0&limit=100&before=5&level=WARN&target=res.a") => (
+                200,
+                r#"{"latest_seq":9,"has_more":false,"entries":[]}"#.to_owned(),
+            ),
             _ => (404, format!(r#"{{"error":"unexpected {method} {path}"}}"#)),
         }
     });
@@ -1262,6 +1266,18 @@ fn v2_4_webpanel_proxies_resmon_and_live_logs_with_flat_industrial_css() {
     assert_eq!(st_lg, 200, "lg_body={lg_body}");
     assert!(lg_body.contains(r#""latest_seq":9"#));
     assert!(lg_body.contains("restarted americasm-chat"));
+
+    // Older-page cursor and filters are forwarded.
+    let (st_old, _, old_body) = raw_http_request(
+        panel.addr,
+        "GET",
+        "/api/logs?before=5&level=WARN&target=res.a",
+        &auth,
+        None,
+    )
+    .unwrap();
+    assert_eq!(st_old, 200, "old_body={old_body}");
+    assert!(old_body.contains(r#""has_more":false"#));
 }
 
 #[test]
