@@ -32,7 +32,7 @@ pub const DEFAULT_ASSET_HTTP_BIND: &str = "0.0.0.0:30122";
 /// Default filename storing the auto-generated Bearer admin token for localhost Web Admin Panel.
 pub const DEFAULT_ADMIN_TOKEN_FILE: &str = "admin_token.txt";
 
-/// All 21 bundled modular Lua 5.4 server/client resources.
+/// Bundled modular Lua 5.4 server/client resources in startup order.
 pub const ALL_BUNDLED_RESOURCES: &[&str] = &[
     "americasm-lib",
     "americasm-permissions",
@@ -107,7 +107,7 @@ pub enum WorldPreset {
 }
 
 impl WorldPreset {
-    /// First-run choices only. Never reinterpret an owner's existing enabled_resources list.
+    /// Explicit starter choices only. Never infer a resource list from the preset label on load.
     pub fn starter_resources(self) -> Vec<&'static str> {
         ALL_BUNDLED_RESOURCES
             .iter()
@@ -129,6 +129,123 @@ impl WorldPreset {
             })
             .collect()
     }
+}
+
+/// Write only a stock starter plan. A hand-edited load order, custom scripts or explicit
+/// exclusions require the operator to edit the file directly. Live state is untouched.
+pub(crate) fn stage_starter(path: Option<&Path>, preset: WorldPreset) -> (u16, String) {
+    let Some(path) = path.filter(|p| {
+        p.extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"))
+    }) else {
+        return (
+            409,
+            r#"{"error":"Select a server.toml configuration first"}"#.into(),
+        );
+    };
+    let Ok(existing) = fs::read_to_string(path) else {
+        return (
+            409,
+            r#"{"error":"Cannot read the existing server.toml"}"#.into(),
+        );
+    };
+    let cfg = ServerConfig::parse_toml(&existing);
+    let stock = [
+        WorldPreset::RpStarter,
+        WorldPreset::Freeroam,
+        WorldPreset::BlankSandbox,
+        WorldPreset::Custom,
+    ]
+    .iter()
+    .any(|mode| cfg.enabled_resources == mode.starter_resources());
+    // Parsing the last value is fine on startup, but rewriting duplicates would erase
+    // earlier choices. A replicated override could also keep Lua on the previous mode.
+    let mut seen_list = false;
+    let ambiguous = collect_toml_kv_lines(&existing)
+        .iter()
+        .any(|(section, key, value)| {
+            if section == "replicated_convars" && unquote(key).eq_ignore_ascii_case("world_preset")
+            {
+                return true;
+            }
+            if !key.eq_ignore_ascii_case("enabled_resources")
+                || SETUP_PATCH_SKIP_SECTIONS.contains(&section.as_str())
+            {
+                return false;
+            }
+            let duplicate = std::mem::replace(&mut seen_list, true);
+            duplicate
+                || !value.starts_with('[')
+                || !value.ends_with(']')
+                || value[1..value.len() - 1].contains(['[', ']', '='])
+        });
+    if ambiguous
+        || !stock
+        || !cfg.disabled_resources.is_empty()
+        || cfg.preset == WorldPreset::Custom
+    {
+        return (
+            409,
+            r#"{"error":"Custom startup settings detected. Edit server.toml directly."}"#.into(),
+        );
+    }
+    let resources = preset
+        .starter_resources()
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let economy = preset == WorldPreset::RpStarter;
+    let mut updates: Vec<(&str, &[&str], String)> = vec![
+        (
+            "world",
+            &["preset", "world_preset"],
+            format!("\"{preset}\""),
+        ),
+        ("world", &["enable_economy"], economy.to_string()),
+        ("world", &["disable_sp_economy"], "true".into()),
+        (
+            "resources",
+            &["enabled_resources"],
+            format_toml_string_list(&resources),
+        ),
+    ];
+    // Keep custom discovery tags. Only the exact wizard default follows the starter.
+    if cfg.tags == [cfg.preset.to_string(), "cross-play".to_owned()] {
+        updates.push((
+            "server",
+            &["tags", "sv_tags"],
+            format!(r#"["{preset}", "cross-play"]"#),
+        ));
+    }
+    let mut next = patch_server_toml_keys(&existing, &updates);
+    if existing.starts_with('\u{feff}') {
+        next.insert(0, '\u{feff}');
+    }
+    if existing.contains("\r\n") {
+        next = next.replace('\n', "\r\n");
+    }
+    let check = ServerConfig::parse_toml(&next);
+    if !check.enabled_resources_explicit
+        || check.ensured_resources != resources
+        || check.preset != preset
+        || check.enable_economy != economy
+        || !check.disable_sp_economy
+    {
+        return (
+            409,
+            r#"{"error":"Could not verify the startup configuration"}"#.into(),
+        );
+    }
+    if write_config_atomically(path, &next).is_err() {
+        return (500, r#"{"error":"Could not save server.toml"}"#.into());
+    }
+    (
+        200,
+        format!(
+            r#"{{"ok":true,"restart_required":true,"starter":"{preset}","resource_count":{}}}"#,
+            resources.len()
+        ),
+    )
 }
 
 impl fmt::Display for WorldPreset {

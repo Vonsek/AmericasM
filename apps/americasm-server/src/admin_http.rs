@@ -264,6 +264,7 @@ pub enum AdminApiRequest {
         target: String,
     },
     GetSetup,
+    StageStarter(crate::config::WorldPreset),
     SaveSetup {
         patch: SetupWizardPatch,
     },
@@ -885,10 +886,28 @@ impl AdminHttpServer {
             ("GET", "/v1/setup") => AdminApiRequest::GetSetup,
             ("POST", "/v1/setup") => {
                 let patch = parse_setup_wizard_patch(body_str);
-                if patch.is_empty() {
-                    return build_json_response(400, r#"{"error":"missing valid setup fields"}"#);
+                if find_json_field_value(body_str, "starter").is_some() {
+                    use crate::config::WorldPreset;
+                    let starter = parse_json_str(body_str, "starter")
+                        .and_then(|value| value.parse::<WorldPreset>().ok());
+                    let Some(mode) =
+                        starter.filter(|m| *m != WorldPreset::Custom && patch.is_empty())
+                    else {
+                        return build_json_response(
+                            400,
+                            r#"{"error":"Choose a starter separately from live settings"}"#,
+                        );
+                    };
+                    AdminApiRequest::StageStarter(mode)
+                } else {
+                    if patch.is_empty() {
+                        return build_json_response(
+                            400,
+                            r#"{"error":"missing valid setup fields"}"#,
+                        );
+                    }
+                    AdminApiRequest::SaveSetup { patch }
                 }
-                AdminApiRequest::SaveSetup { patch }
             }
             ("GET", "/v1/loading-screen") => AdminApiRequest::GetLoadingScreen,
             ("POST", "/v1/loading-screen") => {
@@ -1974,13 +1993,6 @@ pub const BUILTIN_SETUP_HTML: &str = r#"<!DOCTYPE html>
       <h2>Server Profile</h2>
       <form id="setup-form" class="stack">
         <label class="field"><span>Server Name</span><input id="s-name" type="text" class="input" value="AmericasM Dedicated Server" required></label>
-        <label class="field"><span>Gameplay Preset</span>
-          <select id="s-preset" class="input">
-            <option value="rp-starter">rp-starter (Full 19-resource RP City)</option>
-            <option value="freeroam" selected>freeroam (Open Sandbox + Vehicles/Chat/Voice)</option>
-            <option value="blank-sandbox">blank-sandbox (Minimal Clean World)</option>
-          </select>
-        </label>
         <div class="grid2">
           <label class="field"><span>Max Players (1 to 1024)</span><input id="s-max" type="number" min="1" max="1024" class="input" value="64"></label>
           <label class="field"><span>UDP Bind Address</span><input id="s-bind" type="text" class="input mono" value="0.0.0.0:30120"></label>
@@ -2006,6 +2018,21 @@ pub const BUILTIN_SETUP_HTML: &str = r#"<!DOCTYPE html>
         <button id="setup-save-btn" type="submit" class="btn btn-primary">Save Configuration</button>
         <div id="setup-msg" class="msg" role="status" aria-live="polite"></div>
       </form>
+    </section>
+    <section class="card stack">
+      <h2>Resources for next start</h2>
+      <p>Current server setting <strong id="active-starter">Unknown</strong></p>
+      <p>Save a bundled startup list and its economy settings separately. Running scripts stay active until restart. Edit custom lists in server.toml.</p>
+      <label class="field"><span>Startup mode</span>
+        <select id="s-preset" class="input">
+          <option value="" selected>Choose a mode</option>
+          <option value="rp-starter">RP Starter</option>
+          <option value="freeroam">Freeroam</option>
+          <option value="blank-sandbox">Blank Sandbox (no resources)</option>
+        </select>
+      </label>
+      <button id="starter-save-btn" type="button" class="btn btn-primary">Save for next start</button>
+      <div id="starter-msg" class="msg" role="status" aria-live="polite"></div>
     </section>
   </div>
   <script src="/panel.js"></script>
@@ -2140,7 +2167,7 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
       if (!r.ok) { setMsg(msg, describe(r), "err"); return; }
       const d = r.data || {};
       if (d.name) { el("s-name").value = d.name; }
-      if (d.preset) { el("s-preset").value = d.preset; }
+      el("active-starter").textContent = d.preset || "Unknown";
       if (d.max_players) { el("s-max").value = String(d.max_players); }
       if (d.bind) { el("s-bind").value = d.bind; }
       if (d.visibility) { el("s-vis").value = d.visibility; }
@@ -2150,6 +2177,22 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     }
     updatePortHint();
     el("setup-load-btn").addEventListener("click", loadSetup);
+    const starterBtn = el("starter-save-btn");
+    starterBtn.addEventListener("click", async function () {
+      token = tokIn.value.trim();
+      const msg = el("starter-msg");
+      const starter = el("s-preset").value;
+      if (!token) { setMsg(msg, "Paste the admin token first.", "err"); tokIn.focus(); return; }
+      if (!starter) { setMsg(msg, "Choose a startup mode.", "err"); return; }
+      starterBtn.disabled = true;
+      const r = await api("POST", "/v1/setup", { starter });
+      starterBtn.disabled = false;
+      if (r.ok && r.data && r.data.restart_required === true) {
+        setMsg(msg, "Saved " + starter + " for next start. Running resources are unchanged.", "ok");
+      } else {
+        setMsg(msg, r.ok ? "The server did not confirm the startup list." : describe(r), "err");
+      }
+    });
     el("setup-form").addEventListener("submit", async function (ev) {
       ev.preventDefault();
       token = tokIn.value.trim();
@@ -2161,7 +2204,6 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
       saveBtn.textContent = "Saving...";
       const r = await api("POST", "/v1/setup", {
         name: el("s-name").value.trim(),
-        preset: el("s-preset").value,
         max_players: Number(el("s-max").value) || 64,
         bind: el("s-bind").value.trim(),
         visibility: el("s-vis").value,

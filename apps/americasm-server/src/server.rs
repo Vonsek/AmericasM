@@ -4226,6 +4226,9 @@ impl Server {
                 self.log_buffer
                     .to_json_page(since, before, limit, &level, &target),
             ),
+            AdminApiRequest::StageStarter(mode) => {
+                crate::config::stage_starter(self.config.config_path.as_deref(), mode)
+            }
             AdminApiRequest::GetSetup => (
                 200,
                 format!(
