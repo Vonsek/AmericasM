@@ -742,36 +742,18 @@ impl WebPanelServer {
                     .unwrap_or(100)
                     .clamp(1, 256);
                 let mut upstream_path = format!("/v1/logs?since={since}&limit={limit}");
-                if let Some(res) = query.and_then(|q| parse_query_str_param(q, "resource")) {
-                    upstream_path.push_str(&format!("&resource={}", percent_encode_param(&res)));
+                if let Some(before) = query
+                    .and_then(|q| parse_query_u64_param(q, "before"))
+                    .filter(|&b| b > 0)
+                {
+                    upstream_path.push_str(&format!("&before={before}"));
                 }
-                if let Some(lvl) = query.and_then(|q| parse_query_str_param(q, "level")) {
-                    upstream_path.push_str(&format!("&level={}", percent_encode_param(&lvl)));
-                }
-                match upstream_http_request(
-                    &self.config.api_url,
-                    DEFAULT_API_PORT,
-                    "GET",
-                    &upstream_path,
-                    Some(&self.config.api_token),
-                    None,
-                ) {
-                    Ok((status, resp_body)) => {
-                        let safe_body = if resp_body.trim().is_empty() {
-                            "{}".to_owned()
-                        } else {
-                            redact_secrets(&resp_body)
-                        };
-                        build_json_response(status, &safe_body)
+                for key in ["level", "target"] {
+                    if let Some(v) = query.and_then(|q| parse_query_log_filter(q, key)) {
+                        upstream_path.push_str(&format!("&{key}={v}"));
                     }
-                    Err(err) => build_json_response(
-                        502,
-                        &format!(
-                            r#"{{"error":"upstream admin API unreachable","detail":"{}"}}"#,
-                            escape_json_str(&err.to_string())
-                        ),
-                    ),
                 }
+                self.proxy_admin_api("GET", &upstream_path, None)
             }
             ("POST", "/api/kick") => {
                 let Some(pid) = parse_json_u16(body, "player_id").filter(|&id| id > 0) else {
@@ -1591,6 +1573,8 @@ impl WebPanelServer {
             Ok((status, resp_body)) => {
                 let safe_body = if resp_body.trim().is_empty() {
                     "{}".to_owned()
+                } else if upstream_path.starts_with("/v1/logs?") {
+                    redact_secrets(&resp_body)
                 } else {
                     resp_body
                 };
@@ -1728,17 +1712,6 @@ pub fn required_role_for_route(method: &str, path: &str) -> AdminRole {
     }
 }
 
-fn parse_query_u64_param(query: &str, key: &str) -> Option<u64> {
-    for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=')
-            && k == key
-        {
-            return v.trim().parse::<u64>().ok();
-        }
-    }
-    None
-}
-
 fn parse_query_str_param(query: &str, key: &str) -> Option<String> {
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=')
@@ -1753,16 +1726,29 @@ fn parse_query_str_param(query: &str, key: &str) -> Option<String> {
     None
 }
 
-fn percent_encode_param(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
+fn parse_query_u64_param(query: &str, key: &str) -> Option<u64> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == key
+        {
+            return v.trim().parse::<u64>().ok();
         }
     }
-    out
+    None
+}
+
+/// Non-empty value of `key` limited to log-filter characters, so it is safe to forward verbatim.
+fn parse_query_log_filter(query: &str, key: &str) -> Option<String> {
+    let (_, v) = query
+        .split('&')
+        .filter_map(|p| p.split_once('='))
+        .find(|(k, _)| *k == key)?;
+    let v: String = v
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '.' | '-'))
+        .take(64)
+        .collect();
+    (!v.is_empty()).then_some(v)
 }
 
 fn has_json_content_type(headers: &str) -> bool {

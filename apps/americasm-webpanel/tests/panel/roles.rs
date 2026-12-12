@@ -633,3 +633,33 @@ fn panel_does_not_claim_a_healthy_supervisor_or_active_policy_before_loading() {
     assert!(APP_JS.contains("Player history unavailable"));
     assert!(APP_JS.contains("control.disabled = !available"));
 }
+
+#[test]
+fn paged_resource_logs_keep_target_and_level_filters_and_redact_the_response() {
+    let mock = MockUpstream::start(|method, path, _, _| {
+        if method == "GET"
+            && path == "/v1/logs?since=0&limit=20&before=88&level=WARN&target=example-job"
+        {
+            return (
+                200,
+                r#"{"entries":[{"seq":84,"message":"token=examplePrivate123"}]}"#.to_owned(),
+            );
+        }
+        (404, "{}".to_owned())
+    });
+    let panel = PanelHarness::start(WebPanelConfig::new(
+        format!("http://{}", mock.addr),
+        "test-log-owner",
+    ));
+    let (status, _, body) = raw_http_request(
+        panel.addr,
+        "GET",
+        "/api/logs?before=88&target=example-job&level=WARN&limit=20",
+        &[("Authorization", "Bearer test-log-owner")],
+        None,
+    )
+    .unwrap();
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains(r#""seq":84"#));
+    assert!(!body.contains("examplePrivate123"));
+}

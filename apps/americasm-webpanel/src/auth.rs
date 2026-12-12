@@ -9,6 +9,66 @@ use std::path::{Path, PathBuf};
 mod accounts;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// Role-Based Access Control (RBAC) tier for multi-admin web panel accounts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum AdminRole {
+    Viewer = 1,
+    Moderator = 2,
+    Admin = 3,
+    Superadmin = 4,
+}
+
+impl AdminRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Viewer => "viewer",
+            Self::Moderator => "moderator",
+            Self::Admin => "admin",
+            Self::Superadmin => "superadmin",
+        }
+    }
+
+    pub fn parse_role(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "viewer" => Some(Self::Viewer),
+            "moderator" | "mod" => Some(Self::Moderator),
+            "admin" => Some(Self::Admin),
+            "superadmin" | "owner" => Some(Self::Superadmin),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` if `self` meets or exceeds the `required` RBAC tier.
+    #[inline]
+    pub fn allows(self, required: Self) -> bool {
+        self >= required
+    }
+}
+
+/// Authenticated admin identity attached to a Bearer token or HttpOnly session cookie.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminIdentity {
+    pub username: String,
+    pub role: AdminRole,
+}
+
+/// Public (non-secret) view of a configured admin account.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminAccountInfo {
+    pub username: String,
+    pub role: AdminRole,
+    pub created_unix_secs: u64,
+    pub builtin: bool,
+}
+
+#[derive(Clone)]
+struct AdminAccountRecord {
+    username: String,
+    role: AdminRole,
+    token_hash: [u8; 32],
+    created_unix_secs: u64,
+}
+
 /// Maximum secret token file size read by `--api-token-file` / `--panel-token-file`.
 const MAX_TOKEN_FILE_BYTES: u64 = 4_096;
 
@@ -168,67 +228,7 @@ fn evict_for_capacity(
     }
 }
 
-/// Role-Based Access Control (RBAC) tier for multi-admin web panel accounts.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
-pub enum AdminRole {
-    Viewer = 1,
-    Moderator = 2,
-    Admin = 3,
-    Superadmin = 4,
-}
-
-impl AdminRole {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Viewer => "viewer",
-            Self::Moderator => "moderator",
-            Self::Admin => "admin",
-            Self::Superadmin => "superadmin",
-        }
-    }
-
-    pub fn parse_role(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "viewer" => Some(Self::Viewer),
-            "moderator" | "mod" => Some(Self::Moderator),
-            "admin" => Some(Self::Admin),
-            "superadmin" | "owner" => Some(Self::Superadmin),
-            _ => None,
-        }
-    }
-
-    /// Returns `true` if `self` meets or exceeds the `required` RBAC tier.
-    #[inline]
-    pub fn allows(self, required: Self) -> bool {
-        self >= required
-    }
-}
-
-/// Authenticated admin identity attached to a Bearer token or HttpOnly session cookie.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct AdminIdentity {
-    pub username: String,
-    pub role: AdminRole,
-}
-
-/// Public (non-secret) view of a configured admin account.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct AdminAccountInfo {
-    pub username: String,
-    pub role: AdminRole,
-    pub created_unix_secs: u64,
-    pub builtin: bool,
-}
-
-#[derive(Clone)]
-struct AdminAccountRecord {
-    username: String,
-    role: AdminRole,
-    token_hash: [u8; 32],
-    created_unix_secs: u64,
-}
-
-/// Manages constant-time Bearer token validation, multi-admin RBAC, HttpOnly session cookies, and IP rate limits.
+/// Manages constant-time Bearer token validation, HttpOnly session cookies, and IP rate limits.
 pub struct AuthManager {
     token_hash: [u8; 32],
     accounts: Vec<AdminAccountRecord>,

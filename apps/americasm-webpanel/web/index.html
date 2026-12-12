@@ -606,13 +606,14 @@
             </div>
             <div class="action-group">
               <span class="badge badge-ok">Secrets Redacted</span>
-              <input id="logs-resource-filter" type="search" class="input btn-sm" placeholder="Filter resource/target...">
               <select id="logs-level-filter" class="input btn-sm" aria-label="Log level filter">
                 <option value="ALL">All Levels</option>
                 <option value="INFO">INFO</option>
                 <option value="WARN">WARN</option>
                 <option value="ERROR">ERROR</option>
               </select>
+              <input id="logs-target-filter" class="input btn-sm" type="text" maxlength="64" placeholder="Resource / target" aria-label="Log resource filter">
+              <button id="logs-older-btn" type="button" class="btn btn-sm" disabled>Load older</button>
               <button id="logs-pause-btn" type="button" class="btn btn-sm">Pause Stream</button>
               <button id="logs-clear-btn" type="button" class="btn btn-sm btn-ghost">Clear View</button>
             </div>
