@@ -1,0 +1,131 @@
+/* Flat Industrial Design #2 stylesheet for example-nui-menu (zero gradients, zero glow shadows). */
+:root {
+  --bg-surface: #232C39;
+  --bg-surface-hover: #2A3545;
+  --bg-inset: #11161E;
+  --border: #2E3A4B;
+  --border-subtle: #232C3A;
+  --text-primary: #F0F4F8;
+  --text-secondary: #9AB0C4;
+  --text-muted: #6B7E91;
+  --accent-blue: #4CA3E8;
+  --accent-play: #4C7A17;
+  --accent-play-hover: #3F6513;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+}
+
+.overlay {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background-color: rgba(17, 22, 30, 0.72);
+}
+
+.overlay[hidden] {
+  display: none;
+}
+
+.panel {
+  width: 420px;
+  max-width: 92vw;
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.panel-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 14px 16px;
+  background-color: var(--bg-inset);
+  border-bottom: 1px solid var(--border);
+}
+
+.kicker {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  color: var(--accent-blue);
+}
+
+.panel-header h1 {
+  margin: 2px 0 0;
+  font-size: 18px;
+  font-weight: 700;
+}
+
+.btn-close {
+  background-color: var(--bg-surface);
+  color: var(--text-secondary);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 5px 10px;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.btn-close:hover {
+  background-color: var(--bg-surface-hover);
+  color: var(--text-primary);
+}
+
+.action-list {
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.action-btn {
+  width: 100%;
+  text-align: left;
+  background-color: var(--bg-inset);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 10px 12px;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.action-btn:hover {
+  background-color: var(--bg-surface-hover);
+  border-color: var(--accent-blue);
+}
+
+.action-title {
+  display: block;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.action-detail {
+  display: block;
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.panel-footer {
+  padding: 10px 16px;
+  border-top: 1px solid var(--border-subtle);
+  font-size: 11px;
+  color: var(--text-muted);
+}

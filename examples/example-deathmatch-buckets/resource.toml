@@ -1,0 +1,14 @@
+[resource]
+api_version = 2
+name = "example-deathmatch-buckets"
+version = "1.0.0"
+author = "AmericasM Team"
+description = "Isolated routing-bucket deathmatch arena with spawn rotation, return positions and session scores."
+
+[capabilities]
+routing_buckets = true
+
+[scripts]
+shared = ["shared/arena.lua"]
+server = ["server/main.lua"]
+client = ["client/main.lua"]

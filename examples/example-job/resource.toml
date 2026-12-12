@@ -1,0 +1,11 @@
+[resource]
+api_version = 2
+name = "example-job"
+version = "1.0.0"
+author = "AmericasM Team"
+description = "Self-contained courier delivery job with server-validated drop-offs, streak bonuses, and authoritative cash payouts."
+
+[scripts]
+shared = ["shared/routes.lua"]
+server = ["server/main.lua"]
+client = ["client/main.lua"]

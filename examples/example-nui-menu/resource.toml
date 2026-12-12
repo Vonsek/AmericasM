@@ -1,0 +1,19 @@
+[resource]
+api_version = 2
+name = "example-nui-menu"
+version = "1.0.0"
+author = "AmericasM Team"
+description = "Open and close a WebView2 menu, route a choice to the server and release input."
+
+[capabilities]
+nui = true
+
+[scripts]
+server = ["server/main.lua"]
+client = ["client/main.lua"]
+
+[nui]
+page = "ui/index.html"
+layer = "modal"
+cursor_allowed = true
+files = ["ui/index.html", "ui/style.css", "ui/app.js"]

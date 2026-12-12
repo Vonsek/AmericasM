@@ -1,0 +1,11 @@
+[resource]
+api_version = 2
+name = "example-race"
+version = "1.0.0"
+author = "AmericasM Team"
+description = "Checkpoint race gamemode with server-checked gates, blips and a top-five session leaderboard."
+
+[scripts]
+shared = ["shared/track.lua"]
+server = ["server/main.lua"]
+client = ["client/main.lua"]

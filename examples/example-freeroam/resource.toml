@@ -1,0 +1,11 @@
+[resource]
+api_version = 2
+name = "example-freeroam"
+version = "1.0.0"
+author = "AmericasM Team"
+description = "List landmarks and move to a server-defined destination with a per-player cooldown."
+
+[scripts]
+shared = ["shared/config.lua"]
+server = ["server/main.lua"]
+client = ["client/main.lua"]

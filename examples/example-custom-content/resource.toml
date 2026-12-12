@@ -1,0 +1,19 @@
+[resource]
+api_version = 2
+name = "example-custom-content"
+version = "1.0.0"
+author = "AmericasM Team"
+description = "Catalog and permission-gated placement requests. Supply your own compatible assets for streaming."
+
+[capabilities]
+entity_spawn = true
+
+[scripts]
+shared = ["shared/catalog.lua"]
+server = ["server/main.lua"]
+client = ["client/main.lua"]
+
+[stream]
+# Drop converted RAGE9 assets (.zft, .zdr, .zdd, .ztd, .ttpf, .zbn, .ztyp, .zmap)
+# into stream/ and list their relative paths here:
+assets = []
