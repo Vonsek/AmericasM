@@ -741,3 +741,21 @@ fn independent_pages_do_not_cut_through_gpu_or_system_allocations() {
     let (sys, gfx) = aligned.finish();
     assert_eq!((sys.len(), gfx.len()), (PAGE + 16, PAGE + 16));
 }
+
+#[test]
+fn accepts_static_data_when_optional_vertex_alias_is_null() {
+    use americasm_assetconv::{building::read_static, rsc7::decode};
+    let mut d = triangle();
+    set(&mut d, 672, 0);
+    let load = |s: Vec<u8>| read_static(&decode(&resource(165, s), 165).unwrap(), None);
+    let part = load(d.clone()).unwrap();
+    assert_eq!(part.meshes[0].vertices.positions[1], [1., 0., 0.]);
+    let mut missing = d.clone();
+    set(&mut missing, 688, 0);
+    assert!(load(missing).is_err());
+    let mut conflict = d.clone();
+    sys(&mut conflict, 632, 820);
+    assert!(load(conflict).is_err());
+    sys(&mut d, 672, 836);
+    assert!(load(d).is_err());
+}
