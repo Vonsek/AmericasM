@@ -557,7 +557,8 @@ pub fn write_standalone_drawable(
     // Drawable bounds & LOD distances
     if total_aabb.is_valid() {
         write_f32(&mut b.sys, dr_off + 0x2C, total_aabb.radius());
-        for k in 0..3 {
+        for (k, center) in total_aabb.center().into_iter().enumerate() {
+            write_f32(&mut b.sys, dr_off + 0x20 + k * 4, center);
             write_f32(&mut b.sys, dr_off + 0x30 + k * 4, total_aabb.min[k]);
             write_f32(&mut b.sys, dr_off + 0x40 + k * 4, total_aabb.max[k]);
         }

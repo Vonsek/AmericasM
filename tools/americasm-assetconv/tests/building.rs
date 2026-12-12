@@ -188,5 +188,14 @@ fn converts_real_layout_with_embedded_and_external_mips() {
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
+    let output = fs::read(dir.join("tangent/test_prop.zdr")).unwrap();
     fs::remove_dir_all(dir).unwrap();
+    let dr = americasm_assetconv::rsc::header::Rsc8Container::from_rsc8_bytes(&output).unwrap();
+    for (i, expected) in [0.5, 0.5, 0.0].into_iter().enumerate() {
+        let start = 32 + 4 * i;
+        assert_eq!(
+            f32::from_le_bytes(dr.sys[start..start + 4].try_into().unwrap()),
+            expected
+        );
+    }
 }
