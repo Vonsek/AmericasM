@@ -23,8 +23,10 @@ The tool refuses to replace existing report files. Use a new output directory fo
 Use a fresh destination under private scratch storage outside the checkout.
 
 ```text
-cargo run --locked --release -p americasm-assetconv -- building test_prop INPUT.ydr INPUT.ytd NEW_DIRECTORY
+cargo run --locked --release -p americasm-assetconv -- building test_prop INPUT.ydr INPUT.ytd NEW_DIRECTORY [PARENT.ytd ...]
 ```
+
+Pass parent dictionaries in the order declared in gtxd.meta, nearest first. Only unresolved sampler names are taken from parents. Missing images stop conversion.
 
 Reads a PC RSC7 v165 high-detail drawable with 36 or 52 byte vertices, its embedded images and a v13 dictionary. Accepts BC1, BC3, BC4 and BC5. The single-building limits are 128 MiB of linear image blocks, 4096 geometries and one million vertices and triangles each. Writes a standalone ZDR, synthetic ZTYP and raw-chunk TTPF. Before writing, the converter reads all three back to check geometry, material indices, diffuse keys, archetype bounds and every mip. Discard the destination if a filesystem write fails.
 

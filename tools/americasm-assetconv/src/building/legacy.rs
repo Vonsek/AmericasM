@@ -8,7 +8,7 @@ use crate::model::{
 use crate::rsc7::{Resource, Result, bytes, half, pointer, word};
 use crate::texture::{DxgiFormat, TextureInput, custom_texture_key};
 use crate::textures;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const ROOT: usize = 0x5000_0000;
 
@@ -25,13 +25,17 @@ fn load_images(
     ext: &str,
     images: &mut BTreeMap<String, TextureInput>,
     bytes_left: &mut usize,
+    missing: Option<&BTreeSet<String>>,
 ) -> Result<()> {
     for tex in textures::inspect(r, ext)?.textures {
+        let obj = r.segment(tex.address, 120)?;
+        let name = r.name(pointer(obj, 40)?)?;
+        if missing.is_some_and(|names| !names.contains(&name)) {
+            continue;
+        }
         *bytes_left = bytes_left
             .checked_sub(tex.size)
             .ok_or("building textures exceed 128 MiB")?;
-        let obj = r.segment(tex.address, 120)?;
-        let name = r.name(pointer(obj, 40)?)?;
         let format = match tex.format {
             0x31545844 => DxgiFormat::Bc1Unorm,
             0x35545844 => DxgiFormat::Bc3Unorm,
@@ -171,16 +175,22 @@ fn pointers<'a>(
         .chunks_exact(8))
 }
 
-pub fn import(pack: &str, drawable: &Resource, dictionary: &Resource) -> Result<Building> {
+pub fn import(
+    pack: &str,
+    drawable: &Resource,
+    dictionary: &Resource,
+    parents: &[std::path::PathBuf],
+) -> Result<Building> {
     let mut textures = BTreeMap::new();
     // Account for aliased pointers too. Small inputs may reference the same buffers many times.
     let mut budget = 128 * 1024 * 1024;
-    load_images(pack, dictionary, "ytd", &mut textures, &mut budget)?;
-    load_images(pack, drawable, "ydr", &mut textures, &mut budget)?;
+    load_images(pack, dictionary, "ytd", &mut textures, &mut budget, None)?;
+    load_images(pack, drawable, "ydr", &mut textures, &mut budget, None)?;
     let root = drawable.segment(ROOT, 96)?;
     let group = drawable.segment(pointer(root, 16)?, 32)?;
     let mut diffuse = Vec::new();
     let mut auxiliary = 0;
+    let mut missing = BTreeSet::new();
     for shader in pointers(drawable, group, 16)? {
         let sh = drawable.segment(pointer(shader, 0)?, 24)?;
         let n = usize::from(sh[16]);
@@ -196,12 +206,12 @@ pub fn import(pack: &str, drawable: &Resource, dictionary: &Resource) -> Result<
             }
             let object = drawable.segment(pointer(params, 16 * i + 8)?, 48)?;
             let name = drawable.name(pointer(object, 40)?)?;
-            let image = textures
-                .get(&name)
-                .ok_or_else(|| format!("missing texture {name}"))?;
+            if !textures.contains_key(&name) {
+                missing.insert(name.clone());
+            }
             let role = word(params, hash_offset + i * 4)?;
             if role == joaat_lower("DiffuseSampler") {
-                if key.replace(image.key).is_some() {
+                if key.replace(custom_texture_key(pack, &name)).is_some() {
                     return Err("multiple diffuse samplers".into());
                 }
             } else if role == joaat_lower("BumpSampler") || role == joaat_lower("SpecSampler") {
@@ -211,6 +221,29 @@ pub fn import(pack: &str, drawable: &Resource, dictionary: &Resource) -> Result<
             }
         }
         diffuse.push(key.ok_or("no diffuse sampler")?);
+    }
+    // Resolve only outstanding shader names, nearest ancestor first.
+    for path in parents {
+        if missing.is_empty() {
+            break;
+        }
+        let parent =
+            super::load(path, 13).map_err(|e| format!("parent {}: {e}", path.display()))?;
+        load_images(
+            pack,
+            &parent,
+            "ytd",
+            &mut textures,
+            &mut budget,
+            Some(&missing),
+        )?;
+        missing.retain(|name| !textures.contains_key(name));
+    }
+    if !missing.is_empty() {
+        return Err(format!(
+            "missing texture(s): {}",
+            missing.into_iter().collect::<Vec<_>>().join(", ")
+        ));
     }
     let mut meshes = Vec::new();
     let mut vertices_left = 1_000_000usize;

@@ -199,3 +199,41 @@ fn converts_real_layout_with_embedded_and_external_mips() {
         );
     }
 }
+
+#[test]
+fn loads_only_missing_images_from_parent_dictionary() {
+    let dir = std::env::temp_dir().join(format!("assetconv-parent-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let mut parent = vec![0; 4096];
+    dictionary(&mut parent, 0, "wall");
+    fs::write(dir.join("parent.ytd"), resource(13, parent)).unwrap();
+    let mut child = vec![0; 4096];
+    dictionary(&mut child, 0, "other");
+    fs::write(dir.join("surface.ytd"), resource(13, child)).unwrap();
+    fs::write(dir.join("shape.ydr"), resource(165, triangle())).unwrap();
+    assert!(!run(&dir, "out").status.success());
+    assert!(!dir.join("out").exists());
+    let result = Command::new(env!("CARGO_BIN_EXE_americasm-assetconv"))
+        .current_dir(&dir)
+        .args([
+            "building",
+            "test_prop",
+            "shape.ydr",
+            "surface.ytd",
+            "out",
+            "parent.ytd",
+        ])
+        .output()
+        .unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(
+        String::from_utf8(result.stdout)
+            .unwrap()
+            .contains("textures=3 mips=6")
+    );
+}
