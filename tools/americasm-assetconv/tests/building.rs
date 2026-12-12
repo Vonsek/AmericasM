@@ -556,3 +556,38 @@ fn repairs_only_broken_uvs_when_requested_in_the_manifest_job() {
         .unwrap();
     assert_eq!(v.uvs[0], [[-5.25, 0.75], [0.125, 0.], [-5.25, 0.75]]);
 }
+
+#[test]
+fn preserves_legacy_explicit_alpha_and_bgra_bytes_in_the_pool() {
+    use americasm_assetconv::texture::{TtpfPool, custom_texture_key};
+    let dir = std::env::temp_dir().join(format!("assetconv-alpha-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("shape.ydr"), resource(165, triangle())).unwrap();
+    for (legacy, dxgi, bytes) in [(0x33545844, 74, 16), (21, 87, 64)] {
+        let mut d = vec![0; 4096];
+        dictionary(&mut d, 0, "wall");
+        set(&mut d, 96 + 80, 0x40004);
+        set(&mut d, 96 + 88, legacy);
+        set(&mut d, 96 + 92, 0x100);
+        let mut source = resource(13, d);
+        let begin = source.len() - 512;
+        for (i, b) in source[begin..begin + bytes].iter_mut().enumerate() {
+            *b = u8::try_from(i).unwrap();
+        }
+        fs::write(dir.join("surface.ytd"), &source).unwrap();
+        let name = format!("out-{dxgi}");
+        let result = run(&dir, &name);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let pool = TtpfPool::open(dir.join(name).join("test_prop.ttpf")).unwrap();
+        let tex = pool
+            .decode_by_key(custom_texture_key("test_prop", "wall"))
+            .unwrap();
+        assert_eq!(tex.format.to_dxgi(), dxgi);
+        assert_eq!(tex.mips, [&source[begin..begin + bytes]]);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

@@ -17,6 +17,7 @@ pub enum DxgiFormat {
     A8Unorm,
     Bc1Unorm,
     Bc1UnormSrgb,
+    Bc2Unorm,
     Bc3Unorm,
     Bc3UnormSrgb,
     Bc4Unorm,
@@ -43,6 +44,7 @@ impl DxgiFormat {
             65 => Self::A8Unorm,
             71 => Self::Bc1Unorm,
             72 => Self::Bc1UnormSrgb,
+            74 => Self::Bc2Unorm,
             77 => Self::Bc3Unorm,
             78 => Self::Bc3UnormSrgb,
             80 => Self::Bc4Unorm,
@@ -69,6 +71,7 @@ impl DxgiFormat {
             Self::A8Unorm => 65,
             Self::Bc1Unorm => 71,
             Self::Bc1UnormSrgb => 72,
+            Self::Bc2Unorm => 74,
             Self::Bc3Unorm => 77,
             Self::Bc3UnormSrgb => 78,
             Self::Bc4Unorm => 80,
@@ -97,7 +100,8 @@ impl DxgiFormat {
             | Self::Bc1Unorm
             | Self::Bc1UnormSrgb
             | Self::Bc4Unorm => Some(8),
-            Self::Bc3Unorm
+            Self::Bc2Unorm
+            | Self::Bc3Unorm
             | Self::Bc3UnormSrgb
             | Self::Bc5Unorm
             | Self::Bc6hUf16
@@ -113,6 +117,7 @@ impl DxgiFormat {
         match self {
             Self::Bc1Unorm
             | Self::Bc1UnormSrgb
+            | Self::Bc2Unorm
             | Self::Bc3Unorm
             | Self::Bc3UnormSrgb
             | Self::Bc4Unorm

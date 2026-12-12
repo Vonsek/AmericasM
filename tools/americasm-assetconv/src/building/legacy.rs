@@ -38,7 +38,9 @@ pub(super) fn load_images(
             .ok_or("building textures exceed 128 MiB")?;
         let format = match tex.format {
             0x31545844 => DxgiFormat::Bc1Unorm,
+            0x33545844 => DxgiFormat::Bc2Unorm,
             0x35545844 => DxgiFormat::Bc3Unorm,
+            21 => DxgiFormat::B8G8R8A8Unorm,
             0x31495441 => DxgiFormat::Bc4Unorm,
             0x32495441 => DxgiFormat::Bc5Unorm,
             _ => return Err(format!("unsupported building format {:#x}", tex.format)),
