@@ -401,9 +401,10 @@ fn bundled_rp_flows_give_one_result_per_action_across_a_restart() {
         assert_eq!(r, format!("{plate} (sultan, stored, locked)"));
         let r = command(&mut server, &mut bob, &mut alice, "/garage list", "Garage");
         assert_eq!(r, "No owned vehicles registered.");
-        // Bob's job is per session: after a restart he starts unemployed, off duty.
+        // Bob's chosen job is saved; duty is per session, so he comes back off duty and
+        // can go on duty as a courier again.
         let r = command(&mut server, &mut bob, &mut alice, "/duty", "Jobs");
-        assert!(r.contains("cannot go on duty"), "{r}");
+        assert!(r.contains("ON DUTY as Parcel Delivery"), "{r}");
 
         // The stored car still comes out exactly once.
         alice.stand_at(HARBOR_GARAGE);
@@ -430,6 +431,13 @@ fn bundled_rp_flows_give_one_result_per_action_across_a_restart() {
 
     assert_eq!(
         sql_count(&db, "SELECT COUNT(*) FROM res_americasm_garage_vehicles"),
+        1
+    );
+    assert_eq!(
+        sql_count(
+            &db,
+            "SELECT COUNT(*) FROM res_americasm_jobs_starter_jobs WHERE job = 'delivery'"
+        ),
         1
     );
     let _ = std::fs::remove_dir_all(&tmp);

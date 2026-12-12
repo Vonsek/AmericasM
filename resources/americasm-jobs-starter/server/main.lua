@@ -39,22 +39,103 @@ local function hasAdminPermission(src, perm)
     return false
 end
 
+-- The chosen job is kept per player identity across restarts (SQLite via DbExecute/DbQuery).
+-- Duty, route progress and cooldowns stay per session: after a restart everyone starts off duty.
+local jobsDbReady = false
+
+local function initJobsDb()
+    if type(DbExecute) ~= "function" or type(DbQuery) ~= "function" then
+        jobsDbReady = false
+        return false
+    end
+    local ok = pcall(
+        DbExecute,
+        "CREATE TABLE IF NOT EXISTS res_americasm_jobs_starter_jobs (owner_cta_id TEXT PRIMARY KEY, job TEXT NOT NULL)",
+        {}
+    )
+    jobsDbReady = ok == true
+    return jobsDbReady
+end
+
+local function playerCtaId(pid)
+    if type(GetPlayerIdentifier) ~= "function" then
+        return nil
+    end
+    local ok, ctaId = pcall(GetPlayerIdentifier, pid)
+    if not ok or type(ctaId) ~= "string" or ctaId == "" then
+        return nil
+    end
+    return ctaId
+end
+
+-- The saved job, `nil` when none is saved (or it is no longer a configured job), or `false`
+-- when it could not be read (the caller tries again later).
+local function loadSavedJob(pid)
+    if not jobsDbReady then
+        return nil
+    end
+    local ctaId = playerCtaId(pid)
+    if ctaId == nil then
+        return false
+    end
+    local ok, rows = pcall(DbQuery, "SELECT job FROM res_americasm_jobs_starter_jobs WHERE owner_cta_id = ?", { ctaId })
+    if not ok or type(rows) ~= "table" then
+        return false
+    end
+    if type(rows[1]) ~= "table" then
+        return nil
+    end
+    return NormalizeJobId(rows[1].job)
+end
+
+local function saveJob(pid, jobId)
+    if not jobsDbReady then
+        return true
+    end
+    local ctaId = playerCtaId(pid)
+    if ctaId == nil then
+        return false
+    end
+    local ok, res = pcall(
+        DbExecute,
+        "INSERT OR REPLACE INTO res_americasm_jobs_starter_jobs (owner_cta_id, job) VALUES (?, ?)",
+        { ctaId, jobId }
+    )
+    if not ok or res == false then
+        print("[americasm-jobs-starter] could not save job for player " .. tostring(pid) .. ": " .. tostring(res))
+        return false
+    end
+    return true
+end
+
 local function ensureJobState(playerId)
     local pid = parsePlayerId(playerId)
     if pid == nil then
         return nil
     end
-    if playerJobs[pid] == nil then
-        playerJobs[pid] = {
+    local st = playerJobs[pid]
+    if st == nil then
+        st = {
             job = JobsConfig.defaultJob,
             onDuty = false,
             routeIndex = 1,
             lastCheckpointUnix = 0,
             lastPos = nil,
             completed = 0,
+            jobLoaded = false,
         }
+        playerJobs[pid] = st
     end
-    return playerJobs[pid]
+    if not st.jobLoaded then
+        local saved = loadSavedJob(pid)
+        if saved ~= false then
+            st.jobLoaded = true
+            if saved ~= nil then
+                st.job = saved
+            end
+        end
+    end
+    return st
 end
 
 local function payEconomyBank(pid, amount)
@@ -120,7 +201,11 @@ local function setPlayerJob(playerId, rawJobId)
         return false, "invalid player id or job id (unemployed, delivery, police, ems)"
     end
     local st = ensureJobState(pid)
+    if not saveJob(pid, jobId) then
+        return false, "job could not be saved; try again"
+    end
     st.job = jobId
+    st.jobLoaded = true -- chosen now: a saved job read later must not replace it
     st.onDuty = false
     st.routeIndex = 1
     syncJobState(pid)
@@ -500,6 +585,7 @@ end
 AddEventHandler("onResourceStart", function(resName)
     if resName == "americasm-jobs-starter" then
         GlobalState.jobs_addon_enabled = JobsConfig.enabled
+        initJobsDb()
         if type(lib) == "table" and type(lib.callback) == "table" and type(lib.callback.register) == "function" then
             lib.callback.register("americasm:jobs:select", function(src, jobId)
                 if not canSelfSelectJob(src, jobId) then
