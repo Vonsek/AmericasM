@@ -6,14 +6,15 @@
 
 #![forbid(unsafe_code)]
 
-use std::cmp::Ordering;
-use std::net::{ToSocketAddrs, UdpSocket};
-use std::path::{Component, Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+pub mod catalog;
+pub mod refresh;
 
-use americasm_proto::{
-    KnownServerMeta, KnownServersStore, Lmp2Frame, encode_discover_request, parse_lmp2_frame,
-};
+use std::cmp::Ordering;
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use americasm_browser::ping_server_udp;
+use americasm_proto::{KnownServerMeta, KnownServersStore};
 
 use crate::{ConnectTarget, DATA_MP_SUBDIR, InstallerError, parse_americasm_deep_link};
 
@@ -32,6 +33,8 @@ pub const LARP_SERIES_S_ENV: &str = "LARP_SERIES_S";
 pub enum HubTab {
     #[default]
     All,
+    Internet,
+    Lan,
     Favorites,
     Recents,
 }
@@ -47,8 +50,13 @@ pub struct HubPingResult {
 }
 
 /// Server entry displayed in the Quick-Play Hub list.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct HubServerEntry {
+    pub listed: bool,
+    pub lan: bool,
+    pub saved: bool,
+    pub gamemode: String,
+    pub tags: Vec<String>,
     pub endpoint: String,
     pub name: String,
     pub favorite: bool,
@@ -378,6 +386,7 @@ pub fn load_hub_servers(known_servers_path: &Path) -> Result<Vec<HubServerEntry>
     let mut entries = Vec::new();
     for (endpoint, meta) in store.all_meta() {
         entries.push(HubServerEntry {
+            saved: true,
             endpoint: endpoint.clone(),
             name: meta.name.clone(),
             favorite: meta.favorite,
@@ -386,6 +395,7 @@ pub fn load_hub_servers(known_servers_path: &Path) -> Result<Vec<HubServerEntry>
             ping_ms: None,
             online: None,
             players: None,
+            ..Default::default()
         });
     }
     sort_hub_entries(&mut entries);
@@ -457,11 +467,13 @@ pub fn filter_hub_servers(
     query: &str,
     tab: HubTab,
 ) -> Vec<HubServerEntry> {
-    let q = query.trim().to_ascii_lowercase();
+    let q = query.trim().to_lowercase();
     let mut out: Vec<HubServerEntry> = entries
         .iter()
         .filter(|e| match tab {
             HubTab::All => true,
+            HubTab::Internet => e.listed,
+            HubTab::Lan => e.lan,
             HubTab::Favorites => e.favorite,
             HubTab::Recents => e.last_connected_unix > 0,
         })
@@ -469,13 +481,19 @@ pub fn filter_hub_servers(
             if q.is_empty() {
                 return true;
             }
-            e.name.to_ascii_lowercase().contains(&q)
+            e.name.to_lowercase().contains(&q)
                 || e.endpoint.to_ascii_lowercase().contains(&q)
                 || e.profile.to_ascii_lowercase().contains(&q)
+                || e.gamemode.to_lowercase().contains(&q)
+                || e.tags.iter().any(|tag| tag.to_lowercase().contains(&q))
         })
         .cloned()
         .collect();
-    sort_hub_entries(&mut out);
+    if tab == HubTab::Recents {
+        out.sort_by_key(|row| std::cmp::Reverse(row.last_connected_unix));
+    } else {
+        sort_hub_entries(&mut out);
+    }
     out
 }
 
@@ -497,50 +515,14 @@ fn sort_hub_entries(entries: &mut [HubServerEntry]) {
 /// to `timeout` for a `DiscoverResponse`. Intended to be called on a background thread.
 pub fn probe_server_udp(endpoint: &str, timeout: Duration) -> Option<HubPingResult> {
     let target = sanitize_direct_connect_addr(endpoint).ok()?;
-    let addr_str = target.to_server_addr();
-    let mut addrs = addr_str.to_socket_addrs().ok()?;
-    let sock_addr = addrs.next()?;
-    let bind_addr = if sock_addr.is_ipv6() {
-        "[::]:0"
-    } else {
-        "0.0.0.0:0"
-    };
-    let socket = UdpSocket::bind(bind_addr).ok()?;
-    socket.set_read_timeout(Some(timeout)).ok()?;
-    socket.set_write_timeout(Some(timeout)).ok()?;
-
-    let now_ns = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0x55AA_1234_5678_9ABC);
-    let nonce = now_ns.to_le_bytes();
-    let req = encode_discover_request(nonce);
-
-    let start = Instant::now();
-    socket.send_to(&req, sock_addr).ok()?;
-
-    let mut buf = [0u8; 512];
-    let (n, _) = socket.recv_from(&mut buf).ok()?;
-    let rtt_ms = start.elapsed().as_millis().min(u32::MAX as u128) as u32;
-
-    if let Ok(Lmp2Frame::DiscoverResponse {
-        nonce: resp_nonce,
-        players,
-        max_players,
-        name,
-        ..
-    }) = parse_lmp2_frame(&buf[..n])
-        && resp_nonce == nonce
-    {
-        return Some(HubPingResult {
-            endpoint: KnownServersStore::canonical_endpoint(endpoint),
-            rtt_ms,
-            server_name: (!name.trim().is_empty()).then_some(name),
-            player_count: players,
-            max_players,
-        });
-    }
-    None
+    let status = ping_server_udp(&target.to_server_addr(), timeout).ok()?;
+    Some(HubPingResult {
+        endpoint: KnownServersStore::canonical_endpoint(endpoint),
+        rtt_ms: status.rtt_ms,
+        server_name: (!status.name.trim().is_empty()).then_some(status.name),
+        player_count: status.players,
+        max_players: status.max_players,
+    })
 }
 
 /// Updates an existing [`HubServerEntry`] list in-place from a completed [`HubPingResult`].
@@ -560,13 +542,17 @@ pub fn apply_ping_result(entries: &mut [HubServerEntry], res: &HubPingResult) {
     }
 }
 
-/// Marks a server entry as offline/unreachable after a ping timeout.
+/// Mark a status query unanswered. This does not imply the server refuses joins.
 pub fn mark_ping_offline(entries: &mut [HubServerEntry], endpoint: &str) {
     let key = KnownServersStore::canonical_endpoint(endpoint);
     for entry in entries.iter_mut() {
         if KnownServersStore::canonical_endpoint(&entry.endpoint) == key {
             entry.ping_ms = None;
             entry.online = Some(false);
+            // Public servers may disable WAN discovery and still publish their population.
+            if !entry.listed {
+                entry.players = None;
+            }
         }
     }
 }
@@ -718,6 +704,7 @@ mod tests {
                 ping_ms: Some(25),
                 online: Some(true),
                 players: Some((12, 64)),
+                ..Default::default()
             },
             HubServerEntry {
                 endpoint: "10.0.0.2:30120".to_owned(),
@@ -728,6 +715,7 @@ mod tests {
                 ping_ms: Some(40),
                 online: Some(true),
                 players: Some((8, 32)),
+                ..Default::default()
             },
             HubServerEntry {
                 endpoint: "10.0.0.3:30120".to_owned(),
@@ -738,6 +726,7 @@ mod tests {
                 ping_ms: None,
                 online: None,
                 players: None,
+                ..Default::default()
             },
         ];
 
@@ -758,6 +747,8 @@ mod tests {
         assert_eq!(recents.len(), 2);
         assert!(recents.iter().all(|e| e.last_connected_unix > 0));
 
+        assert_eq!(recents[0].last_connected_unix, 100, "most recent session first");
+
         // Text search filter (name, endpoint, profile)
         let by_name = filter_hub_servers(&entries, "vice", HubTab::All);
         assert_eq!(by_name.len(), 1);
@@ -770,6 +761,25 @@ mod tests {
         let by_profile = filter_hub_servers(&entries, "FREEROAM", HubTab::All);
         assert_eq!(by_profile.len(), 1);
         assert_eq!(by_profile[0].name, "Drift Arena");
+    }
+
+    #[test]
+    fn hub_timeout_drops_previous_online_player_count() {
+        let mut rows = vec![HubServerEntry {
+            endpoint: "127.0.0.1:30120".to_owned(),
+            name: "Local".to_owned(),
+            favorite: true,
+            last_connected_unix: 88,
+            profile: "high".to_owned(),
+            ping_ms: Some(11),
+            online: Some(true),
+            players: Some((7, 64)),
+            ..Default::default()
+        }];
+        mark_ping_offline(&mut rows, "127.0.0.1:30120");
+        assert_eq!(rows[0].players, None);
+        assert!(rows[0].favorite);
+        assert_eq!(rows[0].last_connected_unix, 88);
     }
 
     #[test]
