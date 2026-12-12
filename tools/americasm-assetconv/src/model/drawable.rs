@@ -465,7 +465,8 @@ pub fn write_standalone_drawable(
         let (vb_bytes, layout) = encode_soa_vertices(&mesh.vertices);
         let vb_gfx_off = b.push_gfx(&vb_bytes);
 
-        let (ib_struct, ib_bytes) = ClusteredIndexBuffer::build_greedy(&mesh.triangles, false);
+        let (ib_struct, ib_bytes) =
+            ClusteredIndexBuffer::build_greedy(&mesh.triangles, &mesh.vertices.positions, false)?;
         let ib_gfx_off = b.push_gfx(&ib_bytes);
 
         let g_off = b.alloc_sys(GeometryRecord::SIZE);

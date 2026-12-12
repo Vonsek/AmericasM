@@ -2,12 +2,49 @@
 
 use std::collections::HashMap;
 
-use crate::model::ModelError;
+use crate::model::{Aabb, ModelError};
 use crate::rsc::{ALIGN, align_up, read_u16, read_u32};
 
-/// Default no-cull 8-byte cluster cull signature observed in stock RAGE9 vehicle samples (`bmx_hi`).
-pub const DEFAULT_CLUSTER_CULL: [u8; 8] = [0xFF, 0x17, 0x80, 0x00, 0x01, 0x08, 0x00, 0x00];
-
+/// The GPU clips against the sphere in each 16-byte meshlet record. Its center
+/// uses biased 12-bit coordinates in sixteenths of a metre. A zero radius hides
+/// even a resident mesh. Recompute the radius around the *stored* center, which
+/// may be clamped if a drawable spans more than the encodable range.
+fn visibility_sphere(positions: &[[f32; 3]], refs: &[u32]) -> Result<(u16, [u8; 8]), ModelError> {
+    let mut bounds = Aabb::empty();
+    for &index in refs {
+        let p = *positions
+            .get(index as usize)
+            .ok_or_else(|| ModelError::Invalid(format!("missing vertex {index}")))?;
+        if p.iter().any(|v| !v.is_finite()) {
+            return Err(ModelError::Invalid("non-finite meshlet position".into()));
+        }
+        bounds.expand(p);
+    }
+    let encoded = bounds
+        .center()
+        .map(|value| ((value * 16.0).round() + 2048.0).clamp(0.0, 4095.0) as u32);
+    let center = encoded.map(|value| (value as f32 - 2048.0) / 16.0);
+    let mut max_sq = 0.0f32;
+    for &index in refs {
+        let [x, y, z] = positions[index as usize];
+        let sq = (x - center[0]).powi(2) + (y - center[1]).powi(2) + (z - center[2]).powi(2);
+        max_sq = max_sq.max(sq);
+    }
+    // Covers the converter's 1 mm per-axis position tolerance, including for
+    // degenerate triangles. Round up to a positive normal IEEE binary16.
+    let radius = max_sq.sqrt() + 0.002;
+    if !radius.is_finite() || radius > 65504.0 {
+        return Err(ModelError::Invalid(
+            "meshlet visibility radius out of range".into(),
+        ));
+    }
+    let bits = (radius.to_bits() - (112 << 23)).div_ceil(1 << 13);
+    let radius_bits =
+        u16::try_from(bits).map_err(|_| ModelError::Invalid("invalid meshlet radius".into()))?;
+    // The remaining cone bits are zero for two-sided visibility.
+    let [x, y, z] = encoded.map(u64::from);
+    Ok((radius_bits, (x | (y << 12) | (z << 32)).to_le_bytes()))
+}
 pub const MAX_CLUSTER_VERTS: usize = 128;
 pub const MAX_CLUSTER_TRIS: usize = 256;
 
@@ -17,6 +54,7 @@ pub struct MeshletCluster {
     pub tri_count: u16,
     pub ref_start: u16,
     pub tri_start: u16,
+    pub radius_bits: u16,
     pub cull_bytes: [u8; 8],
 }
 
@@ -75,6 +113,7 @@ impl ClusteredIndexBuffer {
                 tri_count: (((packed >> 7) & 255) + 1) as u16,
                 ref_start: (starts & 0xFFFF) as u16,
                 tri_start: ((starts >> 16) & 0xFFFF) as u16,
+                radius_bits: read_u16(data, base + 2),
                 cull_bytes: cull,
             });
         }
@@ -141,7 +180,16 @@ impl ClusteredIndexBuffer {
 
     /// Build a clustered index buffer from a flat list of global triangles using greedy meshlet packing
     /// (<= 128 unique vertices and <= 256 triangles per cluster).
-    pub fn build_greedy(triangles: &[[u32; 3]], include_palette: bool) -> (Self, Vec<u8>) {
+    pub fn build_greedy(
+        triangles: &[[u32; 3]],
+        positions: &[[f32; 3]],
+        include_palette: bool,
+    ) -> Result<(Self, Vec<u8>), ModelError> {
+        if triangles.len() > usize::from(u16::MAX) {
+            return Err(ModelError::Invalid(
+                "meshlet triangle count exceeds u16".into(),
+            ));
+        }
         let max_vert = triangles
             .iter()
             .flat_map(|t| t.iter().copied())
@@ -164,11 +212,18 @@ impl ClusteredIndexBuffer {
                      palette: &mut Vec<u16>,
                      cur_map: &mut HashMap<u32, u8>,
                      cur_refs: &mut Vec<u32>,
-                     cur_tris: &mut Vec<[u8; 3]>| {
+                     cur_tris: &mut Vec<[u8; 3]>|
+         -> Result<(), ModelError> {
             if cur_tris.is_empty() {
-                return;
+                return Ok(());
             }
+            let (radius_bits, cull_bytes) = visibility_sphere(positions, cur_refs)?;
             let cid = clusters.len() as u32;
+            if cid >= 2048 || all_refs.len() + cur_refs.len() > usize::from(u16::MAX) {
+                return Err(ModelError::Invalid(
+                    "too many meshlet clusters or references".into(),
+                ));
+            }
             let ref_start = all_refs.len() as u16;
             let tri_start = tri_words.len() as u16;
             all_refs.extend_from_slice(cur_refs);
@@ -181,7 +236,8 @@ impl ClusteredIndexBuffer {
                 tri_count: cur_tris.len() as u16,
                 ref_start,
                 tri_start,
-                cull_bytes: DEFAULT_CLUSTER_CULL,
+                radius_bits,
+                cull_bytes,
             });
             if include_palette {
                 palette.push(0);
@@ -189,6 +245,7 @@ impl ClusteredIndexBuffer {
             cur_map.clear();
             cur_refs.clear();
             cur_tris.clear();
+            Ok(())
         };
 
         for &tri in triangles {
@@ -216,7 +273,7 @@ impl ClusteredIndexBuffer {
                     &mut cur_map,
                     &mut cur_refs,
                     &mut cur_tris,
-                );
+                )?;
             }
 
             let mut local = [0u8; 3];
@@ -244,7 +301,7 @@ impl ClusteredIndexBuffer {
             &mut cur_map,
             &mut cur_refs,
             &mut cur_tris,
-        );
+        )?;
 
         let mut count_flags = (clusters.len() as u32) & 0xFFFF;
         if use_u16_refs {
@@ -259,8 +316,9 @@ impl ClusteredIndexBuffer {
         bytes.extend_from_slice(&(tri_words.len() as u32).to_le_bytes());
         bytes.extend_from_slice(&(all_refs.len() as u32).to_le_bytes());
         for cl in &clusters {
-            let packed =
-                (u32::from(cl.vert_count - 1) & 127) | ((u32::from(cl.tri_count - 1) & 255) << 7);
+            let packed = (u32::from(cl.vert_count - 1) & 127)
+                | ((u32::from(cl.tri_count - 1) & 255) << 7)
+                | (u32::from(cl.radius_bits) << 16);
             let starts = u32::from(cl.ref_start) | (u32::from(cl.tri_start) << 16);
             bytes.extend_from_slice(&packed.to_le_bytes());
             bytes.extend_from_slice(&starts.to_le_bytes());
@@ -294,7 +352,7 @@ impl ClusteredIndexBuffer {
             refs: all_refs,
             palette,
         };
-        (buf, bytes)
+        Ok((buf, bytes))
     }
 }
 
@@ -316,7 +374,10 @@ mod tests {
                 tris.push([i1, i3, i2]);
             }
         }
-        let (built, raw) = ClusteredIndexBuffer::build_greedy(&tris, true);
+        let positions: Vec<_> = (0..961)
+            .map(|i| [(i % 31) as f32, (i / 31) as f32, 0.0])
+            .collect();
+        let (built, raw) = ClusteredIndexBuffer::build_greedy(&tris, &positions, true).unwrap();
         assert!(built.clusters.len() >= 8);
         for cl in &built.clusters {
             assert!(cl.vert_count as usize <= MAX_CLUSTER_VERTS);
@@ -324,5 +385,27 @@ mod tests {
         }
         let decoded = ClusteredIndexBuffer::decode(&raw).expect("decode meshlets");
         assert_eq!(decoded.triangles, tris);
+        assert_eq!(decoded.clusters, built.clusters);
+        for cl in &decoded.clusters {
+            let at = usize::from(cl.ref_start);
+            let center = u64::from_le_bytes(cl.cull_bytes);
+            let [x, y, z] =
+                [0, 12, 32].map(|shift| (((center >> shift) & 4095u64) as f32 - 2048.0) / 16.0);
+            let radius = f32::from_bits((u32::from(cl.radius_bits) << 13) + (112 << 23));
+            for &index in &decoded.refs[at..at + usize::from(cl.vert_count)] {
+                let [a, b, c] = positions[index as usize];
+                assert!((x - a).powi(2) + (y - b).powi(2) + (z - c).powi(2) <= radius * radius);
+            }
+        }
+    }
+
+    #[test]
+    fn visibility_sphere_handles_clamping_and_rejects_bad_geometry() {
+        let (r, center) = visibility_sphere(&[[150.0, -144.0, 1.0]], &[0]).unwrap();
+        assert_eq!(u64::from_le_bytes(center), (0x810u64 << 32) | 0xfff);
+        assert!((0x4e80..0x4f00).contains(&r)); // between 26 and 28 m
+        assert!(visibility_sphere(&[[0.0; 3]], &[1]).is_err());
+        assert!(visibility_sphere(&[[f32::NAN; 3]], &[0]).is_err());
+        assert!(visibility_sphere(&[[90000.0; 3]], &[0]).is_err());
     }
 }
