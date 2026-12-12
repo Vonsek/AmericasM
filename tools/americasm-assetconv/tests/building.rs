@@ -1067,3 +1067,46 @@ fn streamed_tile_preserves_small_diffuse_levels_and_marks_cutouts() {
     assert!(!dir.join("bad").exists());
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn diffuse_props_store_xyz_normals_independent_of_uv_tangents() {
+    use americasm_assetconv::{
+        building::read_static,
+        model::drawable::{Drawable, write_standalone_drawable},
+        rsc::read_u32,
+        rsc7::decode,
+    };
+    let src = decode(&resource(165, triangle()), 165).unwrap();
+    let mut part = read_static(&src, None).unwrap();
+    let mesh = &mut part.meshes[0];
+    mesh.shader_index = 0;
+    mesh.vertices.normals = vec![[0., 0., 1.]; 3];
+    // Opposite UV directions on mirrored lanes must not change the shading normal.
+    mesh.vertices.tangents = vec![[0., 1., 0., 1.], [0., -1., 0., -1.], [1., 0., 0., 1.]];
+    let raw = write_standalone_drawable("asphalt", &part.meshes, &[1]).unwrap();
+    let doc = Drawable::parse(&raw.sys, raw.gfx.len(), 0).unwrap();
+    let g = &doc.lods[0].models[0].geometries[0];
+    // Independent wire values for the basic one-texture effect on a flat floor.
+    assert_eq!(g.layout.formats[4], 24);
+    let stream = g.layout.offsets[4] as usize;
+    let header = read_u32(&raw.gfx, g.vb_gfx_offset + 8);
+    assert_eq!(header & 255, 0x27);
+    assert_eq!((header >> 8) * 2, g.layout.offsets[4]);
+    for i in 0..3 {
+        assert_eq!(
+            read_u32(&raw.gfx, g.vb_gfx_offset + stream + 4 * i),
+            0x3ff8_0200
+        );
+    }
+    let decoded = g.decode_vertices(&raw.gfx).unwrap();
+    assert!(decoded.normals.iter().all(|n| n[2] > 0.999));
+    assert!(decoded.tangents.is_empty());
+    assert_eq!(decoded.uvs, part.meshes[0].vertices.uvs);
+    assert_eq!(decoded.colors, part.meshes[0].vertices.colors);
+    let (buffer, layout) = americasm_assetconv::model::geometry::encode_soa_vertices(&decoded);
+    assert_eq!(layout.formats[4], g.layout.formats[4]);
+    assert_eq!(read_u32(&buffer, stream), 0x3ff8_0200);
+    let mut broken = g.clone();
+    broken.layout.formats[4] = 41;
+    assert!(broken.decode_vertices(&raw.gfx).is_err());
+}
