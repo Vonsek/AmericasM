@@ -68,6 +68,17 @@ fn entries<'a>(r: &'a Resource, dict: &[u8]) -> Result<(&'a [u8], &'a [u8])> {
     ))
 }
 
+pub(crate) fn member(r: &Resource, hash: u32) -> Result<usize> {
+    let (keys, values) = entries(r, r.segment(0x50000000, 64)?)?;
+    let mut matched = None;
+    for (key, value) in keys.chunks_exact(4).zip(values.chunks_exact(8)) {
+        if word(key, 0)? == hash && matched.replace(pointer(value, 0)?).is_some() {
+            return Err(format!("ambiguous drawable {hash:#x}"));
+        }
+    }
+    matched.ok_or_else(|| format!("missing drawable {hash:#x}"))
+}
+
 fn embedded(r: &Resource, address: usize) -> Result<usize> {
     if address == 0 {
         return Ok(0);

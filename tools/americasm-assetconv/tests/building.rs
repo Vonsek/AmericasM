@@ -330,3 +330,31 @@ fn emits_texture_streaming_areas_and_bounds_for_each_mesh() {
         }
     }
 }
+
+#[test]
+fn selects_a_static_drawable_by_dictionary_hash() {
+    use americasm_assetconv::{building::read_static, rsc7::decode};
+    let mut d = triangle();
+    // Two entries, only the requested one has a drawable. Its offsets are
+    // relative to the resource, not to the dictionary member.
+    d.copy_within(0..96, 1712);
+    d[..96].fill(0);
+    sys(&mut d, 32, 144);
+    sys(&mut d, 48, 160);
+    set(&mut d, 40, 0x20002);
+    set(&mut d, 56, 0x20002);
+    set(&mut d, 144, 42);
+    set(&mut d, 148, 65);
+    sys(&mut d, 160, 1872);
+    sys(&mut d, 168, 1712);
+    let src = decode(&resource(165, d.clone()), 165).unwrap();
+    let part = read_static(&src, Some(65)).unwrap();
+    assert_eq!(part.meshes.len(), 1);
+    assert_eq!(part.meshes[0].triangles, [[0, 1, 2]]);
+    assert_eq!(part.materials[1].diffuse, "wall");
+    assert!(read_static(&src, Some(42)).is_err());
+    assert!(read_static(&src, Some(72)).is_err());
+    set(&mut d, 144, 65);
+    let bad = decode(&resource(165, d), 165).unwrap();
+    assert!(read_static(&bad, Some(65)).is_err());
+}

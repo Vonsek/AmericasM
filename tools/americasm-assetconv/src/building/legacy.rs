@@ -175,6 +175,85 @@ fn pointers<'a>(
         .chunks_exact(8))
 }
 
+pub struct StaticMaterial {
+    pub diffuse: String,
+    pub auxiliary: Vec<(u32, String)>,
+}
+
+pub struct StaticDrawable {
+    pub materials: Vec<StaticMaterial>,
+    pub meshes: Vec<DrawableMeshInput>,
+}
+
+/// Read a standalone YDR, or one YDD member by its 32-bit dictionary key.
+/// All virtual pointers are still relative to the enclosing RSC7 segments.
+pub fn read_static(drawable: &Resource, member: Option<u32>) -> Result<StaticDrawable> {
+    let address = match member {
+        None => ROOT,
+        Some(hash) => textures::member(drawable, hash)?,
+    };
+    let root = drawable.segment(address, 96)?;
+    let group = drawable.segment(pointer(root, 16)?, 32)?;
+    let mut materials = Vec::new();
+    for shader in pointers(drawable, group, 16)? {
+        let sh = drawable.segment(pointer(shader, 0)?, 24)?;
+        let n = usize::from(sh[16]);
+        let hash_offset = half(sh, 20)?;
+        if hash_offset < 16 * n {
+            return Err("bad shader parameter length".into());
+        }
+        let params = drawable.segment(pointer(sh, 0)?, hash_offset + 4 * n)?;
+        let mut diffuse = None;
+        let mut auxiliary = Vec::new();
+        for i in 0..n {
+            if params[16 * i] != 0 {
+                continue;
+            }
+            let object = drawable.segment(pointer(params, 16 * i + 8)?, 48)?;
+            let name = drawable.name(pointer(object, 40)?)?;
+            let role = word(params, hash_offset + i * 4)?;
+            if role == joaat_lower("DiffuseSampler") {
+                if diffuse.replace(name).is_some() {
+                    return Err("multiple diffuse samplers".into());
+                }
+            } else {
+                auxiliary.push((role, name));
+            }
+        }
+        materials.push(StaticMaterial {
+            diffuse: diffuse.ok_or("no diffuse sampler")?,
+            auxiliary,
+        });
+    }
+    let mut meshes = Vec::new();
+    let mut vertices_left = 1_000_000usize;
+    let mut triangles_left = 1_000_000usize;
+    let lod = drawable.segment(pointer(root, 80)?, 16)?;
+    for model in pointers(drawable, lod, 0)? {
+        let m = drawable.segment(pointer(model, 0)?, 40)?;
+        let geoms = pointers(drawable, m, 8)?;
+        let material_map = drawable.segment(pointer(m, 32)?, 2 * geoms.len())?;
+        for (i, geo) in geoms.enumerate() {
+            let slot = half(material_map, 2 * i)?;
+            if slot >= materials.len() {
+                return Err("shader index out of range".into());
+            }
+            if meshes.len() >= 4096 {
+                return Err("too many building geometries".into());
+            }
+            let mesh = geometry(drawable, pointer(geo, 0)?, slot as u16)?;
+            vertices_left = vertices_left
+                .checked_sub(mesh.vertices.positions.len())
+                .ok_or("building vertex budget exceeded")?;
+            triangles_left = triangles_left
+                .checked_sub(mesh.triangles.len())
+                .ok_or("building triangle budget exceeded")?;
+            meshes.push(mesh);
+        }
+    }
+    Ok(StaticDrawable { materials, meshes })
+}
+
 pub fn import(
     pack: &str,
     drawable: &Resource,
@@ -186,41 +265,24 @@ pub fn import(
     let mut budget = 128 * 1024 * 1024;
     load_images(pack, dictionary, "ytd", &mut textures, &mut budget, None)?;
     load_images(pack, drawable, "ydr", &mut textures, &mut budget, None)?;
-    let root = drawable.segment(ROOT, 96)?;
-    let group = drawable.segment(pointer(root, 16)?, 32)?;
+    let StaticDrawable { materials, meshes } = read_static(drawable, None)?;
     let mut diffuse = Vec::new();
     let mut auxiliary = 0;
     let mut missing = BTreeSet::new();
-    for shader in pointers(drawable, group, 16)? {
-        let sh = drawable.segment(pointer(shader, 0)?, 24)?;
-        let n = usize::from(sh[16]);
-        let hash_offset = half(sh, 20)?;
-        if hash_offset < 16 * n {
-            return Err("bad shader parameter length".into());
+    for material in materials {
+        diffuse.push(custom_texture_key(pack, &material.diffuse));
+        if !textures.contains_key(&material.diffuse) {
+            missing.insert(material.diffuse);
         }
-        let params = drawable.segment(pointer(sh, 0)?, hash_offset + 4 * n)?;
-        let mut key = None;
-        for i in 0..n {
-            if params[16 * i] != 0 {
-                continue;
-            }
-            let object = drawable.segment(pointer(params, 16 * i + 8)?, 48)?;
-            let name = drawable.name(pointer(object, 40)?)?;
-            if !textures.contains_key(&name) {
-                missing.insert(name.clone());
-            }
-            let role = word(params, hash_offset + i * 4)?;
-            if role == joaat_lower("DiffuseSampler") {
-                if key.replace(custom_texture_key(pack, &name)).is_some() {
-                    return Err("multiple diffuse samplers".into());
-                }
-            } else if role == joaat_lower("BumpSampler") || role == joaat_lower("SpecSampler") {
-                auxiliary += 1;
-            } else {
+        for (role, name) in material.auxiliary {
+            if role != joaat_lower("BumpSampler") && role != joaat_lower("SpecSampler") {
                 return Err(format!("unsupported sampler {role:#x}"));
             }
+            auxiliary += 1;
+            if !textures.contains_key(&name) {
+                missing.insert(name);
+            }
         }
-        diffuse.push(key.ok_or("no diffuse sampler")?);
     }
     // Resolve only outstanding shader names, nearest ancestor first.
     for path in parents {
@@ -244,32 +306,6 @@ pub fn import(
             "missing texture(s): {}",
             missing.into_iter().collect::<Vec<_>>().join(", ")
         ));
-    }
-    let mut meshes = Vec::new();
-    let mut vertices_left = 1_000_000usize;
-    let mut triangles_left = 1_000_000usize;
-    let lod = drawable.segment(pointer(root, 80)?, 16)?;
-    for model in pointers(drawable, lod, 0)? {
-        let m = drawable.segment(pointer(model, 0)?, 40)?;
-        let geoms = pointers(drawable, m, 8)?;
-        let material_map = drawable.segment(pointer(m, 32)?, 2 * geoms.len())?;
-        for (i, geo) in geoms.enumerate() {
-            let slot = half(material_map, 2 * i)?;
-            if slot >= diffuse.len() {
-                return Err("shader index out of range".into());
-            }
-            if meshes.len() >= 4096 {
-                return Err("too many building geometries".into());
-            }
-            let mesh = geometry(drawable, pointer(geo, 0)?, slot as u16)?;
-            vertices_left = vertices_left
-                .checked_sub(mesh.vertices.positions.len())
-                .ok_or("building vertex budget exceeded")?;
-            triangles_left = triangles_left
-                .checked_sub(mesh.triangles.len())
-                .ok_or("building triangle budget exceeded")?;
-            meshes.push(mesh);
-        }
     }
     Ok(Building {
         meshes,
