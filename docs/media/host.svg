@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="231" height="46" viewBox="0 0 231 46" role="img" aria-label="Host a server">
+  <title>Host a server</title>
+  <rect x=".5" y=".5" width="230" height="45" rx="6" fill="#162230" stroke="#405368"/>
+  <path d="M3 3h18v7H3z M3 14h18v7H3z M7 6.5h.2M7 17.5h.2M12 6.5h5m-5 11h5" transform="translate(51 12) scale(.92)" fill="none" stroke="#95c6f0" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.85"/>
+  <text x="84" y="28.4" fill="#f3f7fb" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-weight="600" font-size="15">Host a server</text>
+</svg>
