@@ -217,19 +217,19 @@ fn intra_tile_bit_order(mode: TileMode, element_bytes: usize) -> Option<&'static
     // Bit 0 is +1 (X0) or -1 (Y0), bit 1 is +2 (X1) or -2 (Y1), etc.
     match (mode, element_bytes) {
         // SW_4KB_S (12 address bits total)
-        (TileMode::Sw4KbS, 1) => Some(&[1, 2, -1, -2, 3, -3, 4, -4, 5, -5, 6, -6]),
-        (TileMode::Sw4KbS, 2) => Some(&[1, 2, -1, -2, 3, -3, 4, -4, 5, -5, 6]),
-        (TileMode::Sw4KbS, 4) => Some(&[1, -1, 2, -2, 3, -3, 4, -4, 5, -5]),
-        (TileMode::Sw4KbS, 8) => Some(&[1, -1, 2, -2, 3, -3, 4, -4, 5]),
-        (TileMode::Sw4KbS, 16) => Some(&[1, -1, 2, -2, 3, -3, 4, -4]),
+        (TileMode::Sw4KbS, 1) => Some(&[1, 2, 3, 4, -1, -2, -3, -4, -5, 5, -6, 6]),
+        (TileMode::Sw4KbS, 2) => Some(&[1, 2, 3, -1, -2, -3, 4, -4, 5, -5, 6]),
+        (TileMode::Sw4KbS, 4) => Some(&[1, 2, -1, -2, -3, 3, -4, 4, -5, 5]),
+        (TileMode::Sw4KbS, 8) => Some(&[1, -1, -2, 2, 3, -3, 4, -4, 5]),
+        (TileMode::Sw4KbS, 16) => Some(&[-1, -2, 1, 2, -3, 3, -4, 4]),
 
         // SW_64KB_D (16 address bits total, RDNA2/RbPlus)
-        (TileMode::Sw64KbD, 1) => Some(&[1, 2, -1, -2, 3, -3, 4, -4, 5, -5, 6, -6, 7, -7, 8, -8]),
-        (TileMode::Sw64KbD, 2) => Some(&[1, 2, -1, -2, 3, -3, 4, -4, 5, -5, 6, -6, 7, -7, 8]),
+        (TileMode::Sw64KbD, 1) => Some(&[1, 2, 3, -2, -1, -3, 4, -4, -5, 5, -6, 6, -7, 7, -8, 8]),
+        (TileMode::Sw64KbD, 2) => Some(&[1, 2, 3, -1, -2, -3, 4, -4, 5, -5, 6, -6, 7, -7, 8]),
         // RDNA2/RbPlus 4 BPP: bits 6..7 are (X2, Y2) = (3, -3)
-        (TileMode::Sw64KbD, 4) => Some(&[1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6, 7, -7]),
-        (TileMode::Sw64KbD, 8) => Some(&[1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6, 7]),
-        (TileMode::Sw64KbD, 16) => Some(&[1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6]),
+        (TileMode::Sw64KbD, 4) => Some(&[1, 2, -1, -2, 3, -3, -4, 4, -5, 5, -6, 6, -7, 7]),
+        (TileMode::Sw64KbD, 8) => Some(&[1, -1, 2, 3, -2, -3, 4, -4, 5, -5, 6, -6, 7]),
+        (TileMode::Sw64KbD, 16) => Some(&[1, -1, 2, -2, -3, 3, -4, 4, -5, 5, -6, 6]),
         _ => None,
     }
 }
@@ -559,6 +559,47 @@ pub fn detile_surface(tiled: &[u8], layout: &SurfaceLayout) -> Result<Vec<Vec<u8
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn address_ramps_match_independent_tile_decoding() {
+        // Fill a tile with increasing element addresses, decode it independently,
+        // then sum the byte offsets weighted by squared (row-major index + 17).
+        // One-byte elements use two passes for the low and high address bytes.
+        // An encoder/decoder round trip alone hides matching permutation bugs.
+        let cases = [
+            (
+                TileMode::Sw4KbS,
+                [
+                    0x34dd6908a800_u64,
+                    0x6b27227a800,
+                    0xdb117b6800,
+                    0x1cdb7b9800,
+                    0x3ec9a6400,
+                ],
+            ),
+            (
+                TileMode::Sw64KbD,
+                [
+                    0x33eb612a95fa8000,
+                    0x680cec953fa8000,
+                    0xd0662c52868000,
+                    0x1a31b0bedf8000,
+                    0x34ae357578000,
+                ],
+            ),
+        ];
+        for (mode, expected) in cases {
+            for (size, reference) in [1, 2, 4, 8, 16].into_iter().zip(expected) {
+                let (w, h) = mode.tile_dims(size).unwrap();
+                let mut sum = 0u64;
+                for i in 0..w * h {
+                    let addr = intra_tile_byte_offset(mode, size, i % w, i / w);
+                    sum += (u64::from(i) + 17).pow(2) * addr as u64;
+                }
+                assert_eq!(sum, reference, "{mode:?} with {size}-byte elements");
+            }
+        }
+    }
 
     #[test]
     fn precomputed_offsets_match_reference_for_every_tile_element() {
