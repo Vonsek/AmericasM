@@ -290,11 +290,36 @@ impl Server {
         Ok(())
     }
 
+    // A runtime-only admission edit must not open the server when this worker exits.
+    // The operator may change it during a countdown, so check both when arming and at zero.
+    fn restart_preserves_admission(&self) -> bool {
+        !self.is_whitelist_only()
+            || self.config.config_path.as_deref().is_some_and(|path| {
+                crate::ServerConfig::load(path).is_ok_and(|config| config.whitelist_only)
+            })
+    }
+
     pub(super) fn maintenance_request(
         &mut self,
         supervisor: bool,
         body: Option<String>,
     ) -> (u16, String) {
+        if self.maintenance.is_some()
+            && !supervisor
+            && body
+                .as_deref()
+                .and_then(Schedule::parse)
+                .is_some_and(|s| s.delay.is_some())
+            && !self.restart_preserves_admission()
+        {
+            self.audit_log.record(
+                "admin_http",
+                "schedule_restart",
+                "server",
+                "unsaved whitelist",
+            );
+            return (409,r#"{"error":"Save whitelist enforcement in the server config before scheduling a restart."}"#.to_owned());
+        }
         let Some(state) = self.maintenance.as_mut() else {
             return (
                 503,
@@ -331,6 +356,21 @@ impl Server {
         match self.maintenance.as_mut().and_then(|m| m.poll(now)) {
             Some(Action::Warn(message)) => self.broadcast_server_chat(&message),
             Some(Action::Restart) => {
+                if !self.restart_preserves_admission() {
+                    self.audit_log.record(
+                        "server",
+                        "scheduled_restart",
+                        "server",
+                        "unsaved whitelist",
+                    );
+                    if let Some(state) = self.maintenance.as_mut() {
+                        state.arm(Schedule::default(), now);
+                    }
+                    self.broadcast_server_chat(
+                        "Restart cancelled. Server access settings changed.",
+                    );
+                    return false;
+                }
                 if let Err(err) = self.flush_db() {
                     tracing::error!(%err,"cancelled scheduled restart after failed database flush");
                     self.audit_log

@@ -15613,6 +15613,25 @@ mod tests {
     }
 
     #[test]
+    fn scheduled_restart_cannot_silently_remove_whitelist_enforcement() {
+        let config = std::env::temp_dir().join(format!("g7-policy-{}.toml", std::process::id()));
+        std::fs::write(&config, "[server]\nname=\"G7\"\n[visibility]\nvisibility=\"private\"\nwhitelist_only=false\n").unwrap();
+        let mut server = review_server();
+        server.config.config_path = Some(config.clone());
+        server.supervise(&config, 0, 0).unwrap();
+        let body = r#"{"enabled":true,"in_secs":60,"countdown_secs":[30]}"#;
+        let arm = |server: &mut Server| server.maintenance_request(false, Some(body.into())).0;
+        assert_eq!(arm(&mut server), 200);
+        server.set_whitelist_only(true);
+        assert!(!server.restart_due(Instant::now() + Duration::from_secs(61)));
+        assert_eq!(arm(&mut server), 409);
+        std::fs::write(&config, "[server]\nname=\"G7\"\n[visibility]\nvisibility=\"private\"\nwhitelist_only=true\n").unwrap();
+        assert_eq!(arm(&mut server), 200);
+        assert!(server.restart_due(Instant::now() + Duration::from_secs(61)));
+        std::fs::remove_file(config).unwrap();
+    }
+
+    #[test]
     fn maintenance_chat_reaches_both_buckets_but_staff_warning_is_private() {
         use americasm_proto::ClientEvent;
         let mut server = review_server();
