@@ -80,18 +80,49 @@ fn converts_globs_imports_and_dependencies() {
     }
 
     // ox_lib maps onto americasm-lib; the compat layer is always imported first.
-    let deps: Vec<String> = m.resource.dependencies.iter().map(|d| d.name.clone()).collect();
+    let deps: Vec<String> = m
+        .resource
+        .dependencies
+        .iter()
+        .map(|d| d.name.clone())
+        .collect();
     assert!(deps.contains(&"americasm-lib".to_owned()), "{deps:?}");
-    assert!(deps.contains(&"americasm-compat-fivem".to_owned()), "{deps:?}");
+    assert!(
+        deps.contains(&"americasm-compat-fivem".to_owned()),
+        "{deps:?}"
+    );
     assert!(!deps.iter().any(|d| d.starts_with('/')));
-    assert_eq!(m.imports.shared[0], "@americasm-compat-fivem/shared/compat.lua");
-    assert!(m.imports.shared.contains(&"@americasm-lib/init.lua".to_owned()));
-    assert!(m.imports.server.contains(&"@americasm-compat-fivem/server/install.lua".to_owned()));
-    assert!(m.imports.client.contains(&"@americasm-compat-fivem/client/install.lua".to_owned()));
+    assert_eq!(
+        m.imports.shared[0],
+        "@americasm-compat-fivem/shared/compat.lua"
+    );
+    assert!(
+        m.imports
+            .shared
+            .contains(&"@americasm-lib/init.lua".to_owned())
+    );
+    assert!(
+        m.imports
+            .server
+            .contains(&"@americasm-compat-fivem/server/install.lua".to_owned())
+    );
+    assert!(
+        m.imports
+            .client
+            .contains(&"@americasm-compat-fivem/client/install.lua".to_owned())
+    );
     assert_eq!(m.exports.server[0].name, "GetGarage");
 
-    assert!(conv.notes.iter().any(|n| n.contains("provide")), "{:?}", conv.notes);
-    assert!(conv.notes.iter().any(|n| n.contains("/onesync")), "{:?}", conv.notes);
+    assert!(
+        conv.notes.iter().any(|n| n.contains("provide")),
+        "{:?}",
+        conv.notes
+    );
+    assert!(
+        conv.notes.iter().any(|n| n.contains("/onesync")),
+        "{:?}",
+        conv.notes
+    );
 
     // The rendered resource.toml reads back to the same manifest.
     let text = render_resource_toml(m, conv.runtime, &["header".to_owned()]);
@@ -147,7 +178,10 @@ fn js_only_resources_select_the_js_runtime() {
     write(&root, "server.js", "");
     let conv = convert_fxmanifest_dir(&root, "jsres").unwrap();
     assert_eq!(conv.runtime, Some("js"));
-    assert!(conv.manifest.imports.is_empty(), "JS resources skip the Lua compat imports");
+    assert!(
+        conv.manifest.imports.is_empty(),
+        "JS resources skip the Lua compat imports"
+    );
     let text = render_resource_toml(&conv.manifest, conv.runtime, &[]);
     assert!(text.contains("runtime = \"js\""));
     let _ = fs::remove_dir_all(&root);
@@ -205,7 +239,10 @@ fn catalog_imports_fxmanifest_and_scans_category_folders() {
     assert_eq!(count2, 2);
     assert!(errors2.is_empty(), "{errors2:?}");
     assert_eq!(
-        catalog.discovered()["my_garage"].manifest.resource.description,
+        catalog.discovered()["my_garage"]
+            .manifest
+            .resource
+            .description,
         "Edited by owner"
     );
 
@@ -236,7 +273,11 @@ dependency 'es_extended'
 "#,
     );
     write(&esx, "locales/en.lua", "Locales['en'] = {}");
-    write(&esx, "server.lua", "ESX.RegisterServerCallback('a', function(s, cb) cb(1) end)");
+    write(
+        &esx,
+        "server.lua",
+        "ESX.RegisterServerCallback('a', function(s, cb) cb(1) end)",
+    );
     let conv = convert_fxmanifest_dir(&esx, "esx-shop").unwrap();
     let shared = &conv.manifest.imports.shared;
     assert_eq!(
@@ -255,7 +296,9 @@ dependency 'es_extended'
         .map(|d| d.name.clone())
         .collect();
     assert_eq!(
-        deps.iter().filter(|d| *d == "americasm-compat-framework").count(),
+        deps.iter()
+            .filter(|d| *d == "americasm-compat-framework")
+            .count(),
         1
     );
     assert!(!deps.iter().any(|d| d == "es_extended"));
@@ -267,7 +310,11 @@ dependency 'es_extended'
         "fxmanifest.lua",
         "fx_version 'cerulean'\ngame 'gta5'\nclient_script 'client.lua'\n",
     );
-    write(&qb, "client.lua", "local QBCore = exports['qb-core']:GetCoreObject()");
+    write(
+        &qb,
+        "client.lua",
+        "local QBCore = exports['qb-core']:GetCoreObject()",
+    );
     let conv = convert_fxmanifest_dir(&qb, "qb-hud").unwrap();
     assert!(
         conv.manifest
@@ -313,7 +360,11 @@ client_script 'client.lua'
 dependency 'oxmysql'
 "#,
     );
-    write(&ox, "server.lua", "MySQL.query('SELECT 1 FROM users', {}, function() end)");
+    write(
+        &ox,
+        "server.lua",
+        "MySQL.query('SELECT 1 FROM users', {}, function() end)",
+    );
     write(&ox, "client.lua", "print('client')");
     let conv = convert_fxmanifest_dir(&ox, "ox-shop").unwrap();
     assert_eq!(
@@ -324,7 +375,14 @@ dependency 'oxmysql'
             "@americasm-mysql/lib/MySQL.lua".to_owned(),
         ]
     );
-    assert!(!conv.manifest.imports.client.iter().any(|i| i.contains("mysql")));
+    assert!(
+        !conv
+            .manifest
+            .imports
+            .client
+            .iter()
+            .any(|i| i.contains("mysql"))
+    );
     assert!(conv.manifest.capabilities.db);
     let deps: Vec<String> = conv
         .manifest
@@ -371,7 +429,14 @@ dependency 'oxmysql'
     );
     write(&plain, "server.lua", "print('hi')");
     let conv = convert_fxmanifest_dir(&plain, "plain").unwrap();
-    assert!(!conv.manifest.imports.server.iter().any(|i| i.contains("mysql")));
+    assert!(
+        !conv
+            .manifest
+            .imports
+            .server
+            .iter()
+            .any(|i| i.contains("mysql"))
+    );
     assert!(!conv.manifest.capabilities.db);
     for dir in [ox, gh, plain] {
         let _ = fs::remove_dir_all(dir);
@@ -394,7 +459,11 @@ data_file 'CARCOLS_FILE' 'data/missing.meta'
 client_script 'vehicle_names.lua'
 "#,
     );
-    write(&pack, "vehicle_names.lua", "AddTextEntry('MYCAR', 'My Car')");
+    write(
+        &pack,
+        "vehicle_names.lua",
+        "AddTextEntry('MYCAR', 'My Car')",
+    );
     write(&pack, "data/handling.meta", "<CHandlingDataMgr/>");
     write(
         &pack,
@@ -421,7 +490,10 @@ client_script 'vehicle_names.lua'
 </CVehicleModelInfo__InitDataList>"#,
     );
     let conv = convert_fxmanifest_dir(&pack, "my-cars").unwrap();
-    assert_eq!(conv.manifest.scripts.shared, vec!["americasm_data_files.lua".to_owned()]);
+    assert_eq!(
+        conv.manifest.scripts.shared,
+        vec!["americasm_data_files.lua".to_owned()]
+    );
     let (rel, script) = conv
         .generated_files
         .iter()
@@ -430,7 +502,10 @@ client_script 'vehicle_names.lua'
     assert_eq!(rel, "americasm_data_files.lua");
     assert!(script.contains(r#"{ model = "mycar", name = "MYCAR", make = "TRUFFADE", handling = "MYCAR", type = "VEHICLE_TYPE_CAR", class = "VC_SUPER" }"#), "{script}");
     assert!(script.contains(r#"model = "mybike""#), "{script}");
-    assert!(script.contains(r#"kind = "HANDLING_FILE", path = "data/handling.meta""#), "{script}");
+    assert!(
+        script.contains(r#"kind = "HANDLING_FILE", path = "data/handling.meta""#),
+        "{script}"
+    );
     let notes = conv.notes.join("\n");
     assert!(notes.contains("2 vehicle name(s) known"), "{notes}");
     assert!(notes.contains("handling data is not loaded yet"), "{notes}");

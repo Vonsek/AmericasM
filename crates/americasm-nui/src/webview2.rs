@@ -100,7 +100,10 @@ pub fn browser_args_keeping_frames_in_process(current: &str) -> Option<String> {
     if current
         .split_whitespace()
         .filter_map(|arg| arg.strip_prefix(SWITCH))
-        .any(|list| list.split(',').any(|f| f == ISOLATE_SANDBOXED_IFRAMES_FEATURE))
+        .any(|list| {
+            list.split(',')
+                .any(|f| f == ISOLATE_SANDBOXED_IFRAMES_FEATURE)
+        })
     {
         return None;
     }
@@ -129,7 +132,7 @@ pub fn browser_args_keeping_frames_in_process(current: &str) -> Option<String> {
 /// so snapshot/restore retry, clamping, and empty-snapshot semantics are 100% unit-testable.
 pub trait RawInputApi {
     fn query_registered(&mut self, buf: Option<&mut [RawInputDeviceRecord]>)
-        -> RawInputQueryResult;
+    -> RawInputQueryResult;
     fn register_devices(&mut self, devices: &[RawInputDeviceRecord]) -> Result<(), u32>;
 }
 
@@ -271,9 +274,7 @@ pub fn select_best_edge_webview_runtime_in_roots(roots: &[PathBuf]) -> Option<Ed
             if !is_verified_existing_dll(&dll_path) {
                 continue;
             }
-            let replace = best
-                .as_ref()
-                .is_none_or(|cur| semver > cur.semver);
+            let replace = best.as_ref().is_none_or(|cur| semver > cur.semver);
             if replace {
                 best = Some(EdgeWebViewRuntime {
                     version: name_str.to_owned(),
@@ -478,7 +479,10 @@ pub fn parse_inbound_web_message(
 
     // The host shell is the only legitimate sender and always emits this exact prefix
     // (`JSON.stringify` keeps insertion order) plus the frame-derived resource name.
-    if !raw_json.trim_start().starts_with(r#"{"__nuiCallback":true,"#) {
+    if !raw_json
+        .trim_start()
+        .starts_with(r#"{"__nuiCallback":true,"#)
+    {
         return Err(NuiError::InvalidPayload(
             "WebView2 message was not produced by the host shell".to_owned(),
         ));
@@ -502,7 +506,8 @@ pub fn parse_inbound_web_message(
     }
 
     let req_id = extract_json_u64_field(raw_json, "reqId").unwrap_or(0);
-    let payload_json = extract_json_raw_field(raw_json, "payload").unwrap_or_else(|| "{}".to_owned());
+    let payload_json =
+        extract_json_raw_field(raw_json, "payload").unwrap_or_else(|| "{}".to_owned());
     validate_nui_json_payload(&payload_json)?;
 
     Ok(NuiCallbackRequest {
@@ -813,8 +818,8 @@ mod win_impl {
     use std::thread;
 
     use windows_sys::Win32::Foundation::{
-        E_NOINTERFACE, ERROR_INSUFFICIENT_BUFFER, FreeLibrary, GetLastError, HMODULE, HWND,
-        LPARAM, LRESULT, RECT, S_OK, WPARAM,
+        E_NOINTERFACE, ERROR_INSUFFICIENT_BUFFER, FreeLibrary, GetLastError, HMODULE, HWND, LPARAM,
+        LRESULT, RECT, S_OK, WPARAM,
     };
     use windows_sys::Win32::System::Com::{
         COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -828,9 +833,8 @@ mod win_impl {
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_EXSTYLE,
         GetClientRect, GetMessageW, GetWindowLongPtrW, MSG, PostMessageW, PostQuitMessage,
         RegisterClassW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-        SetWindowLongPtrW, SetWindowPos, TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY,
-        WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS, WS_DISABLED, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
-        WS_VISIBLE,
+        SetWindowLongPtrW, SetWindowPos, TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY, WNDCLASSW,
+        WS_CHILD, WS_CLIPSIBLINGS, WS_DISABLED, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT, WS_VISIBLE,
     };
 
     #[link(name = "user32")]
@@ -901,8 +905,9 @@ mod win_impl {
             match buf {
                 None => {
                     let mut count: u32 = 0;
-                    let ret =
-                        unsafe { GetRegisteredRawInputDevices(ptr::null_mut(), &mut count, cb_size) };
+                    let ret = unsafe {
+                        GetRegisteredRawInputDevices(ptr::null_mut(), &mut count, cb_size)
+                    };
                     if ret == u32::MAX {
                         let err = unsafe { GetLastError() };
                         if err == ERROR_INSUFFICIENT_BUFFER {
@@ -935,9 +940,8 @@ mod win_impl {
 
         fn register_devices(&mut self, devices: &[super::RawInputDeviceRecord]) -> Result<(), u32> {
             let cb_size = std::mem::size_of::<super::RawInputDeviceRecord>() as u32;
-            let ok = unsafe {
-                RegisterRawInputDevices(devices.as_ptr(), devices.len() as u32, cb_size)
-            };
+            let ok =
+                unsafe { RegisterRawInputDevices(devices.as_ptr(), devices.len() as u32, cb_size) };
             if ok != 0 {
                 Ok(())
             } else {
@@ -1162,11 +1166,7 @@ mod win_impl {
     #[repr(C)]
     struct ICoreWebView2EnvironmentVtbl {
         base: IUnknownVtbl,
-        create_controller: unsafe extern "system" fn(
-            *mut c_void,
-            HWND,
-            *mut c_void,
-        ) -> HResult,
+        create_controller: unsafe extern "system" fn(*mut c_void, HWND, *mut c_void) -> HResult,
         create_web_resource_response: unsafe extern "system" fn(
             *mut c_void,
             *mut c_void,
@@ -1240,8 +1240,7 @@ mod win_impl {
         get_is_zoom_control_enabled: *const c_void,
         put_is_zoom_control_enabled: unsafe extern "system" fn(*mut c_void, BOOL) -> HResult,
         get_is_built_in_error_page_enabled: *const c_void,
-        put_is_built_in_error_page_enabled:
-            unsafe extern "system" fn(*mut c_void, BOOL) -> HResult,
+        put_is_built_in_error_page_enabled: unsafe extern "system" fn(*mut c_void, BOOL) -> HResult,
     }
 
     #[repr(C)]
@@ -1251,8 +1250,11 @@ mod win_impl {
         get_source: *const c_void,
         navigate: unsafe extern "system" fn(*mut c_void, *const u16) -> HResult,
         navigate_to_string: *const c_void,
-        add_navigation_starting:
-            unsafe extern "system" fn(*mut c_void, *mut c_void, *mut EventRegistrationToken) -> HResult,
+        add_navigation_starting: unsafe extern "system" fn(
+            *mut c_void,
+            *mut c_void,
+            *mut EventRegistrationToken,
+        ) -> HResult,
         remove_navigation_starting: *const c_void,
         add_content_loading: *const c_void,
         remove_content_loading: *const c_void,
@@ -1260,8 +1262,11 @@ mod win_impl {
         remove_source_changed: *const c_void,
         add_history_changed: *const c_void,
         remove_history_changed: *const c_void,
-        add_navigation_completed:
-            unsafe extern "system" fn(*mut c_void, *mut c_void, *mut EventRegistrationToken) -> HResult,
+        add_navigation_completed: unsafe extern "system" fn(
+            *mut c_void,
+            *mut c_void,
+            *mut EventRegistrationToken,
+        ) -> HResult,
         remove_navigation_completed: *const c_void,
         add_frame_navigation_starting: *const c_void,
         remove_frame_navigation_starting: *const c_void,
@@ -1269,8 +1274,11 @@ mod win_impl {
         remove_frame_navigation_completed: *const c_void,
         add_script_dialog_opening: *const c_void,
         remove_script_dialog_opening: *const c_void,
-        add_permission_requested:
-            unsafe extern "system" fn(*mut c_void, *mut c_void, *mut EventRegistrationToken) -> HResult,
+        add_permission_requested: unsafe extern "system" fn(
+            *mut c_void,
+            *mut c_void,
+            *mut EventRegistrationToken,
+        ) -> HResult,
         remove_permission_requested: *const c_void,
         add_process_failed: *const c_void,
         remove_process_failed: *const c_void,
@@ -1281,8 +1289,11 @@ mod win_impl {
         reload: *const c_void,
         post_web_message_as_json: unsafe extern "system" fn(*mut c_void, *const u16) -> HResult,
         post_web_message_as_string: *const c_void,
-        add_web_message_received:
-            unsafe extern "system" fn(*mut c_void, *mut c_void, *mut EventRegistrationToken) -> HResult,
+        add_web_message_received: unsafe extern "system" fn(
+            *mut c_void,
+            *mut c_void,
+            *mut EventRegistrationToken,
+        ) -> HResult,
         remove_web_message_received: *const c_void,
         call_dev_tools_protocol_method: *const c_void,
         get_browser_process_id: *const c_void,
@@ -1292,8 +1303,11 @@ mod win_impl {
         go_forward: *const c_void,
         get_dev_tools_protocol_event_receiver: *const c_void,
         stop: *const c_void,
-        add_new_window_requested:
-            unsafe extern "system" fn(*mut c_void, *mut c_void, *mut EventRegistrationToken) -> HResult,
+        add_new_window_requested: unsafe extern "system" fn(
+            *mut c_void,
+            *mut c_void,
+            *mut EventRegistrationToken,
+        ) -> HResult,
         remove_new_window_requested: *const c_void,
         add_document_title_changed: *const c_void,
         remove_document_title_changed: *const c_void,
@@ -1304,8 +1318,11 @@ mod win_impl {
         add_contains_full_screen_element_changed: *const c_void,
         remove_contains_full_screen_element_changed: *const c_void,
         get_contains_full_screen_element: *const c_void,
-        add_web_resource_requested:
-            unsafe extern "system" fn(*mut c_void, *mut c_void, *mut EventRegistrationToken) -> HResult,
+        add_web_resource_requested: unsafe extern "system" fn(
+            *mut c_void,
+            *mut c_void,
+            *mut EventRegistrationToken,
+        ) -> HResult,
         remove_web_resource_requested: *const c_void,
         add_web_resource_requested_filter:
             unsafe extern "system" fn(*mut c_void, *const u16, i32) -> HResult,
@@ -1323,13 +1340,18 @@ mod win_impl {
         assert!(std::mem::offset_of!(ICoreWebView2Vtbl, add_web_message_received) == 34 * PTR);
         assert!(std::mem::offset_of!(ICoreWebView2Vtbl, add_new_window_requested) == 44 * PTR);
         assert!(std::mem::offset_of!(ICoreWebView2Vtbl, add_web_resource_requested) == 55 * PTR);
-        assert!(std::mem::offset_of!(ICoreWebView2Vtbl, add_web_resource_requested_filter) == 57 * PTR);
+        assert!(
+            std::mem::offset_of!(ICoreWebView2Vtbl, add_web_resource_requested_filter) == 57 * PTR
+        );
         assert!(
             std::mem::offset_of!(ICoreWebView2ControllerVtbl, add_accelerator_key_pressed)
                 == 19 * PTR
         );
         assert!(std::mem::offset_of!(ICoreWebView2ControllerVtbl, get_core_webview2) == 25 * PTR);
-        assert!(std::mem::offset_of!(ICoreWebView2Controller2Vtbl, put_default_background_color) == 27 * PTR);
+        assert!(
+            std::mem::offset_of!(ICoreWebView2Controller2Vtbl, put_default_background_color)
+                == 27 * PTR
+        );
         assert!(
             std::mem::offset_of!(
                 ICoreWebView2AcceleratorKeyPressedEventArgsVtbl,
@@ -1443,8 +1465,11 @@ mod win_impl {
         // ICoreWebView2_4
         add_frame_created: *const c_void,
         remove_frame_created: *const c_void,
-        add_download_starting:
-            unsafe extern "system" fn(*mut c_void, *mut c_void, *mut EventRegistrationToken) -> HResult,
+        add_download_starting: unsafe extern "system" fn(
+            *mut c_void,
+            *mut c_void,
+            *mut EventRegistrationToken,
+        ) -> HResult,
         remove_download_starting: *const c_void,
     }
 
@@ -1627,10 +1652,7 @@ mod win_impl {
         Some(s)
     }
 
-    fn try_load_loader_dll(
-        hmod: HMODULE,
-        label: &str,
-    ) -> Result<LoadedWebView2Backend, String> {
+    fn try_load_loader_dll(hmod: HMODULE, label: &str) -> Result<LoadedWebView2Backend, String> {
         if hmod.is_null() {
             return Err(format!("{label}: LoadLibraryExW returned null"));
         }
@@ -1995,7 +2017,8 @@ mod win_impl {
                 if !focused && !self.parent_hwnd.is_null() {
                     let cur_focus = GetFocus();
                     if !cur_focus.is_null()
-                        && (cur_focus == self.child_hwnd || IsChild(self.child_hwnd, cur_focus) != 0)
+                        && (cur_focus == self.child_hwnd
+                            || IsChild(self.child_hwnd, cur_focus) != 0)
                     {
                         let _ = SetFocus(self.parent_hwnd);
                     }
@@ -2019,7 +2042,8 @@ mod win_impl {
                     right: 0,
                     bottom: 0,
                 };
-                if !self.parent_hwnd.is_null() && unsafe { GetClientRect(self.parent_hwnd, &mut rc) } != 0
+                if !self.parent_hwnd.is_null()
+                    && unsafe { GetClientRect(self.parent_hwnd, &mut rc) } != 0
                 {
                     ((rc.right - rc.left).max(1), (rc.bottom - rc.top).max(1))
                 } else {
@@ -2227,7 +2251,11 @@ mod win_impl {
                 rt.controller = controller;
                 rt.webview = webview;
                 rt.apply_resize(0, 0);
-                (rt.allow_devtools, Arc::clone(&rt.resolver), rt.cb_tx.clone())
+                (
+                    rt.allow_devtools,
+                    Arc::clone(&rt.resolver),
+                    rt.cb_tx.clone(),
+                )
             };
 
             let wv_vtbl = *(webview as *const *const ICoreWebView2Vtbl);
@@ -2269,112 +2297,122 @@ mod win_impl {
             com_add_ref(env);
             // Released when WebView2 destroys the handler (the closure owns the guard).
             let env_guard = ComRefGuard(env);
-            let res_handler =
-                CallbackHandler::<*mut c_void, *mut c_void>::into_com_ptr(IID_ICOREWEBVIEW2_WEB_RESOURCE_REQUESTED_EVENT_HANDLER, move |_sender, args| {
-                if args.is_null() {
-                    return S_OK;
-                }
-                let env_for_req = env_guard.get();
-                let args_vtbl = *(args as *const *const ICoreWebView2WebResourceRequestedEventArgsVtbl);
-                let mut req: *mut c_void = ptr::null_mut();
-                if ((*args_vtbl).get_request)(args, &mut req) != S_OK || req.is_null() {
-                    return S_OK;
-                }
-                let req_vtbl = *(req as *const *const ICoreWebView2WebResourceRequestVtbl);
-                let mut uri_ptr: *mut u16 = ptr::null_mut();
-                let uri = if ((*req_vtbl).get_uri)(req, &mut uri_ptr) == S_OK {
-                    take_cotaskmem_string(uri_ptr).unwrap_or_default()
-                } else {
-                    String::new()
-                };
-                com_release(req);
+            let res_handler = CallbackHandler::<*mut c_void, *mut c_void>::into_com_ptr(
+                IID_ICOREWEBVIEW2_WEB_RESOURCE_REQUESTED_EVENT_HANDLER,
+                move |_sender, args| {
+                    if args.is_null() {
+                        return S_OK;
+                    }
+                    let env_for_req = env_guard.get();
+                    let args_vtbl =
+                        *(args as *const *const ICoreWebView2WebResourceRequestedEventArgsVtbl);
+                    let mut req: *mut c_void = ptr::null_mut();
+                    if ((*args_vtbl).get_request)(args, &mut req) != S_OK || req.is_null() {
+                        return S_OK;
+                    }
+                    let req_vtbl = *(req as *const *const ICoreWebView2WebResourceRequestVtbl);
+                    let mut uri_ptr: *mut u16 = ptr::null_mut();
+                    let uri = if ((*req_vtbl).get_uri)(req, &mut uri_ptr) == S_OK {
+                        take_cotaskmem_string(uri_ptr).unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    com_release(req);
 
-                let env_vtbl = *(env_for_req as *const *const ICoreWebView2EnvironmentVtbl);
-                let mut response: *mut c_void = ptr::null_mut();
-                if uri.starts_with(VIRTUAL_HOST_PREFIX)
-                    && let Ok(asset) = (resolver)(&uri)
-                {
-                    let stream = SHCreateMemStream(asset.body.as_ptr(), asset.body.len() as u32);
-                    // Sandboxed frames have an opaque origin, so their CORS-mode loads (fonts) need
-                    // an explicit allow. Every virtual-host asset is public resource data.
-                    let headers = format!(
-                        "Content-Type: {}\r\nContent-Security-Policy: {}\r\nX-Content-Type-Options: {}\r\nReferrer-Policy: {}\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *",
-                        asset.content_type,
-                        asset.csp_header,
-                        asset.x_content_type_options,
-                        asset.referrer_policy
-                    );
-                    let ok_reason = to_wide("OK");
-                    let headers_w = to_wide(&headers);
-                    let hr = ((*env_vtbl).create_web_resource_response)(
-                        env_for_req,
-                        stream,
-                        200,
-                        ok_reason.as_ptr(),
-                        headers_w.as_ptr(),
-                        &mut response,
-                    );
-                    if !stream.is_null() {
-                        com_release(stream);
+                    let env_vtbl = *(env_for_req as *const *const ICoreWebView2EnvironmentVtbl);
+                    let mut response: *mut c_void = ptr::null_mut();
+                    if uri.starts_with(VIRTUAL_HOST_PREFIX)
+                        && let Ok(asset) = (resolver)(&uri)
+                    {
+                        let stream =
+                            SHCreateMemStream(asset.body.as_ptr(), asset.body.len() as u32);
+                        // Sandboxed frames have an opaque origin, so their CORS-mode loads (fonts) need
+                        // an explicit allow. Every virtual-host asset is public resource data.
+                        let headers = format!(
+                            "Content-Type: {}\r\nContent-Security-Policy: {}\r\nX-Content-Type-Options: {}\r\nReferrer-Policy: {}\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *",
+                            asset.content_type,
+                            asset.csp_header,
+                            asset.x_content_type_options,
+                            asset.referrer_policy
+                        );
+                        let ok_reason = to_wide("OK");
+                        let headers_w = to_wide(&headers);
+                        let hr = ((*env_vtbl).create_web_resource_response)(
+                            env_for_req,
+                            stream,
+                            200,
+                            ok_reason.as_ptr(),
+                            headers_w.as_ptr(),
+                            &mut response,
+                        );
+                        if !stream.is_null() {
+                            com_release(stream);
+                        }
+                        if hr == S_OK && !response.is_null() {
+                            let _ = ((*args_vtbl).put_response)(args, response);
+                            com_release(response);
+                        }
+                    } else {
+                        let forbidden = to_wide("Forbidden");
+                        let headers_w =
+                            to_wide("Content-Type: text/plain\r\nX-Content-Type-Options: nosniff");
+                        let hr = ((*env_vtbl).create_web_resource_response)(
+                            env_for_req,
+                            ptr::null_mut(),
+                            403,
+                            forbidden.as_ptr(),
+                            headers_w.as_ptr(),
+                            &mut response,
+                        );
+                        if hr == S_OK && !response.is_null() {
+                            let _ = ((*args_vtbl).put_response)(args, response);
+                            com_release(response);
+                        }
                     }
-                    if hr == S_OK && !response.is_null() {
-                        let _ = ((*args_vtbl).put_response)(args, response);
-                        com_release(response);
-                    }
-                } else {
-                    let forbidden = to_wide("Forbidden");
-                    let headers_w = to_wide("Content-Type: text/plain\r\nX-Content-Type-Options: nosniff");
-                    let hr = ((*env_vtbl).create_web_resource_response)(
-                        env_for_req,
-                        ptr::null_mut(),
-                        403,
-                        forbidden.as_ptr(),
-                        headers_w.as_ptr(),
-                        &mut response,
-                    );
-                    if hr == S_OK && !response.is_null() {
-                        let _ = ((*args_vtbl).put_response)(args, response);
-                        com_release(response);
-                    }
-                }
-                S_OK
-            });
+                    S_OK
+                },
+            );
             let mut tok = EventRegistrationToken { value: 0 };
             let _ = ((*wv_vtbl).add_web_resource_requested)(webview, res_handler, &mut tok);
             com_release(res_handler);
 
             // NavigationStarting handler: hard-cancel any non-virtual-host navigation.
-            let nav_handler =
-                CallbackHandler::<*mut c_void, *mut c_void>::into_com_ptr(IID_ICOREWEBVIEW2_NAVIGATION_STARTING_EVENT_HANDLER, move |_sender, args| {
-                if args.is_null() {
-                    return S_OK;
-                }
-                let args_vtbl = *(args as *const *const ICoreWebView2NavigationStartingEventArgsVtbl);
-                let mut uri_ptr: *mut u16 = ptr::null_mut();
-                let allowed = if ((*args_vtbl).get_uri)(args, &mut uri_ptr) == S_OK {
-                    take_cotaskmem_string(uri_ptr)
-                        .is_some_and(|u| u.starts_with(VIRTUAL_HOST_PREFIX))
-                } else {
-                    false
-                };
-                if !allowed {
-                    let _ = ((*args_vtbl).put_cancel)(args, 1);
-                }
-                S_OK
-            });
+            let nav_handler = CallbackHandler::<*mut c_void, *mut c_void>::into_com_ptr(
+                IID_ICOREWEBVIEW2_NAVIGATION_STARTING_EVENT_HANDLER,
+                move |_sender, args| {
+                    if args.is_null() {
+                        return S_OK;
+                    }
+                    let args_vtbl =
+                        *(args as *const *const ICoreWebView2NavigationStartingEventArgsVtbl);
+                    let mut uri_ptr: *mut u16 = ptr::null_mut();
+                    let allowed = if ((*args_vtbl).get_uri)(args, &mut uri_ptr) == S_OK {
+                        take_cotaskmem_string(uri_ptr)
+                            .is_some_and(|u| u.starts_with(VIRTUAL_HOST_PREFIX))
+                    } else {
+                        false
+                    };
+                    if !allowed {
+                        let _ = ((*args_vtbl).put_cancel)(args, 1);
+                    }
+                    S_OK
+                },
+            );
             let _ = ((*wv_vtbl).add_navigation_starting)(webview, nav_handler, &mut tok);
             com_release(nav_handler);
 
             // NewWindowRequested handler: unconditionally block all popups.
-            let popup_handler =
-                CallbackHandler::<*mut c_void, *mut c_void>::into_com_ptr(IID_ICOREWEBVIEW2_NEW_WINDOW_REQUESTED_EVENT_HANDLER, move |_sender, args| {
-                if !args.is_null() {
-                    let args_vtbl =
-                        *(args as *const *const ICoreWebView2NewWindowRequestedEventArgsVtbl);
-                    let _ = ((*args_vtbl).put_handled)(args, 1);
-                }
-                S_OK
-            });
+            let popup_handler = CallbackHandler::<*mut c_void, *mut c_void>::into_com_ptr(
+                IID_ICOREWEBVIEW2_NEW_WINDOW_REQUESTED_EVENT_HANDLER,
+                move |_sender, args| {
+                    if !args.is_null() {
+                        let args_vtbl =
+                            *(args as *const *const ICoreWebView2NewWindowRequestedEventArgsVtbl);
+                        let _ = ((*args_vtbl).put_handled)(args, 1);
+                    }
+                    S_OK
+                },
+            );
             let _ = ((*wv_vtbl).add_new_window_requested)(webview, popup_handler, &mut tok);
             com_release(popup_handler);
 
@@ -2417,45 +2455,50 @@ mod win_impl {
             }
 
             // WebMessageReceived handler: verify origin + XSS + bounds and forward to mpsc.
-            let msg_handler =
-                CallbackHandler::<*mut c_void, *mut c_void>::into_com_ptr(IID_ICOREWEBVIEW2_WEB_MESSAGE_RECEIVED_EVENT_HANDLER, move |_sender, args| {
-                if args.is_null() {
-                    return S_OK;
-                }
-                let args_vtbl = *(args as *const *const ICoreWebView2WebMessageReceivedEventArgsVtbl);
-                let mut src_ptr: *mut u16 = ptr::null_mut();
-                let origin = if ((*args_vtbl).get_source)(args, &mut src_ptr) == S_OK {
-                    take_cotaskmem_string(src_ptr).unwrap_or_default()
-                } else {
-                    String::new()
-                };
-                let origin_only = super::inbound_message_origin(&origin);
-                let mut msg_ptr: *mut u16 = ptr::null_mut();
-                let raw = if ((*args_vtbl).try_get_web_message_as_string)(args, &mut msg_ptr) == S_OK
-                    || ((*args_vtbl).get_web_message_as_json)(args, &mut msg_ptr) == S_OK
-                {
-                    take_cotaskmem_string(msg_ptr).unwrap_or_default()
-                } else {
-                    String::new()
-                };
-                if let Ok(req) = parse_inbound_web_message(origin_only, &raw) {
-                    let _ = cb_tx.send(req);
-                }
-                S_OK
-            });
+            let msg_handler = CallbackHandler::<*mut c_void, *mut c_void>::into_com_ptr(
+                IID_ICOREWEBVIEW2_WEB_MESSAGE_RECEIVED_EVENT_HANDLER,
+                move |_sender, args| {
+                    if args.is_null() {
+                        return S_OK;
+                    }
+                    let args_vtbl =
+                        *(args as *const *const ICoreWebView2WebMessageReceivedEventArgsVtbl);
+                    let mut src_ptr: *mut u16 = ptr::null_mut();
+                    let origin = if ((*args_vtbl).get_source)(args, &mut src_ptr) == S_OK {
+                        take_cotaskmem_string(src_ptr).unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    let origin_only = super::inbound_message_origin(&origin);
+                    let mut msg_ptr: *mut u16 = ptr::null_mut();
+                    let raw = if ((*args_vtbl).try_get_web_message_as_string)(args, &mut msg_ptr)
+                        == S_OK
+                        || ((*args_vtbl).get_web_message_as_json)(args, &mut msg_ptr) == S_OK
+                    {
+                        take_cotaskmem_string(msg_ptr).unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    if let Ok(req) = parse_inbound_web_message(origin_only, &raw) {
+                        let _ = cb_tx.send(req);
+                    }
+                    S_OK
+                },
+            );
             let _ = ((*wv_vtbl).add_web_message_received)(webview, msg_handler, &mut tok);
             com_release(msg_handler);
 
             // AcceleratorKeyPressed handler: intercept unblockable F8 (console toggle) and
             // Shift+Esc (emergency NUI focus release) even when WebView2 child HWND holds focus!
             let parent_hwnd_for_keys = rt_rc.borrow().parent_hwnd;
-            let accel_handler =
-                CallbackHandler::<*mut c_void, *mut c_void>::into_com_ptr(IID_ICOREWEBVIEW2_ACCELERATOR_KEY_PRESSED_EVENT_HANDLER, move |_sender, args| {
+            let accel_handler = CallbackHandler::<*mut c_void, *mut c_void>::into_com_ptr(
+                IID_ICOREWEBVIEW2_ACCELERATOR_KEY_PRESSED_EVENT_HANDLER,
+                move |_sender, args| {
                     if args.is_null() {
                         return S_OK;
                     }
-                    let args_vtbl = *(args
-                        as *const *const ICoreWebView2AcceleratorKeyPressedEventArgsVtbl);
+                    let args_vtbl =
+                        *(args as *const *const ICoreWebView2AcceleratorKeyPressedEventArgsVtbl);
                     let mut kind: i32 = -1;
                     let mut vk: u32 = 0;
                     if ((*args_vtbl).get_key_event_kind)(args, &mut kind) == S_OK
@@ -2468,27 +2511,20 @@ mod win_impl {
                         if vk == VK_F8 {
                             let _ = ((*args_vtbl).put_handled)(args, 1);
                             if !parent_hwnd_for_keys.is_null() {
-                                let _ = PostMessageW(
-                                    parent_hwnd_for_keys,
-                                    WM_APP_NUI_F8_TOGGLE,
-                                    0,
-                                    0,
-                                );
+                                let _ =
+                                    PostMessageW(parent_hwnd_for_keys, WM_APP_NUI_F8_TOGGLE, 0, 0);
                             }
                         } else if vk == VK_ESCAPE && (GetKeyState(VK_SHIFT) as u16 & 0x8000) != 0 {
                             let _ = ((*args_vtbl).put_handled)(args, 1);
                             if !parent_hwnd_for_keys.is_null() {
-                                let _ = PostMessageW(
-                                    parent_hwnd_for_keys,
-                                    WM_APP_NUI_SHIFT_ESC,
-                                    0,
-                                    0,
-                                );
+                                let _ =
+                                    PostMessageW(parent_hwnd_for_keys, WM_APP_NUI_SHIFT_ESC, 0, 0);
                             }
                         }
                     }
                     S_OK
-                });
+                },
+            );
             let _ = ((*ctrl_vtbl).add_accelerator_key_pressed)(controller, accel_handler, &mut tok);
             com_release(accel_handler);
 
@@ -2541,7 +2577,8 @@ mod win_impl {
         let handle = thread::Builder::new()
             .name("americasm-nui-sta".to_owned())
             .spawn(move || {
-                let hr_com = unsafe { CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32) };
+                let hr_com =
+                    unsafe { CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32) };
                 let com_inited = hr_com >= 0;
 
                 let loaded = match load_webview2_backend(config.loader_search_dir.as_deref()) {
@@ -2680,10 +2717,12 @@ mod win_impl {
                     *cell.borrow_mut() = Some(Rc::clone(&rt_rc));
                 });
 
-                let user_data_w = to_wide(&PathBuf::from(&config.user_data_folder).to_string_lossy());
+                let user_data_w =
+                    to_wide(&PathBuf::from(&config.user_data_folder).to_string_lossy());
                 let rt_for_env = Rc::clone(&rt_rc);
-                let env_handler =
-                    CallbackHandler::<HResult, *mut c_void>::into_com_ptr(IID_ENVIRONMENT_COMPLETED_HANDLER, move |hr, env| {
+                let env_handler = CallbackHandler::<HResult, *mut c_void>::into_com_ptr(
+                    IID_ENVIRONMENT_COMPLETED_HANDLER,
+                    move |hr, env| {
                         if hr != S_OK || env.is_null() {
                             return S_OK;
                         }
@@ -2702,13 +2741,14 @@ mod win_impl {
                                 S_OK
                             },
                         );
-                    unsafe {
-                        let env_vtbl = *(env as *const *const ICoreWebView2EnvironmentVtbl);
-                        let _ = ((*env_vtbl).create_controller)(env, child_hwnd, ctrl_handler);
-                        com_release(ctrl_handler);
-                    }
-                    S_OK
-                });
+                        unsafe {
+                            let env_vtbl = *(env as *const *const ICoreWebView2EnvironmentVtbl);
+                            let _ = ((*env_vtbl).create_controller)(env, child_hwnd, ctrl_handler);
+                            com_release(ctrl_handler);
+                        }
+                        S_OK
+                    },
+                );
 
                 keep_nui_frames_in_process();
                 let hr_env = match loaded.create_fn {
@@ -2833,10 +2873,18 @@ mod win_impl {
                     S_OK
                 },
             );
-            assert_eq!(add_ref_count(target), 3, "the guard must hold its reference while the handler lives");
+            assert_eq!(
+                add_ref_count(target),
+                3,
+                "the guard must hold its reference while the handler lives"
+            );
             unsafe { com_release(target) };
             unsafe { com_release(owner) }; // handler refs 1 -> 0: drops the closure and the guard
-            assert_eq!(add_ref_count(target), 2, "dropping the handler must release the captured reference");
+            assert_eq!(
+                add_ref_count(target),
+                2,
+                "dropping the handler must release the captured reference"
+            );
             unsafe {
                 com_release(target);
                 com_release(target);

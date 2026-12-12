@@ -400,7 +400,11 @@ impl WebPanelServer {
         let Ok(header_str) = std::str::from_utf8(&raw[..hdr_end]) else {
             return build_json_response(400, r#"{"error":"invalid UTF-8 headers"}"#);
         };
-        let body_str = std::str::from_utf8(&raw[hdr_end + 4..]).unwrap_or("");
+        // Only the declared `Content-Length` bytes are the body: anything a client appends after
+        // it (it shares the TCP read) must never be parsed as request data.
+        let declared = parse_content_length(&raw[..hdr_end]).unwrap_or(0);
+        let body_end = (hdr_end + 4).saturating_add(declared).min(raw.len());
+        let body_str = std::str::from_utf8(&raw[hdr_end + 4..body_end]).unwrap_or("");
 
         let Some(first_line) = header_str.lines().next() else {
             return build_json_response(400, r#"{"error":"empty request line"}"#);

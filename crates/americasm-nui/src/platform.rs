@@ -64,7 +64,8 @@ impl OverlaySurface {
     /// Attempts to attach to a Windows game `HWND`. Falls back cleanly to [`NuiBackendMode::HeadlessFallback`]
     /// if `parent_hwnd == 0`, the window handle is invalid, or the WebView2 runtime is not installed.
     pub fn attach_to_hwnd(parent_hwnd: usize) -> Self {
-        if parent_hwnd == 0 || !detect_webview2_runtime() || !webview2::is_valid_window(parent_hwnd) {
+        if parent_hwnd == 0 || !detect_webview2_runtime() || !webview2::is_valid_window(parent_hwnd)
+        {
             return Self::headless();
         }
         Self {

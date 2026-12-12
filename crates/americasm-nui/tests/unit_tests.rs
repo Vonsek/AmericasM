@@ -59,7 +59,10 @@ fn fivem_style_callback_urls_pass_the_audit_but_other_hosts_do_not() {
         "fetch(\"https://MY-HUD/close\")",
     ];
     for src in ok {
-        assert!(audit_nui_asset_csp_for(res, "html/app.js", src).is_ok(), "{src}");
+        assert!(
+            audit_nui_asset_csp_for(res, "html/app.js", src).is_ok(),
+            "{src}"
+        );
     }
     // Real external hosts, look-alike hosts and websockets stay forbidden.
     let bad = [
@@ -71,13 +74,19 @@ fn fivem_style_callback_urls_pass_the_audit_but_other_hosts_do_not() {
         "new WebSocket(`ws://${host}/socket`)",
     ];
     for src in bad {
-        assert!(audit_nui_asset_csp_for(res, "html/app.js", src).is_err(), "{src}");
+        assert!(
+            audit_nui_asset_csp_for(res, "html/app.js", src).is_err(),
+            "{src}"
+        );
     }
     // Without a resource name only the computed-host forms pass.
     assert!(audit_nui_asset_csp("html/app.js", "fetch('https://my-hud/close')").is_err());
     assert!(
-        audit_nui_asset_csp("html/app.js", "fetch(`https://${GetParentResourceName()}/x`)")
-            .is_ok()
+        audit_nui_asset_csp(
+            "html/app.js",
+            "fetch(`https://${GetParentResourceName()}/x`)"
+        )
+        .is_ok()
     );
 }
 
@@ -94,7 +103,10 @@ fn gradients_are_refused_only_in_americasm_ui_but_security_rules_apply_to_everyo
         ("html/app.js", "eval('1')"),
         ("html/app.js", "fetch('https://attacker.tld/x')"),
     ] {
-        assert!(audit_nui_asset_csp_for(Some("qb-hud"), file, bad).is_err(), "{bad}");
+        assert!(
+            audit_nui_asset_csp_for(Some("qb-hud"), file, bad).is_err(),
+            "{bad}"
+        );
     }
 }
 
@@ -518,8 +530,14 @@ fn v2_1_split_csp_host_shell_css_gradient_rejection_and_flat_industrial_resource
     catalog.start_with_deps("americasm-lib").unwrap();
 
     for (res, files) in [
-        ("americasm-core-ui", ["ui/index.html", "ui/style.css", "ui/app.js"]),
-        ("americasm-lib", ["ui/index.html", "ui/style.css", "ui/app.js"]),
+        (
+            "americasm-core-ui",
+            ["ui/index.html", "ui/style.css", "ui/app.js"],
+        ),
+        (
+            "americasm-lib",
+            ["ui/index.html", "ui/style.css", "ui/app.js"],
+        ),
     ] {
         for rel in files {
             let url = format!("https://americasm-nui.local/{res}/{rel}");
@@ -604,9 +622,11 @@ fn v2_1_multiframe_z_order_cap_16_focus_lease_and_inbound_parsing() {
     ));
 
     // Focus Lease Ownership: acquiring focus for "modal-ui" sets focus_owner and disables click-through.
-    nui.register_resource_callback("modal-ui", "modal:save", |_| {
-        Ok(r#"{"ok":true}"#.to_owned())
-    })
+    nui.register_resource_callback(
+        "modal-ui",
+        "modal:save",
+        |_| Ok(r#"{"ok":true}"#.to_owned()),
+    )
     .unwrap();
     nui.set_nui_focus_for("modal-ui", true, true);
     assert_eq!(nui.focus_owner(), Some("modal-ui"));
@@ -684,9 +704,13 @@ fn v2_1_multiframe_z_order_cap_16_focus_lease_and_inbound_parsing() {
     assert_eq!(fallback.backend_mode(), NuiBackendMode::HeadlessFallback);
     assert!(
         if cfg!(windows) {
-            fallback.last_attach_detail().contains("invalid parent HWND")
+            fallback
+                .last_attach_detail()
+                .contains("invalid parent HWND")
         } else {
-            fallback.last_attach_detail().contains("only available on Windows")
+            fallback
+                .last_attach_detail()
+                .contains("only available on Windows")
         },
         "fallback should expose exact attach failure reason, got '{}'",
         fallback.last_attach_detail()
@@ -697,17 +721,17 @@ fn v2_1_multiframe_z_order_cap_16_focus_lease_and_inbound_parsing() {
 fn edge_webview_semver_selection_picks_highest_valid_version() {
     use americasm_nui::{parse_edge_webview_semver, select_best_edge_webview_runtime_in_roots};
 
-    assert_eq!(parse_edge_webview_semver("134.0.3124.93"), Some((134, 0, 3124, 93)));
+    assert_eq!(
+        parse_edge_webview_semver("134.0.3124.93"),
+        Some((134, 0, 3124, 93))
+    );
     assert_eq!(parse_edge_webview_semver("135.1.10"), Some((135, 1, 10, 0)));
     assert_eq!(parse_edge_webview_semver("SetupMetrics"), None);
     assert_eq!(parse_edge_webview_semver("134.0.3124.93.1"), None);
     assert_eq!(parse_edge_webview_semver(""), None);
     assert_eq!(parse_edge_webview_semver(" 134.0.1.0"), None);
 
-    let base = std::env::temp_dir().join(format!(
-        "americasm_edgewv_test_{}",
-        std::process::id()
-    ));
+    let base = std::env::temp_dir().join(format!("americasm_edgewv_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     let root_a = base.join("root_a");
     let root_b = base.join("root_b");
@@ -745,9 +769,15 @@ fn verified_dll_path_rejects_relative_and_traversal() {
 
     use americasm_nui::{is_verified_absolute_dll_path, is_verified_existing_dll};
 
-    assert!(!is_verified_absolute_dll_path(Path::new("WebView2Loader.dll")));
-    assert!(!is_verified_absolute_dll_path(Path::new("./WebView2Loader.dll")));
-    assert!(!is_verified_absolute_dll_path(Path::new("..\\WebView2Loader.dll")));
+    assert!(!is_verified_absolute_dll_path(Path::new(
+        "WebView2Loader.dll"
+    )));
+    assert!(!is_verified_absolute_dll_path(Path::new(
+        "./WebView2Loader.dll"
+    )));
+    assert!(!is_verified_absolute_dll_path(Path::new(
+        "..\\WebView2Loader.dll"
+    )));
 
     let base = std::env::temp_dir().join(format!("americasm_dllval_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
@@ -917,10 +947,17 @@ fn nui_02_resource_payload_is_only_ever_the_envelope_data_field() {
         let entries = top_level_entries(&env)
             .unwrap_or_else(|| panic!("envelope must be one well-formed object: {env}"));
         let keys: Vec<&str> = entries.iter().map(|(k, _)| k.as_str()).collect();
-        assert_eq!(keys, ["type", "resource", "dataJson"], "payload {payload:?}");
+        assert_eq!(
+            keys,
+            ["type", "resource", "dataJson"],
+            "payload {payload:?}"
+        );
         assert_eq!(entries[0].1, r#""__host:postMessage""#);
         assert_eq!(entries[1].1, r#""evil""#);
-        assert_eq!(decode_json_string(&entries[2].1).as_deref(), Some(payload.as_str()));
+        assert_eq!(
+            decode_json_string(&entries[2].1).as_deref(),
+            Some(payload.as_str())
+        );
 
         let env = encode_host_cmd_json(&NuiHostCmd::CallbackReply {
             resource: "evil".to_owned(),
@@ -932,11 +969,18 @@ fn nui_02_resource_payload_is_only_ever_the_envelope_data_field() {
         let entries = top_level_entries(&env)
             .unwrap_or_else(|| panic!("reply envelope must be one well-formed object: {env}"));
         let keys: Vec<&str> = entries.iter().map(|(k, _)| k.as_str()).collect();
-        assert_eq!(keys, ["type", "resource", "reqId", "ok", "dataJson"], "payload {payload:?}");
+        assert_eq!(
+            keys,
+            ["type", "resource", "reqId", "ok", "dataJson"],
+            "payload {payload:?}"
+        );
         assert_eq!(entries[0].1, r#""__host:reply""#);
         assert_eq!(entries[1].1, r#""evil""#);
         assert_eq!(entries[2].1, "9");
-        assert_eq!(decode_json_string(&entries[4].1).as_deref(), Some(payload.as_str()));
+        assert_eq!(
+            decode_json_string(&entries[4].1).as_deref(),
+            Some(payload.as_str())
+        );
     }
 
     // The host shell must parse the string field itself, and drop what does not parse.
@@ -1106,7 +1150,9 @@ fn nui_01_resource_frames_are_sandboxed_with_an_opaque_origin() {
     use americasm_nui::{HOST_SHELL_JS, STRICT_NUI_FRAME_CSP};
 
     // Every resource iframe gets an opaque origin: never allow-same-origin.
-    assert!(HOST_SHELL_JS.contains(r#"iframe.setAttribute("sandbox", "allow-scripts allow-forms");"#));
+    assert!(
+        HOST_SHELL_JS.contains(r#"iframe.setAttribute("sandbox", "allow-scripts allow-forms");"#)
+    );
     assert!(!HOST_SHELL_JS.contains("allow-same-origin"));
     assert!(STRICT_NUI_FRAME_CSP.contains("sandbox allow-scripts allow-forms;"));
     assert!(!STRICT_NUI_FRAME_CSP.contains("allow-same-origin"));
@@ -1210,7 +1256,10 @@ fn nui_06_each_server_gets_its_own_webview2_profile_dir() {
     assert_eq!(a, a_again);
     assert_ne!(a, b);
     assert_eq!(a.parent(), Some(root.as_path()));
-    let name = a.file_name().and_then(|n| n.to_str()).expect("utf-8 dir name");
+    let name = a
+        .file_name()
+        .and_then(|n| n.to_str())
+        .expect("utf-8 dir name");
     assert!(name.starts_with("srv-") && name.len() == 4 + 16, "{name}");
     assert!(name[4..].bytes().all(|c| c.is_ascii_hexdigit()));
 
@@ -1239,4 +1288,25 @@ fn nui_frames_stay_in_process_on_a_fresh_webview2_profile() {
     );
     // Already off: nothing to change.
     assert_eq!(args("--disable-features=Foo,IsolateSandboxedIframes"), None);
+}
+#[test]
+fn resource_callback_cannot_replace_a_host_owned_callback() {
+    let mut nui = NuiManager::new_headless();
+    nui.register_nui_callback("character:create", |_| Ok(r#"{"host":true}"#.to_owned()))
+        .unwrap();
+    assert!(matches!(
+        nui.register_resource_callback("evil-res", "character:create", |_| {
+            Ok(r#"{"host":false}"#.to_owned())
+        }),
+        Err(NuiError::RpPolicyDenied(_))
+    ));
+    let reply = nui
+        .dispatch_incoming_callback(VIRTUAL_HOST_ORIGIN, "character:create", r#"{}"#)
+        .unwrap();
+    assert!(reply.contains(r#""host":true"#));
+    // A resource may still replace its own callback.
+    nui.register_resource_callback("ok-res", "ok:cb", |_| Ok("{}".to_owned()))
+        .unwrap();
+    nui.register_resource_callback("ok-res", "ok:cb", |_| Ok("{}".to_owned()))
+        .unwrap();
 }

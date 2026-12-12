@@ -1257,15 +1257,36 @@ fn v2_4_webpanel_proxies_resmon_and_live_logs_with_flat_industrial_css() {
     assert!(rm_body.contains("americasm-chat"));
     assert!(rm_body.contains(r#""tick_ema_us":42.5"#));
 
-    let (st_lg, _, lg_body) = raw_http_request(
-        panel.addr,
-        "GET",
-        "/api/logs?since=7&limit=25",
-        &auth,
-        None,
-    )
-    .unwrap();
+    let (st_lg, _, lg_body) =
+        raw_http_request(panel.addr, "GET", "/api/logs?since=7&limit=25", &auth, None).unwrap();
     assert_eq!(st_lg, 200, "lg_body={lg_body}");
     assert!(lg_body.contains(r#""latest_seq":9"#));
     assert!(lg_body.contains("restarted americasm-chat"));
+}
+
+#[test]
+fn bytes_after_declared_content_length_are_not_treated_as_body() {
+    let cfg = WebPanelConfig::new("http://127.0.0.1:1", "super-secret-token");
+    let panel = PanelHarness::start(cfg);
+    let addr = panel.addr;
+    let send = |content_length: usize| -> String {
+        let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let body = r#"{"player_id":3,"reason":"x"}"#;
+        let req = format!(
+            "POST /api/kick HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer super-secret-token\r\nContent-Type: application/json\r\nContent-Length: {content_length}\r\nConnection: close\r\n\r\n{body}"
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        out
+    };
+    // Full body declared: parsed, so the panel tries (and fails) to reach the dead upstream.
+    assert!(send(27).contains("502"), "declared body must be parsed");
+    // Content-Length: 0 with a smuggled trailing body: ignored, so player_id is missing.
+    let resp = send(0);
+    assert!(
+        resp.contains("400") && resp.contains("missing valid player_id"),
+        "{resp}"
+    );
 }
