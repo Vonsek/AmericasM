@@ -4,6 +4,7 @@ pub mod collision;
 pub mod inventory;
 mod meta;
 pub mod model;
+mod placement;
 pub mod rsc;
 pub mod rsc7;
 pub mod texture;
