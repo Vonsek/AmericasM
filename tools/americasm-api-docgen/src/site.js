@@ -19,6 +19,24 @@
     });
   }
 
+  // Keep the original headings for screen readers. Narrow tables also show each
+  // name next to its value so a row can wrap without splitting its columns.
+  document.querySelectorAll(".table-wrap table").forEach(function (table) {
+    var headers = table.querySelectorAll("thead th");
+    if (!headers.length) return;
+    table.querySelectorAll("tbody tr").forEach(function (row) {
+      Array.from(row.cells).forEach(function (cell, index) {
+        if (headers[index]) cell.dataset.label = headers[index].textContent.trim();
+        if (cell.childNodes.length > 1) {
+          var value = document.createElement("span");
+          value.append(...cell.childNodes);
+          cell.appendChild(value);
+        }
+      });
+    });
+    table.classList.add("labeled");
+  });
+
   // 2. Copy-to-clipboard buttons on code blocks (createElement + textContent only)
   var codeBlocks = document.querySelectorAll("pre");
   for (var i = 0; i < codeBlocks.length; i++) {

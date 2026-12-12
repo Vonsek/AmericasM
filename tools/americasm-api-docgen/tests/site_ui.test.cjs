@@ -73,3 +73,32 @@ for (const name of ["index", "api", "starter-framework", "examples", "modding-sd
     assert.equal(await page.locator("img").evaluateAll(els => els.every(img => img.naturalWidth)), true);
   });
 }
+
+for (const name of ["starter-framework", "api", "server-admin"]) {
+  test(name + " keeps table values and labels together on narrow screens", async t => {
+    const page = await readPage(t, name, 320);
+    const results = await page.locator(".table-wrap").evaluateAll(wrappers =>
+      wrappers.filter(w => w.clientWidth > 0).map(w => {
+        const headers = Array.from(w.querySelectorAll("th"), cell => cell.textContent.trim());
+        const cells = Array.from(w.querySelectorAll("tbody td"));
+        const missing = cells.filter((cell, index) => {
+          const label = getComputedStyle(cell, "::before").content;
+          const header = headers[index % headers.length];
+          return !label.includes(header) || cell.clientWidth < 100;
+        });
+        return {overflow: w.scrollWidth - w.clientWidth, missing: missing.length};
+      }));
+    assert.ok(results.length > 0);
+    for (const result of results) assert.deepEqual(result, {overflow: 0, missing: 0});
+  });
+}
+
+test("all feature badges share the value column on phones", async t => {
+  const page = await readPage(t, "starter-framework", 375);
+  const positions = await page.locator("tbody tr").first().evaluate(row => {
+    const value = row.querySelector("code").getBoundingClientRect().x;
+    return Array.from(row.querySelectorAll(".badge"), b => b.getBoundingClientRect().x - value);
+  });
+  assert.ok(positions.length > 1);
+  assert.ok(positions.every(x => x >= -1), JSON.stringify(positions));
+});

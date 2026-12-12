@@ -690,7 +690,7 @@ fn render_starter_framework_body(resources: &[ScannedResourceMeta]) -> String {
             "Bundled AmericasM resource"
         };
         out.push_str(&format!(
-            "        <tr><td><code>{}</code></td><td class=\"mono\">{}</td><td class=\"mono\">v{}</td><td class=\"tag-cell\">{}</td><td>{}</td></tr>\n",
+            "        <tr><td><code>{}</code></td><td class=\"mono\">{}</td><td class=\"mono\">v{}</td><td><div class=\"tag-cell\">{}</div></td><td>{}</td></tr>\n",
             escape_html(&res.name),
             escape_html(&res.version),
             res.api_version,
