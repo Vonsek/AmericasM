@@ -401,3 +401,47 @@ fn review_favorites_preserve_unreadable_pins() {
     assert!(result.is_err());
     assert_eq!(bytes, b"{");
 }
+
+#[test]
+fn masterlist_http_fetch_never_asks_for_chunked_bodies() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut req = [0u8; 512];
+        let n = stream.read(&mut req).unwrap();
+        let req = String::from_utf8_lossy(&req[..n]).into_owned();
+        // A chunked-capable server only chunks for HTTP/1.1 clients.
+        let resp = if req.starts_with("GET /v1/servers HTTP/1.1") {
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\n[]\r\n0\r\n\r\n"
+        } else {
+            "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n[]"
+        };
+        let _ = stream.write_all(resp.as_bytes());
+    });
+    let fetched =
+        fetch_masterlist_servers(&format!("http://{addr}"), Duration::from_secs(2)).unwrap();
+    srv.join().unwrap();
+    assert!(fetched.is_empty());
+}
+
+#[test]
+fn ping_deadline_is_not_extended_by_stray_datagrams() {
+    let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = server.local_addr().unwrap();
+    let srv = thread::spawn(move || {
+        let mut buf = [0u8; 512];
+        let (_, from) = server.recv_from(&mut buf).unwrap();
+        thread::sleep(Duration::from_millis(400));
+        let _ = server.send_to(b"junk", from);
+    });
+    let started = Instant::now();
+    let res = ping_server_udp(&addr.to_string(), Duration::from_millis(500));
+    srv.join().unwrap();
+    assert!(matches!(res, Err(BrowserError::Timeout)), "{res:?}");
+    assert!(
+        started.elapsed() < Duration::from_millis(800),
+        "took {:?}",
+        started.elapsed()
+    );
+}

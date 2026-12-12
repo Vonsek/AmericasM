@@ -33,27 +33,42 @@ fn signed_heartbeat_verifies_and_rejects_tampering() {
     // Tamper player count
     let mut bad_players = hb.clone();
     bad_players.payload.players = 99;
-    assert_eq!(bad_players.verify(now), Err(MasterlistV2Error::InvalidSignature));
+    assert_eq!(
+        bad_players.verify(now),
+        Err(MasterlistV2Error::InvalidSignature)
+    );
 
     // Tamper server name
     let mut bad_name = hb.clone();
     bad_name.payload.name = "Spoofed Server".to_owned();
-    assert_eq!(bad_name.verify(now), Err(MasterlistV2Error::InvalidSignature));
+    assert_eq!(
+        bad_name.verify(now),
+        Err(MasterlistV2Error::InvalidSignature)
+    );
 
     // Tamper tags
     let mut bad_tags = hb.clone();
     bad_tags.payload.tags.push("injected".to_owned());
-    assert_eq!(bad_tags.verify(now), Err(MasterlistV2Error::InvalidSignature));
+    assert_eq!(
+        bad_tags.verify(now),
+        Err(MasterlistV2Error::InvalidSignature)
+    );
 
     // Flip signature bit
     let mut bad_sig = hb.clone();
     bad_sig.signature[0] ^= 0x01;
-    assert_eq!(bad_sig.verify(now), Err(MasterlistV2Error::InvalidSignature));
+    assert_eq!(
+        bad_sig.verify(now),
+        Err(MasterlistV2Error::InvalidSignature)
+    );
 
     // Swap public key
     let mut wrong_pk = hb.clone();
     wrong_pk.public_key = sample_key(0x22).verifying_key().to_bytes();
-    assert_eq!(wrong_pk.verify(now), Err(MasterlistV2Error::InvalidSignature));
+    assert_eq!(
+        wrong_pk.verify(now),
+        Err(MasterlistV2Error::InvalidSignature)
+    );
 }
 
 #[test]
@@ -177,18 +192,33 @@ fn anti_spoof_guard_rejects_replay_non_monotonic_and_player_spikes() {
     let hb_b = SignedServerHeartbeat::sign(sample_payload(now + 20, 1, 100), &key_b).expect("sign");
     assert_eq!(guard.verify_and_record(&hb_b, now + 20), Ok(()));
     assert_eq!(
-        guard.last_state(&key_a.verifying_key().to_bytes()).unwrap().last_seq,
+        guard
+            .last_state(&key_a.verifying_key().to_bytes())
+            .unwrap()
+            .last_seq,
         11
     );
     assert_eq!(
-        guard.last_state(&key_b.verifying_key().to_bytes()).unwrap().last_players,
+        guard
+            .last_state(&key_b.verifying_key().to_bytes())
+            .unwrap()
+            .last_players,
         100
     );
 }
 
 #[test]
 fn tag_and_metadata_sanitization_enforces_limits_and_blocks_crlf() {
-    let raw_tags = ["  rp ", "serious-rp", "voip", "pve", "eu", "custom", "v3", "café"];
+    let raw_tags = [
+        "  rp ",
+        "serious-rp",
+        "voip",
+        "pve",
+        "eu",
+        "custom",
+        "v3",
+        "café",
+    ];
     let cleaned = sanitize_tags(&raw_tags).expect("8 clean tags");
     assert_eq!(cleaned.len(), MAX_HEARTBEAT_TAGS);
     assert_eq!(cleaned[0], "rp");
@@ -219,7 +249,10 @@ fn tag_and_metadata_sanitization_enforces_limits_and_blocks_crlf() {
     let hb = SignedServerHeartbeat::sign_unchecked(bad_region, &key);
     assert!(matches!(
         hb.verify(now),
-        Err(MasterlistV2Error::InvalidField { field: "region", .. })
+        Err(MasterlistV2Error::InvalidField {
+            field: "region",
+            ..
+        })
     ));
 }
 
@@ -300,7 +333,8 @@ fn guard_replay_state_expires_so_restarted_server_is_not_locked_out() {
     assert_eq!(guard.verify_and_record(&old, now), Ok(()));
 
     // Restart: seq counter back at 1. Inside the window it is still a replay-looking beat...
-    let restarted = SignedServerHeartbeat::sign(sample_payload(now + 30, 1, 10), &key).expect("sign");
+    let restarted =
+        SignedServerHeartbeat::sign(sample_payload(now + 30, 1, 10), &key).expect("sign");
     assert!(matches!(
         guard.verify_and_record(&restarted, now + 30),
         Err(MasterlistV2Error::NonMonotonicSequence { .. })
@@ -309,7 +343,13 @@ fn guard_replay_state_expires_so_restarted_server_is_not_locked_out() {
     let later = now + 121 + 5;
     let restarted = SignedServerHeartbeat::sign(sample_payload(later, 1, 10), &key).expect("sign");
     assert_eq!(guard.verify_and_record(&restarted, later), Ok(()));
-    assert_eq!(guard.last_state(&key.verifying_key().to_bytes()).unwrap().last_seq, 1);
+    assert_eq!(
+        guard
+            .last_state(&key.verifying_key().to_bytes())
+            .unwrap()
+            .last_seq,
+        1
+    );
 }
 
 #[test]
@@ -325,8 +365,11 @@ fn guard_fresh_key_flood_does_not_evict_established_replay_state() {
         let mut seed = [0u8; 32];
         seed[0..8].copy_from_slice(&(i + 1).to_le_bytes());
         seed[31] = 0xEE;
-        let hb = SignedServerHeartbeat::sign(sample_payload(now + 100, 1, 1), &SigningKey::from_bytes(&seed))
-            .expect("sign");
+        let hb = SignedServerHeartbeat::sign(
+            sample_payload(now + 100, 1, 1),
+            &SigningKey::from_bytes(&seed),
+        )
+        .expect("sign");
         let _ = guard.verify_and_record(&hb, now + 100);
     }
     // The captured heartbeat of the established server must still be rejected as a replay.
@@ -349,8 +392,12 @@ fn endpoint_proof_binds_key_endpoint_name_and_nonce() {
         SignedServerHeartbeat::sign(sample_payload(now, 1, 10), &impostor).expect("sign");
     assert_eq!(impostor_hb.verify(now), Ok(()));
     // ...but only the real server answers the challenge sent to the endpoint.
-    let answer =
-        sign_endpoint_proof(&owner, &owner_hb.payload.endpoint, &owner_hb.payload.name, &nonce);
+    let answer = sign_endpoint_proof(
+        &owner,
+        &owner_hb.payload.endpoint,
+        &owner_hb.payload.name,
+        &nonce,
+    );
     assert_eq!(verify_endpoint_proof(&owner_hb, &nonce, &answer), Ok(()));
     assert_eq!(
         verify_endpoint_proof(&impostor_hb, &nonce, &answer),

@@ -49,10 +49,7 @@ impl ServerBrowserStore {
         if is_json_path(path) {
             if let Ok(known) = KnownServersStore::load(path) {
                 for (endpoint, meta) in known.all_meta() {
-                    let profile = meta
-                        .profile
-                        .parse::<ServerProfile>()
-                        .unwrap_or_default();
+                    let profile = meta.profile.parse::<ServerProfile>().unwrap_or_default();
                     store.entries.insert(
                         endpoint.to_ascii_lowercase(),
                         SavedServer {

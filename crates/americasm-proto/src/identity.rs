@@ -304,13 +304,18 @@ mod tests {
                     let (p, b) = (path.clone(), barrier.clone());
                     std::thread::spawn(move || {
                         b.wait();
-                        PlayerIdentity::load_or_generate(&p).unwrap().verifying_key_bytes()
+                        PlayerIdentity::load_or_generate(&p)
+                            .unwrap()
+                            .verifying_key_bytes()
                     })
                 })
                 .collect();
             let keys: Vec<_> = hs.into_iter().map(|h| h.join().unwrap()).collect();
             assert_eq!(keys[0], keys[1], "round {round}");
-            assert_eq!(PlayerIdentity::load(&path).unwrap().verifying_key_bytes(), keys[0]);
+            assert_eq!(
+                PlayerIdentity::load(&path).unwrap().verifying_key_bytes(),
+                keys[0]
+            );
         }
         let _ = fs::remove_dir_all(&dir);
     }

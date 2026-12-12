@@ -92,7 +92,9 @@ impl JitterBuffer {
     fn evict_oldest(&mut self) {
         if self.len > 0 {
             if let Some(oldest) = self.slots[self.head].take()
-                && self.next_playout_seq.is_some_and(|n| seq_diff(n, oldest.seq) <= 0)
+                && self
+                    .next_playout_seq
+                    .is_some_and(|n| seq_diff(n, oldest.seq) <= 0)
             {
                 self.next_playout_seq = Some(oldest.seq.wrapping_add(1));
             }
@@ -143,7 +145,11 @@ impl JitterBuffer {
         if self.restart_cand_len < RESTART_CONFIRM_FRAMES {
             return false;
         }
-        let held: Vec<VoiceFrame> = self.restart_cand.iter_mut().filter_map(Option::take).collect();
+        let held: Vec<VoiceFrame> = self
+            .restart_cand
+            .iter_mut()
+            .filter_map(Option::take)
+            .collect();
         self.reset();
         for f in held {
             self.insert_in_window(f);
@@ -191,7 +197,10 @@ impl JitterBuffer {
                 } else {
                     if self.len == MAX_JITTER_FRAMES {
                         if pos == 0 {
-                            if self.next_playout_seq.is_some_and(|n| seq_diff(n, frame.seq) <= 0) {
+                            if self
+                                .next_playout_seq
+                                .is_some_and(|n| seq_diff(n, frame.seq) <= 0)
+                            {
                                 self.next_playout_seq = Some(frame.seq.wrapping_add(1));
                             }
                             return;

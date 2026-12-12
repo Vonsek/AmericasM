@@ -277,7 +277,9 @@ impl LiveAudioEngine {
             } else {
                 1.0
             };
-            let s = ((2.0 * std::f32::consts::PI * freq * (i as f32) / sr).sin() * 0.25 * env
+            let s = ((2.0 * std::f32::consts::PI * freq * (i as f32) / sr).sin()
+                * 0.25
+                * env
                 * 32767.0)
                 .round()
                 .clamp(-32768.0, 32767.0) as i16;
@@ -363,13 +365,20 @@ impl LiveAudioEngine {
             if !self.speakers.contains_key(&frame.speaker_id)
                 && self.speakers.len() >= MAX_CONCURRENT_SPEAKERS
             {
-                self.speakers
-                    .retain(|_, st| now.duration_since(st.last_heard) < SPEAKER_EVICT_AFTER);
+                let mixer = &mut self.spatial_mixer;
+                self.speakers.retain(|&pid, st| {
+                    let keep = now.duration_since(st.last_heard) < SPEAKER_EVICT_AFTER;
+                    if !keep {
+                        mixer.remove_player(pid);
+                    }
+                    keep
+                });
                 if self.speakers.len() >= MAX_CONCURRENT_SPEAKERS
                     && let Some((&oldest_pid, _)) =
                         self.speakers.iter().min_by_key(|(_, st)| st.last_heard)
                 {
                     self.speakers.remove(&oldest_pid);
+                    self.spatial_mixer.remove_player(oldest_pid);
                 }
             }
             let target = self.jitter_target_frames;
@@ -465,7 +474,8 @@ impl LiveAudioEngine {
                     } else {
                         resample_mono_i16(
                             &self.rx_decode_scratch,
-                            u32::from(frame.sample_rate.max(VOICE_SAMPLE_RATE_HZ)),
+                            // Both codecs are fixed 16 kHz; the wire `sample_rate` is untrusted.
+                            u32::from(VOICE_SAMPLE_RATE_HZ),
                             u32::from(OPUS_SAMPLE_RATE_HZ),
                             &mut self.rx_resampled_scratch,
                         );
@@ -593,6 +603,9 @@ impl LiveAudioEngine {
 
     /// Resets transient speaker buffers and clears rings cleanly on disconnect.
     pub fn reset(&mut self) {
+        for &pid in self.speakers.keys() {
+            self.spatial_mixer.remove_player(pid);
+        }
         self.speakers.clear();
         // Main thread is the consumer of `capture_ring` and producer of `playback_ring`:
         // signal `playback_ring.request_clear()` so the WASAPI render consumer drains safely.
@@ -629,5 +642,60 @@ mod tests {
             );
         }
         assert_eq!(engine.status().active_speakers, MAX_CONCURRENT_SPEAKERS);
+    }
+
+    #[test]
+    fn evicted_speakers_release_mixer_state() {
+        let mut engine = LiveAudioEngine::headless();
+        let base = Instant::now();
+        let listener = ListenerPose::from_pos_heading([0.0; 3], 0.0);
+        let positions = HashMap::new();
+        for i in 1u16..=120u16 {
+            let now = base + Duration::from_millis(u64::from(i));
+            let frames = (1u32..=3).map(|seq| VoiceFrame {
+                speaker_id: PlayerId(i),
+                seq,
+                codec_id: CODEC_PCM16,
+                sample_rate: VOICE_SAMPLE_RATE_HZ,
+                channels: 1,
+                range: VoiceRange::Normal,
+                radio_freq: 0,
+                data: vec![1; 640],
+            });
+            engine.ingest_rx_frames(frames, now);
+            engine.step_rx_mix(listener, &positions, now);
+        }
+        assert!(engine.spatial_mixer.tracked_speakers() > 0);
+        assert!(engine.spatial_mixer.tracked_speakers() <= MAX_CONCURRENT_SPEAKERS);
+        engine.reset();
+        assert_eq!(engine.spatial_mixer.tracked_speakers(), 0);
+    }
+
+    #[test]
+    fn narrowband_codecs_ignore_claimed_sample_rate() {
+        let run = |claimed: u16| {
+            let mut engine = LiveAudioEngine::headless();
+            let now = Instant::now();
+            let data: Vec<u8> = (0..320i16).flat_map(|i| (i * 50).to_le_bytes()).collect();
+            let frames = (1u32..=3).map(|seq| VoiceFrame {
+                speaker_id: PlayerId(1),
+                seq,
+                codec_id: CODEC_PCM16,
+                sample_rate: claimed,
+                channels: 1,
+                range: VoiceRange::Normal,
+                radio_freq: 0,
+                data: data.clone(),
+            });
+            engine.ingest_rx_frames(frames, now);
+            let pose = ListenerPose::from_pos_heading([0.0; 3], 0.0);
+            assert!(engine.step_rx_mix(pose, &HashMap::new(), now));
+            let mut out = vec![0i16; OPUS_FRAME_SAMPLES * 2];
+            engine.pop_playback_pcm(&mut out);
+            assert!(out.iter().any(|&s| s != 0));
+            out
+        };
+        assert_eq!(run(VOICE_SAMPLE_RATE_HZ), run(48_000));
+        assert_eq!(run(VOICE_SAMPLE_RATE_HZ), run(u16::MAX));
     }
 }

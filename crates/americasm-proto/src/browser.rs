@@ -654,6 +654,30 @@ impl<'a> JsonReader<'a> {
                         b'n' => out.push('\n'),
                         b'r' => out.push('\r'),
                         b't' => out.push('\t'),
+                        b'b' => out.push('\u{8}'),
+                        b'f' => out.push('\u{c}'),
+                        b'u' => {
+                            let hi = self.read_hex4()?;
+                            let cp = if (0xD800..0xDC00).contains(&hi) {
+                                if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
+                                    return Err("unpaired surrogate escape".to_owned());
+                                }
+                                self.pos += 2;
+                                let lo = self.read_hex4()?;
+                                if !(0xDC00..0xE000).contains(&lo) {
+                                    return Err("invalid surrogate pair".to_owned());
+                                }
+                                0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
+                            } else {
+                                hi
+                            };
+                            let c = char::from_u32(cp)
+                                .ok_or_else(|| "invalid unicode escape".to_owned())?;
+                            if out.len() + c.len_utf8() > MAX_JSON_STRING_BYTES {
+                                return Err("JSON string exceeds length limit".to_owned());
+                            }
+                            out.push(c);
+                        }
                         _ => return Err("unsupported escape".to_owned()),
                     }
                 }
@@ -679,6 +703,18 @@ impl<'a> JsonReader<'a> {
             }
         }
         Err("unterminated string".to_owned())
+    }
+
+    fn read_hex4(&mut self) -> Result<u32, String> {
+        let h = self
+            .bytes
+            .get(self.pos..self.pos + 4)
+            .filter(|b| b.iter().all(u8::is_ascii_hexdigit))
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .and_then(|s| u32::from_str_radix(s, 16).ok())
+            .ok_or_else(|| "invalid \\u escape".to_owned())?;
+        self.pos += 4;
+        Ok(h)
     }
 
     fn read_u64(&mut self) -> Result<u64, String> {
@@ -731,9 +767,25 @@ impl<'a> JsonReader<'a> {
                 let _ = self.read_string()?;
                 Ok(())
             }
-            Some('[') => {
-                let _ = self.read_string_array()?;
-                Ok(())
+            Some('[' | '{') => {
+                // Iterative (no recursion) so deeply nested input cannot overflow the stack.
+                let mut depth = 0usize;
+                loop {
+                    match self.peek() {
+                        None => return Err("unterminated JSON value".to_owned()),
+                        Some('"') => {
+                            self.read_string()?;
+                            continue;
+                        }
+                        Some('[' | '{') => depth += 1,
+                        Some(']' | '}') => depth -= 1,
+                        _ => {}
+                    }
+                    self.advance();
+                    if depth == 0 {
+                        return Ok(());
+                    }
+                }
             }
             Some(c) if c.is_ascii_alphanumeric() || c == '-' => {
                 while let Some(ch) = self.peek() {

@@ -255,7 +255,10 @@ fn jitter_orders_across_u32_wrap() {
     jb.push(jb_frame(u32::MAX));
     jb.push(jb_frame(1));
     jb.push(jb_frame(0));
-    assert_eq!(jb.pop_next_frame(), JitterPlayout::Frame(jb_frame(u32::MAX)));
+    assert_eq!(
+        jb.pop_next_frame(),
+        JitterPlayout::Frame(jb_frame(u32::MAX))
+    );
     assert_eq!(jb.pop_next_frame(), JitterPlayout::Frame(jb_frame(0)));
     assert_eq!(jb.pop_next_frame(), JitterPlayout::Frame(jb_frame(1)));
     // A frame just behind the wrap point is late, not a restart.
