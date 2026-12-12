@@ -32,6 +32,7 @@ struct Catalog {
     names: BTreeMap<u32, BTreeSet<String>>,
     assets: BTreeSet<(u32, u32)>,
     members: BTreeSet<(u32, u32)>,
+    time_flags: BTreeSet<(u32, u32)>,
     definitions: BTreeMap<u32, BTreeSet<(u32, u32, u32)>>,
     refs: BTreeMap<(&'static str, u32), usize>,
     bounds: Bounds,
@@ -64,6 +65,7 @@ impl Catalog {
     }
 
     fn add_map(&mut self, map: meta::Map) {
+        self.time_flags.extend(map.time_flags);
         for (hash, kind, asset, dict) in map.definitions {
             self.definitions
                 .entry(hash)
@@ -144,7 +146,7 @@ impl Catalog {
         rows
     }
 
-    fn reports(&self) -> [(&'static str, String); 4] {
+    fn reports(&self) -> [(&'static str, String); 5] {
         let mut files = String::from("extension\tfiles\tbytes\n");
         for (ext, (n, size)) in &self.sizes {
             writeln!(files, "{ext}\t{n}\t{size}").unwrap();
@@ -153,6 +155,15 @@ impl Catalog {
             String::from("source\twidth\theight\tmips\tformat_hex\ttextures\tmip_bytes\n");
         for ((ext, w, h, m, f), (n, size)) in &self.textures {
             writeln!(textures, "{ext}\t{w}\t{h}\t{m}\t{f:08x}\t{n}\t{size}").unwrap();
+        }
+        let mut times = String::from("hash\ttime_flags\thours\n");
+        for (hash, flags) in &self.time_flags {
+            let hours = (0..24)
+                .filter(|hour| flags & (1 << hour) != 0)
+                .map(|hour| hour.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            writeln!(times, "{hash:08x}\t{flags:08x}\t{hours}").unwrap();
         }
         let count = |source: &str| {
             self.refs
@@ -178,6 +189,7 @@ impl Catalog {
             ("files.tsv", files),
             ("textures.tsv", textures),
             ("missing.tsv", self.missing()),
+            ("times.tsv", times),
             ("summary.txt", summary),
         ]
     }

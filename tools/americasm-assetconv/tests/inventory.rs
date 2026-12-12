@@ -112,7 +112,7 @@ fn inventories_nested_resources_and_rejects_bad_references() {
     ] {
         word(&mut defs, at, value);
     }
-    fs::write(stream.join("types.ytyp"), resource(2, defs, false)).unwrap();
+    fs::write(stream.join("types.ytyp"), resource(2, defs.clone(), false)).unwrap();
     let mut dict = vec![0; 1024];
     for (at, value) in [
         (32, 0x50000080),
@@ -135,6 +135,27 @@ fn inventories_nested_resources_and_rejects_bad_references() {
             .count(),
         1
     );
+    let header = "hash\ttime_flags\thours\n";
+    assert_eq!(
+        fs::read_to_string(resolved.join("times.tsv")).unwrap(),
+        header
+    );
+    let mut timed = defs.clone();
+    word(&mut timed, 128, 0x76b0c56c);
+    word(&mut timed, 132, 160);
+    word(&mut timed, 0x340, 0x81800011);
+    let file = stream.join("types.ytyp");
+    fs::write(&file, resource(2, timed.clone(), false)).unwrap();
+    let hours = dir.join("hours");
+    assert!(run(&root, &hours).status.success());
+    assert_eq!(
+        fs::read_to_string(hours.join("times.tsv")).unwrap(),
+        format!("{header}ca2e9442\t81800011\t0,4,23\n")
+    );
+    word(&mut timed, 132, 144);
+    fs::write(&file, resource(2, timed, false)).unwrap();
+    assert!(!run(&root, &dir.join("short-time")).status.success());
+    fs::write(&file, resource(2, defs, false)).unwrap();
     word(&mut dict, 0x80, 17);
     fs::write(&ydd, resource(165, dict, false)).unwrap();
     let absent = dir.join("absent");
