@@ -7,11 +7,11 @@ pub(crate) struct Transform {
     scale: [f32; 3],
 }
 
-fn cross([a, b, c]: [f32; 3], [x, y, z]: [f32; 3]) -> [f32; 3] {
+pub(crate) fn cross([a, b, c]: [f32; 3], [x, y, z]: [f32; 3]) -> [f32; 3] {
     [b * z - c * y, c * x - a * z, a * y - b * x]
 }
 
-fn unit(v: [f32; 3]) -> [f32; 3] {
+pub(crate) fn unit(v: [f32; 3]) -> [f32; 3] {
     let len = v.iter().map(|x| x * x).sum::<f32>().sqrt();
     if len == 0. { v } else { v.map(|x| x / len) }
 }

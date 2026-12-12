@@ -1,5 +1,6 @@
 //! Static high-detail subset of the V4 RSC7 importer, using the inventory reader.
 //! A bad pointer, material, declaration or triangle invalidates the whole asset.
+use super::fragment::{Binding, Pose};
 use crate::codec::joaat::joaat_lower;
 use crate::model::{
     drawable::DrawableMeshInput,
@@ -75,7 +76,7 @@ pub(super) fn load_images(
     Ok(())
 }
 
-fn floats<const N: usize>(data: &[u8], at: usize) -> Result<[f32; N]> {
+pub(super) fn floats<const N: usize>(data: &[u8], at: usize) -> Result<[f32; N]> {
     let mut result = [0.; N];
     for (i, v) in result.iter_mut().enumerate() {
         *v = f32::from_le_bytes(bytes(data, at + 4 * i)?);
@@ -112,25 +113,32 @@ fn geometry(
     shader_index: u16,
     uv_policy: UvPolicy,
     repaired: &mut usize,
+    binding: Binding,
 ) -> Result<DrawableMeshInput> {
     let g = r.segment(addr, 128)?;
     let vb = r.segment(pointer(g, 24)?, 56)?;
     let ib = r.segment(pointer(g, 56)?, 24)?;
     let decl = r.segment(pointer(vb, 48)?, 16)?;
     let stride = half(vb, 8)?;
-    // Rigid PC declarations store attributes in bit order. Color 1 shifts
+    // PC declarations store attributes in bit order. Color 1 shifts
     // UV0 by four bytes. A tangent, when present, follows all UV channels.
     let layout = word(decl, 0)?;
     let color_bytes = if layout & 0x20 == 0 { 4 } else { 8 };
-    let uv_start = 24 + color_bytes;
+    let weighted = matches!(binding, Binding::Weighted(_));
+    let normal_start = if weighted { 20 } else { 12 };
+    let uv_start = normal_start + 12 + color_bytes;
     let has_tangent = layout & 0x4000 != 0;
     let uv_count = ((layout >> 6) & 0xff).count_ones() as usize;
     let expected_stride = uv_start + 8 * uv_count + 16 * usize::from(has_tangent);
-    if !matches!(
-        layout,
-        0x59 | 0x79 | 0xd9 | 0x1d9 | 0x7d9 | 0xfd9
-            | 0x4059 | 0x4079 | 0x40d9 | 0x41d9 | 0x4c59
-    ) || expected_stride != stride
+    let supported = if weighted {
+        matches!(layout, 0x5f | 0x405f | 0x7f | 0x407f | 0xff)
+    } else {
+        matches!(
+            layout,
+            0x59 | 0x79 | 0xd9 | 0x1d9 | 0x7d9 | 0xfd9 | 0x4059 | 0x4079 | 0x40d9 | 0x41d9 | 0x4c59
+        )
+    };
+    if !supported || expected_stride != stride
         || u32::from(decl[7]) != layout.count_ones()
         || half(decl, 4)? != stride
         || word(decl, 8)? != 0x55996996
@@ -161,9 +169,9 @@ fn geometry(
     let mut colors = Vec::new();
     let mut uv = Vec::new();
     for row in r.segment(data, count * stride)?.chunks_exact(stride) {
-        positions.push(floats(row, 0)?);
-        normals.push(floats(row, 12)?);
-        colors.push(bytes(row, 24)?);
+        positions.push(binding.position(row)?);
+        normals.push(binding.direction(floats(row, normal_start)?));
+        colors.push(bytes(row, normal_start + 12)?);
         let coords = [
             f32::from_le_bytes(bytes(row, uv_start)?),
             f32::from_le_bytes(bytes(row, uv_start + 4)?),
@@ -177,7 +185,9 @@ fn geometry(
             return Err("non-finite UV coordinate".into());
         }
         if has_tangent {
-            tangents.push(floats(row, stride - 16)?)
+            let [x, y, z, sign] = floats(row, stride - 16)?;
+            let [x, y, z] = binding.direction([x, y, z]);
+            tangents.push([x, y, z, sign]);
         }
     }
     let indices = word(ib, 8)? as usize;
@@ -255,12 +265,35 @@ pub(super) fn read_with_policy(
     member: Option<u32>,
     uv_policy: UvPolicy,
 ) -> Result<StaticDrawable> {
-    let mut repaired_uvs = 0;
     let address = match member {
         None => ROOT,
         Some(hash) => textures::member(drawable, hash)?,
     };
-    let root = drawable.segment(address, 96)?;
+    read_primary(drawable, drawable.segment(address, 96)?, None, uv_policy)
+}
+
+/// Read the intact high-detail primary drawable from a prop YFT in bind pose.
+pub fn read_static_fragment(drawable: &Resource) -> Result<StaticDrawable> {
+    fragment_with_policy(drawable, UvPolicy::Strict)
+}
+
+pub(super) fn fragment_with_policy(
+    drawable: &Resource,
+    uv_policy: UvPolicy,
+) -> Result<StaticDrawable> {
+    let address = pointer(drawable.segment(ROOT, 56)?, 48)?;
+    let root = drawable.segment(address, 240)?;
+    let pose = Pose::read(drawable, root)?;
+    read_primary(drawable, root, Some(&pose), uv_policy)
+}
+
+fn read_primary(
+    drawable: &Resource,
+    root: &[u8],
+    pose: Option<&Pose>,
+    uv_policy: UvPolicy,
+) -> Result<StaticDrawable> {
+    let mut repaired_uvs = 0;
     let group = drawable.segment(pointer(root, 16)?, 32)?;
     let mut slots = Vec::new();
     let mut materials = Vec::new();
@@ -312,6 +345,10 @@ pub(super) fn read_with_policy(
     let mut separate_proxy = false;
     for model in pointers(drawable, lod, 0)? {
         let m = drawable.segment(pointer(model, 0)?, 45)?;
+        let binding = match pose {
+            Some(p) => p.binding(m)?,
+            None => Binding::Unbound,
+        };
         let geoms = pointers(drawable, m, 8)?;
         let material_map = drawable.segment(pointer(m, 32)?, 2 * geoms.len())?;
         let mut mapped = Vec::with_capacity(geoms.len());
@@ -335,6 +372,7 @@ pub(super) fn read_with_policy(
                 slot,
                 uv_policy,
                 &mut repaired_uvs,
+                binding,
             )?;
             vertices_left = vertices_left
                 .checked_sub(mesh.vertices.positions.len())

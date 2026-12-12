@@ -841,3 +841,128 @@ fn separate_foliage_proxy_does_not_hide_or_replace_the_visible_mesh() {
     set(&mut d, 444, 0xe2);
     assert!(read(d).is_err());
 }
+
+fn static_fragment(weighted: bool) -> Vec<u8> {
+    let mut d = triangle();
+    set(&mut d, 480, 0); // Use the primary drawable's embedded image.
+    d.copy_within(0..96, 1712);
+    d[..96].fill(0);
+    sys(&mut d, 48, 1712);
+    sys(&mut d, 1712 + 24, 1984);
+    sys(&mut d, 1984 + 48, 2176);
+    sys(&mut d, 1984 + 56, 2112);
+    d[1984 + 94] = 3;
+    d[2112..2118].copy_from_slice(&[255, 255, 0, 0, 1, 0]);
+    for at in [1712 + 176, 2176, 2240, 2304] {
+        for i in [0, 20, 40, 60] {
+            set(&mut d, at + i, 1f32.to_bits());
+        }
+    }
+    // Rotate around Z at the root, and around X at the grandchild.
+    for (at, v) in [
+        (2176, 0f32),
+        (2180, 1.),
+        (2192, -1.),
+        (2196, 0.),
+        (2224, 10.),
+        (2232, 2.),
+        (2288, 1.),
+        (2292, 2.),
+        (2296, 3.),
+        (2324, 0.),
+        (2328, 1.),
+        (2340, -1.),
+        (2344, 0.),
+        (2352, -2.),
+        (2356, 5.),
+        (2360, 4.),
+    ] {
+        set(&mut d, at, v.to_bits());
+    }
+    if weighted {
+        d[441] = 1;
+        for i in (0..3).rev() {
+            let from = 800 + i * 36;
+            let to = 800 + i * 44;
+            d.copy_within(from + 12..from + 36, to + 20);
+            d.copy_within(from..from + 12, to);
+            d[to + 12..to + 20].copy_from_slice(&[0, 0, 255, 0, 0, 0, 2, 0]);
+        }
+        for (at, value) in [(664, 44), (768, 0x5f), (772, 0x600002c)] {
+            set(&mut d, at, value);
+        }
+    } else {
+        d[443] = 2;
+    }
+    d
+}
+
+#[test]
+fn packs_static_fragment_in_bind_pose_before_world_placement() {
+    use americasm_assetconv::{model::drawable::Drawable, rsc::header::Rsc8Container};
+    let dir = std::env::temp_dir().join(format!("assetconv-fragment-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let row = "west\t2500\tshape.YFT\t-\t-\t3\t5\t7\t0\t0\t0\t1\t1\t1\n";
+    let invoke = |d: Vec<u8>, manifest: &str, out: &str| {
+        fs::write(dir.join("shape.YFT"), resource(162, d)).unwrap();
+        fs::write(dir.join("jobs.tsv"), manifest).unwrap();
+        Command::new(env!("CARGO_BIN_EXE_americasm-assetconv"))
+            .current_dir(&dir)
+            .args(["pack", "sky", "jobs.tsv", out])
+            .output()
+            .unwrap()
+    };
+    for (weighted, out) in [(false, "rigid"), (true, "bound")] {
+        let result = invoke(static_fragment(weighted), row, out);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let bytes = fs::read(dir.join(out).join("west.zdr")).unwrap();
+        let rsc = Rsc8Container::from_rsc8_bytes(&bytes).unwrap();
+        let dr = Drawable::parse(&rsc.sys, rsc.gfx.len(), 0).unwrap();
+        let v = dr.lods[0].models[0].geometries[0]
+            .decode_vertices(&rsc.gfx)
+            .unwrap();
+        if weighted {
+            assert_eq!(v.positions, [[3., 5., 7.], [4., 5., 7.], [3., 6., 7.]]);
+            assert!(v.normals.iter().all(|n| n[2] > 0.99));
+        } else {
+            assert_eq!(v.positions, [[6., 4., 16.], [6., 5., 16.], [6., 4., 17.]]);
+            assert!(v.normals.iter().all(|n| n[0] > 0.99));
+        }
+        assert_eq!(v.uvs[0], [[-5.25, 0.75]; 3]);
+        assert_eq!(v.colors[0], [[0x33, 0xaa, 0x55, 0xff]; 3]);
+    }
+    for (weighted, offset, value) in [
+        (false, 2116, 2),
+        (false, 443, 3),
+        (false, 1984 + 94, 0),
+        (false, 1712 + 176 + 48 + 3, 64),
+        (false, 441, 1),
+        (false, 2176 + 4 + 3, 0),
+        (true, 441, 0),
+        (true, 818, 3),
+        (true, 812, 67),
+        (true, 814, 0),
+    ] {
+        let mut d = static_fragment(weighted);
+        d[offset] = value;
+        assert!(
+            !invoke(d, row, "bad").status.success(),
+            "accepted invalid field {offset}"
+        );
+        assert!(!dir.join("bad").exists());
+    }
+    assert!(
+        !invoke(
+            static_fragment(false),
+            &row.replace("\t-\t-", "\t1\t-"),
+            "bad"
+        )
+        .status
+        .success()
+    );
+    fs::remove_dir_all(dir).unwrap();
+}

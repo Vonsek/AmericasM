@@ -81,8 +81,21 @@ struct Catalog<'a> {
 
 impl Catalog<'_> {
     fn append(&mut self, row: &Row<'_>, tile: &mut Building) -> Result<()> {
-        let model = self.last_model.get(&self.root.join(row.model), 165)?;
-        let part = legacy::read_with_policy(model, row.member, self.uv_policy)?;
+        let path = self.root.join(row.model);
+        let fragment = path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("yft"));
+        let model = self
+            .last_model
+            .get(&path, if fragment { 162 } else { 165 })?;
+        let part = if fragment {
+            if row.member.is_some() {
+                return Err("a fragment cannot select a dictionary member".into());
+            }
+            legacy::fragment_with_policy(model, self.uv_policy)?
+        } else {
+            legacy::read_with_policy(model, row.member, self.uv_policy)?
+        };
         self.repaired_uvs += part.repaired_uvs;
         if tile.meshes.len() + part.meshes.len() > 4096 {
             return Err("too many tile geometries".into());
@@ -117,7 +130,10 @@ impl Catalog<'_> {
             let mut selected = BTreeMap::new();
             let (src, sources) = match (dict, row.member) {
                 ("-", Some(hash)) => (model, textures::member_textures(model, hash)?),
-                ("-", None) => (model, textures::inspect(model, "ydr")?.textures),
+                ("-", None) => (
+                    model,
+                    textures::inspect(model, if fragment { "yft" } else { "ydr" })?.textures,
+                ),
                 _ => {
                     let r = self.last_dict.get(&self.root.join(dict), 13)?;
                     (r, textures::inspect(r, "ytd")?.textures)
