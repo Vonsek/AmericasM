@@ -24,6 +24,7 @@ impl Server {
                 r#"{"ok":false,"error":"could not queue warning"}"#.to_owned(),
             );
         }
+        self.note_player(player, "warn", actor, reason, None);
         self.audit_log
             .record(actor, "warn", format!("#{player}"), reason);
         (200, format!(r#"{{"ok":true,"queued":{}}}"#, player.raw()))

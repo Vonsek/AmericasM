@@ -207,6 +207,7 @@ pub struct PersistedWorldProp {
 /// Initial snapshot loaded from SQLite WAL (and optional legacy `.json` auto-import) on boot.
 #[derive(Debug, Default)]
 pub struct LoadedDbSnapshot {
+    pub(crate) history: crate::server::history::History,
     pub characters: Vec<CharacterRecord>,
     pub economy_accounts: Vec<PlayerAccount>,
     pub bans: Vec<BanEntry>,
@@ -222,6 +223,7 @@ pub struct LoadedDbSnapshot {
 }
 
 enum DbCommand {
+    History(crate::server::history::Entry),
     UpsertCharacter(CharacterRecord),
     UpsertEconomy(PlayerAccount),
     TransferEconomy(Box<[PlayerAccount; 2]>),
@@ -307,6 +309,10 @@ pub struct ServerDbHandle {
 }
 
 impl ServerDbHandle {
+    pub(crate) fn enqueue_history(&self, entry: crate::server::history::Entry) {
+        self.try_enqueue(DbCommand::History(entry), "staff history");
+    }
+
     /// Non-blocking off-tick enqueue for a character create/update mutation.
     pub fn enqueue_upsert_character(&self, record: CharacterRecord) {
         self.try_enqueue(DbCommand::UpsertCharacter(record), "character");
@@ -910,6 +916,8 @@ impl ServerDb {
         snapshot.world_props = load_world_props(&conn)?;
         snapshot.ace_principals = load_ace_principals(&conn)?;
         snapshot.ace_rules = load_ace_rules(&conn)?;
+        snapshot.history = crate::server::history::History::load(&conn)
+            .map_err(|e| format!("load local staff history: {e}"))?;
 
         // Open a dedicated WAL-mode SQLite connection exclusively for sandboxed Lua queries so
         // `lua_interrupt.interrupt()` on a slow Lua query can NEVER abort authoritative persistence!
@@ -1399,6 +1407,7 @@ const RETRY_MAX_BACKOFF: Duration = Duration::from_secs(5);
 /// The row or table a write command replaces.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum WriteKey {
+    History(i64),
     Character(String),
     Economy(String),
     Bans,
@@ -1410,6 +1419,7 @@ enum WriteKey {
 
 fn write_key(cmd: &DbCommand) -> Option<WriteKey> {
     Some(match cmd {
+        DbCommand::History(e) => WriteKey::History(e.slot()),
         DbCommand::UpsertCharacter(rec) => WriteKey::Character(rec.cta_id.clone()),
         DbCommand::UpsertEconomy(acc) => WriteKey::Economy(acc.cta_id.clone()),
         DbCommand::ReplaceBans(_) => WriteKey::Bans,
@@ -1488,7 +1498,10 @@ fn commit_writes(
     pg_seq: &mut Option<i64>,
     cmds: &[DbCommand],
 ) -> Result<(), String> {
-    let next_seq = pg_seq.map(|s| s.saturating_add(1));
+    // Staff history belongs to this server and never advances the remote mirror.
+    let next_seq = pg_seq
+        .filter(|_| cmds.iter().any(|c| !matches!(c, DbCommand::History(_))))
+        .map(|s| s.saturating_add(1));
     apply_write_batch(conn, cmds, next_seq)?;
     if let Some(seq) = next_seq {
         *pg_seq = Some(seq);
@@ -1656,6 +1669,7 @@ fn worker_loop(conn: Connection, rx: mpsc::Receiver<DbCommand>, inner: Arc<DbHan
             | DbCommand::ReplaceWhitelist(_)
             | DbCommand::ReplaceWorldVehicles(_)
             | DbCommand::ReplaceWorldProps(_)
+            | DbCommand::History(_)
             | DbCommand::ReplaceAce { .. } => {
                 let mut batch = Vec::with_capacity(8);
                 batch.push(cmd);
@@ -1669,6 +1683,7 @@ fn worker_loop(conn: Connection, rx: mpsc::Receiver<DbCommand>, inner: Arc<DbHan
                             | DbCommand::ReplaceWhitelist(_)
                             | DbCommand::ReplaceWorldVehicles(_)
                             | DbCommand::ReplaceWorldProps(_)
+                            | DbCommand::History(_)
                             | DbCommand::ReplaceAce { .. }),
                         ) => batch.push(next),
                         Ok(other) => {
@@ -1953,7 +1968,7 @@ fn mirror_dirty_of(cmd: &DbCommand) -> Vec<crate::pg_mirror::Dirty> {
         DbCommand::ReplaceAce { .. } => {
             vec![Dirty::Table("ace_principals"), Dirty::Table("ace_rules")]
         }
-        DbCommand::Flush(_) | DbCommand::Shutdown(_) => Vec::new(),
+        DbCommand::History(_) | DbCommand::Flush(_) | DbCommand::Shutdown(_) => Vec::new(),
     }
 }
 
@@ -1970,6 +1985,7 @@ fn apply_write_batch(
     let now = now_unix_i64();
     for cmd in batch {
         match cmd {
+            DbCommand::History(e) => e.save(&tx)?,
             DbCommand::UpsertCharacter(rec) => upsert_character_in_tx(&tx, rec, now)?,
             DbCommand::TransferEconomy(pair) => {
                 for acc in pair.iter() {

@@ -782,9 +782,10 @@ impl WebPanelServer {
                     .filter(|r| !r.is_empty())
                     .unwrap_or_else(|| "Kicked via Web Admin Panel".to_owned());
                 let payload = format!(
-                    r#"{{"player_id":{},"reason":"{}"}}"#,
+                    r#"{{"player_id":{},"reason":"{}","actor":"{}"}}"#,
                     pid,
-                    escape_json_str(&reason)
+                    escape_json_str(&reason),
+                    escape_json_str(actor)
                 );
                 let resp = self.proxy_admin_api("POST", "/v1/kick", Some(&payload));
                 self.audit
@@ -809,8 +810,9 @@ impl WebPanelServer {
                     .map(|m| format!(r#","minutes":{m}"#))
                     .unwrap_or_default();
                 let payload = format!(
-                    r#"{{"player_id":{pid},"reason":"{}"{time_field}}}"#,
-                    escape_json_str(&reason)
+                    r#"{{"player_id":{pid},"reason":"{}","actor":"{}"{time_field}}}"#,
+                    escape_json_str(&reason),
+                    escape_json_str(actor)
                 );
                 let resp = self.proxy_admin_api("POST", "/v1/ban", Some(&payload));
                 let detail = match minutes {
@@ -954,7 +956,11 @@ impl WebPanelServer {
                 let Some(target) = target else {
                     return build_json_response(400, r#"{"error":"missing valid unban target"}"#);
                 };
-                let payload = format!(r#"{{"target":"{}"}}"#, escape_json_str(&target));
+                let payload = format!(
+                    r#"{{"target":"{}","actor":"{}"}}"#,
+                    escape_json_str(&target),
+                    escape_json_str(actor)
+                );
                 let resp = self.proxy_admin_api("POST", "/v1/unban", Some(&payload));
                 self.audit
                     .record_as(actor, role, "unban", &target, "unban requested");

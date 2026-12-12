@@ -268,6 +268,11 @@ pub enum AdminApiRequest {
     SetLoadingScreen {
         patch: LoadingScreenPatch,
     },
+    PlayerHistory {
+        search: String,
+        event: String,
+        limit: usize,
+    },
     Audit {
         limit: usize,
     },
@@ -290,16 +295,19 @@ pub enum AdminApiRequest {
         reason: String,
     },
     Kick {
+        actor: String,
         player_id: PlayerId,
         reason: String,
     },
     /// `minutes` set: the ban ends by itself after that time.
     Ban {
+        actor: String,
         player_id: PlayerId,
         reason: String,
         minutes: Option<u32>,
     },
     Unban {
+        actor: String,
         target: String,
     },
     Announce {
@@ -901,6 +909,28 @@ impl AdminHttpServer {
                     .clamp(1, 256);
                 AdminApiRequest::Audit { limit }
             }
+            ("GET", "/v1/players/history") => {
+                let query = query.unwrap_or_default();
+                let mut search = String::new();
+                let mut event = "all";
+                for (key, value) in query.split('&').filter_map(|pair| pair.split_once('=')) {
+                    match key {
+                        "q" => match decode_search(value) {
+                            Some(q) => search = q,
+                            None => {
+                                return build_json_response(400, r#"{"error":"invalid search"}"#);
+                            }
+                        },
+                        "type" => event = value,
+                        _ => {}
+                    }
+                }
+                AdminApiRequest::PlayerHistory {
+                    search,
+                    event: event.to_owned(),
+                    limit: parse_query_usize(query, "limit").unwrap_or(100),
+                }
+            }
             ("GET", "/v1/bans") => AdminApiRequest::Bans,
             ("GET", "/v1/switches") => AdminApiRequest::GetSwitches,
             ("POST", "/v1/switches") => {
@@ -950,6 +980,10 @@ impl AdminHttpServer {
                 let reason = parse_json_str(body_str, "reason")
                     .unwrap_or_else(|| "kicked via admin API".to_owned());
                 AdminApiRequest::Kick {
+                    actor: match staff_actor(body_str) {
+                        Ok(a) => a,
+                        Err(_) => return build_json_response(400, r#"{"error":"invalid actor"}"#),
+                    },
                     player_id: PlayerId(pid),
                     reason,
                 }
@@ -975,6 +1009,10 @@ impl AdminHttpServer {
                     },
                 };
                 AdminApiRequest::Ban {
+                    actor: match staff_actor(body_str) {
+                        Ok(a) => a,
+                        Err(_) => return build_json_response(400, r#"{"error":"invalid actor"}"#),
+                    },
                     player_id: PlayerId(pid),
                     reason,
                     minutes,
@@ -993,7 +1031,13 @@ impl AdminHttpServer {
                 if target.len() > MAX_STRING_LEN {
                     return build_json_response(400, r#"{"error":"unban target too long"}"#);
                 }
-                AdminApiRequest::Unban { target }
+                AdminApiRequest::Unban {
+                    actor: match staff_actor(body_str) {
+                        Ok(a) => a,
+                        Err(_) => return build_json_response(400, r#"{"error":"invalid actor"}"#),
+                    },
+                    target,
+                }
             }
             ("POST", "/v1/console") => {
                 let command = parse_json_str(body_str, "command")
@@ -1557,6 +1601,44 @@ fn parse_json_u16(json: &str, key: &str) -> Option<u16> {
     digits.parse::<u16>().ok()
 }
 
+fn decode_search(raw: &str) -> Option<String> {
+    if raw.len() > 768 {
+        return None;
+    }
+    let mut bytes = raw.bytes();
+    let mut out = Vec::new();
+    while let Some(b) = bytes.next() {
+        out.push(match b {
+            b'+' => b' ',
+            b'%' => {
+                let high = char::from(bytes.next()?).to_digit(16)?;
+                let low = char::from(bytes.next()?).to_digit(16)?;
+                u8::try_from(high * 16 + low).ok()?
+            }
+            _ => b,
+        });
+    }
+    String::from_utf8(out)
+        .ok()
+        .filter(|s| s.len() <= 256 && !s.chars().any(char::is_control))
+}
+
+fn staff_actor(body: &str) -> Result<String, &'static str> {
+    let actor = if find_json_field_value(body, "actor").is_some() {
+        parse_json_str(body, "actor")
+            .filter(|name| {
+                (1..=32).contains(&name.len())
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            })
+            .ok_or("invalid actor")?
+    } else {
+        "admin_http".to_owned()
+    };
+    Ok(actor)
+}
+
 fn parse_warning(body: &str) -> Result<AdminApiRequest, &'static str> {
     let target = find_json_field_value(body, "player_id").ok_or("missing player_id")?;
     let digits = target.bytes().take_while(u8::is_ascii_digit).count();
@@ -1573,16 +1655,7 @@ fn parse_warning(body: &str) -> Result<AdminApiRequest, &'static str> {
     if reason.is_empty() || reason.len() > 256 || reason.chars().any(char::is_control) {
         return Err("expected a single line of 1 to 256 bytes");
     }
-    let actor = if find_json_field_value(body, "actor").is_some() {
-        parse_json_str(body, "actor")
-            .filter(|name| {
-                (1..=32).contains(&name.len())
-                    && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-            })
-            .ok_or("invalid actor")?
-    } else {
-        "admin_http".to_owned()
-    };
+    let actor = staff_actor(body)?;
     Ok(AdminApiRequest::Warn {
         player_id: PlayerId(player_id),
         actor,
@@ -2471,7 +2544,8 @@ mod tests {
         let mut dispatch = |token: &str, body: &str| {
             let req = format!(
                 "POST /v1/warn HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{body}",
-                http.local_addr(), body.len()
+                http.local_addr(),
+                body.len()
             );
             let response = http.process_request(
                 req.as_bytes(),

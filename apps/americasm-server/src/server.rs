@@ -3,6 +3,7 @@
 //! persistent bans, anticheat sanity checks, vehicle entity registry, and simulated ghost bots.
 
 mod moderation;
+pub(crate) mod history;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::f32::consts::TAU;
@@ -2083,6 +2084,7 @@ pub struct Server {
     economy: EconomyStore,
     economy_bridge: Arc<ServerEconomyBridge>,
     audit_log: AdminAuditLog,
+    history: history::History,
     log_buffer: Arc<LogRingBuffer>,
     /// True once `main.rs` shares the tracing layer's buffer: script prints then already reach
     /// it through `tracing::info!`, and pushing them again showed every line twice in the panel.
@@ -2265,6 +2267,7 @@ impl Server {
             persisted_props,
             persisted_ace_principals,
             persisted_ace_rules,
+            history,
         ) = if let Some(db_path) = &config.db_path {
             let postgres = match config.validated_storage_dsn() {
                 Ok(Some(dsn @ crate::storage_pg::StorageDsn::Postgres { .. })) => {
@@ -2313,6 +2316,7 @@ impl Server {
                 snap.world_props,
                 snap.ace_principals,
                 snap.ace_rules,
+                snap.history,
             )
         } else {
             let bans = match &config.bans_path {
@@ -2353,6 +2357,7 @@ impl Server {
                 Vec::new(),
                 Vec::new(),
                 Vec::new(),
+                history::History::default(),
             )
         };
         let mut character_store = character_store;
@@ -2761,6 +2766,7 @@ impl Server {
             economy,
             economy_bridge,
             audit_log,
+            history,
             log_buffer: Arc::new(LogRingBuffer::new()),
             log_buffer_fed_by_tracing: false,
             tick_ema_us: 0.0,
@@ -4356,6 +4362,9 @@ impl Server {
                 )
             }
             AdminApiRequest::Audit { limit } => (200, self.audit_log.tail_json(limit)),
+            AdminApiRequest::PlayerHistory { search, event, limit } => {
+                (200, self.history.query(&search, &event, limit))
+            }
             AdminApiRequest::Bans => {
                 self.bans.prune_expired(BanList::now_unix_secs());
                 (200, self.bans.to_json_string())
@@ -4394,8 +4403,8 @@ impl Server {
                 actor,
                 reason,
             } => self.warn_player(player_id, &actor, &reason),
-            AdminApiRequest::Kick { player_id, reason } => {
-                if self.kick(player_id, &reason) {
+            AdminApiRequest::Kick { player_id, reason, actor } => {
+                if self.kick_by(player_id, &reason, &actor) {
                     self.audit_log
                         .record("admin_http", "kick", format!("#{player_id}"), &reason);
                     (
@@ -4407,12 +4416,13 @@ impl Server {
                 }
             }
             AdminApiRequest::Ban {
+                actor,
                 player_id,
                 reason,
                 minutes,
             } => {
                 let duration = minutes.map(|m| Duration::from_secs(u64::from(m) * 60));
-                if self.ban_player(player_id, &reason, duration) {
+                if self.ban_by(player_id, &reason, duration, &actor) {
                     self.audit_log
                         .record("admin_http", "ban", format!("#{player_id}"), &reason);
                     (
@@ -4423,8 +4433,8 @@ impl Server {
                     (404, r#"{"ok":false,"error":"player not found"}"#.to_owned())
                 }
             }
-            AdminApiRequest::Unban { target } => {
-                if self.unban(&target) {
+            AdminApiRequest::Unban { target, actor } => {
+                if self.unban_by(&target, &actor) {
                     self.audit_log
                         .record("admin_http", "unban", &target, "removed=true");
                     (
@@ -5713,6 +5723,10 @@ impl Server {
     /// Kicks a real client or removes a bot by `PlayerId`.
     /// Real clients always delegate full teardown through [`Self::remove_client`] so zero subsystems leak.
     pub fn kick(&mut self, id: PlayerId, reason: &str) -> bool {
+        self.kick_by(id, reason, "server")
+    }
+
+    fn kick_by(&mut self, id: PlayerId, reason: &str, actor: &str) -> bool {
         let now = Instant::now();
         if let Some(bot) = self.bots.remove(&id) {
             self.remove_bot_vehicles(id);
@@ -5731,6 +5745,7 @@ impl Server {
             return true;
         }
         if self.clients.contains_key(&id) {
+            self.note_player(id, "kick", actor, reason, None);
             // remove_client tells the client (and keeps telling it, see EndedSession).
             self.remove_client(id, reason, now);
             return true;
@@ -5740,6 +5755,10 @@ impl Server {
 
     /// Bans a connected player by Ed25519 identity + IP, persists `bans.json`, and kicks them.
     pub fn ban_player(&mut self, id: PlayerId, reason: &str, duration: Option<Duration>) -> bool {
+        self.ban_by(id, reason, duration, "server")
+    }
+
+    fn ban_by(&mut self, id: PlayerId, reason: &str, duration: Option<Duration>, actor: &str) -> bool {
         let Some((identity_id, ip)) = self
             .clients
             .get(&id)
@@ -5767,16 +5786,24 @@ impl Server {
             ?duration,
             "banned player"
         );
-        self.kick(id, &kick_reason)
+        self.note_player(id, "ban", actor, reason, duration);
+        self.remove_client(id, &kick_reason, Instant::now());
+        true
     }
 
     /// Unbans by `cta:...` Ed25519 ID or IP string, persisting `bans.json`.
     pub fn unban(&mut self, target: &str) -> bool {
+        self.unban_by(target, "server")
+    }
+
+    fn unban_by(&mut self, target: &str, actor: &str) -> bool {
+        let mut affected = BTreeSet::new();
         let removed = if let Ok(ip) = target.parse::<IpAddr>() {
             for ban in self.bans.entries() {
                 if ban.ip.map(canonicalize_ip) == Some(canonicalize_ip(ip))
                     && let Some(id) = &ban.identity_id
                 {
+                    affected.insert(id.clone());
                     self.salted_bans.remove_by_id(id);
                 }
             }
@@ -5784,6 +5811,7 @@ impl Server {
         } else {
             let removed = self.bans.unban_identity(target);
             if removed {
+                affected.insert(target.to_owned());
                 self.salted_bans.remove_by_id(target);
             }
             // A salted record whose plain entry is gone still denies the player: remove it too.
@@ -5791,6 +5819,9 @@ impl Server {
         };
         if removed {
             self.persist_bans();
+            for id in affected {
+                self.note_unban(&id, actor);
+            }
             tracing::info!(security_event = "player_unbanned", target, "removed ban");
         }
         removed
@@ -8066,6 +8097,7 @@ impl Server {
         );
         self.addr_to_id.insert(src, player_id);
         self.session_to_id.insert(session_id, player_id);
+        self.note_player(player_id, "join", "system", "", None);
 
         self.send_to_client_id(player_id, &welcome_pkt);
         for extra in extra_packets {
