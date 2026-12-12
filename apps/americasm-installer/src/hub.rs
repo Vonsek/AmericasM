@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod catalog;
+pub mod refresh;
 
 use std::cmp::Ordering;
 use std::path::{Component, Path, PathBuf};
@@ -541,14 +542,17 @@ pub fn apply_ping_result(entries: &mut [HubServerEntry], res: &HubPingResult) {
     }
 }
 
-/// Marks a server entry as offline/unreachable after a ping timeout.
+/// Mark a status query unanswered. This does not imply the server refuses joins.
 pub fn mark_ping_offline(entries: &mut [HubServerEntry], endpoint: &str) {
     let key = KnownServersStore::canonical_endpoint(endpoint);
     for entry in entries.iter_mut() {
         if KnownServersStore::canonical_endpoint(&entry.endpoint) == key {
             entry.ping_ms = None;
             entry.online = Some(false);
-            entry.players = None;
+            // Public servers may disable WAN discovery and still publish their population.
+            if !entry.listed {
+                entry.players = None;
+            }
         }
     }
 }

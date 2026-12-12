@@ -4,7 +4,7 @@ use americasm_browser::{LanDiscoveryEntry, validate_direct_connect};
 use americasm_proto::{MAX_ALLOWED_PLAYERS, ServerListing};
 use std::collections::BTreeMap;
 
-const MAX_LISTED: usize = 512;
+pub(super) const MAX_LISTED: usize = 512;
 
 fn gamemode(tags: &[String]) -> String {
     for tag in tags {
@@ -123,6 +123,12 @@ pub fn merge_discovery(
     sort_hub_entries(entries);
 }
 
+/// Window updates can reorder rows between the two clicks of a double click.
+pub fn confirms_selection(rows: &[HubServerEntry], index: usize, selected: Option<&str>) -> bool {
+    rows.get(index)
+        .is_some_and(|row| selected == Some(row.endpoint.as_str()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -140,6 +146,31 @@ mod tests {
             server_id: "example".into(),
             last_seen_unix: 1,
         }
+    }
+
+    #[test]
+    fn hub_catalog_retains_current_advertised_counts_when_wan_ping_is_disabled() {
+        let endpoint = "play.example:30120";
+        let mut rows = vec![];
+        merge_discovery(&mut rows, vec![listing(endpoint)], vec![]);
+        crate::hub::mark_ping_offline(&mut rows, endpoint);
+        assert_eq!(rows[0].players, Some((2, 64)));
+        assert_eq!(rows[0].ping_ms, None);
+        assert_ne!(rows[0].online, Some(true));
+    }
+
+    #[test]
+    fn hub_catalog_second_click_only_joins_the_same_endpoint() {
+        let mut rows = vec![];
+        merge_discovery(&mut rows, vec![listing("b.example")], vec![]);
+        let selected = rows[0].endpoint.clone();
+        assert!(confirms_selection(&rows, 0, Some(&selected)));
+        let mut first = listing("a.example");
+        first.name = "AAA".into();
+        merge_discovery(&mut rows, vec![first, listing("b.example")], vec![]);
+        assert!(!confirms_selection(&rows, 0, Some(&selected)));
+        assert!(!confirms_selection(&rows, 5, Some(&selected)));
+        assert!(!confirms_selection(&rows, 1, None));
     }
 
     #[test]

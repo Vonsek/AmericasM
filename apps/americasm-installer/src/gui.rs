@@ -19,17 +19,21 @@ use std::process::{Command, Stdio};
 use std::ptr::{null, null_mut};
 use std::thread;
 
+use americasm_installer::hub::{
+    catalog::confirms_selection,
+    refresh::{self, Update},
+};
 use americasm_installer::{
-    AppDataLayout, ConnectTarget, FolderValidation, FriendlyError, HubPingResult, HubServerEntry,
+    AppDataLayout, ConnectTarget, FolderValidation, FriendlyError, HubServerEntry,
     HubTab, LauncherConfig, PLAY_SHORTCUT_FILENAME, START_MENU_SUBDIR, ShortcutSpec, WizardAction,
-    WizardMode, WizardOutcome, WizardPage, WizardState, apply_ping_result,
+    WizardMode, WizardOutcome, WizardPage, WizardState,
     auto_detect_install_dirs, backup_player_id, build_game_launch_spec_with_appdata,
     build_shortcut_specs, cleanup_stale_old_files, default_saved_path_file,
     export_redacted_crash_bundle, filter_hub_servers, friendly_error,
     guard_installer_mp_write_path, inspect_install, is_portable_mode_enabled,
     known_servers_path_for_target, launch_watch, load_hub_servers, load_saved_install_path,
-    mark_ping_offline, perform_signed_github_update_with_progress, player_id_key_path,
-    prepare_isolated_launch_dirs_with_appdata, probe_server_udp, program,
+    perform_signed_github_update_with_progress, player_id_key_path,
+    prepare_isolated_launch_dirs_with_appdata, program,
     read_appdata_launcher_config, read_installed_version, read_launcher_config, read_player_id,
     record_hub_recent_connection, resolve_active_appdata_for_target, resolve_release_pubkey,
     restore_player_id, sanitize_direct_connect_addr, save_install_path, set_hub_server_favorite,
@@ -4226,7 +4230,7 @@ unsafe extern "system" fn splash_wndproc(
 }
 
 // -----------------------------------------------------------------------------
-// Quick Play: saved servers, favorites, recent servers and direct connect
+// Quick Play: Internet, LAN, favorites, recent servers and direct connect
 // -----------------------------------------------------------------------------
 
 const WM_APP_HUB_PING: u32 = WM_APP + 2;
@@ -4245,6 +4249,8 @@ const HUB_NO_INSTALL_STATUS: &str = "AmericasM isn't installed yet. Run Americas
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum HubControlId {
     TabAll,
+    TabInternet,
+    TabLan,
     TabFavorites,
     TabRecents,
     BtnRefreshPing,
@@ -4278,11 +4284,6 @@ impl HubControlId {
 struct HubHitRegion {
     id: HubControlId,
     rect: RECT,
-}
-
-enum HubPingEvent {
-    Online(HubPingResult),
-    Offline(String),
 }
 
 struct HubLayout {
@@ -4323,8 +4324,8 @@ struct HubWindowState {
     tracking_mouse: bool,
     suppress_edit_change: bool,
     scroll: usize,
-    pings_pending: usize,
-    tab_counts: [usize; 3],
+    updates: Option<std::sync::mpsc::Receiver<Update>>,
+    tab_counts: [usize; 5],
     /// The game Quick Play started, followed in the launcher window once Quick Play closes.
     launched: Option<(LaunchedGame, Option<ConnectTarget>)>,
 }
@@ -4345,7 +4346,7 @@ impl HubWindowState {
     fn layout(&self, w: i32, h: i32) -> HubLayout {
         let pad = self.s(HUB_PAD);
         let tabs_y = self.s(HUB_HEADER_H) + self.s(16);
-        let search_w = self.s(260);
+        let search_w = self.s(188);
         let search = mk_rect(w - pad - search_w, tabs_y, search_w, self.s(34));
         let list_top = tabs_y + self.s(34) + self.s(12);
         let list = mk_rect(
@@ -4432,9 +4433,33 @@ impl HubWindowState {
     }
 
     fn refresh_filtered(&mut self) {
-        self.filtered_entries = filter_hub_servers(&self.all_entries, &self.search_query, self.tab);
-        self.tab_counts = [HubTab::All, HubTab::Favorites, HubTab::Recents]
-            .map(|t| filter_hub_servers(&self.all_entries, "", t).len());
+        let next = filter_hub_servers(&self.all_entries, &self.search_query, self.tab);
+        // Keep a press through ordinary status changes, but never activate a different row.
+        fn endpoint(entry: &HubServerEntry) -> &str {
+            &entry.endpoint
+        }
+        if !self
+            .filtered_entries
+            .iter()
+            .map(endpoint)
+            .eq(next.iter().map(endpoint))
+        {
+            self.hits.retain(|hit| hit.id.in_tab_order());
+            if matches!(
+                self.pressed,
+                Some(HubControlId::RowSelect(_) | HubControlId::RowFavToggle(_))
+            ) {
+                self.pressed = None;
+            }
+        }
+        self.filtered_entries = next;
+        self.tab_counts = [self.all_entries.len(), 0, 0, 0, 0];
+        for row in &self.all_entries {
+            self.tab_counts[1] += usize::from(row.listed);
+            self.tab_counts[2] += usize::from(row.lan);
+            self.tab_counts[3] += usize::from(row.favorite);
+            self.tab_counts[4] += usize::from(row.last_connected_unix != 0);
+        }
         let max_scroll = self.filtered_entries.len().saturating_sub(HUB_VISIBLE_ROWS);
         self.scroll = self.scroll.min(max_scroll);
     }
@@ -4465,35 +4490,75 @@ impl HubWindowState {
         }
     }
 
-    fn start_background_pings(&mut self) {
-        if self.hwnd.is_null() || self.all_entries.is_empty() {
+    fn refresh_servers(&mut self) {
+        if self.updates.is_some() || self.hwnd.is_null() {
             return;
         }
-        let hwnd_raw = self.hwnd as usize;
-        let endpoints: Vec<String> = self
-            .all_entries
-            .iter()
-            .take(32)
-            .map(|e| e.endpoint.clone())
-            .collect();
-        self.pings_pending = endpoints.len();
-        let _ = thread::spawn(move || {
-            for ep in endpoints {
-                let ev = match probe_server_udp(&ep, std::time::Duration::from_millis(550)) {
-                    Some(res) => HubPingEvent::Online(res),
-                    None => HubPingEvent::Offline(ep),
-                };
-                let boxed = Box::into_raw(Box::new(ev));
-                unsafe {
-                    let posted =
-                        PostMessageW(hwnd_raw as HWND, WM_APP_HUB_PING, 0, boxed as LPARAM);
-                    if posted == 0 {
-                        drop(Box::from_raw(boxed));
-                        break;
-                    }
+        let window = self.hwnd as usize;
+        let result = refresh::start(self.all_entries.clone(), move || unsafe {
+            // The message carries no pointer. Only this window's channel owns results.
+            PostMessageW(window as HWND, WM_APP_HUB_PING, 0, 0);
+        });
+        match result {
+            Ok(receiver) => {
+                self.updates = Some(receiver);
+                if self.target_dir.is_some() {
+                    self.set_status(HUB_CHECKING_STATUS, false);
                 }
             }
-        });
+            Err(_) => self.set_status(
+                "Could not start discovery. Direct Connect is available.",
+                true,
+            ),
+        }
+    }
+
+    fn apply_updates(&mut self) {
+        let Some(rx) = &self.updates else { return };
+        let mut changed = false;
+        let mut finished = false;
+        let mut issue = None;
+        for update in rx.try_iter() {
+            match &update {
+                Update::Discovered {
+                    directory_failed,
+                    lan_failed,
+                    ..
+                } => {
+                    issue = match (*directory_failed, *lan_failed) {
+                        (true, true) => {
+                            Some("Discovery unavailable. Use saved servers or Direct Connect.")
+                        }
+                        (true, false) => {
+                            Some("Internet list unavailable. LAN and Direct Connect still work.")
+                        }
+                        (false, true) => Some(
+                            "LAN discovery unavailable. Use the Internet list or Direct Connect.",
+                        ),
+                        _ => None,
+                    };
+                }
+                Update::Finished => finished = true,
+                Update::Status(_) => {}
+            }
+            update.apply(&mut self.all_entries);
+            changed = true;
+        }
+        if !changed {
+            return;
+        }
+        if finished {
+            self.updates = None;
+        }
+        if self.status_line == HUB_CHECKING_STATUS {
+            if let Some(message) = issue {
+                self.set_status(message, true);
+            } else if finished {
+                self.set_status("Server list refreshed. Pick a server to connect.", false);
+            }
+        }
+        self.refresh_filtered();
+        self.invalidate();
     }
 
     fn toggle_favorite(&mut self, idx: usize) {
@@ -4501,8 +4566,14 @@ impl HubWindowState {
             return;
         };
         let new_fav = !entry.favorite;
-        if let Some(ref ks_path) = self.known_servers_path
-            && let Err(err) =
+        let Some(ks_path) = &self.known_servers_path else {
+            self.set_status(
+                "No multiplayer profile is available to save favorites.",
+                true,
+            );
+            return;
+        };
+        if let Err(err) =
                 set_hub_server_favorite(ks_path, &entry.endpoint, new_fav, Some(&entry.name))
         {
             self.set_status(format!("Couldn't save your favorite: {err}"), true);
@@ -4511,6 +4582,7 @@ impl HubWindowState {
         for e in &mut self.all_entries {
             if e.endpoint.eq_ignore_ascii_case(&entry.endpoint) {
                 e.favorite = new_fav;
+                e.saved = true;
             }
         }
         self.refresh_filtered();
@@ -4737,8 +4809,14 @@ impl HubWindowState {
 
     fn handle_click(&mut self, id: HubControlId) {
         match id {
-            HubControlId::TabAll | HubControlId::TabFavorites | HubControlId::TabRecents => {
+            HubControlId::TabAll
+            | HubControlId::TabInternet
+            | HubControlId::TabLan
+            | HubControlId::TabFavorites
+            | HubControlId::TabRecents => {
                 self.tab = match id {
+                    HubControlId::TabInternet => HubTab::Internet,
+                    HubControlId::TabLan => HubTab::Lan,
                     HubControlId::TabFavorites => HubTab::Favorites,
                     HubControlId::TabRecents => HubTab::Recents,
                     _ => HubTab::All,
@@ -4747,19 +4825,7 @@ impl HubWindowState {
                 self.refresh_filtered();
                 self.invalidate();
             }
-            HubControlId::BtnRefreshPing => {
-                if self.all_entries.is_empty() {
-                    self.set_status("No saved servers to check yet.", false);
-                    return;
-                }
-                for e in &mut self.all_entries {
-                    e.ping_ms = None;
-                    e.online = None;
-                }
-                self.refresh_filtered();
-                self.set_status(HUB_CHECKING_STATUS, false);
-                self.start_background_pings();
-            }
+            HubControlId::BtnRefreshPing => self.refresh_servers(),
             HubControlId::RowSelect(idx) => self.select_row(idx),
             HubControlId::RowFavToggle(idx) => self.toggle_favorite(idx),
             HubControlId::CheckSeriesS => {
@@ -4924,7 +4990,11 @@ impl HubWindowState {
             fill_solid(hdc, &mk_rect(0, 0, w, header_h), COL_BG_TOPBAR);
             draw_hline(hdc, 0, w, header_h - 1, COL_BORDER);
             draw_brand_mark(hdc, self.icon_small, pad, self.s(18), self.s(28));
-            let refresh_label = "Refresh";
+            let refresh_label = if self.updates.is_some() {
+                "Refreshing..."
+            } else {
+                "Refresh"
+            };
             let rbw = button_width(
                 hdc,
                 &self.fonts,
@@ -4972,21 +5042,23 @@ impl HubWindowState {
                 l.tabs_y + tab_h - 1,
                 COL_BORDER_SUBTLE,
             );
-            let mut x = pad - self.s(12);
+            let mut x = pad - self.s(7);
             for (id, label, tab, ci) in [
                 (HubControlId::TabAll, "All", HubTab::All, 0usize),
+                (HubControlId::TabInternet, "Internet", HubTab::Internet, 1),
+                (HubControlId::TabLan, "LAN", HubTab::Lan, 2),
                 (
                     HubControlId::TabFavorites,
                     "Favorites",
                     HubTab::Favorites,
-                    1,
+                    3,
                 ),
-                (HubControlId::TabRecents, "Recent", HubTab::Recents, 2),
+                (HubControlId::TabRecents, "Recent", HubTab::Recents, 4),
             ] {
                 let count = self.tab_counts[ci].to_string();
                 let lw = measure_text(hdc, self.fonts.body_bold, label);
                 let cwid = measure_text(hdc, self.fonts.small, &count);
-                let tw = self.s(12) + lw + self.s(6) + cwid + self.s(12);
+                let tw = self.s(7) + lw + self.s(6) + cwid + self.s(7);
                 let r = mk_rect(x, l.tabs_y, tw, tab_h);
                 let active = self.tab == tab;
                 let hovered = self.hovered == Some(id);
@@ -5002,7 +5074,7 @@ impl HubWindowState {
                         COL_TEXT_SECONDARY
                     },
                     label,
-                    mk_rect(x + self.s(12), r.top, lw + 2, tab_h),
+                    mk_rect(x + self.s(7), r.top, lw + 2, tab_h),
                     single,
                 );
                 draw_text(
@@ -5010,16 +5082,16 @@ impl HubWindowState {
                     self.fonts.small,
                     COL_TEXT_MUTED,
                     &count,
-                    mk_rect(x + self.s(12) + lw + self.s(6), r.top, cwid + 2, tab_h),
+                    mk_rect(x + self.s(7) + lw + self.s(6), r.top, cwid + 2, tab_h),
                     single,
                 );
                 if active {
                     fill_solid(
                         hdc,
                         &mk_rect(
-                            x + self.s(12),
+                            x + self.s(7),
                             r.bottom - self.s(2),
-                            tw - self.s(24),
+                            tw - self.s(14),
                             self.s(2),
                         ),
                         COL_ACCENT_BLUE,
@@ -5058,15 +5130,23 @@ impl HubWindowState {
             let total = self.filtered_entries.len();
             if total == 0 {
                 let query = self.search_query.trim();
-                let msg = if !query.is_empty() {
-                    format!("No saved servers match \"{query}\".")
+                let msg = if self.updates.is_some() && self.all_entries.is_empty() {
+                    "Looking for Internet and LAN servers...".to_owned()
+                } else if !query.is_empty() {
+                    format!("No servers match \"{query}\".")
                 } else {
                     match self.tab {
                         HubTab::Favorites => {
                             "No favorites yet. Click the star next to a server to add it."
                         }
                         HubTab::Recents => "Servers you join will show up here.",
-                        _ => "No saved servers yet. Enter a server address below to connect.",
+                        HubTab::Internet => {
+                            "No Internet listings. Refresh or enter a server address."
+                        }
+                        HubTab::Lan => {
+                            "No LAN servers found. Check the game port or use Direct Connect."
+                        }
+                        HubTab::All => "Enter a server address below to connect.",
                     }
                     .to_owned()
                 };
@@ -5145,7 +5225,7 @@ impl HubWindowState {
                         mk_rect(ping_r.left - self.s(8) - stat_w, row.top, stat_w, row_h);
                     let name_x = star.right + self.s(8);
                     let name_w = players_r.left - self.s(12) - name_x;
-                    if e.name.trim().is_empty() {
+                    if e.name.trim().is_empty() && e.gamemode.is_empty() {
                         // No name saved yet: the address alone, on one line.
                         draw_text(
                             hdc,
@@ -5168,7 +5248,11 @@ impl HubWindowState {
                             hdc,
                             self.fonts.mono,
                             COL_TEXT_MUTED,
-                            &e.endpoint,
+                            &if e.gamemode.is_empty() {
+                                e.endpoint.clone()
+                            } else {
+                                format!("{}  /  {}", e.endpoint, e.gamemode)
+                            },
                             mk_rect(name_x, row.top + self.s(23), name_w, self.s(16)),
                             single | DT_END_ELLIPSIS,
                         );
@@ -5178,7 +5262,12 @@ impl HubWindowState {
                         Some((cur, max)) => (format!("{cur}/{max}"), COL_TEXT_PRIMARY),
                         None => ("—".to_owned(), COL_TEXT_MUTED),
                     };
-                    self.paint_stat(hdc, players_r, &players, players_col, "PLAYERS");
+                    let caption = if e.listed && e.ping_ms.is_none() {
+                        "LISTED"
+                    } else {
+                        "PLAYERS"
+                    };
+                    self.paint_stat(hdc, players_r, &players, players_col, caption);
                     let (ping, ping_col) = match (e.online, e.ping_ms) {
                         (Some(true), Some(ms)) => (
                             format!("{ms} ms"),
@@ -5190,7 +5279,7 @@ impl HubWindowState {
                                 COL_STATUS_DANGER
                             },
                         ),
-                        (Some(false), _) => ("Offline".to_owned(), COL_STATUS_DANGER),
+                        (Some(false), _) => ("No reply".to_owned(), COL_TEXT_MUTED),
                         _ => ("—".to_owned(), COL_TEXT_MUTED),
                     };
                     self.paint_stat(hdc, ping_r, &ping, ping_col, "PING");
@@ -5324,7 +5413,7 @@ impl HubWindowState {
     }
 }
 
-/// Opens Quick Play: saved servers with live ping, favorites, recent servers and direct connect.
+/// Opens Quick Play: Internet and LAN servers with live ping, favorites, recent servers and direct connect.
 pub fn run_quick_play_hub(target_override: Option<PathBuf>) -> Result<()> {
     let appdata_from_env = AppDataLayout::resolve();
     let target_dir = target_override
@@ -5446,8 +5535,8 @@ pub fn run_quick_play_hub(target_override: Option<PathBuf>) -> Result<()> {
             tracking_mouse: false,
             suppress_edit_change: false,
             scroll: 0,
-            pings_pending: 0,
-            tab_counts: [0; 3],
+            updates: None,
+            tab_counts: [0; 5],
             launched: None,
         });
         state.refresh_filtered();
@@ -5569,7 +5658,7 @@ unsafe extern "system" fn hub_wndproc(
                 st.suppress_edit_change = false;
                 if !st.search_edit.is_null() {
                     SendMessageW(st.search_edit, WM_SETFONT, st.fonts.body as WPARAM, 1);
-                    let cue = to_wide("Search saved servers");
+                    let cue = to_wide("Search servers");
                     SendMessageW(st.search_edit, EM_SETCUEBANNER, 1, cue.as_ptr() as LPARAM);
                 }
                 if !st.direct_edit.is_null() {
@@ -5578,7 +5667,7 @@ unsafe extern "system" fn hub_wndproc(
                     SendMessageW(st.direct_edit, EM_SETCUEBANNER, 1, cue.as_ptr() as LPARAM);
                 }
                 st.layout_edits();
-                st.start_background_pings();
+                st.refresh_servers();
                 0
             }
             WM_DPICHANGED => {
@@ -5706,8 +5795,16 @@ unsafe extern "system" fn hub_wndproc(
                 let (x, y) = lparam_point(lparam);
                 match st.hit_test(x, y) {
                     Some(HubControlId::RowSelect(idx)) => {
-                        st.select_row(idx);
-                        st.handle_connect_now();
+                        if confirms_selection(
+                            &st.filtered_entries,
+                            idx,
+                            st.selected_endpoint.as_deref(),
+                        ) {
+                            st.select_row(idx);
+                            st.handle_connect_now();
+                        } else {
+                            st.select_row(idx);
+                        }
                     }
                     Some(id) => {
                         // Any other control: a fast second click counts as a normal click.
@@ -5759,17 +5856,7 @@ unsafe extern "system" fn hub_wndproc(
             }
             WM_CHAR => 0,
             WM_APP_HUB_PING => {
-                let ev = Box::from_raw(lparam as *mut HubPingEvent);
-                match *ev {
-                    HubPingEvent::Online(res) => apply_ping_result(&mut st.all_entries, &res),
-                    HubPingEvent::Offline(ep) => mark_ping_offline(&mut st.all_entries, &ep),
-                }
-                st.pings_pending = st.pings_pending.saturating_sub(1);
-                st.refresh_filtered();
-                if st.pings_pending == 0 && st.status_line == HUB_CHECKING_STATUS {
-                    st.set_status("Server list is up to date.", false);
-                }
-                st.invalidate();
+                st.apply_updates();
                 0
             }
             WM_PAINT => {
@@ -5804,3 +5891,7 @@ unsafe extern "system" fn hub_wndproc(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "hub/paint_tests.rs"]
+mod hub_paint_tests;
