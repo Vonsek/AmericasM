@@ -257,19 +257,21 @@
         <div class="card panel-card">
           <div class="card-head toolbar">
             <div>
-              <h3>One-Click World Presets</h3>
-              <p class="muted">Atomically configures server world policy switches, simulation density, and modular Lua 5.4 add-ons.</p>
+              <h3>Server presets</h3>
+              <p class="muted">Save a startup list for the next restart, or change live add-ons and world controls until shutdown. Saving also sets economy mode. Custom lists stay untouched.</p>
             </div>
             <span id="preset-verify-badge" class="badge badge-muted">Not Verified</span>
           </div>
+          <p id="startup-result" role="status" class="muted"></p>
           <div class="preset-grid">
             <div class="preset-card" data-preset-card="rp_starter">
               <div class="preset-head">
                 <h4>RP Starter</h4>
                 <span class="badge badge-ok">Full Suite</span>
               </div>
-              <p class="muted">Enables all 16 roleplay add-ons (Creator, Economy, Inventory, Jobs, Garage, Death/Respawn, Shops, Permissions, Voice, Chat, Vehicles, Spawn, Admin Menu, Resmon, Queue, Lib), authoritative economy &amp; respawn.</p>
-              <button type="button" class="btn btn-primary preset-apply-btn" data-preset="rp_starter">Apply RP Starter</button>
+              <p class="muted">Start with characters, shops, inventory, paid jobs and persistent garages. Omit the Freeroam menu.</p>
+              <button type="button" class="btn btn-primary preset-apply-btn" data-preset="rp_starter" data-startup="true">Save for next start</button>
+              <button type="button" class="btn btn-secondary preset-apply-btn" data-preset="rp_starter">Apply live controls</button>
             </div>
 
             <div class="preset-card" data-preset-card="freeroam">
@@ -277,17 +279,19 @@
                 <h4>Freeroam</h4>
                 <span class="badge badge-info">Open World</span>
               </div>
-              <p class="muted">Enables Vehicles, Chat, Voice, Spawn, Admin Menu, Resmon, Queue, Permissions &amp; Lib; stops Economy, Shops, Inventory, Jobs, Garage, Death/Respawn &amp; Creator for open sandbox play.</p>
-              <button type="button" class="btn btn-primary preset-apply-btn" data-preset="freeroam">Apply Freeroam</button>
+              <p class="muted">Start with the Freeroam menu, vehicles, chat and voice. Leave roleplay jobs, shops and garages off.</p>
+              <button type="button" class="btn btn-primary preset-apply-btn" data-preset="freeroam" data-startup="true">Save for next start</button>
+              <button type="button" class="btn btn-secondary preset-apply-btn" data-preset="freeroam">Apply live controls</button>
             </div>
 
             <div class="preset-card preset-card-blank" data-preset-card="blank_sandbox">
               <div class="preset-head">
-                <h4>Blank Sandbox (Everything OFF)</h4>
-                <span class="badge badge-danger">Master Kill-Switch</span>
+                <h4>Blank Sandbox</h4>
+                <span class="badge badge-danger">No startup scripts</span>
               </div>
-              <p class="muted">Disables all 16 optional gameplay add-ons, zeroes ambient traffic &amp; peds, disables police/wanted, purges story HUD, and freezes world clock/weather.</p>
-              <button type="button" class="btn btn-danger preset-apply-btn" data-preset="blank_sandbox">Apply Blank Sandbox</button>
+              <p class="muted">Start with an empty resource list. The live action only stops the 16 managed add-ons and adjusts world controls.</p>
+              <button type="button" class="btn btn-primary preset-apply-btn" data-preset="blank_sandbox" data-startup="true">Save for next start</button>
+              <button type="button" class="btn btn-danger preset-apply-btn" data-preset="blank_sandbox">Apply live controls</button>
             </div>
           </div>
         </div>

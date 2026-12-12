@@ -1365,6 +1365,23 @@ impl WebPanelServer {
             .map(|s| s.trim().to_ascii_lowercase())
             .unwrap_or_default();
 
+        // A separate field lets older servers reject this instead of doing a live switch.
+        if let Some(starter) = parse_json_str(body, "starter") {
+            if !preset.is_empty()
+                || !matches!(
+                    starter.as_str(),
+                    "rp_starter" | "freeroam" | "blank_sandbox"
+                )
+            {
+                return build_json_response(400, r#"{"error":"Choose one startup mode"}"#);
+            }
+            let payload = format!(r#"{{"starter":"{starter}"}}"#);
+            let result = self.proxy_admin_api("POST", "/v1/setup", Some(&payload));
+            self.audit
+                .record("stage_starter", &starter, "next server start");
+            return result;
+        }
+
         let (sw_payload, to_start, to_stop, next_world): (
             &str,
             &[&str],

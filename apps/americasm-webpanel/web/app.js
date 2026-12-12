@@ -676,15 +676,26 @@
   }
 
   async function applyPreset(presetName, btn) {
+    const startup = btn.dataset.startup === "true";
     const origText = btn.textContent;
-    btn.disabled = true;
-    btn.textContent = "Applying...";
+    const buttons = document.querySelectorAll(".preset-apply-btn");
+    buttons.forEach(function (button) { button.disabled = true; });
+    btn.textContent = startup ? "Saving..." : "Applying...";
     try {
       const res = await apiFetch("/api/preset", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ preset: presetName }),
+        body: JSON.stringify(startup ? { starter: presetName } : { preset: presetName }),
       });
+      if (startup) {
+        const saved = res.ok && res.data && res.data.restart_required === true;
+        const message = saved
+          ? PRESET_LABELS[presetName] + " saved for next start. Running resources are unchanged."
+          : "Startup list not confirmed. " + String((res.data && res.data.error) || "Check the server version and server.toml.");
+        byId("startup-result").textContent = message;
+        showToast(message, !saved);
+        return;
+      }
       if (res.ok && res.data) {
         if (res.data.world) {
           state.world = Object.assign({}, state.world, res.data.world);
@@ -706,7 +717,7 @@
         showToast("Preset error: " + e.message, true);
       }
     } finally {
-      btn.disabled = false;
+      buttons.forEach(function (button) { button.disabled = false; });
       btn.textContent = origText;
     }
   }
@@ -2535,7 +2546,7 @@
       if (btn.dataset.armed !== "1") {
         label = btn.textContent;
         btn.dataset.armed = "1";
-        btn.textContent = "Click again to apply";
+        btn.textContent = btn.dataset.startup === "true" ? "Click again to save" : "Click again to apply";
         disarmTimer = window.setTimeout(disarm, 4000);
         return;
       }

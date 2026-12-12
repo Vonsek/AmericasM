@@ -13,7 +13,7 @@ use americasm_scripting::{
     EVENT_RPC_REQUEST, EVENT_RPC_RESPONSE, ScriptValue, decode_script_args, encode_script_args,
 };
 use americasm_script_lua::sandbox::LuaSandboxConfig;
-use americasm_server::{Server, ServerConfig};
+use americasm_server::{Server, ServerConfig, SetupWizardConfig, WorldPreset, render_server_toml};
 
 const RESOURCES: &[&str] = &[
     "americasm-lib",
@@ -43,6 +43,25 @@ fn roomy_sandbox() -> LuaSandboxConfig {
         hard_budget_us: 200_000,
         ..LuaSandboxConfig::default()
     }
+}
+
+fn boot_starter(db_path: &Path, preset: WorldPreset) -> Server {
+    let mut cfg = ServerConfig::parse_toml(&render_server_toml(&SetupWizardConfig {
+        preset,
+        ..Default::default()
+    }));
+    cfg.bind = "127.0.0.1:0".to_owned();
+    cfg.admin_api_bind = "127.0.0.1:0".to_owned();
+    cfg.asset_http_bind = None;
+    cfg.web_panel_bind = None;
+    cfg.resources_dir = bundled_resources_dir();
+    cfg.db_path = Some(db_path.to_owned());
+    cfg.lua_sandbox = roomy_sandbox();
+    // The test clients walk the route by sending one position per stop.
+    cfg.enable_anticheat = false;
+    cfg.allow_loopback_admin = false;
+    cfg.sanitize();
+    Server::bind(cfg).unwrap()
 }
 
 fn boot(db_path: &Path) -> Server {
@@ -229,6 +248,15 @@ fn plate_from(reply: &str) -> String {
 
 #[test]
 fn bundled_rp_flows_give_one_result_per_action_across_a_restart() {
+    check_roleplay(boot, false);
+}
+
+#[test]
+fn generated_rp_starter_keeps_character_and_purchases_across_a_restart() {
+    check_roleplay(|db| boot_starter(db, WorldPreset::RpStarter), true);
+}
+
+fn check_roleplay(boot: fn(&Path) -> Server, full_starter: bool) {
     let tmp = std::env::temp_dir().join(format!(
         "americasm_bundled_flows_{}_{}",
         std::process::id(),
@@ -252,6 +280,21 @@ fn bundled_rp_flows_give_one_result_per_action_across_a_restart() {
         let mut bob = Player::new(&bob_id);
         connect_both(&mut server, &mut alice, &mut bob);
 
+        if full_starter {
+            alice
+                .client
+                .send_character_create(&americasm_proto::CharacterCreateRequest {
+                    appearance: test_appearance(),
+                })
+                .unwrap();
+            assert!(pump_until(
+                &mut server,
+                &mut [&mut alice, &mut bob],
+                Duration::from_secs(5),
+                |_, players| players[0].client.character_locked()
+            ));
+            assert!(!bob.client.character_locked());
+        }
         let cash0 = server.economy().get_money(&alice_cta, "cash").unwrap();
         let bank0 = server.economy().get_money(&alice_cta, "bank").unwrap();
         let bob_bank0 = server.economy().get_money(&bob_cta, "bank").unwrap();
@@ -391,6 +434,11 @@ fn bundled_rp_flows_give_one_result_per_action_across_a_restart() {
         let mut alice = Player::new(&alice_id);
         let mut bob = Player::new(&bob_id);
         connect_both(&mut server, &mut alice, &mut bob);
+        if full_starter {
+            assert!(alice.client.character_locked());
+            assert_eq!(alice.client.character().unwrap().first_name, "Rosa");
+            assert!(!bob.client.character_locked());
+        }
         assert_eq!(server.economy().get_money(&alice_cta, "cash").unwrap(), alice_cash);
         assert_eq!(server.economy().get_money(&alice_cta, "bank").unwrap(), alice_bank);
         assert_eq!(server.economy().get_money(&bob_cta, "bank").unwrap(), bob_bank);
@@ -441,6 +489,51 @@ fn bundled_rp_flows_give_one_result_per_action_across_a_restart() {
         1
     );
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn free_play_and_blank_leave_rp_balances_unchanged_across_mode_switches() {
+    let dir = std::env::temp_dir().join(format!("g6-modes-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let db = dir.join("test.db");
+    let a = PlayerIdentity::generate().unwrap();
+    let b = PlayerIdentity::generate().unwrap();
+    let id = a.id().as_str().to_owned();
+    let mut balance = None;
+    for preset in [
+        WorldPreset::Freeroam,
+        WorldPreset::BlankSandbox,
+        WorldPreset::Freeroam,
+    ] {
+        let mut server = boot_starter(&db, preset);
+        let mut alice = Player::new(&a);
+        let mut bob = Player::new(&b);
+        connect_both(&mut server, &mut alice, &mut bob);
+        let cash = server.economy().get_money(&id, "cash").unwrap();
+        let bank = server.economy().get_money(&id, "bank").unwrap();
+        assert_eq!(*balance.get_or_insert((cash, bank)), (cash, bank));
+        if preset == WorldPreset::Freeroam {
+            let r = command(&mut server, &mut alice, &mut bob, "/veh sultan", "Vehicles");
+            assert!(r.starts_with("Spawned Karin Sultan"), "{r}");
+            let r = command(&mut server, &mut alice, &mut bob, "/dv", "Vehicles");
+            assert!(r.starts_with("Despawned vehicle"), "{r}");
+            assert!(bob.chat_from("Vehicles").is_empty());
+        } else {
+            assert!(server.resource_manager().catalog().running().is_empty());
+            assert!(alice.chat_from("Jobs").is_empty());
+            assert!(alice.chat_from("Economy").is_empty());
+        }
+        alice.client.disconnect("change preset");
+        bob.client.disconnect("change preset");
+        pump(
+            &mut server,
+            &mut [&mut alice, &mut bob],
+            Duration::from_millis(200),
+        );
+        server.flush_db().unwrap();
+        server.shutdown();
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 fn boot_in(dir: &Path) -> Server {

@@ -2,6 +2,27 @@
 
 Clean-room 100% Rust N-player dedicated multiplayer server (`apps/americasm-server`, `#![forbid(unsafe_code)]`) supporting `high` (64 slots default) and `standard` (32 slots default) profiles with zero invisible players.
 
+## Choose a starter
+
+In a fresh server folder, put the bundled `resources` directory next to the executable. Pick one startup mode. For example, run the following in PowerShell.
+
+```powershell
+.\americasm-server.exe --init --non-interactive --preset rp-starter
+.\americasm-server.exe --config server.toml
+```
+
+The explicit preset option creates a new configuration and refuses to replace an existing one. Keep the generated `admin_token.txt` private. Starting without initialization uses the legacy template. Setting only the preset name in an existing file does not select scripts.
+
+- **`rp-starter`** starts the bundled resources except the Freeroam menu. Create a character, select Parcel Delivery at the Job Center and type `/duty`. Check your bank after finishing a checkpoint. At the market try `/buy item_water 2` and `/inv`. At the garage try `/garage buy sultan`, `/garage list`, `/garage spawn PLATE` and `/garage store PLATE`, replacing PLATE with the assigned plate. Reconnect with the same identity and check your balance, inventory, job and stored car. Duty resets on reconnect.
+- **`freeroam`** includes the F2 menu, chat, voice and vehicles. Try `/veh sultan` and `/dv`. These are temporary vehicles. The roleplay jobs, garage, shops, inventory, economy, character creator and death/respawn add-ons stay off.
+- **`blank-sandbox`** starts no resources, even if the directory is populated. The core server still manages identities and account records. There are no scripted payouts or resource menus.
+
+### Change modes between sessions
+
+In World & Presets choose **Save for next start** twice. The built-in `/setup` page also has a separate startup selector. Saving updates the bundled resource list, mode and economy settings in `server.toml`. Only the wizard's default discovery tags follow the mode. Back up the database, restart the server, then check running resources with two clients. Saved character, wallet and garage data are shared if you reuse the same database.
+
+**Apply live controls** changes world settings and a subset of add-ons for connected players. It does not save a startup mode. For a custom list, a disabled resource, a replicated `world_preset` override or `server.cfg`, manage the selection in the file. Keep an explicit empty `enabled_resources = []` for a blank TOML server. Omitting the key loads the bundled defaults.
+
 ## 1. Quick Start and Capacity Profiles
 
 | Profile (`--profile` / `sv_profile`) | Default `max_players` | Recommended VFS Budget | Ambient NPCs & Police |
