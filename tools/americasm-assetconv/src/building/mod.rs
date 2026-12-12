@@ -38,7 +38,7 @@ fn pool(source: &Building) -> Result<Vec<u8>> {
         codec: ChunkCodec::Raw,
         ..Default::default()
     })?;
-    let parsed = TtpfPool::parse(bytes.clone())?;
+    let parsed = TtpfPool::parse(bytes)?;
     for original in source.textures.values() {
         let got = parsed.decode_by_key(original.key)?;
         if got.width != original.width
@@ -49,7 +49,7 @@ fn pool(source: &Building) -> Result<Vec<u8>> {
             return Err(format!("pool readback mismatch for key {:#x}", original.key).into());
         }
     }
-    Ok(bytes)
+    Ok(parsed.into_bytes())
 }
 
 fn max_error<const N: usize>(a: &[[f32; N]], b: &[[f32; N]]) -> Result<f32> {
