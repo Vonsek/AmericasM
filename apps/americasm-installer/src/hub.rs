@@ -6,6 +6,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod catalog;
+
 use std::cmp::Ordering;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -30,6 +32,8 @@ pub const LARP_SERIES_S_ENV: &str = "LARP_SERIES_S";
 pub enum HubTab {
     #[default]
     All,
+    Internet,
+    Lan,
     Favorites,
     Recents,
 }
@@ -45,8 +49,13 @@ pub struct HubPingResult {
 }
 
 /// Server entry displayed in the Quick-Play Hub list.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct HubServerEntry {
+    pub listed: bool,
+    pub lan: bool,
+    pub saved: bool,
+    pub gamemode: String,
+    pub tags: Vec<String>,
     pub endpoint: String,
     pub name: String,
     pub favorite: bool,
@@ -376,6 +385,7 @@ pub fn load_hub_servers(known_servers_path: &Path) -> Result<Vec<HubServerEntry>
     let mut entries = Vec::new();
     for (endpoint, meta) in store.all_meta() {
         entries.push(HubServerEntry {
+            saved: true,
             endpoint: endpoint.clone(),
             name: meta.name.clone(),
             favorite: meta.favorite,
@@ -384,6 +394,7 @@ pub fn load_hub_servers(known_servers_path: &Path) -> Result<Vec<HubServerEntry>
             ping_ms: None,
             online: None,
             players: None,
+            ..Default::default()
         });
     }
     sort_hub_entries(&mut entries);
@@ -455,11 +466,13 @@ pub fn filter_hub_servers(
     query: &str,
     tab: HubTab,
 ) -> Vec<HubServerEntry> {
-    let q = query.trim().to_ascii_lowercase();
+    let q = query.trim().to_lowercase();
     let mut out: Vec<HubServerEntry> = entries
         .iter()
         .filter(|e| match tab {
             HubTab::All => true,
+            HubTab::Internet => e.listed,
+            HubTab::Lan => e.lan,
             HubTab::Favorites => e.favorite,
             HubTab::Recents => e.last_connected_unix > 0,
         })
@@ -467,13 +480,19 @@ pub fn filter_hub_servers(
             if q.is_empty() {
                 return true;
             }
-            e.name.to_ascii_lowercase().contains(&q)
+            e.name.to_lowercase().contains(&q)
                 || e.endpoint.to_ascii_lowercase().contains(&q)
                 || e.profile.to_ascii_lowercase().contains(&q)
+                || e.gamemode.to_lowercase().contains(&q)
+                || e.tags.iter().any(|tag| tag.to_lowercase().contains(&q))
         })
         .cloned()
         .collect();
-    sort_hub_entries(&mut out);
+    if tab == HubTab::Recents {
+        out.sort_by_key(|row| std::cmp::Reverse(row.last_connected_unix));
+    } else {
+        sort_hub_entries(&mut out);
+    }
     out
 }
 
@@ -529,6 +548,7 @@ pub fn mark_ping_offline(entries: &mut [HubServerEntry], endpoint: &str) {
         if KnownServersStore::canonical_endpoint(&entry.endpoint) == key {
             entry.ping_ms = None;
             entry.online = Some(false);
+            entry.players = None;
         }
     }
 }
@@ -680,6 +700,7 @@ mod tests {
                 ping_ms: Some(25),
                 online: Some(true),
                 players: Some((12, 64)),
+                ..Default::default()
             },
             HubServerEntry {
                 endpoint: "10.0.0.2:30120".to_owned(),
@@ -690,6 +711,7 @@ mod tests {
                 ping_ms: Some(40),
                 online: Some(true),
                 players: Some((8, 32)),
+                ..Default::default()
             },
             HubServerEntry {
                 endpoint: "10.0.0.3:30120".to_owned(),
@@ -700,6 +722,7 @@ mod tests {
                 ping_ms: None,
                 online: None,
                 players: None,
+                ..Default::default()
             },
         ];
 
@@ -720,6 +743,8 @@ mod tests {
         assert_eq!(recents.len(), 2);
         assert!(recents.iter().all(|e| e.last_connected_unix > 0));
 
+        assert_eq!(recents[0].last_connected_unix, 100, "most recent session first");
+
         // Text search filter (name, endpoint, profile)
         let by_name = filter_hub_servers(&entries, "vice", HubTab::All);
         assert_eq!(by_name.len(), 1);
@@ -732,6 +757,25 @@ mod tests {
         let by_profile = filter_hub_servers(&entries, "FREEROAM", HubTab::All);
         assert_eq!(by_profile.len(), 1);
         assert_eq!(by_profile[0].name, "Drift Arena");
+    }
+
+    #[test]
+    fn hub_timeout_drops_previous_online_player_count() {
+        let mut rows = vec![HubServerEntry {
+            endpoint: "127.0.0.1:30120".to_owned(),
+            name: "Local".to_owned(),
+            favorite: true,
+            last_connected_unix: 88,
+            profile: "high".to_owned(),
+            ping_ms: Some(11),
+            online: Some(true),
+            players: Some((7, 64)),
+            ..Default::default()
+        }];
+        mark_ping_offline(&mut rows, "127.0.0.1:30120");
+        assert_eq!(rows[0].players, None);
+        assert!(rows[0].favorite);
+        assert_eq!(rows[0].last_connected_unix, 88);
     }
 
     #[test]
