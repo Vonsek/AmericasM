@@ -6916,8 +6916,9 @@ fn run_script_tick_inner(paused: bool) {
                 crate::diag_log::log(
                     "input_suppressed",
                     &format!(
-                        "{input_suppressed} paused={paused} nui_focus={nui} overlay={overlay} photo={}",
-                        rt_ref.photo.is_some()
+                        "{input_suppressed} paused={paused} nui_focus={nui} overlay={overlay} photo={} pause_mouse_dropped={}",
+                        rt_ref.photo.is_some(),
+                        crate::mouse_sens::PAUSED_DROPPED.load(Ordering::Relaxed)
                     ),
                 );
             }

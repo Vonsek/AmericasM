@@ -9517,10 +9517,23 @@ impl Server {
             }
             ReliableMsg::Chat { message, .. } => {
                 let policy = self.config.rate_limit;
-                let (action, sender_name) = match self.clients.get_mut(&client_id) {
-                    Some(c) => (c.guard.allow_chat(&policy, now), c.nickname.clone()),
+                let (action, nickname, identity) = match self.clients.get_mut(&client_id) {
+                    Some(c) => (
+                        c.guard.allow_chat(&policy, now),
+                        c.nickname.clone(),
+                        c.identity_id.clone(),
+                    ),
                     None => return,
                 };
+                // Chat shows the character's name ("Gargamel Smith"), not the profile nickname,
+                // which is "Player" for most players.
+                let sender_name = self
+                    .character_store
+                    .get(identity.as_str())
+                    .and_then(|r| {
+                        chat_character_name(&r.appearance.first_name, &r.appearance.last_name)
+                    })
+                    .unwrap_or(nickname);
                 if action != StrikeAction::Allow {
                     tracing::warn!(security_event = "chat_rate_limit", %client_id, "rate limited chat message");
                     self.apply_client_strike_action(client_id, "chat flood", action);
@@ -14419,6 +14432,27 @@ fn player_facing_disconnect_reason(reason: &str) -> String {
     }
 }
 
+
+/// The name chat shows for a player with a character: "First Last", trimmed, or `None` when the
+/// character has no name yet (the profile nickname is used then).
+fn chat_character_name(first: &str, last: &str) -> Option<String> {
+    let name = format!("{} {}", first.trim(), last.trim());
+    let name = name.trim();
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+
+#[cfg(test)]
+mod chat_name_tests {
+    use super::chat_character_name;
+
+    #[test]
+    fn chat_uses_the_character_name() {
+        assert_eq!(chat_character_name("Gargamel", "Smith").as_deref(), Some("Gargamel Smith"));
+        assert_eq!(chat_character_name(" Gargamel ", "").as_deref(), Some("Gargamel"));
+        assert_eq!(chat_character_name("", "  "), None);
+    }
+}
 #[cfg(test)]
 mod tests {
     /// The setup wizard's visibility edit must never turn the whitelist off: "private" only

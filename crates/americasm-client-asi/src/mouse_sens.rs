@@ -56,6 +56,8 @@ static ENV_OVERRIDE: AtomicBool = AtomicBool::new(false);
 static LAST_SLIDERS: AtomicU32 = AtomicU32::new(u32::MAX);
 /// Mouse reports scaled since install (diagnostics).
 pub static SCALED_REPORTS: AtomicU64 = AtomicU64::new(0);
+/// Mouse reports whose movement was dropped because the pause menu, map or settings were open.
+pub static PAUSED_DROPPED: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     /// Sub-count remainder per axis, kept on the thread that reads Raw Input.
@@ -260,8 +262,11 @@ unsafe extern "system" fn get_raw_input_data_hook(
     {
         return ret;
     }
-    let mult = current_mult();
-    if mult.iter().all(|m| (m - 1.0).abs() < 1e-4) {
+    // In MP the game keeps running under the pause menu, map and settings, so its camera would
+    // still turn with the mouse: hand it no movement while any of them is open.
+    let paused = crate::overlay_d3d12::is_game_paused();
+    let mult = if paused { [0.0, 0.0] } else { current_mult() };
+    if !paused && mult.iter().all(|m| (m - 1.0).abs() < 1e-4) {
         return ret;
     }
     let p = data as *mut u8;
@@ -275,6 +280,12 @@ unsafe extern "system" fn get_raw_input_data_hook(
         let dx = std::ptr::read_unaligned(p.add(OFF_LAST_X) as *const i32);
         let dy = std::ptr::read_unaligned(p.add(OFF_LAST_Y) as *const i32);
         if dx == 0 && dy == 0 {
+            return ret;
+        }
+        if paused {
+            std::ptr::write_unaligned(p.add(OFF_LAST_X) as *mut i32, 0);
+            std::ptr::write_unaligned(p.add(OFF_LAST_Y) as *mut i32, 0);
+            PAUSED_DROPPED.fetch_add(1, Ordering::Relaxed);
             return ret;
         }
         let (nx, ny) = CARRY.with(|c| {
