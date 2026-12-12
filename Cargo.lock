@@ -130,6 +130,7 @@ dependencies = [
 name = "americasm-installer"
 version = "1.2.0"
 dependencies = [
+ "americasm-browser",
  "americasm-proto",
  "anyhow",
  "blake3",

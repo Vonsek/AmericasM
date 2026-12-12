@@ -7,13 +7,11 @@
 #![forbid(unsafe_code)]
 
 use std::cmp::Ordering;
-use std::net::{ToSocketAddrs, UdpSocket};
 use std::path::{Component, Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use americasm_proto::{
-    KnownServerMeta, KnownServersStore, Lmp2Frame, encode_discover_request, parse_lmp2_frame,
-};
+use americasm_browser::ping_server_udp;
+use americasm_proto::{KnownServerMeta, KnownServersStore};
 
 use crate::{ConnectTarget, DATA_MP_SUBDIR, InstallerError, parse_americasm_deep_link};
 
@@ -497,50 +495,14 @@ fn sort_hub_entries(entries: &mut [HubServerEntry]) {
 /// to `timeout` for a `DiscoverResponse`. Intended to be called on a background thread.
 pub fn probe_server_udp(endpoint: &str, timeout: Duration) -> Option<HubPingResult> {
     let target = sanitize_direct_connect_addr(endpoint).ok()?;
-    let addr_str = target.to_server_addr();
-    let mut addrs = addr_str.to_socket_addrs().ok()?;
-    let sock_addr = addrs.next()?;
-    let bind_addr = if sock_addr.is_ipv6() {
-        "[::]:0"
-    } else {
-        "0.0.0.0:0"
-    };
-    let socket = UdpSocket::bind(bind_addr).ok()?;
-    socket.set_read_timeout(Some(timeout)).ok()?;
-    socket.set_write_timeout(Some(timeout)).ok()?;
-
-    let now_ns = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0x55AA_1234_5678_9ABC);
-    let nonce = now_ns.to_le_bytes();
-    let req = encode_discover_request(nonce);
-
-    let start = Instant::now();
-    socket.send_to(&req, sock_addr).ok()?;
-
-    let mut buf = [0u8; 512];
-    let (n, _) = socket.recv_from(&mut buf).ok()?;
-    let rtt_ms = start.elapsed().as_millis().min(u32::MAX as u128) as u32;
-
-    if let Ok(Lmp2Frame::DiscoverResponse {
-        nonce: resp_nonce,
-        players,
-        max_players,
-        name,
-        ..
-    }) = parse_lmp2_frame(&buf[..n])
-        && resp_nonce == nonce
-    {
-        return Some(HubPingResult {
-            endpoint: KnownServersStore::canonical_endpoint(endpoint),
-            rtt_ms,
-            server_name: (!name.trim().is_empty()).then_some(name),
-            player_count: players,
-            max_players,
-        });
-    }
-    None
+    let status = ping_server_udp(&target.to_server_addr(), timeout).ok()?;
+    Some(HubPingResult {
+        endpoint: KnownServersStore::canonical_endpoint(endpoint),
+        rtt_ms: status.rtt_ms,
+        server_name: (!status.name.trim().is_empty()).then_some(status.name),
+        player_count: status.players,
+        max_players: status.max_players,
+    })
 }
 
 /// Updates an existing [`HubServerEntry`] list in-place from a completed [`HubPingResult`].

@@ -12,6 +12,7 @@ name = "AmericasM-Setup"
 path = "src/main.rs"
 
 [dependencies]
+americasm-browser.workspace = true
 americasm-proto.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
