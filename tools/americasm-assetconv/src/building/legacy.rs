@@ -135,8 +135,16 @@ fn geometry(
         ));
     }
     let count = word(vb, 24)? as usize;
-    let data = pointer(vb, 16)?;
-    if count == 0 || count != half(g, 96)? || pointer(vb, 32)? != data || pointer(g, 120)? != data {
+    // Static drawables can leave the first alias null. The resident data
+    // pointer must agree with the geometry in either case.
+    let alias = pointer(vb, 16)?;
+    let data = pointer(vb, 32)?;
+    if count == 0
+        || count != half(g, 96)?
+        || data == 0
+        || (alias != 0 && alias != data)
+        || pointer(g, 120)? != data
+    {
         return Err("inconsistent vertex buffer".into());
     }
     let mut positions = Vec::new();
