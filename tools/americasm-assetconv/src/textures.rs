@@ -116,13 +116,26 @@ pub fn inspect(r: &Resource, ext: &str) -> Result<Dictionaries> {
         }
         _ => return Err(format!("unknown resource {ext}")),
     }
+    result.textures = dictionary_textures(r, dictionaries)?;
+    Ok(result)
+}
+
+pub(crate) fn member_textures(r: &Resource, hash: u32) -> Result<Vec<Texture>> {
+    dictionary_textures(r, [embedded(r, member(r, hash)?)?])
+}
+
+fn dictionary_textures(
+    r: &Resource,
+    dictionaries: impl IntoIterator<Item = usize>,
+) -> Result<Vec<Texture>> {
+    let mut result = Vec::new();
     let mut seen = BTreeSet::new();
     for dict in dictionaries.into_iter().filter(|&address| address != 0) {
         let (_, values) = entries(r, r.segment(dict, 64)?)?;
         for entry in values.chunks_exact(8) {
             let at = pointer(entry, 0)?;
             if seen.insert(at) {
-                result.textures.push(texture(r, at)?)
+                result.push(texture(r, at)?)
             }
         }
     }

@@ -46,7 +46,7 @@ harbor	1200	docks.ydd	12345	docks.ytd|common.ytd	0	0	0	0	0	0	1	1	1
 harbor	1200	pier.ydr	-	-|common.ytd	14	-2	1.5	0	0	0	1	1	1
 ```
 
-A tile uses one draw distance in metres. The member field selects a YDD drawable by unsigned decimal hash. For a standalone YDR enter `-`. List texture dictionaries in lookup order, separated by `|`. A `-` dictionary looks inside the YDR. Supply local offsets from your chosen tile origin, source YMAP quaternions and positive scale factors. Keep the tile origins for placement in your runtime. Use distinct lowercase ASCII identifiers for different packs and tiles.
+A tile uses one draw distance in metres. The member field selects a YDD drawable by unsigned decimal hash. For a standalone YDR enter `-`. List texture dictionaries in lookup order, separated by `|`. A `-` dictionary looks inside the YDR or the selected YDD member. Identical texture names in separate members have separate pool keys. Supply local offsets from your chosen tile origin, source YMAP quaternions and positive scale factors. Keep the tile origins for placement in your runtime. Use distinct lowercase ASCII identifiers for different packs and tiles.
 
 This command bakes static transforms into one ZDR and ZTYP per tile. The pack shares one TTPF of referenced diffuse textures. Secondary material slots are reported as unbound. The job fails on unresolved diffuse references. Before writing, it checks geometry, UVs, pool contents and archetype bounds. It splits large sets of triangles to keep the 16-bit position axis within a millimetre. Limit jobs to 4096 geometries per tile, 256 MiB of linear textures and 512 MiB of drawables. Use a new output directory outside version control. Inputs and generated assets remain private.
 

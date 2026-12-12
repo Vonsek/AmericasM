@@ -10,6 +10,7 @@ use crate::{
     },
     rsc7::Resource,
     texture::TextureInput,
+    textures,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -167,11 +168,11 @@ impl Catalog<'_> {
             if needed.is_empty() {
                 break;
             }
-            let key_prefix = format!(
-                "{}/{}",
-                self.pack,
-                if dict == "-" { row.model } else { dict }
-            );
+            let key_prefix = match (dict, row.member) {
+                ("-", Some(hash)) => format!("{}/{}#{hash:08x}", self.pack, row.model),
+                ("-", None) => format!("{}/{}", self.pack, row.model),
+                _ => format!("{}/{dict}", self.pack),
+            };
             for name in &needed {
                 if let Some(tex) = self.images.get(&format!("{key_prefix}/{name}")) {
                     resolved.insert(name.clone(), tex.key);
@@ -182,19 +183,19 @@ impl Catalog<'_> {
                 break;
             }
             let mut selected = BTreeMap::new();
-            let (src, ext) = if dict == "-" {
-                if row.member.is_some() {
-                    return Err("use a texture dictionary for YDD members".into());
+            let (src, sources) = match (dict, row.member) {
+                ("-", Some(hash)) => (model, textures::member_textures(model, hash)?),
+                ("-", None) => (model, textures::inspect(model, "ydr")?.textures),
+                _ => {
+                    let r = self.last_dict.get(&self.root.join(dict), 13)?;
+                    (r, textures::inspect(r, "ytd")?.textures)
                 }
-                (model, "ydr")
-            } else {
-                (self.last_dict.get(&self.root.join(dict), 13)?, "ytd")
             };
             let namespace = key_prefix;
             legacy::load_images(
                 &namespace,
                 src,
-                ext,
+                sources,
                 &mut selected,
                 &mut self.bytes_left,
                 Some(&needed),
