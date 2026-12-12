@@ -756,6 +756,9 @@ fn dropped_first_sync_recovers_vehicle_and_player_models_via_periodic_refresh() 
             ..VehicleState::default()
         });
         server.step(sim_now);
+        // Let loopback deliver this tick's datagrams before reading, so a refresh is counted in
+        // the tick it was sent (macOS runners otherwise see it one or two ticks late).
+        std::thread::sleep(Duration::from_millis(1));
 
         // Inspect decoded packets on Client 0 for recovered models.
         let c0 = &mut clients[0];
