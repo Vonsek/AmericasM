@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Example Quick Menu</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="overlay" class="overlay" hidden>
+    <section class="panel" role="dialog" aria-modal="true" aria-labelledby="menuTitle">
+      <header class="panel-header">
+        <div>
+          <div class="kicker">AMERICASM NUI EXAMPLE</div>
+          <h1 id="menuTitle">Quick Actions</h1>
+        </div>
+        <button type="button" id="closeBtn" class="btn-close">ESC</button>
+      </header>
+      <div id="actionList" class="action-list"></div>
+      <footer class="panel-footer">
+        <span>Strict CSP &middot; Flat Industrial UI</span>
+      </footer>
+    </section>
+  </div>
+  <script src="app.js" defer></script>
+</body>
+</html>
