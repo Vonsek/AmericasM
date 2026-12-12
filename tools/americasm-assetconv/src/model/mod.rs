@@ -1,6 +1,9 @@
 //! Typed RAGE9 model structures and geometry/skeleton/material codecs.
 
+pub mod drawable;
 pub mod geometry;
+pub mod material;
+pub mod skeleton;
 
 pub mod meshlet;
 
