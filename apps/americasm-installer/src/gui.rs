@@ -100,27 +100,27 @@ const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
 }
 
-const COL_BG_TOPBAR: COLORREF = rgb(23, 26, 33); // #171A21
-const COL_BG_CANVAS: COLORREF = rgb(27, 34, 44); // #1B222C
-const COL_BG_SURFACE: COLORREF = rgb(35, 44, 57); // #232C39
-const COL_BG_SURFACE_HOVER: COLORREF = rgb(42, 53, 69); // #2A3545
-const COL_BG_INSET: COLORREF = rgb(17, 22, 30); // #11161E
-const COL_BORDER: COLORREF = rgb(46, 58, 75); // #2E3A4B
-const COL_BORDER_SUBTLE: COLORREF = rgb(35, 44, 58); // #232C3A
-const COL_TEXT_PRIMARY: COLORREF = rgb(240, 244, 248); // #F0F4F8
-const COL_TEXT_SECONDARY: COLORREF = rgb(154, 176, 196); // #9AB0C4
-const COL_TEXT_MUTED: COLORREF = rgb(107, 126, 145); // #6B7E91
-// Button fill: #F0F4F8 text on it is 4.6:1. Hover and pressed go darker so the label stays readable.
-const COL_ACCENT_PLAY: COLORREF = rgb(76, 122, 23); // #4C7A17
-const COL_ACCENT_PLAY_HOVER: COLORREF = rgb(63, 101, 19); // #3F6513
-const COL_ACCENT_PLAY_PRESS: COLORREF = rgb(55, 88, 17); // #375811
-// Logo and accent-strip green; never behind text.
-const COL_ACCENT_BRAND: COLORREF = rgb(91, 142, 28); // #5B8E1C
-const COL_ACCENT_BLUE: COLORREF = rgb(76, 163, 232); // #4CA3E8
-const COL_STATUS_OK: COLORREF = rgb(56, 178, 97); // #38B261
-const COL_STATUS_WARN: COLORREF = rgb(224, 163, 38); // #E0A326
-const COL_STATUS_DANGER: COLORREF = rgb(217, 68, 68); // #D94444
-const COL_STATUS_DANGER_HOVER: COLORREF = rgb(232, 84, 84);
+const COL_BG_TOPBAR: COLORREF = rgb(16, 24, 33);
+const COL_BG_CANVAS: COLORREF = rgb(22, 34, 48);
+const COL_BG_SURFACE: COLORREF = rgb(32, 48, 66);
+const COL_BG_SURFACE_HOVER: COLORREF = rgb(43, 64, 85);
+const COL_BG_INSET: COLORREF = rgb(13, 22, 32);
+const COL_BORDER: COLORREF = rgb(59, 80, 100);
+const COL_BORDER_SUBTLE: COLORREF = rgb(38, 57, 76);
+const COL_TEXT_PRIMARY: COLORREF = rgb(244, 247, 251);
+const COL_TEXT_SECONDARY: COLORREF = rgb(196, 210, 223);
+const COL_TEXT_MUTED: COLORREF = rgb(165, 185, 203);
+const COL_ACCENT_PLAY: COLORREF = rgb(173, 226, 100);
+const COL_ACCENT_PLAY_HOVER: COLORREF = rgb(193, 238, 133);
+const COL_ACCENT_PLAY_PRESS: COLORREF = rgb(154, 207, 83);
+const COL_ACCENT_BLUE: COLORREF = rgb(149, 198, 240);
+const COL_STATUS_OK: COLORREF = rgb(138, 220, 171);
+const COL_STATUS_WARN: COLORREF = rgb(255, 202, 114);
+const COL_STATUS_DANGER: COLORREF = rgb(255, 149, 135);
+const COL_STATUS_DANGER_HOVER: COLORREF = rgb(255, 173, 158);
+
+#[path = "cover.rs"]
+mod cover;
 
 const DWMWA_BORDER_COLOR_ATTR: u32 = 34;
 const DWMWA_CAPTION_COLOR_ATTR: u32 = 35;
@@ -935,34 +935,46 @@ unsafe fn draw_brand_mark(hdc: *mut core::ffi::c_void, icon: HICON, x: i32, y: i
         }
         return;
     }
-    let box_r = mk_rect(x, y, size, size);
-    unsafe {
-        draw_flat_box(hdc, &box_r, COL_BG_INSET, COL_BORDER);
-        let bar = mk_rect(x + 1, y + 1, size - 2, (size / 7).max(2));
-        fill_solid(hdc, &bar, COL_ACCENT_BRAND);
-        let pts = [
-            POINT {
-                x: x + size / 2,
-                y: y + size / 4,
-            },
-            POINT {
-                x: x + (size * 3) / 4,
-                y: y + (size * 4) / 5,
-            },
-            POINT {
-                x: x + size / 4,
-                y: y + (size * 4) / 5,
-            },
-        ];
-        let br = CreateSolidBrush(COL_TEXT_PRIMARY);
-        let pen = CreatePen(PS_SOLID, 1, COL_TEXT_PRIMARY);
-        let old_b = SelectObject(hdc, br);
-        let old_p = SelectObject(hdc, pen);
-        Polygon(hdc, pts.as_ptr(), 3);
-        SelectObject(hdc, old_b);
-        SelectObject(hdc, old_p);
-        DeleteObject(br);
-        DeleteObject(pen);
+    // The test executable and unpackaged builds may not carry the icon.
+    // These are the six folds of assets/americasm-logo.svg in its 256px viewBox.
+    for (color, points) in [
+        (rgb(67, 108, 18), &[(148, 44), (126, 96), (138, 122)][..]),
+        (
+            COL_ACCENT_PLAY,
+            &[(148, 44), (182, 122), (138, 122), (126, 96)],
+        ),
+        (
+            rgb(220, 226, 232),
+            &[(82, 212), (104, 158), (144, 136), (156, 168)],
+        ),
+        (rgb(181, 192, 204), &[(82, 212), (104, 158), (112, 174)]),
+        (
+            COL_TEXT_PRIMARY,
+            &[(144, 136), (196, 154), (218, 212), (174, 212), (156, 168)],
+        ),
+        (
+            COL_TEXT_PRIMARY,
+            &[(38, 212), (108, 44), (148, 44), (82, 212)],
+        ),
+    ] {
+        let mut scaled = [POINT { x: 0, y: 0 }; 5];
+        for (pt, (px, py)) in scaled.iter_mut().zip(points) {
+            *pt = POINT {
+                x: x + (px * size + 128) / 256,
+                y: y + (py * size + 128) / 256,
+            };
+        }
+        unsafe {
+            let brush = CreateSolidBrush(color);
+            let pen = CreatePen(PS_SOLID, 1, color);
+            let old_b = SelectObject(hdc, brush);
+            let old_p = SelectObject(hdc, pen);
+            Polygon(hdc, scaled.as_ptr(), points.len() as i32);
+            SelectObject(hdc, old_b);
+            SelectObject(hdc, old_p);
+            DeleteObject(brush);
+            DeleteObject(pen);
+        }
     }
 }
 
@@ -1018,7 +1030,7 @@ unsafe fn paint_button(
                 } else {
                     COL_ACCENT_PLAY
                 };
-                (Some(f), f, COL_TEXT_PRIMARY)
+                (Some(f), f, COL_BG_INSET)
             }
             BtnKind::Danger => {
                 let f = if st.hovered || st.pressed {
@@ -1026,7 +1038,7 @@ unsafe fn paint_button(
                 } else {
                     COL_STATUS_DANGER
                 };
-                (Some(f), f, COL_TEXT_PRIMARY)
+                (Some(f), f, COL_BG_INSET)
             }
             BtnKind::Secondary => {
                 let f = if st.pressed {
@@ -1946,7 +1958,7 @@ impl WizardWindowState {
                     );
                 } else if is_cur && failed {
                     draw_flat_box(hdc, &r, COL_STATUS_DANGER, COL_STATUS_DANGER);
-                    draw_text(hdc, self.fonts.body_bold, COL_TEXT_PRIMARY, "!", r, center);
+                    draw_text(hdc, self.fonts.body_bold, COL_BG_INSET, "!", r, center);
                 } else if is_cur {
                     draw_flat_box(hdc, &r, COL_ACCENT_BLUE, COL_ACCENT_BLUE);
                     draw_text(
@@ -2041,7 +2053,7 @@ impl WizardWindowState {
                 hdc,
                 self.fonts.micro,
                 COL_TEXT_MUTED,
-                "GAME FOLDER",
+                "Game folder",
                 mk_rect(inner_l, r.top + self.s(12), text_w, self.s(14)),
                 DT_LEFT | DT_SINGLELINE,
             );
@@ -2127,7 +2139,7 @@ impl WizardWindowState {
                     hdc,
                     self.fonts.micro,
                     COL_TEXT_MUTED,
-                    "WHAT DO YOU WANT TO DO?",
+                    "Manage installation",
                     mk_rect(pad, sec_y, cw, self.s(14)),
                     DT_LEFT | DT_SINGLELINE,
                 );
@@ -2245,10 +2257,20 @@ impl WizardWindowState {
                     hdc,
                     self.fonts.micro,
                     COL_TEXT_MUTED,
-                    "OPTIONS",
+                    "Installation options",
                     mk_rect(pad, sec_y, cw, self.s(14)),
                     DT_LEFT | DT_SINGLELINE,
                 );
+                let art = mk_rect(w - pad - self.s(278), sec_y, self.s(278), self.s(124));
+                if !cover::draw(hdc, art) {
+                    draw_brand_mark(
+                        hdc,
+                        self.icon_small,
+                        art.left + self.s(91),
+                        art.top + self.s(14),
+                        self.s(96),
+                    );
+                }
                 let rows = [
                     (
                         ControlId::OptDesktop,
@@ -3718,9 +3740,20 @@ impl SplashState {
                 if failed {
                     COL_STATUS_DANGER
                 } else {
-                    COL_ACCENT_BRAND
+                    COL_ACCENT_PLAY
                 },
             );
+            // Keep the full width for recovery actions and multi-line notices.
+            let w = if !failed && self.note.is_none() && !self.watching {
+                let edge = w - self.s(172);
+                if cover::draw(hdc, mk_rect(edge, 1, w - edge - 1, h - 2)) {
+                    edge
+                } else {
+                    w
+                }
+            } else {
+                w
+            };
             draw_brand_mark(hdc, self.icon, pad, self.s(24), self.s(32));
             let text_x = pad + self.s(44);
             draw_text(
@@ -3811,7 +3844,7 @@ impl SplashState {
                     fill_solid(
                         hdc,
                         &mk_rect(bar.left + 1, bar.top + 1, fill_w, bar.bottom - bar.top - 2),
-                        COL_ACCENT_BLUE,
+                        COL_ACCENT_PLAY,
                     );
                 }
                 // While the game starts, Close leaves it running and closes this window.
