@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use crate::model::geometry::{
-    DecodedVertices, VertexLayout, decode_soa_vertices, encode_soa_vertices,
+    DecodedVertices, VertexLayout, decode_soa_vertices, encode_diffuse_vertices,
 };
 use crate::model::material::ShaderGroup;
 use crate::model::meshlet::ClusteredIndexBuffer;
@@ -502,7 +502,7 @@ pub(crate) fn write_static_materials(
         total_aabb.merge(gaabb);
         geom_aabbs.push(gaabb);
 
-        let (vb_bytes, layout) = encode_soa_vertices(&mesh.vertices);
+        let (vb_bytes, layout) = encode_diffuse_vertices(&mesh.vertices);
         let vb_gfx_off = b.push_gfx(&vb_bytes);
 
         let (ib_struct, ib_bytes) =

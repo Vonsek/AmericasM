@@ -249,6 +249,17 @@ fn ortho_basis(n: [f32; 3]) -> ([f32; 3], [f32; 3]) {
     (b1, b2)
 }
 
+/// The one-texture static effect reads slot 4 as unsigned XYZ10 (tag 0x27).
+/// The top two bits are unused. A tangent angle in the Z lane blacks out surfaces.
+pub fn encode_packed_normal(normal: [f32; 3]) -> u32 {
+    let [x, y, z] = normalize3(normal).map(|v| ((v + 1.) * 511.5).round().clamp(0., 1023.) as u32);
+    x | (y << 10) | (z << 20)
+}
+
+fn decode_packed_normal(word: u32) -> [f32; 3] {
+    normalize3([0, 10, 20].map(|shift| (((word >> shift) & 1023_u32) as f32) / 511.5 - 1.))
+}
+
 /// Decode RAGE9 packed normal+tangent (tag `0x21`, bit-31 octahedral form, spec §3.3).
 pub fn decode_packed_normal_tangent(w: u32) -> ([f32; 3], [f32; 4]) {
     let ox = ((w & 0x3FF) as f32) * (2.0 / 1023.0) - 1.0;
@@ -349,7 +360,7 @@ pub fn decode_soa_vertices(
         ));
     }
 
-    // Normals + tangents (slot 4, 4 bytes/vert)
+    // Slot 4 contains either XYZ10 or an octahedral normal plus tangent.
     let mut normals = Vec::new();
     let mut tangents = Vec::new();
     if layout.sizes[4] == 4 {
@@ -358,12 +369,24 @@ pub fn decode_soa_vertices(
             return Err(ModelError::Truncated("SOA normal stream"));
         }
         normals.reserve(n);
-        tangents.reserve(n);
-        for i in 0..n {
-            let w = read_u32(vb_data, off + i * 4);
-            let (norm, tang) = decode_packed_normal_tangent(w);
-            normals.push(norm);
-            tangents.push(tang);
+        let words = vb_data[off..off + n * 4]
+            .chunks_exact(4)
+            .map(|bytes| read_u32(bytes, 0));
+        match (layout.formats[4], hdr.words[2] & 255) {
+            (24, 0x27) => normals.extend(words.map(decode_packed_normal)),
+            (41, 0x21) => {
+                tangents.reserve(n);
+                for word in words {
+                    let (norm, tang) = decode_packed_normal_tangent(word);
+                    normals.push(norm);
+                    tangents.push(tang);
+                }
+            }
+            (format, tag) => {
+                return Err(ModelError::Invalid(format!(
+                    "unsupported normal format {format} with stream tag {tag:#x}"
+                )));
+            }
         }
     }
 
@@ -477,6 +500,24 @@ pub fn decode_soa_vertices(
 
 /// Encode `DecodedVertices` into a RAGE9 SOA vertex buffer + matching `VertexLayout`.
 pub fn encode_soa_vertices(verts: &DecodedVertices) -> (Vec<u8>, VertexLayout) {
+    let stream = if verts.tangents.is_empty() {
+        NormalStream::Xyz
+    } else {
+        NormalStream::WithTangent
+    };
+    encode_vertex_streams(verts, stream)
+}
+
+pub(super) fn encode_diffuse_vertices(verts: &DecodedVertices) -> (Vec<u8>, VertexLayout) {
+    encode_vertex_streams(verts, NormalStream::Xyz)
+}
+
+enum NormalStream {
+    Xyz,
+    WithTangent,
+}
+
+fn encode_vertex_streams(verts: &DecodedVertices, stream: NormalStream) -> (Vec<u8>, VertexLayout) {
     let n = verts.positions.len();
     let mut layout = VertexLayout {
         offsets: [0; 52],
@@ -508,19 +549,25 @@ pub fn encode_soa_vertices(verts: &DecodedVertices) -> (Vec<u8>, VertexLayout) {
     }
     push_stream(0, 0, 0x42, 8, 16, &pos_bytes);
 
-    // Slot 4: normals + tangents (word 2)
+    // Word 2, layout slot 4. The shader determines the format even if the
+    // input mesh has tangents for a normal map that this effect does not use.
     if verts.normals.len() == n {
         let mut nb = Vec::with_capacity(n * 4);
-        for i in 0..n {
-            let t = verts
-                .tangents
-                .get(i)
-                .copied()
-                .unwrap_or([1.0, 0.0, 0.0, 1.0]);
-            let w = encode_packed_normal_tangent(verts.normals[i], t);
-            nb.extend_from_slice(&w.to_le_bytes());
+        let (tag, format) = match stream {
+            NormalStream::Xyz => (0x27, 24),
+            NormalStream::WithTangent => (0x21, 41),
+        };
+        for (i, &normal) in verts.normals.iter().enumerate() {
+            let word = match stream {
+                NormalStream::Xyz => encode_packed_normal(normal),
+                NormalStream::WithTangent => {
+                    let tangent = verts.tangents.get(i).copied().unwrap_or([1., 0., 0., 1.]);
+                    encode_packed_normal_tangent(normal, tangent)
+                }
+            };
+            nb.extend_from_slice(&word.to_le_bytes());
         }
-        push_stream(4, 2, 0x21, 4, 41, &nb);
+        push_stream(4, 2, tag, 4, format, &nb);
     }
 
     // Slot 9: second tangents (word 11)
