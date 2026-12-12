@@ -1241,6 +1241,15 @@ impl RectSet {
     }
 
     pub fn insert(&mut self, r: PixelRect) {
+        // Text, borders and icons usually fit inside the panel we just painted.
+        // Only the last box can take this shortcut without changing merge order.
+        if self
+            .as_slice()
+            .last()
+            .is_some_and(|last| last.union(r) == *last)
+        {
+            return;
+        }
         let mut r = r;
         // Absorb every box near `r`; repeat, because each absorption grows `r`.
         while let Some(i) = self
@@ -1746,12 +1755,13 @@ impl OverlayCanvas {
         } else {
             ((px_size as f32 * self.dpi_scale).round() as u16).clamp(8, 128)
         };
+        let mut cache = glyph_cache_for_run();
         let mut cx = phys_x;
         for ch in text.chars() {
             if cx >= phys_clip_right {
                 break;
             }
-            let glyph = get_or_rasterize_glyph(font, phys_px, weight, ch);
+            let glyph = get_or_rasterize_glyph(cache.as_deref_mut(), font, phys_px, weight, ch);
             let avail_w = phys_clip_right.saturating_sub(cx);
             if avail_w > 0 && glyph.width > 0 && glyph.height > 0 {
                 self.blit_glyph_alpha(cx, phys_y, avail_w, &glyph, color);
@@ -1766,10 +1776,11 @@ impl OverlayCanvas {
         if text.is_empty() {
             return (0, i32::from(px_size.max(8)));
         }
+        let mut cache = glyph_cache_for_run();
         let mut total_w: i32 = 0;
         let mut max_h: i32 = i32::from(px_size.max(8));
         for ch in text.chars() {
-            let glyph = get_or_rasterize_glyph(font, px_size, weight, ch);
+            let glyph = get_or_rasterize_glyph(cache.as_deref_mut(), font, px_size, weight, ch);
             total_w = total_w.saturating_add(glyph.advance.max(1));
             max_h = max_h.max(glyph.height as i32);
         }
@@ -1784,42 +1795,29 @@ impl OverlayCanvas {
         glyph: &CachedGlyph,
         color: [u8; 4],
     ) {
-        let rw = glyph.width as i32;
-        let rh = glyph.height as i32;
-        let clip_right = (x.saturating_add(max_w)).min(self.phys_width as i32);
-        let clip_bottom = self.phys_height as i32;
-        let stride = self.phys_width as usize * 4;
+        let clip_right = x.saturating_add(max_w).min(self.phys_width as i32);
+        let x0 = x.max(0);
+        let x1 = x.saturating_add(glyph.width as i32).min(clip_right);
+        let y0 = y.max(0);
+        let y1 = y
+            .saturating_add(glyph.height as i32)
+            .min(self.phys_height as i32);
         let ca = u32::from(color[3]);
-        {
-            // Conservative bounds of what this glyph can touch.
-            let bx0 = x.clamp(0, self.phys_width as i32) as u32;
-            let bx1 = x
-                .saturating_add(rw)
-                .min(clip_right)
-                .clamp(0, self.phys_width as i32) as u32;
-            let by0 = y.clamp(0, clip_bottom) as u32;
-            let by1 = y.saturating_add(rh).clamp(0, clip_bottom) as u32;
-            if ca != 0 {
-                self.mark_drawn(bx0, by0, bx1, by1);
-            }
+        if ca == 0 || x0 >= x1 || y0 >= y1 {
+            return;
         }
+        self.mark_drawn(x0 as u32, y0 as u32, x1 as u32, y1 as u32);
 
-        for gy in 0..rh {
-            let dy = y.saturating_add(gy);
-            if dy < 0 || dy >= clip_bottom {
-                continue;
-            }
-            let row_off = (dy as usize) * stride;
-            let src_row = (gy as usize) * (glyph.width as usize);
-            for gx in 0..rw {
-                let dx = x.saturating_add(gx);
-                if dx < 0 {
-                    continue;
-                }
-                if dx >= clip_right {
-                    break;
-                }
-                let cov = glyph.alpha[src_row + (gx as usize)];
+        // Clip once per glyph, then walk only the visible spans of both buffers.
+        let width = (x1 - x0) as usize;
+        for dy in y0..y1 {
+            let src = (dy - y) as usize * glyph.width as usize + (x0 - x) as usize;
+            let start = (dy as usize * self.phys_width as usize + x0 as usize) * 4;
+            let row = &mut self.pixels[start..start + width * 4];
+            for (&cov, dst) in glyph.alpha[src..src + width]
+                .iter()
+                .zip(row.chunks_exact_mut(4))
+            {
                 if cov == 0 {
                     continue;
                 }
@@ -1827,9 +1825,9 @@ impl OverlayCanvas {
                 if src_a == 0 {
                     continue;
                 }
-                let off = row_off + (dx as usize) * 4;
-                let dst = &mut self.pixels[off..off + 4];
-                if dst[3] == 255 {
+                if src_a == 255 || dst[3] == 0 {
+                    dst.copy_from_slice(&[color[0], color[1], color[2], src_a as u8]);
+                } else if dst[3] == 255 {
                     let inv = 255 - src_a;
                     dst[0] =
                         ((u32::from(color[0]) * src_a + u32::from(dst[0]) * inv + 127) / 255) as u8;
@@ -1839,16 +1837,7 @@ impl OverlayCanvas {
                         ((u32::from(color[2]) * src_a + u32::from(dst[2]) * inv + 127) / 255) as u8;
                     dst[3] = 255;
                 } else {
-                    let inv = 255 - src_a;
-                    let dst_w = (u32::from(dst[3]) * inv + 127) / 255;
-                    let out_a = (src_a + dst_w).clamp(1, 255);
-                    dst[0] = ((u32::from(color[0]) * src_a + u32::from(dst[0]) * dst_w + out_a / 2)
-                        / out_a) as u8;
-                    dst[1] = ((u32::from(color[1]) * src_a + u32::from(dst[1]) * dst_w + out_a / 2)
-                        / out_a) as u8;
-                    dst[2] = ((u32::from(color[2]) * src_a + u32::from(dst[2]) * dst_w + out_a / 2)
-                        / out_a) as u8;
-                    dst[3] = out_a as u8;
+                    blend_over(dst, [color[0], color[1], color[2]], src_a);
                 }
             }
         }
@@ -8591,7 +8580,22 @@ fn rasterize_bitmap_fallback_glyph(px_size: u16, ch: char) -> CachedGlyph {
 
 static GLOBAL_GLYPH_CACHE: std::sync::OnceLock<Mutex<GlyphCache>> = std::sync::OnceLock::new();
 
+#[cfg(test)]
+thread_local! {
+    static CACHE_LOCKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn glyph_cache_for_run() -> Option<std::sync::MutexGuard<'static, GlyphCache>> {
+    #[cfg(test)]
+    CACHE_LOCKS.set(CACHE_LOCKS.get() + 1);
+    GLOBAL_GLYPH_CACHE
+        .get_or_init(|| Mutex::new(GlyphCache::new(DEFAULT_GLYPH_CACHE_CAPACITY)))
+        .lock()
+        .ok()
+}
+
 fn get_or_rasterize_glyph(
+    cache: Option<&mut GlyphCache>,
     font: OverlayFont,
     px_size: u16,
     weight: u16,
@@ -8603,9 +8607,7 @@ fn get_or_rasterize_glyph(
         weight,
         ch,
     };
-    let cache_lock = GLOBAL_GLYPH_CACHE
-        .get_or_init(|| Mutex::new(GlyphCache::new(DEFAULT_GLYPH_CACHE_CAPACITY)));
-    if let Ok(mut cache) = cache_lock.lock() {
+    if let Some(cache) = cache {
         return cache.get_or_insert_with(key, |k| {
             #[cfg(windows)]
             {
@@ -10406,6 +10408,47 @@ mod browser_perf_tests {
             ui.render_if_dirty(&mut canvas, &hud, false),
             "viewport resize must invalidate immediately"
         );
+    }
+
+    #[test]
+    fn glyph_blit_matches_straight_alpha_at_every_clipped_edge() {
+        let glyph = CachedGlyph {
+            width: 5,
+            height: 3,
+            advance: 5,
+            alpha: vec![0, 1, 127, 254, 255, 255, 194, 66, 128, 1, 0, 0, 127, 255, 0],
+        };
+        for alpha in [0, 1, 127, 254, 255] {
+            for background in [[0; 4], [83, 4, 17, 91], [1, 2, 3, 255]] {
+                for (x, y, limit) in [(-2, -1, 6), (0, 0, 3), (2, 2, 10), (6, 1, 1), (0, 4, 9)] {
+                    let mut canvas = OverlayCanvas::new(6, 4);
+                    canvas.clear(background);
+                    canvas.ack_upload();
+                    let mut expected = canvas.pixels.clone();
+                    for (i, dst) in expected.chunks_exact_mut(4).enumerate() {
+                        let dx = i as i32 % 6 - x;
+                        let dy = i as i32 / 6 - y;
+                        if (0..5).contains(&dx) && dx < limit && (0..3).contains(&dy) {
+                            let coverage = u32::from(glyph.alpha[(dy * 5 + dx) as usize]);
+                            let a = (coverage * u32::from(alpha) + 127) / 255;
+                            blend_over(dst, [10, 131, 224], a);
+                        }
+                    }
+                    canvas.blit_glyph_alpha(x, y, limit, &glyph, [10, 131, 224, alpha]);
+                    assert_eq!(canvas.pixels, expected);
+                    if alpha == 0 || x >= 6 || y >= 4 {
+                        assert!(canvas.pending_upload().is_none());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn measuring_a_label_locks_the_cache_once() {
+        CACHE_LOCKS.set(0);
+        OverlayCanvas::measure_text("Riverside 14 (#15)", OverlayFont::SegoeUi, 14, 600);
+        assert_eq!(CACHE_LOCKS.get(), 1);
     }
 
     #[test]
