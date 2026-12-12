@@ -966,3 +966,29 @@ fn packs_static_fragment_in_bind_pose_before_world_placement() {
     );
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn static_system_buffer_with_non_resource_geometry_cache() {
+    use americasm_assetconv::{building::read_static, rsc7::decode};
+    let mut d = triangle();
+    set(&mut d, 672, 0);
+    set(&mut d, 624, 36);
+    set(&mut d, 632, 0x1234_5678);
+    let load = |s: Vec<u8>| read_static(&decode(&resource(165, s), 165).unwrap(), None);
+    let mesh = load(d.clone()).unwrap();
+    assert_eq!(mesh.meshes[0].vertices.positions[1], [1., 0., 0.]);
+    for (field, value) in [
+        (624, 32),
+        (688, 0),
+        (688, 0x5000_0ff0),
+        (632, 0x5000_0350),
+        (632, 0x6000_0100),
+        (632, 0),
+        (672, 0x5000_0320),
+        (632, 0x1234_5679),
+    ] {
+        let mut bad = d.clone();
+        set(&mut bad, field, value);
+        assert!(load(bad).is_err(), "field {field} = {value:#x}");
+    }
+}
