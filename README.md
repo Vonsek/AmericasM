@@ -98,33 +98,37 @@ Permissions, bans, RCON, the admin API, PostgreSQL, metrics and Discord webhooks
 
 ## Make a gamemode
 
-A resource is a folder with a manifest and scripts.
+Start with a chat command. Create the folder `resources/my-mode/` and save these two files inside it.
 
+**`resource.toml`**
+
+```toml
+[resource]
+api_version = 2
+name = "my-mode"
+version = "0.1.0"
+author = "My City"
+description = "Greet the player who types /hello."
+
+[scripts]
+server = ["server/main.lua"]
 ```
-resources/my-mode/
-├── resource.toml        (or fxmanifest.lua)
-├── server/main.lua
-└── client/main.lua
-```
+
+**`server/main.lua`**
 
 ```lua
--- server/main.lua
 RegisterCommand("hello", function(source)
-    TriggerClientEvent("chat:addMessage", source, { args = { "Server", "Welcome to the city!" } })
+    TriggerClientEvent("cta:ui:chatMessage", source, "Server", "Welcome to the city!")
 end, false)
-
-AddEventHandler("playerJoining", function()
-    print(("%s joined"):format(GetPlayerName(source)))
-end)
 ```
 
-Run `ensure my-mode` in the server console. After edits, `restart my-mode` reloads it without kicking anyone, or run `americasm-cli dev` and it reloads on save.
+Run `ensure my-mode` in the server console. Join the server and type `/hello` in chat. Only you should see the reply.
 
-Coming from FiveM, `americasm-cli import-fivem <folder>` converts a resource, and [Migrating from FiveM](docs/MIGRATING_FROM_FIVEM.md) covers the differences.
+Edit the greeting and run `restart my-mode` to try it again without disconnecting. For automatic reloads, point `americasm-cli dev resources/my-mode --token-file <path>` at the file containing your admin token. Use `--server` if your admin API uses a different address.
 
-For editor autocomplete there are Lua stubs in [`sdk/`](sdk/), TypeScript types in [`docs/americasm.d.ts`](docs/americasm.d.ts), and a [VS Code extension](editors/vscode-americasm).
+The [race example](examples/example-race/) shows how to share checkpoints between a client script and the server. You can also use `fxmanifest.lua` or convert an existing resource with `americasm-cli import-fivem <folder>`.
 
-If a script gets stuck in a loop or uses too much memory, only that resource is stopped.
+For autocomplete, use the [Lua stubs](sdk/), [TypeScript definitions](docs/americasm.d.ts) or [VS Code extension](editors/vscode-americasm).
 
 ## Documentation
 
