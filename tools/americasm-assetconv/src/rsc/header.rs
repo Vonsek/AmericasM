@@ -223,7 +223,7 @@ pub fn split_segment_chunks(seg: &[u8]) -> (&[u8], &[u8]) {
     (&seg[..big_len], &seg[big_len..])
 }
 
-/// Inspect the 16-byte page map pointed to by root `+0x08` (`+8` sys chunks, `+9` gfx chunks).
+/// Inspect the 16-byte page map header pointed to by root `+0x08` (`+8` sys chunks, `+9` gfx chunks).
 pub fn read_page_map_counts(sys: &[u8]) -> Option<(usize, u8, u8)> {
     if sys.len() < 16 {
         return None;

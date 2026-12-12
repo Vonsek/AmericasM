@@ -926,18 +926,18 @@ pub fn build_synthetic_ztyp(spec: &ZtypCloneSpec) -> Result<Vec<u8>, ModelError>
     // 0x0120..0x0128 : block[1] pointer array[1] (8 B, padded to 16 B)
     // 0x0130..0x0180 : block[0] CMapTypes (0x50 B)
     // 0x0180..0x01B0 : block table (3 * 16 B = 48 B)
-    // 0x01B0..0x01C0 : page map (16 B)
-    // 0x01C0..0x0250 : CMapTypes member table (9 * 16 B = 144 B)
-    // 0x0250..0x0400 : CBaseArchetypeDef member table (27 * 16 B = 432 B)
-    // 0x0400..0x0440 : struct table (2 * 32 B = 64 B)
+    // 0x01B0..0x01D0 : page map (header + system chunk address, padded)
+    // 0x01D0..0x0260 : CMapTypes member table (9 * 16 B = 144 B)
+    // 0x0260..0x0410 : CBaseArchetypeDef member table (27 * 16 B = 432 B)
+    // 0x0410..0x0450 : struct table (2 * 32 B = 64 B)
     const OFF_ARCH: usize = 0x0060;
     const OFF_PTRS: usize = 0x0120;
     const OFF_ROOT: usize = 0x0130;
     const OFF_BLKTBL: usize = 0x0180;
     const OFF_PM: usize = 0x01B0;
-    const OFF_MEM_CMAP: usize = 0x01C0;
-    const OFF_MEM_ARCH: usize = 0x0250;
-    const OFF_STTBL: usize = 0x0400;
+    const OFF_MEM_CMAP: usize = 0x01D0;
+    const OFF_MEM_ARCH: usize = 0x0260;
+    const OFF_STTBL: usize = 0x0410;
     let total_len = align_up(OFF_STTBL + 64, ALIGN);
     let mut sys = vec![0u8; total_len];
 
