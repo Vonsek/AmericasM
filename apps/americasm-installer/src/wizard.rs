@@ -709,6 +709,25 @@ pub fn shortcut_belongs_to(link: &Path, target_dir: &Path) -> bool {
     })
 }
 
+/// Whether Update / Repair (and the silent self-update) writes `spec` for the install in
+/// `target_dir`: a shortcut that already starts this folder is refreshed, and the Start menu
+/// entry is brought back when nothing is at its path. Without that entry Windows Search can't
+/// find the game, so an update must not leave it missing; a Desktop shortcut the player
+/// deleted stays deleted, and a shortcut of another install is never taken over.
+pub fn refresh_keeps_shortcut(
+    spec: &ShortcutSpec,
+    target_dir: &Path,
+    start_menu_programs_dir: Option<&Path>,
+) -> bool {
+    let link = &spec.link_path;
+    if link.starts_with(target_dir) || shortcut_belongs_to(link, target_dir) {
+        return true;
+    }
+    start_menu_programs_dir
+        .is_some_and(|programs| link.starts_with(programs.join(START_MENU_SUBDIR)))
+        && fs::symlink_metadata(link).is_err()
+}
+
 /// Builds the Desktop and Start menu shortcuts to create for `target_dir` given user options
 /// and known Desktop / Start Menu roots. Each starts `<target>\AmericasM.exe`, the program in
 /// the game folder (no shortcut is made inside the folder: the program sits there).

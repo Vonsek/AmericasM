@@ -35,9 +35,10 @@ use americasm_installer::{
     perform_signed_github_update_with_progress, player_id_key_path,
     prepare_isolated_launch_dirs_with_appdata, program,
     read_appdata_launcher_config, read_installed_version, read_launcher_config, read_player_id,
-    record_hub_recent_connection, resolve_active_appdata_for_target, resolve_release_pubkey,
-    restore_player_id, sanitize_direct_connect_addr, save_install_path, set_hub_server_favorite,
-    shortcut_belongs_to, uninstall, write_appdata_launcher_config, write_launcher_config,
+    record_hub_recent_connection, refresh_keeps_shortcut, resolve_active_appdata_for_target,
+    resolve_release_pubkey, restore_player_id, sanitize_direct_connect_addr, save_install_path,
+    set_hub_server_favorite, shortcut_belongs_to, uninstall, write_appdata_launcher_config,
+    write_launcher_config,
 };
 use anyhow::{Context, Result};
 use windows::Win32::Foundation::HWND as WinHwnd;
@@ -314,22 +315,24 @@ fn create_windows_shortcut(spec: &ShortcutSpec) -> Result<()> {
 }
 
 /// Points the Desktop and Start menu shortcuts of the install in `target_dir` at
-/// `AmericasM.exe` (earlier versions started `AmericasM-Setup.exe`). Only shortcuts that already
-/// start this folder are rewritten; none are added. Returns how many were written.
+/// `AmericasM.exe` (earlier versions started `AmericasM-Setup.exe`). Shortcuts that already
+/// start this folder are rewritten and a missing Start menu entry is added back (see
+/// `refresh_keeps_shortcut`). Returns how many were written.
 pub fn refresh_own_shortcuts(target_dir: &Path) -> usize {
     let all = americasm_installer::InstallOptions {
         create_desktop_shortcut: true,
         create_start_menu_shortcut: true,
         ..americasm_installer::InstallOptions::default()
     };
+    let programs = known_start_menu_programs_dir();
     build_shortcut_specs(
         target_dir,
         &all,
         known_desktop_dir().as_deref(),
-        known_start_menu_programs_dir().as_deref(),
+        programs.as_deref(),
     )
     .iter()
-    .filter(|s| shortcut_belongs_to(&s.link_path, target_dir))
+    .filter(|s| refresh_keeps_shortcut(s, target_dir, programs.as_deref()))
     .filter(|s| create_windows_shortcut(s).is_ok())
     .count()
 }
@@ -1542,11 +1545,12 @@ impl WizardWindowState {
                         97,
                         "Creating shortcuts...".to_owned(),
                     ));
+                    let programs = known_start_menu_programs_dir();
                     let mut specs = build_shortcut_specs(
                         &target_dir,
                         &options,
                         known_desktop_dir().as_deref(),
-                        known_start_menu_programs_dir().as_deref(),
+                        programs.as_deref(),
                     );
                     if action == WizardAction::Install {
                         // The player ticked these: replace a shortcut only if it is this
@@ -1557,11 +1561,12 @@ impl WizardWindowState {
                                 || shortcut_belongs_to(&s.link_path, &target_dir)
                         });
                     } else {
-                        // Update and Repair refresh the shortcuts this folder already has. They
-                        // don't bring back deleted ones or take over another install's.
+                        // Update and Repair refresh the shortcuts this folder already has and
+                        // bring back a missing Start menu entry (Windows Search needs it). They
+                        // don't bring back a deleted Desktop shortcut or take over another
+                        // install's.
                         specs.retain(|s| {
-                            s.link_path.starts_with(&target_dir)
-                                || shortcut_belongs_to(&s.link_path, &target_dir)
+                            refresh_keeps_shortcut(s, &target_dir, programs.as_deref())
                         });
                     }
                     let created = specs

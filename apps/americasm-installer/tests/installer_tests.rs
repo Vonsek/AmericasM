@@ -926,6 +926,58 @@ fn wizard_state_machine_transitions_validation_and_existing_install_mode() {
 }
 
 #[test]
+fn update_brings_back_a_missing_start_menu_entry_but_not_a_deleted_desktop_shortcut() {
+    use americasm_installer::{
+        InstallOptions, START_MENU_SUBDIR, build_shortcut_specs, refresh_keeps_shortcut,
+    };
+
+    let root = fresh_temp_dir("refresh_shortcuts");
+    let target = root.join("Larp Game");
+    let desktop = root.join("Desktop");
+    let programs = root.join("Programs");
+    fs::create_dir_all(&target).unwrap();
+    fs::create_dir_all(&desktop).unwrap();
+    let specs = build_shortcut_specs(
+        &target,
+        &InstallOptions::default(),
+        Some(&desktop),
+        Some(&programs),
+    );
+    let (desk, start) = (&specs[0], &specs[1]);
+
+    // Both missing (the 1.2.0 report: Windows Search finds nothing after the update).
+    assert!(!refresh_keeps_shortcut(desk, &target, Some(&programs)));
+    assert!(refresh_keeps_shortcut(start, &target, Some(&programs)));
+
+    // A Start menu entry of another install at that path is left alone.
+    fs::create_dir_all(programs.join(START_MENU_SUBDIR)).unwrap();
+    let other: Vec<u8> = r"D:\Other Game\AmericasM.exe"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    fs::write(&start.link_path, &other).unwrap();
+    assert!(!refresh_keeps_shortcut(start, &target, Some(&programs)));
+
+    // This folder's own shortcuts are refreshed.
+    let own: Vec<u8> = target
+        .join("AmericasM.exe")
+        .to_string_lossy()
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    fs::write(&start.link_path, &own).unwrap();
+    fs::write(&desk.link_path, &own).unwrap();
+    assert!(refresh_keeps_shortcut(start, &target, Some(&programs)));
+    assert!(refresh_keeps_shortcut(desk, &target, Some(&programs)));
+
+    // No known Start menu folder: nothing is added.
+    fs::remove_file(&start.link_path).unwrap();
+    assert!(!refresh_keeps_shortcut(start, &target, None));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn shortcut_formatting_and_silent_launcher_spec_enforce_larp_mp_zero_and_isolation() {
     use americasm_installer::{
         InstallOptions, LauncherConfig, PLAY_SHORTCUT_FILENAME, START_MENU_SUBDIR,
