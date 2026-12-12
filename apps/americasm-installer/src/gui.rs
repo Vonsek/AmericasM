@@ -5161,7 +5161,7 @@ impl HubWindowState {
             } else {
                 let scrollable = total > HUB_VISIBLE_ROWS;
                 let sb_w = if scrollable { self.s(12) } else { 0 };
-                let entries = self.filtered_entries.clone();
+                let entries = &self.filtered_entries;
                 let end = (self.scroll + HUB_VISIBLE_ROWS).min(total);
                 for (vis, idx) in (self.scroll..end).enumerate() {
                     let e = &entries[idx];
