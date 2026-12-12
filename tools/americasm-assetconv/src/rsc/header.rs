@@ -17,6 +17,7 @@ pub enum ResourceKind {
     DrawableDictionary, // .zdd = 177
     TextureDictionary,  // .ztd = 3
     StaticBounds,       // .zbn = 47
+    MapData,            // .zmap = 122
     MapTypes,           // .ztyp = 122 (0x7A, MapTypesStore accepts any nonzero version)
 }
 
@@ -28,7 +29,7 @@ impl ResourceKind {
             ResourceKind::DrawableDictionary => 177,
             ResourceKind::TextureDictionary => 3,
             ResourceKind::StaticBounds => 47,
-            ResourceKind::MapTypes => 0x7A,
+            ResourceKind::MapData | ResourceKind::MapTypes => 0x7A,
         }
     }
 
@@ -39,6 +40,7 @@ impl ResourceKind {
             ResourceKind::DrawableDictionary => "zdd",
             ResourceKind::TextureDictionary => "ztd",
             ResourceKind::StaticBounds => "zbn",
+            ResourceKind::MapData => "zmap",
             ResourceKind::MapTypes => "ztyp",
         }
     }
@@ -50,6 +52,7 @@ impl ResourceKind {
             ResourceKind::DrawableDictionary => "DrawableDictionary",
             ResourceKind::TextureDictionary => "TextureDictionary",
             ResourceKind::StaticBounds => "StaticBounds",
+            ResourceKind::MapData => "MapData",
             ResourceKind::MapTypes => "MapTypes",
         }
     }
@@ -61,6 +64,7 @@ impl ResourceKind {
             "zdd" | "ydd" => Some(ResourceKind::DrawableDictionary),
             "ztd" | "ytd" => Some(ResourceKind::TextureDictionary),
             "zbn" | "ybn" => Some(ResourceKind::StaticBounds),
+            "zmap" | "ymap" => Some(ResourceKind::MapData),
             "ztyp" | "ytyp" | "ityp" => Some(ResourceKind::MapTypes),
             _ => None,
         }
