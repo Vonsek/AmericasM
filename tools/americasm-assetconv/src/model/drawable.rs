@@ -571,6 +571,7 @@ pub fn write_standalone_drawable(
     write_f32(&mut b.sys, dr_off + 0x7C, 9998.0);
     write_u32(&mut b.sys, dr_off + 0x80, 0xFF01);
 
+    super::streaming::write_streaming(&mut b, dr_off, meshes, &geom_aabbs)?;
     let (sys, gfx) = b.finish();
     Ok(Rsc8Container::from_segments(
         ResourceKind::Drawable.version(),

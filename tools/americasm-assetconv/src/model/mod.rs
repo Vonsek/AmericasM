@@ -4,6 +4,7 @@ pub mod drawable;
 pub mod geometry;
 pub mod material;
 pub mod skeleton;
+mod streaming;
 pub mod ztyp;
 
 pub mod meshlet;

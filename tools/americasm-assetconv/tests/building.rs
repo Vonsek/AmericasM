@@ -281,3 +281,52 @@ fn loads_only_missing_images_from_parent_dictionary() {
             .contains("textures=3 mips=6")
     );
 }
+
+#[test]
+fn emits_texture_streaming_areas_and_bounds_for_each_mesh() {
+    use americasm_assetconv::rsc::{decode_sys_ptr, read_f32, read_u16, read_u32, read_u64};
+    let dir = std::env::temp_dir().join(format!("assetconv-streaming-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let mut tex = vec![0; 4096];
+    dictionary(&mut tex, 0, "wall");
+    fs::write(dir.join("surface.ytd"), resource(13, tex)).unwrap();
+    let mut mesh = triangle();
+    // Increasing U by 0.5 and V by 0.25 gives 1/8 the area of the world triangle.
+    set(&mut mesh, 800 + 36 + 28, (-4.75_f32).to_bits());
+    set(&mut mesh, 800 + 72 + 32, 1.0_f32.to_bits());
+    fs::write(dir.join("shape.ydr"), resource(165, mesh)).unwrap();
+    let result = run(&dir, "out");
+    let bytes = fs::read(dir.join("out/test_prop.zdr")).unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let rsc = americasm_assetconv::rsc::header::Rsc8Container::from_rsc8_bytes(&bytes).unwrap();
+    let s = &rsc.sys;
+    let ptr =
+        |at| decode_sys_ptr(read_u64(s, at), s.len()).expect("absent texture streaming table");
+    let table = ptr(0xb0);
+    assert_eq!(read_u32(s, 0xb8), 0x103);
+    for (i, count) in [4, 1, 1, 1, 1].into_iter().enumerate() {
+        let header = table + i * 16;
+        assert_eq!(read_u16(s, header + 8), count);
+        assert_eq!(read_u16(s, header + 10), count);
+        let start = ptr(header);
+        match i {
+            0 => assert_eq!(
+                [0, 4, 8, 12].map(|j| read_f32(s, start + j)),
+                [8., 0., 0., 0.]
+            ),
+            1..=3 => assert_eq!(read_u32(s, start), 1 << 16),
+            _ => {
+                assert_eq!(
+                    [0, 4, 8, 16, 20, 24].map(|j| read_f32(s, start + j)),
+                    [0., 0., 0., 1., 1., 0.]
+                );
+                assert_eq!([32, 52, 72].map(|j| read_f32(s, start + j)), [1.; 3]);
+            }
+        }
+    }
+}
