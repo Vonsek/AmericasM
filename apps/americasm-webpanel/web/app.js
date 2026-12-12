@@ -6,10 +6,13 @@
 (function () {
   const state = {
     authenticated: false,
+    username: "",
+    role: "viewer",
     activeView: "dashboard",
     players: [],
     resources: [],
     bans: [],
+    admins: [],
     whitelistOnly: false,
     whitelistIds: [],
     switches: null,
@@ -31,6 +34,7 @@
     logsSinceSeq: 0,
     logsPaused: false,
     logsLevel: "ALL",
+    logsResource: "",
     consoleHistory: [],
     consoleHistoryIdx: -1,
     pollTimer: null,
@@ -278,9 +282,38 @@
     return toggle;
   }
 
+  const roles = ["viewer", "moderator", "admin", "superadmin"];
+  const viewRoles = {
+    bans: "moderator",
+    presets: "admin",
+    whitelist: "admin",
+    console: "admin",
+    switches: "admin",
+    audit: "admin",
+    admins: "superadmin",
+  };
+
+  function can(role) {
+    return state.authenticated && roles.indexOf(state.role) >= roles.indexOf(role);
+  }
+
+  function reportFailure(error) {
+    if (error.message !== "unauthorized" && state.authenticated) {
+      showToast(error.message || "Panel request failed.", true);
+    }
+  }
+
   async function apiFetch(path, options) {
     const opts = Object.assign({ credentials: "same-origin", cache: "no-store" }, options || {});
-    const resp = await fetch(path, opts);
+    let resp;
+    try {
+      resp = await fetch(path, opts);
+    } catch (error) {
+      if (path === "/api/login") {
+        throw error;
+      }
+      return { status: 0, ok: false, data: { error: "Panel connection lost. Refresh to retry." } };
+    }
     let data = null;
     try {
       data = await resp.json();
@@ -289,12 +322,20 @@
     }
     if (resp.status === 401 && path !== "/api/login") {
       enterLoginScreen("Your session expired. Sign in again.");
-      throw new Error("unauthorized");
+      return { status: 401, ok: false, data: null };
     }
     return { status: resp.status, ok: resp.ok, data: data };
   }
 
   function enterLoginScreen(errMsg) {
+    if (state.authenticated) {
+      // Discard the DOM, cached audit, token fields and any pending callbacks before
+      // letting another account use this browser.
+      byId("app-shell").classList.add("hidden");
+      byId("action-modal").classList.add("hidden");
+      window.location.reload();
+      return;
+    }
     state.authenticated = false;
     if (state.pollTimer) {
       window.clearInterval(state.pollTimer);
@@ -313,22 +354,77 @@
   }
 
   function enterAppShell(sessionInfo) {
+    if (!sessionInfo || sessionInfo.authenticated !== true || !sessionInfo.username ||
+        !roles.includes(sessionInfo.role)) {
+      enterLoginScreen("Could not verify the account. Sign in again.");
+      return;
+    }
     state.authenticated = true;
+    state.username = sessionInfo.username;
+    state.role = sessionInfo.role;
     byId("login-screen").classList.add("hidden");
     byId("app-shell").classList.remove("hidden");
     if (sessionInfo && sessionInfo.api_url) {
       byId("info-api-url").textContent = String(sessionInfo.api_url);
     }
+    const roleBadge = byId("session-role-badge");
+    if (roleBadge) {
+      roleBadge.textContent = state.username + " · " + state.role;
+      roleBadge.className =
+        "badge sec-badge " +
+        (state.role === "superadmin"
+          ? "badge-ok"
+          : state.role === "admin"
+            ? "badge-info"
+            : state.role === "moderator"
+              ? "badge-warn"
+              : "badge-muted");
+    }
+    document.querySelectorAll(".nav-btn").forEach(function (btn) {
+      const required = viewRoles[btn.dataset.view] || "viewer";
+      btn.classList.toggle("hidden", !can(required));
+      if (btn.dataset.view === "console" && !can("superadmin")) {
+        btn.textContent = "Live Logs";
+      }
+    });
+    byId("announce-form").closest(".card").classList.toggle("hidden", !can("moderator"));
+    byId("loading-screen-card").classList.toggle("hidden", !can("admin"));
+    byId("console-form").closest(".card").classList.toggle("hidden", !can("superadmin"));
     refreshAll();
-    loadLoadingScreen();
+    if (can("admin")) {
+      loadLoadingScreen();
+    }
     if (!state.pollTimer) {
       state.pollTimer = window.setInterval(refreshLive, 2500);
     }
   }
 
   function switchView(viewName) {
+    if (!can(viewRoles[viewName] || "viewer")) {
+      return;
+    }
     state.activeView = viewName;
-    const views = ["dashboard", "presets", "players", "resources", "resmon", "bans", "whitelist", "console", "switches", "audit"];
+    const sidebar = document.querySelector(".sidebar");
+    const mobileBtn = byId("mobile-nav-toggle");
+    if (sidebar && sidebar.classList.contains("open")) {
+      sidebar.classList.remove("open");
+      if (mobileBtn) {
+        mobileBtn.setAttribute("aria-expanded", "false");
+      }
+    }
+    const views = [
+      "dashboard",
+      "presets",
+      "players",
+      "resources",
+      "resmon",
+      "bans",
+      "whitelist",
+      "console",
+      "switches",
+      "admins",
+      "audit",
+    ];
     for (const v of views) {
       const el = byId("view-" + v);
       if (el) {
@@ -360,6 +456,8 @@
       loadBans();
     } else if (viewName === "whitelist") {
       loadWhitelist();
+    } else if (viewName === "admins") {
+      loadAdmins();
     } else if (viewName === "switches") {
       loadSwitches();
     } else if (viewName === "audit") {
@@ -367,7 +465,7 @@
       loadMasterlist();
     } else if (viewName === "console") {
       loadLogs();
-      byId("console-input").focus();
+      if (can("superadmin")) byId("console-input").focus();
     }
   }
 
@@ -518,7 +616,9 @@
         state.world = Object.assign({}, state.world, res.data);
         renderWorldControls();
       }
-    } catch (_) {}
+    } catch (error) {
+      reportFailure(error);
+    }
   }
 
   async function applyWorldControls() {
@@ -697,6 +797,15 @@
         openActionModal("bucket", p);
       });
 
+      const warnBtn = document.createElement("button");
+      warnBtn.type = "button";
+      warnBtn.className = "btn btn-sm";
+      warnBtn.textContent = "Warn";
+      warnBtn.dataset.focusKey = rowKey + "warn";
+      warnBtn.addEventListener("click", function () {
+        openActionModal("warn", p);
+      });
+
       const kickBtn = document.createElement("button");
       kickBtn.type = "button";
       kickBtn.className = "btn btn-warn btn-sm";
@@ -715,12 +824,15 @@
         openActionModal("ban", p);
       });
 
-      grp.appendChild(moneyBtn);
-      grp.appendChild(freezeBtn);
-      grp.appendChild(bucketBtn);
-      grp.appendChild(kickBtn);
-      grp.appendChild(banBtn);
-      tdAct.appendChild(grp);
+      if (can("superadmin")) {
+        grp.append(moneyBtn, freezeBtn, bucketBtn);
+      }
+      if (can("moderator")) {
+        grp.append(warnBtn, kickBtn, banBtn);
+        tdAct.appendChild(grp);
+      } else {
+        tdAct.textContent = "Read only";
+      }
       tr.appendChild(tdAct);
 
       rows.push(tr);
@@ -829,9 +941,12 @@
         resourceAction(r.name, "restart", restartBtn);
       });
 
-      grp.appendChild(toggle);
-      grp.appendChild(restartBtn);
-      tdAct.appendChild(grp);
+      if (can("admin")) {
+        grp.append(toggle, restartBtn);
+        tdAct.appendChild(grp);
+      } else {
+        tdAct.textContent = "Read only";
+      }
       tr.appendChild(tdAct);
 
       rows.push(tr);
@@ -844,9 +959,9 @@
     if (!Array.isArray(state.audit) || state.audit.length === 0) {
       const tr = document.createElement("tr");
       const td = document.createElement("td");
-      td.colSpan = 5;
+      td.colSpan = 6;
       td.className = "empty";
-      td.textContent = "No audit receipts recorded yet.";
+      td.textContent = "No audit receipts matching filter.";
       tr.appendChild(td);
       tbody.replaceChildren(tr);
       return;
@@ -865,9 +980,19 @@
       tdActor.textContent = String(entry.actor || "system");
       tr.appendChild(tdActor);
 
+      const tdRole = document.createElement("td");
+      const roleStr = String(entry.role || "admin");
+      tdRole.appendChild(makeBadge(roleStr, roleStr === "superadmin" ? "badge-ok" : "badge-muted"));
+      tr.appendChild(tdRole);
+
       const tdAction = document.createElement("td");
       const act = String(entry.action || "event");
-      const variant = act === "ban" ? "badge-danger" : act === "kick" ? "badge-warn" : "badge-info";
+      const variant =
+        act === "ban" || act === "rbac_denied"
+          ? "badge-danger"
+          : act === "kick" || act === "warn"
+            ? "badge-warn"
+            : "badge-info";
       tdAction.appendChild(makeBadge(act, variant));
       tr.appendChild(tdAction);
 
@@ -883,6 +1008,102 @@
       rows.push(tr);
     }
     tbody.replaceChildren.apply(tbody, rows);
+  }
+
+  function renderAdmins() {
+    const tbody = byId("admins-tbody");
+    if (!tbody) {
+      return;
+    }
+    if (!Array.isArray(state.admins) || state.admins.length === 0) {
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = 5;
+      td.className = "empty";
+      td.textContent = "No admin accounts available (requires superadmin).";
+      tr.appendChild(td);
+      tbody.replaceChildren(tr);
+      return;
+    }
+    const rows = [];
+    for (const acc of state.admins) {
+      const tr = document.createElement("tr");
+
+      const tdUser = document.createElement("td");
+      tdUser.className = "mono";
+      tdUser.textContent = String(acc.username || "");
+      tr.appendChild(tdUser);
+
+      const tdRole = document.createElement("td");
+      const roleStr = String(acc.role || "viewer");
+      const rVar =
+        roleStr === "superadmin"
+          ? "badge-ok"
+          : roleStr === "admin"
+            ? "badge-info"
+            : roleStr === "moderator"
+              ? "badge-warn"
+              : "badge-muted";
+      tdRole.appendChild(makeBadge(roleStr, rVar));
+      tr.appendChild(tdRole);
+
+      const tdType = document.createElement("td");
+      tdType.textContent = acc.builtin ? "Built-in Owner" : "Managed Staff";
+      tr.appendChild(tdType);
+
+      const tdCreated = document.createElement("td");
+      tdCreated.className = "mono";
+      tdCreated.textContent = acc.created_unix_secs ? formatTimestamp(acc.created_unix_secs) : "—";
+      tr.appendChild(tdCreated);
+
+      const tdAct = document.createElement("td");
+      if (!acc.builtin) {
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "btn btn-danger btn-sm";
+        delBtn.textContent = "Delete";
+        delBtn.addEventListener("click", async function () {
+          delBtn.disabled = true;
+          try {
+            const res = await apiFetch("/api/admins/delete", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ username: String(acc.username) }),
+            });
+            if (res.ok) {
+              showToast("Deleted admin account " + acc.username, false);
+              loadAdmins();
+            } else {
+              showToast("Delete failed: " + String((res.data && res.data.error) || res.status), true);
+            }
+          } finally {
+            delBtn.disabled = false;
+          }
+        });
+        tdAct.appendChild(delBtn);
+      } else {
+        tdAct.className = "muted";
+        tdAct.textContent = "Protected";
+      }
+      tr.appendChild(tdAct);
+      rows.push(tr);
+    }
+    tbody.replaceChildren.apply(tbody, rows);
+  }
+
+  async function loadAdmins() {
+    if (state.role !== "superadmin") {
+      return;
+    }
+    try {
+      const res = await apiFetch("/api/admins");
+      if (res.ok && Array.isArray(res.data)) {
+        state.admins = res.data;
+        renderAdmins();
+      }
+    } catch (error) {
+      reportFailure(error);
+    }
   }
 
   function renderMasterlist(info) {
@@ -929,6 +1150,19 @@
     const labelEl = byId("modal-field-label");
     const input = byId("modal-reason");
     const confirmBtn = byId("modal-confirm");
+    const durWrap = byId("modal-duration-wrap");
+    const durSel = byId("modal-duration");
+
+    if (durWrap) {
+      if (kind === "ban") {
+        durWrap.classList.remove("hidden");
+        if (durSel) {
+          durSel.value = "15";
+        }
+      } else {
+        durWrap.classList.add("hidden");
+      }
+    }
 
     byId("modal-desc").textContent =
       "Target: " + String(player.nickname || "Player") + " (#" + String(player.id) + " · " + String(player.identity_id || "unknown") + ")";
@@ -940,6 +1174,13 @@
       input.value = "Rule violation";
       confirmBtn.textContent = "Confirm Ban";
       confirmBtn.className = "btn btn-danger";
+    } else if (kind === "warn") {
+      titleEl.textContent = "Warn Player #" + String(player.id);
+      labelEl.textContent = "Warning Message (delivered in-game & logged)";
+      input.type = "text";
+      input.value = "Please follow server rules";
+      confirmBtn.textContent = "Send Warning";
+      confirmBtn.className = "btn btn-warn";
     } else if (kind === "kick") {
       titleEl.textContent = "Kick Player #" + String(player.id);
       labelEl.textContent = "Kick Reason";
@@ -1059,13 +1300,25 @@
   }
 
   async function loadAudit() {
+    if (!can("admin")) return;
     try {
-      const res = await apiFetch("/api/audit");
+      const q = (byId("audit-search") && byId("audit-search").value.trim()) || "";
+      const act = (byId("audit-action-filter") && byId("audit-action-filter").value) || "all";
+      const params = ["limit=100"];
+      if (q) {
+        params.push("q=" + encodeURIComponent(q));
+      }
+      if (act && act !== "all") {
+        params.push("action=" + encodeURIComponent(act));
+      }
+      const res = await apiFetch("/api/audit?" + params.join("&"));
       if (res.ok && Array.isArray(res.data)) {
         state.audit = res.data;
         renderAudit();
       }
-    } catch (_) {}
+    } catch (error) {
+      reportFailure(error);
+    }
   }
 
   async function loadMasterlist() {
@@ -1074,7 +1327,9 @@
       if (res.ok && res.data) {
         renderMasterlist(res.data);
       }
-    } catch (_) {}
+    } catch (error) {
+      reportFailure(error);
+    }
   }
 
   function renderBans() {
@@ -1230,7 +1485,9 @@
         state.whitelistIds = Array.isArray(list) ? list.map(String) : [];
         renderWhitelist();
       }
-    } catch (_) {}
+    } catch (error) {
+      reportFailure(error);
+    }
   }
 
   async function mutateWhitelist(payload, btn, okMsg) {
@@ -1281,7 +1538,9 @@
             : [];
         renderBans();
       }
-    } catch (_) {}
+    } catch (error) {
+      reportFailure(error);
+    }
   }
 
   async function unbanTarget(target, btn) {
@@ -1423,7 +1682,9 @@
         state.switches = null;
         renderSwitches();
       }
-    } catch (_) {}
+    } catch (error) {
+      reportFailure(error);
+    }
   }
 
   async function updateSwitchesPatch(patch, btn, label) {
@@ -1500,7 +1761,9 @@
       if (state.activeView === "console" && !state.logsPaused) {
         loadLogs();
       }
-    } catch (_) {}
+    } catch (error) {
+      reportFailure(error);
+    }
   }
 
   function renderResmon() {
@@ -1625,7 +1888,9 @@
         state.resmon = res.data;
         renderResmon();
       }
-    } catch (_) {}
+    } catch (error) {
+      reportFailure(error);
+    }
   }
 
   function renderLiveLogs() {
@@ -1634,8 +1899,19 @@
       return;
     }
     const lvlFilter = state.logsLevel || "ALL";
+    const resFilter = (state.logsResource || "").trim().toLowerCase();
     const filtered = state.logs.filter(function (entry) {
-      return lvlFilter === "ALL" || String(entry.level || "").toUpperCase() === lvlFilter;
+      const lvlOk = lvlFilter === "ALL" || String(entry.level || "").toUpperCase() === lvlFilter;
+      if (!lvlOk) {
+        return false;
+      }
+      if (!resFilter) {
+        return true;
+      }
+      return (
+        String(entry.target || "").toLowerCase().includes(resFilter) ||
+        String(entry.message || "").toLowerCase().includes(resFilter)
+      );
     });
     if (filtered.length === 0) {
       const empty = document.createElement("div");
@@ -1680,26 +1956,27 @@
           renderLiveLogs();
         }
       }
-    } catch (_) {}
+    } catch (error) {
+      reportFailure(error);
+    }
   }
 
   async function refreshAll() {
     await refreshLive();
-    await Promise.all([
-      loadWorld(),
-      loadAudit(),
-      loadMasterlist(),
-      loadBans(),
-      loadWhitelist(),
-      loadSwitches(),
-      loadResmon(),
-      loadLogs(),
-    ]);
+    if (!state.authenticated) return;
+    if (can("moderator") && state.activeView === "bans") await loadBans();
+    if (can("admin")) {
+      await Promise.all([loadWorld(), loadSwitches(), loadMasterlist()]);
+      if (state.activeView === "whitelist") await loadWhitelist();
+      if (state.activeView === "audit") await loadAudit();
+    }
+    if (state.activeView === "admins" && can("superadmin")) await loadAdmins();
   }
 
   // Wire up DOM events (strict CSP: zero inline handlers).
   byId("login-form").addEventListener("submit", async function (ev) {
     ev.preventDefault();
+    const userInput = byId("login-username");
     const tokenInput = byId("login-token");
     const errEl = byId("login-error");
     const submitBtn = byId("login-submit");
@@ -1707,10 +1984,14 @@
     submitBtn.disabled = true;
     submitBtn.textContent = "Signing in...";
     try {
+      const payload = { token: tokenInput.value };
+      if (userInput && userInput.value.trim()) {
+        payload.username = userInput.value.trim();
+      }
       const res = await apiFetch("/api/login", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ token: tokenInput.value }),
+        body: JSON.stringify(payload),
       });
       if (res.ok) {
         tokenInput.value = "";
@@ -1738,8 +2019,15 @@
 
   byId("logout-btn").addEventListener("click", async function () {
     try {
-      await apiFetch("/api/logout", { method: "POST" });
-    } catch (_) {}
+      const result = await apiFetch("/api/logout", { method: "POST" });
+      if (!result.ok) {
+        showToast("Sign out failed. Retry before leaving the panel.", true);
+        return;
+      }
+    } catch (error) {
+      reportFailure(error);
+      return;
+    }
     enterLoginScreen("");
   });
 
@@ -1755,6 +2043,57 @@
   byId("refresh-whitelist-btn").addEventListener("click", loadWhitelist);
   byId("refresh-switches-btn").addEventListener("click", loadSwitches);
   byId("refresh-resmon-btn").addEventListener("click", loadResmon);
+
+  const mobileNavBtn = byId("mobile-nav-toggle");
+  if (mobileNavBtn) {
+    mobileNavBtn.addEventListener("click", function () {
+      const sidebar = document.querySelector(".sidebar");
+      if (!sidebar) {
+        return;
+      }
+      const isOpen = sidebar.classList.toggle("open");
+      mobileNavBtn.setAttribute("aria-expanded", isOpen ? "true" : "false");
+    });
+  }
+
+  if (byId("audit-search")) {
+    byId("audit-action-filter").addEventListener("change", loadAudit);
+    byId("audit-search").addEventListener("keydown", function (ev) {
+      if (ev.key === "Enter") {
+        loadAudit();
+      }
+    });
+  }
+
+  if (byId("logs-resource-filter")) {
+    byId("logs-resource-filter").addEventListener("input", function (ev) {
+      state.logsResource = String(ev.target.value || "");
+      renderLiveLogs();
+    });
+  }
+
+  if (byId("admin-upsert-form")) {
+    byId("refresh-admins-btn").addEventListener("click", loadAdmins);
+    byId("admin-upsert-form").addEventListener("submit", async function (ev) {
+      ev.preventDefault();
+      const username = byId("admin-username").value.trim();
+      const role = byId("admin-role").value;
+      const token = byId("admin-token").value;
+      const res = await apiFetch("/api/admins", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username: username, role: role, token: token }),
+      });
+      if (res.ok) {
+        byId("admin-username").value = "";
+        byId("admin-token").value = "";
+        showToast("Saved admin account " + username + " (" + role + ").", false);
+        loadAdmins();
+      } else {
+        showToast("Admin save failed: " + String((res.data && res.data.error) || res.status), true);
+      }
+    });
+  }
   byId("resmon-sort").addEventListener("change", function (ev) {
     state.resmonSort = String(ev.target.value || "avg_us");
     renderResmon();
@@ -2135,24 +2474,43 @@
       return;
     }
 
-    const endpoint = pending.kind === "ban" ? "/api/ban" : "/api/kick";
+    const endpoint =
+      pending.kind === "ban"
+        ? "/api/ban"
+        : pending.kind === "warn"
+          ? "/api/warn"
+          : "/api/kick";
+    const bodyObj = { player_id: pid, reason: rawVal };
+    if (pending.kind === "ban") {
+      const duration = byId("modal-duration").value;
+      if (!["0", "15", "60", "360", "1440", "10080", "43200"].includes(duration)) {
+        showToast("Choose a ban duration.", true);
+        return;
+      }
+      if (duration !== "0") {
+        bodyObj.minutes = Number(duration);
+      }
+    }
     confirmBtn.disabled = true;
     try {
       const res = await apiFetch(endpoint, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ player_id: pid, reason: rawVal }),
+        body: JSON.stringify(bodyObj),
       });
       if (res.ok) {
-        showToast(
-          (pending.kind === "ban" ? "Banned #" : "Kicked #") + pid + " (" + rawVal + ")",
-          false
-        );
+        const verb =
+          pending.kind === "ban"
+            ? "Banned #"
+            : pending.kind === "warn"
+              ? "Warned #"
+              : "Kicked #";
+        showToast(verb + pid + " (" + rawVal + ")", false);
         closeActionModal();
         refreshAll();
       } else {
         showToast(
-          (pending.kind === "ban" ? "Ban" : "Kick") + " failed: " + String((res.data && res.data.error) || res.status),
+          pending.kind + " failed: " + String((res.data && res.data.error) || res.status),
           true
         );
       }
@@ -2174,7 +2532,10 @@
         enterAppShell(info);
         return;
       }
-    } catch (_) {}
+    } catch (error) {
+      enterLoginScreen("Unable to check the session. Sign in again.");
+      return;
+    }
     enterLoginScreen("");
   })();
 })();
