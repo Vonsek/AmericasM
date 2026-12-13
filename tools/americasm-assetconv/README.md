@@ -57,6 +57,26 @@ This command bakes static transforms into one ZDR and ZTYP per tile. The pack sh
 
 Use `--shared-materials KEYS.tsv` for tile jobs that share prebuilt pools. In this mode the dictionary column holds pipe-separated catalog identifiers in search order. Supply one tab-separated row per binding with a lowercase dictionary identifier, texture name, 16 hexadecimal digits for the nonzero asset key and a cutout flag (0 or 1). The same key must always use the same coverage. For example, two dictionaries can resolve the same texture name to different assets. Missing bindings stop the job. The output contains geometry and archetypes only. Mount and verify the referenced pools separately. Prepare their mipmaps before linking. This option is incompatible with `--stream-materials`.
 
+### Add lights to static scenery
+
+Pass `--lights LIGHTS.tsv` to `pack` with either embedded or shared materials. Without this option, the converter produces the same unlit tile definitions. The manifest contains tab-separated rows, with no header. Empty lines and lines beginning with `#` are ignored. The following example assumes that a tile called `hall` contains all three centers inside its bounding box.
+
+```text
+hall	2	1	3	255	200	150	10	12	0xffffff	point
+hall	3	1	4	255	220	190	22	15	0xf8003f	spot	0	0	-1	20	40
+hall	5	2	3	210	225	255	12	8	0xffffff	capsule	1	0	0	0	-1	0	2
+```
+
+Each row starts with a tile name, local XYZ in metres, three RGB bytes, positive intensity, positive radius, and an unsigned 24-bit hour mask. The mask accepts decimal or `0x` hexadecimal values. Bit zero denotes midnight, bit 23 denotes 23:00, and `0xffffff` enables all hours. After those ten fields, choose a shape.
+
+- `point` needs no further fields.
+- `spot` takes direction XYZ followed by inner and outer cone angles in degrees. The outer angle must be positive and at most 90 degrees. The inner angle must lie between zero and the outer angle.
+- `capsule` takes direction XYZ, perpendicular tangent XYZ and positive length in metres.
+
+Axes are tile-local and must be nonzero. The writer normalizes them. Each tile accepts up to 1,560 lights per block. Unknown tiles, invalid shapes or positions outside the tile fail before output. Keep the manifest under 32 MiB. The output attaches a static light extension to the tile's ZTYP. It adds no lamp meshes, collision or animated bone bindings. Check actual illumination and frame times on the target client.
+
+### Prepare materials and meshes
+
 Add `--stream-materials` to prepare small diffuse images for the texture streamer and mark cutouts from their alpha coverage. Add `--merge-static` to combine compatible opaque or cutout surfaces inside a tile. The converter keeps the material, vertex attributes and triangles, and splits batches at position precision and index limits. Compare `input_meshes` and `output_meshes` in the report. Use separate tiles for geometry that should stream independently.
 
 Use `--distant-textures` when repeating textures lose detail or turn black on distant scenery. The flag sets a minimum UV0 streaming area for each transformed mesh. A merged batch uses the highest floor among its members, so gaps between copies do not raise their demand. Floors are 256 m^2 for geometry up to 5 m across, 1,600 m^2 above 5 m, 6,400 m^2 above 22 m and 23,500 m^2 above 85 m or 35 m in height. Larger measured ratios are preserved. Other UV channels, vertices, draw distance and image data remain unchanged. The defaults use measured ratios alone. These empirical floors can increase video memory use. Test distant and near views on the intended hardware before enabling them across a whole map.

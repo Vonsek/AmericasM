@@ -6,7 +6,7 @@ use crate::{
     model::{
         Aabb, TextureDemand,
         drawable::write_static_materials,
-        ztyp::{ZtypCloneSpec, ZtypDocument, build_synthetic_ztyp},
+        ztyp::{ZtypCloneSpec, ZtypDocument, lights::build_lit_ztyp},
     },
     placement::Transform,
     rsc7::Resource,
@@ -250,7 +250,7 @@ pub fn pack_with_options(
     out: &Path,
     options: PackOptions,
 ) -> Result<String> {
-    pack_inner(name, manifest, out, options, None)
+    pack_scene(name, manifest, out, options, None, None)
 }
 
 /// Resolve the manifest's dictionary column through a prebuilt texture catalog.
@@ -262,20 +262,23 @@ pub fn pack_linked(
     options: PackOptions,
     materials: &Path,
 ) -> Result<String> {
-    if options.stream_materials {
-        return Err("shared materials must already be prepared for streaming".into());
-    }
-    let table = SharedMaterials::read(materials)?;
-    pack_inner(name, manifest, out, options, Some(&table))
+    pack_scene(name, manifest, out, options, Some(materials), None)
 }
 
-fn pack_inner(
+/// Pack scenery with optional shared materials and tile-local light instances.
+pub fn pack_scene(
     name: &str,
     manifest: &Path,
     out: &Path,
     options: PackOptions,
-    shared: Option<&SharedMaterials>,
+    materials: Option<&Path>,
+    lights: Option<&Path>,
 ) -> Result<String> {
+    if materials.is_some() && options.stream_materials {
+        return Err("shared materials must already be prepared for streaming".into());
+    }
+    let table = materials.map(SharedMaterials::read).transpose()?;
+    let shared = table.as_ref();
     let PackOptions {
         uv_policy,
         stream_materials,
@@ -302,6 +305,13 @@ fn pack_inner(
     }
     if groups.is_empty() {
         return Err("no placements".into());
+    }
+    let lighting = lights
+        .map(super::lighting::read)
+        .transpose()?
+        .unwrap_or_default();
+    if let Some(name) = lighting.keys().find(|k| !groups.contains_key(k.as_str())) {
+        return Err(format!("unknown light tile {name}").into());
     }
     let mut catalog = Catalog {
         shared,
@@ -371,7 +381,8 @@ fn pack_inner(
         let mut spec = ZtypCloneSpec::for_prop(*tile_name);
         spec.bounds = Some(bounds);
         spec.lod_dist = Some(distance);
-        let ztyp = build_synthetic_ztyp(&spec)?;
+        let layer = lighting.get(*tile_name).map_or(&[][..], Vec::as_slice);
+        let ztyp = build_lit_ztyp(&spec, layer).map_err(|e| format!("tile {tile_name}: {e}"))?;
         let doc = ZtypDocument::parse_rsc8(&ztyp)?;
         let [arch] = doc.archetypes.as_slice() else {
             return Err("missing tile archetype".into());
@@ -390,8 +401,13 @@ fn pack_inner(
     for (file, bytes) in output {
         fs::File::create_new(out.join(file))?.write_all(&bytes)?;
     }
+    let suffix = if lights.is_some() {
+        format!(" lights={}", lighting.values().map(Vec::len).sum::<usize>())
+    } else {
+        String::new()
+    };
     Ok(format!(
-        "placements={instances} tiles={} triangles={triangles} textures={} auxiliary_samplers_unbound={unbound} repaired_uvs={} input_meshes={original_meshes} output_meshes={written_meshes}",
+        "placements={instances} tiles={} triangles={triangles} textures={} auxiliary_samplers_unbound={unbound} repaired_uvs={} input_meshes={original_meshes} output_meshes={written_meshes}{suffix}",
         groups.len(),
         catalog.images.len(),
         catalog.repaired_uvs
