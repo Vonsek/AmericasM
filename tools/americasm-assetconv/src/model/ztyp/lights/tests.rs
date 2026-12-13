@@ -129,3 +129,44 @@ fn empty_is_unchanged_and_invalid_lights_are_rejected() {
     }
     assert!(build_lit_ztyp(&def, &[LAMP; 1561]).is_err());
 }
+
+#[test]
+fn capsule_keeps_its_axis_tangent_and_length() {
+    let light = |direction, tangent, length| StaticLight {
+        shape: Shape::Capsule {
+            direction,
+            tangent,
+            length,
+        },
+        ..LAMP
+    };
+    let dir = [0., 0., 2.];
+    let tangent = [0., -3., 0.];
+    let raw = build_lit_ztyp(&prop(), &[light(dir, tangent, 21.)]).unwrap();
+    let meta = ZtypDocument::parse_rsc8(&raw).unwrap();
+    let sys = Rsc8Container::from_rsc8_bytes(&raw).unwrap().sys;
+    let a = meta
+        .blocks
+        .iter()
+        .find(|b| b.struct_hash == 0xf54b_227b)
+        .unwrap()
+        .sys_offset;
+    assert_eq!(sys[a + 657], 4);
+    assert_eq!(super::super::read_vec3(&sys, a + 416), [0., 0., 1.]);
+    assert_eq!(super::super::read_vec3(&sys, a + 428), [0., -1., 0.]);
+    assert_eq!(super::super::read_vec3(&sys, a + 476), [21., 0., 0.]);
+    assert_eq!(
+        (read_f32(&sys, a + 440), read_f32(&sys, a + 444)),
+        (10., 25.)
+    );
+    for bad in [
+        light(dir, tangent, 0.),
+        light(dir, tangent, f32::NAN),
+        light(dir, dir, 1.),
+        light([0.; 3], tangent, 1.),
+        light(dir, [0.; 3], 1.),
+        light(dir, [f32::INFINITY, 0., 0.], 1.),
+    ] {
+        assert!(build_lit_ztyp(&prop(), &[bad]).is_err());
+    }
+}
