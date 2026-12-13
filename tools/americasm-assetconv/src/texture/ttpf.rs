@@ -32,8 +32,8 @@ pub const DEFAULT_CHUNK_VIRTUAL_BYTES: usize = 256 * 1024;
 
 const RDS5_MAGIC: &[u8; 4] = b"RDS5";
 const ETPF_MAGIC: &[u8; 4] = b"ETPF";
-const ETPF_VERSION_FLAGS: u32 = 0x027A;
-const RDS5_VSPACE_TOP_BYTE: u64 = 0x16u64 << 56;
+pub(super) const ETPF_VERSION_FLAGS: u32 = 0x027A;
+pub(super) const RDS5_VSPACE_TOP_BYTE: u64 = 0x16u64 << 56;
 
 /// Compression codec for an `RDS5` chunk.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -204,6 +204,12 @@ pub struct EtpfRecord {
 }
 
 impl EtpfRecord {
+    pub(super) fn matches_streaming_layout(self, layout: &SurfaceLayout) -> bool {
+        let reads = MipReads::for_layout(layout);
+        (self.mode, self.non_tail, self.c_high, self.aux_d)
+            == (reads.mode, reads.separate, reads.high, reads.aux)
+    }
+
     pub fn total_mips(self) -> u32 {
         u32::from(self.mips_packed) + u32::from(self.non_tail)
     }
@@ -293,6 +299,10 @@ pub struct TtpfPool {
 }
 
 impl TtpfPool {
+    pub(super) fn as_bytes(&self) -> &[u8] {
+        &self.raw_bytes
+    }
+
     /// Recover the original pool allocation after verification.
     pub fn into_bytes(self) -> Vec<u8> {
         self.raw_bytes
@@ -679,9 +689,7 @@ impl TtpfPoolBuilder {
         self.textures.sort_by_key(|t| t.key);
 
         let tex_count = self.textures.len();
-        // ETPF index payload: 16B header + 16B * count records + 8B * count keys.
-        let etpf_unaligned_size = 16 + tex_count * 16 + tex_count * 8;
-        let etpf_virt_size = align_up(etpf_unaligned_size, 4096).max(4096);
+        let etpf_virt_size = Self::index_size(tex_count);
 
         // Tile every texture and concatenate into the virtual texture data stream.
         let mut virt_cursor = etpf_virt_size as u64;
@@ -723,6 +731,24 @@ impl TtpfPoolBuilder {
             virt_cursor += padded_len as u64;
         }
 
+        Self::encode_tiled(&records, &keys, &tiled_data, options)
+    }
+
+    pub(super) fn index_size(count: usize) -> usize {
+        // 16B header, then 16B descriptor and 8B key per texture.
+        align_up(16 + count * 24, 4096)
+    }
+
+    // Both new textures and moved pages use the same chunk table and sentinel.
+    pub(super) fn encode_tiled(
+        records: &[EtpfRecord],
+        keys: &[u64],
+        tiled_data: &[u8],
+        options: TtpfWriteOptions,
+    ) -> Result<Vec<u8>, TextureError> {
+        let tex_count = records.len();
+        let etpf_virt_size = Self::index_size(tex_count);
+        let virt_cursor = (etpf_virt_size + tiled_data.len()) as u64;
         // Build ETPF index buffer (chunk 0, raw).
         let mut etpf_buf = vec![0u8; etpf_virt_size];
         etpf_buf[0..4].copy_from_slice(ETPF_MAGIC);

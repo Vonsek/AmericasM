@@ -63,6 +63,26 @@ Use `--distant-textures` when repeating textures lose detail or turn black on di
 
 By default a non-finite UV rejects the pack. For a visual survey, append `--repair-uv` to project just those UV pairs onto the dominant local plane at one repeat per eight units. The report counts replacements per instance. This is an approximation. Finite UV pairs are unchanged, and invalid positions, normals and tangents still reject the job.
 
+## Select HD textures for smaller pools
+
+Use `repack-pools` on raw TTPF files previously written by this converter. Start with `--check` to build and verify each output in memory. Use a new directory to save the same pools and a new `keys.tsv` lookup table.
+
+```text
+americasm-assetconv repack-pools scenery selection.tsv --check
+americasm-assetconv repack-pools scenery selection.tsv NEW_DIRECTORY [--max-bytes N]
+```
+
+List every required material key once in a UTF-8 table. Separate a 16-digit lowercase hexadecimal key and a relative pool path with one tab. Resolve the paths relative to the table. Use only trusted local manifests. Empty lines and lines beginning with `#` are ignored.
+
+```text
+00000000000000ab	terrain/ground.ttpf
+00000000000000cd	walls/buildings.ttpf
+```
+
+The selection can span several pools. The tool batches by source path and key, sorts each output by key and relocates its pages. It checks the stored format, streaming descriptors, tiled bytes and decoded mip levels. It rejects missing or duplicated selections, compressed or irregular layouts, and any single texture too large for the chosen limit. Source files stay unchanged.
+
+The input limit is 32 MiB for the table and 256 MiB per source. Each output includes the container and index in its 64 MiB limit. Use `--max-bytes` to lower that limit. Keep the table, inputs and outputs out of version control. The caller must include all materials used by the target scene and register the replacement pools only once. Check total transfer, cache, registration and runtime limits separately.
+
 ## Static collision
 
 Run `americasm-assetconv bounds MANIFEST.tsv NEW_DIRECTORY` locally. Keep the input list, source assets and output directory outside version control. The UTF-8 manifest uses tabs and has no header. Empty lines and lines beginning with `#` are ignored. Each row has 17 fields in this order.
