@@ -62,14 +62,21 @@ pub enum TextureError {
     Io(std::io::Error),
 }
 
-/// Compute a deterministic RAGE9 64-bit custom texture asset key:
-/// `murmur3_x64_128(lowercase("<pack_name>/<texture_name>"), seed=0).low64`.
+/// Keep the final slash as the boundary for existing pools. When it cannot
+/// identify the boundary, prefix the byte length in a domain that an ordinary
+/// resource name cannot use (NUL terminates the source string).
+pub(crate) fn texture_identity(pack_name: &str, texture_name: &str) -> String {
+    if texture_name.contains('/') || pack_name.starts_with('/') || pack_name.ends_with('/') {
+        format!("\0{}:{pack_name}{texture_name}", pack_name.len())
+    } else {
+        format!("{pack_name}/{texture_name}")
+    }
+}
+
+/// Compute the low 64 bits of Murmur3 over the ASCII-folded texture identity.
 pub fn custom_texture_key(pack_name: &str, texture_name: &str) -> u64 {
-    let combined = format!(
-        "{}/{}",
-        pack_name.trim_matches('/').to_ascii_lowercase(),
-        texture_name.trim_matches('/').to_ascii_lowercase()
-    );
+    let mut combined = texture_identity(pack_name, texture_name);
+    combined.make_ascii_lowercase();
     murmur3_x64_128_lo(combined.as_bytes(), 0)
 }
 
