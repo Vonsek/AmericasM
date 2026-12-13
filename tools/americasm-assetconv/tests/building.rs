@@ -593,6 +593,87 @@ fn preserves_legacy_explicit_alpha_and_bgra_bytes_in_the_pool() {
 }
 
 #[test]
+fn scoped_texture_keys_keep_legacy_names_and_separate_slashes() {
+    use americasm_assetconv::{codec::murmur3::murmur3_x64_128_lo, texture::custom_texture_key};
+    for name in ["Wall", "wall ", " plaster.dds", "a.b"] {
+        let combined = format!("sky/sub/{}", name.to_ascii_lowercase());
+        assert_eq!(
+            custom_texture_key("Sky/Sub", name),
+            murmur3_x64_128_lo(combined.as_bytes(), 0)
+        );
+    }
+    let slash = custom_texture_key("sky", "sub/wall");
+    assert_eq!(slash, custom_texture_key("SKY", "Sub/WALL"));
+    assert_ne!(slash, custom_texture_key("sky/sub", "wall"));
+    assert_ne!(
+        custom_texture_key("sky", "/wall"),
+        custom_texture_key("sky", "wall")
+    );
+    assert_ne!(
+        custom_texture_key("sky/", "wall"),
+        custom_texture_key("sky", "wall")
+    );
+}
+
+#[test]
+fn scoped_texture_pixels_survive_a_dictionary_and_sampler_boundary_collision() {
+    use americasm_assetconv::{
+        model::drawable::Drawable, rsc::header::Rsc8Container, texture::TtpfPool,
+    };
+    let dir = std::env::temp_dir().join(format!("assetconv-scope-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    // An embedded member and an external dictionary can both resolve to
+    // "sky/shape.ydd#0000002a/deck.ytd/wall" with simple slash concatenation.
+    let mut d = triangle();
+    d.copy_within(0..96, 1712);
+    d[..96].fill(0);
+    sys(&mut d, 32, 144);
+    sys(&mut d, 48, 160);
+    set(&mut d, 40, 0x10001);
+    set(&mut d, 56, 0x10001);
+    set(&mut d, 144, 42);
+    sys(&mut d, 160, 1712);
+    let embedded = "deck.ytd/wall";
+    d[1520..1520 + embedded.len()].copy_from_slice(embedded.as_bytes());
+    dictionary(&mut d, 3008, embedded);
+    fs::write(dir.join("shape.ydd"), resource(165, d)).unwrap();
+    fs::write(dir.join("shape.ydr"), resource(165, triangle())).unwrap();
+    let mut external = vec![0; 4096];
+    dictionary(&mut external, 0, "wall");
+    let mut ytd = resource(13, external);
+    let start = ytd.len() - 512;
+    ytd[start..start + 24].fill(97);
+    fs::create_dir(dir.join("shape.ydd#0000002a")).unwrap();
+    fs::write(dir.join("shape.ydd#0000002a/deck.ytd"), ytd).unwrap();
+    let rows = concat!(
+        "first\t1500\tshape.ydd\t42\t-\t0\t0\t0\t0\t0\t0\t1\t1\t1\n",
+        "second\t1500\tshape.ydr\t-\tshape.ydd#0000002a/deck.ytd\t2\t0\t0\t0\t0\t0\t1\t1\t1\n"
+    );
+    fs::write(dir.join("tiles.tsv"), rows).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_americasm-assetconv"))
+        .current_dir(&dir)
+        .args(["pack", "sky", "tiles.tsv", "out"])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let pool = TtpfPool::open(dir.join("out/sky.ttpf")).unwrap();
+    for (tile, pixel) in [("first", 21), ("second", 97)] {
+        let bytes = fs::read(dir.join(format!("out/{tile}.zdr"))).unwrap();
+        let r = Rsc8Container::from_rsc8_bytes(&bytes).unwrap();
+        let draw = Drawable::parse(&r.sys, r.gfx.len(), 0).unwrap();
+        let shaders = draw.shader_group.unwrap().shaders;
+        let key = shaders[0].textures[0].as_ref().unwrap().asset_key;
+        assert_eq!(pool.decode_by_key(key).unwrap().mips[0][0], pixel, "{tile}");
+    }
+    assert_eq!(pool.len(), 2);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn embedded_textures_are_scoped_to_the_selected_dictionary_member() {
     use americasm_assetconv::texture::TtpfPool;
     let mut d = triangle();

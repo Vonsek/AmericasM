@@ -10,7 +10,7 @@ use crate::{
     },
     placement::Transform,
     rsc7::Resource,
-    texture::TextureInput,
+    texture::{TextureInput, texture_identity},
     textures,
 };
 use std::{
@@ -127,7 +127,7 @@ impl Catalog<'_> {
                 _ => format!("{}/{dict}", self.pack),
             };
             for name in &needed {
-                if let Some(tex) = self.images.get(&format!("{key_prefix}/{name}")) {
+                if let Some(tex) = self.images.get(&texture_identity(&key_prefix, name)) {
                     resolved.insert(name.clone(), tex.key);
                 }
             }
@@ -174,7 +174,7 @@ impl Catalog<'_> {
                 };
                 needed.remove(&name);
                 resolved.insert(name.clone(), tex.key);
-                self.images.insert(format!("{namespace}/{name}"), tex);
+                self.images.insert(texture_identity(&namespace, &name), tex);
             }
         }
         if !needed.is_empty() {
