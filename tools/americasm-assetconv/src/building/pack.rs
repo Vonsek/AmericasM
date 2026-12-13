@@ -4,7 +4,7 @@ use super::shared::SharedMaterials;
 use super::{Building, Result, check_drawable, legacy, load, pool, valid_name};
 use crate::{
     model::{
-        Aabb,
+        Aabb, TextureDemand,
         drawable::write_static_materials,
         ztyp::{ZtypCloneSpec, ZtypDocument, build_synthetic_ztyp},
     },
@@ -338,9 +338,13 @@ fn pack_inner(
             instances += 1;
         }
         original_meshes += tile.meshes.len();
-        if merge_static {
-            super::partition::merge_static(&mut tile.meshes)?;
-        }
+        let demand = if merge_static {
+            super::partition::merge_static(&mut tile.meshes, distant_textures)?
+        } else if distant_textures {
+            TextureDemand::Distant
+        } else {
+            TextureDemand::Measured
+        };
         written_meshes += tile.meshes.len();
         let mut bounds = Aabb::empty();
         for mesh in &tile.meshes {
@@ -354,7 +358,7 @@ fn pack_inner(
             &tile.diffuse,
             distance,
             &catalog.cutouts,
-            distant_textures,
+            demand,
         )?
         .to_rsc8_bytes_uncompressed()?;
         remaining = remaining

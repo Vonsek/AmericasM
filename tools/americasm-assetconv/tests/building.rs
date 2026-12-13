@@ -1376,6 +1376,17 @@ fn distant_textures_only_raise_the_first_uv_streaming_area() {
         fs::write(dir.join(format!("{name}.ydr")), resource(165, shape)).unwrap();
         rows += &format!("{name}\t2500\t{name}.ydr\t-\tred\t0\t0\t0\t0\t0\t0\t1\t1\t1\n");
     }
+    // Gaps between independent placements must not raise the demand tier.
+    // The strongest member still wins in either order.
+    for (tile, first, second) in [
+        ("spread", "small", "small"),
+        ("forward", "small", "roof"),
+        ("reverse", "roof", "small"),
+    ] {
+        for (model, x) in [(first, 0), (second, 86)] {
+            rows += &format!("{tile}\t2500\t{model}.ydr\t-\tred\t{x}\t0\t0\t0\t0\t0\t1\t1\t1\n");
+        }
+    }
     fs::write(dir.join("tiles.tsv"), rows).unwrap();
     fs::write(dir.join("keys.tsv"), "red\twall\t000000000000001a\t1\n").unwrap();
     let run = |out: &str, extra: &[&str]| {
@@ -1407,16 +1418,22 @@ fn distant_textures_only_raise_the_first_uv_streaming_area() {
         "{}",
         String::from_utf8_lossy(&distant.stderr)
     );
-    for (name, _, _, floor) in cases {
+    for (name, _, _, floor) in cases.into_iter().chain([
+        ("spread", 0., 0., 256.),
+        ("forward", 0., 0., 6400.),
+        ("reverse", 0., 0., 6400.),
+    ]) {
         let read =
             |folder: &str, ext: &str| fs::read(dir.join(format!("{folder}/{name}.{ext}"))).unwrap();
         let mut before = Rsc8Container::from_rsc8_bytes(&read("baseline", "zdr")).unwrap();
         let after = Rsc8Container::from_rsc8_bytes(&read("distant", "zdr")).unwrap();
         let ptr = |at| decode_sys_ptr(read_u64(&before.sys, at), before.sys.len()).unwrap();
         let area = ptr(ptr(0xb0));
-        if name == "small" {
+        if name == "small" || name == "spread" {
             assert_eq!(read_f32(&before.sys, area), 1.);
         }
+        let count = americasm_assetconv::rsc::read_u16(&before.sys, ptr(0xb0) + 8);
+        assert_eq!(count, 4, "{name} should have one geometry");
         assert_eq!(read_f32(&after.sys, area), floor, "{name}");
         write_f32(&mut before.sys, area, floor);
         assert_eq!(before.sys, after.sys);
