@@ -164,10 +164,20 @@ struct Frame {
     center: [f32; 3],
 }
 impl Frame {
-    fn new(mut bounds: Aabb) -> Result<Self> {
+    fn new(mut bounds: Aabb, has_boxes: bool) -> Result<Self> {
         for i in 0..3 {
-            bounds.min[i] -= MARGIN;
-            bounds.max[i] += MARGIN;
+            let lo = bounds.min[i];
+            let hi = bounds.max[i];
+            // A reflected corner combines four independently rounded coordinates
+            // with weights +/-0.5. Reserve two steps for that error and rounding
+            // the padded frame. At large offsets even 5 mm may disappear in f32.
+            let padding = if has_boxes {
+                MARGIN.max((hi - lo) / 32767.)
+            } else {
+                MARGIN
+            };
+            bounds.min[i] = (lo - padding).min(lo.next_down());
+            bounds.max[i] = (hi + padding).max(hi.next_up());
         }
         Self::from_padded(bounds)
     }
@@ -244,15 +254,16 @@ fn write_child(
     };
     let nv = count(input.positions.len())?;
     let nf = count(input.faces.len())?;
-    let mut bounds = Aabb::empty();
-    for &p in &input.positions {
-        if p.iter().any(|v| !v.is_finite()) {
-            return Err("non-finite static bound vertex".into());
-        }
-        bounds.expand(p);
+    if input.positions.iter().flatten().any(|v| !v.is_finite()) {
+        return Err("non-finite static bound vertex".into());
     }
+    // Preserve the source indices but use only referenced vertices for the
+    // frame. An unused outlier otherwise coarsens every road triangle.
+    let mut bounds = Aabb::empty();
+    let mut has_boxes = false;
     let mut polys = Vec::with_capacity(input.faces.len());
     for face in &input.faces {
+        has_boxes |= matches!(face.shape, Primitive::Box(_));
         let local = bounds_for(face.shape, &input.positions)?;
         bounds.merge(local);
         polys.push(Element {
@@ -260,7 +271,7 @@ fn write_child(
             bounds: local,
         });
     }
-    let frame = Frame::new(bounds)?;
+    let frame = Frame::new(bounds, has_boxes)?;
     let mut nodes = Vec::new();
     partition(&mut polys, 0, &mut nodes, 4)?;
     common(&mut b.sys, child, 5, frame.bounds);
@@ -273,7 +284,7 @@ fn write_child(
     for (i, p) in input.positions.iter().enumerate() {
         for (k, &coord) in p.iter().enumerate() {
             let code = ((coord - frame.center[k]) / frame.step[k]).round();
-            put_short(&mut b.sys, verts + 6 * i + 2 * k, code);
+            put_short(&mut b.sys, verts + 6 * i + 2 * k, code.max(-32767.));
         }
     }
     b.write_sys_ptr(child + 176, verts);
