@@ -6,7 +6,7 @@
 mod coverage;
 pub mod mips;
 mod repack;
-pub use repack::{MAX_REPACK_BYTES, repack_pools};
+pub use repack::{MAX_REPACK_BYTES, repack_pools, repack_scene};
 mod streaming;
 pub mod tiling;
 pub mod ttpf;
