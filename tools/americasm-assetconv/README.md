@@ -73,7 +73,7 @@ Each row starts with a tile name, local XYZ in metres, three RGB bytes, positive
 - `spot` takes direction XYZ followed by inner and outer cone angles in degrees. The outer angle must be positive and at most 90 degrees. The inner angle must lie between zero and the outer angle.
 - `capsule` takes direction XYZ, perpendicular tangent XYZ and positive length in metres.
 
-Axes are tile-local and must be nonzero. The writer normalizes them. Each tile accepts up to 1,560 lights per block. Unknown tiles, invalid shapes or positions outside the tile fail before output. Keep the manifest under 32 MiB. The output attaches a static light extension to the tile's ZTYP. It adds no lamp meshes, collision or animated bone bindings. Check actual illumination and frame times on the target client.
+Axes are tile-local and must be nonzero. The writer normalizes them. Each tile accepts up to 92 lights so that its entire light array fits in the first 64 KiB system page. Split denser groups across tiles and translate each light into its new tile's local coordinates. Unknown tiles, invalid shapes or positions outside the tile fail before output. Keep the manifest under 32 MiB. The output attaches a static light extension to the tile's ZTYP. It adds no lamp meshes, collision or animated bone bindings. Check actual illumination and frame times on the target client.
 
 ### Prepare materials and meshes
 

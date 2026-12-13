@@ -65,6 +65,16 @@ fn pack_lights_respects_tile_scope_and_rejects_bad_rows_before_output() {
         [s[a + 657], s[a + 672 + 657], s[a + 2 * 672 + 657]],
         [1, 2, 4]
     );
+    fs::write(
+        dir.join("lights.tsv"),
+        format!("{lights}point\n").repeat(96),
+    )
+    .unwrap();
+    let over = run("overflow", &options);
+    assert!(!over.status.success());
+    let reason = String::from_utf8_lossy(&over.stderr);
+    assert!(reason.contains("west") && reason.contains("92"), "{reason}");
+    assert!(!dir.join("overflow").exists());
     for bad in [
         "# empty".to_owned(),
         format!("{lights}point\textra"),
