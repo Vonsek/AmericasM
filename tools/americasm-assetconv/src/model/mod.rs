@@ -7,6 +7,7 @@ pub mod material;
 mod odrp;
 pub mod skeleton;
 mod streaming;
+pub(crate) use streaming::{TextureDemand, distant_area};
 pub mod ztyp;
 
 pub mod meshlet;

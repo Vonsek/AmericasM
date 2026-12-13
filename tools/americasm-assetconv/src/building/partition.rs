@@ -1,7 +1,7 @@
 //! Bound the 16-bit position lane without cutting or resampling faces.
 use super::Result;
 use crate::model::{
-    Aabb,
+    Aabb, TextureDemand, distant_area,
     drawable::DrawableMeshInput,
     geometry::{DecodedVertices, compute_pos_quantisation},
 };
@@ -105,7 +105,11 @@ pub(super) fn append(mesh: DrawableMeshInput, out: &mut Vec<DrawableMeshInput>) 
 /// Coalesce only validated, transformed static geometry. Each input has
 /// position, normal, color 0, UV 0 and optionally one tangent, as decoded
 /// by legacy::geometry. Preserve face order within each material.
-pub(super) fn merge_static(meshes: &mut Vec<DrawableMeshInput>) -> Result<()> {
+pub(super) fn merge_static(
+    meshes: &mut Vec<DrawableMeshInput>,
+    distant: bool,
+) -> Result<TextureDemand> {
+    let mut floors = distant.then(Vec::<f32>::new);
     let mut last = HashMap::<(u16, bool), (usize, Aabb)>::new();
     let mut packed = Vec::<DrawableMeshInput>::new();
     for mesh in std::mem::take(meshes) {
@@ -136,9 +140,15 @@ pub(super) fn merge_static(meshes: &mut Vec<DrawableMeshInput>) -> Result<()> {
                 out.uvs[0].append(&mut src.uvs[0]);
                 dst.triangles
                     .extend(mesh.triangles.into_iter().map(|t| t.map(|i| i + offset)));
+                if let Some(floors) = &mut floors {
+                    floors[*index] = floors[*index].max(distant_area(&bounds));
+                }
                 *previous = combined;
                 continue;
             }
+        }
+        if let Some(floors) = &mut floors {
+            floors.push(distant_area(&bounds));
         }
         last.insert(key, (packed.len(), bounds));
         packed.push(mesh);
@@ -148,5 +158,5 @@ pub(super) fn merge_static(meshes: &mut Vec<DrawableMeshInput>) -> Result<()> {
         (v.pos_bias, v.pos_scale, v.thin_axis) = compute_pos_quantisation(&v.positions);
     }
     *meshes = packed;
-    Ok(())
+    Ok(floors.map_or(TextureDemand::Measured, TextureDemand::Merged))
 }

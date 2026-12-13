@@ -53,10 +53,18 @@ fn texture_areas(mesh: &DrawableMeshInput) -> Result<[f32; 4], ModelError> {
     Ok(result)
 }
 
+pub(crate) enum TextureDemand {
+    Measured,
+    Distant,
+    /// Highest per-source floor for each merged geometry, in output order.
+    Merged(Vec<f32>),
+}
+
 /// Empirical lower bounds for the primary UV channel, in square metres per
 /// unit UV area. A repeating detail texture can otherwise have a tiny ratio
-/// across a whole building. Use geometry bounds after transforms and batching.
-fn distant_area(bb: &Aabb) -> f32 {
+/// across a whole building. Use transformed bounds before batching so empty
+/// space between distant copies of a small prop does not increase its tier.
+pub(crate) fn distant_area(bb: &Aabb) -> f32 {
     let [x, y, z]: [f32; 3] = std::array::from_fn(|i| bb.max[i] - bb.min[i]);
     let longest = x.max(y).max(z);
     if z > 35. || longest > 85. {
@@ -83,7 +91,7 @@ pub(super) fn write_streaming(
     drawable: usize,
     meshes: &[DrawableMeshInput],
     bounds: &[Aabb],
-    distant_textures: bool,
+    demand: TextureDemand,
 ) -> Result<(), ModelError> {
     let count = u16::try_from(meshes.len())
         .ok()
@@ -91,6 +99,11 @@ pub(super) fn write_streaming(
         .ok_or_else(|| ModelError::Invalid("too many texture areas".into()))?;
     if meshes.is_empty() || bounds.len() != meshes.len() {
         return Err(ModelError::Invalid("missing texture bounds".into()));
+    }
+    if let TextureDemand::Merged(floors) = &demand
+        && floors.len() != meshes.len()
+    {
+        return Err(ModelError::Invalid("missing texture demand tiers".into()));
     }
     let root = b.alloc_sys(0x70);
     b.write_sys_ptr(drawable + 0xb0, root);
@@ -107,8 +120,13 @@ pub(super) fn write_streaming(
     for (index, (mesh, bb)) in (0..count / 4).zip(meshes.iter().zip(bounds)) {
         let i = usize::from(index);
         let mut ratios = texture_areas(mesh)?;
-        if distant_textures && !mesh.vertices.uvs[0].is_empty() {
-            ratios[0] = ratios[0].max(distant_area(bb));
+        if !mesh.vertices.uvs[0].is_empty() {
+            let floor = match &demand {
+                TextureDemand::Measured => 0.,
+                TextureDemand::Distant => distant_area(bb),
+                TextureDemand::Merged(floors) => floors[i],
+            };
+            ratios[0] = ratios[0].max(floor);
         }
         for (channel, ratio) in ratios.into_iter().enumerate() {
             write_f32(&mut b.sys, areas + i * 16 + channel * 4, ratio);
