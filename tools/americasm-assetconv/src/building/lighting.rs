@@ -55,7 +55,11 @@ pub(super) fn read(path: &Path) -> Result<BTreeMap<String, Vec<StaticLight>>> {
         let (key, light) = parse(line).map_err(|e| format!("light line {}: {e}", i + 1))?;
         let lights = groups.entry(key.to_owned()).or_default();
         if lights.len() >= StaticLight::MAX_PER_BLOCK {
-            return Err(format!("too many lights on tile {key}").into());
+            return Err(format!(
+                "too many lights on tile {key}, split it into groups of at most {}",
+                StaticLight::MAX_PER_BLOCK
+            )
+            .into());
         }
         lights.push(light);
     }

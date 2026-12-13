@@ -30,6 +30,22 @@ const LAMP: StaticLight = StaticLight {
 };
 
 #[test]
+fn keep_static_light_array_inside_the_first_system_page() {
+    let def = prop();
+    let raw = build_lit_ztyp(&def, &[LAMP; 92]).unwrap();
+    let meta = ZtypDocument::parse_rsc8(&raw).unwrap();
+    let lights = meta.blocks.iter().find(|b| b.struct_hash == ATTR).unwrap();
+    assert_eq!(lights.byte_size as usize, 92 * STRIDE);
+    let end = lights.sys_offset + lights.byte_size as usize;
+    assert!(end <= 65536 && end + STRIDE > 65536);
+    let sys = Rsc8Container::from_rsc8_bytes(&raw).unwrap().sys;
+    assert_eq!(read_u32(&sys, end - STRIDE + 588), 92);
+    for n in [93, 96] {
+        assert!(build_lit_ztyp(&def, &vec![LAMP; n]).is_err(), "{n} lights");
+    }
+}
+
+#[test]
 fn lights_reachable_from_archetype() {
     let def = prop();
     let point = StaticLight {

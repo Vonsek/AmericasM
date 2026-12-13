@@ -4,7 +4,7 @@ use super::{
     build_synthetic_ztyp, encode_odrp_ptr, write_f32, write_u16, write_u32, write_u64, write_vec3,
 };
 use crate::rsc::{
-    ALIGN, align_up,
+    ALIGN, BIG_CHUNK_UNIT, align_up,
     header::{ResourceKind, Rsc8Container},
     read_u64,
 };
@@ -47,10 +47,16 @@ pub fn build_lit_ztyp(spec: &ZtypCloneSpec, lights: &[StaticLight]) -> Result<Ve
     if lights.is_empty() {
         return build_synthetic_ztyp(spec);
     }
-    if spec.asset_type != ASSET_TYPE_DRAWABLE || lights.len() > StaticLight::MAX_PER_BLOCK {
+    if spec.asset_type != ASSET_TYPE_DRAWABLE {
         return Err(ModelError::Invalid(
-            "a static light group requires a drawable and one instance block".into(),
+            "a static light group requires a drawable".into(),
         ));
+    }
+    if lights.len() > StaticLight::MAX_PER_BLOCK {
+        return Err(ModelError::Invalid(format!(
+            "split static lighting into groups of at most {} lights per drawable",
+            StaticLight::MAX_PER_BLOCK
+        )));
     }
     let bounds = spec
         .bounds
@@ -82,6 +88,11 @@ pub fn build_lit_ztyp(spec: &ZtypCloneSpec, lights: &[StaticLight]) -> Result<Ve
     let list = block(&mut sys, blocks + 48, HASH_PTR_BLOCK, 8);
     let ext = block(&mut sys, blocks + 64, EFFECT, 80);
     let instances = block(&mut sys, blocks + 80, ATTR, STRIDE * lights.len());
+    if sys.len() > BIG_CHUNK_UNIT {
+        return Err(ModelError::Invalid(
+            "static light array crosses the first system page".into(),
+        ));
+    }
     write_u32(&mut sys, archetype + 108, 16);
     array(&mut sys, archetype + 144, 4, 1);
     write_u64(&mut sys, list, encode_odrp_ptr(5, 0));
@@ -142,8 +153,9 @@ fn magnitude(v: [f32; 3]) -> f32 {
 }
 
 impl StaticLight {
-    /// A block pointer has a 20-bit in-block range in the map format.
-    pub const MAX_PER_BLOCK: usize = (1 << 20) / STRIDE;
+    /// Keep the entire array in the first system page. The current single-prop
+    /// layout uses 3,360 bytes for the headers, schemas and light extension.
+    pub const MAX_PER_BLOCK: usize = (BIG_CHUNK_UNIT - 3_360) / STRIDE;
 
     fn validate(self, bounds: Aabb) -> Result<(), ModelError> {
         let inside = (0..3).all(|i| {
