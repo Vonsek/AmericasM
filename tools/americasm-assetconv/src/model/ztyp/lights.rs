@@ -18,6 +18,12 @@ const STRIDE: usize = 672;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Shape {
     Point,
+    /// Segment centered at the light position, with a perpendicular local tangent.
+    Capsule {
+        direction: [f32; 3],
+        tangent: [f32; 3],
+        length: f32,
+    },
     Spot {
         direction: [f32; 3],
         inner_degrees: f32,
@@ -133,6 +139,10 @@ fn append_schemas(sys: &mut Vec<u8>, start: usize) {
     }
 }
 
+fn magnitude(v: [f32; 3]) -> f32 {
+    v.iter().map(|n| n * n).sum::<f32>().sqrt()
+}
+
 impl StaticLight {
     fn validate(self, bounds: Aabb) -> Result<(), ModelError> {
         let inside = (0..3).all(|i| {
@@ -142,6 +152,26 @@ impl StaticLight {
         });
         let shape = match self.shape {
             Shape::Point => true,
+            Shape::Capsule {
+                direction,
+                tangent,
+                length,
+            } => {
+                let d = magnitude(direction);
+                let t = magnitude(tangent);
+                let dot: f32 = direction
+                    .into_iter()
+                    .zip(tangent)
+                    .map(|(x, y)| (x / d) * (y / t))
+                    .sum();
+                length.is_finite()
+                    && length > 0.
+                    && d.is_finite()
+                    && d > 1e-5
+                    && t.is_finite()
+                    && t > 1e-5
+                    && dot.abs() <= 1e-5
+            }
             Shape::Spot {
                 direction,
                 inner_degrees,
@@ -173,13 +203,14 @@ impl StaticLight {
     fn write(self, row: &mut [u8], id: u32) {
         let (kind, axis, inner, outer) = match self.shape {
             Shape::Point => (1, [0., 0., -1.], 0., 90.),
+            Shape::Capsule { direction, .. } => (4, direction, 10., 25.),
             Shape::Spot {
                 direction,
                 inner_degrees,
                 outer_degrees,
             } => (2, direction, inner_degrees, outer_degrees),
         };
-        let norm = axis.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let norm = magnitude(axis);
         let dir = axis.map(|x| x / norm);
         // Rotate the canonical down direction and its local -X tangent together.
         let [x, y, z] = dir;
@@ -193,7 +224,14 @@ impl StaticLight {
         write_vec3(row, 0, [a, b, c]);
         write_f32(row, 12, w);
         write_vec3(row, 416, dir);
-        write_vec3(row, 428, [2. * b * b - 1., -2. * a * b, 2. * w * b]);
+        let tangent = match self.shape {
+            Shape::Capsule { tangent, .. } => {
+                let t = magnitude(tangent);
+                tangent.map(|x| x / t)
+            }
+            _ => [2. * b * b - 1., -2. * a * b, 2. * w * b],
+        };
+        write_vec3(row, 428, tangent);
         write_f32(row, 440, inner);
         write_f32(row, 444, outer);
         // With no bone binding the local origin and attachment offset coincide.
@@ -206,10 +244,15 @@ impl StaticLight {
         // Neutral multipliers for an unprojected static lamp. Leave clip planes,
         // projector identifiers, shadow flags and animation offsets unbound.
         for at in [
-            340, 344, 364, 372, 392, 396, 400, 408, 456, 476, 488, 524, 540, 548, 552, 592, 620,
+            340, 344, 364, 372, 392, 396, 400, 408, 456, 488, 524, 540, 548, 552, 592, 620,
         ] {
             write_f32(row, at, 1.);
         }
+        let extent = match self.shape {
+            Shape::Capsule { length, .. } => length,
+            _ => 1.,
+        };
+        write_f32(row, 476, extent);
         write_f32(row, 368, 0.01);
         write_f32(row, 376, 0.1);
         write_f32(row, 460, 90.);
