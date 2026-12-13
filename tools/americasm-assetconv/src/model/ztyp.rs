@@ -25,6 +25,8 @@ use crate::rsc::{ALIGN, align_up, read_f32, read_u32, read_u64};
 
 const VIRTUAL_BASE: u64 = 0x5000_0000;
 
+pub mod lights;
+
 use super::odrp::OdrpLayout;
 pub use super::odrp::{
     ODRP_MAGIC, ODRP_VERSION, OdrpBlockDef, OdrpMemberDef, OdrpStructDef, decode_odrp_ptr,
