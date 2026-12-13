@@ -126,6 +126,75 @@ fn tree_spans_each_polygon_once_with_bounded_leaves() {
     assert_eq!(seen, (0..24).collect::<Vec<_>>());
 }
 #[test]
+fn unused_outlier_does_not_move_the_road_or_expand_its_tree() {
+    let c = grid();
+    let mut dirty = c.clone();
+    dirty.positions.push([100_000., -100_000., 100_000.]);
+    let (a, ax) = inspect(&c);
+    let (b, bx) = inspect(&dirty);
+    // Keep source indices stable. Only compare the vertices used by faces.
+    let used = c.positions.len() * 6;
+    let av = ptr(&a, ax + 176);
+    let bv = ptr(&b, bx + 176);
+    for field in [32, 48, 144, 160] {
+        for k in [0, 4, 8] {
+            assert_eq!(read_f32(&a, ax + field + k), read_f32(&b, bx + field + k));
+        }
+    }
+    assert_eq!(&a[av..av + used], &b[bv..bv + used]);
+    assert_eq!(&a[32..64], &b[32..64]);
+}
+
+#[test]
+fn quantized_box_reflections_fit_the_child_and_leaf() {
+    let c = Chunk {
+        positions: vec![
+            [-600., 1., 1.],
+            [300.006, -1., 1.],
+            [200.007, 1., -1.],
+            [99.992, -1., -1.],
+        ],
+        faces: vec![Face {
+            shape: Primitive::Box([0, 1, 2, 3]),
+            material: 0,
+        }],
+        filter: [0, 0],
+    };
+    let (b, g) = inspect(&c);
+    let tree = ptr(&b, g + 304);
+    let leaf = ptr(&b, tree + 80);
+    let decode = |at: usize, k: usize| {
+        let q = i16::from_le_bytes([b[at], b[at + 1]]);
+        read_f32(&b, g + 160 + 4 * k) + f32::from(q) * read_f32(&b, g + 144 + 4 * k)
+    };
+    for k in 0..3 {
+        let verts = [0, 1, 2, 3].map(|i| decode(ptr(&b, g + 176) + 6 * i + 2 * k, k));
+        let twice_center = verts.iter().sum::<f32>() * 0.5;
+        let lo = read_f32(&b, g + 48 + 4 * k).max(decode(leaf + 2 * k, k));
+        let hi = read_f32(&b, g + 32 + 4 * k).min(decode(leaf + 6 + 2 * k, k));
+        for v in verts {
+            for x in [v, twice_center - v] {
+                assert!((lo..=hi).contains(&x), "axis {k}: {x} outside {lo}..{hi}");
+            }
+        }
+    }
+}
+
+#[test]
+fn flat_translated_geometry_has_a_representable_frame_on_each_axis() {
+    for elevation in [262144., -262144.] {
+        let mut c = grid();
+        for p in &mut c.positions {
+            p[2] = elevation;
+        }
+        let (b, g) = inspect(&c);
+        assert!(read_f32(&b, g + 56) < elevation);
+        assert!(read_f32(&b, g + 40) > elevation);
+        assert!(read_f32(&b, g + 152) > 0.);
+    }
+}
+
+#[test]
 fn invalid_source_is_refused_before_writing() {
     let c = grid();
     for (case, mut bad) in [c.clone(), c.clone(), c.clone(), c].into_iter().enumerate() {
