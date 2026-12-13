@@ -1,6 +1,88 @@
 use americasm_assetconv::codec::joaat::joaat_lower;
 use std::{fs, path::Path, process::Command};
 
+#[test]
+fn pack_lights_respects_tile_scope_and_rejects_bad_rows_before_output() {
+    use americasm_assetconv::{
+        model::ztyp::ZtypDocument,
+        rsc::{header::Rsc8Container, read_f32, read_u32},
+    };
+    let dir = std::env::temp_dir().join(format!("assetconv-lights-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let mut surface = vec![0; 4096];
+    dictionary(&mut surface, 0, "wall");
+    fs::write(dir.join("surface.ytd"), resource(13, surface)).unwrap();
+    fs::write(dir.join("shape.ydr"), resource(165, triangle())).unwrap();
+    let row = "\t2500\tshape.ydr\t-\tsurface.ytd\t3\t5\t7\t0\t0\t0\t1\t1\t1\n";
+    fs::write(dir.join("tiles.tsv"), format!("west{row}east{row}")).unwrap();
+    let run = |out: &str, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_americasm-assetconv"))
+            .current_dir(&dir)
+            .args(["pack", "sky", "tiles.tsv", out])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let lights = "west\t3\t5\t7\t230\t114\t42\t8\t12\t0xFFFFFF\t";
+    let options = [
+        "--lights",
+        "lights.tsv",
+        "--merge-static",
+        "--distant-textures",
+    ];
+    fs::write(dir.join("lights.tsv"),format!(
+        "# tile-local emitters\n{lights}point\n{lights}spot\t0\t0\t-1\t20\t40\n{lights}capsule\t1\t0\t0\t0\t-1\t0\t2\n"
+    )).unwrap();
+    let result = run("lit", &options);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(String::from_utf8_lossy(&result.stdout).contains("lights=3"));
+    let plain = run("plain", &options[2..]);
+    assert!(plain.status.success());
+    for name in ["west.zdr", "east.zdr", "east.ztyp", "sky.ttpf"] {
+        assert_eq!(
+            fs::read(dir.join("lit").join(name)).unwrap(),
+            fs::read(dir.join("plain").join(name)).unwrap()
+        );
+    }
+    let raw = fs::read(dir.join("lit/west.ztyp")).unwrap();
+    let doc = ZtypDocument::parse_rsc8(&raw).unwrap();
+    let block = doc
+        .blocks
+        .iter()
+        .find(|b| b.struct_hash == 0xf54b_227b)
+        .unwrap();
+    assert_eq!(block.byte_size, 672 * 3);
+    let s = Rsc8Container::from_rsc8_bytes(&raw).unwrap().sys;
+    let a = block.sys_offset;
+    assert_eq!(read_f32(&s, a + 288), 3.);
+    assert_eq!(read_u32(&s, a + 324), 0xffffff);
+    assert_eq!(&s[a + 648..a + 651], &[230, 114, 42]);
+    assert_eq!(
+        [s[a + 657], s[a + 672 + 657], s[a + 2 * 672 + 657]],
+        [1, 2, 4]
+    );
+    for bad in [
+        "# empty".to_owned(),
+        format!("{lights}point\textra"),
+        format!("{lights}spot"),
+        format!("{lights}capsule\t0\t0\t1\t0\t0\t1\t5"),
+        format!("{lights}point").replace("west", "unknown"),
+        format!("{lights}point").replace("230", "256"),
+        format!("{lights}point").replace("0xFFFFFF", "0x1000000"),
+        format!("{lights}point").replace("\t7\t", "\t20\t"),
+        format!("{lights}point").replace("\t8\t", "\tNaN\t"),
+    ] {
+        fs::write(dir.join("lights.tsv"), &bad).unwrap();
+        assert!(!run("bad", &options).status.success(), "{bad}");
+        assert!(!dir.join("bad").exists());
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
 fn set(data: &mut [u8], off: usize, value: u32) {
     data[off..off + 4].copy_from_slice(&value.to_le_bytes());
 }

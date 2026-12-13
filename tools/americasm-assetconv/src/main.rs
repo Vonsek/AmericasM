@@ -40,15 +40,14 @@ fn main() -> Result<()> {
         println!("{report}");
         return Ok(());
     }
-    if (4..=9).contains(&args.len()) && args[0].as_os_str() == "pack" {
-        use americasm_assetconv::building::{
-            PackOptions, UvPolicy, pack_linked, pack_with_options,
-        };
+    if (4..=11).contains(&args.len()) && args[0].as_os_str() == "pack" {
+        use americasm_assetconv::building::{PackOptions, UvPolicy, pack_scene};
         let mut policy = UvPolicy::Strict;
         let mut stream = false;
         let mut merge = false;
         let mut distant_textures = false;
         let mut shared = None;
+        let mut lights = None;
         let mut flags = args[4..].iter();
         while let Some(flag) = flags.next() {
             match flag.to_str() {
@@ -59,6 +58,14 @@ fn main() -> Result<()> {
                         flags
                             .next()
                             .ok_or_else(|| Error::other("expected material catalog"))?,
+                    );
+                }
+                Some("--lights") if lights.is_none() => {
+                    lights = Some(
+                        flags
+                            .next()
+                            .ok_or_else(|| Error::other("expected light manifest"))?
+                            .as_path(),
                     );
                 }
                 Some("--merge-static") if !merge => merge = true,
@@ -75,10 +82,14 @@ fn main() -> Result<()> {
             merge_static: merge,
             distant_textures,
         };
-        let report = match shared {
-            Some(table) => pack_linked(name, &args[2], &args[3], options, table),
-            None => pack_with_options(name, &args[2], &args[3], options),
-        }
+        let report = pack_scene(
+            name,
+            &args[2],
+            &args[3],
+            options,
+            shared.map(PathBuf::as_path),
+            lights,
+        )
         .map_err(|e| Error::other(e.to_string()))?;
         println!("{report}");
         return Ok(());
@@ -95,7 +106,7 @@ fn main() -> Result<()> {
     }
     if args.len() < 3 || args[0].as_os_str() != "inventory" {
         return Err(Error::other(
-            "usage: americasm-assetconv repack-scene NAME SCENE.tsv NEW_DIRECTORY|--check [--max-bytes N]\n       americasm-assetconv repack-pools NAME SELECTION.tsv NEW_DIRECTORY|--check [--max-bytes N]\n       americasm-assetconv bounds MANIFEST.tsv NEW_DIRECTORY [--group]\n       americasm-assetconv pack NAME MANIFEST.tsv NEW_DIRECTORY [--repair-uv] [--stream-materials | --shared-materials KEYS.tsv] [--merge-static] [--distant-textures]\n       americasm-assetconv inventory INPUT OUTPUT [NAME_LIST ...]\n       americasm-assetconv building NAME INPUT.ydr INPUT.ytd NEW_DIRECTORY [PARENT.ytd ...]",
+            "usage: americasm-assetconv repack-scene NAME SCENE.tsv NEW_DIRECTORY|--check [--max-bytes N]\n       americasm-assetconv repack-pools NAME SELECTION.tsv NEW_DIRECTORY|--check [--max-bytes N]\n       americasm-assetconv bounds MANIFEST.tsv NEW_DIRECTORY [--group]\n       americasm-assetconv pack NAME MANIFEST.tsv NEW_DIRECTORY [--repair-uv] [--stream-materials | --shared-materials KEYS.tsv] [--merge-static] [--distant-textures] [--lights LIGHTS.tsv]\n       americasm-assetconv inventory INPUT OUTPUT [NAME_LIST ...]\n       americasm-assetconv building NAME INPUT.ydr INPUT.ytd NEW_DIRECTORY [PARENT.ytd ...]",
         ));
     }
     americasm_assetconv::inventory::inventory(&args[1], &args[2], &args[3..])

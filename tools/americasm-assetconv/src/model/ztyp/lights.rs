@@ -47,9 +47,7 @@ pub fn build_lit_ztyp(spec: &ZtypCloneSpec, lights: &[StaticLight]) -> Result<Ve
     if lights.is_empty() {
         return build_synthetic_ztyp(spec);
     }
-    // A block pointer has a 20-bit in-block range in the shipped map format.
-    const MAX_COUNT: usize = (1 << 20) / STRIDE;
-    if spec.asset_type != ASSET_TYPE_DRAWABLE || lights.len() > MAX_COUNT {
+    if spec.asset_type != ASSET_TYPE_DRAWABLE || lights.len() > StaticLight::MAX_PER_BLOCK {
         return Err(ModelError::Invalid(
             "a static light group requires a drawable and one instance block".into(),
         ));
@@ -144,6 +142,9 @@ fn magnitude(v: [f32; 3]) -> f32 {
 }
 
 impl StaticLight {
+    /// A block pointer has a 20-bit in-block range in the map format.
+    pub const MAX_PER_BLOCK: usize = (1 << 20) / STRIDE;
+
     fn validate(self, bounds: Aabb) -> Result<(), ModelError> {
         let inside = (0..3).all(|i| {
             bounds.min[i].is_finite()
