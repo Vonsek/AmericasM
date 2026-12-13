@@ -18,6 +18,158 @@ fn make(keys: &[u64]) -> Vec<u8> {
     .unwrap()
 }
 
+fn drawable(keys: &[u64]) -> Vec<u8> {
+    use americasm_assetconv::model::{
+        drawable::{DrawableMeshInput, write_standalone_drawable},
+        geometry::DecodedVertices,
+    };
+    let meshes: Vec<_> = (0..keys.len())
+        .map(|i| DrawableMeshInput {
+            shader_index: u16::try_from(i).unwrap(),
+            triangles: vec![[0, 1, 2]],
+            vertices: DecodedVertices {
+                positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+                normals: vec![[0., 0., 1.]; 3],
+                tangents: vec![[1., 0., 0., 1.]; 3],
+                uvs: [vec![[0., 0.], [1., 0.], [0., 1.]], vec![], vec![], vec![]],
+                colors: [vec![[255; 4]; 3], vec![], vec![]],
+                blend_weights: vec![],
+                blend_indices: vec![],
+                second_tangents: vec![],
+                has_slot33: false,
+                pos_bias: [0.; 3],
+                pos_scale: [1.; 3],
+                thin_axis: 2,
+                uv_scale: 1.,
+            },
+        })
+        .collect();
+    write_standalone_drawable("sample", &meshes, keys)
+        .unwrap()
+        .to_rsc8_bytes_uncompressed()
+        .unwrap()
+}
+
+fn run_scene(root: &Path, rows: &str, out: &str) -> Output {
+    fs::write(root.join("inputs/list.tsv"), rows).unwrap();
+    Command::new(env!("CARGO_BIN_EXE_americasm-assetconv"))
+        .current_dir(root)
+        .args([
+            "repack-scene",
+            "scene",
+            "inputs/list.tsv",
+            out,
+            "--max-bytes",
+            &make(&[1, 2]).len().to_string(),
+        ])
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn scene_only_emits_required_missing_textures_and_compares_prior_pages() {
+    let root = std::env::temp_dir().join(format!("scene-proof-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let input = root.join("inputs");
+    fs::create_dir(&input).unwrap();
+    fs::write(input.join("a.zdr"), drawable(&[3, 5])).unwrap();
+    fs::write(input.join("b.zdr"), drawable(&[5, 7])).unwrap();
+    fs::write(input.join("source.ttpf"), make(&[1, 3, 5, 7])).unwrap();
+    fs::write(input.join("first.ttpf"), make(&[3, 9])).unwrap();
+    let scene = "# surface selection\ndraw\ta.zdr\nsource\tsource.ttpf\ndraw\tb.zdr\n";
+    let mixed = format!("{scene}reuse\tfirst.ttpf\n");
+    let checked = run_scene(&root, &mixed, "--check");
+    assert!(
+        checked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&checked.stderr)
+    );
+    let out = run_scene(&root, &mixed, "out");
+    assert!(out.status.success());
+    assert_eq!(out.stdout, checked.stdout);
+    assert!(
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .contains("required=3 reused=1 textures=2 pools=1")
+    );
+    assert_eq!(
+        fs::read(root.join("out/scene_0000.ttpf")).unwrap(),
+        make(&[5, 7])
+    );
+    let full = run_scene(&root, scene, "full");
+    assert!(full.status.success());
+    assert_eq!(
+        fs::read(root.join("full/scene_0000.ttpf")).unwrap(),
+        make(&[3, 5])
+    );
+    assert_eq!(
+        fs::read(root.join("full/scene_0001.ttpf")).unwrap(),
+        make(&[7])
+    );
+    let none = run_scene(
+        &root,
+        &format!("{mixed}reuse\t../out/scene_0000.ttpf\n"),
+        "none",
+    );
+    assert!(none.status.success());
+    assert!(
+        String::from_utf8(none.stdout)
+            .unwrap()
+            .contains("required=3 reused=3 textures=0 pools=0")
+    );
+    assert_eq!(fs::read_dir(root.join("none")).unwrap().count(), 1);
+    assert!(fs::read(root.join("none/keys.tsv")).unwrap().is_empty());
+
+    let mut stale = make(&[3]);
+    *stale.last_mut().unwrap() ^= 1;
+    fs::write(input.join("first.ttpf"), stale).unwrap();
+    let bad = run_scene(&root, &mixed, "bad");
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("reuse mismatch"));
+    assert!(!root.join("bad").exists());
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn scene_rejects_missing_ambiguous_malformed_or_wrongly_typed_inputs() {
+    let root = std::env::temp_dir().join(format!("scene-errors-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let input = root.join("inputs");
+    fs::create_dir(&input).unwrap();
+    fs::write(input.join("a.zdr"), drawable(&[3, 5])).unwrap();
+    fs::write(input.join("bad.zdr"), [0; 32]).unwrap();
+    fs::write(input.join("one.ttpf"), make(&[3])).unwrap();
+    fs::write(input.join("two.ttpf"), make(&[3, 5])).unwrap();
+    for (rows, why) in [
+        (
+            "draw\ta.zdr\nsource\tone.ttpf\n",
+            "missing 0000000000000005",
+        ),
+        (
+            "source\ttwo.ttpf\ndraw\ta.zdr\nsource\tone.ttpf",
+            "ambiguous",
+        ),
+        (
+            "source\ttwo.ttpf\ndraw\ta.zdr\nreuse\tone.ttpf\nreuse\ttwo.ttpf",
+            "duplicate",
+        ),
+        ("draw\ta.zdr\nsource\ttwo.ttpf\nreuse\t/a.ttpf", "relative"),
+        ("source\ttwo.ttpf\ndraw\tbad.zdr", "bad.zdr"),
+        ("draw\ttwo.ttpf\nsource\tone.ttpf", "line 1"),
+        ("other\ta.zdr\nsource\ttwo.ttpf", "line 1"),
+        ("source\ttwo.ttpf", "no drawables"),
+    ] {
+        let reply = run_scene(&root, rows, "bad");
+        let err = String::from_utf8_lossy(&reply.stderr);
+        assert!(
+            !reply.status.success() && err.contains(why),
+            "{rows}: {err}"
+        );
+        assert!(!root.join("bad").exists());
+    }
+    fs::remove_dir_all(&root).unwrap();
+}
+
 fn run(folder: &Path, out: &str, cap: usize) -> Output {
     Command::new(env!("CARGO_BIN_EXE_americasm-assetconv"))
         .current_dir(folder)

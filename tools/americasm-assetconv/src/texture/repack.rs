@@ -1,10 +1,12 @@
 //! Select exact raw texture pages from converter-generated pools.
+mod scene;
 use super::ttpf::{ETPF_VERSION_FLAGS, RDS5_VSPACE_TOP_BYTE};
 use super::{
     ChunkCodec, DEFAULT_CHUNK_VIRTUAL_BYTES, EtpfRecord, MAX_TEXTURES_PER_POOL, TtpfPool,
     TtpfPoolBuilder, TtpfWriteOptions, detile_surface,
 };
 use crate::building::valid_name;
+pub use scene::repack_scene;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -27,6 +29,23 @@ fn read_file(path: &Path, limit: usize) -> Result<Vec<u8>> {
         return Err(format!("input size changed: {}", path.display()).into());
     }
     Ok(bytes)
+}
+
+fn relative_input<'a>(value: &'a str, ext: &str, line: usize) -> Result<&'a Path> {
+    let source = Path::new(value);
+    if value.contains('\t')
+        || source.is_absolute()
+        || source.extension().is_none_or(|e| e != ext)
+        || source.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::Prefix(_) | std::path::Component::RootDir
+            )
+        })
+    {
+        return Err(format!("expected relative .{ext} path on line {line}").into());
+    }
+    Ok(source)
 }
 
 fn selection(path: &Path) -> Result<BTreeMap<PathBuf, Vec<u64>>> {
@@ -52,19 +71,7 @@ fn selection(path: &Path) -> Result<BTreeMap<PathBuf, Vec<u64>>> {
         if !seen.insert(key) {
             return Err(format!("duplicate key {key:016x}").into());
         }
-        let source = Path::new(source);
-        if line.matches('\t').count() != 1
-            || source.is_absolute()
-            || source.extension().is_none_or(|ext| ext != "ttpf")
-            || source.components().any(|c| {
-                matches!(
-                    c,
-                    std::path::Component::Prefix(_) | std::path::Component::RootDir
-                )
-            })
-        {
-            return Err(format!("expected relative .ttpf path on line {}", n + 1).into());
-        }
+        let source = relative_input(source, "ttpf", n + 1)?;
         sources.entry(parent.join(source)).or_default().push(key);
     }
     if seen.is_empty() {
@@ -247,7 +254,9 @@ impl Export {
                 batch.pages += size;
             }
         }
-        self.emit(batch, root, name)?;
+        if !batch.textures.is_empty() {
+            self.emit(batch, root, name)?;
+        }
         let table = std::mem::take(&mut self.table);
         self.write(root, "keys.tsv", table.as_bytes())
     }
@@ -261,13 +270,26 @@ pub fn repack_pools(
     output: Option<&Path>,
     limit: usize,
 ) -> Result<String> {
+    validate_output(name, limit)?;
+    export_pools(name, selection(manifest)?, output, limit)
+}
+
+fn validate_output(name: &str, limit: usize) -> Result<()> {
     if !valid_name(name) || !valid_name(&format!("{name}_0000")) {
         return Err("invalid pool name".into());
     }
     if !(1..=MAX_REPACK_BYTES).contains(&limit) {
         return Err("invalid pool size limit".into());
     }
-    let sources = selection(manifest)?;
+    Ok(())
+}
+
+fn export_pools(
+    name: &str,
+    sources: BTreeMap<PathBuf, Vec<u64>>,
+    output: Option<&Path>,
+    limit: usize,
+) -> Result<String> {
     if let Some(dir) = output {
         fs::create_dir(dir)?;
     }

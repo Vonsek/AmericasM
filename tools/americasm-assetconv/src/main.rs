@@ -3,8 +3,15 @@ use std::path::PathBuf;
 
 fn main() -> Result<()> {
     let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
-    if matches!(args.len(), 4 | 6) && args[0].as_os_str() == "repack-pools" {
-        use americasm_assetconv::texture::{MAX_REPACK_BYTES, repack_pools};
+    if matches!(args.len(), 4 | 6)
+        && matches!(args[0].to_str(), Some("repack-pools" | "repack-scene"))
+    {
+        use americasm_assetconv::texture::{MAX_REPACK_BYTES, repack_pools, repack_scene};
+        let repack = if args[0].as_os_str() == "repack-scene" {
+            repack_scene
+        } else {
+            repack_pools
+        };
         let name = args[1]
             .to_str()
             .ok_or_else(|| Error::other("invalid pool name"))?;
@@ -14,11 +21,11 @@ fn main() -> Result<()> {
                 .to_str()
                 .and_then(|v| v.parse().ok())
                 .ok_or_else(|| Error::other("invalid size limit"))?,
-            _ => return Err(Error::other("unknown repack-pools option")),
+            _ => return Err(Error::other("unknown repack option")),
         };
         let output = (args[3].as_os_str() != "--check").then_some(args[3].as_path());
         let report =
-            repack_pools(name, &args[2], output, limit).map_err(|e| Error::other(e.to_string()))?;
+            repack(name, &args[2], output, limit).map_err(|e| Error::other(e.to_string()))?;
         println!("{report}");
         return Ok(());
     }
@@ -88,7 +95,7 @@ fn main() -> Result<()> {
     }
     if args.len() < 3 || args[0].as_os_str() != "inventory" {
         return Err(Error::other(
-            "usage: americasm-assetconv repack-pools NAME SELECTION.tsv NEW_DIRECTORY|--check [--max-bytes N]\n       americasm-assetconv bounds MANIFEST.tsv NEW_DIRECTORY [--group]\n       americasm-assetconv pack NAME MANIFEST.tsv NEW_DIRECTORY [--repair-uv] [--stream-materials | --shared-materials KEYS.tsv] [--merge-static] [--distant-textures]\n       americasm-assetconv inventory INPUT OUTPUT [NAME_LIST ...]\n       americasm-assetconv building NAME INPUT.ydr INPUT.ytd NEW_DIRECTORY [PARENT.ytd ...]",
+            "usage: americasm-assetconv repack-scene NAME SCENE.tsv NEW_DIRECTORY|--check [--max-bytes N]\n       americasm-assetconv repack-pools NAME SELECTION.tsv NEW_DIRECTORY|--check [--max-bytes N]\n       americasm-assetconv bounds MANIFEST.tsv NEW_DIRECTORY [--group]\n       americasm-assetconv pack NAME MANIFEST.tsv NEW_DIRECTORY [--repair-uv] [--stream-materials | --shared-materials KEYS.tsv] [--merge-static] [--distant-textures]\n       americasm-assetconv inventory INPUT OUTPUT [NAME_LIST ...]\n       americasm-assetconv building NAME INPUT.ydr INPUT.ytd NEW_DIRECTORY [PARENT.ytd ...]",
         ));
     }
     americasm_assetconv::inventory::inventory(&args[1], &args[2], &args[3..])

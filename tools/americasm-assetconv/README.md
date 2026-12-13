@@ -63,6 +63,31 @@ Use `--distant-textures` when repeating textures lose detail or turn black on di
 
 By default a non-finite UV rejects the pack. For a visual survey, append `--repair-uv` to project just those UV pairs onto the dominant local plane at one repeat per eight units. The report counts replacements per instance. This is an approximation. Finite UV pairs are unchanged, and invalid positions, normals and tangents still reject the job.
 
+## Build texture pools from a scene
+
+Use `repack-scene` to select textures directly from the static drawables you plan to load together.
+
+```text
+americasm-assetconv repack-scene streets scene.tsv --check
+americasm-assetconv repack-scene streets scene.tsv NEW_DIRECTORY [--max-bytes N]
+```
+
+The UTF-8 manifest uses one role and one relative path per line, separated by a tab. Resolve each path from the manifest directory. Use trusted local files and keep them unchanged while the command runs.
+
+```text
+draw	blocks/market.zdr
+draw	blocks/railway.zdr
+source	textures/walls.ttpf
+source	textures/roads.ttpf
+reuse	previous/district_0000.ttpf
+```
+
+- List one or more converter-generated static drawables under `draw`. Each declared shader must have one bound texture. Include all the models you need, including separate scenery and overlay models.
+- List original raw pools under `source`. Every required key must have one source, even if an earlier pack already includes it. Each drawable and source pool is limited to 256 MiB. The decoded drawable has the same limit.
+- Optionally list raw pools you will mount alongside the new files under `reuse`. Each must fit in 64 MiB. The command compares required keys against the originals, including streaming descriptors, every mip and padding. Only page locations can differ. It rejects duplicate keys across reused pools and reports stale matches.
+
+The summary counts unique required keys, verified reused keys and textures in the new output. When everything is already present the output contains only an empty `keys.tsv`. Otherwise it contains the new pools plus a table of their keys. Mount each reused pool once and load both sets before placing scenery. An offline match establishes file coverage. Engine registration, memory residency, download limits and visual quality still require separate checks.
+
 ## Select HD textures for smaller pools
 
 Use `repack-pools` on raw TTPF files previously written by this converter. Start with `--check` to build and verify each output in memory. Use a new directory to save the same pools and a new `keys.tsv` lookup table.
