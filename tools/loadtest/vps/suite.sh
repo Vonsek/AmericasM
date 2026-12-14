@@ -53,7 +53,7 @@ log "suite in $ROOT (quick=$QUICK) bin=$BIN"
 [[ -x "$BIN/americasm-server" && -x "$BIN/americasm-cli" ]] || { log "binaries missing: run setup.sh"; exit 1; }
 
 if ! (( QUICK )); then
-  step tests bash -c "cd '$REPO' && RUSTC_WRAPPER= cargo test --locked --release -p americasm-proto -p americasm-server -p americasm-cli 2>&1 | tail -400"
+  step tests bash -c "set -o pipefail; cd '$REPO' && RUSTC_WRAPPER= cargo test --locked --release -p americasm-proto -p americasm-server -p americasm-cli 2>&1 | tail -400"
 fi
 step bench bash -c "for n in 64 128 256 512 1024; do '$BIN/americasm-bench' --clients \$n --json; done"
 # The original rubber-band check: 64 clients on one circle, must report PASS.

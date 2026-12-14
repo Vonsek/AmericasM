@@ -161,9 +161,13 @@ python3 "$HERE/monitor.py" --pidfile "$PIDFILE" --out "$OUT/monitor" \
 MON_PID=$!
 
 if (( WAIT_PLAYER )); then
-  log "waiting for a real game client to join (any nickname not starting with sim-) ..."
-  until grep -h "player joined\|player connected" "$SRV"/server-*.log 2>/dev/null | grep -v "nickname=sim-" | grep -q nickname; do sleep 2; done
-  log "real player joined: $(grep -h "player joined\|player connected" "$SRV"/server-*.log | grep -v 'nickname=sim-' | tail -1 | grep -o 'nickname=[^ ]*')"
+  log "waiting for a real game client to join (any player not coming from 127.x) ..."
+  WAIT_UNTIL=$(( $(date +%s) + ${WAIT_PLAYER_MAX_SECS:-1200} ))
+  until grep -h "player joined\|player connected" "$SRV"/server-*.log 2>/dev/null | grep -v "src=127\." | grep -q nickname; do
+    if (( $(date +%s) > WAIT_UNTIL )); then log "no real player after ${WAIT_PLAYER_MAX_SECS:-1200} s: continuing with bots only"; break; fi
+    sleep 2
+  done
+  log "real player: $(grep -h "player joined\|player connected" "$SRV"/server-*.log | grep -v "src=127\." | tail -1 | grep -o 'nickname=[^ ]*' || echo none)"
   sleep 20
 fi
 
