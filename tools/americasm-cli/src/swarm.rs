@@ -47,8 +47,59 @@ const NEAR_M: f32 = 60.0;
 const SCORE_RADIUS_M: f32 = 120.0;
 /// How often each bot renders its peers (game frames are faster; 20 Hz keeps 1024 bots affordable).
 const RENDER_INTERVAL: Duration = Duration::from_millis(50);
-/// Nickname prefix; peers with it are scored against the truth table.
-const NICK_PREFIX: &str = "sim-";
+const CHAT_LINES: &[&str] = &[
+    "anyone selling a car?",
+    "lol",
+    "where is the garage",
+    "need a ride downtown",
+    "gg",
+    "who shot me??",
+    "meet at the gas station",
+    "brb",
+    "how do i get a job",
+    "this server is fun",
+    "police are at the bank",
+    "anyone wanna race",
+    "ty",
+    "ok",
+    "where are you",
+    "on my way",
+];
+const FIRST_NAMES: &[&str] = &[
+    "Jake", "Mia", "Carlos", "Ava", "Tyrone", "Sofia", "Liam", "Emma", "Marcus", "Chloe", "Diego",
+    "Zoe", "Ethan", "Lily", "Andre", "Nina", "Kyle", "Maya", "Omar", "Grace", "Lucas", "Ella",
+    "Mason", "Aria", "Jamal", "Ruby", "Noah", "Ivy", "Leo", "Jade", "Ryan", "Luna", "Dante",
+    "Kira",
+];
+const LAST_NAMES: &[&str] = &[
+    "Miller", "Garcia", "Brooks", "Reyes", "Hayes", "Turner", "Price", "Lopez", "Ward", "Stone",
+    "Cruz", "Bennett", "Vega", "Ross", "Hunt", "Diaz", "Fox", "Wells", "Pena", "Blake", "Cole",
+];
+const NICK_STYLES: &[&str] = &[
+    "{f}{l}{n}",
+    "{f}_{l}",
+    "x{f}{n}x",
+    "{l}{f}",
+    "{f}.{l}{n}",
+    "Officer{l}",
+    "{f}TheGreat",
+    "{f}{n}",
+];
+
+/// A believable player name (`JakeMiller92`, `Mia_Reyes`, ...), unique per index.
+fn human_nick(idx: usize, seed: u64) -> String {
+    let mut r = Rng::new(seed ^ 0x4E49_434B ^ (idx as u64).wrapping_mul(0x9E37));
+    let f = FIRST_NAMES[(r.next_u64() % FIRST_NAMES.len() as u64) as usize];
+    let l = LAST_NAMES[(r.next_u64() % LAST_NAMES.len() as u64) as usize];
+    let style = NICK_STYLES[(r.next_u64() % NICK_STYLES.len() as u64) as usize];
+    // The index is the name's number, which keeps names unique and reads like any gamer tag.
+    let n = idx.to_string();
+    if style.contains("{n}") {
+        style.replace("{f}", f).replace("{l}", l).replace("{n}", &n)
+    } else {
+        format!("{}{n}", style.replace("{f}", f).replace("{l}", l))
+    }
+}
 
 /// Network condition mix applied to the simulated players.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -200,6 +251,9 @@ pub struct SwarmConfig {
     pub summary_json: Option<std::path::PathBuf>,
     /// Print a progress line every N seconds (0 = quiet).
     pub progress_secs: u64,
+    /// Chaos storms during the measured window: mass disconnect + reconnect, everyone talking
+    /// at once, instant quit-and-rejoin with the same identity.
+    pub chaos: bool,
 }
 
 impl Default for SwarmConfig {
@@ -223,6 +277,7 @@ impl Default for SwarmConfig {
             timeline_csv: None,
             summary_json: None,
             progress_secs: 5,
+            chaos: false,
         }
     }
 }
@@ -509,6 +564,7 @@ struct Sec {
     deaths: u32,
     respawns: u32,
     gen_lag_max_us: u64,
+    event: Option<&'static str>,
 }
 
 impl Sec {
@@ -549,6 +605,9 @@ impl Sec {
         self.deaths += o.deaths;
         self.respawns += o.respawns;
         self.gen_lag_max_us = self.gen_lag_max_us.max(o.gen_lag_max_us);
+        if self.event.is_none() {
+            self.event = o.event;
+        }
     }
 }
 
@@ -616,6 +675,7 @@ struct Bot {
     next_bag: Instant,
     next_anim: Instant,
     talker: bool,
+    natural_talker: bool,
     talk_until: Option<Instant>,
     next_talk: Instant,
     voice_seq: u32,
@@ -693,7 +753,7 @@ impl Bot {
         };
         Ok(Self {
             idx,
-            nick: format!("{NICK_PREFIX}{idx:04}"),
+            nick: human_nick(idx, cfg.seed),
             identity,
             role,
             net,
@@ -715,6 +775,7 @@ impl Bot {
             next_bag: now + Duration::from_secs_f32(rng.range(2.0, 12.0)),
             next_anim: now + Duration::from_secs_f32(rng.range(10.0, 40.0)),
             talker,
+            natural_talker: talker,
             talk_until: None,
             next_talk: now + Duration::from_secs_f32(rng.range(3.0, 30.0)),
             voice_seq: 0,
@@ -828,6 +889,24 @@ fn dist<T: Copy + Into<f64>>(v: &[T]) -> Dist {
         p95: at(95),
         p99: at(99),
         max: s[n - 1],
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[allow(clippy::enum_variant_names)]
+enum Chaos {
+    DropStorm,
+    VoiceStorm,
+    RejoinStorm,
+}
+
+impl Chaos {
+    fn label(self) -> &'static str {
+        match self {
+            Self::DropStorm => "chaos:drop_storm_30pct",
+            Self::VoiceStorm => "chaos:everyone_talks_and_chats",
+            Self::RejoinStorm => "chaos:quit_rejoin_storm_20pct",
+        }
     }
 }
 
@@ -1168,6 +1247,8 @@ fn normalize_reason(r: &str) -> String {
 
 struct Shared {
     truth: Vec<TruthSlot>,
+    /// Simulated player nickname -> index (real players are not in it and are not scored).
+    nicks: HashMap<String, usize>,
     online: AtomicUsize,
     joined_ever: AtomicUsize,
     failed: AtomicUsize,
@@ -1202,6 +1283,9 @@ pub fn run_swarm(cfg: &SwarmConfig) -> Result<SwarmReport, String> {
 
     let shared = Arc::new(Shared {
         truth: (0..cfg.players).map(|_| TruthSlot::new()).collect(),
+        nicks: (0..cfg.players)
+            .map(|i| (human_nick(i, cfg.seed), i))
+            .collect(),
         online: AtomicUsize::new(0),
         joined_ever: AtomicUsize::new(0),
         failed: AtomicUsize::new(0),
@@ -1379,7 +1463,7 @@ pub fn run_swarm(cfg: &SwarmConfig) -> Result<SwarmReport, String> {
 
     if let Some(path) = &cfg.timeline_csv {
         let mut csv = String::from(
-            "t_s,phase,online,joins,join_fail,drops,quits,rtt_p50,rtt_p99,added_rtt_p50,added_rtt_p95,added_rtt_p99,loss_pct,rx_pps,rx_kbps,visual_delay_p50,visual_delay_p95,visual_err_p95_m,hitches,snaps_back,extrap_pct,near_visible_pct,peers_seen,force_tp,chat_rx,voice_tx,voice_rx,shots,damage_acks,gen_lag_ms\n",
+            "t_s,phase,online,joins,join_fail,drops,quits,rtt_p50,rtt_p99,added_rtt_p50,added_rtt_p95,added_rtt_p99,loss_pct,rx_pps,rx_kbps,visual_delay_p50,visual_delay_p95,visual_err_p95_m,hitches,snaps_back,extrap_pct,near_visible_pct,peers_seen,force_tp,chat_rx,voice_tx,voice_rx,shots,damage_acks,gen_lag_ms,event\n",
         );
         for (i, s) in secs.iter().enumerate() {
             let rtt = dist(&s.rtt);
@@ -1388,7 +1472,7 @@ pub fn run_swarm(cfg: &SwarmConfig) -> Result<SwarmReport, String> {
             let ve = dist(&s.visual_err_m);
             let _ = writeln!(
                 csv,
-                "{i},{},{},{},{},{},{},{:.0},{:.0},{:.0},{:.0},{:.0},{:.3},{:.1},{:.1},{:.0},{:.0},{:.2},{},{},{:.2},{:.1},{:.1},{},{},{},{},{},{},{:.2}",
+                "{i},{},{},{},{},{},{},{:.0},{:.0},{:.0},{:.0},{:.0},{:.3},{:.1},{:.1},{:.0},{:.0},{:.2},{},{},{:.2},{:.1},{:.1},{},{},{},{},{},{},{:.2},{}",
                 if i >= measure_sec { "steady" } else { "join" },
                 s.online,
                 s.joins,
@@ -1442,6 +1526,7 @@ pub fn run_swarm(cfg: &SwarmConfig) -> Result<SwarmReport, String> {
                 s.shots,
                 s.damage_acks,
                 s.gen_lag_max_us as f64 / 1000.0,
+                s.event.unwrap_or(""),
             );
         }
         std::fs::write(path, csv).map_err(|e| format!("write {}: {e}", path.display()))?;
@@ -1473,8 +1558,19 @@ fn drive(
     let mut next_tick = start;
     let mut last_step = start;
     let mut next_second = start + Duration::from_secs(1);
-    let mut voice_payload = vec![0u8; 96];
+    let mut voice_payload = [0u8; 96];
     let mut second_lag_us = 0u64;
+    // Chaos storms at fixed points of the measured window, the same instant on every thread.
+    let window = end.saturating_duration_since(measure_from);
+    let mut chaos: Vec<(Instant, Chaos)> = if cfg.chaos {
+        vec![
+            (measure_from + window.mul_f32(0.25), Chaos::DropStorm),
+            (measure_from + window.mul_f32(0.50), Chaos::VoiceStorm),
+            (measure_from + window.mul_f32(0.70), Chaos::RejoinStorm),
+        ]
+    } else {
+        Vec::new()
+    };
 
     while Instant::now() < end {
         let now = Instant::now();
@@ -1497,31 +1593,39 @@ fn drive(
         if per_second {
             next_second += Duration::from_secs(1);
         }
+        let fire: Option<Chaos> = match chaos.first() {
+            Some(&(at, kind)) if now >= at => {
+                chaos.remove(0);
+                out.sec(sec_idx).event = Some(kind.label());
+                Some(kind)
+            }
+            _ => None,
+        };
 
         for b in &mut bots {
             match b.phase {
                 Phase::Waiting => {
-                    if now >= b.join_at {
-                        if let Err(e) = b.start_connect(cfg, now) {
-                            *out.join_fail_reasons
-                                .entry(normalize_reason(&e))
-                                .or_default() += 1;
-                            out.sec(sec_idx).join_fail += 1;
-                            shared.failed.fetch_add(1, Ordering::Relaxed);
-                            b.phase = Phase::Away(None);
-                        }
+                    if now >= b.join_at
+                        && let Err(e) = b.start_connect(cfg, now)
+                    {
+                        *out.join_fail_reasons
+                            .entry(normalize_reason(&e))
+                            .or_default() += 1;
+                        out.sec(sec_idx).join_fail += 1;
+                        shared.failed.fetch_add(1, Ordering::Relaxed);
+                        b.phase = Phase::Away(None);
                     }
                     continue;
                 }
                 Phase::Away(back) => {
-                    if back.is_some_and(|t| now >= t) {
-                        if let Err(e) = b.start_connect(cfg, now) {
-                            *out.join_fail_reasons
-                                .entry(normalize_reason(&e))
-                                .or_default() += 1;
-                            out.sec(sec_idx).join_fail += 1;
-                            b.phase = Phase::Away(None);
-                        }
+                    if back.is_some_and(|t| now >= t)
+                        && let Err(e) = b.start_connect(cfg, now)
+                    {
+                        *out.join_fail_reasons
+                            .entry(normalize_reason(&e))
+                            .or_default() += 1;
+                        out.sec(sec_idx).join_fail += 1;
+                        b.phase = Phase::Away(None);
                     }
                     continue;
                 }
@@ -1602,6 +1706,37 @@ fn drive(
                 }
             }
             for _ in b.transport.drain_vehicle_motion() {}
+
+            match fire {
+                Some(Chaos::DropStorm) if b.rng.chance(0.3) => {
+                    // Connection loss for 30% at once (an ISP hiccup), all back 8-15 s later.
+                    b.transport = ClientTransport::new();
+                    b.phase =
+                        Phase::Away(Some(now + Duration::from_secs_f32(b.rng.range(8.0, 15.0))));
+                    shared.online.fetch_sub(1, Ordering::Relaxed);
+                    shared.truth[b.idx].online.store(false, Ordering::Relaxed);
+                    out.sec(sec_idx).quits += 1;
+                    continue;
+                }
+                Some(Chaos::VoiceStorm) => {
+                    b.talker = true;
+                    b.talk_until = Some(now + Duration::from_secs(10));
+                    b.voice_sent_until = now;
+                    b.next_chat = now + Duration::from_secs_f32(b.rng.range(0.0, 3.0));
+                }
+                Some(Chaos::RejoinStorm) if b.rng.chance(0.2) => {
+                    // Quit and come straight back with the same identity (game restart / alt-F4).
+                    b.transport.disconnect("player quit");
+                    b.transport = ClientTransport::new();
+                    b.phase =
+                        Phase::Away(Some(now + Duration::from_secs_f32(b.rng.range(0.5, 2.0))));
+                    shared.online.fetch_sub(1, Ordering::Relaxed);
+                    shared.truth[b.idx].online.store(false, Ordering::Relaxed);
+                    out.sec(sec_idx).quits += 1;
+                    continue;
+                }
+                _ => {}
+            }
 
             // Churn: some players leave (cleanly or by losing connection) and come back later.
             if per_second && churn_per_sec > 0.0 && b.rng.chance(churn_per_sec) {
@@ -1690,6 +1825,7 @@ fn drive(
                     }
                     Some(_) => {
                         b.talk_until = None;
+                        b.talker = b.natural_talker;
                         b.next_talk = now + Duration::from_secs_f32(b.rng.range(10.0, 60.0));
                     }
                     None if now >= b.next_talk => {
@@ -1767,10 +1903,8 @@ fn drive(
             if now >= b.next_chat {
                 b.next_chat =
                     now + Duration::from_secs_f32(b.rng.exp(cfg.chat_mean_secs.max(1.0)) + 1.0);
-                if b.transport
-                    .send_chat(&format!("hello from {}", b.nick))
-                    .is_ok()
-                {
+                let line = CHAT_LINES[(b.rng.next_u64() % CHAT_LINES.len() as u64) as usize];
+                if b.transport.send_chat(line).is_ok() {
                     out.sec(sec_idx).chat_tx += 1;
                 }
             }
@@ -1875,9 +2009,7 @@ fn render_and_score(b: &mut Bot, shared: &Shared, now: Instant, steady: bool, s:
     // Learn which peers are simulated players (by nickname) once.
     for (&pid, rp) in b.transport.remote_players() {
         if !b.peer_idx.contains_key(&pid)
-            && let Some(n) = rp.nickname.strip_prefix(NICK_PREFIX)
-            && let Ok(j) = n.parse::<usize>()
-            && j < shared.truth.len()
+            && let Some(&j) = shared.nicks.get(&rp.nickname)
         {
             b.peer_idx.insert(pid, j);
         }
@@ -2003,6 +2135,16 @@ mod tests {
             let step = ((m.pos[0] - before[0]).powi(2) + (m.pos[1] - before[1]).powi(2)).sqrt();
             assert!(step <= 27.0 * 0.04 + 1e-3);
             assert!(m.pos[0].abs() <= 2000.0 && m.pos[1].abs() <= 2000.0);
+        }
+    }
+
+    #[test]
+    fn human_nicks_are_unique_and_short() {
+        let mut seen = std::collections::HashSet::new();
+        for i in 0..5000 {
+            let n = human_nick(i, 1);
+            assert!(n.len() <= 32, "{n}");
+            assert!(seen.insert(n), "duplicate nick for {i}");
         }
     }
 

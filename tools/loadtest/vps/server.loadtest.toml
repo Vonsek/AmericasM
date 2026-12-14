@@ -1,0 +1,96 @@
+# ==============================================================================
+# AmericasM 1024-player load test server (tools/loadtest/vps/server.loadtest.toml)
+# run.sh copies this into the run folder and fills in @PORT@, @ONESYNC@ and @RESOURCES@.
+# Based on the first-run wizard's freeroam config plus the bundled gameplay resources, without
+# the character creator (a script cannot press its "Create and enter world" button).
+# ==============================================================================
+
+[server]
+name = "AmericasM 1024 load test"
+bind = "0.0.0.0:@PORT@"
+asset_http_bind = "0.0.0.0:@ASSET_PORT@"
+profile = "high"
+max_players = 1024
+tick_rate_hz = 25
+tags = ["freeroam", "cross-play"]
+
+[visibility]
+visibility = "private"
+whitelist_enabled = false
+whitelist_ids = []
+
+[world]
+preset = "freeroam"
+enable_police = true
+enable_wanted_police = true
+enable_npc_encounters = true
+traffic_density = 1.0
+ped_density = 1.0
+onesync_population_mode = "@ONESYNC@"
+enable_pvp = true
+purge_story_hud = true
+weather = "CLEAR"
+time_hour = 12
+time_minute = 0
+freeze_clock = false
+enable_economy = false
+# Keep server ownership checks independent of the optional roleplay scripts.
+disable_sp_economy = true
+enable_voice = true
+
+[resources]
+resources_dir = "@RESOURCES@"
+enabled_resources = [
+    "americasm-lib",
+    "americasm-permissions",
+    "americasm-core-ui",
+    "americasm-loadingscreen",
+    "americasm-freeroam-template",
+    "americasm-spawnmanager",
+    "americasm-chat",
+    "americasm-admin",
+    "americasm-admin-menu",
+    "americasm-vehicles",
+    "americasm-voice-ui",
+    "americasm-resmon",
+    "americasm-queue",
+    "americasm-emotes",
+    "americasm-weaponwheel",
+    "americasm-welcome",
+    "americasm-shops",
+    "americasm-economy",
+    "americasm-inventory",
+    "americasm-jobs-starter",
+    "americasm-garage",
+    "americasm-death-respawn",
+    "americasm-map-markers",
+]
+disabled_resources = ["americasm-character-creator"]
+
+[admin]
+enable_anticheat = true
+# Anti-Cheat v2 (log | warn | snapback | kick | ban): impossible speed and teleports are put
+# back (snapback); a player is kicked only after ignoring 3 snapbacks in a row.
+ac_movement_speed = "snapback"
+ac_teleport = "snapback"
+allow_loopback_admin = false
+admin_identities = []
+admin_api_bind = "127.0.0.1:30123"
+rcon_bind = "127.0.0.1:30121"
+web_panel_bind = "off"
+
+[ace]
+principals = []
+rules = []
+
+[capabilities]
+allow_http_resources = []
+allow_ace_mutate_resources = ["americasm-permissions"]
+allow_csharp_resources = []
+
+# Clothing stores and barbers: the only places a locked character can change clothes, hair or
+# beard. One line per shop: id = "clothing|barber | Name | x, y, z | radius". Both spots below
+# were stood on in-game near Harbor Plaza.
+[shop_zones]
+harbor_clothing_1 = "clothing | Harbor Outfitters | -5284.2, 3466.2, 65.9 | 8"
+harbor_barber_1 = "barber | Back Alley Barber | -5364.0, 3456.1, 66.8 | 8"

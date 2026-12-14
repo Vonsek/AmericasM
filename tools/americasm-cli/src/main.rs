@@ -271,6 +271,9 @@ enum Commands {
         /// Write the summary JSON here.
         #[arg(long)]
         summary: Option<PathBuf>,
+        /// Chaos storms in the measured window (mass drop + reconnect, voice storm, rejoin storm).
+        #[arg(long, default_value_t = false)]
+        chaos: bool,
     },
     /// Launch the Visual NUI Workbench to preview and test a resource's NUI without starting the game.
     Workbench {
@@ -789,6 +792,7 @@ fn main() -> ExitCode {
             seed,
             timeline,
             summary,
+            chaos,
         } => {
             let Some(net_mix) = NetMix::parse(&net) else {
                 eprintln!("error: --net must be lan, realistic or bad");
@@ -810,6 +814,7 @@ fn main() -> ExitCode {
                 seed,
                 timeline_csv: timeline,
                 summary_json: summary,
+                chaos,
                 ..SwarmConfig::default()
             };
             if let Some(path) = places {
