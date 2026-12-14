@@ -13,6 +13,7 @@ pub mod import_fivem;
 pub mod scaffold;
 pub mod sig_verify;
 pub mod stress;
+pub mod swarm;
 pub mod validate;
 pub mod workbench;
 
@@ -47,6 +48,7 @@ pub use stress::{
     DEFAULT_STRESS_TICK_HZ, RttPercentiles, SnapshotMotionTracker, StressConfig, StressReport,
     circular_motion_state, compute_rtt_percentiles, run_stress_test,
 };
+pub use swarm::{NetMix, Place, SwarmConfig, SwarmReport, default_places, load_places, run_swarm};
 pub use validate::{ValidationReport, lint_flat_industrial_css, validate_path};
 pub use workbench::{
     DEFAULT_WORKBENCH_POLL_MS, DEFAULT_WORKBENCH_PORT, WORKBENCH_CSS, WORKBENCH_HTML,

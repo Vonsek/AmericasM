@@ -9,7 +9,7 @@ use americasm_cli::{
     ConflictsCliOptions, DEFAULT_DEV_POLL_INTERVAL_MS, DEFAULT_DISCONTINUITY_THRESHOLD_M,
     DEFAULT_SNAPBACK_THRESHOLD_M, DEFAULT_STRESS_ADDR, DEFAULT_STRESS_CLIENTS,
     DEFAULT_STRESS_DURATION_SECS, DEFAULT_STRESS_RAMP_MS, DEFAULT_STRESS_TICK_HZ,
-    DEFAULT_WORKBENCH_POLL_MS, DEFAULT_WORKBENCH_PORT, DevWatchConfig, ImportOutcome, StressConfig,
+    DEFAULT_WORKBENCH_POLL_MS, DEFAULT_WORKBENCH_PORT, DevWatchConfig, ImportOutcome, NetMix, StressConfig, SwarmConfig, load_places, run_swarm,
     TemplateKind, WorkbenchConfig, check_assets, evaluate_conflicts_exit_code,
     format_extraction_json, generate_docs, import_fivem, run_conflicts_check, run_dev_watch,
     run_i18n_check, run_i18n_extract, run_i18n_template, run_resource_tests_profiled, run_stress_test,
@@ -216,6 +216,61 @@ enum Commands {
         /// Emit only the compact JSON summary line (omit the human-readable table).
         #[arg(long, default_value_t = false)]
         json: bool,
+    },
+    /// Simulate many realistic players (walk, drive, fight, voice, chat, churn, real network
+    /// conditions) and measure what they would see: lag, stutter, rubber-banding, visibility.
+    Swarm {
+        /// Target server UDP address (`host:port`).
+        #[arg(long, default_value = "127.0.0.1:30120")]
+        addr: String,
+        /// Number of simulated players.
+        #[arg(long, default_value_t = 64)]
+        players: usize,
+        /// Seconds measured after the last player joined.
+        #[arg(long, default_value_t = 60)]
+        duration: u64,
+        /// Players that start joining per second.
+        #[arg(long, default_value_t = 20.0)]
+        join_rate: f32,
+        /// Movement send rate per player in Hz.
+        #[arg(long, default_value_t = 25)]
+        tick_hz: u16,
+        /// Network conditions: `lan`, `realistic` (fibre/cable/wifi/mobile mix) or `bad`.
+        #[arg(long, default_value = "realistic")]
+        net: String,
+        /// Places CSV (`label,x,y,z,weight,radius_m`); default: the bundled harbor town spots.
+        #[arg(long)]
+        places: Option<PathBuf>,
+        /// Area for players not at a place: `min_x,min_y,max_x,max_y`.
+        #[arg(long)]
+        bounds: Option<String>,
+        /// Share of players gathered around places (0..1); the rest spread over the area.
+        #[arg(long, default_value_t = 0.5)]
+        hotspot_share: f32,
+        /// Percent of players that leave per minute (half come back later).
+        #[arg(long, default_value_t = 3.0)]
+        churn: f32,
+        /// Share of players who talk on proximity voice now and then.
+        #[arg(long, default_value_t = 0.25)]
+        voice_share: f32,
+        /// Mean seconds between chat lines per player (0 = off).
+        #[arg(long, default_value_t = 120.0)]
+        chat_mean_secs: f32,
+        /// Driver threads (0 = one per CPU core).
+        #[arg(long, default_value_t = 0)]
+        threads: usize,
+        /// Use one shared source IP even on loopback (tests per-IP limits).
+        #[arg(long, default_value_t = false)]
+        shared_ip: bool,
+        /// Random seed (same seed = same players and paths).
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        /// Write a per-second timeline CSV here.
+        #[arg(long)]
+        timeline: Option<PathBuf>,
+        /// Write the summary JSON here.
+        #[arg(long)]
+        summary: Option<PathBuf>,
     },
     /// Launch the Visual NUI Workbench to preview and test a resource's NUI without starting the game.
     Workbench {
@@ -709,6 +764,76 @@ fn main() -> ExitCode {
                     } else {
                         ExitCode::FAILURE
                     }
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Commands::Swarm {
+            addr,
+            players,
+            duration,
+            join_rate,
+            tick_hz,
+            net,
+            places,
+            bounds,
+            hotspot_share,
+            churn,
+            voice_share,
+            chat_mean_secs,
+            threads,
+            shared_ip,
+            seed,
+            timeline,
+            summary,
+        } => {
+            let Some(net_mix) = NetMix::parse(&net) else {
+                eprintln!("error: --net must be lan, realistic or bad");
+                return ExitCode::FAILURE;
+            };
+            let mut cfg = SwarmConfig {
+                addr,
+                players,
+                duration_secs: duration,
+                join_rate,
+                tick_hz,
+                net_mix,
+                hotspot_share: hotspot_share.clamp(0.0, 1.0),
+                churn_pct_per_min: churn,
+                voice_share: voice_share.clamp(0.0, 1.0),
+                chat_mean_secs,
+                threads,
+                spread_source_ips: !shared_ip,
+                seed,
+                timeline_csv: timeline,
+                summary_json: summary,
+                ..SwarmConfig::default()
+            };
+            if let Some(path) = places {
+                match load_places(&path) {
+                    Ok(p) => cfg.places = p,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            if let Some(b) = bounds {
+                let v: Vec<f32> = b.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                if v.len() != 4 || v[0] >= v[2] || v[1] >= v[3] {
+                    eprintln!("error: --bounds must be min_x,min_y,max_x,max_y");
+                    return ExitCode::FAILURE;
+                }
+                cfg.map_bounds = [v[0], v[1], v[2], v[3]];
+            }
+            match run_swarm(&cfg) {
+                Ok(report) => {
+                    print!("{}", report.format_table());
+                    println!("JSON: {}", report.to_json());
+                    ExitCode::SUCCESS
                 }
                 Err(err) => {
                     eprintln!("error: {err}");

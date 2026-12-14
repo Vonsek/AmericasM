@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io;
-use std::net::{Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -620,6 +620,8 @@ pub struct ClientTransport {
     wire_tx_buf: Vec<u8>,
     plain_rx_buf: Vec<u8>,
     rx_buf: [u8; MAX_WIRE_PACKET_SIZE + 64],
+    /// Local source IP for the UDP socket; `None` binds the wildcard address.
+    local_bind_ip: Option<IpAddr>,
 }
 
 impl Default for ClientTransport {
@@ -634,6 +636,7 @@ impl ClientTransport {
         let now = Instant::now();
         Self {
             socket: None,
+            local_bind_ip: None,
             impairment: None,
             server_addr: None,
             status: ConnectionStatus::Disconnected,
@@ -769,6 +772,13 @@ impl ClientTransport {
     }
 
     /// Overrides handshake and idle timeouts (useful for integration tests).
+    /// Binds the next `connect` to this local source IP instead of the wildcard address.
+    /// Load tests use distinct loopback IPs (`127.x.y.z`) so a crowd of simulated players on
+    /// one host is not one IP to the server's per-IP rate limits.
+    pub fn set_local_bind_ip(&mut self, ip: Option<IpAddr>) {
+        self.local_bind_ip = ip;
+    }
+
     pub fn set_timeouts(&mut self, connect_timeout: Duration, idle_timeout: Duration) {
         self.connect_timeout = connect_timeout;
         self.idle_timeout = idle_timeout;
@@ -934,10 +944,10 @@ impl ClientTransport {
             }
         };
 
-        let bind_addr = if addr.is_ipv6() {
-            "[::]:0"
-        } else {
-            "0.0.0.0:0"
+        let bind_addr = match self.local_bind_ip {
+            Some(ip) => SocketAddr::new(ip, 0),
+            None if addr.is_ipv6() => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+            None => SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0),
         };
         let socket = UdpSocket::bind(bind_addr)?;
         socket.set_nonblocking(true)?;
