@@ -85,9 +85,10 @@ pub use sandbox::{
 /// Maximum queued events/logs buffered inside a single VM execution turn.
 const MAX_PENDING_OPS: usize = 512;
 
-/// Maximum events queued in one VM execution turn while at least one of them is for clients.
-/// A resource that splits a large value into parts sends one event per part (a 1 MiB value is
-/// about 1,500 parts), and the server paces client events instead of sending them in one burst.
+/// Maximum events queued in one VM execution turn while at least one of them goes over the
+/// network: to clients (server VM) or to the server (client VM). A resource that splits a large
+/// value into parts sends one event per part (a 1 MiB value is about 1,500 parts), and the
+/// sending transport paces them instead of sending them in one burst.
 const MAX_PENDING_CLIENT_EVENTS: usize = 8192;
 
 /// Hard cap on concurrent cooperative threads (`CreateThread` + pending `SetTimeout`) per resource VM.
@@ -733,7 +734,11 @@ impl BridgeState {
     /// and [`Self::flush_to_host`] logs a warning: a script that sends too much in one call must
     /// not lose events without a trace. Returns whether the event was queued.
     fn queue_event(&mut self, ev: OutboundEvent) -> bool {
-        let limit = if matches!(ev, OutboundEvent::Client { .. }) {
+        // In a client VM, `Server` events are `TriggerServerEvent` and friends: network events.
+        let limit = if matches!(
+            ev,
+            OutboundEvent::Client { .. } | OutboundEvent::Server { .. }
+        ) {
             MAX_PENDING_CLIENT_EVENTS
         } else {
             MAX_PENDING_OPS
@@ -9915,8 +9920,8 @@ mod queue_event_tests {
         for i in 0..2_000 {
             assert!(br.queue_event(client_part(i)), "part {i} is queued");
         }
-        // Other events keep the old per-call limit.
-        assert!(!br.queue_event(OutboundEvent::Server {
+        // Local events keep the old per-call limit.
+        assert!(!br.queue_event(OutboundEvent::Local {
             resource: "bigpush".to_owned(),
             name: "done".to_owned(),
             args: Vec::new(),
@@ -9947,5 +9952,25 @@ mod queue_event_tests {
                 "parts keep their order"
             );
         }
+    }
+
+    /// A client script that splits a value sends one `TriggerServerEvent` per part, like a
+    /// server resource does with client events.
+    #[test]
+    fn server_bound_parts_from_a_client_script_share_the_network_limit() {
+        let mut br = BridgeState::default();
+        for i in 0..MAX_PENDING_CLIENT_EVENTS as i64 {
+            assert!(br.queue_event(OutboundEvent::Server {
+                resource: "bigsend".to_owned(),
+                name: "up:part".to_owned(),
+                args: vec![ScriptValue::Int(i)],
+            }));
+        }
+        assert!(!br.queue_event(OutboundEvent::Server {
+            resource: "bigsend".to_owned(),
+            name: "up:part".to_owned(),
+            args: Vec::new(),
+        }));
+        assert_eq!(br.dropped_events, 1);
     }
 }

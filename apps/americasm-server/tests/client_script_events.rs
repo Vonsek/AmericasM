@@ -115,8 +115,14 @@ fn send_all(t: &mut ClientTransport, id: i64, size: i64) {
             ScriptValue::Bytes(part(id, i, len)),
         ])
         .unwrap();
-        let _ = t.send_net_event("up:part", &args);
+        assert_eq!(t.send_script_event("up:part", &args).ok(), Some(true));
     }
+}
+
+/// Seconds the pacing needs for `size` bytes, plus slack for a slow test machine.
+fn paced_wait(size: i64) -> Duration {
+    let parts = (size + PART_BYTES - 1) / PART_BYTES;
+    Duration::from_secs_f64(parts as f64 / americasm_proto::client::SCRIPT_EVENTS_PER_SEC + 15.0)
 }
 
 /// Pumps until the server confirms transfer `id`, the client drops, or the wait runs out.
@@ -147,27 +153,15 @@ fn wait_done(
     None
 }
 
-// Fails on dev/3.0 + #111 (2026-12-15): 1 KiB and 16 KiB arrive; 64 KiB and 256 KiB lose parts to
-// the server's NetEvent rate limit (24 burst, 12/s, `RateLimitPolicy`), with the client still
-// connected; 1 MiB makes the client drop itself with "Reliable send queue overflow.". Which fix
-// is wanted touches anticheat limits, so it waits for the maintainer's decision.
-#[test]
-#[ignore = "reproduces a known limit; see the comment above"]
-fn large_multi_part_uploads_reach_the_server_intact() {
-    let root = temp_resources("sizes");
+fn upload_sizes(tag: &str, sizes: &[(i64, i64)]) {
+    let root = temp_resources(tag);
     let mut server = bind_server(&root);
     let mut failures = Vec::new();
-    for (id, size) in [
-        (1, KIB),
-        (2, 16 * KIB),
-        (3, 64 * KIB),
-        (4, 256 * KIB),
-        (5, 1024 * KIB),
-    ] {
+    for &(id, size) in sizes {
         let mut t = connect(&mut server, &format!("Uploader{id}"));
         let started = Instant::now();
         send_all(&mut t, id, size);
-        let done = wait_done(&mut server, &mut t, id, Duration::from_secs(30));
+        let done = wait_done(&mut server, &mut t, id, paced_wait(size));
         eprintln!(
             "upload {id}: {size} bytes -> {done:?} after {:.1} s, client {:?} {:?}",
             started.elapsed().as_secs_f32(),
@@ -188,4 +182,73 @@ fn large_multi_part_uploads_reach_the_server_intact() {
         failures.is_empty(),
         "uploads that did not arrive intact: {failures:?}"
     );
+}
+
+// Before pacing (dev/3.0 + #111, 2026-12-15): 64 KiB and 256 KiB lost parts to the server's
+// NetEvent rate limit (24 burst, 12/s, `RateLimitPolicy`) with the client still connected, and
+// 1 MiB made the client drop itself with "Reliable send queue overflow.".
+#[test]
+fn multi_part_uploads_reach_the_server_intact() {
+    upload_sizes("sizes", &[(1, KIB), (2, 16 * KIB), (3, 64 * KIB)]);
+}
+
+/// The same for 256 KiB and 1 MiB: about 3.5 minutes at the paced rate.
+#[test]
+#[ignore = "slow: about 3.5 minutes"]
+fn very_large_multi_part_uploads_reach_the_server_intact() {
+    upload_sizes("large", &[(4, 256 * KIB), (5, 1024 * KIB)]);
+}
+
+/// A burst far past the reliable window stays queued on the client instead of disconnecting it,
+/// leaves at the paced rate, and a backlog past its limit drops new events with a count.
+#[test]
+fn a_huge_burst_is_paced_without_disconnecting_and_the_backlog_is_bounded() {
+    let root = temp_resources("burst");
+    let mut server = bind_server(&root);
+    let mut t = connect(&mut server, "Burst");
+    send_all(&mut t, 6, 1024 * KIB);
+    let (queued, _) = t.script_event_backlog();
+    assert!(
+        queued > 1_000,
+        "most of 1 MiB waits on the client: {queued}"
+    );
+
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(3) {
+        server.step(Instant::now());
+        let _ = t.poll();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(
+        t.status(),
+        ConnectionStatus::Connected,
+        "{:?}",
+        t.last_disconnect_reason()
+    );
+    let (left, _) = t.script_event_backlog();
+    let sent = queued - left;
+    let max = (3.5 * americasm_proto::client::SCRIPT_EVENTS_PER_SEC) as usize + 1;
+    assert!(sent >= 20 && sent <= max, "paced: {sent} parts left in 3 s");
+
+    let body = vec![b'x'; 700];
+    let mut accepted = 0;
+    loop {
+        match t.send_script_event("up:fill", &body) {
+            Ok(true) => accepted += 1,
+            Ok(false) => break,
+            Err(e) => panic!("{e}"),
+        }
+        assert!(accepted < 100_000, "the backlog is bounded");
+    }
+    assert_eq!(t.take_script_events_dropped(), 1);
+    assert_eq!(t.take_script_events_dropped(), 0);
+    assert_eq!(t.status(), ConnectionStatus::Connected);
+
+    t.disconnect("done");
+    assert_eq!(
+        t.script_event_backlog(),
+        (0, 0),
+        "a disconnect clears the backlog"
+    );
+    let _ = std::fs::remove_dir_all(&root);
 }

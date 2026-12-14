@@ -4,7 +4,7 @@
 //! Runs strictly on host sockets (`std::net::UdpSocket`), completely isolated from
 //! `larp-hle`'s title networking loopback shim.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::io;
 use std::net::{Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
@@ -28,7 +28,9 @@ use crate::identity::{IdentityError, PlayerIdentity, PlayerIdentityId};
 use crate::impair::{ImpairedUdpSocket, ImpairmentStats, NetImpairmentConfig};
 use crate::interp::{InterpolatedState, RemotePlayer};
 use crate::net_timeline::RenderClock;
-use crate::reliability::{DEFAULT_RESEND_INTERVAL, ReliableChannel};
+use crate::reliability::{
+    DEFAULT_RESEND_INTERVAL, MAX_IN_FLIGHT, MAX_IN_FLIGHT_BYTES, ReliableChannel,
+};
 use crate::state_bag::{BagTarget, BagValue, StateBagDelta, StateBagStore};
 use crate::sync::{
     AnimSync, CharacterAppearance, CharacterCreateRequest, CharacterResult, DamageAck, DoorState,
@@ -132,6 +134,21 @@ const MAX_RECV_PER_POLL: usize = 4096;
 const MAX_PENDING_BAG_DELTAS: usize = 512;
 const MAX_PENDING_WORLD_EVENTS: usize = 512;
 const MAX_PENDING_VOICE_FRAMES: usize = 256;
+
+/// Client script events to the server leave at most this many at once and this many per second.
+/// The server's default `RateLimitPolicy` allows 24 at once and 12 per second for every NetEvent
+/// of a client, game events included, and drops the rest without telling the script. Scripts get
+/// half the burst and two thirds of the rate, so the game's own events keep room.
+const SCRIPT_EVENT_BURST: f64 = 12.0;
+pub const SCRIPT_EVENTS_PER_SEC: f64 = 8.0;
+/// Script events also wait while the reliable window is half full, so a script that splits a
+/// large value into parts never overflows it (which disconnects the client).
+const SCRIPT_WINDOW_PACKETS: usize = MAX_IN_FLIGHT / 2;
+const SCRIPT_WINDOW_BYTES: usize = MAX_IN_FLIGHT_BYTES / 2;
+/// Most script event bytes waiting to be paced. Past it new events are dropped and counted.
+const MAX_SCRIPT_BACKLOG_BYTES: usize = 16 * 1024 * 1024;
+/// A backlog that needs longer than this to leave is reported once, until it empties.
+const SCRIPT_BACKLOG_WARN_SECS: f64 = 5.0;
 const MAX_CLIENT_DOORS: usize = 2048;
 
 /// Maximum simultaneous remote players tracked by a [`ClientTransport`] (memory DoS guard).
@@ -616,6 +633,14 @@ pub struct ClientTransport {
     rx_wire_bytes: u64,
     replay_window_drops: u64,
 
+    /// Client script events to the server waiting for the pacing budget, oldest first.
+    script_backlog: VecDeque<(String, Vec<u8>)>,
+    script_backlog_bytes: usize,
+    script_tokens: f64,
+    script_tokens_at: Instant,
+    script_backlog_warned: bool,
+    script_events_dropped: u64,
+
     tx_buf: Vec<u8>,
     wire_tx_buf: Vec<u8>,
     plain_rx_buf: Vec<u8>,
@@ -720,6 +745,12 @@ impl ClientTransport {
             rx_packets_per_sec: 0,
             rx_wire_bytes: 0,
             replay_window_drops: 0,
+            script_backlog: VecDeque::new(),
+            script_backlog_bytes: 0,
+            script_tokens: SCRIPT_EVENT_BURST,
+            script_tokens_at: now,
+            script_backlog_warned: false,
+            script_events_dropped: 0,
             tx_buf: Vec::with_capacity(MAX_PACKET_SIZE),
             wire_tx_buf: Vec::with_capacity(MAX_WIRE_PACKET_SIZE),
             plain_rx_buf: Vec::with_capacity(MAX_PACKET_SIZE),
@@ -974,6 +1005,9 @@ impl ClientTransport {
         self.server_info = ServerInfo::default();
         self.last_error = None;
         self.reliable.reset();
+        self.script_backlog.clear();
+        self.script_backlog_bytes = 0;
+        self.script_backlog_warned = false;
         self.remote_players.clear();
         self.recently_left.clear();
         self.retired_pose_ticks.clear();
@@ -1702,6 +1736,81 @@ impl ClientTransport {
     }
 
     /// Sends a resource-based reliable `NetEvent` with an explicit routing target.
+    /// Sends an event from a client script to the server, paced so it is neither dropped by the
+    /// server's default event rate limit nor overflows the reliable window. Events keep their
+    /// order and leave from here and from [`Self::poll`]. Returns `Ok(false)` when the backlog
+    /// already holds [`MAX_SCRIPT_BACKLOG_BYTES`]: the event is dropped and counted (see
+    /// [`Self::take_script_events_dropped`]).
+    pub fn send_script_event(
+        &mut self,
+        name: &str,
+        payload: &[u8],
+    ) -> Result<bool, TransportError> {
+        if self.local_player_id.is_none() {
+            return Err(TransportError::NotConnected);
+        }
+        let size = name.len() + payload.len();
+        if self.script_backlog_bytes + size > MAX_SCRIPT_BACKLOG_BYTES {
+            self.script_events_dropped += 1;
+            tracing::warn!(
+                event = name,
+                queued_events = self.script_backlog.len(),
+                queued_bytes = self.script_backlog_bytes,
+                "client script event dropped: too much is already waiting to be sent to the server"
+            );
+            return Ok(false);
+        }
+        self.script_backlog
+            .push_back((name.to_owned(), payload.to_vec()));
+        self.script_backlog_bytes += size;
+        self.drain_script_events(Instant::now())?;
+        Ok(true)
+    }
+
+    /// Client script events still waiting for the pacing budget: `(events, bytes)`.
+    pub fn script_event_backlog(&self) -> (usize, usize) {
+        (self.script_backlog.len(), self.script_backlog_bytes)
+    }
+
+    /// Client script events dropped since the last call because the backlog was full.
+    pub fn take_script_events_dropped(&mut self) -> u64 {
+        std::mem::take(&mut self.script_events_dropped)
+    }
+
+    fn drain_script_events(&mut self, now: Instant) -> Result<(), TransportError> {
+        let dt = now
+            .saturating_duration_since(self.script_tokens_at)
+            .as_secs_f64();
+        self.script_tokens_at = now;
+        self.script_tokens =
+            (self.script_tokens + dt * SCRIPT_EVENTS_PER_SEC).min(SCRIPT_EVENT_BURST);
+        while self.script_tokens >= 1.0
+            && self.reliable.in_flight_count() < SCRIPT_WINDOW_PACKETS
+            && self.reliable.in_flight_bytes() < SCRIPT_WINDOW_BYTES
+        {
+            let Some((name, payload)) = self.script_backlog.pop_front() else {
+                break;
+            };
+            self.script_backlog_bytes -= name.len() + payload.len();
+            self.script_tokens -= 1.0;
+            self.send_net_event(&name, &payload)?;
+        }
+        if self.script_backlog.is_empty() {
+            self.script_backlog_warned = false;
+        } else if !self.script_backlog_warned
+            && self.script_backlog.len() as f64 / SCRIPT_EVENTS_PER_SEC > SCRIPT_BACKLOG_WARN_SECS
+        {
+            self.script_backlog_warned = true;
+            tracing::warn!(
+                queued_events = self.script_backlog.len(),
+                queued_bytes = self.script_backlog_bytes,
+                seconds = (self.script_backlog.len() as f64 / SCRIPT_EVENTS_PER_SEC).ceil(),
+                "client scripts queue events faster than the server accepts them; keep client to server values under about 16 KiB"
+            );
+        }
+        Ok(())
+    }
+
     pub fn send_net_event_to(
         &mut self,
         target: EventTarget,
@@ -2068,7 +2177,9 @@ impl ClientTransport {
             };
         }
 
-        // 5. Retransmit any unacked reliable packets over encrypted session.
+        // 5. Send paced client script events, then retransmit any unacked reliable packets over
+        // the encrypted session.
+        let _ = self.drain_script_events(now);
         let mut resends = Vec::new();
         self.reliable.prepare_resends_into(
             now,
@@ -3616,6 +3727,9 @@ impl ClientTransport {
         self.server_endpoint_label.clear();
         self.handshake = HandshakeState::Idle;
         self.reliable.reset();
+        self.script_backlog.clear();
+        self.script_backlog_bytes = 0;
+        self.script_backlog_warned = false;
         self.remote_players.clear();
         self.recently_left.clear();
         self.retired_pose_ticks.clear();

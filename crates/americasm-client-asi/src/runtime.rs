@@ -5570,13 +5570,42 @@ fn show_script_lines(lines: Vec<(String, String)>) {
     }
 }
 
+/// Client script events to the server are paced under the server's event budget. Tells the
+/// player in F8 when a script queues more than leaves in a few seconds, and when events are
+/// dropped because too much is waiting, instead of letting the server drop them silently.
+fn report_script_event_pacing(rt: &mut AsiRuntime) {
+    static BACKLOG_REPORTED: AtomicBool = AtomicBool::new(false);
+    let dropped = rt.transport.take_script_events_dropped();
+    if dropped > 0 {
+        let line = format!(
+            "[script] {dropped} event(s) to the server were dropped: more than 16 MiB was waiting to be sent"
+        );
+        crate::diag_log::log("script", &line);
+        crate::overlay_d3d12::push_console_log(line);
+    }
+    let (events, bytes) = rt.transport.script_event_backlog();
+    let secs = events as f64 / americasm_proto::client::SCRIPT_EVENTS_PER_SEC;
+    if events == 0 {
+        BACKLOG_REPORTED.store(false, Ordering::Relaxed);
+    } else if secs > 5.0 && !BACKLOG_REPORTED.swap(true, Ordering::Relaxed) {
+        let line = format!(
+            "[script] {events} event(s) ({} KiB) to the server are queued and arrive over about {:.0} s; keep client to server values under about 16 KiB",
+            bytes.div_ceil(1024),
+            secs.ceil()
+        );
+        crate::diag_log::log("script", &line);
+        crate::overlay_d3d12::push_console_log(line);
+    }
+}
+
 fn apply_client_script_flush(rt: &mut AsiRuntime, flush: ClientScriptFlush) {
     if !flush.logs.is_empty() {
         show_script_lines(flush.logs);
     }
     for (name, payload) in flush.server_events {
-        let _ = rt.transport.send_net_event(&name, &payload);
+        let _ = rt.transport.send_script_event(&name, &payload);
     }
+    report_script_event_pacing(rt);
     for (target, key, value, replicated) in flush.state_bag_writes {
         let _ = rt.transport.set_state_bag(target, key, value, replicated);
     }
