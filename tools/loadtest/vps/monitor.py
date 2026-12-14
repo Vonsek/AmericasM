@@ -4,6 +4,7 @@
 Writes into --out:
   proc.csv       server process: CPU %, per-thread top CPU, RSS, threads, open files, context switches
   system.csv     whole machine: CPU %, load, memory, UDP counters (drops!), network bytes/packets
+  cores.csv      busy % of every CPU core every 5 s
   threads.csv    CPU % per server thread (fanout workers, Lua, main loop) every 5 s
   api/*.jsonl    Admin API snapshots every 5 s (/v1/status, /v1/resmon, /v1/onesync, /v1/anticheat)
   metrics/*.prom Prometheus /metrics text every 15 s
@@ -78,6 +79,17 @@ def cpu_total():
     return sum(vals), idle
 
 
+def per_core():
+    out = {}
+    for line in read("/proc/stat").splitlines()[1:]:
+        if not line.startswith("cpu"):
+            break
+        f = line.split()
+        vals = [int(x) for x in f[1:]]
+        out[f[0]] = (sum(vals), vals[3] + vals[4])
+    return out
+
+
 def snmp_udp():
     lines = [l for l in read("/proc/net/snmp").splitlines() if l.startswith("Udp:")]
     if len(lines) < 2:
@@ -129,11 +141,14 @@ def main():
     pf = open(os.path.join(args.out, "proc.csv"), "a", buffering=1)
     sf = open(os.path.join(args.out, "system.csv"), "a", buffering=1)
     tf = open(os.path.join(args.out, "threads.csv"), "a", buffering=1)
+    cf = open(os.path.join(args.out, "cores.csv"), "a", buffering=1)
     ef = open(os.path.join(args.out, "events.log"), "a", buffering=1)
     if pf.tell() == 0:
         pf.write("ts,pid,cpu_pct,threads,rss_mb,vm_hwm_mb,open_fds,vol_ctx_sw,invol_ctx_sw\n")
     if sf.tell() == 0:
         sf.write("ts,cpu_pct,load1,mem_used_mb,mem_avail_mb,udp_in_dgrams,udp_out_dgrams,udp_in_errors,udp_rcvbuf_errors,udp_sndbuf_errors,udp_no_ports,net_rx_mbit,net_tx_mbit,net_rx_pps,net_tx_pps,net_rx_drop,net_tx_drop,lo_mbit,lo_pps\n")
+    if cf.tell() == 0:
+        cf.write("ts,core,busy_pct\n")
     if tf.tell() == 0:
         tf.write("ts,tid,name,cpu_pct\n")
 
@@ -143,6 +158,7 @@ def main():
     last_pid = None
     last_p = None
     last_cpu = cpu_total()
+    last_cores = per_core()
     last_udp = snmp_udp()
     last_net = net_dev()
     last_lo = net_dev(True)
@@ -187,6 +203,14 @@ def main():
                         if pct >= 0.5:
                             tf.write(f"{ts},{tid},{name},{pct:.1f}\n")
                 last_thr, last_thr_t = tt, now
+        if tick % 5 == 0:
+            pc = per_core()
+            for core, (tot, idle) in pc.items():
+                if core in last_cores:
+                    dt_, di_ = tot - last_cores[core][0], idle - last_cores[core][1]
+                    if dt_ > 0:
+                        cf.write(f"{ts},{core},{(1 - di_ / dt_) * 100:.0f}\n")
+            last_cores = pc
         c = cpu_total()
         dtot, didle = c[0] - last_cpu[0], c[1] - last_cpu[1]
         last_cpu = c
