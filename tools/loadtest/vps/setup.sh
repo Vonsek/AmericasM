@@ -12,9 +12,9 @@ SUDO=""; [[ $EUID -ne 0 ]] && SUDO="sudo"
 echo "== packages"
 export DEBIAN_FRONTEND=noninteractive
 $SUDO apt-get update -y
-$SUDO apt-get install -y build-essential pkg-config git curl python3 iproute2 procps util-linux \
+$SUDO apt-get install -y build-essential pkg-config git curl python3 iproute2 procps util-linux rsync \
   sysstat gdb linux-tools-common "linux-tools-$(uname -r)" 2>/dev/null \
-  || $SUDO apt-get install -y build-essential pkg-config git curl python3 iproute2 procps util-linux sysstat gdb
+  || $SUDO apt-get install -y build-essential pkg-config git curl python3 iproute2 procps util-linux rsync sysstat gdb
 command -v perf >/dev/null || echo "note: perf not available for this kernel; CPU profiles will be skipped"
 
 echo "== rust"

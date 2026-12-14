@@ -10,6 +10,8 @@
 #   ./run.sh --onesync infinity               # second pass with the other sync mode
 #   ./run.sh --wait-for-player                # wait until a real game client has joined first
 #   ./run.sh --swarm-args "--hotspot-share 1"  # extra americasm-cli swarm options for every stage
+#   ./run.sh --server-cores 4 --mem-max 8192 --bw-mbit 1000   # pretend to be a small VPS (tier test)
+#   ./run.sh --max-players 2048 --server-bin DIR   # beyond 1024, with the build from beyond-build.sh
 #   (a 30 s CPU profile of the server is taken in the biggest stage when perf is installed; --no-perf skips it)
 set -uo pipefail
 
@@ -33,8 +35,12 @@ TICK=25
 EXTRA=""
 JOIN_RATE=""
 PERF=1
+MAX_PLAYERS=""
+MEM_MAX=""
+BW_MBIT=""
+SERVER_BIN_DIR=""
 
-usage() { sed -n '2,16p' "$0"; exit "${1:-0}"; }
+usage() { sed -n '2,18p' "$0"; exit "${1:-0}"; }
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --stages) STAGES="$2"; shift 2 ;;
@@ -53,12 +59,16 @@ while [[ $# -gt 0 ]]; do
     --no-perf) PERF=0; shift ;;
     --join-rate) JOIN_RATE="$2"; shift 2 ;;
     --out) OUT="$2"; shift 2 ;;
+    --max-players) MAX_PLAYERS="$2"; shift 2 ;;
+    --mem-max) MEM_MAX="$2"; shift 2 ;;
+    --bw-mbit) BW_MBIT="$2"; shift 2 ;;
+    --server-bin) SERVER_BIN_DIR="$2"; shift 2 ;;
     -h|--help) usage 0 ;;
     *) echo "unknown option $1"; usage 1 ;;
   esac
 done
 
-SERVER_BIN="$BIN/americasm-server"
+SERVER_BIN="${SERVER_BIN_DIR:-$BIN}/americasm-server"
 CLI_BIN="$BIN/americasm-cli"
 for b in "$SERVER_BIN" "$CLI_BIN"; do
   [[ -x "$b" ]] || { echo "missing $b - run setup.sh first (or set AMERICASM_BIN)"; exit 1; }
@@ -93,7 +103,8 @@ SWARM_THREADS=$(( NCPU - SERVER_CORES )); (( SWARM_THREADS < 1 )) && SWARM_THREA
   echo "os: $(. /etc/os-release 2>/dev/null; echo "$PRETTY_NAME")"
   echo "udp rmem_max/wmem_max: $(cat /proc/sys/net/core/rmem_max)/$(cat /proc/sys/net/core/wmem_max)"
   echo "nofile limit: $(ulimit -n)"
-  echo "server binary: $("$SERVER_BIN" --version 2>/dev/null || echo unknown)"
+  echo "server binary: $SERVER_BIN $("$SERVER_BIN" --version 2>/dev/null || echo unknown)"
+  echo "caps: server-cores=$SERVER_CORES mem-max-mb=${MEM_MAX:-none} bw-mbit=${BW_MBIT:-none} max-players=${MAX_PLAYERS:-1024}"
 } > "$OUT/environment.txt"
 cat "$OUT/environment.txt" | tee -a "$LOG"
 
@@ -102,6 +113,31 @@ SRV="$OUT/server"
 sed -e "s|@PORT@|$PORT|" -e "s|@ASSET_PORT@|$(( PORT + 2 ))|" -e "s|@ONESYNC@|$ONESYNC|" \
     -e "s|@RESOURCES@|$REPO/resources|" -e "s|tick_rate_hz = 25|tick_rate_hz = $TICK|" \
     "$HERE/server.loadtest.toml" > "$SRV/server.toml"
+[[ -n "$MAX_PLAYERS" ]] && sed -i "s|^max_players = .*|max_players = $MAX_PLAYERS|" "$SRV/server.toml"
+
+# --- Small-VPS caps: memory (cgroup via systemd-run) and bandwidth (tbf on loopback). -----------
+MEM_WRAP=()
+if [[ -n "$MEM_MAX" ]]; then
+  if command -v systemd-run >/dev/null && [[ $EUID -eq 0 ]] && systemd-run --scope --quiet -p MemoryMax=64M true 2>/dev/null; then
+    MEM_WRAP=(systemd-run --scope --quiet -p "MemoryMax=${MEM_MAX}M" -p MemorySwapMax=0)
+    log "memory cap ${MEM_MAX} MB on the server (cgroup; going over it gets the server OOM-killed = recorded as a crash)"
+  else
+    log "WARNING: memory cap ${MEM_MAX} MB skipped (needs root + systemd-run); peak server RSS is still in monitor/proc.csv"
+  fi
+fi
+if [[ -n "$BW_MBIT" ]]; then
+  if [[ $EUID -eq 0 ]] && command -v tc >/dev/null; then
+    BURST=$(( BW_MBIT * 1250 )); (( BURST < 70000 )) && BURST=70000
+    tc qdisc del dev lo root 2>/dev/null
+    if tc qdisc add dev lo root tbf rate "${BW_MBIT}mbit" burst "$BURST" latency 50ms; then
+      log "bandwidth cap ${BW_MBIT} Mbit/s on loopback (server in+out together; extra traffic is delayed then dropped)"
+    else
+      log "WARNING: bandwidth cap failed"; BW_MBIT=""
+    fi
+  else
+    log "WARNING: bandwidth cap skipped (needs root + tc)"; BW_MBIT=""
+  fi
+fi
 head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$SRV/admin_token.txt"; chmod 600 "$SRV/admin_token.txt"
 PIDFILE="$OUT/server.pid"
 SERVER_STARTS=0
@@ -113,7 +149,7 @@ start_server() {
     ulimit -c unlimited 2>/dev/null
     ulimit -n 65536 2>/dev/null
     RUST_BACKTRACE=full RUST_LOG="${RUST_LOG:-info}" NO_COLOR=1 \
-      exec taskset -c "$SERVER_CPUS" "$SERVER_BIN" --config server.toml --non-interactive \
+      exec "${MEM_WRAP[@]}" taskset -c "$SERVER_CPUS" "$SERVER_BIN" --config server.toml --non-interactive \
         --web-panel-bind off --admin-api-token-file admin_token.txt --admin-api-bind 127.0.0.1:$(( PORT + 3 )) \
         > "$SRV/server-$n.log" 2>&1 < /dev/null ) &
   echo $! > "$PIDFILE"
@@ -224,13 +260,13 @@ if (( CHAOS )); then
     T0=$(date +%s); at() { while (( $(date +%s) - T0 < $1 )); do sleep 1; done; }
     JR=${JOIN_RATE:-$(( n / 30 > 10 ? n / 30 : 10 ))}; JOIN_SECS=$(( n / JR + 5 ))
     at $(( JOIN_SECS + DURATION * 10 / 100 ))
-    if [[ $EUID -eq 0 ]] && command -v tc >/dev/null; then
+    if [[ $EUID -eq 0 ]] && command -v tc >/dev/null && [[ -z "$BW_MBIT" ]]; then
       echo "$(date -u +%FT%TZ) netem lo: 120ms +-40ms, 4% loss, 1% duplicate, 30 s" >> "$CH/events.txt"
       tc qdisc add dev lo root netem delay 120ms 40ms loss 4% duplicate 1% 2>>"$CH/events.txt"
       sleep 30; tc qdisc del dev lo root 2>/dev/null
       echo "$(date -u +%FT%TZ) netem off" >> "$CH/events.txt"
     else
-      echo "$(date -u +%FT%TZ) netem skipped (needs root + tc)" >> "$CH/events.txt"
+      echo "$(date -u +%FT%TZ) netem skipped (needs root + tc, and no --bw-mbit)" >> "$CH/events.txt"
     fi
     at $(( JOIN_SECS + DURATION * 30 / 100 ))
     pid="$(cat "$PIDFILE")"
@@ -239,6 +275,13 @@ if (( CHAOS )); then
     at $(( JOIN_SECS + DURATION * 45 / 100 ))
     echo "$(date -u +%FT%TZ) cpu hog: noisy neighbour on every server core, 20 s" >> "$CH/events.txt"
     for _ in $(seq 1 "$SERVER_CORES"); do timeout 20 taskset -c "$SERVER_CPUS" sh -c 'while :; do :; done' & done; wait
+    at $(( JOIN_SECS + DURATION * 55 / 100 ))
+    for res in americasm-garage americasm-chat; do
+      echo "$(date -u +%FT%TZ) hot restart resource $res under load (admin API): $(curl -s -m 10 -X POST \
+        -H "Authorization: Bearer $(cat "$SRV/admin_token.txt")" -H 'Content-Type: application/json' \
+        -d "{\"resource\":\"$res\"}" "http://127.0.0.1:$(( PORT + 3 ))/v1/resource/restart" 2>&1 | head -c 300)" >> "$CH/events.txt"
+      sleep 3
+    done
     at $(( JOIN_SECS + DURATION * 65 / 100 ))
     echo "$(date -u +%FT%TZ) kill -9 server (crash) - run.sh restarts it, players must reconnect" >> "$CH/events.txt"
     kill -9 "$(cat "$PIDFILE")"

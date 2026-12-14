@@ -13,8 +13,8 @@ Quick reference:
 ```bash
 cd tools/loadtest/vps
 sudo ./setup.sh                     # once: tools, tuning, build, smoke test
-./suite.sh --quick                  # 25-minute dry run
-./suite.sh                          # the full suite, about 2 hours
+./suite.sh --quick                  # about 1 hour dry run
+./suite.sh                          # the full suite, about 8 hours
 ./run.sh --stages "64 1024" --duration 120   # one custom run
 ./collect.sh ~/americasm-loadtest/suite-*    # pack results without secrets
 ```

@@ -20,6 +20,18 @@ The answers the owner (Lucas, GitHub `Vonsek`) wants, in `ANALYSIS.md` (section 
    and function names (the CPU profile and the per-resource Lua numbers point at them).
 5. What the real player in the game felt: FPS and frame-time drops, stutter, crashes, against the
    player count at that moment.
+6. Can a server grow past 1024 (steps `beyond`, `overcap`): at which count does it break and what
+   breaks first?
+7. Limits for smaller servers: a sizing table from the `tier*` and `bw*` steps, one row per VPS
+   size (2, 4, 8, 16, 32 cores with 4, 8, 16, 32, 64 GB RAM and a 1 Gbit/s link; and 16 cores on
+   100 Mbit/s vs 1 Gbit/s). For each row: the largest stage that still played well, the stage where
+   it broke, and what broke (CPU, tick time, RAM, bandwidth, drops). Server owners will use this
+   table to pick a VPS, so give the numbers, not adjectives.
+
+"Played well" means, at that stage: server tick p99 under 40 ms, server-added RTT p95 under 50 ms,
+under 1 hitch per minute per peer, near visible above 98 %, no crash, no UDP buffer drops growing,
+and the load generator not overloaded (if `swarm.txt` says the generator was overloaded, that stage
+measures the bots, not the server: say so and do not count it).
 
 ## What you get
 
@@ -68,13 +80,21 @@ Work through the steps without stopping to ask anyone. Every choice below is dec
   softly and the rest continues only if Rust is there.
 - **Root:** run `setup.sh` with sudo. Run `suite.sh` as root too (needed for `tc netem` network
   chaos and core dumps). Without root everything still runs; the network chaos is skipped and logged.
-- **Durations:** use the defaults (3 min per stage, 2 min per scenario, 30 min soak). Do not shorten
-  them for the real run. `--quick` is only for a first dry run if you want one.
+- **Durations:** use the defaults (3 min per stage, 2 min per scenario, 90 s per tier stage, 2 h
+  soak). Do not shorten them for the real run. `--quick` is only for a first dry run if you want
+  one. If you have time left at the end, run `./suite.sh --only soak --soak-hours 4` as a bonus.
 - **Server settings:** the test server config is `tools/loadtest/vps/server.loadtest.toml`
   (freeroam preset, 23 bundled resources, 1024 slots, 25 Hz, anticheat on with snapback, PvP on,
   voice on, character creator off so the real player spawns straight into the world). Do not edit
   it for the main runs; the scenarios already cover the variations.
-- **CPU split:** default (server gets a quarter of the cores). Do not change it.
+- **CPU split:** default (server gets a quarter of the cores, 12 of 48). Do not change it. The
+  `tier*` and `bw*` steps set their own core counts, RAM caps (cgroup via `systemd-run`, needs root
+  and systemd) and bandwidth caps (`tc tbf` on loopback, needs root); each run's `run.log` and
+  `environment.txt` say whether a cap was applied or skipped. A skipped RAM cap still gives the
+  server's peak RAM in `monitor/proc.csv`: compare it with the tier's RAM by hand.
+- **Past 1024:** the `beyond` step builds a test-only server with the cap raised to 4096
+  (`vps/beyond-build.sh`, a scratch copy of the repo; the real checkout is untouched) and ramps
+  1280 to 4096. Never ship or commit that build.
 - **Player name in the game:** `RealPlayer` (the default of `play-hidden.ps1`).
 - **Game install folder:** `play-hidden.ps1` finds it on its own (Start-menu shortcut, else any
   folder up to 4 levels deep with `game-dir.txt`). Pass `-InstallDir` only if it says it cannot.
@@ -89,8 +109,8 @@ Work through the steps without stopping to ask anyone. Every choice below is dec
   with `./suite.sh --only "<step>"`. If it fails again, keep its logs and describe it in the analysis.
 - **The whole VPS freezes or the SSH session drops:** start the suite inside `tmux` or `screen`
   (`tmux new -s loadtest`) so it keeps running; after a reboot, rerun only the missing steps.
-- **Disk:** a full suite writes about 1 to 3 GB (mostly server logs at INFO). If less than 10 GB is
-  free, run with `RUST_LOG=warn ./suite.sh` instead.
+- **Disk:** a full suite writes about 5 to 15 GB (mostly server logs at INFO) plus about 5 GB for
+  the `beyond` build. If less than 40 GB is free, run with `RUST_LOG=warn ./suite.sh` instead.
 - **GitHub:** fork if you cannot push to `Vonsek/AmericasM`. If you have no GitHub access at all,
   leave the branch committed locally, push it anywhere the owner can read, and put the tarballs
   somewhere he can download them.
@@ -158,10 +178,12 @@ then a chaos stage at 1024:
   reconnect on their own. Watch whether the real game reconnects too: `play-hidden.ps1` logs it, and
   if the game sits disconnected, restart the script.
 
-### 4. The other scenarios (about 75 minutes, game optional)
+### 4. The other scenarios (about 5 to 6 hours, game optional)
 
 ```bash
-./suite.sh --only "infinity crowd spread badnet lan tick30 joinstorm overcap soak"
+./suite.sh --only "infinity crowd spread badnet lan tick30 joinstorm joinstorm60 drive fight cheaters overcap beyond"
+./suite.sh --only "tier2 tier4 tier8 tier16 tier32 bw100 bw1000"
+./suite.sh --only soak
 ```
 
 | Step | What it shows |
@@ -173,11 +195,26 @@ then a chaos stage at 1024:
 | `lan` | 1024 with no network trouble: pure server capacity |
 | `tick30` | server at 30 Hz instead of 25 Hz |
 | `joinstorm` | 200 players joining per second (server restart, everyone back at once) |
+| `joinstorm60` | all 1024 joining within one minute (an event start, a big streamer's raid) |
+| `drive` | 80 % of players driving: 800 cars at 1024 (vehicle sync, entity counts) |
+| `fight` | 60 % fighting in the town: shots, damage, deaths and respawns |
+| `cheaters` | 20 cheaters (teleport, speed hack, chat spam) among 1004 normal players: are the cheaters caught and is nobody innocent kicked? (`swarm.txt`: `cheaters_kicked`, disconnect reasons of normal players) |
 | `overcap` | 1100 players against 1024 slots: are the extra ones refused cleanly? |
-| `soak` | 1024 players for 30 minutes: memory leaks, slow build-up |
+| `beyond` | test build with a 4096 cap: 1280, 1536, 2048, 3072, 4096 players |
+| `tier2` ... `tier32` | the main ramp (32 to 1024) on a pretend VPS of 2/4/8/16/32 cores with 4/8/16/32/64 GB and 1 Gbit/s: the small-server sizing table |
+| `bw100`, `bw1000` | the ramp on 16 cores with a 100 Mbit/s and a 1 Gbit/s link |
+| `soak` | 1024 players for 2 hours with 5 % churn per minute: memory leaks, slow build-up |
 
-`./suite.sh` with no options runs steps 2 to 4 in one go (about 2 hours); `--quick` is a 25-minute
+`./suite.sh` with no options runs steps 2 to 4 in one go (about 8 hours); `--quick` is a one-hour
 version for a first try. The game PC can join any of these with `play-hidden.ps1` again.
+
+The main run's chaos stage also hot-restarts two resources (`americasm-garage`, `americasm-chat`)
+through the admin API under full load; `chaos/events.txt` holds the API answers.
+
+What the bots cannot do, so say it plainly in the analysis instead of guessing: they do not open
+shops, the barber or the garage UI (database load from those menus is not exercised beyond what
+joins and the garage resource do on their own), they do not run real game physics, and they do not
+measure clock drift on a real PC (the game client's `netfeel.csv` covers that one player).
 
 ### 5. Results
 
@@ -205,7 +242,8 @@ The game PC writes `%USERPROFILE%\americasm-loadtest-client\client-<time>.zip` w
    - the extracted `SUITE.md` and each run's `report.md`, `report.html`, `stages.csv`;
    - from the game PC: `netfeel.csv`, `client-proc.csv`, `run.log` and the zip without its
      `screenshots` folder and `.dmp` files.
-3. Write `loadtest-results/<date>/ANALYSIS.md` answering the five questions under Goal, with the
+3. Write `loadtest-results/<date>/ANALYSIS.md` answering the seven questions under Goal (the
+   sizing table as a Markdown table), with the
    numbers that back each answer (stage, metric, value, file). Line up the game's `netfeel.csv`
    times with `stages/marks.txt` to say what the player felt at each player count.
 4. Open the PR against `dev/3.0` titled `Load test results: 1024 players (<date>)`.
