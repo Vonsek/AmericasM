@@ -254,6 +254,10 @@ pub struct SwarmConfig {
     /// Chaos storms during the measured window: mass disconnect + reconnect, everyone talking
     /// at once, instant quit-and-rejoin with the same identity.
     pub chaos: bool,
+    /// Relative weights of walker, runner, driver, afk, fighter.
+    pub role_mix: [f32; 5],
+    /// The last N players cheat (teleport, speed hack, chat spam) to test the anticheat under load.
+    pub cheaters: usize,
 }
 
 impl Default for SwarmConfig {
@@ -278,6 +282,8 @@ impl Default for SwarmConfig {
             summary_json: None,
             progress_secs: 5,
             chaos: false,
+            role_mix: DEFAULT_ROLE_MIX,
+            cheaters: 0,
         }
     }
 }
@@ -369,22 +375,30 @@ enum Role {
     Driver,
     Afk,
     Fighter,
+    /// Teleports, speed-hacks and spams chat now and then: the anticheat should catch it.
+    Cheater,
 }
 
+/// Default behaviour mix: walker, runner, driver, afk, fighter (relative weights).
+pub const DEFAULT_ROLE_MIX: [f32; 5] = [35.0, 15.0, 30.0, 10.0, 10.0];
+
 impl Role {
-    fn pick(rng: &mut Rng) -> Self {
-        let r = rng.f();
-        if r < 0.35 {
-            Self::Walker
-        } else if r < 0.50 {
-            Self::Runner
-        } else if r < 0.80 {
-            Self::Driver
-        } else if r < 0.90 {
-            Self::Afk
-        } else {
-            Self::Fighter
+    fn pick(rng: &mut Rng, mix: [f32; 5]) -> Self {
+        let total: f32 = mix.iter().map(|w| w.max(0.0)).sum::<f32>().max(1e-6);
+        let mut r = rng.f() * total;
+        for (i, w) in mix.iter().enumerate() {
+            if r < w.max(0.0) {
+                return [
+                    Self::Walker,
+                    Self::Runner,
+                    Self::Driver,
+                    Self::Afk,
+                    Self::Fighter,
+                ][i];
+            }
+            r -= w.max(0.0);
         }
+        Self::Walker
     }
     fn label(self) -> &'static str {
         match self {
@@ -393,13 +407,14 @@ impl Role {
             Self::Driver => "driver",
             Self::Afk => "afk",
             Self::Fighter => "fighter",
+            Self::Cheater => "cheater",
         }
     }
     /// `(cruise speed m/s, turn rate rad/s, roam radius m, acceleration m/s²)`.
     fn motion(self, rng: &mut Rng) -> (f32, f32, f32, f32) {
         match self {
             Self::Walker => (rng.range(1.3, 1.9), 3.0, 90.0, 4.0),
-            Self::Runner | Self::Fighter => (rng.range(4.5, 6.8), 3.5, 160.0, 6.0),
+            Self::Runner | Self::Fighter | Self::Cheater => (rng.range(4.5, 6.8), 3.5, 160.0, 6.0),
             Self::Driver => (rng.range(11.0, 27.0), 0.7, 700.0, 3.5),
             Self::Afk => (0.0, 1.0, 0.0, 1.0),
         }
@@ -565,6 +580,8 @@ struct Sec {
     respawns: u32,
     gen_lag_max_us: u64,
     event: Option<&'static str>,
+    cheats: u32,
+    cheaters_kicked: u32,
 }
 
 impl Sec {
@@ -608,6 +625,8 @@ impl Sec {
         if self.event.is_none() {
             self.event = o.event;
         }
+        self.cheats += o.cheats;
+        self.cheaters_kicked += o.cheaters_kicked;
     }
 }
 
@@ -616,6 +635,7 @@ struct ThreadOut {
     secs: Vec<Sec>,
     disconnect_reasons: BTreeMap<String, u32>,
     join_fail_reasons: BTreeMap<String, u32>,
+    cheater_kick_reasons: BTreeMap<String, u32>,
     vehicle_assigned: u32,
     vehicle_missing: u32,
     send_errors: u64,
@@ -686,6 +706,8 @@ struct Bot {
     shot_seq: u32,
     bag_counter: i64,
     last_rx_bytes: u64,
+    next_cheat: Instant,
+    speedhack_until: Option<Instant>,
 }
 
 impl Bot {
@@ -697,7 +719,12 @@ impl Bot {
         join_at: Instant,
     ) -> Result<Self, String> {
         let mut rng = Rng::new(cfg.seed ^ (idx as u64).wrapping_mul(0xA24B_AED4_963E_E407));
-        let role = Role::pick(&mut rng);
+        let role = if idx >= cfg.players.saturating_sub(cfg.cheaters) {
+            let _ = Role::pick(&mut rng, cfg.role_mix);
+            Role::Cheater
+        } else {
+            Role::pick(&mut rng, cfg.role_mix)
+        };
         let net = pick_net_profile(cfg.net_mix, &mut rng);
         let b = cfg.map_bounds;
         let places = &cfg.places;
@@ -786,6 +813,8 @@ impl Bot {
             shot_seq: 0,
             bag_counter: 0,
             last_rx_bytes: 0,
+            next_cheat: now + Duration::from_secs_f32(rng.range(10.0, 25.0)),
+            speedhack_until: None,
             rng,
         })
     }
@@ -948,6 +977,10 @@ pub struct SwarmReport {
     pub generator_overloaded: bool,
     pub disconnect_reasons: BTreeMap<String, u32>,
     pub join_fail_reasons: BTreeMap<String, u32>,
+    pub cheaters: usize,
+    pub cheat_actions: u32,
+    pub cheaters_kicked: u32,
+    pub cheater_kick_reasons: BTreeMap<String, u32>,
     pub roles: BTreeMap<String, u32>,
     pub nets: BTreeMap<String, u32>,
 }
@@ -1064,6 +1097,7 @@ impl SwarmReport {
                 "\"extrapolated_pct\":{:.2},\"max_extrapolation_ms\":{},\"near_visible_pct\":{:.2},\"avg_peers_seen\":{:.1},",
                 "\"force_teleports\":{},\"chat_tx\":{},\"chat_rx\":{},\"voice_tx\":{},\"voice_rx\":{},\"shots\":{},\"damage_acks\":{},",
                 "\"vehicles_assigned\":{},\"vehicles_missing\":{},\"send_errors\":{},\"generator_lag_ms\":{},\"generator_overloaded\":{},",
+                "\"cheaters\":{},\"cheat_actions\":{},\"cheaters_kicked\":{},\"cheater_kick_reasons\":{},",
                 "\"disconnect_reasons\":{},\"join_fail_reasons\":{},\"roles\":{},\"nets\":{},\"problems\":[{}]}}"
             ),
             self.players,
@@ -1099,6 +1133,10 @@ impl SwarmReport {
             self.send_errors,
             dist_json(&self.generator_lag_ms),
             self.generator_overloaded,
+            self.cheaters,
+            self.cheat_actions,
+            self.cheaters_kicked,
+            map_json(&self.cheater_kick_reasons),
             map_json(&self.disconnect_reasons),
             map_json(&self.join_fail_reasons),
             map_json(&self.roles),
@@ -1184,6 +1222,16 @@ impl SwarmReport {
                 ""
             }
         );
+        if self.cheaters > 0 {
+            let _ = writeln!(
+                o,
+                "Cheaters          : {} cheating players, {} cheat actions, {} kicked by the server",
+                self.cheaters, self.cheat_actions, self.cheaters_kicked
+            );
+            for (k, v) in &self.cheater_kick_reasons {
+                let _ = writeln!(o, "  {v:>5} x {k}");
+            }
+        }
         if !self.disconnect_reasons.is_empty() {
             let _ = writeln!(o, "Disconnect reasons:");
             for (k, v) in &self.disconnect_reasons {
@@ -1376,6 +1424,9 @@ pub fn run_swarm(cfg: &SwarmConfig) -> Result<SwarmReport, String> {
         for (k, v) in &o.join_fail_reasons {
             *report.join_fail_reasons.entry(k.clone()).or_default() += v;
         }
+        for (k, v) in &o.cheater_kick_reasons {
+            *report.cheater_kick_reasons.entry(k.clone()).or_default() += v;
+        }
         for (k, v) in &o.roles {
             *report.roles.entry((*k).to_owned()).or_default() += v;
         }
@@ -1452,6 +1503,9 @@ pub fn run_swarm(cfg: &SwarmConfig) -> Result<SwarmReport, String> {
         0.0
     };
     report.force_teleports = all.force_tp;
+    report.cheaters = cfg.cheaters;
+    report.cheat_actions = all.cheats;
+    report.cheaters_kicked = all.cheaters_kicked;
     report.chat_tx = u64::from(all.chat_tx);
     report.chat_rx = all.chat_rx;
     report.voice_tx = all.voice_tx;
@@ -1642,7 +1696,10 @@ fn drive(
                         b.phase = Phase::Online;
                         shared.online.fetch_add(1, Ordering::Relaxed);
                         shared.joined_ever.fetch_add(1, Ordering::Relaxed);
-                        shared.truth[b.idx].online.store(true, Ordering::Relaxed);
+                        // Cheaters jump around on purpose; they are not scored as normal players.
+                        if b.role != Role::Cheater {
+                            shared.truth[b.idx].online.store(true, Ordering::Relaxed);
+                        }
                         let s = out.sec(sec_idx);
                         s.joins += 1;
                         s.join_ms
@@ -1659,8 +1716,13 @@ fn drive(
                             shared.online.fetch_sub(1, Ordering::Relaxed);
                             shared.disconnects.fetch_add(1, Ordering::Relaxed);
                             shared.truth[b.idx].online.store(false, Ordering::Relaxed);
-                            *out.disconnect_reasons.entry(key).or_default() += 1;
-                            out.sec(sec_idx).drops += 1;
+                            if b.role == Role::Cheater {
+                                *out.cheater_kick_reasons.entry(key).or_default() += 1;
+                                out.sec(sec_idx).cheaters_kicked += 1;
+                            } else {
+                                *out.disconnect_reasons.entry(key).or_default() += 1;
+                                out.sec(sec_idx).drops += 1;
+                            }
                         } else {
                             shared.failed.fetch_add(1, Ordering::Relaxed);
                             *out.join_fail_reasons.entry(key).or_default() += 1;
@@ -1754,6 +1816,37 @@ fn drive(
                 shared.truth[b.idx].online.store(false, Ordering::Relaxed);
                 out.sec(sec_idx).quits += 1;
                 continue;
+            }
+
+            if b.role == Role::Cheater && steady {
+                if b.speedhack_until.is_some_and(|t| now >= t) {
+                    b.speedhack_until = None;
+                    b.mover.cruise = 6.0;
+                }
+                if now >= b.next_cheat {
+                    b.next_cheat = now + Duration::from_secs_f32(b.rng.range(12.0, 25.0));
+                    let s = out.sec(sec_idx);
+                    s.cheats += 1;
+                    match b.rng.next_u64() % 3 {
+                        0 => {
+                            // Teleport 300 m in one packet.
+                            b.mover.pos[0] += 300.0 * b.mover.heading.cos();
+                            b.mover.pos[1] += 300.0 * b.mover.heading.sin();
+                        }
+                        1 => {
+                            // Speed hack: 45 m/s on foot for 4 s.
+                            b.mover.cruise = 45.0;
+                            b.mover.speed = 45.0;
+                            b.mover.accel = 200.0;
+                            b.speedhack_until = Some(now + Duration::from_secs(4));
+                        }
+                        _ => {
+                            for i in 0..15 {
+                                let _ = b.transport.send_chat(&format!("BUY CHEAP MONEY {i}"));
+                            }
+                        }
+                    }
+                }
             }
 
             // Movement + state at the client send rate.

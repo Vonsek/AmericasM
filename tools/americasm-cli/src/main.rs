@@ -274,6 +274,12 @@ enum Commands {
         /// Chaos storms in the measured window (mass drop + reconnect, voice storm, rejoin storm).
         #[arg(long, default_value_t = false)]
         chaos: bool,
+        /// Behaviour mix as weights `walker,runner,driver,afk,fighter` (default 35,15,30,10,10).
+        #[arg(long)]
+        roles: Option<String>,
+        /// This many players cheat (teleport, speed hack, chat spam) to test the anticheat.
+        #[arg(long, default_value_t = 0)]
+        cheaters: usize,
     },
     /// Launch the Visual NUI Workbench to preview and test a resource's NUI without starting the game.
     Workbench {
@@ -793,6 +799,8 @@ fn main() -> ExitCode {
             timeline,
             summary,
             chaos,
+            roles,
+            cheaters,
         } => {
             let Some(net_mix) = NetMix::parse(&net) else {
                 eprintln!("error: --net must be lan, realistic or bad");
@@ -815,8 +823,17 @@ fn main() -> ExitCode {
                 timeline_csv: timeline,
                 summary_json: summary,
                 chaos,
+                cheaters: cheaters.min(players),
                 ..SwarmConfig::default()
             };
+            if let Some(r) = roles {
+                let v: Vec<f32> = r.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                if v.len() != 5 || v.iter().any(|w| *w < 0.0) || v.iter().sum::<f32>() <= 0.0 {
+                    eprintln!("error: --roles must be 5 weights walker,runner,driver,afk,fighter");
+                    return ExitCode::FAILURE;
+                }
+                cfg.role_mix = [v[0], v[1], v[2], v[3], v[4]];
+            }
             if let Some(path) = places {
                 match load_places(&path) {
                     Ok(p) => cfg.places = p,

@@ -128,7 +128,7 @@ admin API stays on 127.0.0.1).
 ```
 
 `tests` runs the Rust unit tests of the protocol, server and CLI; `bench` the synthetic fan-out
-benchmark at 64 to 1024 clients; `stress` the 64-client rubber-band check (must say PASS).
+benchmark at 64 to 1024 clients; `stress` the 60-client rubber-band check (must say PASS).
 
 ### 3. Main run with the real player (about 40 minutes)
 

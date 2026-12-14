@@ -56,13 +56,14 @@ if ! (( QUICK )); then
   step tests bash -c "set -o pipefail; cd '$REPO' && RUSTC_WRAPPER= cargo test --locked --release -p americasm-proto -p americasm-server -p americasm-cli 2>&1 | tail -400"
 fi
 step bench bash -c "for n in 64 128 256 512 1024; do '$BIN/americasm-bench' --clients \$n --json; done"
-# The original rubber-band check: 64 clients on one circle, must report PASS.
+# The original rubber-band check: 60 clients on one circle from one IP (default 520 ms ramp keeps
+# them inside the per-IP handshake limit), must report PASS.
 step stress bash -c "
   d=\$(mktemp -d); cd \$d; cp '$HERE/server.loadtest.toml' server.toml
   sed -i -e 's|@PORT@|30140|' -e 's|@ASSET_PORT@|30142|' -e 's|@ONESYNC@|vehicles|' -e 's|@RESOURCES@|$REPO/resources|' server.toml
   '$BIN/americasm-server' --config server.toml --non-interactive --web-panel-bind off --admin-api-bind 127.0.0.1:30143 > server.log 2>&1 &
   sp=\$!; sleep 5
-  '$BIN/americasm-cli' stress --addr 127.0.0.1:30140 --clients 64 --duration 30 --ramp-ms 300; rc=\$?
+  '$BIN/americasm-cli' stress --addr 127.0.0.1:30140 --clients 60 --duration 30; rc=\$?
   kill -INT \$sp; sleep 2; kill -9 \$sp 2>/dev/null; grep -E 'WARN|ERROR' server.log | tail -50; exit \$rc"
 
 step main      "$HERE/run.sh" --out "$ROOT/main"      --stages "$MAIN_STAGES" --duration $D $WAIT
