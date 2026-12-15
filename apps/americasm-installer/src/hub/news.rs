@@ -123,6 +123,7 @@ pub fn builtin_americasm_3_0_notes() -> Vec<NewsItem> {
                         "Synced cars: dents, torn-off doors, burst tyres, smashed windows, repairs, dirt and wrecks look the same for everyone, and players who join later see them too.".to_owned(),
                         "Parked cars are shared, and every car keeps the same paint, body and parts on every screen.".to_owned(),
                         "Seats and shots: the driver keeps the wheel when someone climbs in from the passenger side, and gunfire, grenades and exploding cars show for everyone nearby.".to_owned(),
+                        "Headlights and high beams now sync to other players.".to_owned(),
                         "Shared pedestrians: the people walking the streets near you are the same for everyone, and shooting one counts on every screen.".to_owned(),
                         "Dropped weapons: a player who goes down drops their gun, everyone sees it on the ground, and the first to grab it gets it.".to_owned(),
                         "Built-in voice chat: whisper, talk or shout, use the radio with /radio and make phone calls with /call. Pick your microphone, headphones and push-to-talk key in the new Voice tab in Settings.".to_owned(),

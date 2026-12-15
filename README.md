@@ -78,7 +78,7 @@ The screenshot is the standalone staff panel, [`americasm-webpanel`](apps/americ
 
 | Area | How it works |
 | --- | --- |
-| **Sync** | Car damage (doors, tyres, windows, body, engine), repairs, dirt and wrecks show for everyone, late joiners included. Parked cars are shared and keep the same paint, body and parts on every screen. Seats, shots and explosions are synced, nearby pedestrians are shared, and dropped weapons can be picked up by anyone. |
+| **Sync** | Car damage (doors, tyres, windows, body, engine), repairs, dirt and wrecks show for everyone, late joiners included. Parked cars are shared and keep the same paint, body and parts on every screen. Seats, shots, explosions, headlights and high beams are synced, nearby pedestrians are shared, and dropped weapons can be picked up by anyone. |
 | **Voice** | Built-in proximity voice with whisper, normal and shout, radio (`/radio`), phone calls (`/call`) and a Voice tab in Settings for devices, push-to-talk and volumes. |
 | **Joining** | Missing server files download in parallel (about 4x faster in tests), stalled downloads no longer fail the join, and the first start says when the game is building its graphics cache. |
 | **Players & HUD** | Bigger Character Creator in its own private world, customizable UI with a new dark look from 1080p to 4K and ultrawide, emote wheel (`F7`, `/e`), photo mode (`F6`), a new in-game server browser and loading screen, the radio wheel, highlight and focus mode in multiplayer, respawn countdown and camera fixes. Server scripts can no longer touch your game memory. |

@@ -8,6 +8,7 @@
 - **Parked cars.** Damage to a parked car now shows for everyone, not only when someone drives it. Each car keeps the same paint, body and fitted parts on every screen, so a car no longer looks different to each player.
 - **Seats.** The driver keeps the driver's seat when someone gets in from the passenger side.
 - **Explosions.** Grenades, exploding cars and gas tanks show, sound and shake for everyone within range, once, without the copy doing damage.
+- **Headlights.** Headlights and high beams now sync to other players, whether you switch them with the light key or a script does.
 - **Shared pedestrians.** The people walking the streets near you are the same for everyone, and a hit on one counts on every screen. Servers can also spawn pedestrians that every player can fight.
 - **Dropped weapons.** A player who goes down drops their gun. Everyone sees it on the ground, and the first player to pick it up gets it.
 - **Built-in voice.** Proximity voice with whisper, normal and shout ranges, radio channels (`/radio`) and phone calls (`/call`), routed by the server. Pick your microphone, output device, push-to-talk key and volumes in the new Voice tab in Settings.
