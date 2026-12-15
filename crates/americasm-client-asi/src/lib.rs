@@ -58,6 +58,7 @@ pub mod pending_commands;
 pub mod perf_stats;
 pub mod photo_mode;
 pub mod player_blocks;
+pub mod open_interiors;
 pub mod police_quiet;
 pub mod presentation_playback;
 pub mod process_audio;

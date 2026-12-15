@@ -407,6 +407,8 @@ pub struct ResolvedCombatVehicleSync {
     pub set_user_radio_control_enabled: Option<usize>,
     /// `fn(level: i32)`: the most wanted stars a player can get. The engine sets 6 on each start.
     pub set_max_wanted_level: Option<usize>,
+    /// The game's door map (all doors by door hash); see `open_interiors`.
+    pub door_system_map: Option<usize>,
     /// `fn(ped, level: i32, u8, u8, u8)`: a ped's wanted level; level 0 clears it.
     pub ped_set_wanted_level: Option<usize>,
     /// Global `camGameplayDirector*`; its u32 at `+0xA7C` counts ms without input before the idle zoom.
@@ -581,6 +583,7 @@ impl ResolvedCombatVehicleSync {
             veh_set_radio_enabled: get(&["veh_set_radio_enabled"]),
             set_user_radio_control_enabled: get(&["set_user_radio_control_enabled"]),
             set_max_wanted_level: get(&["set_max_wanted_level"]),
+            door_system_map: get(&["door_system_map"]),
             ped_set_wanted_level: get(&["ped_set_wanted_level"]),
             g_gameplay_camera_director: get(&["g_gameplay_camera_director"]),
             ped_get_anim_comp: get(&["ped_get_anim_comp"]),

@@ -7639,6 +7639,17 @@ fn run_script_tick_inner(paused: bool) {
         }
     }
     tick_mark(line!());
+    // Story-locked doors (motel rooms and the like) open unless the server keeps them locked.
+    if rt.world_ready
+        && in_play
+        && let Some(rva) = title.combat_veh_sync.door_system_map
+    {
+        let want_open = !rt.config.switches.disable_open_interiors;
+        // SAFETY: inside the client tick on the game's script thread; the address comes from
+        // the verified door map signature.
+        unsafe { crate::open_interiors::tick(title.base + rva, want_open, now) };
+    }
+    tick_mark(line!());
     // Test only: off unless AMERICASM_ABILITY_PROBE is set.
     if rt.world_ready && in_play && crate::ability_probe::active() {
         let cv = &title.combat_veh_sync;
