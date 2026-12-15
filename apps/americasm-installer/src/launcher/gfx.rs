@@ -2,8 +2,8 @@
 //!
 //! Everything is laid out in device-independent pixels (DIPs). The render target carries the
 //! window DPI, so text and shapes are rasterized at the monitor's native resolution on every
-//! scale factor. Red Hat Display is loaded from memory, so the launcher looks identical on
-//! every PC.
+//! scale factor. The font (`FONT_*` below) is loaded from memory, so the launcher looks
+//! identical on every PC.
 
 use std::collections::HashMap;
 use std::mem::ManuallyDrop;
@@ -44,13 +44,15 @@ use windows::Win32::Graphics::Imaging::{
     WICBitmapPaletteTypeMedianCut, WICDecodeMetadataCacheOnLoad,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
-use windows::core::{BOOL, HSTRING, Interface, Result, w};
+use windows::core::{BOOL, HSTRING, Interface, PCWSTR, Result, w};
 use windows_numerics::{Matrix3x2, Vector2};
 
+// The launcher's font, all in one place: the three weight files and their family name.
 const FONT_REGULAR: &[u8] = include_bytes!("../../assets/launcher/RedHatDisplay-Regular.ttf");
 const FONT_MEDIUM: &[u8] = include_bytes!("../../assets/launcher/RedHatDisplay-Medium.ttf");
 const FONT_SEMIBOLD: &[u8] =
     include_bytes!("../../assets/launcher/RedHatDisplay-SemiBold.ttf");
+const FONT_FAMILY: PCWSTR = w!("Red Hat Display");
 
 /// Straight-alpha sRGB color.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -795,7 +797,7 @@ impl Gfx {
                 )
             } else if let Some(coll) = &self.fonts {
                 self.dwrite.CreateTextFormat(
-                    w!("Red Hat Display"),
+                    FONT_FAMILY,
                     coll,
                     weight.dwrite(),
                     DWRITE_FONT_STYLE_NORMAL,
