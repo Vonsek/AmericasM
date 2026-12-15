@@ -541,6 +541,14 @@ allow_ace_mutate_resources = ["americasm-permissions"]
 # do anything the server process can, so list only resources you trust. Needs .NET 8.
 allow_csharp_resources = []
 
+# Resources allowed to run their JavaScript server scripts with Node.js (22 or newer) and npm
+# packages. WARNING: Node is not sandboxed. A listed resource can read and write any file, reach
+# any address and start programs as the server's user. List only resources you trust. Resources
+# not listed keep using the built-in sandboxed JavaScript.
+allow_node_resources = []
+# The node binary; empty = "node" on the PATH.
+node_path = ""
+
 # Game characters: in the Creator a player can be any of the game's 2,000+ tested characters
 # (story characters, police, gangs, locals, workers) as well as the four player bodies.
 # false = the four player bodies only.
@@ -705,6 +713,8 @@ rules = []
 allow_http_resources = []
 allow_ace_mutate_resources = ["americasm-permissions"]
 allow_csharp_resources = []
+allow_node_resources = []
+node_path = ""
 
 # Clothing stores and barbers: the only places a locked character can change clothes, hair or
 # beard. One line per shop: id = "clothing|barber | Name | x, y, z | radius". Both spots below
@@ -787,6 +797,8 @@ pub fn render_server_toml_from_config(cfg: &ServerConfig) -> String {
     let allow_http_resources = format_toml_string_list(&cfg.allow_http_resources);
     let allow_ace_mutate_resources = format_toml_string_list(&cfg.allow_ace_mutate_resources);
     let allow_csharp_resources = format_toml_string_list(&cfg.allow_csharp_resources);
+    let allow_node_resources = format_toml_string_list(&cfg.allow_node_resources);
+    let node_path = escape_toml_str(&cfg.node_path);
     let shop_zones = if cfg.shop_zones.is_empty() {
         String::new()
     } else {
@@ -898,6 +910,8 @@ rules = {ace_rules}
 allow_http_resources = {allow_http_resources}
 allow_ace_mutate_resources = {allow_ace_mutate_resources}
 allow_csharp_resources = {allow_csharp_resources}
+allow_node_resources = {allow_node_resources}
+node_path = "{node_path}"
 {characters}{shop_zones}"#,
         profile = cfg.profile,
         max_players = cfg.max_players.clamp(1, MAX_ALLOWED_PLAYERS),
@@ -1425,6 +1439,8 @@ const KNOWN_SERVER_TOML_KEYS: &[&str] = &[
     "allow_http_resources",
     "allow_ace_mutate_resources",
     "allow_csharp_resources",
+    "allow_node_resources",
+    "node_path",
     "anticheat_enabled",
     "ac_enabled",
     "ac_movement_speed",
@@ -2581,6 +2597,11 @@ pub struct ServerConfig {
     /// Resources allowed to run C# (compiled `.dll` server scripts, unsandboxed .NET); empty
     /// (the default) runs none.
     pub allow_csharp_resources: Vec<String>,
+    /// Resources whose JavaScript server scripts run with Node.js (unsandboxed); empty (the
+    /// default) runs none, and their JavaScript stays on the sandboxed runtime.
+    pub allow_node_resources: Vec<String>,
+    /// The Node.js binary; empty = `node` on the PATH.
+    pub node_path: String,
     /// Set when `[capabilities]` allowlist keys were explicitly configured in `server.toml`.
     pub has_capabilities_section: bool,
     /// V3 Anti-Cheat v2 `[anticheat]` configuration (default enabled in `Warn`/`Log` safe mode).
@@ -2783,6 +2804,8 @@ impl Default for ServerConfig {
             allow_http_resources: Vec::new(),
             allow_ace_mutate_resources: Vec::new(),
             allow_csharp_resources: Vec::new(),
+            allow_node_resources: Vec::new(),
+            node_path: String::new(),
             has_capabilities_section: false,
             anticheat: AntiCheatConfig::default(),
             require_signed_resources: false,
@@ -3377,6 +3400,13 @@ impl ServerConfig {
                 // `[capabilities]` holds.
                 "allow_csharp_resources" => {
                     cfg.allow_csharp_resources = parse_string_list(val);
+                }
+                // Like C#: Node runs only where listed.
+                "allow_node_resources" => {
+                    cfg.allow_node_resources = parse_string_list(val);
+                }
+                "node_path" => {
+                    cfg.node_path = unquoted.to_owned();
                 }
                 "anticheat_enabled" | "ac_enabled" => {
                     if let Some(b) = parse_bool(unquoted) {
@@ -4668,6 +4698,8 @@ disabled_resources = ["americasm-economy"]
         custom.ace_rules = vec![("group.mod".to_owned(), "command.kick".to_owned(), true)];
         custom.allow_http_resources = vec!["my-webhook".to_owned()];
         custom.allow_csharp_resources = vec!["my-cs".to_owned()];
+        custom.allow_node_resources = vec!["my-node".to_owned()];
+        custom.node_path = "/opt/node22/bin/node".to_owned();
         custom.resources_dir = PathBuf::from("custom_resources");
         custom.weather = "RAIN".to_owned();
         custom.traffic_density = 0.45;
@@ -4684,6 +4716,8 @@ disabled_resources = ["americasm-economy"]
         assert_eq!(reloaded.ace_rules, custom.ace_rules);
         assert_eq!(reloaded.allow_http_resources, vec!["my-webhook".to_owned()]);
         assert_eq!(reloaded.allow_csharp_resources, vec!["my-cs".to_owned()]);
+        assert_eq!(reloaded.allow_node_resources, vec!["my-node".to_owned()]);
+        assert_eq!(reloaded.node_path, "/opt/node22/bin/node");
         assert_eq!(reloaded.resources_dir, PathBuf::from("custom_resources"));
         assert_eq!(reloaded.weather, "RAIN");
         assert!((reloaded.traffic_density - 0.45).abs() < 1e-4);

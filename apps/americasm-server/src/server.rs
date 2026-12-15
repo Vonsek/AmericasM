@@ -3735,6 +3735,13 @@ impl Server {
             &config.allow_csharp_resources,
             americasm_script_cs::default_runtime_dir(),
         );
+        resource_mgr.set_node_resources(&config.allow_node_resources, &config.node_path);
+        if !config.allow_node_resources.is_empty() {
+            tracing::warn!(
+                resources = ?config.allow_node_resources,
+                "Node.js resources are on: they are not sandboxed and can read and write any file, reach any address and start programs as this server's user"
+            );
+        }
         for (k, v) in &config.convars {
             let _ =
                 resource_mgr.set_convar_scoped(k, v, americasm_scripting::ConVarScope::ServerOnly);

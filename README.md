@@ -16,7 +16,7 @@
   <a href="#documentation">Docs</a>
 </p>
 
-**AmericasM 3.0** is an open-source multiplayer mod and dedicated server written in Rust. You can [host a server](#host-a-server) on **Windows, Linux or macOS** with sandboxed **Lua 5.4**, **C# (.NET 8)**, **JavaScript**, and **WASM** scripts. Each server runs its own game mode and keeps player data isolated.
+**AmericasM 3.0** is an open-source multiplayer mod and dedicated server written in Rust. You can [host a server](#host-a-server) on **Windows, Linux or macOS** with sandboxed **Lua 5.4**, **C# (.NET 8)**, **JavaScript** (or opt-in **Node.js 22+** with npm), and **WASM** scripts. Each server runs its own game mode and keeps player data isolated.
 
 ## Play
 
@@ -114,7 +114,7 @@ cd docker
 CTA_ADMIN_API_TOKEN="$(openssl rand -hex 32)" docker compose up -d
 ```
 
-Allow UDP port `30120` for players and TCP port `30122` for resource downloads & whitelist endpoints. Configure showcase metadata (`icon_url`, `banner_url`, `description`, `website`, `discord`), `allow_csharp_resources`, and privacy defaults (`script_player_ips = false`) in `server.toml`, or start with a FiveM-style `server.cfg`:
+Allow UDP port `30120` for players and TCP port `30122` for resource downloads & whitelist endpoints. Configure showcase metadata (`icon_url`, `banner_url`, `description`, `website`, `discord`), `allow_csharp_resources`, `allow_node_resources`, and privacy defaults (`script_player_ips = false`) in `server.toml`, or start with a FiveM-style `server.cfg`:
 
 ```cfg
 sv_hostname "My City"
@@ -166,7 +166,7 @@ The [race example](examples/example-race/) shows client/server checkpoint sync. 
 | [Server administration](docs/SERVER_ADMIN_GUIDE.md) | Permissions, moderation, RCON, admin API, PostgreSQL, and metrics |
 | [Hosting on a Linux VPS](docs/VPS_HOSTING.md) | Running the server, directory, and web panel under systemd |
 | [Hosting on Pterodactyl](docs/PTERODACTYL.md) | Running the server from a Pterodactyl or Pelican panel with the bundled egg |
-| [Modding & scripting](docs/MODDING_SDK.md) | Writing resources in Lua 5.4, JavaScript, and WASM |
+| [Modding & scripting](docs/MODDING_SDK.md) | Writing resources in Lua 5.4, JavaScript, Node.js, and WASM |
 | [C# server scripting (.NET 8)](docs/CSHARP.md) | Building opt-in `.NET 8` C# resources with `AmericasM.Runtime` |
 | [Lua API reference](docs/AMERICASM_LUA_API.md) | Native functions and events generated from source |
 | [Control natives](docs/FIVEM_CONTROLS.md) | All 361 control IDs, `DisableControlAction`, and math helpers |
@@ -204,7 +204,7 @@ Open `target/docs-site/index.html` in your browser.
 | --- | --- |
 | [Client](crates/americasm-client-asi/) | Windows client, overlays, weapon wheel, radio, voice page, and sync |
 | [Protocol](crates/americasm-proto/) | UDP transport, X25519 handshake, ChaCha20-Poly1305, and reliable lanes |
-| `crates/americasm-script-*` | Lua 5.4, C# (.NET 8), JavaScript, and WASM runtimes |
+| `crates/americasm-script-*` | Lua 5.4, C# (.NET 8), JavaScript, Node.js, and WASM runtimes |
 | [DotNet Runtime](dotnet/) | `AmericasM.Runtime` `.NET 8` C# scripting host library |
 | [Voice](crates/americasm-voice/) | Proximity voice chat using Opus & WASAPI recovery |
 | [NUI](crates/americasm-nui/) | WebView2 overlays for resource interfaces |

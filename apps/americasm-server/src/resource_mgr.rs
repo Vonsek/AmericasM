@@ -4,7 +4,7 @@
 //! [`LuaScriptRuntime`], hot-reload BLAKE3 diffs, and tick-boundary flushing of
 //! outbound script NetEvents and coalesced State Bag writes.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -80,7 +80,14 @@ pub enum ResourceRuntimeKind {
     Wasm,
 }
 
-fn detect_resource_runtime(bundle: &ResourceBundle) -> Result<ResourceRuntimeKind, ScriptError> {
+/// `node` lists the resources whose JavaScript runs with Node.js: they load as Lua resources
+/// (their `.js` server scripts go to Node over the Lua API), whether their manifest says
+/// `runtime = "js"` (as FiveM imports do) or `"node"`. A `"node"` resource that is not listed is
+/// refused when it loads.
+fn detect_resource_runtime(
+    bundle: &ResourceBundle,
+    node: &BTreeSet<String>,
+) -> Result<ResourceRuntimeKind, ScriptError> {
     let manifest_path = bundle.root_dir.join("resource.toml");
     let Ok(text) = std::fs::read_to_string(&manifest_path) else {
         return Ok(ResourceRuntimeKind::Lua);
@@ -108,12 +115,14 @@ fn detect_resource_runtime(bundle: &ResourceBundle) -> Result<ResourceRuntimeKin
                 .to_ascii_lowercase();
             return match cleaned.as_str() {
                 "" | "lua" => Ok(ResourceRuntimeKind::Lua),
+                "js" | "javascript" if node.contains(bundle.name()) => Ok(ResourceRuntimeKind::Lua),
                 "js" | "javascript" => Ok(ResourceRuntimeKind::Js),
+                "node" | "nodejs" => Ok(ResourceRuntimeKind::Lua),
                 "wasm" | "webassembly" => Ok(ResourceRuntimeKind::Wasm),
                 other => Err(ScriptError::Runtime {
                     resource: bundle.name().to_owned(),
                     message: format!(
-                        "unsupported resource runtime '{other}' (expected lua, js, or wasm)"
+                        "unsupported resource runtime '{other}' (expected lua, js, node, or wasm)"
                     ),
                 }),
             };
@@ -155,6 +164,29 @@ impl americasm_script_lua::AssemblyLoader for CsAllowList {
     }
 }
 
+/// Runs JavaScript with Node.js only for the resources `allow_node_resources` names.
+struct NodeAllowList {
+    allowed: BTreeSet<String>,
+    loader: americasm_script_node::NodeLoader,
+}
+
+impl americasm_script_lua::AssemblyLoader for NodeAllowList {
+    fn load(
+        &self,
+        resource: &str,
+        root_dir: &Path,
+        lua: &mlua::Lua,
+        scripts: &[PathBuf],
+    ) -> Result<Box<dyn std::any::Any + Send>, String> {
+        if !self.allowed.contains(resource) {
+            return Err(format!(
+                "{resource} has JavaScript server scripts for Node.js but is not in allow_node_resources, so it does not run"
+            ));
+        }
+        self.loader.load(resource, root_dir, lua, scripts)
+    }
+}
+
 /// Manages discovered/running server resources and their sandboxed Lua 5.4, JS, and WASM VMs.
 pub struct ResourceManager {
     catalog: ResourceCatalog,
@@ -163,6 +195,8 @@ pub struct ResourceManager {
     script_ms_remainder: u32,
     js_runtime: JsScriptRuntime,
     wasm_runtime: WasmScriptRuntime,
+    /// Resources whose JavaScript runs with Node.js (`allow_node_resources`).
+    node_resources: BTreeSet<String>,
     resource_runtimes: HashMap<String, ResourceRuntimeKind>,
     host: InMemoryHostApi,
     require_signed_resources: bool,
@@ -187,6 +221,7 @@ impl ResourceManager {
             script_ms_remainder: 0,
             js_runtime: JsScriptRuntime::new(ScriptSide::Server, JsSandboxConfig::default()),
             wasm_runtime: WasmScriptRuntime::new(ScriptSide::Server, WasmSandboxConfig::default()),
+            node_resources: BTreeSet::new(),
             resource_runtimes: HashMap::new(),
             host,
             require_signed_resources: false,
@@ -351,7 +386,7 @@ impl ResourceManager {
         let rname = bundle.name().to_owned();
         self.typed_events
             .register_resource(&rname, &bundle.manifest.events)?;
-        let kind = match detect_resource_runtime(bundle) {
+        let kind = match detect_resource_runtime(bundle, &self.node_resources) {
             Ok(k) => k,
             Err(err) => {
                 self.typed_events.unregister_resource(&rname);
@@ -654,6 +689,20 @@ impl ResourceManager {
         self.runtime.set_assembly_loader(loader);
     }
 
+    /// Lets the named resources run their JavaScript server scripts with Node.js (`node_path`,
+    /// empty = `node` on the PATH); an empty list runs none.
+    pub fn set_node_resources(&mut self, allowed: &[String], node_path: &str) {
+        self.node_resources = allowed.iter().cloned().collect();
+        let loader = Arc::new(NodeAllowList {
+            allowed: self.node_resources.clone(),
+            loader: americasm_script_node::NodeLoader {
+                node: americasm_script_node::node_command(node_path),
+            },
+        }) as Arc<dyn americasm_script_lua::AssemblyLoader>;
+        // Always set, so an unlisted resource is told how to turn Node on.
+        self.runtime.set_node_loader(Some(loader));
+    }
+
     /// Evaluates whether a connected player's verified Ed25519 identity is allowed `object`.
     pub fn is_player_ace_allowed(&self, player_id: PlayerId, object: &str) -> bool {
         self.host.is_player_ace_allowed(player_id, object)
@@ -853,7 +902,7 @@ impl ResourceManager {
             self.check_db_namespace_unique(rname)?;
             self.verify_bundle_signature(bundle, rname)?;
             self.check_version_floor(rname, &bundle.manifest.resource.version)?;
-            detect_resource_runtime(bundle)?;
+            detect_resource_runtime(bundle, &self.node_resources)?;
         }
 
         let mut started_names = Vec::with_capacity(staged.bundles().len());
@@ -933,7 +982,7 @@ impl ResourceManager {
         // Same gate as `start()`: a hot-reload must not load tampered or never-signed code.
         self.verify_bundle_signature(&bundle, name)?;
         self.check_version_floor(name, &bundle.manifest.resource.version)?;
-        let _kind = detect_resource_runtime(&bundle)?;
+        let _kind = detect_resource_runtime(&bundle, &self.node_resources)?;
 
         if was_running {
             let _ = self.dispatch_event_all(&ScriptEvent {

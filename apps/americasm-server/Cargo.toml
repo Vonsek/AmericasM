@@ -15,6 +15,7 @@ americasm-scripting.workspace = true
 americasm-script-js.workspace = true
 americasm-script-lua.workspace = true
 americasm-script-cs.workspace = true
+americasm-script-node.workspace = true
 mlua.workspace = true
 americasm-script-wasm.workspace = true
 anyhow.workspace = true

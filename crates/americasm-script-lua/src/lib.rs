@@ -1441,6 +1441,8 @@ pub trait AssemblyLoader: Send + Sync {
 pub struct LuaScriptRuntime {
     side: ScriptSide,
     assembly_loader: Option<Arc<dyn AssemblyLoader>>,
+    /// Runs a server resource's JavaScript files with Node.js (same trait, `.js` paths).
+    node_loader: Option<Arc<dyn AssemblyLoader>>,
     config: LuaSandboxConfig,
     vms: SharedVmMap,
     quarantined: Mutex<HashMap<String, ResourceMetrics>>,
@@ -1464,6 +1466,7 @@ impl LuaScriptRuntime {
         Self {
             side,
             assembly_loader: None,
+            node_loader: None,
             config,
             vms: Arc::new(Mutex::new(BTreeMap::new())),
             quarantined: Mutex::new(HashMap::new()),
@@ -1529,6 +1532,13 @@ impl LuaScriptRuntime {
     /// (the default) refuses such resources.
     pub fn set_assembly_loader(&mut self, loader: Option<Arc<dyn AssemblyLoader>>) {
         self.assembly_loader = loader;
+    }
+
+    /// Lets server resources list JavaScript files (`.js`, `.mjs`, `.cjs`) among their server
+    /// scripts, run with Node.js by `loader` over the resource's Lua API; `None` (the default)
+    /// refuses such resources.
+    pub fn set_node_loader(&mut self, loader: Option<Arc<dyn AssemblyLoader>>) {
+        self.node_loader = loader;
     }
 
     /// Attaches (or clears) a host SQLite [`DbBridge`] for server-side `DbQuery` / `DbExecute`.
@@ -8458,26 +8468,42 @@ impl ScriptRuntime for LuaScriptRuntime {
             }
         }
 
-        // Compiled assemblies (C#) run after the Lua scripts, over the same state.
+        // Compiled assemblies (C#), then JavaScript for Node.js, run after the Lua scripts, over
+        // the same state.
         let mut assemblies = None;
         if self.side == ScriptSide::Server {
-            let dlls = res.server_assemblies()?;
-            if !dlls.is_empty() {
-                let loaded = match &self.assembly_loader {
+            let mut kept_all: Vec<Box<dyn std::any::Any + Send>> = Vec::new();
+            let hosted = [
+                (
+                    res.server_assemblies()?,
+                    &self.assembly_loader,
+                    "compiled assemblies (C#), which this server does not run",
+                ),
+                (
+                    res.server_node_scripts()?,
+                    &self.node_loader,
+                    "JavaScript server scripts for Node.js, which this server does not run \
+                     (list the resource in allow_node_resources to run them)",
+                ),
+            ];
+            for (files, loader, refused) in hosted {
+                if files.is_empty() {
+                    continue;
+                }
+                let loaded = match loader {
                     Some(loader) => {
                         let _guard = watchdog.arm(Some(load_budget));
-                        loader.load(&name, &res.root_dir, &lua, &dlls)
+                        loader.load(&name, &res.root_dir, &lua, &files)
                     }
-                    None => Err(format!(
-                        "{} lists compiled assemblies (C#), which this server does not run",
-                        dlls.len()
-                    )),
+                    None => Err(format!("{} {refused}", files.len())),
                 };
                 match loaded {
-                    Ok(kept) => assemblies = Some(kept),
+                    Ok(kept) => kept_all.push(kept),
                     Err(message) => {
+                        // What already started (C#) stops first.
+                        drop(std::mem::take(&mut kept_all));
                         // Roll back every command, event, export, callback, ACE rule, and queued
-                        // side effect registered by `server/main.lua` before the `.dll` failed
+                        // side effect registered by `server/main.lua` before the `.dll`/`.js` failed
                         // (matching `5657575` transactional rollback; closes PR53-04).
                         {
                             let mut reg = local_reg.lock_recover();
@@ -8503,6 +8529,9 @@ impl ScriptRuntime for LuaScriptRuntime {
                         });
                     }
                 }
+            }
+            if !kept_all.is_empty() {
+                assemblies = Some(Box::new(kept_all) as Box<dyn std::any::Any + Send>);
             }
         }
 

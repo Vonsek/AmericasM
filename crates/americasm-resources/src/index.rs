@@ -64,6 +64,13 @@ pub fn is_assembly(rel: &str) -> bool {
     rel.len() > 4 && rel[rel.len() - 4..].eq_ignore_ascii_case(".dll")
 }
 
+/// Whether a script path names a JavaScript file that a server runs with Node.js
+/// (`.js`, `.mjs`, `.cjs`).
+pub fn is_node_script(rel: &str) -> bool {
+    let l = rel.to_ascii_lowercase();
+    l.ends_with(".js") || l.ends_with(".mjs") || l.ends_with(".cjs")
+}
+
 /// Complete indexed resource bundle ready for Lua VM loading and BLAKE3 asset serving.
 #[derive(Clone, Debug)]
 pub struct ResourceBundle {
@@ -326,7 +333,7 @@ impl ResourceBundle {
             .shared
             .iter()
             .chain(self.manifest.scripts.server.iter())
-            .filter(|rel| !is_assembly(rel))
+            .filter(|rel| !is_assembly(rel) && !is_node_script(rel))
         {
             let bytes = self.read_verified_file(rel)?;
             let src = String::from_utf8(bytes).map_err(|_| {
@@ -344,6 +351,25 @@ impl ResourceBundle {
         let mut out = Vec::new();
         let server = &self.manifest.scripts.server;
         for rel in server.iter().filter(|r| is_assembly(r)) {
+            self.read_verified_file(rel)?;
+            let (_, disk_path) = resolve_confined_path(&self.root_dir, rel)?;
+            out.push(disk_path);
+        }
+        Ok(out)
+    }
+
+    /// The JavaScript files (`.js`, `.mjs`, `.cjs`) listed as shared or server scripts, in order:
+    /// checked against their hashes, as their full paths for Node.js to run. Left out of
+    /// [`Self::load_server_script_sources`].
+    pub fn server_node_scripts(&self) -> Result<Vec<PathBuf>, ResourceError> {
+        let mut out = Vec::new();
+        let scripts = &self.manifest.scripts;
+        for rel in scripts
+            .shared
+            .iter()
+            .chain(scripts.server.iter())
+            .filter(|r| is_node_script(r))
+        {
             self.read_verified_file(rel)?;
             let (_, disk_path) = resolve_confined_path(&self.root_dir, rel)?;
             out.push(disk_path);
