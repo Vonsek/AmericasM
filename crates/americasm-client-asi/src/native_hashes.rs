@@ -58,9 +58,6 @@ pub const IS_ENTITY_DEAD: u64 = 0x18AF_B445_82A4_E077;
 pub const IS_VEHICLE_IN_BURNOUT: u64 = 0x03F9_F3B7_C0AF_D657;
 pub const SET_VEHICLE_BURNOUT: u64 = 0x59D3_075D_3CDA_5945;
 pub const EXPLODE_VEHICLE: u64 = 0x13A8_9628_8A23_1261;
-pub const IS_EXPLOSION_IN_SPHERE: u64 = 0x27D3_446F_29D2_27B9;
-pub const IS_EXPLOSION_IN_AREA: u64 = 0xEC5D_A52C_7C6E_45BC;
-pub const ADD_EXPLOSION: u64 = 0x6256_DACF_8290_A709;
 
 // =============================================================================
 // 3. Vehicle Control, Seating & Appearance Customization
@@ -256,9 +253,6 @@ pub const KNOWN_NATIVE_CATALOG: &[(&str, u64)] = &[
     ("IS_VEHICLE_IN_BURNOUT", IS_VEHICLE_IN_BURNOUT),
     ("SET_VEHICLE_BURNOUT", SET_VEHICLE_BURNOUT),
     ("EXPLODE_VEHICLE", EXPLODE_VEHICLE),
-    ("IS_EXPLOSION_IN_SPHERE", IS_EXPLOSION_IN_SPHERE),
-    ("IS_EXPLOSION_IN_AREA", IS_EXPLOSION_IN_AREA),
-    ("ADD_EXPLOSION", ADD_EXPLOSION),
     // Vehicle Control, Seating & Customization (14)
     ("APPLY_VEHICLE_PRESET_BY_HASH", APPLY_VEHICLE_PRESET_BY_HASH),
     ("ADD_VEHICLE_CUSTOM_ITEM", ADD_VEHICLE_CUSTOM_ITEM),
@@ -679,39 +673,6 @@ pub fn args_explode_vehicle(veh: NativeGuid, audible: bool, invisible: bool) -> 
         .push_bool(audible)
         .push_bool(invisible)
         .push_guid(NativeGuid::NULL);
-    a
-}
-
-/// Builds args for `IS_EXPLOSION_IN_SPHERE(kind, centre, radius) -> bool` (`kind` `-1`: any).
-pub fn args_is_explosion_in_sphere(kind: i32, centre: NativeVec3, radius: f32) -> NativeCallArgs {
-    let mut a = NativeCallArgs::with_returns(1);
-    a.push_i32(kind).push_vec3(centre).push_f32(radius);
-    a
-}
-
-/// Builds args for `IS_EXPLOSION_IN_AREA(kind, min, max) -> bool` (`kind` `-1`: any).
-pub fn args_is_explosion_in_area(kind: i32, min: NativeVec3, max: NativeVec3) -> NativeCallArgs {
-    let mut a = NativeCallArgs::with_returns(1);
-    a.push_i32(kind).push_vec3(min).push_vec3(max);
-    a
-}
-
-/// Builds args for `ADD_EXPLOSION(pos, kind, damage_scale, audible, invisible, cam_shake)`.
-pub fn args_add_explosion(
-    pos: NativeVec3,
-    kind: i32,
-    damage_scale: f32,
-    audible: bool,
-    invisible: bool,
-    cam_shake: f32,
-) -> NativeCallArgs {
-    let mut a = NativeCallArgs::new();
-    a.push_vec3(pos)
-        .push_i32(kind)
-        .push_f32(damage_scale)
-        .push_bool(audible)
-        .push_bool(invisible)
-        .push_f32(cam_shake);
     a
 }
 

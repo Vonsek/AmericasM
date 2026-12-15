@@ -94,14 +94,67 @@ impl Default for LocalPlayerNativeState {
     }
 }
 
-pub use americasm_scripting::MAX_SCRIPT_VEHICLES;
+/// Most vehicles handed to client scripts per tick.
+pub const MAX_SCRIPT_VEHICLES: usize = 512;
 
-/// The vehicles client scripts see (see [`americasm_scripting::script_vehicles`]).
+/// The vehicles client scripts see: every vehicle the server sent (parked ones too, with their
+/// own speed and seats), then the players' reports of the vehicles they sit in, which add the
+/// ones the server has not sent yet and give the freshest place of a car its driver reports.
 pub fn script_vehicles<'a>(
-    world: &'a [(NetEntityId, VehicleState)],
+    world: &[(NetEntityId, VehicleState)],
     players: impl IntoIterator<Item = (PlayerId, &'a PlayerState)>,
 ) -> Vec<americasm_scripting::ScriptVehicle> {
-    americasm_scripting::script_vehicles(world.iter().map(|(id, st)| (*id, st)), players)
+    use americasm_proto::player_flags;
+    let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
+    let speed_of = |vel: &[f32; 3]| finite(vel.iter().map(|v| v * v).sum::<f32>().sqrt());
+    let mut out: Vec<americasm_scripting::ScriptVehicle> = world
+        .iter()
+        .filter(|(id, _)| id.0 != NetEntityId::NONE.0)
+        .take(MAX_SCRIPT_VEHICLES)
+        .map(|(id, st)| americasm_scripting::ScriptVehicle {
+            net_id: id.0,
+            model: st.model,
+            pos: st.pos,
+            heading: finite(crate::world_sync::heading_from_quat(st.rot_quat)),
+            speed: speed_of(&st.vel),
+            occupants: st.seat_occupants.iter().take(16).map(|&(s, p)| (s, p)).collect(),
+        })
+        .collect();
+    let from_world = out.len();
+    for (pid, st) in players {
+        let id = st.veh_net_id.0;
+        if st.flags & player_flags::IN_VEHICLE == 0 || id == NetEntityId::NONE.0 {
+            continue;
+        }
+        let i = match out.iter().position(|v| v.net_id == id) {
+            Some(i) => i,
+            None if out.len() < MAX_SCRIPT_VEHICLES => {
+                out.push(americasm_scripting::ScriptVehicle {
+                    net_id: id,
+                    ..Default::default()
+                });
+                out.len() - 1
+            }
+            None => continue,
+        };
+        let known = i < from_world;
+        let v = &mut out[i];
+        let driver = st.seat_idx == 0;
+        if driver || (!known && v.occupants.is_empty()) {
+            v.model = st.veh_model;
+            v.pos = st.veh_pos;
+            v.heading = finite(st.veh_heading);
+            if !known {
+                v.speed = speed_of(&st.vel);
+            }
+        }
+        // The player's own report of their seat wins over the server's list.
+        v.occupants.retain(|&(s, p)| p != pid && s != st.seat_idx);
+        if v.occupants.len() < 16 {
+            v.occupants.push((st.seat_idx, pid));
+        }
+    }
+    out
 }
 
 /// The weather preset whose hash the server sends (`joaat` of the lower-case name), named the
@@ -1022,11 +1075,6 @@ impl ClientResourceManager {
         }
         self.ground_probe_key = Some(key);
         self.runtime.set_ground_probe(Some(Arc::new(probe)));
-    }
-
-    /// Replaces the game handles client scripts see for synced cars and characters.
-    pub fn set_entity_handles(&self, handles: americasm_script_lua::EntityHandles) {
-        self.runtime.set_entity_handles(handles);
     }
 
     /// Attaches the game's screen effects behind client `GetScreenEffects`, `StopScreenEffect`
@@ -2386,10 +2434,6 @@ fn parse_hud_widget_spec_from_lua(
 fn handle_core_ui_local_bridge_event(resource: &str, name: &str, args: &[ScriptValue]) -> bool {
     let is_core_ui = resource == "americasm-core-ui";
     match name {
-        crate::voice_listen::EVENT_VOICE_LISTEN => {
-            crate::voice_listen::note_request(args);
-            true
-        }
         "am:palette:toggle" => {
             if is_core_ui {
                 crate::overlay_d3d12::toggle_command_palette();
@@ -2623,7 +2667,6 @@ fn run_sync_job(
             .flat_map(BTreeMap::values)
             .fold(0u64, |acc, &(_, size)| acc.saturating_add(size)),
     );
-    let prefetched = prefetch_missing_assets(asset_addr, &auth_manifests, &mut cache);
 
     for (res_name, auth_files) in &auth_manifests {
         if auth_files.len() > MAX_FILES_PER_RESOURCE {
@@ -2952,148 +2995,8 @@ fn run_sync_job(
             remaining = next_round;
         }
     }
-    // The sequential pass found the prefetched files in the cache: count them as downloads.
-    result.downloaded_files += prefetched;
-    result.cached_hits = result.cached_hits.saturating_sub(prefetched);
     live_end_batch();
     result
-}
-
-/// Connections used at once to fetch the files the cache lacks. The asset server holds up to 8
-/// open connections per IP; 4 leaves room for a second client behind the same address.
-const PREFETCH_WORKERS: usize = 4;
-
-/// One file the cache lacks: its authenticated hash and size, and whether it is a stream asset
-/// (fetched with range resume).
-struct MissingAsset {
-    hash: [u8; 32],
-    size: u64,
-    stream: bool,
-}
-
-/// The files of `auth_manifests` the cache lacks, each hash once, within the limits the
-/// sequential pass enforces (it reports what is skipped here).
-fn missing_assets(
-    auth_manifests: &AuthenticatedManifestMap,
-    cache: &ResourceCacheStore,
-) -> Vec<MissingAsset> {
-    let mut seen = HashSet::new();
-    let mut total: u64 = 0;
-    let mut missing = Vec::new();
-    for auth_files in auth_manifests.values() {
-        if auth_files.len() > MAX_FILES_PER_RESOURCE {
-            continue;
-        }
-        for (raw_path, &(hash, size)) in auth_files {
-            total = total.saturating_add(size);
-            if total > MAX_TOTAL_SYNC_BYTES {
-                return missing;
-            }
-            if size as usize > MAX_ASSET_BYTES || !seen.insert(hash) {
-                continue;
-            }
-            if cache.contains(blake3::Hash::from_bytes(hash).to_hex().as_str()) {
-                continue;
-            }
-            let stream = validate_relative_path(raw_path)
-                .is_ok_and(|p| matches!(infer_file_kind_from_path(&p), FileKind::StreamAsset));
-            missing.push(MissingAsset { hash, size, stream });
-        }
-    }
-    missing
-}
-
-/// Downloads the files the cache lacks over [`PREFETCH_WORKERS`] connections at once, so a first
-/// join waits about one round trip per [`PREFETCH_WORKERS`] files instead of one per file. Every
-/// file is checked against its authenticated BLAKE3 hash and size before it is stored, and kept
-/// (pinned) for the rest of this batch. Whatever fails here is left to the sequential pass that
-/// follows, which fetches it again and reports the error; the first connection error stops the
-/// prefetch so an unreachable server costs no extra waiting. Returns the files stored.
-fn prefetch_missing_assets(
-    asset_addr: SocketAddr,
-    auth_manifests: &AuthenticatedManifestMap,
-    cache: &mut ResourceCacheStore,
-) -> usize {
-    let missing = missing_assets(auth_manifests, cache);
-    if missing.len() < 2 {
-        return 0;
-    }
-    let missing_bytes = missing
-        .iter()
-        .fold(0u64, |acc, m| acc.saturating_add(m.size));
-    LIVE_FILE_RECEIVED.store(0, Ordering::Relaxed);
-    live_update(|p| {
-        p.current = format!("{} files", missing.len());
-        p.current_bytes = missing_bytes;
-    });
-
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let stop = std::sync::atomic::AtomicBool::new(false);
-    let mut stored = 0;
-    thread::scope(|scope| {
-        let (tx, rx) = mpsc::sync_channel::<(usize, Vec<u8>)>(PREFETCH_WORKERS);
-        for _ in 0..PREFETCH_WORKERS.min(missing.len()) {
-            let tx = tx.clone();
-            let (next, stop, missing) = (&next, &stop, &missing);
-            scope.spawn(move || {
-                while !stop.load(Ordering::Relaxed) {
-                    let idx = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(m) = missing.get(idx) else { break };
-                    let url_path = format!("/asset/{}", blake3::Hash::from_bytes(m.hash).to_hex());
-                    let fetch = fetch_with_throttle_retry(
-                        || {
-                            if m.stream {
-                                http_get_with_range_resume(
-                                    asset_addr,
-                                    &url_path,
-                                    m.size as usize,
-                                    MAX_ASSET_BYTES,
-                                )
-                            } else {
-                                http_get_bounded(asset_addr, &url_path, MAX_ASSET_BYTES)
-                            }
-                        },
-                        std::thread::sleep,
-                    );
-                    match fetch {
-                        Ok((200 | 206, bytes)) => {
-                            if tx.send((idx, bytes)).is_err() {
-                                break;
-                            }
-                        }
-                        Ok(_) => {}
-                        Err(_) => stop.store(true, Ordering::Relaxed),
-                    }
-                }
-            });
-        }
-        drop(tx);
-        for (idx, bytes) in rx {
-            let m = &missing[idx];
-            if bytes.len() as u64 != m.size || *blake3::hash(&bytes).as_bytes() != m.hash {
-                continue;
-            }
-            let hex = blake3::Hash::from_bytes(m.hash).to_hex();
-            if cache.put_verified(hex.as_str(), &bytes).is_ok() {
-                cache.pin(hex.as_str());
-                stored += 1;
-            }
-        }
-    });
-
-    // Keep the bar where the downloads left it: the sequential pass then counts every file as
-    // done (bytes are capped at the batch total), so it never moves backwards.
-    let got = LIVE_FILE_RECEIVED.swap(0, Ordering::Relaxed);
-    live_update(|p| {
-        p.net_bytes = p.net_bytes.saturating_add(got);
-        p.bytes_done = p
-            .bytes_done
-            .saturating_add(got.min(p.current_bytes))
-            .min(p.bytes_total);
-        p.current.clear();
-        p.current_bytes = 0;
-    });
-    stored
 }
 
 /// Waits between retries of an asset fetch the server throttled. A first join asks for every
@@ -4677,151 +4580,6 @@ mod script_vehicle_tests {
         assert!(
             americasm_scripting::ScriptHostApi::world_env(&mgr.host).is_none(),
             "sync_host_snapshot with world_env=None must clear stale world_env"
-        );
-    }
-}
-
-#[cfg(test)]
-mod prefetch_tests {
-    use super::*;
-    use std::net::TcpListener;
-
-    fn unique_dir(label: &str) -> PathBuf {
-        std::env::temp_dir().join(format!(
-            "am_prefetch_{label}_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
-        ))
-    }
-
-    /// Serves `/asset/<hex>` from `files`, one request per connection, each answer `delay` late
-    /// (the round trip to a remote server). Returns the address and the number of requests seen.
-    fn serve_assets(
-        files: HashMap<String, Vec<u8>>,
-        delay: Duration,
-    ) -> (SocketAddr, Arc<AtomicU64>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let hits = Arc::new(AtomicU64::new(0));
-        let files = Arc::new(files);
-        let seen = hits.clone();
-        thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { continue };
-                let (files, seen) = (files.clone(), seen.clone());
-                thread::spawn(move || {
-                    let mut req = [0u8; 1024];
-                    let n = stream.read(&mut req).unwrap_or(0);
-                    let line = String::from_utf8_lossy(&req[..n]);
-                    let path = line.split_whitespace().nth(1).unwrap_or("");
-                    seen.fetch_add(1, Ordering::Relaxed);
-                    thread::sleep(delay);
-                    let hex = path.strip_prefix("/asset/").unwrap_or("");
-                    let resp = match files.get(hex) {
-                        Some(body) => {
-                            let mut r = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                                body.len()
-                            )
-                            .into_bytes();
-                            r.extend_from_slice(body);
-                            r
-                        }
-                        None => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec(),
-                    };
-                    let _ = stream.write_all(&resp);
-                });
-            }
-        });
-        (addr, hits)
-    }
-
-    fn manifest(count: usize) -> (AuthenticatedManifestMap, HashMap<String, Vec<u8>>) {
-        let mut served = HashMap::new();
-        let mut files = BTreeMap::new();
-        for i in 0..count {
-            let body = format!("-- file {i}\nprint({i})\n").into_bytes();
-            let hash = blake3::hash(&body);
-            files.insert(
-                format!("client/f{i}.lua"),
-                (*hash.as_bytes(), body.len() as u64),
-            );
-            served.insert(hash.to_hex().to_string(), body);
-        }
-        (BTreeMap::from([("res".to_owned(), files)]), served)
-    }
-
-    #[test]
-    fn prefetch_stores_every_missing_file_in_parallel() {
-        let (auth, served) = manifest(16);
-        let delay = Duration::from_millis(60);
-        let (addr, hits) = serve_assets(served, delay);
-        let root = unique_dir("parallel");
-        let mut cache =
-            ResourceCacheStore::open(root.join("c"), vfs_budget_bytes(ServerProfile::default()))
-                .unwrap();
-        let started = Instant::now();
-        let stored = prefetch_missing_assets(addr, &auth, &mut cache);
-        let took = started.elapsed();
-        let _ = std::fs::remove_dir_all(&root);
-        assert_eq!(stored, 16);
-        assert_eq!(hits.load(Ordering::Relaxed), 16);
-        // One file at a time would take 16 x 60 ms = 960 ms.
-        assert!(took < delay * 10, "prefetch took {took:?}");
-        assert!(missing_assets(&auth, &cache).is_empty());
-    }
-
-    #[test]
-    fn prefetch_rejects_bytes_that_do_not_match_the_manifest() {
-        let (auth, mut served) = manifest(3);
-        for body in served.values_mut() {
-            body[0] = b'X';
-        }
-        let (addr, _) = serve_assets(served, Duration::ZERO);
-        let root = unique_dir("tampered");
-        let mut cache =
-            ResourceCacheStore::open(root.join("c"), vfs_budget_bytes(ServerProfile::default()))
-                .unwrap();
-        let stored = prefetch_missing_assets(addr, &auth, &mut cache);
-        let left = missing_assets(&auth, &cache).len();
-        let _ = std::fs::remove_dir_all(&root);
-        assert_eq!(stored, 0);
-        assert_eq!(left, 3);
-    }
-
-    #[test]
-    fn prefetch_skips_cached_files_and_stops_when_the_server_is_down() {
-        let (auth, served) = manifest(8);
-        let root = unique_dir("down");
-        let mut cache =
-            ResourceCacheStore::open(root.join("c"), vfs_budget_bytes(ServerProfile::default()))
-                .unwrap();
-        let (hex, body) = served.iter().next().unwrap();
-        cache.put_verified(hex, body).unwrap();
-        assert_eq!(missing_assets(&auth, &cache).len(), 7);
-        // A server that hangs up on every connection: each worker's first failure ends the
-        // prefetch, so the 7 missing files cost at most one attempt per worker. Counting
-        // attempts instead of timing a refused connection keeps this independent of how long
-        // the OS takes to refuse one (about 2 s on Windows).
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let attempts = Arc::new(AtomicU64::new(0));
-        let seen = attempts.clone();
-        thread::spawn(move || {
-            for stream in listener.incoming() {
-                seen.fetch_add(1, Ordering::Relaxed);
-                drop(stream);
-            }
-        });
-        let stored = prefetch_missing_assets(addr, &auth, &mut cache);
-        let _ = std::fs::remove_dir_all(&root);
-        assert_eq!(stored, 0);
-        let attempts = attempts.load(Ordering::Relaxed);
-        assert!(
-            attempts <= PREFETCH_WORKERS as u64,
-            "{attempts} attempts after the server failed"
         );
     }
 }

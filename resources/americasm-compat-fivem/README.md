@@ -54,8 +54,6 @@ Compat.InstallGlobals()
 
 `Compat.InstallGlobals()` **never overwrites** an existing native AmericasM global; it only populates slots that are `nil`.
 
-On the client it also installs about 2,100 named game natives from `client/natives_named.lua` (for example `SetEntityVisible`, `IsVehicleTyreBurst`, `GetActualScreenResolution`), after the hand-written shims so those keep their names. They follow FiveM's calling rules: a vector parameter takes a `vector3` or three numbers, a hash parameter takes a name or a number, and out-parameters are left out of the call and returned after the result. Entity parameters take handles that natives return, plus `PlayerPedId()` and the car the local player is in; any other compat number is passed as no entity. Regenerate the table with `python3 tools/gen_named_natives.py <natives.json>`.
-
 ### Option 3: Cross-Resource Exports
 
 Call server/client helpers without importing:
@@ -78,7 +76,7 @@ local allowed = exports["americasm-compat-fivem"].IsAceAllowed(source, "admin.me
 | `Compat.GetPlayerIdentifier(src)` / `Compat.GetPlayerIdentifiers(src)` | Server | Wraps verified Ed25519 `cta:<hex>` player identity. |
 | `Compat.IsAceAllowed(src, object)` | Server | Wraps native `IsPlayerAceAllowed(src, object)`. |
 | `Compat.Callback.register(name, fn)` | Server | Delegates to `lib.callback.register` or native `RegisterServerCallback`. |
-| `Compat.LocalPlayerState` | Client | State Bag proxy for the local player (`player:<own server id>`). |
+| `Compat.LocalPlayerState` | Client | State Bag proxy for the local player (`player:local`). |
 | `Compat.GetPlayerPed(playerId?)` | Client | Clean-room ped handle shim (`1` for local player, player ID otherwise). |
 | `Compat.Callback.trigger(name, cb, ...)` / `Compat.Callback.await(name, timeoutMs?, ...)` | Client | Delegates to `lib.callback` or native `TriggerServerCallback` / `AwaitServerCallback`. |
 | `Compat.GetHashKey(name)` | Shared | Signed 32-bit name hash (also installed as `GetHashKey` and `joaat`). Natives accept the plain name too. |

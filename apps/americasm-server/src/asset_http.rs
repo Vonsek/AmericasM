@@ -56,8 +56,7 @@ pub const MAX_PENDING_HTTP_CONNS_PER_IP: usize = 8;
 /// Maximum lifetime of an incomplete non-blocking HTTP header read before eviction.
 const CONN_DEADLINE: Duration = Duration::from_secs(2);
 
-/// How long an asset read or response write may go without progress. Every byte sent restarts
-/// it, so a slow link can take as long as it needs while a stalled one is still dropped.
+/// Extended lifetime for active asset reads / chunked response writes.
 const ASSET_IO_DEADLINE: Duration = Duration::from_secs(10);
 
 /// Chunk size used by the off-tick asset reader when streaming & hashing files (64 KiB).
@@ -862,7 +861,6 @@ impl AssetHttpServer {
                         }
                         Ok(n) => {
                             conn.resp_written += n;
-                            conn.deadline = now + ASSET_IO_DEADLINE;
                         }
                         Err(e)
                             if e.kind() == io::ErrorKind::WouldBlock
@@ -897,7 +895,6 @@ impl AssetHttpServer {
                             }
                             Ok(n) => {
                                 conn.resp_written += n;
-                                conn.deadline = now + ASSET_IO_DEADLINE;
                                 continue;
                             }
                             Err(e)
@@ -931,7 +928,6 @@ impl AssetHttpServer {
                             Ok(n) => {
                                 *chunk_pos += n;
                                 slice_bytes += n;
-                                conn.deadline = now + ASSET_IO_DEADLINE;
                                 continue;
                             }
                             Err(e)
@@ -1810,72 +1806,6 @@ mod tests {
             srv.poll(&catalog, Instant::now());
         }
         assert_eq!(drain.join().unwrap(), size);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_download_that_keeps_moving_outlives_the_io_deadline() {
-        // A slow connection took longer than the 10 s deadline for one file, and the server cut
-        // it although bytes were still flowing: the player saw "failed to download" and every
-        // retry started over. The deadline now counts time without progress.
-        let dir = std::env::temp_dir().join(format!("asset_http_slow_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("big.bin");
-        let size = 8 * 1024 * 1024u64;
-        std::fs::write(&path, vec![7u8; size as usize]).unwrap();
-        let catalog = ResourceCatalog::new(&dir);
-        let mut srv = AssetHttpServer::bind("127.0.0.1:0").expect("bind asset http");
-        let reader = TcpStream::connect(srv.local_addr()).unwrap();
-        let mut accepted = None;
-        for _ in 0..50 {
-            if let Ok((s, _)) = srv.listener.accept() {
-                accepted = Some(s);
-                break;
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
-        let stream = accepted.expect("accept");
-        stream.set_nonblocking(true).unwrap();
-        let start = Instant::now();
-        srv.pending.push(PendingHttpConn {
-            stream,
-            ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            req_buf: Vec::new(),
-            max_req_bytes: MAX_HTTP_REQ_BYTES,
-            expected_total_len: None,
-            early_error: None,
-            resp_buf: Vec::new(),
-            resp_written: 0,
-            phase: ConnPhase::StreamingAsset {
-                file: File::open(&path).unwrap(),
-                remaining: size,
-                chunk_buf: vec![0u8; ASSET_READ_CHUNK_BYTES],
-                chunk_pos: 0,
-                chunk_len: 0,
-            },
-            deadline: start + ASSET_IO_DEADLINE,
-            rate_limited: false,
-        });
-        let drain = thread::spawn(move || {
-            let mut r = reader;
-            let mut buf = vec![0u8; 256 * 1024];
-            while let Ok(n) = r.read(&mut buf) {
-                if n == 0 {
-                    break;
-                }
-            }
-        });
-        // Bytes go out at 9 s and at 18 s: each poll is within 10 s of the last progress.
-        for secs in [0, 9, 18] {
-            thread::sleep(Duration::from_millis(50));
-            srv.poll(&catalog, start + Duration::from_secs(secs));
-            assert_eq!(srv.pending_count(), 1, "cut off at {secs} s while still sending");
-        }
-        // Silence past the deadline still ends the connection.
-        srv.poll(&catalog, start + Duration::from_secs(40));
-        assert_eq!(srv.pending_count(), 0);
-        drop(srv);
-        let _ = drain.join();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

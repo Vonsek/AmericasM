@@ -91,6 +91,3 @@ opt-level = 2
 [profile.release]
 debug = "line-tables-only"
 lto = "thin"
-# One codegen unit: the client DLL is 9% smaller and its hot paths about 8% faster, for about a
-# minute more per release build (debug builds and CI checks are unaffected).
-codegen-units = 1

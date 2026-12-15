@@ -4199,11 +4199,6 @@ AddEventHandler("OnWeaponDamage", function(attacker, victim, weaponHash, damage,
     end
 end)
 
-AddEventHandler("weaponDamageEvent", function(sender, data)
-    GlobalState.fivem_dmg_weapon = data.weaponType
-    GlobalState.fivem_dmg_victim = data.hitGlobalId
-end)
-
 AddEventHandler("OnSuspiciousAction", function(src, category, details, strikes)
     suspicious_count = suspicious_count + 1
     GlobalState.suspicious_count = suspicious_count
@@ -4369,19 +4364,6 @@ end)
         Duration::from_secs(2),
         |srv, _, _| srv.lag_comp().health(bob_id) < americasm_server::DEFAULT_MAX_HEALTH,
     ));
-    // The same hit reached FiveM-style `weaponDamageEvent` handlers.
-    assert_eq!(
-        server
-            .state_bags()
-            .get(BagTarget::Global, "fivem_dmg_weapon"),
-        Some(&BagValue::Int(0x1000_0003))
-    );
-    assert_eq!(
-        server
-            .state_bags()
-            .get(BagTarget::Global, "fivem_dmg_victim"),
-        Some(&BagValue::Int(i64::from(bob_id.raw())))
-    );
 
     // 3. OnSuspiciousAction: spoofed Global State Bag write fires hook with category + strikes!
     alice
@@ -9007,124 +8989,4 @@ fn encrypted_seat_handoff_reconnect_soak() {
     assert!(server.entity_authority().seat_occupant(id, 0).is_none());
     assert!(server.entity_authority().seat_occupant(id, 1).is_none());
     server.shutdown();
-}
-
-#[test]
-fn explosion_event_hook_sees_and_can_cancel_explosions() {
-    use americasm_proto::explosion_sync::{EVENT_EXPLOSION, ExplosionReport};
-    let tmp_dir =
-        std::env::temp_dir().join(format!("larp_explosion_hook_test_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    let res_dir = tmp_dir.join("resources");
-    let res = res_dir.join("boom_rules");
-    std::fs::create_dir_all(&res).unwrap();
-    std::fs::write(
-        res.join("resource.toml"),
-        "[resource]\nname = \"boom_rules\"\nversion = \"1.0.0\"\n[scripts]\nserver = [\"server.lua\"]\n",
-    )
-    .unwrap();
-    std::fs::write(
-        res.join("server.lua"),
-        r#"
-AddEventHandler("explosionEvent", function(sender, ev)
-    GlobalState.last_boom_type = ev.explosionType
-    GlobalState.last_boom_x = math.floor(ev.posX)
-    if ev.explosionType == 7 then
-        CancelEvent()
-    end
-end)
-"#,
-    )
-    .unwrap();
-    let mut cfg = ServerConfig {
-        bind: "127.0.0.1:0".to_owned(),
-        allow_loopback_admin: false,
-        resources_dir: res_dir,
-        ensured_resources: vec!["boom_rules".to_owned()],
-        ..ServerConfig::default()
-    };
-    cfg.sanitize();
-    let mut server = Server::bind(cfg).unwrap();
-    let addr = server.local_addr().to_string();
-    let mut alice = ClientTransport::new();
-    let mut bob = ClientTransport::new();
-    alice.connect(&addr, "AliceBoom", 0x11).unwrap();
-    bob.connect(&addr, "BobBoom", 0x22).unwrap();
-    let mut logs = vec![Vec::new(), Vec::new()];
-    assert!(pump_until(
-        &mut server,
-        &mut [&mut alice, &mut bob],
-        &mut logs,
-        Duration::from_secs(2),
-        |_, cls, _| cls
-            .iter()
-            .all(|c| c.status() == ConnectionStatus::Connected),
-    ));
-    for (c, y) in [(&mut alice, 0.0f32), (&mut bob, 10.0)] {
-        c.send_local_state(&PlayerState {
-            pos: [0.0, y, 0.0],
-            seq: 1,
-            ..PlayerState::default()
-        })
-        .unwrap();
-    }
-    for _ in 0..6 {
-        server.step(Instant::now());
-        let _ = alice.poll();
-        let _ = bob.poll();
-        thread::sleep(Duration::from_millis(5));
-    }
-
-    let told_to_bob = |logs: &Vec<ClientEvent>| -> Vec<i32> {
-        logs.iter()
-            .filter_map(|e| match e {
-                ClientEvent::NetEvent { name, payload, .. } if name == EVENT_EXPLOSION => {
-                    ExplosionReport::decode(payload).ok().map(|r| r.kind)
-                }
-                _ => None,
-            })
-            .collect()
-    };
-
-    // A cancelled one goes to nobody.
-    let banned = ExplosionReport {
-        pos: [20.0, 0.0, 0.0],
-        kind: 7,
-        flags: 0,
-    };
-    alice
-        .send_net_event(EVENT_EXPLOSION, &banned.encode())
-        .unwrap();
-    let mut logs = vec![Vec::new(), Vec::new()];
-    assert!(pump_until(
-        &mut server,
-        &mut [&mut alice, &mut bob],
-        &mut logs,
-        Duration::from_secs(2),
-        |srv, _, _| srv
-            .state_bags()
-            .get(BagTarget::Global, "last_boom_type")
-            .is_some(),
-    ));
-    // An allowed one reaches Bob.
-    let allowed = ExplosionReport {
-        pos: [-30.0, 0.0, 0.0],
-        kind: 2,
-        flags: 0,
-    };
-    alice
-        .send_net_event(EVENT_EXPLOSION, &allowed.encode())
-        .unwrap();
-    assert!(pump_until(
-        &mut server,
-        &mut [&mut alice, &mut bob],
-        &mut logs,
-        Duration::from_secs(2),
-        |_, _, logs| !told_to_bob(&logs[1]).is_empty(),
-    ));
-    assert_eq!(told_to_bob(&logs[1]), vec![2]);
-    assert!(matches!(
-        server.state_bags().get(BagTarget::Global, "last_boom_x"),
-        Some(BagValue::Int(-30))
-    ));
 }

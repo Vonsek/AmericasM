@@ -24,11 +24,6 @@ pub const READ_INTERVAL_MS: u64 = 250;
 /// that blows up as its driver dies or bails out is told.
 pub const AFTER_EXIT_READ_MS: u64 = 5_000;
 
-/// Parked cars the server made ours are reported when they are this close to us...
-pub const OWNED_READ_RADIUS_M: f32 = 30.0;
-/// ...and at most this many of them, nearest first.
-pub const OWNED_READ_MAX: usize = 4;
-
 /// How often a copy is compared with the wanted state when nothing new came in. Covers a copy
 /// that was recreated, streamed back in, or changed by the local game on its own.
 pub const RECHECK_INTERVAL_MS: u64 = 1_000;

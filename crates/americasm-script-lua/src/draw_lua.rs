@@ -568,11 +568,7 @@ pub(crate) fn install(
     set_fn(
         globals,
         lua,
-        &[
-            "GetActiveScreenResolution",
-            "GetScreenResolution",
-            "GetActualScreenResolution",
-        ],
+        &["GetActiveScreenResolution", "GetScreenResolution"],
         res,
         draw,
         |_, _, d, _| {

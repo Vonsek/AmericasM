@@ -1008,12 +1008,6 @@ impl ResourceManager {
         self.runtime.bag_cache_target_count()
     }
 
-    /// The server's cars and who sits in them, for server scripts' `IsPlayerInVehicle(id)`,
-    /// `GetPlayerVehicle(id)`, `GetVehicleState` and `GetKnownVehicles`.
-    pub fn sync_world_vehicles(&self, vehicles: Vec<americasm_scripting::ScriptVehicle>) {
-        self.runtime.sync_world_vehicles(vehicles);
-    }
-
     /// Synchronizes each connected player's server-authoritative health for `GetPlayerHealth(id)`.
     pub fn sync_player_healths(&self, healths: HashMap<PlayerId, f32>) {
         self.runtime.sync_player_healths(healths);

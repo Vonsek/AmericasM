@@ -339,45 +339,6 @@ const ADOPT_MATCH_RADIUS_M: f32 = 2.0;
 /// behind stops at.
 const PROMOTE_STILL_M: f32 = 0.3;
 
-/// A population owner shares its parked cars this far out: as far as the other players create
-/// shared parked cars, so every car one of them could see near the owner is shared or gone.
-const AMBIENT_SHARE_RADIUS_M: f32 = IDLE_VEH_STREAM_IN_RADIUS_M;
-/// The server refuses a shared car this close to a car it already has.
-const AMBIENT_SHARE_OVERLAP_M: f32 = 5.5;
-/// A parked car the server refused this many times (its zone is full) is removed here, so the
-/// owner's street matches everyone else's.
-const AMBIENT_SHARE_TRIES: u8 = 2;
-
-/// What a population owner does with one of its own parked cars that nobody else sees yet.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AmbientShare {
-    /// Offer it to the server.
-    Share,
-    /// Offered a moment ago: wait for the server's copy.
-    Wait,
-    /// The server will not take it: remove it here, as the other players never see it.
-    Drop,
-}
-
-/// Decides an owner's unshared parked car: `overlaps_shared` when a server car already stands
-/// within [`AMBIENT_SHARE_OVERLAP_M`], `tries` the offers made so far, `offered_recently` while
-/// the last offer may still come back.
-pub fn ambient_share_verdict(
-    overlaps_shared: bool,
-    tries: u8,
-    offered_recently: bool,
-) -> AmbientShare {
-    if overlaps_shared {
-        AmbientShare::Drop
-    } else if offered_recently {
-        AmbientShare::Wait
-    } else if tries >= AMBIENT_SHARE_TRIES {
-        AmbientShare::Drop
-    } else {
-        AmbientShare::Share
-    }
-}
-
 /// A server car nobody drives or sits in, standing still: a parked or shared car.
 pub fn is_idle_server_vehicle(st: &VehicleState) -> bool {
     st.owner == PlayerId::NONE
@@ -3205,20 +3166,10 @@ pub struct StandaloneWorldSync {
     vehicles: HashMap<NetEntityId, RemoteVehicle>,
     /// Car condition the local driver last sent, per car (see [`Self::sync_vehicle_condition`]).
     condition_sent: HashMap<NetEntityId, americasm_proto::vehicle_ext::VehicleExtendedState>,
-    condition_clocks: HashMap<NetEntityId, crate::vehicle_condition::SenderClock>,
-    /// Cars the server made ours (parked, nobody at the wheel) whose copy here already matches
-    /// the server's state, so what happens to them here is now ours to report.
-    condition_owned_synced: HashSet<NetEntityId>,
+    condition_clock: crate::vehicle_condition::SenderClock,
     /// Condition put on each copy of another player's car.
     condition_copies: HashMap<NetEntityId, crate::vehicle_condition::CopyCondition>,
     condition_epoch: Option<Instant>,
-    /// Car look sync: when each car's look is next checked, and the copy it was planned for.
-    look_next_check: HashMap<NetEntityId, (u64, u32)>,
-    look_tracker: VehicleAppearanceSyncTracker,
-    /// Explosions seen here lately (ours reported, others' shown).
-    explosions_seen: americasm_proto::explosion_sync::SeenExplosions,
-    /// Explosions other players saw, to show next frame.
-    pending_explosions: Vec<americasm_proto::explosion_sync::ExplosionReport>,
     /// The car the local player drove last: `(net id, pointer, handle, read until ms)`. It is
     /// still read for a few seconds after leaving the wheel, so a car that blows up as its
     /// driver dies or jumps out is told.
@@ -3234,8 +3185,6 @@ pub struct StandaloneWorldSync {
     pending_veh_models: HashMap<u64, Instant>,
     veh_spawn_cooldown: HashMap<NetEntityId, Instant>,
     promoted_local_vehs: HashMap<usize, Instant>,
-    /// How often each of our own parked cars was offered to the server (population owner).
-    ambient_share_tries: HashMap<usize, u8>,
     /// Where each nearby local street car stood at the last population sweep.
     ambient_prev_pos: HashMap<usize, [f32; 3]>,
     /// Most recent local vehicle pointer + timestamp (protects newly-exited cars from ambient sweep).
@@ -3528,9 +3477,7 @@ impl StandaloneWorldSync {
     /// Car condition sync (doors, tyres, windows, health, dirt and repairs). The car the local
     /// player drives is read a few times a second and what changed goes to the server, which
     /// keeps it for late joiners. Every copy of someone else's car is brought in line with the
-    /// state the server holds, including a repair, which fixes the copy. Cars the server made
-    /// ours while nobody drives them (parked near us) are reported by us too, once our copy has
-    /// caught up with the server's state, so damage to a parked car reaches everyone.
+    /// state the server holds, including a repair, which fixes the copy.
     ///
     /// # Safety
     /// Main script thread only, while `title` is valid.
@@ -3538,8 +3485,6 @@ impl StandaloneWorldSync {
     pub unsafe fn sync_vehicle_condition(
         &mut self,
         title: DiscoveredTitle,
-        local_player_id: Option<PlayerId>,
-        local_pos: [f32; 3],
         local_veh_ptr: Option<usize>,
         local_drives: bool,
         local_veh_net_id: NetEntityId,
@@ -3556,7 +3501,8 @@ impl StandaloneWorldSync {
         {
             return;
         }
-        let now_ms = self.sync_ms(now);
+        let epoch = *self.condition_epoch.get_or_insert(now);
+        let now_ms = now.saturating_duration_since(epoch).as_millis() as u64;
         let base = title.base;
         let cv = &title.combat_veh_sync;
 
@@ -3581,53 +3527,13 @@ impl StandaloneWorldSync {
         if reading.is_none() {
             self.condition_last_driven = None;
         }
-        // Cars to report: the one we drive, and parked ones the server made ours nearby.
-        let mut senders: Vec<(NetEntityId, usize)> = reading.into_iter().collect();
-        let mut owned_near: Vec<(f32, NetEntityId)> = Vec::new();
-        for (id, st) in remote_vehicles {
-            if local_player_id.is_some_and(|pid| st.owner == pid)
-                && st.seat_occupants.iter().all(|&(seat, _)| seat != 0)
-                && reading.is_none_or(|(rid, _)| rid != *id)
-                && self.vehicles.contains_key(id)
-            {
-                let d2 = (0..3)
-                    .map(|k| (st.pos[k] - local_pos[k]).powi(2))
-                    .sum::<f32>();
-                if d2 <= vc::OWNED_READ_RADIUS_M * vc::OWNED_READ_RADIUS_M {
-                    owned_near.push((d2, *id));
-                }
-            }
-        }
-        owned_near.sort_by(|a, b| a.0.total_cmp(&b.0));
-        owned_near.truncate(vc::OWNED_READ_MAX);
-        self.condition_owned_synced
-            .retain(|id| owned_near.iter().any(|&(_, oid)| oid == *id));
-        for &(_, id) in &owned_near {
-            if self.condition_owned_synced.contains(&id)
-                && let Some(rv) = self.vehicles.get(&id)
-            {
-                senders.push((id, rv.veh_ptr));
-            }
-        }
         self.condition_sent
-            .retain(|id, _| senders.iter().any(|&(sid, _)| sid == *id));
-        self.condition_clocks
-            .retain(|id, _| senders.iter().any(|&(sid, _)| sid == *id));
-        for &(read_id, ptr) in &senders {
-            if !self
-                .condition_clocks
-                .entry(read_id)
-                .or_default()
-                .due(now_ms)
-            {
-                continue;
-            }
-            let Some(guid) = (unsafe { entity_ptr_to_native_guid(base, cv, ptr) }) else {
-                continue;
-            };
-            let Some(sample) = (unsafe { vc::read_sample(guid) }) else {
-                continue;
-            };
+            .retain(|id, _| reading.is_some_and(|(rid, _)| rid == *id));
+        if let Some((read_id, ptr)) = reading
+            && self.condition_clock.due(now_ms)
+            && let Some(guid) = unsafe { entity_ptr_to_native_guid(base, cv, ptr) }
+            && let Some(sample) = unsafe { vc::read_sample(guid) }
+        {
             let known = self.condition_sent.entry(read_id).or_insert_with(|| {
                 transport
                     .vehicle_extended(read_id)
@@ -3641,23 +3547,17 @@ impl StandaloneWorldSync {
             }
         }
 
-        // Copies of other players' cars (and our parked ones until they catch up): put on what
-        // differs from the server's state.
+        // Copies of other players' cars: put on what differs from the server's state.
         self.condition_copies
             .retain(|id, _| self.vehicles.contains_key(id));
         for (id, st) in remote_vehicles {
-            if senders.iter().any(|&(sid, _)| sid == *id) {
+            if reading.is_some_and(|(rid, _)| rid == *id) {
                 continue;
             }
-            let catching_up = owned_near.iter().any(|&(_, oid)| oid == *id);
             let Some(rv) = self.vehicles.get(id) else {
                 continue;
             };
             let Some(want) = transport.vehicle_extended(*id) else {
-                if catching_up {
-                    // Nothing on the server yet: our copy is the state.
-                    self.condition_owned_synced.insert(*id);
-                }
                 continue;
             };
             let copy = self.condition_copies.entry(*id).or_default();
@@ -3673,291 +3573,11 @@ impl StandaloneWorldSync {
                 continue;
             };
             let ops = vc::plan(&have, want, copy.doors_held(now_ms), copy.dirt_applied);
-            if ops.is_empty() {
-                if catching_up {
-                    self.condition_owned_synced.insert(*id);
-                }
-            } else {
+            if !ops.is_empty() {
                 let first_sight = copy.applied.is_none();
                 unsafe { vc::apply_ops(guid, &ops, first_sight) };
-                if ops.contains(&vc::ConditionOp::Explode) {
-                    // Our blast for someone else's wreck: not ours to report.
-                    self.explosions_seen.note_theirs(rv.last_pos, now_ms);
-                }
             }
             copy.applied(want, &ops);
-        }
-    }
-
-    /// Car look sync (issue #112): the car we drive, or own parked nearby, publishes its variant
-    /// preset and fitted parts once as the `entity:look` state bag; every copy is brought to it.
-    ///
-    /// # Safety
-    /// Main script thread only, while `title` is valid.
-    #[allow(clippy::too_many_arguments)]
-    pub unsafe fn sync_vehicle_looks(
-        &mut self,
-        title: DiscoveredTitle,
-        local_player_id: Option<PlayerId>,
-        local_pos: [f32; 3],
-        local_veh_ptr: Option<usize>,
-        local_drives: bool,
-        local_veh_net_id: NetEntityId,
-        remote_vehicles: &[(NetEntityId, VehicleState)],
-        transport: &mut americasm_proto::ClientTransport,
-        now: Instant,
-    ) {
-        use crate::vehicle_look as look;
-
-        let now_ms = self.sync_ms(now);
-        let base = title.base;
-        let cv = &title.combat_veh_sync;
-        self.look_next_check
-            .retain(|id, _| self.vehicles.contains_key(id) || *id == local_veh_net_id);
-
-        // Ours to describe: the car we drive, and parked cars the server gave us nearby.
-        let mut ours: Vec<(NetEntityId, usize)> = Vec::new();
-        if local_drives
-            && local_veh_net_id.is_valid()
-            && let Some(ptr) = local_veh_ptr
-        {
-            ours.push((local_veh_net_id, ptr));
-        }
-        for (id, st) in remote_vehicles {
-            if local_player_id.is_some_and(|pid| st.owner == pid)
-                && st.seat_occupants.iter().all(|&(seat, _)| seat != 0)
-                && dist_sq_3d(st.pos, local_pos)
-                    <= crate::vehicle_condition::OWNED_READ_RADIUS_M
-                        * crate::vehicle_condition::OWNED_READ_RADIUS_M
-                && !ours.iter().any(|&(oid, _)| oid == *id)
-                && let Some(rv) = self.vehicles.get(id)
-            {
-                ours.push((*id, rv.veh_ptr));
-            }
-        }
-
-        for (id, ptr) in ours.iter().copied() {
-            let Some(handle) = read_u32_safe(ptr + ENTITY_HANDLE_OFF) else {
-                continue;
-            };
-            if self
-                .look_next_check
-                .get(&id)
-                .is_some_and(|&(at, h)| h == handle && now_ms < at)
-            {
-                continue;
-            }
-            self.look_next_check
-                .insert(id, (now_ms + look::LOOK_CHECK_INTERVAL_MS, handle));
-            let existing = match transport.get_state_bag(BagTarget::Entity(id), look::LOOK_BAG_KEY)
-            {
-                Some(BagValue::Bytes(b)) => Some(b.as_slice()),
-                _ => None,
-            };
-            if look::decode_look(existing.unwrap_or_default()).is_some() {
-                // Already described: our car is a copy like any other below.
-                continue;
-            }
-            let Some(read) = (unsafe { read_vehicle_appearance_state(base, cv, ptr) }) else {
-                continue;
-            };
-            if look::should_publish(existing, &read) {
-                let bytes = look::encode_look(&read);
-                if transport
-                    .set_state_bag(
-                        BagTarget::Entity(id),
-                        look::LOOK_BAG_KEY,
-                        BagValue::Bytes(bytes),
-                        true,
-                    )
-                    .is_ok()
-                {
-                    crate::diag_log::log(
-                        "veh_look_publish",
-                        &format!(
-                            "vid={} preset=0x{:08x} items={}",
-                            id.raw(),
-                            read.preset_hash,
-                            read.fitted_items.len()
-                        ),
-                    );
-                }
-            }
-        }
-
-        // Every copy with a published look: put that look on it.
-        let ids: Vec<NetEntityId> = self.vehicles.keys().copied().collect();
-        for id in ids {
-            let Some(BagValue::Bytes(bytes)) =
-                transport.get_state_bag(BagTarget::Entity(id), look::LOOK_BAG_KEY)
-            else {
-                continue;
-            };
-            let Some(want) = look::decode_look(bytes) else {
-                continue;
-            };
-            let Some(rv) = self.vehicles.get(&id) else {
-                continue;
-            };
-            let (ptr, handle) = (rv.veh_ptr, rv.handle);
-            if !is_valid_vehicle_entity(ptr, handle, rv.vtable) {
-                continue;
-            }
-            match self.look_next_check.get(&id) {
-                Some(&(at, h)) if h == handle && now_ms < at => continue,
-                Some(&(_, h)) if h != handle => self.look_tracker.forget(ptr),
-                None => self.look_tracker.forget(ptr),
-                _ => {}
-            }
-            self.look_next_check
-                .insert(id, (now_ms + look::LOOK_CHECK_INTERVAL_MS, handle));
-            let Some(have) = (unsafe { read_vehicle_appearance_state(base, cv, ptr) }) else {
-                continue;
-            };
-            let Some(diff) = self.look_tracker.plan_sync(ptr, &have, &want, now) else {
-                continue;
-            };
-            let Some(guid) = (unsafe { entity_ptr_to_native_guid(base, cv, ptr) }) else {
-                continue;
-            };
-            let calls = unsafe { look::apply_diff(guid, &diff) };
-            crate::diag_log::log(
-                "veh_look_apply",
-                &format!(
-                    "vid={} preset={:?} add={} remove={} calls={calls}",
-                    id.raw(),
-                    diff.apply_preset.map(|p| format!("0x{p:08x}")),
-                    diff.items_to_add.len(),
-                    diff.items_to_remove.len()
-                ),
-            );
-        }
-    }
-
-    /// The game handles of the synced cars and characters shown here, for client scripts that pass
-    /// them to natives (`GetVehicleNativeHandle`, `GetPlayerPedNativeHandle`).
-    ///
-    /// # Safety
-    /// Main script thread, with `local_ped` / `local_veh_ptr` live or zero / `None`.
-    pub unsafe fn script_entity_handles(
-        &self,
-        title: DiscoveredTitle,
-        local_player_id: Option<PlayerId>,
-        local_ped: usize,
-        local_veh_ptr: Option<usize>,
-        local_veh_net_id: NetEntityId,
-    ) -> americasm_script_lua::EntityHandles {
-        let base = title.base;
-        let cv = &title.combat_veh_sync;
-        let mut out = americasm_script_lua::EntityHandles::default();
-        let guid = |ptr: usize| unsafe { entity_ptr_to_native_guid(base, cv, ptr) }.map(|g| g.0);
-        for (id, rv) in &self.vehicles {
-            if let Some(g) = guid(rv.veh_ptr) {
-                out.vehicles.insert(id.0, g);
-            }
-        }
-        if let Some(ptr) = local_veh_ptr.filter(|_| local_veh_net_id.is_valid())
-            && let Some(g) = guid(ptr)
-        {
-            out.vehicles.insert(local_veh_net_id.0, g);
-        }
-        for (pid, av) in &self.avatars {
-            if let Some(g) = guid(av.ped_ptr) {
-                out.peds.insert(pid.0, g);
-            }
-        }
-        if let Some(pid) = local_player_id
-            && local_ped != 0
-            && let Some(g) = guid(local_ped)
-        {
-            out.peds.insert(pid.0, g);
-        }
-        out
-    }
-
-    /// Milliseconds on this sync's own clock.
-    fn sync_ms(&mut self, now: Instant) -> u64 {
-        let epoch = *self.condition_epoch.get_or_insert(now);
-        now.saturating_duration_since(epoch).as_millis() as u64
-    }
-
-    /// Queues an explosion another player saw, relayed by the server, to show next frame.
-    pub fn queue_remote_explosion(
-        &mut self,
-        report: americasm_proto::explosion_sync::ExplosionReport,
-    ) {
-        if self.pending_explosions.len() < 32 {
-            self.pending_explosions.push(report);
-        }
-    }
-
-    /// Explosion sync: shows the explosions others saw (fire, sound and shake, no damage), then
-    /// asks the game whether one is near us and reports each new one once.
-    ///
-    /// # Safety
-    /// Main script thread only.
-    pub unsafe fn sync_explosions(
-        &mut self,
-        local_pos: [f32; 3],
-        transport: &mut americasm_proto::ClientTransport,
-        now: Instant,
-    ) {
-        use crate::native_hashes as nh;
-        use crate::native_invoker::{NativeVec3, invoke_sync_optional};
-        use americasm_proto::explosion_sync as ex;
-
-        let now_ms = self.sync_ms(now);
-        let v3 = |p: [f32; 3]| NativeVec3::new(p[0], p[1], p[2]);
-        for report in std::mem::take(&mut self.pending_explosions) {
-            let mut args = nh::args_add_explosion(
-                v3(report.pos),
-                report.kind_to_show(),
-                0.0,
-                true,
-                false,
-                1.0,
-            );
-            let _ = unsafe { invoke_sync_optional(nh::ADD_EXPLOSION, &mut args) };
-            self.explosions_seen.note_theirs(report.pos, now_ms);
-        }
-
-        if !is_valid_world_pos(local_pos) {
-            return;
-        }
-        let mut args = nh::args_is_explosion_in_sphere(-1, v3(local_pos), ex::SCAN_RADIUS_M);
-        let near = unsafe { invoke_sync_optional(nh::IS_EXPLOSION_IN_SPHERE, &mut args) }
-            .is_some_and(|r| r.as_bool());
-        if !near {
-            return;
-        }
-        let found = ex::locate(
-            local_pos,
-            ex::SCAN_RADIUS_M,
-            ex::LEAF_M,
-            ex::LOCATE_BUDGET,
-            |lo, hi| {
-                let mut args = nh::args_is_explosion_in_area(-1, v3(lo), v3(hi));
-                unsafe { invoke_sync_optional(nh::IS_EXPLOSION_IN_AREA, &mut args) }
-                    .is_some_and(|r| r.as_bool())
-            },
-        );
-        for pos in found {
-            if !self.explosions_seen.should_report(pos, now_ms) {
-                continue;
-            }
-            let kind = (0..ex::KIND_COUNT)
-                .find(|&k| {
-                    let mut args = nh::args_is_explosion_in_sphere(k, v3(pos), ex::LEAF_M * 1.5);
-                    unsafe { invoke_sync_optional(nh::IS_EXPLOSION_IN_SPHERE, &mut args) }
-                        .is_some_and(|r| r.as_bool())
-                })
-                .unwrap_or(-1);
-            let report = ex::ExplosionReport {
-                pos,
-                kind,
-                flags: 0,
-            };
-            let _ = transport.send_net_event(ex::EVENT_EXPLOSION, &report.encode());
         }
     }
 
@@ -5417,10 +5037,8 @@ impl StandaloneWorldSync {
     }
 
     /// OneSync ambient vehicle sync (1 Hz on main script thread):
-    /// - When `is_pop_owner == true` (empty fresh zone): promotes up to 6 nearby local parked
-    ///   cars a sweep within [`AMBIENT_SHARE_RADIUS_M`] to the server so all players see the exact
-    ///   same cars, and removes the ones the server will not take (max 4/sweep), so no parked car
-    ///   stands only on the owner's screen.
+    /// - When `is_pop_owner == true` (empty fresh zone): promotes up to 6 nearby local ambient
+    ///   street vehicles within `120 m` to the server so all players see the exact same cars.
     /// - When `is_pop_owner == false` (populated zone / relog): cleanly despawns leftover local
     ///   untracked ambient vehicles (max 4/sweep) so only server-synced vehicles exist.
     ///
@@ -5466,30 +5084,25 @@ impl StandaloneWorldSync {
         if is_pop_owner {
             let prev_pos = std::mem::take(&mut self.ambient_prev_pos);
             let mut candidates: Vec<(f32, usize, u64, [f32; 3], f32)> = Vec::new();
-            let mut doomed: Vec<(f32, usize)> = Vec::new();
-            let mut seen: HashSet<usize> = HashSet::new();
             for (veh_ptr, model, pos, heading) in pool_entries {
                 let d2 = dist_sq_3d(local_pos, pos);
-                if d2 > AMBIENT_SHARE_RADIUS_M * AMBIENT_SHARE_RADIUS_M {
+                if d2 > 120.0 * 120.0 {
                     continue;
                 }
                 self.ambient_prev_pos.insert(veh_ptr, pos);
-                seen.insert(veh_ptr);
-                let ours = local_veh_ptr == Some(veh_ptr)
-                    || self.last_local_veh_ptr.is_some_and(|(p, at)| {
-                        p == veh_ptr && now.saturating_duration_since(at) < Duration::from_secs(5)
-                    })
-                    || read_u32_safe(veh_ptr + ENTITY_HANDLE_OFF)
-                        .is_some_and(|h| self.recent_local_vehs.contains(&h));
-                if ours
+                if local_veh_ptr == Some(veh_ptr)
                     || self.vehicles.values().any(|rv| rv.veh_ptr == veh_ptr)
-                    || self.seat_fence.holds(veh_ptr)
-                    || self.seat_fence.is_parked(veh_ptr)
+                    || self.promoted_local_vehs.contains_key(&veh_ptr)
+                    || !ambient_car_stood_still(prev_pos.get(&veh_ptr).copied(), pos)
                 {
-                    self.ambient_share_tries.remove(&veh_ptr);
                     continue;
                 }
-                if !ambient_car_stood_still(prev_pos.get(&veh_ptr).copied(), pos) {
+                // Skip if already within 5.5 m of a server-tracked vehicle.
+                if self
+                    .vehicles
+                    .values()
+                    .any(|rv| dist_sq_3d(rv.last_pos, pos) <= 5.5 * 5.5)
+                {
                     continue;
                 }
                 // Empty cars only. A car with a game driver in it is shared as parked, so every
@@ -5502,36 +5115,11 @@ impl StandaloneWorldSync {
                 {
                     continue;
                 }
-                let overlaps_shared = self.vehicles.values().any(|rv| {
-                    dist_sq_3d(rv.last_pos, pos)
-                        <= AMBIENT_SHARE_OVERLAP_M * AMBIENT_SHARE_OVERLAP_M
-                });
-                match ambient_share_verdict(
-                    overlaps_shared,
-                    self.ambient_share_tries.get(&veh_ptr).copied().unwrap_or(0),
-                    self.promoted_local_vehs.contains_key(&veh_ptr),
-                ) {
-                    AmbientShare::Share => candidates.push((d2, veh_ptr, model, pos, heading)),
-                    AmbientShare::Wait => {}
-                    AmbientShare::Drop => doomed.push((d2, veh_ptr)),
-                }
-            }
-            self.ambient_share_tries.retain(|p, _| seen.contains(p));
-            // Farthest first: the ones least likely to be watched as they go.
-            doomed.sort_by(|a, b| b.0.total_cmp(&a.0));
-            let dropped = doomed.len().min(4);
-            for &(_, veh_ptr) in doomed.iter().take(4) {
-                self.ambient_share_tries.remove(&veh_ptr);
-                self.ambient_prev_pos.remove(&veh_ptr);
-                unsafe { engine_destroy_vehicle(title.base, &ws, &title.combat_veh_sync, veh_ptr) };
-            }
-            if dropped > 0 {
-                crate::diag_log::log("ambient_unshared_removed", &format!("n={dropped}"));
+                candidates.push((d2, veh_ptr, model, pos, heading));
             }
             candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
             let mut shared = Vec::new();
             for (_, veh_ptr, model, pos, heading) in candidates.into_iter().take(6) {
-                *self.ambient_share_tries.entry(veh_ptr).or_default() += 1;
                 shared.push(format!(
                     "0x{:08x}@[{:.1},{:.1},{:.1}]",
                     read_u32_safe(veh_ptr + ENTITY_HANDLE_OFF).unwrap_or(0),
@@ -5563,7 +5151,6 @@ impl StandaloneWorldSync {
             }
         } else {
             self.ambient_prev_pos.clear();
-            self.ambient_share_tries.clear();
             let mut destroyed = 0usize;
             for (veh_ptr, _model, pos, _heading) in pool_entries {
                 if destroyed >= 4 {
@@ -5668,7 +5255,6 @@ impl StandaloneWorldSync {
         self.ped_spawn_cooldown.clear();
         self.veh_spawn_cooldown.clear();
         self.promoted_local_vehs.clear();
-        self.ambient_share_tries.clear();
         self.ambient_prev_pos.clear();
         self.last_local_veh_ptr = None;
         self.passenger_redirect.reset();
@@ -6217,7 +5803,6 @@ impl StandaloneWorldSync {
         self.pending_veh_models.clear();
         self.veh_spawn_cooldown.clear();
         self.promoted_local_vehs.clear();
-        self.ambient_share_tries.clear();
         self.ambient_prev_pos.clear();
         self.last_local_veh_ptr = None;
         self.passenger_redirect.reset();
@@ -16314,21 +15899,6 @@ mod layout_tests {
             assert_eq!(car_physics_mode(&bags), mode, "{value}");
         }
         assert_eq!(parse_car_physics_mode("probe"), None);
-    }
-
-    #[test]
-    fn an_owners_parked_car_is_shared_or_removed_never_left_unshared() {
-        use AmbientShare::*;
-        assert_eq!(ambient_share_verdict(false, 0, false), Share);
-        assert_eq!(ambient_share_verdict(false, 1, true), Wait);
-        assert_eq!(ambient_share_verdict(false, 1, false), Share);
-        // Refused twice (the zone is full): nobody else will see it, so it goes here too.
-        assert_eq!(ambient_share_verdict(false, AMBIENT_SHARE_TRIES, false), Drop);
-        // A server car already stands on it: the server refuses it, the others see only theirs.
-        assert_eq!(ambient_share_verdict(true, 0, false), Drop);
-        assert_eq!(ambient_share_verdict(true, 0, true), Drop);
-        // Shared as far out as the others create shared parked cars.
-        assert!(AMBIENT_SHARE_RADIUS_M >= IDLE_VEH_STREAM_IN_RADIUS_M);
     }
 
     #[test]

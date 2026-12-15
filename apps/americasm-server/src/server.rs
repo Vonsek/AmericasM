@@ -3051,8 +3051,6 @@ pub struct Server {
     pending_vehicle_removals: Vec<NetEntityId>,
     /// Authoritative change-only extended vehicle damage/appearance state (`V3_VEHICLE_EXTENDED`).
     vehicle_extended: HashMap<NetEntityId, VehicleExtendedState>,
-    /// Checks explosion reports before they are passed on (`explosion_sync`).
-    explosion_guard: americasm_proto::explosion_sync::RelayGuard,
     /// Optional server allowlist of validated livery archetype hashes (`V3_VEHICLE_EXTENDED`).
     /// When empty, any non-zero client livery hash from an authorized owner/driver is accepted.
     allowed_livery_hashes: BTreeSet<u64>,
@@ -4005,7 +4003,6 @@ impl Server {
             vehicle_relay_stamps: HashMap::new(),
             pending_vehicle_removals: Vec::new(),
             vehicle_extended: HashMap::new(),
-            explosion_guard: Default::default(),
             allowed_livery_hashes: BTreeSet::new(),
             rx_packets: 0,
             tx_packets: 0,
@@ -6110,13 +6107,6 @@ impl Server {
             .map(|c| (c.player_id, self.lag_comp.health(c.player_id)))
             .collect();
         self.resource_mgr.sync_player_healths(healths);
-        // Server scripts see the same cars and seats clients do: the server's cars, then each
-        // player's own report of the seat they sit in (a seat taken a moment ago included).
-        self.resource_mgr
-            .sync_world_vehicles(americasm_scripting::script_vehicles(
-                self.entity_authority.vehicles().map(|v| (v.net_id, v)),
-                self.clients.values().map(|c| (c.player_id, &c.latest_state)),
-            ));
         self.resource_mgr
             .sync_spawned_vehicles(&self.entity_authority);
         let env = self.world_state.env();
@@ -10172,6 +10162,15 @@ impl Server {
                 appearance: Some(app.clone()),
                 reason: "loaded persisted character".to_owned(),
             }));
+        } else if !self.config.builtin_character_creator {
+            // The server's scripts own character creation (a roleplay framework's own screens):
+            // settle the client's character so it never opens the built-in creator over them.
+            extra_msgs.push(ReliableMsg::CharacterResult(CharacterResult {
+                accepted: true,
+                locked: true,
+                appearance: None,
+                reason: "characters are handled by this server's scripts".to_owned(),
+            }));
         }
 
         for peer in overflow_peers {
@@ -12507,7 +12506,7 @@ impl Server {
                         // Cancellable server anti-cheat hook:
                         // `OnWeaponDamage(attacker, victim, weaponHash, damage, hitBone)`.
                         let canceled = if !self.resource_mgr.catalog().running().is_empty() {
-                            let mut c = self
+                            let c = self
                                 .resource_mgr
                                 .dispatch_server_hook(
                                     "OnWeaponDamage",
@@ -12521,20 +12520,6 @@ impl Server {
                                     ],
                                 )
                                 .unwrap_or(false);
-                            // The same hit for FiveM resources: `weaponDamageEvent(sender, data)`.
-                            if !c {
-                                c = self
-                                    .resource_mgr
-                                    .dispatch_server_hook(
-                                        "weaponDamageEvent",
-                                        None,
-                                        vec![
-                                            ScriptValue::Int(i64::from(hit.shooter_id.raw())),
-                                            fivem_weapon_damage_data(&hit),
-                                        ],
-                                    )
-                                    .unwrap_or(false);
-                            }
                             self.flush_script_outputs(now);
                             c
                         } else {
@@ -13637,129 +13622,6 @@ impl Server {
                         );
                     }
                 }
-            }
-            return;
-        }
-
-        // Voice targets from client scripts (radio and phone scripts): the players this
-        // player's voice reaches at any distance. One list argument of server ids.
-        if target == EventTarget::Server && name == crate::voice_router::EVENT_VOICE_TARGETS {
-            if !self.clients.contains_key(&sender_id) {
-                return;
-            }
-            let ids: Vec<PlayerId> = match decode_script_args(&payload).ok().as_deref() {
-                Some([ScriptValue::Array(items)]) => items
-                    .iter()
-                    .take(crate::voice_router::MAX_VOICE_TARGETS * 2)
-                    .filter_map(|v| match *v {
-                        ScriptValue::Int(n) => u16::try_from(n).ok().map(PlayerId),
-                        ScriptValue::Float(f)
-                            if f.fract() == 0.0 && (0.0..65_536.0).contains(&f) =>
-                        {
-                            Some(PlayerId(f as u16))
-                        }
-                        _ => None,
-                    })
-                    .filter(|id| self.clients.contains_key(id))
-                    .collect(),
-                // An empty Lua table encodes as an empty map.
-                Some([ScriptValue::Map(m)]) if m.is_empty() => Vec::new(),
-                _ => return,
-            };
-            self.voice_router.set_voice_targets(sender_id, &ids);
-            return;
-        }
-
-        // Explosions one player saw, passed on to the players near them.
-        if target == EventTarget::Server && name == americasm_proto::explosion_sync::EVENT_EXPLOSION
-        {
-            use americasm_proto::explosion_sync::{ExplosionReport, RELAY_RADIUS_M};
-            let Ok(report) = ExplosionReport::decode(&payload) else {
-                return;
-            };
-            let Some((sender_bucket, sender_pos)) = self
-                .clients
-                .get(&sender_id)
-                .filter(|c| c.has_state)
-                .map(|c| (c.routing_bucket, c.latest_state.pos))
-            else {
-                return;
-            };
-            let now_ms = now.saturating_duration_since(self.started_at).as_millis() as u64;
-            if !self
-                .explosion_guard
-                .admit(sender_id.raw(), sender_pos, &report, now_ms)
-            {
-                return;
-            }
-            // FiveM-style cancellable hook: `explosionEvent(sender, ev)`. A script that calls
-            // CancelEvent() keeps the explosion from everyone else. Dispatched as a server event
-            // (no client source), like `OnWeaponDamage`; the sender is the first argument.
-            if !self.resource_mgr.catalog().running().is_empty() {
-                let mut ev = std::collections::BTreeMap::new();
-                ev.insert(
-                    "posX".to_owned(),
-                    ScriptValue::Float(f64::from(report.pos[0])),
-                );
-                ev.insert(
-                    "posY".to_owned(),
-                    ScriptValue::Float(f64::from(report.pos[1])),
-                );
-                ev.insert(
-                    "posZ".to_owned(),
-                    ScriptValue::Float(f64::from(report.pos[2])),
-                );
-                ev.insert(
-                    "explosionType".to_owned(),
-                    ScriptValue::Int(i64::from(report.kind)),
-                );
-                ev.insert("damageScale".to_owned(), ScriptValue::Float(0.0));
-                ev.insert("cameraShake".to_owned(), ScriptValue::Float(1.0));
-                ev.insert("isAudible".to_owned(), ScriptValue::Bool(true));
-                ev.insert("isInvisible".to_owned(), ScriptValue::Bool(false));
-                let canceled = self
-                    .resource_mgr
-                    .dispatch_server_hook(
-                        "explosionEvent",
-                        None,
-                        vec![
-                            ScriptValue::Int(i64::from(sender_id.raw())),
-                            ScriptValue::Map(ev),
-                        ],
-                    )
-                    .unwrap_or(false);
-                self.flush_script_outputs(now);
-                if canceled {
-                    return;
-                }
-            }
-            let encoded = report.encode();
-            let recipients: Vec<PlayerId> = self
-                .clients
-                .values()
-                .filter(|c| {
-                    c.player_id != sender_id
-                        && c.has_state
-                        && c.routing_bucket == sender_bucket
-                        && (0..3)
-                            .map(|k| (c.latest_state.pos[k] - report.pos[k]).powi(2))
-                            .sum::<f32>()
-                            <= RELAY_RADIUS_M * RELAY_RADIUS_M
-                })
-                .map(|c| c.player_id)
-                .collect();
-            for peer_id in recipients {
-                let _ = self.queue_client_reliable(
-                    peer_id,
-                    ReliableLane::Events,
-                    ReliableMsg::NetEvent {
-                        sender_id: PlayerId::NONE,
-                        target: EventTarget::Player(peer_id),
-                        name: americasm_proto::explosion_sync::EVENT_EXPLOSION.to_owned(),
-                        payload: encoded.clone(),
-                    },
-                    now,
-                );
             }
             return;
         }
@@ -16794,7 +16656,6 @@ impl Server {
     }
 
     fn remove_client(&mut self, client_id: PlayerId, reason: &str, now: Instant) {
-        self.explosion_guard.forget_player(client_id.raw());
         self.end_client_session(client_id, reason, now, false);
     }
 
@@ -18952,7 +18813,6 @@ pub fn is_client_writable_player_bag_key(key: &str) -> bool {
 pub fn is_client_writable_entity_bag_key(key: &str) -> bool {
     key == "entity:anim"
         || key == "entity:lights"
-        || key == "entity:look"
         || key
             .strip_prefix("entity:custom:")
             .is_some_and(|s| !s.is_empty())
@@ -24925,74 +24785,6 @@ mod tests {
     }
 
     #[test]
-    fn servernet_voice_targets_from_scripts_carry_voice_past_proximity() {
-        // Radio and phone scripts name the players a speaker talks to; those hear the speaker
-        // at any distance, and nobody else beyond proximity range does.
-        let mut server = review_server();
-        let (alice, mut ca) = review_connect(&mut server);
-        let (bob, mut cb) = review_connect(&mut server);
-        let (carol, mut cc) = review_connect(&mut server);
-        for (pid, pos) in [
-            (alice, [0.0, 0.0, 30.0]),
-            (bob, [900.0, 0.0, 30.0]),
-            (carol, [800.0, 0.0, 30.0]),
-        ] {
-            let c = server.clients.get_mut(&pid).unwrap();
-            c.has_state = true;
-            c.latest_state.pos = pos;
-        }
-        let frame = |seq| VoiceFrame {
-            speaker_id: alice,
-            seq,
-            codec_id: 1,
-            sample_rate: 48_000,
-            channels: 1,
-            range: americasm_proto::VoiceRange::Normal,
-            radio_freq: 0,
-            data: vec![0x55; 60],
-        };
-        let targets = |ids: Vec<ScriptValue>| {
-            americasm_scripting::encode_script_args(&[ScriptValue::Array(ids)]).unwrap()
-        };
-        let set = |server: &mut Server, ids: Vec<ScriptValue>| {
-            server.handle_net_event(
-                alice,
-                EventTarget::Server,
-                crate::voice_router::EVENT_VOICE_TARGETS.to_owned(),
-                targets(ids),
-                Instant::now(),
-            );
-        };
-        servernet_pump(&mut server, &mut [&mut ca, &mut cb, &mut cc]);
-        let _ = (cb.drain_voice_frames(), cc.drain_voice_frames());
-
-        // An unknown id and a junk value are ignored.
-        set(
-            &mut server,
-            vec![
-                ScriptValue::Int(i64::from(bob.0)),
-                ScriptValue::Int(4_000),
-                ScriptValue::Str("x".into()),
-            ],
-        );
-        assert_eq!(server.voice_router.voice_targets(alice), [bob]);
-        server.handle_voice_frame(alice, frame(1), Instant::now());
-        servernet_pump(&mut server, &mut [&mut ca, &mut cb, &mut cc]);
-        assert_eq!(cb.drain_voice_frames().len(), 1, "far voice target");
-        assert!(
-            cc.drain_voice_frames().is_empty(),
-            "far player who is no target"
-        );
-
-        // An empty list ends it.
-        set(&mut server, vec![]);
-        server.handle_voice_frame(alice, frame(2), Instant::now());
-        servernet_pump(&mut server, &mut [&mut ca, &mut cb, &mut cc]);
-        assert!(cb.drain_voice_frames().is_empty());
-        let _ = carol;
-    }
-
-    #[test]
     fn servernet_late_broadcast_counts_as_a_deadline_miss() {
         // R17: before, a stall outside the broadcast section left no trace in tick telemetry.
         let mut server = review_server();
@@ -25518,31 +25310,4 @@ end)
             "a joining player gets the clock as it is now"
         );
     }
-}
-
-/// The `data` table FiveM resources get with `weaponDamageEvent(sender, data)`. The hit is on a
-/// player, so `hitGlobalId` is the victim's server id.
-fn fivem_weapon_damage_data(hit: &crate::lag_comp::ValidatedShotHit) -> ScriptValue {
-    let mut data = std::collections::BTreeMap::new();
-    let victim = i64::from(hit.victim_id.raw());
-    data.insert("hitGlobalId".to_owned(), ScriptValue::Int(victim));
-    data.insert(
-        "hitGlobalIds".to_owned(),
-        ScriptValue::Array(vec![ScriptValue::Int(victim)]),
-    );
-    data.insert(
-        "weaponType".to_owned(),
-        ScriptValue::Int(i64::from(hit.weapon_hash)),
-    );
-    data.insert(
-        "weaponDamage".to_owned(),
-        ScriptValue::Float(f64::from(hit.damage)),
-    );
-    data.insert(
-        "hitComponent".to_owned(),
-        ScriptValue::Int(i64::from(hit.hit_bone)),
-    );
-    data.insert("damageType".to_owned(), ScriptValue::Int(3));
-    data.insert("willKill".to_owned(), ScriptValue::Bool(false));
-    ScriptValue::Map(data)
 }

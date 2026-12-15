@@ -7,7 +7,6 @@
 //! values into native argument slots and the native's results back into Lua values.
 
 use std::cell::Cell;
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -108,17 +107,6 @@ pub type NativeHost =
 /// The client's native table queries: `Some(true)` when the hash has a handler, `None` while the
 /// table is not built yet.
 pub type NativeLookup = Arc<dyn Fn(u64) -> Option<bool> + Send + Sync>;
-
-/// The game's 16-byte handles of the synced entities the client sees this tick, so client scripts
-/// can pass other players' cars and characters to natives (`GetVehicleNativeHandle`,
-/// `GetPlayerPedNativeHandle`).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct EntityHandles {
-    /// Vehicle network id to handle.
-    pub vehicles: HashMap<u32, [u64; 2]>,
-    /// Player server id to the handle of the character the client shows for them.
-    pub peds: HashMap<u16, [u64; 2]>,
-}
 
 /// Marker table key of a `PointerValue*()` argument.
 const POINTER_KEY: &str = "__americasm_native_pointer";
@@ -398,44 +386,6 @@ impl LuaScriptRuntime {
                 })?,
             )?;
         }
-        for (name, vehicles) in [
-            ("GetVehicleNativeHandle", true),
-            ("GetPlayerPedNativeHandle", false),
-        ] {
-            let bridge = self.bridge.clone();
-            globals.set(
-                name,
-                lua.create_function(move |lua, id: Value| {
-                    let Some(id) = (match id {
-                        Value::Integer(i) => Some(i),
-                        Value::Number(n) if n.fract() == 0.0 => Some(n as i64),
-                        _ => None,
-                    }) else {
-                        return Ok(Value::Nil);
-                    };
-                    let found = {
-                        let br = bridge.lock_recover();
-                        if vehicles {
-                            u32::try_from(id)
-                                .ok()
-                                .and_then(|net| br.entity_handles.vehicles.get(&net).copied())
-                        } else {
-                            u16::try_from(id)
-                                .ok()
-                                .and_then(|pid| br.entity_handles.peds.get(&pid).copied())
-                        }
-                    };
-                    let Some(h) = found.filter(|h| *h != [0, 0]) else {
-                        return Ok(Value::Nil);
-                    };
-                    let t = lua.create_table()?;
-                    t.raw_set(HANDLE_KEY, true)?;
-                    t.raw_set(1, h[0] as i64)?;
-                    t.raw_set(2, h[1] as i64)?;
-                    Ok(Value::Table(t))
-                })?,
-            )?;
-        }
         {
             let bridge = self.bridge.clone();
             globals.set(
@@ -463,12 +413,6 @@ impl LuaScriptRuntime {
         br.native_host = host;
         br.native_lookup = lookup;
         br.native_count = count;
-    }
-
-    /// Replaces the handles behind `GetVehicleNativeHandle` / `GetPlayerPedNativeHandle`. The
-    /// client refreshes them every tick.
-    pub fn set_entity_handles(&self, handles: EntityHandles) {
-        self.bridge.lock_recover().entity_handles = handles;
     }
 }
 

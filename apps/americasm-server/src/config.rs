@@ -1342,6 +1342,7 @@ const KNOWN_SERVER_TOML_KEYS: &[&str] = &[
     "admin_audit_file",
     "disable_sp_economy",
     "isolate_character_creator_bucket",
+    "builtin_character_creator",
     "max_egress_bytes_per_sec",
     "allowed_client_builds",
     "webhook_allowed_hosts",
@@ -1625,6 +1626,7 @@ fn validate_typed_toml_value(
         | "enable_wan_discovery"
         | "disable_sp_economy"
         | "isolate_character_creator_bucket"
+        | "builtin_character_creator"
         | "whitelist_only"
         | "whitelisted"
         | "whitelist_enabled"
@@ -2370,6 +2372,10 @@ pub struct ServerConfig {
     /// When `true`, players without a persisted character start in a private Creator routing bucket
     /// (`10_000 + player_id`) and automatically return to bucket `0` once `CharacterCreate` succeeds.
     pub isolate_character_creator_bucket: bool,
+    /// When `false`, players without a persisted character are told their character is handled
+    /// by the server's scripts (a roleplay framework's own character screens), so the client
+    /// never opens the built-in Character Creator over them. Default `true`.
+    pub builtin_character_creator: bool,
     /// Optional 32-byte game executable build hash bound into the LMP2 handshake/AEAD transcript.
     pub expected_game_build_hash: Option<[u8; 32]>,
     /// Optional allowlist of accepted client build tags or 64-char hex BLAKE3 hashes for `ClientAuth`.
@@ -2639,6 +2645,7 @@ impl Default for ServerConfig {
             admin_audit_path: None,
             disable_sp_economy: false,
             isolate_character_creator_bucket: false,
+            builtin_character_creator: true,
             expected_game_build_hash: None,
             allowed_client_builds: Vec::new(),
             webhook_allowed_hosts: Vec::new(),
@@ -2965,6 +2972,11 @@ impl ServerConfig {
                 "isolate_character_creator_bucket" => {
                     if let Some(b) = parse_bool(unquoted) {
                         cfg.isolate_character_creator_bucket = b;
+                    }
+                }
+                "builtin_character_creator" => {
+                    if let Some(b) = parse_bool(unquoted) {
+                        cfg.builtin_character_creator = b;
                     }
                 }
                 "max_egress_bytes_per_sec" => {

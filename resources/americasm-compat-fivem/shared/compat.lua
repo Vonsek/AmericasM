@@ -46,39 +46,27 @@ end
 
 --- Creates a lightweight read/write State Bag proxy for `bagName`.
 --- Supports `bag[key]`, `bag[key] = value`, and `bag:set(key, value, replicated)`.
---- `bagName` is a bag name, or a function returning one for bags whose name is only known
---- later (the local player's, before the server id arrives).
 function Compat.MakeStateBagProxy(bagName)
-    local resolve
-    if type(bagName) == "function" then
-        resolve = bagName
-    else
-        local fixed = tostring(bagName)
-        resolve = function()
-            return fixed
-        end
-    end
+    local name = tostring(bagName)
     local proxy = {}
     local methods = {
         set = function(_self, key, value, replicated)
-            return writeStateBag(resolve(), key, value, replicated)
+            return writeStateBag(name, key, value, replicated)
         end,
         get = function(_self, key)
-            return readStateBag(resolve(), key)
+            return readStateBag(name, key)
         end,
+        bagName = name,
     }
     return setmetatable(proxy, {
         __index = function(_tbl, key)
-            if key == "bagName" then
-                return resolve()
-            end
             if methods[key] ~= nil then
                 return methods[key]
             end
-            return readStateBag(resolve(), key)
+            return readStateBag(name, key)
         end,
         __newindex = function(_tbl, key, value)
-            writeStateBag(resolve(), key, value, true)
+            writeStateBag(name, key, value, true)
         end,
     })
 end
@@ -223,12 +211,6 @@ function Compat.GetConvar(key, defaultValue)
         return GetConvar(key, defaultValue or "")
     end
     return defaultValue or ""
-end
-
---- `GetConvarBool(name, default)`: "true" or "1" is true.
-function Compat.GetConvarBool(key, defaultValue)
-    local v = Compat.GetConvar(key, defaultValue and "true" or "false")
-    return v == "true" or v == "1"
 end
 
 function Compat.GetConvarInt(key, defaultValue)
@@ -1230,13 +1212,6 @@ function Compat.Await(p)
     if not isPromise(p) then
         return p
     end
-    -- Event handlers here are not threads, so they cannot wait. There, a pending promise gives
-    -- nil instead of an error (FiveM would wait); scripts that only await for ordering, like
-    -- a UI that is not ready yet, keep working.
-    if p.state == "pending" and type(coroutine) == "table"
-        and type(coroutine.isyieldable) == "function" and not coroutine.isyieldable() then
-        return nil
-    end
     while p.state == "pending" do
         if type(Wait) ~= "function" then
             error("Citizen.Await needs Wait()", 2)
@@ -1524,8 +1499,6 @@ function Compat.InstallGlobals()
         { "GetResourceState", Compat.GetResourceState },
         { "GetConvar", Compat.GetConvar },
         { "GetConvarInt", Compat.GetConvarInt },
-        { "GetConvarBool", Compat.GetConvarBool },
-        { "GetGameName", function() return "gta6" end },
         { "GetResourceKvpString", Compat.GetResourceKvpString },
         { "GetResourceKvpInt", Compat.GetResourceKvpInt },
         { "GetResourceKvpFloat", Compat.GetResourceKvpFloat },

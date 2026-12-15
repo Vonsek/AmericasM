@@ -30,7 +30,6 @@ pub mod reliability;
 pub mod state_bag;
 pub mod sync;
 pub mod types;
-pub mod explosion_sync;
 pub mod vehicle_condition;
 pub mod vehicle_ext;
 

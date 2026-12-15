@@ -2169,11 +2169,6 @@ pub struct AsiRuntime {
     scratch_speaker_positions: HashMap<PlayerId, [f32; 3]>,
     scratch_speaker_cabins: HashMap<PlayerId, CabinAcousticState>,
     active_speakers: HashMap<PlayerId, SpeakerActivity>,
-    /// Players last reported to scripts as talking (`__americasm:voice:talking`), sorted.
-    last_talking: Vec<PlayerId>,
-    /// Server script events that arrived off the game's script tick (background transport
-    /// poll), held for the next active tick so their handlers may call game natives.
-    deferred_script_net_events: std::collections::VecDeque<(PlayerId, String, Vec<u8>)>,
     script_to_native_blips: HashMap<u32, u32>,
     /// Native blips of an ended session, removed by the next script tick.
     native_blips_to_release: Vec<u32>,
@@ -2878,11 +2873,6 @@ impl AsiRuntime {
         self.nui_cache_dir = None;
         release_native_blips_on_game_thread(self);
         self.active_speakers.clear();
-        self.last_talking.clear();
-        self.deferred_script_net_events.clear();
-        self.resources
-            .set_entity_handles(americasm_script_lua::EntityHandles::default());
-        crate::voice_listen::clear();
         self.negotiated_lmp3_caps = Lmp3Capabilities::NONE;
         self.lmp3_negotiated = false;
         crate::diag_log::set_active_protocol_version(americasm_proto::PROTOCOL_VERSION);
@@ -3139,8 +3129,6 @@ impl AsiRuntime {
             scratch_speaker_positions: HashMap::new(),
             scratch_speaker_cabins: HashMap::new(),
             active_speakers: HashMap::new(),
-            last_talking: Vec::new(),
-            deferred_script_net_events: std::collections::VecDeque::new(),
             script_to_native_blips: HashMap::new(),
             native_blips_to_release: Vec::new(),
             script_blip_sync: crate::script_blips::ScriptBlipSync::default(),
@@ -3208,7 +3196,6 @@ impl AsiRuntime {
             eng.set_radio_freq(self.voice_radio_freq);
             eng.set_vad_enabled(self.voice_open_mic);
             self.player_blocks.sync_voice_engine_all(&mut eng);
-            crate::voice_listen::apply_all(&mut eng);
             self.voice = Some(eng);
         }
     }
@@ -5861,7 +5848,6 @@ fn handle_client_events(rt: &mut AsiRuntime, events: Vec<ClientEvent>) {
             ClientEvent::PlayerLeft { player_id, reason } => {
                 rt.world_sync.peer_left(player_id);
                 rt.active_speakers.remove(&player_id);
-                crate::voice_listen::forget(player_id);
                 if let Some(voice) = &mut rt.voice {
                     rt.player_blocks.on_peer_left_with_voice(
                         player_id,
@@ -6001,16 +5987,6 @@ fn handle_client_events(rt: &mut AsiRuntime, events: Vec<ClientEvent>) {
                         &payload,
                     );
                 }
-                if sender_id == PlayerId::SERVER
-                    && name == americasm_proto::explosion_sync::EVENT_EXPLOSION
-                {
-                    if let Ok(report) =
-                        americasm_proto::explosion_sync::ExplosionReport::decode(&payload)
-                    {
-                        rt.world_sync.queue_remote_explosion(report);
-                    }
-                    continue;
-                }
                 if sender_id == PlayerId::SERVER && name == "combat:give_weapon" {
                     if let Ok(args) = decode_script_args(&payload)
                         && let Some(ScriptValue::Int(hash)) = args.first()
@@ -6096,17 +6072,6 @@ fn handle_client_events(rt: &mut AsiRuntime, events: Vec<ClientEvent>) {
                     if !body.is_empty() && !rt.player_blocks.should_block_text(origin) {
                         crate::overlay_d3d12::push_incoming_chat(format!("[{who}] {body}"));
                     }
-                }
-                // Handlers may call game natives, which run only on the script tick: an event
-                // polled elsewhere waits for the next tick (in arrival order).
-                if !crate::native_table::in_script_tick()
-                    || !rt.deferred_script_net_events.is_empty()
-                {
-                    if rt.deferred_script_net_events.len() < MAX_DEFERRED_SCRIPT_NET_EVENTS {
-                        rt.deferred_script_net_events
-                            .push_back((sender_id, name, payload));
-                    }
-                    continue;
                 }
                 let flush = rt
                     .resources
@@ -6681,19 +6646,6 @@ fn release_pending_native_blips(rt: &mut AsiRuntime, title: &DiscoveredTitle) {
     }
 }
 
-/// Most server script events held for the next script tick (a long pause drops the rest).
-const MAX_DEFERRED_SCRIPT_NET_EVENTS: usize = 4096;
-
-/// Runs the server script events held since the last active script tick, in arrival order.
-fn drain_deferred_script_net_events(rt: &mut AsiRuntime) {
-    while let Some((sender_id, name, payload)) = rt.deferred_script_net_events.pop_front() {
-        let flush = rt
-            .resources
-            .dispatch_server_net_event(sender_id, &name, &payload);
-        apply_client_script_flush(rt, flush);
-    }
-}
-
 fn run_script_tick_inner(paused: bool) {
     if DETACHING.load(Ordering::Relaxed) {
         return;
@@ -6712,13 +6664,7 @@ fn run_script_tick_inner(paused: bool) {
     };
     release_pending_native_blips(&mut rt, &title);
 
-    if !paused {
-        drain_deferred_script_net_events(&mut rt);
-    }
     poll_transport_and_events(&mut rt);
-    if !paused {
-        drain_deferred_script_net_events(&mut rt);
-    }
     // A disconnect seen by this poll is released on this same game-thread tick.
     release_pending_native_blips(&mut rt, &title);
     sync_voice_channel_from_bags(&mut rt);
@@ -9885,8 +9831,6 @@ fn run_script_tick_inner(paused: bool) {
             unsafe {
                 rt_ref.world_sync.sync_vehicle_condition(
                     title,
-                    local_pid,
-                    lp.pos,
                     local_veh_ptr,
                     local_drives,
                     lp.veh_net_id,
@@ -9894,42 +9838,20 @@ fn run_script_tick_inner(paused: bool) {
                     &mut rt_ref.transport,
                     now,
                 );
-                rt_ref.world_sync.sync_vehicle_looks(
-                    title,
-                    local_pid,
-                    lp.pos,
-                    local_veh_ptr,
-                    local_drives,
-                    lp.veh_net_id,
-                    &rt_ref.scratch_remote_vehs,
-                    &mut rt_ref.transport,
-                    now,
-                );
-                rt_ref
-                    .world_sync
-                    .sync_explosions(lp.pos, &mut rt_ref.transport, now);
-                // Scripts pass these to natives next tick (other players' cars and characters).
-                let handles = rt_ref.world_sync.script_entity_handles(
-                    title,
-                    local_pid,
-                    local_ped,
-                    local_veh_ptr,
-                    lp.veh_net_id,
-                );
-                rt_ref.resources.set_entity_handles(handles);
             }
             crate::perf_stats::record_world_sync(wsync_started.elapsed());
             // V3.0 entity spawn ACK: keep early-join ACKs buffered until `EVENT_LMP3_ACK` completes.
             let _ = flush_pending_spawn_acks_if_ready(rt_ref);
             // Opt-in Discord Rich Presence IPC (strictly rate-limited & Streamer-Mode redacted).
-            if let Some(app_id) = discord_app_id()
+            if let Ok(app_id) = std::env::var("AMERICASM_DISCORD_APP_ID")
+                && !app_id.trim().is_empty()
                 && rt_ref
                     .discord_last_update
                     .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(15))
             {
                 rt_ref.discord_last_update = Some(now);
                 if rt_ref.discord_ipc.is_none()
-                    && let Ok(client) = crate::discord_ipc::DiscordIpcClient::connect(app_id)
+                    && let Ok(client) = crate::discord_ipc::DiscordIpcClient::connect(app_id.trim())
                 {
                     rt_ref.discord_ipc = Some(client);
                 }
@@ -10032,19 +9954,7 @@ fn run_script_tick_inner(paused: bool) {
                     rt_ref.voice_radio_freq,
                     now,
                 );
-                // Scripts (radio, phone, HUDs) read who is talking from this list.
-                let mut talking: Vec<PlayerId> = rt_ref.active_speakers.keys().copied().collect();
-                talking.sort_unstable_by_key(|p| p.0);
-                if talking != rt_ref.last_talking {
-                    let args = crate::voice_listen::talking_args(&talking);
-                    rt_ref.last_talking = talking;
-                    let talk_flush = rt_ref
-                        .resources
-                        .dispatch_local_event(crate::voice_listen::EVENT_VOICE_TALKING, args);
-                    apply_client_script_flush(rt_ref, talk_flush);
-                }
                 if let Some(ref mut voice) = rt_ref.voice {
-                    crate::voice_listen::apply_changes(voice);
                     if let Some(lid) = local_id {
                         for _ in 0..4 {
                             let Some(frame) = voice.poll_tx_frame(lid) else {
@@ -10720,25 +10630,6 @@ fn poll_local_combat_input() -> (bool, bool) {
 #[cfg(not(all(windows, target_arch = "x86_64")))]
 fn poll_local_combat_input() -> (bool, bool) {
     (false, false)
-}
-
-/// `AMERICASM_DISCORD_APP_ID`, read once: the script tick asks every frame, and an environment
-/// lookup takes the process environment lock and allocates.
-fn discord_app_id() -> Option<&'static str> {
-    static ID: OnceLock<Option<String>> = OnceLock::new();
-    ID.get_or_init(|| {
-        std::env::var("AMERICASM_DISCORD_APP_ID")
-            .ok()
-            .map(|v| v.trim().to_owned())
-            .filter(|v| !v.is_empty())
-    })
-    .as_deref()
-}
-
-/// Off Windows (unit tests) there is no game window to lose focus to.
-#[cfg(not(windows))]
-pub(crate) fn game_window_is_foreground() -> bool {
-    true
 }
 
 /// `true` when the foreground window belongs to this (game) process. `GetAsyncKeyState` is
@@ -12631,30 +12522,6 @@ mod tests {
             rt.owned_weapons_read_at.is_none(),
             "WW-05: admin:giveweapon must invalidate owned_weapons_read_at immediately"
         );
-    }
-
-    #[test]
-    fn script_events_polled_off_the_script_tick_wait_for_it_in_order() {
-        let mut rt = AsiRuntime::new();
-        let event = |name: &str| ClientEvent::NetEvent {
-            sender_id: PlayerId::SERVER,
-            name: name.to_owned(),
-            payload: americasm_scripting::encode_script_args(&[]).unwrap(),
-        };
-        // Background poll: handlers could not call natives, so the events wait.
-        handle_client_events(&mut rt, vec![event("test:a"), event("test:b")]);
-        let waiting: Vec<_> = rt
-            .deferred_script_net_events
-            .iter()
-            .map(|(_, n, _)| n.as_str())
-            .collect();
-        assert_eq!(waiting, ["test:a", "test:b"]);
-        // On the tick, later events queue behind the waiting ones, and the drain runs them all.
-        let _tick = crate::native_table::ScriptTickScope::enter(true);
-        handle_client_events(&mut rt, vec![event("test:c")]);
-        assert_eq!(rt.deferred_script_net_events.len(), 3);
-        drain_deferred_script_net_events(&mut rt);
-        assert!(rt.deferred_script_net_events.is_empty());
     }
 
     #[test]
@@ -14652,7 +14519,7 @@ mod f06_production_wiring_tests {
         );
         assert!(
             rt.negotiated_lmp3_caps.contains(Lmp3Capabilities::V3_VEHICLE_EXTENDED),
-            "client must negotiate wired V3_VEHICLE_EXTENDED bit (car condition sync)"
+            "client must negotiate V3_VEHICLE_EXTENDED now that car condition sync is wired"
         );
         // Buffered ACKs were drained & flushed on `EVENT_LMP3_ACK`!
         assert!(rt.world_sync.take_pending_spawn_acks().is_empty());

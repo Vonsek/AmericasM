@@ -366,10 +366,6 @@ fn insert_added(table: usize, vt: usize) -> usize {
     n
 }
 
-/// Off Windows (unit tests) there is no game text table.
-#[cfg(not(windows))]
-pub fn keep(_image: (usize, usize)) {}
-
 /// Keeps our texts in the game's text table, for the life of the process (its own thread).
 /// `image` is the title's span `[base, base + size)`.
 #[cfg(windows)]

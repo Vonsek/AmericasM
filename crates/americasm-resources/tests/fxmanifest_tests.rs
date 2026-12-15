@@ -106,14 +106,11 @@ fn converts_globs_imports_and_dependencies() {
             .server
             .contains(&"@americasm-compat-fivem/server/install.lua".to_owned())
     );
-    // The named natives load between the compat shims and the installer that publishes them.
-    let client_imports: Vec<&str> = m.imports.client.iter().map(String::as_str).collect();
-    let at = |p: &str| client_imports.iter().position(|i| *i == p);
-    let shims = at("@americasm-compat-fivem/client/compat.lua").expect("client compat import");
-    let named =
-        at("@americasm-compat-fivem/client/natives_named.lua").expect("named natives import");
-    let install = at("@americasm-compat-fivem/client/install.lua").expect("client install import");
-    assert!(shims < named && named < install, "{client_imports:?}");
+    assert!(
+        m.imports
+            .client
+            .contains(&"@americasm-compat-fivem/client/install.lua".to_owned())
+    );
     assert_eq!(m.exports.server[0].name, "GetGarage");
 
     assert!(

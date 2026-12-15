@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 use americasm_proto::{
-    BagTarget, BagValue, EventTarget, NetEntityId, PlayerId, PlayerState, ShopAppearanceRequest,
-    ShopZone, StateBagStore, VehicleState,
+    BagTarget, BagValue, EventTarget, NetEntityId, PlayerId, ShopAppearanceRequest, ShopZone,
+    StateBagStore,
 };
 use americasm_resources::{CapabilitiesManifest, ResourceCapability};
 
@@ -226,77 +226,6 @@ pub struct ScriptVehicle {
     pub speed: f32,
     /// `(seat, player)`: seat 0 is the driver, 1 and up the passengers.
     pub occupants: Vec<(i8, PlayerId)>,
-}
-
-/// Most vehicles handed to scripts per tick.
-pub const MAX_SCRIPT_VEHICLES: usize = 512;
-
-/// The vehicles scripts see: every vehicle in `world` (the server's cars; parked ones too, with
-/// their own speed and seats), then the players' reports of the vehicles they sit in, which add
-/// the ones `world` lacks and give the freshest place of a car its driver reports. Clients pass
-/// what the server sent them, the server its own cars.
-pub fn script_vehicles<'a>(
-    world: impl IntoIterator<Item = (NetEntityId, &'a VehicleState)>,
-    players: impl IntoIterator<Item = (PlayerId, &'a PlayerState)>,
-) -> Vec<ScriptVehicle> {
-    use americasm_proto::player_flags;
-    let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
-    let speed_of = |vel: &[f32; 3]| finite(vel.iter().map(|v| v * v).sum::<f32>().sqrt());
-    let mut out: Vec<ScriptVehicle> = world
-        .into_iter()
-        .filter(|(id, _)| id.0 != NetEntityId::NONE.0)
-        .take(MAX_SCRIPT_VEHICLES)
-        .map(|(id, st)| ScriptVehicle {
-            net_id: id.0,
-            model: st.model,
-            pos: st.pos,
-            heading: finite(heading_from_quat(st.rot_quat)),
-            speed: speed_of(&st.vel),
-            occupants: st.seat_occupants.iter().take(16).map(|&(s, p)| (s, p)).collect(),
-        })
-        .collect();
-    let from_world = out.len();
-    for (pid, st) in players {
-        let id = st.veh_net_id.0;
-        if st.flags & player_flags::IN_VEHICLE == 0 || id == NetEntityId::NONE.0 {
-            continue;
-        }
-        let i = match out.iter().position(|v| v.net_id == id) {
-            Some(i) => i,
-            None if out.len() < MAX_SCRIPT_VEHICLES => {
-                out.push(ScriptVehicle {
-                    net_id: id,
-                    ..Default::default()
-                });
-                out.len() - 1
-            }
-            None => continue,
-        };
-        let known = i < from_world;
-        let v = &mut out[i];
-        let driver = st.seat_idx == 0;
-        if driver || (!known && v.occupants.is_empty()) {
-            v.model = st.veh_model;
-            v.pos = st.veh_pos;
-            v.heading = finite(st.veh_heading);
-            if !known {
-                v.speed = speed_of(&st.vel);
-            }
-        }
-        // The player's own report of their seat wins over the server's list.
-        v.occupants.retain(|&(s, p)| p != pid && s != st.seat_idx);
-        if v.occupants.len() < 16 {
-            v.occupants.push((st.seat_idx, pid));
-        }
-    }
-    out
-}
-
-/// Heading (radians, about the up axis) of a `[x, y, z, w]` rotation.
-fn heading_from_quat(q: [f32; 4]) -> f32 {
-    let siny_cosp = 2.0 * (q[3] * q[2] + q[0] * q[1]);
-    let cosy_cosp = 1.0 - 2.0 * (q[1] * q[1] + q[2] * q[2]);
-    siny_cosp.atan2(cosy_cosp)
 }
 
 /// One entry of [`LocalPlayerSnapshot::weapons`].

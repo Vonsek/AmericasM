@@ -37,11 +37,6 @@ thread_local! {
 
 /// Marks this thread as inside the game's active script tick while it lives; natives are only
 /// called inside one.
-/// True inside an active script tick on the game's main thread, where natives may run.
-pub fn in_script_tick() -> bool {
-    IN_SCRIPT_TICK.with(Cell::get)
-}
-
 pub struct ScriptTickScope {
     prev: bool,
 }

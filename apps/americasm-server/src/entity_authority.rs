@@ -1310,11 +1310,6 @@ impl EntityAuthority {
         true
     }
 
-    /// Every vehicle the server tracks.
-    pub fn vehicles(&self) -> impl Iterator<Item = &VehicleState> {
-        self.vehicles.iter()
-    }
-
     #[inline]
     pub fn vehicle(&self, net_id: NetEntityId) -> Option<&VehicleState> {
         self.find_idx(net_id).ok().map(|i| &self.vehicles[i])

@@ -170,9 +170,6 @@ pub struct LiveAudioEngine {
     radio_dsp: RadioDspProcessor,
     muted_speakers: HashMap<PlayerId, bool>,
     speaker_modifiers: HashMap<PlayerId, VoiceZoneModifier>,
-    /// Speakers a script hears directly, at any distance (radio and phone calls); these win
-    /// over `speaker_modifiers`.
-    direct_speakers: HashMap<PlayerId, VoiceZoneModifier>,
     rx_decode_scratch: Vec<i16>,
     rx_resampled_scratch: Vec<i16>,
     rx_mono_f32_scratch: Vec<f32>,
@@ -231,7 +228,6 @@ impl LiveAudioEngine {
             radio_dsp: RadioDspProcessor::new(RadioDspConfig::default()),
             muted_speakers: HashMap::new(),
             speaker_modifiers: HashMap::new(),
-            direct_speakers: HashMap::new(),
             rx_decode_scratch: Vec::with_capacity(OPUS_FRAME_SAMPLES),
             rx_resampled_scratch: Vec::with_capacity(OPUS_FRAME_SAMPLES),
             rx_mono_f32_scratch: Vec::with_capacity(OPUS_FRAME_SAMPLES),
@@ -387,36 +383,6 @@ impl LiveAudioEngine {
     /// Clears any scriptable [`VoiceZoneModifier`] override for `player_id`.
     pub fn clear_speaker_modifier(&mut self, player_id: PlayerId) {
         self.speaker_modifiers.remove(&player_id);
-    }
-
-    /// Hears `player_id`'s proximity voice directly, with no distance falloff, at `gain`
-    /// (`0.0..=2.0`) through the radio filter (`radio`) or a plain centred mix; `None` returns
-    /// them to normal proximity voice. Radio and phone scripts set this for the players they
-    /// connect. Blocked speakers stay silent.
-    pub fn set_speaker_direct(&mut self, player_id: PlayerId, direct: Option<(f32, bool)>) {
-        match direct {
-            Some((gain, radio)) => {
-                let mut m = if radio {
-                    VoiceZoneModifier::radio()
-                } else {
-                    VoiceZoneModifier::intercom(0)
-                };
-                m.gain_multiplier = if gain.is_finite() {
-                    gain.clamp(0.0, crate::dsp::MAX_PLAYER_VOLUME_GAIN)
-                } else {
-                    1.0
-                };
-                self.direct_speakers.insert(player_id, m);
-            }
-            None => {
-                self.direct_speakers.remove(&player_id);
-            }
-        }
-    }
-
-    /// The direct-listening mode set by [`Self::set_speaker_direct`], if any.
-    pub fn speaker_direct(&self, player_id: PlayerId) -> Option<VoiceZoneModifier> {
-        self.direct_speakers.get(&player_id).copied()
     }
 
     /// Toggles per-player mute state and returns the new muted flag (`true` = muted).
@@ -774,11 +740,7 @@ impl LiveAudioEngine {
                 .extend(mono_48k.iter().map(|&s| f32::from(s) * (1.0 / 32768.0)));
 
             // Shared active radio channel or explicit scriptable VoiceZoneModifier routing.
-            let modifier = self
-                .direct_speakers
-                .get(&pid)
-                .or_else(|| self.speaker_modifiers.get(&pid))
-                .copied();
+            let modifier = self.speaker_modifiers.get(&pid).copied();
             let is_tuned_radio = listener_radio != 0 && radio_freq == listener_radio;
             let is_modifier_radio =
                 radio_freq == 0 && modifier.is_some_and(|m| m.mode == VoiceAcousticMode::Radio);
@@ -914,7 +876,6 @@ impl LiveAudioEngine {
         } else {
             self.muted_speakers.remove(&player_id);
             self.speaker_modifiers.remove(&player_id);
-            self.direct_speakers.remove(&player_id);
             self.spatial_mixer.clear_player_override(player_id);
             self.spatial_mixer.set_player_blocked(player_id, false);
         }
@@ -926,7 +887,6 @@ impl LiveAudioEngine {
         self.speakers.clear();
         self.muted_speakers.clear();
         self.speaker_modifiers.clear();
-        self.direct_speakers.clear();
         self.spatial_mixer.reset_all_players();
         // Main thread is the consumer of `capture_ring` and producer of `playback_ring`:
         // signal `playback_ring.request_clear()` so the WASAPI render consumer drains safely.

@@ -858,27 +858,6 @@ fn exploit_payload_envelope_and_state_bag_policy_validators_block_all_forgery_ve
         )
         .is_ok()
     );
-    // The car's owner shares its look (issue #112); nobody else may change it.
-    assert!(
-        validate_state_bag_write_policy(
-            p1,
-            false,
-            BagTarget::Entity(NetEntityId(5)),
-            "entity:look",
-            Some(p1)
-        )
-        .is_ok()
-    );
-    assert_eq!(
-        validate_state_bag_write_policy(
-            p1,
-            false,
-            BagTarget::Entity(NetEntityId(5)),
-            "entity:look",
-            Some(p2)
-        ),
-        Err(StateBagViolation::UnownedEntityWrite { sender: p1 })
-    );
     assert!(validate_state_bag_write_policy(p1, true, BagTarget::Global, "world_weather", None).is_ok());
 }
 
