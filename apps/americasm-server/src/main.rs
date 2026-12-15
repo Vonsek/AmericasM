@@ -509,7 +509,7 @@ fn run_server() -> std::result::Result<(), String> {
         // (that step receives input). In the last `sleep_margin` before it, wait without
         // stepping: a step per spin iteration re-ran the whole server loop (eviction scans,
         // retransmit scans, HTTP and admin polls) thousands of times per tick while idle.
-        let deadline = server.next_broadcast_at();
+        let deadline = server.next_wakeup_at();
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             continue;

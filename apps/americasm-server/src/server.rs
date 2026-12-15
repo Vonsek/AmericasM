@@ -1665,6 +1665,11 @@ const JOIN_INITIAL_BURST_PACKETS: usize = 48;
 /// per client per server broadcast tick (~600 pkt/s at 25 Hz).
 const JOIN_DRAIN_PER_TICK: usize = 24;
 
+/// Maximum batching delay before forwarding newly arrived player/vehicle position updates
+/// directly to visible observers instead of waiting up to 40 ms for the 25 Hz server tick.
+const DIRECT_RELAY_SLOT_MS: u64 = 10;
+const DIRECT_RELAY_BATCH_INTERVAL: Duration = Duration::from_millis(DIRECT_RELAY_SLOT_MS);
+
 /// Pre-encoded per-tick compact quantized vehicle snapshot tables (encoded ONCE per vehicle).
 #[derive(Clone, Default)]
 struct CompactVehicleBuffers {
@@ -2088,6 +2093,8 @@ struct PeerDelivery {
     confirmed: bool,
     /// Successful sends of this pose only. Bit n is last_sent minus n ticks.
     sent_mask: u64,
+    /// Server timestamp (`ms`) when this peer was last directly relayed to this observer.
+    last_direct_relay_ms: Option<u32>,
 }
 
 /// Direct-indexed per-recipient peer delivery table matching [`SeenIdBitset`].
@@ -2130,7 +2137,6 @@ impl PeerPriorityTable {
         }
     }
 
-    #[cfg(test)]
     #[inline(always)]
     fn get(&self, raw_id: &u32) -> Option<&PeerDelivery> {
         let idx = *raw_id as usize;
@@ -2225,6 +2231,22 @@ impl PeerDelivery {
             .unwrap_or(0)
             | 1;
         self.last_sent = server_tick;
+    }
+
+    fn note_direct_relay_sent(&mut self, wire_tick: u32, change_tick: u32, server_time_ms: u32) {
+        self.change_tick = change_tick;
+        self.confirmed = false;
+        self.sent_mask = 0;
+        self.sent(wire_tick);
+        self.last_direct_relay_ms = Some(server_time_ms);
+    }
+
+    #[inline]
+    fn was_direct_relayed_within(&self, server_time_ms: u32, window_ms: u32) -> bool {
+        self.last_direct_relay_ms.is_some_and(|last| {
+            let delta = server_time_ms.wrapping_sub(last) as i32;
+            delta >= 0 && (delta as u32) < window_ms
+        })
     }
 }
 
@@ -2355,6 +2377,21 @@ struct ClientSlot {
     awaiting_respawn_until: Option<Instant>,
     last_broadcast_state: Option<PlayerState>,
     last_changed_tick: u32,
+    /// True when a newly accepted `LocalState` is queued for direct position relay.
+    relay_dirty: bool,
+    /// Last instant `egress_budget_bytes` was refilled (shared by direct relay & 25 Hz ticks).
+    last_egress_refill: Instant,
+    /// Set when direct relay already refilled `egress_budget_bytes` at the current instant.
+    egress_refilled_by_direct_relay: bool,
+    /// Active monotonic wire snapshot tick for the current broadcast pass (`0` = use `server_tick`).
+    active_wire_tick: u32,
+    /// Active server timestamp (`ms`) and nominal tick interval (`ms`) for deduplicating direct relays.
+    active_server_time_ms: u32,
+    active_tick_interval_ms: u32,
+    /// Per-vehicle server timestamp (`ms`) of the last direct relay sent to this observer.
+    vehicle_last_direct_relay_ms: HashMap<u32, u32>,
+    /// True once this observer has received at least one direct-relay packet.
+    has_direct_relay_history: bool,
     acked_snapshot_tick: u32,
     /// Receipt bitmask relative to `acked_snapshot_tick` (bit `n` = tick - n received).
     acked_bits: u64,
@@ -2531,6 +2568,44 @@ impl ClientSlot {
                 .binary_search_by_key(&u32::from(pid.raw()), |&(id, _)| id)
                 .is_ok(),
             BagTarget::Entity(nid) => self.scoped_entities_all.binary_search(&nid.raw()).is_ok(),
+        }
+    }
+
+    /// Returns the monotonic wire snapshot tick for the current broadcast pass, falling back to
+    /// `server_tick` when called directly by unit tests outside `broadcast_snapshots_and_vehicles`.
+    #[inline]
+    fn wire_snapshot_tick(&self, server_tick: u32) -> u32 {
+        if self.active_wire_tick != 0 {
+            self.active_wire_tick
+        } else {
+            server_tick
+        }
+    }
+
+    #[inline]
+    fn was_vehicle_direct_relayed_within(
+        &self,
+        raw_vid: u32,
+        server_time_ms: u32,
+        window_ms: u32,
+    ) -> bool {
+        self.vehicle_last_direct_relay_ms
+            .get(&raw_vid)
+            .is_some_and(|&last| {
+                let delta = server_time_ms.wrapping_sub(last) as i32;
+                delta >= 0 && (delta as u32) < window_ms
+            })
+    }
+
+    #[inline]
+    fn note_vehicle_direct_relay_sent(&mut self, raw_vid: u32, server_time_ms: u32) {
+        self.has_direct_relay_history = true;
+        self.vehicle_last_direct_relay_ms
+            .insert(raw_vid, server_time_ms);
+        if self.vehicle_last_direct_relay_ms.len() > 512 {
+            let scoped = &self.scoped_vehicles;
+            self.vehicle_last_direct_relay_ms
+                .retain(|vid, _| scoped.binary_search_by_key(vid, |&(eid, _)| eid).is_ok());
         }
     }
 }
@@ -3019,6 +3094,23 @@ pub struct Server {
     tick_interval: Duration,
     client_timeout: Duration,
     server_tick: u32,
+    /// Monotonic wire snapshot tick advanced on a fixed 10 ms slot grid across 25 Hz broadcasts
+    /// and <= 10 ms direct relays so vehicle tick-to-time projection stays exact under WAN jitter.
+    snapshot_tick: u32,
+    /// Next fixed-phase 10 ms slot boundary for direct position relay flushes.
+    next_relay_flush: Instant,
+    /// Last instant `flush_direct_position_relays` actually sent packets (gates O(1) tick cleanup).
+    last_direct_relay_sent: Option<Instant>,
+    /// Instant the oldest un-flushed direct-relay position update arrived.
+    relay_dirty_since: Option<Instant>,
+    /// Players with newly accepted `LocalState` updates queued for direct relay.
+    dirty_relay_players: Vec<PlayerId>,
+    /// Vehicles with newly accepted `LocalVehicleState` updates queued for direct relay.
+    dirty_relay_vehicles: Vec<NetEntityId>,
+    dirty_relay_vehicle_set: HashSet<NetEntityId>,
+    /// Reusable pre-encoded compact tables for direct-relay flushes (0 steady-state allocs).
+    relay_actors: Arc<CompactActorBuffers>,
+    relay_vehicles: Arc<CompactVehicleBuffers>,
 
     next_player_id: u16,
     next_bot_num: u32,
@@ -3981,6 +4073,15 @@ impl Server {
             tick_interval,
             client_timeout,
             server_tick: 0,
+            snapshot_tick: 0,
+            next_relay_flush: now + DIRECT_RELAY_BATCH_INTERVAL,
+            last_direct_relay_sent: None,
+            relay_dirty_since: None,
+            dirty_relay_players: Vec::with_capacity(64),
+            dirty_relay_vehicles: Vec::with_capacity(64),
+            dirty_relay_vehicle_set: HashSet::with_capacity(64),
+            relay_actors: Arc::new(CompactActorBuffers::default()),
+            relay_vehicles: Arc::new(CompactVehicleBuffers::default()),
             next_player_id: 1,
             next_bot_num: 1,
             next_vehicle_id,
@@ -4763,8 +4864,13 @@ impl Server {
         removals: &[(PlayerId, Vec<NetEntityId>)],
         now: Instant,
     ) {
-        let tick = self.server_tick;
+        let tick = self.current_wire_tick();
         for (pid, ids) in removals {
+            if let Some(c) = self.clients.get_mut(pid) {
+                for id in ids {
+                    c.vehicle_last_direct_relay_ms.remove(&id.raw());
+                }
+            }
             for chunk in ids.chunks(MAX_VEHICLES_REMOVED_PER_EVENT) {
                 let _ = self.queue_client_reliable(
                     *pid,
@@ -8706,6 +8812,9 @@ impl Server {
                 scripts,
             );
             self.broadcast_snapshots_and_vehicles(now);
+            self.advance_relay_slot_cursor(now);
+        } else if self.advance_relay_slot_if_due(now) && self.has_direct_relay_work() {
+            self.flush_direct_position_relays(now);
         }
 
         phases[2] = take_lap_us(&mut lap);
@@ -8958,6 +9067,17 @@ impl Server {
     /// When the next snapshot broadcast is due; the main loop paces itself to this instant.
     pub fn next_broadcast_at(&self) -> Instant {
         self.last_broadcast + self.tick_interval
+    }
+
+    /// Next instant the main loop should wake up: either a pending `<= 10 ms` direct-relay batch
+    /// or the next 25 Hz broadcast tick, whichever comes sooner.
+    pub fn next_wakeup_at(&self) -> Instant {
+        let broadcast = self.next_broadcast_at();
+        if self.relay_dirty_since.is_some() && self.tick_interval > DIRECT_RELAY_BATCH_INTERVAL {
+            broadcast.min(self.next_relay_flush)
+        } else {
+            broadcast
+        }
     }
 
     /// Broadcast ticks that fired more than half a tick past their deadline since start.
@@ -10278,7 +10398,15 @@ impl Server {
                 latest_state: initial_state,
                 awaiting_respawn_until: None,
                 last_broadcast_state: None,
-                last_changed_tick: self.server_tick.max(1),
+                last_changed_tick: self.current_wire_tick().max(1),
+                relay_dirty: false,
+                last_egress_refill: now,
+                egress_refilled_by_direct_relay: false,
+                active_wire_tick: 0,
+                active_server_time_ms: 0,
+                active_tick_interval_ms: 0,
+                vehicle_last_direct_relay_ms: HashMap::new(),
+                has_direct_relay_history: false,
                 outbox: VecDeque::new(),
                 acked_snapshot_tick: 0,
                 acked_bits: 0,
@@ -10561,7 +10689,12 @@ impl Server {
                 }) => {
                     // A tick the server has not sent yet would pin the baseline in the future
                     // (later real acks are then never newer), so every peer stays "dirty".
-                    if !snapshot_ack_plausible(acked_snapshot_tick, self.server_tick) {
+                    let wire_tick = if (self.snapshot_tick.wrapping_sub(self.server_tick) as i32) >= 0 {
+                        self.snapshot_tick
+                    } else {
+                        self.server_tick
+                    };
+                    if !snapshot_ack_plausible(acked_snapshot_tick, wire_tick) {
                         self.handle_local_state_packet(client_id, state, pkt.header.seq, now);
                         return;
                     }
@@ -11276,6 +11409,15 @@ impl Server {
         }
         let now_ms = self.elapsed_ms_u32(now);
         self.lag_comp.record_sample(client_id, now_ms, pos);
+        self.mark_player_direct_relay_dirty(client_id, now);
+        if let Some(vid) = self
+            .clients
+            .get(&client_id)
+            .map(|c| c.latest_state.veh_net_id)
+            .filter(|v| v.is_valid())
+        {
+            self.mark_vehicle_direct_relay_dirty(vid, now);
+        }
     }
 
     /// `veh:locked` when a script set it, otherwise the server-held `LOCKED` flag.
@@ -11887,6 +12029,7 @@ impl Server {
                     );
                     self.send_initial_owner_epoch(client_id, net_id, now);
                 }
+                self.mark_vehicle_direct_relay_dirty(net_id, now);
             }
             Err(VehicleAuthError::NotOwner(actual_owner)) => {
                 tracing::debug!(
@@ -15322,8 +15465,9 @@ impl Server {
 
                 // V3 peers advertising `SCOPE_EVENTS` receive compact scope transition notifications.
                 if lmp3_caps.contains(Lmp3Capabilities::SCOPE_EVENTS) {
+                    let wire_tick = self.current_wire_tick();
                     for payload in
-                        scope_event_payloads(self.server_tick, &delta.entered, &delta.left)
+                        scope_event_payloads(wire_tick, &delta.entered, &delta.left)
                     {
                         let _ = self.queue_client_reliable(
                             observer,
@@ -16001,11 +16145,12 @@ impl Server {
             return;
         }
         let removed = std::mem::take(&mut self.pending_vehicle_removals);
-        let tick = self.server_tick;
+        let tick = self.current_wire_tick();
         let mut sends: Vec<(PlayerId, Vec<u8>)> = Vec::new();
         for c in self.clients.values_mut() {
             let mut had: Vec<NetEntityId> = Vec::new();
             for &id in &removed {
+                c.vehicle_last_direct_relay_ms.remove(&id.raw());
                 if c.seen_vehicles.contains(id.raw()) {
                     c.seen_vehicles.remove(id.raw());
                     had.push(id);
@@ -16032,11 +16177,64 @@ impl Server {
 
     fn broadcast_snapshots_and_vehicles(&mut self, now: Instant) {
         self.flush_vehicle_removals(now);
+        // Full 25 Hz broadcast supersedes any pending direct-relay batch. Clear direct-relay
+        // dedup stamps for Near observers on entities that received a brand-new incoming update
+        // right before this tick so fresh arrivals are NEVER held back until the following tick.
+        // Skip entirely when no direct relay ran within the last tick interval (0 overhead on
+        // tick-paced 256p workloads where every Near dedup window has already expired).
+        let direct_relay_recent = self
+            .last_direct_relay_sent
+            .is_some_and(|t| now.saturating_duration_since(t) < self.tick_interval);
+        if direct_relay_recent
+            && (!self.dirty_relay_players.is_empty() || !self.dirty_relay_vehicles.is_empty())
+        {
+            let mut fresh_players = SeenIdBitset::default();
+            for &pid in &self.dirty_relay_players {
+                fresh_players.insert(u32::from(pid.raw()));
+            }
+            let has_fresh_players = !self.dirty_relay_players.is_empty();
+            let has_fresh_vehicles = !self.dirty_relay_vehicles.is_empty();
+            for observer in self.clients.values_mut() {
+                if !observer.has_direct_relay_history {
+                    continue;
+                }
+                if has_fresh_players {
+                    for &(raw_pid, lod) in &observer.scoped_actors {
+                        if lod == LodTier::Near
+                            && fresh_players.contains(raw_pid)
+                            && let Some(p) = observer.peer_priority.get_mut(&raw_pid)
+                        {
+                            p.last_direct_relay_ms = None;
+                        }
+                    }
+                }
+                if has_fresh_vehicles && !observer.vehicle_last_direct_relay_ms.is_empty() {
+                    for &vid in &self.dirty_relay_vehicles {
+                        let raw_vid = vid.raw();
+                        if observer.vehicle_last_direct_relay_ms.contains_key(&raw_vid)
+                            && observer
+                                .scoped_vehicles
+                                .binary_search_by_key(&raw_vid, |&(eid, _)| eid)
+                                .is_ok_and(|i| observer.scoped_vehicles[i].1 == LodTier::Near)
+                        {
+                            observer.vehicle_last_direct_relay_ms.remove(&raw_vid);
+                        }
+                    }
+                }
+            }
+        }
+        self.dirty_relay_players.clear();
+        self.dirty_relay_vehicles.clear();
+        self.dirty_relay_vehicle_set.clear();
+        self.relay_dirty_since = None;
         if self.clients.is_empty() {
             return;
         }
         let server_time_ms = self.elapsed_ms_u32(now);
         let server_tick = self.server_tick;
+        let wire_tick = self.advance_wire_tick(now);
+        let tick_interval = self.tick_interval;
+        let tick_interval_ms = tick_interval.as_millis().max(1) as u32;
 
         // 1. Pre-encode every active vehicle ONCE per tick into compact quantized tables,
         //    tracking per-vehicle dirty state so stationary parked cars use idle heartbeat cadence.
@@ -16090,6 +16288,7 @@ impl Server {
         let compact_actors_mut = Arc::make_mut(&mut self.compact_actors);
         compact_actors_mut.clear();
         for client in self.clients.values_mut() {
+            client.relay_dirty = false;
             if !client.has_state {
                 continue;
             }
@@ -16113,7 +16312,7 @@ impl Server {
                 .is_none_or(|prev| player_state_changed(prev, relayed));
             if dirty {
                 client.last_broadcast_state = Some(relayed.clone());
-                client.last_changed_tick = server_tick.max(1);
+                client.last_changed_tick = wire_tick.max(1);
             }
             compact_actors_mut.push_actor(
                 relayed,
@@ -16132,7 +16331,7 @@ impl Server {
                 .is_none_or(|prev| player_state_changed(prev, &bot.latest_state));
             if dirty {
                 bot.last_broadcast_state = Some(bot.latest_state.clone());
-                bot.last_changed_tick = server_tick.max(1);
+                bot.last_changed_tick = wire_tick.max(1);
             }
             compact_actors_mut.push_actor(
                 &bot.latest_state,
@@ -16181,7 +16380,12 @@ impl Server {
                     let mut local_sync_bytes = 0u64;
                     for client in &mut client_chunk {
                         let before_bytes = client.egress_bytes_sent;
-                        refill_client_egress_budget(client, max_egress_bps, dt_secs);
+                        let client_dt = refill_dt_for_broadcast_tick(client, now, tick_interval);
+                        refill_client_egress_budget(client, max_egress_bps, client_dt);
+                        client.active_wire_tick = wire_tick;
+                        client.active_server_time_ms = server_time_ms;
+                        client.active_tick_interval_ms = tick_interval_ms;
+                        let tx_before_veh = local_tx;
                         if has_vehicles {
                             send_compact_vehicles_for_client(
                                 client,
@@ -16197,6 +16401,8 @@ impl Server {
                                 &mut local_tx,
                             );
                         }
+                        let sent_veh = local_tx > tx_before_veh;
+                        let tx_before_act = local_tx;
                         if has_actors {
                             send_compact_snapshots_for_client(
                                 client,
@@ -16210,6 +16416,18 @@ impl Server {
                                 &mut scratch.tx_buf,
                                 &mut scratch.wire_tx_buf,
                                 &mut scratch.prio_candidates,
+                                &mut local_tx,
+                            );
+                        }
+                        if sent_veh && local_tx == tx_before_act {
+                            send_direct_relay_timing_snapshot(
+                                client,
+                                wire_tick,
+                                server_time_ms,
+                                max_egress_bps,
+                                &socket,
+                                &mut scratch.tx_buf,
+                                &mut scratch.wire_tx_buf,
                                 &mut local_tx,
                             );
                         }
@@ -16250,7 +16468,12 @@ impl Server {
             let sync_egress_bytes_total = &mut self.sync_egress_bytes_total;
             for client in self.clients.values_mut() {
                 let before_bytes = client.egress_bytes_sent;
-                refill_client_egress_budget(client, max_egress_bps, dt_secs);
+                let client_dt = refill_dt_for_broadcast_tick(client, now, tick_interval);
+                refill_client_egress_budget(client, max_egress_bps, client_dt);
+                client.active_wire_tick = wire_tick;
+                client.active_server_time_ms = server_time_ms;
+                client.active_tick_interval_ms = tick_interval_ms;
+                let tx_before_veh = *tx_packets;
                 if has_vehicles {
                     send_compact_vehicles_for_client(
                         client,
@@ -16266,6 +16489,8 @@ impl Server {
                         tx_packets,
                     );
                 }
+                let sent_veh = *tx_packets > tx_before_veh;
+                let tx_before_act = *tx_packets;
                 if has_actors {
                     send_compact_snapshots_for_client(
                         client,
@@ -16279,6 +16504,408 @@ impl Server {
                         tx_buf,
                         wire_tx_buf,
                         prio_candidates,
+                        tx_packets,
+                    );
+                }
+                if sent_veh && *tx_packets == tx_before_act {
+                    send_direct_relay_timing_snapshot(
+                        client,
+                        wire_tick,
+                        server_time_ms,
+                        max_egress_bps,
+                        socket,
+                        tx_buf,
+                        wire_tx_buf,
+                        tx_packets,
+                    );
+                }
+                *sync_egress_bytes_total = sync_egress_bytes_total
+                    .saturating_add(client.egress_bytes_sent.saturating_sub(before_bytes));
+            }
+        }
+    }
+
+    #[inline]
+    fn current_wire_tick(&self) -> u32 {
+        if (self.snapshot_tick.wrapping_sub(self.server_tick) as i32) >= 0 {
+            self.snapshot_tick
+        } else {
+            self.server_tick
+        }
+    }
+
+    #[inline]
+    fn advance_wire_tick(&mut self, now: Instant) -> u32 {
+        let slot_tick = if self.tick_interval > DIRECT_RELAY_BATCH_INTERVAL {
+            (self.elapsed_ms_u64(now) / DIRECT_RELAY_SLOT_MS) as u32
+        } else {
+            self.server_tick
+        };
+        let mut next = if (slot_tick.wrapping_sub(self.snapshot_tick) as i32) > 0 {
+            slot_tick
+        } else {
+            self.snapshot_tick.wrapping_add(1)
+        };
+        if (self.server_tick.wrapping_sub(next) as i32) > 0 {
+            next = self.server_tick;
+        }
+        self.snapshot_tick = next.max(1);
+        self.snapshot_tick
+    }
+
+    #[inline]
+    fn advance_relay_slot_cursor(&mut self, now: Instant) {
+        if now >= self.next_relay_flush {
+            let elapsed_ms = self.elapsed_ms_u64(now);
+            let next_slot_ms = (elapsed_ms / DIRECT_RELAY_SLOT_MS + 1) * DIRECT_RELAY_SLOT_MS;
+            self.next_relay_flush = self.started_at + Duration::from_millis(next_slot_ms);
+        }
+    }
+
+    #[inline]
+    fn advance_relay_slot_if_due(&mut self, now: Instant) -> bool {
+        if self.tick_interval <= DIRECT_RELAY_BATCH_INTERVAL || now < self.next_relay_flush {
+            return false;
+        }
+        self.advance_relay_slot_cursor(now);
+        true
+    }
+
+    #[inline]
+    fn has_direct_relay_work(&self) -> bool {
+        (!self.dirty_relay_players.is_empty() || !self.dirty_relay_vehicles.is_empty())
+            && !self.clients.is_empty()
+    }
+
+    fn mark_player_direct_relay_dirty(&mut self, client_id: PlayerId, now: Instant) {
+        let Some(client) = self.clients.get_mut(&client_id) else {
+            return;
+        };
+        if !client.has_state || client.relay_dirty {
+            return;
+        }
+        let changed = client
+            .last_broadcast_state
+            .as_ref()
+            .is_none_or(|prev| player_state_changed(prev, &client.latest_state));
+        if changed {
+            client.relay_dirty = true;
+            self.dirty_relay_players.push(client_id);
+            if self.relay_dirty_since.is_none() {
+                self.relay_dirty_since = Some(now);
+            }
+        }
+    }
+
+    fn mark_vehicle_direct_relay_dirty(&mut self, net_id: NetEntityId, now: Instant) {
+        let Some(veh) = self.entity_authority.vehicle(net_id) else {
+            return;
+        };
+        let changed = self
+            .last_broadcast_vehicles
+            .get(&net_id)
+            .is_none_or(|last| last.changed(veh));
+        if changed && self.dirty_relay_vehicle_set.insert(net_id) {
+            self.dirty_relay_vehicles.push(net_id);
+            if self.relay_dirty_since.is_none() {
+                self.relay_dirty_since = Some(now);
+            }
+        }
+    }
+
+    /// Forwards newly arrived player and vehicle position updates to visible observers right away
+    /// (batched at most [`DIRECT_RELAY_BATCH_INTERVAL`]) instead of waiting up to 40 ms for the
+    /// 25 Hz server tick, while preserving spatial scoping, routing buckets, LOD throttling, and
+    /// per-client egress bandwidth caps.
+    fn flush_direct_position_relays(&mut self, now: Instant) {
+        self.relay_dirty_since = None;
+        if self.clients.is_empty() {
+            self.dirty_relay_players.clear();
+            self.dirty_relay_vehicles.clear();
+            self.dirty_relay_vehicle_set.clear();
+            return;
+        }
+
+        let dirty_players = std::mem::take(&mut self.dirty_relay_players);
+        let dirty_vehicles = std::mem::take(&mut self.dirty_relay_vehicles);
+        self.dirty_relay_vehicle_set.clear();
+
+        let server_time_ms = self.elapsed_ms_u32(now);
+        let relay_ms = self.elapsed_ms_u64(now);
+        let tick_interval = self.tick_interval;
+        let tick_interval_ms = tick_interval.as_millis().max(1) as u32;
+        let wire_tick = self.advance_wire_tick(now);
+
+        // 1. Pre-encode only the newly updated vehicles.
+        let relay_vehicles_mut = Arc::make_mut(&mut self.relay_vehicles);
+        relay_vehicles_mut.clear();
+        for net_id in &dirty_vehicles {
+            let Some(stored) = self.entity_authority.vehicle(*net_id) else {
+                continue;
+            };
+            let relay_age = self
+                .vehicle_relay_stamps
+                .get(&stored.net_id)
+                .filter(|(owner, _)| *owner == stored.owner)
+                .and_then(|&(owner, client_ms)| {
+                    let timeline = &self.clients.get(&owner)?.send_timeline;
+                    relay_age_ms(timeline, client_ms, relay_ms)
+                });
+            let speed2 = |v: [f32; 3]| v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+            let synthetic_relay_stop = relay_age.is_some_and(|age| {
+                age >= americasm_proto::net_timeline::MAX_RELAY_EXTRAPOLATION_MS
+            }) && (speed2(stored.vel) >= 0.05 * 0.05
+                || speed2(stored.ang_vel) >= 0.05 * 0.05);
+            let resampled = relay_age
+                .filter(|&age| age > 0)
+                .map(|age| resample_vehicle_state(stored, age));
+            let veh = resampled.as_ref().unwrap_or(stored);
+            let bucket = self.entity_authority.bucket_of(veh.net_id);
+            let delivery = VehicleDelivery::observe_with_relay_cap(
+                &mut self.last_broadcast_vehicles,
+                veh,
+                synthetic_relay_stop,
+            );
+            if matches!(delivery, VehicleDelivery::Changed) {
+                relay_vehicles_mut.push_vehicle(veh, delivery, bucket);
+            }
+        }
+
+        // 2. Pre-encode only the newly updated players.
+        let relay_actors_mut = Arc::make_mut(&mut self.relay_actors);
+        relay_actors_mut.clear();
+        for pid in &dirty_players {
+            let Some(client) = self.clients.get_mut(pid) else {
+                continue;
+            };
+            client.relay_dirty = false;
+            if !client.has_state {
+                continue;
+            }
+            let resampled = (client.latest_state_client_ms != 0)
+                .then(|| {
+                    relay_age_ms(
+                        &client.send_timeline,
+                        client.latest_state_client_ms,
+                        relay_ms,
+                    )
+                })
+                .flatten()
+                .filter(|&age| age > 0)
+                .map(|age| resample_player_state(&client.latest_state, age));
+            let relayed = resampled.as_ref().unwrap_or(&client.latest_state);
+            let dirty = client
+                .last_broadcast_state
+                .as_ref()
+                .is_none_or(|prev| player_state_changed(prev, relayed));
+            if dirty {
+                client.last_broadcast_state = Some(relayed.clone());
+                client.last_changed_tick = wire_tick.max(1);
+                relay_actors_mut.push_actor(
+                    relayed,
+                    true,
+                    client.routing_bucket,
+                    client.last_changed_tick,
+                );
+            }
+        }
+
+        // Return drained Vecs to reuse their capacity next flush.
+        let mut reused_players = dirty_players;
+        reused_players.clear();
+        self.dirty_relay_players = reused_players;
+        let mut reused_vehicles = dirty_vehicles;
+        reused_vehicles.clear();
+        self.dirty_relay_vehicles = reused_vehicles;
+
+        let has_actors = !self.relay_actors.meta.is_empty();
+        let has_vehicles = !self.relay_vehicles.meta.is_empty();
+        if !has_actors && !has_vehicles {
+            return;
+        }
+        self.last_direct_relay_sent = Some(now);
+
+        // 3. Fan out only to observers that have at least one updated entity in scope.
+        let client_count = self.clients.len();
+        let max_egress_bps = self.config.max_egress_bytes_per_sec;
+
+        if client_count >= PARALLEL_FANOUT_THRESHOLD && self.worker_scratches.len() >= 2 {
+            let max_workers = std::thread::available_parallelism()
+                .map(std::num::NonZeroUsize::get)
+                .unwrap_or(1)
+                .min(self.worker_scratches.len())
+                .min(client_count / 16)
+                .max(2);
+            let client_chunks = self.clients.take_chunks(max_workers);
+            let active_chunks = client_chunks.len();
+            let taken_scratches: Vec<WorkerTxScratch> =
+                self.worker_scratches.drain(..active_chunks).collect();
+            let items: Vec<(Vec<ClientSlot>, WorkerTxScratch)> = client_chunks
+                .into_iter()
+                .zip(taken_scratches)
+                .collect();
+            let socket = Arc::clone(&self.socket);
+            let relay_actors = Arc::clone(&self.relay_actors);
+            let relay_vehicles = Arc::clone(&self.relay_vehicles);
+            let (results, panics) = self.fanout_pool.dispatch(
+                items,
+                move |(mut client_chunk, mut scratch)| {
+                    let mut local_tx = 0u64;
+                    let mut local_sync_bytes = 0u64;
+                    for client in &mut client_chunk {
+                        let (has_rel_vehs, has_rel_actors) = direct_relay_client_has_work(
+                            client,
+                            &relay_vehicles,
+                            &relay_actors,
+                            server_time_ms,
+                            tick_interval_ms,
+                        );
+                        if !has_rel_vehs && !has_rel_actors {
+                            continue;
+                        }
+                        let before_bytes = client.egress_bytes_sent;
+                        let dt_secs = refill_dt_for_direct_relay(client, now, tick_interval);
+                        refill_client_egress_budget(client, max_egress_bps, dt_secs);
+                        let sent_veh = if has_rel_vehs {
+                            send_direct_relay_vehicles_for_client(
+                                client,
+                                &relay_vehicles,
+                                has_rel_actors,
+                                wire_tick,
+                                server_time_ms,
+                                tick_interval_ms,
+                                max_egress_bps,
+                                dt_secs,
+                                &socket,
+                                &mut scratch.tx_buf,
+                                &mut scratch.wire_tx_buf,
+                                &mut local_tx,
+                            )
+                        } else {
+                            false
+                        };
+                        let sent_actor = if has_rel_actors {
+                            send_direct_relay_actors_for_client(
+                                client,
+                                &relay_actors,
+                                wire_tick,
+                                server_time_ms,
+                                tick_interval_ms,
+                                max_egress_bps,
+                                &socket,
+                                &mut scratch.tx_buf,
+                                &mut scratch.wire_tx_buf,
+                                &mut scratch.prio_candidates,
+                                &mut local_tx,
+                            )
+                        } else {
+                            false
+                        };
+                        if sent_veh && !sent_actor {
+                            send_direct_relay_timing_snapshot(
+                                client,
+                                wire_tick,
+                                server_time_ms,
+                                max_egress_bps,
+                                &socket,
+                                &mut scratch.tx_buf,
+                                &mut scratch.wire_tx_buf,
+                                &mut local_tx,
+                            );
+                        }
+                        local_sync_bytes = local_sync_bytes
+                            .saturating_add(client.egress_bytes_sent.saturating_sub(before_bytes));
+                    }
+                    (client_chunk, scratch, local_tx, local_sync_bytes)
+                },
+            );
+            if panics > 0 {
+                tracing::error!(panics, "direct relay fanout worker panicked");
+            }
+            let mut restored_chunks = Vec::with_capacity(active_chunks);
+            let mut sent_total = 0u64;
+            let mut sync_bytes_total = 0u64;
+            for res in results {
+                if let Some((chunk, scratch, local_tx, local_sync_bytes)) = res {
+                    restored_chunks.push(chunk);
+                    self.worker_scratches.push(scratch);
+                    sent_total = sent_total.saturating_add(local_tx);
+                    sync_bytes_total = sync_bytes_total.saturating_add(local_sync_bytes);
+                } else {
+                    self.worker_scratches.push(WorkerTxScratch::new());
+                }
+            }
+            self.clients.restore_chunks(client_count, restored_chunks);
+            self.tx_packets = self.tx_packets.saturating_add(sent_total);
+            self.sync_egress_bytes_total =
+                self.sync_egress_bytes_total.saturating_add(sync_bytes_total);
+        } else {
+            let relay_actors = &*self.relay_actors;
+            let relay_vehicles = &*self.relay_vehicles;
+            let socket = &*self.socket;
+            let tx_buf = &mut self.tx_buf;
+            let wire_tx_buf = &mut self.wire_tx_buf;
+            let prio_candidates = &mut self.scratch_prio_candidates;
+            let tx_packets = &mut self.tx_packets;
+            let sync_egress_bytes_total = &mut self.sync_egress_bytes_total;
+            for client in self.clients.values_mut() {
+                let (has_rel_vehs, has_rel_actors) = direct_relay_client_has_work(
+                    client,
+                    relay_vehicles,
+                    relay_actors,
+                    server_time_ms,
+                    tick_interval_ms,
+                );
+                if !has_rel_vehs && !has_rel_actors {
+                    continue;
+                }
+                let before_bytes = client.egress_bytes_sent;
+                let dt_secs = refill_dt_for_direct_relay(client, now, tick_interval);
+                refill_client_egress_budget(client, max_egress_bps, dt_secs);
+                let sent_veh = if has_rel_vehs {
+                    send_direct_relay_vehicles_for_client(
+                        client,
+                        relay_vehicles,
+                        has_rel_actors,
+                        wire_tick,
+                        server_time_ms,
+                        tick_interval_ms,
+                        max_egress_bps,
+                        dt_secs,
+                        socket,
+                        tx_buf,
+                        wire_tx_buf,
+                        tx_packets,
+                    )
+                } else {
+                    false
+                };
+                let sent_actor = if has_rel_actors {
+                    send_direct_relay_actors_for_client(
+                        client,
+                        relay_actors,
+                        wire_tick,
+                        server_time_ms,
+                        tick_interval_ms,
+                        max_egress_bps,
+                        socket,
+                        tx_buf,
+                        wire_tx_buf,
+                        prio_candidates,
+                        tx_packets,
+                    )
+                } else {
+                    false
+                };
+                if sent_veh && !sent_actor {
+                    send_direct_relay_timing_snapshot(
+                        client,
+                        wire_tick,
+                        server_time_ms,
+                        max_egress_bps,
+                        socket,
+                        tx_buf,
+                        wire_tx_buf,
                         tx_packets,
                     );
                 }
@@ -17895,6 +18522,7 @@ fn send_compact_snapshots_for_client(
     tx_packets: &mut u64,
 ) {
     let id = client.player_id;
+    let wire_tick = client.wire_snapshot_tick(server_tick);
     let recipient_raw = u32::from(id.raw());
     let ack = client
         .has_acked_snapshot
@@ -17924,6 +18552,18 @@ fn send_compact_snapshots_for_client(
             let tier = lod.to_interest_tier();
             let is_near = lod == LodTier::Near;
             let entry = client.peer_priority.get_or_insert_default(raw_sid);
+            if !first_sync
+                && (phase % PLAYER_MODEL_REFRESH_DIVISOR != 0)
+                && client.active_tick_interval_ms > 0
+                && entry.was_direct_relayed_within(
+                    server_time_ms,
+                    client
+                        .active_tick_interval_ms
+                        .saturating_mul(tier.tick_divisor()),
+                )
+            {
+                continue;
+            }
             let Some(prio) = entry.priority_for_tick(
                 first_sync,
                 is_dirty,
@@ -17970,7 +18610,7 @@ fn send_compact_snapshots_for_client(
                 client.seen_peers.insert(raw_sid);
             }
             if let Some(p) = client.peer_priority.get_mut(&raw_sid) {
-                p.sent(server_tick);
+                p.sent(wire_tick);
             }
         }
     };
@@ -18070,9 +18710,9 @@ fn send_compact_snapshots_for_client(
             }
             let hdr = client.reliable.next_unreliable_header();
             count_offset = if use_v3_slim_seated {
-                begin_compact_state_snapshot_v3(hdr, server_tick, server_time_ms, tx_buf)
+                begin_compact_state_snapshot_v3(hdr, wire_tick, server_time_ms, tx_buf)
             } else {
-                begin_compact_state_snapshot(hdr, server_tick, server_time_ms, tx_buf)
+                begin_compact_state_snapshot(hdr, wire_tick, server_time_ms, tx_buf)
             };
             pkt_start_idx = idx;
         } else if max_egress_bps > 0
@@ -18293,6 +18933,7 @@ fn send_compact_vehicles_for_client(
         return;
     }
     let recipient_raw = u32::from(client.player_id.raw());
+    let wire_tick = client.wire_snapshot_tick(server_tick);
     let recipient_bucket = client.routing_bucket;
     let limited = max_egress_bps > 0;
     let actor_reserve = if limited
@@ -18351,6 +18992,20 @@ fn send_compact_vehicles_for_client(
         // Phase-aligned 2 s model refresh (`60` is a multiple of 1, 2, 5, 15) guarantees recovery
         // of non-zero `vehicle.model` even if the initial unreliable `VehicleSnapshot` was dropped.
         let send_model = first_sync || (phase % VEHICLE_MODEL_REFRESH_DIVISOR == 0);
+        if !first_sync
+            && !send_model
+            && matches!(delivery, VehicleDelivery::Changed)
+            && client.active_tick_interval_ms > 0
+            && client.was_vehicle_direct_relayed_within(
+                raw_vid,
+                client.active_server_time_ms,
+                client
+                    .active_tick_interval_ms
+                    .saturating_mul(tier.tick_divisor()),
+            )
+        {
+            continue;
+        }
         let record: &[u8] = if send_model {
             let (s, e) = vehicles.near_first_spans[idx];
             &vehicles.near_first[s as usize..e as usize]
@@ -18409,7 +19064,7 @@ fn send_compact_vehicles_for_client(
                 break;
             }
             let hdr = client.reliable.next_unreliable_header();
-            count_offset = begin_compact_vehicle_snapshot(hdr, server_tick, tx_buf);
+            count_offset = begin_compact_vehicle_snapshot(hdr, wire_tick, tx_buf);
             pkt_start = idx;
         } else if limited
             && client.egress_budget_bytes - actor_reserve
@@ -18476,6 +19131,549 @@ fn send_compact_vehicles_for_client(
     if let Some(cursor) = stopped_at {
         client.vehicle_cursor = cursor;
     }
+}
+
+/// Computes elapsed refill seconds for a 25 Hz full broadcast tick, sharing the client's
+/// `last_egress_refill` watermark with any intervening direct-relay flushes so total egress
+/// refill never exceeds `max_egress_bytes_per_sec`.
+#[inline]
+fn refill_dt_for_broadcast_tick(
+    client: &mut ClientSlot,
+    now: Instant,
+    tick_interval: Duration,
+) -> f64 {
+    let dt_secs = if client.egress_refilled_by_direct_relay {
+        now.saturating_duration_since(client.last_egress_refill)
+            .min(tick_interval)
+            .as_secs_f64()
+    } else {
+        tick_interval.as_secs_f64()
+    };
+    client.last_egress_refill = now;
+    client.egress_refilled_by_direct_relay = false;
+    dt_secs
+}
+
+/// Computes elapsed refill seconds for a direct-relay flush between 25 Hz ticks.
+#[inline]
+fn refill_dt_for_direct_relay(
+    client: &mut ClientSlot,
+    now: Instant,
+    tick_interval: Duration,
+) -> f64 {
+    let dt_secs = now
+        .saturating_duration_since(client.last_egress_refill)
+        .min(tick_interval * 2)
+        .as_secs_f64();
+    client.last_egress_refill = now;
+    client.egress_refilled_by_direct_relay = true;
+    dt_secs
+}
+
+/// Minimum spacing between direct relays for an observer's LOD tier (`Near`: immediate,
+/// `Mid`: `2 * tick_interval`, `Far`: `5 * tick_interval`), preserving spatial LOD caps.
+#[inline]
+fn direct_relay_lod_min_interval_ms(lod: LodTier, tick_interval_ms: u32) -> u32 {
+    match lod {
+        LodTier::Near => 0,
+        LodTier::Mid => tick_interval_ms.saturating_mul(2),
+        LodTier::Far => tick_interval_ms.saturating_mul(5),
+        LodTier::Culled => u32::MAX,
+    }
+}
+
+/// Fast O(dirty * log(scope)) check for whether `client` has any in-scope, LOD-eligible
+/// vehicle or actor update in the current direct-relay batch.
+fn direct_relay_client_has_work(
+    client: &ClientSlot,
+    vehicles: &CompactVehicleBuffers,
+    actors: &CompactActorBuffers,
+    server_time_ms: u32,
+    tick_interval_ms: u32,
+) -> (bool, bool) {
+    let bucket = client.routing_bucket;
+    let mut has_vehs = false;
+    for &(raw_vid, _vpos, _delivery, veh_bucket) in &vehicles.meta {
+        if veh_bucket != bucket {
+            continue;
+        }
+        let Ok(scope_idx) = client
+            .scoped_vehicles
+            .binary_search_by_key(&raw_vid, |&(eid, _)| eid)
+        else {
+            continue;
+        };
+        let lod = client.scoped_vehicles[scope_idx].1;
+        let min_gap = direct_relay_lod_min_interval_ms(lod, tick_interval_ms);
+        if min_gap == 0
+            || !client.seen_vehicles.contains(raw_vid)
+            || !client.was_vehicle_direct_relayed_within(raw_vid, server_time_ms, min_gap)
+        {
+            has_vehs = true;
+            break;
+        }
+    }
+    let id = client.player_id;
+    let mut has_actors = false;
+    for &(sid, _spos, _dirty, actor_bucket, _changed, _veh_net_id) in &actors.meta {
+        if sid == id || actor_bucket != bucket {
+            continue;
+        }
+        let raw_sid = u32::from(sid.raw());
+        let Ok(scope_idx) = client
+            .scoped_actors
+            .binary_search_by_key(&raw_sid, |&(eid, _)| eid)
+        else {
+            continue;
+        };
+        let lod = client.scoped_actors[scope_idx].1;
+        let min_gap = direct_relay_lod_min_interval_ms(lod, tick_interval_ms);
+        if min_gap == 0
+            || !client.seen_peers.contains(raw_sid)
+            || client
+                .peer_priority
+                .get(&raw_sid)
+                .is_none_or(|p| !p.was_direct_relayed_within(server_time_ms, min_gap))
+        {
+            has_actors = true;
+            break;
+        }
+    }
+    (has_vehs, has_actors)
+}
+
+/// Forwards dirty in-scope vehicles for a single observer during a direct-relay flush,
+/// preserving routing buckets, spatial scoping, LOD cadence, actor egress reserve, and caps.
+#[allow(clippy::too_many_arguments)]
+fn send_direct_relay_vehicles_for_client(
+    client: &mut ClientSlot,
+    vehicles: &CompactVehicleBuffers,
+    has_relevant_actors: bool,
+    wire_tick: u32,
+    server_time_ms: u32,
+    tick_interval_ms: u32,
+    max_egress_bps: u32,
+    dt_secs: f64,
+    socket: &UdpSocket,
+    tx_buf: &mut Vec<u8>,
+    wire_tx_buf: &mut Vec<u8>,
+    tx_packets: &mut u64,
+) -> bool {
+    let total = vehicles.meta.len();
+    if total == 0 {
+        return false;
+    }
+    let recipient_bucket = client.routing_bucket;
+    let limited = max_egress_bps > 0;
+    let actor_reserve = if limited && has_relevant_actors {
+        f64::from(max_egress_bps) * dt_secs * ACTOR_EGRESS_RESERVE_SHARE
+    } else {
+        0.0
+    };
+    let overhead = (LMP2_DATA_HEADER_SIZE + LMP2_TAG_SIZE) as f64;
+    let mut count_offset = 0usize;
+    let mut pkt_count = 0usize;
+    let mut any_sent = false;
+    let mut pkt_vehs: [(u32, bool); MAX_COMPACT_VEHICLES_PER_PACKET] =
+        [(0, false); MAX_COMPACT_VEHICLES_PER_PACKET];
+    let takes_inputs = client
+        .build_info
+        .as_ref()
+        .is_some_and(BuildInfo::tolerates_unknown);
+    let mut pkt_inputs = [(0u8, VehicleInputs::default()); MAX_COMPACT_VEHICLES_PER_PACKET];
+    let mut inputs_count = 0usize;
+
+    for idx in 0..total {
+        let (raw_vid, _vpos, _delivery, veh_bucket) = vehicles.meta[idx];
+        if veh_bucket != recipient_bucket {
+            continue;
+        }
+        let Ok(scope_idx) = client
+            .scoped_vehicles
+            .binary_search_by_key(&raw_vid, |&(eid, _)| eid)
+        else {
+            continue;
+        };
+        let lod = client.scoped_vehicles[scope_idx].1;
+        let first_sync = !client.seen_vehicles.contains(raw_vid);
+        let min_gap = direct_relay_lod_min_interval_ms(lod, tick_interval_ms);
+        if !first_sync
+            && min_gap > 0
+            && client.was_vehicle_direct_relayed_within(raw_vid, server_time_ms, min_gap)
+        {
+            continue;
+        }
+        let is_near = lod == LodTier::Near;
+        let record: &[u8] = if first_sync {
+            let (s, e) = vehicles.near_first_spans[idx];
+            &vehicles.near_first[s as usize..e as usize]
+        } else if is_near {
+            let (s, e) = vehicles.near_steady_spans[idx];
+            &vehicles.near_steady[s as usize..e as usize]
+        } else {
+            let (s, e) = vehicles.far_steady_spans[idx];
+            &vehicles.far_steady[s as usize..e as usize]
+        };
+        let inputs = vehicles.inputs[idx].filter(|_| takes_inputs && is_near);
+        let new_inputs = usize::from(inputs.is_some());
+
+        if pkt_count > 0
+            && (pkt_count >= MAX_COMPACT_VEHICLES_PER_PACKET
+                || tx_buf.len() + record.len() + vehicle_inputs_ext_len(inputs_count + new_inputs)
+                    > MAX_PACKET_SIZE)
+        {
+            append_vehicle_inputs_ext(&pkt_inputs[..inputs_count], tx_buf);
+            inputs_count = 0;
+            let wire_cost = tx_buf.len() as f64 + overhead;
+            if limited && client.egress_budget_bytes - actor_reserve < wire_cost {
+                pkt_count = 0;
+                break;
+            }
+            if !flush_compact_packet(
+                client,
+                socket,
+                tx_buf,
+                wire_tx_buf,
+                tx_packets,
+                count_offset,
+                pkt_count,
+                overhead,
+            ) {
+                pkt_count = 0;
+                break;
+            }
+            for &(vid, was_first) in &pkt_vehs[..pkt_count] {
+                if was_first {
+                    client.seen_vehicles.insert(vid);
+                }
+                client.note_vehicle_direct_relay_sent(vid, server_time_ms);
+            }
+            any_sent = true;
+            pkt_count = 0;
+        }
+
+        if pkt_count == 0 {
+            let ext_len = vehicle_inputs_ext_len(new_inputs);
+            let min_pkt_cost = (PACKET_HEADER_SIZE + 6 + record.len() + ext_len) as f64 + overhead;
+            if limited && client.egress_budget_bytes - actor_reserve < min_pkt_cost {
+                break;
+            }
+            let hdr = client.reliable.next_unreliable_header();
+            count_offset = begin_compact_vehicle_snapshot(hdr, wire_tick, tx_buf);
+        } else if limited
+            && client.egress_budget_bytes - actor_reserve
+                < (tx_buf.len() + record.len() + vehicle_inputs_ext_len(inputs_count + new_inputs))
+                    as f64
+                    + overhead
+        {
+            append_vehicle_inputs_ext(&pkt_inputs[..inputs_count], tx_buf);
+            let sent = flush_compact_packet(
+                client,
+                socket,
+                tx_buf,
+                wire_tx_buf,
+                tx_packets,
+                count_offset,
+                pkt_count,
+                overhead,
+            );
+            if sent {
+                for &(vid, was_first) in &pkt_vehs[..pkt_count] {
+                    if was_first {
+                        client.seen_vehicles.insert(vid);
+                    }
+                    client.note_vehicle_direct_relay_sent(vid, server_time_ms);
+                }
+                any_sent = true;
+            }
+            pkt_count = 0;
+            break;
+        }
+        if let Some(inputs) = inputs {
+            pkt_inputs[inputs_count] = (pkt_count as u8, inputs);
+            inputs_count += 1;
+        }
+        pkt_vehs[pkt_count] = (raw_vid, first_sync);
+        tx_buf.extend_from_slice(record);
+        pkt_count += 1;
+    }
+
+    if pkt_count > 0 {
+        append_vehicle_inputs_ext(&pkt_inputs[..inputs_count], tx_buf);
+        let wire_cost = tx_buf.len() as f64 + overhead;
+        if (!limited || client.egress_budget_bytes - actor_reserve >= wire_cost)
+            && flush_compact_packet(
+                client,
+                socket,
+                tx_buf,
+                wire_tx_buf,
+                tx_packets,
+                count_offset,
+                pkt_count,
+                overhead,
+            )
+        {
+            for &(vid, was_first) in &pkt_vehs[..pkt_count] {
+                if was_first {
+                    client.seen_vehicles.insert(vid);
+                }
+                client.note_vehicle_direct_relay_sent(vid, server_time_ms);
+            }
+            any_sent = true;
+        }
+    }
+    any_sent
+}
+
+/// Forwards dirty in-scope players for a single observer during a direct-relay flush,
+/// preserving routing buckets, spatial scoping, LOD priority ordering, V3 slim seated hydration,
+/// and per-client egress bandwidth caps.
+#[allow(clippy::too_many_arguments)]
+fn send_direct_relay_actors_for_client(
+    client: &mut ClientSlot,
+    actors: &CompactActorBuffers,
+    wire_tick: u32,
+    server_time_ms: u32,
+    tick_interval_ms: u32,
+    max_egress_bps: u32,
+    socket: &UdpSocket,
+    tx_buf: &mut Vec<u8>,
+    wire_tx_buf: &mut Vec<u8>,
+    candidates: &mut Vec<(usize, u32, f32, bool, bool)>,
+    tx_packets: &mut u64,
+) -> bool {
+    let id = client.player_id;
+    let recipient_bucket = client.routing_bucket;
+
+    candidates.clear();
+    for (idx, &(sid, _spos, _is_dirty, actor_bucket, _actor_changed_tick, _veh_net_id)) in
+        actors.meta.iter().enumerate()
+    {
+        if sid == id || actor_bucket != recipient_bucket {
+            continue;
+        }
+        let raw_sid = u32::from(sid.raw());
+        let Ok(scope_idx) = client
+            .scoped_actors
+            .binary_search_by_key(&raw_sid, |&(eid, _)| eid)
+        else {
+            continue;
+        };
+        let lod = client.scoped_actors[scope_idx].1;
+        let first_sync = !client.seen_peers.contains(raw_sid);
+        let min_gap = direct_relay_lod_min_interval_ms(lod, tick_interval_ms);
+        let entry = client.peer_priority.get_or_insert_default(raw_sid);
+        if !first_sync
+            && min_gap > 0
+            && entry.was_direct_relayed_within(server_time_ms, min_gap)
+        {
+            continue;
+        }
+        let is_near = lod == LodTier::Near;
+        let base_prio = if first_sync {
+            1000.0
+        } else {
+            match lod {
+                LodTier::Near => 12.0,
+                LodTier::Mid => 5.0,
+                LodTier::Far => 2.0,
+                LodTier::Culled => 0.0,
+            }
+        };
+        let prio = (entry.priority + base_prio).min(10_000.0);
+        candidates.push((idx, raw_sid, prio, first_sync, is_near));
+    }
+
+    if candidates.is_empty() {
+        return false;
+    }
+
+    if max_egress_bps > 0 && candidates.len() > 1 {
+        let budget = client.egress_budget_bytes.max(0.0) as usize;
+        let sendable = budget / actors.min_record_len.max(1) + 1;
+        sort_snapshot_candidates(candidates, actors.meta.len(), client.actor_cursor, sendable);
+    }
+
+    let use_v3_slim_seated = client.uses_scoped_state_bags()
+        && !candidates
+            .iter()
+            .any(|&(idx, _, _, first_sync, _)| actors.meta[idx].5.is_valid() && first_sync)
+        && candidates.iter().all(|&(idx, ..)| {
+            let vid = actors.meta[idx].5;
+            if !vid.is_valid() {
+                return true;
+            }
+            let in_scope = client
+                .scoped_vehicles
+                .binary_search_by_key(&vid.raw(), |&(eid, _)| eid)
+                .is_ok();
+            let delivered = client.seen_vehicles.contains(vid.raw())
+                && (!client.uses_entity_spawn_ack()
+                    || !client.spawn_ack_ever_received
+                    || client.spawned_entities.contains(&vid));
+            in_scope && delivered
+        });
+
+    let mut count_offset = 0usize;
+    let mut pkt_count = 0usize;
+    let mut any_sent = false;
+    let overhead = (LMP2_DATA_HEADER_SIZE + LMP2_TAG_SIZE) as f64;
+    let mut budget_exhausted = false;
+    let mut pkt_peers: [(u32, bool, u32); MAX_COMPACT_STATES_PER_PACKET] =
+        [(0, false, 0); MAX_COMPACT_STATES_PER_PACKET];
+
+    let commit_sent_peers = |client: &mut ClientSlot, sent: &[(u32, bool, u32)]| {
+        client.has_direct_relay_history = true;
+        for &(raw_sid, first_sync, changed_tick) in sent {
+            if first_sync {
+                client.seen_peers.insert(raw_sid);
+            }
+            let p = client.peer_priority.get_or_insert_default(raw_sid);
+            p.note_direct_relay_sent(wire_tick, changed_tick, server_time_ms);
+        }
+    };
+
+    for &(idx, raw_sid, _prio, first_sync, is_near) in candidates.iter() {
+        let changed_tick = actors.meta[idx].4;
+        let record: &[u8] = if use_v3_slim_seated {
+            if first_sync {
+                let (s, e) = actors.near_first_slim_spans[idx];
+                &actors.near_first_slim[s as usize..e as usize]
+            } else if is_near {
+                let (s, e) = actors.near_steady_slim_spans[idx];
+                &actors.near_steady_slim[s as usize..e as usize]
+            } else {
+                let (s, e) = actors.far_steady_slim_spans[idx];
+                &actors.far_steady_slim[s as usize..e as usize]
+            }
+        } else if first_sync {
+            let (s, e) = actors.near_first_spans[idx];
+            &actors.near_first[s as usize..e as usize]
+        } else if is_near {
+            let (s, e) = actors.near_steady_spans[idx];
+            &actors.near_steady[s as usize..e as usize]
+        } else {
+            let (s, e) = actors.far_steady_spans[idx];
+            &actors.far_steady[s as usize..e as usize]
+        };
+
+        if pkt_count > 0
+            && (pkt_count >= MAX_COMPACT_STATES_PER_PACKET
+                || tx_buf.len() + record.len() > MAX_PACKET_SIZE)
+        {
+            let wire_cost = tx_buf.len() as f64 + overhead;
+            if max_egress_bps > 0 && client.egress_budget_bytes < wire_cost {
+                budget_exhausted = true;
+                break;
+            }
+            if !flush_compact_packet(
+                client,
+                socket,
+                tx_buf,
+                wire_tx_buf,
+                tx_packets,
+                count_offset,
+                pkt_count,
+                overhead,
+            ) {
+                budget_exhausted = true;
+                break;
+            }
+            commit_sent_peers(client, &pkt_peers[..pkt_count]);
+            any_sent = true;
+            pkt_count = 0;
+        }
+
+        if pkt_count == 0 {
+            let min_pkt_cost = (PACKET_HEADER_SIZE + 9 + record.len()) as f64 + overhead;
+            if max_egress_bps > 0 && client.egress_budget_bytes < min_pkt_cost {
+                budget_exhausted = true;
+                break;
+            }
+            let hdr = client.reliable.next_unreliable_header();
+            count_offset = if use_v3_slim_seated {
+                begin_compact_state_snapshot_v3(hdr, wire_tick, server_time_ms, tx_buf)
+            } else {
+                begin_compact_state_snapshot(hdr, wire_tick, server_time_ms, tx_buf)
+            };
+        } else if max_egress_bps > 0
+            && client.egress_budget_bytes < (tx_buf.len() + record.len()) as f64 + overhead
+        {
+            if flush_compact_packet(
+                client,
+                socket,
+                tx_buf,
+                wire_tx_buf,
+                tx_packets,
+                count_offset,
+                pkt_count,
+                overhead,
+            ) {
+                commit_sent_peers(client, &pkt_peers[..pkt_count]);
+                any_sent = true;
+            }
+            pkt_count = 0;
+            budget_exhausted = true;
+            break;
+        }
+
+        pkt_peers[pkt_count] = (raw_sid, first_sync, changed_tick);
+        tx_buf.extend_from_slice(record);
+        pkt_count += 1;
+    }
+
+    if pkt_count > 0 && !budget_exhausted {
+        let wire_cost = tx_buf.len() as f64 + overhead;
+        if (max_egress_bps == 0 || client.egress_budget_bytes >= wire_cost)
+            && flush_compact_packet(
+                client,
+                socket,
+                tx_buf,
+                wire_tx_buf,
+                tx_packets,
+                count_offset,
+                pkt_count,
+                overhead,
+            )
+        {
+            commit_sent_peers(client, &pkt_peers[..pkt_count]);
+            any_sent = true;
+        }
+    }
+    any_sent
+}
+
+/// Emits a zero-actor `StateSnapshot` carrying `(wire_tick, server_time_ms)` whenever a direct
+/// relay flush delivers a `VehicleSnapshot` without any accompanying actor snapshot, so the
+/// observer's `record_tick_time` always stamps the vehicle with the exact server millisecond.
+#[allow(clippy::too_many_arguments)]
+fn send_direct_relay_timing_snapshot(
+    client: &mut ClientSlot,
+    wire_tick: u32,
+    server_time_ms: u32,
+    max_egress_bps: u32,
+    socket: &UdpSocket,
+    tx_buf: &mut Vec<u8>,
+    wire_tx_buf: &mut Vec<u8>,
+    tx_packets: &mut u64,
+) {
+    let overhead = (LMP2_DATA_HEADER_SIZE + LMP2_TAG_SIZE) as f64;
+    let min_pkt_cost = (PACKET_HEADER_SIZE + 9) as f64 + overhead;
+    if max_egress_bps > 0 && client.egress_budget_bytes < min_pkt_cost {
+        return;
+    }
+    let hdr = client.reliable.next_unreliable_header();
+    let count_offset = begin_compact_state_snapshot(hdr, wire_tick, server_time_ms, tx_buf);
+    let _ = flush_compact_packet(
+        client,
+        socket,
+        tx_buf,
+        wire_tx_buf,
+        tx_packets,
+        count_offset,
+        0,
+        overhead,
+    );
 }
 
 /// Encrypts `plain_tx_buf` with `cipher` into `wire_tx_buf` and transmits it over `socket`.

@@ -584,12 +584,16 @@ pub struct ClientTransport {
     first_unreliable_seq: u32,
     seen_unreliable_seq: u32,
     seen_unreliable_bits: u64,
-    /// A loss may have swallowed the start of the next sparse player batch,
-    /// even if the first packet after the gap carries vehicle state.
+    /// A loss before entering `Connected` may have swallowed the start of the next snapshot batch.
     gap_before_snapshot: bool,
     pending_snapshot_tick: Option<u32>,
     pending_snapshot_seen: BTreeSet<PlayerId>,
     pending_snapshot_had_gap: bool,
+    /// Lowest unreliable seq that must be present in `seen_unreliable_bits` before sealing
+    /// `pending_snapshot_tick` (distinguishes genuine packet loss from jitter reordering).
+    pending_snapshot_check_from: u32,
+    /// Highest unreliable seq observed on a `StateSnapshot` packet so far.
+    last_snapshot_seq: u32,
     last_server_time_u32: Option<u32>,
     server_time_epoch_ms: u64,
     latest_server_time_ms: Option<u64>,
@@ -701,6 +705,8 @@ impl ClientTransport {
             pending_snapshot_tick: None,
             pending_snapshot_seen: BTreeSet::new(),
             pending_snapshot_had_gap: false,
+            pending_snapshot_check_from: 0,
+            last_snapshot_seq: 0,
             last_server_time_u32: None,
             server_time_epoch_ms: 0,
             latest_server_time_ms: None,
@@ -1017,6 +1023,8 @@ impl ClientTransport {
         self.pending_snapshot_tick = None;
         self.pending_snapshot_seen.clear();
         self.pending_snapshot_had_gap = false;
+        self.pending_snapshot_check_from = 0;
+        self.last_snapshot_seq = 0;
         self.last_server_time_u32 = None;
         self.server_time_epoch_ms = 0;
         self.latest_server_time_ms = None;
@@ -2469,18 +2477,15 @@ impl ClientTransport {
         }
 
         let mut forward = false;
-        if matches!(pkt.payload, PacketPayload::Unreliable(_)) {
+        let unreliable_seq = if matches!(pkt.payload, PacketPayload::Unreliable(_)) {
             let seq = pkt.header.seq;
             let prev = self.seen_unreliable_seq;
             forward = seq != 0 && (prev == 0 || (seq.wrapping_sub(prev) as i32) > 0);
-            if forward && seq != prev.wrapping_add(1).max(1) {
-                // With no chunk count on the wire, either side of a sequence
-                // gap can be incomplete. Never use such a tick as a delta base.
-                self.pending_snapshot_had_gap = true;
-                self.gap_before_snapshot = true;
-            }
             self.note_unreliable_rx(seq);
-        }
+            seq
+        } else {
+            0
+        };
 
         match pkt.payload {
             // A Disconnect (already AEAD-authenticated) ends the session at once, even when it
@@ -2521,10 +2526,25 @@ impl ClientTransport {
                         .pending_snapshot_tick
                         .unwrap_or(self.last_rx_snapshot_tick);
                     if prev == 0 || (server_tick.wrapping_sub(prev) as i32) > 0 {
-                        self.finish_snapshot_batch();
+                        self.finish_snapshot_batch_at(unreliable_seq);
                         self.pending_snapshot_tick = Some(server_tick);
                         self.pending_snapshot_had_gap = gap;
+                        self.pending_snapshot_check_from = if self.last_snapshot_seq != 0 {
+                            self.last_snapshot_seq.wrapping_add(1).max(1)
+                        } else if self.first_unreliable_seq > 1
+                            && self.first_unreliable_seq <= 64
+                        {
+                            1
+                        } else {
+                            unreliable_seq
+                        };
                     }
+                }
+                if unreliable_seq != 0
+                    && (self.last_snapshot_seq == 0
+                        || (unreliable_seq.wrapping_sub(self.last_snapshot_seq) as i32) > 0)
+                {
+                    self.last_snapshot_seq = unreliable_seq;
                 }
 
                 let count = states.len();
@@ -2597,7 +2617,7 @@ impl ClientTransport {
                     && !self.pending_snapshot_seen.is_empty()
                     && self.pending_snapshot_seen.len() == self.remote_players.len()
                 {
-                    self.finish_snapshot_batch();
+                    self.finish_snapshot_batch_complete();
                 }
 
                 events.push(ClientEvent::SnapshotReceived { server_tick, count });
@@ -2610,8 +2630,11 @@ impl ClientTransport {
                 let _ = self.unwrap_server_time_ms(server_time_ms, now_ms);
                 // Keepalives are issued between complete snapshot broadcasts.
                 if forward {
-                    self.finish_snapshot_batch();
+                    self.finish_snapshot_batch_at(unreliable_seq);
                     self.gap_before_snapshot = false;
+                    if unreliable_seq != 0 {
+                        self.last_snapshot_seq = unreliable_seq;
+                    }
                 }
                 let sample = self.elapsed_ms_u32(now).saturating_sub(client_time_ms);
                 self.record_rtt_ms(sample);
@@ -3395,7 +3418,49 @@ impl ClientTransport {
                 .is_some_and(|&last| (tick.wrapping_sub(last) as i32) <= 0)
     }
 
-    fn finish_snapshot_batch(&mut self) {
+    fn unreliable_seq_seen(&self, seq: u32) -> bool {
+        if self.seen_unreliable_seq == 0 || seq == 0 {
+            return false;
+        }
+        let delta = self.seen_unreliable_seq.wrapping_sub(seq) as i32;
+        (0..64).contains(&delta) && (self.seen_unreliable_bits & (1u64 << (delta as u32))) != 0
+    }
+
+    fn all_unreliable_seqs_received(&self, from_seq: u32, to_exclusive: u32) -> bool {
+        if from_seq == 0 || to_exclusive == 0 {
+            return true;
+        }
+        let count = to_exclusive.wrapping_sub(from_seq) as i32;
+        if count <= 0 {
+            return true;
+        }
+        if count > 64 {
+            return false;
+        }
+        let mut seq = from_seq;
+        for _ in 0..count {
+            if !self.unreliable_seq_seen(seq) {
+                return false;
+            }
+            seq = seq.wrapping_add(1).max(1);
+        }
+        true
+    }
+
+    fn finish_snapshot_batch_at(&mut self, sealing_seq: u32) {
+        let check_from = self.pending_snapshot_check_from;
+        self.pending_snapshot_check_from = 0;
+        if let Some(tick) = self.pending_snapshot_tick.take()
+            && !self.pending_snapshot_had_gap
+            && self.all_unreliable_seqs_received(check_from, sealing_seq)
+        {
+            self.promote_acked_snapshot_tick(tick);
+        }
+        self.pending_snapshot_seen.clear();
+    }
+
+    fn finish_snapshot_batch_complete(&mut self) {
+        self.pending_snapshot_check_from = 0;
         if let Some(tick) = self.pending_snapshot_tick.take()
             && !self.pending_snapshot_had_gap
         {
@@ -3493,10 +3558,16 @@ impl ClientTransport {
     }
 
     /// Server time (ms) at which `tick` was broadcast: exact when a player snapshot of the same
-    /// tick arrived, otherwise projected from the nearest known tick at the nominal rate.
+    /// tick arrived, otherwise interpolated between bracketing ticks or projected from the nearest
+    /// known tick using the observed tick spacing (falling back to the nominal tick rate when fewer
+    /// than two recent ticks are known).
     fn server_ms_for_tick(&self, tick: u32, fallback_ms: u64) -> u64 {
-        let interval = self.snapshot_interval_ms() as i64;
+        let nominal_interval = self.snapshot_interval_ms() as f64;
         let mut best: Option<(i64, u64)> = None;
+        let mut lo: Option<(i64, u64)> = None;
+        let mut hi: Option<(i64, u64)> = None;
+        let mut oldest: Option<(i64, u64)> = None;
+        let mut newest: Option<(i64, u64)> = None;
         for &(t, ms) in self.tick_times.iter().flatten() {
             let d = tick.wrapping_sub(t) as i32 as i64;
             if d == 0 {
@@ -3505,11 +3576,39 @@ impl ClientTransport {
             if best.is_none_or(|(bd, _)| d.abs() < bd.abs()) {
                 best = Some((d, ms));
             }
+            if d > 0 && lo.is_none_or(|(ld, _)| d < ld) {
+                lo = Some((d, ms));
+            }
+            if d < 0 && hi.is_none_or(|(hd, _)| d > hd) {
+                hi = Some((d, ms));
+            }
+            if oldest.is_none_or(|(od, _)| d > od) {
+                oldest = Some((d, ms));
+            }
+            if newest.is_none_or(|(nd, _)| d < nd) {
+                newest = Some((d, ms));
+            }
         }
+        if let (Some((d_lo, ms_lo)), Some((d_hi, ms_hi))) = (lo, hi) {
+            let span_ticks = d_lo - d_hi;
+            if span_ticks > 0 && ms_hi >= ms_lo {
+                let frac = d_lo as f64 / span_ticks as f64;
+                return ms_lo + ((ms_hi - ms_lo) as f64 * frac).round() as u64;
+            }
+        }
+        let step_ms = match (oldest, newest) {
+            (Some((d_old, ms_old)), Some((d_new, ms_new))) if d_old > d_new && ms_new > ms_old => {
+                let observed = (ms_new - ms_old) as f64 / (d_old - d_new) as f64;
+                observed.clamp(1.0, nominal_interval.max(1.0) * 2.0)
+            }
+            _ => nominal_interval,
+        };
         match best {
-            Some((d, ms)) if d.abs() <= 250 => (ms as i64 + d * interval).max(0) as u64,
+            Some((d, ms)) if d.abs() <= 250 => {
+                (ms as f64 + d as f64 * step_ms).round().max(0.0) as u64
+            }
             Some((d, ms)) if d.abs() <= 10_000 && fallback_ms > 0 => {
-                let projected = (ms as i64 + d * interval).max(0) as u64;
+                let projected = (ms as f64 + d as f64 * step_ms).round().max(0.0) as u64;
                 if projected.abs_diff(fallback_ms) <= 500 {
                     projected
                 } else {
@@ -3654,6 +3753,8 @@ impl ClientTransport {
         self.pending_snapshot_tick = None;
         self.pending_snapshot_seen.clear();
         self.pending_snapshot_had_gap = false;
+        self.pending_snapshot_check_from = 0;
+        self.last_snapshot_seq = 0;
         self.last_server_time_u32 = None;
         self.server_time_epoch_ms = 0;
         self.latest_server_time_ms = None;
@@ -4972,6 +5073,50 @@ mod tests {
         );
         assert_eq!(c.vehicle_server_time_ms(id), Some(4060));
         assert_eq!(c.vehicle_last_seen[&id].received, now);
+    }
+
+    #[test]
+    fn t023_vehicle_time_tracks_10ms_direct_relay_tick_slope_and_brackets() {
+        let mut c = connected_client_with_peers(&[2]);
+        c.server_info.tick_rate_hz = 25;
+        let id = NetEntityId(19);
+        let now = Instant::now();
+        // Server advertises 25 Hz nominal tick rate but publishes on a 10 ms direct-relay grid.
+        c.handle_packet(timed_rider(400, 4000), now, 4000, &mut Vec::new());
+        c.handle_packet(timed_rider(401, 4010), now, 4010, &mut Vec::new());
+        c.handle_packet(timed_rider(404, 4040), now, 4040, &mut Vec::new());
+        // Unbracketed future vehicle tick 405 must project at observed 10 ms/tick (4050), not 4080.
+        c.handle_packet(timed_car(405, 10.0), now, 4050, &mut Vec::new());
+        assert_eq!(c.vehicle_server_time_ms(id), Some(4050));
+        // Strictly bracketed tick 402 (between 401@4010 and 404@4040) interpolates to exact 4020.
+        assert_eq!(c.server_ms_for_tick(402, 4050), 4020);
+    }
+
+    #[test]
+    fn t023_reordered_packet_without_loss_still_acks_snapshot_tick() {
+        let now = Instant::now();
+        let mut client = connected_client_with_peers(&[2, 3, 4]);
+        let mut events = Vec::new();
+        let chunk = |seq, tick, id| {
+            let mut packet = seat_peer_packet(tick, id, tick, -1);
+            packet.header.seq = seq;
+            packet
+        };
+        // Tick 1 complete (seq 1, 2, 3) -> ack advances to 1.
+        for (seq, id) in [(1, 2), (2, 3), (3, 4)] {
+            client.handle_packet(chunk(seq, 1, id), now, 100, &mut events);
+        }
+        assert_eq!(client.last_rx_snapshot_tick(), 1);
+        // Tick 2: StateSnapshot (seq 5) arrives BEFORE VehicleSnapshot (seq 4) due to WAN jitter,
+        // then seq 4 arrives, then Tick 3 (seq 6) seals Tick 2 with zero lost packets -> acks 2.
+        client.handle_packet(chunk(5, 2, 2), now, 110, &mut events);
+        client.handle_packet(vehicle_update(4, vec![]), now, 112, &mut events);
+        client.handle_packet(chunk(6, 3, 3), now, 120, &mut events);
+        assert_eq!(
+            client.last_rx_snapshot_tick(),
+            2,
+            "jitter-reordered packets with zero loss must still promote snapshot ACKs"
+        );
     }
 
     #[test]
