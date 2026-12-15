@@ -169,6 +169,7 @@ The `[story]` section of `server.toml` decides which of the game's story and sin
 | `disable_native_weapon_wheel` | `false` | `true` hides the game's weapon and gear wheel so your own script can use the key |
 | `disable_native_radio_panel` | `false` | `true` hides the game's radio panel in cars (stations, lights, trunk, locks) |
 | `disable_native_phone` | `false` | `true` hides the game's phone |
+| `disable_open_interiors` | `false` | `true` keeps story-locked interiors and doors (motel rooms and the like) locked |
 | `disable_cutscenes`, `disable_character_switch`, `disable_story_phone_sms`, `disable_sp_story_hud` and the rest | see the panel | The panel's world policy lists all 27 |
 
 A typo or a value other than `true` or `false` stops the server at start with the line to fix.

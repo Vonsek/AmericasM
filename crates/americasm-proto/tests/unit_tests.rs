@@ -581,6 +581,7 @@ fn sp_disable_switches_defaults_and_full_matrix_roundtrip() {
             disable_native_weapon_wheel: true,
             disable_native_radio_panel: false,
             disable_native_phone: true,
+            disable_open_interiors: true,
         },
         ..MpConfig::default()
     };

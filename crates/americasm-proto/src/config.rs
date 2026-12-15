@@ -76,7 +76,8 @@ impl SpDisableSwitches {
              disable_focus_mode = {}\n\
              disable_native_weapon_wheel = {}\n\
              disable_native_radio_panel = {}\n\
-             disable_native_phone = {}\n",
+             disable_native_phone = {}\n\
+             disable_open_interiors = {}\n",
             self.disable_story_missions,
             self.disable_cutscenes,
             self.disable_intro_prologue,
@@ -104,6 +105,7 @@ impl SpDisableSwitches {
             self.disable_native_weapon_wheel,
             self.disable_native_radio_panel,
             self.disable_native_phone,
+            self.disable_open_interiors,
         )
     }
 }
@@ -232,7 +234,8 @@ impl MpConfig {
                 | "disable_focus_mode"
                 | "disable_native_weapon_wheel"
                 | "disable_native_radio_panel"
-                | "disable_native_phone" => {
+                | "disable_native_phone"
+                | "disable_open_interiors" => {
                     if let Some(b) = parse_bool(val) {
                         cfg.switches.set(&key, b);
                     }

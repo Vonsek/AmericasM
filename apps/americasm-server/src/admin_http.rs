@@ -155,6 +155,7 @@ pub struct SwitchesPatch {
     pub disable_native_weapon_wheel: Option<bool>,
     pub disable_native_radio_panel: Option<bool>,
     pub disable_native_phone: Option<bool>,
+    pub disable_open_interiors: Option<bool>,
 }
 
 impl SwitchesPatch {
@@ -198,6 +199,7 @@ impl SwitchesPatch {
         apply_field!(disable_native_weapon_wheel);
         apply_field!(disable_native_radio_panel);
         apply_field!(disable_native_phone);
+        apply_field!(disable_open_interiors);
         changed
     }
 
@@ -3701,6 +3703,14 @@ fn switches_patch_digest_hex(p: &SwitchesPatch) -> String {
             Some(true) => 2u8,
         }]);
     }
+    // Switches added later only count when set, so digests of older patches stay the same.
+    let later: [(&str, Option<bool>); 1] = [("disable_open_interiors", p.disable_open_interiors)];
+    for (k, v) in later {
+        if let Some(v) = v {
+            h.update(k.as_bytes());
+            h.update(&[if v { 2u8 } else { 1u8 }]);
+        }
+    }
     h.finalize().to_hex().to_string()
 }
 
@@ -4983,6 +4993,7 @@ fn parse_switches_patch(json: &str) -> SwitchesPatch {
         disable_native_weapon_wheel: parse_json_bool(json, "disable_native_weapon_wheel"),
         disable_native_radio_panel: parse_json_bool(json, "disable_native_radio_panel"),
         disable_native_phone: parse_json_bool(json, "disable_native_phone"),
+        disable_open_interiors: parse_json_bool(json, "disable_open_interiors"),
     }
 }
 

@@ -457,6 +457,9 @@ disable_focus_mode = false
 disable_native_weapon_wheel = false
 disable_native_radio_panel = false
 disable_native_phone = false
+# Story-locked interiors and doors (motel rooms and the like) are open by default.
+# Set to true to keep them locked, for example when a script handles doors itself.
+disable_open_interiors = false
 # Every other switch from the admin panel's world policy can go here too, for example:
 # disable_cutscenes = true
 # disable_character_switch = true

@@ -1556,6 +1556,7 @@ impl WebPanelServer {
             "disable_native_weapon_wheel",
             "disable_native_radio_panel",
             "disable_native_phone",
+            "disable_open_interiors",
         ];
 
         let mut pairs = Vec::new();

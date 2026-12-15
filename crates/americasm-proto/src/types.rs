@@ -309,6 +309,8 @@ pub struct SpDisableSwitches {
     pub disable_native_radio_panel: bool,
     /// Hides the game's phone.
     pub disable_native_phone: bool,
+    /// Keeps story-locked interiors and doors locked (by default they are open in multiplayer).
+    pub disable_open_interiors: bool,
 }
 
 impl Default for SpDisableSwitches {
@@ -341,6 +343,7 @@ impl Default for SpDisableSwitches {
             disable_native_weapon_wheel: false,
             disable_native_radio_panel: false,
             disable_native_phone: false,
+            disable_open_interiors: false,
         }
     }
 }
@@ -375,7 +378,8 @@ macro_rules! sp_switch_fields {
             disable_focus_mode,
             disable_native_weapon_wheel,
             disable_native_radio_panel,
-            disable_native_phone
+            disable_native_phone,
+            disable_open_interiors
         )
     };
 }
