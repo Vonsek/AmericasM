@@ -12,9 +12,16 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 pub(crate) mod local_state;
+pub mod peer_render_clock;
 pub(crate) mod remote_ped;
 pub(crate) mod sp_suppression;
 pub(crate) mod vehicle_seats;
+
+pub use self::peer_render_clock::{
+    PEER_DELAY_FALL_RATE, PEER_DELAY_MARGIN_MS, PEER_DELAY_MAX_MS, PEER_DELAY_MIN_MS,
+    PEER_DELAY_RISE_RATE, PEER_LATENESS_WINDOW, PEER_LOCAL_HITCH_IGNORE_MS, PEER_RENDER_SNAP_MS,
+    PEER_TIMELINE_RESET_MS, PeerRenderClock, PeerRenderDelayStats, PerPlayerRenderClocks,
+};
 
 pub use self::local_state::{
     Comp46InteractionState, Comp46Target, Comp46TargetPtr, Comp47SeatState, Comp47VehiclePtr,
@@ -2375,7 +2382,7 @@ impl VehicleInterpBuffer {
         self.source_tick = Some(tick);
     }
 
-    fn sample_motion(
+    pub fn sample_motion(
         &mut self,
         epoch: Instant,
         earlier: &[VehicleMotion],
@@ -3253,6 +3260,8 @@ pub struct StandaloneWorldSync {
     /// Remote vehicles on the server timeline: render time, per-vehicle snapshot stamps and the
     /// snapshot interval, refreshed every frame by [`set_vehicle_timeline`](Self::set_vehicle_timeline).
     veh_timeline: VehicleTimeline,
+    /// Per-player adaptive smoothing delay and monotonic render clock (`Sync #11` / `T-024`).
+    peer_render_clocks: PerPlayerRenderClocks,
     /// Latest measured transport round-trip time in ms (for RTT-adaptive driver-exit grace).
     last_rtt_ms: u32,
     feel: WorldSyncFeelStats,
@@ -3411,6 +3420,90 @@ impl StandaloneWorldSync {
     /// Smoothness / cost counters since the last call.
     pub fn take_feel_stats(&mut self) -> WorldSyncFeelStats {
         std::mem::take(&mut self.feel)
+    }
+
+    /// Read-only access to the per-player adaptive render clocks (`Sync #11` / `T-024`).
+    pub fn peer_render_clocks(&self) -> &PerPlayerRenderClocks {
+        &self.peer_render_clocks
+    }
+
+    /// Mutable access to the per-player adaptive render clocks (`Sync #11` / `T-024`).
+    pub fn peer_render_clocks_mut(&mut self) -> &mut PerPlayerRenderClocks {
+        &mut self.peer_render_clocks
+    }
+
+    /// Takes and resets interpolation counters accumulated while sampling per-player render clocks.
+    pub fn take_peer_interp_stats(&mut self) -> americasm_proto::InterpStats {
+        self.peer_render_clocks.take_interp_stats()
+    }
+
+    /// Resolves the server render timestamp (`ms`) for `st` from the per-player render clocks
+    /// (driver -> owner -> seated remote occupant -> shared fallback `veh_timeline.render_ms`),
+    /// keeping every vehicle and its seated occupants locked on the exact same frame.
+    pub fn vehicle_render_ms(&self, st: &VehicleState) -> Option<u64> {
+        self.peer_render_clocks
+            .resolve_vehicle_render_ms(st, self.veh_timeline.render_ms)
+    }
+
+    /// Samples all remote vehicles and remote players ONCE for the current tick using the
+    /// unified per-player / vehicle-driver render clock (`Sync #11` / `T-024`), populating
+    /// `out_peds` and `out_vehs` and returning `(fallback_render_ms, peer_render_times)`.
+    pub fn sample_remote_frame_once(
+        &mut self,
+        transport: &mut americasm_proto::ClientTransport,
+        now: Instant,
+        include_peds: bool,
+        out_peds: &mut Vec<(PlayerId, PlayerState)>,
+        out_vehs: &mut Vec<(NetEntityId, VehicleState)>,
+    ) -> (Option<u64>, Vec<(PlayerId, u64)>) {
+        let fallback_render_ms = transport.render_server_time_ms();
+        let interval_ms = transport.snapshot_interval_ms() as f32;
+        transport.copy_world_vehicles(out_vehs);
+        out_peds.clear();
+        let mut peer_render_times = Vec::new();
+        if include_peds {
+            let remote_players = transport.remote_players();
+            peer_render_times.reserve(remote_players.len());
+            self.peer_render_clocks.sample_peers_with_vehicles_now(
+                now,
+                interval_ms,
+                fallback_render_ms,
+                remote_players,
+                out_vehs,
+                |pid, ist, peer, peer_render_ms| {
+                    // Someone making their character stays private, frozen on the Creator stage.
+                    if americasm_proto::on_creator_stage(ist.pos) {
+                        return;
+                    }
+                    if let Some(r_ms) = peer_render_ms {
+                        peer_render_times.push((pid, r_ms));
+                    }
+                    out_peds.push((
+                        pid,
+                        interpolated_state_to_player_state(ist, peer.latest_server_time_ms()),
+                    ));
+                },
+            );
+        }
+        (fallback_render_ms, peer_render_times)
+    }
+
+    /// Samples remote shot targets from `transport` at each peer's actual per-player render time
+    /// (`Sync #11` / `T-024`), returning `(fallback_render_ms, rendered_targets, peer_render_times)`.
+    pub fn build_rendered_shot_targets_per_peer(
+        &mut self,
+        transport: &mut americasm_proto::ClientTransport,
+        now: Instant,
+    ) -> (
+        Option<u64>,
+        Vec<(PlayerId, PlayerState)>,
+        Vec<(PlayerId, u64)>,
+    ) {
+        let mut targets = Vec::new();
+        let mut vehicles = Vec::new();
+        let (fallback_render_ms, peer_render_times) =
+            self.sample_remote_frame_once(transport, now, true, &mut targets, &mut vehicles);
+        (fallback_render_ms, targets, peer_render_times)
     }
 
     pub fn active_ped_count(&self) -> usize {
@@ -5264,6 +5357,7 @@ impl StandaloneWorldSync {
         self.applied_doors.clear();
         self.pending_remote_shots.clear();
         self.remote_shot_counts.clear();
+        self.peer_render_clocks.clear();
         self.emotes.clear();
         self.applied_appearances.clear();
         self.local_appearance_ped_ptr = 0;
@@ -5815,6 +5909,7 @@ impl StandaloneWorldSync {
         self.applied_doors.clear();
         self.pending_remote_shots.clear();
         self.remote_shot_counts.clear();
+        self.peer_render_clocks.clear();
         self.emotes.clear();
         self.applied_appearances.clear();
         self.local_appearance_ped_ptr = 0;
@@ -6277,7 +6372,9 @@ impl StandaloneWorldSync {
             }
             let playout = ped_playout(
                 now.saturating_duration_since(av.last_update),
-                self.veh_timeline.render_ms,
+                self.peer_render_clocks
+                    .effective_render_ms(pid)
+                    .or(self.veh_timeline.render_ms),
                 st.tick_ms,
             );
             let stop_walk = |handle| {
@@ -6754,7 +6851,9 @@ impl StandaloneWorldSync {
                 || {
                     recent_takeoff(
                         player_history.get(&pid)?,
-                        self.veh_timeline.render_ms?,
+                        self.peer_render_clocks
+                            .effective_render_ms(pid)
+                            .or(self.veh_timeline.render_ms)?,
                         interval_ms,
                     )
                 },
@@ -7547,8 +7646,9 @@ impl StandaloneWorldSync {
                     );
                     self.veh_spawn_cooldown.remove(&vid);
                     let mut interp = VehicleInterpBuffer::new(st.rot_quat);
+                    let veh_render_ms = self.vehicle_render_ms(st);
                     match self.veh_timeline.stamps.get(&vid).copied() {
-                        Some(frame) if self.veh_timeline.render_ms.is_some() => {
+                        Some(frame) if veh_render_ms.is_some() => {
                             let epoch = self.veh_timeline.at(0);
                             interp.push_motion(
                                 epoch,
@@ -7616,6 +7716,7 @@ impl StandaloneWorldSync {
                 // Held at its new spot by `place_own_vehicle` until we sit in it.
                 continue;
             }
+            let veh_render_ms = self.vehicle_render_ms(st);
             let Some(rv) = self.vehicles.get_mut(&vid) else {
                 continue;
             };
@@ -7662,7 +7763,7 @@ impl StandaloneWorldSync {
                 rv.was_local_driver = false;
                 let live_pos = read_entity_pos(rv.veh_ptr).unwrap_or(rv.last_pos);
                 rv.last_pos = live_pos;
-                let anchor_at = match self.veh_timeline.render_ms {
+                let anchor_at = match veh_render_ms {
                     Some(ms) => self.veh_timeline.at(ms),
                     None => now,
                 };
@@ -7695,10 +7796,10 @@ impl StandaloneWorldSync {
             }
 
             // Server timeline: stamp each snapshot with the server time it was relayed at and
-            // render at the transport's smooth render clock (no frame-time jitter, no rotation
-            // deadzone steps). Falls back to the local timeline before the first stamp.
+            // render at the vehicle's resolved per-player clock (locked to the same frame as its
+            // driver and seated passengers). Falls back to the local timeline before the first stamp.
             let stamp = self.veh_timeline.stamps.get(&vid).copied();
-            let sampled = match (stamp, self.veh_timeline.render_ms) {
+            let sampled = match (stamp, veh_render_ms) {
                 (Some(frame), Some(render_ms)) => {
                     let epoch = self.veh_timeline.at(0);
                     rv.interp.sample_motion(
@@ -7958,8 +8059,9 @@ impl StandaloneWorldSync {
         now: Instant,
     ) -> (Option<u32>, Option<u32>) {
         let mut interp = VehicleInterpBuffer::new(st.rot_quat);
+        let veh_render_ms = self.vehicle_render_ms(st);
         match self.veh_timeline.stamps.get(&vid).copied() {
-            Some(frame) if self.veh_timeline.render_ms.is_some() => {
+            Some(frame) if veh_render_ms.is_some() => {
                 let epoch = self.veh_timeline.at(0);
                 interp.push_motion(
                     epoch,
@@ -10588,6 +10690,59 @@ pub fn build_rendered_shot_targets(
 /// local shot: prefers the shooter's actual `render_ms`, falling back to `estimated_server_ms`.
 pub fn shot_view_time_ms(render_ms: Option<u64>, estimated_server_ms: Option<u64>) -> u32 {
     render_ms.or(estimated_server_ms).unwrap_or(0) as u32
+}
+
+/// Samples remote targets for local shot planning using each peer's own per-player render time
+/// (falling back to `fallback_render_ms` or local arrival time), returning
+/// `(targets, per_peer_render_times)` so hit planning and lag-comp view time stay aligned per peer.
+pub fn sample_shot_targets_with_peer_clocks<'a>(
+    peers: impl IntoIterator<Item = (PlayerId, &'a americasm_proto::interp::RemotePlayer)>,
+    peer_clocks: &PerPlayerRenderClocks,
+    fallback_render_ms: Option<u64>,
+    fallback_local_ms: u64,
+) -> (Vec<(PlayerId, PlayerState)>, Vec<(PlayerId, u64)>) {
+    let mut targets = Vec::new();
+    let mut peer_render_times = Vec::new();
+    for (pid, rp) in peers {
+        let peer_render_ms = peer_clocks
+            .effective_render_ms(pid)
+            .or(fallback_render_ms);
+        let Some(ist) = (match peer_render_ms {
+            Some(t) => rp.sample_at_server_time(t),
+            None => rp.sample(fallback_local_ms),
+        }) else {
+            continue;
+        };
+        if americasm_proto::on_creator_stage(ist.pos) {
+            continue;
+        }
+        if let Some(r_ms) = peer_render_ms {
+            peer_render_times.push((pid, r_ms));
+        }
+        targets.push((
+            pid,
+            interpolated_state_to_player_state(ist, rp.latest_server_time_ms()),
+        ));
+    }
+    (targets, peer_render_times)
+}
+
+/// Returns the `WeaponFireEvent::client_time_ms` view timestamp for a local shot against
+/// `claimed_target`: prefers that specific peer's rendered view time when hit, otherwise falls
+/// back to `fallback_render_ms` or `estimated_server_ms`.
+pub fn shot_view_time_for_target_ms(
+    claimed_target: Option<PlayerId>,
+    peer_render_times: &[(PlayerId, u64)],
+    fallback_render_ms: Option<u64>,
+    estimated_server_ms: Option<u64>,
+) -> u32 {
+    let target_render_ms = claimed_target.and_then(|tid| {
+        peer_render_times
+            .iter()
+            .find(|(pid, _)| *pid == tid)
+            .map(|&(_, r_ms)| r_ms)
+    });
+    shot_view_time_ms(target_render_ms.or(fallback_render_ms), estimated_server_ms)
 }
 
 /// Plans a local shot. With a weapon the camera is the aim, up and down included: the shot goes

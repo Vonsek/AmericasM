@@ -10,12 +10,14 @@
 #[path = "netfeel_sim/runner_replay.rs"]
 mod runner_replay;
 
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use americasm::world_sync::VehicleInterpBuffer;
+use americasm::world_sync::{PerPlayerRenderClocks, VehicleInterpBuffer};
 use americasm_proto::{
-    PlayerId, PlayerState, RemotePlayer, RenderClock, SenderTimeline, relay_age_ms,
-    resample_player_state,
+    NetEntityId, PlayerId, PlayerState, RemotePlayer, RenderClock, SenderTimeline, VehicleState,
+    client::{VehicleMotion, VehicleStamp},
+    player_flags, relay_age_ms, resample_player_state,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -648,4 +650,732 @@ fn netfeel_remote_ped_and_car_smoothness_table() {
         lan_latency_ms.1,
         lan_latency_ms.0
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// T-024 (Sync #11): PerPlayerRenderClocks end-to-end mixed-ping & equal-ping netfeel_sim replay
+// ---------------------------------------------------------------------------------------------
+
+const MIXED_20MS: Link = Link {
+    name: "20ms",
+    one_way_ms: 10.0,
+    jitter_ms: 4.0,
+    loss: 0.0,
+};
+
+const MIXED_180MS: Link = Link {
+    name: "180ms",
+    one_way_ms: 90.0,
+    jitter_ms: 30.0,
+    loss: 0.02,
+};
+
+/// Runs the real end-to-end `netfeel_sim` pipeline (sender -> uplink -> 25 Hz server relay ->
+/// downlink -> receiver) with TWO simultaneous remote peers (20 ms + 180 ms) through either the
+/// shared `RenderClock` (BEFORE) or `PerPlayerRenderClocks` (AFTER), for both ped and car.
+fn run_mixed_ping_netfeel(
+    use_per_player: bool,
+    car: bool,
+) -> (Vec<(f64, [f64; 3], f64)>, Vec<(f64, [f64; 3], f64)>) {
+    let mut rng_a = Rng(0x2026_1111_0000_0001 ^ u64::from(car));
+    let mut rng_b = Rng(0x2026_1111_0000_0002 ^ u64::from(car));
+    let mut viewer_rng = Rng(0x2026_1111_0000_0003 ^ u64::from(car));
+
+    let mut up_a: Pipe<UpPkt> = Pipe::new();
+    let mut up_b: Pipe<UpPkt> = Pipe::new();
+    let mut down_a: Pipe<DownPkt> = Pipe::new();
+    let mut down_b: Pipe<DownPkt> = Pipe::new();
+
+    let end_ms = 12_000.0;
+    let tick_ms = 40.0;
+    let client_epoch = 7_000.0;
+
+    let (mut next_frame_a, mut last_send_a, mut seq_a) = (0.0, -1e9, 0u32);
+    let (mut next_frame_b, mut last_send_b, mut seq_b) = (0.0, -1e9, 0u32);
+    let mut next_tick = 3.0;
+    let mut tick_no = 0u64;
+
+    let mut latest_a: Option<UpPkt> = None;
+    let mut latest_b: Option<UpPkt> = None;
+    let mut tl_a = SenderTimeline::new();
+    let mut tl_b = SenderTimeline::new();
+
+    let pid_a = PlayerId(1);
+    let pid_b = PlayerId(2);
+    let vid_a = NetEntityId(10);
+    let vid_b = NetEntityId(20);
+
+    let recv_epoch = Instant::now();
+    let mut next_rframe = 5.0;
+    let mut peers = BTreeMap::new();
+    let mut rp_a = RemotePlayer::new(pid_a, "peer_20ms", 1);
+    let mut rp_b = RemotePlayer::new(pid_b, "peer_180ms", 1);
+    rp_a.set_snapshot_interval_ms(40);
+    rp_b.set_snapshot_interval_ms(40);
+    peers.insert(pid_a, rp_a);
+    peers.insert(pid_b, rp_b);
+
+    let mut shared_clock = RenderClock::new(tick_ms as f32);
+    let mut peer_clocks = PerPlayerRenderClocks::new(tick_ms as f32);
+    let mut last_poll_ms: Option<u64> = None;
+
+    let mut veh_buf_a = VehicleInterpBuffer::new(yaw_quat(0.0));
+    let mut veh_buf_b = VehicleInterpBuffer::new(yaw_quat(0.0));
+    let mut latest_veh_a: Option<DownPkt> = None;
+    let mut latest_veh_b: Option<DownPkt> = None;
+    let mut veh_tick_a = 0u32;
+    let mut veh_tick_b = 0u32;
+    let mut out_a = Vec::new();
+    let mut out_b = Vec::new();
+
+    let mut t = 0.0_f64;
+    while t < end_ms {
+        // Senders at 60 FPS on their respective links.
+        if t >= next_frame_a {
+            next_frame_a = t + (1000.0 / 60.0) * (0.9 + 0.2 * rng_a.unit());
+            if t - last_send_a >= 33.0 {
+                last_send_a = t;
+                seq_a += 1;
+                let secs = t / 1000.0;
+                let (pos, vel, yaw) = if car {
+                    car_truth(secs)
+                } else {
+                    let (p, v) = ped_truth(secs);
+                    (p, v, 0.0)
+                };
+                up_a.send(
+                    &mut rng_a,
+                    MIXED_20MS,
+                    t,
+                    UpPkt {
+                        seq: seq_a,
+                        client_ms: (t + client_epoch) as u64,
+                        pos,
+                        vel,
+                        yaw,
+                    },
+                );
+            }
+        }
+        if t >= next_frame_b {
+            next_frame_b = t + (1000.0 / 60.0) * (0.9 + 0.2 * rng_b.unit());
+            if t - last_send_b >= 33.0 {
+                last_send_b = t;
+                seq_b += 1;
+                let secs = t / 1000.0;
+                let (pos, vel, yaw) = if car {
+                    car_truth(secs)
+                } else {
+                    let (p, v) = ped_truth(secs);
+                    (p, v, 0.0)
+                };
+                up_b.send(
+                    &mut rng_b,
+                    MIXED_180MS,
+                    t,
+                    UpPkt {
+                        seq: seq_b,
+                        client_ms: (t + client_epoch) as u64,
+                        pos,
+                        vel,
+                        yaw,
+                    },
+                );
+            }
+        }
+
+        // Server receives & relays at 25 Hz on each peer's downlink.
+        for (arrive, pkt) in up_a.recv_until(t) {
+            tl_a.observe(pkt.client_ms, arrive as u64);
+            if latest_a.as_ref().is_none_or(|l| pkt.seq > l.seq) {
+                latest_a = Some(pkt);
+            }
+        }
+        for (arrive, pkt) in up_b.recv_until(t) {
+            tl_b.observe(pkt.client_ms, arrive as u64);
+            if latest_b.as_ref().is_none_or(|l| pkt.seq > l.seq) {
+                latest_b = Some(pkt);
+            }
+        }
+        if t >= next_tick {
+            next_tick += tick_ms;
+            tick_no += 1;
+            let server_ms = t as u64;
+            for (pid, latest, tl, down, link, rng) in [
+                (pid_a, &latest_a, &tl_a, &mut down_a, MIXED_20MS, &mut rng_a),
+                (
+                    pid_b,
+                    &latest_b,
+                    &tl_b,
+                    &mut down_b,
+                    MIXED_180MS,
+                    &mut rng_b,
+                ),
+            ] {
+                if let Some(l) = latest.as_ref() {
+                    let mut st = PlayerState {
+                        player_id: pid,
+                        seq: l.seq,
+                        pos: [l.pos[0] as f32, l.pos[1] as f32, l.pos[2] as f32],
+                        vel: [l.vel[0] as f32, l.vel[1] as f32, l.vel[2] as f32],
+                        heading: l.yaw as f32,
+                        ped_model: 1,
+                        ..PlayerState::default()
+                    };
+                    let age = relay_age_ms(tl, l.client_ms, server_ms).unwrap_or(0);
+                    st = resample_player_state(&st, age);
+                    if car {
+                        st.heading += (0.35 * age as f64 / 1000.0) as f32;
+                    }
+                    let _ = tick_no;
+                    down.send(
+                        rng,
+                        link,
+                        t,
+                        DownPkt {
+                            server_ms,
+                            pos: st.pos,
+                            vel: st.vel,
+                            yaw: st.heading,
+                        },
+                    );
+                }
+            }
+        }
+
+        // Receiver at 60 FPS.
+        if t >= next_rframe {
+            next_rframe = t + (1000.0 / 60.0) * (0.9 + 0.2 * viewer_rng.unit());
+            let local_ms = t as u64;
+            let poll_gap_ms = last_poll_ms.map_or(0, |p| local_ms.saturating_sub(p));
+            last_poll_ms = Some(local_ms);
+
+            let mut arriving_a = Vec::new();
+            let mut arriving_b = Vec::new();
+            for (_arr, pkt) in down_a.recv_until(t) {
+                shared_clock.observe_polled(local_ms, pkt.server_ms, poll_gap_ms);
+                let rp = peers.get_mut(&pid_a).unwrap();
+                let next_seq = rp.last_seq + 1;
+                rp.push_snapshot_with_server_time(
+                    PlayerState {
+                        player_id: pid_a,
+                        seq: next_seq,
+                        pos: pkt.pos,
+                        vel: pkt.vel,
+                        heading: pkt.yaw,
+                        ped_model: 1,
+                        flags: if car { player_flags::IN_VEHICLE } else { 0 },
+                        veh_net_id: if car { vid_a } else { NetEntityId::NONE },
+                        seat_idx: if car { 0 } else { -1 },
+                        ..PlayerState::default()
+                    },
+                    local_ms,
+                    pkt.server_ms,
+                );
+                if latest_veh_a
+                    .as_ref()
+                    .is_none_or(|l| pkt.server_ms > l.server_ms)
+                {
+                    veh_tick_a += 1;
+                    arriving_a.push((veh_tick_a, pkt.clone()));
+                    latest_veh_a = Some(pkt);
+                }
+            }
+            for (_arr, pkt) in down_b.recv_until(t) {
+                shared_clock.observe_polled(local_ms, pkt.server_ms, poll_gap_ms);
+                let rp = peers.get_mut(&pid_b).unwrap();
+                let next_seq = rp.last_seq + 1;
+                rp.push_snapshot_with_server_time(
+                    PlayerState {
+                        player_id: pid_b,
+                        seq: next_seq,
+                        pos: pkt.pos,
+                        vel: pkt.vel,
+                        heading: pkt.yaw,
+                        ped_model: 1,
+                        flags: if car { player_flags::IN_VEHICLE } else { 0 },
+                        veh_net_id: if car { vid_b } else { NetEntityId::NONE },
+                        seat_idx: if car { 0 } else { -1 },
+                        ..PlayerState::default()
+                    },
+                    local_ms,
+                    pkt.server_ms,
+                );
+                if latest_veh_b
+                    .as_ref()
+                    .is_none_or(|l| pkt.server_ms > l.server_ms)
+                {
+                    veh_tick_b += 1;
+                    arriving_b.push((veh_tick_b, pkt.clone()));
+                    latest_veh_b = Some(pkt);
+                }
+            }
+
+            let shared_r = shared_clock.render_ms(local_ms);
+            let mut vehicles = Vec::new();
+            if car {
+                if let Some(v) = latest_veh_a.as_ref() {
+                    vehicles.push((
+                        vid_a,
+                        VehicleState {
+                            net_id: vid_a,
+                            owner: pid_a,
+                            pos: v.pos,
+                            rot_quat: yaw_quat(v.yaw as f64),
+                            vel: v.vel,
+                            ang_vel: [0.0, 0.0, 0.35],
+                            seat_occupants: vec![(0, pid_a)],
+                            ..VehicleState::default()
+                        },
+                    ));
+                }
+                if let Some(v) = latest_veh_b.as_ref() {
+                    vehicles.push((
+                        vid_b,
+                        VehicleState {
+                            net_id: vid_b,
+                            owner: pid_b,
+                            pos: v.pos,
+                            rot_quat: yaw_quat(v.yaw as f64),
+                            vel: v.vel,
+                            ang_vel: [0.0, 0.0, 0.35],
+                            seat_occupants: vec![(0, pid_b)],
+                            ..VehicleState::default()
+                        },
+                    ));
+                }
+            }
+
+            if use_per_player {
+                let mut ped_samples = BTreeMap::new();
+                peer_clocks.sample_peers_with_vehicles_at_ms(
+                    local_ms,
+                    shared_r,
+                    &peers,
+                    &vehicles,
+                    |pid, ist, _rp, _r| {
+                        ped_samples.insert(pid, ist);
+                    },
+                );
+                if car {
+                    for (vid, buf, arriving, latest, out) in [
+                        (
+                            vid_a,
+                            &mut veh_buf_a,
+                            &arriving_a,
+                            &latest_veh_a,
+                            &mut out_a,
+                        ),
+                        (
+                            vid_b,
+                            &mut veh_buf_b,
+                            &arriving_b,
+                            &latest_veh_b,
+                            &mut out_b,
+                        ),
+                    ] {
+                        if let Some((_, veh_st)) = vehicles.iter().find(|(id, _)| *id == vid)
+                            && let Some(r_ms) = peer_clocks.resolve_vehicle_render_ms(veh_st, shared_r)
+                            && let Some(v) = latest.as_ref()
+                        {
+                            let to_motion = |tk: u32, p: &DownPkt| VehicleMotion {
+                                stamp: VehicleStamp {
+                                    server_ms: p.server_ms,
+                                    tick: tk,
+                                },
+                                pos: p.pos,
+                                rot_quat: yaw_quat(p.yaw as f64),
+                                vel: p.vel,
+                                ang_vel: [0.0, 0.0, 0.35],
+                                steer_angle: 0.0,
+                            };
+                            let (earlier, last) = if let Some((last_pkt, prev)) = arriving.split_last() {
+                                (
+                                    prev.iter().map(|(tk, p)| to_motion(*tk, p)).collect::<Vec<_>>(),
+                                    to_motion(last_pkt.0, &last_pkt.1),
+                                )
+                            } else {
+                                let tk = if vid == vid_a { veh_tick_a } else { veh_tick_b };
+                                (Vec::new(), to_motion(tk, v))
+                            };
+                            if let Some(p) =
+                                buf.sample_motion(recv_epoch, &earlier, last, r_ms, tick_ms as u64)
+                            {
+                                out.push((
+                                    t,
+                                    [p.pos[0] as f64, p.pos[1] as f64, p.pos[2] as f64],
+                                    yaw_of(p.rot_quat),
+                                ));
+                            }
+                        }
+                    }
+                } else {
+                    if let Some(s) = ped_samples.get(&pid_a) {
+                        out_a.push((t, [s.pos[0] as f64, s.pos[1] as f64, s.pos[2] as f64], s.heading as f64));
+                    }
+                    if let Some(s) = ped_samples.get(&pid_b) {
+                        out_b.push((t, [s.pos[0] as f64, s.pos[1] as f64, s.pos[2] as f64], s.heading as f64));
+                    }
+                }
+            } else if let Some(r_ms) = shared_r {
+                if car {
+                    for (buf, latest, out) in [
+                        (&mut veh_buf_a, &latest_veh_a, &mut out_a),
+                        (&mut veh_buf_b, &latest_veh_b, &mut out_b),
+                    ] {
+                        if let Some(v) = latest.as_ref() {
+                            buf.push_server_sample(
+                                recv_epoch + Duration::from_millis(v.server_ms),
+                                v.pos,
+                                yaw_quat(v.yaw as f64),
+                                v.vel,
+                                [0.0, 0.0, 0.35],
+                                0.0,
+                                Duration::from_millis(tick_ms as u64),
+                            );
+                            if let Some(p) = buf.sample_at(recv_epoch + Duration::from_millis(r_ms), 0.0) {
+                                out.push((
+                                    t,
+                                    [p.pos[0] as f64, p.pos[1] as f64, p.pos[2] as f64],
+                                    yaw_of(p.rot_quat),
+                                ));
+                            }
+                        }
+                    }
+                } else {
+                    if let Some(s) = peers[&pid_a].sample_at_server_time(r_ms) {
+                        out_a.push((t, [s.pos[0] as f64, s.pos[1] as f64, s.pos[2] as f64], s.heading as f64));
+                    }
+                    if let Some(s) = peers[&pid_b].sample_at_server_time(r_ms) {
+                        out_b.push((t, [s.pos[0] as f64, s.pos[1] as f64, s.pos[2] as f64], s.heading as f64));
+                    }
+                }
+            }
+        }
+        t += 0.25;
+    }
+    (out_a, out_b)
+}
+
+#[test]
+fn netfeel_mixed_ping_20ms_and_180ms_per_player_clocks_ped_and_car() {
+    println!("\n=== netfeel_sim Mixed-Ping Replay (20 ms + 180 ms peers, ped & car, BEFORE vs AFTER) ===");
+    println!(
+        "{:<8} {:<10} {:<10} | {:>9} {:>9} {:>5} {:>6} {:>9} {:>8}",
+        "mode", "kind", "peer", "speed CV%", "worst|v|", "back", "jumps", "latency", "yaw_step"
+    );
+    for car in [false, true] {
+        let kind = if car { "car 28m/s" } else { "ped 5.5m/s" };
+        let (b20_f, b180_f) = run_mixed_ping_netfeel(false, car);
+        let (a20_f, a180_f) = run_mixed_ping_netfeel(true, car);
+        let (b20, b180) = (measure(&b20_f, car), measure(&b180_f, car));
+        let (a20, a180) = (measure(&a20_f, car), measure(&a180_f, car));
+
+        for (mode, peer, m) in [
+            ("BEFORE", "20 ms", &b20),
+            ("BEFORE", "180 ms", &b180),
+            ("AFTER", "20 ms", &a20),
+            ("AFTER", "180 ms", &a180),
+        ] {
+            println!(
+                "{:<8} {:<10} {:<10} | {:>8.2}% {:>8.1}% {:>5} {:>6} {:>7.1}ms {:>6.2}deg",
+                mode,
+                kind,
+                peer,
+                m.speed_cv_pct,
+                m.worst_speed_ratio * 100.0,
+                m.back_steps,
+                m.jumps_over_0_5m,
+                m.mean_latency_ms,
+                m.yaw_step_max_deg
+            );
+        }
+
+        // 20 ms peer saves > 80 ms of rendered latency on BOTH ped and car!
+        assert!(
+            a20.mean_latency_ms + 80.0 < b20.mean_latency_ms,
+            "{kind}: AFTER 20 ms peer must save >80 ms latency: after={:.1}ms vs before={:.1}ms",
+            a20.mean_latency_ms,
+            b20.mean_latency_ms
+        );
+        assert!(
+            a20.back_steps == 0 && a20.jumps_over_0_5m == 0 && a20.speed_cv_pct < 6.0,
+            "{kind}: AFTER 20 ms peer smoothness regression: {a20:?}"
+        );
+        assert!(
+            a180.back_steps == 0 && a180.jumps_over_0_5m == 0 && a180.speed_cv_pct < 8.0,
+            "{kind}: AFTER 180 ms peer smoothness regression: {a180:?}"
+        );
+        if car {
+            assert!(
+                a20.yaw_step_max_deg < 1.0 && a180.yaw_step_max_deg < 1.5,
+                "car yaw step regression: 20ms={:.2}deg 180ms={:.2}deg",
+                a20.yaw_step_max_deg,
+                a180.yaw_step_max_deg
+            );
+        }
+    }
+}
+
+/// Runs `netfeel_sim`'s single-peer scenario through `PerPlayerRenderClocks` (for equal-ping
+/// zero-regression comparison against `Pipeline::Current`'s shared `RenderClock`).
+fn run_per_player_single(sc: &Scenario, car: bool) -> Vec<(f64, [f64; 3], f64)> {
+    let mut rng = Rng(sc.seed);
+    let mut viewer_rng = Rng(sc.seed ^ 0xd1b5_4a32_d192_ed03);
+    let mut up: Pipe<UpPkt> = Pipe::new();
+    let mut down: Pipe<DownPkt> = Pipe::new();
+    let end_ms = 12_000.0;
+    let tick_ms = 40.0;
+    let client_epoch = 7_000.0;
+
+    let (mut next_frame, mut last_send, mut seq) = (0.0, -1e9, 0u32);
+    let (mut next_tick, mut tick_no) = (3.0, 0u64);
+    let mut latest: Option<UpPkt> = None;
+    let mut timeline = SenderTimeline::new();
+    let mut last_broadcast: Option<(f32, f32, f32, f32)> = None;
+
+    let recv_epoch = Instant::now();
+    let mut next_rframe = 5.0;
+    let pid = PlayerId(2);
+    let vid = NetEntityId(2);
+    let mut peers = BTreeMap::new();
+    let mut rp = RemotePlayer::new(pid, "peer", 1);
+    rp.set_snapshot_interval_ms(40);
+    peers.insert(pid, rp);
+
+    let mut peer_clocks = PerPlayerRenderClocks::new(tick_ms as f32);
+    let mut veh = VehicleInterpBuffer::new(yaw_quat(0.0));
+    let mut latest_veh: Option<DownPkt> = None;
+    let mut rendered = Vec::new();
+
+    let mut t = 0.0_f64;
+    while t < end_ms {
+        if t >= next_frame {
+            let frame_dt = 1000.0 / sc.sender_fps;
+            next_frame = t + frame_dt * (0.9 + 0.2 * rng.unit());
+            if t - last_send >= 33.0 {
+                last_send = t;
+                seq += 1;
+                let secs = t / 1000.0;
+                let (pos, vel, yaw) = if car {
+                    car_truth(secs)
+                } else {
+                    let (p, v) = ped_truth(secs);
+                    (p, v, 0.0)
+                };
+                up.send(
+                    &mut rng,
+                    sc.link,
+                    t,
+                    UpPkt {
+                        seq,
+                        client_ms: (t + client_epoch) as u64,
+                        pos,
+                        vel,
+                        yaw,
+                    },
+                );
+            }
+        }
+        for (arrive, pkt) in up.recv_until(t) {
+            timeline.observe(pkt.client_ms, arrive as u64);
+            if latest.as_ref().is_none_or(|l| pkt.seq > l.seq) {
+                latest = Some(pkt);
+            }
+        }
+        if t >= next_tick {
+            next_tick += tick_ms;
+            tick_no += 1;
+            if let Some(l) = latest.as_ref() {
+                let server_ms = t as u64;
+                let mut state = PlayerState {
+                    player_id: pid,
+                    seq: l.seq,
+                    pos: [l.pos[0] as f32, l.pos[1] as f32, l.pos[2] as f32],
+                    vel: [l.vel[0] as f32, l.vel[1] as f32, l.vel[2] as f32],
+                    heading: l.yaw as f32,
+                    ped_model: 1,
+                    ..PlayerState::default()
+                };
+                let age = relay_age_ms(&timeline, l.client_ms, server_ms).unwrap_or(0);
+                state = resample_player_state(&state, age);
+                if car {
+                    state.heading += (0.35 * age as f64 / 1000.0) as f32;
+                }
+                let key = (state.pos[0], state.pos[1], state.vel[0], state.heading);
+                let dirty = last_broadcast.is_none_or(|p| {
+                    let d = (key.0 - p.0).powi(2) + (key.1 - p.1).powi(2);
+                    d > 2.5e-7 || (key.2 - p.2).abs() > 1e-3 || (key.3 - p.3).abs() > 1e-3
+                });
+                if dirty || tick_no.is_multiple_of(15) {
+                    last_broadcast = Some(key);
+                    down.send(
+                        &mut rng,
+                        sc.link,
+                        t,
+                        DownPkt {
+                            server_ms,
+                            pos: state.pos,
+                            vel: state.vel,
+                            yaw: state.heading,
+                        },
+                    );
+                }
+            }
+        }
+        if t >= next_rframe {
+            next_rframe = t + (1000.0 / sc.receiver_fps) * (0.9 + 0.2 * viewer_rng.unit());
+            let local_ms = t as u64;
+            for (_arr, pkt) in down.recv_until(t) {
+                let rp_mut = peers.get_mut(&pid).unwrap();
+                let rseq = rp_mut.last_seq + 1;
+                rp_mut.push_snapshot_with_server_time(
+                    PlayerState {
+                        player_id: pid,
+                        seq: rseq,
+                        pos: pkt.pos,
+                        vel: pkt.vel,
+                        heading: pkt.yaw,
+                        ped_model: 1,
+                        flags: if car { player_flags::IN_VEHICLE } else { 0 },
+                        veh_net_id: if car { vid } else { NetEntityId::NONE },
+                        seat_idx: if car { 0 } else { -1 },
+                        ..PlayerState::default()
+                    },
+                    local_ms,
+                    pkt.server_ms,
+                );
+                if latest_veh
+                    .as_ref()
+                    .is_none_or(|l| pkt.server_ms > l.server_ms)
+                {
+                    latest_veh = Some(pkt);
+                }
+            }
+            let vehicles = if car {
+                latest_veh
+                    .as_ref()
+                    .map(|v| {
+                        vec![(
+                            vid,
+                            VehicleState {
+                                net_id: vid,
+                                owner: pid,
+                                pos: v.pos,
+                                rot_quat: yaw_quat(v.yaw as f64),
+                                vel: v.vel,
+                                ang_vel: [0.0, 0.0, 0.35],
+                                seat_occupants: vec![(0, pid)],
+                                ..VehicleState::default()
+                            },
+                        )]
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let mut ped_sample = None;
+            peer_clocks.sample_peers_with_vehicles_at_ms(
+                local_ms,
+                None,
+                &peers,
+                &vehicles,
+                |_pid, ist, _rp, _r| ped_sample = Some(ist),
+            );
+            if car {
+                if let Some(v) = latest_veh.as_ref()
+                    && let Some((_, veh_st)) = vehicles.first()
+                    && let Some(r_ms) = peer_clocks.resolve_vehicle_render_ms(veh_st, None)
+                {
+                    let server_at = recv_epoch + Duration::from_millis(v.server_ms);
+                    veh.push_server_sample(
+                        server_at,
+                        v.pos,
+                        yaw_quat(v.yaw as f64),
+                        v.vel,
+                        [0.0, 0.0, 0.35],
+                        0.0,
+                        Duration::from_millis(tick_ms as u64),
+                    );
+                    if let Some(p) = veh.sample_at(recv_epoch + Duration::from_millis(r_ms), 0.0) {
+                        rendered.push((
+                            t,
+                            [p.pos[0] as f64, p.pos[1] as f64, p.pos[2] as f64],
+                            yaw_of(p.rot_quat),
+                        ));
+                    }
+                }
+            } else if let Some(s) = ped_sample {
+                rendered.push((
+                    t,
+                    [s.pos[0] as f64, s.pos[1] as f64, s.pos[2] as f64],
+                    s.heading as f64,
+                ));
+            }
+        }
+        t += 0.25;
+    }
+    rendered
+}
+
+#[test]
+fn netfeel_equal_ping_per_player_clocks_zero_regression() {
+    println!("\n=== netfeel_sim Equal-Ping BEFORE (RenderClock) vs AFTER (PerPlayerRenderClocks) ===");
+    println!(
+        "{:<10} {:>7} {:<7} | {:>10} {:>9} {:>9} {:>5} {:>6} {:>9} {:>8}",
+        "link", "fps s/r", "mode", "kind", "speed CV%", "worst|v|", "back", "jumps", "latency", "yaw_step"
+    );
+    let mut rows = Vec::new();
+    for sc in scenarios() {
+        for car in [false, true] {
+            let before = measure(&run(&sc, Pipeline::Current, car), car);
+            let after = measure(&run_per_player_single(&sc, car), car);
+            let kind = if car { "car 28m/s" } else { "ped 5.5m/s" };
+            for (mode, m) in [("BEFORE", &before), ("AFTER", &after)] {
+                println!(
+                    "{:<10} {:>7} {:<7} | {:>10} {:>8.2}% {:>8.1}% {:>5} {:>6} {:>7.1}ms {:>6.2}deg",
+                    sc.link.name,
+                    format!("{}/{}", sc.sender_fps, sc.receiver_fps),
+                    mode,
+                    kind,
+                    m.speed_cv_pct,
+                    m.worst_speed_ratio * 100.0,
+                    m.back_steps,
+                    m.jumps_over_0_5m,
+                    m.mean_latency_ms,
+                    m.yaw_step_max_deg
+                );
+            }
+            rows.push((sc.link.name, sc.sender_fps, sc.receiver_fps, car, kind, before, after));
+        }
+    }
+    for (link_name, s_fps, r_fps, car, kind, before, after) in rows {
+        assert_eq!(
+            after.back_steps, 0,
+            "{link_name} {s_fps}/{r_fps} {kind} back steps: {after:?}"
+        );
+        assert_eq!(
+            after.jumps_over_0_5m, 0,
+            "{link_name} {s_fps}/{r_fps} {kind} jumps: {after:?}"
+        );
+        assert!(
+            after.speed_cv_pct <= before.speed_cv_pct + 1.0,
+            "{link_name} {s_fps}/{r_fps} {kind} CV regression: after={:.2}% vs before={:.2}%",
+            after.speed_cv_pct,
+            before.speed_cv_pct
+        );
+        assert!(
+            after.worst_speed_ratio <= before.worst_speed_ratio + 0.045,
+            "{link_name} {s_fps}/{r_fps} {kind} worst |v| regression: after={:.1}% vs before={:.1}%",
+            after.worst_speed_ratio * 100.0,
+            before.worst_speed_ratio * 100.0
+        );
+        if car {
+            assert!(
+                after.yaw_step_max_deg < 1.0,
+                "{link_name} {s_fps}/{r_fps} car yaw step regression: {:.2} deg",
+                after.yaw_step_max_deg
+            );
+        }
+    }
 }

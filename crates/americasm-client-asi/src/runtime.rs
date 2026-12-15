@@ -8625,9 +8625,16 @@ fn run_script_tick_inner(paused: bool) {
             let clock = rt.transport.render_clock();
             let (render_delay_ms, jitter_ms, render_clock_snaps) =
                 (clock.delay_ms(), clock.jitter_ms(), clock.snap_count());
+            let peer_interp = rt.world_sync.take_peer_interp_stats();
+            let transport_interp = rt.transport.take_interp_stats();
+            let interp = if peer_interp.samples > 0 {
+                peer_interp
+            } else {
+                transport_interp
+            };
             let report = crate::net_feel::NetFeelReport {
                 frames: rt.frame_times.take_percentiles(),
-                interp: rt.transport.take_interp_stats(),
+                interp,
                 world: rt.world_sync.take_feel_stats(),
                 render_delay_ms,
                 jitter_ms,
@@ -8739,6 +8746,9 @@ fn run_script_tick_inner(paused: bool) {
     crate::input_gate::set_gated(
         nui_owns_keys || overlay_owns_keys || rt.photo.is_some() || rt.photo_release_vk.is_some(),
     );
+    // Sample remote players & vehicles at most once per frame: a shot frame samples early so
+    // shot planning and the subsequent world_sync pass reuse the exact same sampled frame.
+    let mut sampled_remote_frame: Option<Option<u64>> = None;
     if !input_suppressed_now
         && let Some(ref lp) = local_state
         && rt.world_ready
@@ -8794,8 +8804,17 @@ fn run_script_tick_inner(paused: bool) {
             let weapon_hash = normalize_weapon_hash(lp.weapon_hash);
             let close_range = americasm_proto::game_weapons::is_close_range(weapon_hash);
             let max_range = if close_range { 3.0 } else { 250.0 };
-            let (render_ms, remote_snap) =
-                crate::world_sync::build_rendered_shot_targets(&mut rt.transport);
+            let (render_ms, peer_render_times) = {
+                let rt_ref = &mut *rt;
+                rt_ref.world_sync.sample_remote_frame_once(
+                    &mut rt_ref.transport,
+                    now,
+                    true,
+                    &mut rt_ref.scratch_remote_peds,
+                    &mut rt_ref.scratch_remote_vehs,
+                )
+            };
+            sampled_remote_frame = Some(render_ms);
             let camera = crate::overlay_d3d12::read_live_camera_snapshot(
                 title.base,
                 &title.world_3d_sync,
@@ -8808,7 +8827,7 @@ fn run_script_tick_inner(paused: bool) {
                 weapon_hash,
                 camera,
                 max_range,
-                &remote_snap,
+                &rt.scratch_remote_peds,
             );
             let (origin, dir, hit) = (plan.origin, plan.dir, plan.hit);
             let seq = rt.local_shot_seq;
@@ -8835,7 +8854,9 @@ fn run_script_tick_inner(paused: bool) {
                 Some((tid, hpos, hs)) => (Some(tid), hpos, hs),
                 None => (None, [0.0; 3], false),
             };
-            let client_time_ms = crate::world_sync::shot_view_time_ms(
+            let client_time_ms = crate::world_sync::shot_view_time_for_target_ms(
+                claimed_target,
+                &peer_render_times,
                 render_ms,
                 rt.transport.estimated_server_time_ms(),
             );
@@ -9116,42 +9137,26 @@ fn run_script_tick_inner(paused: bool) {
             let rt_ref = &mut *rt;
             // Capture the clock once: UI and script work may stall before
             // the vehicle pass. Both passengers and cars need the same frame.
-            let render_ms = rt_ref.transport.render_server_time_ms();
-            let remote_peds = &mut rt_ref.scratch_remote_peds;
-            remote_peds.clear();
-            if !crate::overlay_d3d12::is_creator_open() {
-                rt_ref
-                    .transport
-                    .sample_remote_players_at(render_ms, |pid, ist, peer| {
-                        // Someone making their character stays private, frozen on the Creator stage.
-                        if americasm_proto::on_creator_stage(ist.pos) {
-                            return;
-                        }
-                        remote_peds.push((
-                            pid,
-                            PlayerState {
-                                player_id: ist.player_id,
-                                // The compact packet carries the low 32 bits of server time.
-                                tick_ms: peer.latest_server_time_ms() as u32,
-                                pos: ist.pos,
-                                heading: ist.heading,
-                                vel: ist.vel,
-                                ped_model: ist.ped_model,
-                                weapon_hash: ist.weapon_hash,
-                                flags: ist.flags,
-                                veh_net_id: ist.veh_net_id,
-                                veh_model: ist.veh_model,
-                                veh_pos: ist.veh_pos,
-                                veh_heading: ist.veh_heading,
-                                seat_idx: ist.seat_idx,
-                                ..PlayerState::default()
-                            },
-                        ));
-                    });
-            }
-            rt_ref
-                .transport
-                .copy_world_vehicles(&mut rt_ref.scratch_remote_vehs);
+            // Reuse the shot-frame sample if `sample_remote_frame_once` already ran this tick.
+            let creator_open = crate::overlay_d3d12::is_creator_open();
+            let render_ms = match sampled_remote_frame {
+                Some(r) => {
+                    if creator_open {
+                        rt_ref.scratch_remote_peds.clear();
+                    }
+                    r
+                }
+                None => {
+                    let (r, _) = rt_ref.world_sync.sample_remote_frame_once(
+                        &mut rt_ref.transport,
+                        now,
+                        !creator_open,
+                        &mut rt_ref.scratch_remote_peds,
+                        &mut rt_ref.scratch_remote_vehs,
+                    );
+                    r
+                }
+            };
             let control_env = rt_ref.config.switches.server_controls_time_weather;
 
             // Script blips (`AddBlipForCoord`, `AddBlipForEntity`, `AddBlipForRadius` and the
