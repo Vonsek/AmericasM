@@ -322,6 +322,11 @@ public static class ServerNatives
     /// <param name="value">Signed 64-bit integer value.</param>
     public static void SetResourceKvpInt(string key, long value) => Natives.Call("SetResourceKvpInt", key, value);
 
+    /// <summary>Sets a server vehicle's dirt level (0 clean to 15 filthy, clamped) and syncs it to every client, including late joiners.</summary>
+    /// <param name="netId">Authoritative vehicle NetEntityId (&gt; 0).</param>
+    /// <param name="level">Dirt level, clamped to [0.0, 15.0].</param>
+    public static bool SetVehicleDirt(long netId, double level) => Natives.Call<bool>("SetVehicleDirt", netId, level)!;
+
     /// <summary>Sets the world clock for every player. Returns false for a time out of range.</summary>
     /// <param name="hour">Hour, 0-23.</param>
     /// <param name="minute">Minute, 0-59 (default 0).</param>
