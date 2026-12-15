@@ -41,10 +41,11 @@ const MAX_WRITE_BATCH: usize = 64;
 
 /// Tight budget for synchronous Lua `DbQuery` / `DbExecute` calls on the server tick thread (`<= 25 ms`).
 pub const LUA_DB_TIMEOUT: Duration = Duration::from_millis(25);
-/// Budget for one Lua `DbExecute` write. A write that runs out of time is a refused purchase
-/// or a lost save, so writes get the same room as KVP writes: a busy or slow disk costs one longer
-/// tick instead of a script error. Reads keep the tight [`LUA_DB_TIMEOUT`].
-pub const LUA_DB_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
+/// Budget for one Lua `DbExecute` / `DbTransaction` write. A write that runs out of time is a
+/// refused purchase or a lost save, so writes get generous room for slow-disk commits: a busy
+/// or slow disk costs one longer tick instead of an aborted transaction. Reads keep the tight
+/// [`LUA_DB_TIMEOUT`].
+pub const LUA_DB_WRITE_TIMEOUT: Duration = Duration::from_millis(1_000);
 /// Budget for one resource KVP call (`GetResourceKvp*`, `SetResourceKvp*`, `DeleteResourceKvp`,
 /// key listing). These are single-row reads and writes that resources make mostly while they
 /// load, and a KVP write that runs out of time is a lost save, so they get more room than a

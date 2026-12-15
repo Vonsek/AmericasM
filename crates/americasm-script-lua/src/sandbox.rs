@@ -87,10 +87,6 @@ impl Default for LuaSandboxConfig {
     }
 }
 
-/// Most blocking host I/O (database) time one call may take off the CPU watchdog. Calls are already
-/// limited per tick, so a script cannot loop on I/O to escape the watchdog.
-pub const MAX_NATIVE_IO_CREDIT_PER_CALL_US: u64 = 100_000;
-
 thread_local! {
     /// Blocking host I/O time on this thread (monotonic), excluded from every armed watchdog.
     static NATIVE_IO_US: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -100,12 +96,30 @@ fn native_io_total_us() -> u64 {
     NATIVE_IO_US.with(std::cell::Cell::get)
 }
 
-/// Excludes a blocking host I/O call that began at `started` (e.g. a synchronous SQLite write)
-/// from the CPU watchdogs armed on this thread, including those of cross-resource export callers.
-/// The watchdog bounds Lua CPU, and a slow disk must not abort a script mid-transaction.
+/// Excludes a blocking host I/O call that began at `started` (e.g. a synchronous SQLite query,
+/// write, transaction, or KVP operation) from every CPU watchdog armed on this thread, including
+/// cross-resource export callers.
+///
+/// Zero Lua bytecode runs during the host call, and DB/KVP bridges enforce their own timeouts
+/// while DB calls are capped per turn (`MAX_DB_CALLS_PER_TURN`), so the full blocked duration is
+/// credited without capping below slow-disk commit latency.
 pub(crate) fn credit_native_io(started: Instant) {
-    let us = (started.elapsed().as_micros() as u64).min(MAX_NATIVE_IO_CREDIT_PER_CALL_US);
+    let us = started.elapsed().as_micros() as u64;
     NATIVE_IO_US.with(|c| c.set(c.get().saturating_add(us)));
+}
+
+/// RAII guard crediting blocking host I/O time on drop (including error or panic exits).
+pub(crate) struct NativeIoGuard(Instant);
+
+impl Drop for NativeIoGuard {
+    fn drop(&mut self) {
+        credit_native_io(self.0);
+    }
+}
+
+/// Pauses CPU watchdog accounting on this thread until the returned guard drops.
+pub(crate) fn pause_watchdog_for_io() -> NativeIoGuard {
+    NativeIoGuard(Instant::now())
 }
 
 /// Credits the time since `started`, spent in trusted native code a resource called (its C#
@@ -123,6 +137,9 @@ pub struct WatchdogState {
     start_us: AtomicU64,
     /// [`native_io_total_us`] when armed; I/O credited since then is not counted.
     io_at_arm_us: AtomicU64,
+    /// Non-I/O time spent blocked inside cross-resource export calls during the current arm
+    /// (callee runs under its own watchdog; capped per arm so an export loop still aborts).
+    export_credit_us: AtomicU64,
     warn_us: AtomicU64,
     hard_us: AtomicU64,
     warned: AtomicBool,
@@ -137,6 +154,7 @@ impl WatchdogState {
             active: AtomicBool::new(false),
             start_us: AtomicU64::new(0),
             io_at_arm_us: AtomicU64::new(0),
+            export_credit_us: AtomicU64::new(0),
             warn_us: AtomicU64::new(warn_us),
             hard_us: AtomicU64::new(hard_us),
             warned: AtomicBool::new(false),
@@ -154,6 +172,7 @@ impl WatchdogState {
         self.start_us.store(now_us, Ordering::Relaxed);
         self.io_at_arm_us
             .store(native_io_total_us(), Ordering::Relaxed);
+        self.export_credit_us.store(0, Ordering::Relaxed);
         self.warned.store(false, Ordering::Relaxed);
         self.tripped.store(false, Ordering::Relaxed);
         self.last_elapsed_us.store(0, Ordering::Relaxed);
@@ -167,9 +186,23 @@ impl WatchdogState {
     pub fn elapsed_us(&self) -> u64 {
         let now_us = self.epoch.elapsed().as_micros() as u64;
         let io_us = native_io_total_us().saturating_sub(self.io_at_arm_us.load(Ordering::Relaxed));
+        let export_us = self.export_credit_us.load(Ordering::Relaxed);
         now_us
             .saturating_sub(self.start_us.load(Ordering::Relaxed))
             .saturating_sub(io_us)
+            .saturating_sub(export_us)
+    }
+
+    /// Excludes non-I/O time spent waiting on a cross-resource export call from this caller's
+    /// watchdog (the callee runs under its own watchdog). Subtracting only `wall - io_delta`
+    /// prevents double-crediting DB/KVP I/O performed inside the callee, and capping per arm
+    /// prevents a tight loop of slow export calls from stalling the tick.
+    pub(crate) fn pause_for_export(&self) -> ExportWaitGuard<'_> {
+        ExportWaitGuard {
+            state: self,
+            started: Instant::now(),
+            io_at_start: native_io_total_us(),
+        }
     }
 
     pub fn warned(&self) -> bool {
@@ -230,6 +263,26 @@ impl Drop for WatchdogGuard<'_> {
         }
         self.state.active.store(false, Ordering::Release);
         self.state.hard_us.store(self.prev_hard, Ordering::Relaxed);
+    }
+}
+
+/// RAII guard crediting non-I/O cross-resource export wait time on drop without double-counting
+/// blocking host I/O already credited via [`NATIVE_IO_US`].
+pub(crate) struct ExportWaitGuard<'a> {
+    state: &'a WatchdogState,
+    started: Instant,
+    io_at_start: u64,
+}
+
+impl Drop for ExportWaitGuard<'_> {
+    fn drop(&mut self) {
+        let wall_us = self.started.elapsed().as_micros() as u64;
+        let io_delta_us = native_io_total_us().saturating_sub(self.io_at_start);
+        let non_io_us = wall_us.saturating_sub(io_delta_us);
+        let cap = self.state.hard_us().saturating_mul(10).max(20_000);
+        let prev = self.state.export_credit_us.load(Ordering::Relaxed);
+        let next = prev.saturating_add(non_io_us).min(cap);
+        self.state.export_credit_us.store(next, Ordering::Relaxed);
     }
 }
 
@@ -1505,6 +1558,35 @@ mod io_credit_tests {
         assert!(
             wd.check_budget().is_err(),
             "CPU time must still trip the watchdog"
+        );
+    }
+
+    #[test]
+    fn slow_db_and_export_wait_do_not_double_credit_or_hide_cpu_spin() {
+        let wd = WatchdogState::new(500, 2_000);
+        let _guard = wd.arm(None);
+        {
+            let _export = wd.pause_for_export();
+            // Simulate a 150 ms DB commit inside a cross-resource export (> old 100 ms cap).
+            {
+                let _io = pause_watchdog_for_io();
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+            // Plus 4 ms of callee work inside the export.
+            std::thread::sleep(std::time::Duration::from_millis(4));
+        }
+        assert!(
+            wd.check_budget().is_ok(),
+            "slow DB inside export tripped caller watchdog ({} us)",
+            wd.elapsed_us()
+        );
+        // After the export returns, uncredited CPU time must still trip within the 2 ms budget
+        // (proving the 150 ms DB I/O was not double-subtracted).
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        assert!(
+            wd.check_budget().is_err(),
+            "CPU spin after slow export must still trip the watchdog ({} us)",
+            wd.elapsed_us()
         );
     }
 

@@ -7453,3 +7453,250 @@ end)
     assert_eq!(get("known"), ScriptValue::Int(2));
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn slow_300ms_db_write_and_cross_resource_export_complete_within_watchdog() {
+    use americasm_scripting::{DbBridge, DbRow, DbValue, KvpBridge, KvpValue};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use std::time::Duration;
+
+    struct SlowDb {
+        delay: Duration,
+        tx_count: AtomicUsize,
+        exec_count: AtomicUsize,
+    }
+
+    impl DbBridge for SlowDb {
+        fn query(&self, _: &str, _: &str, _: &[DbValue]) -> Result<Vec<DbRow>, String> {
+            Ok(Vec::new())
+        }
+
+        fn execute(&self, _: &str, _: &str, _: &[DbValue]) -> Result<u64, String> {
+            std::thread::sleep(self.delay);
+            self.exec_count.fetch_add(1, Ordering::Relaxed);
+            Ok(1)
+        }
+
+        fn execute_transaction(
+            &self,
+            _: &str,
+            steps: Vec<(String, Vec<DbValue>, bool)>,
+        ) -> Result<Vec<(u64, i64)>, String> {
+            std::thread::sleep(self.delay);
+            self.tx_count.fetch_add(1, Ordering::Relaxed);
+            Ok(vec![(1, 0); steps.len()])
+        }
+    }
+
+    struct SlowKvp {
+        delay: Duration,
+        writes: AtomicUsize,
+    }
+
+    impl KvpBridge for SlowKvp {
+        fn get_kvp(&self, _: &str, _: &str) -> Result<Option<KvpValue>, ScriptError> {
+            Ok(None)
+        }
+
+        fn set_kvp(&self, _: &str, _: &str, _: KvpValue) -> Result<(), ScriptError> {
+            std::thread::sleep(self.delay);
+            self.writes.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn delete_kvp(&self, _: &str, _: &str) -> Result<bool, ScriptError> {
+            Ok(true)
+        }
+
+        fn list_kvp_keys(&self, _: &str, _: &str) -> Result<Vec<String>, ScriptError> {
+            Ok(Vec::new())
+        }
+    }
+
+    let db = Arc::new(SlowDb {
+        delay: Duration::from_millis(300),
+        tx_count: AtomicUsize::new(0),
+        exec_count: AtomicUsize::new(0),
+    });
+    let kvp = Arc::new(SlowKvp {
+        delay: Duration::from_millis(150),
+        writes: AtomicUsize::new(0),
+    });
+
+    let (core_dir, core_bundle) = make_resource(
+        "slow_db_watchdog_core",
+        "asx-core-sim",
+        r#"
+exports("MoveMoney", function()
+    local ok = MySqlTransaction({
+        { "UPDATE asx_characters SET cash = cash - ? WHERE id = ?", { 50, 1 } },
+        { "UPDATE asx_characters SET bank = bank + ? WHERE id = ?", { 50, 1 } },
+    })
+    if not ok then
+        return "tx_failed"
+    end
+    return "committed"
+end)
+"#,
+    );
+    let (bank_dir, bank_bundle) = make_resource(
+        "slow_db_watchdog_bank",
+        "asx-bank-sim",
+        r#"
+RegisterServerCallback("bank:deposit", function(_src)
+    local res = exports["asx-core-sim"]:MoveMoney()
+    SetResourceKvp("last_tx", res)
+    return res
+end)
+
+RegisterServerCallback("bank:write_then_spin", function(_src)
+    MySqlExecute("UPDATE asx_characters SET bank = bank + ? WHERE id = ?", { 1, 1 })
+    while true do end
+end)
+"#,
+    );
+
+    let host = InMemoryHostApi::new();
+    host.set_db_bridge(Some(db.clone()));
+    host.set_kvp_bridge(Some(kvp.clone()));
+
+    let mut rt = LuaScriptRuntime::new(
+        ScriptSide::Server,
+        LuaSandboxConfig {
+            warn_budget_us: 2_000,
+            hard_budget_us: 20_000,
+            ..Default::default()
+        },
+    );
+    rt.set_db_bridge(Some(db.clone()));
+    rt.set_kvp_bridge(Some(kvp.clone()));
+    rt.load_resource(&core_bundle, &host).unwrap();
+    rt.load_resource(&bank_bundle, &host).unwrap();
+
+    // 1. Slow 300 ms MySQL transaction across a cross-resource export + 150 ms KVP write
+    //    must complete cleanly without tripping either VM's 20 ms CPU watchdog.
+    let (ok, val) = rt
+        .dispatch_server_callback(PlayerId(1), 1, "bank:deposit", vec![], &host)
+        .unwrap();
+    assert!(ok, "slow DB + export callback failed: {val:?}");
+    assert_eq!(val, ScriptValue::Str("committed".to_owned()));
+    assert_eq!(db.tx_count.load(Ordering::Relaxed), 1);
+    assert_eq!(kvp.writes.load(Ordering::Relaxed), 1);
+    assert!(!rt.is_quarantined("asx-core-sim"));
+    assert!(!rt.is_quarantined("asx-bank-sim"));
+
+    // 2. A busy loop right after a 300 ms slow DB write must STILL be caught promptly
+    //    (no leftover I/O credit leaking into Lua CPU).
+    let started = std::time::Instant::now();
+    let (ok_spin, val_spin) = rt
+        .dispatch_server_callback(PlayerId(1), 2, "bank:write_then_spin", vec![], &host)
+        .unwrap();
+    let total_ms = started.elapsed().as_millis();
+    assert!(!ok_spin, "busy loop after slow DB write must be aborted");
+    assert_eq!(
+        val_spin,
+        ScriptValue::Str("server callback watchdog timeout".to_owned())
+    );
+    assert_eq!(db.exec_count.load(Ordering::Relaxed), 1);
+    // 300 ms DB write + 20 ms CPU watchdog: must not spin for seconds.
+    assert!(
+        total_ms < 550,
+        "busy loop after slow DB write ran too long ({total_ms} ms)"
+    );
+
+    let _ = fs::remove_dir_all(&core_dir);
+    let _ = fs::remove_dir_all(&bank_dir);
+}
+
+#[test]
+fn pure_busy_loop_still_trips_watchdog_after_io_credit_fix() {
+    let (dir, bundle) = make_resource(
+        "pure_busy_loop_watchdog",
+        "spin-mod",
+        r#"
+RegisterServerCallback("spin:now", function(_src)
+    local x = 0
+    while true do
+        x = x + 1
+    end
+end)
+"#,
+    );
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(
+        ScriptSide::Server,
+        LuaSandboxConfig {
+            warn_budget_us: 500,
+            hard_budget_us: 10_000,
+            ..Default::default()
+        },
+    );
+    rt.load_resource(&bundle, &host).unwrap();
+
+    let started = std::time::Instant::now();
+    let (ok, val) = rt
+        .dispatch_server_callback(PlayerId(1), 1, "spin:now", vec![], &host)
+        .unwrap();
+    let elapsed_ms = started.elapsed().as_millis();
+    assert!(!ok, "pure busy loop must be aborted by watchdog");
+    assert_eq!(
+        val,
+        ScriptValue::Str("server callback watchdog timeout".to_owned())
+    );
+    assert!(
+        elapsed_ms < 250,
+        "pure busy loop took too long to abort ({elapsed_ms} ms)"
+    );
+
+    // Tight cross-resource loop calling a callee that burns CPU just below its own 2 ms budget
+    // must still trip the caller's watchdog once the per-arm export credit cap is exhausted.
+    let (callee_dir, callee_bundle) = make_resource(
+        "slow_export_callee_wd",
+        "slow-callee",
+        r#"
+exports("burn", function()
+    local s = 0
+    for i = 1, 20000 do
+        s = s + i
+    end
+    return s
+end)
+"#,
+    );
+    let (caller_dir, caller_bundle) = make_resource(
+        "slow_export_caller_wd",
+        "loop-caller",
+        r#"
+RegisterServerCallback("loop:exports", function(_src)
+    while true do
+        exports["slow-callee"]:burn()
+    end
+end)
+"#,
+    );
+    let mut rt2 = LuaScriptRuntime::new(ScriptSide::Server, LuaSandboxConfig::default());
+    rt2.load_resource(&callee_bundle, &host).unwrap();
+    rt2.load_resource(&caller_bundle, &host).unwrap();
+
+    let started2 = std::time::Instant::now();
+    let (ok2, val2) = rt2
+        .dispatch_server_callback(PlayerId(1), 2, "loop:exports", vec![], &host)
+        .unwrap();
+    let elapsed2_ms = started2.elapsed().as_millis();
+    assert!(!ok2, "infinite export loop must be aborted by watchdog");
+    assert_eq!(
+        val2,
+        ScriptValue::Str("server callback watchdog timeout".to_owned())
+    );
+    assert!(
+        elapsed2_ms < 250,
+        "infinite export loop took too long to abort ({elapsed2_ms} ms)"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&callee_dir);
+    let _ = fs::remove_dir_all(&caller_dir);
+}

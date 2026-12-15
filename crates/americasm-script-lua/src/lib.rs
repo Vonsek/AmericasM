@@ -3569,13 +3569,18 @@ impl LuaScriptRuntime {
         {
             let res = Arc::clone(&res_arc);
             let bridge = self.bridge.clone();
+            let wd = Arc::clone(watchdog);
             globals.set(
                 "GetResourceKvpString",
                 lua.create_function(move |_, key: String| {
+                    wd.check_budget()?;
                     let kvp = bridge.lock_recover().kvp_bridge.clone();
-                    let val = kvp
-                        .get_kvp(&res, &key)
-                        .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                    let val = {
+                        let _io = crate::sandbox::pause_watchdog_for_io();
+                        kvp.get_kvp(&res, &key)
+                    }
+                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                    wd.check_budget()?;
                     Ok(val.map(|v| v.as_string()))
                 })?,
             )?;
@@ -3583,13 +3588,18 @@ impl LuaScriptRuntime {
         {
             let res = Arc::clone(&res_arc);
             let bridge = self.bridge.clone();
+            let wd = Arc::clone(watchdog);
             globals.set(
                 "GetResourceKvpInt",
                 lua.create_function(move |_, key: String| {
+                    wd.check_budget()?;
                     let kvp = bridge.lock_recover().kvp_bridge.clone();
-                    let val = kvp
-                        .get_kvp(&res, &key)
-                        .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                    let val = {
+                        let _io = crate::sandbox::pause_watchdog_for_io();
+                        kvp.get_kvp(&res, &key)
+                    }
+                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                    wd.check_budget()?;
                     Ok(val.map_or(0_i64, |v| v.as_int()))
                 })?,
             )?;
@@ -3597,13 +3607,18 @@ impl LuaScriptRuntime {
         {
             let res = Arc::clone(&res_arc);
             let bridge = self.bridge.clone();
+            let wd = Arc::clone(watchdog);
             globals.set(
                 "GetResourceKvpFloat",
                 lua.create_function(move |_, key: String| {
+                    wd.check_budget()?;
                     let kvp = bridge.lock_recover().kvp_bridge.clone();
-                    let val = kvp
-                        .get_kvp(&res, &key)
-                        .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                    let val = {
+                        let _io = crate::sandbox::pause_watchdog_for_io();
+                        kvp.get_kvp(&res, &key)
+                    }
+                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                    wd.check_budget()?;
                     Ok(val.map_or(0.0_f64, |v| v.as_float()))
                 })?,
             )?;
@@ -3611,13 +3626,19 @@ impl LuaScriptRuntime {
         {
             let res = Arc::clone(&res_arc);
             let bridge = self.bridge.clone();
+            let wd = Arc::clone(watchdog);
             globals.set(
                 "SetResourceKvp",
                 lua.create_function(move |_, (key, raw_val): (String, Value)| {
+                    wd.check_budget()?;
                     let val_str = parse_lua_convar_value(raw_val)?;
                     let kvp = bridge.lock_recover().kvp_bridge.clone();
-                    kvp.set_kvp(&res, &key, KvpValue::String(val_str))
-                        .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                    {
+                        let _io = crate::sandbox::pause_watchdog_for_io();
+                        kvp.set_kvp(&res, &key, KvpValue::String(val_str))
+                    }
+                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                    wd.check_budget()?;
                     Ok(())
                 })?,
             )?;
@@ -3625,12 +3646,18 @@ impl LuaScriptRuntime {
         {
             let res = Arc::clone(&res_arc);
             let bridge = self.bridge.clone();
+            let wd = Arc::clone(watchdog);
             globals.set(
                 "SetResourceKvpInt",
                 lua.create_function(move |_, (key, raw_val): (String, i64)| {
+                    wd.check_budget()?;
                     let kvp = bridge.lock_recover().kvp_bridge.clone();
-                    kvp.set_kvp(&res, &key, KvpValue::Int(raw_val))
-                        .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                    {
+                        let _io = crate::sandbox::pause_watchdog_for_io();
+                        kvp.set_kvp(&res, &key, KvpValue::Int(raw_val))
+                    }
+                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                    wd.check_budget()?;
                     Ok(())
                 })?,
             )?;
@@ -3638,12 +3665,18 @@ impl LuaScriptRuntime {
         {
             let res = Arc::clone(&res_arc);
             let bridge = self.bridge.clone();
+            let wd = Arc::clone(watchdog);
             globals.set(
                 "SetResourceKvpFloat",
                 lua.create_function(move |_, (key, raw_val): (String, f64)| {
+                    wd.check_budget()?;
                     let kvp = bridge.lock_recover().kvp_bridge.clone();
-                    kvp.set_kvp(&res, &key, KvpValue::Float(raw_val))
-                        .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                    {
+                        let _io = crate::sandbox::pause_watchdog_for_io();
+                        kvp.set_kvp(&res, &key, KvpValue::Float(raw_val))
+                    }
+                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                    wd.check_budget()?;
                     Ok(())
                 })?,
             )?;
@@ -3651,26 +3684,38 @@ impl LuaScriptRuntime {
         {
             let res = Arc::clone(&res_arc);
             let bridge = self.bridge.clone();
+            let wd = Arc::clone(watchdog);
             globals.set(
                 "DeleteResourceKvp",
                 lua.create_function(move |_, key: String| {
+                    wd.check_budget()?;
                     let kvp = bridge.lock_recover().kvp_bridge.clone();
-                    kvp.delete_kvp(&res, &key)
-                        .map_err(|e| mlua::Error::RuntimeError(e.to_string()))
+                    let deleted = {
+                        let _io = crate::sandbox::pause_watchdog_for_io();
+                        kvp.delete_kvp(&res, &key)
+                    }
+                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                    wd.check_budget()?;
+                    Ok(deleted)
                 })?,
             )?;
         }
         {
             let res = Arc::clone(&res_arc);
             let bridge = self.bridge.clone();
+            let wd = Arc::clone(watchdog);
             globals.set(
                 "StartFindKvp",
                 lua.create_function(move |_, prefix: Option<String>| {
+                    wd.check_budget()?;
                     let pref = prefix.unwrap_or_default();
                     let kvp = bridge.lock_recover().kvp_bridge.clone();
-                    let keys = kvp
-                        .list_kvp_keys(&res, &pref)
-                        .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                    let keys = {
+                        let _io = crate::sandbox::pause_watchdog_for_io();
+                        kvp.list_kvp_keys(&res, &pref)
+                    }
+                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                    wd.check_budget()?;
                     bridge
                         .lock_recover()
                         .kvp_find_handles
@@ -4645,9 +4690,10 @@ impl LuaScriptRuntime {
                                 "database bridge is not available on this server".to_owned(),
                             )
                         })?;
-                        let io_started = std::time::Instant::now();
-                        let rows = db.query(&res, &sql, &bound);
-                        crate::sandbox::credit_native_io(io_started);
+                        let rows = {
+                            let _io = crate::sandbox::pause_watchdog_for_io();
+                            db.query(&res, &sql, &bound)
+                        };
                         let rows = rows.map_err(mlua::Error::RuntimeError)?;
                         wd.check_budget()?;
                         db_rows_to_lua_table(lua, rows)
@@ -4684,9 +4730,10 @@ impl LuaScriptRuntime {
                                 "database bridge is not available on this server".to_owned(),
                             )
                         })?;
-                        let io_started = std::time::Instant::now();
-                        let affected = db.execute(&res, &sql, &bound);
-                        crate::sandbox::credit_native_io(io_started);
+                        let affected = {
+                            let _io = crate::sandbox::pause_watchdog_for_io();
+                            db.execute(&res, &sql, &bound)
+                        };
                         let affected = affected.map_err(mlua::Error::RuntimeError)?;
                         wd.check_budget()?;
                         Ok(i64::try_from(affected).unwrap_or(i64::MAX))
@@ -4740,9 +4787,10 @@ impl LuaScriptRuntime {
                                 "database bridge is not available on this server".to_owned(),
                             )
                         })?;
-                        let io_started = std::time::Instant::now();
-                        let outcome = db.execute_transaction(&res, steps);
-                        crate::sandbox::credit_native_io(io_started);
+                        let outcome = {
+                            let _io = crate::sandbox::pause_watchdog_for_io();
+                            db.execute_transaction(&res, steps)
+                        };
                         let results = outcome.map_err(mlua::Error::RuntimeError)?;
                         wd.check_budget()?;
                         let out = lua.create_table()?;
@@ -4795,9 +4843,10 @@ impl LuaScriptRuntime {
                                     "database bridge is not available on this server".to_owned(),
                                 )
                             })?;
-                            let io_started = std::time::Instant::now();
-                            let outcome = db.change_column(MYSQL_SHARED_RESOURCE, &change);
-                            crate::sandbox::credit_native_io(io_started);
+                            let outcome = {
+                                let _io = crate::sandbox::pause_watchdog_for_io();
+                                db.change_column(MYSQL_SHARED_RESOURCE, &change)
+                            };
                             outcome
                                 .map_err(|e| mlua::Error::RuntimeError(format!("MySQL: {e}")))?;
                             wd.check_budget()?;
@@ -4817,24 +4866,25 @@ impl LuaScriptRuntime {
                                 "database bridge is not available on this server".to_owned(),
                             )
                         })?;
-                        let io_started = std::time::Instant::now();
-                        let outcome = match t.verb {
-                            MySqlVerb::Select => db
-                                .query(MYSQL_SHARED_RESOURCE, &t.sql, &t.params)
-                                .map(MySqlOutcome::Rows),
-                            MySqlVerb::Insert => db
-                                .execute_insert(
-                                    MYSQL_SHARED_RESOURCE,
-                                    &t.sql,
-                                    &t.params,
-                                    t.main_table.as_deref().unwrap_or_default(),
-                                )
-                                .map(|(affected, id)| MySqlOutcome::Inserted(affected, id)),
-                            _ => db
-                                .execute(MYSQL_SHARED_RESOURCE, &t.sql, &t.params)
-                                .map(MySqlOutcome::Changed),
+                        let outcome = {
+                            let _io = crate::sandbox::pause_watchdog_for_io();
+                            match t.verb {
+                                MySqlVerb::Select => db
+                                    .query(MYSQL_SHARED_RESOURCE, &t.sql, &t.params)
+                                    .map(MySqlOutcome::Rows),
+                                MySqlVerb::Insert => db
+                                    .execute_insert(
+                                        MYSQL_SHARED_RESOURCE,
+                                        &t.sql,
+                                        &t.params,
+                                        t.main_table.as_deref().unwrap_or_default(),
+                                    )
+                                    .map(|(affected, id)| MySqlOutcome::Inserted(affected, id)),
+                                _ => db
+                                    .execute(MYSQL_SHARED_RESOURCE, &t.sql, &t.params)
+                                    .map(MySqlOutcome::Changed),
+                            }
                         };
-                        crate::sandbox::credit_native_io(io_started);
                         let outcome = outcome
                             .map_err(|e| mlua::Error::RuntimeError(format!("MySQL: {e}")))?;
                         wd.check_budget()?;
@@ -4908,18 +4958,19 @@ impl LuaScriptRuntime {
                                     "database bridge is not available on this server".to_owned(),
                                 )
                             })?;
-                        let io_started = std::time::Instant::now();
-                        let outcome = db.execute_transaction(
-                            MYSQL_SHARED_RESOURCE,
-                            translated
-                                .into_iter()
-                                .map(|t| {
-                                    let query = t.verb.is_query();
-                                    (t.sql, t.params, query)
-                                })
-                                .collect(),
-                        );
-                        crate::sandbox::credit_native_io(io_started);
+                        let outcome = {
+                            let _io = crate::sandbox::pause_watchdog_for_io();
+                            db.execute_transaction(
+                                MYSQL_SHARED_RESOURCE,
+                                translated
+                                    .into_iter()
+                                    .map(|t| {
+                                        let query = t.verb.is_query();
+                                        (t.sql, t.params, query)
+                                    })
+                                    .collect(),
+                            )
+                        };
                         outcome.map_err(|e| mlua::Error::RuntimeError(format!("MySQL: {e}")))?;
                         wd.check_budget()?;
                         Ok(true)
@@ -6728,9 +6779,15 @@ impl LuaScriptRuntime {
                                         "re-entrant cross-resource export cycle calling '{target_res}:{export_name}'"
                                     ))
                                 })?;
-                                let result = locked
-                                    .call_registered_export(Some(&self_res), &export_name, &sv_args)
-                                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                                let result = {
+                                    let _export_wait = wd_call.pause_for_export();
+                                    locked.call_registered_export(
+                                        Some(&self_res),
+                                        &export_name,
+                                        &sv_args,
+                                    )
+                                }
+                                .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
                                 drop(locked);
                                 wd_call.check_budget()?;
                                 script_to_lua_value(lua, &result)
