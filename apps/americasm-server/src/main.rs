@@ -129,6 +129,10 @@ struct Cli {
     /// Local development opt-in: grant automatic admin privileges to loopback UDP clients.
     #[arg(long, default_value_t = false)]
     dev_loopback_admin: bool,
+
+    /// Development mode: restart a resource automatically when one of its files is saved.
+    #[arg(long, default_value_t = false)]
+    dev: bool,
 }
 
 fn main() -> ExitCode {
@@ -336,6 +340,9 @@ fn run_server() -> std::result::Result<(), String> {
     }
     if cli.dev_loopback_admin {
         cfg.allow_loopback_admin = true;
+    }
+    if cli.dev {
+        cfg.hot_reload = true;
     }
     // Audit setup-01: if the server.cfg fallback was loaded, point the setup wizard at it (it
     // refuses to write .cfg files) instead of creating a server.toml that would shadow it.

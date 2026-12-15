@@ -3194,6 +3194,9 @@ pub struct Server {
     voice_router: VoiceRouter,
     webhook: WebhookDispatcher,
     resource_mgr: ResourceManager,
+    /// Restarts resources whose files changed (`hot_reload` / `--dev`).
+    hot_reload: crate::hot_reload::HotReloader,
+    hot_reload_synced_at: Option<Instant>,
     pending_resource_config_applies:
         Arc<Mutex<Vec<(String, BTreeMap<String, americasm_resources::ConfigValue>)>>>,
     asset_http: Option<AssetHttpServer>,
@@ -3378,6 +3381,7 @@ pub struct Server {
 impl Server {
     /// Binds a non-blocking UDP socket according to `config` and initializes server state.
     pub fn bind(mut config: ServerConfig) -> io::Result<Self> {
+        let hot_reload = crate::hot_reload::HotReloader::spawn(config.hot_reload);
         config.sanitize();
         let socket = UdpSocket::bind(&config.bind)?;
         socket.set_nonblocking(true)?;
@@ -4203,6 +4207,8 @@ impl Server {
             tick_hist_sum_secs: 0.0,
             voice_router: VoiceRouter::default(),
             webhook,
+            hot_reload,
+            hot_reload_synced_at: None,
             resource_mgr,
             pending_resource_config_applies,
             asset_http,
@@ -5619,6 +5625,69 @@ impl Server {
         }
     }
 
+    /// Hands the running resources' folders to the hot-reload watcher and restarts the ones whose
+    /// files changed. Disk access happens on the watcher thread, never here.
+    fn poll_hot_reload(&mut self, now: Instant) {
+        if !self.hot_reload.enabled() {
+            self.hot_reload_synced_at = None;
+            return;
+        }
+        if self
+            .hot_reload_synced_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(1))
+        {
+            self.hot_reload_synced_at = Some(now);
+            let roots = self
+                .resource_mgr
+                .catalog()
+                .running()
+                .iter()
+                .map(|(name, bundle)| (name.clone(), bundle.root_dir.clone()))
+                .collect();
+            self.hot_reload.set_roots(roots);
+        }
+        for name in self.hot_reload.drain() {
+            if !self.resource_mgr.catalog().is_running(&name) {
+                continue;
+            }
+            let line = match self.restart_resource(&name) {
+                Ok(_) => format!("hot reload: restarted '{name}' after a file change"),
+                Err(err) => format!("hot reload: '{name}' changed but did not restart: {err}"),
+            };
+            tracing::info!("{line}");
+            self.log_buffer.push("INFO", "resources", line);
+        }
+    }
+
+    /// Turns hot reload on or off and saves the choice to `server.toml` when there is one.
+    fn set_hot_reload(&mut self, on: bool) -> (u16, String) {
+        self.hot_reload.set_enabled(on);
+        self.config.hot_reload = on;
+        let saved = self
+            .config
+            .config_path
+            .as_deref()
+            .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("toml")))
+            .and_then(|p| std::fs::read_to_string(p).ok().map(|t| (p.to_path_buf(), t)))
+            .is_some_and(|(path, text)| {
+                let next = crate::config::patch_server_toml_keys(
+                    &text,
+                    &[("resources", &["hot_reload"], on.to_string())],
+                );
+                crate::config::write_config_atomically(&path, &next).is_ok()
+            });
+        self.audit_log.record(
+            "admin_http",
+            "hot_reload",
+            "server",
+            format!("enabled={on} saved={saved}"),
+        );
+        (
+            200,
+            format!(r#"{{"ok":true,"enabled":{on},"saved_file":{saved}}}"#),
+        )
+    }
+
     /// Restarts (hot-reloads) a resource, broadcasting its LMP2-authenticated `ResourceManifest`
     /// and BLAKE3 delta JSON to connected clients without disconnecting them.
     pub fn restart_resource(
@@ -6495,10 +6564,25 @@ impl Server {
             AdminApiRequest::StageStarter(mode) => {
                 crate::config::stage_starter(self.config.config_path.as_deref(), mode)
             }
+            AdminApiRequest::ApplyRecipe(recipe) => {
+                let result = crate::recipes::apply_recipe(
+                    self.config.config_path.as_deref(),
+                    &self.config.resources_dir,
+                    recipe,
+                );
+                self.audit_log.record(
+                    "admin_http",
+                    "apply_recipe",
+                    recipe.id(),
+                    format!("status={}", result.0),
+                );
+                result
+            }
+            AdminApiRequest::SetHotReload(on) => self.set_hot_reload(on),
             AdminApiRequest::GetSetup => (
                 200,
                 format!(
-                    r#"{{"name":"{}","preset":"{}","max_players":{},"visibility":"{}","bind":"{}","onesync_population_mode":"{}","web_panel_bind":"{}"}}"#,
+                    r#"{{"name":"{}","preset":"{}","max_players":{},"visibility":"{}","bind":"{}","onesync_population_mode":"{}","web_panel_bind":"{}","hot_reload":{}}}"#,
                     escape_json_str(&self.config.name),
                     self.config.preset,
                     self.config.max_players,
@@ -6506,6 +6590,7 @@ impl Server {
                     escape_json_str(&self.config.bind),
                     self.config.onesync_population_mode,
                     escape_json_str(self.config.web_panel_bind.as_deref().unwrap_or("")),
+                    self.hot_reload.enabled(),
                 ),
             ),
             AdminApiRequest::SaveSetup { patch }
@@ -9746,6 +9831,9 @@ impl Server {
 
         // 5e. Apply any live F16 resource config updates committed during Admin HTTP / WebPanel poll.
         self.apply_pending_resource_configs();
+
+        // 5f. Restart resources whose files were saved (hot reload, off unless enabled).
+        self.poll_hot_reload(now);
 
         phases[4] = take_lap_us(&mut lap);
         // 6. Periodic signed heartbeat to configured resource-based masterlist (non-blocking).

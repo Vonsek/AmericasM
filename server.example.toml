@@ -144,6 +144,10 @@ enabled_resources = [
 # Resources listed here are skipped even if present in resources_dir or enabled_resources.
 disabled_resources = []
 
+# Restart a running resource by itself shortly after one of its files is saved. Handy while
+# writing scripts; also switchable in the web panel. `--dev` turns it on for one run.
+hot_reload = false
+
 [admin]
 # Enable server-authoritative movement & combat anticheat checks.
 enable_anticheat = true

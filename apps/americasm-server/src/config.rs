@@ -496,6 +496,10 @@ enabled_resources = [
 # Resources listed here are skipped even if present in resources_dir or enabled_resources.
 disabled_resources = []
 
+# Restart a running resource by itself shortly after one of its files is saved. Handy while
+# writing scripts; also switchable in the web panel. `--dev` turns it on for one run.
+hot_reload = false
+
 [admin]
 # Enable server-authoritative movement & combat anticheat checks.
 enable_anticheat = true
@@ -1420,6 +1424,7 @@ const KNOWN_SERVER_TOML_KEYS: &[&str] = &[
     "enable_voice",
     "enabled_resources",
     "disabled_resources",
+    "hot_reload",
     "principals",
     "rules",
     "allow_http_resources",
@@ -2570,6 +2575,9 @@ pub struct ServerConfig {
     pub enabled_resources_explicit: bool,
     /// List of Lua 5.4 resources explicitly disabled in `server.toml`.
     pub disabled_resources: Vec<String>,
+    /// Restart a running resource shortly after one of its files changes (`hot_reload`,
+    /// off by default; `--dev` turns it on).
+    pub hot_reload: bool,
     /// Persistent ACE principal inheritance links (`(child, parent)`) from `[ace].principals` / `add_principal`.
     pub ace_principals: Vec<(String, String)>,
     /// Persistent ACE rules (`(principal, object, allow)`) from `[ace].rules` / `add_ace`.
@@ -2778,6 +2786,7 @@ impl Default for ServerConfig {
             enabled_resources: Vec::new(),
             enabled_resources_explicit: false,
             disabled_resources: Vec::new(),
+            hot_reload: false,
             ace_principals: Vec::new(),
             ace_rules: Vec::new(),
             allow_http_resources: Vec::new(),
@@ -2999,6 +3008,11 @@ impl ServerConfig {
                 }
                 "resources_dir" if !unquoted.is_empty() => {
                     cfg.resources_dir = PathBuf::from(unquoted);
+                }
+                "hot_reload" => {
+                    if let Some(on) = parse_bool(unquoted) {
+                        cfg.hot_reload = on;
+                    }
                 }
                 "bot" | "bot_mode" if !unquoted.is_empty() => {
                     if let Ok(mode) = unquoted.parse::<BotMode>() {

@@ -319,6 +319,10 @@ pub enum AdminApiRequest {
     },
     GetSetup,
     StageStarter(crate::config::WorldPreset),
+    /// `POST /v1/setup {"recipe":"rp|freeroam|race"}`: rewrite server.toml for the next start.
+    ApplyRecipe(crate::recipes::Recipe),
+    /// `POST /v1/hot-reload {"enabled":bool}`.
+    SetHotReload(bool),
     SaveSetup {
         patch: SetupWizardPatch,
     },
@@ -1376,6 +1380,23 @@ impl AdminHttpServer {
                 }
             }
             ("GET", "/v1/setup") => AdminApiRequest::GetSetup,
+            ("POST", "/v1/hot-reload") => match parse_json_bool(body_str, "enabled") {
+                Some(on) => AdminApiRequest::SetHotReload(on),
+                None => {
+                    return build_json_response(400, r#"{"error":"send enabled: true or false"}"#);
+                }
+            },
+            ("POST", "/v1/setup") if find_json_field_value(body_str, "recipe").is_some() => {
+                match parse_json_str(body_str, "recipe").and_then(|r| r.parse().ok()) {
+                    Some(recipe) => AdminApiRequest::ApplyRecipe(recipe),
+                    None => {
+                        return build_json_response(
+                            400,
+                            r#"{"error":"Choose the RP, Freeroam or Race recipe"}"#,
+                        );
+                    }
+                }
+            }
             ("POST", "/v1/setup") => {
                 let patch = parse_setup_wizard_patch(body_str);
                 if find_json_field_value(body_str, "starter").is_some() {
@@ -3875,6 +3896,11 @@ fn sensitive_action_for_request(
             params.insert("starter".to_owned(), format!("{mode:?}"));
             Some((SensitiveAction::ModifyServerPolicy, "server".to_owned(), params))
         }
+        AdminApiRequest::ApplyRecipe(recipe) => {
+            params.insert("operation".to_owned(), "apply_recipe".to_owned());
+            params.insert("recipe".to_owned(), recipe.id().to_owned());
+            Some((SensitiveAction::ModifyServerPolicy, "server".to_owned(), params))
+        }
         AdminApiRequest::Backup => {
             Some((SensitiveAction::TriggerBackup, "sqlite".to_owned(), params))
         }
@@ -5021,7 +5047,7 @@ fn build_static_response(status: u16, content_type: &str, body: &str) -> Vec<u8>
          Cache-Control: no-store\r\n\
          X-Content-Type-Options: nosniff\r\n\
          X-Frame-Options: DENY\r\n\
-         Content-Security-Policy: default-src 'self'; style-src 'self'; script-src 'self'; frame-ancestors 'none'\r\n\
+         Content-Security-Policy: default-src 'self'; style-src 'self'; script-src 'self'; connect-src 'self' https://americasm.tech https://api.github.com https://raw.githubusercontent.com; frame-ancestors 'none'\r\n\
          Connection: close\r\n\r\n",
         body.len()
     );
@@ -5103,7 +5129,7 @@ pub const BUILTIN_PANEL_HTML: &str = r#"<!DOCTYPE html>
         </div>
 
         <section class="card">
-          <div class="card-h"><h2>Performance (resmon) &amp; Hot-Reload</h2></div>
+          <div class="card-h"><h2>Performance (resmon) &amp; Hot-Reload</h2><label class="check" title="Restart a resource by itself when one of its files is saved"><input id="hr-toggle" type="checkbox" disabled> Reload on save</label></div>
           <div class="table-wrap">
             <table>
               <thead><tr><th>Resource</th><th>Avg (us)</th><th>Peak (us)</th><th>RAM (KiB)</th><th>Handles</th><th>Status</th><th>Actions</th></tr></thead>
@@ -5123,6 +5149,34 @@ pub const BUILTIN_PANEL_HTML: &str = r#"<!DOCTYPE html>
             <button id="up-btn" type="submit" class="btn btn-primary">Upload</button>
           </form>
           <div id="up-msg" class="msg" role="status" aria-live="polite"></div>
+        </section>
+
+        <section class="card">
+          <div class="card-h"><h2>Install from the Scripts page</h2><a class="btn btn-sm" href="https://americasm.tech/scripts" target="_blank" rel="noopener">Open the Scripts page</a></div>
+          <p class="muted">Scripts shared on americasm.tech. You see the GitHub repository and every file before anything is installed.</p>
+          <form id="sc-form" class="row" autocomplete="off">
+            <input id="sc-q" type="search" class="input" placeholder="Search scripts" aria-label="Search scripts" maxlength="80">
+            <button type="submit" class="btn">Search</button>
+          </form>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Script</th><th>Author</th><th>Repository</th><th>Actions</th></tr></thead>
+              <tbody id="sc-rows"><tr><td colspan="4" class="muted">Search to see scripts.</td></tr></tbody>
+            </table>
+          </div>
+          <div id="sc-confirm" class="stack" hidden>
+            <p id="sc-confirm-title"></p>
+            <label class="field" id="sc-root-wrap" hidden><span>Folder to install</span><select id="sc-root" class="input"></select></label>
+            <label class="field"><span>Resource name</span><input id="sc-name" type="text" class="input mono" maxlength="64"></label>
+            <div id="sc-files" class="console-box file-list" role="list"></div>
+            <div class="row">
+              <label class="check"><input id="sc-overwrite" type="checkbox"> Replace existing</label>
+              <label class="check"><input id="sc-start" type="checkbox" checked> Start it</label>
+              <button id="sc-install" type="button" class="btn btn-primary">Install</button>
+              <button id="sc-cancel" type="button" class="btn">Cancel</button>
+            </div>
+          </div>
+          <div id="sc-msg" class="msg" role="status" aria-live="polite"></div>
         </section>
 
         <section class="card">
@@ -5262,6 +5316,20 @@ pub const BUILTIN_SETUP_HTML: &str = r#"<!DOCTYPE html>
       <button id="starter-save-btn" type="button" class="btn btn-primary">Save for next start</button>
       <div id="starter-msg" class="msg" role="status" aria-live="polite"></div>
     </section>
+    <section class="card stack">
+      <h2>Recipes</h2>
+      <p>Turn this server into a ready roleplay, freeroam or race server. The recipe sets the startup resources and world rules in server.toml and keeps your name, ports and admins. The old file is saved as server.toml.before-recipe. Restart the server to start it.</p>
+      <label class="field"><span>Recipe</span>
+        <select id="s-recipe" class="input">
+          <option value="" selected>Choose a recipe</option>
+          <option value="rp">Roleplay: characters, jobs, money, houses and cars (ASX)</option>
+          <option value="freeroam">Freeroam: open world with cars and chat</option>
+          <option value="race">Race: checkpoint races with a leaderboard</option>
+        </select>
+      </label>
+      <button id="recipe-btn" type="button" class="btn btn-primary">Use this recipe</button>
+      <div id="recipe-msg" class="msg" role="status" aria-live="polite"></div>
+    </section>
   </div>
   <script src="/panel.js"></script>
 </body>
@@ -5319,6 +5387,8 @@ th { background-color: #161C24; color: #8B99AD; font-size: 11px; text-transform:
 td.cell-actions { white-space: nowrap; }
 .console-box { background-color: #11161E; border: 1px solid #2E3A4B; height: 240px; overflow-y: auto; padding: 10px; font-family: Consolas, ui-monospace, monospace; font-size: 12px; }
 .log-row { white-space: pre-wrap; margin-bottom: 3px; }
+[hidden] { display: none !important; }
+.console-box.file-list { height: auto; min-height: 0; max-height: 240px; }
 .tabbar { display: flex; gap: 6px; border-bottom: 1px solid #2E3A4B; padding-bottom: 8px; overflow-x: auto; }
 .tab-btn { background-color: #1B222C; color: #9AB0C4; border: 1px solid #2E3A4B; padding: 7px 14px; font-size: 13px; font-weight: 600; font-family: inherit; cursor: pointer; white-space: nowrap; }
 .tab-btn:hover { color: #E6ECF5; background-color: #232C39; }
@@ -5453,6 +5523,22 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
         setMsg(msg, "Saved to server.toml.", "ok");
       } else {
         setMsg(msg, "Couldn't save: " + describe(r), "err");
+      }
+    });
+    const recipeBtn = el("recipe-btn");
+    recipeBtn.addEventListener("click", async function () {
+      token = tokIn.value.trim();
+      const msg = el("recipe-msg");
+      const recipe = el("s-recipe").value;
+      if (!token) { setMsg(msg, "Paste the admin token first.", "err"); tokIn.focus(); return; }
+      if (!recipe) { setMsg(msg, "Choose a recipe.", "err"); return; }
+      recipeBtn.disabled = true;
+      const r = await api("POST", "/v1/setup", { recipe });
+      recipeBtn.disabled = false;
+      if (r.ok && r.data && r.data.restart_required === true) {
+        setMsg(msg, "Saved with " + r.data.resource_count + " resources. Restart the server to start it. The old file is " + r.data.backup + ".", "ok");
+      } else {
+        setMsg(msg, r.ok ? "The server did not confirm the recipe." : describe(r), "err");
       }
     });
     if (token) { loadSetup(); }
@@ -5707,6 +5793,202 @@ pub const BUILTIN_PANEL_JS: &str = r#""use strict";
     }
     refresh();
   });
+  async function sendPack(name, overwrite, start, entries) {
+    const parts = ["AMPACK1\nname " + name + "\noverwrite " + (overwrite ? "1" : "0") + "\nstart " + (start ? "1" : "0") + "\n"];
+    for (const e of entries) {
+      parts.push("file " + e.blob.size + " " + e.rel + "\n");
+      parts.push(e.blob);
+    }
+    parts.push("end\n");
+    try {
+      const res = await fetch("/v1/resources/upload", {
+        method: "POST",
+        headers: { Authorization: "Bearer " + token, "Content-Type": "application/octet-stream" },
+        body: new Blob(parts, { type: "application/octet-stream" }),
+        cache: "no-store"
+      });
+      const data = await res.json().catch(function () { return {}; });
+      return { ok: res.ok, status: res.status, data: data || {} };
+    } catch (_) {
+      return { ok: false, status: 0, data: {} };
+    }
+  }
+
+  const hrToggle = el("hr-toggle");
+  let hrLoaded = false;
+  async function loadHotReload() {
+    if (!token || hrLoaded) { return; }
+    const r = await api("GET", "/v1/setup");
+    if (r.ok && r.data && typeof r.data.hot_reload === "boolean") {
+      hrLoaded = true;
+      hrToggle.checked = r.data.hot_reload;
+      hrToggle.disabled = false;
+    }
+  }
+  loadHotReload();
+  setInterval(loadHotReload, 5000);
+  hrToggle.addEventListener("change", async function () {
+    const on = hrToggle.checked;
+    hrToggle.disabled = true;
+    const r = await api("POST", "/v1/hot-reload", { enabled: on });
+    hrToggle.disabled = false;
+    if (r.ok) {
+      appendLog(on ? "Reload on save is on. Saving a file in a running resource restarts it." : "Reload on save is off.");
+    } else {
+      hrToggle.checked = !on;
+      appendLog("Couldn't change reload on save: " + describe(r));
+    }
+  });
+
+  const SCRIPTS_API = "https://americasm.tech/scripts-api";
+  const BLOCKED = /\.(exe|dll|asi|sys|drv|ocx|cpl|scr|com|msi|msp|bat|cmd|ps1|psm1|vbs|vbe|wsf|wsh|hta|lnk|reg|jar|so|dylib|sh)$/i;
+  const MANIFESTS = ["resource.toml", "fxmanifest.lua", "__resource.lua"];
+  let scPlan = null;
+  function scCell(row, text) { const td = document.createElement("td"); td.textContent = text; row.appendChild(td); return td; }
+  function safeName(s) { return String(s || "").replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 64); }
+  async function scSearch() {
+    const body = el("sc-rows");
+    const msg = el("sc-msg");
+    setMsg(msg, "Loading scripts...", "");
+    let data;
+    try {
+      const res = await fetch(SCRIPTS_API + "/scripts?q=" + encodeURIComponent(el("sc-q").value.trim()), { cache: "no-store" });
+      data = await res.json();
+      if (!res.ok) { throw new Error(data && data.error ? data.error : "HTTP " + res.status); }
+    } catch (e) {
+      setMsg(msg, "Couldn't reach the Scripts page: " + e.message, "err");
+      return;
+    }
+    body.textContent = "";
+    const list = (data.scripts || []).filter(function (s) { return s.repo; });
+    if (!list.length) {
+      const tr = document.createElement("tr");
+      const td = scCell(tr, "No scripts found.");
+      td.colSpan = 4; td.className = "muted";
+      body.appendChild(tr);
+    }
+    for (const s of list) {
+      const tr = document.createElement("tr");
+      scCell(tr, s.title + (s.version ? " " + s.version : ""));
+      scCell(tr, s.author && s.author.name ? s.author.name : "");
+      scCell(tr, s.repo).className = "mono";
+      const act = scCell(tr, "");
+      const b = document.createElement("button");
+      b.type = "button"; b.className = "btn btn-sm btn-primary"; b.textContent = "Install";
+      b.addEventListener("click", function () { scPrepare(s, b); });
+      act.appendChild(b);
+      body.appendChild(tr);
+    }
+    setMsg(msg, list.length ? "" : "", "");
+  }
+  async function gh(path) {
+    const res = await fetch("https://api.github.com" + path, { headers: { Accept: "application/vnd.github+json" }, cache: "no-store" });
+    const data = await res.json().catch(function () { return {}; });
+    if (!res.ok) { throw new Error(res.status === 403 ? "GitHub is limiting requests. Try again in a while." : (data.message || "HTTP " + res.status)); }
+    return data;
+  }
+  function scShowRoot() {
+    const root = el("sc-root").value;
+    const prefix = root ? root + "/" : "";
+    const files = [];
+    let skipped = 0;
+    let bytes = 0;
+    for (const t of scPlan.tree) {
+      if (t.type !== "blob" || !t.path.startsWith(prefix)) { continue; }
+      const rel = t.path.slice(prefix.length);
+      if (rel.split("/").some(function (p) { return p.charAt(0) === "."; })) { continue; }
+      if (BLOCKED.test(rel)) { skipped++; continue; }
+      files.push({ path: t.path, rel: rel, size: t.size || 0 });
+      bytes += t.size || 0;
+    }
+    scPlan.files = files;
+    el("sc-name").value = safeName(root ? root.split("/").pop() : scPlan.repo.split("/")[1]);
+    const box = el("sc-files");
+    box.textContent = "";
+    for (const f of files) {
+      const div = document.createElement("div");
+      div.className = "log-row mono"; div.setAttribute("role", "listitem");
+      div.textContent = f.rel + "  (" + Math.max(1, Math.round(f.size / 1024)) + " KiB)";
+      box.appendChild(div);
+    }
+    el("sc-confirm-title").textContent = "Install from github.com/" + scPlan.repo + " (" + scPlan.branch + "): " + files.length + " files, " + Math.max(1, Math.round(bytes / 1024)) + " KiB." + (skipped ? " Left out " + skipped + (skipped === 1 ? " program or shell file." : " program or shell files.") : "");
+    el("sc-install").disabled = !files.length || bytes > 63 * 1024 * 1024 || files.length > 4096;
+  }
+  async function scPrepare(s, btn) {
+    const msg = el("sc-msg");
+    btn.disabled = true;
+    setMsg(msg, "Reading github.com/" + s.repo + "...", "");
+    try {
+      const info = await gh("/repos/" + s.repo);
+      const branch = info.default_branch || "main";
+      const tree = await gh("/repos/" + s.repo + "/git/trees/" + encodeURIComponent(branch) + "?recursive=1");
+      const roots = [];
+      for (const t of tree.tree || []) {
+        const base = t.path.split("/").pop();
+        if (t.type === "blob" && MANIFESTS.indexOf(base) >= 0) {
+          const dir = t.path.slice(0, Math.max(0, t.path.length - base.length - 1));
+          if (roots.indexOf(dir) < 0 && !dir.split("/").some(function (p) { return p.charAt(0) === "."; })) { roots.push(dir); }
+        }
+      }
+      if (!roots.length) { throw new Error("That repository has no resource.toml or fxmanifest.lua, so it isn't a resource."); }
+      roots.sort(function (a, b) { return a.length - b.length || a.localeCompare(b); });
+      scPlan = { repo: s.repo, branch: branch, tree: tree.tree || [], files: [] };
+      const sel = el("sc-root");
+      sel.textContent = "";
+      for (const r of roots) {
+        const o = document.createElement("option");
+        o.value = r; o.textContent = r || "(top of the repository)";
+        sel.appendChild(o);
+      }
+      el("sc-root-wrap").hidden = roots.length < 2;
+      scShowRoot();
+      el("sc-confirm").hidden = false;
+      setMsg(msg, tree.truncated ? "This repository is very large; only part of it is listed." : "", tree.truncated ? "err" : "");
+    } catch (e) {
+      setMsg(msg, "Couldn't read the repository: " + e.message, "err");
+    }
+    btn.disabled = false;
+  }
+  el("sc-root").addEventListener("change", scShowRoot);
+  el("sc-cancel").addEventListener("click", function () { el("sc-confirm").hidden = true; scPlan = null; setMsg(el("sc-msg"), "", ""); });
+  el("sc-form").addEventListener("submit", function (ev) { ev.preventDefault(); scSearch(); });
+  el("sc-install").addEventListener("click", async function () {
+    const msg = el("sc-msg");
+    const btn = el("sc-install");
+    const name = el("sc-name").value.trim();
+    if (!scPlan || !scPlan.files.length) { return; }
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(name)) { setMsg(msg, "Use letters, numbers, - and _ for the name.", "err"); return; }
+    btn.disabled = true;
+    const entries = [];
+    try {
+      let done = 0;
+      for (const f of scPlan.files) {
+        setMsg(msg, "Downloading " + (++done) + " of " + scPlan.files.length + "...", "");
+        const url = "https://raw.githubusercontent.com/" + scPlan.repo + "/" + encodeURIComponent(scPlan.branch) + "/" + f.path.split("/").map(encodeURIComponent).join("/");
+        const res = await fetch(url, { cache: "no-store" });
+        if (!res.ok) { throw new Error(f.rel + ": HTTP " + res.status); }
+        entries.push({ rel: f.rel, blob: await res.blob() });
+      }
+    } catch (e) {
+      btn.disabled = false;
+      setMsg(msg, "Download failed, nothing was installed: " + e.message, "err");
+      return;
+    }
+    setMsg(msg, "Installing...", "");
+    const r = await sendPack(name, el("sc-overwrite").checked, el("sc-start").checked, entries);
+    btn.disabled = false;
+    if (r.ok) {
+      const d = r.data;
+      setMsg(msg, (d.replaced ? "Replaced " : "Installed ") + d.resource + " from " + scPlan.repo + (d.started ? " and started it." : "."), "ok");
+      appendLog("Installed resource " + d.resource + " from github.com/" + scPlan.repo);
+      el("sc-confirm").hidden = true;
+      scPlan = null;
+    } else {
+      setMsg(msg, "Install refused: " + describe(r), "err");
+    }
+    refresh();
+  });
+
   el("cmd-form").addEventListener("submit", async function (ev) {
     ev.preventDefault();
     const cmd = el("cmd-input").value.trim();
