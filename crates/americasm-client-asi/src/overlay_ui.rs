@@ -40,9 +40,11 @@ use americasm_scripting::{HudNotice, NoticeKind};
 /// Logical font family used by the standalone Design #2 overlay renderer.
 #[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
 pub enum OverlayFont {
-    /// Embedded Red Hat Display (Regular, Medium, SemiBold static faces): the overlay's UI font,
-    /// drawn by `ui_font`. The variant keeps its older name from when it was Outfit.
+    /// Embedded Outfit (Regular, Medium, SemiBold static faces): the overlay's UI font, drawn
+    /// by `ui_font`. To change the font, swap the files in `ui_font::UI_TTF_FACES`.
     Outfit,
+    /// Display face for the home screen headline (`ui_font::DISPLAY_TTF_FACE`).
+    Display,
     /// Native Windows `Segoe UI` (In-World HUD).
     SegoeUi,
     /// Native Windows `Consolas` monospace (`F8` drop-down client console).
@@ -50,10 +52,16 @@ pub enum OverlayFont {
 }
 
 impl OverlayFont {
+    /// Whether this font is drawn by `ui_font` (embedded faces) rather than GDI.
+    pub const fn is_embedded(self) -> bool {
+        matches!(self, Self::Outfit | Self::Display)
+    }
+
     /// Returns the GDI family name selected via `CreateFontW`.
     pub const fn family_name(self) -> &'static str {
         match self {
-            Self::Outfit => "Red Hat Display",
+            Self::Outfit => "Outfit",
+            Self::Display => "Outfit",
             Self::SegoeUi => "Segoe UI",
             Self::Consolas => "Consolas",
         }
@@ -2579,14 +2587,15 @@ impl OverlayCanvas {
         phys_y += i32::from(phys_px - fit) / 2;
         phys_px = fit;
         let mut cache = glyph_cache_for_run();
-        let cx = if font == OverlayFont::Outfit {
+        let display = font == OverlayFont::Display;
+        let cx = if font.is_embedded() {
             // Fractional pen with kerning; each glyph is drawn at the nearest subpixel step.
             let steps = f32::from(ui_font::SUBPIXEL_STEPS);
             let mut pen = phys_x as f32;
             let mut prev = None;
             for ch in text.chars() {
                 if let Some(p) = prev {
-                    pen += ui_font::kerning(weight, phys_px, p, ch);
+                    pen += ui_font::kerning(weight, display, phys_px, p, ch);
                 }
                 let mut ix = pen.floor() as i32;
                 if ix >= phys_clip_right {
@@ -2597,7 +2606,7 @@ impl OverlayCanvas {
                     ix += 1;
                     step = 0;
                 }
-                let id = ui_font::glyph_id(weight, ch);
+                let id = ui_font::glyph_id(weight, display, ch);
                 let glyph = get_or_rasterize_glyph_at(
                     cache.as_deref_mut(),
                     font,
@@ -2612,7 +2621,7 @@ impl OverlayCanvas {
                     self.blit_glyph_alpha(gx, phys_y, avail_w, &glyph, color);
                 }
                 pen += match id {
-                    Some(id) => ui_font::advance(weight, phys_px, id),
+                    Some(id) => ui_font::advance(weight, display, phys_px, id),
                     None => glyph.advance.max(1) as f32,
                 };
                 prev = id.map(|_| ch);
@@ -2684,17 +2693,18 @@ impl OverlayCanvas {
         let mut cache = glyph_cache_for_run();
         let mut total_w: i32 = 0;
         let mut max_h: i32 = i32::from(px_size.max(8));
-        if font == OverlayFont::Outfit {
-            max_h = max_h.max(ui_font::cell_metrics(px_size).1);
+        if font.is_embedded() {
+            let display = font == OverlayFont::Display;
+            max_h = max_h.max(ui_font::cell_metrics(px_size, display).1);
             let mut pen = 0.0f32;
             let mut prev = None;
             for ch in text.chars() {
                 if let Some(p) = prev {
-                    pen += ui_font::kerning(weight, px_size, p, ch);
+                    pen += ui_font::kerning(weight, display, px_size, p, ch);
                 }
-                let id = ui_font::glyph_id(weight, ch);
+                let id = ui_font::glyph_id(weight, display, ch);
                 pen += match id {
-                    Some(id) => ui_font::advance(weight, px_size, id),
+                    Some(id) => ui_font::advance(weight, display, px_size, id),
                     None => {
                         let g =
                             get_or_rasterize_glyph(cache.as_deref_mut(), font, px_size, weight, ch);
@@ -8472,11 +8482,12 @@ fn get_or_rasterize_glyph_at(
         subpx,
     };
     let inter = |k: GlyphKey| {
-        if k.font != OverlayFont::Outfit {
+        if !k.font.is_embedded() {
             return None;
         }
-        let id = ui_font::glyph_id(k.weight, k.ch)?;
-        ui_font::rasterize(k.weight, k.px_size, id, k.subpx)
+        let display = k.font == OverlayFont::Display;
+        let id = ui_font::glyph_id(k.weight, display, k.ch)?;
+        ui_font::rasterize(k.weight, display, k.px_size, id, k.subpx)
     };
     if let Some(cache) = cache {
         return cache.get_or_insert_with(key, |k| {
@@ -8905,7 +8916,7 @@ mod gdi_text {
         }
 
         fn get_or_create_font(&mut self, font: OverlayFont, px_size: u16, weight: u16) -> HFONT {
-            let weight = if font == OverlayFont::Outfit {
+            let weight = if font.is_embedded() {
                 inter_face_weight(weight)
             } else {
                 weight

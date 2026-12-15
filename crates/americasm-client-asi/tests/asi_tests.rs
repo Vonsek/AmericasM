@@ -1966,8 +1966,8 @@ fn v1_1_1_dpi_hitbox_scaling_and_antialiased_ttf_fonts_preserve_mixed_case() {
         let outfit_face =
             active_font_face_name(OverlayFont::Outfit, 16, 600).expect("UI font GDI face");
         assert!(
-            outfit_face.to_ascii_lowercase().contains("red hat display"),
-            "expected Red Hat Display GDI face, got {outfit_face:?}"
+            outfit_face.to_ascii_lowercase().contains("outfit"),
+            "expected Outfit GDI face, got {outfit_face:?}"
         );
         let segoe_face =
             active_font_face_name(OverlayFont::SegoeUi, 15, 500).expect("Segoe UI GDI face");

@@ -1,4 +1,4 @@
-//! The overlay's UI font (Red Hat Display): outlines rasterized with swash at fractional pen
+//! The overlay's UI font (Outfit): outlines rasterized with swash at fractional pen
 //! positions, with the font's own advances and kerning.
 //!
 //! GDI drew every glyph on its own, snapped to whole pixels and hinted for GDI, which made
@@ -16,12 +16,15 @@ use swash::{FontRef, GlyphId};
 
 use super::CachedGlyph;
 
-/// Embedded Red Hat Display static faces (SIL OFL, Latin subset): Regular, Medium, SemiBold.
+/// Embedded Outfit static faces (SIL OFL, Latin subset): Regular, Medium, SemiBold.
 pub(super) static UI_TTF_FACES: [&[u8]; 3] = [
-    include_bytes!("../../assets/fonts/RedHatDisplay-Regular.ttf"),
-    include_bytes!("../../assets/fonts/RedHatDisplay-Medium.ttf"),
-    include_bytes!("../../assets/fonts/RedHatDisplay-SemiBold.ttf"),
+    include_bytes!("../../assets/fonts/Outfit-Regular.ttf"),
+    include_bytes!("../../assets/fonts/Outfit-Medium.ttf"),
+    include_bytes!("../../assets/fonts/Outfit-SemiBold.ttf"),
 ];
+
+/// Display face for the home headline. Swap this to give the headline its own font.
+static DISPLAY_TTF_FACE: &[u8] = UI_TTF_FACES[2];
 
 /// Horizontal positions a glyph can be rasterized at within one pixel.
 pub(super) const SUBPIXEL_STEPS: u8 = 4;
@@ -40,9 +43,12 @@ fn contrast(cov: u8, px: u16) -> u8 {
     (boosted * 255.0).round() as u8
 }
 
-/// Index of the embedded face used for `weight` (400, 500 or 600), so bold is never faked.
-pub(super) const fn face_index(weight: u16) -> usize {
-    if weight < 450 {
+/// Index of the embedded face used for `weight` (400, 500 or 600, so bold is never faked);
+/// [`DISPLAY_FACE`] for the display face, which has one weight.
+pub(super) const fn face_index(weight: u16, display: bool) -> usize {
+    if display {
+        DISPLAY_FACE
+    } else if weight < 450 {
         0
     } else if weight < 550 {
         1
@@ -51,7 +57,13 @@ pub(super) const fn face_index(weight: u16) -> usize {
     }
 }
 
+/// [`face_index`] of the display face.
+const DISPLAY_FACE: usize = 3;
+
 fn face(index: usize) -> Option<FontRef<'static>> {
+    if index == DISPLAY_FACE {
+        return FontRef::from_index(DISPLAY_TTF_FACE, 0);
+    }
     #[cfg(test)]
     if let Some(faces) = test_faces() {
         return FontRef::from_index(faces[index], 0);
@@ -104,8 +116,8 @@ fn units_per_em(font: FontRef<'_>) -> f32 {
 
 /// Cell `(ascent, height)` in pixels at `px`, matching what GDI used for the same font size
 /// (`CreateFontW(-px)`: rounded Windows ascent plus rounded descent) so layouts don't move.
-pub(super) fn cell_metrics(px: u16) -> (i32, i32) {
-    let Some(font) = face(0) else {
+pub(super) fn cell_metrics(px: u16, display: bool) -> (i32, i32) {
+    let Some(font) = face(face_index(400, display)) else {
         return (i32::from(px), i32::from(px));
     };
     let m = font.metrics(&[]);
@@ -116,23 +128,23 @@ pub(super) fn cell_metrics(px: u16) -> (i32, i32) {
 }
 
 /// Glyph for `ch`, or `None` when the font has no glyph for it (the caller falls back).
-pub(super) fn glyph_id(weight: u16, ch: char) -> Option<GlyphId> {
-    let font = face(face_index(weight))?;
+pub(super) fn glyph_id(weight: u16, display: bool, ch: char) -> Option<GlyphId> {
+    let font = face(face_index(weight, display))?;
     let id = font.charmap().map(ch);
     (id != 0).then_some(id)
 }
 
 /// Advance of `id` in pixels at `px`, unrounded.
-pub(super) fn advance(weight: u16, px: u16, id: GlyphId) -> f32 {
-    let Some(font) = face(face_index(weight)) else {
+pub(super) fn advance(weight: u16, display: bool, px: u16, id: GlyphId) -> f32 {
+    let Some(font) = face(face_index(weight, display)) else {
         return 0.0;
     };
     font.glyph_metrics(&[]).advance_width(id) * f32::from(px) / units_per_em(font)
 }
 
 /// Kerning in pixels at `px` between the glyphs of `a` and `b` (usually negative).
-pub(super) fn kerning(weight: u16, px: u16, a: char, b: char) -> f32 {
-    let index = face_index(weight);
+pub(super) fn kerning(weight: u16, display: bool, px: u16, a: char, b: char) -> f32 {
+    let index = face_index(weight, display);
     let Some(font) = face(index) else {
         return 0.0;
     };
@@ -176,10 +188,16 @@ pub(super) fn kerning(weight: u16, px: u16, a: char, b: char) -> f32 {
 
 /// Rasterizes `id` at `px`, shifted right by `subpx / SUBPIXEL_STEPS` of a pixel, into a
 /// cell whose top is the line top and whose `left` is the bitmap's offset from the pen.
-pub(super) fn rasterize(weight: u16, px: u16, id: GlyphId, subpx: u8) -> Option<CachedGlyph> {
-    let font = face(face_index(weight))?;
-    let (ascent, cell_h) = cell_metrics(px);
-    let adv = advance(weight, px, id);
+pub(super) fn rasterize(
+    weight: u16,
+    display: bool,
+    px: u16,
+    id: GlyphId,
+    subpx: u8,
+) -> Option<CachedGlyph> {
+    let font = face(face_index(weight, display))?;
+    let (ascent, cell_h) = cell_metrics(px, display);
+    let adv = advance(weight, display, px, id);
     with_engine(|engine| {
         let mut scaler = engine.scale.builder(font).size(f32::from(px)).hint(false).build();
         let offset = f32::from(subpx) / f32::from(SUBPIXEL_STEPS);

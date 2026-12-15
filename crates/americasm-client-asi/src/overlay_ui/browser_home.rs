@@ -128,7 +128,7 @@ impl StandaloneOverlayUi {
             hy,
             left_max_w,
             super::splash::splash_line(),
-            FONT,
+            OverlayFont::Display,
             title_px,
             700,
             COL_TEXT_CRISP,
