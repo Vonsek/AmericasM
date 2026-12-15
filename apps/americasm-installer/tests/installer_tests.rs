@@ -1052,7 +1052,7 @@ fn shortcut_formatting_and_silent_launcher_spec_enforce_larp_mp_zero_and_isolati
         let program = target.join(americasm_installer::PROGRAM_EXE_FILENAME);
         assert_eq!(s.target_exe, program);
         assert_eq!(s.icon_path, program);
-        assert_eq!(s.arguments, r#"--launch --target "K:\Larp Game""#);
+        assert_eq!(s.arguments, r#"--hub --target "K:\Larp Game""#);
     }
 
     // Disabling Desktop + Start Menu makes no shortcut.

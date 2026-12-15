@@ -6,8 +6,9 @@
 //! - Double-clicking `AmericasM-Setup.exe` (zero args) opens the native Win32 Flat Industrial
 //!   5-page Setup Wizard with ZERO console window.
 //! - Double-clicking an installed `AmericasM.exe` opens the Quick Play server browser.
-//! - Running `AmericasM-Setup.exe --launch [--target <dir>]` opens the sleek `420x180` silent
-//!   launcher splash, checks signed updates, and launches `larp.exe` with `LARP_MP=0`,
+//! - Running `AmericasM-Setup.exe --launch [--target <dir>]` opens the launcher like `--hub`; the
+//!   game starts only when the player joins a server. With `AMERICASM_SERVER` set it opens the
+//!   `420x180` splash, checks signed updates, and launches `larp.exe` with `LARP_MP=0`,
 //!   `AMERICASM_MP=1`, `CTA_MP=1`, and isolated `data-mp\` — ZERO console window.
 //! - Passing explicit CLI flags/subcommands (`--check-update`, `--update`, `install`, `uninstall`,
 //!   `check-update`, `update`, `status`, `interactive`, `--help`, `--version`) attaches to the
@@ -309,6 +310,12 @@ fn default_window(
     }
 }
 
+/// `--launch` starts the game at once only when a script named the server to join.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn launch_goes_straight_to_game(server_env: Option<&std::ffi::OsStr>) -> bool {
+    server_env.is_some_and(|v| !v.to_string_lossy().trim().is_empty())
+}
+
 fn main() -> Result<()> {
     // Started from a terminal or a script (output goes somewhere), not from Explorer or Settings.
     #[cfg(windows)]
@@ -435,6 +442,14 @@ fn main() -> Result<()> {
     if cli.launch && cli.command.is_none() {
         #[cfg(windows)]
         {
+            // Shortcuts of earlier versions pass `--launch`: open the launcher, and start the
+            // game only when the player joins a server. Scripted starts that name a server in
+            // `AMERICASM_SERVER` still go straight into the game.
+            if !launch_goes_straight_to_game(
+                std::env::var_os(americasm_installer::deeplink::AMERICASM_SERVER_ENV).as_deref(),
+            ) {
+                return gui::run_quick_play_hub(cli.target);
+            }
             return gui::run_silent_launcher_splash(cli.target, cli.pubkey);
         }
         #[cfg(not(windows))]
@@ -1010,7 +1025,7 @@ fn prompt_required<R: BufRead, W: Write>(
 mod tests {
     use super::{
         AppDataLayout, Cli, DefaultWindow, Path, PathBuf, default_window,
-        is_explicit_cli_invocation,
+        is_explicit_cli_invocation, launch_goes_straight_to_game,
     };
     use clap::Parser;
 
@@ -1063,6 +1078,15 @@ mod tests {
             default_window(false, Some(&exe), None, |_| None),
             DefaultWindow::Setup
         );
+    }
+
+    #[test]
+    fn launch_opens_launcher_unless_a_script_names_a_server() {
+        assert!(!launch_goes_straight_to_game(None));
+        assert!(!launch_goes_straight_to_game(Some(std::ffi::OsStr::new("  "))));
+        assert!(launch_goes_straight_to_game(Some(std::ffi::OsStr::new(
+            "127.0.0.1:30120"
+        ))));
     }
 
     #[test]

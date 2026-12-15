@@ -810,7 +810,8 @@ pub fn build_shortcut_specs(
     start_menu_programs_dir: Option<&Path>,
 ) -> Vec<ShortcutSpec> {
     let program_exe = target_dir.join(crate::program::PROGRAM_EXE_FILENAME);
-    let arguments = format_launch_shortcut_args(target_dir);
+    // The launcher opens on its own; the game starts only when the player joins a server.
+    let arguments = format_hub_shortcut_args(target_dir);
     let make_spec = |link_path: PathBuf| ShortcutSpec {
         link_path,
         target_exe: program_exe.clone(),
