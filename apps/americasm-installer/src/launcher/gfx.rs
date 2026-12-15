@@ -48,11 +48,10 @@ use windows::core::{BOOL, HSTRING, Interface, PCWSTR, Result, w};
 use windows_numerics::{Matrix3x2, Vector2};
 
 // The launcher's font, all in one place: the three weight files and their family name.
-const FONT_REGULAR: &[u8] = include_bytes!("../../assets/launcher/RedHatDisplay-Regular.ttf");
-const FONT_MEDIUM: &[u8] = include_bytes!("../../assets/launcher/RedHatDisplay-Medium.ttf");
-const FONT_SEMIBOLD: &[u8] =
-    include_bytes!("../../assets/launcher/RedHatDisplay-SemiBold.ttf");
-const FONT_FAMILY: PCWSTR = w!("Red Hat Display");
+const FONT_REGULAR: &[u8] = include_bytes!("../../assets/launcher/Outfit-Regular.ttf");
+const FONT_MEDIUM: &[u8] = include_bytes!("../../assets/launcher/Outfit-Medium.ttf");
+const FONT_SEMIBOLD: &[u8] = include_bytes!("../../assets/launcher/Outfit-SemiBold.ttf");
+const FONT_FAMILY: PCWSTR = w!("Outfit");
 
 /// Straight-alpha sRGB color.
 #[derive(Clone, Copy, Debug, PartialEq)]
