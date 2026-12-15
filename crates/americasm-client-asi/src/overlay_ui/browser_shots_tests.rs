@@ -590,3 +590,22 @@ fn long_text_is_never_cut_on_startup_screens() {
         report.join("\n")
     );
 }
+
+#[test]
+#[ignore = "writes 1080p and 4K home screen PNGs; run with --ignored"]
+fn render_home_text_shots() {
+    let out_dir = std::env::var("OVERLAY_SHOTS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| std::env::temp_dir().join("americasm-overlay-shots"));
+    std::fs::create_dir_all(&out_dir).expect("create OVERLAY_SHOTS directory");
+    let hud = InWorldHudSnapshot::default();
+    for (w, h) in [(1920u32, 1080u32), (3840, 2160)] {
+        let mut canvas = OverlayCanvas::new(1920, 1080);
+        canvas.resize_physical(w, h);
+        let mut ui = populated_showcase_ui();
+        ui.accessibility.reduced_motion = true;
+        ui.render(&mut canvas, &hud);
+        let name = format!("home_{w}x{h}.png");
+        write_rgba_png(&out_dir.join(&name), w, h, &canvas.pixels).expect("write home shot");
+    }
+}

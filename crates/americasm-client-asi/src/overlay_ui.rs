@@ -18,6 +18,8 @@ mod browser_shell;
 #[cfg(test)]
 mod browser_shots_tests;
 mod hero_art;
+mod ui_font;
+mod splash;
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -38,9 +40,8 @@ use americasm_scripting::{HudNotice, NoticeKind};
 /// Logical font family used by the standalone Design #2 overlay renderer.
 #[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
 pub enum OverlayFont {
-    /// Embedded Inter (Regular, Medium, SemiBold static faces): the overlay's UI font. The variant
-    /// keeps its older name; it used to be the variable Outfit font, which GDI drew as its thin
-    /// default instance with synthetic bold on top.
+    /// Embedded Red Hat Display (Regular, Medium, SemiBold static faces): the overlay's UI font,
+    /// drawn by `ui_font`. The variant keeps its older name from when it was Outfit.
     Outfit,
     /// Native Windows `Segoe UI` (In-World HUD).
     SegoeUi,
@@ -52,7 +53,7 @@ impl OverlayFont {
     /// Returns the GDI family name selected via `CreateFontW`.
     pub const fn family_name(self) -> &'static str {
         match self {
-            Self::Outfit => "Inter",
+            Self::Outfit => "Red Hat Display",
             Self::SegoeUi => "Segoe UI",
             Self::Consolas => "Consolas",
         }
@@ -65,12 +66,12 @@ impl OverlayFont {
 pub const COL_BG_INSET: [u8; 4] = [0x11, 0x16, 0x1E, 0xFF];
 /// Deepest rail/topbar ground (`#151A22`).
 pub const COL_BG_RAIL: [u8; 4] = [0x15, 0x1A, 0x22, 0xFF];
-/// Primary Play/Join CTA green (`#4C7A17`, sheen `#5B8E1C -> #436C12`).
-const COL_ACTION: [u8; 4] = [0x4C, 0x7A, 0x17, 0xFF];
-pub const COL_ACTION_TOP: [u8; 4] = [0x5B, 0x8E, 0x1C, 0xFF];
-pub const COL_ACTION_BOT: [u8; 4] = [0x43, 0x6C, 0x12, 0xFF];
-pub const COL_ACTION_HOV_TOP: [u8; 4] = [0x65, 0x9D, 0x20, 0xFF];
-pub const COL_ACTION_HOV_BOT: [u8; 4] = [0x4C, 0x7A, 0x17, 0xFF];
+/// Primary Play/Join CTA green: one flat fill (no top-to-bottom fade), lighter on hover.
+const COL_ACTION: [u8; 4] = [0x52, 0x8F, 0x1C, 0xFF];
+pub const COL_ACTION_TOP: [u8; 4] = COL_ACTION;
+pub const COL_ACTION_BOT: [u8; 4] = COL_ACTION;
+pub const COL_ACTION_HOV_TOP: [u8; 4] = [0x5E, 0xA1, 0x20, 0xFF];
+pub const COL_ACTION_HOV_BOT: [u8; 4] = COL_ACTION_HOV_TOP;
 pub const COL_BRAND_BRIGHT: [u8; 4] = [0x73, 0xB3, 0x24, 0xFF];
 const COL_INK: [u8; 4] = [0xFF, 0xFF, 0xFF, 0xFF];
 /// Main workspace & browser canvas (`#1B222C`).
@@ -2578,20 +2579,64 @@ impl OverlayCanvas {
         phys_y += i32::from(phys_px - fit) / 2;
         phys_px = fit;
         let mut cache = glyph_cache_for_run();
-        let mut cx = phys_x;
-        for ch in text.chars() {
-            if cx >= phys_clip_right {
-                break;
+        let cx = if font == OverlayFont::Outfit {
+            // Fractional pen with kerning; each glyph is drawn at the nearest subpixel step.
+            let steps = f32::from(ui_font::SUBPIXEL_STEPS);
+            let mut pen = phys_x as f32;
+            let mut prev = None;
+            for ch in text.chars() {
+                if let Some(p) = prev {
+                    pen += ui_font::kerning(weight, phys_px, p, ch);
+                }
+                let mut ix = pen.floor() as i32;
+                if ix >= phys_clip_right {
+                    break;
+                }
+                let mut step = ((pen - ix as f32) * steps).round() as u8;
+                if step >= ui_font::SUBPIXEL_STEPS {
+                    ix += 1;
+                    step = 0;
+                }
+                let id = ui_font::glyph_id(weight, ch);
+                let glyph = get_or_rasterize_glyph_at(
+                    cache.as_deref_mut(),
+                    font,
+                    phys_px,
+                    weight,
+                    ch,
+                    if id.is_some() { step } else { 0 },
+                );
+                let gx = ix.saturating_add(glyph.left);
+                let avail_w = phys_clip_right.saturating_sub(gx);
+                if avail_w > 0 && glyph.width > 0 && glyph.height > 0 {
+                    self.blit_glyph_alpha(gx, phys_y, avail_w, &glyph, color);
+                }
+                pen += match id {
+                    Some(id) => ui_font::advance(weight, phys_px, id),
+                    None => glyph.advance.max(1) as f32,
+                };
+                prev = id.map(|_| ch);
             }
-            let glyph = get_or_rasterize_glyph(cache.as_deref_mut(), font, phys_px, weight, ch);
-            let avail_w = phys_clip_right.saturating_sub(cx);
-            if avail_w > 0 && glyph.width > 0 && glyph.height > 0 {
-                self.blit_glyph_alpha(cx, phys_y, avail_w, &glyph, color);
+            pen.ceil() as i32
+        } else {
+            let mut cx = phys_x;
+            for ch in text.chars() {
+                if cx >= phys_clip_right {
+                    break;
+                }
+                let glyph = get_or_rasterize_glyph(cache.as_deref_mut(), font, phys_px, weight, ch);
+                let avail_w = phys_clip_right.saturating_sub(cx);
+                if avail_w > 0 && glyph.width > 0 && glyph.height > 0 {
+                    self.blit_glyph_alpha(cx, phys_y, avail_w, &glyph, color);
+                }
+                cx = cx.saturating_add(glyph.advance.max(1));
             }
-            cx = cx.saturating_add(glyph.advance.max(1));
-        }
+            cx
+        };
         #[cfg(test)]
         note_text_rect(text, [phys_x, phys_y, cx.min(phys_clip_right), phys_y + i32::from(phys_px)]);
+        #[cfg(not(test))]
+        let _ = cx;
     }
 
     /// Physical font size at which `text` fits in `avail` physical pixels, shrinking from
@@ -2639,6 +2684,28 @@ impl OverlayCanvas {
         let mut cache = glyph_cache_for_run();
         let mut total_w: i32 = 0;
         let mut max_h: i32 = i32::from(px_size.max(8));
+        if font == OverlayFont::Outfit {
+            max_h = max_h.max(ui_font::cell_metrics(px_size).1);
+            let mut pen = 0.0f32;
+            let mut prev = None;
+            for ch in text.chars() {
+                if let Some(p) = prev {
+                    pen += ui_font::kerning(weight, px_size, p, ch);
+                }
+                let id = ui_font::glyph_id(weight, ch);
+                pen += match id {
+                    Some(id) => ui_font::advance(weight, px_size, id),
+                    None => {
+                        let g =
+                            get_or_rasterize_glyph(cache.as_deref_mut(), font, px_size, weight, ch);
+                        max_h = max_h.max(g.height as i32);
+                        g.advance.max(1) as f32
+                    }
+                };
+                prev = id.map(|_| ch);
+            }
+            return (pen.ceil() as i32, max_h);
+        }
         for ch in text.chars() {
             let glyph = get_or_rasterize_glyph(cache.as_deref_mut(), font, px_size, weight, ch);
             total_w = total_w.saturating_add(glyph.advance.max(1));
@@ -6393,7 +6460,7 @@ impl StandaloneOverlayUi {
                 top,
                 bot,
                 Some(COL_PAUSE_BRAND_GREEN_DARK),
-                Some([0xFF, 0xFF, 0xFF, 0x22]),
+                None,
             );
         } else {
             let bg = mix_rgba(COL_BG_SURFACE, COL_BG_HOVER, hover);
@@ -8244,6 +8311,8 @@ pub struct GlyphKey {
     pub px_size: u16,
     pub weight: u16,
     pub ch: char,
+    /// Horizontal subpixel offset the glyph was rasterized at (UI font only, else 0).
+    pub subpx: u8,
 }
 
 /// Cached anti-aliased alpha-coverage bitmap for a single glyph.
@@ -8252,6 +8321,8 @@ pub struct CachedGlyph {
     pub width: u32,
     pub height: u32,
     pub advance: i32,
+    /// Horizontal offset of the bitmap from the pen position (negative for overhangs).
+    pub left: i32,
     pub alpha: Vec<u8>,
 }
 
@@ -8352,6 +8423,7 @@ fn rasterize_bitmap_fallback_glyph(px_size: u16, ch: char) -> CachedGlyph {
         width: w,
         height: h,
         advance: adv,
+        left: 0,
         alpha,
     }
 }
@@ -8379,14 +8451,38 @@ fn get_or_rasterize_glyph(
     weight: u16,
     ch: char,
 ) -> Arc<CachedGlyph> {
+    get_or_rasterize_glyph_at(cache, font, px_size, weight, ch, 0)
+}
+
+/// Like [`get_or_rasterize_glyph`], with UI font glyphs rasterized `subpx / SUBPIXEL_STEPS` of a
+/// pixel to the right of the pen.
+fn get_or_rasterize_glyph_at(
+    cache: Option<&mut GlyphCache>,
+    font: OverlayFont,
+    px_size: u16,
+    weight: u16,
+    ch: char,
+    subpx: u8,
+) -> Arc<CachedGlyph> {
     let key = GlyphKey {
         font,
         px_size,
         weight,
         ch,
+        subpx,
+    };
+    let inter = |k: GlyphKey| {
+        if k.font != OverlayFont::Outfit {
+            return None;
+        }
+        let id = ui_font::glyph_id(k.weight, k.ch)?;
+        ui_font::rasterize(k.weight, k.px_size, id, k.subpx)
     };
     if let Some(cache) = cache {
         return cache.get_or_insert_with(key, |k| {
+            if let Some(g) = inter(k) {
+                return g;
+            }
             #[cfg(windows)]
             {
                 if let Some(g) = gdi_text::rasterize_glyph(k.font, k.px_size, k.weight, k.ch) {
@@ -8396,7 +8492,7 @@ fn get_or_rasterize_glyph(
             rasterize_bitmap_fallback_glyph(k.px_size, k.ch)
         });
     }
-    Arc::new(rasterize_bitmap_fallback_glyph(px_size, ch))
+    Arc::new(inter(key).unwrap_or_else(|| rasterize_bitmap_fallback_glyph(px_size, ch)))
 }
 
 /// Returns `(entries, hits, misses)` for the global overlay glyph cache (for telemetry & tests).
@@ -8642,7 +8738,7 @@ impl FnvHasher64 {
     }
 }
 
-/// Win32 GDI DIB anti-aliased TrueType glyph rasterizer with embedded static Inter faces
+/// Win32 GDI DIB anti-aliased TrueType glyph rasterizer with the embedded static UI font faces
 /// (`AddFontMemResourceEx`) and per-glyph bitmap rasterization for zero-cost steady-state frames.
 #[cfg(windows)]
 mod gdi_text {
@@ -8662,16 +8758,11 @@ mod gdi_text {
 
     use super::OverlayFont;
 
-    /// Embedded Inter static faces (SIL OFL, Latin subset), registered once via
-    /// `AddFontMemResourceEx`. Static faces, not a variable font: GDI cannot pick a variable
-    /// font's weight instance and fakes bold instead.
-    static INTER_TTF_FACES: [&[u8]; 3] = [
-        include_bytes!("../assets/fonts/Inter-Regular.ttf"),
-        include_bytes!("../assets/fonts/Inter-Medium.ttf"),
-        include_bytes!("../assets/fonts/Inter-SemiBold.ttf"),
-    ];
+    // Embedded UI font faces, registered once via `AddFontMemResourceEx` for characters
+    // the swash path can't draw. Static faces: GDI cannot pick a variable font's weight.
+    use super::ui_font::UI_TTF_FACES;
 
-    /// Snaps a requested weight to an embedded Inter face (400, 500 or 600), so GDI never
+    /// Snaps a requested weight to an embedded UI font face (400, 500 or 600), so GDI never
     /// synthesizes bold for 700+.
     pub(super) const fn inter_face_weight(weight: u16) -> u16 {
         if weight < 450 {
@@ -8690,7 +8781,7 @@ mod gdi_text {
 
     fn ensure_outfit_registered() -> bool {
         *OUTFIT_REGISTERED.get_or_init(|| {
-            INTER_TTF_FACES.iter().all(|face| {
+            UI_TTF_FACES.iter().all(|face| {
                 let mut installed_count: u32 = 0;
                 // SAFETY: each face is a `'static` valid TTF byte slice.
                 let handle = unsafe {
@@ -8890,6 +8981,7 @@ mod gdi_text {
                     width: 0,
                     height: h as u32,
                     advance: adv,
+                    left: 0,
                     alpha: Vec::new(),
                 });
             }
@@ -8945,6 +9037,7 @@ mod gdi_text {
                     width: w as u32,
                     height: h as u32,
                     advance: adv,
+                    left: 0,
                     alpha,
                 })
             }
@@ -9012,7 +9105,7 @@ pub fn active_font_face_name(font: OverlayFont, px_size: u16, weight: u16) -> Op
     }
 }
 
-/// Returns `true` when the embedded Inter memory fonts are registered with Windows GDI.
+/// Returns `true` when the embedded UI memory fonts are registered with Windows GDI.
 pub fn is_embedded_outfit_loaded() -> bool {
     #[cfg(windows)]
     {
@@ -10444,6 +10537,7 @@ mod browser_perf_tests {
             width: 5,
             height: 3,
             advance: 5,
+            left: 0,
             alpha: vec![0, 1, 127, 254, 255, 255, 194, 66, 128, 1, 0, 0, 127, 255, 0],
         };
         for alpha in [0, 1, 127, 254, 255] {
@@ -10488,6 +10582,7 @@ mod browser_perf_tests {
             px_size: 16,
             weight: 500,
             ch,
+            subpx: 0,
         };
 
         // Insert 4 distinct glyphs -> 4 misses, 0 hits.

@@ -4,7 +4,7 @@
 //!
 //! - `ui_brand`  accent colour `#RRGGBB` (buttons, highlights, talking dot)
 //! - `ui_radius` corner radius in px at 1080p, `0..=24` (default 14)
-//! - `ui_font`   web UI font family, letters/digits/spaces/`-` only (the overlay keeps Inter)
+//! - `ui_font`   web UI font family, letters/digits/spaces/`-` only (the overlay keeps Red Hat Display)
 //! - `ui_hide`   comma-separated HUD widgets hidden for everyone, e.g. `core:netgraph,core:voice`
 
 #[cfg(not(test))]
