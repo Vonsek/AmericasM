@@ -31,9 +31,10 @@ pub const TEXT_3: C = hex(0x6B7E91);
 pub const GREEN: C = hex(0x5B8E1C);
 pub const GREEN_HI: C = hex(0x73B324);
 pub const GREEN_DEEP: C = hex(0x436C12);
-pub const GREEN_CTA: C = hex(0x4C7A17);
-pub const GREEN_CTA_HOVER_TOP: C = hex(0x659D20);
 pub const GREEN_CTA_PRESS: C = hex(0x3E6612);
+/// Primary button fill, the same green as the in-game Play/Join buttons.
+pub const GREEN_CTA_FLAT: C = hex(0x528F1C);
+pub const GREEN_CTA_FLAT_HOVER: C = hex(0x5EA120);
 pub const OK: C = hex(0x38B261);
 pub const WARN: C = hex(0xE0A326);
 pub const DANGER: C = hex(0xD94444);
@@ -560,37 +561,12 @@ pub fn paint_button(g: &mut Gfx, r: R, b: &Btn<'_>) {
     let radius = 8.0;
     let fg = match b.kind {
         BtnKind::Primary => {
-            if b.enabled {
-                g.round(
-                    rr.offset(0.0, 2.0),
-                    radius,
-                    GREEN_DEEP.a(0.35 + 0.15 * b.hover),
-                );
-            }
             if b.press > 0.35 && b.enabled {
                 g.round(rr, radius, GREEN_CTA_PRESS.a(dim));
             } else {
-                let top = GREEN.mix(GREEN_CTA_HOVER_TOP, b.hover).a(dim);
-                let bot = GREEN_DEEP.mix(GREEN_CTA, b.hover).a(dim);
-                g.gradient(
-                    rr,
-                    radius,
-                    (rr.x, rr.y),
-                    (rr.x, rr.bottom()),
-                    &[(0.0, top), (1.0, bot)],
-                );
+                // One flat green (no top-to-bottom fade), lighter on hover.
+                g.round(rr, radius, GREEN_CTA_FLAT.mix(GREEN_CTA_FLAT_HOVER, b.hover).a(dim));
             }
-            g.round_stroke(
-                rr,
-                radius,
-                GREEN_HI.a((0.35 + 0.22 * b.hover) * dim),
-                1.0,
-            );
-            // Crisp 1px top inner highlight sheen.
-            g.fill(
-                R::new(rr.x + radius, rr.y + 1.0, (rr.w - radius * 2.0).max(0.0), 1.0),
-                WHITE.a(0.16 * dim),
-            );
             WHITE
         }
         BtnKind::Secondary => {

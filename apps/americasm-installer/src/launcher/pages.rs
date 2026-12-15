@@ -1139,7 +1139,7 @@ fn hero(st: &mut State, g: &mut Gfx, r: R) {
         ready_c.a(0.16),
     );
 
-    // Folded-ribbon A + AmericasM wordmark + clean-room subtitle.
+    // Folded-ribbon A + greeting headline.
     let mark_sz = if col_w < 680.0 { 42.0 } else { 52.0 };
     let title_y = base_y + 34.0;
     ui::logo_mark(g, col_x, title_y + 2.0, mark_sz, 1.0);
@@ -1151,26 +1151,14 @@ fn hero(st: &mut State, g: &mut Gfx, r: R) {
         (left_max_w - mark_sz - 14.0).max(120.0),
         mark_sz + 6.0,
     );
+    let greeting = greeting();
     g.text(
-        "AmericasM",
+        greeting,
         title_r.offset(0.0, 2.0),
         left(word_t),
         C::rgb(0, 0, 0).a(0.45),
     );
-    g.text("AmericasM", title_r, left(word_t), WHITE);
-
-    let sub_t = T::new(12.0, Weight::Semi).track(2.2);
-    g.text(
-        "MULTIPLAYER CLIENT",
-        R::new(
-            col_x + mark_sz + 16.0,
-            title_y + mark_sz - 2.0,
-            (left_max_w - mark_sz - 16.0).max(120.0),
-            18.0,
-        ),
-        left(sub_t),
-        SILVER.a(0.9),
-    );
+    g.text(greeting, title_r, left(word_t), WHITE);
 
     let desc_y = title_y + mark_sz + 24.0;
     g.text(
@@ -4279,4 +4267,62 @@ fn toasts(st: &mut State, g: &mut Gfx) {
         y = r.y - 10.0;
     }
     let _ = Duration::ZERO;
+}
+
+/// Greetings shown as the home headline, the same as in game.
+const GREETINGS: &[&str] = &[
+    "Welcome.",
+    "Hi.",
+    "Hey there.",
+    "Welcome back.",
+    "Good to see you.",
+    "Hello.",
+];
+
+/// Greeting for the time of day: morning 05-12, afternoon 12-18, evening otherwise.
+const fn time_greeting(hour: u8) -> &'static str {
+    match hour {
+        5..=11 => "Good morning.",
+        12..=17 => "Good afternoon.",
+        _ => "Good evening.",
+    }
+}
+
+fn local_hour() -> u8 {
+    let mut st = windows_sys::Win32::Foundation::SYSTEMTIME {
+        wYear: 0,
+        wMonth: 0,
+        wDayOfWeek: 0,
+        wDay: 0,
+        wHour: 0,
+        wMinute: 0,
+        wSecond: 0,
+        wMilliseconds: 0,
+    };
+    // SAFETY: GetLocalTime only writes the SYSTEMTIME it is given.
+    unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&raw mut st) };
+    st.wHour as u8
+}
+
+/// Home headline: picked at random once per launcher start, then fixed until it closes.
+fn greeting() -> &'static str {
+    static PICK: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    PICK.get_or_init(|| {
+        if cfg!(test) {
+            return GREETINGS[0];
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as u64);
+        // Mix the clock so neighbouring starts don't land on neighbouring greetings.
+        let mut x = nanos ^ u64::from(std::process::id()).rotate_left(32);
+        x ^= x >> 33;
+        x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        x ^= x >> 33;
+        let index = (x % (GREETINGS.len() as u64 + 1)) as usize;
+        GREETINGS
+            .get(index)
+            .copied()
+            .unwrap_or_else(|| time_greeting(local_hour()))
+    })
 }

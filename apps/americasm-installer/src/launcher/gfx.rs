@@ -2,7 +2,8 @@
 //!
 //! Everything is laid out in device-independent pixels (DIPs). The render target carries the
 //! window DPI, so text and shapes are rasterized at the monitor's native resolution on every
-//! scale factor. Inter is loaded from memory, so the launcher looks identical on every PC.
+//! scale factor. Red Hat Display is loaded from memory, so the launcher looks identical on
+//! every PC.
 
 use std::collections::HashMap;
 use std::mem::ManuallyDrop;
@@ -46,9 +47,10 @@ use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::core::{BOOL, HSTRING, Interface, Result, w};
 use windows_numerics::{Matrix3x2, Vector2};
 
-const INTER_REGULAR: &[u8] = include_bytes!("../../assets/launcher/Inter-Regular.ttf");
-const INTER_MEDIUM: &[u8] = include_bytes!("../../assets/launcher/Inter-Medium.ttf");
-const INTER_SEMIBOLD: &[u8] = include_bytes!("../../assets/launcher/Inter-SemiBold.ttf");
+const FONT_REGULAR: &[u8] = include_bytes!("../../assets/launcher/RedHatDisplay-Regular.ttf");
+const FONT_MEDIUM: &[u8] = include_bytes!("../../assets/launcher/RedHatDisplay-Medium.ttf");
+const FONT_SEMIBOLD: &[u8] =
+    include_bytes!("../../assets/launcher/RedHatDisplay-SemiBold.ttf");
 
 /// Straight-alpha sRGB color.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -322,7 +324,7 @@ impl Gfx {
                 },
                 None,
             )?;
-            let fonts = load_inter(&dwrite).ok();
+            let fonts = load_ui_font(&dwrite).ok();
             let mono_family = if system_has_family(&dwrite, "Cascadia Mono") {
                 HSTRING::from("Cascadia Mono")
             } else {
@@ -793,7 +795,7 @@ impl Gfx {
                 )
             } else if let Some(coll) = &self.fonts {
                 self.dwrite.CreateTextFormat(
-                    w!("Inter"),
+                    w!("Red Hat Display"),
                     coll,
                     weight.dwrite(),
                     DWRITE_FONT_STYLE_NORMAL,
@@ -1184,13 +1186,13 @@ impl Gfx {
     }
 }
 
-fn load_inter(dwrite: &IDWriteFactory) -> Result<IDWriteFontCollection> {
+fn load_ui_font(dwrite: &IDWriteFactory) -> Result<IDWriteFontCollection> {
     unsafe {
         let f5: IDWriteFactory5 = dwrite.cast()?;
         let loader = f5.CreateInMemoryFontFileLoader()?;
         f5.RegisterFontFileLoader(&loader)?;
         let builder = f5.CreateFontSetBuilder()?;
-        for data in [INTER_REGULAR, INTER_MEDIUM, INTER_SEMIBOLD] {
+        for data in [FONT_REGULAR, FONT_MEDIUM, FONT_SEMIBOLD] {
             let file = loader.CreateInMemoryFontFileReference(
                 &f5,
                 data.as_ptr().cast(),
