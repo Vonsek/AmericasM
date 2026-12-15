@@ -37,7 +37,7 @@ server = [
     { name = "StartCall", params = ["caller: integer", "callee: integer"], returns = "table", description = "Rings callee from caller (one-to-one phone call; no audio until answered)." },
     { name = "AcceptCall", params = ["src: integer"], returns = "table", description = "Answers the call ringing for src; both parties then hear each other at any distance." },
     { name = "EndCall", params = ["src: integer"], returns = "table", description = "Hangs up or rejects src's call for both parties." },
-    { name = "GetCall", params = ["src: integer"], returns = "table", description = "Returns src's call: { state = idle | ringing | active, peer, outgoing }." },
+    { name = "GetCall", params = ["src: integer"], returns = "table", description = "Returns src's call: { state = idle | ringing | active, peer, outgoing }. See [BUILTIN_VOICE.md](BUILTIN_VOICE.md)." },
 ]
 client = [
     { name = "GetVoiceHudState", params = [], returns = "table", description = "Returns local proximity range, confirmation/lock state, radio frequency, and actual TX state." },

@@ -1,0 +1,26 @@
+{
+  "name": "@americasm/types",
+  "version": "3.1.0",
+  "description": "TypeScript declarations and LuaLS stubs for AmericasM resources: every scripting function, resource export and built-in event.",
+  "license": "MIT",
+  "types": "americasm.d.ts",
+  "files": [
+    "americasm.d.ts",
+    "americasm_natives.lua",
+    "americasm_named_natives.lua",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "americasm",
+    "typescript",
+    "types",
+    "lua",
+    "luals"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Vonsek/AmericasM.git",
+    "directory": "sdk"
+  }
+}

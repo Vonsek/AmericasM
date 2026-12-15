@@ -64,7 +64,7 @@ public abstract class BaseScript
             }
             catch (Exception e)
             {
-                Debug.WriteLine($"tick: {e.GetType().Name}: {e.Message}");
+                Debug.WriteLine($"tick: {ScriptErrorText.Describe(e)}");
                 continue;
             }
             if (!task.IsCompleted)
@@ -75,13 +75,13 @@ public abstract class BaseScript
                     running.Remove(d);
                     if (t.Exception is { } ex)
                     {
-                        Debug.WriteLine($"tick: {ex.InnerException?.Message ?? ex.Message}");
+                        Debug.WriteLine($"tick: {ScriptErrorText.Describe(ex)}");
                     }
                 }, TaskScheduler.FromCurrentSynchronizationContext());
             }
             else if (task.Exception is { } ex)
             {
-                Debug.WriteLine($"tick: {ex.InnerException?.Message ?? ex.Message}");
+                Debug.WriteLine($"tick: {ScriptErrorText.Describe(ex)}");
             }
         }
     }
@@ -230,13 +230,12 @@ public sealed class EventHandlerEntry
                 var result = Codec.Call(h, list);
                 if (result is Task { IsFaulted: true } t)
                 {
-                    Debug.WriteLine($"{name}: {t.Exception?.InnerException?.Message}");
+                    Debug.WriteLine($"{name}: {ScriptErrorText.Describe(t.Exception!)}");
                 }
             }
             catch (Exception e)
             {
-                var inner = e is System.Reflection.TargetInvocationException { InnerException: { } i } ? i : e;
-                Debug.WriteLine($"{name}: {inner.GetType().Name}: {inner.Message}");
+                Debug.WriteLine($"{name}: {ScriptErrorText.Describe(e)}");
             }
         }
         return null;
@@ -299,4 +298,39 @@ public static class Debug
 {
     public static void WriteLine(string text) => Natives.Call("print", text);
     public static void WriteLine(string format, params object?[] args) => WriteLine(string.Format(format, args));
+}
+
+/// <summary>
+/// One line for a script exception: type, message, the first frame of the script's own code
+/// with file and line (when the resource ships its .pdb), and a hint on the usual cause.
+/// </summary>
+internal static class ScriptErrorText
+{
+    public static string Describe(Exception e)
+    {
+        while (e.InnerException is { } inner
+            && (e is System.Reflection.TargetInvocationException || e is AggregateException))
+        {
+            e = inner;
+        }
+        var text = $"{e.GetType().Name}: {e.Message}";
+        var frame = new System.Diagnostics.StackTrace(e, true).GetFrames()
+            .FirstOrDefault(f => f.GetFileName() is { Length: > 0 } && f.GetFileLineNumber() > 0);
+        if (frame != null)
+        {
+            text += $" (at {Path.GetFileName(frame.GetFileName())}:{frame.GetFileLineNumber()})";
+        }
+        var hint = Hint(e);
+        return hint == null ? text : $"{text}. Hint: {hint}";
+    }
+
+    static string? Hint(Exception e) => e switch
+    {
+        NullReferenceException => "a value used here is null. Check it first, for example a player that left or an export whose resource is not started",
+        KeyNotFoundException => "a dictionary key is missing. Use TryGetValue",
+        InvalidCastException => "a value has another type than expected. Script values arrive as long, double, string, bool, List or Dictionary",
+        IndexOutOfRangeException or ArgumentOutOfRangeException => "an index is outside the list. Check Count first",
+        FormatException => "text could not be parsed. Use TryParse",
+        _ => null,
+    };
 }

@@ -31,10 +31,35 @@ struct Cli {
     #[arg(long, default_value = "docs")]
     docs_dir: PathBuf,
 
+    /// Also copy the editor files (LuaLS stubs and TypeScript declarations) into this folder
+    /// (the npm types package and the VS Code extension read them from `sdk/`).
+    #[arg(long)]
+    sdk_dir: Option<PathBuf>,
+
+    /// Write nothing: exit with an error when the committed files in `--out-dir` (and
+    /// `--sdk-dir`) differ from what the generator produces now.
+    #[arg(long)]
+    check: bool,
+
     /// Directory containing example gamemode resources (`examples/*/resource.toml`).
     #[arg(long, default_value = "examples")]
     examples_dir: PathBuf,
 }
+
+/// Files `--check` compares.
+const CHECKED_FILES: &[&str] = &[
+    "AMERICASM_LUA_API.md",
+    "americasm_natives.lua",
+    "americasm_named_natives.lua",
+    "americasm.d.ts",
+];
+
+/// Files copied to `--sdk-dir`.
+const SDK_FILES: &[&str] = &[
+    "americasm_natives.lua",
+    "americasm_named_natives.lua",
+    "americasm.d.ts",
+];
 
 fn main() -> io::Result<()> {
     let cli = Cli::parse();
@@ -53,7 +78,49 @@ fn main() -> io::Result<()> {
     };
 
     if let Some(out_dir) = emit_out_dir {
+        if cli.check {
+            let tmp = std::env::temp_dir().join(format!("americasm-docgen-check-{}", std::process::id()));
+            generate_docs(&tmp, resources_dir.as_deref())?;
+            let mut stale = Vec::new();
+            for name in CHECKED_FILES {
+                let fresh = std::fs::read(tmp.join(name)).unwrap_or_default();
+                let mut targets = vec![out_dir.join(name)];
+                if let Some(sdk) = &cli.sdk_dir
+                    && SDK_FILES.contains(name)
+                {
+                    targets.push(sdk.join(name));
+                }
+                for t in targets {
+                    if std::fs::read(&t).unwrap_or_default() != fresh {
+                        stale.push(t.display().to_string());
+                    }
+                }
+            }
+            let _ = std::fs::remove_dir_all(&tmp);
+            if stale.is_empty() {
+                println!("Generated API files are up to date.");
+                return Ok(());
+            }
+            eprintln!("Out of date (run americasm-api-docgen without --check):");
+            for s in &stale {
+                eprintln!("  {s}");
+            }
+            std::process::exit(1);
+        }
         let report = generate_docs(&out_dir, resources_dir.as_deref())?;
+        if let Some(sdk) = &cli.sdk_dir {
+            std::fs::create_dir_all(sdk)?;
+            for name in SDK_FILES {
+                let from = out_dir.join(name);
+                if from.is_file() {
+                    std::fs::copy(&from, sdk.join(name))?;
+                }
+            }
+        }
+        println!(
+            "Typed {} built-in events and {} named client natives.",
+            report.event_count, report.named_native_count
+        );
         println!(
             "Generated AMERICASM_LUA_API.md, americasm_natives.lua, americasm.d.ts, API.g.cs (+ legacy CTA aliases): {} bindings, {} resources ({} exports) in {}",
             report.binding_count,

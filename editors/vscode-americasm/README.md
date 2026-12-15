@@ -1,25 +1,37 @@
-# AmericasM VS Code Extension (`vscode-americasm`)
+# AmericasM for VS Code
 
-Lightweight developer tooling extension for AmericasM Lua 5.4 and TypeScript resources.
+Completion, types and checks for AmericasM resources in Lua and TypeScript.
 
 ## Features
 
-- **`resource.toml` Schema Validation** (`schemas/resource.toml.schema.json`): Validates `[resource]`, `[capabilities]`, `[imports]`, `[scripts]`, `[nui]`, `[stream]`, and `[exports]` sections for `api_version = 1` and `api_version = 2` manifests.
-- **Lua 5.4 & TypeScript Snippets** (`snippets/americasm-lua.json`, `snippets/americasm-ts.json`): Ready-to-use snippets for `RegisterNetEvent`, `lib.callback.register`, `lib.callback.await`, `lib.zones.sphere`, `CreateThread`, `exports()`, and ACE permission guards.
-- **IntelliSense Configuration**:
-  - Configures LuaLS (`Lua.runtime.version = "Lua 5.4"`, `Lua.workspace.library = ["${workspaceFolder}/sdk"]`) so `sdk/americasm_natives.lua` provides full native + resource export completion.
-  - Exposes `americasm.sdk.typescriptDtsPath` (`${workspaceFolder}/sdk/americasm.d.ts`) for TypeScript resources scaffolded via `americasm-cli new <name> --template ts`.
+- **Lua completion and types** for every scripting function, every resource export
+  (`exports["name"].Fn`), the built-in events and the 2,100+ named game natives that converted
+  FiveM resources get on clients. Opening a folder with a `resource.toml` or `fxmanifest.lua`
+  points the Lua language server ([sumneko.lua](https://marketplace.visualstudio.com/items?itemName=sumneko.lua))
+  at the bundled stubs. Turn this off with `americasm.autoSetupLua`, or run
+  **AmericasM: Set up Lua completion in this workspace** by hand.
+- **Typed events:** `AddEventHandler("playerDropped", function(src, reason) ... end)` knows
+  `src` is an integer and `reason` a string. The same goes for TypeScript.
+- **TypeScript:** right-click a resource folder and pick **AmericasM: Add TypeScript types to a
+  resource** to drop `types/americasm.d.ts` into it. The same file ships as the npm package in
+  [`sdk/`](../../sdk/README.md).
+- **`resource.toml` validation** (with Even Better TOML) and snippets for events, callbacks,
+  zones, threads, exports and ACE checks.
 
-## Local Usage
+## Build
 
-1. Open the AmericasM workspace in VS Code.
-2. Ensure LuaLS (`sumneko.lua`) and Even Better TOML (`tamasfe.even-better-toml`) are installed for full Lua + TOML diagnostics.
-3. For TypeScript resources, include `../../sdk/americasm.d.ts` in your resource's `tsconfig.json` (configured automatically by `americasm-cli new <name> --template ts`).
-4. Run live hot-reload during development:
-   ```powershell
-   americasm-cli dev resources/my-resource --server http://127.0.0.1:40120 --token-file admin_token.txt
-   ```
-5. Validate custom streamable assets before mounting:
-   ```powershell
-   americasm-cli asset-check resources/my-resource --max-vram-mb 256
-   ```
+The types come from `sdk/` at the repository root, which `tools/gen-api.sh` generates from the
+engine. To build the `.vsix`:
+
+```sh
+cd editors/vscode-americasm
+npm install
+npm run package        # writes vscode-americasm.vsix
+code --install-extension vscode-americasm.vsix
+```
+
+## Hot reload
+
+```powershell
+americasm-cli dev resources/my-resource --server http://127.0.0.1:40120 --token-file admin_token.txt
+```

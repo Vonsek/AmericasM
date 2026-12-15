@@ -1,0 +1,7 @@
+# Copied in by scripts/bundle-sdk.js when packaging.
+/sdk/
+/LICENSE
+/node_modules/
+/dist/
+package-lock.json
+*.vsix

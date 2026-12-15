@@ -21,6 +21,8 @@ use americasm_scripting::{ApiDocEntry, BUILTIN_API_DOCS};
 
 mod csharp;
 pub use csharp::render_csharp;
+pub mod events;
+pub mod named_natives;
 
 /// Typed `[exports]` metadata extracted from a single `resource.toml` manifest.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -36,6 +38,8 @@ pub struct ResourceExportsEntry {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DocgenReport {
     pub binding_count: usize,
+    pub named_native_count: usize,
+    pub event_count: usize,
     pub resource_count: usize,
     pub export_count: usize,
     pub written_files: Vec<PathBuf>,
@@ -91,8 +95,20 @@ pub fn generate_docs(out_dir: &Path, resources_dir: Option<&Path>) -> io::Result
     let lua_meta = render_luals_meta_with_exports(BUILTIN_API_DOCS, &resource_exports);
     let ts_dts = render_typescript_dts_with_exports(BUILTIN_API_DOCS, &resource_exports);
     let cs = render_csharp(BUILTIN_API_DOCS);
+    let named = match resources_dir {
+        Some(dir) => {
+            let path = dir.join(named_natives::NAMED_NATIVES_FILE);
+            match fs::read_to_string(&path) {
+                Ok(text) => named_natives::parse_named_natives(&text),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+                Err(e) => return Err(e),
+            }
+        }
+        None => Vec::new(),
+    };
+    let named_lua = named_natives::render_named_natives_luals(&named);
 
-    let files = [
+    let mut files = vec![
         ("AMERICASM_LUA_API.md", md.as_str()),
         ("americasm_natives.lua", lua_meta.as_str()),
         ("americasm.d.ts", ts_dts.as_str()),
@@ -100,6 +116,9 @@ pub fn generate_docs(out_dir: &Path, resources_dir: Option<&Path>) -> io::Result
         ("CTA_LUA_API.md", md.as_str()),
         ("cta_natives.lua", lua_meta.as_str()),
     ];
+    if !named.is_empty() {
+        files.push(("americasm_named_natives.lua", named_lua.as_str()));
+    }
     let mut written_files = Vec::with_capacity(files.len());
     for (filename, content) in files {
         let path = out_dir.join(filename);
@@ -113,6 +132,8 @@ pub fn generate_docs(out_dir: &Path, resources_dir: Option<&Path>) -> io::Result
         .sum();
     Ok(DocgenReport {
         binding_count: BUILTIN_API_DOCS.len(),
+        named_native_count: named.len(),
+        event_count: events::BUILTIN_EVENTS.len(),
         resource_count: resource_exports.len(),
         export_count,
         written_files,
@@ -199,10 +220,11 @@ fn render_export_table(
         } else {
             exp.returns.as_str()
         };
+        // A bare `|` would end the table cell.
         let desc = if exp.description.is_empty() {
-            "-"
+            "-".to_owned()
         } else {
-            exp.description.as_str()
+            exp.description.replace('|', "\\|")
         };
         out.push_str(&format!(
             "| `exports[\"{resource}\"].{}` | `({})` | `{ret}` | {desc} |\n",
@@ -232,6 +254,10 @@ pub fn render_luals_meta_with_exports(
          GlobalState = {}\n\n\
          ---@type integer\n\
          source = 0\n\n\
+         ---@class vector3\n\
+         ---@field x number\n\
+         ---@field y number\n\
+         ---@field z number\n\n\
          ---@class AmericasmLibCallback\n\
          ---@field register fun(name: string, handler: fun(source: integer, ...: any): ...)\n\
          ---@field await fun(name: string, timeoutMs?: integer, ...: any): ...\n\
@@ -334,15 +360,23 @@ pub fn render_luals_meta_with_exports(
                 out.push_str(&format!("---@param ... {} {}\n", p.lua_type, p.description));
                 arg_names.push("...");
             } else {
-                out.push_str(&format!(
-                    "---@param {} {} {}\n",
-                    p.name, p.lua_type, p.description
-                ));
-                arg_names.push(clean_name);
+                // One doc row may name several numbers ("x1, y1, z1").
+                for (name, clean) in p.name.split(',').zip(clean_name.split(',')) {
+                    out.push_str(&format!(
+                        "---@param {} {} {}\n",
+                        name.trim(),
+                        p.lua_type,
+                        p.description
+                    ));
+                    arg_names.push(clean.trim());
+                }
             }
         }
         if e.returns != "nil" {
             out.push_str(&format!("---@return {}\n", e.returns));
+        }
+        if e.name == "AddEventHandler" {
+            out.push_str(&events::render_lua_overloads());
         }
         out.push_str(&format!(
             "function {}({}) end\n\n",
@@ -350,6 +384,7 @@ pub fn render_luals_meta_with_exports(
             arg_names.join(", ")
         ));
     }
+    out.push_str(&events::render_lua_alias());
     out
 }
 
@@ -406,6 +441,12 @@ pub fn render_typescript_dts_with_exports(
          }\n\n\
          declare const GlobalState: AmericasmStateBag;\n\n\
          declare const source: number;\n\n\
+         /** A position or direction: `{ x, y, z }`. */\n\
+         interface vector3 {\n\
+           x: number;\n\
+           y: number;\n\
+           z: number;\n\
+         }\n\n\
          /** Prints to the server console (or the F8 console on clients). */\n\
          declare function print(...args: any[]): void;\n\n\
          interface AmericasmLibCallback {\n\
@@ -551,6 +592,7 @@ pub fn render_typescript_dts_with_exports(
         ));
     }
 
+    out.push_str(&events::render_ts());
     out
 }
 
@@ -571,19 +613,22 @@ fn sanitize_ts_param_name(raw: &str) -> String {
 fn format_ts_api_params(params: &[americasm_scripting::ApiParamDoc]) -> String {
     let parsed: Vec<(String, bool, bool, String)> = params
         .iter()
-        .map(|p| {
+        .flat_map(|p| {
             if p.name == "..." {
-                (
+                vec![(
                     "args".to_owned(),
                     false,
                     true,
                     lua_type_to_ts(p.lua_type),
-                )
+                )]
             } else {
                 let optional = p.name.ends_with('?') || p.lua_type.trim().ends_with('?');
-                let clean = sanitize_ts_param_name(p.name);
                 let ty = lua_type_to_ts(p.lua_type.trim_end_matches('?'));
-                (clean, optional, false, ty)
+                // One doc row may name several numbers ("x1, y1, z1").
+                p.name
+                    .split(',')
+                    .map(|n| (sanitize_ts_param_name(n.trim()), optional, false, ty.clone()))
+                    .collect()
             }
         })
         .collect();

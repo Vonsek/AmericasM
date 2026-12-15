@@ -237,5 +237,5 @@ Client scripts read input the FiveM way: `IsControlJustPressed(0, 38)` is E (or 
 - `data_file` game data other than vehicle names (handling, carcols, carvariations, layouts, audio, weapons, map data).
 - GTA V model formats in `stream/` until the converter ships.
 - Remote ped animation from client scripts; clothing on other peds from client scripts.
-- JavaScript server scripts (Lua 5.4 only). C# server scripts run on .NET 8 when the server allows them: see [CSHARP.md](CSHARP.md).
+- Node.js and npm: JavaScript runs as a sandboxed subset on the server (`runtime = "js"`), one language per resource. C# server scripts run on .NET 8 when the server allows them: see [CSHARP.md](CSHARP.md).
 - GPS routes to blips (`SetBlipRoute`); blips for vehicles and objects (`AddBlipForEntity` takes player peds).

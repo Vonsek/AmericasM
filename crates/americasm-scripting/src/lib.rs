@@ -14,6 +14,7 @@ pub mod convars;
 pub mod db;
 pub mod docs;
 pub mod draw;
+pub mod error_hint;
 pub mod host;
 pub mod instance_world_api;
 pub mod kvp;
@@ -287,17 +288,22 @@ pub enum ScriptError {
     InvalidPayload(String),
     #[error("sandbox violation: {0}")]
     SandboxViolation(String),
-    #[error("permission denied: {0}")]
+    #[error(
+        "permission denied: {}. Hint: {}",
+        .0,
+        error_hint::hint("permission denied").unwrap_or_default()
+    )]
     PermissionDenied(String),
     #[error(
-        "script watchdog aborted runaway execution in '{resource}' ({elapsed_us} us > {budget_us} us)"
+        "script watchdog aborted runaway execution in '{resource}' ({elapsed_us} us > {budget_us} us). Hint: {}",
+        error_hint::hint("watchdog").unwrap_or_default()
     )]
     WatchdogTimeout {
         resource: String,
         elapsed_us: u64,
         budget_us: u64,
     },
-    #[error("script runtime error in '{resource}': {message}")]
+    #[error("script runtime error in '{resource}': {}", error_hint::explain(.message))]
     Runtime { resource: String, message: String },
 }
 

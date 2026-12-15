@@ -1,8 +1,8 @@
 {
   "name": "vscode-americasm",
   "displayName": "AmericasM Developer Tools",
-  "description": "Schema validation for resource.toml, Lua 5.4 & TypeScript snippets, and IntelliSense bindings for AmericasM (americasm_natives.lua + americasm.d.ts).",
-  "version": "0.1.0",
+  "description": "Completion and types for AmericasM resources: every scripting function, export, built-in event and named game native (Lua and TypeScript), resource.toml validation and snippets.",
+  "version": "0.2.0",
   "publisher": "americasm",
   "license": "AGPL-3.0-or-later",
   "engines": {
@@ -46,34 +46,54 @@
     "configuration": {
       "title": "AmericasM",
       "properties": {
-        "americasm.sdk.luaStubPath": {
-          "type": "string",
-          "default": "${workspaceFolder}/sdk/americasm_natives.lua",
-          "description": "Path to the generated LuaLS ---@meta stub file (sdk/americasm_natives.lua)."
-        },
-        "americasm.sdk.typescriptDtsPath": {
-          "type": "string",
-          "default": "${workspaceFolder}/sdk/americasm.d.ts",
-          "description": "Path to the generated TypeScript ambient declarations file (sdk/americasm.d.ts)."
-        },
         "americasm.dev.serverUrl": {
           "type": "string",
           "default": "http://127.0.0.1:40120",
           "description": "Default Admin REST URL used by americasm-cli dev for zero-reconnect hot reload."
+        },
+        "americasm.autoSetupLua": {
+          "type": "boolean",
+          "default": true,
+          "description": "Point the Lua language server at the bundled AmericasM stubs when a folder with resource.toml or fxmanifest.lua opens."
         }
       }
     },
-    "configurationDefaults": {
-      "Lua.runtime.version": "Lua 5.4",
-      "Lua.workspace.library": [
-        "${workspaceFolder}/sdk"
-      ],
-      "Lua.diagnostics.globals": [
-        "lib",
-        "exports",
-        "GlobalState",
-        "source"
+    "commands": [
+      {
+        "command": "americasm.setupLua",
+        "title": "AmericasM: Set up Lua completion in this workspace"
+      },
+      {
+        "command": "americasm.setupTypeScript",
+        "title": "AmericasM: Add TypeScript types to a resource"
+      }
+    ],
+    "menus": {
+      "explorer/context": [
+        {
+          "command": "americasm.setupTypeScript",
+          "when": "explorerResourceIsFolder",
+          "group": "americasm"
+        }
       ]
     }
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Vonsek/AmericasM.git",
+    "directory": "editors/vscode-americasm"
+  },
+  "main": "./extension.js",
+  "activationEvents": [
+    "workspaceContains:**/resource.toml",
+    "workspaceContains:**/fxmanifest.lua",
+    "workspaceContains:**/__resource.lua"
+  ],
+  "scripts": {
+    "bundle-sdk": "node scripts/bundle-sdk.js",
+    "package": "node scripts/bundle-sdk.js && vsce package --out vscode-americasm.vsix"
+  },
+  "devDependencies": {
+    "@vscode/vsce": "^3.2.0"
   }
 }

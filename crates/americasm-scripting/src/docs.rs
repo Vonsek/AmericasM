@@ -3279,7 +3279,7 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         name: "CreateDui",
         category: "DUI",
         side: "client",
-        summary: "Creates a DUI: a page of this resource drawn at its own size, shown where DrawSprite or SetDuiWorldQuad puts it (up to 16 per resource, 2048 px a side). Only nui:// pages of resources and the NUI host's own URLs.",
+        summary: "Creates a DUI: a page of this resource drawn at its own size, shown where DrawSprite or SetDuiWorldQuad puts it (up to 16 per resource, 2048 px a side). Only nui:// pages of resources and the NUI host's own URLs. Returns the DUI id, or nil.",
         params: &[
             ApiParamDoc {
                 name: "url",
@@ -3297,7 +3297,7 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
                 description: "Page height in CSS pixels (1..2048).",
             },
         ],
-        returns: "integer|nil (DUI id)",
+        returns: "integer?",
         example: "local dui = CreateDui('nui://my-tv/html/screen.html', 1280, 720)",
     },
     ApiDocEntry {
@@ -3450,9 +3450,64 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         params: &[
             DUI_PARAM,
             ApiParamDoc {
-                name: "x1, y1, z1 ... x4, y4, z4",
+                name: "x1",
                 lua_type: "number",
-                description: "The 12 corner coordinates.",
+                description: "Top-left corner X.",
+            },
+            ApiParamDoc {
+                name: "y1",
+                lua_type: "number",
+                description: "Top-left corner Y.",
+            },
+            ApiParamDoc {
+                name: "z1",
+                lua_type: "number",
+                description: "Top-left corner Z.",
+            },
+            ApiParamDoc {
+                name: "x2",
+                lua_type: "number",
+                description: "Top-right corner X.",
+            },
+            ApiParamDoc {
+                name: "y2",
+                lua_type: "number",
+                description: "Top-right corner Y.",
+            },
+            ApiParamDoc {
+                name: "z2",
+                lua_type: "number",
+                description: "Top-right corner Z.",
+            },
+            ApiParamDoc {
+                name: "x3",
+                lua_type: "number",
+                description: "Bottom-right corner X.",
+            },
+            ApiParamDoc {
+                name: "y3",
+                lua_type: "number",
+                description: "Bottom-right corner Y.",
+            },
+            ApiParamDoc {
+                name: "z3",
+                lua_type: "number",
+                description: "Bottom-right corner Z.",
+            },
+            ApiParamDoc {
+                name: "x4",
+                lua_type: "number",
+                description: "Bottom-left corner X.",
+            },
+            ApiParamDoc {
+                name: "y4",
+                lua_type: "number",
+                description: "Bottom-left corner Y.",
+            },
+            ApiParamDoc {
+                name: "z4",
+                lua_type: "number",
+                description: "Bottom-left corner Z.",
             },
         ],
         returns: "boolean",

@@ -808,9 +808,9 @@ print(GetFrameCount())
 
 ## DUI
 
-### `CreateDui(url: string, width: integer, height: integer) -> integer|nil (DUI id)` (`client`)
+### `CreateDui(url: string, width: integer, height: integer) -> integer?` (`client`)
 
-Creates a DUI: a page of this resource drawn at its own size, shown where DrawSprite or SetDuiWorldQuad puts it (up to 16 per resource, 2048 px a side). Only nui:// pages of resources and the NUI host's own URLs.
+Creates a DUI: a page of this resource drawn at its own size, shown where DrawSprite or SetDuiWorldQuad puts it (up to 16 per resource, 2048 px a side). Only nui:// pages of resources and the NUI host's own URLs. Returns the DUI id, or nil.
 
 | Parameter | Type | Description |
 |---|---|---|
@@ -928,14 +928,25 @@ Shows a DUI texture for this tick as a 2D sprite: centre and size in 0..1 of the
 DrawSprite('my_tv', 'screen', 0.8, 0.2, 0.3, 0.3, 0.0, 255, 255, 255, 255)
 ```
 
-### `SetDuiWorldQuad(dui: integer, x1, y1, z1 ... x4, y4, z4: number) -> boolean` (`client`)
+### `SetDuiWorldQuad(dui: integer, x1: number, y1: number, z1: number, x2: number, y2: number, z2: number, x3: number, y3: number, z3: number, x4: number, y4: number, z4: number) -> boolean` (`client`)
 
 Shows a DUI on a surface in the world until cleared: four corners (top-left, top-right, bottom-right, bottom-left), projected with the live camera every tick. Drawn over the world (no depth test yet).
 
 | Parameter | Type | Description |
 |---|---|---|
 | `dui` | `integer` | DUI id from CreateDui. |
-| `x1, y1, z1 ... x4, y4, z4` | `number` | The 12 corner coordinates. |
+| `x1` | `number` | Top-left corner X. |
+| `y1` | `number` | Top-left corner Y. |
+| `z1` | `number` | Top-left corner Z. |
+| `x2` | `number` | Top-right corner X. |
+| `y2` | `number` | Top-right corner Y. |
+| `z2` | `number` | Top-right corner Z. |
+| `x3` | `number` | Bottom-right corner X. |
+| `y3` | `number` | Bottom-right corner Y. |
+| `z3` | `number` | Bottom-right corner Z. |
+| `x4` | `number` | Bottom-left corner X. |
+| `y4` | `number` | Bottom-left corner Y. |
+| `z4` | `number` | Bottom-left corner Z. |
 
 ```lua
 SetDuiWorldQuad(dui, x-2, y, z+3, x+2, y, z+3, x+2, y, z+0.75, x-2, y, z+0.75)
@@ -3333,7 +3344,7 @@ Proximity (Whisper/Normal/Shout) & Radio Frequency Voice HUD synchronized via St
 | `exports["americasm-voice-ui"].StartCall` | `(caller: integer, callee: integer)` | `table` | Rings callee from caller (one-to-one phone call; no audio until answered). |
 | `exports["americasm-voice-ui"].AcceptCall` | `(src: integer)` | `table` | Answers the call ringing for src; both parties then hear each other at any distance. |
 | `exports["americasm-voice-ui"].EndCall` | `(src: integer)` | `table` | Hangs up or rejects src's call for both parties. |
-| `exports["americasm-voice-ui"].GetCall` | `(src: integer)` | `table` | Returns src's call: `{ state = idle \| ringing \| active, peer, outgoing }`. See [BUILTIN_VOICE.md](BUILTIN_VOICE.md). |
+| `exports["americasm-voice-ui"].GetCall` | `(src: integer)` | `table` | Returns src's call: { state = idle \| ringing \| active, peer, outgoing }. See [BUILTIN_VOICE.md](BUILTIN_VOICE.md). |
 
 #### Client Exports
 
@@ -3523,6 +3534,7 @@ ASX slot and weight inventory: pockets, hotbar, stashes, trunks, gloveboxes and 
 | `exports["asx-inventory"].ArmedWeapons` | `(playerId: integer)` | `integer[]` | Game weapon hashes this player holds because the item is in their pockets. |
 | `exports["asx-inventory"].OpenPockets` | `(src: integer, target: integer, reach?: number)` | `table` | Opens a nearby player's pockets to src (a search); closes when they move apart. The caller decides whether the search is allowed. |
 | `exports["asx-inventory"].PlayerInventoryId` | `(src: integer)` | `string?` | The loaded character's pockets id. |
+| `exports["asx-inventory"].GetPlaced` | `(citizenid?: string)` | `table` | Props set down from the pockets (all, or one character's): id, owner, item, position, heading, bucket and prop. |
 
 #### Client Exports
 

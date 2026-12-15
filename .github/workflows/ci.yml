@@ -132,6 +132,9 @@ jobs:
           -p americasm-pcap
           -p americasm-bench
           -- --test-threads=1
+      - name: Generated API docs and editor types are up to date
+        if: runner.os == 'Linux'
+        run: sh tools/gen-api.sh --check
       - name: Validate bundled 29-resource V2 RP pack & check conflicts
         run: |
           cargo run --locked --target ${{ matrix.target }} -p americasm-cli -- validate resources

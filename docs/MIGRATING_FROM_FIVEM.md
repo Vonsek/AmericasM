@@ -6,6 +6,21 @@ Compare your script with the [FiveM-style example](examples/fivem-style-resource
 
 Each resource gets its own Lua 5.4 environment. Converted resources import the [`americasm-compat-fivem` adapter](../resources/americasm-compat-fivem/README.md) to provide familiar names such as `Citizen.Wait`.
 
+### At a glance
+
+| FiveM | AmericasM |
+|---|---|
+| `fxmanifest.lua` per resource | Read as is and turned into `resource.toml` on start ([section 1](#1-convert-the-manifest)). |
+| `server.cfg`, `ensure` / `restart` in the console | `server.cfg` or `server.toml`; `ensure`, `start`, `stop`, `restart` work in the console and the panel ([section 10](#10-server-config-and-the-admin-panel)). |
+| txAdmin | Built-in web panel: players, bans, whitelist, live console, logs, resource start / stop / restart. |
+| Lua 5.4 | Lua 5.4, one isolated state per resource. |
+| JavaScript on Node.js with npm | A sandboxed JavaScript subset (`runtime = "js"`), no Node.js or npm ([section 9](#9-languages)). |
+| C# on Mono | C# on .NET 8 ([CSHARP.md](CSHARP.md)). |
+| Natives by name (`GetEntityCoords`) | The common ones are built in; 2,100+ more named natives are added on clients for converted resources ([section 11](#11-natives)). |
+| `oxmysql`, `mysql-async` | Run on the built-in database through `americasm-mysql` ([section 4](#4-database-access-and-resource-permissions)). |
+| `ox_lib` | `americasm-lib` (`lib.callback`, zones, menus, notify and more). |
+| ESX, QBCore | Opt-in bridge `americasm-compat-framework` ([section 8](#8-esx-and-qbcore-scripts)). |
+
 ---
 
 ## 1. Convert the manifest
@@ -230,3 +245,55 @@ Available `Compat` helpers include `Compat.RegisterCommand`, `Compat.CreateThrea
 ## 8. ESX and QBCore scripts
 
 Enable `americasm-compat-framework` in `server.toml`. Resources whose manifests depend on `es_extended` or `qb-core`, or whose scripts call `exports['es_extended']:getSharedObject()` / `exports['qb-core']:GetCoreObject()`, import the bridge automatically. See the ESX and QBCore section of [FIVEM_READINESS.md](FIVEM_READINESS.md#esx-and-qbcore) for what it covers.
+
+---
+
+## 9. Languages
+
+- **Lua 5.4** is the main language, on both server and client. Most FiveM Lua runs after conversion.
+- **JavaScript** runs as a sandboxed subset on the server (`runtime = "js"` under `[resource]`): variables, functions, arrow functions, objects, arrays, loops, `JSON`, events, `exports.register` / `exports.call`. It is not Node.js, so `require`, npm packages, `fs`, timers from Node and network access are not there. One resource runs one language: a FiveM resource that mixes `.js` and `.lua` scripts has to be split in two (the converter says so).
+- **C#** server resources run on .NET 8 when the server allows them. `BaseScript`, `EventHandlers`, `Tick` and `Debug.WriteLine` work as in FiveM. See [CSHARP.md](CSHARP.md).
+
+## 10. Server config and the admin panel
+
+`server.cfg` works: `set`, `sets`, `setr`, `exec`, `ensure`, `start`, `stop`, `restart`, `add_ace`, `add_principal`, `sv_hostname`, `sv_maxclients`. You can also write the same settings in `server.toml`. Resources restart while players stay connected.
+
+What txAdmin does for FiveM is built into the web panel: players, kick and ban, whitelist, announcements, live console, logs, resource start / stop / restart and a resource monitor. See [SERVER_ADMIN_GUIDE.md](SERVER_ADMIN_GUIDE.md).
+
+## 11. Natives
+
+- The functions most scripts use (players, entities, vehicles, blips, controls, timers, KVP, hashes, markers) are built in. The full list with signatures is [AMERICASM_LUA_API.md](AMERICASM_LUA_API.md).
+- Converted resources also get 2,100+ named game natives on clients (`AbsolvePedFromWitnesses`, `WouldEntityBeOccluded`, ...). The game is not GTA V, so natives that only exist in GTA V are missing. Their signatures are in `sdk/americasm_named_natives.lua`.
+- Out parameters are not passed. `local ok, coords = WaypointRecordingGetCoord(rec, i)` instead of passing a pointer.
+- Vector parameters take three numbers or one `vector3`.
+- A player's ped is that player's server id (`PlayerPedId()`, `GetPlayerPed(id)`), and a player's ped is also its own network id.
+- Setting another entity's position, health or weapons from a client script is not available. Do it on the server.
+- `Citizen.InvokeNative` and `InvokeNative` take this game's native hashes, so GTA V hashes copied from FiveM docs do not apply. Use the named function instead.
+
+If a script calls a native that does not exist, the console shows the file and line with a hint (see [section 13](#13-reading-script-errors)).
+
+## 12. Editor setup
+
+- **VS Code:** install the AmericasM extension (`editors/vscode-americasm`, build it with `npm run package`). It sets up the Lua language server with completion and types for every function, export, built-in event and named native, validates `resource.toml` and adds snippets. Run **AmericasM: Add TypeScript types to a resource** for TypeScript.
+- **Other editors:** point LuaLS at the `sdk/` folder, or reference `sdk/americasm.d.ts` from TypeScript. See [sdk/README.md](../sdk/README.md).
+- Built-in events are typed: `AddEventHandler("playerDropped", function(src, reason) ... end)` knows `src` is an integer and `reason` a string.
+
+## 13. Reading script errors
+
+Script errors in the server console, the panel's live console and the client F8 console name the file and line and add a short hint on the usual cause:
+
+```text
+script runtime error in 'garage': garage/client/main.lua:42: attempt to index a nil value (local 'veh'). Hint: a value used here is nil. Check that it exists first (if x then ... end), for example a player that left or an export whose resource is not started
+```
+
+Lua errors always carry the line. JavaScript syntax errors carry the line. C# errors carry the file and line when the resource ships its `.pdb` next to the `.dll`.
+
+## 14. Not supported
+
+- Node.js and npm packages (see [section 9](#9-languages)).
+- GTA V model formats in `stream/` until the converter ships, and `data_file` game data other than vehicle names.
+- MySQL stored procedures, triggers and views.
+- Remote ped animation and clothing on other peds from client scripts.
+- GTA V-only natives and hashes.
+
+The full status list is in [FIVEM_READINESS.md](FIVEM_READINESS.md#not-yet-available).
