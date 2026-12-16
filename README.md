@@ -98,7 +98,7 @@ AmericasM reads `fxmanifest.lua` and `server.cfg` and supports common natives an
 
 The dedicated server runs on **Windows, Linux or macOS** and does not need the game installed. Choose a preset in the [admin panel](docs/SERVER_ADMIN_GUIDE.md) or launch from the command line.
 
-On Linux or macOS, build the server and tools from the repository root with Rust 1.88 or later (add `.NET 8 SDK` if you want C# server scripts):
+On Linux or macOS, build the server and tools from the repository root with Rust 1.89 or later (add `.NET 8 SDK` if you want C# server scripts):
 
 ```sh
 cargo build --locked --release -p americasm-server -p americasm-webpanel -p americasm-cli -p americasm-diag
@@ -219,7 +219,7 @@ Open `target/docs-site/index.html` in your browser.
 
 ### Build from source
 
-The full workspace includes the Windows client (`x86_64-pc-windows-msvc`). Run the following on Windows with Rust 1.88+ (and `.NET 8 SDK` for C# tests):
+The full workspace includes the Windows client (`x86_64-pc-windows-msvc`). Run the following on Windows with Rust 1.89+ (and `.NET 8 SDK` for C# tests):
 
 ```powershell
 cargo build --release --workspace
