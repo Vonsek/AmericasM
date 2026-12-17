@@ -408,7 +408,20 @@ enum I18nAction {
     },
 }
 
+/// The command match is large; in debug builds its frame can pass Windows' 1 MiB main-thread
+/// stack. Run on a thread with room to spare.
 fn main() -> ExitCode {
+    match std::thread::Builder::new()
+        .name("americasm-cli".to_owned())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(real_main)
+    {
+        Ok(handle) => handle.join().unwrap_or(ExitCode::FAILURE),
+        Err(_) => real_main(),
+    }
+}
+
+fn real_main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
         Commands::New {
