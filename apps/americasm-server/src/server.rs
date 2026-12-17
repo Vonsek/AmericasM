@@ -150,6 +150,10 @@ enum SlotClaim {
 
 /// Longest unread wait credited to movement checks after a server stall. Past this the server
 /// is so far behind that players are being dropped anyway.
+/// Message ids for client script events sent in pieces (`event_fragments`).
+static NEXT_SCRIPT_EVENT_FRAGMENT_ID: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(1);
+
 const MAX_RECEIVE_LAG: Duration = Duration::from_secs(5);
 
 /// Maximum incoming UDP datagrams processed per `step()` call.
@@ -7880,57 +7884,83 @@ impl Server {
                         continue;
                     }
                 };
-                match target {
-                    EventTarget::Broadcast => {
-                        let filtered = chat_origin.filter(|origin| !origin.is_essential());
-                        // While any client has script events waiting, a broadcast joins each
-                        // queue so it cannot overtake them.
-                        if filtered.is_some()
-                            || self.clients.values().any(|c| !c.script_backlog.is_empty())
-                        {
-                            let mut recipients: Vec<PlayerId> = self.clients.keys().collect();
-                            if let Some(origin) = filtered {
-                                self.player_blocks
-                                    .filter_text_recipients(origin, &mut recipients);
+                // Over one network event: send it in pieces the client puts back together.
+                let parts: Vec<(String, Vec<u8>)> =
+                    if americasm_scripting::event_fragments::needs_split(payload.len()) {
+                        let id = NEXT_SCRIPT_EVENT_FRAGMENT_ID
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        match americasm_scripting::event_fragments::split(id, &name, &payload) {
+                            Some(pieces) => pieces
+                                .into_iter()
+                                .map(|p| {
+                                    (
+                                        americasm_scripting::event_fragments::EVENT_FRAGMENT
+                                            .to_owned(),
+                                        p,
+                                    )
+                                })
+                                .collect(),
+                            None => {
+                                tracing::warn!(event = %name, bytes = payload.len(), "dropped client script event over the 64 KiB limit");
+                                continue;
                             }
-                            for dest_id in recipients {
-                                let msg = ReliableMsg::NetEvent {
+                        }
+                    } else {
+                        vec![(name, payload)]
+                    };
+                for (name, payload) in parts {
+                    match target {
+                        EventTarget::Broadcast => {
+                            let filtered = chat_origin.filter(|origin| !origin.is_essential());
+                            // While any client has script events waiting, a broadcast joins each
+                            // queue so it cannot overtake them.
+                            if filtered.is_some()
+                                || self.clients.values().any(|c| !c.script_backlog.is_empty())
+                            {
+                                let mut recipients: Vec<PlayerId> = self.clients.keys().collect();
+                                if let Some(origin) = filtered {
+                                    self.player_blocks
+                                        .filter_text_recipients(origin, &mut recipients);
+                                }
+                                for dest_id in recipients {
+                                    let msg = ReliableMsg::NetEvent {
+                                        target: EventTarget::Broadcast,
+                                        sender_id: PlayerId::SERVER,
+                                        name: name.clone(),
+                                        payload: payload.clone(),
+                                    };
+                                    self.queue_script_event(dest_id, msg, now);
+                                }
+                                continue;
+                            }
+                            self.broadcast_reliable(
+                                ReliableMsg::NetEvent {
                                     target: EventTarget::Broadcast,
                                     sender_id: PlayerId::SERVER,
-                                    name: name.clone(),
-                                    payload: payload.clone(),
-                                };
-                                self.queue_script_event(dest_id, msg, now);
-                            }
-                            continue;
+                                    name,
+                                    payload,
+                                },
+                                None,
+                                now,
+                            );
                         }
-                        self.broadcast_reliable(
-                            ReliableMsg::NetEvent {
-                                target: EventTarget::Broadcast,
+                        EventTarget::Player(dest_id) => {
+                            if let Some(origin) = chat_origin
+                                && !origin.is_essential()
+                                && self.player_blocks.is_text_blocked(dest_id, origin)
+                            {
+                                continue;
+                            }
+                            let msg = ReliableMsg::NetEvent {
+                                target: EventTarget::Player(dest_id),
                                 sender_id: PlayerId::SERVER,
                                 name,
                                 payload,
-                            },
-                            None,
-                            now,
-                        );
-                    }
-                    EventTarget::Player(dest_id) => {
-                        if let Some(origin) = chat_origin
-                            && !origin.is_essential()
-                            && self.player_blocks.is_text_blocked(dest_id, origin)
-                        {
-                            continue;
+                            };
+                            self.queue_script_event(dest_id, msg, now);
                         }
-                        let msg = ReliableMsg::NetEvent {
-                            target: EventTarget::Player(dest_id),
-                            sender_id: PlayerId::SERVER,
-                            name,
-                            payload,
-                        };
-                        self.queue_script_event(dest_id, msg, now);
+                        EventTarget::Server => {}
                     }
-                    EventTarget::Server => {}
                 }
             }
         }
@@ -8854,9 +8884,8 @@ impl Server {
             .unwrap_or_else(|| self.local_addr.to_string());
         let mut tags = self.config.tags.clone();
         // The list verifier refuses a v1 heartbeat with more than 16 tags or a tag over 32
-        // bytes, and then the whole server drops off the list. Resource-set values go through
-        // the same `sanitize_tag` the v2 heartbeat uses and are dropped, not sent, when they do
-        // not fit.
+        // bytes, and then the whole server drops off the list. Resource-set values that do not
+        // fit those limits are dropped, not sent; the ones that fit are sent as before.
         for meta in [
             self.gametype().map(|v| format!("gametype:{v}")),
             self.mapname().map(|v| format!("mapname:{v}")),
@@ -8864,19 +8893,15 @@ impl Server {
         .into_iter()
         .flatten()
         {
-            match sanitize_tag(&meta) {
-                Ok(clean)
-                    if clean.len() <= HEARTBEAT_V1_MAX_TAG_BYTES
-                        && tags.len() < HEARTBEAT_V1_MAX_TAGS =>
-                {
-                    if !tags.contains(&clean) {
-                        tags.push(clean);
-                    }
+            if meta.len() <= HEARTBEAT_V1_MAX_TAG_BYTES && tags.len() < HEARTBEAT_V1_MAX_TAGS {
+                if !tags.contains(&meta) {
+                    tags.push(meta);
                 }
-                _ => tracing::debug!(
+            } else {
+                tracing::debug!(
                     tag = %meta,
                     "left out of the v1 heartbeat: the list accepts 16 tags of 32 bytes"
-                ),
+                );
             }
         }
         if self

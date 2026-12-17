@@ -29,7 +29,8 @@ use americasm_scripting::{
     InMemoryHostApi, LocalPlayerSnapshot, OutboundEvent, ScriptEvent, ScriptHostApi, ScriptRuntime,
     ScriptSide, ScriptValue, validate_economy_account_name, validate_resource_sql,
 };
-use mlua::{ChunkMode, Lua, MultiValue, Value};
+use mlua::chunk::ChunkMode;
+use mlua::{Lua, MultiValue, Value};
 
 /// Maximum per-tick server budget checked by the headless harness (2000 us).
 pub const HARNESS_SERVER_BUDGET_US: u64 = 2_000;
@@ -1399,7 +1400,7 @@ mod r08_client_tests {
 
         // 4. Full dual-VM Lua test suite inside resources/americasm-lib/tests/ passes cleanly.
         let rep = run_resource_tests(&lib_dir, lib_dir.parent()).expect("americasm-lib tests");
-        assert_eq!(rep.test_files_executed, 4); // + target_idle_keys, callback_busy_retry
+        assert_eq!(rep.test_files_executed, 5); // + target_idle_keys, callback_busy_retry, oxlib_parity
         assert_eq!(rep.server_leaked_handles, 0);
         assert_eq!(rep.client_leaked_handles, 0);
     }

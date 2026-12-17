@@ -172,6 +172,28 @@ declare function GetPlayers(this: void): string[];
 declare function GetResourceState(this: void, resourceName: string): string;
 
 /**
+ * Runs a .lua file of this resource (listed in its scripts or files) and returns what the file returns. What `lib.require` and `require` use.
+ * @param path - Path inside the resource, such as "modules/utils.lua".
+ * @param resource - Must be this resource's name when given.
+ */
+declare function LoadResourceModule(this: void, path: string, resource?: string): any;
+
+/**
+ * Reads a value from a resource's manifest, as in FiveM: name, version, author, description, dependency, provide, fx_version and lua54. Returns nil when the resource or value is unknown.
+ * @param resource - Resource name (a name another resource provides works too).
+ * @param key - Metadata key, such as "version".
+ * @param index - Which value, from 0, for keys with several values (dependency). Default 0.
+ */
+declare function GetResourceMetadata(this: void, resource: string, key: string, index?: number): string | undefined;
+
+/**
+ * How many values a resource's manifest has for a metadata key (0 when none).
+ * @param resource - Resource name.
+ * @param key - Metadata key, such as "dependency".
+ */
+declare function GetNumResourceMetadata(this: void, resource: string, key: string): number;
+
+/**
  * Returns a character's display name, or nil until the appearance is available.
  * @param playerId - Connected player ID (`1..=65535`).
  */

@@ -15,6 +15,7 @@ pub mod db;
 pub mod docs;
 pub mod draw;
 pub mod error_hint;
+pub mod event_fragments;
 pub mod host;
 pub mod instance_world_api;
 pub mod kvp;
@@ -543,6 +544,11 @@ pub trait ScriptHostApi: Send + Sync {
 
     /// Draws one of the local player's own weapons or handheld items (0 = empty hands).
     fn select_weapon(&self, _resource: &str, _item: u32) -> Result<bool, ScriptError> {
+        Ok(false)
+    }
+
+    /// Sets the armor of the local player's worn armor pieces, `0..=100` of their full value.
+    fn set_armour(&self, _resource: &str, _value: f32) -> Result<bool, ScriptError> {
         Ok(false)
     }
 

@@ -139,6 +139,8 @@ interface AmericasmExports_americasm_chat {
 interface AmericasmExports_americasm_compat_fivem {
   /** Returns true if the player may change their own look from client scripts (convar amcompat_client_appearance, ACE americasm.appearance). */
   ClientAppearanceAllowed(src: number): boolean;
+  /** True while the player is connected. */
+  DoesPlayerExist(src: number): boolean;
   /** FiveM-style per-frame DrawMarker: shows a world marker while it keeps being drawn. */
   DrawMarker(markerType: number, x: number, y: number, z: number, ...args: any[]): void;
   /** Number of markers DrawMarker is currently showing for this resource. */
@@ -147,12 +149,16 @@ interface AmericasmExports_americasm_compat_fivem {
   FindDataVehicle(model: string): Record<string, any> | null;
   /** Vehicles converted resources declared in vehicles.meta: { model, name, make, type, class, resource }, sorted by model. */
   GetDataVehicles(): Record<string, any>[];
+  /** FiveM GetGamePool: CVehicle, CPed or CObject entities the server knows; other pools are empty. */
+  GetGamePool(name: string): number[];
   /** Returns the verified Ed25519 cta:<hex> identity for a connected player. */
   GetPlayerIdentifier(src: number): string | null;
   /** Returns a list containing the player's verified cta:<hex> identity (empty if offline). */
   GetPlayerIdentifiers(src: number): string[];
   /** Returns a clean-room ped handle for the local player (-1 or omitted) or specified player ID. */
   GetPlayerPed(playerId?: number): number;
+  /** Seconds since the player joined (0 if this resource started after they joined). */
+  GetPlayerTimeOnline(src: number): number;
   /** Returns an ordered list of currently connected player IDs tracked by the compat adapter. */
   GetPlayers(): number[];
   /** Plate text in the vehicle's veh:plate state bag, or an empty string. */
@@ -185,7 +191,7 @@ interface AmericasmExports_americasm_compat_fivem {
   SetVehicleNumberPlateText(netId: number, text: string): boolean;
 }
 
-/** Opt-in ESX-style and QBCore-style bridge for converted FiveM resources: getSharedObject / GetCoreObject, xPlayer / Player money, accounts, jobs, items, metadata, server callbacks, usable items, commands, notifications, player events and locales. Uses americasm-economy and americasm-inventory when they run; works on its own otherwise. Converted resources that depend on es_extended or qb-core import it automatically. (v1.0.0) */
+/** Opt-in ESX-style and QBCore-style bridge for converted FiveM resources: getSharedObject / GetCoreObject, xPlayer / Player money, accounts, jobs, items, metadata, server callbacks, usable items, commands, notifications, player events and locales. Uses americasm-economy and americasm-inventory when they run; works on its own otherwise. Also answers exports.qbx_core (Qbox) with the qbx helpers. Converted resources that depend on es_extended, qb-core or qbx_core import it automatically. (v1.0.0) */
 interface AmericasmExports_americasm_compat_framework {
   /** Gives items (through americasm-inventory when it runs). */
   AddItem(src: number, item: string, count?: number): boolean;
@@ -251,6 +257,16 @@ interface AmericasmExports_americasm_death_respawn {
   SetRpDownedEnabled(enabled: boolean): boolean;
 }
 
+/** Developer tools for script writers (ACE devtools): /coords prints vector3, vector4 and heading ready to paste, /devhud shows live position, heading, speed and the car you sit in (net id, model, plate, gear, engine, lights). (v1.0.0) */
+interface AmericasmExports_americasm_devtools {
+  /** The pasteable forms of a position: { vector3, vector4, heading, json }. */
+  FormatCoords(x: number, y: number, z: number, heading?: number): Record<string, any>;
+  /** True when the player has the ACE devtools (or is the server console). */
+  IsAllowed(src: number): boolean;
+  /** True while /devhud is showing. */
+  IsHudOn(): boolean;
+}
+
 /** Server-authoritative multi-account economy (SQLite WAL EconomyBridge, Bank/ATM lib.target zones, transfer logs) (v2.0.0) */
 interface AmericasmExports_americasm_economy {
   /** Credits a positive integer amount to a player's account. */
@@ -273,16 +289,22 @@ interface AmericasmExports_americasm_economy {
   TransferMoney(fromSrc: number, toSrc: number, account: string, amount: number): Record<string, any>;
 }
 
-/** Emote wheel for any game mode: press F5 (or /emotes), pick an emote with the mouse, everyone nearby sees it. Centre button stops the emote. (v1.0.0) */
+/** Emotes for any game mode: F5 opens a wheel of your favourites, /emotes the full list by category with search, where you can also change the wheel. Everyone nearby sees it. (v1.0.0) */
 interface AmericasmExports_americasm_emotes {
   /** Closes the emote wheel. */
   CloseWheel(): boolean;
   /** The emotes on the wheel: { id, label, dict, clip, flags }. */
   GetEmotes(): Record<string, any>[];
+  /** The emote ids on the player's wheel, in order (saved on this PC). */
+  GetFavourites(): string[];
   /** Opens the emote wheel. */
   OpenWheel(): boolean;
   /** Plays a wheel emote by id (synced to nearby players). */
   PlayEmoteById(id: string): boolean;
+  /** The emote id a typed name means: id, label, or a unique start of either. */
+  SearchEmote(query: string): string | null;
+  /** Adds an emote to the wheel or removes it; false when nothing changed (unknown id, already there, wheel full). */
+  SetFavourite(id: string, on: boolean): boolean;
 }
 
 /** Reference AmericasM V2 freeroam template demonstrating @americasm-lib/init.lua callbacks, menus, and notifications (v2.0.0) */
@@ -315,14 +337,22 @@ interface AmericasmExports_americasm_inventory {
   AddItem(src: number, itemId: string, qty: number): Record<string, any>;
   /** Drops items from inventory and spawns a synced WorldProp pickup. */
   DropItem(src: number, itemId: string, qty: number): Record<string, any>;
+  /** Food that goes bad: { [itemId] = { seconds left per unit, oldest first } }. Items get a shelf life with shelfLifeMinutes (or ox_inventory's degrade). */
+  GetFreshness(src: number): Record<string, any>;
   /** Returns player's inventory items, slot usage, and weight summary. */
   GetInventory(src: number): Record<string, any> | null;
+  /** Every known item: label, weightGrams, stackable, maxStack, usable, description. */
+  GetItemDefs(): Record<string, any>;
   /** Returns locally mirrored inventory state. */
   GetLocalInventory(): Record<string, any>;
   /** Returns true if player holds at least minQty of an item. */
   HasItem(src: number, itemId: string, minQty?: number): boolean;
+  /** Opens the inventory menu. */
+  OpenMenu(): void;
   /** Picks up a nearby synced WorldProp drop and deletes its prop entity. */
   PickupDrop(src: number, dropId: number): Record<string, any>;
+  /** Adds items at runtime: { [id] = { label, weight (grams), stack, maxStack, usable, description } }. Built-in items are kept; using a usable one raises cta:inventory:itemUsed. */
+  RegisterItems(defs: Record<string, any>): Record<string, any>;
   /** Removes items from a player's inventory. */
   RemoveItem(src: number, itemId: string, qty: number): Record<string, any>;
   /** Atomically transfers items between two players. */
@@ -365,6 +395,8 @@ interface AmericasmExports_americasm_lib {
   InvokeCallback(name: string, src: number, args: any[]): Record<string, any>;
   /** Sends a client notification to target player or -1 (broadcast). */
   Notify(target: number, message: string): boolean;
+  /** Runs the ox_lib-style helper checks (string, class, array, grid, cron, waitFor) and returns { ok, checks, failures }. */
+  OxSelfTest(): Record<string, any>;
   /** Legacy V1 callback registration (use lib.callback.register in V2). */
   RegisterCallback(name: string, handler: (source: number, ...args: any[]) => any): boolean;
   /** Registers a legacy V1 [E] interact zone. */
@@ -411,6 +443,82 @@ interface AmericasmExports_americasm_mysql {
   SelfTestResult(): Record<string, any> | null;
 }
 
+/** Stand-in for ox_inventory: answers exports.ox_inventory on both sides over americasm-inventory (player inventories) plus its own stashes. Items, AddItem, RemoveItem, Search, GetItemCount, CanCarryItem, GetInventory, RegisterStash, usable items through server.export / client.event. Add your items to data/items.lua. No metadata, durability, shops or weapons. (v1.0.0) */
+interface AmericasmExports_americasm_oxinventory {
+  /** Adds items to a player (id) or stash (name). */
+  AddItem(inv: number | string, item: string, count?: number, metadata?: Record<string, any>, slot?: number, cb?: (...args: any[]) => any): [boolean, any];
+  /** Whether the items fit (weight and slots). */
+  CanCarryItem(inv: number | string, item: string, count?: number): boolean;
+  /** Whether this much extra weight fits. */
+  CanCarryWeight(inv: number | string, weight: number): boolean;
+  /** Empties an inventory, keeping the named items. */
+  ClearInventory(inv: number | string, keep?: string | string[]): void;
+  /** Always nil: weapons are not inventory items here. */
+  GetCurrentWeapon(src: number): void;
+  /** First free slot id. */
+  GetEmptySlot(inv: number | string): number | null;
+  /** Inventory summary: id, label, type, slots, weight, maxWeight, items. */
+  GetInventory(inv: number | string): Record<string, any> | null;
+  /** Slot list of the inventory. */
+  GetInventoryItems(inv: number | string): Record<string, any> | null;
+  /** Item definition with count, or the count alone. */
+  GetItem(inv: number | string, item: string, metadata?: any, returnsCount?: boolean): any;
+  /** How many of an item the inventory holds. */
+  GetItemCount(inv: number | string, item: string): number;
+  /** Slot list of the local player's items. */
+  GetPlayerItems(): Record<string, any>;
+  /** Weight limit in grams. */
+  GetPlayerMaxWeight(): number;
+  /** Carried weight in grams. */
+  GetPlayerWeight(): number;
+  /** One slot. */
+  GetSlot(inv: number | string, slot: number): Record<string, any> | null;
+  /** First slot id holding an item. */
+  GetSlotIdWithItem(inv: number | string, item: string): number | null;
+  /** Slot ids holding an item. */
+  GetSlotIdsWithItem(inv: number | string, item: string): number[];
+  /** First slot holding an item. */
+  GetSlotWithItem(inv: number | string, item: string): Record<string, any> | null;
+  /** Slots holding an item. */
+  GetSlotsWithItem(inv: number | string, item: string): Record<string, any>;
+  /** All item definitions, or one item by name. */
+  Items(name?: string): Record<string, any> | null;
+  /** Adds ox-format item definitions at runtime. */
+  RegisterItems(items: Record<string, any>): Record<string, any>;
+  /** Registers a stash; contents are kept in resource KVP. */
+  RegisterStash(id: string, label: string, slots?: number, maxWeight?: number, owner?: boolean | string, groups?: Record<string, any>): void;
+  /** Removes items from a player or stash. */
+  RemoveItem(inv: number | string, item: string, count?: number): [boolean, any];
+  /** 'count' or 'slots' search, like ox_inventory. */
+  Search(inv: number | string, search: string, items: string | string[]): any;
+  /** Checks the stand-in against a connected player; returns { ok, checks, failures }. */
+  SelfTest(src: number): Record<string, any>;
+  /** Accepted and ignored. */
+  SetDurability(inv: number | string, slot: number, durability: number): void;
+  /** Accepted and ignored: item metadata is not stored. */
+  SetMetadata(inv: number | string, slot: number, metadata: Record<string, any>): void;
+  /** Closes the menu. */
+  closeInventory(): void;
+  /** Accepted and ignored. */
+  displayMetadata(key: any, label?: string): void;
+  /** Opens the player's inventory or a stash on their screen. */
+  forceOpenInventory(src: number, type: string, data: any): void;
+  /** Always nil. */
+  getCurrentWeapon(): void;
+  /** Opens the player inventory or a stash menu. */
+  openInventory(type?: string, data?: any): void;
+  /** Hooks 'usingItem' (return false to cancel); other events are accepted and never fire. */
+  registerHook(event: string, fn: (...args: any[]) => any, options?: Record<string, any>): number;
+  /** Removes one hook or all of this caller's hooks. */
+  removeHooks(id?: number): void;
+  /** Accepted and ignored. */
+  setStashTarget(id?: string): void;
+  /** Uses an item by name. */
+  useItem(data: Record<string, any>, cb?: (...args: any[]) => any): void;
+  /** Accepted and ignored. */
+  weaponWheel(state: boolean): void;
+}
+
 /** Permission groups (user, mod, admin, owner) with SQLite persistence and the native ACE engine bridge (/setgroup, /mygroup) (v2.0.0) */
 interface AmericasmExports_americasm_permissions {
   /** Adds an extra permission principal to a player. */
@@ -429,6 +537,20 @@ interface AmericasmExports_americasm_permissions {
   RemovePrincipal(src: number, principal: string): boolean;
   /** Assigns player to an RP permission group, syncing native ACE principals and SQLite. */
   SetGroup(src: number, groupName: string): boolean;
+}
+
+/** vMenu-style player menu (M key or /menu): online players (go to, bring, message, kick), vehicle spawner, time and weather, heal and teleport. Every action is an ACE permission (menu.<section>.<action>); see shared/config.lua. (v1.0.0) */
+interface AmericasmExports_americasm_playermenu {
+  /** Runs a menu action for the player after its permission check: { ok, message, data }. */
+  Act(src: number, action: string, args?: Record<string, any>): Record<string, any>;
+  /** The menu actions the player may use: { ["players.goto"] = true, ... }. */
+  GetAllowed(src: number): Record<string, any>;
+}
+
+/** Stand-in for PolyZone: PolyZone, BoxZone, CircleZone, EntityZone and ComboZone with isPointInside, onPlayerInOut, onPointInOut, pause and destroy. Converted resources that import '@PolyZone/...' files get these instead. (v1.0.0) */
+interface AmericasmExports_americasm_polyzone {
+  /** Runs the zone math checks and returns { ok, checks, failures }. */
+  SelfTest(): Record<string, any>;
 }
 
 /** Priority connection queue (owner/admin/vip/default tiers, reconnect grace, ACE-gated /setprio) (v2.0.0) */
@@ -495,6 +617,94 @@ interface AmericasmExports_americasm_spawnmanager {
   requestRespawn(playerId: number, requestedSpawnId?: string): Record<string, any> | null;
 }
 
+/** Stand-in for ox_target and qb-target: zones (sphere, box, poly), entity, model and global ped/vehicle/object/player options with canInteract, onSelect, events, commands, groups and items, on the americasm-lib Alt-key target menu. Scripts reach it as exports.ox_target and exports['qb-target']. (v1.0.0) */
+interface AmericasmExports_americasm_target {
+  /** qb-target: a box zone (heading, minZ, maxZ in zoneOptions). */
+  AddBoxZone(name: string, center: vector3, length: number, width: number, zoneOptions: Record<string, any>, targetOptions: Record<string, any>): number;
+  /** qb-target: a circle zone. */
+  AddCircleZone(name: string, center: vector3, radius: number, zoneOptions: Record<string, any>, targetOptions: Record<string, any>): number;
+  /** qb-target: options on one entity. */
+  AddEntityZone(name: string, entity: number, zoneOptions: Record<string, any>, targetOptions: Record<string, any>): void;
+  /** qb-target: options on every object. */
+  AddGlobalObject(targetOptions: Record<string, any>): void;
+  /** qb-target: options on every ped. */
+  AddGlobalPed(targetOptions: Record<string, any>): void;
+  /** qb-target: options on every other player. */
+  AddGlobalPlayer(targetOptions: Record<string, any>): void;
+  /** qb-target: options on every vehicle. */
+  AddGlobalVehicle(targetOptions: Record<string, any>): void;
+  /** qb-target: a polygon zone (minZ, maxZ in zoneOptions). */
+  AddPolyZone(name: string, points: vector2[], zoneOptions: Record<string, any>, targetOptions: Record<string, any>): number;
+  /** qb-target: vehicle bone options (here: on every vehicle). */
+  AddTargetBone(bones: any, targetOptions: Record<string, any>): void;
+  /** qb-target: options on entities. */
+  AddTargetEntity(entities: any, targetOptions: Record<string, any>): void;
+  /** qb-target: options on models. */
+  AddTargetModel(models: any, targetOptions: Record<string, any>): void;
+  /** qb-target: turns targeting on (true) or off. */
+  AllowTargeting(state: boolean): void;
+  /** qb-target: true while the target menu is open. */
+  IsTargetActive(): boolean;
+  /** qb-target: removes global object options. */
+  RemoveGlobalObject(labels: any): void;
+  /** qb-target: removes global ped options. */
+  RemoveGlobalPed(labels: any): void;
+  /** qb-target: removes global player options. */
+  RemoveGlobalPlayer(labels: any): void;
+  /** qb-target: removes global vehicle options. */
+  RemoveGlobalVehicle(labels: any): void;
+  /** qb-target: removes entity options. */
+  RemoveTargetEntity(entities: any, labels?: any): void;
+  /** qb-target: removes model options. */
+  RemoveTargetModel(models: any, labels?: any): void;
+  /** qb-target: removes a zone by name. */
+  RemoveZone(name: string): boolean;
+  /** Runs the zone and option checks and returns { ok, checks, failures }. */
+  SelfTest(): Record<string, any>;
+  /** ox_target: a box zone { coords, size, rotation?, name?, options }. */
+  addBoxZone(data: Record<string, any>): number;
+  /** ox_target: options on networked entities by network id. */
+  addEntity(netIds: any, options: Record<string, any>): void;
+  /** ox_target: options on every object. */
+  addGlobalObject(options: Record<string, any>): void;
+  /** ox_target: options on every non-player ped. */
+  addGlobalPed(options: Record<string, any>): void;
+  /** ox_target: options on every other player. */
+  addGlobalPlayer(options: Record<string, any>): void;
+  /** ox_target: options on every vehicle. */
+  addGlobalVehicle(options: Record<string, any>): void;
+  /** ox_target: options on local entity handles. */
+  addLocalEntity(entities: any, options: Record<string, any>): void;
+  /** ox_target: options on every entity of these models. */
+  addModel(models: any, options: Record<string, any>): void;
+  /** ox_target: a polygon zone { points, thickness?, name?, options }. */
+  addPolyZone(data: Record<string, any>): number;
+  /** ox_target: a sphere zone { coords, radius, name?, options }. */
+  addSphereZone(data: Record<string, any>): number;
+  /** ox_target: turns targeting off (true) or on. */
+  disableTargeting(state: boolean): void;
+  /** ox_target: true while the target menu is open. */
+  isActive(): boolean;
+  /** ox_target: removes network entity options. */
+  removeEntity(netIds: any, optionNames?: any): void;
+  /** ox_target: removes global object options. */
+  removeGlobalObject(optionNames: any): void;
+  /** ox_target: removes global ped options. */
+  removeGlobalPed(optionNames: any): void;
+  /** ox_target: removes global player options. */
+  removeGlobalPlayer(optionNames: any): void;
+  /** ox_target: removes global vehicle options. */
+  removeGlobalVehicle(optionNames: any): void;
+  /** ox_target: removes local entity options (all, or by name). */
+  removeLocalEntity(entities: any, optionNames?: any): void;
+  /** ox_target: removes model options. */
+  removeModel(models: any, optionNames?: any): void;
+  /** ox_target: removes a zone by id or name. */
+  removeZone(id: number | string): boolean;
+  /** ox_target: true while the zone exists. */
+  zoneExists(id: number | string): boolean;
+}
+
 /** Driver-only tuning shop with a model-specific parts catalogue and saved builds. (v1.0.0) */
 interface AmericasmExports_americasm_tuning {
   /** Validates choices and returns removals and additions for a packed hex item list. */
@@ -515,6 +725,10 @@ interface AmericasmExports_americasm_vehicles {
   getPlayerVehicle(playerId: number): Record<string, any> | null;
   /** Returns true if the specified vehicle is currently locked. */
   isVehicleLocked(netId: number): boolean;
+  /** The curated vehicle catalog: { model, label, class, seats } sorted by label. */
+  listModels(): Record<string, any>;
+  /** Spawns the player's personal vehicle as /veh does: { ok, id, label } or { ok = false, error }. */
+  spawnPlayerVehicle(playerId: number, model: string): Record<string, any>;
 }
 
 /** Proximity (Whisper/Normal/Shout) & Radio Frequency Voice HUD synchronized via State Bags and Flat Industrial NUI (v2.0.0) */
@@ -848,6 +1062,7 @@ interface AmericasmExportsTable {
   "americasm-compat-fivem": AmericasmExports_americasm_compat_fivem;
   "americasm-compat-framework": AmericasmExports_americasm_compat_framework;
   "americasm-death-respawn": AmericasmExports_americasm_death_respawn;
+  "americasm-devtools": AmericasmExports_americasm_devtools;
   "americasm-economy": AmericasmExports_americasm_economy;
   "americasm-emotes": AmericasmExports_americasm_emotes;
   "americasm-freeroam-template": AmericasmExports_americasm_freeroam_template;
@@ -857,11 +1072,15 @@ interface AmericasmExportsTable {
   "americasm-lib": AmericasmExports_americasm_lib;
   "americasm-map-markers": AmericasmExports_americasm_map_markers;
   "americasm-mysql": AmericasmExports_americasm_mysql;
+  "americasm-oxinventory": AmericasmExports_americasm_oxinventory;
   "americasm-permissions": AmericasmExports_americasm_permissions;
+  "americasm-playermenu": AmericasmExports_americasm_playermenu;
+  "americasm-polyzone": AmericasmExports_americasm_polyzone;
   "americasm-queue": AmericasmExports_americasm_queue;
   "americasm-resmon": AmericasmExports_americasm_resmon;
   "americasm-shops": AmericasmExports_americasm_shops;
   "americasm-spawnmanager": AmericasmExports_americasm_spawnmanager;
+  "americasm-target": AmericasmExports_americasm_target;
   "americasm-tuning": AmericasmExports_americasm_tuning;
   "americasm-vehicles": AmericasmExports_americasm_vehicles;
   "americasm-voice-ui": AmericasmExports_americasm_voice_ui;
@@ -919,7 +1138,7 @@ declare function TriggerEvent(eventName: string, ...args: any[]): void;
 /**
  * [client] Sends a bounded reliable NetEvent from the client to the server.
  * @param eventName Server event identifier.
- * @param args Bounded serializable arguments (<= 64 KiB).
+ * @param args Serializable arguments, at most 900 bytes encoded; a larger event is refused with a script error and an F8 line.
  */
 declare function TriggerServerEvent(eventName: string, ...args: any[]): void;
 
@@ -927,7 +1146,7 @@ declare function TriggerServerEvent(eventName: string, ...args: any[]): void;
  * [server] Sends a bounded reliable NetEvent from the server to one player ID or -1 (broadcast).
  * @param eventName Client event identifier.
  * @param target Target PlayerId (> 0) or -1 to broadcast to all connected clients.
- * @param args Bounded serializable arguments (<= 64 KiB).
+ * @param args Serializable arguments (<= 64 KiB encoded). Events over 900 bytes travel in pieces and arrive whole (4.0 clients).
  */
 declare function TriggerClientEvent(eventName: string, target: number, ...args: any[]): void;
 
@@ -1024,6 +1243,28 @@ declare function SetGameDeathScreenEnabled(enabled: boolean): void;
 declare function GetResourceState(resourceName: string): string;
 
 /**
+ * [shared] Runs a .lua file of this resource (listed in its scripts or files) and returns what the file returns. What `lib.require` and `require` use.
+ * @param path Path inside the resource, such as "modules/utils.lua".
+ * @param resource Must be this resource's name when given.
+ */
+declare function LoadResourceModule(path: string, resource?: string): any;
+
+/**
+ * [shared] Reads a value from a resource's manifest, as in FiveM: name, version, author, description, dependency, provide, fx_version and lua54. Returns nil when the resource or value is unknown.
+ * @param resource Resource name (a name another resource provides works too).
+ * @param key Metadata key, such as "version".
+ * @param index Which value, from 0, for keys with several values (dependency). Default 0.
+ */
+declare function GetResourceMetadata(resource: string, key: string, index?: number): string | null;
+
+/**
+ * [shared] How many values a resource's manifest has for a metadata key (0 when none).
+ * @param resource Resource name.
+ * @param key Metadata key, such as "dependency".
+ */
+declare function GetNumResourceMetadata(resource: string, key: string): number;
+
+/**
  * [server] Returns one identifier of a connected player, or nil. Without `index` it is the verified persistent Ed25519 `cta:<hex>` identity; with it, entry `index` (from 0) of `GetPlayerIdentifiers`.
  * @param playerId Connected player ID (`1..=65535`); a numeric string is accepted.
  * @param index Optional 0-based index into the player's identifiers.
@@ -1072,6 +1313,17 @@ declare function GetPlayerHeading(playerId?: number): number | null;
  * @param playerId Optional PlayerId (defaults to the local player on client).
  */
 declare function GetPlayerHealth(playerId?: number): number | null;
+
+/**
+ * [client] Returns the local player's armor from 0 to 100: the armor pieces they wear, as a share of their full value. Returns 0 when they wear no armor. Another player's armor is the `ped:armor` value of their `player:<id>` state bag.
+ */
+declare function GetPlayerArmour(): number;
+
+/**
+ * [client] Fills the armor pieces the local player wears to a value from 0 to 100 (clamped). Returns false when they wear no armor: the game cannot give armor to a player without an armor piece. Other players see the new value within a second.
+ * @param armour Armor from 0 (empty) to 100 (full).
+ */
+declare function SetPlayerArmour(armour: number): boolean;
 
 /**
  * [shared] Returns true if the specified player (or local player when omitted on client) is seated in a vehicle.

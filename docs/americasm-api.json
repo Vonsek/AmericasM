@@ -1,9 +1,9 @@
 {
   "counts": {
     "events": 26,
-    "functions": 260,
+    "functions": 265,
     "natives": 2116,
-    "resources": 41
+    "resources": 46
   },
   "events": [
     {
@@ -588,7 +588,7 @@
           "type": "string"
         },
         {
-          "description": "Bounded serializable arguments (<= 64 KiB).",
+          "description": "Serializable arguments, at most 900 bytes encoded; a larger event is refused with a script error and an F8 line.",
           "name": "...",
           "type": "any"
         }
@@ -613,7 +613,7 @@
           "type": "integer"
         },
         {
-          "description": "Bounded serializable arguments (<= 64 KiB).",
+          "description": "Serializable arguments (<= 64 KiB encoded). Events over 900 bytes travel in pieces and arrive whole (4.0 clients).",
           "name": "...",
           "type": "any"
         }
@@ -868,6 +868,71 @@
       "summary": "Returns \"started\" when the named resource is loaded on this side, otherwise \"missing\"."
     },
     {
+      "category": "Resources",
+      "example": "local utils = LoadResourceModule('modules/utils.lua')",
+      "name": "LoadResourceModule",
+      "params": [
+        {
+          "description": "Path inside the resource, such as \"modules/utils.lua\".",
+          "name": "path",
+          "type": "string"
+        },
+        {
+          "description": "Must be this resource's name when given.",
+          "name": "resource",
+          "type": "string?"
+        }
+      ],
+      "returns": "any",
+      "side": "shared",
+      "summary": "Runs a .lua file of this resource (listed in its scripts or files) and returns what the file returns. What `lib.require` and `require` use."
+    },
+    {
+      "category": "Resources",
+      "example": "local version = GetResourceMetadata(GetCurrentResourceName(), 'version', 0)",
+      "name": "GetResourceMetadata",
+      "params": [
+        {
+          "description": "Resource name (a name another resource provides works too).",
+          "name": "resource",
+          "type": "string"
+        },
+        {
+          "description": "Metadata key, such as \"version\".",
+          "name": "key",
+          "type": "string"
+        },
+        {
+          "description": "Which value, from 0, for keys with several values (dependency). Default 0.",
+          "name": "index",
+          "type": "integer?"
+        }
+      ],
+      "returns": "string?",
+      "side": "shared",
+      "summary": "Reads a value from a resource's manifest, as in FiveM: name, version, author, description, dependency, provide, fx_version and lua54. Returns nil when the resource or value is unknown."
+    },
+    {
+      "category": "Resources",
+      "example": "for i = 0, GetNumResourceMetadata('my-res', 'dependency') - 1 do print(GetResourceMetadata('my-res', 'dependency', i)) end",
+      "name": "GetNumResourceMetadata",
+      "params": [
+        {
+          "description": "Resource name.",
+          "name": "resource",
+          "type": "string"
+        },
+        {
+          "description": "Metadata key, such as \"dependency\".",
+          "name": "key",
+          "type": "string"
+        }
+      ],
+      "returns": "integer",
+      "side": "shared",
+      "summary": "How many values a resource's manifest has for a metadata key (0 when none)."
+    },
+    {
       "category": "Players",
       "example": "local ctaId = GetPlayerIdentifier(source)",
       "name": "GetPlayerIdentifier",
@@ -996,6 +1061,30 @@
       "returns": "number?",
       "side": "shared",
       "summary": "Returns a player's current health value (or local player health when omitted on client)."
+    },
+    {
+      "category": "Players",
+      "example": "if GetPlayerArmour() < 50 then print('Armor low') end",
+      "name": "GetPlayerArmour",
+      "params": [],
+      "returns": "number",
+      "side": "client",
+      "summary": "Returns the local player's armor from 0 to 100: the armor pieces they wear, as a share of their full value. Returns 0 when they wear no armor. Another player's armor is the `ped:armor` value of their `player:<id>` state bag."
+    },
+    {
+      "category": "Players",
+      "example": "if not SetPlayerArmour(100) then print('No vest to fill') end",
+      "name": "SetPlayerArmour",
+      "params": [
+        {
+          "description": "Armor from 0 (empty) to 100 (full).",
+          "name": "armour",
+          "type": "number"
+        }
+      ],
+      "returns": "boolean",
+      "side": "client",
+      "summary": "Fills the armor pieces the local player wears to a value from 0 to 100 (clamped). Returns false when they wear no armor: the game cannot give armor to a player without an armor piece. Other players see the new value within a second."
     },
     {
       "category": "Players",
@@ -45137,6 +45226,30 @@
             "level: number"
           ],
           "returns": "boolean"
+        },
+        {
+          "description": "FiveM GetGamePool: CVehicle, CPed or CObject entities the server knows; other pools are empty.",
+          "name": "GetGamePool",
+          "params": [
+            "name: string"
+          ],
+          "returns": "integer[]"
+        },
+        {
+          "description": "True while the player is connected.",
+          "name": "DoesPlayerExist",
+          "params": [
+            "src: integer"
+          ],
+          "returns": "boolean"
+        },
+        {
+          "description": "Seconds since the player joined (0 if this resource started after they joined).",
+          "name": "GetPlayerTimeOnline",
+          "params": [
+            "src: integer"
+          ],
+          "returns": "integer"
         }
       ],
       "version": "3.1.0"
@@ -45156,7 +45269,7 @@
           "returns": "boolean"
         }
       ],
-      "description": "Opt-in ESX-style and QBCore-style bridge for converted FiveM resources: getSharedObject / GetCoreObject, xPlayer / Player money, accounts, jobs, items, metadata, server callbacks, usable items, commands, notifications, player events and locales. Uses americasm-economy and americasm-inventory when they run; works on its own otherwise. Converted resources that depend on es_extended or qb-core import it automatically.",
+      "description": "Opt-in ESX-style and QBCore-style bridge for converted FiveM resources: getSharedObject / GetCoreObject, xPlayer / Player money, accounts, jobs, items, metadata, server callbacks, usable items, commands, notifications, player events and locales. Uses americasm-economy and americasm-inventory when they run; works on its own otherwise. Also answers exports.qbx_core (Qbox) with the qbx helpers. Converted resources that depend on es_extended, qb-core or qbx_core import it automatically.",
       "resource": "americasm-compat-framework",
       "server": [
         {
@@ -45432,6 +45545,40 @@
     {
       "client": [
         {
+          "description": "The pasteable forms of a position: { vector3, vector4, heading, json }.",
+          "name": "FormatCoords",
+          "params": [
+            "x: number",
+            "y: number",
+            "z: number",
+            "heading?: number"
+          ],
+          "returns": "table"
+        },
+        {
+          "description": "True while /devhud is showing.",
+          "name": "IsHudOn",
+          "params": [],
+          "returns": "boolean"
+        }
+      ],
+      "description": "Developer tools for script writers (ACE devtools): /coords prints vector3, vector4 and heading ready to paste, /devhud shows live position, heading, speed and the car you sit in (net id, model, plate, gear, engine, lights).",
+      "resource": "americasm-devtools",
+      "server": [
+        {
+          "description": "True when the player has the ACE devtools (or is the server console).",
+          "name": "IsAllowed",
+          "params": [
+            "src: integer"
+          ],
+          "returns": "boolean"
+        }
+      ],
+      "version": "1.0.0"
+    },
+    {
+      "client": [
+        {
           "description": "Returns locally synced client balance for cash, bank, or custom account.",
           "name": "GetClientBalance",
           "params": [
@@ -45537,6 +45684,29 @@
           "returns": "table[]"
         },
         {
+          "description": "The emote ids on the player's wheel, in order (saved on this PC).",
+          "name": "GetFavourites",
+          "params": [],
+          "returns": "string[]"
+        },
+        {
+          "description": "Adds an emote to the wheel or removes it; false when nothing changed (unknown id, already there, wheel full).",
+          "name": "SetFavourite",
+          "params": [
+            "id: string",
+            "on: boolean"
+          ],
+          "returns": "boolean"
+        },
+        {
+          "description": "The emote id a typed name means: id, label, or a unique start of either.",
+          "name": "SearchEmote",
+          "params": [
+            "query: string"
+          ],
+          "returns": "string?"
+        },
+        {
           "description": "Plays a wheel emote by id (synced to nearby players).",
           "name": "PlayEmoteById",
           "params": [
@@ -45545,7 +45715,7 @@
           "returns": "boolean"
         }
       ],
-      "description": "Emote wheel for any game mode: press F5 (or /emotes), pick an emote with the mouse, everyone nearby sees it. Centre button stops the emote.",
+      "description": "Emotes for any game mode: F5 opens a wheel of your favourites, /emotes the full list by category with search, where you can also change the wheel. Everyone nearby sees it.",
       "resource": "americasm-emotes",
       "server": [],
       "version": "1.0.0"
@@ -45639,6 +45809,18 @@
     {
       "client": [
         {
+          "description": "Opens the inventory menu.",
+          "name": "OpenMenu",
+          "params": [],
+          "returns": "nil"
+        },
+        {
+          "description": "Food that goes bad: { [itemId] = text such as \"goes bad in 12 min\" }.",
+          "name": "GetFreshness",
+          "params": [],
+          "returns": "table"
+        },
+        {
           "description": "Returns locally mirrored inventory state.",
           "name": "GetLocalInventory",
           "params": [],
@@ -45704,6 +45886,28 @@
             "src: integer",
             "itemId: string",
             "qty: integer"
+          ],
+          "returns": "table"
+        },
+        {
+          "description": "Adds items at runtime: { [id] = { label, weight (grams), stack, maxStack, usable, description } }. Built-in items are kept; using a usable one raises cta:inventory:itemUsed.",
+          "name": "RegisterItems",
+          "params": [
+            "defs: table"
+          ],
+          "returns": "table"
+        },
+        {
+          "description": "Every known item: label, weightGrams, stackable, maxStack, usable, description.",
+          "name": "GetItemDefs",
+          "params": [],
+          "returns": "table"
+        },
+        {
+          "description": "Food that goes bad: { [itemId] = { seconds left per unit, oldest first } }. Items get a shelf life with shelfLifeMinutes (or ox_inventory's degrade).",
+          "name": "GetFreshness",
+          "params": [
+            "src: integer"
           ],
           "returns": "table"
         },
@@ -45860,6 +46064,12 @@
           "name": "SelfTest",
           "params": [],
           "returns": "table"
+        },
+        {
+          "description": "Runs the ox_lib-style client helper checks (disableControls, menus, cache) and returns { ok, checks, failures }.",
+          "name": "OxSelfTest",
+          "params": [],
+          "returns": "table"
         }
       ],
       "description": "Standard AmericasM V2 framework developer kit (lib.callback, lib.zones, lib.math, lib.table, lib.cache, lib.notify, lib.showTextUI, lib.registerContext, lib.progressBar, lib.skillCheck, lib.inputDialog, lib.blips, lib.markers)",
@@ -45906,6 +46116,12 @@
             "message: string"
           ],
           "returns": "boolean"
+        },
+        {
+          "description": "Runs the ox_lib-style helper checks (string, class, array, grid, cron, waitFor) and returns { ok, checks, failures }.",
+          "name": "OxSelfTest",
+          "params": [],
+          "returns": "table"
         }
       ],
       "version": "2.0.0"
@@ -46022,6 +46238,356 @@
     {
       "client": [
         {
+          "description": "Item definitions.",
+          "name": "Items",
+          "params": [
+            "name?: string"
+          ],
+          "returns": "table?"
+        },
+        {
+          "description": "'count' or 'slots' search over the local player's items.",
+          "name": "Search",
+          "params": [
+            "search: string",
+            "items: string|string[]"
+          ],
+          "returns": "any"
+        },
+        {
+          "description": "How many the local player has.",
+          "name": "GetItemCount",
+          "params": [
+            "item: string"
+          ],
+          "returns": "integer"
+        },
+        {
+          "description": "Slot list of the local player's items.",
+          "name": "GetPlayerItems",
+          "params": [],
+          "returns": "table"
+        },
+        {
+          "description": "Carried weight in grams.",
+          "name": "GetPlayerWeight",
+          "params": [],
+          "returns": "integer"
+        },
+        {
+          "description": "Weight limit in grams.",
+          "name": "GetPlayerMaxWeight",
+          "params": [],
+          "returns": "integer"
+        },
+        {
+          "description": "Opens the player inventory or a stash menu.",
+          "name": "openInventory",
+          "params": [
+            "type?: string",
+            "data?: any"
+          ],
+          "returns": "nil"
+        },
+        {
+          "description": "Closes the menu.",
+          "name": "closeInventory",
+          "params": [],
+          "returns": "nil"
+        },
+        {
+          "description": "Uses an item by name.",
+          "name": "useItem",
+          "params": [
+            "data: table",
+            "cb?: function"
+          ],
+          "returns": "nil"
+        },
+        {
+          "description": "Accepted and ignored.",
+          "name": "displayMetadata",
+          "params": [
+            "key: any",
+            "label?: string"
+          ],
+          "returns": "nil"
+        },
+        {
+          "description": "Always nil.",
+          "name": "getCurrentWeapon",
+          "params": [],
+          "returns": "nil"
+        },
+        {
+          "description": "Accepted and ignored.",
+          "name": "setStashTarget",
+          "params": [
+            "id?: string"
+          ],
+          "returns": "nil"
+        },
+        {
+          "description": "Accepted and ignored.",
+          "name": "weaponWheel",
+          "params": [
+            "state: boolean"
+          ],
+          "returns": "nil"
+        }
+      ],
+      "description": "Stand-in for ox_inventory: answers exports.ox_inventory on both sides over americasm-inventory (player inventories) plus its own stashes. Items, AddItem, RemoveItem, Search, GetItemCount, CanCarryItem, GetInventory, RegisterStash, usable items through server.export / client.event. Add your items to data/items.lua. No metadata, durability, shops or weapons.",
+      "resource": "americasm-oxinventory",
+      "server": [
+        {
+          "description": "All item definitions, or one item by name.",
+          "name": "Items",
+          "params": [
+            "name?: string"
+          ],
+          "returns": "table?"
+        },
+        {
+          "description": "Adds items to a player (id) or stash (name).",
+          "name": "AddItem",
+          "params": [
+            "inv: integer|string",
+            "item: string",
+            "count?: integer",
+            "metadata?: table",
+            "slot?: integer",
+            "cb?: function"
+          ],
+          "returns": "boolean, any"
+        },
+        {
+          "description": "Removes items from a player or stash.",
+          "name": "RemoveItem",
+          "params": [
+            "inv: integer|string",
+            "item: string",
+            "count?: integer"
+          ],
+          "returns": "boolean, any"
+        },
+        {
+          "description": "Whether the items fit (weight and slots).",
+          "name": "CanCarryItem",
+          "params": [
+            "inv: integer|string",
+            "item: string",
+            "count?: integer"
+          ],
+          "returns": "boolean"
+        },
+        {
+          "description": "Whether this much extra weight fits.",
+          "name": "CanCarryWeight",
+          "params": [
+            "inv: integer|string",
+            "weight: integer"
+          ],
+          "returns": "boolean"
+        },
+        {
+          "description": "How many of an item the inventory holds.",
+          "name": "GetItemCount",
+          "params": [
+            "inv: integer|string",
+            "item: string"
+          ],
+          "returns": "integer"
+        },
+        {
+          "description": "Item definition with count, or the count alone.",
+          "name": "GetItem",
+          "params": [
+            "inv: integer|string",
+            "item: string",
+            "metadata?: any",
+            "returnsCount?: boolean"
+          ],
+          "returns": "any"
+        },
+        {
+          "description": "'count' or 'slots' search, like ox_inventory.",
+          "name": "Search",
+          "params": [
+            "inv: integer|string",
+            "search: string",
+            "items: string|string[]"
+          ],
+          "returns": "any"
+        },
+        {
+          "description": "Inventory summary: id, label, type, slots, weight, maxWeight, items.",
+          "name": "GetInventory",
+          "params": [
+            "inv: integer|string"
+          ],
+          "returns": "table?"
+        },
+        {
+          "description": "Slot list of the inventory.",
+          "name": "GetInventoryItems",
+          "params": [
+            "inv: integer|string"
+          ],
+          "returns": "table?"
+        },
+        {
+          "description": "One slot.",
+          "name": "GetSlot",
+          "params": [
+            "inv: integer|string",
+            "slot: integer"
+          ],
+          "returns": "table?"
+        },
+        {
+          "description": "Slots holding an item.",
+          "name": "GetSlotsWithItem",
+          "params": [
+            "inv: integer|string",
+            "item: string"
+          ],
+          "returns": "table"
+        },
+        {
+          "description": "First slot holding an item.",
+          "name": "GetSlotWithItem",
+          "params": [
+            "inv: integer|string",
+            "item: string"
+          ],
+          "returns": "table?"
+        },
+        {
+          "description": "First slot id holding an item.",
+          "name": "GetSlotIdWithItem",
+          "params": [
+            "inv: integer|string",
+            "item: string"
+          ],
+          "returns": "integer?"
+        },
+        {
+          "description": "Slot ids holding an item.",
+          "name": "GetSlotIdsWithItem",
+          "params": [
+            "inv: integer|string",
+            "item: string"
+          ],
+          "returns": "integer[]"
+        },
+        {
+          "description": "First free slot id.",
+          "name": "GetEmptySlot",
+          "params": [
+            "inv: integer|string"
+          ],
+          "returns": "integer?"
+        },
+        {
+          "description": "Registers a stash; contents are kept in resource KVP.",
+          "name": "RegisterStash",
+          "params": [
+            "id: string",
+            "label: string",
+            "slots?: integer",
+            "maxWeight?: integer",
+            "owner?: boolean|string",
+            "groups?: table"
+          ],
+          "returns": "nil"
+        },
+        {
+          "description": "Empties an inventory, keeping the named items.",
+          "name": "ClearInventory",
+          "params": [
+            "inv: integer|string",
+            "keep?: string|string[]"
+          ],
+          "returns": "nil"
+        },
+        {
+          "description": "Adds ox-format item definitions at runtime.",
+          "name": "RegisterItems",
+          "params": [
+            "items: table"
+          ],
+          "returns": "table"
+        },
+        {
+          "description": "Accepted and ignored: item metadata is not stored.",
+          "name": "SetMetadata",
+          "params": [
+            "inv: integer|string",
+            "slot: integer",
+            "metadata: table"
+          ],
+          "returns": "nil"
+        },
+        {
+          "description": "Accepted and ignored.",
+          "name": "SetDurability",
+          "params": [
+            "inv: integer|string",
+            "slot: integer",
+            "durability: number"
+          ],
+          "returns": "nil"
+        },
+        {
+          "description": "Hooks 'usingItem' (return false to cancel); other events are accepted and never fire.",
+          "name": "registerHook",
+          "params": [
+            "event: string",
+            "fn: function",
+            "options?: table"
+          ],
+          "returns": "integer"
+        },
+        {
+          "description": "Removes one hook or all of this caller's hooks.",
+          "name": "removeHooks",
+          "params": [
+            "id?: integer"
+          ],
+          "returns": "nil"
+        },
+        {
+          "description": "Opens the player's inventory or a stash on their screen.",
+          "name": "forceOpenInventory",
+          "params": [
+            "src: integer",
+            "type: string",
+            "data: any"
+          ],
+          "returns": "nil"
+        },
+        {
+          "description": "Always nil: weapons are not inventory items here.",
+          "name": "GetCurrentWeapon",
+          "params": [
+            "src: integer"
+          ],
+          "returns": "nil"
+        },
+        {
+          "description": "Checks the stand-in against a connected player; returns { ok, checks, failures }.",
+          "name": "SelfTest",
+          "params": [
+            "src: integer"
+          ],
+          "returns": "table"
+        }
+      ],
+      "version": "1.0.0"
+    },
+    {
+      "client": [
+        {
           "description": "Returns the local player's synced permission group.",
           "name": "GetMyGroup",
           "params": [],
@@ -46095,6 +46661,46 @@
         }
       ],
       "version": "2.0.0"
+    },
+    {
+      "client": [],
+      "description": "vMenu-style player menu (M key or /menu): online players (go to, bring, message, kick), vehicle spawner, time and weather, heal and teleport. Every action is an ACE permission (menu.<section>.<action>); see shared/config.lua.",
+      "resource": "americasm-playermenu",
+      "server": [
+        {
+          "description": "The menu actions the player may use: { [\"players.goto\"] = true, ... }.",
+          "name": "GetAllowed",
+          "params": [
+            "src: integer"
+          ],
+          "returns": "table"
+        },
+        {
+          "description": "Runs a menu action for the player after its permission check: { ok, message, data }.",
+          "name": "Act",
+          "params": [
+            "src: integer",
+            "action: string",
+            "args?: table"
+          ],
+          "returns": "table"
+        }
+      ],
+      "version": "1.0.0"
+    },
+    {
+      "client": [
+        {
+          "description": "Runs the zone math checks and returns { ok, checks, failures }.",
+          "name": "SelfTest",
+          "params": [],
+          "returns": "table"
+        }
+      ],
+      "description": "Stand-in for PolyZone: PolyZone, BoxZone, CircleZone, EntityZone and ComboZone with isPointInside, onPlayerInOut, onPointInOut, pause and destroy. Converted resources that import '@PolyZone/...' files get these instead.",
+      "resource": "americasm-polyzone",
+      "server": [],
+      "version": "1.0.0"
     },
     {
       "client": [
@@ -46307,6 +46913,370 @@
       "version": "2.0.0"
     },
     {
+      "client": [
+        {
+          "description": "ox_target: a sphere zone { coords, radius, name?, options }.",
+          "name": "addSphereZone",
+          "params": [
+            "data: table"
+          ],
+          "returns": "integer"
+        },
+        {
+          "description": "ox_target: a box zone { coords, size, rotation?, name?, options }.",
+          "name": "addBoxZone",
+          "params": [
+            "data: table"
+          ],
+          "returns": "integer"
+        },
+        {
+          "description": "ox_target: a polygon zone { points, thickness?, name?, options }.",
+          "name": "addPolyZone",
+          "params": [
+            "data: table"
+          ],
+          "returns": "integer"
+        },
+        {
+          "description": "ox_target: removes a zone by id or name.",
+          "name": "removeZone",
+          "params": [
+            "id: integer|string"
+          ],
+          "returns": "boolean"
+        },
+        {
+          "description": "ox_target: true while the zone exists.",
+          "name": "zoneExists",
+          "params": [
+            "id: integer|string"
+          ],
+          "returns": "boolean"
+        },
+        {
+          "description": "ox_target: options on local entity handles.",
+          "name": "addLocalEntity",
+          "params": [
+            "entities: any",
+            "options: table"
+          ],
+          "returns": "nil"
+        },
+        {
+          "description": "ox_target: removes local entity options (all, or by name).",
+          "name": "removeLocalEntity",
+          "params": [
+            "entities: any",
+            "optionNames?: any"
+          ],
+          "returns": "nil"
+        },
+        {
+          "description": "ox_target: options on networked entities by network id.",
+          "name": "addEntity",
+          "params": [
+            "netIds: any",
+            "options: table"
+          ],
+          "returns": "nil"
+        },
+        {
+          "description": "ox_target: removes network entity options.",
+          "name": "removeEntity",
+          "params": [
+            "netIds: any",
+            "optionNames?: any"
+          ],
+          "returns": "nil"
+        },
+        {
+          "description": "ox_target: options on every entity of these models.",
+          "name": "addModel",
+          "params": [
+            "models: any",
+            "options: table"
+          ],
+          "returns": "nil"
+        },
+        {
+          "description": "ox_target: removes model options.",
+          "name": "removeModel",
+          "params": [
+            "models: any",
+            "optionNames?: any"
+          ],
+          "returns": "nil"
+        },
+        {
+          "description": "ox_target: options on every non-player ped.",
+          "name": "addGlobalPed",
+          "params": [
+            "options: table"
+          ],
+          "returns": "nil"
+        },
+        {
+          "description": "ox_target: options on every vehicle.",
+          "name": "addGlobalVehicle",
+          "params": [
+            "options: table"
+          ],
+          "returns": "nil"
+        },
+        {
+          "description": "ox_target: options on every object.",
+          "name": "addGlobalObject",
+          "params": [
+            "options: table"
+          ],
+          "returns": "nil"
+        },
+        {
+          "description": "ox_target: options on every other player.",
+          "name": "addGlobalPlayer",
+          "params": [
+            "options: table"
+          ],
+          "returns": "nil"
+        },
+        {
+          "description": "ox_target: removes global ped options.",
+          "name": "removeGlobalPed",
+          "params": [
+            "optionNames: any"
+          ],
+          "returns": "nil"
+        },
+        {
+          "description": "ox_target: removes global vehicle options.",
+          "name": "removeGlobalVehicle",
+          "params": [
+            "optionNames: any"
+          ],
+          "returns": "nil"
+        },
+        {
+          "description": "ox_target: removes global object options.",
+          "name": "removeGlobalObject",
+          "params": [
+            "optionNames: any"
+          ],
+          "returns": "nil"
+        },
+        {
+          "description": "ox_target: removes global player options.",
+          "name": "removeGlobalPlayer",
+          "params": [
+            "optionNames: any"
+          ],
+          "returns": "nil"
+        },
+        {
+          "description": "ox_target: turns targeting off (true) or on.",
+          "name": "disableTargeting",
+          "params": [
+            "state: boolean"
+          ],
+          "returns": "nil"
+        },
+        {
+          "description": "ox_target: true while the target menu is open.",
+          "name": "isActive",
+          "params": [],
+          "returns": "boolean"
+        },
+        {
+          "description": "qb-target: a circle zone.",
+          "name": "AddCircleZone",
+          "params": [
+            "name: string",
+            "center: vector3",
+            "radius: number",
+            "zoneOptions: table",
+            "targetOptions: table"
+          ],
+          "returns": "integer"
+        },
+        {
+          "description": "qb-target: a box zone (heading, minZ, maxZ in zoneOptions).",
+          "name": "AddBoxZone",
+          "params": [
+            "name: string",
+            "center: vector3",
+            "length: number",
+            "width: number",
+            "zoneOptions: table",
+            "targetOptions: table"
+          ],
+          "returns": "integer"
+        },
+        {
+          "description": "qb-target: a polygon zone (minZ, maxZ in zoneOptions).",
+          "name": "AddPolyZone",
+          "params": [
+            "name: string",
+            "points: vector2[]",
+            "zoneOptions: table",
+            "targetOptions: table"
+          ],
+          "returns": "integer"
+        },
+        {
+          "description": "qb-target: options on one entity.",
+          "name": "AddEntityZone",
+          "params": [
+            "name: string",
+            "entity: integer",
+            "zoneOptions: table",
+            "targetOptions: table"
+          ],
+          "returns": "nil"
+        },
+        {
+          "description": "qb-target: options on entities.",
+          "name": "AddTargetEntity",
+          "params": [
+            "entities: any",
+            "targetOptions: table"
+          ],
+          "returns": "nil"
+        },
+        {
+          "description": "qb-target: removes entity options.",
+          "name": "RemoveTargetEntity",
+          "params": [
+            "entities: any",
+            "labels?: any"
+          ],
+          "returns": "nil"
+        },
+        {
+          "description": "qb-target: options on models.",
+          "name": "AddTargetModel",
+          "params": [
+            "models: any",
+            "targetOptions: table"
+          ],
+          "returns": "nil"
+        },
+        {
+          "description": "qb-target: removes model options.",
+          "name": "RemoveTargetModel",
+          "params": [
+            "models: any",
+            "labels?: any"
+          ],
+          "returns": "nil"
+        },
+        {
+          "description": "qb-target: vehicle bone options (here: on every vehicle).",
+          "name": "AddTargetBone",
+          "params": [
+            "bones: any",
+            "targetOptions: table"
+          ],
+          "returns": "nil"
+        },
+        {
+          "description": "qb-target: options on every ped.",
+          "name": "AddGlobalPed",
+          "params": [
+            "targetOptions: table"
+          ],
+          "returns": "nil"
+        },
+        {
+          "description": "qb-target: options on every vehicle.",
+          "name": "AddGlobalVehicle",
+          "params": [
+            "targetOptions: table"
+          ],
+          "returns": "nil"
+        },
+        {
+          "description": "qb-target: options on every object.",
+          "name": "AddGlobalObject",
+          "params": [
+            "targetOptions: table"
+          ],
+          "returns": "nil"
+        },
+        {
+          "description": "qb-target: options on every other player.",
+          "name": "AddGlobalPlayer",
+          "params": [
+            "targetOptions: table"
+          ],
+          "returns": "nil"
+        },
+        {
+          "description": "qb-target: removes global ped options.",
+          "name": "RemoveGlobalPed",
+          "params": [
+            "labels: any"
+          ],
+          "returns": "nil"
+        },
+        {
+          "description": "qb-target: removes global vehicle options.",
+          "name": "RemoveGlobalVehicle",
+          "params": [
+            "labels: any"
+          ],
+          "returns": "nil"
+        },
+        {
+          "description": "qb-target: removes global object options.",
+          "name": "RemoveGlobalObject",
+          "params": [
+            "labels: any"
+          ],
+          "returns": "nil"
+        },
+        {
+          "description": "qb-target: removes global player options.",
+          "name": "RemoveGlobalPlayer",
+          "params": [
+            "labels: any"
+          ],
+          "returns": "nil"
+        },
+        {
+          "description": "qb-target: removes a zone by name.",
+          "name": "RemoveZone",
+          "params": [
+            "name: string"
+          ],
+          "returns": "boolean"
+        },
+        {
+          "description": "qb-target: turns targeting on (true) or off.",
+          "name": "AllowTargeting",
+          "params": [
+            "state: boolean"
+          ],
+          "returns": "nil"
+        },
+        {
+          "description": "qb-target: true while the target menu is open.",
+          "name": "IsTargetActive",
+          "params": [],
+          "returns": "boolean"
+        },
+        {
+          "description": "Runs the zone and option checks and returns { ok, checks, failures }.",
+          "name": "SelfTest",
+          "params": [],
+          "returns": "table"
+        }
+      ],
+      "description": "Stand-in for ox_target and qb-target: zones (sphere, box, poly), entity, model and global ped/vehicle/object/player options with canInteract, onSelect, events, commands, groups and items, on the americasm-lib Alt-key target menu. Scripts reach it as exports.ox_target and exports['qb-target'].",
+      "resource": "americasm-target",
+      "server": [],
+      "version": "1.0.0"
+    },
+    {
       "client": [],
       "description": "Driver-only tuning shop with a model-specific parts catalogue and saved builds.",
       "resource": "americasm-tuning",
@@ -46348,6 +47318,21 @@
       "description": "Server-authoritative vehicle spawning, seat locking, headlights/engine state, and owner cleanup (/veh, /dv, /vlock, /seat)",
       "resource": "americasm-vehicles",
       "server": [
+        {
+          "description": "Spawns the player's personal vehicle as /veh does: { ok, id, label } or { ok = false, error }.",
+          "name": "spawnPlayerVehicle",
+          "params": [
+            "playerId: integer",
+            "model: string"
+          ],
+          "returns": "table"
+        },
+        {
+          "description": "The curated vehicle catalog: { model, label, class, seats } sorted by label.",
+          "name": "listModels",
+          "params": [],
+          "returns": "table"
+        },
         {
           "description": "Returns the player's currently spawned personal vehicle record.",
           "name": "getPlayerVehicle",

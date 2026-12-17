@@ -150,7 +150,7 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
             ApiParamDoc {
                 name: "...",
                 lua_type: "any",
-                description: "Bounded serializable arguments (<= 64 KiB).",
+                description: "Serializable arguments, at most 900 bytes encoded; a larger event is refused with a script error and an F8 line.",
             },
         ],
         returns: "nil",
@@ -175,7 +175,7 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
             ApiParamDoc {
                 name: "...",
                 lua_type: "any",
-                description: "Bounded serializable arguments (<= 64 KiB).",
+                description: "Serializable arguments (<= 64 KiB encoded). Events over 900 bytes travel in pieces and arrive whole (4.0 clients).",
             },
         ],
         returns: "nil",
@@ -423,6 +423,71 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         example: "if GetResourceState('americasm-inventory') == 'started' then ... end",
     },
     ApiDocEntry {
+        name: "LoadResourceModule",
+        category: "Resources",
+        side: "shared",
+        summary: "Runs a .lua file of this resource (listed in its scripts or files) and returns what the file returns. What `lib.require` and `require` use.",
+        params: &[
+            ApiParamDoc {
+                name: "path",
+                lua_type: "string",
+                description: "Path inside the resource, such as \"modules/utils.lua\".",
+            },
+            ApiParamDoc {
+                name: "resource",
+                lua_type: "string?",
+                description: "Must be this resource's name when given.",
+            },
+        ],
+        returns: "any",
+        example: "local utils = LoadResourceModule('modules/utils.lua')",
+    },
+    ApiDocEntry {
+        name: "GetResourceMetadata",
+        category: "Resources",
+        side: "shared",
+        summary: "Reads a value from a resource's manifest, as in FiveM: name, version, author, description, dependency, provide, fx_version and lua54. Returns nil when the resource or value is unknown.",
+        params: &[
+            ApiParamDoc {
+                name: "resource",
+                lua_type: "string",
+                description: "Resource name (a name another resource provides works too).",
+            },
+            ApiParamDoc {
+                name: "key",
+                lua_type: "string",
+                description: "Metadata key, such as \"version\".",
+            },
+            ApiParamDoc {
+                name: "index",
+                lua_type: "integer?",
+                description: "Which value, from 0, for keys with several values (dependency). Default 0.",
+            },
+        ],
+        returns: "string?",
+        example: "local version = GetResourceMetadata(GetCurrentResourceName(), 'version', 0)",
+    },
+    ApiDocEntry {
+        name: "GetNumResourceMetadata",
+        category: "Resources",
+        side: "shared",
+        summary: "How many values a resource's manifest has for a metadata key (0 when none).",
+        params: &[
+            ApiParamDoc {
+                name: "resource",
+                lua_type: "string",
+                description: "Resource name.",
+            },
+            ApiParamDoc {
+                name: "key",
+                lua_type: "string",
+                description: "Metadata key, such as \"dependency\".",
+            },
+        ],
+        returns: "integer",
+        example: "for i = 0, GetNumResourceMetadata('my-res', 'dependency') - 1 do print(GetResourceMetadata('my-res', 'dependency', i)) end",
+    },
+    ApiDocEntry {
         name: "GetPlayerIdentifier",
         category: "Players",
         side: "server",
@@ -539,6 +604,28 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         }],
         returns: "number?",
         example: "local hp = GetPlayerHealth()",
+    },
+    ApiDocEntry {
+        name: "GetPlayerArmour",
+        category: "Players",
+        side: "client",
+        summary: "Returns the local player's armor from 0 to 100: the armor pieces they wear, as a share of their full value. Returns 0 when they wear no armor. Another player's armor is the `ped:armor` value of their `player:<id>` state bag.",
+        params: &[],
+        returns: "number",
+        example: "if GetPlayerArmour() < 50 then print('Armor low') end",
+    },
+    ApiDocEntry {
+        name: "SetPlayerArmour",
+        category: "Players",
+        side: "client",
+        summary: "Fills the armor pieces the local player wears to a value from 0 to 100 (clamped). Returns false when they wear no armor: the game cannot give armor to a player without an armor piece. Other players see the new value within a second.",
+        params: &[ApiParamDoc {
+            name: "armour",
+            lua_type: "number",
+            description: "Armor from 0 (empty) to 100 (full).",
+        }],
+        returns: "boolean",
+        example: "if not SetPlayerArmour(100) then print('No vest to fill') end",
     },
     ApiDocEntry {
         name: "IsPlayerInVehicle",

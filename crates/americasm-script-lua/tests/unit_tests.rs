@@ -2739,7 +2739,7 @@ GlobalState.client_gated = (
 }
 
 #[test]
-fn exports_rejects_lua_function_explicitly_and_enforces_recursion_depth() {
+fn exports_carry_functions_reject_coroutines_and_enforce_recursion_depth() {
     let (dir_a, bundle_a) = make_resource(
         "v2_exp_a",
         "exp-a",
@@ -2755,10 +2755,11 @@ end)
         "v2_exp_b",
         "exp-b",
         r#"
-local ok_fn, err_fn = pcall(function()
-    exports["exp-a"]:Accept(function() return 1 end)
+-- Functions cross resources as references (FiveM behaviour) and come back callable.
+local ok_fn, back = pcall(function()
+    return exports["exp-a"]:Accept(function() return 1 end)
 end)
-GlobalState.fn_rejected = (not ok_fn) and (string.find(tostring(err_fn), "cannot pass Lua function", 1, true) ~= nil)
+GlobalState.fn_rejected = ok_fn and type(back) == "function" and back() == 1
 
 local ok_thr, err_thr = pcall(function()
     local co = coroutine.create(function() end)
@@ -8508,5 +8509,80 @@ end)
     server.set_player_language(Some("pl-PL"));
     server.load_resource(&bundle, &host).unwrap();
     assert_eq!(probe(&mut server), "absent", "client only");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn player_armour_reads_the_worn_pieces_and_sets_only_with_armor_worn() {
+    let dir = std::env::temp_dir().join(format!(
+        "cta_lua_test_armour_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(dir.join("lua")).unwrap();
+    fs::write(
+        dir.join("resource.toml"),
+        "[resource]\nname = \"armour\"\nversion = \"1.0.0\"\n[scripts]\nclient = [\"lua/client.lua\"]\nserver = [\"lua/server.lua\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("lua/server.lua"),
+        "exports('probe', function() return GetPlayerArmour == nil and SetPlayerArmour == nil end)\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("lua/client.lua"),
+        r#"
+exports("get", function() return GetPlayerArmour() end)
+exports("set", function(v) return SetPlayerArmour(v) end)
+"#,
+    )
+    .unwrap();
+    let bundle = ResourceBundle::load_from_dir(&dir).unwrap();
+    let host = InMemoryHostApi::new();
+
+    let mut server = LuaScriptRuntime::new(ScriptSide::Server, roomy_config());
+    server.load_resource(&bundle, &host).unwrap();
+    assert_eq!(
+        server
+            .call_export("armour", "probe", vec![], &host)
+            .unwrap(),
+        ScriptValue::Bool(true),
+        "client only"
+    );
+
+    let mut client = LuaScriptRuntime::new(ScriptSide::Client, roomy_config());
+    client.load_resource(&bundle, &host).unwrap();
+    let get =
+        |rt: &mut LuaScriptRuntime| match rt.call_export("armour", "get", vec![], &host).unwrap() {
+            ScriptValue::Float(n) => n,
+            ScriptValue::Int(i) => i as f64,
+            other => panic!("get: {other:?}"),
+        };
+    let set = |rt: &mut LuaScriptRuntime, v: f64| {
+        rt.call_export("armour", "set", vec![ScriptValue::Float(v)], &host)
+            .unwrap()
+    };
+    let _ = host.drain_client_world_ops();
+    assert_eq!(get(&mut client), 0.0, "no armor worn");
+    assert_eq!(
+        set(&mut client, 50.0),
+        ScriptValue::Bool(false),
+        "nothing to fill"
+    );
+    assert!(host.drain_client_world_ops().is_empty());
+
+    client.sync_local_armour(Some(40.0));
+    assert_eq!(get(&mut client), 40.0);
+    assert_eq!(set(&mut client, 250.0), ScriptValue::Bool(true));
+    assert_eq!(get(&mut client), 100.0, "clamped and seen at once");
+    let ops = host.drain_client_world_ops();
+    assert!(
+        matches!(ops.as_slice(), [americasm_scripting::ClientWorldOp::SetArmour { value }] if *value == 100.0),
+        "{ops:?}"
+    );
     let _ = fs::remove_dir_all(dir);
 }
