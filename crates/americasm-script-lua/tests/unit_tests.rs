@@ -8510,3 +8510,62 @@ end)
     assert_eq!(probe(&mut server), "absent", "client only");
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn password_hashing_runs_off_thread_and_the_blocking_forms_wait_in_a_citizen_thread() {
+    let (dir, bundle) = make_resource(
+        "pw_hash",
+        "pw-hash",
+        r#"
+AddEventHandler("test:hash", function()
+    -- Callback form.
+    GetPasswordHashAsync("hunter2", function(h)
+        GlobalState.async_hash = h
+        VerifyPasswordHashAsync("hunter2", h, function(ok) GlobalState.async_ok = ok end)
+        VerifyPasswordHashAsync("wrong", h, function(ok) GlobalState.async_bad = ok end)
+    end)
+    -- Blocking form, as ported FiveM scripts call it.
+    Citizen.CreateThread(function()
+        local h = GetPasswordHash("correct horse")
+        GlobalState.sync_hash = h
+        GlobalState.sync_ok = VerifyPasswordHash("correct horse", h)
+        GlobalState.sync_bad = VerifyPasswordHash("nope", h)
+        GlobalState.sync_junk = VerifyPasswordHash("x", "not a hash")
+    end)
+end)
+"#,
+    );
+    let host = InMemoryHostApi::new();
+    let mut rt = LuaScriptRuntime::new(ScriptSide::Server, roomy_config());
+    rt.load_resource(&bundle, &host).unwrap();
+    rt.tick(25, &host).unwrap();
+    rt.dispatch_event(
+        &ScriptEvent {
+            name: "test:hash".to_owned(),
+            source: None,
+            args: vec![],
+        },
+        &host,
+    )
+    .unwrap();
+    let start = std::time::Instant::now();
+    let done = |host: &InMemoryHostApi| {
+        host.get_state_bag(BagTarget::Global, "sync_junk").is_some()
+            && host.get_state_bag(BagTarget::Global, "async_bad").is_some()
+    };
+    while !done(&host) && start.elapsed() < std::time::Duration::from_secs(60) {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        rt.tick(25, &host).unwrap();
+    }
+    let get = |k: &str| host.get_state_bag(BagTarget::Global, k);
+    match get("async_hash") {
+        Some(BagValue::Str(h)) => assert!(h.starts_with("$argon2id$")),
+        other => panic!("no async hash: {other:?}"),
+    }
+    assert_eq!(get("async_ok"), Some(BagValue::Bool(true)));
+    assert_eq!(get("async_bad"), Some(BagValue::Bool(false)));
+    assert_eq!(get("sync_ok"), Some(BagValue::Bool(true)));
+    assert_eq!(get("sync_bad"), Some(BagValue::Bool(false)));
+    assert_eq!(get("sync_junk"), Some(BagValue::Bool(false)));
+    let _ = fs::remove_dir_all(&dir);
+}

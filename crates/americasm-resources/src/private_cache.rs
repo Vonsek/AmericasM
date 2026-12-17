@@ -121,6 +121,9 @@ pub fn unscramble(bytes: Vec<u8>) -> io::Result<Vec<u8>> {
 /// Reads a file and gives back its original bytes, whether it is a scrambled cache file or a
 /// plain file.
 pub fn read(path: &Path) -> io::Result<Vec<u8>> {
+    if let Some(bytes) = crate::overlay::lookup(path) {
+        return Ok(bytes);
+    }
     unscramble(fs::read(path)?)
 }
 

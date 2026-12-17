@@ -7,6 +7,7 @@ When something goes wrong the server shows a code such as `AM-101` in its window
 - 1xx: starting the server
 - 2xx: resources (scripts)
 - 3xx: the server list
+- 4xx: platform features (bans, pure mode, screenshots, protected resources)
 
 Script errors inside a resource (a Lua or JavaScript error with a file and line) are explained right under the error in the log.
 
@@ -135,3 +136,33 @@ How to fix: Read the reason in the message. Common causes: the name or descripti
 **The server can't reach the server list.**
 
 How to fix: Check this computer's internet connection and firewall. Players can still join with the address; the server keeps trying.
+
+## AM-401
+
+**This player is banned from all AmericasM servers.**
+
+How to fix: The player sees the reason and an appeal link. A server owner can switch the check off for a private server in the config. Only the AmericasM team adds or removes these bans.
+
+## AM-402
+
+**This server blocks client mods and the player runs one.**
+
+How to fix: The message names the file. The player removes it and joins again. A server owner can lower or switch off pure mode ([pure] level) in the config.
+
+## AM-403
+
+**A screenshot request was refused.**
+
+How to fix: Screenshots need the server's screenshot switch on, permission for the caller, an upload address on the server's allow list, and at least five seconds between requests for the same player.
+
+## AM-410
+
+**This server has no licence for a protected resource.**
+
+How to fix: Buy or request the licence from the resource's creator and give them this server's id. The creator grants it, then restart the resource.
+
+## AM-411
+
+**A protected resource file is damaged or its key no longer fits.**
+
+How to fix: Download the newest copy from the creator. If the creator replaced the key (to withdraw a leaked build), only the newest file works.

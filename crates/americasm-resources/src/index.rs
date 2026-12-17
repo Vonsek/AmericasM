@@ -126,6 +126,9 @@ impl ResourceBundle {
         root_dir: &Path,
         hash_cache: Option<&FileHashCache>,
     ) -> Result<Self, ResourceError> {
+        if crate::overlay::is_root(root_dir) {
+            return Self::load_from_overlay(root_dir);
+        }
         let manifest_path = root_dir.join("resource.toml");
         let mut manifest = ResourceManifest::load(&manifest_path)?;
         expand_stream_dirs(root_dir, &mut manifest)?;
@@ -172,6 +175,73 @@ impl ResourceBundle {
         index_group(&manifest.stream.assets, FileKind::StreamAsset)?;
         index_group(&["resource.toml".to_owned()], FileKind::Manifest)?;
 
+        Ok(Self {
+            root_dir: root_dir.to_path_buf(),
+            manifest,
+            files,
+            resolved_imports: BTreeMap::new(),
+            compiled: None,
+        })
+    }
+
+    /// Indexes a resource that exists only in memory (a protected resource, see
+    /// [`crate::overlay`]). Same rules as a folder, but every file comes from the overlay.
+    fn load_from_overlay(root_dir: &Path) -> Result<Self, ResourceError> {
+        let files_mem: BTreeMap<String, Vec<u8>> = crate::overlay::files_of(root_dir)
+            .ok_or_else(|| ResourceError::MissingResource(root_dir.display().to_string()))?
+            .into_iter()
+            .collect();
+        let manifest_bytes = files_mem.get("resource.toml").ok_or_else(|| {
+            ResourceError::InvalidManifest("protected resource has no resource.toml".to_owned())
+        })?;
+        if manifest_bytes.len() as u64 > crate::manifest::MAX_MANIFEST_BYTES {
+            return Err(ResourceError::InvalidManifest(
+                "resource.toml of a protected resource is too big".to_owned(),
+            ));
+        }
+        let text = std::str::from_utf8(manifest_bytes).map_err(|_| {
+            ResourceError::InvalidManifest("resource.toml is not valid UTF-8".to_owned())
+        })?;
+        let manifest = crate::manifest::parse_resource_toml(text)?;
+        let mut files: BTreeMap<String, IndexedFile> = BTreeMap::new();
+        let mut index_group = |paths: &[String], kind: FileKind| -> Result<(), ResourceError> {
+            for rel in paths {
+                let norm = crate::manifest::validate_relative_path(rel)?;
+                let bytes = files_mem
+                    .get(&norm)
+                    .ok_or_else(|| ResourceError::UnsafePath(rel.clone()))?;
+                if let Some(existing) = files.get(&norm)
+                    && existing.kind != kind
+                {
+                    return Err(ResourceError::InvalidManifest(format!(
+                        "conflicting FileKind for '{norm}': {:?} vs {:?}",
+                        existing.kind, kind
+                    )));
+                }
+                files.insert(
+                    norm.clone(),
+                    IndexedFile {
+                        rel_path: norm.clone(),
+                        blake3_hex: blake3::hash(bytes).to_hex().to_string(),
+                        size_bytes: bytes.len() as u64,
+                        kind,
+                        disk_path: root_dir.join(&norm),
+                    },
+                );
+            }
+            Ok(())
+        };
+        index_group(&manifest.scripts.shared, FileKind::SharedScript)?;
+        index_group(&manifest.scripts.server, FileKind::ServerScript)?;
+        index_group(&manifest.scripts.client, FileKind::ClientScript)?;
+        index_group(&manifest.nui.files, FileKind::NuiFile)?;
+        if !manifest.stream.assets.is_empty() {
+            return Err(ResourceError::InvalidManifest(
+                "a protected resource cannot have stream assets (the engine opens them by path)"
+                    .to_owned(),
+            ));
+        }
+        index_group(&["resource.toml".to_owned()], FileKind::Manifest)?;
         Ok(Self {
             root_dir: root_dir.to_path_buf(),
             manifest,
@@ -403,7 +473,11 @@ impl ResourceBundle {
     /// this, so the bytes they execute are the bytes that were indexed and, when signing is
     /// enforced, verified.
     pub fn read_verified_file(&self, rel: &str) -> Result<Vec<u8>, ResourceError> {
-        let (norm, _) = resolve_confined_path(&self.root_dir, rel)?;
+        let norm = if crate::overlay::is_root(&self.root_dir) {
+            crate::manifest::validate_relative_path(rel)?
+        } else {
+            resolve_confined_path(&self.root_dir, rel)?.0
+        };
         let entry = self
             .files
             .get(&norm)
@@ -933,6 +1007,29 @@ impl ResourceCatalog {
                 Err(err) => {
                     errors.push((dir_name, err));
                 }
+            }
+        }
+        // Protected resources that live only in memory under this folder.
+        for path in crate::overlay::roots() {
+            if !path.starts_with(&self.resources_dir) {
+                continue;
+            }
+            let dir_name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            match ResourceBundle::load_from_dir_cached(&path, None) {
+                Ok(bundle) if self.discovered.contains_key(bundle.name()) => errors.push((
+                    dir_name,
+                    ResourceError::InvalidManifest(format!(
+                        "duplicate resource name '{}'",
+                        bundle.name()
+                    )),
+                )),
+                Ok(bundle) => {
+                    self.discovered.insert(bundle.name().to_owned(), bundle);
+                }
+                Err(err) => errors.push((dir_name, err)),
             }
         }
         self.save_file_hash_cache();

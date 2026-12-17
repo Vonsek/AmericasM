@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 americasm-resources.workspace = true
 americasm-scripting.workspace = true
+americasm-platform.workspace = true
 americasm-proto.workspace = true
 mlua.workspace = true
 tracing.workspace = true

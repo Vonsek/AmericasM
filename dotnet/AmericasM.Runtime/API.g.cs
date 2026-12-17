@@ -89,6 +89,15 @@ public static class ServerNatives
     /// <param name="playerId">Connected player ID (`1..=65535`); a numeric string is accepted.</param>
     public static long GetNumPlayerIdentifiers(long playerId) => Natives.Call<long>("GetNumPlayerIdentifiers", playerId)!;
 
+    /// <summary>FiveM-compatible blocking form. Call it inside a CreateThread: the thread waits for the answer while the server keeps running. Returns the hash, or nil and a message.</summary>
+    /// <param name="password">The password to hash (up to 1024 bytes).</param>
+    public static string? GetPasswordHash(string password) => Natives.Call<string>("GetPasswordHash", password);
+
+    /// <summary>Hashes a password with Argon2id and a random salt on its own thread, so the script never stalls. Returns a request id, or nil and a message when the server is busy.</summary>
+    /// <param name="password">The password to hash (up to 1024 bytes).</param>
+    /// <param name="callback">Called as callback(hash) with an Argon2id PHC string, or callback(nil, message) when hashing failed.</param>
+    public static long? GetPasswordHashAsync(string password, object? callback) => Natives.Call<long?>("GetPasswordHashAsync", password, callback);
+
     /// <summary>Returns the health of a ped this resource spawned with SpawnServerPed, or nil for any other ped (`ped_damage` capability required on `api_version &gt;= 2`).</summary>
     /// <param name="netId">ServerPed NetEntityId returned by SpawnServerPed.</param>
     public static double? GetPedHealth(long netId) => Natives.Call<double?>("GetPedHealth", netId);
@@ -393,6 +402,17 @@ public static class ServerNatives
     /// <param name="eventName">Event identifier.</param>
     /// <param name="rest">Bounded serializable arguments (&lt;= 64 KiB).</param>
     public static void TriggerEvent(string eventName, params object?[] rest) => Natives.Call("TriggerEvent", [eventName, ..rest]);
+
+    /// <summary>FiveM-compatible blocking form of VerifyPasswordHashAsync. Call it inside a CreateThread. Returns true only when the password matches.</summary>
+    /// <param name="password">The password to check.</param>
+    /// <param name="stored">A stored hash.</param>
+    public static bool VerifyPasswordHash(string password, string stored) => Natives.Call<bool>("VerifyPasswordHash", password, stored)!;
+
+    /// <summary>Checks a password against a stored hash on its own thread. Returns a request id, or nil and a message when the server is busy.</summary>
+    /// <param name="password">The password to check.</param>
+    /// <param name="stored">A hash made by GetPasswordHash or GetPasswordHashAsync.</param>
+    /// <param name="callback">Called as callback(ok): true only when the password matches. A malformed hash is false.</param>
+    public static long? VerifyPasswordHashAsync(string password, string stored, object? callback) => Natives.Call<long?>("VerifyPasswordHashAsync", password, stored, callback);
 
     /// <summary>Yields the active CreateThread/SetTimeout coroutine for at least ms milliseconds (also aliased as Citizen.Wait; Wait(0) yields until the next tick).</summary>
     /// <param name="ms">Minimum delay in milliseconds (0 yields to the next tick).</param>

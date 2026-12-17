@@ -291,6 +291,34 @@ interface AmericasmExports_americasm_freeroam_template {
   getWelcomeMessage(): string;
 }
 
+/** Round-based game modes on any server: races, deathmatch and team deathmatch in their own world, with a lobby, countdown, scoreboard, results and a vote for the next round. Players open it with Page Up or /modes. (v1.0.0) */
+interface AmericasmExports_americasm_gamemodes {
+  /** Adds points to a player in a running round (and to their team in a team mode). */
+  AddScore(lobbyId: number, playerId: number, points: number): boolean;
+  /** Ends a running round now and shows the results. */
+  EndRound(lobbyId: number): boolean;
+  /** A copy of a lobby: { id, mode, state, bucket, timeLeft, players = { ids }, scores = { { id, score, kills, deaths, team } }, teamScores = { red, blue } }. */
+  GetLobby(lobbyId: number): Record<string, any> | null;
+  /** The lobby a player is in, if any. */
+  GetPlayerLobby(playerId: number): number | null;
+  /** True while the local player is in a running round. */
+  IsInRound(): boolean;
+  /** Puts a player in the queue for a mode. */
+  JoinMode(playerId: number, modeId: string): [boolean, string | null];
+  /** Takes a player out of their lobby and back to where they were. */
+  LeaveLobby(playerId: number): boolean;
+  /** The registered modes: { id, label, description, minPlayers, maxPlayers }. */
+  ListModes(): Record<string, any>[];
+  /** Opens the game modes menu. */
+  OpenMenu(): boolean;
+  /** Adds a game mode: { id, label, description, minPlayers, maxPlayers, durationSecs, teams, spawns }. Lifecycle arrives as events (gamemodes:roundStarted, gamemodes:playerKilled, gamemodes:roundEnded ...) or as functions in the table (onStart, onKill, onTick, onEnd). */
+  RegisterMode(mode: Record<string, any>): [boolean, string | null];
+  /** Adds a race track as its own mode `race_<id>` in the menu and the vote: { radius?, grid = { {x, y, z, heading} }, checkpoints = { {x, y, z, label?} } }. Studio calls this on Publish. */
+  RegisterRaceTrack(id: string, label: string, track: Record<string, any>): [boolean, string | null];
+  /** Takes a mode out of the menu and the vote (refused while a round of it runs). */
+  RemoveMode(modeId: string): [boolean, string | null];
+}
+
 /** Persistent SQLite personal vehicle garages with map blips, 3D markers, [E] lib.target NUI garage menu & SpawnServerVehicle (v2.0.0) */
 interface AmericasmExports_americasm_garage {
   /** Returns locally cached list of the player's garage vehicles. */
@@ -493,6 +521,18 @@ interface AmericasmExports_americasm_spawnmanager {
   pickSpawnPoint(requestedId?: string): Record<string, any>;
   /** Authoritatively respawns a player at the chosen spawn point. */
   requestRespawn(playerId: number, requestedSpawnId?: string): Record<string, any> | null;
+}
+
+/** Build the world in game: place props and vehicles, build race tracks, save scenes on the server and publish them for everyone. Players with the ACE studio.edit open it with /studio. (v1.0.0) */
+interface AmericasmExports_americasm_studio {
+  /** A saved scene: { id, name, kind, objects = { {t, m, x, y, z, h} }, grid, checkpoints, published }. */
+  GetScene(id: string): Record<string, any> | null;
+  /** Saved scenes: { id, name, kind, author, objects, published }. */
+  ListScenes(): Record<string, any>[];
+  /** Shows a scene to everyone (and a race in game modes). Survives restarts. */
+  PublishScene(id: string): [boolean, string | null];
+  /** Takes a published scene away again. */
+  UnpublishScene(id: string): boolean;
 }
 
 /** Driver-only tuning shop with a model-specific parts catalogue and saved builds. (v1.0.0) */
@@ -851,6 +891,7 @@ interface AmericasmExportsTable {
   "americasm-economy": AmericasmExports_americasm_economy;
   "americasm-emotes": AmericasmExports_americasm_emotes;
   "americasm-freeroam-template": AmericasmExports_americasm_freeroam_template;
+  "americasm-gamemodes": AmericasmExports_americasm_gamemodes;
   "americasm-garage": AmericasmExports_americasm_garage;
   "americasm-inventory": AmericasmExports_americasm_inventory;
   "americasm-jobs-starter": AmericasmExports_americasm_jobs_starter;
@@ -862,6 +903,7 @@ interface AmericasmExportsTable {
   "americasm-resmon": AmericasmExports_americasm_resmon;
   "americasm-shops": AmericasmExports_americasm_shops;
   "americasm-spawnmanager": AmericasmExports_americasm_spawnmanager;
+  "americasm-studio": AmericasmExports_americasm_studio;
   "americasm-tuning": AmericasmExports_americasm_tuning;
   "americasm-vehicles": AmericasmExports_americasm_vehicles;
   "americasm-voice-ui": AmericasmExports_americasm_voice_ui;
@@ -1295,6 +1337,34 @@ declare function Wait(ms: number): void;
  * @param fn Callback function invoked once the timer elapses.
  */
 declare function SetTimeout(delayMs: number, fn: () => void): void;
+
+/**
+ * [server] Hashes a password with Argon2id and a random salt on its own thread, so the script never stalls. Returns a request id, or nil and a message when the server is busy.
+ * @param password The password to hash (up to 1024 bytes).
+ * @param callback Called as callback(hash) with an Argon2id PHC string, or callback(nil, message) when hashing failed.
+ */
+declare function GetPasswordHashAsync(password: string, callback: (...args: any[]) => any): number | null;
+
+/**
+ * [server] Checks a password against a stored hash on its own thread. Returns a request id, or nil and a message when the server is busy.
+ * @param password The password to check.
+ * @param stored A hash made by GetPasswordHash or GetPasswordHashAsync.
+ * @param callback Called as callback(ok): true only when the password matches. A malformed hash is false.
+ */
+declare function VerifyPasswordHashAsync(password: string, stored: string, callback: (...args: any[]) => any): number | null;
+
+/**
+ * [server] FiveM-compatible blocking form. Call it inside a CreateThread: the thread waits for the answer while the server keeps running. Returns the hash, or nil and a message.
+ * @param password The password to hash (up to 1024 bytes).
+ */
+declare function GetPasswordHash(password: string): string | null;
+
+/**
+ * [server] FiveM-compatible blocking form of VerifyPasswordHashAsync. Call it inside a CreateThread. Returns true only when the password matches.
+ * @param password The password to check.
+ * @param stored A stored hash.
+ */
+declare function VerifyPasswordHash(password: string, stored: string): boolean;
 
 /**
  * [shared] Reads a string ConVar value by name, returning defaultValue if unset.

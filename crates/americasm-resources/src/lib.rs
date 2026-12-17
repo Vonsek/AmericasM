@@ -14,6 +14,7 @@ pub mod graph;
 pub mod index;
 pub mod locale;
 pub mod manifest;
+pub mod overlay;
 pub mod private_cache;
 pub mod typed_events;
 

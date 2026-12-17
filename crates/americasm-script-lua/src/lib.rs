@@ -108,6 +108,112 @@ const EVENT_HTTP_RESPONSE: &str = "__am:http_response";
 /// Lua registry table holding a resource's waiting `PerformHttpRequest` callbacks by id.
 const HTTP_CALLBACKS_REGISTRY: &str = "__am_http_callbacks";
 
+/// Hashes running at once on the whole server (each needs about 19 MiB).
+const MAX_CONCURRENT_PASSWORD_JOBS: usize = 4;
+static PASSWORD_JOBS_RUNNING: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Lua side of the password natives. The callback of the Async forms gets the hash (a string) or
+/// a boolean; on a refusal (too busy, too many waiting) it gets `nil, message`. The blocking forms
+/// wait inside a Citizen thread and retry while the server is busy.
+const PASSWORD_LUA_WRAPPERS: &str = r#"
+local hashAsync, verifyAsync = GetPasswordHashAsync, VerifyPasswordHashAsync
+GetPasswordHashAsync = function(password, cb)
+  return hashAsync(tostring(password), function(status, body, _, err)
+    if status == 200 then cb(body) else cb(nil, err or 'could not hash') end
+  end)
+end
+VerifyPasswordHashAsync = function(password, stored, cb)
+  return verifyAsync(tostring(password), tostring(stored), function(status, body, _, err)
+    if status == 200 then cb(body == '1') else cb(nil, err or 'could not verify') end
+  end)
+end
+local function waitFor(start)
+  local tries, done, a, b = 0, false, nil, nil
+  while true do
+    done, a, b = false, nil, nil
+    local id = start(function(x, y) done, a, b = true, x, y end)
+    if id then
+      while not done do Citizen.Wait(0) end
+      return a, b
+    end
+    tries = tries + 1
+    if tries > 200 then return nil, 'password hashing is too busy' end
+    Citizen.Wait(25)
+  end
+end
+GetPasswordHash = function(password)
+  return (waitFor(function(cb) return GetPasswordHashAsync(password, cb) end))
+end
+VerifyPasswordHash = function(password, stored)
+  return (waitFor(function(cb) return VerifyPasswordHashAsync(password, stored, cb) end)) == true
+end
+"#;
+
+/// Starts a password job on its own thread and registers the callback that receives its answer.
+/// Returns the request id, or `nil, message` when the server is busy.
+fn queue_password_job(
+    lua: &Lua,
+    cb: Function,
+    results: &Arc<Mutex<VecDeque<(Arc<str>, u64, HttpResponse)>>>,
+    next_id: &Arc<std::sync::atomic::AtomicU64>,
+    owner: &Arc<str>,
+    job: impl FnOnce() -> Result<Vec<u8>, String> + Send + 'static,
+) -> mlua::Result<(Value, Value)> {
+    use std::sync::atomic::Ordering;
+    let fail = |msg: &str| -> mlua::Result<(Value, Value)> {
+        Ok((Value::Nil, Value::String(lua.create_string(msg)?)))
+    };
+    let cbs: Table = match lua.named_registry_value::<Table>(HTTP_CALLBACKS_REGISTRY) {
+        Ok(t) => t,
+        Err(_) => {
+            let t = lua.create_table()?;
+            lua.set_named_registry_value(HTTP_CALLBACKS_REGISTRY, &t)?;
+            t
+        }
+    };
+    if cbs.pairs::<Value, Value>().count() >= MAX_PENDING_HTTP_CALLBACKS {
+        return fail("too many requests waiting for an answer (max 32)");
+    }
+    if PASSWORD_JOBS_RUNNING.fetch_add(1, Ordering::AcqRel) >= MAX_CONCURRENT_PASSWORD_JOBS {
+        PASSWORD_JOBS_RUNNING.fetch_sub(1, Ordering::AcqRel);
+        return fail("password hashing is busy, try again");
+    }
+    let id = next_id.fetch_add(1, Ordering::Relaxed);
+    let Ok(lua_id) = i64::try_from(id) else {
+        PASSWORD_JOBS_RUNNING.fetch_sub(1, Ordering::AcqRel);
+        return fail("request id overflow");
+    };
+    let sink = Arc::clone(results);
+    let owner = Arc::clone(owner);
+    let spawned = std::thread::Builder::new()
+        .name("americasm-password".to_owned())
+        .spawn(move || {
+            let resp = match job() {
+                Ok(body) => HttpResponse {
+                    status: 200,
+                    body,
+                    headers: Vec::new(),
+                    error: None,
+                },
+                Err(e) => HttpResponse {
+                    status: 500,
+                    body: Vec::new(),
+                    headers: Vec::new(),
+                    error: Some(e),
+                },
+            };
+            PASSWORD_JOBS_RUNNING.fetch_sub(1, Ordering::AcqRel);
+            sink.lock_recover().push_back((owner, id, resp));
+        });
+    if spawned.is_err() {
+        PASSWORD_JOBS_RUNNING.fetch_sub(1, Ordering::AcqRel);
+        return fail("could not start the hashing thread");
+    }
+    cbs.raw_set(lua_id, cb)?;
+    Ok((Value::Integer(lua_id), Value::Nil))
+}
+
 /// Maximum events queued in one VM execution turn while at least one of them goes over the
 /// network: to clients (server VM) or to the server (client VM). A resource that splits a large
 /// value into parts sends one event per part (a 1 MiB value is about 1,500 parts), and the
@@ -5534,6 +5640,43 @@ impl LuaScriptRuntime {
                         .entry(EVENT_HTTP_RESPONSE.to_owned())
                         .or_default()
                         .push(key);
+                }
+                // Password hashing (P3). Argon2 takes tens of milliseconds, far over a script's
+                // per-call budget, so the work runs on its own thread and the answer comes back
+                // through the same waiting-callback machinery as `PerformHttpRequest`.
+                // `GetPasswordHash` / `VerifyPasswordHash` (FiveM's blocking forms) are wrappers that
+                // wait inside a Citizen thread, so ported scripts keep working.
+                {
+                    let owner = Arc::clone(&res);
+                    let sink = Arc::clone(&results);
+                    let ids = Arc::clone(&next_cb_id);
+                    globals.set(
+                        "GetPasswordHashAsync",
+                        lua.create_function(move |lua, (password, cb): (String, Function)| {
+                            queue_password_job(lua, cb, &sink, &ids, &owner, move || {
+                                americasm_platform::password::hash_password(&password)
+                                    .map(String::into_bytes)
+                                    .map_err(|e| e.to_string())
+                            })
+                        })?,
+                    )?;
+                    let owner = Arc::clone(&res);
+                    let sink = Arc::clone(&results);
+                    let ids = Arc::clone(&next_cb_id);
+                    globals.set(
+                        "VerifyPasswordHashAsync",
+                        lua.create_function(
+                            move |lua, (password, stored, cb): (String, String, Function)| {
+                                queue_password_job(lua, cb, &sink, &ids, &owner, move || {
+                                    let ok = americasm_platform::password::verify_password(
+                                        &password, &stored,
+                                    );
+                                    Ok(vec![if ok { b'1' } else { b'0' }])
+                                })
+                            },
+                        )?,
+                    )?;
+                    lua.load(PASSWORD_LUA_WRAPPERS).exec()?;
                 }
                 globals.set(
                     "PerformHttpRequest",

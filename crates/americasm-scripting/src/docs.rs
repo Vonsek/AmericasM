@@ -1042,6 +1042,84 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         example: "SetTimeout(2000, function() print('2s elapsed') end)",
     },
     ApiDocEntry {
+        name: "GetPasswordHashAsync",
+        category: "Passwords",
+        side: "server",
+        summary: "Hashes a password with Argon2id and a random salt on its own thread, so the script never stalls. Returns a request id, or nil and a message when the server is busy.",
+        params: &[
+            ApiParamDoc {
+                name: "password",
+                lua_type: "string",
+                description: "The password to hash (up to 1024 bytes).",
+            },
+            ApiParamDoc {
+                name: "callback",
+                lua_type: "function",
+                description: "Called as callback(hash) with an Argon2id PHC string, or callback(nil, message) when hashing failed.",
+            },
+        ],
+        returns: "integer?",
+        example: "GetPasswordHashAsync(password, function(hash) MySQL.update('UPDATE users SET pw = ? WHERE id = ?', { hash, id }) end)",
+    },
+    ApiDocEntry {
+        name: "VerifyPasswordHashAsync",
+        category: "Passwords",
+        side: "server",
+        summary: "Checks a password against a stored hash on its own thread. Returns a request id, or nil and a message when the server is busy.",
+        params: &[
+            ApiParamDoc {
+                name: "password",
+                lua_type: "string",
+                description: "The password to check.",
+            },
+            ApiParamDoc {
+                name: "stored",
+                lua_type: "string",
+                description: "A hash made by GetPasswordHash or GetPasswordHashAsync.",
+            },
+            ApiParamDoc {
+                name: "callback",
+                lua_type: "function",
+                description: "Called as callback(ok): true only when the password matches. A malformed hash is false.",
+            },
+        ],
+        returns: "integer?",
+        example: "VerifyPasswordHashAsync(password, stored, function(ok) if ok then print('welcome') end end)",
+    },
+    ApiDocEntry {
+        name: "GetPasswordHash",
+        category: "Passwords",
+        side: "server",
+        summary: "FiveM-compatible blocking form. Call it inside a CreateThread: the thread waits for the answer while the server keeps running. Returns the hash, or nil and a message.",
+        params: &[ApiParamDoc {
+            name: "password",
+            lua_type: "string",
+            description: "The password to hash (up to 1024 bytes).",
+        }],
+        returns: "string?",
+        example: "CreateThread(function() local hash = GetPasswordHash('hunter2') print(hash) end)",
+    },
+    ApiDocEntry {
+        name: "VerifyPasswordHash",
+        category: "Passwords",
+        side: "server",
+        summary: "FiveM-compatible blocking form of VerifyPasswordHashAsync. Call it inside a CreateThread. Returns true only when the password matches.",
+        params: &[
+            ApiParamDoc {
+                name: "password",
+                lua_type: "string",
+                description: "The password to check.",
+            },
+            ApiParamDoc {
+                name: "stored",
+                lua_type: "string",
+                description: "A stored hash.",
+            },
+        ],
+        returns: "boolean",
+        example: "CreateThread(function() print(VerifyPasswordHash('hunter2', stored)) end)",
+    },
+    ApiDocEntry {
         name: "GetConvar",
         category: "ConVars",
         side: "shared",

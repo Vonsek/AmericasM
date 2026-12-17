@@ -5,6 +5,7 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use americasm_cli::protect_cmd;
 use americasm_cli::{
     ConflictsCliOptions, DEFAULT_DEV_POLL_INTERVAL_MS, DEFAULT_DISCONTINUITY_THRESHOLD_M,
     DEFAULT_SNAPBACK_THRESHOLD_M, DEFAULT_STRESS_ADDR, DEFAULT_STRESS_CLIENTS,
@@ -127,6 +128,27 @@ enum Commands {
         /// Version recorded in the signature; defaults to [resource] version.
         #[arg(long)]
         version: Option<String>,
+    },
+    /// Pack a resource folder into one encrypted .amprot file and print its key once.
+    Protect {
+        /// The resource folder.
+        path: PathBuf,
+        /// Resource name (defaults to the folder name).
+        #[arg(long)]
+        name: Option<String>,
+        /// Where to write the file (defaults to <name>.amprot next to the folder).
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Open a protected file with its key (for the creator's own checks).
+    Unprotect {
+        file: PathBuf,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        key: String,
+        #[arg(long)]
+        out_dir: PathBuf,
     },
     /// Run headless Server + Client Lua resource tests checking budgets and zero handle leaks.
     Test {
@@ -385,7 +407,20 @@ enum I18nAction {
     },
 }
 
+/// The command match is large; in debug builds its frame can pass Windows' 1 MiB main-thread
+/// stack. Run on a thread with room to spare.
 fn main() -> ExitCode {
+    match std::thread::Builder::new()
+        .name("americasm-cli".to_owned())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(real_main)
+    {
+        Ok(handle) => handle.join().unwrap_or(ExitCode::FAILURE),
+        Err(_) => real_main(),
+    }
+}
+
+fn real_main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
         Commands::New {
@@ -564,6 +599,30 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Commands::Protect { path, name, out } => {
+            match protect_cmd::protect(&path, name.as_deref(), out) {
+                Ok(msg) => {
+                    println!("{msg}");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Commands::Unprotect { file, name, key, out_dir } => {
+            match protect_cmd::unprotect(&file, &name, &key, &out_dir) {
+                Ok(msg) => {
+                    println!("{msg}");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Commands::SignResource { path, key, version } => match sign_resource(&path, &key, version) {
             Ok(msg) => {
                 println!("{msg}");
