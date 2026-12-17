@@ -2,6 +2,15 @@
 -- /devtools menu. They ask the server once whether this player has the ACE devtools.
 
 local allowed = nil
+
+-- Command handlers ask the server (lib.callback.await), which only works inside a thread.
+local function devCommand(name, handler, restricted)
+    RegisterCommand(name, function(source, args, raw)
+        CreateThread(function()
+            handler(source, args, raw)
+        end)
+    end, restricted)
+end
 local hudOn = false
 
 local function say(msg)
@@ -49,7 +58,7 @@ local function myPosition()
     return x, y, z, math.deg(rad or 0.0) % 360.0
 end
 
-RegisterCommand("coords", function()
+devCommand("coords", function()
     if not isAllowed() then
         say("You need the ACE permission 'devtools'.")
         return
@@ -123,7 +132,7 @@ local function toggleHud()
     end
 end
 
-RegisterCommand("devhud", function()
+devCommand("devhud", function()
     if not isAllowed() then
         say("You need the ACE permission 'devtools'.")
         return
@@ -148,7 +157,7 @@ local function askServer(name, ...)
     say((res.ok and "Done: " or "Not done: ") .. tostring(res.msg))
 end
 
-RegisterCommand("devtime", function(_, args)
+devCommand("devtime", function(_, args)
     if not needAllowed() then
         return
     end
@@ -159,7 +168,7 @@ RegisterCommand("devtime", function(_, args)
     askServer("americasm-devtools:setTime", args[1], args[2] or 0)
 end, false)
 
-RegisterCommand("devweather", function(_, args)
+devCommand("devweather", function(_, args)
     if not needAllowed() then
         return
     end
@@ -205,7 +214,7 @@ exports("Describe", function(value)
     return describe(value)
 end)
 
-RegisterCommand("devbag", function(_, args)
+devCommand("devbag", function(_, args)
     if not needAllowed() then
         return
     end
@@ -228,7 +237,7 @@ local function printCoords()
     say(f.vector4)
 end
 
-RegisterCommand("devtools", function()
+devCommand("devtools", function()
     if not needAllowed() then
         return
     end
