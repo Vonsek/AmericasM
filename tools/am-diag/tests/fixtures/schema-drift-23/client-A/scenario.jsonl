@@ -1,0 +1,2 @@
+{"event":"state","mono_us":100001,"rec":1,"frame_id":1,"client_id":"A","utc_us":1800000000100001,"in_creator":false,"loading":false,"world_ready":true,"connected":true,"routing_bucket":0,"synthetic":true}
+{"event":"marker","mono_us":100002,"rec":2,"frame_id":1,"client_id":"A","utc_us":1800000000100002,"name":"scenario_start","synthetic":true}

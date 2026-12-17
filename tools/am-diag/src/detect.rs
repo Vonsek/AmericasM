@@ -148,6 +148,7 @@ fn mk(det: &str, p: String, e: String, s: i64, t: i64, v: f64, th: f64, d: Strin
         threshold: Some(th),
         details: d,
         source: "offline",
+        evidence: "measured",
     }
 }
 
@@ -187,8 +188,8 @@ pub fn detect(b: &Bundle, th: &Thresholds) -> Vec<Incident> {
         ));
     }
     for (p, e, s, t, v) in sustained(peds(), th.frozen_ms, th.max_gap_ms, |r| {
-        let net = r.f64_any(&["network_speed_mps", "network_speed"])?;
-        let eng = r.f64_any(&["engine_speed_mps", "engine_speed"])?;
+        let net = r.get_f64(&americasm_diagschema::f::NETWORK_SPEED)?;
+        let eng = r.get_f64(&americasm_diagschema::f::ENGINE_SPEED)?;
         Some((net >= th.frozen_target_mps && eng < th.frozen_body_mps, net))
     }) {
         out.push(mk(
@@ -204,8 +205,8 @@ pub fn detect(b: &Bundle, th: &Thresholds) -> Vec<Incident> {
     }
     for (p, e, s, t, v) in sustained(peds(), 150, th.max_gap_ms, |r| {
         // Backstep: body velocity points against the target direction.
-        let tv = r.vec3("target_vel")?;
-        let bv = r.vec3("body_vel")?;
+        let tv = r.get_vec3(&americasm_diagschema::f::TARGET_VEL)?;
+        let bv = r.get_vec3(&americasm_diagschema::f::BODY_VEL)?;
         let ts = (tv[0] * tv[0] + tv[1] * tv[1]).sqrt();
         let bs = (bv[0] * bv[0] + bv[1] * bv[1]).sqrt();
         if ts < 0.5 || bs < 0.3 {
@@ -249,10 +250,8 @@ pub fn detect(b: &Bundle, th: &Thresholds) -> Vec<Incident> {
         th.seat_mismatch_ms,
         th.max_gap_ms.max(1000),
         |r| {
-            let a = r
-                .i64("protocol_seat")
-                .or_else(|| r.i64("authoritative_seat"))?;
-            let ph = r.i64("physical_seat")?;
+            let a = r.get_i64(&americasm_diagschema::f::PROTOCOL_SEAT)?;
+            let ph = r.get_i64(&americasm_diagschema::f::PHYSICAL_SEAT)?;
             Some((a != ph, ph as f64))
         },
     ) {
@@ -316,48 +315,63 @@ pub fn detect(b: &Bundle, th: &Thresholds) -> Vec<Incident> {
         }
     }
 
-    // Foot sliding measured from foot positions while the foot is planted.
-    for side in ["left", "right"] {
-        let pk = format!("{side}_foot_position");
-        let ck = format!("{side}_foot_contact");
-        let ek = format!("{side}_foot_contact_estimate");
-        let mut open: BTreeMap<(String, String), ([f64; 3], i64, f64)> = BTreeMap::new();
+    // Foot sliding measured from foot positions while the foot is planted. A span is one
+    // observer's, entity instance's and side's consecutive planted samples; positions without
+    // contact information never open one.
+    for side in americasm_diagschema::Side::BOTH {
+        use crate::schema::{Contact, contact, foot_pos};
+        type Key = (String, String, Option<i64>);
+        // key -> (anchor, start, drift, native)
+        let mut open: BTreeMap<Key, ([f64; 3], i64, f64, bool)> = BTreeMap::new();
+        let close = |out: &mut Vec<Incident>, key: Key, end: i64, span: ([f64; 3], i64, f64, bool)| {
+            let (_, start, drift, native) = span;
+            if drift > th.foot_slide_m {
+                let mut i = mk(
+                    "foot_sliding",
+                    key.0,
+                    key.1,
+                    start,
+                    end,
+                    drift,
+                    th.foot_slide_m,
+                    format!(
+                        "{} foot drifted {:.0} cm while planted ({})",
+                        side.as_str(),
+                        drift * 100.0,
+                        if native { "native contact" } else { "estimated contact, unconfirmed" }
+                    ),
+                );
+                if !native {
+                    i.evidence = "estimated";
+                }
+                out.push(i);
+            }
+        };
         for r in b
             .records
             .iter()
             .filter(|r| r.event == "sync.remote.body" || r.event == "sync.remote.feet")
         {
-            let (Some(p), Some(e)) = (r.vec3(&pk), r.entity()) else {
+            let (Some(p), Some(e)) = (foot_pos(r, side), r.entity()) else {
                 continue;
             };
-            let contact = r.bool(&ck).or_else(|| r.f64(&ek).map(|c| c >= 0.5));
-            let key = (r.participant.clone(), e.clone());
-            if contact == Some(true) && !excluded(r) {
-                let s = open.entry(key).or_insert((p, r.t_us, 0.0));
+            let c = contact(r, side);
+            let key = (r.participant.clone(), e, r.instance());
+            if c.planted() == Some(true) && !excluded(r) {
+                let s = open
+                    .entry(key)
+                    .or_insert((p, r.t_us, 0.0, true));
                 let d = ((p[0] - s.0[0]).powi(2) + (p[1] - s.0[1]).powi(2)).sqrt();
                 s.2 = s.2.max(d);
-            } else if let Some((_, start, drift)) = open.remove(&key)
-                && drift > th.foot_slide_m
-            {
-                let how = if r.bool(&ck).is_some() {
-                    "native contact"
-                } else {
-                    "estimated contact"
-                };
-                out.push(mk(
-                    "foot_sliding",
-                    r.participant.clone(),
-                    e,
-                    start,
-                    r.t_us,
-                    drift,
-                    th.foot_slide_m,
-                    format!(
-                        "{side} foot drifted {:.0} cm while planted ({how})",
-                        drift * 100.0
-                    ),
-                ));
+                s.3 &= matches!(c, Contact::Native(_));
+            } else if let Some(span) = open.remove(&key) {
+                close(&mut out, key, r.t_us, span);
             }
+        }
+        // Spans still planted at the end of the recording count too.
+        for (key, span) in std::mem::take(&mut open) {
+            let end = span.1;
+            close(&mut out, key, end, span);
         }
     }
 
@@ -464,9 +478,9 @@ pub fn detect(b: &Bundle, th: &Thresholds) -> Vec<Incident> {
     let mut alive: BTreeMap<(String, String, i64), Vec<i64>> = BTreeMap::new();
     for r in b.records.iter().filter(|r| r.event.starts_with("entity.")) {
         let Some(e) = r.entity() else { continue };
-        let generation = r.i64("generation").unwrap_or(0);
+        let generation = r.get_i64(&americasm_diagschema::f::GENERATION).unwrap_or(0);
         let k = (r.participant.clone(), e.clone(), generation);
-        let inst = r.i64("instance").unwrap_or(0);
+        let inst = r.instance().unwrap_or(0);
         match r.event.as_str() {
             "entity.spawned" | "entity.adopted" | "entity.recreated" => {
                 let v = alive.entry(k).or_default();
@@ -487,7 +501,7 @@ pub fn detect(b: &Bundle, th: &Thresholds) -> Vec<Incident> {
             "entity.destroyed" => {
                 if let Some(v) = alive.get_mut(&k) {
                     v.retain(|i| *i != inst);
-                    if r.i64("instance").is_none() {
+                    if r.instance().is_none() {
                         v.pop();
                     }
                 }

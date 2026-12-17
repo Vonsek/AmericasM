@@ -73,13 +73,13 @@ fn entity_data(b: &Bundle, entity: &str) -> Value {
             &mut net,
             obs,
             t,
-            r.f64_any(&["network_speed_mps", "network_speed", "speed_mps"]),
+            r.get_f64(&americasm_diagschema::f::NETWORK_SPEED).or_else(|| r.f64("speed_mps")),
         );
         push(
             &mut eng,
             obs,
             t,
-            r.f64_any(&["engine_speed_mps", "engine_speed"]),
+            r.get_f64(&americasm_diagschema::f::ENGINE_SPEED),
         );
         push(&mut tz, obs, t, r.vec3("target_pos").map(|p| p[2]));
         push(&mut bz, obs, t, body_pos(r).map(|p| p[2]));

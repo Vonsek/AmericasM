@@ -363,9 +363,11 @@ pub fn write(root: &Path, q: Quality, seconds: f64, seed: u64) -> Result<()> {
                 "body_vel": bvel, "engine_speed_mps": espd, "command": "GoToPoint",
                 "native_accepted": true, "native_executing": !frozen, "gait": gait,
                 "forced_write": snap_now, "grounded": true,
-                "left_foot_position": lf, "right_foot_position": rf,
-                "left_foot_contact_estimate": if contact { 0.8 } else { 0.1 },
-                "animation_phase": phase,
+                // Recorder spellings (americasm-diagschema). The right foot is modelled as
+                // never planted so only the left foot's native contact spans are judged.
+                "left_foot_pos": lf, "right_foot_pos": rf,
+                "left_contact": contact, "right_contact": false,
+                "anim_phase": phase,
             }),
         );
         if !correction.is_null() {
@@ -401,7 +403,7 @@ pub fn write(root: &Path, q: Quality, seconds: f64, seed: u64) -> Result<()> {
                 merge(ve.clone(), json!({"pos": vpos})),
             );
             a.emit("vehicles", "vehicle.body", tu + 50_000, f, merge(ve.clone(), json!({
-                "target_pos": vpos, "body_pos": vbody, "speed_mps": 12.0, "throttle": 0.7, "steering": 0.0, "gear": 3, "rpm": 0.6,
+                "target_pos": vpos, "body_pos": vbody, "target_speed_mps": 12.0, "body_speed_mps": 12.0, "throttle": 0.7, "steer": 0.0, "gear": 3, "rpm": 0.6,
                 "engine_health": 1000.0, "body_health": 1000.0,
             })));
             if f % 15 == 0 {

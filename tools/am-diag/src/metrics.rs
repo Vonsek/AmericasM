@@ -88,6 +88,9 @@ pub struct EntityMetrics {
     pub foot_slide_max_m: Option<f64>,
     pub foot_slide_p95_m: Option<f64>,
     pub foot_contact_source: Option<String>,
+    /// Foot samples with positions but no contact information (native or estimated). Sliding
+    /// cannot be judged from these; a non-zero count with no contact source is inconclusive.
+    pub foot_samples_without_contact: usize,
     pub actions_total: usize,
     pub actions_failed: usize,
     pub actions_by_type: BTreeMap<String, ActionTally>,
@@ -203,45 +206,51 @@ fn corr_key(r: &Record) -> Option<i64> {
     r.i64("sequence").or_else(|| r.i64("source_tick"))
 }
 
-/// Foot drift while planted, per contact span. Returns (spans' drift values, source label).
-fn foot_slides(recs: &[&Record]) -> (Vec<f64>, Option<String>) {
+/// Foot drift while planted, per contact span. Returns (spans' drift values, source label,
+/// samples with foot positions but no contact information).
+///
+/// A span is one observer's, one entity instance's, one side's consecutive planted samples.
+/// Positions without contact information never open a span: they are counted instead, so a
+/// run that only has positions reads as inconclusive, not as "no sliding".
+fn foot_slides(recs: &[&Record]) -> (Vec<f64>, Option<String>, usize) {
+    use crate::schema::{Contact, contact, foot_pos};
     let mut out = Vec::new();
-    let mut source = None;
-    for side in ["left", "right"] {
-        let pos_key = format!("{side}_foot_position");
-        let contact_key = format!("{side}_foot_contact");
-        let est_key = format!("{side}_foot_contact_estimate");
-        // (observer, anchor position, max drift)
-        let mut open: BTreeMap<&str, ([f64; 3], f64)> = BTreeMap::new();
+    let mut source: Option<String> = None;
+    let mut no_contact = 0;
+    for r in recs {
+        if r.side_reported_slide() {
+            out.push(r.f64("foot_slide_m").unwrap_or(0.0));
+            source.get_or_insert_with(|| "reported".to_string());
+        }
+    }
+    for side in americasm_diagschema::Side::BOTH {
+        // (observer, instance) -> (anchor position, max drift)
+        let mut open: BTreeMap<(&str, Option<i64>), ([f64; 3], f64)> = BTreeMap::new();
         for r in recs {
-            if let Some(v) = r.f64("foot_slide_m") {
-                if side == "left" {
-                    out.push(v);
-                    source.get_or_insert_with(|| "reported".to_string());
-                }
+            if r.side_reported_slide() {
                 continue;
             }
-            let Some(p) = r.vec3(&pos_key) else { continue };
-            let contact = match r.bool(&contact_key) {
-                Some(c) => {
-                    source = Some("native".into());
-                    Some(c)
+            let Some(p) = foot_pos(r, side) else { continue };
+            let c = contact(r, side);
+            match c {
+                Contact::Native(_) => source = Some("native".into()),
+                Contact::Estimated(_) => {
+                    if source.as_deref() != Some("native") {
+                        source = Some("estimate".into());
+                    }
                 }
-                None => r.f64(&est_key).map(|conf| {
-                    source.get_or_insert_with(|| "estimate".into());
-                    conf >= 0.5
-                }),
-            };
-            let obs = r.participant.as_str();
-            match (contact, open.get_mut(obs)) {
+                Contact::Unknown => no_contact += 1,
+            }
+            let key = (r.participant.as_str(), r.instance());
+            match (c.planted(), open.get_mut(&key)) {
                 (Some(true), Some((anchor, max))) => {
                     *max = max.max(dist_xy(*anchor, p));
                 }
                 (Some(true), None) => {
-                    open.insert(obs, (p, 0.0));
+                    open.insert(key, (p, 0.0));
                 }
                 (_, Some(_)) => {
-                    let (_, max) = open.remove(obs).unwrap();
+                    let (_, max) = open.remove(&key).unwrap();
                     out.push(max);
                 }
                 _ => {}
@@ -249,7 +258,13 @@ fn foot_slides(recs: &[&Record]) -> (Vec<f64>, Option<String>) {
         }
         out.extend(open.into_values().map(|(_, m)| m));
     }
-    (out, source)
+    (out, source, no_contact)
+}
+
+impl Record {
+    fn side_reported_slide(&self) -> bool {
+        self.f64("foot_slide_m").is_some()
+    }
 }
 
 pub fn entity_metrics(b: &Bundle, entity: &str) -> EntityMetrics {
@@ -286,8 +301,8 @@ pub fn entity_metrics(b: &Bundle, entity: &str) -> EntityMetrics {
             .iter()
             .filter_map(|r| {
                 Some(
-                    (r.f64_any(&["network_speed_mps", "network_speed"])?
-                        - r.f64_any(&["engine_speed_mps", "engine_speed"])?)
+                    (r.get_f64(&americasm_diagschema::f::NETWORK_SPEED)?
+                        - r.get_f64(&americasm_diagschema::f::ENGINE_SPEED)?)
                     .abs(),
                 )
             })
@@ -314,7 +329,7 @@ pub fn entity_metrics(b: &Bundle, entity: &str) -> EntityMetrics {
         }
     }
 
-    let (slides, src) = foot_slides(
+    let (slides, src, no_contact) = foot_slides(
         &bodies
             .iter()
             .copied()
@@ -330,6 +345,7 @@ pub fn entity_metrics(b: &Bundle, entity: &str) -> EntityMetrics {
         m.foot_slide_p95_m = Some(s.p95);
     }
     m.foot_contact_source = src;
+    m.foot_samples_without_contact = no_contact;
 
     // Actions: an observer-side instance is failed if it ended cancelled/rejected/timeout, or
     // completed with a vertical landing mismatch over 0.4 m.

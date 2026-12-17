@@ -5,8 +5,20 @@ Never guess from screenshots first; read the summary.
 
 ## Loop
 
-1. `am-diag summary <run> --json > summary.json` (exit 0 ok, 3 warn, 4 fail).
-2. If `validity.status == "fail"`, the run is not evidence (a client was in the creator or
+1. `am-diag summary <run> --json > summary.json`. Read `result` first; the exit code follows it:
+
+   | result | exit | meaning |
+   | --- | --- | --- |
+   | `PASS` | 0 | every applicable check had enough measured evidence and stayed within limits |
+   | `FAIL` | 4 | at least one confirmed problem (measured, exactly joined or recorder-reported) |
+   | `INCONCLUSIVE` | 5 | some evidence, not enough to decide (e.g. foot positions without contact, estimated-only findings, one client) |
+   | `MISSING_DATA` | 6 | a check's inputs were never recorded |
+   | `UNSUPPORTED` | 7 | the bundle declares a newer `record_schema` than this am-diag reads |
+   | `INVALID_SESSION` | 8 | not evidence at all (creator, loading, empty, recorder marked invalid) |
+
+   `checks[]` says which check produced the result and why. Missing data is never a pass. The
+   old `verdict` (`ok`/`warn`/`fail`) is kept for `/1` readers: `ok` only when `result` is PASS.
+2. If `result == "INVALID_SESSION"`, the run is not evidence (a client was in the creator or
    loading). Re-record; do not analyse it.
 3. Read `headlines` (ordered, one problem per line), then `incidents` (each has `detector`,
    `participant`, `entity`, `start_s`, `duration_ms`, `value`, `threshold`, `details`).
@@ -36,6 +48,20 @@ trace filter), which is different from "slow".
 * `native_not_executing_ticks` > 0 → the native task was accepted but nothing played.
 * Large `heading_error` while position error is small → pivot/turn problem.
 * `vault_failed` → compare `expected_landing` with `actual_landing` in `actions.jsonl`.
+
+## Field names
+
+All measurement names come from `crates/americasm-diagschema` (one registry for the recorder
+and the analyser, with every older spelling still read). `schema_compat` in the summary shows
+which spellings were translated, which fields were not understood and how many body rows got
+`target_vel` joined from an exactly matching interpolation row. Incidents carry `evidence`
+(`measured`, `joined`, `estimated`, `recorder`); `estimated` never fails a run on its own.
+A foot slide needs contact information: positions alone are counted in
+`foot_samples_without_contact` and make the foot check INCONCLUSIVE.
+
+Caution (recorder <= c225bdd1): receiver `sequence` holds the server tick and
+`sync.local.sample` writes sequence 0, so `pipeline_latency` joined on `sequence` is not
+trustworthy on real runs until the server-publish bridge lands.
 
 ## Stable JSON
 

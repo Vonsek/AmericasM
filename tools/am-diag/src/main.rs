@@ -8,6 +8,7 @@ mod diff;
 mod metrics;
 mod replay;
 mod report;
+mod schema;
 mod summary;
 mod synth;
 
@@ -109,14 +110,6 @@ fn main() -> ExitCode {
     }
 }
 
-fn verdict_code(v: &str) -> ExitCode {
-    match v {
-        "ok" => ExitCode::SUCCESS,
-        "warn" => ExitCode::from(3),
-        _ => ExitCode::from(4),
-    }
-}
-
 fn run() -> Result<ExitCode> {
     let th = detect::Thresholds::default();
     match Cli::parse().command {
@@ -141,7 +134,10 @@ fn run() -> Result<ExitCode> {
             } else {
                 print!("{}", summary::to_text(&s));
             }
-            Ok(verdict_code(&s.verdict))
+            Ok(ExitCode::from(
+                americasm_diagschema::Verdict::parse(s.result)
+                    .map_or(4, americasm_diagschema::Verdict::exit_code),
+            ))
         }
         Command::Report { run, out, embed_mb } => {
             let b = bundle::load(&run)?;
