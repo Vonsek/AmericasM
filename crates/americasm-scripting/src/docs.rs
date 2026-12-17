@@ -359,6 +359,15 @@ pub const BUILTIN_API_DOCS: &[ApiDocEntry] = &[
         example: "local gz = GetGroundZAt(x, y)",
     },
     ApiDocEntry {
+        name: "GetPlayerLanguage",
+        category: "Players",
+        side: "client",
+        summary: "Returns the player's language as a BCP 47 tag from their Windows settings, such as `pl-PL` or `pt-BR`, or `en-US` (English) when it cannot be read. Use it to pick a translation; it is the player's own setting, not the server's.",
+        params: &[],
+        returns: "string",
+        example: "local lang = GetPlayerLanguage() -- \"pl-PL\"\nlocal primary = lang:match('^%a+') -- \"pl\"",
+    },
+    ApiDocEntry {
         name: "GetScreenEffects",
         category: "Screen Effects",
         side: "client",

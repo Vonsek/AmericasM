@@ -455,6 +455,7 @@ impl ClientResourceManager {
         };
         let runtime = LuaScriptRuntime::new(ScriptSide::Client, sandbox);
         runtime.set_draw_host(Some(Arc::new(crate::script_draw::GameDrawHost::default())));
+        runtime.set_player_language(crate::system_language::read().as_deref());
         Self {
             runtime,
             host: InMemoryHostApi::new(),

@@ -335,6 +335,11 @@ declare function GetLocalPlayerServerId(this: void): number | undefined;
 declare function GetGroundZAt(this: void, x: number, y: number): number | undefined;
 
 /**
+ * Returns the player's language as a BCP 47 tag from their Windows settings, such as `pl-PL` or `pt-BR`, or `en-US` (English) when it cannot be read. Use it to pick a translation; it is the player's own setting, not the server's.
+ */
+declare function GetPlayerLanguage(this: void): string;
+
+/**
  * Stops the running screen effects with this hash (only in `group` when given) the way the game stops them, and returns how many it stopped. The game may start an effect again while its cause lasts.
  * @param hash - Effect hash, a "0x..." string, or the effect's name (e.g. "Player_HealthLow").
  * @param group - Only the effect played by this group (from `GetScreenEffects`).

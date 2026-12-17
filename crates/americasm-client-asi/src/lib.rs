@@ -98,6 +98,7 @@ pub mod story_moves;
 pub mod story_purge;
 pub mod stream_consent;
 pub mod streamer_mode;
+pub mod system_language;
 pub mod ui_panels;
 pub mod vehicle_condition;
 pub mod vehicle_lights;

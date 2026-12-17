@@ -2086,6 +2086,15 @@ Returns this client's server player ID, or nil before the join completes.
 local me = GetLocalPlayerServerId()
 ```
 
+### `GetPlayerLanguage() -> string` (`client`)
+
+Returns the player's language as a BCP 47 tag from their Windows settings, such as `pl-PL` or `pt-BR`, or `en-US` (English) when it cannot be read. Use it to pick a translation; it is the player's own setting, not the server's.
+
+```lua
+local lang = GetPlayerLanguage() -- "pl-PL"
+local primary = lang:match('^%a+') -- "pl"
+```
+
 ### `GetPlayerIdentifier(playerId: integer, index?: integer) -> string?` (`server`)
 
 Returns one identifier of a connected player, or nil. Without `index` it is the verified persistent Ed25519 `cta:<hex>` identity; with it, entry `index` (from 0) of `GetPlayerIdentifiers`.

@@ -8236,3 +8236,60 @@ end)
     );
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn player_language_is_the_client_system_tag_or_english() {
+    let dir = std::env::temp_dir().join(format!(
+        "cta_lua_test_language_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(dir.join("lua")).unwrap();
+    fs::write(
+        dir.join("resource.toml"),
+        "[resource]\nname = \"language\"\nversion = \"1.0.0\"\n[scripts]\nclient = [\"lua/client.lua\"]\nserver = [\"lua/server.lua\"]\n",
+    )
+    .unwrap();
+    let script = r#"
+exports("probe", function()
+    if GetPlayerLanguage == nil then return "absent" end
+    return GetPlayerLanguage()
+end)
+"#;
+    fs::write(dir.join("lua/server.lua"), script).unwrap();
+    fs::write(
+        dir.join("lua/client.lua"),
+        script,
+    )
+    .unwrap();
+    let bundle = ResourceBundle::load_from_dir(&dir).unwrap();
+    let host = InMemoryHostApi::new();
+    let probe = |rt: &mut LuaScriptRuntime| match rt
+        .call_export("language", "probe", vec![], &host)
+        .unwrap()
+    {
+        ScriptValue::Str(s) => s,
+        other => panic!("probe: {other:?}"),
+    };
+
+    let mut client = LuaScriptRuntime::new(ScriptSide::Client, roomy_config());
+    client.load_resource(&bundle, &host).unwrap();
+    assert_eq!(probe(&mut client), "en-US", "nothing read yet");
+    client.set_player_language(Some("pl-PL"));
+    assert_eq!(probe(&mut client), "pl-PL");
+    client.set_player_language(Some("pt_br"));
+    assert_eq!(probe(&mut client), "pt-BR", "normalized");
+    client.set_player_language(Some("not a tag"));
+    assert_eq!(probe(&mut client), "en-US", "a bad tag falls back");
+    client.set_player_language(None);
+    assert_eq!(probe(&mut client), "en-US");
+
+    let mut server = LuaScriptRuntime::new(ScriptSide::Server, roomy_config());
+    server.set_player_language(Some("pl-PL"));
+    server.load_resource(&bundle, &host).unwrap();
+    assert_eq!(probe(&mut server), "absent", "client only");
+    let _ = fs::remove_dir_all(dir);
+}

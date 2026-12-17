@@ -593,6 +593,10 @@ function GetLocalPlayerServerId() end
 ---@return number?
 function GetGroundZAt(x, y) end
 
+--- [client] Returns the player's language as a BCP 47 tag from their Windows settings, such as `pl-PL` or `pt-BR`, or `en-US` (English) when it cannot be read. Use it to pick a translation; it is the player's own setting, not the server's.
+---@return string
+function GetPlayerLanguage() end
+
 --- [client] Lists the game's running full-screen effects (story filters, the red death look) as tables with `hash`, `group` (the part of the game that plays it), `strength` (0 to 1) and `stopping`, or nil where the list cannot be read.
 ---@return table[]?
 function GetScreenEffects() end

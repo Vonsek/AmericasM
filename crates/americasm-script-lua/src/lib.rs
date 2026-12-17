@@ -27,6 +27,7 @@ pub mod controls;
 mod controls_lua;
 pub mod convert;
 mod draw_lua;
+pub mod language_tag;
 pub mod sandbox;
 mod dui_lua;
 mod settings_tab_lua;
@@ -417,6 +418,8 @@ struct BridgeState {
     instance_vars_cache: BTreeMap<(u32, String), BagValue>,
     kvp_bridge: Arc<dyn KvpBridge>,
     ground_probe: Option<GroundProbe>,
+    /// The player's normalized language tag for client `GetPlayerLanguage()`, once the host read it.
+    player_language: Option<String>,
     screen_effects: Option<Arc<dyn ScreenEffectHost>>,
     gearbox: Option<Arc<dyn VehicleGearboxHost>>,
     native_host: Option<NativeHost>,
@@ -518,6 +521,7 @@ impl Default for BridgeState {
             instance_vars_cache: BTreeMap::new(),
             kvp_bridge: Arc::new(InMemoryKvpStore::default()),
             ground_probe: None,
+            player_language: None,
             screen_effects: None,
             gearbox: None,
             native_host: None,
@@ -1598,6 +1602,14 @@ impl LuaScriptRuntime {
     /// Attaches (or clears) the host's ground probe behind client `GetGroundZAt`.
     pub fn set_ground_probe(&self, probe: Option<GroundProbe>) {
         self.bridge.lock_recover().ground_probe = probe;
+    }
+
+    /// Sets the player's language behind client `GetPlayerLanguage()` from the host's raw tag
+    /// (such as the system's `pl-PL`). A tag that does not normalize, or `None`, leaves scripts
+    /// the `en-US` default.
+    pub fn set_player_language(&self, raw: Option<&str>) {
+        self.bridge.lock_recover().player_language =
+            raw.and_then(language_tag::normalize_language_tag);
     }
 
     /// Attaches (or clears) the host's screen effects behind client `GetScreenEffects`,
@@ -4764,6 +4776,19 @@ impl LuaScriptRuntime {
         // components also feed a blip name command that is open.
         if self.side == ScriptSide::Client {
             draw_lua::install(&globals, lua, &res_arc, &self.draw)?;
+            // `GetPlayerLanguage()` -> the player's language tag (`pl-PL`, `pt-BR`), or `en-US`
+            // when the host could not read it. Client only: servers have no player language.
+            let bridge = self.bridge.clone();
+            globals.set(
+                "GetPlayerLanguage",
+                lua.create_function(move |_, ()| {
+                    let br = bridge.lock_recover();
+                    Ok(br
+                        .player_language
+                        .clone()
+                        .unwrap_or_else(|| language_tag::DEFAULT_PLAYER_LANGUAGE.to_owned()))
+                })?,
+            )?;
         }
         {
             let res = Arc::clone(&res_arc);
