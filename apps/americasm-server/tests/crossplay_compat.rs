@@ -8,7 +8,7 @@ use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
 use americasm_proto::{
-    BuildInfo, ClientEvent, ClientTransport, ConnectionStatus, EVENT_COMPAT_BUILD, Lmp2Frame,
+    BuildInfo, ClientEnv, ClientEvent, ConsoleMode, ConsoleSource, ClientTransport, ConnectionStatus, EVENT_COMPAT_BUILD, Lmp2Frame,
     MAX_WIRE_PACKET_SIZE, PACKET_HEADER_SIZE, Packet, PacketPayload, PlayerId, PlayerIdentity,
     ReliableChannel, ReliableLane, ReliableMsg, SessionCipher, client_finish_handshake,
     decode_packet, encode_client_auth, encode_client_hello, encode_packet, generate_random_8,
@@ -380,4 +380,59 @@ fn current_client_and_server_exchange_build_descriptors() {
             .any(|e| matches!(e, ClientEvent::NetEvent { name, .. } if name == EVENT_COMPAT_BUILD)),
         "the descriptor event is engine-internal and must not reach scripts"
     );
+}
+
+/// A 4.0 client tells the server its environment once; the first descriptor is kept, the
+/// event never reaches scripts, and a malformed one is ignored without a kick.
+#[test]
+fn client_environment_descriptor_is_stored_once() {
+    let mut server = bind_server();
+    let mut client = ClientTransport::new();
+    client
+        .connect(&server.local_addr().to_string(), "EnvClient", 0)
+        .expect("connect");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && client.server_build_info().is_none() {
+        server.step(Instant::now());
+        let _ = client.poll();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(client.status(), ConnectionStatus::Connected);
+    let player_id = client.local_player_id().expect("player id");
+    assert!(server.client_env(player_id).is_none());
+
+    let env = ClientEnv {
+        console: ConsoleMode::SeriesS,
+        console_source: ConsoleSource::HostArgs,
+        host: "kelvaroq".into(),
+        host_family: "play".into(),
+        title_name: "1.0.2.1".into(),
+        os: "windows 10.0.22631".into(),
+        script_api: americasm_proto::CLIENT_SCRIPT_API_LEVEL,
+        ..ClientEnv::default()
+    };
+    client
+        .send_net_event(americasm_proto::EVENT_CLIENT_ENV, b"CE\x07\x09broken")
+        .unwrap();
+    client
+        .send_net_event(americasm_proto::EVENT_CLIENT_ENV, &env.encode())
+        .unwrap();
+    let mut later = env.clone();
+    later.console = ConsoleMode::SeriesX;
+    client
+        .send_net_event(americasm_proto::EVENT_CLIENT_ENV, &later.encode())
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && server.client_env(player_id).is_none() {
+        server.step(Instant::now());
+        let _ = client.poll();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for _ in 0..20 {
+        server.step(Instant::now());
+        let _ = client.poll();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(server.client_env(player_id), Some(&env));
+    assert_eq!(client.status(), ConnectionStatus::Connected);
 }

@@ -1234,6 +1234,12 @@ pub fn build_game_launch_spec_with_appdata(
         spec.env
             .insert(crate::AMERICASM_SERIES_S_ENV.to_owned(), "1".to_owned());
     }
+    // The mode the launcher asked for, so the mod can report it even on hosts whose command
+    // line doesn't carry `--console` (the title's own flag still wins in the mod).
+    spec.env.insert(
+        americasm_proto::CONSOLE_ENV.to_owned(),
+        if series_s_mode { "series-s" } else { "series-x" }.to_owned(),
+    );
     // Last, so the host's extra variables can only add to the final environment.
     host.apply_extra_env(&mut spec.env);
     Ok(spec)

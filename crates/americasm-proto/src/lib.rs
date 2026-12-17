@@ -10,6 +10,7 @@ pub mod action_sync;
 pub mod asi_sign;
 pub mod browser;
 pub mod client;
+pub mod client_env;
 pub mod codec;
 pub mod combat_sync;
 pub mod compat;
@@ -87,6 +88,11 @@ pub use codec::{
     unpack_pos_compact_7b, unpack_pos_submm_10b, unpack_quat35_5b, unreliable_tag_known,
 };
 pub use codec::{append_vehicle_inputs_ext, vehicle_inputs_ext_len};
+pub use client_env::{
+    CLIENT_ENV_MAGIC, CLIENT_SCRIPT_API_LEVEL, CONSOLE_ENV, ClientEnv, ConsoleMode, ConsoleSource,
+    EVENT_CLIENT_ENV, MAX_CLIENT_ENV_LEN, SigCoverage, console_mode_from_args,
+    console_mode_from_conf, console_mode_from_env,
+};
 pub use compat::{
     BUILD_INFO_MAGIC, BuildInfo, CompatReport, EVENT_COMPAT_BUILD, FORK_ID, HOST_ENV,
     MAX_BUILD_INFO_LEN, MAX_BUILD_INFO_STR_LEN, WIRE_SCHEMA_REV, WIRE_SCHEMA_REV_TOLERANT,

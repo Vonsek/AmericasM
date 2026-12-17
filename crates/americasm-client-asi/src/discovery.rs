@@ -2526,6 +2526,7 @@ pub unsafe fn validate_mapped_candidate(
             .collect();
         crate::diag_log::log("native_notify_unresolved", &missing.join(","));
     }
+    crate::client_env::record_attach(base, image_size, pe_identity, &toml_map, &toml_text);
     if let Ok(mut slot) = LAST_RESOLVED_SYMBOL_MAP
         .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
         .lock()

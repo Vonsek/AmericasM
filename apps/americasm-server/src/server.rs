@@ -60,7 +60,7 @@ use americasm_proto::combat_sync::{
 };
 // Crossplay: forward-compatible decoding and the post-handshake build descriptor.
 use americasm_proto::{
-    BuildInfo, DecodedPacket, EVENT_COMPAT_BUILD, SkippedPacket, decode_packet_compat,
+    BuildInfo, ClientEnv, DecodedPacket, EVENT_CLIENT_ENV, EVENT_COMPAT_BUILD, SkippedPacket, decode_packet_compat,
     protocol_version_supported,
 };
 // Drivers' inputs relayed beside the vehicle snapshots.
@@ -2682,6 +2682,10 @@ struct ClientSlot {
     build_info: Option<BuildInfo>,
     /// Set once the handshake build descriptor was taken (it is exempt from the event budget once).
     build_info_seen: bool,
+    /// Environment descriptor (host, game files, Series X/S, OS); `None` for clients up to 3.5.
+    client_env: Option<ClientEnv>,
+    /// Set once the environment descriptor was taken (only the first one is kept).
+    client_env_seen: bool,
     federated_identities: Vec<String>,
     /// Per-viewer shared NPC replication & damage rate-limit tracking (`V3_SHARED_NPCS`).
     viewer_npcs: ViewerNpcState,
@@ -12353,6 +12357,8 @@ impl Server {
                 sent_scoped_bag_targets: BTreeSet::new(),
                 build_info: None,
                 build_info_seen: false,
+                client_env: None,
+                client_env_seen: false,
                 federated_identities: Vec::new(),
                 viewer_npcs: ViewerNpcState::default(),
             },
@@ -14376,9 +14382,20 @@ impl Server {
                         .clients
                         .get(&client_id)
                         .is_some_and(|c| c.build_info.is_none() && !c.build_info_seen);
+                // The environment descriptor is sent once per session, also exempt once.
+                let env_descriptor = target == EventTarget::Server
+                    && name == EVENT_CLIENT_ENV
+                    && self
+                        .clients
+                        .get(&client_id)
+                        .is_some_and(|c| !c.client_env_seen);
                 let action = match self.clients.get_mut(&client_id) {
                     Some(c) if handshake_descriptor => {
                         c.build_info_seen = true;
+                        StrikeAction::Allow
+                    }
+                    Some(c) if env_descriptor => {
+                        c.client_env_seen = true;
                         StrikeAction::Allow
                     }
                     Some(c) => c.guard.allow_event(&policy, now),
@@ -16224,6 +16241,7 @@ impl Server {
 
         // F08 Pre-Spawn Gate: block gameplay NetEvents / RPCs until rules are accepted.
         if name != EVENT_COMPAT_BUILD
+            && name != EVENT_CLIENT_ENV
             && self.is_blocked_by_rules_gate(
                 sender_id,
                 if name == americasm_scripting::EVENT_RPC_REQUEST {
@@ -16337,6 +16355,32 @@ impl Server {
                 }
                 Err(err) => {
                     tracing::debug!(%sender_id, %err, "ignoring malformed client build descriptor");
+                }
+            }
+            return;
+        }
+
+        // Environment descriptor (host, game files, Series X/S, OS). Only the first one of a
+        // session counts; it is logged once and kept for the panel, policies and scripts.
+        if target == EventTarget::Server && name == EVENT_CLIENT_ENV {
+            match ClientEnv::decode(&payload) {
+                Ok(env) => {
+                    if let Some(client) = self.clients.get_mut(&sender_id)
+                        && client.client_env.is_none()
+                    {
+                        tracing::info!(
+                            %sender_id,
+                            console = env.console.short(),
+                            host = %env.host,
+                            title = %env.title_name,
+                            client_env = %env,
+                            "client environment"
+                        );
+                        client.client_env = Some(env);
+                    }
+                }
+                Err(err) => {
+                    tracing::debug!(%sender_id, %err, "ignoring malformed client environment");
                 }
             }
             return;
@@ -18196,6 +18240,14 @@ impl Server {
                     && shooter_id != PlayerId::SERVER
                     && c.has_actor_in_scope(shooter_id))
         });
+    }
+
+    /// Environment descriptor a connected client sent (host, game files, Series X/S, OS), or
+    /// `None` when it predates the exchange (3.5 and older) or hasn't sent it yet.
+    pub fn client_env(&self, player_id: PlayerId) -> Option<&ClientEnv> {
+        self.clients
+            .get(&player_id)
+            .and_then(|c| c.client_env.as_ref())
     }
 
     /// Build descriptor a connected client sent, or `None` when it predates the exchange.
