@@ -1868,8 +1868,21 @@ Compat._registerSideInstaller(function(installIfMissing)
     camShims.CreateCam = function(camName, active)
         return createCamera(camName, active)
     end
+    -- Script camera rotations are radians in the game and degrees in FiveM scripts.
+    local getCamRot = Compat.MakeNamedNative(0xDAB18776640694A8, "v", "ii")
+    local setCamRot = Compat.MakeNamedNative(0xF52878E69C20597E, "0", "ivib")
     camShims.CreateCamWithParams = function(camName, x, y, z, rx, ry, rz, fov, active, rotOrder)
-        return createCameraWithParams(camName, x, y, z, rx, ry, rz, fov, active, rotOrder or 2)
+        return createCameraWithParams(camName, x, y, z, radians(rx), radians(ry), radians(rz), fov, active, rotOrder or 2)
+    end
+    camShims.SetCamRot = function(cam, rx, ry, rz, rotOrder)
+        setCamRot(cam, radians(rx), radians(ry), radians(rz), rotOrder or 2, false)
+    end
+    camShims.GetCamRot = function(cam, rotOrder)
+        local r = getCamRot(cam, rotOrder or 2)
+        if type(r) ~= "table" and type(r) ~= "userdata" and type(r) ~= "vector3" then
+            return r
+        end
+        return vector3(math.deg(r.x or 0.0), math.deg(r.y or 0.0), math.deg(r.z or 0.0))
     end
     -- Scenario names go through the hash forms the game has.
     local isPedUsingScenarioHash = Compat.MakeNamedNative(0xA837DD93CB2953EE, "b", "eh")
