@@ -786,7 +786,12 @@ pub fn mark(note: &str) -> String {
         return "DIAGMARK: recording is off (AMERICASM_DIAG=0)".into();
     }
     let note: String = note.chars().take(200).collect();
-    dr::sync::marker("console", |r| {
+    // `diagmark scenario_start` / `scenario_end` frame the window the analyser checks.
+    let name = match note.as_str() {
+        "scenario_start" | "scenario_end" => note.as_str(),
+        _ => "console",
+    };
+    dr::sync::marker(name, |r| {
         r.str("note", &note);
     });
     format!("DIAGMARK: marked \"{note}\"")
