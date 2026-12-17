@@ -1103,7 +1103,7 @@ fn build_game_launch_spec_for_console(
     args.push("--".to_owned());
     args.push("-skipToIIS".to_owned());
     // A profile file may give a host that is not of the larp line its own command line.
-    if let Some(custom) = host.custom_launch_args(&game_exe, target_dir) {
+    if let Some(custom) = host.custom_launch_args_for(&game_exe, target_dir, series_s_mode) {
         args = custom;
     }
 
