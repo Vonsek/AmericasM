@@ -27,6 +27,23 @@ lib = {
 -- ============================================================================
 lib.math = {}
 
+-- UI handlers (menu, dialog, radial and target callbacks) run in their own thread, as on FiveM,
+-- so they may Wait or await a server callback. The thread reports their errors (pcall here would
+-- stop them from yielding).
+local function runUiHandler(fn, ...)
+    if type(fn) ~= "function" then
+        return
+    end
+    local args = table.pack(...)
+    if type(CreateThread) == "function" then
+        CreateThread(function()
+            fn(table.unpack(args, 1, args.n))
+        end)
+    else
+        pcall(fn, table.unpack(args, 1, args.n))
+    end
+end
+
 function lib.math.vec3(x, y, z)
     return { x = tonumber(x) or 0.0, y = tonumber(y) or 0.0, z = tonumber(z) or 0.0 }
 end
@@ -699,7 +716,7 @@ function lib.cancelSkillCheck()
     setLibNuiFocus(false, false, false)
     sendLibNui("skillCheckCancel", { id = prev.id })
     if type(prev.cb) == "function" then
-        pcall(prev.cb, false)
+        runUiHandler(prev.cb, false)
     end
     return true
 end
@@ -712,6 +729,15 @@ local activeInputDialog = nil
 function lib.inputDialog(heading, rows, optsOrCb)
     local opts = type(optsOrCb) == "table" and optsOrCb or {}
     local cb = type(optsOrCb) == "function" and optsOrCb or opts.onSubmit or opts.cb
+    -- Without a callback, inside a thread: wait for the answer and return it (as ox_lib does).
+    local waiting = cb == nil and type(Wait) == "function" and coroutine.isyieldable()
+    local answered, answer = false, nil
+    if waiting then
+        cb = function(values)
+            answer = values
+            answered = true
+        end
+    end
     local id = nextUiOpId
     nextUiOpId = nextUiOpId + 1
     activeInputDialog = {
@@ -725,6 +751,12 @@ function lib.inputDialog(heading, rows, optsOrCb)
         heading = tostring(heading or "Input"),
         rows = type(rows) == "table" and rows or {},
     })
+    if waiting then
+        while not answered do
+            Wait(50)
+        end
+        return answer
+    end
     return id
 end
 
@@ -737,7 +769,7 @@ function lib.closeInputDialog()
     setLibNuiFocus(false, false, false)
     sendLibNui("closeInputDialog", { id = prev.id })
     if type(prev.cb) == "function" then
-        pcall(prev.cb, nil)
+        runUiHandler(prev.cb, nil)
     end
     return true
 end
@@ -780,7 +812,7 @@ function lib.closeAlertDialog()
     setLibNuiFocus(false, false, false)
     sendLibNui("closeAlert", { id = prev.id })
     if type(prev.cb) == "function" then
-        pcall(prev.cb, "cancel")
+        runUiHandler(prev.cb, "cancel")
     end
     return true
 end
@@ -882,7 +914,7 @@ local function handleRadialReply(kind, payload)
     openRadialId = nil
     radialHistory = {}
     if type(item.onSelect) == "function" then
-        pcall(item.onSelect, item.args)
+        runUiHandler(item.onSelect, item.args)
     elseif type(item.event) == "string" and item.event ~= "" and type(TriggerEvent) == "function" then
         TriggerEvent(item.event, item.args)
     elseif type(item.serverEvent) == "string" and item.serverEvent ~= "" and type(TriggerServerEvent) == "function" then
@@ -907,7 +939,7 @@ if isClientSide and type(AddEventHandler) == "function" then
                     return
                 end
                 if type(opt.onSelect) == "function" then
-                    pcall(opt.onSelect, opt.args)
+                    runUiHandler(opt.onSelect, opt.args)
                 elseif type(opt.event) == "string" and opt.event ~= "" and type(TriggerEvent) == "function" then
                     TriggerEvent(opt.event, opt.args)
                 elseif type(opt.serverEvent) == "string" and opt.serverEvent ~= "" and type(TriggerServerEvent) == "function" then
@@ -939,7 +971,7 @@ if isClientSide and type(AddEventHandler) == "function" then
                 local prev = activeSkillCheck
                 activeSkillCheck = nil
                 if type(prev.cb) == "function" then
-                    pcall(prev.cb, payload.passed == true)
+                    runUiHandler(prev.cb, payload.passed == true)
                 end
             end
         elseif kind == "inputSubmit" then
@@ -947,7 +979,7 @@ if isClientSide and type(AddEventHandler) == "function" then
                 local prev = activeInputDialog
                 activeInputDialog = nil
                 if type(prev.cb) == "function" then
-                    pcall(prev.cb, payload.values)
+                    runUiHandler(prev.cb, payload.values)
                 end
             end
         elseif kind == "inputCancel" then
@@ -955,7 +987,7 @@ if isClientSide and type(AddEventHandler) == "function" then
                 local prev = activeInputDialog
                 activeInputDialog = nil
                 if type(prev.cb) == "function" then
-                    pcall(prev.cb, nil)
+                    runUiHandler(prev.cb, nil)
                 end
             end
         elseif kind == "alertResult" then
@@ -963,7 +995,7 @@ if isClientSide and type(AddEventHandler) == "function" then
                 local prev = activeAlert
                 activeAlert = nil
                 if type(prev.cb) == "function" then
-                    pcall(prev.cb, payload.result == "confirm" and "confirm" or "cancel")
+                    runUiHandler(prev.cb, payload.result == "confirm" and "confirm" or "cancel")
                 end
             end
         elseif kind == "radialSelect" or kind == "radialClose" then
@@ -1570,7 +1602,7 @@ local function invokeTargetOption(zone, opt)
         return false
     end
     if type(opt.onSelect) == "function" then
-        pcall(opt.onSelect, { zone = zone, args = opt.args })
+        runUiHandler(opt.onSelect, { zone = zone, args = opt.args })
         return true
     elseif type(opt.event) == "string" and opt.event ~= "" and type(TriggerEvent) == "function" then
         TriggerEvent(opt.event, opt.args or zone.data)
@@ -3407,10 +3439,10 @@ if isClientVm then
                         end
                     end
                     if type(m.onSelected) == "function" then
-                        pcall(m.onSelected, i, o.defaultIndex, o.args)
+                        runUiHandler(m.onSelected, i, o.defaultIndex, o.args)
                     end
                     if type(m.cb) == "function" then
-                        pcall(m.cb, i, o.defaultIndex, o.args)
+                        runUiHandler(m.cb, i, o.defaultIndex, o.args)
                     end
                     if o.close == false then
                         lib.showMenu(id, i)
