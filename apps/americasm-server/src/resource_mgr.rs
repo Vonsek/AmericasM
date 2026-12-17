@@ -1112,11 +1112,25 @@ impl ResourceManager {
             let rname = bundle.name().to_owned();
             self.lifecycle
                 .insert(rname.clone(), ResourceLifecycle::Starting);
-            let _ = self.dispatch_event_all(&ScriptEvent {
-                name: "onResourceStarting".to_owned(),
-                source: None,
-                args: vec![ScriptValue::Str(rname.clone())],
-            });
+            // Any running Lua resource may veto the start with CancelEvent() (FiveM parity).
+            let vetoed = match self.runtime.dispatch_event_cancellable_detailed(
+                &ScriptEvent {
+                    name: "onResourceStarting".to_owned(),
+                    source: None,
+                    args: vec![ScriptValue::Str(rname.clone())],
+                },
+                &self.host,
+            ) {
+                Ok((canceled, _errors)) => canceled,
+                Err(_) => false,
+            };
+            if vetoed {
+                return Err(ScriptError::Runtime {
+                    resource: rname,
+                    message: "start was cancelled by CancelEvent() in an onResourceStarting handler"
+                        .to_owned(),
+                });
+            }
         }
         for bundle in staged.bundles() {
             let rname = bundle.name().to_owned();
@@ -2332,6 +2346,30 @@ end)
         assert_eq!(mgr.lifecycle("toonew"), ResourceLifecycle::Stopped);
         assert!(mgr.stop("life").unwrap());
         assert_eq!(mgr.lifecycle("life"), ResourceLifecycle::Stopped);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn on_resource_starting_can_veto_a_start_with_cancel_event() {
+        let root = std::env::temp_dir().join(format!("americasm_veto_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        write_test_resource(
+            &root,
+            "guard",
+            &[],
+            "AddEventHandler('onResourceStarting', function(name) if name == 'blocked' then CancelEvent() end end)\n",
+            None,
+        );
+        write_test_resource(&root, "blocked", &[], "print('hi')\n", None);
+        write_test_resource(&root, "fine", &[], "print('hi')\n", None);
+        let mut mgr = ResourceManager::new(&root, LuaSandboxConfig::default());
+        let _ = mgr.refresh();
+        mgr.start("guard").unwrap();
+        let err = mgr.start("blocked").expect_err("guard vetoes blocked");
+        assert!(err.to_string().contains("CancelEvent"), "{err}");
+        assert_eq!(mgr.lifecycle("blocked"), ResourceLifecycle::Stopped);
+        mgr.start("fine").expect("other resources still start");
         let _ = std::fs::remove_dir_all(&root);
     }
 

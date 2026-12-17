@@ -255,6 +255,7 @@ dependencies = [
  "americasm-proto",
  "americasm-resources",
  "thiserror",
+ "tracing",
 ]
 
 [[package]]

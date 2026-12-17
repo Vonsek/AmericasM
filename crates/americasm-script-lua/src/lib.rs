@@ -640,6 +640,12 @@ impl BridgeState {
         } else if self.pending_bag_changes.len() < MAX_PENDING_OPS {
             self.pending_bag_changes
                 .push((target, key.to_owned(), val, rep));
+        } else {
+            americasm_scripting::warn_dropped(
+                "state bag change",
+                MAX_PENDING_OPS,
+                "too many different state bag keys changed in one tick; the change was not sent",
+            );
         }
     }
 
@@ -3631,6 +3637,12 @@ impl LuaScriptRuntime {
                     let mut br = bridge.lock_recover();
                     if br.logs.len() < MAX_PENDING_OPS {
                         br.logs.push((Arc::clone(&res), parts.join("\t")));
+                    } else {
+                        americasm_scripting::warn_dropped(
+                            "print line",
+                            MAX_PENDING_OPS,
+                            "too many prints in one tick",
+                        );
                     }
                     Ok(())
                 })?,
